@@ -4,6 +4,8 @@
 //! (with automatic WebGL2 fallback), Explorer/Inspector panel, fly/orbit
 //! cameras, and drag-and-drop / file picker support for `.rbxl`/`.rbxlx`/`.rbxm`/`.rbxmx`.
 
+#![cfg(feature = "editor")]
+
 pub mod viewer;
 
 use egui::{Color32, RichText};

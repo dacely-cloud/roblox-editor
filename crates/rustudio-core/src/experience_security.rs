@@ -93,7 +93,7 @@ pub fn load_local_secrets_json() -> String {
             return json.clone();
         }
     }
-    if cfg!(test) {
+    if cfg!(test) || crate::offline::enabled() {
         return "{}".to_string();
     }
     #[cfg(target_arch = "wasm32")]
@@ -114,7 +114,7 @@ pub fn save_local_secrets_json(json: &str) -> Result<(), String> {
     if let Ok(mut g) = LOCAL_SECRETS_MEM.write() {
         *g = Some(json.to_string());
     }
-    if cfg!(test) {
+    if cfg!(test) || crate::offline::enabled() {
         return Ok(());
     }
     #[cfg(target_arch = "wasm32")]

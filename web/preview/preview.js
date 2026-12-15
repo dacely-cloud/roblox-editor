@@ -1,0 +1,143 @@
+// Nexa's offline host for Rustudio. Serve only these static assets on this origin.
+const channel = 'nexa.roblox.preview.v1';
+const canvas = document.getElementById('rustudio_canvas');
+const status = document.querySelector('output');
+
+function embeddingOrigin() {
+  if (window.parent === window) return null;
+  // Some desktop webviews suppress document.referrer for custom schemes.
+  if (location.hash === '#desktop') return 'nervachat://localhost';
+  if (location.hash === '#windows') return 'https://nervachat.localhost';
+  if (!document.referrer) return null;
+  const url = new URL(document.referrer);
+  const local = ['127.0.0.1', '[::1]', 'localhost'].includes(url.hostname);
+  if (url.protocol !== 'https:' && !(local && url.protocol === 'http:')) return null;
+  return url.origin === location.origin ? null : url.origin;
+}
+
+// Check declared allocation sizes before handing compressed binary data to
+// rbx_binary. The decoder itself checks the magic, chunk contents and references.
+function boundedPlace(data) {
+  const {name, bytes} = data;
+  if (typeof name !== 'string' || name.length > 255 || !/^[^/\\\x00-\x1f]+\.rbxlx?$/i.test(name) ||
+      !(bytes instanceof ArrayBuffer) || !bytes.byteLength || bytes.byteLength > 32 * 1024 * 1024) {
+    return false;
+  }
+  const view = new DataView(bytes);
+  if (view.byteLength < 8 || view.getUint32(0) !== 0x3c726f62 || view.getUint32(4) !== 0x6c6f7821) {
+    const prefix = new TextDecoder().decode(new Uint8Array(bytes, 0, Math.min(1024, view.byteLength)));
+    return /^\s*(?:<\?xml\s|<roblox[\s>])/.test(prefix);
+  }
+  if (view.byteLength < 32 || view.getUint32(16, true) > 8192 || view.getUint32(20, true) > 200000) {
+    return false;
+  }
+  let expanded = 0;
+  for (let offset = 32; offset + 16 <= view.byteLength;) {
+    const compressed = view.getUint32(offset + 4, true);
+    const length = view.getUint32(offset + 8, true);
+    expanded += length;
+    if ((compressed && compressed < 4) || expanded > 128 * 1024 * 1024) return false;
+    const next = offset + 16 + (compressed || length);
+    if (next > view.byteLength) return false;
+    if (view.getUint32(offset) === 0x454e4400) return true; // END\0
+    offset = next;
+  }
+  return false;
+}
+
+function installPointerLock() {
+  let wanted = false;
+  let dx = 0;
+  let dy = 0;
+  async function requestLock() {
+    if (!wanted || document.pointerLockElement === canvas) return;
+    try {
+      await canvas.requestPointerLock();
+    } catch {
+      // User activation may be required. Retry only on the next canvas click.
+    }
+  }
+  window.__rswSetPointerLock = (on) => {
+    wanted = on;
+    if (on) void requestLock();
+    else if (document.pointerLockElement === canvas) document.exitPointerLock();
+  };
+  window.__rswSetCursorVisible = (visible) => { canvas.style.cursor = visible ? '' : 'none'; };
+  window.__rswTakeLockDelta = () => {
+    const result = [dx, dy];
+    dx = dy = 0;
+    return result;
+  };
+  canvas.addEventListener('pointerdown', requestLock);
+  document.addEventListener('pointerlockchange', () => { dx = dy = 0; });
+  document.addEventListener('mousemove', (event) => {
+    if (document.pointerLockElement === canvas) {
+      dx += event.movementX;
+      dy += event.movementY;
+    }
+  }, true);
+}
+
+function fromParent(event, origin) {
+  return event.source === window.parent && event.origin === origin && event.data?.channel === channel;
+}
+
+async function boot(origin) {
+  let failed = false;
+  let loaded = false;
+  function reply(type, message) {
+    if (!failed) window.parent.postMessage({channel, type, message}, origin);
+  }
+  function fail(message) {
+    if (failed) return;
+    status.textContent = message;
+    reply('error', message);
+    failed = true;
+  }
+  const crash = () => fail('Playtest interrupted. Reopen the preview to retry.');
+  window.addEventListener('error', crash);
+  window.addEventListener('unhandledrejection', crash);
+  try {
+    // Asset workers yield through the same timer bridge as the full editor.
+    window.__rswSleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+    const {default: init, Preview} = await import('./player.js');
+    await init();
+    installPointerLock();
+    const player = new Preview();
+    await player.start(canvas, () => reply('stopped'));
+    window.addEventListener('pagehide', () => {
+      player.destroy();
+      player.free();
+    }, {once: true});
+    window.addEventListener('message', event => {
+      if (failed || !fromParent(event, origin)) return;
+      const {data} = event;
+      try {
+        if (data.type === 'load') {
+          if (loaded) return fail('Open a new preview for another place.');
+          if (!boundedPlace(data)) return fail('Invalid or oversized place. Choose a .rbxl or .rbxlx up to 32 MiB.');
+          player.load(data.name, new Uint8Array(data.bytes));
+          loaded = true;
+          status.textContent = '';
+          reply('loaded');
+        } else if (loaded && (data.type === 'play' || data.type === 'restart')) {
+          player.play(data.type === 'restart');
+          canvas.focus();
+          reply('playing');
+        } else if (loaded && data.type === 'stop') {
+          player.stop();
+          reply('stopped');
+        }
+      } catch (error) {
+        fail(typeof error === 'string' ? error.slice(0, 200) : 'Rustudio could not run this place.');
+      }
+    });
+    status.textContent = 'Waiting for the place…';
+    reply('ready');
+  } catch {
+    fail('Could not start Rustudio. Check WebGPU or WebGL2 support.');
+  }
+}
+const origin = embeddingOrigin();
+if (origin && origin !== location.origin) void boot(origin);
+else status.textContent = 'Open this preview from Nexa.';

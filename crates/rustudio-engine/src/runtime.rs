@@ -13936,13 +13936,30 @@ impl Runtime {
                 w.note_actor_listener(inst.0, &name, id);
                 Ok(())
             })?;
+        // An offline agent can print repeatedly without ever yielding to the
+        // host's log drain. Charge the VM before copying a string into Rust,
+        // including a per-line allowance so empty messages are bounded too.
+        let console_budget = rustudio_core::offline::enabled().then(|| std::cell::Cell::new(512 * 1024usize));
         let rs_output = lua.create_function(
-            |lua, (kind, msg_raw, src, line): (String, mlua::LuaString, Option<String>, Option<i64>)| {
+            move |lua, (kind, msg_raw, src, line): (String, mlua::LuaString, Option<String>, Option<i64>)| {
                 // (logged from a MessageOut handler: dropped, runtime_signals deliver)
                 if matches!(kind.as_str(), "print" | "warn")
                     && lua.app_data_ref::<World>().is_some_and(|w| w.message_out_depth > 0)
                 {
                     return Ok(());
+                }
+                if let Some(budget) = &console_budget {
+                    let cost = msg_raw.as_bytes().len().saturating_add(src.as_ref().map_or(0, String::len)).saturating_add(128);
+                    let remaining = budget.get();
+                    if cost > remaining {
+                        if remaining > 0 {
+                            world(lua)?.output.push((Level::Warn, "Offline console output truncated".into()));
+                            budget.set(0);
+                        }
+                        return Ok(());
+                    }
+                    // Keep one sentinel unit so exhaustion is reported exactly once.
+                    budget.set((remaining - cost).max(1));
                 }
                 let msg = lua_text(&msg_raw);
                 if kind == "syntax_error" {

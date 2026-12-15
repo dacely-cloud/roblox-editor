@@ -24,6 +24,8 @@ use std::time::{Duration, Instant};
 
 use egui_wgpu::wgpu;
 
+mod video;
+
 pub struct Options {
     /// The window in logical points (`--window WxH`).
     pub size: [u32; 2],
@@ -70,21 +72,38 @@ fn target(rs: &egui_wgpu::RenderState, size: [u32; 2]) -> Target {
     Target { texture, view }
 }
 
-/// The frame's pixels (the same conversion as egui_wgpu's window capture).
-fn read_back(rs: &egui_wgpu::RenderState, t: &Target, size: [u32; 2]) -> egui::ColorImage {
-    let [w, h] = size;
+/// One staging buffer per video. Copy directly from the mapped rows to
+/// the encoder, retaining the original colour conversion for screenshots.
+struct Readback {
+    buffer: wgpu::Buffer,
+    row: u32,
+}
+
+fn readback_buffer(rs: &egui_wgpu::RenderState, [w, h]: [u32; 2]) -> Readback {
     let row = (w * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
     let buffer = rs.device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("offscreen readback"),
-        size: (row * h) as u64,
+        size: u64::from(row) * u64::from(h),
         usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     });
+    Readback { buffer, row }
+}
+
+fn read_back<T>(
+    rs: &egui_wgpu::RenderState,
+    t: &Target,
+    [w, h]: [u32; 2],
+    staging: &Readback,
+    read: impl FnOnce(&[u8], usize) -> Result<T, String>,
+) -> Result<T, String> {
+    let row = staging.row;
+    let buffer = &staging.buffer;
     let mut enc = rs.device.create_command_encoder(&Default::default());
     enc.copy_texture_to_buffer(
         t.texture.as_image_copy(),
         wgpu::TexelCopyBufferInfo {
-            buffer: &buffer,
+            buffer,
             layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(h) },
         },
         wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
@@ -95,35 +114,39 @@ fn read_back(rs: &egui_wgpu::RenderState, t: &Target, size: [u32; 2]) -> egui::C
     slice.map_async(wgpu::MapMode::Read, move |r| {
         let _ = tx.send(r);
     });
-    let _ = rs.device.poll(wgpu::PollType::wait_indefinitely());
-    if !matches!(rx.recv(), Ok(Ok(()))) {
-        return egui::ColorImage::new([0, 0], Vec::new());
-    }
+    rs.device.poll(wgpu::PollType::wait_indefinitely()).map_err(|e| e.to_string())?;
+    rx.recv().map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
+    let data = slice.get_mapped_range().map_err(|e| e.to_string())?;
+    let result = read(&data, row as usize);
+    drop(data);
+    buffer.unmap();
+    result
+}
+
+fn screenshot(rs: &egui_wgpu::RenderState, [w, h]: [u32; 2], data: &[u8], row: usize) -> egui::ColorImage {
     let order = match rs.target_format {
         wgpu::TextureFormat::Bgra8Unorm => [2, 1, 0, 3],
         _ => [0, 1, 2, 3],
     };
-    let Ok(data) = slice.get_mapped_range() else {
-        return egui::ColorImage::new([0, 0], Vec::new());
-    };
     let mut pixels = Vec::with_capacity((w * h) as usize);
     for y in 0..h as usize {
-        let r = &data[y * row as usize..][..w as usize * 4];
+        let r = &data[y * row..][..w as usize * 4];
         for p in r.chunks_exact(4) {
             pixels.push(egui::Color32::from_rgba_premultiplied(p[order[0]], p[order[1]], p[order[2]], p[order[3]]));
         }
     }
-    drop(data);
-    buffer.unmap();
     egui::ColorImage::new([w as usize, h as usize], pixels)
 }
 
 /// Runs the app until it asks to close; returns the exit code.
+/// For MP4 export, 'video_frame' reports whether this pass rendered Play
+/// and finishes the harness when the last requested frame is ready.
 pub fn run<A: eframe::App>(
     config: egui_wgpu::WgpuConfiguration,
     opts: Options,
     make: impl FnOnce(&egui::Context, Option<egui_wgpu::RenderState>) -> A,
     mut draw: impl FnMut(&mut A, &mut egui::Ui),
+    video_frame: impl Fn(&mut A, &egui::Context, bool) -> bool,
 ) -> i32 {
     let ctx = egui::Context::default();
     let rs = if opts.render {
@@ -145,9 +168,39 @@ pub fn run<A: eframe::App>(
         ((opts.size[0].max(1) as f32 * scale).round() as u32).max(1),
         ((opts.size[1].max(1) as f32 * scale).round() as u32).max(1),
     ];
+    let mut video = match video::Request::from_env(size, opts.render, rustudio_core::sim_clock::dt()) {
+        Ok(Some(request)) => {
+            let Some(rs) = rs.as_ref() else { return 1 };
+            let format = match rs.target_format {
+                wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Rgba8UnormSrgb => "rgba",
+                wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb => "bgra",
+                other => {
+                    eprintln!("video: unsupported offscreen texture format {other:?}");
+                    return 1;
+                }
+            };
+            match request.start(format) {
+                Ok(encoder) => Some(encoder),
+                Err(e) => {
+                    eprintln!("video: {e}");
+                    return 1;
+                }
+            }
+        }
+        Ok(None) => None,
+        Err(e) => {
+            eprintln!("video: {e}");
+            return 2;
+        }
+    };
+    let mut staging = None;
     let points = egui::vec2(size[0] as f32 / scale, size[1] as f32 / scale);
     let frame = rs.as_ref().map(|rs| target(rs, size));
     let mut app = make(&ctx, rs.clone());
+    if video.is_some() {
+        // Each draw advances the game. A second layout pass would drop a tick.
+        ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::MIN);
+    }
     let start = Instant::now();
     // RUSTUDIO_HEADLESS_HZ: another display rate (a 144 Hz monitor's vsync).
     let hz = std::env::var("RUSTUDIO_HEADLESS_HZ")
@@ -177,8 +230,12 @@ pub fn run<A: eframe::App>(
             v.monitor_size = Some(points);
         }
         app.raw_input_hook(&ctx, &mut raw);
+        let mut capture = false;
         let mut out = ctx.run_ui(raw, |ui| {
             draw(&mut app, ui);
+            if let Some(encoder) = &video {
+                capture = video_frame(&mut app, &ctx, encoder.last_frame());
+            }
             // RawInput defaults to a 2048 atlas offscreen. Keep its packing
             // for small scenes, but grow to the device limit when epaint
             // would otherwise discard the full atlas and start over.
@@ -208,6 +265,7 @@ pub fn run<A: eframe::App>(
             }
         }
         let ppp = out.pixels_per_point;
+        let mut video_error = None;
         if let (Some(rs), Some(t)) = (rs.as_ref(), frame.as_ref()) {
             let jobs = ctx.tessellate(out.shapes, ppp);
             let screen = egui_wgpu::ScreenDescriptor { size_in_pixels: size, pixels_per_point: ppp };
@@ -249,14 +307,31 @@ pub fn run<A: eframe::App>(
                 renderer.free_texture(id);
             }
             drop(renderer);
-            if !shots.is_empty() {
-                let image = Arc::new(read_back(rs, t, size));
-                for user_data in shots {
-                    events.push(egui::Event::Screenshot {
-                        viewport_id: egui::ViewportId::ROOT,
-                        user_data,
-                        image: image.clone(),
-                    });
+            if capture || !shots.is_empty() {
+                let buffer = staging.get_or_insert_with(|| readback_buffer(rs, size));
+                let result = read_back(rs, t, size, buffer, |data, row| {
+                    if let Some(encoder) = video.as_mut().filter(|_| capture) {
+                        encoder.write(data, row)?;
+                    }
+                    Ok((!shots.is_empty()).then(|| Arc::new(screenshot(rs, size, data, row))))
+                });
+                if let Err(e) = &result {
+                    if capture {
+                        video_error = Some(e.clone());
+                    }
+                }
+                if !shots.is_empty() {
+                    let image = result.ok().flatten().unwrap_or_else(|| Arc::new(egui::ColorImage::new([0, 0], Vec::new())));
+                    for user_data in shots {
+                        events.push(egui::Event::Screenshot {
+                            viewport_id: egui::ViewportId::ROOT,
+                            user_data,
+                            image: image.clone(),
+                        });
+                    }
+                }
+                if video.is_none() {
+                    staging = None;
                 }
             } else {
                 // Wall time waiting for this submission, including driver
@@ -276,8 +351,24 @@ pub fn run<A: eframe::App>(
             }
         }
         textures_delta.clear();
-        if close {
+        if video.is_some() && !capture && start.elapsed() > Duration::from_secs(120) {
+            video_error = Some("timed out waiting for Play".into());
+        }
+        if close || video_error.is_some() {
             app.on_exit();
+            if let Some(e) = video_error {
+                eprintln!("video: {e}");
+                return 1;
+            }
+            if let Some(encoder) = video {
+                if crate::run_harness::EXIT_CODE.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+                    return 1;
+                }
+                if let Err(e) = encoder.finish() {
+                    eprintln!("video: {e}");
+                    return 1;
+                }
+            }
             return 0;
         }
         if opts.paced {

@@ -628,6 +628,7 @@ pub struct RealtimeConnection {
 impl RealtimeConnection {
     /// Connects to `wss://realtime-signalr.roblox.com/userhub` using the signed-in session.
     pub fn connect(session: &Session) -> Result<Self> {
+        crate::offline::require_online()?;
         let cookie_hdr = session.cookie().header();
         let ws_url = match session.post_csrf_with(
             &format!("{REALTIME_USERHUB_HTTP}/negotiate?negotiateVersion=1"),

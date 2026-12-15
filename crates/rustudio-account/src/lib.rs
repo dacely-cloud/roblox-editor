@@ -10,6 +10,7 @@
 //! Place saves and publishes also use the signed-in session.
 
 pub mod config;
+pub mod offline;
 mod delivery;
 pub mod permissions;
 

@@ -161,6 +161,63 @@ shown only when the run fails. The self-test's last step opens your place
 (set `RUSTUDIO_PERF_PLACE` to a local place file) read-only,
 plays it for 5 s and records the average and 1%-low frame times.
 
+## Nexa offline workers
+
+Use a dedicated process with an empty home and isolated configuration and
+cache directories. The [edit command](NEXA-EDIT.md) selects offline mode
+automatically. For local Play, set `RUSTUDIO_NEXA_OFFLINE=1` before launch.
+
+```sh
+RUSTUDIO_NEXA_OFFLINE=1 rustudio place.rbxl --no-render --play-only \
+  --fixed-dt 60hz --seconds 2 --fail-on-error --result play.json
+```
+
+Use `--headless` in place of `--no-render` for GPU capture. Both modes
+start signed out, skip Studio content and update downloads, and exclude
+external plugins, addons, network Play, Team Create and the Rustudio MCP
+server. An enabled HttpService still cannot contact any host. Studio local
+secrets stay in memory. The browser preview calls
+`rustudio_core::offline::enable()` before creating the player.
+
+Bundled assets, the local asset store and previously cached files remain
+available. Missing cloud assets produce explicit failures. Supply approved
+assets to the worker separately. The older `RUSTUDIO_OFFLINE=1` option
+only controls asset fetching and related engine behavior. Keep network
+and account work in a separate, authorized process. The host still owns
+file permissions, system-level isolation and resource limits.
+
+Run `cargo test -p rustudio --test nexa_offline` to exercise the policy.
+
+## Nexa video export
+
+For a silent H.264 clip, provide FFmpeg with libx264 and FFprobe on PATH.
+Use a new absolute output path in a private staging directory. For example,
+this captures three seconds of local Play at 30 frames per second.
+
+```sh
+RUSTUDIO_NEXA_OFFLINE=1 RUSTUDIO_DETERMINISTIC=1 \
+RUSTUDIO_NEXA_VIDEO="$PWD/play.mp4" RUSTUDIO_NEXA_FRAMES=90 RUSTUDIO_NEXA_FPS=30 \
+rustudio place.rbxl --headless --play-only --from-play --fixed-dt 30hz \
+  --window 1280x720 --no-plugins --no-addons --result play.json
+```
+
+Capture begins on the first Play simulation tick. A camera change made by
+timed Luau may take several frames to become visible. Use timed input or
+`--luau client FILE@0` to exercise the scene. The frame count ends the run.
+Omit `--seconds` and screenshot options. Supported rates are integers from
+1 through 60 and must match `--fixed-dt`. Request 1–1800 frames up to
+60 seconds. Each device dimension must be even and within 16–1920 pixels,
+with at most 2,073,600 pixels per frame.
+
+The worker streams mapped GPU rows to FFmpeg and decodes the finished MP4
+with FFprobe to verify frame count. It rejects output over 128 MiB, removes
+incomplete output on error and never overwrites a file. Check the process
+exit code before using the MP4. A supervisor cancelling the worker must
+terminate the process group and remove its staging directory.
+
+Run `python3 checks/nexa-video/check.py target/debug/rustudio` to exercise
+authoring, timed Luau, Play, GPU readback and the encoded motion.
+
 ## Which crate do I edit?
 
 | Package | Edit here for |

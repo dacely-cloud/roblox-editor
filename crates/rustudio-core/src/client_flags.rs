@@ -236,10 +236,17 @@ fn load_from(slot: &mut Option<Loaded>, file: &Path, overrides: &Path, now: Syst
     let age = loaded.source.as_ref().and_then(|s| now.duration_since(s.modified).ok());
     let mut note = match age {
         Some(a) if a < MAX_AGE => format!("kept copy, {} min old", a.as_secs() / 60),
-        Some(a) => format!("kept copy, {} h old; refreshing in background", a.as_secs() / 3600),
-        None if loaded.source.is_some() => "kept copy; refreshing in background".to_string(),
-        None => "CoreScripts defaults; fetching in background".to_string(),
+        Some(a) => format!("kept copy, {} h old", a.as_secs() / 3600),
+        None if loaded.source.is_some() => "kept copy".to_string(),
+        None => "CoreScripts defaults".to_string(),
     };
+    let stale = age.is_none_or(|a| a >= MAX_AGE);
+    let refresh = stale && !crate::offline::enabled();
+    if refresh {
+        note.push_str(if loaded.source.is_some() { "; refreshing in background" } else { "; fetching in background" });
+    } else if stale {
+        note.push_str("; offline");
+    }
     if hit {
         note.push_str(", in memory");
     }
@@ -247,7 +254,7 @@ fn load_from(slot: &mut Option<Loaded>, file: &Path, overrides: &Path, now: Syst
         note.push_str(&format!(", {n} overridden"));
     }
     let n = loaded.flags.len();
-    (format!("Roblox client flags: {n} ({note})"), age.is_none_or(|a| a >= MAX_AGE))
+    (format!("Roblox client flags: {n} ({note})"), refresh)
 }
 
 #[cfg(not(target_arch = "wasm32"))]

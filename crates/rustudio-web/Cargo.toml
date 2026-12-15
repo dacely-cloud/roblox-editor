@@ -5,6 +5,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["editor"]
+editor = ["dep:rustudio", "dep:rfd"]
+preview = ["dep:rustudio-player", "dep:rustudio-engine"]
+
 [dependencies]
 eframe = { version = "0.36", default-features = false, features = ["wgpu", "default_fonts", "links"] }
 egui = "0.36"
@@ -12,10 +17,12 @@ egui-wgpu = "0.36"
 glam = { version = "0.30", features = ["bytemuck"] }
 log = "0.4"
 rbx_dom_weak = "4"
-rfd = "0.15"
+rfd = { version = "0.15", optional = true }
 rustudio-core = { path = "../rustudio-core" }
 rustudio-render = { path = "../rustudio-render" }
-rustudio = { path = "../..", default-features = false, features = ["web-editor"] }
+rustudio = { path = "../..", default-features = false, features = ["web-editor"], optional = true }
+rustudio-player = { path = "../rustudio-player", optional = true }
+rustudio-engine = { path = "../rustudio-engine", optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 eframe = { version = "0.36", default-features = false, features = ["wgpu", "wayland", "x11", "default_fonts", "links"] }

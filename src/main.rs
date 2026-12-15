@@ -60,6 +60,12 @@ fn show_startup_error(error: &eframe::Error) {
 }
 
 fn main() -> eframe::Result<()> {
+    // A host must recognize the offline contract before handing us project data.
+    // Keep this probe independent of graphics, preferences and account startup.
+    if std::env::args_os().nth(1).is_some_and(|arg| arg == "--nexa-capabilities") {
+        println!("nexa.rustudio.v1");
+        return Ok(());
+    }
     rustudio_core::profiler::alloc::CountingAlloc::mark_installed();
     rustudio_core::profiler::set_build(option_env!("RUSTUDIO_GIT_SHA").unwrap_or(""));
     let result = rustudio::run();

@@ -318,6 +318,9 @@ pub fn run() -> eframe::Result<()> {
     while let Some(a) = args.next() {
         match a.as_str() {
             "--play-host" | "--play-connect" => {
+                if rustudio_core::offline::enabled() {
+                    invalid(rustudio_core::offline::MESSAGE);
+                }
                 if network_addr.is_some() { invalid("specify exactly one host or connect address"); }
                 let addr = args.next().and_then(|v| v.parse::<std::net::SocketAddr>().ok())
                     .unwrap_or_else(|| invalid("expected an IP address and port"));
@@ -645,6 +648,13 @@ pub fn run() -> eframe::Result<()> {
             },
             move |ctx, rs| PlayerApp::new(ctx, rs, None, open, run, demo, multi_clients, network),
             PlayerApp::frame,
+            |app, ctx, last| {
+                let playing = app.game.is_playing() && app.run.play_game_time.is_some();
+                if playing && last {
+                    app.run.finish_run(&app.game, ctx, "video", []);
+                }
+                playing
+            },
         );
         drain_render_thread();
         std::process::exit(code.max(EXIT_CODE.load(std::sync::atomic::Ordering::Relaxed)));

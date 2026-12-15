@@ -103,7 +103,7 @@ pub fn cache_dir() -> PathBuf {
 /// session is waited for. Read on every call so a harness or a test can
 /// toggle it; the launcher sets it before the player starts.
 pub fn offline() -> bool {
-    std::env::var_os("RUSTUDIO_OFFLINE").is_some_and(|v| v == "1")
+    crate::offline::enabled() || std::env::var_os("RUSTUDIO_OFFLINE").is_some_and(|v| v == "1")
 }
 
 fn offline_unavailable(id: u64) -> String {
@@ -907,6 +907,9 @@ impl Default for AssetStore {
 static SESSION: Mutex<Option<SharedClient>> = Mutex::new(None);
 
 pub fn session_client() -> Option<SharedClient> {
+    if crate::offline::enabled() {
+        return None;
+    }
     SESSION.lock().ok()?.clone()
 }
 
@@ -1286,7 +1289,7 @@ pub async fn prefetch_content_async(id: &str) -> Result<(), String> {
     let Some(a) = asset_ref(id) else {
         if id.starts_with("rbxasset://") || id.starts_with("rbxlocaltheme://") {
             let mut waited = 0u32;
-            while (crate::studio_vfs::is_bg_loading() || !crate::studio_vfs::is_loaded()) && waited < 300 {
+            while crate::studio_vfs::awaiting_bundle() && waited < 300 {
                 crate::studio_vfs::sleep_ms(50).await;
                 waited += 1;
                 if crate::studio_vfs::read_uri(id).is_some() {
@@ -1344,6 +1347,12 @@ fn wasm_queue_fetch(
     client: Option<SharedClient>,
     on_done: Box<dyn FnOnce(Result<(), String>)>,
 ) {
+    // PreloadAsync also calls this pipeline directly. End a miss immediately
+    // instead of queuing a browser cache request and a cloud retry.
+    if crate::offline::enabled() {
+        on_done(Err(offline_unavailable(a.id)));
+        return;
+    }
     use rustudio_account::web::web_http::{
         self, BatchItemResult,
     };
@@ -2926,6 +2935,11 @@ fn opted_in_file(id: &str) -> Option<PathBuf> {
 /// CreateEditableImageAsync, GetWaveformAsync, AudioAnalyzer, raycasts and
 /// unions against a mesh). Checked before any cache keyed by id (#16).
 pub fn place_content_allowed(id: &str, running: bool) -> bool {
+    if crate::offline::enabled() {
+        // Nexa edits execute Luau before Play. Apply the same folder boundary
+        // there, even when the caller previously enabled unrestricted files.
+        return !is_local_path(id) || opted_in_file(id).is_some();
+    }
     !running || !is_local_path(id) || local_content_opt_in() || opted_in_file(id).is_some()
 }
 
@@ -3158,7 +3172,9 @@ fn web_image_known(key: &str, disk: &Path) -> Option<Fetch> {
         Some(None) => return Some(Fetch::Pending),
         None => {}
     }
-    let b = std::fs::read(disk).ok().filter(|b| !b.is_empty())?;
+    let Some(b) = std::fs::read(disk).ok().filter(|b| !b.is_empty()) else {
+        return crate::offline::enabled().then(|| Fetch::Unavailable(crate::offline::MESSAGE.into()));
+    };
     let b = Arc::new(b);
     map.insert(key.to_string(), Some(Ok(b.clone())));
     Some(Fetch::Ready(b))
@@ -4188,7 +4204,7 @@ impl AssetStore {
         }
         #[cfg(target_arch = "wasm32")]
         if id.starts_with("rbxasset://") || id.starts_with("rbxlocaltheme://") {
-            if crate::studio_vfs::is_bg_loading() || !crate::studio_vfs::is_loaded() {
+            if crate::studio_vfs::awaiting_bundle() {
                 return Fetch::Pending;
             }
             if id.starts_with("rbxasset://sounds/") && crate::studio_vfs::ensure_sounds_loading() {

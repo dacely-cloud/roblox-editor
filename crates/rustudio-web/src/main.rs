@@ -4,6 +4,9 @@
 //! On native targets, starts a matching desktop `eframe` window so
 //! `cargo check --workspace` and local UI iteration work seamlessly.
 
+#[cfg(all(target_arch = "wasm32", feature = "preview", not(feature = "editor")))]
+mod preview;
+
 #[cfg(target_arch = "wasm32")]
 static WASM_MAIN_STARTED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
@@ -44,8 +47,6 @@ unsafe extern "C" {
 
 #[cfg(target_arch = "wasm32")]
 fn main() {
-    use wasm_bindgen::JsCast as _;
-
     // Run C++ static constructors (Luau FFlags, libc++, etc.) exactly once,
     // before marking main started so any ctor clock query returns 0 without
     // touching JS imports prematurely.
@@ -54,6 +55,17 @@ fn main() {
     }
     WASM_MAIN_STARTED.store(true, std::sync::atomic::Ordering::Relaxed);
 
+    #[cfg(feature = "editor")]
+    {
+        initialize_editor();
+        start_web_editor(web_options());
+    }
+    #[cfg(all(feature = "preview", not(feature = "editor")))]
+    preview::initialize();
+}
+
+#[cfg(all(target_arch = "wasm32", feature = "editor"))]
+fn initialize_editor() {
     console_error_panic_hook::set_once();
     // Also surface panics in #loading_overlay (creating one if startup already
     // finished and removed the boot overlay) so panics never leave a silent black canvas.
@@ -122,7 +134,11 @@ fn main() {
         "web",
         std::env::consts::ARCH,
     );
+}
 
+#[cfg(target_arch = "wasm32")]
+fn web_options() -> (eframe::WebOptions, bool, bool) {
+    use wasm_bindgen::JsCast as _;
     let mut web_options = eframe::WebOptions::default();
     let search_str = web_sys::window()
         .and_then(|w| w.location().search().ok())
@@ -240,6 +256,12 @@ fn main() {
         });
     }
 
+    (web_options, is_xbox_boot, is_mobile_gpu_boot)
+}
+
+#[cfg(all(target_arch = "wasm32", feature = "editor"))]
+fn start_web_editor((web_options, is_xbox_boot, is_mobile_gpu_boot): (eframe::WebOptions, bool, bool)) {
+    use wasm_bindgen::JsCast as _;
     wasm_bindgen_futures::spawn_local(async move {
         let document = web_sys::window()
             .expect("no browser window")
@@ -498,7 +520,7 @@ fn main() {
     });
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "editor"))]
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -511,4 +533,10 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(|cc| Ok(Box::new(rustudio_web::WebShellApp::new(cc)))),
     )
+}
+
+#[cfg(all(not(target_arch = "wasm32"), not(feature = "editor")))]
+fn main() {
+    eprintln!("The embedded preview requires wasm32-unknown-unknown.");
+    std::process::exit(1);
 }

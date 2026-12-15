@@ -1,0 +1,170 @@
+//! Offline Nexa viewport. Only the standalone player is linked into this build.
+//! The embedding page owns controls and validates the message sender and file.
+use rustudio_core::{doc::Document, time::Instant};
+use rustudio_engine::{runtime::RunMode, theme};
+use rustudio_player::{game::Game, keys::PhysicalKeys};
+use wasm_bindgen::prelude::*;
+
+pub fn initialize() {
+    rustudio_core::offline::enable();
+    rustudio_engine::audio::set_muted_global(true);
+    console_error_panic_hook::set_once();
+}
+
+#[wasm_bindgen]
+pub struct Preview {
+    runner: eframe::WebRunner,
+}
+
+#[wasm_bindgen]
+impl Preview {
+    #[wasm_bindgen(constructor)]
+    pub fn new() -> Preview {
+        Preview {
+            runner: eframe::WebRunner::new(),
+        }
+    }
+
+    pub async fn start(
+        &self,
+        canvas: web_sys::HtmlCanvasElement,
+        stopped: js_sys::Function,
+    ) -> Result<(), JsValue> {
+        let (options, _, _) = super::web_options();
+        self.runner
+            .start(
+                canvas,
+                options,
+                Box::new(move |cc| {
+                    rustudio_engine::ti::install(&cc.egui_ctx);
+                    theme::apply(&cc.egui_ctx);
+                    let mut game = Game::new(cc.wgpu_render_state.clone());
+                    game.allow_multi_window = false;
+                    game.keep_game_settings = false;
+                    game.show_core_gui = false;
+                    Ok(Box::new(Player {
+                        game,
+                        stopped,
+                        context: cc.egui_ctx.clone(),
+                        loaded: false,
+                        started: Instant::now(),
+                        last_frame: Instant::now(),
+                    }))
+                }),
+            )
+            .await
+    }
+
+    pub fn load(&self, name: String, bytes: Vec<u8>) -> Result<(), JsValue> {
+        let mut app = self.player()?;
+        if app.loaded {
+            return Err("Open a fresh preview for a different place.".into());
+        }
+        let place = Document::from_place_bytes_owned(bytes, name)
+            .map_err(|_| JsValue::from_str("Rustudio could not decode this place."))?;
+        app.game.doc = place;
+        if !app.game.use_saved_camera() {
+            app.game.frame_all();
+        }
+        app.loaded = true;
+        app.context.request_repaint();
+        Ok(())
+    }
+
+    pub fn play(&self, restart: bool) -> Result<(), JsValue> {
+        let mut app = self.player()?;
+        if !app.loaded {
+            return Err("Load a place before starting a test.".into());
+        }
+        if restart {
+            app.stop();
+        }
+        if !app.game.is_playing() {
+            app.game.start_play(RunMode::Play, &mut (), true, None);
+            if !app.game.is_playing() {
+                return Err("Rustudio could not start this place.".into());
+            }
+            app.started = Instant::now();
+            app.last_frame = app.started;
+        }
+        app.context.request_repaint();
+        Ok(())
+    }
+
+    pub fn stop(&self) -> Result<(), JsValue> {
+        self.player()?.stop();
+        Ok(())
+    }
+
+    pub fn destroy(&self) {
+        if let Ok(mut app) = self.player() {
+            app.stop();
+        }
+        self.runner.destroy();
+    }
+}
+
+impl Preview {
+    fn player(&self) -> Result<std::cell::RefMut<'_, Player>, JsValue> {
+        self.runner
+            .app_mut()
+            .ok_or_else(|| "The player is unavailable. Reopen the preview.".into())
+    }
+}
+
+struct Player {
+    game: Game,
+    stopped: js_sys::Function,
+    context: egui::Context,
+    loaded: bool,
+    started: Instant,
+    last_frame: Instant,
+}
+
+impl Player {
+    fn stop(&mut self) {
+        if self.game.is_playing() {
+            self.game.stop_play(&mut ());
+        }
+        self.game.phys.clear();
+        self.context.request_repaint();
+    }
+}
+
+impl eframe::App for Player {
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
+    }
+
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        if self.game.play_game_input() && ctx.memory(|memory| memory.focused().is_none()) {
+            PhysicalKeys::keep_tab_for_game(raw);
+        }
+        self.game.phys.ingest(raw);
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
+        if !self.loaded {
+            return;
+        }
+        let now = Instant::now();
+        let dt = now.duration_since(self.last_frame).as_secs_f32();
+        self.last_frame = now;
+        let game = &mut self.game;
+        game.frame_no += 1;
+        game.poll_assets();
+        if game.is_playing() {
+            game.play_tick(&self.context, game.play_step(dt), &mut (), true, false);
+            if !game.is_playing() {
+                let _ = self.stopped.call0(&JsValue::NULL);
+            }
+        }
+        game.game_keys(&self.context, true);
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(theme::bg()))
+            .show(ui, |ui| game.player_viewport(ui, self.started));
+        if game.is_playing() {
+            self.context.request_repaint();
+        }
+    }
+}

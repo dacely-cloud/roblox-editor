@@ -125,7 +125,7 @@ pub enum CookieSource {
 }
 
 fn keyring_disabled() -> bool {
-    std::env::var_os("RUSTUDIO_NO_KEYRING").is_some()
+    crate::offline::enabled() || std::env::var_os("RUSTUDIO_NO_KEYRING").is_some()
 }
 
 /// Sessions older builds stored with `secret-tool` (attributes `service
@@ -369,6 +369,9 @@ fn explicit_cookie(path: &Path) -> Result<Option<(Cookie, CookieSource)>> {
 }
 
 fn read_cookie_file(path: &Path) -> Result<Option<Cookie>> {
+    if crate::offline::enabled() {
+        return Ok(None);
+    }
     let Ok(meta) = std::fs::metadata(path) else {
         return Ok(None);
     };
@@ -399,6 +402,9 @@ fn read_cookie_file(path: &Path) -> Result<Option<Cookie>> {
 /// with the same file lost to whatever the keyring held (the file was seen),
 /// and silently signed in as the keyring's account instead.
 pub fn load_cookie(allow_file: bool) -> Result<Option<(Cookie, CookieSource)>> {
+    if crate::offline::enabled() {
+        return Ok(None);
+    }
     if let Some(uid) = std::env::var("RUSTUDIO_ACCOUNT_ID")
         .ok()
         .and_then(|s| s.trim().parse::<u64>().ok())

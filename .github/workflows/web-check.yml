@@ -50,6 +50,10 @@ jobs:
           mv ~/.local/wasi-sdk-34.0-x86_64-linux ~/.local/wasi-sdk
       - name: Check rustudio-web (wasm32-unknown-unknown)
         run: WASI_SDK_PATH="$HOME/.local/wasi-sdk" cargo check -p rustudio-web --target wasm32-unknown-unknown --locked
+      - name: Check the isolated Nexa player and its iframe protocol
+        run: |
+          WASI_SDK_PATH="$HOME/.local/wasi-sdk" cargo check -p rustudio-web --target wasm32-unknown-unknown --locked --no-default-features --features preview
+          node --test scripts/nexa-preview.test.mjs
       - name: Guard against wasm32 runtime panics
         run: python3 tools/web/check-wasm-panics.py
       - name: Test Team Create UDP, Web MCP, and Realtime WS relays

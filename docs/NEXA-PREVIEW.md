@@ -1,0 +1,70 @@
+# Nexa embedded playtest
+
+Dacely's fork builds a separate offline browser player from Rustudio's
+`Game`, Luau runtime and GPU renderer. The default `rustudio-web` feature
+continues to run the full editor. The preview build leaves out the editor,
+plugins, Studio account restoration, MCP, proxy and CDN boot sequence.
+
+## Build and serve
+
+Install the Rust WASM target and WASI SDK as described in [WEB.md](WEB.md).
+Use the wasm-bindgen CLI version matching Cargo.lock (currently 0.2.130).
+
+```sh
+scripts/build-nexa-preview.sh
+node --test scripts/nexa-preview.test.mjs
+CHROME=google-chrome node checks/nexa-preview/check.mjs
+```
+
+The browser check runs Chromium headless with SwiftShader on two ephemeral
+loopback origins. It checks for a red part created in Luau after preloading an
+unavailable asset, animation, restart, pixel-identical restoration on Stop,
+and no requests beyond the static files. Pass a binary conversion of
+`checks/nexa-preview/play.rbxlx` as its first argument to exercise .rbxl.
+
+Serve only `dist/preview/` at `/preview/` on a dedicated, cookieless origin.
+Set `VITE_RUSTUDIO_PREVIEW_ORIGIN` in the Nexa site build to that origin.
+For development, `python3 -m http.server 4843 --bind 127.0.0.1 --directory dist`
+serves a local build. Use HTTPS in production. Keep the five files together
+when deploying, with JS module MIME types and `application/wasm` for the
+WASM file. Revalidate the stable names on each visit. Compress on the server
+if possible. Preserve [GPLv3](../LICENSE), upstream credits and corresponding
+source when distributing the build.
+
+Set an HTTP `Content-Security-Policy: frame-ancestors https://your-chat-origin`
+header using the real embedding origin. The page sets its own restrictive
+content policy. Use an iframe with `referrerpolicy="origin"` and
+`sandbox="allow-scripts allow-same-origin allow-pointer-lock"`. The player
+checks the immediate parent window and the referrer's exact origin. A web
+parent must be HTTPS or loopback HTTP and separate from the player. Desktop
+embeds use `#windows` for `https://nervachat.localhost` or `#desktop` for
+`nervachat://localhost`, since custom webviews can lack a referrer.
+Use one frame per place revision and discard the frame on error or close.
+
+## Message protocol
+
+Both directions require `channel: "nexa.roblox.preview.v1"`. The host must
+check both `event.source === frame.contentWindow` and the expected preview
+origin, and always set that exact target origin when sending messages.
+
+| Host action | Player reply | Effect |
+| --- | --- | --- |
+| Load `/preview/index.html` | `ready` | GPU and player initialized |
+| `{type: "load", name, bytes}` | `loaded` | Transfer an ArrayBuffer with its base filename. Display the initial scene without running place scripts. |
+| `{type: "play"}` | `playing` | Run scripts and game input |
+| `{type: "restart"}` | `playing` | Stop and run a new Play session |
+| `{type: "stop"}` | `stopped` | Restore the original scene |
+| Any failure | `{type: "error", message}` | Close or recreate the iframe |
+
+Wait for each reply before the next command. A session ending inside the game
+also sends `stopped`. Only .rbxl and .rbxlx up to 32 MiB are accepted. Binary
+headers are limited to 8,192 classes, 200,000 instances and 128 MiB of expanded
+chunks. The build caps WASM linear memory at 1 GiB. Complex places can still
+exhaust available browser memory or stall a frame. Keep a timeout and a way
+to discard the iframe from the host page.
+
+The player is silent. Place-authored scripts can run animations and effects
+using locally available data. Uncached remote content, Roblox CoreScript
+packs, Team Create, uploads, account services and publishing are unavailable.
+Use an authorized Studio connection for online operations. Rustudio's
+[engine compatibility limits](ENGINE-GAPS.md) apply.

@@ -746,6 +746,9 @@ impl From<ToolResult> for Step {
 impl crate::app::Editor {
     /// The MCP server's frame: settings, listening, calls, pending work.
     pub fn mcp_tick(&mut self, ctx: &egui::Context) {
+        if rustudio_core::offline::enabled() {
+            return;
+        }
         let keep = crate::layout_store::enabled(&self.harness);
         self.mcp.init(keep);
         #[cfg(not(target_arch = "wasm32"))]

@@ -68,20 +68,34 @@ pub fn start_with_env(
 /// `{"ok": true, "values": [...]}` or `{"ok": false, "error": "..."}`.
 /// None while it is still running (yielded).
 pub fn poll(lua: &Lua, id: u64) -> Option<J> {
+    let sink = match completion(lua, id)? {
+        Ok(sink) => sink,
+        Err(error) => return Some(json!({ "ok": false, "error": error })),
+    };
+    let n = sink.raw_get::<i64>("n").unwrap_or(0).max(0) as usize;
+    let values: Option<Table> = sink.raw_get("values").ok();
+    let list: Vec<Value> = (1..=n).map(|i| values.as_ref().and_then(|t| t.raw_get(i).ok()).unwrap_or(Value::Nil)).collect();
+    Some(json!({ "ok": true, "values": list.iter().map(|v| to_json(lua, v, 0, &mut Vec::new())).collect::<Vec<_>>() }))
+}
+
+/// Consume completion without walking the returned object graph. File edits
+/// only need the chunk's status, even if it returned a large shared table.
+pub fn poll_status(lua: &Lua, id: u64) -> Option<Result<(), String>> {
+    Some(completion(lua, id)?.map(|_| ()))
+}
+
+fn completion(lua: &Lua, id: u64) -> Option<Result<Table, String>> {
     let sink: Table = lua.named_registry_value(&key(id)).ok()?;
     if !sink.raw_get::<bool>("done").unwrap_or(false) {
         return None;
     }
     let _ = lua.unset_named_registry_value(&key(id));
-    let ok = sink.raw_get::<bool>("ok").unwrap_or(false);
-    let n = sink.raw_get::<i64>("n").unwrap_or(0).max(0) as usize;
-    let values: Option<Table> = sink.raw_get("values").ok();
-    let list: Vec<Value> = (1..=n).map(|i| values.as_ref().and_then(|t| t.raw_get(i).ok()).unwrap_or(Value::Nil)).collect();
-    if ok {
-        Some(json!({ "ok": true, "values": list.iter().map(|v| to_json(lua, v, 0, &mut Vec::new())).collect::<Vec<_>>() }))
+    if sink.raw_get::<bool>("ok").unwrap_or(false) {
+        Some(Ok(sink))
     } else {
-        let error = list.first().map(|v| display(lua, v)).unwrap_or_else(|| "error".into());
-        Some(json!({ "ok": false, "error": error }))
+        let error = sink.raw_get::<Table>("values").and_then(|t| t.raw_get::<Value>(1))
+            .map(|v| display(lua, &v)).unwrap_or_else(|_| "error".into());
+        Some(Err(error))
     }
 }
 

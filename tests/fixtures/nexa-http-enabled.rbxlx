@@ -1,0 +1,12 @@
+<roblox version="4">
+  <Item class="HttpService" referent="RBX0">
+    <Properties>
+      <bool name="HttpEnabled">true</bool>
+    </Properties>
+  </Item>
+  <Item class="Workspace" referent="RBX1">
+    <Properties>
+      <string name="Name">Workspace</string>
+    </Properties>
+  </Item>
+</roblox>

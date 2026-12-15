@@ -94,18 +94,23 @@ impl QuickView {
 
 impl Account {
     pub fn new() -> Self {
+        let offline = rustudio_core::offline::enabled();
         let (tx, rx) = channel();
         Account {
             open: false,
             profile: None,
-            config: None,
+            config: offline.then(|| AccountConfig { signed_out: true, ..Default::default() }),
             client: Arc::new(Mutex::new(None)),
-            state: SessionState::Checking(None),
+            state: if offline {
+                SessionState::SignedOut(rustudio_core::offline::MESSAGE.into())
+            } else {
+                SessionState::Checking(None)
+            },
             source: None,
             tx,
             rx,
             jobs: 0,
-            restored: false,
+            restored: offline,
             avatar: None,
             avatar_requested: false,
             avatar_loading: false,
@@ -533,6 +538,9 @@ impl Account {
     }
 
     fn check_session(&mut self) {
+        if rustudio_core::offline::enabled() {
+            return;
+        }
         self.state = SessionState::Checking(None);
         #[cfg(not(target_arch = "wasm32"))]
         {

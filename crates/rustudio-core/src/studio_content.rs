@@ -97,6 +97,9 @@ const BG_INSTALL_RETRY_COOLDOWN: std::time::Duration = std::time::Duration::from
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn spawn_background_install_if_missing() {
+    if crate::offline::enabled() {
+        return;
+    }
     fetch_classic_oof_once();
     if std::env::var_os("RUSTUDIO_NO_STUDIO_FETCH").is_some() {
         return;
@@ -474,6 +477,7 @@ pub fn fetch_classic_oof_once() {
     static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     // (RUSTUDIO_NO_STUDIO_FETCH or the rustudio option turns it off)
     if cfg!(test)
+        || crate::offline::enabled()
         || !crate::rustudio_settings::classic_death_sound_fetch()
         || classic_oof().is_file()
         || STARTED.swap(true, std::sync::atomic::Ordering::AcqRel)
@@ -605,6 +609,7 @@ pub fn install(_progress: &dyn Fn(&str)) -> Result<String, String> {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn install(progress: &dyn Fn(&str)) -> Result<String, String> {
+    crate::offline::require_online().map_err(|e| e.to_string())?;
     let agent = agent();
     let v: serde_json::Value = serde_json::from_slice(&get(&agent, VERSION_URL, None)?)
         .map_err(|e| format!("version answer: {e}"))?;

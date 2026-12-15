@@ -1,0 +1,261 @@
+//! One offline edit transaction per process. No editor, plugins, play scripts,
+//! GPU, account or startup diagnostics. See docs/NEXA-EDIT.md.
+
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+
+use rbx_dom_weak::types::Ref;
+use rustudio_core::doc::{DocKind, Document};
+use rustudio_core::log::Level;
+use rustudio_engine::runtime::{describe_error, security, RunMode, Runtime, World};
+use rustudio_player::luau_eval;
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use crate::mcp::{clip_text, tree};
+
+const REQUEST_BYTES: usize = 1024 * 1024;
+const FILE_BYTES: usize = 128 * 1024 * 1024;
+const MAX_EDIT_FRAMES: usize = 600;
+
+// Luau's allocator cannot see the decoded DOM, terrain, or serialized
+// content. Bound the dedicated Linux worker before reading untrusted files.
+// Preserve tighter limits inherited from the host and never write core dumps.
+#[cfg(target_os = "linux")]
+fn bound_process() -> Result<(), String> {
+    for (resource, cap) in [(libc::RLIMIT_CORE, 0), (libc::RLIMIT_AS, 3 * 1024 * 1024 * 1024)] {
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: Both calls use a valid, initialized rlimit for this process.
+        if unsafe { libc::getrlimit(resource, &mut limit) } != 0 {
+            return Err(format!("Read worker limits: {}", io::Error::last_os_error()));
+        }
+        limit.rlim_cur = limit.rlim_cur.min(cap);
+        if unsafe { libc::setrlimit(resource, &limit) } != 0 {
+            return Err(format!("Set worker limits: {}", io::Error::last_os_error()));
+        }
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Import {
+    path: PathBuf,
+    parent: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Request {
+    input: Option<PathBuf>,
+    output: Option<PathBuf>,
+    script: Option<String>,
+    #[serde(default)]
+    imports: Vec<Import>,
+    depth: Option<usize>,
+}
+
+fn bounded_read(reader: impl Read, remaining: &mut usize) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    reader
+        .take(*remaining as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    *remaining = remaining.checked_sub(bytes.len()).ok_or("byte limit exceeded")?;
+    Ok(bytes)
+}
+
+fn check_path(path: &Path, kind: DocKind) -> Result<bool, String> {
+    if !path.is_absolute() {
+        return Err("Use absolute file paths".into());
+    }
+    match Document::kind_for(path) {
+        Some((found, xml)) if found == kind => Ok(xml),
+        _ if kind == DocKind::Place => Err("Expected a .rbxl or .rbxlx place".into()),
+        _ => Err("Expected a .rbxm or .rbxmx model".into()),
+    }
+}
+
+fn read(path: &Path, kind: DocKind, remaining: &mut usize) -> Result<Vec<u8>, String> {
+    check_path(path, kind)?;
+    let metadata = fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if !metadata.is_file() || metadata.len() > *remaining as u64 {
+        return Err("Expected regular files totaling at most 128 MiB".into());
+    }
+    let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    bounded_read(file, remaining)
+}
+
+/// Never truncate an input in place, including when the write fails.
+fn save(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if bytes.len() > FILE_BYTES {
+        return Err("Saved place would exceed 128 MiB".into());
+    }
+    let tmp = path.with_file_name(format!(".nexa-edit-{}.tmp", std::process::id()));
+    let mut options = File::options();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&tmp).map_err(|e| format!("Stage output: {e}"))?;
+    let result = file.write_all(bytes).and_then(|_| file.sync_data());
+    drop(file);
+    result.and_then(|_| fs::rename(&tmp, path)).map_err(|e| {
+        let _ = fs::remove_file(tmp);
+        format!("Save place: {e}")
+    })
+}
+
+fn edit(doc: Document, script: &str) -> Result<(Document, Vec<(Level, String)>), String> {
+    let rt = Runtime::new()?;
+    rt.lua
+        .set_memory_limit(128 * 1024 * 1024)
+        .map_err(|e| describe_error(&e))?;
+    rt.install_side().map_err(|e| describe_error(&e))?;
+    let mut world = World::new(doc, RunMode::Edit);
+    world.script_timeout = Some(10.0);
+    rt.enter(world);
+    rt.bind_globals().map_err(|e| describe_error(&e))?;
+    luau_eval::start_with_env(&rt.lua, script, 1, security::COMMAND, "=nexa", |_| Ok(()))?;
+    rt.dispatch();
+    for frame in 0..=MAX_EDIT_FRAMES {
+        if let Some(done) = luau_eval::poll_status(&rt.lua, 1) {
+            done?;
+            let mut world = rt.leave();
+            if let Some((_, message)) = world.output.iter().find(|(level, _)| *level == Level::Error) {
+                return Err(message.clone());
+            }
+            let mut doc = world.doc.take().ok_or("Edit runtime lost its document")?;
+            doc.commit_pending_script_changes("Nexa edit");
+            return Ok((doc, world.output));
+        }
+        if frame < MAX_EDIT_FRAMES {
+            rt.edit_frame(1.0 / 60.0, false);
+        }
+    }
+    Err("Script did not finish within 600 edit frames".into())
+}
+
+// Keep the complete envelope under 64 KiB, counting JSON escaping.
+fn append(items: &mut Vec<Value>, remaining: &mut usize, item: Value) -> bool {
+    let cost = item.to_string().len() + 1;
+    if cost > *remaining {
+        return false;
+    }
+    *remaining -= cost;
+    items.push(item);
+    true
+}
+
+/// True if all requested rows fit. Depth is bounded before descending.
+fn list(doc: &Document, root: Ref, depth: usize, items: &mut Vec<Value>, remaining: &mut usize) -> bool {
+    if depth == 0 {
+        return true;
+    }
+    let Some(parent) = doc.dom.get_by_ref(root) else {
+        return false;
+    };
+    for &r in parent.children() {
+        let Some(i) = doc.dom.get_by_ref(r) else { return false };
+        if items.len() == 256 || i.name.len() > 4096 || i.class.as_str().len() > 256 {
+            return false;
+        }
+        let item = json!({"path": tree::path(doc, r), "class": i.class.as_str(), "children": i.children().len()});
+        if !append(items, remaining, item) || !list(doc, r, depth - 1, items, remaining) {
+            return false;
+        }
+    }
+    true
+}
+
+fn execute(req: Request) -> Result<Value, String> {
+    let depth = req.depth.unwrap_or(3);
+    if depth > 16 || req.imports.len() > 32 {
+        return Err("Use depth 0–16 and at most 32 imports".into());
+    }
+    let xml = req
+        .output
+        .as_deref()
+        .map(|path| check_path(path, DocKind::Place))
+        .transpose()?;
+    let mut remaining = FILE_BYTES;
+    let mut doc = if let Some(path) = req.input {
+        let bytes = read(&path, DocKind::Place, &mut remaining)?;
+        Document::from_place_bytes_owned(
+            bytes,
+            path.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+        )?
+    } else {
+        let mut doc = Document::empty();
+        doc.ensure_services();
+        doc
+    };
+    doc.ensure_current_camera();
+    for import in req.imports {
+        let parent = match import.parent {
+            None => doc.workspace().ok_or("Missing Workspace")?,
+            Some(path) if path.trim().is_empty() || path.len() > 4096 => return Err("Invalid parent path".into()),
+            Some(path) => tree::resolve(&doc, &path)?,
+        };
+        let bytes = read(&import.path, DocKind::Model, &mut remaining)?;
+        if doc.try_paste(&bytes, parent, "Nexa import")?.is_empty() {
+            return Err(format!("{} contains no insertable objects", import.path.display()));
+        }
+    }
+    let (doc, lines) = match req.script {
+        Some(script) => edit(doc, &script)?,
+        None => (doc, Vec::new()),
+    };
+    let instances = doc.dom.descendants().skip(1).count();
+    let mut tree = Vec::new();
+    let mut tree_bytes = 40 * 1024;
+    let mut truncated = !list(&doc, doc.dom.root_ref(), depth, &mut tree, &mut tree_bytes);
+    let mut output = Vec::new();
+    let mut output_bytes = 20 * 1024;
+    for (level, mut text) in lines {
+        truncated |= text.len() > 4096 || text == "Offline console output truncated";
+        clip_text(&mut text, 4096);
+        if !append(&mut output, &mut output_bytes, json!(format!("{level:?}: {text}"))) {
+            truncated = true;
+            break;
+        }
+    }
+    if let (Some(path), Some(xml)) = (&req.output, xml) {
+        save(path, &doc.encode_all(xml)?)?;
+    }
+    Ok(json!({"ok": true, "instances": instances, "tree": tree,
+        "output": output, "truncated": truncated, "saved": req.output.is_some()}))
+}
+
+fn transaction() -> Result<Value, String> {
+    #[cfg(target_os = "linux")]
+    bound_process()?;
+    if std::env::args_os().len() != 2 {
+        return Err("--nexa-edit takes no other arguments".into());
+    }
+    let mut remaining = REQUEST_BYTES;
+    let bytes = bounded_read(io::stdin().lock(), &mut remaining)?;
+    let request = serde_json::from_slice(&bytes).map_err(|e| format!("Invalid edit request: {e}"))?;
+    execute(request)
+}
+
+pub fn run() -> i32 {
+    rustudio_core::offline::enable();
+    let (reply, status) = match transaction() {
+        Ok(result) => (result, 0),
+        Err(mut error) => {
+            clip_text(&mut error, 4096);
+            (json!({"ok": false, "error": error}), 1)
+        }
+    };
+    if writeln!(io::stdout().lock(), "{reply}").is_err() {
+        return 1;
+    }
+    status
+}

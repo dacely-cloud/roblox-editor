@@ -5,6 +5,8 @@ Rustudio compiles to `wasm32-unknown-unknown` (WebGPU / WebGL2) and runs in desk
 - **Hosted instance:** <https://web.rustudio.org>
 - **Self-hosted release:** download `rustudio-web.tar.gz` from [GitHub Releases](https://github.com/rustudio-org/rustudio/releases)
 
+For Dacely's standalone offline player, see [Nexa embedded playtest](NEXA-PREVIEW.md).
+
 ## Quick Start (Self-Hosting from Release)
 
 Requirements: **Node.js 20+**, **Python 3** (optional: `python3-pil` for smaller PBR material textures).

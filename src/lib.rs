@@ -85,6 +85,8 @@ pub mod drafts_panel;
 pub mod live_drafts;
 pub mod live_sync;
 pub mod mcp;
+#[cfg(not(target_arch = "wasm32"))]
+mod nexa_edit;
 pub mod assistant;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod file_sync;
@@ -167,6 +169,8 @@ rustudio — edit Roblox places (.rbxl/.rbxlx) and models (.rbxm/.rbxmx)
 usage: rustudio [FILE] [--demo] [--play] [--screenshot OUT.png] [--self-test OUT.json]
                 [--bench OUT.json [--seconds N]]
 
+  --nexa-edit          offline edit transaction, JSON on stdin and stdout
+                       (see docs/NEXA-EDIT.md)
   FILE                 open a place or model on start
   --demo               start with the sample scene
   --open-roblox ID|URL open a place from Roblox (place id, roblox.com/games/… or
@@ -574,6 +578,23 @@ pub fn run_android(android_app: android_activity::AndroidApp) -> eframe::Result<
 /// command or a harness run (`src/main.rs` calls this).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn run() -> eframe::Result<()> {
+    if std::env::args_os().nth(1).is_some_and(|a| a == "--nexa-edit") {
+        std::process::exit(nexa_edit::run());
+    }
+    // Dedicated Nexa workers use file I/O and local Play only. Check before
+    // dispatching any tool subcommand, loading plugins or starting services.
+    let offline = rustudio_core::offline::enabled();
+    if offline {
+        if std::env::args().nth(1).is_some_and(|a| a == "mcp")
+            || std::env::args().any(|a| matches!(a.as_str(),
+                "--play-host" | "--play-connect" | "--open-roblox" | "--team-create"
+                | "--roblox-picker" | "--install-studio-content" | "--plugin"
+                | "--installed-plugin" | "--plugins-dir" | "--addon" | "--with-addons"))
+        {
+            eprintln!("{}", rustudio_core::offline::MESSAGE);
+            std::process::exit(2);
+        }
+    }
     // `rustudio mcp`: the stdio MCP bridge to the open windows (src/mcp/
     // bridge.rs). No window, nothing else on stdout.
     {
@@ -653,7 +674,7 @@ pub fn run() -> eframe::Result<()> {
         rustudio_account::session::set_place_context(p);
     }
     // Plugin store commands (src/plugin_store/cli.rs), no window.
-    {
+    if !offline {
         let argv: Vec<String> = std::env::args().collect();
         if let Some(code) = plugin_store::cli::run(&argv) {
             std::process::exit(code);
@@ -851,10 +872,10 @@ pub fn run() -> eframe::Result<()> {
     let mut plugin_files: Vec<PathBuf> = Vec::new();
     let mut installed_plugins: Vec<(u64, PathBuf)> = Vec::new();
     let mut plugin_dirs: Vec<PathBuf> = Vec::new();
-    let mut no_plugins = false;
+    let mut no_plugins = offline;
     let mut addon_dirs: Vec<PathBuf> = Vec::new();
     let mut with_addons = false;
-    let mut no_addons = false;
+    let mut no_addons = offline;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -1304,6 +1325,10 @@ pub fn run() -> eframe::Result<()> {
             _ => open = Some(PathBuf::from(a)),
         }
     }
+    if offline && !headless {
+        eprintln!("Nexa offline workers require --headless, --no-render or --nexa-edit");
+        std::process::exit(2);
+    }
     if headless && !no_ui {
         eprintln!("--headless / --no-render: only with --no-ui (or --play-only); the editor's own UI needs a window");
         std::process::exit(2);
@@ -1472,6 +1497,13 @@ pub fn run() -> eframe::Result<()> {
             },
             move |ctx, rs| app::RustudioApp::new_in(ctx, rs, None, open, harness, demo),
             app::RustudioApp::frame,
+            |app, ctx, last| {
+                let playing = app.ed.game.is_playing() && app.ed.harness.run.play_game_time.is_some();
+                if playing && last {
+                    app.ed.finish_run(ctx, "video");
+                }
+                playing
+            },
         );
         rustudio_core::telemetry::flush();
         drain_render_thread();

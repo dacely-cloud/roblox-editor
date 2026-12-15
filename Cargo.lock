@@ -4922,6 +4922,8 @@ dependencies = [
  "rfd",
  "rustudio",
  "rustudio-core",
+ "rustudio-engine",
+ "rustudio-player",
  "rustudio-render",
  "wasm-bindgen",
  "wasm-bindgen-futures",

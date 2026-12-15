@@ -1,0 +1,168 @@
+// Run from the checkout after scripts/build-nexa-preview.sh. No npm install needed.
+import assert from 'node:assert/strict';
+import {spawn} from 'node:child_process';
+import {once} from 'node:events';
+import {createReadStream} from 'node:fs';
+import {access, mkdtemp, readFile, rm} from 'node:fs/promises';
+import {createServer} from 'node:http';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {setTimeout as pause} from 'node:timers/promises';
+
+const base = new URL('../../dist/preview/', import.meta.url);
+const assets = new Map([
+  ['index.html', 'text/html'], ['preview.css', 'text/css'],
+  ['preview.js', 'text/javascript'], ['player.js', 'text/javascript'],
+  ['player_bg.wasm', 'application/wasm'],
+]);
+for (const name of assets.keys()) await access(new URL(name, base));
+const binary = process.argv[2];
+const place = await readFile(binary ?? new URL('./play.rbxlx', import.meta.url));
+assert.ok(place.length < 64 * 1024, 'Use the test place or its binary conversion');
+const profile = await mkdtemp(join(tmpdir(), 'nexa-preview-'));
+const servers = [];
+async function listen(handler) {
+  const server = createServer(handler).listen(0, '127.0.0.1');
+  servers.push(server);
+  await once(server, 'listening');
+  return 'http://127.0.0.1:' + server.address().port;
+}
+
+// Chromium's test pipe carries NUL-delimited JSON and needs no listening port.
+function browserSession(browser, onRequest) {
+  const pending = new Map();
+  let id = 0;
+  let input = '';
+  const fail = (error) => {
+    for (const {reject} of pending.values()) reject(error);
+    pending.clear();
+  };
+  browser.on('error', fail);
+  browser.on('exit', () => fail(new Error('Browser exited')));
+  browser.stdio[4].setEncoding('utf8').on('data', chunk => {
+    input += chunk;
+    let end;
+    while ((end = input.indexOf('\0')) !== -1) {
+      const message = JSON.parse(input.slice(0, end));
+      input = input.slice(end + 1);
+      if (message.method === 'Network.requestWillBeSent') onRequest(message.params.request.url);
+      const callback = pending.get(message.id);
+      if (!callback) continue;
+      pending.delete(message.id);
+      if (message.error) callback.reject(new Error(message.error.message));
+      else callback.resolve(message.result);
+    }
+  });
+  return (method, params = {}, sessionId) => new Promise((resolve, reject) => {
+    pending.set(++id, {resolve, reject});
+    browser.stdio[3].write(JSON.stringify({id, method, params, sessionId}) + '\0');
+  });
+}
+
+async function verify(browser, host, origin) {
+  const requests = [];
+  const send = browserSession(browser, url => requests.push(url.slice(0, 180)));
+  const {targetId} = await send('Target.createTarget', {url: 'about:blank'});
+  const {sessionId} = await send('Target.attachToTarget', {targetId, flatten: true});
+  const call = (method, params) => send(method, params, sessionId);
+  const evaluate = async expression => {
+    const {result, exceptionDetails} = await call('Runtime.evaluate', {expression, returnByValue: true, awaitPromise: true});
+    if (exceptionDetails) throw new Error(exceptionDetails.text);
+    return result.value;
+  };
+  await call('Network.enable');
+  await call('Page.navigate', {url: host + '/'});
+  async function expect(type) {
+    for (let i = 0; i < 180; i++) {
+      await pause(250);
+      const message = await evaluate('window.messages?.shift()');
+      if (message) {
+        assert.equal(message.type, type, message.message);
+        return;
+      }
+    }
+    throw new Error('Timed out waiting for ' + type);
+  }
+  async function command(type, reply) {
+    await evaluate('window.sendCommand(' + JSON.stringify(type) + ')');
+    await expect(reply);
+  }
+  async function screenshot() {
+    await pause(1500);
+    return (await call('Page.captureScreenshot', {
+      format: 'png', clip: {x: 0, y: 0, width: 600, height: 400, scale: 1}
+    })).data;
+  }
+  // Read the screenshot in Chromium. The fixture's red part exists only
+  // after Luau has resumed from an offline PreloadAsync for an unknown ID.
+  async function hasRedPart(png) {
+    return evaluate(`(async () => {
+      const bytes = Uint8Array.from(atob('${png}'), c => c.charCodeAt(0));
+      const image = await createImageBitmap(new Blob([bytes], {type: 'image/png'}));
+      const context = new OffscreenCanvas(image.width, image.height).getContext('2d');
+      context.drawImage(image, 0, 0);
+      const pixels = context.getImageData(0, 0, image.width, image.height).data;
+      image.close();
+      let red = 0;
+      for (let i = 0; i < pixels.length; i += 4) {
+        if (pixels[i] > 100 && pixels[i + 1] < 75 && pixels[i + 2] < 75) red++;
+      }
+      return red > 300;
+    })()`);
+  }
+  await expect('ready');
+  await command('load', 'loaded');
+  const original = await screenshot();
+  await command('play', 'playing');
+  const playing = await screenshot();
+  assert.ok(!await hasRedPart(original) && await hasRedPart(playing), 'Luau must create the red part during Play');
+  assert.ok(await screenshot() !== playing, 'Animated scene must progress');
+  await command('restart', 'playing');
+  assert.ok(await hasRedPart(await screenshot()), 'Restart must run the place again');
+  await command('stop', 'stopped');
+  assert.ok(await screenshot() === original, 'Stop must restore the original scene');
+  assert.deepEqual(new Set(requests), new Set([host + '/', ...Array.from(assets.keys(), name => origin + '/preview/' + name)]));
+  console.log('Cross-origin Rustudio load, animation, restart, restore and offline checks passed.');
+}
+
+let browser;
+let watchdog;
+try {
+  const origin = await listen((request, response) => {
+    const name = request.url.slice('/preview/'.length);
+    if (!assets.has(name)) return response.writeHead(404).end();
+    response.setHeader('Content-Type', assets.get(name));
+    createReadStream(new URL(name, base)).pipe(response);
+  });
+  const host = await listen((_, response) => {
+    response.setHeader('Content-Type', 'text/html');
+    response.end(`<!doctype html><body style="margin:0"><script>
+      window.messages = [];
+      const channel = 'nexa.roblox.preview.v1';
+      window.addEventListener('message', event => {
+        if (event.source === frames[0] && event.origin === '${origin}' && event.data?.channel === channel)
+          messages.push(event.data);
+      });
+      window.sendCommand = type => {
+        const command = {channel, type};
+        if (type === 'load') {
+          command.name = 'play.${binary ? 'rbxl' : 'rbxlx'}';
+          command.bytes = Uint8Array.from(atob('${place.toString('base64')}'), c => c.charCodeAt(0)).buffer;
+        }
+        frames[0].postMessage(command, '${origin}', command.bytes ? [command.bytes] : []);
+      };
+    </script><iframe width="600" height="400" style="border:0" referrerpolicy="origin"
+      sandbox="allow-same-origin allow-scripts allow-pointer-lock" src="${origin}/preview/index.html"></iframe>`);
+  });
+  browser = spawn(process.env.CHROME ?? 'google-chrome', [
+    '--headless', '--disable-background-networking', '--enable-unsafe-swiftshader',
+    '--use-angle=swiftshader', '--remote-debugging-pipe', '--user-data-dir=' + profile, 'about:blank'
+  ], {stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe']});
+  watchdog = setTimeout(() => browser.kill(), 120_000);
+  await verify(browser, host, origin);
+} finally {
+  clearTimeout(watchdog);
+  for (const server of servers) server.close();
+  if (browser?.kill()) await once(browser, 'close');
+  await rm(profile, {recursive: true, force: true, maxRetries: 5});
+}

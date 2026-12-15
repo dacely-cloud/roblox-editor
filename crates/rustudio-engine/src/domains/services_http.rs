@@ -92,29 +92,7 @@ pub fn studio_headers(mut h: Vec<(String, String)>, place_id: i64) -> Vec<(Strin
 }
 
 pub fn start(req: Request) -> u64 {
-    let id = NEXT.fetch_add(1, Ordering::Relaxed);
-    #[cfg(target_arch = "wasm32")]
-    {
-        wasm_bindgen_futures::spawn_local(async move {
-            let r = run_wasm(req, false).await;
-            done().lock().unwrap().insert(id, r);
-        });
-        return id;
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-    std::thread::Builder::new()
-        .name("rustudio-http".into())
-        .spawn(move || {
-            let r = {
-                let _p = rustudio_core::profiler::scope("http_request", rustudio_core::profiler::Cat::Network);
-                run(req)
-            };
-            done().lock().unwrap().insert(id, r);
-        })
-        .ok();
-    id
-    }
+    dispatch(req, false)
 }
 
 /// Synthetic 200 OK JSON answers for internal Studio/CoreScript requests
@@ -234,33 +212,45 @@ fn local_test_user_response(req: &Request) -> Option<Response> {
 /// `HttpRbxApiService`). Uses the signed-in Roblox session (cookie + CSRF) for
 /// `*.roblox.com` URLs when signed in, falling back to unauthenticated HTTP.
 pub fn start_internal(req: Request) -> u64 {
+    dispatch(req, true)
+}
+
+fn dispatch(req: Request, internal: bool) -> u64 {
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
-    if let Some(resp) = local_test_user_response(&req) {
-        done().lock().unwrap().insert(id, Ok(resp));
+    if internal {
+        if let Some(resp) = local_test_user_response(&req) {
+            done().lock().unwrap().insert(id, Ok(resp));
+            return id;
+        }
+    }
+    if rustudio_core::offline::enabled() {
+        done().lock().unwrap().insert(id, Err(rustudio_core::offline::MESSAGE.into()));
         return id;
     }
     #[cfg(target_arch = "wasm32")]
-    {
-        wasm_bindgen_futures::spawn_local(async move {
-            let r = run_wasm(req, true).await;
-            done().lock().unwrap().insert(id, r);
-        });
-        return id;
-    }
+    wasm_bindgen_futures::spawn_local(async move {
+        let r = run_wasm(req, internal).await;
+        done().lock().unwrap().insert(id, r);
+    });
     #[cfg(not(target_arch = "wasm32"))]
     {
-    std::thread::Builder::new()
-        .name("rustudio-http-internal".into())
-        .spawn(move || {
+        let (worker, scope) = if internal {
+            ("rustudio-http-internal", "http_internal")
+        } else {
+            ("rustudio-http", "http_request")
+        };
+        let spawned = std::thread::Builder::new().name(worker.into()).spawn(move || {
             let r = {
-                let _p = rustudio_core::profiler::scope("http_internal", rustudio_core::profiler::Cat::Network);
-                run_internal(req)
+                let _p = rustudio_core::profiler::scope(scope, rustudio_core::profiler::Cat::Network);
+                if internal { run_internal(req) } else { run(req) }
             };
             done().lock().unwrap().insert(id, r);
-        })
-        .ok();
-    id
+        });
+        if spawned.is_err() {
+            done().lock().unwrap().insert(id, Err("HttpError: Unknown".into()));
+        }
     }
+    id
 }
 
 #[cfg(target_arch = "wasm32")]

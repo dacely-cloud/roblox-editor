@@ -1,0 +1,149 @@
+//! Exercise the worker process, including offline defaults and transaction boundaries.
+
+use serde_json::{json, Value};
+use std::fs;
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(label: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("rustudio-edit-{}-{label}", std::process::id()));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+
+    fn run(&self, request: Value, success: bool) -> Value {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_rustudio"))
+            .arg("--nexa-edit")
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("RUSTUDIO_NEXA_OFFLINE")
+            .env("HOME", &self.0)
+            .current_dir(&self.0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(request.to_string().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.stdout.len() <= 65536);
+        assert_eq!(out.status.success(), success, "{out:?}");
+        let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(reply["ok"], success);
+        if !success {
+            assert!(!reply["error"].as_str().unwrap().is_empty());
+        }
+        reply
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn creates_edits_imports_and_saves_without_playing() {
+    let tmp = Scratch::new("roundtrip");
+    let binary = tmp.0.join("scene.rbxl");
+    let xml = tmp.0.join("scene.rbxlx");
+    let prop = tmp.0.join("prop.rbxmx");
+    fs::write(
+        &prop,
+        r#"<roblox version="4"><Item class="Model" referent="RBX1"><Properties><string name="Name">Bench</string></Properties></Item></roblox>"#,
+    )
+    .unwrap();
+    let create = r#"
+        assert(game:GetService("RunService"):IsEdit())
+        local part = Instance.new("Part")
+        part.Name = "Lamp"
+        part.Anchored = true
+        part.Parent = workspace
+        Instance.new("ParticleEmitter", part).Rate = 23
+        local anim = Instance.new("KeyframeSequence", game:GetService("ReplicatedStorage"))
+        anim.Name = "Greeting"
+        Instance.new("Keyframe", anim).Time = 0.25
+        local program = Instance.new("Script", game:GetService("ServerScriptService"))
+        program.Name = "Runtime"
+        program.Source = "error('play only')"
+        task.wait()
+        print("edited", part.Name)
+    "#;
+    let reply = tmp.run(json!({"output": binary, "script": create}), true);
+    assert_eq!(reply["saved"], true);
+    assert!(reply["output"].to_string().contains("edited"));
+    assert!(reply["tree"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row["path"] == "Workspace.Lamp.ParticleEmitter"));
+    let modify = r#"
+        assert(workspace.Lamp.ParticleEmitter.Rate == 23)
+        assert(workspace.Lamp.Bench:IsA("Model"))
+        assert(game.ReplicatedStorage.Greeting.Keyframe.Time == 0.25)
+        assert(game.ServerScriptService.Runtime.Source == "error('play only')")
+        workspace.Lamp.Name = "Lantern"
+    "#;
+    tmp.run(
+        json!({
+            "input": binary, "output": xml, "script": modify,
+            "imports": [{"path": prop, "parent": "Workspace.Lamp"}]
+        }),
+        true,
+    );
+    let reply = tmp.run(
+        json!({"input": xml, "script": "assert(workspace.Lantern.Bench)", "depth": 0}),
+        true,
+    );
+    assert_eq!(reply["saved"], false);
+    assert_eq!(reply["tree"], json!([]));
+    assert!(reply["instances"].as_u64().unwrap() > 4);
+}
+
+#[test]
+fn errors_leave_destination_intact() {
+    let tmp = Scratch::new("fail");
+    let path = tmp.0.join("scene.rbxl");
+    fs::write(&path, b"original").unwrap();
+    for request in [
+        json!({"output": path, "script": "Instance.new('Part', workspace) error('abort')"}),
+        json!({"output": path, "script": "this is invalid Luau"}),
+        json!({"output": path, "script": "task.wait(60)"}),
+        json!({"output": path, "input": "relative.rbxl"}),
+        json!({"output": path, "imports": [{"path": path}]}),
+        json!({"output": path, "depth": 17}),
+        json!({"output": path, "unexpected": true}),
+    ] {
+        tmp.run(request, false);
+        assert_eq!(fs::read(&path).unwrap(), b"original");
+    }
+}
+
+#[test]
+fn caps_request_tree_console_and_return_expansion() {
+    let tmp = Scratch::new("caps");
+    tmp.run(json!({"script": " ".repeat(1024 * 1024)}), false);
+    let script = r#"
+        for n=1,300 do Instance.new("Folder", workspace).Name = tostring(n) end
+        local msg = string.rep("🌿", 2000)
+        for n=1,100 do print(msg) end
+        -- A small shared value whose expanded JSON would be huge.
+        local t = {}
+        for i=1,7 do t = table.create(100, t) end
+        return t
+    "#;
+    let reply = tmp.run(json!({"script": script}), true);
+    assert_eq!(reply["truncated"], true);
+    assert_eq!(reply["tree"].as_array().unwrap().len(), 256);
+    assert!(reply["output"].to_string().contains('🌿'));
+}

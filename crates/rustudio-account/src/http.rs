@@ -34,9 +34,21 @@ const CONNECTION_ATTEMPT_DELAY: Duration = Duration::from_millis(250);
 /// losing background attempts never linger indefinitely.
 const DEFAULT_ATTEMPT_CAP: Duration = Duration::from_secs(30);
 
+// The public client, session client and Studio content loader all use this
+// factory. Reject even anonymous requests before proxy selection or DNS.
+fn reject_offline(
+    _: ureq::http::Request<ureq::SendBody>,
+    _: ureq::middleware::MiddlewareNext,
+) -> Result<ureq::http::Response<ureq::Body>, Error> {
+    Err(Error::Io(io::Error::new(io::ErrorKind::PermissionDenied, crate::offline::MESSAGE)))
+}
+
 /// Builds a [`ureq::Agent`] using Happy Eyeballs TCP connection racing while
 /// keeping `ureq`'s CONNECT proxy support, rustls TLS, pooling, and timeouts.
 pub fn agent_with_config(config: Config) -> Agent {
+    if crate::offline::enabled() {
+        return Config::builder().middleware(reject_offline).build().into();
+    }
     let connector = ()
         .chain(ConnectProxyConnector::default())
         .chain(HappyEyeballsTcpConnector)

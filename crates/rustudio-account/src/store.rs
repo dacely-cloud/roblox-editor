@@ -338,6 +338,7 @@ pub struct PublishKeyStore;
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 impl PublishKeyStore {
     fn entry(user: &str) -> Result<keyring::Entry> {
+        crate::offline::require_online()?;
         entry(user)
     }
 

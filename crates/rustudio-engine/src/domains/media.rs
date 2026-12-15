@@ -826,7 +826,7 @@ fn start_load(id: &str, eager: bool) -> Got {
     }
     #[cfg(target_arch = "wasm32")]
     if id.starts_with("rbxasset://") || id.starts_with("rbxlocaltheme://") {
-        if rustudio_core::studio_vfs::is_bg_loading() || !rustudio_core::studio_vfs::is_loaded() {
+        if rustudio_core::studio_vfs::awaiting_bundle() {
             return Got::Pending(Load::Vfs(eager));
         }
         if id.starts_with("rbxasset://sounds/") && rustudio_core::studio_vfs::ensure_sounds_loading() {
@@ -900,7 +900,7 @@ fn poll_load(id: &str, l: Load) -> Got {
         Load::Vfs(eager) => {
             if let Some(b) = rustudio_core::studio_vfs::read_uri(id) {
                 decode(id, b, eager)
-            } else if rustudio_core::studio_vfs::is_bg_loading() || !rustudio_core::studio_vfs::is_loaded() {
+            } else if rustudio_core::studio_vfs::awaiting_bundle() {
                 Got::Pending(Load::Vfs(eager))
             } else {
                 Got::Failed(format!("{id}: not in loaded web Studio bundle"))
@@ -956,7 +956,7 @@ fn start_sound_len(id: &str, eager: bool) -> GotLen {
     }
     #[cfg(target_arch = "wasm32")]
     if id.starts_with("rbxasset://") || id.starts_with("rbxlocaltheme://") {
-        if rustudio_core::studio_vfs::is_bg_loading() || !rustudio_core::studio_vfs::is_loaded() {
+        if rustudio_core::studio_vfs::awaiting_bundle() {
             return GotLen::Pending(SoundLoad::Vfs(eager));
         }
         if id.starts_with("rbxasset://sounds/") && rustudio_core::studio_vfs::ensure_sounds_loading() {
@@ -994,7 +994,7 @@ fn poll_sound_len(id: &str, l: SoundLoad) -> GotLen {
         SoundLoad::Vfs(eager) => {
             if let Some(b) = rustudio_core::studio_vfs::read_uri(id) {
                 probe_len(id, b, eager)
-            } else if rustudio_core::studio_vfs::is_bg_loading() || !rustudio_core::studio_vfs::is_loaded() {
+            } else if rustudio_core::studio_vfs::awaiting_bundle() {
                 GotLen::Pending(SoundLoad::Vfs(eager))
             } else {
                 GotLen::Failed

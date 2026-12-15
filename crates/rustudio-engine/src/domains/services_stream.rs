@@ -234,6 +234,10 @@ pub fn start(req: Request, repaint: Option<egui::Context>) -> u64 {
     let (tx, rx) = mpsc::channel();
     let cancel = Arc::new(Cancel::default());
     table().lock().unwrap().insert(id, Entry { events: VecDeque::new(), repaint, tx, cancel: cancel.clone(), done: false, closing: false });
+    if rustudio_core::offline::enabled() {
+        push(id, Event::Error(0, rustudio_core::offline::MESSAGE.into()));
+        return id;
+    }
     #[cfg(target_arch = "wasm32")]
     {
         let _ = (req, rx);

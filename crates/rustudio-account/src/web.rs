@@ -75,6 +75,7 @@ pub mod web_http {
         body: Option<&[u8]>,
         extra_headers: &[(&str, &str)],
     ) -> Result<WebResp> {
+        crate::offline::require_online()?;
         let win = web_sys::window().ok_or_else(|| Error("no browser window".into()))?;
         let fn_val = js_sys::Reflect::get(&win, &JsValue::from_str("__rswRbxFetch"))
             .map_err(|_| Error("__rswRbxFetch bridge missing".into()))?;
@@ -1174,6 +1175,7 @@ pub mod store {
     const PREFIX: &str = "rustudio_rbx_sec_";
 
     fn storage() -> Option<web_sys::Storage> {
+        crate::offline::require_online().ok()?;
         web_sys::window().and_then(|w| w.local_storage().ok().flatten())
     }
 

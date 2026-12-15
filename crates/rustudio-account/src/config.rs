@@ -59,6 +59,7 @@ impl AccountConfig {
     /// Loads the config. A file from before the cookie session (with an
     /// `[oauth]` table: client id, scopes) is rewritten without it.
     pub fn load() -> Result<Self> {
+        crate::offline::require_online()?;
         #[cfg(target_arch = "wasm32")]
         {
             if let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
@@ -101,6 +102,7 @@ impl AccountConfig {
     }
 
     pub fn save(&self) -> Result<()> {
+        crate::offline::require_online()?;
         let body = toml::to_string_pretty(self)?;
         #[cfg(target_arch = "wasm32")]
         {

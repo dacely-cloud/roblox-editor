@@ -207,12 +207,22 @@ pub fn is_bg_loading() -> bool {
     BG_LOADING.load(Ordering::Acquire) > 0
 }
 
+/// Missing files can only arrive if this instance is loading a bundle.
+/// The preview can run with no Studio installation or background loader.
+#[cfg(target_arch = "wasm32")]
+pub fn awaiting_bundle() -> bool {
+    !crate::offline::enabled() && (is_bg_loading() || !is_loaded())
+}
+
 /// On `wasm32`, lazily starts a one-time CDN download of `content-sounds.zip`
 /// (plus classic Oof) if a `rbxasset://sounds/*` asset is requested after boot
 /// and wasn't present in the loaded pack (e.g. mobile browsers that skipped
 /// `studio-extra.pack.gz`). Returns `true` if a load is now in flight.
 #[cfg(target_arch = "wasm32")]
 pub fn ensure_sounds_loading() -> bool {
+    if crate::offline::enabled() {
+        return false;
+    }
     static SOUNDS_STARTED: AtomicBool = AtomicBool::new(false);
     if SOUNDS_STARTED.swap(true, Ordering::AcqRel) {
         return is_bg_loading();
@@ -234,6 +244,9 @@ pub fn ensure_sounds_loading() -> bool {
 /// pack. Returns `true` if a load is now in flight.
 #[cfg(target_arch = "wasm32")]
 pub fn ensure_svg_textures_loading() -> bool {
+    if crate::offline::enabled() {
+        return false;
+    }
     // On mobile and console browsers (iOS Safari ~1 GB Jetsam cap, Xbox Edge
     // SRA sandbox), skip downloading and unpacking the 7,473-file desktop
     // ribbon SVG zip (~73 MB WASM heap) unless the user explicitly opted into
@@ -686,6 +699,7 @@ pub async fn sleep_ms(ms: u32) {
 /// reuses that in-flight promise so the asset pack downloads in parallel with WASM.
 #[cfg(target_arch = "wasm32")]
 pub async fn fetch_url_bytes(url: &str) -> Result<Vec<u8>, String> {
+    crate::offline::require_online().map_err(|e| e.to_string())?;
     use wasm_bindgen::JsCast as _;
     use wasm_bindgen_futures::JsFuture;
 

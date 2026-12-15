@@ -1,3 +1,12 @@
+## Dacely fork for Nexa
+
+Modified by Dacely on 2026-12-15. This GPLv3 fork of
+[upstream Rustudio](https://github.com/rustudio-org/rustudio) adds
+[offline editing](docs/NEXA-EDIT.md), [Play and MP4 recording](docs/DEVELOPING.md)
+and an [isolated WebAssembly previewer](docs/NEXA-PREVIEW.md).
+Run `rustudio --nexa-capabilities` to verify the worker contract.
+The editor and credits below describe the upstream project.
+
 <p align="center">
   <img src="assets/icons/rustudio-256.png" width="128" alt="rustudio icon">
 </p>

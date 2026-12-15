@@ -1,0 +1,49 @@
+# Offline place authoring
+
+The Dacely fork adds `rustudio --nexa-edit`. Each invocation reads a single JSON
+object from standard input through EOF. It executes one transaction without
+opening a window or using a GPU. The process enables Nexa offline mode itself
+before loading data. It starts no plugins and does not play the place.
+
+```sh
+rustudio --nexa-edit <<'JSON'
+{
+  "output": "/tmp/lamp.rbxl",
+  "script": "local p = Instance.new('Part', workspace) p.Name = 'Lamp' p.Anchored = true p.Position = Vector3.new(0,6,0) Instance.new('PointLight', p) print(p:GetFullName())",
+  "depth": 3
+}
+JSON
+```
+
+All fields are optional. Extra fields cause errors.
+
+| Field | Contract |
+| --- | --- |
+| `input` | Absolute path to a local `.rbxl` or `.rbxlx` file. Without it the worker creates an empty place with services and a camera. |
+| `imports` | Up to 32 objects with an absolute `path` to a local `.rbxm` or `.rbxmx` and an optional `parent` instance path such as `Workspace.Map`. The default is Workspace. The worker imports in order before running the script. |
+| `script` | Luau command run in the edit DataModel. Use `print` or `warn` to inspect values. The worker discards return values. |
+| `output` | Absolute path to a `.rbxl` or `.rbxlx` destination in an existing directory. After a successful edit, a same-directory rename replaces the destination. Omit to inspect or dry-run edits in memory. |
+| `depth` | Tree depth from the DataModel, 0–16, default 3. Set 0 to omit rows. |
+
+The worker uses the same command identity and edit event loop as a Studio
+command, with a 128 MiB Luau heap and a 10-second script timeout per resume.
+Commands may yield for up to 600 edit frames at 60 Hz. Wait in the main
+command for required asynchronous work. Processing ends when that command
+returns. Scripts inserted into the DataModel can run later during Play.
+Use a separate Play invocation to test them.
+
+Successful calls exit 0 and write one JSON object with `ok: true`, `saved`,
+`instances` (descendants excluding the DataModel), `tree` (rows containing
+`path`, `class`, and direct child count `children`), `output` (console lines)
+and `truncated`. The reply fits in 64 KiB. The tree has at most 256 rows
+and 40 KiB. Console output has a 20 KiB response budget and clips lines over
+4 KiB. When either budget clips data, `truncated` is true. Request a shallower
+tree or print a more specific query to inspect a large scene.
+
+Errors exit 1 and return `{"ok":false,"error":"..."}`. The request limit is
+1 MiB, with a 128 MiB aggregate input file budget and a 128 MiB saved place
+limit. File sizes do not bound the decoded DOM or host allocations. On Linux
+the worker caps its address space at 3 GiB and preserves stricter inherited
+limits. The caller owns workspace path authorization, process isolation and
+wall-time limits. Treat abnormal termination or a missing reply as failure
+and clean up the transaction directory if the worker was forcibly terminated.

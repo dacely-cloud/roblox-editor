@@ -72,6 +72,7 @@ async fn fetch_cors_once(
     url: &str,
     range: Option<(u64, u64)>,
 ) -> Result<(Vec<u8>, Option<u64>), String> {
+    crate::offline::require_online().map_err(|e| e.to_string())?;
     let win = web_sys::window().ok_or_else(|| "no browser window".to_string())?;
     let init = web_sys::RequestInit::new();
     init.set_method("GET");
@@ -131,6 +132,7 @@ async fn fetch_cors(url: &str, range: Option<(u64, u64)>) -> Result<(Vec<u8>, Op
 }
 
 async fn fetch_head_length_once(url: &str) -> Result<u64, String> {
+    crate::offline::require_online().map_err(|e| e.to_string())?;
     let win = web_sys::window().ok_or_else(|| "no browser window".to_string())?;
     let init = web_sys::RequestInit::new();
     init.set_method("HEAD");

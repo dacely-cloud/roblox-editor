@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 pub struct Connection { socket: WebSocket<MaybeTlsStream<TcpStream>>, next: u64 }
 impl Connection {
     pub fn connect(session: &Session, context: Context) -> Result<Self> {
+        crate::offline::require_online()?;
         let mut request=format!("wss://csm.roblox.com/v1/router/?id=&universeId={}",context.universe).into_client_request().map_err(|_|Error::new("MessagingService: Invalid connection context"))?;
         for (key,value) in [("Cookie",session.cookie().header()),("X-Roblox-ChannelType","Test".into()),("Roblox-Place-Id",context.place.to_string()),("Roblox-Universe-Id",context.universe.to_string()),("Roblox-Game-Id",String::new()),("Roblox-Job-Signature",String::new()),("accessKey",String::new()),("User-Agent","RobloxStudio/WinInet RobloxApp/0.744.0.7441077 (GlobalDist; RobloxDirectDownload)".into())] {
             request.headers_mut().insert(tungstenite::http::HeaderName::from_bytes(key.as_bytes()).unwrap(),value.parse().map_err(|_|Error::new("MessagingService: Invalid context header"))?);

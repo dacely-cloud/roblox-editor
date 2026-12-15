@@ -1,0 +1,279 @@
+//! Nexa's silent MP4 export. Only the offscreen player opts in. The caller
+//! supplies a new file in its private staging directory and owns cancellation
+//! of the process group and that directory if it kills the player.
+use std::env;
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+
+const MAX_BYTES: u64 = 128 * 1024 * 1024;
+
+pub(super) struct Request {
+    path: PathBuf,
+    size: [u32; 2],
+    frames: u32,
+    fps: u32,
+}
+
+impl Request {
+    pub(super) fn from_env(size: [u32; 2], render: bool, dt: Option<f32>) -> Result<Option<Self>, String> {
+        let Some(path) = env::var_os("RUSTUDIO_NEXA_VIDEO") else {
+            return Ok(None);
+        };
+        if !render {
+            return Err("video requires --headless rendering".into());
+        }
+        let number = |name| {
+            env::var(name)
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .ok_or_else(|| format!("expected an integer in {name}"))
+        };
+        let request = Request {
+            path: path.into(),
+            size,
+            frames: number("RUSTUDIO_NEXA_FRAMES")?,
+            fps: number("RUSTUDIO_NEXA_FPS")?,
+        };
+        request.validate(dt)?;
+        Ok(Some(request))
+    }
+
+    fn validate(&self, dt: Option<f32>) -> Result<(), String> {
+        if !self.path.is_absolute() || !self.path.extension().is_some_and(|s| s.eq_ignore_ascii_case("mp4")) {
+            return Err("expected an absolute .mp4 output path".into());
+        }
+        let [w, h] = self.size;
+        if self.size.iter().any(|n| !(16..=1920).contains(n) || n % 2 != 0) || w * h > 1920 * 1080 {
+            return Err("video requires even dimensions from 16 to 1920 and at most 1920×1080 pixels".into());
+        }
+        if !(1..=60).contains(&self.fps) || dt != Some((1.0 / self.fps as f64) as f32) {
+            return Err("expected --fixed-dt <fps>hz matching RUSTUDIO_NEXA_FPS (1–60)".into());
+        }
+        if !(1..=1800).contains(&self.frames) || self.frames > self.fps * 60 {
+            return Err("video requires 1–1800 frames and at most 60 seconds".into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn start(self, format: &str) -> Result<Encoder, String> {
+        // Create exclusively before spawning. Giving FFmpeg an already-open
+        // file also keeps the pathname out of its URL and protocol parser.
+        let file = File::create_new(&self.path).map_err(|e| format!("creating new video: {e}"))?;
+        let [w, h] = self.size;
+        let mut encoder = Encoder {
+            request: self,
+            child: None,
+            written: 0,
+            keep: false,
+        };
+        let child = Command::new("ffmpeg")
+            .args([
+                "-nostdin",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "rawvideo",
+                "-pixel_format",
+                format,
+            ])
+            .args([
+                "-video_size",
+                &format!("{w}x{h}"),
+                "-framerate",
+                &encoder.request.fps.to_string(),
+                "-i",
+                "pipe:0",
+            ])
+            .args([
+                "-an", "-c:v", "libx264", "-threads", "2", "-preset", "veryfast", "-crf", "18",
+            ])
+            .args(["-maxrate", "12M", "-bufsize", "12M", "-pix_fmt", "yuv420p", "-bf", "0"])
+            .args([
+                "-movflags",
+                "+frag_keyframe+empty_moov+default_base_moof",
+                "-f",
+                "mp4",
+                "-fs",
+                &MAX_BYTES.to_string(),
+                "pipe:1",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(file)
+            .spawn()
+            .map_err(|e| format!("starting ffmpeg: {e}"))?;
+        encoder.child = Some(child);
+        Ok(encoder)
+    }
+}
+
+pub(super) struct Encoder {
+    request: Request,
+    child: Option<Child>,
+    written: u32,
+    keep: bool,
+}
+
+impl Encoder {
+    pub(super) fn last_frame(&self) -> bool {
+        self.written + 1 == self.request.frames
+    }
+
+    /// Strip wgpu's row padding without allocating an intermediate image.
+    /// The pipe provides backpressure, even if encoding falls behind Play.
+    pub(super) fn write(&mut self, bytes: &[u8], stride: usize) -> Result<(), String> {
+        let [w, h] = self.request.size;
+        let row = w as usize * 4;
+        if self.written >= self.request.frames || stride < row || stride.checked_mul(h as usize) != Some(bytes.len()) {
+            return Err("unexpected video frame or GPU readback size".into());
+        }
+        let pipe = self
+            .child
+            .as_mut()
+            .and_then(|c| c.stdin.as_mut())
+            .ok_or("ffmpeg input closed")?;
+        let result = if stride == row {
+            pipe.write_all(bytes)
+        } else {
+            bytes
+                .chunks_exact(stride)
+                .try_for_each(|line| pipe.write_all(&line[..row]))
+        };
+        result.map_err(|e| format!("writing frame {} to ffmpeg: {e}", self.written + 1))?;
+        self.written += 1;
+        Ok(())
+    }
+
+    pub(super) fn finish(mut self) -> Result<(), String> {
+        if self.written != self.request.frames {
+            return Err(format!(
+                "Play ended after {} of {} frames",
+                self.written, self.request.frames
+            ));
+        }
+        // wait() closes stdin first, flushing delayed frames and MP4 metadata.
+        let status = self
+            .child
+            .as_mut()
+            .ok_or("missing ffmpeg")?
+            .wait()
+            .map_err(|e| format!("waiting for ffmpeg: {e}"))?;
+        self.child = None;
+        if !status.success() {
+            return Err(format!("ffmpeg failed with {status}"));
+        }
+        let len = fs::metadata(&self.request.path)
+            .map_err(|e| format!("checking video: {e}"))?
+            .len();
+        if !(1..=MAX_BYTES).contains(&len) {
+            return Err("empty or oversized video".into());
+        }
+        let probe = Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-threads",
+                "2",
+                "-select_streams",
+                "v:0",
+                "-count_frames",
+            ])
+            .args(["-show_entries", "stream=nb_read_frames", "-of", "csv=p=0"])
+            .arg(&self.request.path)
+            .stdin(Stdio::null())
+            .stderr(Stdio::inherit())
+            .output()
+            .map_err(|e| format!("starting ffprobe: {e}"))?;
+        let frames = std::str::from_utf8(&probe.stdout)
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok());
+        if !probe.status.success() || frames != Some(self.written) {
+            return Err(format!("ffprobe could not verify all {} video frames", self.written));
+        }
+        self.keep = true;
+        Ok(())
+    }
+}
+
+impl Drop for Encoder {
+    fn drop(&mut self) {
+        if let Some(child) = self.child.as_mut() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        if !self.keep {
+            let _ = fs::remove_file(&self.request.path);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample(case: &str) -> Request {
+        Request {
+            path: env::temp_dir().join(format!("rustudio-video-{}-{case}.mp4", std::process::id())),
+            size: [18, 16],
+            frames: 3,
+            fps: 30,
+        }
+    }
+
+    #[test]
+    fn enforce_export_budget_and_clock() {
+        let dt = Some(1.0 / 30.0);
+        let mut request = sample("validate");
+        assert!(request.validate(dt).is_ok());
+        assert!(request.validate(None).is_err());
+        assert!(request.validate(Some(1.0 / 60.0)).is_err());
+        for size in [[15, 16], [17, 16], [1920, 1082], [16, u32::MAX]] {
+            request.size = size;
+            assert!(request.validate(dt).is_err());
+        }
+        request.size = [1080, 1920];
+        request.frames = 1800;
+        assert!(request.validate(dt).is_ok());
+        request.frames += 1;
+        assert!(request.validate(dt).is_err());
+        request.frames = 1800;
+        request.fps = 24;
+        assert!(request.validate(Some(1.0 / 24.0)).is_err());
+        request.frames = 0;
+        assert!(request.validate(Some(1.0 / 24.0)).is_err());
+    }
+
+    #[test]
+    fn never_overwrite_existing_output() {
+        let request = sample("existing");
+        let path = request.path.clone();
+        File::create_new(&path).unwrap().write_all(b"preserved").unwrap();
+        assert!(request.start("rgba").is_err());
+        let data = fs::read(&path).unwrap();
+        fs::remove_file(path).unwrap();
+        assert_eq!(data, b"preserved");
+    }
+
+    #[test]
+    #[ignore = "requires ffmpeg with libx264 and ffprobe"]
+    fn stream_padded_frames_and_remove_short_export() {
+        let request = sample("padded");
+        let path = request.path.clone();
+        let mut encoder = request.start("rgba").unwrap();
+        for i in 0..3 {
+            assert_eq!(encoder.last_frame(), i == 2);
+            encoder.write(&[i * 80; 16 * 256], 256).unwrap();
+        }
+        encoder.finish().unwrap();
+        fs::remove_file(path).unwrap();
+
+        let request = sample("short");
+        let path = request.path.clone();
+        let mut encoder = request.start("bgra").unwrap();
+        encoder.write(&[0; 16 * 72], 72).unwrap();
+        assert!(encoder.finish().is_err());
+        assert!(!path.exists());
+    }
+}
