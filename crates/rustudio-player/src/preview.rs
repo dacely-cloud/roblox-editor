@@ -126,6 +126,7 @@ impl Drop for PreviewAssets {
 
 pub struct PreviewDocument {
     doc: Document,
+    standalone_clip: bool,
     kind: DocKind,
     assets: Vec<(u64, Vec<u8>)>,
     used: usize,
@@ -138,6 +139,7 @@ impl PreviewDocument {
         if !valid_envelope(&bytes) || (!assets.is_empty() && !rustudio_core::offline::enabled()) {
             return Err(Error::Invalid);
         }
+        let mut standalone_clip = false;
         let doc = match kind {
             DocKind::Place => {
                 let doc =
@@ -152,13 +154,19 @@ impl PreviewDocument {
                 let mut doc = stage(dom, title)?;
                 if let Some(rig) = mannequin {
                     clip::install(&mut doc, rig)?;
+                    standalone_clip = true;
                 }
                 doc
             }
         };
         // Reserve the header even when the game started as a plain document.
         let used = if assets.is_empty() { size + 16 } else { size };
-        Ok(Self { doc, kind, assets, used })
+        Ok(Self { doc, standalone_clip, kind, assets, used })
+    }
+
+    /// Only validated, script-free sequences receive the built-in playback rig.
+    pub fn is_standalone_clip(&self) -> bool {
+        self.standalone_clip
     }
 
     pub fn asset_count(&self) -> usize {

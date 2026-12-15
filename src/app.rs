@@ -259,7 +259,7 @@ const ASSET_RETRY_DELAYS_SECS: [u64; 5] = [2, 4, 8, 15, 30];
 
 pub struct Editor {
     #[cfg(not(target_arch = "wasm32"))]
-    model_preview: bool,
+    model_preview: Option<startup::ModelPreview>,
     pub game: Game,
     pub tool: Tool,
     /// Native tool active before entering `Tool::Lock`, restored on exit.
@@ -835,7 +835,7 @@ impl RustudioApp {
         }
         let mut ed = Box::new(Editor {
             #[cfg(not(target_arch = "wasm32"))]
-            model_preview: false,
+            model_preview: None,
             game: Game::new(render_state),
             dialogs: crate::file_dialog::Dialogs::new(egui_ctx.clone()),
             #[cfg(not(target_arch = "wasm32"))]
@@ -7395,7 +7395,7 @@ impl Editor {
     fn harness_tick(&mut self, ctx: &egui::Context) {
         if self.harness.run.start_play && self.game.viewport_rect.is_positive() && self.game.frame_no >= 2 && !self.place_loading() {
             self.harness.run.start_play = false;
-            self.start_harness_play();
+            self.start_harness_play(ctx);
             self.harness.run.play_started = Some(rustudio_core::sim_clock::now());
         }
         if let Some(reason) = self.harness.run.tick_before_shot(&mut self.game, self.last_work_ms) {

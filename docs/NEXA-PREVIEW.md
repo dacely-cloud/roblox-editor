@@ -210,8 +210,12 @@ are disabled in this workspace. Play runs the model scripts. Stop restores
 the original scene. These settings apply only to model previews.
 
 The filename selects the document kind in the browser. Send the original
-extension in the load message. A standalone KeyframeSequence needs a rig.
-To preview a clip, use the playable place exported with the matching rig.
+extension in the load message. A single script-free KeyframeSequence with
+standard R6 or R15 poses plays on a temporary matching body. Space or P
+toggles playback, the arrow keys step through the clip, R restarts and H
+toggles the timeline. Rendered VM captures wait for the track to start
+and begin with the timeline hidden. For a custom skeleton, send the place
+or model with its matching rig.
 
 ## Native desktop player
 
@@ -227,7 +231,7 @@ The first line of stdout is `NEXA_PLAYER_READY` after the first frame or
 `NEXA_PLAYER_NO_GPU` when no eligible adapter is available.
 If compatible hardware has too little memory to start, the first line is
 `NEXA_PLAYER_GPU_BUSY`. Close a graphics application and retry.
-A clip without a rig returns `NEXA_PLAYER_NEEDS_RIG`. Treat early exit,
+An unsupported standalone clip returns `NEXA_PLAYER_NEEDS_RIG`. Treat early exit,
 a missing response or a different line as a failed launch. After readiness the native
 player reports missing IDs on stdout as `NEXA_ASSET_MISS <decimal-id>`, one
 per line. Keep stdin open to add approved assets while playing. Write a

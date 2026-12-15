@@ -9,6 +9,13 @@ use rustudio_core::doc::{DocKind, Document};
 #[cfg(not(target_arch = "wasm32"))]
 use rustudio_player::preview::{self, PreviewDocument};
 
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy)]
+pub(super) enum ModelPreview {
+    Interactive,
+    ClipCapture,
+}
+
 impl Editor {
     pub(super) fn open_initial_path(&mut self, path: PathBuf) {
         #[cfg(not(target_arch = "wasm32"))]
@@ -19,7 +26,13 @@ impl Editor {
                 std::process::exit(2);
             });
             if let Some(preview) = document {
-                self.model_preview = preview.install(&mut self.game) == DocKind::Model;
+                let mode = if !self.harness.run.no_render && preview.is_standalone_clip() {
+                    ModelPreview::ClipCapture
+                } else {
+                    ModelPreview::Interactive
+                };
+                self.model_preview =
+                    (preview.install(&mut self.game) == DocKind::Model).then_some(mode);
                 return;
             }
         }
@@ -27,14 +40,17 @@ impl Editor {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn start_harness_play(&mut self) {
+    pub(super) fn start_harness_play(&mut self, ctx: &egui::Context) {
         let clients = rustudio_core::rustudio_settings::clients();
-        if self.model_preview {
+        if let Some(mode) = self.model_preview {
             if self.harness.start_play_multi.is_some() || clients > 1 {
                 eprintln!("Model previews use a single client. Import the model into a place to test multiple clients.");
                 std::process::exit(2);
             }
             preview::start(&mut self.game, DocKind::Model);
+            if matches!(mode, ModelPreview::ClipCapture) {
+                self.prepare_clip_capture(ctx);
+            }
         } else if let Some(n) = self
             .harness
             .start_play_multi
@@ -47,6 +63,31 @@ impl Editor {
         } else {
             self.start_play(rustudio_engine::runtime::RunMode::Play);
         }
+    }
+
+    /// Start the recording clock only after PreviewMotion has started the
+    /// track. Only a synthetic clip has this UI, never advance a user place.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn prepare_clip_capture(&mut self, ctx: &egui::Context) {
+        use rbx_dom_weak::{types::Variant, ustr};
+        use rustudio_engine::runtime::Side;
+
+        for _ in 0..60 {
+            self.play_tick(ctx, 1.0 / 60.0);
+            let Some(doc) = self.game.play_side_doc_mut(Side::Client) else {
+                continue;
+            };
+            let panel = doc
+                .find_child(doc.dom.root_ref(), "Players")
+                .and_then(|players| doc.find_named(players, "MotionReview"))
+                .and_then(|gui| doc.find_named(gui, "Timeline"));
+            if let Some(panel) = panel {
+                doc.set_prop_live(panel, ustr("Visible"), Variant::Bool(false));
+                return;
+            }
+        }
+        eprintln!("The animation preview did not start within 60 simulation ticks.");
+        std::process::exit(2);
     }
 }
 
