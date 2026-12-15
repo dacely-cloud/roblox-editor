@@ -75,7 +75,10 @@ test('desktop refuses software devices and unverifiable GL renderers', () => {
     }
     assert.equal(hardwareAdapter(backend, 'NVIDIA GeForce RTX', true), false);
     assert.equal(hardwareAdapter(backend, 'NVIDIA GeForce RTX', undefined), false);
-    for (const name of ['Apple M3', 'ANGLE (NVIDIA GeForce RTX)', 'Intel Iris', 'AMD Radeon']) {
+    assert.equal(hardwareAdapter(backend, 'Apple GPU', false, 'Linux x86_64'), false);
+    assert.equal(hardwareAdapter(backend, 'Apple GPU', false, 'Win32'), false);
+    assert.equal(hardwareAdapter(backend, 'Apple GPU', false, 'MacIntel'), true);
+    for (const name of ['ANGLE (NVIDIA GeForce RTX)', 'Intel Iris', 'AMD Radeon']) {
       assert.equal(hardwareAdapter(backend, name, false), true);
     }
   }

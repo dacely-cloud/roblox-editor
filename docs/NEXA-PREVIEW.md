@@ -50,7 +50,9 @@ The desktop frame checks the wgpu adapter used by the actual presentation
 surface before creating the game. WebGPU exposes fallback adapters through
 the CPU device type. For WebGL 2, the renderer must also identify a hardware
 vendor. Software rasterizers, missing renderers and unknown GL adapters fail
-before the host transfers place data. The host receives only the backend
+before the host transfers place data. Some WebKitGTK builds on Linux
+always report a masked Apple GPU, even on llvmpipe. Those builds require
+a working WebGPU adapter or a WebView that reports the real GL renderer. The host receives only the backend
 name in the ready message. It can offer download if GPU access is unavailable.
 The site retains its own browser policy. The two desktop tests above replace
 the pinned parent with a test loopback origin only in the test server response.

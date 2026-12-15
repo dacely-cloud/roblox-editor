@@ -85,9 +85,12 @@ function fromParent(event, origin) {
 // Desktop uses the GPU selected by wgpu for this canvas. WebGPU reports
 // fallback adapters through DeviceType::Cpu. WebGL also needs a renderer
 // check because some drivers label software contexts as "Other".
-function hardwareAdapter(backend, name, cpu) {
+function hardwareAdapter(backend, name, cpu, platform) {
   if (cpu !== false || typeof name !== 'string') return false;
   if (/swiftshader|llvmpipe|softpipe|swrast|software|basic render|\bwarp\b|lavapipe|\bcpu\b/i.test(name)) return false;
+  // WebKitGTK may mask llvmpipe as "Apple GPU" even with the major
+  // performance caveat flag. An Apple label on Linux is not GPU evidence.
+  if (/apple/i.test(name) && !/^Mac/.test(platform)) return false;
   if (backend === 'webgpu') return true;
   return backend === 'webgl2' &&
     /nvidia|geforce|quadro|tesla|intel|amd|radeon|apple|adreno|mali|powervr|vivante|broadcom|v3d/i.test(name);
@@ -122,7 +125,7 @@ async function boot(origin) {
     }
     await player.start(canvas, () => reply('stopped'), (backend, name, cpu) => {
       if (!desktop) return true;
-      if (!hardwareAdapter(backend, name, cpu)) {
+      if (!hardwareAdapter(backend, name, cpu, navigator.platform)) {
         fail('Desktop playtests require a hardware GPU. Enable acceleration or download the place.');
         return false;
       }
