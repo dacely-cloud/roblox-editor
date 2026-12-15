@@ -17,6 +17,10 @@ const assets = new Map([
 ]);
 for (const name of assets.keys()) await access(new URL(name, base));
 const binary = process.argv[2];
+const gpu = process.env.PREVIEW_GPU;
+const hardware = gpu === 'hardware';
+const desktop = hardware || gpu === 'reject-software';
+const script = await readFile(new URL('preview.js', base), 'utf8');
 const place = await readFile(binary ?? new URL('./play.rbxlx', import.meta.url));
 assert.ok(place.length < 64 * 1024, 'Use the test place or its binary conversion');
 const profile = await mkdtemp(join(tmpdir(), 'nexa-preview-'));
@@ -78,7 +82,7 @@ async function verify(browser, host, origin) {
       const message = await evaluate('window.messages?.shift()');
       if (message) {
         assert.equal(message.type, type, message.message);
-        return;
+        return type === 'ready' ? message.renderer : message.message;
       }
     }
     throw new Error('Timed out waiting for ' + type);
@@ -110,7 +114,17 @@ async function verify(browser, host, origin) {
       return red > 300;
     })()`);
   }
-  await expect('ready');
+  if (gpu === 'reject-software') {
+    assert.match(await expect('error'), /hardware GPU/);
+    console.log('Desktop refused SwiftShader before loading a place.');
+    return;
+  }
+  const renderer = await expect('ready');
+  if (hardware) {
+    assert.match(renderer, /^(webgpu|webgl2)$/);
+    const {gpu: device} = await send('SystemInfo.getInfo');
+    console.log('Desktop hardware renderer:', renderer, device.auxAttributes.glRenderer);
+  }
   await command('load', 'loaded');
   const original = await screenshot();
   await command('play', 'playing');
@@ -132,11 +146,16 @@ try {
     const name = request.url.slice('/preview/'.length);
     if (!assets.has(name)) return response.writeHead(404).end();
     response.setHeader('Content-Type', assets.get(name));
+    // Substitute just the test chat origin. Keep the real desktop GPU check,
+    // WASM and message protocol running inside the cross-origin sandbox.
+    if (name === 'preview.js' && desktop) {
+      return response.end(script.replace('nervachat://localhost', host));
+    }
     createReadStream(new URL(name, base)).pipe(response);
   });
   const host = await listen((_, response) => {
     response.setHeader('Content-Type', 'text/html');
-    response.end(`<!doctype html><body style="margin:0"><script>
+    response.end(`<!doctype html><link rel="icon" href="data:,"><body style="margin:0"><script>
       window.messages = [];
       const channel = 'nexa.roblox.preview.v1';
       window.addEventListener('message', event => {
@@ -152,11 +171,12 @@ try {
         frames[0].postMessage(command, '${origin}', command.bytes ? [command.bytes] : []);
       };
     </script><iframe width="600" height="400" style="border:0" referrerpolicy="origin"
-      sandbox="allow-same-origin allow-scripts allow-pointer-lock" src="${origin}/preview/index.html"></iframe>`);
+      sandbox="allow-same-origin allow-scripts allow-pointer-lock" src="${origin}/preview/index.html${desktop ? '#desktop' : ''}"></iframe>`);
   });
   browser = spawn(process.env.CHROME ?? 'google-chrome', [
-    '--headless', '--disable-background-networking', '--enable-unsafe-swiftshader',
-    '--use-angle=swiftshader', '--remote-debugging-pipe', '--user-data-dir=' + profile, 'about:blank'
+    '--headless', '--disable-background-networking',
+    ...(hardware ? ['--use-gl=angle', '--use-angle=vulkan'] : ['--enable-unsafe-swiftshader', '--use-angle=swiftshader']),
+    '--remote-debugging-pipe', '--user-data-dir=' + profile, 'about:blank'
   ], {stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe']});
   watchdog = setTimeout(() => browser.kill(), 120_000);
   await verify(browser, host, origin);

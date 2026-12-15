@@ -82,6 +82,17 @@ function fromParent(event, origin) {
   return event.source === window.parent && event.origin === origin && event.data?.channel === channel;
 }
 
+// Desktop uses the GPU selected by wgpu for this canvas. WebGPU reports
+// fallback adapters through DeviceType::Cpu. WebGL also needs a renderer
+// check because some drivers label software contexts as "Other".
+function hardwareAdapter(backend, name, cpu) {
+  if (cpu !== false || typeof name !== 'string') return false;
+  if (/swiftshader|llvmpipe|softpipe|swrast|software|basic render|\bwarp\b|lavapipe|\bcpu\b/i.test(name)) return false;
+  if (backend === 'webgpu') return true;
+  return backend === 'webgl2' &&
+    /nvidia|geforce|quadro|tesla|intel|amd|radeon|apple|adreno|mali|powervr|vivante|broadcom|v3d/i.test(name);
+}
+
 async function boot(origin) {
   let failed = false;
   let loaded = false;
@@ -104,7 +115,25 @@ async function boot(origin) {
     await init();
     installPointerLock();
     const player = new Preview();
-    await player.start(canvas, () => reply('stopped'));
+    const desktop = location.hash === '#windows' || location.hash === '#desktop';
+    let renderer;
+    if (desktop) {
+      canvas.addEventListener('webglcontextlost', () => fail('GPU connection lost. Reopen the preview.'), {once: true});
+    }
+    await player.start(canvas, () => reply('stopped'), (backend, name, cpu) => {
+      if (!desktop) return true;
+      if (!hardwareAdapter(backend, name, cpu)) {
+        fail('Desktop playtests require a hardware GPU. Enable acceleration or download the place.');
+        return false;
+      }
+      renderer = backend;
+      return true;
+    });
+    if (desktop && !renderer) {
+      player.destroy();
+      player.free();
+      return fail('Could not verify GPU acceleration. Download the place to open it in Studio.');
+    }
     window.addEventListener('pagehide', () => {
       player.destroy();
       player.free();
@@ -133,7 +162,7 @@ async function boot(origin) {
       }
     });
     status.textContent = 'Waiting for the place…';
-    reply('ready');
+    if (!failed) window.parent.postMessage({channel, type: 'ready', renderer}, origin);
   } catch {
     fail('Could not start Rustudio. Check WebGPU or WebGL2 support.');
   }

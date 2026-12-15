@@ -65,3 +65,22 @@ test('rejects invalid names, non-place data and excessive binary allocations bef
     header.setUint32(index, 0, true);
   }
 });
+
+test('desktop refuses software devices and unverifiable GL renderers', () => {
+  const {hardwareAdapter} = preview();
+  for (const backend of ['webgpu', 'webgl2']) {
+    for (const name of ['ANGLE (Google, Vulkan SwiftShader Device)', 'Microsoft Basic Render Driver',
+      'Mesa llvmpipe (LLVM)', 'softpipe', 'Mesa lavapipe', 'WARP', 'Apple Software Renderer']) {
+      assert.equal(hardwareAdapter(backend, name, false), false);
+    }
+    assert.equal(hardwareAdapter(backend, 'NVIDIA GeForce RTX', true), false);
+    assert.equal(hardwareAdapter(backend, 'NVIDIA GeForce RTX', undefined), false);
+    for (const name of ['Apple M3', 'ANGLE (NVIDIA GeForce RTX)', 'Intel Iris', 'AMD Radeon']) {
+      assert.equal(hardwareAdapter(backend, name, false), true);
+    }
+  }
+  // WebGPU may suppress the description but still reports its fallback bit.
+  assert.equal(hardwareAdapter('webgpu', '', false), true);
+  assert.equal(hardwareAdapter('webgl2', 'WebKit WebGL', false), false);
+  assert.equal(hardwareAdapter('other', 'NVIDIA', false), false);
+});

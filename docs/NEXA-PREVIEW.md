@@ -14,6 +14,9 @@ Use the wasm-bindgen CLI version matching Cargo.lock (currently 0.2.130).
 scripts/build-nexa-preview.sh
 node --test scripts/nexa-preview.test.mjs
 CHROME=google-chrome node checks/nexa-preview/check.mjs
+PREVIEW_GPU=reject-software node checks/nexa-preview/check.mjs
+# Linux with hardware Vulkan available
+PREVIEW_GPU=hardware node checks/nexa-preview/check.mjs
 ```
 
 The browser check runs Chromium headless with SwiftShader on two ephemeral
@@ -41,6 +44,17 @@ embeds use `#windows` for `https://nervachat.localhost` or `#desktop` for
 `nervachat://localhost`, since custom webviews can lack a referrer.
 Use one frame per place revision and discard the frame on error or close.
 
+## Desktop graphics
+
+The desktop frame checks the wgpu adapter used by the actual presentation
+surface before creating the game. WebGPU exposes fallback adapters through
+the CPU device type. For WebGL 2, the renderer must also identify a hardware
+vendor. Software rasterizers, missing renderers and unknown GL adapters fail
+before the host transfers place data. The host receives only the backend
+name in the ready message. It can offer download if GPU access is unavailable.
+The site retains its own browser policy. The two desktop tests above replace
+the pinned parent with a test loopback origin only in the test server response.
+
 ## Message protocol
 
 Both directions require `channel: "nexa.roblox.preview.v1"`. The host must
@@ -49,7 +63,7 @@ origin, and always set that exact target origin when sending messages.
 
 | Host action | Player reply | Effect |
 | --- | --- | --- |
-| Load `/preview/index.html` | `ready` | GPU and player initialized |
+| Load `/preview/index.html` | `ready` | GPU and player initialized. On desktop, `renderer` is `webgpu` or `webgl2`. |
 | `{type: "load", name, bytes}` | `loaded` | Transfer an ArrayBuffer with its base filename. Display the initial scene without running place scripts. |
 | `{type: "play"}` | `playing` | Run scripts and game input |
 | `{type: "restart"}` | `playing` | Stop and run a new Play session |

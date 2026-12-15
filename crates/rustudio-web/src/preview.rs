@@ -29,6 +29,7 @@ impl Preview {
         &self,
         canvas: web_sys::HtmlCanvasElement,
         stopped: js_sys::Function,
+        check_adapter: js_sys::Function,
     ) -> Result<(), JsValue> {
         let (options, _, _) = super::web_options();
         self.runner
@@ -36,6 +37,25 @@ impl Preview {
                 canvas,
                 options,
                 Box::new(move |cc| {
+                    // Inspect the actual presentation adapter before constructing a game or
+                    // accepting bytes. A separate requestAdapter probe can pick a different GPU.
+                    use egui_wgpu::wgpu::{Backend, DeviceType};
+                    let state = cc.wgpu_render_state.as_ref().ok_or("Missing GPU renderer")?;
+                    let info = state.adapter.get_info();
+                    let backend = match info.backend {
+                        Backend::BrowserWebGpu => "webgpu",
+                        Backend::Gl => "webgl2",
+                        _ => "unknown",
+                    };
+                    let allowed = check_adapter.call3(
+                        &JsValue::NULL,
+                        &backend.into(),
+                        &info.name.into(),
+                        &JsValue::from_bool(info.device_type == DeviceType::Cpu),
+                    );
+                    if !matches!(allowed, Ok(value) if value.is_truthy()) {
+                        return Err("GPU renderer unavailable".into());
+                    }
                     rustudio_engine::ti::install(&cc.egui_ctx);
                     theme::apply(&cc.egui_ctx);
                     let mut game = Game::new(cc.wgpu_render_state.clone());
