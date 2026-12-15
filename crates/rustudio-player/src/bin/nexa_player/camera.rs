@@ -116,3 +116,57 @@ fn live_model_orbit_survives_client_ticks_and_defers_to_scriptable_cameras() {
     view.game.stop_play(&mut ());
     assert!(preview.distance(view.game.cam.pos) < 0.01);
 }
+
+#[test]
+fn first_view_uses_spawn_heading_then_leaves_the_player_in_control() {
+    use glam::{Mat3, Vec3};
+    use rbx_dom_weak::{types::Variant, ustr};
+    use rustudio_core::math::Xform;
+    use rustudio_engine::runtime::Side;
+
+    let mut view = View::new(DocKind::Place);
+    let game = &mut view.game;
+    let spawn = game
+        .doc
+        .find_named(game.doc.dom.root_ref(), "Spawn")
+        .unwrap();
+    let pose = Xform {
+        pos: Vec3::ZERO,
+        rot: Mat3::from_rotation_y(-std::f32::consts::FRAC_PI_2),
+    };
+    game.doc
+        .set_prop_live(spawn, ustr("CFrame"), Variant::CFrame(pose.to_cframe()));
+    preview::start(game, view.kind);
+    for _ in 0..360 {
+        game.play_tick(&view.ctx, 1.0 / 60.0, &mut (), true, false);
+    }
+    let check = |game: &mut Game, source: &str| {
+        assert_eq!(game.run_luau(Side::Client, source), None);
+    };
+    check(
+        game,
+        r#"
+        local root = game.Players.LocalPlayer.Character.HumanoidRootPart
+        assert(root.CFrame.LookVector.X > 0.9, "expected the rotated spawn")
+        local cam = workspace.CurrentCamera
+        assert(cam.CFrame.LookVector.X > 0.9, "camera did not follow spawn")
+        root.CFrame = CFrame.new(root.Position)
+    "#,
+    );
+    game.play_tick(&view.ctx, 1.0 / 60.0, &mut (), true, false);
+    check(
+        game,
+        r#"
+        local cam = workspace.CurrentCamera
+        assert(cam.CFrame.LookVector.X > 0.9, "turning the avatar reset the view")
+        cam.CameraType = Enum.CameraType.Scriptable
+        cam.CFrame = CFrame.new(10,20,30)
+    "#,
+    );
+    game.play_tick(&view.ctx, 1.0 / 60.0, &mut (), true, false);
+    check(
+        game,
+        "assert(workspace.CurrentCamera.CFrame.Position == Vector3.new(10,20,30))",
+    );
+    game.stop_play(&mut ());
+}
