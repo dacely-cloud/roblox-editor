@@ -23,7 +23,7 @@ function frame(time, height) {
     </Item>
   </Item>`;
 }
-const clip = Buffer.from(`<roblox version="4"><Item class="KeyframeSequence" referent="motion">
+export const clip = Buffer.from(`<roblox version="4"><Item class="KeyframeSequence" referent="motion">
   <Properties><bool name="Loop">true</bool></Properties>
   ${frame(0, 0)}${frame(0.5, 2)}${frame(1, 0)}
 </Item></roblox>`);

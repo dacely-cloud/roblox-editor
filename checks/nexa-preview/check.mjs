@@ -16,7 +16,8 @@ const assets = new Map([
   ['player_bg.wasm', 'application/wasm'],
 ]);
 for (const name of assets.keys()) await access(new URL(name, base));
-const fixture = process.argv[2] ?? new URL('./play.rbxlx', import.meta.url);
+const standalone = process.env.PREVIEW_ASSETS === 'clip';
+const fixture = standalone ? 'Lift.rbxmx' : process.argv[2] ?? new URL('./play.rbxlx', import.meta.url);
 const extension = /\.(rbx[lm]x?)$/i.exec(String(fixture))?.[1];
 assert.ok(extension, 'Expected a Roblox place or model fixture');
 const model = /^rbxm/i.test(extension);
@@ -32,7 +33,7 @@ const fixtureAssets = playback
   ? (await import('./playback-snapshot.mjs')).playback(kind)
   : kind === 'crowded' ? (await import('./asset-snapshot.mjs')).crowdedScene()
   : await import('./asset-snapshot.mjs');
-const place = discover ? fixtureAssets.dynamicDocument : snapshot && !process.argv[2]
+const place = standalone ? (await import('./playback-snapshot.mjs')).clip : discover ? fixtureAssets.dynamicDocument : snapshot && !process.argv[2]
   ? fixtureAssets.assetSnapshot
   : await readFile(fixture);
 if (snapshot) assert.equal(place.subarray(0, 8).toString(), 'NEXAPAK1', 'Supply the prepared asset snapshot');
@@ -183,9 +184,42 @@ async function verify(browser, host, origin) {
     console.log('Camera without a saved pose opened on the visible level.');
     return;
   }
-  if (model) assert.ok(await hasPart(original, true), 'An off-origin model must be visible before Play');
+  if (model && !standalone) assert.ok(await hasPart(original, true), 'An off-origin model must be visible before Play');
   assert.deepEqual(await evaluate('window.misses'), []);
   await command('play', 'playing');
+  if (standalone) {
+    // Exclude the clock, progress bar and pointer. Only the actual 3D pose
+    // above the timeline should differ between the two scrub positions.
+    const body = async () => {
+      await pause(280);
+      return (await call('Page.captureScreenshot', {
+        format: 'png', clip: {x: 100, y: 0, width: 400, height: 320, scale: 1}
+      })).data;
+    };
+    const scrub = async x => {
+      for (const type of ['mouseMoved', 'mousePressed', 'mouseReleased']) {
+        await call('Input.dispatchMouseEvent', {
+          type, x, y: 370, button: 'left', buttons: type === 'mousePressed' ? 1 : 0, clickCount: 1
+        });
+        await pause(100);
+      }
+      const pose = await body();
+      assert.equal(pose === await body(), true, 'Scrubbing must hold the pose');
+      return pose;
+    };
+    await pause(1500);
+    const low = await scrub(174);
+    const high = await scrub(304);
+    assert.equal(low !== high, true, 'A seek must change the animated limb');
+    await command('restart', 'playing');
+    await pause(1000);
+    assert.equal(await body() !== await body(), true, 'Restart must resume motion');
+    await command('stop', 'stopped');
+    assert.equal(original === await screenshot(500), true, 'Stop must restore the initial rig');
+    assert.deepEqual(await evaluate('window.misses'), []);
+    console.log('Standalone clip played, scrubbed, restarted and restored its original pose.');
+    return;
+  }
   if (discover) {
     const expected = (fixtureAssets.expected ?? [fixtureAssets.id.toString()]).toSorted();
     for (let i = 0; i < 36 && await evaluate('window.misses.length') < expected.length; ++i) await pause(250);

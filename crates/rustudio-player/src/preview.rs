@@ -2,6 +2,7 @@
 //! The original file stays in memory only. No scripts run while loading.
 
 pub(crate) mod camera;
+mod clip;
 mod envelope;
 mod opening;
 pub use opening::frame_unposed_place;
@@ -14,6 +15,7 @@ use crate::game::Game;
 use glam::Vec3;
 use rbx_dom_weak::{types::Vector3, ustr, InstanceBuilder, WeakDom};
 use rustudio_core::doc::{self, DocKind, Document};
+use rustudio_engine::rig::RigType;
 use rustudio_engine::runtime::{RunMode, Side};
 use std::collections::HashSet;
 
@@ -146,8 +148,12 @@ impl PreviewDocument {
             DocKind::Model => {
                 let dom = Document::decode(&bytes).map_err(|_| Error::Invalid)?;
                 drop(bytes);
-                validate(&dom, kind)?;
-                stage(dom, title)?
+                let mannequin = validate(&dom, kind)?;
+                let mut doc = stage(dom, title)?;
+                if let Some(rig) = mannequin {
+                    clip::install(&mut doc, rig)?;
+                }
+                doc
             }
         };
         // Reserve the header even when the game started as a plain document.
@@ -206,7 +212,7 @@ pub fn add_assets(game: &mut Game, count: usize, bytes: &[u8]) -> Result<(), Err
 }
 
 /// Bound decoded XML and binary data before adding any synthetic model services.
-fn validate(dom: &WeakDom, kind: DocKind) -> Result<(), Error> {
+fn validate(dom: &WeakDom, kind: DocKind) -> Result<Option<RigType>, Error> {
     if dom.len().saturating_sub(1) > MAX_INSTANCES {
         return Err(Error::Invalid);
     }
@@ -231,10 +237,10 @@ fn validate(dom: &WeakDom, kind: DocKind) -> Result<(), Error> {
                     .iter()
                     .any(|c| matches!(c.as_str(), "Motor6D" | "Bone" | "AnimationConstraint")))
         {
-            return Err(Error::NeedsRig);
+            return clip::rig_type(dom).map(Some);
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 /// Reparent in one DOM to retain joint, attachment and PrimaryPart refs, even

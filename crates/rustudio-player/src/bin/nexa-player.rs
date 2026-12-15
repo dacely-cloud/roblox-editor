@@ -8,6 +8,9 @@
 #[path = "nexa_player/camera.rs"]
 mod camera;
 #[cfg(test)]
+#[path = "nexa_player/clips.rs"]
+mod clips;
+#[cfg(test)]
 #[path = "nexa_player/opening.rs"]
 mod opening;
 #[cfg(test)]
