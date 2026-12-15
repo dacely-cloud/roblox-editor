@@ -2,6 +2,7 @@
 //! the docked layout.
 
 mod new_instances;
+mod startup;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -257,6 +258,8 @@ pub struct PendingAssetRetry {
 const ASSET_RETRY_DELAYS_SECS: [u64; 5] = [2, 4, 8, 15, 30];
 
 pub struct Editor {
+    #[cfg(not(target_arch = "wasm32"))]
+    model_preview: bool,
     pub game: Game,
     pub tool: Tool,
     /// Native tool active before entering `Tool::Lock`, restored on exit.
@@ -831,6 +834,8 @@ impl RustudioApp {
             );
         }
         let mut ed = Box::new(Editor {
+            #[cfg(not(target_arch = "wasm32"))]
+            model_preview: false,
             game: Game::new(render_state),
             dialogs: crate::file_dialog::Dialogs::new(egui_ctx.clone()),
             #[cfg(not(target_arch = "wasm32"))]
@@ -969,7 +974,7 @@ impl RustudioApp {
         }
         let open_local = open.is_some();
         if let Some(path) = open {
-            ed.open_path(path);
+            ed.open_initial_path(path);
         } else if demo {
             #[cfg(target_arch = "wasm32")]
             {
@@ -7390,20 +7395,7 @@ impl Editor {
     fn harness_tick(&mut self, ctx: &egui::Context) {
         if self.harness.run.start_play && self.game.viewport_rect.is_positive() && self.game.frame_no >= 2 && !self.place_loading() {
             self.harness.run.start_play = false;
-            if let Some(n) = self.harness.start_play_multi.take() {
-                self.ui.run_type = crate::studio_ui::RunType::ServerClients;
-                self.ui.server_client_count = n.min(8) as u8;
-                self.start_play_multi(n);
-            } else {
-                let clients = rustudio_core::rustudio_settings::clients();
-                if clients > 1 {
-                    self.ui.run_type = crate::studio_ui::RunType::ServerClients;
-                    self.ui.server_client_count = clients.min(8) as u8;
-                    self.start_play_multi(clients);
-                } else {
-                    self.start_play(rustudio_engine::runtime::RunMode::Play);
-                }
-            }
+            self.start_harness_play();
             self.harness.run.play_started = Some(rustudio_core::sim_clock::now());
         }
         if let Some(reason) = self.harness.run.tick_before_shot(&mut self.game, self.last_work_ms) {

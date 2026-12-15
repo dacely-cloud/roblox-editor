@@ -192,3 +192,54 @@ fn exports_only_the_named_subtree_as_an_editable_model() {
         assert_eq!(fs::read(&output).unwrap(), b"original");
     }
 }
+
+#[test]
+fn standalone_models_use_the_preview_stage_only_during_play() {
+    let tmp = Scratch::new("preview");
+    for extension in ["rbxm", "rbxmx"] {
+        let input = tmp.0.join(format!("spark.{extension}"));
+        tmp.run(
+            json!({
+                "script": "Instance.new('Fire',workspace).Name='Spark'",
+                "selection": "Workspace.Spark",
+                "output": input
+            }),
+            true,
+        );
+        let original = fs::read(&input).unwrap();
+        tmp.run(
+            json!({"input":input,"script":"assert(workspace.Spark:IsA('Fire'))"}),
+            true,
+        );
+        let probe = tmp.0.join("probe.luau");
+        fs::write(&probe, "assert(workspace.PreviewOrigin.Spark:IsA('Fire') and workspace.Gravity == 0) print('mounted')").unwrap();
+        let report = tmp.0.join(format!("{extension}.json"));
+        let play = Command::new(env!("CARGO_BIN_EXE_rustudio"))
+            .current_dir(&tmp.0)
+            .env("HOME", &tmp.0)
+            .env("RUSTUDIO_NEXA_OFFLINE", "1")
+            .env("RUSTUDIO_NO_PLUGINS", "1")
+            .arg(&input)
+            .args([
+                "--play-only",
+                "--no-render",
+                "--fixed-dt",
+                "60hz",
+                "--from-play",
+                "--seconds",
+                "0.3",
+                "--fail-on-error",
+                "--luau",
+                "server",
+            ])
+            .arg(format!("{}@0.1", probe.display()))
+            .arg("--result")
+            .arg(&report)
+            .output()
+            .unwrap();
+        assert!(play.status.success(), "{play:?}");
+        let result: Value = serde_json::from_slice(&fs::read(report).unwrap()).unwrap();
+        assert!(result["output"].to_string().contains("mounted"));
+        assert_eq!(fs::read(input).unwrap(), original);
+    }
+}

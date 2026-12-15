@@ -19,7 +19,7 @@ All fields are optional. Extra fields cause errors.
 
 | Field | Contract |
 | --- | --- |
-| `input` | Absolute path to a local `.rbxl` or `.rbxlx` file. Without it the worker creates an empty place with services and a camera. |
+| `input` | Absolute path to a local place or model. A `.rbxm` or `.rbxmx` model is inserted under Workspace before any additional imports. Without it the worker creates an empty place with services and a camera. |
 | `imports` | Up to 32 objects with an absolute `path` to a local `.rbxm` or `.rbxmx` and an optional `parent` instance path such as `Workspace.Map`. The default is Workspace. The worker imports in order before running the script. |
 | `script` | Luau command run in the edit DataModel. Use `print` or `warn` to inspect values. The worker discards return values. |
 | `output` | Absolute path to a `.rbxl` or `.rbxlx` destination in an existing directory, or `.rbxm` or `.rbxmx` when using `selection`. After a successful edit, a same-directory rename replaces the destination. Omit to inspect or dry-run edits in memory. |
@@ -48,3 +48,14 @@ the worker caps its address space at 3 GiB and preserves stricter inherited
 limits. The caller owns workspace path authorization, process isolation and
 wall-time limits. Treat abnormal termination or a missing reply as failure
 and clean up the transaction directory if the worker was forcibly terminated.
+
+## Standalone models on the VM
+
+The worker reports `nexa.rustudio.v2` to `--nexa-capabilities`. In offline mode,
+`--play-only` accepts a model directly with `--no-render` or `--headless`.
+This uses the same bounded 32 MiB decoder, camera and simulated scene as the
+web and native players. Standalone emitters get an invisible mount for playback.
+No mount or camera staging is written back to the source file. A separate
+`--nexa-edit` inspection can read a loose animation sequence without running it.
+For playback, include a compatible rig. For multiple clients, import the model
+into a place and play the saved place.

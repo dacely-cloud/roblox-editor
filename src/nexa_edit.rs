@@ -226,7 +226,7 @@ fn export_root(doc: &Document, path: &str) -> Result<Ref, String> {
     Ok(root)
 }
 
-fn execute(req: Request) -> Result<Value, String> {
+fn execute(mut req: Request) -> Result<Value, String> {
     let depth = req.depth.unwrap_or(3);
     if depth > 16 || req.imports.len() > 32 {
         return Err("Use depth 0–16 and at most 32 imports".into());
@@ -247,6 +247,14 @@ fn execute(req: Request) -> Result<Value, String> {
         .as_deref()
         .map(|path| check_path(path, kind))
         .transpose()?;
+    // Model editing uses the same Workspace insertion as an explicit import.
+    // Leave preview mounts and camera changes out of the authored document.
+    if let Some(path) = req
+        .input
+        .take_if(|path| matches!(Document::kind_for(path), Some((DocKind::Model, _))))
+    {
+        req.imports.insert(0, Import { path, parent: None });
+    }
     let mut remaining = FILE_BYTES;
     let mut doc = if let Some(path) = req.input {
         let bytes = read(&path, DocKind::Place, &mut remaining)?;
