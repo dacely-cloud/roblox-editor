@@ -25,8 +25,10 @@ const hardware = gpu === 'hardware';
 const desktop = hardware || gpu === 'reject-software';
 const script = await readFile(new URL('preview.js', base), 'utf8');
 const snapshot = process.env.PREVIEW_ASSETS === '1';
-if (snapshot) assert.ok(!process.argv[2], 'The asset check supplies its own place');
-const place = snapshot ? (await import('./asset-snapshot.mjs')).assetSnapshot : await readFile(fixture);
+const place = snapshot && !process.argv[2]
+  ? (await import('./asset-snapshot.mjs')).assetSnapshot
+  : await readFile(fixture);
+if (snapshot) assert.equal(place.subarray(0, 8).toString(), 'NEXAPAK1', 'Supply the prepared asset snapshot');
 assert.ok(place.length < 64 * 1024, 'Use the test place or its binary conversion');
 const profile = await mkdtemp(join(tmpdir(), 'nexa-preview-'));
 const servers = [];
@@ -129,11 +131,13 @@ async function verify(browser, host, origin) {
       const pixels = context.getImageData(margin, 0, image.width - margin * 2, image.height).data;
       image.close();
       let count = 0;
+      let green = 0;
       for (let i = 0; i < pixels.length; i += 4) {
         if (${blue} ? pixels[i + 2] > 130 && pixels[i] < 65 && pixels[i + 1] < 180 :
             pixels[i] > 100 && pixels[i + 1] < 75 && pixels[i + 2] < 75) count++;
+        if (${snapshot} && pixels[i] < 35 && pixels[i + 1] > 220 && pixels[i + 2] < 35) green++;
       }
-      return count > 300;
+      return count > 300 && (!${snapshot} || green > 300);
     })()`);
   }
   async function playingFrame() {
@@ -219,6 +223,9 @@ try {
   // A forced vendor ICD can override --use-angle=swiftshader on Linux.
   // Leave the hardware test and the calling process's environment intact.
   const env = {...process.env};
+  // A forwarded X display can cause EGL_NOT_INITIALIZED before WebGL starts.
+  // The headless software tests need no connection to an existing desktop.
+  if (!hardware && process.platform === 'linux') delete env.DISPLAY;
   const flags = [];
   if (gpu === 'reject-software') {
     delete env.VK_DRIVER_FILES;

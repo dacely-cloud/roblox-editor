@@ -124,6 +124,11 @@ that the player requested only the preview files.
 PREVIEW_ASSETS=1 PREVIEW_GPU=hardware node checks/nexa-preview/check.mjs
 ```
 
+To test the complete delivery path, pass the prepared `NEXAPAK1` file for
+the same checkerboard fixture as the final argument. Keep the place extension.
+The test checks both colors during Play and after Restart. Use synthetic
+assets and remove temporary snapshots when the run finishes.
+
 ## Camera controls
 
 Before Play, drag with either mouse button to orbit the scene, use the
