@@ -41,6 +41,15 @@ and 40 KiB. Console output has a 20 KiB response budget and clips lines over
 4 KiB. When either budget clips data, `truncated` is true. Request a shallower
 tree or print a more specific query to inspect a large scene.
 
+The optional `referencedAssetIds` list contains up to 128 distinct decimal IDs
+from passive content properties in the edited document. A model export scans
+only the selected subtree. This scan is independent of tree depth and console
+output. It skips source code, arbitrary strings, local paths and explicit
+version requests. A further distinct reference sets `assetReferencesTruncated`
+to true. No account lookup happens here. The caller must separately authorize
+the dependencies it supplies to the player. Runtime-only references may appear
+in Play diagnostics.
+
 Errors exit 1 and return `{"ok":false,"error":"..."}`. The request limit is
 1 MiB, with a 128 MiB aggregate input file budget and a 128 MiB saved place
 limit. File sizes do not bound the decoded DOM or host allocations. On Linux

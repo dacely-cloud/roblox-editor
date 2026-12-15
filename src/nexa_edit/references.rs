@@ -1,0 +1,197 @@
+//! Collect passive dependencies in the VM, independently of player lookups and script output.
+//! The host may subsequently authorize individual IDs. This scan performs no I/O.
+
+use rbx_dom_weak::{types::Variant, Instance};
+use serde_json::{json, Value};
+use std::collections::BTreeSet;
+
+// At most 2,817 encoded bytes, within the edit envelope's remaining 4 KiB.
+const LIMIT: usize = 128;
+
+// ContentId fields and their migrated Content counterparts from api-dump.json.
+// Exclude executable and document references such as LinkedSource and PackageId.
+fn passive(name: &str) -> bool {
+    matches!(
+        name,
+        "Texture"
+            | "TextureID"
+            | "TextureId"
+            | "TextureContent"
+            | "MeshId"
+            | "MeshContent"
+            | "CageMeshId"
+            | "CageMeshContent"
+            | "ReferenceMeshId"
+            | "ReferenceMeshContent"
+            | "ReferenceCageMeshContent"
+            | "BaseTextureContent"
+            | "OverlayTextureContent"
+            | "AnimationId"
+            | "AnimationContent"
+            | "SoundId"
+            | "AudioContent"
+            | "Asset"
+            | "ShirtTemplate"
+            | "ShirtTemplateContent"
+            | "PantsTemplate"
+            | "PantsTemplateContent"
+            | "Graphic"
+            | "ColorMap"
+            | "ColorMapContent"
+            | "EmissiveMaskContent"
+            | "MetalnessMap"
+            | "MetalnessMapContent"
+            | "NormalMap"
+            | "NormalMapContent"
+            | "RoughnessMap"
+            | "RoughnessMapContent"
+            | "DetailContent"
+            | "WarpContent"
+            | "Image"
+            | "ImageContent"
+            | "HoverImage"
+            | "HoverImageContent"
+            | "PressedImage"
+            | "PressedImageContent"
+            | "TopImage"
+            | "TopImageContent"
+            | "MidImage"
+            | "MidImageContent"
+            | "BottomImage"
+            | "BottomImageContent"
+            | "SkyboxBk"
+            | "SkyboxBackContent"
+            | "SkyboxDn"
+            | "SkyboxDownContent"
+            | "SkyboxFt"
+            | "SkyboxFrontContent"
+            | "SkyboxLf"
+            | "SkyboxLeftContent"
+            | "SkyboxRt"
+            | "SkyboxRightContent"
+            | "SkyboxUp"
+            | "SkyboxUpContent"
+            | "SunTextureId"
+            | "SunTextureContent"
+            | "MoonTextureId"
+            | "MoonTextureContent"
+            | "Icon"
+            | "IconContent"
+            | "MouseIcon"
+            | "MouseIconContent"
+            | "CursorIcon"
+            | "CursorIconContent"
+            | "ActivatedCursorIcon"
+            | "ActivatedCursorIconContent"
+    )
+}
+
+// Match only complete, unversioned cloud references. The preview snapshot is keyed
+// by ID alone, so replacing an explicit version with the latest would be incorrect.
+fn asset_id(value: &str) -> Option<u64> {
+    if value.len() > 512 {
+        return None;
+    }
+    let value = value.trim();
+    let digits = if let Some(id) = value.strip_prefix("rbxassetid://") {
+        id
+    } else if value.as_bytes().first()?.is_ascii_digit() {
+        value
+    } else {
+        let (path, id) = value.split_once('?')?;
+        let lower = path.to_ascii_lowercase();
+        let host_path = lower
+            .strip_prefix("https://")
+            .or_else(|| lower.strip_prefix("http://"))?;
+        if !matches!(
+            host_path.strip_suffix('/').unwrap_or(host_path),
+            "www.roblox.com/asset" | "roblox.com/asset" | "assetdelivery.roblox.com/v1/asset"
+        ) {
+            return None;
+        }
+        let (field, digits) = id.split_once('=')?;
+        if !field.eq_ignore_ascii_case("id") {
+            return None;
+        }
+        digits
+    };
+    if digits.len() > 19 || digits.starts_with('0') || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok().filter(|id| *id <= i64::MAX as u64)
+}
+
+#[derive(Default)]
+pub(super) struct References {
+    ids: BTreeSet<u64>,
+    truncated: bool,
+}
+
+impl References {
+    pub(super) fn inspect(&mut self, instance: &Instance) {
+        if self.truncated {
+            return;
+        }
+        for (name, value) in &instance.properties {
+            let uri = match value {
+                Variant::ContentId(content) => content.as_str(),
+                Variant::Content(content) => match content.as_uri() {
+                    Some(uri) => uri,
+                    None => continue,
+                },
+                Variant::String(text) => text.as_str(),
+                _ => continue,
+            };
+            if uri.is_empty() || !passive(name.as_str()) {
+                continue;
+            }
+            if let Some(id) = asset_id(uri) {
+                if self.ids.len() == LIMIT && !self.ids.contains(&id) {
+                    self.truncated = true;
+                    break;
+                }
+                self.ids.insert(id);
+            }
+        }
+    }
+
+    pub(super) fn append(self, report: &mut Value) {
+        if !self.ids.is_empty() {
+            report["referencedAssetIds"] =
+                json!(self.ids.iter().map(u64::to_string).collect::<Vec<_>>());
+        }
+        if self.truncated {
+            report["assetReferencesTruncated"] = json!(true);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cloud_references_must_be_exact() {
+        for uri in [
+            "https://www.roblox.com/asset/?ID=42",
+            "http://roblox.com/asset?id=42",
+            "https://assetdelivery.roblox.com/v1/asset/?id=42",
+            "rbxassetid://42",
+            "42",
+        ] {
+            assert_eq!(asset_id(uri), Some(42));
+        }
+        for uri in [
+            "https://other.example/roblox.com/asset?id=42",
+            "https://www.roblox.com/asset/?ID=42&version=2",
+            "rbxasset://textures/foo.png",
+            "rbxassetid://42?version=2",
+            "rbxassetid://01",
+            "rbxassetid://0",
+            "rbxassetid://9223372036854775808",
+            "rbxassetid://+42",
+        ] {
+            assert_eq!(asset_id(uri), None);
+        }
+    }
+}

@@ -1,6 +1,8 @@
 //! One offline edit transaction per process. No editor, plugins, play scripts,
 //! GPU, account or startup diagnostics. See docs/NEXA-EDIT.md.
 
+mod references;
+
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -291,7 +293,24 @@ fn execute(mut req: Request) -> Result<Value, String> {
         Some(script) => edit(doc, &script)?,
         None => (doc, Vec::new()),
     };
-    let instances = doc.dom.descendants().skip(1).count();
+    let selection = req
+        .selection
+        .as_deref()
+        .map(|path| export_root(&doc, path))
+        .transpose()?;
+    let mut references = references::References::default();
+    let instances = if let Some(root) = selection {
+        for instance in doc.dom.descendants_of(root) {
+            references.inspect(instance);
+        }
+        doc.dom.descendants().skip(1).count()
+    } else {
+        doc.dom
+            .descendants()
+            .skip(1)
+            .inspect(|i| references.inspect(i))
+            .count()
+    };
     let mut tree = Vec::new();
     let mut tree_bytes = 40 * 1024;
     let mut truncated = !list(&doc, doc.dom.root_ref(), depth, &mut tree, &mut tree_bytes);
@@ -310,14 +329,16 @@ fn execute(mut req: Request) -> Result<Value, String> {
         }
     }
     if let (Some(path), Some(xml)) = (&req.output, xml) {
-        let bytes = match &req.selection {
-            Some(name) => doc.encode_local(&[export_root(&doc, name)?], xml)?,
+        let bytes = match selection {
+            Some(root) => doc.encode_local(&[root], xml)?,
             None => doc.encode_all(xml)?,
         };
         save(path, &bytes)?;
     }
-    Ok(json!({"ok": true, "instances": instances, "tree": tree,
-        "output": output, "truncated": truncated, "saved": req.output.is_some()}))
+    let mut report = json!({"ok": true, "instances": instances, "tree": tree,
+        "output": output, "truncated": truncated, "saved": req.output.is_some()});
+    references.append(&mut report);
+    Ok(report)
 }
 
 fn transaction() -> Result<Value, String> {
