@@ -1,5 +1,7 @@
 //! Timing, input and capture shared by Studio and the standalone player.
 
+mod headless_assets;
+
 use std::{path::PathBuf, time::Instant};
 use rustudio_core::mech;
 use rustudio_engine::runtime::STACK_MARK;
@@ -136,6 +138,11 @@ mod report;
 
 impl RunHarness {
     pub fn tick_before_shot(&mut self, game: &mut Game, last_work_ms: f32) -> Option<&'static str> {
+        if self.no_render && self.result.is_some() && game.is_playing()
+            && rustudio_core::offline::enabled()
+        {
+            headless_assets::trace(&mut game.doc);
+        }
         if self.play_started.is_some() {
             let now = Instant::now();
             if let Some(last) = self.last_frame.replace(now) {

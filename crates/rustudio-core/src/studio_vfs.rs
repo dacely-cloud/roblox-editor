@@ -603,8 +603,23 @@ pub fn read_rbx_asset(id: u64) -> Option<Arc<Vec<u8>>> {
 }
 
 mod preview;
+/// Reserve a native preview miss before parallel preload jobs can reorder
+/// requests or the last frame can finish. Use the same in-memory resolution
+/// order as the worker. No filesystem or network work runs on the Luau thread.
 #[cfg(not(target_arch = "wasm32"))]
-pub use preview::trace_preview_preload;
+pub fn trace_preview_preload(content: &str) {
+    if !preview::tracing() {
+        return;
+    }
+    if let Some(asset) = crate::assets::asset_ref(content) {
+        if asset.version.is_none() && read_uri(content).is_none() {
+            // The ordinary VFS lookup records a miss once. Loaded snapshots
+            // and bundled content must never consume a slot in the request list.
+            let _ = read_rbx_asset(asset.id);
+        }
+    }
+}
+
 pub use preview::{next_preview_miss, preview_wait, resolved_preview_asset, trace_preview_misses, PreviewWait, PREVIEW_ASSET_LIMIT};
 
 /// Stores a dynamically fetched `rbxassetid://<id>` binary in memory.

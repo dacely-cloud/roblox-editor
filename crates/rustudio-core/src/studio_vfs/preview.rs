@@ -34,25 +34,12 @@ pub fn preview_wait(id: u64) -> Option<PreviewWait> {
         .cloned()
 }
 
-/// Reserve a native preview miss before parallel preload jobs can reorder
-/// requests or the last frame can finish. Use the same in-memory resolution
-/// order as the worker. No filesystem or network work runs on the Luau thread.
-#[cfg(not(target_arch = "wasm32"))]
-pub fn trace_preview_preload(content: &str) {
-    if !TRACE_MISSES.load(Ordering::Relaxed) {
-        return;
-    }
-    if let Some(asset) = crate::assets::asset_ref(content) {
-        if super::read_uri(content).is_none() {
-            // The ordinary VFS lookup records a miss once. Loaded snapshots
-            // and bundled content must never consume a slot in the request list.
-            let _ = super::read_rbx_asset(asset.id);
-        }
-    }
+pub(super) fn tracing() -> bool {
+    TRACE_MISSES.load(Ordering::Relaxed)
 }
 
 pub(super) fn record(id: u64) {
-    if TRACE_MISSES.load(Ordering::Relaxed) && (1..=i64::MAX as u64).contains(&id) {
+    if tracing() && (1..=i64::MAX as u64).contains(&id) {
         if let Ok(mut misses) = PREVIEW_MISSES.lock() {
             misses.record(id);
         }
@@ -60,7 +47,7 @@ pub(super) fn record(id: u64) {
 }
 
 pub(super) fn delivered(id: u64) {
-    if TRACE_MISSES.load(Ordering::Relaxed) {
+    if tracing() {
         if let Ok(mut misses) = PREVIEW_MISSES.lock() {
             if let Some(wait) = misses.find(id) {
                 wait.wake();
@@ -122,7 +109,7 @@ pub fn trace_preview_misses() {
 /// A later local fallback (for example a built-in motion slot) satisfied the
 /// earlier lookup before the host needed to be involved.
 pub fn resolved_preview_asset(id: u64) {
-    if TRACE_MISSES.load(Ordering::Relaxed) {
+    if tracing() {
         if let Ok(mut misses) = PREVIEW_MISSES.lock() {
             misses.resolved(id);
         }
