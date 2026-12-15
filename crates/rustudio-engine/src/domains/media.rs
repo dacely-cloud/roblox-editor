@@ -373,6 +373,7 @@ impl NodeLists {
 }
 
 enum Load {
+    Preview(rustudio_core::studio_vfs::PreviewWait, u64, bool),
     Fetch(u64, bool),
     Decode(std::sync::mpsc::Receiver<Result<Arc<Pcm>, String>>),
     NextFrame(Arc<Pcm>),
@@ -381,6 +382,7 @@ enum Load {
 }
 
 enum SoundLoad {
+    Preview(rustudio_core::studio_vfs::PreviewWait, u64, bool),
     Fetch(u64, bool),
     Probe(std::sync::mpsc::Receiver<Result<f64, String>>),
     #[cfg(target_arch = "wasm32")]
@@ -882,12 +884,18 @@ fn poll_fetch(id: &str, asset: u64, eager: bool) -> Got {
     match rustudio_core::assets::public_prefetch(asset) {
         rustudio_core::assets::Fetch::Ready(b) => decode(id, b, eager),
         rustudio_core::assets::Fetch::Pending => Got::Pending(Load::Fetch(asset, eager)),
-        rustudio_core::assets::Fetch::Unavailable(e) => Got::Failed(e),
+        rustudio_core::assets::Fetch::Unavailable(e) => match rustudio_core::studio_vfs::preview_wait(asset) {
+            Some(wait) => Got::Pending(Load::Preview(wait, asset, eager)),
+            None => Got::Failed(e),
+        },
     }
 }
 
 fn poll_load(id: &str, l: Load) -> Got {
     match l {
+        Load::Preview(wait, asset, eager) => {
+            if wait.ready() { poll_fetch(id, asset, eager) } else { Got::Pending(Load::Preview(wait, asset, eager)) }
+        }
         Load::Fetch(a, eager) => poll_fetch(id, a, eager),
         Load::NextFrame(p) => Got::Ready(p),
         Load::Decode(rx) => match rx.try_recv() {
@@ -977,12 +985,22 @@ fn poll_sound_fetch(id: &str, asset: u64, eager: bool) -> GotLen {
     match rustudio_core::assets::public_prefetch(asset) {
         rustudio_core::assets::Fetch::Ready(b) => probe_len(id, b, eager),
         rustudio_core::assets::Fetch::Pending => GotLen::Pending(SoundLoad::Fetch(asset, eager)),
-        rustudio_core::assets::Fetch::Unavailable(_) => GotLen::Failed,
+        rustudio_core::assets::Fetch::Unavailable(_) => match rustudio_core::studio_vfs::preview_wait(asset) {
+            Some(wait) => GotLen::Pending(SoundLoad::Preview(wait, asset, eager)),
+            None => GotLen::Failed,
+        },
     }
 }
 
 fn poll_sound_len(id: &str, l: SoundLoad) -> GotLen {
     match l {
+        SoundLoad::Preview(wait, asset, eager) => {
+            if wait.ready() {
+                poll_sound_fetch(id, asset, eager)
+            } else {
+                GotLen::Pending(SoundLoad::Preview(wait, asset, eager))
+            }
+        }
         SoundLoad::Fetch(a, eager) => poll_sound_fetch(id, a, eager),
         SoundLoad::Probe(rx) => match rx.try_recv() {
             Ok(Ok(secs)) => GotLen::Ready(secs),

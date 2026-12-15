@@ -4,7 +4,7 @@ import {assetFrame} from './asset-frame.mjs';
 
 const rate = 16000;
 const samples = rate / 2;
-const wave = Buffer.alloc(44 + samples * 2);
+export const wave = Buffer.alloc(44 + samples * 2);
 wave.write('RIFF');
 wave.writeUInt32LE(wave.length - 8, 4);
 wave.write('WAVEfmt ', 8);
@@ -20,15 +20,8 @@ wave.writeUInt32LE(samples * 2, 40);
 for (let i = 0; i < samples; ++i) {
   wave.writeInt16LE(Math.round(6000 * Math.sin(2 * Math.PI * 512 * i / rate)), 44 + i * 2);
 }
-const id = 9007199254741025n;
-const document = Buffer.from(`<roblox version="4">
-  <Item class="Workspace" referent="ws">
-    <Properties><string name="Name">Workspace</string></Properties>
-    <Item class="SpawnLocation" referent="spawn">
-      <Properties><bool name="Anchored">true</bool></Properties>
-    </Item>
-  </Item>
-  <Item class="SoundService" referent="ss">
+export const id = 9007199254741025n;
+const service = `  <Item class="SoundService" referent="ss">
     <Properties><string name="Name">SoundService</string></Properties>
     <Item class="Sound" referent="sound">
       <Properties>
@@ -39,13 +32,29 @@ const document = Buffer.from(`<roblox version="4">
       </Properties>
     </Item>
   </Item>
+`;
+export function scriptedPlace(source, audio) {
+  return Buffer.from(`<roblox version="4">
+  <Item class="StarterPlayer" referent="starter">
+    <Properties><token name="GameSettingsAvatar">0</token></Properties>
+  </Item>
+  <Item class="Workspace" referent="ws">
+    <Properties><string name="Name">Workspace</string></Properties>
+    <Item class="SpawnLocation" referent="spawn">
+      <Properties><bool name="Anchored">true</bool></Properties>
+    </Item>
+  </Item>
+  ${audio ? service : ''}
   <Item class="StarterGui" referent="gui">
     <Properties><string name="Name">StarterGui</string></Properties>
     <Item class="LocalScript" referent="start">
       <Properties>
-        <ProtectedString name="Source">game:GetService("SoundService"):WaitForChild("Tone"):Play()</ProtectedString>
+        <ProtectedString name="Source"><![CDATA[${source}]]></ProtectedString>
       </Properties>
     </Item>
   </Item>
 </roblox>`);
-export const audioSnapshot = assetFrame(document, id, wave);
+}
+
+const place = scriptedPlace('game:GetService("SoundService"):WaitForChild("Tone"):Play()', true);
+export const audioSnapshot = assetFrame(place, id, wave);

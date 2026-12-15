@@ -1739,9 +1739,11 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     // its arrival frame took hundreds of ms of one step.
     lua.globals().set(
         "__rs_anim_asset",
-        lua.create_function(|lua, id: f64| {
+        lua.create_function(|lua, digits: String| {
             let _s = rustudio_core::bench::scope("anim_asset_decode");
-            let id = id as u64;
+            let Ok(id) = digits.parse::<u64>() else {
+                return Ok((Value::Nil, false));
+            };
             let key = id.to_string();
             let stashed = STASHED_DOMS.with(|m| m.borrow_mut().remove(&id));
             let decoded = if let Some(dom) = stashed {

@@ -14915,8 +14915,11 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
         // in the background) or the reason it can't be had.
         g.set(
             "__rs_asset_ready",
-            lua.create_function(|lua, id: f64| {
-                Ok(match rustudio_core::assets::public_prefetch(id as u64) {
+            lua.create_function(|lua, digits: String| {
+                let Ok(id) = digits.parse::<u64>() else {
+                    return Ok(Value::String(lua.create_string("Invalid asset ID")?));
+                };
+                Ok(match rustudio_core::assets::public_prefetch(id) {
                     rustudio_core::assets::Fetch::Ready(_) => Value::Boolean(true),
                     rustudio_core::assets::Fetch::Pending => Value::Boolean(false),
                     rustudio_core::assets::Fetch::Unavailable(e) => Value::String(lua.create_string(&e)?),

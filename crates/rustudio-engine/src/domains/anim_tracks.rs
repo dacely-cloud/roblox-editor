@@ -280,6 +280,8 @@ pub struct Tracks {
     activation_count: u64,
     all: rustc_hash::FxHashMap<Ref, Track>,
     seqs: rustc_hash::FxHashMap<String, Rc<Seq>>,
+    /// Shared per numeric ID by all active, idle and graph tracks awaiting a host response.
+    preview_waits: rustc_hash::FxHashMap<u64, rustudio_core::studio_vfs::PreviewWait>,
     /// Clip id → the Animator step it was first asked for in (`load`).
     first_asked: rustc_hash::FxHashMap<String, u64>,
     /// Rig → cached animation bindings, refreshed when its topology changes.
@@ -1004,6 +1006,15 @@ fn load(lua: &Lua, id: &str) -> mlua::Result<(Option<Rc<Seq>>, bool)> {
         }
     }
     let asset = numeric_asset_id(id);
+    if let Some(number) = asset {
+        let mut state = tracks(lua);
+        if let Some(wait) = state.preview_waits.get(&number) {
+            if !wait.ready() {
+                return Ok((None, true));
+            }
+            state.preview_waits.remove(&number);
+        }
+    }
     let registered = asset.is_some()
         && lua
             .globals()
@@ -1082,6 +1093,10 @@ fn load(lua: &Lua, id: &str) -> mlua::Result<(Option<Rc<Seq>>, bool)> {
                         let seq = Rc::new(seq_from_parsed(lua, parsed)?);
                         tracks(lua).seqs.insert(id.to_owned(), seq.clone());
                         return Ok((Some(seq), false));
+                    }
+                    if let Some(wait) = rustudio_core::studio_vfs::preview_wait(n) {
+                        tracks(lua).preview_waits.insert(n, wait);
+                        return Ok((None, true));
                     }
                 }
                 rustudio_core::assets::Fetch::Unavailable(_) => {}

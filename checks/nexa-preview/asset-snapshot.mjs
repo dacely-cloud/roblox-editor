@@ -6,7 +6,7 @@ const checkerboard = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAIElEQVR4nGNg+M8AR0hMBpzig1ADyYoGoYZBGKwjMR4AEXn/AdsTRNYAAAAASUVORK5CYII=',
   'base64',
 );
-const id = 9007199254741027n;
+export const id = 9007199254741027n;
 export const dynamicDocument = Buffer.from(`<roblox version="4">
   <Item class="Workspace" referent="ws">
     <Properties><string name="Name">Workspace</string></Properties>

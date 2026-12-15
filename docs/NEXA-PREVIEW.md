@@ -18,7 +18,9 @@ Game-authored UI is independent. Model previews omit the player HUD.
 To check these controls, play `checks/nexa-preview/hud.rbxlx`. The server
 sets health to 47 and changes Score from 111 to 222. Press 1 to equip Ball.
 Press H to hide the list, health, chat and hotbar, keeping the place's own
-label visible. Press H again to restore them.
+label visible. Press H again to restore them. Run
+`node checks/nexa-preview/check.mjs checks/nexa-preview/hud.rbxlx` to check
+the chat control, health bar, hotbar slot and game label across both toggles.
 
 ## Build and serve
 
@@ -124,12 +126,25 @@ entry records in an ArrayBuffer, using the format below without a document
 or header. Wait for `assetsAdded` or `assetsRejected` before sending another
 batch. Duplicate IDs and malformed records reject the whole batch. The
 combined limits include all prior batches. Play continues with the existing
-camera, character and scripts. Restart to replay a missed one-time event.
+camera, character and scripts. When a requested clip or sound arrives,
+its pending playback can start on the original track. The host never issues
+a second Play command. Restart only to replay
+events that have already ended or to recreate a deleted instance.
 
 Run `PREVIEW_ASSETS=discover node checks/nexa-preview/check.mjs` to exercise
 a script that constructs an image reference during Play. The check verifies
 the exact ID, the absence of network requests from the player, live texture
 pixels, continued animation, duplicate rejection and persistence on Restart.
+Use `PREVIEW_ASSETS=animation` and `PREVIEW_ASSETS=sound` to exercise a
+script that calls Play once before receiving the corresponding media. The
+test checks shoulder movement or the sound playback clock. IDs above 2⁵³
+must reach the host exactly once with every digit intact. These checks use
+a generated clip and PCM tone. They do not need an account.
+
+On Linux, run `node checks/nexa-preview/native-playback.mjs` on a GPU display
+with xdotool, ImageMagick and a dedicated audio sink. It runs both fixtures,
+delivers each batch through the desktop pipe and reads the game’s result
+from the GPU window.
 
 Use the original filename and frame protocol. The optional binary payload
 starts with ASCII `NEXAPAK1`, little-endian u32 document size, little-endian

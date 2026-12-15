@@ -143,11 +143,24 @@ fn listener_teleport_does_not_shift_pitch() {
     assert_eq!(listener_velocity(last, Vec3::Y, 1.0), Vec3::ZERO);
 }
 
+enum SoundWait {
+    Download,
+    Preview(rustudio_core::studio_vfs::PreviewWait),
+}
+
+impl SoundWait {
+    fn should_poll(&self) -> bool {
+        match self {
+            Self::Download => true,
+            Self::Preview(wait) => wait.ready(),
+        }
+    }
+}
+
 struct Track {
     server: Option<Ref>,
     client: Option<Ref>,
-    /// Sound id still downloading.
-    pending: Option<String>,
+    pending: Option<SoundWait>,
     /// The SoundId it last started with.
     id: Option<String>,
     /// SoundService:PlayLocalSound's copy: plays, but the Sound's own state
@@ -3211,10 +3224,20 @@ impl Game {
             }
             rustudio_core::assets::Fetch::Pending => {
                 if let Some(t) = self.play.as_mut().and_then(|s| s.game.tracks.get_mut(&key)) {
-                    t.pending = Some(id);
+                    t.pending = Some(SoundWait::Download);
                 }
             }
             rustudio_core::assets::Fetch::Unavailable(why) => {
+                // A pending preview track belongs to the original Play command.
+                // Stop, removal and a new Play still supersede it normally.
+                if let Some(wait) = rustudio_core::assets::asset_ref(&id)
+                    .and_then(|asset| rustudio_core::studio_vfs::preview_wait(asset.id))
+                {
+                    if let Some(t) = self.play.as_mut().and_then(|s| s.game.tracks.get_mut(&key)) {
+                        t.pending = Some(SoundWait::Preview(wait));
+                    }
+                    return;
+                }
                 // Given up on: no per-frame retry, one warning, the game goes on.
                 if let Some(s) = self.play.as_mut() {
                     s.game.tracks.remove(&key);
@@ -3613,7 +3636,7 @@ impl Game {
             let mut pending = Vec::new();
             if let Some(s) = self.play.as_ref() {
                 for (k, t) in &s.game.tracks {
-                    if t.pending.is_some() {
+                    if t.pending.as_ref().is_some_and(SoundWait::should_poll) {
                         pending.push(*k);
                     }
                 }

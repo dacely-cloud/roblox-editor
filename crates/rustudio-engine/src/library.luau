@@ -1179,7 +1179,8 @@ local function load_sequence(id)
     local kfs = registered[id]
     local owned_model = nil
     local temporary = string.find(id, "rbxtemp", 1, true)
-    local n = tonumber(string.match(id, "(%d+)%s*$"))
+    -- Numeric content IDs can exceed the precision of a Luau number.
+    local n = string.match(id, "(%d+)%s*$")
     if not kfs and not temporary then
         if n then
             local state = __rs_asset_ready(n)
@@ -1303,7 +1304,7 @@ local function validate_anim_id(uri, for_load)
         if not digits then
             error("Invalid animation id '<error:  assetid does not start with a number>': ", 0)
         end
-        return tonumber(string.sub(digits, 1, 19))
+        return digits
     end
     local low = string.lower(uri)
     if string.sub(low, 1, 7) == "http://" or string.sub(low, 1, 8) == "https://" or string.sub(uri, 1, 10) == "rbxhttp://" then
@@ -1320,7 +1321,7 @@ local function validate_anim_id(uri, for_load)
         if not final_d then
             error("Invalid animation id 'rbxassetid://" .. string.sub(named, 1, 19) .. "': ", 0)
         end
-        return tonumber(string.sub(final_d, 1, 19))
+        return final_d
     end
     if string.sub(uri, 1, 11) == "rbxasset://" then
         error("Invalid animation id '<error: rbxasset:// file not found>': ", 0)

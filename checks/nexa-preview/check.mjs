@@ -24,9 +24,13 @@ const gpu = process.env.PREVIEW_GPU;
 const hardware = gpu === 'hardware';
 const desktop = hardware || gpu === 'reject-software';
 const script = await readFile(new URL('preview.js', base), 'utf8');
-const discover = process.env.PREVIEW_ASSETS === 'discover';
-const snapshot = process.env.PREVIEW_ASSETS === '1';
-const fixtureAssets = await import('./asset-snapshot.mjs');
+const kind = process.env.PREVIEW_ASSETS;
+const playback = ['sound', 'animation'].includes(kind);
+const discover = kind === 'discover' || playback;
+const snapshot = kind === '1';
+const fixtureAssets = playback
+  ? (await import('./playback-snapshot.mjs')).playback(kind)
+  : await import('./asset-snapshot.mjs');
 const place = discover ? fixtureAssets.dynamicDocument : snapshot && !process.argv[2]
   ? fixtureAssets.assetSnapshot
   : await readFile(fixture);
@@ -143,6 +147,13 @@ async function verify(browser, host, origin) {
     })()`);
   }
   async function playingFrame() {
+    if (kind === 'sound') {
+      // Click the frame's Enable sound button if Chrome suspended its AudioContext.
+      await pause(900);
+      for (const type of ['mousePressed', 'mouseReleased']) {
+        await call('Input.dispatchMouseEvent', {type, x: 528, y: 370, button: 'left', clickCount: 1});
+      }
+    }
     let png = await screenshot();
     // The first GUI draw can precede the GPU upload of its image.
     if (snapshot || discover) {
@@ -171,20 +182,59 @@ async function verify(browser, host, origin) {
   await command('play', 'playing');
   if (discover) {
     for (let i = 0; i < 36 && !await evaluate('window.misses.length'); ++i) await pause(250);
-    assert.deepEqual(await evaluate('window.misses'), ['9007199254741027']);
-    assert.ok(!await hasPart(await screenshot(300)), 'The missing image must begin unloaded');
+    assert.deepEqual(await evaluate('window.misses'), [fixtureAssets.id.toString()]);
+    assert.ok(!await hasPart(await screenshot(300)), 'The missing asset must begin unloaded');
     await command('addAssets', 'assetsAdded');
     const live = await playingFrame();
-    assert.ok(await hasPart(live), 'The running GUI must render the approved texture without Restart');
+    assert.ok(await hasPart(live), 'Play must use the delivered asset without Restart');
     assert.notEqual(await screenshot(600), live, 'The existing script must continue animating');
     await command('addAssets', 'assetsRejected');
-    assert.ok(await hasPart(await screenshot(300)), 'A duplicate update must leave the image intact');
+    assert.ok(await hasPart(await screenshot(300)), 'A duplicate update must leave playback intact');
     await command('restart', 'playing');
-    assert.ok(await hasPart(await playingFrame()), 'Restart must retain the approved texture');
+    assert.ok(await hasPart(await playingFrame()), 'Restart must retain the approved asset');
     await command('stop', 'stopped');
-    assert.deepEqual(await evaluate('window.misses'), ['9007199254741027']);
+    assert.deepEqual(await evaluate('window.misses'), [fixtureAssets.id.toString()]);
     assert.deepEqual(new Set(requests), new Set([host + '/', ...Array.from(assets.keys(), name => origin + '/preview/' + name)]));
-    console.log('The scripted texture appeared during Play, kept animating and survived Restart.');
+    console.log(playback ? kind : 'texture', 'loaded during Play and survived Restart.');
+    return;
+  }
+  if (/(?:^|[/\\])hud\.rbxlx$/i.test(String(fixture))) {
+    async function toggle() {
+      for (const type of ['keyDown', 'keyUp']) {
+        await call('Input.dispatchKeyEvent', {type, key: 'h', code: 'KeyH', windowsVirtualKeyCode: 72});
+        await pause(90);
+      }
+    }
+    // H hides the chat control, health bar and tool slot. The game label stays.
+    for (const [index, visible] of [true, false, true].entries()) {
+      if (index) await toggle();
+      const png = await screenshot(index ? 650 : 4200);
+      const controls = await evaluate(`(async () => {
+        const bytes = Uint8Array.from(atob('${png}'), c => c.charCodeAt(0));
+        const image = await createImageBitmap(new Blob([bytes], {type: 'image/png'}));
+        const context = new OffscreenCanvas(image.width, image.height).getContext('2d');
+        context.drawImage(image, 0, 0);
+        image.close();
+        function count(x, y, width, height, matches) {
+          const pixels = context.getImageData(x, y, width, height).data;
+          let hits = 0;
+          for (let i = 0; i < pixels.length; i += 4) {
+            if (matches(pixels[i], pixels[i + 1], pixels[i + 2])) ++hits;
+          }
+          return hits;
+        }
+        const white = (r, g, b) => Math.min(r, g, b) > 210;
+        return {
+          label: count(128, 92, 80, 24, white) > 40,
+          chat: count(126, 20, 24, 28, (r, g, b) => Math.max(r, g, b) < 65) > 280,
+          health: count(460, 24, 68, 18, (r, g, b) => r > 190 && g > 190 && b < 100) > 150,
+          tool: count(281, 352, 38, 26, white) > 10,
+        };
+      })()`);
+      assert.deepEqual(controls, {label: true, chat: visible, health: visible, tool: visible});
+    }
+    await command('stop', 'stopped');
+    console.log('Game HUD persisted while H hid and restored chat, health and tool controls.');
     return;
   }
   const playing = await playingFrame();
