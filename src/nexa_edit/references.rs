@@ -1,5 +1,5 @@
 //! Collect passive dependencies in the VM, independently of player lookups and script output.
-//! The host may subsequently authorize individual IDs. This scan performs no I/O.
+//! The host may subsequently authorize individual IDs. The scan never fetches content.
 
 use rbx_dom_weak::{types::Variant, Instance};
 use serde_json::{json, Value};
@@ -93,6 +93,17 @@ fn asset_id(value: &str) -> Option<u64> {
         return None;
     }
     let value = value.trim();
+    // Use the player's built-in table, including renamed sounds. Restrict this
+    // branch to paths: asset_ref also recognizes legacy web query strings.
+    if value
+        .get(..11)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("rbxasset://"))
+    {
+        if value.contains(['?', '#', '%']) {
+            return None;
+        }
+        return rustudio_core::assets::asset_ref(value).map(|asset| asset.id);
+    }
     let digits = if let Some(id) = value.strip_prefix("rbxassetid://") {
         id
     } else if value.as_bytes().first()?.is_ascii_digit() {
@@ -169,6 +180,21 @@ impl References {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn classic_paths_match_the_player_without_accepting_urls() {
+        assert_eq!(asset_id("rbxasset://Textures/A_Key.png"), Some(12222308));
+        assert_eq!(asset_id("RBXASSET://fonts/pawn.mesh"), Some(12221585));
+        assert_eq!(asset_id(r"rbxasset://sounds\button.ogg"), Some(911771771));
+        for path in [
+            "textures/../textures/A_Key.png",
+            "sounds/button.wav?version=1",
+            "textures/unknown.png",
+            "roblox.com/asset?id=99",
+        ] {
+            assert_eq!(asset_id(&format!("rbxasset://{path}")), None);
+        }
+    }
 
     #[test]
     fn cloud_references_must_be_exact() {

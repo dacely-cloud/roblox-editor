@@ -45,7 +45,9 @@ The optional `referencedAssetIds` list contains up to 128 distinct decimal IDs
 from passive content properties in the edited document. A model export scans
 only the selected subtree. This scan is independent of tree depth and console
 output. It skips source code, arbitrary strings, local paths and explicit
-version requests. A further distinct reference sets `assetReferencesTruncated`
+version requests. Known classic `rbxasset://` paths use the player's
+LegacyContentTable, including old WAV and OGG names for sounds now stored
+as MP3. A further distinct reference sets `assetReferencesTruncated`
 to true. No account lookup happens here. The caller must separately authorize
 the dependencies it supplies to the player. Runtime-only references may appear
 in Play diagnostics.
