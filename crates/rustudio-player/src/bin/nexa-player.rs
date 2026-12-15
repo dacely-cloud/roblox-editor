@@ -81,7 +81,7 @@ fn main() -> ExitCode {
         }
         Err(preview::Error::Invalid) => return ExitCode::FAILURE,
     };
-    let no_gpu = Arc::new(AtomicBool::new(false));
+    let failure = Arc::new(std::sync::OnceLock::new());
     let ready = Arc::new(AtomicBool::new(false));
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
@@ -90,10 +90,10 @@ fn main() -> ExitCode {
             .with_min_inner_size([480.0, 320.0])
             .with_drag_and_drop(false),
         persist_window: false,
-        wgpu_options: gpu::configuration(no_gpu.clone()),
+        wgpu_options: gpu::configuration(failure.clone()),
         ..Default::default()
     };
-    let rejected = no_gpu.clone();
+    let rejected = failure.clone();
     let initialized = ready.clone();
     let result = eframe::run_native(
         "Nexa Playtest",
@@ -105,15 +105,18 @@ fn main() -> ExitCode {
                 .ok_or("missing GPU renderer")?;
             let info = rs.adapter.get_info();
             if !gpu::hardware(&info) || !gpu::hardware(&rs.device.adapter_info()) {
-                rejected.store(true, Ordering::Release);
+                let _ = rejected.set(gpu::Unavailable::NoHardware);
                 return Err("unverified graphics device".into());
             }
             Ok(Box::new(Preview::new(cc, doc, initialized)))
         }),
     );
     if !ready.load(Ordering::Acquire) {
-        if no_gpu.load(Ordering::Acquire) {
-            let _ = status("NEXA_PLAYER_NO_GPU");
+        if let Some(reason) = failure.get() {
+            let _ = status(match reason {
+                gpu::Unavailable::NoHardware => "NEXA_PLAYER_NO_GPU",
+                gpu::Unavailable::MemoryPressure => "NEXA_PLAYER_GPU_BUSY",
+            });
         }
         return ExitCode::FAILURE;
     }

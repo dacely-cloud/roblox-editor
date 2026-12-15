@@ -5,10 +5,7 @@ use egui_wgpu::{
     wgpu::{AdapterInfo, Backend, Backends, DeviceType, PresentMode},
     WgpuConfiguration, WgpuSetup,
 };
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc,
-};
+use std::sync::{Arc, OnceLock};
 
 fn physical(
     kind: DeviceType,
@@ -51,7 +48,30 @@ pub fn hardware(info: &AdapterInfo) -> bool {
     )
 }
 
-pub fn configuration(no_gpu: Arc<AtomicBool>) -> WgpuConfiguration {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unavailable {
+    NoHardware,
+    MemoryPressure,
+}
+
+// The 960x600 native player used ~384 MiB in a measured NVIDIA/X11
+// playtest. Conservatively reject only budgets below 256 MiB before
+// creating a device: the driver can crash before wgpu reports an OOM.
+fn choose<T>(
+    candidates: impl Iterator<Item = T>,
+    free: impl Fn(&T) -> Option<u64>,
+) -> Result<T, Unavailable> {
+    let mut reason = Unavailable::NoHardware;
+    for candidate in candidates {
+        if free(&candidate).is_none_or(|bytes| bytes >= 256 << 20) {
+            return Ok(candidate);
+        }
+        reason = Unavailable::MemoryPressure;
+    }
+    Err(reason)
+}
+
+pub fn configuration(failure: Arc<OnceLock<Unavailable>>) -> WgpuConfiguration {
     let mut options = rustudio_player::offscreen::wgpu_options(false);
     options.surface.present_mode = PresentMode::AutoVsync;
     let WgpuSetup::CreateNew(setup) = &mut options.wgpu_setup else {
@@ -60,11 +80,17 @@ pub fn configuration(no_gpu: Arc<AtomicBool>) -> WgpuConfiguration {
     setup.instance_descriptor.backends = Backends::PRIMARY;
     setup.native_adapter_selector = Some(Arc::new(move |adapters, surface| {
         let surface = surface.ok_or("missing presentation surface")?;
-        let selected = rustudio_render::gpu_caps::rank_adapters(adapters, Some(surface))
+        let eligible = rustudio_render::gpu_caps::rank_adapters(adapters, Some(surface))
             .into_iter()
-            .find(|adapter| hardware(&adapter.get_info()));
-        no_gpu.store(selected.is_none(), Ordering::Release);
-        selected.ok_or_else(|| "no hardware GPU for this window".into())
+            .filter(|adapter| hardware(&adapter.get_info()));
+        choose(eligible, rustudio_render::gpu_caps::discrete_headroom).map_err(|reason| {
+            let _ = failure.set(reason);
+            match reason {
+                Unavailable::NoHardware => "no hardware GPU for this window",
+                Unavailable::MemoryPressure => "insufficient GPU memory for the player",
+            }
+            .into()
+        })
     }));
     options
 }
@@ -74,6 +100,22 @@ mod tests {
     use super::*;
     use Backend::{Dx12, Metal, Vulkan};
     use DeviceType::{Cpu, DiscreteGpu, IntegratedGpu, Other, VirtualGpu};
+
+    #[test]
+    fn skips_busy_devices_without_rejecting_unknown_budgets() {
+        let pick = |budgets: &[Option<u64>]| choose(budgets.iter().copied(), |v| *v);
+        assert_eq!(pick(&[]), Err(Unavailable::NoHardware));
+        assert_eq!(
+            pick(&[Some(0), Some(120 << 20)]),
+            Err(Unavailable::MemoryPressure)
+        );
+        assert_eq!(
+            pick(&[Some(55 << 20), Some(504 << 20)]),
+            Ok(Some(504 << 20))
+        );
+        assert_eq!(pick(&[Some(0), None]), Ok(None));
+        assert_eq!(pick(&[Some(256 << 20)]), Ok(Some(256 << 20)));
+    }
 
     #[test]
     fn only_known_hardware_adapters_pass() {

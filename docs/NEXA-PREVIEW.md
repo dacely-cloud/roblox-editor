@@ -195,6 +195,8 @@ the process when its panel closes.
 
 The first line of stdout is `NEXA_PLAYER_READY` after the first frame or
 `NEXA_PLAYER_NO_GPU` when no eligible adapter is available.
+If compatible hardware has too little memory to start, the first line is
+`NEXA_PLAYER_GPU_BUSY`. Close a graphics application and retry.
 A clip without a rig returns `NEXA_PLAYER_NEEDS_RIG`. Treat early exit,
 a missing response or a different line as a failed launch. After readiness the native
 player reports missing IDs on stdout as `NEXA_ASSET_MISS <decimal-id>`, one
@@ -221,7 +223,13 @@ VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json \
 ```
 
 On discrete Vulkan GPUs with the memory budget extension, the player checks
-how much video memory it can use at startup. Other applications can occupy
+how much video memory it can use at startup. Among equally preferred cards
+that can display the window, it prefers the largest available budget. The
+native player skips cards reporting less than 256 MiB free. This startup
+floor is an estimate based on a 960×600 Linux playtest using 384 MiB and
+a concurrent launch crashing in the driver with 120 MiB available. Drivers
+without an estimate follow the existing hardware selection rules.
+Other applications can occupy
 most of a large graphics card. If the available budget falls within Rustudio’s
 low-memory range, the player starts at a lower automatic quality level and
 uses the general GPU shader for opaque parts. The desktop player still
