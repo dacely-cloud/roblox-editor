@@ -1,5 +1,6 @@
 [package]
 name = "rustudio-player"
+default-run = "rustudio-player"
 description = "Play Roblox places with the rustudio engine"
 version.workspace = true
 edition.workspace = true

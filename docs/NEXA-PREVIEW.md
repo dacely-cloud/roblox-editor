@@ -84,3 +84,24 @@ using locally available data. Uncached remote content, Roblox CoreScript
 packs, Team Create, uploads, account services and publishing are unavailable.
 Use an authorized Studio connection for online operations. Rustudio's
 [engine compatibility limits](ENGINE-GAPS.md) apply.
+
+## Native desktop player
+
+Run `cargo build --locked --release -p rustudio-player --bin nexa-player` on
+the installer target. The desktop shell starts the executable with no arguments,
+a private working directory and a fresh profile. It writes a little-endian
+unsigned 32-bit length and the corresponding place bytes to stdin. One process
+owns one place. Closing the input pipe leaves the window open. The host stops
+the process when its panel closes.
+
+The first line of stdout is `NEXA_PLAYER_READY` after the first frame or
+`NEXA_PLAYER_NO_GPU` when no eligible adapter is available. Treat early exit,
+a missing response or a different line as a failed launch. The host discards
+later output. The same file limits as the embedded preview apply. The renderer
+requires an integrated or discrete GPU and verifies both adapter and device
+using Vulkan, Metal or Direct3D 12. Software rendering is disabled.
+
+Use **Play** or **F5** to run the place, **Restart** or **F5** to run it
+again, and **Stop** or **Shift+F5** to restore the original scene. This is a
+silent, offline playtest. Remote assets may be missing, and the avatar can
+use a placeholder when local Studio content is unavailable.

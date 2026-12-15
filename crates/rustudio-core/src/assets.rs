@@ -465,6 +465,14 @@ pub(crate) fn content_file(content: &Path, rest: &str) -> Option<(PathBuf, PathB
     })
 }
 
+static BUNDLED_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Restrict local URI resolution to built-in Roblox content for the lifetime
+/// of an isolated preview process, including direct service and font callers.
+pub fn restrict_local_uris_to_bundle() {
+    BUNDLED_ONLY.store(true, std::sync::atomic::Ordering::Release);
+}
+
 /// A local file for a non-cloud content id.
 pub fn resolve(id: &str, doc_dir: Option<&Path>) -> Option<PathBuf> {
     let id = id.trim();
@@ -581,6 +589,9 @@ pub fn resolve(id: &str, doc_dir: Option<&Path>) -> Option<PathBuf> {
                 }
             }
         }
+        return None;
+    }
+    if BUNDLED_ONLY.load(std::sync::atomic::Ordering::Acquire) {
         return None;
     }
     if let Some(rest) = id.strip_prefix("file://") {

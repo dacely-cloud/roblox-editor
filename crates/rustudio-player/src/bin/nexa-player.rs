@@ -1,0 +1,272 @@
+//! Offline, single-document native player for Nexa Desktop.
+//! stdin = u32 LE byte length followed by place bytes. stdout = one status line.
+//! The parent supervises the process independently of stdin after loading.
+
+#[path = "nexa_player/gpu.rs"]
+mod gpu;
+#[path = "nexa_player/place.rs"]
+mod place;
+
+use egui_wgpu::wgpu::rwh::{HasWindowHandle, RawWindowHandle};
+use rustudio_core::{doc::Document, time::Instant};
+use rustudio_engine::{runtime::RunMode, theme};
+use rustudio_player::{game::Game, keys::PhysicalKeys};
+use std::{
+    io::Write,
+    process::ExitCode,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+};
+
+fn offline() {
+    // No inherited script hooks, path overrides, traces, sessions, or cloud
+    // settings. This runs before creating any application threads.
+    for (key, _) in std::env::vars_os() {
+        if key
+            .to_string_lossy()
+            .to_ascii_uppercase()
+            .starts_with("RUSTUDIO_")
+        {
+            std::env::remove_var(key);
+        }
+    }
+    for key in [
+        "RUSTUDIO_NEXA_OFFLINE",
+        "RUSTUDIO_NO_SESSION",
+        "RUSTUDIO_NO_UPDATE_CHECK",
+        "RUSTUDIO_NO_PLUGINS",
+        "RUSTUDIO_NO_SETTINGS_SAVE",
+        "RUSTUDIO_LOCAL_DATASTORE",
+        "RUSTUDIO_DATASTORE_MEMORY_ONLY",
+        "RUSTUDIO_NO_AUDIO",
+    ] {
+        std::env::set_var(key, "1");
+    }
+    rustudio_core::offline::enable();
+    rustudio_core::assets::restrict_local_uris_to_bundle();
+    rustudio_engine::audio::set_muted_global(true);
+}
+
+fn status(line: &str) -> std::io::Result<()> {
+    let mut out = std::io::stdout().lock();
+    writeln!(out, "{line}")?;
+    out.flush()
+}
+
+fn main() -> ExitCode {
+    if std::env::args_os().len() != 1 {
+        return ExitCode::FAILURE;
+    }
+    offline();
+    let Ok(doc) = place::read(std::io::stdin().lock()) else {
+        return ExitCode::FAILURE;
+    };
+    let no_gpu = Arc::new(AtomicBool::new(false));
+    let ready = Arc::new(AtomicBool::new(false));
+    let options = eframe::NativeOptions {
+        renderer: eframe::Renderer::Wgpu,
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([960.0, 600.0])
+            .with_min_inner_size([480.0, 320.0])
+            .with_drag_and_drop(false),
+        persist_window: false,
+        wgpu_options: gpu::configuration(no_gpu.clone()),
+        ..Default::default()
+    };
+    let rejected = no_gpu.clone();
+    let initialized = ready.clone();
+    let result = eframe::run_native(
+        "Nexa Playtest",
+        options,
+        Box::new(move |cc| {
+            let rs = cc
+                .wgpu_render_state
+                .as_ref()
+                .ok_or("missing GPU renderer")?;
+            let info = rs.adapter.get_info();
+            if !gpu::hardware(&info) || !gpu::hardware(&rs.device.adapter_info()) {
+                rejected.store(true, Ordering::Release);
+                return Err("unverified graphics device".into());
+            }
+            Ok(Box::new(Preview::new(cc, doc, initialized)))
+        }),
+    );
+    if !ready.load(Ordering::Acquire) {
+        if no_gpu.load(Ordering::Acquire) {
+            let _ = status("NEXA_PLAYER_NO_GPU");
+        }
+        return ExitCode::FAILURE;
+    }
+    rustudio_render::render_thread::wait();
+    let limit = std::time::Duration::from_secs_f32(rustudio_core::mech::GPU_WORKER_EXIT_WAIT_S);
+    if result.is_err() || !rustudio_render::render_thread::quiesce(limit) {
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}
+
+struct Preview {
+    game: Game,
+    context: egui::Context,
+    started: Instant,
+    last_frame: Instant,
+    ready: Arc<AtomicBool>,
+    failed: bool,
+}
+
+impl Preview {
+    fn new(cc: &eframe::CreationContext<'_>, doc: Document, ready: Arc<AtomicBool>) -> Self {
+        let wayland = cc
+            .window_handle()
+            .ok()
+            .map(|h| matches!(h.as_raw(), RawWindowHandle::Wayland(_)));
+        rustudio_engine::mouse_lock::note_window(wayland);
+        rustudio_engine::ti::install(&cc.egui_ctx);
+        theme::apply(&cc.egui_ctx);
+        if !cfg!(target_os = "macos") {
+            cc.egui_ctx
+                .options_mut(|options| options.quit_shortcuts.clear());
+        }
+        let mut game = Game::new(cc.wgpu_render_state.clone());
+        game.allow_multi_window = false;
+        game.keep_game_settings = false;
+        game.show_core_gui = false;
+        game.doc = doc;
+        if !game.use_saved_camera() {
+            game.frame_all();
+        }
+        let now = Instant::now();
+        Self {
+            game,
+            context: cc.egui_ctx.clone(),
+            started: now,
+            last_frame: now,
+            ready,
+            failed: false,
+        }
+    }
+
+    fn stop(&mut self) {
+        self.game.release_game_mouse(&self.context);
+        if self.game.is_playing() {
+            self.game.stop_play(&mut ());
+        }
+        self.game.phys.clear();
+        self.context.request_repaint();
+    }
+
+    fn play(&mut self) {
+        self.stop();
+        self.game.start_play(RunMode::Play, &mut (), true, None);
+        self.failed = !self.game.is_playing();
+        self.started = Instant::now();
+        self.last_frame = self.started;
+    }
+
+    fn controls(&mut self, ui: &mut egui::Ui) {
+        let playing = self.game.is_playing();
+        let ready = self.ready.load(Ordering::Acquire);
+        let mut start = false;
+        let mut stop = false;
+        if ready {
+            // Shift+F5 also works while the game has locked the pointer.
+            stop = playing
+                && self
+                    .context
+                    .input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::F5));
+            start = self
+                .context
+                .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F5));
+        }
+        egui::Panel::top("controls")
+            .exact_size(46.0)
+            .show(ui, |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.add_space(6.0);
+                    ui.spacing_mut().button_padding = egui::vec2(13.0, 6.0);
+                    start |= ui
+                        .add_enabled(ready && !playing, egui::Button::new("Play"))
+                        .on_hover_text("F5")
+                        .clicked();
+                    stop |= ui
+                        .add_enabled(playing, egui::Button::new("Stop"))
+                        .on_hover_text("Shift+F5")
+                        .clicked();
+                    start |= ui
+                        .add_enabled(playing, egui::Button::new("Restart"))
+                        .on_hover_text("F5")
+                        .clicked();
+                    ui.separator();
+                    ui.weak(if self.failed {
+                        "Could not start"
+                    } else if playing {
+                        "Playing offline"
+                    } else {
+                        "Offline preview"
+                    });
+                });
+            });
+        egui::Panel::bottom("source")
+            .exact_size(24.0)
+            .show(ui, |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.add_space(6.0);
+                    ui.weak("Rustudio · GPLv3 · Source   https://github.com/dacely-cloud/rustudio");
+                });
+            });
+        if stop {
+            self.stop();
+        } else if start {
+            self.play();
+        }
+    }
+}
+
+impl eframe::App for Preview {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        raw.dropped_files.clear();
+        raw.hovered_files.clear();
+        if self.game.play_game_input() && ctx.memory(|m| m.focused().is_none()) {
+            PhysicalKeys::keep_tab_for_game(raw);
+        }
+        self.game.phys.ingest(raw);
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
+        if rustudio_render::gpu_health::lost().is_some()
+            || rustudio_render::gpu_health::take_uncaptured().is_some()
+        {
+            std::process::exit(1);
+        }
+        // Announce readiness after the initial viewport has been submitted.
+        if self.game.frame_no == 1 {
+            self.ready.store(true, Ordering::Release);
+            if status("NEXA_PLAYER_READY").is_err() {
+                std::process::exit(1);
+            }
+        }
+        self.controls(ui);
+        let now = Instant::now();
+        let dt = now.duration_since(self.last_frame).as_secs_f32();
+        self.last_frame = now;
+        let game = &mut self.game;
+        game.frame_no += 1;
+        game.poll_assets();
+        if game.is_playing() {
+            game.play_tick(&self.context, game.play_step(dt), &mut (), true, false);
+        }
+        game.game_keys(&self.context, true);
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(theme::bg()))
+            .show(ui, |ui| game.player_viewport(ui, self.started));
+        if game.is_playing() || !self.ready.load(Ordering::Acquire) {
+            self.context.request_repaint();
+        }
+    }
+
+    fn on_exit(&mut self) {
+        self.stop();
+    }
+}
