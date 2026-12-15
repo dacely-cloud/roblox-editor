@@ -24,7 +24,7 @@ function documentView(bytes) {
   if (view.byteLength < 16) return null;
   const length = view.getUint32(8, true);
   const count = view.getUint32(12, true);
-  if (!length || !count || count > 32) return null;
+  if (!length || !count || count > 128) return null;
   let offset = 16 + length;
   const ids = new Set();
   for (let i = 0; i < count; ++i) {

@@ -127,7 +127,7 @@ Use the original filename and frame protocol. The optional binary payload
 starts with ASCII `NEXAPAK1`, little-endian u32 document size, little-endian
 u32 asset count and the original document. Each entry is a positive Roblox
 ID through 2⁶³−1 as little-endian u64, little-endian u32 byte count and the
-asset bytes. Supply 1–32 distinct assets of 1 byte to 8 MiB each. Keep the
+asset bytes. Supply 1–128 distinct assets of 1 byte to 8 MiB each. Keep the
 whole payload within 32 MiB. The offline VM harness accepts the same frame
 payload in a regular place or model file for Play and capture.
 

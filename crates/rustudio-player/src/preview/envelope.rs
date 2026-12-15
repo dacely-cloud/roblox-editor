@@ -5,7 +5,7 @@ use super::{Error, MAX_BYTES};
 use std::collections::HashSet;
 
 pub const PACKAGE_MAGIC: &[u8; 8] = b"NEXAPAK1";
-const MAX_ASSETS: usize = 32;
+const MAX_ASSETS: usize = 128;
 const MAX_ASSET_BYTES: usize = 8 * 1024 * 1024;
 
 pub(super) struct Payload {
@@ -120,11 +120,11 @@ mod tests {
             vec![0],
             vec![42, 42],
             vec![1 << 63],
-            (1..=33).collect(),
+            (1..=129).collect(),
         ] {
             assert!(decode(frame(doc, &ids)).is_err());
         }
-        assert!(decode(frame(doc, &(1..=32).collect::<Vec<_>>())).is_ok());
+        assert!(decode(frame(doc, &(1..=128).collect::<Vec<_>>())).is_ok());
         for offset in [8, 12, 16 + doc.len() + 8] {
             for value in [0, u32::MAX] {
                 let mut bad = bytes.clone();

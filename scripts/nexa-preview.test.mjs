@@ -92,12 +92,13 @@ test('authorized asset frames check the nested document, exact lengths and IDs b
   const accepted = bytes => boundedPlace({name: 'place.rbxl', bytes});
   const xml = new TextEncoder().encode('<roblox version="4"></roblox>').buffer;
   const packet = envelope(xml);
+  assert.ok(accepted(envelope(xml, Array.from({length:128}, (_, i) => BigInt(i+1)))));
   assert.ok(accepted(packet));
   for (let i = 0; i < packet.byteLength; i++) assert.ok(!accepted(packet.slice(0, i)));
   const extra = new Uint8Array(packet.byteLength + 1);
   extra.set(new Uint8Array(packet));
   assert.ok(!accepted(extra.buffer));
-  for (const ids of [[], [0n], [1n, 1n], [1n << 63n], Array.from({length:33}, (_, i) => BigInt(i+1))]) {
+  for (const ids of [[], [0n], [1n, 1n], [1n << 63n], Array.from({length:129}, (_, i) => BigInt(i+1))]) {
     assert.ok(!accepted(envelope(xml, ids)));
   }
   for (const offset of [8, 12, 16 + xml.byteLength + 8]) {
