@@ -141,3 +141,22 @@ most of a large graphics card. If the available budget falls within Rustudio’s
 low-memory range, the player starts at a lower automatic quality level and
 uses the general GPU shader for opaque parts. The desktop player still
 requires a hardware GPU.
+
+## Website playback without a dedicated player origin
+
+Run `node scripts/package-nexa-offline.mjs` after the preview build. It
+produces `dist/preview.bin` and prints the SHA-256, total bytes and compressed
+HTML length for the embedding application. Serve this file as binary data.
+Keep the license, attribution and corresponding source link with it.
+
+The file contains two gzip streams. First verify the pinned size and digest
+of the complete download. Decompress the HTML portion into a document blob
+and use its URL with a fresh UUID fragment in an iframe sandboxed with only
+`allow-scripts allow-pointer-lock`. The embedded policy permits only the
+hashed bootstrap and WebAssembly, with all network requests disabled.
+
+The opaque child creates a MessageChannel. Check the sending window, opaque
+origin, protocol, one-time UUID and single port in the connect event. Return
+the compressed WASM portion as a Blob over that port. Keep all further
+commands, bytes and replies on the port using the existing player protocol.
+Release the document URL, close the port and remove the frame on disposal.

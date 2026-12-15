@@ -96,11 +96,18 @@ function hardwareAdapter(backend, name, cpu, platform) {
     /nvidia|geforce|quadro|tesla|intel|amd|radeon|apple|adreno|mali|powervr|vivante|broadcom|v3d/i.test(name);
 }
 
-async function boot(origin) {
+// A website can also supply the pinned runtime over a private port in an
+// opaque frame. Only the ordinary dedicated host uses window messaging.
+async function boot(origin, isolated) {
+  const port = isolated?.port;
+  function post(data) {
+    if (port) port.postMessage(data);
+    else window.parent.postMessage(data, origin);
+  }
   let failed = false;
   let loaded = false;
   function reply(type, message) {
-    if (!failed) window.parent.postMessage({channel, type, message}, origin);
+    if (!failed) post({channel, type, message});
   }
   function fail(message) {
     if (failed) return;
@@ -114,8 +121,11 @@ async function boot(origin) {
   try {
     // Asset workers yield through the same timer bridge as the full editor.
     window.__rswSleep = ms => new Promise(resolve => setTimeout(resolve, ms));
-    const {default: init, Preview} = await import('./player.js');
-    await init();
+    const {default: init, Preview} = isolated?.bindings ?? await import('./player.js');
+    if (isolated) {
+      await init({module_or_path: isolated.module});
+      isolated = undefined;
+    } else await init();
     installPointerLock();
     const player = new Preview();
     const desktop = location.hash === '#windows' || location.hash === '#desktop';
@@ -140,9 +150,10 @@ async function boot(origin) {
     window.addEventListener('pagehide', () => {
       player.destroy();
       player.free();
+      port?.close();
     }, {once: true});
-    window.addEventListener('message', event => {
-      if (failed || !fromParent(event, origin)) return;
+    (port ?? window).addEventListener('message', event => {
+      if (failed || (port ? event.data?.channel !== channel : !fromParent(event, origin))) return;
       const {data} = event;
       try {
         if (data.type === 'load') {
@@ -165,11 +176,13 @@ async function boot(origin) {
       }
     });
     status.textContent = 'Waiting for a place or model…';
-    if (!failed) window.parent.postMessage({channel, type: 'ready', renderer}, origin);
+    if (!failed) post({channel, type: 'ready', renderer});
   } catch {
     fail('Could not start Rustudio. Check WebGPU or WebGL2 support.');
   }
 }
-const origin = embeddingOrigin();
-if (origin && origin !== location.origin) void boot(origin);
-else status.textContent = 'Open this preview from Nexa.';
+if (location.protocol !== 'blob:') {
+  const origin = embeddingOrigin();
+  if (origin && origin !== location.origin) void boot(origin);
+  else status.textContent = 'Open this preview from Nexa.';
+}

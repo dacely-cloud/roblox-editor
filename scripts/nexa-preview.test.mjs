@@ -92,3 +92,32 @@ test('desktop refuses software devices and unverifiable GL renderers', () => {
   assert.equal(hardwareAdapter('webgl2', 'WebKit WebGL', false), false);
   assert.equal(hardwareAdapter('other', 'NVIDIA', false), false);
 });
+
+const isolated = new vm.Script(readFileSync(new URL('../web/preview/isolated.js', import.meta.url), 'utf8'));
+test('the isolated player returns a private port only to its blob creator', () => {
+  const key = 'f30ca40b-4cfb-4472-8817-d68809e3507c';
+  const messages = [];
+  const context = {
+    location: {protocol: 'blob:', href: 'blob:https://chat.example.org/asset', hash: '#' + key},
+    window: {parent: {postMessage(...args) { messages.push(args); }}},
+    channel: 'nexa.roblox.preview.v1',
+    self: {origin: 'https://chat.example.org'},
+    URL, MessageChannel,
+  };
+  isolated.runInNewContext(context);
+  assert.equal(messages.length, 0);
+  context.self.origin = 'null';
+  context.location.hash = '#desktop';
+  isolated.runInNewContext(context);
+  assert.equal(messages.length, 0);
+  context.location.hash = '#' + key;
+  isolated.runInNewContext(context);
+  assert.equal(messages.length, 1);
+  const [message, target, ports] = messages[0];
+  assert.equal(target, 'https://chat.example.org');
+  assert.equal(message.key, key);
+  assert.equal(message.type, 'connect');
+  assert.equal(message.channel, context.channel);
+  assert.equal(ports.length, 1);
+  ports[0].close();
+});
