@@ -207,6 +207,17 @@ async function boot(origin, isolated) {
           loaded = true;
           status.textContent = '';
           reply('loaded');
+        } else if (loaded && data.type === 'addAssets') {
+          if (!(data.bytes instanceof ArrayBuffer) || data.bytes.byteLength > 32 * 1024 * 1024 ||
+              !Number.isInteger(data.count) || data.count < 1 || data.count > 128) {
+            return reply('assetsRejected');
+          }
+          try {
+            player.add_assets(data.count, new Uint8Array(data.bytes));
+          } catch {
+            return reply('assetsRejected');
+          }
+          reply('assetsAdded');
         } else if (loaded && (data.type === 'play' || data.type === 'restart')) {
           if (data.type === 'restart') audio.stopAll();
           player.play(data.type === 'restart');
@@ -222,7 +233,7 @@ async function boot(origin, isolated) {
       }
     });
     status.textContent = 'Waiting for a place or model…';
-    if (!failed) post({channel, type: 'ready', renderer});
+    if (!failed) post({channel, type: 'ready', renderer, assetUpdates: true});
   } catch {
     fail('Could not start Rustudio. Check WebGPU or WebGL2 support.');
   }

@@ -96,6 +96,15 @@ impl Preview {
         Ok(())
     }
 
+    /// Add only the new records from an authorized snapshot, never another document.
+    pub fn add_assets(&self, count: usize, bytes: Vec<u8>) -> Result<(), JsValue> {
+        let mut app = self.player()?;
+        preview::add_assets(&mut app.game, count, &bytes)
+            .map_err(|_| JsValue::from_str("Invalid player asset update."))?;
+        app.context.request_repaint();
+        Ok(())
+    }
+
     pub fn play(&self, restart: bool) -> Result<(), JsValue> {
         let mut app = self.player()?;
         let kind = app

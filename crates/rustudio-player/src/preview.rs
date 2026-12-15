@@ -94,19 +94,21 @@ pub fn kind_from_name(name: &str) -> Result<DocKind, Error> {
 /// The native child and browser instance each host exactly one game. Its
 /// snapshots stay available through Stop/Restart, then leave the in-memory VFS.
 #[derive(Default)]
-pub(crate) struct PreviewAssets(Vec<u64>);
+pub(crate) struct PreviewAssets {
+    ids: Vec<u64>,
+    used: usize,
+}
 
 impl PreviewAssets {
-    fn replace(&mut self, entries: Vec<(u64, Vec<u8>)>) {
-        self.clear();
+    fn append(&mut self, entries: Vec<(u64, Vec<u8>)>) {
         for (id, data) in entries {
             rustudio_core::studio_vfs::insert_rbx_asset(id, std::sync::Arc::new(data));
-            self.0.push(id);
+            self.ids.push(id);
         }
     }
 
     fn clear(&mut self) {
-        for id in self.0.drain(..) {
+        for id in self.ids.drain(..) {
             rustudio_core::studio_vfs::remove_rbx_asset(id);
         }
     }
@@ -122,10 +124,12 @@ pub struct PreviewDocument {
     doc: Document,
     kind: DocKind,
     assets: Vec<(u64, Vec<u8>)>,
+    used: usize,
 }
 
 impl PreviewDocument {
     pub fn decode(kind: DocKind, title: String, bytes: Vec<u8>) -> Result<Self, Error> {
+        let size = bytes.len();
         let envelope::Payload { document: bytes, assets } = envelope::decode(bytes)?;
         if !valid_envelope(&bytes) || (!assets.is_empty() && !rustudio_core::offline::enabled()) {
             return Err(Error::Invalid);
@@ -144,7 +148,9 @@ impl PreviewDocument {
                 stage(dom, title)?
             }
         };
-        Ok(Self { doc, kind, assets })
+        // Reserve the header even when the game started as a plain document.
+        let used = if assets.is_empty() { size + 16 } else { size };
+        Ok(Self { doc, kind, assets, used })
     }
 
     pub fn asset_count(&self) -> usize {
@@ -152,10 +158,12 @@ impl PreviewDocument {
     }
 
     pub fn install(self, game: &mut Game) -> DocKind {
-        if !game.preview_assets.0.is_empty() {
+        if !game.preview_assets.ids.is_empty() {
             game.assets = Default::default();
         }
-        game.preview_assets.replace(self.assets);
+        game.preview_assets.clear();
+        game.preview_assets.used = self.used;
+        game.preview_assets.append(self.assets);
         game.doc = self.doc;
         // Both hosts play a place with Rustudio's in-game menu, topbar and
         // backpack. A staged model has no avatar and keeps its clean viewport.
@@ -174,6 +182,29 @@ impl PreviewDocument {
         }
         self.kind
     }
+}
+
+/// Extend one host-authorized snapshot without replacing the DataModel, scripts
+/// or camera. Existing downloads remain immutable until this document closes.
+pub fn add_assets(game: &mut Game, count: usize, bytes: &[u8]) -> Result<(), Error> {
+    if !rustudio_core::offline::enabled() || game.preview_assets.used == 0 {
+        return Err(Error::Invalid);
+    }
+    let cached = &mut game.preview_assets;
+    let entries = envelope::additions(bytes, count, &cached.ids, cached.used)?;
+    let previous = cached.ids.len();
+    cached.append(entries);
+    cached.used += bytes.len();
+    let ids = &cached.ids[previous..];
+    game.assets.retry_ids(ids);
+    game.textures.retry_ids(ids);
+    let meshes: Vec<_> = ids
+        .iter()
+        .map(|&id| rustudio_core::assets::AssetRef { id, version: None })
+        .collect();
+    game.meshes.retry(&meshes);
+    game.asset_gen += 1;
+    Ok(())
 }
 
 /// Bound decoded XML and binary data before adding any synthetic model services.

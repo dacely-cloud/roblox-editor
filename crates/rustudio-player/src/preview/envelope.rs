@@ -40,8 +40,31 @@ pub(super) fn decode(bytes: Vec<u8>) -> Result<Payload, Error> {
         return Err(Error::Invalid);
     }
     let document = take(&mut source, size)?;
+    if document.starts_with(PACKAGE_MAGIC) {
+        return Err(Error::Invalid);
+    }
+    Ok(Payload {
+        assets: additions(source, count, &[], 16 + size)?,
+        document: document.to_vec(),
+    })
+}
+
+/// An update consists solely of new entry records. Validate the whole batch
+/// against the original snapshot before changing the player's asset store.
+pub(super) fn additions(
+    mut source: &[u8],
+    count: usize,
+    existing: &[u64],
+    used: usize,
+) -> Result<Vec<(u64, Vec<u8>)>, Error> {
+    if count == 0
+        || count > MAX_ASSETS.saturating_sub(existing.len())
+        || source.len() > MAX_BYTES.saturating_sub(used)
+    {
+        return Err(Error::Invalid);
+    }
     let mut entries = Vec::with_capacity(count);
-    let mut ids = HashSet::with_capacity(count);
+    let mut ids: HashSet<u64> = existing.iter().copied().collect();
     for _ in 0..count {
         let id = u64::from_le_bytes(
             take(&mut source, 8)?
@@ -57,18 +80,10 @@ pub(super) fn decode(bytes: Vec<u8>) -> Result<Payload, Error> {
         }
         entries.push((id, take(&mut source, size)?));
     }
-    if !source.is_empty() || document.starts_with(PACKAGE_MAGIC) {
+    if !source.is_empty() {
         return Err(Error::Invalid);
     }
-    // Only copy after validating the entire frame. Keeping the document
-    // separate also lets the DOM decoder release it independently.
-    Ok(Payload {
-        document: document.to_vec(),
-        assets: entries
-            .into_iter()
-            .map(|(id, data)| (id, data.to_vec()))
-            .collect(),
-    })
+    Ok(entries.into_iter().map(|(id, data)| (id, data.to_vec())).collect())
 }
 
 #[cfg(test)]
@@ -86,6 +101,20 @@ mod tests {
             bytes.extend([3, 4]);
         }
         bytes
+    }
+
+    #[test]
+    fn updates_cannot_replace_bytes_or_bypass_shared_limits() {
+        let payload = frame(b"doc", &[4, 5]);
+        let batch = &payload[19..];
+        let available = MAX_BYTES - batch.len();
+        assert_eq!(additions(batch, 2, &[3], available).unwrap().len(), 2);
+        assert!(additions(batch, 2, &[5], available).is_err());
+        assert!(additions(batch, 2, &[3], available + 1).is_err());
+        assert!(additions(batch, 2, &[1; 127], 0).is_err());
+        assert!(additions(batch, 1, &[], 0).is_err());
+        assert!(additions(&batch[..batch.len() - 1], 2, &[], 0).is_err());
+        assert!(additions(&[], 0, &[], 0).is_err());
     }
 
     #[test]

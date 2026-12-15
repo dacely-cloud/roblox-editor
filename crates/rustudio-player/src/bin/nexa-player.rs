@@ -1,6 +1,7 @@
 //! Offline, single-document native player for Nexa Desktop.
 //! stdin = u32 LE byte length (high bit for a model), then document bytes.
-//! stdout = a status line followed by bounded numeric asset hints during Play.
+//! Optional stdin updates carry length, count and additional asset records.
+//! stdout = a status line, bounded numeric asset hints and update receipts.
 //! The parent supervises the process independently of stdin after loading.
 
 #[cfg(test)]
@@ -16,6 +17,8 @@ mod gpu;
 mod models;
 #[path = "nexa_player/place.rs"]
 mod place;
+#[path = "nexa_player/updates.rs"]
+mod updates;
 
 use egui_wgpu::wgpu::rwh::{HasWindowHandle, RawWindowHandle};
 use rustudio_core::{doc::DocKind, time::Instant};
@@ -132,6 +135,7 @@ struct Preview {
     game: Game,
     kind: DocKind,
     asset_count: usize,
+    updates: std::sync::mpsc::Receiver<updates::Update>,
     context: egui::Context,
     started: Instant,
     last_frame: Instant,
@@ -162,6 +166,7 @@ impl Preview {
             game,
             kind,
             asset_count,
+            updates: updates::listen(cc.egui_ctx.clone()),
             context: cc.egui_ctx.clone(),
             started: now,
             last_frame: now,
@@ -276,6 +281,17 @@ impl eframe::App for Preview {
         if self.game.frame_no == 1 {
             self.ready.store(true, Ordering::Release);
             if status("NEXA_PLAYER_READY").is_err() {
+                std::process::exit(1);
+            }
+        }
+        if let Ok(batch) = self.updates.try_recv() {
+            let receipt = if preview::add_assets(&mut self.game, batch.count, &batch.bytes).is_ok() {
+                self.asset_count += batch.count;
+                "NEXA_ASSETS_ADDED"
+            } else {
+                "NEXA_ASSETS_REJECTED"
+            };
+            if status(receipt).is_err() {
                 std::process::exit(1);
             }
         }

@@ -137,15 +137,15 @@ async function verify(browser, host, origin) {
       for (let i = 0; i < pixels.length; i += 4) {
         if (${blue} ? pixels[i + 2] > 130 && pixels[i] < 65 && pixels[i + 1] < 180 :
             pixels[i] > 100 && pixels[i + 1] < 75 && pixels[i + 2] < 75) count++;
-        if (${snapshot} && pixels[i] < 35 && pixels[i + 1] > 220 && pixels[i + 2] < 35) green++;
+        if (${snapshot || discover} && pixels[i] < 35 && pixels[i + 1] > 220 && pixels[i + 2] < 35) green++;
       }
-      return count > 300 && (!${snapshot} || green > 300);
+      return count > 300 && (!${snapshot || discover} || green > 300);
     })()`);
   }
   async function playingFrame() {
     let png = await screenshot();
     // The first GUI draw can precede the GPU upload of its image.
-    if (snapshot) {
+    if (snapshot || discover) {
       for (let i = 0; i < 14 && !await hasPart(png); i++) png = await screenshot(250);
     }
     return png;
@@ -171,12 +171,20 @@ async function verify(browser, host, origin) {
   await command('play', 'playing');
   if (discover) {
     for (let i = 0; i < 36 && !await evaluate('window.misses.length'); ++i) await pause(250);
+    assert.deepEqual(await evaluate('window.misses'), ['9007199254741027']);
+    assert.ok(!await hasPart(await screenshot(300)), 'The missing image must begin unloaded');
+    await command('addAssets', 'assetsAdded');
+    const live = await playingFrame();
+    assert.ok(await hasPart(live), 'The running GUI must render the approved texture without Restart');
+    assert.notEqual(await screenshot(600), live, 'The existing script must continue animating');
+    await command('addAssets', 'assetsRejected');
+    assert.ok(await hasPart(await screenshot(300)), 'A duplicate update must leave the image intact');
     await command('restart', 'playing');
-    await pause(2000);
+    assert.ok(await hasPart(await playingFrame()), 'Restart must retain the approved texture');
     await command('stop', 'stopped');
     assert.deepEqual(await evaluate('window.misses'), ['9007199254741027']);
     assert.deepEqual(new Set(requests), new Set([host + '/', ...Array.from(assets.keys(), name => origin + '/preview/' + name)]));
-    console.log('Only the missing scripted image ID reached Chat across Play and Restart.');
+    console.log('The scripted texture appeared during Play, kept animating and survived Restart.');
     return;
   }
   const playing = await playingFrame();
@@ -232,6 +240,10 @@ try {
         if (type === 'load') {
           command.name = 'play.${extension}';
           command.bytes = Uint8Array.from(atob('${place.toString('base64')}'), c => c.charCodeAt(0)).buffer;
+        }
+        if (type === 'addAssets') {
+          command.count = 1;
+          command.bytes = Uint8Array.from(atob('${fixtureAssets.assetSnapshot.subarray(16 + fixtureAssets.dynamicDocument.length).toString('base64')}'), c => c.charCodeAt(0)).buffer;
         }
         frames[0].postMessage(command, '${origin}', command.bytes ? [command.bytes] : []);
       };

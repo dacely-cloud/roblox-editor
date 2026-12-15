@@ -270,8 +270,12 @@ impl Workers {
     }
 
     fn quiesce(&self, limit: std::time::Duration) -> bool {
+        self.drain(limit, true)
+    }
+
+    fn drain(&self, limit: std::time::Duration, closing: bool) -> bool {
         let mut w = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        w.1 = true;
+        w.1 |= closing;
         let until = rustudio_core::time::Instant::now() + limit;
         while w.0 > 0 {
             let left = until.saturating_duration_since(rustudio_core::time::Instant::now());
@@ -301,6 +305,12 @@ impl Drop for GpuWork {
 /// exiting, and the worker skips its GPU work.
 pub fn gpu_work() -> Option<GpuWork> {
     WORKERS.enter()
+}
+
+/// Drain active GPU jobs between short-lived renderers without shutting down
+/// the process-wide device workers. The caller must stop submitting work first.
+pub fn drain_workers(limit: std::time::Duration) -> bool {
+    WORKERS.drain(limit, false)
 }
 
 /// Refuses new GPU work and waits, at most `limit`, for the workers holding
@@ -345,6 +355,16 @@ mod tests {
         }
         super::wait();
         assert_eq!(*seen.lock().unwrap(), (0..50).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn draining_one_device_keeps_the_next_device_available() {
+        static W: super::Workers = super::Workers::new();
+        let job = W.enter().unwrap();
+        assert!(!W.drain(std::time::Duration::ZERO, false));
+        drop(job);
+        assert!(W.drain(std::time::Duration::ZERO, false));
+        assert!(W.enter().is_some());
     }
 
     #[test]

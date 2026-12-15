@@ -116,12 +116,20 @@ During Play, missing numeric content IDs reach the host as
 Each ID is a canonical decimal string in 1 through 2⁶³−1. The player reports at
 most 32 distinct IDs over the lifetime of the document, including restarts.
 A game can influence these values. Treat them as untrusted hints and only
-retrieve them after the user chooses to load assets. Reopen the document
-with the additional authorized bytes to play again.
+retrieve them after the user chooses to load assets.
+
+When `ready` advertises `assetUpdates: true`, send
+`{channel, type: "addAssets", count, bytes}` after load. Transfer only new
+entry records in an ArrayBuffer, using the format below without a document
+or header. Wait for `assetsAdded` or `assetsRejected` before sending another
+batch. Duplicate IDs and malformed records reject the whole batch. The
+combined limits include all prior batches. Play continues with the existing
+camera, character and scripts. Restart to replay a missed one-time event.
 
 Run `PREVIEW_ASSETS=discover node checks/nexa-preview/check.mjs` to exercise
 a script that constructs an image reference during Play. The check verifies
-the exact ID and the absence of network requests for that image.
+the exact ID, the absence of network requests from the player, live texture
+pixels, continued animation, duplicate rejection and persistence on Restart.
 
 Use the original filename and frame protocol. The optional binary payload
 starts with ASCII `NEXAPAK1`, little-endian u32 document size, little-endian
@@ -200,7 +208,11 @@ If compatible hardware has too little memory to start, the first line is
 A clip without a rig returns `NEXA_PLAYER_NEEDS_RIG`. Treat early exit,
 a missing response or a different line as a failed launch. After readiness the native
 player reports missing IDs on stdout as `NEXA_ASSET_MISS <decimal-id>`, one
-per line. Discard all other child output. The same file limits as the embedded preview apply. The renderer
+per line. Keep stdin open to add approved assets while playing. Write a
+little-endian u32 length, a little-endian u32 count and the new entry records.
+Length includes the count and records. Wait for `NEXA_ASSETS_ADDED` or
+`NEXA_ASSETS_REJECTED` while continuing to drain misses. Discard unrelated
+child output. The same file limits as the embedded preview apply. The renderer
 requires an integrated or discrete GPU and verifies both adapter and device
 using Vulkan, Metal or Direct3D 12. Software rendering is disabled.
 
