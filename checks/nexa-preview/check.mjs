@@ -24,9 +24,11 @@ const gpu = process.env.PREVIEW_GPU;
 const hardware = gpu === 'hardware';
 const desktop = hardware || gpu === 'reject-software';
 const script = await readFile(new URL('preview.js', base), 'utf8');
+const discover = process.env.PREVIEW_ASSETS === 'discover';
 const snapshot = process.env.PREVIEW_ASSETS === '1';
-const place = snapshot && !process.argv[2]
-  ? (await import('./asset-snapshot.mjs')).assetSnapshot
+const fixtureAssets = await import('./asset-snapshot.mjs');
+const place = discover ? fixtureAssets.dynamicDocument : snapshot && !process.argv[2]
+  ? fixtureAssets.assetSnapshot
   : await readFile(fixture);
 if (snapshot) assert.equal(place.subarray(0, 8).toString(), 'NEXAPAK1', 'Supply the prepared asset snapshot');
 assert.ok(place.length < 64 * 1024, 'Use the test place or its binary conversion');
@@ -165,7 +167,18 @@ async function verify(browser, host, origin) {
   await command('load', 'loaded');
   const original = await screenshot();
   if (model) assert.ok(await hasPart(original, true), 'An off-origin model must be visible before Play');
+  assert.deepEqual(await evaluate('window.misses'), []);
   await command('play', 'playing');
+  if (discover) {
+    for (let i = 0; i < 36 && !await evaluate('window.misses.length'); ++i) await pause(250);
+    await command('restart', 'playing');
+    await pause(2000);
+    await command('stop', 'stopped');
+    assert.deepEqual(await evaluate('window.misses'), ['9007199254741027']);
+    assert.deepEqual(new Set(requests), new Set([host + '/', ...Array.from(assets.keys(), name => origin + '/preview/' + name)]));
+    console.log('Only the missing scripted image ID reached Chat across Play and Restart.');
+    return;
+  }
   const playing = await playingFrame();
   assert.ok(!await hasPart(original) && await hasPart(playing), snapshot ? 'Play must display the supplied asset' : 'Luau must create the red part during Play');
   assert.ok(await screenshot() !== playing, 'Animated scene must progress');
@@ -179,6 +192,8 @@ async function verify(browser, host, origin) {
   await command('restart', 'playing');
   assert.ok(await hasPart(await playingFrame()), 'Restart must run the place again');
   await command('stop', 'stopped');
+  if (snapshot) assert.deepEqual(await evaluate('window.misses'), []);
+  else if (!process.argv[2]) assert.deepEqual(await evaluate('window.misses'), ['999999999999']);
   assert.ok(await screenshot() === original, 'Stop must restore the original scene');
   await turnCamera();
   assert.ok(await screenshot() !== original, 'The stopped scene must orbit with the mouse');
@@ -204,10 +219,13 @@ try {
     response.setHeader('Content-Type', 'text/html');
     response.end(`<!doctype html><link rel="icon" href="data:,"><body style="margin:0"><script>
       window.messages = [];
+      window.misses = [];
       const channel = 'nexa.roblox.preview.v1';
       window.addEventListener('message', event => {
-        if (event.source === frames[0] && event.origin === '${origin}' && event.data?.channel === channel)
-          messages.push(event.data);
+        if (event.source === frames[0] && event.origin === '${origin}' && event.data?.channel === channel) {
+          if (event.data.type === 'missingAsset') misses.push(event.data.id);
+          else messages.push(event.data);
+        }
       });
       window.sendCommand = type => {
         const command = {channel, type};

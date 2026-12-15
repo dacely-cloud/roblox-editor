@@ -593,11 +593,88 @@ pub fn read_rbx_asset(id: u64) -> Option<Arc<Vec<u8>>> {
             return Some(v);
         }
     }
-    if !is_loaded() {
-        return None;
+    if is_loaded() {
+        if let Some(bytes) = BUNDLE.read().ok()?.files.get(&format!("rbx/{id}.bin")) {
+            return Some(bytes.clone());
+        }
     }
-    let b = BUNDLE.read().ok()?;
-    b.files.get(&format!("rbx/{id}.bin")).cloned()
+    if TRACE_MISSES.load(Ordering::Relaxed) && (1..=i64::MAX as u64).contains(&id) {
+        if let Ok(mut misses) = PREVIEW_MISSES.lock() {
+            misses.record(id);
+        }
+    }
+    None
+}
+
+// Only enabled by single-document playtests. Never retain URLs, script
+// source, account data, or raw bytes. No lookup can cause a network call.
+static TRACE_MISSES: AtomicBool = AtomicBool::new(false);
+static PREVIEW_MISSES: Mutex<PreviewMisses> = Mutex::new(PreviewMisses {
+    ids: Vec::new(),
+    sent: 0,
+});
+
+struct PreviewMisses {
+    ids: Vec<u64>,
+    sent: usize,
+}
+
+impl PreviewMisses {
+    fn record(&mut self, id: u64) {
+        if self.ids.len() < 32 && !self.ids.contains(&id) {
+            self.ids.push(id);
+        }
+    }
+
+    fn resolved(&mut self, id: u64) {
+        if let Some(offset) = self.ids[self.sent..].iter().position(|item| *item == id) {
+            self.ids.remove(self.sent + offset);
+        }
+    }
+
+    fn next(&mut self) -> Option<u64> {
+        let id = *self.ids.get(self.sent)?;
+        self.sent += 1;
+        Some(id)
+    }
+}
+
+/// The native child and WASM module have one document per lifetime. Keep
+/// deduplication across Restart, including IDs that the account cannot read.
+pub fn trace_preview_misses() {
+    TRACE_MISSES.store(true, Ordering::Relaxed);
+}
+
+/// A later local fallback (for example a built-in motion slot) satisfied the
+/// earlier lookup before the host needed to be involved.
+pub fn resolved_preview_asset(id: u64) {
+    if TRACE_MISSES.load(Ordering::Relaxed) {
+        if let Ok(mut misses) = PREVIEW_MISSES.lock() {
+            misses.resolved(id);
+        }
+    }
+}
+
+/// Drain once per batch of frames. The host must independently authorize
+/// retrieval. The caller has no access to the user's Open Cloud connection.
+pub fn next_preview_miss() -> Option<u64> {
+    PREVIEW_MISSES.lock().ok()?.next()
+}
+
+#[test]
+fn preview_misses_are_bounded_and_reported_once() {
+    let mut misses = PreviewMisses { ids: Vec::new(), sent: 0 };
+    misses.record(i64::MAX as u64);
+    assert_eq!(misses.next(), Some(i64::MAX as u64));
+    misses.record(i64::MAX as u64);
+    misses.record(2000);
+    misses.resolved(2000);
+    assert_eq!(misses.next(), None);
+    for id in 1..1000 {
+        misses.record(id);
+    }
+    assert_eq!(misses.ids.len(), 32);
+    assert_eq!(std::iter::from_fn(|| misses.next()).collect::<Vec<_>>(), (1..32).collect::<Vec<_>>());
 }
 
 /// Stores a dynamically fetched `rbxassetid://<id>` binary in memory.

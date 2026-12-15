@@ -1,6 +1,6 @@
 //! Offline, single-document native player for Nexa Desktop.
 //! stdin = u32 LE byte length (high bit for a model), then document bytes.
-//! stdout = one status line.
+//! stdout = a status line followed by bounded numeric asset hints during Play.
 //! The parent supervises the process independently of stdin after loading.
 
 #[cfg(test)]
@@ -178,6 +178,7 @@ impl Preview {
 
     fn play(&mut self) {
         self.stop();
+        rustudio_core::studio_vfs::trace_preview_misses();
         preview::start(&mut self.game, self.kind);
         self.failed = !self.game.is_playing();
         self.started = Instant::now();
@@ -289,6 +290,13 @@ impl eframe::App for Preview {
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(theme::bg()))
             .show(ui, |ui| game.preview_viewport(ui, self.started, self.kind));
+        if self.ready.load(Ordering::Acquire) {
+            while let Some(id) = rustudio_core::studio_vfs::next_preview_miss() {
+                if status(&format!("NEXA_ASSET_MISS {id}")).is_err() {
+                    std::process::exit(1);
+                }
+            }
+        }
         if game.is_playing() || !self.ready.load(Ordering::Acquire) {
             self.context.request_repaint();
         }

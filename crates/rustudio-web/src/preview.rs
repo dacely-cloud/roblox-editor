@@ -34,6 +34,7 @@ impl Preview {
         canvas: web_sys::HtmlCanvasElement,
         stopped: js_sys::Function,
         check_adapter: js_sys::Function,
+        missing: js_sys::Function,
     ) -> Result<(), JsValue> {
         let (options, _, _) = super::web_options();
         self.runner
@@ -71,6 +72,7 @@ impl Preview {
                     Ok(Box::new(Player {
                         game,
                         stopped,
+                        missing,
                         context: cc.egui_ctx.clone(),
                         loaded: None,
                         started: Instant::now(),
@@ -103,6 +105,7 @@ impl Preview {
             app.stop();
         }
         if !app.game.is_playing() {
+            rustudio_core::studio_vfs::trace_preview_misses();
             preview::start(&mut app.game, kind);
             if !app.game.is_playing() {
                 return Err("Rustudio could not start this preview.".into());
@@ -138,6 +141,7 @@ impl Preview {
 struct Player {
     game: Game,
     stopped: js_sys::Function,
+    missing: js_sys::Function,
     context: egui::Context,
     loaded: Option<DocKind>,
     started: Instant,
@@ -194,6 +198,9 @@ impl eframe::App for Player {
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(theme::bg()))
             .show(ui, |ui| game.preview_viewport(ui, self.started, kind));
+        while let Some(id) = rustudio_core::studio_vfs::next_preview_miss() {
+            let _ = self.missing.call1(&JsValue::NULL, &JsValue::from_str(&id.to_string()));
+        }
         if game.is_playing() {
             self.context.request_repaint();
         }

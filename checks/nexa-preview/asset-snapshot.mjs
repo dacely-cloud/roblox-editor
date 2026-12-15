@@ -7,7 +7,7 @@ const checkerboard = Buffer.from(
   'base64',
 );
 const id = 9007199254741027n;
-const document = Buffer.from(`<roblox version="4">
+export const dynamicDocument = Buffer.from(`<roblox version="4">
   <Item class="Workspace" referent="ws">
     <Properties><string name="Name">Workspace</string></Properties>
     <Item class="Part" referent="floor">
@@ -31,7 +31,7 @@ const document = Buffer.from(`<roblox version="4">
           image.BackgroundTransparency = 1
           image.Position = UDim2.fromScale(0.28, 0.28)
           image.Size = UDim2.fromScale(0.44, 0.44)
-          image.Image = "rbxassetid://${id}"
+          image.Image = "rbxassetid://" .. "900719925474" .. tostring(1027)
           image.Parent = gui
           while task.wait(0.05) do image.Rotation += 1 end
         ]]></ProtectedString>
@@ -40,4 +40,4 @@ const document = Buffer.from(`<roblox version="4">
   </Item>
 </roblox>`);
 
-export const assetSnapshot = assetFrame(document, id, checkerboard);
+export const assetSnapshot = assetFrame(dynamicDocument, id, checkerboard);

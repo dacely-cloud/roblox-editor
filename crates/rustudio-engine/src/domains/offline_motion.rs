@@ -49,6 +49,7 @@ pub(super) fn clip(id: &str, number: u64) -> Option<ParsedKfs> {
         913389285 => (R15, Float, 2.2),
         _ => return None,
     };
+    rustudio_core::studio_vfs::resolved_preview_asset(number);
     Some(bake(rig, motion, length))
 }
 

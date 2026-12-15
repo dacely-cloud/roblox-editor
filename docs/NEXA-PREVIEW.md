@@ -111,6 +111,18 @@ game receives no account access. It can use ordinary `rbxassetid://` references
 to the supplied assets. These survive Stop and Restart within this preview.
 Closing it drops the snapshots. No network access is enabled in the player.
 
+During Play, missing numeric content IDs reach the host as
+`{channel, type: "missingAsset", id}` on the same channel as the acknowledgments.
+Each ID is a canonical decimal string in 1 through 2⁶³−1. The player reports at
+most 32 distinct IDs over the lifetime of the document, including restarts.
+A game can influence these values. Treat them as untrusted hints and only
+retrieve them after the user chooses to load assets. Reopen the document
+with the additional authorized bytes to play again.
+
+Run `PREVIEW_ASSETS=discover node checks/nexa-preview/check.mjs` to exercise
+a script that constructs an image reference during Play. The check verifies
+the exact ID and the absence of network requests for that image.
+
 Use the original filename and frame protocol. The optional binary payload
 starts with ASCII `NEXAPAK1`, little-endian u32 document size, little-endian
 u32 asset count and the original document. Each entry is a positive Roblox
@@ -184,8 +196,9 @@ the process when its panel closes.
 The first line of stdout is `NEXA_PLAYER_READY` after the first frame or
 `NEXA_PLAYER_NO_GPU` when no eligible adapter is available.
 A clip without a rig returns `NEXA_PLAYER_NEEDS_RIG`. Treat early exit,
-a missing response or a different line as a failed launch. The host discards
-later output. The same file limits as the embedded preview apply. The renderer
+a missing response or a different line as a failed launch. After readiness the native
+player reports missing IDs on stdout as `NEXA_ASSET_MISS <decimal-id>`, one
+per line. Discard all other child output. The same file limits as the embedded preview apply. The renderer
 requires an integrated or discrete GPU and verifies both adapter and device
 using Vulkan, Metal or Direct3D 12. Software rendering is disabled.
 

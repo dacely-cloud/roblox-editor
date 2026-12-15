@@ -183,6 +183,8 @@ async function boot(origin, isolated) {
       }
       renderer = backend;
       return true;
+    }, id => {
+      if (!failed && loaded) post({channel, type: 'missingAsset', id});
     });
     if (desktop && !renderer) {
       player.destroy();
