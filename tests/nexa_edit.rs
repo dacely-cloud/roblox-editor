@@ -10,7 +10,8 @@ struct Scratch(PathBuf);
 
 impl Scratch {
     fn new(label: &str) -> Self {
-        let path = std::env::temp_dir().join(format!("rustudio-edit-{}-{label}", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("rustudio-edit-{}-{label}", std::process::id()));
         fs::create_dir(&path).unwrap();
         Self(path)
     }
@@ -146,4 +147,48 @@ fn caps_request_tree_console_and_return_expansion() {
     assert_eq!(reply["truncated"], true);
     assert_eq!(reply["tree"].as_array().unwrap().len(), 256);
     assert!(reply["output"].to_string().contains('🌿'));
+}
+
+#[test]
+fn exports_only_the_named_subtree_as_an_editable_model() {
+    let tmp = Scratch::new("selection");
+    let script = r#"
+        local sequence = Instance.new("KeyframeSequence", workspace)
+        sequence.Name = "Wave.01"
+        local frame = Instance.new("Keyframe", sequence)
+        frame.Time = 0.25
+        Instance.new("Pose", frame).Name = "Right Arm"
+        Instance.new("Part", workspace).Name = "Excluded"
+    "#;
+    for extension in ["rbxm", "rbxmx"] {
+        let output = tmp.0.join(format!("wave.{extension}"));
+        tmp.run(
+            json!({"script":script,"selection":r#"game.Workspace["Wave.01"]"#,"output":output}),
+            true,
+        );
+        tmp.run(
+            json!({"imports":[{"path":output,"parent":"ServerStorage"}], "script":r#"
+                local items = game.ServerStorage:GetChildren()
+                assert(#items == 1 and items[1]:IsA("KeyframeSequence"))
+                local frame = items[1].Keyframe
+                assert(frame.Time == 0.25 and frame["Right Arm"]:IsA("Pose"))
+            "#}),
+            true,
+        );
+    }
+    let output = tmp.0.join("untouched.rbxmx");
+    fs::write(&output, b"original").unwrap();
+    for request in [
+        json!({"output":output}),
+        json!({"selection":"game","output":output}),
+        json!({"selection":"Workspace","output":output}),
+        json!({"selection":"ReplicatedStorage","output":output}),
+        json!({"selection":"Workspace.Missing","output":output}),
+        json!({"selection":"Workspace.Missing"}),
+        json!({"selection":"Workspace.Part","output":tmp.0.join("place.rbxl")}),
+        json!({"selection":"Workspace.Part","output":output,"script":"Instance.new('Part',workspace) Instance.new('Part',workspace)"}),
+    ] {
+        tmp.run(request, false);
+        assert_eq!(fs::read(&output).unwrap(), b"original");
+    }
 }

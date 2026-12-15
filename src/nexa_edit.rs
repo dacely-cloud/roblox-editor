@@ -6,7 +6,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use rbx_dom_weak::types::Ref;
-use rustudio_core::doc::{DocKind, Document};
+use rustudio_core::doc::{is_model_deserializable, is_service, DocKind, Document};
 use rustudio_core::log::Level;
 use rustudio_engine::runtime::{describe_error, security, RunMode, Runtime, World};
 use rustudio_player::luau_eval;
@@ -24,14 +24,20 @@ const MAX_EDIT_FRAMES: usize = 600;
 // Preserve tighter limits inherited from the host and never write core dumps.
 #[cfg(target_os = "linux")]
 fn bound_process() -> Result<(), String> {
-    for (resource, cap) in [(libc::RLIMIT_CORE, 0), (libc::RLIMIT_AS, 3 * 1024 * 1024 * 1024)] {
+    for (resource, cap) in [
+        (libc::RLIMIT_CORE, 0),
+        (libc::RLIMIT_AS, 3 * 1024 * 1024 * 1024),
+    ] {
         let mut limit = libc::rlimit {
             rlim_cur: 0,
             rlim_max: 0,
         };
         // SAFETY: Both calls use a valid, initialized rlimit for this process.
         if unsafe { libc::getrlimit(resource, &mut limit) } != 0 {
-            return Err(format!("Read worker limits: {}", io::Error::last_os_error()));
+            return Err(format!(
+                "Read worker limits: {}",
+                io::Error::last_os_error()
+            ));
         }
         limit.rlim_cur = limit.rlim_cur.min(cap);
         if unsafe { libc::setrlimit(resource, &limit) } != 0 {
@@ -53,6 +59,7 @@ struct Import {
 struct Request {
     input: Option<PathBuf>,
     output: Option<PathBuf>,
+    selection: Option<String>,
     script: Option<String>,
     #[serde(default)]
     imports: Vec<Import>,
@@ -65,7 +72,9 @@ fn bounded_read(reader: impl Read, remaining: &mut usize) -> Result<Vec<u8>, Str
         .take(*remaining as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| e.to_string())?;
-    *remaining = remaining.checked_sub(bytes.len()).ok_or("byte limit exceeded")?;
+    *remaining = remaining
+        .checked_sub(bytes.len())
+        .ok_or("byte limit exceeded")?;
     Ok(bytes)
 }
 
@@ -103,7 +112,9 @@ fn save(path: &Path, bytes: &[u8]) -> Result<(), String> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file = options.open(&tmp).map_err(|e| format!("Stage output: {e}"))?;
+    let mut file = options
+        .open(&tmp)
+        .map_err(|e| format!("Stage output: {e}"))?;
     let result = file.write_all(bytes).and_then(|_| file.sync_data());
     drop(file);
     result.and_then(|_| fs::rename(&tmp, path)).map_err(|e| {
@@ -128,7 +139,11 @@ fn edit(doc: Document, script: &str) -> Result<(Document, Vec<(Level, String)>),
         if let Some(done) = luau_eval::poll_status(&rt.lua, 1) {
             done?;
             let mut world = rt.leave();
-            if let Some((_, message)) = world.output.iter().find(|(level, _)| *level == Level::Error) {
+            if let Some((_, message)) = world
+                .output
+                .iter()
+                .find(|(level, _)| *level == Level::Error)
+            {
                 return Err(message.clone());
             }
             let mut doc = world.doc.take().ok_or("Edit runtime lost its document")?;
@@ -154,7 +169,13 @@ fn append(items: &mut Vec<Value>, remaining: &mut usize, item: Value) -> bool {
 }
 
 /// True if all requested rows fit. Depth is bounded before descending.
-fn list(doc: &Document, root: Ref, depth: usize, items: &mut Vec<Value>, remaining: &mut usize) -> bool {
+fn list(
+    doc: &Document,
+    root: Ref,
+    depth: usize,
+    items: &mut Vec<Value>,
+    remaining: &mut usize,
+) -> bool {
     if depth == 0 {
         return true;
     }
@@ -162,7 +183,9 @@ fn list(doc: &Document, root: Ref, depth: usize, items: &mut Vec<Value>, remaini
         return false;
     };
     for &r in parent.children() {
-        let Some(i) = doc.dom.get_by_ref(r) else { return false };
+        let Some(i) = doc.dom.get_by_ref(r) else {
+            return false;
+        };
         if items.len() == 256 || i.name.len() > 4096 || i.class.as_str().len() > 256 {
             return false;
         }
@@ -174,22 +197,65 @@ fn list(doc: &Document, root: Ref, depth: usize, items: &mut Vec<Value>, remaini
     true
 }
 
+/// Resolve by name after the command finishes. Unlike an interactive Explorer
+/// lookup, exporting the first of multiple siblings could silently lose work.
+fn export_root(doc: &Document, path: &str) -> Result<Ref, String> {
+    let mut parts = tree::split(path)?.into_iter().peekable();
+    if parts.peek().is_some_and(|name| name == "game") {
+        parts.next();
+    }
+    let mut root = doc.dom.root_ref();
+    for name in parts {
+        let parent = doc.dom.get_by_ref(root).ok_or("Missing selection parent")?;
+        let mut matches = parent
+            .children()
+            .iter()
+            .copied()
+            .filter(|r| doc.dom.get_by_ref(*r).is_some_and(|i| i.name == name));
+        root = matches
+            .next()
+            .ok_or_else(|| format!("Missing selection component {name:?}"))?;
+        if matches.next().is_some() {
+            return Err(format!("Ambiguous selection component {name:?}"));
+        }
+    }
+    let selected = doc.dom.get_by_ref(root).ok_or("Missing selection")?;
+    if is_service(selected.class.as_str()) || !is_model_deserializable(selected.class.as_str()) {
+        return Err("Select a model, animation or other exportable instance, not a service".into());
+    }
+    Ok(root)
+}
+
 fn execute(req: Request) -> Result<Value, String> {
     let depth = req.depth.unwrap_or(3);
     if depth > 16 || req.imports.len() > 32 {
         return Err("Use depth 0–16 and at most 32 imports".into());
     }
+    let kind = match &req.selection {
+        Some(path) => {
+            if req.output.is_none() || path.trim().is_empty() || path.len() > 4096 {
+                return Err(
+                    "A model selection needs a path of 1–4096 bytes and a model output".into(),
+                );
+            }
+            DocKind::Model
+        }
+        None => DocKind::Place,
+    };
     let xml = req
         .output
         .as_deref()
-        .map(|path| check_path(path, DocKind::Place))
+        .map(|path| check_path(path, kind))
         .transpose()?;
     let mut remaining = FILE_BYTES;
     let mut doc = if let Some(path) = req.input {
         let bytes = read(&path, DocKind::Place, &mut remaining)?;
         Document::from_place_bytes_owned(
             bytes,
-            path.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+            path.file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
         )?
     } else {
         let mut doc = Document::empty();
@@ -200,12 +266,17 @@ fn execute(req: Request) -> Result<Value, String> {
     for import in req.imports {
         let parent = match import.parent {
             None => doc.workspace().ok_or("Missing Workspace")?,
-            Some(path) if path.trim().is_empty() || path.len() > 4096 => return Err("Invalid parent path".into()),
+            Some(path) if path.trim().is_empty() || path.len() > 4096 => {
+                return Err("Invalid parent path".into())
+            }
             Some(path) => tree::resolve(&doc, &path)?,
         };
         let bytes = read(&import.path, DocKind::Model, &mut remaining)?;
         if doc.try_paste(&bytes, parent, "Nexa import")?.is_empty() {
-            return Err(format!("{} contains no insertable objects", import.path.display()));
+            return Err(format!(
+                "{} contains no insertable objects",
+                import.path.display()
+            ));
         }
     }
     let (doc, lines) = match req.script {
@@ -221,13 +292,21 @@ fn execute(req: Request) -> Result<Value, String> {
     for (level, mut text) in lines {
         truncated |= text.len() > 4096 || text == "Offline console output truncated";
         clip_text(&mut text, 4096);
-        if !append(&mut output, &mut output_bytes, json!(format!("{level:?}: {text}"))) {
+        if !append(
+            &mut output,
+            &mut output_bytes,
+            json!(format!("{level:?}: {text}")),
+        ) {
             truncated = true;
             break;
         }
     }
     if let (Some(path), Some(xml)) = (&req.output, xml) {
-        save(path, &doc.encode_all(xml)?)?;
+        let bytes = match &req.selection {
+            Some(name) => doc.encode_local(&[export_root(&doc, name)?], xml)?,
+            None => doc.encode_all(xml)?,
+        };
+        save(path, &bytes)?;
     }
     Ok(json!({"ok": true, "instances": instances, "tree": tree,
         "output": output, "truncated": truncated, "saved": req.output.is_some()}))
@@ -241,7 +320,8 @@ fn transaction() -> Result<Value, String> {
     }
     let mut remaining = REQUEST_BYTES;
     let bytes = bounded_read(io::stdin().lock(), &mut remaining)?;
-    let request = serde_json::from_slice(&bytes).map_err(|e| format!("Invalid edit request: {e}"))?;
+    let request =
+        serde_json::from_slice(&bytes).map_err(|e| format!("Invalid edit request: {e}"))?;
     execute(request)
 }
 

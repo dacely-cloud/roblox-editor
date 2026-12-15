@@ -22,7 +22,8 @@ All fields are optional. Extra fields cause errors.
 | `input` | Absolute path to a local `.rbxl` or `.rbxlx` file. Without it the worker creates an empty place with services and a camera. |
 | `imports` | Up to 32 objects with an absolute `path` to a local `.rbxm` or `.rbxmx` and an optional `parent` instance path such as `Workspace.Map`. The default is Workspace. The worker imports in order before running the script. |
 | `script` | Luau command run in the edit DataModel. Use `print` or `warn` to inspect values. The worker discards return values. |
-| `output` | Absolute path to a `.rbxl` or `.rbxlx` destination in an existing directory. After a successful edit, a same-directory rename replaces the destination. Omit to inspect or dry-run edits in memory. |
+| `output` | Absolute path to a `.rbxl` or `.rbxlx` destination in an existing directory, or `.rbxm` or `.rbxmx` when using `selection`. After a successful edit, a same-directory rename replaces the destination. Omit to inspect or dry-run edits in memory. |
+| `selection` | Export one instance and its descendants after the edit, such as `Workspace.Lamp` or `ReplicatedStorage["Wave.01"]`. Requires a model output. Missing names, ambiguous sibling names and services are rejected. |
 | `depth` | Tree depth from the DataModel, 0–16, default 3. Set 0 to omit rows. |
 
 The worker uses the same command identity and edit event loop as a Studio
