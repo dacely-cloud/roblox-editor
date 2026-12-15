@@ -603,6 +603,8 @@ pub fn read_rbx_asset(id: u64) -> Option<Arc<Vec<u8>>> {
 }
 
 mod preview;
+#[cfg(not(target_arch = "wasm32"))]
+pub use preview::trace_preview_preload;
 pub use preview::{next_preview_miss, preview_wait, resolved_preview_asset, trace_preview_misses, PreviewWait, PREVIEW_ASSET_LIMIT};
 
 /// Stores a dynamically fetched `rbxassetid://<id>` binary in memory.

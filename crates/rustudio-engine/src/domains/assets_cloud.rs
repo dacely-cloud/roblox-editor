@@ -413,6 +413,8 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                 // thread per id put a place's 2000-asset preload lists on
                 // 2000 threads, all contending for the download slots with
                 // the map's own meshes and textures.
+                #[cfg(not(target_arch = "wasm32"))]
+                rustudio_core::studio_vfs::trace_preview_preload(&id);
                 rustudio_core::assets::preload_content(&id, result);
             }
             Ok(())
