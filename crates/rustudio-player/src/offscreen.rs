@@ -230,11 +230,13 @@ pub fn run<A: eframe::App>(
             v.monitor_size = Some(points);
         }
         app.raw_input_hook(&ctx, &mut raw);
+        let mut playing = false;
         let mut capture = false;
         let mut out = ctx.run_ui(raw, |ui| {
             draw(&mut app, ui);
-            if let Some(encoder) = &video {
-                capture = video_frame(&mut app, &ctx, encoder.last_frame());
+            if let Some(encoder) = &mut video {
+                playing = video_frame(&mut app, &ctx, encoder.last_tick());
+                capture = playing && encoder.advance();
             }
             // RawInput defaults to a 2048 atlas offscreen. Keep its packing
             // for small scenes, but grow to the device limit when epaint
@@ -267,8 +269,6 @@ pub fn run<A: eframe::App>(
         let ppp = out.pixels_per_point;
         let mut video_error = None;
         if let (Some(rs), Some(t)) = (rs.as_ref(), frame.as_ref()) {
-            let jobs = ctx.tessellate(out.shapes, ppp);
-            let screen = egui_wgpu::ScreenDescriptor { size_in_pixels: size, pixels_per_point: ppp };
             // (egui shows the viewport texture the frame drew: its commands
             // are submitted first)
             rustudio_render::render_thread::wait();
@@ -279,29 +279,37 @@ pub fn run<A: eframe::App>(
                     renderer.update_texture(&rs.device, &rs.queue, *id, delta);
                 }
             }
-            let mut enc = rs.device.create_command_encoder(&Default::default());
-            let extra = renderer.update_buffers(&rs.device, &rs.queue, &mut enc, &jobs, &screen);
-            {
-                let pass = wgpu::RenderPassDescriptor {
-                    label: Some("offscreen egui"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &t.view,
-                        resolve_target: None,
-                        depth_slice: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    ..Default::default()
-                };
-                renderer.render_to_texture(&rs.device, &mut enc, &t.texture, pass, &jobs, &screen);
-            }
-            let commands = enc.finish();
-            drop(encode);
-            {
-                let _submit = rustudio_core::bench::scope("offscreen_egui_submit");
-                rustudio_render::gpu_timing::submit_finished(&rs.device, &rs.queue, "gpu: egui (offscreen)", extra.into_iter().chain([commands]));
+            // Keep the game, VFX and texture updates running at Play speed.
+            // Only compose the final UI texture when a consumer needs it.
+            if video.is_none() || capture || !shots.is_empty() {
+                let jobs = ctx.tessellate(out.shapes, ppp);
+                let screen = egui_wgpu::ScreenDescriptor { size_in_pixels: size, pixels_per_point: ppp };
+                let mut enc = rs.device.create_command_encoder(&Default::default());
+                let extra = renderer.update_buffers(&rs.device, &rs.queue, &mut enc, &jobs, &screen);
+                {
+                    let pass = wgpu::RenderPassDescriptor {
+                        label: Some("offscreen egui"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &t.view,
+                            resolve_target: None,
+                            depth_slice: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        ..Default::default()
+                    };
+                    renderer.render_to_texture(&rs.device, &mut enc, &t.texture, pass, &jobs, &screen);
+                }
+                let commands = enc.finish();
+                drop(encode);
+                {
+                    let _submit = rustudio_core::bench::scope("offscreen_egui_submit");
+                    rustudio_render::gpu_timing::submit_finished(&rs.device, &rs.queue, "gpu: egui (offscreen)", extra.into_iter().chain([commands]));
+                }
+            } else {
+                drop(encode);
             }
             for id in &textures_delta.free {
                 renderer.free_texture(id);
@@ -351,7 +359,7 @@ pub fn run<A: eframe::App>(
             }
         }
         textures_delta.clear();
-        if video.is_some() && !capture && start.elapsed() > Duration::from_secs(120) {
+        if video.is_some() && !playing && start.elapsed() > Duration::from_secs(120) {
             video_error = Some("timed out waiting for Play".into());
         }
         if close || video_error.is_some() {

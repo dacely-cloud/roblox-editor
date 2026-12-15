@@ -20,9 +20,9 @@ def check(binary, work):
     subprocess.run([binary, "--nexa-edit"], text=True, env=env, check=True, timeout=30,
                    input=json.dumps({"output": str(place)}), stdout=subprocess.DEVNULL)
     env.update(RUSTUDIO_NEXA_VIDEO=str(video), RUSTUDIO_NEXA_FPS=str(fps),
-               RUSTUDIO_NEXA_FRAMES=str(fps))
+               RUSTUDIO_NEXA_FRAMES=str(fps), RUSTUDIO_NEXA_TICKS="60")
     subprocess.run([binary, place, "--headless", "--play-only", "--from-play",
-                    "--fixed-dt", f"{fps}hz", "--window", f"{width}x{height}",
+                    "--fixed-dt", "60hz", "--window", f"{width}x{height}",
                     "--luau", "client", f"{script}@0", "--result", result,
                     "--no-plugins", "--no-addons"], env=env, check=True, timeout=150)
     report = json.loads(result.read_text())

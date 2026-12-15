@@ -197,15 +197,16 @@ this captures three seconds of local Play at 30 frames per second.
 ```sh
 RUSTUDIO_NEXA_OFFLINE=1 RUSTUDIO_DETERMINISTIC=1 \
 RUSTUDIO_NEXA_VIDEO="$PWD/play.mp4" RUSTUDIO_NEXA_FRAMES=90 RUSTUDIO_NEXA_FPS=30 \
-rustudio place.rbxl --headless --play-only --from-play --fixed-dt 30hz \
+RUSTUDIO_NEXA_TICKS=180 rustudio place.rbxl --headless --play-only --from-play --fixed-dt 60hz \
   --window 1280x720 --no-plugins --no-addons --result play.json
 ```
 
-Capture begins on the first Play simulation tick. A camera change made by
+Simulation always runs at 60 Hz, matching the VM playtest clock. A camera change made by
 timed Luau may take several frames to become visible. Use timed input or
-`--luau client FILE@0` to exercise the scene. The frame count ends the run.
+`--luau client FILE@0` to exercise the scene. The tick count ends the run.
 Omit `--seconds` and screenshot options. Supported rates are integers from
-1 through 60 and must match `--fixed-dt`. Request 1–1800 frames up to
+1 through 60. For duration D in seconds, set ticks to ceil(D × 60) and
+frames to ceil(D × FPS). Request 1–1800 frames up to
 60 seconds. Each device dimension must be even and within 16–1920 pixels,
 with at most 2,073,600 pixels per frame.
 

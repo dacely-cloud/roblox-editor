@@ -63,7 +63,7 @@ fn main() -> eframe::Result<()> {
     // A host must recognize the offline contract before handing us project data.
     // Keep this probe independent of graphics, preferences and account startup.
     if std::env::args_os().nth(1).is_some_and(|arg| arg == "--nexa-capabilities") {
-        println!("nexa.rustudio.v2");
+        println!("nexa.rustudio.v3");
         return Ok(());
     }
     rustudio_core::profiler::alloc::CountingAlloc::mark_installed();

@@ -62,7 +62,9 @@ and clean up the transaction directory if the worker was forcibly terminated.
 
 ## Standalone models on the VM
 
-The worker reports `nexa.rustudio.v2` to `--nexa-capabilities`. In offline mode,
+The worker reports `nexa.rustudio.v3` to `--nexa-capabilities`. Version 3
+separates Play ticks from encoded frames for [video export](DEVELOPING.md#nexa-video-export).
+In offline mode,
 `--play-only` accepts a model directly with `--no-render` or `--headless`.
 This uses the same bounded 32 MiB decoder, camera and simulated scene as the
 web and native players. Standalone emitters get an invisible mount for playback.

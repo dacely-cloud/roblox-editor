@@ -7,11 +7,15 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 
+// Match the fixed simulation used for Play, asset discovery and stills.
+// This is the worker protocol clock. The output rate only controls sampling.
+const PLAY_HZ: u32 = 60;
 const MAX_BYTES: u64 = 128 * 1024 * 1024;
 
 pub(super) struct Request {
     path: PathBuf,
     size: [u32; 2],
+    ticks: u32,
     frames: u32,
     fps: u32,
 }
@@ -33,6 +37,7 @@ impl Request {
         let request = Request {
             path: path.into(),
             size,
+            ticks: number("RUSTUDIO_NEXA_TICKS")?,
             frames: number("RUSTUDIO_NEXA_FRAMES")?,
             fps: number("RUSTUDIO_NEXA_FPS")?,
         };
@@ -48,13 +53,32 @@ impl Request {
         if self.size.iter().any(|n| !(16..=1920).contains(n) || n % 2 != 0) || w * h > 1920 * 1080 {
             return Err("video requires even dimensions from 16 to 1920 and at most 1920×1080 pixels".into());
         }
-        if !(1..=60).contains(&self.fps) || dt != Some((1.0 / self.fps as f64) as f32) {
-            return Err("expected --fixed-dt <fps>hz matching RUSTUDIO_NEXA_FPS (1–60)".into());
+        if !(1..=PLAY_HZ).contains(&self.fps) || dt != Some(1.0 / PLAY_HZ as f32) {
+            return Err("expected --fixed-dt 60hz and RUSTUDIO_NEXA_FPS from 1 through 60".into());
         }
         if !(1..=1800).contains(&self.frames) || self.frames > self.fps * 60 {
             return Err("video requires 1–1800 frames and at most 60 seconds".into());
         }
+        // Both counts round the requested duration up. Their intervals
+        // must overlap, including a possible partial last video frame.
+        if !(1..=PLAY_HZ * 60).contains(&self.ticks)
+            || (self.frames - 1) * PLAY_HZ >= self.ticks * self.fps
+            || (self.ticks - 1) * self.fps >= self.frames * PLAY_HZ
+        {
+            return Err("RUSTUDIO_NEXA_TICKS must match the video duration at 60 Hz".into());
+        }
         Ok(())
+    }
+
+    // End each frame on a simulation boundary, without accumulating
+    // fractional steps for rates like 24 or 59. The last sample includes
+    // all timed probes through the end of the requested simulation.
+    fn sample_tick(&self, frame: u32) -> u32 {
+        if frame == self.frames {
+            self.ticks
+        } else {
+            frame * PLAY_HZ / self.fps
+        }
     }
 
     pub(super) fn start(self, format: &str) -> Result<Encoder, String> {
@@ -65,6 +89,7 @@ impl Request {
         let mut encoder = Encoder {
             request: self,
             child: None,
+            elapsed: 0,
             written: 0,
             keep: false,
         };
@@ -112,13 +137,21 @@ impl Request {
 pub(super) struct Encoder {
     request: Request,
     child: Option<Child>,
+    elapsed: u32,
     written: u32,
     keep: bool,
 }
 
 impl Encoder {
-    pub(super) fn last_frame(&self) -> bool {
-        self.written + 1 == self.request.frames
+    pub(super) fn last_tick(&self) -> bool {
+        self.elapsed + 1 == self.request.ticks
+    }
+
+    /// Count only Play ticks. Loading passes and layout passes do not
+    /// consume simulation time or force a GPU readback.
+    pub(super) fn advance(&mut self) -> bool {
+        self.elapsed += 1;
+        self.elapsed == self.request.sample_tick(self.written + 1)
     }
 
     /// Strip wgpu's row padding without allocating an intermediate image.
@@ -217,6 +250,7 @@ mod tests {
         Request {
             path: env::temp_dir().join(format!("rustudio-video-{}-{case}.mp4", std::process::id())),
             size: [18, 16],
+            ticks: 6,
             frames: 3,
             fps: 30,
         }
@@ -224,25 +258,53 @@ mod tests {
 
     #[test]
     fn enforce_export_budget_and_clock() {
-        let dt = Some(1.0 / 30.0);
+        let dt = Some(1.0 / 60.0);
         let mut request = sample("validate");
         assert!(request.validate(dt).is_ok());
         assert!(request.validate(None).is_err());
-        assert!(request.validate(Some(1.0 / 60.0)).is_err());
+        assert!(request.validate(Some(1.0 / 30.0)).is_err());
         for size in [[15, 16], [17, 16], [1920, 1082], [16, u32::MAX]] {
             request.size = size;
             assert!(request.validate(dt).is_err());
         }
         request.size = [1080, 1920];
         request.frames = 1800;
+        request.ticks = 3600;
         assert!(request.validate(dt).is_ok());
         request.frames += 1;
         assert!(request.validate(dt).is_err());
         request.frames = 1800;
         request.fps = 24;
-        assert!(request.validate(Some(1.0 / 24.0)).is_err());
+        assert!(request.validate(dt).is_err());
         request.frames = 0;
-        assert!(request.validate(Some(1.0 / 24.0)).is_err());
+        assert!(request.validate(dt).is_err());
+    }
+
+    #[test]
+    fn requested_duration_includes_the_last_probe_at_every_output_rate() {
+        let mut request = sample("sampling");
+        for fps in 1..=PLAY_HZ {
+            request.fps = fps;
+            for ticks in [1, 2, 59, 60, 129, 443, 1800] {
+                request.ticks = ticks;
+                request.frames = (ticks * fps).div_ceil(PLAY_HZ);
+                request.validate(Some(1.0 / PLAY_HZ as f32)).unwrap();
+                let mut previous = 0;
+                for frame in 1..=request.frames {
+                    let tick = request.sample_tick(frame);
+                    assert!(tick > previous && tick <= ticks);
+                    assert!(tick - previous <= PLAY_HZ.div_ceil(fps) + 1);
+                    previous = tick;
+                }
+                assert_eq!(previous, ticks);
+            }
+        }
+        request.fps = 24;
+        request.frames = 24;
+        for ticks in [0, 57, 61, u32::MAX] {
+            request.ticks = ticks;
+            assert!(request.validate(Some(1.0 / 60.0)).is_err());
+        }
     }
 
     #[test]
@@ -263,7 +325,10 @@ mod tests {
         let path = request.path.clone();
         let mut encoder = request.start("rgba").unwrap();
         for i in 0..3 {
-            assert_eq!(encoder.last_frame(), i == 2);
+            assert!(!encoder.last_tick());
+            assert!(!encoder.advance());
+            assert_eq!(encoder.last_tick(), i == 2);
+            assert!(encoder.advance());
             encoder.write(&[i * 80; 16 * 256], 256).unwrap();
         }
         encoder.finish().unwrap();
