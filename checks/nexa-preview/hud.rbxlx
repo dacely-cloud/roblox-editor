@@ -1,0 +1,102 @@
+<roblox version="4">
+  <Item class="Workspace" referent="ws">
+    <Properties><string name="Name">Workspace</string></Properties>
+    <Item class="Part" referent="floor">
+      <Properties>
+        <string name="Name">Baseplate</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame">
+          <X>0</X><Y>-2</Y><Z>0</Z>
+          <R00>1</R00><R01>0</R01><R02>0</R02>
+          <R10>0</R10><R11>1</R11><R12>0</R12>
+          <R20>0</R20><R21>0</R21><R22>1</R22>
+        </CoordinateFrame>
+        <Vector3 name="size"><X>100</X><Y>4</Y><Z>100</Z></Vector3>
+      </Properties>
+    </Item>
+    <Item class="SpawnLocation" referent="spawn">
+      <Properties>
+        <string name="Name">Spawn</string>
+        <bool name="Anchored">true</bool>
+        <Vector3 name="size"><X>8</X><Y>1</Y><Z>8</Z></Vector3>
+      </Properties>
+    </Item>
+  </Item>
+  <Item class="ServerScriptService" referent="scripts">
+    <Properties><string name="Name">ServerScriptService</string></Properties>
+    <Item class="Script" referent="test">
+      <Properties>
+        <string name="Name">Playtest</string>
+        <ProtectedString name="Source"><![CDATA[
+          local players = game:GetService("Players")
+          local function start(player)
+              if player:FindFirstChild("leaderstats") then return end
+              local stats = Instance.new("Folder")
+              stats.Name = "leaderstats"
+              stats.Parent = player
+              local score = Instance.new("IntValue")
+              score.Name = "Score"
+              score.Value = 111
+              score.Parent = stats
+              local character = player.Character or player.CharacterAdded:Wait()
+              character:WaitForChild("Humanoid").Health = 47
+              task.wait(1)
+              score.Value = 222
+          end
+          players.PlayerAdded:Connect(start)
+          for _, player in players:GetPlayers() do task.spawn(start, player) end
+        ]]></ProtectedString>
+      </Properties>
+    </Item>
+  </Item>
+
+  <Item class="StarterPack" referent="bag">
+    <Properties><string name="Name">StarterPack</string></Properties>
+    <Item class="Tool" referent="example">
+      <Properties>
+        <string name="Name">Ball</string>
+        <bool name="RequiresHandle">false</bool>
+      </Properties>
+    </Item>
+  </Item>
+  <Item class="StarterPlayer" referent="sp">
+    <Properties><string name="Name">StarterPlayer</string></Properties>
+    <Item class="StarterPlayerScripts" referent="scripts2">
+      <Properties><string name="Name">StarterPlayerScripts</string></Properties>
+      <Item class="LocalScript" referent="ctl">
+        <Properties>
+          <string name="Name">Client</string>
+          <ProtectedString name="Source"><![CDATA[
+            local player = game:GetService("Players").LocalPlayer
+            local starter = game:GetService("StarterGui")
+            local gui = Instance.new("ScreenGui")
+            gui.Name = "TaskUI"
+            gui.Parent = player:WaitForChild("PlayerGui")
+            local label = Instance.new("TextLabel")
+            label.AnchorPoint = Vector2.new(0.5, 0)
+            label.Size = UDim2.fromOffset(212, 38)
+            label.Position = UDim2.fromScale(0.38, 0.08)
+            label.BackgroundColor3 = Color3.fromRGB(18, 18, 21)
+            label.BackgroundTransparency = 0.12
+            label.TextColor3 = Color3.fromRGB(247, 247, 248)
+            label.Font = Enum.Font.BuilderSansMedium
+            label.TextSize = 16
+            label.Text = "Game HUD    [H] Hide CoreGui"
+            label.Parent = gui
+            local corner = Instance.new("UICorner")
+            corner.CornerRadius = UDim.new(0, 10)
+            corner.Parent = label
+            local enabled = true
+            game:GetService("UserInputService").InputBegan:Connect(function(input, processed)
+                if not processed and input.KeyCode == Enum.KeyCode.H then
+                    enabled = not enabled
+                    label.Text = enabled and "Game HUD    [H] Hide CoreGui" or "Game HUD    [H] Show CoreGui"
+                    starter:SetCoreGuiEnabled(Enum.CoreGuiType.All, enabled)
+                end
+            end)
+          ]]></ProtectedString>
+        </Properties>
+      </Item>
+    </Item>
+  </Item>
+</roblox>

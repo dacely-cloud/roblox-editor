@@ -114,6 +114,7 @@ fn model_script_waits_for_play_and_stop_returns_to_the_fitted_preview() {
         )
         .unwrap();
         let kind = model.install(&mut game);
+        assert!(!game.show_core_gui, "model stages have no avatar HUD");
         let focus = Vec3::new(700.0, 16.0, -450.0);
         let initial = game.cam.pos;
         assert!(game.cam.focus.distance(focus) < 0.001);
@@ -134,4 +135,58 @@ fn model_script_waits_for_play_and_stop_returns_to_the_fitted_preview() {
             assert_eq!(game.cam.pos, initial);
         }
     }
+}
+
+#[test]
+fn place_uses_the_client_hud_and_routes_escape_to_the_game_menu() {
+    rustudio_core::offline::enable();
+    let mut game = Game::new(None);
+    game.keep_game_settings = false;
+    game.allow_multi_window = false;
+    game.show_core_gui = false;
+    let ctx = egui::Context::default();
+    let kind = PreviewDocument::decode(
+        DocKind::Place,
+        "HUD".into(),
+        include_bytes!("../../../../../checks/nexa-preview/hud.rbxlx").to_vec(),
+    )
+    .unwrap()
+    .install(&mut game);
+    assert!(game.show_core_gui);
+    preview::start(&mut game, kind);
+    for _ in 0..60 {
+        game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+    }
+    assert!(game.play_game_input());
+    assert!(game
+        .doc
+        .find_named(game.doc.dom.root_ref(), "TaskUI")
+        .is_some());
+    let core = game
+        .doc
+        .find_child(game.doc.dom.root_ref(), "CoreGui")
+        .unwrap();
+    let topbar = game.doc.find_child(core, "TopBarApp").unwrap();
+    for name in ["Unibar", "PlayerListCard", "HealthBar"] {
+        assert!(
+            game.doc.find_named(topbar, name).is_some(),
+            "missing {name}"
+        );
+    }
+    for open in [true, false] {
+        let mut raw = egui::RawInput::default();
+        for pressed in [true, false] {
+            raw.events.push(egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: Some(egui::Key::Escape),
+                pressed,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+        let _ = ctx.run_ui(raw, |_| game.game_keys(&ctx, true));
+        assert_eq!(game.play.as_ref().unwrap().game.menu_open, open);
+    }
+    game.stop_play(&mut ());
+    assert!(!game.play_game_input());
 }

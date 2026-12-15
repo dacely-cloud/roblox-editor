@@ -1,0 +1,149 @@
+//! A host-authorized asset snapshot, never a request to access a URL or account.
+//! The frame limits match the Nexa transport and browser preflight.
+
+use super::{Error, MAX_BYTES};
+use std::collections::HashSet;
+
+pub const PACKAGE_MAGIC: &[u8; 8] = b"NEXAPAK1";
+const MAX_ASSETS: usize = 32;
+const MAX_ASSET_BYTES: usize = 8 * 1024 * 1024;
+
+pub(super) struct Payload {
+    pub document: Vec<u8>,
+    pub assets: Vec<(u64, Vec<u8>)>,
+}
+
+fn take<'a>(source: &mut &'a [u8], length: usize) -> Result<&'a [u8], Error> {
+    let (part, rest) = source.split_at_checked(length).ok_or(Error::Invalid)?;
+    *source = rest;
+    Ok(part)
+}
+
+fn length(source: &mut &[u8]) -> Result<usize, Error> {
+    let bytes = take(source, 4)?.try_into().map_err(|_| Error::Invalid)?;
+    Ok(u32::from_le_bytes(bytes) as usize)
+}
+
+pub(super) fn decode(bytes: Vec<u8>) -> Result<Payload, Error> {
+    if bytes.is_empty() || bytes.len() > MAX_BYTES {
+        return Err(Error::Invalid);
+    }
+    let Some(mut source) = bytes.strip_prefix(PACKAGE_MAGIC) else {
+        return Ok(Payload {
+            document: bytes,
+            assets: Vec::new(),
+        });
+    };
+    let size = length(&mut source)?;
+    let count = length(&mut source)?;
+    if size == 0 || !(1..=MAX_ASSETS).contains(&count) {
+        return Err(Error::Invalid);
+    }
+    let document = take(&mut source, size)?;
+    let mut entries = Vec::with_capacity(count);
+    let mut ids = HashSet::with_capacity(count);
+    for _ in 0..count {
+        let id = u64::from_le_bytes(
+            take(&mut source, 8)?
+                .try_into()
+                .map_err(|_| Error::Invalid)?,
+        );
+        let size = length(&mut source)?;
+        if !(1..=i64::MAX as u64).contains(&id)
+            || !ids.insert(id)
+            || !(1..=MAX_ASSET_BYTES).contains(&size)
+        {
+            return Err(Error::Invalid);
+        }
+        entries.push((id, take(&mut source, size)?));
+    }
+    if !source.is_empty() || document.starts_with(PACKAGE_MAGIC) {
+        return Err(Error::Invalid);
+    }
+    // Only copy after validating the entire frame. Keeping the document
+    // separate also lets the DOM decoder release it independently.
+    Ok(Payload {
+        document: document.to_vec(),
+        assets: entries
+            .into_iter()
+            .map(|(id, data)| (id, data.to_vec()))
+            .collect(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(doc: &[u8], ids: &[u64]) -> Vec<u8> {
+        let mut bytes = PACKAGE_MAGIC.to_vec();
+        bytes.extend((doc.len() as u32).to_le_bytes());
+        bytes.extend((ids.len() as u32).to_le_bytes());
+        bytes.extend(doc);
+        for &id in ids {
+            bytes.extend(id.to_le_bytes());
+            bytes.extend(2u32.to_le_bytes());
+            bytes.extend([3, 4]);
+        }
+        bytes
+    }
+
+    #[test]
+    fn ordinary_document_retains_its_original_allocation() {
+        let bytes = b"<roblox/>".to_vec();
+        let addr = bytes.as_ptr();
+        let result = decode(bytes).unwrap();
+        assert_eq!(result.document.as_ptr(), addr);
+        assert!(result.assets.is_empty());
+    }
+
+    #[test]
+    fn full_width_ids_survive_and_no_unchecked_data_is_accepted() {
+        let doc = b"<roblox version=\"4\"></roblox>";
+        let bytes = frame(doc, &[1, i64::MAX as u64]);
+        let result = decode(bytes.clone()).unwrap();
+        assert_eq!(result.document, doc);
+        assert_eq!(
+            result.assets,
+            vec![(1, vec![3, 4]), (i64::MAX as u64, vec![3, 4])]
+        );
+        for cut in PACKAGE_MAGIC.len()..bytes.len() {
+            assert!(decode(bytes[..cut].to_vec()).is_err());
+        }
+        let mut extra = bytes.clone();
+        extra.push(1);
+        assert!(decode(extra).is_err());
+        assert!(decode(frame(&bytes, &[1])).is_err());
+        assert!(decode(frame(&[], &[1])).is_err());
+        for ids in [
+            vec![],
+            vec![0],
+            vec![42, 42],
+            vec![1 << 63],
+            (1..=33).collect(),
+        ] {
+            assert!(decode(frame(doc, &ids)).is_err());
+        }
+        assert!(decode(frame(doc, &(1..=32).collect::<Vec<_>>())).is_ok());
+        for offset in [8, 12, 16 + doc.len() + 8] {
+            for value in [0, u32::MAX] {
+                let mut bad = bytes.clone();
+                bad[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+                assert!(decode(bad).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn asset_and_frame_budgets_are_independent() {
+        let mut bytes = frame(b"doc", &[42]);
+        let offset = bytes.len() - 6;
+        bytes[offset..offset + 4].copy_from_slice(&(MAX_ASSET_BYTES as u32).to_le_bytes());
+        bytes.resize(offset + 4 + MAX_ASSET_BYTES, 0);
+        assert!(decode(bytes.clone()).is_ok());
+        bytes[offset..offset + 4].copy_from_slice(&(MAX_ASSET_BYTES as u32 + 1).to_le_bytes());
+        bytes.push(0);
+        assert!(decode(bytes).is_err());
+        assert!(decode(vec![0; MAX_BYTES + 1]).is_err());
+    }
+}

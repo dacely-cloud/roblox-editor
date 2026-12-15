@@ -15,6 +15,29 @@ function embeddingOrigin() {
   return url.origin === location.origin ? null : url.origin;
 }
 
+// Chat may supply pre-authorized assets alongside the original document.
+// Keep the transferable intact. Only the document slice is an RBXL or RBXM.
+function documentView(bytes) {
+  const view = new DataView(bytes);
+  // NEXAPAK1
+  if (view.byteLength < 8 || view.getUint32(0) !== 0x4e455841 || view.getUint32(4) !== 0x50414b31) return view;
+  if (view.byteLength < 16) return null;
+  const length = view.getUint32(8, true);
+  const count = view.getUint32(12, true);
+  if (!length || !count || count > 32) return null;
+  let offset = 16 + length;
+  const ids = new Set();
+  for (let i = 0; i < count; ++i) {
+    if (offset + 12 > view.byteLength) return null;
+    const id = view.getBigUint64(offset, true);
+    const size = view.getUint32(offset + 8, true);
+    if (!id || id > 0x7fffffffffffffffn || ids.has(id) || !size || size > 8 * 1024 * 1024) return null;
+    ids.add(id);
+    offset += 12 + size;
+  }
+  return offset === view.byteLength ? new DataView(bytes, 16, length) : null;
+}
+
 // Check declared allocation sizes before handing compressed binary data to
 // rbx_binary. The decoder itself checks the magic, chunk contents and references.
 function boundedPlace(data) {
@@ -23,9 +46,10 @@ function boundedPlace(data) {
       !(bytes instanceof ArrayBuffer) || !bytes.byteLength || bytes.byteLength > 32 * 1024 * 1024) {
     return false;
   }
-  const view = new DataView(bytes);
+  const view = documentView(bytes);
+  if (!view) return false;
   if (view.byteLength < 8 || view.getUint32(0) !== 0x3c726f62 || view.getUint32(4) !== 0x6c6f7821) {
-    const prefix = new TextDecoder().decode(new Uint8Array(bytes, 0, Math.min(1024, view.byteLength)));
+    const prefix = new TextDecoder().decode(new Uint8Array(bytes, view.byteOffset, Math.min(1024, view.byteLength)));
     return /^\s*(?:<\?xml\s|<roblox[\s>])/.test(prefix);
   }
   if (view.byteLength < 32 || view.getUint32(16, true) > 8192 || view.getUint32(20, true) > 200000) {

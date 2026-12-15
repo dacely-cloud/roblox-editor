@@ -23,6 +23,8 @@
 //! main repeat; 2022 materials of shader type 21 are drawn "detiled" (two
 //! copies at noise-picked offsets).
 
+mod local_materials;
+
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -416,7 +418,7 @@ pub fn preview_levels() -> Vec<(usize, u32)> {
 impl Maps {
     fn new(pack: u64, found: [bool; 5], color: u32, pixels: Pixels) -> Maps {
         let standalone = is_surface_appearance_pack(pack);
-        let from = mip_levels().into_iter().find(|(_, s)| *s <= PREVIEW_SIZE).map_or(0, |(at, _)| at);
+        let from = mip_levels_for(pixels.size).into_iter().find(|(_, s)| *s <= PREVIEW_SIZE).map_or(0, |(at, _)| at);
         Maps {
             pack,
             // Texture-pack <tiling> is a 0..2 layout enum, not a UV scale
@@ -425,7 +427,7 @@ impl Maps {
             tiling: 1.0,
             found,
             preview: if standalone { Vec::new() } else { pixels.albedo.get(from..).unwrap_or_default().to_vec() },
-            mean: if standalone { [1.0; 3] } else { top_level_mean(&pixels.albedo) },
+            mean: if standalone { [1.0; 3] } else { top_level_mean(&pixels.albedo, pixels.size) },
             color,
             source_maps: pixels.source_maps,
             pixels: Mutex::new(Some(Arc::new(pixels))),
@@ -516,7 +518,8 @@ impl Store {
                             WEB_RUNNING.with(|r| *r.borrow_mut() = false);
                             return;
                         };
-                        let built = build_web_async(pack, color).await;
+                        let built = build_web_async(pack, color).await
+                            .or_else(|failure| local_materials::recover(pack, color, failure));
                         let s = store();
                         let keep = s.wanted.lock().expect("material wants").remove(&pack) | keep;
                         let again = s.rebuilding.lock().expect("material rebuilds").remove(&pack);
@@ -536,8 +539,8 @@ impl Store {
                                 states.insert(pack, State::Failed(e));
                             }
                         }
-                        drop(states);
                         s.generation.fetch_add(1, Ordering::Relaxed);
+                        drop(states);
                         // Yield one frame between material packs so decoding +
                         // uploading stays smooth and never spikes WASM memory.
                         rustudio_core::studio_vfs::sleep_ms(16).await;
@@ -592,7 +595,7 @@ async fn build_web_async(pack_id: u64, color: u32) -> Result<Maps, String> {
             let _ = rustudio_core::assets::prefetch_content_async(&format!("rbxassetid://{id}")).await;
         }
         let built = build_surface_appearance_loose(&source);
-        if rustudio_core::rustudio_settings::mobile_ui() {
+        if !rustudio_core::offline::enabled() && rustudio_core::rustudio_settings::mobile_ui() {
             rustudio_core::studio_vfs::remove_rbx_asset(base);
             for id in sub_ids {
                 rustudio_core::studio_vfs::remove_rbx_asset(id);
@@ -623,15 +626,19 @@ async fn build_web_async(pack_id: u64, color: u32) -> Result<Maps, String> {
     .into_iter()
     .flatten()
     .collect();
-    for &id in &sub_ids {
-        let _ = ensure_web_rbx_asset(id).await?;
+    // An isolated player reads the supplied VFS directly in build_pixels.
+    // Optional maps absent from that snapshot must not discard the color map.
+    if !rustudio_core::offline::enabled() {
+        for &id in &sub_ids {
+            ensure_web_rbx_asset(id).await?;
+        }
     }
     // Strip ACR_BIT so build() uses the fetched XML + sub-textures directly.
     let effective = pack_id & !rustudio_core::texture_pack::ACR_BIT;
     let built = build_pixels(effective, color);
     // On mobile browsers, drop the raw PBR sub-texture blobs immediately once
     // the 128x128 mip chain is built so 4K/1K source maps don't occupy WASM RAM.
-    if rustudio_core::rustudio_settings::mobile_ui() {
+    if !rustudio_core::offline::enabled() && rustudio_core::rustudio_settings::mobile_ui() {
         for id in sub_ids {
             rustudio_core::studio_vfs::remove_rbx_asset(id);
         }
@@ -664,7 +671,8 @@ fn store() -> &'static Store {
                     while !cfg!(test) && HELD.load(Ordering::Relaxed) >= HELD_LIMIT && t0.elapsed().as_secs() < 3 {
                         std::thread::sleep(std::time::Duration::from_millis(5));
                     }
-                    let built = build(pack, color);
+                    let built = build(pack, color)
+                        .or_else(|failure| local_materials::recover(pack, color, failure));
                     let s = store();
                     let keep = s.wanted.lock().expect("material wants").remove(&pack) | keep;
                     let again = s.rebuilding.lock().expect("material rebuilds").remove(&pack);
@@ -685,8 +693,8 @@ fn store() -> &'static Store {
                             states.insert(pack, State::Failed(e));
                         }
                     }
-                    drop(states);
                     s.generation.fetch_add(1, Ordering::Relaxed);
+                    drop(states);
                 })
                 .ok();
         }
@@ -874,6 +882,16 @@ pub fn generation() -> u64 {
     store().generation.load(Ordering::Relaxed)
 }
 
+/// A static preview needs another frame for work in flight or completed
+/// since Game::poll_assets sampled the generation at the start of the frame.
+pub fn loading_since(previous: u64) -> bool {
+    let s = store();
+    let states = s.states.lock().expect("material states");
+    s.generation.load(Ordering::Relaxed) != previous
+        || states.values().any(|state| matches!(state, State::Pending))
+        || !s.rebuilding.lock().expect("material rebuilds").is_empty()
+}
+
 /// Blocks until a pack is ready or failed (tests).
 #[cfg(test)]
 pub fn wait(e: &Entry, timeout: std::time::Duration) -> Lookup {
@@ -990,10 +1008,16 @@ fn build_pixels(pack_id: u64, color: u32) -> Result<([bool; 5], Pixels), String>
         rustudio_core::texture_pack::parse_pack(&String::from_utf8_lossy(&xml)).map_err(|e| format!("pack {pack_id}: {e}"))?
     };
     let n = (LAYER_SIZE * LAYER_SIZE) as usize;
+    let colour = pack.color.map(image).transpose()?;
+    // A snapshot may carry the authored color without every auxiliary map.
+    // Keep that color, using the same neutral channels as an omitted map.
+    let keep_color = colour.is_some() && rustudio_core::offline::enabled();
     let get = |id: Option<u64>| -> Result<Option<rustudio_core::texture::Rgba>, String> {
-        id.map(image).transpose()
+        match id.map(image).transpose() {
+            Err(_) if keep_color => Ok(None),
+            result => result,
+        }
     };
-    let colour = get(pack.color)?;
     let normal = get(pack.normal)?;
     let rough = get(pack.roughness)?;
     let metal = get(pack.metalness)?;
@@ -1075,9 +1099,12 @@ fn terrain_key(pack: u64) -> u64 {
 /// LAYER_SIZE² RGBA8 plus its mips down to 1×1. `squared`: RGB averaged as
 /// squares (Studio squares colour texels), else plain averages.
 fn mip_chain(level0: &[u8], squared: bool) -> Vec<u8> {
+    mip_chain_for(level0, squared, LAYER_SIZE)
+}
+
+fn mip_chain_for(level0: &[u8], squared: bool, mut size: u32) -> Vec<u8> {
     let mut out = level0.to_vec();
     let mut prev = level0.to_vec();
-    let mut size = LAYER_SIZE;
     while size > 1 {
         let half = size / 2;
         let mut next = vec![0u8; (half * half * 4) as usize];
@@ -1106,8 +1133,12 @@ fn mip_chain(level0: &[u8], squared: bool) -> Vec<u8> {
 
 /// Byte offset and size of each mip level in a chain from [`mip_chain`].
 pub fn mip_levels() -> Vec<(usize, u32)> {
+    mip_levels_for(LAYER_SIZE)
+}
+
+pub(crate) fn mip_levels_for(mut size: u32) -> Vec<(usize, u32)> {
     let mut v = Vec::new();
-    let (mut at, mut size) = (0usize, LAYER_SIZE);
+    let mut at = 0usize;
     loop {
         v.push((at, size));
         at += (size * size * 4) as usize;
@@ -1291,8 +1322,8 @@ pub fn mean_albedo(maps: &Maps) -> [f32; 3] {
     maps.mean
 }
 
-fn top_level_mean(albedo: &[u8]) -> [f32; 3] {
-    let n = (LAYER_SIZE * LAYER_SIZE) as usize;
+fn top_level_mean(albedo: &[u8], size: u32) -> [f32; 3] {
+    let n = (size * size) as usize;
     static LUT: OnceLock<Vec<f64>> = OnceLock::new();
     let lut = LUT.get_or_init(|| (0..256).map(|v| (v as f64 / 255.0).powf(2.2)).collect());
     let mut sum = [0f64; 3];

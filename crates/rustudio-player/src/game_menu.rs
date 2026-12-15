@@ -637,9 +637,15 @@ hub:ToggleVisibility()"#,
         asked: &mut Asked,
     ) {
         let ctx = ui.ctx().clone();
-        let w = bar.width() / TABS.len() as f32;
+        // The offline player has neither a capture gallery nor a reporting
+        // endpoint. Keep People, Settings and Help in the existing menu.
+        let offline = rustudio_core::offline::enabled();
+        let tabs = TABS.iter().filter(|tab| {
+            !offline || !matches!(tab.0, MenuPage::Captures | MenuPage::Report)
+        });
+        let w = bar.width() / tabs.clone().count() as f32;
         let title = font(&ctx, 24.0 * NOMINAL, Weight::Medium);
-        for (n, (p, name, icon)) in TABS.iter().enumerate() {
+        for (n, (p, name, icon)) in tabs.enumerate() {
             let r = Rect::from_min_size(bar.min + Vec2::new(w * n as f32, 0.0), Vec2::new(w, bar.height()));
             let resp = ui.interact(r, ui.id().with(("game_menu_tab", n)), Sense::click());
             if interactive && resp.clicked() && *p != page {

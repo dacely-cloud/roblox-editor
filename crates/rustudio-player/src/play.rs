@@ -5632,7 +5632,9 @@ impl Game {
                 // PlayerModule whose CameraModule follows it and whose
                 // ControlModule moves it. Without, the game looks broken in
                 // three ways at once; say which one it is.
-                if meshes == 0 && rustudio_core::default_scripts::studio_dir().is_none() {
+                // The isolated player ships its own motion, input and camera.
+                // It never starts the full editor's content download.
+                if meshes == 0 && !rustudio_core::offline::enabled() && rustudio_core::default_scripts::studio_dir().is_none() {
                     self.warn(concat!(
                         "Studio's content isn't installed yet, so this character is rustudio's stand-in: ",
                         "no face, no animations, and no camera or movement scripts follow it. ",

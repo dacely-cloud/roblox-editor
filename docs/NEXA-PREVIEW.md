@@ -5,6 +5,21 @@ Dacely's fork builds a separate offline browser player from Rustudio's
 continues to run the full editor. The preview build leaves out the editor,
 plugins, Studio account restoration, MCP, proxy and CDN boot sequence.
 
+## Play controls
+
+Places use Rustudio's in-game UI in both players. Use Escape or the top-left
+menu to resume, reset the character or leave Play. Tab toggles the player
+list. It opens by default in wide panels. The topbar chat starts collapsed,
+and chat stays in the offline simulation. Damage shows the health bar until
+the character recovers. The hotbar shows tools supplied by the place.
+Scripts can hide these elements using `StarterGui:SetCoreGuiEnabled`.
+Game-authored UI is independent. Model previews omit the player HUD.
+
+To check these controls, play `checks/nexa-preview/hud.rbxlx`. The server
+sets health to 47 and changes Score from 111 to 222. Press 1 to equip Ball.
+Press H to hide the list, health, chat and hotbar, keeping the place's own
+label visible. Press H again to restore them.
+
 ## Build and serve
 
 Install the Rust WASM target and WASI SDK as described in [WEB.md](WEB.md).
@@ -85,6 +100,55 @@ using locally available data. Uncached remote content, Roblox CoreScript
 packs, Team Create, uploads, account services and publishing are unavailable.
 Use an authorized Studio connection for online operations. Rustudio's
 [engine compatibility limits](ENGINE-GAPS.md) apply.
+
+## Authorized asset previews
+
+An authorized host can preload the asset bytes available to the user. The
+game receives no account access. It can use ordinary `rbxassetid://` references
+to the supplied assets. These survive Stop and Restart within this preview.
+Closing it drops the snapshots. No network access is enabled in the player.
+
+Use the original filename and frame protocol. The optional binary payload
+starts with ASCII `NEXAPAK1`, little-endian u32 document size, little-endian
+u32 asset count and the original document. Each entry is a positive Roblox
+ID through 2⁶³−1 as little-endian u64, little-endian u32 byte count and the
+asset bytes. Supply 1–32 distinct assets of 1 byte to 8 MiB each. Keep the
+whole payload within 32 MiB. The offline VM harness accepts the same frame
+payload in a regular place or model file for Play and capture.
+
+Run the following check with an isolated browser. It displays a rotating
+checkerboard supplied under a 64-bit ID, restarts the scene and verifies
+that the player requested only the preview files.
+
+```sh
+PREVIEW_ASSETS=1 PREVIEW_GPU=hardware node checks/nexa-preview/check.mjs
+```
+
+## Camera controls
+
+Before Play, drag with either mouse button to orbit the scene, use the
+middle button to pan, and scroll to zoom. On touchscreens, drag with one
+finger to orbit or use two fingers to pan and pinch. Model previews retain
+these controls during Play unless a script takes over the camera. Places
+use their own camera and controls during Play, including right-drag look
+in the default player. The preview leaves the original file untouched.
+
+## Character motion
+
+The offline player has original R6 and R15 locomotion clips for the built-in
+Animate controller. When a default clip is unavailable locally, the Animator
+samples these poses with its usual fades and priorities. Their timing and
+joint angles are authored estimates. The player preserves custom Animate
+scripts and registered sequences. Other remote animation IDs still need
+their own assets.
+
+Run the browser check below after building the preview. The red indicator
+appears only when a running idle track changes the R6 shoulder transform.
+The check also exercises restart and stop.
+
+```sh
+PREVIEW_GPU=hardware node checks/nexa-preview/check.mjs checks/nexa-preview/motion.rbxlx
+```
 
 ## Model playback
 

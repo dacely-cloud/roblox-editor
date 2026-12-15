@@ -35,13 +35,10 @@ local topbar_badge = nil
 local top_padding = nil
 local unibar_menu = nil
 local unibar_menu_open = false
-local playerlist_frame = nil
-local playerlist_rows = nil
-local playerlist_visible = false
+local hud = nil
 local last_topbar_toggle_t = -10
 local last_logo_toggle_t = -10
 local last_menu_toggle_t = -10
-local last_playerlist_sync_t = -10
 
 -- Legacy chat UI
 local legacy_gui = nil
@@ -757,10 +754,8 @@ local function build_ui()
 		return row
 	end
 
-	add_unibar_row(1, "Leaderboard", function()
-		playerlist_visible = not playerlist_visible
-		if playerlist_frame then playerlist_frame.Visible = playerlist_visible end
-	end)
+	hud = mount_hud(R, svc, topbar_gui, pill_bg)
+	add_unibar_row(1, "Leaderboard", hud.toggle)
 	add_unibar_row(2, "Emotes", function()
 		if R.toggle_emotes then R.toggle_emotes() end
 	end)
@@ -775,41 +770,6 @@ local function build_ui()
 		unibar_menu_open = not unibar_menu_open
 		unibar_menu.Visible = unibar_menu_open
 	end)
-
-	-- Compact Roblox-style Leaderboard card (top-right, toggled from 3-bars menu)
-	playerlist_frame = Instance.new("Frame")
-	playerlist_frame.Name = "PlayerListCard"
-	playerlist_frame.AnchorPoint = Vector2.new(1, 0)
-	playerlist_frame.Position = UDim2.new(1, -12, 0, 12)
-	playerlist_frame.Size = UDim2.fromOffset(200, 110)
-	playerlist_frame.BackgroundColor3 = pill_bg
-	playerlist_frame.BackgroundTransparency = 0.14
-	playerlist_frame.BorderSizePixel = 0
-	playerlist_frame.Visible = false
-	playerlist_frame.ZIndex = 8
-	playerlist_frame.Parent = topbar_gui
-	local pl_c = Instance.new("UICorner")
-	pl_c.CornerRadius = UDim.new(0, 10)
-	pl_c.Parent = playerlist_frame
-	local pl_hdr = Instance.new("TextLabel")
-	pl_hdr.Name = "Header"
-	pl_hdr.Position = UDim2.fromOffset(10, 6)
-	pl_hdr.Size = UDim2.new(1, -20, 0, 22)
-	pl_hdr.BackgroundTransparency = 1
-	pl_hdr.Text = "People"
-	pl_hdr.TextColor3 = Color3.fromRGB(190, 195, 205)
-	pl_hdr.TextSize = 13
-	pl_hdr.TextXAlignment = Enum.TextXAlignment.Left
-	pl_hdr.Font = Enum.Font.BuilderSansBold
-	pl_hdr.ZIndex = 9
-	pl_hdr.Parent = playerlist_frame
-	playerlist_rows = Instance.new("Frame")
-	playerlist_rows.Name = "Rows"
-	playerlist_rows.Position = UDim2.fromOffset(8, 30)
-	playerlist_rows.Size = UDim2.new(1, -16, 1, -36)
-	playerlist_rows.BackgroundTransparency = 1
-	playerlist_rows.ZIndex = 9
-	playerlist_rows.Parent = playerlist_frame
 
 	-- Chat toggle button inside Unibar (chat at x=48, size 44x44)
 	topbar_chat_slot = Instance.new("Frame")
@@ -885,8 +845,8 @@ local function build_ui()
 	topbar_btn.AutoButtonColor = false
 	topbar_btn.ZIndex = 5
 	topbar_btn.Parent = topbar_chat_slot
-	-- On touch screens, start chat collapsed (matching Roblox Mobile) so tapping the chat icon cleanly opens it.
-	if svc.UserInputService and svc.UserInputService.TouchEnabled then
+	-- Start chat collapsed on touch screens and in compact offline previews.
+	if R.offline_preview or (svc.UserInputService and svc.UserInputService.TouchEnabled) then
 		chat_visible = false
 	end
 	if topbar_icon_body then
@@ -1295,6 +1255,11 @@ local function build_ui()
 		local tcs = is_tcs_mode()
 		local cib = get_cib()
 		local active_box = tcs and ((cib and cib.TextBox) or input_box) or legacy_box
+
+		if kc == Enum.KeyCode.Tab and not gpe and not box_focused then
+			hud.toggle()
+			return
+		end
 
 		-- Focus hotkey (default Slash, or ChatInputBarConfiguration.KeyboardKeyCode)
 		if not gpe and not box_focused and core_chat_enabled() and not chat_bar_disabled then
@@ -1952,6 +1917,7 @@ local function step_ui(dt)
 	-- Toggle top-bar chat slot visibility (TopBarApp logo + hamburger stay visible as in Studio)
 	if topbar_gui then
 		topbar_gui.Enabled = topbar_enabled
+		hud.step(dt)
 		local show_chat_btn = chat_on and (tcs or svc.Chat.LoadDefaultChat)
 		if topbar_chat_slot then topbar_chat_slot.Visible = show_chat_btn end
 		if topbar_unibar then
@@ -2022,41 +1988,6 @@ local function step_ui(dt)
 	end
 	if ctc and channel_bar then
 		channel_bar.BackgroundColor3 = ctc.BackgroundColor3
-	end
-
-	-- Sync compact Players / Leaderboard card when visible
-	if playerlist_frame and playerlist_visible and playerlist_rows then
-		local now_pl = os.clock()
-		if now_pl - last_playerlist_sync_t > 0.5 then
-			last_playerlist_sync_t = now_pl
-			for _, ch in playerlist_rows:GetChildren() do ch:Destroy() end
-			local list = svc.Players and svc.Players:GetPlayers() or {}
-			for idx, plr in list do
-				local lbl = Instance.new("TextLabel")
-				lbl.Name = "P" .. idx
-				lbl.Position = UDim2.fromOffset(2, (idx - 1) * 24)
-				lbl.Size = UDim2.new(1, -4, 0, 22)
-				lbl.BackgroundTransparency = 1
-				local stat_txt = ""
-				local ls = plr:FindFirstChild("leaderstats")
-				if ls then
-					for _, st in ls:GetChildren() do
-						if st.Value ~= nil then
-							stat_txt = "  " .. tostring(st.Value)
-							break
-						end
-					end
-				end
-				lbl.Text = (plr.DisplayName ~= "" and plr.DisplayName or plr.Name) .. stat_txt
-				lbl.TextColor3 = Color3.fromRGB(247, 247, 248)
-				lbl.TextSize = 14
-				lbl.TextXAlignment = Enum.TextXAlignment.Left
-				lbl.Font = Enum.Font.BuilderSansMedium
-				lbl.ZIndex = 9
-				lbl.Parent = playerlist_rows
-			end
-			playerlist_frame.Size = UDim2.fromOffset(200, math.max(66, 38 + #list * 24))
-		end
 	end
 
 	-- Fade timing (Studio ExperienceChat: bg fades out after 3.5s idle on desktop, 10s on touch)
@@ -2215,6 +2146,7 @@ local function destroy_ui()
 	if topbar_gui then pcall(function() topbar_gui:Destroy() end) topbar_gui = nil end
 	if legacy_gui then pcall(function() legacy_gui:Destroy() end) legacy_gui = nil end
 	bubble_gui = nil
+	hud = nil
 	ui_ready = false
 end
 

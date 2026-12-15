@@ -144,6 +144,7 @@ pub struct Game {
     pub forcefield_clock: f32,
     /// ParticleEmitters, Beams and Trails (round 25).
     pub effects: rustudio_render::effects::Effects,
+    pub(crate) preview_assets: crate::preview::PreviewAssets,
     pub(crate) preview_sprites: Option<Box<crate::preview::Sprites>>,
     /// Accumulated dt for `effects` across skipped background-Server render frames.
     pub(crate) effects_accum_dt: f32,
@@ -516,6 +517,7 @@ impl Game {
             forcefield_index: None,
             forcefield_clock: 0.0,
             effects: Default::default(),
+            preview_assets: Default::default(),
             preview_sprites: None,
             effects_accum_dt: 0.0,
             meshes: Default::default(),

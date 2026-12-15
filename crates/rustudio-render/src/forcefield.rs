@@ -44,6 +44,12 @@ static FORCEFIELD_STYLE: AtomicU8 = AtomicU8::new(ForceFieldStyle::Studio as u8)
 /// Returns the active `ForceField` visual style (lock-free, Desktop + Web).
 #[inline]
 pub fn style() -> ForceFieldStyle {
+    // The isolated client and VM don't ship Studio's DDS atlas. Drawing
+    // the missing additive glow as a solid sprite obscures the avatar.
+    // Use Rustudio's transparent procedural shield on both renderers.
+    if rustudio_core::offline::enabled() {
+        return ForceFieldStyle::Enhanced;
+    }
     match FORCEFIELD_STYLE.load(Ordering::Relaxed) {
         1 => ForceFieldStyle::Enhanced,
         _ => ForceFieldStyle::Studio,

@@ -24,7 +24,9 @@ const gpu = process.env.PREVIEW_GPU;
 const hardware = gpu === 'hardware';
 const desktop = hardware || gpu === 'reject-software';
 const script = await readFile(new URL('preview.js', base), 'utf8');
-const place = await readFile(fixture);
+const snapshot = process.env.PREVIEW_ASSETS === '1';
+if (snapshot) assert.ok(!process.argv[2], 'The asset check supplies its own place');
+const place = snapshot ? (await import('./asset-snapshot.mjs')).assetSnapshot : await readFile(fixture);
 assert.ok(place.length < 64 * 1024, 'Use the test place or its binary conversion');
 const profile = await mkdtemp(join(tmpdir(), 'nexa-preview-'));
 const servers = [];
@@ -100,15 +102,31 @@ async function verify(browser, host, origin) {
       format: 'png', clip: {x: 0, y: 0, width: 600, height: 400, scale: 1}
     })).data;
   }
+  // Dispatch browser mouse input instead of setting a script camera. This
+  // also exercises the locked mouse bridge when Chromium grants a lock.
+  async function turnCamera() {
+    const pointer = (type, x, y, buttons) => call('Input.dispatchMouseEvent',
+      {type, x, y, button: 'right', buttons, clickCount: 1});
+    await pointer('mouseMoved', 250, 160, 0);
+    await pause(80);
+    await pointer('mousePressed', 250, 160, 2);
+    await pause(250);
+    for (let step = 1; step <= 24; step++) {
+      await pointer('mouseMoved', 250 + step * 12, 160 + step * 4, 2);
+      await pause(32);
+    }
+    await pointer('mouseReleased', 538, 256, 0);
+  }
   // The place creates a red part on Play. The model starts far from the
   // origin and must already be framed in blue before its script can run.
-  async function hasPart(png, blue = false) {
+  async function hasPart(png, blue = false, centerOnly = false) {
     return evaluate(`(async () => {
       const bytes = Uint8Array.from(atob('${png}'), c => c.charCodeAt(0));
       const image = await createImageBitmap(new Blob([bytes], {type: 'image/png'}));
       const context = new OffscreenCanvas(image.width, image.height).getContext('2d');
       context.drawImage(image, 0, 0);
-      const pixels = context.getImageData(0, 0, image.width, image.height).data;
+      const margin = ${centerOnly} ? Math.floor(image.width / 3) : 0;
+      const pixels = context.getImageData(margin, 0, image.width - margin * 2, image.height).data;
       image.close();
       let count = 0;
       for (let i = 0; i < pixels.length; i += 4) {
@@ -137,12 +155,21 @@ async function verify(browser, host, origin) {
   if (model) assert.ok(await hasPart(original, true), 'An off-origin model must be visible before Play');
   await command('play', 'playing');
   const playing = await screenshot();
-  assert.ok(!await hasPart(original) && await hasPart(playing), 'Luau must create the red part during Play');
+  assert.ok(!await hasPart(original) && await hasPart(playing), snapshot ? 'Play must display the supplied asset' : 'Luau must create the red part during Play');
   assert.ok(await screenshot() !== playing, 'Animated scene must progress');
+  if (!model && !snapshot && !process.argv[2]) {
+    // Rotating the camera moves the red part out of the center third.
+    // The part spins on its own, so a frame difference alone proves little.
+    assert.ok(await hasPart(playing, false, true), 'The red part must start at screen center');
+    await turnCamera();
+    assert.ok(!await hasPart(await screenshot(), false, true), 'Right drag must rotate the running default camera');
+  }
   await command('restart', 'playing');
   assert.ok(await hasPart(await screenshot()), 'Restart must run the place again');
   await command('stop', 'stopped');
   assert.ok(await screenshot() === original, 'Stop must restore the original scene');
+  await turnCamera();
+  assert.ok(await screenshot() !== original, 'The stopped scene must orbit with the mouse');
   assert.deepEqual(new Set(requests), new Set([host + '/', ...Array.from(assets.keys(), name => origin + '/preview/' + name)]));
   console.log(extension, 'cross-origin load, animation, restart, restore and offline checks passed.');
 }

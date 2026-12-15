@@ -6,7 +6,7 @@ use std::io::Read;
 
 const MODEL: u32 = 1 << 31;
 
-fn frame(mut input: impl Read) -> Result<(DocKind, Vec<u8>), Error> {
+pub(super) fn frame(mut input: impl Read) -> Result<(DocKind, Vec<u8>), Error> {
     let mut size = [0; 4];
     input.read_exact(&mut size).map_err(|_| Error::Invalid)?;
     let header = u32::from_le_bytes(size);

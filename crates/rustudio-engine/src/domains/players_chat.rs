@@ -30,7 +30,10 @@ mod web;
 pub mod loc;
 
 const LUAU: &str = include_str!("players_chat.luau");
-const LUAU_UI: &str = include_str!("players_chat_ui.luau");
+const LUAU_UI: &str = concat!(
+    include_str!("players_hud.luau"),
+    include_str!("players_chat_ui.luau"),
+);
 
 pub const METHODS: &[(&str, &str)] = &[
     // Player (Rust: no yield)
@@ -2219,6 +2222,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             }
         })?,
     )?;
+    r.set("offline_preview", rustudio_core::offline::enabled())?;
     let r_ui = r.clone();
     r.set(
         "load_ui",

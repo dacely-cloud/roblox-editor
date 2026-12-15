@@ -3154,7 +3154,7 @@ impl MaterialArrays {
 
     fn upload(&self, queue: &wgpu::Queue, layer: u32, maps: &crate::matpack::Pixels) {
         for (tex, data, channels) in [(&self.albedo, &maps.albedo, 4), (&self.surface, &maps.surface, 4), (&self.emission, &maps.emission_tint, 2)] {
-            for (mip, (at, size)) in crate::matpack::mip_levels()
+            for (mip, (at, size)) in crate::matpack::mip_levels_for(maps.size)
                 .into_iter()
                 .filter(|&(_, s)| s <= self.size)
                 .enumerate()
@@ -7745,7 +7745,10 @@ impl Renderer {
         self.materials.cpu.push(maps.clone());
         self.materials.layers.insert(maps.pack, layer);
         let low_vram = crate::gpu_caps::is_low_vram_global();
-        let target_size = if cfg!(any(target_os = "ios", target_os = "android")) {
+        let target_size = if rustudio_core::offline::enabled() {
+            // Generated material packs contain just the preview mip range.
+            crate::matpack::PREVIEW_SIZE.min(crate::matpack::LAYER_SIZE)
+        } else if cfg!(any(target_os = "ios", target_os = "android")) {
             // iOS already sets matpack::LAYER_SIZE = 512 so CPU decode and GPU arrays match 1:1.
             crate::matpack::LAYER_SIZE
         } else if low_vram {
@@ -7789,6 +7792,11 @@ impl Renderer {
         // On the GPU now: the 14 MB of maps go (see matpack::Maps).
         maps.release_pixels();
         layer as i32
+    }
+
+    /// Preview paint scheduling must observe, never consume, an upload retry.
+    pub fn material_deferred(&self) -> bool {
+        self.material_deferred
     }
 
     /// Whether `material_layer` put a layer off since the last call: the

@@ -1,7 +1,11 @@
 //! Shared offline input path for the native and WebAssembly previews.
 //! The original file stays in memory only. No scripts run while loading.
 
+pub(crate) mod camera;
+mod envelope;
+pub use envelope::PACKAGE_MAGIC;
 mod sprites;
+pub(crate) mod surfaces;
 pub(crate) use sprites::Sprites;
 
 use crate::game::Game;
@@ -87,14 +91,43 @@ pub fn kind_from_name(name: &str) -> Result<DocKind, Error> {
     }
 }
 
+/// The native child and browser instance each host exactly one game. Its
+/// snapshots stay available through Stop/Restart, then leave the in-memory VFS.
+#[derive(Default)]
+pub(crate) struct PreviewAssets(Vec<u64>);
+
+impl PreviewAssets {
+    fn replace(&mut self, entries: Vec<(u64, Vec<u8>)>) {
+        self.clear();
+        for (id, data) in entries {
+            rustudio_core::studio_vfs::insert_rbx_asset(id, std::sync::Arc::new(data));
+            self.0.push(id);
+        }
+    }
+
+    fn clear(&mut self) {
+        for id in self.0.drain(..) {
+            rustudio_core::studio_vfs::remove_rbx_asset(id);
+        }
+    }
+}
+
+impl Drop for PreviewAssets {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
 pub struct PreviewDocument {
     doc: Document,
     kind: DocKind,
+    assets: Vec<(u64, Vec<u8>)>,
 }
 
 impl PreviewDocument {
     pub fn decode(kind: DocKind, title: String, bytes: Vec<u8>) -> Result<Self, Error> {
-        if bytes.len() > MAX_BYTES || !valid_envelope(&bytes) {
+        let envelope::Payload { document: bytes, assets } = envelope::decode(bytes)?;
+        if !valid_envelope(&bytes) || (!assets.is_empty() && !rustudio_core::offline::enabled()) {
             return Err(Error::Invalid);
         }
         let doc = match kind {
@@ -111,11 +144,22 @@ impl PreviewDocument {
                 stage(dom, title)?
             }
         };
-        Ok(Self { doc, kind })
+        Ok(Self { doc, kind, assets })
+    }
+
+    pub fn asset_count(&self) -> usize {
+        self.assets.len()
     }
 
     pub fn install(self, game: &mut Game) -> DocKind {
+        if !game.preview_assets.0.is_empty() {
+            game.assets = Default::default();
+        }
+        game.preview_assets.replace(self.assets);
         game.doc = self.doc;
+        // Both hosts play a place with Rustudio's in-game menu, topbar and
+        // backpack. A staged model has no avatar and keeps its clean viewport.
+        game.show_core_gui = self.kind == DocKind::Place;
         game.preview_sprites = rustudio_core::offline::enabled().then(Box::default);
         match self.kind {
             DocKind::Place => {
@@ -242,6 +286,8 @@ pub fn start(game: &mut Game, kind: DocKind) {
         game.start_play(RunMode::Play, &mut (), true, None);
         return;
     }
+    // Continue from the user's orbit in the synthetic model workspace.
+    game.sync_camera_to_doc();
     let camera = game.doc.ensure_current_camera().and_then(|r| {
         game.doc
             .dom

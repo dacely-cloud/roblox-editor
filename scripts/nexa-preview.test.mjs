@@ -71,6 +71,54 @@ test('rejects invalid names, non-Roblox data and excessive binary allocations be
   }
 });
 
+test('authorized asset frames check the nested document, exact lengths and IDs before WASM', () => {
+  const {boundedPlace} = preview();
+  function envelope(doc, ids = [1n, 0x7fffffffffffffffn]) {
+    const bytes = new ArrayBuffer(16 + doc.byteLength + 13 * ids.length);
+    const view = new DataView(bytes);
+    new Uint8Array(bytes).set(new TextEncoder().encode('NEXAPAK1'));
+    view.setUint32(8, doc.byteLength, true);
+    view.setUint32(12, ids.length, true);
+    new Uint8Array(bytes, 16).set(new Uint8Array(doc));
+    let offset = 16 + doc.byteLength;
+    for (const id of ids) {
+      view.setBigUint64(offset, id, true);
+      view.setUint32(offset + 8, 1, true);
+      view.setUint8(offset + 12, 123);
+      offset += 13;
+    }
+    return bytes;
+  }
+  const accepted = bytes => boundedPlace({name: 'place.rbxl', bytes});
+  const xml = new TextEncoder().encode('<roblox version="4"></roblox>').buffer;
+  const packet = envelope(xml);
+  assert.ok(accepted(packet));
+  for (let i = 0; i < packet.byteLength; i++) assert.ok(!accepted(packet.slice(0, i)));
+  const extra = new Uint8Array(packet.byteLength + 1);
+  extra.set(new Uint8Array(packet));
+  assert.ok(!accepted(extra.buffer));
+  for (const ids of [[], [0n], [1n, 1n], [1n << 63n], Array.from({length:33}, (_, i) => BigInt(i+1))]) {
+    assert.ok(!accepted(envelope(xml, ids)));
+  }
+  for (const offset of [8, 12, 16 + xml.byteLength + 8]) {
+    for (const length of [0, 0xffffffff]) {
+      const broken = packet.slice(0);
+      new DataView(broken).setUint32(offset, length, true);
+      assert.ok(!accepted(broken));
+    }
+  }
+  const binary = new ArrayBuffer(48);
+  const header = new DataView(binary);
+  header.setUint32(0, 0x3c726f62);
+  header.setUint32(4, 0x6c6f7821);
+  header.setUint32(32, 0x454e4400);
+  assert.ok(accepted(envelope(binary)));
+  header.setUint32(40, 128 * 1024 * 1024 + 1, true);
+  assert.ok(!accepted(envelope(binary)));
+  assert.ok(!accepted(envelope(packet)));
+  assert.ok(!accepted(envelope(new ArrayBuffer(0))));
+});
+
 test('desktop refuses software devices and unverifiable GL renderers', () => {
   const {hardwareAdapter} = preview();
   for (const backend of ['webgpu', 'webgl2']) {

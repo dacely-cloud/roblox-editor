@@ -1019,7 +1019,9 @@ local function readJump()
 \treturn UserInputService:IsKeyDown(Enum.KeyCode.Space)
 end
 
-RunService:BindToAnimation(function()
+-- Simulation callbacks cannot inspect UI focus or keyboard state.
+-- Stage input in the render step. The simulation reads ControlState.
+RunService:BindToRenderStep(\"ServerAuthorityInput\", Enum.RenderPriority.Input.Value, function()
 \tlocal ch = player.Character
 \tif not ch then return end
 \tlocal cs = ch:FindFirstChildWhichIsA(\"ControlState\")
@@ -1046,7 +1048,7 @@ RunService:BindToAnimation(function()
 \t\tRotateToLookDirection = false,
 \t\tLookDirection = look,
 \t})
-end, Enum.StepFrequency.Hz60, 100)
+end)
 
 -- Minimal follow camera when CameraType is Custom and no Studio CameraModule is installed.
 local camYaw, camPitch, camDist = 0, 0.35, 12
@@ -1523,10 +1525,12 @@ pub fn insert_character_scripts(
             added.push("Health");
         }
     }
-    let animate = if crate::authority::mode(doc) == crate::authority::Mode::Server {
-        root_dir.is_some_and(|root| insert_server_authority_animate(doc, &root, character, rig))
-    } else {
-        insert_classic_animate(doc, character, rig, root_dir.as_deref())
+    let animate = match (crate::authority::mode(doc), root_dir.as_deref()) {
+        (crate::authority::Mode::Server, Some(root)) => insert_server_authority_animate(doc, root, character, rig),
+        // The isolated browser and desktop players have no Studio script pack.
+        // Give the predicted character its local Animate controller in that case.
+        (crate::authority::Mode::Server, None) if !crate::offline::enabled() => false,
+        (_, root) => insert_classic_animate(doc, character, rig, root),
     };
     if animate {
         added.push("Animate");

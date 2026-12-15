@@ -1,0 +1,250 @@
+<?xml version="1.0" ?>
+<roblox version="4">
+  <Item class="Workspace" referent="W">
+    <Properties>
+      <Ref name="CurrentCamera">C</Ref>
+    </Properties>
+    <Item class="Camera" referent="C">
+      <Properties>
+        <CoordinateFrame name="CFrame">
+          <X>0</X>
+          <Y>9.25</Y>
+          <Z>7.75</Z>
+          <R00>1</R00>
+          <R01>0</R01>
+          <R02>0</R02>
+          <R10>0</R10>
+          <R11>0.67</R11>
+          <R12>0.74</R12>
+          <R20>0</R20>
+          <R21>-0.74</R21>
+          <R22>0.67</R22>
+        </CoordinateFrame>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="P0">
+      <Properties>
+        <string name="Name">Brick</string>
+        <bool name="Anchored">true</bool>
+        <Vector3 name="size">
+          <X>4</X>
+          <Y>1</Y>
+          <Z>5.8</Z>
+        </Vector3>
+        <CoordinateFrame name="CFrame">
+          <X>-6.300000000000001</X>
+          <Y>0</Y>
+          <Z>-3.0</Z>
+          <R00>1</R00>
+          <R01>0</R01>
+          <R02>0</R02>
+          <R10>0</R10>
+          <R11>1</R11>
+          <R12>0</R12>
+          <R20>0</R20>
+          <R21>0</R21>
+          <R22>1</R22>
+        </CoordinateFrame>
+        <token name="Material">848</token>
+        <token name="TopSurface">0</token>
+        <Color3uint8 name="Color3uint8">4291127621</Color3uint8>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="P1">
+      <Properties>
+        <string name="Name">WoodPlanks</string>
+        <bool name="Anchored">true</bool>
+        <Vector3 name="size">
+          <X>4</X>
+          <Y>1</Y>
+          <Z>5.8</Z>
+        </Vector3>
+        <CoordinateFrame name="CFrame">
+          <X>-2.1</X>
+          <Y>0</Y>
+          <Z>-3.0</Z>
+          <R00>1</R00>
+          <R01>0</R01>
+          <R02>0</R02>
+          <R10>0</R10>
+          <R11>1</R11>
+          <R12>0</R12>
+          <R20>0</R20>
+          <R21>0</R21>
+          <R22>1</R22>
+        </CoordinateFrame>
+        <token name="Material">528</token>
+        <token name="TopSurface">0</token>
+        <Color3uint8 name="Color3uint8">4293699939</Color3uint8>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="P2">
+      <Properties>
+        <string name="Name">DiamondPlate</string>
+        <bool name="Anchored">true</bool>
+        <Vector3 name="size">
+          <X>4</X>
+          <Y>1</Y>
+          <Z>5.8</Z>
+        </Vector3>
+        <CoordinateFrame name="CFrame">
+          <X>2.1</X>
+          <Y>0</Y>
+          <Z>-3.0</Z>
+          <R00>1</R00>
+          <R01>0</R01>
+          <R02>0</R02>
+          <R10>0</R10>
+          <R11>1</R11>
+          <R12>0</R12>
+          <R20>0</R20>
+          <R21>0</R21>
+          <R22>1</R22>
+        </CoordinateFrame>
+        <token name="Material">1056</token>
+        <token name="TopSurface">0</token>
+        <Color3uint8 name="Color3uint8">4290496721</Color3uint8>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="P3">
+      <Properties>
+        <string name="Name">Grass</string>
+        <bool name="Anchored">true</bool>
+        <Vector3 name="size">
+          <X>4</X>
+          <Y>1</Y>
+          <Z>5.8</Z>
+        </Vector3>
+        <CoordinateFrame name="CFrame">
+          <X>6.300000000000001</X>
+          <Y>0</Y>
+          <Z>-3.0</Z>
+          <R00>1</R00>
+          <R01>0</R01>
+          <R02>0</R02>
+          <R10>0</R10>
+          <R11>1</R11>
+          <R12>0</R12>
+          <R20>0</R20>
+          <R21>0</R21>
+          <R22>1</R22>
+        </CoordinateFrame>
+        <token name="Material">1280</token>
+        <token name="TopSurface">0</token>
+        <Color3uint8 name="Color3uint8">4287086417</Color3uint8>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="P4">
+      <Properties>
+        <string name="Name">Studs</string>
+        <bool name="Anchored">true</bool>
+        <Vector3 name="size">
+          <X>4</X>
+          <Y>1</Y>
+          <Z>5.8</Z>
+        </Vector3>
+        <CoordinateFrame name="CFrame">
+          <X>-6.300000000000001</X>
+          <Y>0</Y>
+          <Z>3.0</Z>
+          <R00>1</R00>
+          <R01>0</R01>
+          <R02>0</R02>
+          <R10>0</R10>
+          <R11>1</R11>
+          <R12>0</R12>
+          <R20>0</R20>
+          <R21>0</R21>
+          <R22>1</R22>
+        </CoordinateFrame>
+        <token name="Material">256</token>
+        <token name="TopSurface">3</token>
+        <Color3uint8 name="Color3uint8">4284785900</Color3uint8>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="P5">
+      <Properties>
+        <string name="Name">Weld</string>
+        <bool name="Anchored">true</bool>
+        <Vector3 name="size">
+          <X>4</X>
+          <Y>1</Y>
+          <Z>5.8</Z>
+        </Vector3>
+        <CoordinateFrame name="CFrame">
+          <X>-2.1</X>
+          <Y>0</Y>
+          <Z>3.0</Z>
+          <R00>1</R00>
+          <R01>0</R01>
+          <R02>0</R02>
+          <R10>0</R10>
+          <R11>1</R11>
+          <R12>0</R12>
+          <R20>0</R20>
+          <R21>0</R21>
+          <R22>1</R22>
+        </CoordinateFrame>
+        <token name="Material">256</token>
+        <token name="TopSurface">2</token>
+        <Color3uint8 name="Color3uint8">4294495304</Color3uint8>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="P6">
+      <Properties>
+        <string name="Name">Inlet</string>
+        <bool name="Anchored">true</bool>
+        <Vector3 name="size">
+          <X>4</X>
+          <Y>1</Y>
+          <Z>5.8</Z>
+        </Vector3>
+        <CoordinateFrame name="CFrame">
+          <X>2.1</X>
+          <Y>0</Y>
+          <Z>3.0</Z>
+          <R00>1</R00>
+          <R01>0</R01>
+          <R02>0</R02>
+          <R10>0</R10>
+          <R11>1</R11>
+          <R12>0</R12>
+          <R20>0</R20>
+          <R21>0</R21>
+          <R22>1</R22>
+        </CoordinateFrame>
+        <token name="Material">256</token>
+        <token name="TopSurface">4</token>
+        <Color3uint8 name="Color3uint8">4282633413</Color3uint8>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="P7">
+      <Properties>
+        <string name="Name">Universal</string>
+        <bool name="Anchored">true</bool>
+        <Vector3 name="size">
+          <X>4</X>
+          <Y>1</Y>
+          <Z>5.8</Z>
+        </Vector3>
+        <CoordinateFrame name="CFrame">
+          <X>6.300000000000001</X>
+          <Y>0</Y>
+          <Z>3.0</Z>
+          <R00>1</R00>
+          <R01>0</R01>
+          <R02>0</R02>
+          <R10>0</R10>
+          <R11>1</R11>
+          <R12>0</R12>
+          <R20>0</R20>
+          <R21>0</R21>
+          <R22>1</R22>
+        </CoordinateFrame>
+        <token name="Material">256</token>
+        <token name="TopSurface">5</token>
+        <Color3uint8 name="Color3uint8">4293881936</Color3uint8>
+      </Properties>
+    </Item>
+  </Item>
+</roblox>

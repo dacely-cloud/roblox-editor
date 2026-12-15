@@ -35,6 +35,8 @@ use std::sync::OnceLock;
 use rustc_hash::FxHashSet;
 use rustudio_core::doc::{Mark, Marks, Reader};
 
+#[path = "offline_motion.rs"]
+mod offline_motion;
 #[path = "anim_graph.rs"]
 mod anim_graph;
 use anim_graph::{Composition, GraphPlayback};
@@ -1073,6 +1075,13 @@ fn load(lua: &Lua, id: &str) -> mlua::Result<(Option<Rc<Seq>>, bool)> {
                             super::stash_decoded_dom(n, dom);
                         }
                         None => {}
+                    }
+                }
+                rustudio_core::assets::Fetch::Unavailable(_) if rustudio_core::offline::enabled() => {
+                    if let Some(parsed) = offline_motion::clip(id, n) {
+                        let seq = Rc::new(seq_from_parsed(lua, parsed)?);
+                        tracks(lua).seqs.insert(id.to_owned(), seq.clone());
+                        return Ok((Some(seq), false));
                     }
                 }
                 rustudio_core::assets::Fetch::Unavailable(_) => {}

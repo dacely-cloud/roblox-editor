@@ -3,6 +3,12 @@
 //! stdout = one status line.
 //! The parent supervises the process independently of stdin after loading.
 
+#[cfg(test)]
+#[path = "nexa_player/camera.rs"]
+mod camera;
+#[cfg(test)]
+#[path = "nexa_player/authorized.rs"]
+mod authorized;
 #[path = "nexa_player/gpu.rs"]
 mod gpu;
 #[cfg(test)]
@@ -123,6 +129,7 @@ fn main() -> ExitCode {
 struct Preview {
     game: Game,
     kind: DocKind,
+    asset_count: usize,
     context: egui::Context,
     started: Instant,
     last_frame: Instant,
@@ -146,12 +153,13 @@ impl Preview {
         let mut game = Game::new(cc.wgpu_render_state.clone());
         game.allow_multi_window = false;
         game.keep_game_settings = false;
-        game.show_core_gui = false;
+        let asset_count = doc.asset_count();
         let kind = doc.install(&mut game);
         let now = Instant::now();
         Self {
             game,
             kind,
+            asset_count,
             context: cc.egui_ctx.clone(),
             started: now,
             last_frame: now,
@@ -213,6 +221,8 @@ impl Preview {
                     ui.separator();
                     ui.weak(if self.failed {
                         "Could not start"
+                    } else if self.asset_count > 0 {
+                        if playing { "Playing with assets" } else { "Preview with assets" }
                     } else if playing {
                         "Playing offline"
                     } else {
@@ -272,7 +282,7 @@ impl eframe::App for Preview {
         game.game_keys(&self.context, true);
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(theme::bg()))
-            .show(ui, |ui| game.player_viewport(ui, self.started));
+            .show(ui, |ui| game.preview_viewport(ui, self.started, self.kind));
         if game.is_playing() || !self.ready.load(Ordering::Acquire) {
             self.context.request_repaint();
         }

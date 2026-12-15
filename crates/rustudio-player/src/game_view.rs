@@ -828,6 +828,24 @@ impl Game {
         (redo, patched)
     }
 
+    /// An idle preview can otherwise sleep between the first frame and the
+    /// first upload. Stop polling when no job or queued draw can progress.
+    pub(crate) fn request_preview_assets(&self, ctx: &egui::Context) {
+        if self.is_playing() {
+            return;
+        }
+        if !self.draw_cache.deferred_set.is_empty()
+            || !self.vf_draw_cache.deferred_set.is_empty()
+            || self.renderer.as_ref().is_some_and(|r| r.material_deferred())
+            || rustudio_render::matpack::loading_since(self.material_gen)
+            || self.assets.pending_count() > 0
+            || self.textures.counts().0 > 0
+            || self.meshes.counts().0 > 0
+        {
+            ctx.request_repaint();
+        }
+    }
+
     pub fn sync_draws(&mut self) {
         // EditableMeshes edited since the last frame: their parts' copies
         // patched in place (or rebuilt and the parts redone), in the world
@@ -840,14 +858,18 @@ impl Game {
                 r.touch_layers();
             }
         }
-        self.sync_draws_of(false, &live_redo);
+        // Read the upload budget flag once before either scene runs. Taking it
+        // inside each pass let an empty ViewportFrame pass consume deferrals
+        // just raised by the world, stranding those parts on the flat colour.
+        let retry_maps = self.renderer.as_mut().is_some_and(|r| r.take_material_deferred());
+        self.sync_draws_of(false, &live_redo, retry_maps);
         // ViewportFrames' parts: the same resolution, their own scene,
         // cache and renderer layer.
         std::mem::swap(&mut self.scene, &mut self.vf_scene);
         std::mem::swap(&mut self.draw_cache, &mut self.vf_draw_cache);
         std::mem::swap(&mut self.draws_asset_gen, &mut self.vf_draws_asset_gen);
         let stats = self.draw_stats;
-        self.sync_draws_of(true, &live_redo);
+        self.sync_draws_of(true, &live_redo, retry_maps);
         self.draw_stats = stats;
         std::mem::swap(&mut self.scene, &mut self.vf_scene);
         std::mem::swap(&mut self.draw_cache, &mut self.vf_draw_cache);
@@ -856,7 +878,7 @@ impl Game {
 
     /// `sync_draws` for one scene: the world's, or (`layered`) the parts
     /// in ViewportFrames, each in its frame's renderer layer.
-    fn sync_draws_of(&mut self, layered: bool, live_redo: &[Ref]) {
+    fn sync_draws_of(&mut self, layered: bool, live_redo: &[Ref], retry_maps: bool) {
         use rustudio_core::assets::{clothing_role, composite_over, template_box, ClothingLayer, Composed, Composite};
         use rustudio_render::render::{PartDraw, TexMode};
         let mut changes = self.scene.take_changes();
@@ -893,7 +915,7 @@ impl Game {
         }
         // (a material layer put off by the renderer's per-frame budget: the
         // parts waiting on it try again)
-        let regen = regen || self.renderer.as_mut().is_some_and(|r| r.take_material_deferred());
+        let regen = regen || retry_maps;
         if !changes.full
             && changes.changed.is_empty()
             && changes.removed.is_empty()
@@ -4906,8 +4928,8 @@ impl Game {
     /// Legacy surface atlas (studs, weld, inlet, universal), packed with its
     /// pre-authored DDS mipmaps: R = plastic/diffuse AO, G/B = plastic/normal
     /// bevel xy (DXT5nm A/G), A = legacy studs.dds baked diffuse (also used as
-    /// fallback when plastic/*.dds are absent). Without any atlas, surfaces
-    /// draw smooth.
+    /// fallback when plastic/*.dds are absent). Isolated players can generate
+    /// a surface atlas when the host has no Studio installation.
     fn sync_studs(&mut self) {
         if std::mem::replace(&mut self.lighting.studs_tried, true) {
             return;
@@ -4923,6 +4945,12 @@ impl Game {
         let plastic_norm = decode_opt("PlatformContent/pc/textures/plastic/normal.dds");
         let legacy_studs = decode_opt("PlatformContent/pc/textures/studs.dds");
         let Some(base_mips) = plastic_diff.as_ref().or(legacy_studs.as_ref()) else {
+            if rustudio_core::offline::enabled() {
+                if let (Some(renderer), Some(rs)) = (self.renderer.as_mut(), self.render_state.as_ref()) {
+                    let atlas = crate::preview::surfaces::atlas();
+                    renderer.set_studs(&rs.device, &rs.queue, atlas.width, atlas.height, &atlas.pixels);
+                }
+            }
             return;
         };
         let mut packed = Vec::with_capacity(base_mips.len());
@@ -5720,6 +5748,10 @@ pub fn wheel_notches(ctx: &egui::Context) -> f32 {
 
 impl Game {
     pub fn player_viewport(&mut self, ui: &mut egui::Ui, started: rustudio_core::time::Instant) {
+        self.draw_player_viewport(ui, started, false);
+    }
+
+    pub(crate) fn draw_player_viewport(&mut self, ui: &mut egui::Ui, started: rustudio_core::time::Instant, orbit: bool) {
         let rect = ui.available_rect_before_wrap();
         self.viewport_rect = rect;
         let ctx = ui.ctx().clone();
@@ -5731,7 +5763,10 @@ impl Game {
             ctx.request_repaint();
         }
         let inspecting_pixel = rustudio_core::profiler::pixel_inspect::armed();
-        if self.play_game_input() && !inspecting_pixel {
+        if orbit && !inspecting_pixel {
+            self.release_game_mouse(&ctx);
+            crate::preview::camera::update(self, &resp);
+        } else if self.play_game_input() && !inspecting_pixel {
             let delta = ctx.input(|i| i.pointer.delta());
             self.update_game_mouse(&ctx, &resp, delta, &wheel_events(&ctx));
         } else {

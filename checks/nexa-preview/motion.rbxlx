@@ -1,0 +1,44 @@
+<roblox version="4">
+  <Item class="Workspace" referent="world">
+    <Properties><string name="Name">Workspace</string></Properties>
+    <Item class="Part" referent="base">
+      <Properties>
+        <bool name="Anchored">true</bool>
+        <Vector3 name="size"><X>100</X><Y>1</Y><Z>100</Z></Vector3>
+      </Properties>
+    </Item>
+  </Item>
+  <Item class="StarterPlayer" referent="starter">
+    <Properties><token name="GameSettingsAvatar">0</token></Properties>
+    <Item class="StarterPlayerScripts" referent="scripts">
+      <Item class="LocalScript" referent="motion">
+        <Properties>
+          <string name="Name">OfflineMotion</string>
+          <ProtectedString name="Source"><![CDATA[
+            -- check.mjs requires a red patch during Play. Render it only once
+            -- the actual character's idle track has changed a motor pose.
+            local player = game:GetService("Players").LocalPlayer
+            local character = player.Character or player.CharacterAdded:Wait()
+            local animator = character:WaitForChild("Humanoid"):WaitForChild("Animator")
+            local shoulder = character:WaitForChild("Torso"):WaitForChild("Right Shoulder")
+            local screen = Instance.new("ScreenGui")
+            screen.Parent = player:WaitForChild("PlayerGui")
+            local marker = Instance.new("Frame")
+            marker.BackgroundColor3 = Color3.new(1, 0, 0)
+            marker.Size = UDim2.fromOffset(36, 36)
+            marker.Position = UDim2.fromScale(0.72, 0.65)
+            marker.Visible = false
+            marker.Parent = screen
+            local previous
+            game:GetService("RunService").Heartbeat:Connect(function()
+                local track = animator:GetPlayingAnimationTracks()[1]
+                if not track or track.Length == 0 or track.TimePosition == 0 then return end
+                if previous and previous ~= shoulder.Transform then marker.Visible = true end
+                previous = shoulder.Transform
+            end)
+          ]]></ProtectedString>
+        </Properties>
+      </Item>
+    </Item>
+  </Item>
+</roblox>

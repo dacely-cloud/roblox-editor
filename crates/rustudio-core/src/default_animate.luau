@@ -74,7 +74,9 @@ end
 humanoid.StateChanged:Connect(update)
 humanoid.Running:Connect(function(speed)
     if speed > 0 and humanoid:GetState() == state.Running then
-        play(if speed >= humanoid.WalkSpeed then "run" else "walk")
+        -- Running only reports a speed change outside its 5% band
+        -- (play_humanoid.rs). At a steady 16 the final event can be 15.55.
+        play(if speed >= humanoid.WalkSpeed * 0.95 then "run" else "walk")
     else
         update()
     end

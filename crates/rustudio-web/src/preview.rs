@@ -68,7 +68,6 @@ impl Preview {
                     let mut game = Game::new(cc.wgpu_render_state.clone());
                     game.allow_multi_window = false;
                     game.keep_game_settings = false;
-                    game.show_core_gui = false;
                     Ok(Box::new(Player {
                         game,
                         stopped,
@@ -147,6 +146,7 @@ struct Player {
 
 impl Player {
     fn stop(&mut self) {
+        self.game.release_game_mouse(&self.context);
         if self.game.is_playing() {
             self.game.stop_play(&mut ());
         }
@@ -164,13 +164,20 @@ impl eframe::App for Player {
         if self.game.play_game_input() && ctx.memory(|memory| memory.focused().is_none()) {
             PhysicalKeys::keep_tab_for_game(raw);
         }
+        // Pointer Lock freezes absolute cursor positions. Match Studio's
+        // raw_input_hook so the PlayerModule still sees relative movement.
+        let (dx, dy) = rustudio_core::studio_vfs::take_pointer_lock_delta();
+        if dx != 0.0 || dy != 0.0 {
+            let zoom = ctx.zoom_factor().max(0.1);
+            raw.events.push(egui::Event::MouseMoved(egui::vec2(dx, dy) / zoom));
+        }
         self.game.phys.ingest(raw);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
-        if self.loaded.is_none() {
+        let Some(kind) = self.loaded else {
             return;
-        }
+        };
         let now = Instant::now();
         let dt = now.duration_since(self.last_frame).as_secs_f32();
         self.last_frame = now;
@@ -186,7 +193,7 @@ impl eframe::App for Player {
         game.game_keys(&self.context, true);
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(theme::bg()))
-            .show(ui, |ui| game.player_viewport(ui, self.started));
+            .show(ui, |ui| game.preview_viewport(ui, self.started, kind));
         if game.is_playing() {
             self.context.request_repaint();
         }
