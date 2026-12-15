@@ -1349,10 +1349,12 @@ impl Gui {
             ppp,
         };
         let was = std::mem::replace(&mut self.cache_with, now);
-        // Skip speculative font-atlas prewarming on mobile (wasm32/iOS): pre-allocating
-        // doubled atlas + mip textures burns 16-32 MB of GPU memory up front.
-        let skip_prewarm = cfg!(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))
-            && rustudio_core::rustudio_settings::mobile_ui();
+        // Keep room for the current frame when there is little GPU memory.
+        // The normal upload path still creates the atlas and mips on demand.
+        let skip_prewarm = rustudio_render::gpu_caps::is_low_vram_global()
+            || rustudio_render::gpu_health::oom_seen()
+            || (cfg!(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))
+                && rustudio_core::rustudio_settings::mobile_ui());
         if let Some(rs) = render_state.filter(|_| !skip_prewarm) {
             // Large first-use clears can hold wgpu's submission lock while
             // the driver allocates backing pages, even on the prewarm worker.

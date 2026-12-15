@@ -4889,6 +4889,7 @@ dependencies = [
 name = "rustudio-render"
 version = "0.11.2"
 dependencies = [
+ "ash",
  "blake3",
  "bytemuck",
  "egui",

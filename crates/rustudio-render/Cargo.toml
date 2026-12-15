@@ -36,6 +36,10 @@ rustudio-account = { path = "../rustudio-account" }
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen-futures = "0.4"
 
+[target.'cfg(any(target_os = "linux", target_os = "windows", target_os = "freebsd"))'.dependencies]
+# Use the Vulkan types already linked by wgpu-hal.
+ash = { version = "=0.38.0", default-features = false }
+
 [dev-dependencies]
 rustudio-core = { path = "../rustudio-core", features = ["test-support"] }
 # render.rs's `gpu_tests` module builds a device on the machine's adapter,

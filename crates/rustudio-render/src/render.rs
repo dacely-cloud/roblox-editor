@@ -4956,7 +4956,9 @@ fn spec_pipelines_for(device: &wgpu::Device) -> bool {
     let info = device.adapter_info();
     let is_intel_anv = info.backend == wgpu::Backend::Vulkan
         && (info.vendor == 0x8086 || info.driver.contains("Intel"));
-    !is_intel_anv
+    // Compiling extra SPEC_MASK variants can exhaust the remaining GPU
+    // budget on a busy Vulkan device. The general shader draws these parts.
+    !is_intel_anv && !(info.backend == wgpu::Backend::Vulkan && crate::gpu_caps::is_low_vram_global())
 }
 
 /// The frame-wide conditions fs_part branches on (shader.wgsl SPEC_MASK).

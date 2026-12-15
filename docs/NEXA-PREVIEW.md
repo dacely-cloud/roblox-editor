@@ -121,3 +121,23 @@ Use **Play** or **F5** to run the place, **Restart** or **F5** to run it
 again, and **Stop** or **Shift+F5** to restore the original scene. This is a
 silent, offline playtest. Remote assets may be missing, and the avatar can
 use a placeholder when local Studio content is unavailable.
+
+### Verify native GPU startup
+
+With a GPU display available, run `node checks/nexa-preview/native.mjs` from
+the checkout after building the release player. The check opens the test
+place in a disposable profile and waits for background shader compilation
+after the first frame. On Linux with Mesa's software Vulkan driver installed,
+verify that the same player refuses a software-only display.
+
+```sh
+VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json \
+  PREVIEW_GPU=reject-software xvfb-run -a node checks/nexa-preview/native.mjs
+```
+
+On discrete Vulkan GPUs with the memory budget extension, the player checks
+how much video memory it can use at startup. Other applications can occupy
+most of a large graphics card. If the available budget falls within Rustudio’s
+low-memory range, the player starts at a lower automatic quality level and
+uses the general GPU shader for opaque parts. The desktop player still
+requires a hardware GPU.

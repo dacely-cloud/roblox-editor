@@ -4,6 +4,10 @@
 //! weak-GPU mode (software adapters, OpenGL, integrated GPUs, low-VRAM
 //! discrete GPUs: start at the lowest Automatic quality level) and which adapter to pick.
 
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "freebsd"))]
+#[path = "vulkan_budget.rs"]
+mod vulkan_budget;
+
 use egui_wgpu::wgpu;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
@@ -345,7 +349,7 @@ pub struct GpuCaps {
     /// R8Unorm storage textures (HBAO's visibility output); else it writes
     /// Rgba8Unorm.
     pub r8_storage: bool,
-    /// Dedicated device-local GPU memory in bytes, when the backend reports it
+    /// Device-local GPU memory in bytes, capped by the startup budget when available
     /// (Vulkan `VK_MEMORY_HEAP_DEVICE_LOCAL_BIT` / Linux sysfs).
     pub vram_bytes: Option<u64>,
 }
@@ -421,6 +425,12 @@ impl GpuCaps {
                 .allowed_usages
                 .contains(wgpu::TextureUsages::STORAGE_BINDING);
         caps.vram_bytes = adapter_vram_bytes(adapter);
+        #[cfg(any(target_os = "linux", target_os = "windows", target_os = "freebsd"))]
+        if caps.backend == wgpu::Backend::Vulkan && caps.device_type == wgpu::DeviceType::DiscreteGpu {
+            if let Some(available) = vulkan_budget::available(adapter) {
+                caps.vram_bytes = Some(available.min(caps.vram_bytes.unwrap_or(u64::MAX)));
+            }
+        }
         record_rgba16f_format_features(
             adapter.get_texture_format_features(wgpu::TextureFormat::Rgba16Float),
         );
