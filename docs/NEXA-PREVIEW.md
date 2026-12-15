@@ -116,7 +116,7 @@ Closing it drops the snapshots. No network access is enabled in the player.
 During Play, missing numeric content IDs reach the host as
 `{channel, type: "missingAsset", id}` on the same channel as the acknowledgments.
 Each ID is a canonical decimal string in 1 through 2⁶³−1. The player reports at
-most 32 distinct IDs over the lifetime of the document, including restarts.
+most 128 distinct IDs over the lifetime of the document, including restarts.
 A game can influence these values. Treat them as untrusted hints and only
 retrieve them after the user chooses to load assets.
 
@@ -135,6 +135,9 @@ Run `PREVIEW_ASSETS=discover node checks/nexa-preview/check.mjs` to exercise
 a script that constructs an image reference during Play. The check verifies
 the exact ID, the absence of network requests from the player, live texture
 pixels, continued animation, duplicate rejection and persistence on Restart.
+Use `PREVIEW_ASSETS=crowded` to check a scripted texture requested after
+127 other IDs. All 128 requests must reach the host exactly once. The
+host still controls each download batch separately.
 Use `PREVIEW_ASSETS=animation` and `PREVIEW_ASSETS=sound` to exercise a
 script that calls Play once before receiving the corresponding media. The
 test checks shoulder movement or the sound playback clock. IDs above 2⁵³
@@ -142,7 +145,7 @@ must reach the host exactly once with every digit intact. These checks use
 a generated clip and PCM tone. They do not need an account.
 
 On Linux, run `node checks/nexa-preview/native-playback.mjs` on a GPU display
-with xdotool, ImageMagick and a dedicated audio sink. It runs both fixtures,
+with xdotool, ImageMagick and a dedicated audio sink. It runs the sound, animation and crowded fixtures,
 delivers each batch through the desktop pipe and reads the game’s result
 from the GPU window.
 

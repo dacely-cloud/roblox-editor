@@ -603,7 +603,7 @@ pub fn read_rbx_asset(id: u64) -> Option<Arc<Vec<u8>>> {
 }
 
 mod preview;
-pub use preview::{next_preview_miss, preview_wait, resolved_preview_asset, trace_preview_misses, PreviewWait};
+pub use preview::{next_preview_miss, preview_wait, resolved_preview_asset, trace_preview_misses, PreviewWait, PREVIEW_ASSET_LIMIT};
 
 /// Stores a dynamically fetched `rbxassetid://<id>` binary in memory.
 pub fn insert_rbx_asset(id: u64, bytes: Arc<Vec<u8>>) {

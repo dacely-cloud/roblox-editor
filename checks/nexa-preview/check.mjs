@@ -26,10 +26,11 @@ const desktop = hardware || gpu === 'reject-software';
 const script = await readFile(new URL('preview.js', base), 'utf8');
 const kind = process.env.PREVIEW_ASSETS;
 const playback = ['sound', 'animation'].includes(kind);
-const discover = kind === 'discover' || playback;
+const discover = kind === 'discover' || kind === 'crowded' || playback;
 const snapshot = kind === '1';
 const fixtureAssets = playback
   ? (await import('./playback-snapshot.mjs')).playback(kind)
+  : kind === 'crowded' ? (await import('./asset-snapshot.mjs')).crowdedScene()
   : await import('./asset-snapshot.mjs');
 const place = discover ? fixtureAssets.dynamicDocument : snapshot && !process.argv[2]
   ? fixtureAssets.assetSnapshot
@@ -181,8 +182,10 @@ async function verify(browser, host, origin) {
   assert.deepEqual(await evaluate('window.misses'), []);
   await command('play', 'playing');
   if (discover) {
-    for (let i = 0; i < 36 && !await evaluate('window.misses.length'); ++i) await pause(250);
-    assert.deepEqual(await evaluate('window.misses'), [fixtureAssets.id.toString()]);
+    const expected = (fixtureAssets.expected ?? [fixtureAssets.id.toString()]).toSorted();
+    for (let i = 0; i < 36 && await evaluate('window.misses.length') < expected.length; ++i) await pause(250);
+    assert.equal(await evaluate('window.misses.length'), expected.length, 'Runtime requests reported');
+    assert.deepEqual(await evaluate('window.misses.toSorted()'), expected);
     assert.ok(!await hasPart(await screenshot(300)), 'The missing asset must begin unloaded');
     await command('addAssets', 'assetsAdded');
     const live = await playingFrame();
@@ -193,7 +196,7 @@ async function verify(browser, host, origin) {
     await command('restart', 'playing');
     assert.ok(await hasPart(await playingFrame()), 'Restart must retain the approved asset');
     await command('stop', 'stopped');
-    assert.deepEqual(await evaluate('window.misses'), [fixtureAssets.id.toString()]);
+    assert.deepEqual(await evaluate('window.misses.toSorted()'), expected);
     assert.deepEqual(new Set(requests), new Set([host + '/', ...Array.from(assets.keys(), name => origin + '/preview/' + name)]));
     console.log(playback ? kind : 'texture', 'loaded during Play and survived Restart.');
     return;

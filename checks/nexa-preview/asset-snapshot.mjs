@@ -41,3 +41,24 @@ export const dynamicDocument = Buffer.from(`<roblox version="4">
 </roblox>`);
 
 export const assetSnapshot = assetFrame(dynamicDocument, id, checkerboard);
+
+// Keep the last texture behind a burst of script-only lookups. No content
+// links can be found by a static place scan.
+export function crowdedScene() {
+  const source = dynamicDocument.toString().replace('local image =', `
+          for i = 1, 127 do
+            local icon = Instance.new("ImageLabel")
+            icon.BackgroundTransparency = 1
+            icon.Size = UDim2.fromOffset(4, 4)
+            icon.Position = UDim2.fromOffset(i * 4, 85)
+            icon.Image = "rbxassetid://" .. tostring(5000 + i)
+            icon.Parent = gui
+          end
+          task.wait(0.8)
+          local image =`);
+  const document = Buffer.from(source);
+  return {
+    id, dynamicDocument: document, assetSnapshot: assetFrame(document, id, checkerboard),
+    expected: [...Array.from({length: 127}, (_, i) => String(5001 + i)), id.toString()]
+  };
+}

@@ -7,6 +7,7 @@ import {tmpdir} from 'node:os';
 import {join, resolve} from 'node:path';
 import {createInterface} from 'node:readline';
 import {setTimeout as pause} from 'node:timers/promises';
+import {crowdedScene} from './asset-snapshot.mjs';
 import {playback} from './playback-snapshot.mjs';
 
 const player = resolve(process.env.CARGO_TARGET_DIR ?? 'target', 'release', 'nexa-player');
@@ -33,7 +34,7 @@ function marker(window) {
 }
 
 async function check(kind) {
-  const {dynamicDocument, assetSnapshot, id} = playback(kind);
+  const {dynamicDocument, assetSnapshot, id, expected} = kind === 'crowded' ? crowdedScene() : playback(kind);
   const profile = await mkdtemp(join(tmpdir(), 'nexa-native-media-'));
   const child = spawn(player, [], {
     cwd: profile, env: {...process.env, HOME: profile, XDG_CACHE_HOME: profile},
@@ -47,7 +48,14 @@ async function check(kind) {
     const window = input('search', '--sync', '--onlyvisible', '--pid', String(child.pid), '--name', '^Nexa Playtest$');
     input('windowfocus', '--sync', window);
     input('key', '--delay', '80', 'F5');
-    assert.equal((await replies.next()).value, 'NEXA_ASSET_MISS ' + id);
+    const ids = expected ?? [id.toString()];
+    const reports = [];
+    for (let i = 0; i < ids.length; ++i) {
+      const line = (await replies.next()).value;
+      assert.ok(line, 'Player stopped after ' + i + ' missing assets');
+      reports.push(line);
+    }
+    assert.deepEqual(reports.sort(), ids.map(value => 'NEXA_ASSET_MISS ' + value).sort());
     await pause(650);
     assert.ok(!marker(window), 'A missing asset cannot start playback');
     const count = Buffer.alloc(4);
@@ -71,3 +79,4 @@ async function check(kind) {
 
 await check('animation');
 await check('sound');
+await check('crowded');

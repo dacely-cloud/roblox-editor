@@ -5,7 +5,7 @@ use super::{Error, MAX_BYTES};
 use std::collections::HashSet;
 
 pub const PACKAGE_MAGIC: &[u8; 8] = b"NEXAPAK1";
-const MAX_ASSETS: usize = 128;
+use rustudio_core::studio_vfs::PREVIEW_ASSET_LIMIT as MAX_ASSETS;
 const MAX_ASSET_BYTES: usize = 8 * 1024 * 1024;
 
 pub(super) struct Payload {

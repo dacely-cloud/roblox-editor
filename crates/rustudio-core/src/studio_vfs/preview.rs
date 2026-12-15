@@ -1,8 +1,9 @@
 //! One bounded set of host requests per player. A script can never initiate a download.
 
+use std::collections::{HashMap, VecDeque};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc, Mutex,
+    Arc, LazyLock, Mutex,
 };
 
 /// Clones share a flag so idle tracks need no locks, URI parsing or repeated asset fetches.
@@ -55,43 +56,43 @@ pub(super) fn delivered(id: u64) {
 // Only enabled by single-document playtests. Never retain URLs, script
 // source, account data, or raw bytes. No lookup can cause a network call.
 static TRACE_MISSES: AtomicBool = AtomicBool::new(false);
-static PREVIEW_MISSES: Mutex<PreviewMisses> = Mutex::new(PreviewMisses {
-    ids: Vec::new(),
-    sent: 0,
-});
+/// Share the document capacity with the host snapshot. Recording a miss
+/// never grants permission to retrieve the corresponding file.
+pub const PREVIEW_ASSET_LIMIT: usize = 128;
+static PREVIEW_MISSES: LazyLock<Mutex<PreviewMisses>> = LazyLock::new(Mutex::default);
 
+#[derive(Default)]
 struct PreviewMisses {
-    ids: Vec<(u64, PreviewWait)>,
-    sent: usize,
+    // Retain reported IDs across restarts, including inaccessible assets.
+    ids: HashMap<u64, PreviewWait>,
+    pending: VecDeque<u64>,
 }
 
 impl PreviewMisses {
     fn record(&mut self, id: u64) {
-        if self.ids.len() < 32 && !self.ids.iter().any(|(number, _)| *number == id) {
-            self.ids.push((id, PreviewWait::default()));
+        if self.ids.len() < PREVIEW_ASSET_LIMIT {
+            self.ids.entry(id).or_insert_with(|| {
+                self.pending.push_back(id);
+                PreviewWait::default()
+            });
         }
     }
 
     fn resolved(&mut self, id: u64) {
-        if let Some(offset) = self.ids[self.sent..]
-            .iter()
-            .position(|(item, _)| *item == id)
-        {
-            self.ids.remove(self.sent + offset).1.wake();
+        if let Some(offset) = self.pending.iter().position(|item| *item == id) {
+            self.pending.remove(offset);
+            if let Some(wait) = self.ids.remove(&id) {
+                wait.wake();
+            }
         }
     }
 
     fn find(&self, id: u64) -> Option<&PreviewWait> {
-        self.ids
-            .iter()
-            .find(|(number, _)| *number == id)
-            .map(|(_, wait)| wait)
+        self.ids.get(&id)
     }
 
     fn next(&mut self) -> Option<u64> {
-        let id = self.ids.get(self.sent)?.0;
-        self.sent += 1;
-        Some(id)
+        self.pending.pop_front()
     }
 }
 
@@ -119,10 +120,7 @@ pub fn next_preview_miss() -> Option<u64> {
 
 #[test]
 fn preview_misses_are_bounded_and_reported_once() {
-    let mut misses = PreviewMisses {
-        ids: Vec::new(),
-        sent: 0,
-    };
+    let mut misses = PreviewMisses::default();
     misses.record(i64::MAX as u64);
     assert_eq!(misses.next(), Some(i64::MAX as u64));
     misses.record(i64::MAX as u64);
@@ -132,19 +130,16 @@ fn preview_misses_are_bounded_and_reported_once() {
     for id in 1..1000 {
         misses.record(id);
     }
-    assert_eq!(misses.ids.len(), 32);
+    assert_eq!(misses.ids.len(), 128);
     assert_eq!(
         std::iter::from_fn(|| misses.next()).collect::<Vec<_>>(),
-        (1..32).collect::<Vec<_>>()
+        (1..128).collect::<Vec<_>>()
     );
 }
 
 #[test]
 fn only_the_delivered_id_wakes_and_sent_ids_remain_deduplicated() {
-    let mut misses = PreviewMisses {
-        ids: Vec::new(),
-        sent: 0,
-    };
+    let mut misses = PreviewMisses::default();
     let id = 9007199254741029;
     misses.record(id);
     misses.record(id - 1);
