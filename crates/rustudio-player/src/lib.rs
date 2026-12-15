@@ -14,6 +14,7 @@ pub mod luau_eval;
 pub mod offscreen;
 pub mod pixel_inspect;
 pub mod play;
+pub mod preview;
 #[cfg(not(target_arch = "wasm32"))]
 mod play_link;
 #[cfg(not(target_arch = "wasm32"))]

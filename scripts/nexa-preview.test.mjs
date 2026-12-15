@@ -42,11 +42,14 @@ test('messages need the matching parent window, origin and channel together', ()
   }
 });
 
-test('rejects invalid names, non-place data and excessive binary allocations before WASM', () => {
+test('rejects invalid names, non-Roblox data and excessive binary allocations before WASM', () => {
   const {boundedPlace} = preview();
   const bytes = new TextEncoder().encode('<roblox version="4"></roblox>').buffer;
   assert.ok(boundedPlace({name: 'example.RBXLX', bytes}));
-  for (const name of ['name', 'name.rbxm', '../game.rbxl', 'a'.repeat(256) + '.rbxl']) {
+  for (const name of ['prop.rbxm', 'effect.RBXMX', 'World.RbXl']) {
+    assert.ok(boundedPlace({name, bytes}));
+  }
+  for (const name of ['name', 'name.rbx', 'model.rbxm.exe', '../game.rbxmx', '../game.rbxl', 'a'.repeat(256) + '.rbxl']) {
     assert.ok(!boundedPlace({name, bytes}));
   }
   const name = 'game.rbxl';
@@ -59,9 +62,11 @@ test('rejects invalid names, non-place data and excessive binary allocations bef
   header.setUint32(4, 0x6c6f7821);
   header.setUint32(32, 0x454e4400);
   assert.ok(boundedPlace({name, bytes: binary}));
+  assert.ok(boundedPlace({name: 'model.rbxm', bytes: binary}));
   for (const index of [16, 20, 36, 40]) {
     header.setUint32(index, 0xffffffff, true);
     assert.ok(!boundedPlace({name, bytes: binary}));
+    assert.ok(!boundedPlace({name: 'model.rbxm', bytes: binary}));
     header.setUint32(index, 0, true);
   }
 });

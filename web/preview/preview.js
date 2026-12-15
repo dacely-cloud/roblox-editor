@@ -19,7 +19,7 @@ function embeddingOrigin() {
 // rbx_binary. The decoder itself checks the magic, chunk contents and references.
 function boundedPlace(data) {
   const {name, bytes} = data;
-  if (typeof name !== 'string' || name.length > 255 || !/^[^/\\\x00-\x1f]+\.rbxlx?$/i.test(name) ||
+  if (typeof name !== 'string' || name.length > 255 || !/^[^/\\\x00-\x1f]+\.rbx[lm]x?$/i.test(name) ||
       !(bytes instanceof ArrayBuffer) || !bytes.byteLength || bytes.byteLength > 32 * 1024 * 1024) {
     return false;
   }
@@ -146,8 +146,8 @@ async function boot(origin) {
       const {data} = event;
       try {
         if (data.type === 'load') {
-          if (loaded) return fail('Open a new preview for another place.');
-          if (!boundedPlace(data)) return fail('Invalid or oversized place. Choose a .rbxl or .rbxlx up to 32 MiB.');
+          if (loaded) return fail('Open a new preview for another file.');
+          if (!boundedPlace(data)) return fail('Choose a valid Roblox place or model up to 32 MiB.');
           player.load(data.name, new Uint8Array(data.bytes));
           loaded = true;
           status.textContent = '';
@@ -161,10 +161,10 @@ async function boot(origin) {
           reply('stopped');
         }
       } catch (error) {
-        fail(typeof error === 'string' ? error.slice(0, 200) : 'Rustudio could not run this place.');
+        fail(typeof error === 'string' ? error.slice(0, 200) : 'Rustudio could not run this file.');
       }
     });
-    status.textContent = 'Waiting for the place…';
+    status.textContent = 'Waiting for a place or model…';
     if (!failed) window.parent.postMessage({channel, type: 'ready', renderer}, origin);
   } catch {
     fail('Could not start Rustudio. Check WebGPU or WebGL2 support.');

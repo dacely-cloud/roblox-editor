@@ -1,96 +1,39 @@
 //! One frame per child. Closing stdin is not part of the player lifecycle.
 
-use rustudio_core::doc::Document;
-use std::{collections::HashSet, io::Read};
+use rustudio_core::doc::DocKind;
+use rustudio_player::preview::{Error, PreviewDocument, MAX_BYTES};
+use std::io::Read;
 
-const MAX_PLACE: usize = 32 * 1024 * 1024;
-const MAX_EXPANDED: usize = 128 * 1024 * 1024;
-const MAX_CLASSES: usize = 8192;
-const MAX_INSTANCES: usize = 200_000;
+const MODEL: u32 = 1 << 31;
 
-fn word(bytes: &[u8], offset: usize) -> usize {
-    // Only called after the fixed-size file or chunk header was checked.
-    u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap()) as usize
-}
-
-/// Mirror the envelope checks in web/preview/preview.js before rbx_binary
-/// allocates its instance tables or decompresses any chunks.
-fn valid_envelope(bytes: &[u8]) -> bool {
-    if !bytes.starts_with(b"<roblox!") {
-        let prefix = &bytes[..bytes.len().min(1024)];
-        let prefix = prefix
-            .strip_prefix(b"\xef\xbb\xbf")
-            .unwrap_or(prefix)
-            .trim_ascii_start();
-        return prefix
-            .strip_prefix(b"<roblox")
-            .and_then(|rest| rest.first())
-            .is_some_and(|c| c.is_ascii_whitespace() || *c == b'>')
-            || prefix
-                .strip_prefix(b"<?xml")
-                .and_then(|rest| rest.first())
-                .is_some_and(u8::is_ascii_whitespace);
-    }
-    if bytes.len() < 32 || word(bytes, 16) > MAX_CLASSES || word(bytes, 20) > MAX_INSTANCES {
-        return false;
-    }
-    let mut remaining = MAX_EXPANDED;
-    let mut chunks = &bytes[32..];
-    while chunks.len() >= 16 {
-        let compressed = word(chunks, 4);
-        let length = word(chunks, 8);
-        if (1..4).contains(&compressed) || length > remaining {
-            return false;
-        }
-        let stored = if compressed == 0 { length } else { compressed };
-        if stored > chunks.len() - 16 {
-            return false;
-        }
-        remaining -= length;
-        if chunks.starts_with(b"END\0") {
-            return true;
-        }
-        chunks = &chunks[16 + stored..];
-    }
-    false
-}
-
-fn frame(mut input: impl Read) -> Result<Vec<u8>, &'static str> {
+fn frame(mut input: impl Read) -> Result<(DocKind, Vec<u8>), Error> {
     let mut size = [0; 4];
-    input.read_exact(&mut size).map_err(|_| "missing size")?;
-    let length = u32::from_le_bytes(size) as usize;
-    if !(1..=MAX_PLACE).contains(&length) {
-        return Err("invalid size");
+    input.read_exact(&mut size).map_err(|_| Error::Invalid)?;
+    let header = u32::from_le_bytes(size);
+    let length = (header & !MODEL) as usize;
+    if !(1..=MAX_BYTES).contains(&length) {
+        return Err(Error::Invalid);
     }
+    let kind = if header & MODEL == 0 {
+        DocKind::Place
+    } else {
+        DocKind::Model
+    };
     let mut bytes = vec![0; length];
-    input
-        .read_exact(&mut bytes)
-        .map_err(|_| "incomplete place")?;
-    if !valid_envelope(&bytes) {
-        return Err("invalid place envelope");
-    }
-    Ok(bytes)
+    input.read_exact(&mut bytes).map_err(|_| Error::Invalid)?;
+    Ok((kind, bytes))
 }
 
-pub fn read(input: impl Read) -> Result<Document, &'static str> {
-    let bytes = frame(input)?;
-    // Keep the parser's own allocations bounded independently of the header.
+pub fn read(input: impl Read) -> Result<PreviewDocument, Error> {
+    let (kind, bytes) = frame(input)?;
     // GPU drivers need substantially more virtual address space, so restore
     // the original soft limit before creating the wgpu instance.
     #[cfg(target_os = "linux")]
-    let restore = bound_decoder()?;
-    let result = Document::from_place_bytes_owned(bytes, "Preview".into());
+    let restore = bound_decoder().map_err(|_| Error::Invalid)?;
+    let result = PreviewDocument::decode(kind, "Preview".into(), bytes);
     #[cfg(target_os = "linux")]
-    restore()?;
-    let doc = result.map_err(|_| "place decode failed")?;
-    let mut classes = HashSet::new();
-    for (index, item) in doc.dom.descendants().skip(1).enumerate() {
-        classes.insert(item.class);
-        if index >= MAX_INSTANCES || classes.len() > MAX_CLASSES {
-            return Err("decoded place exceeds object limits");
-        }
-    }
-    Ok(doc)
+    restore().map_err(|_| Error::Invalid)?;
+    result
 }
 
 #[cfg(target_os = "linux")]
@@ -122,6 +65,7 @@ fn bound_decoder() -> Result<impl FnOnce() -> Result<(), &'static str>, &'static
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rustudio_player::preview::{valid_envelope, MAX_EXPANDED};
 
     #[test]
     fn frame_does_not_wait_for_eof_or_consume_more_messages() {
@@ -130,11 +74,19 @@ mod tests {
         wire.extend(xml);
         wire.extend(b"after");
         let mut stream = wire.as_slice();
-        assert_eq!(frame(&mut stream).unwrap(), xml);
+        assert_eq!(frame(&mut stream).unwrap(), (DocKind::Place, xml.to_vec()));
         assert_eq!(stream, b"after");
+        wire[..4].copy_from_slice(&(MODEL | xml.len() as u32).to_le_bytes());
+        assert_eq!(
+            frame(wire.as_slice()).unwrap(),
+            (DocKind::Model, xml.to_vec())
+        );
+        for size in [0, (MAX_BYTES + 1) as u32] {
+            assert!(frame(&(MODEL | size).to_le_bytes()[..]).is_err());
+        }
         assert!(frame(&wire[..8]).is_err());
         assert!(frame(&[0u8; 4][..]).is_err());
-        assert!(frame(&((MAX_PLACE + 1) as u32).to_le_bytes()[..]).is_err());
+        assert!(frame(&((MAX_BYTES + 1) as u32).to_le_bytes()[..]).is_err());
         assert!(!valid_envelope(b"<roblox-other>"));
     }
 

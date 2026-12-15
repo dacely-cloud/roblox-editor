@@ -16,12 +16,15 @@ const assets = new Map([
   ['player_bg.wasm', 'application/wasm'],
 ]);
 for (const name of assets.keys()) await access(new URL(name, base));
-const binary = process.argv[2];
+const fixture = process.argv[2] ?? new URL('./play.rbxlx', import.meta.url);
+const extension = /\.(rbx[lm]x?)$/i.exec(String(fixture))?.[1];
+assert.ok(extension, 'Expected a Roblox place or model fixture');
+const model = /^rbxm/i.test(extension);
 const gpu = process.env.PREVIEW_GPU;
 const hardware = gpu === 'hardware';
 const desktop = hardware || gpu === 'reject-software';
 const script = await readFile(new URL('preview.js', base), 'utf8');
-const place = await readFile(binary ?? new URL('./play.rbxlx', import.meta.url));
+const place = await readFile(fixture);
 assert.ok(place.length < 64 * 1024, 'Use the test place or its binary conversion');
 const profile = await mkdtemp(join(tmpdir(), 'nexa-preview-'));
 const servers = [];
@@ -97,9 +100,9 @@ async function verify(browser, host, origin) {
       format: 'png', clip: {x: 0, y: 0, width: 600, height: 400, scale: 1}
     })).data;
   }
-  // Read the screenshot in Chromium. The fixture's red part exists only
-  // after Luau has resumed from an offline PreloadAsync for an unknown ID.
-  async function hasRedPart(png) {
+  // The place creates a red part on Play. The model starts far from the
+  // origin and must already be framed in blue before its script can run.
+  async function hasPart(png, blue = false) {
     return evaluate(`(async () => {
       const bytes = Uint8Array.from(atob('${png}'), c => c.charCodeAt(0));
       const image = await createImageBitmap(new Blob([bytes], {type: 'image/png'}));
@@ -107,11 +110,12 @@ async function verify(browser, host, origin) {
       context.drawImage(image, 0, 0);
       const pixels = context.getImageData(0, 0, image.width, image.height).data;
       image.close();
-      let red = 0;
+      let count = 0;
       for (let i = 0; i < pixels.length; i += 4) {
-        if (pixels[i] > 100 && pixels[i + 1] < 75 && pixels[i + 2] < 75) red++;
+        if (${blue} ? pixels[i + 2] > 130 && pixels[i] < 65 && pixels[i + 1] < 180 :
+            pixels[i] > 100 && pixels[i + 1] < 75 && pixels[i + 2] < 75) count++;
       }
-      return red > 300;
+      return count > 300;
     })()`);
   }
   if (gpu === 'reject-software') {
@@ -127,16 +131,17 @@ async function verify(browser, host, origin) {
   }
   await command('load', 'loaded');
   const original = await screenshot();
+  if (model) assert.ok(await hasPart(original, true), 'An off-origin model must be visible before Play');
   await command('play', 'playing');
   const playing = await screenshot();
-  assert.ok(!await hasRedPart(original) && await hasRedPart(playing), 'Luau must create the red part during Play');
+  assert.ok(!await hasPart(original) && await hasPart(playing), 'Luau must create the red part during Play');
   assert.ok(await screenshot() !== playing, 'Animated scene must progress');
   await command('restart', 'playing');
-  assert.ok(await hasRedPart(await screenshot()), 'Restart must run the place again');
+  assert.ok(await hasPart(await screenshot()), 'Restart must run the place again');
   await command('stop', 'stopped');
   assert.ok(await screenshot() === original, 'Stop must restore the original scene');
   assert.deepEqual(new Set(requests), new Set([host + '/', ...Array.from(assets.keys(), name => origin + '/preview/' + name)]));
-  console.log('Cross-origin Rustudio load, animation, restart, restore and offline checks passed.');
+  console.log(extension, 'cross-origin load, animation, restart, restore and offline checks passed.');
 }
 
 let browser;
@@ -165,7 +170,7 @@ try {
       window.sendCommand = type => {
         const command = {channel, type};
         if (type === 'load') {
-          command.name = 'play.${binary ? 'rbxl' : 'rbxlx'}';
+          command.name = 'play.${extension}';
           command.bytes = Uint8Array.from(atob('${place.toString('base64')}'), c => c.charCodeAt(0)).buffer;
         }
         frames[0].postMessage(command, '${origin}', command.bytes ? [command.bytes] : []);

@@ -3333,7 +3333,7 @@ impl Game {
         if self.renderer.is_some() && std::env::var_os("RUSTUDIO_NO_FX").is_none() {
             let fx_dt = std::mem::take(&mut self.effects_accum_dt);
             let doc_dir = self.doc.path.as_ref().and_then(|p| p.parent()).map(|p| p.to_path_buf());
-            let Game { doc, cam, assets, play, gui, effects, lighting, .. } = self;
+            let Game { doc, cam, assets, play, gui, effects, preview_sprites, lighting, .. } = self;
             let server = play.as_ref().filter(|s| s.showing == rustudio_engine::runtime::Side::Client).and_then(|s| {
                 let id = s.other_doc_id()?;
                 Some((id, &s.map.s2c))
@@ -3346,7 +3346,10 @@ impl Game {
                     rect: rrect,
                     dt: fx_dt,
                     quality,
-                    texture: &mut |id| gui.fx_texture(ctx, assets, doc_dir.as_deref(), id),
+                    texture: &mut |id| {
+                        gui.fx_texture(ctx, assets, doc_dir.as_deref(), id)
+                            .or_else(|| preview_sprites.as_mut()?.missing(ctx, id))
+                    },
                     light: &lighting.fx,
                     glass: &[],
                     server: server.zip(s2c.as_ref()).map(|((id, _), f)| (id, f as &dyn Fn(Ref) -> Option<Ref>)),

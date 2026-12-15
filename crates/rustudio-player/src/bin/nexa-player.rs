@@ -1,16 +1,24 @@
 //! Offline, single-document native player for Nexa Desktop.
-//! stdin = u32 LE byte length followed by place bytes. stdout = one status line.
+//! stdin = u32 LE byte length (high bit for a model), then document bytes.
+//! stdout = one status line.
 //! The parent supervises the process independently of stdin after loading.
 
 #[path = "nexa_player/gpu.rs"]
 mod gpu;
+#[cfg(test)]
+#[path = "nexa_player/models.rs"]
+mod models;
 #[path = "nexa_player/place.rs"]
 mod place;
 
 use egui_wgpu::wgpu::rwh::{HasWindowHandle, RawWindowHandle};
-use rustudio_core::{doc::Document, time::Instant};
-use rustudio_engine::{runtime::RunMode, theme};
-use rustudio_player::{game::Game, keys::PhysicalKeys};
+use rustudio_core::{doc::DocKind, time::Instant};
+use rustudio_engine::theme;
+use rustudio_player::{
+    game::Game,
+    keys::PhysicalKeys,
+    preview::{self, PreviewDocument},
+};
 use std::{
     io::Write,
     process::ExitCode,
@@ -60,8 +68,13 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     offline();
-    let Ok(doc) = place::read(std::io::stdin().lock()) else {
-        return ExitCode::FAILURE;
+    let doc = match place::read(std::io::stdin().lock()) {
+        Ok(doc) => doc,
+        Err(preview::Error::NeedsRig) => {
+            let _ = status("NEXA_PLAYER_NEEDS_RIG");
+            return ExitCode::FAILURE;
+        }
+        Err(preview::Error::Invalid) => return ExitCode::FAILURE,
     };
     let no_gpu = Arc::new(AtomicBool::new(false));
     let ready = Arc::new(AtomicBool::new(false));
@@ -109,6 +122,7 @@ fn main() -> ExitCode {
 
 struct Preview {
     game: Game,
+    kind: DocKind,
     context: egui::Context,
     started: Instant,
     last_frame: Instant,
@@ -117,7 +131,7 @@ struct Preview {
 }
 
 impl Preview {
-    fn new(cc: &eframe::CreationContext<'_>, doc: Document, ready: Arc<AtomicBool>) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>, doc: PreviewDocument, ready: Arc<AtomicBool>) -> Self {
         let wayland = cc
             .window_handle()
             .ok()
@@ -133,13 +147,11 @@ impl Preview {
         game.allow_multi_window = false;
         game.keep_game_settings = false;
         game.show_core_gui = false;
-        game.doc = doc;
-        if !game.use_saved_camera() {
-            game.frame_all();
-        }
+        let kind = doc.install(&mut game);
         let now = Instant::now();
         Self {
             game,
+            kind,
             context: cc.egui_ctx.clone(),
             started: now,
             last_frame: now,
@@ -159,7 +171,7 @@ impl Preview {
 
     fn play(&mut self) {
         self.stop();
-        self.game.start_play(RunMode::Play, &mut (), true, None);
+        preview::start(&mut self.game, self.kind);
         self.failed = !self.game.is_playing();
         self.started = Instant::now();
         self.last_frame = self.started;

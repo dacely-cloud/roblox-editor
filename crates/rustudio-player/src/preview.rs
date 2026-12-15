@@ -1,0 +1,261 @@
+//! Shared offline input path for the native and WebAssembly previews.
+//! The original file stays in memory only. No scripts run while loading.
+
+mod sprites;
+pub(crate) use sprites::Sprites;
+
+use crate::game::Game;
+use glam::Vec3;
+use rbx_dom_weak::{types::Vector3, ustr, InstanceBuilder, WeakDom};
+use rustudio_core::doc::{self, DocKind, Document};
+use rustudio_engine::runtime::{RunMode, Side};
+use std::collections::HashSet;
+
+pub const MAX_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_EXPANDED: usize = 128 * 1024 * 1024;
+const MAX_CLASSES: usize = 8192;
+const MAX_INSTANCES: usize = 200_000;
+
+fn word(bytes: &[u8], offset: usize) -> usize {
+    // Only called after the fixed-size file or chunk header was checked.
+    u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap()) as usize
+}
+
+/// Mirror the envelope checks in web/preview/preview.js before rbx_binary
+/// allocates its instance tables or decompresses any chunks.
+pub fn valid_envelope(bytes: &[u8]) -> bool {
+    if !bytes.starts_with(b"<roblox!") {
+        let prefix = &bytes[..bytes.len().min(1024)];
+        let prefix = prefix
+            .strip_prefix(b"\xef\xbb\xbf")
+            .unwrap_or(prefix)
+            .trim_ascii_start();
+        return prefix
+            .strip_prefix(b"<roblox")
+            .and_then(|rest| rest.first())
+            .is_some_and(|c| c.is_ascii_whitespace() || *c == b'>')
+            || prefix
+                .strip_prefix(b"<?xml")
+                .and_then(|rest| rest.first())
+                .is_some_and(u8::is_ascii_whitespace);
+    }
+    if bytes.len() < 32 || word(bytes, 16) > MAX_CLASSES || word(bytes, 20) > MAX_INSTANCES {
+        return false;
+    }
+    let mut remaining = MAX_EXPANDED;
+    let mut chunks = &bytes[32..];
+    while chunks.len() >= 16 {
+        let compressed = word(chunks, 4);
+        let length = word(chunks, 8);
+        if (1..4).contains(&compressed) || length > remaining {
+            return false;
+        }
+        let stored = if compressed == 0 { length } else { compressed };
+        if stored > chunks.len() - 16 {
+            return false;
+        }
+        remaining -= length;
+        if chunks.starts_with(b"END\0") {
+            return true;
+        }
+        chunks = &chunks[16 + stored..];
+    }
+    false
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Error {
+    Invalid,
+    NeedsRig,
+}
+
+impl Error {
+    pub fn message(&self) -> &'static str {
+        match self {
+            Self::Invalid => "Rustudio could not decode this place or model.",
+            Self::NeedsRig => "Open this animation with a compatible rig to preview it.",
+        }
+    }
+}
+
+pub fn kind_from_name(name: &str) -> Result<DocKind, Error> {
+    let (_, extension) = name.rsplit_once('.').ok_or(Error::Invalid)?;
+    match extension.to_ascii_lowercase().as_str() {
+        "rbxl" | "rbxlx" => Ok(DocKind::Place),
+        "rbxm" | "rbxmx" => Ok(DocKind::Model),
+        _ => Err(Error::Invalid),
+    }
+}
+
+pub struct PreviewDocument {
+    doc: Document,
+    kind: DocKind,
+}
+
+impl PreviewDocument {
+    pub fn decode(kind: DocKind, title: String, bytes: Vec<u8>) -> Result<Self, Error> {
+        if bytes.len() > MAX_BYTES || !valid_envelope(&bytes) {
+            return Err(Error::Invalid);
+        }
+        let doc = match kind {
+            DocKind::Place => {
+                let doc =
+                    Document::from_place_bytes_owned(bytes, title).map_err(|_| Error::Invalid)?;
+                validate(&doc.dom, kind)?;
+                doc
+            }
+            DocKind::Model => {
+                let dom = Document::decode(&bytes).map_err(|_| Error::Invalid)?;
+                drop(bytes);
+                validate(&dom, kind)?;
+                stage(dom, title)?
+            }
+        };
+        Ok(Self { doc, kind })
+    }
+
+    pub fn install(self, game: &mut Game) -> DocKind {
+        game.doc = self.doc;
+        game.preview_sprites = rustudio_core::offline::enabled().then(Box::default);
+        match self.kind {
+            DocKind::Place => {
+                if !game.use_saved_camera() {
+                    game.frame_all();
+                }
+            }
+            DocKind::Model => {
+                game.default_player_scripts = false;
+                frame_model(game);
+            }
+        }
+        self.kind
+    }
+}
+
+/// Bound decoded XML and binary data before adding any synthetic model services.
+fn validate(dom: &WeakDom, kind: DocKind) -> Result<(), Error> {
+    if dom.len().saturating_sub(1) > MAX_INSTANCES {
+        return Err(Error::Invalid);
+    }
+    let mut classes = HashSet::new();
+    for item in dom.descendants().skip(1) {
+        classes.insert(item.class);
+        if classes.len() > MAX_CLASSES {
+            return Err(Error::Invalid);
+        }
+    }
+    if kind == DocKind::Model {
+        if classes.is_empty()
+            || classes
+                .iter()
+                .any(|c| !doc::is_model_deserializable(c) || doc::is_service(c))
+        {
+            return Err(Error::Invalid);
+        }
+        if classes.contains(&ustr("KeyframeSequence"))
+            && !(classes.iter().any(|c| doc::is_a(c, "BasePart"))
+                && classes
+                    .iter()
+                    .any(|c| matches!(c.as_str(), "Motor6D" | "Bone" | "AnimationConstraint")))
+        {
+            return Err(Error::NeedsRig);
+        }
+    }
+    Ok(())
+}
+
+/// Reparent in one DOM to retain joint, attachment and PrimaryPart refs, even
+/// across sibling roots. Detach in bulk to avoid quadratic sibling removals.
+fn stage(mut dom: WeakDom, title: String) -> Result<Document, Error> {
+    let root = dom.root_ref();
+    let roots = dom.detach_children(root);
+    let workspace = dom.insert(
+        root,
+        InstanceBuilder::new("Workspace")
+            .with_name("Workspace")
+            .with_property("Gravity", 0.0f32),
+    );
+    dom.insert(
+        root,
+        InstanceBuilder::new("Players")
+            .with_name("Players")
+            .with_property("CharacterAutoLoads", false),
+    );
+    let mut mount = None;
+    for child in roots {
+        let class = dom.get_by_ref(child).ok_or(Error::Invalid)?.class;
+        let parent = match class.as_str() {
+            "Attachment" | "ParticleEmitter" | "Fire" | "Smoke" | "Sparkles" | "PointLight"
+            | "SpotLight" | "SurfaceLight" => *mount.get_or_insert_with(|| {
+                dom.insert(
+                    workspace,
+                    InstanceBuilder::new("Part")
+                        .with_name("PreviewOrigin")
+                        .with_property("Size", Vector3::new(1., 1., 1.))
+                        .with_property("Anchored", true)
+                        .with_property("CanCollide", false)
+                        .with_property("Transparency", 1.0f32),
+                )
+            }),
+            _ => workspace,
+        };
+        dom.transfer_within(child, parent);
+    }
+    let mut doc = Document::from_template_dom(dom, title);
+    doc.ensure_current_camera().ok_or(Error::Invalid)?;
+    Ok(doc)
+}
+
+fn frame_model(game: &mut Game) {
+    game.scene.sync(&mut game.doc);
+    let mut low = Vec3::splat(f32::INFINITY);
+    let mut high = Vec3::splat(f32::NEG_INFINITY);
+    let mut visible_part = false;
+    for part in &game.scene.parts {
+        visible_part |= part.draw.alpha > 0.0;
+        let half = part.xf.rot.abs() * (part.size.abs() * 0.5);
+        let pos = part.xf.pos;
+        if half.is_finite() && pos.is_finite() {
+            low = low.min(pos - half);
+            high = high.max(pos + half);
+        }
+    }
+    let center = (low + high) * 0.5;
+    let radius = (high - low).length() * 0.5;
+    let (center, radius) = if center.is_finite() && radius.is_finite() {
+        // An invisible mount alone fits the emitter, but clips its plume.
+        (center, radius.max(if visible_part { 1.0 } else { 6.0 }))
+    } else {
+        (Vec3::ZERO, 5.0)
+    };
+    // Roblox characters typically face -Z. Show the front and one side.
+    game.cam.yaw = 150f32.to_radians();
+    game.cam.pitch = -18f32.to_radians();
+    game.cam.frame(center, radius);
+    game.sync_camera_to_doc();
+}
+
+/// The game client creates its own non-replicated camera. Seed its initial
+/// pose once so model scripts may still control it for the rest of Play.
+pub fn start(game: &mut Game, kind: DocKind) {
+    if kind == DocKind::Place {
+        game.start_play(RunMode::Play, &mut (), true, None);
+        return;
+    }
+    let camera = game.doc.ensure_current_camera().and_then(|r| {
+        game.doc
+            .dom
+            .get_by_ref(r)
+            .map(|item| item.properties.clone())
+    });
+    game.start_play(RunMode::Play, &mut (), true, None);
+    if let (Some(camera), Some(client)) = (camera, game.play_side_doc_mut(Side::Client)) {
+        if let Some(r) = client.ensure_current_camera() {
+            for key in ["CFrame", "Focus", "FieldOfView"] {
+                if let Some(value) = camera.get(&ustr(key)) {
+                    client.set_prop_live(r, ustr(key), value.clone());
+                }
+            }
+        }
+    }
+}

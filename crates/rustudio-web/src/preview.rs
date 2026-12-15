@@ -1,8 +1,12 @@
 //! Offline Nexa viewport. Only the standalone player is linked into this build.
 //! The embedding page owns controls and validates the message sender and file.
-use rustudio_core::{doc::Document, time::Instant};
-use rustudio_engine::{runtime::RunMode, theme};
-use rustudio_player::{game::Game, keys::PhysicalKeys};
+use rustudio_core::{doc::DocKind, time::Instant};
+use rustudio_engine::theme;
+use rustudio_player::{
+    game::Game,
+    keys::PhysicalKeys,
+    preview::{self, PreviewDocument},
+};
 use wasm_bindgen::prelude::*;
 
 pub fn initialize() {
@@ -40,7 +44,10 @@ impl Preview {
                     // Inspect the actual presentation adapter before constructing a game or
                     // accepting bytes. A separate requestAdapter probe can pick a different GPU.
                     use egui_wgpu::wgpu::{Backend, DeviceType};
-                    let state = cc.wgpu_render_state.as_ref().ok_or("Missing GPU renderer")?;
+                    let state = cc
+                        .wgpu_render_state
+                        .as_ref()
+                        .ok_or("Missing GPU renderer")?;
                     let info = state.adapter.get_info();
                     let backend = match info.backend {
                         Backend::BrowserWebGpu => "webgpu",
@@ -66,7 +73,7 @@ impl Preview {
                         game,
                         stopped,
                         context: cc.egui_ctx.clone(),
-                        loaded: false,
+                        loaded: None,
                         started: Instant::now(),
                         last_frame: Instant::now(),
                     }))
@@ -77,32 +84,29 @@ impl Preview {
 
     pub fn load(&self, name: String, bytes: Vec<u8>) -> Result<(), JsValue> {
         let mut app = self.player()?;
-        if app.loaded {
-            return Err("Open a fresh preview for a different place.".into());
+        if app.loaded.is_some() {
+            return Err("Open a fresh preview for a different place or model.".into());
         }
-        let place = Document::from_place_bytes_owned(bytes, name)
-            .map_err(|_| JsValue::from_str("Rustudio could not decode this place."))?;
-        app.game.doc = place;
-        if !app.game.use_saved_camera() {
-            app.game.frame_all();
-        }
-        app.loaded = true;
+        let document = preview::kind_from_name(&name)
+            .and_then(|kind| PreviewDocument::decode(kind, name, bytes))
+            .map_err(|error| JsValue::from_str(error.message()))?;
+        app.loaded = Some(document.install(&mut app.game));
         app.context.request_repaint();
         Ok(())
     }
 
     pub fn play(&self, restart: bool) -> Result<(), JsValue> {
         let mut app = self.player()?;
-        if !app.loaded {
-            return Err("Load a place before starting a test.".into());
-        }
+        let kind = app
+            .loaded
+            .ok_or("Load a place or model before starting a test.")?;
         if restart {
             app.stop();
         }
         if !app.game.is_playing() {
-            app.game.start_play(RunMode::Play, &mut (), true, None);
+            preview::start(&mut app.game, kind);
             if !app.game.is_playing() {
-                return Err("Rustudio could not start this place.".into());
+                return Err("Rustudio could not start this preview.".into());
             }
             app.started = Instant::now();
             app.last_frame = app.started;
@@ -136,7 +140,7 @@ struct Player {
     game: Game,
     stopped: js_sys::Function,
     context: egui::Context,
-    loaded: bool,
+    loaded: Option<DocKind>,
     started: Instant,
     last_frame: Instant,
 }
@@ -164,7 +168,7 @@ impl eframe::App for Player {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
-        if !self.loaded {
+        if self.loaded.is_none() {
             return;
         }
         let now = Instant::now();

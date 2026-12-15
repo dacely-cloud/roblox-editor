@@ -17,6 +17,7 @@ CHROME=google-chrome node checks/nexa-preview/check.mjs
 PREVIEW_GPU=reject-software node checks/nexa-preview/check.mjs
 # Linux with hardware Vulkan available
 PREVIEW_GPU=hardware node checks/nexa-preview/check.mjs
+PREVIEW_GPU=hardware node checks/nexa-preview/check.mjs checks/nexa-preview/prop.rbxmx
 ```
 
 The browser check runs Chromium headless with SwiftShader on two ephemeral
@@ -42,7 +43,7 @@ checks the immediate parent window and the referrer's exact origin. A web
 parent must be HTTPS or loopback HTTP and separate from the player. Desktop
 embeds use `#windows` for `https://nervachat.localhost` or `#desktop` for
 `nervachat://localhost`, since custom webviews can lack a referrer.
-Use one frame per place revision and discard the frame on error or close.
+Use one frame per file revision and discard the frame on error or close.
 
 ## Desktop graphics
 
@@ -50,7 +51,7 @@ The desktop frame checks the wgpu adapter used by the actual presentation
 surface before creating the game. WebGPU exposes fallback adapters through
 the CPU device type. For WebGL 2, the renderer must also identify a hardware
 vendor. Software rasterizers, missing renderers and unknown GL adapters fail
-before the host transfers place data. Some WebKitGTK builds on Linux
+before the host transfers the document. Some WebKitGTK builds on Linux
 always report a masked Apple GPU, even on llvmpipe. Those builds require
 a working WebGPU adapter or a WebView that reports the real GL renderer. The host receives only the backend
 name in the ready message. It can offer download if GPU access is unavailable.
@@ -73,7 +74,7 @@ origin, and always set that exact target origin when sending messages.
 | Any failure | `{type: "error", message}` | Close or recreate the iframe |
 
 Wait for each reply before the next command. A session ending inside the game
-also sends `stopped`. Only .rbxl and .rbxlx up to 32 MiB are accepted. Binary
+also sends `stopped`. Accepted formats are .rbxl, .rbxlx, .rbxm and .rbxmx up to 32 MiB. Binary
 headers are limited to 8,192 classes, 200,000 instances and 128 MiB of expanded
 chunks. The build caps WASM linear memory at 1 GiB. Complex places can still
 exhaust available browser memory or stall a frame. Keep a timeout and a way
@@ -85,17 +86,32 @@ packs, Team Create, uploads, account services and publishing are unavailable.
 Use an authorized Studio connection for online operations. Rustudio's
 [engine compatibility limits](ENGINE-GAPS.md) apply.
 
+## Model playback
+
+A standalone model opens in a temporary workspace. The camera fits the
+geometry even for props saved far from the origin. Imported objects retain
+cross-object references. The player mounts loose lights, emitters and
+attachments on an invisible part. Gravity and automatic character spawning
+are disabled in this workspace. Play runs the model scripts. Stop restores
+the original scene. These settings apply only to model previews.
+
+The filename selects the document kind in the browser. Send the original
+extension in the load message. A standalone KeyframeSequence needs a rig.
+To preview a clip, use the playable place exported with the matching rig.
+
 ## Native desktop player
 
 Run `cargo build --locked --release -p rustudio-player --bin nexa-player` on
 the installer target. The desktop shell starts the executable with no arguments,
 a private working directory and a fresh profile. It writes a little-endian
-unsigned 32-bit length and the corresponding place bytes to stdin. One process
-owns one place. Closing the input pipe leaves the window open. The host stops
+unsigned 32-bit word followed by the document bytes to stdin. The high bit
+is set for a model and clear for a place. The other 31 bits contain the
+byte count, limited to 32 MiB. One process owns one document. Closing the input pipe leaves the window open. The host stops
 the process when its panel closes.
 
 The first line of stdout is `NEXA_PLAYER_READY` after the first frame or
-`NEXA_PLAYER_NO_GPU` when no eligible adapter is available. Treat early exit,
+`NEXA_PLAYER_NO_GPU` when no eligible adapter is available.
+A clip without a rig returns `NEXA_PLAYER_NEEDS_RIG`. Treat early exit,
 a missing response or a different line as a failed launch. The host discards
 later output. The same file limits as the embedded preview apply. The renderer
 requires an integrated or discrete GPU and verifies both adapter and device
