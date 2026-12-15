@@ -124,6 +124,20 @@ function hardwareAdapter(backend, name, cpu, platform) {
 // opaque frame. Only the ordinary dedicated host uses window messaging.
 async function boot(origin, isolated) {
   const port = isolated?.port;
+  // Cross-origin frames may need their own activation after the host's Play click.
+  const audio = window.__rswAudio;
+  const enable = document.createElement('button');
+  enable.hidden = true;
+  enable.textContent = 'Enable sound';
+  enable.addEventListener('click', () => {
+    audio.resumeContext();
+    canvas.focus();
+  });
+  document.body.append(enable);
+  window.__rswAudioState = (state, voices) => {
+    enable.hidden = !voices || state !== 'suspended';
+  };
+  window.addEventListener('pagehide', () => audio.close(), {once: true});
   function post(data) {
     if (port) port.postMessage(data);
     else window.parent.postMessage(data, origin);
@@ -138,6 +152,7 @@ async function boot(origin, isolated) {
     status.textContent = message;
     reply('error', message);
     failed = true;
+    audio.close();
   }
   const crash = () => fail('Playtest interrupted. Reopen the preview to retry.');
   window.addEventListener('error', crash);
@@ -157,7 +172,10 @@ async function boot(origin, isolated) {
     if (desktop) {
       canvas.addEventListener('webglcontextlost', () => fail('GPU connection lost. Reopen the preview.'), {once: true});
     }
-    await player.start(canvas, () => reply('stopped'), (backend, name, cpu) => {
+    await player.start(canvas, () => {
+      audio.stopAll();
+      reply('stopped');
+    }, (backend, name, cpu) => {
       if (!desktop) return true;
       if (!hardwareAdapter(backend, name, cpu, navigator.platform)) {
         fail('Desktop playtests require a hardware GPU. Enable acceleration or download the place.');
@@ -188,11 +206,13 @@ async function boot(origin, isolated) {
           status.textContent = '';
           reply('loaded');
         } else if (loaded && (data.type === 'play' || data.type === 'restart')) {
+          if (data.type === 'restart') audio.stopAll();
           player.play(data.type === 'restart');
           canvas.focus();
           reply('playing');
         } else if (loaded && data.type === 'stop') {
           player.stop();
+          audio.stopAll();
           reply('stopped');
         }
       } catch (error) {

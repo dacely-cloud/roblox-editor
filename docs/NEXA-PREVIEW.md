@@ -95,8 +95,11 @@ chunks. The build caps WASM linear memory at 1 GiB. Complex places can still
 exhaust available browser memory or stall a frame. Keep a timeout and a way
 to discard the iframe from the host page.
 
-The player is silent. Place-authored scripts can run animations and effects
-using locally available data. Uncached remote content, Roblox CoreScript
+Place scripts can play sounds, animations and effects from local or
+host-provided content. If the browser requires a gesture inside the frame,
+click **Enable sound**. Stop and Restart end the current sounds and closing
+the frame releases its audio context. Run `node --test scripts/nexa-audio.test.mjs`
+to check playback and cleanup with a synthetic 512 Hz sound. Uncached remote content, Roblox CoreScript
 packs, Team Create, uploads, account services and publishing are unavailable.
 Use an authorized Studio connection for online operations. Rustudio's
 [engine compatibility limits](ENGINE-GAPS.md) apply.
@@ -187,8 +190,8 @@ requires an integrated or discrete GPU and verifies both adapter and device
 using Vulkan, Metal or Direct3D 12. Software rendering is disabled.
 
 Use **Play** or **F5** to run the place, **Restart** or **F5** to run it
-again, and **Stop** or **Shift+F5** to restore the original scene. This is a
-silent, offline playtest. Remote assets may be missing, and the avatar can
+again, and **Stop** or **Shift+F5** to restore the original scene. Use **Mute** and **Unmute** to control game audio.
+Assets absent from the prepared snapshot may be missing, and the avatar can
 use a placeholder when local Studio content is unavailable.
 
 ### Verify native GPU startup

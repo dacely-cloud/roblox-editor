@@ -16,3 +16,17 @@ output {
   text-align: center;
   pointer-events: none;
 }
+
+button {
+  position: absolute;
+  right: 12px;
+  bottom: 12px;
+  color: white;
+  background: #151719eb;
+  border: 1px solid #ffffff35;
+  border-radius: 16px;
+  padding: 7px 13px;
+  font: 600 13px system-ui, sans-serif;
+  cursor: pointer;
+}
+button:hover { background: #32353c; }

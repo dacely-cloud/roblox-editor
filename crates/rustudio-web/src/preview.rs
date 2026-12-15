@@ -11,7 +11,7 @@ use wasm_bindgen::prelude::*;
 
 pub fn initialize() {
     rustudio_core::offline::enable();
-    rustudio_engine::audio::set_muted_global(true);
+    rustudio_engine::audio::set_muted_global(false);
     console_error_panic_hook::set_once();
 }
 

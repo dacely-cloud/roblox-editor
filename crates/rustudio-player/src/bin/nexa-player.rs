@@ -54,13 +54,12 @@ fn offline() {
         "RUSTUDIO_NO_SETTINGS_SAVE",
         "RUSTUDIO_LOCAL_DATASTORE",
         "RUSTUDIO_DATASTORE_MEMORY_ONLY",
-        "RUSTUDIO_NO_AUDIO",
     ] {
         std::env::set_var(key, "1");
     }
     rustudio_core::offline::enable();
     rustudio_core::assets::restrict_local_uris_to_bundle();
-    rustudio_engine::audio::set_muted_global(true);
+    rustudio_engine::audio::set_muted_global(false);
 }
 
 fn status(line: &str) -> std::io::Result<()> {
@@ -218,6 +217,13 @@ impl Preview {
                         .add_enabled(playing, egui::Button::new("Restart"))
                         .on_hover_text("F5")
                         .clicked();
+                    let muted = rustudio_engine::audio::muted();
+                    if ui.button(if muted { "Unmute" } else { "Mute" }).clicked() {
+                        rustudio_engine::audio::set_muted_global(!muted);
+                        if let Some(session) = self.game.play.as_mut() {
+                            session.set_muted(!muted);
+                        }
+                    }
                     ui.separator();
                     ui.weak(if self.failed {
                         "Could not start"

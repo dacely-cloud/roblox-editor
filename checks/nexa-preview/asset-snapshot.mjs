@@ -1,3 +1,5 @@
+import {assetFrame} from './asset-frame.mjs';
+
 // A 16×16 red/green checkerboard. A script can draw red only if the original
 // ID survives the whole transport and the image is still available on Restart.
 const checkerboard = Buffer.from(
@@ -38,11 +40,4 @@ const document = Buffer.from(`<roblox version="4">
   </Item>
 </roblox>`);
 
-const header = Buffer.alloc(16);
-header.write('NEXAPAK1');
-header.writeUInt32LE(document.length, 8);
-header.writeUInt32LE(1, 12);
-const entry = Buffer.alloc(12);
-entry.writeBigUInt64LE(id);
-entry.writeUInt32LE(checkerboard.length, 8);
-export const assetSnapshot = Buffer.concat([header, document, entry, checkerboard]);
+export const assetSnapshot = assetFrame(document, id, checkerboard);
