@@ -162,17 +162,23 @@ fn place_uses_the_client_hud_and_routes_escape_to_the_game_menu() {
         .doc
         .find_named(game.doc.dom.root_ref(), "TaskUI")
         .is_some());
-    let core = game
-        .doc
-        .find_child(game.doc.dom.root_ref(), "CoreGui")
-        .unwrap();
-    let topbar = game.doc.find_child(core, "TopBarApp").unwrap();
-    for name in ["Unibar", "PlayerListCard", "HealthBar"] {
-        assert!(
-            game.doc.find_named(topbar, name).is_some(),
-            "missing {name}"
-        );
-    }
+    // Installed CoreScripts own their own hierarchy. Check the visibility
+    // applied by the real preview viewport regardless of the UI provider.
+    game.gui.hide_core_gui = true;
+    let raw = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(800., 600.),
+        )),
+        focused: true,
+        ..Default::default()
+    };
+    let _ = ctx.run_ui(raw, |ui| {
+        game.preview_viewport(ui, rustudio_core::time::Instant::now(), kind);
+    });
+    assert!(!game.gui.hide_core_gui);
+    // Escape is routed by Rustudio only when CoreScripts are absent.
+    game.play.as_mut().unwrap().game.core_scripts_active = false;
     for open in [true, false] {
         let mut raw = egui::RawInput::default();
         for pressed in [true, false] {

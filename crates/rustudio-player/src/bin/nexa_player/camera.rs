@@ -96,7 +96,13 @@ fn live_model_orbit_survives_client_ticks_and_defers_to_scriptable_cameras() {
         view.game
             .play_tick(&view.ctx, 1. / 60., &mut (), true, false);
     };
-    tick(&mut view);
+    for _ in 0..60 {
+        tick(&mut view);
+        if view.game.play_game_input() {
+            break;
+        }
+    }
+    assert!(view.game.play_game_input());
     assert!(preview.distance(view.game.cam.pos) < 0.01);
     view.drag(PointerButton::Secondary);
     let turned = view.game.cam.pos;

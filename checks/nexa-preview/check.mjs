@@ -96,8 +96,8 @@ async function verify(browser, host, origin) {
     await evaluate('window.sendCommand(' + JSON.stringify(type) + ')');
     await expect(reply);
   }
-  async function screenshot() {
-    await pause(1500);
+  async function screenshot(delay = 1500) {
+    await pause(delay);
     return (await call('Page.captureScreenshot', {
       format: 'png', clip: {x: 0, y: 0, width: 600, height: 400, scale: 1}
     })).data;
@@ -136,6 +136,14 @@ async function verify(browser, host, origin) {
       return count > 300;
     })()`);
   }
+  async function playingFrame() {
+    let png = await screenshot();
+    // The first GUI draw can precede the GPU upload of its image.
+    if (snapshot) {
+      for (let i = 0; i < 14 && !await hasPart(png); i++) png = await screenshot(250);
+    }
+    return png;
+  }
   if (gpu === 'reject-software') {
     const error = await expect('error');
     const {gpu: device} = await send('SystemInfo.getInfo');
@@ -154,7 +162,7 @@ async function verify(browser, host, origin) {
   const original = await screenshot();
   if (model) assert.ok(await hasPart(original, true), 'An off-origin model must be visible before Play');
   await command('play', 'playing');
-  const playing = await screenshot();
+  const playing = await playingFrame();
   assert.ok(!await hasPart(original) && await hasPart(playing), snapshot ? 'Play must display the supplied asset' : 'Luau must create the red part during Play');
   assert.ok(await screenshot() !== playing, 'Animated scene must progress');
   if (!model && !snapshot && !process.argv[2]) {
@@ -165,7 +173,7 @@ async function verify(browser, host, origin) {
     assert.ok(!await hasPart(await screenshot(), false, true), 'Right drag must rotate the running default camera');
   }
   await command('restart', 'playing');
-  assert.ok(await hasPart(await screenshot()), 'Restart must run the place again');
+  assert.ok(await hasPart(await playingFrame()), 'Restart must run the place again');
   await command('stop', 'stopped');
   assert.ok(await screenshot() === original, 'Stop must restore the original scene');
   await turnCamera();
