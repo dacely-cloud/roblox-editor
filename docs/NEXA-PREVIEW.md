@@ -22,6 +22,10 @@ label visible. Press H again to restore them. Run
 `node checks/nexa-preview/check.mjs checks/nexa-preview/hud.rbxlx` to check
 the chat control, health bar, hotbar slot and game label across both toggles.
 
+Run `node checks/nexa-preview/check.mjs checks/nexa-preview/occlusion.rbxlx`
+to check depth on a SurfaceGui. A blue pillar should hide the center of the
+red panel until H turns on AlwaysOnTop. A second press restores occlusion.
+
 ## Build and serve
 
 Install the Rust WASM target and WASI SDK as described in [WEB.md](WEB.md).

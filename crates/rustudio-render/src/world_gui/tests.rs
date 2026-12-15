@@ -260,14 +260,21 @@ fn uniform_fallback_shader_validates_and_layouts_match() {
         rustudio_core::mech::EVSM_BLEED_CUT,
         super::fx_constants(),
     );
-    let module = wgpu::naga::front::wgsl::parse_str(&src)
-        .unwrap_or_else(|e| panic!("world_gui uniform WGSL parse failed: {}", e.emit_to_string(&src)));
-    let _info = wgpu::naga::valid::Validator::new(
-        wgpu::naga::valid::ValidationFlags::all(),
-        wgpu::naga::valid::Capabilities::all(),
-    )
-    .validate(&module)
-    .expect("world_gui uniform WGSL validation failed");
+    let gl = super::pipeline::gl_depth_sampling(crate::gpu_caps::gl_shader(&src));
+    for name in ["scene_depth", "refractive_depth"] {
+        assert!(!gl.contains(&format!("textureLoad({name},")));
+        assert!(gl.contains(&format!("textureSampleLevel({name}, depth_sampler,")));
+    }
+    for src in [&src, &gl] {
+        let module = wgpu::naga::front::wgsl::parse_str(src)
+            .unwrap_or_else(|e| panic!("world_gui uniform WGSL parse failed: {}", e.emit_to_string(src)));
+        let _info = wgpu::naga::valid::Validator::new(
+            wgpu::naga::valid::ValidationFlags::all(),
+            wgpu::naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .expect("world_gui uniform WGSL validation failed");
+    }
 }
 
 /// The world GUI pass and the main view (`postfx.wgsl` `apply_tonemap`,
@@ -275,7 +282,7 @@ fn uniform_fallback_shader_validates_and_layouts_match() {
 #[test]
 fn world_gui_tone_curve_is_the_main_views() {
     let [a, b, c, d, e] = rustudio_core::mech::TONE_CURVE_DEFAULT;
-    let postfx = include_str!("postfx.wgsl");
+    let postfx = include_str!("../postfx.wgsl");
     let main = &postfx[postfx.find("// Studio Default tonemapper").unwrap()..];
     let main = &main[..main.find('}').unwrap()];
     assert!(main.contains(&format!("y * {a:?}")), "{main}");

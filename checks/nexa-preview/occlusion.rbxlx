@@ -1,0 +1,41 @@
+<roblox version="4">
+  <Item class="Workspace" referent="ws"><Properties><string name="Name">Workspace</string></Properties>
+    <Item class="SpawnLocation" referent="spawn"><Properties><bool name="Anchored">true</bool></Properties></Item>
+  </Item>
+  <Item class="StarterGui" referent="gui"><Properties><string name="Name">StarterGui</string></Properties>
+    <Item class="LocalScript" referent="test"><Properties>
+      <ProtectedString name="Source"><![CDATA[
+        local function block(pos, size)
+            local part = Instance.new("Part")
+            part.Anchored = true
+            part.Size = size
+            part.Position = pos
+            part.Color = Color3.fromRGB(45, 135, 185)
+            part.Parent = workspace
+            return part
+        end
+        local camera = workspace.CurrentCamera
+        camera.CameraType = Enum.CameraType.Scriptable
+        camera.CFrame = CFrame.new(0, 40, 18)
+        local wall = block(Vector3.new(0, 40, 0), Vector3.new(19, 9, 0.5))
+        local panel = Instance.new("SurfaceGui")
+        panel.Face = Enum.NormalId.Back
+        panel.AlwaysOnTop = false
+        panel.CanvasSize = Vector2.new(570, 270)
+        panel.Parent = wall
+        local label = Instance.new("Frame")
+        label.BackgroundColor3 = Color3.fromRGB(240, 15, 10)
+        label.Size = UDim2.fromScale(.95, .9)
+        label.Position = UDim2.fromScale(.025, .05)
+        label.BorderSizePixel = 0
+        label.Parent = panel
+        block(Vector3.new(0,40,6), Vector3.new(4,9,.5))
+        game:GetService("UserInputService").InputBegan:Connect(function(input, processed)
+            if not processed and input.KeyCode == Enum.KeyCode.H then
+                panel.AlwaysOnTop = not panel.AlwaysOnTop
+            end
+        end)
+      ]]></ProtectedString>
+    </Properties></Item>
+  </Item>
+</roblox>

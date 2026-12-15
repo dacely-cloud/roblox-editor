@@ -201,13 +201,15 @@ async function verify(browser, host, origin) {
     console.log(playback ? kind : 'texture', 'loaded during Play and survived Restart.');
     return;
   }
-  if (/(?:^|[/\\])hud\.rbxlx$/i.test(String(fixture))) {
+  const occlusion = /(?:^|[/\\])occlusion\.rbxlx$/i.test(String(fixture));
+  if (occlusion || /(?:^|[/\\])hud\.rbxlx$/i.test(String(fixture))) {
     async function toggle() {
       for (const type of ['keyDown', 'keyUp']) {
         await call('Input.dispatchKeyEvent', {type, key: 'h', code: 'KeyH', windowsVirtualKeyCode: 72});
         await pause(90);
       }
     }
+    // In the depth fixture H toggles AlwaysOnTop on the panel behind the pillar.
     // H hides the chat control, health bar and tool slot. The game label stays.
     for (const [index, visible] of [true, false, true].entries()) {
       if (index) await toggle();
@@ -226,6 +228,15 @@ async function verify(browser, host, origin) {
           }
           return hits;
         }
+        if (${occlusion}) {
+          const red = (r, g, b) => r > 180 && g < 65 && b < 65;
+          const blue = (r, g, b) => b > r + 40 && b > g;
+          const covers = (x, matches) => count(x, 180, 40, 40, matches) > 1500;
+          return {
+            left: covers(180, red), right: covers(380, red),
+            pillar: covers(280, blue), overlay: covers(280, red),
+          };
+        }
         const white = (r, g, b) => Math.min(r, g, b) > 210;
         return {
           label: count(128, 92, 80, 24, white) > 40,
@@ -234,10 +245,15 @@ async function verify(browser, host, origin) {
           tool: count(281, 352, 38, 26, white) > 10,
         };
       })()`);
+      if (occlusion) {
+        assert.deepEqual(controls, {left: true, right: true, pillar: visible, overlay: !visible});
+        continue;
+      }
       assert.deepEqual(controls, {label: true, chat: visible, health: visible, tool: visible});
     }
     await command('stop', 'stopped');
-    console.log('Game HUD persisted while H hid and restored chat, health and tool controls.');
+    console.log(occlusion ? 'The pillar occluded only the panel center when AlwaysOnTop was off.'
+      : 'Game HUD persisted while H hid and restored chat, health and tool controls.');
     return;
   }
   const playing = await playingFrame();

@@ -509,7 +509,11 @@ impl WorldGuiPass {
                             wgpu::BindGroupEntry { binding: 8, resource: self.places.as_entire_binding() },
                             wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(&self.local_grid) },
                             wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(surface) },
-                        ],
+                            wgpu::BindGroupEntry {
+                                binding: 11,
+                                resource: wgpu::BindingResource::Sampler(self.depth_sampler.as_ref().unwrap_or(&self.sampler)),
+                            },
+                        ][..11 + usize::from(self.depth_sampler.is_some())],
                     }),
                 });
             }

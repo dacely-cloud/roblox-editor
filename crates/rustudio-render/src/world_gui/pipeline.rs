@@ -1,5 +1,19 @@
 use super::*;
 
+// WebGL2 texelFetch without a sampler inherits the texture's linear filters.
+// A non-comparison depth texture then reads as zero. Give both scene and
+// refractive depth a nearest sampler and address the same pixel at level 0.
+pub(super) fn gl_depth_sampling(source: String) -> String {
+    let mut source = source;
+    for (name, pos) in [("scene_depth", "in.pos"), ("refractive_depth", "pos")] {
+        let load = format!("textureLoad({name}, vec2<i32>(floor({pos}.xy)), 0).x");
+        let uv = format!("(floor({pos}.xy) + vec2<f32>(0.5)) / vec2<f32>(textureDimensions({name}))");
+        source = source.replace(&load, &format!("textureSampleLevel({name}, depth_sampler, {uv}, 0.0).x"));
+    }
+    source.insert_str(0, "@group(0) @binding(11) var depth_sampler: sampler;\n");
+    source
+}
+
 impl WorldGuiPass {
     pub fn new(
         device: &wgpu::Device,
@@ -38,6 +52,8 @@ impl WorldGuiPass {
                 );
         }
         let source = crate::gpu_caps::shader_for(device, &source);
+        let gl = crate::gpu_caps::depth_loads_as_float(device);
+        let source = if gl { gl_depth_sampling(source) } else { source };
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("world gui"),
             source: wgpu::ShaderSource::Wgsl(
@@ -124,7 +140,11 @@ impl WorldGuiPass {
                         multisampled: samples > 1,
                     }, count: None,
                 },
-            ],
+                wgpu::BindGroupLayoutEntry {
+                    binding: 11, visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering), count: None,
+                },
+            ][..11 + usize::from(gl)],
         });
         let tex_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("world gui texture"),
@@ -438,6 +458,10 @@ impl WorldGuiPass {
             staging: wgpu::util::StagingBelt::new(device.clone(), 64 << 10),
             pipeline,
             depth_bgl,
+            depth_sampler: gl.then(|| device.create_sampler(&wgpu::SamplerDescriptor {
+                label: Some("world depth nearest"),
+                ..Default::default()
+            })),
             depth_binding: [None, None],
             tex_bgl,
             sampler,

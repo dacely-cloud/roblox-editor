@@ -640,6 +640,7 @@ pub struct WorldGuiPass {
     pub gui_lighting: GuiLighting,
     pipeline: wgpu::RenderPipeline,
     depth_bgl: wgpu::BindGroupLayout,
+    depth_sampler: Option<wgpu::Sampler>,
     depth_binding: [Option<DepthBinding>; 2],
     tex_bgl: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
