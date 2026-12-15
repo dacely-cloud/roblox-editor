@@ -217,6 +217,9 @@ async function boot(origin, isolated) {
           } catch {
             return reply('assetsRejected');
           }
+          // The parent toolbar took keyboard focus. Restore the input target
+          // before acknowledging so the next key goes to the game.
+          canvas.focus({preventScroll: true});
           reply('assetsAdded');
         } else if (loaded && (data.type === 'play' || data.type === 'restart')) {
           if (data.type === 'restart') audio.stopAll();
