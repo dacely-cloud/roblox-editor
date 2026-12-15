@@ -8,6 +8,9 @@
 #[path = "nexa_player/camera.rs"]
 mod camera;
 #[cfg(test)]
+#[path = "nexa_player/opening.rs"]
+mod opening;
+#[cfg(test)]
 #[path = "nexa_player/authorized.rs"]
 mod authorized;
 #[path = "nexa_player/gpu.rs"]

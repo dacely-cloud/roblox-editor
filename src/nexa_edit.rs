@@ -289,7 +289,7 @@ fn execute(mut req: Request) -> Result<Value, String> {
             ));
         }
     }
-    let (doc, lines) = match req.script {
+    let (mut doc, lines) = match req.script {
         Some(script) => edit(doc, &script)?,
         None => (doc, Vec::new()),
     };
@@ -331,7 +331,10 @@ fn execute(mut req: Request) -> Result<Value, String> {
     if let (Some(path), Some(xml)) = (&req.output, xml) {
         let bytes = match selection {
             Some(root) => doc.encode_local(&[root], xml)?,
-            None => doc.encode_all(xml)?,
+            None => {
+                rustudio_player::preview::frame_unposed_place(&mut doc);
+                doc.encode_all(xml)?
+            }
         };
         save(path, &bytes)?;
     }

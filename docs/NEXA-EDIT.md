@@ -26,6 +26,18 @@ All fields are optional. Extra fields cause errors.
 | `selection` | Export one instance and its descendants after the edit, such as `Workspace.Lamp` or `ReplicatedStorage["Wave.01"]`. Requires a model output. Missing names, ambiguous sibling names and services are rejected. |
 | `depth` | Tree depth from the DataModel, 0–16, default 3. Set 0 to omit rows. |
 
+When a saved place has visible parts and its current camera has no stored
+`CFrame`, the VM fits an opening view to the level before encoding it. An
+explicit pose, including the identity at the origin, stays untouched. Model
+exports and inspections skip this step. For existing places without a pose,
+the browser and native previews compute the same view in memory. The opening
+view affects the stopped viewport. Play still uses the spawn and game scripts.
+
+The fit uses the middle 80 percent of visible part bounds and the same
+oversized backdrop cutoff as `Game::frame_all`. The 45 degree view for flat
+levels is an estimate for showing the playable surface and the height of
+nearby structures. The fit assumes a square or wider preview.
+
 The worker uses the same command identity and edit event loop as a Studio
 command, with a 128 MiB Luau heap and a 10-second script timeout per resume.
 Commands may yield for up to 600 edit frames at 60 Hz. Wait in the main

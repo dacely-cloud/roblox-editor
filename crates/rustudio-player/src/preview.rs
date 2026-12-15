@@ -3,6 +3,8 @@
 
 pub(crate) mod camera;
 mod envelope;
+mod opening;
+pub use opening::frame_unposed_place;
 pub use envelope::PACKAGE_MAGIC;
 mod sprites;
 pub(crate) mod surfaces;
@@ -170,11 +172,7 @@ impl PreviewDocument {
         game.show_core_gui = self.kind == DocKind::Place;
         game.preview_sprites = rustudio_core::offline::enabled().then(Box::default);
         match self.kind {
-            DocKind::Place => {
-                if !game.use_saved_camera() {
-                    game.frame_all();
-                }
-            }
+            DocKind::Place => opening::open(game),
             DocKind::Model => {
                 game.default_player_scripts = false;
                 frame_model(game);

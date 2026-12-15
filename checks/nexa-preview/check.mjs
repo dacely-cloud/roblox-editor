@@ -178,6 +178,11 @@ async function verify(browser, host, origin) {
   }
   await command('load', 'loaded');
   const original = await screenshot();
+  if (String(fixture).endsWith('opening.rbxlx')) {
+    assert.ok(await hasPart(original, false, true), 'An unposed camera must frame the elevated red arena before Play');
+    console.log('Camera without a saved pose opened on the visible level.');
+    return;
+  }
   if (model) assert.ok(await hasPart(original, true), 'An off-origin model must be visible before Play');
   assert.deepEqual(await evaluate('window.misses'), []);
   await command('play', 'playing');
