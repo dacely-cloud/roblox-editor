@@ -84,7 +84,7 @@ async function verify(browser, host, origin) {
       await pause(250);
       const message = await evaluate('window.messages?.shift()');
       if (message) {
-        assert.equal(message.type, type, message.message);
+        assert.equal(message.type, type, message.message ?? 'Unexpected player reply: ' + message.type);
         return type === 'ready' ? message.renderer : message.message;
       }
     }
@@ -119,7 +119,10 @@ async function verify(browser, host, origin) {
     })()`);
   }
   if (gpu === 'reject-software') {
-    assert.match(await expect('error'), /hardware GPU/);
+    const error = await expect('error');
+    const {gpu: device} = await send('SystemInfo.getInfo');
+    assert.match(device.auxAttributes.glRenderer, /SwiftShader/i, 'Expected Chrome to use SwiftShader');
+    assert.match(error, /hardware GPU/);
     console.log('Desktop refused SwiftShader before loading a place.');
     return;
   }
@@ -178,11 +181,20 @@ try {
     </script><iframe width="600" height="400" style="border:0" referrerpolicy="origin"
       sandbox="allow-same-origin allow-scripts allow-pointer-lock" src="${origin}/preview/index.html${desktop ? '#desktop' : ''}"></iframe>`);
   });
+  // A forced vendor ICD can override --use-angle=swiftshader on Linux.
+  // Leave the hardware test and the calling process's environment intact.
+  const env = {...process.env};
+  const flags = [];
+  if (gpu === 'reject-software') {
+    delete env.VK_DRIVER_FILES;
+    delete env.VK_ICD_FILENAMES;
+    flags.push('--use-gl=angle', '--disable-features=Vulkan,WebGPU', '--disable-webgpu');
+  }
   browser = spawn(process.env.CHROME ?? 'google-chrome', [
-    '--headless', '--disable-background-networking',
+    '--headless', '--disable-background-networking', ...flags,
     ...(hardware ? ['--use-gl=angle', '--use-angle=vulkan'] : ['--enable-unsafe-swiftshader', '--use-angle=swiftshader']),
     '--remote-debugging-pipe', '--user-data-dir=' + profile, 'about:blank'
-  ], {stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe']});
+  ], {env, stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe']});
   watchdog = setTimeout(() => browser.kill(), 120_000);
   await verify(browser, host, origin);
 } finally {
