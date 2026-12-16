@@ -257,19 +257,43 @@ impl Preview {
                     });
                 });
             });
-        egui::Panel::bottom("source")
-            .exact_size(24.0)
-            .show(ui, |ui| {
-                ui.horizontal_centered(|ui| {
-                    ui.add_space(6.0);
-                    ui.weak("Rustudio · GPLv3 · Source   https://github.com/dacely-cloud/rustudio");
-                });
-            });
         if stop {
             self.stop();
         } else if start {
             self.play();
         }
+        source_bar(ui, self.game.is_playing());
+    }
+}
+
+fn source_bar(ui: &mut egui::Ui, playing: bool) {
+    if playing {
+        return;
+    }
+    egui::Panel::bottom("source")
+        .exact_size(24.0)
+        .show(ui, |ui| {
+            ui.horizontal_centered(|ui| {
+                ui.add_space(6.0);
+                ui.weak("Rustudio · GPLv3 · Source   https://github.com/dacely-cloud/rustudio");
+            });
+        });
+}
+
+#[test]
+fn play_reclaims_the_source_bar_until_stop() {
+    let context = egui::Context::default();
+    for playing in [false, true, true, false] {
+        let _ = context.run_ui(egui::RawInput::default(), |ui| {
+            let before = ui.available_rect_before_wrap();
+            source_bar(ui, playing);
+            let after = ui.available_rect_before_wrap();
+            if playing {
+                assert_eq!(after, before);
+            } else {
+                assert!(after.bottom() < before.bottom());
+            }
+        });
     }
 }
 
