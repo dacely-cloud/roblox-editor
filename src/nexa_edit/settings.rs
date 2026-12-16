@@ -45,6 +45,50 @@ fn bounded(value: &Value, depth: usize) -> bool {
     }
 }
 
+/// Accept named components only for the reflected type. Keep the existing
+/// bounds, byte normalization and conversion shared with array inputs.
+fn named_components(kind: &DataType, value: &Value) -> Result<Option<Value>, String> {
+    let Some(map) = value.as_object() else {
+        return Ok(None);
+    };
+    let (tag, keys, example): (&str, &[&str], &str) = match kind {
+        DataType::Value(VariantType::Color3 | VariantType::Color3uint8) => (
+            "Color3",
+            &["R", "G", "B"],
+            "use [r,g,b] or {r,g,b} with normalized components or integer RGB bytes",
+        ),
+        DataType::Value(VariantType::Vector3) => (
+            "Vector3",
+            &["X", "Y", "Z"],
+            "use [x,y,z] or {x,y,z} for Vector3",
+        ),
+        DataType::Value(VariantType::Vector2) => {
+            ("Vector2", &["X", "Y"], "use [x,y] or {x,y} for Vector2")
+        }
+        _ => return Ok(None),
+    };
+    if map.len() == 1 {
+        if let Some(array) = map.get(tag).and_then(Value::as_array) {
+            if array.len() == keys.len() && array.iter().all(Value::is_number) {
+                return Ok(Some(Value::Array(array.clone())));
+            }
+        }
+    }
+    if map.len() != keys.len() {
+        return Err(example.into());
+    }
+    let mut components = Vec::with_capacity(keys.len());
+    for key in keys {
+        let number = map
+            .get(*key)
+            .or_else(|| map.get(&key.to_ascii_lowercase()))
+            .filter(|n| n.is_number())
+            .ok_or(example)?;
+        components.push(number.clone());
+    }
+    Ok(Some(Value::Array(components)))
+}
+
 fn property(class: &str, key: &str, value: &Value) -> Result<(String, Variant), String> {
     let (canonical, kind) = project_values::descriptor(class, key).ok_or("unknown property")?;
     if matches!(
@@ -66,6 +110,8 @@ fn property(class: &str, key: &str, value: &Value) -> Result<(String, Variant), 
     if !bounded(value, 0) {
         return Err("invalid or oversized property value".into());
     }
+    let components = named_components(&kind, value)?;
+    let value = components.as_ref().unwrap_or(value);
     // MCP project values can carry explicit types for otherwise unknown fields.
     // Place edits must instead match the actual property's declared type.
     if value.is_object()
