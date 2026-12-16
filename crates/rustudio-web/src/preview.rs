@@ -246,6 +246,8 @@ impl eframe::App for Player {
     }
 
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        // The open profiler takes Esc before the game's menu sees it.
+        self.profiler.raw_input(raw, &self.game);
         if self.game.play_game_input() && ctx.memory(|memory| memory.focused().is_none()) {
             PhysicalKeys::keep_tab_for_game(raw);
         }

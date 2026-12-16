@@ -123,6 +123,11 @@ pub struct ProfilerWindow {
     more_anchor: Pos2,
     /// The host can open scripts (the editor): the sidebar offers "Open script".
     pub can_open_scripts: bool,
+    /// The host draws the window over a game (the player's overlay): the
+    /// title bar ends with a × the host reads with `take_close_request`,
+    /// and the host closes the window on Esc too.
+    pub close_button: bool,
+    close_requested: bool,
     pub(crate) open_script: Option<(String, Option<u32>)>,
     /// How far the title bar had to shrink (0 = full labels).
     pub(crate) title_level: u8,
@@ -172,6 +177,8 @@ impl ProfilerWindow {
             more_anchor: Pos2::ZERO,
             title_level: 0,
             can_open_scripts: false,
+            close_button: false,
+            close_requested: false,
             open_script: None,
             breakdown: HashMap::new(),
             dialogs: Default::default(),
@@ -250,6 +257,35 @@ impl ProfilerWindow {
     /// A script the user asked to open from the sidebar: (full name, line).
     pub fn take_open_script(&mut self) -> Option<(String, Option<u32>)> {
         self.open_script.take()
+    }
+
+    /// The title bar's × was clicked since the last call (`close_button`).
+    pub fn take_close_request(&mut self) -> bool {
+        std::mem::take(&mut self.close_requested)
+    }
+
+    /// Esc while the window is up: closes whichever of its popups is open
+    /// (a dropdown, Customize, the Table's menus, the pixel picker) and
+    /// returns true, or returns false when none was, so the host can close
+    /// the window itself.
+    pub fn dismiss(&mut self, ctx: &egui::Context) -> bool {
+        let combo = egui::Id::new("profiler-open-combo");
+        if ctx.data(|d| d.get_temp::<egui::Id>(combo)).is_some() {
+            ctx.data_mut(|d| d.remove::<egui::Id>(combo));
+        } else if egui::Popup::is_any_open(ctx) {
+            egui::Popup::close_all(ctx);
+        } else if self.menu != Menu::None {
+            self.menu = Menu::None;
+        } else if self.customize_open {
+            self.customize_open = false;
+        } else if profiler::pixel_inspect::armed() {
+            profiler::pixel_inspect::set_armed(false);
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+        } else if !self.table.close_menus() {
+            return false;
+        }
+        ctx.request_repaint();
+        true
     }
 
     fn toast(&mut self, text: impl Into<String>) {
@@ -565,14 +601,19 @@ impl ProfilerWindow {
         };
         // (under 800 px the Timeline's sidebar can be hidden: its toggle)
         let side_toggle = self.prefs.tab == TabId::Timeline && r.width() < 800.0;
-        let avail = r.width() - 20.0 - 12.0 - if side_toggle { 38.0 + 5.0 } else { 0.0 };
+        let avail = r.width()
+            - 20.0
+            - 12.0
+            - if side_toggle { 38.0 + 5.0 } else { 0.0 }
+            - if self.close_button { CLOSE_W + 7.0 } else { 0.0 };
         let level = (0..=4u8).find(|&l| tabs_w(ui, l) + right_w(ui, l) <= avail).unwrap_or(4);
 
         let mut c = region(ui, r.shrink2(Vec2::new(10.0, 0.0)), "title");
         c.spacing_mut().item_spacing.x = 0.0;
         c.with_layout(Layout::left_to_right(Align::Center), |ui| {
             if level < 2 {
-                ui.label(egui::RichText::new("Profiler").font(strong(13.0, ui)).color(crate::theme::white()));
+                // Not selectable, so a drag from the title moves a floating window.
+                ui.add(egui::Label::new(egui::RichText::new("Profiler").font(strong(13.0, ui)).color(crate::theme::white())).selectable(false));
                 ui.add_space(18.0);
             }
             if level >= 4 {
@@ -602,6 +643,9 @@ impl ProfilerWindow {
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = if level >= 1 { 5.0 } else { 7.0 };
+                if self.close_button && close_button(ui).on_hover_text("Close (Esc)").clicked() {
+                    self.close_requested = true;
+                }
                 if side_toggle {
                     let open = self.tl.side_open.unwrap_or(r.width() >= 600.0);
                     let icon = if open { "layout-sidebar-right-collapse" } else { "layout-sidebar-right-expand" };

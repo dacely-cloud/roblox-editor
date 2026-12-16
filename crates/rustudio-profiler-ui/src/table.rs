@@ -104,6 +104,14 @@ impl State {
     pub fn invalidate(&mut self) {
         self.cached = None;
     }
+
+    /// Closes the Threads and Columns menus; true when one was open.
+    pub fn close_menus(&mut self) -> bool {
+        let open = self.threads_menu || self.columns_menu;
+        self.threads_menu = false;
+        self.columns_menu = false;
+        open
+    }
 }
 
 /// One row on screen.

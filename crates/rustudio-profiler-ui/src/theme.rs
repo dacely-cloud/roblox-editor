@@ -148,6 +148,8 @@ pub fn check_line() -> Color32 {
 }
 
 pub const TITLEBAR_H: f32 = 34.0;
+/// The title bar's close button (square).
+pub const CLOSE_W: f32 = 24.0;
 pub const TOOLBAR_H: f32 = 40.0;
 pub const STRIP_H: f32 = 118.0;
 pub const LEGEND_H: f32 = 30.0;
@@ -287,6 +289,17 @@ pub fn button_ex(ui: &mut Ui, label: &str, kind: BtnKind, dot: Option<Color32>, 
 
 pub fn button(ui: &mut Ui, label: &str) -> Response {
     button_ex(ui, label, BtnKind::Normal, None, None)
+}
+
+/// The title bar's close button: a bare × that lights up under the pointer.
+pub fn close_button(ui: &mut Ui) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(CLOSE_W), Sense::click());
+    if resp.hovered() {
+        ui.painter().rect_filled(rect, CornerRadius::same(3), panel2());
+    }
+    let fg = if resp.hovered() { white() } else { muted() };
+    rustudio_engine::ti::paint(ui.painter(), rect.shrink(5.0), "x", fg);
+    resp
 }
 
 /// A segmented toggle: returns the clicked option, if any.
