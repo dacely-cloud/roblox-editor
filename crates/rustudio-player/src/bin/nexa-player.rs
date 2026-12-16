@@ -150,6 +150,7 @@ struct Preview {
     pacing: pacing::FramePacer,
     ready: Arc<AtomicBool>,
     failed: bool,
+    show_controls: bool,
 }
 
 impl Preview {
@@ -185,10 +186,12 @@ impl Preview {
             pacing: pacing::FramePacer::default(),
             ready,
             failed: false,
+            show_controls: false,
         }
     }
 
     fn stop(&mut self) {
+        self.show_controls = false;
         self.game.release_game_mouse(&self.context);
         if self.game.is_playing() {
             self.game.stop_play(&mut ());
@@ -220,43 +223,73 @@ impl Preview {
                 .context
                 .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F5));
         }
-        egui::Panel::top("controls")
-            .exact_size(46.0)
-            .show(ui, |ui| {
-                ui.horizontal_centered(|ui| {
-                    ui.add_space(6.0);
-                    ui.spacing_mut().button_padding = egui::vec2(13.0, 6.0);
-                    start |= ui
-                        .add_enabled(ready && !playing, egui::Button::new("Play"))
-                        .on_hover_text("F5")
-                        .clicked();
-                    stop |= ui
-                        .add_enabled(playing, egui::Button::new("Stop"))
-                        .on_hover_text("Shift+F5")
-                        .clicked();
-                    start |= ui
-                        .add_enabled(playing, egui::Button::new("Restart"))
-                        .on_hover_text("F5")
-                        .clicked();
-                    let muted = rustudio_engine::audio::muted();
-                    if ui.button(if muted { "Unmute" } else { "Mute" }).clicked() {
-                        rustudio_engine::audio::set_muted_global(!muted);
-                        if let Some(session) = self.game.play.as_mut() {
-                            session.set_muted(!muted);
-                        }
+        let rect = ui.available_rect_before_wrap();
+        if playing {
+            self.context.input_mut(|input| {
+                if input.consume_key(egui::Modifiers::NONE, egui::Key::F10) {
+                    self.show_controls = !self.show_controls;
+                } else if input.pointer.delta() != egui::Vec2::ZERO || input.pointer.any_pressed() {
+                    let pointer = input.pointer.interact_pos().map(|pos| pos.y - rect.top());
+                    self.show_controls = reveal_controls(self.show_controls, pointer);
+                }
+            });
+        }
+        let mut buttons = |ui: &mut egui::Ui| {
+            ui.horizontal_centered(|ui| {
+                ui.add_space(6.0);
+                ui.spacing_mut().button_padding = egui::vec2(13.0, 6.0);
+                start |= ui
+                    .add_enabled(ready && !playing, egui::Button::new("Play"))
+                    .on_hover_text("F5")
+                    .clicked();
+                stop |= ui
+                    .add_enabled(playing, egui::Button::new("Stop"))
+                    .on_hover_text("Shift+F5")
+                    .clicked();
+                start |= ui
+                    .add_enabled(playing, egui::Button::new("Restart"))
+                    .on_hover_text("F5")
+                    .clicked();
+                let muted = rustudio_engine::audio::muted();
+                if ui.button(if muted { "Unmute" } else { "Mute" }).clicked() {
+                    rustudio_engine::audio::set_muted_global(!muted);
+                    if let Some(session) = self.game.play.as_mut() {
+                        session.set_muted(!muted);
                     }
-                    ui.separator();
-                    ui.weak(if self.failed {
-                        "Could not start"
-                    } else if self.asset_count > 0 {
-                        if playing { "Playing with assets" } else { "Preview with assets" }
-                    } else if playing {
-                        "Playing"
-                    } else {
-                        "Preview"
-                    });
+                }
+                ui.separator();
+                ui.weak(if self.failed {
+                    "Could not start"
+                } else if self.asset_count > 0 {
+                    if playing { "Playing with assets" } else { "Preview with assets" }
+                } else if playing {
+                    "Playing"
+                } else {
+                    "Preview"
                 });
             });
+        };
+        if !playing {
+            egui::Panel::top("controls")
+                .exact_size(CONTROL_HEIGHT)
+                .show(ui, buttons);
+        } else if self.show_controls {
+            // Avoid changing the game's viewport and camera when the toolbar opens.
+            egui::Area::new(egui::Id::new("play-controls"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(rect.min)
+                .movable(false)
+                .fade_in(false)
+                .show(&self.context, |ui| {
+                    let frame = egui::Frame::side_top_panel(ui.style());
+                    let margin = frame.total_margin().sum();
+                    frame.show(ui, |ui| {
+                        ui.set_width((rect.width() - margin.x).max(0.0));
+                        ui.set_height(CONTROL_HEIGHT - margin.y);
+                        buttons(ui);
+                    });
+                });
+        }
         if stop {
             self.stop();
         } else if start {
@@ -264,6 +297,23 @@ impl Preview {
         }
         source_bar(ui, self.game.is_playing());
     }
+}
+
+const CONTROL_HEIGHT: f32 = 46.0;
+
+// Keep the reveal strip above the game's own menu and camera input.
+fn reveal_controls(visible: bool, pointer_y: Option<f32>) -> bool {
+    let height = if visible { CONTROL_HEIGHT } else { 6.0 };
+    pointer_y.is_some_and(|y| (0.0..=height).contains(&y))
+}
+
+#[test]
+fn entering_play_under_the_play_button_keeps_the_toolbar_hidden() {
+    assert!(!reveal_controls(false, Some(22.0)));
+    assert!(reveal_controls(false, Some(2.0)));
+    assert!(reveal_controls(true, Some(22.0)));
+    assert!(!reveal_controls(true, Some(80.0)));
+    assert!(!reveal_controls(true, None));
 }
 
 fn source_bar(ui: &mut egui::Ui, playing: bool) {
