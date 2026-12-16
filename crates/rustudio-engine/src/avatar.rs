@@ -1717,12 +1717,20 @@ fn put_on_r15_head(
         .filter(|c| {
             doc.dom.get_by_ref(*c).is_some_and(|i| {
                 i.class == "FaceControls"
+                    || i.class == "SpecialMesh"
                     || (face_controls.is_some() && i.class == "Decal" && i.name == "face")
             })
         })
         .collect();
     for o in old {
         doc.dom.destroy(o);
+    }
+    // The standalone rig starts with a Part and a Head SpecialMesh. A
+    // packaged MeshPart needs its own mesh, material, and skin rendering.
+    // Keep the existing referent so the neck and attachments remain valid.
+    if let Some(part) = doc.dom.get_by_ref_mut(head).filter(|h| h.class == "Part") {
+        part.class = ustr("MeshPart");
+        part.properties.remove(&ustr("Shape"));
     }
     put_on_r15_part(doc, pkg, src, head, look);
     if let Some(fc) = face_controls {

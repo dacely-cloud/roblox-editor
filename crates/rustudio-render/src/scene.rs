@@ -3633,7 +3633,11 @@ fn studio_avatar_mesh(rel: &str) -> Option<String> {
     g.get_or_insert_with(Default::default)
         .entry(rel.to_string())
         .or_insert_with(|| {
-            let bytes = rustudio_core::assets::read_studio_file(&format!("content/avatar/{rel}"))?.as_ref().clone();
+            let bytes = match rustudio_core::assets::read_studio_file(&format!("content/avatar/{rel}")) {
+                Some(data) => data.as_ref().clone(),
+                None if rel == "heads/head.mesh" => rustudio_core::avatar_fallback::head_mesh(),
+                None => return None,
+            };
             let id = format!("rbxtemp://rustudio/avatar/{rel}");
             rustudio_core::assets::register_generated(&id, bytes);
             Some(id)

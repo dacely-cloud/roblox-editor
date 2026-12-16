@@ -1,0 +1,78 @@
+use super::*;
+use crate::avatar::{dress, AvatarLook};
+use rbx_dom_weak::{types::ContentId, WeakDom};
+use rustudio_core::{assets, avatar_fallback};
+use rustudio_render::scene::part_draw;
+
+fn spawn(rig: RigType) -> (Document, Ref, Ref) {
+    let mut doc = Document::new_place();
+    let character = doc.dom.insert(
+        doc.workspace().unwrap(),
+        build_default(
+            "Test",
+            rig,
+            &BodyColors::default(),
+            &Scales::default(),
+            InstanceBuilder::new("Humanoid"),
+        ),
+    );
+    let head = doc.find_named(character, "Head").unwrap();
+    (doc, character, head)
+}
+
+#[test]
+fn face_is_a_replaceable_decal_on_the_rounded_mesh() {
+    for rig in [RigType::R6, RigType::R15] {
+        let (mut doc, character, head) = spawn(rig);
+        let render = |doc: &Document| part_draw(doc, doc.dom.get_by_ref(head).unwrap()).unwrap();
+        let part = render(&doc);
+        let mesh = part.mesh_asset.unwrap();
+        assert!(mesh.fit_to_part);
+        assert!(assets::generated(&mesh.id).is_some());
+        assert_eq!(part.decals.len(), 1);
+        assert_eq!(part.decals[0].face, 5);
+        assert_eq!(part.decals[0].id, avatar_fallback::FACE);
+        assert!(assets::read_local_bytes(avatar_fallback::FACE, None).is_some());
+
+        let look = AvatarLook {
+            face: Some("rbxassetid://9012".into()),
+            ..Default::default()
+        };
+        dress(&mut doc, character, &look);
+        let edited = render(&doc);
+        assert_eq!(edited.decals.len(), 1);
+        assert_eq!(edited.decals[0].id, "rbxassetid://9012");
+        let face = doc.find_named(head, "face").unwrap();
+        doc.dom.destroy(face);
+        assert!(render(&doc).decals.is_empty());
+    }
+}
+
+#[test]
+fn a_packaged_dynamic_head_replaces_the_fallback_on_the_same_neck() {
+    let (mut doc, character, head) = spawn(RigType::R15);
+    let mesh_id = "rbxassetid://9034";
+    let package = WeakDom::new(
+        InstanceBuilder::new("DataModel").with_child(
+            InstanceBuilder::new("MeshPart")
+                .with_name("Head")
+                .with_property("MeshId", ContentId::from(mesh_id))
+                .with_child(InstanceBuilder::new("FaceControls")),
+        ),
+    );
+    let mut bytes = Vec::new();
+    rbx_binary::to_writer(&mut bytes, &package, package.root().children()).unwrap();
+    let look = AvatarLook {
+        r15: true,
+        head: vec![bytes],
+        ..Default::default()
+    };
+    dress(&mut doc, character, &look);
+    let instance = doc.dom.get_by_ref(head).unwrap();
+    assert_eq!(instance.class, "MeshPart");
+    assert!(doc.find_named(head, "Mesh").is_none());
+    assert!(doc.find_named(head, "FaceFrontAttachment").is_some());
+    let part = part_draw(&doc, instance).unwrap();
+    assert_eq!(part.mesh_asset.unwrap().id, mesh_id);
+    assert!(part.decals.is_empty());
+}

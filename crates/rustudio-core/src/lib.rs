@@ -90,6 +90,7 @@ pub mod crt32;
 pub mod mech;
 pub mod mesh;
 pub mod body;
+pub mod avatar_fallback;
 pub mod constraint;
 pub mod truss;
 pub mod mesh_bvh;
