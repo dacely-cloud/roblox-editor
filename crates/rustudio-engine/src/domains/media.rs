@@ -416,6 +416,18 @@ struct Action {
     at: f64,
 }
 
+// The player selects one audible client. Keep simulating all clients, but
+// never mix the parked clients' AudioDeviceOutput or VideoFrame samples.
+struct MutedOutput;
+
+pub fn set_output_muted(lua: &Lua, muted: bool) {
+    if muted {
+        lua.set_app_data(MutedOutput);
+    } else {
+        lua.remove_app_data::<MutedOutput>();
+    }
+}
+
 pub struct Media {
     /// (Fx hashing: looked up for every wire several times a frame.)
     wires: rustc_hash::FxHashMap<Ref, WireRec>,
@@ -3213,7 +3225,7 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
     // thread (audio::graph_demand); otherwise by game time.
     let device = {
         let w = world(lua)?;
-        (w.side == Side::Client || !w.has_peer) && (frame_audio || lists.has_output())
+        (w.side == Side::Client || !w.has_peer) && (frame_audio || lists.has_output()) && lua.app_data_ref::<MutedOutput>().is_none()
     };
     let demand = if device { crate::audio::graph_demand() } else { None };
     let (drop, n) = match demand {
@@ -3228,7 +3240,10 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
     };
     if n > 0 {
         let _scope = rustudio_core::bench::scope("media_render");
-        render(lua, &nodes, &lists, n, drop, demand.is_some(), frame_audio)?;
+        let output = demand.is_some();
+        #[cfg(not(target_arch = "wasm32"))]
+        let output = output || (device && crate::audio::export::active());
+        render(lua, &nodes, &lists, n, drop, output, frame_audio)?;
     }
     misc::advance_videos(lua, dt)?;
     // Players advance by exactly what was rendered, so TimePosition, Ended
@@ -3528,7 +3543,7 @@ fn render(lua: &Lua, nodes: &[(Ref, String)], lists: &NodeLists, n: usize, drop:
     };
     let (side_out, me) = {
         let w = world(lua)?;
-        let local = w.side == Side::Client || !w.has_peer;
+        let local = (w.side == Side::Client || !w.has_peer) && lua.app_data_ref::<MutedOutput>().is_none();
         (local, local_player(&w))
     };
     // Every AudioDeviceOutput heard here, summed into one block.

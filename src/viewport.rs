@@ -2800,6 +2800,12 @@ impl Editor {
             && rustudio_core::offline::enabled()
             && run.shot_after.is_some_and(|at| run.play_game_time.unwrap_or(0.0) + 0.20 < at)
             && std::env::var_os("RUSTUDIO_NEXA_VIDEO").is_none();
+        #[cfg(not(target_arch = "wasm32"))]
+        let game_camera = if run.no_ui && run.from_play {
+            crate::nexa_shot::apply(&mut self.game.cam)
+        } else {
+            None
+        };
         if immersive {
             // Render at the real viewport's physical size (respecting user
             // Performance resolution, bypassing any device/test size override).
@@ -2816,6 +2822,10 @@ impl Editor {
         let show_gui = self.ui.show_gui;
         self.game.show_core_gui = self.ui.show_core_gui;
         let gui_took = self.game.draw_view_gui(&ctx, &painter, rect, &resp, show_gui);
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(camera) = game_camera {
+            self.game.cam = camera;
+        }
         // What plugins put in CoreGui, over the edit view, and the edit-mode
         // input plugins hear (src/plugin_host/widgets_ui.rs); a press a
         // CoreGui button, a handle or an active plugin's mouse took is not

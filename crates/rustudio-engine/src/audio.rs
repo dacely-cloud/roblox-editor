@@ -24,6 +24,8 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
+pub mod export;
+
 use rodio::mixer::Mixer;
 use rodio::source::SeekError;
 use rodio::{ChannelCount, Decoder, Player, SampleRate, Source};
@@ -482,7 +484,9 @@ impl Audio {
     pub fn new() -> Audio {
         let off = std::env::var_os("RUSTUDIO_NO_AUDIO").is_some_and(|v| !v.is_empty() && v != "0");
         let mut a = Audio::silent();
-        if let Some(path) = std::env::var_os("RUSTUDIO_AUDIO_CAPTURE") {
+        if let Some(mixer) = export::mixer() {
+            a.out = Output::Ready(mixer);
+        } else if let Some(path) = std::env::var_os("RUSTUDIO_AUDIO_CAPTURE") {
             let (m, source) = rodio::mixer::mixer(
                 ChannelCount::new(2).unwrap(),
                 SampleRate::new(dsp::RATE).unwrap(),
@@ -1681,6 +1685,9 @@ fn graph_device() -> Option<&'static Arc<GraphDevice>> {
 /// (the device already played that time as silence during a stall) and queue
 /// the rest. `None` without a device: the caller renders by game time.
 pub fn graph_demand() -> Option<(usize, usize)> {
+    if export::active() {
+        return None; // simulation clock, never open the host output
+    }
     let dev = graph_device()?;
     let now = Instant::now();
     let (frame, peak) = {
@@ -1726,6 +1733,10 @@ fn graph_fill(queued: usize, starved: usize, fed: bool, frame: f64, peak: f64) -
 
 /// Queues interleaved stereo for the device (see [`graph_demand`]).
 pub fn graph_output(stereo: &[f32]) {
+    if export::active() {
+        export::add_graph(stereo);
+        return;
+    }
     let Some(dev) = graph_device() else { return };
     dev.fed.store(true, Ordering::Relaxed);
     if let Ok(mut q) = dev.q.lock() {

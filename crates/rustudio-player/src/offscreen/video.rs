@@ -1,15 +1,14 @@
-//! Nexa's silent MP4 export. Only the offscreen player opts in. The caller
+//! Nexa's MP4 export. Only the offscreen player opts in. The caller
 //! supplies a new file in its private staging directory and owns cancellation
 //! of the process group and that directory if it kills the player.
+mod soundtrack;
+use rustudio_engine::audio::export::{Speaker, PLAY_HZ};
 use std::env;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 
-// Match the fixed simulation used for Play, asset discovery and stills.
-// This is the worker protocol clock. The output rate only controls sampling.
-const PLAY_HZ: u32 = 60;
 const MAX_BYTES: u64 = 128 * 1024 * 1024;
 
 pub(super) struct Request {
@@ -82,12 +81,14 @@ impl Request {
     }
 
     pub(super) fn start(self, format: &str) -> Result<Encoder, String> {
-        // Create exclusively before spawning. Giving FFmpeg an already-open
-        // file also keeps the pathname out of its URL and protocol parser.
+        // Give FFmpeg an exclusively created output in the private staging directory.
+        let speaker = Speaker::start()?;
         let file = File::create_new(&self.path).map_err(|e| format!("creating new video: {e}"))?;
         let [w, h] = self.size;
         let mut encoder = Encoder {
             request: self,
+            speaker,
+            pcm: Vec::new(),
             child: None,
             elapsed: 0,
             written: 0,
@@ -136,6 +137,8 @@ impl Request {
 
 pub(super) struct Encoder {
     request: Request,
+    speaker: Speaker,
+    pcm: Vec<u8>,
     child: Option<Child>,
     elapsed: u32,
     written: u32,
@@ -150,6 +153,7 @@ impl Encoder {
     /// Count only Play ticks. Loading passes and layout passes do not
     /// consume simulation time or force a GPU readback.
     pub(super) fn advance(&mut self) -> bool {
+        self.speaker.tick(self.elapsed, &mut self.pcm);
         self.elapsed += 1;
         self.elapsed == self.request.sample_tick(self.written + 1)
     }
@@ -197,6 +201,13 @@ impl Encoder {
         if !status.success() {
             return Err(format!("ffmpeg failed with {status}"));
         }
+        let audible = !self.pcm.is_empty();
+        if !audible && env::var_os("RUSTUDIO_NEXA_REQUIRE_AUDIO").as_deref() == Some(std::ffi::OsStr::new("1")) {
+            return Err("No audible game samples during recording. Check localSprites, SoundId, IsLoaded, volume and Play timing on the viewed client. Try SoundService for non-spatial audio.".into());
+        }
+        if audible {
+            soundtrack::mux(&self.request.path, &self.pcm)?;
+        }
         let len = fs::metadata(&self.request.path)
             .map_err(|e| format!("checking video: {e}"))?
             .len();
@@ -209,21 +220,31 @@ impl Encoder {
                 "error",
                 "-threads",
                 "2",
-                "-select_streams",
-                "v:0",
                 "-count_frames",
             ])
-            .args(["-show_entries", "stream=nb_read_frames", "-of", "csv=p=0"])
+            .args(["-show_entries", "stream=codec_type,nb_read_frames", "-of", "csv=p=0"])
             .arg(&self.request.path)
             .stdin(Stdio::null())
             .stderr(Stdio::inherit())
             .output()
             .map_err(|e| format!("starting ffprobe: {e}"))?;
-        let frames = std::str::from_utf8(&probe.stdout)
-            .ok()
-            .and_then(|s| s.trim().parse::<u32>().ok());
-        if !probe.status.success() || frames != Some(self.written) {
+        let report = std::str::from_utf8(&probe.stdout).unwrap_or_default();
+        let mut tracks = report.lines().filter_map(|line| line.split_once(','));
+        let expected = self.written.to_string();
+        if !probe.status.success() || tracks.next() != Some(("video", expected.as_str())) {
             return Err(format!("ffprobe could not verify all {} video frames", self.written));
+        }
+        if audible {
+            let count = tracks.next().and_then(|(kind, value)| match kind {
+                "audio" => value.parse::<u32>().ok(),
+                _ => None,
+            });
+            // AAC-LC encodes 1024 stereo frames per block, with one priming
+            // block that the decoder may trim. Reject truncated audio too.
+            let blocks = (self.pcm.len() / 4).div_ceil(1024) as u32;
+            if !matches!(count, Some(n) if n >= blocks && n <= blocks + 1) {
+                return Err(format!("ffprobe could not verify {blocks} audio blocks (got {count:?})"));
+            }
         }
         self.keep = true;
         Ok(())

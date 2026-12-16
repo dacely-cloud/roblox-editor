@@ -2934,14 +2934,19 @@ impl Game {
                 showing_client && idx == viewed_idx
             }
         };
-        if let Some(a) = s.game.audio.as_mut() {
-            a.set_local_muted(!is_audible(active_idx));
-        }
+        let sync = |side: Option<&SideState>, audio: Option<&mut Audio>, idx| {
+            let muted = !is_audible(idx);
+            if let Some(side) = side {
+                rustudio_engine::runtime::domains::media::set_output_muted(&side.runtime.lua, muted);
+            }
+            if let Some(a) = audio {
+                a.set_local_muted(muted);
+            }
+        };
+        sync(s.client.as_ref(), s.game.audio.as_mut(), active_idx);
         for (idx, slot) in s.client_slots.iter_mut().enumerate() {
             if let Some(slot) = slot.as_mut() {
-                if let Some(a) = slot.game.audio.as_mut() {
-                    a.set_local_muted(!is_audible(idx));
-                }
+                sync(slot.side.as_ref(), slot.game.audio.as_mut(), idx);
             }
         }
     }

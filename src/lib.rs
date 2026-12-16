@@ -87,6 +87,8 @@ pub mod live_sync;
 pub mod mcp;
 #[cfg(not(target_arch = "wasm32"))]
 mod nexa_edit;
+#[cfg(not(target_arch = "wasm32"))]
+mod nexa_shot;
 pub mod assistant;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod file_sync;
@@ -883,6 +885,13 @@ pub fn run() -> eframe::Result<()> {
             "--bench" => bench = args.next().map(PathBuf::from),
             "--profile-capture" => profile_capture = args.next().map(PathBuf::from),
             "--instr" => profile_instr = true,
+            #[cfg(not(target_arch = "wasm32"))]
+            "--nexa-shot" => {
+                if let Err(reason) = nexa_shot::configure(&args.next().unwrap_or_default()) {
+                    eprintln!("{reason}");
+                    std::process::exit(2);
+                }
+            }
             "--camera" => {
                 let v: Vec<f32> = args
                     .next()
