@@ -343,7 +343,7 @@ fn handle(req: &Request, out: &mut TcpStream, tx: &Sender<Job>, shared: &Arc<Mut
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn call_editor(tx: &Sender<Job>, shared: &Arc<Mutex<Shared>>, tool: &str, args: J, client: &str) -> ToolResult {
+pub(super) fn call_editor(tx: &Sender<Job>, shared: &Arc<Mutex<Shared>>, tool: &str, args: J, client: &str) -> ToolResult {
     let (reply, rx) = channel();
     if tx.send(Job { tool: tool.to_string(), args, client: client.to_string(), reply: ReplySink::Channel(reply) }).is_err() {
         return ToolResult::error("rustudio's MCP server stopped");

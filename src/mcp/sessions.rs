@@ -35,6 +35,9 @@ fn alive(pid: u64) -> bool {
 
 /// The windows with MCP on, newest file first.
 pub fn list() -> Vec<J> {
+    if rustudio_core::offline::enabled() {
+        return Vec::new();
+    }
     let Some(dir) = dir() else { return Vec::new() };
     let Ok(rd) = std::fs::read_dir(&dir) else { return Vec::new() };
     let mut out: Vec<(std::time::SystemTime, J)> = Vec::new();

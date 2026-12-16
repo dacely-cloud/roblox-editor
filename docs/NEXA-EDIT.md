@@ -91,3 +91,22 @@ For a new place the worker writes Voxel technology and its Unified Lighting
 settings (Soft and lighting priority off), global shadows, and environment
 diffuse and specular scales of 1. This occurs in the new document before
 edit scripts run. Opening and saving an existing place preserves its lighting.
+
+## Persistent offline editor on Linux
+
+For multiple calls against one document, the assigned VM can start the editor
+with `--no-ui --no-plugins` and either `--headless` or `--no-render`. Set both
+`RUSTUDIO_NEXA_OFFLINE=1` and `RUSTUDIO_NEXA_EDITOR=1` and pass an endpoint of a
+private Unix socket pair as stdin. The editor writes `NEXA_EDITOR_READY` followed
+by a newline on that socket. Exchange one newline-delimited MCP JSON-RPC
+message at a time on the same socket. Closing the pipe terminates the editor.
+Save the document with `save_place` first to retain changes.
+
+The editor uses the same command handlers and frame loop as Studio. The
+[local methods](../src/mcp/worker-tools.txt) include editing, animation, Play,
+input, profiling and file operations. Image capture requires rendered mode.
+No HTTP server starts, no window is advertised and account operations stay
+disabled. Standard offline invocations never start this transport.
+
+Run `python3 scripts/nexa-editor-test.py /path/to/rustudio` inside a disposable
+Linux VM to verify the non-rendered workflow and its method list.
