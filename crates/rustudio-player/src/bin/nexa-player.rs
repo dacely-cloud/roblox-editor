@@ -21,6 +21,8 @@ mod gpu;
 #[cfg(test)]
 #[path = "nexa_player/models.rs"]
 mod models;
+#[path = "nexa_player/output.rs"]
+mod output;
 #[path = "nexa_player/pacing.rs"]
 mod pacing;
 #[path = "nexa_player/place.rs"]
@@ -151,6 +153,7 @@ struct Preview {
     ready: Arc<AtomicBool>,
     failed: bool,
     show_controls: bool,
+    output: output::Output,
 }
 
 impl Preview {
@@ -187,6 +190,7 @@ impl Preview {
             ready,
             failed: false,
             show_controls: false,
+            output: output::Output::default(),
         }
     }
 
@@ -211,6 +215,8 @@ impl Preview {
     fn controls(&mut self, ui: &mut egui::Ui) {
         let playing = self.game.is_playing();
         let ready = self.ready.load(Ordering::Acquire);
+        self.output.collect(&mut self.game);
+        self.output.shortcut(&self.context);
         let mut start = false;
         let mut stop = false;
         if ready {
@@ -236,8 +242,9 @@ impl Preview {
         }
         let mut buttons = |ui: &mut egui::Ui| {
             ui.horizontal_centered(|ui| {
+                let compact = ui.available_width() < 600.0;
                 ui.add_space(6.0);
-                ui.spacing_mut().button_padding = egui::vec2(13.0, 6.0);
+                ui.spacing_mut().button_padding = egui::vec2(if compact { 6.0 } else { 13.0 }, 6.0);
                 start |= ui
                     .add_enabled(ready && !playing, egui::Button::new("Play"))
                     .on_hover_text("F5")
@@ -256,6 +263,10 @@ impl Preview {
                     if let Some(session) = self.game.play.as_mut() {
                         session.set_muted(!muted);
                     }
+                }
+                self.output.button(ui);
+                if compact && !self.failed {
+                    return;
                 }
                 ui.separator();
                 ui.weak(if self.failed {
@@ -296,6 +307,7 @@ impl Preview {
             self.play();
         }
         source_bar(ui, self.game.is_playing());
+        self.output.panel(ui);
     }
 }
 
