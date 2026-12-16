@@ -50,12 +50,14 @@ export async function checkAvatar({command, evaluate, expect, origin, screenshot
   const requested = await evaluate('window.misses');
   for (const id of expected) assert.ok(requested.includes(id), 'Missing default character request ' + id);
 
+  // An unreachable asset host must not make the player's body disappear.
+  assert.ok(await visible(false), 'A pending default avatar needs visible fallback geometry');
   // Supply geometry and face in separate frames. Both are initial misses,
   // and each delivery must wake its draw without a restart or camera change.
   await deliver(Buffer.concat(await Promise.all(body.map(record))), body.length);
   await pause(650);
   await deliver(await record(face), 1);
-  async function visible() {
+  async function visible(withFace = true) {
     for (let attempt = 0; attempt < 16; ++attempt) {
       const png = await screenshot(400);
       if (await evaluate(`(async () => {
@@ -74,7 +76,7 @@ export async function checkAvatar({command, evaluate, expect, origin, screenshot
         const yellow = count(70, (r,g,b) => r > 75 && g > 55 && g > b * 1.5);
         const ink = count(70, (r,g,b) => r < 45 && g < 45 && b < 55);
         const blue = count(155, (r,g,b) => b > 60 && b > g * 1.2 && g > r * 1.5);
-        return yellow > 1200 && ink > 24 && blue > 1800;
+        return yellow > 1200 && (!${withFace} || ink > 24) && blue > 1800;
       })()`)) return true;
     }
     return false;

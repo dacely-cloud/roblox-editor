@@ -1284,9 +1284,13 @@ impl Game {
                     if !matches!(meshes.state(&asset.id), Some(Err(_))) {
                         mesh_wait = Some(mesh_id.to_string());
                     }
-                    d.alpha = 0.0;
+                    if let Some(shape) = crate::preview::pending_avatar_mesh(&asset.id) {
+                        d.mesh = shape;
+                    } else {
+                        d.alpha = 0.0;
+                        alpha_forced = true;
+                    }
                     d.placeholder = false;
-                    alpha_forced = true;
                 }
             }
             let sd_tex = rustudio_core::bench::scope("sd_texture");

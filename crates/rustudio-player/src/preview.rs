@@ -23,6 +23,26 @@ pub const MAX_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_EXPANDED: usize = 128 * 1024 * 1024;
 const MAX_CLASSES: usize = 8192;
 const MAX_INSTANCES: usize = 200_000;
+/// Only the stock Studio rig can substitute its block geometry during a host miss.
+/// Preserve the original humanoid, poses, sizes, colours and game transparency.
+pub(crate) fn pending_avatar_mesh(content: &str) -> Option<rustudio_render::render::MeshKind> {
+    use rustudio_render::render::MeshKind;
+    if !rustudio_core::studio_vfs::avatar_installed() {
+        return None;
+    }
+    let asset = rustudio_core::assets::asset_ref(content)?;
+    if asset.version.is_some() {
+        return None;
+    }
+    match asset.id {
+        11445807850 => Some(MeshKind::Ball),
+        7430070991 | 7430070997 | 7430071005 | 7430071013 | 7430071044 | 7430071041
+        | 7430071039 | 7430071049 | 7430071038 | 7430071065 | 7430071082 | 7430071105
+        | 7430071109 | 7430071119 => Some(MeshKind::Block),
+        _ => None,
+    }
+}
+
 const AVATAR_RECORD: &[u8; 8] = b"NEXAAVT1";
 
 fn word(bytes: &[u8], offset: usize) -> usize {
