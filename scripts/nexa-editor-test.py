@@ -27,9 +27,9 @@ def verify(channel, home):
             assert response["id"] == sequence
             return response["result"]
 
-        def call(name, error=False, **arguments):
-            reply = rpc("tools/call", name=name, arguments=arguments)
-            assert reply["isError"] == error, (name, str(reply)[:256])
+        def call(method, error=False, **arguments):
+            reply = rpc("tools/call", name=method, arguments=arguments)
+            assert reply["isError"] == error, (method, str(reply)[:256])
             return reply["content"][0]["text"]
 
         assert rpc("initialize")["serverInfo"]["name"] == "rustudio"
