@@ -6,6 +6,7 @@ use rustudio_player::{
     game::Game,
     keys::PhysicalKeys,
     preview::{self, PreviewDocument},
+    profiler_overlay::ProfilerOverlay,
 };
 use wasm_bindgen::prelude::*;
 
@@ -89,6 +90,7 @@ impl Preview {
                         loaded: None,
                         started: Instant::now(),
                         last_frame: Instant::now(),
+                        profiler: ProfilerOverlay::default(),
                     }))
                 }),
             )
@@ -175,6 +177,9 @@ struct Player {
     loaded: Option<DocKind>,
     started: Instant,
     last_frame: Instant,
+    /// Ctrl+F6 / the Settings page's Micro Profiler: the profiler over the
+    /// lower part of the frame.
+    profiler: ProfilerOverlay,
 }
 
 /// Lines one frame may forward. A script printing faster than this catches up over later frames.
@@ -244,6 +249,8 @@ impl eframe::App for Player {
         let Some(kind) = self.loaded else {
             return;
         };
+        rustudio_core::profiler::frame(rustudio_core::profiler::FrameKind::Render);
+        let _frame_scope = rustudio_core::bench::scope("frame");
         let now = Instant::now();
         let dt = now.duration_since(self.last_frame).as_secs_f32();
         self.last_frame = now;
@@ -261,9 +268,12 @@ impl eframe::App for Player {
         // The HUD is drawn after the scene. Pair this frame's profile with
         // its actual render target, even when two levels use the same AA.
         let level = game.quality_profile().map(|profile| profile.level());
-        egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(theme::bg()))
-            .show(ui, |ui| game.preview_viewport(ui, self.started, kind));
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::bg())).show(ui, |ui| {
+            let _scope = rustudio_core::bench::scope("viewport");
+            game.preview_viewport(ui, self.started, kind)
+        });
+        self.profiler.frame(&self.context, game, false);
+        rustudio_player::profiler_counters::sample(game);
         // Diagnostics stay on this canvas. Never expose adapter identifiers to the parent.
         let samples = game.renderer.as_ref().and_then(|renderer| renderer.viewport_samples());
         let quality = level.zip(samples);

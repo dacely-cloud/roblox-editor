@@ -4365,6 +4365,7 @@ impl Game {
             crate::emote_wheel::toggle();
         }
         if !core_scripts && self.show_core_gui {
+            self.performance_stats(ui, rect);
             self.game_menu(ui, rect);
             if !menu {
                 self.emote_wheel(ui, rect, &mut slots);

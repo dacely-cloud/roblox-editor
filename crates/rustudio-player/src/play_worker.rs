@@ -405,6 +405,8 @@ mod tests {
         let sens_more = egui::pos2(view.max.x - 96.0, top.y + 25.0);
         let vol_less = egui::pos2(view.max.x - 0.6 * w + 16.0, top.y + 75.0);
         let inv_arrow = egui::pos2(view.max.x - 16.0, top.y + 125.0);
+        let stats_arrow = egui::pos2(view.max.x - 16.0, top.y + 225.0);
+        let micro_arrow = egui::pos2(view.max.x - 16.0, top.y + 275.0);
 
         // 1. Toggle CameraYInverted Off -> On.
         time += 0.1;
@@ -454,6 +456,23 @@ mod tests {
         );
         let published_vol = game.play.as_ref().unwrap().presentation.as_ref().unwrap().settings.unwrap();
         assert!((published_vol.volume - after_vol.volume).abs() < 1e-4);
+
+        // 4. Performance Stats and Micro Profiler (On / Off selectors) set
+        // PerformanceStatsVisible and OnScreenProfilerEnabled on the client.
+        assert!(!initial.stats && !initial.profiler, "{initial:?}");
+        time += 2.0;
+        draw_menu(&mut game, &ctx, time, Some(stats_arrow));
+        step_worker(&mut game, &ctx);
+        let after_stats = read_client_ugs(&game);
+        assert!(after_stats.stats && !after_stats.profiler, "PerformanceStatsVisible should become true: {after_stats:?}");
+        let published_stats = game.play.as_ref().unwrap().presentation.as_ref().unwrap().settings.unwrap();
+        assert!(published_stats.stats, "PlayView.settings should publish stats=true: {published_stats:?}");
+
+        time += 2.0;
+        draw_menu(&mut game, &ctx, time, Some(micro_arrow));
+        step_worker(&mut game, &ctx);
+        let after_micro = read_client_ugs(&game);
+        assert!(after_micro.profiler, "OnScreenProfilerEnabled should become true: {after_micro:?}");
 
         game.stop_play(&mut ());
     }

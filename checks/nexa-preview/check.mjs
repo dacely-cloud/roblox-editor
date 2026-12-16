@@ -276,13 +276,15 @@ async function verify(browser, host, origin) {
   }
   const occlusion = /(?:^|[/\\])occlusion\.rbxlx$/i.test(String(fixture));
   if (occlusion || /(?:^|[/\\])hud\.rbxlx$/i.test(String(fixture))) {
-    async function press(key, windowsVirtualKeyCode, code = key) {
+    async function press(key, windowsVirtualKeyCode, code = key, modifiers = 0) {
       for (const type of ['keyDown', 'keyUp']) {
-        await call('Input.dispatchKeyEvent', {type, key, code, windowsVirtualKeyCode});
+        await call('Input.dispatchKeyEvent', {type, key, code, windowsVirtualKeyCode, modifiers});
         await pause(90);
       }
     }
-    async function renderedControls(delay) {
+    // Evaluates `body` against a screenshot, with count(x, y, width, height,
+    // matches) giving how many of the region's pixels match.
+    async function measure(delay, body) {
       const png = await screenshot(delay);
       return evaluate(`(async () => {
         const bytes = Uint8Array.from(atob('${png}'), c => c.charCodeAt(0));
@@ -298,6 +300,11 @@ async function verify(browser, host, origin) {
           }
           return hits;
         }
+        ${body}
+      })()`);
+    }
+    async function renderedControls(delay) {
+      return measure(delay, `
         if (${occlusion}) {
           const red = (r, g, b) => r > 180 && g < 65 && b < 65;
           const blue = (r, g, b) => b > r + 40 && b > g;
@@ -313,8 +320,7 @@ async function verify(browser, host, origin) {
           chat: count(126, 20, 24, 28, (r, g, b) => Math.max(r, g, b) < 65) > 280,
           health: count(460, 24, 68, 18, (r, g, b) => r > 190 && g > 190 && b < 100) > 150,
           tool: count(281, 352, 38, 26, white) > 10,
-        };
-      })()`);
+        };`);
     }
     // In the depth fixture H toggles AlwaysOnTop on the panel behind the pillar.
     // H hides the chat control, health bar and tool slot. The game label stays.
@@ -336,6 +342,24 @@ async function verify(browser, host, origin) {
       assert.deepEqual(controls, {label: true, chat: visible, health: visible, tool: visible});
     }
     if (!occlusion) {
+      // Ctrl+Shift+F7 (Performance Stats) draws the FPS pill in the top bar,
+      // left of the health bar; Ctrl+F6 opens the MicroProfiler over the
+      // lower part of the frame. A second press turns each off.
+      const overlays = delay => measure(delay, `
+        const dark = (r, g, b) => Math.max(r, g, b) < 48;
+        return {
+          stats: count(250, 18, 180, 32, dark) > 3000 && count(250, 18, 180, 32, (r, g, b) => Math.min(r, g, b) > 200) > 30,
+          profiler: count(40, 160, 520, 200, dark) > 60000,
+        };`);
+      assert.deepEqual(await overlays(0), {stats: false, profiler: false});
+      await press('F7', 118, 'F7', 10);
+      assert.deepEqual(await overlays(900), {stats: true, profiler: false});
+      await press('F6', 117, 'F6', 2);
+      assert.deepEqual(await overlays(900), {stats: true, profiler: true});
+      await press('F6', 117, 'F6', 2);
+      await press('F7', 118, 'F7', 10);
+      assert.deepEqual(await overlays(900), {stats: false, profiler: false});
+      console.log('Performance Stats and the MicroProfiler opened and closed.');
       async function expectQuality(level, aa) {
         for (let attempt = 0; attempt < 30; ++attempt) {
           const actual = await renderQuality();

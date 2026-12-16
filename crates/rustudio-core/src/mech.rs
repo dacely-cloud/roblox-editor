@@ -885,6 +885,11 @@ pub const GUI_TOPBAR_LEFT_CHAT: f32 = 164.0; // ... with the chat button before 
 pub fn gui_topbar_left(chat: bool) -> f32 {
     if chat { GUI_TOPBAR_LEFT_CHAT } else { GUI_TOPBAR_LEFT }
 }
+/// The Performance Stats readout (UserGameSettings.PerformanceStatsVisible,
+/// Ctrl+Shift+F7 or the Settings page): FPS, mean and worst frame time over
+/// the frames presented in this last stretch of time.
+pub const PERF_STATS_WINDOW_S: f64 = 1.0; // estimated: about a second, as the Summary stats' FPS averages
+pub const PERF_STATS_REFRESH_S: f64 = 0.5; // estimated: the numbers change twice a second so they can be read
 // Device Simulator (devices.rs, crates/rustudio-player/src/device_view.rs)
 pub const DEVICE_FIT_PADDING_PX: f32 = 17.0; // Fit to window: free space round a device's frame (body and side buttons), measured on Studio's iPhone 14: 17 px in a 718 px panel upright, the landscape frame's buttons 17-19 px from the panel's edge; a frameless device fills the panel (Xbox One is 1080 high in 718 px)
 pub const DEVICE_BAR_HEIGHT: f32 = 27.0; // the simulator bar over the view (Studio 0.748, measured 1:1)

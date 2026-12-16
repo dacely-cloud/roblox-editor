@@ -36,8 +36,9 @@ struct PlayerApp {
     last_frame: Instant,
     last_work_ms: f32,
     applied_theme_rev: u64,
-    /// Ctrl+F6: the profiler over the lower part of the window.
-    profiler: Option<rustudio_profiler_ui::ProfilerWindow>,
+    /// Ctrl+F6 / OnScreenProfilerEnabled: the profiler over the lower part
+    /// of the window.
+    profiler: crate::profiler_overlay::ProfilerOverlay,
 }
 
 impl PlayerApp {
@@ -109,7 +110,7 @@ impl PlayerApp {
             && std::env::var_os("RUSTUDIO_NO_LAYOUT").is_none();
         game.show_core_gui = run.show_core_gui;
         game.allow_multi_window = false;
-        Self { game, host: PlayerHost::default(), run, multi_clients, network, last_frame: Instant::now(), last_work_ms: 0.0, applied_theme_rev: theme::rev(), profiler: None }
+        Self { game, host: PlayerHost::default(), run, multi_clients, network, last_frame: Instant::now(), last_work_ms: 0.0, applied_theme_rev: theme::rev(), profiler: Default::default() }
     }
 
     fn frame(&mut self, ui: &mut egui::Ui) {
@@ -178,42 +179,9 @@ impl PlayerApp {
             let _scope = rustudio_core::bench::scope("viewport");
             game.player_viewport(ui, self.run.started);
         });
-        // Ctrl+F6 (Studio's MicroProfiler key in a game): the profiler overlay;
-        // RUSTUDIO_PROFILER_OVERLAY=1 opens it from the start (checks).
-        if let Some(on) = rustudio_engine::gui::share().microprofiler_req.take() {
-            self.profiler = if on {
-                Some(self.profiler.take().unwrap_or_else(rustudio_profiler_ui::ProfilerWindow::new))
-            } else {
-                None
-            };
-        }
-        let toggle = ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::F6))
-            || (self.profiler.is_none() && game.frame_no == 2 && std::env::var_os("RUSTUDIO_PROFILER_OVERLAY").is_some());
-        if toggle {
-            self.profiler = match self.profiler.take() {
-                Some(_) => None,
-                None => Some(rustudio_profiler_ui::ProfilerWindow::new()),
-            };
-        }
-        if let Some(p) = self.profiler.as_mut() {
-            let screen = ctx.content_rect();
-            let rect = egui::Rect::from_min_max(
-                egui::pos2(screen.left() + 12.0, screen.top() + screen.height() * 0.34),
-                egui::pos2(screen.right() - 12.0, screen.bottom() - 12.0),
-            );
-            egui::Area::new(egui::Id::new("profiler-overlay"))
-                .order(egui::Order::Foreground)
-                .fixed_pos(rect.min)
-                .fade_in(false)
-                .show(&ctx, |ui| {
-                    ui.set_min_size(rect.size());
-                    ui.set_max_size(rect.size());
-                    let mut c = ui.new_child(egui::UiBuilder::new().max_rect(rect));
-                    c.set_clip_rect(rect);
-                    p.show(&mut c);
-                    ui.allocate_rect(rect, egui::Sense::click_and_drag());
-                });
-        }
+        // RUSTUDIO_PROFILER_OVERLAY=1 opens the profiler from the start (checks).
+        let open = !self.profiler.is_open() && game.frame_no == 2 && std::env::var_os("RUSTUDIO_PROFILER_OVERLAY").is_some();
+        self.profiler.frame(&ctx, game, open);
         rustudio_engine::runtime::domains::assets_cloud::capture::frame_tick(&ctx, game.viewport_rect);
         if self.network.is_none() && self.run.start_play && game.viewport_rect.is_positive() && game.frame_no >= 2 {
             self.run.start_play = false;

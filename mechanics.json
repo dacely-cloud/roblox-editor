@@ -47,6 +47,8 @@
   {"group":"gui","name":"UIBlur sigma","value":[5,10,20],"unit":"px","source":"Studio 0.750 Gaussian preset"},
   {"group":"gui","name":"UIBlur down offset","value":0.25,"source":"Studio 0.750 Dual Kawase"},
   {"group":"gui","name":"UIBlur up offsets (low, medium)","value":[0.15,0.10,0.10,0.20,0.20,0.20],"source":"Studio 0.750 Dual Kawase"},
+  {"group":"gui","name":"Performance Stats window","value":1.0,"unit":"s","source":"estimated"},
+  {"group":"gui","name":"Performance Stats refresh","value":0.5,"unit":"s","source":"estimated"},
   {
    "name": "field of view",
    "group": "camera",

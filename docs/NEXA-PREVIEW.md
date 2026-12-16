@@ -15,12 +15,19 @@ the character recovers. The hotbar shows tools supplied by the place.
 Scripts can hide these elements using `StarterGui:SetCoreGuiEnabled`.
 Game-authored UI is independent. Model previews omit the player HUD.
 
+To follow performance, open the menu's Settings page. Performance Stats
+(also Ctrl+Shift+F7) shows FPS and the mean and worst frame time over the
+last second in the top bar. Micro Profiler (also Ctrl+F6) opens the
+profiler over the lower part of the frame. Both stay on until turned off.
+
 To check these controls, play `checks/nexa-preview/hud.rbxlx`. The server
 sets health to 47 and changes Score from 111 to 222. Press 1 to equip Ball.
 Press H to hide the list, health, chat and hotbar, keeping the place's own
 label visible. Press H again to restore them. Run
 `node checks/nexa-preview/check.mjs checks/nexa-preview/hud.rbxlx` to check
-the chat control, health bar, hotbar slot and game label across both toggles.
+the chat control, health bar, hotbar slot and game label across both toggles,
+and that Ctrl+Shift+F7 and Ctrl+F6 open and close Performance Stats and the
+MicroProfiler.
 
 Run `node checks/nexa-preview/check.mjs checks/nexa-preview/occlusion.rbxlx`
 to check depth on a SurfaceGui. A blue pillar should hide the center of the

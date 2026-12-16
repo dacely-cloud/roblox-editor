@@ -61,10 +61,15 @@ pub(crate) struct MenuSettings {
     pub(crate) sensitivity: f64,
     pub(crate) volume: f64,
     pub(crate) inverted: bool,
+    /// PerformanceStatsVisible: the Performance Stats readout is on.
+    pub(crate) stats: bool,
+    /// OnScreenProfilerEnabled: the MicroProfiler window is open.
+    pub(crate) profiler: bool,
 }
 
 /// The client's UserGameSettings (library.luau's table; MouseSensitivity,
-/// MasterVolume, CameraYInverted), from its Lua state between frames.
+/// MasterVolume, CameraYInverted, PerformanceStatsVisible,
+/// OnScreenProfilerEnabled), from its Lua state between frames.
 pub(crate) fn user_game_settings(lua: &mlua::Lua) -> Option<MenuSettings> {
     let t: mlua::Table = lua.named_registry_value("rs_user_game_settings").ok()?;
     let num = |name: &str| match t.raw_get::<mlua::Value>(name).ok()? {
@@ -72,10 +77,13 @@ pub(crate) fn user_game_settings(lua: &mlua::Lua) -> Option<MenuSettings> {
         mlua::Value::Integer(n) => Some(n as f64),
         _ => None,
     };
+    let on = |name: &str| matches!(t.raw_get::<mlua::Value>(name), Ok(mlua::Value::Boolean(true)));
     Some(MenuSettings {
         sensitivity: num("MouseSensitivity")?,
         volume: num("MasterVolume").unwrap_or(1.0),
-        inverted: matches!(t.raw_get::<mlua::Value>("CameraYInverted"), Ok(mlua::Value::Boolean(true))),
+        inverted: on("CameraYInverted"),
+        stats: on("PerformanceStatsVisible"),
+        profiler: on("OnScreenProfilerEnabled"),
     })
 }
 
@@ -106,6 +114,8 @@ pub struct MenuState {
     /// The view has let go of the cursor for this opening of the menu
     /// (viewport.rs: free_cursor_for_menu); false again once it closes.
     pub cursor_freed: bool,
+    /// Frame times for the Performance Stats readout while it is on.
+    pub(crate) perf: stats::PerfStats,
 }
 
 // ---------------------------------------------------------------- theme
@@ -173,6 +183,13 @@ fn font(ctx: &egui::Context, px: f32, w: Weight) -> FontId {
     FontId::new(px * mech::GUI_FONT_EM_PER_TEXT_SIZE / line.max(0.5), fam)
 }
 
+/// Client Luau setting UserGameSettings.OnScreenProfilerEnabled: the
+/// Settings page's Micro Profiler row, and Ctrl+F6 keeping the setting with
+/// the window it toggled.
+pub(crate) fn profiler_setting_lua(on: bool) -> String {
+    format!("UserSettings():GetService(\"UserGameSettings\").OnScreenProfilerEnabled = {on}")
+}
+
 fn white(a: f32) -> Color32 {
     Color32::from_rgba_unmultiplied(255, 255, 255, (a.clamp(0.0, 1.0) * 255.0) as u8)
 }
@@ -211,6 +228,10 @@ struct Asked {
     sensitivity: Option<u32>,
     volume: Option<u32>,
     inverted: Option<bool>,
+    /// Performance Stats (PerformanceStatsVisible) turned on or off.
+    stats: Option<bool>,
+    /// Micro Profiler (OnScreenProfilerEnabled) turned on or off.
+    profiler: Option<bool>,
     /// The settings the page showed (what a change starts from).
     settings: Option<MenuSettings>,
     fullscreen: Option<bool>,
@@ -558,7 +579,9 @@ hub:ToggleVisibility()"#,
                 }
             });
         }
-        if asked.sensitivity.is_some() || asked.volume.is_some() || asked.inverted.is_some() {
+        if asked.sensitivity.is_some() || asked.volume.is_some() || asked.inverted.is_some()
+            || asked.stats.is_some() || asked.profiler.is_some()
+        {
             if let Some(mut shown) = asked.settings {
                 if let Some(x) = asked.sensitivity {
                     shown.sensitivity = step_to_sensitivity(x);
@@ -568,6 +591,12 @@ hub:ToggleVisibility()"#,
                 }
                 if let Some(on) = asked.inverted {
                     shown.inverted = on;
+                }
+                if let Some(on) = asked.stats {
+                    shown.stats = on;
+                }
+                if let Some(on) = asked.profiler {
+                    shown.profiler = on;
                 }
                 g.menu.shown = Some((shown, ctx.input(|i| i.time) + 1.0));
             }
@@ -602,6 +631,14 @@ hub:ToggleVisibility()"#,
             g.menu.lua.push(format!(
                 "UserSettings():GetService(\"UserGameSettings\").CameraYInverted = {on}"
             ));
+        }
+        if let Some(on) = asked.stats {
+            g.menu.lua.push(format!(
+                "UserSettings():GetService(\"UserGameSettings\").PerformanceStatsVisible = {on}"
+            ));
+        }
+        if let Some(on) = asked.profiler {
+            g.menu.lua.push(profiler_setting_lua(on));
         }
         if let Some(uid) = asked.inspect_user {
             g.menu_open = false;
@@ -917,3 +954,5 @@ hub:ToggleVisibility()"#,
 
 #[path = "game_menu_pages.rs"]
 mod pages;
+#[path = "game_menu_stats.rs"]
+pub(crate) mod stats;

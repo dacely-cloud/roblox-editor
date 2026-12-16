@@ -1,8 +1,11 @@
 # Profiling rustudio (for agents)
 
 Captures are files; you read them with the CLI. The MicroProfiler window
-(View > MicroProfiler, Ctrl+F6; Ctrl+F6 in the standalone player)
-opens the same files.
+(View > MicroProfiler, Ctrl+F6; in the standalone player and the browser
+preview Ctrl+F6 or the in-game menu's Settings > Micro Profiler, which is
+UserGameSettings.OnScreenProfilerEnabled) opens the same files. For a
+running frame rate without the window, turn on Settings > Performance Stats
+(or Ctrl+Shift+F7) during Play.
 
 ## Capture
 

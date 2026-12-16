@@ -120,25 +120,21 @@ impl Game {
         asked: &mut Asked,
     ) -> f32 {
         let ctx = ui.ctx().clone();
-        // The client's values: from its Lua state when it runs on this
-        // thread, else as the gameplay worker published them with the
-        // frame (PlayView.settings); a change just asked for shows at once.
+        // A change just asked for shows at once.
         let now = ctx.input(|i| i.time);
-        let live = self
-            .play_side_lua(Side::Client)
-            .and_then(user_game_settings)
-            .or_else(|| self.play.as_ref()?.presentation.as_ref()?.settings)
-            .unwrap_or(MenuSettings {
-                sensitivity: 0.52,
-                volume: rustudio_engine::audio::master_volume() as f64,
-                inverted: false,
-            });
+        let live = self.client_settings().unwrap_or(MenuSettings {
+            sensitivity: 0.52,
+            volume: rustudio_engine::audio::master_volume() as f64,
+            inverted: false,
+            stats: false,
+            profiler: false,
+        });
         let settings = match self.play.as_ref().and_then(|s| s.game.menu.shown) {
             Some((asked, until)) if now < until => asked,
             _ => live,
         };
         asked.settings = Some(settings);
-        let MenuSettings { sensitivity: sens, volume: vol, inverted } = settings;
+        let MenuSettings { sensitivity: sens, volume: vol, inverted, stats, profiler } = settings;
         let full = self.fullscreen;
         let label_f = font(&ctx, 16.0 * NOMINAL, Weight::Medium);
         let w = view.width();
@@ -224,7 +220,29 @@ impl Game {
             asked.fullscreen = Some(i == 0);
         }
         n += 1;
+        // GameSettings.lua's createPerformanceStatsOptions and
+        // createMicroProfilerOptions: On / Off selectors after the graphics
+        // rows, for PerformanceStatsVisible and OnScreenProfilerEnabled.
+        let r = label(p, n, "Performance Stats");
+        if let Some(i) = self.menu_selector(ui, p, r, w, "stats", &["On", "Off"], if stats { 0 } else { 1 }, interactive) {
+            asked.stats = Some(i == 0);
+        }
+        n += 1;
+        let r = label(p, n, "Micro Profiler");
+        if let Some(i) = self.menu_selector(ui, p, r, w, "micro", &["On", "Off"], if profiler { 0 } else { 1 }, interactive) {
+            asked.profiler = Some(i == 0);
+        }
+        n += 1;
         50.0 * n as f32
+    }
+
+    /// The client's UserGameSettings: from its Lua state when it runs on
+    /// this thread, else as the gameplay worker published them with the
+    /// frame (PlayView.settings).
+    pub(crate) fn client_settings(&self) -> Option<MenuSettings> {
+        self.play_side_lua(Side::Client)
+            .and_then(user_game_settings)
+            .or_else(|| self.play.as_ref()?.presentation.as_ref()?.settings)
     }
 
     /// Utility CreateNewSlider: Less / More arrows (32 wide) round `steps`
