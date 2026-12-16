@@ -145,6 +145,14 @@ async function boot(origin, isolated) {
     enable.hidden = !voices || state !== 'suspended';
   };
   window.addEventListener('pagehide', () => audio.close(), {once: true});
+  // The page's mute adds to any mute the game sets. Neither can unmute the other.
+  let gameMuted = false;
+  let pageMuted = false;
+  const setMuted = audio.setMuted.bind(audio);
+  audio.setMuted = on => {
+    gameMuted = !!on;
+    setMuted(gameMuted || pageMuted);
+  };
   function post(data) {
     if (port) port.postMessage(data);
     else window.parent.postMessage(data, origin);
@@ -194,6 +202,9 @@ async function boot(origin, isolated) {
       return true;
     }, id => {
       if (!failed && loaded) post({channel, type: 'missingAsset', id});
+    }, (lines, cleared) => {
+      // At most one message per frame. The page bounds and renders these lines as text only.
+      if (!failed && loaded) post({channel, type: 'output', lines, cleared});
     }, touch);
     if (desktop && !renderer) {
       player.destroy();
@@ -235,6 +246,9 @@ async function boot(origin, isolated) {
           player.play(data.type === 'restart');
           canvas.focus();
           reply('playing');
+        } else if (data.type === 'mute') {
+          pageMuted = data.muted === true;
+          setMuted(gameMuted || pageMuted);
         } else if (loaded && data.type === 'stop') {
           player.stop();
           audio.stopAll();
@@ -245,7 +259,7 @@ async function boot(origin, isolated) {
       }
     });
     status.textContent = 'Waiting for a place or model…';
-    if (!failed) post({channel, type: 'ready', renderer, assetUpdates: true});
+    if (!failed) post({channel, type: 'ready', renderer, assetUpdates: true, output: true, mute: true});
   } catch {
     fail('Could not start Rustudio. Check WebGPU or WebGL2 support.');
   }

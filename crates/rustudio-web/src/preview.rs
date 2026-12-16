@@ -1,6 +1,6 @@
 //! Offline Nexa viewport. Only the standalone player is linked into this build.
 //! The embedding page owns controls and validates the message sender and file.
-use rustudio_core::{doc::DocKind, time::Instant};
+use rustudio_core::{doc::DocKind, log::Level, time::Instant};
 use rustudio_engine::theme;
 use rustudio_player::{
     game::Game,
@@ -35,6 +35,7 @@ impl Preview {
         stopped: js_sys::Function,
         check_adapter: js_sys::Function,
         missing: js_sys::Function,
+        output: js_sys::Function,
         touch: bool,
     ) -> Result<(), JsValue> {
         // This entry point bypasses Studio's device detection. Set the native
@@ -82,6 +83,8 @@ impl Preview {
                         render_quality: None,
                         stopped,
                         missing,
+                        output,
+                        sent: 0,
                         context: cc.egui_ctx.clone(),
                         loaded: None,
                         started: Instant::now(),
@@ -164,13 +167,49 @@ struct Player {
     game: Game,
     stopped: js_sys::Function,
     missing: js_sys::Function,
+    /// Receives new Output lines as `[level, text]` pairs and whether the Output was cleared first.
+    output: js_sys::Function,
+    /// Output lines already sent, counted from the first line ever logged.
+    sent: usize,
     context: egui::Context,
     loaded: Option<DocKind>,
     started: Instant,
     last_frame: Instant,
 }
 
+/// Lines one frame may forward. A script printing faster than this catches up over later frames.
+const OUTPUT_BATCH: usize = 200;
+/// Characters kept from one Output line.
+const OUTPUT_CHARS: usize = 2000;
+
 impl Player {
+    /// Send the Output lines the embedding page has not received, like Studio's Output window.
+    fn forward_output(&mut self) {
+        let game = &mut self.game;
+        let cleared = std::mem::take(&mut game.log_cleared);
+        let total = game.log_drained + game.log.len();
+        if cleared || total < self.sent {
+            self.sent = 0;
+        }
+        let first = self.sent.max(game.log_drained);
+        if first >= total && !cleared {
+            return;
+        }
+        let lines = js_sys::Array::new();
+        for line in game.log[first - game.log_drained..].iter().take(OUTPUT_BATCH) {
+            let level = match line.level {
+                Level::Info => "info",
+                Level::Warn => "warn",
+                Level::Error => "error",
+                Level::System => "system",
+            };
+            let text: String = line.text.chars().take(OUTPUT_CHARS).collect();
+            lines.push(&js_sys::Array::of2(&level.into(), &text.into()));
+        }
+        self.sent = first + lines.length() as usize;
+        let _ = self.output.call2(&JsValue::NULL, &lines, &JsValue::from_bool(cleared));
+    }
+
     fn stop(&mut self) {
         self.game.release_game_mouse(&self.context);
         if self.game.is_playing() {
@@ -242,5 +281,6 @@ impl eframe::App for Player {
         if game.is_playing() {
             self.context.request_repaint();
         }
+        self.forward_output();
     }
 }
