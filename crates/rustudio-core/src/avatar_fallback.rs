@@ -60,7 +60,7 @@ pub fn head_mesh() -> Vec<u8> {
     mesh_v2(&geometry)
 }
 
-/// A small transparent decal with oval eyes, highlights and a curved smile.
+/// Original matte oval eyes and a circular smile on a transparent decal.
 /// Store only the encoded PNG between plays. A user's own decal replaces it.
 pub(crate) fn face_png() -> Option<Arc<Vec<u8>>> {
     static PNG: LazyLock<Option<Arc<Vec<u8>>>> = LazyLock::new(|| {
@@ -68,13 +68,18 @@ pub(crate) fn face_png() -> Option<Arc<Vec<u8>>> {
         let face = image::RgbaImage::from_fn(SIDE, SIDE, |x, y| {
             let x = (x as f32 + 0.5 - 64.0).abs();
             let y = y as f32 + 0.5;
-            let eye = Vec2::new(x - 20.0, (y - 53.0) * 0.61).length() - 6.0;
-            let glint = Vec2::new(x - 18.5, y - 49.5).length();
-            let t = x.min(23.0);
-            let smile = Vec2::new(x - t, y - (85.0 - 0.02 * t * t)).length() - 2.6;
-            let alpha = (0.5 - eye.min(smile)).clamp(0.0, 1.0);
-            let ink = 22 + (222.0 * (2.3 - glint).clamp(0.0, 1.0)) as u8;
-            image::Rgba([ink, ink, ink + 7, (255.0 * alpha) as u8])
+            // Keep the ink within the rounded mesh's front-facing sector.
+            // Distances in artwork pixels, including a one-pixel coverage edge.
+            let eye = Vec2::new(x - 18.0, (y - 51.0) * 0.52).length() - 5.0;
+            let mouth = Vec2::new(x, y - 54.0);
+            // Closest point on a radius-34 arc with round ends at (±30, 16).
+            let arc = if mouth.y * 30.0 >= x * 16.0 {
+                (mouth.length() - 34.0).abs()
+            } else {
+                (mouth - Vec2::new(30.0, 16.0)).length()
+            };
+            let coverage = (0.5 - eye.min(arc - 3.0)).clamp(0.0, 1.0);
+            image::Rgba([12, 12, 14, (255.0 * coverage).round() as u8])
         });
         let mut bytes = Vec::new();
         image::codecs::png::PngEncoder::new(&mut bytes)
@@ -110,8 +115,14 @@ mod tests {
         let bytes = face_png().unwrap();
         assert!(Arc::ptr_eq(&bytes, &face_png().unwrap()));
         let face = image::load_from_memory(&bytes).unwrap().into_rgba8();
-        for (x, y) in [(44, 53), (84, 53), (64, 85)] {
+        for (x, y) in [(46, 51), (82, 51), (64, 88), (34, 70), (94, 70)] {
             assert_eq!(face[(x, y)][3], 255);
+        }
+        for (x, y, pixel) in face.enumerate_pixels() {
+            assert_eq!(*pixel, face[(127 - x, y)]);
+            if pixel[3] != 0 {
+                assert!(pixel[0] < 32 && (30..98).contains(&x));
+            }
         }
         for (x, y) in [(0, 0), (64, 53), (64, 113)] {
             assert_eq!(face[(x, y)][3], 0);

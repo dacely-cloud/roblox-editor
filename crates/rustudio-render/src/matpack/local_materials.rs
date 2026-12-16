@@ -3,7 +3,7 @@
 //! map uploads still use Rustudio's material renderer. Patterns and relief are
 //! visual estimates, not replicas of Studio's texture assets.
 
-use super::{mip_chain_for, rgb, Entry, Held, Maps, Pixels, LAYER_SIZE, PREVIEW_SIZE, TERRAIN_BIT};
+use super::{mip_chain_for, rgb, Entry, Held, Maps, Pixels, LAYER_SIZE, TERRAIN_BIT};
 
 /// Only a standard material pack can receive an approximation. Author textures,
 /// MeshPart/SurfaceAppearance packs and registered variants retain their errors.
@@ -27,11 +27,7 @@ fn standard(pack: u64) -> Option<&'static Entry> {
         .find(|e| e.pack == id && !matches!(e.material, 1536 | 1552 | 1568))
 }
 
-const SIZE: u32 = if LAYER_SIZE < PREVIEW_SIZE {
-    LAYER_SIZE
-} else {
-    PREVIEW_SIZE
-};
+const SIZE: u32 = LAYER_SIZE;
 
 fn generate(pack: u64, color: u32, entry: &Entry) -> Maps {
     let terrain = pack & TERRAIN_BIT != 0;
@@ -223,7 +219,8 @@ mod tests {
         assert_eq!(pixels.surface.len(), count * 4);
         assert_eq!(pixels.height.len(), count);
         assert_eq!(pixels.emission_tint.len(), count * 2);
-        assert_eq!(maps.preview.len(), count * 4);
+        let preview: usize = super::super::preview_levels().iter().map(|(_, s)| (s*s) as usize).sum();
+        assert_eq!(maps.preview.len(), preview * 4);
         assert!(pixels.albedo.chunks_exact(4).all(|p| p[3] == 255));
         assert!(pixels.surface.chunks_exact(4).any(|p| p[0] < 110));
         assert!(pixels.surface.chunks_exact(4).any(|p| p[0] > 142));

@@ -3,7 +3,7 @@
 //! session's own avatar description (avatar.roblox.com/v1/avatar) and asset
 //! delivery with the session. Signed out, the default body is used.
 
-use rbx_dom_weak::types::{Content, ContentId, Enum, Ref, Variant};
+use rbx_dom_weak::types::{ContentId, Enum, Ref, Variant};
 use rbx_dom_weak::{ustr, InstanceBuilder, WeakDom};
 use rustudio_account::avatar::{parse_avatar, AccessoryMeta, AvatarInfo};
 
@@ -925,6 +925,40 @@ pub fn look_from_info(
     }
 }
 
+fn tagged_no_face(i: &rbx_dom_weak::Instance) -> bool {
+    matches!(i.properties.get(&ustr("Tags")), Some(Variant::Tags(t)) if t.iter().any(|t| t == "NoFace"))
+}
+
+/// A face asset may only dress a classic head. Test the installed head too,
+/// since the description can change the face without replacing the body.
+pub(crate) fn allows_classic_face(doc: &doc::Document, model: Ref) -> bool {
+    let Some(head) = child_named(doc, model, "Head").and_then(|r| doc.dom.get_by_ref(r)) else {
+        return false;
+    };
+    !head.children().iter().any(|c| doc.dom.get_by_ref(*c).is_some_and(|i| {
+        i.class == "FaceControls" || (i.class == "SpecialMesh" && tagged_no_face(i))
+    }))
+}
+
+/// Apply a classic face without losing the editable Decal's identity or
+/// leaving a stale modern texture alias that would win on save.
+pub(crate) fn set_classic_face(doc: &mut doc::Document, model: Ref, texture: String) {
+    let Some(head) = child_named(doc, model, "Head") else { return };
+    let face = match child_named(doc, head, "face") {
+        Some(r) if doc.dom.get_by_ref(r).is_some_and(|i| i.class == "Decal") => r,
+        Some(_) => return,
+        None => doc.dom.insert(head, InstanceBuilder::new("Decal").with_name("face")),
+    };
+    if let Some(decal) = doc.dom.get_by_ref_mut(face) {
+        for alias in ["TextureContent", "ColorMapContent", "ColorMap"] {
+            decal.properties.remove(&ustr(alias));
+        }
+        decal.properties.insert(ustr("Texture"), Variant::ContentId(ContentId::from(texture)));
+        decal.properties.insert(ustr("Face"), Variant::Enum(Enum::from_u32(5)));
+    }
+    doc.mark_tree(face);
+}
+
 /// Puts a look's clothing, face and accessories on a character model.
 pub fn dress(doc: &mut doc::Document, model: Ref, look: &AvatarLook) {
     let no_face = put_on_body(doc, model, look);
@@ -942,19 +976,8 @@ pub fn dress(doc: &mut doc::Document, model: Ref, look: &AvatarLook) {
         add(doc, "Shirt", "ShirtTemplate", &look.shirt);
         add(doc, "Pants", "PantsTemplate", &look.pants);
         add(doc, "ShirtGraphic", "Graphic", &look.tshirt);
-        let face = look.face.as_ref().filter(|_| !no_face);
-        if let (Some(face), Some(head)) = (face, doc.find_named(model, "Head")) {
-            // A face the rig already has (Roblox's default) is replaced.
-            if let Some(old) = doc.find_named(head, "face") {
-                doc.dom.destroy(old);
-            }
-            doc.dom.insert(
-                head,
-                InstanceBuilder::new("Decal")
-                    .with_name("face")
-                    .with_property("Texture", Content::from(face.clone()))
-                    .with_property("Face", Enum::from_u32(5)),
-            );
+        if let Some(face) = look.face.as_ref().filter(|_| !no_face && allows_classic_face(doc, model)) {
+            set_classic_face(doc, model, face.clone());
         }
         let r15 = child_named(doc, model, "UpperTorso").is_some();
         let head_scale = if r15 {
@@ -1742,8 +1765,8 @@ fn put_on_r15_head(
 /// Swaps the character's body parts for the avatar's body part packages
 /// and head, as Roblox does: R6 gets each package's CharacterMesh (and the
 /// head's SpecialMesh); R15 parts take the package MeshPart's mesh, size,
-/// attachments and cage, then the joints are re-seated. True when the head
-/// carries no face of its own (a dynamic head's "NoFace" tag).
+/// attachments and cage, then the joints are re-seated. True when a dynamic
+/// head or a NoFace mesh must suppress the separate classic decal.
 fn put_on_body(doc: &mut doc::Document, model: Ref, look: &AvatarLook) -> bool {
     put_on_body_packages(doc, model, look.body_parts.iter().chain(look.head.iter()).map(Vec::as_slice), look)
 }
@@ -1826,11 +1849,7 @@ pub fn put_on_body_packages<'a>(doc: &mut doc::Document, model: Ref, packages: i
                 for o in old {
                     doc.dom.destroy(o);
                 }
-                let tagged_no_face = pkg.get_by_ref(sm).is_some_and(|i| {
-                    matches!(i.properties.get(&ustr("Tags")),
-                        Some(Variant::Tags(t)) if t.iter().any(|t| t == "NoFace"))
-                });
-                if tagged_no_face {
+                if pkg.get_by_ref(sm).is_some_and(tagged_no_face) {
                     no_face = true;
                     if let Some(face) = child_named(doc, head, "face") {
                         doc.dom.destroy(face);
@@ -1870,7 +1889,13 @@ pub fn put_on_body_packages<'a>(doc: &mut doc::Document, model: Ref, packages: i
                 let Some(dst) = child_named(doc, model, &src.name) else {
                     continue;
                 };
-                put_on_r15_part(doc, &mut pkg, p, dst, look);
+                // Bundled heads need the same FaceControls and mesh replacement
+                // as a standalone avatar_meshpart_head, including on fallback rigs.
+                if src.name == "Head" {
+                    no_face |= put_on_r15_head(doc, &mut pkg, p, dst, look);
+                } else {
+                    put_on_r15_part(doc, &mut pkg, p, dst, look);
+                }
                 changed_r15 = true;
             }
         }
@@ -2069,6 +2094,7 @@ fn put_on_r15_part(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rbx_dom_weak::types::Content;
 
     #[test]
     fn reads_clothing_template_from_a_model() {

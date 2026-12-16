@@ -69,6 +69,13 @@ function boundedPlace(data) {
   return false;
 }
 
+// A touchscreen laptop with a primary mouse must keep normal right-drag
+// controls. iPads can report a desktop UA when a trackpad is connected.
+function touchPrimary(nav, coarse) {
+  return nav.maxTouchPoints > 0 && (coarse || /iPhone|iPad|iPod|Android/.test(nav.userAgent) ||
+    (nav.platform === 'MacIntel' && nav.maxTouchPoints > 1));
+}
+
 function installPointerLock() {
   let wanted = false;
   let dx = 0;
@@ -172,6 +179,8 @@ async function boot(origin, isolated) {
     if (desktop) {
       canvas.addEventListener('webglcontextlost', () => fail('GPU connection lost. Reopen the preview.'), {once: true});
     }
+    const touch = touchPrimary(navigator, matchMedia('(pointer: coarse)').matches);
+    if (touch) document.body.classList.add('touch');
     await player.start(canvas, () => {
       audio.stopAll();
       reply('stopped');
@@ -185,7 +194,7 @@ async function boot(origin, isolated) {
       return true;
     }, id => {
       if (!failed && loaded) post({channel, type: 'missingAsset', id});
-    });
+    }, touch);
     if (desktop && !renderer) {
       player.destroy();
       player.free();

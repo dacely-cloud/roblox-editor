@@ -389,6 +389,49 @@ mod tests {
     use rbx_dom_weak::InstanceBuilder;
     use rustudio_core::doc::Document;
 
+    #[test]
+    fn face_reset_restores_the_classic_decal_and_preserves_dynamic_art() {
+        let mut d = Document::new_place();
+        let sss = d.find_child(d.dom.root_ref(), "ServerScriptService").unwrap();
+        let script = d.dom.insert(
+            sss,
+            InstanceBuilder::new("Script").with_property(
+                "Source",
+                r#"
+local char = Instance.new("Model", workspace)
+local head = Instance.new("Part", char)
+head.Name = "Head"
+local hum = Instance.new("Humanoid", char)
+hum.RigType = Enum.HumanoidRigType.R6
+local face = Instance.new("Decal", head)
+face.Name = "face"
+face.Texture = "rbxassetid://9001"
+local desc = Instance.new("HumanoidDescription")
+hum:ApplyDescription(desc)
+assert(face.Texture == "rbxassetid://9001")
+hum:ApplyDescriptionReset(desc)
+assert(head.face == face and face.Texture == "rbxasset://textures/face.png")
+assert(face.Face == Enum.NormalId.Front)
+Instance.new("FaceControls", head)
+face.Texture = "rbxassetid://9002"
+hum:ApplyDescriptionReset(desc)
+assert(head.face == face and face.Texture == "rbxassetid://9002")
+print("face-pass")
+"#
+                .to_string(),
+            ),
+        );
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.run_script(script);
+        for _ in 0..20 {
+            rt.step(1.0 / 60.0);
+        }
+        let out = rt.leave().output;
+        assert!(out.iter().any(|(_, t)| t.contains("face-pass")), "{out:?}");
+    }
+
     /// OutfitChanged fires once per apply on each body part a removed Shirt /
     /// Pants covered, and on nothing when an apply leaves the clothing alone.
     #[test]

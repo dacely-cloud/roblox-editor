@@ -1,0 +1,82 @@
+<roblox version="4">
+  <Item class="Workspace" referent="ws">
+    <Properties><string name="Name">Workspace</string></Properties>
+    <Item class="Part" referent="floor">
+      <Properties>
+        <string name="Name">Baseplate</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame">
+          <X>0</X><Y>-2</Y><Z>0</Z>
+          <R00>1</R00><R01>0</R01><R02>0</R02>
+          <R10>0</R10><R11>1</R11><R12>0</R12>
+          <R20>0</R20><R21>0</R21><R22>1</R22>
+        </CoordinateFrame>
+        <Vector3 name="size"><X>512</X><Y>4</Y><Z>512</Z></Vector3>
+      </Properties>
+    </Item>
+    <Item class="SpawnLocation" referent="spawn">
+      <Properties>
+        <string name="Name">Spawn</string>
+        <bool name="Anchored">true</bool>
+        <Vector3 name="size"><X>8</X><Y>1</Y><Z>8</Z></Vector3>
+      </Properties>
+    </Item>
+  </Item>
+  <Item class="StarterPlayer" referent="players">
+    <Properties>
+      <string name="Name">StarterPlayer</string>
+      <token name="GameSettingsAvatar">0</token>
+      <bool name="LoadCharacterAppearance">false</bool>
+    </Properties>
+    <Item class="StarterPlayerScripts" referent="scripts">
+      <Item class="LocalScript" referent="mobile">
+        <Properties>
+          <string name="Name">MobileSignals</string>
+          <ProtectedString name="Source"><![CDATA[
+            local player = game.Players.LocalPlayer
+            local pg = player:WaitForChild("PlayerGui")
+            local gui = Instance.new("ScreenGui")
+            gui.DisplayOrder, gui.IgnoreGuiInset, gui.ResetOnSpawn = 100, true, false
+            gui.Parent = pg
+            local signals = {}
+            for i = 1, 5 do
+                local f = Instance.new("Frame")
+                f.Position = UDim2.fromOffset(140 + (i-1)*64, 80)
+                f.Size = UDim2.fromOffset(48, 40)
+                f.BackgroundColor3 = Color3.new(1,0,0)
+                f.Parent = gui
+                signals[i] = f
+            end
+            local function mark(i)
+                if signals[i] then
+                    signals[i].BackgroundColor3 = Color3.new(0,1,0)
+                    signals[i] = nil
+                end
+            end
+            local char = player.Character or player.CharacterAdded:Wait()
+            local root = char:WaitForChild("HumanoidRootPart")
+            local hum = char:WaitForChild("Humanoid")
+            task.wait(0.35)
+            if not game:GetService("UserInputService").TouchEnabled then return end
+            if not pg:FindFirstChild("JumpButton", true) or not pg:FindFirstChild("ThumbstickKnob", true) then return end
+            local start = root.Position
+            local look
+            mark(1)
+            game:GetService("RunService").Heartbeat:Connect(function()
+                local d = root.Position - start
+                if not look and d.X*d.X + d.Z*d.Z > 1 then
+                    -- Sample after the client's follow camera acquired the spawned character.
+                    look = workspace.CurrentCamera.CFrame.LookVector
+                    mark(2)
+                end
+                if look and hum.MoveDirection.Magnitude > 0.1 then
+                    if look:Dot(workspace.CurrentCamera.CFrame.LookVector) < 0.95 then mark(3) end
+                    if d.Y > 1 then mark(4) end
+                elseif look and hum.MoveDirection.Magnitude < 0.01 then mark(5) end
+            end)
+          ]]></ProtectedString>
+        </Properties>
+      </Item>
+    </Item>
+  </Item>
+</roblox>

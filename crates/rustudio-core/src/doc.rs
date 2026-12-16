@@ -5980,17 +5980,37 @@ pub fn lighting_time_twin(class: &str, name: &str, value: &Variant) -> Option<(&
     }
 }
 
-/// The palette BrickColor closest to an sRGB triple.
-pub fn nearest_brick(rgb: [u8; 3]) -> rbx_dom_weak::types::BrickColor {
+/// The complete sparse BrickColor number space in ascending order, distinct
+/// from BrickColor.palette's 128 UI choices. Resolve each swatch only once.
+pub fn brick_color_swatches() -> &'static [(rbx_dom_weak::types::BrickColor, Color3uint8)] {
     use rbx_dom_weak::types::BrickColor;
-    (1u16..=1032)
-        .filter_map(BrickColor::from_number)
-        .min_by_key(|b| {
-            let c = b.to_color3uint8();
-            let d = |x: u8, y: u8| (x as i32 - y as i32).pow(2);
-            d(rgb[0], c.r) + d(rgb[1], c.g) + d(rgb[2], c.b)
-        })
-        .unwrap_or(BrickColor::MediumStoneGrey)
+    static COLORS: std::sync::LazyLock<Vec<(BrickColor, Color3uint8)>> = std::sync::LazyLock::new(|| {
+        (1..=1032u16)
+            .filter_map(BrickColor::from_number)
+            .map(|b| (b, b.to_color3uint8()))
+            .collect()
+    });
+    &COLORS
+}
+
+/// Match Part.BrickColor in Luau: byte L1 distance, lowest number on ties
+/// (roblox-engine-emulator). The original RGB remains the saved Color.
+pub fn nearest_brick(rgb: [u8; 3]) -> rbx_dom_weak::types::BrickColor {
+    let mut best = rbx_dom_weak::types::BrickColor::MediumStoneGrey;
+    let mut best_dist = u16::MAX;
+    for &(b, c) in brick_color_swatches() {
+        let dist = u16::from(rgb[0].abs_diff(c.r))
+            + u16::from(rgb[1].abs_diff(c.g))
+            + u16::from(rgb[2].abs_diff(c.b));
+        if dist < best_dist {
+            if dist == 0 {
+                return b;
+            }
+            best = b;
+            best_dist = dist;
+        }
+    }
+    best
 }
 
 fn color_rgb_of(v: &Variant) -> Option<[u8; 3]> {

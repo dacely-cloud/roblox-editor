@@ -4,6 +4,7 @@ local UserInputService = game:GetService("UserInputService")
 
 local player = Players.LocalPlayer
 if not player then return end
+installTouchControls(player, UserInputService)
 
 local function declareFields(cs)
 	cs:AddVector3Field("Move", Vector3.zero, 1)
@@ -63,6 +64,7 @@ RunService:BindToRenderStep("ServerAuthorityInput", Enum.RenderPriority.Input.Va
 	if not cs then return end
 	ensureDeclared(cs)
 	local mx, my = readMove2D()
+	mx, my = mx + touchX, my + touchY
 	local cam = workspace.CurrentCamera
 	local look = Vector3.new(0, 0, -1)
 	if cam then
@@ -79,7 +81,7 @@ RunService:BindToRenderStep("ServerAuthorityInput", Enum.RenderPriority.Input.Va
 	end
 	cs:UpdateFields({
 		Move = moveWorld,
-		Jump = readJump(),
+		Jump = readTouchJump() or readJump(),
 		RotateToLookDirection = false,
 		LookDirection = look,
 	})

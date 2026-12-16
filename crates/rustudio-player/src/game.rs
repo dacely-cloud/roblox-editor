@@ -134,6 +134,8 @@ pub struct Game {
     pub render_state: Option<egui_wgpu::RenderState>,
     pub renderer: Option<Box<Renderer>>,
     pub(crate) automatic_quality: rustudio_render::quality::Automatic,
+    /// Manual graphics selection belongs to the preview window, across Play/Stop.
+    pub(crate) preview_quality: Option<rustudio_render::quality::Profile>,
     pub(crate) quality_frame_at: Option<(rustudio_core::time::Instant, bool)>,
     pub(crate) quality_cpu_ms: f32,
     /// The document's Highlights, kept from its change journal (viewport.rs).
@@ -511,6 +513,7 @@ impl Game {
             render_state,
             renderer,
             automatic_quality,
+            preview_quality: None,
             quality_frame_at: None,
             quality_cpu_ms: 0.0,
             highlight_index: None,

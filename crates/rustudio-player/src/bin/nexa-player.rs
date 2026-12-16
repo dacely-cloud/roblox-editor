@@ -21,6 +21,8 @@ mod gpu;
 #[cfg(test)]
 #[path = "nexa_player/models.rs"]
 mod models;
+#[path = "nexa_player/pacing.rs"]
+mod pacing;
 #[path = "nexa_player/place.rs"]
 mod place;
 #[path = "nexa_player/updates.rs"]
@@ -145,6 +147,7 @@ struct Preview {
     context: egui::Context,
     started: Instant,
     last_frame: Instant,
+    pacing: pacing::FramePacer,
     ready: Arc<AtomicBool>,
     failed: bool,
 }
@@ -176,6 +179,7 @@ impl Preview {
             context: cc.egui_ctx.clone(),
             started: now,
             last_frame: now,
+            pacing: pacing::FramePacer::default(),
             ready,
             failed: false,
         }
@@ -269,6 +273,14 @@ impl Preview {
 
 impl eframe::App for Preview {
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        // Once per redraw, even if egui needs multiple layout passes.
+        // An early input-driven redraw still gets its complete input batch.
+        if raw.viewport().visible() != Some(false) && !raw.viewport().close_requested() {
+            let waited = self.pacing.begin();
+            if let Some(time) = &mut raw.time {
+                *time += waited.as_secs_f64();
+            }
+        }
         raw.dropped_files.clear();
         raw.hovered_files.clear();
         if self.game.play_game_input() && ctx.memory(|m| m.focused().is_none()) {
@@ -329,7 +341,12 @@ impl eframe::App for Preview {
             }
         }
         if game.is_playing() || !self.ready.load(Ordering::Acquire) {
-            self.context.request_repaint();
+            // egui subtracts predicted_dt from request_repaint_after. Ask
+            // winit to wake at our deadline, allowing input while waiting.
+            let predicted = self.context.input(|i| i.predicted_dt);
+            self.context.request_repaint_after(
+                self.pacing.remaining(Instant::now()) + std::time::Duration::from_secs_f32(predicted),
+            );
         }
     }
 

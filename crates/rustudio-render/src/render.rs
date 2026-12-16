@@ -7726,8 +7726,11 @@ impl Renderer {
         queue: &wgpu::Queue,
         maps: &std::sync::Arc<crate::matpack::Maps>,
     ) -> i32 {
-        if let Some(l) = self.materials.layers.get(&maps.pack) {
-            return *l as i32;
+        let previous = self.materials.layers.get(&maps.pack).copied();
+        if let Some(layer) = previous {
+            if std::sync::Arc::ptr_eq(&self.materials.cpu[layer as usize], maps) {
+                return layer as i32;
+            }
         }
         let Some(pixels) = maps.pixels() else {
             crate::matpack::request_pixels(maps);
@@ -7741,14 +7744,19 @@ impl Renderer {
             return -1;
         }
         self.material_uploads += 1;
+        // A just-arrived built-in map replaces its temporary pixels even if
+        // the draw list and the GPU layer number are unchanged.
+        if let Some(layer) = previous {
+            self.materials.cpu[layer as usize] = maps.clone();
+            self.materials.upload(queue, layer, &pixels);
+            maps.release_pixels();
+            return layer as i32;
+        }
         let layer = self.materials.cpu.len() as u32;
         self.materials.cpu.push(maps.clone());
         self.materials.layers.insert(maps.pack, layer);
         let low_vram = crate::gpu_caps::is_low_vram_global();
-        let target_size = if rustudio_core::offline::enabled() {
-            // Generated material packs contain just the preview mip range.
-            crate::matpack::PREVIEW_SIZE.min(crate::matpack::LAYER_SIZE)
-        } else if cfg!(any(target_os = "ios", target_os = "android")) {
+        let target_size = if cfg!(any(target_os = "ios", target_os = "android", target_arch = "wasm32")) {
             // iOS already sets matpack::LAYER_SIZE = 512 so CPU decode and GPU arrays match 1:1.
             crate::matpack::LAYER_SIZE
         } else if low_vram {

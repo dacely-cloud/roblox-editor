@@ -517,16 +517,7 @@ fn parse_v3(s: &str) -> Option<Vec3> {
     parse_nums(s, 3).map(|p| Vec3::new(p[0], p[1], p[2]))
 }
 
-/// The palette BrickColor closest to a colour.
-pub(crate) fn nearest_brick(rgb: [u8; 3]) -> BrickColor {
-    (1..=1032u16)
-        .filter_map(BrickColor::from_number)
-        .min_by_key(|b| {
-            let c = rustudio_render::scene::brick_rgb(*b);
-            (0..3).map(|i| (c[i] as i32 - rgb[i] as i32).pow(2)).sum::<i32>()
-        })
-        .unwrap_or(BrickColor::MediumStoneGrey)
-}
+pub(crate) use rustudio_core::doc::nearest_brick;
 
 /// The BrickColor whose colour this exactly is (Studio adds its name).
 fn brick_name(rgb: [u8; 3]) -> Option<String> {

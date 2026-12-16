@@ -112,6 +112,100 @@ fn creates_edits_imports_and_saves_without_playing() {
 }
 
 #[test]
+fn new_material_and_avatar_defaults_survive_both_place_formats() {
+    use rbx_dom_weak::types::{BrickColor, Color3uint8, Variant};
+    use rustudio_core::doc::{use_2022_materials, Document};
+
+    let tmp = Scratch::new("materials");
+    let binary = tmp.0.join("scene.rbxl");
+    let xml = tmp.0.join("scene.rbxlx");
+    // The active Studio table supplies Grass, including after a reload.
+    let check = r#"
+        assert(workspace.Terrain:GetMaterialColor(Enum.Material.Grass) == Color3.fromRGB(111,126,62))
+        assert(workspace.Tint.Color == Color3.fromRGB(255,85,0))
+        assert(workspace.Tint.BrickColor.Number == 1004)
+    "#;
+    let create = r#"
+        local tint = Instance.new("Part", workspace)
+        tint.Name = "Tint"
+        tint.Color = Color3.fromRGB(255,85,0)
+    "#;
+    tmp.run(
+        json!({"output": binary, "script": format!("{create}{check}")}),
+        true,
+    );
+    tmp.run(
+        json!({"input": binary, "output": xml, "script": check}),
+        true,
+    );
+    for path in [&binary, &xml] {
+        let doc =
+            Document::from_place_bytes_owned(fs::read(path).unwrap(), "saved".into()).unwrap();
+        let root = doc.dom.root_ref();
+        let materials = doc.find_child(root, "MaterialService").unwrap();
+        let starter = doc.find_child(root, "StarterPlayer").unwrap();
+        let tint = doc.find_named(doc.workspace().unwrap(), "Tint").unwrap();
+        assert!(use_2022_materials(&doc));
+        assert_eq!(
+            doc.prop(materials, "Use2022Materials"),
+            Some(Variant::Bool(true))
+        );
+        assert_eq!(doc.explicit_avatar_type(), Some(1));
+        assert_eq!(
+            doc.prop(starter, "LoadCharacterAppearance"),
+            Some(Variant::Bool(true))
+        );
+        assert_eq!(
+            doc.prop(tint, "Color"),
+            Some(Variant::Color3uint8(Color3uint8::new(255, 85, 0)))
+        );
+        assert_eq!(
+            doc.prop(tint, "BrickColor"),
+            Some(Variant::BrickColor(BrickColor::ReallyRed))
+        );
+    }
+}
+
+#[test]
+fn reopening_preserves_legacy_materials_r6_and_authored_terrain_colors() {
+    use rbx_dom_weak::types::Variant;
+    use rustudio_core::doc::{use_2022_materials, Document};
+
+    let tmp = Scratch::new("legacy-materials");
+    let legacy = tmp.0.join("legacy.rbxlx");
+    let saved = tmp.0.join("saved.rbxl");
+    fs::write(
+        &legacy,
+        r#"<roblox version="4">
+        <Item class="MaterialService" referent="RBX1"><Properties>
+            <bool name="Use2022MaterialsXml">false</bool>
+        </Properties></Item>
+        <Item class="StarterPlayer" referent="RBX2"><Properties>
+            <token name="GameSettingsAvatar">0</token>
+            <bool name="LoadCharacterAppearance">false</bool>
+        </Properties></Item>
+    </roblox>"#,
+    )
+    .unwrap();
+    tmp.run(json!({
+        "input": legacy, "output": saved,
+        "script": "workspace.Terrain:SetMaterialColor(Enum.Material.Grass, Color3.fromRGB(56,70,90))"
+    }), true);
+    let doc = Document::from_place_bytes_owned(fs::read(&saved).unwrap(), "legacy".into()).unwrap();
+    assert!(!use_2022_materials(&doc));
+    assert_eq!(doc.explicit_avatar_type(), Some(0));
+    let starter = doc.find_child(doc.dom.root_ref(), "StarterPlayer").unwrap();
+    assert_eq!(
+        doc.prop(starter, "LoadCharacterAppearance"),
+        Some(Variant::Bool(false))
+    );
+    tmp.run(json!({
+        "input": saved,
+        "script": "assert(workspace.Terrain:GetMaterialColor(Enum.Material.Grass) == Color3.fromRGB(56,70,90))"
+    }), true);
+}
+
+#[test]
 fn errors_leave_destination_intact() {
     let tmp = Scratch::new("fail");
     let path = tmp.0.join("scene.rbxl");
@@ -242,4 +336,23 @@ fn standalone_models_use_the_preview_stage_only_during_play() {
         assert!(result["output"].to_string().contains("mounted"));
         assert_eq!(fs::read(input).unwrap(), original);
     }
+}
+
+#[test]
+fn inspection_ranks_engine_materials_separately_from_user_assets() {
+    let tmp = Scratch::new("packs");
+    let path = tmp.0.join("surfaces.rbxl");
+    let edit = tmp.run(json!({"output":path, "script":r#"
+        for _, surface in {Enum.Material.Slate, Enum.Material.Metal, Enum.Material.Slate} do
+            local p = Instance.new("Part", workspace)
+            p.Material = surface
+        end
+    "#}), true);
+    assert!(edit.get("materialPacks").is_none());
+    let inspection = tmp.run(json!({"input": path}), true);
+    let packs = inspection["materialPacks"].as_array().unwrap();
+    assert_eq!(packs[0], "130174615834794");
+    assert_eq!(packs[1], "71003343637114");
+    assert_eq!(packs.iter().filter(|id| **id == packs[0]).count(), 1);
+    assert!(inspection.get("assetIds").is_none_or(|ids| ids == &json!([])));
 }

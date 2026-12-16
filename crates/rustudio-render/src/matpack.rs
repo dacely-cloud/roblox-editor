@@ -24,6 +24,7 @@
 //! copies at noise-picked offsets).
 
 mod local_materials;
+pub mod preview;
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -66,7 +67,7 @@ pub const LAYER_SIZE: u32 = 1024;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 pub const LAYER_SIZE: u32 = 512;
 #[cfg(target_arch = "wasm32")]
-pub const LAYER_SIZE: u32 = 128;
+pub const LAYER_SIZE: u32 = 512;
 
 /// Synthetic local pack id for pre-2022 Plastic's `normaldetail.dds` bump map
 /// (and offline fallback when the 2022 Plastic detail pack isn't cached).
@@ -486,6 +487,7 @@ struct Store {
     wanted: Mutex<std::collections::HashSet<u64>>,
     /// Released packs being built again (`request_pixels`).
     rebuilding: Mutex<std::collections::HashSet<u64>>,
+    stale: Mutex<std::collections::HashSet<u64>>,
     wake: Condvar,
     /// Bumped whenever a pack finishes (or fails), so draws are rebuilt.
     generation: AtomicU64,
@@ -611,6 +613,10 @@ async fn build_web_async(pack_id: u64, color: u32) -> Result<Maps, String> {
     let pack = if let Some(p) = rustudio_core::texture_pack::variant_pack(base) {
         p
     } else {
+        if rustudio_core::offline::enabled() && preview::content(base).is_some() {
+            let (found, pixels) = build_pixels(pack_id, color)?;
+            return Ok(Maps::new(pack_id, found, color, pixels));
+        }
         let xml = ensure_web_rbx_asset(base).await?;
         rustudio_core::texture_pack::parse_pack(&String::from_utf8_lossy(&xml))
             .map_err(|e| format!("pack {base}: {e}"))?
@@ -637,7 +643,7 @@ async fn build_web_async(pack_id: u64, color: u32) -> Result<Maps, String> {
     let effective = pack_id & !rustudio_core::texture_pack::ACR_BIT;
     let built = build_pixels(effective, color);
     // On mobile browsers, drop the raw PBR sub-texture blobs immediately once
-    // the 128x128 mip chain is built so 4K/1K source maps don't occupy WASM RAM.
+    // the browser mip chain is built so 4K/1K source maps don't occupy WASM RAM.
     if !rustudio_core::offline::enabled() && rustudio_core::rustudio_settings::mobile_ui() {
         for id in sub_ids {
             rustudio_core::studio_vfs::remove_rbx_asset(id);
@@ -703,6 +709,7 @@ fn store() -> &'static Store {
             queue: Mutex::new(VecDeque::new()),
             wanted: Mutex::new(Default::default()),
             rebuilding: Mutex::new(Default::default()),
+            stale: Mutex::new(Default::default()),
             wake: Condvar::new(),
             generation: AtomicU64::new(0),
         }
@@ -835,6 +842,10 @@ fn lookup(pack: u64, color: u32, keep: bool) -> Lookup {
     let e = e(0, pack, 0, color, 0);
     let s = store();
     let mut states = s.states.lock().expect("material states");
+    if rustudio_core::offline::enabled() && !matches!(states.get(&pack), Some(State::Pending))
+        && s.stale.lock().expect("material refresh").remove(&pack) {
+        states.remove(&pack);
+    }
     match states.get(&e.pack) {
         Some(State::Ready(m)) => Lookup::Ready(m.clone()),
         Some(State::Pending) => {
@@ -993,6 +1004,15 @@ fn build_pixels(pack_id: u64, color: u32) -> Result<([bool; 5], Pixels), String>
             pixel[3] = *height;
         }
         return Ok((found, terrain));
+    }
+    let base = pack_id & !rustudio_core::texture_pack::ACR_BIT;
+    if rustudio_core::offline::enabled() && preview::standard(base) {
+        if let Some(data) = preview::content(base) {
+            return preview::decode(base, &data);
+        }
+        if base != pack_id {
+            return build_pixels(base, color);
+        }
     }
     if pack_id & rustudio_core::texture_pack::ACR_BIT != 0 {
         // Studio's own terrain textures, else the pack's maps.
@@ -1470,8 +1490,8 @@ pub fn ktx2_levels_2d(d: &[u8]) -> Result<Vec<(u32, u32, Vec<u8>)>, String> {
         u32_at(40)?.max(1),
         u32_at(44)?,
     );
-    if width == 0 {
-        return Err("short KTX2".into());
+    if width == 0 || width > 8192 || height > 8192 || levels > width.max(height).ilog2() + 1 {
+        return Err("KTX2 dimensions out of range".into());
     }
     let block: fn(&[u8], &mut [[u8; 4]; 16]) = match format {
         131 | 132 => bc1_block,
@@ -1482,8 +1502,14 @@ pub fn ktx2_levels_2d(d: &[u8]) -> Result<Vec<(u32, u32, Vec<u8>)>, String> {
     let stride = if format <= 134 { 8 } else { 16 };
     let mut out = Vec::new();
     for l in 0..levels as usize {
-        let (off, len, raw) = (u64_at(80 + l * 24)? as usize, u64_at(88 + l * 24)? as usize, u64_at(96 + l * 24)? as usize);
-        let blob = d.get(off..off + len).ok_or("short KTX2 level")?;
+        let offset = |index| usize::try_from(u64_at(index + l * 24)?).map_err(|_| "KTX2 level too large");
+        let (off, len, raw) = (offset(80)?, offset(88)?, offset(96)?);
+        let end = off.checked_add(len).ok_or("invalid KTX2 range")?;
+        let blob = d.get(off..end).ok_or("short KTX2 level")?;
+        let blocks = |size: u32| (size >> l).max(1).div_ceil(4) as usize;
+        if raw != blocks(width) * blocks(height) * stride || (scheme == 0 && len != raw) {
+            return Err("invalid KTX2 block count".into());
+        }
         let data = match scheme {
             0 => blob.to_vec(),
             2 => zstd::bulk::decompress(blob, raw).map_err(|e| format!("KTX2 zstd: {e}"))?,
@@ -1625,6 +1651,11 @@ fn acr_level(levels: &[(u32, Vec<u8>)], size: u32) -> Vec<u8> {
 fn build_acr(pack: u64) -> Result<([bool; 5], Pixels), String> {
     let reps = (0..3).map(|i| acr_bytes(pack, i).and_then(|b| ktx2_levels(&b)))
         .collect::<Result<Vec<_>, _>>()?;
+    combine_acr(pack, &reps)
+}
+
+type ColorMip = (u32, Vec<u8>);
+fn combine_acr(pack: u64, reps: &[Vec<ColorMip>]) -> Result<([bool; 5], Pixels), String> {
     let (mut albedo, mut surface, mut height, mut emission_tint) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     // Pre-2022 packs come as YCoCg, 2022 packs as RGB + tint mask.
     let ycocg = rustudio_core::terrain_mat::pre2022_pack(pack);

@@ -135,6 +135,15 @@ pub fn start_asset(id: u64, format: Option<String>) -> u64 {
         let mut g = ASSETS.lock().unwrap_or_else(|e| e.into_inner());
         let j = g.0;
         g.0 += 1;
+        // An offline preview may already have a converted R15 head in its
+        // authorized snapshot. There is no format-conversion service offline.
+        // The caller decodes it as a model and requires a BasePart named Head.
+        if rustudio_core::offline::enabled() && format.as_deref() == Some("avatar_meshpart_head") {
+            if let Some(bytes) = rustudio_core::studio_vfs::read_rbx_asset(id) {
+                g.1.insert(j, Some(Ok((*bytes).clone())));
+                return j;
+            }
+        }
         #[cfg(target_arch = "wasm32")]
         {
             let r = if format.is_none() {

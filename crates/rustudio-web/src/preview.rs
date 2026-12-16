@@ -35,8 +35,15 @@ impl Preview {
         stopped: js_sys::Function,
         check_adapter: js_sys::Function,
         missing: js_sys::Function,
+        touch: bool,
     ) -> Result<(), JsValue> {
-        let (options, _, _) = super::web_options();
+        // This entry point bypasses Studio's device detection. Set the native
+        // touch flag before PlayerScripts first read UserInputService.
+        rustudio_core::rustudio_settings::set_touch_device(touch);
+        let (mut options, _, _) = super::web_options();
+        // eframe schedules on requestAnimationFrame, keeps input live and
+        // suppresses painting in hidden tabs. Limit only this preview.
+        options.max_fps = Some(rustudio_core::mech::NEXA_PREVIEW_FPS);
         self.runner
             .start(
                 canvas.clone(),
@@ -72,7 +79,7 @@ impl Preview {
                     Ok(Box::new(Player {
                         game,
                         canvas,
-                        samples: None,
+                        render_quality: None,
                         stopped,
                         missing,
                         context: cc.egui_ctx.clone(),
@@ -151,7 +158,7 @@ impl Preview {
 
 struct Player {
     canvas: web_sys::HtmlCanvasElement,
-    samples: Option<u32>,
+    render_quality: Option<(u8, u32)>,
     game: Game,
     stopped: js_sys::Function,
     missing: js_sys::Function,
@@ -168,6 +175,7 @@ impl Player {
             self.game.stop_play(&mut ());
         }
         self.game.phys.clear();
+        self.game.reset_preview_touches();
         self.context.request_repaint();
     }
 }
@@ -204,20 +212,25 @@ impl eframe::App for Player {
         if game.is_playing() {
             game.play_tick(&self.context, game.play_step(dt), &mut (), true, false);
             if !game.is_playing() {
+                game.reset_preview_touches();
                 let _ = self.stopped.call0(&JsValue::NULL);
             }
         }
         game.game_keys(&self.context, true);
+        // The HUD is drawn after the scene. Pair this frame's profile with
+        // its actual render target, even when two levels use the same AA.
+        let level = game.quality_profile().map(|profile| profile.level());
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(theme::bg()))
             .show(ui, |ui| game.preview_viewport(ui, self.started, kind));
         // Diagnostics stay on this canvas. Never expose adapter identifiers to the parent.
         let samples = game.renderer.as_ref().and_then(|renderer| renderer.viewport_samples());
-        if samples != self.samples {
-            self.samples = samples;
-            if let (Some(count), Some(profile)) = (samples, game.quality_profile()) {
+        let quality = level.zip(samples);
+        if quality != self.render_quality {
+            self.render_quality = quality;
+            if let Some((level, count)) = quality {
                 let aa = if count > 1 { format!("msaa-{count}") } else { "edge-filter".to_owned() };
-                let _ = self.canvas.set_attribute("data-render-quality", &profile.level().to_string());
+                let _ = self.canvas.set_attribute("data-render-quality", &level.to_string());
                 let _ = self.canvas.set_attribute("data-anti-aliasing", &aa);
             }
         }

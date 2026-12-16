@@ -676,6 +676,8 @@ pub const TERRAIN_FALLBACK_ALBEDO: &[(u8, [u8; 3])] = &[
 ];
 pub const PERF_PLACE: &str = "/tmp/rustudio-place-a/place-a-latest.rbxl"; // main test place: the latest Place A build saved from offline Studio (opened read-only)
 pub const PERF_PLACE_FALLBACK: &str = "/home/user/games/place-b/og.rbxl"; // secondary test place (opened read-only)
+/// Nexa standalone interactive previews only (person's request).
+pub const NEXA_PREVIEW_FPS: u32 = 240;
 pub const PERF_MIN_FPS: f32 = 60.0; // perf check target in Play (person's request)
 pub const SNAP_ON_BY_DEFAULT: bool = false; // Studio opens with move and rotate snapping unticked
 /// Model tab Collisions / Join Surfaces as a fresh Studio has them (the

@@ -74,6 +74,16 @@ local COLORS = {
 	RightLegColor = { "Right Leg", "RightUpperLeg", "RightLowerLeg", "RightFoot" },
 }
 
+-- The isolated player's original guest outfit is not an accessory the game
+-- added. A supplied description replaces those visual meshes before scaling.
+-- Check the generated IDs, not just names shared with user-created items.
+local function guest_mesh(part, id)
+	local mesh = part and part:FindFirstChild("Mesh")
+	if mesh and mesh:IsA("SpecialMesh") and mesh.MeshId == id then
+		return mesh
+	end
+end
+
 local function apply_colors(char, d)
 	local bc = char:FindFirstChildOfClass("BodyColors")
 	if bc == nil then
@@ -87,6 +97,8 @@ local function apply_colors(char, d)
 		for _, n in parts do
 			local p = char:FindFirstChild(n)
 			if p and p:IsA("BasePart") then
+				local mesh = guest_mesh(p, "rbxtemp://rustudio/avatar/guest-body.mesh")
+				if mesh then mesh:Destroy() end
 				p.Color = c
 			end
 		end
@@ -402,29 +414,41 @@ local OUTFIT_PARTS = {
 	Pants = { "Torso", "UpperTorso", "LowerTorso", "Left Leg", "Right Leg", "LeftUpperLeg", "LeftLowerLeg", "LeftFoot", "RightUpperLeg", "RightLowerLeg", "RightFoot" },
 }
 
-local function set_face(char, id, old_id, reset)
+local function set_face(char, id, old_id, reset, fresh)
 	local head = char:FindFirstChild("Head")
-	if head == nil or (id == old_id and not reset) then
+	if head == nil or (id == old_id and not reset and not fresh[head]) then
 		return
 	end
+	-- A dynamic head may have its own decal. Leave its art and controls intact.
+	local mesh = head:FindFirstChildOfClass("SpecialMesh")
+	if head:FindFirstChildOfClass("FaceControls") or (mesh and game:GetService("CollectionService"):HasTag(mesh, "NoFace")) then
+		return
+	end
+	local face = head:FindFirstChild("face")
+	if face and (face.ClassName ~= "Decal" or (fresh[head] and id == 0)) then
+		return
+	end
+	local texture
 	if id == 0 then
-		return
-	end
-	local m = load(id)
-	local src = first(m, "Decal")
-	if src then
-		local face = head:FindFirstChild("face")
-		if face == nil then
-			face = Instance.new("Decal")
-			face.Name = "face"
-			face.Face = Enum.NormalId.Front
-			face.Parent = head
+		texture = "rbxasset://textures/face.png"
+	else
+		local m = load(id)
+		local src = first(m, "Decal")
+		texture = src and src.Texture
+		if m then
+			m:Destroy()
 		end
-		face.Texture = src.Texture
+		if not texture or texture == "" or head.Parent ~= char then
+			return
+		end
 	end
-	if m then
-		m:Destroy()
+	if not face then
+		face = Instance.new("Decal")
+		face.Name = "face"
 	end
+	face.Face = Enum.NormalId.Front
+	face.Texture = texture
+	if not face.Parent then face.Parent = head end
 end
 
 -- Humanoid:AddAccessory's attachment: the handle's attachment welded to the
@@ -575,7 +599,7 @@ local function apply(self, d, reset, name)
 			fire(p, "OutfitChanged")
 		end
 	end
-	set_face(char, desc.Face, base.Face, reset)
+	set_face(char, desc.Face, base.Face, reset, fresh)
 
 	-- Accessories: drop the ones the old description had (all of them on a
 	-- reset) that the new one doesn't, add the new ones.
@@ -594,7 +618,8 @@ local function apply(self, d, reset, name)
 			local k = id and (tostring(id) .. (acc:GetAttribute("RustudioLayered") and "L" or "R"))
 			if k and want[k] then
 				present[k] = acc
-			elseif reset or (k and had[k]) then
+			elseif reset or (k and had[k]) or (acc.Name == "Side Sweep"
+				and guest_mesh(acc:FindFirstChild("Handle"), "rbxtemp://rustudio/avatar/guest-hair.mesh")) then
 				acc:Destroy()
 			end
 		end

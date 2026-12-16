@@ -193,6 +193,28 @@ fn place_uses_the_client_hud_and_routes_escape_to_the_game_menu() {
         let _ = ctx.run_ui(raw, |_| game.game_keys(&ctx, true));
         assert_eq!(game.play.as_ref().unwrap().game.menu_open, open);
     }
+    // The selection belongs to this player rather than the running client.
+    // L20 and L21 request the same samples but are distinct quality profiles.
+    use egui::Key;
+    assert_eq!(game.quality_profile().unwrap().level(), 21);
+    for (key, expected) in [
+        (Key::F10, 21),
+        (Key::ArrowLeft, 20),
+        (Key::Home, 1),
+        (Key::ArrowLeft, 1),
+        (Key::ArrowRight, 2),
+        (Key::End, 21),
+        (Key::ArrowRight, 21),
+        (Key::ArrowLeft, 20),
+    ] {
+        assert!(game.game_menu_keys(&[key]));
+        assert_eq!(game.quality_profile().unwrap().level(), expected);
+    }
     game.stop_play(&mut ());
     assert!(!game.play_game_input());
+    assert_eq!(game.quality_profile().unwrap().level(), 20);
+    preview::start(&mut game, kind);
+    assert!(game.is_playing());
+    assert_eq!(game.quality_profile().unwrap().level(), 20);
+    game.stop_play(&mut ());
 }

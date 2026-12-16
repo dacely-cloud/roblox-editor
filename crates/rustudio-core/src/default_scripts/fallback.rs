@@ -8,6 +8,7 @@ use super::{child_named, script, Document, InstanceBuilder, Variant};
 /// and provides a basic follow camera while `CameraType == Custom`.
 const FALLBACK_PLAYER_MODULE: &str = concat!(
     include_str!("follow_camera.luau"),
+    include_str!("touch_controls.luau"),
     include_str!("player_module.luau"),
 );
 
@@ -187,6 +188,7 @@ end, Enum.StepFrequency.Hz60, 100)
 
 const SA_FALLBACK_CLIENT: &str = concat!(
     include_str!("follow_camera.luau"),
+    include_str!("touch_controls.luau"),
     include_str!("server_authority_client.luau"),
 );
 

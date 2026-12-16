@@ -994,6 +994,13 @@
    "source": "Roblox Studio (offline Studio) Output on og.rbxl: \"You must publish this place to the web to access DataStore.\""
   },
   {
+   "name": "Nexa interactive preview frame target and limit",
+   "group": "performance",
+   "value": 240,
+   "unit": "fps",
+   "source": "person's request"
+  },
+  {
    "name": "perf check target",
    "group": "performance",
    "value": 60,

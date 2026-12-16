@@ -1306,40 +1306,19 @@ pub fn nearest_brick_f32(rgb: [f32; 3]) -> BrickColor {
     let unit = 1.0f32 / 255.0;
     let mut best_dist = f32::INFINITY;
     let mut best = BrickColor::from_number(194).expect("medium stone grey");
-    for n in 1..=1032u16 {
-        if let Some(b) = BrickColor::from_number(n) {
-            let c = b.to_color3uint8();
-            let dist = (rgb[0] - f32::from(c.r) * unit).abs()
-                + (rgb[1] - f32::from(c.g) * unit).abs()
-                + (rgb[2] - f32::from(c.b) * unit).abs();
-            if dist < best_dist {
-                best_dist = dist;
-                best = b;
-            }
+    for &(b, c) in doc::brick_color_swatches() {
+        let dist = (rgb[0] - f32::from(c.r) * unit).abs()
+            + (rgb[1] - f32::from(c.g) * unit).abs()
+            + (rgb[2] - f32::from(c.b) * unit).abs();
+        if dist < best_dist {
+            best_dist = dist;
+            best = b;
         }
     }
     best
 }
 
-/// The BrickColor closest to an RGB colour (how Roblox derives BrickColor from Color).
-pub fn nearest_brick(rgb: [u8; 3]) -> BrickColor {
-    // Part.BrickColor from Color3uint8: exact integer byte L1 distance in number order
-    // (credit: roblox-engine-emulator).
-    let (r, g, b) = (i32::from(rgb[0]), i32::from(rgb[1]), i32::from(rgb[2]));
-    let mut best_dist = i32::MAX;
-    let mut best = BrickColor::from_number(194).expect("medium stone grey");
-    for n in 1..=1032u16 {
-        if let Some(cand) = BrickColor::from_number(n) {
-            let c = cand.to_color3uint8();
-            let dist = (r - i32::from(c.r)).abs() + (g - i32::from(c.g)).abs() + (b - i32::from(c.b)).abs();
-            if dist < best_dist {
-                best_dist = dist;
-                best = cand;
-            }
-        }
-    }
-    best
-}
+pub use rustudio_core::doc::nearest_brick;
 
 impl UserData for LBrickColor {
     fn inline_tag() -> Option<std::ffi::c_int> {
@@ -5564,6 +5543,40 @@ mod tests {
         lua.load(src)
             .eval()
             .unwrap_or_else(|e| panic!("{src}\n=> {e}"))
+    }
+
+    #[test]
+    fn brick_color_byte_distance_and_number_tiebreak() {
+        // Euclidean distance would choose Flame reddish orange (#193).
+        assert_eq!(nearest_brick([255, 85, 0]), BrickColor::ReallyRed);
+        // Black metallic (#149) and Really black (#1003) are both 30 away.
+        assert_eq!(nearest_brick([27; 3]), BrickColor::BlackMetallic);
+    }
+
+    #[test]
+    #[ignore = "release microbenchmark for 65,536 deterministic RGB values"]
+    fn brick_color_lookup_benchmark() {
+        fn measure<T: Copy>(data: &[T], lookup: fn(T) -> BrickColor) -> u128 {
+            let start = std::time::Instant::now();
+            for &rgb in data {
+                std::hint::black_box(lookup(std::hint::black_box(rgb)));
+            }
+            start.elapsed().as_micros()
+        }
+        let bytes: Vec<_> = (0..65536u32)
+            .map(|i| {
+                let [r, g, b, _] = i.wrapping_mul(0x9e3779b1).to_le_bytes();
+                [r, g, b]
+            })
+            .collect();
+        let floats: Vec<_> = bytes.iter().map(|c| c.map(|b| f32::from(b) / 255.0)).collect();
+        for _ in 0..5 {
+            eprintln!(
+                "BrickColor lookup: byte {} µs, float {} µs",
+                measure(&bytes, nearest_brick),
+                measure(&floats, nearest_brick_f32),
+            );
+        }
     }
 
     /// WCAG contrast as the player computes it: black on white is 21:1, a

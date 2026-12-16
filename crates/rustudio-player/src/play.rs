@@ -39,6 +39,8 @@ use rustudio_render::scene::f32_of;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "play_network.rs"]
 pub(crate) mod network;
+#[path = "guest_avatar.rs"]
+mod guest_avatar;
 #[path = "play_game.rs"]
 pub mod game;
 #[path = "play_drag.rs"]
@@ -3129,7 +3131,7 @@ impl Game {
                 self.setup_client_player(core_scripts);
                 if auto_loads {
                     let player = self.play.as_ref().map_or_else(Ref::none, |s| s.player);
-                    let frames = if self.offline_appearance(player) { mech::NO_WEB_JOIN_APPEARANCE_FRAMES } else { 6 };
+                    let frames = if self.wait_for_unreachable_avatar(player) { mech::NO_WEB_JOIN_APPEARANCE_FRAMES } else { 6 };
                     if let Some(s) = self.play.as_mut() {
                         s.initial_spawn_frames = Some(frames);
                         s.map.set_streaming_await_character(true);
@@ -5538,14 +5540,11 @@ impl Game {
             self.warn("No character: the place has no Workspace to spawn it in");
             return;
         };
-        let (mut rig_type, colors, scales) = self.character_look();
         // StarterPlayer.StarterCharacter: a Model with a Humanoid is cloned
         // as every player's character, without their avatar (as on Roblox).
         let starter = self.starter_character();
-        if let Some((_, r)) = starter {
-            rig_type = r;
-        }
-        let (_, source) = self.rig_choice();
+        let (chosen, source) = self.rig_choice();
+        let rig_type = starter.map_or(chosen, |(_, rig)| rig);
         let rig_name = |r: RigType| if r == RigType::R15 { "R15" } else { "R6" };
         let mut why = format!(
             "Character: {} (from the {})",
@@ -5596,6 +5595,14 @@ impl Game {
                 m
             }
             None => {
+                let appearance = self.takes_appearance(player);
+                let guest = appearance && rig_type == RigType::R15 && self.account.avatar().is_none()
+                    && rustudio_core::offline::enabled() && guest_avatar::allowed(&self.doc, player);
+                let (colors, scales) = if guest {
+                    (guest_avatar::COLORS, rig::Scales::default())
+                } else {
+                    self.character_look(rig_type, appearance)
+                };
                 let m = rig::insert_character(
                     &mut self.doc.dom,
                     ws,
@@ -5642,12 +5649,16 @@ impl Game {
                         "(or says what failed); stop and press Play again after it.",
                     ));
                 }
-                self.dress_character(m);
+                if guest && meshes == 0 {
+                    guest_avatar::dress(&mut self.doc, m);
+                } else {
+                    self.dress_character(m);
+                }
                 // (a load without the appearance has no Body Colors and no
                 // OriginalPosition on the root's RootAttachment: both come
                 // with the appearance; REE rigs.luau R15 body and Dress,
                 // loopback/character_r15, character_r15_motors)
-                if !self.takes_appearance(player) {
+                if !appearance {
                     let colors = self.doc.find_child(m, "BodyColors");
                     let original = named_child(&self.doc, m, "HumanoidRootPart")
                         .and_then(|r| named_child(&self.doc, r, "RootAttachment"))
@@ -6252,16 +6263,15 @@ impl Game {
         (def, RigSource::Default)
     }
 
-    /// Rig type, colours and scales for the next character: the rig from
-    /// [`Self::rig_choice`]; colours and (R15) scales from the signed-in
-    /// avatar when it has been fetched, else the default body's.
-    /// Whether a load of `player`'s character with the web unreachable waits
-    /// for the avatar's appearance and comes as its stand-in: no
-    /// StarterCharacter, the player and StarterPlayer loading the appearance
-    /// (CanLoadCharacterAppearance, LoadCharacterAppearance), an R15 rig
-    /// (REE server.luau Load, R.AppearanceWait; loopback/character_appearance_offline).
-    fn offline_appearance(&self, player: Ref) -> bool {
-        rustudio_core::assets::offline() && self.rig_choice().0 == RigType::R15 && self.takes_appearance(player)
+    /// Emulate Studio's failed web lookup only in Studio offline mode
+    /// (REE server.luau R.AppearanceWait, loopback/character_appearance_offline).
+    /// Nexa's isolated player loads its guest entirely locally. Use the normal
+    /// spawn countdown so PlayerAdded and PlayerScripts still run first.
+    fn wait_for_unreachable_avatar(&self, player: Ref) -> bool {
+        !rustudio_core::offline::enabled()
+            && rustudio_core::assets::offline()
+            && self.rig_choice().0 == RigType::R15
+            && self.takes_appearance(player)
     }
 
     fn use_starter_humanoid(&mut self, m: Ref) {
@@ -6318,20 +6328,9 @@ impl Game {
             && !sp.is_some_and(|sp| matches!(d.prop(sp, "LoadCharacterAppearance"), Some(Variant::Bool(false))))
     }
 
-    fn character_look(&self) -> (RigType, rig::BodyColors, rig::Scales) {
-        let (rig, _) = self.rig_choice();
-        // (the web unreachable: a blank description's body in the classic
-        // colours, head and arms Bright yellow, torso Bright blue, legs Br.
-        // yellowish green; REE server.luau R.AppearanceOf)
-        let player = self.play.as_ref().map_or_else(Ref::none, |p| p.player);
-        if self.account.avatar().is_none() && player.is_some() && self.offline_appearance(player) {
-            let (yellow, blue, green) = ([245, 205, 48], [13, 105, 172], [164, 189, 71]);
-            let colors = rig::BodyColors { head: yellow, torso: blue, left_arm: yellow, right_arm: yellow, left_leg: green, right_leg: green };
-            return (rig, colors, rig::Scales::default());
-        }
+    fn character_look(&self, rig: RigType, appearance: bool) -> (rig::BodyColors, rig::Scales) {
         match self.account.avatar() {
             Some(a) => (
-                rig,
                 a.colors,
                 if rig == RigType::R15 {
                     a.scales
@@ -6339,8 +6338,11 @@ impl Game {
                     rig::Scales::default()
                 },
             ),
+            // Studio without the web keeps its measured classic palette.
+            None if appearance && rustudio_core::assets::offline() => {
+                (rig::BodyColors::default(), rig::Scales::default())
+            }
             None => (
-                rig,
                 if rig == RigType::R15 {
                     rig::BodyColors {
                         head: [163, 162, 165],

@@ -100,6 +100,8 @@ pub fn kind_from_name(name: &str) -> Result<DocKind, Error> {
 #[derive(Default)]
 pub(crate) struct PreviewAssets {
     ids: Vec<u64>,
+    materials: Vec<u64>,
+    material_bytes: usize,
     used: usize,
 }
 
@@ -112,6 +114,10 @@ impl PreviewAssets {
     }
 
     fn clear(&mut self) {
+        self.material_bytes = 0;
+        for id in self.materials.drain(..) {
+            rustudio_render::matpack::preview::remove(id);
+        }
         for id in self.ids.drain(..) {
             rustudio_core::studio_vfs::remove_rbx_asset(id);
         }
@@ -185,6 +191,7 @@ impl PreviewDocument {
         // backpack. A staged model has no avatar and keeps its clean viewport.
         game.show_core_gui = self.kind == DocKind::Place;
         game.preview_sprites = rustudio_core::offline::enabled().then(Box::default);
+        game.preview_quality = rustudio_core::offline::enabled().then(rustudio_render::quality::Profile::highest);
         match self.kind {
             DocKind::Place => opening::open(game),
             DocKind::Model => {
@@ -203,7 +210,36 @@ pub fn add_assets(game: &mut Game, count: usize, bytes: &[u8]) -> Result<(), Err
         return Err(Error::Invalid);
     }
     let cached = &mut game.preview_assets;
+    if count == 1 && bytes.get(12..20) == Some(b"NEXAMAT1") {
+        let mut entries = envelope::additions(bytes, count, &cached.materials, cached.material_bytes)?;
+        let (id, data) = entries.pop().ok_or(Error::Invalid)?;
+        if cached.ids.contains(&id) || !rustudio_render::matpack::preview::install(id, data) {
+            return Err(Error::Invalid);
+        }
+        cached.materials.push(id);
+        cached.material_bytes += bytes.len();
+        // A completed procedural fallback is no longer on the mesh/texture wait
+        // list. Requeue only parts using this layer, including viewport frames.
+        let modern = doc::use_2022_materials(&game.doc);
+        for (scene, cache) in [
+            (&game.scene, &mut game.draw_cache),
+            (&game.vf_scene, &mut game.vf_draw_cache),
+        ] {
+            for part in &scene.parts {
+                if rustudio_render::matpack::entry(part.draw.material_id, modern)
+                    .is_some_and(|row| row.pack == id || row.detail == id)
+                {
+                    cache.refresh_material(part.r);
+                }
+            }
+        }
+        game.asset_gen += 1;
+        return Ok(());
+    }
     let entries = envelope::additions(bytes, count, &cached.ids, cached.used)?;
+    if entries.iter().any(|(id, _)| cached.materials.contains(id)) {
+        return Err(Error::Invalid);
+    }
     let previous = cached.ids.len();
     cached.append(entries);
     cached.used += bytes.len();
@@ -322,9 +358,24 @@ fn frame_model(game: &mut Game) {
     game.sync_camera_to_doc();
 }
 
+impl Game {
+    /// A restart can replace the play session before the next touchend.
+    /// Never carry gesture ownership or pending hotbar actions into it.
+    pub fn reset_preview_touches(&mut self) {
+        self.multi_touch.clear();
+        self.multi_touch_frame_events.clear();
+        self.multi_touch_active_frame = false;
+        self.touch_gpe.clear();
+        self.hotbar_touch_slot.clear();
+        self.pending_hotbar_touch_slots.clear();
+        self.pending_hotbar_slot_moves.clear();
+    }
+}
+
 /// The game client creates its own non-replicated camera. Seed its initial
 /// pose once so model scripts may still control it for the rest of Play.
 pub fn start(game: &mut Game, kind: DocKind) {
+    rustudio_render::matpack::preview::request_missing();
     if kind == DocKind::Place {
         game.start_play(RunMode::Play, &mut (), true, None);
         return;

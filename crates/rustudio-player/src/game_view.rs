@@ -3189,10 +3189,10 @@ impl Game {
     }
 
     pub fn quality_profile(&self) -> Option<rustudio_render::quality::Profile> {
-        // Dedicated Nexa workers and players use a fixed profile on every
-        // backend. Leave adaptive editor and ordinary Studio Play settings alone.
+        // Only an interactive Nexa preview has a manual selection. Workers
+        // keep full quality, independent of Studio's automatic settings.
         if rustudio_core::offline::enabled() {
-            return Some(rustudio_render::quality::Profile::highest());
+            return Some(self.preview_quality.unwrap_or_else(rustudio_render::quality::Profile::highest));
         }
         let mut prof = if self.is_playing() {
             if let Some(level) = rustudio_engine::gui::share().saved_quality {
@@ -5220,6 +5220,12 @@ pub struct DrawCache {
 }
 
 impl DrawCache {
+    /// A streamed pack can progress independently of any pending mesh.
+    pub(crate) fn refresh_material(&mut self, part: Ref) {
+        self.wait_ids.remove(&part);
+        self.waiting.insert(part);
+    }
+
     /// Releases all GPU skinned-mesh slots owned by parts tracked in this cache.
     pub fn forget_skin_slots(&mut self, renderer: &mut rustudio_render::render::Renderer) {
         for r in self.skin.keys().copied() {

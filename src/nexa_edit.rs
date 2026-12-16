@@ -1,6 +1,7 @@
 //! One offline edit transaction per process. No editor, plugins, play scripts,
 //! GPU, account or startup diagnostics. See docs/NEXA-EDIT.md.
 
+mod materials;
 mod references;
 
 use std::fs::{self, File};
@@ -17,18 +18,43 @@ use serde_json::{json, Value};
 
 use crate::mcp::{clip_text, tree};
 
-/// Technology is a protected property in Luau. Write the initial lighting
-/// through the document API, only when creating a new place. Current Studio
-/// also reads the corresponding Unified Lighting pair for Voxel.
+/// Set protected Studio properties through the document API only for a new
+/// place. Opening a place must also preserve omitted legacy settings.
 fn new_place() -> Result<Document, String> {
-    use rbx_dom_weak::{types::{Enum, Variant}, ustr};
+    use rbx_dom_weak::{
+        types::{Enum, Variant},
+        ustr, Instance,
+    };
+
+    fn service<'a>(doc: &'a mut Document, name: &str) -> Result<&'a mut Instance, String> {
+        doc.find_child(doc.dom.root_ref(), name)
+            .and_then(|r| doc.dom.get_by_ref_mut(r))
+            .ok_or_else(|| format!("Missing {name}"))
+    }
 
     const VOXEL: u32 = 1;
     const SOFT: u32 = 1;
+    const R15: u32 = 1; // Enum.GameAvatarType.R15 in api-dump.json.
     let mut doc = Document::empty();
     doc.ensure_services();
-    let lighting = doc.find_child(doc.dom.root_ref(), "Lighting").ok_or("Missing Lighting")?;
-    let props = &mut doc.dom.get_by_ref_mut(lighting).ok_or("Missing Lighting")?.properties;
+
+    // Studio's Baseplate (start_page/builtin.rs) saves the XML twin. The
+    // protected Use2022Materials property itself cannot be serialized. Leave
+    // Terrain.MaterialColors unset so the active pack supplies its palette
+    // until the author overrides a tint.
+    service(&mut doc, "MaterialService")?
+        .properties
+        .insert(ustr("Use2022MaterialsXml"), Variant::Bool(true));
+
+    let starter = &mut service(&mut doc, "StarterPlayer")?.properties;
+    starter.insert(
+        ustr("GameSettingsAvatar"),
+        Variant::Enum(Enum::from_u32(R15)),
+    );
+    starter.insert(ustr("LoadCharacterAppearance"), Variant::Bool(true));
+
+    // Current Studio also reads the Unified Lighting pair for Voxel.
+    let props = &mut service(&mut doc, "Lighting")?.properties;
     for (key, value) in [
         ("Technology", Variant::Enum(Enum::from_u32(VOXEL))),
         ("LightingStyle", Variant::Enum(Enum::from_u32(SOFT))),
@@ -285,6 +311,7 @@ fn execute(mut req: Request) -> Result<Value, String> {
         req.imports.insert(0, Import { path, parent: None });
     }
     let mut remaining = FILE_BYTES;
+    let collect_materials = req.input.is_some() && req.output.is_none();
     let mut doc = if let Some(path) = req.input {
         let bytes = read(&path, DocKind::Place, &mut remaining)?;
         Document::from_place_bytes_owned(
@@ -324,16 +351,23 @@ fn execute(mut req: Request) -> Result<Value, String> {
         .map(|path| export_root(&doc, path))
         .transpose()?;
     let mut references = references::References::default();
+    let mut materials = collect_materials.then(|| materials::Materials::new(&doc));
+    let mut inspect = |instance: &rbx_dom_weak::Instance| {
+        references.inspect(instance);
+        if let Some(packs) = &mut materials {
+            packs.inspect(instance);
+        }
+    };
     let instances = if let Some(root) = selection {
         for instance in doc.dom.descendants_of(root) {
-            references.inspect(instance);
+            inspect(instance);
         }
         doc.dom.descendants().skip(1).count()
     } else {
         doc.dom
             .descendants()
             .skip(1)
-            .inspect(|i| references.inspect(i))
+            .inspect(|i| inspect(i))
             .count()
     };
     let mut tree = Vec::new();
@@ -366,6 +400,9 @@ fn execute(mut req: Request) -> Result<Value, String> {
     let mut report = json!({"ok": true, "instances": instances, "tree": tree,
         "output": output, "truncated": truncated, "saved": req.output.is_some()});
     references.append(&mut report);
+    if let Some(packs) = materials {
+        report["materialPacks"] = json!(packs.ranked());
+    }
     Ok(report)
 }
 

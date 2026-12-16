@@ -15,6 +15,16 @@ function preview() {
   return context;
 }
 
+test('mobile preview uses native touch without taking over a mouse-first laptop', () => {
+  const {touchPrimary} = preview();
+  const laptop = {maxTouchPoints: 5, platform: 'Win32', userAgent: 'Windows'};
+  assert.equal(touchPrimary(laptop, false), false);
+  assert.equal(touchPrimary(laptop, true), true);
+  assert.equal(touchPrimary({...laptop, maxTouchPoints: 0}, true), false);
+  assert.equal(touchPrimary({...laptop, platform: 'MacIntel'}, false), true);
+  assert.equal(touchPrimary({...laptop, userAgent: 'Android'}, false), true);
+});
+
 test('dedicated parents require HTTPS or loopback and desktop pins the chat origin', () => {
   const page = preview();
   assert.equal(page.embeddingOrigin(), null);

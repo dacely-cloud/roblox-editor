@@ -6237,11 +6237,9 @@ fn dress_body_from_description(lua: &Lua, model: Ref, desc: Ref, fit: &crate::av
     });
     let mut w = world(lua)?;
     let d = w.dm();
-    if crate::avatar::put_on_body_packages(d, model, packages.iter().map(Vec::as_slice), fit) {
-        if let Some(face) = d.find_named(model, "Head").and_then(|h| d.find_named(h, "face")) {
-            d.dom.destroy(face);
-        }
-    }
+    // Package installation has already removed the fallback when necessary.
+    // A remaining face decal belongs to the head and must survive dressing.
+    crate::avatar::put_on_body_packages(d, model, packages.iter().map(Vec::as_slice), fit);
     d.mark_tree(model);
     Ok(())
 }
@@ -6481,7 +6479,7 @@ fn dress_clothing_from_description(lua: &Lua, model: Ref, desc: Ref) -> mlua::Re
         }
     }
     let face_id = read_id(world(lua)?.d(), "Face");
-    if face_id > 0 {
+    if face_id > 0 && crate::avatar::allows_classic_face(world(lua)?.d(), model) {
         if let Ok(holder) = load_asset(lua, face_id as u64) {
             let mut w = world(lua)?;
             let d = w.dm();
@@ -6491,21 +6489,8 @@ fn dress_clothing_from_description(lua: &Lua, model: Ref, desc: Ref) -> mlua::Re
                 .find(|i| i.class == "Decal")
                 .and_then(|i| read_content(d, i.referent(), "Texture"));
             d.dom.destroy(holder);
-            if let (Some(url), Some(head)) = (url, d.find_named(model, "Head")) {
-                if let Some(face) = d.find_named(head, "face") {
-                    if let Some(i) = d.dom.get_by_ref_mut(face) {
-                        i.properties.insert(ustr("Texture"), Variant::ContentId(rbx_types::ContentId::from(url)));
-                    }
-                    d.mark_tree(face);
-                } else {
-                    let face = d.dom.insert(
-                        head,
-                        InstanceBuilder::new("Decal")
-                            .with_name("face")
-                            .with_property("Texture", Variant::ContentId(rbx_types::ContentId::from(url))),
-                    );
-                    d.mark_tree(face);
-                }
+            if let Some(url) = url {
+                crate::avatar::set_classic_face(d, model, url);
             }
         }
     }

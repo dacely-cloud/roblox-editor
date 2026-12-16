@@ -1325,6 +1325,11 @@ pub fn run() -> eframe::Result<()> {
             _ => open = Some(PathBuf::from(a)),
         }
     }
+    if offline && headless && !no_render {
+        if let Some(home) = std::env::var_os("HOME") {
+            rustudio_render::matpack::preview::install_staged(&std::path::PathBuf::from(home).join("materials"));
+        }
+    }
     if offline && !headless {
         eprintln!("Nexa offline workers require --headless, --no-render or --nexa-edit");
         std::process::exit(2);

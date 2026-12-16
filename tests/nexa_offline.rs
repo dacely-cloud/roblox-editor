@@ -53,6 +53,21 @@ fn offline_scripts_can_load_bundled_assets_without_a_session() {
 }
 
 #[test]
+fn avatar_loader_uses_a_supplied_head_without_a_conversion_service() {
+    use rustudio_engine::runtime::domains::avatar::web;
+    offline::enable();
+    let bytes = br#"<roblox version="4"><Item class="MeshPart"><Properties><string name="Name">Head</string></Properties></Item></roblox>"#.to_vec();
+    studio_vfs::insert_rbx_asset(58, std::sync::Arc::new(bytes.clone()));
+    let job = web::start_asset(58, Some("avatar_meshpart_head".to_string()));
+    let result = web::poll_asset(job);
+    studio_vfs::remove_rbx_asset(58);
+    assert_eq!(result, Some(Ok(bytes)));
+    // A consumed job must be forgotten. None means an in-flight request,
+    // which would keep the Luau caller waiting for another response.
+    assert_eq!(web::poll_asset(job), Some(Err("request not found".into())));
+}
+
+#[test]
 fn webstreams_report_a_terminal_error_without_starting_workers() {
     offline::enable();
     for kind in [

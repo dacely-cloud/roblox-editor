@@ -90,6 +90,10 @@ async function verify(browser, host, origin) {
     return result.value;
   };
   await call('Network.enable');
+  const mobile = String(fixture).endsWith('mobile.rbxlx');
+  if (mobile) {
+    await call('Emulation.setTouchEmulationEnabled', {enabled: true, maxTouchPoints: 5});
+  }
   await call('Page.navigate', {url: host + '/'});
   async function expect(type) {
     for (let i = 0; i < 180; i++) {
@@ -186,12 +190,17 @@ async function verify(browser, host, origin) {
   await command('load', 'loaded');
   const original = await screenshot();
   // Read the actual render target, including the single-sample GL fallback.
-  const {documents, strings} = await call('DOMSnapshot.captureSnapshot', {computedStyles: []});
-  const attrs = documents.flatMap(doc => doc.nodes.attributes)
-    .map(list => list.map(id => strings[id])).find(list => list.includes('data-render-quality'));
-  assert.ok(attrs, 'No preview render target was allocated');
-  const level = attrs[attrs.indexOf('data-render-quality') + 1];
-  const aa = attrs[attrs.indexOf('data-anti-aliasing') + 1];
+  async function renderQuality() {
+    const {documents, strings} = await call('DOMSnapshot.captureSnapshot', {computedStyles: []});
+    const attrs = documents.flatMap(doc => doc.nodes.attributes)
+      .map(list => list.map(id => strings[id])).find(list => list.includes('data-render-quality'));
+    assert.ok(attrs, 'No preview render target was allocated');
+    return {
+      level: attrs[attrs.indexOf('data-render-quality') + 1],
+      aa: attrs[attrs.indexOf('data-anti-aliasing') + 1],
+    };
+  }
+  const {level, aa} = await renderQuality();
   assert.equal(level, '21');
   assert.match(aa, /^(msaa-4|edge-filter)$/);
   console.log('Preview quality', level, 'anti-aliasing', aa);
@@ -203,6 +212,10 @@ async function verify(browser, host, origin) {
   if (model && !standalone) assert.ok(await hasPart(original, true), 'An off-origin model must be visible before Play');
   assert.deepEqual(await evaluate('window.misses'), []);
   await command('play', 'playing');
+  if (mobile) {
+    const {checkMobile} = await import('./mobile.mjs');
+    return checkMobile(call, evaluate, command, screenshot);
+  }
   if (standalone) {
     // Exclude the clock, progress bar and pointer. Only the actual 3D pose
     // above the timeline should differ between the two scrub positions.
@@ -258,18 +271,15 @@ async function verify(browser, host, origin) {
   }
   const occlusion = /(?:^|[/\\])occlusion\.rbxlx$/i.test(String(fixture));
   if (occlusion || /(?:^|[/\\])hud\.rbxlx$/i.test(String(fixture))) {
-    async function toggle() {
+    async function press(key, windowsVirtualKeyCode, code = key) {
       for (const type of ['keyDown', 'keyUp']) {
-        await call('Input.dispatchKeyEvent', {type, key: 'h', code: 'KeyH', windowsVirtualKeyCode: 72});
+        await call('Input.dispatchKeyEvent', {type, key, code, windowsVirtualKeyCode});
         await pause(90);
       }
     }
-    // In the depth fixture H toggles AlwaysOnTop on the panel behind the pillar.
-    // H hides the chat control, health bar and tool slot. The game label stays.
-    for (const [index, visible] of [true, false, true].entries()) {
-      if (index) await toggle();
-      const png = await screenshot(index ? 650 : 4200);
-      const controls = await evaluate(`(async () => {
+    async function renderedControls(delay) {
+      const png = await screenshot(delay);
+      return evaluate(`(async () => {
         const bytes = Uint8Array.from(atob('${png}'), c => c.charCodeAt(0));
         const image = await createImageBitmap(new Blob([bytes], {type: 'image/png'}));
         const context = new OffscreenCanvas(image.width, image.height).getContext('2d');
@@ -300,11 +310,58 @@ async function verify(browser, host, origin) {
           tool: count(281, 352, 38, 26, white) > 10,
         };
       })()`);
+    }
+    // In the depth fixture H toggles AlwaysOnTop on the panel behind the pillar.
+    // H hides the chat control, health bar and tool slot. The game label stays.
+    for (const [index, visible] of [true, false, true].entries()) {
+      if (index) await press('h', 72, 'KeyH');
+      let controls = await renderedControls(index ? 650 : 4200);
+      if (!occlusion && !index) {
+        // Character loading is frame-based. A software renderer can still
+        // be waiting for spawn at the first screenshot.
+        const deadline = Date.now() + 45000;
+        while ((!controls.health || !controls.tool) && Date.now() < deadline) {
+          controls = await renderedControls(800);
+        }
+      }
       if (occlusion) {
         assert.deepEqual(controls, {left: true, right: true, pillar: visible, overlay: !visible});
         continue;
       }
       assert.deepEqual(controls, {label: true, chat: visible, health: visible, tool: visible});
+    }
+    if (!occlusion) {
+      async function expectQuality(level, aa) {
+        for (let attempt = 0; attempt < 30; ++attempt) {
+          const actual = await renderQuality();
+          if (actual.level === level && actual.aa === aa) return;
+          await pause(100);
+        }
+        assert.deepEqual(await renderQuality(), {level, aa});
+      }
+      await press('Escape', 27);
+      await press('Tab', 9);
+      await press('ArrowLeft', 37);
+      await expectQuality('20', aa);
+      // Tap the middle of the Settings slider on the 600 × 400 fixture.
+      await pause(900);
+      for (const type of ['mouseMoved', 'mousePressed', 'mouseReleased']) {
+        await call('Input.dispatchMouseEvent', {
+          type, x: 409, y: 114, button: 'left', buttons: type === 'mousePressed' ? 1 : 0, clickCount: 1
+        });
+        await pause(90);
+      }
+      await expectQuality('11', 'edge-filter');
+      await press('Home', 36);
+      await expectQuality('1', 'edge-filter');
+      await command('restart', 'playing');
+      await pause(900);
+      await expectQuality('1', 'edge-filter');
+      await press('Escape', 27);
+      await press('Tab', 9);
+      await press('End', 35);
+      await expectQuality('21', aa);
+      console.log('HUD quality controls, anti-aliasing and Restart checked.');
     }
     await command('stop', 'stopped');
     console.log(occlusion ? 'The pillar occluded only the panel center when AlwaysOnTop was off.'
