@@ -441,8 +441,9 @@ try {
       const channel = 'nexa.roblox.preview.v1';
       window.addEventListener('message', event => {
         if (event.source === frames[0] && event.origin === '${origin}' && event.data?.channel === channel) {
+          // Output lines arrive at any point in Play; the checks wait only for replies.
           if (event.data.type === 'missingAsset') misses.push(event.data.id);
-          else messages.push(event.data);
+          else if (event.data.type !== 'output') messages.push(event.data);
         }
       });
       window.sendCommand = type => {
