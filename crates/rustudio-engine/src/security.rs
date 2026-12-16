@@ -1710,12 +1710,24 @@ pub fn index_hook(lua: &Lua, r: Ref, key: &str) -> mlua::Result<Option<Value>> {
     }
 }
 
+/// Installed only by the isolated place-file editor. Play and plugin contexts
+/// do not gain access to document-level lighting controls.
+pub struct EditorLighting;
+
 /// `inst.key = v`: the read requirements, then the write ones.
 pub fn newindex_hook(lua: &Lua, r: Ref, key: &str) -> mlua::Result<()> {
     if !maybe_restricted(key) {
         return Ok(());
     }
     let (class, _) = inst_class(lua, r)?;
+    if class.as_str() == "Lighting"
+        && matches!(key, "Technology" | "LightingStyle" | "PrioritizeLightingQuality")
+        && current(lua) == COMMAND
+        && !is_sandboxed(lua)
+        && lua.app_data_ref::<EditorLighting>().is_some()
+    {
+        return Ok(());
+    }
     match rule(class.as_str(), key) {
         Some(rule) if rule.not_scriptable && !internal(lua) => Err(not_member(lua, r, class.as_str(), key)),
         Some(rule) if rule.not_scriptable => Ok(()),

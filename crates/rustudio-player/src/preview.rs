@@ -23,6 +23,7 @@ pub const MAX_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_EXPANDED: usize = 128 * 1024 * 1024;
 const MAX_CLASSES: usize = 8192;
 const MAX_INSTANCES: usize = 200_000;
+const AVATAR_RECORD: &[u8; 8] = b"NEXAAVT1";
 
 fn word(bytes: &[u8], offset: usize) -> usize {
     // Only called after the fixed-size file or chunk header was checked.
@@ -185,7 +186,13 @@ impl PreviewDocument {
         }
         game.preview_assets.clear();
         game.preview_assets.used = self.used;
-        game.preview_assets.append(self.assets);
+        // Desktop can attach the pinned record at open, before the Play button
+        // appears. An ordinary asset ID with unrelated bytes stays an asset.
+        let mut assets = self.assets;
+        assets.retain(|(id, data)| {
+            *id != u64::from_le_bytes(*AVATAR_RECORD) || !rustudio_core::studio_vfs::install_avatar(data)
+        });
+        game.preview_assets.append(assets);
         game.doc = self.doc;
         // Both hosts play a place with Rustudio's in-game menu, topbar and
         // backpack. A staged model has no avatar and keeps its clean viewport.
@@ -208,6 +215,16 @@ impl PreviewDocument {
 pub fn add_assets(game: &mut Game, count: usize, bytes: &[u8]) -> Result<(), Error> {
     if !rustudio_core::offline::enabled() || game.preview_assets.used == 0 {
         return Err(Error::Invalid);
+    }
+    // The host supplies a pinned Studio rig before Play. Validate the entire
+    // record independently of ordinary asset IDs and never mount script files.
+    if count == 1 && bytes.starts_with(AVATAR_RECORD) {
+        if bytes.len() < 12 || word(bytes, 8) != bytes.len() - 12
+            || !rustudio_core::studio_vfs::install_avatar(&bytes[12..])
+        {
+            return Err(Error::Invalid);
+        }
+        return Ok(());
     }
     let cached = &mut game.preview_assets;
     if count == 1 && bytes.get(12..20) == Some(b"NEXAMAT1") {
@@ -251,6 +268,8 @@ pub fn add_assets(game: &mut Game, count: usize, bytes: &[u8]) -> Result<(), Err
         .map(|&id| rustudio_core::assets::AssetRef { id, version: None })
         .collect();
     game.meshes.retry(&meshes);
+    game.draw_cache.refresh_preview_assets();
+    game.vf_draw_cache.refresh_preview_assets();
     game.asset_gen += 1;
     Ok(())
 }

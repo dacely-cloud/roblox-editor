@@ -74,16 +74,6 @@ local COLORS = {
 	RightLegColor = { "Right Leg", "RightUpperLeg", "RightLowerLeg", "RightFoot" },
 }
 
--- The isolated player's original guest outfit is not an accessory the game
--- added. A supplied description replaces those visual meshes before scaling.
--- Check the generated IDs, not just names shared with user-created items.
-local function guest_mesh(part, id)
-	local mesh = part and part:FindFirstChild("Mesh")
-	if mesh and mesh:IsA("SpecialMesh") and mesh.MeshId == id then
-		return mesh
-	end
-end
-
 local function apply_colors(char, d)
 	local bc = char:FindFirstChildOfClass("BodyColors")
 	if bc == nil then
@@ -97,8 +87,6 @@ local function apply_colors(char, d)
 		for _, n in parts do
 			local p = char:FindFirstChild(n)
 			if p and p:IsA("BasePart") then
-				local mesh = guest_mesh(p, "rbxtemp://rustudio/avatar/guest-body.mesh")
-				if mesh then mesh:Destroy() end
 				p.Color = c
 			end
 		end
@@ -618,8 +606,7 @@ local function apply(self, d, reset, name)
 			local k = id and (tostring(id) .. (acc:GetAttribute("RustudioLayered") and "L" or "R"))
 			if k and want[k] then
 				present[k] = acc
-			elseif reset or (k and had[k]) or (acc.Name == "Side Sweep"
-				and guest_mesh(acc:FindFirstChild("Handle"), "rbxtemp://rustudio/avatar/guest-hair.mesh")) then
+			elseif reset or (k and had[k]) then
 				acc:Destroy()
 			end
 		end

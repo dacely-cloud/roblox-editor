@@ -142,16 +142,11 @@ impl Throttle {
         let throttled = matches!(self.mode, Mode::Default | Mode::Skip(_)) && self.fraction() <= THROTTLED_STEPS_FRACTION;
         if throttled {
             rustudio_core::mech::THROTTLED_MAX_PHYSICS_STEPS
-        } else if cfg!(target_arch = "wasm32") {
-            // Single-threaded WASM: keep physics catch-up tight (4 steps = one
-            // 60 Hz frame once heavy, 6 otherwise) so physics shares the 16.7 ms
-            // main-thread budget cleanly with rendering, Luau, and replication.
-            if self.full_ms > 5.0 {
-                4
-            } else {
-                6
-            }
         } else {
+            // Keep the same 240 Hz world clock on web and native. At 30 fps
+            // even a cheap frame needs eight ticks. A six-tick WASM limit
+            // lost a quarter of falling time and stretched jumps. Background
+            // work still adapts to the web budget in adapt().
             rustudio_core::mech::MAX_PHYSICS_STEPS
         }
     }

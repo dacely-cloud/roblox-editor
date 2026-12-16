@@ -2585,6 +2585,18 @@ impl Game {
             // without a record it was resolved again in full every frame its
             // body moved: ~8 such parts a frame with a few dozen layered
             // avatars about, 0.2–0.35 ms)
+            // The isolated renderer can receive bytes after a local miss was
+            // marked final. Subscribe only failed parts to the matching host
+            // delivery, independently of ordinary in-flight GPU work.
+            if self.preview_quality.is_some() {
+                let mesh = sp.mesh_asset.as_ref()
+                    .filter(|_| d.custom_mesh.is_none() && mesh_wait.is_none())
+                    .map(|m| m.id.as_str());
+                let maps = sp.texture_id.as_deref().into_iter()
+                    .chain(sp.decals.iter().map(|decal| decal.id.as_str()))
+                    .filter(|id| textures.failed(id));
+                draw_cache.track_preview_misses(r, mesh.into_iter().chain(maps));
+            }
             draw_cache.skin.insert(r, recipe);
             draw_cache.set(r, sp.xf, flags, waiting || !tex_wait.is_empty() || mesh_wait.is_some());
             let ids_only = !waiting && (!tex_wait.is_empty() || mesh_wait.is_some());
@@ -5213,6 +5225,8 @@ pub struct DrawCache {
     style: std::collections::HashMap<Ref, ([f32; 3], bool)>,
     /// Waiting parts held up only by these assets.
     wait_ids: std::collections::HashMap<Ref, WaitIds>,
+    /// Host misses do not consume the regular draw budget while offline.
+    preview_misses: std::collections::HashMap<Ref, Vec<rustudio_core::studio_vfs::PreviewWait>>,
     /// How each skinned part's skinned copies were made: what a re-pose
     /// (`SceneChanges::reposed`) does again.
     skin: std::collections::HashMap<Ref, SkinRecipe>,
@@ -5220,6 +5234,31 @@ pub struct DrawCache {
 }
 
 impl DrawCache {
+    fn track_preview_misses<'a>(&mut self, part: Ref, ids: impl Iterator<Item = &'a str>) {
+        let waits: Vec<_> = ids
+            .filter_map(rustudio_core::assets::asset_ref)
+            .filter_map(|asset| rustudio_core::studio_vfs::preview_wait(asset.id))
+            .collect();
+        if waits.is_empty() {
+            self.preview_misses.remove(&part);
+        } else {
+            self.preview_misses.insert(part, waits);
+        }
+    }
+
+    /// Called only on delivery. Requeue the affected parts in the next draw
+    /// budget without scanning the map or repeatedly retrying failed IDs.
+    pub(crate) fn refresh_preview_assets(&mut self) {
+        self.preview_misses.retain(|part, waits| {
+            if waits.iter().any(|wait| wait.ready()) {
+                self.wait_ids.remove(part);
+                self.waiting.insert(*part);
+                return false;
+            }
+            true
+        });
+    }
+
     /// A streamed pack can progress independently of any pending mesh.
     pub(crate) fn refresh_material(&mut self, part: Ref) {
         self.wait_ids.remove(&part);
@@ -5310,6 +5349,7 @@ impl DrawCache {
         remap_map(&mut self.xf, surviving);
         remap_map(&mut self.style, surviving);
         remap_map(&mut self.wait_ids, surviving);
+        remap_map(&mut self.preview_misses, surviving);
 
         let old_waiting = std::mem::take(&mut self.waiting);
         self.waiting.reserve(old_waiting.len());
@@ -5523,6 +5563,7 @@ impl DrawCache {
         self.waiting.remove(&r);
         self.style.remove(&r);
         self.wait_ids.remove(&r);
+        self.preview_misses.remove(&r);
         self.deferred_set.remove(&r);
         self.skin.remove(&r);
     }

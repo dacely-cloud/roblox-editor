@@ -1748,8 +1748,8 @@ fn put_on_r15_head(
     for o in old {
         doc.dom.destroy(o);
     }
-    // The standalone rig starts with a Part and a Head SpecialMesh. A
-    // packaged MeshPart needs its own mesh, material, and skin rendering.
+    // A packaged MeshPart replacing a plain Part needs its own mesh,
+    // material, and skin rendering.
     // Keep the existing referent so the neck and attachments remain valid.
     if let Some(part) = doc.dom.get_by_ref_mut(head).filter(|h| h.class == "Part") {
         part.class = ustr("MeshPart");

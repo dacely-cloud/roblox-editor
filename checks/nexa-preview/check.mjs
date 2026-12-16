@@ -17,7 +17,8 @@ const assets = new Map([
 ]);
 for (const name of assets.keys()) await access(new URL(name, base));
 const standalone = process.env.PREVIEW_ASSETS === 'clip';
-const fixture = standalone ? 'Lift.rbxmx' : process.argv[2] ?? new URL('./play.rbxlx', import.meta.url);
+const avatar = process.env.PREVIEW_ASSETS === 'avatar';
+const fixture = avatar ? new URL('./avatar.rbxlx', import.meta.url) : standalone ? 'Lift.rbxmx' : process.argv[2] ?? new URL('./play.rbxlx', import.meta.url);
 const extension = /\.(rbx[lm]x?)$/i.exec(String(fixture))?.[1];
 assert.ok(extension, 'Expected a Roblox place or model fixture');
 const model = /^rbxm/i.test(extension);
@@ -211,6 +212,10 @@ async function verify(browser, host, origin) {
   }
   if (model && !standalone) assert.ok(await hasPart(original, true), 'An off-origin model must be visible before Play');
   assert.deepEqual(await evaluate('window.misses'), []);
+  if (avatar) {
+    const {checkAvatar} = await import('./avatar.mjs');
+    return checkAvatar({command, evaluate, expect, origin, screenshot});
+  }
   await command('play', 'playing');
   if (mobile) {
     const {checkMobile} = await import('./mobile.mjs');

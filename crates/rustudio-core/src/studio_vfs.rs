@@ -490,7 +490,7 @@ pub fn is_loaded() -> bool {
 /// Reads a file by path relative to the Studio root (case-insensitive).
 pub fn read_studio(rel: &str) -> Option<Arc<Vec<u8>>> {
     if !is_loaded() {
-        return None;
+        return avatar::read(rel);
     }
     let b = BUNDLE.read().ok()?;
     b.files.get(&norm(rel)).cloned()
@@ -551,6 +551,9 @@ pub fn list_dir(rel: &str) -> Vec<(String, bool)> {
 /// Resolves an `rbxasset://` or `rbxlocaltheme://` URI against the loaded bundle.
 pub fn read_uri(id: &str) -> Option<Arc<Vec<u8>>> {
     if !is_loaded() {
+        if avatar_installed() && id.trim().eq_ignore_ascii_case("rbxasset://textures/face.png") {
+            return avatar::read("content/textures/face.png");
+        }
         return None;
     }
     let b = BUNDLE.read().ok()?;
@@ -601,6 +604,11 @@ pub fn read_rbx_asset(id: u64) -> Option<Arc<Vec<u8>>> {
     preview::record(id);
     None
 }
+
+mod avatar;
+pub use avatar::{avatar_installed, install_avatar};
+#[cfg(not(target_arch = "wasm32"))]
+pub use avatar::load_cached_avatar;
 
 mod preview;
 /// Reserve a native preview miss before parallel preload jobs can reorder

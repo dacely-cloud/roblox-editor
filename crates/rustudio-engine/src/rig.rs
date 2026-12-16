@@ -521,21 +521,7 @@ pub fn build_default(
             b.add_property("Transparency", 1.0f32);
         }
         if p.name == "Head" {
-            // Keep the original collision shape. Only the visual mesh and the
-            // editable Front decal travel with the head when the neck turns.
             b.add_property("Shape", Enum::from_u32(0));
-            b.add_child(
-                InstanceBuilder::new("SpecialMesh")
-                    .with_name("Mesh")
-                    .with_property("MeshType", Enum::from_u32(0))
-                    .with_property("Scale", rv(Vec3::ONE)),
-            );
-            b.add_child(
-                InstanceBuilder::new("Decal")
-                    .with_name("face")
-                    .with_property("Face", Enum::from_u32(5))
-                    .with_property("Texture", rbx_dom_weak::types::ContentId::from(rustudio_core::avatar_fallback::FACE)),
-            );
         }
         for (part, att, off) in ACCESSORY_ATTACHMENTS {
             if *part == p.name {
@@ -711,7 +697,12 @@ fn cframe12(c: [f32; 12]) -> CFrame {
 /// The Studio install's default character file for a rig type
 /// (content/avatar, read only).
 pub fn studio_character_file(rig: RigType) -> Option<std::path::PathBuf> {
-    let dir = rustudio_core::default_scripts::studio_dir()?.join("content/avatar");
+    let root = if rustudio_core::studio_vfs::avatar_installed() {
+        std::path::PathBuf::from(rustudio_core::studio_vfs::VFS_STUDIO_ROOT)
+    } else {
+        rustudio_core::default_scripts::studio_dir()?
+    };
+    let dir = root.join("content/avatar");
     let p = match rig {
         RigType::R15 => dir.join("characterR15DynamicHeadV2.rbxm"),
         RigType::R6 => dir.join("character.rbxm"),

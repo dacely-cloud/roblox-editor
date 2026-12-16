@@ -1,8 +1,14 @@
 //! Separate process because Nexa's offline switch is irreversible.
 use egui::{Context, Event, Key, RawInput};
-use rbx_dom_weak::{types::Variant, ustr};
-use rustudio_core::{assets, mesh, offline};
-use rustudio_engine::{rig::RigType, runtime::Side};
+use rbx_dom_weak::{
+    types::{ContentId, Variant},
+    ustr, InstanceBuilder,
+};
+use rustudio_core::{offline, studio_vfs};
+use rustudio_engine::{
+    rig::{self, RigType},
+    runtime::Side,
+};
 use rustudio_player::game::Game;
 
 fn tick(game: &mut Game, context: &Context, count: usize) {
@@ -17,13 +23,16 @@ fn tick(game: &mut Game, context: &Context, count: usize) {
 }
 
 #[test]
-fn anonymous_r15_walks_with_an_animator_and_removable_appearance() {
+fn anonymous_r15_walks_with_the_upstream_appearance_and_respects_custom_characters() {
     offline::enable();
+    // With a runtime-provided snapshot, exercise both the template and appearance paths.
+    // The default test run uses Rustudio's original offline block rig.
+    studio_vfs::load_cached_avatar();
     let mut game = Game::new(None);
     let context = Context::default();
     game.fixed_dt = Some(1.0 / 60.0);
     game.start_play_joined();
-    // Local guest appearance must not spend 128 frames waiting for the web.
+    // Local appearance must not spend 128 frames waiting for the web.
     tick(&mut game, &context, 30);
     assert_eq!(
         game.run_luau(
@@ -32,29 +41,30 @@ fn anonymous_r15_walks_with_an_animator_and_removable_appearance() {
         local ch = game.Players.LocalPlayer.Character
         assert(ch.Humanoid.RigType == Enum.HumanoidRigType.R15)
         assert(ch.Animate.walk.WalkAnim and ch.Animate.run.RunAnim)
-        assert(ch.UpperTorso.Mesh and ch.LeftFoot.Mesh and ch.RightHand.Mesh)
-        assert(ch.Head.Color ~= Color3.fromRGB(245, 205, 48))
-        local hair = ch["Side Sweep"].Handle
-        assert(hair.AccessoryWeld.Part1 == ch.Head and not hair.CanCollide and not hair.CanTouch)
-        assert((hair.Position - ch.Head.Position).Magnitude < 1)
+        assert(ch.Head.Color == Color3.fromRGB(245, 205, 48))
+        assert(ch.UpperTorso.Color == Color3.fromRGB(13, 105, 172))
+        assert(ch.LeftFoot.Color == Color3.fromRGB(164, 189, 71))
+        assert(not ch:FindFirstChild("Side Sweep"))
+        assert(not ch.UpperTorso:FindFirstChild("Mesh"))
         _G.start = ch.HumanoidRootPart.Position
     "#
         ),
         None
     );
-    for name in ["body", "hair"] {
-        let id = format!("rbxtemp://rustudio/avatar/guest-{name}.mesh");
-        let bytes = assets::generated(&id).unwrap();
-        let geometry = mesh::parse(&bytes).unwrap();
-        assert!(!geometry.positions.is_empty());
-        for (triangle, normals) in geometry
-            .positions
-            .chunks_exact(3)
-            .zip(geometry.normals.chunks_exact(3))
-        {
-            let normal = (triangle[1] - triangle[0]).cross(triangle[2] - triangle[0]);
-            assert!(normals.iter().all(|n| n.dot(normal) > 0.0));
-        }
+    if studio_vfs::avatar_installed() {
+        assert_eq!(
+            game.run_luau(
+                Side::Client,
+                r#"
+            local ch = game.Players.LocalPlayer.Character
+            assert(ch.UpperTorso:IsA("MeshPart"))
+            assert(ch.Head:IsA("MeshPart") and ch.Head.Neck.Part1 == ch.Head)
+            assert(ch.Head.MeshId:match("11445807850$"))
+            assert(ch.Head.TextureID:match("11445807951$"))
+        "#
+            ),
+            None
+        );
     }
     game.phys.ingest_events(&[Event::Key {
         key: Key::W,
@@ -100,10 +110,9 @@ fn anonymous_r15_walks_with_an_animator_and_removable_appearance() {
             r#"
         local ch = game.Players:GetPlayers()[1].Character
         local hat = Instance.new("Accessory")
-        hat.Name = "Custom"
+        hat.Name = "Side Sweep"
         hat.Parent = ch
         ch.Humanoid:ApplyDescription(Instance.new("HumanoidDescription"))
-        assert(not ch:FindFirstChild("Side Sweep") and not ch.UpperTorso:FindFirstChild("Mesh"))
         assert(hat.Parent == ch, "A game accessory must survive ApplyDescription")
     "#
         ),
@@ -142,4 +151,45 @@ fn anonymous_r15_walks_with_an_animator_and_removable_appearance() {
         );
         game.stop_play(&mut ());
     }
+
+    // An authored StarterCharacter, including its face, always wins over the stock rig.
+    let mut game = Game::new(None);
+    let sp = game
+        .doc
+        .find_child(game.doc.dom.root_ref(), "StarterPlayer")
+        .unwrap();
+    let custom = game.doc.dom.insert(
+        sp,
+        rig::build_default(
+            "StarterCharacter",
+            RigType::R15,
+            &rig::BodyColors {
+                head: [92, 43, 143],
+                ..Default::default()
+            },
+            &rig::Scales::default(),
+            InstanceBuilder::new("Humanoid"),
+        ),
+    );
+    let head = game.doc.find_named(custom, "Head").unwrap();
+    game.doc.dom.insert(
+        head,
+        InstanceBuilder::new("Decal")
+            .with_name("face")
+            .with_property("Texture", ContentId::from("rbxassetid://987654")),
+    );
+    game.start_play_joined();
+    tick(&mut game, &context, 30);
+    assert_eq!(
+        game.run_luau(
+            Side::Client,
+            r#"
+        local ch = game.Players.LocalPlayer.Character
+        assert(ch.Head:IsA("Part") and ch.Head.Color == Color3.fromRGB(92, 43, 143))
+        assert(ch.Head.face.Texture == "rbxassetid://987654")
+    "#
+        ),
+        None
+    );
+    game.stop_play(&mut ());
 }

@@ -1,7 +1,6 @@
 use super::*;
 use crate::avatar::{dress, AvatarLook};
 use rbx_dom_weak::{types::ContentId, WeakDom};
-use rustudio_core::{assets, avatar_fallback};
 use rustudio_render::scene::part_draw;
 
 fn spawn(rig: RigType) -> (Document, Ref, Ref) {
@@ -21,23 +20,28 @@ fn spawn(rig: RigType) -> (Document, Ref, Ref) {
 }
 
 #[test]
-fn face_is_a_replaceable_decal_on_the_rounded_mesh() {
+fn upstream_block_rig_accepts_a_replaceable_supplied_face() {
     for rig in [RigType::R6, RigType::R15] {
         let (mut doc, character, head) = spawn(rig);
         let render = |doc: &Document| part_draw(doc, doc.dom.get_by_ref(head).unwrap()).unwrap();
         let part = render(&doc);
-        let mesh = part.mesh_asset.unwrap();
-        assert!(mesh.fit_to_part);
-        assert!(assets::generated(&mesh.id).is_some());
-        assert_eq!(part.decals.len(), 1);
-        assert_eq!(part.decals[0].face, 5);
-        assert_eq!(part.decals[0].id, avatar_fallback::FACE);
-        assert!(assets::read_local_bytes(avatar_fallback::FACE, None).is_some());
+        assert_eq!(doc.prop(head, "Shape"), Some(Variant::Enum(Enum::from_u32(0))));
+        assert!(doc.find_child(head, "SpecialMesh").is_none());
+        assert!(part.decals.is_empty());
 
+        let initial = AvatarLook {
+            face: Some("rbxassetid://9011".into()),
+            ..Default::default()
+        };
+        dress(&mut doc, character, &initial);
+        let supplied = render(&doc);
+        assert_eq!(supplied.decals.len(), 1);
+        assert_eq!(supplied.decals[0].face, 5);
+        assert_eq!(supplied.decals[0].id, "rbxassetid://9011");
         let original = doc.find_named(head, "face").unwrap();
         doc.dom.get_by_ref_mut(original).unwrap().properties.insert(
             rbx_dom_weak::ustr("TextureContent"),
-            Variant::Content(rbx_dom_weak::types::Content::from(avatar_fallback::FACE.to_string())),
+            Variant::Content(rbx_dom_weak::types::Content::from("rbxassetid://9011".to_string())),
         );
         let look = AvatarLook {
             face: Some("rbxassetid://9012".into()),

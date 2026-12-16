@@ -613,24 +613,13 @@ pub fn resolve(id: &str, doc_dir: Option<&Path>) -> Option<PathBuf> {
     }
 }
 
-/// Keep preloading, mesh/texture reads and scripts on the same built-in assets.
-/// Only synthesize the stock face when neither the bundle nor Studio has it.
-fn bundled_bytes(id: &str) -> Option<Arc<Vec<u8>>> {
-    crate::studio_vfs::read_uri(id).or_else(|| {
-        if id == crate::avatar_fallback::FACE && !resolve(id, None).is_some_and(|p| p.is_file()) {
-            return crate::avatar_fallback::face_png();
-        }
-        None
-    })
-}
-
 /// Reads a local/bundled content URI (`rbxasset://`, `rbxlocaltheme://`, `file://`,
 /// or relative path) into bytes. On `wasm32`, serves from `studio_vfs`.
 pub fn read_local_bytes(id: &str, doc_dir: Option<&Path>) -> Option<Arc<Vec<u8>>> {
     if let Some(b) = generated(id) {
         return Some(b);
     }
-    if let Some(b) = bundled_bytes(id) {
+    if let Some(b) = crate::studio_vfs::read_uri(id) {
         return Some(b);
     }
     resolve(id, doc_dir).and_then(|p| std::fs::read(p).ok().map(Arc::new))
@@ -1263,7 +1252,7 @@ pub fn preload_content(id: &str, done: Arc<Mutex<Option<bool>>>) {
             finish(&key, false);
             return;
         }
-        if generated(id).is_some() || bundled_bytes(id).is_some() {
+        if generated(id).is_some() || crate::studio_vfs::read_uri(id).is_some() {
             content_track(id, 2);
             finish(&key, true);
             return;
@@ -1305,7 +1294,7 @@ pub fn preload_content(id: &str, done: Arc<Mutex<Option<bool>>>) {
 /// hidden surface removal `hsr.rs` before running CPU fitting on prefetched bytes).
 #[cfg(target_arch = "wasm32")]
 pub async fn prefetch_content_async(id: &str) -> Result<(), String> {
-    if generated(id).is_some() || bundled_bytes(id).is_some() {
+    if generated(id).is_some() || crate::studio_vfs::read_uri(id).is_some() {
         return Ok(());
     }
     let Some(a) = asset_ref(id) else {
@@ -1314,11 +1303,11 @@ pub async fn prefetch_content_async(id: &str) -> Result<(), String> {
             while crate::studio_vfs::awaiting_bundle() && waited < 300 {
                 crate::studio_vfs::sleep_ms(50).await;
                 waited += 1;
-                if bundled_bytes(id).is_some() {
+                if crate::studio_vfs::read_uri(id).is_some() {
                     return Ok(());
                 }
             }
-            return if bundled_bytes(id).is_some() {
+            return if crate::studio_vfs::read_uri(id).is_some() {
                 Ok(())
             } else {
                 Err(format!("{id}: not in loaded web Studio bundle"))
@@ -3007,7 +2996,7 @@ fn content_blocking_inner(id: &str, paths: bool) -> Result<Arc<Vec<u8>>, String>
     if let Some(b) = generated(id) {
         return Ok(b);
     }
-    if let Some(b) = bundled_bytes(id) {
+    if let Some(b) = crate::studio_vfs::read_uri(id) {
         return Ok(b);
     }
     if let Some(a) = asset_ref(id) {
@@ -4212,7 +4201,7 @@ impl AssetStore {
         if let Some(b) = generated(id) {
             return Fetch::Ready(b);
         }
-        if let Some(b) = bundled_bytes(id) {
+        if let Some(b) = crate::studio_vfs::read_uri(id) {
             return Fetch::Ready(b);
         }
         if is_thumb_uri(id) {
@@ -7244,7 +7233,7 @@ pub(crate) fn mesh_geometry(id: &str) -> Option<MeshGeometry> {
     let bytes: Option<Vec<u8>> =
         generated(id)
             .map(|b| b.to_vec())
-            .or_else(|| bundled_bytes(id).map(|b| (*b).clone()))
+            .or_else(|| crate::studio_vfs::read_uri(id).map(|b| (*b).clone()))
             .or_else(|| match asset_ref(id) {
                 Some(a) => crate::studio_vfs::read_rbx_asset(a.id)
                     .map(|b| (*b).clone())
@@ -7296,7 +7285,7 @@ pub fn mesh_colored_triangles(id: &str) -> Option<Vec<([Vec3; 3], Option<[f32; 3
     }
     let bytes: Vec<u8> = generated(id)
         .map(|b| b.to_vec())
-        .or_else(|| bundled_bytes(id).map(|b| (*b).clone()))
+        .or_else(|| crate::studio_vfs::read_uri(id).map(|b| (*b).clone()))
         .or_else(|| match asset_ref(id) {
             Some(a) => crate::studio_vfs::read_rbx_asset(a.id)
                 .map(|b| (*b).clone())

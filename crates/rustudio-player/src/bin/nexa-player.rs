@@ -169,6 +169,9 @@ impl Preview {
         game.allow_multi_window = false;
         game.keep_game_settings = false;
         let asset_count = doc.asset_count();
+        // Resolve static dependencies in the initial viewport, including models that never enter Play.
+        // The host owns network policy. The isolated game only reports bounded numeric IDs.
+        rustudio_core::studio_vfs::trace_preview_misses();
         let kind = doc.install(&mut game);
         let now = Instant::now();
         Self {
@@ -196,7 +199,6 @@ impl Preview {
 
     fn play(&mut self) {
         self.stop();
-        rustudio_core::studio_vfs::trace_preview_misses();
         preview::start(&mut self.game, self.kind);
         self.failed = !self.game.is_playing();
         self.started = Instant::now();
@@ -249,9 +251,9 @@ impl Preview {
                     } else if self.asset_count > 0 {
                         if playing { "Playing with assets" } else { "Preview with assets" }
                     } else if playing {
-                        "Playing offline"
+                        "Playing"
                     } else {
-                        "Offline preview"
+                        "Preview"
                     });
                 });
             });

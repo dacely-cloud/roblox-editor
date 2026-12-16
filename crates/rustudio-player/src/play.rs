@@ -39,8 +39,6 @@ use rustudio_render::scene::f32_of;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "play_network.rs"]
 pub(crate) mod network;
-#[path = "guest_avatar.rs"]
-mod guest_avatar;
 #[path = "play_game.rs"]
 pub mod game;
 #[path = "play_drag.rs"]
@@ -5596,13 +5594,7 @@ impl Game {
             }
             None => {
                 let appearance = self.takes_appearance(player);
-                let guest = appearance && rig_type == RigType::R15 && self.account.avatar().is_none()
-                    && rustudio_core::offline::enabled() && guest_avatar::allowed(&self.doc, player);
-                let (colors, scales) = if guest {
-                    (guest_avatar::COLORS, rig::Scales::default())
-                } else {
-                    self.character_look(rig_type, appearance)
-                };
+                let (colors, scales) = self.character_look(rig_type, appearance);
                 let m = rig::insert_character(
                     &mut self.doc.dom,
                     ws,
@@ -5649,11 +5641,7 @@ impl Game {
                         "(or says what failed); stop and press Play again after it.",
                     ));
                 }
-                if guest && meshes == 0 {
-                    guest_avatar::dress(&mut self.doc, m);
-                } else {
-                    self.dress_character(m);
-                }
+                self.dress_character(m);
                 // (a load without the appearance has no Body Colors and no
                 // OriginalPosition on the root's RootAttachment: both come
                 // with the appearance; REE rigs.luau R15 body and Dress,
@@ -6265,7 +6253,7 @@ impl Game {
 
     /// Emulate Studio's failed web lookup only in Studio offline mode
     /// (REE server.luau R.AppearanceWait, loopback/character_appearance_offline).
-    /// Nexa's isolated player loads its guest entirely locally. Use the normal
+    /// Nexa's isolated player uses a local character. Use the normal
     /// spawn countdown so PlayerAdded and PlayerScripts still run first.
     fn wait_for_unreachable_avatar(&self, player: Ref) -> bool {
         !rustudio_core::offline::enabled()

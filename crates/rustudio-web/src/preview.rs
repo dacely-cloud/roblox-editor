@@ -100,6 +100,9 @@ impl Preview {
         let document = preview::kind_from_name(&name)
             .and_then(|kind| PreviewDocument::decode(kind, name, bytes))
             .map_err(|error| JsValue::from_str(error.message()))?;
+        // Resolve static dependencies in the initial viewport, including models that never enter Play.
+        // The host owns network policy. The isolated game only reports bounded numeric IDs.
+        rustudio_core::studio_vfs::trace_preview_misses();
         app.loaded = Some(document.install(&mut app.game));
         app.context.request_repaint();
         Ok(())
@@ -123,7 +126,6 @@ impl Preview {
             app.stop();
         }
         if !app.game.is_playing() {
-            rustudio_core::studio_vfs::trace_preview_misses();
             preview::start(&mut app.game, kind);
             if !app.game.is_playing() {
                 return Err("Rustudio could not start this preview.".into());

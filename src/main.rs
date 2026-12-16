@@ -68,6 +68,9 @@ fn main() -> eframe::Result<()> {
     }
     rustudio_core::profiler::alloc::CountingAlloc::mark_installed();
     rustudio_core::profiler::set_build(option_env!("RUSTUDIO_GIT_SHA").unwrap_or(""));
+    if rustudio_core::offline::enabled() {
+        rustudio_core::studio_vfs::load_cached_avatar();
+    }
     if rustudio_core::offline::enabled() && std::env::args_os().any(|arg| arg == "--play-only") {
         rustudio_core::studio_vfs::trace_preview_misses();
     }

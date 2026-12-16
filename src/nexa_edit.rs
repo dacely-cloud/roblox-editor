@@ -3,6 +3,7 @@
 
 mod materials;
 mod references;
+mod settings;
 
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -116,6 +117,7 @@ struct Request {
     output: Option<PathBuf>,
     selection: Option<String>,
     script: Option<String>,
+    settings: Option<serde_json::Map<String, Value>>,
     #[serde(default)]
     imports: Vec<Import>,
     depth: Option<usize>,
@@ -183,6 +185,7 @@ fn edit(doc: Document, script: &str) -> Result<(Document, Vec<(Level, String)>),
     rt.lua
         .set_memory_limit(128 * 1024 * 1024)
         .map_err(|e| describe_error(&e))?;
+    rt.lua.set_app_data(security::EditorLighting);
     rt.install_side().map_err(|e| describe_error(&e))?;
     let mut world = World::new(doc, RunMode::Edit);
     world.script_timeout = Some(10.0);
@@ -254,7 +257,7 @@ fn list(
 
 /// Resolve by name after the command finishes. Unlike an interactive Explorer
 /// lookup, exporting the first of multiple siblings could silently lose work.
-fn export_root(doc: &Document, path: &str) -> Result<Ref, String> {
+fn unique_path(doc: &Document, path: &str) -> Result<Ref, String> {
     let mut parts = tree::split(path)?.into_iter().peekable();
     if parts.peek().is_some_and(|name| name == "game") {
         parts.next();
@@ -274,6 +277,11 @@ fn export_root(doc: &Document, path: &str) -> Result<Ref, String> {
             return Err(format!("Ambiguous selection component {name:?}"));
         }
     }
+    Ok(root)
+}
+
+fn export_root(doc: &Document, path: &str) -> Result<Ref, String> {
+    let root = unique_path(doc, path)?;
     let selected = doc.dom.get_by_ref(root).ok_or("Missing selection")?;
     if is_service(selected.class.as_str()) || !is_model_deserializable(selected.class.as_str()) {
         return Err("Select a model, animation or other exportable instance, not a service".into());
@@ -341,10 +349,12 @@ fn execute(mut req: Request) -> Result<Value, String> {
             ));
         }
     }
+    let old = settings::technology(&doc);
     let (mut doc, lines) = match req.script {
         Some(script) => edit(doc, &script)?,
         None => (doc, Vec::new()),
     };
+    let configured = settings::apply(&mut doc, req.settings, old)?;
     let selection = req
         .selection
         .as_deref()
@@ -399,6 +409,9 @@ fn execute(mut req: Request) -> Result<Value, String> {
     }
     let mut report = json!({"ok": true, "instances": instances, "tree": tree,
         "output": output, "truncated": truncated, "saved": req.output.is_some()});
+    if configured > 0 {
+        report["configured"] = json!(configured);
+    }
     references.append(&mut report);
     if let Some(packs) = materials {
         report["materialPacks"] = json!(packs.ranked());
