@@ -46,6 +46,9 @@ PREVIEW_GPU=reject-software node checks/nexa-preview/check.mjs
 # Linux with hardware Vulkan available
 PREVIEW_GPU=hardware node checks/nexa-preview/check.mjs
 PREVIEW_GPU=hardware node checks/nexa-preview/check.mjs checks/nexa-preview/prop.rbxmx
+# Exercise the website player with the specified backend during Play
+PREVIEW_GPU=hardware PREVIEW_GPU_LOSS=webgl2 node checks/nexa-preview/check.mjs
+PREVIEW_GPU=hardware PREVIEW_GPU_LOSS=webgpu node checks/nexa-preview/check.mjs
 ```
 
 The browser check runs Chromium headless with SwiftShader on two ephemeral
@@ -100,6 +103,13 @@ origin, and always set that exact target origin when sending messages.
 | `{type: "restart"}` | `playing` | Stop and run a new Play session |
 | `{type: "stop"}` | `stopped` | Restore the original scene |
 | Any failure | `{type: "error", message}` | Close or recreate the iframe |
+
+When `ready.frames` is true, the host may request `frames: true` on load.
+During Play the viewport reports `{type: "frame"}` about once every two seconds.
+Pause any timeout while the tab is hidden or the player is outside the viewport.
+Chat offers a retry after 12 visible seconds without a report. Losing the WebGL
+context or WebGPU device ends the session with a single error. Recreate the
+frame and reload the attachment to play again.
 
 Wait for each reply before the next command. A session ending inside the game
 also sends `stopped`. Accepted formats are .rbxl, .rbxlx, .rbxm and .rbxmx up to 32 MiB. Binary

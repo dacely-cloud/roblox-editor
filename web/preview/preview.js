@@ -144,7 +144,6 @@ async function boot(origin, isolated) {
   window.__rswAudioState = (state, voices) => {
     enable.hidden = !voices || state !== 'suspended';
   };
-  window.addEventListener('pagehide', () => audio.close(), {once: true});
   // The page's mute adds to any mute the game sets. Neither can unmute the other.
   let gameMuted = false;
   let pageMuted = false;
@@ -159,6 +158,10 @@ async function boot(origin, isolated) {
   }
   let failed = false;
   let loaded = false;
+  let reportFrames = false;
+  window.addEventListener('pagehide', () => {
+    fail('The player closed. Retry to reload the preview.');
+  }, {once: true});
   function reply(type, message) {
     if (!failed) post({channel, type, message});
   }
@@ -184,15 +187,15 @@ async function boot(origin, isolated) {
     const player = new Preview();
     const desktop = location.hash === '#windows' || location.hash === '#desktop';
     let renderer;
-    if (desktop) {
-      canvas.addEventListener('webglcontextlost', () => fail('GPU connection lost. Reopen the preview.'), {once: true});
-    }
+    const gpuLost = () => fail('GPU connection lost. Retry to reload the preview.');
+    canvas.addEventListener('webglcontextlost', gpuLost, {once: true});
     const touch = touchPrimary(navigator, matchMedia('(pointer: coarse)').matches);
     if (touch) document.body.classList.add('touch');
     await player.start(canvas, () => {
       audio.stopAll();
       reply('stopped');
-    }, (backend, name, cpu) => {
+    }, (backend, name, cpu, deviceLost) => {
+      if (backend === 'webgpu') deviceLost.then(gpuLost, gpuLost);
       if (!desktop) return true;
       if (!hardwareAdapter(backend, name, cpu, navigator.platform)) {
         fail('Desktop playtests require a hardware GPU. Enable acceleration or download the place.');
@@ -205,7 +208,9 @@ async function boot(origin, isolated) {
     }, (lines, cleared) => {
       // At most one message per frame. The page bounds and renders these lines as text only.
       if (!failed && loaded) post({channel, type: 'output', lines, cleared});
-    }, touch);
+    }, touch, () => {
+      if (reportFrames) reply('frame');
+    });
     if (desktop && !renderer) {
       player.destroy();
       player.free();
@@ -225,6 +230,7 @@ async function boot(origin, isolated) {
           if (!boundedPlace(data)) return fail('Choose a valid Roblox place or model up to 32 MiB.');
           player.load(data.name, new Uint8Array(data.bytes), data.assetReplies === true);
           loaded = true;
+          reportFrames = data.frames === true;
           status.textContent = '';
           reply('loaded');
         } else if (loaded && data.type === 'addAssets') {
@@ -259,7 +265,7 @@ async function boot(origin, isolated) {
       }
     });
     status.textContent = 'Waiting for a place or model…';
-    if (!failed) post({channel, type: 'ready', renderer, assetUpdates: true, assetReplies: true, output: true, mute: true});
+    if (!failed) post({channel, type: 'ready', renderer, frames: true, assetUpdates: true, assetReplies: true, output: true, mute: true});
   } catch {
     fail('Could not start Rustudio. Check WebGPU or WebGL2 support.');
   }

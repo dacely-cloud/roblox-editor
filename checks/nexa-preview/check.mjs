@@ -24,7 +24,12 @@ assert.ok(extension, 'Expected a Roblox place or model fixture');
 const model = /^rbxm/i.test(extension);
 const gpu = process.env.PREVIEW_GPU;
 const hardware = gpu === 'hardware';
-const desktop = hardware || gpu === 'reject-software';
+const lossBackend = process.env.PREVIEW_GPU_LOSS;
+const loseContext = lossBackend === 'webgl2' || lossBackend === 'webgpu';
+if (lossBackend !== undefined) {
+  assert.ok(loseContext && gpu !== 'reject-software', 'Specify webgl2 or webgpu for PREVIEW_GPU_LOSS with a playable browser');
+}
+const desktop = !loseContext && (hardware || gpu === 'reject-software');
 const script = await readFile(new URL('preview.js', base), 'utf8');
 const kind = process.env.PREVIEW_ASSETS;
 const playback = ['sound', 'animation'].includes(kind);
@@ -184,9 +189,10 @@ async function verify(browser, host, origin) {
   }
   const renderer = await expect('ready');
   if (hardware) {
-    assert.match(renderer, /^(webgpu|webgl2)$/);
+    if (desktop) assert.match(renderer, /^(webgpu|webgl2)$/);
     const {gpu: device} = await send('SystemInfo.getInfo');
-    console.log('Desktop hardware renderer:', renderer, device.auxAttributes.glRenderer);
+    assert.doesNotMatch(device.auxAttributes.glRenderer, /swiftshader|llvmpipe|software/i);
+    console.log('Hardware renderer:', renderer ?? '', device.auxAttributes.glRenderer);
   }
   await command('load', 'loaded');
   const original = await screenshot();
@@ -205,6 +211,35 @@ async function verify(browser, host, origin) {
   assert.equal(level, '21');
   assert.match(aa, /^(msaa-4|edge-filter)$/);
   console.log('Preview quality', level, 'anti-aliasing', aa);
+  if (loseContext) {
+    await command('play', 'playing');
+    for (let i = 0; i < 40 && !await evaluate('window.framesRendered'); i++) await pause(250);
+    assert.ok(await evaluate('window.framesRendered'), 'Expected a viewport report before losing the device');
+    const {frameTree} = await call('Page.getFrameTree');
+    const frameId = frameTree.childFrames[0].frame.id;
+    const {executionContextId} = await call('Page.createIsolatedWorld', {frameId});
+    const {result} = await call('Runtime.evaluate', {
+      contextId: executionContextId,
+      expression: `(() => {
+        const canvas = document.querySelector('canvas');
+        const gl = canvas.getContext('webgl2');
+        if (gl) {
+          gl.getExtension('WEBGL_lose_context')?.loseContext();
+          return gl.isContextLost() && 'webgl2';
+        }
+        const device = canvas.getContext('webgpu')?.getConfiguration()?.device;
+        device?.destroy();
+        return device && 'webgpu';
+      })()`,
+    });
+    assert.equal(result.value, lossBackend, 'Expected to lose the active presentation backend');
+    await pause(1200);
+    const events = await evaluate('window.messages');
+    assert.deepEqual(events.map(event => event.type), ['error']);
+    assert.match(events[0].message, /GPU connection lost/);
+    console.log('Website reported a single', lossBackend, 'failure during Play.');
+    return;
+  }
   if (String(fixture).endsWith('opening.rbxlx')) {
     assert.ok(await hasPart(original, false, true), 'An unposed camera must frame the elevated red arena before Play');
     console.log('Camera without a saved pose opened on the visible level.');
@@ -423,11 +458,15 @@ let browser;
 let watchdog;
 try {
   const origin = await listen((request, response) => {
-    const name = request.url.slice('/preview/'.length);
+    const name = request.url.slice('/preview/'.length).split('?')[0];
     if (!assets.has(name)) return response.writeHead(404).end();
     response.setHeader('Content-Type', assets.get(name));
     // Substitute just the test chat origin. Keep the real desktop GPU check,
     // WASM and message protocol running inside the cross-origin sandbox.
+    // Headless Chrome can return null on the first adapter request while Dawn starts.
+    if (name === 'preview.js' && lossBackend === 'webgpu') {
+      return response.end('await navigator.gpu?.requestAdapter();\n' + script);
+    }
     if (name === 'preview.js' && desktop) {
       return response.end(script.replace('nervachat://localhost', host));
     }
@@ -437,18 +476,21 @@ try {
     response.setHeader('Content-Type', 'text/html');
     response.end(`<!doctype html><link rel="icon" href="data:,"><body style="margin:0"><script>
       window.messages = [];
+      window.framesRendered = 0;
       window.misses = [];
       const channel = 'nexa.roblox.preview.v1';
       window.addEventListener('message', event => {
         if (event.source === frames[0] && event.origin === '${origin}' && event.data?.channel === channel) {
           // Output lines arrive at any point in Play; the checks wait only for replies.
-          if (event.data.type === 'missingAsset') misses.push(event.data.id);
+          if (event.data.type === 'frame') framesRendered++;
+          else if (event.data.type === 'missingAsset') misses.push(event.data.id);
           else if (event.data.type !== 'output') messages.push(event.data);
         }
       });
       window.sendCommand = type => {
         const command = {channel, type};
         if (type === 'load') {
+          command.frames = ${loseContext};
           command.name = 'play.${extension}';
           command.bytes = Uint8Array.from(atob('${place.toString('base64')}'), c => c.charCodeAt(0)).buffer;
         }
@@ -459,7 +501,7 @@ try {
         frames[0].postMessage(command, '${origin}', command.bytes ? [command.bytes] : []);
       };
     </script><iframe width="600" height="400" style="border:0" referrerpolicy="origin"
-      sandbox="allow-same-origin allow-scripts allow-pointer-lock" src="${origin}/preview/index.html${desktop ? '#desktop' : ''}"></iframe>`);
+      sandbox="allow-same-origin allow-scripts allow-pointer-lock" src="${origin}/preview/index.html${desktop ? '#desktop' : lossBackend === 'webgpu' ? '?webgpu=1' : ''}"></iframe>`);
   });
   // A forced vendor ICD can override --use-angle=swiftshader on Linux.
   // Leave the hardware test and the calling process's environment intact.
@@ -467,7 +509,7 @@ try {
   // A forwarded X display can cause EGL_NOT_INITIALIZED before WebGL starts.
   // The headless software tests need no connection to an existing desktop.
   if (!hardware && process.platform === 'linux') delete env.DISPLAY;
-  const flags = [];
+  const flags = lossBackend === 'webgl2' ? ['--disable-webgpu'] : [];
   if (gpu === 'reject-software') {
     delete env.VK_DRIVER_FILES;
     delete env.VK_ICD_FILENAMES;

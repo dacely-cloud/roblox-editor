@@ -38,6 +38,7 @@ impl Preview {
         missing: js_sys::Function,
         output: js_sys::Function,
         touch: bool,
+        frame_present: js_sys::Function,
     ) -> Result<(), JsValue> {
         // This entry point bypasses Studio's device detection. Set the native
         // touch flag before PlayerScripts first read UserInputService.
@@ -64,11 +65,19 @@ impl Preview {
                         Backend::Gl => "webgl2",
                         _ => "unknown",
                     };
-                    let allowed = check_adapter.call3(
+                    // Watch the device actually used for presentation. Only the loss promise
+                    // crosses into the player script, never the device or its diagnostic text.
+                    let lost = state
+                        .device
+                        .as_webgpu()
+                        .map(|device| JsValue::from(device.lost()))
+                        .unwrap_or(JsValue::UNDEFINED);
+                    let allowed = check_adapter.call4(
                         &JsValue::NULL,
                         &backend.into(),
                         &info.name.into(),
                         &JsValue::from_bool(info.device_type == DeviceType::Cpu),
+                        &lost,
                     );
                     if !matches!(allowed, Ok(value) if value.is_truthy()) {
                         return Err("GPU renderer unavailable".into());
@@ -85,6 +94,8 @@ impl Preview {
                         stopped,
                         missing,
                         output,
+                        frame_present,
+                        last_report: Instant::now(),
                         sent: 0,
                         context: cc.egui_ctx.clone(),
                         loaded: None,
@@ -178,6 +189,8 @@ struct Player {
     loaded: Option<DocKind>,
     started: Instant,
     last_frame: Instant,
+    frame_present: js_sys::Function,
+    last_report: Instant,
     /// Ctrl+F6 / the Settings page's Micro Profiler: the profiler over the
     /// lower part of the frame.
     profiler: ProfilerOverlay,
@@ -290,6 +303,12 @@ impl eframe::App for Player {
             let _ = self.missing.call1(&JsValue::NULL, &JsValue::from_str(&id.to_string()));
         }
         if game.is_playing() {
+            // Report progress from the viewport loop itself. A browser timer could
+            // keep running after the game stopped drawing. No per-frame JS calls.
+            if now.duration_since(self.last_report).as_secs() >= 2 {
+                self.last_report = now;
+                let _ = self.frame_present.call0(&JsValue::NULL);
+            }
             self.context.request_repaint();
         }
         self.forward_output();
