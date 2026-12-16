@@ -29,6 +29,11 @@
         <string name="Name">Playtest</string>
         <ProtectedString name="Source"><![CDATA[
           game:GetService("ContentProvider"):PreloadAsync({"rbxassetid://999999999999"})
+          -- The red part also signals that Play has a camera subject.
+          local players = game:GetService("Players")
+          local player = players:GetPlayers()[1] or players.PlayerAdded:Wait()
+          local character = player.Character or player.CharacterAdded:Wait()
+          character:WaitForChild("HumanoidRootPart")
           local part = Instance.new("Part")
           part.Anchored = true
           part.Size = Vector3.new(6, 6, 6)

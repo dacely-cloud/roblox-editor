@@ -54,21 +54,25 @@ pub enum Unavailable {
     MemoryPressure,
 }
 
-// The 960x600 native player used ~384 MiB in a measured NVIDIA/X11
-// playtest. Conservatively reject only budgets below 256 MiB before
-// creating a device: the driver can crash before wgpu reports an OOM.
+// Level 21 needs room for multisampled targets, shadows and mesh slabs.
+// A busy Vulkan device may have no usable budget estimate. Prefer a
+// verified fit over the first device with an unknown memory budget.
+const MIN_HEADROOM: u64 = 512 << 20;
 fn choose<T>(
     candidates: impl Iterator<Item = T>,
     free: impl Fn(&T) -> Option<u64>,
 ) -> Result<T, Unavailable> {
     let mut reason = Unavailable::NoHardware;
+    let mut unmeasured = None;
     for candidate in candidates {
-        if free(&candidate).is_none_or(|bytes| bytes >= 256 << 20) {
-            return Ok(candidate);
+        match free(&candidate) {
+            Some(bytes) if bytes >= MIN_HEADROOM => return Ok(candidate),
+            Some(_) => reason = Unavailable::MemoryPressure,
+            None if unmeasured.is_none() => unmeasured = Some(candidate),
+            None => {}
         }
-        reason = Unavailable::MemoryPressure;
     }
-    Err(reason)
+    unmeasured.ok_or(reason)
 }
 
 pub fn configuration(failure: Arc<OnceLock<Unavailable>>) -> WgpuConfiguration {
@@ -110,11 +114,12 @@ mod tests {
             Err(Unavailable::MemoryPressure)
         );
         assert_eq!(
-            pick(&[Some(55 << 20), Some(504 << 20)]),
-            Ok(Some(504 << 20))
+            pick(&[Some(55 << 20), Some(1024 << 20)]),
+            Ok(Some(1024 << 20))
         );
         assert_eq!(pick(&[Some(0), None]), Ok(None));
-        assert_eq!(pick(&[Some(256 << 20)]), Ok(Some(256 << 20)));
+        assert_eq!(pick(&[None, Some(MIN_HEADROOM)]), Ok(Some(MIN_HEADROOM)));
+        assert_eq!(pick(&[Some(456 << 20)]), Err(Unavailable::MemoryPressure));
     }
 
     #[test]

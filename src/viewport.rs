@@ -2792,14 +2792,22 @@ impl Editor {
         }
         let painter = ui.painter_at(rect);
         self.game.show_wireframe = self.show_wireframe && !self.clean_view;
+        // Keep the final 12 ticks at 60 Hz for shadow and temporal history.
+        // Video, multi-shot runs and interactive viewports draw normally.
+        let run = &self.harness.run;
+        let defer_still = run.no_ui && run.from_play && run.screenshot.is_some()
+            && run.shots.is_empty() && !run.screenshot_requested
+            && rustudio_core::offline::enabled()
+            && run.shot_after.is_some_and(|at| run.play_game_time.unwrap_or(0.0) + 0.20 < at)
+            && std::env::var_os("RUSTUDIO_NEXA_VIDEO").is_none();
         if immersive {
             // Render at the real viewport's physical size (respecting user
             // Performance resolution, bypassing any device/test size override).
             let previous = self.game.view_render_size.take();
-            self.game.draw_world(&ctx, &painter, rect, lines, self.harness.run.started, dt);
+            self.game.draw_world(&ctx, &painter, rect, lines, self.harness.run.started, dt, !defer_still);
             self.game.view_render_size = previous;
         } else {
-            self.game.draw_world(&ctx, &painter, rect, lines, self.harness.run.started, dt);
+            self.game.draw_world(&ctx, &painter, rect, lines, self.harness.run.started, dt, !defer_still);
         }
         self.hud.viewport_drawn |= self.game.viewport_drawn;
         self.hud.viewport_layer = Some(resp.layer_id);

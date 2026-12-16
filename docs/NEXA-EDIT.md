@@ -84,3 +84,10 @@ No mount or camera staging is written back to the source file. A separate
 `--nexa-edit` inspection can read a loose animation sequence without running it.
 For playback, include a compatible rig. For multiple clients, import the model
 into a place and play the saved place.
+
+### New place lighting
+
+For a new place the worker writes Voxel technology and its Unified Lighting
+settings (Soft and lighting priority off), global shadows, and environment
+diffuse and specular scales of 1. This occurs in the new document before
+edit scripts run. Opening and saving an existing place preserves its lighting.

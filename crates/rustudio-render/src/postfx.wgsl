@@ -14,7 +14,7 @@
 struct PostFxUniform {
     // p0: (exposure, blur_weight, tonemap_mode, flags)
     // tonemap_mode: 0 = Default, 1 = Retro, 2 = RawSqrt (no tone curve / debug)
-    // flags: bit0 = terrain_capture_id, bit1 = raw_debug
+    // flags: bit0 = terrain_capture_id, bit1 = raw_debug, bit2 = single-sample edge smoothing
     p0: vec4<f32>,
     // p1: (bloom_intensity, bloom_threshold, upsample_weight, near_plane)
     p1: vec4<f32>,
@@ -546,9 +546,34 @@ fn apply_tonemap(x: vec3<f32>) -> vec3<f32> {
     return (y * (ax + vec3<f32>(0.4))) / (y * (ax + vec3<f32>(0.38)) + vec3<f32>(0.12));
 }
 
+// WebGL2 cannot sample the MSAA depth and scene textures. Filter only
+// contrasting edges in the encoded scene, before compositing the UI.
+// Follow the local edge tangent and reject taps beyond the local luma range.
+fn smooth_edges(uv: vec2<f32>, center: vec3<f32>) -> vec3<f32> {
+    let px = 1.0 / vec2<f32>(textureDimensions(tex0));
+    let lum = vec3<f32>(0.299, 0.587, 0.114);
+    let nw = dot(lum, textureSampleLevel(tex0, samp_lin, uv - px, 0.0).rgb);
+    let ne = dot(lum, textureSampleLevel(tex0, samp_lin, uv + vec2<f32>(px.x, -px.y), 0.0).rgb);
+    let sw = dot(lum, textureSampleLevel(tex0, samp_lin, uv + vec2<f32>(-px.x, px.y), 0.0).rgb);
+    let se = dot(lum, textureSampleLevel(tex0, samp_lin, uv + px, 0.0).rgb);
+    let mid = dot(lum, center);
+    let lo = min(mid, min(min(nw, ne), min(sw, se)));
+    let hi = max(mid, max(max(nw, ne), max(sw, se)));
+    if (hi - lo < max(0.025, hi * 0.12)) { return center; }
+    let tangent = vec2<f32>(sw + se - nw - ne, nw + sw - ne - se);
+    let scale = min(abs(tangent.x), abs(tangent.y)) + max(0.008, (nw + ne + sw + se) * 0.03125);
+    let step_uv = px * clamp(tangent / scale, vec2<f32>(-8.0), vec2<f32>(8.0));
+    let inner = 0.5 * (textureSampleLevel(tex0, samp_lin, uv - step_uv / 6.0, 0.0).rgb
+                      + textureSampleLevel(tex0, samp_lin, uv + step_uv / 6.0, 0.0).rgb);
+    let wide = 0.5 * inner + 0.25 * (textureSampleLevel(tex0, samp_lin, uv - step_uv * 0.5, 0.0).rgb
+                                  + textureSampleLevel(tex0, samp_lin, uv + step_uv * 0.5, 0.0).rgb);
+    let result = dot(lum, wide);
+    return select(wide, inner, result < lo || result > hi);
+}
+
 @fragment
 fn fs_image_process(in: PostOut) -> @location(0) vec4<f32> {
-    let raw = textureSampleLevel(tex0, samp_lin, in.uv, 0.0).rgb;
+    var raw = textureSampleLevel(tex0, samp_lin, in.uv, 0.0).rgb;
     let flags = u32(u.p0.w + 0.5);
     if ((flags & 1u) != 0u) {
         // TERRAIN_CAPTURE_ID bypass
@@ -561,6 +586,7 @@ fn fs_image_process(in: PostOut) -> @location(0) vec4<f32> {
         return vec4<f32>(dbg, 1.0);
     }
 
+    if ((flags & 4u) != 0u) { raw = smooth_edges(in.uv, raw); }
     let scene_lin = scene_post_exp_linear(raw);
     let bloom = textureSampleLevel(tex1, samp_lin, in.uv, 0.0).rgb;
     let sunrays = textureSampleLevel(tex2, samp_lin, in.uv, 0.0).rgb;

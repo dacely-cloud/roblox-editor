@@ -22,6 +22,12 @@ const SPRITE_QUALITY: [u8; 21] = [
 pub struct Profile(u8);
 
 impl Profile {
+    /// Fixed native and browser preview profile. Capability checks still
+    /// apply when the GPU allocates the actual targets.
+    pub fn highest() -> Self {
+        Self(MAX_LEVEL)
+    }
+
     /// The profile of quality level `level` (1..=21).
     pub fn at(level: u8) -> Self {
         Self(level.clamp(1, MAX_LEVEL))
@@ -435,6 +441,14 @@ mod tests {
             automatic.observe(1000.0, None);
         }
         assert_eq!(automatic.level, START_LEVEL);
+    }
+
+    #[test]
+    fn highest_profile_enables_the_full_preview_pipeline() {
+        let q = Profile::highest();
+        assert_eq!((q.level(), q.samples(), q.detail()), (21, 4, 2.0));
+        assert_eq!(q.shadow_tile_divisor(), 1);
+        assert!(q.ssao() && q.clouds() && q.bloom() && q.depth_of_field() && q.sun_rays());
     }
 
     #[test]

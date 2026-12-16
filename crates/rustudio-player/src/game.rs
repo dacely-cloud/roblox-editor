@@ -1053,7 +1053,7 @@ impl Game {
         let tris_mib = rustudio_core::assets::mesh_triangles_bytes() >> 20;
         let (col_q, col_n) = rustudio_physics::collision::stats();
         let (pcm_bytes, pcm_n) = rustudio_engine::runtime::domains::media::pcm_cache_stats();
-        let q_lvl = self.automatic_quality.profile().level();
+        let q_lvl = self.quality_profile().unwrap_or_else(|| self.automatic_quality.profile()).level();
         let cpu_ms = self.quality_cpu_ms;
         let (lua_s, lua_c) = self
             .play

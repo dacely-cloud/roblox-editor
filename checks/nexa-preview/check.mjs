@@ -157,6 +157,12 @@ async function verify(browser, host, origin) {
       }
     }
     let png = await screenshot();
+    // On slow adapters Play can begin well before character replication.
+    // Wait for the fixture's spawn signal before sending camera input.
+    if (!kind && !process.argv[2]) {
+      const deadline = Date.now() + 30000;
+      while (!await hasPart(png) && Date.now() < deadline) png = await screenshot(350);
+    }
     // The first GUI draw can precede the GPU upload of its image.
     if (snapshot || discover) {
       for (let i = 0; i < 14 && !await hasPart(png); i++) png = await screenshot(250);
@@ -179,6 +185,16 @@ async function verify(browser, host, origin) {
   }
   await command('load', 'loaded');
   const original = await screenshot();
+  // Read the actual render target, including the single-sample GL fallback.
+  const {documents, strings} = await call('DOMSnapshot.captureSnapshot', {computedStyles: []});
+  const attrs = documents.flatMap(doc => doc.nodes.attributes)
+    .map(list => list.map(id => strings[id])).find(list => list.includes('data-render-quality'));
+  assert.ok(attrs, 'No preview render target was allocated');
+  const level = attrs[attrs.indexOf('data-render-quality') + 1];
+  const aa = attrs[attrs.indexOf('data-anti-aliasing') + 1];
+  assert.equal(level, '21');
+  assert.match(aa, /^(msaa-4|edge-filter)$/);
+  console.log('Preview quality', level, 'anti-aliasing', aa);
   if (String(fixture).endsWith('opening.rbxlx')) {
     assert.ok(await hasPart(original, false, true), 'An unposed camera must frame the elevated red arena before Play');
     console.log('Camera without a saved pose opened on the visible level.');

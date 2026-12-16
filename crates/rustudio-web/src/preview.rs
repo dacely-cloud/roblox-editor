@@ -39,7 +39,7 @@ impl Preview {
         let (options, _, _) = super::web_options();
         self.runner
             .start(
-                canvas,
+                canvas.clone(),
                 options,
                 Box::new(move |cc| {
                     // Inspect the actual presentation adapter before constructing a game or
@@ -71,6 +71,8 @@ impl Preview {
                     game.keep_game_settings = false;
                     Ok(Box::new(Player {
                         game,
+                        canvas,
+                        samples: None,
                         stopped,
                         missing,
                         context: cc.egui_ctx.clone(),
@@ -148,6 +150,8 @@ impl Preview {
 }
 
 struct Player {
+    canvas: web_sys::HtmlCanvasElement,
+    samples: Option<u32>,
     game: Game,
     stopped: js_sys::Function,
     missing: js_sys::Function,
@@ -207,6 +211,16 @@ impl eframe::App for Player {
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(theme::bg()))
             .show(ui, |ui| game.preview_viewport(ui, self.started, kind));
+        // Diagnostics stay on this canvas. Never expose adapter identifiers to the parent.
+        let samples = game.renderer.as_ref().and_then(|renderer| renderer.viewport_samples());
+        if samples != self.samples {
+            self.samples = samples;
+            if let (Some(count), Some(profile)) = (samples, game.quality_profile()) {
+                let aa = if count > 1 { format!("msaa-{count}") } else { "edge-filter".to_owned() };
+                let _ = self.canvas.set_attribute("data-render-quality", &profile.level().to_string());
+                let _ = self.canvas.set_attribute("data-anti-aliasing", &aa);
+            }
+        }
         while let Some(id) = rustudio_core::studio_vfs::next_preview_miss() {
             let _ = self.missing.call1(&JsValue::NULL, &JsValue::from_str(&id.to_string()));
         }

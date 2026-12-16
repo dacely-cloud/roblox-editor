@@ -281,7 +281,7 @@ pub fn run<A: eframe::App>(
             }
             // Keep the game, VFX and texture updates running at Play speed.
             // Only compose the final UI texture when a consumer needs it.
-            if video.is_none() || capture || !shots.is_empty() {
+            if (video.is_none() && !rustudio_core::offline::enabled()) || capture || !shots.is_empty() {
                 let jobs = ctx.tessellate(out.shapes, ppp);
                 let screen = egui_wgpu::ScreenDescriptor { size_in_pixels: size, pixels_per_point: ppp };
                 let mut enc = rs.device.create_command_encoder(&Default::default());

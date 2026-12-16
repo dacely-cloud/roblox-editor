@@ -17,6 +17,33 @@ use serde_json::{json, Value};
 
 use crate::mcp::{clip_text, tree};
 
+/// Technology is a protected property in Luau. Write the initial lighting
+/// through the document API, only when creating a new place. Current Studio
+/// also reads the corresponding Unified Lighting pair for Voxel.
+fn new_place() -> Result<Document, String> {
+    use rbx_dom_weak::{types::{Enum, Variant}, ustr};
+
+    const VOXEL: u32 = 1;
+    const SOFT: u32 = 1;
+    let mut doc = Document::empty();
+    doc.ensure_services();
+    let lighting = doc.find_child(doc.dom.root_ref(), "Lighting").ok_or("Missing Lighting")?;
+    let props = &mut doc.dom.get_by_ref_mut(lighting).ok_or("Missing Lighting")?.properties;
+    for (key, value) in [
+        ("Technology", Variant::Enum(Enum::from_u32(VOXEL))),
+        ("LightingStyle", Variant::Enum(Enum::from_u32(SOFT))),
+        ("PrioritizeLightingQuality", Variant::Bool(false)),
+        ("GlobalShadows", Variant::Bool(true)),
+        ("Brightness", Variant::Float32(2.0)),
+        ("ShadowSoftness", Variant::Float32(0.25)),
+        ("EnvironmentDiffuseScale", Variant::Float32(1.0)),
+        ("EnvironmentSpecularScale", Variant::Float32(1.0)),
+    ] {
+        props.insert(ustr(key), value);
+    }
+    Ok(doc)
+}
+
 const REQUEST_BYTES: usize = 1024 * 1024;
 const FILE_BYTES: usize = 128 * 1024 * 1024;
 const MAX_EDIT_FRAMES: usize = 600;
@@ -268,9 +295,7 @@ fn execute(mut req: Request) -> Result<Value, String> {
                 .into_owned(),
         )?
     } else {
-        let mut doc = Document::empty();
-        doc.ensure_services();
-        doc
+        new_place()?
     };
     doc.ensure_current_camera();
     for import in req.imports {

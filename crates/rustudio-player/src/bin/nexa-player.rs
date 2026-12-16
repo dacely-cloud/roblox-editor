@@ -278,13 +278,19 @@ impl eframe::App for Preview {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
-        if rustudio_render::gpu_health::lost().is_some()
-            || rustudio_render::gpu_health::take_uncaptured().is_some()
+        if let Some(error) = rustudio_render::gpu_health::lost().map(str::to_owned)
+            .or_else(rustudio_render::gpu_health::take_uncaptured)
         {
+            eprintln!("Rustudio renderer stopped: {error}");
             std::process::exit(1);
         }
         // Announce readiness after the initial viewport has been submitted.
         if self.game.frame_no == 1 {
+            if let (Some(renderer), Some(profile)) = (&self.game.renderer, self.game.quality_profile()) {
+                if let Some(samples) = renderer.viewport_samples() {
+                    eprintln!("Rustudio preview quality {} with {samples} scene samples", profile.level());
+                }
+            }
             self.ready.store(true, Ordering::Release);
             if status("NEXA_PLAYER_READY").is_err() {
                 std::process::exit(1);

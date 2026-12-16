@@ -263,14 +263,10 @@ VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json \
 On discrete Vulkan GPUs with the memory budget extension, the player checks
 how much video memory it can use at startup. Among equally preferred cards
 that can display the window, it prefers the largest available budget. The
-native player skips cards reporting less than 256 MiB free. This startup
-floor is an estimate based on a 960×600 Linux playtest using 384 MiB and
-a concurrent launch crashing in the driver with 120 MiB available. Drivers
-without an estimate follow the existing hardware selection rules.
-Other applications can occupy
-most of a large graphics card. If the available budget falls within Rustudio’s
-low-memory range, the player starts at a lower automatic quality level and
-uses the general GPU shader for opaque parts. The desktop player still
+native player skips cards reporting less than 512 MiB free. This is a
+startup estimate. A 960×600 level 21 playtest exhausted a card with 456 MiB
+free when Play allocated the mesh buffers. A GPU with an unknown budget can
+still run the preview when no measured adapter fits. Desktop playback
 requires a hardware GPU.
 
 ## Website playback without a dedicated player origin
@@ -291,3 +287,18 @@ origin, protocol, one-time UUID and single port in the connect event. Return
 the compressed WASM portion as a Blob over that port. Keep all further
 commands, bytes and replies on the port using the existing player protocol.
 Release the document URL, close the port and remove the frame on disposal.
+
+### Preview graphics
+
+The Nexa browser player, native player and rendered VM worker request graphics
+level 21. On a supported GPU this selects 4× MSAA, full shadow tiles, ambient
+occlusion, the largest particle budget and the highest post-processing tier.
+Effects such as bloom, clouds and depth of field still depend on the place.
+The ordinary editor keeps its own preferences.
+
+The browser canvas reports the active profile in `data-render-quality` and the
+allocated anti-aliasing path in `data-anti-aliasing`. WebGL2, constrained
+adapters and recovery from target allocation failure use a single-sample
+edge filter before drawing the HUD. WebGL2 lacks the compute and multisampled
+texture support for some of the WebGPU passes. The browser check reads the
+canvas after drawing and verifies the quality and anti-aliasing values.

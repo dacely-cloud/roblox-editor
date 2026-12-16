@@ -8259,6 +8259,11 @@ impl Renderer {
         self.pixel_probe.poll(&rs.device)
     }
 
+    /// Actual scene samples after device limits and allocation recovery.
+    pub fn viewport_samples(&self) -> Option<u32> {
+        self.target.as_ref().map(|t| t.samples)
+    }
+
     /// Returns `(backend_name, binding_tier, current_msaa_samples)` for metadata.
     pub fn pixel_inspect_env_info(&self) -> (String, String, u32) {
         let backend = format!("{:?}", self.caps.backend);
@@ -8270,7 +8275,7 @@ impl Renderer {
             "Full"
         }
         .to_string();
-        let samples = self.target.as_ref().map_or(1, |t| t.samples);
+        let samples = self.viewport_samples().unwrap_or(1);
         (backend, tier, samples)
     }
 

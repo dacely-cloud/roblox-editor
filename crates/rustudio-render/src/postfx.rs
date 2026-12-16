@@ -11,6 +11,13 @@ use bytemuck::{Pod, Zeroable};
 use egui_wgpu::wgpu;
 use glam::Vec3;
 
+// Bit 2 selects edge smoothing only for single-sampled preview frames.
+// MSAA frames and the editor retain their existing resolve.
+fn image_flags(params: &PostFxParams, samples: u32) -> u32 {
+    let smooth = samples == 1 && rustudio_core::offline::enabled();
+    u32::from(params.terrain_capture_id) | (u32::from(params.raw_debug) << 1) | (u32::from(smooth) << 2)
+}
+
 /// Studio's exact cutoff between CheapBokehFS (< 0.22) and the reduced-res DoF chain (>= 0.22).
 pub const DOF_CHEAP_BELOW: f32 = 0.22;
 
@@ -1394,7 +1401,7 @@ impl PostFx {
                     params.cc_saturation,
                     params.cc_tint,
                 );
-                let flags = (u32::from(params.terrain_capture_id)) | (u32::from(params.raw_debug) << 1);
+                let flags = image_flags(params, 1);
                 let u = PostFxUniform {
                     p0: [params.exposure, 0.0, params.tonemap_mode as u32 as f32, flags as f32],
                     p1: [0.0, params.bloom_threshold, 1.0, params.near_plane],
@@ -1489,7 +1496,7 @@ impl PostFx {
         );
         let (sr_ray_m, sr_radial_n) = studio_sun_rays_taps(size);
 
-        let flags = (u32::from(params.terrain_capture_id)) | (u32::from(params.raw_debug) << 1);
+        let flags = image_flags(params, samples);
         let base_u = PostFxUniform {
             p0: [
                 params.exposure,

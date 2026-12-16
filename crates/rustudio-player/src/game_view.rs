@@ -3188,7 +3188,12 @@ impl Game {
         }
     }
 
-    fn quality_profile(&self) -> Option<rustudio_render::quality::Profile> {
+    pub fn quality_profile(&self) -> Option<rustudio_render::quality::Profile> {
+        // Dedicated Nexa workers and players use a fixed profile on every
+        // backend. Leave adaptive editor and ordinary Studio Play settings alone.
+        if rustudio_core::offline::enabled() {
+            return Some(rustudio_render::quality::Profile::highest());
+        }
         let mut prof = if self.is_playing() {
             if let Some(level) = rustudio_engine::gui::share().saved_quality {
                 Some(match level {
@@ -3238,6 +3243,7 @@ impl Game {
         mut lines: Vec<LineVertex>,
         started: rustudio_core::time::Instant,
         dt: f32,
+        rasterize: bool,
     ) {
         // Accumulate even across cached server frames. Effects must be ready
         // before the scene transparency pass, including its water snapshot.
@@ -3280,7 +3286,7 @@ impl Game {
         } else if let Some(s) = self.play.as_mut() {
             s.bg_server_accum_s = 0.0;
         }
-        let quality_start = (!bg_server)
+        let quality_start = (!bg_server && !rustudio_core::offline::enabled())
             .then(|| self.quality_profile().map(|_| rustudio_core::time::Instant::now()))
             .flatten();
         if let Some(now) = quality_start {
@@ -3380,6 +3386,12 @@ impl Game {
             if live {
                 ctx.request_repaint();
             }
+        }
+        // A timed still needs every simulation, lighting, asset and effect
+        // update, but no color target until its warm-up window.
+        if !rasterize {
+            rustudio_engine::gui::share().blur_detail = quality.map(|p| p.detail() as u8);
+            return;
         }
         let vp_render = rustudio_core::bench::scope("vp_render");
         let tex = match (self.renderer.as_mut(), self.render_state.as_ref()) {
@@ -5796,7 +5808,7 @@ impl Game {
         let painter = ui.painter_at(rect);
         self.sync_view_draws(&ctx);
         let dt = self.fixed_dt.unwrap_or_else(|| ctx.input(|i| i.stable_dt).min(0.1));
-        self.draw_world(&ctx, &painter, rect, Vec::new(), started, dt);
+        self.draw_world(&ctx, &painter, rect, Vec::new(), started, dt, true);
         let gui_took = self.draw_view_gui(&ctx, &painter, rect, &resp, true);
         self.render_viewport_frames(&Default::default());
         self.finish_view_gui(&ctx, rect, dt);
