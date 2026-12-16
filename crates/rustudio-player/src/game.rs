@@ -772,6 +772,7 @@ impl GameHost for () {}
 
 impl Game {
     pub fn poll_assets(&mut self) {
+        for id in rustudio_core::assets::preview_delivery::expired() { self.preview_asset_unavailable(id); }
         for (err, m) in rustudio_core::studio_content::take_messages() {
             if err { self.error(m) } else { self.info(m) }
         }

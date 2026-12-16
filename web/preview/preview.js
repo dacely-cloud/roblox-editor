@@ -223,7 +223,7 @@ async function boot(origin, isolated) {
         if (data.type === 'load') {
           if (loaded) return fail('Open a new preview for another file.');
           if (!boundedPlace(data)) return fail('Choose a valid Roblox place or model up to 32 MiB.');
-          player.load(data.name, new Uint8Array(data.bytes));
+          player.load(data.name, new Uint8Array(data.bytes), data.assetReplies === true);
           loaded = true;
           status.textContent = '';
           reply('loaded');
@@ -259,7 +259,7 @@ async function boot(origin, isolated) {
       }
     });
     status.textContent = 'Waiting for a place or model…';
-    if (!failed) post({channel, type: 'ready', renderer, assetUpdates: true, output: true, mute: true});
+    if (!failed) post({channel, type: 'ready', renderer, assetUpdates: true, assetReplies: true, output: true, mute: true});
   } catch {
     fail('Could not start Rustudio. Check WebGPU or WebGL2 support.');
   }

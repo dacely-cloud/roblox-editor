@@ -24,6 +24,8 @@ use rustudio_account::api::{
 
 use glam::{Vec2, Vec3};
 
+pub mod preview_delivery;
+
 use crate::mesh;
 use crate::texture::{self, Rgba};
 
@@ -53,6 +55,7 @@ pub fn content_failures_since(cursor: u64) -> (u64,Vec<String>) {
     (f.0,f.1.iter().filter(|(seq,_)|*seq>cursor).map(|(_,id)|id.clone()).collect())
 }
 pub fn content_track(id: &str, status: u8) {
+    let status = if status == 3 && preview_delivery::waiting(id, false) { 1 } else { status };
     if let Ok(mut s)=CONTENT_STATUS.lock(){
         let old=s.insert(content_key(id),status);
         if old!=Some(status) {
@@ -1223,6 +1226,7 @@ impl DownloadHold {
 /// cached (false: can't be had). One queued download serves every asker
 /// of the same id (the server's preload, then the client's).
 pub fn preload_content(id: &str, done: Arc<Mutex<Option<bool>>>) {
+    if preview_delivery::preload(id, &done) { return; }
     static WAITERS: Mutex<Option<HashMap<String, Vec<Arc<Mutex<Option<bool>>>>>>> = Mutex::new(None);
     let key = content_key(id);
     {
@@ -4915,7 +4919,7 @@ impl TextureCache {
             None => match store.texture_content(id, doc_dir) {
                 Fetch::Pending => return None,
                 Fetch::Unavailable(why) => {
-                    if !is_thumb_uri(id) {
+                    if !is_thumb_uri(id) && !preview_delivery::waiting(id, true) {
                         self.messages
                             .push(format!("Texture {id} not loaded ({why})"));
                     }
@@ -5106,7 +5110,7 @@ impl TextureCache {
             None => match store.texture_content(id, doc_dir) {
                 Fetch::Pending => return None,
                 Fetch::Unavailable(why) => {
-                    if !is_thumb_uri(id) {
+                    if !is_thumb_uri(id) && !preview_delivery::waiting(id, true) {
                         self.messages.push(format!("Texture {id} not loaded ({why})"));
                     }
                     self.reasons.insert(id.to_string(), format!("not fetched: {why}"));

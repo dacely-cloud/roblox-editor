@@ -176,6 +176,9 @@ impl Preview {
         // Resolve static dependencies in the initial viewport, including models that never enter Play.
         // The host owns network policy. The isolated game only reports bounded numeric IDs.
         rustudio_core::studio_vfs::trace_preview_misses();
+        if std::env::var_os("NEXA_PLAYER_ASSET_REPLIES").is_some_and(|v| v == "1") {
+            rustudio_core::assets::preview_delivery::enable();
+        }
         let kind = doc.install(&mut game);
         let now = Instant::now();
         Self {
@@ -398,7 +401,9 @@ impl eframe::App for Preview {
         }
         if let Ok(batch) = self.updates.try_recv() {
             let receipt = if preview::add_assets(&mut self.game, batch.count, &batch.bytes).is_ok() {
-                self.asset_count += batch.count;
+                if !batch.bytes.starts_with(preview::ASSET_UNAVAILABLE) {
+                    self.asset_count += batch.count;
+                }
                 "NEXA_ASSETS_ADDED"
             } else {
                 "NEXA_ASSETS_REJECTED"

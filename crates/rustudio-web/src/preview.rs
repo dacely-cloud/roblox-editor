@@ -97,7 +97,7 @@ impl Preview {
             .await
     }
 
-    pub fn load(&self, name: String, bytes: Vec<u8>) -> Result<(), JsValue> {
+    pub fn load(&self, name: String, bytes: Vec<u8>, asset_replies: bool) -> Result<(), JsValue> {
         let mut app = self.player()?;
         if app.loaded.is_some() {
             return Err("Open a fresh preview for a different place or model.".into());
@@ -108,6 +108,7 @@ impl Preview {
         // Resolve static dependencies in the initial viewport, including models that never enter Play.
         // The host owns network policy. The isolated game only reports bounded numeric IDs.
         rustudio_core::studio_vfs::trace_preview_misses();
+        if asset_replies { rustudio_core::assets::preview_delivery::enable(); }
         app.loaded = Some(document.install(&mut app.game));
         app.context.request_repaint();
         Ok(())

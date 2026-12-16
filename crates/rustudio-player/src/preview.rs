@@ -45,6 +45,9 @@ pub(crate) fn pending_avatar_mesh(content: &str) -> Option<rustudio_render::rend
 
 const AVATAR_RECORD: &[u8; 8] = b"NEXAAVT1";
 
+/// Single terminal miss from Chat, carrying a previously requested numeric ID.
+pub const ASSET_UNAVAILABLE: &[u8; 8] = b"NEXAFAL1";
+
 fn word(bytes: &[u8], offset: usize) -> usize {
     // Only called after the fixed-size file or chunk header was checked.
     u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap()) as usize
@@ -236,6 +239,19 @@ pub fn add_assets(game: &mut Game, count: usize, bytes: &[u8]) -> Result<(), Err
     if !rustudio_core::offline::enabled() || game.preview_assets.used == 0 {
         return Err(Error::Invalid);
     }
+    // A terminal host miss carries only one previously requested ID. It never
+    // installs bytes or consumes a snapshot slot.
+    if count == 1 && bytes.starts_with(ASSET_UNAVAILABLE) {
+        if bytes.len() != 20 || word(bytes, 8) != 8 {
+            return Err(Error::Invalid);
+        }
+        let id = u64::from_le_bytes(bytes[12..20].try_into().unwrap());
+        if rustudio_core::studio_vfs::preview_wait(id).is_none() {
+            return Err(Error::Invalid);
+        }
+        game.preview_asset_unavailable(id);
+        return Ok(());
+    }
     // The host supplies a pinned Studio rig before Play. Validate the entire
     // record independently of ordinary asset IDs and never mount script files.
     if count == 1 && bytes.starts_with(AVATAR_RECORD) {
@@ -281,6 +297,7 @@ pub fn add_assets(game: &mut Game, count: usize, bytes: &[u8]) -> Result<(), Err
     cached.append(entries);
     cached.used += bytes.len();
     let ids = &cached.ids[previous..];
+    for &id in ids { rustudio_core::assets::preview_delivery::finish(id, true); }
     game.assets.retry_ids(ids);
     game.textures.retry_ids(ids);
     let meshes: Vec<_> = ids
@@ -292,6 +309,14 @@ pub fn add_assets(game: &mut Game, count: usize, bytes: &[u8]) -> Result<(), Err
     game.vf_draw_cache.refresh_preview_assets();
     game.asset_gen += 1;
     Ok(())
+}
+
+impl Game {
+    pub(crate) fn preview_asset_unavailable(&mut self, id: u64) {
+        if rustudio_core::assets::preview_delivery::finish(id, false) {
+            self.warn(format!("Texture rbxassetid://{id} unavailable in this preview"));
+        }
+    }
 }
 
 /// Bound decoded XML and binary data before adding any synthetic model services.
