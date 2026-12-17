@@ -5,16 +5,10 @@
 //! which members exist, where they are declared, and what a game script may
 //! touch (Security None).
 
-use std::collections::HashMap;
 use std::sync::LazyLock;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum Kind {
-    Property,
-    Function,
-    Event,
-    Callback,
-}
+mod dump;
+pub use dump::{AccessClass, AccessMember, Api, Class, Kind, Member, Param, ThreadSafety, parse};
 
 impl Kind {
     pub fn label(self) -> &'static str {
@@ -25,78 +19,6 @@ impl Kind {
             Kind::Callback => "callback",
         }
     }
-}
-
-/// A member's api-dump `ThreadSafety` (missing: Unsafe).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum ThreadSafety {
-    #[default]
-    Unsafe,
-    ReadSafe,
-    Safe,
-}
-
-#[derive(Clone, Debug)]
-pub struct Param {
-    pub name: String,
-    pub category: String,
-    pub type_name: String,
-    pub optional: bool,
-}
-
-#[derive(Clone, Debug)]
-pub struct Member {
-    pub kind: Kind,
-    pub security: String,
-    /// Saved in place files (Serialization.CanLoad): the value a script reads
-    /// is the stored one. Not saved = the engine works it out at run time.
-    pub can_load: bool,
-    pub can_save: bool,
-    pub read_only: bool,
-    pub not_replicated: bool,
-    pub deprecated: bool,
-    /// The Properties panel's category ("Appearance", "Data"...).
-    pub category: String,
-    /// Tagged Hidden or NotBrowsable: never listed in Properties.
-    pub hidden: bool,
-    /// For Class-typed (`Variant::Ref`) properties, the expected Roblox class
-    /// (e.g. "Attachment", "BasePart", "Instance").
-    pub value_class: Option<String>,
-    /// Raw `(Category, Name)` from `ValueType` in the API dump
-    /// (e.g. `("DataType", "Color3")`, `("Primitive", "bool")`, `("Enum", "Material")`).
-    pub value_type: Option<(String, String)>,
-    /// For Function / Event / Callback members: `(param_name, type_name)` from `Parameters`.
-    pub parameters: Vec<(String, String)>,
-    /// For Function / Callback members: `(Category, Name)` from `ReturnType`.
-    pub return_type: Option<(String, String)>,
-    /// `"SimulationAccess": true`: usable inside BindToSimulation /
-    /// BindToAnimation callbacks under Server Authority.
-    pub simulation_access: bool,
-    pub thread_safety: ThreadSafety,
-    pub params: Vec<Param>,
-}
-
-#[derive(Debug, Default)]
-pub struct Class {
-    pub superclass: Option<String>,
-    pub members: HashMap<String, Member>,
-    /// Declaration order, for stable listings.
-    pub order: Vec<String>,
-    pub creatable: bool,
-    pub service: bool,
-}
-
-#[derive(Debug, Default)]
-pub struct Api {
-    pub classes: HashMap<String, Class>,
-    pub class_order: Vec<String>,
-    /// (enum, legacy item name) → the item's name now: the dump's
-    /// LegacyNames (Enum.ContextActionPriority.Default is Medium).
-    pub legacy_enum_items: HashMap<(String, String), String>,
-    /// Every enum of the dump: name → (item, value). Enums Studio has that
-    /// the reflection database lacks (ProjectionType, OrthographicMode…)
-    /// come from here (ltypes::LEnumItem).
-    pub enums: HashMap<String, Vec<(String, u32)>>,
 }
 
 impl Api {
@@ -149,169 +71,40 @@ pub fn dump_text() -> Option<String> {
     read_dump(&dump_path())
 }
 
+// A VM normally has only the built-in dump. A local or explicit dump
+// always takes precedence if its contents differ, even at the same path.
+// Keep lookup independent for each index, as with the original lazy loads.
+fn load_index<T: serde::de::DeserializeOwned>(
+    text: Option<String>,
+    packed: &[u8],
+    parse_text: fn(&str) -> Option<T>,
+) -> Option<T> {
+    if let Some(text) = text {
+        if blake3::hash(text.as_bytes()).as_bytes() != include_bytes!(concat!(env!("OUT_DIR"), "/api-dump.hash")) {
+            return parse_text(&text);
+        }
+    }
+    // Only decode trusted, compile-time data. Fall back to the full dump
+    // on a codec error so the rules can never silently disappear.
+    lz4_flex::decompress_size_prepended(packed).ok()
+        .and_then(|bytes| rmp_serde::from_slice(&bytes).ok())
+        .or_else(|| parse_text(&built_in()?))
+}
+
+const API_INDEX: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/api.index"));
+const ACCESS_INDEX: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/access.index"));
+
 /// The dump, parsed once.
 pub fn get() -> Option<&'static Api> {
-    static API: LazyLock<Option<Api>> = LazyLock::new(|| parse(&dump_text()?));
+    static API: LazyLock<Option<Api>> = LazyLock::new(|| {
+        load_index(std::fs::read_to_string(dump_path()).ok(), API_INDEX, parse)
+    });
     API.as_ref()
 }
 
-pub fn parse(text: &str) -> Option<Api> {
-    let v: serde_json::Value = serde_json::from_str(text).ok()?;
-    let mut api = Api::default();
-    for c in v.get("Classes")?.as_array()? {
-        let name = c.get("Name")?.as_str()?.to_string();
-        let tags: Vec<&str> = c
-            .get("Tags")
-            .and_then(|t| t.as_array())
-            .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
-            .unwrap_or_default();
-        let mut class = Class {
-            superclass: c
-                .get("Superclass")
-                .and_then(|s| s.as_str())
-                .filter(|s| *s != "<<<ROOT>>>")
-                .map(str::to_string),
-            creatable: !tags.contains(&"NotCreatable") && !tags.contains(&"Service"),
-            service: tags.contains(&"Service"),
-            ..Default::default()
-        };
-        for m in c.get("Members").and_then(|m| m.as_array()).into_iter().flatten() {
-            let Some(mname) = m.get("Name").and_then(|n| n.as_str()) else {
-                continue;
-            };
-            let kind = match m.get("MemberType").and_then(|t| t.as_str()) {
-                Some("Property") => Kind::Property,
-                Some("Function") => Kind::Function,
-                Some("Event") => Kind::Event,
-                Some("Callback") => Kind::Callback,
-                _ => continue,
-            };
-            let security = match m.get("Security") {
-                Some(serde_json::Value::String(s)) => s.clone(),
-                Some(o) => o
-                    .get("Read")
-                    .and_then(|r| r.as_str())
-                    .unwrap_or("None")
-                    .to_string(),
-                None => "None".into(),
-            };
-            let mtags: Vec<&str> = m
-                .get("Tags")
-                .and_then(|t| t.as_array())
-                .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
-                .unwrap_or_default();
-            let can_load = m
-                .get("Serialization")
-                .and_then(|s| s.get("CanLoad"))
-                .and_then(|b| b.as_bool())
-                .unwrap_or(false);
-            let can_save = m
-                .get("Serialization")
-                .and_then(|s| s.get("CanSave"))
-                .and_then(|b| b.as_bool())
-                .unwrap_or(false);
-            class.order.push(mname.to_string());
-            class.members.insert(
-                mname.to_string(),
-                Member {
-                    kind,
-                    security,
-                    can_load,
-                    can_save,
-                    read_only: mtags.contains(&"ReadOnly"),
-                    not_replicated: mtags.contains(&"NotReplicated"),
-                    deprecated: mtags.contains(&"Deprecated"),
-                    category: m
-                        .get("Category")
-                        .and_then(|c| c.as_str())
-                        .unwrap_or("")
-                        .to_string(),
-                    hidden: mtags.contains(&"Hidden") || mtags.contains(&"NotBrowsable"),
-                    value_class: m
-                        .get("ValueType")
-                        .filter(|vt| vt.get("Category").and_then(|c| c.as_str()) == Some("Class"))
-                        .and_then(|vt| vt.get("Name"))
-                        .and_then(|n| n.as_str())
-                        .map(str::to_string),
-                    value_type: m.get("ValueType").and_then(|vt| {
-                        let cat = vt.get("Category").and_then(|c| c.as_str())?;
-                        let name = vt.get("Name").and_then(|n| n.as_str())?;
-                        Some((cat.to_string(), name.to_string()))
-                    }),
-                    parameters: m
-                        .get("Parameters")
-                        .and_then(|p| p.as_array())
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(|param| {
-                                    let pname = param.get("Name")?.as_str()?.to_string();
-                                    let ptype = param
-                                        .get("Type")
-                                        .and_then(|t| t.get("Name"))
-                                        .and_then(|n| n.as_str())
-                                        .unwrap_or("any")
-                                        .to_string();
-                                    Some((pname, ptype))
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default(),
-                    return_type: m.get("ReturnType").and_then(|rt| {
-                        let obj = if rt.is_array() { rt.as_array()?.first()? } else { rt };
-                        let cat = obj.get("Category").and_then(|c| c.as_str())?;
-                        let name = obj.get("Name").and_then(|n| n.as_str())?;
-                        Some((cat.to_string(), name.to_string()))
-                    }),
-                    simulation_access: m.get("SimulationAccess").and_then(|b| b.as_bool()).unwrap_or(false),
-                    thread_safety: match m.get("ThreadSafety").and_then(|t| t.as_str()) {
-                        Some("Safe") => ThreadSafety::Safe,
-                        Some("ReadSafe") => ThreadSafety::ReadSafe,
-                        _ => ThreadSafety::Unsafe,
-                    },
-                    params: m
-                        .get("Parameters")
-                        .and_then(|p| p.as_array())
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(|p| {
-                                    let name = p.get("Name")?.as_str()?.to_string();
-                                    let vt = p.get("Type")?;
-                                    let category = vt.get("Category")?.as_str()?.to_string();
-                                    let type_name = vt.get("Name")?.as_str()?.to_string();
-                                    let optional = p.get("Default").is_some();
-                                    Some(Param { name, category, type_name, optional })
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default(),
-                },
-            );
-        }
-        api.class_order.push(name.clone());
-        api.classes.insert(name, class);
-    }
-    for e in v.get("Enums").and_then(|e| e.as_array()).into_iter().flatten() {
-        let Some(en) = e.get("Name").and_then(|n| n.as_str()) else {
-            continue;
-        };
-        // An enum with no items still exists (AudioCaptureMode in 0.744).
-        api.enums.entry(en.to_string()).or_default();
-        for it in e.get("Items").and_then(|i| i.as_array()).into_iter().flatten() {
-            let Some(name) = it.get("Name").and_then(|n| n.as_str()) else {
-                continue;
-            };
-            if let Some(v) = it.get("Value").and_then(|v| v.as_u64()) {
-                api.enums.entry(en.to_string()).or_default().push((name.to_string(), v as u32));
-            }
-            for old in it.get("LegacyNames").and_then(|l| l.as_array()).into_iter().flatten() {
-                if let Some(old) = old.as_str() {
-                    api.legacy_enum_items
-                        .insert((en.to_string(), old.to_string()), name.to_string());
-                }
-            }
-        }
-    }
-    Some(api)
+/// Raw access declarations. The engine owns the resulting policy cache.
+pub fn access_classes() -> Option<Vec<AccessClass>> {
+    load_index(std::fs::read_to_string(dump_path()).ok(), ACCESS_INDEX, dump::access)
 }
 
 impl Api {
@@ -399,6 +192,47 @@ impl Api {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn embedded_indexes_match_the_complete_dump() {
+        use super::*;
+        let text = built_in().unwrap();
+        // Decode directly so a broken index cannot pass via the JSON fallback.
+        let api: Api = rmp_serde::from_slice(&lz4_flex::decompress_size_prepended(API_INDEX).unwrap()).unwrap();
+        let access: Vec<AccessClass> =
+            rmp_serde::from_slice(&lz4_flex::decompress_size_prepended(ACCESS_INDEX).unwrap()).unwrap();
+        assert_eq!(api, parse(&text).unwrap());
+        assert_eq!(access, dump::access(&text).unwrap());
+    }
+
+    #[test]
+    fn a_custom_dump_replaces_both_indexes() {
+        use super::*;
+        let text = r#"{"Classes":[{"Name":"Thing","Superclass":"Object","Members":[
+            {"Name":"Test","MemberType":"Property","Tags":["NotScriptable"],
+             "Security":{"Read":"PluginSecurity","Write":"RobloxSecurity"},
+             "Capabilities":{"Read":["PluginOrOpenCloud"],"Write":["WritePlayer"]}},
+            {"Name":"Test","MemberType":"Function","Security":"LocalUserSecurity","Capabilities":["Plugin"]}
+        ]}]}"#;
+        let api = load_index(Some(text.into()), API_INDEX, parse).unwrap();
+        assert_eq!(api.class_order, ["Thing"]);
+        assert_eq!(api.lookup("Thing", "Test").unwrap().1.kind, Kind::Function);
+        let access = load_index(Some(text.into()), ACCESS_INDEX, dump::access).unwrap();
+        assert_eq!(access.len(), 1);
+        assert_eq!(access[0].superclass.as_deref(), Some("Object"));
+        let members = &access[0].members;
+        assert_eq!(members.len(), 2);
+        assert!(members[0].not_scriptable);
+        assert_eq!(members[0].read, "PluginSecurity");
+        assert_eq!(members[0].write, "RobloxSecurity");
+        assert_eq!(members[0].read_caps, ["PluginOrOpenCloud"]);
+        assert_eq!(members[0].write_caps, ["WritePlayer"]);
+        assert_eq!(members[1].read, "LocalUserSecurity");
+        assert_eq!(members[1].write, members[1].read);
+        assert_eq!(members[1].read_caps, ["Plugin"]);
+        assert_eq!(members[1].write_caps, members[1].read_caps);
+        assert!(load_index(Some("{}".into()), ACCESS_INDEX, dump::access).is_none());
+    }
+
     #[test]
     fn dump_counts_match_studio() {
         let Some(api) = super::get() else { return };

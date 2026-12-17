@@ -141,13 +141,7 @@ impl Req {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MKind {
-    Property,
-    Function,
-    Event,
-    Callback,
-}
+pub use rustudio_core::api::Kind as MKind;
 
 #[derive(Debug)]
 pub struct Rule {
@@ -176,10 +170,10 @@ fn legacy_of(tag: &str) -> u8 {
     }
 }
 
-fn sandbox_of(list: Option<&serde_json::Value>) -> u8 {
+fn sandbox_of(list: &[String]) -> u8 {
     let mut out = 0;
-    for c in list.and_then(|l| l.as_array()).into_iter().flatten() {
-        if let Some((b, _)) = SANDBOX.iter().find(|(_, n)| Some(*n) == c.as_str()) {
+    for c in list {
+        if let Some((b, _)) = SANDBOX.iter().find(|(_, n)| *n == c.as_str()) {
             out |= b;
         }
     }
@@ -190,49 +184,21 @@ fn leak(s: &str) -> &'static str {
     Box::leak(s.to_string().into_boxed_str())
 }
 
-fn parse(text: &str) -> Option<Rules> {
-    let v: serde_json::Value = serde_json::from_str(text).ok()?;
+fn build_rules(classes: Vec<rustudio_core::api::AccessClass>) -> Rules {
     let mut rules = Rules { by_name: FxHashMap::default(), supers: FxHashMap::default() };
     let mut names: FxHashMap<String, &'static str> = FxHashMap::default();
     let mut intern = |s: &str| *names.entry(s.to_string()).or_insert_with(|| leak(s));
-    for c in v.get("Classes")?.as_array()? {
-        let class = intern(c.get("Name")?.as_str()?);
-        if let Some(sup) = c.get("Superclass").and_then(|s| s.as_str()).filter(|s| *s != "<<<ROOT>>>") {
-            let sup = intern(sup);
-            rules.supers.insert(class, sup);
+    for c in classes {
+        let class = intern(&c.name);
+        if let Some(sup) = c.superclass {
+            rules.supers.insert(class, intern(&sup));
         }
-        for m in c.get("Members").and_then(|m| m.as_array()).into_iter().flatten() {
-            let Some(name) = m.get("Name").and_then(|n| n.as_str()) else { continue };
-            let kind = match m.get("MemberType").and_then(|t| t.as_str()) {
-                Some("Property") => MKind::Property,
-                Some("Function") => MKind::Function,
-                Some("Event") => MKind::Event,
-                Some("Callback") => MKind::Callback,
-                _ => continue,
-            };
-            let not_scriptable = m
-                .get("Tags")
-                .and_then(|t| t.as_array())
-                .is_some_and(|a| a.iter().any(|x| x.as_str() == Some("NotScriptable")));
-            let (rs, ws) = match m.get("Security") {
-                Some(serde_json::Value::String(s)) => (legacy_of(s), legacy_of(s)),
-                Some(o) => (
-                    legacy_of(o.get("Read").and_then(|r| r.as_str()).unwrap_or("None")),
-                    legacy_of(o.get("Write").and_then(|r| r.as_str()).unwrap_or("None")),
-                ),
-                None => (0, 0),
-            };
-            let (rc, wc) = match m.get("Capabilities") {
-                Some(serde_json::Value::Object(o)) => (sandbox_of(o.get("Read")), sandbox_of(o.get("Write"))),
-                Some(l) => {
-                    let c = sandbox_of(Some(l));
-                    (c, c)
-                }
-                None => (0, 0),
-            };
-            let (mut rc, mut wc) = (rc, wc);
-            let (mut rs, mut ws) = (rs, ws);
-            let mut not_scriptable = not_scriptable;
+        for m in c.members {
+            let name = m.name.as_str();
+            let kind = m.kind;
+            let mut not_scriptable = m.not_scriptable;
+            let (mut rs, mut ws) = (legacy_of(&m.read), legacy_of(&m.write));
+            let (mut rc, mut wc) = (sandbox_of(&m.read_caps), sandbox_of(&m.write_caps));
             match (class, name) {
                 ("Instance", "AttributesSerialize" | "DefinesCapabilities") => {
                     not_scriptable = true;
@@ -363,13 +329,13 @@ fn parse(text: &str) -> Option<Rules> {
             list.push(Rule { class: cls, kind, read, write, not_scriptable });
         }
     }
-    Some(rules)
+    rules
 }
 
 fn rules() -> Option<&'static Rules> {
     static RULES: OnceLock<Option<Rules>> = OnceLock::new();
     RULES
-        .get_or_init(|| parse(&rustudio_core::api::dump_text()?))
+        .get_or_init(|| rustudio_core::api::access_classes().map(build_rules))
         .as_ref()
 }
 

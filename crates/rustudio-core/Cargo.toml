@@ -17,6 +17,7 @@ rbx_binary = "3"
 # DataModelPatch.rbxm's compressed chunks (core_scripts.rs; rbx_binary's own)
 zstd = "0.13"
 lz4_flex = "0.13"
+rmp-serde = "1"
 rbx_xml = "3"
 rbx_reflection_database = "3"
 rbx_reflection = "7"
@@ -62,6 +63,11 @@ getrandom_02 = { package = "getrandom", version = "0.2", features = ["js"] }
 getrandom_03 = { package = "getrandom", version = "0.3", features = ["wasm_js"] }
 
 [build-dependencies]
+blake3 = "1"
+lz4_flex = "0.13"
+rmp-serde = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 flate2 = "1"
 
 [dev-dependencies]
