@@ -89,6 +89,8 @@ pub mod mcp;
 mod nexa_edit;
 #[cfg(not(target_arch = "wasm32"))]
 mod nexa_shot;
+#[cfg(not(target_arch = "wasm32"))]
+mod nexa_views;
 pub mod assistant;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod file_sync;
@@ -173,6 +175,8 @@ usage: rustudio [FILE] [--demo] [--play] [--screenshot OUT.png] [--self-test OUT
 
   --nexa-edit          offline edit transaction, JSON on stdin and stdout
                        (see docs/NEXA-EDIT.md)
+  --nexa-views JSON    up to 8 pictures from one --headless Play, each with its
+                       own file, time and camera (see docs/DEVELOPING.md)
   FILE                 open a place or model on start
   --demo               start with the sample scene
   --open-roblox ID|URL open a place from Roblox (place id, roblox.com/games/… or
@@ -850,6 +854,7 @@ pub fn run() -> eframe::Result<()> {
     let mut seconds = rustudio_core::mech::PERF_SECONDS;
     let mut shot_after: Option<f32> = None;
     let mut shots: Vec<f32> = Vec::new();
+    let mut views: Option<nexa_views::Views> = None;
     let mut from_play = false;
     let mut bench_vsync = false;
     let mut log_out: Option<PathBuf> = None;
@@ -892,6 +897,14 @@ pub fn run() -> eframe::Result<()> {
                     std::process::exit(2);
                 }
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            "--nexa-views" => match nexa_views::Views::parse(&args.next().unwrap_or_default()) {
+                Ok(parsed) => views = Some(parsed),
+                Err(reason) => {
+                    eprintln!("{reason}");
+                    std::process::exit(2);
+                }
+            },
             "--camera" => {
                 let v: Vec<f32> = args
                     .next()
@@ -1355,6 +1368,13 @@ pub fn run() -> eframe::Result<()> {
         eprintln!("--no-ui: --self-test and --ui-shots drive the editor's UI; run them without --no-ui");
         std::process::exit(2);
     }
+    if let Some(views) = &views {
+        if !headless || !start_play || !from_play || screenshot.is_some() {
+            eprintln!("--nexa-views: only with --play-only, --headless and --from-play, without --screenshot");
+            std::process::exit(2);
+        }
+        screenshot = Some(views.first_output());
+    }
     // The screenshot shows the editor with something in it to look at.
     if screenshot.is_some() && open.is_none() {
         demo = true;
@@ -1369,7 +1389,7 @@ pub fn run() -> eframe::Result<()> {
         std::env::var("RUSTUDIO_SHOW_CORE_UI").ok().as_deref(),
         headless,
     );
-    let harness = app::Harness {
+    let mut harness = app::Harness {
         run: run_harness::RunHarness {
             shot_after,
             log_out,
@@ -1409,6 +1429,7 @@ pub fn run() -> eframe::Result<()> {
             }),
             profile: profile_capture.map(|out| rustudio_core::profiler::cli::CliCapture::new(out, seconds, start_play, profile_instr)),
         },
+        views,
         selftest: selftest.map(selftest::SelfTest::new),
         ui_shots: ui_shots.map(ui_shots::UiShots::new),
         open_roblox: open_roblox.map(|p| (p, local_copy)),
@@ -1500,6 +1521,9 @@ pub fn run() -> eframe::Result<()> {
     // --headless / --no-render: no window at all (src/offscreen.rs).
     if headless {
         let px = [size[0].round() as u32, size[1].round() as u32];
+        if let Some(views) = &mut harness.views {
+            views.set_size(px, device_scale.unwrap_or(1.0));
+        }
         let code = offscreen::run(
             wgpu_options,
             // (RUSTUDIO_HEADLESS_HZ paces a bench too: frame work at a display's rate)

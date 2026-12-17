@@ -60,6 +60,9 @@ pub struct Game {
     pub(crate) play_input_pose_due: bool,
     /// Fixed frame time for deterministic self-tests.
     pub fixed_dt: Option<f32>,
+    /// Every drawn frame may be a picture: it redraws all shadows its lights
+    /// need instead of a few lights per frame.
+    pub still: bool,
     /// The rig picker: Some(R15 / R6) is an explicit choice that wins over
     /// the place's setting and the avatar; None (Auto) lets them decide.
     pub play_rig: Option<rustudio_engine::rig::RigType>,
@@ -475,6 +478,7 @@ impl Game {
             play_origin: None,
             play_input_pose_due: false,
             fixed_dt: None,
+            still: false,
             play_rig: None,
             play_shows_client: true,
             allow_multi_window: true,

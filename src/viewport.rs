@@ -2792,28 +2792,31 @@ impl Editor {
         }
         let painter = ui.painter_at(rect);
         self.game.show_wireframe = self.show_wireframe && !self.clean_view;
-        // Keep the final 12 ticks at 60 Hz for shadow and temporal history.
-        // Video, multi-shot runs and interactive viewports draw normally.
-        let run = &self.harness.run;
-        let defer_still = run.no_ui && run.from_play && run.screenshot.is_some()
-            && run.shots.is_empty() && !run.screenshot_requested
-            && rustudio_core::offline::enabled()
-            && run.shot_after.is_some_and(|at| run.play_game_time.unwrap_or(0.0) + 0.20 < at)
-            && std::env::var_os("RUSTUDIO_NEXA_VIDEO").is_none();
+        #[cfg(target_arch = "wasm32")]
+        let draws = true;
+        // --nexa-views: draw only the last frames before each picture.
         #[cfg(not(target_arch = "wasm32"))]
-        let game_camera = if run.no_ui && run.from_play {
-            crate::nexa_shot::apply(&mut self.game.cam)
-        } else {
-            None
+        let (draws, game_camera, view_core_gui) = {
+            let run = &self.harness.run;
+            match &mut self.harness.views {
+                Some(views) => {
+                    self.game.still = true;
+                    let draws = views.begin_frame(run.now());
+                    let (camera, core_gui) = views.apply(&mut self.game.cam);
+                    (draws, camera, Some(core_gui))
+                }
+                None if run.no_ui && run.from_play => (true, crate::nexa_shot::apply(&mut self.game.cam), None),
+                None => (true, None, None),
+            }
         };
         if immersive {
             // Render at the real viewport's physical size (respecting user
             // Performance resolution, bypassing any device/test size override).
             let previous = self.game.view_render_size.take();
-            self.game.draw_world(&ctx, &painter, rect, lines, self.harness.run.started, dt, !defer_still);
+            self.game.draw_world(&ctx, &painter, rect, lines, self.harness.run.started, dt, draws);
             self.game.view_render_size = previous;
         } else {
-            self.game.draw_world(&ctx, &painter, rect, lines, self.harness.run.started, dt, !defer_still);
+            self.game.draw_world(&ctx, &painter, rect, lines, self.harness.run.started, dt, draws);
         }
         self.hud.viewport_drawn |= self.game.viewport_drawn;
         self.hud.viewport_layer = Some(resp.layer_id);
@@ -2821,6 +2824,10 @@ impl Editor {
         let playing = self.game.is_playing();
         let show_gui = self.ui.show_gui;
         self.game.show_core_gui = self.ui.show_core_gui;
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(shown) = view_core_gui {
+            self.game.show_core_gui = shown;
+        }
         let gui_took = self.game.draw_view_gui(&ctx, &painter, rect, &resp, show_gui);
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(camera) = game_camera {

@@ -188,6 +188,29 @@ file permissions, system-level isolation and resource limits.
 
 Run `cargo test -p rustudio --test nexa_offline` to exercise the policy.
 
+## Nexa captures
+
+`--nexa-views` takes up to eight pictures in one Play. Each has an absolute
+`output`, the time `at` in seconds from Play start and optionally a `camera`
+(eye XYZ, target XYZ and field of view) and `core_ui`. Without a camera it
+shows the player's own view.
+
+```sh
+RUSTUDIO_NEXA_OFFLINE=1 rustudio place.rbxl --headless --play-only --from-play \
+  --fixed-dt 60hz --window 1280x720 --result play.json --nexa-views \
+  '[{"output":"/tmp/a.png","at":3},{"output":"/tmp/b.png","at":3,"camera":[0,40,60,0,5,0,70]}]'
+```
+
+Nothing is drawn until a view is due. A view then draws two frames, and up to
+twelve while meshes, textures or GUI pictures are still loading. Every such
+frame redraws all shadows its lights need. The views use one frame buffer in
+turn. When the machine is short of memory a view halves its sides, down to a
+quarter, and the following ones keep that size.
+
+A picture appears under its name only when it is complete, so finished ones
+can be kept if the process ends early. The result's `views` lists each output
+with its `time`, `width` and `height`, or an `error`.
+
 ## Nexa video export
 
 For a silent H.264 clip, provide FFmpeg with libx264 and FFprobe on PATH.

@@ -20,6 +20,7 @@
 //! per point being S.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use egui_wgpu::wgpu;
@@ -39,6 +40,20 @@ pub struct Options {
 /// clients run at 1, 1.25, 1.5, 2, 3 ...).
 pub fn parse_device_scale(v: &str) -> Option<f32> {
     v.parse::<f32>().ok().filter(|s| s.is_finite() && *s > 0.0 && *s <= 8.0)
+}
+
+/// A smaller frame asked for while the app runs (f32 bits, 0 = none asked).
+static REQUESTED_SCALE: AtomicU32 = AtomicU32::new(0);
+
+/// Draws the following frames at this fraction of their size. The GUI keeps
+/// its layout: only the device px per logical point change.
+pub fn set_scale(fraction: f32) {
+    REQUESTED_SCALE.store(fraction.to_bits(), Ordering::Relaxed);
+}
+
+/// The window's logical points times the scale, in device px.
+fn device_size(points: [u32; 2], scale: f32) -> [u32; 2] {
+    points.map(|n| ((n.max(1) as f32 * scale).round() as u32).max(1))
 }
 
 /// The wgpu device as eframe would make it (rustudio's limits and
@@ -162,12 +177,9 @@ pub fn run<A: eframe::App>(
     };
     let atlas_device_limit = rs.as_ref().map(|rs| rs.device.limits().max_texture_dimension_2d as usize);
     let mut font_limit = None;
-    let scale = if opts.scale.is_finite() && opts.scale > 0.0 { opts.scale } else { 1.0 };
-    // (device px: the window's logical points times the scale)
-    let size = [
-        ((opts.size[0].max(1) as f32 * scale).round() as u32).max(1),
-        ((opts.size[1].max(1) as f32 * scale).round() as u32).max(1),
-    ];
+    let full_scale = if opts.scale.is_finite() && opts.scale > 0.0 { opts.scale } else { 1.0 };
+    let mut scale = full_scale;
+    let mut size = device_size(opts.size, scale);
     let mut video = match video::Request::from_env(size, opts.render, rustudio_core::sim_clock::dt()) {
         Ok(Some(request)) => {
             let Some(rs) = rs.as_ref() else { return 1 };
@@ -195,7 +207,7 @@ pub fn run<A: eframe::App>(
     };
     let mut staging = None;
     let points = egui::vec2(size[0] as f32 / scale, size[1] as f32 / scale);
-    let frame = rs.as_ref().map(|rs| target(rs, size));
+    let mut frame = rs.as_ref().map(|rs| target(rs, size));
     let mut app = make(&ctx, rs.clone());
     if video.is_some() {
         // Each draw advances the game. A second layout pass would drop a tick.
@@ -212,6 +224,15 @@ pub fn run<A: eframe::App>(
     let mut next = Instant::now();
     let mut events: Vec<egui::Event> = vec![egui::Event::WindowFocused(true)];
     loop {
+        let fraction = f32::from_bits(REQUESTED_SCALE.swap(0, Ordering::Relaxed));
+        if fraction > 0.0 && video.is_none() {
+            scale = full_scale * fraction;
+            size = device_size(opts.size, scale);
+            // Free the larger frame before allocating the smaller one.
+            drop(frame.take());
+            staging = None;
+            frame = rs.as_ref().map(|rs| target(rs, size));
+        }
         let mut raw = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, points)),
             time: Some(start.elapsed().as_secs_f64()),
@@ -527,6 +548,13 @@ pub fn wgpu_options(bench_mode: bool) -> egui_wgpu::WgpuConfiguration {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_smaller_frame_keeps_its_proportions() {
+        assert_eq!(super::device_size([1920, 1080], 1.0), [1920, 1080]);
+        assert_eq!(super::device_size([1920, 1080], 0.5), [960, 540]);
+        assert_eq!(super::device_size([0, 1], 0.25), [1, 1]);
+    }
+
     /// A debug-assertions build (the dev profile, these tests) creates its
     /// GPU instance without the validation layer and debug labels; only
     /// WGPU_VALIDATION / WGPU_DEBUG turn them on.

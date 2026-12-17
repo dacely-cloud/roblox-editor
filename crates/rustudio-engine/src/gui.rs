@@ -4283,6 +4283,14 @@ impl Gui {
         Some((tid, size))
     }
 
+    /// Pictures of the GUI or of effects are still being decoded.
+    pub fn decoding(&self) -> bool {
+        !(self.images_decoding.is_empty()
+            && self.images_ready.is_empty()
+            && self.fx_images_decoding.is_empty()
+            && self.fx_images_ready.is_empty())
+    }
+
     /// Straight (unpremultiplied) RGBA texture for 3D effects (ParticleEmitter,
     /// Sparkles, Beam, Trail). Kept separate from `texture` so egui's
     /// premultiplied GUI textures stay untouched while 3D effect shaders get

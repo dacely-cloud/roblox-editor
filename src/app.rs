@@ -141,6 +141,9 @@ pub struct HudStats {
 
 pub struct Harness {
     pub run: RunHarness,
+    /// `--nexa-views JSON`: several pictures from one Play (src/nexa_views.rs).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub views: Option<crate::nexa_views::Views>,
     pub selftest: Option<SelfTest>,
     /// `--ui-shots DIR`: pictures of the chrome (src/ui_shots.rs).
     pub ui_shots: Option<crate::ui_shots::UiShots>,
@@ -217,6 +220,8 @@ impl Harness {
                 bench: None,
                 profile: None,
             },
+            #[cfg(not(target_arch = "wasm32"))]
+            views: None,
             selftest: None,
             ui_shots: None,
             open_roblox: None,
@@ -7381,7 +7386,8 @@ impl Editor {
             ("plugin_toolbars", self.plugin_ui_json()),
             ("toolbox", self.toolbox.result_json()),
         ]);
-        self.harness.run.finish_run(&self.game, ctx, reason, extras.into_iter().flatten());
+        let views = self.harness.views.as_ref().map(|views| ("views", views.report()));
+        self.harness.run.finish_run(&self.game, ctx, reason, extras.into_iter().flatten().chain(views));
     }
 }
 
@@ -7410,6 +7416,18 @@ impl Editor {
             self.harness.selftest = Some(t);
             if done {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            return;
+        }
+        if let Some(views) = &mut self.harness.views {
+            let loading = self.game.scene_loading() || self.game.gui.decoding();
+            if let Some(path) = views.end_frame(ctx, self.harness.run.now(), loading) {
+                let line = format!("[shot] {}", path.display());
+                println!("{line}");
+                self.harness.run.shot_lines.push(line);
+            }
+            if views.finished() {
+                self.finish_run(ctx, "shots");
             }
             return;
         }

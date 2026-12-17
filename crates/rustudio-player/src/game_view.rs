@@ -831,19 +831,21 @@ impl Game {
     /// An idle preview can otherwise sleep between the first frame and the
     /// first upload. Stop polling when no job or queued draw can progress.
     pub(crate) fn request_preview_assets(&self, ctx: &egui::Context) {
-        if self.is_playing() {
-            return;
+        if !self.is_playing() && self.scene_loading() {
+            ctx.request_repaint();
         }
-        if !self.draw_cache.deferred_set.is_empty()
+    }
+
+    /// A mesh, texture or material of the scene is still on its way to the
+    /// renderer, so a later frame shows more than this one.
+    pub fn scene_loading(&self) -> bool {
+        !self.draw_cache.deferred_set.is_empty()
             || !self.vf_draw_cache.deferred_set.is_empty()
             || self.renderer.as_ref().is_some_and(|r| r.material_deferred())
             || rustudio_render::matpack::loading_since(self.material_gen)
             || self.assets.pending_count() > 0
             || self.textures.counts().0 > 0
             || self.meshes.counts().0 > 0
-        {
-            ctx.request_repaint();
-        }
     }
 
     pub fn sync_draws(&mut self) {
@@ -3426,7 +3428,7 @@ impl Game {
                         fov_y: self.cam.fov_deg.to_radians(),
                         lights: if self.show_wireframe { &[] } else { &lights },
                         shadows: shadows && !self.show_wireframe,
-                        immediate_shadows: self.play.is_none(),
+                        immediate_shadows: self.play.is_none() || self.still,
                         sun_cascades,
                         lines: &lines,
                         sky: self.cam.ortho.is_none(),
