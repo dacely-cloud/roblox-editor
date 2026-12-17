@@ -1,6 +1,6 @@
 // Nexa's offline host for Rustudio. Serve only these static assets on this origin.
 const channel = 'nexa.roblox.preview.v1';
-const canvas = document.getElementById('rustudio_canvas');
+let canvas = document.getElementById('rustudio_canvas');
 const status = document.querySelector('output');
 
 function embeddingOrigin() {
@@ -76,10 +76,10 @@ function touchPrimary(nav, coarse) {
     (nav.platform === 'MacIntel' && nav.maxTouchPoints > 1));
 }
 
-function installPointerLock() {
+// Reports the mouse's movement to `turn` while the pointer is locked, and calls
+// `changed` when the lock starts or ends.
+function installPointerLock(canvas, turn, changed) {
   let wanted = false;
-  let dx = 0;
-  let dy = 0;
   async function requestLock() {
     if (!wanted || document.pointerLockElement === canvas) return;
     try {
@@ -93,19 +93,10 @@ function installPointerLock() {
     if (on) void requestLock();
     else if (document.pointerLockElement === canvas) document.exitPointerLock();
   };
-  window.__rswSetCursorVisible = (visible) => { canvas.style.cursor = visible ? '' : 'none'; };
-  window.__rswTakeLockDelta = () => {
-    const result = [dx, dy];
-    dx = dy = 0;
-    return result;
-  };
   canvas.addEventListener('pointerdown', requestLock);
-  document.addEventListener('pointerlockchange', () => { dx = dy = 0; });
+  document.addEventListener('pointerlockchange', changed);
   document.addEventListener('mousemove', (event) => {
-    if (document.pointerLockElement === canvas) {
-      dx += event.movementX;
-      dy += event.movementY;
-    }
+    if (document.pointerLockElement === canvas) turn(event.movementX, event.movementY);
   }, true);
 }
 
@@ -128,8 +119,8 @@ function hardwareAdapter(backend, name, cpu, platform) {
 }
 
 // The worker half of decodeWorkers, appended to the wasm-bindgen glue. It loads
-// the frame's compiled module and only ever decodes. A decode error resolves
-// with its message; anything else rejects and the engine decodes in the frame.
+// the player's compiled module and only ever decodes. A decode error resolves
+// with its message; anything else rejects and the engine decodes in its own thread.
 const decodeWorkerBody = `
 let ready;
 self.onmessage = async ({data}) => {
@@ -158,12 +149,12 @@ function classicGlue(glue) {
 }
 
 // Large images and meshes decode on workers running this same module, so a
-// map load's assets never hold the frame or a page that shares its thread.
-// The engine finds window.__rswOffload and falls back when it is missing.
-function decodeWorkers(module, glue) {
-  const script = glue && classicGlue(glue);
+// map load's assets never hold the game, or a page that shares its thread. The
+// engine finds window.__rswOffload and falls back when it is missing. This runs
+// wherever the player does, so it uses nothing else in this file.
+function decodeWorkers(module, script, count) {
   if (typeof Worker !== 'function' || !(module instanceof WebAssembly.Module) || !script) return null;
-  const source = URL.createObjectURL(new Blob([script, decodeWorkerBody], {type: 'text/javascript'}));
+  const source = URL.createObjectURL(new Blob([script], {type: 'text/javascript'}));
   const pending = new Map();
   const workers = [];
   let next = 0;
@@ -175,9 +166,6 @@ function decodeWorkers(module, glue) {
     URL.revokeObjectURL(source);
   }
   try {
-    // Each worker holds its own runtime memory, so phones and small machines get one.
-    const small = matchMedia('(pointer: coarse)').matches || (navigator.hardwareConcurrency ?? 2) < 4;
-    const count = small ? 1 : 2;
     for (let i = 0; i < count; ++i) {
       const entry = {worker: new Worker(source, {name: 'rustudio-decode'}), load: 0};
       entry.worker.onmessage = ({data}) => {
@@ -189,8 +177,8 @@ function decodeWorkers(module, glue) {
         else if (typeof data.error === 'string') job.resolve(data.error.slice(0, 500));
         else job.reject(new Error('Decode worker failed'));
       };
-      // A worker's uncaught error would also reach this page, where it ends the
-      // playtest. Cancel it: the engine decodes in the frame from here on.
+      // A worker's uncaught error would also reach its creator, where it ends the
+      // playtest. Cancel it: the engine decodes in its own thread from here on.
       entry.worker.onerror = event => {
         event.preventDefault();
         stop();
@@ -217,14 +205,84 @@ function decodeWorkers(module, glue) {
   return {stop};
 }
 
-// Compile once in the frame so the decode workers share the same module.
+// Compiles the player from its packed download or its address. Unpacking and
+// compiling hold the thread that asks, so the player's worker does it for itself
+// and shares the module with the decode workers.
 async function compilePlayer(source) {
-  const response = await source;
+  const response = source instanceof Blob
+    ? new Response(source.stream().pipeThrough(new DecompressionStream('gzip')), {headers: {'Content-Type': 'application/wasm'}})
+    : await fetch(source);
   if (!response.ok) throw new Error('Player download failed');
   if (/^application\/wasm\b/.test(response.headers.get('Content-Type') ?? '')) {
     return WebAssembly.compileStreaming(response);
   }
   return WebAssembly.compile(await response.arrayBuffer());
+}
+
+// The script of the worker that runs the player (worker.js).
+function playerWorkerScript(glue) {
+  return [glue, relayedAudio, hardwareAdapter, compilePlayer, decodeWorkers, playerWorker, 'playerWorker();'].join('\n');
+}
+
+// Runs the player in this page, where loading a place holds it and any page that
+// shares its thread. Only for browsers that cannot draw from a worker.
+async function framePlayer(canvas, {bindings, wasm, decoder, decoders, desktop, touch, audio, on}) {
+  const {default: init, Preview} = await bindings();
+  const module = await compilePlayer(wasm);
+  await init({module_or_path: module});
+  const pool = decodeWorkers(module, decoder, decoders);
+  // Asset workers yield through the same timer bridge as the full editor.
+  window.__rswSleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+  let turned = [0, 0];
+  const still = () => { turned = [0, 0]; };
+  window.__rswSetCursorVisible = visible => { canvas.style.cursor = visible ? '' : 'none'; };
+  window.__rswTakeLockDelta = () => {
+    const delta = turned;
+    still();
+    return delta;
+  };
+  installPointerLock(canvas, (x, y) => { turned = [turned[0] + x, turned[1] + y]; }, still);
+  canvas.addEventListener('webglcontextlost', on.gpuLost, {once: true});
+  const player = new Preview();
+  let renderer;
+  function destroy() {
+    pool?.stop();
+    player.destroy();
+    player.free();
+  }
+  await player.start(canvas, {
+    checkAdapter(backend, name, cpu, deviceLost) {
+      if (backend === 'webgpu') deviceLost.then(on.gpuLost, on.gpuLost);
+      if (desktop && !hardwareAdapter(backend, name, cpu, navigator.platform)) {
+        on.refused();
+        return false;
+      }
+      renderer = backend;
+      return true;
+    },
+    stopped() {
+      audio.stopAll();
+      on.stopped();
+    },
+    missing: id => on.missing({id}),
+    output: (lines, cleared) => on.output({lines, cleared}),
+    framePresent: on.frame,
+    quality: (level, smoothing) => on.quality({level, smoothing}),
+  }, touch);
+  return {
+    renderer,
+    load: async (name, bytes, assetReplies) => player.load(name, new Uint8Array(bytes), assetReplies),
+    addAssets: async (count, bytes) => player.add_assets(count, new Uint8Array(bytes)),
+    async play(restart) {
+      if (restart) audio.stopAll();
+      player.play(restart);
+    },
+    async stop() {
+      player.stop();
+      audio.stopAll();
+    },
+    destroy,
+  };
 }
 
 // A website can also supply the pinned runtime over a private port in an
@@ -276,91 +334,97 @@ async function boot(origin, isolated) {
   window.addEventListener('error', crash);
   window.addEventListener('unhandledrejection', crash);
   try {
-    // Asset workers yield through the same timer bridge as the full editor.
-    window.__rswSleep = ms => new Promise(resolve => setTimeout(resolve, ms));
-    const {default: init, Preview} = isolated?.bindings ?? await import('./player.js');
-    const module = await compilePlayer(isolated ? isolated.module : fetch(new URL('./player_bg.wasm', import.meta.url)));
-    const glue = isolated ? isolated.glue : await fetch(new URL('./player.js', import.meta.url))
+    const bindings = isolated ? isolated.bindings : () => import('./player.js');
+    const wasm = isolated ? isolated.wasm : new URL('./player_bg.wasm', import.meta.url).href;
+    const source = isolated ? isolated.glue : await fetch(new URL('./player.js', import.meta.url))
       .then(response => (response.ok ? response.text() : null), () => null);
     isolated = undefined;
-    await init({module_or_path: module});
-    const decoders = decodeWorkers(module, glue);
-    window.addEventListener('pagehide', () => decoders?.stop(), {once: true});
-    installPointerLock();
-    const player = new Preview();
+    const glue = source && classicGlue(source);
     const desktop = location.hash === '#windows' || location.hash === '#desktop';
-    let renderer;
-    const gpuLost = () => fail('GPU connection lost. Retry to reload the preview.');
-    canvas.addEventListener('webglcontextlost', gpuLost, {once: true});
-    const touch = touchPrimary(navigator, matchMedia('(pointer: coarse)').matches);
+    const coarse = matchMedia('(pointer: coarse)').matches;
+    const touch = touchPrimary(navigator, coarse);
     if (touch) document.body.classList.add('touch');
-    await player.start(canvas, () => {
-      audio.stopAll();
-      reply('stopped');
-    }, (backend, name, cpu, deviceLost) => {
-      if (backend === 'webgpu') deviceLost.then(gpuLost, gpuLost);
-      if (!desktop) return true;
-      if (!hardwareAdapter(backend, name, cpu, navigator.platform)) {
-        fail('Desktop playtests require a hardware GPU. Enable acceleration or download the place.');
-        return false;
-      }
-      renderer = backend;
-      return true;
-    }, id => {
-      if (!failed && loaded) post({channel, type: 'missingAsset', id});
-    }, (lines, cleared) => {
-      // At most one message per frame. The page bounds and renders these lines as text only.
-      if (!failed && loaded) post({channel, type: 'output', lines, cleared});
-    }, touch, () => {
-      if (reportFrames) reply('frame');
-    });
-    if (desktop && !renderer) {
+    const options = {
+      bindings, wasm, desktop, touch, audio,
+      decoder: glue && glue + decodeWorkerBody,
+      // Each worker holds its own runtime memory, so phones and small machines get one.
+      decoders: coarse || (navigator.hardwareConcurrency ?? 2) < 4 ? 1 : 2,
+      script: glue && playerWorkerScript(glue),
+      on: {
+        crash,
+        gpuLost: () => fail('GPU connection lost. Retry to reload the preview.'),
+        refused: () => fail('Desktop playtests require a hardware GPU. Enable acceleration or download the place.'),
+        stopped: () => reply('stopped'),
+        missing({id}) {
+          if (!failed && loaded) post({channel, type: 'missingAsset', id});
+        },
+        output({lines, cleared}) {
+          // At most one message per frame. The page bounds and renders these lines as text only.
+          if (!failed && loaded) post({channel, type: 'output', lines, cleared});
+        },
+        frame() {
+          if (reportFrames) reply('frame');
+        },
+        quality({level, smoothing}) {
+          canvas.dataset.renderQuality = level;
+          canvas.dataset.antiAliasing = smoothing;
+        },
+      },
+    };
+    let player = await workerPlayer(canvas, options);
+    if (failed) return player?.destroy();
+    if (!player) {
+      // A canvas handed to a worker never comes back.
+      const fresh = canvas.cloneNode();
+      canvas.replaceWith(fresh);
+      canvas = fresh;
+      player = await framePlayer(canvas, options);
+    }
+    if (desktop && !player.renderer) {
       player.destroy();
-      player.free();
       return fail('Could not verify GPU acceleration. Download the place to open it in Studio.');
     }
     window.addEventListener('pagehide', () => {
       player.destroy();
-      player.free();
       port?.close();
     }, {once: true});
-    (port ?? window).addEventListener('message', event => {
+    let opened = false;
+    (port ?? window).addEventListener('message', async event => {
       if (failed || (port ? event.data?.channel !== channel : !fromParent(event, origin))) return;
       const {data} = event;
       try {
         if (data.type === 'load') {
-          if (loaded) return fail('Open a new preview for another file.');
+          if (opened) return fail('Open a new preview for another file.');
           if (!boundedPlace(data)) return fail('Choose a valid Roblox place or model up to 32 MiB.');
-          player.load(data.name, new Uint8Array(data.bytes), data.assetReplies === true);
-          loaded = true;
+          opened = true;
           reportFrames = data.frames === true;
-          status.textContent = '';
+          await player.load(data.name, data.bytes, data.assetReplies === true);
+          loaded = true;
+          if (!failed) status.textContent = '';
           reply('loaded');
-        } else if (loaded && data.type === 'addAssets') {
+        } else if (opened && data.type === 'addAssets') {
           if (!(data.bytes instanceof ArrayBuffer) || data.bytes.byteLength > 32 * 1024 * 1024 ||
               !Number.isInteger(data.count) || data.count < 1 || data.count > 128) {
-            return reply('assetsRejected');
-          }
-          try {
-            player.add_assets(data.count, new Uint8Array(data.bytes));
-          } catch {
             return reply('assetsRejected');
           }
           // The parent toolbar took keyboard focus. Restore the input target
           // before acknowledging so the next key goes to the game.
           canvas.focus({preventScroll: true});
+          try {
+            await player.addAssets(data.count, data.bytes);
+          } catch {
+            return reply('assetsRejected');
+          }
           reply('assetsAdded');
-        } else if (loaded && (data.type === 'play' || data.type === 'restart')) {
-          if (data.type === 'restart') audio.stopAll();
-          player.play(data.type === 'restart');
+        } else if (opened && (data.type === 'play' || data.type === 'restart')) {
           canvas.focus();
+          await player.play(data.type === 'restart');
           reply('playing');
         } else if (data.type === 'mute') {
           pageMuted = data.muted === true;
           setMuted(gameMuted || pageMuted);
-        } else if (loaded && data.type === 'stop') {
-          player.stop();
-          audio.stopAll();
+        } else if (opened && data.type === 'stop') {
+          await player.stop();
           reply('stopped');
         }
       } catch (error) {
@@ -368,7 +432,7 @@ async function boot(origin, isolated) {
       }
     });
     status.textContent = 'Waiting for a place or model…';
-    if (!failed) post({channel, type: 'ready', renderer, frames: true, assetUpdates: true, assetReplies: true, output: true, mute: true});
+    if (!failed) post({channel, type: 'ready', renderer: desktop ? player.renderer : undefined, frames: true, assetUpdates: true, assetReplies: true, output: true, mute: true});
   } catch {
     fail('Could not start Rustudio. Check WebGPU or WebGL2 support.');
   }

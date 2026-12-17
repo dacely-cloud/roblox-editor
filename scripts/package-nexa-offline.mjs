@@ -8,14 +8,14 @@ import {fileURLToPath} from 'node:url';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const read = path => readFileSync(resolve(root, path), 'utf8');
-// isolated.js finds the glue's end by this line and hands the glue to the decode workers.
+// isolated.js finds the glue's end by this line and hands the glue to the player's workers.
 const [glue, ...host] = ['dist/preview/player.js', 'dist/preview/preview.js', 'web/preview/isolated.js']
   .map(path => read(path).replaceAll('\r\n', '\n'));
 const script = glue + '\n//# rustudio-glue-end\n' + host.join('\n');
 const css = read('dist/preview/preview.css');
 if (/<\/script/i.test(script) || /<\/style/i.test(css) ||
     !glue.includes('async function __wbg_init(') || !glue.includes('export function decode_asset(') ||
-    !script.includes('export class Preview {') || glue.includes('//# rustudio-glue-end') ||
+    !glue.includes('export class Preview {') || !glue.includes('export class WorkerPreview {') || glue.includes('//# rustudio-glue-end') ||
     /^import\b/m.test(glue)) {
   throw new Error('Review the generated player module before embedding it.');
 }

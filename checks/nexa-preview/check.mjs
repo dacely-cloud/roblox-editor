@@ -31,6 +31,8 @@ if (lossBackend !== undefined) {
 }
 const desktop = !loseContext && (hardware || gpu === 'reject-software');
 const script = await readFile(new URL('preview.js', base), 'utf8');
+// "frame" takes away worker canvases, so the player has to run in its page.
+const inFrame = process.env.PREVIEW_THREAD === 'frame';
 const kind = process.env.PREVIEW_ASSETS;
 const playback = ['sound', 'animation'].includes(kind);
 const discover = kind === 'discover' || kind === 'crowded' || playback;
@@ -53,8 +55,10 @@ async function listen(handler) {
   return 'http://127.0.0.1:' + server.address().port;
 }
 
+const watchWorkers = {autoAttach: true, waitForDebuggerOnStart: true, flatten: true};
+
 // Chromium's test pipe carries NUL-delimited JSON and needs no listening port.
-function browserSession(browser, onRequest) {
+function browserSession(browser, onRequest, onWorker) {
   const pending = new Map();
   let id = 0;
   let input = '';
@@ -71,6 +75,7 @@ function browserSession(browser, onRequest) {
       const message = JSON.parse(input.slice(0, end));
       input = input.slice(end + 1);
       if (message.method === 'Network.requestWillBeSent') onRequest(message.params.request.url);
+      if (message.method === 'Target.attachedToTarget' && message.params.targetInfo.type === 'worker') onWorker(message.params);
       const callback = pending.get(message.id);
       if (!callback) continue;
       pending.delete(message.id);
@@ -86,9 +91,25 @@ function browserSession(browser, onRequest) {
 
 async function verify(browser, host, origin) {
   const requests = [];
+  const workers = [];
   const send = browserSession(browser, url => {
-    // Decode workers start from a blob the player wrote itself, not from the network.
+    // The player's workers start from blobs it wrote itself, not from the network.
     if (!url.startsWith('blob:' + origin + '/')) requests.push(url.slice(0, 180));
+  }, worker => {
+    workers.push(worker);
+    const within = (method, params) => void send(method, params, worker.sessionId);
+    // The game's own requests come from here. It waits until they are being watched.
+    within('Network.enable');
+    within('Target.setAutoAttach', watchWorkers);
+    // Nothing outside the player can reach its canvas, so note it for the GPU loss check.
+    if (loseContext) within('Runtime.evaluate', {expression: `{
+      const getContext = OffscreenCanvas.prototype.getContext;
+      OffscreenCanvas.prototype.getContext = function (...args) {
+        if (this.width > 1) self.checkedCanvas = this;
+        return getContext.apply(this, args);
+      };
+    }`});
+    within('Runtime.runIfWaitingForDebugger');
   });
   const {targetId} = await send('Target.createTarget', {url: 'about:blank'});
   const {sessionId} = await send('Target.attachToTarget', {targetId, flatten: true});
@@ -99,6 +120,13 @@ async function verify(browser, host, origin) {
     return result.value;
   };
   await call('Network.enable');
+  await call('Target.setAutoAttach', watchWorkers);
+  if (inFrame) {
+    await call('Page.enable');
+    await call('Page.addScriptToEvaluateOnNewDocument', {
+      source: 'delete HTMLCanvasElement.prototype.transferControlToOffscreen;',
+    });
+  }
   const mobile = String(fixture).endsWith('mobile.rbxlx');
   if (mobile) {
     await call('Emulation.setTouchEmulationEnabled', {enabled: true, maxTouchPoints: 5});
@@ -191,6 +219,9 @@ async function verify(browser, host, origin) {
     return;
   }
   const renderer = await expect('ready');
+  const player = workers.find(({targetInfo}) => targetInfo.title === 'rustudio-player');
+  assert.equal(!player, inFrame, 'The player runs on the wrong thread');
+  console.log('Player thread:', player ? 'worker' : 'page');
   if (hardware) {
     if (desktop) assert.match(renderer, /^(webgpu|webgl2)$/);
     const {gpu: device} = await send('SystemInfo.getInfo');
@@ -218,23 +249,28 @@ async function verify(browser, host, origin) {
     await command('play', 'playing');
     for (let i = 0; i < 40 && !await evaluate('window.framesRendered'); i++) await pause(250);
     assert.ok(await evaluate('window.framesRendered'), 'Expected a viewport report before losing the device');
-    const {frameTree} = await call('Page.getFrameTree');
-    const frameId = frameTree.childFrames[0].frame.id;
-    const {executionContextId} = await call('Page.createIsolatedWorld', {frameId});
-    const {result} = await call('Runtime.evaluate', {
-      contextId: executionContextId,
-      expression: `(() => {
-        const canvas = document.querySelector('canvas');
-        const gl = canvas.getContext('webgl2');
-        if (gl) {
-          gl.getExtension('WEBGL_lose_context')?.loseContext();
-          return gl.isContextLost() && 'webgl2';
-        }
-        const device = canvas.getContext('webgpu')?.getConfiguration()?.device;
-        device?.destroy();
-        return device && 'webgpu';
-      })()`,
-    });
+    const lose = `function () {
+      const gl = this.getContext('webgl2');
+      if (gl) {
+        gl.getExtension('WEBGL_lose_context')?.loseContext();
+        return gl.isContextLost() && 'webgl2';
+      }
+      const device = this.getContext('webgpu')?.getConfiguration()?.device;
+      device?.destroy();
+      return device && 'webgpu';
+    }`;
+    async function loseInFrame() {
+      const {frameTree} = await call('Page.getFrameTree');
+      const frameId = frameTree.childFrames[0].frame.id;
+      const {executionContextId} = await call('Page.createIsolatedWorld', {frameId});
+      return call('Runtime.evaluate', {
+        contextId: executionContextId,
+        expression: `(${lose}).call(document.querySelector('canvas'))`,
+      });
+    }
+    const {result} = await (player
+      ? send('Runtime.evaluate', {expression: `(${lose}).call(self.checkedCanvas)`}, player.sessionId)
+      : loseInFrame());
     assert.equal(result.value, lossBackend, 'Expected to lose the active presentation backend');
     await pause(1200);
     const events = await evaluate('window.messages');
@@ -258,6 +294,10 @@ async function verify(browser, host, origin) {
   if (mobile) {
     const {checkMobile} = await import('./mobile.mjs');
     return checkMobile(call, evaluate, command, screenshot);
+  }
+  if (String(fixture).endsWith('typing.rbxlx')) {
+    const {checkTyping} = await import('./typing.mjs');
+    return checkTyping(call, evaluate, command);
   }
   if (standalone) {
     // Exclude the clock, progress bar and pointer. Only the actual 3D pose
@@ -479,6 +519,7 @@ try {
     response.setHeader('Content-Type', 'text/html');
     response.end(`<!doctype html><link rel="icon" href="data:,"><body style="margin:0"><script>
       window.messages = [];
+      window.output = [];
       window.framesRendered = 0;
       window.misses = [];
       const channel = 'nexa.roblox.preview.v1';
@@ -487,7 +528,8 @@ try {
           // Output lines arrive at any point in Play; the checks wait only for replies.
           if (event.data.type === 'frame') framesRendered++;
           else if (event.data.type === 'missingAsset') misses.push(event.data.id);
-          else if (event.data.type !== 'output') messages.push(event.data);
+          else if (event.data.type === 'output') output.push(...event.data.lines);
+          else messages.push(event.data);
         }
       });
       window.sendCommand = type => {

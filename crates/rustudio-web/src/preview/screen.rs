@@ -1,0 +1,189 @@
+//! Draws egui output to a canvas a page handed to a worker.
+use egui_wgpu::{RenderState, RendererOptions, SurfaceErrorAction, WgpuConfiguration, WgpuSetup, wgpu};
+use std::sync::Arc;
+
+/// The browser has one display, so the handle carries nothing.
+#[derive(Clone, Debug)]
+struct BrowserDisplay;
+
+impl wgpu::rwh::HasDisplayHandle for BrowserDisplay {
+    fn display_handle(&self) -> Result<wgpu::rwh::DisplayHandle<'_>, wgpu::rwh::HandleError> {
+        Ok(wgpu::rwh::DisplayHandle::web())
+    }
+}
+
+/// What to do with the surface before the next frame can use it.
+#[derive(PartialEq)]
+enum Repair {
+    None,
+    Configure,
+    Recreate,
+}
+
+pub struct Screen {
+    canvas: web_sys::OffscreenCanvas,
+    instance: wgpu::Instance,
+    surface: wgpu::Surface<'static>,
+    shape: wgpu::SurfaceConfiguration,
+    on_status: Arc<dyn Fn(&wgpu::CurrentSurfaceTexture) -> SurfaceErrorAction>,
+    repair: Repair,
+    state: RenderState,
+}
+
+impl Screen {
+    pub async fn new(canvas: web_sys::OffscreenCanvas, mut config: WgpuConfiguration) -> Result<Screen, String> {
+        if let WgpuSetup::CreateNew(setup) = &mut config.wgpu_setup {
+            setup.display_handle = Some(Box::new(BrowserDisplay));
+        }
+        let instance = config.wgpu_setup.new_instance().await;
+        let surface = instance
+            .create_surface(wgpu::SurfaceTarget::OffscreenCanvas(canvas.clone()))
+            .map_err(|error| error.to_string())?;
+        let options = RendererOptions {
+            dithering: true,
+            ..Default::default()
+        };
+        let state = RenderState::create(&config, &instance, Some(&surface), options)
+            .await
+            .map_err(|error| error.to_string())?;
+        let shape = wgpu::SurfaceConfiguration {
+            format: state.target_format,
+            present_mode: config.surface.present_mode,
+            view_formats: vec![state.target_format],
+            ..surface
+                .get_default_config(&state.adapter, canvas.width().max(1), canvas.height().max(1))
+                .ok_or("The canvas does not support this adapter")?
+        };
+        Ok(Screen {
+            canvas,
+            instance,
+            surface,
+            shape,
+            on_status: Arc::clone(&config.on_surface_status) as _,
+            repair: Repair::Configure,
+            state,
+        })
+    }
+
+    pub fn state(&self) -> RenderState {
+        self.state.clone()
+    }
+
+    /// The longest side the device can draw or sample.
+    pub fn max_side(&self) -> u32 {
+        self.state.device.limits().max_texture_dimension_2d
+    }
+
+    pub fn size(&self) -> [u32; 2] {
+        [self.canvas.width(), self.canvas.height()]
+    }
+
+    pub fn resize(&mut self, [width, height]: [u32; 2]) {
+        if self.size() != [width, height] {
+            self.canvas.set_width(width);
+            self.canvas.set_height(height);
+        }
+    }
+
+    /// Draws one frame. Returns whether the surface needs another one to recover.
+    pub fn paint(
+        &mut self,
+        background: wgpu::Color,
+        shapes: &[egui::ClippedPrimitive],
+        pixels_per_point: f32,
+        textures: &mut egui::TexturesDelta,
+    ) -> bool {
+        let size_in_pixels = self.size();
+        let target = self.target(size_in_pixels);
+        let device = &self.state.device;
+        let queue = &self.state.queue;
+        let screen = egui_wgpu::ScreenDescriptor {
+            size_in_pixels,
+            pixels_per_point,
+        };
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("preview frame"),
+        });
+        // Textures and the game's own passes go ahead even when there is nothing to
+        // draw to, so a frame lost to a resize loses no uploads.
+        let game_passes = {
+            let mut renderer = self.state.renderer.write();
+            for (id, changes) in textures.set.drain() {
+                for change in changes {
+                    renderer.update_texture(device, queue, id, &change);
+                }
+            }
+            renderer.update_buffers(device, queue, &mut encoder, shapes, &screen)
+        };
+        if let Some(frame) = &target {
+            let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
+            let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("preview interface"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(background),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                occlusion_query_set: None,
+                timestamp_writes: None,
+                multiview_mask: None,
+            });
+            self.state.renderer.read().render(&mut pass.forget_lifetime(), shapes, &screen);
+        }
+        queue.submit(game_passes.into_iter().chain([encoder.finish()]));
+        if let Some(frame) = target {
+            queue.present(frame);
+        }
+        // A freed texture can still be part of the frame submitted above.
+        let mut renderer = self.state.renderer.write();
+        for id in textures.free.drain() {
+            renderer.free_texture(&id);
+        }
+        self.repair != Repair::None
+    }
+
+    /// The canvas image to draw this frame into, if there is one.
+    fn target(&mut self, [width, height]: [u32; 2]) -> Option<wgpu::SurfaceTexture> {
+        if width == 0 || height == 0 {
+            return None;
+        }
+        if self.repair == Repair::Recreate {
+            match self
+                .instance
+                .create_surface(wgpu::SurfaceTarget::OffscreenCanvas(self.canvas.clone()))
+            {
+                Ok(surface) => self.surface = surface,
+                Err(error) => {
+                    log::error!("Could not reopen the canvas: {error}");
+                    return None;
+                }
+            }
+        }
+        if self.repair != Repair::None || [self.shape.width, self.shape.height] != [width, height] {
+            self.repair = Repair::None;
+            self.shape.width = width;
+            self.shape.height = height;
+            self.surface.configure(&self.state.device, &self.shape);
+        }
+        match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(frame) => Some(frame),
+            wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
+                self.repair = Repair::Configure;
+                Some(frame)
+            }
+            status => {
+                match (self.on_status)(&status) {
+                    SurfaceErrorAction::Reconfigure => self.repair = Repair::Configure,
+                    SurfaceErrorAction::RecreateSurface => self.repair = Repair::Recreate,
+                    SurfaceErrorAction::SkipFrame => {}
+                }
+                None
+            }
+        }
+    }
+}

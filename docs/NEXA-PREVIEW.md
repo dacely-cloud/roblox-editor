@@ -76,6 +76,31 @@ embeds use `#windows` for `https://nervachat.localhost` or `#desktop` for
 `nervachat://localhost`, since custom webviews can lack a referrer.
 Use one frame per file revision and discard the frame on error or close.
 
+## Player thread
+
+The player runs in a Web Worker and draws to an OffscreenCanvas, so opening a
+large place or starting Play never holds the page or an embedding page that
+shares its process. The worker unpacks and compiles the runtime, reads the
+place, runs the game and starts the texture and mesh decode workers. The page
+(`web/preview/page.js`) forwards input and the canvas size, polls gamepads,
+holds the pointer lock and the hidden text field for game text boxes, and
+plays sound, which workers cannot do. `web/preview/worker.js` is the other
+side. The functions it names are copied into the worker as source, so they
+may use only the glue, each other and their arguments.
+
+Browsers that cannot draw from a worker run the same player in the page, as
+does one whose worker finds no usable GPU or does not answer in 10 seconds.
+Loading can then hold the page for a moment. `PREVIEW_THREAD=frame` makes the
+browser check use that path. Without it the check requires the worker.
+
+```sh
+PREVIEW_GPU=hardware node checks/nexa-preview/check.mjs checks/nexa-preview/typing.rbxlx
+PREVIEW_GPU=hardware PREVIEW_THREAD=frame node checks/nexa-preview/check.mjs checks/nexa-preview/typing.rbxlx
+```
+
+The typing check covers keys, editing, inserted text and an input method in a
+game TextBox, then confirms that keys return to the game.
+
 ## Desktop graphics
 
 The desktop frame checks the wgpu adapter used by the actual presentation

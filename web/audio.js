@@ -424,5 +424,14 @@
       loopCounts.clear();
       return out;
     },
+    // Everything the methods above answer, for a player that asks from a worker.
+    snapshot() {
+      return {
+        running: ctx?.state === "running",
+        loops: this.pollLooped(),
+        finished: this.pollFinished(),
+        voices: Array.from(voices, ([key, v]) => [key, v.playing && !v.paused, computePosition(v)]),
+      };
+    },
   };
 })();

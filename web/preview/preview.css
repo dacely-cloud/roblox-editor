@@ -17,6 +17,20 @@ output {
   pointer-events: none;
 }
 
+/* Follows the game's focused TextBox. 16px keeps phones from zooming in on it. */
+.typing {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: transparent;
+  caret-color: transparent;
+  font-size: 16px;
+}
+
 button {
   position: absolute;
   right: 12px;

@@ -183,3 +183,130 @@ test('the isolated player returns a private port only to its blob creator', () =
   assert.equal(ports.length, 1);
   ports[0].close();
 });
+
+const workerScript = new vm.Script(readFileSync(new URL('../web/preview/worker.js', import.meta.url), 'utf8'));
+// The worker's side of sound, with the messages it sent the page and a clock to move.
+async function relayed() {
+  const sent = [];
+  const clock = {now: 0};
+  const context = {queueMicrotask, performance: {timeOrigin: 0, now: () => clock.now}};
+  workerScript.runInNewContext(context);
+  const audio = context.relayedAudio(message => sent.push(message));
+  const flushed = () => new Promise(resolve => setImmediate(resolve));
+  const play = key => audio.play(key, new Uint8Array(4), 'song', 1, 1, false, 0, -1, -1, -1, -1);
+  const report = changes => audio.update({seq: 0, at: clock.now, running: true, durations: [], loops: [], finished: [], voices: [], ...changes});
+  return {audio, sent, clock, flushed, play, report};
+}
+
+test('sound changes reach the page in order and repeats are left out', async () => {
+  const {audio, sent, flushed, play} = await relayed();
+  audio.configure('1', 0.5, 0);
+  play('1');
+  for (let i = 0; i < 3; i++) {
+    audio.configure('1', 0.5, 0);
+    audio.setVolume('1', 1);
+    audio.setSpeed('1', 2);
+  }
+  await flushed();
+  assert.equal(sent.length, 1);
+  // The page forgets a finished sound's level, so each play carries it again.
+  assert.deepEqual(Array.from(sent[0].calls, ([method]) => method), ['configure', 'configure', 'play', 'setSpeed']);
+  audio.stop('1');
+  audio.stop('1');
+  await flushed();
+  assert.deepEqual(Array.from(sent[1].calls, ([method]) => method), ['stop']);
+});
+
+test('sound positions advance between reports and stop at the end of the sound', async () => {
+  const {audio, clock, play, report} = await relayed();
+  play('1');
+  assert.equal(audio.isPlaying('1'), true);
+  assert.equal(audio.durationForHash('song'), -1);
+  report({seq: 9, durations: [['song', 3]], voices: [['1', true, 1]]});
+  clock.now = 500;
+  assert.equal(audio.position('1'), 1.5);
+  assert.equal(audio.durationForHash('song'), 3);
+  clock.now = 60_000;
+  assert.equal(audio.position('1'), 3);
+  audio.pause('1');
+  assert.equal(audio.isPlaying('1'), false);
+  assert.equal(audio.playingCount(), 0);
+});
+
+test('a late report never undoes a newer change or ends a newer sound', async () => {
+  const {audio, play, report} = await relayed();
+  play('1');
+  const first = {seq: 1, voices: [['1', true, 2]]};
+  audio.pause('1');
+  report(first);
+  assert.equal(audio.isPlaying('1'), false);
+  // The same sound played again before the page reported the first one's end.
+  audio.stop('1');
+  play('1');
+  report({seq: 2, finished: ['1'], loops: [['1', 4]]});
+  assert.equal(audio.isPlaying('1'), true);
+  assert.equal(audio.pollFinished().length, 0);
+  assert.equal(audio.pollLooped().length, 0);
+});
+
+test('a sound that ended is reported once, even after its speed changed', async () => {
+  const {audio, play, report} = await relayed();
+  play('1');
+  audio.setSpeed('1', 2);
+  // The page had not received the new speed when the sound ended.
+  report({seq: 1, finished: ['1']});
+  assert.equal(audio.isPlaying('1'), false);
+  assert.deepEqual(Array.from(audio.pollFinished()), ['1']);
+  assert.equal(audio.pollFinished().length, 0);
+});
+
+const pageScript = new vm.Script(readFileSync(new URL('../web/preview/page.js', import.meta.url), 'utf8'));
+// The hidden text field, with the calls it makes on the game.
+function typingField() {
+  const sent = [];
+  const listeners = {};
+  const field = {style: {}, value: '', addEventListener: (type, handler) => { listeners[type] = handler; }};
+  const context = {document: {createElement: () => field, activeElement: field}};
+  pageScript.runInNewContext(context);
+  const typing = context.textField({after() {}}, (...call) => sent.push(call));
+  const input = (value, inputType, isComposing = false) => {
+    field.value = value;
+    listeners.input({inputType, isComposing});
+  };
+  const taken = () => sent.splice(0).map(call => Array.from(call));
+  return {field, input, typing, taken, end: () => listeners.compositionend()};
+}
+
+test('typed letters and a keyboard correction reach the game as edits', () => {
+  const {input, typing, taken} = typingField();
+  input('t', 'insertText');
+  input('te', 'insertText');
+  input('tex', 'insertText');
+  assert.deepEqual(taken(), [['text', 't'], ['text', 'e'], ['text', 'x']]);
+  // A phone keyboard replaces "tex" with "Texas".
+  input('Texas', 'insertReplacementText');
+  assert.deepEqual(taken(), [['erase', 3], ['text', 'Texas']]);
+  // Its Backspace names no key and only shortens the field.
+  assert.equal(typing.takes({type: 'keydown', keyCode: 229, key: 'Unidentified'}), true);
+  input('Texa', 'deleteContentBackward');
+  assert.deepEqual(taken(), [['erase', 1]]);
+});
+
+test('composed text arrives as a draft and is committed once', () => {
+  const {input, end, taken} = typingField();
+  input('a', 'insertText');
+  input('a\u306b', 'insertCompositionText', true);
+  input('a\u65e5\u672c', 'insertCompositionText', true);
+  end();
+  input('a\u65e5\u672c!', 'insertText');
+  assert.deepEqual(taken(), [
+    ['text', 'a'], ['compose', '\u306b'], ['compose', '\u65e5\u672c'], ['commit', '\u65e5\u672c'], ['text', '!'],
+  ]);
+});
+
+test('named keys are left to the game and empty the field', () => {
+  const {field, input, typing} = typingField();
+  input('hello', 'insertText');
+  assert.equal(typing.takes({type: 'keydown', keyCode: 13, key: 'Enter'}), false);
+  assert.equal(field.value, '');
+});

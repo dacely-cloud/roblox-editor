@@ -8,7 +8,10 @@ use rustudio_player::{
     preview::{self, PreviewDocument},
     profiler_overlay::ProfilerOverlay,
 };
-use wasm_bindgen::prelude::*;
+use wasm_bindgen::{JsCast as _, prelude::*};
+
+mod screen;
+mod worker;
 
 pub fn initialize() {
     rustudio_core::offline::enable();
@@ -23,6 +26,44 @@ pub fn decode_asset(kind: u32, bytes: &[u8], args: u32) -> Result<Vec<u8>, JsVal
     rustudio_core::offload::work(kind, bytes, args).map_err(|error| JsValue::from_str(&error))
 }
 
+/// What the page wants to hear from the player. Each is a function on the
+/// object the page passes in.
+struct Hooks {
+    /// The game left Play by itself.
+    stopped: js_sys::Function,
+    /// Accepts or refuses the adapter: backend, name, is a CPU, device loss promise.
+    check_adapter: js_sys::Function,
+    /// An asset ID the place needs and the page has not delivered.
+    missing: js_sys::Function,
+    /// New Output lines as `[level, text]` pairs and whether the Output was cleared first.
+    output: js_sys::Function,
+    /// The viewport is still drawing, every two seconds in Play.
+    frame_present: js_sys::Function,
+    /// The render quality level and anti-aliasing in use.
+    quality: js_sys::Function,
+}
+
+impl Hooks {
+    fn read(page: &js_sys::Object) -> Result<Hooks, JsValue> {
+        Ok(Hooks {
+            stopped: hook(page, "stopped")?,
+            check_adapter: hook(page, "checkAdapter")?,
+            missing: hook(page, "missing")?,
+            output: hook(page, "output")?,
+            frame_present: hook(page, "framePresent")?,
+            quality: hook(page, "quality")?,
+        })
+    }
+}
+
+/// One function the page must supply.
+fn hook(page: &js_sys::Object, name: &str) -> Result<js_sys::Function, JsValue> {
+    js_sys::Reflect::get(page, &name.into())?
+        .dyn_into()
+        .map_err(|_| JsValue::from_str("The page is missing a player hook."))
+}
+
+/// The player in the page itself, for browsers that cannot run it in a worker.
 #[wasm_bindgen]
 pub struct Preview {
     runner: eframe::WebRunner,
@@ -40,125 +81,37 @@ impl Preview {
     pub async fn start(
         &self,
         canvas: web_sys::HtmlCanvasElement,
-        stopped: js_sys::Function,
-        check_adapter: js_sys::Function,
-        missing: js_sys::Function,
-        output: js_sys::Function,
+        page: js_sys::Object,
         touch: bool,
-        frame_present: js_sys::Function,
     ) -> Result<(), JsValue> {
-        // This entry point bypasses Studio's device detection. Set the native
-        // touch flag before PlayerScripts first read UserInputService.
-        rustudio_core::rustudio_settings::set_touch_device(touch);
-        let (mut options, _, _) = super::web_options();
+        let hooks = Hooks::read(&page)?;
+        let (mut options, _, _) = super::web_options(&super::page_search());
         // eframe schedules on requestAnimationFrame, keeps input live and
         // suppresses painting in hidden tabs. Limit only this preview.
         options.max_fps = Some(rustudio_core::mech::NEXA_PREVIEW_FPS);
         self.runner
             .start(
-                canvas.clone(),
+                canvas,
                 options,
                 Box::new(move |cc| {
-                    // Inspect the actual presentation adapter before constructing a game or
-                    // accepting bytes. A separate requestAdapter probe can pick a different GPU.
-                    use egui_wgpu::wgpu::{Backend, DeviceType};
-                    let state = cc
-                        .wgpu_render_state
-                        .as_ref()
-                        .ok_or("Missing GPU renderer")?;
-                    let info = state.adapter.get_info();
-                    let backend = match info.backend {
-                        Backend::BrowserWebGpu => "webgpu",
-                        Backend::Gl => "webgl2",
-                        _ => "unknown",
-                    };
-                    // Watch the device actually used for presentation. Only the loss promise
-                    // crosses into the player script, never the device or its diagnostic text.
-                    let lost = state
-                        .device
-                        .as_webgpu()
-                        .map(|device| JsValue::from(device.lost()))
-                        .unwrap_or(JsValue::UNDEFINED);
-                    let allowed = check_adapter.call4(
-                        &JsValue::NULL,
-                        &backend.into(),
-                        &info.name.into(),
-                        &JsValue::from_bool(info.device_type == DeviceType::Cpu),
-                        &lost,
-                    );
-                    if !matches!(allowed, Ok(value) if value.is_truthy()) {
-                        return Err("GPU renderer unavailable".into());
-                    }
-                    rustudio_engine::ti::install(&cc.egui_ctx);
-                    theme::apply(&cc.egui_ctx);
-                    let mut game = Game::new(cc.wgpu_render_state.clone());
-                    game.allow_multi_window = false;
-                    game.keep_game_settings = false;
-                    Ok(Box::new(Player {
-                        game,
-                        canvas,
-                        render_quality: None,
-                        stopped,
-                        missing,
-                        output,
-                        frame_present,
-                        last_report: Instant::now(),
-                        sent: 0,
-                        context: cc.egui_ctx.clone(),
-                        loaded: None,
-                        started: Instant::now(),
-                        last_frame: Instant::now(),
-                        profiler: ProfilerOverlay::default(),
-                    }))
+                    let state = cc.wgpu_render_state.clone().ok_or("Missing GPU renderer")?;
+                    Ok(Box::new(Player::new(&cc.egui_ctx, state, hooks, touch)?))
                 }),
             )
             .await
     }
 
     pub fn load(&self, name: String, bytes: Vec<u8>, asset_replies: bool) -> Result<(), JsValue> {
-        let mut app = self.player()?;
-        if app.loaded.is_some() {
-            return Err("Open a fresh preview for a different place or model.".into());
-        }
-        let document = preview::kind_from_name(&name)
-            .and_then(|kind| PreviewDocument::decode(kind, name, bytes))
-            .map_err(|error| JsValue::from_str(error.message()))?;
-        // Resolve static dependencies in the initial viewport, including models that never enter Play.
-        // The host owns network policy. The isolated game only reports bounded numeric IDs.
-        rustudio_core::studio_vfs::trace_preview_misses();
-        if asset_replies { rustudio_core::assets::preview_delivery::enable(); }
-        app.loaded = Some(document.install(&mut app.game));
-        app.context.request_repaint();
-        Ok(())
+        self.player()?.load(name, bytes, asset_replies)
     }
 
     /// Add only the new records from an authorized snapshot, never another document.
     pub fn add_assets(&self, count: usize, bytes: Vec<u8>) -> Result<(), JsValue> {
-        let mut app = self.player()?;
-        preview::add_assets(&mut app.game, count, &bytes)
-            .map_err(|_| JsValue::from_str("Invalid player asset update."))?;
-        app.context.request_repaint();
-        Ok(())
+        self.player()?.add_assets(count, &bytes)
     }
 
     pub fn play(&self, restart: bool) -> Result<(), JsValue> {
-        let mut app = self.player()?;
-        let kind = app
-            .loaded
-            .ok_or("Load a place or model before starting a test.")?;
-        if restart {
-            app.stop();
-        }
-        if !app.game.is_playing() {
-            preview::start(&mut app.game, kind);
-            if !app.game.is_playing() {
-                return Err("Rustudio could not start this preview.".into());
-            }
-            app.started = Instant::now();
-            app.last_frame = app.started;
-        }
-        app.context.request_repaint();
-        Ok(())
+        self.player()?.play(restart)
     }
 
     pub fn stop(&self) -> Result<(), JsValue> {
@@ -182,21 +135,17 @@ impl Preview {
     }
 }
 
+/// The game and its viewport, whichever thread and canvas they run on.
 struct Player {
-    canvas: web_sys::HtmlCanvasElement,
+    hooks: Hooks,
     render_quality: Option<(u8, u32)>,
     game: Game,
-    stopped: js_sys::Function,
-    missing: js_sys::Function,
-    /// Receives new Output lines as `[level, text]` pairs and whether the Output was cleared first.
-    output: js_sys::Function,
     /// Output lines already sent, counted from the first line ever logged.
     sent: usize,
     context: egui::Context,
     loaded: Option<DocKind>,
     started: Instant,
     last_frame: Instant,
-    frame_present: js_sys::Function,
     last_report: Instant,
     /// Ctrl+F6 / the Settings page's Micro Profiler: the profiler over the
     /// lower part of the frame.
@@ -209,6 +158,104 @@ const OUTPUT_BATCH: usize = 200;
 const OUTPUT_CHARS: usize = 2000;
 
 impl Player {
+    fn new(
+        context: &egui::Context,
+        state: egui_wgpu::RenderState,
+        hooks: Hooks,
+        touch: bool,
+    ) -> Result<Player, &'static str> {
+        // Inspect the actual presentation adapter before constructing a game or
+        // accepting bytes. A separate requestAdapter probe can pick a different GPU.
+        use egui_wgpu::wgpu::{Backend, DeviceType};
+        let info = state.adapter.get_info();
+        let backend = match info.backend {
+            Backend::BrowserWebGpu => "webgpu",
+            Backend::Gl => "webgl2",
+            _ => "unknown",
+        };
+        // Watch the device actually used for presentation. Only the loss promise
+        // crosses into the player script, never the device or its diagnostic text.
+        let lost = state
+            .device
+            .as_webgpu()
+            .map(|device| JsValue::from(device.lost()))
+            .unwrap_or(JsValue::UNDEFINED);
+        let allowed = hooks.check_adapter.call4(
+            &JsValue::NULL,
+            &backend.into(),
+            &info.name.into(),
+            &JsValue::from_bool(info.device_type == DeviceType::Cpu),
+            &lost,
+        );
+        if !matches!(allowed, Ok(value) if value.is_truthy()) {
+            return Err("GPU renderer unavailable");
+        }
+        // These entry points bypass Studio's device detection. Set the native
+        // touch flag before PlayerScripts first read UserInputService.
+        rustudio_core::rustudio_settings::set_touch_device(touch);
+        rustudio_engine::ti::install(context);
+        theme::apply(context);
+        let mut game = Game::new(Some(state));
+        game.allow_multi_window = false;
+        game.keep_game_settings = false;
+        Ok(Player {
+            hooks,
+            render_quality: None,
+            game,
+            sent: 0,
+            context: context.clone(),
+            loaded: None,
+            started: Instant::now(),
+            last_frame: Instant::now(),
+            last_report: Instant::now(),
+            profiler: ProfilerOverlay::default(),
+        })
+    }
+
+    fn load(&mut self, name: String, bytes: Vec<u8>, asset_replies: bool) -> Result<(), JsValue> {
+        if self.loaded.is_some() {
+            return Err("Open a fresh preview for a different place or model.".into());
+        }
+        let document = preview::kind_from_name(&name)
+            .and_then(|kind| PreviewDocument::decode(kind, name, bytes))
+            .map_err(|error| JsValue::from_str(error.message()))?;
+        // Resolve static dependencies in the initial viewport, including models that never enter Play.
+        // The host owns network policy. The isolated game only reports bounded numeric IDs.
+        rustudio_core::studio_vfs::trace_preview_misses();
+        if asset_replies {
+            rustudio_core::assets::preview_delivery::enable();
+        }
+        self.loaded = Some(document.install(&mut self.game));
+        self.context.request_repaint();
+        Ok(())
+    }
+
+    fn add_assets(&mut self, count: usize, bytes: &[u8]) -> Result<(), JsValue> {
+        preview::add_assets(&mut self.game, count, bytes)
+            .map_err(|_| JsValue::from_str("Invalid player asset update."))?;
+        self.context.request_repaint();
+        Ok(())
+    }
+
+    fn play(&mut self, restart: bool) -> Result<(), JsValue> {
+        let kind = self
+            .loaded
+            .ok_or("Load a place or model before starting a test.")?;
+        if restart {
+            self.stop();
+        }
+        if !self.game.is_playing() {
+            preview::start(&mut self.game, kind);
+            if !self.game.is_playing() {
+                return Err("Rustudio could not start this preview.".into());
+            }
+            self.started = Instant::now();
+            self.last_frame = self.started;
+        }
+        self.context.request_repaint();
+        Ok(())
+    }
+
     /// Send the Output lines the embedding page has not received, like Studio's Output window.
     fn forward_output(&mut self) {
         let game = &mut self.game;
@@ -233,7 +280,7 @@ impl Player {
             lines.push(&js_sys::Array::of2(&level.into(), &text.into()));
         }
         self.sent = first + lines.length() as usize;
-        let _ = self.output.call2(&JsValue::NULL, &lines, &JsValue::from_bool(cleared));
+        let _ = self.hooks.output.call2(&JsValue::NULL, &lines, &JsValue::from_bool(cleared));
     }
 
     fn stop(&mut self) {
@@ -253,6 +300,17 @@ impl eframe::App for Player {
     }
 
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        self.raw_input(ctx, raw);
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
+        self.frame(ui);
+    }
+}
+
+impl Player {
+    /// Prepares one frame's input before egui sees it.
+    fn raw_input(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         // The open profiler takes Esc before the game's menu sees it.
         self.profiler.raw_input(raw, &self.game);
         if self.game.play_game_input() && ctx.memory(|memory| memory.focused().is_none()) {
@@ -268,7 +326,8 @@ impl eframe::App for Player {
         self.game.phys.ingest(raw);
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
+    /// Advances the game by one frame and lays out its viewport.
+    fn frame(&mut self, ui: &mut egui::Ui) {
         let Some(kind) = self.loaded else {
             return;
         };
@@ -284,7 +343,7 @@ impl eframe::App for Player {
             game.play_tick(&self.context, game.play_step(dt), &mut (), true, false);
             if !game.is_playing() {
                 game.reset_preview_touches();
-                let _ = self.stopped.call0(&JsValue::NULL);
+                let _ = self.hooks.stopped.call0(&JsValue::NULL);
             }
         }
         game.game_keys(&self.context, true);
@@ -304,19 +363,18 @@ impl eframe::App for Player {
             self.render_quality = quality;
             if let Some((level, count)) = quality {
                 let aa = if count > 1 { format!("msaa-{count}") } else { "edge-filter".to_owned() };
-                let _ = self.canvas.set_attribute("data-render-quality", &level.to_string());
-                let _ = self.canvas.set_attribute("data-anti-aliasing", &aa);
+                let _ = self.hooks.quality.call2(&JsValue::NULL, &level.to_string().into(), &aa.into());
             }
         }
         while let Some(id) = rustudio_core::studio_vfs::next_preview_miss() {
-            let _ = self.missing.call1(&JsValue::NULL, &JsValue::from_str(&id.to_string()));
+            let _ = self.hooks.missing.call1(&JsValue::NULL, &JsValue::from_str(&id.to_string()));
         }
         if game.is_playing() {
             // Report progress from the viewport loop itself. A browser timer could
             // keep running after the game stopped drawing. No per-frame JS calls.
             if now.duration_since(self.last_report).as_secs() >= 2 {
                 self.last_report = now;
-                let _ = self.frame_present.call0(&JsValue::NULL);
+                let _ = self.hooks.frame_present.call0(&JsValue::NULL);
             }
             self.context.request_repaint();
         }

@@ -58,7 +58,7 @@ fn main() {
     #[cfg(feature = "editor")]
     {
         initialize_editor();
-        start_web_editor(web_options());
+        start_web_editor(web_options(&page_search()));
     }
     #[cfg(all(feature = "preview", not(feature = "editor")))]
     preview::initialize();
@@ -136,13 +136,36 @@ fn initialize_editor() {
     );
 }
 
+/// The page's query string. A worker has none of its own and is told its page's.
 #[cfg(target_arch = "wasm32")]
-fn web_options() -> (eframe::WebOptions, bool, bool) {
+fn page_search() -> String {
+    web_sys::window()
+        .and_then(|w| w.location().search().ok())
+        .unwrap_or_default()
+}
+
+/// Whether this page or worker can draw with WebGL2.
+#[cfg(target_arch = "wasm32")]
+fn webgl2_context_available() -> bool {
+    use wasm_bindgen::JsCast as _;
+    match web_sys::window().and_then(|w| w.document()) {
+        Some(document) => document
+            .create_element("canvas")
+            .ok()
+            .and_then(|el| el.dyn_into::<web_sys::HtmlCanvasElement>().ok())
+            .and_then(|c| c.get_context("webgl2").ok().flatten())
+            .is_some(),
+        None => web_sys::OffscreenCanvas::new(1, 1)
+            .ok()
+            .and_then(|c| c.get_context("webgl2").ok().flatten())
+            .is_some(),
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn web_options(search_str: &str) -> (eframe::WebOptions, bool, bool) {
     use wasm_bindgen::JsCast as _;
     let mut web_options = eframe::WebOptions::default();
-    let search_str = web_sys::window()
-        .and_then(|w| w.location().search().ok())
-        .unwrap_or_default();
     if search_str.trim_start_matches('?').split('&').any(|p| p == "perf=1" || p == "perf=true") {
         rustudio_core::load_trace::set_web_perf(true);
     }
@@ -209,14 +232,7 @@ fn web_options() -> (eframe::WebOptions, bool, bool) {
         let webgl2_available = webgl_renderer
             .as_deref()
             .map(|s| !s.is_empty() && s != "none")
-            .unwrap_or_else(|| {
-                web_sys::window()
-                    .and_then(|w| w.document())
-                    .and_then(|d| d.create_element("canvas").ok())
-                    .and_then(|el| el.dyn_into::<web_sys::HtmlCanvasElement>().ok())
-                    .and_then(|c| c.get_context("webgl2").ok().flatten())
-                    .is_some()
-            });
+            .unwrap_or_else(webgl2_context_available);
         if force_webgl
             || ((firefox_linux || android || is_mobile_gpu_boot || chromeos || is_xbox_boot)
                 && !force_webgpu

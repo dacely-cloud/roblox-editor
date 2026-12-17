@@ -18,7 +18,7 @@ trap 'rm -rf "$stage"' EXIT
 wasm-bindgen --target web --no-typescript --out-dir "$stage" --out-name player \
   "$target_dir/rustudio-web.wasm"
 cp web/preview/{index.html,preview.css} "$stage/"
-cat web/audio.js web/preview/preview.js > "$stage/preview.js"
+cat web/audio.js web/preview/{worker,page,preview}.js > "$stage/preview.js"
 test -s "$stage/player.js"
 test -s "$stage/player_bg.wasm"
 chmod 755 "$stage"
