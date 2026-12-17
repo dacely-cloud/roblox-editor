@@ -189,7 +189,12 @@ function decodeWorkers(module, glue) {
         else if (typeof data.error === 'string') job.resolve(data.error.slice(0, 500));
         else job.reject(new Error('Decode worker failed'));
       };
-      entry.worker.onerror = stop;
+      // A worker's uncaught error would also reach this page, where it ends the
+      // playtest. Cancel it: the engine decodes in the frame from here on.
+      entry.worker.onerror = event => {
+        event.preventDefault();
+        stop();
+      };
       entry.worker.onmessageerror = stop;
       entry.worker.postMessage({module});
       workers.push(entry);
