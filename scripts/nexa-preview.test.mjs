@@ -310,3 +310,53 @@ test('named keys are left to the game and empty the field', () => {
   assert.equal(typing.takes({type: 'keydown', keyCode: 13, key: 'Enter'}), false);
   assert.equal(field.value, '');
 });
+
+test('WebKit keeps its canvas and never starts the player in a worker', () => {
+  const start = vendor => {
+    let workers = 0;
+    let transfers = 0;
+    const context = {
+      navigator: {vendor}, Blob, AbortController, setTimeout: () => 0, clearTimeout() {},
+      URL: {createObjectURL: () => 'blob:player', revokeObjectURL() {}},
+      Worker: class { constructor() { workers++; } },
+    };
+    pageScript.runInNewContext(context);
+    const canvas = {transferControlToOffscreen() { transfers++; }};
+    const player = context.workerPlayer(canvas, {script: 'playerWorker();', audio: {}, on: {}});
+    return {page: player === null, workers, transfers};
+  };
+  assert.deepEqual(start('Apple Computer, Inc.'), {page: true, workers: 0, transfers: 0});
+  // The canvas moves only after the worker says it can draw.
+  assert.deepEqual(start('Google Inc.'), {page: false, workers: 1, transfers: 0});
+  assert.deepEqual(start(''), {page: false, workers: 1, transfers: 0});
+});
+
+test('a worker without the page\'s WebGPU hands the player back', async () => {
+  const attempt = async (page, worker) => {
+    const addresses = [];
+    let transfers = 0;
+    const context = {
+      navigator: {vendor: 'Google Inc.', ...(page && {gpu: {}})}, Blob, AbortController, encodeURIComponent,
+      setTimeout: () => 0, clearTimeout() {}, location: {search: ''}, origin: 'null',
+      URL: {createObjectURL: () => 'blob:player', revokeObjectURL() {}},
+      Worker: class {
+        constructor(address) {
+          addresses.push(address.slice(0, 5));
+          const gpu = worker[addresses.length - 1];
+          queueMicrotask(() => this.onmessage({data: {type: 'alive', supported: true, gpu}}));
+        }
+        postMessage() {}
+        terminate() {}
+      },
+    };
+    context.self = context;
+    pageScript.runInNewContext(context);
+    // A refused transfer ends an attempt that got as far as drawing.
+    const canvas = {transferControlToOffscreen() { transfers++; throw new Error('taken'); }};
+    assert.equal(await context.backgroundPlayer(canvas, {script: 'playerWorker();', audio: {}, on: {}}), null);
+    return {addresses, transfers};
+  };
+  assert.deepEqual(await attempt(true, [true, false]), {addresses: ['data:', 'blob:'], transfers: 1});
+  assert.deepEqual(await attempt(true, [false, false]), {addresses: ['data:', 'blob:'], transfers: 0});
+  assert.deepEqual(await attempt(false, [false, false]), {addresses: ['data:', 'blob:'], transfers: 2});
+});

@@ -179,15 +179,15 @@ function playerWorker() {
     'wheel', 'zoom', 'touch', 'key', 'text', 'erase', 'compose', 'commit', 'paste', 'copy', 'cut']);
   const actions = {
     async start({canvas, wasm, decoder, decoders, desktop, search, touch}) {
-      const lost = () => post({type: 'gpuLost'});
-      canvas.addEventListener('webglcontextlost', lost, {once: true});
+      const lost = detail => post({type: 'gpuLost', detail});
+      canvas.addEventListener('webglcontextlost', event => lost('WebGL ' + event.statusMessage), {once: true});
       const module = await compilePlayer(wasm);
       await __wbg_init({module_or_path: module});
       decodeWorkers(module, decoder, decoders);
       let renderer;
       player = await WorkerPreview.open(canvas, {
         checkAdapter(backend, name, cpu, deviceLost) {
-          if (backend === 'webgpu') deviceLost.then(lost, lost);
+          if (backend === 'webgpu') deviceLost.then(info => lost(`WebGPU ${info.reason} ${info.message}`), () => lost('WebGPU'));
           // The page checks again in its own player before it refuses the playtest.
           if (desktop && !hardwareAdapter(backend, name, cpu, navigator.platform)) return false;
           renderer = backend;
@@ -244,5 +244,5 @@ function playerWorker() {
     probe?.getExtension('WEBGL_lose_context')?.loseContext();
     return !!probe || !!navigator.gpu;
   }
-  post({type: 'alive', supported: canDraw()});
+  post({type: 'alive', supported: canDraw(), gpu: !!navigator.gpu});
 }

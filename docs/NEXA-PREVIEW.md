@@ -88,8 +88,19 @@ plays sound, which workers cannot do. `web/preview/worker.js` is the other
 side. The functions it names are copied into the worker as source, so they
 may use only the glue, each other and their arguments.
 
+The worker gets the same graphics as the page. In an opaque frame, such as the
+offline package in Chat, a blob worker is not a secure context and has no
+WebGPU, so the player starts its worker from a `data:` address there. The
+embedding page's policy must allow that with `worker-src blob: data:`. A
+worker without the page's WebGPU hands the player back to the page.
+
 Browsers that cannot draw from a worker run the same player in the page, as
 does one whose worker finds no usable GPU or does not answer in 10 seconds.
+If the GPU goes away under a running worker, the page opens the place again,
+adds its assets and returns to Play if the game was playing. A second loss,
+or one in the page, ends the preview with a message.
+WebKit browsers always use the page: WebKitGTK 2.52 with AllowWebGLInWorkers
+on aborts its web process during Play, which would close the embedding page.
 Loading can then hold the page for a moment. `PREVIEW_THREAD=frame` makes the
 browser check use that path. Without it the check requires the worker.
 
@@ -97,6 +108,12 @@ browser check use that path. Without it the check requires the worker.
 PREVIEW_GPU=hardware node checks/nexa-preview/check.mjs checks/nexa-preview/typing.rbxlx
 PREVIEW_GPU=hardware PREVIEW_THREAD=frame node checks/nexa-preview/check.mjs checks/nexa-preview/typing.rbxlx
 ```
+
+Set `PREVIEW_GPU_LOSS=webgl2` or `webgpu` to take the GPU away during Play,
+and add `PREVIEW_GPU_LOSS_AT=load` to do it while the place opens.
+
+Headless Chrome on Linux leaves a WebGPU canvas out of screenshots, so with
+WebGPU the check reads each frame back from the player's own device.
 
 The typing check covers keys, editing, inserted text and an input method in a
 game TextBox, then confirms that keys return to the game.

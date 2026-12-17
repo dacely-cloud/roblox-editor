@@ -78,7 +78,7 @@ function touchPrimary(nav, coarse) {
 
 // Reports the mouse's movement to `turn` while the pointer is locked, and calls
 // `changed` when the lock starts or ends.
-function installPointerLock(canvas, turn, changed) {
+function installPointerLock(canvas, turn, changed, signal) {
   let wanted = false;
   async function requestLock() {
     if (!wanted || document.pointerLockElement === canvas) return;
@@ -94,10 +94,10 @@ function installPointerLock(canvas, turn, changed) {
     else if (document.pointerLockElement === canvas) document.exitPointerLock();
   };
   canvas.addEventListener('pointerdown', requestLock);
-  document.addEventListener('pointerlockchange', changed);
+  document.addEventListener('pointerlockchange', changed, {signal});
   document.addEventListener('mousemove', (event) => {
     if (document.pointerLockElement === canvas) turn(event.movementX, event.movementY);
-  }, true);
+  }, {capture: true, signal});
 }
 
 function fromParent(event, origin) {
@@ -330,6 +330,7 @@ async function boot(origin, isolated) {
     failed = true;
     audio.close();
   }
+  const lostGpu = () => fail('GPU connection lost. Retry to reload the preview.');
   const crash = () => fail('Playtest interrupted. Reopen the preview to retry.');
   window.addEventListener('error', crash);
   window.addEventListener('unhandledrejection', crash);
@@ -344,6 +345,7 @@ async function boot(origin, isolated) {
     const coarse = matchMedia('(pointer: coarse)').matches;
     const touch = touchPrimary(navigator, coarse);
     if (touch) document.body.classList.add('touch');
+    const given = {working: false, place: null, assets: [], playing: false};
     const options = {
       bindings, wasm, desktop, touch, audio,
       decoder: glue && glue + decodeWorkerBody,
@@ -352,9 +354,12 @@ async function boot(origin, isolated) {
       script: glue && playerWorkerScript(glue),
       on: {
         crash,
-        gpuLost: () => fail('GPU connection lost. Retry to reload the preview.'),
+        gpuLost: () => recover(),
         refused: () => fail('Desktop playtests require a hardware GPU. Enable acceleration or download the place.'),
-        stopped: () => reply('stopped'),
+        stopped() {
+          given.playing = false;
+          reply('stopped');
+        },
         missing({id}) {
           if (!failed && loaded) post({channel, type: 'missingAsset', id});
         },
@@ -371,22 +376,51 @@ async function boot(origin, isolated) {
         },
       },
     };
-    let player = await workerPlayer(canvas, options);
-    if (failed) return player?.destroy();
-    if (!player) {
-      // A canvas handed to a worker never comes back.
+    // A canvas handed to a worker never comes back.
+    const inPage = () => {
       const fresh = canvas.cloneNode();
       canvas.replaceWith(fresh);
       canvas = fresh;
-      player = await framePlayer(canvas, options);
+      return framePlayer(canvas, options);
+    };
+    // What a worker's game was given, to open the place again if it loses the GPU.
+    async function reopen() {
+      const focused = document.hasFocus() && document.activeElement !== document.body;
+      const next = await inPage();
+      if (given.place) {
+        const {name, bytes, assetReplies} = given.place;
+        await next.load(name, await bytes.arrayBuffer(), assetReplies);
+      }
+      for (const {count, bytes} of given.assets) await next.addAssets(count, await bytes.arrayBuffer());
+      if (given.playing) await next.play(false);
+      if (focused) canvas.focus({preventScroll: true});
+      return next;
     }
+    async function recover() {
+      if (failed || !given.working) return lostGpu();
+      given.working = false;
+      audio.stopAll();
+      status.textContent = 'Reopening the place…';
+      player = reopen();
+      try {
+        const next = await player;
+        if (failed) next.destroy();
+        else status.textContent = '';
+      } catch {
+        lostGpu();
+      }
+    }
+    let player = await backgroundPlayer(canvas, options);
+    if (failed) return player?.destroy();
+    given.working = !!player;
+    player ??= await inPage();
     if (desktop && !player.renderer) {
       player.destroy();
       return fail('Could not verify GPU acceleration. Download the place to open it in Studio.');
     }
-    window.addEventListener('pagehide', () => {
-      player.destroy();
+    window.addEventListener('pagehide', async () => {
       port?.close();
+      (await player).destroy();
     }, {once: true});
     let opened = false;
     (port ?? window).addEventListener('message', async event => {
@@ -398,7 +432,9 @@ async function boot(origin, isolated) {
           if (!boundedPlace(data)) return fail('Choose a valid Roblox place or model up to 32 MiB.');
           opened = true;
           reportFrames = data.frames === true;
-          await player.load(data.name, data.bytes, data.assetReplies === true);
+          const assetReplies = data.assetReplies === true;
+          if (given.working) given.place = {name: data.name, bytes: new Blob([data.bytes]), assetReplies};
+          await (await player).load(data.name, data.bytes, assetReplies);
           loaded = true;
           if (!failed) status.textContent = '';
           reply('loaded');
@@ -411,20 +447,23 @@ async function boot(origin, isolated) {
           // before acknowledging so the next key goes to the game.
           canvas.focus({preventScroll: true});
           try {
-            await player.addAssets(data.count, data.bytes);
+            if (given.working) given.assets.push({count: data.count, bytes: new Blob([data.bytes])});
+            await (await player).addAssets(data.count, data.bytes);
           } catch {
             return reply('assetsRejected');
           }
           reply('assetsAdded');
         } else if (opened && (data.type === 'play' || data.type === 'restart')) {
           canvas.focus();
-          await player.play(data.type === 'restart');
+          given.playing = true;
+          await (await player).play(data.type === 'restart');
           reply('playing');
         } else if (data.type === 'mute') {
           pageMuted = data.muted === true;
           setMuted(gameMuted || pageMuted);
         } else if (opened && data.type === 'stop') {
-          await player.stop();
+          given.playing = false;
+          await (await player).stop();
           reply('stopped');
         }
       } catch (error) {

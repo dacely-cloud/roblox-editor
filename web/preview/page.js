@@ -75,7 +75,7 @@ function textField(canvas, send) {
 }
 
 // Sends DOM input to the worker as calls on its WorkerPreview.
-function forwardInput(canvas, typing, send) {
+function forwardInput(canvas, typing, send, signal) {
   // The same bits as `modifiers` in crates/rustudio-web/src/preview/worker.rs.
   const held = event => (event.altKey ? 1 : 0) | (event.ctrlKey ? 2 : 0) | (event.shiftKey ? 4 : 0) | (event.metaKey ? 8 : 0);
   const pressed = new Set();
@@ -95,7 +95,7 @@ function forwardInput(canvas, typing, send) {
     if (event.cancelable) event.preventDefault();
   }
   function listen(target, type, handler) {
-    target.addEventListener(type, handler, {passive: false});
+    target.addEventListener(type, handler, {passive: false, signal});
   }
   function updateFocus() {
     const now = !document.hidden && (document.activeElement === canvas || typing.active());
@@ -230,7 +230,7 @@ function forwardInput(canvas, typing, send) {
 }
 
 // Reports the canvas's size in device pixels now and whenever it changes.
-function watchSize(canvas, send) {
+function watchSize(canvas, send, signal) {
   function report([entry]) {
     const exact = entry?.devicePixelContentBoxSize?.[0];
     const width = exact ? exact.inlineSize : Math.round(canvas.clientWidth * devicePixelRatio);
@@ -243,15 +243,17 @@ function watchSize(canvas, send) {
   } catch {
     // Safari reports only CSS sizes, so a zoom or a new screen arrives as a window resize.
     observer.observe(canvas);
-    window.addEventListener('resize', () => report([]));
+    window.addEventListener('resize', () => report([]), {signal});
   }
+  signal.addEventListener('abort', () => observer.disconnect());
 }
 
 // Polls controllers only while one is connected and sends them when they change.
-function forwardGamepads(post) {
+function forwardGamepads(post, signal) {
   let polling = false;
   let last = '';
   function poll() {
+    if (signal.aborted) return;
     const list = Array.from(navigator.getGamepads(), pad => pad && {
       connected: pad.connected, index: pad.index, mapping: pad.mapping, axes: [...pad.axes],
       buttons: pad.buttons.map(({pressed, value}) => ({pressed, value})),
@@ -264,7 +266,7 @@ function forwardGamepads(post) {
   }
   window.addEventListener('gamepadconnected', () => {
     if (!polling) poll();
-  });
+  }, {signal});
 }
 
 // Makes the worker's sound calls and reports back while anything plays.
@@ -296,15 +298,35 @@ function playRelayed(audio, post) {
   };
 }
 
+// WebKit's page process stops itself during Play when a worker draws with WebGL,
+// and takes the embedding page with it (WebKitGTK 2.52 with AllowWebGLInWorkers).
+// Safari, every iOS browser, WKWebView and WebKitGTK all name Apple as the vendor.
+function drawsSafelyInWorkers(nav) {
+  return !/^Apple/.test(nav.vendor);
+}
+
 // Starts the player in a worker, or resolves to null when this browser cannot.
-// `on` hears what the game reports.
-function workerPlayer(canvas, {script, wasm, decoder, decoders, desktop, touch, audio, on}) {
-  if (!script || typeof Worker !== 'function' || typeof canvas.transferControlToOffscreen !== 'function') return null;
+// A blob worker in an opaque frame is no secure context and so has no WebGPU. A
+// data worker does, where the embedding page's policy allows one.
+async function backgroundPlayer(canvas, options) {
+  if (self.origin === 'null') {
+    const player = await workerPlayer(canvas, {...options, inline: true});
+    if (player) return player;
+  }
+  return workerPlayer(canvas, options);
+}
+
+// One attempt at backgroundPlayer. `on` hears what the game reports.
+function workerPlayer(canvas, {script, inline, wasm, decoder, decoders, desktop, touch, audio, on}) {
+  if (!script || !drawsSafelyInWorkers(navigator) || typeof Worker !== 'function' || typeof canvas.transferControlToOffscreen !== 'function') return null;
   const {promise, resolve} = Promise.withResolvers();
   const calls = new Map();
+  const ended = new AbortController();
   let next = 0;
   let started = false;
-  const source = URL.createObjectURL(new Blob([script], {type: 'text/javascript'}));
+  const source = inline
+    ? 'data:text/javascript;charset=utf-8,' + encodeURIComponent(script)
+    : URL.createObjectURL(new Blob([script], {type: 'text/javascript'}));
   let worker;
   try {
     worker = new Worker(source, {name: 'rustudio-player'});
@@ -315,6 +337,8 @@ function workerPlayer(canvas, {script, wasm, decoder, decoders, desktop, touch, 
   const post = (data, transfer = []) => worker.postMessage(data, transfer);
   function close() {
     clearTimeout(silent);
+    ended.abort();
+    typing?.field.remove();
     worker.terminate();
     URL.revokeObjectURL(source);
   }
@@ -343,12 +367,12 @@ function workerPlayer(canvas, {script, wasm, decoder, decoders, desktop, touch, 
     }, [surface]);
     started = true;
     const send = (name, ...args) => post({type: 'input', name, args});
-    installPointerLock(canvas, (x, y) => post({type: 'turn', x, y}), () => post({type: 'unlocked'}));
-    watchSize(canvas, send);
+    installPointerLock(canvas, (x, y) => post({type: 'turn', x, y}), () => post({type: 'unlocked'}), ended.signal);
+    watchSize(canvas, send, ended.signal);
     typing = textField(canvas, send);
-    forwardInput(canvas, typing, send);
-    forwardGamepads(post);
-    document.addEventListener('visibilitychange', () => post({type: 'visible', on: !document.hidden}));
+    forwardInput(canvas, typing, send, ended.signal);
+    forwardGamepads(post, ended.signal);
+    document.addEventListener('visibilitychange', () => post({type: 'visible', on: !document.hidden}), {signal: ended.signal});
     post({type: 'visible', on: !document.hidden});
     return {
       renderer,
@@ -367,7 +391,8 @@ function workerPlayer(canvas, {script, wasm, decoder, decoders, desktop, touch, 
     switch (data.type) {
       case 'alive':
         clearTimeout(silent);
-        if (data.supported) start().then(resolve, giveUp);
+        // Never trade the page's WebGPU for WebGL2. The engine picks one by what it finds.
+        if (data.supported && (data.gpu || !navigator.gpu)) start().then(resolve, giveUp);
         else giveUp();
         break;
       case 'done': {
@@ -378,9 +403,11 @@ function workerPlayer(canvas, {script, wasm, decoder, decoders, desktop, touch, 
         break;
       }
       case 'gpuLost':
+        console.warn('The game lost its GPU:', data.detail);
         if (!started) return giveUp();
         close();
-        on.gpuLost();
+        // Whatever the worker still owed, the player that takes over has done.
+        on.gpuLost().then(() => { for (const {done} of calls.values()) done(); });
         break;
       case 'audio': relay(data); break;
       case 'lock': window.__rswSetPointerLock?.(data.on); break;

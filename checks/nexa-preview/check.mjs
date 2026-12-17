@@ -8,6 +8,7 @@ import {createServer} from 'node:http';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {setTimeout as pause} from 'node:timers/promises';
+import {keepFrames, readFrame} from './webgpu-canvas.mjs';
 
 const base = new URL('../../dist/preview/', import.meta.url);
 const assets = new Map([
@@ -58,7 +59,7 @@ async function listen(handler) {
 const watchWorkers = {autoAttach: true, waitForDebuggerOnStart: true, flatten: true};
 
 // Chromium's test pipe carries NUL-delimited JSON and needs no listening port.
-function browserSession(browser, onRequest, onWorker) {
+function browserSession(browser, onRequest, onWorker, onContext) {
   const pending = new Map();
   let id = 0;
   let input = '';
@@ -75,6 +76,7 @@ function browserSession(browser, onRequest, onWorker) {
       const message = JSON.parse(input.slice(0, end));
       input = input.slice(end + 1);
       if (message.method === 'Network.requestWillBeSent') onRequest(message.params.request.url);
+      if (message.method === 'Runtime.executionContextCreated') onContext(message.params.context);
       if (message.method === 'Target.attachedToTarget' && message.params.targetInfo.type === 'worker') onWorker(message.params);
       const callback = pending.get(message.id);
       if (!callback) continue;
@@ -92,6 +94,7 @@ function browserSession(browser, onRequest, onWorker) {
 async function verify(browser, host, origin) {
   const requests = [];
   const workers = [];
+  const contexts = [];
   const send = browserSession(browser, url => {
     // The player's workers start from blobs it wrote itself, not from the network.
     if (!url.startsWith('blob:' + origin + '/')) requests.push(url.slice(0, 180));
@@ -110,7 +113,7 @@ async function verify(browser, host, origin) {
       };
     }`});
     within('Runtime.runIfWaitingForDebugger');
-  });
+  }, context => contexts.push(context));
   const {targetId} = await send('Target.createTarget', {url: 'about:blank'});
   const {sessionId} = await send('Target.attachToTarget', {targetId, flatten: true});
   const call = (method, params) => send(method, params, sessionId);
@@ -120,6 +123,7 @@ async function verify(browser, host, origin) {
     return result.value;
   };
   await call('Network.enable');
+  await call('Runtime.enable');
   await call('Target.setAutoAttach', watchWorkers);
   if (inFrame) {
     await call('Page.enable');
@@ -147,11 +151,12 @@ async function verify(browser, host, origin) {
     await evaluate('window.sendCommand(' + JSON.stringify(type) + ')');
     await expect(reply);
   }
-  async function screenshot(delay = 1500) {
+  // Evaluates where the player draws. Set once it draws with WebGPU.
+  let inPlayer;
+  async function screenshot(delay = 1500, clip = {x: 0, y: 0, width: 600, height: 400}) {
     await pause(delay);
-    return (await call('Page.captureScreenshot', {
-      format: 'png', clip: {x: 0, y: 0, width: 600, height: 400, scale: 1}
-    })).data;
+    if (inPlayer) return inPlayer(readFrame(clip));
+    return (await call('Page.captureScreenshot', {format: 'png', clip: {...clip, scale: 1}})).data;
   }
   // Dispatch browser mouse input instead of setting a script camera. This
   // also exercises the locked mouse bridge when Chromium grants a lock.
@@ -228,6 +233,59 @@ async function verify(browser, host, origin) {
     assert.doesNotMatch(device.auxAttributes.glRenderer, /swiftshader|llvmpipe|software/i);
     console.log('Hardware renderer:', renderer ?? '', device.auxAttributes.glRenderer);
   }
+  if (renderer === 'webgpu' && !loseContext) {
+    const frame = player ? undefined : contexts.findLast(context => context.origin === origin && context.auxData.isDefault).id;
+    inPlayer = async expression => {
+      const {result, exceptionDetails} = await send('Runtime.evaluate',
+        {expression, contextId: frame, returnByValue: true, awaitPromise: true}, player?.sessionId ?? sessionId);
+      if (exceptionDetails) throw new Error(exceptionDetails.exception?.description ?? exceptionDetails.text);
+      return result.value;
+    };
+    await inPlayer(keepFrames);
+  }
+  // Takes the GPU away from the running player.
+  async function loseGpu() {
+    const lose = `async function () {
+      const gl = this.getContext('webgl2');
+      if (gl) {
+        gl.getExtension('WEBGL_lose_context')?.loseContext();
+        return gl.isContextLost() && 'webgl2';
+      }
+      // The canvas takes its device with the first frame.
+      let device;
+      for (let i = 0; i < 400 && !device; i++) {
+        device = this.getContext('webgpu')?.getConfiguration()?.device;
+        if (!device) await new Promise(resolve => setTimeout(resolve, 5));
+      }
+      device?.destroy();
+      return device && 'webgpu';
+    }`;
+    async function loseInFrame() {
+      const {frameTree} = await call('Page.getFrameTree');
+      const frameId = frameTree.childFrames[0].frame.id;
+      const {executionContextId} = await call('Page.createIsolatedWorld', {frameId});
+      return call('Runtime.evaluate', {
+        contextId: executionContextId,
+        expression: `(${lose}).call(document.querySelector('canvas'))`,
+        awaitPromise: true,
+      });
+    }
+    const {result} = await (player
+      ? send('Runtime.evaluate', {expression: `(${lose}).call(self.checkedCanvas)`, awaitPromise: true}, player.sessionId)
+      : loseInFrame());
+    assert.equal(result.value, lossBackend, 'Expected to lose the active presentation backend');
+  }
+  if (loseContext && process.env.PREVIEW_GPU_LOSS_AT === 'load') {
+    // The place opens all the same, whatever the worker had done by then.
+    await evaluate("window.sendCommand('load')");
+    await pause(Number(process.env.PREVIEW_GPU_LOSS_DELAY ?? 0));
+    await loseGpu();
+    await expect('loaded');
+    await command('play', 'playing');
+    assert.ok(await hasPart(await playingFrame()), 'The place must run after losing the GPU while it loaded');
+    console.log('Website opened and ran the place after losing', lossBackend, 'while it loaded.');
+    return;
+  }
   await command('load', 'loaded');
   const original = await screenshot();
   // Read the actual render target, including the single-sample GL fallback.
@@ -249,30 +307,21 @@ async function verify(browser, host, origin) {
     await command('play', 'playing');
     for (let i = 0; i < 40 && !await evaluate('window.framesRendered'); i++) await pause(250);
     assert.ok(await evaluate('window.framesRendered'), 'Expected a viewport report before losing the device');
-    const lose = `function () {
-      const gl = this.getContext('webgl2');
-      if (gl) {
-        gl.getExtension('WEBGL_lose_context')?.loseContext();
-        return gl.isContextLost() && 'webgl2';
-      }
-      const device = this.getContext('webgpu')?.getConfiguration()?.device;
-      device?.destroy();
-      return device && 'webgpu';
-    }`;
-    async function loseInFrame() {
-      const {frameTree} = await call('Page.getFrameTree');
-      const frameId = frameTree.childFrames[0].frame.id;
-      const {executionContextId} = await call('Page.createIsolatedWorld', {frameId});
-      return call('Runtime.evaluate', {
-        contextId: executionContextId,
-        expression: `(${lose}).call(document.querySelector('canvas'))`,
-      });
-    }
-    const {result} = await (player
-      ? send('Runtime.evaluate', {expression: `(${lose}).call(self.checkedCanvas)`}, player.sessionId)
-      : loseInFrame());
-    assert.equal(result.value, lossBackend, 'Expected to lose the active presentation backend');
+    await loseGpu();
     await pause(1200);
+    if (player) {
+      // The page takes over and plays on. Nobody has to press Retry.
+      await evaluate('window.framesRendered = 0');
+      for (let waited = 0; await evaluate('window.framesRendered') < 2; waited += 100) {
+        assert.ok(waited < 20_000, 'The page must take over from a worker that lost the GPU');
+        await pause(100);
+      }
+      assert.deepEqual(await evaluate('window.messages'), []);
+      await command('stop', 'stopped');
+      await command('play', 'playing');
+      console.log('Website reopened the place by itself after losing', lossBackend, 'during Play.');
+      return;
+    }
     const events = await evaluate('window.messages');
     assert.deepEqual(events.map(event => event.type), ['error']);
     assert.match(events[0].message, /GPU connection lost/);
@@ -302,12 +351,7 @@ async function verify(browser, host, origin) {
   if (standalone) {
     // Exclude the clock, progress bar and pointer. Only the actual 3D pose
     // above the timeline should differ between the two scrub positions.
-    const body = async () => {
-      await pause(280);
-      return (await call('Page.captureScreenshot', {
-        format: 'png', clip: {x: 100, y: 0, width: 400, height: 320, scale: 1}
-      })).data;
-    };
+    const body = () => screenshot(280, {x: 100, y: 0, width: 400, height: 320});
     const scrub = async x => {
       for (const type of ['mouseMoved', 'mousePressed', 'mouseReleased']) {
         await call('Input.dispatchMouseEvent', {

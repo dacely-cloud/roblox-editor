@@ -21,7 +21,7 @@ if (/<\/script/i.test(script) || /<\/style/i.test(css) ||
 }
 const hash = createHash('sha256').update(script).digest('base64');
 const policy = "default-src 'none'; base-uri 'none'; form-action 'none'; connect-src 'none'; " +
-  "style-src 'unsafe-inline'; script-src 'wasm-unsafe-eval' 'sha256-" + hash + "'; worker-src blob:";
+  "style-src 'unsafe-inline'; script-src 'wasm-unsafe-eval' 'sha256-" + hash + "'; worker-src blob: data:";
 const html = Buffer.from(`<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="${policy}">
 <meta name="referrer" content="no-referrer"><title>Rustudio · Playtest</title>
