@@ -3331,6 +3331,58 @@ fn surface_joint_spec(sb: u32, sa: u32) -> Option<(&'static str, bool)> {
     None
 }
 
+/// Whether two culling boxes `(min, max, _)` touch, exactly as the joint scan
+/// has always tested them: a comparison with NaN never rejects a pair.
+fn culling_boxes_touch(a: &(Vec3, Vec3, bool), b: &(Vec3, Vec3, bool)) -> bool {
+    !(b.1.x < a.0.x || a.1.x < b.0.x || b.1.y < a.0.y || a.1.y < b.0.y || b.1.z < a.0.z || a.1.z < b.0.z)
+}
+
+/// The `(i, j)` part pairs the surface joint scan considers, in the order it
+/// considers them: `i` joinable and ascending, then `j` ascending, each
+/// unordered pair once (from its lower joinable index), and only pairs whose
+/// culling boxes `(min, max, joinable)` touch. A sort and sweep along X finds
+/// the touching pairs, so a place with thousands of parts no longer compares
+/// every part with every other one when Play starts. Boxes the sweep can't
+/// order (a NaN or an inverted X extent) are compared with every part.
+fn surface_joint_candidates(boxes: &[(Vec3, Vec3, bool)]) -> Vec<(usize, usize)> {
+    let sweepable = |b: &(Vec3, Vec3, bool)| b.0.x <= b.1.x;
+    let mut order: Vec<usize> = (0..boxes.len()).filter(|&i| sweepable(&boxes[i])).collect();
+    order.sort_by(|&a, &b| boxes[a].0.x.total_cmp(&boxes[b].0.x));
+    let mut touching: Vec<(usize, usize)> = Vec::new();
+    let mut active: Vec<usize> = Vec::new();
+    for &k in &order {
+        let min_x = boxes[k].0.x;
+        active.retain(|&a| boxes[a].1.x >= min_x);
+        for &a in &active {
+            if culling_boxes_touch(&boxes[a], &boxes[k]) {
+                touching.push((a.min(k), a.max(k)));
+            }
+        }
+        active.push(k);
+    }
+    for w in (0..boxes.len()).filter(|&i| !sweepable(&boxes[i])) {
+        for o in 0..boxes.len() {
+            if o != w && (sweepable(&boxes[o]) || w < o) && culling_boxes_touch(&boxes[w], &boxes[o]) {
+                touching.push((w.min(o), w.max(o)));
+            }
+        }
+    }
+    let mut visits: Vec<(usize, usize)> = touching
+        .into_iter()
+        .filter_map(|(p, q)| {
+            if boxes[p].2 {
+                Some((p, q))
+            } else if boxes[q].2 {
+                Some((q, p))
+            } else {
+                None
+            }
+        })
+        .collect();
+    visits.sort_unstable();
+    visits
+}
+
 /// Auto-creates legacy surface joints (`Rotate` for `Hinge=6`, `RotateV` for
 /// `Motor=7`, `RotateP` for `SteppingMotor=8`, `Weld` for `Weld=2`, `Glue` for
 /// `Glue=1`, and `Snap` for `Studs=3`/`Inlet=4`/`Universal=5`) between touching
@@ -3392,53 +3444,34 @@ pub fn make_explicit_surface_joints_in_doc(d: &mut Document) {
             }
         }
     }
-    let joinable_indices: Vec<usize> = all_parts
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, p)| p.5.then_some(idx))
-        .collect();
-    if joinable_indices.is_empty() {
+    if !all_parts.iter().any(|p| p.5) {
         return;
     }
+    let boxes: Vec<(Vec3, Vec3, bool)> = all_parts.iter().map(|p| (p.2, p.3, p.5)).collect();
     let mut specs: Vec<(&'static str, Ref, Ref, Xform, Xform, f32, f32)> = Vec::new();
-    let n = all_parts.len();
-    for &i in &joinable_indices {
-        let (b, ob, b_min, b_max, sb_arr, _) = &all_parts[i];
-        for j in 0..n {
-            if j == i {
-                continue;
-            }
-            let (a, oa, a_min, a_max, sa_arr, a_joinable) = &all_parts[j];
-            if *a_joinable && j < i {
-                continue;
-            }
-            if b_max.x < a_min.x || a_max.x < b_min.x
-                || b_max.y < a_min.y || a_max.y < b_min.y
-                || b_max.z < a_min.z || a_max.z < b_min.z
-            {
-                continue;
-            }
-            if existing.contains(&(*b, *a)) {
-                continue;
-            }
-            let Some((fb, fa)) = touching_faces(ob, oa) else { continue };
-            let sb = sb_arr[fb];
-            let sa = sa_arr[fa];
-            if !is_joinable(sb) && !is_joinable(sa) {
-                continue;
-            }
-            let Some((cls, p0_is_a)) = surface_joint_spec(sb, sa) else { continue };
-            existing.insert((*b, *a));
-            existing.insert((*a, *b));
-            let (p0, p1, c0, c1, hu, hv) = if p0_is_a {
-                let (c0, c1, hu, hv) = contact_joint_frames(oa, fa, ob, fb);
-                (*a, *b, c0, c1, hu, hv)
-            } else {
-                let (c0, c1, hu, hv) = contact_joint_frames(ob, fb, oa, fa);
-                (*b, *a, c0, c1, hu, hv)
-            };
-            specs.push((cls, p0, p1, c0, c1, hu, hv));
+    for (i, j) in surface_joint_candidates(&boxes) {
+        let (b, ob, _, _, sb_arr, _) = &all_parts[i];
+        let (a, oa, _, _, sa_arr, _) = &all_parts[j];
+        if existing.contains(&(*b, *a)) {
+            continue;
         }
+        let Some((fb, fa)) = touching_faces(ob, oa) else { continue };
+        let sb = sb_arr[fb];
+        let sa = sa_arr[fa];
+        if !is_joinable(sb) && !is_joinable(sa) {
+            continue;
+        }
+        let Some((cls, p0_is_a)) = surface_joint_spec(sb, sa) else { continue };
+        existing.insert((*b, *a));
+        existing.insert((*a, *b));
+        let (p0, p1, c0, c1, hu, hv) = if p0_is_a {
+            let (c0, c1, hu, hv) = contact_joint_frames(oa, fa, ob, fb);
+            (*a, *b, c0, c1, hu, hv)
+        } else {
+            let (c0, c1, hu, hv) = contact_joint_frames(ob, fb, oa, fa);
+            (*b, *a, c0, c1, hu, hv)
+        };
+        specs.push((cls, p0, p1, c0, c1, hu, hv));
     }
     for (cls, p0, p1, c0, c1, hu, hv) in specs {
         let mut ib = rbx_dom_weak::InstanceBuilder::new(cls)
@@ -4250,6 +4283,60 @@ fn destroy(lua: &Lua, r: Ref) -> mlua::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn surface_joint_candidates_match_the_full_scan() {
+        fn full_scan(boxes: &[(Vec3, Vec3, bool)]) -> Vec<(usize, usize)> {
+            let mut out = Vec::new();
+            for i in (0..boxes.len()).filter(|&i| boxes[i].2) {
+                let (b_min, b_max, _) = boxes[i];
+                for (j, &(a_min, a_max, a_joinable)) in boxes.iter().enumerate() {
+                    if j == i || (a_joinable && j < i) {
+                        continue;
+                    }
+                    if b_max.x < a_min.x || a_max.x < b_min.x
+                        || b_max.y < a_min.y || a_max.y < b_min.y
+                        || b_max.z < a_min.z || a_max.z < b_min.z
+                    {
+                        continue;
+                    }
+                    out.push((i, j));
+                }
+            }
+            out
+        }
+        let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next = move || {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) as u32
+        };
+        let mut touching = 0;
+        for case in 0..400 {
+            let n = (next() % 70) as usize;
+            let boxes: Vec<(Vec3, Vec3, bool)> = (0..n)
+                .map(|_| {
+                    let pick = next() % 40;
+                    let c = Vec3::new((next() % 12) as f32, (next() % 4) as f32, (next() % 12) as f32);
+                    let h = Vec3::new((next() % 3) as f32 * 0.5, (next() % 3) as f32 * 0.5, (next() % 3) as f32 * 0.5);
+                    let (mut min, mut max) = (c - h, c + h);
+                    match pick {
+                        0 => min.x = f32::NAN,
+                        1 => max.y = f32::NAN,
+                        2 => std::mem::swap(&mut min.x, &mut max.x),
+                        3 => min.x = f32::NEG_INFINITY,
+                        4 => max.x = f32::INFINITY,
+                        5 => (min.x, max.x) = (-0.0, 0.0),
+                        _ => {}
+                    }
+                    (min, max, next() % 3 != 0)
+                })
+                .collect();
+            let expected = full_scan(&boxes);
+            touching += expected.len();
+            assert_eq!(surface_joint_candidates(&boxes), expected, "case {case}");
+        }
+        assert!(touching > 5_000, "the layouts must touch often: {touching}");
+    }
+
     use super::*;
     use crate::runtime::{RunMode, Runtime, World};
 
