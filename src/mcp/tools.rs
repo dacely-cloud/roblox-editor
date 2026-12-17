@@ -50,7 +50,7 @@ pub static TOOLS: &[ToolDef] = &[
         "Undo or redo a focused clip edit, or save the clip into the rig's AnimSaves. Save updates a previously opened clip; replacing another same-name save needs overwrite. Use save_place separately to persist the place.",
         r#"{"clip_id":{"type":"string"},"action":{"enum":["undo","redo","save"]},"overwrite":{"type":"boolean"}}"#, ["clip_id","action"]),
     tool!("session_info", Read, false, false,
-        "This editor window: pid, title, the open place (file, Roblox place, live Team Create session), mode (edit / play / run and the side shown), whether it has unsaved changes, instance count, which MCP tool groups are on, and the other rustudio windows with MCP on (their URLs).",
+        "This editor window: pid, title, the open place (file, Roblox place, live Team Create session), mode (edit / play / run and the side shown), whether it has unsaved changes, instance count, which MCP tool groups are on, and the other editor windows with MCP on (their URLs).",
         "{}", []),
     tool!("get_tree", Read, false, false,
         "Lists instances under a path, paged: path, class, id and child count each. Without filters it lists `depth` levels (default 1); with `class` / `name` it searches the whole subtree. Use `offset` with the returned `next_offset` for more.",
