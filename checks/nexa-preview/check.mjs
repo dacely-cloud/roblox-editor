@@ -86,7 +86,10 @@ function browserSession(browser, onRequest) {
 
 async function verify(browser, host, origin) {
   const requests = [];
-  const send = browserSession(browser, url => requests.push(url.slice(0, 180)));
+  const send = browserSession(browser, url => {
+    // Decode workers start from a blob the player wrote itself, not from the network.
+    if (!url.startsWith('blob:' + origin + '/')) requests.push(url.slice(0, 180));
+  });
   const {targetId} = await send('Target.createTarget', {url: 'about:blank'});
   const {sessionId} = await send('Target.attachToTarget', {targetId, flatten: true});
   const call = (method, params) => send(method, params, sessionId);

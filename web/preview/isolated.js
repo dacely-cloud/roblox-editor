@@ -1,8 +1,6 @@
 // Concatenated with the pinned wasm-bindgen module and preview.js by the
 // offline packer. A sandboxed document has an opaque security origin, while
 // the blob URL records the origin of the page that created it.
-// The offline packer puts this line between the glue and the host scripts.
-const glueEnd = '\n//# rustudio-glue-end\n';
 
 function connectIsolatedPlayer() {
   if (self.origin !== 'null' || window.parent === window || location.protocol !== 'blob:') return;
@@ -20,9 +18,10 @@ function connectIsolatedPlayer() {
     // compile or instantiate a module in the embedding Chat document.
     const bytes = data.stream().pipeThrough(new DecompressionStream('gzip'));
     const module = new Response(bytes, {headers: {'Content-Type': 'application/wasm'}});
-    // The glue is the start of this module's own text. Decode workers run it with the same module.
+    // The glue is the start of this module's own text, up to the line the offline
+    // packer puts after it. Decode workers run it with the same module.
     const text = document.querySelector('script[type="module"]')?.textContent ?? '';
-    const end = text.indexOf(glueEnd);
+    const end = text.indexOf('\n//# rustudio-glue-end\n');
     const glue = end > 0 ? text.slice(0, end) : null;
     void boot(creator, {port: port1, bindings: {default: __wbg_init, Preview}, module, glue});
   };

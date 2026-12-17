@@ -3,7 +3,10 @@ import {readFileSync} from 'node:fs';
 import {test} from 'node:test';
 import vm from 'node:vm';
 
-const script = new vm.Script(readFileSync(new URL('../web/preview/preview.js', import.meta.url), 'utf8'));
+// The host is a module. Its import.meta.url only locates the files beside it at
+// boot, which these tests never reach, so the page address stands in for it here.
+const host = readFileSync(new URL('../web/preview/preview.js', import.meta.url), 'utf8');
+const script = new vm.Script(host.replaceAll('import.meta.url', 'location.href'));
 function preview() {
   const context = {
     location: {origin: 'https://studio.test', hash: ''},
