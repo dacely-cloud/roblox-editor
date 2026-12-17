@@ -354,7 +354,7 @@ fn execute(mut req: Request) -> Result<Value, String> {
         Some(script) => edit(doc, &script)?,
         None => (doc, Vec::new()),
     };
-    let configured = settings::apply(&mut doc, req.settings, old)?;
+    let (configured, missing) = settings::apply(&mut doc, req.settings, old)?;
     let selection = req
         .selection
         .as_deref()
@@ -381,8 +381,21 @@ fn execute(mut req: Request) -> Result<Value, String> {
             .count()
     };
     let mut tree = Vec::new();
-    let mut tree_bytes = 40 * 1024;
-    let mut truncated = !list(&doc, doc.dom.root_ref(), depth, &mut tree, &mut tree_bytes);
+    // Reserve space for diagnostics before the optional tree, within the same wire budget.
+    let mut warnings = Vec::new();
+    let mut remaining = 12 * 1024;
+    for (path, property) in &missing {
+        if !append(
+            &mut warnings,
+            &mut remaining,
+            json!({"path":path, "property":property}),
+        ) {
+            break;
+        }
+    }
+    let mut tree_bytes = 28 * 1024 + remaining;
+    let mut truncated = !list(&doc, doc.dom.root_ref(), depth, &mut tree, &mut tree_bytes)
+        || warnings.len() != missing.len();
     let mut output = Vec::new();
     let mut output_bytes = 20 * 1024;
     for (level, mut text) in lines {
@@ -411,6 +424,10 @@ fn execute(mut req: Request) -> Result<Value, String> {
         "output": output, "truncated": truncated, "saved": req.output.is_some()});
     if configured > 0 {
         report["configured"] = json!(configured);
+        if !missing.is_empty() {
+            report["skippedUnknownProperties"] = Value::Array(warnings);
+            report["skippedUnknownPropertyCount"] = json!(missing.len());
+        }
     }
     references.append(&mut report);
     if let Some(packs) = materials {

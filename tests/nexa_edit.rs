@@ -112,6 +112,55 @@ fn creates_edits_imports_and_saves_without_playing() {
 }
 
 #[test]
+fn part_position_updates_only_the_translation_and_preserves_gui_positions() {
+    let tmp = Scratch::new("position");
+    let binary = tmp.0.join("scene.rbxl");
+    let setup = r#"
+        local tiles = Instance.new("Folder", workspace)
+        tiles.Name = "Tiles"
+        local tile = Instance.new("Part", tiles)
+        tile.Name = "Tile0"
+        tile.CFrame = CFrame.new(10, 20, 30) * CFrame.Angles(0, 1, 0)
+        Instance.new("SpawnLocation", workspace).Name = "Spawn"
+        Instance.new("Frame", game:GetService("StarterGui")).Name = "Hud"
+    "#;
+    tmp.run(json!({"output": binary, "script": setup}), true);
+    let reply = tmp.run(
+        json!({"input": binary, "output": binary, "settings": {
+            "Workspace.Tiles.Tile0": {"Position": [1, 2.5, -3], "Anchored": true},
+            "Workspace.Spawn": {"Position": {"x": 4, "y": 5, "z": 6}},
+            "StarterGui.Hud": {"Position": [[0.5, 8], [1, -4]]}
+        }}),
+        true,
+    );
+    assert_eq!(reply["configured"], 4);
+    let verify = r#"
+        local tile = workspace.Tiles.Tile0
+        assert(tile.Anchored and tile.Position == Vector3.new(1, 2.5, -3))
+        local rotation = CFrame.Angles(0, 1, 0)
+        assert((tile.CFrame.LookVector - rotation.LookVector).Magnitude < 1e-5)
+        assert((tile.CFrame.UpVector - rotation.UpVector).Magnitude < 1e-5)
+        assert(workspace.Spawn.Position == Vector3.new(4, 5, 6))
+        assert(game.StarterGui.Hud.Position == UDim2.new(0.5, 8, 1, -4))
+    "#;
+    tmp.run(json!({"input": binary, "script": verify}), true);
+    let before = fs::read(&binary).unwrap();
+    for properties in [
+        json!({"Position": [1, 2]}),
+        json!({"Position": {"Vector3": [1, 2, "3"]}}),
+        json!({"Position": [1, 2, 3], "CFrame": [9, 8, 7, 1, 0, 0, 0, 1, 0, 0, 0, 1]}),
+    ] {
+        tmp.run(
+            json!({"input": binary, "output": binary, "settings": {
+                "Workspace.Tiles.Tile0": properties
+            }}),
+            false,
+        );
+        assert_eq!(fs::read(&binary).unwrap(), before);
+    }
+}
+
+#[test]
 fn new_material_and_avatar_defaults_survive_both_place_formats() {
     use rbx_dom_weak::types::{BrickColor, Color3uint8, Variant};
     use rustudio_core::doc::{use_2022_materials, Document};
@@ -355,4 +404,45 @@ fn inspection_ranks_engine_materials_separately_from_user_assets() {
     assert_eq!(packs[1], "71003343637114");
     assert_eq!(packs.iter().filter(|id| **id == packs[0]).count(), 1);
     assert!(inspection.get("assetIds").is_none_or(|ids| ids == &json!([])));
+}
+
+#[test]
+fn skips_only_unknown_properties_and_bounds_the_report() {
+    let tmp = Scratch::new("partial");
+    let path = tmp.0.join("settings.rbxl");
+    let reply = tmp.run(
+        json!({"output":path,"settings":{"Workspace":{"Gravity":42,"NotAField":true}}}),
+        true,
+    );
+    assert_eq!(reply["configured"], 1);
+    assert_eq!(
+        reply["skippedUnknownProperties"],
+        json!([{"path":"Workspace","property":"NotAField"}])
+    );
+    tmp.run(
+        json!({"input":path,"script":"assert(workspace.Gravity == 42)"}),
+        true,
+    );
+    let original = fs::read(&path).unwrap();
+    for fields in [
+        json!({"NotAField":true}),
+        json!({"Gravity":12,"Parent":false}),
+        json!({"Gravity":"invalid","NotAField":1}),
+    ] {
+        tmp.run(
+            json!({"input":path,"output":path,"settings":{"Workspace":fields}}),
+            false,
+        );
+        assert_eq!(original, fs::read(&path).unwrap());
+    }
+    let mut fields = json!({"Gravity":100});
+    for i in 0..255 {
+        fields[format!("Unknown{i:0110}")] = json!(1);
+    }
+    let reply = tmp.run(json!({"input":path,"settings":{"Workspace":fields}}), true);
+    assert_eq!(reply["truncated"], true);
+    assert_eq!(reply["skippedUnknownPropertyCount"], 255);
+    assert!(reply["skippedUnknownProperties"].as_array().unwrap().len() < 255);
+    fields["Extra"] = json!(1);
+    tmp.run(json!({"input":path,"settings":{"Workspace":fields}}), false);
 }

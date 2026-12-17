@@ -178,13 +178,13 @@ impl RunHarness {
         // Timed Luau (`--luau`), once Play runs.
         let t = self.now()?;
         if game.is_playing() {
-            let due: Vec<(Option<usize>, String)> = self.input
+            let due: Vec<(f32, Option<usize>, String)> = self.input
                 .actions
                 .iter()
                 .filter_map(|(at, a)| match a {
-                    HarnessAction::Luau(true, code) if *at <= t => Some((None, code.clone())),
-                    HarnessAction::Luau(false, code) if *at <= t => Some((Some(1), code.clone())),
-                    HarnessAction::LuauClient(idx, code) if *at <= t => Some((Some(*idx), code.clone())),
+                    HarnessAction::Luau(true, code) if *at <= t => Some((*at, None, code.clone())),
+                    HarnessAction::Luau(false, code) if *at <= t => Some((*at, Some(1), code.clone())),
+                    HarnessAction::LuauClient(idx, code) if *at <= t => Some((*at, Some(*idx), code.clone())),
                     _ => None,
                 })
                 .collect();
@@ -192,13 +192,15 @@ impl RunHarness {
                 self.input.actions.retain(|(at, a)| {
                     !(matches!(a, HarnessAction::Luau(..) | HarnessAction::LuauClient(..)) && *at <= t)
                 });
-                for (client_idx, code) in due {
+                for (at, client_idx, code) in due {
                     let res = match client_idx {
                         None => game.run_luau(rustudio_engine::runtime::Side::Server, &code),
                         Some(idx) => game.run_luau_client(idx.saturating_sub(1), &code),
                     };
                     if let Some(e) = res {
-                        game.error(format!("--luau: {e}"));
+                        // Identify the scheduled probe even if several became due in one tick.
+                        let side = client_idx.map_or_else(|| "server".to_owned(), |i| format!("client {i}"));
+                        game.error(format!("--luau: [{side} @ {at}s] {e}"));
                     }
                 }
             }

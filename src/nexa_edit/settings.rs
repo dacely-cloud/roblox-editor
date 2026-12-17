@@ -6,7 +6,7 @@ use rbx_dom_weak::{
 };
 use rbx_reflection::{DataType, PropertyKind, PropertySerialization, PropertyTag};
 use rustudio_core::{
-    doc::{db, Document},
+    doc::{db, is_a, Document},
     mech, project_values,
 };
 use serde_json::{Map, Value};
@@ -89,10 +89,21 @@ fn named_components(kind: &DataType, value: &Value) -> Result<Option<Value>, Str
     Ok(Some(Value::Array(components)))
 }
 
-fn property(class: &str, key: &str, value: &Value) -> Result<(String, Variant), String> {
-    let (canonical, kind) = project_values::descriptor(class, key).ok_or("unknown property")?;
+fn property(
+    doc: &Document,
+    target: Ref,
+    class: &str,
+    key: &str,
+    value: &Value,
+) -> Result<Option<(String, Variant)>, String> {
+    let descriptor = project_values::descriptor(class, key);
+    let canonical = descriptor.as_ref().map_or(key, |(name, _)| name.as_str());
+    // BasePart.Position is the translation of the saved CFrame. Other classes
+    // (e.g. GuiObject) store Position in their own reflected type.
+    let part_position = canonical == "Position" && is_a(class, "BasePart");
+    let saved = if part_position { "CFrame" } else { canonical };
     if matches!(
-        canonical.as_str(),
+        canonical,
         "Source"
             | "Parent"
             | "ClassName"
@@ -103,14 +114,17 @@ fn property(class: &str, key: &str, value: &Value) -> Result<(String, Variant), 
             | "Capabilities"
             | "Sandboxed"
             | "RobloxLocked"
-    ) || !serializable(class, &canonical)
+    ) || (descriptor.is_some() && !serializable(class, saved))
     {
         return Err("expected a saved property, use dedicated script or hierarchy operations for structural edits".into());
     }
     if !bounded(value, 0) {
         return Err("invalid or oversized property value".into());
     }
-    let components = named_components(&kind, value)?;
+    let Some((_, kind)) = &descriptor else {
+        return Ok(None);
+    };
+    let components = named_components(kind, value)?;
     let value = components.as_ref().unwrap_or(value);
     // MCP project values can carry explicit types for otherwise unknown fields.
     // Place edits must instead match the actual property's declared type.
@@ -122,7 +136,7 @@ fn property(class: &str, key: &str, value: &Value) -> Result<(String, Variant), 
     {
         return Err("use the property's native JSON value".into());
     }
-    match &kind {
+    match kind {
         DataType::Enum(_) if !value.is_string() => return Err("use an enum item name".into()),
         DataType::Value(VariantType::Int32)
             if value.as_i64().and_then(|i| i32::try_from(i).ok()).is_none() =>
@@ -150,7 +164,7 @@ fn property(class: &str, key: &str, value: &Value) -> Result<(String, Variant), 
                         .map(|x| Value::from(x.as_f64().unwrap_or_default() / 255.0))
                         .collect(),
                 );
-                return project_values::resolve(class, key, &normalized);
+                return project_values::resolve(class, key, &normalized).map(Some);
             }
         }
         _ => {}
@@ -161,7 +175,19 @@ fn property(class: &str, key: &str, value: &Value) -> Result<(String, Variant), 
     {
         return Err("expected position and orientation for CFrame".into());
     }
-    project_values::resolve(class, key, value)
+    let resolved = project_values::resolve(class, key, value)?;
+    if part_position {
+        let Variant::Vector3(position) = resolved.1 else {
+            return Err("expected a Vector3 for Position".into());
+        };
+        let Some(Variant::CFrame(mut frame)) = doc.prop(target, saved) else {
+            return Err("cannot move a part without a valid CFrame".into());
+        };
+        frame.position = position;
+        // Use the storage key for duplicate detection, including explicit CFrame edits.
+        return Ok(Some((saved.to_owned(), Variant::CFrame(frame))));
+    }
+    Ok(Some(resolved))
 }
 
 pub(super) fn technology(doc: &Document) -> Option<(Ref, u32)> {
@@ -177,9 +203,11 @@ pub(super) fn apply(
     doc: &mut Document,
     settings: Option<Map<String, Value>>,
     old: Option<(Ref, u32)>,
-) -> Result<usize, String> {
+) -> Result<(usize, Vec<(String, String)>), String> {
     let mut touched = HashSet::new();
     let mut edits = Vec::new();
+    let mut missing = Vec::new();
+    let mut requested = 0;
     if let Some(paths) = settings {
         if paths.is_empty() || paths.len() > 64 {
             return Err("Use 1–64 settings paths".into());
@@ -197,17 +225,31 @@ pub(super) fn apply(
                 .as_object()
                 .filter(|p| !p.is_empty())
                 .ok_or("Expected a nonempty property map")?;
-            if edits.len() + values.len() > 256 {
+            requested += values.len();
+            if requested > 256 {
                 return Err("Use at most 256 property values".into());
             }
             for (key, value) in values {
-                let (name, v) = property(class.as_str(), key, value)
-                    .map_err(|e| format!("{path}.{key}: {e}"))?;
+                if key.trim().is_empty() || key.len() > 128 || key.chars().any(char::is_control) {
+                    return Err(format!("{path}: invalid property name"));
+                }
+                let Some((name, v)) = property(doc, target, class.as_str(), key, value)
+                    .map_err(|e| format!("{path}.{key}: {e}"))?
+                else {
+                    missing.push((path.clone(), key.clone()));
+                    continue;
+                };
                 if !touched.insert((target, ustr(&name))) {
                     return Err(format!("Duplicate setting {path}.{key}"));
                 }
                 edits.push((target, ustr(&name), v));
             }
+        }
+        if edits.is_empty() {
+            let (path, key) = missing.first().ok_or("No valid settings")?;
+            return Err(format!(
+                "{path}.{key}: unknown property. No settings could be applied."
+            ));
         }
     }
     let count = edits.len();
@@ -229,5 +271,5 @@ pub(super) fn apply(
             }
         }
     }
-    Ok(count)
+    Ok((count, missing))
 }
