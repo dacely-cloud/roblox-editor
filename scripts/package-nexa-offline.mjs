@@ -11,11 +11,11 @@ const read = path => readFileSync(resolve(root, path), 'utf8');
 // isolated.js finds the glue's end by this line and hands the glue to the player's workers.
 const [glue, ...host] = ['dist/preview/player.js', 'dist/preview/preview.js', 'web/preview/isolated.js']
   .map(path => read(path).replaceAll('\r\n', '\n'));
-const script = glue + '\n//# rustudio-glue-end\n' + host.join('\n');
+const script = glue + '\n//# player-glue-end\n' + host.join('\n');
 const css = read('dist/preview/preview.css');
 if (/<\/script/i.test(script) || /<\/style/i.test(css) ||
     !glue.includes('async function __wbg_init(') || !glue.includes('export function decode_asset(') ||
-    !glue.includes('export class Preview {') || !glue.includes('export class WorkerPreview {') || glue.includes('//# rustudio-glue-end') ||
+    !glue.includes('export class Preview {') || !glue.includes('export class WorkerPreview {') || glue.includes('//# player-glue-end') ||
     /^import\b/m.test(glue)) {
   throw new Error('Review the generated player module before embedding it.');
 }
@@ -24,10 +24,10 @@ const policy = "default-src 'none'; base-uri 'none'; form-action 'none'; connect
   "style-src 'unsafe-inline'; script-src 'wasm-unsafe-eval' 'sha256-" + hash + "'; worker-src blob: data:";
 const html = Buffer.from(`<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="${policy}">
-<meta name="referrer" content="no-referrer"><title>Rustudio · Playtest</title>
+<meta name="referrer" content="no-referrer"><title>Roblox preview</title>
 <style>${css}</style></head><body>
-<canvas id="rustudio_canvas" aria-label="Roblox playtest" tabindex="0"></canvas>
-<output role="status">Starting Rustudio…</output>
+<canvas id="preview_canvas" aria-label="Roblox playtest" tabindex="0"></canvas>
+<output role="status">Starting preview…</output>
 <script type="module">${script}</script></body></html>`);
 const wasm = readFileSync(resolve(root, 'dist/preview/player_bg.wasm'));
 if (html.length > 2 * 1024 * 1024 || wasm.length > 128 * 1024 * 1024 || wasm.readUInt32LE() !== 0x6d736100)

@@ -19,7 +19,7 @@ function connectIsolatedPlayer() {
     // The glue is the start of this module's own text, up to the line the offline
     // packer puts after it. The player's workers run it with the same module.
     const text = document.querySelector('script[type="module"]')?.textContent ?? '';
-    const end = text.indexOf('\n//# rustudio-glue-end\n');
+    const end = text.indexOf('\n//# player-glue-end\n');
     const glue = end > 0 ? text.slice(0, end) : null;
     void boot(creator, {port: port1, bindings: () => ({default: __wbg_init, Preview}), wasm: data, glue});
   };

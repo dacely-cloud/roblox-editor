@@ -76,7 +76,7 @@ function textField(canvas, send) {
 
 // Sends DOM input to the worker as calls on its WorkerPreview.
 function forwardInput(canvas, typing, send, signal) {
-  // The same bits as `modifiers` in crates/rustudio-web/src/preview/worker.rs.
+  // The same bits as `modifiers` in the web crate's src/preview/worker.rs.
   const held = event => (event.altKey ? 1 : 0) | (event.ctrlKey ? 2 : 0) | (event.shiftKey ? 4 : 0) | (event.metaKey ? 8 : 0);
   const pressed = new Set();
   const touches = new Set();
@@ -329,7 +329,7 @@ function workerPlayer(canvas, {script, inline, wasm, decoder, decoders, desktop,
     : URL.createObjectURL(new Blob([script], {type: 'text/javascript'}));
   let worker;
   try {
-    worker = new Worker(source, {name: 'rustudio-player'});
+    worker = new Worker(source, {name: 'preview-player'});
   } catch {
     URL.revokeObjectURL(source);
     return null;

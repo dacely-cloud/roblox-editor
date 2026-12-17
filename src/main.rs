@@ -59,13 +59,36 @@ fn show_startup_error(error: &eframe::Error) {
         .show();
 }
 
+/// Nexa names this worker's settings with the neutral `ROBLOX_EDITOR_` prefix
+/// (`ROBLOX_EDITOR_OFFLINE` for `RUSTUDIO_OFFLINE`). Copy each one to the
+/// program's own name before anything reads the environment; a setting given
+/// under the program's own name wins.
+fn adopt_neutral_environment() {
+    for (key, value) in std::env::vars_os() {
+        let Some(name) = key.to_str().and_then(|k| k.strip_prefix("ROBLOX_EDITOR_")) else {
+            continue;
+        };
+        if name.is_empty() {
+            continue;
+        }
+        let own = format!("RUSTUDIO_{name}");
+        if std::env::var_os(&own).is_none() {
+            std::env::set_var(own, value);
+        }
+    }
+}
+
 fn main() -> eframe::Result<()> {
     // A host must recognize the offline contract before handing us project data.
     // Keep this probe independent of graphics, preferences and account startup.
+    // The second line is the program's own name, which a host can keep out of
+    // what it shows when it presents the worker under another name.
     if std::env::args_os().nth(1).is_some_and(|arg| arg == "--nexa-capabilities") {
-        println!("nexa.rustudio.v3");
+        println!("nexa.roblox-editor.v3");
+        println!("{}", env!("CARGO_PKG_NAME"));
         return Ok(());
     }
+    adopt_neutral_environment();
     rustudio_core::profiler::alloc::CountingAlloc::mark_installed();
     rustudio_core::profiler::set_build(option_env!("RUSTUDIO_GIT_SHA").unwrap_or(""));
     if rustudio_core::offline::enabled() {

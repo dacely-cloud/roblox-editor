@@ -74,7 +74,8 @@ and clean up the transaction directory if the worker was forcibly terminated.
 
 ## Standalone models on the VM
 
-The worker reports `nexa.rustudio.v3` to `--nexa-capabilities`. Version 3
+The worker reports `nexa.roblox-editor.v3` and then its own name to
+`--nexa-capabilities`. Version 3
 separates Play ticks from encoded frames for [video export](DEVELOPING.md#nexa-video-export).
 In offline mode,
 `--play-only` accepts a model directly with `--no-render` or `--headless`.

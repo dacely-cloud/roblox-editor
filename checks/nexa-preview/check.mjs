@@ -224,7 +224,7 @@ async function verify(browser, host, origin) {
     return;
   }
   const renderer = await expect('ready');
-  const player = workers.find(({targetInfo}) => targetInfo.title === 'rustudio-player');
+  const player = workers.find(({targetInfo}) => targetInfo.title === 'preview-player');
   assert.equal(!player, inFrame, 'The player runs on the wrong thread');
   console.log('Player thread:', player ? 'worker' : 'page');
   if (hardware) {

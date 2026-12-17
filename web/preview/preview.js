@@ -1,6 +1,6 @@
-// Nexa's offline host for Rustudio. Serve only these static assets on this origin.
+// Nexa's offline host for the Roblox preview player. Serve only these static assets on this origin.
 const channel = 'nexa.roblox.preview.v1';
-let canvas = document.getElementById('rustudio_canvas');
+let canvas = document.getElementById('preview_canvas');
 const status = document.querySelector('output');
 
 function embeddingOrigin() {
@@ -167,7 +167,7 @@ function decodeWorkers(module, script, count) {
   }
   try {
     for (let i = 0; i < count; ++i) {
-      const entry = {worker: new Worker(source, {name: 'rustudio-decode'}), load: 0};
+      const entry = {worker: new Worker(source, {name: 'preview-decode'}), load: 0};
       entry.worker.onmessage = ({data}) => {
         const job = pending.get(data?.id);
         if (!job) return;
@@ -467,13 +467,13 @@ async function boot(origin, isolated) {
           reply('stopped');
         }
       } catch (error) {
-        fail(typeof error === 'string' ? error.slice(0, 200) : 'Rustudio could not run this file.');
+        fail(typeof error === 'string' ? error.slice(0, 200) : 'The preview could not run this file.');
       }
     });
     status.textContent = 'Waiting for a place or model…';
     if (!failed) post({channel, type: 'ready', renderer: desktop ? player.renderer : undefined, frames: true, assetUpdates: true, assetReplies: true, output: true, mute: true});
   } catch {
-    fail('Could not start Rustudio. Check WebGPU or WebGL2 support.');
+    fail('Could not start the preview. Check WebGPU or WebGL2 support.');
   }
 }
 if (location.protocol !== 'blob:') {

@@ -420,7 +420,7 @@ fn instructions(info: &J) -> String {
     #[cfg(target_arch = "wasm32")]
     {
         return format!(
-            "This is an open Rustudio Web browser tab (\"{place}\"): Roblox Studio running in the browser. Tools act on it live: \
+            "This is an open Roblox Studio browser tab (\"{place}\"): Roblox Studio running in the browser. Tools act on it live: \
              the Explorer tree, properties, scripts, Play / Run and Luau in Play DataModels, Output, 3D viewport screenshots, \
              MicroProfiler captures, and a live Team Create session when one is open. Paths are GetFullName paths (\"Workspace.Map.Door\"). \
              Use bee_inspect and bee_open for rig animation. Batch poses with bee_edit, measure motion with bee_sample, then bee_seek and screenshot for visual review. Use bee_clip for clip undo, redo and save. Use undo for place edits. On a live Team Create place, writes reach every collaborator; script edits sync \
@@ -430,13 +430,13 @@ fn instructions(info: &J) -> String {
     }
     #[cfg(not(target_arch = "wasm32"))]
     format!(
-        "This is one open Rustudio window (pid {}, \"{place}\"): a native Roblox Studio. Tools act on it live: \
+        "This is one open editor window (pid {}, \"{place}\"): a native Roblox Studio. Tools act on it live: \
          the Explorer tree, properties, scripts and Luau in the edit DataModel, Play / Run and their DataModels, Output, \
          screenshots, and a live Team Create session when one is open. Paths are GetFullName paths (\"Workspace.Map.Door\"). \
          Use bee_inspect and bee_open for rig animation. Batch poses with bee_edit, measure motion with bee_sample, then bee_seek and screenshot for visual review. Use bee_clip for clip undo, redo and save. Use undo for place edits. On a live Team Create place, writes reach every collaborator; script edits sync \
          automatically in Live Scripting mode or become drafts to commit (team_create_commit_drafts) when Collaborative \
          Editing is enabled, then team_create_wait. Tool groups the person turned off fail with a \
-         message saying so. session_info lists the other rustudio windows.",
+         message saying so. session_info lists the other editor windows.",
         info.get("pid").and_then(|p| p.as_u64()).unwrap_or(0)
     )
 }
