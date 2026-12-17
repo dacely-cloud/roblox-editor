@@ -120,6 +120,48 @@ impl<T: Send + 'static> Jobs<T> {
         });
     }
 
+    /// Starts `key` on the page's decode workers when it offers them
+    /// (offload.rs): `read` turns their bytes, or the decode error they
+    /// reported, into the result. Otherwise, or once they broke, runs
+    /// `local` like [`Jobs::start`].
+    pub fn start_offloaded(
+        &mut self,
+        key: &str,
+        kind: u32,
+        bytes: Arc<Vec<u8>>,
+        args: u32,
+        read: fn(Result<Vec<u8>, String>) -> T,
+        local: impl FnOnce() -> T + Send + 'static,
+    ) {
+        #[cfg(target_arch = "wasm32")]
+        if crate::offload::available() && !self.running.contains_key(key) && !self.done.contains_key(key) {
+            self.next += 1;
+            let ticket = self.next;
+            self.running.insert(key.to_string(), ticket);
+            let tx = self.chan.0.clone();
+            let key = key.to_string();
+            wasm_bindgen_futures::spawn_local(async move {
+                let slot = crate::offload::Slot::acquire().await;
+                let outcome = crate::offload::run(kind, &bytes, args).await;
+                drop(slot);
+                match outcome {
+                    crate::offload::Outcome::Done(result) => {
+                        let _ = tx.send((key, ticket, read(Ok(result))));
+                    }
+                    crate::offload::Outcome::Failed(message) => {
+                        let _ = tx.send((key, ticket, read(Err(message))));
+                    }
+                    crate::offload::Outcome::Unavailable => spawn(move || {
+                        let _ = tx.send((key, ticket, local()));
+                    }),
+                }
+            });
+            return;
+        }
+        let _ = (kind, bytes, args, read);
+        self.start(key, local);
+    }
+
     /// Collects finished jobs; true when any arrived.
     pub fn poll(&mut self) -> bool {
         let mut any = false;

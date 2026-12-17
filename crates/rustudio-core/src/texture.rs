@@ -905,6 +905,34 @@ pub fn decode_async(bytes: std::sync::Arc<Vec<u8>>, done: std::sync::mpsc::Sende
                         batch_count = 0;
                         continue;
                     }
+                    if crate::offload::available() {
+                        // Wait for a place on the decode workers before taking the job,
+                        // so the waiting-bytes pause above still holds back the queue.
+                        let slot = crate::offload::Slot::acquire().await;
+                        let job = QUEUE.with(|q| q.borrow_mut().pop_front());
+                        let Some((bytes, done, id)) = job else {
+                            RUNNING.with(|r| *r.borrow_mut() = false);
+                            return;
+                        };
+                        let args = u32::from(mobile);
+                        wasm_bindgen_futures::spawn_local(async move {
+                            let r = match crate::offload::run(crate::offload::kind::TEXTURE, &bytes, args).await {
+                                crate::offload::Outcome::Done(result) => crate::offload::texture_result(result),
+                                crate::offload::Outcome::Failed(message) => Err(message),
+                                crate::offload::Outcome::Unavailable => decode(&bytes).map(|img| {
+                                    let mips = mip_chain_for(&img);
+                                    (img, mips)
+                                }),
+                            };
+                            drop(slot);
+                            let r = r.map(|(img, mips)| {
+                                let waiting = Waiting::new(img.pixels.len() + mips.as_ref().map_or(0, |m| m.len()));
+                                (img, mips, Some(waiting))
+                            });
+                            let _ = done.send((id, r));
+                        });
+                        continue;
+                    }
                     let job = QUEUE.with(|q| q.borrow_mut().pop_front());
                     let Some((bytes, done, id)) = job else {
                         RUNNING.with(|r| *r.borrow_mut() = false);

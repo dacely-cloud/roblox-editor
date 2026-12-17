@@ -58,6 +58,7 @@ pub mod assets;
 pub mod asset_import;
 pub mod local_assets;
 pub mod asset_work;
+pub mod offload;
 pub mod bench;
 pub mod profiler;
 pub mod collision_groups;

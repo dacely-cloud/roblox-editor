@@ -4331,6 +4331,92 @@ fn parse_for_upload(bytes: &[u8], smooth_deg: f32, colors: bool) -> Parsed {
     Ok(ParsedMesh { prepared: crate::vertex::Prepared::new(corners, lods), extent, center, uvless, skinned })
 }
 
+/// The `args` a decode worker reads for [`parse_for_upload`] (offload.rs `kind::MESH`).
+fn mesh_args(smooth_deg: f32, colors: bool) -> u32 {
+    ((smooth_deg * 10.0).round() as u32) << 1 | u32::from(colors)
+}
+
+/// [`parse_for_upload`] on a decode worker, written for [`offloaded_mesh_result`].
+pub(crate) fn offloaded_mesh(bytes: &[u8], args: u32) -> Result<Vec<u8>, String> {
+    let m = parse_for_upload(bytes, (args >> 1) as f32 * 0.1, args & 1 != 0)?;
+    let mut w = crate::offload::Writer::default();
+    let p = &m.prepared;
+    w.bytes(bytemuck::cast_slice(&p.corners));
+    match &p.indexed {
+        Some((unique, index)) => {
+            w.u32(1);
+            w.bytes(bytemuck::cast_slice(unique));
+            w.bytes(bytemuck::cast_slice(index));
+        }
+        None => w.u32(0),
+    }
+    w.u32(p.count as u32);
+    for bounds in [p.bounds, p.lod0_bounds] {
+        match bounds {
+            Some((lo, hi)) => {
+                w.u32(1);
+                w.f32s(&[lo.x, lo.y, lo.z, hi.x, hi.y, hi.z]);
+            }
+            None => w.u32(0),
+        }
+    }
+    w.bytes(bytemuck::cast_slice(&p.lods.face_offsets));
+    w.u32(u32::from(p.lods.lod_type));
+    w.u32(u32::from(p.lods.high_quality_count));
+    w.f32s(&[m.extent.x, m.extent.y, m.extent.z, m.center.x, m.center.y, m.center.z]);
+    w.u32(u32::from(m.uvless) | u32::from(m.skinned) << 1);
+    Ok(w.0)
+}
+
+/// A mesh a decode worker parsed (offload.rs), as [`parse_for_upload`] returns it.
+fn offloaded_mesh_result(result: Result<Vec<u8>, String>) -> Parsed {
+    let bytes = result?;
+    let mut r = crate::offload::Reader::new(&bytes);
+    let vertices = |b: &[u8]| -> Result<Vec<crate::vertex::Vertex>, String> {
+        if b.len() % std::mem::size_of::<crate::vertex::Vertex>() != 0 {
+            return Err("decode worker: invalid mesh vertices".into());
+        }
+        Ok(bytemuck::pod_collect_to_vec(b))
+    };
+    let words = |b: &[u8]| -> Result<Vec<u32>, String> {
+        if b.len() % 4 != 0 {
+            return Err("decode worker: invalid mesh indices".into());
+        }
+        Ok(bytemuck::pod_collect_to_vec(b))
+    };
+    let corners = vertices(r.bytes()?)?;
+    let indexed = match r.u32()? {
+        0 => None,
+        _ => Some((vertices(r.bytes()?)?, words(r.bytes()?)?)),
+    };
+    let count = r.u32()? as usize;
+    let mut bounds = [None, None];
+    for slot in &mut bounds {
+        if r.u32()? != 0 {
+            let lo = Vec3::new(r.f32()?, r.f32()?, r.f32()?);
+            *slot = Some((lo, Vec3::new(r.f32()?, r.f32()?, r.f32()?)));
+        }
+    }
+    let face_offsets = words(r.bytes()?)?;
+    let lod_type = u16::try_from(r.u32()?).map_err(|e| e.to_string())?;
+    let high_quality_count = u8::try_from(r.u32()?).map_err(|e| e.to_string())?;
+    let extent = Vec3::new(r.f32()?, r.f32()?, r.f32()?);
+    let center = Vec3::new(r.f32()?, r.f32()?, r.f32()?);
+    let flags = r.u32()?;
+    if !r.done() {
+        return Err("decode worker: invalid mesh result".into());
+    }
+    let prepared = crate::vertex::Prepared {
+        corners,
+        indexed,
+        count,
+        bounds: bounds[0],
+        lods: mesh::MeshLods { face_offsets, lod_type, high_quality_count },
+        lod0_bounds: bounds[1],
+    };
+    Ok(ParsedMesh { prepared, extent, center, uvless: flags & 1 != 0, skinned: flags & 2 != 0 })
+}
+
 /// Positions, normals and UVs of a mesh made from another's bytes
 /// (`MeshCache::derived`).
 pub type DerivedMesh = (Vec<Vec3>, Vec<Vec3>, Vec<Vec2>);
@@ -4477,7 +4563,16 @@ impl MeshCache {
                 Fetch::Ready(bytes) => {
                     let smooth = smooth_angle_from_id(id);
                     let colors = colors && !id.contains("#partcolor");
-                    self.parses.start(key, move || parse_for_upload(&bytes, smooth, colors));
+                    let args = mesh_args(smooth, colors);
+                    let local = bytes.clone();
+                    self.parses.start_offloaded(
+                        key,
+                        crate::offload::kind::MESH,
+                        bytes,
+                        args,
+                        offloaded_mesh_result,
+                        move || parse_for_upload(&local, smooth, colors),
+                    );
                     return None;
                 }
             },
@@ -5958,6 +6053,44 @@ pub fn composite_over(under: Option<&Rgba>, over: Option<&Rgba>) -> Option<Rgba>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_worker_mesh_parse_matches_the_main_thread_parse() {
+        let mut faces = Vec::new();
+        for y in 0..4 {
+            for x in 0..4 {
+                let corner = |dx: i32, dy: i32| {
+                    let (u, v) = ((x + dx) as f32 / 4.0, (y + dy) as f32 / 4.0);
+                    format!("[{},{},{}][0,0,1][{u},{v},0]", x + dx, y + dy, (x * y) % 3)
+                };
+                faces.push(format!("{}{}{}", corner(0, 0), corner(1, 0), corner(1, 1)));
+                faces.push(format!("{}{}{}", corner(0, 0), corner(1, 1), corner(0, 1)));
+            }
+        }
+        let src = format!("version 1.01\n{}\n{}", faces.len(), faces.concat());
+        for (smooth, colors) in [(0.0, true), (30.0, false)] {
+            let local = parse_for_upload(src.as_bytes(), smooth, colors).unwrap();
+            let result = crate::offload::work(crate::offload::kind::MESH, src.as_bytes(), mesh_args(smooth, colors));
+            let worker = offloaded_mesh_result(result).unwrap();
+            assert!(local.prepared.indexed.is_some());
+            assert_eq!(worker.prepared.corner_list(), local.prepared.corner_list());
+            assert_eq!(
+                worker.prepared.indexed.as_ref().map(|(_, index)| index),
+                local.prepared.indexed.as_ref().map(|(_, index)| index)
+            );
+            assert_eq!(worker.prepared.count, local.prepared.count);
+            assert_eq!(worker.prepared.bounds, local.prepared.bounds);
+            assert_eq!(worker.prepared.lod0_bounds, local.prepared.lod0_bounds);
+            assert_eq!(worker.prepared.lods.face_offsets, local.prepared.lods.face_offsets);
+            assert_eq!(
+                (worker.extent, worker.center, worker.uvless, worker.skinned),
+                (local.extent, local.center, local.uvless, local.skinned)
+            );
+        }
+        assert!(crate::offload::work(crate::offload::kind::MESH, b"version 9.99\n", 0).is_err());
+        assert!(offloaded_mesh_result(Ok(vec![1, 2, 3])).is_err());
+        assert!(offloaded_mesh_result(Err("broken".into())).is_err());
+    }
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]

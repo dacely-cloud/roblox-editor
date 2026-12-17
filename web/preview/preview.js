@@ -127,6 +127,101 @@ function hardwareAdapter(backend, name, cpu, platform) {
     /nvidia|geforce|quadro|tesla|intel|amd|radeon|apple|adreno|mali|powervr|vivante|broadcom|v3d/i.test(name);
 }
 
+// The worker half of decodeWorkers, appended to the wasm-bindgen glue. It loads
+// the frame's compiled module and only ever decodes. A decode error resolves
+// with its message; anything else rejects and the engine decodes in the frame.
+const decodeWorkerBody = `
+let ready;
+self.onmessage = async ({data}) => {
+  if (data.module) {
+    ready = __wbg_init({module_or_path: data.module});
+    return;
+  }
+  try {
+    await ready;
+    const result = decode_asset(data.kind, data.bytes, data.args);
+    self.postMessage({id: data.id, result}, [result.buffer]);
+  } catch (error) {
+    self.postMessage({id: data.id, error: typeof error === 'string' ? error : null});
+  }
+};`;
+
+// Chrome refuses blob module workers in an opaque frame, so the workers run
+// the glue as a classic script. Its only module syntax is the exports and an
+// import.meta default the workers never reach. Anything else keeps no pool.
+function classicGlue(glue) {
+  const text = glue
+    .replace(/^export (class|function|async function) /gm, '$1 ')
+    .replace(/^export \{[^}\n]*\};?$/m, '')
+    .replaceAll('import.meta.url', 'self.location.href');
+  return /^\s*(import|export)\b|import\.meta/m.test(text) ? null : text;
+}
+
+// Large images and meshes decode on workers running this same module, so a
+// map load's assets never hold the frame or a page that shares its thread.
+// The engine finds window.__rswOffload and falls back when it is missing.
+function decodeWorkers(module, glue) {
+  const script = glue && classicGlue(glue);
+  if (typeof Worker !== 'function' || !(module instanceof WebAssembly.Module) || !script) return null;
+  const source = URL.createObjectURL(new Blob([script, decodeWorkerBody], {type: 'text/javascript'}));
+  const pending = new Map();
+  const workers = [];
+  let next = 0;
+  function stop() {
+    if (window.__rswOffload === offload) delete window.__rswOffload;
+    for (const {worker} of workers) worker.terminate();
+    for (const job of pending.values()) job.reject(new Error('Decode workers stopped'));
+    pending.clear();
+    URL.revokeObjectURL(source);
+  }
+  try {
+    // Each worker holds its own runtime memory, so phones and small machines get one.
+    const small = matchMedia('(pointer: coarse)').matches || (navigator.hardwareConcurrency ?? 2) < 4;
+    const count = small ? 1 : 2;
+    for (let i = 0; i < count; ++i) {
+      const entry = {worker: new Worker(source, {name: 'rustudio-decode'}), load: 0};
+      entry.worker.onmessage = ({data}) => {
+        const job = pending.get(data?.id);
+        if (!job) return;
+        pending.delete(data.id);
+        entry.load--;
+        if (data.result instanceof Uint8Array) job.resolve(data.result);
+        else if (typeof data.error === 'string') job.resolve(data.error.slice(0, 500));
+        else job.reject(new Error('Decode worker failed'));
+      };
+      entry.worker.onerror = stop;
+      entry.worker.onmessageerror = stop;
+      entry.worker.postMessage({module});
+      workers.push(entry);
+    }
+  } catch {
+    stop();
+    return null;
+  }
+  function offload(kind, bytes, args) {
+    const entry = workers.reduce((best, each) => (each.load < best.load ? each : best));
+    const id = ++next;
+    const owned = bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength ? bytes : bytes.slice();
+    return new Promise((resolve, reject) => {
+      pending.set(id, {resolve, reject});
+      entry.load++;
+      entry.worker.postMessage({id, kind, bytes: owned, args}, [owned.buffer]);
+    });
+  }
+  window.__rswOffload = offload;
+  return {stop};
+}
+
+// Compile once in the frame so the decode workers share the same module.
+async function compilePlayer(source) {
+  const response = await source;
+  if (!response.ok) throw new Error('Player download failed');
+  if (/^application\/wasm\b/.test(response.headers.get('Content-Type') ?? '')) {
+    return WebAssembly.compileStreaming(response);
+  }
+  return WebAssembly.compile(await response.arrayBuffer());
+}
+
 // A website can also supply the pinned runtime over a private port in an
 // opaque frame. Only the ordinary dedicated host uses window messaging.
 async function boot(origin, isolated) {
@@ -179,10 +274,13 @@ async function boot(origin, isolated) {
     // Asset workers yield through the same timer bridge as the full editor.
     window.__rswSleep = ms => new Promise(resolve => setTimeout(resolve, ms));
     const {default: init, Preview} = isolated?.bindings ?? await import('./player.js');
-    if (isolated) {
-      await init({module_or_path: isolated.module});
-      isolated = undefined;
-    } else await init();
+    const module = await compilePlayer(isolated ? isolated.module : fetch(new URL('./player_bg.wasm', import.meta.url)));
+    const glue = isolated ? isolated.glue : await fetch(new URL('./player.js', import.meta.url))
+      .then(response => (response.ok ? response.text() : null), () => null);
+    isolated = undefined;
+    await init({module_or_path: module});
+    const decoders = decodeWorkers(module, glue);
+    window.addEventListener('pagehide', () => decoders?.stop(), {once: true});
     installPointerLock();
     const player = new Preview();
     const desktop = location.hash === '#windows' || location.hash === '#desktop';

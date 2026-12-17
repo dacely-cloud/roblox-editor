@@ -16,6 +16,13 @@ pub fn initialize() {
     console_error_panic_hook::set_once();
 }
 
+/// Decodes one asset for the page's decode workers (web/preview/preview.js
+/// `decodeWorkers`). They load this same module and never start a player.
+#[wasm_bindgen]
+pub fn decode_asset(kind: u32, bytes: &[u8], args: u32) -> Result<Vec<u8>, JsValue> {
+    rustudio_core::offload::work(kind, bytes, args).map_err(|error| JsValue::from_str(&error))
+}
+
 #[wasm_bindgen]
 pub struct Preview {
     runner: eframe::WebRunner,

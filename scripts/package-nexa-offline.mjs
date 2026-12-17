@@ -8,16 +8,20 @@ import {fileURLToPath} from 'node:url';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const read = path => readFileSync(resolve(root, path), 'utf8');
-const script = ['dist/preview/player.js', 'dist/preview/preview.js', 'web/preview/isolated.js']
-  .map(read).join('\n').replaceAll('\r\n', '\n');
+// isolated.js finds the glue's end by this line and hands the glue to the decode workers.
+const [glue, ...host] = ['dist/preview/player.js', 'dist/preview/preview.js', 'web/preview/isolated.js']
+  .map(path => read(path).replaceAll('\r\n', '\n'));
+const script = glue + '\n//# rustudio-glue-end\n' + host.join('\n');
 const css = read('dist/preview/preview.css');
 if (/<\/script/i.test(script) || /<\/style/i.test(css) ||
-    !script.includes('async function __wbg_init(') || !script.includes('export class Preview {')) {
+    !glue.includes('async function __wbg_init(') || !glue.includes('export function decode_asset(') ||
+    !script.includes('export class Preview {') || glue.includes('//# rustudio-glue-end') ||
+    /^import\b/m.test(glue)) {
   throw new Error('Review the generated player module before embedding it.');
 }
 const hash = createHash('sha256').update(script).digest('base64');
 const policy = "default-src 'none'; base-uri 'none'; form-action 'none'; connect-src 'none'; " +
-  "style-src 'unsafe-inline'; script-src 'wasm-unsafe-eval' 'sha256-" + hash + "'";
+  "style-src 'unsafe-inline'; script-src 'wasm-unsafe-eval' 'sha256-" + hash + "'; worker-src blob:";
 const html = Buffer.from(`<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="${policy}">
 <meta name="referrer" content="no-referrer"><title>Rustudio · Playtest</title>
