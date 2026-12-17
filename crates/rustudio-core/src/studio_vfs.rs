@@ -591,6 +591,15 @@ pub fn read_uri(id: &str) -> Option<Arc<Vec<u8>>> {
 
 /// Looks up a bundled or dynamically fetched `rbxassetid://<id>` binary.
 pub fn read_rbx_asset(id: u64) -> Option<Arc<Vec<u8>>> {
+    let bytes = cached_rbx_asset(id);
+    if bytes.is_none() {
+        preview::record(id);
+    }
+    bytes
+}
+
+/// Check resident bytes without registering a new host request on a miss.
+pub fn cached_rbx_asset(id: u64) -> Option<Arc<Vec<u8>>> {
     if let Ok(m) = RBX_DYNAMIC.lock() {
         if let Some(v) = m.get(id) {
             return Some(v);
@@ -601,7 +610,6 @@ pub fn read_rbx_asset(id: u64) -> Option<Arc<Vec<u8>>> {
             return Some(bytes.clone());
         }
     }
-    preview::record(id);
     None
 }
 
