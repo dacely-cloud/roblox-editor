@@ -66,7 +66,7 @@ test('rejects invalid names, non-Roblox data and excessive binary allocations be
     assert.ok(!boundedPlace({name, bytes}));
   }
   const name = 'game.rbxl';
-  for (const invalid of [null, new Uint8Array(bytes), new ArrayBuffer(0), new ArrayBuffer(32 * 1024 * 1024 + 1)]) {
+  for (const invalid of [null, new Uint8Array(bytes), new ArrayBuffer(0), new ArrayBuffer(128 * 1024 * 1024 + 1)]) {
     assert.ok(!boundedPlace({name, bytes: invalid}));
   }
   const binary = new ArrayBuffer(48);
@@ -81,6 +81,25 @@ test('rejects invalid names, non-Roblox data and excessive binary allocations be
     assert.ok(!boundedPlace({name, bytes: binary}));
     assert.ok(!boundedPlace({name: 'model.rbxm', bytes: binary}));
     header.setUint32(index, 0, true);
+  }
+});
+
+test('large places fit the preview budget with a separate bound on decoded chunks', () => {
+  const {boundedPlace} = preview();
+  for (const size of [54_784_046, 128 * 1024 * 1024, 128 * 1024 * 1024 + 1]) {
+    const bytes = new ArrayBuffer(size);
+    const header = new DataView(bytes);
+    header.setUint32(0, 0x3c726f62);
+    header.setUint32(4, 0x6c6f7821);
+    header.setUint32(20, 196070, true);
+    header.setUint32(32, 0x50524f50);
+    header.setUint32(36, size - 64, true);
+    header.setUint32(40, 256 * 1024 * 1024, true);
+    header.setUint32(size - 16, 0x454e4400);
+    const place = {name: 'large.rbxl', bytes};
+    assert.equal(boundedPlace(place), size <= 128 * 1024 * 1024);
+    header.setUint32(40, 512 * 1024 * 1024 + 1, true);
+    assert.ok(!boundedPlace(place));
   }
 });
 
@@ -127,7 +146,7 @@ test('authorized asset frames check the nested document, exact lengths and IDs b
   header.setUint32(4, 0x6c6f7821);
   header.setUint32(32, 0x454e4400);
   assert.ok(accepted(envelope(binary)));
-  header.setUint32(40, 128 * 1024 * 1024 + 1, true);
+  header.setUint32(40, 512 * 1024 * 1024 + 1, true);
   assert.ok(!accepted(envelope(binary)));
   assert.ok(!accepted(envelope(packet)));
   assert.ok(!accepted(envelope(new ArrayBuffer(0))));

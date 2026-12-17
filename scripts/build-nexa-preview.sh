@@ -9,7 +9,7 @@ profile=web-fast
 target_dir="${CARGO_TARGET_DIR:-target}/$target/$profile"
 cargo rustc --locked --profile "$profile" --target "$target" -p rustudio-web \
   --bin rustudio-web --no-default-features --features preview -j "${CARGO_BUILD_JOBS:-6}" \
-  -- -Clink-arg=--max-memory=1073741824
+  -- -Clink-arg=--max-memory=2147483648
 
 # Generate bindings in temporary storage. Keep the last working preview on tool failure.
 mkdir -p dist

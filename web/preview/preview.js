@@ -43,7 +43,7 @@ function documentView(bytes) {
 function boundedPlace(data) {
   const {name, bytes} = data;
   if (typeof name !== 'string' || name.length > 255 || !/^[^/\\\x00-\x1f]+\.rbx[lm]x?$/i.test(name) ||
-      !(bytes instanceof ArrayBuffer) || !bytes.byteLength || bytes.byteLength > 32 * 1024 * 1024) {
+      !(bytes instanceof ArrayBuffer) || !bytes.byteLength || bytes.byteLength > 128 * 1024 * 1024) {
     return false;
   }
   const view = documentView(bytes);
@@ -60,7 +60,7 @@ function boundedPlace(data) {
     const compressed = view.getUint32(offset + 4, true);
     const length = view.getUint32(offset + 8, true);
     expanded += length;
-    if ((compressed && compressed < 4) || expanded > 128 * 1024 * 1024) return false;
+    if ((compressed && compressed < 4) || expanded > 512 * 1024 * 1024) return false;
     const next = offset + 16 + (compressed || length);
     if (next > view.byteLength) return false;
     if (view.getUint32(offset) === 0x454e4400) return true; // END\0
@@ -429,7 +429,7 @@ async function boot(origin, isolated) {
       try {
         if (data.type === 'load') {
           if (opened) return fail('Open a new preview for another file.');
-          if (!boundedPlace(data)) return fail('Choose a valid Roblox place or model up to 32 MiB.');
+          if (!boundedPlace(data)) return fail('Choose a valid Roblox place or model up to 128 MiB.');
           opened = true;
           reportFrames = data.frames === true;
           const assetReplies = data.assetReplies === true;
@@ -439,7 +439,7 @@ async function boot(origin, isolated) {
           if (!failed) status.textContent = '';
           reply('loaded');
         } else if (opened && data.type === 'addAssets') {
-          if (!(data.bytes instanceof ArrayBuffer) || data.bytes.byteLength > 32 * 1024 * 1024 ||
+          if (!(data.bytes instanceof ArrayBuffer) || data.bytes.byteLength > 128 * 1024 * 1024 ||
               !Number.isInteger(data.count) || data.count < 1 || data.count > 128) {
             return reply('assetsRejected');
           }

@@ -19,8 +19,8 @@ use rustudio_engine::rig::RigType;
 use rustudio_engine::runtime::{RunMode, Side};
 use std::collections::HashSet;
 
-pub const MAX_BYTES: usize = 32 * 1024 * 1024;
-pub const MAX_EXPANDED: usize = 128 * 1024 * 1024;
+pub const MAX_BYTES: usize = 128 * 1024 * 1024;
+pub const MAX_EXPANDED: usize = 512 * 1024 * 1024;
 const MAX_CLASSES: usize = 8192;
 const MAX_INSTANCES: usize = 200_000;
 /// Only the stock Studio rig can substitute its block geometry during a host miss.
