@@ -558,7 +558,8 @@ pub struct Globals {
     pub sky_grad: [[f32; 4]; 2],
     /// Lamp1: the back light (faces turned from Lamp0), rgb.
     pub lamp1: [f32; 4],
-    /// Screen-space AO: x, y half the projection diagonal, z near plane, w on.
+    /// Screen-space AO: x, y half the projection diagonal, z near plane, w
+    /// Lighting.AmbientOcclusionIntensity (0 = off).
     pub ssao: [f32; 4],
     pub dof: [f32; 4],
     /// Render tuning: x shading detail (2 high, 1 medium, 0 low), y 1 =
@@ -637,9 +638,10 @@ struct InstanceRaw {
     uvt: [f32; 4],
     /// SurfaceAppearance emission: EmissiveTint² × EmissiveStrength.
     emissive: [f32; 4],
-    /// SurfaceAppearance.Color (rgb, clamped 0..1) and w 1 for a part drawn
-    /// with a SurfaceAppearance (Studio's per-instance constant beside the
-    /// instance colour: a script tinting it only rewrites instance data).
+    /// SurfaceAppearance.Color (rgb, clamped 0..1) and w 1 + its
+    /// `surface_look` slot for a part drawn with a SurfaceAppearance
+    /// (Studio's per-instance constant beside the instance colour: a script
+    /// tinting it only rewrites instance data).
     tint: [f32; 4],
 }
 
@@ -730,6 +732,9 @@ pub struct PartDraw {
     /// multiplies the ColorMap texel before squaring (Studio's
     /// SurfaceAppearanceFS); None for every other part.
     pub surface_tint: Option<[f32; 3]>,
+    /// The SurfaceAppearance's surface controls, coat and occlusion: its
+    /// slot in `surface_look` (0 none). Only drawn with `surface_tint`.
+    pub surface_look: u16,
     /// BasePart.CastShadow: false keeps it out of the sun's shadow map.
     pub cast_shadow: bool,
 }
@@ -3024,10 +3029,14 @@ fn water_chunk_buffer(device: &wgpu::Device, m: &roblox_editor_core::terrain::Ma
 /// Layers with their own Studio material constants in `MaterialArrays::params`.
 const MAT_PARAM_LAYERS: usize = 256;
 /// Compact material parameter capacity for GPUs with a 16 KiB uniform binding
-/// limit (`128 * 5 + 256 = 896` vec4 = 14,336 B < 16 KiB, omitting the 16 KiB
-/// Wang table in favor of a deterministic hash).
+/// limit (`128 * 5 + 256 = 896` vec4 + 32 surface looks × 4 = 1024 vec4 =
+/// 16 KiB, omitting the 16 KiB Wang table in favor of a deterministic hash).
 const MAT_PARAM_LAYERS_COMPACT: usize = 128;
-const FULL_MAT_PARAMS_BYTES: u64 = ((MAT_PARAM_LAYERS * 5 + 256 + 1024) * 16) as u64;
+/// SurfaceAppearance look rows after the constants (`surface_look`): 255
+/// slots (1..255) in full, 32 in compact (shader SA_LOOK_SLOTS).
+const SA_LOOK_ROWS: usize = 1024;
+const SA_LOOK_ROWS_COMPACT: usize = 128;
+const FULL_MAT_PARAMS_BYTES: u64 = ((MAT_PARAM_LAYERS * 5 + 256 + 1024 + SA_LOOK_ROWS) * 16) as u64;
 
 fn full_mat_params(caps: &crate::gpu_caps::GpuCaps) -> bool {
     caps.limits.max_uniform_buffer_binding_size >= FULL_MAT_PARAMS_BYTES
@@ -3037,8 +3046,9 @@ fn full_mat_params(caps: &crate::gpu_caps::GpuCaps) -> bool {
 /// the part shader's per-layer material constants (shader `mat_params`):
 /// 5 vec4 per layer: detail/tiling, noise/type, far tiling/emissive R,
 /// cutoffs/emissive G, cutoff scales/emissive B; then Studio's 32²
-/// noise and (when uniform budget >= 40 KiB) 128² Wang index, packed as
-/// exact integers in f32 lanes.
+/// noise and (when uniform budget >= 56 KiB) 128² Wang index, packed as
+/// exact integers in f32 lanes; then the SurfaceAppearance look slots
+/// (`surface_look`, 4 rows each from slot 1).
 struct MaterialArrays {
     albedo: wgpu::Texture,
     surface: wgpu::Texture,
@@ -3053,6 +3063,8 @@ struct MaterialArrays {
     param_layers: usize,
     params: Vec<[f32; 4]>,
     params_buf: wgpu::Buffer,
+    /// The `surface_look` generation the look rows hold.
+    looks_generation: u64,
 }
 
 impl MaterialArrays {
@@ -3060,7 +3072,8 @@ impl MaterialArrays {
     fn default_params(full: bool) -> (usize, Vec<[f32; 4]>) {
         let param_layers = if full { MAT_PARAM_LAYERS } else { MAT_PARAM_LAYERS_COMPACT };
         let wang = if full { 1024 } else { 0 };
-        let mut p = Vec::with_capacity(param_layers * 5 + 256 + wang);
+        let looks = if full { SA_LOOK_ROWS } else { SA_LOOK_ROWS_COMPACT };
+        let mut p = Vec::with_capacity(param_layers * 5 + 256 + wang + looks);
         for _ in 0..param_layers {
             p.push([-1.0, 0.0, 0.0, 1.0]);
             p.push([0.0, 0.0, 4.0, 1.0]);
@@ -3072,6 +3085,7 @@ impl MaterialArrays {
         if full {
             p.extend(crate::matpack::wang_index());
         }
+        p.resize(p.len() + looks, [0.0; 4]);
         (param_layers, p)
     }
 
@@ -3128,7 +3142,22 @@ impl MaterialArrays {
             param_layers,
             params,
             params_buf,
+            looks_generation: 0,
         }
+    }
+
+    /// Writes the SurfaceAppearance look slots (`surface_look`) when they
+    /// changed since the last write.
+    fn sync_looks(&mut self, queue: &wgpu::Queue) {
+        let Some((generation, rows)) = crate::surface_look::changed_since(self.looks_generation) else {
+            return;
+        };
+        let room = if self.param_layers == MAT_PARAM_LAYERS { SA_LOOK_ROWS } else { SA_LOOK_ROWS_COMPACT };
+        let base = self.params.len() - room;
+        let n = rows.len().min(room);
+        self.params[base..base + n].copy_from_slice(&rows[..n]);
+        queue.write_buffer(&self.params_buf, (base * 16) as u64, bytemuck::cast_slice(&rows[..n]));
+        self.looks_generation = generation;
     }
 
     /// Copies `from`'s first `layers` layers (every mip) into these arrays.
@@ -9293,6 +9322,7 @@ impl Renderer {
         };
         globals.params[0] = globals.params[0].min(max_lights as f32);
         queue.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&globals));
+        self.materials.sync_looks(queue);
         self.vf.base = Some(globals);
         self.gui_fog = Self::gui_fog(&globals);
         self.gui_exposure = globals.params[1];
@@ -11385,7 +11415,9 @@ impl Renderer {
         // glass prepass write a separate attachment. Exclude any other
         // depth writer that can vary without a static geometry change.
         let resolve_glass = refract_glass || ((snapshot || effects.is_some()) && fx_depth_copy);
+        // Lighting.AmbientOcclusionIntensity 0 (ssao.w) turns the AO off.
         let run_ao = !frame.wireframe
+            && globals.ssao[3] > 0.0
             && frame.quality.map_or_else(
                 || roblox_editor_core::roblox_editor_settings::performance_value("ssao") != "off",
                 |profile| profile.ssao(),
@@ -13396,6 +13428,7 @@ fn terrain_water_instance_raw(rgb: [u8; 3], transparency: f32, reflectance: f32)
         material_id: 256,
         mat_layer: -1,
         surface_tint: None,
+        surface_look: 0,
         cast_shadow: false,
     };
     to_raw(&draw, 0.0)
@@ -13431,7 +13464,7 @@ fn to_raw(p: &PartDraw, bias: f32) -> InstanceRaw {
         uvt: p.uvt,
         emissive: [p.emissive[0], p.emissive[1], p.emissive[2], p.tex_albedo],
         tint: match p.surface_tint {
-            Some(c) => [c[0], c[1], c[2], 1.0],
+            Some(c) => [c[0], c[1], c[2], 1.0 + f32::from(p.surface_look)],
             None => [1.0, 1.0, 1.0, 0.0],
         },
     }

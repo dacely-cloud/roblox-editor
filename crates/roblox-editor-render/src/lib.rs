@@ -40,6 +40,7 @@ pub mod lightocc;
 pub mod lshadow;
 pub mod light_cells;
 pub mod matpack;
+pub mod surface_look;
 pub mod grass_temporal;
 pub mod effects;
 pub mod lighting;

@@ -507,6 +507,29 @@
    "source": "Roblox docs Atmosphere.StartDistance (Dec 2026): negative reads as 0, larger behaves as 100000"
   },
   {
+   "name": "surface look slots",
+   "group": "lighting",
+   "value": 256,
+   "unit": "slots",
+   "source": "ours: distinct SurfaceAppearance surface-control, coat and occlusion settings the part shader holds at once (slot 0 none); further ones draw as before"
+  },
+  {
+   "name": "coat darkening reflectance",
+   "group": "lighting",
+   "value": 0.5,
+   "unit": "fraction",
+   "source": "CoatDarkening 1 under a full coat darkens the base as a(1 - K)/(1 - aK) with K this; devforum 5027583 describes darkening and saturation without a formula",
+   "estimated": true
+  },
+  {
+   "name": "micro occlusion gain",
+   "group": "lighting",
+   "value": 1.5,
+   "unit": "factor",
+   "source": "occlusion = normal map z ^ (MicroOcclusionStrength x this), so a steep bump darkens but never turns black; devforum 5027583 says only that it is derived from the normal map",
+   "estimated": true
+  },
+  {
    "name": "undo history",
    "group": "editing",
    "value": 500,

@@ -819,7 +819,7 @@ struct PartOut {
     @location(3) p3: vec4<f32>, // xyz = objn, w = vcol_r
     @location(4) p4: vec4<f32>, // xy = vcol_gb (or oblique face_studs when oblique!=0), zw = mscale.zw
     @location(5) p5: vec4<f32>, // xyz = linear part color, w = part alpha (plain floats, never bit-packed)
-    @location(6) @interpolate(flat) f0: vec4<f32>, // x = emissive_albedo, y = tint(24b), z = flags(7b)|refl(7b) <= 16383, w = code(13b)|decal_clamp(1b) <= 32767
+    @location(6) @interpolate(flat) f0: vec4<f32>, // x = emissive_albedo, y = tint(24b), z = look(8b)|flags(7b)|refl(7b) < 2^22, w = code(13b)|decal_clamp(1b) <= 32767
     @location(7) @interpolate(flat) f1: vec4<f32>, // x = packed(19b)|em_exp(5b), y = size.y, z = mscale.x, w = em_rgb(24b)
 };
 
@@ -841,6 +841,8 @@ struct PartData {
     decal_clamp: bool,
     vtint: vec4<f32>,
     tint: vec4<f32>,
+    /// The SurfaceAppearance look slot (surface_look.rs), 0 none.
+    look: u32,
 };
 
 fn unpack_part(in: PartOut) -> PartData {
@@ -861,6 +863,7 @@ fn unpack_part(in: PartOut) -> PartData {
     let has_vtint = (flags >> 4u) & 1u;
     let tint_on = (flags >> 5u) & 1u;
     d.oblique = (flags >> 6u) & 1u;
+    d.look = (f0z >> 14u) & 255u;
     let vcol_rgb = vec3<f32>(in.p3.w, in.p4.x, in.p4.y);
     d.vtint = select(vec4<f32>(1.0), vec4<f32>(vcol_rgb, in.p2.w), has_vtint != 0u);
     d.tint = vec4<f32>(unpack3u8_f(in.f0.y), f32(tint_on));
@@ -888,12 +891,18 @@ fn unpack_part(in: PartOut) -> PartData {
 // Studio's PartMaterialConsts per material layer (render.rs MaterialArrays,
 // mech.rs PART_MATERIAL_FULL_*): five rows per layer; see render.rs.
 // Then the 32² detiling noise and packed 128² Wang indices.
+// Then the SurfaceAppearance look slots (surface_look.rs): four rows
+// each from slot 1 at SA_LOOK_BASE.
 //#if FULL_MAT_PARAMS
 const MAT_PARAM_LAYERS: u32 = 256u;
-@group(0) @binding(18) var<uniform> mat_params: array<vec4<f32>, 2560>;
+const SA_LOOK_BASE: u32 = 2560u;
+const SA_LOOK_SLOTS: u32 = 255u;
+@group(0) @binding(18) var<uniform> mat_params: array<vec4<f32>, 3584>;
 //#else
 const MAT_PARAM_LAYERS: u32 = 128u;
-@group(0) @binding(18) var<uniform> mat_params: array<vec4<f32>, 896>;
+const SA_LOOK_BASE: u32 = 896u;
+const SA_LOOK_SLOTS: u32 = 32u;
+@group(0) @binding(18) var<uniform> mat_params: array<vec4<f32>, 1024>;
 //#endif
 
 /// The detiling noise at `uv`, bilinear and wrapping like Studio's sampler.
@@ -1023,6 +1032,8 @@ fn part_out(v: PartIn) -> PartOut {
     let mode = u32(v.extra.w + 0.5) & 0xFu;
     let oblique = select(0u, 1u, v.projection.x == -99.0);
     let tint_on = select(0u, 1u, v.tint.w > 0.5);
+    // tint.w = 1 + the SurfaceAppearance look slot.
+    let look = select(0u, u32(v.tint.w - 0.5) & 255u, v.tint.w > 0.5);
     let decal_clamp = select(0u, 1u, mode == 2u && all(abs(v.uvt - vec4<f32>(1.0, 1.0, 0.0, 0.0)) < vec4<f32>(1e-4)));
     let flags_u7 = mode | (has_vtint << 4u) | (tint_on << 5u) | (oblique << 6u);
     let em = max(v.emissive.xyz, vec3<f32>(0.0));
@@ -1046,7 +1057,7 @@ fn part_out(v: PartIn) -> PartOut {
     o.f0 = vec4<f32>(
         v.emissive.w,
         pack3u8_f(v.tint.rgb),
-        f32(refl_u7 | (flags_u7 << 7u)),
+        f32(refl_u7 | (flags_u7 << 7u) | (look << 14u)),
         f32(code | (decal_clamp << 14u)),
     );
     o.f1 = vec4<f32>(
@@ -1717,6 +1728,40 @@ fn see_out(c: vec3<f32>, w: f32, a: f32) -> vec4<f32> {
     return vec4<f32>(c * w, a);
 }
 
+/// SurfaceAppearance coat (CoatWeight, CoatRoughness, CoatFlattenNormal,
+/// CoatColor): a clear dielectric layer (F0 0.04) over the lit base `c`. Its
+/// Fresnel takes energy from the base, which CoatColor tints; its own
+/// lobe reflects the sky, the sun and local lights. `coat` = row 2 (weight,
+/// roughness, flatten, darkening), `tint` CoatColor (linear).
+fn coat_layer(c: vec3<f32>, coat: vec4<f32>, tint: vec3<f32>, n: vec3<f32>, geo_n: vec3<f32>,
+              v: vec3<f32>, l: vec3<f32>, world: vec3<f32>, sv: f32, ss: f32, shadow: f32,
+              occ_i: f32, occ_d: f32) -> vec3<f32> {
+    let w = coat.x;
+    // CoatFlattenNormal 1: smooth over the normal map.
+    let nc = normalize(mix(n, geo_n, coat.z));
+    let nv = max(dot(nc, v), 1e-4);
+    let rough = ENV_ROUGH_BASE + ENV_ROUGH_SCALE * coat.y;
+    let ab = brdf_ab(rough, nv);
+    let fe = (0.04 * ab.x + ab.y) / max(ab.x + ab.y, 1e-4);
+    var spec = env_reflect(reflect(-v, nc), rough, sv, false) * fe * ss * occ_i;
+    if (spec_pred(32u, g.env_spec.z > 0.5)) {
+        let h = normalize(v + l);
+        let nh = max(dot(nc, h), 0.001);
+        let lh = dot(l, h);
+        let e = pow(1.0 - lh, 5.0);
+        let fs = e + 0.04 * (1.0 - e);
+        let a = pow(rough, 4.0);
+        let d = (nh * a - nh) * nh + 1.0;
+        let dterm = (a + a * a) / (d * d * (lh * 3.0 + 0.5) * (nh * 0.75 + 0.25));
+        let cover = sun_cover();
+        let spec_cover = cover * select(cover, 1.0, spec_pred(16u, g.sun_color.w > 0.5));
+        spec += fs * dterm * max(dot(nc, l), 0.0) * shadow * g.sun_color.rgb * g.sun_dir.w * spec_cover * occ_d;
+        spec += local_pbr(world, nc, v, rough, vec3<f32>(0.04), 0.0, ss).specular * occ_d;
+    }
+    let through = mix(vec3<f32>(1.0), tint, w) * (1.0 - w * fe);
+    return c * through + spec * w;
+}
+
 @fragment
 fn fs_part(in: PartOut) -> @location(0) vec4<f32> {
     return part_shade(in);
@@ -2125,10 +2170,13 @@ fn part_shade(in: PartOut) -> vec4<f32> {
     // Tiled FS); -1 = the flat parts' per-material value (env_spec.y).
     var mat_rough = -1.0;
     var mat_metal = 0.0;
+    // The normal map's z (1 flat), for MicroOcclusionStrength.
+    var sa_nz = 1.0;
     if (!(spec_pred(4u, g.perf.w > 0.5) && cheap_material) && (mode == 1u || mode >= 3u) && textureDimensions(surface_tex).x > 1u) {
         let sa = textureSampleGrad(surface_tex, tex_sampler, in_uv, udx, udy);
         mat_rough = sa.b;
         mat_metal = sa.a;
+        sa_nz = mat_normal(sa).z;
         let det = udx.x * udy.y - udx.y * udy.x;
         if (abs(det) > 1e-10) {
             let tangent = (wdx * udy.y - wdy * udx.y) / det;
@@ -2141,6 +2189,42 @@ fn part_shade(in: PartOut) -> vec4<f32> {
             let tt = normalize(tangent - n * dot(n, tangent));
             let bb = normalize(bitangent - n * dot(n, bitangent));
             n = normalize(tt * tn.x - bb * tn.y + n * tn.z);
+        }
+    }
+    // SurfaceAppearance surface controls, coat and occlusion
+    // (surface_look.rs; Roblox devforum 5027583): Roughness / Metalness
+    // where the map is absent, the scales on the maps. Occlusion darkens
+    // indirect light (medium quality up), micro-occlusion from the normal
+    // map all light (high up); both fade out with distance like the normal
+    // map. Not on the lowest tier.
+    var look0 = vec4<f32>(0.0);
+    var look1 = vec4<f32>(1.0, 0.0, 0.0, 0.0);
+    var look2 = vec4<f32>(0.0);
+    var look3 = vec4<f32>(1.0);
+    var occ_i = 1.0;
+    var occ_d = 1.0;
+    let look_on = pd.tint.w > 0.5 && pd.look > 0u && pd.look <= SA_LOOK_SLOTS && !low_part;
+    if (look_on) {
+        let row = SA_LOOK_BASE + 4u * (pd.look - 1u);
+        look0 = mat_params[row];
+        look1 = mat_params[row + 1u];
+        look2 = mat_params[row + 2u];
+        look3 = mat_params[row + 3u];
+        let maps = u32(look1.w + 0.5);
+        mat_rough = select(look0.x, clamp(mat_rough * look0.y, 0.0, 1.0), (maps & 1u) != 0u && mat_rough >= 0.0);
+        mat_metal = select(look0.z, clamp(mat_metal * look0.w, 0.0, 1.0), (maps & 2u) != 0u);
+        let occ_fade = clamp(1.0 - length(g.cam_pos.xyz - in_world) * ENV_SPEC_FADE, 0.0, 1.0);
+        // (the occlusion map is the mask texture's green, once the
+        // composite with it is bound: the 1×1 "no emission" one means not
+        // yet, read as unoccluded)
+        if ((maps & 8u) != 0u && look1.y > 0.0 && mode != 0u && textureDimensions(emissive_tex).x > 1u) {
+            let o = textureSampleGrad(emissive_tex, tex_sampler, in_uv, udx, udy).g;
+            occ_i = mix(1.0, clamp(1.0 - (1.0 - o) * look1.y, 0.0, 1.0), occ_fade);
+        }
+        if (look1.z > 0.0 && !spec_pred(2u, g.perf.x < 1.5)) {
+            let m = mix(1.0, pow(clamp(sa_nz, 0.0, 1.0), look1.z), occ_fade);
+            occ_i = occ_i * m;
+            occ_d = m;
         }
     }
     var material_emission = vec3<f32>(0.0);
@@ -2422,7 +2506,7 @@ fn part_shade(in: PartOut) -> vec4<f32> {
             + g.lamp1.rgb * clamp(-dot(n, l) * shadow, 0.0, 1.0);
         let med_out = g.outdoor.rgb * sv * sky_gain();
         var med_loc = vec3<f32>(0.0);
-        c = base * (g.ambient.rgb + med_out + med_env + med_sun);
+        c = base * (g.ambient.rgb * occ_i + med_out * occ_i + med_env * occ_i + med_sun);
         if (spec_pred(4u, g.perf.w > 0.5)) {
             med_loc = local_grid_light(in_world, geo_n);
             c += base * med_loc;
@@ -2467,6 +2551,10 @@ fn part_shade(in: PartOut) -> vec4<f32> {
         let refl = pd.extra.z;
         let reflective = refl > 0.0 && !is_glass;
         let metal = select(mat_metal * sS, 0.0, reflective || is_glass);
+        // SurfaceAppearance.SpecularWeight: less reflection, the diffuse
+        // keeping the energy (metals darken).
+        let spec_w = look1.x;
+        let sSw = sS * spec_w;
         let f0 = mix(vec3<f32>(0.04), base, metal);
         let ab = brdf_ab(rough, nv);
         let fe = (f0 * ab.x + vec3<f32>(ab.y)) / max(ab.x + ab.y, 1e-4);
@@ -2502,15 +2590,15 @@ fn part_shade(in: PartOut) -> vec4<f32> {
         // geometric (vertex) normals, with no environment BRDF contribution.
         // Studio 0.750 GlassTransparentFS.8 scales diffuse irradiance
         // by coverage before adding ambient and direct lighting.
-        let env_diffuse = select((kd - fe * sS * kd) * env_cube(n, sv), vec3<f32>(0.0), material_lq)
-            * select(1.0, glass_alpha, is_glass);
+        let env_diffuse = select((kd - fe * sSw * kd) * env_cube(n, sv), vec3<f32>(0.0), material_lq)
+            * select(1.0, glass_alpha, is_glass) * occ_i;
         var light = env_diffuse
-            + g.ambient.rgb + g.outdoor.rgb * sv * sky_gain()
-            + (kd - fs * sS * kd) * sun_light
-            + g.lamp1.rgb * kd * back;
-        let local = local_pbr(in_world, select(n, geo_n, spec_pred(16u, g.sun_color.w > 0.5)), v, rough, f0, kd, sS);
-        light += local.diffuse;
-        sun_spec += local.specular;
+            + g.ambient.rgb * occ_i + g.outdoor.rgb * sv * sky_gain() * occ_i
+            + (kd - fs * sSw * kd) * sun_light * occ_d
+            + g.lamp1.rgb * kd * back * occ_d;
+        let local = local_pbr(in_world, select(n, geo_n, spec_pred(16u, g.sun_color.w > 0.5)), v, rough, f0, kd, sSw);
+        light += local.diffuse * occ_d;
+        sun_spec = (sun_spec + local.specular) * (spec_w * occ_d);
         // ROBLOX_EDITOR_SHADE_DEBUG light / local / sun / ambient: that light alone, no albedo.
         if (SPEC_DEBUG_VIEWS && g.sky_rot.z > 4.5) {
             let dm = g.sky_rot.z;
@@ -2529,11 +2617,20 @@ fn part_shade(in: PartOut) -> vec4<f32> {
             // PlasticReflectionFS.3 _2293: outdoor cube, independent of skylight.
             albedo = mix(base, env_reflect(reflect(-v, n), rough, 1.0, true), refl);
         }
+        let coat_on = look_on && look2.x > 0.0 && !is_glass && !material_lq;
+        if (coat_on) {
+            // CoatDarkening: the coat's internal reflection darkens and
+            // saturates the base (row 2 w = K: a(1 − K)/(1 − aK)).
+            albedo = albedo * (1.0 - look2.w) / max(vec3<f32>(1.0) - albedo * look2.w, vec3<f32>(1e-4));
+        }
         c = light * albedo;
         var env_spec_term = vec3<f32>(0.0);
         if (!is_glass) {
-            env_spec_term = env_reflect(reflect(-v, n), rough, sv, reflective) * fe * sS;
+            env_spec_term = env_reflect(reflect(-v, n), rough, sv, reflective) * fe * sSw * occ_i;
             c += env_spec_term + sun_spec;
+        }
+        if (coat_on) {
+            c = coat_layer(c, look2, look3.rgb, n, geo_n, v, l, in_world, sv, sS, shadow, occ_i, occ_d);
         }
 //#if PIXEL_PROBE
         let voxel_sun = spec_pred(16u, g.sun_color.w > 0.5) && !spec_pred(32u, g.env_spec.z > 0.5);
@@ -4205,7 +4302,7 @@ fn fs_ssao(in: PostOut) -> @location(0) vec4<f32> {
     let dims = vec2<f32>(textureDimensions(ssao_in));
     let texel = 1.0 / dims;
     let d = ssao_load(in.uv).x;
-    if (d > 0.99 || g.ssao.w < 0.5) { return vec4<f32>(1.0, d, 0.0, 1.0); }
+    if (d > 0.99 || g.ssao.w <= 0.0) { return vec4<f32>(1.0, d, 0.0, 1.0); }
     let p = ssao_point(in.uv);
     let right = ssao_point(in.uv + vec2<f32>(texel.x, 0.0)) - p;
     let left = p - ssao_point(in.uv - vec2<f32>(texel.x, 0.0));
@@ -4272,7 +4369,7 @@ fn fs_ssao_blur_y(in: PostOut) -> @location(0) vec4<f32> {
 // (written by fs_ssao_down) with a single hardware linear tap.
 @fragment
 fn fs_ssao_apply(in: PostOut) -> @location(0) vec4<f32> {
-    if (g.ssao.w < 0.5) { return vec4<f32>(1.0); }
+    if (g.ssao.w <= 0.0) { return vec4<f32>(1.0); }
     let full = vec2<f32>(textureDimensions(ssao_depth_ms));
     let dims = vec2<i32>(full) - vec2<i32>(1);
     let p = clamp(vec2<i32>(in.pos.xy), vec2<i32>(0), dims);
@@ -4316,6 +4413,8 @@ fn fs_ssao_apply(in: PostOut) -> @location(0) vec4<f32> {
         let dist = sqrt(dot(uvc, uvc) * 0.5 + 1.0) * (g.ssao.z / raw);
         y = fog_amount(dist);
     }
+    // Lighting.AmbientOcclusionIntensity (ssao.w) scales the occlusion.
+    ao = 1.0 - (1.0 - ao) * g.ssao.w;
     let a = (1.0 - y) * max(ao, 0.5) + y;
     // Native draw498 operates on sqrt(scene * exposure / 4) and multiplies
     // the sqrt-encoded scene buffer directly by q.

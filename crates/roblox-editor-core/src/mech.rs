@@ -208,6 +208,9 @@ pub const ATMOS_DECAY_LIN: f32 = 4.0; // glare exponent per channel = exp2((1 �
 pub const ATMOS_FOG_DENSITY_K: f32 = 0.1; // part fog with an Atmosphere: FogParams.z = −0.14427·clamp(Density,0,1)^4, i.e. visibility = e^(−this·Density⁴·studs)
 pub const ATMOS_FOG_DENSITY_POW: f32 = 4.0;
 pub const ATMOS_START_DISTANCE_MAX: f32 = 100_000.0; // Atmosphere.StartDistance (studs): fog accumulates only past it; negative reads as 0, above this behaves as this (Roblox docs, Atmosphere.StartDistance, Dec 2026)
+pub const SA_LOOK_SLOTS: usize = 256; // distinct SurfaceAppearance surface-control / coat / occlusion settings the part shader holds at once (slot 0 = none); further ones draw as before. Ours, not Roblox's
+pub const SA_COAT_DARKENING: f32 = 0.5; // CoatDarkening 1 under a full coat: base albedo a becomes a(1 − K)/(1 − aK) with this K (the coat's internal reflection, OpenPBR's form). Estimate: Roblox documents only that the base darkens and saturates
+pub const SA_MICRO_OCCLUSION_GAIN: f32 = 1.5; // occlusion = normal map z ^ (MicroOcclusionStrength × this): a 30° bump reads 0.81 at 1, a 37° one 0.26 at 4, never black. Estimate: Roblox documents only that it is derived from the normal map
 pub const ATMOS_FOG_MIP: f32 = 5.0; // fog colour = the sky cube along the view ray at mip max(Offset, visibility) × this (DefaultUnified*FS)
 pub const ATMOS_ENV_CUBE_LEVELS: f32 = 8.0; // mips of Studio's prefiltered sky cube the fog reads (estimated: 128 px); Roblox editor's skybox has more, so the fog lod is offset by the difference
 pub const ENV_PREFILTER_SIZE: u32 = 128; // the face size of that cube (2^(ATMOS_ENV_CUBE_LEVELS − 1)): render::cube_mips GGX-filters the sky's levels below it (Studio's FastConvolutionPS)

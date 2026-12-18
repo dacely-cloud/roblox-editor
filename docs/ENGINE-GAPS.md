@@ -434,6 +434,35 @@ roblox-editor's `os.clock` now counts like Studio's (from the process start) and
 the harness passes Studio's reading at Play (`ROBLOX_EDITOR_CLOCK_BASE`): Place A
 camera 75 → 100 with the 2° tolerance unchanged.
 
+## Materials and lighting from December 2026
+
+Done (MECHANICS.md, test places in `tests/fixtures/materials-2026/`):
+Atmosphere.StartDistance, Lighting.AmbientOcclusionIntensity, sky
+reflections and sun shadow maps following PrioritizeLightingQuality, and
+SurfaceAppearance's surface controls, coat and occlusion (devforum 5027583,
+Early Access). Still open:
+
+- **SurfaceAppearance (Dec 2026)**: its controls draw only where the
+  SurfaceAppearance itself draws (a ColorMap, PBR maps or an emissive
+  mask); no occlusion under a TexturePack (its composite has no occlusion
+  layer); more than 255 distinct settings (32 on compact devices) draw as
+  before. The coat darkening and micro-occlusion curves are estimates:
+  the Early Access build isn't in the Studio we measure against, and its
+  members aren't in the public API dump yet (they load through the
+  reflection defaults; add them to `api-dump.json` when they are).
+- **ProjectedDecal**: no primary-source description of the class or its
+  properties found; not added.
+- **SDF terrain, Virtual Texturing**: need a public serialization format
+  for the new terrain data and API documentation; nothing to build against.
+- **MaterialVariant textures** pack at 1024² (`matpack` LAYER_SIZE) where
+  4K ColorMaps load at 4096 on desktop (devforum 4316229).
+- **Release notes 749 to 751, renderer side, not done**: ParticleEmitter's
+  secondary texture with scrolling, rotation and warp (749);
+  ColorCorrectionEffect.ColorLutContent from an EditableImage, automatic
+  resolution scaling by device memory, fewer ambient-occlusion creases near
+  the camera, narrow spot and surface light banding at half precision (750);
+  MaterialService:SetUse2022Materials (in the current API dump).
+
 ## Studio-side services plugins call
 
 StudioDeviceSimulatorService:GetDeviceAsync (a cloud plugin's

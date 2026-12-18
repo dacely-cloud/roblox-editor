@@ -158,7 +158,8 @@ fn mesh_texture_uvt(tiling: Option<[f32; 4]>, w: f32, h: f32) -> [f32; 4] {
 /// (TextureCache::composite): its colour map `base`; NormalMap xy,
 /// RoughnessMap and MetalnessMap (`maps` 0..3, absent ones flat) packed
 /// into one `w` × `h` map (`pack_surface_maps`) with its data mip chain;
-/// the emissive mask (`maps` 3).
+/// the emissive mask (`maps` 3), with the occlusion map (`maps` 4, when
+/// asked for) in its green.
 fn surface_composite(
     base: roblox_editor_core::texture::Rgba,
     maps: &[Option<std::sync::Arc<roblox_editor_core::texture::Rgba>>],
@@ -168,8 +169,52 @@ fn surface_composite(
     let packed = pack_surface_maps(w, h, maps);
     let mut c = roblox_editor_core::assets::Composite::new(base);
     c.mask = maps.get(3).cloned().flatten();
+    if maps.len() > 4 {
+        c.mask = Some(std::sync::Arc::new(mask_with_occlusion(c.mask.as_deref(), maps[4].as_deref())));
+    }
     c.packed = Some((w, h, roblox_editor_core::texture::data_mip_chain(w, h, &packed)));
     c
+}
+
+/// The emissive mask (its red, 0 without one) with the occlusion map's red
+/// in the green, at the occlusion map's size: the part shader reads
+/// emission from .r and SurfaceAppearance occlusion from .g. A missing
+/// occlusion map reads 1 (unoccluded).
+fn mask_with_occlusion(
+    mask: Option<&roblox_editor_core::texture::Rgba>,
+    occlusion: Option<&roblox_editor_core::texture::Rgba>,
+) -> roblox_editor_core::texture::Rgba {
+    let (w, h) = occlusion.or(mask).map_or((2, 2), |i| (i.width.max(2), i.height.max(2)));
+    let texel = |img: &roblox_editor_core::texture::Rgba, x: u32, y: u32| {
+        let (sx, sy) = (x as u64 * img.width as u64 / w as u64, y as u64 * img.height as u64 / h as u64);
+        img.pixels.get(((sy * img.width as u64 + sx) * 4) as usize).copied()
+    };
+    let mut pixels = vec![0u8; w as usize * h as usize * 4];
+    for y in 0..h {
+        for x in 0..w {
+            let i = (y as usize * w as usize + x as usize) * 4;
+            pixels[i] = mask.and_then(|m| texel(m, x, y)).unwrap_or(0);
+            pixels[i + 1] = occlusion.and_then(|o| texel(o, x, y)).unwrap_or(255);
+            pixels[i + 3] = 255;
+        }
+    }
+    roblox_editor_core::texture::Rgba { width: w, height: h, pixels }
+}
+
+/// A SurfaceAppearance's composite inputs: NormalMap, RoughnessMap and
+/// MetalnessMap (`maps`, 0..3), the emissive mask (3) and, when set,
+/// OcclusionMapContent (4).
+fn surface_inputs(
+    maps: Option<[Option<String>; 3]>,
+    mask: Option<&String>,
+    occlusion: Option<String>,
+) -> Vec<Option<String>> {
+    let mut ids = maps.map(|m| m.to_vec()).unwrap_or_else(|| vec![None, None, None]);
+    ids.push(mask.cloned());
+    if occlusion.is_some() {
+        ids.push(occlusion);
+    }
+    ids
 }
 
 /// A right-drag camera look in progress: the cursor is hidden and grabbed.
@@ -1010,6 +1055,7 @@ impl Game {
                         d.cast_shadow = sp.draw.cast_shadow;
                         if d.surface_tint.is_some() {
                             d.surface_tint = sp.draw.surface_tint;
+                            d.surface_look = sp.draw.surface_look;
                         }
                         Some(d)
                     }
@@ -1297,6 +1343,7 @@ impl Game {
             }
             let sd_tex = roblox_editor_core::bench::scope("sd_texture");
             let sa_maps = roblox_editor_render::scene::surface_maps(&self.doc, r);
+            let sa_occlusion = roblox_editor_render::scene::surface_occlusion_map(&self.doc, r);
             // (the pack's composite being made: not made again from the loose maps)
             let mut pack_composing = false;
             let mut pack_pending = false;
@@ -1401,9 +1448,8 @@ impl Game {
                 // A SurfaceAppearance's composite is made from its images'
                 // pixels: kept past their upload until it is made (other
                 // textures' pixels go once they are on the GPU).
-                let surface = sa_maps.map(|ids| {
-                    let mut ids = ids.to_vec();
-                    ids.push(sp.emissive.as_ref().map(|(id, _)| id.clone()));
+                let surface = (sa_maps.is_some() || sa_occlusion.is_some()).then(|| {
+                    let ids = surface_inputs(sa_maps.clone(), sp.emissive.as_ref().map(|(id, _)| id), sa_occlusion.clone());
                     let key = format!("surface|{tid}|{ids:?}");
                     (ids, key)
                 });
@@ -1544,14 +1590,13 @@ impl Game {
                 && !pack_composing
                 && !pack_pending
                 && sp.texture_id.is_none()
-                && (sa_maps.is_some() || sp.emissive.is_some())
+                && (sa_maps.is_some() || sp.emissive.is_some() || sa_occlusion.is_some())
             {
                 // SurfaceAppearance with empty ColorMap but NormalMap / RoughnessMap /
                 // MetalnessMap / EmissiveMask: Studio's SurfaceAppearanceFS binds a
                 // transparent diffuse texel (Overlay -> keeps part Color) while still
                 // sampling the PBR surface and emissive maps.
-                let mut ids: Vec<Option<String>> = sa_maps.map(|m| m.to_vec()).unwrap_or_else(|| vec![None, None, None]);
-                ids.push(sp.emissive.as_ref().map(|(id, _)| id.clone()));
+                let ids = surface_inputs(sa_maps, sp.emissive.as_ref().map(|(id, _)| id), sa_occlusion);
                 let key = format!("surface-only|{ids:?}");
                 if let Some(index) = textures.composite_index(&key) {
                     d.texture = Some(index);
@@ -1876,7 +1921,7 @@ impl Game {
                         tex_mode: TexMode::Decal, color: dec.color,
                         alpha: ((1.0 - dec.transparency) * ltm_keep).clamp(0.0, 1.0),
                         material: 0.0, material_id: 256, mat_layer: -1,
-                        surfaces: 0, cast_shadow: false, surface_tint: None, uvt: PartDraw::NO_UVT,
+                        surfaces: 0, cast_shadow: false, surface_tint: None, surface_look: 0, uvt: PartDraw::NO_UVT,
                         emissive: [0.0; 3], reflectance: 0.0,
                         ..d
                     });
@@ -1923,7 +1968,7 @@ impl Game {
                         tex_mode: TexMode::Decal, color: dec.color,
                         alpha: ((1.0 - dec.transparency) * if dec.base_surface { d.alpha } else { ltm_keep }).clamp(0.0, 1.0),
                         material: 0.0, material_id: 256, mat_layer: -1,
-                        surfaces: 0, cast_shadow: false, surface_tint: None, uvt,
+                        surfaces: 0, cast_shadow: false, surface_tint: None, surface_look: 0, uvt,
                         emissive: [0.0; 3], reflectance: 0.0,
                         ..d
                     });
@@ -2071,7 +2116,7 @@ impl Game {
                         tex_mode: TexMode::Decal, color: dec.color,
                         alpha: ((1.0 - dec.transparency) * if dec.base_surface { d.alpha } else { ltm_keep }).clamp(0.0, 1.0),
                         material: 0.0, material_id: 256, mat_layer: -1,
-                        surfaces: 0, cast_shadow: false, surface_tint: None, uvt,
+                        surfaces: 0, cast_shadow: false, surface_tint: None, surface_look: 0, uvt,
                         emissive: [0.0; 3], reflectance: 0.0,
                         ..d
                     });
@@ -2145,6 +2190,7 @@ impl Game {
                     material_id: if sp.draw.material == 2.0 { sp.draw.material_id } else { 256 },
                     mat_layer: -1,
                     surface_tint: None,
+                    surface_look: 0,
                     cast_shadow: false,
                 });
             }
@@ -2202,10 +2248,10 @@ impl Game {
                             g.surfaces = 0;
                             g.mat_layer = -1;
                             let g_sa_maps = roblox_editor_render::scene::surface_maps(&self.doc, gm.handle);
+                            let g_occlusion = roblox_editor_render::scene::surface_occlusion_map(&self.doc, gm.handle);
                             if let Some(tid) = &hsp.texture_id {
-                                let surface = g_sa_maps.map(|ids| {
-                                    let mut ids = ids.to_vec();
-                                    ids.push(hsp.emissive.as_ref().map(|(id, _)| id.clone()));
+                                let surface = (g_sa_maps.is_some() || g_occlusion.is_some()).then(|| {
+                                    let ids = surface_inputs(g_sa_maps.clone(), hsp.emissive.as_ref().map(|(id, _)| id), g_occlusion.clone());
                                     let key = format!("surface|{tid}|{ids:?}");
                                     (ids, key)
                                 });
@@ -2327,9 +2373,8 @@ impl Game {
                                         None => waiting |= !textures.failed(tid),
                                     }
                                 }
-                            } else if g_sa_maps.is_some() || hsp.emissive.is_some() {
-                                let mut ids: Vec<Option<String>> = g_sa_maps.map(|m| m.to_vec()).unwrap_or_else(|| vec![None, None, None]);
-                                ids.push(hsp.emissive.as_ref().map(|(id, _)| id.clone()));
+                            } else if g_sa_maps.is_some() || hsp.emissive.is_some() || g_occlusion.is_some() {
+                                let ids = surface_inputs(g_sa_maps, hsp.emissive.as_ref().map(|(id, _)| id), g_occlusion);
                                 let key = format!("surface-only|{ids:?}");
                                 if let Some(index) = textures.composite_index(&key) {
                                     g.texture = Some(index);
@@ -6639,6 +6684,25 @@ fn glass_binds_coverage_maps_in_both_material_tables() {
         let constants = roblox_editor_render::matpack::full_consts(pack).unwrap();
         assert_eq!(constants[0], 10.0, "expected Glass shader parameters");
     }
+}
+
+#[cfg(test)]
+#[test]
+fn surface_occlusion_rides_in_the_mask_green() {
+    use roblox_editor_core::texture::Rgba;
+    let mask = Rgba { width: 2, height: 1, pixels: vec![200, 0, 0, 255, 50, 0, 0, 255] };
+    let occlusion = Rgba { width: 4, height: 2, pixels: (0..8u8).flat_map(|i| [i * 30, 0, 0, 255]).collect() };
+    let both = mask_with_occlusion(Some(&mask), Some(&occlusion));
+    assert_eq!((both.width, both.height), (4, 2));
+    let texel = |x: usize, y: usize| &both.pixels[(y * 4 + x) * 4..(y * 4 + x) * 4 + 4];
+    assert_eq!(texel(0, 0), [200, 0, 0, 255]);
+    assert_eq!(texel(3, 1), [50, 210, 0, 255]);
+    let unloaded = mask_with_occlusion(Some(&mask), None);
+    assert!(unloaded.width > 1 && unloaded.pixels.chunks(4).all(|p| p[1] == 255));
+    assert_eq!(mask_with_occlusion(None, Some(&occlusion)).pixels[4..8], [0, 30, 0, 255]);
+    assert_eq!(surface_inputs(None, None, None).len(), 4);
+    let ids = surface_inputs(Some([Some("n".into()), None, None]), None, Some("o".into()));
+    assert_eq!(ids, vec![Some("n".into()), None, None, None, Some("o".into())]);
 }
 
 #[cfg(test)]

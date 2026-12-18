@@ -124,6 +124,18 @@ pub fn surface_maps(doc: &Document, r: Ref) -> Option<[Option<String>; 3]> {
     maps.iter().any(Option::is_some).then_some(maps)
 }
 
+/// OcclusionMapContent of the part's SurfaceAppearance (the one
+/// `surface_maps` reads), read as linear data; None under a TexturePack
+/// (its composite has no occlusion).
+pub fn surface_occlusion_map(doc: &Document, r: Ref) -> Option<String> {
+    let inst = doc.dom.get_by_ref(r)?;
+    let sa = inst.children().iter().copied().find(|c| doc.class_of(*c).is_some_and(|k| k == "SurfaceAppearance"))?;
+    if sa_unloaded(doc, sa) || sa_pack_id(doc, sa).is_some() {
+        return None;
+    }
+    content_string(doc.prop(sa, "OcclusionMapContent"))
+}
+
 fn sa_pack_id(doc: &Document, sa: Ref) -> Option<u64> {
     if !crate::matpack::enabled() {
         return None;
@@ -207,6 +219,75 @@ fn part_surface_tint(doc: &Document, part: Ref) -> Option<[f32; 3]> {
         }
     }
     tint
+}
+
+/// The slot (`surface_look`) of the surface controls, coat and occlusion
+/// the part's SurfaceAppearance sets (the one `surface_maps` reads); 0 when
+/// it sets none, so the part draws as before them.
+fn part_surface_look(doc: &Document, part: Ref) -> u16 {
+    use crate::surface_look::{SurfaceControls, HAS_METALNESS_MAP, HAS_NORMAL_MAP, HAS_OCCLUSION_MAP, HAS_ROUGHNESS_MAP};
+    let Some(inst) = doc.dom.get_by_ref(part) else { return 0 };
+    let Some(sa) = inst.children().iter().copied().find(|c| doc.class_of(*c).is_some_and(|k| k == "SurfaceAppearance")) else {
+        return 0;
+    };
+    if sa_unloaded(doc, sa) {
+        return 0;
+    }
+    let has = |n: &str| content_string(doc.prop(sa, n)).or_else(|| content_string(doc.prop(sa, &format!("{n}Content")))).is_some();
+    // (a TexturePack carries the normal, roughness and metalness maps)
+    let pack = sa_pack_id(doc, sa).is_some();
+    let mut maps = 0;
+    for (name, bit) in [("RoughnessMap", HAS_ROUGHNESS_MAP), ("MetalnessMap", HAS_METALNESS_MAP), ("NormalMap", HAS_NORMAL_MAP)] {
+        if pack || has(name) {
+            maps |= bit;
+        }
+    }
+    if surface_occlusion_map(doc, part).is_some() {
+        maps |= HAS_OCCLUSION_MAP;
+    }
+    let d = SurfaceControls::default();
+    let num = |n: &str, dflt: f32| f32_of(doc.prop(sa, n)).unwrap_or(dflt);
+    let coat_color = match doc.prop(sa, "CoatColor") {
+        Some(Variant::Color3(c)) => [c.r, c.g, c.b],
+        Some(Variant::Color3uint8(c)) => [c.r, c.g, c.b].map(|v| v as f32 / 255.0),
+        _ => d.coat_color,
+    };
+    let controls = SurfaceControls {
+        roughness: num("Roughness", d.roughness),
+        roughness_scale: num("RoughnessScale", d.roughness_scale),
+        metalness: num("Metalness", d.metalness),
+        metalness_scale: num("MetalnessScale", d.metalness_scale),
+        specular_weight: num("SpecularWeight", d.specular_weight),
+        coat_weight: num("CoatWeight", d.coat_weight),
+        coat_flatten_normal: num("CoatFlattenNormal", d.coat_flatten_normal),
+        coat_roughness: num("CoatRoughness", d.coat_roughness),
+        coat_color,
+        coat_darkening: num("CoatDarkening", d.coat_darkening),
+        occlusion_strength: num("OcclusionStrength", d.occlusion_strength),
+        micro_occlusion_strength: num("MicroOcclusionStrength", d.micro_occlusion_strength),
+    };
+    controls.rows(maps).map_or(0, crate::surface_look::slot)
+}
+
+/// SurfaceAppearance properties that are instance data (Studio's
+/// per-instance constants): a change re-reads the tint and look only.
+fn sa_instance_prop(name: &str) -> bool {
+    matches!(
+        name,
+        "Color"
+            | "Roughness"
+            | "RoughnessScale"
+            | "Metalness"
+            | "MetalnessScale"
+            | "SpecularWeight"
+            | "CoatWeight"
+            | "CoatFlattenNormal"
+            | "CoatRoughness"
+            | "CoatColor"
+            | "CoatDarkening"
+            | "OcclusionStrength"
+            | "MicroOcclusionStrength"
+    )
 }
 
 /// Decals, Textures and SurfaceAppearance of a part: the SurfaceAppearance's
@@ -2250,9 +2331,10 @@ fn affects_parent_draw(class: &str) -> bool {
                         reposed.extend(o.iter().copied());
                     }
                     if let Some(o) = self.owners.get(&r).filter(|_| name != cframe) {
-                        // A SurfaceAppearance's Color is instance data in Studio
-                        // (a per-frame tint re-reads no textures or meshes).
-                        if ns == "Color" && doc.class_of(r).is_some_and(|c| c == "SurfaceAppearance") {
+                        // A SurfaceAppearance's Color (and its surface controls,
+                        // coat and occlusion strengths) are instance data in
+                        // Studio (a per-frame tint re-reads no textures or meshes).
+                        if sa_instance_prop(ns) && doc.class_of(r).is_some_and(|c| c == "SurfaceAppearance") {
                             retinted.extend(o.iter().copied());
                         } else {
                             why[1] += o.len() as u64;
@@ -2373,9 +2455,11 @@ fn affects_parent_draw(class: &str) -> bool {
             }
             let Some(&i) = self.index.get(&r) else { continue };
             let tint = part_surface_tint(doc, r);
+            let look = part_surface_look(doc, r);
             let p = &mut self.parts[i];
-            if p.draw.surface_tint != tint {
+            if p.draw.surface_tint != tint || p.draw.surface_look != look {
                 p.draw.surface_tint = tint;
+                p.draw.surface_look = look;
                 self.changes.restyled.push(r);
             }
         }
@@ -2578,6 +2662,7 @@ fn scene_part_same_visual(a: &ScenePart, b: &ScenePart) -> bool {
         || a.draw.surfaces != b.draw.surfaces
         || a.draw.material_id != b.draw.material_id
         || a.draw.surface_tint != b.draw.surface_tint
+        || a.draw.surface_look != b.draw.surface_look
         || a.draw.cast_shadow != b.draw.cast_shadow
     {
         return false;
@@ -2810,6 +2895,7 @@ fn part_draw_with_ctx(
     let has_sa_texture = sa_texture.is_some();
     let mut tex_kind = sa_texture.as_ref().map(|t| t.1).unwrap_or(mesh_kind);
     let surface_tint = sa_texture.as_ref().map(|t| t.2);
+    let surface_look = if has_active_sa { part_surface_look(doc, r) } else { 0 };
     let mut texture_id = sa_texture.and_then(|t| t.0);
     let mut texture_tint = None;
     if class == "MeshPart" && !has_sa_texture {
@@ -3289,6 +3375,7 @@ fn part_draw_with_ctx(
             material_id,
             mat_layer: -1,
             surface_tint,
+            surface_look,
             cast_shadow,
         },
     })
@@ -3978,6 +4065,54 @@ mod tests {
         let d = scene.get(dyn_head).expect("dyn_head in scene");
         assert_eq!(d.texture_id.as_deref(), Some("rbxassetid://444"));
         assert_eq!(d.tex_kind, crate::render::TexMode::Over);
+    }
+
+    /// The December 2026 SurfaceAppearance controls: at their defaults the
+    /// part draws as before (no look slot); a coat gives it one, an equal
+    /// setting shares it, and a script change restyles the part without
+    /// re-reading it.
+    #[test]
+    fn surface_appearance_controls_pick_a_look_slot_and_restyle_on_change() {
+        use rbx_dom_weak::types::ContentId;
+        let mut doc = Document::new_place();
+        let ws = doc.default_parent();
+        let mesh_part = |name: &str, sa: InstanceBuilder| {
+            InstanceBuilder::new("MeshPart")
+                .with_name(name)
+                .with_property("MeshId", ContentId::from("rbxassetid://111"))
+                .with_child(sa)
+        };
+        let colour = || InstanceBuilder::new("SurfaceAppearance").with_property("ColorMap", ContentId::from("rbxassetid://222"));
+        let plain = doc.insert(ws, mesh_part("Plain", colour()));
+        let coated = doc.insert(ws, mesh_part("Coated", colour().with_property("CoatWeight", Variant::Float32(0.8))));
+        let twin = doc.insert(ws, mesh_part("Twin", colour().with_property("CoatWeight", Variant::Float32(0.8))));
+        let occluded = doc.insert(
+            ws,
+            mesh_part("Occluded", colour().with_property("OcclusionMapContent", rbx_dom_weak::types::Content::from_uri("rbxassetid://333"))),
+        );
+        let mut scene = Scene::default();
+        scene.sync(&mut doc);
+        assert_eq!(scene.get(plain).unwrap().draw.surface_look, 0);
+        let slot = scene.get(coated).unwrap().draw.surface_look;
+        assert_ne!(slot, 0);
+        assert_eq!(scene.get(twin).unwrap().draw.surface_look, slot);
+        assert_ne!(scene.get(occluded).unwrap().draw.surface_look, 0);
+        assert_eq!(surface_occlusion_map(&doc, occluded).as_deref(), Some("rbxassetid://333"));
+        assert_eq!(surface_occlusion_map(&doc, plain), None);
+
+        let sa = doc.dom.get_by_ref(plain).unwrap().children()[0];
+        doc.set_prop_live(sa, rbx_dom_weak::ustr("Metalness"), Variant::Float32(1.0));
+        scene.take_changes();
+        scene.sync(&mut doc);
+        let c = scene.take_changes();
+        assert_eq!(c.restyled, vec![plain]);
+        assert!(c.changed.is_empty(), "a control change re-read {:?}", c.changed);
+        let metal = scene.get(plain).unwrap().draw.surface_look;
+        assert!(metal != 0 && metal != slot);
+
+        doc.set_prop_live(sa, rbx_dom_weak::ustr("Metalness"), Variant::Float32(0.0));
+        scene.sync(&mut doc);
+        assert_eq!(scene.get(plain).unwrap().draw.surface_look, 0);
     }
 
     #[test]

@@ -143,6 +143,15 @@ pub fn soft_style(d: &Document) -> bool {
     }
 }
 
+/// Lighting.PrioritizeLightingQuality (unified lighting, devforum 3401512:
+/// Soft + true is the old ShadowMap, Realistic + true Future). Without a
+/// stored one it is what `doc::lighting_style_default` derives from
+/// Technology, as `soft_style`.
+pub fn prioritize_lighting_quality(d: &Document) -> bool {
+    d.find_child(d.dom.root_ref(), "Lighting")
+        .is_some_and(|l| matches!(d.prop(l, "PrioritizeLightingQuality"), Some(Variant::Bool(true))))
+}
+
 /// How bright the sky (and the light it gives) is for a sun height: full
 /// by day, a dim blue after dusk (measured at 20:18, sun 0.54 below:
 /// SKY_NIGHT_TINT of the day sky), nothing deep in the night (00:00).
@@ -686,9 +695,11 @@ pub fn globals(
             // Studio's SSAOParams.xy: half the projection's diagonal.
             let f = 1.0 / (cam.fov_deg.to_radians() * 0.5).tan();
             let aspect = (rect.width() / rect.height().max(1.0)).max(0.01);
-            // (Off for an orthographic camera: the AO reconstructs a
-            // perspective view.)
-            [0.5 * f / aspect, 0.5 * f, mech::NEAR, if cam.ortho.is_some() { 0.0 } else { 1.0 }]
+            // w: Lighting.AmbientOcclusionIntensity, 0..1 (0 skips the
+            // passes). Off for an orthographic camera: the AO reconstructs a
+            // perspective view.
+            let intensity = f32_of(get("AmbientOcclusionIntensity")).filter(|v| !v.is_nan()).unwrap_or(1.0).clamp(0.0, 1.0);
+            [0.5 * f / aspect, 0.5 * f, mech::NEAR, if cam.ortho.is_some() { 0.0 } else { intensity }]
         },
         // Kept for layout compatibility; sky dimming uses sky_grad (c0/c1) in
         // sky_level for both default and custom skies, matching Studio.
@@ -710,7 +721,11 @@ pub fn globals(
         // Only ShadowMap / Future part shaders reflect the sky and draw the
         // sun's highlight (Voxel / Compatibility's FS uses the scale for
         // the sun highlight only).
-        env_spec: if !soft_style(d) || mech::TECHNOLOGY_QUALITY.contains(&tech) {
+        // Sky reflections and sun shadow maps: Realistic, or Soft with
+        // PrioritizeLightingQuality (ShadowMap); Soft without it is Voxel.
+        // (The saved Technology only decides that through the property's
+        // default.)
+        env_spec: if !soft_style(d) || prioritize_lighting_quality(d) {
             [env_specular, mech::ENV_SPEC_ROUGHNESS, 1.0, 0.0]
         } else {
             [0.0, mech::ENV_SPEC_ROUGHNESS, 0.0, 0.0]
@@ -1598,6 +1613,54 @@ mod tests {
         }
         assert_eq!(fog_at(Some(-30.0)), unset, "negative reads as 0");
         assert_eq!(fog_at(Some(5.0e6)), fog_at(Some(mech::ATMOS_START_DISTANCE_MAX)), "capped at 100000");
+    }
+
+    #[test]
+    fn prioritize_lighting_quality_turns_on_sky_reflections_and_shadow_maps() {
+        use rbx_dom_weak::types::Enum;
+        let env_on = |props: &[(&str, Variant)]| {
+            let mut l = InstanceBuilder::new("Lighting").with_name("Lighting");
+            for (k, v) in props {
+                l = l.with_property(*k, v.clone());
+            }
+            let d = Document::from_play_dom(WeakDom::new(InstanceBuilder::new("DataModel").with_child(l)), "style".into());
+            let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(64.0, 64.0));
+            globals(&d, &Camera::default(), rect, 0, false, &[Vec3::ZERO; 6], &[Vec3::ZERO; 6]).globals.env_spec[2] > 0.5
+        };
+        let soft = ("LightingStyle", Variant::Enum(Enum::from_u32(1)));
+        let realistic = ("LightingStyle", Variant::Enum(Enum::from_u32(0)));
+        let quality = |on: bool| ("PrioritizeLightingQuality", Variant::Bool(on));
+        let tech = |t: u32| ("Technology", Variant::Enum(Enum::from_u32(t)));
+        assert!(env_on(&[soft.clone(), quality(true)]), "Soft + quality is ShadowMap");
+        assert!(!env_on(&[soft.clone(), quality(false)]), "Soft alone is Voxel");
+        assert!(env_on(&[realistic.clone(), quality(false)]));
+        assert!(env_on(&[soft.clone(), quality(true), tech(1)]), "the stored property wins over an old Technology");
+        assert!(!env_on(&[soft, quality(false), tech(4)]));
+        assert!(!env_on(&[]), "nothing saved: Voxel, as before");
+        assert!(env_on(&[tech(3)]), "ShadowMap alone: Soft with quality, as before");
+    }
+
+    #[test]
+    fn ambient_occlusion_intensity_scales_the_ao() {
+        let ssao_on = |intensity: Option<f32>, ortho: bool| {
+            let mut l = InstanceBuilder::new("Lighting").with_name("Lighting");
+            if let Some(v) = intensity {
+                l = l.with_property("AmbientOcclusionIntensity", v);
+            }
+            let d = Document::from_play_dom(WeakDom::new(InstanceBuilder::new("DataModel").with_child(l)), "ao".into());
+            let mut cam = Camera::default();
+            if ortho {
+                cam.ortho = Some((10.0, 0));
+            }
+            let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(64.0, 64.0));
+            globals(&d, &cam, rect, 0, false, &[Vec3::ZERO; 6], &[Vec3::ZERO; 6]).globals.ssao[3]
+        };
+        assert_eq!(ssao_on(None, false), 1.0, "unset keeps the AO as before");
+        assert_eq!(ssao_on(Some(0.4), false), 0.4);
+        assert_eq!(ssao_on(Some(0.0), false), 0.0, "0 turns it off");
+        assert_eq!(ssao_on(Some(3.0), false), 1.0);
+        assert_eq!(ssao_on(Some(-1.0), false), 0.0);
+        assert_eq!(ssao_on(Some(1.0), true), 0.0, "never with an orthographic camera");
     }
 
     #[test]

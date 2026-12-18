@@ -668,7 +668,7 @@ pub fn db() -> &'static rbx_reflection::ReflectionDatabase<'static> {
     // Studio 0.750. Keep descriptors even when the editor beta is off:
     // opening and saving a place must not strip a newer component.
     use rbx_reflection::{ClassDescriptor, DataType, EnumDescriptor, PropertyDescriptor, Scriptability};
-    use rbx_dom_weak::types::{Color3, Enum};
+    use rbx_dom_weak::types::{Color3, Content, Enum};
     static DB: std::sync::OnceLock<rbx_reflection::ReflectionDatabase<'static>> = std::sync::OnceLock::new();
     DB.get_or_init(|| {
         let mut db = rbx_reflection_database::get()
@@ -704,23 +704,46 @@ pub fn db() -> &'static rbx_reflection::ReflectionDatabase<'static> {
         }
         // Newer than the bundled database (Roblox release 749, docs
         // Atmosphere.StartDistance): a float, 0 by default.
-        add_float_props(&mut db, "Atmosphere", &[("StartDistance", 0.0)]);
+        add_props(&mut db, "Atmosphere", &[("StartDistance", Variant::Float32(0.0))]);
+        // Roblox release 750: 1 keeps the ambient occlusion as before, 0
+        // turns it off.
+        add_props(&mut db, "Lighting", &[("AmbientOcclusionIntensity", Variant::Float32(1.0))]);
+        // SurfaceAppearance surface controls, coat and occlusion (devforum
+        // 5027583, Dec 2026, Early Access: not in the API dump yet), with the
+        // defaults that post gives.
+        let f = Variant::Float32;
+        add_props(&mut db, "SurfaceAppearance", &[
+            ("Roughness", f(0.5)),
+            ("RoughnessScale", f(1.0)),
+            ("Metalness", f(0.0)),
+            ("MetalnessScale", f(1.0)),
+            ("SpecularWeight", f(1.0)),
+            ("CoatWeight", f(0.0)),
+            ("CoatFlattenNormal", f(1.0)),
+            ("CoatRoughness", f(0.1)),
+            ("CoatColor", Variant::Color3(Color3::new(1.0, 1.0, 1.0))),
+            ("CoatDarkening", f(0.0)),
+            ("OcclusionMapContent", Variant::Content(Content::none())),
+            ("OcclusionStrength", f(1.0)),
+            ("MicroOcclusionStrength", f(0.0)),
+        ]);
         db
     })
 }
 
-/// Adds read-write Float32 properties (name, default) the bundled
-/// reflection database predates to `class`, keeping any it already has.
-fn add_float_props(db: &mut rbx_reflection::ReflectionDatabase<'static>, class: &str, props: &[(&'static str, f32)]) {
+/// Adds read-write properties (name, default) the bundled reflection
+/// database predates to `class`, typed by their default, keeping any it
+/// already has.
+fn add_props(db: &mut rbx_reflection::ReflectionDatabase<'static>, class: &str, props: &[(&'static str, Variant)]) {
     use rbx_reflection::{DataType, PropertyDescriptor, Scriptability};
     let Some(c) = db.classes.get_mut(class) else { return };
-    for &(name, default) in props {
+    for (name, default) in props {
         c.properties.entry(name).or_insert_with(|| {
-            let mut p = PropertyDescriptor::new(name, DataType::Value(rbx_dom_weak::types::VariantType::Float32));
+            let mut p = PropertyDescriptor::new(name, DataType::Value(default.ty()));
             p.scriptability = Scriptability::ReadWrite;
             p
         });
-        c.default_properties.entry(name).or_insert(Variant::Float32(default));
+        c.default_properties.entry(name).or_insert_with(|| default.clone());
     }
 }
 
