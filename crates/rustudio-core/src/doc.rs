@@ -702,8 +702,26 @@ pub fn db() -> &'static rbx_reflection::ReflectionDatabase<'static> {
             });
             folder.default_properties.entry("IconTint").or_insert(black);
         }
+        // Newer than the bundled database (Roblox release 749, docs
+        // Atmosphere.StartDistance): a float, 0 by default.
+        add_float_props(&mut db, "Atmosphere", &[("StartDistance", 0.0)]);
         db
     })
+}
+
+/// Adds read-write Float32 properties (name, default) the bundled
+/// reflection database predates to `class`, keeping any it already has.
+fn add_float_props(db: &mut rbx_reflection::ReflectionDatabase<'static>, class: &str, props: &[(&'static str, f32)]) {
+    use rbx_reflection::{DataType, PropertyDescriptor, Scriptability};
+    let Some(c) = db.classes.get_mut(class) else { return };
+    for &(name, default) in props {
+        c.properties.entry(name).or_insert_with(|| {
+            let mut p = PropertyDescriptor::new(name, DataType::Value(rbx_dom_weak::types::VariantType::Float32));
+            p.scriptability = Scriptability::ReadWrite;
+            p
+        });
+        c.default_properties.entry(name).or_insert(Variant::Float32(default));
+    }
 }
 
 /// Reflection database sanitized for `rbx_binary` serialization.

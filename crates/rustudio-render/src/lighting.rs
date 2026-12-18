@@ -265,6 +265,8 @@ pub struct Atmos {
     pub offset: f32,
     /// How fast objects fade into the sky, per stud (natural log).
     pub fog_k: f32,
+    /// StartDistance: studs from the camera before fog starts to build.
+    pub start: f32,
 }
 
 /// Atmosphere instances are selected by class (not Name); newest/last child wins.
@@ -309,7 +311,17 @@ pub fn atmosphere(d: &Document) -> Option<Atmos> {
         offset,
         fog_k: mech::ATMOS_FOG_DENSITY_K
             * density.clamp(0.0, 1.0).powf(mech::ATMOS_FOG_DENSITY_POW),
+        start: start_distance(num("StartDistance", 0.0)),
     })
+}
+
+/// Atmosphere.StartDistance as the fog uses it: negative reads as 0 and
+/// anything above mech::ATMOS_START_DISTANCE_MAX as that (Roblox docs).
+fn start_distance(v: f32) -> f32 {
+    if v.is_nan() {
+        return 0.0;
+    }
+    v.clamp(0.0, mech::ATMOS_START_DISTANCE_MAX)
 }
 
 /// AdvSkyFS irradiance × FogColor on Studio's desktop renderer. At
@@ -488,7 +500,12 @@ pub fn globals(
     // when Lighting has both an Atmosphere and a Sky.
     let atmos = active_atmosphere(d, lighting);
     let fog = match atmos {
-        Some(a) if a.fog_k > 0.0 => [0.0, a.fog_k / std::f32::consts::LN_2, 3.0, day],
+        // StartDistance moves the e^(−k·d) curve out: visibility
+        // e^(−k·max(d − start, 0)), as 2^(k·start − k·d) clamped to 1.
+        Some(a) if a.fog_k > 0.0 => {
+            let k = a.fog_k / std::f32::consts::LN_2;
+            [k * a.start, k, 3.0, day]
+        }
         Some(_) => [0.0, 1e9, 0.0, day],
         None => {
             let (start, end) = legacy_fog_range(d, lighting);
@@ -1546,6 +1563,41 @@ mod tests {
             a.fog_k,
             expected_fog_k
         );
+    }
+
+    #[test]
+    fn atmosphere_start_distance_moves_the_fog_out() {
+        use rbx_dom_weak::types::ContentId;
+        let fog_at = |start: Option<f32>| {
+            let mut atmos = InstanceBuilder::new("Atmosphere").with_property("Density", 0.5f32);
+            if let Some(s) = start {
+                atmos = atmos.with_property("StartDistance", s);
+            }
+            let dom = WeakDom::new(
+                InstanceBuilder::new("DataModel").with_child(
+                    InstanceBuilder::new("Lighting")
+                        .with_name("Lighting")
+                        .with_child(InstanceBuilder::new("Sky").with_property("SkyboxBk", ContentId::from("rbxassetid://1")))
+                        .with_child(atmos),
+                ),
+            );
+            let d = Document::from_play_dom(dom, "start".into());
+            let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(64.0, 64.0));
+            globals(&d, &Camera::default(), rect, 0, false, &[Vec3::ZERO; 6], &[Vec3::ZERO; 6]).globals.fog
+        };
+        // shader.wgsl fog_amount's Atmosphere branch.
+        let amount = |f: [f32; 4], d: f32| 1.0 - (f[0] - f[1] * d).exp2().clamp(0.0, 1.0);
+        let unset = fog_at(None);
+        assert_eq!(unset, fog_at(Some(0.0)), "an unset StartDistance is 0");
+        assert_eq!(unset[0], 0.0);
+        let start = fog_at(Some(250.0));
+        assert_eq!(start[1], unset[1], "Density sets the same falloff");
+        assert_eq!(amount(start, 200.0), 0.0, "no fog before the start");
+        for d in [260.0, 400.0, 1000.0] {
+            assert!((amount(start, d) - amount(unset, d - 250.0)).abs() < 1e-4, "fog past the start builds as from the camera ({d})");
+        }
+        assert_eq!(fog_at(Some(-30.0)), unset, "negative reads as 0");
+        assert_eq!(fog_at(Some(5.0e6)), fog_at(Some(mech::ATMOS_START_DISTANCE_MAX)), "capped at 100000");
     }
 
     #[test]

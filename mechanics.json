@@ -500,6 +500,13 @@
    "estimated": true
   },
   {
+   "name": "atmosphere start distance limit",
+   "group": "lighting",
+   "value": 100000,
+   "unit": "studs",
+   "source": "Roblox docs Atmosphere.StartDistance (Dec 2026): negative reads as 0, larger behaves as 100000"
+  },
+  {
    "name": "undo history",
    "group": "editing",
    "value": 500,

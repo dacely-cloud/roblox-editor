@@ -2020,6 +2020,11 @@ blue band over the horizon and the ground reads blue. Fitted on `atmos`
   its cube when FogParams.w is 0), visibility e^(−k·d), k = 0.149 ×
   Density^4.2 per stud. Offset, Haze and Decay changed nothing there; Glare
   needs the sun in view and isn't modelled.
+- Atmosphere.StartDistance (December 2026, `ATMOS_START_DISTANCE_MAX`):
+  the fog builds only past it, e^(−k·max(d − StartDistance, 0)), the same
+  curve from there as from the camera at 0. Negative reads as 0 and above
+  100,000 behaves as 100,000 (Roblox docs); clouds and the sky haze don't
+  use it. Not measured in Studio: the documented rule.
 - At night the moon (−sun direction, as GetMoonDirection) lights the scene
   at 0.03 × Brightness × N·L, tinted like the sun, fading in as the sun sinks
   0.1 below the horizon; it casts the shadows then.

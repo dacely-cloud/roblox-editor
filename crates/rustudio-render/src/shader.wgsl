@@ -517,7 +517,8 @@ fn under_water() -> bool {
 ///.
 fn fog_amount(d: f32) -> f32 {
     if (g.fog.z > 2.5) {
-        // Atmosphere: e^(−k·d), kept in exp2 form.
+        // Atmosphere: e^(−k·max(d − StartDistance, 0)), kept in exp2 form
+        // (fog.x = k·StartDistance; the clamp holds it clear before that).
         return 1.0 - clamp(exp2(g.fog.x - g.fog.y * d), 0.0, 1.0);
     }
     if (g.fog.z > 1.5) {

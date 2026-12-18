@@ -1,0 +1,1089 @@
+<roblox version="4">
+  <Item class="Workspace" referent="RBX0">
+    <Properties>
+      <string name="Name">Workspace</string>
+    </Properties>
+    <Item class="Part" referent="RBX1">
+      <Properties>
+        <string name="Name">Ground</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame"><X>0</X><Y>-1.5</Y><Z>-1400</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+        <Vector3 name="size"><X>1200</X><Y>1</Y><Z>3200</Z></Vector3>
+        <Color3uint8 name="Color3uint8">4286084720</Color3uint8>
+        <token name="Material">816</token>
+        <token name="TopSurface">0</token>
+        <token name="BottomSurface">0</token>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="RBX2">
+      <Properties>
+        <string name="Name">Road</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame"><X>0</X><Y>-0.5</Y><Z>-900</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+        <Vector3 name="size"><X>40</X><Y>1</Y><Z>2000</Z></Vector3>
+        <Color3uint8 name="Color3uint8">4282137664</Color3uint8>
+        <token name="Material">1376</token>
+        <token name="TopSurface">0</token>
+        <token name="BottomSurface">0</token>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="RBX3">
+      <Properties>
+        <string name="Name">WalkL</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame"><X>-26</X><Y>0</Y><Z>-900</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+        <Vector3 name="size"><X>12</X><Y>1.2</Y><Z>2000</Z></Vector3>
+        <Color3uint8 name="Color3uint8">4289372310</Color3uint8>
+        <token name="Material">816</token>
+        <token name="TopSurface">0</token>
+        <token name="BottomSurface">0</token>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="RBX4">
+      <Properties>
+        <string name="Name">WalkR</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame"><X>26</X><Y>0</Y><Z>-900</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+        <Vector3 name="size"><X>12</X><Y>1.2</Y><Z>2000</Z></Vector3>
+        <Color3uint8 name="Color3uint8">4289372310</Color3uint8>
+        <token name="Material">816</token>
+        <token name="TopSurface">0</token>
+        <token name="BottomSurface">0</token>
+      </Properties>
+    </Item>
+    <Item class="SpawnLocation" referent="RBX5">
+      <Properties>
+        <string name="Name">Spawn</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame"><X>0</X><Y>0.5</Y><Z>120</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+        <Vector3 name="size"><X>6</X><Y>1</Y><Z>6</Z></Vector3>
+        <Color3uint8 name="Color3uint8">4284111450</Color3uint8>
+        <token name="Material">256</token>
+        <token name="TopSurface">0</token>
+        <token name="BottomSurface">0</token>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="RBX6">
+      <Properties>
+        <string name="Name">B0</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame"><X>-47.0</X><Y>22.5</Y><Z>-25.0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+        <Vector3 name="size"><X>30</X><Y>45</Y><Z>28</Z></Vector3>
+        <Color3uint8 name="Color3uint8">4292004010</Color3uint8>
+        <token name="Material">848</token>
+        <token name="TopSurface">0</token>
+        <token name="BottomSurface">0</token>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="RBX7">
+      <Properties>
+        <string name="Name">B1</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame"><X>50.0</X><Y>15.0</Y><Z>-28.0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+        <Vector3 name="size"><X>36</X><Y>30</Y><Z>34</Z></Vector3>
+        <Color3uint8 name="Color3uint8">4291075182</Color3uint8>
+        <token name="Material">848</token>
+        <token name="TopSurface">0</token>
+        <token name="BottomSurface">0</token>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="RBX8">
+      <Properties>
+        <string name="Name">B2</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame"><X>-50.0</X><Y>15.0</Y><Z>-68.0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+        <Vector3 name="size"><X>36</X><Y>30</Y><Z>34</Z></Vector3>
+        <Color3uint8 name="Color3uint8">4286069810</Color3uint8>
+        <token name="Material">848</token>
+        <token name="TopSurface">0</token>
+        <token name="BottomSurface">0</token>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="RBX9">
+      <Properties>
+        <string name="Name">B3</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame"><X>50.0</X><Y>15.0</Y><Z>-68.0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+        <Vector3 name="size"><X>36</X><Y>30</Y><Z>34</Z></Vector3>
+        <Color3uint8 name="Color3uint8">4285434980</Color3uint8>
+        <token name="Material">848</token>
+        <token name="TopSurface">0</token>
+        <token name="BottomSurface">0</token>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="RBX10">
+      <Properties>
+        <string name="Name">B4</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame"><X>-44.0</X><Y>15.0</Y><Z>-102.0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+        <Vector3 name="size"><X>24</X><Y>30</Y><Z>22</Z></Vector3>
+        <Color3uint8 name="Color3uint8">4291075182</Color3uint8>
+        <token name="Material">848</token>
+        <token name="TopSurface">0</token>
+        <token name="BottomSurface">0</token>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="RBX11">
+      <Properties>
+        <string name="Name">B5</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame"><X>47.0</X><Y>40.0</Y><Z>-105.0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+        <Vector3 name="size"><X>30</X><Y>80</Y><Z>28</Z></Vector3>
+        <Color3uint8 name="Color3uint8">4291075182</Color3uint8>
+        <token name="Material">848</token>
+        <token name="TopSurface">0</token>
+        <token name="BottomSurface">0</token>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="RBX12">
+      <Properties>
+        <string name="Name">B6</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame"><X>-44.0</X><Y>15.0</Y><Z>-142.0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+        <Vector3 name="size"><X>24</X><Y>30</Y><Z>22</Z></Vector3>
+        <Color3uint8 name="Color3uint8">4285434980</Color3uint8>
+        <token name="Material">848</token>
+        <token name="TopSurface">0</token>
+        <token name="BottomSurface">0</token>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="RBX13">
+      <Properties>
+        <string name="Name">B7</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame"><X>47.0</X><Y>15.0</Y><Z>-145.0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+        <Vector3 name="size"><X>30</X><Y>30</Y><Z>28</Z></Vector3>
+        <Color3uint8 name="Color3uint8">4285434980</Color3uint8>
+        <token name="Material">848</token>
+        <token name="TopSurface">0</token>
+        <token name="BottomSurface">0</token>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="RBX14">
+      <Properties>
+        <string name="Name">B8</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame"><X>-44.0</X><Y>22.5</Y><Z>-182.0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+        <Vector3 name="size"><X>24</X><Y>45</Y><Z>22</Z></Vector3>
+        <Color3uint8 name="Color3uint8">4288698960</Color3uint8>
+        <token name="Material">848</token>
+        <token name="TopSurface">0</token>
+        <token name="BottomSurface">0</token>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="RBX15">
+      <Properties>
+        <string name="Name">B9</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame"><X>50.0</X><Y>15.0</Y><Z>-188.0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+        <Vector3 name="size"><X>36</X><Y>30</Y><Z>34</Z></Vector3>
+        <Color3uint8 name="Color3uint8">4285434980</Color3uint8>
+        <token name="Material">848</token>
+        <token name="TopSurface">0</token>
+        <token name="BottomSurface">0</token>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="RBX16">
+      <Properties>
+        <string name="Name">B10</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame"><X>-50.0</X><Y>40.0</Y><Z>-228.0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+        <Vector3 name="size"><X>36</X><Y>80</Y><Z>34</Z></Vector3>
+        <Color3uint8 name="Color3uint8">4291075182</Color3uint8>
+        <token name="Material">848</token>
+        <token name="TopSurface">0</token>
+        <token name="BottomSurface">0</token>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="RBX17">
+      <Properties>
+        <string name="Name">B11</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame"><X>44.0</X><Y>15.0</Y><Z>-222.0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+        <Vector3 name="size"><X>24</X><Y>30</Y><Z>22</Z></Vector3>
+        <Color3uint8 name="Color3uint8">4285434980</Color3uint8>
+        <token name="Material">848</token>
+        <token name="TopSurface">0</token>
+        <token name="BottomSurface">0</token>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="RBX18">
+      <Properties>
+        <string name="Name">B12</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame"><X>-44.0</X><Y>30.0</Y><Z>-262.0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+        <Vector3 name="size"><X>24</X><Y>60</Y><Z>22</Z></Vector3>
+        <Color3uint8 name="Color3uint8">4292004010</Color3uint8>
+        <token name="Material">848</token>
+        <token name="TopSurface">0</token>
+        <token name="BottomSurface">0</token>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="RBX19">
+      <Properties>
+        <string name="Name">B13</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame"><X>44.0</X><Y>15.0</Y><Z>-262.0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+        <Vector3 name="size"><X>24</X><Y>30</Y><Z>22</Z></Vector3>
+        <Color3uint8 name="Color3uint8">4285434980</Color3uint8>
+        <token name="Material">848</token>
+        <token name="TopSurface">0</token>
+        <token name="BottomSurface">0</token>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="RBX20">
+      <Properties>
+        <string name="Name">B14</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame"><X>-47.0</X><Y>22.5</Y><Z>-305.0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+        <Vector3 name="size"><X>30</X><Y>45</Y><Z>28</Z></Vector3>
+        <Color3uint8 name="Color3uint8">4291075182</Color3uint8>
+        <token name="Material">848</token>
+        <token name="TopSurface">0</token>
+        <token name="BottomSurface">0</token>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="RBX21">
+      <Properties>
+        <string name="Name">B15</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame"><X>50.0</X><Y>22.5</Y><Z>-308.0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+        <Vector3 name="size"><X>36</X><Y>45</Y><Z>34</Z></Vector3>
+        <Color3uint8 name="Color3uint8">4286069810</Color3uint8>
+        <token name="Material">848</token>
+        <token name="TopSurface">0</token>
+        <token name="BottomSurface">0</token>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="RBX22">
+      <Properties>
+        <string name="Name">B16</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame"><X>-44.0</X><Y>15.0</Y><Z>-342.0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+        <Vector3 name="size"><X>24</X><Y>30</Y><Z>22</Z></Vector3>
+        <Color3uint8 name="Color3uint8">4285434980</Color3uint8>
+        <token name="Material">848</token>
+        <token name="TopSurface">0</token>
+        <token name="BottomSurface">0</token>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="RBX23">
+      <Properties>
+        <string name="Name">B17</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame"><X>44.0</X><Y>22.5</Y><Z>-342.0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+        <Vector3 name="size"><X>24</X><Y>45</Y><Z>22</Z></Vector3>
+        <Color3uint8 name="Color3uint8">4292004010</Color3uint8>
+        <token name="Material">848</token>
+        <token name="TopSurface">0</token>
+        <token name="BottomSurface">0</token>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="RBX24">
+      <Properties>
+        <string name="Name">B18</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame"><X>-50.0</X><Y>40.0</Y><Z>-388.0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+        <Vector3 name="size"><X>36</X><Y>80</Y><Z>34</Z></Vector3>
+        <Color3uint8 name="Color3uint8">4286069810</Color3uint8>
+        <token name="Material">848</token>
+        <token name="TopSurface">0</token>
+        <token name="BottomSurface">0</token>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="RBX25">
+      <Properties>
+        <string name="Name">B19</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame"><X>47.0</X><Y>40.0</Y><Z>-385.0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+        <Vector3 name="size"><X>30</X><Y>80</Y><Z>28</Z></Vector3>
+        <Color3uint8 name="Color3uint8">4286069810</Color3uint8>
+        <token name="Material">848</token>
+        <token name="TopSurface">0</token>
+        <token name="BottomSurface">0</token>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="RBX26">
+      <Properties>
+        <string name="Name">B20</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame"><X>-47.0</X><Y>22.5</Y><Z>-425.0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+        <Vector3 name="size"><X>30</X><Y>45</Y><Z>28</Z></Vector3>
+        <Color3uint8 name="Color3uint8">4282805930</Color3uint8>
+        <token name="Material">848</token>
+        <token name="TopSurface">0</token>
+        <token name="BottomSurface">0</token>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="RBX27">
+      <Properties>
+        <string name="Name">B21</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame"><X>50.0</X><Y>22.5</Y><Z>-428.0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+        <Vector3 name="size"><X>36</X><Y>45</Y><Z>34</Z></Vector3>
+        <Color3uint8 name="Color3uint8">4291075182</Color3uint8>
+        <token name="Material">848</token>
+        <token name="TopSurface">0</token>
+        <token name="BottomSurface">0</token>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="RBX28">
+      <Properties>
+        <string name="Name">B22</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame"><X>-50.0</X><Y>30.0</Y><Z>-468.0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+        <Vector3 name="size"><X>36</X><Y>60</Y><Z>34</Z></Vector3>
+        <Color3uint8 name="Color3uint8">4285434980</Color3uint8>
+        <token name="Material">848</token>
+        <token name="TopSurface">0</token>
+        <token name="BottomSurface">0</token>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="RBX29">
+      <Properties>
+        <string name="Name">B23</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame"><X>47.0</X><Y>30.0</Y><Z>-465.0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+        <Vector3 name="size"><X>30</X><Y>60</Y><Z>28</Z></Vector3>
+        <Color3uint8 name="Color3uint8">4288698960</Color3uint8>
+        <token name="Material">848</token>
+        <token name="TopSurface">0</token>
+        <token name="BottomSurface">0</token>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="RBX30">
+      <Properties>
+        <string name="Name">B24</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame"><X>-47.0</X><Y>30.0</Y><Z>-505.0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+        <Vector3 name="size"><X>30</X><Y>60</Y><Z>28</Z></Vector3>
+        <Color3uint8 name="Color3uint8">4285434980</Color3uint8>
+        <token name="Material">848</token>
+        <token name="TopSurface">0</token>
+        <token name="BottomSurface">0</token>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="RBX31">
+      <Properties>
+        <string name="Name">B25</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame"><X>44.0</X><Y>15.0</Y><Z>-502.0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+        <Vector3 name="size"><X>24</X><Y>30</Y><Z>22</Z></Vector3>
+        <Color3uint8 name="Color3uint8">4285434980</Color3uint8>
+        <token name="Material">848</token>
+        <token name="TopSurface">0</token>
+        <token name="BottomSurface">0</token>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="RBX32">
+      <Properties>
+        <string name="Name">B26</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame"><X>-47.0</X><Y>22.5</Y><Z>-545.0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+        <Vector3 name="size"><X>30</X><Y>45</Y><Z>28</Z></Vector3>
+        <Color3uint8 name="Color3uint8">4286069810</Color3uint8>
+        <token name="Material">848</token>
+        <token name="TopSurface">0</token>
+        <token name="BottomSurface">0</token>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="RBX33">
+      <Properties>
+        <string name="Name">B27</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame"><X>44.0</X><Y>40.0</Y><Z>-542.0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+        <Vector3 name="size"><X>24</X><Y>80</Y><Z>22</Z></Vector3>
+        <Color3uint8 name="Color3uint8">4292004010</Color3uint8>
+        <token name="Material">848</token>
+        <token name="TopSurface">0</token>
+        <token name="BottomSurface">0</token>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="RBX34">
+      <Properties>
+        <string name="Name">B28</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame"><X>-44.0</X><Y>15.0</Y><Z>-582.0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+        <Vector3 name="size"><X>24</X><Y>30</Y><Z>22</Z></Vector3>
+        <Color3uint8 name="Color3uint8">4285434980</Color3uint8>
+        <token name="Material">848</token>
+        <token name="TopSurface">0</token>
+        <token name="BottomSurface">0</token>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="RBX35">
+      <Properties>
+        <string name="Name">B29</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame"><X>50.0</X><Y>30.0</Y><Z>-588.0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+        <Vector3 name="size"><X>36</X><Y>60</Y><Z>34</Z></Vector3>
+        <Color3uint8 name="Color3uint8">4286069810</Color3uint8>
+        <token name="Material">848</token>
+        <token name="TopSurface">0</token>
+        <token name="BottomSurface">0</token>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="RBX36">
+      <Properties>
+        <string name="Name">B30</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame"><X>-50.0</X><Y>30.0</Y><Z>-628.0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+        <Vector3 name="size"><X>36</X><Y>60</Y><Z>34</Z></Vector3>
+        <Color3uint8 name="Color3uint8">4285434980</Color3uint8>
+        <token name="Material">848</token>
+        <token name="TopSurface">0</token>
+        <token name="BottomSurface">0</token>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="RBX37">
+      <Properties>
+        <string name="Name">B31</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame"><X>47.0</X><Y>40.0</Y><Z>-625.0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+        <Vector3 name="size"><X>30</X><Y>80</Y><Z>28</Z></Vector3>
+        <Color3uint8 name="Color3uint8">4291075182</Color3uint8>
+        <token name="Material">848</token>
+        <token name="TopSurface">0</token>
+        <token name="BottomSurface">0</token>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="RBX38">
+      <Properties>
+        <string name="Name">B32</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame"><X>-44.0</X><Y>30.0</Y><Z>-662.0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+        <Vector3 name="size"><X>24</X><Y>60</Y><Z>22</Z></Vector3>
+        <Color3uint8 name="Color3uint8">4292004010</Color3uint8>
+        <token name="Material">848</token>
+        <token name="TopSurface">0</token>
+        <token name="BottomSurface">0</token>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="RBX39">
+      <Properties>
+        <string name="Name">B33</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame"><X>50.0</X><Y>15.0</Y><Z>-668.0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+        <Vector3 name="size"><X>36</X><Y>30</Y><Z>34</Z></Vector3>
+        <Color3uint8 name="Color3uint8">4291075182</Color3uint8>
+        <token name="Material">848</token>
+        <token name="TopSurface">0</token>
+        <token name="BottomSurface">0</token>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="RBX40">
+      <Properties>
+        <string name="Name">B34</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame"><X>-50.0</X><Y>30.0</Y><Z>-708.0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+        <Vector3 name="size"><X>36</X><Y>60</Y><Z>34</Z></Vector3>
+        <Color3uint8 name="Color3uint8">4288698960</Color3uint8>
+        <token name="Material">848</token>
+        <token name="TopSurface">0</token>
+        <token name="BottomSurface">0</token>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="RBX41">
+      <Properties>
+        <string name="Name">B35</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame"><X>50.0</X><Y>40.0</Y><Z>-708.0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+        <Vector3 name="size"><X>36</X><Y>80</Y><Z>34</Z></Vector3>
+        <Color3uint8 name="Color3uint8">4286069810</Color3uint8>
+        <token name="Material">848</token>
+        <token name="TopSurface">0</token>
+        <token name="BottomSurface">0</token>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="RBX42">
+      <Properties>
+        <string name="Name">B36</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame"><X>-50.0</X><Y>40.0</Y><Z>-748.0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+        <Vector3 name="size"><X>36</X><Y>80</Y><Z>34</Z></Vector3>
+        <Color3uint8 name="Color3uint8">4288698960</Color3uint8>
+        <token name="Material">848</token>
+        <token name="TopSurface">0</token>
+        <token name="BottomSurface">0</token>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="RBX43">
+      <Properties>
+        <string name="Name">B37</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame"><X>47.0</X><Y>15.0</Y><Z>-745.0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+        <Vector3 name="size"><X>30</X><Y>30</Y><Z>28</Z></Vector3>
+        <Color3uint8 name="Color3uint8">4292004010</Color3uint8>
+        <token name="Material">848</token>
+        <token name="TopSurface">0</token>
+        <token name="BottomSurface">0</token>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="RBX44">
+      <Properties>
+        <string name="Name">B38</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame"><X>-47.0</X><Y>22.5</Y><Z>-785.0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+        <Vector3 name="size"><X>30</X><Y>45</Y><Z>28</Z></Vector3>
+        <Color3uint8 name="Color3uint8">4285434980</Color3uint8>
+        <token name="Material">848</token>
+        <token name="TopSurface">0</token>
+        <token name="BottomSurface">0</token>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="RBX45">
+      <Properties>
+        <string name="Name">B39</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame"><X>44.0</X><Y>40.0</Y><Z>-782.0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+        <Vector3 name="size"><X>24</X><Y>80</Y><Z>22</Z></Vector3>
+        <Color3uint8 name="Color3uint8">4291075182</Color3uint8>
+        <token name="Material">848</token>
+        <token name="TopSurface">0</token>
+        <token name="BottomSurface">0</token>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="RBX46">
+      <Properties>
+        <string name="Name">B40</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame"><X>-44.0</X><Y>30.0</Y><Z>-822.0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+        <Vector3 name="size"><X>24</X><Y>60</Y><Z>22</Z></Vector3>
+        <Color3uint8 name="Color3uint8">4282805930</Color3uint8>
+        <token name="Material">848</token>
+        <token name="TopSurface">0</token>
+        <token name="BottomSurface">0</token>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="RBX47">
+      <Properties>
+        <string name="Name">B41</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame"><X>50.0</X><Y>22.5</Y><Z>-828.0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+        <Vector3 name="size"><X>36</X><Y>45</Y><Z>34</Z></Vector3>
+        <Color3uint8 name="Color3uint8">4292004010</Color3uint8>
+        <token name="Material">848</token>
+        <token name="TopSurface">0</token>
+        <token name="BottomSurface">0</token>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="RBX48">
+      <Properties>
+        <string name="Name">B42</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame"><X>-47.0</X><Y>40.0</Y><Z>-865.0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+        <Vector3 name="size"><X>30</X><Y>80</Y><Z>28</Z></Vector3>
+        <Color3uint8 name="Color3uint8">4291075182</Color3uint8>
+        <token name="Material">848</token>
+        <token name="TopSurface">0</token>
+        <token name="BottomSurface">0</token>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="RBX49">
+      <Properties>
+        <string name="Name">B43</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame"><X>44.0</X><Y>40.0</Y><Z>-862.0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+        <Vector3 name="size"><X>24</X><Y>80</Y><Z>22</Z></Vector3>
+        <Color3uint8 name="Color3uint8">4292004010</Color3uint8>
+        <token name="Material">848</token>
+        <token name="TopSurface">0</token>
+        <token name="BottomSurface">0</token>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="RBX50">
+      <Properties>
+        <string name="Name">B44</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame"><X>-50.0</X><Y>30.0</Y><Z>-908.0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+        <Vector3 name="size"><X>36</X><Y>60</Y><Z>34</Z></Vector3>
+        <Color3uint8 name="Color3uint8">4282805930</Color3uint8>
+        <token name="Material">848</token>
+        <token name="TopSurface">0</token>
+        <token name="BottomSurface">0</token>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="RBX51">
+      <Properties>
+        <string name="Name">B45</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame"><X>47.0</X><Y>30.0</Y><Z>-905.0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+        <Vector3 name="size"><X>30</X><Y>60</Y><Z>28</Z></Vector3>
+        <Color3uint8 name="Color3uint8">4288698960</Color3uint8>
+        <token name="Material">848</token>
+        <token name="TopSurface">0</token>
+        <token name="BottomSurface">0</token>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="RBX52">
+      <Properties>
+        <string name="Name">B46</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame"><X>-47.0</X><Y>30.0</Y><Z>-945.0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+        <Vector3 name="size"><X>30</X><Y>60</Y><Z>28</Z></Vector3>
+        <Color3uint8 name="Color3uint8">4288698960</Color3uint8>
+        <token name="Material">848</token>
+        <token name="TopSurface">0</token>
+        <token name="BottomSurface">0</token>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="RBX53">
+      <Properties>
+        <string name="Name">B47</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame"><X>47.0</X><Y>22.5</Y><Z>-945.0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+        <Vector3 name="size"><X>30</X><Y>45</Y><Z>28</Z></Vector3>
+        <Color3uint8 name="Color3uint8">4282805930</Color3uint8>
+        <token name="Material">848</token>
+        <token name="TopSurface">0</token>
+        <token name="BottomSurface">0</token>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="RBX54">
+      <Properties>
+        <string name="Name">B48</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame"><X>-44.0</X><Y>22.5</Y><Z>-982.0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+        <Vector3 name="size"><X>24</X><Y>45</Y><Z>22</Z></Vector3>
+        <Color3uint8 name="Color3uint8">4282805930</Color3uint8>
+        <token name="Material">848</token>
+        <token name="TopSurface">0</token>
+        <token name="BottomSurface">0</token>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="RBX55">
+      <Properties>
+        <string name="Name">B49</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame"><X>44.0</X><Y>22.5</Y><Z>-982.0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+        <Vector3 name="size"><X>24</X><Y>45</Y><Z>22</Z></Vector3>
+        <Color3uint8 name="Color3uint8">4291075182</Color3uint8>
+        <token name="Material">848</token>
+        <token name="TopSurface">0</token>
+        <token name="BottomSurface">0</token>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="RBX56">
+      <Properties>
+        <string name="Name">B50</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame"><X>-47.0</X><Y>22.5</Y><Z>-1025.0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+        <Vector3 name="size"><X>30</X><Y>45</Y><Z>28</Z></Vector3>
+        <Color3uint8 name="Color3uint8">4286069810</Color3uint8>
+        <token name="Material">848</token>
+        <token name="TopSurface">0</token>
+        <token name="BottomSurface">0</token>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="RBX57">
+      <Properties>
+        <string name="Name">B51</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame"><X>47.0</X><Y>15.0</Y><Z>-1025.0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+        <Vector3 name="size"><X>30</X><Y>30</Y><Z>28</Z></Vector3>
+        <Color3uint8 name="Color3uint8">4282805930</Color3uint8>
+        <token name="Material">848</token>
+        <token name="TopSurface">0</token>
+        <token name="BottomSurface">0</token>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="RBX58">
+      <Properties>
+        <string name="Name">B52</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame"><X>-47.0</X><Y>30.0</Y><Z>-1065.0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+        <Vector3 name="size"><X>30</X><Y>60</Y><Z>28</Z></Vector3>
+        <Color3uint8 name="Color3uint8">4285434980</Color3uint8>
+        <token name="Material">848</token>
+        <token name="TopSurface">0</token>
+        <token name="BottomSurface">0</token>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="RBX59">
+      <Properties>
+        <string name="Name">B53</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame"><X>50.0</X><Y>30.0</Y><Z>-1068.0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+        <Vector3 name="size"><X>36</X><Y>60</Y><Z>34</Z></Vector3>
+        <Color3uint8 name="Color3uint8">4282805930</Color3uint8>
+        <token name="Material">848</token>
+        <token name="TopSurface">0</token>
+        <token name="BottomSurface">0</token>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="RBX60">
+      <Properties>
+        <string name="Name">B54</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame"><X>-50.0</X><Y>15.0</Y><Z>-1108.0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+        <Vector3 name="size"><X>36</X><Y>30</Y><Z>34</Z></Vector3>
+        <Color3uint8 name="Color3uint8">4292004010</Color3uint8>
+        <token name="Material">848</token>
+        <token name="TopSurface">0</token>
+        <token name="BottomSurface">0</token>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="RBX61">
+      <Properties>
+        <string name="Name">B55</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame"><X>50.0</X><Y>40.0</Y><Z>-1108.0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+        <Vector3 name="size"><X>36</X><Y>80</Y><Z>34</Z></Vector3>
+        <Color3uint8 name="Color3uint8">4292004010</Color3uint8>
+        <token name="Material">848</token>
+        <token name="TopSurface">0</token>
+        <token name="BottomSurface">0</token>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="RBX62">
+      <Properties>
+        <string name="Name">B56</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame"><X>-47.0</X><Y>40.0</Y><Z>-1145.0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+        <Vector3 name="size"><X>30</X><Y>80</Y><Z>28</Z></Vector3>
+        <Color3uint8 name="Color3uint8">4291075182</Color3uint8>
+        <token name="Material">848</token>
+        <token name="TopSurface">0</token>
+        <token name="BottomSurface">0</token>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="RBX63">
+      <Properties>
+        <string name="Name">B57</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame"><X>47.0</X><Y>40.0</Y><Z>-1145.0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+        <Vector3 name="size"><X>30</X><Y>80</Y><Z>28</Z></Vector3>
+        <Color3uint8 name="Color3uint8">4291075182</Color3uint8>
+        <token name="Material">848</token>
+        <token name="TopSurface">0</token>
+        <token name="BottomSurface">0</token>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="RBX64">
+      <Properties>
+        <string name="Name">B58</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame"><X>-44.0</X><Y>15.0</Y><Z>-1182.0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+        <Vector3 name="size"><X>24</X><Y>30</Y><Z>22</Z></Vector3>
+        <Color3uint8 name="Color3uint8">4282805930</Color3uint8>
+        <token name="Material">848</token>
+        <token name="TopSurface">0</token>
+        <token name="BottomSurface">0</token>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="RBX65">
+      <Properties>
+        <string name="Name">B59</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame"><X>47.0</X><Y>22.5</Y><Z>-1185.0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+        <Vector3 name="size"><X>30</X><Y>45</Y><Z>28</Z></Vector3>
+        <Color3uint8 name="Color3uint8">4291075182</Color3uint8>
+        <token name="Material">848</token>
+        <token name="TopSurface">0</token>
+        <token name="BottomSurface">0</token>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="RBX66">
+      <Properties>
+        <string name="Name">B60</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame"><X>-47.0</X><Y>15.0</Y><Z>-1225.0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+        <Vector3 name="size"><X>30</X><Y>30</Y><Z>28</Z></Vector3>
+        <Color3uint8 name="Color3uint8">4291075182</Color3uint8>
+        <token name="Material">848</token>
+        <token name="TopSurface">0</token>
+        <token name="BottomSurface">0</token>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="RBX67">
+      <Properties>
+        <string name="Name">B61</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame"><X>44.0</X><Y>22.5</Y><Z>-1222.0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+        <Vector3 name="size"><X>24</X><Y>45</Y><Z>22</Z></Vector3>
+        <Color3uint8 name="Color3uint8">4285434980</Color3uint8>
+        <token name="Material">848</token>
+        <token name="TopSurface">0</token>
+        <token name="BottomSurface">0</token>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="RBX68">
+      <Properties>
+        <string name="Name">B62</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame"><X>-44.0</X><Y>30.0</Y><Z>-1262.0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+        <Vector3 name="size"><X>24</X><Y>60</Y><Z>22</Z></Vector3>
+        <Color3uint8 name="Color3uint8">4285434980</Color3uint8>
+        <token name="Material">848</token>
+        <token name="TopSurface">0</token>
+        <token name="BottomSurface">0</token>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="RBX69">
+      <Properties>
+        <string name="Name">B63</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame"><X>44.0</X><Y>15.0</Y><Z>-1262.0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+        <Vector3 name="size"><X>24</X><Y>30</Y><Z>22</Z></Vector3>
+        <Color3uint8 name="Color3uint8">4282805930</Color3uint8>
+        <token name="Material">848</token>
+        <token name="TopSurface">0</token>
+        <token name="BottomSurface">0</token>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="RBX70">
+      <Properties>
+        <string name="Name">B64</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame"><X>-50.0</X><Y>40.0</Y><Z>-1308.0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+        <Vector3 name="size"><X>36</X><Y>80</Y><Z>34</Z></Vector3>
+        <Color3uint8 name="Color3uint8">4282805930</Color3uint8>
+        <token name="Material">848</token>
+        <token name="TopSurface">0</token>
+        <token name="BottomSurface">0</token>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="RBX71">
+      <Properties>
+        <string name="Name">B65</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame"><X>50.0</X><Y>30.0</Y><Z>-1308.0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+        <Vector3 name="size"><X>36</X><Y>60</Y><Z>34</Z></Vector3>
+        <Color3uint8 name="Color3uint8">4286069810</Color3uint8>
+        <token name="Material">848</token>
+        <token name="TopSurface">0</token>
+        <token name="BottomSurface">0</token>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="RBX72">
+      <Properties>
+        <string name="Name">B66</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame"><X>-50.0</X><Y>30.0</Y><Z>-1348.0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+        <Vector3 name="size"><X>36</X><Y>60</Y><Z>34</Z></Vector3>
+        <Color3uint8 name="Color3uint8">4292004010</Color3uint8>
+        <token name="Material">848</token>
+        <token name="TopSurface">0</token>
+        <token name="BottomSurface">0</token>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="RBX73">
+      <Properties>
+        <string name="Name">B67</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame"><X>44.0</X><Y>15.0</Y><Z>-1342.0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+        <Vector3 name="size"><X>24</X><Y>30</Y><Z>22</Z></Vector3>
+        <Color3uint8 name="Color3uint8">4292004010</Color3uint8>
+        <token name="Material">848</token>
+        <token name="TopSurface">0</token>
+        <token name="BottomSurface">0</token>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="RBX74">
+      <Properties>
+        <string name="Name">B68</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame"><X>-47.0</X><Y>40.0</Y><Z>-1385.0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+        <Vector3 name="size"><X>30</X><Y>80</Y><Z>28</Z></Vector3>
+        <Color3uint8 name="Color3uint8">4292004010</Color3uint8>
+        <token name="Material">848</token>
+        <token name="TopSurface">0</token>
+        <token name="BottomSurface">0</token>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="RBX75">
+      <Properties>
+        <string name="Name">B69</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame"><X>47.0</X><Y>15.0</Y><Z>-1385.0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+        <Vector3 name="size"><X>30</X><Y>30</Y><Z>28</Z></Vector3>
+        <Color3uint8 name="Color3uint8">4282805930</Color3uint8>
+        <token name="Material">848</token>
+        <token name="TopSurface">0</token>
+        <token name="BottomSurface">0</token>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="RBX76">
+      <Properties>
+        <string name="Name">B70</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame"><X>-44.0</X><Y>30.0</Y><Z>-1422.0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+        <Vector3 name="size"><X>24</X><Y>60</Y><Z>22</Z></Vector3>
+        <Color3uint8 name="Color3uint8">4288698960</Color3uint8>
+        <token name="Material">848</token>
+        <token name="TopSurface">0</token>
+        <token name="BottomSurface">0</token>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="RBX77">
+      <Properties>
+        <string name="Name">B71</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame"><X>47.0</X><Y>40.0</Y><Z>-1425.0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+        <Vector3 name="size"><X>30</X><Y>80</Y><Z>28</Z></Vector3>
+        <Color3uint8 name="Color3uint8">4288698960</Color3uint8>
+        <token name="Material">848</token>
+        <token name="TopSurface">0</token>
+        <token name="BottomSurface">0</token>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="RBX78">
+      <Properties>
+        <string name="Name">B72</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame"><X>-44.0</X><Y>15.0</Y><Z>-1462.0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+        <Vector3 name="size"><X>24</X><Y>30</Y><Z>22</Z></Vector3>
+        <Color3uint8 name="Color3uint8">4282805930</Color3uint8>
+        <token name="Material">848</token>
+        <token name="TopSurface">0</token>
+        <token name="BottomSurface">0</token>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="RBX79">
+      <Properties>
+        <string name="Name">B73</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame"><X>50.0</X><Y>30.0</Y><Z>-1468.0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+        <Vector3 name="size"><X>36</X><Y>60</Y><Z>34</Z></Vector3>
+        <Color3uint8 name="Color3uint8">4282805930</Color3uint8>
+        <token name="Material">848</token>
+        <token name="TopSurface">0</token>
+        <token name="BottomSurface">0</token>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="RBX80">
+      <Properties>
+        <string name="Name">B74</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame"><X>-50.0</X><Y>15.0</Y><Z>-1508.0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+        <Vector3 name="size"><X>36</X><Y>30</Y><Z>34</Z></Vector3>
+        <Color3uint8 name="Color3uint8">4285434980</Color3uint8>
+        <token name="Material">848</token>
+        <token name="TopSurface">0</token>
+        <token name="BottomSurface">0</token>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="RBX81">
+      <Properties>
+        <string name="Name">B75</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame"><X>47.0</X><Y>15.0</Y><Z>-1505.0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+        <Vector3 name="size"><X>30</X><Y>30</Y><Z>28</Z></Vector3>
+        <Color3uint8 name="Color3uint8">4288698960</Color3uint8>
+        <token name="Material">848</token>
+        <token name="TopSurface">0</token>
+        <token name="BottomSurface">0</token>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="RBX82">
+      <Properties>
+        <string name="Name">B76</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame"><X>-47.0</X><Y>30.0</Y><Z>-1545.0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+        <Vector3 name="size"><X>30</X><Y>60</Y><Z>28</Z></Vector3>
+        <Color3uint8 name="Color3uint8">4282805930</Color3uint8>
+        <token name="Material">848</token>
+        <token name="TopSurface">0</token>
+        <token name="BottomSurface">0</token>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="RBX83">
+      <Properties>
+        <string name="Name">B77</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame"><X>47.0</X><Y>22.5</Y><Z>-1545.0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+        <Vector3 name="size"><X>30</X><Y>45</Y><Z>28</Z></Vector3>
+        <Color3uint8 name="Color3uint8">4285434980</Color3uint8>
+        <token name="Material">848</token>
+        <token name="TopSurface">0</token>
+        <token name="BottomSurface">0</token>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="RBX84">
+      <Properties>
+        <string name="Name">B78</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame"><X>-50.0</X><Y>30.0</Y><Z>-1588.0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+        <Vector3 name="size"><X>36</X><Y>60</Y><Z>34</Z></Vector3>
+        <Color3uint8 name="Color3uint8">4288698960</Color3uint8>
+        <token name="Material">848</token>
+        <token name="TopSurface">0</token>
+        <token name="BottomSurface">0</token>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="RBX85">
+      <Properties>
+        <string name="Name">B79</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame"><X>44.0</X><Y>22.5</Y><Z>-1582.0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+        <Vector3 name="size"><X>24</X><Y>45</Y><Z>22</Z></Vector3>
+        <Color3uint8 name="Color3uint8">4282805930</Color3uint8>
+        <token name="Material">848</token>
+        <token name="TopSurface">0</token>
+        <token name="BottomSurface">0</token>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="RBX86">
+      <Properties>
+        <string name="Name">Tower0</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame"><X>-60</X><Y>130.0</Y><Z>-2200</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+        <Vector3 name="size"><X>70</X><Y>260</Y><Z>70</Z></Vector3>
+        <Color3uint8 name="Color3uint8">4291335860</Color3uint8>
+        <token name="Material">256</token>
+        <token name="TopSurface">0</token>
+        <token name="BottomSurface">0</token>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="RBX87">
+      <Properties>
+        <string name="Name">Tower1</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame"><X>80</X><Y>170.0</Y><Z>-2600</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+        <Vector3 name="size"><X>70</X><Y>340</Y><Z>70</Z></Vector3>
+        <Color3uint8 name="Color3uint8">4291335860</Color3uint8>
+        <token name="Material">256</token>
+        <token name="TopSurface">0</token>
+        <token name="BottomSurface">0</token>
+      </Properties>
+    </Item>
+    <Item class="Part" referent="RBX88">
+      <Properties>
+        <string name="Name">Tower2</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame"><X>-20</X><Y>150.0</Y><Z>-3000</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+        <Vector3 name="size"><X>70</X><Y>300</Y><Z>70</Z></Vector3>
+        <Color3uint8 name="Color3uint8">4291335860</Color3uint8>
+        <token name="Material">256</token>
+        <token name="TopSurface">0</token>
+        <token name="BottomSurface">0</token>
+      </Properties>
+    </Item>
+  </Item>
+  <Item class="Lighting" referent="RBX89">
+    <Properties>
+      <string name="Name">Lighting</string>
+      <float name="ClockTime">17.2</float>
+      <float name="Brightness">2</float>
+      <Color3 name="OutdoorAmbient"><R>0.55</R><G>0.5</G><B>0.5</B></Color3>
+      <token name="Technology">4</token>
+    </Properties>
+    <Item class="Sky" referent="RBX90">
+      <Properties>
+        <string name="Name">Sky</string>
+      </Properties>
+    </Item>
+    <Item class="Atmosphere" referent="RBX91">
+      <Properties>
+        <string name="Name">Atmosphere</string>
+        <float name="Density">0.42</float>
+        <float name="Offset">0.2</float>
+        <Color3 name="Color"><R>0.9</R><G>0.78</G><B>0.76</B></Color3>
+        <Color3 name="Decay"><R>0.42</R><G>0.44</G><B>0.5</B></Color3>
+        <float name="Glare">0</float>
+        <float name="Haze">1.2</float>
+        <float name="StartDistance">250.0</float>
+      </Properties>
+    </Item>
+  </Item>
+</roblox>

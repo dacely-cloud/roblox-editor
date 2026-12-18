@@ -207,6 +207,7 @@ pub const ATMOS_T_EPS: f32 = 0.001; // AdvSkyFS: t = exp2(fogOffset.x / (this + 
 pub const ATMOS_DECAY_LIN: f32 = 4.0; // glare exponent per channel = exp2((1 − Decay)² + this·(1 − Decay)) − 1
 pub const ATMOS_FOG_DENSITY_K: f32 = 0.1; // part fog with an Atmosphere: FogParams.z = −0.14427·clamp(Density,0,1)^4, i.e. visibility = e^(−this·Density⁴·studs)
 pub const ATMOS_FOG_DENSITY_POW: f32 = 4.0;
+pub const ATMOS_START_DISTANCE_MAX: f32 = 100_000.0; // Atmosphere.StartDistance (studs): fog accumulates only past it; negative reads as 0, above this behaves as this (Roblox docs, Atmosphere.StartDistance, Dec 2026)
 pub const ATMOS_FOG_MIP: f32 = 5.0; // fog colour = the sky cube along the view ray at mip max(Offset, visibility) × this (DefaultUnified*FS)
 pub const ATMOS_ENV_CUBE_LEVELS: f32 = 8.0; // mips of Studio's prefiltered sky cube the fog reads (estimated: 128 px); rustudio's skybox has more, so the fog lod is offset by the difference
 pub const ENV_PREFILTER_SIZE: u32 = 128; // the face size of that cube (2^(ATMOS_ENV_CUBE_LEVELS − 1)): render::cube_mips GGX-filters the sky's levels below it (Studio's FastConvolutionPS)
