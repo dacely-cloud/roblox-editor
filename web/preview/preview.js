@@ -241,18 +241,27 @@ async function framePlayer(canvas, {bindings, wasm, decoder, decoders, desktop, 
     still();
     return delta;
   };
-  installPointerLock(canvas, (x, y) => { turned = [turned[0] + x, turned[1] + y]; }, still);
-  canvas.addEventListener('webglcontextlost', on.gpuLost, {once: true});
+  const ended = new AbortController();
+  installPointerLock(canvas, (x, y) => { turned = [turned[0] + x, turned[1] + y]; }, still, ended.signal);
+  // Told once, and never about a player that was shut down on purpose or never started.
+  let started = false;
+  const lost = () => {
+    if (ended.signal.aborted) return;
+    ended.abort();
+    if (started) on.gpuLost();
+  };
+  canvas.addEventListener('webglcontextlost', lost);
   const player = new Preview();
   let renderer;
   function destroy() {
+    ended.abort();
     pool?.stop();
     player.destroy();
     player.free();
   }
-  await player.start(canvas, {
+  const hooks = {
     checkAdapter(backend, name, cpu, deviceLost) {
-      if (backend === 'webgpu') deviceLost.then(on.gpuLost, on.gpuLost);
+      if (backend === 'webgpu') deviceLost.then(lost, lost);
       if (desktop && !hardwareAdapter(backend, name, cpu, navigator.platform)) {
         on.refused();
         return false;
@@ -268,7 +277,15 @@ async function framePlayer(canvas, {bindings, wasm, decoder, decoders, desktop, 
     output: (lines, cleared) => on.output({lines, cleared}),
     framePresent: on.frame,
     quality: (level, smoothing) => on.quality({level, smoothing}),
-  }, touch);
+  };
+  try {
+    await player.start(canvas, hooks, touch);
+    if (ended.signal.aborted) throw new Error('The GPU went away while the player started');
+    started = true;
+  } catch (error) {
+    destroy();
+    throw error;
+  }
   return {
     renderer,
     load: async (name, bytes, assetReplies) => player.load(name, new Uint8Array(bytes), assetReplies),
@@ -284,6 +301,30 @@ async function framePlayer(canvas, {bindings, wasm, decoder, decoders, desktop, 
     quality: async level => player.set_quality(level),
     destroy,
   };
+}
+
+// Chrome refuses WebGL for about two minutes to a document that was open during
+// two GPU crashes. It allows a new document, which Retry makes, at once.
+function graphicsBlocked() {
+  const probe = document.createElement('canvas');
+  let blocked = false;
+  probe.addEventListener('webglcontextcreationerror', ({statusMessage}) => { blocked = /blocked/i.test(statusMessage); });
+  probe.getContext('webgl2')?.getExtension('WEBGL_lose_context')?.loseContext();
+  return blocked;
+}
+
+// Runs `open` again for as long as a browser takes to bring its GPU process back.
+// Until then it refuses every new canvas.
+async function afterGpuRestart(open) {
+  for (const wait of [500, 1500, 4000]) {
+    try {
+      return await open();
+    } catch (error) {
+      if (graphicsBlocked()) throw error;
+      await new Promise(resolve => setTimeout(resolve, wait));
+    }
+  }
+  return open();
 }
 
 // A website can also supply the pinned runtime over a private port in an
@@ -331,7 +372,9 @@ async function boot(origin, isolated) {
     failed = true;
     audio.close();
   }
-  const lostGpu = () => fail('GPU connection lost. Retry to reload the preview.');
+  const lostGpu = () => fail(graphicsBlocked()
+    ? 'Your browser paused 3D graphics after the GPU crashed twice. Retry to reopen the place.'
+    : 'GPU connection lost. Retry to reload the preview.');
   const crash = () => fail('Playtest interrupted. Reopen the preview to retry.');
   window.addEventListener('error', crash);
   window.addEventListener('unhandledrejection', crash);
@@ -346,7 +389,8 @@ async function boot(origin, isolated) {
     const coarse = matchMedia('(pointer: coarse)').matches;
     const touch = touchPrimary(navigator, coarse);
     if (touch) document.body.classList.add('touch');
-    const given = {working: false, place: null, assets: [], playing: false, quality: null};
+    // What the game was given, to open the place again if it loses the GPU.
+    const given = {place: null, assets: [], playing: false, quality: null, losses: 0, lostAt: 0};
     const options = {
       bindings, wasm, desktop, touch, audio,
       decoder: glue && glue + decodeWorkerBody,
@@ -384,10 +428,14 @@ async function boot(origin, isolated) {
       canvas = fresh;
       return framePlayer(canvas, options);
     };
-    // What a worker's game was given, to open the place again if it loses the GPU.
-    async function reopen() {
+    async function reopen(lost) {
       const focused = document.hasFocus() && document.activeElement !== document.body;
-      const next = await inPage();
+      try {
+        (await lost)?.destroy();
+      } catch {
+        // A player without its GPU may not shut down cleanly.
+      }
+      const next = await afterGpuRestart(inPage);
       if (given.place) {
         const {name, bytes, assetReplies} = given.place;
         await next.load(name, await bytes.arrayBuffer(), assetReplies);
@@ -399,22 +447,26 @@ async function boot(origin, isolated) {
       return next;
     }
     async function recover() {
-      if (failed || !given.working) return lostGpu();
-      given.working = false;
+      // A machine that keeps losing its GPU gets the message instead of another try.
+      const now = performance.now();
+      given.losses = now - given.lostAt < 60_000 ? given.losses + 1 : 1;
+      given.lostAt = now;
+      if (failed || !player || given.losses > 3) return lostGpu();
       audio.stopAll();
       status.textContent = 'Reopening the place…';
-      player = reopen();
+      const attempt = reopen(player);
+      player = attempt;
       try {
-        const next = await player;
+        const next = await attempt;
         if (failed) next.destroy();
-        else status.textContent = '';
+        else if (player === attempt) status.textContent = '';
       } catch {
-        lostGpu();
+        if (player === attempt) lostGpu();
       }
     }
-    let player = await backgroundPlayer(canvas, options);
+    let player;
+    player = await backgroundPlayer(canvas, options);
     if (failed) return player?.destroy();
-    given.working = !!player;
     player ??= await inPage();
     if (desktop && !player.renderer) {
       player.destroy();
@@ -435,7 +487,7 @@ async function boot(origin, isolated) {
           opened = true;
           reportFrames = data.frames === true;
           const assetReplies = data.assetReplies === true;
-          if (given.working) given.place = {name: data.name, bytes: new Blob([data.bytes]), assetReplies};
+          given.place = {name: data.name, bytes: new Blob([data.bytes]), assetReplies};
           await (await player).load(data.name, data.bytes, assetReplies);
           loaded = true;
           if (!failed) status.textContent = '';
@@ -449,7 +501,7 @@ async function boot(origin, isolated) {
           // before acknowledging so the next key goes to the game.
           canvas.focus({preventScroll: true});
           try {
-            if (given.working) given.assets.push({count: data.count, bytes: new Blob([data.bytes])});
+            given.assets.push({count: data.count, bytes: new Blob([data.bytes])});
             await (await player).addAssets(data.count, data.bytes);
           } catch {
             return reply('assetsRejected');

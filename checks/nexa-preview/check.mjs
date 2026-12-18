@@ -26,9 +26,9 @@ const model = /^rbxm/i.test(extension);
 const gpu = process.env.PREVIEW_GPU;
 const hardware = gpu === 'hardware';
 const lossBackend = process.env.PREVIEW_GPU_LOSS;
-const loseContext = lossBackend === 'webgl2' || lossBackend === 'webgpu';
+const loseContext = ['webgl2', 'webgpu', 'process'].includes(lossBackend);
 if (lossBackend !== undefined) {
-  assert.ok(loseContext && gpu !== 'reject-software', 'Specify webgl2 or webgpu for PREVIEW_GPU_LOSS with a playable browser');
+  assert.ok(loseContext && gpu !== 'reject-software', 'Specify webgl2, webgpu or process for PREVIEW_GPU_LOSS with a playable browser');
 }
 const desktop = !loseContext && (hardware || gpu === 'reject-software');
 const script = await readFile(new URL('preview.js', base), 'utf8');
@@ -233,18 +233,35 @@ async function verify(browser, host, origin) {
     assert.doesNotMatch(device.auxAttributes.glRenderer, /swiftshader|llvmpipe|software/i);
     console.log('Hardware renderer:', renderer ?? '', device.auxAttributes.glRenderer);
   }
+  // Evaluates beside the player, in its worker or in the page.
+  const beside = worker => async expression => {
+    const frame = worker ? undefined : contexts.findLast(context => context.origin === origin && context.auxData.isDefault).id;
+    const {result, exceptionDetails} = await send('Runtime.evaluate',
+      {expression, contextId: frame, returnByValue: true, awaitPromise: true}, worker?.sessionId ?? sessionId);
+    if (exceptionDetails) throw new Error(exceptionDetails.exception?.description ?? exceptionDetails.text);
+    return result.value;
+  };
   if (renderer === 'webgpu' && !loseContext) {
-    const frame = player ? undefined : contexts.findLast(context => context.origin === origin && context.auxData.isDefault).id;
-    inPlayer = async expression => {
-      const {result, exceptionDetails} = await send('Runtime.evaluate',
-        {expression, contextId: frame, returnByValue: true, awaitPromise: true}, player?.sessionId ?? sessionId);
-      if (exceptionDetails) throw new Error(exceptionDetails.exception?.description ?? exceptionDetails.text);
-      return result.value;
-    };
+    inPlayer = beside(player);
     await inPlayer(keepFrames);
   }
+  // A player that lost its GPU draws in the page from then on, with what the browser still has.
+  async function watchReopened() {
+    const page = beside();
+    const backend = await page("document.querySelector('canvas').getContext('webgl2') ? 'webgl2' : 'webgpu'");
+    inPlayer = backend === 'webgpu' ? page : undefined;
+    if (inPlayer && !await page('!!self.keptFrame')) await page(keepFrames);
+    return backend;
+  }
   // Takes the GPU away from the running player.
-  async function loseGpu() {
+  async function loseGpu(inWorker = !!player) {
+    if (lossBackend === 'process') {
+      // End the GPU process of the browser this check started, as a driver crash does.
+      const {processInfo} = await send('SystemInfo.getProcessInfo');
+      const {id} = processInfo.find(({type}) => type === 'GPU');
+      process.kill(id);
+      return;
+    }
     const lose = `async function () {
       const gl = this.getContext('webgl2');
       if (gl) {
@@ -270,7 +287,7 @@ async function verify(browser, host, origin) {
         awaitPromise: true,
       });
     }
-    const {result} = await (player
+    const {result} = await (inWorker
       ? send('Runtime.evaluate', {expression: `(${lose}).call(self.checkedCanvas)`, awaitPromise: true}, player.sessionId)
       : loseInFrame());
     assert.equal(result.value, lossBackend, 'Expected to lose the active presentation backend');
@@ -282,6 +299,7 @@ async function verify(browser, host, origin) {
     await loseGpu();
     await expect('loaded');
     await command('play', 'playing');
+    await watchReopened();
     assert.ok(await hasPart(await playingFrame()), 'The place must run after losing the GPU while it loaded');
     console.log('Website opened and ran the place after losing', lossBackend, 'while it loaded.');
     return;
@@ -307,25 +325,49 @@ async function verify(browser, host, origin) {
     await command('play', 'playing');
     for (let i = 0; i < 40 && !await evaluate('window.framesRendered'); i++) await pause(250);
     assert.ok(await evaluate('window.framesRendered'), 'Expected a viewport report before losing the device');
-    await loseGpu();
-    await pause(1200);
-    if (player) {
-      // The page takes over and plays on. Nobody has to press Retry.
+    // The page takes over and plays on, three times over. Nobody has to press Retry.
+    for (let loss = 1; loss <= 3; loss++) {
+      await loseGpu(player && loss === 1);
+      await pause(1200);
+      if (lossBackend === 'process' && loss > 1) {
+        // Chrome may refuse this document any more graphics. Then the player has to say so, and Retry has to work.
+        for (let waited = 0; waited < 3000 && !await evaluate('window.messages.length'); waited += 100) await pause(100);
+        const [told] = await evaluate('window.messages');
+        if (told) {
+          assert.equal(told.message, 'Your browser paused 3D graphics after the GPU crashed twice. Retry to reopen the place.');
+          await evaluate("window.messages = []; document.querySelector('iframe').src += ''");
+          await expect('ready');
+          await command('load', 'loaded');
+          await command('play', 'playing');
+          await evaluate('window.framesRendered = 0');
+          for (let waited = 0; await evaluate('window.framesRendered') < 2; waited += 100) {
+            assert.ok(waited < 20_000, 'Retry must bring the place back');
+            await pause(100);
+          }
+          console.log(`Loss ${loss}: Chrome paused 3D graphics, the player said so, and Retry played the place again.`);
+          return;
+        }
+      }
       await evaluate('window.framesRendered = 0');
       for (let waited = 0; await evaluate('window.framesRendered') < 2; waited += 100) {
-        assert.ok(waited < 20_000, 'The page must take over from a worker that lost the GPU');
+        assert.ok(waited < 20_000, 'The page must reopen the place after loss ' + loss);
+        const told = await evaluate('window.messages');
+        assert.equal(told.length, 0, `After loss ${loss}: ${JSON.stringify(told)}`);
         await pause(100);
       }
-      assert.deepEqual(await evaluate('window.messages'), []);
+      const backend = await watchReopened();
+      assert.ok(await hasPart(await playingFrame()), `The place must run again on ${backend} after loss ${loss}`);
+      console.log(`Loss ${loss}: the place runs again on ${backend}.`);
       await command('stop', 'stopped');
       await command('play', 'playing');
-      console.log('Website reopened the place by itself after losing', lossBackend, 'during Play.');
-      return;
     }
+    console.log('Website reopened the place by itself after losing', lossBackend, 'three times during Play.');
+    await loseGpu(false);
+    await pause(1200);
     const events = await evaluate('window.messages');
     assert.deepEqual(events.map(event => event.type), ['error']);
     assert.match(events[0].message, /GPU connection lost/);
-    console.log('Website reported a single', lossBackend, 'failure during Play.');
+    console.log('A fourth loss ended the preview with one message.');
     return;
   }
   if (String(fixture).endsWith('opening.rbxlx')) {

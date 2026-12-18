@@ -12,6 +12,8 @@ export const keepFrames = `(() => {
     const shape = this.getConfiguration();
     if (!(shape.usage & GPUTextureUsage.COPY_SRC)) this.configure({...shape, usage: shape.usage | GPUTextureUsage.COPY_SRC});
     drawing = getCurrentTexture.call(this);
+    // A player that reopened after losing its GPU draws with another device.
+    if (kept.device !== shape.device) kept.texture = undefined;
     kept.device = shape.device;
     queueMicrotask(() => { drawing = null; });
     return drawing;

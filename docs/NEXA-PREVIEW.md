@@ -96,9 +96,12 @@ worker without the page's WebGPU hands the player back to the page.
 
 Browsers that cannot draw from a worker run the same player in the page, as
 does one whose worker finds no usable GPU or does not answer in 10 seconds.
-If the GPU goes away under a running worker, the page opens the place again,
-adds its assets and returns to Play if the game was playing. A second loss,
-or one in the page, ends the preview with a message.
+If the GPU goes away, the page opens the place again, adds its assets and
+returns to Play if the game was playing. It waits for the browser's GPU process
+to come back, up to six seconds. A fourth loss within a minute of the last one
+ends the preview with a message. So does Chrome's pause: it refuses WebGL for
+about two minutes to a document that was open during two GPU crashes, and the
+message asks for Retry, because a new frame is allowed at once.
 WebKit browsers always use the page: WebKitGTK 2.52 with AllowWebGLInWorkers
 on aborts its web process during Play, which would close the embedding page.
 Loading can then hold the page for a moment. `PREVIEW_THREAD=frame` makes the
@@ -109,8 +112,9 @@ PREVIEW_GPU=hardware node checks/nexa-preview/check.mjs checks/nexa-preview/typi
 PREVIEW_GPU=hardware PREVIEW_THREAD=frame node checks/nexa-preview/check.mjs checks/nexa-preview/typing.rbxlx
 ```
 
-Set `PREVIEW_GPU_LOSS=webgl2` or `webgpu` to take the GPU away during Play,
-and add `PREVIEW_GPU_LOSS_AT=load` to do it while the place opens.
+Set `PREVIEW_GPU_LOSS=webgl2` or `webgpu` to take the GPU away during Play, or
+`process` to end the test browser's own GPU process. Each repeats it. For the
+first two, add `PREVIEW_GPU_LOSS_AT=load` to do it while the place opens.
 
 Headless Chrome on Linux leaves a WebGPU canvas out of screenshots, so with
 WebGPU the check reads each frame back from the player's own device.
@@ -150,8 +154,9 @@ When `ready.frames` is true, the host may request `frames: true` on load.
 During Play the viewport reports `{type: "frame"}` about once every two seconds.
 Pause any timeout while the tab is hidden or the player is outside the viewport.
 Chat offers a retry after 12 visible seconds without a report. Losing the WebGL
-context or WebGPU device ends the session with a single error. Recreate the
-frame and reload the attachment to play again.
+context or WebGPU device reopens the place. When that is not possible the
+session ends with a single error. Recreate the frame and reload the attachment
+to play again.
 
 Wait for each reply before the next command. A session ending inside the game
 also sends `stopped`. Accepted formats are .rbxl, .rbxlx, .rbxm and .rbxmx up to 32 MiB. Binary
