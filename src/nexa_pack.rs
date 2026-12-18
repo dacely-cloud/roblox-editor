@@ -17,10 +17,9 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use roblox_editor_core::doc::{DocKind, Document};
-use roblox_editor_core::embedded_assets::pack::{self, Options, Source, SourceKind};
+use roblox_editor_core::embedded_assets::pack::{self, Input, Options, Source, SourceKind, Spill};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 
 const REQUEST_BYTES: usize = 4 * 1024 * 1024;
 /// Largest input place, and largest place this writes.
@@ -69,7 +68,8 @@ fn place_path(path: &Path) -> Result<bool, String> {
     }
 }
 
-fn read_file(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
+/// The size of a regular file at an absolute path, if it is at most `limit`.
+fn file_size(path: &Path, limit: u64) -> Result<u64, String> {
     if !path.is_absolute() {
         return Err(format!("{}: use absolute file paths", path.display()));
     }
@@ -77,7 +77,12 @@ fn read_file(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
     if !metadata.is_file() || metadata.len() > limit {
         return Err(format!("{}: expected a regular file of at most {} MiB", path.display(), limit >> 20));
     }
-    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    Ok(metadata.len())
+}
+
+fn read_file(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
+    let size = file_size(path, limit)?;
+    let mut bytes = Vec::with_capacity(size as usize);
     File::open(path)
         .and_then(|f| f.take(limit + 1).read_to_end(&mut bytes))
         .map_err(|e| format!("{}: {e}", path.display()))?;
@@ -89,18 +94,45 @@ fn read_file(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
 
 /// Writes next to `path` and renames, so a failure never leaves half a file.
 fn save(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    commit(path, |f| f.write_all(bytes).map_err(|e| e.to_string()))
+}
+
+/// Opens a temporary file next to `path`, lets `write` fill it, syncs and
+/// renames it to `path`, and removes it on any failure.
+fn commit(path: &Path, write: impl FnOnce(&mut File) -> Result<(), String>) -> Result<(), String> {
     let tmp = path.with_file_name(format!(".nexa-pack-{}.tmp", std::process::id()));
     let result = File::options()
         .create_new(true)
         .write(true)
         .open(&tmp)
-        .and_then(|mut f| f.write_all(bytes).and_then(|_| f.sync_data()))
-        .and_then(|_| fs::rename(&tmp, path));
+        .map_err(|e| e.to_string())
+        .and_then(|mut f| write(&mut f).and_then(|_| f.sync_data().map_err(|e| e.to_string())))
+        .and_then(|_| fs::rename(&tmp, path).map_err(|e| e.to_string()));
     if let Err(e) = result {
         let _ = fs::remove_file(&tmp);
         return Err(format!("{}: {e}", path.display()));
     }
     Ok(())
+}
+
+/// Streams the encoded place with its spilled scripts into `path`, refusing a
+/// place over `limit` bytes.
+fn write_out(path: &Path, encoded: &[u8], xml: bool, spill: &Spill, limit: usize) -> Result<u64, String> {
+    let mut written = 0;
+    commit(path, |f| {
+        let mut out = io::BufWriter::with_capacity(1 << 20, f);
+        written = pack::write_place(encoded, xml, spill, &mut out)?;
+        out.flush().map_err(|e| e.to_string())?;
+        if written > limit as u64 {
+            return Err(format!(
+                "the packed place would be {} MiB, over the {} MiB limit; use smaller textures (maxSize) for some assets",
+                written >> 20,
+                limit >> 20
+            ));
+        }
+        Ok(())
+    })?;
+    Ok(written)
 }
 
 const PLUGIN_FILE: &str = "NexaAssetPreview.rbxmx";
@@ -267,6 +299,8 @@ fn stored_zip(files: &[(&str, &[u8])]) -> Vec<u8> {
     out
 }
 
+/// Checks each asset and its file without reading it: the packer reads one file
+/// at a time while it writes, so the files never sit in memory together.
 fn sources(assets: Vec<Asset>) -> Result<Vec<Source>, String> {
     if assets.len() > MAX_ASSETS {
         return Err(format!("At most {MAX_ASSETS} assets"));
@@ -289,13 +323,12 @@ fn sources(assets: Vec<Asset>) -> Result<Vec<Source>, String> {
                 return Err(format!("Asset {id}: maxSize is 256, 512, 1024, 2048 or 4096"));
             }
         }
-        let bytes = read_file(&asset.path, ASSET_BYTES)?;
-        total += bytes.len() as u64;
+        total += file_size(&asset.path, ASSET_BYTES)?;
         if total > TOTAL_ASSET_BYTES {
             return Err(format!("Assets exceed {} MiB together", TOTAL_ASSET_BYTES >> 20));
         }
-        let sha256 = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
-        out.push(Source { id, kind, bytes, sha256, priority: asset.priority, max_size: asset.max_size });
+        let input = Input::File { path: asset.path, limit: ASSET_BYTES };
+        out.push(Source { id, kind, input, priority: asset.priority, max_size: asset.max_size });
     }
     Ok(out)
 }
@@ -318,16 +351,12 @@ fn execute(req: Request) -> Result<Value, String> {
     let sources = sources(req.assets)?;
     let title = req.input.file_name().unwrap_or_default().to_string_lossy().into_owned();
     let mut doc = Document::from_place_bytes_owned(input, title)?;
-    let report = pack::pack(&mut doc.dom, sources, &Options { loader: req.loader, texture_tier: tier })?;
-    let bytes = doc.encode_all(xml)?;
-    if bytes.len() > OUTPUT_BYTES {
-        return Err(format!(
-            "The packed place would be {} MiB, over the {} MiB limit; use smaller textures (maxSize) for some assets",
-            bytes.len() >> 20,
-            OUTPUT_BYTES >> 20
-        ));
-    }
-    save(&req.output, &bytes)?;
+    let folder = req.output.parent().ok_or("output has no folder")?;
+    let spill = Spill::create(folder)?;
+    let report = pack::pack(&mut doc.dom, sources, &Options { loader: req.loader, texture_tier: tier }, Some(&spill))?;
+    let encoded = doc.encode_all(xml)?;
+    drop(doc);
+    let output_bytes = write_out(&req.output, &encoded, xml, &spill, OUTPUT_BYTES)?;
     if let Some(kit) = &req.kit {
         let readme = readme(&req.output, &report);
         save(kit, &stored_zip(&[(PLUGIN_FILE, &pack::plugin_model()?), ("README.txt", readme.as_bytes())]))?;
@@ -335,7 +364,7 @@ fn execute(req: Request) -> Result<Value, String> {
     Ok(json!({
         "ok": true,
         "inputBytes": input_bytes,
-        "outputBytes": bytes.len(),
+        "outputBytes": output_bytes,
         "milliseconds": started.elapsed().as_millis() as u64,
         "assets": report.assets,
         "missing": report.missing,

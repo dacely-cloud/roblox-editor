@@ -1,11 +1,24 @@
 //! Writes the store (see the parent module) into a place.
+//!
+//! A few workers read and encode one source file each at a time, and with a
+//! [`Spill`] every module's text goes to a file at once, so memory stays
+//! bounded whatever the game's size.
 
+mod spill;
+
+pub use spill::{write_place, Spill};
 use super::{base64_encode, block, number, stores, text, Block, LOADER_ATTRIBUTE, SCHEMA, SOUND_STORE, STORE};
 use rbx_dom_weak::{
     types::{Attributes, Ref, Variant},
     InstanceBuilder, WeakDom,
 };
+use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::io::Read;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 /// Base64 characters per string literal in a module's Source.
 const PIECE: usize = 1_000_000;
@@ -55,13 +68,35 @@ impl SourceKind {
     }
 }
 
+/// Where a source's bytes are. A file is read only when a worker takes it.
+pub enum Input {
+    Bytes(Vec<u8>),
+    /// An absolute path and the most bytes the file may have.
+    File { path: PathBuf, limit: u64 },
+}
+
+impl Input {
+    fn read(&self) -> Result<Cow<'_, [u8]>, String> {
+        let (path, limit) = match self {
+            Self::Bytes(bytes) => return Ok(Cow::Borrowed(bytes)),
+            Self::File { path, limit } => (path, *limit),
+        };
+        let mut bytes = Vec::new();
+        std::fs::File::open(path)
+            .and_then(|f| f.take(limit + 1).read_to_end(&mut bytes))
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        if bytes.len() as u64 > limit {
+            return Err(format!("{}: larger than {} MiB", path.display(), limit >> 20));
+        }
+        Ok(Cow::Owned(bytes))
+    }
+}
+
 /// One asset to store.
 pub struct Source {
     pub id: u64,
     pub kind: SourceKind,
-    pub bytes: Vec<u8>,
-    /// Hex sha256 of `bytes`; equal values let a repack keep a module.
-    pub sha256: String,
+    pub input: Input,
     /// Upgrade order on capable devices: 0 normal, 1 first.
     pub priority: u8,
     /// Largest side any device may use (and the file keeps).
@@ -237,9 +272,13 @@ fn attributes(pairs: &[(&str, Variant)]) -> Attributes {
     a
 }
 
-fn module(name: &str, pairs: &[(&str, Variant)], payload: &[u8]) -> Result<(InstanceBuilder, usize), String> {
+fn module(name: &str, pairs: &[(&str, Variant)], payload: &[u8], spill: Option<&Spill>) -> Result<(InstanceBuilder, usize), String> {
     let source = source_text(payload)?;
     let stored = source.len();
+    let source = match spill {
+        Some(spill) => spill.put(&source)?,
+        None => source,
+    };
     let mut pairs = pairs.to_vec();
     pairs.push(("Bytes", Variant::Float64(payload.len() as f64)));
     let builder = InstanceBuilder::new("ModuleScript")
@@ -302,8 +341,15 @@ struct Built {
     packed: Packed,
 }
 
-fn build_image(source: &Source, uses: Option<&Vec<Role>>) -> Result<Built, String> {
-    let decoded = image::load_from_memory(&source.bytes).map_err(|e| format!("image {}: {e}", source.id))?.to_rgba8();
+/// A source's bytes once read, with their hex sha256; equal hashes let a
+/// repack keep a module.
+struct Loaded<'a> {
+    bytes: Cow<'a, [u8]>,
+    sha256: String,
+}
+
+fn build_image(source: &Source, data: &Loaded, uses: Option<&Vec<Role>>, spill: Option<&Spill>) -> Result<Built, String> {
+    let decoded = image::load_from_memory(&data.bytes).map_err(|e| format!("image {}: {e}", source.id))?.to_rgba8();
     let role = uses
         .and_then(|roles| roles.iter().copied().max())
         .unwrap_or(if source.kind == SourceKind::Sprite { Role::Ui } else { Role::Color });
@@ -317,12 +363,12 @@ fn build_image(source: &Source, uses: Option<&Vec<Role>>) -> Result<Built, Strin
         ("Width", Variant::Float64(w as f64)),
         ("Height", Variant::Float64(h as f64)),
         ("Priority", Variant::Float64(source.priority as f64)),
-        ("Sha256", Variant::String(source.sha256.clone())),
+        ("Sha256", Variant::String(data.sha256.clone())),
     ];
     if let Some(max) = source.max_size {
         pairs.push(("MaxSize", Variant::Float64(max as f64)));
     }
-    let (mut top, mut stored) = module(&source.id.to_string(), &pairs, &encode_image(format, &image))?;
+    let (mut top, mut stored) = module(&source.id.to_string(), &pairs, &encode_image(format, &image), spill)?;
     let mut copies = 0;
     if role != Role::Ui {
         let mut level = image;
@@ -338,6 +384,7 @@ fn build_image(source: &Source, uses: Option<&Vec<Role>>) -> Result<Built, Strin
                     ("Height", Variant::Float64(lh as f64)),
                 ],
                 &encode_image(format, &level),
+                spill,
             )?;
             stored += size;
             top = top.with_child(copy);
@@ -402,32 +449,32 @@ fn file_mesh(mesh: &crate::mesh::MeshData) -> Vec<u8> {
     out
 }
 
-fn build(source: &Source, uses: Option<&Vec<Role>>) -> Result<Built, String> {
+fn build(source: &Source, data: &Loaded, uses: Option<&Vec<Role>>, spill: Option<&Spill>) -> Result<Built, String> {
     let mut triangles = None;
     let mut converted: Option<Vec<u8>> = None;
     let format = match source.kind {
-        SourceKind::Texture | SourceKind::Sprite => return build_image(source, uses),
+        SourceKind::Texture | SourceKind::Sprite => return build_image(source, data, uses, spill),
         SourceKind::Mesh => {
-            let mesh = crate::mesh::parse(&source.bytes).map_err(|e| format!("mesh {}: {e}", source.id))?;
+            let mesh = crate::mesh::parse(&data.bytes).map_err(|e| format!("mesh {}: {e}", source.id))?;
             triangles = Some((mesh.positions.len() / 3) as u32);
-            if !loader_reads(&source.bytes) && mesh.skin.is_none() {
+            if !loader_reads(&data.bytes) && mesh.skin.is_none() {
                 converted = Some(file_mesh(&mesh));
             }
             "mesh"
         }
-        SourceKind::Sound => sound_format(&source.bytes).map_err(|e| format!("sound {}: {e}", source.id))?,
+        SourceKind::Sound => sound_format(&data.bytes).map_err(|e| format!("sound {}: {e}", source.id))?,
     };
-    let payload = converted.as_deref().unwrap_or(&source.bytes);
+    let payload = converted.as_deref().unwrap_or(&data.bytes);
     let kind = source.kind.name();
     let mut attrs = vec![
         ("Kind", Variant::String(kind.into())),
         ("Format", Variant::String(format.into())),
-        ("Sha256", Variant::String(source.sha256.clone())),
+        ("Sha256", Variant::String(data.sha256.clone())),
     ];
     if let Some(t) = triangles {
         attrs.push(("Triangles", Variant::Float64(t as f64)));
     }
-    let (module, stored) = module(&source.id.to_string(), &attrs, payload)?;
+    let (module, stored) = module(&source.id.to_string(), &attrs, payload, spill)?;
     Ok(Built {
         module,
         packed: Packed {
@@ -447,18 +494,74 @@ fn build(source: &Source, uses: Option<&Vec<Role>>) -> Result<Built, String> {
 
 /// A module of the input store that a repack may keep: same file, same
 /// settings, readable.
-fn reusable(dom: &WeakDom, module: Ref, source: &Source) -> bool {
+fn reusable(dom: &WeakDom, module: Ref, source: &Source, sha256: &str) -> bool {
     let Some(m) = dom.get_by_ref(module) else { return false };
-    text(m, "Sha256") == Some(source.sha256.as_str())
+    text(m, "Sha256") == Some(sha256)
         && text(m, "Kind") == Some(source.kind.name())
         && number(m, "MaxSize").map(|v| v as u32) == source.max_size
         && number(m, "Priority").unwrap_or(0.0) as u8 == source.priority
         && super::payload(m).is_ok()
 }
 
+/// Reads and builds one source, or `None` when the input store's module for
+/// it can stay.
+fn work(dom: &WeakDom, source: &Source, old: Option<Ref>, uses: Option<&Vec<Role>>, spill: Option<&Spill>) -> Result<Option<Built>, String> {
+    let bytes = source.input.read()?;
+    let sha256 = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect::<String>();
+    if old.is_some_and(|m| reusable(dom, m, source, &sha256)) {
+        return Ok(None);
+    }
+    build(source, &Loaded { bytes, sha256 }, uses, spill).map(Some)
+}
+
+/// Builds every source on a few workers, each taking the next source when it
+/// is done, so only that many are in memory at once.
+fn build_all(
+    dom: &WeakDom,
+    sources: &[Source],
+    old: &HashMap<u64, Ref>,
+    uses: &HashMap<u64, Vec<Role>>,
+    spill: Option<&Spill>,
+) -> Vec<Result<Option<Built>, String>> {
+    let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 8);
+    let next = AtomicUsize::new(0);
+    let results: Mutex<Vec<Option<Result<Option<Built>, String>>>> = Mutex::new((0..sources.len()).map(|_| None).collect());
+    std::thread::scope(|scope| {
+        for _ in 0..workers.min(sources.len()) {
+            scope.spawn(|| loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some(source) = sources.get(i) else { break };
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    work(dom, source, old.get(&source.id).copied(), uses.get(&source.id), spill)
+                }))
+                .unwrap_or_else(|_| Err(format!("asset {}: the encoder failed", source.id)));
+                if let Ok(mut all) = results.lock() {
+                    all[i] = Some(result);
+                }
+            });
+        }
+    });
+    let all = results.into_inner().unwrap_or_default();
+    all.into_iter().map(|r| r.unwrap_or_else(|| Err("an encoder stopped".into()))).collect()
+}
+
+/// Moves a kept module's text (and its copies') into the spill.
+fn spill_kept(dom: &mut WeakDom, module: Ref, spill: &Spill) -> Result<(), String> {
+    let mut refs = vec![module];
+    refs.extend(dom.get_by_ref(module).map(|m| m.children().to_vec()).unwrap_or_default());
+    for r in refs {
+        let Some(inst) = dom.get_by_ref_mut(r) else { continue };
+        if let Some(Variant::String(text)) = inst.properties.get_mut(&"Source".into()) {
+            *text = spill.put(text)?;
+        }
+    }
+    Ok(())
+}
+
 /// Replaces the place's store with `sources` (keeping unchanged modules) and
-/// installs the loader scripts.
-pub fn pack(dom: &mut WeakDom, sources: Vec<Source>, options: &Options) -> Result<Report, String> {
+/// installs the loader scripts. With a `spill`, modules hold markers that
+/// [`write_place`] replaces with their text.
+pub fn pack(dom: &mut WeakDom, sources: Vec<Source>, options: &Options, spill: Option<&Spill>) -> Result<Report, String> {
     let old_stores = stores(dom);
     let skip: HashSet<Ref> = old_stores.iter().copied().collect();
     let uses = references(dom, &skip);
@@ -478,18 +581,7 @@ pub fn pack(dom: &mut WeakDom, sources: Vec<Source>, options: &Options) -> Resul
 
     let mut seen = HashSet::new();
     let sources: Vec<Source> = sources.into_iter().filter(|s| seen.insert(s.id)).collect();
-    let keep: Vec<bool> = sources.iter().map(|s| old.get(&s.id).is_some_and(|&m| reusable(dom, m, s))).collect();
-    let built: Vec<Result<Option<Built>, String>> = std::thread::scope(|scope| {
-        let handles: Vec<_> = sources
-            .iter()
-            .zip(&keep)
-            .map(|(s, &keep)| {
-                let uses = uses.get(&s.id);
-                scope.spawn(move || if keep { Ok(None) } else { build(s, uses).map(Some) })
-            })
-            .collect();
-        handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("encoder panicked".into()))).collect()
-    });
+    let built = build_all(dom, &sources, &old, &uses, spill);
 
     let folder = |name: &str, tier: Option<u32>| {
         let mut pairs = vec![("Schema", Variant::String(SCHEMA.into()))];
@@ -520,6 +612,9 @@ pub fn pack(dom: &mut WeakDom, sources: Vec<Source>, options: &Options) -> Resul
             None => {
                 let m = old[&source.id];
                 dom.transfer_within(m, parent);
+                if let Some(spill) = spill {
+                    spill_kept(dom, m, spill)?;
+                }
                 let inst = dom.get_by_ref(m).ok_or("lost a kept module")?;
                 report.assets.push(Packed {
                     id: source.id.to_string(),
@@ -633,8 +728,7 @@ mod tests {
     }
 
     fn source(id: u64, kind: SourceKind, bytes: Vec<u8>) -> Source {
-        let sha256 = format!("{:x}", bytes.len() as u64 * 31 + id % 97);
-        Source { id, kind, bytes, sha256, priority: 0, max_size: None }
+        Source { id, kind, input: Input::Bytes(bytes), priority: 0, max_size: None }
     }
 
     fn place() -> WeakDom {
@@ -669,7 +763,7 @@ mod tests {
             source(IMAGE, SourceKind::Texture, png(128, 64)),
             source(SOUND, SourceKind::Sound, sound.clone()),
         ];
-        let report = pack(&mut dom, sources, &Options::default()).unwrap();
+        let report = pack(&mut dom, sources, &Options::default(), None).unwrap();
         assert_eq!(report.missing, vec![ABSENT.to_string()]);
         assert!(report.dropped.is_empty());
         assert!(report.heavy.is_empty());
@@ -699,9 +793,9 @@ mod tests {
     fn repack_reuses_unchanged_modules() {
         let mut dom = place();
         let first = vec![source(MESH, SourceKind::Mesh, mesh(1)), source(SOUND, SourceKind::Sound, wav())];
-        pack(&mut dom, first, &Options::default()).unwrap();
+        pack(&mut dom, first, &Options::default(), None).unwrap();
         let again = vec![source(MESH, SourceKind::Mesh, mesh(1))];
-        let report = pack(&mut dom, again, &Options::default()).unwrap();
+        let report = pack(&mut dom, again, &Options::default(), None).unwrap();
         assert!(report.assets.iter().all(|a| a.reused));
         assert_eq!(report.assets[0].triangles, Some(1));
         assert_eq!(report.dropped, vec![SOUND.to_string()]);
@@ -712,8 +806,56 @@ mod tests {
     #[test]
     fn heavy_meshes_are_reported() {
         let mut dom = place();
-        let report = pack(&mut dom, vec![source(MESH, SourceKind::Mesh, mesh(MAX_TRIANGLES + 1))], &Options::default()).unwrap();
+        let report = pack(&mut dom, vec![source(MESH, SourceKind::Mesh, mesh(MAX_TRIANGLES + 1))], &Options::default(), None).unwrap();
         assert_eq!(report.heavy, vec![MESH.to_string()]);
+    }
+
+    /// Encodes `dom` as a binary or XML place with its spilled text put back.
+    fn written(dom: &WeakDom, xml: bool, spill: &Spill) -> Vec<u8> {
+        let mut encoded = Vec::new();
+        if xml {
+            rbx_xml::to_writer_default(&mut encoded, dom, dom.root().children()).unwrap();
+        } else {
+            rbx_binary::to_writer(&mut encoded, dom, dom.root().children()).unwrap();
+        }
+        let mut out = Vec::new();
+        let length = write_place(&encoded, xml, spill, &mut out).unwrap();
+        assert_eq!(length, out.len() as u64);
+        out
+    }
+
+    /// A spilled pack, and a spilled repack that keeps every module, write
+    /// binary and XML places holding the same files as an in-memory pack.
+    #[test]
+    fn spilled_pack_writes_the_same_store() {
+        let sources = || {
+            vec![
+                source(MESH, SourceKind::Mesh, mesh(2)),
+                source(IMAGE, SourceKind::Texture, png(1024, 512)),
+                source(SOUND, SourceKind::Sound, wav()),
+            ]
+        };
+        let mut plain = place();
+        pack(&mut plain, sources(), &Options::default(), None).unwrap();
+        let expected: Vec<(u64, Vec<u8>)> = entries(&plain).iter().map(|e| (e.id, asset_bytes(e).unwrap())).collect();
+        for xml in [false, true] {
+            let spill = Spill::create(&std::env::temp_dir()).unwrap();
+            let mut dom = place();
+            pack(&mut dom, sources(), &Options::default(), Some(&spill)).unwrap();
+            let loaded = crate::doc::Document::decode(&written(&dom, xml, &spill)).unwrap();
+            let found: Vec<(u64, Vec<u8>)> = entries(&loaded).iter().map(|e| (e.id, asset_bytes(e).unwrap())).collect();
+            assert_eq!(found, expected);
+            let copies = entries(&loaded).iter().find(|e| e.id == IMAGE).map(|e| e.module.children().len());
+            assert_eq!(copies, Some(1));
+
+            let again = Spill::create(&std::env::temp_dir()).unwrap();
+            let mut repacked = loaded;
+            let report = pack(&mut repacked, sources(), &Options::default(), Some(&again)).unwrap();
+            assert!(report.assets.iter().all(|a| a.reused));
+            let loaded = crate::doc::Document::decode(&written(&repacked, xml, &again)).unwrap();
+            let found: Vec<(u64, Vec<u8>)> = entries(&loaded).iter().map(|e| (e.id, asset_bytes(e).unwrap())).collect();
+            assert_eq!(found, expected);
+        }
     }
 
     fn stored_bytes(dom: &WeakDom) -> Vec<u8> {
@@ -727,7 +869,7 @@ mod tests {
     fn obj_meshes_are_stored_as_file_mesh() {
         let obj = b"v 0 0 0\nv 1 0 0\nv 0 1 0\nv 1 1 0\nvt 0 0\nvt 1 0\nvt 0 1\nvt 1 1\nf 1/1 2/2 3/3\nf 2/2 4/4 3/3\n".to_vec();
         let mut dom = place();
-        let report = pack(&mut dom, vec![source(MESH, SourceKind::Mesh, obj.clone())], &Options::default()).unwrap();
+        let report = pack(&mut dom, vec![source(MESH, SourceKind::Mesh, obj.clone())], &Options::default(), None).unwrap();
         assert_eq!(report.assets[0].triangles, Some(2));
         let stored = stored_bytes(&dom);
         assert!(loader_reads(&stored));
@@ -740,7 +882,7 @@ mod tests {
         assert_eq!(a.normals, b.normals);
         let mut dom = place();
         let v2 = mesh(3);
-        pack(&mut dom, vec![source(MESH, SourceKind::Mesh, v2.clone())], &Options::default()).unwrap();
+        pack(&mut dom, vec![source(MESH, SourceKind::Mesh, v2.clone())], &Options::default(), None).unwrap();
         assert_eq!(stored_bytes(&dom), v2);
     }
 }
