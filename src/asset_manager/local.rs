@@ -3,12 +3,12 @@
 use super::{natural_cmp, Action, AssetKind, AssetManager, Scope, SortBy, SortDir, ViewMode};
 use crate::app::{Editor, Tab};
 use egui::{Color32, Rect, Vec2};
-use rustudio_account::{cloud::UploadedAsset, CloudApi, Endpoints};
-use rustudio_core::{
+use roblox_editor_account::{cloud::UploadedAsset, CloudApi, Endpoints};
+use roblox_editor_core::{
     doc::Document,
     local_assets::{self, Kind, LocalAsset, NativeMesh, Upload},
 };
-use rustudio_engine::theme;
+use roblox_editor_engine::theme;
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
@@ -276,7 +276,7 @@ impl Editor {
     pub(crate) fn open_local_assets(&mut self) {
         self.asset_manager.navigate(Scope::Local);
         self.asset_manager.query.clear();
-        if rustudio_core::rustudio_settings::mobile_ui() {
+        if roblox_editor_core::roblox_editor_settings::mobile_ui() {
             self.mobile_open_drawer(crate::mobile_ui::MobileDrawer::Assets);
         } else {
             self.ui.panel_requests.push((Tab::AssetManager, Some(true)));
@@ -448,7 +448,7 @@ fn details(row: &LocalAsset) -> String {
 // inserting temporary instances, loading sibling files or contacting Roblox.
 fn mesh_preview(bytes: &[u8]) -> Option<egui::ColorImage> {
     use glam::{Quat, Vec3};
-    let mesh = rustudio_core::mesh::parse(bytes).ok()?;
+    let mesh = roblox_editor_core::mesh::parse(bytes).ok()?;
     let view = Quat::from_rotation_x(-0.35) * Quat::from_rotation_y(-0.55);
     let center = (mesh.min + mesh.max) * 0.5;
     let radius = mesh.positions.iter().map(|p| p.distance(center)).fold(0.0, f32::max);
@@ -501,7 +501,7 @@ fn thumbnail(row: &LocalAsset) -> Option<egui::ColorImage> {
     if row.kind == Ok(Kind::Mesh) {
         return mesh_preview(&bytes);
     }
-    let img = rustudio_core::texture::decode(&bytes).ok()?;
+    let img = roblox_editor_core::texture::decode(&bytes).ok()?;
     let raw = image::RgbaImage::from_raw(img.width, img.height, img.pixels)?;
     let small = image::DynamicImage::ImageRgba8(raw).thumbnail(180, 180).to_rgba8();
     Some(egui::ColorImage::from_rgba_unmultiplied(
@@ -774,7 +774,7 @@ impl AssetManager {
                                 Color32::WHITE,
                             );
                         } else {
-                            rustudio_engine::ti::paint(
+                            roblox_editor_engine::ti::paint(
                                 ui.painter(),
                                 if grid {
                                     Rect::from_center_size(icon.center(), Vec2::splat(32.))
@@ -802,7 +802,7 @@ impl AssetManager {
                                 egui::StrokeKind::Inside,
                             );
                             if selected {
-                                rustudio_engine::ti::paint(ui.painter(), box_rect, "check", fg);
+                                roblox_editor_engine::ti::paint(ui.painter(), box_rect, "check", fg);
                             }
                         }
                         let err = row.kind.as_ref().err().or_else(|| local.errors.get(row.key()));
@@ -940,14 +940,14 @@ fn label(row: &LocalAsset) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rustudio_core::asset_import::{import_local_bytes, TargetKind};
+    use roblox_editor_core::asset_import::{import_local_bytes, TargetKind};
 
     fn fixture() -> (Document, AssetManager) {
         let mut doc = Document::new_place();
         for (name, bytes) in [
             ("A.wav", b"RIFF1234WAVE".as_slice()),
             ("B.obj", b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n"),
-            ("C.png", include_bytes!("../../assets/icons/rustudio-32.png")),
+            ("C.png", include_bytes!("../../assets/icons/roblox-editor-32.png")),
             ("D.ogg", b"OggS-Test"),
         ] {
             let dom = import_local_bytes(name, bytes, None, TargetKind::Workspace).unwrap();
@@ -1011,8 +1011,8 @@ mod tests {
     #[test]
     fn native_mesh_keeps_deformation_and_every_lod() {
         use glam::{Mat3, Vec3};
-        use rustudio_core::{math::Xform, mesh};
-        use rustudio_render::skin;
+        use roblox_editor_core::{math::Xform, mesh};
+        use roblox_editor_render::skin;
 
         for (skinned, lod) in [(true, false), (false, true), (true, true)] {
             let bytes = native_fixture(skinned, lod);
@@ -1073,7 +1073,7 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn native_mesh_checks_delivery_before_replacement_and_reuses_receipt() {
-        use rustudio_account::{
+        use roblox_editor_account::{
             mock::{MockReply, MockServer},
             Cookie, Profile, Session,
         };
@@ -1188,7 +1188,7 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn mesh_creation_retries_delivery_only_and_uses_child_id() {
-        use rustudio_account::{
+        use roblox_editor_account::{
             mock::{MockReply, MockServer},
             Cookie, Profile, Session,
         };
@@ -1264,7 +1264,7 @@ mod tests {
             let reopened = Document::from_place_bytes(&doc.encode_all(xml).unwrap(), "test".into()).unwrap();
             assert!(local_assets::scan(&reopened.save_snapshot_async()).is_empty());
             assert!(reopened.dom.descendants().any(|i| i.class == "MeshPart"
-                && rustudio_core::doc::content_string(i.properties.get(&rbx_dom_weak::ustr("MeshContent")).cloned())
+                && roblox_editor_core::doc::content_string(i.properties.get(&rbx_dom_weak::ustr("MeshContent")).cloned())
                     .as_deref()
                     == Some("rbxassetid://801")));
         }
@@ -1273,9 +1273,9 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "Set RUSTUDIO_MESH_FIXTURE to a place with local meshes for an offline conversion check"]
+    #[ignore = "Set ROBLOX_EDITOR_MESH_FIXTURE to a place with local meshes for an offline conversion check"]
     fn local_mesh_place_round_trip() {
-        let path = std::env::var_os("RUSTUDIO_MESH_FIXTURE").unwrap();
+        let path = std::env::var_os("ROBLOX_EDITOR_MESH_FIXTURE").unwrap();
         let mut doc = Document::open(std::path::Path::new(&path)).unwrap();
         let rows = local_assets::scan_in(&doc.save_snapshot_async(), doc.path.as_deref().and_then(|p| p.parent()));
         let mut converted = vec![];

@@ -13,8 +13,8 @@ mod progress {
     pub(super) fn active() -> bool { false }
 }
 use rbx_dom_weak::types::{Ref, Variant};
-use rustudio_core::{assets, doc::{self, Document}, mesh};
-use rustudio_render::{render::{self, MeshKind}, scene, skin};
+use roblox_editor_core::{assets, doc::{self, Document}, mesh};
+use roblox_editor_render::{render::{self, MeshKind}, scene, skin};
 
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 const DEFAULT_METERS_PER_STUD: f32 = 0.28;
@@ -76,9 +76,9 @@ fn export_asset_bytes(doc:&Document,id:&str)->Result<Arc<Vec<u8>>,String>{
     progress::phase("Assets", id);
     if !assets::place_content_ok(id){return Err(format!("asset access denied: {id}"));}
     if let Some(bytes)=assets::cached_bytes(id,doc.path.as_deref().and_then(Path::parent)){return Ok(Arc::new(bytes));}
-    let allow_fetch = progress::active() || std::env::var_os("RUSTUDIO_EXPORT_FETCH").as_deref()==Some(std::ffi::OsStr::new("1"));
+    let allow_fetch = progress::active() || std::env::var_os("ROBLOX_EDITOR_EXPORT_FETCH").as_deref()==Some(std::ffi::OsStr::new("1"));
     if assets::offline() || !allow_fetch {
-        return Err(format!("asset not cached: {id} (enable RUSTUDIO_EXPORT_FETCH=1 to queue downloads)"));
+        return Err(format!("asset not cached: {id} (enable ROBLOX_EDITOR_EXPORT_FETCH=1 to queue downloads)"));
     }
     let a=assets::asset_ref(id).ok_or_else(||format!("missing local asset: {id}"))?;
     if a.version.is_some(){return Err(format!("requested asset version is not cached: {id}"));}
@@ -97,16 +97,16 @@ fn export_asset_bytes(_doc:&Document,id:&str)->Result<Arc<Vec<u8>>,String>{
     progress::phase("Assets", id);
     if !assets::place_content_ok(id){return Err(format!("asset access denied: {id}"));}
     if let Some(bytes)=assets::generated(id){return Ok(bytes);}
-    if let Some(bytes)=rustudio_core::studio_vfs::read_uri(id){return Ok(bytes);}
+    if let Some(bytes)=roblox_editor_core::studio_vfs::read_uri(id){return Ok(bytes);}
     if let Some(a)=assets::asset_ref(id){
         if a.version.is_some(){return Err(format!("requested asset version is not cached: {id}"));}
-        if let Some(bytes)=rustudio_core::studio_vfs::read_rbx_asset(a.id){return Ok(bytes);}
+        if let Some(bytes)=roblox_editor_core::studio_vfs::read_rbx_asset(a.id){return Ok(bytes);}
         return Err(format!("asset not cached in browser: {id}"));
     }
     Err(format!("asset not cached: {id}"))
 }
 
-use rustudio_core::texture::Rgba;
+use roblox_editor_core::texture::Rgba;
 use std::sync::Arc;
 
 #[derive(Clone)]
@@ -114,15 +114,15 @@ struct ExportImage { key: String, rgba: Arc<Rgba> }
 #[derive(Default)]
 struct ExportImageCache {
     images: HashMap<String, Result<Arc<Rgba>, String>>,
-    packs: HashMap<u64, Result<rustudio_core::texture_pack::Pack, String>>,
+    packs: HashMap<u64, Result<roblox_editor_core::texture_pack::Pack, String>>,
 }
 impl ExportImageCache {
-    fn native_pack(&mut self, doc: &Document, id: u64) -> Result<rustudio_core::texture_pack::Pack, String> {
+    fn native_pack(&mut self, doc: &Document, id: u64) -> Result<roblox_editor_core::texture_pack::Pack, String> {
         self.packs.entry(id).or_insert_with(|| {
             let uri = format!("rbxassetid://{id}");
             let bytes = export_asset_bytes(doc, &uri)
                 .map_err(|e| format!("material pack {id}: {e}"))?;
-            rustudio_core::texture_pack::parse_pack(&String::from_utf8_lossy(&bytes))
+            roblox_editor_core::texture_pack::parse_pack(&String::from_utf8_lossy(&bytes))
                 .map_err(|e| format!("material pack {id}: {e}"))
         }).clone()
     }
@@ -136,7 +136,7 @@ impl ExportImageCache {
                 }
             }).map_err(|e| e.to_string())?
                 .ok_or_else(|| format!("texture still loading: {id}; export again after loading"))?;
-            let rgba = rustudio_core::texture::decode(&bytes)?;
+            let rgba = roblox_editor_core::texture::decode(&bytes)?;
             if rgba.width == 0 || rgba.height == 0 || rgba.width > 8192 || rgba.height > 8192
                 || (rgba.width as usize).checked_mul(rgba.height as usize).and_then(|n| n.checked_mul(4)) != Some(rgba.pixels.len()) {
                 return Err("invalid or oversized export texture".into());
@@ -278,7 +278,7 @@ fn native_material_uvs(corners: &mut [Corner], size: Vec3, tile: f32, offset: Ve
 fn export_native_material(doc: &Document, r: Ref, sp: &scene::ScenePart,
     color: [f32; 3], m: &mut ExportMaterial, cache: &mut ExportImageCache,
     gltf: bool, notes: &mut Vec<String>) -> bool {
-    use rustudio_render::matpack;
+    use roblox_editor_render::matpack;
     if sp.variant || sp.texture_id.is_some() || sp.emissive.is_some()
         || scene::surface_maps(doc, r).is_some() || sp.draw.placeholder || sp.draw.material >= 0.5 {
         return false;
@@ -570,7 +570,7 @@ fn extra_mesh(doc:&Document, r:Ref, roots:&[Ref], name:&str, group:&str, xf:Xfor
     } else { obj_geometry(corners,xf,size,unit,name,group,&material,index,images) }
 }
 
-fn terrain_corners(mesh:&rustudio_core::terrain::MaterialMesh, indices:&[u32])->Result<Vec<Corner>,String>{
+fn terrain_corners(mesh:&roblox_editor_core::terrain::MaterialMesh, indices:&[u32])->Result<Vec<Corner>,String>{
     if mesh.positions.len()!=mesh.normals.len() || indices.len()%3!=0{return Err("Invalid terrain mesh".into());}
     let mut out=Vec::with_capacity(indices.len());
     for tri in indices.chunks_exact(3){
@@ -582,22 +582,22 @@ fn terrain_corners(mesh:&rustudio_core::terrain::MaterialMesh, indices:&[u32])->
         }
         let normal=(v[1].p-v[0].p).cross(v[2].p-v[0].p);
         let face=scene::decal_face_of(normal).unwrap_or(1);
-        for corner in &mut v{corner.uv=scene::decal_face_uv(face,corner.p/rustudio_core::terrain::VOXEL);}
+        for corner in &mut v{corner.uv=scene::decal_face_uv(face,corner.p/roblox_editor_core::terrain::VOXEL);}
         out.extend(v);
     }
     Ok(out)
 }
 fn terrain_material(doc:&Document,r:Ref,id:u8)->ExportMaterial{
-    use rustudio_core::terrain;
+    use roblox_editor_core::terrain;
     let water=terrain::is_water(id);
-    let default=rustudio_core::terrain_mat::material(id,doc::use_2022_materials(doc)).map(|m|m.default_color).unwrap_or_else(||terrain::material_color(id)).map(|v|v as f32/255.0);
+    let default=roblox_editor_core::terrain_mat::material(id,doc::use_2022_materials(doc)).map(|m|m.default_color).unwrap_or_else(||terrain::material_color(id)).map(|v|v as f32/255.0);
     let color=if water {
         match doc.prop(r,"WaterColor"){
             Some(Variant::Color3(c))=>[c.r,c.g,c.b],
             Some(Variant::Color3uint8(c))=>[c.r,c.g,c.b].map(|v|v as f32/255.0),_=>default,
         }
     }else{
-        doc.prop(r,"MaterialColors").as_ref().and_then(rustudio_core::terrain_mat::material_colors_bytes)
+        doc.prop(r,"MaterialColors").as_ref().and_then(roblox_editor_core::terrain_mat::material_colors_bytes)
             .and_then(|bytes|{let i=id as usize*3;bytes.get(i..i+3).map(|c|[c[0],c[1],c[2]].map(|v|v as f32/255.0))}).unwrap_or(default)
     }.map(|v|if v.is_finite(){v.clamp(0.0,1.0)}else{1.0});
     let t=doc::f32_of(doc.prop(r,"WaterTransparency")).unwrap_or(0.3);
@@ -623,21 +623,21 @@ fn terrain_cached_acr(pack:u64, fidelity:&str)->Result<Arc<Rgba>,String>{
     let width=read_u32(20).ok_or("short terrain KTX2 header")?;
     let levels=read_u32(40).ok_or("short terrain KTX2 header")?.max(1);
     if width==0 || width>4096 || !width.is_power_of_two() || read_u32(24)!=Some(width) || levels>width.ilog2()+1 {return Err("invalid terrain KTX2 dimensions".into());}
-    let levels=rustudio_render::matpack::ktx2_levels(&data)?;
+    let levels=roblox_editor_render::matpack::ktx2_levels(&data)?;
     let index=levels.iter().position(|(s,_)|*s==512).unwrap_or(0);
     let (size,pixels)=levels.into_iter().nth(index).ok_or("empty terrain texture")?;
     if size==0 || pixels.len()!=size as usize*size as usize*4{return Err("invalid terrain texture".into());}
     Ok(Arc::new(Rgba{width:size,height:size,pixels}))
 }
 fn terrain_maps(doc:&Document,pack:u64,cache:&mut ExportImageCache,notes:&mut Vec<String>)->TerrainMaps{
-    use rustudio_core::texture_pack;
+    use roblox_editor_core::texture_pack;
     if !texture_pack::is_variant_pack(pack) && !assets::place_content_ok(&format!("rbxassetid://{pack}")) {
         notes.push(format!("Terrain pack {pack}: asset access denied"));return TerrainMaps::default();
     }
     #[cfg(not(target_arch = "wasm32"))]
-    if !texture_pack::is_variant_pack(pack) && !std::env::var("RUSTUDIO_TERRAIN_ACR").is_ok_and(|v|v=="0") {
+    if !texture_pack::is_variant_pack(pack) && !std::env::var("ROBLOX_EDITOR_TERRAIN_ACR").is_ok_and(|v|v=="0") {
         if let (Ok(base),Ok(normal),Ok(spec))=(terrain_cached_acr(pack,"0240"),terrain_cached_acr(pack,"2240"),terrain_cached_acr(pack,"4240")) {
-            return TerrainMaps{base:Some(base),normal:Some(normal),spec:Some(spec),acr:true,ycocg:rustudio_core::terrain_mat::pre2022_pack(pack),..Default::default()};
+            return TerrainMaps{base:Some(base),normal:Some(normal),spec:Some(spec),acr:true,ycocg:roblox_editor_core::terrain_mat::pre2022_pack(pack),..Default::default()};
         }
     }
     let p=match texture_pack::variant_pack(pack).map(Ok).unwrap_or_else(||cache.native_pack(doc,pack)){
@@ -650,12 +650,12 @@ fn terrain_maps(doc:&Document,pack:u64,cache:&mut ExportImageCache,notes:&mut Ve
 }
 #[derive(Clone)]
 struct TerrainFace {
-    tex:rustudio_core::terrain_mat::Tex, maps:TerrainMaps, color:[f32;3],
+    tex:roblox_editor_core::terrain_mat::Tex, maps:TerrainMaps, color:[f32;3],
     avg:[f32;3], recolor:[f32;3], tint:bool,
 }
 fn terrain_faces(doc:&Document,r:Ref,cache:&mut ExportImageCache,notes:&mut Vec<String>,used:&HashSet<u8>,
     packs:&mut HashMap<u64,TerrainMaps>,faces:&mut HashMap<u8,TerrainFace>){
-    use rustudio_core::terrain_mat as tm;
+    use roblox_editor_core::terrain_mat as tm;
     let modern=doc::use_2022_materials(doc);
     for &pal in used {
         if faces.contains_key(&pal){continue;}
@@ -679,8 +679,8 @@ fn terrain_sample_image(img:Option<&Arc<Rgba>>,uv:Vec2,default:[f32;4])->[f32;4]
     let at=|x:i32,y:i32,k:usize|img.pixels[(y.rem_euclid(img.height as i32) as usize*img.width as usize+x.rem_euclid(img.width as i32) as usize)*4+k] as f32/255.0;
     std::array::from_fn(|k|{let a=at(x,y,k)*(1.0-f.x)+at(x+1,y,k)*f.x;let b=at(x,y+1,k)*(1.0-f.x)+at(x+1,y+1,k)*f.x;a*(1.0-f.y)+b*f.y})
 }
-fn terrain_uv(p:Vec3,axis:u8,rnd:u8,tex:&rustudio_core::terrain_mat::Tex)->Vec2{
-    use rustudio_core::terrain::{AXIS_U,AXIS_V};
+fn terrain_uv(p:Vec3,axis:u8,rnd:u8,tex:&roblox_editor_core::terrain_mat::Tex)->Vec2{
+    use roblox_editor_core::terrain::{AXIS_U,AXIS_V};
     let i=(axis as usize).min(17);
     let uv=Vec2::new(p.dot(Vec3::from_array(AXIS_U[i])),p.dot(Vec3::from_array(AXIS_V[i])))*tex.tiling;
     let r=(rnd as f32/128.0-1.0)*tex.rotation;
@@ -715,7 +715,7 @@ fn terrain_blend_weights(b:Vec3,s:[TerrainSample;3],f:[&TerrainFace;3])->Vec3{
 }
 // Each page is at most 512 tiles. Padding is filled by extending the nearest
 // triangle edge; atlas images are owned by this batch, not the source cache.
-fn terrain_bake(tris:&[rustudio_core::terrain::TerrainVertex],faces:&HashMap<u8,TerrainFace>,tile:u32,key:&str,gltf:bool)->Result<(Vec<Corner>,ExportMaterial),String>{
+fn terrain_bake(tris:&[roblox_editor_core::terrain::TerrainVertex],faces:&HashMap<u8,TerrainFace>,tile:u32,key:&str,gltf:bool)->Result<(Vec<Corner>,ExportMaterial),String>{
     progress::check()?;
     let count=tris.len()/3;let cols=(count as f32).sqrt().ceil().max(1.0) as u32;
     let rows=(count as u32).div_ceil(cols);let (width,height)=(cols*tile,rows*tile);
@@ -785,8 +785,8 @@ fn build_with_images(doc: &Document, roots: &[Ref], scale: f32, mtl_name: &str, 
     progress::check()?;
     progress::phase("Preparing geometry", "Inspecting selection");
     if !scale.is_finite() || scale <= 0.0 { return Err("Invalid export scale".into()); }
-    let mut obj = format!("# RusTudio OBJ; Y-up; -Z-forward; meters per stud: {scale}\nmtllib {mtl_name}\n");
-    let mut mtl = String::from("# RusTudio materials\n");
+    let mut obj = format!("# Roblox editor OBJ; Y-up; -Z-forward; meters per stud: {scale}\nmtllib {mtl_name}\n");
+    let mut mtl = String::from("# Roblox editor materials\n");
     let selected: HashSet<_> = roots.iter().copied().collect();
     let roots: Vec<_> = roots.iter().copied().filter(|r| {
         let mut cursor = *r;
@@ -845,7 +845,7 @@ fn build_with_images(doc: &Document, roots: &[Ref], scale: f32, mtl_name: &str, 
             done += 1;
         }
         if class=="Terrain" {
-            use rustudio_core::terrain::{self,Voxels};
+            use roblox_editor_core::terrain::{self,Voxels};
             // Only the selected Terrain instance is exported. Its SmoothGrid
             // is read directly; no voxel edits or renderer state changes.
             let voxels=match doc.prop(r,"SmoothGrid"){
@@ -859,12 +859,12 @@ fn build_with_images(doc: &Document, roots: &[Ref], scale: f32, mtl_name: &str, 
             // Use the visual mesher: palette, axis and per-corner randoms
             // are lost by the collision/material mesh builder.
             let modern=doc::use_2022_materials(doc);
-            let cube=|id|rustudio_core::terrain_mat::material(id,modern).is_some_and(|m|m.cube);
+            let cube=|id|roblox_editor_core::terrain_mat::material(id,modern).is_some_and(|m|m.cube);
             let mut keys=Vec::new();
             for k in voxels.chunk_keys(){keys.push(k);for a in 0..3{let mut n=k;n[a]-=1;keys.push(n);}}
             keys.sort_unstable();keys.dedup();
             #[cfg(not(target_arch = "wasm32"))]
-            let tile=std::env::var("RUSTUDIO_TERRAIN_EXPORT_TILE").ok().and_then(|s|s.parse::<u32>().ok()).unwrap_or(32).clamp(16,64);
+            let tile=std::env::var("ROBLOX_EDITOR_TERRAIN_EXPORT_TILE").ok().and_then(|s|s.parse::<u32>().ok()).unwrap_or(32).clamp(16,64);
             #[cfg(target_arch = "wasm32")]
             let tile=32u32;
             let mut faces=HashMap::new();let mut packs=HashMap::new();let mut page=0usize;
@@ -917,10 +917,10 @@ fn build_with_images(doc: &Document, roots: &[Ref], scale: f32, mtl_name: &str, 
         let mut baked_skin = false;
 
         let mut corners = if let Some(a) = &sp.mesh_asset {
-            if a.id.starts_with("rustudio-truss:") {
+            if a.id.starts_with("roblox-editor-truss:") {
                 if !size.is_finite() || size.min_element() <= 0.0 || size.max_element()/size.min_element() > 4096.0 { return Err("Invalid or excessive truss dimensions".into()); }
                 let style = a.id.rsplit(':').next().and_then(|v|v.parse::<u32>().ok()).ok_or("Invalid truss style")?;
-                let (p,n,uv) = rustudio_core::truss::generate(size,style);
+                let (p,n,uv) = roblox_editor_core::truss::generate(size,style);
                 p.into_iter().zip(n).zip(uv).map(|((p,n),uv)|Corner{p,n,uv}).collect::<Vec<_>>()
             } else {
             if !meshes.contains_key(&a.id) {
@@ -964,7 +964,7 @@ fn build_with_images(doc: &Document, roots: &[Ref], scale: f32, mtl_name: &str, 
                 // None means an undeformed rest pose, not a failed load.
                 let pose = skin::pose(doc, r, base);
                 let skin_scale = skin::scale_of(doc, r, base);
-                let palette = pose.as_ref().map(|p| p.0.clone()).unwrap_or_else(|| vec![rustudio_core::math::Xform { pos: Vec3::ZERO, rot: glam::Mat3::IDENTITY }; base.skin.bones.len()]);
+                let palette = pose.as_ref().map(|p| p.0.clone()).unwrap_or_else(|| vec![roblox_editor_core::math::Xform { pos: Vec3::ZERO, rot: glam::Mat3::IDENTITY }; base.skin.bones.len()]);
                 let valid_skin = gltf.is_some() && base.whole && valid_weights(base);
                 size = base.extent * skin_scale;
                 if valid_skin {
@@ -1007,8 +1007,8 @@ fn build_with_images(doc: &Document, roots: &[Ref], scale: f32, mtl_name: &str, 
         } else {ExportMaterial{color:c,alpha,..Default::default()}};
         if let Some(tile) = material.native_tile {
             let identity = u64::from_str_radix(&r.to_string()[16..], 16).unwrap_or(0);
-            let offset = Vec2::from_array(rustudio_render::matpack::uv_offset(size.abs(), sp.draw.material_id, identity));
-            let tiling = rustudio_render::matpack::consts(sp.draw.material_id, doc::use_2022_materials(doc))[0];
+            let offset = Vec2::from_array(roblox_editor_render::matpack::uv_offset(size.abs(), sp.draw.material_id, identity));
+            let tiling = roblox_editor_render::matpack::consts(sp.draw.material_id, doc::use_2022_materials(doc))[0];
             native_material_uvs(&mut corners, size.abs(), tile, offset, tiling);
         }
         if let Some(tile)=material.variant_tiles{variant_uvs(&mut corners,size.abs(),tile);}
@@ -1122,7 +1122,7 @@ pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> Result<(),String> {
 fn write_atomic_with(path:&Path, total:Option<usize>, write:impl FnOnce(&mut progress::CancelWriter<&mut fs::File>)->std::io::Result<()>) -> Result<(),String> {
     progress::check()?;
     let (temp, mut f)=loop {
-        let temp=path.with_file_name(format!(".rustudio_export_{}.tmp",unique_suffix()));
+        let temp=path.with_file_name(format!(".roblox_editor_export_{}.tmp",unique_suffix()));
         match OpenOptions::new().write(true).create_new(true).open(&temp) {
             Ok(f)=>break (temp,f),
             Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists=>continue,
@@ -1186,7 +1186,7 @@ mod tests {
 // glTF is right-handed Y-up, like Roblox. Blender's importer converts to Z-up.
 // A skin is emitted per MeshPart, using the same palette as the renderer.
 use glam::{Mat4, Quat};
-use rustudio_core::math::Xform;
+use roblox_editor_core::math::Xform;
 use serde_json::{json, Value};
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1322,8 +1322,8 @@ fn motor_rigs(doc: &Document, roots: &[Ref], unit: f32)
     // Some plugins parent Motor6Ds outside their two parts. Scan the DOM once,
     // but never pull unselected geometry into the exported skeleton.
     for i in doc.dom.descendants_of(doc.dom.root_ref()) {
-        if i.class != "Motor6D" || !rustudio_core::body::joint_enabled(doc, i.referent()) { continue; }
-        let Some((p0,p1,c0,c1)) = rustudio_core::body::joint_frames_for(doc, i) else { continue; };
+        if i.class != "Motor6D" || !roblox_editor_core::body::joint_enabled(doc, i.referent()) { continue; }
+        let Some((p0,p1,c0,c1)) = roblox_editor_core::body::joint_frames_for(doc, i) else { continue; };
         if !parts.contains(&p0) || !parts.contains(&p1) { continue; }
         let k = edges.len();
         edges.push(MotorEdge { p0,p1,c0,c1,name:i.name.clone() });
@@ -1668,7 +1668,7 @@ impl GltfWriter {
         notes.extend(self.material_notes);
         let mut buffer=json!({"byteLength":self.bin.len()});
         if embedded{buffer["uri"]=json!(format!("data:application/octet-stream;base64,{}",base64_data(&self.bin)));}
-        let mut out=json!({"asset":{"version":"2.0","generator":"RusTudio"},"scene":0,"scenes":[{"nodes":self.roots}],"nodes":self.nodes,"meshes":self.meshes,"materials":self.materials,"accessors":self.accessors,"bufferViews":self.views,"buffers":[buffer],"extras":{"skippedObjects":warnings,"notes":notes}});
+        let mut out=json!({"asset":{"version":"2.0","generator":"Roblox editor"},"scene":0,"scenes":[{"nodes":self.roots}],"nodes":self.nodes,"meshes":self.meshes,"materials":self.materials,"accessors":self.accessors,"bufferViews":self.views,"buffers":[buffer],"extras":{"skippedObjects":warnings,"notes":notes}});
         if !self.skins.is_empty(){out["skins"]=json!(self.skins);}
         if !self.images.is_empty(){out["images"]=json!(self.images);out["textures"]=json!(self.textures);}
         if self.emissive_strength{out["extensionsUsed"]=json!(["KHR_materials_emissive_strength"]);}
@@ -1942,7 +1942,7 @@ mod gltf_tests {
     #[test]
     fn export_progress_cancelled_write_keeps_original_and_removes_temp() {
         use std::sync::atomic::AtomicBool;
-        let dir = std::env::temp_dir().join(format!("rustudio-export-cancel-{}",unique_suffix()));
+        let dir = std::env::temp_dir().join(format!("roblox-editor-export-cancel-{}",unique_suffix()));
         fs::create_dir(&dir).unwrap();
         let path = dir.join("model.glb");
         fs::write(&path,b"original").unwrap();
@@ -2007,18 +2007,18 @@ mod export_integration_tests {
         doc.insert(nested, InstanceBuilder::new("TrussPart").with_name("Truss")
             .with_property("Size", Vector3::new(2.0, 8.0, 2.0))
             .with_property("CFrame", CFrame::identity()));
-        let mesh_id="rbxtemp://rustudio/export-fixture/triangle";
+        let mesh_id="rbxtemp://roblox-editor/export-fixture/triangle";
         assets::register_generated(mesh_id,b"v 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 0 1\nvn 0 0 1\nf 1/1/1 2/2/1 3/3/1\n".to_vec());
         doc.insert(nested,InstanceBuilder::new("MeshPart").with_name("MeshTriangle")
             .with_property("MeshId",mesh_id.to_owned())
             .with_property("Size",Vector3::new(2.0,2.0,2.0))
             .with_property("CFrame",CFrame::identity()));
         doc.insert(nested,InstanceBuilder::new("MeshPart").with_name("MissingMesh")
-            .with_property("MeshId","rbxtemp://rustudio/export-fixture/missing".to_owned())
+            .with_property("MeshId","rbxtemp://roblox-editor/export-fixture/missing".to_owned())
             .with_property("Size",Vector3::new(2.0,2.0,2.0))
             .with_property("CFrame",CFrame::identity()));
-        let fixture_dir = std::env::var_os("RUSTUDIO_EXPORT_TEST_DIR").map(PathBuf::from);
-        let dir = fixture_dir.clone().unwrap_or_else(||std::env::temp_dir().join(format!("rustudio_export_test_{}",unique_suffix())));
+        let fixture_dir = std::env::var_os("ROBLOX_EDITOR_EXPORT_TEST_DIR").map(PathBuf::from);
+        let dir = fixture_dir.clone().unwrap_or_else(||std::env::temp_dir().join(format!("roblox_editor_export_test_{}",unique_suffix())));
         fs::create_dir_all(&dir).unwrap();
         let obj = ObjExporter{meters_per_stud:0.28}.export(&doc,&selection,&dir.join("Modelo de teste.obj")).unwrap();
         assert_eq!(obj.count,7); assert_eq!(obj.skipped,1);
@@ -2165,7 +2165,7 @@ mod export_integration_tests {
             center, size, [200, 100, 50]));
         let (obj, _, count, skipped) = build(&doc, &[part], 1.0, "probe.mtl", None).unwrap();
         assert_eq!((count, skipped), (1, 0));
-        assert!(obj.starts_with("# RusTudio OBJ; Y-up; -Z-forward;"));
+        assert!(obj.starts_with("# Roblox editor OBJ; Y-up; -Z-forward;"));
         let mut lo = Vec3::splat(f32::INFINITY);
         let mut hi = Vec3::splat(f32::NEG_INFINITY);
         for line in obj.lines().filter_map(|l| l.strip_prefix("v ")) {
@@ -2177,7 +2177,7 @@ mod export_integration_tests {
         assert!((hi - lo).abs_diff_eq(size, 1e-5));
         assert!(((hi + lo) * 0.5).abs_diff_eq(center, 1e-5));
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(dir) = std::env::var_os("RUSTUDIO_EXPORT_TEST_DIR") {
+        if let Some(dir) = std::env::var_os("ROBLOX_EDITOR_EXPORT_TEST_DIR") {
             let dir = PathBuf::from(dir);
             fs::create_dir_all(&dir).unwrap();
             ObjExporter { meters_per_stud: 1.0 }.export(&doc, &[part], &dir.join("orientation.obj")).unwrap();
@@ -2188,7 +2188,7 @@ mod export_integration_tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn atomic_write_preserves_existing_file_and_reports_invalid_directory() {
-        let dir=std::env::temp_dir().join(format!("rustudio_export_io_{}",unique_suffix()));
+        let dir=std::env::temp_dir().join(format!("roblox_editor_export_io_{}",unique_suffix()));
         fs::create_dir(&dir).unwrap();
         let path=dir.join("modelo com espaço.glb");
         write_atomic(&path,b"old").unwrap();
@@ -2300,7 +2300,7 @@ mod export_integration_tests {
         let (_,_,count,skipped) = build(&doc,&[model],unit,"fixture.mtl",None).unwrap();
         assert_eq!((count,skipped),(2,0));
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(dir) = std::env::var_os("RUSTUDIO_EXPORT_TEST_DIR") {
+        if let Some(dir) = std::env::var_os("ROBLOX_EDITOR_EXPORT_TEST_DIR") {
             let dir = PathBuf::from(dir); fs::create_dir_all(&dir).unwrap();
             let exporter = GltfExporter { meters_per_stud:unit };
             exporter.export(&doc,&[model],&dir.join("motor6d.glb")).unwrap();
@@ -2361,7 +2361,7 @@ mod export_integration_tests {
             assert_eq!(scene.writer.skins[0]["joints"].as_array().unwrap().len(),topology.len());
             assert_eq!(scene.writer.nodes.iter().filter(|n|n.get("mesh").is_some() && n["skin"]==json!(0)).count(),topology.len());
             #[cfg(not(target_arch = "wasm32"))]
-            if let Some(dir)=std::env::var_os("RUSTUDIO_EXPORT_TEST_DIR") {
+            if let Some(dir)=std::env::var_os("ROBLOX_EDITOR_EXPORT_TEST_DIR") {
                 let dir=PathBuf::from(dir);fs::create_dir_all(&dir).unwrap();
                 GltfExporter{meters_per_stud:0.28}.export(&doc,&[model],&dir.join(format!("motor6d_{label}.glb"))).unwrap();
             }
@@ -2378,7 +2378,7 @@ mod material_export_tests {
     }
     #[test]
     fn native_material_pavement_is_a_real_pack_in_both_tables() {
-        use rustudio_render::matpack;
+        use roblox_editor_render::matpack;
         for modern in [false,true] {
             let p = matpack::entry(836, modern).unwrap();
             assert_ne!(p.pack, 0);
@@ -2394,9 +2394,9 @@ mod material_export_tests {
             .with_property("Material", rbx_dom_weak::types::Enum::from_u32(836)));
         let sp = scene::part_draw(&doc, doc.dom.get_by_ref(part).unwrap()).unwrap();
         assert_eq!(sp.draw.material_id,836);
-        let entry = rustudio_render::matpack::entry(836,doc::use_2022_materials(&doc)).unwrap();
+        let entry = roblox_editor_render::matpack::entry(836,doc::use_2022_materials(&doc)).unwrap();
         let mut cache = ExportImageCache::default();
-        let pack = rustudio_core::texture_pack::parse_pack("<roblox><texturepack_version>2</texturepack_version><color>10</color><normal>11</normal><roughness>12</roughness></roblox>").unwrap();
+        let pack = roblox_editor_core::texture_pack::parse_pack("<roblox><texturepack_version>2</texturepack_version><color>10</color><normal>11</normal><roughness>12</roughness></roblox>").unwrap();
         cache.packs.insert(entry.pack,Ok(pack));
         for (id,px) in [(10,[180,180,180,255]),(11,[128,128,0,255]),(12,[96,0,0,255])] {
             cache.images.insert(format!("source:rbxassetid://{id}"),Ok(Arc::new(Rgba{width:1,height:1,pixels:px.to_vec()})));
@@ -2452,7 +2452,7 @@ mod material_export_tests {
         assert_eq!(j["images"].as_array().unwrap().len(),2);
         assert_eq!(j["materials"][0]["alphaMode"],"BLEND");
         assert_eq!(j["materials"][0]["normalTexture"]["index"],j["materials"][1]["pbrMetallicRoughness"]["baseColorTexture"]["index"]);
-        for img in j["images"].as_array().unwrap(){let view=&j["bufferViews"][img["bufferView"].as_u64().unwrap() as usize];let off=view["byteOffset"].as_u64().unwrap() as usize;let len=view["byteLength"].as_u64().unwrap() as usize;assert_eq!(off%4,0);assert!(rustudio_core::texture::decode(&bin[off..off+len]).is_ok());}
+        for img in j["images"].as_array().unwrap(){let view=&j["bufferViews"][img["bufferView"].as_u64().unwrap() as usize];let off=view["byteOffset"].as_u64().unwrap() as usize;let len=view["byteLength"].as_u64().unwrap() as usize;assert_eq!(off%4,0);assert!(roblox_editor_core::texture::decode(&bin[off..off+len]).is_ok());}
     }
     #[test]
     fn material_obj_relative_images_and_png_roundtrip(){
@@ -2461,7 +2461,7 @@ mod material_export_tests {
         let mut out=ObjImages{folder:"fixture_textures".into(),..Default::default()};
         let mut mtl=String::new();out.material(&mut mtl,&mat,1).unwrap();out.material(&mut mtl,&mat,2).unwrap();
         assert_eq!(out.files.len(),1);assert!(mtl.contains("map_Kd fixture_textures/tex_0.png"));assert!(mtl.contains("norm fixture_textures/tex_0.png"));
-        assert_eq!(rustudio_core::texture::decode(&out.files[0]).unwrap(),*img.rgba);
+        assert_eq!(roblox_editor_core::texture::decode(&out.files[0]).unwrap(),*img.rgba);
     }
     #[test]
     fn material_variant_uv_scales_in_studs(){
@@ -2501,7 +2501,7 @@ mod export_memory_tests {
 mod terrain_export_tests {
     use super::*;
     #[test] fn terrain_meshes_have_valid_export_corners(){
-        use rustudio_core::terrain::{self,Voxels};
+        use roblox_editor_core::terrain::{self,Voxels};
         let mut v=Voxels::empty();
         v.set([0,0,0],2,1.0);v.set([1,0,0],2,1.0);v.set([2,0,0],terrain::WATER,1.0);
         let meshes=terrain::build_solid_meshes(&v);assert!(!meshes.is_empty());
@@ -2513,12 +2513,12 @@ mod terrain_export_tests {
 mod terrain_bake_tests {
     use super::*;
     #[test] fn terrain_bake_contains_top_and_side_colors(){
-        use rustudio_core::terrain::TerrainVertex;
+        use roblox_editor_core::terrain::TerrainVertex;
         let tris=[0,1,2].map(|i|TerrainVertex{pos:[[0.0,0.0,0.0],[1.0,0.0,0.0],[0.0,0.0,1.0]][i],normal:[0,127,0,i as i8],palette:[6,7,7,0],axis:[8,0,0,0],rand:[0;4],wind_local:[0.0;4]});
         let mut faces=HashMap::new();
         for t in tris.chunks_exact(3){for &pal in &t[0].palette[..3]{
             let c=if pal%3==0{[0.0,1.0,0.0]}else{[0.6,0.0,0.0]};
-            faces.insert(pal,TerrainFace{tex:rustudio_core::terrain_mat::Tex{tiling:0.25,blend_max:1.0,blend_scale:0.1,..Default::default()},maps:TerrainMaps::default(),color:c,avg:c,recolor:[1.0,1.0,0.0],tint:false});
+            faces.insert(pal,TerrainFace{tex:roblox_editor_core::terrain_mat::Tex{tiling:0.25,blend_max:1.0,blend_scale:0.1,..Default::default()},maps:TerrainMaps::default(),color:c,avg:c,recolor:[1.0,1.0,0.0],tint:false});
         }}
         let (corners,mat)=terrain_bake(&tris,&faces,16,"test",true).unwrap();
         assert_eq!(corners.len(),tris.len());assert!(corners.iter().all(|c|c.uv.is_finite()&&c.uv.min_element()>=0.0&&c.uv.max_element()<=1.0));
@@ -2619,16 +2619,16 @@ mod in_memory_export_tests {
 
     #[test]
     fn export_bundle_tracks_shared_and_missing_assets() {
-        let mesh = "rbxtemp://rustudio/bundle/mesh";
-        let image = "rbxtemp://rustudio/bundle/image";
-        let audio = "rbxtemp://rustudio/bundle/audio";
+        let mesh = "rbxtemp://roblox-editor/bundle/mesh";
+        let image = "rbxtemp://roblox-editor/bundle/image";
+        let audio = "rbxtemp://roblox-editor/bundle/audio";
         let (mut doc, root) = make_test_model(mesh, image);
         assets::register_generated(audio, b"RIFF1234WAVE".to_vec());
         let sound = doc.insert(root, InstanceBuilder::new("Sound").with_name("../track")
             .with_property("SoundId", Variant::ContentId(audio.into())));
         doc.insert(root, InstanceBuilder::new("SurfaceAppearance")
             .with_property("NormalMap", Variant::ContentId(image.into()))
-            .with_property("RoughnessMap", Variant::ContentId("rbxtemp://rustudio/bundle/missing".into())));
+            .with_property("RoughnessMap", Variant::ContentId("rbxtemp://roblox-editor/bundle/missing".into())));
         let result = crate::asset_bundle::build(&doc, &[root, sound]);
         for uri in [mesh, image, audio] { assets::unregister_generated(uri); }
         let bundle = result.unwrap();
@@ -2657,8 +2657,8 @@ mod in_memory_export_tests {
 
     #[test]
     fn export_selection_glb_bytes_produces_valid_glb_with_embedded_chunks() {
-        let mesh_id = "rbxtemp://rustudio/in-memory-glb/tri";
-        let tex_id = "rbxtemp://rustudio/in-memory-glb/tex";
+        let mesh_id = "rbxtemp://roblox-editor/in-memory-glb/tri";
+        let tex_id = "rbxtemp://roblox-editor/in-memory-glb/tex";
         let (doc, root) = make_test_model(mesh_id, tex_id);
         let result = export_selection_glb_bytes(&doc, &[root], "MyExport");
         assets::unregister_generated(mesh_id);
@@ -2696,14 +2696,14 @@ mod in_memory_export_tests {
         let view = &json["bufferViews"][images[0]["bufferView"].as_u64().unwrap() as usize];
         let off = view["byteOffset"].as_u64().unwrap() as usize;
         let len = view["byteLength"].as_u64().unwrap() as usize;
-        let decoded = rustudio_core::texture::decode(&bin[off..off + len]).unwrap();
+        let decoded = roblox_editor_core::texture::decode(&bin[off..off + len]).unwrap();
         assert_eq!((decoded.width, decoded.height), (2, 1));
     }
 
     #[test]
     fn export_selection_obj_zip_bytes_produces_valid_zip_with_obj_mtl_and_textures() {
-        let mesh_id = "rbxtemp://rustudio/in-memory-zip/tri";
-        let tex_id = "rbxtemp://rustudio/in-memory-zip/tex";
+        let mesh_id = "rbxtemp://roblox-editor/in-memory-zip/tri";
+        let tex_id = "rbxtemp://roblox-editor/in-memory-zip/tex";
         let (doc, root) = make_test_model(mesh_id, tex_id);
         let result = export_selection_obj_zip_bytes(&doc, &[root], "SceneModel");
         assets::unregister_generated(mesh_id);
@@ -2728,7 +2728,7 @@ mod in_memory_export_tests {
         assert!(mtl_text.contains("map_Kd SceneModel_textures/tex_0.png"));
 
         let tex_png = entries.get("SceneModel_textures/tex_0.png").expect("missing texture PNG");
-        let decoded = rustudio_core::texture::decode(tex_png).unwrap();
+        let decoded = roblox_editor_core::texture::decode(tex_png).unwrap();
         assert_eq!((decoded.width, decoded.height), (2, 1));
     }
 
@@ -2765,7 +2765,7 @@ mod in_memory_export_tests {
 
         let sp = scene::part_draw(&doc, doc.dom.get_by_ref(part).unwrap()).unwrap();
         let mut cache = ExportImageCache::default();
-        let pack = rustudio_core::texture_pack::parse_pack(&format!(
+        let pack = roblox_editor_core::texture_pack::parse_pack(&format!(
             "<roblox><texturepack_version>2</texturepack_version><color>rbxassetid://{color_id}</color></roblox>"
         ))
         .unwrap();

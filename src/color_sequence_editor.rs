@@ -480,7 +480,7 @@ impl ColorSequenceEditor {
         let mut action = EditorAction::None;
         let had_edit_field = self.edit_field.is_some();
 
-        let mobile = rustudio_core::rustudio_settings::mobile_ui();
+        let mobile = roblox_editor_core::roblox_editor_settings::mobile_ui();
         let screen = ctx.content_rect();
         let avail = (screen.size() - Vec2::new(16.0, 24.0)).max(Vec2::new(260.0, 240.0));
         let default_sz = if mobile {
@@ -712,7 +712,7 @@ impl ColorSequenceEditor {
     }
 
     fn hit_test_pin(&self, bar: Rect, pos: Pos2) -> Option<usize> {
-        let (hit_x, hit_y) = if rustudio_core::rustudio_settings::mobile_ui() {
+        let (hit_x, hit_y) = if roblox_editor_core::roblox_editor_settings::mobile_ui() {
             (18.0, 18.0)
         } else {
             (PIN_HIT_RADIUS, 12.0)

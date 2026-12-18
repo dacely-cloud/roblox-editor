@@ -9,7 +9,7 @@ use rbx_dom_weak::InstanceBuilder;
 
 use super::{R6Test, SelfTest, Step};
 use crate::app::Editor;
-use rustudio_core::doc::{new_part, Document};
+use roblox_editor_core::doc::{new_part, Document};
 
 /// One scene: what to build and Studio's colours at world points.
 struct LightScene {
@@ -135,7 +135,7 @@ fn build(ed: &mut Editor, scene: &LightScene) {
         .filter(|c| {
             ed.game.doc
                 .class_of(*c)
-                .is_some_and(|k| rustudio_core::doc::is_a(&k, "BasePart"))
+                .is_some_and(|k| roblox_editor_core::doc::is_a(&k, "BasePart"))
         })
         .collect();
     ed.game.doc.remove(&parts);
@@ -375,7 +375,7 @@ impl SelfTest {
                 mark: ed.game.log.len(),
                 ..Default::default()
             };
-            ed.start_play(rustudio_engine::runtime::RunMode::Run);
+            ed.start_play(roblox_editor_engine::runtime::RunMode::Run);
             self.r4.phase += 1;
             return false;
         }
@@ -413,13 +413,13 @@ impl SelfTest {
         let Some(scene) = SCENES.get(index) else {
             ed.game.view_render_size = None;
             ed.show_grid = true;
-            rustudio_render::matpack::set_enabled(true);
+            roblox_editor_render::matpack::set_enabled(true);
             self.r4.phase = 60;
             return false;
         };
         if self.r4.phase % 2 == 0 {
             // Studio's references were taken offline (no material packs).
-            rustudio_render::matpack::set_enabled(false);
+            roblox_editor_render::matpack::set_enabled(false);
             build(ed, scene);
             self.r6 = R6Test {
                 started: f,
@@ -458,8 +458,8 @@ impl SelfTest {
             .as_ref()
             .zip(ed.game.render_state.as_ref())
             .and_then(|(r, rs)| r.read_frame(rs));
-        // RUSTUDIO_LIGHT_DUMP=DIR: the frame each scene was read from (debugging).
-        if let (Some(dir), Some((w, h, px))) = (std::env::var_os("RUSTUDIO_LIGHT_DUMP"), &frame) {
+        // ROBLOX_EDITOR_LIGHT_DUMP=DIR: the frame each scene was read from (debugging).
+        if let (Some(dir), Some((w, h, px))) = (std::env::var_os("ROBLOX_EDITOR_LIGHT_DUMP"), &frame) {
             let _ = image::save_buffer(
                 std::path::Path::new(&dir).join(format!("{}.png", scene.step)),
                 px,
@@ -476,7 +476,7 @@ impl SelfTest {
         if drift > 0.01 {
             notes.push(format!("camera moved {drift:.3} studs from the calibration view"));
         }
-        if std::env::var_os("RUSTUDIO_LIGHT_DUMP").is_some() {
+        if std::env::var_os("ROBLOX_EDITOR_LIGHT_DUMP").is_some() {
             notes.push(format!("view rect {:?}", ed.game.viewport_rect));
         }
         match &frame {
@@ -506,12 +506,12 @@ impl SelfTest {
         }
         self.steps.push(Step {
             step: scene.step,
-            passed: worst <= rustudio_core::mech::LIGHT_TEST_TOLERANCE,
+            passed: worst <= roblox_editor_core::mech::LIGHT_TEST_TOLERANCE,
             detail: format!(
                 "{}: {}; largest difference {worst} levels (allowed {})",
                 scene.what,
                 notes.join(", "),
-                rustudio_core::mech::LIGHT_TEST_TOLERANCE
+                roblox_editor_core::mech::LIGHT_TEST_TOLERANCE
             ),
         });
         self.r4.phase += 1;

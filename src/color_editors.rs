@@ -21,7 +21,7 @@
 
 use egui::{Align2, Color32, CornerRadius, FontFamily, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
 use rbx_dom_weak::types::BrickColor;
-use rustudio_engine::{theme, ti};
+use roblox_editor_engine::{theme, ti};
 
 use crate::properties::text as prop_text;
 
@@ -82,7 +82,7 @@ fn hexagon(c: Pos2, r: f32) -> Vec<Pos2> {
 }
 
 fn rgb_of(n: u16) -> [u8; 3] {
-    BrickColor::from_number(n).map(rustudio_render::scene::brick_rgb).unwrap_or([163, 162, 165])
+    BrickColor::from_number(n).map(roblox_editor_render::scene::brick_rgb).unwrap_or([163, 162, 165])
 }
 
 pub struct BrickPopup {
@@ -422,11 +422,11 @@ pub fn clamp_dialog_origin(ctx: &egui::Context, pos: Pos2) -> Pos2 {
 /// Draws the Select Color dialog (modal); what changed.
 ///
 /// Renders the sleek theme-aware Modern Color Picker when the optional built-in
-/// `rustudio.modern-color-picker` addon is enabled, and preserves the classic
+/// `roblox_editor.modern-color-picker` addon is enabled, and preserves the classic
 /// Studio / Qt `Select Color` dialog by default.
 pub fn color_dialog_ui(ctx: &egui::Context, d: &mut ColorDialog, custom: &mut [Option<[u8; 3]>; 16], frame: u64) -> DialogOut {
     if crate::addons::modern_color_picker_enabled()
-        || std::env::var("RUSTUDIO_MODERN_COLOR_PICKER").as_deref() == Ok("1")
+        || std::env::var("ROBLOX_EDITOR_MODERN_COLOR_PICKER").as_deref() == Ok("1")
     {
         modern_color_dialog_ui(ctx, d, custom, frame)
     } else {
@@ -495,7 +495,7 @@ fn classic_color_dialog_ui(ctx: &egui::Context, d: &mut ColorDialog, custom: &mu
             } else if title_resp.hovered() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
             }
-            rustudio_engine::ti::paint(&p, close, "x", prop_text());
+            roblox_editor_engine::ti::paint(&p, close, "x", prop_text());
             if ui.interact(close, ui.id().with("close"), Sense::click()).clicked() {
                 out = DialogOut::Cancel;
             }
@@ -668,8 +668,8 @@ fn spin_box(ui: &mut egui::Ui, rect: Rect, idx: usize, value: i32, max: i32, edi
     let arrows = Rect::from_min_max(Pos2::new(rect.max.x - 12.0, rect.min.y), rect.max);
     let up = Rect::from_min_max(arrows.min, Pos2::new(arrows.max.x, arrows.center().y));
     let down = Rect::from_min_max(Pos2::new(arrows.min.x, arrows.center().y), arrows.max);
-    rustudio_engine::ti::paint(&p, Rect::from_center_size(up.center() + Vec2::new(0.0, 1.5), Vec2::splat(9.0)), "chevron-up", prop_text());
-    rustudio_engine::ti::paint(&p, Rect::from_center_size(down.center() - Vec2::new(0.0, 1.5), Vec2::splat(9.0)), "chevron-down", prop_text());
+    roblox_editor_engine::ti::paint(&p, Rect::from_center_size(up.center() + Vec2::new(0.0, 1.5), Vec2::splat(9.0)), "chevron-up", prop_text());
+    roblox_editor_engine::ti::paint(&p, Rect::from_center_size(down.center() - Vec2::new(0.0, 1.5), Vec2::splat(9.0)), "chevron-down", prop_text());
     let mut out = None;
     if ui.interact(up, ui.id().with(("spin_up", idx)), Sense::click()).clicked() {
         out = Some(if idx == 0 { (value + 1).rem_euclid(360) } else { (value + 1).min(max) });

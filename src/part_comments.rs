@@ -2,12 +2,12 @@
 //!
 //! In live Team Create sessions, comments use Roblox Studio's native
 //! `AnnotationsService` + `WorkspaceAnnotation` protocol so pins, replies,
-//! edits, resolves, and deletes replicate two-way between Rustudio and
+//! edits, resolves, and deletes replicate two-way between Roblox editor and
 //! official Roblox Studio clients in real time.
 //!
 //! For offline/local `.rbxl` files without an active Team Create session,
 //! comments fall back to the target instance's `Attributes` property under
-//! [`COMMENTS_ATTR_KEY`] (`"_RustudioComments"`), integrating with local file
+//! [`COMMENTS_ATTR_KEY`] (`"_RobloxEditorComments"`), integrating with local file
 //! saving and Undo/Redo via `Document::set_props`.
 
 use std::collections::{HashMap, HashSet};
@@ -20,16 +20,16 @@ use egui::{
 use glam::Vec3;
 use rbx_dom_weak::types::{Attributes, Ref, UniqueId, Variant};
 use rbx_dom_weak::ustr;
-use rustudio_core::doc::{self, Document};
-use rustudio_core::math::Xform;
-use rustudio_core::time::{SystemTime, UNIX_EPOCH};
-use rustudio_engine::{theme, ti};
-use rustudio_render::camera::Camera;
+use roblox_editor_core::doc::{self, Document};
+use roblox_editor_core::math::Xform;
+use roblox_editor_core::time::{SystemTime, UNIX_EPOCH};
+use roblox_editor_engine::{theme, ti};
+use roblox_editor_render::camera::Camera;
 use serde::{Deserialize, Serialize};
 
 /// Attribute key storing the serialized JSON array of [`PartComment`]s on an
 /// instance's `Attributes` property for offline/local places.
-pub const COMMENTS_ATTR_KEY: &str = "_RustudioComments";
+pub const COMMENTS_ATTR_KEY: &str = "_RobloxEditorComments";
 
 /// Vertical lift (in studs) above a part's or model's top face when no explicit
 /// `local_offset` is stored on a comment.
@@ -416,7 +416,7 @@ pub fn adornee_offset_from_world_pos(
             return pivot.inverse().apply(world_pos).to_array();
         }
     } else if doc::is_a(class, "Attachment") {
-        if let Some(xf) = rustudio_core::attachment::world(doc, target, true) {
+        if let Some(xf) = roblox_editor_core::attachment::world(doc, target, true) {
             return xf.inverse().apply(world_pos).to_array();
         }
     }
@@ -448,7 +448,7 @@ pub fn workspace_annotation_world_pos(doc: &Document, ann_ref: Ref) -> Option<Ve
         }
     }
     if doc::is_a(class, "Attachment") {
-        if let Some(xf) = rustudio_core::attachment::world(doc, target, true) {
+        if let Some(xf) = roblox_editor_core::attachment::world(doc, target, true) {
             return Some(xf.apply(offset));
         }
     }
@@ -588,7 +588,7 @@ pub fn toggle_resolved(doc: &mut Document, target: Ref, comment_id: u64) -> Opti
     Some(next)
 }
 
-/// Deletes `comment_id` from `target`. Removes the `_RustudioComments`
+/// Deletes `comment_id` from `target`. Removes the `_RobloxEditorComments`
 /// attribute completely when the last comment is deleted.
 pub fn delete_comment(doc: &mut Document, target: Ref, comment_id: u64) -> bool {
     if !doc.exists(target) {
@@ -770,7 +770,7 @@ pub fn world_anchor_for(doc: &Document, target: Ref, local_offset: Option<[f32; 
     }
 
     if doc::is_a(class, "Attachment") {
-        let xf = rustudio_core::attachment::world(doc, target, true)?;
+        let xf = roblox_editor_core::attachment::world(doc, target, true)?;
         return Some(match local_offset {
             Some(off) => xf.apply(Vec3::from_array(off)),
             None => xf.pos + Vec3::Y * DEFAULT_PIN_LIFT,
@@ -2059,7 +2059,7 @@ impl PartCommentsState {
     }
 
     // -------------------------------------------------------------------------
-    // Offline / local `.rbxl` fallback overlay (`_RustudioComments` attribute)
+    // Offline / local `.rbxl` fallback overlay (`_RobloxEditorComments` attribute)
     // -------------------------------------------------------------------------
 
     fn draw_legacy_overlay(

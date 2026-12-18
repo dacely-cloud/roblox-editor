@@ -3,13 +3,13 @@
 //! batches, time since the last data) so a slow join is visibly alive and a
 //! stuck one is visibly stuck.
 
-use rustudio_core::time::{Duration, Instant};
+use roblox_editor_core::time::{Duration, Instant};
 
 use egui::{Color32, RichText};
-use rustudio_net::live::JoinStage;
+use roblox_editor_net::live::JoinStage;
 
 use crate::app::Editor;
-use rustudio_engine::theme;
+use roblox_editor_engine::theme;
 
 /// No data for this long during a step: say it may be stuck.
 const STALL: Duration = Duration::from_secs(20);
@@ -179,7 +179,7 @@ fn step_row(ui: &mut egui::Ui, label: &str, mark: Mark, detail: Option<(String, 
     let p = ui.painter();
     let (text, time) = match &mark {
         Mark::Done(d) => {
-            rustudio_engine::ti::paint(p, ir, "circle-check-filled", theme::select());
+            roblox_editor_engine::ti::paint(p, ir, "circle-check-filled", theme::select());
             (theme::text_dim(), secs(*d))
         }
         Mark::Now(d) => {
@@ -187,7 +187,7 @@ fn step_row(ui: &mut egui::Ui, label: &str, mark: Mark, detail: Option<(String, 
             (theme::text(), secs(*d))
         }
         Mark::Failed(d) => {
-            rustudio_engine::ti::paint(p, ir, "circle-x-filled", theme::error());
+            roblox_editor_engine::ti::paint(p, ir, "circle-x-filled", theme::error());
             (theme::text(), secs(*d))
         }
         Mark::Later => {
@@ -241,7 +241,7 @@ impl Editor {
                         None => {
                             let (r, _) = ui.allocate_exact_size(size, egui::Sense::hover());
                             ui.painter().rect_filled(r, 10.0, theme::panel_alt());
-                            rustudio_engine::ti::paint(ui.painter(), r.shrink(28.0), "world", theme::text_dim());
+                            roblox_editor_engine::ti::paint(ui.painter(), r.shrink(28.0), "world", theme::text_dim());
                         }
                     }
                     ui.add_space(14.0);
@@ -424,7 +424,7 @@ mod tests {
         progress.fail("boom".into());
         assert!(!progress.matches_opening(93294940618117, None, false));
 
-        let mut app = crate::app::RustudioApp::new_in(
+        let mut app = crate::app::RobloxEditorApp::new_in(
             &egui::Context::default(),
             None,
             None,
@@ -436,11 +436,11 @@ mod tests {
         ed.show_start_page();
         ed.cloud.open_when_ready = Some((93294940618117, None, false));
         ed.cloud.join = Some(JoinProgress::opening(93294940618117, None, false));
-        assert_eq!(ed.place_caption(""), "Opening Place 93294940618117… - Rustudio");
+        assert_eq!(ed.place_caption(""), "Opening Place 93294940618117… - Roblox editor");
 
         ed.cancel_join();
         assert!(ed.cloud.open_when_ready.is_none());
         assert!(ed.cloud.join.is_none());
-        assert_eq!(ed.place_caption(""), "Rustudio");
+        assert_eq!(ed.place_caption(""), "Roblox editor");
     }
 }

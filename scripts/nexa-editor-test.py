@@ -32,7 +32,7 @@ def verify(channel, home):
             assert reply["isError"] == error, (method, str(reply)[:256])
             return reply["content"][0]["text"]
 
-        assert rpc("initialize")["serverInfo"]["name"] == "rustudio"
+        assert rpc("initialize")["serverInfo"]["name"] == "roblox-editor"
         tools = {item["name"] for item in rpc("tools/list")["tools"]}
         assert {"session_info", "play", "save_place", "bee_edit"} <= tools
         for name in ("ui_action", "join_team_create", "open_roblox_place", "load_plugin", "upload_asset"):
@@ -57,8 +57,8 @@ def run(binary):
     with tempfile.TemporaryDirectory() as temporary:
         home = Path(temporary)
         env = dict(HOME=temporary, PATH="/usr/bin:/bin", XDG_RUNTIME_DIR=temporary,
-                   RUSTUDIO_MCP_SESSIONS=str(home / "sessions"), RUSTUDIO_NEXA_OFFLINE="1",
-                   RUSTUDIO_NEXA_EDITOR="1", RUSTUDIO_NO_AUDIO="1")
+                   ROBLOX_EDITOR_MCP_SESSIONS=str(home / "sessions"), ROBLOX_EDITOR_NEXA_OFFLINE="1",
+                   ROBLOX_EDITOR_NEXA_EDITOR="1", ROBLOX_EDITOR_NO_AUDIO="1")
         host, child = socket.socketpair()
         with host, child, subprocess.Popen(
             [binary, "--no-ui", "--no-render", "--no-plugins"], cwd=home,

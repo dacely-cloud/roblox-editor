@@ -2,8 +2,8 @@
 //! user's credentials and cannot tell us whether the experience has access.
 use crate::app::Editor;
 use rbx_dom_weak::types::Variant;
-use rustudio_account::{permissions::GrantReport, CloudApi, Endpoints};
-use rustudio_core::doc::SaveSnapshot;
+use roblox_editor_account::{permissions::GrantReport, CloudApi, Endpoints};
+use roblox_editor_core::doc::SaveSnapshot;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 
@@ -19,7 +19,7 @@ pub(super) struct Review {
     target: Target,
     rows: Vec<(u64, String)>,
     selected: HashSet<u64>,
-    pending: Option<Receiver<rustudio_account::Result<GrantReport>>>,
+    pending: Option<Receiver<roblox_editor_account::Result<GrantReport>>>,
 }
 
 // Content parsing for rendering accepts bare numbers and loose URLs. A
@@ -56,7 +56,7 @@ fn candidates(snapshot: &SaveSnapshot) -> Vec<(u64, String)> {
                 _ => None,
             };
             if let Some(id) = id {
-                if rustudio_core::doc::shadowed_decal_view(inst, key.as_str()) {
+                if roblox_editor_core::doc::shadowed_decal_view(inst, key.as_str()) {
                     continue;
                 }
                 rows.entry(id)
@@ -117,7 +117,7 @@ impl Editor {
                         let mut changed = self.game.assets.retry_ids(&ids);
                         changed |= self.game.textures.retry_ids(&ids);
                         for &id in &ids {
-                            changed |= rustudio_render::matpack::retry_surface_appearance_pack(id);
+                            changed |= roblox_editor_render::matpack::retry_surface_appearance_pack(id);
                         }
                         if changed {
                             self.game.asset_gen += 1;
@@ -228,7 +228,7 @@ impl Editor {
 mod tests {
     use super::*;
     use rbx_dom_weak::{types::ContentId, InstanceBuilder};
-    use rustudio_core::doc::Document;
+    use roblox_editor_core::doc::Document;
 
     #[test]
     fn permission_review_includes_source_and_child_without_failed_downloads() {

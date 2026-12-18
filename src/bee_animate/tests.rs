@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use glam::{EulerRot, Mat3, Quat, Vec3};
 use rbx_dom_weak::types::Ref;
-use rustudio_core::math::Xform;
+use roblox_editor_core::math::Xform;
 
 use crate::anim_editor::model::{AnimationData, EasingDirection, EasingStyle, TrackType};
 use crate::anim_editor::ops as ace_ops;
@@ -201,7 +201,7 @@ fn prop_parenting_and_camera_fx_work() {
 #[test]
 fn scene_overrides_interpolate_without_changing_place_data() {
     use super::project::{SceneTrack, Values};
-    let mut d = rustudio_core::doc::Document::new_place();
+    let mut d = roblox_editor_core::doc::Document::new_place();
     let r = d.find_child(d.dom.root_ref(), "Lighting").unwrap();
     let original = d.prop(r, "Brightness");
     let revision = d.place_revision;
@@ -248,7 +248,7 @@ fn object_particle_and_post_effect_keys_round_trip_and_clear() {
         BeeAnimatePlugin,
     };
     use rbx_dom_weak::InstanceBuilder;
-    use rustudio_core::doc::{self, Document};
+    use roblox_editor_core::doc::{self, Document};
     let mut doc = Document::new_place();
     let part = doc.insert(doc.workspace().unwrap(), InstanceBuilder::new("Part"));
     let emitter = doc.insert(part, InstanceBuilder::new("ParticleEmitter"));
@@ -332,7 +332,7 @@ rig:SetAttribute("Hits", rig:GetAttribute("Hits") .. parameter .. frame)
 fn live_module_sync_preserves_helpers_relinks_and_respects_undo() {
     use super::live::sync;
     use rbx_dom_weak::{types::Variant, ustr, InstanceBuilder};
-    let mut doc = rustudio_core::doc::Document::new_place();
+    let mut doc = roblox_editor_core::doc::Document::new_place();
     let parent = doc
         .find_child(doc.dom.root_ref(), "ReplicatedStorage")
         .unwrap();
@@ -437,8 +437,8 @@ fn clip_module_escapes_strings_and_skips_unused_fragments() {
 #[test]
 fn clip_module_binds_real_animation_track_without_duplicate_listeners() {
     use rbx_dom_weak::InstanceBuilder;
-    use rustudio_engine::runtime::{RunMode, World};
-    let mut doc = rustudio_core::doc::Document::new_place();
+    use roblox_editor_engine::runtime::{RunMode, World};
+    let mut doc = roblox_editor_core::doc::Document::new_place();
     super::live::sync(&mut doc, &mut fragment_clip(), false).unwrap();
     let server = doc
         .find_child(doc.dom.root_ref(), "ServerScriptService")
@@ -490,7 +490,7 @@ print("bee-clip-bind-pass")
         server,
         InstanceBuilder::new("Script").with_property("Source", source.to_owned()),
     );
-    rustudio_engine::globals_parity::show_internals(true);
+    roblox_editor_engine::globals_parity::show_internals(true);
     let rt = crate::studio_hooks::new_runtime().unwrap();
     rt.enter(World::new(doc, RunMode::Run));
     rt.bind_globals().unwrap();
@@ -507,7 +507,7 @@ print("bee-clip-bind-pass")
         rt.step(1. / 60.);
     }
     let output = rt.leave().output;
-    rustudio_engine::globals_parity::show_internals(false);
+    roblox_editor_engine::globals_parity::show_internals(false);
     assert!(
         output.iter().any(|(_, s)| s.contains("bee-clip-bind-pass")),
         "{output:?}"
@@ -517,7 +517,7 @@ print("bee-clip-bind-pass")
 #[test]
 fn live_module_survives_place_round_trip() {
     use crate::anim_editor::serialization;
-    use rustudio_core::doc::Document;
+    use roblox_editor_core::doc::Document;
     let mut doc = Document::new_place();
     let mut state = fragment_clip();
     let ws = doc.workspace().unwrap();
@@ -556,7 +556,7 @@ fn live_module_preview_uses_shared_locals_and_refreshes_source() {
     use crate::anim_editor::event_preview::Invocation;
     use rbx_dom_weak::InstanceBuilder;
     let context = egui::Context::default();
-    let mut app = crate::app::RustudioApp::new_in(
+    let mut app = crate::app::RobloxEditorApp::new_in(
         &context,
         None,
         None,
@@ -623,8 +623,8 @@ fn selected_inactive_keyframe_ghosts_respect_multi_tick_play_state_and_cap() {
         MAX_SELECTED_KEYFRAME_GHOSTS,
     };
     use rbx_dom_weak::{InstanceBuilder, WeakDom};
-    use rustudio_core::doc::Document;
-    use rustudio_core::math::Xform;
+    use roblox_editor_core::doc::Document;
+    use roblox_editor_core::math::Xform;
 
     let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
     let ws = dom.insert(dom.root_ref(), InstanceBuilder::new("Workspace"));

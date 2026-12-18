@@ -20,8 +20,8 @@ use rbx_dom_weak::types::{
 use rbx_dom_weak::ustr;
 
 use crate::app::Editor;
-use rustudio_core::doc;
-use rustudio_core::math::Xform;
+use roblox_editor_core::doc;
+use roblox_editor_core::math::Xform;
 use crate::props_layout::{Category, Frame, Row};
 
 pub(crate) const ROW_H: f32 = 21.0;
@@ -40,7 +40,7 @@ const LABEL_RIGHT_PAD: f32 = 6.0;
 
 #[inline]
 fn is_dark_theme() -> bool {
-    rustudio_engine::theme::appearance() == rustudio_engine::theme::Appearance::Dark
+    roblox_editor_engine::theme::appearance() == roblox_editor_engine::theme::Appearance::Dark
 }
 
 fn contrast_ratio(a: Color32, b: Color32) -> f32 {
@@ -74,7 +74,7 @@ fn row_sel_fg(base: Color32) -> Color32 {
         row_sel(),
         base,
         text(),
-        rustudio_engine::theme::selection_text(),
+        roblox_editor_engine::theme::selection_text(),
     )
 }
 
@@ -95,7 +95,7 @@ fn grid_line() -> Color32 {
     if is_dark_theme() {
         band()
     } else {
-        rustudio_engine::theme::divider()
+        roblox_editor_engine::theme::divider()
     }
 }
 
@@ -128,8 +128,8 @@ fn layout_elided_label(
 /// Property row primary text colour, derived dynamically from the active UI theme.
 #[inline]
 pub fn text() -> Color32 {
-    let t = rustudio_engine::theme::text();
-    if is_dark_theme() && t == rustudio_engine::theme::defaults::TEXT {
+    let t = roblox_editor_engine::theme::text();
+    if is_dark_theme() && t == roblox_editor_engine::theme::defaults::TEXT {
         Color32::from_rgb(188, 190, 200)
     } else {
         t
@@ -139,8 +139,8 @@ pub fn text() -> Color32 {
 /// Property row read-only text colour, derived dynamically from the active UI theme.
 #[inline]
 pub fn read_only() -> Color32 {
-    let d = rustudio_engine::theme::text_dim();
-    if is_dark_theme() && d == rustudio_engine::theme::defaults::TEXT_DIM {
+    let d = roblox_editor_engine::theme::text_dim();
+    if is_dark_theme() && d == roblox_editor_engine::theme::defaults::TEXT_DIM {
         Color32::from_rgb(73, 77, 90)
     } else {
         d
@@ -150,30 +150,30 @@ pub fn read_only() -> Color32 {
 /// Category header band and row grid separator colour.
 #[inline]
 pub fn band() -> Color32 {
-    rustudio_engine::theme::panel_dark()
+    roblox_editor_engine::theme::panel_dark()
 }
 
 /// Unchecked checkbox / placeholder swatch background.
 #[inline]
 fn box_off() -> Color32 {
-    rustudio_engine::theme::panel_alt()
+    roblox_editor_engine::theme::panel_alt()
 }
 
 #[inline]
 fn row_sel() -> Color32 {
-    if is_dark_theme() && rustudio_engine::theme::select_bg() == rustudio_engine::theme::defaults::SELECT_BG {
+    if is_dark_theme() && roblox_editor_engine::theme::select_bg() == roblox_editor_engine::theme::defaults::SELECT_BG {
         Color32::from_rgb(19, 35, 93)
     } else {
-        rustudio_engine::theme::select_bg()
+        roblox_editor_engine::theme::select_bg()
     }
 }
 
 #[inline]
 fn dropdown_bg(hovered: bool) -> Color32 {
     if hovered {
-        rustudio_engine::theme::active_tab()
+        roblox_editor_engine::theme::active_tab()
     } else {
-        rustudio_engine::theme::panel_alt()
+        roblox_editor_engine::theme::panel_alt()
     }
 }
 pub(crate) const FONT: f32 = 12.5;
@@ -230,7 +230,7 @@ pub struct PropertiesState {
     /// A slider being dragged: the property and the values before.
     pub slider_drag: Option<SliderDrag>,
     /// The ranged row last clicked: its editor stays shown (Studio shows it
-    /// on the selected row; rustudio also on hover).
+    /// on the selected row; Roblox editor also on hover).
     pub active_row: Option<String>,
     active_for: Option<Ref>,
     /// Each drawn row's rect, by property name (the self-test reads them).
@@ -313,12 +313,12 @@ fn has_prop(class: &str, name: &str) -> bool {
     }
     // Fall back to the Studio API dump for newer properties omitted from
     // rbx_reflection_database (e.g. MaterialService.<Material>Name).
-    if let Some(api) = rustudio_core::api::get() {
+    if let Some(api) = roblox_editor_core::api::get() {
         let mut cur = Some(class);
         while let Some(c) = cur {
             let Some(k) = api.classes.get(c) else { break };
             if let Some(m) = k.members.get(name) {
-                if m.kind == rustudio_core::api::Kind::Property {
+                if m.kind == roblox_editor_core::api::Kind::Property {
                     return true;
                 }
             }
@@ -428,18 +428,18 @@ pub fn panel_title(ed: &Editor) -> String {
         .game
         .play
         .as_ref()
-        .filter(|p| p.mode == rustudio_engine::runtime::RunMode::Play && p.multi_window)
+        .filter(|p| p.mode == roblox_editor_engine::runtime::RunMode::Play && p.multi_window)
         .and_then(|p| p.inspected_client)
         .filter(|&i| ed.game.play.as_ref().is_some_and(|p| i < p.client_windows.len()));
     let side = ed
         .game
         .play
         .as_ref()
-        .filter(|p| p.mode == rustudio_engine::runtime::RunMode::Play)
+        .filter(|p| p.mode == roblox_editor_engine::runtime::RunMode::Play)
         .map(|p| {
             if let Some(idx) = inspected_idx {
                 format!(" [{}]", p.client_label(idx))
-            } else if p.showing == rustudio_engine::runtime::Side::Server {
+            } else if p.showing == roblox_editor_engine::runtime::Side::Server {
                 " [Server]".to_string()
             } else {
                 format!(" [{}]", p.client_label(p.viewed_client))
@@ -463,7 +463,7 @@ pub fn expected_ref_class(class: &str, prop: &str) -> String {
     if prop == "Parent" {
         return "Instance".into();
     }
-    rustudio_core::api::get()
+    roblox_editor_core::api::get()
         .and_then(|api| api.prop_value_class(class, prop))
         .unwrap_or("Instance")
         .to_string()
@@ -517,13 +517,13 @@ fn parse_v3(s: &str) -> Option<Vec3> {
     parse_nums(s, 3).map(|p| Vec3::new(p[0], p[1], p[2]))
 }
 
-pub(crate) use rustudio_core::doc::nearest_brick;
+pub(crate) use roblox_editor_core::doc::nearest_brick;
 
 /// The BrickColor whose colour this exactly is (Studio adds its name).
 fn brick_name(rgb: [u8; 3]) -> Option<String> {
     (1..=1032u16)
         .filter_map(BrickColor::from_number)
-        .find(|b| rustudio_render::scene::brick_rgb(*b) == rgb)
+        .find(|b| roblox_editor_render::scene::brick_rgb(*b) == rgb)
         .map(|b| b.to_string())
 }
 
@@ -612,18 +612,18 @@ fn edit_assembly_info_with_links(
 /// Edit/Play-mode `Active` for joints and constraints (never called for
 /// `NoCollisionConstraint`, which has no `.Active` property).
 fn edit_joint_active(doc: &doc::Document, r: Ref, class: &str, playing: bool) -> bool {
-    if !rustudio_core::body::joint_enabled(doc, r) {
+    if !roblox_editor_core::body::joint_enabled(doc, r) {
         return false;
     }
     let in_ws = |x: Ref| doc.workspace().map_or(true, |ws| doc.is_ancestor(ws, x));
     if !in_ws(r) {
         return false;
     }
-    let is_rigid = rustudio_core::body::is_rigid_joint(class)
+    let is_rigid = roblox_editor_core::body::is_rigid_joint(class)
         && (class != "AnimationConstraint"
             || !matches!(doc.prop(r, "IsKinematic"), Some(Variant::Bool(false))));
     if is_rigid {
-        let Some((p0, p1)) = rustudio_core::body::joint_parts(doc, r) else {
+        let Some((p0, p1)) = roblox_editor_core::body::joint_parts(doc, r) else {
             return false;
         };
         return p0 != p1
@@ -637,7 +637,7 @@ fn edit_joint_active(doc: &doc::Document, r: Ref, class: &str, playing: bool) ->
         return false;
     }
     let att_part = |k: &str| match doc.prop(r, k) {
-        Some(Variant::Ref(a)) if a.is_some() => rustudio_core::body::attachment_part(doc, a),
+        Some(Variant::Ref(a)) if a.is_some() => roblox_editor_core::body::attachment_part(doc, a),
         _ => None,
     };
     let one_att = matches!(
@@ -646,7 +646,7 @@ fn edit_joint_active(doc: &doc::Document, r: Ref, class: &str, playing: bool) ->
     ) || (matches!(class, "AlignPosition" | "AlignOrientation")
         && doc::enum_u32(doc.prop(r, "Mode")) == Some(0));
     if doc::is_a(class, "JointInstance") {
-        let Some((p0, p1)) = rustudio_core::body::joint_parts(doc, r) else {
+        let Some((p0, p1)) = roblox_editor_core::body::joint_parts(doc, r) else {
             return false;
         };
         p0 != p1 && in_ws(p0) && in_ws(p1) && !(part_is_anchored(doc, p0) && part_is_anchored(doc, p1))
@@ -670,8 +670,8 @@ fn constraint_current_readout(doc: &doc::Document, r: Ref, class: &str, prop: &s
         _ => None,
     };
     let (Some(a0), Some(a1)) = (
-        refp("Attachment0").and_then(|a| rustudio_core::attachment::world(doc, a, true)),
-        refp("Attachment1").and_then(|a| rustudio_core::attachment::world(doc, a, true)),
+        refp("Attachment0").and_then(|a| roblox_editor_core::attachment::world(doc, a, true)),
+        refp("Attachment1").and_then(|a| roblox_editor_core::attachment::world(doc, a, true)),
     ) else {
         return 0.0;
     };
@@ -753,7 +753,7 @@ fn value_text(doc: &doc::Document, v: &Variant) -> String {
         Variant::Int64(i) => i.to_string(),
         Variant::Float32(f) => fmt_num(*f as f64),
         Variant::Float64(f) => fmt_num(*f),
-        Variant::Vector3(v) => fmt_v3(rustudio_core::math::v3(*v)),
+        Variant::Vector3(v) => fmt_v3(roblox_editor_core::math::v3(*v)),
         Variant::Vector2(v) => format!("{}, {}", fmt_num(v.x as f64), fmt_num(v.y as f64)),
         Variant::Vector3int16(v) => format!("{}, {}, {}", v.x, v.y, v.z),
         Variant::Vector2int16(v) => format!("{}, {}", v.x, v.y),
@@ -807,7 +807,7 @@ fn value_text(doc: &doc::Document, v: &Variant) -> String {
         Variant::Axes(a) => format!("{a:?}"),
         Variant::UniqueId(u) => u.to_string(),
         Variant::PhysicalProperties(_) => String::new(),
-        Variant::CFrame(cf) => fmt_v3(rustudio_core::math::v3(cf.position)),
+        Variant::CFrame(cf) => fmt_v3(roblox_editor_core::math::v3(cf.position)),
         other => format!("{:?}", other.ty()),
     }
 }
@@ -837,7 +837,7 @@ fn studio_font_families() -> &'static Vec<String> {
     static FAMILIES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     FAMILIES.get_or_init(|| {
         let mut out = Vec::new();
-        if let Some(dir) = rustudio_core::default_scripts::studio_dir() {
+        if let Some(dir) = roblox_editor_core::default_scripts::studio_dir() {
             if let Ok(entries) = std::fs::read_dir(dir.join("content/fonts/families")) {
                 for entry in entries.flatten() {
                     let path = entry.path();
@@ -986,7 +986,7 @@ enum Edit {
 }
 
 fn part_phys_array(doc: &doc::Document, r: Ref) -> [f32; 6] {
-    let p = rustudio_physics::physics::phys_props(doc, r);
+    let p = roblox_editor_physics::physics::phys_props(doc, r);
     let acoustic = match doc.prop(r, "CustomPhysicalProperties") {
         Some(Variant::PhysicalProperties(PhysicalProperties::Custom(c))) => c.acoustic_absorption(),
         _ => 1.0,
@@ -1131,14 +1131,14 @@ impl Editor {
     }
 
     fn properties_ui_inner(&mut self, ui: &mut egui::Ui) {
-        let _p = rustudio_core::bench::scope("properties_build");
+        let _p = roblox_editor_core::bench::scope("properties_build");
         self.props.enum_popup_open = false;
         let ime_h = crate::android_bridge::ime_height_for(ui.ctx());
         self.props.ime_grew_this_frame = ime_h > self.props.last_ime_h + 1.0;
         self.props.last_ime_h = ime_h;
         // Studio: the filter field always, its shortcut in the hint; the
         // selection's class and name are in the panel's title.
-        let filter_hint = if cfg!(target_os = "android") || rustudio_core::rustudio_settings::mobile_ui() {
+        let filter_hint = if cfg!(target_os = "android") || roblox_editor_core::roblox_editor_settings::mobile_ui() {
             "Filter Properties".to_string()
         } else {
             format!("Filter Properties ({})", crate::studio_ui::shortcut_label("Ctrl+Shift+P"))
@@ -1311,7 +1311,7 @@ impl Editor {
         let painter = p.ui.painter();
         painter.rect_filled(r, 0.0, band());
         let tri = Rect::from_center_size(Pos2::new(r.min.x + 10.0, r.center().y), Vec2::splat(12.0));
-        rustudio_engine::ti::paint(painter, tri, if folded { "caret-right-filled" } else { "caret-down-filled" }, text());
+        roblox_editor_engine::ti::paint(painter, tri, if folded { "caret-right-filled" } else { "caret-down-filled" }, text());
         painter.text(
             Pos2::new(r.min.x + INDENT, r.center().y),
             egui::Align2::LEFT_CENTER,
@@ -1322,7 +1322,7 @@ impl Editor {
         let mut clicked = resp.clicked();
         if let Some(hit) = plus_hit {
             let pr = Rect::from_center_size(Pos2::new(r.max.x - 14.0, r.center().y), Vec2::splat(14.0));
-            rustudio_engine::ti::paint(p.ui.painter(), pr, "plus", text());
+            roblox_editor_engine::ti::paint(p.ui.painter(), pr, "plus", text());
             if clicked && resp.interact_pointer_pos().is_some_and(|q| pr.expand(3.0).contains(q)) {
                 *hit = true;
                 clicked = false;
@@ -1334,7 +1334,7 @@ impl Editor {
 
     /// The two-column cell frame of a row: (row rect, name right edge, value rect).
     fn cells(p: &mut Painter, key: &str) -> (Rect, Rect, egui::Response) {
-        let row_h = if rustudio_core::rustudio_settings::mobile_ui() { 28.0 } else { ROW_H };
+        let row_h = if roblox_editor_core::roblox_editor_settings::mobile_ui() { 28.0 } else { ROW_H };
         let (r, resp) = p.row(key, row_h + 1.0);
         let painter = p.ui.painter();
         let line_col = grid_line();
@@ -1363,7 +1363,7 @@ impl Editor {
         let x = r.min.x + INDENT + depth * 18.0;
         if let Some(open) = arrow {
             let tri = Rect::from_center_size(Pos2::new(x - 15.0, r.center().y), Vec2::splat(11.0));
-            rustudio_engine::ti::paint(&painter, tri, if open { "caret-down-filled" } else { "caret-right-filled" }, color);
+            roblox_editor_engine::ti::paint(&painter, tri, if open { "caret-down-filled" } else { "caret-right-filled" }, color);
         }
         let font = if bold {
             FontId::new(FONT, egui::FontFamily::Name("bold".into()))
@@ -1673,20 +1673,20 @@ impl Editor {
                 let links = self.cached_rigid_links();
                 if !links.contains_key(&r) {
                     return Some(match name {
-                        "Mass" => Variant::Float32(rustudio_physics::physics::part_mass(doc, r).mass),
+                        "Mass" => Variant::Float32(roblox_editor_physics::physics::part_mass(doc, r).mass),
                         "AssemblyRootPart" => Variant::Ref(r),
                         "AssemblyMass" => {
                             if part_is_anchored(doc, r) {
                                 Variant::String("inf".into())
                             } else {
-                                Variant::Float32(rustudio_physics::physics::part_mass(doc, r).mass)
+                                Variant::Float32(roblox_editor_physics::physics::part_mass(doc, r).mass)
                             }
                         }
                         _ => {
-                            let pm = rustudio_physics::physics::part_mass(doc, r);
-                            let xf = rustudio_render::scene::xform_of(doc, r)
+                            let pm = roblox_editor_physics::physics::part_mass(doc, r);
+                            let xf = roblox_editor_render::scene::xform_of(doc, r)
                                 .unwrap_or(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY });
-                            Variant::Vector3(rustudio_core::math::rv3(xf.apply(pm.com)))
+                            Variant::Vector3(roblox_editor_core::math::rv3(xf.apply(pm.com)))
                         }
                     });
                 }
@@ -1696,7 +1696,7 @@ impl Editor {
                     if massless && p != root && !part_is_anchored(doc, p) {
                         0.0
                     } else {
-                        rustudio_physics::physics::part_mass(doc, p).mass
+                        roblox_editor_physics::physics::part_mass(doc, p).mass
                     }
                 };
                 Some(match name {
@@ -1711,10 +1711,10 @@ impl Editor {
                         let mut total_m = 0.0f32;
                         let mut weighted = Vec3::ZERO;
                         for &p in &members {
-                            let pm = rustudio_physics::physics::part_mass(doc, p);
+                            let pm = roblox_editor_physics::physics::part_mass(doc, p);
                             let em = eff_mass(p);
                             if em > 0.0 {
-                                let xf = rustudio_render::scene::xform_of(doc, p)
+                                let xf = roblox_editor_render::scene::xform_of(doc, p)
                                     .unwrap_or(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY });
                                 weighted += xf.apply(pm.com) * em;
                                 total_m += em;
@@ -1723,18 +1723,18 @@ impl Editor {
                         let com = if total_m > 0.0 {
                             weighted / total_m
                         } else {
-                            rustudio_render::scene::xform_of(doc, root)
+                            roblox_editor_render::scene::xform_of(doc, root)
                                 .map(|x| x.pos)
                                 .unwrap_or_default()
                         };
-                        Variant::Vector3(rustudio_core::math::rv3(com))
+                        Variant::Vector3(roblox_editor_core::math::rv3(com))
                     }
                 })
             }
             // Constraint & rigid joint `Active` readout (NoCollisionConstraint has no `.Active`).
             "Active"
                 if class != "NoCollisionConstraint"
-                    && (rustudio_core::body::is_rigid_joint(class)
+                    && (roblox_editor_core::body::is_rigid_joint(class)
                         || doc::is_a(class, "JointInstance")
                         || doc::is_a(class, "Constraint")) =>
             {
@@ -1857,19 +1857,19 @@ impl Editor {
                 let doc = &self.game.doc;
                 let world = name.starts_with("World");
                 let xf = if world {
-                    rustudio_core::attachment::world(doc, r, false)?
+                    roblox_editor_core::attachment::world(doc, r, false)?
                 } else {
-                    rustudio_core::attachment::local(doc, r, false)
+                    roblox_editor_core::attachment::local(doc, r, false)
                 };
                 let axis = if name.ends_with("SecondaryAxis") { xf.rot.y_axis } else { xf.rot.x_axis };
-                Some(Variant::Vector3(rustudio_core::math::rv3(axis)))
+                Some(Variant::Vector3(roblox_editor_core::math::rv3(axis)))
             }
             // WorldCFrame is computed from the attachment's CFrame and its
             // parent part, so it moves with the part and is never a stored
             // property. (The row itself is a Position / Orientation frame;
             // this covers reads outside the row, such as multi-selection.)
             "WorldCFrame" if doc::is_a(class, "Attachment") => {
-                rustudio_core::attachment::world(&self.game.doc, r, false).map(|xf| Variant::CFrame(xf.to_cframe()))
+                roblox_editor_core::attachment::world(&self.game.doc, r, false).map(|xf| Variant::CFrame(xf.to_cframe()))
             }
             "Use2022Materials" if class == "MaterialService" => {
                 let on = self
@@ -1980,16 +1980,16 @@ impl Editor {
                 let painter = p.ui.painter();
                 if mixed {
                     // Studio tri-state indeterminate checkbox when multi-selected values differ.
-                    painter.rect_filled(br, 2.0, if ro { read_only() } else { rustudio_engine::theme::text_dim() });
+                    painter.rect_filled(br, 2.0, if ro { read_only() } else { roblox_editor_engine::theme::text_dim() });
                     let dash = Rect::from_center_size(br.center(), Vec2::new(8.0, 2.0));
-                    painter.rect_filled(dash, 0.5, rustudio_engine::theme::panel());
+                    painter.rect_filled(dash, 0.5, roblox_editor_engine::theme::panel());
                 } else if *b {
-                    painter.rect_filled(br, 2.0, if ro { read_only() } else { rustudio_engine::theme::text() });
-                    rustudio_engine::ti::paint(painter, br.shrink(1.0), "check", rustudio_engine::theme::panel());
+                    painter.rect_filled(br, 2.0, if ro { read_only() } else { roblox_editor_engine::theme::text() });
+                    roblox_editor_engine::ti::paint(painter, br.shrink(1.0), "check", roblox_editor_engine::theme::panel());
                 } else {
                     painter.rect_filled(br, 2.0, box_off());
                     if !is_dark_theme() {
-                        painter.rect_stroke(br, 2.0, Stroke::new(1.0, rustudio_engine::theme::divider()), egui::StrokeKind::Inside);
+                        painter.rect_stroke(br, 2.0, Stroke::new(1.0, roblox_editor_engine::theme::divider()), egui::StrokeKind::Inside);
                     }
                 }
                 if clicked_value && !ro {
@@ -2042,7 +2042,7 @@ impl Editor {
                         (rgb, None)
                     }
                     Variant::Color3uint8(c) => ([c.r, c.g, c.b], None),
-                    Variant::BrickColor(b) => (rustudio_render::scene::brick_rgb(*b), Some(b.to_string())),
+                    Variant::BrickColor(b) => (roblox_editor_render::scene::brick_rgb(*b), Some(b.to_string())),
                     _ => unreachable!(),
                 };
                 let sw = Rect::from_min_size(Pos2::new(v.min.x + 2.0, v.center().y - 6.0), Vec2::splat(12.0));
@@ -2132,7 +2132,7 @@ impl Editor {
                     let tv = Rect::from_min_max(Pos2::new(sw.max.x + 6.0, v.min.y), v.max);
                     Self::value_label(p, tv, &text, color);
                 } else {
-                    let mobile = rustudio_core::rustudio_settings::mobile_ui();
+                    let mobile = roblox_editor_core::roblox_editor_settings::mobile_ui();
                     let btn_w = if mobile { 32.0 } else { 20.0 };
                     let has_btn = v.width() > if mobile { 68.0 } else { 56.0 };
                     let (text_max_x, btn_clicked) = if has_btn {
@@ -2306,7 +2306,7 @@ impl Editor {
                                         let (r, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ITEM_H), Sense::click());
                                         let is_sel = !effective_mixed && *n == effective_cur;
                                         if is_sel || resp.hovered() {
-                                            let bg = if is_sel { row_sel() } else { rustudio_engine::theme::panel_alt() };
+                                            let bg = if is_sel { row_sel() } else { roblox_editor_engine::theme::panel_alt() };
                                             ui.painter().rect_filled(r, 0.0, bg);
                                         }
                                         let fg = if is_sel { row_sel_fg(text()) } else { text() };
@@ -2395,11 +2395,11 @@ impl Editor {
                 }
             }
             Variant::Vector3(v3) => {
-                let g = rustudio_core::math::v3(*v3);
+                let g = roblox_editor_core::math::v3(*v3);
                 let shown = if mixed { String::new() } else { fmt_v3(g) };
                 if let Some(t) = self.text_cell(p, name, v, &shown, ro, clicked_value) {
                     if let Some(n) = parse_v3(&t) {
-                        edits.push(Edit::Prop(name.to_string(), Variant::Vector3(rustudio_core::math::rv3(n))));
+                        edits.push(Edit::Prop(name.to_string(), Variant::Vector3(roblox_editor_core::math::rv3(n))));
                     }
                 }
                 if open {
@@ -2591,7 +2591,7 @@ impl Editor {
             // right-aligned `...` button opening the curve editor.
             Variant::NumberSequence(_) => {
                 let shown = if mixed { String::new() } else { value_text(&self.game.doc, &value) };
-                let mobile = rustudio_core::rustudio_settings::mobile_ui();
+                let mobile = roblox_editor_core::roblox_editor_settings::mobile_ui();
                 let btn_w = if mobile { 32.0 } else { 20.0 };
                 let has_btn = !ro && v.width() > if mobile { 48.0 } else { 36.0 };
                 let (text_v, btn_clicked) = if has_btn {
@@ -2669,7 +2669,7 @@ impl Editor {
                                         let (r, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ITEM_H), Sense::click());
                                         let is_sel = !fam_mixed && *fam == cur_fam;
                                         if is_sel || resp.hovered() {
-                                            let bg = if is_sel { row_sel() } else { rustudio_engine::theme::panel_alt() };
+                                            let bg = if is_sel { row_sel() } else { roblox_editor_engine::theme::panel_alt() };
                                             ui.painter().rect_filled(r, 0.0, bg);
                                         }
                                         let fg = if is_sel { row_sel_fg(text()) } else { text() };
@@ -2734,7 +2734,7 @@ impl Editor {
                                     let (r, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ITEM_H), Sense::click());
                                     let is_sel = !w_mixed && *w == f.weight;
                                     if is_sel || resp.hovered() {
-                                        let bg = if is_sel { row_sel() } else { rustudio_engine::theme::panel_alt() };
+                                        let bg = if is_sel { row_sel() } else { roblox_editor_engine::theme::panel_alt() };
                                         ui.painter().rect_filled(r, 0.0, bg);
                                     }
                                     let fg = if is_sel { row_sel_fg(text()) } else { text() };
@@ -2782,7 +2782,7 @@ impl Editor {
                                     let (r, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ITEM_H), Sense::click());
                                     let is_sel = !s_mixed && *st == f.style;
                                     if is_sel || resp.hovered() {
-                                        let bg = if is_sel { row_sel() } else { rustudio_engine::theme::panel_alt() };
+                                        let bg = if is_sel { row_sel() } else { roblox_editor_engine::theme::panel_alt() };
                                         ui.painter().rect_filled(r, 0.0, bg);
                                     }
                                     let fg = if is_sel { row_sel_fg(text()) } else { text() };
@@ -2810,11 +2810,11 @@ impl Editor {
                             && self.ref_value_accepts(name, sel, &expected, payload.0[0]);
                         dnd_valid = Some(valid);
                         if valid {
-                            p.ui.painter().rect_filled(v, 2.0, rustudio_engine::theme::select_bg());
+                            p.ui.painter().rect_filled(v, 2.0, roblox_editor_engine::theme::select_bg());
                             p.ui.painter().rect_stroke(
                                 v,
                                 2.0,
-                                egui::Stroke::new(1.0, rustudio_engine::theme::select()),
+                                egui::Stroke::new(1.0, roblox_editor_engine::theme::select()),
                                 egui::StrokeKind::Inside,
                             );
                             p.ui.ctx().set_cursor_icon(egui::CursorIcon::Copy);
@@ -2822,7 +2822,7 @@ impl Editor {
                             p.ui.painter().rect_stroke(
                                 v,
                                 2.0,
-                                egui::Stroke::new(1.0, rustudio_engine::theme::error()),
+                                egui::Stroke::new(1.0, roblox_editor_engine::theme::error()),
                                 egui::StrokeKind::Inside,
                             );
                             p.ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
@@ -2851,8 +2851,8 @@ impl Editor {
                     }
                 }
                 if picking_this && dnd_valid.is_none() {
-                    p.ui.painter().rect_filled(v, 2.0, rustudio_engine::theme::select_bg());
-                    p.ui.painter().rect_stroke(v, 2.0, egui::Stroke::new(1.0, rustudio_engine::theme::select()), egui::StrokeKind::Inside);
+                    p.ui.painter().rect_filled(v, 2.0, roblox_editor_engine::theme::select_bg());
+                    p.ui.painter().rect_stroke(v, 2.0, egui::Stroke::new(1.0, roblox_editor_engine::theme::select()), egui::StrokeKind::Inside);
                 }
                 let can_clear = !ro && !dragging_any && name != "Parent" && (mixed || cur.is_some());
                 let (label_v, clear_clicked) = if can_clear && v.width() > 36.0 {
@@ -2888,7 +2888,7 @@ impl Editor {
                         value_text(&self.game.doc, &value)
                     };
                     let text_col = if picking_this || dnd_valid == Some(true) {
-                        if is_dark_theme() { Color32::from_rgb(180, 215, 255) } else { rustudio_engine::theme::accent() }
+                        if is_dark_theme() { Color32::from_rgb(180, 215, 255) } else { roblox_editor_engine::theme::accent() }
                     } else {
                         color
                     };
@@ -2977,7 +2977,7 @@ impl Editor {
                                 let (r, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ITEM_H), Sense::click());
                                 let is_sel = !mixed && cur_s.is_empty();
                                 if is_sel || resp.hovered() {
-                                    let bg = if is_sel { row_sel() } else { rustudio_engine::theme::panel_alt() };
+                                    let bg = if is_sel { row_sel() } else { roblox_editor_engine::theme::panel_alt() };
                                     ui.painter().rect_filled(r, 0.0, bg);
                                 }
                                 let fg = if is_sel { row_sel_fg(read_only()) } else { read_only() };
@@ -2989,7 +2989,7 @@ impl Editor {
                                     let (r, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ITEM_H), Sense::click());
                                     let is_sel = !mixed && cur_s == vname;
                                     if is_sel || resp.hovered() {
-                                        let bg = if is_sel { row_sel() } else { rustudio_engine::theme::panel_alt() };
+                                        let bg = if is_sel { row_sel() } else { roblox_editor_engine::theme::panel_alt() };
                                         ui.painter().rect_filled(r, 0.0, bg);
                                     }
                                     let fg = if is_sel { row_sel_fg(text()) } else { text() };
@@ -3005,7 +3005,7 @@ impl Editor {
                                         let lbl = format!("{vname} ({bm_name})");
                                         let (r, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ITEM_H), Sense::click());
                                         if resp.hovered() {
-                                            ui.painter().rect_filled(r, 0.0, rustudio_engine::theme::panel_alt());
+                                            ui.painter().rect_filled(r, 0.0, roblox_editor_engine::theme::panel_alt());
                                         }
                                         ui.painter().text(Pos2::new(r.min.x + 6.0, r.center().y), egui::Align2::LEFT_CENTER, &lbl, FontId::proportional(FONT), text());
                                         if resp.clicked() {
@@ -3148,11 +3148,11 @@ impl Editor {
         );
         let painter = p.ui.painter().clone();
         if edit && btn_resp.hovered() {
-            painter.rect_filled(btn, 2.0, rustudio_engine::theme::panel_alt());
+            painter.rect_filled(btn, 2.0, roblox_editor_engine::theme::panel_alt());
         }
         if playing {
             // Studio 0.748 Pause icon: two yellow vertical bars with dark outline.
-            let yellow = rustudio_engine::theme::warn();
+            let yellow = roblox_editor_engine::theme::warn();
             let edge = Stroke::new(1.0, band());
             let c = btn.center();
             let left_bar = Rect::from_min_size(Pos2::new(c.x - 4.5, c.y - 5.0), Vec2::new(3.5, 10.0));
@@ -3164,7 +3164,7 @@ impl Editor {
         } else {
             // Studio 0.748 Play icon: green right-pointing triangle.
             let green = if edit && len > 0.0 {
-                rustudio_engine::theme::success()
+                roblox_editor_engine::theme::success()
             } else {
                 Color32::from_rgb(65, 118, 78)
             };
@@ -3243,13 +3243,13 @@ impl Editor {
         self.ui_rects.insert("props.slider", slider);
         self.ui_rects.insert("props.spin", spin);
         let painter = p.ui.painter().clone();
-        let spin_bg = if is_dark_theme() { ps::SPIN_BG } else { rustudio_engine::theme::panel_alt() };
+        let spin_bg = if is_dark_theme() { ps::SPIN_BG } else { roblox_editor_engine::theme::panel_alt() };
         painter.rect_filled(cell, 0.0, spin_bg);
         let arrows = Rect::from_min_max(Pos2::new(spin.max.x - 12.0, spin.min.y), spin.max);
         let up = Rect::from_min_max(arrows.min, Pos2::new(arrows.max.x, arrows.center().y));
         let down = Rect::from_min_max(Pos2::new(arrows.min.x, arrows.center().y), arrows.max);
-        rustudio_engine::ti::paint(&painter, Rect::from_center_size(up.center() + Vec2::new(0.0, 1.5), Vec2::splat(9.0)), "chevron-up", text());
-        rustudio_engine::ti::paint(&painter, Rect::from_center_size(down.center() - Vec2::new(0.0, 1.5), Vec2::splat(9.0)), "chevron-down", text());
+        roblox_editor_engine::ti::paint(&painter, Rect::from_center_size(up.center() + Vec2::new(0.0, 1.5), Vec2::splat(9.0)), "chevron-up", text());
+        roblox_editor_engine::ti::paint(&painter, Rect::from_center_size(down.center() - Vec2::new(0.0, 1.5), Vec2::splat(9.0)), "chevron-down", text());
         let text_rect = Rect::from_min_max(spin.min + Vec2::new(4.0, 0.0), Pos2::new(arrows.min.x - 2.0, spin.max.y));
         let on_text = resp.interact_pointer_pos().is_some_and(|q| text_rect.contains(q));
         if let Some(t) = self.text_cell(p, name, text_rect, &text_val, false, clicked_value && on_text) {
@@ -3616,7 +3616,7 @@ impl Editor {
                 BrickPick::Picked(b) => edits.push(Edit::Prop(pop.prop.clone(), Variant::BrickColor(b))),
                 BrickPick::MoreColors => {
                     // Studio's More Colors opens the colour dialog on Color.
-                    let rgb = current.map(rustudio_render::scene::brick_rgb).unwrap_or([163, 162, 165]);
+                    let rgb = current.map(roblox_editor_render::scene::brick_rgb).unwrap_or([163, 162, 165]);
                     let prop = if first.and_then(|r| self.game.doc.class_of(r)).is_some_and(|c| doc::is_a(&c, "BasePart")) { "Color" } else { pop.prop.as_str() };
                     let prop = prop.to_string();
                     self.open_color_dialog(&prop, rgb);
@@ -3750,7 +3750,7 @@ impl Editor {
             Frame::ModelOrigin | Frame::WorldPivot => crate::part_drag::editor_model_pivot(&self.game.doc, r),
             // An Attachment's CFrame defaults to identity, as Roblox's does.
             Frame::AttachmentCFrame => Some(cf_of(self.game.doc.prop(r, "CFrame")).unwrap_or(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY })),
-            Frame::AttachmentWorldCFrame => rustudio_core::attachment::world(&self.game.doc, r, false),
+            Frame::AttachmentWorldCFrame => roblox_editor_core::attachment::world(&self.game.doc, r, false),
         }
     }
 
@@ -3787,7 +3787,7 @@ impl Editor {
             let (r, v, resp) = Self::cells(p, &format!("tag:{t}"));
             Self::name_text(p, r, 0.0, &t, text(), None);
             let x = Rect::from_center_size(Pos2::new(v.max.x - 8.0, v.center().y), Vec2::splat(12.0));
-            rustudio_engine::ti::paint(p.ui.painter(), x, "x", text());
+            roblox_editor_engine::ti::paint(p.ui.painter(), x, "x", text());
             if resp.clicked() && resp.interact_pointer_pos().is_some_and(|q| x.expand(3.0).contains(q)) {
                 edits.push(Edit::RemoveTag(t));
             }
@@ -3946,7 +3946,7 @@ impl Editor {
                 }
                 // A part's BrickColor sets its Color (the colour it is drawn with).
                 Edit::Prop(name, Variant::BrickColor(b)) if name == "BrickColor" && self.game.doc.class_of(first).is_some_and(|c| doc::is_a(&c, "BasePart")) => {
-                    let rgb = rustudio_render::scene::brick_rgb(b);
+                    let rgb = roblox_editor_render::scene::brick_rgb(b);
                     let changes = sel
                         .iter()
                         .copied()
@@ -4093,7 +4093,7 @@ impl Editor {
                     if matches!(name.as_str(), "Axis" | "SecondaryAxis" | "WorldAxis" | "WorldSecondaryAxis")
                         && self.game.doc.class_of(first).is_some_and(|c| doc::is_a(&c, "Attachment")) =>
                 {
-                    let v = rustudio_core::math::v3(v);
+                    let v = roblox_editor_core::math::v3(v);
                     let changes: Vec<_> = sel
                         .iter()
                         .filter_map(|&r| self.attachment_axis_change(r, &name, v))
@@ -4131,7 +4131,7 @@ impl Editor {
                                 (Variant::Float32(f), Some(c)) if c == "Camera" && name == "FieldOfView" => {
                                     Variant::Float32(f.clamp(1.0, 120.0))
                                 }
-                                (Variant::Float32(f), Some(c)) => rustudio_core::mech::setter_clamp(&c, &name, *f)
+                                (Variant::Float32(f), Some(c)) => roblox_editor_core::mech::setter_clamp(&c, &name, *f)
                                     .map(Variant::Float32)
                                     .unwrap_or_else(|| v.clone()),
                                 _ => v.clone(),
@@ -4157,7 +4157,7 @@ impl Editor {
                                 let Variant::Vector3(nv) = self.prop_value(r, &c, &name).and_then(|old| sub.apply(&old))? else {
                                     return None;
                                 };
-                                self.attachment_axis_change(r, &name, rustudio_core::math::v3(nv))
+                                self.attachment_axis_change(r, &name, roblox_editor_core::math::v3(nv))
                             })
                             .collect();
                         if !changes.is_empty() {
@@ -4208,7 +4208,7 @@ impl Editor {
                 .iter()
                 .filter_map(|(r, name, _)| {
                     let c = self.game.doc.class_of(*r)?;
-                    if rustudio_engine::runtime::joint_pose_property(c.as_str(), name.as_str()) {
+                    if roblox_editor_engine::runtime::joint_pose_property(c.as_str(), name.as_str()) {
                         let old = self.prop_value(*r, &c, name.as_str());
                         Some((*r, name.as_str().to_string(), old))
                     } else {
@@ -4230,7 +4230,7 @@ impl Editor {
         }
         let mut pose_changes: Vec<(Ref, rbx_dom_weak::Ustr, Variant)> = Vec::new();
         for (r, name, old) in joint_edits {
-            for (part, xf) in rustudio_engine::runtime::joint_property_moves(&self.game.doc, r, &name, old.as_ref()) {
+            for (part, xf) in roblox_editor_engine::runtime::joint_property_moves(&self.game.doc, r, &name, old.as_ref()) {
                 let cf = Variant::CFrame(xf.to_cframe());
                 if let Some(slot) = pose_changes.iter_mut().find(|(p, _, _)| *p == part) {
                     slot.2 = cf;
@@ -4310,7 +4310,7 @@ impl Editor {
                 // WorldCFrame is the parent part's frame (with the Bones above
                 // it) × the stored local CFrame; write the local part without
                 // world-origin cancellation.
-                let parent = rustudio_core::attachment::parent(&self.game.doc, r, true)
+                let parent = roblox_editor_core::attachment::parent(&self.game.doc, r, true)
                     .unwrap_or(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY });
                 let local = parent.to_local(&new);
                 vec![(r, ustr("CFrame"), cf(&local))]
@@ -4361,7 +4361,7 @@ impl Editor {
 
     /// The `CFrame` change that sets `Attachment.Axis` / `SecondaryAxis` (or
     /// their World versions), the same rule as the Lua runtime's setter
-    /// (crates/rustudio-engine/src/runtime.rs): Axis becomes the X axis and
+    /// (crates/roblox-editor-engine/src/runtime.rs): Axis becomes the X axis and
     /// the old Y is made perpendicular to it (Z = X × Y); SecondaryAxis
     /// keeps X and takes Y perpendicular to it. A zero vector changes
     /// nothing.
@@ -4371,7 +4371,7 @@ impl Editor {
             return None;
         }
         let local_cf = cf_of(doc.prop(r, "CFrame")).unwrap_or(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY });
-        let parent = rustudio_core::attachment::parent(doc, r, true)
+        let parent = roblox_editor_core::attachment::parent(doc, r, true)
             .unwrap_or(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY });
         let v = if name.starts_with("World") { parent.rot.transpose() * v } else { v };
         let rot = attachment_rot_after_axis(local_cf.rot, v, name.ends_with("SecondaryAxis"));
@@ -4423,7 +4423,7 @@ fn text_cell_on(
             // collapses any non-empty cursor selection when `!owns_ime_events`.
             ctx.memory_mut(|m| m.request_focus(eid));
             ensure_ime_output(&ctx, v, p.ui.clip_rect());
-            if rustudio_core::rustudio_settings::mobile_ui() && v.is_positive() {
+            if roblox_editor_core::roblox_editor_settings::mobile_ui() && v.is_positive() {
                 p.ui.scroll_to_rect(v.expand2(Vec2::new(0.0, 28.0)), Some(egui::Align::Center));
             }
             crate::android_bridge::show_keyboard_now();
@@ -4434,7 +4434,7 @@ fn text_cell_on(
         return None;
     }
     let mut text = props.editing.as_ref().map(|(_, t)| t.clone()).unwrap_or_default();
-    let mobile = rustudio_core::rustudio_settings::mobile_ui();
+    let mobile = roblox_editor_core::roblox_editor_settings::mobile_ui();
     let cell_hit = |q: Pos2| {
         v.contains(q)
             || props
@@ -4733,7 +4733,7 @@ fn typed_empty(class: &str, prop: &str) -> Option<Variant> {
         }
     }
     // Fall back to the Studio API dump when rbx_reflection_database predates the property
-    let api = rustudio_core::api::get()?;
+    let api = roblox_editor_core::api::get()?;
     let mut cur = Some(class);
     while let Some(c) = cur {
         let k = api.classes.get(c)?;
@@ -5017,17 +5017,17 @@ fn collision_fidelity_prop_changes(
             Some(Variant::Vector3(v)) => Vec3::new(v.x, v.y, v.z),
             _ => Vec3::ONE,
         };
-        let cfg = if fid == rustudio_physics::physics_mesh::FIDELITY_BOX {
-            Some(rustudio_physics::physics_mesh::build_box_physical_config(size))
+        let cfg = if fid == roblox_editor_physics::physics_mesh::FIDELITY_BOX {
+            Some(roblox_editor_physics::physics_mesh::build_box_physical_config(size))
         } else {
             let mesh_id = doc::content_string(doc.prop(r, "MeshId"))
                 .filter(|s| !s.is_empty())
                 .or_else(|| doc::content_string(doc.prop(r, "MeshContent")).filter(|s| !s.is_empty()));
             mesh_id
                 .as_deref()
-                .and_then(|id| rustudio_core::assets::cached_bytes(id, doc_dir))
-                .and_then(|bytes| rustudio_core::mesh::parse(&bytes).ok())
-                .map(|m| rustudio_physics::physics_mesh::build_physical_config(&m.positions, size, fid))
+                .and_then(|id| roblox_editor_core::assets::cached_bytes(id, doc_dir))
+                .and_then(|bytes| roblox_editor_core::mesh::parse(&bytes).ok())
+                .map(|m| roblox_editor_physics::physics_mesh::build_physical_config(&m.positions, size, fid))
         };
         if let Some(cfg) = cfg {
             for (k, v) in cfg.dom_properties() {
@@ -5048,9 +5048,9 @@ mod tests {
         let mut harness = crate::app::Harness::test_empty();
         harness.no_plugins = true;
         harness.no_addons = true;
-        let mut app = crate::app::RustudioApp::new_in(&ctx, None, None, None, harness, false);
+        let mut app = crate::app::RobloxEditorApp::new_in(&ctx, None, None, None, harness, false);
         let ed = &mut app.ed;
-        ed.game.doc = rustudio_core::doc::Document::new_place();
+        ed.game.doc = roblox_editor_core::doc::Document::new_place();
         let camera = ed.game.doc.ensure_current_camera().unwrap();
         ed.game.doc.selection = vec![camera];
         let before = ed.game.cam.pos;
@@ -5168,7 +5168,7 @@ mod tests {
         let old = Variant::UDim2(UDim2::new(UDim::new(0.0, 0), UDim::new(0.0, 0)));
         let Some(Variant::UDim2(u)) = super::parse_like(&old, "{0.5, 10},{1, -20}") else { panic!() };
         assert_eq!((u.x.scale, u.x.offset, u.y.scale, u.y.offset), (0.5, 10, 1.0, -20));
-        assert_eq!(super::value_text(&rustudio_core::doc::Document::new_place(), &Variant::UDim2(u)), "{0.5, 10},{1, -20}");
+        assert_eq!(super::value_text(&roblox_editor_core::doc::Document::new_place(), &Variant::UDim2(u)), "{0.5, 10},{1, -20}");
         let Some(Variant::UDim2(u)) = super::parse_like(&old, "{0.5, 10}, {1, -20}") else { panic!() };
         assert_eq!((u.x.scale, u.x.offset, u.y.scale, u.y.offset), (0.5, 10, 1.0, -20));
         let Some(Variant::UDim2(u)) = super::parse_like(&old, "0.25,0,0.75,4") else { panic!() };
@@ -5206,7 +5206,7 @@ mod tests {
             Color3, ColorSequence, ColorSequenceKeypoint, Font as RbxFont, FontStyle, FontWeight, NumberRange,
             NumberSequence, NumberSequenceKeypoint, Rect as RbxRect, UDim, UDim2, Variant, Vector2,
         };
-        let doc = rustudio_core::doc::Document::new_place();
+        let doc = roblox_editor_core::doc::Document::new_place();
 
         // Rect 
         let r_old = Variant::Rect(RbxRect::new(Vector2::new(0.0, 0.0), Vector2::new(0.0, 0.0)));
@@ -5465,7 +5465,7 @@ mod tests {
     #[test]
     fn expected_ref_class_reads_api_dump() {
         assert_eq!(super::expected_ref_class("Part", "Parent"), "Instance");
-        if rustudio_core::api::get().is_some() {
+        if roblox_editor_core::api::get().is_some() {
             assert_eq!(super::expected_ref_class("WeldConstraint", "Part0"), "BasePart");
             assert_eq!(super::expected_ref_class("Beam", "Attachment0"), "Attachment");
             assert_eq!(super::expected_ref_class("Model", "PrimaryPart"), "BasePart");
@@ -5475,7 +5475,7 @@ mod tests {
     #[test]
     fn ref_value_accepts_checks_class_and_parent_cycles() {
         use rbx_dom_weak::InstanceBuilder;
-        let mut doc = rustudio_core::doc::Document::new_place();
+        let mut doc = roblox_editor_core::doc::Document::new_place();
         let ws = doc.workspace().unwrap();
         let part = doc.dom.insert(ws, InstanceBuilder::new("Part").with_name("P"));
         let att = doc.dom.insert(part, InstanceBuilder::new("Attachment").with_name("A"));
@@ -5497,16 +5497,16 @@ mod tests {
     fn collision_fidelity_updates_physical_config_data() {
         use rbx_dom_weak::types::{Enum, Variant, Vector3};
         use rbx_dom_weak::InstanceBuilder;
-        use rustudio_physics::physics_mesh::{
+        use roblox_editor_physics::physics_mesh::{
             self, Geometry, FIDELITY_BOX, FIDELITY_DEFAULT, FIDELITY_HULL, FIDELITY_PRECISE,
         };
 
-        let mut doc = rustudio_core::doc::Document::new_place();
+        let mut doc = roblox_editor_core::doc::Document::new_place();
         let ws = doc.workspace().unwrap();
         let mesh_id = "rbxtemp://test-prop-fidelity-lprism";
-        rustudio_core::assets::register_generated(
+        roblox_editor_core::assets::register_generated(
             mesh_id,
-            rustudio_physics::collision::l_prism_obj().into_bytes(),
+            roblox_editor_physics::collision::l_prism_obj().into_bytes(),
         );
         let mp = doc.dom.insert(
             ws,
@@ -5557,7 +5557,7 @@ mod tests {
     #[test]
     fn number_sequence_variant_eq_formatting_and_parsing() {
         use rbx_dom_weak::types::{NumberSequence, NumberSequenceKeypoint, Variant};
-        let doc = rustudio_core::doc::Document::new_place();
+        let doc = roblox_editor_core::doc::Document::new_place();
         let seq = |kps: &[(f32, f32, f32)]| {
             Variant::NumberSequence(NumberSequence {
                 keypoints: kps.iter().map(|&(t, v, e)| NumberSequenceKeypoint::new(t, v, e)).collect(),
@@ -5658,10 +5658,10 @@ mod tests {
         assert_eq!(super::row_sel(), egui::Color32::from_rgb(19, 35, 93));
         assert_eq!(super::text(), egui::Color32::from_rgb(188, 190, 200));
         assert_eq!(super::read_only(), egui::Color32::from_rgb(73, 77, 90));
-        assert_eq!(super::band(), rustudio_engine::theme::defaults::PANEL_DARK);
-        assert_eq!(super::box_off(), rustudio_engine::theme::defaults::PANEL_ALT);
-        assert_eq!(super::dropdown_bg(false), rustudio_engine::theme::defaults::PANEL_ALT);
-        assert_eq!(super::dropdown_bg(true), rustudio_engine::theme::defaults::ACTIVE_TAB);
+        assert_eq!(super::band(), roblox_editor_engine::theme::defaults::PANEL_DARK);
+        assert_eq!(super::box_off(), roblox_editor_engine::theme::defaults::PANEL_ALT);
+        assert_eq!(super::dropdown_bg(false), roblox_editor_engine::theme::defaults::PANEL_ALT);
+        assert_eq!(super::dropdown_bg(true), roblox_editor_engine::theme::defaults::ACTIVE_TAB);
     }
 
     /// Regression test: tapping a property value cell must keep `platform_output.ime`
@@ -5889,7 +5889,7 @@ mod tests {
     fn folder_icon_tint_resolves_as_editable_color3() {
         assert!(super::has_prop("Folder", "IconTint"));
         assert_eq!(
-            rustudio_core::doc::class_default("Folder", "IconTint"),
+            roblox_editor_core::doc::class_default("Folder", "IconTint"),
             Some(rbx_types::Variant::Color3(rbx_types::Color3::new(0., 0., 0.))),
         );
     }
@@ -5899,15 +5899,15 @@ mod tests {
         use glam::Vec3;
         use rbx_dom_weak::InstanceBuilder;
         use rbx_types::Variant;
-        use rustudio_core::math::rv3;
+        use roblox_editor_core::math::rv3;
 
         let ctx = egui::Context::default();
         let mut harness = crate::app::Harness::test_empty();
         harness.no_plugins = true;
         harness.no_addons = true;
-        let mut app = crate::app::RustudioApp::new_in(&ctx, None, None, None, harness, false);
+        let mut app = crate::app::RobloxEditorApp::new_in(&ctx, None, None, None, harness, false);
         let ed = &mut app.ed;
-        ed.game.doc = rustudio_core::doc::Document::new_place();
+        ed.game.doc = roblox_editor_core::doc::Document::new_place();
         let ws = ed.game.doc.workspace().unwrap();
         let mut parts = Vec::new();
         for i in 0..64 {
@@ -5968,7 +5968,7 @@ mod tests {
         use glam::{Mat3, Vec3};
         use rbx_dom_weak::InstanceBuilder;
         use rbx_types::Variant;
-        use rustudio_core::math::{rv3, Xform};
+        use roblox_editor_core::math::{rv3, Xform};
 
         // Non-finite numeric strings must be rejected by parser.
         assert!(super::parse_nums("NaN, 1, 2", 3).is_none());
@@ -5981,9 +5981,9 @@ mod tests {
         let mut harness = crate::app::Harness::test_empty();
         harness.no_plugins = true;
         harness.no_addons = true;
-        let mut app = crate::app::RustudioApp::new_in(&ctx, None, None, None, harness, false);
+        let mut app = crate::app::RobloxEditorApp::new_in(&ctx, None, None, None, harness, false);
         let ed = &mut app.ed;
-        ed.game.doc = rustudio_core::doc::Document::new_place();
+        ed.game.doc = roblox_editor_core::doc::Document::new_place();
         let ws = ed.game.doc.workspace().unwrap();
         let orig_rot = Mat3::from_euler(glam::EulerRot::YXZ, 0.5123, 0.2789, -0.4321);
         let orig_xf = Xform { pos: Vec3::new(1.23456, 5.0, -2.5), rot: orig_rot };
@@ -6010,7 +6010,7 @@ mod tests {
             vec![super::Edit::Prop("Size".into(), Variant::Vector3(rv3(Vec3::new(0.0, 3000.0, 0.0001))))],
         );
         let sz = match ed.game.doc.prop(r, "Size") {
-            Some(Variant::Vector3(v)) => rustudio_core::math::v3(v),
+            Some(Variant::Vector3(v)) => roblox_editor_core::math::v3(v),
             other => panic!("missing Size: {other:?}"),
         };
         assert_eq!(sz, Vec3::new(0.001, 2048.0, 0.001));
@@ -6023,7 +6023,7 @@ mod tests {
         use glam::{Mat3, Vec3};
         use rbx_dom_weak::InstanceBuilder;
         use rbx_types::Variant;
-        use rustudio_core::math::{rv3, Xform};
+        use roblox_editor_core::math::{rv3, Xform};
 
         // Motor6D must expose writable C0 and C1 rows in Properties layout.
         let cats = crate::props_layout::rows("Motor6D", true);
@@ -6052,9 +6052,9 @@ mod tests {
         let mut harness = crate::app::Harness::test_empty();
         harness.no_plugins = true;
         harness.no_addons = true;
-        let mut app = crate::app::RustudioApp::new_in(&ctx, None, None, None, harness, false);
+        let mut app = crate::app::RobloxEditorApp::new_in(&ctx, None, None, None, harness, false);
         let ed = &mut app.ed;
-        ed.game.doc = rustudio_core::doc::Document::new_place();
+        ed.game.doc = roblox_editor_core::doc::Document::new_place();
         let ws = ed.game.doc.workspace().unwrap();
 
         let p0_xf = Xform { pos: Vec3::new(10.0, 4.0, 0.0), rot: Mat3::IDENTITY };

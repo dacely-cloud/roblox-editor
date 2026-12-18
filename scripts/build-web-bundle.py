@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build fast two-stage Roblox Studio asset bundles for Rustudio Web.
+"""Build fast two-stage Roblox Studio asset bundles for Roblox editor Web.
 
 Produces:
   1. web/studio-boot.pack.gz  (~3-4 MB) — frame-1 essentials fetched in parallel
@@ -38,10 +38,10 @@ except ImportError:
     Image = None
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-STUDIO = pathlib.Path.home() / ".local/share/rustudio/studio"
-CLASSIC_OOF = pathlib.Path.home() / ".local/share/rustudio/classic-sounds/uuhhh.mp3"
-CACHE = pathlib.Path.home() / ".cache/rustudio/assets"
-CASTLE_RBXL = pathlib.Path.home() / ".cache/rustudio/templates/203810088/v63.rbxl"
+STUDIO = pathlib.Path.home() / ".local/share/roblox-editor/studio"
+CLASSIC_OOF = pathlib.Path.home() / ".local/share/roblox-editor/classic-sounds/uuhhh.mp3"
+CACHE = pathlib.Path.home() / ".cache/roblox-editor/assets"
+CASTLE_RBXL = pathlib.Path.home() / ".cache/roblox-editor/templates/203810088/v63.rbxl"
 OUT_DIR = ROOT / "web"
 OUT_BOOT = OUT_DIR / "studio-boot.pack.gz"
 OUT_EXTRA = OUT_DIR / "studio-extra.pack.gz"
@@ -50,7 +50,7 @@ MAT_SIZE = 512
 
 STUDIO_VERSION_URL = "https://clientsettingscdn.roblox.com/v2/client-version/WindowsStudio64"
 STUDIO_CDN = "https://setup.rbxcdn.com"
-STUDIO_MARKER = ".rustudio-studio-version"
+STUDIO_MARKER = ".roblox-editor-studio-version"
 STUDIO_PACKAGES = [
     ("content-avatar.zip", "content/avatar"),
     ("content-configs.zip", "content/configs"),
@@ -74,7 +74,7 @@ CLASSIC_OOF_PKG = "version-58ed123c874e44c1-content-sounds.zip"
 
 
 def _http_get(url: str, byte_range: tuple[int, int] | None = None) -> bytes:
-    headers = {"User-Agent": "rustudio-web/1.0"}
+    headers = {"User-Agent": "roblox-editor-web/1.0"}
     if byte_range is not None:
         headers["Range"] = f"bytes={byte_range[0]}-{byte_range[1]}"
     req = urllib.request.Request(url, headers=headers)
@@ -83,7 +83,7 @@ def _http_get(url: str, byte_range: tuple[int, int] | None = None) -> bytes:
 
 
 def _http_content_length(url: str) -> int:
-    req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "rustudio-web/1.0"})
+    req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "roblox-editor-web/1.0"})
     with urllib.request.urlopen(req, timeout=60) as resp:
         return int(resp.headers["Content-Length"])
 
@@ -384,7 +384,7 @@ def resize_texture_bytes(data: bytes, keep_alpha: bool) -> bytes:
 
 
 def build_material_packs() -> None:
-    matpack_path = ROOT / "crates/rustudio-render/src/matpack.rs"
+    matpack_path = ROOT / "crates/roblox-editor-render/src/matpack.rs"
     if not matpack_path.is_file():
         return
     if OUT_RBX.is_dir() and len(list(OUT_RBX.glob("*.bin"))) >= 400 and "--rebuild-materials" not in sys.argv:
@@ -638,7 +638,7 @@ def bundle_core_scripts() -> None:
 def main() -> None:
     global STUDIO, OUT_DIR, OUT_BOOT, OUT_EXTRA, OUT_RBX
 
-    ap = argparse.ArgumentParser(description="Build Rustudio Web Studio asset packs.")
+    ap = argparse.ArgumentParser(description="Build Roblox editor Web Studio asset packs.")
     ap.add_argument(
         "--fetch",
         action="store_true",

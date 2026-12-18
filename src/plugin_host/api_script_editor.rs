@@ -142,7 +142,7 @@ fn arg_script(lua: &Lua, args: &MultiValue, i: usize) -> mlua::Result<Ref> {
         Value::Nil => return Err(rt_err(format!("Argument {i} missing or nil"))),
         v => opt_inst(v).ok_or_else(|| rt_err(format!("Unable to cast {} to Instance", v.type_name())))?,
     };
-    let ok = world(lua)?.d().class_of(r).is_some_and(|c| rustudio_core::doc::is_a(&c, "LuaSourceContainer"));
+    let ok = world(lua)?.d().class_of(r).is_some_and(|c| roblox_editor_core::doc::is_a(&c, "LuaSourceContainer"));
     if !ok {
         return Err(rt_err(format!("Argument {i} is invalid: expected 'LuaSourceContainer' instance type")));
     }
@@ -276,8 +276,8 @@ fn service_call(lua: &Lua, name: &str, args: &MultiValue) -> Option<mlua::Result
                 Value::Function(f) => f,
                 v => return Err(rt_err(format!("Unable to cast {} to Function", v.type_name()))),
             };
-            let ident = rustudio_engine::runtime::security::current(lua);
-            let slot = rustudio_engine::runtime::security::current_script_slot(lua);
+            let ident = roblox_editor_engine::runtime::security::current(lua);
+            let slot = roblox_editor_engine::runtime::security::current_script_slot(lua);
             let mut s = ses(lua);
             let list = if name == "RegisterAutocompleteCallback" { &mut s.autocomplete } else { &mut s.analysis };
             list.retain(|c| c.0 != n);
@@ -503,7 +503,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             None => Ok(MultiValue::new()),
         }
     })?;
-    lua.load(LUA_CODE).set_name("=rustudio.plugin.script_editor").call::<()>(close)
+    lua.load(LUA_CODE).set_name("=roblox_editor.plugin.script_editor").call::<()>(close)
 }
 
 /// StudioService.ActiveScript (testing_studio.rs asks).
@@ -589,10 +589,10 @@ fn with_registered_ctx<R>(lua: &Lua, ident: u8, slot: u32, f: impl FnOnce() -> R
     struct Restore<'a>(&'a Lua, u8, u32);
     impl Drop for Restore<'_> {
         fn drop(&mut self) {
-            rustudio_engine::runtime::security::restore_current_ctx(self.0, self.1, self.2);
+            roblox_editor_engine::runtime::security::restore_current_ctx(self.0, self.1, self.2);
         }
     }
-    let (prev_id, prev_slot) = rustudio_engine::runtime::security::set_current_ctx(lua, ident, slot);
+    let (prev_id, prev_slot) = roblox_editor_engine::runtime::security::set_current_ctx(lua, ident, slot);
     let _restore = Restore(lua, prev_id, prev_slot);
     f()
 }
@@ -627,7 +627,7 @@ pub fn autocomplete(lua: &Lua, script: Ref, line: i64, character: i64) -> mlua::
             }
             Ok(_) => {
                 world(lua)?.output.push((
-                    rustudio_core::log::Level::Error,
+                    roblox_editor_core::log::Level::Error,
                     format!("ScriptEditorService: Callback {name} did not return exactly one value, sending default response"),
                 ));
             }
@@ -676,7 +676,7 @@ pub fn analyze(lua: &Lua, script: Ref) -> mlua::Result<Vec<(i64, String)>> {
                 }
             }
             Ok(_) => world(lua)?.output.push((
-                rustudio_core::log::Level::Error,
+                roblox_editor_core::log::Level::Error,
                 format!("ScriptEditorService: Callback {name} did not return exactly one value, sending default response"),
             )),
             Err(e) => report_error_in(lua, &e),
@@ -687,7 +687,7 @@ pub fn analyze(lua: &Lua, script: Ref) -> mlua::Result<Vec<(i64, String)>> {
 
 fn report_error_in(lua: &Lua, e: &mlua::Error) {
     if let Ok(mut w) = world(lua) {
-        w.output.push((rustudio_core::log::Level::Error, rustudio_engine::runtime::describe_error(e)));
+        w.output.push((roblox_editor_core::log::Level::Error, roblox_editor_engine::runtime::describe_error(e)));
     }
 }
 

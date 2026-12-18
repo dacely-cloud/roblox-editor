@@ -121,7 +121,7 @@ const char* lua_setlocal(lua_State* L, int level, int n)
 bool luaG_isengineproto(const Proto* p)
 {
     const TString* s = p ? p->source : NULL;
-    return s && s->len >= 10 && memcmp(getstr(s), "=rustudio.", 10) == 0;
+    return s && s->len >= 10 && memcmp(getstr(s), "=roblox_editor.", 10) == 0;
 }
 
 bool luaG_isengine(const Closure* cl)
@@ -215,7 +215,7 @@ static Closure* auxgetinfo(lua_State* L, const char* what, lua_Debug* ar, Closur
         }
         case 'N':
         {
-            // rustudio (script profiler): userdata = 1 when the function
+            // Roblox editor (script profiler): userdata = 1 when the function
             // runs as native code, 0 when it is interpreted (or C).
             const Proto* p = f->isC ? NULL : (ci != nullptr ? ci->p : f->l.p);
             ar->userdata = (void*)(uintptr_t)(p && p->execdata ? 1 : 0);
@@ -227,7 +227,7 @@ static Closure* auxgetinfo(lua_State* L, const char* what, lua_Debug* ar, Closur
     return cl;
 }
 
-// rustudio (script profiler): the name a C function was called by at
+// Roblox editor (script profiler): the name a C function was called by at
 // stack `level`, read from its Lua caller's code: the method of the
 // NAMECALL / NAMECALLUDATA, or the global / import path, that loaded the
 // called register. NULL when the caller isn't Lua or nothing matches.
@@ -323,7 +323,7 @@ int lua_getinfo(lua_State* L, int level, const char* what, lua_Debug* ar)
     return getinfo(L, level, what, ar, false);
 }
 
-// rustudio: as lua_getinfo, but engine closures read as C functions (what
+// Roblox editor: as lua_getinfo, but engine closures read as C functions (what
 // scripts see through debug.info, debug.traceback and error positions).
 int lua_getinfoscript(lua_State* L, int level, const char* what, lua_Debug* ar)
 {

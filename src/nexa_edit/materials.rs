@@ -1,11 +1,11 @@
 //! Rank fixed engine packs for the bounded capture prefetch. Keep these separate
 //! from authored dependencies, which require their own authorization.
 use rbx_dom_weak::{ustr, Instance};
-use rustudio_core::{
+use roblox_editor_core::{
     doc::{self, Document},
     terrain, terrain_mat,
 };
-use rustudio_render::matpack;
+use roblox_editor_render::matpack;
 use std::{cmp::Reverse, collections::HashMap};
 
 pub(super) struct Materials {

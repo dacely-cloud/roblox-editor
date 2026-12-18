@@ -11,7 +11,7 @@
 //!   results, and inline Allow / Deny actions.
 
 use egui::{Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, Vec2};
-use rustudio_engine::theme;
+use roblox_editor_engine::theme;
 
 use super::clip_text;
 #[cfg(not(target_arch = "wasm32"))]
@@ -35,8 +35,8 @@ pub const MCP_NO_SCROLL_RECTS_KEY: &str = "mcp_no_scroll_rects";
 #[inline]
 fn mcp_touch_sized(narrow: bool) -> bool {
     narrow
-        || rustudio_core::rustudio_settings::touch_device()
-        || rustudio_core::rustudio_settings::mobile_ui()
+        || roblox_editor_core::roblox_editor_settings::touch_device()
+        || roblox_editor_core::roblox_editor_settings::mobile_ui()
 }
 
 /// Sidebar pages matching Experience Settings' category list.
@@ -102,15 +102,15 @@ fn is_recently_copied(ctx: &egui::Context, key: &str) -> bool {
         .is_some_and(|t| now >= t && (now - t) < 1.5)
 }
 
-/// Where this rustudio binary is (for the desktop stdio command).
+/// Where this Roblox editor binary is (for the desktop stdio command).
 fn exe() -> String {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "rustudio".into())
+        std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "roblox-editor".into())
     }
     #[cfg(target_arch = "wasm32")]
     {
-        "rustudio".into()
+        "roblox-editor".into()
     }
 }
 
@@ -139,10 +139,10 @@ pub fn snippets(url: &str, token: Option<&str>) -> Snippets {
         http["headers"] = h;
     }
     Snippets {
-        claude_http: format!("claude mcp add --scope user --transport http rustudio {url}{header}"),
-        claude_stdio: format!("claude mcp add --scope user rustudio -- {} mcp", shell_quote(&exe)),
-        json_http: serde_json::to_string_pretty(&serde_json::json!({ "mcpServers": { "rustudio": http } })).unwrap_or_default(),
-        json_stdio: serde_json::to_string_pretty(&serde_json::json!({ "mcpServers": { "rustudio": { "command": exe, "args": ["mcp"] } } })).unwrap_or_default(),
+        claude_http: format!("claude mcp add --scope user --transport http Roblox editor {url}{header}"),
+        claude_stdio: format!("claude mcp add --scope user Roblox editor -- {} mcp", shell_quote(&exe)),
+        json_http: serde_json::to_string_pretty(&serde_json::json!({ "mcpServers": { "roblox-editor": http } })).unwrap_or_default(),
+        json_stdio: serde_json::to_string_pretty(&serde_json::json!({ "mcpServers": { "roblox-editor": { "command": exe, "args": ["mcp"] } } })).unwrap_or_default(),
     }
 }
 
@@ -315,7 +315,7 @@ impl Editor {
             ui.painter().rect_stroke(r, 4.0, Stroke::new(1.0, theme::divider()), egui::StrokeKind::Inside);
             let icon_cx = if count_galley.is_some() { r.min.x + 12.0 } else { r.center().x };
             let icon_r = egui::Rect::from_center_size(Pos2::new(icon_cx, r.center().y), Vec2::splat(14.0));
-            rustudio_engine::ti::paint(ui.painter(), icon_r, "plug-connected", theme::text());
+            roblox_editor_engine::ti::paint(ui.painter(), icon_r, "plug-connected", theme::text());
             ui.painter().circle_filled(Pos2::new(icon_r.max.x + 1.0, r.min.y + 5.0), 3.0, col);
             if let Some(g) = count_galley {
                 ui.painter().galley(
@@ -372,7 +372,7 @@ impl Editor {
                     (screen.max.y - ins_b).max(screen.min.y + ins_t + 240.0),
                 ),
             );
-            let narrow = safe.width() < 640.0 || safe.height() < 500.0 || rustudio_core::rustudio_settings::mobile_ui();
+            let narrow = safe.width() < 640.0 || safe.height() < 500.0 || roblox_editor_core::roblox_editor_settings::mobile_ui();
             let pad = if narrow { Vec2::new(12.0, 12.0) } else { Vec2::splat(40.0) };
             let max_size = (safe.size() - pad).max(Vec2::new(260.0, 220.0));
             let def_size = if narrow {
@@ -570,9 +570,9 @@ impl Editor {
             .inner_margin(egui::Margin { left: 14, right: 12, top: 4, bottom: 10 })
             .show(ui, |ui| {
                 #[cfg(target_arch = "wasm32")]
-                let title = "Rustudio Web";
+                let title = "Roblox editor Web";
                 #[cfg(not(target_arch = "wasm32"))]
-                let title = "Rustudio MCP";
+                let title = "Roblox editor MCP";
                 ui.add(egui::Label::new(RichText::new(title).strong().size(13.0).color(theme::text())).truncate());
                 ui.add_space(4.0);
                 let pill_bg = Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 32);
@@ -615,7 +615,7 @@ impl Editor {
                 theme::text_dim()
             };
             let icon_r = Rect::from_center_size(Pos2::new(r.min.x + 22.0, r.center().y), Vec2::splat(16.0));
-            rustudio_engine::ti::paint(p, icon_r, tab.icon(), icon_col);
+            roblox_editor_engine::ti::paint(p, icon_r, tab.icon(), icon_col);
 
             let text_col = if selected { Color32::WHITE } else { theme::text() };
             p.text(
@@ -740,7 +740,7 @@ impl Editor {
         let touch_sized = mcp_touch_sized(narrow);
 
         #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-        let forced = std::env::var_os("RUSTUDIO_MCP").is_some_and(|v| !v.is_empty() && v != "0");
+        let forced = std::env::var_os("ROBLOX_EDITOR_MCP").is_some_and(|v| !v.is_empty() && v != "0");
         #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
         let forced = false;
 
@@ -750,7 +750,7 @@ impl Editor {
             changed |= toggle_row(ui, &mut self.mcp.settings.enabled, None, touch_sized);
             if forced {
                 ui.add_space(3.0);
-                ui.label(RichText::new("Forced on via RUSTUDIO_MCP").size(11.5).color(theme::text_dim()));
+                ui.label(RichText::new("Forced on via ROBLOX_EDITOR_MCP").size(11.5).color(theme::text_dim()));
             }
         });
 
@@ -788,7 +788,7 @@ impl Editor {
                     }
                     if let Some(p) = self.mcp.port() {
                         if self.mcp.env_port.is_some() {
-                            ui.label(RichText::new(format!("using {p} (RUSTUDIO_MCP)")).size(11.5).color(theme::text_dim()));
+                            ui.label(RichText::new(format!("using {p} (ROBLOX_EDITOR_MCP)")).size(11.5).color(theme::text_dim()));
                         } else if p != self.mcp.settings.port {
                             ui.label(RichText::new(format!("using {p} (port taken)")).size(11.5).color(theme::text_dim()));
                         }
@@ -874,7 +874,7 @@ impl Editor {
             } else if cfg!(any(target_os = "ios", target_os = "android")) {
                 "Token auth is off — anyone with the URL can control this session."
             } else {
-                "Token auth is off — any local app can control Rustudio."
+                "Token auth is off — any local app can control Roblox editor."
             };
             warning_banner(ui, msg);
         }
@@ -911,12 +911,12 @@ impl Editor {
                     }
                 }
             }
-            if cfg!(any(target_os = "ios", target_os = "android")) || rustudio_core::rustudio_settings::mobile_ui() {
+            if cfg!(any(target_os = "ios", target_os = "android")) || roblox_editor_core::roblox_editor_settings::mobile_ui() {
                 ui.add_space(10.0);
                 let hint = if cfg!(target_arch = "wasm32") {
-                    "Keep Rustudio Web in the foreground while an agent calls tools (iOS pauses background tabs)."
+                    "Keep Roblox editor Web in the foreground while an agent calls tools (iOS pauses background tabs)."
                 } else {
-                    "Keep Rustudio in the foreground while an agent calls tools (mobile OSes pause background apps)."
+                    "Keep Roblox editor in the foreground while an agent calls tools (mobile OSes pause background apps)."
                 };
                 info_banner(ui, hint);
             }
@@ -1184,8 +1184,8 @@ impl Editor {
             .id(egui::Id::new("mcp_confirm"))
             .order(egui::Order::Foreground)
             .collapsible(false)
-            .resizable(!rustudio_core::rustudio_settings::touch_device())
-            .movable(!rustudio_core::rustudio_settings::touch_device())
+            .resizable(!roblox_editor_core::roblox_editor_settings::touch_device())
+            .movable(!roblox_editor_core::roblox_editor_settings::touch_device())
             .default_width(max_w)
             .max_width(ctx.content_rect().width() - 16.0)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
@@ -1367,7 +1367,7 @@ fn snippet_card(ui: &mut egui::Ui, title: &str, text: &str, rows: usize, touch_s
             });
         });
         ui.add_space(6.0);
-        if rustudio_core::rustudio_settings::touch_device() {
+        if roblox_editor_core::roblox_editor_settings::touch_device() {
             egui::Frame::NONE
                 .fill(theme::bg())
                 .stroke(Stroke::new(1.0, theme::divider()))
@@ -1458,10 +1458,10 @@ mod tests {
     #[test]
     fn snippets_carry_the_url_and_token() {
         let s = super::snippets("http://127.0.0.1:44755/mcp", Some("abc"));
-        assert!(s.claude_http.contains("--transport http rustudio http://127.0.0.1:44755/mcp --header \"Authorization: Bearer abc\""), "{}", s.claude_http);
+        assert!(s.claude_http.contains("--transport http Roblox editor http://127.0.0.1:44755/mcp --header \"Authorization: Bearer abc\""), "{}", s.claude_http);
         assert!(s.claude_stdio.ends_with(" mcp") && s.claude_stdio.contains("-- "));
         let j: serde_json::Value = serde_json::from_str(&s.json_http).unwrap();
-        assert_eq!(j["mcpServers"]["rustudio"]["headers"]["Authorization"], "Bearer abc");
+        assert_eq!(j["mcpServers"]["roblox-editor"]["headers"]["Authorization"], "Bearer abc");
         let n = super::snippets("http://x/mcp", None);
         assert!(!n.claude_http.contains("--header"));
         assert_eq!(super::shell_quote("/a b/c"), "'/a b/c'");
@@ -1471,7 +1471,7 @@ mod tests {
     fn mcp_panel_fits_and_clicks_copy_url_on_iphone_portrait_and_landscape() {
         for (w, h) in [(390.0_f32, 844.0_f32), (852.0_f32, 393.0_f32)] {
             let ctx = egui::Context::default();
-            let mut app = crate::app::RustudioApp::new_in(&ctx, None, None, None, crate::app::Harness::test_empty(), false);
+            let mut app = crate::app::RobloxEditorApp::new_in(&ctx, None, None, None, crate::app::Harness::test_empty(), false);
             let ed = &mut app.ed;
             ed.mcp.panel_open = true;
             ed.mcp.error = Some("A very long connection error message that must never push footer buttons off-screen".into());

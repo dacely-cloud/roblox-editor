@@ -100,7 +100,7 @@ fn ui_literals_use_bundled_glyphs() {
         collect(tokens, path.strip_prefix(root).unwrap(), &mut glyphs);
     }
 
-    let defs = rustudio_engine::ti::bundled_fonts();
+    let defs = roblox_editor_engine::ti::bundled_fonts();
     let covered = |family: &egui::FontFamily, ch| {
         defs.families[family].iter().any(|name| {
             let font = &defs.font_data[name];
@@ -112,7 +112,7 @@ fn ui_literals_use_bundled_glyphs() {
         })
     };
     for name in ["check", "chevron-down", "pencil", "x"] {
-        let (ch, family) = rustudio_engine::ti::glyph(name).unwrap();
+        let (ch, family) = roblox_editor_engine::ti::glyph(name).unwrap();
         assert!(covered(&family, ch), "Missing bundled icon {name}");
     }
     let missing: Vec<_> = glyphs

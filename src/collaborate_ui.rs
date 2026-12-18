@@ -11,19 +11,19 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Receiver, Sender};
-use rustudio_core::time::{Duration, Instant};
+use roblox_editor_core::time::{Duration, Instant};
 
 use egui::{
     Align, Align2, Color32, FontId, Id, Layout, Margin, Order, Pos2, Rect, RichText,
     Sense, Stroke, StrokeKind, TextureHandle, Vec2,
 };
-use rustudio_account::cloud::CloudOrigin;
-use rustudio_account::collaborators::{
+use roblox_editor_account::cloud::CloudOrigin;
+use roblox_editor_account::collaborators::{
     CollaborateSnapshot, CollaboratorAction, CollaboratorEntry, CollaboratorSearchHit,
     PermissionChange, SubjectKey, SubjectType,
 };
-use rustudio_account::VersionType;
-use rustudio_engine::theme;
+use roblox_editor_account::VersionType;
+use roblox_editor_engine::theme;
 
 use crate::app::Editor;
 use crate::cloud_ui::LivePeerInfo;
@@ -442,7 +442,7 @@ fn draw_avatar(
         } else {
             "shield"
         };
-        rustudio_engine::ti::paint(p, rect.shrink(size * 0.24), icon_name, theme::text_dim());
+        roblox_editor_engine::ti::paint(p, rect.shrink(size * 0.24), icon_name, theme::text_dim());
     }
 
     if let Some(active) = presence {
@@ -1436,7 +1436,7 @@ impl Editor {
             24.0,
             accent.gamma_multiply(if dark { 0.18 } else { 0.12 }),
         );
-        rustudio_engine::ti::paint(
+        roblox_editor_engine::ti::paint(
             card_ui.painter(),
             Rect::from_center_size(badge.center(), Vec2::splat(22.0)),
             icon,
@@ -1486,7 +1486,7 @@ impl Editor {
             Stroke::new(1.0, border),
             StrokeKind::Inside,
         );
-        rustudio_engine::ti::paint(
+        roblox_editor_engine::ti::paint(
             ui.painter(),
             Rect::from_center_size(Pos2::new(rect.min.x + 17.0, rect.center().y), Vec2::splat(15.0)),
             "search",
@@ -1535,7 +1535,7 @@ impl Editor {
                     Vec2::splat(18.0),
                 );
                 let x = ui.interact(xr, ui.id().with("collab_search_clear"), Sense::click());
-                rustudio_engine::ti::paint(
+                roblox_editor_engine::ti::paint(
                     ui.painter(),
                     xr.shrink(3.0),
                     "x",
@@ -1769,8 +1769,8 @@ impl Editor {
         let has_owner_row = snap.collaborators.iter().any(|c| c.is_owner);
         if !has_owner_row && !snap.owner_name.is_empty() {
             let owner_kind = match snap.owner_type {
-                rustudio_account::cloud::CreatorKind::Group => SubjectType::Group,
-                rustudio_account::cloud::CreatorKind::User => SubjectType::User,
+                roblox_editor_account::cloud::CreatorKind::Group => SubjectType::Group,
+                roblox_editor_account::cloud::CreatorKind::User => SubjectType::User,
             };
             let peer = if owner_kind == SubjectType::User {
                 shown_peer_uids.insert(snap.owner_id);
@@ -1950,7 +1950,7 @@ impl Editor {
                         ui.painter().rect_filled(xr, 3.0, theme::hover_bg());
                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                     }
-                    rustudio_engine::ti::paint(
+                    roblox_editor_engine::ti::paint(
                         ui.painter(),
                         xr.shrink(4.0),
                         "x",
@@ -2329,9 +2329,9 @@ mod tests {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn dirty_cloud_editor() -> (egui::Context, crate::app::RustudioApp, CloudOrigin) {
+    fn dirty_cloud_editor() -> (egui::Context, crate::app::RobloxEditorApp, CloudOrigin) {
         let ctx = egui::Context::default();
-        let mut app = crate::app::RustudioApp::new_in(
+        let mut app = crate::app::RobloxEditorApp::new_in(
             &ctx,
             None,
             None,
@@ -2347,7 +2347,7 @@ mod tests {
             experience: "My Game".into(),
             root_place_id: 222,
             creator_id: 1,
-            creator_type: rustudio_account::CreatorKind::User,
+            creator_type: roblox_editor_account::CreatorKind::User,
             creator_name: "tester".into(),
             team_create: Some(false),
             local_copy: false,
@@ -2372,7 +2372,7 @@ mod tests {
         CollaborateSnapshot {
             universe_id,
             owner_id: 1,
-            owner_type: rustudio_account::CreatorKind::User,
+            owner_type: roblox_editor_account::CreatorKind::User,
             owner_name: "tester".into(),
             can_manage: true,
             can_cloud_edit: true,
@@ -2394,7 +2394,7 @@ mod tests {
         ed.collaborate.snapshot = Some(sample_snapshot(111, Some(false)));
         ed.cloud.status = Some((
             111,
-            rustudio_account::TeamCreateStatus {
+            roblox_editor_account::TeamCreateStatus {
                 enabled: Some(false),
                 ..Default::default()
             },

@@ -15,7 +15,7 @@ pub struct Build {
     enable_codegen: bool,
     // Vector size, must be 3 (default) or 4
     vector_size: usize,
-    // rustudio: where the luau/ tree is (default: this crate's directory as
+    // Roblox editor: where the luau/ tree is (default: this crate's directory as
     // it was when the crate compiled, which goes stale when a target dir is
     // copied between checkouts).
     source_dir: Option<PathBuf>,
@@ -94,7 +94,7 @@ impl Build {
     /// Sets whether to enable the code generator (JIT).
     ///
     /// Default is false.
-    /// rustudio: build the luau/ tree in `dir` (this crate's checkout).
+    /// Roblox editor: build the luau/ tree in `dir` (this crate's checkout).
     pub fn source_dir(&mut self, dir: PathBuf) -> &mut Build {
         self.source_dir = Some(dir);
         self
@@ -182,7 +182,7 @@ impl Build {
             }
         }
 
-        // rustudio: Luau raises its errors as C++ exceptions (no
+        // Roblox editor: Luau raises its errors as C++ exceptions (no
         // LUA_USE_LONGJMP) and frees temporaries in destructors as they
         // unwind (lvmload.cpp TempBuffer). cc passes no /EH flag to an
         // MSVC-style compiler, and cl.exe without one catches C++ exceptions
@@ -236,7 +236,7 @@ impl Build {
         config.define("LUAI_MAXCSTACK", &*self.max_cstack_size.to_string());
         config.define("LUA_VECTOR_SIZE", &*self.vector_size.to_string());
         config.define("LUA_API", "extern \"C\"");
-        // rustudio: Instance/Enum metamethods are C closures over the real
+        // Roblox editor: Instance/Enum metamethods are C closures over the real
         // implementation (app/src/cmeta.rs), one more nested C call per
         // level; Studio's Immediate signal re-entrancy reaches depth 80
         // (runtime_signals.rs), which needs ~240 of the default 200.
@@ -246,7 +246,7 @@ impl Build {
             config.define("LUA_USE_LONGJMP", "1");
         }
 
-        // rustudio: the *target* profile, not this build script's own
+        // Roblox editor: the *target* profile, not this build script's own
         // (`cfg!(debug_assertions)` here is the build script's, which is on
         // for `--release` too). With asserts on, a script that calls a C
         // function it captured (debug.info(2, "f")) with no arguments, e.g.
@@ -302,7 +302,7 @@ impl Build {
                     .compile(codegen_lib_name);
             } else {
                 if target.contains("android") {
-                    // rustudio: CodeBlockUnwind.cpp declares __register_frame /
+                    // Roblox editor: CodeBlockUnwind.cpp declares __register_frame /
                     // __deregister_frame weak, which fails to pull them from
                     // Android's static libunwind.a and leaves native codegen
                     // silently disabled. Force strong references on Android.
@@ -554,7 +554,7 @@ impl Artifacts {
         }
         if let Some(ref cpp_stdlib) = self.cpp_stdlib {
             println!("cargo:rustc-link-lib={cpp_stdlib}");
-            // rustudio: Android NDK's static libc++ is split into libc++_static
+            // Roblox editor: Android NDK's static libc++ is split into libc++_static
             // and libc++abi; a Rust link doesn't add libc++abi automatically.
             if cpp_stdlib == "c++_static" {
                 println!("cargo:rustc-link-lib=c++abi");

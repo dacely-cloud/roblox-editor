@@ -2,7 +2,7 @@
 //! open — a place file, a place opened from Roblox, a live Team Create
 //! session — so files saved on disk reach that place, and through it the
 //! Team Create server. Argon and Rojo need a server and a Studio plugin
-//! because Studio can't read the disk; rustudio can, so this is a watcher
+//! because Studio can't read the disk; Roblox editor can, so this is a watcher
 //! on the project folder, no port.
 //!
 //! - **Attach** (`Editor::file_sync_attach`): the project's tree is read
@@ -24,7 +24,7 @@
 //!   per "Display prompts") waits in the panel with its diff. In live
 //!   places a batch over the threshold, or one that deletes, always waits.
 //! - **Place → files** (Two-Way Sync, off by default): edits made in
-//!   rustudio are written to their files by the Project Folder write-back
+//!   Roblox editor are written to their files by the Project Folder write-back
 //!   (in place, never outside the mapped paths, removed files to the trash),
 //!   filtered by Syncback Properties / Only Code Mode and the project's own
 //!   `syncback.ignoreGlobs`.
@@ -46,7 +46,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use rbx_dom_weak::types::{Ref, Variant};
-use rustudio_core::doc::{self, Mark, Marks};
+use roblox_editor_core::doc::{self, Mark, Marks};
 
 use crate::app::Editor;
 use crate::cloud_ui::DraftState;
@@ -188,7 +188,7 @@ pub struct FileSync {
     pub remember: bool,
     /// The document auto-attach looked at (once per document).
     auto_done: Option<u64>,
-    /// RUSTUDIO_FILE_SYNC_ATTACH=<project>[#mode]: attached once (tests).
+    /// ROBLOX_EDITOR_FILE_SYNC_ATTACH=<project>[#mode]: attached once (tests).
     env_attach: Option<(PathBuf, Initial)>,
     /// Team Create unsynced edits scoped to instances File Sync touched.
     live_watch: Option<LiveWatch>,
@@ -269,12 +269,12 @@ impl FileSync {
             return;
         }
         self.started = true;
-        let file = if keep || std::env::var_os("RUSTUDIO_FILE_SYNC_SETTINGS").is_some() { settings::path() } else { None };
+        let file = if keep || std::env::var_os("ROBLOX_EDITOR_FILE_SYNC_SETTINGS").is_some() { settings::path() } else { None };
         self.settings = FileSyncSettings::load(file.as_deref());
         self.settings_file = file;
-        // RUSTUDIO_FILE_SYNC_PANEL=sync | settings | project | log | mapping:
+        // ROBLOX_EDITOR_FILE_SYNC_PANEL=sync | settings | project | log | mapping:
         // opens the dock panel from the start on that page (screenshots).
-        if let Ok(v) = std::env::var("RUSTUDIO_FILE_SYNC_PANEL") {
+        if let Ok(v) = std::env::var("ROBLOX_EDITOR_FILE_SYNC_PANEL") {
             self.open_panel = !v.is_empty() && v != "0";
             match v.as_str() {
                 "settings" => {
@@ -290,7 +290,7 @@ impl FileSync {
                 _ => self.tab = ui::Tab::Sync,
             }
         }
-        if let Ok(v) = std::env::var("RUSTUDIO_FILE_SYNC_ATTACH") {
+        if let Ok(v) = std::env::var("ROBLOX_EDITOR_FILE_SYNC_ATTACH") {
             let (p, mode) = v.rsplit_once('#').map(|(p, m)| (p.to_string(), Initial::parse(m))).unwrap_or((v.clone(), None));
             if !p.is_empty() {
                 self.env_attach = Some((PathBuf::from(p), mode.unwrap_or(self.settings.initial)));
@@ -381,10 +381,10 @@ impl Editor {
     }
 
     /// Whether the open place is a live Team Create session.
-    /// RUSTUDIO_FILE_SYNC_FAKE_LIVE=1 (checks only) treats any place as one,
+    /// ROBLOX_EDITOR_FILE_SYNC_FAKE_LIVE=1 (checks only) treats any place as one,
     /// for File Sync's own rules (prompts, batches); nothing is sent.
     fn file_sync_live(&self) -> bool {
-        self.live_team_create_place().is_some() || std::env::var_os("RUSTUDIO_FILE_SYNC_FAKE_LIVE").is_some_and(|v| v == "1")
+        self.live_team_create_place().is_some() || std::env::var_os("ROBLOX_EDITOR_FILE_SYNC_FAKE_LIVE").is_some_and(|v| v == "1")
     }
 
     /// Why nothing can be attached right now, if so.
@@ -1004,7 +1004,7 @@ impl Editor {
         let seen: HashSet<PathBuf> = opened.into_iter().collect();
         for f in seen {
             let rel = self.file_sync.att.as_ref().map(|a| a.rel(&f));
-            match rustudio_core::platform::open_path(&f) {
+            match roblox_editor_core::platform::open_path(&f) {
                 Ok(()) => self.file_sync_log(LogLevel::Verbose, "opened in the default editor", rel),
                 Err(e) => self.file_sync_log(LogLevel::Error, format!("couldn't open {}: {e}", f.display()), rel),
             };

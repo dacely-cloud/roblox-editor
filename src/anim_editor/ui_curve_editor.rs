@@ -1229,7 +1229,7 @@ fn build_keyframe_tooltip(path: &[String], track: &Track, tick: Tick) -> String 
 // ============================================================================
 
 fn find_keyframe_hit<'a>(hits: &'a [KeyframeHit], pos: Pos2) -> Option<&'a KeyframeHit> {
-    let radius = if rustudio_core::rustudio_settings::mobile_ui() {
+    let radius = if roblox_editor_core::roblox_editor_settings::mobile_ui() {
         24.0
     } else {
         (KEYFRAME_WIDTH + 6.0).max(12.0)
@@ -1245,7 +1245,7 @@ fn find_keyframe_hit<'a>(hits: &'a [KeyframeHit], pos: Pos2) -> Option<&'a Keyfr
 }
 
 fn find_tangent_hit<'a>(hits: &'a [TangentHit], pos: Pos2) -> Option<&'a TangentHit> {
-    let radius = if rustudio_core::rustudio_settings::mobile_ui() {
+    let radius = if roblox_editor_core::roblox_editor_settings::mobile_ui() {
         20.0
     } else {
         (TANGENT_CONTROL_SIZE * 0.75 + 4.0).max(10.0)

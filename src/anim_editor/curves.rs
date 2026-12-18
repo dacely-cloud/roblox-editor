@@ -1,5 +1,5 @@
 //! 1:1 curve math, tangent computation, Euler unwrapping, curve generation,
-//! and analytical extent evaluation for Rustudio's native `AnimationClipEditor`
+//! and analytical extent evaluation for Roblox editor's native `AnimationClipEditor`
 //! (derived from `Util/KeyframeUtils`, `Util/CurveUtils`,
 //! `Util/TrackUtils`, `Thunks/SplitTrack`, and
 //! `Thunks/Selection/GenerateCurve`).
@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use glam::{Mat3, Quat, Vec3};
-use rustudio_core::math::Xform;
+use roblox_editor_core::math::Xform;
 
 use crate::anim_editor::constants::{
     CLAMPED_AUTO_TANGENT_THRESHOLD, PROP_POSITION, PROP_ROTATION, PROP_X, PROP_Y, PROP_Z,

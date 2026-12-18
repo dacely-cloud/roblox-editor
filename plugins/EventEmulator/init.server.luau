@@ -1,6 +1,6 @@
 --!strict
 --[[
-    Rustudio Built-in Suite: Event Emulator (Luau / Vide)
+    Roblox editor Built-in Suite: Event Emulator (Luau / Vide)
 
     1:1 RE recreation of Roblox Studio's EventEmulator built-in plugin:
       - InputPane with Event Type Dropdown (Theme, RBXEvent, MemStorage),
@@ -37,7 +37,7 @@ local widget = plugin:CreateDockWidgetPluginGui(
 	DockWidgetPluginGuiInfo.new(Enum.InitialDockState.Right, false, false, 320, 480, 240, 300)
 )
 widget.Title = "Event Emulator"
-widget.Name = "RustudioEventEmulator"
+widget.Name = "RobloxEditorEventEmulator"
 
 local C_BG = StudioTheme.color(Enum.StudioStyleGuideColor.MainBackground)
 local C_HEADER = StudioTheme.color(Enum.StudioStyleGuideColor.Titlebar)

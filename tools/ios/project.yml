@@ -1,4 +1,4 @@
-name: Rustudio
+name: Roblox editor
 options:
   bundleIdPrefix: io.github.rippelz
   deploymentTarget:
@@ -6,7 +6,7 @@ options:
   createIntermediateGroups: true
 
 targets:
-  Rustudio:
+  Roblox editor:
     type: application
     platform: iOS
     deploymentTarget: "15.0"
@@ -24,8 +24,8 @@ targets:
       base:
         INFOPLIST_FILE: Info.plist
         GENERATE_INFOPLIST_FILE: NO
-        PRODUCT_NAME: Rustudio
-        PRODUCT_BUNDLE_IDENTIFIER: io.github.rippelz.rustudio
+        PRODUCT_NAME: Roblox editor
+        PRODUCT_BUNDLE_IDENTIFIER: io.github.rippelz.robloxeditor
         SWIFT_VERSION: "5.0"
         TARGETED_DEVICE_FAMILY: "1,2"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
@@ -38,7 +38,7 @@ targets:
           - "$(PROJECT_DIR)/lib"
         OTHER_LDFLAGS:
           - "$(inherited)"
-          - "-lrustudio_ios"
+          - "-lroblox_editor_ios"
           - "-lc++"
           - "-lz"
     dependencies:

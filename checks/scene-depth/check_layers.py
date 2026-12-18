@@ -1,7 +1,7 @@
 """Check layers.luau captures against Studio 0.750 Play visibility.
 
 Usage from app/:
-    python3 checks/scene-depth/check_layers.py target/release/rustudio /tmp/layers
+    python3 checks/scene-depth/check_layers.py target/release/roblox-editor /tmp/layers
     python3 checks/scene-depth/check_layers.py /tmp/layers/layers-2s.png
 
 The render order is water, glass tint, glass and ordinary transparency.

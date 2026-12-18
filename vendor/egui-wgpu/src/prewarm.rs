@@ -1,4 +1,4 @@
-//! rustudio: large textures made and cleared ahead of need on another
+//! Roblox editor: large textures made and cleared ahead of need on another
 //! thread. Making a texture is cheap; on integrated GPUs the first use of a
 //! large one (the driver allocating and zeroing its memory) costs the
 //! submitting thread tens of milliseconds. A texture taken from here holds
@@ -118,7 +118,7 @@ pub fn take(key: Key) -> Option<wgpu::Texture> {
     if !p.served.contains(&key) {
         p.served.push(key);
     }
-    if std::env::var_os("RUSTUDIO_ATLAS_TRACE").is_some() {
+    if std::env::var_os("ROBLOX_EDITOR_ATLAS_TRACE").is_some() {
         eprintln!("[prewarm] took {}x{} ({} levels)", key.width, key.height, key.mip_levels);
     }
     Some(p.ready.swap_remove(i).1)
@@ -194,7 +194,7 @@ pub fn destroy_later<T: Send + 'static>(textures: Vec<wgpu::Texture>, rest: T) {
     drop_gpu_later((Destroy(textures), rest));
 }
 
-/// What the window painter runs before it touches the queue: rustudio's
+/// What the window painter runs before it touches the queue: Roblox editor's
 /// render thread join (the viewport texture egui shows was drawn there).
 static BEFORE_PAINT: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
 

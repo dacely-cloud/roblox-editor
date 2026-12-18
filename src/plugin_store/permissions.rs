@@ -5,7 +5,7 @@
 //! ScriptInjection) and shows each as a row under the plugin in Manage
 //! Plugins; the first time a plugin needs one, Studio asks with a prompt.
 //!
-//! rustudio keeps them per account in
+//! Roblox editor keeps them per account in
 //! `<root>/<userId>/InstalledPlugins/PluginPermissions.json`, seeded from
 //! the account's rows for installed plugins, and edited by the prompts and
 //! Manage Plugins. One store per process ([`global`]) so the host's
@@ -73,7 +73,7 @@ impl Permissions {
     pub fn load(file: PathBuf) -> Permissions {
         #[cfg(target_arch = "wasm32")]
         let plugins = {
-            let key = format!("rustudio.plugin_perms.v1.{}", super::web_fs::norm(&file));
+            let key = format!("roblox_editor.plugin_perms.v1.{}", super::web_fs::norm(&file));
             super::web_fs::local_storage_get(&key)
                 .and_then(|s| serde_json::from_str(&s).ok())
                 .unwrap_or_default()
@@ -87,7 +87,7 @@ impl Permissions {
         if let Some(f) = &self.file {
             #[cfg(target_arch = "wasm32")]
             {
-                let key = format!("rustudio.plugin_perms.v1.{}", super::web_fs::norm(f));
+                let key = format!("roblox_editor.plugin_perms.v1.{}", super::web_fs::norm(f));
                 if let Ok(s) = serde_json::to_string(&self.plugins) {
                     let _ = super::web_fs::local_storage_set(&key, &s);
                 }
@@ -172,9 +172,9 @@ impl Permissions {
         self.prompts.retain(|p| p.plugin_id != plugin_id);
     }
 
-    /// Seeds from the account's rows (installed plugins): rows rustudio has
+    /// Seeds from the account's rows (installed plugins): rows Roblox editor has
     /// no answer for yet are taken.
-    pub fn merge_cloud(&mut self, rows: &[rustudio_account::plugins::CloudPermission]) {
+    pub fn merge_cloud(&mut self, rows: &[roblox_editor_account::plugins::CloudPermission]) {
         let mut changed = false;
         for r in rows {
             let e = self.plugins.entry(super::cloud_id(r.plugin_id)).or_default();
@@ -274,7 +274,7 @@ mod tests {
         let mut q = Permissions::load(f);
         assert_eq!(q.request_http("cloud_1", "One", "a.com"), Access::Allowed);
         assert_eq!(q.request_script_injection("user_x.lua", "x"), Access::Denied);
-        q.merge_cloud(&[rustudio_account::plugins::CloudPermission { plugin_id: 1, kind: "ScriptInjection".into(), allowed: true, domain: None }]);
+        q.merge_cloud(&[roblox_editor_account::plugins::CloudPermission { plugin_id: 1, kind: "ScriptInjection".into(), allowed: true, domain: None }]);
         assert_eq!(q.script_injection("cloud_1"), Some(true));
         q.forget("cloud_1");
         assert_eq!(q.http("cloud_1", "a.com"), None);

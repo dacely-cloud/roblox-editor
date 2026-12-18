@@ -11,7 +11,7 @@ sections were dead).
 ## The decision
 
 - **One credential: the `.ROBLOSECURITY` cookie session.** It is the only thing
-  rustudio uses to identify the signed-in person.
+  roblox-editor uses to identify the signed-in person.
 - **OAuth 2.0 / PKCE is removed** (round 10): no client id, no localhost
   callback listener, no token endpoint or refresh tokens, no scopes, no
   `OAuthConfig` / `DEFAULT_SCOPES` / `CALLBACK_PATH`, no OAuth panel or
@@ -21,31 +21,31 @@ sections were dead).
   Signed in means `users.roblox.com/v1/users/authenticated` answered 200 for
   the cookie this run; anything else is "signed out". The profile (id, name,
   displayName) and `avatar.roblox.com/v1/avatar` are cached for display
-  only, in `~/.cache/rustudio/session.json`, under a one-way key of the
+  only, in `~/.cache/roblox-editor/session.json`, under a one-way key of the
   cookie (SHA-256 with an app prefix), so a cookie change invalidates them.
 - The signed-in account also authorizes place saves and publishes.
 
 ## Where the cookie lives
 
-- Import source: `~/.config/rustudio/roblox-cookie` (macOS:
-  `~/Library/Application Support/rustudio/roblox-cookie`), mode `600`, one line
+- Import source: `~/.config/roblox-editor/roblox-cookie` (macOS:
+  `~/Library/Application Support/roblox-editor/roblox-cookie`), mode `600`, one line
   (with or without the `.ROBLOSECURITY=` prefix). Set by hand; never written
   by the app. A file readable by others is refused.
 - Runtime copy: the login keyring through the `keyring` crate (Secret
   Service on Linux, Credential Manager on Windows, the login Keychain on
-  macOS), service `rustudio`, user `roblox-cookie`. A session an older build stored with `secret-tool`
-  (attributes `service rustudio key roblox-cookie`) is read once, moved into
+  macOS), service `roblox-editor`, user `roblox-cookie`. A session an older build stored with `secret-tool`
+  (attributes `service roblox-editor key roblox-cookie`) is read once, moved into
   the keyring and removed. The app reads the keyring first and imports from
   the file when the keyring has none (once per file value:
   `roblox-cookie.imported` holds the one-way key of the value already
   imported). **Sign out** removes the keyring copy and stops the file from
   being imported again until **Try again**.
-- `RUSTUDIO_COOKIE_FILE=<path>` names another cookie file for one run. That
+- `ROBLOX_EDITOR_COOKIE_FILE=<path>` names another cookie file for one run. That
   run signs in as the file's account and nothing else: the file is never
   imported into the keyring or marked imported, and a missing or empty file
   is an error rather than a fall-back to the keyring's account.
-- Saved accounts (switching): service `rustudio`, user `roblox-account-<id>`
-  (older builds used `service rustudio key roblox-account user <id>`, moved
+- Saved accounts (switching): service `roblox-editor`, user `roblox-account-<id>`
+  (older builds used `service roblox-editor key roblox-account user <id>`, moved
   over the same way), one per account that signed in; switching copies one
   into the active slot after Roblox accepts it. `account.toml` keeps only
   id, name, display name.
@@ -90,7 +90,7 @@ forces R15, of scale-aware body parts.
 Roblox rotates `.ROBLOSECURITY` on a cadence of hours to days and announces
 the next value in a `Set-Cookie` reply (`Upcoming .ROBLOSECURITY Cookie
 Format Changes`, DevForum 4328913, 2026-02-03). A client that ignores it
-keeps an outdated value. rustudio follows it: `Session::validate` keeps the
+keeps an outdated value. roblox-editor follows it: `Session::validate` keeps the
 rotation the identity call hands out, every other reply is checked
 (`Session::apply_rotation`), the copies `Session::downloader` makes share the
 value, and a rotation is written to the keyring (the active slot, and the
@@ -122,12 +122,12 @@ delivery refuses on authentication, and retries.
 ## CSRF
 
 A state-changing POST is answered `403` with an `x-csrf-token` header;
-rustudio repeats the same request with that value in `X-CSRF-TOKEN` and
+roblox-editor repeats the same request with that value in `X-CSRF-TOKEN` and
 keeps the token for the session (`Session::post_csrf`), by Studio's own rule
 : only for methods other than GET, HEAD,
 OPTIONS and TRACE, only when the new token is non-empty and differs from the
 one sent, at most 3 times. Studio also treats `.ROBLOSECURITY`,
-`.RBXIDCHECK` and `.RBXID` as secret cookie names; rustudio
+`.RBXIDCHECK` and `.RBXID` as secret cookie names; roblox-editor
 never shows any of them. Verified on every
 self-test run with a POST to `Upload.ashx?assetid=0` (no asset 0 exists, so
 nothing can be written).
@@ -143,7 +143,7 @@ then downloaded once more and compared.
   token is accepted, then the endpoint answers `307` to
   `www.roblox.com/request-error?code=404` (also for `assetid=0`, and with
   `&type=Place`). The legacy upload endpoint no longer takes place uploads.
-- `POST www.roblox.com/ide/publish/UploadExistingAsset?assetId=…&isAppCreation=true`   (the route Studio builds, strings `/ide/publish/UploadExistingAsset`   and `assetId=%s&isAppCreation=true`): `404 {"errors":[{"code":0,"message":""}]}`   for the account's own place as for asset 0. Studio authenticates that call   with its own sign-in, not the web cookie, and rustudio doesn't pretend to   be Studio.
+- `POST www.roblox.com/ide/publish/UploadExistingAsset?assetId=…&isAppCreation=true`   (the route Studio builds, strings `/ide/publish/UploadExistingAsset`   and `assetId=%s&isAppCreation=true`): `404 {"errors":[{"code":0,"message":""}]}`   for the account's own place as for asset 0. Studio authenticates that call   with its own sign-in, not the web cookie, and roblox-editor doesn't pretend to   be Studio.
 - After both, the place's bytes were identical to before (367 380 bytes):
   nothing was written.
 
@@ -157,7 +157,7 @@ recording the new place version.
 ### SurfaceAppearance texture packs
 
 Desktop Save to Roblox and Publish prepare the place snapshot in
-`crates/rustudio-core/src/texture_pack/publish.rs`. Studio can preview loose
+`crates/roblox-editor-core/src/texture_pack/publish.rs`. Studio can preview loose
 image maps even when the game client cannot load the material. The snapshot
 keeps those maps and adds a `TexturePack` asset reference. Existing packs are
 preserved. Changing a map or alpha mode invalidates its pack.
@@ -174,16 +174,16 @@ publishing use separate paths.
 
 | Where | What |
 |---|---|
-| `crates/rustudio-account/src/session.rs` | `Cookie` (redacted), keyring via `store.rs`, the import file, `Session` (validate, GET, `post_csrf`, avatar, owned universes, asset download, place upload), `ProfileCache` |
-| `crates/rustudio-account/src/api.rs` | `Client::open` (cookie → validated session → cache), experiences, downloads, publishing; `public_asset` stays anonymous |
-| `crates/rustudio-account/src/config.rs` | bookmarks and the signed-out flag only |
-| `crates/rustudio-account/src/store.rs` | system keyring entries used for saved account sessions |
+| `crates/roblox-editor-account/src/session.rs` | `Cookie` (redacted), keyring via `store.rs`, the import file, `Session` (validate, GET, `post_csrf`, avatar, owned universes, asset download, place upload), `ProfileCache` |
+| `crates/roblox-editor-account/src/api.rs` | `Client::open` (cookie → validated session → cache), experiences, downloads, publishing; `public_asset` stays anonymous |
+| `crates/roblox-editor-account/src/config.rs` | bookmarks and the signed-out flag only |
+| `crates/roblox-editor-account/src/store.rs` | system keyring entries used for saved account sessions |
 | `src/account_ui.rs` | Account panel (active account, saved accounts, switch, add by pasted cookie, sign out) and the Publish to Roblox window |
-| `crates/rustudio-engine/src/avatar.rs` | the avatar from the session's own description |
-| `crates/rustudio-account/src/cloud.rs` | places on Roblox: lists, resolve, download, versions, Team Create status, cache, save with the version check |
-| `crates/rustudio-account/src/mock.rs` | a local HTTP stand-in for Roblox's hosts (tests) |
+| `crates/roblox-editor-engine/src/avatar.rs` | the avatar from the session's own description |
+| `crates/roblox-editor-account/src/cloud.rs` | places on Roblox: lists, resolve, download, versions, Team Create status, cache, save with the version check |
+| `crates/roblox-editor-account/src/mock.rs` | a local HTTP stand-in for Roblox's hosts (tests) |
 | `src/cloud_ui.rs` | File > Open from Roblox, Save to Roblox / Publish, Experience Settings |
-| `crates/rustudio-core/src/assets.rs` | downloads use the session; background loads fall back to it for login-only assets |
+| `crates/roblox-editor-core/src/assets.rs` | downloads use the session; background loads fall back to it for login-only assets |
 
 ## Places on Roblox (round 27)
 
@@ -219,7 +219,7 @@ POSTs are "get" calls. MECHANICS.md round 27 has how they are used.
 | `develop.roblox.com/v1/universes/{id}/permissions` | 200 `{canManage, canCloudEdit}` (a live Place A session true/true, Baseplate false/false) |
 | POST `apis.roblox.com/team-create-service/v1/GetCanCollaborate` `{universeId}` | 200 after the CSRF 403: `CanCollaborate`, `Error` ("None", "NotAuthorized"), `HasTenure`, `UserCapabilities` |
 | POST `…/collaboration/hasTenure` | 200 `{HasTenure:false}` for Baseplate |
-| POST `…/collaboration/join` | 403 "RccForbidden: … does not have edit permission" for Baseplate (not used by rustudio) |
+| POST `…/collaboration/join` | 403 "RccForbidden: … does not have edit permission" for Baseplate (not used by roblox-editor) |
 | `thumbnails.roblox.com/v1/games/icons?universeIds=…&size=150x150&format=Png` | 200, CDN PNG URLs (fetched without the cookie) |
 | `develop.roblox.com/v1/gametemplates` | 200, Roblox's templates (Baseplate 28220420 / 95206881, by Templates 998796, uncopylocked) |
 
@@ -228,10 +228,10 @@ server-reported errors without changing an experience on Roblox.
 
 ### Seeing your own games
 
-The session is whatever cookie the import file / keyring hold. rustudio
+The session is whatever cookie the import file / keyring hold. roblox-editor
 lists the experiences of *that* account: owned ones, its groups' (when the
 role has "Edit group experiences"), and ones it collaborates on. To see a
-main account's games either sign rustudio in with that account's cookie, or
+main account's games either sign roblox-editor in with that account's cookie, or
 keep the alt and add it as a collaborator (Shared with Me; edit permission
 for saving) or give its group role "Edit group experiences".
 
@@ -244,11 +244,11 @@ for saving) or give its group role "Edit group experiences".
   instance-delta protocol, presence, per-instance locking, version
   reconciliation, join / leave / reconnect, and edit permissions.
 - **Blocker:** there is no real Roblox Studio or client on this machine to
-  observe. `~/.local/share/rustudio/studio` is an offline mock that never talks
+  observe. `~/.local/share/roblox-editor/studio` is an offline mock that never talks
   to Roblox, so it cannot show a Team Create handshake. A real client has to
   be installed first, then the session captured.
-- rustudio already has the supporting pieces — the rbxl DOM (`crates/rustudio-core/src/doc.rs`)
-  and server-to-client replication (`crates/rustudio-engine/src/replicate.rs`) — so this is
+- roblox-editor already has the supporting pieces — the rbxl DOM (`crates/roblox-editor-core/src/doc.rs`)
+  and server-to-client replication (`crates/roblox-editor-engine/src/replicate.rs`) — so this is
   protocol and session-lifecycle work, not a rewrite.
 
 ## Getting a cookie (not automated)
@@ -259,7 +259,7 @@ and set aside: a username/password POST to `auth.roblox.com/v2/login` meets
 Roblox's risk checks flag that request shape. If an in-app login is added
 later, it should be a real browser view (WebKitGTK at `roblox.com/login`)
 where the person types their own password and answers their own
-challenges, with rustudio reading `.ROBLOSECURITY` from that view's cookie
+challenges, with roblox-editor reading `.ROBLOSECURITY` from that view's cookie
 store.
 
 ## Sequencing

@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Notes for coding agents (and people) working on rustudio. The README covers
+Notes for coding agents (and people) working on roblox-editor. The README covers
 what the project is; this is how to find your way around and check your work.
 
 ## Build and test
@@ -10,8 +10,8 @@ cargo build --release
 cargo test --workspace
 ```
 
-The workspace is the app (`src/`) plus `crates/rustudio-account` (Roblox
-session, downloads, publishing) and `crates/rustudio-net` (Team Create /
+The workspace is the app (`src/`) plus `crates/roblox-editor-account` (Roblox
+session, downloads, publishing) and `crates/roblox-editor-net` (Team Create /
 network protocol). Crates in `vendor/` are third-party; change them only
 when there is no way around it.
 
@@ -25,7 +25,7 @@ signing. The separate `tools/ios/bundle.sh` uses macOS and Xcode.
 
 ## Seeing a change work
 
-Unit tests don't cover how things look or feel. rustudio has its own harness
+Unit tests don't cover how things look or feel. roblox-editor has its own harness
 for that, described in [docs/DEVELOPING.md](docs/DEVELOPING.md):
 
 - `--screenshot out.png` draws a scene and saves the window.
@@ -45,21 +45,21 @@ wrong isn't a fix.
 The rest of `docs/`:
 
 - [docs/MECHANICS.md](docs/MECHANICS.md): every tuning number and where it
-  comes from. The values live in `crates/rustudio-core/src/mech.rs` and `mechanics.json`.
+  comes from. The values live in `crates/roblox-editor-core/src/mech.rs` and `mechanics.json`.
 - [docs/ENGINE-GAPS.md](docs/ENGINE-GAPS.md): engine API that's still missing,
   measured by playing real places.
 - [docs/UI-PARITY.md](docs/UI-PARITY.md), [docs/MATERIALS.md](docs/MATERIALS.md):
   matching Studio's editor UI and materials.
 - [docs/TEAMCREATE.md](docs/TEAMCREATE.md), [docs/AUTH.md](docs/AUTH.md):
   Team Create and sign-in.
-- `checks/parity/`: per-area notes and results comparing rustudio with Studio.
+- `checks/parity/`: per-area notes and results comparing roblox-editor with Studio.
 
 ## How changes should look
 
 - The goal is to behave like Roblox Studio. When you change a behaviour or a
   number, say what it's based on (Studio's behaviour, the API dump, a
   measurement) or mark it as an estimate, the way docs/MECHANICS.md does.
-- New tuning values go in `crates/rustudio-core/src/mech.rs` / `mechanics.json` with a line in
+- New tuning values go in `crates/roblox-editor-core/src/mech.rs` / `mechanics.json` with a line in
   docs/MECHANICS.md, not as constants scattered in the code.
 - Engine API is checked against Roblox's real API (`api-dump.json`). Only add
   members Roblox actually has, and update docs/ENGINE-GAPS.md when you close

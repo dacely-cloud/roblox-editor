@@ -1,5 +1,5 @@
 //! Drawing the Toolbox panel in Studio's layout (checks/toolbox/ref/NOTES.md,
-//! "Panel layout"), in rustudio's dark Studio theme (theme.rs).
+//! "Panel layout"), in Roblox editor's dark Studio theme (theme.rs).
 
 use std::collections::{HashMap, HashSet};
 
@@ -13,7 +13,7 @@ use super::preview::PState;
 use super::thumbs::{self, Thumb};
 use super::{Ask, Nav};
 use crate::app::Editor;
-use rustudio_engine::theme;
+use roblox_editor_engine::theme;
 
 /// The drag payload of a card (drop on the 3D view or an Explorer row).
 #[derive(Debug, Clone, Copy)]
@@ -64,7 +64,7 @@ pub struct UiState {
     /// it, the wall-clock deadline). Downloads take wall time while
     /// --fixed-dt frames run as fast as they can, so a dialog that follows
     /// a download has no fixed harness time.
-    pub await_ask: Option<(f32, f32, rustudio_core::time::Instant, f32)>,
+    pub await_ask: Option<(f32, f32, roblox_editor_core::time::Instant, f32)>,
     /// Harness: `toolbox:suggest-pick:<n>` waiting for the autocomplete
     /// reply to the text typed (the action that came before it).
     pub pick_waiting: Option<usize>,
@@ -80,7 +80,7 @@ pub struct UiState {
     pub action_seq: u64,
     pub drawn_seq: u64,
     pub layout_waiting: Vec<String>,
-    pub session_checked: Option<rustudio_core::time::Instant>,
+    pub session_checked: Option<roblox_editor_core::time::Instant>,
     /// Cards / rows drawn this frame (asset id, rect) and the open dialog's
     /// buttons (label, rect): where the harness's `ptr:` actions point.
     pub card_rects: Vec<(u64, Rect)>,
@@ -123,7 +123,7 @@ pub fn open_url(url: &str) {
         }
     }
     #[cfg(not(target_arch = "wasm32"))]
-    let _ = rustudio_core::platform::open_url(url);
+    let _ = roblox_editor_core::platform::open_url(url);
 }
 
 /// Popups drawn in the panel's dark style (Areas take the context's
@@ -153,7 +153,7 @@ fn bold(size: f32) -> FontId {
 }
 
 fn icon(p: &egui::Painter, r: Rect, name: &str, c: Color32) {
-    rustudio_engine::ti::paint(p, r, name, c);
+    roblox_editor_engine::ti::paint(p, r, name, c);
 }
 
 /// An icon button (square), returns the response.
@@ -228,7 +228,7 @@ enum Cmd {
 impl Editor {
     /// The Toolbox panel.
     pub fn toolbox_ui(&mut self, ui: &mut egui::Ui) {
-        let t0 = rustudio_core::time::Instant::now();
+        let t0 = roblox_editor_core::time::Instant::now();
         let mut cmds: Vec<Cmd> = Vec::new();
         self.toolbox.ui.drawn_seq = self.toolbox.ui.action_seq;
         self.toolbox.ui.layout.width = ui.available_width();
@@ -318,7 +318,7 @@ impl Editor {
                 ui.painter().rect_filled(Rect::from_min_size(Pos2::new(r.min.x, r.max.y - 2.0), Vec2::new(r.width(), 2.0)), 0.0, theme::accent());
             }
             let name = if sel { format!("{}-filled", icons[i]) } else { icons[i].to_string() };
-            let name = if rustudio_engine::ti::has(&name) { name } else { icons[i].to_string() };
+            let name = if roblox_editor_engine::ti::has(&name) { name } else { icons[i].to_string() };
             icon(ui.painter(), Rect::from_center_size(r.center(), Vec2::splat(18.0)), &name, if sel { LINK } else { theme::text() });
             if resp.clicked() {
                 self.toolbox.st.tab = *t;
@@ -612,8 +612,8 @@ impl Editor {
     fn scroll_view(&mut self, ui: &mut egui::Ui, add: impl FnOnce(&mut Self, &mut egui::Ui, Rect) -> ()) -> bool {
         let key = self.view_key();
         let touch_scroll = cfg!(any(target_os = "android", target_os = "ios"))
-            || rustudio_core::rustudio_settings::mobile_ui()
-            || rustudio_core::rustudio_settings::touch_device();
+            || roblox_editor_core::roblox_editor_settings::mobile_ui()
+            || roblox_editor_core::roblox_editor_settings::touch_device();
         let mut sa = egui::ScrollArea::vertical()
             .id_salt(("tbscroll", key.clone()))
             .scroll_source(egui::scroll_area::ScrollSource {
@@ -1044,7 +1044,7 @@ impl Editor {
         if !ui.is_rect_visible(r) {
             return;
         }
-        let mobile = rustudio_core::rustudio_settings::mobile_ui();
+        let mobile = roblox_editor_core::roblox_editor_settings::mobile_ui();
         let resp = ui.interact(
             r,
             ui.id().with(("tbcard", id, small)),
@@ -1141,7 +1141,7 @@ impl Editor {
         if !ui.is_rect_visible(r) {
             return;
         }
-        let mobile = rustudio_core::rustudio_settings::mobile_ui();
+        let mobile = roblox_editor_core::roblox_editor_settings::mobile_ui();
         let resp = ui.interact(
             r,
             ui.id().with(("tbaudiorow", id, index)),
@@ -1451,8 +1451,8 @@ impl Editor {
         let id = a.id;
         let side = w.max(80.0);
         let touch_scroll = cfg!(any(target_os = "android", target_os = "ios"))
-            || rustudio_core::rustudio_settings::mobile_ui()
-            || rustudio_core::rustudio_settings::touch_device();
+            || roblox_editor_core::roblox_editor_settings::mobile_ui()
+            || roblox_editor_core::roblox_editor_settings::touch_device();
         let sense = if !three_d && touch_scroll {
             Sense::click()
         } else {
@@ -1628,7 +1628,7 @@ impl Editor {
         };
         self.toolbox.ensure(&req);
         let mut l = self.toolbox.list(&req).cloned().unwrap_or_default();
-        // Recent: inserts made in rustudio first, then Roblox's list.
+        // Recent: inserts made in Roblox editor first, then Roblox's list.
         if tab == Tab::Recent {
             let kind = req.kind;
             let local: Vec<u64> = self.toolbox.st.recent_local.iter().filter(|(_, t)| Kind::from_asset_type(*t).map(|k| k == kind || (kind == Kind::Model && k == Kind::Package)).unwrap_or(false)).map(|r| r.0).collect();
@@ -1678,7 +1678,7 @@ impl Editor {
                         if !ui.is_rect_visible(r) {
                             continue;
                         }
-                        let mobile = rustudio_core::rustudio_settings::mobile_ui();
+                        let mobile = roblox_editor_core::roblox_editor_settings::mobile_ui();
                         let resp = ui.interact(
                             r,
                             ui.id().with(("tbsmall", id, i)),
@@ -1781,9 +1781,9 @@ impl Editor {
         let mut f = self.toolbox.st.filters.clone();
         let kind = self.toolbox.current_cat().and_then(|c| categories::find(&c)).map(|c| c.kind).unwrap_or(Kind::Model);
         let touch_scroll = cfg!(any(target_os = "android", target_os = "ios"))
-            || rustudio_core::rustudio_settings::mobile_ui()
-            || rustudio_core::rustudio_settings::touch_device();
-        let sheet_order = if rustudio_core::rustudio_settings::mobile_ui() {
+            || roblox_editor_core::roblox_editor_settings::mobile_ui()
+            || roblox_editor_core::roblox_editor_settings::touch_device();
+        let sheet_order = if roblox_editor_core::roblox_editor_settings::mobile_ui() {
             egui::Order::Tooltip
         } else {
             egui::Order::Foreground
@@ -1951,11 +1951,11 @@ impl Editor {
             ),
             Ask::Paid { asset } => (
                 "Buy Item",
-                format!("\"{}\" costs {}. rustudio doesn't buy anything: open its Creator Store page to buy it there.", asset.name, asset.price.label(false)),
+                format!("\"{}\" costs {}. Roblox editor doesn't buy anything: open its Creator Store page to buy it there.", asset.name, asset.price.label(false)),
                 vec![("Open Store Page", true, false), ("Cancel", false, false)],
             ),
         };
-        let ask_order = if rustudio_core::rustudio_settings::mobile_ui() {
+        let ask_order = if roblox_editor_core::roblox_editor_settings::mobile_ui() {
             egui::Order::Tooltip
         } else {
             egui::Order::Foreground
@@ -2194,11 +2194,11 @@ mod tests {
     #[test]
     fn duplicate_swimlane_cards_stay_clickable_and_draggable() {
         use super::{Cmd, ToolboxDrag};
-        use crate::app::{Editor, Harness, RustudioApp};
+        use crate::app::{Editor, Harness, RobloxEditorApp};
         use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2};
 
         let ctx = egui::Context::default();
-        let mut app = RustudioApp::new_in(&ctx, None, None, None, Harness::test_empty(), false);
+        let mut app = RobloxEditorApp::new_in(&ctx, None, None, None, Harness::test_empty(), false);
         let ed = &mut app.ed;
         ed.toolbox.signed_in = true;
         let id = 42_001u64;

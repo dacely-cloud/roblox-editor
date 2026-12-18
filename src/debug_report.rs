@@ -4,7 +4,7 @@
 //!   which persists `{ enabled, tag }` in `localStorage` (`rsw.debug`), relays
 //!   logs to `POST ./__debug_log`, and shows the floating Copy Logs pill.
 //! - **Desktop (`not(wasm32)`)**: formats a scrubbed report from the always-on
-//!   local ring buffer (`rustudio_core::log`), recent Output warnings/errors,
+//!   local ring buffer (`roblox_editor_core::log`), recent Output warnings/errors,
 //!   the per-process diagnostics log, and optionally the latest crash report.
 //!   Nothing is sent over the network until the user explicitly clicks
 //!   **Send Report** (or uses offline **Copy Report** / **Save to File…**).
@@ -14,18 +14,17 @@ use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
 
 #[cfg(any(target_os = "ios", target_os = "android"))]
-use rustudio_core::ios_dialog as rfd;
+use roblox_editor_core::ios_dialog as rfd;
 
 use egui::{Align2, Color32, RichText, Vec2};
 #[cfg(not(target_arch = "wasm32"))]
 use egui::{CornerRadius, Margin, Stroke};
-use rustudio_core::log::{self as core_log, LogLine};
+use roblox_editor_core::log::{self as core_log, LogLine};
 #[cfg(not(target_arch = "wasm32"))]
-use rustudio_core::log::Level;
-use rustudio_core::time::Instant;
-use rustudio_engine::theme;
+use roblox_editor_core::log::Level;
+use roblox_editor_core::time::Instant;
+use roblox_editor_engine::theme;
 
-pub const DEFAULT_DEBUG_REPORT_URL: &str = "https://web.rustudio.org/__debug_log";
 #[cfg(not(target_arch = "wasm32"))]
 const SEND_BATCH_MAX_BYTES: usize = 56 * 1024;
 #[cfg(not(target_arch = "wasm32"))]
@@ -40,16 +39,14 @@ const OUTPUT_TAIL_LINES_NORMAL: usize = 40;
 #[cfg(not(target_arch = "wasm32"))]
 const OUTPUT_TAIL_LINES_VERBOSE: usize = 80;
 
-/// Resolves the Desktop debug report endpoint (`RUSTUDIO_DEBUG_REPORT_URL` or default).
-pub fn debug_report_url() -> String {
-    resolve_debug_report_url(std::env::var("RUSTUDIO_DEBUG_REPORT_URL").ok().as_deref())
+/// Resolves the Desktop debug report endpoint from `ROBLOX_EDITOR_DEBUG_REPORT_URL`.
+/// Without it, reports can only be copied or saved: there is no default server.
+pub fn debug_report_url() -> Option<String> {
+    resolve_debug_report_url(std::env::var("ROBLOX_EDITOR_DEBUG_REPORT_URL").ok().as_deref())
 }
 
-pub fn resolve_debug_report_url(env_override: Option<&str>) -> String {
-    match env_override.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(url) => url.to_string(),
-        None => DEFAULT_DEBUG_REPORT_URL.to_string(),
-    }
+pub fn resolve_debug_report_url(env_override: Option<&str>) -> Option<String> {
+    env_override.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
 }
 
 // ------------------------------------------------------------------ Web JS bridge
@@ -99,8 +96,8 @@ mod web_bridge {
                 let _ = func.call2(&api, &JsValue::from_bool(enabled), &JsValue::from_str(tag));
             }
         }
-        rustudio_core::rustudio_settings::set_bool("debug_logging", enabled);
-        rustudio_core::rustudio_settings::flush();
+        roblox_editor_core::roblox_editor_settings::set_bool("debug_logging", enabled);
+        roblox_editor_core::roblox_editor_settings::flush();
     }
 
     pub fn copy_logs() -> bool {
@@ -148,7 +145,7 @@ pub fn is_debug_logging_enabled() -> bool {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        rustudio_core::rustudio_settings::debug_logging()
+        roblox_editor_core::roblox_editor_settings::debug_logging()
     }
 }
 
@@ -162,8 +159,8 @@ pub fn set_debug_logging_enabled(enabled: bool, tag: Option<&str>) {
     #[cfg(not(target_arch = "wasm32"))]
     {
         let _ = tag;
-        rustudio_core::rustudio_settings::set_bool("debug_logging", enabled);
-        rustudio_core::rustudio_settings::flush();
+        roblox_editor_core::roblox_editor_settings::set_bool("debug_logging", enabled);
+        roblox_editor_core::roblox_editor_settings::flush();
         core_log::record_debug(
             "config",
             if enabled {
@@ -179,7 +176,7 @@ pub fn set_debug_logging_enabled(enabled: bool, tag: Option<&str>) {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn latest_crash_report() -> Option<(String, String)> {
-    latest_crash_report_in(&rustudio_core::crash::dir())
+    latest_crash_report_in(&roblox_editor_core::crash::dir())
 }
 
 pub fn latest_crash_report_in(dir: &std::path::Path) -> Option<(String, String)> {
@@ -206,7 +203,7 @@ pub fn latest_crash_report_in(dir: &std::path::Path) -> Option<(String, String)>
 
 #[cfg(not(target_arch = "wasm32"))]
 fn read_diagnostics_tail(verbose: bool) -> String {
-    let Some(path) = rustudio_core::diagnostics::path() else {
+    let Some(path) = roblox_editor_core::diagnostics::path() else {
         return String::new();
     };
     let Ok(text) = std::fs::read_to_string(path) else {
@@ -215,7 +212,7 @@ fn read_diagnostics_tail(verbose: bool) -> String {
     let limit = if verbose { DIAG_TAIL_LINES_VERBOSE } else { DIAG_TAIL_LINES_NORMAL };
     let filtered: Vec<&str> = text
         .lines()
-        .filter(|l| verbose || l.contains(" WARN ") || l.contains(" ERROR ") || l.contains("rustudio::crash"))
+        .filter(|l| verbose || l.contains(" WARN ") || l.contains(" ERROR ") || l.contains("roblox_editor::crash"))
         .collect();
     let start = filtered.len().saturating_sub(limit);
     core_log::scrub_secrets(&filtered[start..].join("\n"))
@@ -249,7 +246,7 @@ pub fn build_desktop_report(
     output: &[LogLine],
     crash: Option<&(String, String)>,
 ) -> String {
-    let verbose = rustudio_core::rustudio_settings::debug_logging();
+    let verbose = roblox_editor_core::roblox_editor_settings::debug_logging();
     let output_tail = format_output_tail(output, verbose);
     let diag_tail = read_diagnostics_tail(verbose);
     let crash_block = crash.map(|(name, body)| format!("file={name}\n{body}"));
@@ -277,7 +274,7 @@ fn post_report_batches(url: &str, report: &str) -> Result<(), String> {
     }
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(std::time::Duration::from_secs(15)))
-        .user_agent(concat!("rustudio/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("roblox-editor/", env!("CARGO_PKG_VERSION")))
         .http_status_as_error(false)
         .build()
         .into();
@@ -444,7 +441,7 @@ impl DebugReportDialog {
         } else {
             "Send Debug Report"
         })
-        .id(egui::Id::new("rustudio_debug_report_modal"))
+        .id(egui::Id::new("roblox_editor_debug_report_modal"))
         .open(&mut open)
         .collapsible(false)
         .resizable(true)
@@ -475,11 +472,11 @@ impl DebugReportDialog {
         }
         let count = self.unseen_crashes.len();
         let label = if count == 1 {
-            "Rustudio crashed in the previous session."
+            "Roblox editor crashed in the previous session."
         } else {
-            "Rustudio crashed in a previous session."
+            "Roblox editor crashed in a previous session."
         };
-        egui::Area::new(egui::Id::new("rustudio_crash_notice"))
+        egui::Area::new(egui::Id::new("roblox_editor_crash_notice"))
             .anchor(Align2::RIGHT_TOP, Vec2::new(-12.0, 56.0))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
@@ -639,7 +636,7 @@ impl DebugReportDialog {
     #[cfg(not(target_arch = "wasm32"))]
     fn desktop_body(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, output: &[LogLine]) {
         let meta = core_log::boot_meta();
-        let mut verbose = rustudio_core::rustudio_settings::debug_logging();
+        let mut verbose = roblox_editor_core::roblox_editor_settings::debug_logging();
         let entry_count = core_log::debug_entry_count();
 
         egui::ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| {
@@ -729,7 +726,7 @@ impl DebugReportDialog {
             #[cfg(any(target_os = "android", target_os = "ios"))]
             {
                 ui.add_space(6.0);
-                let sid = rustudio_core::android_telemetry::session_id();
+                let sid = roblox_editor_core::android_telemetry::session_id();
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new("Session ID:").color(theme::text_dim()));
                     ui.label(RichText::new(sid).monospace().strong());
@@ -738,12 +735,12 @@ impl DebugReportDialog {
                         self.set_feedback(format!("Copied Session ID: {sid}"));
                     }
                 });
-                let mut auto_on = rustudio_core::android_telemetry::enabled();
+                let mut auto_on = roblox_editor_core::android_telemetry::enabled();
                 if ui
                     .checkbox(&mut auto_on, "Auto-upload early-access diagnostics & perf logs")
                     .changed()
                 {
-                    rustudio_core::android_telemetry::set_enabled(auto_on);
+                    roblox_editor_core::android_telemetry::set_enabled(auto_on);
                 }
             }
 
@@ -752,6 +749,7 @@ impl DebugReportDialog {
             let mut copied_feedback: Option<String> = None;
 
             ui.horizontal_wrapped(|ui| {
+                if let Some(url) = debug_report_url() {
                 let send_btn = egui::Button::new(
                     RichText::new(if sending { "Sending…" } else { "Send Report" }).strong().color(theme::text_on(theme::accent())),
                 )
@@ -760,7 +758,6 @@ impl DebugReportDialog {
                     let crash_opt = self.include_crash.then_some(self.latest_crash.as_ref()).flatten();
                     let report_id = core_log::generate_report_id(&self.tag);
                     let payload = build_desktop_report(&report_id, &self.note, output, crash_opt);
-                    let url = debug_report_url();
                     let (tx, rx) = std::sync::mpsc::channel();
                     let wake = ctx.clone();
                     let _ = std::thread::Builder::new()
@@ -771,6 +768,7 @@ impl DebugReportDialog {
                             wake.request_repaint();
                         });
                     self.send_state = SendState::Sending { report_id, rx };
+                }
                 }
 
                 if ui.button("Copy Report").clicked() {
@@ -788,7 +786,7 @@ impl DebugReportDialog {
                     let crash_opt = self.include_crash.then_some(self.latest_crash.as_ref()).flatten();
                     let sid = core_log::generate_report_id(&self.tag);
                     let payload = build_desktop_report(&sid, &self.note, output, crash_opt);
-                    let default_name = format!("rustudio-debug-{sid}.txt");
+                    let default_name = format!("roblox-editor-debug-{sid}.txt");
                     let dialog = rfd::AsyncFileDialog::new()
                         .add_filter("Text report", &["txt", "log"])
                         .set_file_name(default_name);
@@ -816,18 +814,18 @@ impl DebugReportDialog {
                 if ui.button("Share Report").clicked() {
                     let crash_opt = self.include_crash.then_some(self.latest_crash.as_ref()).flatten();
                     let sid = if self.tag.is_empty() {
-                        rustudio_core::android_telemetry::session_id().to_string()
+                        roblox_editor_core::android_telemetry::session_id().to_string()
                     } else {
                         core_log::generate_report_id(&self.tag)
                     };
                     let payload = build_desktop_report(&sid, &self.note, output, crash_opt);
-                    crate::android_bridge::share_text(&format!("Rustudio Debug Report ({sid})"), &payload);
+                    crate::android_bridge::share_text(&format!("Roblox editor Debug Report ({sid})"), &payload);
                     copied_feedback = Some(format!("Opened share sheet ({} bytes)", payload.len()));
                 }
 
                 #[cfg(not(any(target_os = "android", target_os = "ios")))]
                 if ui.button("Open Logs Folder").clicked() {
-                    if let Err(e) = rustudio_core::diagnostics::open_folder() {
+                    if let Err(e) = roblox_editor_core::diagnostics::open_folder() {
                         copied_feedback = Some(format!("Could not open logs folder: {e}"));
                     }
                 }
@@ -946,18 +944,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn debug_report_url_uses_env_override_or_default() {
-        assert_eq!(resolve_debug_report_url(None), DEFAULT_DEBUG_REPORT_URL);
-        assert_eq!(resolve_debug_report_url(Some("   ")), DEFAULT_DEBUG_REPORT_URL);
+    fn debug_report_url_needs_an_env_override() {
+        assert_eq!(resolve_debug_report_url(None), None);
+        assert_eq!(resolve_debug_report_url(Some("   ")), None);
         assert_eq!(
-            resolve_debug_report_url(Some("http://127.0.0.1:8088/__debug_log")),
-            "http://127.0.0.1:8088/__debug_log"
+            resolve_debug_report_url(Some("http://127.0.0.1:8088/__debug_log")).as_deref(),
+            Some("http://127.0.0.1:8088/__debug_log")
         );
     }
 
     #[test]
     fn latest_crash_report_picks_newest_and_scrubs_secrets() {
-        let dir = std::env::temp_dir().join(format!("rustudio-crash-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("roblox-editor-crash-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("20260101-010000-111.txt"), "older crash").unwrap();

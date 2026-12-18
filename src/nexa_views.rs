@@ -10,7 +10,7 @@
 use crate::nexa_shot::Shot;
 use crate::offscreen;
 use crate::run_harness::save_png;
-use rustudio_render::camera::Camera;
+use roblox_editor_render::camera::Camera;
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 

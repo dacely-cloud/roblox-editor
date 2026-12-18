@@ -1,4 +1,4 @@
-//! Write-back: edits made in rustudio to synced instances go to the file
+//! Write-back: edits made in Roblox editor to synced instances go to the file
 //! each one came from (src/project_sync.rs keeps the map). Only changed bytes
 //! are written, in place, with the file's own line endings; new instances
 //! get new files in the folder their parent maps to; removed ones move to
@@ -11,9 +11,9 @@ use std::path::{Path, PathBuf};
 use rbx_dom_weak::types::{Ref, Variant};
 
 use super::ProjectState;
-use rustudio_core::doc::{self, Document, Marks};
+use roblox_editor_core::doc::{self, Document, Marks};
 use crate::project::{self, data_path_for_file, FileKind, Origin};
-use rustudio_core::project_values::to_json;
+use roblox_editor_core::project_values::to_json;
 
 /// The line endings to write over a file's bytes: the project's setting,
 /// else the file's own (CRLF when it has any).
@@ -176,10 +176,10 @@ impl ProjectState {
             }
             return;
         }
-        // RUSTUDIO_TRASH_DIR: an XDG-layout trash folder used on every
+        // ROBLOX_EDITOR_TRASH_DIR: an XDG-layout trash folder used on every
         // system instead of the desktop's own (tests).
-        let own = std::env::var_os("RUSTUDIO_TRASH_DIR").filter(|d| !d.is_empty()).map(PathBuf::from);
-        if let Some(r) = own.is_none().then(|| rustudio_core::platform::native_trash(path)).flatten() {
+        let own = std::env::var_os("ROBLOX_EDITOR_TRASH_DIR").filter(|d| !d.is_empty()).map(PathBuf::from);
+        if let Some(r) = own.is_none().then(|| roblox_editor_core::platform::native_trash(path)).flatten() {
             match r {
                 Ok(()) => {
                     self.log.push(format!("moved to trash: {}", path.display()));
@@ -191,7 +191,7 @@ impl ProjectState {
             return;
         }
         let base = own.unwrap_or_else(|| {
-            std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).unwrap_or_else(rustudio_core::paths::data).join("Trash")
+            std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).unwrap_or_else(roblox_editor_core::paths::data).join("Trash")
         });
         let (files, info) = (base.join("files"), base.join("info"));
         let _ = std::fs::create_dir_all(&files);
@@ -441,7 +441,7 @@ impl ProjectState {
             let ok = if name.ends_with(".rbxmx") {
                 rbx_xml::to_writer_default(&mut out, &doc.dom, &[root]).is_ok()
             } else {
-                rustudio_core::doc::binary_to_writer(&mut out, &doc.dom, &[root]).is_ok()
+                roblox_editor_core::doc::binary_to_writer(&mut out, &doc.dom, &[root]).is_ok()
             };
             if !ok {
                 return;
@@ -664,7 +664,7 @@ impl ProjectState {
         };
         // A case-only rename finds `to` already there on a case-insensitive
         // disk: it is the same file, and renaming it changes the case.
-        if from == to || (to.exists() && !rustudio_core::platform::same_file(&from, &to)) || !self.writable(&from) || !self.writable(&to.parent().unwrap_or(Path::new("/")).join("")) {
+        if from == to || (to.exists() && !roblox_editor_core::platform::same_file(&from, &to)) || !self.writable(&from) || !self.writable(&to.parent().unwrap_or(Path::new("/")).join("")) {
             return;
         }
         if std::fs::rename(&from, &to).is_err() {

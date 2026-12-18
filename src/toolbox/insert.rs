@@ -32,7 +32,7 @@ use super::api::{self, Failure, Http};
 use super::api::{self, Failure, WebHttp};
 use super::categories::Kind;
 use super::model::Asset;
-use rustudio_core::math::Xform;
+use roblox_editor_core::math::Xform;
 
 /// Where an insert goes.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -73,7 +73,7 @@ pub struct DragIn {
     /// The inserted roots and everything under them as inserted (what a
     /// drag-out takes back: `Document::retract_inserted`).
     pub made: Vec<Ref>,
-    /// No plugin held the mouse on entering: rustudio's own dragger moves it.
+    /// No plugin held the mouse on entering: Roblox editor's own dragger moves it.
     pub builtin: bool,
     /// The built-in dragger's live changes: property values before the drag
     /// (recorded as one step at the release).
@@ -152,9 +152,9 @@ pub fn prepare(h: &dyn Http, job: u64, mut asset: Asset, target: Target, cancel:
         Kind::Plugin => Prepared::Plugin,
         _ => {
             stage(1);
-            // Test seam: RUSTUDIO_TOOLBOX_INSERT_DELAY_MS holds the download
+            // Test seam: ROBLOX_EDITOR_TOOLBOX_INSERT_DELAY_MS holds the download
             // (cancellable) so a check can drag out while it is loading.
-            if let Some(ms) = std::env::var("RUSTUDIO_TOOLBOX_INSERT_DELAY_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
+            if let Some(ms) = std::env::var("ROBLOX_EDITOR_TOOLBOX_INSERT_DELAY_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
                 let until = std::time::Instant::now() + std::time::Duration::from_millis(ms);
                 while std::time::Instant::now() < until {
                     if cancel() {
@@ -168,7 +168,7 @@ pub fn prepare(h: &dyn Http, job: u64, mut asset: Asset, target: Target, cancel:
                 return Err(Failure::Cancelled);
             }
             stage(2);
-            let dom = rustudio_core::doc::Document::decode(&bytes).map_err(|e| Failure::Other(format!("The asset file can't be read: {e}")))?;
+            let dom = roblox_editor_core::doc::Document::decode(&bytes).map_err(|e| Failure::Other(format!("The asset file can't be read: {e}")))?;
             let scripts = dom
                 .descendants()
                 .filter(|i| matches!(i.class.as_str(), "Script" | "LocalScript" | "ModuleScript"))
@@ -239,7 +239,7 @@ pub async fn prepare_async(
                 return Err(Failure::Cancelled);
             }
             stage.store(2, Ordering::Relaxed);
-            let dom = rustudio_core::doc::Document::decode(&bytes).map_err(|e| Failure::Other(format!("The asset file can't be read: {e}")))?;
+            let dom = roblox_editor_core::doc::Document::decode(&bytes).map_err(|e| Failure::Other(format!("The asset file can't be read: {e}")))?;
             let scripts = dom
                 .descendants()
                 .filter(|i| matches!(i.class.as_str(), "Script" | "LocalScript" | "ModuleScript"))
@@ -258,7 +258,7 @@ pub fn waypoint(id: u64, kind: Kind) -> String {
 // ------------------------------------------------------------- placement
 
 fn is_part(class: &str) -> bool {
-    rustudio_core::doc::is_a(class, "BasePart")
+    roblox_editor_core::doc::is_a(class, "BasePart")
 }
 
 /// World AABB of the BaseParts under `roots` in `dom`.
@@ -301,7 +301,7 @@ pub fn pose_rigs(dom: &mut WeakDom, roots: &[Ref]) {
     while let Some(x) = stack.pop() {
         let Some(i) = dom.get_by_ref(x) else { continue };
         stack.extend_from_slice(i.children());
-        if !rustudio_core::doc::is_a(i.class.as_str(), "Model") {
+        if !roblox_editor_core::doc::is_a(i.class.as_str(), "Model") {
             continue;
         }
         let has_primary = matches!(
@@ -335,9 +335,9 @@ pub fn pose_rigs(dom: &mut WeakDom, roots: &[Ref]) {
     }
     let placeholder = WeakDom::new(rbx_dom_weak::InstanceBuilder::new("DataModel"));
     let owned = std::mem::replace(dom, placeholder);
-    let mut doc = rustudio_core::doc::Document::from_weak_dom(owned);
+    let mut doc = roblox_editor_core::doc::Document::from_weak_dom(owned);
     for m in models {
-        rustudio_engine::rig::place_by_joints(&mut doc, m);
+        roblox_editor_engine::rig::place_by_joints(&mut doc, m);
     }
     *dom = doc.dom;
 }
@@ -396,9 +396,9 @@ pub fn snap(p: Vec3, inc: f32) -> Vec3 {
         return p;
     }
     Vec3::new(
-        rustudio_core::math::snap(p.x, inc),
+        roblox_editor_core::math::snap(p.x, inc),
         p.y,
-        rustudio_core::math::snap(p.z, inc),
+        roblox_editor_core::math::snap(p.z, inc),
     )
 }
 
@@ -441,13 +441,13 @@ pub fn is_lighting_class(class: &str) -> bool {
             | "DepthOfFieldEffect"
             | "SunRaysEffect"
             | "ColorGradingEffect"
-    ) || rustudio_core::doc::is_a(class, "Sky")
-        || rustudio_core::doc::is_a(class, "Atmosphere")
-        || rustudio_core::doc::is_a(class, "PostEffect")
+    ) || roblox_editor_core::doc::is_a(class, "Sky")
+        || roblox_editor_core::doc::is_a(class, "Atmosphere")
+        || roblox_editor_core::doc::is_a(class, "PostEffect")
 }
 
 pub fn is_terrain_class(class: &str) -> bool {
-    class == "Clouds" || rustudio_core::doc::is_a(class, "Clouds")
+    class == "Clouds" || roblox_editor_core::doc::is_a(class, "Clouds")
 }
 
 pub fn home_of(class: &str, sub_types: &[String]) -> Home {
@@ -548,7 +548,7 @@ pub fn route_roots(dom: &WeakDom, roots: &[Ref], sub_types: &[String]) -> Routed
 /// Encodes `refs` of `dom` as binary model bytes (for Document::paste_groups).
 pub fn encode(dom: &WeakDom, refs: &[Ref]) -> Vec<u8> {
     let mut out = Vec::new();
-    let _ = rustudio_core::doc::binary_to_writer(&mut out, dom, refs);
+    let _ = roblox_editor_core::doc::binary_to_writer(&mut out, dom, refs);
     out
 }
 
@@ -657,7 +657,7 @@ mod tests {
     #[test]
     fn pose_rigs_snaps_stale_r15_limbs_and_accessory_weld() {
         use rbx_dom_weak::InstanceBuilder;
-        use rustudio_core::math::Xform;
+        use roblox_editor_core::math::Xform;
 
         let zero_cf = Xform { pos: Vec3::ZERO, rot: glam::Mat3::IDENTITY }.to_cframe();
         let hrp_cf = Xform { pos: Vec3::new(0.0, 5.0, 0.0), rot: glam::Mat3::IDENTITY }.to_cframe();
@@ -723,7 +723,7 @@ mod tests {
     #[test]
     fn pose_rigs_falls_back_to_primary_part_and_torso() {
         use rbx_dom_weak::InstanceBuilder;
-        use rustudio_core::math::Xform;
+        use roblox_editor_core::math::Xform;
 
         let zero_cf = Xform { pos: Vec3::ZERO, rot: glam::Mat3::IDENTITY }.to_cframe();
         let root_cf = Xform { pos: Vec3::new(0.0, 4.0, 0.0), rot: glam::Mat3::IDENTITY }.to_cframe();

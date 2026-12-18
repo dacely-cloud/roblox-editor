@@ -2,7 +2,7 @@
 //! frame is drawn before timed Luau probes run. Install at draw time so the
 //! first sample and later spawns use the same view, even in a one-frame clip.
 use glam::{Mat3, Vec3};
-use rustudio_render::camera::Camera;
+use roblox_editor_render::camera::Camera;
 use std::sync::OnceLock;
 
 pub(crate) struct Shot {

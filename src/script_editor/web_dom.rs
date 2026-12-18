@@ -4,7 +4,7 @@
 //! `<pre>` backdrop (`web/script-editor.js`) over the Script Editor's `code_rect`,
 //! giving native Safari/Chrome/iOS/Android copy/paste/selection handles, loupe,
 //! 3-finger gestures, and smooth touch scrolling while staying bidirectionally
-//! synchronized with Rustudio's Luau analyzer, autocomplete, Undo/Redo, Team
+//! synchronized with Roblox editor's Luau analyzer, autocomplete, Undo/Redo, Team
 //! Create, and mobile toolbar.
 
 use egui::{Color32, Rect};
@@ -520,7 +520,7 @@ mod imp {
             }
         }
         let ignore_ids = [
-            egui::Id::new("rustudio_virtual_cursor"),
+            egui::Id::new("roblox_editor_virtual_cursor"),
             egui::Id::new("mobile_hud_eye_toggle"),
             egui::Id::new("publish_toast"),
             egui::Id::new("update_toast"),
@@ -656,7 +656,7 @@ mod imp {
                 set(&dialog, key, JsValue::from_f64((value * zoom) as f64));
             }
             if modern {
-                let scrim = if rustudio_engine::theme::is_dark() {
+                let scrim = if roblox_editor_engine::theme::is_dark() {
                     "rgba(0,0,0,0.412)"
                 } else {
                     "rgba(15,20,32,0.235)"

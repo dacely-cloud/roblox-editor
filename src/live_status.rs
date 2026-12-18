@@ -2,7 +2,7 @@
 //! connection indicator, and what leaving the live document would lose.
 //!
 //! Studio's Team Create has no "unsaved changes" for a live place: an edit is
-//! on the server as soon as it is made. rustudio's document stays dirty (its
+//! on the server as soon as it is made. Roblox editor's document stays dirty (its
 //! local revision moves on), so closing asked to discard changes that were
 //! already on the server, and the person could not tell. Leaving now asks
 //! only when something is not on the server: an edit that could not be sent,
@@ -11,7 +11,7 @@
 //!
 //! A child of cloud_ui so it reads the private `LiveView` without widening it.
 
-use rustudio_engine::theme;
+use roblox_editor_engine::theme;
 
 use super::{LiveView, MAX_AUTO_RECONNECT_ATTEMPTS};
 
@@ -76,7 +76,7 @@ pub enum Indicator {
 /// drafts and commits in flight (a handful), not the place's instances: the
 /// status bar asks every frame, and a big live place has hundreds of
 /// thousands of them.
-fn lacking(doc: &rustudio_core::doc::Document, live: &LiveView) -> Vec<String> {
+fn lacking(doc: &roblox_editor_core::doc::Document, live: &LiveView) -> Vec<String> {
     let mut out: Vec<String> = live.unsynced.iter().map(|u| u.message.clone()).collect();
     let mut ids: Vec<u64> = live.drafts.ids().collect();
     ids.extend(live.script_commits.values().map(|(script, _, _, _)| *script));
@@ -311,7 +311,7 @@ impl crate::app::Editor {
             return;
         };
 
-        let mobile = rustudio_core::rustudio_settings::mobile_ui();
+        let mobile = roblox_editor_core::roblox_editor_settings::mobile_ui();
         let screen = ctx.content_rect();
         let compact = mobile && screen.height() > screen.width();
         let stack_offset = if self.game.is_play_starting() { 42.0 } else { 0.0 };

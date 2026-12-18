@@ -1,6 +1,6 @@
 --!strict
 --[[
-    Rustudio Built-in Suite: Player Emulator (Luau / Vide)
+    Roblox editor Built-in Suite: Player Emulator (Luau / Vide)
 
     1:1 RE recreation of Roblox Studio's PlayerEmulator built-in plugin
     (MainView, MakeTheme, MainSwitchSection, LanguageSection,
@@ -34,7 +34,7 @@ local widget = plugin:CreateDockWidgetPluginGui(
 	DockWidgetPluginGuiInfo.new(Enum.InitialDockState.Left, false, false, 320, 520, 260, 300)
 )
 widget.Title = "Player Emulator"
-widget.Name = "RustudioPlayerEmulator"
+widget.Name = "RobloxEditorPlayerEmulator"
 
 -- Exact Studio MakeTheme roles + MakeTheme Green = Color3.fromRGB(64, 166, 81)
 local C_BG = StudioTheme.color(Enum.StudioStyleGuideColor.MainBackground)

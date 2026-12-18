@@ -17,7 +17,7 @@ A versioned flag has a second {name, nameLen, version} record; versions over
 bool/int32/byte (zero in .bss); a String is an MSVC std::string whose bytes a
 dynamic initializer copies from a .rdata literal of the stored length.
 
-rustudio embeds the result as assets/engine-flag-defaults.json
+Roblox editor embeds the result as assets/engine-flag-defaults.json
 (engine_flags.rs `engine_variable`):
 
     python3 tools/engine_flag_defaults.py <client.exe> <version> <hash> > assets/engine-flag-defaults.json

@@ -8,7 +8,7 @@
   <title>__TITLE__</title>
   <meta name="description" content="__DESCRIPTION__" />
   <meta property="og:type" content="website" />
-  <meta property="og:site_name" content="Rustudio" />
+  <meta property="og:site_name" content="Roblox editor" />
   <meta property="og:title" content="__TITLE__" />
   <meta property="og:description" content="__DESCRIPTION__" />
   <meta property="og:url" content="__CANONICAL_URL__" />
@@ -19,7 +19,7 @@
   <meta name="twitter:title" content="__TITLE__" />
   <meta name="twitter:description" content="__DESCRIPTION__" />
   <meta name="twitter:image" content="__OG_IMAGE__" />
-  <link rel="icon" href="/rustudio-512.png" />
+  <link rel="icon" href="/roblox-editor-512.png" />
   <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
   <style>
     :root {
@@ -659,9 +659,9 @@
   <main class="sheet">
     <header class="head">
       <div class="identity">
-        <img class="app-icon" src="/rustudio-512.png" alt="Rustudio" />
+        <img class="app-icon" src="/roblox-editor-512.png" alt="Roblox editor" />
         <div class="title-wrap">
-          <h1 class="title">Rustudio Mobile</h1>
+          <h1 class="title">Roblox editor Mobile</h1>
           <p class="subtitle" id="subLine">Android &amp; iOS builds</p>
         </div>
       </div>
@@ -713,12 +713,12 @@
   </footer>
 
   <script>
-    window.__RUSTUDIO_MOBILE__ = __INITIAL_DATA__;
+    window.__ROBLOX_EDITOR_MOBILE__ = __INITIAL_DATA__;
   </script>
   <script>
     (() => {
-      const releases = Array.isArray(window.__RUSTUDIO_MOBILE__?.releases)
-        ? window.__RUSTUDIO_MOBILE__.releases
+      const releases = Array.isArray(window.__ROBLOX_EDITOR_MOBILE__?.releases)
+        ? window.__ROBLOX_EDITOR_MOBILE__.releases
         : [];
 
       const ua = navigator.userAgent || "";
@@ -846,7 +846,7 @@
         const warning = changedKey ? `<aside class="upgrade-warning">
           <strong>Upgrading from v0.10.4?</strong>
           The signing certificate changed, so Android cannot update in place.
-          Back up your projects and app data outside Rustudio and verify the backup
+          Back up your projects and app data outside Roblox editor and verify the backup
           before uninstalling v0.10.4. Then install the v0.11.0 APK for your device.
         </aside>` : "";
         return `${warning}<div class="list">${rows}</div>

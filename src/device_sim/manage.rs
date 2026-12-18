@@ -1,10 +1,10 @@
 //! Manage devices (Studio's dialog): custom devices per form, and which
 //! Standard devices the dropdown lists. Studio's is a separate window;
-//! Rustudio's is an in-window dialog like Studio Settings.
+//! Roblox editor's is an in-window dialog like Studio Settings.
 
 use egui::{vec2, RichText};
-use rustudio_core::devices::{self, CustomDevices, Device, FormButton};
-use rustudio_engine::theme;
+use roblox_editor_core::devices::{self, CustomDevices, Device, FormButton};
+use roblox_editor_engine::theme;
 
 use super::toolbar::{form_icon, FORMS};
 
@@ -65,7 +65,7 @@ pub fn window(ctx: &egui::Context, m: &mut Manage, custom: &mut CustomDevices) -
                 for b in FORMS {
                     let text = format!("     {}", tab_label(b));
                     let r = ui.selectable_label(m.tab == b, text);
-                    rustudio_engine::ti::paint(ui.painter(), egui::Rect::from_center_size(r.rect.left_center() + vec2(9.0, 0.0), vec2(12.0, 12.0)), form_icon(b), theme::text());
+                    roblox_editor_engine::ti::paint(ui.painter(), egui::Rect::from_center_size(r.rect.left_center() + vec2(9.0, 0.0), vec2(12.0, 12.0)), form_icon(b), theme::text());
                     if r.clicked() && m.tab != b {
                         *m = Manage::new(b);
                     }

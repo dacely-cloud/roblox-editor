@@ -1,13 +1,13 @@
 //! The Controller Emulator panel (Studio's Device Simulator > Virtual
 //! controller): the layout dropdown, "Edit mappings" (greyed: the map is
 //! fixed) and a gamepad drawing with the keys that drive each part, placed
-//! where Studio places them. The drawing is Rustudio's own; the key map is
-//! crates/rustudio-player/src/virtual_pad.rs. Headsets: Studio's VR
-//! controller panel shows greyed (Rustudio has no VR).
+//! where Studio places them. The drawing is Roblox editor's own; the key map is
+//! crates/roblox-editor-player/src/virtual_pad.rs. Headsets: Studio's VR
+//! controller panel shows greyed (Roblox editor has no VR).
 
 use egui::{pos2, vec2, Align2, Color32, FontId, Pos2, Rect, Shape, Stroke};
-use rustudio_core::devices::{Form, FormButton};
-use rustudio_engine::theme;
+use roblox_editor_core::devices::{Form, FormButton};
+use roblox_editor_engine::theme;
 
 use super::DeviceSim;
 
@@ -139,7 +139,7 @@ pub fn panel(ui: &mut egui::Ui, sim: &DeviceSim) -> Vec<String> {
     });
     top.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
         ui.add_enabled(false, egui::Button::new("Edit mappings"))
-            .on_disabled_hover_text("The key map is fixed in Rustudio");
+            .on_disabled_hover_text("The key map is fixed in Roblox editor");
     });
     let sep = full.min.y + 39.0;
     ui.painter().hline(full.x_range(), sep, Stroke::new(1.0, theme::divider()));
@@ -252,14 +252,14 @@ fn draw_pad(p: &egui::Painter, at: &dyn Fn([f32; 2]) -> Pos2, k: f32, layout: Pa
     }
 }
 
-/// Studio's VR controller options for a headset, greyed: Rustudio has no VR.
+/// Studio's VR controller options for a headset, greyed: Roblox editor has no VR.
 fn vr_section(ui: &mut egui::Ui, full: Rect, y: f32) {
     let r = Rect::from_min_max(pos2(full.min.x + 9.0, y), pos2(full.max.x - 9.0, full.max.y));
     ui.painter().hline(full.x_range(), y - 4.0, Stroke::new(1.0, theme::divider()));
     let mut c = ui.new_child(egui::UiBuilder::new().max_rect(r).layout(egui::Layout::top_down(egui::Align::Min)));
     c.disable();
     c.add_space(6.0);
-    c.label("VR controllers aren't simulated in Rustudio.");
+    c.label("VR controllers aren't simulated in Roblox editor.");
     c.horizontal(|ui| {
         ui.label("Move and rotate:");
         ui.add(egui::RadioButton::new(false, ""));

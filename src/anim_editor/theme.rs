@@ -163,10 +163,10 @@ pub struct AceTheme {
 }
 
 impl AceTheme {
-    /// Dark theme palette aligned with Rustudio's main Studio chrome
-    /// (`rustudio_engine::theme`: `#191a1f` panel, `#202227` headers, `#353741` dividers).
+    /// Dark theme palette aligned with Roblox editor's main Studio chrome
+    /// (`roblox_editor_engine::theme`: `#191a1f` panel, `#202227` headers, `#353741` dividers).
     pub fn dark() -> Self {
-        use rustudio_engine::theme as ui;
+        use roblox_editor_engine::theme as ui;
 
         let accent = ui::select(); // Studio Select blue (25, 153, 255)
         let border = ui::divider(); // #353741
@@ -309,9 +309,9 @@ impl AceTheme {
         }
     }
 
-    /// Studio Light theme palette derived from `rustudio_engine::theme`.
+    /// Studio Light theme palette derived from `roblox_editor_engine::theme`.
     pub fn light() -> Self {
-        use rustudio_engine::theme as ui;
+        use roblox_editor_engine::theme as ui;
 
         let accent = ui::select();
         let border = ui::divider();
@@ -453,10 +453,10 @@ impl AceTheme {
         }
     }
 
-    /// Active theme following `rustudio_engine::theme::appearance()`.
+    /// Active theme following `roblox_editor_engine::theme::appearance()`.
     pub fn current() -> Self {
         Self::for_dark_mode(
-            rustudio_engine::theme::appearance() == rustudio_engine::theme::Appearance::Dark,
+            roblox_editor_engine::theme::appearance() == roblox_editor_engine::theme::Appearance::Dark,
         )
     }
 

@@ -468,7 +468,7 @@ pub struct ImageDelta {
     /// If `Some(pos)`, update a sub-region of an already allocated texture with the patch in [`Self::image`].
     pub pos: Option<[usize; 2]>,
 
-    /// rustudio: a whole-texture delta of a font atlas that only grew taller.
+    /// Roblox editor: a whole-texture delta of a font atlas that only grew taller.
     /// Its top `old_height` rows hold what the texture held before, except in
     /// the `changed` texel rectangle (x, y, width, height); the rows below are
     /// transparent outside it. A backend may keep the old rows on the GPU and

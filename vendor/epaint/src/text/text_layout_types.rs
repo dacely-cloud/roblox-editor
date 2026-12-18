@@ -521,26 +521,26 @@ pub struct TextFormat {
     /// and normal text in e.g. a button.
     pub valign: Align,
 
-    /// rustudio: when set, size each face (including fallbacks) and round
+    /// Roblox editor: when set, size each face (including fallbacks) and round
     /// per-glyph advances using Roblox Studio's FreeType `REAL_DIM` + `hhea`
     /// + `(trunc(text_size) + 1)` formula, and trim trailing break-whitespace
     /// on soft-wrapped rows.
     #[cfg_attr(feature = "serde", serde(default))]
     pub studio_text_size: Option<f32>,
 
-    /// rustudio: when set, each glyph is drawn as its outline stroked
+    /// Roblox editor: when set, each glyph is drawn as its outline stroked
     /// instead of filled (a `UIStroke` on text; see [`GlyphOutline`]).
     #[cfg_attr(feature = "serde", serde(default))]
     pub outline: Option<GlyphOutline>,
 
-    /// rustudio: the application's glyph advances for a
+    /// Roblox editor: the application's glyph advances for a
     /// [`Self::studio_text_size`] section (see [`StudioAdvance`]). Without it
     /// each advance is FreeType's, rounded to a whole device px on its own.
     #[cfg_attr(feature = "serde", serde(skip))]
     pub studio_advance: Option<StudioAdvance>,
 }
 
-/// rustudio: one shaped glyph of a [`TextFormat::studio_text_size`] section,
+/// Roblox editor: one shaped glyph of a [`TextFormat::studio_text_size`] section,
 /// as a [`StudioAdvance`] sees it.
 #[derive(Clone, Copy, Debug)]
 pub struct StudioGlyph {
@@ -554,7 +554,7 @@ pub struct StudioGlyph {
     pub units_per_em: i32,
 }
 
-/// rustudio: works out a [`StudioGlyph`]'s advance in device px. The `i64`
+/// Roblox editor: works out a [`StudioGlyph`]'s advance in device px. The `i64`
 /// is state the function keeps for the whole layout job (each job starts
 /// it at 0 and passes it through every section, row and paragraph in
 /// order), so an advance can depend on the glyphs before it.
@@ -610,7 +610,7 @@ impl Default for TextFormat {
     }
 }
 
-/// rustudio: how [`TextFormat::outline`] strokes a glyph's outline.
+/// Roblox editor: how [`TextFormat::outline`] strokes a glyph's outline.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
 pub struct GlyphOutline {
@@ -621,7 +621,7 @@ pub struct GlyphOutline {
     pub join: OutlineJoin,
 }
 
-/// rustudio: the corners of a [`GlyphOutline`].
+/// Roblox editor: the corners of a [`GlyphOutline`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
 pub enum OutlineJoin {
@@ -973,7 +973,7 @@ pub struct RowVisuals {
     /// The glyph vertices comes after backgrounds (if any), but before any underlines and strikethrough.
     pub glyph_vertex_range: Range<usize>,
 
-    /// rustudio: starting vertex indices (each 4 vertices) of color glyphs (COLR/CPAL)
+    /// Roblox editor: starting vertex indices (each 4 vertices) of color glyphs (COLR/CPAL)
     /// in `mesh`, so `override_text_color` doesn't tint them to a flat color.
     /// Empty when the row has no color glyphs.
     #[cfg_attr(feature = "serde", serde(default))]
@@ -1036,11 +1036,11 @@ pub struct Glyph {
     /// Which is our first vertex in [`RowVisuals::mesh`].
     pub first_vertex: u32,
 
-    /// rustudio: UAX #9 bidi embedding level (0 = LTR, odd = RTL).
+    /// Roblox editor: UAX #9 bidi embedding level (0 = LTR, odd = RTL).
     #[cfg_attr(feature = "serde", serde(default))]
     pub(crate) bidi_level: u8,
 
-    /// rustudio: shaped run id within the paragraph, for per-row L2 visual reordering.
+    /// Roblox editor: shaped run id within the paragraph, for per-row L2 visual reordering.
     #[cfg_attr(feature = "serde", serde(default))]
     pub(crate) bidi_run: u32,
 }

@@ -42,10 +42,10 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             };
             Ok(match made {
                 Ok(r) => (true, inst_value(lua, r)?),
-                Err(e) => (false, Value::String(lua.create_string(rustudio_engine::runtime::error_message(&e))?)),
+                Err(e) => (false, Value::String(lua.create_string(roblox_editor_engine::runtime::error_message(&e))?)),
             })
         })?;
-        lua.load(CREATE_YIELDS).set_name("=rustudio.plugin_widgets").call::<()>(make)?;
+        lua.load(CREATE_YIELDS).set_name("=roblox_editor.plugin_widgets").call::<()>(make)?;
     }
     Ok(())
 }
@@ -62,7 +62,7 @@ fn create_dock(lua: &Lua, this: Ref, args: &MultiValue) -> mlua::Result<Ref> {
 }
 
 fn dock_info(_lua: &Lua, v: &Value) -> mlua::Result<Option<vm::DockInfo>> {
-    let Some(d) = opt_ud::<rustudio_engine::ltypes::LDockWidgetPluginGuiInfo>(v) else {
+    let Some(d) = opt_ud::<roblox_editor_engine::ltypes::LDockWidgetPluginGuiInfo>(v) else {
         return Ok(None);
     };
     Ok(Some(vm::DockInfo {
@@ -105,7 +105,7 @@ fn read_qwidget_opts(v: &Value) -> QWidgetOpts {
         o.initial_enabled = b;
     }
     if let Ok(sz) = t.get::<Value>("Size") {
-        if let Some(v2) = opt_ud::<rustudio_engine::ltypes::LVector2>(&sz) {
+        if let Some(v2) = opt_ud::<roblox_editor_engine::ltypes::LVector2>(&sz) {
             o.float_x = v2.0.x as f64;
             o.float_y = v2.0.y as f64;
         }
@@ -196,7 +196,7 @@ fn make_widget(
             None if qfx > 0.0 && qfy > 0.0 => crate::plugin_host::widgets_ui::float_client(qfx as f32, qfy as f32),
             None => [0.0, 0.0],
         };
-        world(lua)?.input.gui_layout.insert(r, rustudio_engine::gui::GuiBox { size, ..Default::default() });
+        world(lua)?.input.gui_layout.insert(r, roblox_editor_engine::gui::GuiBox { size, ..Default::default() });
         if !edit {
             // (a Play copy's: kept when the client's game GUI lays out anew)
             crate::plugin_host::widgets_ui::note_play_laid(r);
@@ -211,7 +211,7 @@ fn make_widget(
 }
 
 /// The testing domain's per-instance store (BindToClose's callback,
-/// HostWidgetWasRestored live there: crates/rustudio-engine/src/domains/testing.rs `store`).
+/// HostWidgetWasRestored live there: crates/roblox-editor-engine/src/domains/testing.rs `store`).
 fn store_table(lua: &Lua, r: Ref) -> mlua::Result<mlua::Table> {
     let all: mlua::Table = match lua.named_registry_value::<mlua::Table>("rs_testing_store") {
         Ok(t) => t,
@@ -249,7 +249,7 @@ pub fn clear_widgets(lua: &Lua, refs: &[Ref]) {
 /// The user closed widget `r`'s panel: its BindToClose callback runs if
 /// it set one (the widget stays; the plugin decides), else Enabled turns
 /// false (the panel closes, the Enabled changed signal fires).
-pub fn close(rt: &rustudio_engine::runtime::Runtime, r: Ref) {
+pub fn close(rt: &roblox_editor_engine::runtime::Runtime, r: Ref) {
     // A widget the plugin destroyed has no panel in Studio. Its panel can
     // still be up here until the dock catches up, and a × click (or one
     // queued before the Destroy) ran the callback again: Argon's settings
@@ -265,8 +265,8 @@ pub fn close(rt: &rustudio_engine::runtime::Runtime, r: Ref) {
     let cb = store_table(lua, r).and_then(|t| t.get::<Value>("__close")).unwrap_or(Value::Nil);
     match cb {
         Value::Function(f) => {
-            if let Ok(th) = rustudio_engine::runtime::domains::assets_cloud::scene::create_thread(lua, f) {
-                rustudio_engine::runtime::resume(lua, &th, Vec::new());
+            if let Ok(th) = roblox_editor_engine::runtime::domains::assets_cloud::scene::create_thread(lua, f) {
+                roblox_editor_engine::runtime::resume(lua, &th, Vec::new());
             }
         }
         _ => rt.set(r, "Enabled", Value::Boolean(false)),
@@ -285,7 +285,7 @@ pub fn drag_active() -> bool {
 /// PluginDragEntered / Moved / Left / Dropped on widget `r` with the drag's
 /// data: a plain table {Sender, MimeType, Data, MouseIcon, DragIcon,
 /// HotSpot} (F58: typeof table; Sender / MimeType / Data as given).
-pub fn drag_fire(rt: &rustudio_engine::runtime::Runtime, r: Ref, name: &str) {
+pub fn drag_fire(rt: &roblox_editor_engine::runtime::Runtime, r: Ref, name: &str) {
     let lua = &rt.lua;
     let Ok(info) = lua.named_registry_value::<mlua::Table>("rs_plugin_drag") else { return };
     let ev = (|| -> mlua::Result<mlua::Table> {
@@ -304,14 +304,14 @@ pub fn drag_fire(rt: &rustudio_engine::runtime::Runtime, r: Ref, name: &str) {
 /// instances dragged onto it. Studio 0.747 gives the same plain table for
 /// one or several instances; the instances themselves are the Selection
 /// (checks/plugins/ref/captures/xdrag.txt).
-pub fn explorer_drag_fire(rt: &rustudio_engine::runtime::Runtime, r: Ref, name: &str) {
+pub fn explorer_drag_fire(rt: &roblox_editor_engine::runtime::Runtime, r: Ref, name: &str) {
     let lua = &rt.lua;
     let ev = (|| -> mlua::Result<mlua::Table> {
         let t = lua.create_table()?;
         for (k, v) in [("Sender", "Explorer"), ("MimeType", "roblox/selection"), ("Data", ""), ("MouseIcon", ""), ("DragIcon", "")] {
             t.set(k, lstr(lua, v)?)?;
         }
-        t.set("HotSpot", Value::UserData(lua.create_userdata(rustudio_engine::ltypes::LVector2(glam::Vec2::ZERO))?))?;
+        t.set("HotSpot", Value::UserData(lua.create_userdata(roblox_editor_engine::ltypes::LVector2(glam::Vec2::ZERO))?))?;
         Ok(t)
     })();
     if let Ok(t) = ev {
@@ -339,9 +339,9 @@ pub fn call(lua: &Lua, class: &str, name: &str, this: Ref, args: &MultiValue) ->
         })(),
         // Widget pixels from the panel's content top-left (title bar not
         // included); 0, 0 when the mouse isn't over it (F47, F55).
-        (_, "GetRelativeMousePosition") if rustudio_core::doc::is_a(class, "PluginGui") => (|| {
+        (_, "GetRelativeMousePosition") if roblox_editor_core::doc::is_a(class, "PluginGui") => (|| {
             let p = crate::plugin_host::widgets_ui::live(this).rel.unwrap_or([0.0, 0.0]);
-            ret1(Value::UserData(lua.create_userdata(rustudio_engine::ltypes::LVector2(glam::Vec2::new(p[0], p[1])))?))
+            ret1(Value::UserData(lua.create_userdata(roblox_editor_engine::ltypes::LVector2(glam::Vec2::new(p[0], p[1])))?))
         })(),
         // A drag of plugin data: widgets the mouse passes over hear
         // PluginDragEntered / Moved / Left and Dropped where it's let go
@@ -358,7 +358,7 @@ pub fn call(lua: &Lua, class: &str, name: &str, this: Ref, args: &MultiValue) ->
                 t.set(k, if v.is_nil() { lstr(lua, "")? } else { v })?;
             }
             let hs: Value = info.get("HotSpot")?;
-            t.set("HotSpot", if hs.is_nil() { Value::UserData(lua.create_userdata(rustudio_engine::ltypes::LVector2(glam::Vec2::ZERO))?) } else { hs })?;
+            t.set("HotSpot", if hs.is_nil() { Value::UserData(lua.create_userdata(roblox_editor_engine::ltypes::LVector2(glam::Vec2::ZERO))?) } else { hs })?;
             lua.set_named_registry_value("rs_plugin_drag", t)?;
             DRAG.store(true, std::sync::atomic::Ordering::Relaxed);
             ret0()

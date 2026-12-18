@@ -270,7 +270,7 @@ impl Default for RendererOptions {
     }
 }
 
-/// rustudio: a screen-space texture supplied by the rendered prefix of
+/// Roblox editor: a screen-space texture supplied by the rendered prefix of
 /// the current frame. Ordinary paint callbacks run inside a render pass
 /// and cannot sample its color attachment. Install in CallbackResources.
 pub struct Backdrop {
@@ -306,7 +306,7 @@ pub struct Renderer {
 
     uniform_buffer: wgpu::Buffer,
     previous_uniform_buffer_content: UniformBuffer,
-    /// rustudio: the last `update_buffers` could not stage its vertex or
+    /// Roblox editor: the last `update_buffers` could not stage its vertex or
     /// index data (device lost, out of memory): `render` draws nothing
     /// instead of panicking.
     upload_failed: bool,
@@ -759,14 +759,14 @@ impl Renderer {
         image_delta: &epaint::ImageDelta,
     ) {
         profiling::function_scope!();
-        // (rustudio: RUSTUDIO_ATLAS_TRACE reports slow texture updates)
+        // (Roblox editor: ROBLOX_EDITOR_ATLAS_TRACE reports slow texture updates)
         #[cfg(not(target_arch = "wasm32"))]
         struct Slow(std::time::Instant, [usize; 2], bool, bool);
         #[cfg(not(target_arch = "wasm32"))]
         impl Drop for Slow {
             fn drop(&mut self) {
                 let ms = self.0.elapsed().as_secs_f64() * 1000.0;
-                if ms > 2.0 && std::env::var_os("RUSTUDIO_ATLAS_TRACE").is_some() {
+                if ms > 2.0 && std::env::var_os("ROBLOX_EDITOR_ATLAS_TRACE").is_some() {
                     eprintln!("[egui-tex] {:?} whole {} grown {} took {ms:.1} ms", self.1, self.2, self.3, );
                 }
             }
@@ -818,7 +818,7 @@ impl Renderer {
         let label_str = format!("egui_texid_{id:?}");
         let label = Some(label_str.as_str());
 
-        // rustudio: a font atlas that only grew taller keeps its old rows on
+        // Roblox editor: a font atlas that only grew taller keeps its old rows on
         // the GPU (copied into the taller texture) and uploads just what
         // changed, instead of the whole atlas from the CPU (an 8192-wide
         // atlas is 32 MB per 1024 rows).
@@ -833,7 +833,7 @@ impl Renderer {
             }) {
                 let _ = options;
                 let usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC;
-                // (made and cleared ahead of time when rustudio saw the atlas
+                // (made and cleared ahead of time when Roblox editor saw the atlas
                 // filling: crate::prewarm)
                 let prewarmed = crate::prewarm::take(crate::prewarm::Key {
                     width,
@@ -1043,7 +1043,7 @@ impl Renderer {
                     sample_count: 1,
                     dimension: wgpu::TextureDimension::D2,
                     format: wgpu::TextureFormat::Rgba8Unorm,
-                    // (COPY_SRC: rustudio keeps a grown font atlas's rows on the GPU)
+                    // (COPY_SRC: Roblox editor keeps a grown font atlas's rows on the GPU)
                     usage,
                     view_formats: &[wgpu::TextureFormat::Rgba8Unorm],
                 });
@@ -1476,7 +1476,7 @@ impl Renderer {
             );
 
             let Some(mut index_buffer_staging) = index_buffer_staging else {
-                // rustudio: wgpu refuses the staging buffer when the device
+                // Roblox editor: wgpu refuses the staging buffer when the device
                 // is lost or out of memory. Skip this frame's egui draw
                 // (logged once per failure run) rather than panic; the
                 // device-lost callback reports why.
@@ -1551,7 +1551,7 @@ impl Renderer {
             );
 
             let Some(mut vertex_buffer_staging) = vertex_buffer_staging else {
-                // rustudio: wgpu refuses the staging buffer when the device
+                // Roblox editor: wgpu refuses the staging buffer when the device
                 // is lost or out of memory. Skip this frame's egui draw
                 // (logged once per failure run) rather than panic; the
                 // device-lost callback reports why.

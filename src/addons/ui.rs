@@ -14,18 +14,18 @@ use std::collections::BTreeSet;
 use std::sync::mpsc::{self, Receiver};
 
 #[cfg(any(target_os = "ios", target_os = "android"))]
-use rustudio_core::ios_dialog as rfd;
+use roblox_editor_core::ios_dialog as rfd;
 
 use egui::{
     Align, Align2, Color32, CornerRadius, FontFamily, FontId, Layout, Margin, Pos2, Rect,
     RichText, Sense, Stroke, StrokeKind, Vec2,
 };
-use rustudio_addons::{
+use roblox_editor_addons::{
     AddonSource, Capability, DEFAULT_UI_THEME_ID, DiagnosticLevel, LoadedAddon,
     STUDIO_SETTINGS_SCRIPT_THEME_ID, UiTheme,
 };
-use rustudio_core::rustudio_settings as rs;
-use rustudio_engine::{theme, ti};
+use roblox_editor_core::roblox_editor_settings as rs;
+use roblox_editor_engine::{theme, ti};
 
 use super::host::{AddonHost, AddonRuntimeStatus};
 use super::permissions::{
@@ -244,7 +244,7 @@ impl ManageAddonsDialog {
                 ui.painter().rect_filled(bar, 1.5, theme::select());
             }
             let fg = if selected {
-                if theme::appearance() == rustudio_engine::theme::Appearance::Dark {
+                if theme::appearance() == roblox_editor_engine::theme::Appearance::Dark {
                     theme::selection_text()
                 } else {
                     theme::text()
@@ -889,7 +889,7 @@ impl ManageAddonsDialog {
                         ui.label(RichText::new("UI Theme").strong().size(14.0));
                         ui.label(
                             RichText::new(
-                                "Choose the color palette for RusTudio's panels, menus, and toolbars. Applies immediately.",
+                                "Choose the color palette for Roblox editor's panels, menus, and toolbars. Applies immediately.",
                             )
                             .small()
                             .color(theme::text_dim()),
@@ -1166,7 +1166,7 @@ impl ManageAddonsDialog {
                         if snap.active_keymap_id == rs::DEFAULT_KEYMAP {
                             ui.label(
                                 RichText::new(
-                                    "Using RusTudio's built-in defaults (workspace, menus, and Script Editor). Fine-tune individual keys in File > Customize Shortcuts.",
+                                    "Using Roblox editor's built-in defaults (workspace, menus, and Script Editor). Fine-tune individual keys in File > Customize Shortcuts.",
                                 )
                                 .small()
                                 .color(theme::text_dim()),
@@ -1479,8 +1479,8 @@ impl ManageAddonsDialog {
             .name("addon-import-archive".into())
             .spawn(move || {
                 let dlg = rfd::AsyncFileDialog::new()
-                    .set_title("Import RusTudio Addon (.rsaddon)")
-                    .add_filter("RusTudio Addon", &["rsaddon", "zip"]);
+                    .set_title("Import Roblox editor Addon (.rsaddon)")
+                    .add_filter("Roblox editor Addon", &["rsaddon", "zip"]);
                 let res = pollster::block_on(dlg.pick_file())
                     .map(|h| super::import_addon_from_path(h.path()));
                 let _ = tx.send(res);
@@ -1498,8 +1498,8 @@ impl ManageAddonsDialog {
         let ctx_c = ctx.clone();
         wasm_bindgen_futures::spawn_local(async move {
             let dlg = rfd::AsyncFileDialog::new()
-                .set_title("Import RusTudio Addon (.rsaddon)")
-                .add_filter("RusTudio Addon", &["rsaddon", "zip"]);
+                .set_title("Import Roblox editor Addon (.rsaddon)")
+                .add_filter("Roblox editor Addon", &["rsaddon", "zip"]);
             let res = match dlg.pick_file().await {
                 Some(h) => {
                     let name = h.file_name();

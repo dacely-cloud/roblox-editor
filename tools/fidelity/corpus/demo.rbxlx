@@ -387,7 +387,7 @@
     <Item class="Script" referent="21">
       <Properties>
         <string name="Name">Main</string>
-        <string name="Source"><![CDATA[print("Hello from rustudio")
+        <string name="Source"><![CDATA[print("Hello from Roblox editor")
 ]]></string>
       </Properties>
     </Item>

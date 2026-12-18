@@ -1,5 +1,5 @@
 {
-  "name": "rustudio-rbx-proxy",
+  "name": "roblox-editor-rbx-proxy",
   "private": true,
   "type": "module",
   "scripts": {

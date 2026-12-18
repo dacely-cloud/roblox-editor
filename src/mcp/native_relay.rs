@@ -1,9 +1,9 @@
 //! Native Cloud MCP relay transport (`ios` / `android`, and testable on desktop):
-//! outbound TLS WebSocket (`tungstenite`) to the Rustudio MCP relay
+//! outbound TLS WebSocket (`tungstenite`) to the Roblox editor MCP relay
 //! (`wss://web.rustudio.org/__mcp_ws`), exposing a public HTTPS endpoint
 //! (`https://web.rustudio.org/__mcp/<session_id>`) with OAuth 2.1 approval so
 //! mobile AI apps and remote MCP clients can connect to native mobile
-//! builds the same way they connect to Rustudio Web.
+//! builds the same way they connect to Roblox editor Web.
 
 #![cfg(not(target_arch = "wasm32"))]
 
@@ -13,7 +13,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use rustudio_core::time::{Duration, Instant};
+use roblox_editor_core::time::{Duration, Instant};
 use serde_json::{json, Value as J};
 use tungstenite::stream::MaybeTlsStream;
 use tungstenite::Message;
@@ -81,9 +81,9 @@ impl SharedState {
     }
 }
 
-/// Computes the relay WebSocket URL, honoring `RUSTUDIO_MCP_RELAY_URL`.
+/// Computes the relay WebSocket URL, honoring `ROBLOX_EDITOR_MCP_RELAY_URL`.
 pub fn relay_ws_url() -> String {
-    std::env::var("RUSTUDIO_MCP_RELAY_URL")
+    std::env::var("ROBLOX_EDITOR_MCP_RELAY_URL")
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
@@ -91,9 +91,9 @@ pub fn relay_ws_url() -> String {
 }
 
 /// Computes the expected HTTPS MCP endpoint URL for `session_id` before the
-/// WebSocket finishes registering, honoring `RUSTUDIO_MCP_PUBLIC_ORIGIN`.
+/// WebSocket finishes registering, honoring `ROBLOX_EDITOR_MCP_PUBLIC_ORIGIN`.
 pub fn fallback_mcp_url(session_id: &str) -> String {
-    let origin = std::env::var("RUSTUDIO_MCP_PUBLIC_ORIGIN")
+    let origin = std::env::var("ROBLOX_EDITOR_MCP_PUBLIC_ORIGIN")
         .ok()
         .map(|s| s.trim().trim_end_matches('/').to_string())
         .filter(|s| !s.is_empty())
@@ -163,7 +163,7 @@ fn relay_worker(
             }
             st.repaint();
         }
-        log::info!(target: "rustudio::mcp", "relay connecting (sid={sid_tag}, attempt={attempt}, url={ws_url})");
+        log::info!(target: "roblox_editor::mcp", "relay connecting (sid={sid_tag}, attempt={attempt}, url={ws_url})");
 
         let conn = tungstenite::connect(&ws_url);
         let mut ws = match conn {
@@ -183,7 +183,7 @@ fn relay_worker(
                 };
                 if let Err(e) = ws.send(Message::Text(reg.into())) {
                     attempt = attempt.saturating_add(1);
-                    log::warn!(target: "rustudio::mcp", "relay register send failed (sid={sid_tag}, attempt={attempt}): {e}");
+                    log::warn!(target: "roblox_editor::mcp", "relay register send failed (sid={sid_tag}, attempt={attempt}): {e}");
                     let mut st = shared.lock().unwrap();
                     st.state = WebState::Reconnecting {
                         attempt,
@@ -199,7 +199,7 @@ fn relay_worker(
             }
             Err(e) => {
                 attempt = attempt.saturating_add(1);
-                log::warn!(target: "rustudio::mcp", "relay connect failed (sid={sid_tag}, attempt={attempt}): {e}");
+                log::warn!(target: "roblox_editor::mcp", "relay connect failed (sid={sid_tag}, attempt={attempt}): {e}");
                 {
                     let mut st = shared.lock().unwrap();
                     st.state = WebState::Reconnecting {
@@ -228,7 +228,7 @@ fn relay_worker(
             loop {
                 match rx.try_recv() {
                     Ok(OutMsg::Shutdown) => {
-                        log::info!(target: "rustudio::mcp", "relay shutting down (sid={sid_tag})");
+                        log::info!(target: "roblox_editor::mcp", "relay shutting down (sid={sid_tag})");
                         let _ = ws.close(None);
                         return;
                     }
@@ -247,7 +247,7 @@ fn relay_worker(
                         });
                         let ping = json!({ "type": "ping" }).to_string();
                         if let Err(e) = ws.send(Message::Text(ping.into())) {
-                            log::info!(target: "rustudio::mcp", "relay probe on resume failed, reconnecting (sid={sid_tag}): {e}");
+                            log::info!(target: "roblox_editor::mcp", "relay probe on resume failed, reconnecting (sid={sid_tag}): {e}");
                             reconnect_now = true;
                             break 'connected;
                         }
@@ -298,7 +298,7 @@ fn relay_worker(
             }
 
             if ping_deadline.is_some_and(|d| Instant::now() >= d) {
-                log::warn!(target: "rustudio::mcp", "relay keepalive timeout, reconnecting (sid={sid_tag})");
+                log::warn!(target: "roblox_editor::mcp", "relay keepalive timeout, reconnecting (sid={sid_tag})");
                 disconnect_reason = "keepalive timeout".to_string();
                 let _ = ws.close(None);
                 reconnect_now = true;
@@ -359,7 +359,7 @@ fn relay_worker(
                 } else {
                     disconnect_reason
                 };
-                log::warn!(target: "rustudio::mcp", "relay disconnected (sid={sid_tag}, attempt={attempt}): {reason}");
+                log::warn!(target: "roblox_editor::mcp", "relay disconnected (sid={sid_tag}, attempt={attempt}): {reason}");
                 st.state = WebState::Reconnecting { attempt, reason };
                 st.repaint();
                 false
@@ -416,7 +416,7 @@ fn handle_relay_frame(text: &str, shared: &Arc<Mutex<SharedState>>, attempt: &mu
                 st.mcp_url = Some(u.to_string());
             }
             log::info!(
-                target: "rustudio::mcp",
+                target: "roblox_editor::mcp",
                 "relay registered (sid={}, url={})",
                 sid_prefix(&st.session_id),
                 st.mcp_url.as_deref().unwrap_or("")
@@ -461,7 +461,7 @@ fn handle_relay_frame(text: &str, shared: &Arc<Mutex<SharedState>>, attempt: &mu
             if !auth_id.is_empty() {
                 let mut st = shared.lock().unwrap();
                 log::info!(
-                    target: "rustudio::mcp",
+                    target: "roblox_editor::mcp",
                     "oauth request received (sid={}, client={client_name})",
                     sid_prefix(&st.session_id)
                 );
@@ -502,7 +502,7 @@ fn handle_relay_frame(text: &str, shared: &Arc<Mutex<SharedState>>, attempt: &mu
                 let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
                 let mut st = shared.lock().unwrap();
                 log::info!(
-                    target: "rustudio::mcp",
+                    target: "roblox_editor::mcp",
                     "tool call queued (sid={}, tool={name}, client={client})",
                     sid_prefix(&st.session_id)
                 );
@@ -537,7 +537,7 @@ fn handle_relay_frame(text: &str, shared: &Arc<Mutex<SharedState>>, attempt: &mu
                 .to_string();
             let mut st = shared.lock().unwrap();
             log::warn!(
-                target: "rustudio::mcp",
+                target: "roblox_editor::mcp",
                 "relay error (sid={}): {message}",
                 sid_prefix(&st.session_id)
             );

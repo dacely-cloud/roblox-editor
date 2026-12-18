@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds a signed Android APK for Rustudio using the Android SDK/NDK directly
+# Builds a signed Android APK for Roblox editor using the Android SDK/NDK directly
 # (no Gradle required).
 #
 #   tools/android/build-apk.sh                 # arm64-v8a release APK (real devices)
@@ -8,7 +8,7 @@
 #   tools/android/build-apk.sh --universal     # arm64-v8a + x86_64 APK
 #   tools/android/build-apk.sh --profile agent # faster incremental build profile
 #
-# Output: target/android/rustudio-<version>-<abi>.apk
+# Output: target/android/roblox-editor-<version>-<abi>.apk
 set -euo pipefail
 
 cd "$(dirname "$0")/../.."
@@ -98,7 +98,7 @@ VERSION_CODE="${ANDROID_VERSION_CODE:-$(( ${V_MAJ:-0} * 10000000 + ${V_MIN:-0} *
 echo "==> Android version: $VERSION (versionCode=$VERSION_CODE, build=$BUILD_NUM)"
 
 GIT_SHA=$(git rev-parse --short HEAD 2>/dev/null || echo "")
-export RUSTUDIO_GIT_SHA="$GIT_SHA"
+export ROBLOX_EDITOR_GIT_SHA="$GIT_SHA"
 
 OUT="$ROOT/target/android"
 STAGE="$OUT/stage-$OUT_SUFFIX"
@@ -137,7 +137,7 @@ for ABI in "${ABIS[@]}"; do
 
     rustup target add "$RUST_TARGET" >/dev/null 2>&1 || true
 
-    echo "==> Building rustudio-android ($ABI / $RUST_TARGET, profile=$PROFILE)"
+    echo "==> Building roblox-editor-android ($ABI / $RUST_TARGET, profile=$PROFILE)"
     CC_BIN="$TOOLCHAIN/${CLANG_PREFIX}-clang"
     CXX_BIN="$TOOLCHAIN/${CLANG_PREFIX}-clang++"
     AR_BIN="$TOOLCHAIN/llvm-ar"
@@ -147,19 +147,19 @@ for ABI in "${ABIS[@]}"; do
         "CXX_${ENV_KEY}=$CXX_BIN" \
         "AR_${ENV_KEY}=$AR_BIN" \
         "${CARGO_LINKER_VAR}=$CC_BIN" \
-        cargo build -p rustudio-android --profile "$PROFILE" $LOCKED --target "$RUST_TARGET"
+        cargo build -p roblox-editor-android --profile "$PROFILE" $LOCKED --target "$RUST_TARGET"
 
-    SO_SRC="$ROOT/target/$RUST_TARGET/$PROFILE/librustudio_android.so"
+    SO_SRC="$ROOT/target/$RUST_TARGET/$PROFILE/libroblox_editor_android.so"
     mkdir -p "$STAGE/apk/lib/$ABI"
-    cp "$SO_SRC" "$STAGE/apk/lib/$ABI/librustudio_android.so"
+    cp "$SO_SRC" "$STAGE/apk/lib/$ABI/libroblox_editor_android.so"
 
     # Strip debug symbols on release builds to keep APK size reasonable.
     if [[ "$PROFILE" == release* ]] && [ -x "$TOOLCHAIN/llvm-strip" ]; then
-        "$TOOLCHAIN/llvm-strip" --strip-unneeded "$STAGE/apk/lib/$ABI/librustudio_android.so"
+        "$TOOLCHAIN/llvm-strip" --strip-unneeded "$STAGE/apk/lib/$ABI/libroblox_editor_android.so"
     fi
 
-    # Bundle libc++_shared.so if librustudio_android.so links against it.
-    if "$TOOLCHAIN/llvm-readelf" -d "$STAGE/apk/lib/$ABI/librustudio_android.so" | grep -q "libc++_shared.so"; then
+    # Bundle libc++_shared.so if libroblox_editor_android.so links against it.
+    if "$TOOLCHAIN/llvm-readelf" -d "$STAGE/apk/lib/$ABI/libroblox_editor_android.so" | grep -q "libc++_shared.so"; then
         CXX_SHARED="$NDK/toolchains/llvm/prebuilt/$HOST_TAG/sysroot/usr/lib/$SYSROOT_TRIPLE/libc++_shared.so"
         cp "$CXX_SHARED" "$STAGE/apk/lib/$ABI/libc++_shared.so"
     fi
@@ -178,13 +178,13 @@ mkdir -p \
     "$STAGE/res/mipmap-xhdpi" \
     "$STAGE/res/mipmap-xxhdpi" \
     "$STAGE/res/mipmap-xxxhdpi"
-cp "$ROOT/assets/icons/rustudio-48.png"  "$STAGE/res/mipmap-mdpi/ic_launcher.png"
-cp "$ROOT/assets/icons/rustudio-64.png"  "$STAGE/res/mipmap-hdpi/ic_launcher.png"
-cp "$ROOT/assets/icons/rustudio-128.png" "$STAGE/res/mipmap-xhdpi/ic_launcher.png"
-cp "$ROOT/assets/icons/rustudio-128.png" "$STAGE/res/mipmap-xxhdpi/ic_launcher.png"
-cp "$ROOT/assets/icons/rustudio-256.png" "$STAGE/res/mipmap-xxxhdpi/ic_launcher.png"
+cp "$ROOT/assets/icons/roblox-editor-48.png"  "$STAGE/res/mipmap-mdpi/ic_launcher.png"
+cp "$ROOT/assets/icons/roblox-editor-64.png"  "$STAGE/res/mipmap-hdpi/ic_launcher.png"
+cp "$ROOT/assets/icons/roblox-editor-128.png" "$STAGE/res/mipmap-xhdpi/ic_launcher.png"
+cp "$ROOT/assets/icons/roblox-editor-128.png" "$STAGE/res/mipmap-xxhdpi/ic_launcher.png"
+cp "$ROOT/assets/icons/roblox-editor-256.png" "$STAGE/res/mipmap-xxxhdpi/ic_launcher.png"
 
-# 4. Stage bundled runtime resources (extracted on launch by RustudioActivity).
+# 4. Stage bundled runtime resources (extracted on launch by RobloxEditorActivity).
 cp "$ROOT/api-dump.json" "$STAGE/assets/resources/api-dump.json"
 if [ -d "$ROOT/plugins" ]; then
     cp -R "$ROOT/plugins" "$STAGE/assets/resources/plugins"
@@ -196,7 +196,7 @@ javac \
     --release 11 \
     -classpath "$ANDROID_JAR" \
     -d "$STAGE/classes" \
-    "$ROOT"/tools/android/java/io/github/rippelz/rustudio/*.java
+    "$ROOT"/tools/android/java/io/github/rippelz/robloxeditor/*.java
 
 "$BUILD_TOOLS/d8" \
     --min-api "$API_LEVEL" \
@@ -251,10 +251,10 @@ if [ ! -f "$KEYSTORE" ]; then
         -keyalg RSA \
         -keysize 2048 \
         -validity 10000 \
-        -dname "CN=Rustudio Debug,O=Rustudio,C=US" >/dev/null 2>&1
+        -dname "CN=Roblox editor Debug,O=Roblox editor,C=US" >/dev/null 2>&1
 fi
 
-FINAL_APK="$OUT/rustudio-${VERSION}-${OUT_SUFFIX}.apk"
+FINAL_APK="$OUT/roblox-editor-${VERSION}-${OUT_SUFFIX}.apk"
 "$BUILD_TOOLS/apksigner" sign \
     --ks "$KEYSTORE" \
     --ks-pass "pass:$KS_PASS" \

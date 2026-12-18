@@ -11,7 +11,7 @@
 //!   its non-default properties, with the scripts inside as files;
 //! - everything else stays in `<name>.rbxl` beside the project file (the
 //!   exported children are taken out of it, so nothing is doubled);
-//! - `rustudio.toml` with the chosen settings.
+//! - `roblox-editor.toml` with the chosen settings.
 //!
 //! Opening the folder gives back the same tree (checked by the test below).
 
@@ -21,9 +21,9 @@ use std::path::{Path, PathBuf};
 use rbx_dom_weak::types::{Ref, Variant};
 use serde_json::{json, Value as J};
 
-use rustudio_core::doc::Document;
+use roblox_editor_core::doc::Document;
 use crate::project::{self, FileKind};
-use rustudio_core::project_values::{resolve, to_json};
+use roblox_editor_core::project_values::{resolve, to_json};
 
 /// The containers offered (path under the DataModel, on by default).
 pub const CONTAINERS: &[(&str, bool)] = &[
@@ -101,17 +101,17 @@ fn file_safe(name: &str) -> String {
 }
 
 /// The default of a property, as `Document::prop` reads a missing one:
-/// rustudio's Studio overrides, else the reflection database's
+/// Roblox editor's Studio overrides, else the reflection database's
 /// (superclasses followed).
 fn default_of(class: &str, prop: &str) -> Option<std::borrow::Cow<'static, Variant>> {
-    if let Some(v) = rustudio_core::doc::studio_default(class, prop) {
+    if let Some(v) = roblox_editor_core::doc::studio_default(class, prop) {
         return Some(std::borrow::Cow::Owned(v));
     }
     reflection_default(class, prop).map(std::borrow::Cow::Borrowed)
 }
 
 fn reflection_default(class: &str, prop: &str) -> Option<&'static Variant> {
-    let db = rustudio_core::doc::db();
+    let db = roblox_editor_core::doc::db();
     let mut cur = db.classes.get(class)?;
     loop {
         if let Some(v) = cur.default_properties.get(prop) {
@@ -487,7 +487,7 @@ mod tests {
         let btn = doc.dom.insert(gui, InstanceBuilder::new("TextButton").with_name("Play").with_property("Text", src("Play!")));
         doc.dom.insert(btn, InstanceBuilder::new("LocalScript").with_name("Click").with_property("Source", src("-- click\n")));
 
-        let dir = std::env::temp_dir().join(format!("rustudio-export-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("roblox-editor-export-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let rep = export(&doc, &dir, &ExportOptions { name: "t".into(), ..Default::default() }).unwrap();
         assert_eq!(rep.scripts, 6, "{rep:?}");
@@ -591,13 +591,13 @@ mod real {
         out
     }
 
-    /// `RUSTUDIO_EXPORT_PLACE=x.rbxl cargo test --release export_real_place -- --ignored`
+    /// `ROBLOX_EDITOR_EXPORT_PLACE=x.rbxl cargo test --release export_real_place -- --ignored`
     #[test]
     #[ignore]
     fn export_real_place() {
-        let place = std::env::var("RUSTUDIO_EXPORT_PLACE").expect("RUSTUDIO_EXPORT_PLACE");
+        let place = std::env::var("ROBLOX_EDITOR_EXPORT_PLACE").expect("ROBLOX_EDITOR_EXPORT_PLACE");
         let doc = Document::open(Path::new(&place)).unwrap();
-        let dir = std::env::temp_dir().join(format!("rustudio-export-real-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("roblox-editor-export-real-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let rep = export(&doc, &dir, &ExportOptions { name: "g".into(), ..Default::default() }).unwrap();
         let (back, _) = crate::project_sync::open(&rep.project_file).unwrap();

@@ -1,0 +1,35 @@
+[package]
+name = "roblox-editor-web"
+description = "Browser entry point for Roblox editor (WASM + WebGPU/WebGL2 + eframe/egui)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["editor"]
+editor = ["dep:roblox-editor", "dep:rfd"]
+preview = ["dep:roblox-editor-player", "dep:roblox-editor-engine"]
+
+[dependencies]
+eframe = { version = "0.36", default-features = false, features = ["wgpu", "default_fonts", "links"] }
+egui = "0.36"
+egui-wgpu = "0.36"
+glam = { version = "0.30", features = ["bytemuck"] }
+log = "0.4"
+rbx_dom_weak = "4"
+rfd = { version = "0.15", optional = true }
+roblox-editor-core = { path = "../roblox-editor-core" }
+roblox-editor-render = { path = "../roblox-editor-render" }
+roblox-editor = { path = "../..", default-features = false, features = ["web-editor"], optional = true }
+roblox-editor-player = { path = "../roblox-editor-player", optional = true }
+roblox-editor-engine = { path = "../roblox-editor-engine", optional = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+eframe = { version = "0.36", default-features = false, features = ["wgpu", "wayland", "x11", "default_fonts", "links"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+console_error_panic_hook = "0.1"
+js-sys = "0.3"
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = ["Document", "Element", "HtmlCanvasElement", "Navigator", "Node", "OffscreenCanvas", "Performance", "Window"] }

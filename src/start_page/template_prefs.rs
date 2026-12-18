@@ -1,9 +1,9 @@
 //! The person's own take on "Open a Template": Roblox templates they hid,
 //! templates they added from local place files, and the order of them all.
 //!
-//! Kept in `~/.config/rustudio/templates.json`. An added template's place
+//! Kept in `~/.config/roblox-editor/templates.json`. An added template's place
 //! file (and its thumbnail, if one was set) is copied into
-//! `~/.local/share/rustudio/templates/`, so moving or editing the original
+//! `~/.local/share/roblox-editor/templates/`, so moving or editing the original
 //! afterwards doesn't change the template.
 
 use std::path::{Path, PathBuf};
@@ -67,16 +67,16 @@ impl Entry {
 }
 
 pub fn prefs_file() -> PathBuf {
-    match std::env::var_os("RUSTUDIO_TEMPLATE_PREFS") {
+    match std::env::var_os("ROBLOX_EDITOR_TEMPLATE_PREFS") {
         Some(p) => PathBuf::from(p),
-        None => rustudio_core::paths::config().join("rustudio").join("templates.json"),
+        None => roblox_editor_core::paths::config().join("roblox-editor").join("templates.json"),
     }
 }
 
 fn store_dir() -> PathBuf {
-    match std::env::var_os("RUSTUDIO_TEMPLATE_PREFS") {
+    match std::env::var_os("ROBLOX_EDITOR_TEMPLATE_PREFS") {
         Some(p) => PathBuf::from(p).with_extension("d"),
-        None => rustudio_core::paths::data().join("rustudio").join("templates"),
+        None => roblox_editor_core::paths::data().join("roblox-editor").join("templates"),
     }
 }
 
@@ -86,7 +86,7 @@ impl TemplatePrefs {
         {
             return web_sys::window()
                 .and_then(|w| w.local_storage().ok().flatten())
-                .and_then(|s| s.get_item("rustudio_template_prefs_v1").ok().flatten())
+                .and_then(|s| s.get_item("roblox_editor_template_prefs_v1").ok().flatten())
                 .and_then(|t| serde_json::from_str(&t).ok())
                 .unwrap_or_default();
         }
@@ -99,7 +99,7 @@ impl TemplatePrefs {
         {
             if let Some(s) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
                 let text = serde_json::to_string(self).map_err(|e| e.to_string())?;
-                let _ = s.set_item("rustudio_template_prefs_v1", &text);
+                let _ = s.set_item("roblox_editor_template_prefs_v1", &text);
             }
             return Ok(());
         }
@@ -167,7 +167,7 @@ impl TemplatePrefs {
     pub fn add(&mut self, source: &Path) -> Result<String, String> {
         check_place(source)?;
         let ext = source.extension().and_then(|e| e.to_str()).unwrap_or("rbxl").to_lowercase();
-        let id = format!("{:x}", rustudio_core::time::SystemTime::now().duration_since(rustudio_core::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0));
+        let id = format!("{:x}", roblox_editor_core::time::SystemTime::now().duration_since(roblox_editor_core::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0));
         let dir = store_dir();
         std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         let file = dir.join(format!("{id}.{ext}"));
@@ -207,7 +207,7 @@ impl TemplatePrefs {
         let img = img.crop_imm((img.width() - side) / 2, (img.height() - side) / 2, side, side).thumbnail(256, 256);
         let c = self.custom_mut(key).ok_or("that template is gone")?;
         // A new name each time: the page keys its texture by path.
-        let stamp = rustudio_core::time::SystemTime::now().duration_since(rustudio_core::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+        let stamp = roblox_editor_core::time::SystemTime::now().duration_since(roblox_editor_core::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
         let out = store_dir().join(format!("{}-thumb-{stamp:x}.png", c.id));
         img.save(&out).map_err(|e| format!("{}: {e}", out.display()))?;
         if let Some(old) = c.thumb.replace(out.clone()) {
@@ -258,7 +258,7 @@ pub fn save_preview(id: &str, w: u32, h: u32, rgba: Vec<u8>) -> Result<Option<Pa
     let Some(small) = preview_image(w, h, rgba)? else { return Ok(None) };
     let dir = store_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let stamp = rustudio_core::time::SystemTime::now().duration_since(rustudio_core::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    let stamp = roblox_editor_core::time::SystemTime::now().duration_since(roblox_editor_core::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
     let out = dir.join(format!("{id}-preview-{stamp:x}.png"));
     small.save(&out).map_err(|e| format!("{}: {e}", out.display()))?;
     Ok(Some(out))
@@ -327,10 +327,10 @@ mod tests {
 
     #[test]
     fn order_hide_add_remove() {
-        let dir = std::env::temp_dir().join(format!("rustudio-tpl-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("roblox-editor-tpl-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         // SAFETY: only this test reads the variable.
-        unsafe { std::env::set_var("RUSTUDIO_TEMPLATE_PREFS", dir.join("templates.json")) };
+        unsafe { std::env::set_var("ROBLOX_EDITOR_TEMPLATE_PREFS", dir.join("templates.json")) };
         let roblox = measured();
         let mut p = TemplatePrefs::default();
         assert_eq!(p.entries(&roblox)[0].key(), "r:95206881");

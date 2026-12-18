@@ -1,0 +1,292 @@
+//! Asset decodes the browser player hands to its decode workers.
+//!
+//! On `wasm32` the whole engine shares the page's main thread: one 1024²
+//! PNG and its mips, or one large mesh, held a frame (and every page sharing
+//! the thread) for tens of ms. The page may offer
+//! `window.__rswOffload(kind, bytes, args)`, a pool of Web Workers that each
+//! run this same module and call [`work`]. It resolves with the bytes [`work`]
+//! made, resolves with a string for a decode error and rejects when the pool
+//! itself broke. Without a pool, or after it broke, decodes run on the main
+//! thread as before.
+
+/// What a worker decodes, and how it reads `args`.
+pub mod kind {
+    /// A texture and its mips. `args` bit 0: mobile, downsampled as on the main thread.
+    pub const TEXTURE: u32 = 1;
+    /// A mesh laid out for upload. `args`: smoothing angle in tenths of a degree, shifted
+    /// left by one, with bit 0 set to keep the vertex colours.
+    pub const MESH: u32 = 2;
+}
+
+/// Decodes `bytes` into the layout [`texture_result`] or the mesh cache reads back.
+/// Runs on a decode worker, and natively in tests.
+pub fn work(kind: u32, bytes: &[u8], args: u32) -> Result<Vec<u8>, String> {
+    match kind {
+        kind::TEXTURE => {
+            let _mode =
+                crate::roblox_editor_settings::override_ui_mode_for_thread(Some(args & 1 != 0), None);
+            crate::texture::decode(bytes).map(|img| {
+                let mips = crate::texture::mip_chain_for(&img);
+                encode_texture(img, mips)
+            })
+        }
+        kind::MESH => crate::assets::offloaded_mesh(bytes, args),
+        _ => Err(format!("decode worker: unknown kind {kind}")),
+    }
+}
+
+/// Marks the end of a texture result.
+const TEXTURE_TAG: u32 = 0x3158_5452;
+
+/// Pixels, then mips, then width, height, pixel bytes, mip bytes (`u32::MAX`: none)
+/// and the tag: the pixel buffer is reused and read back without moving it.
+fn encode_texture(img: crate::texture::Rgba, mips: Option<Vec<u8>>) -> Vec<u8> {
+    let pixels = img.pixels.len() as u32;
+    let mip_bytes = mips.as_ref().map_or(u32::MAX, |m| m.len() as u32);
+    let mut out = img.pixels;
+    out.reserve(mips.as_ref().map_or(0, Vec::len) + 20);
+    if let Some(mips) = mips {
+        out.extend_from_slice(&mips);
+    }
+    for word in [img.width, img.height, pixels, mip_bytes, TEXTURE_TAG] {
+        out.extend_from_slice(&word.to_le_bytes());
+    }
+    out
+}
+
+/// A texture result from [`work`]: the image and its mip chain.
+pub fn texture_result(
+    mut bytes: Vec<u8>,
+) -> Result<(crate::texture::Rgba, Option<Vec<u8>>), String> {
+    let invalid = || "texture: invalid decode worker result".to_string();
+    let trailer = bytes.len().checked_sub(20).ok_or_else(invalid)?;
+    let word = |i: usize| {
+        let at = trailer + i * 4;
+        u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+    };
+    let (width, height, pixels, mips) = (word(0), word(1), word(2) as usize, word(3));
+    let mip_bytes = if mips == u32::MAX { 0 } else { mips as usize };
+    if word(4) != TEXTURE_TAG || pixels.checked_add(mip_bytes) != Some(trailer) {
+        return Err(invalid());
+    }
+    bytes.truncate(trailer);
+    let mips = (mips != u32::MAX).then(|| bytes.split_off(pixels));
+    Ok((
+        crate::texture::Rgba {
+            width,
+            height,
+            pixels: bytes,
+        },
+        mips,
+    ))
+}
+
+/// Little-endian fields of a worker result.
+#[derive(Default)]
+pub(crate) struct Writer(pub(crate) Vec<u8>);
+
+impl Writer {
+    pub(crate) fn u32(&mut self, v: u32) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+
+    pub(crate) fn f32s(&mut self, v: &[f32]) {
+        for f in v {
+            self.0.extend_from_slice(&f.to_le_bytes());
+        }
+    }
+
+    /// A length, then the bytes.
+    pub(crate) fn bytes(&mut self, v: &[u8]) {
+        self.u32(v.len() as u32);
+        self.0.extend_from_slice(v);
+    }
+}
+
+/// Reads what a [`Writer`] wrote; every read is bounds-checked.
+pub(crate) struct Reader<'a> {
+    bytes: &'a [u8],
+    at: usize,
+}
+
+impl<'a> Reader<'a> {
+    pub(crate) fn new(bytes: &'a [u8]) -> Self {
+        Reader { bytes, at: 0 }
+    }
+
+    fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
+        let end = self
+            .at
+            .checked_add(n)
+            .filter(|end| *end <= self.bytes.len());
+        let end = end.ok_or_else(|| "decode worker: truncated result".to_string())?;
+        let out = &self.bytes[self.at..end];
+        self.at = end;
+        Ok(out)
+    }
+
+    pub(crate) fn u32(&mut self) -> Result<u32, String> {
+        let b = self.take(4)?;
+        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    pub(crate) fn f32(&mut self) -> Result<f32, String> {
+        self.u32().map(f32::from_bits)
+    }
+
+    pub(crate) fn bytes(&mut self) -> Result<&'a [u8], String> {
+        let n = self.u32()? as usize;
+        self.take(n)
+    }
+
+    /// True once every byte was read.
+    pub(crate) fn done(&self) -> bool {
+        self.at == self.bytes.len()
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub use web::{available, run, Outcome, Slot};
+
+#[cfg(target_arch = "wasm32")]
+mod web {
+    use std::cell::Cell;
+    use wasm_bindgen::{JsCast as _, JsValue};
+
+    /// Jobs on the workers at once: enough to keep a small pool busy while the
+    /// main thread uploads, few enough that decoded images do not pile up.
+    const IN_FLIGHT: usize = 4;
+
+    thread_local! {
+        static BROKEN: Cell<bool> = const { Cell::new(false) };
+        static RUNNING: Cell<usize> = const { Cell::new(0) };
+    }
+
+    fn pool() -> Option<js_sys::Function> {
+        if BROKEN.with(Cell::get) {
+            return None;
+        }
+        let win = web_sys::window()?;
+        js_sys::Reflect::get(&win, &JsValue::from_str("__rswOffload"))
+            .ok()?
+            .dyn_into()
+            .ok()
+    }
+
+    /// The page offers decode workers and none of them broke.
+    pub fn available() -> bool {
+        pool().is_some()
+    }
+
+    /// One of [`IN_FLIGHT`] places on the workers, given back on drop.
+    pub struct Slot(());
+
+    impl Slot {
+        /// Waits for a free place.
+        pub async fn acquire() -> Slot {
+            while RUNNING.with(Cell::get) >= IN_FLIGHT {
+                roblox_editor_account::web::web_http::sleep_ms(4).await;
+            }
+            RUNNING.with(|r| r.set(r.get() + 1));
+            Slot(())
+        }
+    }
+
+    impl Drop for Slot {
+        fn drop(&mut self) {
+            RUNNING.with(|r| r.set(r.get().saturating_sub(1)));
+        }
+    }
+
+    /// How a job on the workers ended.
+    pub enum Outcome {
+        /// The bytes [`super::work`] made.
+        Done(Vec<u8>),
+        /// The asset failed to decode; decoding it here would fail the same way.
+        Failed(String),
+        /// No pool, or it broke: decode on the main thread.
+        Unavailable,
+    }
+
+    /// Decodes `bytes` on a worker. Callers hold a [`Slot`] while it runs.
+    pub async fn run(kind: u32, bytes: &[u8], args: u32) -> Outcome {
+        let Some(pool) = pool() else {
+            return Outcome::Unavailable;
+        };
+        let request = js_sys::Uint8Array::from(bytes);
+        let promise = pool
+            .call3(
+                &JsValue::NULL,
+                &JsValue::from(kind),
+                &request,
+                &JsValue::from(args),
+            )
+            .ok()
+            .and_then(|p| p.dyn_into::<js_sys::Promise>().ok());
+        let Some(promise) = promise else {
+            BROKEN.with(|b| b.set(true));
+            return Outcome::Unavailable;
+        };
+        match wasm_bindgen_futures::JsFuture::from(promise).await {
+            Ok(value) => match value.as_string() {
+                Some(message) => Outcome::Failed(message),
+                None => match value.dyn_into::<js_sys::Uint8Array>() {
+                    Ok(array) => Outcome::Done(array.to_vec()),
+                    Err(_) => Outcome::Failed("decode worker: unexpected result".into()),
+                },
+            },
+            Err(_) => {
+                BROKEN.with(|b| b.set(true));
+                Outcome::Unavailable
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn png(width: u32, height: u32) -> Vec<u8> {
+        let img = image::RgbaImage::from_fn(width, height, |x, y| {
+            image::Rgba([
+                (x * 7) as u8,
+                (y * 13) as u8,
+                ((x + y) * 3) as u8,
+                if (x + y) % 5 == 0 { 40 } else { 255 },
+            ])
+        });
+        let mut out = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+            .unwrap();
+        out
+    }
+
+    #[test]
+    fn a_worker_texture_matches_the_main_thread_decode() {
+        let bytes = png(96, 40);
+        let local = crate::texture::decode(&bytes).unwrap();
+        let local_mips = crate::texture::mip_chain_for(&local);
+        let (img, mips) = texture_result(work(kind::TEXTURE, &bytes, 0).unwrap()).unwrap();
+        assert_eq!(img, local);
+        assert_eq!(mips, local_mips);
+    }
+
+    #[test]
+    fn a_damaged_texture_result_is_rejected() {
+        let mut result = work(kind::TEXTURE, &png(8, 8), 0).unwrap();
+        let last = result.len() - 1;
+        result[last] ^= 1;
+        assert!(texture_result(result).is_err());
+        assert!(texture_result(vec![0; 12]).is_err());
+    }
+
+    #[test]
+    fn a_decode_error_comes_back_as_its_message() {
+        assert!(work(kind::TEXTURE, b"not an image", 0)
+            .unwrap_err()
+            .contains("unrecognised"));
+        assert!(work(99, &[], 0).is_err());
+    }
+}

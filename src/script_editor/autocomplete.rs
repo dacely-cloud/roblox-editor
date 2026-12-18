@@ -15,8 +15,8 @@ use egui::text::{CCursor, CCursorRange};
 use egui::{Color32, Event, FontId, Key, Pos2, Rect, Sense, Stroke, Vec2};
 use rbx_dom_weak::types::{BrickColor, Ref, Variant};
 use rbx_dom_weak::{ustr, WeakDom};
-use rustudio_core::api::{self, Api, Kind as ApiKind};
-use rustudio_engine::theme;
+use roblox_editor_core::api::{self, Api, Kind as ApiKind};
+use roblox_editor_engine::theme;
 
 use super::pairs::{self, CursorContext};
 use super::{tokenize, Tok};
@@ -170,7 +170,7 @@ impl ThemeColors {
         }
     }
 
-    pub fn from_addon(ac: &rustudio_addons::ScriptAutocompleteColors) -> Self {
+    pub fn from_addon(ac: &roblox_editor_addons::ScriptAutocompleteColors) -> Self {
         let c = crate::addons::rgba_to_color32;
         Self {
             menu_bg: c(ac.menu_bg),
@@ -424,7 +424,7 @@ impl State {
         self.scroll_to_selected = true;
     }
 
-    /// Merges addon-contributed completion items (from `rustudio.editor.on_complete`)
+    /// Merges addon-contributed completion items (from `roblox_editor.editor.on_complete`)
     /// into the current autocomplete popup.
     pub fn merge_addon_items(
         &mut self,

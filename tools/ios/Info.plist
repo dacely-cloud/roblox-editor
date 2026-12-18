@@ -5,7 +5,7 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>en</string>
 	<key>CFBundleDisplayName</key>
-	<string>Rustudio</string>
+	<string>Roblox editor</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>
@@ -55,7 +55,7 @@
 		<string>UIInterfaceOrientationLandscapeRight</string>
 	</array>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>Rustudio uses the local network for Rojo/Argon File Sync and local development relays.</string>
+	<string>Roblox editor uses the local network for Rojo/Argon File Sync and local development relays.</string>
 	<key>CFBundleDocumentTypes</key>
 	<array>
 		<dict>
@@ -79,7 +79,7 @@
 			<string>Alternate</string>
 			<key>LSItemContentTypes</key>
 			<array>
-				<string>io.github.rippelz.rustudio.model</string>
+				<string>io.github.rippelz.robloxeditor.model</string>
 			</array>
 		</dict>
 	</array>
@@ -105,7 +105,7 @@
 		</dict>
 		<dict>
 			<key>UTTypeIdentifier</key>
-			<string>io.github.rippelz.rustudio.model</string>
+			<string>io.github.rippelz.robloxeditor.model</string>
 			<key>UTTypeDescription</key>
 			<string>Roblox Model</string>
 			<key>UTTypeConformsTo</key>

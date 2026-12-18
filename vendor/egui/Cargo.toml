@@ -356,5 +356,5 @@ priority = -1
 all = "warn"
 
 [[test]]
-name = "rustudio_clicks"
-path = "tests/rustudio_clicks.rs"
+name = "roblox_editor_clicks"
+path = "tests/roblox_editor_clicks.rs"

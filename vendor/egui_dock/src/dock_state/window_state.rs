@@ -74,7 +74,7 @@ impl WindowState {
         self.screen_rect.unwrap_or(Rect::NOTHING)
     }
 
-    /// rustudio: the window's rect, or (not shown yet: a tab just dragged
+    /// Roblox editor: the window's rect, or (not shown yet: a tab just dragged
     /// out) the position and size it is about to open at.
     pub fn rect_or_next(&self) -> Option<Rect> {
         self.screen_rect

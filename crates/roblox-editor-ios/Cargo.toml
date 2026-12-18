@@ -1,0 +1,14 @@
+[package]
+name = "roblox-editor-ios"
+description = "iOS static library entry point for roblox-editor (linked by tools/ios Xcode project)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["staticlib"]
+
+[target.'cfg(target_os = "ios")'.dependencies]
+roblox-editor = { path = "../.." }
+roblox-editor-core = { path = "../roblox-editor-core" }
+log = "0.4"

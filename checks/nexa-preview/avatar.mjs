@@ -1,4 +1,4 @@
-// RUSTUDIO_CACHE_DIR=<host snapshot> PREVIEW_ASSETS=avatar node checks/nexa-preview/check.mjs
+// ROBLOX_EDITOR_CACHE_DIR=<host snapshot> PREVIEW_ASSETS=avatar node checks/nexa-preview/check.mjs
 // Keep the original Studio content outside the checkout. The synthetic place
 // fixes the camera and removes the spawn shield so we can inspect real pixels.
 import assert from 'node:assert/strict';
@@ -14,8 +14,8 @@ const body = [
 const face = '11445807951';
 
 async function record(id) {
-  const root = process.env.RUSTUDIO_CACHE_DIR;
-  assert.ok(root, 'Set RUSTUDIO_CACHE_DIR to the prepared player cache');
+  const root = process.env.ROBLOX_EDITOR_CACHE_DIR;
+  assert.ok(root, 'Set ROBLOX_EDITOR_CACHE_DIR to the prepared player cache');
   const path = id ? join(root, 'assets', id + '_vlatest.bin') : join(root, 'nexa-avatar.bin');
   const metadata = await stat(path);
   assert.ok(metadata.isFile() && metadata.size > 0 && metadata.size <= 256 * 1024);

@@ -1,7 +1,7 @@
 //! Rendered regression: unresized and stretched CSG beside a plain Slate Part.
 use super::{SelfTest, Step};
 use crate::app::Editor;
-use rustudio_core::doc::Document;
+use roblox_editor_core::doc::Document;
 use glam::Vec3;
 
 impl SelfTest {

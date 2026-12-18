@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use rustudio_core::time::{Duration, Instant};
+use roblox_editor_core::time::{Duration, Instant};
 
 use egui::text::{LayoutJob, TextFormat};
 use egui::{Color32, FontId, RichText, Stroke};
@@ -21,10 +21,10 @@ mod indent;
 mod pairs;
 pub mod snippets;
 pub mod web_dom;
-use rustudio_engine::runtime;
-use rustudio_engine::theme;
+use roblox_editor_engine::runtime;
+use roblox_editor_engine::theme;
 
-/// Frame-keyed temp flag in `egui::Context::data` set whenever Rustudio renders
+/// Frame-keyed temp flag in `egui::Context::data` set whenever Roblox editor renders
 /// its own script-editor bottom toolbar above the soft keyboard (so iOS/iPadOS
 /// hides its native `inputAccessoryView` / `inputAssistantItem`).
 pub(crate) const SCRIPT_CUSTOM_ACCESSORY_FRAME_KEY: &str = "script_custom_accessory_frame";
@@ -1094,7 +1094,7 @@ struct ResolvedTokenStyle {
 }
 
 impl ResolvedTokenStyle {
-    fn from_addon(s: rustudio_addons::TokenStyle) -> Self {
+    fn from_addon(s: roblox_editor_addons::TokenStyle) -> Self {
         Self {
             color: crate::addons::rgba_to_color32(s.color),
             italic: s.italic,
@@ -1164,7 +1164,7 @@ impl ResolvedScriptTheme {
         }
     }
 
-    pub fn from_addon(st: &rustudio_addons::ScriptTheme) -> Self {
+    pub fn from_addon(st: &roblox_editor_addons::ScriptTheme) -> Self {
         let c = crate::addons::rgba_to_color32;
         let t = &st.tokens;
         let ch = &st.chrome;
@@ -1746,7 +1746,7 @@ pub struct ScriptBuf {
     /// autocomplete items (label, text) for the text they were made for.
     plugin_diags: Vec<(i64, String)>,
     plugin_checked: Option<String>,
-    /// Phase 2B programmable addon diagnostics & line decorations (`rustudio.editor.on_change`).
+    /// Phase 2B programmable addon diagnostics & line decorations (`roblox_editor.editor.on_change`).
     addon_diags: Vec<crate::addons::host::AddonScriptDiag>,
     addon_decorations: Vec<crate::addons::host::AddonLineDecoration>,
     addon_checked: Option<(String, u64)>,
@@ -1932,8 +1932,8 @@ impl Editor {
     /// Executes a clipboard / selection / local-undo action on script `r`.
     /// Returns `true` if handled on the script editor.
     pub fn exec_script_edit_action(&mut self, ctx: &egui::Context, r: Ref, action: &str) -> bool {
-        let touch = rustudio_core::rustudio_settings::touch_device()
-            || rustudio_core::rustudio_settings::mobile_ui();
+        let touch = roblox_editor_core::roblox_editor_settings::touch_device()
+            || roblox_editor_core::roblox_editor_settings::mobile_ui();
         match action {
             "copy" => {
                 if let Some(txt) = self.script_mobile_action(ctx, r, ScriptMobileAction::Copy) {
@@ -2709,7 +2709,7 @@ impl Editor {
                 b.plugin_diags = diags;
             }
         }
-        // Programmable RusTudio addons' `rustudio.editor.on_change` diagnostics & decorations.
+        // Programmable Roblox editor addons' `roblox_editor.editor.on_change` diagnostics & decorations.
         let script_id = format!("{r:?}");
         let (script_name, script_class) = self
             .game
@@ -2761,7 +2761,7 @@ impl Editor {
         let has_addon_hover_handlers = self.ui.addon_host.has_script_hover_handlers();
         let has_addon_completion_handlers = self.ui.addon_host.has_script_completion_handlers();
 
-        // Phase 2B: `rustudio.editor.on_key` modal keymap / editing hook (runs ahead of
+        // Phase 2B: `roblox_editor.editor.on_key` modal keymap / editing hook (runs ahead of
         // edit_ops, auto-indent, and TextEdit when the script editor has focus and
         // autocomplete is not open).
         let mut addon_key_changed = false;
@@ -3218,10 +3218,10 @@ impl Editor {
         };
 
         // ----------------------------------------- Code Canvas + Overview Ruler + Bottom Problems Drawer + Status Footer
-        let mobile = cfg!(target_os = "android") || rustudio_core::rustudio_settings::mobile_ui();
-        let touch_editor = mobile || rustudio_core::rustudio_settings::touch_device();
+        let mobile = cfg!(target_os = "android") || roblox_editor_core::roblox_editor_settings::mobile_ui();
+        let touch_editor = mobile || roblox_editor_core::roblox_editor_settings::touch_device();
         let touch_scroll_mode = touch_editor && !self.mobile_ui.script_touch_select;
-        let desktop_touch_chrome = touch_editor && !rustudio_core::rustudio_settings::mobile_ui();
+        let desktop_touch_chrome = touch_editor && !roblox_editor_core::roblox_editor_settings::mobile_ui();
         let zoom = ui.ctx().zoom_factor().max(0.5);
         let ime_h_raw = crate::android_bridge::ime_height_dp(ui.ctx().pixels_per_point());
         let ime_h = crate::android_bridge::scale_ime_height_for_zoom(ime_h_raw, zoom);
@@ -3440,7 +3440,7 @@ impl Editor {
                     let caret_line = Some(buf.last_cursor.0);
                     let ppp_bits = ui.ctx().pixels_per_point().to_bits();
                     let atlas_gen = ui.ctx().fonts(|f| f.font_atlas_generation());
-                    let font_pack_rev = rustudio_engine::ti::font_pack_rev();
+                    let font_pack_rev = roblox_editor_engine::ti::font_pack_rev();
                     let gutter_key = {
                         use std::hash::{Hash, Hasher};
                         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -3493,7 +3493,7 @@ impl Editor {
                         &buf.diff_lines,
                         &script_theme.decor,
                     );
-                    // Paint addon gutter markers (`rustudio.editor.on_change` decorations).
+                    // Paint addon gutter markers (`roblox_editor.editor.on_change` decorations).
                     for dec in &buf.addon_decorations {
                         if let Some(col) = dec.gutter_color {
                             if dec.line >= 1 && dec.line <= lines {
@@ -3733,11 +3733,11 @@ impl Editor {
                         });
                         let sel_handles = ui.ctx().data(|d| {
                             let f = d
-                                .get_temp::<u64>(egui::Id::new("rustudio_touch_sel_handles_frame"))
+                                .get_temp::<u64>(egui::Id::new("roblox_editor_touch_sel_handles_frame"))
                                 .unwrap_or(0);
                             if frame_nr.saturating_sub(f) <= 2 {
                                 d.get_temp::<Vec<egui::Rect>>(egui::Id::new(
-                                    "rustudio_touch_sel_handles",
+                                    "roblox_editor_touch_sel_handles",
                                 ))
                             } else {
                                 None
@@ -4051,7 +4051,7 @@ impl Editor {
                         clicked_color_swatch = swatch_hit.clicked;
                     }
 
-                    // Paint addon inline end-of-line ghost decorations (`rustudio.editor.on_change`).
+                    // Paint addon inline end-of-line ghost decorations (`roblox_editor.editor.on_change`).
                     if !buf.addon_decorations.is_empty() {
                         let painter = ui.painter();
                         let ghost_font = FontId::monospace((font.size - 1.0).max(9.5));
@@ -4344,7 +4344,7 @@ impl Editor {
                             ui.spacing_mut().item_spacing.x = 3.0;
                             if error_count == 0 && warning_count == 0 {
                                 let ok_color = Color32::from_rgb(110, 200, 130);
-                                ui.label(rustudio_engine::ti::text("check", 12.0).color(ok_color));
+                                ui.label(roblox_editor_engine::ti::text("check", 12.0).color(ok_color));
                                 ui.label(RichText::new("0").size(11.5).color(ok_color));
                             } else {
                                 if error_count > 0 {
@@ -5045,7 +5045,7 @@ impl Editor {
             }
         }
 
-        // Paint addon-provided hover card (`rustudio.editor.on_hover`) when no built-in hover matched.
+        // Paint addon-provided hover card (`roblox_editor.editor.on_hover`) when no built-in hover matched.
         if hover_card_data.is_none() {
             if let Some((pos, byte_idx, ln, col, word)) = addon_hover_query {
                 if let Some(txt) = self.scripts.bufs.get(&r).map(|b| b.text.clone()) {
@@ -5170,7 +5170,7 @@ impl Editor {
             }
         }
 
-        // Collect addon-contributed completions (`rustudio.editor.on_complete`) when refreshing.
+        // Collect addon-contributed completions (`roblox_editor.editor.on_complete`) when refreshing.
         let mut addon_completions = Vec::new();
         if has_addon_completion_handlers && (manual_trigger || changed) {
             if let (Some(at), Some(txt)) =
@@ -6128,7 +6128,7 @@ mod tests {
 
     #[test]
     fn script_theme_applies_token_bold_italic_underline_and_colors() {
-        let mut st = rustudio_addons::ScriptTheme::base_light();
+        let mut st = roblox_editor_addons::ScriptTheme::base_light();
         st.tokens.keyword.bold = true;
         st.tokens.comment.italic = true;
         st.tokens.comment.underline = true;
@@ -6166,7 +6166,7 @@ mod tests {
         assert_eq!(swatches.len(), 2);
         let starts: Vec<usize> = swatches.iter().map(|s| s.range.start).collect();
         let slot_w = color_swatches::swatch_slot_width(11.0);
-        let resolved = ResolvedScriptTheme::from_addon(&rustudio_addons::ScriptTheme::base_dark());
+        let resolved = ResolvedScriptTheme::from_addon(&roblox_editor_addons::ScriptTheme::base_dark());
 
         let job = highlight_with_theme_and_swatches(
             src,
@@ -6325,7 +6325,7 @@ mod tests {
 
     #[test]
     fn large_script_retains_viewport_highlighting_and_multiline_comment_state() {
-        let st = ResolvedScriptTheme::from_addon(&rustudio_addons::ScriptTheme::base_dark());
+        let st = ResolvedScriptTheme::from_addon(&roblox_editor_addons::ScriptTheme::base_dark());
         let kw_color = st.style_for(Tok::Keyword).color;
         let cmt_color = st.style_for(Tok::Comment).color;
 
@@ -6401,7 +6401,7 @@ mod tests {
 
     #[test]
     fn long_data_line_stays_plain_without_killing_surrounding_highlighting() {
-        let st = ResolvedScriptTheme::from_addon(&rustudio_addons::ScriptTheme::base_dark());
+        let st = ResolvedScriptTheme::from_addon(&roblox_editor_addons::ScriptTheme::base_dark());
         let kw_color = st.style_for(Tok::Keyword).color;
         let plain_color = st.style_for(Tok::Plain).color;
 
@@ -6468,13 +6468,13 @@ mod tests {
     #[test]
     fn vim_mode_consumes_insert_command_before_text_edit() {
         let ctx = egui::Context::default();
-        let mut app = crate::app::RustudioApp::new_in(
+        let mut app = crate::app::RobloxEditorApp::new_in(
             &ctx, None, None, None, crate::app::Harness::test_empty(), false,
         );
-        let registry = rustudio_addons::AddonRegistry::discover(
-            &rustudio_addons::DiscoveryConfig::builtins_only(),
+        let registry = roblox_editor_addons::AddonRegistry::discover(
+            &roblox_editor_addons::DiscoveryConfig::builtins_only(),
         );
-        let vim = registry.find_addon(rustudio_addons::VIM_MODE_ADDON_ID).unwrap();
+        let vim = registry.find_addon(roblox_editor_addons::VIM_MODE_ADDON_ID).unwrap();
         let (caps, _) = vim.manifest.permissions.parse_capabilities();
         app.ed.ui.addon_host.activate_addon_direct(vim, caps).unwrap();
         let doc = &mut app.ed.game.doc;
@@ -6483,7 +6483,7 @@ mod tests {
             ws,
             rbx_dom_weak::InstanceBuilder::new("Script").with_property("Source", ""),
         );
-        let frame = |app: &mut crate::app::RustudioApp, events| {
+        let frame = |app: &mut crate::app::RobloxEditorApp, events| {
             let input = egui::RawInput { events, ..Default::default() };
             let mut output = ctx.run_ui(input, |ui| {
                 egui::CentralPanel::default().show(ui, |ui| app.ed.script_tab_ui(ui, script));
@@ -6525,7 +6525,7 @@ mod tests {
         let mut harness = crate::app::Harness::test_empty();
         harness.no_plugins = true;
         harness.no_addons = true;
-        let mut app = crate::app::RustudioApp::new_in(&ctx, None, None, None, harness, false);
+        let mut app = crate::app::RobloxEditorApp::new_in(&ctx, None, None, None, harness, false);
         let doc = &mut app.ed.game.doc;
         let script = doc.insert(doc.workspace().unwrap(),
             rbx_dom_weak::InstanceBuilder::new("Script").with_property("Source", ""));
@@ -6561,7 +6561,7 @@ mod tests {
     #[test]
     fn font_atlas_rebuild_invalidates_cached_script_galleys() {
         let ctx = egui::Context::default();
-        let mut app = crate::app::RustudioApp::new_in(
+        let mut app = crate::app::RobloxEditorApp::new_in(
             &ctx,
             None,
             None,
@@ -6582,7 +6582,7 @@ mod tests {
                 .with_property("Source", "local x = 1\nprint(x)\n"),
         );
 
-        let draw_frame = |app: &mut crate::app::RustudioApp| {
+        let draw_frame = |app: &mut crate::app::RobloxEditorApp| {
             let mut full = ctx.run_ui(egui::RawInput::default(), |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
                     app.ed.script_tab_ui(ui, script);
@@ -6803,7 +6803,7 @@ mod tests {
     #[test]
     fn disabling_script_touch_select_preserves_selection_and_focus() {
         let ctx = egui::Context::default();
-        let mut app = crate::app::RustudioApp::new_in(
+        let mut app = crate::app::RobloxEditorApp::new_in(
             &ctx,
             None,
             None,

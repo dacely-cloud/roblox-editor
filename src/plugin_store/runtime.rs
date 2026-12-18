@@ -82,7 +82,7 @@ pub enum RtCmd {
 pub struct HostBridge {
     pub loaded: Vec<String>,
     pub cmds: Vec<RtCmd>,
-    /// The host's switch (--no-plugins / RUSTUDIO_NO_PLUGINS), read each frame.
+    /// The host's switch (--no-plugins / ROBLOX_EDITOR_NO_PLUGINS), read each frame.
     pub host_enabled: bool,
     pub ids: std::collections::HashMap<String, crate::plugin_host::PluginId>,
 }
@@ -90,7 +90,7 @@ pub struct HostBridge {
 impl PluginRuntime for HostBridge {
     fn load(&mut self, src: &PluginSource) -> Result<(), String> {
         if !self.host_enabled {
-            return Err("plugins are turned off (--no-plugins / RUSTUDIO_NO_PLUGINS)".into());
+            return Err("plugins are turned off (--no-plugins / ROBLOX_EDITOR_NO_PLUGINS)".into());
         }
         if !self.loaded.contains(&src.id) {
             self.loaded.push(src.id.clone());

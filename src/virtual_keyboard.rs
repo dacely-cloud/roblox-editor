@@ -17,7 +17,7 @@ use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, Vec2}
 
 use crate::android_bridge::{self, HapticKind};
 use crate::mobile_ui::{glass_ink, glass_surface, glass_text};
-use rustudio_engine::theme;
+use roblox_editor_engine::theme;
 
 /// Hold duration (seconds) on a modifier key without chording another key to
 /// latch it on (matches `VIRTUAL_CURSOR_LATCH_HOLD_S`).
@@ -30,9 +30,9 @@ pub const MAX_PINNED_KEYS: usize = 8;
 pub const DEFAULT_PINNED_KEYS: &[&str] = &["R", "T", "Space", "Delete", "Escape"];
 
 #[cfg(target_arch = "wasm32")]
-const VIRTUAL_KEYBOARD_MOBILE_STORAGE_KEY: &str = "rustudio_mobile_virtual_keyboard_v1";
+const VIRTUAL_KEYBOARD_MOBILE_STORAGE_KEY: &str = "roblox_editor_mobile_virtual_keyboard_v1";
 #[cfg(target_arch = "wasm32")]
-const VIRTUAL_KEYBOARD_DESKTOP_STORAGE_KEY: &str = "rustudio_desktop_virtual_keyboard_v1";
+const VIRTUAL_KEYBOARD_DESKTOP_STORAGE_KEY: &str = "roblox_editor_desktop_virtual_keyboard_v1";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum VirtualModifier {
@@ -494,7 +494,7 @@ fn virtual_keyboard_config_path(mobile_ui: bool) -> std::path::PathBuf {
     } else {
         "desktop_virtual_keyboard.json"
     };
-    rustudio_core::paths::config().join("rustudio").join(file)
+    roblox_editor_core::paths::config().join("roblox-editor").join(file)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -646,7 +646,7 @@ pub struct VirtualKeyboardState {
 
 impl Default for VirtualKeyboardState {
     fn default() -> Self {
-        let mode_mobile = rustudio_core::rustudio_settings::mobile_ui();
+        let mode_mobile = roblox_editor_core::roblox_editor_settings::mobile_ui();
         let cfg = load_virtual_keyboard_config(mode_mobile);
         let opt_pos = |p: Option<[f32; 2]>| {
             p.filter(|v| v[0].is_finite() && v[1].is_finite())
@@ -1383,7 +1383,7 @@ impl VirtualKeyboardState {
                                 p.rect_filled(er, CornerRadius::same(key_cr), glass_ink(if eresp.hovered() { 34 } else { 20 }));
                                 p.rect_stroke(er, CornerRadius::same(key_cr), Stroke::new(1.0, glass_ink(44)), egui::StrokeKind::Inside);
                                 let icon_pad = (er.width().min(er.height()) * 0.22).clamp(4.0, 10.0);
-                                rustudio_engine::ti::paint(p, er.shrink(icon_pad), "keyboard", theme::text());
+                                roblox_editor_engine::ti::paint(p, er.shrink(icon_pad), "keyboard", theme::text());
                                 if eresp.clicked() {
                                     toggle_expand = true;
                                 }
@@ -1400,7 +1400,7 @@ impl VirtualKeyboardState {
                                         glass_ink(145)
                                     };
                                     let ic_sz = Vec2::splat((rotr.width().min(rotr.height()) * 0.85).clamp(10.0, 18.0));
-                                    rustudio_engine::ti::paint(
+                                    roblox_editor_engine::ti::paint(
                                         ui.painter(),
                                         Rect::from_center_size(rotr.center(), ic_sz),
                                         "rotate-clockwise-2",
@@ -1454,7 +1454,7 @@ impl VirtualKeyboardState {
                                 p.rect_filled(er, CornerRadius::same(key_cr), glass_ink(if eresp.hovered() { 34 } else { 20 }));
                                 p.rect_stroke(er, CornerRadius::same(key_cr), Stroke::new(1.0, glass_ink(44)), egui::StrokeKind::Inside);
                                 let ic_sz = Vec2::splat((er.height() * 0.62).clamp(11.0, 20.0));
-                                rustudio_engine::ti::paint(p, Rect::from_center_size(er.center(), ic_sz), "keyboard", theme::text());
+                                roblox_editor_engine::ti::paint(p, Rect::from_center_size(er.center(), ic_sz), "keyboard", theme::text());
                                 if eresp.clicked() {
                                     toggle_expand = true;
                                 }
@@ -1471,7 +1471,7 @@ impl VirtualKeyboardState {
                                         glass_ink(145)
                                     };
                                     let ic_sz = Vec2::splat((rotr.width().min(rotr.height()) * 0.82).clamp(10.0, 18.0));
-                                    rustudio_engine::ti::paint(
+                                    roblox_editor_engine::ti::paint(
                                         ui.painter(),
                                         Rect::from_center_size(rotr.center(), ic_sz),
                                         "rotate-clockwise-2",
@@ -1689,7 +1689,7 @@ impl VirtualKeyboardState {
                                 let (cr, cresp) = ui.allocate_exact_size(Vec2::new(col_w, btn_h), Sense::click());
                                 p.rect_filled(cr, CornerRadius::same(btn_cr), glass_ink(if cresp.hovered() { 34 } else { 20 }));
                                 p.rect_stroke(cr, CornerRadius::same(btn_cr), Stroke::new(1.0, glass_ink(40)), egui::StrokeKind::Inside);
-                                rustudio_engine::ti::paint(&p, cr.shrink((5.0 * scale).clamp(3.0, 9.0)), "chevron-down", theme::text());
+                                roblox_editor_engine::ti::paint(&p, cr.shrink((5.0 * scale).clamp(3.0, 9.0)), "chevron-down", theme::text());
                                 if cresp.clicked() {
                                     toggle_expand = true;
                                 }
@@ -2498,7 +2498,7 @@ mod tests {
 
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let dir = std::env::temp_dir().join(format!("rustudio_vk_test_{}", std::process::id()));
+            let dir = std::env::temp_dir().join(format!("roblox_editor_vk_test_{}", std::process::id()));
             let path = dir.join("mobile_virtual_keyboard.json");
             let _ = std::fs::remove_file(&path);
             let def = load_virtual_keyboard_from_path(&path);

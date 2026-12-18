@@ -1256,7 +1256,7 @@ impl<Tab> DockArea<'_, Tab> {
             0.0
         };
 
-        // rustudio: the pop-out button sits just left of the close button.
+        // Roblox editor: the pop-out button sits just left of the close button.
         let pop_button_size = if pop_out.is_some() {
             Style::TAB_CLOSE_BUTTON_SIZE.min(tab_h) * 0.85
         } else {
@@ -1354,7 +1354,7 @@ impl<Tab> DockArea<'_, Tab> {
         ui.painter()
             .add(TextShape::new(text_pos, galley, tab_style.text_color));
 
-        // rustudio: the pop-out button (a box with an arrow leaving it).
+        // Roblox editor: the pop-out button (a box with an arrow leaving it).
         let pop_response = pop_out.map(|(tip, back)| {
             let mut pop_rect = tab_rect;
             pop_rect.set_left(text_rect.right());

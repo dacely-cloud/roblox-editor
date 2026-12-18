@@ -33,7 +33,7 @@ LUAI_FUNC int luaG_getline(Proto* p, int pc);
 
 LUAI_FUNC int luaG_isnative(lua_State* L, int level);
 
-// rustudio: closures compiled from an engine chunk ("=rustudio.*") present as C
+// Roblox editor: closures compiled from an engine chunk ("=roblox_editor.*") present as C
 // functions to scripts (debug.info, tracebacks, getfenv/setfenv, error positions),
 // as Roblox's own engine functions are native.
 LUAI_FUNC bool luaG_isengineproto(const Proto* p);

@@ -7,13 +7,13 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 
-const core = await readFile(new URL('../../crates/rustudio-core/src/mech.rs', import.meta.url), 'utf8');
-const throttle = fileURLToPath(new URL('../../crates/rustudio-physics/src/throttle.rs', import.meta.url));
+const core = await readFile(new URL('../../crates/roblox-editor-core/src/mech.rs', import.meta.url), 'utf8');
+const throttle = fileURLToPath(new URL('../../crates/roblox-editor-physics/src/throttle.rs', import.meta.url));
 // Import the actual limits, avoiding the renderer and the rest of the application.
 const limits = core.match(/^pub const (?:THROTTLED_)?MAX_PHYSICS_STEPS: usize = [0-9]+;/gm);
 assert.equal(limits?.length, 2);
 const source = `
-extern crate self as rustudio_core;
+extern crate self as roblox_editor_core;
 pub mod mech { ${limits.join('\n')} }
 #[path = ${JSON.stringify(throttle)}]
 pub mod throttle;
@@ -27,7 +27,7 @@ pub extern "C" fn budget(cost_ms: f32) -> u32 {
     t.max_world_steps() as u32
 }
 `;
-const dir = await mkdtemp(join(tmpdir(), 'rustudio-gravity-'));
+const dir = await mkdtemp(join(tmpdir(), 'roblox-editor-gravity-'));
 try {
   const binary = join(dir, 'budget.wasm');
   execFileSync('rustc', ['--edition=2021', '--target=wasm32-unknown-unknown',

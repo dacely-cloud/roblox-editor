@@ -1,4 +1,4 @@
-"""Diff a rustudio corpus run (run.sh OUTDIR) against studio.log.
+"""Diff a Roblox editor corpus run (run.sh OUTDIR) against studio.log.
 usage: compare.py OUTDIR [--list]   prints mismatch counts (normalized:
 script locations and pointer hashes removed)."""
 import re,sys

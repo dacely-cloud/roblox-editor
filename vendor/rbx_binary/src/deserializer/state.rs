@@ -76,7 +76,7 @@ struct TypeInfo<'db> {
     class_descriptor: Option<&'db ClassDescriptor<'db>>,
 
     /// Common property values shared across all instances of this class
-    /// (rustudio: populated incrementally per `PROP` chunk to avoid a multi-GB
+    /// (Roblox editor: populated incrementally per `PROP` chunk to avoid a multi-GB
     /// peak during deserialization of 1M+ instance places).
     template_entries: Vec<(Ustr, Variant)>,
 
@@ -195,7 +195,7 @@ const SAMPLE_CANDIDATES: usize = 4;
 
 fn share_props_disabled() -> bool {
     static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *OFF.get_or_init(|| std::env::var_os("RUSTUDIO_NO_SHARE_PROPS").is_some())
+    *OFF.get_or_init(|| std::env::var_os("ROBLOX_EDITOR_NO_SHARE_PROPS").is_some())
 }
 
 fn pick_sample_mode(buf: &[(usize, Variant)], min_count: usize) -> Option<Variant> {

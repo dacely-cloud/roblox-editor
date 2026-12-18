@@ -11,7 +11,7 @@ use rbx_dom_weak::{
     types::{Ref, Variant},
     ustr, InstanceBuilder,
 };
-use rustudio_core::doc::Document;
+use roblox_editor_core::doc::Document;
 use std::ops::Range;
 
 use crate::anim_editor::serialization::{clip_attributes, linked_clip_id};

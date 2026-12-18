@@ -32,7 +32,7 @@ task.spawn(function()
 	end
 	local p0, c0 = root.Position, clip()
 	local spawnedAt = os.clock() - t0
-	-- Rustudio sorts equal priorities by name. Keep this binding after
+	-- Roblox editor sorts equal priorities by name. Keep this binding after
 	-- T7Camera so the camera update cannot overwrite the probe's view
 	-- before the game processes the click at the next priority.
 	local aimed, seen = 0, 0

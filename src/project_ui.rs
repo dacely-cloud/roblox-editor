@@ -1,5 +1,5 @@
 //! Project folder creation (`File > Save as Project Folder…`) and per-project
-//! configuration (`File > Project Settings…`, `rustudio.toml`), unified inside
+//! configuration (`File > Project Settings…`, `roblox-editor.toml`), unified inside
 //! the File Sync dock panel.
 //!
 //! File menu entries (`export_project`, `project_settings`) hotlink straight
@@ -9,8 +9,8 @@ use std::path::PathBuf;
 
 use egui::{Align, Color32, CornerRadius, Layout, Margin, Pos2, RichText, Sense, Stroke, Vec2};
 #[cfg(any(target_os = "ios", target_os = "android"))]
-use rustudio_core::ios_dialog as rfd;
-use rustudio_engine::{theme, ti};
+use roblox_editor_core::ios_dialog as rfd;
+use roblox_editor_engine::{theme, ti};
 
 use crate::app::{Editor, Tab as DockTab};
 use crate::file_sync::ui::{SettingsSubtab, Tab as FsTab};
@@ -30,7 +30,7 @@ pub struct ExportDialog {
     pub error: Option<String>,
 }
 
-/// Project Config: an editable copy of the active project's `rustudio.toml`.
+/// Project Config: an editable copy of the active project's `roblox-editor.toml`.
 pub struct SettingsDialog {
     /// Which project file this draft was loaded from (used to auto-refresh
     /// when the user switches projects).
@@ -186,7 +186,7 @@ impl Editor {
             .as_ref()
             .and_then(|p| p.parent())
             .map(PathBuf::from)
-            .unwrap_or_else(rustudio_core::paths::home);
+            .unwrap_or_else(roblox_editor_core::paths::home);
         ExportDialog {
             opts: ExportOptions { name: safe_name(&name), ..Default::default() },
             parent: parent.display().to_string(),
@@ -576,7 +576,7 @@ impl Editor {
         }
     }
 
-    /// Inline "Project Config" (`rustudio.toml`) view embedded inside
+    /// Inline "Project Config" (`roblox-editor.toml`) view embedded inside
     /// File Sync's `Settings` tab. Works for both opened project folders and
     /// File Sync-attached projects.
     pub(crate) fn file_sync_project_config_inline_ui(&mut self, ui: &mut egui::Ui) {
@@ -598,7 +598,7 @@ impl Editor {
                     ui.add(
                         egui::Label::new(
                             RichText::new(
-                                "Attach a project folder or open one from File > Open Folder to edit its rustudio.toml config.",
+                                "Attach a project folder or open one from File > Open Folder to edit its roblox-editor.toml config.",
                             )
                             .size(12.0)
                             .color(theme::text_dim()),
@@ -939,7 +939,7 @@ impl Editor {
             } else {
                 ui.add(
                     egui::Label::new(
-                        RichText::new("Writes rustudio.toml")
+                        RichText::new("Writes roblox-editor.toml")
                             .size(11.0)
                             .color(theme::text_dim()),
                     )

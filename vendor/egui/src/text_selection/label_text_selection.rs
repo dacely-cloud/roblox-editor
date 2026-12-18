@@ -371,7 +371,7 @@ impl ViewportLabelSelectionState {
             let has_reached_secondary =
                 self.has_reached_secondary || response.id == selection.secondary.widget_id;
 
-            // rustudio patch: after a double/triple press on this label the
+            // Roblox editor patch: after a double/triple press on this label the
             // drag grows by whole words/lines (and holding still keeps the
             // word/line picked on the press instead of trimming it to the
             // pointer).

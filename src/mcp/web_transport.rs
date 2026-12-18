@@ -1,5 +1,5 @@
 //! Browser (`wasm32`) MCP transport: outbound `web_sys::WebSocket` to the
-//! Rustudio Web MCP relay (`/__mcp_ws`).
+//! Roblox editor Web MCP relay (`/__mcp_ws`).
 //!
 //! Works across desktop browsers AND iPhone Safari:
 //! - Automatically reconnects with backoff if the relay drops or iOS Safari
@@ -10,7 +10,7 @@
 //!   `prompts/list` immediately; queues `tools/call` as a [`Job`] for
 //!   `Editor::mcp_tick` and sends the JSON-RPC response back when finished.
 //! - Surfaces OAuth 2.1 `auth_request` prompts so browser-based OAuth 2.1 MCP
-//!   connections can be approved with one tap inside Rustudio Web.
+//!   connections can be approved with one tap inside Roblox editor Web.
 
 #![cfg(target_arch = "wasm32")]
 
@@ -18,7 +18,7 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
 
-use rustudio_core::time::{Duration, Instant};
+use roblox_editor_core::time::{Duration, Instant};
 use serde_json::{json, Value as J};
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};

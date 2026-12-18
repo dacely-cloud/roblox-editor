@@ -55,7 +55,7 @@ fn button(q: &mut Vec<Event>, p: Pos2, down: bool) {
 }
 
 fn pos_of(ed: &Editor, r: Ref) -> Vec3 {
-    rustudio_render::scene::xform_of(&ed.game.doc, r).map(|x| x.pos).unwrap_or(Vec3::NAN)
+    roblox_editor_render::scene::xform_of(&ed.game.doc, r).map(|x| x.pos).unwrap_or(Vec3::NAN)
 }
 
 fn cube(ed: &mut Editor, name: &str, at: Vec3) -> Ref {

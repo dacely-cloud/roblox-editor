@@ -228,7 +228,7 @@ mod linux {
                 let foreign_addr = foreign_display as usize;
 
                 std::thread::Builder::new()
-                    .name("rustudio-wl-clip".into())
+                    .name("roblox-editor-wl-clip".into())
                     .spawn(move || {
                         run_worker(foreign_addr as *mut c_void, wake_rx, cmd_rx, has_flag, init_tx);
                     })
@@ -380,7 +380,7 @@ mod linux {
                 drop(write_fd);
 
                 let _ = std::thread::Builder::new()
-                    .name("rustudio-wl-read".into())
+                    .name("roblox-editor-wl-read".into())
                     .spawn(move || {
                         let data = read_fd_with_timeout(read_fd, Duration::from_secs(5));
                         let _ = reply.send(data.filter(|b| !b.is_empty()));
@@ -550,7 +550,7 @@ mod linux {
 
         fn spawn_send_writer(fd: OwnedFd, data: Arc<[u8]>) {
             let _ = std::thread::Builder::new()
-                .name("rustudio-wl-send".into())
+                .name("roblox-editor-wl-send".into())
                 .spawn(move || {
                     let mut file = File::from(fd);
                     let _ = file.write_all(&data);
@@ -1022,7 +1022,7 @@ mod linux {
                 ATOM,
                 INCR,
                 ROBLOX_STUDIO: ROBLOX_STUDIO_MIME.as_bytes(),
-                RUSTUDIO_CLIPBOARD,
+                ROBLOX_EDITOR_CLIPBOARD,
             }
         }
 
@@ -1100,7 +1100,7 @@ mod linux {
                 let bg_conn = Arc::clone(&server_conn);
                 let bg_shared = Arc::clone(&shared);
                 std::thread::Builder::new()
-                    .name("rustudio-x11-clip".into())
+                    .name("roblox-editor-x11-clip".into())
                     .spawn(move || serve_loop(bg_conn, server_win, server_atoms, bg_shared))
                     .ok()?;
 
@@ -1186,14 +1186,14 @@ mod linux {
         }
 
         fn read_selection(reader: &XWin, target: Atom, timeout: Duration) -> Option<Vec<u8>> {
-            let _ = reader.conn.delete_property(reader.win, reader.atoms.RUSTUDIO_CLIPBOARD);
+            let _ = reader.conn.delete_property(reader.win, reader.atoms.ROBLOX_EDITOR_CLIPBOARD);
             reader
                 .conn
                 .convert_selection(
                     reader.win,
                     reader.atoms.CLIPBOARD,
                     target,
-                    reader.atoms.RUSTUDIO_CLIPBOARD,
+                    reader.atoms.ROBLOX_EDITOR_CLIPBOARD,
                     Time::CURRENT_TIME,
                 )
                 .ok()?;
@@ -1237,7 +1237,7 @@ mod linux {
                     }
                     Some(Event::PropertyNotify(ev)) if incr_mode => {
                         if ev.window != reader.win
-                            || ev.atom != reader.atoms.RUSTUDIO_CLIPBOARD
+                            || ev.atom != reader.atoms.ROBLOX_EDITOR_CLIPBOARD
                             || ev.state != Property::NEW_VALUE
                         {
                             continue;
@@ -1247,7 +1247,7 @@ mod linux {
                             .get_property(
                                 true,
                                 reader.win,
-                                reader.atoms.RUSTUDIO_CLIPBOARD,
+                                reader.atoms.ROBLOX_EDITOR_CLIPBOARD,
                                 AtomEnum::ANY,
                                 0,
                                 u32::MAX / 4,
@@ -1687,7 +1687,7 @@ mod tests {
     #[ignore]
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android"), not(target_os = "ios")))]
     fn live_os_clipboard_roundtrip() {
-        let mut doc = rustudio_core::doc::Document::new_place();
+        let mut doc = roblox_editor_core::doc::Document::new_place();
         let ws = doc.workspace().unwrap();
         let part = doc.insert(
             ws,
@@ -1720,7 +1720,7 @@ mod tests {
             assert_eq!(out.stdout, bytes, "wl-paste payload mismatch");
 
             // Now publish a >512 KiB payload from an external process (`wl-copy`)
-            // and verify Rustudio reads it back verbatim.
+            // and verify Roblox editor reads it back verbatim.
             let big: Vec<u8> = (0..(600 * 1024)).map(|i| (i % 251) as u8).collect();
             let mut child = std::process::Command::new("wl-copy")
                 .args(["-t", ROBLOX_STUDIO_MIME])

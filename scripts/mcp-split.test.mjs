@@ -35,7 +35,7 @@ async function stop(child) {
 }
 
 test("MCP WebSocket, OAuth and an open SSE call survive web replacement", { timeout: 20000 }, async (t) => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rustudio-split-"));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "roblox-editor-split-"));
   const [front, web, mcp] = await freePorts();
   const base = `http://127.0.0.1:${front}`;
   const config = path.join(dir, "router.cfg");

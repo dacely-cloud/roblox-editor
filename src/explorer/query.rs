@@ -3,7 +3,7 @@
 use std::{collections::HashMap, sync::LazyLock};
 
 use rbx_dom_weak::{types::Variant, Instance};
-use rustudio_core::{
+use roblox_editor_core::{
     doc::{db, is_a, Document},
     math::Xform,
     project_values,

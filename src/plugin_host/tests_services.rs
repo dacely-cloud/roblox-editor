@@ -36,7 +36,7 @@ fn has(out: &[String], want: &str) -> bool {
 
 #[test]
 fn history_model_matches_studio() {
-    use rustudio_core::doc::{Change, FinishOp};
+    use roblox_editor_core::doc::{Change, FinishOp};
     let mut d = Document::new_place();
     let ws = d.workspace().unwrap();
     // A script's insert + waypoint, then a rename with no waypoint: Undo
@@ -143,7 +143,7 @@ fn change_history_service_in_a_plugin() {
 /// clone out of the DataModel although its old parent is gone.
 #[test]
 fn undo_takes_out_a_clone_whose_orphan_parent_is_gone() {
-    use rustudio_core::doc::Change;
+    use roblox_editor_core::doc::Change;
     let mut d = Document::new_place();
     let ws = d.workspace().unwrap();
     let none = rbx_dom_weak::types::Ref::none();
@@ -232,12 +232,12 @@ fn script_documents_follow_the_editor() {
 #[test]
 fn prompts_answer_plugin_dialogs() {
     temp_data();
-    let dir = std::env::temp_dir().join(format!("rustudio-prompt-test-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("roblox-editor-prompt-test-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&dir);
     let txt = dir.join("hello.txt");
     std::fs::write(&txt, b"hi there").unwrap();
     let fbx = dir.join("Crate.fbx");
-    std::fs::write(&fbx, rustudio_core::fbx::sample([200.0, 100.0, 50.0], [0.0, 0.0, 0.0])).unwrap();
+    std::fs::write(&fbx, roblox_editor_core::fbx::sample([200.0, 100.0, 50.0], [0.0, 0.0, 0.0])).unwrap();
     let mut doc = Document::new_place();
     let mut h = PluginHost::default();
     h.load(source(
@@ -314,7 +314,7 @@ pub(super) fn fbxanim_case_matches(studio: &str, got: &[String], label: &str) ->
             g == w
         };
         if !ok {
-            return Err(format!("{label}:\n  rustudio {g}\n  studio   {w}"));
+            return Err(format!("{label}:\n  Roblox editor {g}\n  studio   {w}"));
         }
     }
     Ok(())
@@ -327,12 +327,12 @@ pub(super) fn fbxanim_case_matches(studio: &str, got: &[String], label: &str) ->
 fn import_fbx_animation_matches_studio() {
     temp_data();
     let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("checks/plugins/services/fixtures/fbxanim");
-    let dir = std::env::temp_dir().join(format!("rustudio-fbxanim-test-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("roblox-editor-fbxanim-test-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&dir);
     let txt = dir.join("notes.txt");
     std::fs::write(&txt, b"not a model\n").unwrap();
     let mesh = dir.join("mesh.fbx");
-    std::fs::write(&mesh, rustudio_core::fbx::sample([100.0, 100.0, 100.0], [0.0, 0.0, 0.0])).unwrap();
+    std::fs::write(&mesh, roblox_editor_core::fbx::sample([100.0, 100.0, 100.0], [0.0, 0.0, 0.0])).unwrap();
     let wave = fixtures.join("wave.fbx").display().to_string();
     let cases = r#"[{"label":"nilrig","rig":"nil","r15":true},{"label":"cancel","rig":"Rig","r15":true},
         {"label":"text","rig":"Rig","r15":true},{"label":"mesh","rig":"Rig","r15":true},
@@ -525,7 +525,7 @@ fn editor_removal_fires_descendant_removing_in_place() {
     .unwrap();
     frames(&mut h, &mut doc, 2);
     assert!(has(&lines(&mut h), "ready"));
-    doc.remove(&[f]); // the person deletes it (Immediate signals: rustudio's start-up place)
+    doc.remove(&[f]); // the person deletes it (Immediate signals: Roblox editor's start-up place)
     frames(&mut h, &mut doc, 2);
     let out = lines(&mut h);
     assert!(has(&out, "removing EdFolder Workspace"), "{out:#?}");

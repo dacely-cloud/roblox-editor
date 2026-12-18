@@ -16,19 +16,19 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 #[cfg(any(target_os = "ios", target_os = "android"))]
-use rustudio_core::ios_dialog as rfd;
+use roblox_editor_core::ios_dialog as rfd;
 use std::sync::mpsc::{channel, Receiver, Sender};
 
 use egui::{Color32, CornerRadius, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 #[cfg(not(target_arch = "wasm32"))]
-use rustudio_account::cloud::fan_out;
-use rustudio_account::cloud::GroupInfo;
-use rustudio_account::{parse_place_ref, CloudApi, CreatorKind, Experience, ExperienceSource};
-use rustudio_core::time::Instant;
+use roblox_editor_account::cloud::fan_out;
+use roblox_editor_account::cloud::GroupInfo;
+use roblox_editor_account::{parse_place_ref, CloudApi, CreatorKind, Experience, ExperienceSource};
+use roblox_editor_core::time::Instant;
 
 use crate::app::{Editor, PendingAction};
 use crate::cloud_ui::Paged;
-use rustudio_engine::theme;
+use roblox_editor_engine::theme;
 use template_prefs::{Custom, Entry, TemplatePrefs};
 use templates::{Kind, Source, TemplateInfo};
 
@@ -273,7 +273,7 @@ const THUMB_H: f32 = 112.0;
 const GAP: f32 = 16.0;
 
 impl StartPage {
-    fn api(ed_client: Option<rustudio_core::assets::SharedClient>, ep: rustudio_account::Endpoints) -> Option<CloudApi> {
+    fn api(ed_client: Option<roblox_editor_core::assets::SharedClient>, ep: roblox_editor_account::Endpoints) -> Option<CloudApi> {
         let session = {
             let g = ed_client.as_ref()?.lock().ok()?;
             g.as_ref()?.session.downloader()
@@ -284,8 +284,8 @@ impl StartPage {
     #[cfg(not(target_arch = "wasm32"))]
     fn spawn(
         &mut self,
-        client: Option<rustudio_core::assets::SharedClient>,
-        ep: rustudio_account::Endpoints,
+        client: Option<roblox_editor_core::assets::SharedClient>,
+        ep: roblox_editor_account::Endpoints,
         f: impl FnOnce(Option<CloudApi>, &Sender<Msg>) + Send + 'static,
     ) {
         self.jobs += 1;
@@ -404,7 +404,7 @@ impl StartPage {
         find(&self.templates).or_else(|| find(&templates::measured())).expect("Baseplate is in the measured list")
     }
 
-    /// RUSTUDIO_START_PAGE=recent|mine|shared|files|groups|group:<id>: start
+    /// ROBLOX_EDITOR_START_PAGE=recent|mine|shared|files|groups|group:<id>: start
     /// scrolled there (desktop) or open that tab (mobile).
     pub fn open_page(&mut self, name: &str) {
         if matches!(name, "recent" | "mine" | "shared" | "files") || group_id(name).is_some() {
@@ -444,7 +444,7 @@ impl Editor {
         self.start.open_log_cursor = None;
     }
 
-    fn start_client(&self) -> (Option<rustudio_core::assets::SharedClient>, rustudio_account::Endpoints) {
+    fn start_client(&self) -> (Option<roblox_editor_core::assets::SharedClient>, roblox_editor_account::Endpoints) {
         (self.game.account.shared_client(), self.cloud.endpoints.clone())
     }
 
@@ -724,7 +724,7 @@ impl Editor {
     fn start_finish_custom(&mut self) {
         let Some((key, name, r)) = self.start.opened_custom.take() else { return };
         self.start.opening = None;
-        match r.and_then(|b| rustudio_core::doc::Document::from_place_bytes(&b, name.clone())) {
+        match r.and_then(|b| roblox_editor_core::doc::Document::from_place_bytes(&b, name.clone())) {
             Ok(doc) => {
                 self.set_document(doc);
                 self.start.preview_capture = Some((PreviewTarget::Template(key), self.game.doc.id, Instant::now()));
@@ -770,7 +770,7 @@ impl Editor {
                 && self.game.viewport_rect.is_positive()
                 && !self.place_loading()
                 && self.game.draw_cache.waiting.is_empty()
-                && rustudio_core::assets::content_queue_size() == 0
+                && roblox_editor_core::assets::content_queue_size() == 0
                 && !self.game.assets.busy()
                 && !self.game.textures.decoding();
             if !settled {
@@ -869,7 +869,7 @@ impl Editor {
             if let Some(err) = self.game.log[start..]
                 .iter()
                 .rev()
-                .find(|l| l.level == rustudio_core::log::Level::Error)
+                .find(|l| l.level == roblox_editor_core::log::Level::Error)
             {
                 self.start.open_error = Some(err.text.clone());
                 self.start.open_log_cursor = Some(self.game.log.len());
@@ -928,7 +928,7 @@ impl Editor {
         let screen = ctx.content_rect();
         let insets = crate::android_bridge::safe_insets_for(&ctx);
         let ime_h = crate::android_bridge::ime_height_for(&ctx);
-        let touch = cfg!(any(target_os = "android", target_os = "ios")) || rustudio_core::rustudio_settings::mobile_ui();
+        let touch = cfg!(any(target_os = "android", target_os = "ios")) || roblox_editor_core::roblox_editor_settings::mobile_ui();
         let narrow = screen.width() < 680.0;
 
         if touch || narrow {
@@ -1131,7 +1131,7 @@ impl Editor {
                         None => {
                             let (r, _) = ui.allocate_exact_size(size, Sense::hover());
                             ui.painter().rect_filled(r, CornerRadius::same(10), theme::panel_alt());
-                            rustudio_engine::ti::paint(ui.painter(), r.shrink(24.0), "world", theme::text_dim());
+                            roblox_editor_engine::ti::paint(ui.painter(), r.shrink(24.0), "world", theme::text_dim());
                         }
                     }
                     ui.add_space(14.0);
@@ -1196,7 +1196,7 @@ impl Editor {
             S,
             I("Send Debug Report…", "", "debug_report"),
             I("Debug Logging", "", "debug_logging"),
-            I("About Rustudio", "", "about"),
+            I("About Roblox editor", "", "about"),
         ];
 
         let mut chosen = None;
@@ -1212,7 +1212,7 @@ impl Editor {
             if close {
                 chosen = Some("exit".into());
             }
-            crate::window_chrome::caption(ui, rect, "Rustudio");
+            crate::window_chrome::caption(ui, rect, "Roblox editor");
         });
         match chosen.as_deref() {
             Some("new") => todo.push(Do::Template(self.start.default_template())),
@@ -1249,7 +1249,7 @@ impl Editor {
                 if active || resp.hovered() {
                     ui.painter().rect_filled(r, 4.0, theme::hover_bg());
                 }
-                rustudio_engine::ti::paint(ui.painter(), r.shrink(5.5), name, theme::text());
+                roblox_editor_engine::ti::paint(ui.painter(), r.shrink(5.5), name, theme::text());
                 resp.on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand)
             };
             let alerts = [self.start.open_error.as_deref(), self.cloud.open_error.as_deref(), self.start.url_error.as_deref()];
@@ -1281,7 +1281,7 @@ impl Editor {
                     .desired_width(224.0),
             );
             let center = egui::pos2(search.rect.left() + 14.0, search.rect.center().y);
-            rustudio_engine::ti::paint(ui.painter(), Rect::from_center_size(center, Vec2::splat(15.0)), "search", theme::text_dim());
+            roblox_editor_engine::ti::paint(ui.painter(), Rect::from_center_size(center, Vec2::splat(15.0)), "search", theme::text_dim());
         });
     }
 
@@ -1320,7 +1320,7 @@ impl Editor {
             ui.spacing_mut().item_spacing.x = 8.0;
             ui.add_space(10.0);
             crate::icons::logo(ui, 40.0);
-            ui.label(RichText::new("Rustudio").size(22.0).strong().color(theme::text()));
+            ui.label(RichText::new("Roblox editor").size(22.0).strong().color(theme::text()));
         });
         ui.add_space(11.0);
         let btn_h = if touch { 38.0 } else { 34.0 };
@@ -1402,7 +1402,7 @@ impl Editor {
         });
         ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
             ui.label(
-                RichText::new(format!("rustudio {}", env!("CARGO_PKG_VERSION")))
+                RichText::new(format!("Roblox editor {}", env!("CARGO_PKG_VERSION")))
                     .small()
                     .color(theme::text_dim()),
             );
@@ -1432,7 +1432,7 @@ impl Editor {
             let welcome = self.game.account.profile()
                 .filter(|p| self.game.account.signed_in() && !p.name.is_empty())
                 .map(|p| format!("Welcome, {}", p.name))
-                .unwrap_or_else(|| "Welcome to Rustudio".to_owned());
+                .unwrap_or_else(|| "Welcome to Roblox editor".to_owned());
             let width = (ui.available_width() - 164.0).max(80.0);
             ui.allocate_ui_with_layout(Vec2::new(width, 32.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 ui.add(egui::Label::new(RichText::new(welcome).size(26.0).strong().color(theme::text())).truncate());
@@ -1762,7 +1762,7 @@ impl Editor {
     /// "Open a Template", as Studio's Home page has it: Roblox's templates
     /// in its order with their icons and names, the first HOME_MAX with
     /// "See All" for the rest, and the Templates page's tabs (All, Blank,
-    /// Gameplay, Themed). Plus rustudio's Edit mode: hide templates, drag
+    /// Gameplay, Themed). Plus Roblox editor's Edit mode: hide templates, drag
     /// them into another order, and add the person's own from place files
     /// ("My Templates"; template_prefs.rs).
     fn start_templates_section(&mut self, ui: &mut egui::Ui, searching: bool, touch: bool, todo: &mut Vec<Do>) {
@@ -2279,8 +2279,8 @@ pub(super) fn creator(e: &Experience) -> String {
 }
 
 pub(super) fn unix_now() -> u64 {
-    rustudio_core::time::SystemTime::now()
-        .duration_since(rustudio_core::time::UNIX_EPOCH)
+    roblox_editor_core::time::SystemTime::now()
+        .duration_since(roblox_editor_core::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
 }
@@ -2323,7 +2323,7 @@ struct CardSize {
 /// keep the exact `CARD_W = 176`, `THUMB_H = 112`, `GAP = 16` geometry; narrow
 /// phone widths scale cards cleanly to 2 balanced columns edge-to-edge.
 fn grid_metrics(ui: &egui::Ui) -> (usize, CardSize) {
-    let touch = cfg!(target_os = "android") || rustudio_core::rustudio_settings::mobile_ui();
+    let touch = cfg!(target_os = "android") || roblox_editor_core::roblox_editor_settings::mobile_ui();
     let title_pt = if touch { 15.0 } else { 13.5 };
     let sub_pt = if touch { 12.5 } else { 11.5 };
     let footer_h = if touch { 54.0 } else { 50.0 };
@@ -2538,7 +2538,7 @@ mod tests {
     use super::*;
 
     use super::templates::{self, TemplateInfo};
-    use rustudio_core::doc::Document;
+    use roblox_editor_core::doc::Document;
 
     fn info(place_id: u64) -> TemplateInfo {
         templates::measured().into_iter().find(|t| t.place_id == place_id).unwrap()
@@ -2623,7 +2623,7 @@ mod tests {
             }
             let got = doc.prop(r, prop).map(|v| super::studio_diff::norm(doc, &v)).unwrap_or_else(|| "<none>".into());
             if got != *value {
-                bad.push(format!("{path}.{prop}: Studio {value}, rustudio {got}"));
+                bad.push(format!("{path}.{prop}: Studio {value}, Roblox editor {got}"));
             }
         }
         assert!(bad.is_empty(), "{}", bad.join("\n"));
@@ -2805,10 +2805,10 @@ mod tests {
         let names: Vec<_> = d.dom.get_by_ref(ws).unwrap().children().iter().map(|r| d.dom.get_by_ref(*r).unwrap().name.clone()).collect();
         assert_eq!(names, ["Camera", "Terrain"]);
         // Studio's ground: solid Grass, voxels x/z -256..255, y -14..1.
-        let v = rustudio_core::terrain::Voxels::from_dom(&d.dom).unwrap().unwrap();
+        let v = roblox_editor_core::terrain::Voxels::from_dom(&d.dom).unwrap().unwrap();
         assert_eq!(v.bounds(), Some(([-256, -14, -256], [255, 1, 255])));
         assert_eq!(v.count(), 512 * 16 * 512);
-        let grass = rustudio_core::terrain::material_index("Grass").unwrap();
+        let grass = roblox_editor_core::terrain::material_index("Grass").unwrap();
         for p in [[-256, -14, -256], [255, 1, 255], [0, 1, 0], [100, -7, -200]] {
             assert_eq!(v.get_raw(p), (grass, 255, 0), "{p:?}");
         }
@@ -2864,41 +2864,41 @@ mod tests {
         }
     }
 
-    /// RUSTUDIO_GEN_BUILTIN=<dir of studio-<placeId>.rbxlx dumps> cargo test
+    /// ROBLOX_EDITOR_GEN_BUILTIN=<dir of studio-<placeId>.rbxlx dumps> cargo test
     /// generate_builtin_templates -- --ignored: rewrites start_page/builtin.rs.
     #[test]
     #[ignore]
     fn generate_builtin_templates() {
-        let dir = std::path::PathBuf::from(std::env::var("RUSTUDIO_GEN_BUILTIN").expect("RUSTUDIO_GEN_BUILTIN"));
+        let dir = std::path::PathBuf::from(std::env::var("ROBLOX_EDITOR_GEN_BUILTIN").expect("ROBLOX_EDITOR_GEN_BUILTIN"));
         let load = |id: u64| Document::open(&dir.join(format!("studio-{id}.rbxlx"))).unwrap();
         let (base, classic, flat) = (load(95206881), load(6560363541), load(95206192));
         let src = super::studio_diff::generate(&base, &[("CLASSIC_BASEPLATE", &classic), ("FLAT_TERRAIN", &flat)]);
         std::fs::write(concat!(env!("CARGO_MANIFEST_DIR"), "/src/start_page/builtin.rs"), src).unwrap();
     }
 
-    /// RUSTUDIO_TEMPLATE_WRITE=<dir> cargo test write_builtin_templates --
+    /// ROBLOX_EDITOR_TEMPLATE_WRITE=<dir> cargo test write_builtin_templates --
     /// --ignored: the built-in templates as <placeId>.rbxl (screenshots).
     #[test]
     #[ignore]
     fn write_builtin_templates() {
-        let dir = std::path::PathBuf::from(std::env::var("RUSTUDIO_TEMPLATE_WRITE").expect("RUSTUDIO_TEMPLATE_WRITE"));
+        let dir = std::path::PathBuf::from(std::env::var("ROBLOX_EDITOR_TEMPLATE_WRITE").expect("ROBLOX_EDITOR_TEMPLATE_WRITE"));
         for id in [templates::DEFAULT_PLACE_ID, templates::CLASSIC_BASEPLATE_PLACE_ID, templates::FLAT_TERRAIN_PLACE_ID] {
             std::fs::write(dir.join(format!("{id}.rbxl")), builtin(id).encode_all(false).unwrap()).unwrap();
         }
         std::fs::write(dir.join("old-new-place.rbxl"), Document::new_place().encode_all(false).unwrap()).unwrap();
     }
 
-    /// RUSTUDIO_TEMPLATE_DUMP=<Studio's .rbxlx of a template>
-    /// RUSTUDIO_TEMPLATE=<name> cargo test studio_template_diff -- --ignored --nocapture
+    /// ROBLOX_EDITOR_TEMPLATE_DUMP=<Studio's .rbxlx of a template>
+    /// ROBLOX_EDITOR_TEMPLATE=<name> cargo test studio_template_diff -- --ignored --nocapture
     #[test]
     #[ignore]
     fn studio_template_diff() {
-        let path = std::env::var("RUSTUDIO_TEMPLATE_DUMP").expect("RUSTUDIO_TEMPLATE_DUMP");
-        let name = std::env::var("RUSTUDIO_TEMPLATE").unwrap_or_else(|_| "Baseplate".into());
+        let path = std::env::var("ROBLOX_EDITOR_TEMPLATE_DUMP").expect("ROBLOX_EDITOR_TEMPLATE_DUMP");
+        let name = std::env::var("ROBLOX_EDITOR_TEMPLATE").unwrap_or_else(|_| "Baseplate".into());
         let t = templates::measured().into_iter().find(|t| t.name == name).expect("template name");
         let studio = Document::open(std::path::Path::new(&path)).unwrap();
-        // RUSTUDIO_TEMPLATE_OURS=<file>: how rustudio loads that file instead.
-        let ours = match std::env::var("RUSTUDIO_TEMPLATE_OURS") {
+        // ROBLOX_EDITOR_TEMPLATE_OURS=<file>: how Roblox editor loads that file instead.
+        let ours = match std::env::var("ROBLOX_EDITOR_TEMPLATE_OURS") {
             Ok(f) => Document::open(std::path::Path::new(&f)).unwrap(),
             Err(_) => templates::new_place(&t, None).unwrap(),
         };
@@ -2907,7 +2907,7 @@ mod tests {
             println!("DIFF {p} . {k}\n     studio {s}\n     ours   {o}");
         }
         println!("{} differences in {n} properties compared", d.len());
-        if std::env::var("RUSTUDIO_TEMPLATE_VOXELS").is_ok() {
+        if std::env::var("ROBLOX_EDITOR_TEMPLATE_VOXELS").is_ok() {
             for (label, doc) in [("studio", &studio), ("ours", &ours)] {
                 let Some(t) = doc.workspace().and_then(|w| doc.find_child(w, "Terrain")) else { continue };
                 if let Some(rbx_dom_weak::types::Variant::BinaryString(b)) = doc.prop(t, "SmoothGrid") {

@@ -1,6 +1,6 @@
 --!strict
 --[[
-    Rustudio Built-in Suite: Find All / Replace All (Luau / Vide)
+    Roblox editor Built-in Suite: Find All / Replace All (Luau / Vide)
 
     1:1 recreation of Roblox Studio's FindReplaceAll built-in plugin
     (FindReplaceWidgetHeader, SearchBox, ReplaceControls, NavigationControls,
@@ -35,7 +35,7 @@ local widget = plugin:CreateDockWidgetPluginGui(
 	DockWidgetPluginGuiInfo.new(Enum.InitialDockState.Left, false, false, 360, 480, 250, 200)
 )
 widget.Title = "Find All / Replace All"
-widget.Name = "RustudioFindInPlace"
+widget.Name = "RobloxEditorFindInPlace"
 
 local ICON_BASE = "rbxasset://studio_svg_textures/Lua/FindReplaceAll/Dark/Standard/"
 local ICON_SEARCH = ICON_BASE .. "Search.png"

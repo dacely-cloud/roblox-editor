@@ -3,8 +3,8 @@
 //! On Wayland a window can't learn or set where it is, and Hyprland tiles a
 //! new window unless a rule says otherwise: a panel the user had floating
 //! on another monitor came back tiled over half the screen. Under Hyprland
-//! rustudio asks the compositor instead: a background thread reads
-//! `hyprctl clients -j` once a second for its `rustudio-panel-*` windows
+//! Roblox editor asks the compositor instead: a background thread reads
+//! `hyprctl clients -j` once a second for its `roblox-editor-panel-*` windows
 //! (floating, position, size, workspace), the layout saves that, and when
 //! the window opens again `hyprctl dispatch` puts it back.
 
@@ -33,7 +33,7 @@ pub fn active() -> bool {
 /// Hyprland tiles a new window unless a rule says otherwise, and
 /// `restore` only floats it after the next poll (up to a second of a tiled
 /// panel). A runtime window rule (not written to the user's config) floats
-/// rustudio's panel windows as they open. Blocks once: call before the
+/// Roblox editor's panel windows as they open. Blocks once: call before the
 /// first panel window is created.
 pub fn float_panel_windows() {
     static DONE: OnceLock<()> = OnceLock::new();
@@ -41,7 +41,7 @@ pub fn float_panel_windows() {
         if !active() {
             return;
         }
-        let lua = r#"hl.window_rule({ name = "rustudio-panel-windows", match = { class = "^rustudio-panel-.*$" }, float = true })"#;
+        let lua = r#"hl.window_rule({ name = "roblox-editor-panel-windows", match = { class = "^roblox-editor-panel-.*$" }, float = true })"#;
         let ok = Command::new("hyprctl")
             .args(["eval", lua])
             .output()
@@ -49,7 +49,7 @@ pub fn float_panel_windows() {
         if !ok {
             // Before 0.55 (no Lua config).
             let _ = Command::new("hyprctl")
-                .args(["keyword", "windowrulev2", "float,class:^(rustudio-panel-.*)$"])
+                .args(["keyword", "windowrulev2", "float,class:^(roblox-editor-panel-.*)$"])
                 .output();
         }
     });
@@ -69,7 +69,7 @@ pub fn preplace(class: &str, saved: Option<&Placement>, size: [f32; 2], at: Opti
         None => (size, at, String::new()),
     };
     let mut fields = vec![
-        format!("name = {:?}", format!("rustudio-{class}")),
+        format!("name = {:?}", format!("roblox-editor-{class}")),
         format!("match = {{ class = {:?} }}", format!("^{class}$")),
         "float = true".to_string(),
         format!("size = \"{} {}\"", size[0].round(), size[1].round()),
@@ -108,13 +108,13 @@ fn poll() -> Option<HashMap<String, (String, Placement)>> {
     parse_clients(&String::from_utf8_lossy(&out.stdout))
 }
 
-/// `hyprctl clients -j` → the rustudio panel windows.
+/// `hyprctl clients -j` → the Roblox editor panel windows.
 fn parse_clients(json: &str) -> Option<HashMap<String, (String, Placement)>> {
     let v: serde_json::Value = serde_json::from_str(json).ok()?;
     let mut map = HashMap::new();
     for c in v.as_array()? {
         let class = c["class"].as_str().unwrap_or_default();
-        if !class.starts_with("rustudio-panel-") || c["mapped"].as_bool() == Some(false) {
+        if !class.starts_with("roblox-editor-panel-") || c["mapped"].as_bool() == Some(false) {
             continue;
         }
         let pair = |k: &str| -> Option<[i32; 2]> {
@@ -202,12 +202,12 @@ mod tests {
     #[test]
     fn reads_panel_windows_and_builds_the_restore() {
         let json = r#"[
-            {"address":"0x1","class":"rustudio","mapped":true,"floating":false,"at":[8,8],"size":[2544,1376],"workspace":{"id":3,"name":"3"}},
-            {"address":"0x2","class":"rustudio-panel-output","mapped":true,"floating":true,"at":[3767,79],"size":[537,801],"workspace":{"id":2,"name":"2"}}
+            {"address":"0x1","class":"roblox-editor","mapped":true,"floating":false,"at":[8,8],"size":[2544,1376],"workspace":{"id":3,"name":"3"}},
+            {"address":"0x2","class":"roblox-editor-panel-output","mapped":true,"floating":true,"at":[3767,79],"size":[537,801],"workspace":{"id":2,"name":"2"}}
         ]"#;
         let m = parse_clients(json).unwrap();
         assert_eq!(m.len(), 1, "only panel windows");
-        let (addr, p) = &m["rustudio-panel-output"];
+        let (addr, p) = &m["roblox-editor-panel-output"];
         assert_eq!(p, &Placement { floating: true, at: [3767, 79], size: [537, 801], workspace: "2".into() });
         // The forms checked against Hyprland 0.56 by hand (hyprctl --batch).
         assert_eq!(

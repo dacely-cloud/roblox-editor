@@ -25,8 +25,8 @@ use std::collections::{HashMap, HashSet};
 
 use rbx_dom_weak::types::Ref;
 
-use rustudio_core::doc::{Document, Mark, Marks, Reader};
-use rustudio_engine::runtime::Runtime;
+use roblox_editor_core::doc::{Document, Mark, Marks, Reader};
+use roblox_editor_engine::runtime::Runtime;
 
 #[derive(Default)]
 pub struct EditSync {
@@ -139,7 +139,7 @@ impl EditSync {
     }
 
     fn session_only(d: &Document, mut r: Ref) -> bool {
-        if rustudio_core::doc::in_unsaved_service(d, r) {
+        if roblox_editor_core::doc::in_unsaved_service(d, r) {
             return true;
         }
         while let Some(i) = d.dom.get_by_ref(r) {
@@ -160,7 +160,7 @@ impl EditSync {
             }
             if parent == d.dom.root_ref() {
                 return d.class_of(r).is_some_and(|class| {
-                    rustudio_core::doc::UNSAVED_SERVICES.contains(&class.as_str())
+                    roblox_editor_core::doc::UNSAVED_SERVICES.contains(&class.as_str())
                 });
             }
             r = parent;
@@ -197,7 +197,7 @@ impl EditSync {
                                 && !is_camera
                                 && !detached_ui.contains(&r)
                                 && !Self::session_only(d, r);
-                            if t && std::env::var_os("RUSTUDIO_PLUGIN_DEBUG_MARKS").is_some() {
+                            if t && std::env::var_os("ROBLOX_EDITOR_PLUGIN_DEBUG_MARKS").is_some() {
                                 eprintln!("plugin touched tree {:?} {:?}", d.class_of(r), d.dom.get_by_ref(r).map(|i| i.name.clone()));
                             }
                             touched |= t;
@@ -212,7 +212,7 @@ impl EditSync {
                             && !is_camera_prop
                             && !detached_ui.contains(&r)
                             && !Self::session_only(d, r);
-                        if t && std::env::var_os("RUSTUDIO_PLUGIN_DEBUG_MARKS").is_some() {
+                        if t && std::env::var_os("ROBLOX_EDITOR_PLUGIN_DEBUG_MARKS").is_some() {
                             eprintln!("plugin touched {:?}.{name}", d.class_of(r));
                         }
                         touched |= t
@@ -260,11 +260,11 @@ impl Pending {
         for (r, old, new, below) in self.trees {
             if new.is_none() {
                 let immediate = {
-                    let Ok(mut w) = rustudio_engine::runtime::world(&rt.lua) else { continue };
+                    let Ok(mut w) = roblox_editor_engine::runtime::world(&rt.lua) else { continue };
                     if w.dm().unlimbo(r) {
                         lent.push(r);
                     }
-                    w.signal_mode == rustudio_engine::runtime::signal_timing::SignalMode::Immediate
+                    w.signal_mode == roblox_editor_engine::runtime::signal_timing::SignalMode::Immediate
                 };
                 // Immediate signals: DescendantRemoving runs while the
                 // instance is still in place (Studio fires it before the
@@ -272,7 +272,7 @@ impl Pending {
                 // Deferred: they all run later, after the removal (Studio's
                 // handler of an undone insert reads Parent nil).
                 if immediate && old.is_some() {
-                    let back = rustudio_engine::runtime::world(&rt.lua).is_ok_and(|mut w| {
+                    let back = roblox_editor_engine::runtime::world(&rt.lua).is_ok_and(|mut w| {
                         let ok = w.d().exists(r) && w.d().exists(old);
                         if ok {
                             w.dm().dom.transfer_within(r, old);
@@ -280,16 +280,16 @@ impl Pending {
                         ok
                     });
                     if back {
-                        if let Err(e) = rustudio_engine::runtime::fire_descendant_removing(&rt.lua, old, &below) {
+                        if let Err(e) = roblox_editor_engine::runtime::fire_descendant_removing(&rt.lua, old, &below) {
                             rt.report_error(&e);
                         }
                         rt.dispatch();
-                        if let Ok(mut w) = rustudio_engine::runtime::world(&rt.lua) {
+                        if let Ok(mut w) = roblox_editor_engine::runtime::world(&rt.lua) {
                             if w.d().exists(r) {
                                 w.dm().dom.transfer_within(r, Ref::none());
                             }
                         }
-                        if let Err(e) = rustudio_engine::runtime::fire_parent_signals_opts(&rt.lua, r, old, new, below, false) {
+                        if let Err(e) = roblox_editor_engine::runtime::fire_parent_signals_opts(&rt.lua, r, old, new, below, false) {
                             rt.report_error(&e);
                         }
                         continue;
@@ -302,7 +302,7 @@ impl Pending {
             rt.notify_prop(r, &name);
         }
         if self.selection_changed {
-            let sel = rustudio_engine::runtime::world(&rt.lua).ok().and_then(|w| {
+            let sel = roblox_editor_engine::runtime::world(&rt.lua).ok().and_then(|w| {
                 let d = w.d();
                 d.find_child(d.dom.root_ref(), "Selection")
             });

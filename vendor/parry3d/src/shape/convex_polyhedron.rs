@@ -858,7 +858,7 @@ impl ConvexPolyhedron {
     pub fn scaled(mut self, scale: Vector) -> Option<Self> {
         self.points.iter_mut().for_each(|pt| *pt *= scale);
 
-        // rustudio: a face's normal goes by the inverse scale (the inverse
+        // Roblox editor: a face's normal goes by the inverse scale (the inverse
         // transpose of the stretch), not the scale: stretched along X, a face
         // at 45° between X and Y turns toward Y. Edges, along the surface,
         // go by the scale.
@@ -979,7 +979,7 @@ impl PolygonalFeatureMap for ConvexPolyhedron {
         out_feature.num_vertices = num_vertices as usize;
     }
 
-    /// rustudio: a face with more than 4 corners gives the 4 consecutive corners
+    /// Roblox editor: a face with more than 4 corners gives the 4 consecutive corners
     /// around `hint` (the contact's witness point on this shape), not its first
     /// 4. A feature holds 4 corners at most; the first 4 of a larger face often
     /// missed the place a small body rests on, the clipping then kept no point

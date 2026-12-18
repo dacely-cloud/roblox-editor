@@ -273,7 +273,7 @@ LUA_API int lua_resume(lua_State* L, lua_State* from, int narg);
 LUA_API int lua_resumeerror(lua_State* L, lua_State* from);
 LUA_API int lua_status(lua_State* L);
 LUA_API int lua_isyieldable(lua_State* L);
-// rustudio: enter (1) / leave (-1) a stretch of a C function where the host
+// Roblox editor: enter (1) / leave (-1) a stretch of a C function where the host
 // runs its own code directly (cmeta.rs fast paths): Lua called from there
 // is never yieldable, as from an ordinary C function, even when the C
 // function has a continuation (luaD_callint would otherwise count a call
@@ -373,9 +373,9 @@ LUA_API void lua_concat(lua_State* L, int n);
 
 LUA_API void lua_setpointerencodekey(lua_State* L, uint64_t a, uint64_t b, uint64_t c, uint64_t d);
 LUA_API uintptr_t lua_encodepointer(lua_State* L, uintptr_t p);
-// rustudio: sets a C closure's debug name (no-op for Lua functions)
+// Roblox editor: sets a C closure's debug name (no-op for Lua functions)
 LUA_API void lua_setcfunctionname(lua_State* L, int idx, const char* name);
-// rustudio: pushes the running thread's Roblox-visible getfenv(0) without clearing safeenv
+// Roblox editor: pushes the running thread's Roblox-visible getfenv(0) without clearing safeenv
 LUA_API int lua_rsthreadenv(lua_State* L);
 
 LUA_API double lua_clock();
@@ -565,12 +565,12 @@ LUA_API void lua_callhook(lua_State* L, lua_Hook hook, void* userdata);
 
 LUA_API int lua_stackdepth(lua_State* L);
 LUA_API int lua_getinfo(lua_State* L, int level, const char* what, lua_Debug* ar);
-// rustudio: lua_getinfo as scripts see it (engine "=rustudio.*" closures read as C)
+// Roblox editor: lua_getinfo as scripts see it (engine "=roblox_editor.*" closures read as C)
 LUA_API int lua_getinfoscript(lua_State* L, int level, const char* what, lua_Debug* ar);
-// rustudio (script profiler): the name a C function at stack `level` was
+// Roblox editor (script profiler): the name a C function at stack `level` was
 // called by (its Lua caller's NAMECALL method or global / import path).
 LUA_API const char* lua_rs_callname(lua_State* L, int level);
-// rustudio (script profiler, exact mode): a hook the single-step interpreter
+// Roblox editor (script profiler, exact mode): a hook the single-step interpreter
 // calls on Lua function entry (0) / return (1) with the Proto and around C
 // calls (2 / 3) with the C function and its name. NULL to remove.
 typedef void (*lua_RsCallHook)(lua_State* L, int event, const void* key, const char* name);

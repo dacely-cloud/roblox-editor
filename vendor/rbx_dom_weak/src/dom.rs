@@ -522,7 +522,7 @@ impl WeakDom {
         root_referent
     }
 
-    /// rustudio: fast leaf insertion for `Instance.new(class)` with pre-interned `class`
+    /// Roblox editor: fast leaf insertion for `Instance.new(class)` with pre-interned `class`
     /// and empty properties/children — avoids `InstanceBuilder`, `UstrMap`→`PropMap`
     /// conversion, `UniqueId` checks, and per-call ChaCha12 RNG (`Ref::new()`).
     #[inline]
@@ -613,7 +613,7 @@ impl WeakDom {
         }
     }
 
-    /// rustudio: detaches every child of `referent` at once (each child's
+    /// Roblox editor: detaches every child of `referent` at once (each child's
     /// parent becomes none) and returns them in their order. O(children),
     /// where removing them one by one with `transfer_within` scans the
     /// parent's child list for each (quadratic for a 20k-part model).
@@ -621,7 +621,7 @@ impl WeakDom {
         self.detach_children_prefix(referent, usize::MAX)
     }
 
-    /// rustudio: detaches up to `count` leading children, preserving the
+    /// Roblox editor: detaches up to `count` leading children, preserving the
     /// order of the remaining children.
     pub fn detach_children_prefix(&mut self, referent: Ref, count: usize) -> Vec<Ref> {
         let inner = self.inner_mut();
@@ -657,7 +657,7 @@ impl WeakDom {
         }
     }
 
-    /// rustudio: detaches the whole subtree under `referent` (not
+    /// Roblox editor: detaches the whole subtree under `referent` (not
     /// `referent` itself): every descendant ends with no parent and no
     /// children. Returns them in pre-order (each parent before its
     /// children, siblings in order) with each one's former parent.
@@ -1495,7 +1495,7 @@ mod test {
     }
 }
 
-/// rustudio: removes `referent` from a child list matching Roblox's container
+/// Roblox editor: removes `referent` from a child list matching Roblox's container
 /// behavior: when the parent has more than 20 children, swap-remove puts the
 /// last child into the removed slot; at 20 or fewer children, shift-remove
 /// preserves order (measured in Studio 0.747; adapted from roblox-engine-emulator).

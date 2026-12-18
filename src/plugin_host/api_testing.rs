@@ -1,8 +1,8 @@
 //! Start StudioTestService sessions from the edit VM's plugin scripts.
 
 use mlua::Lua;
-use rustudio_engine::ltypes::rt_err;
-use rustudio_engine::runtime::{security, world, RunMode};
+use roblox_editor_engine::ltypes::rt_err;
+use roblox_editor_engine::runtime::{security, world, RunMode};
 
 use crate::plugin_host::{
     vm::{self, EditorRequest},
@@ -63,6 +63,6 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         end
     "#,
     )
-    .set_name("=rustudio.plugin_playtest")
+    .set_name("=roblox_editor.plugin_playtest")
     .call(queue)
 }

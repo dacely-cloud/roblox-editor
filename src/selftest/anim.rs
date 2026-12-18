@@ -10,7 +10,7 @@ use rbx_dom_weak::InstanceBuilder;
 
 use super::{key, SelfTest, Step};
 use crate::app::Editor;
-use rustudio_core::doc::Document;
+use roblox_editor_core::doc::Document;
 
 /// Reports the Animator's tracks once Animate's idle has loaded, then the
 /// walk after Humanoid:Move, plus a layered Action track at half weight.
@@ -130,7 +130,7 @@ impl SelfTest {
             ed.set_document(doc);
             // The place's avatar setting decides (an earlier step picked R15).
             ed.game.play_rig = None;
-            ed.start_play(rustudio_engine::runtime::RunMode::Play);
+            ed.start_play(roblox_editor_engine::runtime::RunMode::Play);
             self.r6 = super::R6Test {
                 started: f,
                 mark: ed.game.log.len(),
@@ -167,7 +167,7 @@ impl SelfTest {
         if (line.is_none() || kfs.is_empty()) && waited < 200 {
             return false;
         }
-        let installed = rustudio_core::default_scripts::studio_dir().is_some();
+        let installed = roblox_editor_core::default_scripts::studio_dir().is_some();
         let text = line.unwrap_or_else(|| "no report from the client".into());
         let field = |k: &str| {
             text.split_whitespace()
@@ -225,8 +225,8 @@ impl SelfTest {
 
 #[cfg(test)]
 mod semantics {
-    use rustudio_core::doc::Document;
-    use rustudio_engine::runtime::{RunMode, World};
+    use roblox_editor_core::doc::Document;
+    use roblox_editor_engine::runtime::{RunMode, World};
     use rbx_dom_weak::InstanceBuilder;
 
     // Registered assets keep this regression independent of network/cache state.
@@ -530,7 +530,7 @@ print('animation-semantics-pass')
     fn run(source: &str) {
         // (the engine's `__rs_…` internals are hidden in the shipped binary
         // and in a non-test build of the engine crate; these scripts use them)
-        rustudio_engine::globals_parity::show_internals(true);
+        roblox_editor_engine::globals_parity::show_internals(true);
         let mut d = Document::new_place();
         // Native serialized fixture: scripts cannot assign BinaryString properties.
         let ws = d.find_child(d.dom.root_ref(), "Workspace").unwrap();

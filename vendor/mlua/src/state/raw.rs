@@ -98,7 +98,7 @@ impl RawLua {
         unsafe { (*self.extra.get()).lua() }
     }
 
-    /// rustudio: the `Lua` handle, for a `FromLua::from_stack` /
+    /// Roblox editor: the `Lua` handle, for a `FromLua::from_stack` /
     /// `IntoLua::push_into_stack` override that falls back to the value
     /// conversion (natively stored datatypes, ltypes.rs).
     #[doc(hidden)]
@@ -107,13 +107,13 @@ impl RawLua {
         self.lua()
     }
 
-    /// rustudio: `try_stack_value` for those overrides.
+    /// Roblox editor: `try_stack_value` for those overrides.
     #[doc(hidden)]
     pub unsafe fn rs_stack_value(&self, idx: c_int) -> Result<Value> {
         self.try_stack_value(idx, None)
     }
 
-    /// rustudio: unwrap a Lua error at the top of `co` using mlua's own `pop_error`.
+    /// Roblox editor: unwrap a Lua error at the top of `co` using mlua's own `pop_error`.
     #[doc(hidden)]
     pub unsafe fn rs_pop_error(&self, co: *mut ffi::lua_State, err_code: c_int) -> Error {
         unsafe { crate::util::pop_error(co, err_code) }
@@ -426,7 +426,7 @@ impl RawLua {
                 _ => 0,
             },
         );
-        // rustudio: native code for --!native modules and @native functions
+        // Roblox editor: native code for --!native modules and @native functions
         // only, as Roblox (luau_codegen_compile_native: a flag test for any
         // other chunk).
         #[cfg(feature = "luau-jit")]
@@ -1135,14 +1135,14 @@ impl RawLua {
         })
     }
 
-    /// rustudio: whether an inline userdata tag (64..128) is registered on this VM.
+    /// Roblox editor: whether an inline userdata tag (64..128) is registered on this VM.
     #[cfg(feature = "luau")]
     #[inline(always)]
     pub(crate) unsafe fn inline_tag_registered(&self, tag: c_int) -> bool {
         (64..128).contains(&tag) && (*self.extra.get()).inline_tag_types[tag as usize].is_some()
     }
 
-    /// rustudio: pushes a Copy `T` directly as an inline tagged Luau userdata (zero heap cell/destructor).
+    /// Roblox editor: pushes a Copy `T` directly as an inline tagged Luau userdata (zero heap cell/destructor).
     #[cfg(feature = "luau")]
     #[inline]
     pub(crate) unsafe fn push_inline_userdata<T: 'static>(&self, data: T, tag: c_int) -> Result<()> {
@@ -1154,7 +1154,7 @@ impl RawLua {
         Ok(())
     }
 
-    /// rustudio: creates an `AnyUserData` backed by an inline tagged Luau userdata.
+    /// Roblox editor: creates an `AnyUserData` backed by an inline tagged Luau userdata.
     #[cfg(feature = "luau")]
     #[inline]
     pub(crate) unsafe fn make_inline_userdata<T: 'static>(&self, data: T, tag: c_int) -> Result<AnyUserData> {
@@ -1445,7 +1445,7 @@ impl RawLua {
         }
     }
 
-    /// rustudio: the type of the mlua userdata at `idx` of `state`, if it
+    /// Roblox editor: the type of the mlua userdata at `idx` of `state`, if it
     /// is one this Lua made (natively answered property writes,
     /// runtime_routes.rs).
     #[doc(hidden)]

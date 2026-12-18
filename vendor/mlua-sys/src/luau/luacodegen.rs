@@ -8,7 +8,7 @@ unsafe extern "C-unwind" {
     pub fn luau_codegen_supported() -> c_int;
     pub fn luau_codegen_create(state: *mut lua_State);
     pub fn luau_codegen_compile(state: *mut lua_State, idx: c_int);
-    /// rustudio: `luau_codegen_compile` for --!native modules / @native
+    /// Roblox editor: `luau_codegen_compile` for --!native modules / @native
     /// functions only (vendor luau0-src lcodegen.cpp).
     pub fn luau_codegen_compile_native(state: *mut lua_State, idx: c_int);
 

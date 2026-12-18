@@ -1,4 +1,4 @@
-name = "rustudio-rbx-proxy"
+name = "roblox-editor-rbx-proxy"
 main = "src/worker.js"
 compatibility_date = "2025-10-01"
 workers_dev = false
@@ -12,7 +12,7 @@ ALLOWED_ORIGINS = "https://web.rustudio.org,https://rustudio.org"
 # through to the static-IP origin instead of handling them at the Cloudflare edge.
 # Leave unset so authenticated requests stay in the user's nearest Cloudflare PoP.
 
-# Mounted directly on web.rustudio.org (same-origin with Rustudio Web, zero frontend URL changes):
+# Mounted directly on web.rustudio.org (same-origin with Roblox editor Web, zero frontend URL changes):
 [[routes]]
 pattern = "web.rustudio.org/__rbx/*"
 zone_name = "rustudio.org"

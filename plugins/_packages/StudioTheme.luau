@@ -1,6 +1,6 @@
 --!strict
 --[[
-    Reactive Studio theme bridge for Rustudio's bundled Luau/Vide plugins.
+    Reactive Studio theme bridge for Roblox editor's bundled Luau/Vide plugins.
 
     Usage:
       local Vide = require(script.Parent.Packages.Vide)

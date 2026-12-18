@@ -1,4 +1,4 @@
-//! **Clip Editor Plus** — Built directly on Rustudio's stock `AnimationClipEditor`
+//! **Clip Editor Plus** — Built directly on Roblox editor's stock `AnimationClipEditor`
 //! (`AnimationEditorPlugin`), enhanced with mobile UI fixes and Eclipse-style
 //! animation tools while running side-by-side next to Clip Editor.
 

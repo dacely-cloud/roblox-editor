@@ -4,8 +4,8 @@
 //! real Studio for both themes into studio_theme.txt (one line per
 //! Enum.StudioStyleGuideColor: name, then the hex colour per
 //! StudioStyleGuideModifier in enum order Default, Selected, Pressed,
-//! Disabled, Hover). The theme is Studio Settings > Theme (rustudio's
-//! store); "Default" follows rustudio's own UI, which is dark.
+//! Disabled, Hover). The theme is Studio Settings > Theme (Roblox editor's
+//! store); "Default" follows Roblox editor's own UI, which is dark.
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -50,9 +50,9 @@ pub(crate) fn theme_name() -> &'static str {
     match crate::studio_settings::get("Studio", "Theme") {
         Some(crate::studio_settings::Val::Enum(1)) => "Light",
         Some(crate::studio_settings::Val::Enum(2)) => "Dark",
-        _ => match rustudio_engine::theme::appearance() {
-            rustudio_engine::theme::Appearance::Light => "Light",
-            rustudio_engine::theme::Appearance::Dark => "Dark",
+        _ => match roblox_editor_engine::theme::appearance() {
+            roblox_editor_engine::theme::Appearance::Light => "Light",
+            roblox_editor_engine::theme::Appearance::Dark => "Dark",
         },
     }
 }
@@ -122,13 +122,13 @@ fn theme_instance(lua: &Lua, name: &'static str) -> mlua::Result<Value> {
     inst_value(lua, r)
 }
 
-fn enum_arg(v: &Value, en: &str) -> mlua::Result<Option<rustudio_engine::ltypes::LEnumItem>> {
+fn enum_arg(v: &Value, en: &str) -> mlua::Result<Option<roblox_editor_engine::ltypes::LEnumItem>> {
     let item = match v {
         Value::Nil => return Ok(None),
-        Value::String(s) => rustudio_engine::ltypes::LEnumItem::from_name(en, &s.to_string_lossy()),
-        Value::Integer(i) => rustudio_engine::ltypes::LEnumItem::from_value(en, *i as u32),
-        Value::Number(n) => rustudio_engine::ltypes::LEnumItem::from_value(en, *n as u32),
-        v => opt_ud::<rustudio_engine::ltypes::LEnumItem>(v).filter(|e| e.enum_type == en),
+        Value::String(s) => roblox_editor_engine::ltypes::LEnumItem::from_name(en, &s.to_string_lossy()),
+        Value::Integer(i) => roblox_editor_engine::ltypes::LEnumItem::from_value(en, *i as u32),
+        Value::Number(n) => roblox_editor_engine::ltypes::LEnumItem::from_value(en, *n as u32),
+        v => opt_ud::<roblox_editor_engine::ltypes::LEnumItem>(v).filter(|e| e.enum_type == en),
     };
     item.map(Some).ok_or_else(|| rt_err(format!("Unable to cast value to {en}")))
 }
@@ -155,7 +155,7 @@ pub fn call(lua: &Lua, class: &str, name: &str, this: Ref, args: &MultiValue) ->
                     .map(|row| row[mod_idx])
             })
             .unwrap_or([0.0, 0.0, 0.0]);
-        ret1(Value::UserData(lua.create_userdata(rustudio_engine::ltypes::LColor3(c))?))
+        ret1(Value::UserData(lua.create_userdata(roblox_editor_engine::ltypes::LColor3(c))?))
     })())
 }
 
@@ -165,7 +165,7 @@ struct SeenTheme(&'static str, u64);
 
 fn watched_rev() -> u64 {
     if studio_theme_is_default() {
-        rustudio_engine::theme::rev()
+        roblox_editor_engine::theme::rev()
     } else {
         0
     }
@@ -177,8 +177,8 @@ pub fn note_theme(lua: &Lua) {
     lua.set_app_data(SeenTheme(theme_name(), watched_rev()));
 }
 
-/// Once a frame (the plugin host): the person switched rustudio's theme
-/// (Studio Settings > Theme or a RusTudio UI theme addon): `settings().Studio`
+/// Once a frame (the plugin host): the person switched Roblox editor's theme
+/// (Studio Settings > Theme or a Roblox editor UI theme addon): `settings().Studio`
 /// fires Changed("Theme") and ThemeChanged, as Studio's does when its theme changes.
 pub fn watch_theme(lua: &Lua) -> mlua::Result<bool> {
     watch_theme_impl(lua, theme_name(), watched_rev())
@@ -205,7 +205,7 @@ fn watch_theme_impl(lua: &Lua, now: &'static str, rev: u64) -> mlua::Result<bool
     // settings().Studio, as a plugin would get it (identity 5).
     let f = lua.load("return settings().Studio").set_name("=plugin.theme").into_function()?;
     let th = lua.create_thread(f)?;
-    rustudio_engine::runtime::security::set(&th, rustudio_engine::runtime::security::PLUGIN_IDENT);
+    roblox_editor_engine::runtime::security::set(&th, roblox_editor_engine::runtime::security::PLUGIN_IDENT);
     let Some(studio) = th.resume::<Value>(()).ok().and_then(|v| opt_inst(&v)) else { return Ok(false) };
     let mut w = world(lua)?;
     w.fire(studio, "Changed", vec![Value::String(lua.create_string("Theme")?)]);

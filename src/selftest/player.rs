@@ -9,8 +9,8 @@ use rbx_dom_weak::types::{Ref, Variant};
 
 use super::{key, SelfTest, Step};
 use crate::app::Editor;
-use rustudio_core::doc::Document;
-use rustudio_engine::runtime::Side;
+use roblox_editor_core::doc::Document;
+use roblox_editor_engine::runtime::Side;
 
 /// What the step has seen so far.
 #[derive(Default)]
@@ -37,7 +37,7 @@ fn client_doc(ed: &Editor) -> Option<&Document> {
 }
 
 fn child(d: &Document, parent: Ref, name: &str) -> Option<Ref> {
-    rustudio_core::default_scripts::child_named(d, parent, name)
+    roblox_editor_core::default_scripts::child_named(d, parent, name)
 }
 
 /// (camera-to-focus distance, yaw in degrees) of the client's CurrentCamera.
@@ -48,7 +48,7 @@ fn client_camera(ed: &Editor) -> Option<(f32, f32)> {
         Some(Variant::Ref(c)) => c,
         _ => return None,
     };
-    let cf = rustudio_render::scene::xform_of(d, cam)?;
+    let cf = roblox_editor_render::scene::xform_of(d, cam)?;
     let focus = match d.prop(cam, "Focus") {
         Some(Variant::CFrame(f)) => Vec3::new(f.position.x, f.position.y, f.position.z),
         _ => return None,
@@ -72,7 +72,7 @@ impl SelfTest {
         match self.r4.phase {
             60 => {
                 ed.set_document(Document::new_place());
-                ed.start_play(rustudio_engine::runtime::RunMode::Play);
+                ed.start_play(roblox_editor_engine::runtime::RunMode::Play);
                 self.pm = PlayerTest {
                     started: f,
                     ok: true,
@@ -114,7 +114,7 @@ impl SelfTest {
                     }
                     None => (false, false),
                 };
-                let installed = rustudio_core::default_scripts::studio_dir().is_some();
+                let installed = roblox_editor_core::default_scripts::studio_dir().is_some();
                 let cam = client_camera(ed);
                 let errors = ed.game.log[self.pm.mark.min(ed.game.log.len())..]
                     .iter()
@@ -211,7 +211,7 @@ impl SelfTest {
                 // MouseSensitivity setting (0.52 by default): Studio 0.747
                 // turns 0.04538 rad for 10 px
                 // (checks/humanoid-physics/feel/traces/studio-ias.log).
-                let scale = rustudio_core::rustudio_settings::play_mouse_sensitivity();
+                let scale = roblox_editor_core::roblox_editor_settings::play_mouse_sensitivity();
                 let expected = -200.0 * 0.5 * 0.52 * scale;
                 self.pm.ok &= (turned - expected).abs() < 2.0;
                 self.pm.notes.push(format!(
@@ -278,7 +278,7 @@ impl SelfTest {
                             .and_then(|ws| child(d, ws, &ed.game.player_name()))
                             .and_then(|c| child(d, c, "Head"))
                             .map(|h| {
-                                rustudio_render::scene::f32_of(d.dom.get_by_ref(h).and_then(|i| {
+                                roblox_editor_render::scene::f32_of(d.dom.get_by_ref(h).and_then(|i| {
                                     i.properties
                                         .get(&rbx_dom_weak::ustr("LocalTransparencyModifier"))
                                         .cloned()

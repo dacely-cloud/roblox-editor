@@ -303,11 +303,11 @@ impl<T: 'static> EventLoop<T> {
             fn _NSGetArgv() -> *mut *mut *mut c_char;
         }
 
-        // If the host iOS app defines `RustudioAppDelegate` (for `application(_:open:options:)`
+        // If the host iOS app defines `RobloxEditorAppDelegate` (for `application(_:open:options:)`
         // and cold-launch document URLs), pass it to `UIApplicationMain` so UIKit installs the
         // delegate before `didFinishLaunchingWithOptions` and `openURL` fire.
         let delegate_class =
-            AnyClass::get("RustudioAppDelegate").map(|_| NSString::from_str("RustudioAppDelegate"));
+            AnyClass::get("RobloxEditorAppDelegate").map(|_| NSString::from_str("RobloxEditorAppDelegate"));
 
         unsafe {
             UIApplicationMain(

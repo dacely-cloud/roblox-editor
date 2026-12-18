@@ -7,28 +7,28 @@
   <meta name="mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-  <meta name="apple-mobile-web-app-title" content="Rustudio" />
-  <title>Rustudio Web</title>
-  <link data-trunk rel="icon" href="../assets/icons/rustudio-256.png" />
+  <meta name="apple-mobile-web-app-title" content="Roblox editor" />
+  <title>Roblox editor Web</title>
+  <link data-trunk rel="icon" href="../assets/icons/roblox-editor-256.png" />
   <link data-trunk rel="copy-file" href="apple-touch-icon.png" />
   <link data-trunk rel="copy-file" href="manifest.webmanifest" />
-  <link data-trunk rel="copy-file" href="../assets/icons/rustudio-512.png" />
+  <link data-trunk rel="copy-file" href="../assets/icons/roblox-editor-512.png" />
   <link data-trunk rel="copy-file" href="android-og.png" />
   <link data-trunk rel="inline" type="js" href="script-editor.js" />
   <link data-trunk rel="inline" type="js" href="audio.js" />
   <link rel="apple-touch-icon" sizes="180x180" href="./apple-touch-icon.png" />
   <link rel="manifest" href="./manifest.webmanifest" />
-  <link data-trunk rel="rust" href="../crates/rustudio-web/Cargo.toml" data-bin="rustudio-web" data-cargo-profile-release="release-web" data-wasm-opt="3" data-wasm-opt-params="--enable-simd --enable-bulk-memory --enable-sign-ext --enable-nontrapping-float-to-int --enable-exception-handling --enable-reference-types --enable-multivalue --enable-mutable-globals" />
+  <link data-trunk rel="rust" href="../crates/roblox-editor-web/Cargo.toml" data-bin="roblox-editor-web" data-cargo-profile-release="release-web" data-wasm-opt="3" data-wasm-opt-params="--enable-simd --enable-bulk-memory --enable-sign-ext --enable-nontrapping-float-to-int --enable-exception-handling --enable-reference-types --enable-multivalue --enable-mutable-globals" />
   <script>
-    // Cache #rustudio_canvas CSS dimensions via ResizeObserver so Rust's
+    // Cache #roblox_editor_canvas CSS dimensions via ResizeObserver so Rust's
     // raw_input_hook never forces a synchronous getBoundingClientRect() reflow
     // on every frame. Also keep mobile browsers pinned to scroll (0, 0) and
-    // force #rustudio_canvas to match the true full viewport height so iOS
+    // force #roblox_editor_canvas to match the true full viewport height so iOS
     // Safari rotation / keyboard / toolbar transitions never leave a stale
     // #19191b dark bar exposed at the bottom.
     window.__rswCanvasCss = [0, 0];
     window.addEventListener("DOMContentLoaded", () => {
-      const cv = document.getElementById("rustudio_canvas");
+      const cv = document.getElementById("roblox_editor_canvas");
       if (!cv) return;
       // Harden eframe's hidden text_agent <input> on mobile browsers so iOS/Android
       // keyboards do not auto-correct Luau identifiers or mangle punctuation, and
@@ -417,7 +417,7 @@
       let lockDy = 0;
       let justLocked = false;
 
-      const getCanvas = () => document.getElementById("rustudio_canvas");
+      const getCanvas = () => document.getElementById("roblox_editor_canvas");
       const applyCursor = () => {
         const cv = getCanvas();
         if (!cv) return;
@@ -534,7 +534,7 @@
         const mb = wasmMB();
         if (Math.abs(mb - lastWasmMB) >= 16 || why) {
           lastWasmMB = mb;
-          const cv = document.getElementById("rustudio_canvas");
+          const cv = document.getElementById("roblox_editor_canvas");
           send("mem", `wasm=${mb}MB glTex=${Math.round(glTexBytes/1048576)}MB glBuf=${Math.round(glBufBytes/1048576)}MB dpr=${window.devicePixelRatio} canvas=${cv ? cv.width+'x'+cv.height : '?'} ${why||''}`);
         }
       };
@@ -644,7 +644,7 @@
       const origInfo = console.info.bind(console);
       console.info = (...args) => {
         const s = fmt(args);
-        if (s.includes("GPU:") || s.includes("weak-GPU") || s.includes("reduced") || s.includes("rustudio") || s.includes("wgpu") || s.includes("bundle") || s.includes("mobile_ctx") || s.includes("Opened ") || s.includes("Terrain:")) {
+        if (s.includes("GPU:") || s.includes("weak-GPU") || s.includes("reduced") || s.includes("roblox-editor") || s.includes("wgpu") || s.includes("bundle") || s.includes("mobile_ctx") || s.includes("Opened ") || s.includes("Terrain:")) {
           send("info", `wasm=${wasmMB()}MB ${s}`);
         }
         return origInfo(...args);
@@ -652,7 +652,7 @@
       window.addEventListener("error", (e) => send("onerror", `${e.message} @ ${e.filename}:${e.lineno}`));
       window.addEventListener("unhandledrejection", (e) => send("rejection", e.reason));
       window.addEventListener("DOMContentLoaded", () => {
-        const cv = document.getElementById("rustudio_canvas");
+        const cv = document.getElementById("roblox_editor_canvas");
         if (cv) {
           cv.addEventListener("webglcontextlost", (e) => send("webgl_lost", `canvas=${cv.width}x${cv.height}`), false);
         }
@@ -960,7 +960,7 @@
       };
       const snapshot = () => {
         const mb = bytes => Math.round(bytes / 1048576);
-        const cv = document.getElementById("rustudio_canvas");
+        const cv = document.getElementById("roblox_editor_canvas");
         const frameAge = lastFrame ? Math.round(performance.now() - lastFrame) : "?";
         return `lastStage=${lastStage} submits=${submissions} submitAgeMs=${lastSubmit ? Math.round(performance.now() - lastSubmit) : "?"} visibility=${document.visibilityState} frameAgeMs=${frameAge} ` +
           `canvas=${cv ? cv.width + "x" + cv.height : "-"} wasmMB=${wasmMem ? mb(wasmMem.buffer.byteLength) : "?"} ` +
@@ -1335,7 +1335,7 @@
           fault("unhandledrejection", fmtArg(e.reason));
         });
         const attachCanvasWebglListeners = () => {
-          const cv = document.getElementById("rustudio_canvas");
+          const cv = document.getElementById("roblox_editor_canvas");
           if (!cv || cv.__rswWebglLogged) return;
           cv.__rswWebglLogged = true;
           addListener(cv, "webglcontextlost", () => {
@@ -1449,7 +1449,7 @@
                     const fps = Math.round((frames * 1000) / elapsed);
                     const avg = Math.round(sumMs / frames);
                     const mx = Math.round(maxMs);
-                    const cv = document.getElementById("rustudio_canvas");
+                    const cv = document.getElementById("roblox_editor_canvas");
                     const cvDim = cv ? `${cv.width}x${cv.height}` : "?";
                     const dpr = Number(window.devicePixelRatio || 1).toFixed(2);
                     record("perf", `fps=${fps} avg=${avg}ms max=${mx}ms jank=${jank} canvas=${cvDim} dpr=${dpr}`, false);
@@ -1757,10 +1757,10 @@
             '<a class="error-btn secondary" href="#" id="rsw_reload_btn">Reload</a>';
 
           if (isIos) {
-            heading = "Update iOS to use Rustudio Web";
+            heading = "Update iOS to use Roblox editor Web";
             bodyHtml =
-              '<p>Rustudio Web requires <strong>iOS / iPadOS 18.4 or newer</strong> (all browsers on iPhone &amp; iPad use the system Safari engine).</p>' +
-              '<p>Update in <strong>Settings → General → Software Update</strong>, or install the native Rustudio iOS app (supports <strong>iOS 15+</strong>).</p>';
+              '<p>Roblox editor Web requires <strong>iOS / iPadOS 18.4 or newer</strong> (all browsers on iPhone &amp; iPad use the system Safari engine).</p>' +
+              '<p>Update in <strong>Settings → General → Software Update</strong>, or install the native Roblox editor iOS app (supports <strong>iOS 15+</strong>).</p>';
             actionsHtml =
               '<a class="error-btn" href="/mobile">Download Native iOS App (iOS 15+)</a>' +
               '<a class="error-btn secondary" href="#" id="rsw_reload_btn">Reload</a>';
@@ -1821,7 +1821,7 @@
 
       const classify = (url) => {
         if (!url) return null;
-        if (/rustudio-web-[a-f0-9]+_bg\.wasm(?:$|\?)/i.test(url)) {
+        if (/roblox-editor-web-[a-f0-9]+_bg\.wasm(?:$|\?)/i.test(url)) {
           return { phase: "boot", label: "Downloading WebAssembly engine…" };
         }
         if (/studio-boot\.pack\.gz(?:$|\?)/i.test(url)) {
@@ -2016,7 +2016,7 @@
         const msg = err && (err.message || String(err)) || "Unknown error";
         overlay.innerHTML =
           '<div class="error-box">' +
-            '<h2>Failed to load Rustudio Web</h2>' +
+            '<h2>Failed to load Roblox editor Web</h2>' +
             '<p>The WebAssembly download was interrupted or failed. Check your connection and try again.</p>' +
             '<pre></pre>' +
             '<div class="error-actions">' +
@@ -2178,7 +2178,7 @@
 
     // Prevent browser default hotkeys (bookmark Ctrl+D, find Ctrl+F/G, view-source
     // Ctrl+U, address bar Ctrl+L, history Ctrl+H, rotate Ctrl+R, tab switch
-    // Ctrl+1..4/9, F5 Play, plus any custom user shortcuts) so Rustudio shortcuts
+    // Ctrl+1..4/9, F5 Play, plus any custom user shortcuts) so Roblox editor shortcuts
     // reach egui cleanly, while keeping clipboard (Ctrl+C/V/X), hard reload
     // (Ctrl+Shift+R), and DevTools (F12 / Ctrl+Shift+I/J/C) working.
     let rswCustomShortcuts = [];
@@ -2499,7 +2499,7 @@
     };
     window.__rswShareText = (title, text) => {
       if (navigator.share) {
-        navigator.share({ title: title || "Rustudio Layout", text }).catch(() => {});
+        navigator.share({ title: title || "Roblox editor Layout", text }).catch(() => {});
         return true;
       }
       window.__rswCopyText(text);
@@ -2528,7 +2528,7 @@
       if (h === "web.rustudio.org") {
         return;
       }
-      const healthCacheKey = "rustudio_rbx_health_v1:" + location.origin;
+      const healthCacheKey = "roblox_editor_rbx_health_v1:" + location.origin;
       if (!isLocalHost) {
         try {
           const cached = sessionStorage.getItem(healthCacheKey);
@@ -2552,8 +2552,8 @@
     })();
     window.__rswSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
     (() => {
-      const HTTP_CACHE_NAME = "rustudio-rbx-http-v1";
-      const ASSET_CACHE_NAME = "rustudio-rbx-assets-v1";
+      const HTTP_CACHE_NAME = "roblox-editor-rbx-http-v1";
+      const ASSET_CACHE_NAME = "roblox-editor-rbx-assets-v1";
       const HTTP_CACHE_MAX_BYTES = 16 * 1024 * 1024;
       const ASSET_CACHE_MAX_BYTES = 24 * 1024 * 1024;
       const HTTP_CACHE_MAX_ENTRIES = 2000;
@@ -2649,7 +2649,7 @@
         const cache = await openCache(ASSET_CACHE_NAME, assetHolder);
         if (!cache) return null;
         try {
-          const match = await cache.match("https://rustudio.local/" + key);
+          const match = await cache.match("https://roblox-editor.local/" + key);
           if (!match || !match.ok) return null;
           const ab = await match.arrayBuffer();
           return ab.byteLength > 0 ? new Uint8Array(ab) : null;
@@ -2665,7 +2665,7 @@
         try {
           const copy = bytes instanceof Uint8Array ? bytes.slice() : new Uint8Array(bytes);
           await cache.put(
-            "https://rustudio.local/" + key,
+            "https://roblox-editor.local/" + key,
             new Response(copy, {
               status: 200,
               headers: {
@@ -2804,7 +2804,7 @@
     window.__rswTcRelayUrl = (host, port) => {
       let base = "";
       try {
-        base = localStorage.getItem("rustudio_tc_relay_url") || "";
+        base = localStorage.getItem("roblox_editor_tc_relay_url") || "";
       } catch {}
       if (!base) {
         const proto = location.protocol === "https:" ? "wss:" : "ws:";
@@ -2813,11 +2813,11 @@
       const sep = base.includes("?") ? "&" : "?";
       return `${base}${sep}host=${encodeURIComponent(String(host))}&port=${encodeURIComponent(String(port))}`;
     };
-    // Persistent IndexedDB blob store for Rustudio Web plugins (local .lua/.rbxm/.rbxmx
+    // Persistent IndexedDB blob store for Roblox editor Web plugins (local .lua/.rbxm/.rbxmx
     // uploads and downloaded Creator Store .rbxm files). Preloads immediately on page
     // startup so WASM hydrates its virtual plugin store with zero async wait on reads.
     (() => {
-      const DB_NAME = "rustudio_plugins_v1";
+      const DB_NAME = "roblox_editor_plugins_v1";
       const STORE = "files";
       let db = null;
       let ready = false;
@@ -2960,7 +2960,7 @@
         min-height: 100vh;
       }
     }
-    #rustudio_canvas {
+    #roblox_editor_canvas {
       position: absolute;
       top: 0;
       left: 0;
@@ -3135,10 +3135,10 @@
   </style>
 </head>
 <body>
-  <canvas id="rustudio_canvas"></canvas>
+  <canvas id="roblox_editor_canvas"></canvas>
   <div id="loading_overlay">
     <div class="spinner"></div>
-    <div><strong>Loading Rustudio Web…</strong></div>
+    <div><strong>Loading Roblox editor Web…</strong></div>
     <div class="subtitle">Initializing WebAssembly &amp; WebGPU / WebGL2</div>
     <div class="progress-wrap" id="loading_progress_wrap">
       <div class="progress-track"><div class="progress-fill" id="loading_bar"></div></div>

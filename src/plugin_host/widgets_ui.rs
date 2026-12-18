@@ -31,7 +31,7 @@
 //! widget that was docked, restores it next session: HostWidgetWasRestored
 //! true and Enabled = the saved state unless InitialEnabledShouldOverride
 //! Restore (F54). Here: `plugin_widgets.json` beside layout.json (plain
-//! interactive runs), or `RUSTUDIO_PLUGIN_LAYOUT=FILE` (tests), written at
+//! interactive runs), or `ROBLOX_EDITOR_PLUGIN_LAYOUT=FILE` (tests), written at
 //! exit.
 //!
 //! **Play.** Studio loads every plugin again in the Play server and client
@@ -61,18 +61,18 @@ use serde::{Deserialize, Serialize};
 
 use crate::app::{Editor, Tab};
 use crate::game::Game;
-use rustudio_core::doc::Document;
-use rustudio_engine::gui::{Gui, GuiBox, GuiEvent, Roots};
+use roblox_editor_core::doc::Document;
+use roblox_editor_engine::gui::{Gui, GuiBox, GuiEvent, Roots};
 
 use super::ui_ribbon::Where;
 use super::{PluginId, UiKind};
 use crate::plugin_host::api::widgets as W;
-use rustudio_engine::runtime::Side;
+use roblox_editor_engine::runtime::Side;
 
 pub const KEY_PREFIX: &str = "plugin:";
 
 /// A DataModel's prefix in widget keys (`edit_<plugin>_<id>` as Studio's
-/// dock layout; the Play ones are rustudio's, after the loader's names).
+/// dock layout; the Play ones are Roblox editor's, after the loader's names).
 pub fn context_prefix(at: Where) -> &'static str {
     match at {
         Where::Edit => "edit",
@@ -247,26 +247,26 @@ pub fn float_size(tab: &Tab) -> Option<[f32; 2]> {
         })
 }
 
-/// Maps a Rustudio bundled Studio plugin (`rustudio_<Name>`) to its exact row
+/// Maps a Roblox editor bundled Studio plugin (`roblox_editor_<Name>`) to its exact row
 /// in `crate::panels::PLACEMENTS` (from `STUDIO-PANELS.md`) so it docks in the
 /// same slot/side as real Roblox Studio rather than the generic third-party
 /// plugin strip. Returns `None` for plugins that should float via their own
 /// `DockWidgetPluginGuiInfo` (e.g. `WindControl`, `PivotEditor`).
 pub(crate) fn studio_plugin_placement_key(plugin_name: &str) -> Option<&'static str> {
     match plugin_name {
-        "rustudio_TagEditor" => Some("tag_editor"),
-        "rustudio_CollisionGroups" => Some("collision_groups"),
-        "rustudio_StyleEditor" => Some("style_editor"),
-        "rustudio_PathEditor" => Some("path_editor"),
-        "rustudio_EventEmulator" => Some("event_emulator"),
-        "rustudio_AlignmentTool" => Some("align"),
-        "rustudio_FindInPlace" => Some("find_in_place"),
-        "rustudio_LocalizationTools" => Some("localization_tools"),
-        "rustudio_PlayerEmulator" => Some("player_emulator"),
-        "rustudio_MaterialManager" => Some("material_manager"),
-        "rustudio_AudioDiscovery" => Some("audio_discovery"),
-        "rustudio_TextureViewer" => Some("texture_viewer"),
-        "rustudio_ObjectBrowser" => Some("object_browser"),
+        "roblox_editor_TagEditor" => Some("tag_editor"),
+        "roblox_editor_CollisionGroups" => Some("collision_groups"),
+        "roblox_editor_StyleEditor" => Some("style_editor"),
+        "roblox_editor_PathEditor" => Some("path_editor"),
+        "roblox_editor_EventEmulator" => Some("event_emulator"),
+        "roblox_editor_AlignmentTool" => Some("align"),
+        "roblox_editor_FindInPlace" => Some("find_in_place"),
+        "roblox_editor_LocalizationTools" => Some("localization_tools"),
+        "roblox_editor_PlayerEmulator" => Some("player_emulator"),
+        "roblox_editor_MaterialManager" => Some("material_manager"),
+        "roblox_editor_AudioDiscovery" => Some("audio_discovery"),
+        "roblox_editor_TextureViewer" => Some("texture_viewer"),
+        "roblox_editor_ObjectBrowser" => Some("object_browser"),
         _ => None,
     }
 }
@@ -281,15 +281,15 @@ pub fn live(r: Ref) -> Live {
 /// saved Enabled) when a docked panel of it was saved last session (or updated
 /// earlier in this session before switching places).
 pub fn restored(key: &str) -> Option<bool> {
-    restored_for_ui(key, rustudio_core::rustudio_settings::mobile_ui())
+    restored_for_ui(key, roblox_editor_core::roblox_editor_settings::mobile_ui())
 }
 
 fn restored_for_ui(key: &str, mobile_ui: bool) -> Option<bool> {
     // Mobile UI has no dock — plugin widgets render as stacked floating windows
-    // over the 3D viewport, and bundled Studio panels (`rustudio_*`) are hidden
+    // over the 3D viewport, and bundled Studio panels (`roblox_editor_*`) are hidden
     // from Mobile's Plugins drawer. Never auto-restore desktop bundled Studio
     // panels on Mobile UI (also self-heals previously poisoned widget layouts).
-    if mobile_ui && key.starts_with("edit_rustudio_") {
+    if mobile_ui && key.starts_with("edit_roblox_editor_") {
         return None;
     }
     let mut r = reg();
@@ -325,7 +325,7 @@ pub fn initial_size(state: &str, fx: f64, fy: f64) -> [f32; 2] {
 }
 
 fn layout_path() -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("RUSTUDIO_PLUGIN_LAYOUT") {
+    if let Some(p) = std::env::var_os("ROBLOX_EDITOR_PLUGIN_LAYOUT") {
         return Some(PathBuf::from(p));
     }
     None
@@ -334,7 +334,7 @@ fn layout_path() -> Option<PathBuf> {
 fn load_saved() -> HashMap<String, Saved> {
     #[cfg(target_arch = "wasm32")]
     {
-        return crate::plugin_store::web_fs::local_storage_get("rustudio.plugin_layout.v1")
+        return crate::plugin_store::web_fs::local_storage_get("roblox_editor.plugin_layout.v1")
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
     }
@@ -364,7 +364,7 @@ pub fn save_layout() {
             all.insert(k.clone(), v.clone());
         }
         if let Ok(s) = serde_json::to_string(&all) {
-            let _ = crate::plugin_store::web_fs::local_storage_set("rustudio.plugin_layout.v1", &s);
+            let _ = crate::plugin_store::web_fs::local_storage_set("roblox_editor.plugin_layout.v1", &s);
         }
         return;
     }
@@ -516,7 +516,7 @@ pub struct PluginUi {
     /// (CFrame, Focus position, FieldOfView): a plugin's write since moves
     /// the view.
     cam_document: Option<u64>,
-    cam_sent: Option<(rustudio_core::math::Xform, glam::Vec3, f32)>,
+    cam_sent: Option<(roblox_editor_core::math::Xform, glam::Vec3, f32)>,
     /// `--action plugin-widget:…:shot:FILE`: (widget key, file) waiting for
     /// the frame's picture.
     shots: Vec<(String, PathBuf)>,
@@ -578,8 +578,8 @@ impl PluginUi {
     pub fn core_adornment_at(&self, p: Pos2, slop: f32) -> bool {
         let touch = slop > 12.0
             || cfg!(any(target_os = "android", target_os = "ios"))
-            || rustudio_core::rustudio_settings::mobile_ui()
-            || rustudio_core::rustudio_settings::touch_device();
+            || roblox_editor_core::roblox_editor_settings::mobile_ui()
+            || roblox_editor_core::roblox_editor_settings::touch_device();
         self.core.adornment_at(p, slop) || self.core.hit_test_handle_adorn(p, touch)
     }
 
@@ -616,7 +616,7 @@ impl PluginUi {
     pub fn collect_vf_requests(
         &self,
         doc: &Document,
-        out: &mut HashMap<Ref, rustudio_render::render::vf::Request>,
+        out: &mut HashMap<Ref, roblox_editor_render::render::vf::Request>,
     ) {
         out.extend(self.core.vf_requests(doc));
         for s in &self.slots {
@@ -993,7 +993,7 @@ impl Editor {
         let play_now = self.game.play.is_some();
         let ui_rev = self.plugins.ui_rev();
         static PLUGIN_DEBUG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let debug_on = *PLUGIN_DEBUG.get_or_init(|| std::env::var_os("RUSTUDIO_PLUGIN_DEBUG").is_some());
+        let debug_on = *PLUGIN_DEBUG.get_or_init(|| std::env::var_os("ROBLOX_EDITOR_PLUGIN_DEBUG").is_some());
         if !play_now
             && !self.plugin_ui.had_play
             && self.plugin_ui.slots.is_empty()
@@ -1004,7 +1004,7 @@ impl Editor {
             let doc: *mut Document = edit_doc(self);
             // SAFETY: as in plugin_widget_ui.
             let doc = unsafe { &mut *doc };
-            let marks = doc.marks_for(rustudio_core::doc::Reader::PluginGui);
+            let marks = doc.marks_for(roblox_editor_core::doc::Reader::PluginGui);
             self.plugin_ui.core.input_inset = Some(0.0);
             self.plugin_ui.core.sync_plugin(doc, &marks);
             return;
@@ -1012,7 +1012,7 @@ impl Editor {
         self.plugin_ui.ui_rev_seen = ui_rev;
         self.plugin_ui.had_play = play_now;
         let items = self.plugins.ui_items();
-        // RUSTUDIO_PLUGIN_DEBUG: the plugins' toolbar buttons (for --action plugin-button:…)
+        // ROBLOX_EDITOR_PLUGIN_DEBUG: the plugins' toolbar buttons (for --action plugin-button:…)
         if debug_on {
             for it in &items {
                 if let UiKind::Button { id, text, .. } = &it.kind {
@@ -1125,7 +1125,7 @@ impl Editor {
             // SAFETY: the document stays put while this runs (the editor's
             // own, or one Play holds; nothing here moves either).
             let doc = unsafe { &mut *doc };
-            let marks = doc.marks_for(rustudio_core::doc::Reader::PluginGui);
+            let marks = doc.marks_for(roblox_editor_core::doc::Reader::PluginGui);
             for (i, s) in self.plugin_ui.slots.iter_mut().enumerate() {
                 if s.native_id.is_some() || s.at != at {
                     continue;
@@ -1144,7 +1144,7 @@ impl Editor {
                     if s.synced_visible {
                         s.gui.sync_widget(doc, &marks);
                     } else {
-                        s.gui.sync_widget(doc, &rustudio_core::doc::Marks::All);
+                        s.gui.sync_widget(doc, &roblox_editor_core::doc::Marks::All);
                         s.synced_visible = true;
                     }
                 } else {
@@ -1211,7 +1211,7 @@ impl Editor {
         // Panels to open / close (the dock does it at the end of the frame).
         // On Mobile UI, plugin widgets are rendered as floating windows by
         // `mobile_plugin_widgets_ui` rather than desktop `egui_dock` tabs.
-        let mobile_on = rustudio_core::rustudio_settings::mobile_ui();
+        let mobile_on = roblox_editor_core::roblox_editor_settings::mobile_ui();
         let cur_frame = self.plugin_ui.frame;
         for (i, s) in self.plugin_ui.slots.iter_mut().enumerate() {
             if s.focused && cur_frame.saturating_sub(s.drawn) > 1 {
@@ -1250,7 +1250,7 @@ impl Editor {
             let c = float_client(rs.float[0], rs.float[1]);
             let want = egui::vec2(c[0], c[1]);
             let d = want - rect.size();
-            if std::env::var_os("RUSTUDIO_PLUGIN_DEBUG").is_some() {
+            if std::env::var_os("ROBLOX_EDITOR_PLUGIN_DEBUG").is_some() {
                 eprintln!("[plugin-float] {} content {:?} want {want:?} win {:?} area {:?}", s.key, rect.size(), s.win, r.dock_area);
             }
             // (the last correction changed nothing: the window is held by the
@@ -1318,7 +1318,7 @@ impl Editor {
         let painter = ui.painter_at(rect);
         let doc_dir = self.game.doc.path.as_ref().and_then(|p| p.parent()).map(|p| p.to_path_buf());
         let at = self.plugin_ui.slots[n].at;
-        let _ch = rustudio_engine::gui::share_channel(channel(at));
+        let _ch = roblox_editor_engine::gui::share_channel(channel(at));
         let state = self.plugin_ui.slots[n].state.clone();
         // Explorer instances dragged over the widget (see explorer_drag_widget).
         let xd = crate::explorer::explorer_drag_active(&ctx);
@@ -1355,7 +1355,7 @@ impl Editor {
         slot.gui.draw(
             &ctx,
             &painter,
-            rustudio_engine::gui::DrawIn {
+            roblox_editor_engine::gui::DrawIn {
                 render_state: render_state.as_ref(),
                 doc,
                 cam,
@@ -1495,7 +1495,7 @@ impl Editor {
             return false;
         }
         reg().view = [rect.width(), rect.height()];
-        let _ch = rustudio_engine::gui::share_channel(1);
+        let _ch = roblox_editor_engine::gui::share_channel(1);
         let doc_dir = self.game.doc.path.as_ref().and_then(|p| p.parent()).map(|p| p.to_path_buf());
         // (a Toolbox card dragged in and inserted: the plugin drags it, so
         // its mouse follows the pointer though egui's drag owns it;
@@ -1576,7 +1576,7 @@ impl Editor {
             ray: ray.as_ref().map(|r| (r.origin, r.dir)).unwrap_or_default(),
             hit,
         };
-        if rustudio_core::rustudio_settings::mobile_ui()
+        if roblox_editor_core::roblox_editor_settings::mobile_ui()
             && !self.plugin_ui.uis_left_held
             && !mouse_buttons[0]
         {
@@ -1589,11 +1589,11 @@ impl Editor {
             ..
         } = self;
         plugin_ui.core.defer_screen_shapes = true;
-        if std::env::var_os("RUSTUDIO_NO_GUI").is_none() {
+        if std::env::var_os("ROBLOX_EDITOR_NO_GUI").is_none() {
             plugin_ui.core.draw(
                 ctx,
                 painter,
-                rustudio_engine::gui::DrawIn {
+                roblox_editor_engine::gui::DrawIn {
                     render_state: render_state.as_ref(),
                     doc,
                     cam,
@@ -1615,8 +1615,8 @@ impl Editor {
         }
         let over_gui = pointer.is_some_and(|p| plugin_ui.core.core_hit_at(p).is_some());
         let is_touch = cfg!(any(target_os = "android", target_os = "ios"))
-            || rustudio_core::rustudio_settings::mobile_ui()
-            || rustudio_core::rustudio_settings::touch_device()
+            || roblox_editor_core::roblox_editor_settings::mobile_ui()
+            || roblox_editor_core::roblox_editor_settings::touch_device()
             || ctx.input(|i| {
                 i.any_touches()
                     || i.events
@@ -1632,7 +1632,7 @@ impl Editor {
         // The active plugin's PluginMouse (F57: not over CoreGui GUI).
         let active = self.plugins.active_plugin().is_some();
         let (mut adorn_hot, mut adorn_handles) = {
-            let s = rustudio_engine::gui::share();
+            let s = roblox_editor_engine::gui::share();
             (s.adorn_hot, s.adorn_handles)
         };
         let (primary_pressed, primary_down) = ctx.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down()));
@@ -2097,7 +2097,7 @@ impl Editor {
         let cam_now = (self.game.play.is_none()).then(|| {
             let c = &self.game.cam;
             let rot = glam::Mat3::from_cols(c.right(), c.up(), -c.forward());
-            (rustudio_core::math::Xform { pos: c.pos, rot }, c.focus, c.fov_deg)
+            (roblox_editor_core::math::Xform { pos: c.pos, rot }, c.focus, c.fov_deg)
         });
         // Identical views in two documents still need separate initial
         // writes. Otherwise the new Camera's default pose looks like a
@@ -2123,7 +2123,7 @@ impl Editor {
         }
     }
 
-    pub(super) fn finish_plugin_ui_flush(&mut self, cam_sent: Option<(rustudio_core::math::Xform, glam::Vec3, f32)>) {
+    pub(super) fn finish_plugin_ui_flush(&mut self, cam_sent: Option<(roblox_editor_core::math::Xform, glam::Vec3, f32)>) {
         self.plugin_ui.cam_sent = cam_sent;
         if self.game.play.is_some() {
             self.plugin_play_flush();
@@ -2167,18 +2167,18 @@ impl Editor {
                 set.extend(layout.keys().copied());
             }
             self.game.queue_play_side(side, move |rt, _, _| {
-                let _ch = rustudio_engine::gui::share_channel(channel(at));
+                let _ch = roblox_editor_engine::gui::share_channel(channel(at));
                 let lua = &rt.lua;
                 if changed {
-                    if let Ok(mut w) = rustudio_engine::runtime::world(lua) {
+                    if let Ok(mut w) = roblox_editor_engine::runtime::world(lua) {
                         for k in old.keys().filter(|k| !layout.contains_key(k)) {
                             w.input.gui_layout.remove(k);
                         }
                         w.input.gui_layout.extend(layout.iter().map(|(k, v)| (*k, *v)));
                     }
-                    let _ = rustudio_engine::runtime::ext::fire_layout_changes(lua);
+                    let _ = roblox_editor_engine::runtime::ext::fire_layout_changes(lua);
                 }
-                let gui_service = rustudio_engine::runtime::world(lua).ok().and_then(|w| {
+                let gui_service = roblox_editor_engine::runtime::world(lua).ok().and_then(|w| {
                     let d = w.d();
                     d.find_child(d.dom.root_ref(), "GuiService")
                 });
@@ -2219,19 +2219,19 @@ pub(super) struct PluginUiFlush {
     view: ViewIn,
     active_mouse: Option<Ref>,
     keys: Option<HashSet<String>>,
-    cam_now: Option<(rustudio_core::math::Xform, glam::Vec3, f32)>,
-    pub(super) cam_sent: Option<(rustudio_core::math::Xform, glam::Vec3, f32)>,
+    cam_now: Option<(roblox_editor_core::math::Xform, glam::Vec3, f32)>,
+    pub(super) cam_sent: Option<(roblox_editor_core::math::Xform, glam::Vec3, f32)>,
     dt: f32,
     vp_rect: Option<Rect>,
     /// The simulated device: edit-mode scripts and plugins see its input
     /// flags too (measured: a phone makes TouchEnabled true in edit mode).
-    device: rustudio_engine::runtime::ext::DeviceInput,
+    device: roblox_editor_engine::runtime::ext::DeviceInput,
 }
 
 pub(super) fn apply_plugin_ui_flush(
-    rt: &rustudio_engine::runtime::Runtime,
+    rt: &roblox_editor_engine::runtime::Runtime,
     flush: PluginUiFlush,
-    cam_sent: &mut Option<(rustudio_core::math::Xform, glam::Vec3, f32)>,
+    cam_sent: &mut Option<(roblox_editor_core::math::Xform, glam::Vec3, f32)>,
 ) {
     let lua = &rt.lua;
     let layout_changed = flush.layout.is_some();
@@ -2239,7 +2239,7 @@ pub(super) fn apply_plugin_ui_flush(
     let had_queue = !flush.queue.is_empty();
     let view = flush.view;
     let mut mouse_changed = false;
-    if let Ok(mut w) = rustudio_engine::runtime::world(lua) {
+    if let Ok(mut w) = roblox_editor_engine::runtime::world(lua) {
         if let Some(rect) = view.rect.or(flush.vp_rect) {
             w.input.view_size = [rect.width(), rect.height()];
         }
@@ -2250,12 +2250,12 @@ pub(super) fn apply_plugin_ui_flush(
         w.input.mouse_buttons = view.mouse_buttons;
         w.input.mouse_ray = view.ray;
         w.input.mouse_target = view.hit.map(|h| h.0);
-        w.input.mouse_hit = view.hit.map(|h| rustudio_core::math::Xform {
+        w.input.mouse_hit = view.hit.map(|h| roblox_editor_core::math::Xform {
             pos: h.1,
             rot: glam::Mat3::IDENTITY,
         });
         if view.hit.is_none() && view.xy.is_some() {
-            w.input.mouse_hit = Some(rustudio_core::math::Xform {
+            w.input.mouse_hit = Some(roblox_editor_core::math::Xform {
                 pos: view.ray.0 + view.ray.1 * 10000.0,
                 rot: glam::Mat3::IDENTITY,
             });
@@ -2274,12 +2274,12 @@ pub(super) fn apply_plugin_ui_flush(
             *cam_sent = Some(now);
         }
     }
-    let _ = rustudio_engine::runtime::ext::fire_device_changes(lua);
+    let _ = roblox_editor_engine::runtime::ext::fire_device_changes(lua);
     if layout_changed {
-        let _ = rustudio_engine::runtime::ext::fire_layout_changes(lua);
+        let _ = roblox_editor_engine::runtime::ext::fire_layout_changes(lua);
     }
     if had_queue {
-        let gui_service = rustudio_engine::runtime::world(lua).ok().and_then(|w| {
+        let gui_service = roblox_editor_engine::runtime::world(lua).ok().and_then(|w| {
             let d = w.d();
             d.find_child(d.dom.root_ref(), "GuiService")
         });
@@ -2299,14 +2299,14 @@ fn camera_of(d: &Document) -> Option<Ref> {
     }
 }
 
-fn read_camera(d: &Document) -> Option<(rustudio_core::math::Xform, glam::Vec3, f32)> {
+fn read_camera(d: &Document) -> Option<(roblox_editor_core::math::Xform, glam::Vec3, f32)> {
     let c = camera_of(d)?;
     let xf = match d.prop(c, "CFrame")? {
-        Variant::CFrame(cf) => rustudio_core::math::Xform::from_cframe(&cf),
+        Variant::CFrame(cf) => roblox_editor_core::math::Xform::from_cframe(&cf),
         _ => return None,
     };
     let focus = match d.prop(c, "Focus") {
-        Some(Variant::CFrame(f)) => rustudio_core::math::v3(f.position),
+        Some(Variant::CFrame(f)) => roblox_editor_core::math::v3(f.position),
         _ => xf.pos - xf.rot.z_axis * 20.0,
     };
     let fov = match d.prop(c, "FieldOfView") {
@@ -2317,7 +2317,7 @@ fn read_camera(d: &Document) -> Option<(rustudio_core::math::Xform, glam::Vec3, 
     Some((xf, focus, fov))
 }
 
-fn same_cam(a: &(rustudio_core::math::Xform, glam::Vec3, f32), b: &(rustudio_core::math::Xform, glam::Vec3, f32)) -> bool {
+fn same_cam(a: &(roblox_editor_core::math::Xform, glam::Vec3, f32), b: &(roblox_editor_core::math::Xform, glam::Vec3, f32)) -> bool {
     a.0.pos.distance(b.0.pos) < 1e-3
         && (a.0.rot.x_axis - b.0.rot.x_axis).length() < 1e-4
         && (a.0.rot.y_axis - b.0.rot.y_axis).length() < 1e-4
@@ -2327,8 +2327,8 @@ fn same_cam(a: &(rustudio_core::math::Xform, glam::Vec3, f32), b: &(rustudio_cor
 
 /// The editor's view into the edit VM's Camera (its properties change as
 /// when Studio's camera moves: Changed fires; the place stays saved).
-fn write_camera(rt: &rustudio_engine::runtime::Runtime, now: &(rustudio_core::math::Xform, glam::Vec3, f32)) {
-    let Ok(mut w) = rustudio_engine::runtime::world(&rt.lua) else { return };
+fn write_camera(rt: &roblox_editor_engine::runtime::Runtime, now: &(roblox_editor_core::math::Xform, glam::Vec3, f32)) {
+    let Ok(mut w) = roblox_editor_engine::runtime::world(&rt.lua) else { return };
     let Some(c) = camera_of(w.d()) else { return };
     let old = read_camera(w.d());
     let mut changed: Vec<&str> = Vec::new();
@@ -2342,7 +2342,7 @@ fn write_camera(rt: &rustudio_engine::runtime::Runtime, now: &(rustudio_core::ma
             changed.push("CFrame");
         }
         if old.is_none_or(|o| o.1.distance(now.1) > 1e-4) {
-            rustudio_player::game::set_camera_focus_position(i, now.1);
+            roblox_editor_player::game::set_camera_focus_position(i, now.1);
             changed.push("Focus");
         }
         if old.is_none_or(|o| (o.2 - now.2).abs() > 1e-4) {
@@ -2359,7 +2359,7 @@ fn write_camera(rt: &rustudio_engine::runtime::Runtime, now: &(rustudio_core::ma
 }
 
 /// Fires queued input in the entered edit VM, in order.
-fn fire_inputs(rt: &rustudio_engine::runtime::Runtime, queue: Vec<In>, active_mouse: Option<Ref>, gui_service: Option<Ref>) {
+fn fire_inputs(rt: &roblox_editor_engine::runtime::Runtime, queue: Vec<In>, active_mouse: Option<Ref>, gui_service: Option<Ref>) {
     let lua = &rt.lua;
     for ev in queue {
         match ev {
@@ -2437,7 +2437,7 @@ fn fire_inputs(rt: &rustudio_engine::runtime::Runtime, queue: Vec<In>, active_mo
                     };
                     let list = lua.create_table().and_then(|t| {
                         for r in &alive {
-                            t.push(rustudio_engine::runtime::inst_value(lua, *r)?)?;
+                            t.push(roblox_editor_engine::runtime::inst_value(lua, *r)?)?;
                         }
                         Ok(t)
                     });
@@ -2609,7 +2609,7 @@ fn push_buttons(ctx: &egui::Context, q: &mut Vec<In>, gp: bool, xy: [f32; 2]) {
 fn skip_mobile_core_gui_container(name: &str) -> bool {
     name.starts_with("Roblox")
         || name.starts_with("UIEditor")
-        || name.starts_with("Rustudio")
+        || name.starts_with("Roblox editor")
         || matches!(
             name,
             "TopBarApp" | "ExperienceChat" | "PlayerList" | "PurchasePrompt" | "DevConsoleMaster"
@@ -2664,7 +2664,7 @@ fn clamp_core_gui_windows_to_safe_area(doc: &mut Document, vp: Rect, safe: Rect)
                     stack.push(kid);
                     continue;
                 }
-                if ignore_inset || !rustudio_core::doc::is_a(kcls, "GuiObject") {
+                if ignore_inset || !roblox_editor_core::doc::is_a(kcls, "GuiObject") {
                     continue;
                 }
                 if matches!(doc.prop(kid, "Visible"), Some(Variant::Bool(false))) {
@@ -2738,8 +2738,8 @@ fn clamp_core_gui_windows_to_safe_area(doc: &mut Document, vp: Rect, safe: Rect)
                     }
                 }
             }
-        } else if !rustudio_core::doc::is_a(class, "LayerCollector")
-            && !rustudio_core::doc::is_a(class, "GuiObject")
+        } else if !roblox_editor_core::doc::is_a(class, "LayerCollector")
+            && !roblox_editor_core::doc::is_a(class, "GuiObject")
         {
             stack.extend(inst.children().iter().copied());
         }
@@ -2766,7 +2766,7 @@ pub fn set_persist_dir(dir: Option<PathBuf>) {
 impl Editor {
     /// The nearest part along a ray, locked ones too (Mouse.Target: Studio
     /// reports the locked Baseplate, F57).
-    fn plugin_pick(&self, ray: &rustudio_core::math::Ray) -> Option<(Ref, f32)> {
+    fn plugin_pick(&self, ray: &roblox_editor_core::math::Ray) -> Option<(Ref, f32)> {
         let mut best: Option<(f32, Ref)> = None;
         for (sp, b) in self.game.scene.parts.iter().zip(&self.game.scene.bounds) {
             let oc = b.truncate() - ray.origin;
@@ -3039,7 +3039,7 @@ impl Editor {
                 .show(ctx, |ui| {
                     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
                     child.set_clip_rect(rect);
-                    child.painter().rect_filled(rect, 0.0, rustudio_engine::theme::bg());
+                    child.painter().rect_filled(rect, 0.0, roblox_editor_engine::theme::bg());
                     self.plugin_widget_ui(&mut child, i as u32);
                 });
         }
@@ -3152,7 +3152,7 @@ mod tests {
     use crate::plugin_host::{PluginHost, PluginSource};
 
     fn host_with(src: &str) -> (PluginHost, Document) {
-        // (the plugin tests' one folder: RUSTUDIO_PLUGIN_DATA is process-wide)
+        // (the plugin tests' one folder: ROBLOX_EDITOR_PLUGIN_DATA is process-wide)
         crate::plugin_host::tests::temp_data();
         let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
         let root = dom.root_ref();
@@ -3174,7 +3174,7 @@ mod tests {
     #[test]
     fn unchanged_view_is_sent_again_for_a_new_document() {
         let ctx = egui::Context::default();
-        let mut app = crate::app::RustudioApp::new_in(
+        let mut app = crate::app::RobloxEditorApp::new_in(
             &ctx, None, None, None, crate::app::Harness::test_empty(), false,
         );
         let ed = &mut app.ed;
@@ -3366,7 +3366,7 @@ mod tests {
 
     #[test]
     fn restored_prefers_in_session_state_and_skips_bundled_on_mobile() {
-        let bundled = "edit_rustudio___test_StyleEditor_StyleEditor";
+        let bundled = "edit_roblox_editor___test_StyleEditor_StyleEditor";
         let user = "edit_user___test_Plug_Panel";
         {
             let mut r = reg();

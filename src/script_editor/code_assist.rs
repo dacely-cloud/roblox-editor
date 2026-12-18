@@ -14,14 +14,14 @@ use egui::text::{CCursor, CCursorRange};
 use egui::{Color32, Event, FontId, Key, Modifiers, Pos2, Rect, Sense, Stroke, Vec2};
 use rbx_dom_weak::types::{Ref, Variant};
 use rbx_dom_weak::WeakDom;
-use rustudio_account::code_assist::{
+use roblox_editor_account::code_assist::{
     CodeAssistHttpOutcome, CodeAssistSequenceBuffer, CodeAssistStatus, CodeAssistStreamPacket,
     CodeCompletionRequest, DEFAULT_LEADING_TOKENS, DEFAULT_RELATED_LEADING_TOKENS,
     DEFAULT_RELATED_TRAILING_TOKENS, DEFAULT_REQUIRED_FILES, DEFAULT_REQUIRED_TOKENS,
     DEFAULT_TRAILING_TOKENS, slice_leading_tokens, slice_trailing_tokens,
 };
-use rustudio_core::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use rustudio_engine::theme;
+use roblox_editor_core::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use roblox_editor_engine::theme;
 
 use super::edit_ops;
 
@@ -907,7 +907,7 @@ impl CodeAssistManager {
     pub fn ensure_worker(
         &mut self,
         account_id: Option<u64>,
-        shared_client: Option<rustudio_core::assets::SharedClient>,
+        shared_client: Option<roblox_editor_core::assets::SharedClient>,
         enabled: bool,
         ctx: &egui::Context,
     ) {
@@ -939,7 +939,7 @@ impl CodeAssistManager {
     fn start_worker(
         &mut self,
         account_id: u64,
-        shared_client: Option<rustudio_core::assets::SharedClient>,
+        shared_client: Option<roblox_editor_core::assets::SharedClient>,
         ctx: egui::Context,
     ) {
         let Some(shared) = shared_client else {
@@ -959,7 +959,7 @@ impl CodeAssistManager {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let _ = std::thread::Builder::new()
-                .name("rustudio-code-assist".into())
+                .name("roblox-editor-code-assist".into())
                 .spawn(move || run_native_worker(session, cmd_rx, evt_tx, ctx));
         }
         #[cfg(target_arch = "wasm32")]
@@ -1179,12 +1179,12 @@ fn apply_http_outcome(
 
 #[cfg(not(target_arch = "wasm32"))]
 fn run_native_worker(
-    session: rustudio_account::Session,
+    session: roblox_editor_account::Session,
     cmd_rx: Receiver<WorkerCmd>,
     evt_tx: Sender<WorkerEvt>,
     ctx: egui::Context,
 ) {
-    use rustudio_account::assistant::RealtimeConnection;
+    use roblox_editor_account::assistant::RealtimeConnection;
 
     let session = Arc::new(session);
     let mut rt: Option<RealtimeConnection> = None;
@@ -1238,9 +1238,9 @@ fn run_native_worker(
                     let c = ctx.clone();
                     let req_id = req.request_id.clone();
                     let _ = std::thread::Builder::new()
-                        .name("rustudio-ca-http".into())
+                        .name("roblox-editor-ca-http".into())
                         .spawn(move || {
-                            let res = rustudio_account::code_assist::send_code_completion(&sess, &req)
+                            let res = roblox_editor_account::code_assist::send_code_completion(&sess, &req)
                                 .map_err(|e| e.0);
                             let _ = tx.send(WorkerEvt::HttpDone {
                                 script_ref,
@@ -1302,7 +1302,7 @@ fn run_native_worker(
 
 #[cfg(target_arch = "wasm32")]
 async fn run_web_worker(
-    session: rustudio_account::Session,
+    session: roblox_editor_account::Session,
     cmd_rx: Receiver<WorkerCmd>,
     evt_tx: Sender<WorkerEvt>,
     ctx: egui::Context,
@@ -1318,7 +1318,7 @@ async fn run_web_worker(
                     let c = ctx.clone();
                     let req_id = req.request_id.clone();
                     wasm_bindgen_futures::spawn_local(async move {
-                        let res = rustudio_account::code_assist::send_code_completion_async(&sess, &req)
+                        let res = roblox_editor_account::code_assist::send_code_completion_async(&sess, &req)
                             .await
                             .map_err(|e| e.0);
                         let _ = tx.send(WorkerEvt::HttpDone {
@@ -1331,7 +1331,7 @@ async fn run_web_worker(
                 }
             }
         }
-        rustudio_account::web::web_http::sleep_ms(50).await;
+        roblox_editor_account::web::web_http::sleep_ms(50).await;
     }
 }
 

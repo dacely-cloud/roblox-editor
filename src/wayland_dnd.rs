@@ -414,7 +414,7 @@ mod web_cursor {
         }
         let Some(window) = web_sys::window() else { return };
         let Some(document) = window.document() else { return };
-        let Some(canvas) = document.get_element_by_id("rustudio_canvas") else { return };
+        let Some(canvas) = document.get_element_by_id("roblox_editor_canvas") else { return };
 
         for event_name in ["dragover", "drop"] {
             let canvas_el = canvas.clone();
@@ -611,7 +611,7 @@ mod imp {
             }
             log::info!("wayland_dnd: bound primary wl_data_device (v{})", device.version());
             let _ = std::thread::Builder::new()
-                .name("rustudio-wl-dnd".into())
+                .name("roblox-editor-wl-dnd".into())
                 .spawn(move || run_worker(conn, queue, state, seat, manager, device));
         });
     }
@@ -885,7 +885,7 @@ mod imp {
                     let selected_action = meta.map(|m| m.selected_action).unwrap_or(DndAction::empty());
                     let conn_clone = state.conn.clone().unwrap_or_else(|| conn.clone());
                     let _ = std::thread::Builder::new()
-                        .name("rustudio-wl-dnd-read".into())
+                        .name("roblox-editor-wl-dnd-read".into())
                         .spawn(move || {
                             let bytes = read_fd_with_timeout(read_fd, Duration::from_secs(3), MAX_URI_LIST_BYTES);
                             if offer.version() >= 3 && !selected_action.is_empty() {

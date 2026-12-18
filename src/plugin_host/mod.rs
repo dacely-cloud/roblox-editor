@@ -1,7 +1,7 @@
 //! The plugin host: runs Roblox Studio plugins against the live edit
 //! DataModel (and gives each Play DataModel its own copies, as Studio
 //! does). This module documents the
-//! API other parts of rustudio use; this header is the design.
+//! API other parts of Roblox editor use; this header is the design.
 //!
 //! **One edit VM.** All plugins of the edit DataModel share one Luau VM
 //! (as Studio's one ScriptContext per DataModel: `_G` and `shared` are
@@ -51,17 +51,17 @@ use mlua::Value;
 use rbx_dom_weak::types::Ref;
 
 use crate::app::Level;
-use rustudio_core::doc::Document;
-use rustudio_engine::runtime::{RunMode, Runtime, Side, World, STACK_MARK};
+use roblox_editor_core::doc::Document;
+use roblox_editor_engine::runtime::{RunMode, Runtime, Side, World, STACK_MARK};
 
 pub use source::PluginSource;
 pub use vm::{EditorRequest, UiItem, UiKind};
 
 pub(crate) type PlaytestCompletion = std::sync::Arc<std::sync::OnceLock<Result<String, String>>>;
 
-/// A plugin's id in this rustudio session (stable across reloads).
+/// A plugin's id in this Roblox editor session (stable across reloads).
 /// (The type lives in the engine: engine code names it.)
-pub use rustudio_engine::runtime::domains::plugin_api::PluginId;
+pub use roblox_editor_engine::runtime::domains::plugin_api::PluginId;
 
 /// What `PluginHost::loaded` reports per plugin.
 #[derive(Clone, Debug)]
@@ -96,9 +96,9 @@ impl Spec {
             asset_id: self.source.asset_id(),
             settings_key: self.source.settings_key(),
             identity: if is_builtin {
-                rustudio_engine::runtime::security::BUILTIN_PLUGIN
+                roblox_editor_engine::runtime::security::BUILTIN_PLUGIN
             } else {
-                rustudio_engine::runtime::security::PLUGIN_IDENT
+                roblox_editor_engine::runtime::security::PLUGIN_IDENT
             },
             is_builtin,
             tree: model.dom.clone(),
@@ -240,9 +240,9 @@ impl Default for PluginHost {
     }
 }
 
-/// RUSTUDIO_NO_PLUGINS=1 (or --no-plugins): no plugin loads at all.
+/// ROBLOX_EDITOR_NO_PLUGINS=1 (or --no-plugins): no plugin loads at all.
 pub fn disabled_by_env() -> bool {
-    std::env::var_os("RUSTUDIO_NO_PLUGINS").is_some_and(|v| !v.is_empty() && v != "0")
+    std::env::var_os("ROBLOX_EDITOR_NO_PLUGINS").is_some_and(|v| !v.is_empty() && v != "0")
 }
 
 impl PluginHost {
@@ -330,7 +330,7 @@ impl PluginHost {
         manifest: &'static builtin_lazy::LazyManifest,
     ) -> Result<PluginId, String> {
         if !self.enabled {
-            return Err("plugins are turned off (--no-plugins / RUSTUDIO_NO_PLUGINS)".into());
+            return Err("plugins are turned off (--no-plugins / ROBLOX_EDITOR_NO_PLUGINS)".into());
         }
         let id = PluginId(self.next);
         self.next += 1;
@@ -371,7 +371,7 @@ impl PluginHost {
     /// is listed in `loaded()`).
     pub fn load(&mut self, source: PluginSource) -> Result<PluginId, String> {
         if !self.enabled {
-            return Err("plugins are turned off (--no-plugins / RUSTUDIO_NO_PLUGINS)".into());
+            return Err("plugins are turned off (--no-plugins / ROBLOX_EDITOR_NO_PLUGINS)".into());
         }
         let id = PluginId(self.next);
         self.next += 1;
@@ -406,25 +406,25 @@ impl PluginHost {
     }
 
     /// Loads Roblox Studio's built-in plugins from `dir` (`Optimized_Embedded_Signature`).
-    /// Unless an explicit `filter` or `RUSTUDIO_BUILTIN_PLUGINS_EAGER=1` is set,
+    /// Unless an explicit `filter` or `ROBLOX_EDITOR_BUILTIN_PLUGINS_EAGER=1` is set,
     /// plugins with a deferred manifest register lightweight ribbon/action stubs
     /// and materialize from disk only on first use.
     pub fn load_builtin_dir(&mut self, dir: &std::path::Path, filter: Option<&[String]>) -> Vec<Result<PluginId, String>> {
         self.load_builtin_dir_with_choices(
             dir,
             filter,
-            rustudio_core::rustudio_settings::BuiltinToolChoices::all_roblox(),
+            roblox_editor_core::roblox_editor_settings::BuiltinToolChoices::all_roblox(),
         )
     }
 
     /// Loads Roblox Studio's built-in plugins from `dir`, skipping any
-    /// duplicated tool plugin whose choice is `ToolImpl::Rustudio` (when not
-    /// overridden by an explicit `filter` or `RUSTUDIO_BUILTIN_PLUGINS_EAGER=1`).
+    /// duplicated tool plugin whose choice is `ToolImpl::RobloxEditor` (when not
+    /// overridden by an explicit `filter` or `ROBLOX_EDITOR_BUILTIN_PLUGINS_EAGER=1`).
     pub fn load_builtin_dir_with_choices(
         &mut self,
         dir: &std::path::Path,
         filter: Option<&[String]>,
-        choices: rustudio_core::rustudio_settings::BuiltinToolChoices,
+        choices: roblox_editor_core::roblox_editor_settings::BuiltinToolChoices,
     ) -> Vec<Result<PluginId, String>> {
         let eager = filter.is_some() || builtin_lazy::eager_env();
         if !choices.plugins_enabled && filter.is_none() {
@@ -459,39 +459,39 @@ impl PluginHost {
     }
 
     /// Loads Studio's built-in plugins from the Studio install (honoring
-    /// `RUSTUDIO_BUILTIN_PLUGINS_DIR`, `RUSTUDIO_BUILTIN_PLUGINS` filter, and
+    /// `ROBLOX_EDITOR_BUILTIN_PLUGINS_DIR`, `ROBLOX_EDITOR_BUILTIN_PLUGINS` filter, and
     /// per-tool native/Roblox choices).
     pub fn load_builtins(&mut self) -> Vec<Result<PluginId, String>> {
-        self.load_builtins_with_choices(rustudio_core::rustudio_settings::BuiltinToolChoices::from_settings())
+        self.load_builtins_with_choices(roblox_editor_core::roblox_editor_settings::BuiltinToolChoices::from_settings())
     }
 
     /// Loads Studio's built-in plugins using an explicit `BuiltinToolChoices`
     /// snapshot.
     pub fn load_builtins_with_choices(
         &mut self,
-        choices: rustudio_core::rustudio_settings::BuiltinToolChoices,
+        choices: roblox_editor_core::roblox_editor_settings::BuiltinToolChoices,
     ) -> Vec<Result<PluginId, String>> {
         if !choices.plugins_enabled {
             return Vec::new();
         }
-        let Some(dir) = rustudio_core::core_scripts::builtin_plugins_dir() else {
+        let Some(dir) = roblox_editor_core::core_scripts::builtin_plugins_dir() else {
             self.log.push((
                 Level::Warn,
                 format!(
                     "Built-in plugins enabled, but no {} folder was found in the Studio install",
-                    rustudio_core::core_scripts::BUILTIN_PLUGINS_DIR
+                    roblox_editor_core::core_scripts::BUILTIN_PLUGINS_DIR
                 ),
             ));
             return Vec::new();
         };
-        let filter = rustudio_core::rustudio_settings::builtin_plugins_filter();
+        let filter = roblox_editor_core::roblox_editor_settings::builtin_plugins_filter();
         self.load_builtin_dir_with_choices(&dir, filter.as_deref(), choices)
     }
 
     /// Replaces the currently registered built-in plugins when a new place
     /// opens (so changes to `builtin_plugins` or per-tool choices apply on
     /// place reopen without restarting).
-    pub fn replace_builtins(&mut self, choices: rustudio_core::rustudio_settings::BuiltinToolChoices) {
+    pub fn replace_builtins(&mut self, choices: roblox_editor_core::roblox_editor_settings::BuiltinToolChoices) {
         let builtin_ids: std::collections::HashSet<PluginId> = self
             .specs
             .iter()
@@ -575,7 +575,7 @@ impl PluginHost {
         serde_json::Value::Array(out)
     }
 
-    /// Loads every bundled Rustudio Luau plugin in `dir` that isn't disabled in
+    /// Loads every bundled Roblox editor Luau plugin in `dir` that isn't disabled in
     /// the Built-in Suite preferences.
     pub fn load_bundled_dir(&mut self, dir: &std::path::Path) -> Vec<Result<PluginId, String>> {
         match source::bundled_dir_order(dir) {
@@ -595,22 +595,22 @@ impl PluginHost {
         }
     }
 
-    /// Loads Rustudio's bundled Luau plugin suite from `rustudio_suite_plugins_dir()`
+    /// Loads Roblox editor's bundled Luau plugin suite from `roblox_editor_suite_plugins_dir()`
     /// if the directory exists.
     pub fn load_bundled_suite(&mut self) -> Vec<Result<PluginId, String>> {
         if !self.enabled {
             return Vec::new();
         }
-        let Some(dir) = source::rustudio_suite_plugins_dir() else {
+        let Some(dir) = source::roblox_editor_suite_plugins_dir() else {
             return Vec::new();
         };
         self.load_bundled_dir(&dir)
     }
 
-    /// Snapshot of all discovered bundled Luau plugins in `rustudio_suite_plugins_dir()`,
+    /// Snapshot of all discovered bundled Luau plugins in `roblox_editor_suite_plugins_dir()`,
     /// paired with their live host state (used by Manage Plugins → Built-in Suite).
     pub fn bundled_suite_entries(&self) -> Vec<(String, String, std::path::PathBuf, bool, Vec<String>)> {
-        let Some(dir) = source::rustudio_suite_plugins_dir() else {
+        let Some(dir) = source::roblox_editor_suite_plugins_dir() else {
             return Vec::new();
         };
         let Ok(sources) = source::bundled_dir_order(&dir) else {
@@ -622,7 +622,7 @@ impl PluginHost {
                 let path = src.path()?.to_path_buf();
                 let plugin_id = src.plugin_name();
                 let display = plugin_id
-                    .strip_prefix("rustudio_")
+                    .strip_prefix("roblox_editor_")
                     .unwrap_or(&plugin_id)
                     .to_string();
                 let live = self
@@ -709,7 +709,7 @@ impl PluginHost {
     /// Synchronizes loaded native Rust built-in plugins against `choices`.
     pub fn sync_native_builtins(
         &mut self,
-        choices: rustudio_core::rustudio_settings::BuiltinToolChoices,
+        choices: roblox_editor_core::roblox_editor_settings::BuiltinToolChoices,
         ctx: Option<&mut native::NativeHostCtx<'_>>,
     ) {
         let next = &mut self.next;
@@ -824,9 +824,9 @@ impl PluginHost {
     pub fn take_edit_audio_requests(
         &mut self,
     ) -> (
-        Vec<(Ref, rustudio_engine::runtime::ext::SoundCmd)>,
+        Vec<(Ref, roblox_editor_engine::runtime::ext::SoundCmd)>,
         Vec<(Ref, f64)>,
-        Option<(u32, Option<rustudio_core::math::Xform>, Option<Ref>)>,
+        Option<(u32, Option<roblox_editor_core::math::Xform>, Option<Ref>)>,
     ) {
         let Some(w) = self.edit.as_mut().and_then(|e| e.world.as_mut()) else {
             return (Vec::new(), Vec::new(), None);
@@ -843,7 +843,7 @@ impl PluginHost {
     pub fn deliver_edit_audio_events(
         &mut self,
         doc: &mut Document,
-        events: &rustudio_player::edit_audio::EditAudioEvents,
+        events: &roblox_editor_player::edit_audio::EditAudioEvents,
     ) {
         if self.edit.is_none() || events.is_empty() {
             return;
@@ -851,10 +851,10 @@ impl PluginHost {
         let _ = self.with_edit(doc, |rt| {
             let lua = &rt.lua;
             for r in &events.unloaded {
-                let _ = rustudio_engine::runtime::domains::media::clear_sound_asset(lua, *r);
+                let _ = roblox_editor_engine::runtime::domains::media::clear_sound_asset(lua, *r);
             }
             for (r, id, len) in &events.loaded {
-                if let Ok(mut w) = rustudio_engine::runtime::world(lua) {
+                if let Ok(mut w) = roblox_editor_engine::runtime::world(lua) {
                     w.input.sound_len.insert(*r, *len);
                     let class = w.d().class_of(*r);
                     match class.as_deref() {
@@ -951,10 +951,10 @@ impl PluginHost {
         let pending = self.sync.take(doc);
         w.doc = Some(std::mem::replace(doc, Document::placeholder()));
         // (the plugins' GUI channel: widgets_ui.rs)
-        let _ch = rustudio_engine::gui::share_channel(1);
+        let _ch = roblox_editor_engine::gui::share_channel(1);
         e.rt.enter(w);
         let lent = pending.fire(&e.rt);
-        if let Ok(mut w) = rustudio_engine::runtime::world(&e.rt.lua) {
+        if let Ok(mut w) = roblox_editor_engine::runtime::world(&e.rt.lua) {
             for r in lent {
                 w.orphans.remove(&r);
             }
@@ -992,7 +992,7 @@ impl PluginHost {
         if self.edit.as_ref().is_some_and(|e| !e.bound) {
             studio_place_name(doc);
             let bound = self
-                .with_edit(doc, |rt| rt.bind_globals().and_then(|_| edit_loadstring(rt)).map_err(|e| rustudio_engine::runtime::describe_error(&e)))
+                .with_edit(doc, |rt| rt.bind_globals().and_then(|_| edit_loadstring(rt)).map_err(|e| roblox_editor_engine::runtime::describe_error(&e)))
                 .ok_or("The edit DataModel's runtime is busy")?;
             bound?;
             if let Some(e) = self.edit.as_mut() {
@@ -1035,7 +1035,7 @@ impl PluginHost {
                     builtin_lazy::WakeOn::SelectionClass(cls) => doc
                         .selection
                         .iter()
-                        .any(|r| doc.class_of(*r).is_some_and(|c| rustudio_core::doc::is_a(&c, cls))),
+                        .any(|r| doc.class_of(*r).is_some_and(|c| roblox_editor_core::doc::is_a(&c, cls))),
                     _ => false,
                 });
                 if hit {
@@ -1110,15 +1110,15 @@ impl PluginHost {
         let pending_triggers = &mut self.pending_triggers;
         let e = self.edit.as_mut().expect("edit vm");
         let Some(mut w) = e.world.take() else { return };
-        let _ch = rustudio_engine::gui::share_channel(1);
+        let _ch = roblox_editor_engine::gui::share_channel(1);
         w.realtime = realtime;
-        w.signal_mode = rustudio_engine::runtime::signal_timing::SignalMode::of(doc);
+        w.signal_mode = roblox_editor_engine::runtime::signal_timing::SignalMode::of(doc);
         w.doc = Some(std::mem::replace(doc, Document::placeholder()));
         e.rt.enter(w);
         if !e.bound {
             e.bound = true;
             if let Err(err) = e.rt.bind_globals().and_then(|_| edit_loadstring(&e.rt)) {
-                log.push((Level::Error, rustudio_engine::runtime::describe_error(&err)));
+                log.push((Level::Error, roblox_editor_engine::runtime::describe_error(&err)));
             }
         }
         let lent = pending.fire(&e.rt);
@@ -1215,7 +1215,7 @@ impl PluginHost {
         // A selected instance a plugin destroyed or unparented leaves the
         // selection, and SelectionChanged fires (Studio: Destroy of a
         // selected part fires once).
-        if let Ok(mut w) = rustudio_engine::runtime::world(&e.rt.lua) {
+        if let Ok(mut w) = roblox_editor_engine::runtime::world(&e.rt.lua) {
             let d = w.d();
             let root = d.dom.root_ref();
             let keep: Vec<_> = d.selection.iter().copied().filter(|r| d.is_ancestor(root, *r)).collect();
@@ -1231,7 +1231,7 @@ impl PluginHost {
         // Selection:Set / Add / Remove of this frame, after the callers yielded.
         let fires = vm::vm(&e.rt.lua).map(|mut v| std::mem::take(&mut v.selection_fires)).unwrap_or_default();
         if !fires.is_empty() {
-            let sel = rustudio_engine::runtime::world(&e.rt.lua).ok().and_then(|w| {
+            let sel = roblox_editor_engine::runtime::world(&e.rt.lua).ok().and_then(|w| {
                 let d = w.d();
                 d.find_child(d.dom.root_ref(), "Selection")
             });
@@ -1243,11 +1243,11 @@ impl PluginHost {
                 e.rt.dispatch();
             }
         }
-        // The person switched rustudio's theme: settings().Studio.ThemeChanged.
+        // The person switched Roblox editor's theme: settings().Studio.ThemeChanged.
         match crate::plugin_host::api::theme::watch_theme(&e.rt.lua) {
             Ok(true) => e.rt.dispatch(),
             Ok(false) => {}
-            Err(err) => log.push((Level::Error, rustudio_engine::runtime::describe_error(&err))),
+            Err(err) => log.push((Level::Error, roblox_editor_engine::runtime::describe_error(&err))),
         }
         // Source writes that waited for a script-injection prompt.
         if permissions::retry_source_writes(&e.rt.lua) {
@@ -1256,26 +1256,26 @@ impl PluginHost {
         match crate::plugin_host::api::script_editor::fire_events(&e.rt.lua) {
             Ok(true) => e.rt.dispatch(),
             Ok(false) => {}
-            Err(err) => log.push((Level::Error, rustudio_engine::runtime::describe_error(&err))),
+            Err(err) => log.push((Level::Error, roblox_editor_engine::runtime::describe_error(&err))),
         }
         match crate::plugin_host::api::studio::apply_pending_tool(&e.rt.lua) {
             Ok(true) => e.rt.dispatch(),
             Ok(false) => {}
-            Err(err) => log.push((Level::Error, rustudio_engine::runtime::describe_error(&err))),
+            Err(err) => log.push((Level::Error, roblox_editor_engine::runtime::describe_error(&err))),
         }
         // ChangeHistoryService's OnUndo / OnRedo / recording events of this
         // frame (plugins' and the editor's Ctrl+Z), after the callers yielded.
         match crate::plugin_host::api::history::fire_events(&e.rt.lua) {
             Ok(true) => e.rt.dispatch(),
             Ok(false) => {}
-            Err(err) => log.push((Level::Error, rustudio_engine::runtime::describe_error(&err))),
+            Err(err) => log.push((Level::Error, roblox_editor_engine::runtime::describe_error(&err))),
         }
         // Instances the editor removed stay lent (in the document,
         // parentless): Studio's deleted instances are still there for a
         // plugin holding them (Parent nil, properties readable); undo / redo
         // take them from there (doc.rs), and the change history pins them.
         let lent: Vec<_> = lent.into_iter().chain(crate::plugin_host::api::history::take_lent(&e.rt.lua)).collect();
-        if let Ok(mut w) = rustudio_engine::runtime::world(&e.rt.lua) {
+        if let Ok(mut w) = roblox_editor_engine::runtime::world(&e.rt.lua) {
             for r in lent {
                 w.orphans.remove(&r);
             }
@@ -1286,12 +1286,12 @@ impl PluginHost {
             e.gc_t = 0.0;
             let mut pins = vm::pinned(&e.rt.lua);
             // (What the change history can still bring back stays.)
-            if let Ok(w) = rustudio_engine::runtime::world(&e.rt.lua) {
+            if let Ok(w) = roblox_editor_engine::runtime::world(&e.rt.lua) {
                 pins.extend(w.d().history_refs());
             }
-            e.rt.collect(&|r| pins.contains(&r), rustudio_core::mech::GC_BUDGET);
+            e.rt.collect(&|r| pins.contains(&r), roblox_editor_core::mech::GC_BUDGET);
         }
-        let gc_busy = rustudio_engine::runtime::world(&e.rt.lua).is_ok_and(|w| w.gc_busy);
+        let gc_busy = roblox_editor_engine::runtime::world(&e.rt.lua).is_ok_and(|w| w.gc_busy);
         if gc_busy || gc_due {
             e.rt.gc_step(if gc_due && !gc_busy { 2.0 } else { dt });
         }
@@ -1368,7 +1368,7 @@ fn load_play_plugins(rt: &Runtime, specs: impl IntoIterator<Item = vm::LoadSpec>
     let mut any = false;
     for spec in specs {
         if let Err(e) = vm::load(rt, &spec) {
-            if let Ok(mut w) = rustudio_engine::runtime::world(&rt.lua) {
+            if let Ok(mut w) = roblox_editor_engine::runtime::world(&rt.lua) {
                 w.output.push((Level::Error, format!("Plugin {} failed to load: {e}", spec.name)));
             }
         }
@@ -1406,8 +1406,8 @@ impl crate::game::GameHost for PlayPlugins {
 
     fn keep_play_layout(
         &self,
-        old: &std::collections::HashMap<Ref, rustudio_engine::gui::GuiBox>,
-        new: &mut std::collections::HashMap<Ref, rustudio_engine::gui::GuiBox>,
+        old: &std::collections::HashMap<Ref, roblox_editor_engine::gui::GuiBox>,
+        new: &mut std::collections::HashMap<Ref, roblox_editor_engine::gui::GuiBox>,
     ) {
         widgets_ui::keep_play_layout(old, new);
     }
@@ -1421,7 +1421,7 @@ impl crate::game::GameHost for PlayPlugins {
             all[play_side_index(side)] = game.with_play_side(side, |rt, _, _| {
                 let widgets = rt.lua.app_data_ref::<vm::PluginVm>()
                     .map(|v| v.ui.clone()).unwrap_or_default();
-                let ribbon = rustudio_engine::runtime::world(&rt.lua)
+                let ribbon = roblox_editor_engine::runtime::world(&rt.lua)
                     .map(|w| ui_ribbon::snapshot(&rt.lua, w.d())).unwrap_or_default();
                 PlayUi { widgets, ribbon }
             }).unwrap_or_default();
@@ -1461,20 +1461,20 @@ fn edit_loadstring(rt: &Runtime) -> mlua::Result<()> {
     let lua = &rt.lua;
     let f = lua.create_function(|lua, (src, name): (mlua::String, Option<String>)| {
         if !matches!(
-            rustudio_engine::runtime::security::current(lua),
-            rustudio_engine::runtime::security::PLUGIN_IDENT | rustudio_engine::runtime::security::BUILTIN_PLUGIN
+            roblox_editor_engine::runtime::security::current(lua),
+            roblox_editor_engine::runtime::security::PLUGIN_IDENT | roblox_editor_engine::runtime::security::BUILTIN_PLUGIN
         ) {
             return Err(mlua::Error::runtime("loadstring() is not available"));
         }
         let src = src.to_str()?.to_string();
-        let env = rustudio_engine::globals_parity::new_privileged_env(lua, None)?;
+        let env = roblox_editor_engine::globals_parity::new_privileged_env(lua, None)?;
         let chunk = lua.load(&src).set_name(name.unwrap_or_else(|| src.clone())).set_environment(env);
         match chunk.into_function() {
             Ok(f) => Ok((Value::Function(f), Value::Nil)),
-            Err(e) => Ok((Value::Nil, Value::String(lua.create_string(rustudio_engine::runtime::describe_error(&e))?))),
+            Err(e) => Ok((Value::Nil, Value::String(lua.create_string(roblox_editor_engine::runtime::describe_error(&e))?))),
         }
     })?;
-    let shared: mlua::Table = lua.named_registry_value("rustudio_shared")?;
+    let shared: mlua::Table = lua.named_registry_value("roblox_editor_shared")?;
     shared.raw_set("loadstring", f.clone())?;
     lua.globals().raw_set("loadstring", f)?;
     Ok(())
@@ -1482,7 +1482,7 @@ fn edit_loadstring(rt: &Runtime) -> mlua::Result<()> {
 
 fn new_vm(mode: RunMode) -> Result<(Runtime, World), String> {
     let rt = crate::studio_hooks::new_runtime()?;
-    rt.install_side().map_err(|e| rustudio_engine::runtime::describe_error(&e))?;
+    rt.install_side().map_err(|e| roblox_editor_engine::runtime::describe_error(&e))?;
     vm::install(&rt.lua);
     let mut w = World::new(Document::empty(), mode);
     w.doc = None;
@@ -1509,7 +1509,7 @@ fn run_load(rt: &Runtime, specs: &mut [Spec], id: PluginId, log: &mut Vec<(Level
         };
         let asset_id = s.source.asset_id();
         let settings_key = s.source.settings_key();
-        let identity = rustudio_engine::runtime::security::BUILTIN_PLUGIN;
+        let identity = roblox_editor_engine::runtime::security::BUILTIN_PLUGIN;
         match (Arc::try_unwrap(model.dom), Arc::try_unwrap(model.bytecode)) {
             (Ok(dom), Ok(bytecode)) => {
                 vm::load_owned(rt, s.id, &s.name, asset_id, &settings_key, identity, true, dom, bytecode)
@@ -1627,7 +1627,7 @@ fn resolve_deferred_trigger(
             let items = vm::vm(&rt.lua).map(|v| v.ui.clone()).unwrap_or_default();
             let live_hit = items.iter().any(|u| {
                 matches!(&u.kind, UiKind::Action { id, .. } if id == a)
-                    || rustudio_engine::runtime::world(&rt.lua).is_ok_and(|w| {
+                    || roblox_editor_engine::runtime::world(&rt.lua).is_ok_and(|w| {
                         matches!(
                             w.d().prop(u.r, "ActionId"),
                             Some(rbx_dom_weak::types::Variant::String(s)) if s == *a
@@ -1669,7 +1669,7 @@ fn flush_pending_triggers(
             PendingTrigger::Button { plugin, toolbar, id, event, frames_left } => {
                 // If loading already opened a widget for this plugin, don't
                 // toggle it back off with a second Click.
-                let already_open = rustudio_engine::runtime::world(&rt.lua).is_ok_and(|w| {
+                let already_open = roblox_editor_engine::runtime::world(&rt.lua).is_ok_and(|w| {
                     let d = w.d();
                     items.iter().any(|u| {
                         u.plugin == *plugin
@@ -1695,7 +1695,7 @@ fn flush_pending_triggers(
                     match btn_ref {
                         Some(r) => {
                             let listening =
-                                rustudio_engine::runtime::world(&rt.lua).is_ok_and(|w| w.listening.contains(&r));
+                                roblox_editor_engine::runtime::world(&rt.lua).is_ok_and(|w| w.listening.contains(&r));
                             if listening || *frames_left == 0 {
                                 rt.fire(r, event, vec![]);
                                 rt.dispatch();
@@ -1725,7 +1725,7 @@ fn flush_pending_triggers(
                     .find(|u| {
                         u.plugin == *plugin
                             && (matches!(&u.kind, UiKind::Action { id: aid, .. } if aid == id)
-                                || rustudio_engine::runtime::world(&rt.lua).is_ok_and(|w| {
+                                || roblox_editor_engine::runtime::world(&rt.lua).is_ok_and(|w| {
                                     matches!(
                                         w.d().prop(u.r, "ActionId"),
                                         Some(rbx_dom_weak::types::Variant::String(s)) if s == *id
@@ -1736,7 +1736,7 @@ fn flush_pending_triggers(
                 match act_ref {
                     Some(r) => {
                         let listening =
-                            rustudio_engine::runtime::world(&rt.lua).is_ok_and(|w| w.listening.contains(&r));
+                            roblox_editor_engine::runtime::world(&rt.lua).is_ok_and(|w| w.listening.contains(&r));
                         if listening || *frames_left == 0 {
                             rt.fire(r, "Triggered", vec![]);
                             rt.dispatch();
@@ -1777,7 +1777,7 @@ fn fire_trigger(rt: &Runtime, t: &Trigger, log: &mut Vec<(Level, String)>) {
         })
     };
     if let Trigger::Menu(choice) = t {
-        let answered = match rustudio_engine::runtime::world(&rt.lua) {
+        let answered = match roblox_editor_engine::runtime::world(&rt.lua) {
             Ok(w) => crate::plugin_host::api::menus::answer_top(&rt.lua, w.d(), choice),
             Err(_) => false,
         };
@@ -1790,17 +1790,17 @@ fn fire_trigger(rt: &Runtime, t: &Trigger, log: &mut Vec<(Level, String)>) {
         let root = vm::vm(&rt.lua).and_then(|v| v.by_id(*id).map(|p| p.root));
         if let Some(root) = root {
             if let Err(e) = crate::plugin_host::api::deactivate(&rt.lua, root) {
-                log.push((Level::Error, rustudio_engine::runtime::describe_error(&e)));
+                log.push((Level::Error, roblox_editor_engine::runtime::describe_error(&e)));
             }
             rt.dispatch();
         }
         return;
     }
     if let Trigger::Fire(r, ev) = t {
-        // RUSTUDIO_PLUGIN_TRACE: each UI fire and whether anything listens
+        // ROBLOX_EDITOR_PLUGIN_TRACE: each UI fire and whether anything listens
         // on the object (checks/plugins/ui/check.py's corpus clicks).
-        if std::env::var_os("RUSTUDIO_PLUGIN_TRACE").is_some() {
-            let listening = rustudio_engine::runtime::world(&rt.lua).is_ok_and(|w| w.listening.contains(r));
+        if std::env::var_os("ROBLOX_EDITOR_PLUGIN_TRACE").is_some() {
+            let listening = roblox_editor_engine::runtime::world(&rt.lua).is_ok_and(|w| w.listening.contains(r));
             log.push((Level::Info, format!("plugin-ui: {ev} {r:?} listening {listening}")));
         }
         rt.fire(*r, ev, vec![]);
@@ -1822,7 +1822,7 @@ fn fire_trigger(rt: &Runtime, t: &Trigger, log: &mut Vec<(Level, String)>) {
             .iter()
             .find(|u| {
                 matches!(&u.kind, UiKind::Action { id, .. } if id == a)
-                    || rustudio_engine::runtime::world(&rt.lua).is_ok_and(|w| {
+                    || roblox_editor_engine::runtime::world(&rt.lua).is_ok_and(|w| {
                         matches!(w.d().prop(u.r, "ActionId"), Some(rbx_dom_weak::types::Variant::String(s)) if s == *a)
                     })
             })

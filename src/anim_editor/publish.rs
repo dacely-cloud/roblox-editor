@@ -1,4 +1,4 @@
-//! Publish-to-Roblox backend for Rustudio's native Animation Editor.
+//! Publish-to-Roblox backend for Roblox editor's native Animation Editor.
 //!
 //! Uploads serialized `KeyframeSequence` / `CurveAnimation` `.rbxm` clips to
 //! Roblox via `CloudApi::upload_asset_ex` (`assetType: "Animation"`,
@@ -9,12 +9,12 @@
 use std::collections::HashMap;
 use std::sync::mpsc::Sender;
 
-use rustudio_account::cloud::{AssetUploadRequest, UploadedAsset};
+use roblox_editor_account::cloud::{AssetUploadRequest, UploadedAsset};
 #[cfg(not(target_arch = "wasm32"))]
-use rustudio_account::{AccountConfig, Client};
-use rustudio_account::{CloudApi, Endpoints, Session};
+use roblox_editor_account::{AccountConfig, Client};
+use roblox_editor_account::{CloudApi, Endpoints, Session};
 #[cfg(not(target_arch = "wasm32"))]
-use rustudio_core::assets::AssetRef;
+use roblox_editor_core::assets::AssetRef;
 
 /// A creator entry in the Publish to Roblox dialog (`Me` or a Roblox Group).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,7 +66,7 @@ pub fn parse_animation_asset_id(text: &str) -> Option<u64> {
     if let Ok(id) = trimmed.parse::<u64>() {
         return (id > 0).then_some(id);
     }
-    if let Some(a) = rustudio_core::assets::asset_ref(trimmed) {
+    if let Some(a) = roblox_editor_core::assets::asset_ref(trimmed) {
         return (a.id > 0).then_some(a.id);
     }
     for marker in ["/asset/", "/library/", "/catalog/", "?id=", "&id="] {
@@ -85,7 +85,7 @@ pub fn parse_animation_asset_id(text: &str) -> Option<u64> {
 
 /// Non-blocking label for the currently signed-in account, if any.
 pub fn default_creator_label() -> Option<String> {
-    let shared = rustudio_core::assets::session_client()?;
+    let shared = roblox_editor_core::assets::session_client()?;
     let guard = shared.lock().ok()?;
     let client = guard.as_ref()?;
     let p = &client.session.profile;
@@ -103,7 +103,7 @@ fn format_me_label(display_name: &str, name: &str) -> String {
 }
 
 fn open_session() -> Result<Session, String> {
-    if let Some(shared) = rustudio_core::assets::session_client() {
+    if let Some(shared) = roblox_editor_core::assets::session_client() {
         if let Ok(guard) = shared.lock() {
             if let Some(client) = guard.as_ref() {
                 return Ok(client.session.downloader());
@@ -116,7 +116,7 @@ fn open_session() -> Result<Session, String> {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        if std::env::var_os("RUSTUDIO_NO_SESSION").is_some() {
+        if std::env::var_os("ROBLOX_EDITOR_NO_SESSION").is_some() {
             return Err("Sign in to your Roblox account to publish animations.".into());
         }
         let config = AccountConfig::load().map_err(|e| e.0)?;
@@ -272,12 +272,12 @@ pub async fn upload_animation_async(
         })
         .await
         .map_err(|e| e.0)?;
-    rustudio_core::studio_vfs::insert_rbx_asset(
+    roblox_editor_core::studio_vfs::insert_rbx_asset(
         out.asset_id,
         std::sync::Arc::new(req.rbxm_bytes.clone()),
     );
-    rustudio_core::assets::forget_refusals();
-    rustudio_core::assets::content_track(&format!("rbxassetid://{}", out.asset_id), 2);
+    roblox_editor_core::assets::forget_refusals();
+    roblox_editor_core::assets::content_track(&format!("rbxassetid://{}", out.asset_id), 2);
     Ok(out)
 }
 
@@ -409,7 +409,7 @@ pub fn upload_animation_with(
         })
         .map_err(|e| e.0)?;
 
-    let cache_path = rustudio_core::assets::cache_path(AssetRef {
+    let cache_path = roblox_editor_core::assets::cache_path(AssetRef {
         id: out.asset_id,
         version: None,
     });
@@ -417,8 +417,8 @@ pub fn upload_animation_with(
         let _ = std::fs::create_dir_all(parent);
     }
     if std::fs::write(&cache_path, &req.rbxm_bytes).is_ok() {
-        rustudio_core::assets::forget_refusals();
-        rustudio_core::assets::content_track(&format!("rbxassetid://{}", out.asset_id), 2);
+        roblox_editor_core::assets::forget_refusals();
+        roblox_editor_core::assets::content_track(&format!("rbxassetid://{}", out.asset_id), 2);
     }
     Ok(out)
 }
@@ -540,8 +540,8 @@ pub fn download_animation_bytes(asset_id: u64) -> Result<Vec<u8>, String> {
     if asset_id == 0 {
         return Err("Enter a valid Roblox Animation ID.".into());
     }
-    rustudio_core::assets::forget_refusals();
-    rustudio_core::assets::public_cached(asset_id)
+    roblox_editor_core::assets::forget_refusals();
+    roblox_editor_core::assets::public_cached(asset_id)
         .map(|b| (*b).clone())
         .map_err(|e| format_import_error(asset_id, e))
 }
@@ -552,7 +552,7 @@ pub async fn download_animation_bytes_async(asset_id: u64) -> Result<Vec<u8>, St
     if asset_id == 0 {
         return Err("Enter a valid Roblox Animation ID.".into());
     }
-    if let Some(b) = rustudio_core::studio_vfs::read_rbx_asset(asset_id) {
+    if let Some(b) = roblox_editor_core::studio_vfs::read_rbx_asset(asset_id) {
         return Ok((*b).clone());
     }
     let res = match open_session() {
@@ -596,8 +596,8 @@ pub fn spawn_import_from_roblox(asset_id: u64, tx: Sender<PublishMsg>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rustudio_account::mock::{MockReply, MockServer};
-    use rustudio_account::{Cookie, Profile};
+    use roblox_editor_account::mock::{MockReply, MockServer};
+    use roblox_editor_account::{Cookie, Profile};
     use std::sync::{Arc, Mutex};
 
     fn mock_api(server: &MockServer) -> CloudApi {
@@ -677,7 +677,7 @@ mod tests {
         assert_eq!(created.revision_id, Some(1));
 
         // Verify local cache write-through.
-        let cached = std::fs::read(rustudio_core::assets::cache_path(AssetRef {
+        let cached = std::fs::read(roblox_editor_core::assets::cache_path(AssetRef {
             id: 99110011,
             version: None,
         }))

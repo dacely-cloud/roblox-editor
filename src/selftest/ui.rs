@@ -18,7 +18,7 @@ use rbx_dom_weak::InstanceBuilder;
 
 use super::{key, SelfTest, Step};
 use crate::app::Editor;
-use rustudio_engine::runtime::RunMode;
+use roblox_editor_engine::runtime::RunMode;
 use crate::studio_ui::{run_type_key, RunType};
 
 pub(super) struct UiTest {
@@ -170,7 +170,7 @@ impl SelfTest {
                 let m = Modifiers::COMMAND | Modifiers::SHIFT;
                 self.modifiers = m;
                 self.queue.push(Event::ModifiersChanged(m));
-                self.queue.push(Event::Paste("rustudio".into()));
+                self.queue.push(Event::Paste("roblox-editor".into()));
             }
             (102, 5) => {
                 self.modifiers = Modifiers::NONE;

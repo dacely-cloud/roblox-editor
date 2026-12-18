@@ -1229,7 +1229,7 @@ impl Prepared {
             .as_ref()
             .is_some_and(|r| r.dragged());
 
-        // rustudio patch: the wheel still scrolls while something is being
+        // Roblox editor patch: the wheel still scrolls while something is being
         // dragged (e.g. extending a text selection), as on Windows.
         let is_hovering_outer_rect = ui.rect_contains_pointer(outer_rect)
             || is_dragging_background;

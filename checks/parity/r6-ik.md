@@ -1,6 +1,6 @@
 # R6 controls in the Clip Editor
 
-This is a Rustudio extension for standard six-motor R6 characters. The
+This is a Roblox editor extension for standard six-motor R6 characters. The
 existing physical IK solver retains priority on rigs with authored constraints.
 
 Open **IK** beside **Curves**, then choose **Enable IK**. Drag a cyan circle

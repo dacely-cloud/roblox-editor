@@ -1,13 +1,13 @@
 # Nexa embedded playtest
 
-Dacely's fork builds a separate offline browser player from Rustudio's
-`Game`, Luau runtime and GPU renderer. The default `rustudio-web` feature
+Dacely's fork builds a separate offline browser player from Roblox editor's
+`Game`, Luau runtime and GPU renderer. The default `roblox-editor-web` feature
 continues to run the full editor. The preview build leaves out the editor,
 plugins, Studio account restoration, MCP, proxy and CDN boot sequence.
 
 ## Play controls
 
-Places use Rustudio's in-game UI in both players. Use Escape or the top-left
+Places use Roblox editor's in-game UI in both players. Use Escape or the top-left
 menu to resume, reset the character or leave Play. Tab toggles the player
 list. It opens by default in wide panels. The topbar chat starts collapsed,
 and chat stays in the offline simulation. Damage shows the health bar until
@@ -58,7 +58,7 @@ and no requests beyond the static files. Pass a binary conversion of
 `checks/nexa-preview/play.rbxlx` as its first argument to exercise .rbxl.
 
 Serve only `dist/preview/` at `/preview/` on a dedicated, cookieless origin.
-Set `VITE_RUSTUDIO_PREVIEW_ORIGIN` in the Nexa site build to that origin.
+Set `VITE_ROBLOX_EDITOR_PREVIEW_ORIGIN` in the Nexa site build to that origin.
 For development, `python3 -m http.server 4843 --bind 127.0.0.1 --directory dist`
 serves a local build. Use HTTPS in production. Keep the five files together
 when deploying, with JS module MIME types and `application/wasm` for the
@@ -166,7 +166,7 @@ click **Enable sound**. Stop and Restart end the current sounds and closing
 the frame releases its audio context. Run `node --test scripts/nexa-audio.test.mjs`
 to check playback and cleanup with a synthetic 512 Hz sound. Uncached remote content, Roblox CoreScript
 packs, Team Create, uploads, account services and publishing are unavailable.
-Use an authorized Studio connection for online operations. Rustudio's
+Use an authorized Studio connection for online operations. Roblox editor's
 [engine compatibility limits](ENGINE-GAPS.md) apply.
 
 ## Authorized asset previews
@@ -278,7 +278,7 @@ or model with its matching rig.
 
 ## Native desktop player
 
-Run `cargo build --locked --release -p rustudio-player --bin nexa-player` on
+Run `cargo build --locked --release -p roblox-editor-player --bin nexa-player` on
 the installer target. The desktop shell starts the executable with no arguments,
 a private working directory and a fresh profile. It writes a little-endian
 unsigned 32-bit word followed by the document bytes to stdin. The high bit

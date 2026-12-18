@@ -17,17 +17,17 @@ use crate::app::Editor;
 impl Editor {
     /// Once a frame (panel shown or not): session, worker replies, inserts.
     pub fn toolbox_tick(&mut self, ctx: &egui::Context) {
-        let t0 = rustudio_core::time::Instant::now();
+        let t0 = roblox_editor_core::time::Instant::now();
         #[cfg(target_arch = "wasm32")]
         self.toolbox.pool.set_ctx(ctx);
         // The account's client is locked by its own jobs (sign-in, avatar):
         // never wait for it here, and look at most twice a second.
         if self.toolbox.ui.session_checked.is_none_or(|t| t.elapsed().as_millis() > 500) {
-            self.toolbox.ui.session_checked = Some(rustudio_core::time::Instant::now());
+            self.toolbox.ui.session_checked = Some(roblox_editor_core::time::Instant::now());
             if let Some(c) = self.game.account.shared_client() {
                 let got = c.try_lock().ok().map(|g| g.as_ref().map(|c| (c.session.downloader(), c.user_id())));
                 if let Some(s) = got {
-                    self.toolbox.set_session(s.filter(|_| std::env::var_os("RUSTUDIO_NO_SESSION").is_none()));
+                    self.toolbox.set_session(s.filter(|_| std::env::var_os("ROBLOX_EDITOR_NO_SESSION").is_none()));
                 }
             } else {
                 self.toolbox.set_session(None);
@@ -118,7 +118,7 @@ impl Editor {
         // Questions first (Studio's dialogs), then the insert.
         if let Prepared::Model { scripts, .. } = &ready.prepared {
             let mine = ready.asset.creator.id != 0 && ready.asset.creator.id == self.toolbox.user_id && ready.asset.creator.kind != 2;
-            if *scripts > 0 && !mine && std::env::var_os("RUSTUDIO_TOOLBOX_NO_SCRIPT_PROMPT").is_none() {
+            if *scripts > 0 && !mine && std::env::var_os("ROBLOX_EDITOR_TOOLBOX_NO_SCRIPT_PROMPT").is_none() {
                 let count = *scripts;
                 if let Some(Ask::Scripts { ready: prev, .. } | Ask::ToolHome { ready: prev }) =
                     self.toolbox.ask.replace(Ask::Scripts { ready, count })
@@ -245,7 +245,7 @@ impl Editor {
                     let mut cleared = self.game.assets.retry_ids(&retry_ids);
                     cleared |= self.game.textures.retry_ids(&retry_ids);
                     for &pack in &retry_packs {
-                        cleared |= rustudio_render::matpack::retry_surface_appearance_pack(pack);
+                        cleared |= roblox_editor_render::matpack::retry_surface_appearance_pack(pack);
                     }
                     if cleared {
                         self.game.asset_gen += 1;
@@ -508,7 +508,7 @@ impl Editor {
             // at most `secs` of wall time.
             if self.toolbox.ask.is_none() {
                 let at = self.harness.run.unheld_now();
-                let deadline = rustudio_core::time::Instant::now() + std::time::Duration::from_secs_f32(secs.max(0.0));
+                let deadline = roblox_editor_core::time::Instant::now() + std::time::Duration::from_secs_f32(secs.max(0.0));
                 self.toolbox.ui.await_ask = Some((at, self.harness.run.held, deadline, secs));
             } else {
                 self.toolbox_awaited(0.0);
@@ -757,7 +757,7 @@ impl Editor {
                 self.toolbox.ui.await_ask = None;
                 self.harness.run.held = before + waited;
                 self.toolbox_awaited(waited);
-            } else if rustudio_core::time::Instant::now() >= deadline {
+            } else if roblox_editor_core::time::Instant::now() >= deadline {
                 self.toolbox.ui.await_ask = None;
                 self.harness.run.held = before + waited;
                 let why = format!("await-ask: no prompt within {secs} s (wall clock)");
@@ -854,8 +854,8 @@ impl Editor {
         let hit = self.ray_distance(&ray).filter(|t| *t <= 2048.0).map(|t| ray.origin + ray.dir * t);
         let part = self.pick(rect, p, true);
         let face = part.and_then(|r| {
-            let xf = rustudio_render::scene::xform_of(&self.game.doc, r)?;
-            let size = rustudio_render::scene::vec3_of(self.game.doc.prop(r, "Size"))?;
+            let xf = roblox_editor_render::scene::xform_of(&self.game.doc, r)?;
+            let size = roblox_editor_render::scene::vec3_of(self.game.doc.prop(r, "Size"))?;
             Some(insert::face_of(&xf, size, hit?))
         });
         Target::Drop { at: hit, ray_origin: ray.origin, ray_dir: ray.dir, part, face }
@@ -875,9 +875,9 @@ impl Editor {
         };
         // Preview: a marker at the drop point (and the face for decals).
         let painter = ui.painter_at(rect);
-        painter.circle_stroke(p, 10.0, egui::Stroke::new(2.0, rustudio_engine::theme::select()));
+        painter.circle_stroke(p, 10.0, egui::Stroke::new(2.0, roblox_editor_engine::theme::select()));
         if let Some(a) = self.toolbox.asset(payload.0) {
-            painter.text(p + egui::vec2(14.0, -8.0), egui::Align2::LEFT_BOTTOM, &a.name, egui::FontId::proportional(12.0), rustudio_engine::theme::text());
+            painter.text(p + egui::vec2(14.0, -8.0), egui::Align2::LEFT_BOTTOM, &a.name, egui::FontId::proportional(12.0), roblox_editor_engine::theme::text());
         }
         let released = ui.ctx().input(|i| i.pointer.any_released() || !i.pointer.primary_down());
         if released || resp.dnd_release_payload::<ToolboxDrag>().is_some() {
@@ -1002,10 +1002,10 @@ impl Editor {
                     live.last_target = Some(target);
                 }
                 let painter = ui.painter_at(rect);
-                painter.circle_stroke(p, 10.0, egui::Stroke::new(2.0, rustudio_engine::theme::select()));
+                painter.circle_stroke(p, 10.0, egui::Stroke::new(2.0, roblox_editor_engine::theme::select()));
                 if let Some(a) = self.toolbox.asset(d.id) {
                     let text = if a.name.is_empty() { format!("Asset {}", d.id) } else { a.name.clone() };
-                    painter.text(p + egui::vec2(14.0, -8.0), egui::Align2::LEFT_BOTTOM, text, egui::FontId::proportional(12.0), rustudio_engine::theme::text());
+                    painter.text(p + egui::vec2(14.0, -8.0), egui::Align2::LEFT_BOTTOM, text, egui::FontId::proportional(12.0), roblox_editor_engine::theme::text());
                 }
             }
             self.toolbox_dragger_move(rect, p);
@@ -1086,7 +1086,7 @@ impl Editor {
                 let mut edits: Vec<(Ref, rbx_dom_weak::Ustr, Variant)> = Vec::new();
                 for r in world.iter().flat_map(|r| std::iter::once(*r).chain(self.game.doc.dom.descendants_of(*r).map(|i| i.referent()))) {
                     let Some(i) = self.game.doc.dom.get_by_ref(r) else { continue };
-                    let part = rustudio_core::doc::is_a(i.class.as_str(), "BasePart");
+                    let part = roblox_editor_core::doc::is_a(i.class.as_str(), "BasePart");
                     for key in ["CFrame", "WorldPivotData", "WorldPivot"] {
                         let name = rbx_dom_weak::ustr(key);
                         let new = match i.properties.get(&name) {
@@ -1133,18 +1133,18 @@ impl Editor {
         let label = if let Some((decal, parent0, face0)) = &d.face {
             if let Some(i) = self.game.doc.dom.get_by_ref(*decal) {
                 if i.parent() != *parent0 {
-                    changes.push(rustudio_core::doc::Change::Parent { r: *decal, old: *parent0, new: i.parent() });
+                    changes.push(roblox_editor_core::doc::Change::Parent { r: *decal, old: *parent0, new: i.parent() });
                 }
                 let face = self.game.doc.dom.get_by_ref(*decal).and_then(|i| i.properties.get(&rbx_dom_weak::ustr("Face")).cloned());
                 if face != *face0 {
-                    changes.push(rustudio_core::doc::Change::Prop { r: *decal, name: rbx_dom_weak::ustr("Face"), old: face0.clone(), new: face });
+                    changes.push(roblox_editor_core::doc::Change::Prop { r: *decal, name: rbx_dom_weak::ustr("Face"), old: face0.clone(), new: face });
                 }
             }
             "Drag Face Instance"
         } else {
             for (r, name, old) in &d.moved {
                 let new = self.game.doc.dom.get_by_ref(*r).and_then(|i| i.properties.get(name).cloned());
-                changes.push(rustudio_core::doc::Change::Prop { r: *r, name: *name, old: old.clone(), new });
+                changes.push(roblox_editor_core::doc::Change::Prop { r: *r, name: *name, old: old.clone(), new });
             }
             "End Freeform Drag"
         };
@@ -1181,14 +1181,14 @@ impl Editor {
 }
 
 /// `insert_boxes` without the instances being dragged.
-fn insert_boxes_except(doc: &rustudio_core::doc::Document, root: Ref, skip: &std::collections::HashSet<Ref>) -> Vec<(Vec3, Vec3)> {
+fn insert_boxes_except(doc: &roblox_editor_core::doc::Document, root: Ref, skip: &std::collections::HashSet<Ref>) -> Vec<(Vec3, Vec3)> {
     let mut out = Vec::new();
     for i in doc.dom.descendants_of(root) {
-        if skip.contains(&i.referent()) || !rustudio_core::doc::is_a(i.class.as_str(), "BasePart") || i.class.as_str() == "Terrain" {
+        if skip.contains(&i.referent()) || !roblox_editor_core::doc::is_a(i.class.as_str(), "BasePart") || i.class.as_str() == "Terrain" {
             continue;
         }
         let r = i.referent();
-        let (Some(xf), Some(size)) = (rustudio_render::scene::xform_of(doc, r), rustudio_render::scene::vec3_of(doc.prop(r, "Size"))) else { continue };
+        let (Some(xf), Some(size)) = (roblox_editor_render::scene::xform_of(doc, r), roblox_editor_render::scene::vec3_of(doc.prop(r, "Size"))) else { continue };
         if matches!(doc.prop(r, "CanCollide"), Some(Variant::Bool(false))) {
             continue;
         }
@@ -1212,7 +1212,7 @@ fn variant_text(v: &Variant) -> String {
 }
 
 /// AABBs of the parts under `root` (what an insert must not overlap).
-fn insert_boxes(doc: &rustudio_core::doc::Document, root: Ref) -> Vec<(Vec3, Vec3)> {
+fn insert_boxes(doc: &roblox_editor_core::doc::Document, root: Ref) -> Vec<(Vec3, Vec3)> {
     insert_boxes_except(doc, root, &std::collections::HashSet::new())
 }
 
@@ -1224,7 +1224,7 @@ mod tests {
 
     #[test]
     fn toolbox_skybox_insert_routes_lighting_and_overrides_existing_sky() {
-        let mut doc = rustudio_core::doc::Document::new_place();
+        let mut doc = roblox_editor_core::doc::Document::new_place();
         let root = doc.dom.root_ref();
         let ws = doc.workspace().unwrap();
         let lighting = doc.find_child(root, "Lighting").unwrap();
@@ -1246,7 +1246,7 @@ mod tests {
         );
 
         let ctx = egui::Context::default();
-        let mut app = crate::app::RustudioApp::new_in(
+        let mut app = crate::app::RobloxEditorApp::new_in(
             &ctx,
             None,
             None,
@@ -1257,8 +1257,8 @@ mod tests {
         app.ed.game.doc = doc;
         let ed = &mut app.ed;
         ed.toolbox.dry_run = true;
-        assert_eq!(rustudio_render::lighting::sky_faces(&ed.game.doc)[0], "rbxassetid://1001");
-        assert!((rustudio_render::lighting::atmosphere(&ed.game.doc).unwrap().offset - 0.25).abs() < 1e-5);
+        assert_eq!(roblox_editor_render::lighting::sky_faces(&ed.game.doc)[0], "rbxassetid://1001");
+        assert!((roblox_editor_render::lighting::atmosphere(&ed.game.doc).unwrap().offset - 0.25).abs() < 1e-5);
 
         // Build a Toolbox skybox asset like 7108851308 ("Aesthetic sky"):
         // Sky + renamed Atmosphere + BloomEffect + BlurEffect + ColorCorrectionEffect + SunRaysEffect + Clouds.
@@ -1320,11 +1320,11 @@ mod tests {
 
         // Lighting received Sky, Atmosphere, and all PostEffects; Terrain received Clouds.
         assert_eq!(
-            rustudio_render::lighting::sky_faces(&ed.game.doc)[0],
+            roblox_editor_render::lighting::sky_faces(&ed.game.doc)[0],
             "http://www.roblox.com/asset/?id=777777"
         );
-        assert!((rustudio_render::lighting::atmosphere(&ed.game.doc).unwrap().offset - 0.65).abs() < 1e-5);
-        let fx = rustudio_render::lighting::effects(&ed.game.doc, None);
+        assert!((roblox_editor_render::lighting::atmosphere(&ed.game.doc).unwrap().offset - 0.65).abs() < 1e-5);
+        let fx = roblox_editor_render::lighting::effects(&ed.game.doc, None);
         assert!(fx.bloom.is_some());
         assert!((fx.blur - 6.0).abs() < 1e-5);
         assert!(fx.cc.is_some());
@@ -1343,7 +1343,7 @@ mod tests {
 
         // Single undo restores the original Sky and Atmosphere cleanly.
         ed.undo();
-        assert_eq!(rustudio_render::lighting::sky_faces(&ed.game.doc)[0], "rbxassetid://1001");
-        assert!((rustudio_render::lighting::atmosphere(&ed.game.doc).unwrap().offset - 0.25).abs() < 1e-5);
+        assert_eq!(roblox_editor_render::lighting::sky_faces(&ed.game.doc)[0], "rbxassetid://1001");
+        assert!((roblox_editor_render::lighting::atmosphere(&ed.game.doc).unwrap().offset - 0.25).abs() < 1e-5);
     }
 }

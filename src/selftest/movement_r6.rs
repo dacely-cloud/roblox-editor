@@ -1,8 +1,8 @@
 //! Deterministic controller traces; no renderer, wall clock, assets or account.
 use std::{collections::HashSet, path::Path};
 use glam::Vec3;
-use rustudio_core::doc::{Document, new_part};
-use rustudio_physics::physics::{Physics, CharBody, HumShape};
+use roblox_editor_core::doc::{Document, new_part};
+use roblox_editor_physics::physics::{Physics, CharBody, HumShape};
 
 pub(super) fn run(dir: &Path) -> Result<String, String> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
@@ -53,8 +53,8 @@ pub(super) fn run(dir: &Path) -> Result<String, String> {
 mod tests {
     #[test]
     fn deterministic_r6_traces() {
-        let dir = std::env::var_os("RUSTUDIO_MOVEMENT_TRACE_DIR").map(std::path::PathBuf::from)
-            .unwrap_or_else(|| std::env::temp_dir().join("rustudio-movement-r6"));
+        let dir = std::env::var_os("ROBLOX_EDITOR_MOVEMENT_TRACE_DIR").map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("roblox-editor-movement-r6"));
         println!("{}", super::run(&dir).expect("R6 movement traces"));
     }
 }

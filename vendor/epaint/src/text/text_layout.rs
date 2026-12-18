@@ -82,10 +82,10 @@ struct Paragraph {
     /// In case of an empty paragraph ("\n"), use this as height.
     pub empty_paragraph_height: f32,
 
-    /// rustudio: next bidi run id within this paragraph.
+    /// Roblox editor: next bidi run id within this paragraph.
     pub next_bidi_run: u32,
 
-    /// rustudio: true when any glyph in this paragraph has `bidi_level > 0`.
+    /// Roblox editor: true when any glyph in this paragraph has `bidi_level > 0`.
     pub has_rtl: bool,
 }
 
@@ -110,7 +110,7 @@ pub fn layout(fonts: &mut FontsImpl, pixels_per_point: f32, job: Arc<LayoutJob>)
     layout_shaped(fonts, pixels_per_point, job, None)
 }
 
-/// rustudio: the sections of a job as shaped into paragraphs (before any
+/// Roblox editor: the sections of a job as shaped into paragraphs (before any
 /// wrapping), kept between layouts of the same text in the same fonts.
 /// Shaping reads the text, its sections, `break_on_newline` and the pixels
 /// per point, never the wrap: a TextScaled size search, or a canvas whose
@@ -301,11 +301,11 @@ struct ShapingContext {
     prev_cluster: Option<u32>,
     bidi_level: u8,
     bidi_run: u32,
-    /// rustudio: the section's [`TextFormat::outline`].
+    /// Roblox editor: the section's [`TextFormat::outline`].
     outline: Option<GlyphOutline>,
-    /// rustudio: the section's [`TextFormat::studio_advance`].
+    /// Roblox editor: the section's [`TextFormat::studio_advance`].
     studio_advance: Option<StudioAdvance>,
-    /// rustudio: the [`StudioAdvance`] state of the job, carried from
+    /// Roblox editor: the [`StudioAdvance`] state of the job, carried from
     /// section to section (`shape_sections`).
     studio_pen: i64,
 }
@@ -336,7 +336,7 @@ impl ShapingContext {
         }
     }
 
-    /// rustudio: a Studio glyph's advance in device px: the section's
+    /// Roblox editor: a Studio glyph's advance in device px: the section's
     /// [`TextFormat::studio_advance`], else FreeType's (`scale` is the
     /// face's `studio_y_scale`) rounded alone.
     fn studio_px(&mut self, nominal: i32, shaped: i32, scale: i64, units_per_em: i32) -> f32 {
@@ -364,7 +364,7 @@ struct TextRun {
     /// Byte range within the section text.
     byte_range: ByteRange,
 
-    /// rustudio: UAX #9 bidi embedding level (0 = LTR, odd = RTL).
+    /// Roblox editor: UAX #9 bidi embedding level (0 = LTR, odd = RTL).
     bidi_level: u8,
 }
 
@@ -1325,7 +1325,7 @@ fn halign_and_justify_row(
         return;
     }
 
-    // rustudio: a Studio text row is as wide as Roblox's line, which the line
+    // Roblox editor: a Studio text row is as wide as Roblox's line, which the line
     // breaker worked out (`line_break_studio`): whitespace a paragraph starts
     // with counts, trailing whitespace as Roblox's rules have it. It is placed
     // at that width as laid out. (A Roblox 0.747 client, RUR wrap-1x.json:
@@ -1853,7 +1853,7 @@ impl RowBreakCandidates {
 /// need script-aware splitting once RTL/bidi support is added.
 ///
 /// Results are appended to `out` (which is cleared first) to allow
-/// rustudio: whether a grapheme cluster explicitly requests color emoji
+/// Roblox editor: whether a grapheme cluster explicitly requests color emoji
 /// presentation (Variation Selector-16, Keycap sequence, Regional Indicator
 /// flag, or ZWJ emoji sequence).
 #[inline]
@@ -1961,7 +1961,7 @@ fn shape_text(
     }
     buffer.guess_segment_properties();
 
-    // (the plan `shape` would build, kept on the face: rustudio)
+    // (the plan `shape` would build, kept on the face: Roblox editor)
     let plan = font_face.shape_plan(&shaper, instance.as_ref(), &buffer);
     shaper.shape(buffer, harfrust::ShapeOptions::new().plan(plan.as_deref()))
 }

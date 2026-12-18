@@ -5,7 +5,7 @@ use rbx_dom_weak::{
     ustr,
 };
 use rbx_reflection::{DataType, PropertyKind, PropertySerialization, PropertyTag};
-use rustudio_core::{
+use roblox_editor_core::{
     doc::{db, is_a, Document},
     mech, project_values,
 };

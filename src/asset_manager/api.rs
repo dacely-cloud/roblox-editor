@@ -4,8 +4,8 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use rustudio_account::cloud::{AssetUploadRequest, CloudApi, CloudPlace, Endpoints, UploadedAsset};
-use rustudio_account::session::Session;
+use roblox_editor_account::cloud::{AssetUploadRequest, CloudApi, CloudPlace, Endpoints, UploadedAsset};
+use roblox_editor_account::session::Session;
 
 use super::{AssetEntry, AssetKind, ImportItem, ImportStatus};
 #[cfg(not(target_arch = "wasm32"))]
@@ -403,7 +403,7 @@ pub fn extract_dom_asset_ids(dom: &rbx_dom_weak::WeakDom) -> (Vec<u64>, Vec<u64>
                 _ => None,
             };
             let Some(uri) = uri else { continue };
-            let Some(a) = rustudio_core::assets::asset_ref(uri) else { continue };
+            let Some(a) = roblox_editor_core::assets::asset_ref(uri) else { continue };
             if a.id != 0 {
                 if !ids.contains(&a.id) {
                     ids.push(a.id);

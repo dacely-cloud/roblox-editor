@@ -49,23 +49,23 @@ jobs:
       - name: Verify bundle
         run: |
           if [ "${{ inputs.target }}" = "simulator" ]; then
-            file target/ios/Rustudio-sim.app/Rustudio | grep -q 'arm64'
-            test -f target/ios/Rustudio-sim.app/api-dump.json
-            test -f target/ios/Rustudio-sim.app/Info.plist
-            (cd target/ios && ditto -c -k --keepParent Rustudio-sim.app rustudio-ios-sim.zip)
+            file target/ios/Roblox editor-sim.app/Roblox editor | grep -q 'arm64'
+            test -f target/ios/Roblox editor-sim.app/api-dump.json
+            test -f target/ios/Roblox editor-sim.app/Info.plist
+            (cd target/ios && ditto -c -k --keepParent Roblox editor-sim.app roblox-editor-ios-sim.zip)
           else
-            IPA=$(ls target/ios/rustudio-*-ios.ipa | head -n 1)
+            IPA=$(ls target/ios/roblox-editor-*-ios.ipa | head -n 1)
             test -f "$IPA"
-            unzip -l "$IPA" | grep -q 'Payload/Rustudio.app/Rustudio'
-            unzip -l "$IPA" | grep -q 'Payload/Rustudio.app/api-dump.json'
-            unzip -l "$IPA" | grep -q 'Payload/Rustudio.app/Info.plist'
-            PLIST=$(unzip -p "$IPA" Payload/Rustudio.app/Info.plist | plutil -p -)
+            unzip -l "$IPA" | grep -q 'Payload/Roblox editor.app/Roblox editor'
+            unzip -l "$IPA" | grep -q 'Payload/Roblox editor.app/api-dump.json'
+            unzip -l "$IPA" | grep -q 'Payload/Roblox editor.app/Info.plist'
+            PLIST=$(unzip -p "$IPA" Payload/Roblox editor.app/Info.plist | plutil -p -)
             echo "$PLIST" | grep -q 'UILaunchStoryboardName'
             echo "$PLIST" | grep -q 'UIFileSharingEnabled'
           fi
 
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ inputs.target == 'simulator' && 'rustudio-ios-simulator' || 'rustudio-ios-ipa' }}
-          path: ${{ inputs.target == 'simulator' && 'target/ios/rustudio-ios-sim.zip' || 'target/ios/rustudio-*-ios.ipa' }}
+          name: ${{ inputs.target == 'simulator' && 'roblox-editor-ios-simulator' || 'roblox-editor-ios-ipa' }}
+          path: ${{ inputs.target == 'simulator' && 'target/ios/roblox-editor-ios-sim.zip' || 'target/ios/roblox-editor-*-ios.ipa' }}
           retention-days: 14

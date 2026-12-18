@@ -13,13 +13,13 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use egui::{Align, Align2, Context, Id, Layout, RichText, Stroke, Vec2};
 use rbx_dom_weak::types::Ref;
 
-use rustudio_account::cloud::{AssetUploadRequest, UploadedAsset};
+use roblox_editor_account::cloud::{AssetUploadRequest, UploadedAsset};
 #[cfg(not(target_arch = "wasm32"))]
-use rustudio_account::{AccountConfig, Client};
-use rustudio_account::{CloudApi, Endpoints, Session};
+use roblox_editor_account::{AccountConfig, Client};
+use roblox_editor_account::{CloudApi, Endpoints, Session};
 #[cfg(not(target_arch = "wasm32"))]
-use rustudio_core::assets::AssetRef;
-use rustudio_core::doc::{self, Document};
+use roblox_editor_core::assets::AssetRef;
+use roblox_editor_core::doc::{self, Document};
 
 /// Which Roblox asset type a "Save to Roblox" dialog publishes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,8 +122,8 @@ pub fn encode_selection_for_upload(
 
     let mut export_dom = rbx_dom_weak::WeakDom::new(rbx_dom_weak::InstanceBuilder::new("DataModel"));
     let mut export_roots = doc.dom.clone_multiple_into_external(&top, &mut export_dom);
-    if rustudio_core::terrain_store::has_stand_in(&doc.dom) {
-        rustudio_core::terrain_store::materialize(&mut export_dom);
+    if roblox_editor_core::terrain_store::has_stand_in(&doc.dom) {
+        roblox_editor_core::terrain_store::materialize(&mut export_dom);
     }
 
     let pkg_refs: Vec<Ref> = export_roots
@@ -380,18 +380,18 @@ impl SaveToRobloxDialog {
             ctx.request_repaint();
         }
 
-        let accent = rustudio_engine::theme::accent();
-        let text_col = rustudio_engine::theme::text();
-        let dimmed = rustudio_engine::theme::text_dim();
-        let dark = rustudio_engine::theme::is_dark();
+        let accent = roblox_editor_engine::theme::accent();
+        let text_col = roblox_editor_engine::theme::text();
+        let dimmed = roblox_editor_engine::theme::text_dim();
+        let dark = roblox_editor_engine::theme::is_dark();
         let list_bg = if dark {
-            rustudio_engine::theme::panel_dark()
+            roblox_editor_engine::theme::panel_dark()
         } else {
-            rustudio_engine::theme::faint_bg()
+            roblox_editor_engine::theme::faint_bg()
         };
-        let border = rustudio_engine::theme::divider();
-        let success_col = rustudio_engine::theme::success();
-        let error_col = rustudio_engine::theme::error();
+        let border = roblox_editor_engine::theme::divider();
+        let success_col = roblox_editor_engine::theme::success();
+        let error_col = roblox_editor_engine::theme::error();
 
         let mut open = true;
         let mut close_clicked = false;
@@ -403,7 +403,7 @@ impl SaveToRobloxDialog {
         let max_body_h = (screen.height() - 120.0).max(180.0);
 
         let window_frame = egui::Frame::window(&ctx.global_style())
-            .fill(rustudio_engine::theme::panel())
+            .fill(roblox_editor_engine::theme::panel())
             .stroke(Stroke::new(1.0, border))
             .inner_margin(egui::Margin::ZERO);
 
@@ -496,7 +496,7 @@ impl SaveToRobloxDialog {
                                         egui::Button::new(
                                             RichText::new("Close")
                                                 .size(13.0)
-                                                .color(rustudio_engine::theme::text_on(accent)),
+                                                .color(roblox_editor_engine::theme::text_on(accent)),
                                         )
                                         .fill(accent)
                                         .corner_radius(egui::CornerRadius::same(6))
@@ -549,8 +549,8 @@ impl SaveToRobloxDialog {
                             .show(ui, |ui| {
                                 if !self.signed_in {
                                     egui::Frame::NONE
-                                        .fill(rustudio_engine::theme::warn().gamma_multiply(if dark { 0.16 } else { 0.12 }))
-                                        .stroke(Stroke::new(1.0, rustudio_engine::theme::warn().gamma_multiply(0.5)))
+                                        .fill(roblox_editor_engine::theme::warn().gamma_multiply(if dark { 0.16 } else { 0.12 }))
+                                        .stroke(Stroke::new(1.0, roblox_editor_engine::theme::warn().gamma_multiply(0.5)))
                                         .corner_radius(6.0)
                                         .inner_margin(egui::Margin::symmetric(10, 8))
                                         .show(ui, |ui| {
@@ -597,12 +597,12 @@ impl SaveToRobloxDialog {
                                         let fill = if active {
                                             accent
                                         } else if dark {
-                                            rustudio_engine::theme::panel_alt()
+                                            roblox_editor_engine::theme::panel_alt()
                                         } else {
-                                            rustudio_engine::theme::faint_bg()
+                                            roblox_editor_engine::theme::faint_bg()
                                         };
                                         let fg = if active {
-                                            rustudio_engine::theme::text_on(accent)
+                                            roblox_editor_engine::theme::text_on(accent)
                                         } else {
                                             text_col
                                         };
@@ -818,10 +818,10 @@ impl SaveToRobloxDialog {
                             let submit_fill = if can_submit {
                                 accent
                             } else {
-                                rustudio_engine::theme::panel_alt()
+                                roblox_editor_engine::theme::panel_alt()
                             };
                             let submit_fg = if can_submit {
-                                rustudio_engine::theme::text_on(accent)
+                                roblox_editor_engine::theme::text_on(accent)
                             } else {
                                 dimmed
                             };
@@ -874,9 +874,9 @@ impl SaveToRobloxDialog {
                                 .add(
                                     egui::Button::new(RichText::new("Cancel").size(13.0).color(text_col))
                                         .fill(if dark {
-                                            rustudio_engine::theme::panel_alt()
+                                            roblox_editor_engine::theme::panel_alt()
                                         } else {
-                                            rustudio_engine::theme::panel()
+                                            roblox_editor_engine::theme::panel()
                                         })
                                         .stroke(Stroke::new(1.0, border))
                                         .corner_radius(egui::CornerRadius::same(6))
@@ -967,7 +967,7 @@ fn default_creator_label() -> Option<String> {
 }
 
 fn open_session() -> Result<Session, String> {
-    if let Some(shared) = rustudio_core::assets::session_client() {
+    if let Some(shared) = roblox_editor_core::assets::session_client() {
         if let Ok(guard) = shared.lock() {
             if let Some(client) = guard.as_ref() {
                 return Ok(client.session.downloader());
@@ -980,7 +980,7 @@ fn open_session() -> Result<Session, String> {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        if std::env::var_os("RUSTUDIO_NO_SESSION").is_some() {
+        if std::env::var_os("ROBLOX_EDITOR_NO_SESSION").is_some() {
             return Err("Sign in to your Roblox account to save assets to Roblox.".into());
         }
         let config = AccountConfig::load().map_err(|e| e.0)?;
@@ -1117,12 +1117,12 @@ pub async fn upload_async(api: &CloudApi, job: &UploadJob) -> Result<UploadedAss
         })
         .await
         .map_err(|e| format_upload_error(e.0))?;
-    rustudio_core::studio_vfs::insert_rbx_asset(
+    roblox_editor_core::studio_vfs::insert_rbx_asset(
         out.asset_id,
         std::sync::Arc::new(job.rbxm_bytes.clone()),
     );
-    rustudio_core::assets::forget_refusals();
-    rustudio_core::assets::content_track(&format!("rbxassetid://{}", out.asset_id), 2);
+    roblox_editor_core::assets::forget_refusals();
+    roblox_editor_core::assets::content_track(&format!("rbxassetid://{}", out.asset_id), 2);
     Ok(out)
 }
 
@@ -1247,7 +1247,7 @@ pub fn upload_with(api: &CloudApi, job: &UploadJob) -> Result<UploadedAsset, Str
         })
         .map_err(|e| format_upload_error(e.0))?;
 
-    let cache_path = rustudio_core::assets::cache_path(AssetRef {
+    let cache_path = roblox_editor_core::assets::cache_path(AssetRef {
         id: out.asset_id,
         version: None,
     });
@@ -1255,8 +1255,8 @@ pub fn upload_with(api: &CloudApi, job: &UploadJob) -> Result<UploadedAsset, Str
         let _ = std::fs::create_dir_all(parent);
     }
     if std::fs::write(&cache_path, &job.rbxm_bytes).is_ok() {
-        rustudio_core::assets::forget_refusals();
-        rustudio_core::assets::content_track(&format!("rbxassetid://{}", out.asset_id), 2);
+        roblox_editor_core::assets::forget_refusals();
+        roblox_editor_core::assets::content_track(&format!("rbxassetid://{}", out.asset_id), 2);
     }
     Ok(out)
 }
@@ -1265,8 +1265,8 @@ pub fn upload_with(api: &CloudApi, job: &UploadJob) -> Result<UploadedAsset, Str
 mod tests {
     use super::*;
     use rbx_dom_weak::InstanceBuilder;
-    use rustudio_account::mock::{MockReply, MockServer};
-    use rustudio_account::{Cookie, Profile};
+    use roblox_editor_account::mock::{MockReply, MockServer};
+    use roblox_editor_account::{Cookie, Profile};
     use std::sync::{Arc, Mutex};
 
     fn mock_api(server: &MockServer) -> CloudApi {
@@ -1488,7 +1488,7 @@ mod tests {
     #[test]
     #[ignore = "hits live Roblox endpoints using the locally signed-in account"]
     fn live_account_upload_and_load_smoke() {
-        use rustudio_engine::runtime::{RunMode, Runtime, World};
+        use roblox_editor_engine::runtime::{RunMode, Runtime, World};
 
         let config = AccountConfig::load().expect("AccountConfig::load");
         let client = Client::open(config).expect("Client::open (must be signed in)");
@@ -1499,7 +1499,7 @@ mod tests {
         );
         let api = CloudApi::new(client.session.downloader(), Endpoints::default(), None);
         let shared = Arc::new(Mutex::new(Some(client)));
-        rustudio_core::assets::session_ready(Some(shared));
+        roblox_editor_core::assets::session_ready(Some(shared));
 
         // 1. Creators + existing animations & models
         let creators = fetch_creators_with(&api);
@@ -1515,15 +1515,15 @@ mod tests {
         assert!(existing_models.is_ok(), "fetch_existing_models failed: {existing_models:?}");
 
         // 2. Animation Editor Publish (Create + Overwrite)
-        let mut anim_data = crate::anim_editor::model::AnimationData::new_rig_animation("rustudio_live_anim");
-        anim_data.metadata.name = "rustudio_live_anim".into();
+        let mut anim_data = crate::anim_editor::model::AnimationData::new_rig_animation("roblox_editor_live_anim");
+        anim_data.metadata.name = "roblox_editor_live_anim".into();
         let anim_bytes = crate::anim_editor::serialization::encode_clip_to_rbxm_bytes(&anim_data, None)
             .expect("encode anim rbxm");
         let anim_new = crate::anim_editor::publish::upload_animation_with(
             &api,
             &crate::anim_editor::publish::PublishRequest {
-                title: "rustudio_live_anim".into(),
-                description: "Live test animation from Rustudio".into(),
+                title: "roblox_editor_live_anim".into(),
+                description: "Live test animation from Roblox editor".into(),
                 group_id: None,
                 overwrite_asset_id: None,
                 rbxm_bytes: anim_bytes.clone(),
@@ -1534,8 +1534,8 @@ mod tests {
         let anim_upd = crate::anim_editor::publish::upload_animation_with(
             &api,
             &crate::anim_editor::publish::PublishRequest {
-                title: "rustudio_live_anim".into(),
-                description: "Live test animation v2 from Rustudio".into(),
+                title: "roblox_editor_live_anim".into(),
+                description: "Live test animation v2 from Roblox editor".into(),
                 group_id: None,
                 overwrite_asset_id: Some(anim_created.asset_id),
                 rbxm_bytes: anim_bytes,
@@ -1547,15 +1547,15 @@ mod tests {
         // 3. Explorer Save to Roblox — Model (Create + Overwrite)
         let mut doc = Document::new_place();
         let ws = doc.workspace().unwrap();
-        let m = doc.dom.insert(ws, InstanceBuilder::new("Model").with_name("rustudio_live_model"));
+        let m = doc.dom.insert(ws, InstanceBuilder::new("Model").with_name("roblox_editor_live_model"));
         doc.dom.insert(m, InstanceBuilder::new("Part").with_name("Part"));
         let model_bytes = doc.encode(&[m], false).expect("encode model rbxm");
         let model_new = upload_with(
             &api,
             &UploadJob {
                 kind: SaveAssetKind::Model,
-                title: "rustudio_live_model".into(),
-                description: "Live test model from Rustudio".into(),
+                title: "roblox_editor_live_model".into(),
+                description: "Live test model from Roblox editor".into(),
                 group_id: None,
                 overwrite_asset_id: None,
                 rbxm_bytes: model_bytes.clone(),
@@ -1567,8 +1567,8 @@ mod tests {
             &api,
             &UploadJob {
                 kind: SaveAssetKind::Model,
-                title: "rustudio_live_model".into(),
-                description: "Live test model v2 from Rustudio".into(),
+                title: "roblox_editor_live_model".into(),
+                description: "Live test model v2 from Roblox editor".into(),
                 group_id: None,
                 overwrite_asset_id: Some(model_created.asset_id),
                 rbxm_bytes: model_bytes,
@@ -1590,7 +1590,7 @@ local AS = game:GetService("AssetService")
 -- Image
 local ei = AS:CreateEditableImage({ Size = Vector2.new(8, 8) })
 ei:DrawRectangle(Vector2.zero, Vector2.new(8, 8), Color3.new(0.2, 0.7, 0.9), 0, Enum.ImageCombineType.Overwrite)
-local rImg, idImg = AS:CreateAssetAsync(ei, Enum.AssetType.Image, { Name = "rustudio_live_img", Description = "live test" })
+local rImg, idImg = AS:CreateAssetAsync(ei, Enum.AssetType.Image, { Name = "roblox_editor_live_img", Description = "live test" })
 print("LIVE_IMAGE", tostring(rImg), tostring(idImg))
 
 -- Mesh
@@ -1603,7 +1603,7 @@ em:AddTriangle(v1, v2, v3)
 em:AddTriangle(v1, v2, v4)
 em:AddTriangle(v2, v3, v4)
 em:AddTriangle(v3, v1, v4)
-local rMesh, idMesh = AS:CreateAssetAsync(em, Enum.AssetType.Mesh, { Name = "rustudio_live_mesh", Description = "live test" })
+local rMesh, idMesh = AS:CreateAssetAsync(em, Enum.AssetType.Mesh, { Name = "roblox_editor_live_mesh", Description = "live test" })
 print("LIVE_MESH", tostring(rMesh), tostring(idMesh))
 if rMesh == Enum.CreateAssetResult.Success then
     local mp = AS:CreateMeshPartAsync(Content.fromAssetId(idMesh), { CollisionFidelity = Enum.CollisionFidelity.PreciseConvexDecomposition })
@@ -1614,9 +1614,9 @@ end
 
 -- Model + Version
 local mdl = Instance.new("Model")
-mdl.Name = "rustudio_live_luau_model"
+mdl.Name = "roblox_editor_live_luau_model"
 Instance.new("Part", mdl)
-local rMod, idMod = AS:CreateAssetAsync(mdl, Enum.AssetType.Model, { Name = "rustudio_live_luau_model", Description = "live test" })
+local rMod, idMod = AS:CreateAssetAsync(mdl, Enum.AssetType.Model, { Name = "roblox_editor_live_luau_model", Description = "live test" })
 print("LIVE_MODEL", tostring(rMod), tostring(idMod))
 if rMod == Enum.CreateAssetResult.Success then
     local rVer, ver = AS:CreateAssetVersionAsync(mdl, Enum.AssetType.Model, idMod, { Description = "live test v2" })
@@ -1635,7 +1635,7 @@ print("LIVE_ALL_DONE")
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
         while std::time::Instant::now() < deadline {
             rt.step(1.0 / 60.0);
-            let done = rustudio_engine::runtime::world(&rt.lua)
+            let done = roblox_editor_engine::runtime::world(&rt.lua)
                 .map(|w| w.output.iter().any(|(_, s)| s.contains("LIVE_ALL_DONE")))
                 .unwrap_or(false);
             if done {
@@ -1659,7 +1659,7 @@ print("LIVE_ALL_DONE")
             Some(rbx_dom_weak::types::Variant::SharedString(s)) => s,
             other => panic!("expected PhysicalConfigData SharedString, got {other:?}"),
         };
-        let decoded = rustudio_physics::physics_mesh::decode(ss.data()).expect("decode CSGPHS v8");
+        let decoded = roblox_editor_physics::physics_mesh::decode(ss.data()).expect("decode CSGPHS v8");
         eprintln!("[live] LiveMeshPart PhysicalConfigData decoded OK: {:?}", std::mem::discriminant(&decoded));
         assert!(inst.properties.get(&rbx_dom_weak::ustr("MeshContent")).is_some());
         assert!(
@@ -1717,7 +1717,7 @@ print("LIVE_ALL_DONE")
         assert_eq!((img.width(), img.height()), (8, 8));
 
         let (mesh_bytes, _) = api.download(86516990059495, None).expect("download live Mesh");
-        let parsed_mesh = rustudio_core::mesh::parse(&mesh_bytes).expect("parse downloaded Mesh");
+        let parsed_mesh = roblox_editor_core::mesh::parse(&mesh_bytes).expect("parse downloaded Mesh");
         eprintln!(
             "[cdn] Mesh 86516990059495: {} bytes, tris={}, bounds={:?}..{:?}",
             mesh_bytes.len(),
@@ -1726,12 +1726,12 @@ print("LIVE_ALL_DONE")
             parsed_mesh.max
         );
         assert_eq!(parsed_mesh.positions.len(), 12); // 4 triangles * 3 verts
-        let phys = rustudio_physics::physics_mesh::build_physical_config(
+        let phys = roblox_editor_physics::physics_mesh::build_physical_config(
             &parsed_mesh.positions,
             parsed_mesh.max - parsed_mesh.min,
-            rustudio_physics::physics_mesh::FIDELITY_PRECISE,
+            roblox_editor_physics::physics_mesh::FIDELITY_PRECISE,
         );
-        let decoded = rustudio_physics::physics_mesh::decode(&phys.data).expect("decode CSGPHS v8 from live CDN mesh");
+        let decoded = roblox_editor_physics::physics_mesh::decode(&phys.data).expect("decode CSGPHS v8 from live CDN mesh");
         eprintln!("[cdn] CSGPHS v8 encoded & decoded from live CDN mesh OK (vol={:.3}): {:?}", phys.unscaled_volume, std::mem::discriminant(&decoded));
         assert!(phys.unscaled_volume > 1.0);
     }

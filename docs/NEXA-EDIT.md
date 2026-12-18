@@ -1,12 +1,12 @@
 # Offline place authoring
 
-The Dacely fork adds `rustudio --nexa-edit`. Each invocation reads a single JSON
+The Dacely fork adds `roblox-editor --nexa-edit`. Each invocation reads a single JSON
 object from standard input through EOF. It executes one transaction without
 opening a window or using a GPU. The process enables Nexa offline mode itself
 before loading data. It starts no plugins and does not play the place.
 
 ```sh
-rustudio --nexa-edit <<'JSON'
+roblox-editor --nexa-edit <<'JSON'
 {
   "output": "/tmp/lamp.rbxl",
   "script": "local p = Instance.new('Part', workspace) p.Name = 'Lamp' p.Anchored = true p.Position = Vector3.new(0,6,0) Instance.new('PointLight', p) print(p:GetFullName())",
@@ -74,8 +74,7 @@ and clean up the transaction directory if the worker was forcibly terminated.
 
 ## Standalone models on the VM
 
-The worker reports `nexa.roblox-editor.v3` and then its own name to
-`--nexa-capabilities`. Version 3
+The worker reports `nexa.roblox-editor.v3` to `--nexa-capabilities`. Version 3
 separates Play ticks from encoded frames for [video export](DEVELOPING.md#nexa-video-export).
 In offline mode,
 `--play-only` accepts a model directly with `--no-render` or `--headless`.
@@ -97,7 +96,7 @@ edit scripts run. Opening and saving an existing place preserves its lighting.
 
 For multiple calls against one document, the assigned VM can start the editor
 with `--no-ui --no-plugins` and either `--headless` or `--no-render`. Set both
-`RUSTUDIO_NEXA_OFFLINE=1` and `RUSTUDIO_NEXA_EDITOR=1` and pass an endpoint of a
+`ROBLOX_EDITOR_NEXA_OFFLINE=1` and `ROBLOX_EDITOR_NEXA_EDITOR=1` and pass an endpoint of a
 private Unix socket pair as stdin. The editor writes `NEXA_EDITOR_READY` followed
 by a newline on that socket. Exchange one newline-delimited MCP JSON-RPC
 message at a time on the same socket. Closing the pipe terminates the editor.
@@ -109,5 +108,5 @@ input, profiling and file operations. Image capture requires rendered mode.
 No HTTP server starts, no window is advertised and account operations stay
 disabled. Standard offline invocations never start this transport.
 
-Run `python3 scripts/nexa-editor-test.py /path/to/rustudio` inside a disposable
+Run `python3 scripts/nexa-editor-test.py /path/to/roblox-editor` inside a disposable
 Linux VM to verify the non-rendered workflow and its method list.

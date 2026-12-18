@@ -22,7 +22,7 @@ fn main() {
     compile_error!("`vendored`, `external` and `module` features are mutually exclusive");
 
     println!("cargo:rerun-if-changed=build");
-    // rustudio: the vendored Luau carries engine patches (vendor/luau0-src);
+    // Roblox editor: the vendored Luau carries engine patches (vendor/luau0-src);
     // rebuild it when they change. All of it: a CodeGen-only patch
     // (luau_codegen_compile_native) left a stale library that failed to link.
     println!("cargo:rerun-if-changed=../luau0-src/luau");

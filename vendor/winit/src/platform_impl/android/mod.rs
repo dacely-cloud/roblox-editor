@@ -139,7 +139,7 @@ impl RedrawRequester {
 #[derive(Debug, Clone, Eq, PartialEq, Hash)]
 pub struct KeyEventExtra {}
 
-// rustudio: Android mouse button bitmask helpers + MetaState -> ModifiersState.
+// Roblox editor: Android mouse button bitmask helpers + MetaState -> ModifiersState.
 const BTN_LEFT: u8 = 1 << 0;
 const BTN_RIGHT: u8 = 1 << 1;
 const BTN_MIDDLE: u8 = 1 << 2;
@@ -529,7 +529,7 @@ impl<T: 'static> EventLoop<T> {
                 let device_id = event::DeviceId(DeviceId(motion_event.device_id()));
                 let action = motion_event.action();
 
-                // rustudio: keep modifier state in sync on pointer/wheel events
+                // Roblox editor: keep modifier state in sync on pointer/wheel events
                 // (e.g. Shift+Click, Alt+Drag, Ctrl+Scroll).
                 self.sync_modifiers(modifiers_from_meta(motion_event.meta_state()), callback);
 
@@ -627,7 +627,7 @@ impl<T: 'static> EventLoop<T> {
                         if matches!(action, MotionAction::Cancel)
                             && POINTER_CAPTURE_ACTIVE.load(Ordering::Relaxed)
                         {
-                            // rustudio: Android cancels the active uncaptured mouse stream
+                            // Roblox editor: Android cancels the active uncaptured mouse stream
                             // when `View.requestPointerCapture()` hands the pointer off to
                             // `OnCapturedPointerListener`. Reset winit's local button state
                             // silently so we don't synthesize a fake button-up or cursor
@@ -746,7 +746,7 @@ impl<T: 'static> EventLoop<T> {
                             _ => event::ElementState::Released,
                         };
 
-                        // rustudio: emit ModifiersChanged before KeyboardInput so
+                        // Roblox editor: emit ModifiersChanged before KeyboardInput so
                         // hardware-keyboard shortcuts (Ctrl+D/Z/C/V, Shift+..., Alt+...)
                         // carry live modifier state into egui-winit.
                         let next_mods = modifiers_for_key(
@@ -897,7 +897,7 @@ impl<T: 'static> EventLoop<T> {
                 min_timeout(control_flow_timeout, timeout)
             };
 
-        // rustudio: `ALooper_pollOnce` prioritizes `mWakeEventFd`, and continuous
+        // Roblox editor: `ALooper_pollOnce` prioritizes `mWakeEventFd`, and continuous
         // 50+ FPS redraws or touch input (`LOOPER_ID_INPUT`) can starve
         // `LOOPER_ID_MAIN` (the `NativeActivity` command pipe), leaving Android's
         // Java UI thread blocked in `cond.wait()` until ANR triggers.

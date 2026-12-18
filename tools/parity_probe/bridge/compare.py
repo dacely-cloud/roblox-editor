@@ -1,4 +1,4 @@
-"""Diff a rustudio bridge run (run.sh OUTDIR) against studio-extended.log.
+"""Diff a Roblox editor bridge run (run.sh OUTDIR) against studio-extended.log.
 usage: compare.py OUTDIR [--list]   (rows normalized: script positions,
 player names, pointers)."""
 import re, sys

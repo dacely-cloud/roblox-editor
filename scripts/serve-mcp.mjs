@@ -10,7 +10,7 @@ server.on("upgrade", (req, socket, head) => {
   if (!relay.handleUpgrade(req, socket, head)) socket.destroy();
 });
 server.listen(Number(process.env.PORT || 8090), "127.0.0.1", () => {
-  console.log(`[rustudio-mcp] listening on 127.0.0.1:${server.address().port}`);
+  console.log(`[roblox-editor-mcp] listening on 127.0.0.1:${server.address().port}`);
 });
 
 function shutdown() {

@@ -155,7 +155,7 @@ impl CaptureState {
         buffer
     }
 
-    // rustudio: present the intermediate target without a CPU readback.
+    // Roblox editor: present the intermediate target without a CPU readback.
     pub(crate) fn present(&self, output_frame: &wgpu::SurfaceTexture, encoder: &mut wgpu::CommandEncoder) {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("texture_copy"),

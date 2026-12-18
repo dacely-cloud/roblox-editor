@@ -13,14 +13,14 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::mpsc::{channel, Receiver, Sender};
 
-use rustudio_account::plugins::{self as rp, Failure};
-use rustudio_account::session::Session;
+use roblox_editor_account::plugins::{self as rp, Failure};
+use roblox_editor_account::session::Session;
 
 use super::permissions;
 use super::runtime::{NoRuntime, PluginRuntime};
 use super::watcher::{self, Watcher};
 use super::{InstalledMeta, PluginKind, PluginSource, Store};
-use rustudio_core::assets::SharedClient;
+use roblox_editor_core::assets::SharedClient;
 
 pub struct Synced {
     pub user_id: u64,
@@ -77,7 +77,7 @@ pub struct PluginManager {
     pub publishing: bool,
     /// Signed in (as of the last tick).
     pub signed_in: bool,
-    last_user_check: Option<rustudio_core::time::Instant>,
+    last_user_check: Option<roblox_editor_core::time::Instant>,
     pub lines: Vec<Line>,
     pub ui: super::ui::ManageUi,
     repaint_ctx: Option<egui::Context>,
@@ -143,10 +143,10 @@ impl PluginManager {
 
     /// Plugins load in this process (the runtime's switch).
     pub fn loading_on(&self) -> bool {
-        // RUSTUDIO_NO_INSTALLED_PLUGINS=1 (checks): the account's installed
+        // ROBLOX_EDITOR_NO_INSTALLED_PLUGINS=1 (checks): the account's installed
         // plugins and the Plugins folder stay out; --plugin / --plugins-dir
         // still load, the session still serves assets.
-        self.runtime.enabled() && std::env::var_os("RUSTUDIO_NO_INSTALLED_PLUGINS").is_none_or(|v| v.is_empty() || v == "0")
+        self.runtime.enabled() && std::env::var_os("ROBLOX_EDITOR_NO_INSTALLED_PLUGINS").is_none_or(|v| v.is_empty() || v == "0")
     }
 
     /// Queues every enabled plugin on disk for loading (start, place open).
@@ -195,9 +195,9 @@ impl PluginManager {
         if user_id == self.store.user_id {
             return;
         }
-        // RUSTUDIO_PLUGIN_USER names the account whose installed plugins
+        // ROBLOX_EDITOR_PLUGIN_USER names the account whose installed plugins
         // load: signing in doesn't swap them for the session's.
-        if std::env::var("RUSTUDIO_PLUGIN_USER").ok().and_then(|v| v.parse::<u64>().ok()).is_some() {
+        if std::env::var("ROBLOX_EDITOR_PLUGIN_USER").ok().and_then(|v| v.parse::<u64>().ok()).is_some() {
             return;
         }
         let loaded = self.runtime.loaded();
@@ -271,7 +271,7 @@ impl PluginManager {
         // The account: check who is signed in about once a second.
         let check = self.last_user_check.is_none_or(|t| t.elapsed().as_millis() > 1000);
         if check {
-            self.last_user_check = Some(rustudio_core::time::Instant::now());
+            self.last_user_check = Some(roblox_editor_core::time::Instant::now());
             // Account workers can be using the session during a network request.
             // Keep the last sign-in state until the next tick if the lock is busy.
             let who = match client.as_ref() {

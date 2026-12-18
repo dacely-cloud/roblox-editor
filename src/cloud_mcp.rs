@@ -162,7 +162,7 @@ impl crate::app::Editor {
             .game
             .doc
             .class_of(reference)
-            .is_some_and(|c| rustudio_core::doc::is_a(c.as_str(), "LuaSourceContainer"));
+            .is_some_and(|c| roblox_editor_core::doc::is_a(c.as_str(), "LuaSourceContainer"));
         let live = self.cloud.live.as_mut().filter(|l| l.document_id == Some(doc_id)).ok_or("This window isn't in a live Team Create session")?;
         if !is_script {
             return Err("That instance isn't a script".into());
@@ -195,19 +195,19 @@ impl crate::app::Editor {
         if let (Some(service), Some(guid)) = (live.script_service, guid) {
             if !live.script_configuration_sent {
                 live.session
-                    .send_event(service, "LiveScriptingService".into(), "LiveEditingClientConfiguration".into(), vec![rustudio_net::scripts::client_configuration()])
+                    .send_event(service, "LiveScriptingService".into(), "LiveEditingClientConfiguration".into(), vec![roblox_editor_net::scripts::client_configuration()])
                     .map_err(|e| e.to_string())?;
                 live.script_configuration_sent = true;
             }
             let request = live.next_script_request;
             live.next_script_request = live.next_script_request.checked_add(1).ok_or("Script request counter exhausted")?;
             let base = live.drafts.source(id).ok_or("The server source is unavailable")?;
-            let args = rustudio_net::scripts::replace(request, &guid, base, &text);
+            let args = roblox_editor_net::scripts::replace(request, &guid, base, &text);
             live.session.send_event(service, "LiveScriptingService".into(), "SendAtomicOperation".into(), args).map_err(|e| e.to_string())?;
             live.script_commits.insert(request, (id, Instant::now(), text, false));
             Ok(if conflict { "commit sent, replacing a newer server version; waiting for the server".into() } else { "commit sent; waiting for the server".into() })
         } else {
-            live.session.send_property(id, class, "Source".into(), rustudio_net::replicator::PropValue::String(text)).map_err(|e| e.to_string())?;
+            live.session.send_property(id, class, "Source".into(), roblox_editor_net::replicator::PropValue::String(text)).map_err(|e| e.to_string())?;
             live.drafts.submitted(id);
             Ok("draft sent as a Source property".into())
         }

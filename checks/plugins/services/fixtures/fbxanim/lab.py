@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Isolating FBX files for Plugin:ImportFbxAnimation (rustudio's own files): every node is a
+"""Isolating FBX files for Plugin:ImportFbxAnimation (Roblox editor's own files): every node is a
 top-level LimbNode (a Skeleton attribute, DefaultAttributeIndex 0) that tests one thing, so one
 Studio import measures many rules at once. variants.py writes them with the other variants.
 

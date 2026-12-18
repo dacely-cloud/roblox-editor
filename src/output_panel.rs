@@ -12,7 +12,7 @@
 //! SensitiveText (223, 106, 247) — with types above Information DemiBold
 //! (Builder Mono has no semi-bold face: Bold). The context bar
 //! is one &nbsp; on #00CC67 (server) or #349AD5 (client),
-//! then one more &nbsp;; lines 15 px apart. Log lines keep rustudio's
+//! then one more &nbsp;; lines 15 px apart. Log lines keep Roblox editor's
 //! stored form ("[Server] msg  —  Path.To.Script:12", which the harnesses
 //! read); this only draws them.
 
@@ -21,8 +21,8 @@ use std::collections::HashSet;
 use egui::{Color32, FontId, RichText, Sense, Vec2};
 
 use crate::app::{Editor, Level, LogLine};
-use rustudio_engine::runtime::{error_origin, STACK_MARK};
-use rustudio_engine::theme;
+use roblox_editor_engine::runtime::{error_origin, STACK_MARK};
+use roblox_editor_engine::theme;
 
 pub const PRINT: Color32 = Color32::from_rgb(188, 190, 200);
 pub const WARN: Color32 = Color32::from_rgb(245, 118, 48);
@@ -172,7 +172,7 @@ pub fn parse(l: &LogLine) -> Shown<'_> {
         return Shown { kind: Kind::Info, context: Context::None, message, source };
     }
     // Script output (from a side, or with a source) prints in the normal
-    // colour; rustudio's own lines are Studio's blue info lines; publish /
+    // colour; Roblox editor's own lines are Studio's blue info lines; publish /
     // save / system lines are Studio's purple System lines (MESSAGE_SYSTEM).
     let kind = match l.level {
         Level::Warn => Kind::Warn,
@@ -653,7 +653,7 @@ fn output_icon(ui: &mut egui::Ui, icon: &str, label: &str, selected: bool) -> eg
         .add_sized(size, egui::Button::new("").selected(selected))
         .on_hover_text(label);
     let rect = egui::Rect::from_center_size(button.rect.center(), Vec2::splat(17.0));
-    rustudio_engine::ti::paint(
+    roblox_editor_engine::ti::paint(
         ui.painter(),
         rect,
         icon,
@@ -775,7 +775,7 @@ impl OutputState {
                                 crate::studio_settings::Val::Bool(clear),
                             );
                         }
-                        if let Some(path) = rustudio_core::diagnostics::path() {
+                        if let Some(path) = roblox_editor_core::diagnostics::path() {
                             if ui.button("Copy Diagnostic Log Path").clicked() {
                                 ui.ctx().copy_text(path.display().to_string());
                             }
@@ -806,11 +806,11 @@ impl OutputState {
 
 impl Editor {
     pub fn output_ui(&mut self, ui: &mut egui::Ui) {
-        let _p = rustudio_core::bench::scope("output_build");
+        let _p = roblox_editor_core::bench::scope("output_build");
         self.ui_rects.insert("output.panel", ui.max_rect());
         self.flush_output_changes();
-        let touch = (cfg!(target_os = "android") || rustudio_core::rustudio_settings::touch_device())
-            && !rustudio_core::rustudio_settings::mobile_ui();
+        let touch = (cfg!(target_os = "android") || roblox_editor_core::roblox_editor_settings::touch_device())
+            && !roblox_editor_core::roblox_editor_settings::mobile_ui();
         match self.output_view.toolbar(ui, touch) {
             OutputAction::Clear => {
                 self.game.log.clear();
@@ -1214,8 +1214,8 @@ pub fn log_view(ui: &mut egui::Ui, st: &mut OutputState, log: &[LogLine]) -> usi
         // Under the lines (they only sense hover), above nothing: the
         // scroll bar is added after and stays on top.
         let touch_mode = cfg!(target_os = "android")
-            || rustudio_core::rustudio_settings::mobile_ui()
-            || rustudio_core::rustudio_settings::touch_device();
+            || roblox_editor_core::roblox_editor_settings::mobile_ui()
+            || roblox_editor_core::roblox_editor_settings::touch_device();
         let drag_select = !touch_mode || st.touch_select;
         let log_sense = if drag_select {
             Sense::click_and_drag()
@@ -1302,7 +1302,7 @@ pub fn log_view(ui: &mut egui::Ui, st: &mut OutputState, log: &[LogLine]) -> usi
                     );
                     let glyph = if *expanded { "caret-down-filled" } else { "caret-right-filled" };
                     let caret_color = if row_hovered { kind_color(Kind::Info) } else { theme::text_dim() };
-                    rustudio_engine::ti::paint(ui.painter(), tri_rect, glyph, caret_color);
+                    roblox_editor_engine::ti::paint(ui.painter(), tri_rect, glyph, caret_color);
                     let mut job = group_header_job(st, &log[first_log_idx], &log[last_log_idx], *downloaded, *downloading);
                     if let Some(w) = header_wrap_width {
                         job.wrap.max_width = w;
@@ -1613,7 +1613,7 @@ mod tests {
     #[test]
     fn toolbar_fits_when_resizing_a_side_dock() {
         let ctx = egui::Context::default();
-        rustudio_engine::ti::install(&ctx);
+        roblox_editor_engine::ti::install(&ctx);
         let mut state = OutputState::default();
         state.filter = "a long search query".repeat(10);
         for touch in [false, true] {
@@ -1701,7 +1701,7 @@ mod tests {
                 line(Level::Warn, "[Server] third warning  —  ServerScriptService.C:3"),
             ];
             let ctx = egui::Context::default();
-            rustudio_engine::ti::install(&ctx);
+            roblox_editor_engine::ti::install(&ctx);
             let mut v = View { ctx, t: 0.0, width: 800.0, st: OutputState::default(), log, copied: None };
             v.frame(vec![]);
             v.frame(vec![]);
@@ -2278,11 +2278,11 @@ mod tests {
         let _guard = crate::addons::THEME_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let prev = theme::palette();
 
-        let reg = rustudio_addons::AddonRegistry::discover(
-            &rustudio_addons::DiscoveryConfig::builtins_only(),
+        let reg = roblox_editor_addons::AddonRegistry::discover(
+            &roblox_editor_addons::DiscoveryConfig::builtins_only(),
         );
         let rv = reg
-            .find_ui_theme(rustudio_addons::ROSE_VAMPIRE_ADDON_ID)
+            .find_ui_theme(roblox_editor_addons::ROSE_VAMPIRE_ADDON_ID)
             .expect("built-in Rose Vampire UI theme must exist");
         theme::set_palette(&crate::addons::to_engine_palette(&rv.theme));
 

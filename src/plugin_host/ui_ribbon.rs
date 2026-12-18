@@ -40,8 +40,8 @@ use rbx_dom_weak::types::Ref;
 use crate::app::{Editor, Level, Tool};
 use crate::plugin_host::api::menus::{self, MenuView, OpenMenu};
 use crate::plugin_host::api::toolbar::{self, RibbonButton, RibbonGroup};
-use rustudio_engine::runtime::Side;
-use rustudio_engine::theme;
+use roblox_editor_engine::runtime::Side;
+use roblox_editor_engine::theme;
 
 use super::{Trigger, UiKind};
 
@@ -185,7 +185,7 @@ impl IconCache {
                     let local = id.starts_with("rbxasset://") || id.starts_with("rbxlocaltheme://");
                     self.map.insert(id.clone(), Icon::Failed { local });
                     #[cfg(target_arch = "wasm32")]
-                    let skipped_mobile_svg = rustudio_core::rustudio_settings::mobile_ui()
+                    let skipped_mobile_svg = roblox_editor_core::roblox_editor_settings::mobile_ui()
                         && id.starts_with("rbxasset://studio_svg_textures/");
                     #[cfg(not(target_arch = "wasm32"))]
                     let skipped_mobile_svg = false;
@@ -225,54 +225,54 @@ impl IconCache {
 }
 
 #[cfg(target_arch = "wasm32")]
-async fn fetch_rbx_asset_web(aid: rustudio_core::assets::AssetRef) -> Result<Vec<u8>, String> {
+async fn fetch_rbx_asset_web(aid: roblox_editor_core::assets::AssetRef) -> Result<Vec<u8>, String> {
     if aid.version.is_none() {
-        if let Some(b) = rustudio_core::studio_vfs::read_rbx_asset(aid.id) {
+        if let Some(b) = roblox_editor_core::studio_vfs::read_rbx_asset(aid.id) {
             return Ok(b.as_ref().clone());
         }
-        if rustudio_core::studio_vfs::has_local_rbx_asset(aid.id).await {
+        if roblox_editor_core::studio_vfs::has_local_rbx_asset(aid.id).await {
             let url = format!("./rbx-assets/{}.bin", aid.id);
-            if let Ok(bytes) = rustudio_core::studio_vfs::fetch_url_bytes(&url).await {
-                rustudio_core::studio_vfs::insert_rbx_asset(aid.id, std::sync::Arc::new(bytes.clone()));
+            if let Ok(bytes) = roblox_editor_core::studio_vfs::fetch_url_bytes(&url).await {
+                roblox_editor_core::studio_vfs::insert_rbx_asset(aid.id, std::sync::Arc::new(bytes.clone()));
                 return Ok(bytes);
             }
         }
     }
     // Wait briefly if session restore is in flight so authenticated downloads work on boot.
-    if !rustudio_core::assets::signed_in() && rustudio_core::assets::session_is_checking() {
+    if !roblox_editor_core::assets::signed_in() && roblox_editor_core::assets::session_is_checking() {
         for _ in 0..80 {
-            if !rustudio_core::assets::session_is_checking() || rustudio_core::assets::signed_in() {
+            if !roblox_editor_core::assets::session_is_checking() || roblox_editor_core::assets::signed_in() {
                 break;
             }
-            rustudio_account::web::web_http::sleep_ms(100).await;
+            roblox_editor_account::web::web_http::sleep_ms(100).await;
         }
     }
     let mut last_err = String::new();
     for attempt in 0..2 {
-        let downloader = rustudio_core::assets::session_client()
+        let downloader = roblox_editor_core::assets::session_client()
             .and_then(|c| c.lock().ok().and_then(|g| g.as_ref().map(|c| c.session.downloader())));
         let fetched = if let Some(d) = downloader {
             match d.download_asset_async(aid.id, aid.version).await {
                 Ok(b) => Ok(b),
-                Err(_) if aid.version.is_none() => rustudio_account::public_asset_async(aid.id).await,
+                Err(_) if aid.version.is_none() => roblox_editor_account::public_asset_async(aid.id).await,
                 Err(e) => Err(e),
             }
         } else if aid.version.is_none() {
-            rustudio_account::public_asset_async(aid.id).await
+            roblox_editor_account::public_asset_async(aid.id).await
         } else {
-            Err(rustudio_account::Error::new("sign in to download versioned asset"))
+            Err(roblox_editor_account::Error::new("sign in to download versioned asset"))
         };
         match fetched {
             Ok(bytes) => {
                 if aid.version.is_none() {
-                    rustudio_core::studio_vfs::insert_rbx_asset(aid.id, std::sync::Arc::new(bytes.clone()));
+                    roblox_editor_core::studio_vfs::insert_rbx_asset(aid.id, std::sync::Arc::new(bytes.clone()));
                 }
                 return Ok(bytes);
             }
             Err(e) => {
                 last_err = e.to_string();
                 if attempt == 0 {
-                    rustudio_account::web::web_http::sleep_ms(350).await;
+                    roblox_editor_account::web::web_http::sleep_ms(350).await;
                 }
             }
         }
@@ -283,16 +283,16 @@ async fn fetch_rbx_asset_web(aid: rustudio_core::assets::AssetRef) -> Result<Vec
 #[cfg(target_arch = "wasm32")]
 async fn load_studio_uri_web(id: &str) -> Option<Vec<u8>> {
     let try_read = || {
-        rustudio_core::studio_vfs::read_uri(id)
-            .or_else(|| id.strip_prefix("rbxasset://").and_then(rustudio_core::assets::read_studio_file))
+        roblox_editor_core::studio_vfs::read_uri(id)
+            .or_else(|| id.strip_prefix("rbxasset://").and_then(roblox_editor_core::assets::read_studio_file))
     };
     if let Some(b) = try_read() {
         return Some(b.as_ref().clone());
     }
     // Wait for boot / background studio pack unpacking before giving up.
     for _ in 0..200 {
-        if !rustudio_core::studio_vfs::is_loaded() || rustudio_core::studio_vfs::is_bg_loading() {
-            rustudio_account::web::web_http::sleep_ms(100).await;
+        if !roblox_editor_core::studio_vfs::is_loaded() || roblox_editor_core::studio_vfs::is_bg_loading() {
+            roblox_editor_account::web::web_http::sleep_ms(100).await;
             if let Some(b) = try_read() {
                 return Some(b.as_ref().clone());
             }
@@ -303,15 +303,15 @@ async fn load_studio_uri_web(id: &str) -> Option<Vec<u8>> {
     // Lazily fetch content-studio_svg_textures.zip from Roblox's CDN when not in the local pack.
     let lower = id.to_ascii_lowercase();
     if lower.starts_with("rbxlocaltheme://") || lower.starts_with("rbxasset://studio_svg_textures/") {
-        if rustudio_core::studio_vfs::ensure_svg_textures_loading() {
+        if roblox_editor_core::studio_vfs::ensure_svg_textures_loading() {
             for _ in 0..200 {
                 if let Some(b) = try_read() {
                     return Some(b.as_ref().clone());
                 }
-                if !rustudio_core::studio_vfs::is_bg_loading() {
+                if !roblox_editor_core::studio_vfs::is_bg_loading() {
                     break;
                 }
-                rustudio_account::web::web_http::sleep_ms(100).await;
+                roblox_editor_account::web::web_http::sleep_ms(100).await;
             }
         }
         if let Some(b) = try_read() {
@@ -323,12 +323,12 @@ async fn load_studio_uri_web(id: &str) -> Option<Vec<u8>> {
 
 #[cfg(target_arch = "wasm32")]
 async fn load_icon_web(id: &str) -> Result<egui::ColorImage, String> {
-    let bytes: Vec<u8> = if let Some(g) = rustudio_core::assets::generated(id) {
+    let bytes: Vec<u8> = if let Some(g) = roblox_editor_core::assets::generated(id) {
         g.as_ref().clone()
     } else if id.starts_with("rbxasset://") || id.starts_with("rbxlocaltheme://") {
         if let Some(b) = load_studio_uri_web(id).await {
             b
-        } else if let Some(aid) = rustudio_core::assets::asset_ref(id) {
+        } else if let Some(aid) = roblox_editor_core::assets::asset_ref(id) {
             fetch_rbx_asset_web(aid).await?
         } else {
             return Err(format!("missing studio asset {id}"));
@@ -341,17 +341,17 @@ async fn load_icon_web(id: &str) -> Result<egui::ColorImage, String> {
         let tid: u64 = field("id").and_then(|v| v.parse().ok()).ok_or("rbxthumb without an id")?;
         let is_user = matches!(field("type").unwrap_or_default().as_str(), "AvatarHeadShot" | "Avatar" | "AvatarBust");
         let list = if is_user {
-            rustudio_account::headshots_async(&[tid]).await.map_err(|e| e.to_string())?
+            roblox_editor_account::headshots_async(&[tid]).await.map_err(|e| e.to_string())?
         } else {
-            rustudio_account::web::cloud::CloudApi::asset_thumbnails_async(&[tid])
+            roblox_editor_account::web::cloud::CloudApi::asset_thumbnails_async(&[tid])
                 .await
                 .map_err(|e| e.to_string())?
         };
         list.into_iter().next().map(|(_, b)| b).ok_or("thumbnail not ready")?
-    } else if let Some(aid) = rustudio_core::assets::asset_ref(id) {
+    } else if let Some(aid) = roblox_editor_core::assets::asset_ref(id) {
         fetch_rbx_asset_web(aid).await?
     } else if id.starts_with("http://") || id.starts_with("https://") {
-        let resp = rustudio_account::web::web_http::rbx_fetch("GET", id, None, None, None, None)
+        let resp = roblox_editor_account::web::web_http::rbx_fetch("GET", id, None, None, None, None)
             .await
             .map_err(|e| e.to_string())?;
         if !(200..300).contains(&resp.status) {
@@ -385,21 +385,21 @@ fn load_icon(id: &str) -> Result<egui::ColorImage, String> {
         };
         let tid: u64 = field("id").and_then(|v| v.parse().ok()).ok_or("rbxthumb without an id")?;
         let kind = match field("type").unwrap_or_default().as_str() {
-            "AvatarHeadShot" | "Avatar" | "AvatarBust" => rustudio_account::characters::Thumb::User,
-            "Outfit" => rustudio_account::characters::Thumb::Outfit,
-            _ => rustudio_account::characters::Thumb::Asset,
+            "AvatarHeadShot" | "Avatar" | "AvatarBust" => roblox_editor_account::characters::Thumb::User,
+            "Outfit" => roblox_editor_account::characters::Thumb::Outfit,
+            _ => roblox_editor_account::characters::Thumb::Asset,
         };
-        rustudio_account::characters::thumbnails(kind, &[tid])
+        roblox_editor_account::characters::thumbnails(kind, &[tid])
             .map_err(|e| e.to_string())?
             .into_iter()
             .next()
             .map(|(_, b)| b)
             .ok_or("thumbnail not ready")?
-    } else if (id.starts_with("http://") || id.starts_with("https://")) && rustudio_core::assets::asset_ref(id).is_none() {
+    } else if (id.starts_with("http://") || id.starts_with("https://")) && roblox_editor_core::assets::asset_ref(id).is_none() {
         let mut resp = ureq::get(id).call().map_err(|e| e.to_string())?;
         resp.body_mut().with_config().limit(8 << 20).read_to_vec().map_err(|e| e.to_string())?
     } else {
-        rustudio_core::assets::content_blocking(id)?.as_ref().clone()
+        roblox_editor_core::assets::content_blocking(id)?.as_ref().clone()
     };
     match decode(&bytes) {
         Ok(img) => Ok(img),
@@ -409,7 +409,7 @@ fn load_icon(id: &str) -> Result<egui::ColorImage, String> {
                     Some(v) => format!("rbxassetid://{}?version={v}", inner.id),
                     None => format!("rbxassetid://{}", inner.id),
                 };
-                let b = rustudio_core::assets::content_blocking(&uri)?;
+                let b = roblox_editor_core::assets::content_blocking(&uri)?;
                 decode(&b)
             }
             None => Err(e),
@@ -419,13 +419,13 @@ fn load_icon(id: &str) -> Result<egui::ColorImage, String> {
 
 /// Extracts an inner image asset ref from a Roblox XML or binary Decal /
 /// ImageLabel / ShirtGraphic wrapper asset.
-fn extract_decal_image_ref(bytes: &[u8]) -> Option<rustudio_core::assets::AssetRef> {
+fn extract_decal_image_ref(bytes: &[u8]) -> Option<roblox_editor_core::assets::AssetRef> {
     let trimmed = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
     let start = trimmed.iter().position(|b| !b.is_ascii_whitespace()).unwrap_or(trimmed.len());
     if !trimmed[start..].starts_with(b"<roblox") {
         return None;
     }
-    if let Ok(dom) = rustudio_core::doc::Document::decode(bytes) {
+    if let Ok(dom) = roblox_editor_core::doc::Document::decode(bytes) {
         use rbx_dom_weak::types::Variant;
         for inst in dom.descendants() {
             let props: &[&str] = match inst.class.as_str() {
@@ -443,7 +443,7 @@ fn extract_decal_image_ref(bytes: &[u8]) -> Option<rustudio_core::assets::AssetR
                     Variant::String(s) => Some(s.as_str()),
                     _ => None,
                 };
-                if let Some(a) = uri.and_then(rustudio_core::assets::asset_ref) {
+                if let Some(a) = uri.and_then(roblox_editor_core::assets::asset_ref) {
                     return Some(a);
                 }
             }
@@ -454,7 +454,7 @@ fn extract_decal_image_ref(bytes: &[u8]) -> Option<rustudio_core::assets::AssetR
         let i = text.find(p)? + p.len();
         let n: String = text[i..].chars().take_while(|c| c.is_ascii_digit()).collect();
         let id = n.parse::<u64>().ok()?;
-        (id != 0).then_some(rustudio_core::assets::AssetRef { id, version: None })
+        (id != 0).then_some(roblox_editor_core::assets::AssetRef { id, version: None })
     })
 }
 
@@ -462,7 +462,7 @@ fn decode(bytes: &[u8]) -> Result<egui::ColorImage, String> {
     let img = match image::load_from_memory(bytes) {
         Ok(img) => img,
         Err(e) => {
-            let rgba = rustudio_core::texture::decode(bytes).map_err(|_| e.to_string())?;
+            let rgba = roblox_editor_core::texture::decode(bytes).map_err(|_| e.to_string())?;
             let buf = image::RgbaImage::from_raw(rgba.width, rgba.height, rgba.pixels)
                 .ok_or_else(|| e.to_string())?;
             image::DynamicImage::ImageRgba8(buf)
@@ -521,25 +521,25 @@ mod elide_tests {
 }
 
 /// True when a plugin ribbon group belongs to a built-in plugin (Roblox
-/// Studio's `builtin_*.rbxm` or Rustudio's own bundled `rustudio_*` suite).
+/// Studio's `builtin_*.rbxm` or Roblox editor's own bundled `roblox_editor_*` suite).
 /// Real Studio 0.748 routes all built-in toolbars into Home, Model, Avatar,
 /// UI, Script, or top menus (File/View/Test/Window) via `Ribbon.rbxm` and
 /// `PluginUIRelayGuard`; only user/third-party plugins belong on the Plugins
 /// ribbon tab and Plugins menu.
 pub fn is_builtin_plugin_group(plugin_name: &str) -> bool {
-    plugin_name.starts_with("builtin_") || plugin_name.starts_with("rustudio_")
+    plugin_name.starts_with("builtin_") || plugin_name.starts_with("roblox_editor_")
 }
 
 /// If a plugin ribbon group belongs to a Roblox built-in plugin that is
-/// promoted into rustudio's own ribbon / menus via the duplicated-tool
+/// promoted into Roblox editor's own ribbon / menus via the duplicated-tool
 /// selector (Toolbox, Terrain Editor, Draggers, View Selector, Rig Builder,
 /// Material Picker), returns which `BuiltinTool` owns it.
 pub fn promoted_builtin_tool(
     plugin_name: &str,
-    choices: rustudio_core::rustudio_settings::BuiltinToolChoices,
-) -> Option<rustudio_core::rustudio_settings::BuiltinTool> {
+    choices: roblox_editor_core::roblox_editor_settings::BuiltinToolChoices,
+) -> Option<roblox_editor_core::roblox_editor_settings::BuiltinTool> {
     let stem = plugin_name.strip_prefix("builtin_")?.trim_end_matches(".rbxm");
-    let tool = rustudio_core::rustudio_settings::BuiltinTool::for_plugin_stem(stem)?;
+    let tool = roblox_editor_core::roblox_editor_settings::BuiltinTool::for_plugin_stem(stem)?;
     choices.use_roblox(tool).then_some(tool)
 }
 
@@ -583,28 +583,28 @@ impl Editor {
         }
     }
 
-    /// Looks up a ribbon button belonging to a Rustudio bundled Luau plugin
-    /// (`rustudio_<stem>`) matching capability `cap` (by button id or toolbar name).
+    /// Looks up a ribbon button belonging to a Roblox editor bundled Luau plugin
+    /// (`roblox_editor_<stem>`) matching capability `cap` (by button id or toolbar name).
     pub fn bundled_capability_button(&self, cap: &str) -> Option<&RibbonButton> {
         let want_plugin = match cap {
-            "clip_editor" => Some("rustudio_AnimationEditor"),
-            "tag_editor" => Some("rustudio_TagEditor"),
-            "align" => Some("rustudio_AlignmentTool"),
-            "wind_direction" => Some("rustudio_WindControl"),
-            "collision_groups" => Some("rustudio_CollisionGroups"),
-            "audio_discovery" => Some("rustudio_AudioDiscovery"),
-            "material_manager" => Some("rustudio_MaterialManager"),
-            "pivot" | "pivot_reset" => Some("rustudio_PivotEditor"),
-            "style_editor" => Some("rustudio_StyleEditor"),
-            "nine_slice_editor" => Some("rustudio_9SliceEditor"),
-            "path_editor" => Some("rustudio_PathEditor"),
-            "texture_viewer" => Some("rustudio_TextureViewer"),
-            "player_emulator" => Some("rustudio_PlayerEmulator"),
-            "event_emulator" => Some("rustudio_EventEmulator"),
-            "force_visualization" => Some("rustudio_ForceVisualizationControl"),
-            "localization_tools" => Some("rustudio_LocalizationTools"),
-            "find_in_place" => Some("rustudio_FindInPlace"),
-            "object_browser" => Some("rustudio_ObjectBrowser"),
+            "clip_editor" => Some("roblox_editor_AnimationEditor"),
+            "tag_editor" => Some("roblox_editor_TagEditor"),
+            "align" => Some("roblox_editor_AlignmentTool"),
+            "wind_direction" => Some("roblox_editor_WindControl"),
+            "collision_groups" => Some("roblox_editor_CollisionGroups"),
+            "audio_discovery" => Some("roblox_editor_AudioDiscovery"),
+            "material_manager" => Some("roblox_editor_MaterialManager"),
+            "pivot" | "pivot_reset" => Some("roblox_editor_PivotEditor"),
+            "style_editor" => Some("roblox_editor_StyleEditor"),
+            "nine_slice_editor" => Some("roblox_editor_9SliceEditor"),
+            "path_editor" => Some("roblox_editor_PathEditor"),
+            "texture_viewer" => Some("roblox_editor_TextureViewer"),
+            "player_emulator" => Some("roblox_editor_PlayerEmulator"),
+            "event_emulator" => Some("roblox_editor_EventEmulator"),
+            "force_visualization" => Some("roblox_editor_ForceVisualizationControl"),
+            "localization_tools" => Some("roblox_editor_LocalizationTools"),
+            "find_in_place" => Some("roblox_editor_FindInPlace"),
+            "object_browser" => Some("roblox_editor_ObjectBrowser"),
             _ => None,
         };
         let groups: Vec<&RibbonGroup> = self
@@ -612,7 +612,7 @@ impl Editor {
             .model
             .groups
             .iter()
-            .filter(|g| g.plugin_name.starts_with("rustudio_"))
+            .filter(|g| g.plugin_name.starts_with("roblox_editor_"))
             .filter(|g| {
                 want_plugin.is_some_and(|w| g.plugin_name.eq_ignore_ascii_case(w))
                     || g.name.eq_ignore_ascii_case(cap)
@@ -722,10 +722,10 @@ impl Editor {
     }
 
     /// Switches a Select/Move/Scale/Rotate tool using either Roblox's dragger
-    /// plugin or rustudio's native `Tool`.
+    /// plugin or Roblox editor's native `Tool`.
     pub fn trigger_dragger_or_native(&mut self, tool: Tool, stem: &str) {
         self.weld_place = None;
-        if self.builtin_tools.use_roblox(rustudio_core::rustudio_settings::BuiltinTool::Draggers) {
+        if self.builtin_tools.use_roblox(roblox_editor_core::roblox_editor_settings::BuiltinTool::Draggers) {
             self.tool = Tool::None;
             self.trigger_promoted_plugin_button(stem);
         } else if self.native_tool_loaded(super::builtin_suite::DRAGGERS_ID) {
@@ -769,9 +769,9 @@ impl Editor {
             }
             Where::Play(side) => {
                 self.game
-                    .with_play_side(side, |rt, _, _| match rustudio_engine::runtime::world(&rt.lua) {
+                    .with_play_side(side, |rt, _, _| match roblox_editor_engine::runtime::world(&rt.lua) {
                         Ok(w) => {
-                            let d: &rustudio_core::doc::Document = w.d();
+                            let d: &roblox_editor_core::doc::Document = w.d();
                             snapshot(&rt.lua, d)
                         }
                         Err(_) => UiModel::default(),
@@ -779,7 +779,7 @@ impl Editor {
                     .unwrap_or_default()
             }
         };
-        if std::env::var_os("RUSTUDIO_PLUGIN_TRACE").is_some() && self.plugin_bar.model.groups != model.groups {
+        if std::env::var_os("ROBLOX_EDITOR_PLUGIN_TRACE").is_some() && self.plugin_bar.model.groups != model.groups {
             for g in &model.groups {
                 eprintln!(
                     "[plugin-trace] ribbon plugin={} toolbar={} buttons={} hidden={}",
@@ -1102,7 +1102,7 @@ impl Editor {
     }
 
     fn harness_tooltips(&self) -> bool {
-        std::env::var_os("RUSTUDIO_PLUGIN_TIPS").is_some()
+        std::env::var_os("ROBLOX_EDITOR_PLUGIN_TIPS").is_some()
     }
 
     // ------------------------------------------------------- Plugins menu
@@ -1248,7 +1248,7 @@ pub fn tool_for_ribbon(name: &str) -> Option<Tool> {
 }
 
 /// The UI model of a VM whose objects live in `doc`.
-pub(super) fn snapshot(lua: &mlua::Lua, doc: &rustudio_core::doc::Document) -> UiModel {
+pub(super) fn snapshot(lua: &mlua::Lua, doc: &roblox_editor_core::doc::Document) -> UiModel {
     let mut groups = toolbar::ribbon(lua, doc);
     // Stable partition: installed/built-in plugins first, local plugins last.
     groups.sort_by_key(|group| group.plugin_name.starts_with("user_"));

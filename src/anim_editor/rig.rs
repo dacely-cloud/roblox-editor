@@ -1,17 +1,17 @@
 //! Studio-matched Rig Detection, Validation, Caching, Posing, Edit-Mode FK,
-//! and `AnimSaves` / `ServerStorage.RBX_ANIMSAVES` management for Rustudio's
+//! and `AnimSaves` / `ServerStorage.RBX_ANIMSAVES` management for Roblox editor's
 //! native `AnimationClipEditor` (derived from `Util/RigInfo`,
 //! `Util/RigUtils`, and `Util/RigValidation`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use rustudio_core::time::{SystemTime, UNIX_EPOCH};
+use roblox_editor_core::time::{SystemTime, UNIX_EPOCH};
 
 use glam::{Mat3, Vec3};
 use rbx_dom_weak::types::{CFrame, Ref, Tags, Variant};
 use rbx_dom_weak::{ustr, InstanceBuilder};
-use rustudio_core::body::{is_rigid_joint, joint_enabled, joint_frames, joint_parts};
-use rustudio_core::doc::{self, Document};
-use rustudio_core::math::{cf_inv, cf_mul, Xform};
+use roblox_editor_core::body::{is_rigid_joint, joint_enabled, joint_frames, joint_parts};
+use roblox_editor_core::doc::{self, Document};
+use roblox_editor_core::math::{cf_inv, cf_mul, Xform};
 
 use crate::anim_editor::constants::{
     ANIMSAVES_NAME, AUTOMATIC_SAVE_NAME, FACE_CONTROLS_FOLDER, FACS_CONTROLS, PROP_POSITION,
@@ -1327,7 +1327,7 @@ fn solve_edit_mode_fk(
 /// Preview a physical drag without changing tracks, joint instances or history.
 /// Untouched branches keep their current local transforms.
 pub(super) fn preview_ik(doc: &mut Document, rig: &RigCache, solved: &[(String, Xform)]) {
-    let Some(root) = rig.root_part_ref.and_then(|r| rustudio_core::doc::xform_of(doc, r)) else {
+    let Some(root) = rig.root_part_ref.and_then(|r| roblox_editor_core::doc::xform_of(doc, r)) else {
         return;
     };
     let mut transforms: HashMap<_, _> = rig.joints_by_part.iter()

@@ -40,7 +40,7 @@ bitflags::bitflags! {
         /// no forced broad-phase re-insertion or solver-color reassignment (the pair-filter
         /// inputs and the bodies of its pairs are the same), and no parent mass-properties
         /// recomputation for a massless collider (its offset adds nothing to them).
-        /// (rustudio: an animated character re-poses every limb collider each frame.)
+        /// (Roblox editor: an animated character re-poses every limb collider each frame.)
         const PARENT_OFFSET = 1 << 10;
     }
 }
@@ -413,7 +413,7 @@ pub struct ColliderFlags {
     pub active_events: ActiveEvents,
     /// Whether or not the collider is enabled.
     pub enabled: ColliderEnabled,
-    /// Nobody needs this collider's sensor overlaps (rustudio: no Touched listener on its
+    /// Nobody needs this collider's sensor overlaps (Roblox editor: no Touched listener on its
     /// part). An intersection (sensor) pair whose two colliders are both quiet is never
     /// created nor tested; contact pairs are unaffected.
     pub touch_quiet: bool,

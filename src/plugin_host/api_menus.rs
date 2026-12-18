@@ -267,8 +267,8 @@ pub enum MenuView {
 
 /// `menu`'s entries, submenus expanded (a menu inside itself stops at a
 /// depth of 8). Text and titles are read live from `doc`.
-pub fn menu_view(lua: &Lua, doc: &rustudio_core::doc::Document, menu: Ref) -> Vec<MenuView> {
-    fn walk(lua: &Lua, doc: &rustudio_core::doc::Document, menu: Ref, depth: u32) -> Vec<MenuView> {
+pub fn menu_view(lua: &Lua, doc: &roblox_editor_core::doc::Document, menu: Ref) -> Vec<MenuView> {
+    fn walk(lua: &Lua, doc: &roblox_editor_core::doc::Document, menu: Ref, depth: u32) -> Vec<MenuView> {
         let s = |r: Ref, k: &str| match doc.prop(r, k) {
             Some(Variant::String(s)) => s,
             Some(Variant::ContentId(c)) => c.as_str().to_string(),
@@ -298,7 +298,7 @@ pub fn menu_view(lua: &Lua, doc: &rustudio_core::doc::Document, menu: Ref) -> Ve
 /// entry (1-based, separators not counted) and its Mth entry; anything else
 /// is an action's id, full ActionId or Text. Returns whether a popup was
 /// open.
-pub fn answer_top(lua: &Lua, doc: &rustudio_core::doc::Document, choice: &str) -> bool {
+pub fn answer_top(lua: &Lua, doc: &roblox_editor_core::doc::Document, choice: &str) -> bool {
     let Some(top) = open_menus(lua).last().cloned() else { return false };
     let c = choice.trim();
     if matches!(c.to_ascii_lowercase().as_str(), "" | "0" | "none" | "nil" | "escape") {
@@ -375,7 +375,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         }
         Ok(())
     })?;
-    let maker: mlua::Function = lua.load(SHOW_ASYNC).set_name("=rustudio.plugin_showasync").into_function()?;
+    let maker: mlua::Function = lua.load(SHOW_ASYNC).set_name("=roblox_editor.plugin_showasync").into_function()?;
     let f: mlua::Function = maker.call((open, poll_f, trigger))?;
     if let Some(mut c) = lua.app_data_mut::<Cache>() {
         c.overrides.insert("ShowAsync", f);

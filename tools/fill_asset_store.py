@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Copy rustudio's downloaded assets into an offline Studio's store.
+"""Copy Roblox editor's downloaded assets into an offline Studio's store.
 
   python3 -I tools/fill_asset_store.py [--dry-run]
 
 The reference Studio (tools/fidelity) runs offline: it can only show assets
-in ~/.local/share/rustudio/assets (<id>.<ext>, the type sniffed from the bytes
-by offline-studio/assets.py). rustudio's signed-in downloads sit in
-~/.cache/rustudio/assets/<id>_vlatest.bin. Copying them over lets Studio draw
+in ~/.local/share/roblox-editor/assets (<id>.<ext>, the type sniffed from the bytes
+by offline-studio/assets.py). Roblox editor's signed-in downloads sit in
+~/.cache/roblox-editor/assets/<id>_vlatest.bin. Copying them over lets Studio draw
 the same meshes and textures, so place comparisons (Place B's) compare like
 with like. Ids already in the store are left alone; nothing is uploaded.
 """
@@ -14,8 +14,8 @@ import os
 import shutil
 import sys
 
-CACHE = os.path.expanduser(os.environ.get("RUSTUDIO_CACHE_DIR", "~/.cache/rustudio")) + "/assets"
-STORE = os.path.join(os.path.expanduser(os.environ.get("RUSTUDIO_DATA", "~/.local/share/rustudio")), "assets")
+CACHE = os.path.expanduser(os.environ.get("ROBLOX_EDITOR_CACHE_DIR", "~/.cache/roblox-editor")) + "/assets"
+STORE = os.path.join(os.path.expanduser(os.environ.get("ROBLOX_EDITOR_DATA", "~/.local/share/roblox-editor")), "assets")
 
 
 def ext_of(head):

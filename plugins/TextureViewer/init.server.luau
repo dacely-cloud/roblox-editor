@@ -1,6 +1,6 @@
 --!strict
 --[[
-    Rustudio Built-in Suite: Texture Viewer (Luau / Vide)
+    Roblox editor Built-in Suite: Texture Viewer (Luau / Vide)
 
     1:1 recreation of Roblox Studio's TextureViewer built-in plugin:
       - Scans all 25 Studio texture properties across the entire place (or
@@ -37,7 +37,7 @@ local widget = plugin:CreateDockWidgetPluginGui(
 	DockWidgetPluginGuiInfo.new(Enum.InitialDockState.Bottom, false, false, 740, 340, 420, 200)
 )
 widget.Title = "Texture Viewer"
-widget.Name = "RustudioTextureViewer"
+widget.Name = "RobloxEditorTextureViewer"
 
 local C_BG = StudioTheme.color(Enum.StudioStyleGuideColor.MainBackground)
 local C_HEADER = StudioTheme.color(Enum.StudioStyleGuideColor.Titlebar)

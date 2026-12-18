@@ -1,8 +1,8 @@
--- Plugin:ImportFbxAnimation probe, the same file in Studio and rustudio.
+-- Plugin:ImportFbxAnimation probe, the same file in Studio and Roblox editor.
 -- Studio (studio_fbxanim.py): installed as a local plugin in a hidden Studio, idle until
 -- the driver sets workspace attributes FBXM_CASES (JSON list of {label, rig, r15, async, undo, ser})
 -- and bumps FBXM_GO, then runs each case while the driver answers each "Open 3D File" dialog.
--- rustudio (check.py fbxanim, tests_services.rs): the case list is written into AUTO below and the
+-- Roblox editor (check.py fbxanim, tests_services.rs): the case list is written into AUTO below and the
 -- dialogs are answered with --action plugin-prompt:<file>. Output lines start with
 -- "[FBXM] <label>"; captures/fbxanim-studio.txt is Studio's. Rigs (built first, in Workspace):
 --   Rig    HumanoidRootPart -Root-> LowerTorso -Waist-> UpperTorso -> RightUpperArm / LeftUpperArm / Head,

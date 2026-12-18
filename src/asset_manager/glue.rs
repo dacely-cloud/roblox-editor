@@ -4,15 +4,15 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
-use rustudio_core::time::{Duration, Instant};
+use roblox_editor_core::time::{Duration, Instant};
 
 #[cfg(any(target_os = "ios", target_os = "android"))]
-use rustudio_core::ios_dialog as rfd;
+use roblox_editor_core::ios_dialog as rfd;
 
 use crate::app::Editor;
 use crate::file_dialog::Purpose;
 use crate::toolbox::insert::Target;
-use rustudio_account::VersionType;
+use roblox_editor_account::VersionType;
 
 use super::ui::DrawCtx;
 use super::{Action, ImportModal, Scope};
@@ -40,7 +40,7 @@ impl Editor {
                     .map(|g| g.as_ref().map(|c| (c.session.downloader(), c.user_id())));
                 if let Some(s) = got {
                     #[cfg(not(target_arch = "wasm32"))]
-                    let no_session = std::env::var_os("RUSTUDIO_NO_SESSION").is_some();
+                    let no_session = std::env::var_os("ROBLOX_EDITOR_NO_SESSION").is_some();
                     #[cfg(target_arch = "wasm32")]
                     let no_session = false;
                     self.asset_manager.set_session(s.filter(|_| !no_session));
@@ -311,7 +311,7 @@ impl Editor {
             .and_then(|s| s.to_str())
             .unwrap_or("asset");
         let base_dir = if in_memory.is_some() { None } else { path.parent() };
-        let dom = rustudio_core::asset_import::import_local_bytes_with_siblings(
+        let dom = roblox_editor_core::asset_import::import_local_bytes_with_siblings(
             name, bytes, base_dir, companions, target,
         )?;
         let refs = self.game.doc.try_paste_dom(dom, parent, "Insert from file");
@@ -321,7 +321,7 @@ impl Editor {
         Ok(refs)
     }
 
-    /// Opens a place of the experience in a new rustudio window on desktop, or
+    /// Opens a place of the experience in a new Roblox editor window on desktop, or
     /// switches to it in the active session on mobile (`ios`/`android`) and
     /// `wasm32` where spawning a second app process is not permitted. The place
     /// already open here is not opened twice.
@@ -473,7 +473,7 @@ impl Editor {
                 .cloud
                 .as_ref()
                 .filter(|c| {
-                    c.creator_type == rustudio_account::cloud::CreatorKind::Group
+                    c.creator_type == roblox_editor_account::cloud::CreatorKind::Group
                         && c.creator_id > 0
                 })
                 .map(|c| c.creator_id),

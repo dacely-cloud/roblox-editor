@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""FBX animation variants for measuring Studio's Plugin:ImportFbxAnimation (rustudio's own files).
+"""FBX animation variants for measuring Studio's Plugin:ImportFbxAnimation (Roblox editor's own files).
 Each variant changes one thing of make_fixtures.py's wave scene, so a Studio capture of the import
 isolates one rule. Writes them into OUT_DIR (default: ./variants next to this script).
 
@@ -349,7 +349,7 @@ def a_node(n, ind):
 
 
 def write_ascii(scene):
-    out = "; FBX 7.4.0 project file\n; rustudio fixture generator\n\n"
+    out = "; FBX 7.4.0 project file\n; Roblox editor fixture generator\n\n"
     for n in mf.complete(scene):
         if n.name in ("FileId", "CreationTime", "Creator"):
             continue

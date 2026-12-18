@@ -22,9 +22,9 @@ use egui::{
 };
 use rbx_dom_weak::types::{Ref, UDim, UDim2, Variant, Vector2 as RbxVec2};
 use rbx_dom_weak::ustr;
-use rustudio_core::doc::{self, enum_u32, f32_of, Document};
-use rustudio_engine::gui::GuiBox;
-use rustudio_engine::theme;
+use roblox_editor_core::doc::{self, enum_u32, f32_of, Document};
+use roblox_editor_engine::gui::GuiBox;
+use roblox_editor_engine::theme;
 
 use crate::app::Editor;
 
@@ -41,7 +41,7 @@ const ROTATE_SNAP_90_DEG: f32 = 4.5;
 const ANCHOR_SNAP_EPS: f32 = 0.05;
 
 fn gui_precise_pointer() -> bool {
-    rustudio_core::rustudio_settings::virtual_mouse_enabled()
+    roblox_editor_core::roblox_editor_settings::virtual_mouse_enabled()
         || crate::virtual_mouse::is_physical_mouse_active()
 }
 
@@ -568,7 +568,7 @@ pub(crate) fn snap_gui_rotation(
         } else if near_90 {
             nearest_90
         } else if rotate_inc > 0.0 {
-            rustudio_core::math::snap(raw_deg, rotate_inc)
+            roblox_editor_core::math::snap(raw_deg, rotate_inc)
         } else {
             (raw_deg * 10.0).round() / 10.0
         }
@@ -1134,8 +1134,8 @@ impl Editor {
         r = r.union(Rect::from_center_size(rot_pos, Vec2::ZERO));
         let pad = if !gui_precise_pointer()
             && (cfg!(any(target_os = "android", target_os = "ios"))
-                || rustudio_core::rustudio_settings::mobile_ui()
-                || rustudio_core::rustudio_settings::touch_device())
+                || roblox_editor_core::roblox_editor_settings::mobile_ui()
+                || roblox_editor_core::roblox_editor_settings::touch_device())
         {
             HANDLE_HIT_TOUCH
         } else {
@@ -1160,8 +1160,8 @@ impl Editor {
         let mapper = CanvasMapper::from_editor(self, rect);
         let touch = !gui_precise_pointer()
             && (cfg!(any(target_os = "android", target_os = "ios"))
-                || rustudio_core::rustudio_settings::mobile_ui()
-                || rustudio_core::rustudio_settings::touch_device());
+                || roblox_editor_core::roblox_editor_settings::mobile_ui()
+                || roblox_editor_core::roblox_editor_settings::touch_device());
         let hit_px = if touch { HANDLE_HIT_TOUCH } else { HANDLE_HIT_DESKTOP };
         let anchor_hit_px = if touch { ANCHOR_HIT_TOUCH } else { ANCHOR_HIT_DESKTOP };
         let selected = selected_screen_guis(self);
@@ -1486,7 +1486,7 @@ impl Editor {
         let mapper = CanvasMapper::from_editor(self, rect);
         let touch = !gui_precise_pointer()
             && (cfg!(any(target_os = "android", target_os = "ios"))
-                || rustudio_core::rustudio_settings::mobile_ui());
+                || roblox_editor_core::roblox_editor_settings::mobile_ui());
         let hit_px = if touch { HANDLE_HIT_TOUCH } else { HANDLE_HIT_DESKTOP };
         let anchor_hit_px = if touch { ANCHOR_HIT_TOUCH } else { ANCHOR_HIT_DESKTOP };
         let (shift, ctrl, alt, esc, primary_down, primary_pressed) = ctx.input(|i| {
@@ -1753,12 +1753,12 @@ impl Editor {
                 // unselected HUD/overlay still rotates the camera.
                 #[cfg(test)]
                 let mobile_on = crate::viewport::gizmo_tests::test_mobile_ui_override()
-                    .unwrap_or_else(rustudio_core::rustudio_settings::mobile_ui);
+                    .unwrap_or_else(roblox_editor_core::roblox_editor_settings::mobile_ui);
                 #[cfg(not(test))]
-                let mobile_on = rustudio_core::rustudio_settings::mobile_ui();
+                let mobile_on = roblox_editor_core::roblox_editor_settings::mobile_ui();
                 let touch_drag_nav = cfg!(any(target_os = "android", target_os = "ios"))
                     || mobile_on
-                    || rustudio_core::rustudio_settings::touch_device();
+                    || roblox_editor_core::roblox_editor_settings::touch_device();
                 let move_refs = if hit_selected.is_some() {
                     selected
                 } else if !touch_drag_nav {
@@ -2286,7 +2286,7 @@ impl Editor {
         let clip_painter = painter.with_clip_rect(rect);
         let touch = !gui_precise_pointer()
             && (cfg!(any(target_os = "android", target_os = "ios"))
-                || rustudio_core::rustudio_settings::mobile_ui());
+                || roblox_editor_core::roblox_editor_settings::mobile_ui());
         let handle_r = if touch { HANDLE_RADIUS_TOUCH } else { HANDLE_RADIUS_DESKTOP };
         let hit_px = if touch { HANDLE_HIT_TOUCH } else { HANDLE_HIT_DESKTOP };
         let anchor_hit_px = if touch { ANCHOR_HIT_TOUCH } else { ANCHOR_HIT_DESKTOP };

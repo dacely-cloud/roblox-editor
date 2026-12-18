@@ -11,9 +11,9 @@ impl Editor {
         for tool in [Tool::Select, Tool::Move, Tool::Scale, Tool::Rotate] {
             for model in [false, true] {
               for count in [1, 2] {
-                self.game.doc = rustudio_core::doc::Document::new_place();
-                self.game.scene = rustudio_render::scene::Scene::default();
-                self.game.cam = rustudio_render::camera::Camera::default();
+                self.game.doc = roblox_editor_core::doc::Document::new_place();
+                self.game.scene = roblox_editor_render::scene::Scene::default();
+                self.game.cam = roblox_editor_render::camera::Camera::default();
                 self.game.cam.pos = Vec3::new(0.0, 20.0, 30.0);
                 self.game.cam.yaw = 0.0;
                 self.game.cam.pitch = -0.5;
@@ -26,7 +26,7 @@ impl Editor {
                 for i in 0..count {
                     let x = i as f32 * 6.0;
                     let root = if model { self.game.doc.insert(parent, rbx_dom_weak::InstanceBuilder::new("Model")) } else { parent };
-                    let r = self.game.doc.insert(root, rustudio_core::doc::new_part("DragRegression", 1,
+                    let r = self.game.doc.insert(root, roblox_editor_core::doc::new_part("DragRegression", 1,
                         Vec3::new(x, 3.0, 0.0), Vec3::splat(2.0), [160, 160, 160]));
                     parts.push(r);
                     selected.push(if model { root } else { r });
@@ -50,7 +50,7 @@ impl Editor {
                     else { self.update_drag(rect, q, false, false); }
                     let originals = parts.clone();
                     let frozen: Vec<_> = originals.iter().map(|r| self.game.doc.dom.get_by_ref(*r).unwrap().properties.clone()).collect();
-                    if std::env::var_os("RUSTUDIO_DUPLICATE_DRAG_BEFORE").is_some() {
+                    if std::env::var_os("ROBLOX_EDITOR_DUPLICATE_DRAG_BEFORE").is_some() {
                         // Reproduce the original action, which only replaced selection.
                         let refs = self.game.doc.duplicate(&self.game.doc.selection.clone());
                         self.select(refs);

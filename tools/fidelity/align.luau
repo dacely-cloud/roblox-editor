@@ -1,6 +1,6 @@
 -- Fidelity prelude, run on the client in both engines right after Play:
 -- Studio spawns the character at a random point on the SpawnLocation's top,
--- rustudio at its centre. Once the character exists it is put on the centre,
+-- Roblox editor at its centre. Once the character exists it is put on the centre,
 -- facing the way it spawned, so both engines' frames show the same scene.
 -- (A place without a character or a SpawnLocation is left alone.)
 task.spawn(function()

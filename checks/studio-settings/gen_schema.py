@@ -127,7 +127,7 @@ PAGES = [
             ('Physical Draggers Select Scope (Alt-click) By Default', 'Physical Draggers Select Scope By Default', 'b', True),
             ('Use Bounding Box Move Handles', 'Use Bounding Box Move Handles', 'b', False),
         ]),
-        # Rustudio's 3D transform handles.
+        # Roblox editor's 3D transform handles.
         ('Transform Gizmos', [
             ('Gizmo Size', 'GizmoSizePercent', 'i', 100),
             ('Gizmo Thickness', 'GizmoThicknessPercent', 'i', 100),

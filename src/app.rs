@@ -6,10 +6,10 @@ mod startup;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use rustudio_core::time::{Duration, Instant};
+use roblox_editor_core::time::{Duration, Instant};
 
 #[cfg(any(target_os = "ios", target_os = "android"))]
-use rustudio_core::ios_dialog as rfd;
+use roblox_editor_core::ios_dialog as rfd;
 
 use egui::RichText;
 use egui_dock::{DockArea, DockState, TabViewer};
@@ -17,16 +17,16 @@ use glam::Vec3;
 use rbx_dom_weak::types::Ref;
 use rbx_dom_weak::InstanceBuilder;
 
-use rustudio_core::doc::{self, DocKind, Document};
+use roblox_editor_core::doc::{self, DocKind, Document};
 use crate::explorer::ExplorerState;
-use rustudio_core::mech;
+use roblox_editor_core::mech;
 use crate::properties::PropertiesState;
-use rustudio_render::render::MeshKind;
+use roblox_editor_render::render::MeshKind;
 use crate::selftest::SelfTest;
-use rustudio_engine::theme;
+use roblox_editor_engine::theme;
 use crate::viewport::GizmoDrag;
 
-pub use rustudio_core::log::{Level, LogLine, tee_log};
+pub use roblox_editor_core::log::{Level, LogLine, tee_log};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tool {
@@ -83,7 +83,7 @@ pub enum Tab {
     /// open, the virtual controller is on.
     ControllerEmulator,
     /// View > MicroProfiler (Ctrl+F6): the profiler window
-    /// (crates/rustudio-profiler-ui), its own OS window by default.
+    /// (crates/roblox-editor-profiler-ui), its own OS window by default.
     Profiler,
     /// A script open in the code editor.
     Script(Ref),
@@ -95,7 +95,7 @@ pub enum Tab {
     /// A plugin's DockWidgetPluginGui (src/plugin_host/widgets_ui.rs: the
     /// slot number of its `edit_<plugin>_<id>` key).
     Plugin(u32),
-    /// A programmable RusTudio addon's dockable panel, keyed by interned
+    /// A programmable Roblox editor addon's dockable panel, keyed by interned
     /// `"{addon_id}:{panel_id}"` (src/addons/host.rs).
     Addon(&'static str),
 }
@@ -167,7 +167,7 @@ pub struct Harness {
     pub plugin_dirs: Vec<PathBuf>,
     pub no_plugins: bool,
     pub plugins_started: bool,
-    /// `--addon DIR` (repeatable), `--with-addons`, `--no-addons`: RusTudio addon discovery overrides.
+    /// `--addon DIR` (repeatable), `--with-addons`, `--no-addons`: Roblox editor addon discovery overrides.
     pub addon_dirs: Vec<PathBuf>,
     pub with_addons: bool,
     pub no_addons: bool,
@@ -191,7 +191,7 @@ impl Harness {
                     shift: false,
                     mods: egui::Modifiers::NONE,
                 },
-                started: rustudio_core::sim_clock::now(),
+                started: roblox_editor_core::sim_clock::now(),
                 held: 0.0,
                 screenshot: None,
                 screenshot_requested: false,
@@ -247,7 +247,7 @@ impl Harness {
 use crate::game::Game;
 use crate::run_harness::{RunHarness, frame_grid};
 pub use crate::run_harness::{EXIT_CODE, HarnessAction, save_png};
-use rustudio_render::camera::Camera;
+use roblox_editor_render::camera::Camera;
 
 /// Bounded backoff retry entry for textures and TexturePacks inside a
 /// recently inserted model (whose child image assets may still be clearing
@@ -359,14 +359,14 @@ pub struct Editor {
     /// Studio plugins in the edit DataModel (src/plugin_host).
     pub plugins: crate::plugin_host::PluginHost,
     /// Latched built-in plugin toggle and per-tool native/Roblox choices.
-    pub builtin_tools: rustudio_core::rustudio_settings::BuiltinToolChoices,
+    pub builtin_tools: roblox_editor_core::roblox_editor_settings::BuiltinToolChoices,
     /// Plugin toolbars / menus / shortcuts as the editor draws them
     /// (src/plugin_host/ui_ribbon.rs).
     pub plugin_bar: crate::plugin_host::ui_ribbon::PluginUi,
     /// Plugin dock widgets' panels, CoreGui over the edit viewport, and the
     /// edit-mode input plugins hear (src/plugin_host/widgets_ui.rs).
     pub plugin_ui: crate::plugin_host::widgets_ui::PluginUi,
-    /// RUSTUDIO_CONTROL: the comparison-capture socket (src/control.rs).
+    /// ROBLOX_EDITOR_CONTROL: the comparison-capture socket (src/control.rs).
     #[cfg(unix)]
     pub control: Option<crate::control::Control>,
     /// The built-in MCP server and its panel (src/mcp).
@@ -392,9 +392,9 @@ pub struct Editor {
     pub pending_asset_retries: Vec<PendingAssetRetry>,
     /// The MicroProfiler window while its tab is open (recording runs while
     /// it exists; dropping it stops recording).
-    pub profiler: Option<rustudio_profiler_ui::ProfilerWindow>,
+    pub profiler: Option<roblox_editor_profiler_ui::ProfilerWindow>,
     /// This frame's Toolbox preview ViewportFrames (drawn with the GUI's).
-    pub toolbox_vf: std::collections::HashMap<rbx_dom_weak::types::Ref, rustudio_render::render::vf::Request>,
+    pub toolbox_vf: std::collections::HashMap<rbx_dom_weak::types::Ref, roblox_editor_render::render::vf::Request>,
     /// Physical key positions held (movement keys; src/keys.rs).
     /// Seconds the fly keys have been held / released (speed ramp).
     pub fly_held: f32,
@@ -470,7 +470,7 @@ pub struct Editor {
     /// Draggable, resizable on-screen Virtual Mouse touchpad overlay.
     pub virtual_mouse: crate::virtual_mouse::VirtualMousePad,
     /// In-flight yielding Command Bar evaluations `(play_side, eval_id)`.
-    pub(crate) command_evals: Vec<(Option<rustudio_engine::runtime::Side>, u64)>,
+    pub(crate) command_evals: Vec<(Option<roblox_editor_engine::runtime::Side>, u64)>,
     pub(crate) command_eval_seq: u64,
     /// Background `.rbxm`/`.rbxmx` decode completions for `insert_model_file`.
     model_imports_tx: std::sync::mpsc::Sender<PendingModelImport>,
@@ -510,19 +510,19 @@ pub enum PendingAction {
     /// whether to take a local copy of a Team Create place.
     OpenCloud(u64, Option<u64>, bool),
     /// Join the live Team Create session for a place (from Manage Collaborators).
-    JoinTeamCreate(rustudio_account::CloudOrigin),
+    JoinTeamCreate(roblox_editor_account::CloudOrigin),
     /// Reconnect to a disconnected live Team Create session (from the status bar).
     ReconnectTeamCreate(u64, u64),
     /// File > Close Place: back to the Start Page.
     Close,
     Quit,
-    /// File > Restart rustudio: a fresh process on the same place.
+    /// File > Restart Roblox editor: a fresh process on the same place.
     Restart,
     /// Recover a crash-saved local Auto-Recovery file.
     RecoverAutoSave(Box<crate::autosave::RecoveryEntry>),
 }
 
-pub struct RustudioApp {
+pub struct RobloxEditorApp {
     watchdog: crate::frame_watchdog::Watchdog,
     updater: crate::update::Updater,
     pub(crate) last_ui_frame: Option<Instant>,
@@ -534,7 +534,7 @@ pub struct RustudioApp {
     last_mcp_bg_tick: Instant,
     #[cfg(any(target_os = "ios", target_os = "android"))]
     touch_scroll: crate::touch_scroll::TouchScroll,
-    /// Last `rustudio_engine::theme::rev()` applied to `egui_ctx`.
+    /// Last `roblox_editor_engine::theme::rev()` applied to `egui_ctx`.
     applied_theme_rev: u64,
     /// Last `crate::addons::font_config_rev()` applied to `egui_ctx`.
     applied_font_rev: u64,
@@ -554,17 +554,17 @@ pub struct RustudioApp {
 /// Studio's starting layout, from the placement table (src/panels.rs):
 /// Explorer right, Properties under it, Output under the 3D view.
 pub fn default_dock() -> DockState<Tab> {
-    default_dock_for(rustudio_core::rustudio_settings::BuiltinToolChoices::default())
+    default_dock_for(roblox_editor_core::roblox_editor_settings::BuiltinToolChoices::default())
 }
 
-pub fn default_dock_for(choices: rustudio_core::rustudio_settings::BuiltinToolChoices) -> DockState<Tab> {
+pub fn default_dock_for(choices: roblox_editor_core::roblox_editor_settings::BuiltinToolChoices) -> DockState<Tab> {
     let mut dock = DockState::new(vec![Tab::Viewport]);
     let none = HashMap::new();
     for t in [Tab::Explorer, Tab::Properties, Tab::Output] {
         crate::panels::place(&mut dock, t, &none);
     }
     #[cfg(not(target_arch = "wasm32"))]
-    if choices.use_native(rustudio_core::rustudio_settings::BuiltinTool::Toolbox) {
+    if choices.use_native(roblox_editor_core::roblox_editor_settings::BuiltinTool::Toolbox) {
         crate::panels::place(&mut dock, Tab::Toolbox, &none);
     }
     #[cfg(target_arch = "wasm32")]
@@ -716,7 +716,7 @@ fn strip_disabled_native_tabs(
     }
 }
 
-impl RustudioApp {
+impl RobloxEditorApp {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         open: Option<PathBuf>,
@@ -734,7 +734,7 @@ impl RustudioApp {
                     // SAFETY: winit's root display stays alive for the lifetime of the process.
                     unsafe {
                         crate::os_clipboard::init_wayland_display(w.display.as_ptr());
-                        // Fallback in case RustudioApp was constructed outside NativeLoop.
+                        // Fallback in case RobloxEditorApp was constructed outside NativeLoop.
                         crate::wayland_dnd::init_wayland_display(w.display.as_ptr());
                     }
                     crate::wayland_dnd::set_egui_ctx(cc.egui_ctx.clone());
@@ -761,28 +761,28 @@ impl RustudioApp {
         // and the first frames draw.
         #[cfg(not(target_arch = "wasm32"))]
         if open.is_some() {
-            rustudio_player::play::prefetch_for_play();
+            roblox_editor_player::play::prefetch_for_play();
         }
         let mut app = Self::new_in(&cc.egui_ctx, cc.wgpu_render_state.clone(), wayland, open, harness, demo);
         app.ed.plugins.set_repaint_context(cc.egui_ctx.clone());
         app.ed.plugin_store.set_repaint_context(cc.egui_ctx.clone());
         app.ed.plugin_bar.icons.set_repaint_context(cc.egui_ctx.clone());
-        rustudio_core::load_trace::mark("app created");
+        roblox_editor_core::load_trace::mark("app created");
         app
     }
 
     #[cfg(target_arch = "wasm32")]
     pub fn new_web(cc: &eframe::CreationContext<'_>, demo: bool) -> Self {
         crate::wayland_dnd::init_web_canvas();
-        rustudio_core::rustudio_settings::set_touch_device(crate::android_bridge::is_touch_browser());
+        roblox_editor_core::roblox_editor_settings::set_touch_device(crate::android_bridge::is_touch_browser());
         let web_mobile_default = crate::android_bridge::detect_mobile_browser();
-        rustudio_core::rustudio_settings::set_default_mobile_ui(web_mobile_default);
+        roblox_editor_core::roblox_editor_settings::set_default_mobile_ui(web_mobile_default);
         if let Some(forced) = crate::android_bridge::web_layout_override() {
-            rustudio_core::rustudio_settings::set_mobile_ui_session(forced);
-        } else if !rustudio_core::rustudio_settings::has_mobile_ui_override() && web_mobile_default {
-            rustudio_core::rustudio_settings::set_mobile_ui_session(true);
+            roblox_editor_core::roblox_editor_settings::set_mobile_ui_session(forced);
+        } else if !roblox_editor_core::roblox_editor_settings::has_mobile_ui_override() && web_mobile_default {
+            roblox_editor_core::roblox_editor_settings::set_mobile_ui_session(true);
         }
-        crate::addons::init(rustudio_addons::DiscoveryConfig::web());
+        crate::addons::init(roblox_editor_addons::DiscoveryConfig::web());
         let harness = Harness {
             run: RunHarness::default(),
             selftest: None,
@@ -821,9 +821,9 @@ impl RustudioApp {
         crate::studio_hooks::install();
         crate::addons::apply_fonts(egui_ctx);
         theme::apply(egui_ctx);
-        rustudio_engine::mouse_lock::note_window(wayland);
-        let builtin_tools = rustudio_core::rustudio_settings::BuiltinToolChoices::from_settings();
-        let initial_tool = if builtin_tools.use_roblox(rustudio_core::rustudio_settings::BuiltinTool::Draggers) {
+        roblox_editor_engine::mouse_lock::note_window(wayland);
+        let builtin_tools = roblox_editor_core::roblox_editor_settings::BuiltinToolChoices::from_settings();
+        let initial_tool = if builtin_tools.use_roblox(roblox_editor_core::roblox_editor_settings::BuiltinTool::Draggers) {
             Tool::None
         } else {
             Tool::Select
@@ -831,7 +831,7 @@ impl RustudioApp {
         let (model_imports_tx, model_imports_rx) = std::sync::mpsc::channel();
         if let Some(ref rs) = render_state {
             let info = rs.adapter.get_info();
-            rustudio_core::log::set_gpu_info(
+            roblox_editor_core::log::set_gpu_info(
                 &info.name,
                 &format!("{:?}", info.backend),
                 &info.driver,
@@ -958,11 +958,11 @@ impl RustudioApp {
         });
         ed.init_native_plugin_suite();
         ed.info(format!(
-            "rustudio {} ready. Reflection database has {} classes.",
+            "Roblox editor {} ready. Reflection database has {} classes.",
             env!("CARGO_PKG_VERSION"),
             doc::db().classes.len()
         ));
-        let unseen_crashes = rustudio_core::crash::unseen_reports();
+        let unseen_crashes = roblox_editor_core::crash::unseen_reports();
         for line in &unseen_crashes {
             ed.error(line.clone());
         }
@@ -970,7 +970,7 @@ impl RustudioApp {
         if !unseen_crashes.is_empty()
             && crate::layout_store::enabled(&ed.harness)
             && !ed.harness.run.no_ui
-            && !rustudio_core::deterministic()
+            && !roblox_editor_core::deterministic()
         {
             ed.ui.debug_report.note_unseen_crashes(unseen_crashes);
         }
@@ -988,7 +988,7 @@ impl RustudioApp {
                     .unwrap_or_default();
                 let want_demo = search.contains("place=demo");
                 if !want_demo {
-                    if let Some(castle) = rustudio_core::assets::read_studio_file("templates/castle.rbxl") {
+                    if let Some(castle) = roblox_editor_core::assets::read_studio_file("templates/castle.rbxl") {
                         ed.open_bytes("Castle", &castle);
                         ed.game.doc.clear_history();
                     } else {
@@ -1018,9 +1018,9 @@ impl RustudioApp {
             ed.device_sim.shown = true;
             ed.device_sim.select(Some(&id));
             ed.device_sim.orientation = if portrait {
-                rustudio_core::devices::Orientation::Portrait
+                roblox_editor_core::devices::Orientation::Portrait
             } else {
-                rustudio_core::devices::Orientation::Landscape
+                roblox_editor_core::devices::Orientation::Landscape
             };
         }
         ed.ui.show_core_gui = ed.harness.run.show_core_gui;
@@ -1034,25 +1034,25 @@ impl RustudioApp {
             // Deterministic play-session timing for the scripted test.
             ed.game.fixed_dt = Some(1.0 / 60.0);
         }
-        // RUSTUDIO_FIXED_DT=HZ (tests only): Play steps 1/HZ s a frame however
-        // long frames take (with RUSTUDIO_GAME_CLOCK, probes timed by os.clock
+        // ROBLOX_EDITOR_FIXED_DT=HZ (tests only): Play steps 1/HZ s a frame however
+        // long frames take (with ROBLOX_EDITOR_GAME_CLOCK, probes timed by os.clock
         // see an unloaded machine).
-        if let Some(hz) = std::env::var("RUSTUDIO_FIXED_DT").ok().and_then(|v| v.parse::<f32>().ok()).filter(|h| *h > 0.0) {
+        if let Some(hz) = std::env::var("ROBLOX_EDITOR_FIXED_DT").ok().and_then(|v| v.parse::<f32>().ok()).filter(|h| *h > 0.0) {
             ed.game.fixed_dt = Some(1.0 / hz);
         }
-        // --fixed-dt (crates/rustudio-core/src/sim_clock.rs): the same fixed step, every clock on it.
-        if let Some(dt) = rustudio_core::sim_clock::dt() {
+        // --fixed-dt (crates/roblox-editor-core/src/sim_clock.rs): the same fixed step, every clock on it.
+        if let Some(dt) = roblox_editor_core::sim_clock::dt() {
             ed.game.fixed_dt = Some(dt);
         }
         if ((ed.harness.selftest.is_none() && ed.harness.run.bench.is_none())
-            || std::env::var_os("RUSTUDIO_SESSION").is_some())
-            && std::env::var_os("RUSTUDIO_NO_SESSION").is_none()
+            || std::env::var_os("ROBLOX_EDITOR_SESSION").is_some())
+            && std::env::var_os("ROBLOX_EDITOR_NO_SESSION").is_none()
         {
             // The session (login keyring) is checked in the background, for
             // real playthroughs too (--screenshot): asset downloads and the
             // avatar. LoadAsset at Play start waits for the check. The
-            // self-test and --bench opt in with RUSTUDIO_SESSION=1;
-            // RUSTUDIO_NO_SESSION=1 keeps any run signed out.
+            // self-test and --bench opt in with ROBLOX_EDITOR_SESSION=1;
+            // ROBLOX_EDITOR_NO_SESSION=1 keeps any run signed out.
             ed.game.account.restore();
         }
         if let Some((u, p)) = ed.harness.team_create { ed.open_team_create(u, p); }
@@ -1068,7 +1068,7 @@ impl RustudioApp {
         ed.cloud.picker_when_ready = ed.harness.roblox_picker;
         ed.cloud.settings_open = ed.harness.roblox_settings;
         #[cfg(unix)]
-        if let Ok(path) = std::env::var("RUSTUDIO_CONTROL") {
+        if let Ok(path) = std::env::var("ROBLOX_EDITOR_CONTROL") {
             match crate::control::Control::listen(&path) {
                 Ok(c) => {
                     ed.control = Some(c);
@@ -1090,18 +1090,18 @@ impl RustudioApp {
         // `--open-roblox` / `--team-create` is still checking the session and
         // downloading/joining, so the opening modal appears over the Start Page
         // instead of flashing an empty Untitled baseplate). Test and harness
-        // runs (and RUSTUDIO_NO_START_PAGE=1) go straight to the editor.
+        // runs (and ROBLOX_EDITOR_NO_START_PAGE=1) go straight to the editor.
         let plain = ed.harness.plain();
-        // RUSTUDIO_START_PAGE=1 forces it (screenshots of the page itself).
-        let forced = std::env::var_os("RUSTUDIO_START_PAGE").is_some();
-        if !ed.harness.run.no_ui && (forced || (!open_local && !demo && plain && std::env::var_os("RUSTUDIO_NO_START_PAGE").is_none())) {
+        // ROBLOX_EDITOR_START_PAGE=1 forces it (screenshots of the page itself).
+        let forced = std::env::var_os("ROBLOX_EDITOR_START_PAGE").is_some();
+        if !ed.harness.run.no_ui && (forced || (!open_local && !demo && plain && std::env::var_os("ROBLOX_EDITOR_NO_START_PAGE").is_none())) {
             ed.show_start_page();
-            let page = std::env::var("RUSTUDIO_START_PAGE").unwrap_or_default();
+            let page = std::env::var("ROBLOX_EDITOR_START_PAGE").unwrap_or_default();
             ed.start.open_page(&page);
             #[cfg(any(target_os = "android", target_os = "ios"))]
-            if !forced && !rustudio_core::rustudio_settings::setup_done() {
+            if !forced && !roblox_editor_core::roblox_editor_settings::setup_done() {
                 #[cfg(target_os = "android")]
-                let is_test = rustudio_core::android_ffi::is_test_loop();
+                let is_test = roblox_editor_core::android_ffi::is_test_loop();
                 #[cfg(not(target_os = "android"))]
                 let is_test = false;
                 if !is_test {
@@ -1129,7 +1129,7 @@ impl RustudioApp {
             }
             layout = Some(crate::layout_store::Saver::new(saved.as_ref()));
             // (plugin widgets' restore state beside layout.json)
-            crate::plugin_host::widgets_ui::set_persist_dir(Some(rustudio_core::paths::config().join("rustudio")));
+            crate::plugin_host::widgets_ui::set_persist_dir(Some(roblox_editor_core::paths::config().join("roblox-editor")));
         }
         ed.game.show_core_gui = ed.ui.show_core_gui;
         strip_disabled_native_tabs(&mut dock, &mut panels, &ed);
@@ -1144,7 +1144,7 @@ impl RustudioApp {
             dock = DockState::new(vec![Tab::Viewport]);
         }
         // `--play` starts once the 3D view has its size (Camera.ViewportSize).
-        RustudioApp {
+        RobloxEditorApp {
             watchdog: crate::frame_watchdog::Watchdog::new(egui_ctx.clone()),
             updater: crate::update::Updater::start(),
             last_ui_frame: None,
@@ -1204,7 +1204,7 @@ impl Editor {
                 }
             }
             for &pack in &entry.packs {
-                if rustudio_render::matpack::is_surface_appearance_pack_failed(pack)
+                if roblox_editor_render::matpack::is_surface_appearance_pack_failed(pack)
                     && !all_packs.contains(&pack)
                 {
                     all_packs.push(pack);
@@ -1214,7 +1214,7 @@ impl Editor {
         let mut cleared = self.game.assets.retry_ids(&all_ids);
         cleared |= self.game.textures.retry_ids(&all_ids);
         for &pack in &all_packs {
-            cleared |= rustudio_render::matpack::retry_surface_appearance_pack(pack);
+            cleared |= roblox_editor_render::matpack::retry_surface_appearance_pack(pack);
         }
         if cleared {
             self.game.asset_gen += 1;
@@ -1252,12 +1252,12 @@ impl Editor {
                 .packs
                 .iter()
                 .copied()
-                .filter(|&p| rustudio_render::matpack::is_surface_appearance_pack_failed(p))
+                .filter(|&p| roblox_editor_render::matpack::is_surface_appearance_pack_failed(p))
                 .collect();
             let pending_packs = self.pending_asset_retries[i]
                 .packs
                 .iter()
-                .any(|&p| rustudio_render::matpack::is_surface_appearance_pack_pending(p));
+                .any(|&p| roblox_editor_render::matpack::is_surface_appearance_pack_pending(p));
 
             if failed_ids.is_empty() && failed_packs.is_empty() {
                 if pending_ids || pending_packs {
@@ -1274,7 +1274,7 @@ impl Editor {
             let mut cleared = self.game.assets.retry_ids(&failed_ids);
             cleared |= self.game.textures.retry_ids(&failed_ids);
             for &pack in &failed_packs {
-                cleared |= rustudio_render::matpack::retry_surface_appearance_pack(pack);
+                cleared |= roblox_editor_render::matpack::retry_surface_appearance_pack(pack);
             }
             any_cleared |= cleared;
 
@@ -1302,11 +1302,11 @@ impl Editor {
 
     pub fn push_log(&mut self, level: Level, text: impl Into<String>) {
         let text = text.into();
-        rustudio_core::log::record_output(level, &text);
+        roblox_editor_core::log::record_output(level, &text);
         match level {
-            Level::Info | Level::System => log::info!(target: "rustudio::editor", "{text}"),
-            Level::Warn => log::warn!(target: "rustudio::editor", "{text}"),
-            Level::Error => log::error!(target: "rustudio::editor", "{text}"),
+            Level::Info | Level::System => log::info!(target: "roblox_editor::editor", "{text}"),
+            Level::Warn => log::warn!(target: "roblox_editor::editor", "{text}"),
+            Level::Error => log::error!(target: "roblox_editor::editor", "{text}"),
         }
         self.game.push_log(level, text);
         self.flush_output_changes();
@@ -1404,7 +1404,7 @@ impl Editor {
     /// Manage Plugins, permission prompts, Publish as Plugin (and Customize Shortcuts).
     fn plugin_manager_ui(&mut self, ctx: &egui::Context) {
         let client = self.game.account.shared_client();
-        let suite_dir = crate::plugin_host::source::rustudio_suite_plugins_dir();
+        let suite_dir = crate::plugin_host::source::roblox_editor_suite_plugins_dir();
         let suite = self.suite_items();
         let actions = crate::plugin_store::ui::show_with_suite(
             ctx,
@@ -1536,11 +1536,11 @@ impl Editor {
         self.ui.panel_requests.retain(|(tab, _)| !matches!(tab, Tab::Script(_)));
         self.game.cancel_play_start();
         self.game.doc = doc;
-        rustudio_engine::bytecode_cache::prewarm_doc(&self.game.doc);
+        roblox_editor_engine::bytecode_cache::prewarm_doc(&self.game.doc);
         // Keep Roblox-Place-Id in sync with the active document so opening a
         // template or new place does not retain a stale cloud place ID.
         #[cfg(not(target_arch = "wasm32"))]
-        if std::env::var_os("RUSTUDIO_PLACE_CONTEXT").is_none() {
+        if std::env::var_os("ROBLOX_EDITOR_PLACE_CONTEXT").is_none() {
             let place_id = self
                 .game
                 .doc
@@ -1559,17 +1559,17 @@ impl Editor {
                         .and_then(|v| v.get("place_id")?.as_u64())
                 })
                 .unwrap_or(0);
-            rustudio_account::session::set_place_context(place_id);
+            roblox_editor_account::session::set_place_context(place_id);
         }
         #[cfg(target_arch = "wasm32")]
         {
-            rustudio_account::session::set_place_context(
+            roblox_editor_account::session::set_place_context(
                 self.game.doc.cloud.as_ref().map_or(0, |c| c.place_id),
             );
         }
         self.game.edit_audio.reset();
         self.game.reset_place_caches();
-        rustudio_core::assets::prescan_document_assets(&self.game.doc);
+        roblox_editor_core::assets::prescan_document_assets(&self.game.doc);
         self.drag = None;
         self.pinch_scale = None;
         self.hover = None;
@@ -1582,7 +1582,7 @@ impl Editor {
         // Plugins run in the place that's open: the
         // old place's go, the new place gets them all.
         self.plugin_store.on_place_opened();
-        self.builtin_tools = rustudio_core::rustudio_settings::BuiltinToolChoices::from_settings();
+        self.builtin_tools = roblox_editor_core::roblox_editor_settings::BuiltinToolChoices::from_settings();
         self.native_plugins_on_place_changed();
         self.sync_native_builtins();
         if self.native_tool_loaded(crate::plugin_host::builtin_suite::DRAGGERS_ID) && self.tool == Tool::None {
@@ -1590,7 +1590,7 @@ impl Editor {
         }
         if self.harness.plugins_started && !self.harness.no_plugins {
             self.plugins.replace_builtins(self.builtin_tools);
-            if self.builtin_tools.use_roblox(rustudio_core::rustudio_settings::BuiltinTool::ViewSelector) {
+            if self.builtin_tools.use_roblox(roblox_editor_core::roblox_editor_settings::BuiltinTool::ViewSelector) {
                 self.plugins.wake_plugin_by_name("ViewSelector");
             }
         }
@@ -1623,16 +1623,16 @@ impl Editor {
         }
         // A copy downloaded from Roblox (places/<id>/origin.json beside it):
         // assets are asked for in that place's context, as when opened from
-        // Roblox. RUSTUDIO_PLACE_CONTEXT (harness) wins.
+        // Roblox. ROBLOX_EDITOR_PLACE_CONTEXT (harness) wins.
         #[cfg(not(target_arch = "wasm32"))]
-        if std::env::var_os("RUSTUDIO_PLACE_CONTEXT").is_none() {
+        if std::env::var_os("ROBLOX_EDITOR_PLACE_CONTEXT").is_none() {
             let origin = path.parent().map(|d| d.join("origin.json"));
             let place = origin
                 .and_then(|o| std::fs::read_to_string(o).ok())
                 .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
                 .and_then(|v| v.get("place_id")?.as_u64())
                 .unwrap_or(0);
-            rustudio_account::session::set_place_context(place);
+            roblox_editor_account::session::set_place_context(place);
         }
         // A project folder, or a project file itself.
         if path.is_dir() {
@@ -1649,7 +1649,7 @@ impl Editor {
             self.game.edit_audio.reset();
             self.game.reset_place_caches();
             self.game.doc = Document::placeholder();
-            rustudio_core::heap::trim();
+            roblox_editor_core::heap::trim();
             true
         } else {
             false
@@ -1657,10 +1657,10 @@ impl Editor {
         match Document::open(&path) {
             Ok(d) => {
                 let n = d.dom.descendants().count();
-                rustudio_core::load_trace::mark("document built");
+                roblox_editor_core::load_trace::mark("document built");
                 self.set_document(d);
                 self.queue_file_preview(&path);
-                rustudio_core::load_trace::mark(&format!("opened ({n} instances)"));
+                roblox_editor_core::load_trace::mark(&format!("opened ({n} instances)"));
                 self.info(format!("Opened {} ({n} instances)", path.display()));
             }
             Err(e) => {
@@ -1860,7 +1860,7 @@ impl Editor {
                         let drop_target = self.pending_web_drop_target.take();
                         let parent = self.paste_target(false);
                         let target = self.import_target_kind(parent);
-                        match rustudio_core::asset_import::import_local_bytes(&name, &bytes, None, target) {
+                        match roblox_editor_core::asset_import::import_local_bytes(&name, &bytes, None, target) {
                             Ok(dom) => self.paste_imported_dom(dom, parent, drop_target, &name),
                             Err(e) => self.error(format!("Failed to insert {name}: {e}")),
                         }
@@ -1998,8 +1998,8 @@ impl Editor {
                 let mut target = path;
                 if Document::kind_for(&target).is_none() {
                     let ext = match self.game.doc.kind {
-                        rustudio_core::doc::DocKind::Place => "rbxl",
-                        rustudio_core::doc::DocKind::Model => "rbxm",
+                        roblox_editor_core::doc::DocKind::Place => "rbxl",
+                        roblox_editor_core::doc::DocKind::Model => "rbxm",
                     };
                     let mut os = target.into_os_string();
                     os.push(".");
@@ -2054,7 +2054,7 @@ impl Editor {
                     let _ = std::thread::Builder::new()
                         .name("asset-export".into())
                         .spawn(move || {
-                            let res = rustudio_core::asset_import::resolve_exportable_asset_bytes(
+                            let res = roblox_editor_core::asset_import::resolve_exportable_asset_bytes(
                                 &uri,
                                 doc_dir.as_deref(),
                                 unwrap_decal,
@@ -2153,7 +2153,7 @@ impl Editor {
         }
         // A place opened from Roblox: Ctrl+S is Save to Roblox, as in Studio.
         if self.game.doc.cloud.is_some() || self.live_team_create_ids().is_some() {
-            return self.save_cloud(rustudio_account::VersionType::Saved, false);
+            return self.save_cloud(roblox_editor_account::VersionType::Saved, false);
         }
         #[cfg(any(target_arch = "wasm32", target_os = "android"))]
         {
@@ -2279,18 +2279,18 @@ impl Editor {
                 #[cfg(target_os = "android")]
                 if p.to_string_lossy().contains("Exports/saf_") {
                     // Android SAF exports stage into an ephemeral dir that
-                    // RustudioActivity deletes once flushed; don't leave
+                    // RobloxEditorActivity deletes once flushed; don't leave
                     // doc.path pointing at the deleted staging folder.
                     self.game.doc.path = prev_path.filter(|old| !old.to_string_lossy().contains("Exports/saf_"));
                 }
                 #[cfg(target_os = "ios")]
-                let ios_staged_export = p.to_string_lossy().contains("rustudio_export_");
+                let ios_staged_export = p.to_string_lossy().contains("roblox_editor_export_");
                 #[cfg(target_os = "ios")]
                 if ios_staged_export {
                     // iOS "Save to Files…" stages into an ephemeral temp dir that
                     // IosBridge deletes once UIDocumentPickerViewController finishes;
                     // don't leave doc.path pointing at the deleted staging folder.
-                    self.game.doc.path = prev_path.filter(|old| !old.to_string_lossy().contains("rustudio_export_"));
+                    self.game.doc.path = prev_path.filter(|old| !old.to_string_lossy().contains("roblox_editor_export_"));
                 }
                 self.autosave.on_manual_save(self.game.doc.id);
                 self.queue_file_preview(&p);
@@ -2329,15 +2329,15 @@ impl Editor {
         }
     }
 
-    pub(crate) fn import_target_kind(&self, parent: Ref) -> rustudio_core::asset_import::TargetKind {
-        use rustudio_core::asset_import::TargetKind;
+    pub(crate) fn import_target_kind(&self, parent: Ref) -> roblox_editor_core::asset_import::TargetKind {
+        use roblox_editor_core::asset_import::TargetKind;
         let Some(cls) = self.game.doc.class_of(parent) else {
             return TargetKind::Workspace;
         };
-        if rustudio_core::doc::is_a(cls.as_str(), "BasePart") {
+        if roblox_editor_core::doc::is_a(cls.as_str(), "BasePart") {
             TargetKind::BasePart
-        } else if rustudio_core::doc::is_a(cls.as_str(), "GuiObject")
-            || rustudio_core::doc::is_a(cls.as_str(), "LayerCollector")
+        } else if roblox_editor_core::doc::is_a(cls.as_str(), "GuiObject")
+            || roblox_editor_core::doc::is_a(cls.as_str(), "LayerCollector")
         {
             TargetKind::GuiObject
         } else {
@@ -2348,11 +2348,11 @@ impl Editor {
     pub fn insert_from_file(&mut self) {
         use crate::file_dialog::{Kind, Purpose};
         let d = rfd::AsyncFileDialog::new()
-            .add_filter("All Supported Assets", rustudio_core::asset_import::ALL_IMPORT_EXTENSIONS)
+            .add_filter("All Supported Assets", roblox_editor_core::asset_import::ALL_IMPORT_EXTENSIONS)
             .add_filter("Roblox Models", &["rbxm", "rbxmx"])
-            .add_filter("3D Models & Meshes", rustudio_core::asset_import::MESH_3D_EXTENSIONS)
-            .add_filter("Images", rustudio_core::asset_import::IMAGE_EXTENSIONS)
-            .add_filter("Audio", rustudio_core::asset_import::AUDIO_EXTENSIONS);
+            .add_filter("3D Models & Meshes", roblox_editor_core::asset_import::MESH_3D_EXTENSIONS)
+            .add_filter("Images", roblox_editor_core::asset_import::IMAGE_EXTENSIONS)
+            .add_filter("Audio", roblox_editor_core::asset_import::AUDIO_EXTENSIONS);
         self.dialogs.start(Purpose::InsertModel, d, Kind::PickFile);
     }
 
@@ -2360,7 +2360,7 @@ impl Editor {
         use crate::file_dialog::{Kind, Purpose};
         let d = rfd::AsyncFileDialog::new()
             .set_title("Import 3D Model")
-            .add_filter("3D Models & Meshes", rustudio_core::asset_import::MESH_3D_EXTENSIONS);
+            .add_filter("3D Models & Meshes", roblox_editor_core::asset_import::MESH_3D_EXTENSIONS);
         self.dialogs.start(Purpose::InsertModel, d, Kind::PickFile);
     }
 
@@ -2375,7 +2375,7 @@ impl Editor {
         });
         let parent = self.paste_target(false);
         let target = if drop_target.is_some() {
-            rustudio_core::asset_import::TargetKind::Workspace
+            roblox_editor_core::asset_import::TargetKind::Workspace
         } else {
             self.import_target_kind(parent)
         };
@@ -2385,7 +2385,7 @@ impl Editor {
         match std::thread::Builder::new()
             .name("model-import".into())
             .spawn(move || {
-                let result = rustudio_core::asset_import::import_local_file(&path, target);
+                let result = roblox_editor_core::asset_import::import_local_file(&path, target);
                 let _ = tx.send(PendingModelImport { path, parent, drop_target, doc_id, result });
             })
         {
@@ -2438,7 +2438,7 @@ impl Editor {
                     None => {
                         let p = ray_origin + ray_dir * 64.0;
                         if self.game.snap_move && self.game.move_inc > 0.0 {
-                            let s = |v: f32| rustudio_core::math::snap(v, self.game.move_inc);
+                            let s = |v: f32| roblox_editor_core::math::snap(v, self.game.move_inc);
                             Vec3::new(s(p.x), s(p.y), s(p.z))
                         } else {
                             p
@@ -2642,7 +2642,7 @@ impl Editor {
         }
     }
 
-    pub fn export_asset_file(&mut self, asset: rustudio_core::asset_import::ExportableAsset) {
+    pub fn export_asset_file(&mut self, asset: roblox_editor_core::asset_import::ExportableAsset) {
         #[cfg(not(target_arch = "wasm32"))]
         if self.pending_asset_export.is_some() {
             self.warn("An asset export is already running");
@@ -2651,14 +2651,14 @@ impl Editor {
         let doc_dir = self.game.doc.path.as_deref().and_then(std::path::Path::parent);
         #[cfg(target_arch = "wasm32")]
         {
-            match rustudio_core::asset_import::resolve_exportable_asset_bytes(
+            match roblox_editor_core::asset_import::resolve_exportable_asset_bytes(
                 &asset.uri,
                 doc_dir,
                 asset.unwrap_decal,
                 false,
             ) {
                 Ok(bytes) => {
-                    let ext = rustudio_core::asset_import::detect_asset_extension(&bytes)
+                    let ext = roblox_editor_core::asset_import::detect_asset_extension(&bytes)
                         .unwrap_or(asset.default_ext);
                     let filename = format!("{}.{ext}", asset.stem);
                     crate::file_dialog::download_bytes(&filename, &bytes);
@@ -2670,14 +2670,14 @@ impl Editor {
         #[cfg(not(target_arch = "wasm32"))]
         {
             use crate::file_dialog::{Kind, Purpose};
-            let detected_ext = rustudio_core::asset_import::resolve_exportable_asset_bytes(
+            let detected_ext = roblox_editor_core::asset_import::resolve_exportable_asset_bytes(
                 &asset.uri,
                 doc_dir,
                 asset.unwrap_decal,
                 false,
             )
             .ok()
-            .and_then(|b| rustudio_core::asset_import::detect_asset_extension(&b))
+            .and_then(|b| roblox_editor_core::asset_import::detect_asset_extension(&b))
             .unwrap_or(asset.default_ext);
             let default_name = format!("{}.{detected_ext}", asset.stem);
             let d = rfd::AsyncFileDialog::new()
@@ -2739,10 +2739,10 @@ impl Editor {
         if self.marquee.is_some() || self.game.doc.selection == self.last_selection {
             return;
         }
-        if std::env::var_os("RUSTUDIO_PICK_TRACE").is_some() {
+        if std::env::var_os("ROBLOX_EDITOR_PICK_TRACE").is_some() {
             eprintln!("[pick selection] {:?}", self.game.doc.selection.iter().map(|r| self.game.doc.dom.get_by_ref(*r).map(|i| (&i.name, &i.class))).collect::<Vec<_>>());
         }
-        if !rustudio_core::rustudio_settings::explorer_expand_selection() {
+        if !roblox_editor_core::roblox_editor_settings::explorer_expand_selection() {
             self.last_selection.clone_from(&self.game.doc.selection);
             return;
         }
@@ -3078,7 +3078,7 @@ impl Editor {
 
     pub fn csg_union(&mut self) {
         let sel = self.game.doc.selection.clone();
-        match rustudio_engine::runtime::domains::geometry::ops::doc_union(&mut self.game.doc, &sel) {
+        match roblox_editor_engine::runtime::domains::geometry::ops::doc_union(&mut self.game.doc, &sel) {
             Ok(r) => self.select(vec![r]),
             Err(e) => self.warn(e),
         }
@@ -3086,7 +3086,7 @@ impl Editor {
 
     pub fn csg_intersect(&mut self) {
         let sel = self.game.doc.selection.clone();
-        match rustudio_engine::runtime::domains::geometry::ops::doc_intersect(&mut self.game.doc, &sel) {
+        match roblox_editor_engine::runtime::domains::geometry::ops::doc_intersect(&mut self.game.doc, &sel) {
             Ok(r) => self.select(vec![r]),
             Err(e) => self.warn(e),
         }
@@ -3094,7 +3094,7 @@ impl Editor {
 
     pub fn csg_negate(&mut self) {
         let sel = self.game.doc.selection.clone();
-        match rustudio_engine::runtime::domains::geometry::ops::doc_negate(&mut self.game.doc, &sel) {
+        match roblox_editor_engine::runtime::domains::geometry::ops::doc_negate(&mut self.game.doc, &sel) {
             Ok(refs) => self.select(refs),
             Err(e) => self.warn(e),
         }
@@ -3102,7 +3102,7 @@ impl Editor {
 
     pub fn csg_separate(&mut self) {
         let sel = self.game.doc.selection.clone();
-        match rustudio_engine::runtime::domains::geometry::ops::doc_separate(&mut self.game.doc, &sel) {
+        match roblox_editor_engine::runtime::domains::geometry::ops::doc_separate(&mut self.game.doc, &sel) {
             Ok(refs) => self.select(refs),
             Err(e) => self.warn(e),
         }
@@ -3173,7 +3173,7 @@ impl Editor {
             }
             max_t
         });
-        let snap_v = |v: f32| rustudio_core::math::snap(v, if self.game.snap_move { self.game.move_inc } else { 0.0 });
+        let snap_v = |v: f32| roblox_editor_core::math::snap(v, if self.game.snap_move { self.game.move_inc } else { 0.0 });
         let (hit, sky_fallback) = match best {
             Some((t, exact_y)) if t < 500.0 => {
                 let mut h = ray.at(t);
@@ -3220,7 +3220,7 @@ impl Editor {
                 .with_property(
                     "CFrame",
                     rbx_dom_weak::types::CFrame::new(
-                        rustudio_core::math::rv3(pos),
+                        roblox_editor_core::math::rv3(pos),
                         rbx_dom_weak::types::Matrix3::identity(),
                     ),
                 );
@@ -3399,7 +3399,7 @@ impl Editor {
             found = true;
         }
         for r in self.selected_attachments() {
-            if let Some(xf) = rustudio_core::attachment::world(&self.game.doc, r, true) {
+            if let Some(xf) = roblox_editor_core::attachment::world(&self.game.doc, r, true) {
                 lo = lo.min(xf.pos);
                 hi = hi.max(xf.pos);
                 found = true;
@@ -3417,7 +3417,7 @@ impl Editor {
         match self.selection_bounds() {
             Some((mn, mx)) => {
                 self.game.cam.frame((mn + mx) * 0.5, (mx - mn).length() * 0.5);
-                self.game.cam.mode = rustudio_render::camera::CameraMode::Orbit;
+                self.game.cam.mode = roblox_editor_render::camera::CameraMode::Orbit;
             }
             None => self.warn("Select a part to focus on"),
         }
@@ -3738,12 +3738,12 @@ impl Editor {
             && self.terrain_ed.tool.is_some_and(crate::terrain_editor::Tool::is_region)
         {
             if self.terrain_ed.clipboard.is_some() && self.harness.selftest.is_none() {
-                ctx.copy_text("rustudio: terrain region copied".to_string());
+                ctx.copy_text("Roblox editor: terrain region copied".to_string());
             }
             return;
         }
         if !self.clipboard_in_os && self.clipboard.is_some() && self.harness.selftest.is_none() {
-            ctx.copy_text(format!("rustudio: {} object(s) copied", self.game.doc.selection.len()));
+            ctx.copy_text(format!("Roblox editor: {} object(s) copied", self.game.doc.selection.len()));
         }
     }
 
@@ -3842,7 +3842,7 @@ impl Editor {
         self.pinch_scale = None;
             self.part_drag = None;
             self.marquee = None;
-            if self.builtin_tools.use_roblox(rustudio_core::rustudio_settings::BuiltinTool::Draggers) {
+            if self.builtin_tools.use_roblox(roblox_editor_core::roblox_editor_settings::BuiltinTool::Draggers) {
                 self.lock_return_dragger = self.active_roblox_dragger_stem();
                 self.lock_return_tool = (self.tool != Tool::None).then_some(self.tool);
             } else {
@@ -3860,7 +3860,7 @@ impl Editor {
         }
         let prev_dragger = self.lock_return_dragger.take();
         let prev_tool = self.lock_return_tool.take();
-        if self.builtin_tools.use_roblox(rustudio_core::rustudio_settings::BuiltinTool::Draggers) {
+        if self.builtin_tools.use_roblox(roblox_editor_core::roblox_editor_settings::BuiltinTool::Draggers) {
             self.tool = prev_tool
                 .filter(|t| !matches!(t, Tool::Select | Tool::Move | Tool::Scale | Tool::Rotate | Tool::Lock))
                 .unwrap_or(Tool::None);
@@ -3950,7 +3950,7 @@ impl Editor {
                 self.autosave.on_clean_exit();
                 self.disconnect_live_session();
                 crate::studio_settings::flush();
-                rustudio_core::rustudio_settings::flush();
+                roblox_editor_core::roblox_editor_settings::flush();
                 #[cfg(target_arch = "wasm32")]
                 {
                     // `std::process::exit(0)` traps WASM with `RuntimeError: unreachable`
@@ -3970,7 +3970,7 @@ impl Editor {
         }
     }
 
-    /// Starts a new rustudio on what's open now (the live Team Create
+    /// Starts a new Roblox editor on what's open now (the live Team Create
     /// session, the file or project folder, or a Roblox place's local copy)
     /// and exits this one.
     fn restart(&mut self) {
@@ -3982,7 +3982,7 @@ impl Editor {
         {
             self.disconnect_live_session();
             crate::studio_settings::flush();
-            rustudio_core::rustudio_settings::flush();
+            roblox_editor_core::roblox_editor_settings::flush();
             if let Some(w) = web_sys::window() {
                 let _ = w.location().reload();
             }
@@ -4000,7 +4000,7 @@ impl Editor {
             }
             // After an update or in-place reinstall the running file was renamed/unlinked: start the new one.
             let exe = crate::update::launch_exe()
-                .unwrap_or_else(|_| PathBuf::from("rustudio"));
+                .unwrap_or_else(|_| PathBuf::from("roblox-editor"));
             match std::process::Command::new(&exe).args(&args).spawn() {
                 Ok(_) => std::process::exit(0),
                 Err(e) => self.error(format!("Restart failed: couldn't start {}: {e}", exe.display())),
@@ -4014,7 +4014,7 @@ impl Editor {
 impl Editor {
     fn status_bar(&mut self, ui: &mut egui::Ui) {
         self.hud.status_drawn = true;
-        let compact = rustudio_core::rustudio_settings::touch_device();
+        let compact = roblox_editor_core::roblox_editor_settings::touch_device();
         if compact {
             let style = ui.style_mut();
             style.text_styles.insert(egui::TextStyle::Body, egui::FontId::proportional(9.5));
@@ -4033,7 +4033,7 @@ impl Editor {
                 ui.label(RichText::new(format!("● {s}")).color(theme::error()).strong());
                 ui.separator();
             }
-            let tool_label = if self.builtin_tools.use_roblox(rustudio_core::rustudio_settings::BuiltinTool::Draggers)
+            let tool_label = if self.builtin_tools.use_roblox(roblox_editor_core::roblox_editor_settings::BuiltinTool::Draggers)
                 && self.tool == Tool::None
             {
                 self.active_roblox_dragger_label().unwrap_or(self.tool.label())
@@ -4070,7 +4070,7 @@ impl Editor {
                     ui.label(RichText::new(badge).color(col));
                     let icon_sz = if compact { 10.0 } else { 12.0 };
                     let (ir, _) = ui.allocate_exact_size(egui::vec2(icon_sz, icon_sz), egui::Sense::hover());
-                    rustudio_engine::ti::paint(ui.painter(), ir, icon, col);
+                    roblox_editor_engine::ti::paint(ui.painter(), ir, icon, col);
                 }
             });
         });
@@ -4419,7 +4419,7 @@ impl TabViewer for Viewer<'_> {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, tab: &mut Tab) {
-        let _p = rustudio_core::bench::scope(match tab {
+        let _p = roblox_editor_core::bench::scope(match tab {
             Tab::Viewport => "viewport",
             Tab::PlayClient(_) => "play_client",
             Tab::Explorer => "explorer",
@@ -4568,13 +4568,13 @@ impl TabViewer for Viewer<'_> {
                 let rect = ui.available_rect_before_wrap();
                 let mut c = ui.new_child(egui::UiBuilder::new().max_rect(rect));
                 c.set_clip_rect(rect);
-                let p = self.ed.profiler.get_or_insert_with(rustudio_profiler_ui::ProfilerWindow::new);
+                let p = self.ed.profiler.get_or_insert_with(roblox_editor_profiler_ui::ProfilerWindow::new);
                 p.can_open_scripts = true;
                 p.show(&mut c);
                 if let Some((path, line)) = p.take_open_script() {
                     self.ed.open_script_named(&path, line);
                 }
-                if let Some(r) = rustudio_core::profiler::pixel_inspect::take_select_instance() {
+                if let Some(r) = roblox_editor_core::profiler::pixel_inspect::take_select_instance() {
                     if self.ed.game.doc.dom.get_by_ref(r).is_some() {
                         self.ed.select(vec![r]);
                     }
@@ -4793,7 +4793,7 @@ impl TabViewer for Viewer<'_> {
     }
 }
 
-impl RustudioApp {
+impl RobloxEditorApp {
     fn reset_document_tabs(&mut self) {
         if std::mem::take(&mut self.ed.document_tabs_reset) {
             crate::panels::close_document_tabs(&mut self.dock, &mut self.panels);
@@ -4840,7 +4840,7 @@ impl RustudioApp {
     fn panel_windows(&mut self, ctx: &egui::Context, windows: &[(String, String)], dock_rect: egui::Rect) {
         // Single-viewport platforms (Web / iOS / Android) cannot open native OS
         // windows — `show_viewport_immediate` falls back to an embedded egui
-        // Window with a duplicate outer title bar ("Panel — rustudio") around
+        // Window with a duplicate outer title bar ("Panel — Roblox editor") around
         // the DockArea's own tab bar. Migrate any persisted/restored `popped`
         // windows into native floating DockArea surfaces and clear `Home::Window`
         // entries so saved layouts never resurrect duplicate title bars.
@@ -4909,7 +4909,7 @@ impl RustudioApp {
             // desktop). That's not fatal: skip the window this frame, and
             // after a run of failures dock its tabs back.
             let builder = w.builder();
-            let shown = rustudio_core::crash::recoverable(std::panic::AssertUnwindSafe(|| ctx.show_viewport_immediate(id, builder, |ui, class| {
+            let shown = roblox_editor_core::crash::recoverable(std::panic::AssertUnwindSafe(|| ctx.show_viewport_immediate(id, builder, |ui, class| {
                 ed.ui.popped_class = Some(class);
                 let vctx = ui.ctx().clone();
                 if vctx.input(|i| i.focused) && crate::os_clipboard::take_pending_paste_key().is_some() {
@@ -4954,9 +4954,9 @@ impl RustudioApp {
                 }
                 Err(_) => {
                     w.fails += 1;
-                    eprintln!("rustudio: panel window {} could not be shown ({} frames)", w.key, w.fails);
+                    eprintln!("Roblox editor: panel window {} could not be shown ({} frames)", w.key, w.fails);
                     ctx.request_repaint();
-                    w.fails >= rustudio_core::mech::PANEL_WINDOW_MAX_FAILS
+                    w.fails >= roblox_editor_core::mech::PANEL_WINDOW_MAX_FAILS
                 }
             };
             if close {
@@ -5114,7 +5114,7 @@ fn finish_mobile_ime_and_clipboard(ctx: &egui::Context) {
     #[cfg(any(target_os = "ios", target_os = "android"))]
     lift_for_keyboard(ctx);
     #[cfg(target_os = "android")]
-    // Android soft keyboard is owned exclusively by `RustudioActivity`'s
+    // Android soft keyboard is owned exclusively by `RobloxEditorActivity`'s
     // `ImeBridgeView` via `sync_android_keyboard`. Clearing `o.ime` here
     // prevents `egui-winit` from calling `winit`'s `set_ime_allowed` on
     // `DecorView` (which uses `SHOW_IMPLICIT`/`HIDE_IMPLICIT_ONLY` with no
@@ -5144,15 +5144,15 @@ fn apply_mobile_paste_events(events: &mut Vec<egui::Event>, paste_key_pressed: b
     }
 }
 
-impl eframe::App for RustudioApp {
+impl eframe::App for RobloxEditorApp {
     fn on_exit(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]
         self.ed.flush_clip_scene();
         self.ed.flush_camera_state();
         self.ed.autosave.on_clean_exit();
         crate::studio_settings::flush();
-        rustudio_core::rustudio_settings::flush();
-        rustudio_render::pipeline_cache::save(true);
+        roblox_editor_core::roblox_editor_settings::flush();
+        roblox_editor_render::pipeline_cache::save(true);
         crate::plugin_host::widgets_ui::on_exit();
         if let Some(s) = self.layout.as_mut() {
             s.save(&self.dock, &self.panels, &self.ed);
@@ -5177,7 +5177,7 @@ impl eframe::App for RustudioApp {
                 if slot.is_none() {
                     *slot = web_sys::window()
                         .and_then(|w| w.document())
-                        .and_then(|d| d.get_element_by_id("rustudio_canvas"))
+                        .and_then(|d| d.get_element_by_id("roblox_editor_canvas"))
                         .and_then(|el| el.dyn_into::<web_sys::HtmlCanvasElement>().ok());
                 }
                 slot.clone()
@@ -5214,7 +5214,7 @@ impl eframe::App for RustudioApp {
                 clamp_mobile_max_texture_side(
                     raw,
                     ctx.input(|i| i.max_texture_side),
-                    rustudio_core::rustudio_settings::mobile_ui(),
+                    roblox_editor_core::roblox_editor_settings::mobile_ui(),
                 );
                 let clamp_max_side = raw
                     .max_texture_side
@@ -5281,7 +5281,7 @@ impl eframe::App for RustudioApp {
                 // Drain raw HTML5 Pointer Lock mouse deltas (CSS px) and inject
                 // them as `Event::MouseMoved` so Shift Lock, first-person, and
                 // right-drag orbit camera receive unclamped motion.
-                let (ldx, ldy) = rustudio_core::studio_vfs::take_pointer_lock_delta();
+                let (ldx, ldy) = roblox_editor_core::studio_vfs::take_pointer_lock_delta();
                 if ldx != 0.0 || ldy != 0.0 {
                     let zoom = ctx.zoom_factor().max(0.1);
                     raw.events.push(egui::Event::MouseMoved(egui::vec2(ldx / zoom, ldy / zoom)));
@@ -5401,7 +5401,7 @@ impl eframe::App for RustudioApp {
             raw.safe_area_insets = Some(egui::SafeAreaInsets::default());
             for ev in &raw.events {
                 if let egui::Event::WindowFocused(focused) = *ev {
-                    rustudio_core::android_telemetry::push(
+                    roblox_editor_core::android_telemetry::push(
                         "input",
                         &format!("win_focus={focused} raw_focused={}", raw.focused),
                     );
@@ -5469,16 +5469,16 @@ impl eframe::App for RustudioApp {
             });
             let sel_handle_rects = ctx.data(|d| {
                 let frame = d
-                    .get_temp::<u64>(egui::Id::new("rustudio_touch_sel_handles_frame"))
+                    .get_temp::<u64>(egui::Id::new("roblox_editor_touch_sel_handles_frame"))
                     .unwrap_or(0);
                 if ctx.cumulative_frame_nr().saturating_sub(frame) <= 2 {
-                    d.get_temp::<Vec<egui::Rect>>(egui::Id::new("rustudio_touch_sel_handles"))
+                    d.get_temp::<Vec<egui::Rect>>(egui::Id::new("roblox_editor_touch_sel_handles"))
                 } else {
                     None
                 }
             });
             let explorer_dragging = crate::explorer::explorer_drag_active(ctx);
-            let desktop_dock = !rustudio_core::rustudio_settings::mobile_ui();
+            let desktop_dock = !roblox_editor_core::roblox_editor_settings::mobile_ui();
             let block_scroll = self.ed.mobile_ui.customize_mode
                 || self.ed.mobile_ui.desktop_fly_customize
                 || self.ed.mobile_ui.script_touch_select
@@ -5544,7 +5544,7 @@ impl eframe::App for RustudioApp {
         // pointer is dropped before the script's own input goes in.
         if cfg!(windows)
             && (self.ed.harness.selftest.is_some() || self.ed.harness.run.screenshot.is_some() || self.ed.harness.ui_shots.is_some())
-            && std::env::var_os("RUSTUDIO_VISIBLE_TESTS").is_none()
+            && std::env::var_os("ROBLOX_EDITOR_VISIBLE_TESTS").is_none()
         {
             raw.events.retain(|e| {
                 !matches!(
@@ -5559,7 +5559,7 @@ impl eframe::App for RustudioApp {
             });
         }
         // When the OS clipboard holds only custom binary data (e.g.
-        // `application/x-roblox-studio` copied from Roblox Studio or Rustudio)
+        // `application/x-roblox-studio` copied from Roblox Studio or Roblox editor)
         // with no `text/plain`, `egui-winit` swallows Ctrl+V without emitting
         // `Event::Paste` or `Event::Key(V)`. Synthesise an empty `Event::Paste`
         // when no text widget wants keyboard input so editor Paste / Paste Into
@@ -5619,7 +5619,7 @@ impl eframe::App for RustudioApp {
         let game_owns_tab = self.ed.game.play_game_input()
             || (self.ed.game.is_multi_window() && self.ed.game.focused_play_client().is_some());
         if game_owns_tab && ctx.memory(|m| m.focused().is_none()) {
-            rustudio_player::keys::PhysicalKeys::keep_tab_for_game(raw);
+            roblox_editor_player::keys::PhysicalKeys::keep_tab_for_game(raw);
         }
         self.ed.fullscreen_input(raw);
         self.ed.game.phys.ingest(raw);
@@ -5634,21 +5634,21 @@ impl eframe::App for RustudioApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        rustudio_render::gpu_health::check();
+        roblox_editor_render::gpu_health::check();
         // The driver's pipeline cache goes to disk once a burst of pipeline
         // builds is over (pipeline_cache.rs): the next start skips them.
-        rustudio_render::pipeline_cache::save(false);
-        if let Some(message) = rustudio_render::gpu_health::take_uncaptured() {
+        roblox_editor_render::pipeline_cache::save(false);
+        if let Some(message) = roblox_editor_render::gpu_health::take_uncaptured() {
             self.ed.warn(message);
         }
         self.last_ui_frame = Some(Instant::now());
         if self.egui_ctx.is_none() {
-            rustudio_core::load_trace::mark("first ui pass");
+            roblox_editor_core::load_trace::mark("first ui pass");
             let ctx_clone = ui.ctx().clone();
             #[cfg(target_os = "ios")]
             {
                 let wake_ctx = ctx_clone.clone();
-                rustudio_core::ios_ffi::set_input_wake_callback(move || {
+                roblox_editor_core::ios_ffi::set_input_wake_callback(move || {
                     wake_ctx.request_repaint();
                 });
             }
@@ -5795,7 +5795,7 @@ impl IosTrimGate {
     }
 }
 
-impl RustudioApp {
+impl RobloxEditorApp {
     /// Resets frame timing and pacing state when the OS brings the app back
     /// to the foreground (e.g. after switching apps on iOS) to avoid a
     /// post-resume delta/FPS spike.
@@ -5822,8 +5822,8 @@ impl RustudioApp {
             self.ed.game.doc.mark_render_readers();
         }
         #[cfg(not(target_arch = "wasm32"))]
-        if rustudio_core::default_scripts::studio_dir().is_none() {
-            rustudio_core::studio_content::spawn_background_install_if_missing();
+        if roblox_editor_core::default_scripts::studio_dir().is_none() {
+            roblox_editor_core::studio_content::spawn_background_install_if_missing();
         }
         if let Some(ctx) = &self.egui_ctx {
             ctx.request_repaint();
@@ -5877,7 +5877,7 @@ impl RustudioApp {
     /// Fixed-step and harness runs stay frame-driven, so they replay the same.
     fn hidden_interval(&self) -> Option<std::time::Duration> {
         let ed = &self.ed;
-        if rustudio_core::rustudio_settings::performance_value("background") == "pause"
+        if roblox_editor_core::roblox_editor_settings::performance_value("background") == "pause"
             || ed.game.fixed_dt.is_some()
             || ed.harness.run.screenshot.is_some()
             || ed.harness.run.bench.is_some()
@@ -5898,7 +5898,7 @@ impl RustudioApp {
     fn hidden_tick(&mut self, now: Instant) -> Option<Instant> {
         let interval = self.hidden_interval()?;
         if now >= self.last_hidden_tick + interval {
-            let _p = rustudio_core::bench::scope("hidden_tick");
+            let _p = roblox_editor_core::bench::scope("hidden_tick");
             self.last_hidden_tick = now;
             self.watchdog.hidden();
             let ed = &mut self.ed;
@@ -5960,7 +5960,7 @@ impl RustudioApp {
     }
 
     fn tick_plugins(ed: &mut Editor, last_tick: &mut Instant, now: Instant) {
-        let _p = rustudio_core::bench::scope("plugin_tick");
+        let _p = roblox_editor_core::bench::scope("plugin_tick");
         let dt = now.saturating_duration_since(std::mem::replace(last_tick, now)).as_secs_f32();
         let step = ed.game.fixed_dt.map_or_else(|| frame_grid(dt) as f64, f64::from);
         ed.plugin_tick(step);
@@ -5980,11 +5980,11 @@ impl RustudioApp {
         // A display frame ends here and the next begins (the profiler gathers
         // every thread's records at this boundary).
         if !crate::native_loop::NATIVE_FRAMES.load(std::sync::atomic::Ordering::Relaxed) {
-            rustudio_core::profiler::frame(rustudio_core::profiler::FrameKind::Render);
+            roblox_editor_core::profiler::frame(roblox_editor_core::profiler::FrameKind::Render);
         }
         // (the whole frame, for --bench: the editor's and --no-ui's alike)
-        let _frame_scope = rustudio_core::bench::scope("frame");
-        rustudio_core::sim_clock::advance();
+        let _frame_scope = roblox_editor_core::bench::scope("frame");
+        roblox_editor_core::sim_clock::advance();
         let ctx = ui.ctx().clone();
         let cur_theme_rev = theme::rev();
         if cur_theme_rev != self.applied_theme_rev {
@@ -5992,7 +5992,7 @@ impl RustudioApp {
             self.applied_theme_rev = cur_theme_rev;
         }
         let cur_font_rev = crate::addons::font_config_rev();
-        if rustudio_engine::fallback::poll(&ctx) || cur_font_rev != self.applied_font_rev {
+        if roblox_editor_engine::fallback::poll(&ctx) || cur_font_rev != self.applied_font_rev {
             crate::addons::apply_fonts(&ctx);
             self.applied_font_rev = cur_font_rev;
         }
@@ -6006,11 +6006,11 @@ impl RustudioApp {
         // Files opened from Android intents / Open With + low-memory trimming.
         #[cfg(target_os = "android")]
         {
-            while let Some(p) = rustudio_core::android_ffi::take_pending_open_url() {
+            while let Some(p) = roblox_editor_core::android_ffi::take_pending_open_url() {
                 ed.open_mobile_file(p);
             }
             static LAST_TRIM: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
-            if rustudio_core::platform::low_memory() {
+            if roblox_editor_core::platform::low_memory() {
                 let should_trim = LAST_TRIM.lock().ok().is_some_and(|mut slot| {
                     let due = slot.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(10));
                     if due {
@@ -6020,27 +6020,27 @@ impl RustudioApp {
                 });
                 if should_trim {
                     log::warn!(
-                        target: "rustudio::mem",
+                        target: "roblox_editor::mem",
                         "[mem] Android low-memory trim | {}",
                         ed.game.memory_detail()
                     );
                     ed.game.trim_play_memory();
                     ed.game.assets.trim_memory();
                     ed.game.textures.evict_all_loose();
-                    rustudio_core::assets::clear_mesh_triangles_cache();
-                    rustudio_core::mesh_bvh::clear_cache();
-                    rustudio_physics::physics::clear_caches();
-                    rustudio_engine::gui::clear_measured_cache();
-                    rustudio_engine::runtime::domains::media::clear_pcm_cache();
-                    rustudio_core::heap::trim_async();
-                    rustudio_core::android_telemetry::flush_now();
+                    roblox_editor_core::assets::clear_mesh_triangles_cache();
+                    roblox_editor_core::mesh_bvh::clear_cache();
+                    roblox_editor_physics::physics::clear_caches();
+                    roblox_editor_engine::gui::clear_measured_cache();
+                    roblox_editor_engine::runtime::domains::media::clear_pcm_cache();
+                    roblox_editor_core::heap::trim_async();
+                    roblox_editor_core::android_telemetry::flush_now();
                 }
             }
         }
         // Files opened from iOS Files / AirDrop / Share Sheet.
         #[cfg(target_os = "ios")]
         {
-            while let Some(p) = rustudio_core::ios_ffi::take_pending_open_url() {
+            while let Some(p) = roblox_editor_core::ios_ffi::take_pending_open_url() {
                 ed.open_mobile_file(p);
             }
             // Periodic iOS Jetsam footprint tracking (logs whenever footprint shifts >= 32 MiB or every 15s on first samples).
@@ -6048,13 +6048,13 @@ impl RustudioApp {
             if let Ok(mut slot) = LAST_MEM_LOG.lock() {
                 let due = slot.is_none_or(|(t, _)| t.elapsed() >= std::time::Duration::from_secs(10));
                 if due {
-                    if let Some((used, avail)) = rustudio_core::platform::memory_stats_mb() {
+                    if let Some((used, avail)) = roblox_editor_core::platform::memory_stats_mb() {
                         let prev = slot.map(|(_, u)| u).unwrap_or(u64::MAX);
                         if prev == u64::MAX || used.abs_diff(prev) >= 32 {
                             let (h_used, h_alloc, metal) =
-                                rustudio_core::platform::memory_breakdown_mb().unwrap_or((0, 0, 0));
+                                roblox_editor_core::platform::memory_breakdown_mb().unwrap_or((0, 0, 0));
                             log::info!(
-                                target: "rustudio::mem",
+                                target: "roblox_editor::mem",
                                 "[mem] heartbeat: footprint={used} MiB, avail={avail} MiB, heap={h_used}/{h_alloc} MiB, metal={metal} MiB, playing={} | {}",
                                 ed.game.is_playing(),
                                 ed.game.memory_detail(),
@@ -6075,11 +6075,11 @@ impl RustudioApp {
                 last_avail_mb: None,
                 ineffective_streak: 0,
             });
-            let avail_mb = rustudio_core::platform::memory_stats_mb().map(|(_, avail)| avail);
-            let os_warning = rustudio_core::platform::low_memory();
+            let avail_mb = roblox_editor_core::platform::memory_stats_mb().map(|(_, avail)| avail);
+            let os_warning = roblox_editor_core::platform::low_memory();
             let low_headroom = !os_warning && avail_mb.is_some_and(|avail| avail < 260);
             if !os_warning && avail_mb.is_some_and(|avail| avail >= 650) {
-                rustudio_render::gpu_health::clear_memory_pressure();
+                roblox_editor_render::gpu_health::clear_memory_pressure();
             }
             if os_warning || low_headroom {
                 let tight = avail_mb.is_none_or(|avail| avail < 450);
@@ -6092,26 +6092,26 @@ impl RustudioApp {
                     } else {
                         "iOS low-headroom trim"
                     };
-                    rustudio_core::platform::log_memory(&format!(
+                    roblox_editor_core::platform::log_memory(&format!(
                         "{label} (before trim) | {}",
                         ed.game.memory_detail()
                     ));
                     ed.game.trim_play_memory();
                     if tight {
                         ed.game.assets.trim_memory();
-                        rustudio_engine::bytecode_cache::clear_memory();
-                        rustudio_core::core_scripts::clear_cache();
+                        roblox_editor_engine::bytecode_cache::clear_memory();
+                        roblox_editor_core::core_scripts::clear_cache();
                     }
                     ed.game.textures.evict_all_loose();
-                    rustudio_core::assets::clear_mesh_triangles_cache();
-                    rustudio_core::mesh_bvh::clear_cache();
-                    rustudio_physics::physics::clear_caches();
-                    rustudio_engine::gui::clear_measured_cache();
-                    rustudio_engine::runtime::domains::media::clear_pcm_cache();
+                    roblox_editor_core::assets::clear_mesh_triangles_cache();
+                    roblox_editor_core::mesh_bvh::clear_cache();
+                    roblox_editor_physics::physics::clear_caches();
+                    roblox_editor_engine::gui::clear_measured_cache();
+                    roblox_editor_engine::runtime::domains::media::clear_pcm_cache();
                     if let Some(rs) = ed.game.render_state.as_ref() {
                         let _ = rs.device.poll(egui_wgpu::wgpu::PollType::Poll);
                     }
-                    rustudio_render::gpu_health::note_memory_pressure(
+                    roblox_editor_render::gpu_health::note_memory_pressure(
                         label,
                         if os_warning {
                             "UIApplicationDidReceiveMemoryWarningNotification"
@@ -6120,13 +6120,13 @@ impl RustudioApp {
                         },
                         tight,
                     );
-                    rustudio_core::heap::trim_async();
-                    let after_avail_mb = rustudio_core::platform::memory_stats_mb().map(|(_, avail)| avail);
+                    roblox_editor_core::heap::trim_async();
+                    let after_avail_mb = roblox_editor_core::platform::memory_stats_mb().map(|(_, avail)| avail);
                     if let Ok(mut gate) = TRIM_GATE.lock() {
                         gate.note_after_trim(avail_mb, after_avail_mb);
                     }
-                    rustudio_core::platform::log_memory(&format!("{label} (after trim)"));
-                    rustudio_core::android_telemetry::flush_now();
+                    roblox_editor_core::platform::log_memory(&format!("{label} (after trim)"));
+                    roblox_editor_core::android_telemetry::flush_now();
                 }
             }
         }
@@ -6173,7 +6173,7 @@ impl RustudioApp {
                     .as_deref()
                 {
                     Some("rbxl" | "rbxlx") => ed.request(PendingAction::Open(Some(path))),
-                    Some(ext) if !ed.start.visible && rustudio_core::asset_import::is_supported_import_ext(ext) => {
+                    Some(ext) if !ed.start.visible && roblox_editor_core::asset_import::is_supported_import_ext(ext) => {
                         ed.insert_model_file_at(path, drop_pos);
                     }
                     _ => {}
@@ -6191,7 +6191,7 @@ impl RustudioApp {
         let now = Instant::now();
         let dt = now.duration_since(ed.last_frame).as_secs_f32();
         ed.last_frame = now;
-        rustudio_core::load_trace::frame(ed.game.frame_no.saturating_sub(1) as u64, dt as f64 * 1000.0);
+        roblox_editor_core::load_trace::frame(ed.game.frame_no.saturating_sub(1) as u64, dt as f64 * 1000.0);
         if ctx.current_pass_index() == 0 {
             ed.fps = ed.fps_counter.record(now, ed.last_work_ms, ed.game.is_playing());
         }
@@ -6203,12 +6203,12 @@ impl RustudioApp {
         if play_starting {
             ctx.request_repaint();
         }
-        if ed.game.play.is_some() && !rustudio_core::profiler::pixel_inspect::freeze_frame() {
+        if ed.game.play.is_some() && !roblox_editor_core::profiler::pixel_inspect::freeze_frame() {
             let step = ed.game.play_step(dt);
             if ed.game.fixed_dt.is_some() && ed.harness.run.play_started.is_some() {
                 *ed.harness.run.play_game_time.get_or_insert(0.0) += step;
             }
-            let _p = rustudio_core::bench::scope("play_tick");
+            let _p = roblox_editor_core::bench::scope("play_tick");
             crate::present_trace::mark("sim0");
             ed.play_tick(&ctx, step);
             crate::present_trace::mark("sim1");
@@ -6302,7 +6302,7 @@ impl RustudioApp {
         }
         ed.sync_explorer_to_selection();
         {
-            let _p = rustudio_core::bench::scope("scene_sync");
+            let _p = roblox_editor_core::bench::scope("scene_sync");
             ed.game.scene.sync(&mut ed.game.doc);
         }
 
@@ -6343,7 +6343,7 @@ impl RustudioApp {
             ));
         });
         let ed = &mut self.ed;
-        let mobile_mode = rustudio_core::rustudio_settings::mobile_ui();
+        let mobile_mode = roblox_editor_core::roblox_editor_settings::mobile_ui();
         if ed.ui.sync_zoom_for_mode(mobile_mode) {
             ed.virtual_mouse.sync_mode(mobile_mode);
             ed.mobile_ui.virtual_keyboard.sync_mode(mobile_mode);
@@ -6411,7 +6411,7 @@ impl RustudioApp {
         ed.mcp_ensure_init();
         let deferred_grid = ed.shortcuts(&ctx);
 
-        if rustudio_core::rustudio_settings::mobile_ui() {
+        if roblox_editor_core::roblox_editor_settings::mobile_ui() {
             ed.ui.play_client_frame_dt = dt;
             ed.mobile_editor_ui(ui, &ctx);
             ed.mobile_plugin_widgets_ui(&ctx);
@@ -6436,11 +6436,11 @@ impl RustudioApp {
             ed.command_palette_ui(&ctx);
             ed.addon_toasts_ui(&ctx);
             ed.user_screenshot_tick(&ctx);
-            rustudio_engine::runtime::domains::assets_cloud::capture::frame_tick(&ctx, ed.game.viewport_rect);
+            roblox_editor_engine::runtime::domains::assets_cloud::capture::frame_tick(&ctx, ed.game.viewport_rect);
             ed.confirm_ui(&ctx);
             ed.autosave_windows(&ctx);
             ed.account_window(&ctx);
-            if ed.builtin_tools.use_native(rustudio_core::rustudio_settings::BuiltinTool::RigBuilder) {
+            if ed.builtin_tools.use_native(roblox_editor_core::roblox_editor_settings::BuiltinTool::RigBuilder) {
                 ed.character_builder_window(&ctx);
             }
             ed.cloud_windows(&ctx);
@@ -6455,7 +6455,7 @@ impl RustudioApp {
                 }
             }
             crate::studio_settings::tick();
-            rustudio_core::rustudio_settings::tick();
+            roblox_editor_core::roblox_editor_settings::tick();
             self.watchdog.stage("mobile UI", "harness and screenshot readback");
             self.finish_frame(&ctx, frame_start, dt);
             return;
@@ -6466,8 +6466,8 @@ impl RustudioApp {
         ed.ui.space.update(&ctx);
         let compact = ed.ui.space.compact;
         let (dock_side_l, dock_side_r, dock_bot_pad) = {
-            let _p = rustudio_core::bench::scope("editor_chrome");
-            let touch_dev = rustudio_core::rustudio_settings::touch_device();
+            let _p = roblox_editor_core::bench::scope("editor_chrome");
+            let touch_dev = roblox_editor_core::roblox_editor_settings::touch_device();
             let screen = ctx.content_rect();
             let portrait = screen.height() > screen.width();
             let insets = if touch_dev {
@@ -6505,7 +6505,7 @@ impl RustudioApp {
                         }),
                 )
                 .show(ui, |ui| {
-                    let _p = rustudio_core::bench::scope("menu_bar");
+                    let _p = roblox_editor_core::bench::scope("menu_bar");
                     let _ = ed.studio_menu_bar(ui);
                 });
             if ed.start.visible {
@@ -6523,7 +6523,7 @@ impl RustudioApp {
                         }),
                 )
                 .show(ui, |ui| {
-                    let _p = rustudio_core::bench::scope("test_toolbar");
+                    let _p = roblox_editor_core::bench::scope("test_toolbar");
                     ed.studio_top_row(ui);
                 });
             if !ed.ui.space.collapsed() {
@@ -6540,7 +6540,7 @@ impl RustudioApp {
                             }),
                     )
                     .show(ui, |ui| {
-                        let _p = rustudio_core::bench::scope("ribbon");
+                        let _p = roblox_editor_core::bench::scope("ribbon");
                         ed.studio_ribbon(ui);
                     });
             } else {
@@ -6598,7 +6598,7 @@ impl RustudioApp {
         self.ed.ui.play_server_clicked = false;
         self.sync_play_client_tabs(&ctx);
 
-        let _dock_scope = rustudio_core::bench::scope("dock_panels");
+        let _dock_scope = roblox_editor_core::bench::scope("dock_panels");
         let windows: Vec<(String, String)> = self.panels.popped.iter().map(|w| (w.key.clone(), w.title())).collect();
         let mut dock_rect = egui::Rect::NOTHING;
         let mut central_frame = egui::Frame::new().fill(theme::bg());
@@ -6665,7 +6665,7 @@ impl RustudioApp {
                 }
             }
         }
-        if let Some(on) = rustudio_engine::gui::share().microprofiler_req.take() {
+        if let Some(on) = roblox_editor_engine::gui::share().microprofiler_req.take() {
             self.ed.ui.panel_requests.push((Tab::Profiler, Some(on)));
         }
         for (tab, want) in std::mem::take(&mut self.ed.ui.panel_requests) {
@@ -6700,7 +6700,7 @@ impl RustudioApp {
                         if let Some(w) = self.dock.get_window_state_mut(surface) {
                             w.set_position(at).set_size(size);
                         }
-                    } else if tab == Tab::Profiler && std::env::var_os("RUSTUDIO_PROFILER_DOCKED").is_some() {
+                    } else if tab == Tab::Profiler && std::env::var_os("ROBLOX_EDITOR_PROFILER_DOCKED").is_some() {
                         // (checks: docked under the 3D view so a window shot shows both)
                         crate::panels::place(&mut self.dock, tab, &self.panels.homes);
                     } else if tab == Tab::Profiler {
@@ -6842,7 +6842,7 @@ impl RustudioApp {
         ed.command_palette_ui(&ctx);
         ed.addon_toasts_ui(&ctx);
         ed.user_screenshot_tick(&ctx);
-        rustudio_engine::runtime::domains::assets_cloud::capture::frame_tick(&ctx, ed.game.viewport_rect);
+        roblox_editor_engine::runtime::domains::assets_cloud::capture::frame_tick(&ctx, ed.game.viewport_rect);
         ed.confirm_ui(&ctx);
         ed.autosave_windows(&ctx);
         ed.account_window(&ctx);
@@ -6857,13 +6857,13 @@ impl RustudioApp {
     }
 }
 
-impl RustudioApp {
+impl RobloxEditorApp {
     /// Synchronizes `Tab::PlayClient(client_id)` tabs in the native `Panels` /
     /// `egui_dock` system with `PlaySession.client_windows`:
     /// - New clients open popped out into their own OS window by default on
     ///   desktop (or docked as a center tab on WASM / touch / embedded backends).
     /// - Users can dock them as tabs, split them, float them in-window, or pop
-    ///   them back out using Rustudio's standard tab/window controls.
+    ///   them back out using Roblox editor's standard tab/window controls.
     /// - Disconnected or hidden clients are removed cleanly from main and popped docks.
     fn sync_play_client_tabs(&mut self, ctx: &egui::Context) {
         if !self.ed.game.is_multi_window() {
@@ -7105,7 +7105,7 @@ impl RustudioApp {
         let vm_kb_open = crate::android_bridge::is_ime_visible()
             || ed.mobile_ui.customize_mode
             || ed.mobile_ui.desktop_fly_customize;
-        let pill_bounds = if !rustudio_core::rustudio_settings::mobile_ui() && !ed.ui.viewport_hidden && !ed.start.visible {
+        let pill_bounds = if !roblox_editor_core::roblox_editor_settings::mobile_ui() && !ed.ui.viewport_hidden && !ed.start.visible {
             ed.game.viewport_rect
         } else {
             ctx.content_rect()
@@ -7148,11 +7148,11 @@ impl RustudioApp {
             crate::android_bridge::sync_web_text_rects(&[], &[]);
         }
         #[cfg(not(target_arch = "wasm32"))]
-        ed.export_jobs.modal(&ctx, rustudio_core::rustudio_settings::mobile_ui());
+        ed.export_jobs.modal(&ctx, roblox_editor_core::roblox_editor_settings::mobile_ui());
         finish_mobile_ime_and_clipboard(&ctx);
         if ed.game.is_play_starting() {
             let screen = ctx.content_rect();
-            let mobile = rustudio_core::rustudio_settings::mobile_ui();
+            let mobile = roblox_editor_core::roblox_editor_settings::mobile_ui();
             let compact = mobile && screen.height() > screen.width();
             let area = egui::Area::new(egui::Id::new("play_starting_pill"))
                 .order(egui::Order::Foreground);
@@ -7206,7 +7206,7 @@ impl RustudioApp {
         ed.last_work_ms = work_ms;
         #[cfg(any(target_os = "android", target_os = "ios"))]
         {
-            rustudio_core::android_telemetry::record_frame(dt * 1000.0, work_ms);
+            roblox_editor_core::android_telemetry::record_frame(dt * 1000.0, work_ms);
             let mode = if ed.game.is_playing() {
                 "play"
             } else if ed.hud.viewport_drawn {
@@ -7216,7 +7216,7 @@ impl RustudioApp {
             };
             let vp = ctx.content_rect();
             let dpr = ctx.pixels_per_point();
-            rustudio_core::android_telemetry::maybe_emit_perf_heartbeat(
+            roblox_editor_core::android_telemetry::maybe_emit_perf_heartbeat(
                 mode,
                 (vp.width() * dpr).round() as u32,
                 (vp.height() * dpr).round() as u32,
@@ -7225,33 +7225,33 @@ impl RustudioApp {
             );
         }
         crate::script_editor::web_dom::end_frame(&ctx, ed.start.visible || ed.ui.setup_open);
-        if rustudio_core::profiler::active() {
-            rustudio_player::profiler_counters::sample(&ed.game);
+        if roblox_editor_core::profiler::active() {
+            roblox_editor_player::profiler_counters::sample(&ed.game);
             #[cfg(not(target_arch = "wasm32"))]
             {
                 thread_local! { static TC: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) }; }
                 TC.with(|tc| {
                     let (mut s, mut r) = tc.get();
                     use std::sync::atomic::Ordering::Relaxed;
-                    use rustudio_core::profiler::Cat;
-                    rustudio_player::profiler_counters::rate_from_total("Team Create sent", Cat::Network, rustudio_net::rtcio::BYTES_SENT.load(Relaxed), &mut s);
-                    rustudio_player::profiler_counters::rate_from_total("Team Create received", Cat::Network, rustudio_net::rtcio::BYTES_RECEIVED.load(Relaxed), &mut r);
+                    use roblox_editor_core::profiler::Cat;
+                    roblox_editor_player::profiler_counters::rate_from_total("Team Create sent", Cat::Network, roblox_editor_net::rtcio::BYTES_SENT.load(Relaxed), &mut s);
+                    roblox_editor_player::profiler_counters::rate_from_total("Team Create received", Cat::Network, roblox_editor_net::rtcio::BYTES_RECEIVED.load(Relaxed), &mut r);
                     tc.set((s, r));
                 });
             }
         }
-        // RUSTUDIO_GPU_TIMING: resolve this frame's GPU timestamps, collect finished ones.
-        if let Some(rs) = ed.game.render_state.as_ref().filter(|_| rustudio_render::gpu_timing::on()) {
+        // ROBLOX_EDITOR_GPU_TIMING: resolve this frame's GPU timestamps, collect finished ones.
+        if let Some(rs) = ed.game.render_state.as_ref().filter(|_| roblox_editor_render::gpu_timing::on()) {
             // (after the frame's submits, which may still be on the render
             // thread; a job only while GPU spans are timed)
             let (device, queue) = (rs.device.clone(), rs.queue.clone());
-            rustudio_render::render_thread::run(move || rustudio_render::gpu_timing::end_frame(&device, &queue));
+            roblox_editor_render::render_thread::run(move || roblox_editor_render::gpu_timing::end_frame(&device, &queue));
         }
         if ed.harness.run.bench_frame(&mut ed.game, &ctx, work_ms, dt) {
             ed.finish_run(&ctx, "bench");
         }
         let throttle = ed.game.play.is_some()
-            && rustudio_engine::runtime::THROTTLE_FRAMERATE.load(std::sync::atomic::Ordering::Relaxed);
+            && roblox_editor_engine::runtime::THROTTLE_FRAMERATE.load(std::sync::atomic::Ordering::Relaxed);
         if throttle
             && ed.drag.is_none()
             && !ed.game.assets.busy()
@@ -7260,7 +7260,7 @@ impl RustudioApp {
             && ed.harness.selftest.is_none()
             && !ed.game.account.busy()
         {
-            ctx.request_repaint_after(std::time::Duration::from_secs_f32(1.0 / rustudio_core::mech::APP_THROTTLE_FPS));
+            ctx.request_repaint_after(std::time::Duration::from_secs_f32(1.0 / roblox_editor_core::mech::APP_THROTTLE_FPS));
         } else if ed.drag.is_some()
             || ed.game.play.is_some()
             || ed.game.is_play_starting()
@@ -7289,7 +7289,7 @@ impl RustudioApp {
     fn fullscreen_frame(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, frame_start: Instant, dt: f32) {
         let ed = &mut self.ed;
         {
-            let _p = rustudio_core::bench::scope("scene_sync");
+            let _p = roblox_editor_core::bench::scope("scene_sync");
             ed.game.scene.sync(&mut ed.game.doc);
         }
         if (ctx.zoom_factor() - ed.ui.zoom).abs() > 1e-3 {
@@ -7302,12 +7302,12 @@ impl RustudioApp {
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(theme::bg()))
             .show(ui, |ui| {
-                let _p = rustudio_core::bench::scope("viewport");
+                let _p = roblox_editor_core::bench::scope("viewport");
                 ed.immersive_viewport_ui(ui);
             });
         ed.fullscreen_hint(ctx);
         ed.user_screenshot_tick(ctx);
-        rustudio_engine::runtime::domains::assets_cloud::capture::frame_tick(ctx, ed.game.viewport_rect);
+        roblox_editor_engine::runtime::domains::assets_cloud::capture::frame_tick(ctx, ed.game.viewport_rect);
         self.watchdog.stage("fullscreen viewport", "harness and screenshot readback");
         self.finish_frame(ctx, frame_start, dt);
     }
@@ -7320,7 +7320,7 @@ impl RustudioApp {
     fn no_ui_frame(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, frame_start: Instant, dt: f32) {
         let ed = &mut self.ed;
         {
-            let _p = rustudio_core::bench::scope("scene_sync");
+            let _p = roblox_editor_core::bench::scope("scene_sync");
             ed.game.scene.sync(&mut ed.game.doc);
         }
         if (ctx.zoom_factor() - ed.ui.zoom).abs() > 1e-3 {
@@ -7357,7 +7357,7 @@ impl RustudioApp {
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(theme::bg()))
             .show(ui, |ui| {
-                let _p = rustudio_core::bench::scope("viewport");
+                let _p = roblox_editor_core::bench::scope("viewport");
                 ed.viewport_ui(ui);
             });
         // Open plugin widgets as fixed panels over the view (no dock here).
@@ -7365,7 +7365,7 @@ impl RustudioApp {
             ed.plugin_noui_widgets(ctx);
         }
         ed.user_screenshot_tick(ctx);
-        rustudio_engine::runtime::domains::assets_cloud::capture::frame_tick(ctx, ed.game.viewport_rect);
+        roblox_editor_engine::runtime::domains::assets_cloud::capture::frame_tick(ctx, ed.game.viewport_rect);
         self.watchdog.stage("3D view", "harness and screenshot readback");
         self.finish_frame(ctx, frame_start, dt);
     }
@@ -7402,7 +7402,7 @@ impl Editor {
         if self.harness.run.start_play && self.game.viewport_rect.is_positive() && self.game.frame_no >= 2 && !self.place_loading() {
             self.harness.run.start_play = false;
             self.start_harness_play(ctx);
-            self.harness.run.play_started = Some(rustudio_core::sim_clock::now());
+            self.harness.run.play_started = Some(roblox_editor_core::sim_clock::now());
         }
         if let Some(reason) = self.harness.run.tick_before_shot(&mut self.game, self.last_work_ms) {
             self.finish_run(ctx, reason);
@@ -7602,7 +7602,7 @@ mod insert_gui_tests {
     use super::apply_insert_gui_defaults;
     use rbx_dom_weak::types::{Color3, ContentId, Enum, Font, UDim, UDim2, Variant};
     use rbx_dom_weak::InstanceBuilder;
-    use rustudio_core::doc::{self, Document};
+    use roblox_editor_core::doc::{self, Document};
 
     fn insert(doc: &mut Document, parent: rbx_dom_weak::types::Ref, class: &str) -> rbx_dom_weak::types::Ref {
         let b = apply_insert_gui_defaults(
@@ -7727,23 +7727,23 @@ mod insert_gui_tests {
 
     #[test]
     fn baseplate_caption_tracks_unsaved_place_edits() {
-        let mut app = super::RustudioApp::new_in(
+        let mut app = super::RobloxEditorApp::new_in(
             &egui::Context::default(), None, None, None, super::Harness::test_empty(), false,
         );
         let ed = &mut app.ed;
         ed.new_place();
-        assert_eq!(ed.place_caption(""), "Baseplate - Rustudio");
+        assert_eq!(ed.place_caption(""), "Baseplate - Roblox editor");
         let ws = ed.game.doc.workspace().unwrap();
         ed.game.doc.insert(ws, InstanceBuilder::new("Part"));
-        assert_eq!(ed.place_caption(""), "• Baseplate - Rustudio");
+        assert_eq!(ed.place_caption(""), "• Baseplate - Roblox editor");
         ed.game.doc.mark_saved_at(ed.game.doc.place_revision);
-        assert_eq!(ed.place_caption(""), "Baseplate - Rustudio");
+        assert_eq!(ed.place_caption(""), "Baseplate - Roblox editor");
     }
 
     #[test]
     fn join_current_team_create_prompts_before_discarding_unsaved_edits() {
         let ctx = egui::Context::default();
-        let mut app = super::RustudioApp::new_in(
+        let mut app = super::RobloxEditorApp::new_in(
             &ctx,
             None,
             None,
@@ -7752,7 +7752,7 @@ mod insert_gui_tests {
             false,
         );
         let ed = &mut app.ed;
-        ed.game.doc.cloud = Some(rustudio_account::CloudOrigin {
+        ed.game.doc.cloud = Some(roblox_editor_account::CloudOrigin {
             universe_id: 111,
             place_id: 222,
             version: 3,
@@ -7760,7 +7760,7 @@ mod insert_gui_tests {
             experience: "My Game".into(),
             root_place_id: 222,
             creator_id: 1,
-            creator_type: rustudio_account::CreatorKind::User,
+            creator_type: roblox_editor_account::CreatorKind::User,
             creator_name: "tester".into(),
             team_create: Some(false),
             local_copy: false,
@@ -7787,7 +7787,7 @@ mod insert_gui_tests {
     #[test]
     fn confirm_saving_runs_followup_only_when_save_cleans_doc() {
         let ctx = egui::Context::default();
-        let mut app = super::RustudioApp::new_in(
+        let mut app = super::RobloxEditorApp::new_in(
             &ctx,
             None,
             None,
@@ -7828,7 +7828,7 @@ mod insert_gui_tests {
     #[test]
     fn mobile_open_model_inserts_into_the_dirty_place() {
         let ctx = egui::Context::default();
-        let mut app = super::RustudioApp::new_in(
+        let mut app = super::RobloxEditorApp::new_in(
             &ctx, None, None, None, super::Harness::test_empty(), false,
         );
         let ed = &mut app.ed;
@@ -7852,9 +7852,9 @@ mod insert_gui_tests {
 
     #[test]
     fn beta_publish_blocks_only_published_versions_and_rechecks_the_picker() {
-        use rustudio_account::VersionType::{Published, Saved};
+        use roblox_editor_account::VersionType::{Published, Saved};
         let ctx = egui::Context::default();
-        let mut app = super::RustudioApp::new_in(
+        let mut app = super::RobloxEditorApp::new_in(
             &ctx, None, None, None, super::Harness::test_empty(), false,
         );
         let ed = &mut app.ed;
@@ -7889,7 +7889,7 @@ mod insert_gui_tests {
     #[test]
     fn save_refused_during_playtest_preserves_original_file_and_server_scripts() {
         let ctx = egui::Context::default();
-        let mut app = super::RustudioApp::new_in(
+        let mut app = super::RobloxEditorApp::new_in(
             &ctx,
             None,
             None,
@@ -7911,19 +7911,19 @@ mod insert_gui_tests {
                 .with_property("Source", "print('keep me')".to_string()),
         );
         let tmp = std::env::temp_dir().join(format!(
-            "rustudio-play-save-guard-{}.rbxl",
+            "roblox-editor-play-save-guard-{}.rbxl",
             std::process::id()
         ));
         ed.save_to(tmp.clone());
         let original_bytes = std::fs::read(&tmp).expect("initial place saved");
 
-        ed.start_play(rustudio_engine::runtime::RunMode::Play);
+        ed.start_play(roblox_editor_engine::runtime::RunMode::Play);
         assert!(ed.game.is_playing(), "playtest should be running");
 
         ed.run_action("save");
         ed.run_action("save_as");
         ed.save_to(tmp.clone());
-        ed.save_cloud(rustudio_account::VersionType::Saved, false);
+        ed.save_cloud(roblox_editor_account::VersionType::Saved, false);
 
         assert!(
             !ed.dialogs.pending_is(&crate::file_dialog::Purpose::SaveAs),
@@ -7954,7 +7954,7 @@ mod insert_gui_tests {
     #[test]
     fn ctrl_shortcuts_unbound_during_playtest() {
         let ctx = egui::Context::default();
-        let mut app = super::RustudioApp::new_in(
+        let mut app = super::RobloxEditorApp::new_in(
             &ctx,
             None,
             None,
@@ -7975,7 +7975,7 @@ mod insert_gui_tests {
         );
         ed.game.doc.selection = vec![part];
 
-        ed.start_play(rustudio_engine::runtime::RunMode::Play);
+        ed.start_play(roblox_editor_engine::runtime::RunMode::Play);
         assert!(ed.game.is_playing(), "playtest should be running");
         let logs_before = ed.game.log.len();
         let children_before = ed.game.doc.dom.get_by_ref(ws).unwrap().children().len();
@@ -8093,7 +8093,7 @@ mod insert_gui_tests {
     #[test]
     fn inserted_block_and_wedge_parts_have_unit_height() {
         let ctx = egui::Context::default();
-        let mut app = super::RustudioApp::new_in(
+        let mut app = super::RobloxEditorApp::new_in(
             &ctx,
             None,
             None,
@@ -8123,7 +8123,7 @@ mod insert_gui_tests {
     #[test]
     fn web_beforeunload_prompts_only_for_unsaved_open_place() {
         let ctx = egui::Context::default();
-        let mut app = super::RustudioApp::new_in(
+        let mut app = super::RobloxEditorApp::new_in(
             &ctx,
             None,
             None,
@@ -8280,7 +8280,7 @@ fn apply_android_ime_event(ev: &str, events: &mut Vec<egui::Event>) {
 /// Injects queued IME text/key events from Android's `ImeBridgeView` into `RawInput`.
 #[cfg(target_os = "android")]
 fn drain_android_ime_events(raw: &mut egui::RawInput) {
-    for ev in rustudio_core::android_ffi::take_ime_events() {
+    for ev in roblox_editor_core::android_ffi::take_ime_events() {
         apply_android_ime_event(&ev, &mut raw.events);
     }
 }
@@ -8477,14 +8477,14 @@ fn apply_ios_input_event(ev: &str, events: &mut Vec<egui::Event>) -> Option<bool
 #[cfg(target_os = "ios")]
 fn drain_ios_input_events(raw: &mut egui::RawInput) -> bool {
     static LAST_MOD_MASK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    let mask = rustudio_core::ios_ffi::modifier_flags();
+    let mask = roblox_editor_core::ios_ffi::modifier_flags();
     let prev = LAST_MOD_MASK.swap(mask, std::sync::atomic::Ordering::Relaxed);
     if mask != prev {
         raw.events.push(egui::Event::ModifiersChanged(ios_mods_from_mask(mask)));
     }
 
     let mut paste_hydrated = false;
-    for ev in rustudio_core::ios_ffi::take_input_events() {
+    for ev in roblox_editor_core::ios_ffi::take_input_events() {
         if let Some(shift) = apply_ios_input_event(&ev, &mut raw.events) {
             crate::os_clipboard::note_paste_key(shift);
             paste_hydrated = true;
@@ -8666,7 +8666,7 @@ mod dock_tabs_tests {
     #[test]
     fn document_and_multi_tabs_do_not_fill_tab_bar() {
         let ctx = egui::Context::default();
-        let mut app = RustudioApp::new_in(&ctx, None, None, None, Harness::test_empty(), false);
+        let mut app = RobloxEditorApp::new_in(&ctx, None, None, None, Harness::test_empty(), false);
         let windows = Vec::new();
         let viewer = Viewer { ed: &mut app.ed, window: None, single_leaf: false, windows: &windows };
         let script = Tab::Script(Ref::new());
@@ -9056,7 +9056,7 @@ pub(crate) fn selection_should_ungroup_doc(doc: &Document) -> bool {
 mod selection_ungroup_tests {
     use super::selection_should_ungroup_doc;
     use rbx_dom_weak::InstanceBuilder;
-    use rustudio_core::doc::Document;
+    use roblox_editor_core::doc::Document;
 
     #[test]
     fn selection_should_ungroup_for_single_model_or_folder_only() {
@@ -9264,7 +9264,7 @@ fn ctrl_l_routes_to_active_clip_before_workspace() {
     let mut harness = Harness::test_empty();
     harness.no_plugins = true;
     harness.no_addons = true;
-    let mut app = RustudioApp::new_in(&ctx, None, None, None, harness, false);
+    let mut app = RobloxEditorApp::new_in(&ctx, None, None, None, harness, false);
     let ed = &mut app.ed;
     ed.plugins.load_native(PLUGIN_ID).unwrap();
     let hosted = ed.plugins.native_mut().find_mut(PLUGIN_ID).unwrap();
@@ -9311,7 +9311,7 @@ mod explorer_shortcut_tests {
         let mut harness = Harness::test_empty();
         harness.no_plugins = true;
         harness.no_addons = true;
-        let mut app = RustudioApp::new_in(&ctx, None, None, None, harness, false);
+        let mut app = RobloxEditorApp::new_in(&ctx, None, None, None, harness, false);
         let ed = &mut app.ed;
         ed.game.doc = Document::new_place();
         let parent = ed.game.doc.default_parent();
@@ -9352,7 +9352,7 @@ fn clip_alt_g_resets_in_viewport_without_toggling_workspace_grid() {
     let mut harness = Harness::test_empty();
     harness.no_plugins = true;
     harness.no_addons = true;
-    let mut app = RustudioApp::new_in(&ctx, None, None, None, harness, false);
+    let mut app = RobloxEditorApp::new_in(&ctx, None, None, None, harness, false);
     let ed = &mut app.ed;
     ed.plugins.load_native(PLUGIN_ID).unwrap();
     let hosted = ed.plugins.native_mut().find_mut(PLUGIN_ID).unwrap();
@@ -9367,7 +9367,7 @@ fn clip_alt_g_resets_in_viewport_without_toggling_workspace_grid() {
     state.rig_cache.root_ref = Some(ed.game.doc.dom.root_ref());
     ops::create_new_animation(state, "Test".into());
     let path = vec!["Head".to_owned()];
-    let xf = rustudio_core::math::Xform {
+    let xf = roblox_editor_core::math::Xform {
         pos: glam::Vec3::Y,
         rot: glam::Mat3::from_rotation_y(0.5),
     };

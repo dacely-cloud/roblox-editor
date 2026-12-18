@@ -5,7 +5,7 @@
 //! - `project-roundtrip`: opened and saved (Ctrl+S) untouched, every file
 //!   stays byte-identical and no file appears;
 //! - `project-sync`: a script edited on disk shows in the open place within
-//!   1 s, and an edit made in rustudio (the script editor's path) writes
+//!   1 s, and an edit made in Roblox editor (the script editor's path) writes
 //!   exactly that change to the file, in its own line endings, touching no
 //!   other file.
 
@@ -115,7 +115,7 @@ impl SelfTest {
                 if ed.game.play.is_some() {
                     ed.stop_play();
                 }
-                let dir = std::env::temp_dir().join(format!("rustudio-selftest-project-{}", std::process::id()));
+                let dir = std::env::temp_dir().join(format!("roblox-editor-selftest-project-{}", std::process::id()));
                 let _ = std::fs::create_dir_all(&dir);
                 self.pj = ProjectTest { started: f, dir: dir.clone(), ok: true, ..Default::default() };
                 if let Err(e) = write_fixture(&dir) {
@@ -170,7 +170,7 @@ impl SelfTest {
                         if changed.is_empty() { String::new() } else { format!(" (changed: {changed:?})") }
                     ) + &if self.pj.notes.is_empty() { String::new() } else { format!("; {}", self.pj.notes.join("; ")) },
                 });
-                // (c) on disk → in rustudio.
+                // (c) on disk → in Roblox editor.
                 let p = self.pj.dir.join("src/Server/Hello.server.luau");
                 let _ = std::fs::write(&p, HELLO_DISK);
                 self.pj.disk_edit_at = Some(Instant::now());
@@ -189,7 +189,7 @@ impl SelfTest {
                         Some(ms) => format!("Hello.server.luau edited on disk: in the open place after {ms} ms"),
                         None => "Hello.server.luau edited on disk: not in the open place after 3 s".into(),
                     });
-                    // (c) in rustudio → the file: what the script editor does.
+                    // (c) in Roblox editor → the file: what the script editor does.
                     self.pj.before = files(&self.pj.dir);
                     if let Some(h) = hello(ed) {
                         let text = format!("{}print(2)\n", source(ed, h).replace("\r\n", "\n"));
@@ -216,7 +216,7 @@ impl SelfTest {
                     .collect();
                 self.pj.ok &= exact && others.is_empty();
                 self.pj.notes.push(format!(
-                    "edited in rustudio (a line added, LF from the editor): file now exactly the edit in CRLF: {exact}{}; other files touched: {}",
+                    "edited in Roblox editor (a line added, LF from the editor): file now exactly the edit in CRLF: {exact}{}; other files touched: {}",
                     if exact { String::new() } else { format!(" (file: {got:?})") },
                     if others.is_empty() { "none".to_string() } else { format!("{others:?}") }
                 ));

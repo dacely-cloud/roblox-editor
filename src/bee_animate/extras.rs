@@ -10,10 +10,10 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use egui::{Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, Stroke, Vec2};
 use glam::{Mat3, Vec3};
 use rbx_dom_weak::types::Ref;
-use rustudio_core::doc::{self, Document};
-use rustudio_core::math::{cf_inv, cf_mul, Xform};
-use rustudio_render::camera::Camera;
-use rustudio_render::render::LineVertex;
+use roblox_editor_core::doc::{self, Document};
+use roblox_editor_core::math::{cf_inv, cf_mul, Xform};
+use roblox_editor_render::camera::Camera;
+use roblox_editor_render::render::LineVertex;
 
 use crate::anim_editor::constants::TICK_FREQUENCY;
 use crate::anim_editor::curves;
@@ -362,7 +362,7 @@ pub fn draw_motion_path_dots(
         if let Some(xf) = world.get(&part) {
             if let Some(px) = cam.project(rect, xf.pos) {
                 let (rad, col) = if f == cur_f {
-                    (3.8, rustudio_engine::theme::select())
+                    (3.8, roblox_editor_engine::theme::select())
                 } else if keyed_frames.contains(&f) {
                     (3.0, Color32::WHITE)
                 } else if f < cur_f {
@@ -688,7 +688,7 @@ pub fn draw_camera_fx_overlays(
     painter.rect_stroke(
         pip_rect,
         CornerRadius::same(3),
-        Stroke::new(1.0, rustudio_engine::theme::divider()),
+        Stroke::new(1.0, roblox_editor_engine::theme::divider()),
         egui::StrokeKind::Inside,
     );
 

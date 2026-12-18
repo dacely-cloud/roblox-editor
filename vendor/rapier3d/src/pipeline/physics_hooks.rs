@@ -320,7 +320,7 @@ pub trait PhysicsHooks: crate::utils::MaybeSync {
     /// whose direction and distance may be edited, or disabled; self contacts never reach the hook.
     fn modify_solver_contacts(&self, _context: &mut ContactModificationContext) {}
 
-    /// (rustudio) Whether an external narrow phase makes this pair's contacts. Asked for
+    /// (Roblox editor) Whether an external narrow phase makes this pair's contacts. Asked for
     /// every rigid pair that passed the filters (groups, joints, `filter_contact_pair`);
     /// `true`: the pair keeps the filters' solver flags (`ContactPair::external_solver_flags`)
     /// and no manifolds (so no solver contacts, collision events or contact wake-ups).

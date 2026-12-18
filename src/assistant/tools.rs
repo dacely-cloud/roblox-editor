@@ -2,15 +2,15 @@
 //!
 //! Uses Roblox Studio's official Assistant tool names and argument schemas so
 //! Roblox's server-managed `/v1/system-prompt` and LLM gateway work with full
-//! accuracy, while delegating scene/Luau/play/capture work to Rustudio's
+//! accuracy, while delegating scene/Luau/play/capture work to Roblox editor's
 //! existing editor & MCP engine (`src/mcp/exec.rs`).
 
 use std::collections::BTreeMap;
 
 use rbx_dom_weak::types::{Ref, Variant};
 use rbx_dom_weak::{ustr, InstanceBuilder};
-use rustudio_account::assistant::ToolDefinition;
-use rustudio_core::doc::Document;
+use roblox_editor_account::assistant::ToolDefinition;
+use roblox_editor_core::doc::Document;
 use serde_json::{json, Value as J};
 
 use crate::app::Editor;
@@ -70,7 +70,7 @@ pub fn is_mutating_tool(name: &str) -> bool {
     crate::mcp::tools::find(name).is_some_and(|t| t.write)
 }
 
-/// Returns the full tool suite for BYOK providers: every available Rustudio MCP tool
+/// Returns the full tool suite for BYOK providers: every available Roblox editor MCP tool
 /// (filtered to read-only in Plan mode), plus Assistant-native planning, Q&A, `multi_edit`,
 /// and (when signed in to Roblox) Creator Store asset search/insert.
 pub fn byok_tool_definitions(plan_mode: bool, has_roblox_session: bool) -> Vec<ToolDefinition> {
@@ -475,7 +475,7 @@ pub(crate) fn execute_tool(ed: &mut Editor, name: &str, args: &J) -> ToolExec {
         "finalize_plan" => exec_finalize_plan(ed, args),
         "ask_questions" => exec_ask_questions(args),
         other => {
-            // Full Rustudio MCP passthrough for BYOK providers (40+ desktop / 24+ web tools).
+            // Full Roblox editor MCP passthrough for BYOK providers (40+ desktop / 24+ web tools).
             if crate::mcp::tools::find(other).is_some() {
                 let is_screenshot = other == "screenshot";
                 match ed.mcp_call(other, args) {
@@ -490,7 +490,7 @@ pub(crate) fn execute_tool(ed: &mut Editor, name: &str, args: &J) -> ToolExec {
                     },
                 }
             } else {
-                ToolExec::err(format!("Unsupported tool '{other}' in Rustudio Assistant."))
+                ToolExec::err(format!("Unsupported tool '{other}' in Roblox editor Assistant."))
             }
         }
     }
@@ -609,7 +609,7 @@ fn exec_search_game_tree(doc: &Document, args: &J) -> ToolExec {
             continue;
         };
         let matches_type = instance_type
-            .map(|t| rustudio_core::doc::is_a(inst.class.as_str(), t))
+            .map(|t| roblox_editor_core::doc::is_a(inst.class.as_str(), t))
             .unwrap_or(true);
         let matches_kw = matches_type
             && (keywords.is_empty() || {
@@ -768,7 +768,7 @@ fn exec_script_search(doc: &Document, args: &J) -> ToolExec {
         .collect();
     let mut matches = Vec::new();
     for inst in doc.dom.descendants() {
-        if !rustudio_core::doc::is_a(inst.class.as_str(), "LuaSourceContainer") {
+        if !roblox_editor_core::doc::is_a(inst.class.as_str(), "LuaSourceContainer") {
             continue;
         }
         let full = tree::path(doc, inst.referent());
@@ -833,7 +833,7 @@ fn exec_multi_edit(ed: &mut Editor, args: &J) -> ToolExec {
     let script_ref = match resolve_path(&ed.game.doc, raw_path) {
         Ok(r) => {
             let cls = ed.game.doc.class_of(r).unwrap_or_default();
-            if !rustudio_core::doc::is_a(cls.as_str(), "LuaSourceContainer") {
+            if !roblox_editor_core::doc::is_a(cls.as_str(), "LuaSourceContainer") {
                 return ToolExec::err(format!(
                     "'{}' is a {cls}, not a Script/LocalScript/ModuleScript.",
                     tree::path(&ed.game.doc, r)
@@ -1279,14 +1279,14 @@ fn exec_ask_questions(args: &J) -> ToolExec {
 /// Runs a Creator Store asset search on a background thread using the Roblox session.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn run_bg_asset_search(
-    session: &rustudio_account::Session,
+    session: &roblox_editor_account::Session,
     query: &str,
     asset_type: &str,
     limit: u32,
 ) -> Result<String, String> {
     let (cat, url) = build_asset_search_url(query, asset_type, limit);
     let (status, body) = session
-        .get_with_headers(&url, &[("User-Agent", rustudio_account::assistant::STUDIO_USER_AGENT)])
+        .get_with_headers(&url, &[("User-Agent", roblox_editor_account::assistant::STUDIO_USER_AGENT)])
         .map_err(|e| format!("Asset search failed: {e}"))?;
     parse_asset_search_response(status, &body, query, cat, limit)
 }
@@ -1294,21 +1294,21 @@ pub fn run_bg_asset_search(
 /// Runs a Creator Store asset search asynchronously on `wasm32`.
 #[cfg(target_arch = "wasm32")]
 pub async fn run_bg_asset_search_async(
-    session: &rustudio_account::Session,
+    session: &roblox_editor_account::Session,
     query: &str,
     asset_type: &str,
     limit: u32,
 ) -> Result<String, String> {
     let (cat, url) = build_asset_search_url(query, asset_type, limit);
     let cookie = session.cookie_value();
-    let r = rustudio_account::web::web_http::rbx_fetch_with_headers(
+    let r = roblox_editor_account::web::web_http::rbx_fetch_with_headers(
         "GET",
         &url,
         Some(&cookie),
         None,
         None,
         None,
-        &[("User-Agent", rustudio_account::assistant::STUDIO_USER_AGENT)],
+        &[("User-Agent", roblox_editor_account::assistant::STUDIO_USER_AGENT)],
     )
     .await
     .map_err(|e| format!("Asset search failed: {e}"))?;

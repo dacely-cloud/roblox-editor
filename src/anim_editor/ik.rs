@@ -9,8 +9,8 @@ use std::collections::{HashMap, HashSet};
 
 use glam::{Mat3, Quat, Vec3};
 use rbx_dom_weak::types::{Ref, Variant};
-use rustudio_core::doc::Document;
-use rustudio_core::math::{cf_mul, Xform};
+use roblox_editor_core::doc::Document;
+use roblox_editor_core::math::{cf_mul, Xform};
 
 use crate::anim_editor::constants::{
     part1_to_joint, part_ik_constraint, IkConstraintConfig, IkConstraintKind,

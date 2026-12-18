@@ -18,7 +18,7 @@ use crate::{
     plugin_host::native::NativeHostCtx,
 };
 use glam::{EulerRot, Mat3, Quat, Vec3};
-use rustudio_core::{doc::Document, math::Xform};
+use roblox_editor_core::{doc::Document, math::Xform};
 use serde::Deserialize;
 use serde_json::{json, Value as J};
 use std::collections::{BTreeMap, BTreeSet};

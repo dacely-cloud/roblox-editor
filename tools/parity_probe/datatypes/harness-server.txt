@@ -62,7 +62,7 @@ Errors from xkbcomp are not fatal to the X server
 [gamescope] [[0;34mInfo[0m]  [0;37mpipewire:[0m stream available on node ID: 123
 [gamescope] [[0;34mInfo[0m]  [0;37mvblank:[0m Using timerfd.
 WARNING: radv is not a conformant Vulkan implementation, testing use only.
-[shot] /home/user/projects/rustudio/app/tools/parity_probe/datatypes/server.png
-[shot] /home/user/projects/rustudio/app/tools/parity_probe/datatypes/server.view.png
+[shot] /home/user/projects/roblox-editor/app/tools/parity_probe/datatypes/server.png
+[shot] /home/user/projects/roblox-editor/app/tools/parity_probe/datatypes/server.view.png
 [gamescope] [[0;34mInfo[0m]  [0;37mlaunch:[0m Primary child shut down!
 (EE) failed to read Wayland events: Broken pipe

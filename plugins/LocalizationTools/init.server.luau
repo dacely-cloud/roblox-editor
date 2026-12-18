@@ -1,6 +1,6 @@
 --!strict
 --[[
-    Rustudio Built-in Suite: Localization Tools (Luau / Vide)
+    Roblox editor Built-in Suite: Localization Tools (Luau / Vide)
     1:1 recreation of Roblox Studio's LocalizationTools.rbxm UI & behavior:
     1. Automatic Text Capture (description + Learn more link + Studio pill switch)
     2. Cloud Localization Table (outlined box with offline/publish prompt)
@@ -33,7 +33,7 @@ local widget = plugin:CreateDockWidgetPluginGui(
 	DockWidgetPluginGuiInfo.new(Enum.InitialDockState.Left, false, false, 300, 250, 200, 200)
 )
 widget.Title = "Localization Tools"
-widget.Name = "RustudioLocalizationTools"
+widget.Name = "RobloxEditorLocalizationTools"
 
 local C_BG = StudioTheme.color(Enum.StudioStyleGuideColor.MainBackground)
 local C_HEADER = StudioTheme.color(Enum.StudioStyleGuideColor.Titlebar)

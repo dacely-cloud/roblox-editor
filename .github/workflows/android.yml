@@ -61,20 +61,20 @@ jobs:
 
       - name: Verify APK contents
         run: |
-          APK=$(ls target/android/rustudio-*-${{ inputs.abi }}.apk | head -n 1)
+          APK=$(ls target/android/roblox-editor-*-${{ inputs.abi }}.apk | head -n 1)
           test -f "$APK"
           unzip -l "$APK" | grep -q 'classes.dex'
           unzip -l "$APK" | grep -q 'assets/resources/api-dump.json'
           if [ "${{ inputs.abi }}" = "x86_64" ]; then
-            unzip -l "$APK" | grep -q 'lib/x86_64/librustudio_android.so'
+            unzip -l "$APK" | grep -q 'lib/x86_64/libroblox_editor_android.so'
           elif [ "${{ inputs.abi }}" = "armeabi-v7a" ]; then
-            unzip -l "$APK" | grep -q 'lib/armeabi-v7a/librustudio_android.so'
+            unzip -l "$APK" | grep -q 'lib/armeabi-v7a/libroblox_editor_android.so'
           else
-            unzip -l "$APK" | grep -q 'lib/arm64-v8a/librustudio_android.so'
+            unzip -l "$APK" | grep -q 'lib/arm64-v8a/libroblox_editor_android.so'
           fi
 
       - uses: actions/upload-artifact@v4
         with:
-          name: rustudio-android-${{ inputs.abi }}
-          path: target/android/rustudio-*-${{ inputs.abi }}.apk
+          name: roblox-editor-android-${{ inputs.abi }}
+          path: target/android/roblox-editor-*-${{ inputs.abi }}.apk
           retention-days: 14

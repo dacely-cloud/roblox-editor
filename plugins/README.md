@@ -1,6 +1,6 @@
-# Rustudio Built-in Plugin Suite (`plugins/`)
+# Roblox editor Built-in Plugin Suite (`plugins/`)
 
-Drop lightweight Luau/Vide built-in plugins here to run them directly inside Rustudio's `PluginHost` (at `BuiltInPlugin` security level, zero React-Lua / DeveloperFramework overhead).
+Drop lightweight Luau/Vide built-in plugins here to run them directly inside Roblox editor's `PluginHost` (at `BuiltInPlugin` security level, zero React-Lua / DeveloperFramework overhead).
 
 ## Folder layout
 
@@ -9,7 +9,7 @@ plugins/
 ├── _packages/            # Shared Luau packages auto-mounted at script.Parent.Packages
 │   ├── Vide.luau         # Fine-grained reactive UI (source, derive, effect, create, show, mount)
 │   └── StudioTheme.luau  # Reactive settings().Studio.Theme color bindings
-└── MyTool/               # Each subfolder with init.server.luau loads as `rustudio_MyTool`
+└── MyTool/               # Each subfolder with init.server.luau loads as `roblox_editor_MyTool`
     ├── init.server.luau  # Entry Script
     └── Helpers.luau      # Sibling .luau files become ModuleScripts
 ```

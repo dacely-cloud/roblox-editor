@@ -1,9 +1,9 @@
-//! Native Roblox Studio AI Assistant for Rustudio.
+//! Native Roblox Studio AI Assistant for Roblox editor.
 //!
 //! Talks directly to Roblox's official Studio Assistant backend
 //! (`apis.roblox.com/studio-assistant/v1/*`, `credit-metering-service`, and
 //! `wss://realtime-signalr.roblox.com/userhub`) using the signed-in Roblox
-//! session, and executes tool calls against Rustudio's live editor & Luau VM.
+//! session, and executes tool calls against Roblox editor's live editor & Luau VM.
 
 pub mod byok;
 pub mod tools;
@@ -19,14 +19,14 @@ use std::time::Duration;
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rustudio_account::assistant::{
+use roblox_editor_account::assistant::{
     self as api, ApiMessage, AssistantMode, ContentBlock, ConversationPayload,
     CreateConversationRequest, LlmConfig, QuotaSummary, SequenceBuffer, StreamEvent,
     SystemPromptRequest,
 };
 #[cfg(not(target_arch = "wasm32"))]
-use rustudio_account::assistant::RealtimeConnection;
-use rustudio_core::time::Instant;
+use roblox_editor_account::assistant::RealtimeConnection;
+use roblox_editor_core::time::Instant;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value as J};
 
@@ -724,7 +724,7 @@ impl Assistant {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let _ = std::thread::Builder::new()
-                .name(format!("rustudio-models-{}", provider.label()))
+                .name(format!("roblox-editor-models-{}", provider.label()))
                 .spawn(move || {
                     let res = byok::fetch_models_native(&cfg, provider);
                     let _ = tx.send((provider, fp, res));
@@ -839,7 +839,7 @@ impl Assistant {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn store_path() -> Option<PathBuf> {
-        dirs::data_local_dir().map(|d| d.join("rustudio").join("assistant_threads.json"))
+        dirs::data_local_dir().map(|d| d.join("roblox-editor").join("assistant_threads.json"))
     }
 
     fn load_store(&mut self) {
@@ -855,7 +855,7 @@ impl Assistant {
             }
             #[cfg(target_arch = "wasm32")]
             {
-                rustudio_account::store::load_str("rustudio_assistant_threads_v1")
+                roblox_editor_account::store::load_str("roblox_editor_assistant_threads_v1")
             }
         };
         let Some(raw) = raw_opt else { return };
@@ -926,7 +926,7 @@ impl Assistant {
         }
         #[cfg(target_arch = "wasm32")]
         {
-            rustudio_account::store::save_str("rustudio_assistant_threads_v1", &text);
+            roblox_editor_account::store::save_str("roblox_editor_assistant_threads_v1", &text);
         }
     }
 }
@@ -1180,7 +1180,7 @@ impl Editor {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let _ = std::thread::Builder::new()
-                .name("rustudio-assistant".into())
+                .name("roblox-editor-assistant".into())
                 .spawn(move || run_worker(session, cmd_rx, evt_tx, ctx));
         }
         #[cfg(target_arch = "wasm32")]
@@ -1193,7 +1193,7 @@ impl Editor {
     /// to the AI Assistant composer.
     pub fn assistant_pick_attachments(&mut self) {
         #[cfg(any(target_os = "ios", target_os = "android"))]
-        use rustudio_core::ios_dialog as rfd;
+        use roblox_editor_core::ios_dialog as rfd;
 
         let d = rfd::AsyncFileDialog::new()
             .set_title("Attach Photo or File")
@@ -1456,7 +1456,7 @@ impl Editor {
             #[cfg(not(target_arch = "wasm32"))]
             {
                 let _ = std::thread::Builder::new()
-                    .name("rustudio-assistant-byok".into())
+                    .name("roblox-editor-assistant-byok".into())
                     .spawn(move || {
                         let req_id_ev = request_id.clone();
                         let res = byok::stream_turn_native(
@@ -1617,7 +1617,7 @@ impl Editor {
                 if let Some((thread_id, msg_index, first_message, retry_attempt)) = stream_loc {
                     self.assistant.stream = None;
                     log::warn!(
-                        target: "rustudio::assistant",
+                        target: "roblox_editor::assistant",
                         "Turn send error (attempt {}/{}): {message}",
                         retry_attempt + 1,
                         MAX_TRANSIENT_RETRIES + 1,
@@ -1982,7 +1982,7 @@ impl Editor {
             }
             if let Some((code, message)) = stream_err {
                 log::warn!(
-                    target: "rustudio::assistant",
+                    target: "roblox_editor::assistant",
                     "Assistant stream error (attempt {}/{}): code={code} message={message}",
                     retry_attempt + 1,
                     MAX_TRANSIENT_RETRIES + 1,
@@ -2496,7 +2496,7 @@ struct VisionSubagentStream {
 /// Background worker owning the persistent Roblox SignalR connection and HTTP calls (native).
 #[cfg(not(target_arch = "wasm32"))]
 fn run_worker(
-    session: rustudio_account::Session,
+    session: roblox_editor_account::Session,
     cmd_rx: Receiver<WorkerCmd>,
     evt_tx: Sender<WorkerEvt>,
     ctx: egui::Context,
@@ -2913,7 +2913,7 @@ fn run_worker(
 /// and async `/__rbx/` HTTP calls.
 #[cfg(target_arch = "wasm32")]
 async fn run_web_worker(
-    session: rustudio_account::Session,
+    session: roblox_editor_account::Session,
     cmd_rx: Receiver<WorkerCmd>,
     evt_tx: Sender<WorkerEvt>,
     ctx: egui::Context,
@@ -2955,7 +2955,7 @@ async fn run_web_worker(
         }
     }
 
-    async fn connect_web_rt(session: &rustudio_account::Session) -> Result<WebRt, String> {
+    async fn connect_web_rt(session: &roblox_editor_account::Session) -> Result<WebRt, String> {
         let path = api::negotiate_realtime_path_async(session)
             .await
             .unwrap_or_else(|_| "/userhub".into());
@@ -3044,7 +3044,7 @@ async fn run_web_worker(
             if rt.subscribed || (rt.ready && Instant::now() + Duration::from_secs(4) > deadline) {
                 return Ok(rt);
             }
-            rustudio_account::web::web_http::sleep_ms(60).await;
+            roblox_editor_account::web::web_http::sleep_ms(60).await;
         }
         if rt.ready {
             Ok(rt)
@@ -3449,7 +3449,7 @@ async fn run_web_worker(
             }
         }
 
-        rustudio_account::web::web_http::sleep_ms(40).await;
+        roblox_editor_account::web::web_http::sleep_ms(40).await;
     }
 }
 

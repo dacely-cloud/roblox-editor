@@ -458,7 +458,7 @@ impl ContextImpl {
 
         if is_outermost_viewport && let Some(new_zoom_factor) = self.new_zoom_factor.take() {
             let ratio = self.memory.options.zoom_factor / new_zoom_factor;
-            // Rustudio on Retina: keeping glyphs for every previous UI scale can
+            // Roblox editor on Retina: keeping glyphs for every previous UI scale can
             // wrap the atlas mid-pass, reusing texels already referenced by the
             // toolbar. Start a fresh generation before laying out the new scale.
             // update_fonts_mut retains the registered fonts and uploads a full atlas.
@@ -1666,7 +1666,7 @@ impl Context {
                 SurrenderFocusOn::Never => false,
             };
 
-            // rustudio patch: never surrender focus when the click/interaction
+            // Roblox editor patch: never surrender focus when the click/interaction
             // itself targeted this widget (`is_interacted_with`), even if mobile
             // keyboard layout / `scroll_to_rect` shifted the widget out from
             // under the finger between press and release.
@@ -2816,10 +2816,10 @@ impl ContextImpl {
 
         let mut platform_output: PlatformOutput = core::mem::take(&mut viewport.output);
 
-        // rustudio: on Android, winit's `set_ime_allowed` calls
+        // Roblox editor: on Android, winit's `set_ime_allowed` calls
         // `InputMethodManager.showSoftInput(decorView)` off the UI thread and
         // `should_interrupt_composition` toggles hide+show back-to-back, causing
-        // severe keyboard flickering. Rustudio's own `ImeBridgeView` drives the
+        // severe keyboard flickering. Roblox editor's own `ImeBridgeView` drives the
         // Android IME cleanly from `app.rs` before `end_pass()` clears this.
         #[cfg(target_os = "android")]
         {

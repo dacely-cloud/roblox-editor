@@ -7,9 +7,9 @@ use egui::{
     Align, Align2, Color32, CornerRadius, FontId, Frame, Layout, Margin, Pos2, Rect, RichText,
     Sense, Stroke, StrokeKind, Vec2,
 };
-use rustudio_account::cloud::GroupInfo;
-use rustudio_account::{parse_place_ref, Experience, ExperienceSource};
-use rustudio_engine::{theme, ti};
+use roblox_editor_account::cloud::GroupInfo;
+use roblox_editor_account::{parse_place_ref, Experience, ExperienceSource};
+use roblox_editor_engine::{theme, ti};
 
 use crate::app::Editor;
 
@@ -745,7 +745,7 @@ impl Editor {
                             crate::icons::logo(ui, 26.0);
                             ui.add_space(6.0);
                             ui.label(
-                                RichText::new("rustudio")
+                                RichText::new("roblox-editor")
                                     .size(17.5)
                                     .strong()
                                     .color(theme::text()),
@@ -756,7 +756,7 @@ impl Editor {
                     crate::icons::logo(ui, if compact { 24.0 } else { 26.0 });
                     ui.add_space(6.0);
                     ui.label(
-                        RichText::new("rustudio")
+                        RichText::new("roblox-editor")
                             .size(if compact { 16.0 } else { 17.5 })
                             .strong()
                             .color(theme::text()),
@@ -1803,7 +1803,7 @@ impl Editor {
         &mut self,
         ui: &mut egui::Ui,
         compact: bool,
-        recent: &[rustudio_account::cloud::RecentPlace],
+        recent: &[roblox_editor_account::cloud::RecentPlace],
         unbounded: bool,
         todo: &mut Vec<Do>,
     ) {

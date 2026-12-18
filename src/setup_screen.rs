@@ -7,8 +7,8 @@
 //! an animated segmented progress indicator.
 
 use egui::{Align, Align2, Color32, CornerRadius, Layout, Pos2, Rect, RichText, Sense, Stroke, Vec2};
-use rustudio_core::time::Instant;
-use rustudio_engine::theme;
+use roblox_editor_core::time::Instant;
+use roblox_editor_engine::theme;
 
 use crate::android_bridge::{self, HapticKind};
 use crate::app::Editor;
@@ -49,7 +49,7 @@ fn ease_out_cubic(t: f32) -> f32 {
     1.0 - u * u * u
 }
 
-/// Active graphics preset inferred from `rustudio_settings`.
+/// Active graphics preset inferred from `roblox_editor_settings`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PerfPreset {
     Auto,
@@ -59,9 +59,9 @@ enum PerfPreset {
 
 impl PerfPreset {
     fn current() -> Self {
-        let q = rustudio_core::rustudio_settings::performance_value("quality");
-        let detail = rustudio_core::rustudio_settings::performance_value("detail");
-        let res = rustudio_core::rustudio_settings::performance_value("resolution");
+        let q = roblox_editor_core::roblox_editor_settings::performance_value("quality");
+        let detail = roblox_editor_core::roblox_editor_settings::performance_value("detail");
+        let res = roblox_editor_core::roblox_editor_settings::performance_value("resolution");
         if q == "automatic" {
             Self::Auto
         } else if detail == "low" || res == "50" {
@@ -74,7 +74,7 @@ impl PerfPreset {
     fn apply(self) {
         let q_def = if cfg!(target_os = "ios") {
             "manual"
-        } else if rustudio_core::rustudio_settings::weak_gpu() {
+        } else if roblox_editor_core::roblox_editor_settings::weak_gpu() {
             "automatic"
         } else {
             "manual"
@@ -91,30 +91,30 @@ impl PerfPreset {
         };
         match self {
             Self::Auto => {
-                rustudio_core::rustudio_settings::set_choice("quality", "automatic", q_def);
-                rustudio_core::rustudio_settings::set_choice("resolution", res_def, res_def);
-                rustudio_core::rustudio_settings::set_choice("shadows", sh_def, sh_def);
-                rustudio_core::rustudio_settings::set_choice("ssao", ssao_def, ssao_def);
-                rustudio_core::rustudio_settings::set_choice("grass", gr_def, gr_def);
+                roblox_editor_core::roblox_editor_settings::set_choice("quality", "automatic", q_def);
+                roblox_editor_core::roblox_editor_settings::set_choice("resolution", res_def, res_def);
+                roblox_editor_core::roblox_editor_settings::set_choice("shadows", sh_def, sh_def);
+                roblox_editor_core::roblox_editor_settings::set_choice("ssao", ssao_def, ssao_def);
+                roblox_editor_core::roblox_editor_settings::set_choice("grass", gr_def, gr_def);
             }
             Self::Battery => {
-                rustudio_core::rustudio_settings::set_choice("quality", "manual", q_def);
-                rustudio_core::rustudio_settings::set_choice("detail", "low", "high");
-                rustudio_core::rustudio_settings::set_choice("resolution", "50", res_def);
-                rustudio_core::rustudio_settings::set_choice("shadows", "off", sh_def);
-                rustudio_core::rustudio_settings::set_choice("ssao", "off", ssao_def);
-                rustudio_core::rustudio_settings::set_choice("grass", "off", gr_def);
+                roblox_editor_core::roblox_editor_settings::set_choice("quality", "manual", q_def);
+                roblox_editor_core::roblox_editor_settings::set_choice("detail", "low", "high");
+                roblox_editor_core::roblox_editor_settings::set_choice("resolution", "50", res_def);
+                roblox_editor_core::roblox_editor_settings::set_choice("shadows", "off", sh_def);
+                roblox_editor_core::roblox_editor_settings::set_choice("ssao", "off", ssao_def);
+                roblox_editor_core::roblox_editor_settings::set_choice("grass", "off", gr_def);
             }
             Self::High => {
-                rustudio_core::rustudio_settings::set_choice("quality", "manual", q_def);
-                rustudio_core::rustudio_settings::set_choice("detail", "high", "high");
-                rustudio_core::rustudio_settings::set_choice("resolution", "100", res_def);
-                rustudio_core::rustudio_settings::set_choice("shadows", "reduced", sh_def);
-                rustudio_core::rustudio_settings::set_choice("ssao", "off", ssao_def);
-                rustudio_core::rustudio_settings::set_choice("grass", "reduced", gr_def);
+                roblox_editor_core::roblox_editor_settings::set_choice("quality", "manual", q_def);
+                roblox_editor_core::roblox_editor_settings::set_choice("detail", "high", "high");
+                roblox_editor_core::roblox_editor_settings::set_choice("resolution", "100", res_def);
+                roblox_editor_core::roblox_editor_settings::set_choice("shadows", "reduced", sh_def);
+                roblox_editor_core::roblox_editor_settings::set_choice("ssao", "off", ssao_def);
+                roblox_editor_core::roblox_editor_settings::set_choice("grass", "reduced", gr_def);
             }
         }
-        rustudio_core::rustudio_settings::flush();
+        roblox_editor_core::roblox_editor_settings::flush();
     }
 }
 
@@ -126,7 +126,7 @@ impl Editor {
             return false;
         }
         let ctx = ui.ctx().clone();
-        let state_id = egui::Id::new("rustudio_setup_wizard_anim");
+        let state_id = egui::Id::new("roblox_editor_setup_wizard_anim");
         let mut anim = ctx
             .data(|d| d.get_temp::<WizardAnim>(state_id))
             .unwrap_or_default();
@@ -171,7 +171,7 @@ impl Editor {
         }
 
         let screen = ctx.content_rect();
-        let touch = rustudio_core::rustudio_settings::touch_device()
+        let touch = roblox_editor_core::roblox_editor_settings::touch_device()
             || cfg!(any(target_os = "android", target_os = "ios"));
         let insets = if touch {
             android_bridge::safe_insets_for(&ctx)
@@ -385,7 +385,7 @@ impl Editor {
         if finish {
             self.ui.setup_open = false;
             ctx.data_mut(|d| d.remove::<WizardAnim>(state_id));
-            rustudio_core::rustudio_settings::set_setup_done(true);
+            roblox_editor_core::roblox_editor_settings::set_setup_done(true);
             ctx.request_repaint();
         } else {
             ctx.data_mut(|d| d.insert_temp(state_id, anim));
@@ -422,7 +422,7 @@ impl Editor {
                         android_bridge::haptic(HapticKind::Tick);
                         if crate::addons::select_ui_theme(&sw.id) {
                             theme::apply(ctx);
-                            rustudio_core::rustudio_settings::flush();
+                            roblox_editor_core::roblox_editor_settings::flush();
                         }
                     }
                 }
@@ -441,8 +441,8 @@ impl Editor {
         );
         ui.add_space(4.0);
 
-        let is_mobile_ui = rustudio_core::rustudio_settings::mobile_ui();
-        let default_mobile = rustudio_core::rustudio_settings::default_mobile_ui();
+        let is_mobile_ui = roblox_editor_core::roblox_editor_settings::mobile_ui();
+        let default_mobile = roblox_editor_core::roblox_editor_settings::default_mobile_ui();
         let gap = 10.0;
         let layout_w = ((inner_w - gap) * 0.5).floor();
         let layout_h = if compact { 140.0 } else { 148.0 };
@@ -459,7 +459,7 @@ impl Editor {
                 is_mobile_ui,
             ) {
                 android_bridge::haptic(HapticKind::Click);
-                rustudio_core::rustudio_settings::set_mobile_ui(true);
+                roblox_editor_core::roblox_editor_settings::set_mobile_ui(true);
             }
             if layout_card(
                 ui,
@@ -472,7 +472,7 @@ impl Editor {
                 !is_mobile_ui,
             ) {
                 android_bridge::haptic(HapticKind::Click);
-                rustudio_core::rustudio_settings::set_mobile_ui(false);
+                roblox_editor_core::roblox_editor_settings::set_mobile_ui(false);
             }
         });
 
@@ -588,7 +588,7 @@ impl Editor {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 5.0;
                             let (ir, _) = ui.allocate_exact_size(Vec2::splat(13.0), Sense::hover());
-                            rustudio_engine::ti::paint(ui.painter(), ir, icon, theme::accent());
+                            roblox_editor_engine::ti::paint(ui.painter(), ir, icon, theme::accent());
                             ui.label(RichText::new(label).size(11.5).color(theme::text_dim()));
                         });
                     });
@@ -655,9 +655,9 @@ impl Editor {
                                         android_bridge::clipboard_set(c);
                                         ui.ctx().copy_text(c.clone());
                                         if cfg!(any(target_os = "android", target_os = "ios")) || cfg!(target_arch = "wasm32") {
-                                            android_bridge::open_url(rustudio_account::quick_login::CONFIRM_URL);
+                                            android_bridge::open_url(roblox_editor_account::quick_login::CONFIRM_URL);
                                         } else {
-                                            ui.ctx().open_url(egui::OpenUrl::new_tab(rustudio_account::quick_login::CONFIRM_URL));
+                                            ui.ctx().open_url(egui::OpenUrl::new_tab(roblox_editor_account::quick_login::CONFIRM_URL));
                                         }
                                     }
                                 });
@@ -685,7 +685,7 @@ impl Editor {
                     if touch || cfg!(target_arch = "wasm32") {
                         android_bridge::clipboard_set(c);
                     } else {
-                        ui.ctx().open_url(egui::OpenUrl::new_tab(rustudio_account::quick_login::CONFIRM_URL));
+                        ui.ctx().open_url(egui::OpenUrl::new_tab(roblox_editor_account::quick_login::CONFIRM_URL));
                     }
                 }
             }
@@ -710,7 +710,7 @@ impl Editor {
             ui.vertical_centered(|ui| {
                 ui.add_space(2.0);
                 ui.label(
-                    RichText::new("Quick 6-digit code in your browser — no password typed in Rustudio.")
+                    RichText::new("Quick 6-digit code in your browser — no password typed in Roblox editor.")
                         .size(11.5)
                         .color(theme::text_dim()),
                 );
@@ -796,7 +796,7 @@ fn step_hero(ui: &mut egui::Ui, inner_w: f32, icon: HeroIcon, title: &str, subti
                     });
                 }
                 HeroIcon::Glyph(g) => {
-                    rustudio_engine::ti::paint(p, plate.shrink(11.0), g, theme::accent());
+                    roblox_editor_engine::ti::paint(p, plate.shrink(11.0), g, theme::accent());
                 }
             }
             ui.add_space(6.0);
@@ -909,7 +909,7 @@ fn theme_swatch_card(
     if sel_t > 0.05 {
         let chk = Rect::from_center_size(Pos2::new(rect.max.x - 14.0, rect.max.y - 15.0), Vec2::splat(14.0 * sel_t));
         p.circle_filled(chk.center(), 7.0 * sel_t, theme::accent());
-        rustudio_engine::ti::paint(p, chk.shrink(2.0), "check", Color32::WHITE);
+        roblox_editor_engine::ti::paint(p, chk.shrink(2.0), "check", Color32::WHITE);
     }
     resp.clicked()
 }
@@ -1052,7 +1052,7 @@ fn layout_card(
     if sel_t > 0.05 {
         let chk = Rect::from_center_size(Pos2::new(rect.max.x - 16.0, wf.max.y + 18.0), Vec2::splat(15.0 * sel_t));
         p.circle_filled(chk.center(), 7.5 * sel_t, theme::accent());
-        rustudio_engine::ti::paint(p, chk.shrink(2.0), "check", Color32::WHITE);
+        roblox_editor_engine::ti::paint(p, chk.shrink(2.0), "check", Color32::WHITE);
     }
     resp.clicked()
 }
@@ -1185,7 +1185,7 @@ fn wizard_button(
 
     if let Some(ic) = leading_icon {
         let ir = Rect::from_center_size(Pos2::new(x + icon_sz * 0.5, cy), Vec2::splat(icon_sz));
-        rustudio_engine::ti::paint(p, ir, ic, fg);
+        roblox_editor_engine::ti::paint(p, ir, ic, fg);
         x += icon_sz + gap;
     }
     p.galley(Pos2::new(x, cy - galley.size().y * 0.5), galley.clone(), fg);
@@ -1193,7 +1193,7 @@ fn wizard_button(
     if let Some(ic) = trailing_icon {
         x += gap;
         let ir = Rect::from_center_size(Pos2::new(x + icon_sz * 0.5, cy), Vec2::splat(icon_sz));
-        rustudio_engine::ti::paint(p, ir, ic, fg);
+        roblox_editor_engine::ti::paint(p, ir, ic, fg);
     }
 
     enabled && resp.clicked()

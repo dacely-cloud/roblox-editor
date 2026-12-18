@@ -3,17 +3,17 @@
 Current implementation (2026-11-05): direct QUIC joining, initial DataModel loading and cross-account object synchronization work. Protected script Source round trips and native atomic script commits passed in the user's authorized Place B Studio. The editor keeps private recoverable drafts and offers server comparison on conflicts. Live save/publish requests, collaborator lists, selection, idle presence and fly-to are integrated. Save/publish encoding is tested; this work did not publish the user's game. The phased plan below is historical.
 
 How Roblox Studio finds, opens and runs a live Team Create (TC) session, and
-what rustudio needs to do the same. Research of 2026-11-01 (first pass) and
+what roblox-editor needs to do the same. Research of 2026-11-01 (first pass) and
 2026-11-04 (this rewrite). Nothing here turned Team Create on or off, created
 anything, or opened a live session.
 
 Every fact is tagged:
 
-- **[verified: live]** the live Roblox service answered it to rustudio's cookie session.
+- **[verified: live]** the live Roblox service answered it to roblox-editor's cookie session.
 - **[verified: lua]** read out of the built-in plugin bytecode (constants, table
   templates, call order), citing `Plugin/Module` and the Lua line from the debug info.
 
-- **[verified: offline-studio]** seen in an offline Studio's mock request log (`~/.local/share/rustudio/run/requests.log`, `bodies.log`)
+- **[verified: offline-studio]** seen in an offline Studio's mock request log (`~/.local/share/roblox-editor/run/requests.log`, `bodies.log`)
   for the offline Studio, which is the same build.
 - **[inferred]** follows from the above but was not observed directly.
 - **[recalled, unverified]** public knowledge from memory, not checked here.
@@ -127,7 +127,7 @@ Each group then feeds `creatorType=Group&creatorTargetId=<groupId>`. The older
   `getFFlagStartPageAllowDisableTeamCreate`. Note that the plugin's Framework
   client calls `post`. Roblox's public API docs list it as
   `PATCH /v1/universes/{universeId}/teamcreate {"isEnabled":bool}` [recalled, unverified].
-  rustudio should copy whatever a capture shows.
+  roblox-editor should copy whatever a capture shows.
 - **On, native:** the Collaborate widget → `RobloxTeamCreateWidget::dispatchTurnOn`.
   Log lines: "TurnOnTeamCreate Pressed", "Commit Finished - About to turn on TeamCreate",
   "Succesful Publish - Beginning Enable TeamCreate", "Enable TC failed: {}" [verified: exe].
@@ -338,7 +338,7 @@ From memory [recalled, unverified]:
   (`LocalPlacePublishRequestMediator::checkActivePlayersInTeamCreateSession`) [verified: exe].
 - **Local safety copies:** the client writes recovery files to a TeamCreate
   recovery folder (`TeamCreateSaver`, file-count limits) [verified: exe].
-- **Consequence for rustudio:** in a TC session rustudio would not upload
+- **Consequence for roblox-editor:** in a TC session roblox-editor would not upload
   place files itself. It would ask the server and wait for the result. That
   also avoids the cookie publishing gap in `AUTH.md` [inferred].
 
@@ -378,7 +378,7 @@ From memory [recalled, unverified]:
 
 ---
 
-## Implementation plan for rustudio
+## Implementation plan for roblox-editor
 
 Each phase can ship on its own and is useful alone.
 
@@ -405,11 +405,11 @@ Each phase can ship on its own and is useful alone.
     Roblox's channel framing and its own session-crypto layer.
 - Decode the schema and JoinData, then build the DataModel from the stream.
   Keep pings and heartbeats alive. Send nothing that edits.
-- Exit criterion: rustudio shows the live place and sees others' edits arrive.
+- Exit criterion: roblox-editor shows the live place and sees others' edits arrive.
 
 ### Phase 2: property and instance sync
 
-- Encode rustudio edits as replicator items (`NewObject`, `ChangeProperty`,
+- Encode roblox-editor edits as replicator items (`NewObject`, `ChangeProperty`,
   `DeleteInstance`, `ChangeAttribute`, reference fix-ups via
   `ResolveNewInstanceAtomicTree`).
 - Apply remote items with undo-history isolation. Handle `TeamCreateConflict`.

@@ -122,7 +122,7 @@ fn physical_ik_studio_arms() {
             let result = solve_ik_drag(&doc, &rig, &ik, "RightHand", goal, rotate).unwrap();
             rig::preview_ik(&mut doc, &rig, &result.joint_transforms);
             let frame =
-                |name: &str| rustudio_core::doc::xform_of(&doc, rig.part_refs[name]).unwrap();
+                |name: &str| roblox_editor_core::doc::xform_of(&doc, rig.part_refs[name]).unwrap();
             let hand = frame("RightHand");
             assert!(frame(pin).pos.distance(rig.starting_pose[pin].pos) < 1e-4);
             assert!(frame(pin).rot.abs_diff_eq(Mat3::IDENTITY, 1e-4));
@@ -173,7 +173,7 @@ fn physical_ik_studio_arms() {
 }
 
 fn r15() -> (Document, RigCache) {
-    use rustudio_engine::rig::{build_default, BodyColors, RigType, Scales};
+    use roblox_editor_engine::rig::{build_default, BodyColors, RigType, Scales};
     let mut doc = Document::empty();
     let ws = doc
         .dom
@@ -217,12 +217,12 @@ fn physical_ik_body_part_replaces_manual_pins_and_plants_both_feet() {
         rig::preview_ik(&mut doc, &rig, &result.joint_transforms);
     }
     for name in ["LeftFoot", "RightFoot"] {
-        let planted = rustudio_core::doc::xform_of(&doc, rig.part_refs[name]).unwrap();
+        let planted = roblox_editor_core::doc::xform_of(&doc, rig.part_refs[name]).unwrap();
         assert!(planted.pos.distance(rig.starting_pose[name].pos) < 1e-4);
         assert!(planted.rot.abs_diff_eq(Mat3::IDENTITY, 1e-4));
     }
     assert!(
-        rustudio_core::doc::xform_of(&doc, rig.part_refs["LowerTorso"])
+        roblox_editor_core::doc::xform_of(&doc, rig.part_refs["LowerTorso"])
             .unwrap()
             .pos
             .y
@@ -236,7 +236,7 @@ fn physical_ik_body_part_replaces_manual_pins_and_plants_both_feet() {
 fn physical_ik_viewport_previews_then_keys_once_and_undo_restores_clip() {
     use crate::anim_editor::{history, ops, state::ToolMode, viewport_dragger};
     use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2};
-    use rustudio_render::{camera::Camera, scene::Scene};
+    use roblox_editor_render::{camera::Camera, scene::Scene};
     let (mut doc, rig) = r15();
     let mut scene = Scene::default();
     scene.sync(&mut doc);
@@ -305,7 +305,7 @@ fn physical_ik_viewport_previews_then_keys_once_and_undo_restores_clip() {
             assert_eq!(state.history.past.len(), history_len);
         }
         if button.is_none() {
-            assert!(rustudio_core::doc::xform_of(&doc, hand).unwrap().pos.x > original.pos.x);
+            assert!(roblox_editor_core::doc::xform_of(&doc, hand).unwrap().pos.x > original.pos.x);
         }
     }
     assert_eq!(state.history.past.len(), history_len + 1);
@@ -324,12 +324,12 @@ fn physical_ik_viewport_previews_then_keys_once_and_undo_restores_clip() {
                 > 0
         );
     }
-    let preview = rustudio_core::doc::xform_of(&doc, hand).unwrap();
+    let preview = roblox_editor_core::doc::xform_of(&doc, hand).unwrap();
     rig::step_rig_animation(&mut doc, &state.rig_cache, data, state.playback.playhead);
     assert!(
         preview
             .pos
-            .distance(rustudio_core::doc::xform_of(&doc, hand).unwrap().pos)
+            .distance(roblox_editor_core::doc::xform_of(&doc, hand).unwrap().pos)
             < 1e-4
     );
     assert!(history::undo(&mut state));
@@ -340,7 +340,7 @@ fn physical_ik_viewport_previews_then_keys_once_and_undo_restores_clip() {
 fn physical_ik_upgraded_r15_uses_existing_constraints() {
     let (mut doc, rig) = r15();
     let model = rig.root_ref.unwrap();
-    assert_eq!(rustudio_engine::rig::upgrade_rig(&mut doc.dom, model), 15);
+    assert_eq!(roblox_editor_engine::rig::upgrade_rig(&mut doc.dom, model), 15);
     let rig = rig::build_rig_cache(&doc, model);
     assert_eq!(can_use_ik(&rig), (true, false));
     let mut ik = IkState {
@@ -356,7 +356,7 @@ fn physical_ik_upgraded_r15_uses_existing_constraints() {
     let result = solve_ik_drag(&doc, &rig, &ik, "RightHand", target, false).unwrap();
     assert_eq!(result.joint_transforms.len(), 8);
     rig::preview_ik(&mut doc, &rig, &result.joint_transforms);
-    let frame = |name: &str| rustudio_core::doc::xform_of(&doc, rig.part_refs[name]).unwrap();
+    let frame = |name: &str| roblox_editor_core::doc::xform_of(&doc, rig.part_refs[name]).unwrap();
     assert!(
         frame("LeftHand")
             .pos
@@ -385,7 +385,7 @@ fn physical_ik_rejects_incomplete_attachment_pairs() {
 
 #[test]
 fn physical_ik_first_update_matches_studio_free_cube() {
-    use rustudio_physics::ik::IkDragger;
+    use roblox_editor_physics::ik::IkDragger;
     let mut doc = Document::empty();
     let ws = doc
         .dom
@@ -414,7 +414,7 @@ fn physical_ik_first_update_matches_studio_free_cube() {
 }
 
 fn classic_rig() -> (Document, RigCache, IkState) {
-    use rustudio_engine::rig::{build_default, BodyColors, RigType, Scales};
+    use roblox_editor_engine::rig::{build_default, BodyColors, RigType, Scales};
     let mut doc = Document::empty();
     let ws = doc
         .dom
@@ -467,7 +467,7 @@ fn r6_hidden_knees_match_blender_and_plant_feet() {
         rig::preview_ik(&mut doc, &rig, &result.joint_transforms);
         for name in r6::LEGS {
             let tip = r6::offset(&doc, &rig, &ik, name).unwrap();
-            let leg = rustudio_core::doc::xform_of(&doc, rig.part_refs[name]).unwrap();
+            let leg = roblox_editor_core::doc::xform_of(&doc, rig.part_refs[name]).unwrap();
             let planted = rig.starting_pose[name].apply(tip);
             assert!(leg.apply(tip).distance(planted) < 1e-5);
             // Blender 5.3.1 RightLowerLeg world rotation change (checks/parity/r6-ik.md).
@@ -499,7 +499,7 @@ fn r6_pins_and_hand_targets_are_independent() {
     let tip = r6::offset(&doc, &rig, &ik, "Right Arm").unwrap();
     let result = solve_ik_drag(&doc, &rig, &ik, "Torso", target, false).unwrap();
     rig::preview_ik(&mut doc, &rig, &result.joint_transforms);
-    let frame = |name: &str| rustudio_core::doc::xform_of(&doc, rig.part_refs[name]).unwrap();
+    let frame = |name: &str| roblox_editor_core::doc::xform_of(&doc, rig.part_refs[name]).unwrap();
     let hand = frame("Right Arm");
     assert!(hand.apply(tip).distance(arm.apply(tip)) < 1e-5);
     assert!(hand.rot.y_axis.z > 0.1);
@@ -542,7 +542,7 @@ fn r6_control_rotation_and_unreachable_targets() {
 fn r6_toolbar_and_direct_target_drag_bake_an_undoable_pose() {
     use crate::anim_editor::{history, ops, theme::AceTheme, ui_tracklist, viewport_dragger};
     use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2};
-    use rustudio_render::{camera::Camera, scene::Scene};
+    use roblox_editor_render::{camera::Camera, scene::Scene};
     let (mut doc, rig, ik) = classic_rig();
     let mut state = EditorState::default();
     state.rig_cache = rig;
@@ -627,7 +627,7 @@ fn r6_toolbar_and_direct_target_drag_bake_an_undoable_pose() {
     assert_eq!(state.selected_tracks[0][0], name);
     let data = state.animation_data.as_ref().unwrap();
     rig::step_rig_animation(&mut doc, &state.rig_cache, data, 0);
-    let moved = rustudio_core::doc::xform_of(&doc, state.rig_cache.part_refs[name]).unwrap();
+    let moved = roblox_editor_core::doc::xform_of(&doc, state.rig_cache.part_refs[name]).unwrap();
     assert!(moved.apply(tip).distance(foot + Vec3::Y * 0.5) < 1e-4);
     assert!(history::undo(&mut state));
     assert_eq!(state.animation_data, before);
@@ -664,7 +664,7 @@ fn r6_turned_foot_guides_next_bend_and_head_stays_level() {
     let target = torso.apply_about(pivot, pivot, Mat3::from_rotation_x(0.4));
     let result = solve_ik_drag(&doc, &rig, &ik, "Torso", target, true).unwrap();
     rig::preview_ik(&mut doc, &rig, &result.joint_transforms);
-    let head = rustudio_core::doc::xform_of(&doc, rig.part_refs["Head"]).unwrap();
+    let head = roblox_editor_core::doc::xform_of(&doc, rig.part_refs["Head"]).unwrap();
     assert!(head.rot.abs_diff_eq(Mat3::IDENTITY, 1e-5));
     let neck = &rig.joints_by_part["Head"];
     assert!(head.apply(neck.c1.pos).distance(target.apply(neck.c0.pos)) < 1e-5);

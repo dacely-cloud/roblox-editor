@@ -6,7 +6,7 @@ edit-only services (SerializationService) or read a big place's voxels.
     studio_edit.py OUT_DIR PLACE SCRIPT.luau [PLACE SCRIPT.luau …]
 
 Each pair writes OUT_DIR/<script name>.log. Run under the offline Studio lock
-(flock ~/rustudio/queued/offline-studio.lock …).
+(flock ~/roblox-editor/queued/offline-studio.lock …).
 """
 import os
 import re

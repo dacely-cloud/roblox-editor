@@ -157,7 +157,7 @@ impl<'t> TextEdit<'t> {
         }
     }
 
-    /// rustudio patch: explicitly override drag-to-select on touch screens:
+    /// Roblox editor patch: explicitly override drag-to-select on touch screens:
     /// - `Some(false)`: scroll-first mode — never steal pointer drags for text
     ///   selection (even while focused) so an enclosing [`crate::ScrollArea`]
     ///   scrolls smoothly on touch; clean taps still place the caret and focus.
@@ -571,7 +571,7 @@ impl TextEdit<'_> {
 
         let owns_ime_events = ui.memory(|mem| mem.owns_ime_events(id));
         if !owns_ime_events && !state.cursor_purpose.is_selection() {
-            // rustudio patch: only collapse cursor range when cancelling an
+            // Roblox editor patch: only collapse cursor range when cancelling an
             // active IME preedit composition, never discard a normal selection
             // when scrolling or briefly losing focus before Shift+Click.
             state.cursor_purpose = TextEditCursorPurpose::Selection;
@@ -983,7 +983,7 @@ impl TextEdit<'_> {
                     }
                 }
 
-                // rustudio patch: iOS/Android-style draggable teardrop selection handles
+                // Roblox editor patch: iOS/Android-style draggable teardrop selection handles
                 // whenever a non-empty text selection is active on a touch screen
                 // (works for both editable inputs and read-only selectable boxes).
                 let touch_handles_enabled =
@@ -1011,9 +1011,9 @@ impl TextEdit<'_> {
                         let handle_col = Color32::from_rgb(10, 132, 255); // iOS tint blue
                         let hit_r = 16.0_f32;
                         let knob_r = 5.5_f32;
-                        let handles_key = crate::Id::new("rustudio_touch_sel_handles");
+                        let handles_key = crate::Id::new("roblox_editor_touch_sel_handles");
                         let cur_frame = ui.ctx().cumulative_frame_nr();
-                        let handles_frame_key = crate::Id::new("rustudio_touch_sel_handles_frame");
+                        let handles_frame_key = crate::Id::new("roblox_editor_touch_sel_handles_frame");
 
                         let mut paint_handle = |is_start: bool, caret: Rect| {
                             if !vis_clip.intersects(caret.expand(2.0)) {
@@ -1040,9 +1040,9 @@ impl TextEdit<'_> {
                                 d.insert_temp(handles_key, list);
                             });
                             let h_id = id.with(if is_start {
-                                "rustudio_sel_handle_start"
+                                "roblox_editor_sel_handle_start"
                             } else {
-                                "rustudio_sel_handle_end"
+                                "roblox_editor_sel_handle_end"
                             });
                             crate::Area::new(h_id)
                                 .order(crate::Order::Foreground)

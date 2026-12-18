@@ -32,7 +32,7 @@ use super::*;
 use crate::plugin_host::PluginId;
 
 pub fn call(lua: &Lua, class: &str, name: &str, this: Ref, args: &MultiValue) -> Option<mlua::Result<MultiValue>> {
-    let trace = std::env::var_os("RUSTUDIO_PLUGIN_TRACE").is_some();
+    let trace = std::env::var_os("ROBLOX_EDITOR_PLUGIN_TRACE").is_some();
     if trace && matches!(name, "CreateToolbar" | "CreateButton" | "CreatePopupButton") {
         eprintln!("[plugin-trace] call {class}.{name} this={this:?}");
     }
@@ -236,7 +236,7 @@ pub fn button_label(text: &str, id: &str, tooltip: &str) -> String {
 /// load order, each plugin's toolbars by name, buttons in creation order.
 /// `doc` is the document the VM's objects are in (the edit document, or a
 /// Play side's); a destroyed button keeps its last known look.
-pub fn ribbon(lua: &Lua, doc: &rustudio_core::doc::Document) -> Vec<RibbonGroup> {
+pub fn ribbon(lua: &Lua, doc: &roblox_editor_core::doc::Document) -> Vec<RibbonGroup> {
     let Some(v) = lua.app_data_ref::<vm::PluginVm>() else { return Vec::new() };
     let mut out = Vec::new();
     for p in &v.plugins {

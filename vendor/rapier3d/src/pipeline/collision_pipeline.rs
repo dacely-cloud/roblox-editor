@@ -39,7 +39,7 @@ pub struct CollisionPipeline {
     /// Collect collision-stage wall times for the last step.
     pub measure_stages: bool,
     stage_timers: [crate::counters::Timer; 3],
-    /// rustudio: contact recycling for this pipeline too (0 = off, upstream's
+    /// Roblox editor: contact recycling for this pipeline too (0 = off, upstream's
     /// behaviour): a pair whose relative pose drifted less than this since its
     /// last full update keeps its manifolds (see IntegrationParameters).
     pub contact_recycle_distance: Real,

@@ -82,7 +82,7 @@ pub trait WindowExtWayland {
     /// Returns `xdg_toplevel` of the window or [`None`] if the window is X11 window.
     fn xdg_toplevel(&self) -> Option<NonNull<c_void>>;
 
-    /// rustudio: how many `wl_surface.frame` callbacks may be outstanding
+    /// Roblox editor: how many `wl_surface.frame` callbacks may be outstanding
     /// before `RedrawRequested` is held back (1, upstream's, by default).
     /// With 2 a frame can begin while the compositor has yet to show the one
     /// before it. No effect on X11.

@@ -97,7 +97,7 @@ typedef struct lua_ParseErrorItem
 typedef void (*lua_ParseErrorCallback)(void* userdata, const lua_ParseErrorItem* err);
 LUACODE_API void luau_parse_errors(const char* source, size_t size, lua_ParseErrorCallback cb, void* userdata);
 
-// rustudio: compile source into a BytecodeBuilder with dump flags enabled and return
+// Roblox editor: compile source into a BytecodeBuilder with dump flags enabled and return
 // the disassembled text, optional source remarks, raw bytecode bytes, and stats.
 enum lua_BytecodeDumpFlags
 {

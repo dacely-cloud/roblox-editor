@@ -1,4 +1,4 @@
--- Terrain shape probe (round 21), the same code in Studio and rustudio.
+-- Terrain shape probe (round 21), the same code in Studio and Roblox editor.
 -- Writes exact cells far from everything with WriteVoxels, raycasts down on a
 -- 0.5-stud grid over each and prints the hit heights and materials; then
 -- ReadVoxels after odd FillBlock / FillBall calls. Output: FIDTER|i|n|json.

@@ -5,9 +5,9 @@ use super::Editor;
 use std::path::PathBuf;
 
 #[cfg(not(target_arch = "wasm32"))]
-use rustudio_core::doc::{DocKind, Document};
+use roblox_editor_core::doc::{DocKind, Document};
 #[cfg(not(target_arch = "wasm32"))]
-use rustudio_player::preview::{self, PreviewDocument};
+use roblox_editor_player::preview::{self, PreviewDocument};
 
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Copy)]
@@ -19,7 +19,7 @@ pub(super) enum ModelPreview {
 impl Editor {
     pub(super) fn open_initial_path(&mut self, path: PathBuf) {
         #[cfg(not(target_arch = "wasm32"))]
-        if self.harness.run.no_ui && rustudio_core::offline::enabled() {
+        if self.harness.run.no_ui && roblox_editor_core::offline::enabled() {
             // Never let a rejected input continue with the blank editor document.
             let document = read_preview(&path).unwrap_or_else(|error| {
                 eprintln!("{error}");
@@ -41,7 +41,7 @@ impl Editor {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn start_harness_play(&mut self, ctx: &egui::Context) {
-        let clients = rustudio_core::rustudio_settings::clients();
+        let clients = roblox_editor_core::roblox_editor_settings::clients();
         if let Some(mode) = self.model_preview {
             if self.harness.start_play_multi.is_some() || clients > 1 {
                 eprintln!("Model previews use a single client. Import the model into a place to test multiple clients.");
@@ -61,7 +61,7 @@ impl Editor {
             self.ui.server_client_count = n.min(8) as u8;
             self.start_play_multi(n);
         } else {
-            self.start_play(rustudio_engine::runtime::RunMode::Play);
+            self.start_play(roblox_editor_engine::runtime::RunMode::Play);
         }
     }
 
@@ -70,7 +70,7 @@ impl Editor {
     #[cfg(not(target_arch = "wasm32"))]
     fn prepare_clip_capture(&mut self, ctx: &egui::Context) {
         use rbx_dom_weak::{types::Variant, ustr};
-        use rustudio_engine::runtime::Side;
+        use roblox_editor_engine::runtime::Side;
 
         for _ in 0..60 {
             self.play_tick(ctx, 1.0 / 60.0);

@@ -1,8 +1,8 @@
 //! Desktop ribbon density. Panel placement belongs to the normal editor dock.
 use crate::studio_ui::RibbonTab;
 use egui::{Context, RichText};
-use rustudio_core::rustudio_settings as settings;
-use rustudio_engine::theme;
+use roblox_editor_core::roblox_editor_settings as settings;
+use roblox_editor_engine::theme;
 use serde::{Deserialize, Serialize};
 
 const PREFS: &str = "desktop_compact_layout";

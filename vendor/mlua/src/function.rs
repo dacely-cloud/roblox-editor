@@ -102,7 +102,7 @@ use {
 pub struct Function(pub(crate) ValueRef);
 
 impl Function {
-    /// rustudio: auxiliary ref-thread stack index of this function, for zero-lock
+    /// Roblox editor: auxiliary ref-thread stack index of this function, for zero-lock
     /// `lua_xpush(ref_thread, co, idx)` inside VM-thread signal dispatch loops.
     #[doc(hidden)]
     #[inline(always)]

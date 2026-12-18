@@ -1,5 +1,5 @@
 -- Round 26 probe: what Studio's client holds for Place B Newer's Dome (N3,
--- translucent pink in Studio, opaque red in rustudio): per Dome model and
+-- translucent pink in Studio, opaque red in Roblox editor): per Dome model and
 -- part group, the count, transparency, local transparency modifier, size,
 -- distance from the dome's centre; and the streaming settings.
 local c = Vector3.new(2645.0889, 134, 1276.1915)

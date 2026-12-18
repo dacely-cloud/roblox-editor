@@ -11,9 +11,9 @@ use std::ops::Range;
 
 use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
 use rbx_dom_weak::types::Ref;
-use rustudio_engine::runtime::{DiagSeverity, ScriptDiag};
-use rustudio_engine::theme;
-use rustudio_engine::ti;
+use roblox_editor_engine::runtime::{DiagSeverity, ScriptDiag};
+use roblox_editor_engine::theme;
+use roblox_editor_engine::ti;
 
 use super::analysis::{AnalysisResult, HoverInfo, SignatureHelp};
 use super::edit_ops::{FindState, GlobalFindHit, GlobalFindState, GotoLineState};
@@ -1005,7 +1005,7 @@ pub fn draw_global_find_window(
         (screen.center().x - default_w * 0.5).max(16.0),
         (screen.center().y - default_h * 0.5 - 24.0).max(56.0),
     );
-    let mobile = rustudio_core::rustudio_settings::mobile_ui();
+    let mobile = roblox_editor_core::roblox_editor_settings::mobile_ui();
     let contents = |ui: &mut egui::Ui| {
         ui.horizontal(|ui| {
             let input_w = (ui.available_width() - 68.0).max(140.0);

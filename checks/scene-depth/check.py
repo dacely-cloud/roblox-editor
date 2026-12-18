@@ -1,4 +1,4 @@
-"""Run with Python 3 and Pillow, e.g. python3 checks/scene-depth/check.py target/release/rustudio /tmp/depth.
+"""Run with Python 3 and Pillow, e.g. python3 checks/scene-depth/check.py target/release/roblox-editor /tmp/depth.
 
 Uses the installed Studio sky and particle textures. Place settings match the
 Studio 0.750 Play probes. The separate renderer test clouds_depth_test_matches_studio_composite
@@ -41,18 +41,18 @@ def capture(binary, out, name):
     script.write_text(source)
     screenshot = out / f"{name}-2s.png"
     screenshot.unlink(missing_ok=True)
-    env = dict(os.environ, RUSTUDIO_NO_AUDIO="1", RUSTUDIO_CORE_SCRIPTS="0",
-               RUSTUDIO_PERF_QUALITY="manual", RUSTUDIO_PERF_DETAIL="high",
-               RUSTUDIO_CULL_OFF="", RUSTUDIO_CLOUDS_TIME="1")
-    env.pop("RUSTUDIO_CULL_OFF_FILE", None)
-    env.pop("RUSTUDIO_CAPTURE_WATER_TIME", None)
+    env = dict(os.environ, ROBLOX_EDITOR_NO_AUDIO="1", ROBLOX_EDITOR_CORE_SCRIPTS="0",
+               ROBLOX_EDITOR_PERF_QUALITY="manual", ROBLOX_EDITOR_PERF_DETAIL="high",
+               ROBLOX_EDITOR_CULL_OFF="", ROBLOX_EDITOR_CLOUDS_TIME="1")
+    env.pop("ROBLOX_EDITOR_CULL_OFF_FILE", None)
+    env.pop("ROBLOX_EDITOR_CAPTURE_WATER_TIME", None)
     if name == "ao":
-        env["RUSTUDIO_PERF_SSAO"] = "on"
-        env.pop("RUSTUDIO_TERRAIN_CAPTURE_NO_AO", None)
-        env.pop("RUSTUDIO_TERRAIN_CAPTURE_ID", None)
+        env["ROBLOX_EDITOR_PERF_SSAO"] = "on"
+        env.pop("ROBLOX_EDITOR_TERRAIN_CAPTURE_NO_AO", None)
+        env.pop("ROBLOX_EDITOR_TERRAIN_CAPTURE_ID", None)
     if name == "water-still":
         # The Studio control has speed zero before Play, before any travel.
-        env["RUSTUDIO_CAPTURE_WATER_TIME"] = "0"
+        env["ROBLOX_EDITOR_CAPTURE_WATER_TIME"] = "0"
     subprocess.run([binary, out / "probe.rbxlx", "--play-only", "--headless", "--window", "1736x852", "--from-play",
                     "--luau", "client", f"{script}@0.25", "--shots", "2",
                     "--screenshot", out / f"{name}.png", "--log", out / f"{name}.log"],

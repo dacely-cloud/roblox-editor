@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic FBX animation fixtures for Plugin:ImportFbxAnimation (rustudio's own files: no
+"""Deterministic FBX animation fixtures for Plugin:ImportFbxAnimation (Roblox editor's own files: no
 third-party or proprietary content). Writes wave.fbx next to this script: binary FBX 7.4 laid out
 the way FBX SDK exporters write it (header, FileId / CreationTime / footer that belong together,
 GlobalSettings, Definitions, Objects with Model + NodeAttribute / AnimationStack / AnimationLayer /
@@ -123,7 +123,7 @@ def complete(top):
         defs = N("Definitions", [], [N("Version", [I(100)]), N("Count", [I(1 + sum(counts.values()))]), *kinds])
         rest.insert(rest.index(objects), defs)
     return head + [N("FileId", [R(FILE_ID)]), N("CreationTime", [S(CREATION_TIME)]),
-                   N("Creator", [S(b"rustudio fixture generator")])] + rest
+                   N("Creator", [S(b"Roblox editor fixture generator")])] + rest
 
 
 def write_fbx(top, version=7400):
@@ -371,7 +371,7 @@ def scene():
         P("TimeSpanStart", "KTime", "Time", "", L(round(START * TICKS))),
         P("TimeSpanStop", "KTime", "Time", "", L(round(STOP * TICKS))))])
     header = N("FBXHeaderExtension", [], [N("FBXHeaderVersion", [I(1003)]), N("FBXVersion", [I(7400)]),
-                                          N("Creator", [S(b"rustudio fixture generator")])])
+                                          N("Creator", [S(b"Roblox editor fixture generator")])])
     takes = N("Takes", [], [N("Current", [S(b"Wave")]), N("Take", [S(b"Wave")], [
         N("FileName", [S(b"Wave.tak")]),
         N("LocalTime", [L(round(START * TICKS)), L(round(STOP * TICKS))]),

@@ -1,6 +1,6 @@
 --!strict
 --[[
-    Reactive CollectionService + Selection store for Rustudio's Vide Tag Editor.
+    Reactive CollectionService + Selection store for Roblox editor's Vide Tag Editor.
     All DOM tag mutations are wrapped in ChangeHistoryService recordings so
     Ctrl+Z / Ctrl+Y undo and redo cleanly.
 ]]
@@ -24,8 +24,8 @@ local PALETTE: { Color3 } = {
 	Color3.fromRGB(156, 163, 175), -- Slate
 }
 
-local SETTINGS_TAGS_KEY = "rustudio_TagEditor_savedTags"
-local SETTINGS_COLORS_KEY = "rustudio_TagEditor_tagColors"
+local SETTINGS_TAGS_KEY = "roblox_editor_TagEditor_savedTags"
+local SETTINGS_COLORS_KEY = "roblox_editor_TagEditor_tagColors"
 
 export type CheckState = "none" | "some" | "all"
 

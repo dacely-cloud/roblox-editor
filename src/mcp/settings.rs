@@ -1,17 +1,17 @@
 //! The MCP server's settings: on/off, port, token, the tool groups an agent
 //! may use and which calls wait for the person's OK. Kept in
-//! `$XDG_CONFIG_HOME/rustudio/mcp.json` (mode 0600: it holds the token) for
+//! `$XDG_CONFIG_HOME/roblox-editor/mcp.json` (mode 0600: it holds the token) for
 //! runs a person drives, like the Studio settings (`layout_store::enabled`);
-//! `RUSTUDIO_MCP_SETTINGS=<file>` picks the file for any run. Test and
+//! `ROBLOX_EDITOR_MCP_SETTINGS=<file>` picks the file for any run. Test and
 //! harness runs start from the defaults and only listen when
-//! `RUSTUDIO_MCP=<port>` asks them to.
+//! `ROBLOX_EDITOR_MCP=<port>` asks them to.
 
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_PORT: u16 = 44755;
-/// Ports tried after the configured one when it is taken (another rustudio
+/// Ports tried after the configured one when it is taken (another Roblox editor
 /// window listens there).
 pub const PORT_TRIES: u16 = 20;
 
@@ -157,16 +157,16 @@ impl Default for McpSettings {
 }
 
 #[cfg(target_arch = "wasm32")]
-const WEB_STORAGE_KEY: &str = "rustudio.mcp.settings.v1";
+const WEB_STORAGE_KEY: &str = "roblox_editor.mcp.settings.v1";
 
 /// The settings file, when this run keeps settings.
 pub fn path() -> Option<PathBuf> {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        if let Some(p) = std::env::var_os("RUSTUDIO_MCP_SETTINGS") {
+        if let Some(p) = std::env::var_os("ROBLOX_EDITOR_MCP_SETTINGS") {
             return Some(PathBuf::from(p));
         }
-        Some(rustudio_core::paths::config().join("rustudio").join("mcp.json"))
+        Some(roblox_editor_core::paths::config().join("roblox-editor").join("mcp.json"))
     }
     #[cfg(target_arch = "wasm32")]
     {
@@ -184,7 +184,7 @@ impl McpSettings {
             .and_then(|t| match serde_json::from_str::<McpSettings>(&t) {
                 Ok(s) => Some(s),
                 Err(e) => {
-                    eprintln!("rustudio: ignoring the MCP settings ({e})");
+                    eprintln!("Roblox editor: ignoring the MCP settings ({e})");
                     None
                 }
             })
@@ -302,7 +302,7 @@ mod tests {
 
     #[test]
     fn settings_round_trip_through_the_file() {
-        let dir = std::env::temp_dir().join(format!("rustudio-mcp-settings-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("roblox-editor-mcp-settings-{}", std::process::id()));
         let file = dir.join("mcp.json");
         let mut s = McpSettings::load(None);
         s.enabled = true;

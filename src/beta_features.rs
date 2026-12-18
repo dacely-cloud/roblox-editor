@@ -4,8 +4,8 @@ use egui::{
     pos2, vec2, Align2, Color32, FontId, Rect, RichText, Sense, Stroke, StrokeKind, Ui, UiBuilder,
     WidgetInfo, WidgetType,
 };
-use rustudio_core::beta::{self, BetaFeatures, Feature, REGISTRY};
-use rustudio_engine::theme;
+use roblox_editor_core::beta::{self, BetaFeatures, Feature, REGISTRY};
+use roblox_editor_engine::theme;
 use std::collections::HashSet;
 
 #[derive(Default)]
@@ -359,7 +359,7 @@ impl Dialog {
             )
             .on_hover_text(message);
         } else if restart {
-            label(ui, notice, "Restart Rustudio to apply these changes.");
+            label(ui, notice, "Restart Roblox editor to apply these changes.");
         }
         let mut button = |x, title, fill, color| {
             let rect = Rect::from_min_size(pos2(x, bottom), vec2(98., 30.));

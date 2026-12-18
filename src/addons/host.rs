@@ -4,11 +4,11 @@
 //! isolated `mlua::Lua` VM with `lua.sandbox(true)`, dangerous stdlib globals
 //! stripped (`os`, `io`, `debug`, `loadfile`, `dofile`, `collectgarbage`),
 //! memory caps, and per-callback execution time budgets enforced via
-//! `lua.set_interrupt` using `rustudio_core::time::Instant`.
+//! `lua.set_interrupt` using `roblox_editor_core::time::Instant`.
 //!
 //! Capabilities (`commands`, `ui`, `storage`, `notifications`) strictly gate
-//! the `rustudio` global API. Runtime errors and timeouts are isolated per
-//! addon so a buggy script never crashes RusTudio.
+//! the `Roblox editor` global API. Runtime errors and timeouts are isolated per
+//! addon so a buggy script never crashes Roblox editor.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -21,10 +21,10 @@ use mlua::{
     Error as LuaError, Function, Lua, RegistryKey, Result as LuaResult, Table, UserDataMethods,
     Value, VmState,
 };
-use rustudio_addons::{AddonRuntimeFiles, AddonSource, Capability, LoadedAddon};
-use rustudio_core::doc::Document;
-use rustudio_core::time::{Duration, Instant};
-use rustudio_engine::{theme, ti};
+use roblox_editor_addons::{AddonRuntimeFiles, AddonSource, Capability, LoadedAddon};
+use roblox_editor_core::doc::Document;
+use roblox_editor_core::time::{Duration, Instant};
+use roblox_editor_engine::{theme, ti};
 
 use super::AddonsSnapshot;
 use super::doc_bridge::{DocCommand, DocNode, DocSnapshot, DocValue};
@@ -54,7 +54,7 @@ const MAX_ADDON_MEMORY_BYTES: usize = 24 * 1024 * 1024;
 /// Minimum interval between automatic `explorer.on_badges` refreshes during streaming edits.
 const BADGE_REFRESH_DEBOUNCE: Duration = Duration::from_millis(400);
 
-/// Severity / visual style for `rustudio.notify(message, kind?)`.
+/// Severity / visual style for `roblox_editor.notify(message, kind?)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NotifyKind {
     Info,
@@ -84,7 +84,7 @@ pub struct AddonToast {
     pub created_at: Instant,
 }
 
-/// One diagnostic log line recorded via `rustudio.log` / `rustudio.warn` / `print`.
+/// One diagnostic log line recorded via `roblox-editor.log` / `roblox_editor.warn` / `print`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AddonLogEntry {
     pub is_warn: bool,
@@ -165,7 +165,7 @@ pub struct EditorStatusBadge {
     pub color: Option<egui::Color32>,
 }
 
-/// One byte-range text replacement returned by `rustudio.editor.on_key`.
+/// One byte-range text replacement returned by `roblox_editor.editor.on_key`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScriptTextEdit {
     pub start: usize,
@@ -173,7 +173,7 @@ pub struct ScriptTextEdit {
     pub text: String,
 }
 
-/// Key or text event dispatched to `rustudio.editor.on_key` handlers.
+/// Key or text event dispatched to `roblox_editor.editor.on_key` handlers.
 #[derive(Clone, Debug)]
 pub struct ScriptKeyEvent<'a> {
     pub script_id: &'a str,
@@ -202,7 +202,7 @@ pub struct ScriptKeyOutcome {
     pub open_find: bool,
 }
 
-/// Diagnostic contributed by `rustudio.editor.on_change`.
+/// Diagnostic contributed by `roblox_editor.editor.on_change`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AddonScriptDiag {
     pub is_error: bool,
@@ -213,7 +213,7 @@ pub struct AddonScriptDiag {
     pub message: String,
 }
 
-/// Line-level gutter/inline decoration contributed by `rustudio.editor.on_change`.
+/// Line-level gutter/inline decoration contributed by `roblox_editor.editor.on_change`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AddonLineDecoration {
     pub line: usize,
@@ -223,7 +223,7 @@ pub struct AddonLineDecoration {
     pub tooltip: Option<String>,
 }
 
-/// Completion item contributed by `rustudio.editor.on_complete`.
+/// Completion item contributed by `roblox_editor.editor.on_complete`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AddonCompletionItem {
     pub label: String,
@@ -233,7 +233,7 @@ pub struct AddonCompletionItem {
     pub sort_boost: i32,
 }
 
-/// Hover card info contributed by `rustudio.editor.on_hover`.
+/// Hover card info contributed by `roblox_editor.editor.on_hover`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AddonHoverInfo {
     pub title: String,
@@ -275,7 +275,7 @@ pub struct PropertiesSection {
     pub default_open: bool,
 }
 
-/// Metadata for a ribbon toolbar icon button registered by an addon (`rustudio.ui.register_toolbar_button` / `rustudio.ribbon.register_button`).
+/// Metadata for a ribbon toolbar icon button registered by an addon (`roblox_editor.ui.register_toolbar_button` / `roblox_editor.ribbon.register_button`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RegisteredToolbarButton {
     pub full_id: String,
@@ -300,7 +300,7 @@ fn class_matches_filters(class: &str, filters: &[String]) -> bool {
     }
     filters
         .iter()
-        .any(|f| class == f || rustudio_core::doc::is_a(class, f))
+        .any(|f| class == f || roblox_editor_core::doc::is_a(class, f))
 }
 
 fn parse_hex_color32(raw: &str) -> Option<egui::Color32> {
@@ -380,7 +380,7 @@ impl Drop for BudgetGuard<'_> {
 
 // ------------------------------------------------------------------ Per-addon persistent KV store
 
-/// Size-capped JSON key-value store backing `rustudio.storage.*`.
+/// Size-capped JSON key-value store backing `roblox_editor.storage.*`.
 pub struct AddonKvStore {
     addon_id: String,
     data: BTreeMap<String, serde_json::Value>,
@@ -512,7 +512,7 @@ impl AddonKvStore {
 
     #[cfg(target_arch = "wasm32")]
     fn web_key(&self) -> String {
-        format!("rustudio.addon.kv.{}", self.addon_id)
+        format!("roblox_editor.addon.kv.{}", self.addon_id)
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -550,7 +550,7 @@ fn load_persisted_opened_panels(
     #[cfg(not(target_arch = "wasm32"))] storage_dir_override: Option<&Path>,
 ) -> HashSet<String> {
     let store = AddonKvStore::open(
-        "_rustudio_host",
+        "_roblox_editor_host",
         #[cfg(not(target_arch = "wasm32"))]
         storage_dir_override,
         true,
@@ -571,7 +571,7 @@ fn save_persisted_opened_panels(
     #[cfg(not(target_arch = "wasm32"))] storage_dir_override: Option<&Path>,
 ) {
     let mut store = AddonKvStore::open(
-        "_rustudio_host",
+        "_roblox_editor_host",
         #[cfg(not(target_arch = "wasm32"))]
         storage_dir_override,
         true,
@@ -584,11 +584,11 @@ fn save_persisted_opened_panels(
 
 #[cfg(not(target_arch = "wasm32"))]
 fn default_storage_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("RUSTUDIO_ADDON_STORAGE_DIR").filter(|v| !v.is_empty()) {
+    if let Some(dir) = std::env::var_os("ROBLOX_EDITOR_ADDON_STORAGE_DIR").filter(|v| !v.is_empty()) {
         return PathBuf::from(dir);
     }
-    rustudio_core::paths::state()
-        .join("rustudio")
+    roblox_editor_core::paths::state()
+        .join("roblox-editor")
         .join("addon-storage")
 }
 
@@ -790,8 +790,8 @@ pub struct AddonHost {
 impl Default for AddonHost {
     fn default() -> Self {
         #[cfg(not(target_arch = "wasm32"))]
-        let persist_storage = !rustudio_core::deterministic()
-            || std::env::var_os("RUSTUDIO_ADDON_STORAGE_DIR").is_some();
+        let persist_storage = !roblox_editor_core::deterministic()
+            || std::env::var_os("ROBLOX_EDITOR_ADDON_STORAGE_DIR").is_some();
         #[cfg(target_arch = "wasm32")]
         let persist_storage = true;
 
@@ -2174,7 +2174,7 @@ impl AddonHost {
         None
     }
 
-    /// Renders all open custom addon modal dialogs (`rustudio.ui.register_modal` / `open_modal`).
+    /// Renders all open custom addon modal dialogs (`roblox_editor.ui.register_modal` / `open_modal`).
     pub fn render_modals(&mut self, ctx: &egui::Context) {
         let mut open_modals: Vec<(String, String, String, f32, f32)> = Vec::new();
         for addon_id in self.ordered_instance_ids() {
@@ -2263,21 +2263,21 @@ impl AddonHost {
         }
     }
 
-    /// Returns `true` if any active addon registered a 3D viewport overlay (`rustudio.viewport.on_overlay`).
+    /// Returns `true` if any active addon registered a 3D viewport overlay (`roblox_editor.viewport.on_overlay`).
     pub fn has_viewport_overlays(&self) -> bool {
         self.instances
             .values()
             .any(|i| i.bridge.borrow().on_viewport_overlay.is_some())
     }
 
-    /// Runs all active `rustudio.viewport.on_overlay` callbacks in load order, drawing
+    /// Runs all active `roblox_editor.viewport.on_overlay` callbacks in load order, drawing
     /// 3D world-space gizmos, wireframes, spheres, labels, and HUD widgets into `painter`.
     pub fn render_viewport_overlays(
         &mut self,
         painter: &egui::Painter,
         rect: egui::Rect,
-        cam: &rustudio_render::camera::Camera,
-        scene: &rustudio_render::scene::Scene,
+        cam: &roblox_editor_render::camera::Camera,
+        scene: &roblox_editor_render::scene::Scene,
     ) {
         if !self.has_viewport_overlays() {
             return;
@@ -2349,7 +2349,7 @@ impl AddonHost {
         None
     }
 
-    /// Deactivates all active custom `Tab::Script` providers (returning to RusTudio's built-in editor).
+    /// Deactivates all active custom `Tab::Script` providers (returning to Roblox editor's built-in editor).
     pub fn disable_active_script_provider(&mut self) {
         for inst in self.instances.values() {
             let mut br = inst.bridge.borrow_mut();
@@ -2776,7 +2776,7 @@ impl AddonHost {
         lua.set_app_data(RefCell::new(UiNestingDepth(0)));
         lua.set_app_data(RefCell::new(AddonTextureCache::default()));
 
-        // Install interrupt watchdog using `rustudio_core::time::Instant` (Desktop + wasm32).
+        // Install interrupt watchdog using `roblox_editor_core::time::Instant` (Desktop + wasm32).
         lua.set_interrupt(|lua| {
             if let Some(cell) = lua.app_data_ref::<RefCell<CallBudget>>() {
                 let mut b = cell.borrow_mut();
@@ -2969,7 +2969,7 @@ pub fn show_toasts_overlay(ctx: &egui::Context, toasts: &[AddonToast]) {
         });
 }
 
-// ------------------------------------------------------------------ Sandboxed Globals & `rustudio` API
+// ------------------------------------------------------------------ Sandboxed Globals & `Roblox editor` API
 
 fn install_sandboxed_globals(
     lua: &Lua,
@@ -3005,7 +3005,7 @@ fn install_sandboxed_globals(
     // Install sandboxed `require(path)` resolving only relative helper modules inside the addon.
     install_sandboxed_require(lua, addon, rt_files)?;
 
-    // Build `rustudio` global API table.
+    // Build `Roblox editor` global API table.
     let rs_tbl = lua.create_table()?;
     rs_tbl.set("addon_id", addon.manifest.id.as_str())?;
     rs_tbl.set("version", addon.manifest.version.as_str())?;
@@ -3018,7 +3018,7 @@ fn install_sandboxed_globals(
         },
     )?;
 
-    // `rustudio.has_capability(name) -> bool`
+    // `roblox_editor.has_capability(name) -> bool`
     {
         let br = Rc::clone(bridge);
         rs_tbl.set(
@@ -3031,7 +3031,7 @@ fn install_sandboxed_globals(
         )?;
     }
 
-    // `rustudio.log(msg)` & `rustudio.warn(msg)` (always allowed)
+    // `roblox_editor.log(msg)` & `roblox_editor.warn(msg)` (always allowed)
     {
         let br = Rc::clone(bridge);
         rs_tbl.set(
@@ -3053,7 +3053,7 @@ fn install_sandboxed_globals(
         )?;
     }
 
-    // `rustudio.notify(message, kind?)` (requires `notifications`)
+    // `roblox_editor.notify(message, kind?)` (requires `notifications`)
     {
         let br = Rc::clone(bridge);
         rs_tbl.set(
@@ -3080,7 +3080,7 @@ fn install_sandboxed_globals(
         )?;
     }
 
-    // `rustudio.storage` (requires `storage`)
+    // `roblox_editor.storage` (requires `storage`)
     let storage_tbl = lua.create_table()?;
     {
         let br = Rc::clone(bridge);
@@ -3136,7 +3136,7 @@ fn install_sandboxed_globals(
     }
     rs_tbl.set("storage", storage_tbl)?;
 
-    // `rustudio.commands` (requires `commands`)
+    // `roblox_editor.commands` (requires `commands`)
     let commands_tbl = lua.create_table()?;
     {
         let br = Rc::clone(bridge);
@@ -3208,7 +3208,7 @@ fn install_sandboxed_globals(
     }
     rs_tbl.set("commands", commands_tbl)?;
 
-    // `rustudio.ui` (requires `ui`)
+    // `roblox_editor.ui` (requires `ui`)
     let ui_tbl = lua.create_table()?;
     {
         let br = Rc::clone(bridge);
@@ -3302,7 +3302,7 @@ fn install_sandboxed_globals(
         )?;
     }
 
-    // Ribbon / toolbar buttons (`rustudio.ui.register_toolbar_button` & `rustudio.ribbon.register_button`)
+    // Ribbon / toolbar buttons (`roblox_editor.ui.register_toolbar_button` & `roblox_editor.ribbon.register_button`)
     let register_toolbar_btn_fn = {
         let br = Rc::clone(bridge);
         lua.create_function(
@@ -3455,7 +3455,7 @@ fn install_sandboxed_globals(
         set_toolbar_btn_state_fn.clone(),
     )?;
 
-    // Custom modal dialogs (`rustudio.ui.register_modal` / `open_modal` / `close_modal`)
+    // Custom modal dialogs (`roblox_editor.ui.register_modal` / `open_modal` / `close_modal`)
     {
         let br = Rc::clone(bridge);
         ui_tbl.set(
@@ -3537,7 +3537,7 @@ fn install_sandboxed_globals(
     ribbon_tbl.set("set_button_state", set_toolbar_btn_state_fn)?;
     rs_tbl.set("ribbon", ribbon_tbl)?;
 
-    // `rustudio.viewport` (3D viewport gizmos & world-space overlays, gated by `ui`)
+    // `roblox_editor.viewport` (3D viewport gizmos & world-space overlays, gated by `ui`)
     let vp_tbl = lua.create_table()?;
     {
         let br = Rc::clone(bridge);
@@ -3558,7 +3558,7 @@ fn install_sandboxed_globals(
     }
     rs_tbl.set("viewport", vp_tbl)?;
 
-    // `rustudio.editor` (Phase 2B: Script Editor extensions, gated by `script_editor.read` / `script_editor.edit`)
+    // `roblox_editor.editor` (Phase 2B: Script Editor extensions, gated by `script_editor.read` / `script_editor.edit`)
     let editor_tbl = lua.create_table()?;
     {
         let br = Rc::clone(bridge);
@@ -3676,7 +3676,7 @@ fn install_sandboxed_globals(
             })?,
         )?;
     }
-    // Custom `Tab::Script` replacement editor provider (`rustudio.editor.register_provider`)
+    // Custom `Tab::Script` replacement editor provider (`roblox_editor.editor.register_provider`)
     {
         let br = Rc::clone(bridge);
         editor_tbl.set(
@@ -3744,7 +3744,7 @@ fn install_sandboxed_globals(
     }
     rs_tbl.set("editor", editor_tbl)?;
 
-    // `rustudio.doc` (Phase 2C: curated read/write document bridge, gated by `doc.read` / `doc.write`)
+    // `roblox_editor.doc` (Phase 2C: curated read/write document bridge, gated by `doc.read` / `doc.write`)
     let doc_tbl = lua.create_table()?;
     {
         let br = Rc::clone(bridge);
@@ -3849,7 +3849,7 @@ fn install_sandboxed_globals(
                 if let Some(node) = snap.nodes.get(id) {
                     if wanted
                         .iter()
-                        .any(|cls| node.class == *cls || rustudio_core::doc::is_a(&node.class, cls))
+                        .any(|cls| node.class == *cls || roblox_editor_core::doc::is_a(&node.class, cls))
                     {
                         tbl.set(out_idx, doc_node_to_lua(lua, node)?)?;
                         out_idx += 1;
@@ -3885,7 +3885,7 @@ fn install_sandboxed_globals(
                 let b = br.borrow();
                 require_cap(&b, Capability::DocRead)?;
                 Ok(class_name == base_class
-                    || rustudio_core::doc::is_a(&class_name, &base_class))
+                    || roblox_editor_core::doc::is_a(&class_name, &base_class))
             })?,
         )?;
     }
@@ -4205,7 +4205,7 @@ fn install_sandboxed_globals(
     }
     rs_tbl.set("doc", doc_tbl)?;
 
-    // `rustudio.explorer` (Explorer row badges & context-menu contributions)
+    // `roblox_editor.explorer` (Explorer row badges & context-menu contributions)
     let explorer_tbl = lua.create_table()?;
     {
         let br = Rc::clone(bridge);
@@ -4307,7 +4307,7 @@ fn install_sandboxed_globals(
     }
     rs_tbl.set("explorer", explorer_tbl)?;
 
-    // `rustudio.properties` (Custom collapsible Properties inspector sections)
+    // `roblox_editor.properties` (Custom collapsible Properties inspector sections)
     let props_tbl = lua.create_table()?;
     {
         let br = Rc::clone(bridge);
@@ -4358,7 +4358,7 @@ fn install_sandboxed_globals(
     }
     rs_tbl.set("properties", props_tbl)?;
 
-    // Metatable for live dynamic `rustudio.theme` ("dark" | "light").
+    // Metatable for live dynamic `roblox_editor.theme` ("dark" | "light").
     let mt = lua.create_table()?;
     mt.set(
         "__index",
@@ -4375,7 +4375,7 @@ fn install_sandboxed_globals(
     )?;
     rs_tbl.set_metatable(Some(mt))?;
 
-    globals.set("rustudio", rs_tbl)?;
+    globals.set("roblox_editor", rs_tbl)?;
     Ok(())
 }
 
@@ -5418,7 +5418,7 @@ fn register_canvas_type(lua: &Lua) -> LuaResult<()> {
 struct AddonViewportCtx {
     rect: egui::Rect,
     painter: egui::Painter,
-    cam: rustudio_render::camera::Camera,
+    cam: roblox_editor_render::camera::Camera,
     part_bounds: Rc<HashMap<String, ([f32; 3], [f32; 3])>>,
     snap: Rc<DocSnapshot>,
 }
@@ -5779,7 +5779,7 @@ fn doc_node_to_lua(lua: &Lua, node: &DocNode) -> LuaResult<Table> {
 fn doc_value_to_lua(lua: &Lua, v: &DocValue) -> LuaResult<Value> {
     match v {
         DocValue::Bool(b) => Ok(Value::Boolean(*b)),
-        DocValue::Int(n) => Ok(rustudio_engine::lua_int(*n)),
+        DocValue::Int(n) => Ok(roblox_editor_engine::lua_int(*n)),
         DocValue::Float(f) => Ok(Value::Number(*f)),
         DocValue::String(s) | DocValue::Ref(s) => Ok(Value::String(lua.create_string(s)?)),
         DocValue::Vector3([x, y, z]) => {
@@ -6046,7 +6046,7 @@ fn fingerprint_runtime(rt: &AddonRuntimeFiles) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rustudio_addons::{AddonManifest, Contributes, PermissionsSpec, Platform, RuntimeSpec};
+    use roblox_editor_addons::{AddonManifest, Contributes, PermissionsSpec, Platform, RuntimeSpec};
 
     fn make_addon(id: &str, entry_source: &str, modules: &[(&str, &str)], caps: &[&str]) -> LoadedAddon {
         LoadedAddon {
@@ -6057,7 +6057,7 @@ mod tests {
                 version: "1.0.0".into(),
                 author: "Tester".into(),
                 description: "Test programmable addon".into(),
-                min_rustudio: None,
+                min_roblox_editor: None,
                 platforms: vec![Platform::Desktop, Platform::Web],
                 contributes: Contributes::default(),
                 runtime: Some(RuntimeSpec {
@@ -6106,10 +6106,10 @@ mod tests {
             assert(debug == nil, "debug must be nil")
             assert(loadfile == nil, "loadfile must be nil")
             assert(dofile == nil, "dofile must be nil")
-            assert(rustudio.addon_id == "test.sandbox")
-            assert(rustudio.version == "1.0.0")
-            assert(rustudio.theme == "dark" or rustudio.theme == "light")
-            rustudio.log("sandbox verified")
+            assert(roblox_editor.addon_id == "test.sandbox")
+            assert(roblox_editor.version == "1.0.0")
+            assert(roblox_editor.theme == "dark" or roblox_editor.theme == "light")
+            roblox_editor.log("sandbox verified")
             "#,
             &[],
             &[],
@@ -6140,22 +6140,22 @@ mod tests {
         // Without any capabilities, commands / storage / ui / notify must fail.
         let ungranted_src = r#"
             local ok_cmd, err_cmd = pcall(function()
-                rustudio.commands.register("hello", { title = "Hi" }, function() end)
+                roblox_editor.commands.register("hello", { title = "Hi" }, function() end)
             end)
             assert(not ok_cmd and string.find(tostring(err_cmd), "commands"))
 
             local ok_st, err_st = pcall(function()
-                rustudio.storage.set("k", "v")
+                roblox_editor.storage.set("k", "v")
             end)
             assert(not ok_st and string.find(tostring(err_st), "storage"))
 
             local ok_ui, err_ui = pcall(function()
-                rustudio.ui.register_panel("p", { title = "P" }, function() end)
+                roblox_editor.ui.register_panel("p", { title = "P" }, function() end)
             end)
             assert(not ok_ui and string.find(tostring(err_ui), "ui"))
 
             local ok_n, err_n = pcall(function()
-                rustudio.notify("blocked")
+                roblox_editor.notify("blocked")
             end)
             assert(not ok_n and string.find(tostring(err_n), "notifications"))
         "#;
@@ -6165,13 +6165,13 @@ mod tests {
 
         // With all capabilities granted, all four APIs succeed.
         let granted_src = r#"
-            rustudio.storage.set("greeting", "hello")
-            assert(rustudio.storage.get("greeting") == "hello")
-            rustudio.notify("hello world", "success")
-            rustudio.commands.register("ping", { title = "Ping", shortcut = "Alt+Shift+P" }, function()
-                rustudio.log("pong")
+            roblox_editor.storage.set("greeting", "hello")
+            assert(roblox_editor.storage.get("greeting") == "hello")
+            roblox_editor.notify("hello world", "success")
+            roblox_editor.commands.register("ping", { title = "Ping", shortcut = "Alt+Shift+P" }, function()
+                roblox_editor.log("pong")
             end)
-            rustudio.ui.register_panel("main", { title = "Test Panel" }, function(ui)
+            roblox_editor.ui.register_panel("main", { title = "Test Panel" }, function(ui)
                 ui:label("hi")
             end)
         "#;
@@ -6192,7 +6192,7 @@ mod tests {
     #[test]
     fn storage_round_trip_persists_across_host_restarts() {
         let dir = std::env::temp_dir().join(format!(
-            "rustudio-addon-kv-test-{}-{}",
+            "roblox-editor-addon-kv-test-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -6204,12 +6204,12 @@ mod tests {
         let writer = make_addon(
             "test.kv",
             r#"
-            rustudio.storage.set("count", 42)
-            rustudio.storage.set("cfg", { enabled = true, tags = { "a", "b" } })
-            rustudio.storage.set("temp", "bye")
-            assert(rustudio.storage.delete("temp") == true)
-            assert(rustudio.storage.delete("temp") == false)
-            local keys = rustudio.storage.keys()
+            roblox_editor.storage.set("count", 42)
+            roblox_editor.storage.set("cfg", { enabled = true, tags = { "a", "b" } })
+            roblox_editor.storage.set("temp", "bye")
+            assert(roblox_editor.storage.delete("temp") == true)
+            assert(roblox_editor.storage.delete("temp") == false)
+            local keys = roblox_editor.storage.keys()
             assert(#keys == 2)
             "#,
             &[],
@@ -6225,11 +6225,11 @@ mod tests {
         let reader = make_addon(
             "test.kv",
             r#"
-            assert(rustudio.storage.get("count") == 42)
-            local cfg = rustudio.storage.get("cfg")
+            assert(roblox_editor.storage.get("count") == 42)
+            local cfg = roblox_editor.storage.get("cfg")
             assert(cfg.enabled == true)
             assert(cfg.tags[1] == "a" and cfg.tags[2] == "b")
-            assert(rustudio.storage.get("temp") == nil)
+            assert(roblox_editor.storage.get("temp") == nil)
             "#,
             &[],
             &["storage"],
@@ -6253,17 +6253,17 @@ mod tests {
             local helper = require("./helper")
             local M = {}
             function M.activate()
-                rustudio.commands.register("greet", {
+                roblox_editor.commands.register("greet", {
                     title = "Greet User",
                     category = "Tools",
                     shortcut = "Ctrl+Alt+G",
                     description = "Logs a greeting"
                 }, function()
-                    rustudio.log(helper.make_msg("RusTudio"))
+                    roblox_editor.log(helper.make_msg("Roblox editor"))
                 end)
             end
             function M.deactivate()
-                rustudio.log("deactivated cleanly")
+                roblox_editor.log("deactivated cleanly")
             end
             return M
             "#,
@@ -6287,7 +6287,7 @@ mod tests {
         assert!(
             host.addon_logs("test.cmd")
                 .iter()
-                .any(|l| l.message == "Hello, RusTudio")
+                .any(|l| l.message == "Hello, Roblox editor")
         );
 
         host.deactivate_addon("test.cmd");
@@ -6309,7 +6309,7 @@ mod tests {
             local name = "World"
             local val = 5.0
             local renders = 0
-            rustudio.ui.register_panel("inspector", { title = "Custom Inspector", default_open = true }, function(ui)
+            roblox_editor.ui.register_panel("inspector", { title = "Custom Inspector", default_open = true }, function(ui)
                 renders += 1
                 ui:heading("My Addon")
                 ui:label("Hello")
@@ -6334,7 +6334,7 @@ mod tests {
                 ui:scroll("list_scroll", function(s)
                     s:label("Row 1")
                 end)
-                rustudio.log("rendered:" .. tostring(renders))
+                roblox_editor.log("rendered:" .. tostring(renders))
             end)
             "#,
             &[],
@@ -6382,15 +6382,15 @@ mod tests {
         let ungranted = make_addon(
             "test.ed_caps",
             r#"
-            local ok1 = pcall(function() rustudio.editor.on_key(function() end) end)
+            local ok1 = pcall(function() roblox_editor.editor.on_key(function() end) end)
             assert(not ok1)
-            local ok2 = pcall(function() rustudio.editor.on_change(function() end) end)
+            local ok2 = pcall(function() roblox_editor.editor.on_change(function() end) end)
             assert(not ok2)
-            local ok3 = pcall(function() rustudio.editor.on_complete(function() end) end)
+            local ok3 = pcall(function() roblox_editor.editor.on_complete(function() end) end)
             assert(not ok3)
-            local ok4 = pcall(function() rustudio.editor.on_hover(function() end) end)
+            local ok4 = pcall(function() roblox_editor.editor.on_hover(function() end) end)
             assert(not ok4)
-            local ok5 = pcall(function() rustudio.editor.on_format(function() end) end)
+            local ok5 = pcall(function() roblox_editor.editor.on_format(function() end) end)
             assert(not ok5)
             "#,
             &[],
@@ -6403,7 +6403,7 @@ mod tests {
         let ext = make_addon(
             "test.ed_ext",
             r##"
-            rustudio.editor.on_change(function(doc)
+            roblox_editor.editor.on_change(function(doc)
                 local diags = {}
                 local decor = {}
                 if string.find(doc.source, "TODO") then
@@ -6412,18 +6412,18 @@ mod tests {
                 end
                 return { diagnostics = diags, decorations = decor }
             end)
-            rustudio.editor.on_complete(function(ctx)
+            roblox_editor.editor.on_complete(function(ctx)
                 return {
                     { label = "myCustomHelper", insert_text = "myCustomHelper()", detail = "Addon helper", kind = "function", sort_boost = 50 }
                 }
             end)
-            rustudio.editor.on_hover(function(ctx)
+            roblox_editor.editor.on_hover(function(ctx)
                 if ctx.word == "MagicConst" then
                     return { title = "MagicConst: number", detail = "Provided by test addon" }
                 end
                 return nil
             end)
-            rustudio.editor.on_format(function(doc)
+            roblox_editor.editor.on_format(function(doc)
                 return "-- formatted\n" .. doc.source
             end)
             "##,
@@ -6468,12 +6468,12 @@ mod tests {
 
     #[test]
     fn builtin_vim_mode_addon_handles_motions_operators_registers_and_modes() {
-        let reg = rustudio_addons::AddonRegistry::discover(
-            &rustudio_addons::DiscoveryConfig::builtins_only(),
+        let reg = roblox_editor_addons::AddonRegistry::discover(
+            &roblox_editor_addons::DiscoveryConfig::builtins_only(),
         );
         let vim_addon = reg
-            .find_addon(rustudio_addons::VIM_MODE_ADDON_ID)
-            .expect("built-in rustudio.vim-mode must exist");
+            .find_addon(roblox_editor_addons::VIM_MODE_ADDON_ID)
+            .expect("built-in roblox_editor.vim-mode must exist");
         assert!(vim_addon.manifest.is_luau_runtime());
         assert!(vim_addon.runtime_files.is_some());
 
@@ -6578,7 +6578,7 @@ mod tests {
             Some("NORMAL".into())
         );
 
-        // `/` requests opening RusTudio's Find bar!
+        // `/` requests opening Roblox editor's Find bar!
         let find = apply_key(&mut host, &mut src, &mut cursor, &mut anchor, true, "", "/");
         assert!(find.consumed && find.open_find);
     }
@@ -6588,7 +6588,7 @@ mod tests {
         let addon_no_read = make_addon(
             "test.doc.noread",
             r#"
-            local _ = rustudio.doc.descendants()
+            local _ = roblox_editor.doc.descendants()
             "#,
             &[],
             &[],
@@ -6602,7 +6602,7 @@ mod tests {
         let addon_no_write = make_addon(
             "test.doc.nowrite",
             r#"
-            rustudio.doc.rename("x", "NewName")
+            roblox_editor.doc.rename("x", "NewName")
             "#,
             &[],
             &["doc.read"],
@@ -6619,7 +6619,7 @@ mod tests {
     fn doc_read_and_undoable_write_commands_round_trip() {
         use rbx_dom_weak::InstanceBuilder;
         use rbx_dom_weak::types::Variant;
-        use rustudio_core::doc::Document;
+        use roblox_editor_core::doc::Document;
 
         let mut doc = Document::new_place();
         let ws = doc.default_parent();
@@ -6638,39 +6638,39 @@ mod tests {
             r#"
             local place_events = 0
             local sel_events = 0
-            rustudio.doc.on_place_opened(function(_title) place_events += 1 end)
-            rustudio.doc.on_selection_changed(function(_sel) sel_events += 1 end)
+            roblox_editor.doc.on_place_opened(function(_title) place_events += 1 end)
+            roblox_editor.doc.on_selection_changed(function(_sel) sel_events += 1 end)
 
-            rustudio.commands.register("mutate", { title = "Mutate" }, function()
-                local parts = rustudio.doc.find_by_class("BasePart")
+            roblox_editor.commands.register("mutate", { title = "Mutate" }, function()
+                local parts = roblox_editor.doc.find_by_class("BasePart")
                 assert(#parts >= 1, "expected BasePart via is_a")
                 local hero = nil
                 for _, p in ipairs(parts) do
                     if p.name == "HeroPart" then hero = p end
                 end
                 assert(hero ~= nil, "HeroPart must be found")
-                assert(rustudio.doc.is_a(hero.class_name, "BasePart"))
-                assert(rustudio.doc.get_prop(hero.id, "Name") == "HeroPart")
+                assert(roblox_editor.doc.is_a(hero.class_name, "BasePart"))
+                assert(roblox_editor.doc.get_prop(hero.id, "Name") == "HeroPart")
 
-                rustudio.doc.rename(hero.id, "RenamedHero")
-                rustudio.doc.set_prop(hero.id, "Transparency", 0.5)
-                rustudio.doc.add_tag(hero.id, "Collectible")
-                rustudio.doc.set_attribute(hero.id, "Power", 42)
+                roblox_editor.doc.rename(hero.id, "RenamedHero")
+                roblox_editor.doc.set_prop(hero.id, "Transparency", 0.5)
+                roblox_editor.doc.add_tag(hero.id, "Collectible")
+                roblox_editor.doc.set_attribute(hero.id, "Power", 42)
 
-                local folders = rustudio.doc.find_by_class("Folder")
+                local folders = roblox_editor.doc.find_by_class("Folder")
                 local bucket = nil
                 for _, f in ipairs(folders) do
                     if f.name == "Bucket" then bucket = f end
                 end
                 assert(bucket ~= nil)
-                rustudio.doc.create("Part", bucket.id, "SpawnedPart")
-                rustudio.doc.reparent({ hero.id }, bucket.id)
+                roblox_editor.doc.create("Part", bucket.id, "SpawnedPart")
+                roblox_editor.doc.reparent({ hero.id }, bucket.id)
 
-                local scripts = rustudio.doc.find_by_class("Script")
+                local scripts = roblox_editor.doc.find_by_class("Script")
                 assert(#scripts >= 1)
-                rustudio.doc.open_script(scripts[1].id, 3)
-                rustudio.doc.set_selection({ bucket.id })
-                rustudio.log("events:" .. tostring(place_events) .. "," .. tostring(sel_events))
+                roblox_editor.doc.open_script(scripts[1].id, 3)
+                roblox_editor.doc.set_selection({ bucket.id })
+                roblox_editor.log("events:" .. tostring(place_events) .. "," .. tostring(sel_events))
             end)
             "#,
             &[],
@@ -6721,7 +6721,7 @@ mod tests {
     #[test]
     fn explorer_badges_context_actions_and_properties_sections() {
         use rbx_dom_weak::InstanceBuilder;
-        use rustudio_core::doc::Document;
+        use roblox_editor_core::doc::Document;
 
         let mut doc = Document::new_place();
         let ws = doc.default_parent();
@@ -6731,24 +6731,24 @@ mod tests {
         let addon = make_addon(
             "test.decor",
             r##"
-            rustudio.explorer.on_badges(function()
+            roblox_editor.explorer.on_badges(function()
                 local out = {}
-                for _, p in ipairs(rustudio.doc.find_by_class("BasePart")) do
+                for _, p in ipairs(roblox_editor.doc.find_by_class("BasePart")) do
                     out[p.id] = { text = "PART", color = "#4ade80", tooltip = "BasePart badge" }
                 end
                 return out
             end)
 
-            rustudio.explorer.register_context_action("rename_it", {
+            roblox_editor.explorer.register_context_action("rename_it", {
                 title = "Prefix with [X]",
                 class_filter = { "BasePart" },
                 min_selection = 1,
             }, function(ctx)
-                rustudio.doc.rename(ctx.target_id, "[X] " .. ctx.target_name)
-                rustudio.ui.open_panel("inspector")
+                roblox_editor.doc.rename(ctx.target_id, "[X] " .. ctx.target_name)
+                roblox_editor.ui.open_panel("inspector")
             end)
 
-            rustudio.properties.register_section("extra", {
+            roblox_editor.properties.register_section("extra", {
                 title = "Custom Inspector",
                 class_filter = { "BasePart" },
                 default_open = true,
@@ -6815,7 +6815,7 @@ mod tests {
             r##"
             local choice = "Alpha"
             local code = "local x = 1"
-            rustudio.ui.register_panel("demo", { title = "Widgets" }, function(ui)
+            roblox_editor.ui.register_panel("demo", { title = "Widgets" }, function(ui)
                 ui:colored_label("Hello", "#4ade80")
                 ui:pill("LIVE", "#60a5fa")
                 ui:selectable(true, "Selected Item")
@@ -6870,7 +6870,7 @@ mod tests {
             "test.ribbon",
             r##"
             local clicks = 0
-            rustudio.ribbon.register_button("ping", {
+            roblox_editor.ribbon.register_button("ping", {
                 label = "Ping",
                 icon = "sparkles",
                 tabs = { "home", "model" },
@@ -6878,13 +6878,13 @@ mod tests {
                 tooltip = "Ping action",
             }, function()
                 clicks += 1
-                rustudio.ribbon.set_button_state("ping", {
+                roblox_editor.ribbon.set_button_state("ping", {
                     active = (clicks % 2 == 1),
                     label = "Ping " .. tostring(clicks),
                 })
             end)
 
-            rustudio.ui.register_toolbar_button("toggle_panel", {
+            roblox_editor.ui.register_toolbar_button("toggle_panel", {
                 label = "Tool",
                 icon = "tools",
                 tab = "all",
@@ -6927,7 +6927,7 @@ mod tests {
     fn viewport_overlay_api_projects_and_draws_3d_primitives() {
         use rbx_dom_weak::InstanceBuilder;
         use rbx_dom_weak::types::{CFrame, Matrix3, Variant, Vector3};
-        use rustudio_core::doc::Document;
+        use roblox_editor_core::doc::Document;
 
         let mut doc = Document::new_place();
         let ws = doc.default_parent();
@@ -6946,14 +6946,14 @@ mod tests {
         let addon = make_addon(
             "test.vp",
             r##"
-            rustudio.viewport.on_overlay(function(vp)
+            roblox_editor.viewport.on_overlay(function(vp)
                 local w = vp:width()
                 local h = vp:height()
                 local cx, cy, cz = vp:camera_pos()
                 local fx, fy, fz = vp:camera_forward()
                 assert(w > 0 and h > 0)
                 assert(type(cx) == "number" and type(fx) == "number")
-                local sel = rustudio.doc.selection()
+                local sel = roblox_editor.doc.selection()
                 for _, id in ipairs(sel) do
                     local cx, cy, cz, sx, sy, sz = vp:part_bounds(id)
                     if cx then
@@ -6967,7 +6967,7 @@ mod tests {
                 end
                 vp:rect2d(8, 8, 120, 24, 4, "#0f172acc", "#38bdf8", 1.0)
                 vp:text2d(16, 14, "HUD OK", 12, "#ffffff")
-                rustudio.log("vp_ok")
+                roblox_editor.log("vp_ok")
             end)
             "##,
             &[],
@@ -6979,9 +6979,9 @@ mod tests {
         host.sync_document(&doc);
         assert!(host.has_viewport_overlays());
 
-        let mut scene = rustudio_render::scene::Scene::default();
+        let mut scene = roblox_editor_render::scene::Scene::default();
         scene.sync(&mut doc);
-        let cam = rustudio_render::camera::Camera::default();
+        let cam = roblox_editor_render::camera::Camera::default();
         let ctx = egui::Context::default();
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
@@ -7012,17 +7012,17 @@ mod tests {
             local col = "#38bdf8"
             local num = 4.5
 
-            rustudio.ui.register_modal("info", { title = "Info Modal", width = 360, height = 220 }, function(ui)
+            roblox_editor.ui.register_modal("info", { title = "Info Modal", width = 360, height = 220 }, function(ui)
                 ui:heading("Modal Works")
                 ui:progress_bar(0.75, "75%")
-                rustudio.log("modal_rendered")
+                roblox_editor.log("modal_rendered")
             end)
 
-            rustudio.commands.register("open", { title = "Open Modal" }, function()
-                rustudio.ui.open_modal("info")
+            roblox_editor.commands.register("open", { title = "Open Modal" }, function()
+                roblox_editor.ui.open_modal("info")
             end)
 
-            rustudio.ui.register_panel("main", { title = "Widgets" }, function(ui)
+            roblox_editor.ui.register_panel("main", { title = "Widgets" }, function(ui)
                 ui:frame({ padding = 6 }, function(box)
                     col = box:color_picker("Accent", col)
                     box:color_swatch(col, 18, true)
@@ -7033,7 +7033,7 @@ mod tests {
                         c:draw_rgba("canvas_tex", 0, 0, 64, 64, 4, 4, raw, true)
                     end)
                 end)
-                rustudio.log("panel_rendered")
+                roblox_editor.log("panel_rendered")
             end)
             "##,
             &[],
@@ -7064,7 +7064,7 @@ mod tests {
         let addon = make_addon(
             "test.custom_ed",
             r##"
-            rustudio.editor.register_provider("custom", { title = "Custom Ed", active = true }, function(ui, script)
+            roblox_editor.editor.register_provider("custom", { title = "Custom Ed", active = true }, function(ui, script)
                 ui:label("Editing " .. script.name)
                 if not string.find(script.source, "edited") then
                     script:set_source(script.source .. "\n-- edited")

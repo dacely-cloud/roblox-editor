@@ -1,12 +1,12 @@
 //! The bar's menus and popovers: the device dropdown, Display scaling, and
-//! the network and performance popovers (shown greyed: Rustudio simulates
+//! the network and performance popovers (shown greyed: Roblox editor simulates
 //! neither) and the touch controls' help.
 
 use egui::{pos2, vec2, Align2, CornerRadius, FontId, Rect, RichText, Sense, Stroke};
-use rustudio_core::devices::{self, DeviceRef, FormButton};
-use rustudio_core::mech;
-use rustudio_engine::theme;
-use rustudio_player::device_view::Scaling;
+use roblox_editor_core::devices::{self, DeviceRef, FormButton};
+use roblox_editor_core::mech;
+use roblox_editor_engine::theme;
+use roblox_editor_player::device_view::Scaling;
 
 use super::toolbar::{form_icon, form_key, FORMS};
 use super::{DeviceSim, Popup};
@@ -15,7 +15,7 @@ use super::{DeviceSim, Popup};
 /// and whether it should close (a pick, or a press outside it).
 pub fn show(ctx: &egui::Context, sim: &DeviceSim, anchor: Rect, max_height: f32) -> (Option<String>, bool) {
     let Some(which) = sim.popup else { return (None, false) };
-    let mobile = rustudio_core::rustudio_settings::mobile_ui();
+    let mobile = roblox_editor_core::roblox_editor_settings::mobile_ui();
     let right_aligned = !matches!(which, Popup::Devices);
     let pivot = if right_aligned { Align2::RIGHT_TOP } else { Align2::LEFT_TOP };
     let at = if right_aligned { anchor.right_bottom() + vec2(0.0, 4.0) } else { anchor.left_bottom() + vec2(0.0, 4.0) };
@@ -71,7 +71,7 @@ fn row(ui: &mut egui::Ui, width: f32, text: &str, check: bool, chip: Option<&str
     let tick_col = if mobile && check { theme::accent() } else { col };
     if check {
         let tick_s = if mobile { 12.0 } else { 10.0 };
-        rustudio_engine::ti::paint(p, Rect::from_center_size(pos2(r.min.x + if mobile { 11.0 } else { 8.0 }, r.center().y), vec2(tick_s, tick_s)), "check", tick_col);
+        roblox_editor_engine::ti::paint(p, Rect::from_center_size(pos2(r.min.x + if mobile { 11.0 } else { 8.0 }, r.center().y), vec2(tick_s, tick_s)), "check", tick_col);
     }
     let left = r.min.x + if mobile { 22.0 } else { 16.0 };
     let mut right = r.max.x - 4.0;
@@ -145,7 +145,7 @@ fn devices_menu(ui: &mut egui::Ui, sim: &DeviceSim, max_height: f32, mobile: boo
                 let fg = if active { theme::text_on(bg) } else { theme::text() };
                 ui.painter().rect_filled(r, CornerRadius::same(7), bg);
                 let icon_r = Rect::from_center_size(pos2(r.min.x + 12.0, r.center().y), vec2(13.0, 13.0));
-                rustudio_engine::ti::paint(ui.painter(), icon_r, form_icon(b), fg);
+                roblox_editor_engine::ti::paint(ui.painter(), icon_r, form_icon(b), fg);
                 ui.painter().text(
                     pos2(r.min.x + 22.0, r.center().y),
                     Align2::LEFT_CENTER,
@@ -300,7 +300,7 @@ fn section(ui: &mut egui::Ui, title: &str, body: impl FnOnce(&mut egui::Ui)) {
     egui::CollapsingHeader::new(RichText::new(title).size(12.0)).id_salt(("devsim_section", title)).default_open(true).show(ui, body);
 }
 
-/// Network simulation (Studio's popover, every control greyed: Rustudio
+/// Network simulation (Studio's popover, every control greyed: Roblox editor
 /// doesn't simulate the network).
 fn lan_popover(ui: &mut egui::Ui) {
     ui.set_width((ui.ctx().content_rect().width() - 32.0).clamp(220.0, 290.0));
@@ -325,7 +325,7 @@ fn lan_popover(ui: &mut egui::Ui) {
 }
 
 /// Performance simulation (Studio's popover, every control greyed:
-/// Rustudio doesn't simulate graphics quality or memory). The quality is
+/// Roblox editor doesn't simulate graphics quality or memory). The quality is
 /// the device's own level; Device RAM shows 4 GB while memory isn't
 /// simulated, as Studio's did for an iPhone 14 (6 GB; estimate: Studio's
 /// default).

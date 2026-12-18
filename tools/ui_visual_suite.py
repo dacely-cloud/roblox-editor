@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Visual regression & before/after test suite for Roblox UI elements in Rustudio.
+"""Visual regression & before/after test suite for Roblox UI elements in Roblox editor.
 
 Generates 6 self-contained `.rbxlx` test places covering:
   1. gradients_corners_borders: UIGradient (pixel-space rotation on square & wide
@@ -852,7 +852,7 @@ def main() -> None:
     ap.add_argument("--out", required=True)
     ap.add_argument(
         "--bin",
-        default=os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "target", "release", "rustudio"),
+        default=os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "target", "release", "roblox-editor"),
     )
     args = ap.parse_args()
     if args.capture:

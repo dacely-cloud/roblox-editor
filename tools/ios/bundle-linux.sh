@@ -29,7 +29,7 @@ mkdir -p target/ios-linux
 exec 9>target/ios-linux/build.lock
 flock 9
 # Cargo tracks this value in build.rs even when Git packs the current branch.
-RUSTUDIO_IOS_HEAD=$(git rev-parse --verify HEAD 2>/dev/null || echo archive)
-export RUSTUDIO_IOS_HEAD
-cargo build --release --locked -p rustudio-ios --target aarch64-apple-ios
+ROBLOX_EDITOR_IOS_HEAD=$(git rev-parse --verify HEAD 2>/dev/null || echo archive)
+export ROBLOX_EDITOR_IOS_HEAD
+cargo build --release --locked -p roblox-editor-ios --target aarch64-apple-ios
 python3 tools/ios/package-linux.py "$dev" "$@"

@@ -19,14 +19,14 @@ use egui::{
 };
 use glam::Vec3;
 use rbx_dom_weak::types::Ref;
-use rustudio_core::mobile_layout::{
+use roblox_editor_core::mobile_layout::{
     ImportPreview, LayoutPreset, MenuItem, MobileAction, MobileLayoutConfig, WidgetKind,
     WidgetPlacement, ALLOWED_CUSTOM_ICONS,
 };
 
 use crate::android_bridge::{self, HapticKind};
 use crate::app::{Editor, Tool};
-use rustudio_engine::theme;
+use roblox_editor_engine::theme;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MobileDrawer {
@@ -249,9 +249,9 @@ impl MobileAnims {
     ) -> Self {
         #[cfg(test)]
         let classic_stick = crate::viewport::gizmo_tests::test_classic_thumbstick_override()
-            .unwrap_or_else(rustudio_core::rustudio_settings::classic_thumbstick);
+            .unwrap_or_else(roblox_editor_core::roblox_editor_settings::classic_thumbstick);
         #[cfg(not(test))]
-        let classic_stick = rustudio_core::rustudio_settings::classic_thumbstick();
+        let classic_stick = roblox_editor_core::roblox_editor_settings::classic_thumbstick();
         Self {
             menu: 0.0,
             insert: 0.0,
@@ -334,7 +334,7 @@ fn hud_hide_offset(
     if hide <= 0.001 {
         return Vec2::ZERO;
     }
-    use rustudio_core::mobile_layout::{AnchorH, AnchorV};
+    use roblox_editor_core::mobile_layout::{AnchorH, AnchorV};
     let pad = 24.0;
     let dx_left = -(pos.x + size[0] + pad - screen.min.x);
     let dx_right = screen.max.x + pad - pos.x;
@@ -373,7 +373,7 @@ pub struct ActionToast {
     pub icon: &'static str,
     pub text: String,
     pub tone: ActionToastTone,
-    pub shown_at: rustudio_core::time::Instant,
+    pub shown_at: roblox_editor_core::time::Instant,
     pub duration_s: f32,
 }
 
@@ -704,11 +704,11 @@ fn load_classic_thumbstick_sprites<'a>(
         Some(c) => !c.from_sheet && (now - c.last_probe_s) >= 2.0,
     };
     if need_load {
-        let sheet_sprites = rustudio_core::assets::read_local_bytes(
+        let sheet_sprites = roblox_editor_core::assets::read_local_bytes(
             "rbxasset://textures/ui/TouchControlsSheet.png",
             None,
         )
-        .or_else(|| rustudio_core::assets::read_studio_file("content/textures/ui/TouchControlsSheet.png"))
+        .or_else(|| roblox_editor_core::assets::read_studio_file("content/textures/ui/TouchControlsSheet.png"))
         .and_then(|bytes| decode_touch_controls_sheet_sprites(&bytes));
 
         if let Some((outer_img, stick_img)) = sheet_sprites {
@@ -949,12 +949,12 @@ fn load_dynamic_thumbstick_sprite<'a>(
         Some(c) => !c.from_sheet && (now - c.last_probe_s) >= 2.0,
     };
     if need_load {
-        let sheet_disc = rustudio_core::assets::read_local_bytes(
+        let sheet_disc = roblox_editor_core::assets::read_local_bytes(
             "rbxasset://textures/ui/Input/TouchControlsSheetV2.png",
             None,
         )
         .or_else(|| {
-            rustudio_core::assets::read_studio_file(
+            roblox_editor_core::assets::read_studio_file(
                 "content/textures/ui/Input/TouchControlsSheetV2.png",
             )
         })
@@ -1178,10 +1178,10 @@ impl DynamicThumbstickState {
 pub(crate) fn rect_to_fly_zone(
     r: Rect,
     viewport: Rect,
-) -> rustudio_core::rustudio_settings::FlyZoneRect {
+) -> roblox_editor_core::roblox_editor_settings::FlyZoneRect {
     let vw = viewport.width().max(1.0);
     let vh = viewport.height().max(1.0);
-    rustudio_core::rustudio_settings::FlyZoneRect {
+    roblox_editor_core::roblox_editor_settings::FlyZoneRect {
         x: (r.min.x - viewport.min.x) / vw,
         y: (r.min.y - viewport.min.y) / vh,
         w: r.width() / vw,
@@ -1191,7 +1191,7 @@ pub(crate) fn rect_to_fly_zone(
 }
 
 pub(crate) fn fly_zone_to_rect(
-    z: rustudio_core::rustudio_settings::FlyZoneRect,
+    z: roblox_editor_core::roblox_editor_settings::FlyZoneRect,
     viewport: Rect,
 ) -> Rect {
     let s = z.sanitized();
@@ -1332,7 +1332,7 @@ fn paint_zone_overlay(p: &egui::Painter, zone: Rect, selected: bool, label: &str
         }
         // Highlight top-right corner with maximize icon (familiar primary resize handle)
         let ne = Pos2::new(zone.max.x, zone.min.y);
-        rustudio_engine::ti::paint(
+        roblox_editor_engine::ti::paint(
             p,
             Rect::from_center_size(ne, Vec2::splat(10.0)),
             "arrows-maximize",
@@ -1458,9 +1458,9 @@ pub struct MobileUiState {
     /// When true, tapping parts or dragging a marquee adds/toggles selection.
     pub multi_select_add: bool,
     /// Tracks last single tap for double-tap-to-focus.
-    pub last_tap: Option<(rustudio_core::time::Instant, Pos2, Option<Ref>)>,
+    pub last_tap: Option<(roblox_editor_core::time::Instant, Pos2, Option<Ref>)>,
     /// Tracks stationary touch hold for long-press quick context menu.
-    pub long_press: Option<(rustudio_core::time::Instant, Pos2, LongPressPhase)>,
+    pub long_press: Option<(roblox_editor_core::time::Instant, Pos2, LongPressPhase)>,
     /// Currently visible long-press quick action / insert popover.
     pub context_popover: Option<TouchContextPopover>,
     /// Currently open custom dropdown `(dropdown_id, anchor_pos)`.
@@ -1568,7 +1568,7 @@ impl Default for MobileUiState {
         let virtual_keyboard = crate::virtual_keyboard::VirtualKeyboardState::default();
         let anims = MobileAnims::new(
             &layout,
-            rustudio_core::rustudio_settings::virtual_mouse_enabled(),
+            roblox_editor_core::roblox_editor_settings::virtual_mouse_enabled(),
             virtual_keyboard.enabled,
         );
         Self {
@@ -1797,7 +1797,7 @@ fn compute_tools_scroll_max_inner_w(
     device_sim_active: bool,
     h_margin: f32,
 ) -> f32 {
-    use rustudio_core::mobile_layout::{AnchorH, AnchorV};
+    use roblox_editor_core::mobile_layout::{AnchorH, AnchorV};
     if !portrait
         && pl.anchor_h == AnchorH::Left
         && pl.anchor_v == AnchorV::Top
@@ -1836,20 +1836,20 @@ fn paint_scroll_edge_fades(
     if horizontal {
         if can_start {
             let cr = Rect::from_center_size(Pos2::new(view_r.min.x - 3.0, view_r.center().y), sz);
-            rustudio_engine::ti::paint(&painter, cr, "chevron-left", col);
+            roblox_editor_engine::ti::paint(&painter, cr, "chevron-left", col);
         }
         if can_end {
             let cr = Rect::from_center_size(Pos2::new(view_r.max.x + 3.0, view_r.center().y), sz);
-            rustudio_engine::ti::paint(&painter, cr, "chevron-right", col);
+            roblox_editor_engine::ti::paint(&painter, cr, "chevron-right", col);
         }
     } else {
         if can_start {
             let cr = Rect::from_center_size(Pos2::new(view_r.center().x, view_r.min.y - 2.5), sz);
-            rustudio_engine::ti::paint(&painter, cr, "chevron-up", col);
+            roblox_editor_engine::ti::paint(&painter, cr, "chevron-up", col);
         }
         if can_end {
             let cr = Rect::from_center_size(Pos2::new(view_r.center().x, view_r.max.y + 2.5), sz);
-            rustudio_engine::ti::paint(&painter, cr, "chevron-down", col);
+            roblox_editor_engine::ti::paint(&painter, cr, "chevron-down", col);
         }
     }
 }
@@ -1872,7 +1872,7 @@ fn icon_pill(
     };
     ui.painter().rect_filled(r, 8.0, bg);
     let col = if active { theme::text_on(bg) } else { tint };
-    rustudio_engine::ti::paint(ui.painter(), r.shrink(size * 0.24), icon, col);
+    roblox_editor_engine::ti::paint(ui.painter(), r.shrink(size * 0.24), icon, col);
     if ui.input(|i| i.has_touch_screen()) {
         resp
     } else {
@@ -1905,7 +1905,7 @@ fn icon_labeled_pill(
         Pos2::new(r.center().x, r.min.y + height * 0.34),
         Vec2::splat(icon_sz),
     );
-    rustudio_engine::ti::paint(ui.painter(), icon_r, icon, col);
+    roblox_editor_engine::ti::paint(ui.painter(), icon_r, icon, col);
     let lbl_col = if active {
         theme::text_on(bg)
     } else {
@@ -1964,7 +1964,7 @@ fn portrait_dock_tab(
         Pos2::new(r.center().x, r.min.y + height * 0.34),
         Vec2::splat(icon_sz),
     );
-    rustudio_engine::ti::paint(p, icon_r, icon, icon_col);
+    roblox_editor_engine::ti::paint(p, icon_r, icon, icon_col);
     let lbl_col = if active {
         theme::text_on(bg)
     } else {
@@ -2001,7 +2001,7 @@ fn resolve_widget_top_left(
     size: [f32; 2],
 ) -> [f32; 2] {
     let [mut x, y] = pl.resolve_top_left(bounds, size);
-    if pl.anchor_h == rustudio_core::mobile_layout::AnchorH::Center {
+    if pl.anchor_h == roblox_editor_core::mobile_layout::AnchorH::Center {
         // Center against the true visible screen span (ignoring asymmetric left/right
         // notch insets like Dynamic Island in landscape) while still clamping inside `bounds`.
         let center_x = (screen.min.x + (screen.max.x - right_reserved).max(screen.min.x)) * 0.5;
@@ -2016,7 +2016,7 @@ const SNAP_STEPS: &[f32] = &[0.25, 0.5, 1.0, 2.0, 4.0];
 #[derive(Default)]
 struct LivePlayPillActions {
     stop: bool,
-    switch_side: Option<rustudio_engine::runtime::Side>,
+    switch_side: Option<roblox_editor_engine::runtime::Side>,
     focus_server: bool,
     focus_client: Option<usize>,
     disconnect_client: Option<usize>,
@@ -2030,11 +2030,11 @@ struct LivePlayPillActions {
 fn has_hardware_keyboard() -> bool {
     #[cfg(target_os = "ios")]
     {
-        return rustudio_core::ios_ffi::has_hardware_keyboard();
+        return roblox_editor_core::ios_ffi::has_hardware_keyboard();
     }
     #[cfg(target_os = "android")]
     {
-        return rustudio_core::android_ffi::has_hardware_keyboard();
+        return roblox_editor_core::android_ffi::has_hardware_keyboard();
     }
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     {
@@ -2054,10 +2054,10 @@ impl Editor {
 
         #[cfg(test)]
         let mobile_on = crate::viewport::gizmo_tests::test_mobile_ui_override()
-            .unwrap_or_else(rustudio_core::rustudio_settings::mobile_ui);
+            .unwrap_or_else(roblox_editor_core::roblox_editor_settings::mobile_ui);
         #[cfg(not(test))]
-        let mobile_on = rustudio_core::rustudio_settings::mobile_ui();
-        let desktop_on = !mobile_on && rustudio_core::rustudio_settings::desktop_fly_pad();
+        let mobile_on = roblox_editor_core::roblox_editor_settings::mobile_ui();
+        let desktop_on = !mobile_on && roblox_editor_core::roblox_editor_settings::desktop_fly_pad();
         if !mobile_on && !desktop_on {
             self.mobile_ui.joystick_touch = None;
             self.mobile_ui.joystick_mouse_origin = None;
@@ -2189,13 +2189,13 @@ impl Editor {
         }
 
         // Read Joystick config from layout (Mobile UI) or persisted `desktop_fly` config (Desktop UI),
-        // layered with unconstrained user overrides from `rustudio_settings::fly_gizmos_settings()`.
+        // layered with unconstrained user overrides from `roblox_editor_settings::fly_gizmos_settings()`.
         #[cfg(test)]
         let classic_stick = crate::viewport::gizmo_tests::test_classic_thumbstick_override()
-            .unwrap_or_else(rustudio_core::rustudio_settings::classic_thumbstick);
+            .unwrap_or_else(roblox_editor_core::roblox_editor_settings::classic_thumbstick);
         #[cfg(not(test))]
-        let classic_stick = rustudio_core::rustudio_settings::classic_thumbstick();
-        let fly_custom_all = rustudio_core::rustudio_settings::fly_gizmos_settings();
+        let classic_stick = roblox_editor_core::roblox_editor_settings::classic_thumbstick();
+        let fly_custom_all = roblox_editor_core::roblox_editor_settings::fly_gizmos_settings();
         let fly_ov = fly_custom_all.profile(mobile_on, portrait);
         let (j_vis, j_pl, j_rad, j_hit, j_dyn_cfg, j_op_base) = if mobile_on {
             self.mobile_ui
@@ -2209,7 +2209,7 @@ impl Editor {
                     };
                     (pl.visible, pl, r, h, d, w.opacity)
                 })
-                .unwrap_or((true, WidgetPlacement::new(rustudio_core::mobile_layout::AnchorH::Left, rustudio_core::mobile_layout::AnchorV::Bottom, 71.0, 62.0), 56.0, 91.0, true, 0.88))
+                .unwrap_or((true, WidgetPlacement::new(roblox_editor_core::mobile_layout::AnchorH::Left, roblox_editor_core::mobile_layout::AnchorV::Bottom, 71.0, 62.0), 56.0, 91.0, true, 0.88))
         } else {
             let df = &self.mobile_ui.layout.desktop_fly;
             (
@@ -2238,7 +2238,7 @@ impl Editor {
                     };
                     (pl.visible, pl, s, hz, w.opacity)
                 })
-                .unwrap_or((true, WidgetPlacement::new(rustudio_core::mobile_layout::AnchorH::Right, rustudio_core::mobile_layout::AnchorV::Bottom, 80.0, 62.0), 46.0, false, 0.88))
+                .unwrap_or((true, WidgetPlacement::new(roblox_editor_core::mobile_layout::AnchorH::Right, roblox_editor_core::mobile_layout::AnchorV::Bottom, 80.0, 62.0), 46.0, false, 0.88))
         } else {
             let df = &self.mobile_ui.layout.desktop_fly;
             (
@@ -2472,7 +2472,7 @@ impl Editor {
             // desktop pointers) so a stale hover never locks out the fly joystick.
             let use_hover = i.pointer.any_down()
                 || (!cfg!(any(target_os = "ios", target_os = "android"))
-                    && !rustudio_core::rustudio_settings::touch_device());
+                    && !roblox_editor_core::roblox_editor_settings::touch_device());
             let pp = i
                 .pointer
                 .press_origin()
@@ -2613,7 +2613,7 @@ impl Editor {
                     && (self.mobile_ui.joystick_touch.is_some()
                         || self.mobile_ui.altitude_touch.is_some())
                 {
-                    rustudio_core::android_telemetry::push(
+                    roblox_editor_core::android_telemetry::push(
                         "input",
                         &format!(
                             "touch_reset kind=fly_pad focus_lost={focus_lost} modal={modal_open_now}"
@@ -3125,13 +3125,13 @@ impl Editor {
                         egui::StrokeKind::Inside,
                     );
                     let ic_sz = Vec2::splat((alt_btn_sz * 0.48).max(10.0));
-                    rustudio_engine::ti::paint(
+                    roblox_editor_engine::ti::paint(
                         p,
                         Rect::from_center_size(draw_up_r.center(), ic_sz),
                         "chevron-up",
                         if active_y > 0.0 { theme::text_on(theme::accent()).gamma_multiply(1.0 - hud_hide) } else { glass_text((220.0 * vis_mul) as u8) },
                     );
-                    rustudio_engine::ti::paint(
+                    roblox_editor_engine::ti::paint(
                         p,
                         Rect::from_center_size(draw_dn_r.center(), ic_sz),
                         "chevron-down",
@@ -3171,12 +3171,12 @@ impl Editor {
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.mobile_ui.desktop_fly_customize = false;
             self.mobile_ui.desktop_fly_drag = None;
-            rustudio_core::rustudio_settings::flush();
+            roblox_editor_core::roblox_editor_settings::flush();
             android_bridge::save_mobile_layout(&self.mobile_ui.layout);
             return;
         }
 
-        let mut fly_cfg = rustudio_core::rustudio_settings::fly_gizmos_settings();
+        let mut fly_cfg = roblox_editor_core::roblox_editor_settings::fly_gizmos_settings();
         let mut fly_cfg_dirty = false;
         let mut fly_cfg_flush = false;
 
@@ -3226,7 +3226,7 @@ impl Editor {
                         let sc_c = r.right_bottom() + Vec2::splat(4.0);
                         p.circle_filled(sc_c, 9.0, theme::select());
                         p.circle_stroke(sc_c, 9.0, Stroke::new(1.5, Color32::WHITE));
-                        rustudio_engine::ti::paint(&p, Rect::from_center_size(sc_c, Vec2::splat(11.0)), "arrows-diagonal", Color32::WHITE);
+                        roblox_editor_engine::ti::paint(&p, Rect::from_center_size(sc_c, Vec2::splat(11.0)), "arrows-diagonal", Color32::WHITE);
                     }
                 }
 
@@ -3429,8 +3429,8 @@ impl Editor {
                                 done = true;
                             }
                             if ui.small_button("Reset").clicked() {
-                                self.mobile_ui.layout.desktop_fly = rustudio_core::mobile_layout::DesktopFlyPadConfig::default();
-                                fly_cfg.desktop = rustudio_core::rustudio_settings::FlyGizmoOverrides::default();
+                                self.mobile_ui.layout.desktop_fly = roblox_editor_core::mobile_layout::DesktopFlyPadConfig::default();
+                                fly_cfg.desktop = roblox_editor_core::roblox_editor_settings::FlyGizmoOverrides::default();
                                 layout_changed = true;
                                 fly_cfg_dirty = true;
                                 fly_cfg_flush = true;
@@ -3478,9 +3478,9 @@ impl Editor {
                                     if ui.checkbox(&mut df.joystick_dynamic, "Dynamic Anchor").changed() {
                                         layout_changed = true;
                                     }
-                                    let mut classic_on = rustudio_core::rustudio_settings::classic_thumbstick();
+                                    let mut classic_on = roblox_editor_core::roblox_editor_settings::classic_thumbstick();
                                     if ui.checkbox(&mut classic_on, "Classic Thumbstick").changed() {
-                                        rustudio_core::rustudio_settings::set_classic_thumbstick(classic_on);
+                                        roblox_editor_core::roblox_editor_settings::set_classic_thumbstick(classic_on);
                                         android_bridge::haptic(HapticKind::Tick);
                                     }
                                 });
@@ -3604,7 +3604,7 @@ impl Editor {
                                 ui.label(RichText::new("Y").size(11.0).color(theme::text_dim()));
                                 let ry = ui.add(egui::DragValue::new(&mut zy).range(0.0..=100.0).speed(0.5).suffix("%").fixed_decimals(1));
                                 if rw.changed() || rh.changed() || rx.changed() || ry.changed() {
-                                    let next = rustudio_core::rustudio_settings::FlyZoneRect {
+                                    let next = roblox_editor_core::roblox_editor_settings::FlyZoneRect {
                                         x: zx / 100.0,
                                         y: zy / 100.0,
                                         w: zw / 100.0,
@@ -3646,12 +3646,12 @@ impl Editor {
 
         if fly_cfg_dirty {
             if fly_cfg_flush {
-                rustudio_core::rustudio_settings::set_fly_gizmos_settings(fly_cfg);
+                roblox_editor_core::roblox_editor_settings::set_fly_gizmos_settings(fly_cfg);
             } else {
-                rustudio_core::rustudio_settings::set_fly_gizmos_settings_unflushed(fly_cfg);
+                roblox_editor_core::roblox_editor_settings::set_fly_gizmos_settings_unflushed(fly_cfg);
             }
         } else if fly_cfg_flush {
-            rustudio_core::rustudio_settings::flush();
+            roblox_editor_core::roblox_editor_settings::flush();
         }
         if layout_changed {
             let mut _clamped = 0;
@@ -3661,7 +3661,7 @@ impl Editor {
         if done {
             self.mobile_ui.desktop_fly_customize = false;
             self.mobile_ui.desktop_fly_drag = None;
-            rustudio_core::rustudio_settings::flush();
+            roblox_editor_core::roblox_editor_settings::flush();
             android_bridge::save_mobile_layout(&self.mobile_ui.layout);
         }
     }
@@ -3839,12 +3839,12 @@ impl Editor {
             moving |= damp_anim(&mut m.anims.toggle_haptics, if m.layout.haptics_enabled { 1.0 } else { 0.0 }, dt, 22.0);
             moving |= damp_anim(&mut m.anims.toggle_double_tap, if m.layout.double_tap_focus { 1.0 } else { 0.0 }, dt, 22.0);
             moving |= damp_anim(&mut m.anims.toggle_long_press, if m.layout.long_press_menu { 1.0 } else { 0.0 }, dt, 22.0);
-            let vm_on = rustudio_core::rustudio_settings::virtual_mouse_enabled();
+            let vm_on = roblox_editor_core::roblox_editor_settings::virtual_mouse_enabled();
             moving |= damp_anim(&mut m.anims.toggle_virtual_cursor, if vm_on { 1.0 } else { 0.0 }, dt, 22.0);
             moving |= damp_anim(&mut m.anims.toggle_virtual_keyboard, if m.virtual_keyboard.enabled { 1.0 } else { 0.0 }, dt, 22.0);
             moving |= damp_anim(
                 &mut m.anims.toggle_classic_thumbstick,
-                if rustudio_core::rustudio_settings::classic_thumbstick() { 1.0 } else { 0.0 },
+                if roblox_editor_core::roblox_editor_settings::classic_thumbstick() { 1.0 } else { 0.0 },
                 dt,
                 22.0,
             );
@@ -4085,7 +4085,7 @@ impl Editor {
             && (self.game.play_game_input()
                 || (self.game.is_multi_window() && self.game.focused_play_client().is_some())
                 || self.game.play.as_ref().is_some_and(|p| {
-                    p.mode == rustudio_engine::runtime::RunMode::Play
+                    p.mode == roblox_editor_engine::runtime::RunMode::Play
                         && !p.multi_window
                         && p.client_count == 0
                         && self.game.play_shows_client
@@ -4218,7 +4218,7 @@ impl Editor {
                 .and_then(|name| cache.part_refs.get(name))
                 .copied()
             {
-                if let Some(xf) = rustudio_core::doc::xform_of(&self.game.doc, sel_part) {
+                if let Some(xf) = roblox_editor_core::doc::xform_of(&self.game.doc, sel_part) {
                     target = Some((xf.pos, 2.6));
                 }
             }
@@ -4226,7 +4226,7 @@ impl Editor {
                 let mut mn = Vec3::splat(f32::INFINITY);
                 let mut mx = Vec3::splat(f32::NEG_INFINITY);
                 for &r in cache.part_refs.values() {
-                    if let Some(xf) = rustudio_core::doc::xform_of(&self.game.doc, r) {
+                    if let Some(xf) = roblox_editor_core::doc::xform_of(&self.game.doc, r) {
                         mn = mn.min(xf.pos);
                         mx = mx.max(xf.pos);
                     }
@@ -4240,12 +4240,12 @@ impl Editor {
         }
         if let Some((center, radius)) = target {
             self.game.cam.frame(center, radius);
-            self.game.cam.mode = rustudio_render::camera::CameraMode::Orbit;
+            self.game.cam.mode = roblox_editor_render::camera::CameraMode::Orbit;
             self.mobile_ui.split_cam_pan_default = false;
         } else {
             self.focus_selection();
             if self.selection_bounds().is_some() {
-                self.game.cam.mode = rustudio_render::camera::CameraMode::Orbit;
+                self.game.cam.mode = roblox_editor_render::camera::CameraMode::Orbit;
                 self.mobile_ui.split_cam_pan_default = false;
             }
         }
@@ -4280,7 +4280,7 @@ impl Editor {
             icon,
             text: text.into(),
             tone,
-            shown_at: rustudio_core::time::Instant::now(),
+            shown_at: roblox_editor_core::time::Instant::now(),
             duration_s: 1.55,
         });
     }
@@ -4847,7 +4847,7 @@ impl Editor {
         }
         let screen = ctx.content_rect();
         let portrait = screen.height() > screen.width();
-        let insets = if rustudio_core::rustudio_settings::touch_device() {
+        let insets = if roblox_editor_core::roblox_editor_settings::touch_device() {
             crate::android_bridge::safe_insets_for(ctx)
         } else {
             [0.0; 4]
@@ -4949,13 +4949,13 @@ impl Editor {
                 let p = ui.painter();
                 // Subtle shadow directly behind the glyph so it reads cleanly over bright sky or dark ground,
                 // with zero background fill and zero frame.
-                rustudio_engine::ti::paint(
+                roblox_editor_engine::ti::paint(
                     p,
                     icon_rect.translate(Vec2::new(0.0, 1.0)),
                     glyph,
                     Color32::from_rgba_unmultiplied(0, 0, 0, (alpha as f32 * 0.48) as u8),
                 );
-                rustudio_engine::ti::paint(
+                roblox_editor_engine::ti::paint(
                     p,
                     icon_rect,
                     glyph,
@@ -5011,7 +5011,7 @@ impl Editor {
             .game
             .play
             .as_ref()
-            .filter(|p| p.mode == rustudio_engine::runtime::RunMode::Play)
+            .filter(|p| p.mode == roblox_editor_engine::runtime::RunMode::Play)
             .map(|p| {
                 (
                     p.showing,
@@ -5027,7 +5027,7 @@ impl Editor {
                 )
             })
         {
-            use rustudio_engine::runtime::Side;
+            use roblox_editor_engine::runtime::Side;
             if multi_window || multi_client || client_count > 1 {
                 let label = if multi_window {
                     match focused_client {
@@ -5157,7 +5157,7 @@ impl Editor {
                 };
                 ui.painter().rect_filled(r, 12.0, fill);
                 let icon_r = Rect::from_center_size(r.center(), Vec2::splat((if portrait { 15.0 } else { 16.0 }) * s));
-                rustudio_engine::ti::paint(
+                roblox_editor_engine::ti::paint(
                     ui.painter(),
                     icon_r,
                     if is_srv { "server" } else { "user" },
@@ -5193,7 +5193,7 @@ impl Editor {
                 };
                 ui.painter().rect_filled(r, 12.0, fill);
                 let icon_r = Rect::from_center_size(r.center(), Vec2::splat((if portrait { 15.0 } else { 16.0 }) * s));
-                rustudio_engine::ti::paint(
+                roblox_editor_engine::ti::paint(
                     ui.painter(),
                     icon_r,
                     if ed_open { "eye-off" } else { "eye" },
@@ -5213,7 +5213,7 @@ impl Editor {
     }
 
     fn apply_live_play_pill_actions(&mut self, actions: LivePlayPillActions) {
-        use rustudio_engine::runtime::Side;
+        use roblox_editor_engine::runtime::Side;
         if actions.stop {
             android_bridge::haptic(HapticKind::Double);
             self.mobile_ui.play_editor_ui_open = false;
@@ -5670,7 +5670,7 @@ impl Editor {
         // for desktop letterbox breathing room. On mobile we already keep clean
         // bounds from the HUD, so reclaim 11pt per side in FitToWindow mode
         // (leaving a crisp ~6pt visual gap around the phone bezel).
-        if self.device_sim.scaling == rustudio_player::device_view::Scaling::FitToWindow
+        if self.device_sim.scaling == roblox_editor_player::device_view::Scaling::FitToWindow
             && self.device_sim.current().is_some_and(|d| d.frame.is_some())
         {
             rect = rect.expand(11.0);
@@ -5689,7 +5689,7 @@ impl Editor {
     ) -> Vec<String> {
         use crate::device_sim::toolbar::{form_icon, form_key, left_slots, right_buttons, BarButton, LeftSlot};
         use crate::device_sim::Popup;
-        use rustudio_core::devices::FormButton;
+        use roblox_editor_core::devices::FormButton;
 
         let mut out = Vec::new();
         let (inline_top, left_bound, right_bound, bar_y, _) =
@@ -5751,7 +5751,7 @@ impl Editor {
             ui.painter().rect_filled(r, CornerRadius::same(12), bg);
             let mut x = r.min.x + pill_pad;
             if show_pill_icon {
-                rustudio_engine::ti::paint(
+                roblox_editor_engine::ti::paint(
                     ui.painter(),
                     Rect::from_center_size(Pos2::new(x + pill_icon * 0.5, r.center().y), Vec2::splat(pill_icon)),
                     icon,
@@ -5770,7 +5770,7 @@ impl Editor {
                 fg_galley,
                 fg,
             );
-            rustudio_engine::ti::paint(
+            roblox_editor_engine::ti::paint(
                 ui.painter(),
                 Rect::from_center_size(Pos2::new(r.max.x - pill_pad - 4.5, r.center().y), Vec2::splat(9.0)),
                 "chevron-down",
@@ -5806,7 +5806,7 @@ impl Editor {
             } else {
                 theme::text()
             };
-            rustudio_engine::ti::paint(
+            roblox_editor_engine::ti::paint(
                 ui.painter(),
                 Rect::from_center_size(r.center(), Vec2::splat(icon_glyph)),
                 icon,
@@ -5979,7 +5979,7 @@ impl Editor {
                     ui.vertical(|ui| {
                         ui.horizontal(|ui| {
                             let (ir, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
-                            rustudio_engine::ti::paint(ui.painter(), ir, "rs-virtual-controller", theme::accent());
+                            roblox_editor_engine::ti::paint(ui.painter(), ir, "rs-virtual-controller", theme::accent());
                             ui.label(
                                 RichText::new("Controller Emulator")
                                     .size(14.0)
@@ -6218,7 +6218,7 @@ impl Editor {
                 } else {
                     self.focus_selection();
                     if self.selection_bounds().is_some() {
-                        self.game.cam.mode = rustudio_render::camera::CameraMode::Orbit;
+                        self.game.cam.mode = roblox_editor_render::camera::CameraMode::Orbit;
                     }
                 }
             }
@@ -6394,7 +6394,7 @@ impl Editor {
                 ctx.options_mut(|o| {
                     o.input_options.max_click_dist = if cfg!(any(target_os = "ios", target_os = "android")) { 20.0 } else { 6.0 };
                 });
-                rustudio_core::rustudio_settings::set_mobile_ui(false);
+                roblox_editor_core::roblox_editor_settings::set_mobile_ui(false);
             }
         }
         ctx.request_repaint();
@@ -6451,7 +6451,7 @@ impl Editor {
                 }
             }
             MobileAction::Focus => {
-                self.game.cam.mode == rustudio_render::camera::CameraMode::Orbit
+                self.game.cam.mode == roblox_editor_render::camera::CameraMode::Orbit
             }
             MobileAction::ToggleFlyPad => self.mobile_ui.show_fly_pad,
             MobileAction::Anchor => self.action_state("anchor").1 == Some(true),
@@ -6631,7 +6631,7 @@ impl Editor {
             .game
             .play
             .as_ref()
-            .is_some_and(|p| p.mode == rustudio_engine::runtime::RunMode::Play);
+            .is_some_and(|p| p.mode == roblox_editor_engine::runtime::RunMode::Play);
 
         enum ToolSettingsCmd {
             OpenPopover(ToolSettingsPopover, Pos2),
@@ -6826,7 +6826,7 @@ impl Editor {
                     let dock_content_h = items.len().max(1) as f32 * dock_tab_h
                         + items.len().saturating_sub(1) as f32 * dock_gap;
                     let dock_eye_top = screen.max.y - insets[3].max(10.0) - 38.0;
-                    let dock_top_start = if pl.anchor_v == rustudio_core::mobile_layout::AnchorV::Top {
+                    let dock_top_start = if pl.anchor_v == roblox_editor_core::mobile_layout::AnchorV::Top {
                         bounds[1] + pl.offset_y
                     } else {
                         bounds[1] + 48.0
@@ -6927,8 +6927,8 @@ impl Editor {
                     let tools_right_neighbor = if use_scrollable_tools
                         && horizontal
                         && !portrait
-                        && pl.anchor_h == rustudio_core::mobile_layout::AnchorH::Left
-                        && pl.anchor_v == rustudio_core::mobile_layout::AnchorV::Top
+                        && pl.anchor_h == roblox_editor_core::mobile_layout::AnchorH::Left
+                        && pl.anchor_v == roblox_editor_core::mobile_layout::AnchorV::Top
                         && pl.offset_y < 36.0
                     {
                         let tools_left = full_bounds[0] + pl.offset_x;
@@ -6945,9 +6945,9 @@ impl Editor {
                                 if r.is_positive() && r.min.y < row1_limit && r.min.x > tools_left + 100.0 {
                                     min_x = Some(min_x.map_or(r.min.x, |cur| cur.min(r.min.x)));
                                 }
-                            } else if opl.anchor_v == rustudio_core::mobile_layout::AnchorV::Top
+                            } else if opl.anchor_v == roblox_editor_core::mobile_layout::AnchorV::Top
                                 && opl.offset_y < 36.0
-                                && opl.anchor_h == rustudio_core::mobile_layout::AnchorH::Right
+                                && opl.anchor_h == roblox_editor_core::mobile_layout::AnchorH::Right
                             {
                                 let est_w = if other_id == "play_pill" { 144.0 * opl.scale } else { 80.0 * opl.scale };
                                 let est_left = full_bounds[2] - opl.offset_x - est_w;
@@ -7021,7 +7021,7 @@ impl Editor {
                     );
                     if *only_when_selected
                         && portrait
-                        && pl.anchor_v == rustudio_core::mobile_layout::AnchorV::Bottom
+                        && pl.anchor_v == roblox_editor_core::mobile_layout::AnchorV::Bottom
                     {
                         if let Some(dr) = self.mobile_ui.widget_rects.get("drawers") {
                             if dr.width() > dr.height() {
@@ -7039,7 +7039,7 @@ impl Editor {
                         / total_slots_for_tabs as f32)
                         .clamp(36.0, 66.0);
                     let portrait_tab_h_pre = 30.0 * pl.scale.clamp(0.85, 1.25);
-                    if show_switcher && horizontal && pl.anchor_h == rustudio_core::mobile_layout::AnchorH::Center {
+                    if show_switcher && horizontal && pl.anchor_h == roblox_editor_core::mobile_layout::AnchorH::Center {
                         let sw_pill_w = if use_labels {
                             portrait_tab_w_pre + 12.0
                         } else if use_icon_labels {
@@ -7286,7 +7286,7 @@ impl Editor {
                                                     } else {
                                                         let fill = if self.game.account.open { theme::accent() } else { theme::panel_alt() };
                                                         ui.painter().circle_filled(r.center(), btn_sz * 0.42, fill);
-                                                        rustudio_engine::ti::paint(ui.painter(), r.shrink(btn_sz * 0.23), "user", theme::text_on(fill));
+                                                        roblox_editor_engine::ti::paint(ui.painter(), r.shrink(btn_sz * 0.23), "user", theme::text_on(fill));
                                                     }
                                                     if bresp.on_hover_text(self.game.account.status_short()).clicked() {
                                                         pending_action = Some(*action);
@@ -7372,12 +7372,12 @@ impl Editor {
                                                         Pos2::new(r.center().x, r.min.y + tile_h * 0.34),
                                                         Vec2::splat(icon_sz),
                                                     );
-                                                    rustudio_engine::ti::paint(ui.painter(), icon_r, icon, icon_tint);
+                                                    roblox_editor_engine::ti::paint(ui.painter(), icon_r, icon, icon_tint);
                                                     let chev_r = Rect::from_center_size(
                                                         Pos2::new(r.max.x - 6.0, r.min.y + 7.0),
                                                         Vec2::splat(9.0),
                                                     );
-                                                    rustudio_engine::ti::paint(
+                                                    roblox_editor_engine::ti::paint(
                                                         ui.painter(),
                                                         chev_r,
                                                         "chevron-up",
@@ -7404,13 +7404,13 @@ impl Editor {
                                                     );
                                                 } else {
                                                     let icon_r = Rect::from_min_size(r.min, Vec2::splat(btn_sz)).shrink(btn_sz * 0.24);
-                                                    rustudio_engine::ti::paint(ui.painter(), icon_r, icon, icon_tint);
+                                                    roblox_editor_engine::ti::paint(ui.painter(), icon_r, icon, icon_tint);
                                                     if horizontal {
                                                         let chev_r = Rect::from_center_size(
                                                             Pos2::new(r.max.x - 7.5, r.center().y),
                                                             Vec2::splat(12.0),
                                                         );
-                                                        rustudio_engine::ti::paint(
+                                                        roblox_editor_engine::ti::paint(
                                                             ui.painter(),
                                                             chev_r,
                                                             "chevron-down",
@@ -7674,7 +7674,7 @@ impl Editor {
                                             Pos2::new(sw_r.min.x + icon_sz * 0.75 + 4.0, sw_r.center().y),
                                             Vec2::splat(icon_sz),
                                         );
-                                        rustudio_engine::ti::paint(ui.painter(), icon_r, sw_icon, theme::text());
+                                        roblox_editor_engine::ti::paint(ui.painter(), icon_r, sw_icon, theme::text());
                                         ui.painter().text(
                                             Pos2::new(icon_r.max.x + 3.0, sw_r.center().y),
                                             Align2::LEFT_CENTER,
@@ -7688,7 +7688,7 @@ impl Editor {
                                             Pos2::new(sw_r.center().x, sw_r.min.y + tile_h * 0.34),
                                             Vec2::splat(icon_sz),
                                         );
-                                        rustudio_engine::ti::paint(ui.painter(), icon_r, sw_icon, theme::text());
+                                        roblox_editor_engine::ti::paint(ui.painter(), icon_r, sw_icon, theme::text());
                                         ui.painter().text(
                                             Pos2::new(sw_r.center().x, sw_r.max.y - 6.5),
                                             Align2::CENTER_CENTER,
@@ -7698,7 +7698,7 @@ impl Editor {
                                         );
                                     } else {
                                         let icon_r = sw_r.shrink(btn_sz * 0.24);
-                                        rustudio_engine::ti::paint(ui.painter(), icon_r, sw_icon, theme::text());
+                                        roblox_editor_engine::ti::paint(ui.painter(), icon_r, sw_icon, theme::text());
                                     }
                                     if has_hidden_active {
                                         ui.painter().circle_filled(
@@ -7807,7 +7807,7 @@ impl Editor {
             if let Some(w) = self.mobile_ui.layout.widget_mut(&wid) {
                 let pl_mut = w.placement_mut(portrait);
                 pl_mut.set_from_top_left(b, new_pos, sz);
-                if pl_mut.anchor_h == rustudio_core::mobile_layout::AnchorH::Center {
+                if pl_mut.anchor_h == roblox_editor_core::mobile_layout::AnchorH::Center {
                     pl_mut.offset_x = (new_pos[0] + sz[0] * 0.5) - screen.center().x;
                 }
             }
@@ -8044,7 +8044,7 @@ impl Editor {
                                 });
                             });
                             ui.add_space(4.0);
-                            let use2022 = rustudio_render::scene::use_2022_materials(&self.game.doc);
+                            let use2022 = roblox_editor_render::scene::use_2022_materials(&self.game.doc);
                             let cur = self.selected_parts_material();
                             let mats = crate::ribbon_quick::part_materials();
                             let max_h = (screen.max.y - y - insets[3].max(10.0) - 54.0).clamp(140.0, 300.0);
@@ -8069,13 +8069,13 @@ impl Editor {
                                                     p.image(tex.id(), img_r, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
                                                 }
                                                 None => {
-                                                    if rustudio_render::matpack::entry(*n, use2022).is_some_and(|e| e.pack != 0)
-                                                        && rustudio_render::matpack::enabled()
+                                                    if roblox_editor_render::matpack::entry(*n, use2022).is_some_and(|e| e.pack != 0)
+                                                        && roblox_editor_render::matpack::enabled()
                                                     {
                                                         loading = true;
                                                     }
-                                                    let c = rustudio_render::matpack::entry(*n, use2022)
-                                                        .map(|e| rustudio_render::matpack::rgb(e.color))
+                                                    let c = roblox_editor_render::matpack::entry(*n, use2022)
+                                                        .map(|e| roblox_editor_render::matpack::rgb(e.color))
                                                         .unwrap_or([180; 3]);
                                                     let f = |v: u8| ((v as f32 / 255.0) * 163.0) as u8;
                                                     p.rect_filled(img_r, 4.0, Color32::from_rgb(f(c[0]), f(c[1]), f(c[2])));
@@ -8263,7 +8263,7 @@ impl Editor {
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         let (ir, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
-                        rustudio_engine::ti::paint(ui.painter(), ir, icon, icon_color);
+                        roblox_editor_engine::ti::paint(ui.painter(), ir, icon, icon_color);
                         ui.label(
                             RichText::new(text)
                                 .size(12.5)
@@ -8356,7 +8356,7 @@ impl Editor {
                             } else {
                                 Self::mobile_action_tint(*act, enabled)
                             };
-                            rustudio_engine::ti::paint(ui.painter(), icon_r, self.mobile_action_icon(*act), icon_col);
+                            roblox_editor_engine::ti::paint(ui.painter(), icon_r, self.mobile_action_icon(*act), icon_col);
                             let text_col = if active {
                                 theme::text_on(bg)
                             } else if enabled {
@@ -8675,18 +8675,18 @@ impl Editor {
                             Some(rbx_dom_weak::types::Variant::Vector3(v)) => v.y * 0.5,
                             _ => 0.5,
                         };
-                        let cf = rustudio_core::math::Xform {
+                        let cf = roblox_editor_core::math::Xform {
                             pos: Vec3::new(
-                                rustudio_core::math::snap(p.x, inc),
+                                roblox_editor_core::math::snap(p.x, inc),
                                 p.y + half_y,
-                                rustudio_core::math::snap(p.z, inc),
+                                roblox_editor_core::math::snap(p.z, inc),
                             ),
                             rot: glam::Mat3::IDENTITY,
                         }
                         .to_cframe();
                         self.game.doc.set_prop_live(
                             new_ref,
-                            rustudio_core::ukey!("CFrame"),
+                            roblox_editor_core::ukey!("CFrame"),
                             rbx_dom_weak::types::Variant::CFrame(cf),
                         );
                     }
@@ -8712,7 +8712,7 @@ impl Editor {
             || self.mobile_ui.show_presets_modal
             || self.mobile_ui.show_share_modal;
 
-        let mut fly_cfg = rustudio_core::rustudio_settings::fly_gizmos_settings();
+        let mut fly_cfg = roblox_editor_core::roblox_editor_settings::fly_gizmos_settings();
         let mut fly_cfg_dirty = false;
         let mut fly_cfg_flush = false;
 
@@ -8884,7 +8884,7 @@ impl Editor {
                             let s_resp = ui.interact(s_rect, ui.id().with(("scale_w", &w.id)), Sense::drag());
                             p.circle_filled(s_pos, 11.0, theme::accent());
                             p.circle_stroke(s_pos, 11.0, Stroke::new(1.5, Color32::WHITE));
-                            rustudio_engine::ti::paint(p, Rect::from_center_size(s_pos, Vec2::splat(13.0)), "arrows-diagonal", Color32::WHITE);
+                            roblox_editor_engine::ti::paint(p, Rect::from_center_size(s_pos, Vec2::splat(13.0)), "arrows-diagonal", Color32::WHITE);
                             if s_resp.drag_started() {
                                 if let Some(ptr) = ctx.input(|i| i.pointer.interact_pos()) {
                                     android_bridge::haptic(HapticKind::Click);
@@ -8965,9 +8965,9 @@ impl Editor {
                                             [de.start_rect.width(), de.start_rect.height()],
                                         );
                                         if snap_cx {
-                                            pl_mut.anchor_h = rustudio_core::mobile_layout::AnchorH::Center;
+                                            pl_mut.anchor_h = roblox_editor_core::mobile_layout::AnchorH::Center;
                                             pl_mut.offset_x = 0.0;
-                                        } else if pl_mut.anchor_h == rustudio_core::mobile_layout::AnchorH::Center {
+                                        } else if pl_mut.anchor_h == roblox_editor_core::mobile_layout::AnchorH::Center {
                                             pl_mut.offset_x = (nx + de.start_rect.width() * 0.5) - screen.center().x;
                                         }
                                     }
@@ -9034,7 +9034,7 @@ impl Editor {
                         if chip(ui, "+ Bar", neutral) {
                             android_bridge::haptic(HapticKind::Click);
                             let id = self.mobile_ui.layout.next_custom_id("bar");
-                            self.mobile_ui.layout.widgets.push(rustudio_core::mobile_layout::HudWidget {
+                            self.mobile_ui.layout.widgets.push(roblox_editor_core::mobile_layout::HudWidget {
                                 id: id.clone(),
                                 name: "Custom Bar".into(),
                                 kind: WidgetKind::Bar {
@@ -9048,8 +9048,8 @@ impl Editor {
                                         MenuItem::Action { action: MobileAction::ToggleGrid },
                                     ],
                                 },
-                                landscape: WidgetPlacement::new(rustudio_core::mobile_layout::AnchorH::Center, rustudio_core::mobile_layout::AnchorV::Center, 0.0, 0.0),
-                                portrait: WidgetPlacement::new(rustudio_core::mobile_layout::AnchorH::Center, rustudio_core::mobile_layout::AnchorV::Center, 0.0, 0.0),
+                                landscape: WidgetPlacement::new(roblox_editor_core::mobile_layout::AnchorH::Center, roblox_editor_core::mobile_layout::AnchorV::Center, 0.0, 0.0),
+                                portrait: WidgetPlacement::new(roblox_editor_core::mobile_layout::AnchorH::Center, roblox_editor_core::mobile_layout::AnchorV::Center, 0.0, 0.0),
                                 opacity: 0.88,
                                 removable: true,
                             });
@@ -9062,7 +9062,7 @@ impl Editor {
                             android_bridge::haptic(HapticKind::Click);
                             let id = self.mobile_ui.layout.next_custom_id("ddbar");
                             let dd_id = format!("dd_{id}");
-                            self.mobile_ui.layout.widgets.push(rustudio_core::mobile_layout::HudWidget {
+                            self.mobile_ui.layout.widgets.push(roblox_editor_core::mobile_layout::HudWidget {
                                 id: id.clone(),
                                 name: "Dropdown".into(),
                                 kind: WidgetKind::Bar {
@@ -9082,8 +9082,8 @@ impl Editor {
                                         ],
                                     }],
                                 },
-                                landscape: WidgetPlacement::new(rustudio_core::mobile_layout::AnchorH::Center, rustudio_core::mobile_layout::AnchorV::Center, 0.0, 0.0),
-                                portrait: WidgetPlacement::new(rustudio_core::mobile_layout::AnchorH::Center, rustudio_core::mobile_layout::AnchorV::Center, 0.0, 0.0),
+                                landscape: WidgetPlacement::new(roblox_editor_core::mobile_layout::AnchorH::Center, roblox_editor_core::mobile_layout::AnchorV::Center, 0.0, 0.0),
+                                portrait: WidgetPlacement::new(roblox_editor_core::mobile_layout::AnchorH::Center, roblox_editor_core::mobile_layout::AnchorV::Center, 0.0, 0.0),
                                 opacity: 0.88,
                                 removable: true,
                             });
@@ -9111,7 +9111,7 @@ impl Editor {
                             self.mobile_ui.layout.desktop_fly = saved_desktop_fly;
                             self.mobile_ui.play_pill_pos = None;
                             *fly_cfg.profile_mut(true, portrait) =
-                                rustudio_core::rustudio_settings::FlyGizmoOverrides::default();
+                                roblox_editor_core::roblox_editor_settings::FlyGizmoOverrides::default();
                             fly_cfg_dirty = true;
                             fly_cfg_flush = true;
                             android_bridge::save_mobile_layout(&self.mobile_ui.layout);
@@ -9220,10 +9220,10 @@ impl Editor {
                                             android_bridge::save_mobile_layout(&self.mobile_ui.layout);
                                         }
                                     }
-                                    let classic_on = rustudio_core::rustudio_settings::classic_thumbstick();
+                                    let classic_on = roblox_editor_core::roblox_editor_settings::classic_thumbstick();
                                     if ui.small_button(if classic_on { "Classic: ON" } else { "Classic: OFF" }).clicked() {
                                         android_bridge::haptic(HapticKind::Tick);
-                                        rustudio_core::rustudio_settings::set_classic_thumbstick(!classic_on);
+                                        roblox_editor_core::roblox_editor_settings::set_classic_thumbstick(!classic_on);
                                     }
                                 }
 
@@ -9309,7 +9309,7 @@ impl Editor {
                                     ui.label(RichText::new("Y").size(10.5).color(theme::text_dim()));
                                     let ry = ui.add(egui::DragValue::new(&mut zy).range(0.0..=100.0).speed(0.5).suffix("%").fixed_decimals(0));
                                     if rw.changed() || rh.changed() || rx.changed() || ry.changed() {
-                                        let next = rustudio_core::rustudio_settings::FlyZoneRect {
+                                        let next = roblox_editor_core::roblox_editor_settings::FlyZoneRect {
                                             x: zx / 100.0,
                                             y: zy / 100.0,
                                             w: zw / 100.0,
@@ -9342,12 +9342,12 @@ impl Editor {
 
         if fly_cfg_dirty {
             if fly_cfg_flush {
-                rustudio_core::rustudio_settings::set_fly_gizmos_settings(fly_cfg);
+                roblox_editor_core::roblox_editor_settings::set_fly_gizmos_settings(fly_cfg);
             } else {
-                rustudio_core::rustudio_settings::set_fly_gizmos_settings_unflushed(fly_cfg);
+                roblox_editor_core::roblox_editor_settings::set_fly_gizmos_settings_unflushed(fly_cfg);
             }
         } else if fly_cfg_flush {
-            rustudio_core::rustudio_settings::flush();
+            roblox_editor_core::roblox_editor_settings::flush();
         }
     }
 
@@ -9667,9 +9667,9 @@ impl Editor {
                                                 .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
                                                 .take(24)
                                                 .collect();
-                                            let out = rustudio_core::paths::config()
-                                                .join("rustudio")
-                                                .join(format!("{safe_name}.rustudio-ui.json"));
+                                            let out = roblox_editor_core::paths::config()
+                                                .join("roblox-editor")
+                                                .join(format!("{safe_name}.roblox-editor-ui.json"));
                                             if let Some(parent) = out.parent() {
                                                 let _ = std::fs::create_dir_all(parent);
                                             }
@@ -9811,7 +9811,7 @@ impl Editor {
             #[cfg(any(target_os = "android", target_os = "ios"))]
             {
                 let foc = ctx.memory(|m| m.focused());
-                rustudio_core::android_telemetry::push(
+                roblox_editor_core::android_telemetry::push(
                     "ime",
                     &format!(
                         "drawer_dismiss drawer={drawer:?} was_ime={} ime_h={ime_h:.0} blurred={blurred} foc={foc:?}",
@@ -10432,7 +10432,7 @@ impl Editor {
                                     c.set_clip_rect(rect);
                                     let p = self
                                         .profiler
-                                        .get_or_insert_with(rustudio_profiler_ui::ProfilerWindow::new);
+                                        .get_or_insert_with(roblox_editor_profiler_ui::ProfilerWindow::new);
                                     p.can_open_scripts = true;
                                     p.show(&mut c);
                                     if let Some((path, line)) = p.take_open_script() {
@@ -10568,7 +10568,7 @@ impl Editor {
                 ui.add_space(12.0);
                 ui.vertical_centered(|ui| {
                     let icon_rect = ui.allocate_exact_size(Vec2::splat(34.0), Sense::hover()).0;
-                    rustudio_engine::ti::paint(ui.painter(), icon_rect, "puzzle", theme::text_dim());
+                    roblox_editor_engine::ti::paint(ui.painter(), icon_rect, "puzzle", theme::text_dim());
                     ui.add_space(6.0);
                     let msg = if installed_count > 0 {
                         format!("{installed_count} plugin(s) installed, no active toolbar buttons.")
@@ -11014,7 +11014,7 @@ impl Editor {
                             let text_col = if sel { Color32::WHITE } else { theme::text_dim() };
                             let resp = if let Some(ic) = icon_opt {
                                 let mut job = egui::text::LayoutJob::default();
-                                if let Some((ch, fam)) = rustudio_engine::ti::glyph(ic) {
+                                if let Some((ch, fam)) = roblox_editor_engine::ti::glyph(ic) {
                                     job.append(
                                         &ch.to_string(),
                                         0.0,
@@ -11176,7 +11176,7 @@ impl Editor {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
                             let (ir, _) = ui.allocate_exact_size(Vec2::splat(13.0), Sense::hover());
-                            rustudio_engine::ti::paint(ui.painter(), ir, svc_icon, svc_col);
+                            roblox_editor_engine::ti::paint(ui.painter(), ir, svc_icon, svc_col);
                             ui.label(
                                 RichText::new(&s.service)
                                     .size(10.5)
@@ -11214,7 +11214,7 @@ impl Editor {
                         Pos2::new(rect.min.x + 17.0, rect.center().y),
                         Vec2::splat(18.0),
                     );
-                    rustudio_engine::ti::paint(ui.painter(), badge_rect, icon_name, icon_col);
+                    roblox_editor_engine::ti::paint(ui.painter(), badge_rect, icon_name, icon_col);
 
                     // Right metadata (line count + open dot)
                     let meta = format!("{} ln", s.lines);
@@ -11380,7 +11380,7 @@ impl Editor {
                 theme::text_dim().gamma_multiply(0.55)
             };
             let ic_sz = (btn_h * 0.52).clamp(15.0, 19.0);
-            rustudio_engine::ti::paint(
+            roblox_editor_engine::ti::paint(
                 rp,
                 Rect::from_center_size(rect.center(), Vec2::splat(ic_sz)),
                 icon,
@@ -11788,7 +11788,7 @@ impl Editor {
         }
 
         // Tell the iOS/iPadOS bridge to hide the native keyboard accessory bar
-        // because Rustudio renders its own richer script toolbar directly above it.
+        // because Roblox editor renders its own richer script toolbar directly above it.
         let frame_nr = ui.ctx().cumulative_frame_nr();
         ui.ctx().data_mut(|d| {
             d.insert_temp(
@@ -11836,7 +11836,7 @@ impl Editor {
                                 let (ic, ic_col) = crate::class_icons::icon_for(&cls);
                                 let sel = self.mobile_ui.active_script == Some(r);
                                 let mut job = egui::text::LayoutJob::default();
-                                if let Some((ch, fam)) = rustudio_engine::ti::glyph(ic) {
+                                if let Some((ch, fam)) = roblox_editor_engine::ti::glyph(ic) {
                                     job.append(
                                         &ch.to_string(),
                                         0.0,
@@ -11953,7 +11953,7 @@ impl Editor {
                             let (ic, ic_col) = crate::class_icons::icon_for(&cls);
                             let sel = self.mobile_ui.active_script == Some(r);
                             let mut job = egui::text::LayoutJob::default();
-                            if let Some((ch, fam)) = rustudio_engine::ti::glyph(ic) {
+                            if let Some((ch, fam)) = roblox_editor_engine::ti::glyph(ic) {
                                 job.append(
                                     &ch.to_string(),
                                     0.0,
@@ -12117,7 +12117,7 @@ impl Editor {
             let p = ui.painter();
             p.rect_filled(r, CornerRadius::same(9), fill);
             let icon_r = Rect::from_center_size(Pos2::new(r.min.x + 17.0, r.center().y), Vec2::splat(16.0));
-            rustudio_engine::ti::paint(p, icon_r, icon, theme::text());
+            roblox_editor_engine::ti::paint(p, icon_r, icon, theme::text());
             let font = FontId::proportional(13.0);
             let text_x = r.min.x + 31.0;
             let max_text_w = (r.max.x - text_x - 6.0).max(20.0);
@@ -12305,7 +12305,7 @@ impl Editor {
                                         let edit = !self.game.is_playing();
                                         let can_cloud = edit
                                             && self.game.doc.kind
-                                                == rustudio_core::doc::DocKind::Place;
+                                                == roblox_editor_core::doc::DocKind::Place;
                                         section_hdr(ui, "FILE");
                                         ui.add_enabled_ui(edit, |ui| {
                                             ui.horizontal(|ui| {
@@ -12327,7 +12327,7 @@ impl Editor {
                                                 }
                                                 #[cfg(target_arch = "wasm32")]
                                                 if menu_tile(ui, col_w, th, "building-castle", "Castle Template") {
-                                                    if let Some(castle) = rustudio_core::assets::read_studio_file("templates/castle.rbxl") {
+                                                    if let Some(castle) = roblox_editor_core::assets::read_studio_file("templates/castle.rbxl") {
                                                         self.open_bytes("Castle", &castle);
                                                         self.game.doc.clear_history();
                                                     }
@@ -12482,9 +12482,9 @@ impl Editor {
                                         if menu_toggle(ui, inner_w, "Long-Press Quick Menu", &mut self.mobile_ui.layout.long_press_menu, t_long) {
                                             layout_dirty = true;
                                         }
-                                        let mut vc_on = rustudio_core::rustudio_settings::virtual_mouse_enabled();
+                                        let mut vc_on = roblox_editor_core::roblox_editor_settings::virtual_mouse_enabled();
                                         if menu_toggle(ui, inner_w, "Virtual Mouse", &mut vc_on, t_vcursor) {
-                                            rustudio_core::rustudio_settings::set_virtual_mouse_enabled(vc_on);
+                                            roblox_editor_core::roblox_editor_settings::set_virtual_mouse_enabled(vc_on);
                                             if vc_on {
                                                 self.virtual_mouse.expand();
                                             }
@@ -12495,9 +12495,9 @@ impl Editor {
                                             self.mobile_ui.virtual_keyboard.set_enabled(vk_on);
                                             android_bridge::haptic(HapticKind::Tick);
                                         }
-                                        let mut classic_on = rustudio_core::rustudio_settings::classic_thumbstick();
+                                        let mut classic_on = roblox_editor_core::roblox_editor_settings::classic_thumbstick();
                                         if menu_toggle(ui, inner_w, "Classic Thumbstick", &mut classic_on, t_classic) {
-                                            rustudio_core::rustudio_settings::set_classic_thumbstick(classic_on);
+                                            roblox_editor_core::roblox_editor_settings::set_classic_thumbstick(classic_on);
                                             android_bridge::haptic(HapticKind::Tick);
                                         }
                                         if layout_dirty {
@@ -12656,7 +12656,7 @@ impl Editor {
                                         };
                                         ui.painter().rect_filled(cr, CornerRadius::same(9), cfill);
                                         let ic = Rect::from_center_size(Pos2::new(cr.min.x + 18.0, cr.center().y), Vec2::splat(16.0));
-                                        rustudio_engine::ti::paint(ui.painter(), ic, "layout-grid", cfg_fg);
+                                        roblox_editor_engine::ti::paint(ui.painter(), ic, "layout-grid", cfg_fg);
                                         ui.painter().text(
                                             Pos2::new(cr.min.x + 34.0, cr.center().y),
                                             Align2::LEFT_CENTER,
@@ -12675,7 +12675,7 @@ impl Editor {
                                         let mut rot_locked = cur_ori == 3;
                                         if menu_toggle(ui, inner_w, "Rotation Lock", &mut rot_locked, t_rot_lock) {
                                             let next_mode = if rot_locked { 3 } else { 0 };
-                                            rustudio_core::rustudio_settings::set_rotation_lock_mode(next_mode);
+                                            roblox_editor_core::roblox_editor_settings::set_rotation_lock_mode(next_mode);
                                             android_bridge::set_orientation(next_mode);
                                             self.ui.layout_dirty = true;
                                         }
@@ -12699,7 +12699,7 @@ impl Editor {
                                                 .corner_radius(CornerRadius::same(8));
                                                 if ui.add_sized([ori_w, 30.0], btn).clicked() {
                                                     android_bridge::haptic(HapticKind::Tick);
-                                                    rustudio_core::rustudio_settings::set_rotation_lock_mode(mode);
+                                                    roblox_editor_core::roblox_editor_settings::set_rotation_lock_mode(mode);
                                                     android_bridge::set_orientation(mode);
                                                     self.ui.layout_dirty = true;
                                                 }
@@ -12708,7 +12708,7 @@ impl Editor {
 
                                         ui.add_space(4.0);
                                         section_hdr(ui, "3D RESOLUTION");
-                                        let cur_res = rustudio_core::rustudio_settings::performance_value("resolution");
+                                        let cur_res = roblox_editor_core::roblox_editor_settings::performance_value("resolution");
                                         let res_opts = [("25", "25%"), ("33", "33%"), ("50", "50%"), ("75", "75%"), ("100", "100%")];
                                         let res_w = ((inner_w - 4.0 * (res_opts.len() as f32 - 1.0)) / res_opts.len() as f32)
                                             .floor()
@@ -12732,16 +12732,16 @@ impl Editor {
                                                 if ui.add_sized([res_w, 30.0], btn).clicked() {
                                                     android_bridge::haptic(HapticKind::Tick);
                                                     let res_def = if cfg!(any(target_os = "android", target_os = "ios")) { "50" } else { "100" };
-                                                    rustudio_core::rustudio_settings::set_choice("resolution", id, res_def);
-                                                    rustudio_core::rustudio_settings::flush();
+                                                    roblox_editor_core::roblox_editor_settings::set_choice("resolution", id, res_def);
+                                                    roblox_editor_core::roblox_editor_settings::flush();
                                                 }
                                             }
                                         });
 
                                         ui.add_space(4.0);
                                         section_hdr(ui, "GRAPHICS");
-                                        let q_mode = rustudio_core::rustudio_settings::performance_value("quality");
-                                        let d_mode = rustudio_core::rustudio_settings::performance_value("detail");
+                                        let q_mode = roblox_editor_core::roblox_editor_settings::performance_value("quality");
+                                        let d_mode = roblox_editor_core::roblox_editor_settings::performance_value("detail");
                                         let cur_gfx = if q_mode == "automatic" {
                                             "auto"
                                         } else {
@@ -12773,7 +12773,7 @@ impl Editor {
                                                     android_bridge::haptic(HapticKind::Tick);
                                                     let q_def = if cfg!(target_os = "ios") {
                                                         "manual"
-                                                    } else if rustudio_core::rustudio_settings::weak_gpu() {
+                                                    } else if roblox_editor_core::roblox_editor_settings::weak_gpu() {
                                                         "automatic"
                                                     } else {
                                                         "manual"
@@ -12783,34 +12783,34 @@ impl Editor {
                                                     let gr_def = if cfg!(any(target_os = "ios", target_os = "android")) { "reduced" } else { "full" };
                                                     match id {
                                                         "auto" => {
-                                                            rustudio_core::rustudio_settings::set_choice("quality", "automatic", q_def);
+                                                            roblox_editor_core::roblox_editor_settings::set_choice("quality", "automatic", q_def);
                                                         }
                                                         "low" => {
-                                                            rustudio_core::rustudio_settings::set_choice("quality", "manual", q_def);
-                                                            rustudio_core::rustudio_settings::set_choice("detail", "low", "high");
-                                                            rustudio_core::rustudio_settings::set_choice("shadows", "off", sh_def);
-                                                            rustudio_core::rustudio_settings::set_choice("ssao", "off", ssao_def);
-                                                            rustudio_core::rustudio_settings::set_choice("bloom", "off", "on");
-                                                            rustudio_core::rustudio_settings::set_choice("grass", "off", gr_def);
+                                                            roblox_editor_core::roblox_editor_settings::set_choice("quality", "manual", q_def);
+                                                            roblox_editor_core::roblox_editor_settings::set_choice("detail", "low", "high");
+                                                            roblox_editor_core::roblox_editor_settings::set_choice("shadows", "off", sh_def);
+                                                            roblox_editor_core::roblox_editor_settings::set_choice("ssao", "off", ssao_def);
+                                                            roblox_editor_core::roblox_editor_settings::set_choice("bloom", "off", "on");
+                                                            roblox_editor_core::roblox_editor_settings::set_choice("grass", "off", gr_def);
                                                         }
                                                         "med" => {
-                                                            rustudio_core::rustudio_settings::set_choice("quality", "manual", q_def);
-                                                            rustudio_core::rustudio_settings::set_choice("detail", "medium", "high");
-                                                            rustudio_core::rustudio_settings::set_choice("shadows", "reduced", sh_def);
-                                                            rustudio_core::rustudio_settings::set_choice("ssao", "off", ssao_def);
-                                                            rustudio_core::rustudio_settings::set_choice("bloom", "off", "on");
-                                                            rustudio_core::rustudio_settings::set_choice("grass", "reduced", gr_def);
+                                                            roblox_editor_core::roblox_editor_settings::set_choice("quality", "manual", q_def);
+                                                            roblox_editor_core::roblox_editor_settings::set_choice("detail", "medium", "high");
+                                                            roblox_editor_core::roblox_editor_settings::set_choice("shadows", "reduced", sh_def);
+                                                            roblox_editor_core::roblox_editor_settings::set_choice("ssao", "off", ssao_def);
+                                                            roblox_editor_core::roblox_editor_settings::set_choice("bloom", "off", "on");
+                                                            roblox_editor_core::roblox_editor_settings::set_choice("grass", "reduced", gr_def);
                                                         }
                                                         _ => {
-                                                            rustudio_core::rustudio_settings::set_choice("quality", "manual", q_def);
-                                                            rustudio_core::rustudio_settings::set_choice("detail", "high", "high");
-                                                            rustudio_core::rustudio_settings::set_choice("shadows", "full", sh_def);
-                                                            rustudio_core::rustudio_settings::set_choice("ssao", "off", ssao_def);
-                                                            rustudio_core::rustudio_settings::set_choice("bloom", "on", "on");
-                                                            rustudio_core::rustudio_settings::set_choice("grass", "full", gr_def);
+                                                            roblox_editor_core::roblox_editor_settings::set_choice("quality", "manual", q_def);
+                                                            roblox_editor_core::roblox_editor_settings::set_choice("detail", "high", "high");
+                                                            roblox_editor_core::roblox_editor_settings::set_choice("shadows", "full", sh_def);
+                                                            roblox_editor_core::roblox_editor_settings::set_choice("ssao", "off", ssao_def);
+                                                            roblox_editor_core::roblox_editor_settings::set_choice("bloom", "on", "on");
+                                                            roblox_editor_core::roblox_editor_settings::set_choice("grass", "full", gr_def);
                                                         }
                                                     }
-                                                    rustudio_core::rustudio_settings::flush();
+                                                    roblox_editor_core::roblox_editor_settings::flush();
                                                 }
                                             }
                                         });
@@ -12937,9 +12937,9 @@ impl Editor {
                                             self.ui.layout_dirty = true;
                                             android_bridge::haptic(HapticKind::Tick);
                                         }
-                                        let mut vc_disp = rustudio_core::rustudio_settings::virtual_mouse_enabled();
+                                        let mut vc_disp = roblox_editor_core::roblox_editor_settings::virtual_mouse_enabled();
                                         if menu_toggle(ui, inner_w, "Virtual Mouse", &mut vc_disp, t_vcursor) {
-                                            rustudio_core::rustudio_settings::set_virtual_mouse_enabled(vc_disp);
+                                            roblox_editor_core::roblox_editor_settings::set_virtual_mouse_enabled(vc_disp);
                                             if vc_disp {
                                                 self.virtual_mouse.expand();
                                             }
@@ -12980,7 +12980,7 @@ impl Editor {
                                                         .hint_text("optional username"),
                                                 );
                                                 if te.changed() {
-                                                    let clean = rustudio_core::log::sanitize_tag(&self.ui.debug_report.tag);
+                                                    let clean = roblox_editor_core::log::sanitize_tag(&self.ui.debug_report.tag);
                                                     if clean != self.ui.debug_report.tag {
                                                         self.ui.debug_report.tag = clean;
                                                     }
@@ -13067,7 +13067,7 @@ impl Editor {
                                             ctx.options_mut(|o| {
                                                 o.input_options.max_click_dist = if cfg!(any(target_os = "ios", target_os = "android")) { 20.0 } else { 6.0 };
                                             });
-                                            rustudio_core::rustudio_settings::set_mobile_ui(false);
+                                            roblox_editor_core::roblox_editor_settings::set_mobile_ui(false);
                                             close = true;
                                         }
                                     }
@@ -13197,18 +13197,18 @@ pub(crate) struct ScriptBottomToolbarOutcome {
 mod tests {
     use super::{compute_dock_paging, resolve_widget_top_left, safe_bounds};
     use egui::{Pos2, Rect};
-    use rustudio_core::mobile_layout::{AnchorH, AnchorV, WidgetPlacement};
+    use roblox_editor_core::mobile_layout::{AnchorH, AnchorV, WidgetPlacement};
 
     #[test]
     fn mobile_find_all_opens_unopened_script_at_matching_line() {
-        use crate::app::{Harness, RustudioApp};
+        use crate::app::{Harness, RobloxEditorApp};
         use egui::{Event, PointerButton, RawInput, Shape};
-        let _mode = rustudio_core::rustudio_settings::override_ui_mode_for_thread(Some(true), Some(true));
+        let _mode = roblox_editor_core::roblox_editor_settings::override_ui_mode_for_thread(Some(true), Some(true));
         let ctx = egui::Context::default();
         let mut harness = Harness::test_empty();
         harness.no_plugins = true;
         harness.no_addons = true;
-        let mut app = RustudioApp::new_in(&ctx, None, None, None, harness, false);
+        let mut app = RobloxEditorApp::new_in(&ctx, None, None, None, harness, false);
         let ed = &mut app.ed;
         let ws = ed.game.doc.find_child(ed.game.doc.dom.root_ref(), "Workspace").unwrap();
         let first = ed.game.doc.insert(ws, rbx_dom_weak::InstanceBuilder::new("Script")
@@ -13242,7 +13242,7 @@ mod tests {
         }];
         frame(vec![]);
         frame(vec![]);
-        let icon = rustudio_engine::ti::glyph("search").unwrap().0;
+        let icon = roblox_editor_engine::ti::glyph("search").unwrap().0;
         let button = locate(frame(vec![]), &icon.to_string());
         frame(tap(button, true));
         frame(tap(button, false));
@@ -13312,7 +13312,7 @@ mod tests {
     #[test]
     fn top_tools_bar_scroller_span_and_bounds_fit_phones_and_tablets() {
         use super::{compute_tools_bar_content_span, compute_tools_scroll_max_inner_w, TOOL_SETTINGS_ITEM_COUNT};
-        use rustudio_core::mobile_layout::{MenuItem, MobileAction};
+        use roblox_editor_core::mobile_layout::{MenuItem, MobileAction};
 
         let items = vec![
             MenuItem::Action { action: MobileAction::ToolSelect },
@@ -13633,7 +13633,7 @@ mod tests {
         assert!((70..=115).contains(&center_a), "stick center alpha={center_a}");
 
         // If Roblox Studio's TouchControlsSheet.png is installed locally, verify exact decode & crop.
-        if let Some(bytes) = rustudio_core::assets::read_local_bytes(
+        if let Some(bytes) = roblox_editor_core::assets::read_local_bytes(
             "rbxasset://textures/ui/TouchControlsSheet.png",
             None,
         ) {
@@ -13756,7 +13756,7 @@ mod tests {
         assert_eq!(disc.pixels[72 * 144 + (72 + 70)].a(), 128); // white outer rim
 
         // If Studio's TouchControlsSheetV2.png is installed locally, verify exact decode & crop.
-        if let Some(bytes) = rustudio_core::assets::read_local_bytes(
+        if let Some(bytes) = roblox_editor_core::assets::read_local_bytes(
             "rbxasset://textures/ui/Input/TouchControlsSheetV2.png",
             None,
         ) {
@@ -13798,7 +13798,7 @@ mod tests {
     #[test]
     fn mobile_bee_animate_drawer_supports_header_controls_and_split_view() {
         use crate::anim_editor::state::{ActiveDialog, ToolMode};
-        use crate::app::{Harness, RustudioApp};
+        use crate::app::{Harness, RobloxEditorApp};
         use crate::bee_animate::{
             host::{BeeAnimatePlugin, PLUGIN_ID},
             CollapseMode,
@@ -13809,7 +13809,7 @@ mod tests {
         let mut harness = Harness::test_empty();
         harness.no_plugins = true;
         harness.no_addons = true;
-        let mut app = RustudioApp::new_in(&ctx, None, None, None, harness, false);
+        let mut app = RobloxEditorApp::new_in(&ctx, None, None, None, harness, false);
         let ed = &mut app.ed;
         ed.plugins.load_native(PLUGIN_ID).unwrap();
         {

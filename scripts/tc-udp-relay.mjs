@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Minimal dumb WebSocket <-> UDP datagram relay for Rustudio Web Team Create (Option B).
+ * Minimal dumb WebSocket <-> UDP datagram relay for Roblox editor Web Team Create (Option B).
  *
  * The browser (WASM) runs RUPP + QUIC v1 + patched TLS 1.3 (0xff00, ALPN rbx-rtcio)
  * + Roblox's replicator end-to-end. This relay NEVER parses, terminates, or decrypts
@@ -402,7 +402,7 @@ if (isMain) {
 
   const srv = http.createServer((_req, res) => {
     res.writeHead(200, { "Content-Type": "text/plain" });
-    res.end("Rustudio Team Create dumb WS<->UDP relay\n");
+    res.end("Roblox editor Team Create dumb WS<->UDP relay\n");
   });
   attachUdpRelay(srv, { allowLoopback, allowAnyPublic, acceptRoot: true });
   srv.listen(port, host, () => {

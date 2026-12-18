@@ -1,7 +1,7 @@
 # Engine gaps (measured)
 
-What real games touch that rustudio doesn't implement, counted by the gap
-telemetry (`RUSTUDIO_GAPS=FILE`, crates/rustudio-core/src/telemetry.rs) while playing the
+What real games touch that roblox-editor doesn't implement, counted by the gap
+telemetry (`ROBLOX_EDITOR_GAPS=FILE`, crates/roblox-editor-core/src/telemetry.rs) while playing the
 fidelity corpus: **Place A** (lobby, START GAME, 60 s of a Map 1 match with
 walking and firing), the **demo** scene and the **control** place (Play,
 walking, jumping, clicking). Every member is checked against Roblox's API
@@ -13,16 +13,16 @@ Gap kinds:
 |---|---|
 | `missing` | a real member the runtime doesn't know (indexing it errors) |
 | `call-unimplemented` | a known method with no implementation behind it |
-| `default-only` | a property Roblox works out at run time (not saved in places) that rustudio only answered with its default |
-| `write-ignored` | such a property written with nothing in rustudio acting on it |
-| `event-unwired` | an event scripts connect to that nothing in rustudio fires (not named by any fire path in the engine's sources, and not fired during the run) |
+| `default-only` | a property Roblox works out at run time (not saved in places) that roblox-editor only answered with its default |
+| `write-ignored` | such a property written with nothing in roblox-editor acting on it |
+| `event-unwired` | an event scripts connect to that nothing in roblox-editor fires (not named by any fire path in the engine's sources, and not fired during the run) |
 
 ## EditableMesh / EditableImage / Content (Place A's skinned guns)
 
 Were silent stubs (AddVertex returned 0, Size (0, 0), ReadPixelsBuffer nil,
 `Content.fromObject` missing): Place A's WeaponModels / CamoFx / CamoLayers fell
 back inside their pcalls and every camo'd gun drew plain grey. Now
-(crates/rustudio-engine/src/editable.rs, a runtime submodule):
+(crates/roblox-editor-engine/src/editable.rs, a runtime submodule):
 
 - **Content** is a datatype (typeof "Content"; `SourceType`, `Uri`,
   `Object`): `Content.none`, `fromUri`, `fromAssetId`, `fromObject(EditableImage | EditableMesh)`.
@@ -34,7 +34,7 @@ back inside their pcalls and every camo'd gun drew plain grey. Now
   FindVerticesWithinSphere, BatchAdd / BatchSetValues / BatchGetValues.
   AssetService:CreateEditableMesh(Async) (an asset URI or another
   EditableMesh; FixedSize kept). CreateMeshPartAsync(Content.fromObject(em))
-  snapshots it as a generated 2.00 mesh (`rbxtemp://rustudio/editable/mesh/…`),
+  snapshots it as a generated 2.00 mesh (`rbxtemp://roblox-editor/editable/mesh/…`),
   so the MeshPart is drawn, ray-tested and collided as any MeshPart; Size /
   MeshSize = the mesh bounds.
 - **EditableImage**: RGBA8 pixels at its Size; Read/WritePixelsBuffer,
@@ -45,7 +45,7 @@ back inside their pcalls and every camo'd gun drew plain grey. Now
   AssetService:CreateSurfaceAppearanceAsync, clones included); each write
   re-uploads into the same GPU / egui texture slot (no growth per frame).
 - **Any stub function**, on its first call, now prints
-  `rustudio: Class.Member is a stub (it does nothing here)` to Output (once
+  `roblox-editor: Class.Member is a stub (it does nothing here)` to Output (once
   per member), so a test can't pass on one silently.
 
 The generated mesh follows live edits. The mesh implementation also
@@ -75,7 +75,7 @@ InputBinding.UIButton and UIModifier were read and written but nothing
 acted on them (`write-ignored`): a game whose GuiButtons drive InputActions
 through a binding's UIButton got no Pressed / Released, so its buttons did
 nothing when clicked. Now Play sends each GuiButton's MouseButton1Down / Up
-to the input action system (crates/rustudio-engine/src/domains/gui_input.luau):
+to the input action system (crates/roblox-editor-engine/src/domains/gui_input.luau):
 a Bool action is held from the button's MouseButton1Down to its
 MouseButton1Up, as the Roblox docs describe ("a GuiButton press/release
 through the binding's UIButton property"). Estimates (the docs don't say):
@@ -135,7 +135,7 @@ non-Linux quota selection need further comparison.
 
 | Feature | Verified scope and limits |
 |---|---|
-| [Networked Play](../checks/parity/network-play.md) | Native Rustudio hosts and guests support separate-process joins, ReplicatedFirst startup, DataModel.Loaded, avatar readiness through respawn, remotes, live replication, input, scripted teleports, streaming and physics. The private QUIC protocol does not connect to Roblox game servers. |
+| [Networked Play](../checks/parity/network-play.md) | Native Roblox editor hosts and guests support separate-process joins, ReplicatedFirst startup, DataModel.Loaded, avatar readiness through respawn, remotes, live replication, input, scripted teleports, streaming and physics. The private QUIC protocol does not connect to Roblox game servers. |
 | [Streaming](../checks/parity/streaming-focus.md) | Additional foci, [queued requests, timeouts and low-memory cancellation](../checks/parity/streaming-requests.md), delivered-region pauses, effective radius limits, connected focus bounds, terrain updates, [held references through eviction and return](../checks/parity/streaming-parked.md), and wasm32 streaming. Velocity and latency buffers, adaptive quotas and Safari pressure remain unverified. |
 | [Physics replay](../checks/parity/rollback-physics.md) | Replay steps predicted physics, Humanoids and supported animation clocks with historical inputs, including speed and fade edits during fixed callbacks. Reconciliation includes implicit defaults on predicted keys. Conveyor and turntable motion survives replay. Nonpredicted colliders use current poses and solver caches are not rewound. |
 | [ProximityPrompt](../checks/parity/proximity-prompt.md) | Server checks the sending player and activation distance. Enabled and hold timing follow rollout flags. Line of sight stays client-side as in the inspected Studio build. |
@@ -166,9 +166,9 @@ Authority):
 
 ## Round 19: the whole corpus, and what was wrong rather than missing
 
-Ranked by `RUSTUDIO_GAPS` calls summed over the six fidelity places (Place A's
+Ranked by `ROBLOX_EDITOR_GAPS` calls summed over the six fidelity places (Place A's
 lobby, Place A mid-match, Place C, Place B, demo, control; each place's
-`checks/compare/<place>/rustudio/gaps.json`). Only two stubbed members are
+`checks/compare/<place>/roblox-editor/gaps.json`). Only two stubbed members are
 still called anywhere in the corpus; the rest of the round's engine work is
 members that existed but behaved wrongly, found by the diff against Studio:
 
@@ -238,10 +238,10 @@ engine's sources (build.rs) now covers both.
 
 ## Round 14: every script-reachable member exists
 
-**Stubs.** `tools/gen_stubs.py` writes `crates/rustudio-core/src/api_stubs.rs` from the dump:
+**Stubs.** `tools/gen_stubs.py` writes `crates/roblox-editor-core/src/api_stubs.rs` from the dump:
 4646 members a game script may reach (Security None; properties by read
 security), each with a typed default (`false`, `0`, `""`, `{}`, the enum's
-item 0, `Vector3.new()`…, a signal). `crates/rustudio-engine/src/stubs.rs` answers from it only
+item 0, `Vector3.new()`…, a signal). `crates/roblox-editor-engine/src/stubs.rs` answers from it only
 after the runtime's own lookups fail: reads give the default (or what a
 script wrote; read-only ones refuse with Studio's message), writes are kept
 per instance and fire Changed, calls return the typed empty value, events
@@ -258,7 +258,7 @@ fires (otherwise every event would look wired).
 **Ranked by real calls.** Place A's match, the newer Place A build
 (`place-a/build/place-a.rbxl`), Place B (og.rbxl), Place B'
 laser tag, Godelz RPG, demo and control, each played (walk, jump, clicks,
-E / F), with `RUSTUDIO_GAPS` (`../checks/coverage/gaps-*-r14.json`):
+E / F), with `ROBLOX_EDITOR_GAPS` (`../checks/coverage/gaps-*-r14.json`):
 
 | # | Count | Member | Kind | Places | Status |
 |---|---|---|---|---|---|
@@ -266,7 +266,7 @@ E / F), with `RUSTUDIO_GAPS` (`../checks/coverage/gaps-*-r14.json`):
 | 2 | 18 | TweenBase.PlaybackState | default-only | Place B | **done**: Begin / Delayed / Playing / Paused / Completed / Cancelled from the tween's run |
 | 3 | 7 | Model.WorldPivot (write) | write-ignored | newer Place A build (Bo3Map) | **done**: with a PrimaryPart, sets its PivotOffset = PrimaryPart.CFrame⁻¹ · pivot; else the model's WorldPivotData; GetPivot / WorldPivot read it back |
 | 4 | 2 | UIGridStyleLayout.AbsoluteContentSize | default-only | Godelz RPG | **done**: the extent of the visible GuiObjects it lays out, as drawn last frame (UDim2 rects before) |
-| 5 | 2 | UserInputService.GamepadDisconnected | event-unwired | Place A, newer Place A | **done**: Play scans the joystick devices (/dev/input/by-id/*-event-joystick; Linux only, none on macOS or Windows yet) about once a second and fires GamepadConnected / GamepadDisconnected with Gamepad1…8; GetConnectedGamepads / GetNavigationGamepads / GetGamepadConnected answer from it. Since then host pads are read through gilrs on every platform, buttons and sticks included (crates/rustudio-player/src/gamepad.rs) |
+| 5 | 2 | UserInputService.GamepadDisconnected | event-unwired | Place A, newer Place A | **done**: Play scans the joystick devices (/dev/input/by-id/*-event-joystick; Linux only, none on macOS or Windows yet) about once a second and fires GamepadConnected / GamepadDisconnected with Gamepad1…8; GetConnectedGamepads / GetNavigationGamepads / GetGamepadConnected answer from it. Since then host pads are read through gilrs on every platform, buttons and sticks included (crates/roblox-editor-player/src/gamepad.rs) |
 | 6 | 2 | Mouse.Icon | stub default | PlayerModule (shift-lock) | **done**: UserInputService.MouseIcon, else the PlayerMouse's Icon, is drawn centred on the pointer over the game view in place of the system arrow |
 
 After these, a stub-hit count from the noise of unset object properties
@@ -306,7 +306,7 @@ Diagnosed with probes on both sides (round 13):
    (0 `ZHit` remotes). With no kills the player was downed at ~88 s, the
    session ended and its folder (with Round / RoundState) was deleted:
    that is the nil the probes read. **Fixed**: one shared table per Play
-   session (crates/rustudio-core/src/collision_groups.rs) used by both runtimes' queries and by
+   session (crates/roblox-editor-core/src/collision_groups.rs) used by both runtimes' queries and by
    the physics (rapier interaction groups; the character collides as its
    root part's group).
 2. **SetAttribute fired on an unchanged value** (2236 AttributeChanged for
@@ -335,7 +335,7 @@ could not cross VMs.
 The queue now checks listeners across the side and keeps early invocations
 as mapped wire values until a listener connects. Tables and buffers are
 copied into the destination VM and remain independent per callback.
-See the [Actor regression tests](../crates/rustudio-engine/src/actor_tests.rs).
+See the [Actor regression tests](../crates/roblox-editor-engine/src/actor_tests.rs).
 
 In a local copy of Place A, the server started the match in about eight
 seconds without the 20-second preload timeout. Holding F at a wall buy
@@ -355,11 +355,11 @@ Not API gaps but engine bugs the Place A match exposed (enemies never spawned):
 - **WorldRoot:GetPartsInPart compared bounding boxes**; Roblox tests the real
   shapes (Place A's headroom probes rely on it: a turned brush's or a terrain
   chunk's box covers far more than the part). Now exact: box vs box by
-  separating axes, box vs mesh triangles (crates/rustudio-physics/src/query_shapes.rs).
+  separating axes, box vs mesh triangles (crates/roblox-editor-physics/src/query_shapes.rs).
 
 ## Coverage of Studio's API
 
-Measured by `rustudio --api-coverage OUT [GAPS…]` (src/coverage.rs): one
+Measured by `roblox-editor --api-coverage OUT [GAPS…]` (src/coverage.rs): one
 instance of every class in the dump (services at the root, the rest in a
 folder, so even classes a script can't create are covered; abstract classes
 on a concrete subclass; AnimationTrack / Tween / InputObject / Mouse made the
@@ -404,14 +404,14 @@ Round 12 fidelity scores (render, settled shots): Place A 49.5, demo 69.3
 (was 64.2), control 68.5 (was 67.8); overall 62.4.
 
 - **Bloom**: done. Studio glows over-bright pixels (Neon) with no
-  BloomEffect in the place; rustudio's bloom pass now runs with BloomEffect's
+  BloomEffect in the place; roblox-editor's bloom pass now runs with BloomEffect's
   defaults (Intensity 1, Size 24, Threshold 2) when there isn't one. The
   control shot's halo around the Neon bar matches within ~8 levels.
 - **Shadows**: the sun shadow map's darkness was already within 2 levels of
   Studio (self-test `lighting-day`); in the aligned control frames Studio's
   character shadow is softer and lighter at its edge. Not changed this round.
 - **Glass**: open. A Transparency-0.5 Glass pane is almost invisible in
-  Studio and a visible light-blue pane in rustudio (demo and control); needs
+  Studio and a visible light-blue pane in roblox-editor (demo and control); needs
   a Studio calibration scene (transparency steps over light and dark).
 - **Place A chapel brightness** (Soft spot lights) and the **skybox / stud scale**
   remain open.
@@ -430,8 +430,8 @@ Harness determinism fixed on the way (not loosened): Studio spawns the
 character at a random point on the SpawnLocation, so both engines now get a
 prelude that puts it on the centre (demo settled MAE 40 → 21.7; thresholds
 lowered to demo 24, control 25); Place A's menu camera sways on `os.clock()`, so
-rustudio's `os.clock` now counts like Studio's (from the process start) and
-the harness passes Studio's reading at Play (`RUSTUDIO_CLOCK_BASE`): Place A
+roblox-editor's `os.clock` now counts like Studio's (from the process start) and
+the harness passes Studio's reading at Play (`ROBLOX_EDITOR_CLOCK_BASE`): Place A
 camera 75 → 100 with the 2° tolerance unchanged.
 
 ## Studio-side services plugins call
@@ -439,7 +439,7 @@ camera 75 → 100 with the 2° tolerance unchanged.
 StudioDeviceSimulatorService:GetDeviceAsync (a cloud plugin's
 `Photo.SceneControl` emulatorEnforcement errored "not a valid member" on
 Play) answers `"default"` when no device is emulated
-(`crates/rustudio-engine/src/domains/testing_studio.rs`). Still open: the service's other 16 members
+(`crates/roblox-editor-engine/src/domains/testing_studio.rs`). Still open: the service's other 16 members
 (GetDeviceInfoAsync, GetDeviceListAsync, SetDeviceAsync, Get/Set
 Orientation / Resolution / PixelDensity / ScalingMode `…Async`,
 Create/Remove/UpdateDeviceAsync, StopSimulationAsync, ConfigurationChanged),
@@ -451,14 +451,14 @@ not implemented.
    outside its cone in LightingStyle Soft (night calibration, MECHANICS.md
    round 13); the Place A chapel's darkness comes mostly from this.
    **ForceField visual**: Studio draws the spawn bubble at 10 s in demo and
-   control; rustudio draws none. Terrain editing from scripts (FillBlock …).
+   control; roblox-editor draws none. Terrain editing from scripts (FillBlock …).
 2. ~~PathfindingService:CreatePath / Path:ComputeAsync / GetWaypoints~~
    work on persistent one-stud navigation tiles. Remaining Studio differences
    include corner placement, slope boundaries and rebuild timing. See
    [geometry parity](../checks/parity/geometry.md#pathfinding).
 3. **TextService:GetTextSize / GetTextBoundsAsync** — UI layout code.
 4. ~~GuiService.MenuOpened / MenuClosed with an in-game Esc menu~~ (round 13).
-5. ~~Gamepad input (GamepadConnected / Disconnected, gamepad KeyCodes)~~ (crates/rustudio-player/src/gamepad.rs).
+5. ~~Gamepad input (GamepadConnected / Disconnected, gamepad KeyCodes)~~ (crates/roblox-editor-player/src/gamepad.rs).
 6. The rest of `missing_game_members_by_class` in the coverage report.
 
 ### UIBlur (Studio 0.750)

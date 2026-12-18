@@ -1,5 +1,5 @@
 //! The Device Simulator's editor state: which device is shown, its
-//! orientation and display scaling, kept in Rustudio's settings for runs a
+//! orientation and display scaling, kept in Roblox editor's settings for runs a
 //! person drives (Studio keeps them across sessions too).
 
 pub mod calibrate;
@@ -10,8 +10,8 @@ pub mod menus;
 pub mod toolbar;
 
 use egui::Rect;
-use rustudio_core::devices::{self, CustomDevices, Device, FormButton, Insets, Orientation};
-use rustudio_player::device_view::{DeviceView, Scaling};
+use roblox_editor_core::devices::{self, CustomDevices, Device, FormButton, Insets, Orientation};
+use roblox_editor_player::device_view::{DeviceView, Scaling};
 use serde_json::{json, Value};
 
 const SETTINGS_KEY: &str = "device_simulator";
@@ -90,11 +90,11 @@ fn form_index(b: FormButton) -> usize {
 }
 
 impl DeviceSim {
-    /// The saved state (only in runs a person drives: rustudio_settings
+    /// The saved state (only in runs a person drives: roblox_editor_settings
     /// loads nothing otherwise).
     pub fn load() -> Self {
         let mut s = Self::default();
-        let Some(v) = rustudio_core::rustudio_settings::saved_value(SETTINGS_KEY) else {
+        let Some(v) = roblox_editor_core::roblox_editor_settings::saved_value(SETTINGS_KEY) else {
             return s;
         };
         s.shown = v["shown"].as_bool().unwrap_or(false);
@@ -129,8 +129,8 @@ impl DeviceSim {
             "dpi": self.dpi,
             "last_per_form": self.last_per_form,
         });
-        rustudio_core::rustudio_settings::set(SETTINGS_KEY, Some(v));
-        rustudio_core::rustudio_settings::flush();
+        roblox_editor_core::roblox_editor_settings::set(SETTINGS_KEY, Some(v));
+        roblox_editor_core::roblox_editor_settings::flush();
     }
 
     /// A preset or custom device by id.
@@ -242,7 +242,7 @@ impl DeviceSim {
     pub fn save_custom(&self) {
         if self.persist {
             if let Err(e) = devices::save_custom(&devices::custom_path(), &self.custom) {
-                eprintln!("rustudio: Device Simulator: can't save custom devices: {e}");
+                eprintln!("Roblox editor: Device Simulator: can't save custom devices: {e}");
             }
         }
     }
@@ -269,7 +269,7 @@ impl crate::app::Editor {
             };
             match self.ui_rects.get(key).copied().filter(|_| self.device_sim.shown) {
                 Some(anchor) => {
-                    let max_h = if rustudio_core::rustudio_settings::mobile_ui() {
+                    let max_h = if roblox_editor_core::roblox_editor_settings::mobile_ui() {
                         (ctx.content_rect().max.y - anchor.max.y - 16.0).clamp(160.0, 420.0)
                     } else {
                         panel.height() - 8.0
@@ -317,7 +317,7 @@ impl crate::app::Editor {
             // The bar's Virtual controller button: opens or closes the
             // Controller Emulator panel (or Mobile Drawer); open, the controller is on.
             let on = self.device_sim.toggle_controller();
-            if rustudio_core::rustudio_settings::mobile_ui() {
+            if roblox_editor_core::roblox_editor_settings::mobile_ui() {
                 if !self.game.is_playing() {
                     if on {
                         self.mobile_open_controller_drawer();

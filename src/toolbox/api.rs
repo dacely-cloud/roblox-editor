@@ -74,7 +74,7 @@ pub trait Http: Send + Sync {
 
 /// The signed-in session (a copy that doesn't hold the account lock).
 #[cfg(not(target_arch = "wasm32"))]
-pub struct SessionHttp(pub rustudio_account::session::Session);
+pub struct SessionHttp(pub roblox_editor_account::session::Session);
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Http for SessionHttp {
@@ -96,7 +96,7 @@ impl Http for SessionHttp {
 }
 
 /// The network down (signed in, every call fails as offline):
-/// `RUSTUDIO_TOOLBOX_OFFLINE=1` for the error / retry states.
+/// `ROBLOX_EDITOR_TOOLBOX_OFFLINE=1` for the error / retry states.
 #[cfg(not(target_arch = "wasm32"))]
 pub struct OfflineHttp(pub u64);
 
@@ -140,7 +140,7 @@ impl Http for AnonHttp {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn anon_get(url: &str) -> Result<(u16, Vec<u8>), String> {
     use std::io::Read;
-    let a = rustudio_account::api::agent();
+    let a = roblox_editor_account::api::agent();
     let mut r = a.get(url).header("Accept-Encoding", "gzip").call().map_err(|e| e.to_string())?;
     let st = r.status().as_u16();
     let mut b = Vec::new();
@@ -154,7 +154,7 @@ pub fn anon_get(url: &str) -> Result<(u16, Vec<u8>), String> {
 }
 
 /// Retry waits after a 429 (seconds): Studio's Networking retries with a
-/// growing wait; rustudio gives up after the fourth.
+/// growing wait; Roblox editor gives up after the fourth.
 pub const BACKOFF: [f32; 4] = [1.0, 2.0, 4.0, 8.0];
 
 /// GET with retries on 429 and transient 5xx; `cancel` is polled between tries.
@@ -188,7 +188,7 @@ pub fn get_json(h: &dyn Http, url: &str, cancel: &dyn Fn() -> bool) -> Result<Va
 #[cfg(target_arch = "wasm32")]
 #[derive(Clone, Default)]
 pub struct WebHttp {
-    session: Option<rustudio_account::session::Session>,
+    session: Option<roblox_editor_account::session::Session>,
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -197,7 +197,7 @@ impl WebHttp {
         Self { session: None }
     }
 
-    pub fn from_session(s: rustudio_account::session::Session) -> Self {
+    pub fn from_session(s: roblox_editor_account::session::Session) -> Self {
         Self { session: Some(s) }
     }
 
@@ -213,7 +213,7 @@ impl WebHttp {
         if let Some(s) = &self.session {
             s.fetch_bytes_async(url, cookie).await.map_err(|e| e.0)
         } else {
-            let r = rustudio_account::web::web_http::rbx_fetch("GET", url, None, None, None, None)
+            let r = roblox_editor_account::web::web_http::rbx_fetch("GET", url, None, None, None, None)
                 .await
                 .map_err(|e| e.0)?;
             let mut b = r.bytes;
@@ -254,7 +254,7 @@ pub async fn get_bytes_async(
         }
         let (st, body) = h.get(url, cookie).await.map_err(Failure::Offline)?;
         if (st == 429 || st == 503 || st == 502) && tries < BACKOFF.len() {
-            rustudio_account::web::web_http::sleep_ms((BACKOFF[tries] * 1000.0) as u32).await;
+            roblox_editor_account::web::web_http::sleep_ms((BACKOFF[tries] * 1000.0) as u32).await;
             tries += 1;
             continue;
         }
@@ -277,7 +277,7 @@ pub async fn get_json_async(
 
 /// Percent-encodes a query value.
 pub fn enc(s: &str) -> String {
-    rustudio_account::plugins::enc(s)
+    roblox_editor_account::plugins::enc(s)
 }
 
 // ------------------------------------------------------------------ lists
@@ -717,9 +717,9 @@ pub async fn is_favorited_async(h: &WebHttp, asset_id: u64) -> Option<bool> {
     Some(t.trim() != "null" && !t.trim().is_empty())
 }
 
-/// The account-changing requests Studio's buttons send. rustudio builds
+/// The account-changing requests Studio's buttons send. Roblox editor builds
 /// them exactly; the owner's rules keep vote / favorite / report from
-/// being sent live by tests (`RUSTUDIO_TOOLBOX_DRY_RUN=1` logs instead).
+/// being sent live by tests (`ROBLOX_EDITOR_TOOLBOX_DRY_RUN=1` logs instead).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Mutation {
     pub method: &'static str,
@@ -764,7 +764,7 @@ pub fn store_url(asset_id: u64, kind: Kind) -> String {
 }
 
 /// The purchase request for a free asset (Toolbox "Get"); refused for
-/// anything with a price (rustudio never spends Robux or money).
+/// anything with a price (Roblox editor never spends Robux or money).
 pub fn acquire_body(asset_id: u64, kind: Kind) -> Option<Value> {
     let pt = kind.product_type()?;
     Some(serde_json::json!({
@@ -790,7 +790,7 @@ pub fn acquire_free(h: &dyn Http, asset: &Asset) -> Result<bool, Failure> {
     }
     let body = acquire_body(asset.id, kind).ok_or_else(|| Failure::Other("This asset type can't be taken from the Toolbox.".into()))?;
     let (st, t) = h
-        .post(rustudio_account::plugins::PURCHASE_URL, "application/json", body.to_string().as_bytes())
+        .post(roblox_editor_account::plugins::PURCHASE_URL, "application/json", body.to_string().as_bytes())
         .map_err(Failure::Offline)?;
     let v: Value = serde_json::from_str(&t).unwrap_or(Value::Null);
     match v.get("purchaseTransactionStatus").and_then(|x| x.as_str()).unwrap_or("") {

@@ -11,17 +11,17 @@ struct Scratch(PathBuf);
 impl Scratch {
     fn new(label: &str) -> Self {
         let path =
-            std::env::temp_dir().join(format!("rustudio-edit-{}-{label}", std::process::id()));
+            std::env::temp_dir().join(format!("roblox-editor-edit-{}-{label}", std::process::id()));
         fs::create_dir(&path).unwrap();
         Self(path)
     }
 
     fn run(&self, request: Value, success: bool) -> Value {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_rustudio"))
+        let mut child = Command::new(env!("CARGO_BIN_EXE_roblox-editor"))
             .arg("--nexa-edit")
             .env_remove("DISPLAY")
             .env_remove("WAYLAND_DISPLAY")
-            .env_remove("RUSTUDIO_NEXA_OFFLINE")
+            .env_remove("ROBLOX_EDITOR_NEXA_OFFLINE")
             .env("HOME", &self.0)
             .current_dir(&self.0)
             .stdin(Stdio::piped())
@@ -163,7 +163,7 @@ fn part_position_updates_only_the_translation_and_preserves_gui_positions() {
 #[test]
 fn new_material_and_avatar_defaults_survive_both_place_formats() {
     use rbx_dom_weak::types::{BrickColor, Color3uint8, Variant};
-    use rustudio_core::doc::{use_2022_materials, Document};
+    use roblox_editor_core::doc::{use_2022_materials, Document};
 
     let tmp = Scratch::new("materials");
     let binary = tmp.0.join("scene.rbxl");
@@ -218,7 +218,7 @@ fn new_material_and_avatar_defaults_survive_both_place_formats() {
 #[test]
 fn reopening_preserves_legacy_materials_r6_and_authored_terrain_colors() {
     use rbx_dom_weak::types::Variant;
-    use rustudio_core::doc::{use_2022_materials, Document};
+    use roblox_editor_core::doc::{use_2022_materials, Document};
 
     let tmp = Scratch::new("legacy-materials");
     let legacy = tmp.0.join("legacy.rbxlx");
@@ -357,11 +357,11 @@ fn standalone_models_use_the_preview_stage_only_during_play() {
         let probe = tmp.0.join("probe.luau");
         fs::write(&probe, "assert(workspace.PreviewOrigin.Spark:IsA('Fire') and workspace.Gravity == 0) print('mounted')").unwrap();
         let report = tmp.0.join(format!("{extension}.json"));
-        let play = Command::new(env!("CARGO_BIN_EXE_rustudio"))
+        let play = Command::new(env!("CARGO_BIN_EXE_roblox-editor"))
             .current_dir(&tmp.0)
             .env("HOME", &tmp.0)
-            .env("RUSTUDIO_NEXA_OFFLINE", "1")
-            .env("RUSTUDIO_NO_PLUGINS", "1")
+            .env("ROBLOX_EDITOR_NEXA_OFFLINE", "1")
+            .env("ROBLOX_EDITOR_NO_PLUGINS", "1")
             .arg(&input)
             .args([
                 "--play-only",

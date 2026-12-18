@@ -20,15 +20,15 @@
 use std::sync::{Arc, Mutex};
 
 use rbx_dom_weak::InstanceBuilder;
-use rustudio_account::mock::{MockReply, MockRequest, MockServer};
-use rustudio_account::{
+use roblox_editor_account::mock::{MockReply, MockRequest, MockServer};
+use roblox_editor_account::{
     parse_place_ref, CloudApi, CloudOrigin, Cookie, CreatorKind, Endpoints, PlaceCache, Profile,
     Session, VersionType,
 };
 
 use super::{SelfTest, Step};
 use crate::app::Editor;
-use rustudio_core::doc::Document;
+use roblox_editor_core::doc::Document;
 
 const BASEPLATE: u64 = 95206881;
 const BASEPLATE_UNIVERSE: u64 = 28220420;
@@ -38,8 +38,8 @@ const AS_UNIVERSE: u64 = 102;
 /// Another account's private place.
 const NO_ACCESS: u64 = 100000005;
 const MISSING_PLACE: u64 = 100000006;
-const MOCK_COOKIE: &str = ".ROBLOSECURITY=rustudio-selftest-mock-session";
-const MOCK_CSRF: &str = "rustudio-selftest-csrf";
+const MOCK_COOKIE: &str = ".ROBLOSECURITY=roblox-editor-selftest-mock-session";
+const MOCK_CSRF: &str = "roblox-editor-selftest-csrf";
 const ASSETS: &str = "/apis/assets/user-auth/v1/assets";
 const OPERATIONS: &str = "/apis/assets/user-auth/v1/operations";
 
@@ -216,7 +216,7 @@ impl SelfTest {
         match self.cloud.stage {
             0 => {
                 self.cloud.ok = true;
-                // A throwaway cache (RUSTUDIO_CACHE_DIR is the self-test's).
+                // A throwaway cache (ROBLOX_EDITOR_CACHE_DIR is the self-test's).
                 ed.cloud.cache = PlaceCache::default();
                 let _ = std::fs::remove_dir_all(&ed.cloud.cache.root);
                 let cases = [
@@ -357,7 +357,7 @@ impl SelfTest {
                     ),
                 );
                 self.cloud.mark = ed.game.log.len();
-                ed.start_play(rustudio_engine::runtime::RunMode::Run);
+                ed.start_play(roblox_editor_engine::runtime::RunMode::Run);
                 self.cloud_next(f, 5);
             }
             5 if since >= 30 => {

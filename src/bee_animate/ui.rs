@@ -5,10 +5,10 @@ use egui::{
     Ui, Vec2,
 };
 use glam::{EulerRot, Mat3, Quat};
-use rustudio_core::doc::Document;
-use rustudio_core::math::Xform;
-use rustudio_engine::{theme as st, ti};
-use rustudio_render::camera::Camera;
+use roblox_editor_core::doc::Document;
+use roblox_editor_core::math::Xform;
+use roblox_editor_engine::{theme as st, ti};
+use roblox_editor_render::camera::Camera;
 
 use super::timeline::group;
 use crate::anim_editor::constants::{

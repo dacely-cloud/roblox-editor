@@ -9,8 +9,8 @@ use egui::{
     Align, Color32, CornerRadius, FontFamily, FontId, Frame, Layout, Margin, Pos2, Rect, RichText,
     Sense, Stroke, StrokeKind, Vec2,
 };
-use rustudio_account::assistant::AssistantMode;
-use rustudio_engine::{theme, ti};
+use roblox_editor_account::assistant::AssistantMode;
+use roblox_editor_engine::{theme, ti};
 
 use crate::app::{Editor, Tab};
 use crate::mcp::tree;
@@ -1557,7 +1557,7 @@ impl Editor {
                         let storage_note = if cfg!(target_arch = "wasm32") {
                             "Stored locally in your browser (localStorage). Requests go directly to the provider API."
                         } else {
-                            "Stored locally in ~/.config/rustudio/assistant_byok.json (0600 permissions)."
+                            "Stored locally in ~/.config/roblox-editor/assistant_byok.json (0600 permissions)."
                         };
                         ui.label(RichText::new(storage_note).size(10.5).color(text_faint()));
                     });

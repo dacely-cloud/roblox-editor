@@ -37,7 +37,7 @@ impl SelfTest {
                 let last = ed.game.log.iter().rev().take(lines).any(|l| l.text.starts_with("popout:"));
                 p.ok &= popped && open && lines > 0 && last && native;
                 p.notes.push(format!(
-                    "Output popped into window rustudio-panel-output: {popped} (windows {:?}, shown as {}), still checked in the Window menu: {open}, {lines} lines drawn there, newest line shown: {last}",
+                    "Output popped into window roblox-editor-panel-output: {popped} (windows {:?}, shown as {}), still checked in the Window menu: {open}, {lines} lines drawn there, newest line shown: {last}",
                     ed.ui.popped.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
                     match ed.ui.popped_class {
                         Some(egui::ViewportClass::Immediate) => "its own OS window",

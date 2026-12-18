@@ -22,10 +22,10 @@
 use mlua::{Lua, MultiValue, Table, Value};
 use rbx_dom_weak::types::{Ref, Variant};
 
-use rustudio_core::log::Level;
-use rustudio_engine::ltypes::rt_err;
+use roblox_editor_core::log::Level;
+use roblox_editor_engine::ltypes::rt_err;
 use crate::plugin_host::vm::{self, UiKind};
-use rustudio_engine::runtime::*;
+use roblox_editor_engine::runtime::*;
 
 #[path = "api_toolbar.rs"]
 pub mod toolbar;
@@ -404,7 +404,7 @@ pub const LUA_METHODS: &[(&str, &str)] = &[
 /// The domain the engine holds (its slot in every table is last, where
 /// `plugin::` sat when this was an engine module). `studio_hooks::install`
 /// registers it once, before any runtime is made.
-pub static DOMAIN: rustudio_engine::runtime::domains::Domain = rustudio_engine::runtime::domains::Domain {
+pub static DOMAIN: roblox_editor_engine::runtime::domains::Domain = roblox_editor_engine::runtime::domains::Domain {
     name: "plugin",
     methods: METHODS,
     lua_methods: LUA_METHODS,
@@ -437,7 +437,7 @@ pub static DOMAIN: rustudio_engine::runtime::domains::Domain = rustudio_engine::
 /// Registers the plugin domain in the engine (idempotent; call before the
 /// first `Runtime::new`).
 pub fn install_domain() {
-    rustudio_engine::runtime::domains::register(&DOMAIN);
+    roblox_editor_engine::runtime::domains::register(&DOMAIN);
 }
 
 fn mine(class: &str) -> bool {
@@ -453,7 +453,7 @@ fn mine(class: &str) -> bool {
             | "PluginPolicyService" | "PackageUIService" | "StudioPublishService"
             | "AssetImportService" | "CollaboratorsService" | "TeamCreateService"
             | "StudioAssetService" | "BrowserService"
-    ) || rustudio_core::doc::is_a(class, "PluginGui")
+    ) || roblox_editor_core::doc::is_a(class, "PluginGui")
 }
 
 pub fn call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> Option<mlua::Result<MultiValue>> {
@@ -699,8 +699,8 @@ fn lua_type_name(v: &Value) -> &'static str {
 }
 
 pub(crate) fn enum_value(lua: &Lua, en: &str, name: &str) -> mlua::Result<Value> {
-    match rustudio_engine::ltypes::LEnumItem::from_name(en, name) {
-        Some(item) => rustudio_engine::ltypes::enum_value(lua, item),
+    match roblox_editor_engine::ltypes::LEnumItem::from_name(en, name) {
+        Some(item) => roblox_editor_engine::ltypes::enum_value(lua, item),
         None => Ok(Value::Nil),
     }
 }
@@ -886,7 +886,7 @@ fn core_call(lua: &Lua, class: &str, name: &str, this: Ref, args: &MultiValue) -
         // Studio's toolbar setting (Model > Constraints > Join Surfaces):
         // Always when joining is on, else None.
         ("Plugin", "GetJoinMode") => (|| {
-            let join = rustudio_engine::runtime::domains::testing::studio::editor_join_surfaces();
+            let join = roblox_editor_engine::runtime::domains::testing::studio::editor_join_surfaces();
             ret1(enum_value(lua, "JointCreationMode", if join { "All" } else { "None" })?)
         })(),
         ("Selection", "Get") => (|| {

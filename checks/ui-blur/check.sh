@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
-# From the workspace root, after building rustudio. The config stays isolated.
+# From the workspace root, after building roblox-editor. The config stays isolated.
 set -eu
 out=$(mktemp -d)
 echo "UIBlur captures in $out"
-bin=${RUSTUDIO_BIN:-target/release/rustudio}
+bin=${ROBLOX_EDITOR_BIN:-target/release/roblox-editor}
 place=checks/ui-blur/strengths.rbxlx
 args=("$place" --no-plugins --no-addons --window 1050x650)
-mkdir -p "$out"/{off,on}/rustudio
-printf '%s\n' '{"features":{"ui_blur":true}}' > "$out/on/rustudio/beta_features.json"
-export RUSTUDIO_PERF_QUALITY=manual RUSTUDIO_PERF_DETAIL=high
+mkdir -p "$out"/{off,on}/roblox-editor
+printf '%s\n' '{"features":{"ui_blur":true}}' > "$out/on/roblox-editor/beta_features.json"
+export ROBLOX_EDITOR_PERF_QUALITY=manual ROBLOX_EDITOR_PERF_DETAIL=high
 XDG_CONFIG_HOME="$out/off" "$bin" "${args[@]}" --action beta_features@0.4 \
     --shot-after 1.4 --screenshot "$out/modal.png"
 for state in off on; do
@@ -25,7 +25,7 @@ for state in off on; do
     grep -q 'UIBlur defaults OK' "$out/$state.txt"
 done
 for tier in medium low; do
-    RUSTUDIO_PERF_DETAIL=$tier "$bin" "${args[@]}" --no-ui --headless \
+    ROBLOX_EDITOR_PERF_DETAIL=$tier "$bin" "${args[@]}" --no-ui --headless \
         --shot-after 1.5 --screenshot "$out/$tier.png"
 done
 

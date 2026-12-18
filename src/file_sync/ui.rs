@@ -1,16 +1,16 @@
 //! Unified File Sync UI:
 //! - Top-bar status button (directly toggles/focuses the File Sync dock panel — no popover).
 //! - Single modern dockable `File Sync` panel unifying Sync/Changes/Attach/Export,
-//!   Mapping, Sync Settings + Project Config (`rustudio.toml`), and Log.
+//!   Mapping, Sync Settings + Project Config (`roblox-editor.toml`), and Log.
 
 use egui::{
     Align, Color32, CornerRadius, FontFamily, FontId, Layout, Margin, Pos2, Rect, RichText, Sense,
     Stroke, StrokeKind, Vec2,
 };
-use rustudio_engine::{theme, ti};
+use roblox_editor_engine::{theme, ti};
 
 #[cfg(any(target_os = "ios", target_os = "android"))]
-use rustudio_core::ios_dialog as rfd;
+use roblox_editor_core::ios_dialog as rfd;
 
 use super::diff::{self, Row};
 use super::plan::{Line, MapRow};
@@ -33,7 +33,7 @@ pub enum SettingsSubtab {
     /// Global File Sync behavior (`file-sync.json`).
     #[default]
     Sync,
-    /// Per-project configuration (`rustudio.toml`).
+    /// Per-project configuration (`roblox-editor.toml`).
     Project,
 }
 
@@ -93,7 +93,7 @@ fn project_label(p: &std::path::Path) -> String {
 }
 
 fn open_in_file_manager(dir: &std::path::Path) {
-    let _ = rustudio_core::platform::open_path(dir);
+    let _ = roblox_editor_core::platform::open_path(dir);
 }
 
 // ------------------------------------------------------------------ Reusable UI primitives
@@ -869,7 +869,7 @@ impl Editor {
                             let more = icon_btn(ui, "dots-vertical", "More actions", None);
                             egui::Popup::menu(&more).show(|ui| {
                                 if ui
-                                    .button("Project config (rustudio.toml)…")
+                                    .button("Project config (roblox-editor.toml)…")
                                     .clicked()
                                 {
                                     do_open_project_cfg = true;
@@ -928,7 +928,7 @@ impl Editor {
                             if icon_btn(
                                 ui,
                                 "adjustments-horizontal",
-                                "Project config (rustudio.toml)",
+                                "Project config (roblox-editor.toml)",
                                 None,
                             )
                             .clicked()
@@ -2654,7 +2654,7 @@ impl Editor {
             toggle_setting(
                 ui,
                 "Open in External Editor",
-                "Open synced scripts in your OS default editor instead of Rustudio",
+                "Open synced scripts in your OS default editor instead of Roblox editor",
                 &mut s.open_in_editor,
             );
         });
@@ -2930,7 +2930,7 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::{Harness, RustudioApp, Tab as DockTab};
+    use crate::app::{Harness, RobloxEditorApp, Tab as DockTab};
 
     fn render_panel(ctx: &egui::Context, ed: &mut Editor, width: f32) {
         let raw = egui::RawInput {
@@ -2948,8 +2948,8 @@ mod tests {
     #[test]
     fn unified_panel_renders_all_tabs_and_hotlinks_project_views() {
         let ctx = egui::Context::default();
-        rustudio_engine::theme::apply(&ctx);
-        let mut app = RustudioApp::new_in(&ctx, None, None, None, Harness::test_empty(), false);
+        roblox_editor_engine::theme::apply(&ctx);
+        let mut app = RobloxEditorApp::new_in(&ctx, None, None, None, Harness::test_empty(), false);
         let ed = &mut app.ed;
 
         // Unattached: every tab renders cleanly across narrow and standard widths.
@@ -2970,7 +2970,7 @@ mod tests {
         ed.project_export = None;
 
         // Attach a minimal temporary Rojo project and verify attached tabs + Project Config hotlink.
-        let dir = std::env::temp_dir().join(format!("rustudio-fs-ui-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("roblox-editor-fs-ui-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("src")).unwrap();
         std::fs::write(
@@ -3017,7 +3017,7 @@ mod tests {
     #[test]
     fn setting_split_row_never_overlaps_text_and_control() {
         let ctx = egui::Context::default();
-        rustudio_engine::theme::apply(&ctx);
+        roblox_editor_engine::theme::apply(&ctx);
         for width in [320.0_f32, 420.0, 560.0] {
             let mut text_max_x = 0.0_f32;
             let mut ctrl_min_x = f32::INFINITY;

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Sync rustudio-web with upstream rippelz/rustudio (https://github.com/rippelz/rustudio.git).
+# Sync roblox-editor-web with upstream rippelz/roblox-editor (https://github.com/rippelz/roblox-editor.git).
 #
 # Usage:
 #   ./scripts/sync-upstream.sh              # fetch + merge upstream/main + check wasm32
@@ -10,7 +10,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-UPSTREAM_URL="https://github.com/rippelz/rustudio.git"
+UPSTREAM_URL="https://github.com/rippelz/roblox-editor.git"
 if ! git remote get-url upstream >/dev/null 2>&1; then
     echo "Adding 'upstream' remote -> ${UPSTREAM_URL}"
     git remote add upstream "${UPSTREAM_URL}"
@@ -43,14 +43,14 @@ if ! git merge --no-edit "${TARGET}"; then
     git diff --name-only --diff-filter=U
     echo ""
     echo "Web/mobile adaptations live mostly in:"
-    echo "  - crates/rustudio-web/, web/, scripts/"
-    echo "  - src/wasm_stubs.rs, crates/rustudio-player/src/wasm_stubs.rs"
-    echo "  - src/mobile_ui.rs, crates/rustudio-core/src/studio_vfs.rs"
+    echo "  - crates/roblox-editor-web/, web/, scripts/"
+    echo "  - src/wasm_stubs.rs, crates/roblox-editor-player/src/wasm_stubs.rs"
+    echo "  - src/mobile_ui.rs, crates/roblox-editor-core/src/studio_vfs.rs"
     echo "Resolve conflicts, run 'git commit', then verify with:"
-    echo "  cargo check --target wasm32-unknown-unknown --manifest-path crates/rustudio-web/Cargo.toml"
+    echo "  cargo check --target wasm32-unknown-unknown --manifest-path crates/roblox-editor-web/Cargo.toml"
     exit 2
 fi
 
 echo "Checking wasm32-unknown-unknown build..."
-cargo check --target wasm32-unknown-unknown --manifest-path crates/rustudio-web/Cargo.toml
+cargo check --target wasm32-unknown-unknown --manifest-path crates/roblox-editor-web/Cargo.toml
 echo "Sync complete! Run ./scripts/build-web-release.sh when ready to rebuild web/dist."

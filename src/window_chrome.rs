@@ -1,13 +1,13 @@
 //! Integrated controls for the main desktop window only. Floating panels keep
 //! their native frames, as do player-only windows and the mobile layout.
 use egui::{pos2, vec2, Color32, Context, Rect, Sense, Stroke, Ui, ViewportCommand};
-use rustudio_engine::theme;
+use roblox_editor_engine::theme;
 
 pub fn enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
         cfg!(any(windows, target_os = "linux"))
-            && std::env::var_os("RUSTUDIO_NATIVE_TITLEBAR").is_none()
+            && std::env::var_os("ROBLOX_EDITOR_NATIVE_TITLEBAR").is_none()
     })
 }
 

@@ -1,4 +1,4 @@
-//! Project folders: rustudio opens a game's Rojo / Argon project directly
+//! Project folders: Roblox editor opens a game's Rojo / Argon project directly
 //! (no server, no plugin). The `*.project.json` tree and the files it maps
 //! are read the way Argon reads them (its default sync rules, in order —
 //! argon-rbx/argon src/constants.rs — which are Rojo 7's conventions plus a
@@ -23,7 +23,7 @@
 //! there, else an empty DataModel.
 //!
 //! Files are the truth: a watcher (`notify`) applies changes on disk to the
-//! open place (src/project_sync.rs), and edits in rustudio are written back
+//! open place (src/project_sync.rs), and edits in Roblox editor are written back
 //! to the file each synced instance came from.
 
 use std::collections::{BTreeMap, HashMap};
@@ -33,8 +33,8 @@ use rbx_dom_weak::types::{Ref, Variant};
 use rbx_dom_weak::{ustr, InstanceBuilder, WeakDom};
 use serde_json::Value as J;
 
-use rustudio_core::doc::Document;
-use rustudio_core::project_values::resolve;
+use roblox_editor_core::doc::Document;
+use roblox_editor_core::project_values::resolve;
 
 /// Script, value and model file kinds (the middleware Argon picks).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,7 +115,7 @@ pub type Warnings = Vec<String>;
 /// A service by the reflection database, or one of the two player-script
 /// containers Argon and Rojo also infer from the name (Argon util.rs).
 pub fn is_service(name: &str) -> bool {
-    rustudio_core::doc::db()
+    roblox_editor_core::doc::db()
         .classes
         .get(name)
         .is_some_and(|c| c.tags.contains(&rbx_reflection::ClassTag::Service))
@@ -579,7 +579,7 @@ impl<'a> Reader<'a> {
             let inside = self.inside(&full);
             if !inside {
                 self.warnings
-                    .push(format!("{}: $path {} is outside the project's repository (Studio Settings > rustudio > Projects allows it)", project.display(), full.display()));
+                    .push(format!("{}: $path {} is outside the project's repository (Studio Settings > Roblox editor > Projects allows it)", project.display(), full.display()));
             }
             match inside.then(|| self.snapshot(&full)).flatten() {
                 Some(mut ps) => {
@@ -658,13 +658,13 @@ pub fn clean(p: &Path) -> PathBuf {
 
 /// The folder a project's paths must stay inside: the git repository that
 /// holds the project folder (a `.git` folder or file in it or an ancestor),
-/// else the project folder itself. `None` when Studio Settings > rustudio >
-/// Projects lets project files reach anywhere (`RUSTUDIO_PROJECT_ANY_PATH`).
+/// else the project folder itself. `None` when Studio Settings > Roblox editor >
+/// Projects lets project files reach anywhere (`ROBLOX_EDITOR_PROJECT_ANY_PATH`).
 /// The repository, not the folder, so a test project in `tests/ui/x/` can
 /// map `../../../src` (as Rojo allows) while a downloaded project still
 /// can't reach `~/.ssh`.
 pub fn bound(root: &Path) -> Option<PathBuf> {
-    if rustudio_core::rustudio_settings::project_any_path() {
+    if roblox_editor_core::roblox_editor_settings::project_any_path() {
         return None;
     }
     Some(repo_root(root))

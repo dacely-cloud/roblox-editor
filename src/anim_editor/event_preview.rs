@@ -2,7 +2,7 @@
 //! Roblox marker names and parameters, independent of the preview targets.
 use super::model::{Events, Tick};
 use rbx_dom_weak::types::Ref;
-use rustudio_core::doc::Document;
+use roblox_editor_core::doc::Document;
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Copy, PartialEq)]

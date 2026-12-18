@@ -22,7 +22,7 @@ for _,method in ipairs({'Connect','Once'}) do
 end
 out('EXTRA_DONE')
 '''
-# Avoid captured direct calls in rustudio after the full corpus crashed.
+# Avoid captured direct calls in Roblox editor after the full corpus crashed.
 (p/'extras.luau').write_text(s)
 for side,parent in [('client','game:GetService("Players").LocalPlayer:WaitForChild("PlayerScripts")'),('server','game:GetService("ServerScriptService")')]:
  safe='\n'.join(l for l in s.splitlines() if '.index.direct.' not in l)

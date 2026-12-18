@@ -1,8 +1,8 @@
 //! Local Auto-Recovery (autosave) for unsaved places and models.
 //!
 //! Periodically snapshots dirty documents into a dedicated AutoSaves folder
-//! (`$XDG_STATE_HOME/rustudio/AutoSaves` on Linux, `Application Support/rustudio/AutoSaves`
-//! on macOS, `%LOCALAPPDATA%\rustudio\AutoSaves` on Windows, or `RUSTUDIO_AUTOSAVE_DIR`)
+//! (`$XDG_STATE_HOME/roblox-editor/AutoSaves` on Linux, `Application Support/roblox-editor/AutoSaves`
+//! on macOS, `%LOCALAPPDATA%\Roblox editor\AutoSaves` on Windows, or `ROBLOX_EDITOR_AUTOSAVE_DIR`)
 //! without ever silently overwriting the user's working `.rbxl` / `.rbxlx` file.
 //!
 //! Design properties:
@@ -30,10 +30,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use egui::RichText;
-use rustudio_account::CloudOrigin;
-use rustudio_core::doc::{DocKind, Document};
-use rustudio_core::time::{Duration, Instant};
-use rustudio_engine::theme;
+use roblox_editor_account::CloudOrigin;
+use roblox_editor_core::doc::{DocKind, Document};
+use roblox_editor_core::time::{Duration, Instant};
+use roblox_editor_engine::theme;
 use serde::{Deserialize, Serialize};
 
 use crate::app::{Editor, Harness, PendingAction};
@@ -374,32 +374,32 @@ impl AutoSaveState {
 }
 
 /// Whether local autosave is active for this run (plain interactive runs,
-/// or explicitly opted in with `RUSTUDIO_AUTOSAVE_DIR`; disabled by
-/// `RUSTUDIO_NO_AUTOSAVE=1`).
+/// or explicitly opted in with `ROBLOX_EDITOR_AUTOSAVE_DIR`; disabled by
+/// `ROBLOX_EDITOR_NO_AUTOSAVE=1`).
 pub fn is_enabled_for_run(harness: &Harness) -> bool {
     if cfg!(target_arch = "wasm32") {
         return false;
     }
-    if std::env::var_os("RUSTUDIO_NO_AUTOSAVE").is_some() {
+    if std::env::var_os("ROBLOX_EDITOR_NO_AUTOSAVE").is_some() {
         return false;
     }
-    if std::env::var_os("RUSTUDIO_AUTOSAVE_DIR").is_some_and(|v| !v.is_empty()) {
+    if std::env::var_os("ROBLOX_EDITOR_AUTOSAVE_DIR").is_some_and(|v| !v.is_empty()) {
         return true;
     }
-    harness.plain() && std::env::var_os("RUSTUDIO_NO_LAYOUT").is_none()
+    harness.plain() && std::env::var_os("ROBLOX_EDITOR_NO_LAYOUT").is_none()
 }
 
 /// Directory holding local Auto-Recovery `.rbxl` / `.rbxm` files.
 pub fn autosave_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("RUSTUDIO_AUTOSAVE_DIR").filter(|v| !v.is_empty()) {
+    if let Some(dir) = std::env::var_os("ROBLOX_EDITOR_AUTOSAVE_DIR").filter(|v| !v.is_empty()) {
         return PathBuf::from(dir);
     }
-    rustudio_core::paths::state().join("rustudio").join("AutoSaves")
+    roblox_editor_core::paths::state().join("roblox-editor").join("AutoSaves")
 }
 
-/// Effective autosave interval from Studio Settings (or `RUSTUDIO_AUTOSAVE_INTERVAL_SECS` override).
+/// Effective autosave interval from Studio Settings (or `ROBLOX_EDITOR_AUTOSAVE_INTERVAL_SECS` override).
 pub fn autosave_interval() -> Duration {
-    if let Ok(raw) = std::env::var("RUSTUDIO_AUTOSAVE_INTERVAL_SECS") {
+    if let Ok(raw) = std::env::var("ROBLOX_EDITOR_AUTOSAVE_INTERVAL_SECS") {
         if let Ok(secs) = raw.trim().parse::<u64>() {
             if secs > 0 {
                 return Duration::from_secs(secs);
@@ -413,8 +413,8 @@ pub fn autosave_interval() -> Duration {
 /// Opens the AutoSaves folder in the system file manager.
 pub fn open_folder(dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
-    if std::env::var_os("RUSTUDIO_NO_OPEN").is_none() {
-        rustudio_core::platform::open_path(dir)?;
+    if std::env::var_os("ROBLOX_EDITOR_NO_OPEN").is_none() {
+        roblox_editor_core::platform::open_path(dir)?;
     }
     Ok(())
 }
@@ -483,7 +483,7 @@ impl Editor {
                         self.autosave.dirty_since = None;
                         self.autosave.active_entry = Some(outcome.meta.clone());
                         log::info!(
-                            target: "rustudio::autosave",
+                            target: "roblox_editor::autosave",
                             "Auto-saved '{}' ({} bytes, {} instances) to {}",
                             outcome.meta.title,
                             outcome.meta.byte_size,
@@ -504,7 +504,7 @@ impl Editor {
                         let _ = std::fs::remove_file(&outcome.data_path);
                         let _ = std::fs::remove_file(&outcome.meta_path);
                         if still_relevant {
-                            log::warn!(target: "rustudio::autosave", "Auto-save failed: {err}");
+                            log::warn!(target: "roblox_editor::autosave", "Auto-save failed: {err}");
                             self.warn(format!("Auto-Recovery save failed: {err}"));
                             self.autosave.last_error = Some(err);
                             self.autosave.dirty_since = Some(Instant::now());
@@ -649,7 +649,7 @@ impl Editor {
     #[cfg(not(target_arch = "wasm32"))]
     fn prepare_autosave_snapshot(
         &mut self,
-    ) -> Option<(rustudio_core::doc::SaveSnapshot, RecoveryMeta, PathBuf, PathBuf)> {
+    ) -> Option<(roblox_editor_core::doc::SaveSnapshot, RecoveryMeta, PathBuf, PathBuf)> {
         self.game.sync_camera_to_doc();
         let snapshot = self.with_restored_anim_pose(|ed| ed.game.doc.save_snapshot_async());
         let doc = &self.game.doc;
@@ -714,7 +714,7 @@ impl Editor {
         let dp_clone = data_path.clone();
         let mp_clone = m_path.clone();
         let spawned = std::thread::Builder::new()
-            .name("rustudio-autosave".into())
+            .name("roblox-editor-autosave".into())
             .spawn(move || {
                 let res = write_autosave_save_snapshot(snapshot, meta.clone(), &dp_clone, &mp_clone);
                 let outcome = match res {
@@ -1195,7 +1195,7 @@ impl Editor {
                                         egui::vec2(26.0, 26.0),
                                         egui::Sense::hover(),
                                     );
-                                    rustudio_engine::ti::paint(ui.painter(), ir, ic, col);
+                                    roblox_editor_engine::ti::paint(ui.painter(), ir, ic, col);
                                     ui.label(
                                         RichText::new("No Auto-Recovery files right now")
                                             .size(13.5)
@@ -1276,11 +1276,11 @@ impl Editor {
                                                 recover_disabled_tip: if entry.is_current_session {
                                                     "This is the auto-save for the currently open place"
                                                 } else {
-                                                    "In use by another running Rustudio window"
+                                                    "In use by another running Roblox editor window"
                                                 },
                                                 delete_label: "Remove",
                                                 delete_tip: if locked {
-                                                    "In use by another running Rustudio window"
+                                                    "In use by another running Roblox editor window"
                                                 } else {
                                                     "Delete auto-save file"
                                                 },
@@ -1707,7 +1707,7 @@ fn now_unix_secs() -> u64 {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn write_autosave_save_snapshot(
-    snapshot: rustudio_core::doc::SaveSnapshot,
+    snapshot: roblox_editor_core::doc::SaveSnapshot,
     mut meta: RecoveryMeta,
     data_path: &Path,
     m_path: &Path,
@@ -1736,7 +1736,7 @@ pub fn write_autosave_snapshot(
 #[cfg(not(target_arch = "wasm32"))]
 fn encode_recovery(dom: &rbx_dom_weak::WeakDom, roots: &[rbx_dom_weak::types::Ref]) -> Result<Vec<u8>, String> {
     let mut bytes = Vec::new();
-    rustudio_core::doc::local_to_writer(dom, roots, false, &mut bytes)
+    roblox_editor_core::doc::local_to_writer(dom, roots, false, &mut bytes)
         .map_err(|e| format!("encode error: {e}"))?;
     Ok(bytes)
 }
@@ -1870,7 +1870,7 @@ fn clean_stale_temps(dir: &Path) {
             .split('-')
             .next()
             .and_then(|p| p.parse::<u32>().ok())
-            .is_some_and(|pid| pid != std::process::id() && !rustudio_core::platform::process_alive(pid));
+            .is_some_and(|pid| pid != std::process::id() && !roblox_editor_core::platform::process_alive(pid));
         let old = entry
             .metadata()
             .and_then(|m| m.modified())
@@ -1927,7 +1927,7 @@ pub fn scan_and_clean_dir(root: &Path, current_active_id: Option<&str>) -> Vec<R
                 continue;
             }
             let is_current_session = current_active_id == Some(meta.id.as_str());
-            let owner_alive = is_current_session || rustudio_core::platform::process_alive(meta.pid);
+            let owner_alive = is_current_session || roblox_editor_core::platform::process_alive(meta.pid);
 
             // Prune expired dismissed entries whose owner is dead.
             if meta.dismissed
@@ -2102,7 +2102,7 @@ mod tests {
     fn temp_dir(tag: &str) -> PathBuf {
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "rustudio_autosave_test_{tag}_{}_{seq}",
+            "roblox_editor_autosave_test_{tag}_{}_{seq}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);

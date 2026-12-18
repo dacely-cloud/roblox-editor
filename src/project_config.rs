@@ -4,7 +4,7 @@
 //!   exclude, suffix}` or Argon's `{type, pattern, childPattern, exclude,
 //!   suffix}`), `emitLegacyScripts`, `globIgnorePaths` / `ignoreGlobs`;
 //! - `argon.toml` beside it (`lua_extension`, `line_endings`, `move_to_bin`);
-//! - `rustudio.toml` beside it (read last, so it wins): the same choices plus
+//! - `roblox-editor.toml` beside it (read last, so it wins): the same choices plus
 //!   the sourcemap.
 //!
 //! Custom sync rules are tried before the default ones (src/project.rs
@@ -161,7 +161,7 @@ impl ProjectConfig {
                 None => warnings.push(format!("syncRules: can't read {r}")),
             }
         }
-        for (name, ours) in [("argon.toml", false), ("rustudio.toml", true)] {
+        for (name, ours) in [("argon.toml", false), ("roblox-editor.toml", true)] {
             let p = root.join(name);
             let Ok(text) = std::fs::read_to_string(&p) else { continue };
             match text.parse::<toml::Table>() {
@@ -210,7 +210,7 @@ impl ProjectConfig {
         }
     }
 
-    /// Saves the settings: rustudio.toml, and the shared keys into the
+    /// Saves the settings: roblox-editor.toml, and the shared keys into the
     /// project file (keeping its other keys and its formatting style).
     pub fn save(&self, project_file: &Path) -> Result<(), String> {
         let lua = match self.lua_ext {
@@ -224,7 +224,7 @@ impl ProjectConfig {
             LineEndings::Crlf => "crlf",
         };
         let toml = format!(
-            "# rustudio project settings (Project Settings… writes this file)\n\
+            "# Roblox editor project settings (Project Settings… writes this file)\n\
              lua_extension = \"{lua}\"   # auto | luau | lua\n\
              line_endings = \"{le}\"     # keep | lf | crlf\n\
              trash = {}                # deleted instances' files go to the trash (false: deleted)\n\n\
@@ -237,7 +237,7 @@ impl ProjectConfig {
             toml::Value::String(self.sourcemap_path.clone()),
             self.sourcemap_non_scripts
         );
-        let rt = self.root.join("rustudio.toml");
+        let rt = self.root.join("roblox-editor.toml");
         std::fs::write(&rt, toml).map_err(|e| format!("{}: {e}", rt.display()))?;
 
         let old = std::fs::read(project_file).map_err(|e| format!("{}: {e}", project_file.display()))?;

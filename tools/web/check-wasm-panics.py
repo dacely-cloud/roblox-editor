@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Static guard against common wasm32 runtime panics in shared Rustudio crates.
+"""Static guard against common wasm32 runtime panics in shared Roblox editor crates.
 
 `std::time::Instant::now()` and `std::thread::spawn` compile cleanly for
 `wasm32-unknown-unknown` in Rust's standard library, then panic unconditionally
-at runtime in the browser. Shared crates should use `rustudio_core::time::Instant`
-and `rustudio_core::task::spawn_named` (or guard native-only code with
+at runtime in the browser. Shared crates should use `roblox_editor_core::time::Instant`
+and `roblox_editor_core::task::spawn_named` (or guard native-only code with
 `#[cfg(not(target_arch = "wasm32"))]`).
 
-This script checks crates compiled into `rustudio-web` for obvious unguarded
+This script checks crates compiled into `roblox-editor-web` for obvious unguarded
 `std::time::Instant` imports/calls and reports any findings.
 """
 
@@ -24,25 +24,25 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
 # declaration or top of file) are skipped.
 WASM_DIRS = [
     "src",
-    "crates/rustudio-web/src",
-    "crates/rustudio-core/src",
-    "crates/rustudio-render/src",
-    "crates/rustudio-engine/src",
-    "crates/rustudio-physics/src",
-    "crates/rustudio-player/src",
-    "crates/rustudio-profiler-ui/src",
+    "crates/roblox-editor-web/src",
+    "crates/roblox-editor-core/src",
+    "crates/roblox-editor-render/src",
+    "crates/roblox-editor-engine/src",
+    "crates/roblox-editor-physics/src",
+    "crates/roblox-editor-player/src",
+    "crates/roblox-editor-profiler-ui/src",
 ]
 
 # Files or directory prefixes known to be native-only (only included under
 # `#[cfg(not(target_arch = "wasm32"))]`) or intentional wasm32 wrapper definitions.
 ALLOWED_FILES = {
-    "crates/rustudio-core/src/time.rs",
-    "crates/rustudio-core/src/task.rs",
-    "crates/rustudio-core/src/bench.rs",
-    "crates/rustudio-core/src/studio_content.rs",
-    "crates/rustudio-core/src/file_sync.rs",
-    "crates/rustudio-render/src/render_thread.rs",
-    "crates/rustudio-player/src/app.rs",
+    "crates/roblox-editor-core/src/time.rs",
+    "crates/roblox-editor-core/src/task.rs",
+    "crates/roblox-editor-core/src/bench.rs",
+    "crates/roblox-editor-core/src/studio_content.rs",
+    "crates/roblox-editor-core/src/file_sync.rs",
+    "crates/roblox-editor-render/src/render_thread.rs",
+    "crates/roblox-editor-player/src/app.rs",
     "src/update.rs",
     "src/macos.rs",
     "src/cloud_ui.rs",
@@ -68,11 +68,11 @@ ALLOWED_FILES = {
     "src/toolbox/insert.rs",
     "src/plugin_store/watcher.rs",
     "src/plugin_host/tests_webstream.rs",
-    "crates/rustudio-core/src/android_telemetry.rs",
-    "crates/rustudio-core/src/core_scripts.rs",
-    "crates/rustudio-engine/src/audio.rs",
-    "crates/rustudio-engine/src/domains/services_stream.rs",
-    "crates/rustudio-player/src/offscreen.rs",
+    "crates/roblox-editor-core/src/android_telemetry.rs",
+    "crates/roblox-editor-core/src/core_scripts.rs",
+    "crates/roblox-editor-engine/src/audio.rs",
+    "crates/roblox-editor-engine/src/domains/services_stream.rs",
+    "crates/roblox-editor-player/src/offscreen.rs",
 }
 
 ALLOWED_PREFIXES = (
@@ -135,7 +135,7 @@ def main() -> int:
 
     if hits:
         print(
-            "Found unguarded std::time::Instant/SystemTime in wasm32-compiled crates (use rustudio_core::time):",
+            "Found unguarded std::time::Instant/SystemTime in wasm32-compiled crates (use roblox_editor_core::time):",
             file=sys.stderr,
         )
         for h in hits:

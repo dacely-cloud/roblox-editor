@@ -131,7 +131,7 @@ static bool isengineat(lua_State* L, int idx)
     return o && ttisfunction(o) && luaG_isengine(clvalue(o));
 }
 
-// rustudio: the host's own globals table is never handed to a script. Threads
+// Roblox editor: the host's own globals table is never handed to a script. Threads
 // keep it as their globals (the host reads it from whichever thread runs), so
 // where getfenv would answer it, it answers the environment of the nearest
 // script (non-engine Lua) frame, else registry "rs_public_env".
@@ -159,7 +159,7 @@ static void publicenv(lua_State* L)
         lua_pop(L, 1);
 }
 
-// rustudio: getfenv(0) is the thread's environment as Roblox gives it: the
+// Roblox editor: getfenv(0) is the thread's environment as Roblox gives it: the
 // script whose code the thread runs (a ModuleScript while it is being
 // required, even from a helper another script defined: Moon Animator's
 // loader writes `getfenv(0).super`; measured in Studio,
@@ -216,7 +216,7 @@ static bool threadenv(lua_State* L)
     return true;
 }
 
-// rustudio: read the running thread's Roblox-visible getfenv(0) without
+// Roblox editor: read the running thread's Roblox-visible getfenv(0) without
 // clearing safeenv (used by RBXScriptSignal:Connect to inherit the
 // connecting thread's environment).
 int lua_rsthreadenv(lua_State* L)
@@ -250,7 +250,7 @@ static int luaB_setfenv(lua_State* L)
     lua_setsafeenv(L, -1, false);
     if (lua_isnumber(L, 1) && lua_tonumber(L, 1) == 0)
     {
-        // rustudio: the environment getfenv(0) reads (threadenv) and the
+        // Roblox editor: the environment getfenv(0) reads (threadenv) and the
         // threads this one makes inherit; the thread keeps the host globals
         lua_getfield(L, LUA_REGISTRYINDEX, "rs_thread_envs");
         if (lua_istable(L, -1))

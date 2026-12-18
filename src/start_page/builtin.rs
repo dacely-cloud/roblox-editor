@@ -1,7 +1,7 @@
-//! Studio's generic templates as rustudio builds them offline: generated
+//! Studio's generic templates as Roblox editor builds them offline: generated
 //! by `start_page::tests::generate_builtin_templates` from the DataModels
 //! Studio holds after opening each template place (offline Studio, File >
-//! Save to File As). Only the values rustudio's class defaults don't give
+//! Save to File As). Only the values Roblox editor's class defaults don't give
 //! are listed. Regenerate rather than edit.
 
 use super::templates::{Inst, Patch, V::*};

@@ -1,4 +1,4 @@
-//! Native Animation Editor integrated into Rustudio's dockable panel system
+//! Native Animation Editor integrated into Roblox editor's dockable panel system
 //! and 3D viewport.
 
 pub mod constants;

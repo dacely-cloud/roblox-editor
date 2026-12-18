@@ -145,7 +145,7 @@ impl<T> EventLoopBuilderExtAndroid for EventLoopBuilder<T> {
     }
 }
 
-/// rustudio: suppresses synthetic `MouseInput::Released` and `CursorMoved` on
+/// Roblox editor: suppresses synthetic `MouseInput::Released` and `CursorMoved` on
 /// `MotionAction::Cancel` while Android `View.requestPointerCapture()` is
 /// handing an in-progress mouse drag off to `OnCapturedPointerListener`.
 pub fn set_pointer_capture_active(active: bool) {

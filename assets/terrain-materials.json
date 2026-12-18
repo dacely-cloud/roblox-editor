@@ -1,5 +1,5 @@
 {
- "about": "Studio's terrain material tables, from the fast flags FStringTerrainMaterialTablePre2022, FStringTerrainMaterialTable2022 and FStringTerrainColorTable in an offline Studio's settings snapshot (~/.local/share/rustudio/mock/StudioAppSettings.json, Studio 0.744, round 21); material order = SmoothGrid slots",
+ "about": "Studio's terrain material tables, from the fast flags FStringTerrainMaterialTablePre2022, FStringTerrainMaterialTable2022 and FStringTerrainColorTable in an offline Studio's settings snapshot (~/.local/share/roblox-editor/mock/StudioAppSettings.json, Studio 0.744, round 21); material order = SmoothGrid slots",
  "pre2022": [
   {
    "name": "Air"

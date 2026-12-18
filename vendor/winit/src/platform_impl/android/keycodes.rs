@@ -227,7 +227,7 @@ pub fn to_logical(key_char: Option<KeyMapChar>, keycode: Keycode) -> Key {
     let native = NativeKey::Android(keycode.into());
 
     match key_char {
-        // rustudio: ignore ASCII/Unicode control characters (e.g. Ctrl+D -> '\u{0004}',
+        // Roblox editor: ignore ASCII/Unicode control characters (e.g. Ctrl+D -> '\u{0004}',
         // Enter -> '\n', Tab -> '\t') so the keycode fallback produces the proper
         // letter or NamedKey.
         Some(KeyMapChar::Unicode(c)) if !c.is_control() => {

@@ -1,4 +1,4 @@
-//! 1:1 N-dimensional Visvalingam-Whyatt keyframe reduction for Rustudio's native
+//! 1:1 N-dimensional Visvalingam-Whyatt keyframe reduction for Roblox editor's native
 //! `AnimationClipEditor` (derived from `Util/KeyframeReduction/MinHeap`,
 //! `Util/KeyframeReduction/Triangle`,
 //! `Util/KeyframeReduction/VisvalingamWhyatt`, and
@@ -533,7 +533,7 @@ pub fn build_reduced_animation(
 mod tests {
     use super::*;
     use crate::anim_editor::model::{Keyframe, KeyframeValue, RotationOrder};
-    use rustudio_core::math::Xform;
+    use roblox_editor_core::math::Xform;
 
     #[test]
     fn test_min_heap_push_pop_and_intrusive_remove() {

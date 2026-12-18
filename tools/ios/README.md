@@ -1,13 +1,13 @@
-# Build Rustudio for iPhone and iPad
+# Build Roblox editor for iPhone and iPad
 
-From the Rustudio app repository on Linux, run
+From the Roblox editor app repository on Linux, run
 
 ```bash
 ./tools/ios/bundle-linux.sh
 ```
 
 The script prints the absolute path and SHA-256 of
-`target/ios-linux/Rustudio-<version>-ios-arm64-unsigned.ipa`.
+`target/ios-linux/Roblox editor-<version>-ios-arm64-unsigned.ipa`.
 It builds the current working tree, including local edits. A successful rebuild
 replaces that version's IPA. It leaves any copies in Downloads alone.
 
@@ -24,7 +24,7 @@ needed. The Linux package uses the system launch screen. The macOS build
 uses the storyboard in this directory.
 
 Set `IOS_BUILD_NUMBER` or `IOS_BUNDLE_ID` to override the defaults of `1` and
-`io.github.rippelz.rustudio`. For example, run
+`io.github.rippelz.robloxeditor`. For example, run
 
 ```bash
 IOS_BUILD_NUMBER=2 ./tools/ios/bundle-linux.sh
@@ -66,7 +66,7 @@ For the macOS workflow run `./tools/ios/bundle.sh` for an IPA or
 ## Optional XTool Mobile project
 
 Run `./tools/ios/bundle-linux.sh --xtool-mobile` to also write
-`target/ios-linux/Rustudio-<version>-xtool-mobile.zip`. Extract the ZIP
+`target/ios-linux/Roblox editor-<version>-xtool-mobile.zip`. Extract the ZIP
 and open the folder containing `xtool-mobile.json` in
 [XTool Mobile](https://github.com/hazerbvisor/xtool-ipadOS-port/blob/a75d464e0d5e80d47c9086bc243d527d5e0c2b9c/docs/mobile-project-builds.md).
 The folder includes the Swift and Objective-C sources, a prebuilt Rust

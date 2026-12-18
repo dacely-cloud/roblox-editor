@@ -1,6 +1,6 @@
-# Rustudio Built-in Plugins Roadmap & Inventory
+# Roblox editor Built-in Plugins Roadmap & Inventory
 
-Status of Rustudio's modular built-in plugin suite (**Luau / Vide** in [`plugins/`](../plugins/) and **Native Rust** in [`src/plugin_host/builtin_suite.rs`](../src/plugin_host/builtin_suite.rs)) compared against Roblox Studio's built-in plugins cataloged in [`src/plugin_host/builtin_lazy.rs`](../src/plugin_host/builtin_lazy.rs).
+Status of Roblox editor's modular built-in plugin suite (**Luau / Vide** in [`plugins/`](../plugins/) and **Native Rust** in [`src/plugin_host/builtin_suite.rs`](../src/plugin_host/builtin_suite.rs)) compared against Roblox Studio's built-in plugins cataloged in [`src/plugin_host/builtin_lazy.rs`](../src/plugin_host/builtin_lazy.rs).
 
 ---
 
@@ -26,16 +26,16 @@ Status of Rustudio's modular built-in plugin suite (**Luau / Vide** in [`plugins
 - [x] **Wind Control** (`plugins/WindControl`) — Translucent viewport HUD with live 3D `windhose.rbxm` windsock, compass drag, speed/yaw/pitch controls, and `Workspace.GlobalWind` sync.
 
 ### Native Rust (`src/plugin_host/builtin_suite.rs` & `src/device_sim/`) — 10
-- [x] **Animation Editor** (`rustudio_AnimationEditor`)
-- [x] **Command Bar** (`rustudio_CommandBar`)
+- [x] **Animation Editor** (`roblox_editor_AnimationEditor`)
+- [x] **Command Bar** (`roblox_editor_CommandBar`)
 - [x] **Device Simulator & Controller Emulator** (`src/device_sim/`, contributed by Str8Anonymous in PR #52) — Studio 0.748 43-device presets, safe-area insets, frames, touch/pinch/rotate/swipe emulation, and virtual Gamepad1 controller.
-- [x] **Toolbox** (`rustudio_Toolbox`)
-- [x] **Terrain Editor** (`rustudio_TerrainEditor`)
-- [x] **Asset Manager** (`rustudio_AssetManager`)
-- [x] **Character / Rig Builder** (`rustudio_RigBuilder`)
-- [x] **View Selector** (`rustudio_ViewSelector`)
-- [x] **Material Picker** (`rustudio_MaterialPicker`)
-- [x] **Viewport Draggers** (`rustudio_Draggers`)
+- [x] **Toolbox** (`roblox_editor_Toolbox`)
+- [x] **Terrain Editor** (`roblox_editor_TerrainEditor`)
+- [x] **Asset Manager** (`roblox_editor_AssetManager`)
+- [x] **Character / Rig Builder** (`roblox_editor_RigBuilder`)
+- [x] **View Selector** (`roblox_editor_ViewSelector`)
+- [x] **Material Picker** (`roblox_editor_MaterialPicker`)
+- [x] **Viewport Draggers** (`roblox_editor_Draggers`)
 
 *(Also implemented natively inside the editor shell: Experience/Game Settings, Publish to Roblox, Collaborate, Constraint insertion, and 3D Asset Import.)*
 

@@ -399,12 +399,12 @@ pub struct NarrowPhase {
     solver_graph_epoch: u32,
     #[cfg_attr(feature = "serde-serialize", serde(skip))]
     contact_epoch: u64,
-    /// (rustudio) Keep the manifolds of a pair whose two collider poses are bit-identical
+    /// (Roblox editor) Keep the manifolds of a pair whose two collider poses are bit-identical
     /// to its last full update instead of recomputing them (an external solver that
     /// steps some bodies only every few ticks). Off: upstream's behaviour.
     #[cfg_attr(feature = "serde-serialize", serde(skip))]
     pub skip_unmoved_pairs: bool,
-    /// (rustudio) Before computing the manifold of a contact-free cylinder pair, test a
+    /// (Roblox editor) Before computing the manifold of a contact-free cylinder pair, test a
     /// few conservative separating axes and keep the empty manifold when one separates
     /// them by more than the prediction distance.
     #[cfg_attr(feature = "serde-serialize", serde(skip))]

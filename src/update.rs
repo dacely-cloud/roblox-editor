@@ -1,25 +1,28 @@
-//! Update notice: on every start, rustudio asks GitHub for the latest
-//! release. When it is newer than this build, a small notice at the top
+//! Update notice: on every start, the Roblox editor asks the release feed named by
+//! `ROBLOX_EDITOR_UPDATE_URL` for the latest release; without one there is no
+//! automatic check. When it is newer than this build, a small notice at the top
 //! right offers it. Update downloads this platform's file, checks it against
 //! the release's SHA256SUMS, puts it in place of the running copy and asks
 //! for a restart. A build from source (running out of a cargo `target`
 //! folder) gets `git pull` instructions instead. Dismissing the notice hides
-//! it for 12 hours. `RUSTUDIO_NO_UPDATE_CHECK=1` turns the check off;
-//! `RUSTUDIO_UPDATE_URL` points it at another release feed (for testing).
+//! it for 12 hours. `ROBLOX_EDITOR_NO_UPDATE_CHECK=1` turns the check off.
 
-use rustudio_engine::theme;
+use roblox_editor_engine::theme;
 use egui::{Align2, RichText};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// GitHub's latest release: never a draft or a pre-release, so a stable
-/// build is only ever offered stable releases.
-const FEED: &str = "https://api.github.com/repos/rustudio-org/rustudio/releases/latest";
-/// Android early-release beta manifest hosted on web.rustudio.org.
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
-const ANDROID_FEED: &str = "https://web.rustudio.org/android/latest.json";
+/// The release feed from `ROBLOX_EDITOR_UPDATE_URL`: a GitHub "latest release"
+/// API URL on desktop, or an Android beta manifest. There is no default feed.
+fn feed() -> Result<String, String> {
+    std::env::var("ROBLOX_EDITOR_UPDATE_URL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "No update feed is set (ROBLOX_EDITOR_UPDATE_URL).".to_string())
+}
 const SNOOZE: Duration = Duration::from_secs(12 * 3600);
 
 #[derive(Clone)]
@@ -138,10 +141,11 @@ pub enum Action {
 impl Updater {
     pub fn start() -> Self {
         let stage = Arc::new(Mutex::new(Stage::Checking { manual: false }));
-        // RUSTUDIO_NO_UPDATE_CHECK / RUSTUDIO_UI_SHOTS, or the rustudio option.
+        // ROBLOX_EDITOR_NO_UPDATE_CHECK / ROBLOX_EDITOR_UI_SHOTS, or the Roblox editor option.
         let off = cfg!(target_os = "ios")
-            || rustudio_core::offline::enabled()
-            || !rustudio_core::rustudio_settings::update_check();
+            || roblox_editor_core::offline::enabled()
+            || !roblox_editor_core::roblox_editor_settings::update_check()
+            || feed().is_err();
         if off {
             *stage.lock().unwrap() = Stage::Current;
         } else {
@@ -153,7 +157,7 @@ impl Updater {
     /// Manually checks for an update right now, clearing any active snooze and
     /// displaying checking / up-to-date / error feedback.
     pub fn check_now(&mut self) {
-        if cfg!(target_os = "ios") || rustudio_core::offline::enabled() {
+        if cfg!(target_os = "ios") || roblox_editor_core::offline::enabled() {
             return;
         }
         self.hidden = false;
@@ -187,7 +191,7 @@ impl Updater {
         let mut close = false;
         let ours = env!("CARGO_PKG_VERSION");
         let screen = ctx.content_rect();
-        let touch = rustudio_core::rustudio_settings::touch_device() || cfg!(target_os = "android");
+        let touch = roblox_editor_core::roblox_editor_settings::touch_device() || cfg!(target_os = "android");
         let portrait = screen.height() > screen.width();
         let width = if touch {
             (screen.width() - 24.0).clamp(260.0, 340.0)
@@ -230,7 +234,7 @@ impl Updater {
                         // Header: logo, title and subtitle, close.
                         let (title, subtitle) = match &stage {
                             Stage::Checking { .. } => ("Checking for updates…".to_string(), format!("Current version {ours}")),
-                            Stage::UpToDate(_) => ("You're up to date".to_string(), format!("Rustudio {ours} is the latest build.")),
+                            Stage::UpToDate(_) => ("You're up to date".to_string(), format!("Roblox editor {ours} is the latest build.")),
                             Stage::Available(r) => {
                                 let sub = if r.version_code > 0 && r.version == ours {
                                     format!("{ours} (build {})", r.version_code)
@@ -249,7 +253,7 @@ impl Updater {
                                 if cfg!(target_os = "android") {
                                     format!("Confirm Android's prompt to install {}.", r.version)
                                 } else {
-                                    format!("{} starts when rustudio restarts.", r.version)
+                                    format!("{} starts when Roblox editor restarts.", r.version)
                                 },
                             ),
                             Stage::Failed(..) => ("Update failed".to_string(), "Nothing was changed.".to_string()),
@@ -270,7 +274,7 @@ impl Updater {
                             });
                             if !matches!(stage, Stage::Downloading(_) | Stage::Checking { .. }) {
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                                    let x = ui.add(egui::Button::new(rustudio_engine::ti::text("x", 12.0).color(theme::text_dim())).frame(false));
+                                    let x = ui.add(egui::Button::new(roblox_editor_engine::ti::text("x", 12.0).color(theme::text_dim())).frame(false));
                                     let tip = if matches!(stage, Stage::Available(_)) { "Hide for 12 hours" } else { "Close" };
                                     if x.on_hover_text(tip).clicked() {
                                         close = true;
@@ -414,7 +418,7 @@ impl Updater {
                 #[cfg(target_os = "android")]
                 {
                     let next = match download_android_apk(&r, &progress) {
-                        Ok(apk_path) => match rustudio_core::android_ffi::install_apk(&apk_path) {
+                        Ok(apk_path) => match roblox_editor_core::android_ffi::install_apk(&apk_path) {
                             Ok(()) => Stage::Installed(r, Some(apk_path)),
                             Err(e) if e == "PERMISSION_REQUIRED" => Stage::NeedPermission(r, apk_path),
                             Err(e) => Stage::Failed(r, e),
@@ -445,7 +449,7 @@ impl Updater {
             std::thread::Builder::new()
                 .name("update apk install".into())
                 .spawn(move || {
-                    let next = match rustudio_core::android_ffi::install_apk(&apk_path) {
+                    let next = match roblox_editor_core::android_ffi::install_apk(&apk_path) {
                         Ok(()) => Stage::Installed(r, Some(apk_path)),
                         Err(e) if e == "PERMISSION_REQUIRED" => Stage::NeedPermission(r, apk_path),
                         Err(e) => Stage::Failed(r, e),
@@ -490,10 +494,10 @@ fn spawn_check(stage: Arc<Mutex<Stage>>, manual: bool) {
 }
 
 fn agent() -> ureq::Agent {
-    rustudio_account::http::agent_with_config(
+    roblox_editor_account::http::agent_with_config(
         ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(600)))
-            .user_agent(concat!("rustudio/", env!("CARGO_PKG_VERSION")))
+            .user_agent(concat!("roblox-editor/", env!("CARGO_PKG_VERSION")))
             .build(),
     )
 }
@@ -525,7 +529,7 @@ fn download(url: &str, progress: &Progress) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// A release version that orders like semver for the tags rustudio uses:
+/// A release version that orders like semver for the tags Roblox editor uses:
 /// `0.3.3-alpha.1 < 0.3.3-beta.1 < 0.3.3-rc.1 < 0.3.3`. A pre-release
 /// sorts below its own release, so someone on an alpha is offered the
 /// stable version once it is out. Build metadata (`+...`) is ignored.
@@ -587,13 +591,13 @@ fn check() -> Result<Option<Release>, String> {
     }
     #[cfg(not(target_os = "android"))]
     {
-        let url = std::env::var("RUSTUDIO_UPDATE_URL").unwrap_or_else(|_| FEED.into());
+        let url = feed()?;
         let feed: serde_json::Value = serde_json::from_slice(&get(&url)?).map_err(|e| format!("{url}: {e}"))?;
         let tag = feed["tag_name"].as_str().ok_or("release without tag_name")?;
         let (Some(latest), Some(ours)) = (version_of(tag), version_of(env!("CARGO_PKG_VERSION"))) else {
             return Err(format!("can't compare versions {tag} and {}", env!("CARGO_PKG_VERSION")));
         };
-        // A feed that does list a pre-release (RUSTUDIO_UPDATE_URL) offers it
+        // A feed that does list a pre-release (ROBLOX_EDITOR_UPDATE_URL) offers it
         // only to someone already on a pre-release.
         let stable = ours.pre == (3, 0);
         if latest <= ours || (stable && feed["prerelease"].as_bool() == Some(true)) {
@@ -611,7 +615,7 @@ fn check() -> Result<Option<Release>, String> {
         let sums = assets.iter().find(|(n, _)| n == "SHA256SUMS").map(|(_, u)| u.clone());
         Ok(Some(Release {
             version: tag.trim_start_matches('v').to_string(),
-            page: feed["html_url"].as_str().unwrap_or("https://github.com/rustudio-org/rustudio/releases").to_string(),
+            page: feed["html_url"].as_str().unwrap_or(&url).to_string(),
             version_code: 0,
             notes: None,
             asset,
@@ -623,12 +627,12 @@ fn check() -> Result<Option<Release>, String> {
 
 #[cfg(target_os = "android")]
 fn check_android() -> Result<Option<Release>, String> {
-    let url = std::env::var("RUSTUDIO_UPDATE_URL").unwrap_or_else(|_| ANDROID_FEED.into());
+    let url = feed()?;
     let feed: serde_json::Value = serde_json::from_slice(&get(&url)?).map_err(|e| format!("{url}: {e}"))?;
     let remote_ver_str = feed["version"].as_str().ok_or("manifest missing version")?;
     let remote_code = feed["version_code"].as_u64().unwrap_or(0);
     let local_ver_str = env!("CARGO_PKG_VERSION");
-    let local_code = rustudio_core::android_ffi::app_version_code();
+    let local_code = roblox_editor_core::android_ffi::app_version_code();
     let (Some(latest), Some(ours)) = (version_of(remote_ver_str), version_of(local_ver_str)) else {
         return Err(format!("can't compare versions {remote_ver_str} and {local_ver_str}"));
     };
@@ -640,7 +644,7 @@ fn check_android() -> Result<Option<Release>, String> {
     if !newer {
         return Ok(None);
     }
-    let abi = rustudio_core::android_ffi::primary_abi();
+    let abi = roblox_editor_core::android_ffi::primary_abi();
     let apks = &feed["apks"];
     let entry = apks
         .get(&abi)
@@ -648,7 +652,7 @@ fn check_android() -> Result<Option<Release>, String> {
         .or_else(|| (abi == "arm64-v8a").then(|| apks.get("arm64-v8a")).flatten());
     let (asset, sha256) = match entry {
         Some(e) => {
-            let name = e["name"].as_str().unwrap_or("rustudio-update.apk").to_string();
+            let name = e["name"].as_str().unwrap_or("roblox-editor-update.apk").to_string();
             let dl_url = e["url"].as_str().map(str::to_string);
             let sum = e["sha256"].as_str().map(|s| s.trim().to_ascii_lowercase());
             (dl_url.map(|u| (name, u)), sum)
@@ -679,7 +683,7 @@ fn download_android_apk(r: &Release, progress: &Progress) -> Result<PathBuf, Str
     if got != want {
         return Err(format!("{name}: checksum mismatch, nothing was installed"));
     }
-    let dir = rustudio_core::paths::cache().join("updates");
+    let dir = roblox_editor_core::paths::cache().join("updates");
     std::fs::create_dir_all(&dir).map_err(|e| format!("can't create update cache dir: {e}"))?;
     let safe_name = name.replace(['/', '\\'], "_");
     let path = dir.join(safe_name);
@@ -698,7 +702,7 @@ fn source_build() -> bool {
 }
 
 fn snooze_file() -> PathBuf {
-    rustudio_core::paths::config().join("rustudio").join("update-dismissed")
+    roblox_editor_core::paths::config().join("roblox-editor").join("update-dismissed")
 }
 
 fn now() -> u64 {
@@ -723,14 +727,14 @@ fn snooze() {
 /// The folder whose contents an update replaces: the `.app` bundle on macOS,
 /// else the executable's folder.
 fn install_root() -> Result<PathBuf, String> {
-    let exe = std::env::current_exe().and_then(|e| e.canonicalize()).map_err(|e| format!("can't find rustudio's own file: {e}"))?;
+    let exe = std::env::current_exe().and_then(|e| e.canonicalize()).map_err(|e| format!("can't find Roblox editor's own file: {e}"))?;
     if cfg!(target_os = "macos") {
         exe.ancestors()
             .find(|p| p.extension().is_some_and(|x| x == "app"))
             .map(Path::to_path_buf)
-            .ok_or_else(|| "rustudio isn't running from an .app bundle".into())
+            .ok_or_else(|| "Roblox editor isn't running from an .app bundle".into())
     } else {
-        exe.parent().map(Path::to_path_buf).ok_or_else(|| "rustudio's folder is unknown".into())
+        exe.parent().map(Path::to_path_buf).ok_or_else(|| "Roblox editor's folder is unknown".into())
     }
 }
 
@@ -738,7 +742,7 @@ fn install_root() -> Result<PathBuf, String> {
 fn remove_leftovers() {
     #[cfg(target_os = "android")]
     {
-        let dir = rustudio_core::paths::cache().join("updates");
+        let dir = roblox_editor_core::paths::cache().join("updates");
         let _ = std::fs::remove_dir_all(dir);
         return;
     }
@@ -782,7 +786,7 @@ fn install(r: &Release, progress: &Progress) -> Result<PathBuf, String> {
         return Err(format!("{name}: checksum mismatch, nothing was changed"));
     }
     // Unpack next to the install so the final renames stay on one disk.
-    let stage = root.parent().ok_or("no folder above the install")?.join(format!(".rustudio-update-{}", std::process::id()));
+    let stage = root.parent().ok_or("no folder above the install")?.join(format!(".roblox-editor-update-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&stage);
     std::fs::create_dir_all(&stage).map_err(|e| format!("can't write next to {}: {e}", root.display()))?;
     let result = unpack_and_swap(&data, &name, &stage, &root);
@@ -807,9 +811,9 @@ fn unpack_and_swap(data: &[u8], name: &str, stage: &Path, root: &Path) -> Result
         Err(e) => return Err(format!("can't run the unpacker: {e}")),
     }
     if cfg!(target_os = "macos") {
-        let new_app = out.join("rustudio.app");
+        let new_app = out.join("roblox-editor.app");
         if !new_app.is_dir() {
-            return Err(format!("{name} has no rustudio.app"));
+            return Err(format!("{name} has no roblox-editor.app"));
         }
         let old = root.with_extension("app.old");
         let _ = std::fs::remove_dir_all(&old);
@@ -818,7 +822,7 @@ fn unpack_and_swap(data: &[u8], name: &str, stage: &Path, root: &Path) -> Result
             let _ = std::fs::rename(&old, root);
             return Err(format!("can't put the new app in place: {e}"));
         }
-        return Ok(root.join("Contents/MacOS/rustudio"));
+        return Ok(root.join("Contents/MacOS/roblox-editor"));
     }
     // Linux / Windows: one folder holding the executable and its data files.
     let folder = std::fs::read_dir(&out)
@@ -827,7 +831,7 @@ fn unpack_and_swap(data: &[u8], name: &str, stage: &Path, root: &Path) -> Result
         .map(|e| e.path())
         .find(|p| p.is_dir())
         .ok_or_else(|| format!("{name} has no folder inside"))?;
-    let exe_name = if cfg!(windows) { "rustudio.exe" } else { "rustudio" };
+    let exe_name = if cfg!(windows) { "roblox-editor.exe" } else { "roblox-editor" };
     if !folder.join(exe_name).is_file() {
         return Err(format!("{name} has no {exe_name}"));
     }
@@ -927,17 +931,17 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn launch_exe_recovers_from_linux_deleted_suffix() {
-        let dir = std::env::temp_dir().join(format!("rustudio-launch-exe-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("roblox-editor-launch-exe-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let replaced = dir.join("rustudio");
+        let replaced = dir.join("roblox-editor");
         std::fs::write(&replaced, b"new-bin").unwrap();
-        let deleted = dir.join("rustudio (deleted)");
+        let deleted = dir.join("roblox-editor (deleted)");
 
         let got = resolve_launch_exe(None, Ok(deleted), None).unwrap();
         assert_eq!(got, replaced);
 
-        let updated = dir.join("rustudio-updated");
+        let updated = dir.join("roblox-editor-updated");
         std::fs::write(&updated, b"updated-bin").unwrap();
         let got_installed = resolve_launch_exe(Some(updated.clone()), Ok(replaced.clone()), None).unwrap();
         assert_eq!(got_installed, updated);

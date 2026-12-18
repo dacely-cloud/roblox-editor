@@ -134,7 +134,7 @@ static void flushInstructionCache(uint8_t* mem, size_t size)
 #elif defined(__APPLE__)
     sys_icache_invalidate(mem, size);
 #elif defined(__ANDROID__) && defined(__aarch64__)
-    // rustudio: on AArch64 the builtin below emits a call to __clear_cache in
+    // Roblox editor: on AArch64 the builtin below emits a call to __clear_cache in
     // compiler-rt/libgcc, which a Rust cdylib link for Android may lack,
     // leaving an undefined symbol that fails dlopen at runtime. Perform the
     // AArch64 cache maintenance inline using CTR_EL0 line sizes (skipping

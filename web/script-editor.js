@@ -1,4 +1,4 @@
-// Real DOM Luau Script Editor overlay for Rustudio Web.
+// Real DOM Luau Script Editor overlay for Roblox editor Web.
 // Mounted over the egui Script Editor's `code_rect` on wasm32 so users get 100%
 // native browser/OS text behavior: direct long-press Paste/Copy/Cut/Select All,
 // iOS/Android teardrop selection handles & magnifying loupe, 3-finger undo/paste,
@@ -690,7 +690,7 @@
       </div>
     `;
 
-    // Floating Autocomplete popup (rendered inside overlay, driven by Rustudio's Luau engine).
+    // Floating Autocomplete popup (rendered inside overlay, driven by Roblox editor's Luau engine).
     const acPopup = document.createElement("div");
     acPopup.className = "rsw-se-ac";
 
@@ -1162,7 +1162,7 @@
     // canvas, `pointerup` would otherwise bubble to `document`, where eframe's
     // `install_pointerup` calls `canvas.focus()` and steals keyboard focus from
     // `<textarea>` (causing the subsequent Ctrl+C to copy the selected 3D object
-    // as "rustudio: N object(s) copied" instead of the highlighted script line).
+    // as "Roblox editor: N object(s) copied" instead of the highlighted script line).
     const activeDomPointers = new Set();
     let domMouseDrag = false;
     let dragGuardsAttached = false;
@@ -1386,7 +1386,7 @@
       const hasCtrl = !!(e.ctrlKey || e.metaKey);
       const k = (e.key || "").toLowerCase();
 
-      // Forward F5 (Play) and Ctrl+S (Save) and Ctrl+Shift+F (Global Find) to Rustudio.
+      // Forward F5 (Play) and Ctrl+S (Save) and Ctrl+Shift+F (Global Find) to Roblox editor.
       if (e.key === "F5") {
         e.preventDefault();
         e.stopPropagation();
@@ -1578,7 +1578,7 @@
           this.hide();
           return;
         }
-        const cv = document.getElementById("rustudio_canvas");
+        const cv = document.getElementById("roblox_editor_canvas");
         const cr = cv ? cv.getBoundingClientRect() : { left: 0, top: 0 };
         const left = cr.left + (cfg.x || 0);
         const top = cr.top + (cfg.y || 0);
@@ -1591,7 +1591,7 @@
         // On iOS Safari, focusing a <textarea> with computed font-size < 16px
         // triggers automatic page zoom (desyncing the fixed overlay from the canvas).
         // Keep the layout font >= 16px on touch devices and CSS-scale the wrapper
-        // down so visual size matches Rustudio exactly with ZERO Safari zoom.
+        // down so visual size matches Roblox editor exactly with ZERO Safari zoom.
         const renderScale = (isTouchDevice && desiredFont < 16) ? (desiredFont / 16) : 1;
         const nextFont = isTouchDevice && desiredFont < 16 ? 16 : desiredFont;
         const nextLine = Math.max(12, Math.round(nextFont * 1.42));

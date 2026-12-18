@@ -100,14 +100,14 @@ def segment(s, r):
         "floor_same": round(means["floor"], 3),
         "worst_pos": worst,
         "end_studio": [round(x, 2) for x in last_s[1:4]],
-        "end_rustudio": [round(x, 2) for x in last_r[1:4]],
+        "end_roblox_editor": [round(x, 2) for x in last_r[1:4]],
         "states_studio": [[round(e[0], 2), e[1]] for e in s.get("events", [])],
-        "states_rustudio": [[round(e[0], 2), e[1]] for e in r.get("events", [])],
+        "states_roblox_editor": [[round(e[0], 2), e[1]] for e in r.get("events", [])],
     }
 
 
-def compare(studio_rows, rustudio_rows):
-    s, r = traces(studio_rows), traces(rustudio_rows)
+def compare(studio_rows, roblox_editor_rows):
+    s, r = traces(studio_rows), traces(roblox_editor_rows)
     segs = {}
     for name in sorted(set(s) & set(r)):
         row = segment(s[name], r[name])
@@ -115,18 +115,18 @@ def compare(studio_rows, rustudio_rows):
             segs[name] = row
     score = round(sum(v["score"] for v in segs.values()) / len(segs), 1) if segs else None
     return {"score": score, "segments": segs, "only_studio": sorted(set(s) - set(r)),
-            "only_rustudio": sorted(set(r) - set(s))}
+            "only_roblox_editor": sorted(set(r) - set(s))}
 
 
 def main():
     import fidelity
     base = sys.argv[1] if len(sys.argv) > 1 else os.path.join(fidelity.CHECKS, "movement-r15")
     m = compare(fidelity.parse_log(os.path.join(base, "studio", "output.log")),
-                fidelity.parse_log(os.path.join(base, "rustudio", "output.log")))
-    print(f"movement {m['score']}  (only Studio: {m['only_studio']}, only rustudio: {m['only_rustudio']})")
+                fidelity.parse_log(os.path.join(base, "roblox-editor", "output.log")))
+    print(f"movement {m['score']}  (only Studio: {m['only_studio']}, only Roblox editor: {m['only_roblox_editor']})")
     for name, v in sorted(m["segments"].items(), key=lambda kv: kv[1]["score"]):
         print(f"{name:15s} {v['score']:5.1f}  pos {v['pos_err']:6.2f}  vel {v['vel_err']:6.2f}  yaw {v['yaw_err']:5.2f}  "
-              f"state {v['state_same']:4.2f}  floor {v['floor_same']:4.2f}  end S {v['end_studio']} R {v['end_rustudio']}")
+              f"state {v['state_same']:4.2f}  floor {v['floor_same']:4.2f}  end S {v['end_studio']} R {v['end_roblox_editor']}")
 
 
 if __name__ == "__main__":

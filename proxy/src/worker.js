@@ -1,5 +1,5 @@
 /**
- * Cloudflare Worker proxy for Rustudio Web (`/__rbx/<host>/<path>`).
+ * Cloudflare Worker proxy for Roblox editor Web (`/__rbx/<host>/<path>`).
  *
  * Mirrors `handleRbxProxy` in `scripts/serve-web.mjs` so browser sessions can
  * reach `*.roblox.com` and `*.rbxcdn.com` without CORS blocks while keeping

@@ -1,5 +1,5 @@
 //! The fidelity gate: a real playthrough of Place A judged against real Studio.
-//! rustudio runs Place A the way tools/fidelity does (its own process, signed in,
+//! Roblox editor runs Place A the way tools/fidelity does (its own process, signed in,
 //! the viewport 863×675 like Studio's hidden window), started on the
 //! self-test's first frame so it runs alongside the other steps. The lobby
 //! at 10 s is compared with Studio's own 10 s shot
@@ -16,14 +16,14 @@ use std::time::Instant;
 
 use super::{SelfTest, Step};
 use crate::app::Editor;
-use rustudio_core::mech;
+use roblox_editor_core::mech;
 
 const CORPUS: &str = include_str!("../../tools/fidelity/corpus.json");
 const STUDIO_SHOT: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../checks/compare/place_a/studio/shot-10s.png"
 );
-/// tools/fidelity's rustudio window: an 863×675 viewport, as Studio's.
+/// tools/fidelity's Roblox editor window: an 863×675 viewport, as Studio's.
 const WINDOW: &str = "1148x1072"; // viewport 863x675 (round 16 chrome; was 1148x1105)
 const SHOT_AT_S: f32 = 10.0;
 /// The match: START GAME at 12 s; the probes watch WATCH_S of play from
@@ -54,7 +54,7 @@ fn corpus_place_a() -> Option<(PathBuf, f64)> {
     let place_a = v.get("place_a")?;
     let path = place_a.get("path")?.as_str()?;
     let path = match path.strip_prefix("~/") {
-        Some(rest) => rustudio_core::paths::home().join(rest),
+        Some(rest) => roblox_editor_core::paths::home().join(rest),
         None => PathBuf::from(path),
     };
     Some((path, place_a.get("max_mae")?.as_f64()?))
@@ -137,7 +137,7 @@ impl SelfTest {
             ));
             return;
         }
-        let dir = std::env::temp_dir().join("rustudio-selftest-fidelity");
+        let dir = std::env::temp_dir().join("roblox-editor-selftest-fidelity");
         let _ = std::fs::create_dir_all(&dir);
         for f in ["output.log", "place-a-server.luau", "place-a-client.luau"] {
             let _ = std::fs::write(dir.join(f), "");
@@ -145,7 +145,7 @@ impl SelfTest {
         let watch = |src: &str, from: &str| src.replace(from, &format!("local WATCH = {WATCH_S}"));
         let _ = std::fs::write(dir.join("place-a-server.luau"), watch(SERVER_PROBE, "local WATCH = 60"));
         let _ = std::fs::write(dir.join("place-a-client.luau"), watch(CLIENT_PROBE, "local WATCH = 25"));
-        let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("rustudio"));
+        let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("roblox-editor"));
         let mut cmd = Command::new(exe);
         cmd.arg(&place)
             .args(["--play", "--from-play", "--window", WINDOW])
@@ -173,9 +173,9 @@ impl SelfTest {
             .arg(dir.join("output.log"))
             // As a person runs it: the real caches and content; silent
             // (the person can hear test runs; sounds still keep their time).
-            .env_remove("RUSTUDIO_CACHE_DIR")
-            .env_remove("RUSTUDIO_CONTENT_DIR")
-            .env("RUSTUDIO_NO_AUDIO", "1")
+            .env_remove("ROBLOX_EDITOR_CACHE_DIR")
+            .env_remove("ROBLOX_EDITOR_CONTENT_DIR")
+            .env("ROBLOX_EDITOR_NO_AUDIO", "1")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())

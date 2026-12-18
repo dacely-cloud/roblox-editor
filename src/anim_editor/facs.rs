@@ -1,11 +1,11 @@
-//! Complete Facial Animation / FaceControls (FACS) utilities for Rustudio's native
+//! Complete Facial Animation / FaceControls (FACS) utilities for Roblox editor's native
 //! `AnimationClipEditor` (matching `Util/FacsUtils`, `FaceControlsEditorWindow`,
 //! `RigUtils.focusCameraOnFace`, and `Thunks/MergeBodyAndFacialAnimation`).
 
 use glam::{Mat3, Vec3};
 use rbx_dom_weak::types::{Ref, Variant};
-use rustudio_core::doc::Document;
-use rustudio_core::math::Xform;
+use roblox_editor_core::doc::Document;
+use roblox_editor_core::math::Xform;
 
 use crate::anim_editor::constants::{
     facs_controls_in_region, facs_slider_partner, facs_symmetry_partner, is_facs_name, FacsRegion,

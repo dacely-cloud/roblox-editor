@@ -90,14 +90,14 @@ void luau_parse_errors(const char* source, size_t size, lua_ParseErrorCallback c
     }
 }
 
-// rustudio: holds a finalized BytecodeBuilder for CodeGen instruction annotation callbacks.
+// Roblox editor: holds a finalized BytecodeBuilder for CodeGen instruction annotation callbacks.
 struct DumpAnnotator
 {
     std::unique_ptr<Luau::BytecodeBuilder> builder;
     std::string scratch;
 };
 
-// rustudio: copy a std::string into a malloc buffer for C callers.
+// Roblox editor: copy a std::string into a malloc buffer for C callers.
 static char* dupBuffer(const std::string& s, size_t* outSize)
 {
     *outSize = s.size();

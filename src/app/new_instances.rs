@@ -7,7 +7,7 @@ impl Editor {
     /// Finish the create action before exposing the new selection. The original
     /// Create history entry retains the instance, including its adjusted name.
     pub(crate) fn select_created(&mut self, roots: Vec<Ref>) {
-        if rustudio_core::rustudio_settings::explorer_increment_names() {
+        if roblox_editor_core::roblox_editor_settings::explorer_increment_names() {
             increment_names(&mut self.game.doc, &roots);
         }
         self.select(roots);

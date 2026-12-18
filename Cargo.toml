@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/rustudio-addons", "crates/rustudio-profiler-ui", "crates/rustudio-core", "crates/rustudio-physics", "crates/rustudio-render", "crates/rustudio-engine", "crates/rustudio-player", "crates/rustudio-account", "crates/rustudio-net", "crates/rustudio-web", "crates/rustudio-ios", "crates/rustudio-android"]
+members = [".", "crates/roblox-editor-addons", "crates/roblox-editor-profiler-ui", "crates/roblox-editor-core", "crates/roblox-editor-physics", "crates/roblox-editor-render", "crates/roblox-editor-engine", "crates/roblox-editor-player", "crates/roblox-editor-account", "crates/roblox-editor-net", "crates/roblox-editor-web", "crates/roblox-editor-ios", "crates/roblox-editor-android"]
 resolver = "2"
 
 [workspace.package]
@@ -8,12 +8,12 @@ license = "GPL-3.0-only"
 version = "0.11.2"
 
 [package]
-name = "rustudio"
+name = "roblox-editor"
 description = "A native game editor for Roblox place and model files"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-default-run = "rustudio"
+default-run = "roblox-editor"
 
 [features]
 default = ["desktop"]
@@ -22,13 +22,13 @@ web-editor = []
 
 [dependencies]
 log = "0.4"
-rustudio-addons = { path = "crates/rustudio-addons" }
-rustudio-core = { path = "crates/rustudio-core" }
-rustudio-physics = { path = "crates/rustudio-physics" }
-rustudio-render = { path = "crates/rustudio-render" }
-rustudio-engine = { path = "crates/rustudio-engine" }
-rustudio-player = { path = "crates/rustudio-player" }
-rustudio-profiler-ui = { path = "crates/rustudio-profiler-ui" }
+roblox-editor-addons = { path = "crates/roblox-editor-addons" }
+roblox-editor-core = { path = "crates/roblox-editor-core" }
+roblox-editor-physics = { path = "crates/roblox-editor-physics" }
+roblox-editor-render = { path = "crates/roblox-editor-render" }
+roblox-editor-engine = { path = "crates/roblox-editor-engine" }
+roblox-editor-player = { path = "crates/roblox-editor-player" }
+roblox-editor-profiler-ui = { path = "crates/roblox-editor-profiler-ui" }
 eframe = { version = "0.36", default-features = false, features = ["wgpu", "default_fonts", "links"] }
 egui = "0.36"
 egui-wgpu = "0.36"
@@ -50,8 +50,8 @@ rustc-hash = "2"
 sha2 = "0.10"
 blake3 = "1"
 chrono = { version = "0.4.35", default-features = false, features = ["clock"] }
-rustudio-account = { path = "crates/rustudio-account" }
-rustudio-net = { path = "crates/rustudio-net" }
+roblox-editor-account = { path = "crates/roblox-editor-account" }
+roblox-editor-net = { path = "crates/roblox-editor-net" }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 libc = "0.2"
@@ -99,7 +99,7 @@ lto = "fat"
 codegen-units = 1
 
 # Optimized Android APK release profile: thin LTO + single codegen unit enables
-# cross-crate inlining across rustudio-* on ARM64 without slowing desktop dev builds.
+# cross-crate inlining across roblox-editor-* on ARM64 without slowing desktop dev builds.
 [profile.release-android]
 inherits = "release"
 opt-level = 3
@@ -159,7 +159,7 @@ rustls = { path = "vendor/rustls" }
 # runs out of the 200 local registers. mlua-sys 0.13.0 is vendored only to
 # accept it (dep 0.22 -> 0.23, bytecode version max 11 -> 14). See
 # runtime::luau_flags. Also patched (lvmload.cpp resolveImportSafe, marked
-# rustudio): a script's global chains (CFrame.new, math.sin) resolve at load
+# roblox-editor): a script's global chains (CFrame.new, math.sin) resolve at load
 # through the environment the chunk is loaded with, as Roblox's do.
 luau0-src = { path = "vendor/luau0-src" }
 mlua-sys = { path = "vendor/mlua-sys" }
@@ -167,7 +167,7 @@ mlua-sys = { path = "vendor/mlua-sys" }
 # local_support_feature_toward): a hull face of more than 4 corners gives the
 # 4 around the contact, not its first 4 (stones rocking on union ground).
 parry3d = { path = "vendor/parry3d" }
-# mlua 0.12.2 + Lua::with_current_state (src/state.rs, marked rustudio):
+# mlua 0.12.2 + Lua::with_current_state (src/state.rs, marked roblox-editor):
 # the direct Instance bridge (runtime_routes.rs) calls Rust from raw C
 # functions and must make the calling Lua thread mlua's current one, as
 # mlua's own callbacks do. RawLua::rs_lua / rs_stack_value (state/raw.rs):
@@ -181,37 +181,37 @@ mlua = { path = "vendor/mlua" }
 # widget_text.rs fills epaint's TextFormat::outline (below).
 egui = { path = "vendor/egui" }
 # egui-wgpu 0.36.2 + a Mailbox request that falls back to Fifo when the
-# surface lists no mailbox (src/winit.rs, marked rustudio): the editor's
+# surface lists no mailbox (src/winit.rs, marked roblox-editor): the editor's
 # interactive present mode (offscreen.rs wgpu_options). And a present
 # observer (set_present_observer) that sees the root window's acquire,
 # submit and present: src/present_pacing.rs, src/present_trace.rs.
 egui-wgpu = { path = "vendor/egui-wgpu" }
-# epaint 0.36.2 + Fonts::set_measure_only (marked rustudio): TextScaled's
+# epaint 0.36.2 + Fonts::set_measure_only (marked roblox-editor): TextScaled's
 # trial sizes are laid out without rasterizing their glyphs. Rasterizing was
 # ~94% of each trial on a game's ~1,000 TextScaled signs, so the per-frame text
 # budget ran a handful of trials and the signs stayed unfitted for the whole
 # session, their GUIs walked again every frame (round 3). And
-# TextFormat::outline (text/font.rs, text_layout.rs, marked rustudio): each
+# TextFormat::outline (text/font.rs, text_layout.rs, marked roblox-editor): each
 # glyph's outline stroked instead of filled, a text UIStroke (gui_walk.rs).
-# Studio text jobs (TextFormat::studio_text_size, marked rustudio) lay out at
+# Studio text jobs (TextFormat::studio_text_size, marked roblox-editor) lay out at
 # Roblox's whole device px size, floor(size x pixels per point)
 # (font.rs studio_pixel_size), and keep their wrap width as given
 # (fonts.rs layout_internal) instead of rounding it to whole points: Roblox
 # wraps at floor(box device px) (gui_walk.rs wrap_width), which at device
-# scale 1.5 is a third of a point, so no width rustudio passes survives the
+# scale 1.5 is a third of a point, so no width roblox-editor passes survives the
 # rounding (RUR layout-autotext-linefit, a Roblox 0.747 client at 1.5x).
 # TextFormat::studio_advance (text_layout_types.rs StudioAdvance /
 # StudioGlyph, text_layout.rs ShapingContext::studio_px, font.rs
-# nominal_advance; marked rustudio, and its field in egui widget_text.rs):
+# nominal_advance; marked roblox-editor, and its field in egui widget_text.rs):
 # a hook through which the application works out each glyph advance of a
 # Studio text job, given the glyph's hmtx and shaped advances, the face's
 # scale and its units per em, plus one i64 of state the job threads through
-# every section. rustudio puts Roblox's advance arithmetic there
+# every section. roblox-editor puts Roblox's advance arithmetic there
 # (gui_walk.rs text_advance); without the hook a job keeps epaint's own
 # advances, and egui's UI text never sets it.
 epaint = { path = "vendor/epaint" }
 # egui_dock 0.21.1 + a pop-out button next to each tab's close × (TabViewer::
-# show_pop_out_button / on_pop_out, marked rustudio): src/panels.rs.
+# show_pop_out_button / on_pop_out, marked roblox-editor): src/panels.rs.
 egui_dock = { path = "vendor/egui_dock" }
 # rbx_dom_weak 4.2.0 + detach_children / detach_descendants, COW PropMap,
 # and streaming PropTemplate helpers for low-peak-RSS decoding and Play.
@@ -221,13 +221,13 @@ rbx_dom_weak = { path = "vendor/rbx_dom_weak" }
 # on 1M+ instance places before WeakDom::share_properties runs).
 rbx_binary = { path = "vendor/rbx_binary" }
 # rapier3d 0.36.1 + CollisionPipeline::contact_recycle_distance (marked
-# rustudio): the Studio solver port (the default; src/solver) runs
+# roblox-editor): the Studio solver port (the default; src/solver) runs
 # rapier's collision detection alone and needs its contact recycling to cost
 # what the narrow phase costs inside rapier's own pipeline
 # (checks/humanoid-physics/solver/HARNESS.md "The switch").
 rapier3d = { path = "vendor/rapier3d" }
 # winit 0.30.13 patched (src/platform_impl/android/mod.rs, keycodes.rs, marked
-# rustudio): emit WindowEvent::MouseWheel / CursorMoved / MouseInput for
+# roblox-editor): emit WindowEvent::MouseWheel / CursorMoved / MouseInput for
 # Android USB/Bluetooth mice and trackpads, emit WindowEvent::ModifiersChanged
 # from KeyEvent/MotionEvent meta_state, and map Ctrl+<key> control characters
 # back to logical letter keys so hardware-keyboard shortcuts (Ctrl+D/Z/C/V)
@@ -240,7 +240,7 @@ winit = { path = "vendor/winit" }
 # Fast rebuilds for test runs by agents and for local iteration: release
 # optimisation, but compiled in many small units that are reused between
 # builds, so a one-file change recompiles only what it touched.
-# Use: cargo build --profile agent   (binary: target/agent/rustudio)
+# Use: cargo build --profile agent   (binary: target/agent/roblox-editor)
 # Slightly slower at run time than --release; measure performance and build
 # what gets installed with --release.
 [profile.agent]

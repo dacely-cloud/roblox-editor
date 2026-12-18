@@ -1,0 +1,16 @@
+[package]
+name = "roblox-editor-android"
+description = "Android NativeActivity entry point (cdylib) for roblox-editor (packaged by tools/android/build-apk.sh)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "roblox_editor_android"
+crate-type = ["cdylib"]
+
+[target.'cfg(target_os = "android")'.dependencies]
+roblox-editor = { path = "../.." }
+roblox-editor-core = { path = "../roblox-editor-core" }
+android-activity = { version = "0.6", features = ["native-activity"] }
+log = "0.4"

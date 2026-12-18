@@ -1,6 +1,6 @@
-# Rustudio Web — Cloudflare Worker Proxy (`/__rbx/*`)
+# Roblox editor Web — Cloudflare Worker Proxy (`/__rbx/*`)
 
-Lightweight Cloudflare Worker that relays `/__rbx/<host>/<path>` requests to `*.roblox.com` and `*.rbxcdn.com` for Rustudio Web, matching `scripts/serve-web.mjs`.
+Lightweight Cloudflare Worker that relays `/__rbx/<host>/<path>` requests to `*.roblox.com` and `*.rbxcdn.com` for Roblox editor Web, matching `scripts/serve-web.mjs`.
 
 - Streams request/response bodies (no buffering in Worker RAM)
 - Never logs or stores `.ROBLOSECURITY` cookies
@@ -25,13 +25,13 @@ From this `proxy/` directory:
 cd proxy
 npm test              # run local unit tests
 npx wrangler login    # opens browser to authorize Cloudflare
-npx wrangler deploy   # deploys to https://rustudio-rbx-proxy.<your-subdomain>.workers.dev
+npx wrangler deploy   # deploys to https://roblox-editor-rbx-proxy.<your-subdomain>.workers.dev
 ```
 
 Verify the deployment right away:
 
 ```bash
-curl https://rustudio-rbx-proxy.<your-subdomain>.workers.dev/__rbx_health
+curl https://roblox-editor-rbx-proxy.<your-subdomain>.workers.dev/__rbx_health
 # -> ok
 ```
 

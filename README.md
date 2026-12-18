@@ -1,36 +1,36 @@
 ## Dacely fork for Nexa
 
 Modified by Dacely on 2026-12-15. This GPLv3 fork of
-[upstream Rustudio](https://github.com/rustudio-org/rustudio) adds
+[upstream Roblox editor](https://github.com/rustudio-org/rustudio) adds
 [offline editing](docs/NEXA-EDIT.md), [Play and MP4 recording](docs/DEVELOPING.md)
 and an [isolated WebAssembly previewer](docs/NEXA-PREVIEW.md).
-Run `rustudio --nexa-capabilities` to verify the worker contract.
+Run `roblox-editor --nexa-capabilities` to verify the worker contract.
 The editor and credits below describe the upstream project.
 
 <p align="center">
-  <img src="assets/icons/rustudio-256.png" width="128" alt="rustudio icon">
+  <img src="assets/icons/roblox-editor-256.png" width="128" alt="roblox-editor icon">
 </p>
 
-<h1 align="center">rustudio</h1>
+<h1 align="center">roblox-editor</h1>
 
 <p align="center">
-  <a href="https://web.rustudio.org"><img src="https://img.shields.io/badge/Web-web.rustudio.org-26bdfd?logo=webassembly&logoColor=white" alt="Open Rustudio Web"></a>
-  <a href="https://web.rustudio.org/mobile"><img src="https://img.shields.io/badge/Mobile-Android%20%26%20iOS-3DDC84?logo=android&logoColor=white" alt="Download Rustudio for Android and iOS"></a>
-  <a href="https://discord.gg/pdVZpADpWr"><img src="https://img.shields.io/badge/Discord-join%20the%20server-5865F2?logo=discord&logoColor=white" alt="Join the rustudio Discord"></a>
-  <a href="https://ko-fi.com/beebit"><img src="https://img.shields.io/badge/Ko--fi-support%20rustudio-FF5E5B?logo=ko-fi&logoColor=white" alt="Support rustudio on Ko-fi"></a>
+  <a href="https://web.rustudio.org"><img src="https://img.shields.io/badge/Web-web.rustudio.org-26bdfd?logo=webassembly&logoColor=white" alt="Open Roblox editor Web"></a>
+  <a href="https://web.rustudio.org/mobile"><img src="https://img.shields.io/badge/Mobile-Android%20%26%20iOS-3DDC84?logo=android&logoColor=white" alt="Download Roblox editor for Android and iOS"></a>
+  <a href="https://discord.gg/pdVZpADpWr"><img src="https://img.shields.io/badge/Discord-join%20the%20server-5865F2?logo=discord&logoColor=white" alt="Join the roblox-editor Discord"></a>
+  <a href="https://ko-fi.com/beebit"><img src="https://img.shields.io/badge/Ko--fi-support%20roblox-editor-FF5E5B?logo=ko-fi&logoColor=white" alt="Support roblox-editor on Ko-fi"></a>
 </p>
 
 **A native Linux, Windows, macOS, Android, iOS & Web Roblox Studio, written in Rust.** Open, edit and save
 Roblox places, press Play and run them with real Luau, physics, characters
 and GUIs, without Wine.
 
-> **Official repository:** [github.com/rustudio-org/rustudio](https://github.com/rustudio-org/rustudio) is the only official source and release page for rustudio. Official mobile builds (Android & iOS) are also linked from [web.rustudio.org/mobile](https://web.rustudio.org/mobile), and the browser build runs at [web.rustudio.org](https://web.rustudio.org). Forks and redistributed builds must comply with the [GPL-3.0 license](LICENSE), preserve copyright attribution, and state any modifications.
+> **Official repository:** [github.com/rustudio-org/rustudio](https://github.com/rustudio-org/rustudio) is the only official source and release page for roblox-editor. Official mobile builds (Android & iOS) are also linked from [web.rustudio.org/mobile](https://web.rustudio.org/mobile), and the browser build runs at [web.rustudio.org](https://web.rustudio.org). Forks and redistributed builds must comply with the [GPL-3.0 license](LICENSE), preserve copyright attribution, and state any modifications.
 
-![Editing a place in rustudio](docs/images/editor.png)
+![Editing a place in roblox-editor](docs/images/editor.png)
 
-![Playing a test place in rustudio](docs/images/play-mode.png)
+![Playing a test place in roblox-editor](docs/images/play-mode.png)
 
-![The rustudio home screen](docs/images/home.png)
+![The roblox-editor home screen](docs/images/home.png)
 
 > This project is still early, so please please help!! Contributions are super welcome. Come hang out, ask for help or report bugs on the [Discord](https://discord.gg/pdVZpADpWr), or support development on [Ko-fi](https://ko-fi.com/beebit).
 
@@ -79,7 +79,7 @@ and GUIs, without Wine.
 - **AI Assistant & MCP server:** built-in AI Assistant (Roblox Studio Assistant
   and BYOK providers), plus an MCP server so external AI agents can read and
   edit an open place, run Luau, inspect bytecode, capture profiles, upload
-  assets, press Play and send input (`rustudio mcp`).
+  assets, press Play and send input (`roblox-editor mcp`).
 - **Profiler:** MicroProfiler window (`Ctrl+F6`), Pixel Path Inspector (GPU
   passes, 3D ray stack, and 2D GUI inspection), and command-line captures
   ([docs/PROFILING.md](docs/PROFILING.md)).
@@ -91,30 +91,30 @@ Download the latest build from the
 [web.rustudio.org/mobile](https://web.rustudio.org/mobile) for Android & iOS):
 
 - **Linux (x86_64 & ARM64):** extract the archive for your architecture and run `./install.sh`. It installs
-  into `~/.local` and adds rustudio to your app launcher. Run it again from a
+  into `~/.local` and adds roblox-editor to your app launcher. Run it again from a
   newer archive to upgrade; `./install.sh --uninstall` removes it.
 - **Windows (x64):** extract the ZIP and double-click `install.cmd` (no admin
-  rights needed), or run `rustudio.exe` directly as a portable copy.
+  rights needed), or run `roblox-editor.exe` directly as a portable copy.
   `uninstall.cmd` in the install folder removes it.
-- **macOS 11+ (Apple Silicon and Intel):** unzip, move `rustudio.app` to
+- **macOS 11+ (Apple Silicon and Intel):** unzip, move `roblox-editor.app` to
   Applications, and the first time right-click it > **Open** (ad-hoc signed,
   not notarized).
 - **Android (9+):** download the APK from
   [web.rustudio.org/mobile](https://web.rustudio.org/mobile) or GitHub Releases
-  — `rustudio-*-arm64-v8a.apk` for most 64-bit phones and tablets
+  — `roblox-editor-*-arm64-v8a.apk` for most 64-bit phones and tablets
   (`armeabi-v7a` for 32-bit ARM devices, `x86_64` for emulators/Chromebooks).
   Future updates install in-app.
-- **iOS / iPadOS (16+):** download `rustudio-*-ios.ipa` (ad-hoc signed, no JIT
+- **iOS / iPadOS (16+):** download `roblox-editor-*-ios.ipa` (ad-hoc signed, no JIT
   required) from [web.rustudio.org/mobile](https://web.rustudio.org/mobile) or
   GitHub Releases and sideload it with SideStore, AltStore, Sideloadly, KSign,
   or Feather.
 - **Web (desktop & mobile browsers):** try it at
-  [web.rustudio.org](https://web.rustudio.org), or download `rustudio-web.tar.gz`
+  [web.rustudio.org](https://web.rustudio.org), or download `roblox-editor-web.tar.gz`
   and run `./start.sh` to self-host ([docs/WEB.md](docs/WEB.md)).
 
 Uninstalling keeps your projects, settings, sign-in and downloaded content.
 Downloaded desktop and Android builds check for updates on start (verified
-against SHA-256 checksums); set `RUSTUDIO_NO_UPDATE_CHECK=1` to turn that off.
+against SHA-256 checksums); set `ROBLOX_EDITOR_NO_UPDATE_CHECK=1` to turn that off.
 
 ### Build from source
 
@@ -123,36 +123,36 @@ On Debian/Ubuntu, install `pkg-config`, `libasound2-dev`, and `libudev-dev`.
 
 ```sh
 git clone https://github.com/rustudio-org/rustudio
-cd rustudio
+cd roblox-editor
 cargo build --release
-./target/release/rustudio --demo           # sample scene
-./target/release/rustudio my_place.rbxl    # open a place
+./target/release/roblox-editor --demo           # sample scene
+./target/release/roblox-editor my_place.rbxl    # open a place
 ```
 
 - **Linux:** `./install.sh` builds and installs for your user (`--no-build`
-  installs an existing `target/release/rustudio`; `--help` for more).
-- **macOS:** `tools/macos/bundle.sh` builds `rustudio.app` (`--universal` for
+  installs an existing `target/release/roblox-editor`; `--help` for more).
+- **macOS:** `tools/macos/bundle.sh` builds `roblox-editor.app` (`--universal` for
   Apple Silicon + Intel).
 - **Android:** `tools/android/build-apk.sh` builds a signed APK using Android
   SDK 35, NDK 27, and JDK 17 (no Gradle required; supports `--arm64`,
   `--arm32`, `--x86_64`, `--universal`).
-- **iOS:** `tools/ios/bundle.sh` builds `rustudio-*-ios.ipa` on macOS with
+- **iOS:** `tools/ios/bundle.sh` builds `roblox-editor-*-ios.ipa` on macOS with
   Xcode and XcodeGen (`--sim` for the iOS Simulator).
 - **Web:** see [docs/WEB.md](docs/WEB.md) (`wasi-sdk` + `trunk`).
 - **Standalone player:** not included in release downloads; build it with
-  `cargo build -p rustudio-player`.
+  `cargo build -p roblox-editor-player`.
 
 ### Studio content
 
-On first launch rustudio downloads Roblox Studio's built-in content (default
+On first launch roblox-editor downloads Roblox Studio's built-in content (default
 characters, player scripts, fonts, textures, sounds; about 60 MB) from
-Roblox's CDN. Run `rustudio --install-studio-content` to fetch or update it
+Roblox's CDN. Run `roblox-editor --install-studio-content` to fetch or update it
 ahead of time. If you already have Studio installed (e.g. through
-[Vinegar](https://vinegarhq.org), or `RobloxStudio.app` on a Mac), rustudio
+[Vinegar](https://vinegarhq.org), or `RobloxStudio.app` on a Mac), roblox-editor
 can use that instead:
 
 ```sh
-export RUSTUDIO_STUDIO_DIR=~/.var/app/org.vinegarhq.Vinegar/data/vinegar/versions/version-XXXX
+export ROBLOX_EDITOR_STUDIO_DIR=~/.var/app/org.vinegarhq.Vinegar/data/vinegar/versions/version-XXXX
 ```
 
 ## Platforms
@@ -169,11 +169,11 @@ export RUSTUDIO_STUDIO_DIR=~/.var/app/org.vinegarhq.Vinegar/data/vinegar/version
 
 CI builds and tests on Linux (x86_64 and ARM64), Windows, macOS (Apple Silicon and Intel), iOS, Android, and Web (`wasm32`).
 
-- **Windows:** data and caches live in `%LOCALAPPDATA%\rustudio`, settings
-  in `%APPDATA%\rustudio`. Video playback is off. Requires the Microsoft
+- **Windows:** data and caches live in `%LOCALAPPDATA%\roblox-editor`, settings
+  in `%APPDATA%\roblox-editor`. Video playback is off. Requires the Microsoft
   Visual C++ 2015–2022 Redistributable (x64) if not already installed.
-- **macOS:** data and settings live in `~/Library/Application Support/rustudio`,
-  caches in `~/Library/Caches/rustudio`. Shortcuts follow Studio for Mac.
+- **macOS:** data and settings live in `~/Library/Application Support/roblox-editor`,
+  caches in `~/Library/Caches/roblox-editor`. Shortcuts follow Studio for Mac.
   Video playback needs `brew install libvpx opus`.
 - **Android:** supports Vulkan and OpenGL ES 3, in-app APK updates, SAF file
   saving, and hardware USB/Bluetooth keyboards and mice.
@@ -184,7 +184,7 @@ CI builds and tests on Linux (x86_64 and ARM64), Windows, macOS (Apple Silicon a
 
 Everything above works signed out. To open your own places or private
 assets, use the account button at the top right and choose **Sign in with
-your browser**, or paste your `.ROBLOSECURITY` cookie. On desktop, rustudio
+your browser**, or paste your `.ROBLOSECURITY` cookie. On desktop, roblox-editor
 keeps the session in your system keyring (the Keychain on macOS); on hosted
 [web.rustudio.org](https://web.rustudio.org), sign in with `.ROBLOSECURITY`
 (stored locally in browser storage). See [docs/AUTH.md](docs/AUTH.md) and
@@ -205,7 +205,7 @@ keeps the session in your system keyring (the Keychain on macOS); on hosted
 
 ## Not affiliated with Roblox
 
-rustudio is an independent project. It is not made, endorsed or supported
+roblox-editor is an independent project. It is not made, endorsed or supported
 by Roblox Corporation. "Roblox" and "Roblox Studio" are trademarks of Roblox
 Corporation.
 

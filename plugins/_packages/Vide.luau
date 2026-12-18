@@ -1,6 +1,6 @@
 --!strict
 --[[
-    Vide-compatible fine-grained reactive UI library for Rustudio's Luau plugin suite.
+    Vide-compatible fine-grained reactive UI library for Roblox editor's Luau plugin suite.
 
     Zero virtual DOM and zero per-frame reconciliation: updating a `source` only
     re-runs the exact `effect` / property bindings that read it.

@@ -3,8 +3,8 @@
 use std::{cell::RefCell, fs::{self, OpenOptions}, io::{self, Write}, path::{Path, PathBuf}, sync::{Arc, atomic::{AtomicBool, AtomicU64, Ordering}, mpsc}, time::{Duration, Instant}};
 use egui::{Align, Align2, Color32, CornerRadius, Frame, Id, Layout, Margin, Order, RichText, Sense, Shadow, Stroke, Vec2, vec2};
 use rbx_dom_weak::types::Ref;
-use rustudio_core::doc::Document;
-use rustudio_engine::{theme, ti};
+use roblox_editor_core::doc::Document;
+use roblox_editor_engine::{theme, ti};
 use crate::mesh_export::{MeshExporter, ObjExporter, GltfExporter};
 
 const CANCELLED: &str = "Export cancelled";
@@ -92,7 +92,7 @@ fn roblox(doc: &Document, roots: &[Ref], path: &Path) -> Result<Report, String> 
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let (temp, mut file) = loop {
         check()?;
-        let p = path.with_file_name(format!(".rustudio_model_{}_{}.tmp", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+        let p = path.with_file_name(format!(".roblox_editor_model_{}_{}.tmp", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
         match OpenOptions::new().write(true).create_new(true).open(&p) {
             Ok(f) => break (p, f),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -105,7 +105,7 @@ fn roblox(doc: &Document, roots: &[Ref], path: &Path) -> Result<Report, String> 
     {
         let mut out = io::BufWriter::with_capacity(CHUNK, CancelWriter::new(&mut file, path.display().to_string(), None));
         let xml = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("rbxmx"));
-        rustudio_core::doc::local_to_writer(&doc.dom, &roots, xml, &mut out)?;
+        roblox_editor_core::doc::local_to_writer(&doc.dom, &roots, xml, &mut out)?;
         out.flush().map_err(|e| e.to_string())?;
     }
     check()?;
@@ -142,7 +142,7 @@ impl ExportJobs {
         let worker_cancel = cancel.clone();
         let initial = Progress { label: "Preparing export".into(), fraction: None, detail: path.display().to_string() };
         let progress = initial.clone();
-        std::thread::Builder::new().name("rustudio-export".into()).spawn(move || {
+        std::thread::Builder::new().name("roblox-editor-export".into()).spawn(move || {
             REPORTER.with(|s| *s.borrow_mut() = Some(Reporter { tx: tx.clone(), ctx: ctx.clone(), cancel: worker_cancel.clone(), last: None, progress }));
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 check()?;
@@ -150,8 +150,8 @@ impl ExportJobs {
                 snapshot.path = doc_path; snapshot.kind = kind; snapshot.cloud = cloud;
                 let scale = |key| std::env::var(key).ok().map(|s| s.parse::<f32>().unwrap_or(f32::NAN)).unwrap_or(0.28);
                 let report = match format {
-                    Format::Obj => (ObjExporter { meters_per_stud: scale("RUSTUDIO_OBJ_METERS_PER_STUD") }).export(&snapshot, &roots, &path),
-                    Format::Gltf => (GltfExporter { meters_per_stud: scale("RUSTUDIO_GLTF_METERS_PER_STUD") }).export(&snapshot, &roots, &path),
+                    Format::Obj => (ObjExporter { meters_per_stud: scale("ROBLOX_EDITOR_OBJ_METERS_PER_STUD") }).export(&snapshot, &roots, &path),
+                    Format::Gltf => (GltfExporter { meters_per_stud: scale("ROBLOX_EDITOR_GLTF_METERS_PER_STUD") }).export(&snapshot, &roots, &path),
                     Format::Bundle => {
                         let bundle = crate::asset_bundle::build(&snapshot, &roots)?;
                         crate::mesh_export::write_atomic(&path, &bundle.bytes)?;
@@ -477,7 +477,7 @@ mod tests {
         });
     }
     #[test] fn export_roblox_model_cancel_does_not_replace_destination() {
-        let path = std::env::temp_dir().join(format!("rustudio-export-cancel-{}-{}.rbxmx", std::process::id(), rbx_dom_weak::types::Ref::new()));
+        let path = std::env::temp_dir().join(format!("roblox-editor-export-cancel-{}-{}.rbxmx", std::process::id(), rbx_dom_weak::types::Ref::new()));
         fs::write(&path, b"existing").unwrap();
         let cancel = Arc::new(AtomicBool::new(true));
         let doc = Document::empty();

@@ -8,7 +8,7 @@
 
 use egui::{pos2, vec2, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
 
-use rustudio_engine::theme;
+use roblox_editor_engine::theme;
 
 /// Dynamic theme-aware colours for Terrain Editor controls.
 #[inline] pub fn tab_bar() -> Color32 { theme::panel_dark() }
@@ -25,8 +25,8 @@ pub const ROW_GAP: f32 = 10.0;
 
 fn is_touch_ui(ui: &Ui) -> bool {
     cfg!(target_os = "android")
-        || rustudio_core::rustudio_settings::mobile_ui()
-        || rustudio_core::rustudio_settings::touch_device()
+        || roblox_editor_core::roblox_editor_settings::mobile_ui()
+        || roblox_editor_core::roblox_editor_settings::touch_device()
         || ui.input(|i| i.has_touch_screen())
 }
 
@@ -143,10 +143,10 @@ pub fn tiles<T: Copy + PartialEq>(ui: &mut Ui, items: &[(T, &str, TileIcon)], cu
                 p.rect_filled(tr, 3.0, theme::hover_bg());
             }
             let ic = Rect::from_center_size(pos2(tr.center().x, tr.min.y + 21.0), Vec2::splat(26.0));
-            rustudio_engine::ti::paint(p, ic, icon.icon, Color32::WHITE);
+            roblox_editor_engine::ti::paint(p, ic, icon.icon, Color32::WHITE);
             if let Some((m, c)) = icon.mark {
                 let mr = Rect::from_center_size(ic.right_top() + vec2(-1.0, 3.0), Vec2::splat(13.0));
-                rustudio_engine::ti::paint(p, mr, m, c);
+                roblox_editor_engine::ti::paint(p, mr, m, c);
             }
             p.text(pos2(tr.center().x, tr.max.y - 13.0), Align2::CENTER_CENTER, *name, font(), theme::text());
             if resp.clicked() {
@@ -172,7 +172,7 @@ pub fn section(ui: &mut Ui, title: &str) -> bool {
     let p = ui.painter();
     let chev_x = (indent - 11.0).max(8.0);
     let chev = Rect::from_center_size(pos2(r.min.x + chev_x, r.center().y), Vec2::splat(14.0));
-    rustudio_engine::ti::paint(p, chev, if open { "chevron-down" } else { "chevron-right" }, theme::text());
+    roblox_editor_engine::ti::paint(p, chev, if open { "chevron-down" } else { "chevron-right" }, theme::text());
     p.text(pos2(r.min.x + indent, r.center().y), Align2::LEFT_CENTER, title, header_font(ui), Color32::WHITE);
     open
 }
@@ -252,7 +252,7 @@ pub fn segmented<T: Copy + PartialEq>(ui: &mut Ui, value: &mut T, opts: &[(T, Se
                 ui.painter().text(sr.center(), Align2::CENTER_CENTER, *t, f, theme::text());
             }
             Seg::Icon(ic) => {
-                rustudio_engine::ti::paint(p, Rect::from_center_size(sr.center(), Vec2::splat(30.0)), ic, theme::text());
+                roblox_editor_engine::ti::paint(p, Rect::from_center_size(sr.center(), Vec2::splat(30.0)), ic, theme::text());
             }
         }
     }
@@ -344,7 +344,7 @@ pub fn checkbox(ui: &mut Ui, value: &mut bool, text: Option<&str>) -> bool {
     let p = ui.painter();
     if *value {
         p.rect_filled(b, 3.0, Color32::WHITE);
-        rustudio_engine::ti::paint(p, b.shrink(2.0), "check", if theme::is_dark() { theme::panel() } else { theme::selection_text() });
+        roblox_editor_engine::ti::paint(p, b.shrink(2.0), "check", if theme::is_dark() { theme::panel() } else { theme::selection_text() });
     } else {
         p.rect_stroke(b, 3.0, Stroke::new(1.0, if !touch && resp.hovered() { theme::text_dim() } else { border() }), StrokeKind::Inside);
     }
@@ -442,7 +442,7 @@ pub fn image_box(ui: &mut Ui, name: Option<&str>, preview: Option<&egui::Texture
     } else if let Some(n) = name {
         p.text(r.center(), Align2::CENTER_CENTER, n, FontId::proportional(11.0), theme::text_dim());
     } else {
-        rustudio_engine::ti::paint(p, Rect::from_center_size(r.center(), Vec2::splat(22.0)), "photo-plus", theme::text_dim());
+        roblox_editor_engine::ti::paint(p, Rect::from_center_size(r.center(), Vec2::splat(22.0)), "photo-plus", theme::text_dim());
     }
     resp
 }
@@ -469,7 +469,7 @@ pub fn material_grid(ui: &mut Ui, id: &str, items: &[u8], current: u8) -> Option
                 let br = Rect::from_center_size(cr.center(), Vec2::splat(r * 2.0));
                 p.image(tex.id(), br, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
             } else {
-                let col = rustudio_core::terrain::material_color(*m);
+                let col = roblox_editor_core::terrain::material_color(*m);
                 ball(p, cr.center(), r, Color32::from_rgb(col[0], col[1], col[2]));
             }
             let stroke = if *m == current { Stroke::new(1.0, theme::accent()) } else { Stroke::new(1.0, border()) };
@@ -477,7 +477,7 @@ pub fn material_grid(ui: &mut Ui, id: &str, items: &[u8], current: u8) -> Option
             let clicked = if touch {
                 resp.clicked()
             } else {
-                resp.on_hover_text(rustudio_core::terrain::material_name(*m)).clicked()
+                resp.on_hover_text(roblox_editor_core::terrain::material_name(*m)).clicked()
             };
             if clicked {
                 out = Some(*m);
@@ -496,20 +496,20 @@ fn textured_ball(ctx: &egui::Context, m: u8) -> Option<egui::TextureHandle> {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
     static CACHE: OnceLock<Mutex<HashMap<(u8, bool), egui::TextureHandle>>> = OnceLock::new();
-    let use2022 = rustudio_core::terrain::use2022();
+    let use2022 = roblox_editor_core::terrain::use2022();
     let cache = CACHE.get_or_init(Default::default);
     if let Some(t) = cache.lock().ok()?.get(&(m, use2022)) {
         return Some(t.clone());
     }
-    let mat = rustudio_core::terrain_mat::material(m, use2022)?;
+    let mat = roblox_editor_core::terrain_mat::material(m, use2022)?;
     let pack = mat.faces[0].as_ref().map(|t| t.pack).filter(|p| *p != 0)?;
-    let maps = match rustudio_render::matpack::terrain_pack_preview(pack, 0xff80_8080) {
-        rustudio_render::matpack::Lookup::Ready(maps) => maps,
-        rustudio_render::matpack::Lookup::Pending => {
+    let maps = match roblox_editor_render::matpack::terrain_pack_preview(pack, 0xff80_8080) {
+        roblox_editor_render::matpack::Lookup::Ready(maps) => maps,
+        roblox_editor_render::matpack::Lookup::Pending => {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
             return None;
         }
-        rustudio_render::matpack::Lookup::Unavailable(_) => return None,
+        roblox_editor_render::matpack::Lookup::Unavailable(_) => return None,
     };
     let image = ball_image(&maps.preview, BALL_PX);
     let tex = ctx.load_texture(format!("terrain-ball-{m}-{use2022}"), image, egui::TextureOptions::LINEAR);
@@ -525,7 +525,7 @@ const BALL_PX: usize = 96;
 /// the upper left; anti-aliased edge.
 fn ball_image(albedo: &[u8], px: usize) -> egui::ColorImage {
     // The mip about 2 texels per screen pixel across one wrap.
-    let levels = rustudio_render::matpack::preview_levels();
+    let levels = roblox_editor_render::matpack::preview_levels();
     let want = (px as u32).max(1);
     let (off, size) = levels.iter().copied().find(|(_, s)| *s <= want).unwrap_or(levels[0]);
     let size = size as usize;

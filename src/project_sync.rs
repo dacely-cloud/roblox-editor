@@ -1,6 +1,6 @@
 //! An open project folder (src/project.rs reads it): the place it builds,
 //! which instance came from which file, the watcher that brings changes on
-//! disk in, and the write-back of edits made in rustudio.
+//! disk in, and the write-back of edits made in Roblox editor.
 //!
 //! Rules kept here:
 //! - only edits to synced instances are written, each to its own file, in
@@ -20,7 +20,7 @@ use std::sync::mpsc;
 use rbx_dom_weak::types::Ref;
 use rbx_dom_weak::ustr;
 
-use rustudio_core::doc::{self, Document};
+use roblox_editor_core::doc::{self, Document};
 use crate::project::{self, Origin, Reader, Snap};
 
 #[path = "project_write.rs"]
@@ -217,7 +217,7 @@ fn collect_mapped(s: &Snap, out: &mut Vec<PathBuf>) {
 
 impl ProjectState {
     /// Whether a path is inside the project's mapped paths (or is one of its
-    /// project files): the only places rustudio writes.
+    /// project files): the only places Roblox editor writes.
     pub fn writable(&self, p: &Path) -> bool {
         self.bound.as_deref().is_none_or(|b| project::within(b, p)) && (p == self.file || self.mapped.iter().any(|m| p.starts_with(m)))
     }
@@ -352,7 +352,7 @@ impl ProjectState {
     }
 
     /// Paths changed on disk since the last call that are really different
-    /// from what rustudio last read or wrote (its own writes come back as
+    /// from what Roblox editor last read or wrote (its own writes come back as
     /// events and are dropped here).
     pub fn poll_disk(&mut self) -> Option<HashSet<PathBuf>> {
         if let Some(rx) = &self.events {
@@ -371,7 +371,7 @@ impl ProjectState {
             }
         }
         let since = self.pending_since?;
-        if since.elapsed().as_millis() < rustudio_core::mech::PROJECT_DEBOUNCE_MS as u128 {
+        if since.elapsed().as_millis() < roblox_editor_core::mech::PROJECT_DEBOUNCE_MS as u128 {
             return None;
         }
         self.pending_since = None;
@@ -578,13 +578,13 @@ mod tests {
         })
     }
 
-    /// RUSTUDIO_PROJECTS=dir1:dir2…: each opened, re-read from disk and
+    /// ROBLOX_EDITOR_PROJECTS=dir1:dir2…: each opened, re-read from disk and
     /// written back without edits — every file must stay byte-identical
     /// (run on /tmp copies of real projects).
     #[test]
     #[ignore]
     fn untouched_round_trip_real_projects() {
-        let Ok(list) = std::env::var("RUSTUDIO_PROJECTS") else { return };
+        let Ok(list) = std::env::var("ROBLOX_EDITOR_PROJECTS") else { return };
         fn hash_tree(d: &Path, out: &mut std::collections::BTreeMap<PathBuf, Vec<u8>>) {
             for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
                 let p = e.path();
@@ -623,7 +623,7 @@ mod tests {
     /// instances each change exactly the right files.
     #[test]
     fn write_back_structure() {
-        let dir = std::env::temp_dir().join(format!("rustudio-test-proj-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("roblox-editor-test-proj-{}", std::process::id()));
         let _ = std::fs::create_dir_all(dir.join("src/Server/Sub"));
         std::fs::write(
             dir.join("default.project.json"),
@@ -633,7 +633,7 @@ mod tests {
         std::fs::write(dir.join("src/Server/A.server.luau"), "print(1)\n").unwrap();
         std::fs::write(dir.join("src/Server/Sub/B.luau"), "return 1\n").unwrap();
         // The trash for this test stays in /tmp.
-        std::env::set_var("RUSTUDIO_TRASH_DIR", dir.join("xdg/Trash"));
+        std::env::set_var("ROBLOX_EDITOR_TRASH_DIR", dir.join("xdg/Trash"));
         let (mut doc, mut st) = open(&dir.join("default.project.json")).unwrap();
         let root = doc.dom.root_ref();
         let server = named(&doc, named(&doc, root, "ServerScriptService").unwrap(), "Server").unwrap();
@@ -712,7 +712,7 @@ mod tests {
     /// symlink) is neither read nor writable.
     #[test]
     fn path_outside_project_is_refused() {
-        let base = std::env::temp_dir().join(format!("rustudio-test-escape-{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("roblox-editor-test-escape-{}", std::process::id()));
         let dir = base.join("proj");
         let _ = std::fs::create_dir_all(dir.join("src"));
         let secret = base.join("outside.txt");
@@ -772,7 +772,7 @@ mod tests {
     /// path out of the repository is still refused.
     #[test]
     fn path_inside_the_repository_is_allowed() {
-        let base = std::env::temp_dir().join(format!("rustudio-test-repo-{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("roblox-editor-test-repo-{}", std::process::id()));
         std::fs::create_dir_all(&base).unwrap();
         // ProjectState stores paths relative to the canonical project file.
         let base = std::fs::canonicalize(base).unwrap();

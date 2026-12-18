@@ -27,8 +27,8 @@ pub use crate::anim_editor::ui_main::ANIM_TIMELINE_NO_SCROLL_RECT_KEY;
 
 /// Active timeline ruler height for the current input mode.
 pub fn timeline_ruler_height() -> f32 {
-    if rustudio_core::rustudio_settings::touch_device()
-        || rustudio_core::rustudio_settings::mobile_ui()
+    if roblox_editor_core::roblox_editor_settings::touch_device()
+        || roblox_editor_core::roblox_editor_settings::mobile_ui()
     {
         TIMELINE_RULER_TOUCH_HEIGHT
     } else {

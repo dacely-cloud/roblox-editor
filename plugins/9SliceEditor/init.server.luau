@@ -1,6 +1,6 @@
 --!strict
 --[[
-    Rustudio Built-in Suite: 9-Slice Editor (Luau / Vide)
+    Roblox editor Built-in Suite: 9-Slice Editor (Luau / Vide)
 
     1:1 recreation of Roblox Studio's 9SliceEditor built-in plugin:
       - Triggered via GuiService.Open9SliceEditor (Properties SliceCenter "...")
@@ -38,7 +38,7 @@ local widget = plugin:CreateDockWidgetPluginGui(
 	DockWidgetPluginGuiInfo.new(Enum.InitialDockState.Float, false, false, 380, 460, 320, 390)
 )
 widget.Title = "9-Slice Editor"
-widget.Name = "Rustudio9SliceEditor"
+widget.Name = "RobloxEditor9SliceEditor"
 
 local C_BG = StudioTheme.color(Enum.StudioStyleGuideColor.MainBackground)
 local C_HEADER = StudioTheme.color(Enum.StudioStyleGuideColor.Titlebar)

@@ -15,7 +15,7 @@ use rbx_dom_weak::types::{Enum, Ref, Variant};
 
 use crate::app::Editor;
 use crate::studio_ui::InsertPopup;
-use rustudio_engine::theme;
+use roblox_editor_engine::theme;
 
 #[derive(Default, Clone)]
 pub struct ClassMeta {
@@ -37,7 +37,7 @@ pub fn class_meta() -> &'static HashMap<String, ClassMeta> {
     if let Some(m) = M.get() {
         return m;
     }
-    let Some(text) = rustudio_core::assets::read_studio_text("ReflectionMetadata.xml") else {
+    let Some(text) = roblox_editor_core::assets::read_studio_text("ReflectionMetadata.xml") else {
         return &EMPTY;
     };
     let mut out = HashMap::new();
@@ -144,7 +144,7 @@ pub fn recommended_children(parent_class: &str) -> Vec<&'static str> {
     let mut exact = Vec::new();
     let mut inherited = Vec::new();
     for (class, meta) in class_meta() {
-        if meta.preferred_parents.is_empty() || !rustudio_core::doc::is_creatable(class) {
+        if meta.preferred_parents.is_empty() || !roblox_editor_core::doc::is_creatable(class) {
             continue;
         }
         let mut rung = None;
@@ -153,7 +153,7 @@ pub fn recommended_children(parent_class: &str) -> Vec<&'static str> {
                 rung = Some(0);
                 break;
             }
-            if rung.is_none() && rustudio_core::doc::is_a(parent_class, parent) {
+            if rung.is_none() && roblox_editor_core::doc::is_a(parent_class, parent) {
                 rung = Some(1);
             }
         }
@@ -163,8 +163,8 @@ pub fn recommended_children(parent_class: &str) -> Vec<&'static str> {
             None => {}
         }
     }
-    if rustudio_core::doc::is_a(parent_class, "GuiObject")
-        && rustudio_core::doc::is_creatable("UIBlur")
+    if roblox_editor_core::doc::is_a(parent_class, "GuiObject")
+        && roblox_editor_core::doc::is_creatable("UIBlur")
         && !exact.contains(&"UIBlur") && !inherited.contains(&"UIBlur") {
         inherited.push("UIBlur");
     }
@@ -202,7 +202,7 @@ pub fn member_meta() -> &'static HashMap<(String, String), (Option<i32>, bool)> 
     if let Some(m) = M.get() {
         return m;
     }
-    let Some(text) = rustudio_core::assets::read_studio_text("ReflectionMetadata.xml") else {
+    let Some(text) = roblox_editor_core::assets::read_studio_text("ReflectionMetadata.xml") else {
         return &EMPTY;
     };
     let mut out = HashMap::new();
@@ -239,7 +239,7 @@ pub fn member_meta() -> &'static HashMap<(String, String), (Option<i32>, bool)> 
 const AVATAR_TYPES: [(&str, u32, &str); 3] = [
     ("R15", 1, "Characters use the R15 body (15 parts)."),
     ("R6", 0, "Characters use the classic R6 body (6 parts)."),
-    ("Player Choice", 2, "Each player's own avatar decides (rustudio: your avatar when signed in, else R15)."),
+    ("Player Choice", 2, "Each player's own avatar decides (Roblox editor: your avatar when signed in, else R15)."),
 ];
 
 impl Editor {
@@ -395,7 +395,7 @@ impl Editor {
         let mut chosen: Option<String> = None;
         let mut close = false;
         let screen = ctx.content_rect();
-        let mobile = rustudio_core::rustudio_settings::mobile_ui();
+        let mobile = roblox_editor_core::roblox_editor_settings::mobile_ui();
         let ime_h = crate::android_bridge::ime_height_for(ctx);
         let insets = crate::android_bridge::safe_insets_for(ctx);
         let top_min = screen.min.y + insets[1].max(6.0);
@@ -448,11 +448,11 @@ impl Editor {
                     // first, then the rest of the list.
                     let recommended = if q.is_empty() { recommended_children(&parent_class) } else { Vec::new() };
                     let recommended_set: HashSet<&str> = recommended.iter().copied().collect();
-                    let mut classes: Vec<&str> = rustudio_core::doc::db()
+                    let mut classes: Vec<&str> = roblox_editor_core::doc::db()
                         .classes
                         .keys()
                         .copied()
-                        .filter(|c| rustudio_core::doc::is_creatable(c) && c.to_lowercase().contains(&q))
+                        .filter(|c| roblox_editor_core::doc::is_creatable(c) && c.to_lowercase().contains(&q))
                         .collect();
                     if q.is_empty() {
                         classes.sort_by_key(|c| (category_of(c), c.to_string()));
@@ -590,14 +590,14 @@ mod tests {
             unique.dedup();
             assert_eq!(unique.len(), list.len(), "{parent} has a duplicate recommendation");
             for class in list {
-                assert!(rustudio_core::doc::is_creatable(class), "{class} is recommended but not creatable");
+                assert!(roblox_editor_core::doc::is_creatable(class), "{class} is recommended but not creatable");
             }
         }
     }
 
     #[test]
     fn set_avatar_type_updates_starter_player_and_avatar_body_rules() {
-        let mut doc = rustudio_core::doc::Document::new_place();
+        let mut doc = roblox_editor_core::doc::Document::new_place();
         let root = doc.dom.root_ref();
         let sp = doc.find_child(root, "StarterPlayer").unwrap();
         let avs = doc.insert(root, rbx_dom_weak::InstanceBuilder::new("AvatarSettings").with_name("AvatarSettings"));
@@ -608,7 +608,7 @@ mod tests {
         assert_eq!(doc.avatar_type(), 1);
 
         let ctx = egui::Context::default();
-        let mut app = crate::app::RustudioApp::new_in(
+        let mut app = crate::app::RobloxEditorApp::new_in(
             &ctx,
             None,
             None,
@@ -643,7 +643,7 @@ mod tests {
     #[test]
     fn avatar_settings_action_toggles_floating_window_instead_of_docking() {
         let ctx = egui::Context::default();
-        let mut app = crate::app::RustudioApp::new_in(
+        let mut app = crate::app::RobloxEditorApp::new_in(
             &ctx,
             None,
             None,

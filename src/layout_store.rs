@@ -4,16 +4,16 @@
 //! where each panel was last docked, the window's size, position and
 //! maximized state, UI zoom, ribbon tab, run type, snapping and grid.
 //! Studio keeps these between sessions; so do we, in
-//! `$XDG_CONFIG_HOME/rustudio/layout.json`.
+//! `$XDG_CONFIG_HOME/roblox-editor/layout.json`.
 //!
 //! Only plain interactive runs read or write it (`Harness::plain`, no
 //! `--window`): tests, benches and screenshots keep the default layout.
-//! `RUSTUDIO_NO_LAYOUT=1` ignores it too; `RUSTUDIO_LAYOUT=1` forces it on. Script tabs aren't kept (they
+//! `ROBLOX_EDITOR_NO_LAYOUT=1` ignores it too; `ROBLOX_EDITOR_LAYOUT=1` forces it on. Script tabs aren't kept (they
 //! name instances of the place that was open).
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use rustudio_core::time::{Duration, Instant};
+use roblox_editor_core::time::{Duration, Instant};
 
 use egui_dock::DockState;
 use serde::{Deserialize, Serialize};
@@ -96,7 +96,7 @@ impl SavedTab {
     }
 }
 
-/// A panel window (src/panels.rs): its key (app id `rustudio-panel-<key>`),
+/// A panel window (src/panels.rs): its key (app id `roblox-editor-panel-<key>`),
 /// its tabs, inner size and outer position in logical pixels.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SavedPopped {
@@ -186,8 +186,8 @@ pub struct DraggerSettings {
 }
 
 fn path() -> PathBuf {
-    let base = rustudio_core::paths::config();
-    base.join("rustudio").join("layout.json")
+    let base = roblox_editor_core::paths::config();
+    base.join("roblox-editor").join("layout.json")
 }
 
 impl Harness {
@@ -211,7 +211,7 @@ impl Harness {
 }
 
 impl Harness {
-    /// The in-game settings (crates/rustudio-core/src/game_settings.rs) are the user's: kept for
+    /// The in-game settings (crates/roblox-editor-core/src/game_settings.rs) are the user's: kept for
     /// any run a person plays in (`--play` / opening a Roblox place too),
     /// never for tests, benches, screenshots or scripted input.
     pub fn keeps_game_settings(&self) -> bool {
@@ -222,32 +222,32 @@ impl Harness {
             && self.ui_shots.is_none()
             && self.run.input.actions.is_empty()
             && self.run.shots.is_empty()
-            && std::env::var_os("RUSTUDIO_NO_LAYOUT").is_none()
+            && std::env::var_os("ROBLOX_EDITOR_NO_LAYOUT").is_none()
     }
 }
 
 /// Whether this run keeps its layout (see the module doc).
 pub fn enabled(h: &Harness) -> bool {
-    // RUSTUDIO_LAYOUT=1 forces it (checking a saved layout with --screenshot).
-    if std::env::var_os("RUSTUDIO_LAYOUT").is_some() {
+    // ROBLOX_EDITOR_LAYOUT=1 forces it (checking a saved layout with --screenshot).
+    if std::env::var_os("ROBLOX_EDITOR_LAYOUT").is_some() {
         return true;
     }
     let window_arg = std::env::args().any(|a| a == "--window");
-    h.plain() && !window_arg && std::env::var_os("RUSTUDIO_NO_LAYOUT").is_none()
+    h.plain() && !window_arg && std::env::var_os("ROBLOX_EDITOR_NO_LAYOUT").is_none()
 }
 
 pub fn load() -> Option<Layout> {
     #[cfg(target_arch = "wasm32")]
     let text = web_sys::window()
         .and_then(|w| w.local_storage().ok().flatten())
-        .and_then(|s| s.get_item("rustudio_layout_v1").ok().flatten())?;
+        .and_then(|s| s.get_item("roblox_editor_layout_v1").ok().flatten())?;
     #[cfg(not(target_arch = "wasm32"))]
     let text = std::fs::read_to_string(path()).ok()?;
     match serde_json::from_str::<Layout>(&text) {
         Ok(l) if l.version == VERSION => Some(l),
         Ok(_) => None,
         Err(e) => {
-            eprintln!("rustudio: ignoring {}: {e}", path().display());
+            eprintln!("Roblox editor: ignoring {}: {e}", path().display());
             None
         }
     }
@@ -295,7 +295,7 @@ impl Layout {
             // Migrate legacy single-zoom save into mobile_zoom once.
             ed.ui.mobile_zoom = z.clamp(0.5, 3.0);
         }
-        let mobile_now = rustudio_core::rustudio_settings::mobile_ui();
+        let mobile_now = roblox_editor_core::roblox_editor_settings::mobile_ui();
         ed.ui.last_mobile_ui_mode = mobile_now;
         ed.ui.zoom = if mobile_now {
             ed.ui.mobile_zoom
@@ -328,10 +328,10 @@ impl Layout {
         if let Some(v) = self.show_view_selector { ed.ui.show_view_selector = v; }
         if let Some(v) = self.show_status_bar { ed.ui.show_status_bar = v; }
         if let Some(v) = self.show_fly_pad { ed.mobile_ui.show_fly_pad = v; }
-        if rustudio_core::rustudio_settings::has_saved_rotation_lock() {
-            crate::android_bridge::set_orientation(rustudio_core::rustudio_settings::rotation_lock_mode());
+        if roblox_editor_core::roblox_editor_settings::has_saved_rotation_lock() {
+            crate::android_bridge::set_orientation(roblox_editor_core::roblox_editor_settings::rotation_lock_mode());
         } else if let Some(v) = self.orientation_mode {
-            rustudio_core::rustudio_settings::set_rotation_lock_mode(v);
+            roblox_editor_core::roblox_editor_settings::set_rotation_lock_mode(v);
             crate::android_bridge::set_orientation(v);
         }
         if let Some(v) = self.show_welds { ed.show_welds = v; }
@@ -541,7 +541,7 @@ impl Saver {
         #[cfg(target_arch = "wasm32")]
         {
             if let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
-                if storage.set_item("rustudio_layout_v1", &text).is_ok() {
+                if storage.set_item("roblox_editor_layout_v1", &text).is_ok() {
                     self.last = Some(text);
                 }
             }
@@ -615,12 +615,12 @@ mod tests {
         assert_eq!(restored.popped.len(), 2, "the scripts-only window isn't kept");
         let out = &restored.popped[0];
         assert_eq!(out.key, "output");
-        assert_eq!(out.app_id(), "rustudio-panel-output");
+        assert_eq!(out.app_id(), "roblox-editor-panel-output");
         assert_eq!(out.tabs(), vec![Tab::Output, Tab::TerrainEditor]);
         assert_eq!(out.size, [640.0, 360.0]);
         assert_eq!(out.pos, Some([2000.0, 100.0]));
         let b = out.builder();
-        assert_eq!(b.app_id.as_deref(), Some("rustudio-panel-output"));
+        assert_eq!(b.app_id.as_deref(), Some("roblox-editor-panel-output"));
         assert_eq!(b.position, Some(egui::pos2(2000.0, 100.0)));
         assert_eq!(b.inner_size, Some(egui::vec2(640.0, 360.0)));
         let props = &restored.popped[1];

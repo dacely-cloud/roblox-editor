@@ -1,6 +1,6 @@
 --!strict
 --[[
-    Rustudio Built-in Suite: Tag Editor (Luau / Vide)
+    Roblox editor Built-in Suite: Tag Editor (Luau / Vide)
 
     1:1 recreation of Roblox Studio's TagEditor built-in plugin
     (TagTopPane, NewTagTextInput, TagListView, TagListRow, TagSettingsToggleButton)
@@ -42,7 +42,7 @@ local widgetInfo = DockWidgetPluginGuiInfo.new(
 
 local widget = plugin:CreateDockWidgetPluginGui("TagEditor", widgetInfo)
 widget.Title = "Tag Editor"
-widget.Name = "RustudioTagEditor"
+widget.Name = "RobloxEditorTagEditor"
 
 -- Studio TagEditor textures (verified in StudioContent/textures/TagEditor/ & StudioSharedUI)
 local ICON_SEARCH = "rbxasset://textures/StudioSharedUI/search.png"
@@ -280,7 +280,7 @@ local function TagEditorApp()
 			return
 		end
 		local folder = Instance.new("Folder")
-		folder.Name = "RustudioTagWorldView"
+		folder.Name = "RobloxEditorTagWorldView"
 		local seen: { [Instance]: boolean } = {}
 		local targetTags = if sel and table.find(tags, sel) then { sel } else tags
 		for _, tagName in ipairs(targetTags) do

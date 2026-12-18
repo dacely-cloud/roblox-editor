@@ -11,12 +11,12 @@ use crate::anim_editor::{
 };
 use glam::Vec3;
 use rbx_dom_weak::{types::Ref, InstanceBuilder};
-use rustudio_core::{
+use roblox_editor_core::{
     body::{is_rigid_joint, joint_enabled, joint_parts},
     doc::{xform_of, Document},
     math::{cf32, cf_mul, Xform},
 };
-use rustudio_physics::ik::IkDragger;
+use roblox_editor_physics::ik::IkDragger;
 use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Debug)]
@@ -73,8 +73,8 @@ impl PhysicalRig {
             // Upgraded R15 shoulders use JointRotation attachments nested
             // beneath the rig attachments. Match by owning body part.
             let (Some((p, _)), Some((q, _))) = (
-                rustudio_core::attachment::in_part(doc, a, true),
-                rustudio_core::attachment::in_part(doc, b, true),
+                roblox_editor_core::attachment::in_part(doc, a, true),
+                roblox_editor_core::attachment::in_part(doc, b, true),
             ) else {
                 continue;
             };
@@ -215,7 +215,7 @@ fn add_constraint(
     };
     let mut att = [Ref::none(); 2];
     for (i, &a) in link.attachments.iter().enumerate() {
-        let (part, mut frame) = rustudio_core::attachment::in_part(doc, a, true)?;
+        let (part, mut frame) = roblox_editor_core::attachment::in_part(doc, a, true)?;
         scratch.dom.get_by_ref(part)?;
         // The plugin fixes axes on direct attachments only. Keep the
         // authored local rotation on nested sockets.

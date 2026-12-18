@@ -1,6 +1,6 @@
 --!strict
 --[[
-    Rustudio Built-in Suite: Material Manager (Luau / Vide)
+    Roblox editor Built-in Suite: Material Manager (Luau / Vide)
 
     1:1 recreation of Roblox Studio's MaterialManager built-in plugin
     (MaterialPreview, TopBar, SideBar, MaterialGrid):
@@ -41,7 +41,7 @@ local widget = plugin:CreateDockWidgetPluginGui(
 	DockWidgetPluginGuiInfo.new(Enum.InitialDockState.Bottom, false, false, 900, 260, 420, 180)
 )
 widget.Title = "Material Manager"
-widget.Name = "RustudioMaterialManager"
+widget.Name = "RobloxEditorMaterialManager"
 
 local ICON_CREATE = "rbxasset://textures/MaterialManager/Create_New_Variant.png"
 local ICON_APPLY = "rbxasset://textures/MaterialManager/Apply_to_Selection.png"

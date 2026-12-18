@@ -72,7 +72,7 @@ struct DopeContextTarget {
 }
 
 fn dopesheet_hit_x_radius() -> f32 {
-    if rustudio_core::rustudio_settings::mobile_ui() {
+    if roblox_editor_core::roblox_editor_settings::mobile_ui() {
         20.0
     } else {
         (KEYFRAME_WIDTH * 0.5 + 8.0).max(12.0)
@@ -114,7 +114,7 @@ fn find_dope_keyframe_hit<'a>(hits: &'a [DopeKeyframeHit], pos: Pos2) -> Option<
     }
     // 2. On touch/mobile, allow a small vertical slack around keyframe centers so
     //    slightly off-row finger taps still grab the closest keyframe reliably.
-    if rustudio_core::rustudio_settings::mobile_ui() {
+    if roblox_editor_core::roblox_editor_settings::mobile_ui() {
         let ry = TRACK_HEIGHT * 0.65;
         return hits
             .iter()

@@ -1,5 +1,5 @@
 //! Safe read snapshot and undoable write command queue bridging programmable
-//! RusTudio addons (`rustudio.doc`) with `rustudio_core::doc::Document`.
+//! Roblox editor addons (`roblox_editor.doc`) with `roblox_editor_core::doc::Document`.
 //!
 //! Reads execute against a lazily-refreshed [`DocSnapshot`] rebuilt only when
 //! `(journal_end, selection, title, root_ref)` changes, and writes queue
@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use rbx_dom_weak::types::{Attributes, Color3, Enum, Ref, Tags, Variant, Vector3};
 use rbx_dom_weak::{InstanceBuilder, ustr};
-use rustudio_core::doc::Document;
+use roblox_editor_core::doc::Document;
 
 /// Stable opaque string key for an instance [`Ref`] inside Luau addons.
 pub fn ref_id(r: Ref) -> String {

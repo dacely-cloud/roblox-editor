@@ -63,12 +63,12 @@ impl TextCursorState {
         galley: &Galley,
         is_being_dragged: bool,
     ) -> bool {
-        // rustudio patch: double/triple click select on the second/third
+        // Roblox editor patch: double/triple click select on the second/third
         // *press* (as Windows/Studio do), not on release, and a drag after a
         // double/triple press extends by whole words/lines.
         let text = galley.text();
         let drag_id = click_mode_id(response.id);
-        // rustudio patch: also inspect the PointerButton press event's own
+        // Roblox editor patch: also inspect the PointerButton press event's own
         // modifiers so releasing Shift in the same frame as the click never
         // drops the selection.
         let shift = ui.input(|i| {
@@ -85,7 +85,7 @@ impl TextCursorState {
                     )
                 })
         });
-        // rustudio patch: in click-only / touch-scroll-priority mode
+        // Roblox editor patch: in click-only / touch-scroll-priority mode
         // (`!response.sense.senses_drag()`), never react on pointer-down so
         // 1-finger scroll swipes (even rapid repeated swipes) pass straight to
         // the enclosing ScrollArea without focusing or opening the soft keyboard.
@@ -116,7 +116,7 @@ impl TextCursorState {
         }
 
         let pressed_here = response.hovered() && ui.input(|i| i.pointer.primary_pressed());
-        // rustudio patch: Shift+Click must always extend the selection from its
+        // Roblox editor patch: Shift+Click must always extend the selection from its
         // anchor, never trigger double/triple-click word/line selection.
         let count = if pressed_here && !shift { press_count(ui) } else { 0 };
         if count == 1 || (pressed_here && shift) {
@@ -170,10 +170,10 @@ impl TextCursorState {
 }
 
 fn click_mode_id(widget: crate::Id) -> crate::Id {
-    widget.with("rustudio_click_mode")
+    widget.with("roblox_editor_click_mode")
 }
 
-/// rustudio patch: while dragging after a double/triple press on `widget`,
+/// Roblox editor patch: while dragging after a double/triple press on `widget`,
 /// the selection grown by whole words/lines from the pressed word/line to
 /// the one under `cursor`. `None` for a plain (character) drag.
 pub(crate) fn click_mode_drag_range(
@@ -205,7 +205,7 @@ fn sorted(r: CCursorRange) -> (CCursor, CCursor) {
     }
 }
 
-/// rustudio patch: count quick primary presses near the same spot
+/// Roblox editor patch: count quick primary presses near the same spot
 /// (1 = caret, 2 = word, 3 = line), once per frame so several text widgets
 /// asking in the same frame (or a discarded pass re-running it) agree.
 fn press_count(ui: &Ui) -> u8 {
@@ -216,7 +216,7 @@ fn press_count(ui: &Ui) -> u8 {
         pos: Option<crate::Pos2>,
         count: u8,
     }
-    let id = crate::Id::new("rustudio_text_press_count");
+    let id = crate::Id::new("roblox_editor_text_press_count");
     let pass = ui.ctx().cumulative_frame_nr();
     let (time, pos, delay) = ui.input(|i| {
         (i.time, i.pointer.interact_pos(), 0.4)
@@ -240,7 +240,7 @@ fn press_count(ui: &Ui) -> u8 {
 }
 
 fn select_word_at(text: &str, ccursor: CCursor) -> CCursorRange {
-    // rustudio patch: the run of same-class characters under the pointer
+    // Roblox editor patch: the run of same-class characters under the pointer
     // (word chars, spaces, or one punctuation mark), never spilling into the
     // previous word when the pointer sits on a word's first letter.
     let chars: Vec<char> = text.chars().collect();

@@ -1,6 +1,6 @@
 //! Asset thumbnails for the Toolbox: thumbnails.roblox.com in batches,
 //! the PNGs from the CDN, decoded on worker threads, kept on disk
-//! (`<cache>/rustudio/toolbox-thumbs/<id>_<size>.png`, a day) and in
+//! (`<cache>/roblox-editor/toolbox-thumbs/<id>_<size>.png`, a day) and in
 //! memory as egui textures (least recently used dropped past a cap). The
 //! UI thread only asks (`get`) and uploads a few decoded images a frame.
 
@@ -12,7 +12,7 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 #[cfg(target_arch = "wasm32")]
 use std::sync::Arc;
-use rustudio_core::time::{Duration, Instant};
+use roblox_editor_core::time::{Duration, Instant};
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::SystemTime;
 
@@ -105,7 +105,7 @@ impl Default for Thumbs {
             retry: Vec::new(),
             inflight: HashSet::new(),
             #[cfg(not(target_arch = "wasm32"))]
-            dir: rustudio_core::paths::cache().join("rustudio").join("toolbox-thumbs"),
+            dir: roblox_editor_core::paths::cache().join("roblox-editor").join("toolbox-thumbs"),
             ready: VecDeque::new(),
             uploaded_last_frame: 0,
             pending_tries: HashMap::new(),

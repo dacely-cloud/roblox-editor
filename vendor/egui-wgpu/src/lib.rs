@@ -20,7 +20,7 @@ pub use wgpu;
 
 /// Low-level painting of [`egui`](https://github.com/emilk/egui) on [`wgpu`].
 mod renderer;
-/// rustudio: textures made ahead of need (see the module).
+/// Roblox editor: textures made ahead of need (see the module).
 pub mod prewarm;
 
 mod setup;
@@ -251,7 +251,7 @@ impl RenderState {
                     }
                 }?;
 
-                // rustudio: never fail to start because the preferred
+                // Roblox editor: never fail to start because the preferred
                 // adapter refused the device (a missing limit or feature on
                 // that backend): try the next one the selector picks from
                 // those not tried yet.
@@ -270,7 +270,7 @@ impl RenderState {
                     #[cfg(not(target_arch = "wasm32"))]
                     {
                         log::warn!(
-                            target: "rustudio::gpu",
+                            target: "roblox_editor::gpu",
                             "{} refused the device ({err}); trying the next adapter",
                             adapter_info_summary(&adapter.get_info())
                         );

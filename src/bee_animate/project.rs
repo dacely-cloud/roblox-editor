@@ -13,7 +13,7 @@ use crate::{
 };
 use glam::{Mat3, Quat};
 use rbx_dom_weak::types::{Ref, Variant};
-use rustudio_core::{
+use roblox_editor_core::{
     doc::{self, Document},
     math::Xform,
 };

@@ -1,5 +1,5 @@
 //! One-step import from a real Studio install: its local plugins, its
-//! installed plugins and their settings files, copied into rustudio's store.
+//! installed plugins and their settings files, copied into Roblox editor's store.
 //! The source is only read.
 //!
 //! Where Studio keeps them:
@@ -59,7 +59,7 @@ pub fn detect() -> Vec<StudioInstall> {
             }
         }
     }
-    let base = rustudio_core::paths::home().join(".var/app/org.vinegarhq.Vinegar");
+    let base = roblox_editor_core::paths::home().join(".var/app/org.vinegarhq.Vinegar");
     let mut roots = vec![("Vinegar".to_string(), base.join("data/vinegar"))];
     for d in dirs_in(&base) {
         let name = d.file_name().unwrap().to_string_lossy().to_string();

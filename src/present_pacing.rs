@@ -15,11 +15,11 @@
 //! vblank the compositor latches on, so one frame is shown each refresh.
 //! Without the protocol the window keeps winit's one-callback pacing.
 
-use rustudio_core::time::{Duration, Instant};
+use roblox_editor_core::time::{Duration, Instant};
 
 use eframe::egui_wgpu::{self, winit::PresentStage};
 
-/// Watches the root window's paint (and traces it, `RUSTUDIO_PRESENT_TRACE`).
+/// Watches the root window's paint (and traces it, `ROBLOX_EDITOR_PRESENT_TRACE`).
 pub fn install() {
     egui_wgpu::winit::set_present_observer(observe);
 }
@@ -134,7 +134,7 @@ mod wayland {
         }
         if !OVERLAP.load(Ordering::Relaxed) && vblank().is_some() {
             OVERLAP.store(true, Ordering::Relaxed);
-            window.set_max_frame_callbacks_in_flight(rustudio_core::mech::PRESENT_FRAMES_IN_FLIGHT);
+            window.set_max_frame_callbacks_in_flight(roblox_editor_core::mech::PRESENT_FRAMES_IN_FLIGHT);
         }
     }
 
@@ -167,7 +167,7 @@ mod wayland {
         let id = unsafe { ObjectId::from_ptr(WlSurface::interface(), handle.surface.as_ptr().cast()) }.ok()?;
         let surface = WlSurface::from_id(&conn, id).ok()?;
         let _ = std::thread::Builder::new()
-            .name("rustudio-present-feedback".into())
+            .name("roblox-editor-present-feedback".into())
             .spawn(move || while queue.blocking_dispatch(&mut State).is_ok() {});
         Some(Mutex::new(Feedback { qh, presentation, surface }))
     }

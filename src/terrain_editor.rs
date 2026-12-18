@@ -16,16 +16,16 @@ use glam::Vec3;
 use rbx_dom_weak::types::{BinaryString, Ref, Variant};
 
 #[cfg(any(target_os = "ios", target_os = "android"))]
-use rustudio_core::ios_dialog as rfd;
+use roblox_editor_core::ios_dialog as rfd;
 use rbx_dom_weak::ustr;
 
 use crate::app::Editor;
-use rustudio_core::terrain::{self, Voxels, VOXEL, WATER};
+use roblox_editor_core::terrain::{self, Voxels, VOXEL, WATER};
 use crate::terrain_brush::{self as brush, BrushOp, FlattenMode, Pivot, PlaneLock, Shape};
 use crate::terrain_gen::{self as gen, Biome};
-use rustudio_core::terrain_region::{self as region, Region, Rot};
+use roblox_editor_core::terrain_region::{self as region, Region, Rot};
 use crate::terrain_ui::{self as tui, Seg, TileIcon};
-use rustudio_engine::theme;
+use roblox_editor_engine::theme;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tool {
@@ -215,7 +215,7 @@ struct BrushStroke {
     plane: Option<(Vec3, Vec3)>,
     plane_y: f32,
     snapshot: Option<Voxels>,
-    last: rustudio_core::time::Instant,
+    last: roblox_editor_core::time::Instant,
     state: brush::StrokeState,
     applied: bool,
 }
@@ -425,7 +425,7 @@ impl Editor {
     }
 
     fn terrain_editing_allowed(&self) -> bool {
-        self.game.play.is_none() && self.game.doc.kind == rustudio_core::doc::DocKind::Place
+        self.game.play.is_none() && self.game.doc.kind == roblox_editor_core::doc::DocKind::Place
     }
 
     /// A box for Select / Generate / Import when there is none: Studio
@@ -477,7 +477,7 @@ impl Editor {
                     action = settings_panel(ui, te, tool, has_terrain);
                 }
                 let mobile_pad = cfg!(target_os = "android")
-                    || rustudio_core::rustudio_settings::mobile_ui();
+                    || roblox_editor_core::roblox_editor_settings::mobile_ui();
                 ui.add_space(if mobile_pad { 56.0 } else { 12.0 });
             });
         });
@@ -577,7 +577,7 @@ impl Editor {
         let done = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let (tx, rx) = std::sync::mpsc::channel();
         let worker_done = done.clone();
-        let spawned = rustudio_core::task::spawn_named("terrain-generate", move || {
+        let spawned = roblox_editor_core::task::spawn_named("terrain-generate", move || {
             let mut v = Voxels::decode(&bytes).unwrap_or_else(|_| Voxels::empty());
             gen::generate_with_progress(&mut v, b.lo, b.size, &opts, Some(&worker_done));
             let _ = tx.send(v.encode());
@@ -833,9 +833,9 @@ impl Editor {
                 plane,
                 plane_y,
                 snapshot,
-                last: rustudio_core::time::Instant::now()
+                last: roblox_editor_core::time::Instant::now()
                     .checked_sub(std::time::Duration::from_secs(1))
-                    .unwrap_or_else(rustudio_core::time::Instant::now),
+                    .unwrap_or_else(roblox_editor_core::time::Instant::now),
                 state: brush::StrokeState::default(),
                 applied: false,
             });
@@ -855,7 +855,7 @@ impl Editor {
             let ticks = (stroke.last.elapsed().as_secs_f32() / brush::INTERVAL_S).floor().min(4.0) as usize;
             let ticks = if just_started { ticks.max(1) } else { ticks };
             if let (true, Some((p, _))) = (ticks > 0, hit) {
-                stroke.last = rustudio_core::time::Instant::now();
+                stroke.last = roblox_editor_core::time::Instant::now();
                 params.plane_y = stroke.plane_y;
                 let steps = if op == BrushOp::Flatten { ticks * brush::FLATTEN_STEPS_PER_FRAME } else { ticks.min(1) };
                 if let Some((mut v, mut prev_dirty, prev_water)) = self.game.terrain_brushed.take() {
@@ -878,7 +878,7 @@ impl Editor {
                             ),
                         });
                         let water = prev_water || params.material == WATER || !params.ignore_water;
-                        for chunk in rustudio_core::terrain::dirty_box(lo, hi) {
+                        for chunk in roblox_editor_core::terrain::dirty_box(lo, hi) {
                             if !prev_dirty.contains(&chunk) {
                                 prev_dirty.push(chunk);
                             }
@@ -908,7 +908,7 @@ impl Editor {
                             ),
                         });
                         let water = params.material == WATER || !params.ignore_water;
-                        self.game.terrain_brushed = Some((v, rustudio_core::terrain::dirty_box(lo, hi), water));
+                        self.game.terrain_brushed = Some((v, roblox_editor_core::terrain::dirty_box(lo, hi), water));
                         self.game.terrain_drawn = Some((id, r, Voxels::empty()));
                         self.game.scene.terrain_dirty = true;
                     } else {
@@ -1197,7 +1197,7 @@ fn selection_rows(ui: &mut egui::Ui, te: &mut TerrainEditor, transform: bool) {
     tui::row(ui, "Snap to Voxels", tui::ROW_H, |ui| tui::checkbox(ui, &mut te.snap_selection, None));
     if changed {
         // Whole voxels (the box snaps outward to the grid either way:
-        // rustudio's regions are voxel boxes).
+        // Roblox editor's regions are voxel boxes).
         if te.snap_selection {
             size = size.map(snap4);
         }
@@ -1384,7 +1384,7 @@ pub fn ray_voxels(v: &Voxels, origin: Vec3, dir: Vec3, max: f32, ignore_water: b
 // ------------------------------------------------------------ region tools
 
 /// The box's twelve edges, on screen.
-fn box_edges(cam: &rustudio_render::camera::Camera, rect: Rect, b: &RegionBox) -> Vec<[Pos2; 2]> {
+fn box_edges(cam: &roblox_editor_render::camera::Camera, rect: Rect, b: &RegionBox) -> Vec<[Pos2; 2]> {
     let (lo, hi) = (b.min(), b.max());
     let corner = |i: usize| Vec3::new(if i & 1 != 0 { hi.x } else { lo.x }, if i & 2 != 0 { hi.y } else { lo.y }, if i & 4 != 0 { hi.z } else { lo.z });
     let mut out = Vec::new();
@@ -1668,7 +1668,7 @@ impl Editor {
         for axis in 0..3 {
             let dir = Vec3::AXES[axis];
             if tool == Tool::Transform {
-                let radius = (half.length() + 12.0 * wpp).max(rustudio_core::mech::GIZMO_RING_PX * wpp);
+                let radius = (half.length() + 12.0 * wpp).max(roblox_editor_core::mech::GIZMO_RING_PX * wpp);
                 let (u, v) = (Vec3::AXES[(axis + 1) % 3], Vec3::AXES[(axis + 2) % 3]);
                 let pts: Vec<Pos2> = (0..=96)
                     .filter_map(|i| {
@@ -1684,7 +1684,7 @@ impl Editor {
                 let face = c + dir * sign as f32 * half[axis];
                 if tool == Tool::Transform {
                     let base = face + dir * sign as f32 * 12.0 * wpp;
-                    let tip = base + dir * sign as f32 * rustudio_core::mech::GIZMO_ARROW_PX * 0.55 * wpp;
+                    let tip = base + dir * sign as f32 * roblox_editor_core::mech::GIZMO_ARROW_PX * 0.55 * wpp;
                     if let (Some(a), Some(t)) = (self.game.cam.project(rect, base), self.game.cam.project(rect, tip)) {
                         out.push((RegionHandle::Arrow(axis, sign), vec![a, t]));
                     }
@@ -1713,10 +1713,10 @@ impl Editor {
         };
         let sea = tool == Tool::SeaLevel;
         let touch_ui = cfg!(target_os = "android")
-            || rustudio_core::rustudio_settings::mobile_ui()
-            || rustudio_core::rustudio_settings::touch_device()
+            || roblox_editor_core::roblox_editor_settings::mobile_ui()
+            || roblox_editor_core::roblox_editor_settings::touch_device()
             || ctx.input(|i| i.has_touch_screen());
-        let hit_px = if touch_ui { 28.0 } else { rustudio_core::mech::GIZMO_HIT_PX };
+        let hit_px = if touch_ui { 28.0 } else { roblox_editor_core::mech::GIZMO_HIT_PX };
         let multi_touch = ctx.input(|i| i.multi_touch().is_some());
         let on_pad = self.mobile_ui.joystick_active
             || self.mobile_ui.joystick_touch.is_some()
@@ -1951,7 +1951,7 @@ mod tests {
     #[test]
     fn terrain_preview_survives_ui_updates_but_cannot_overwrite_new_edits() {
         let ctx = egui::Context::default();
-        let mut app = crate::app::RustudioApp::new_in(
+        let mut app = crate::app::RobloxEditorApp::new_in(
             &ctx, None, None, None, crate::app::Harness::test_empty(), false,
         );
         let ed = &mut app.ed;

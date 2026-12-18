@@ -5,10 +5,10 @@
 use std::io::Write;
 use std::process::{Command, Stdio};
 
-use rustudio_account::{api, session, AccountConfig, PublishKeyStore};
-use rustudio_core::{assets, offline, studio_vfs};
-use rustudio_engine::runtime::domains::services::stream;
-use rustudio_player::account::{Account, SessionState};
+use roblox_editor_account::{api, session, AccountConfig, PublishKeyStore};
+use roblox_editor_core::{assets, offline, studio_vfs};
+use roblox_editor_engine::runtime::domains::services::stream;
+use roblox_editor_player::account::{Account, SessionState};
 
 #[test]
 fn no_account_restoration_or_network_clients() {
@@ -54,7 +54,7 @@ fn offline_scripts_can_load_bundled_assets_without_a_session() {
 
 #[test]
 fn avatar_loader_uses_a_supplied_head_without_a_conversion_service() {
-    use rustudio_engine::runtime::domains::avatar::web;
+    use roblox_editor_engine::runtime::domains::avatar::web;
     offline::enable();
     let bytes = br#"<roblox version="4"><Item class="MeshPart"><Properties><string name="Name">Head</string></Properties></Item></roblox>"#.to_vec();
     studio_vfs::insert_rbx_asset(58, std::sync::Arc::new(bytes.clone()));
@@ -102,8 +102,8 @@ fn offline_launch_rejects_network_modes_and_extensions_before_startup() {
         &["--with-addons"],
         &["--install-studio-content"],
     ] {
-        let result = Command::new(env!("CARGO_BIN_EXE_rustudio"))
-            .env("RUSTUDIO_NEXA_OFFLINE", "1")
+        let result = Command::new(env!("CARGO_BIN_EXE_roblox-editor"))
+            .env("ROBLOX_EDITOR_NEXA_OFFLINE", "1")
             .args(args)
             .args(["--no-render", "--play-only", "--seconds", "0.1"])
             .output()
@@ -116,8 +116,8 @@ fn offline_launch_rejects_network_modes_and_extensions_before_startup() {
 #[test]
 fn edit_luau_cannot_use_network_even_when_http_is_enabled() {
     // Even without the launcher setting the flag, edit mode is offline.
-    let mut worker = Command::new(env!("CARGO_BIN_EXE_rustudio"))
-        .env_remove("RUSTUDIO_NEXA_OFFLINE")
+    let mut worker = Command::new(env!("CARGO_BIN_EXE_roblox-editor"))
+        .env_remove("ROBLOX_EDITOR_NEXA_OFFLINE")
         .arg("--nexa-edit")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

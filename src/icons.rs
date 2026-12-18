@@ -1,23 +1,23 @@
-//! Rustudio logo, bundled primitive artwork, and Tabler class glyphs.
+//! Roblox editor logo, bundled primitive artwork, and Tabler class glyphs.
 
 use egui::{Painter, Rect, Sense, Vec2};
 
 /// The same embedded artwork is used in the chrome and native window icon.
-const LOGO_PNG: &[u8] = include_bytes!("../assets/icons/rustudio-256.png");
+const LOGO_PNG: &[u8] = include_bytes!("../assets/icons/roblox-editor-256.png");
 /// Compact 64x64 December logo variant (~8 KB) used for the corner logo and window icon.
-const CHRISTMAS_LOGO_PNG: &[u8] = include_bytes!("../assets/icons/rustudio-christmas-64.png");
+const CHRISTMAS_LOGO_PNG: &[u8] = include_bytes!("../assets/icons/roblox-editor-christmas-64.png");
 
 /// Recolor the regular app icon for the menu. Preserve its silhouette and
 /// use the original shading as opacity so the eyes and tile edges stay visible.
 pub fn paint_menu_logo(p: &Painter, badge: Rect) {
     let r = Rect::from_center_size(badge.center(), Vec2::splat(20.0));
-    let tint = if rustudio_engine::theme::is_dark() {
+    let tint = if roblox_editor_engine::theme::is_dark() {
         egui::Color32::WHITE
     } else {
-        rustudio_engine::theme::text()
+        roblox_editor_engine::theme::text()
     };
-    paint_logo_texture(p, r, "rustudio-menu-logo", tint, || {
-        let mut icon = image::load_from_memory(LOGO_PNG).expect("embedded Rustudio icon").to_rgba8();
+    paint_logo_texture(p, r, "roblox-editor-menu-logo", tint, || {
+        let mut icon = image::load_from_memory(LOGO_PNG).expect("embedded Roblox editor icon").to_rgba8();
         for pixel in icon.pixels_mut() {
             let [r, g, b, a] = pixel.0;
             let value = r.max(g).max(b);
@@ -28,7 +28,7 @@ pub fn paint_menu_logo(p: &Painter, badge: Rect) {
 }
 
 pub fn paint_logo(p: &Painter, r: Rect) {
-    paint_logo_texture(p, r, "rustudio-app-icon", egui::Color32::WHITE, || logo_rgba(64));
+    paint_logo_texture(p, r, "roblox-editor-app-icon", egui::Color32::WHITE, || logo_rgba(64));
 }
 
 fn paint_logo_texture(p: &Painter, r: Rect, name: &'static str, tint: egui::Color32, rgba: impl FnOnce() -> Vec<u8>) {
@@ -73,7 +73,7 @@ pub fn logo(ui: &mut egui::Ui, size: f32) {
 pub fn logo_rgba(size: u32) -> Vec<u8> {
     let bytes = if crate::christmas::is_active() { CHRISTMAS_LOGO_PNG } else { LOGO_PNG };
     let image = image::load_from_memory(bytes)
-        .expect("embedded Rustudio icon must be a valid PNG")
+        .expect("embedded Roblox editor icon must be a valid PNG")
         .to_rgba8();
     if image.width() == size && image.height() == size {
         return image.into_raw();
@@ -84,7 +84,7 @@ pub fn logo_rgba(size: u32) -> Vec<u8> {
 /// Monotonic visual revision bumped when the active Icon Pack changes.
 #[inline]
 pub fn rev() -> u64 {
-    rustudio_engine::ti::icon_pack_rev()
+    roblox_editor_engine::ti::icon_pack_rev()
 }
 
 /// Small icon for a class in the Explorer and dialogs: checks active Icon Pack
@@ -96,7 +96,7 @@ pub fn paint_class_icon(p: &Painter, r: Rect, class: &str) {
 
 /// Paints an instance icon in Explorer, checking active Icon Pack overrides
 /// first (including runtime Modern/Classic Studio icons) before falling back to
-/// RusTudio's bundled primitive shape artwork and Tabler class glyphs.
+/// Roblox editor's bundled primitive shape artwork and Tabler class glyphs.
 pub fn paint_instance_icon(p: &Painter, r: Rect, class: &str, shape: Option<u32>) {
     paint_instance_icon_tinted(p, r, class, shape, None);
 }
@@ -125,10 +125,10 @@ fn paint_resolved_instance_icon(
         match ov {
             crate::addons::ClassIconOverride::Bitmap { rev, key, bytes } => {
                 let painted = match tint {
-                    Some(tint) => rustudio_engine::ti::paint_cached_bitmap_recolored(
+                    Some(tint) => roblox_editor_engine::ti::paint_cached_bitmap_recolored(
                         p, r, "addon-class-icon", rev, &key, &bytes, tint,
                     ),
-                    None => rustudio_engine::ti::paint_cached_bitmap(
+                    None => roblox_editor_engine::ti::paint_cached_bitmap(
                         p, r, "addon-class-icon", rev, &key, &bytes,
                     ),
                 };
@@ -137,7 +137,7 @@ fn paint_resolved_instance_icon(
                 }
             }
             crate::addons::ClassIconOverride::AtlasCell { rev, key, bytes, index } => {
-                if rustudio_engine::ti::paint_cached_atlas_cell_recolored(
+                if roblox_editor_engine::ti::paint_cached_atlas_cell_recolored(
                     p,
                     r,
                     "addon-class-atlas",
@@ -154,14 +154,14 @@ fn paint_resolved_instance_icon(
                 let (default_name, default_color) = crate::class_icons::icon_for(class);
                 let name = glyph.as_deref().unwrap_or(default_name);
                 let col = color.unwrap_or(default_color);
-                rustudio_engine::ti::paint_with_instance_tint(p, r.expand(1.0), name, col, tint);
+                roblox_editor_engine::ti::paint_with_instance_tint(p, r.expand(1.0), name, col, tint);
                 return;
             }
         }
     }
     if paint_part_icon(p, r, class, shape) { return; }
     let (name, color) = crate::class_icons::icon_for(class);
-    rustudio_engine::ti::paint_with_instance_tint(p, r.expand(1.0), name, color, tint);
+    roblox_editor_engine::ti::paint_with_instance_tint(p, r.expand(1.0), name, color, tint);
 }
 
 pub fn class_icon(ui: &mut egui::Ui, class: &str, size: f32) {

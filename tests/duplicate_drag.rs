@@ -5,15 +5,15 @@
 //! handles, parts and models, 1 or 2 selected, 3 duplicates per drag).
 #[test]
 fn duplicate_during_drag_moves_the_selection() {
-    let dir = std::env::temp_dir().join(format!("rustudio-dupdrag-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("roblox-editor-dupdrag-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let out = dir.join("result.json");
-    let status = std::process::Command::new(env!("CARGO_BIN_EXE_rustudio"))
+    let status = std::process::Command::new(env!("CARGO_BIN_EXE_roblox-editor"))
         .arg("--self-test")
         .arg(&out)
-        .env("RUSTUDIO_DUPLICATE_DRAG_REGRESSION", "1")
+        .env("ROBLOX_EDITOR_DUPLICATE_DRAG_REGRESSION", "1")
         .status()
-        .expect("run rustudio");
+        .expect("run Roblox editor");
     let json = std::fs::read_to_string(&out).unwrap_or_default();
     let _ = std::fs::remove_dir_all(&dir);
     assert!(status.success(), "self-test exited with {status}");

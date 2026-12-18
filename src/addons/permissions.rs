@@ -3,7 +3,7 @@
 //! Built-in addons are pre-trusted. User, CLI, and imported programmable addons
 //! requesting any Phase 2A capability must be explicitly approved before their
 //! Luau VM activates. Grants are persisted per `(addon_id, capability_set)` in
-//! `<config>/rustudio/addon-permissions.json` (Desktop) or `localStorage` (Web).
+//! `<config>/roblox-editor/addon-permissions.json` (Desktop) or `localStorage` (Web).
 //! Updating an addon manifest to request new capabilities automatically
 //! requires a fresh user approval before activation.
 
@@ -13,14 +13,14 @@ use std::path::PathBuf;
 use std::sync::{OnceLock, RwLock};
 
 use egui::{Align, CornerRadius, Layout, Margin, RichText, Stroke, Vec2};
-use rustudio_addons::Capability;
-use rustudio_engine::{theme, ti};
+use roblox_editor_addons::Capability;
+use roblox_editor_engine::{theme, ti};
 use serde::{Deserialize, Serialize};
 
 const STORE_VERSION: u32 = 1;
 
 #[cfg(target_arch = "wasm32")]
-const WEB_STORAGE_KEY: &str = "rustudio.addons.permissions.v1";
+const WEB_STORAGE_KEY: &str = "roblox_editor.addons.permissions.v1";
 
 /// User decision persisted for a specific addon capability set.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -167,18 +167,18 @@ impl PermissionStore {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn permissions_file() -> PathBuf {
-    if let Some(p) = std::env::var_os("RUSTUDIO_ADDON_PERMISSIONS").filter(|v| !v.is_empty()) {
+    if let Some(p) = std::env::var_os("ROBLOX_EDITOR_ADDON_PERMISSIONS").filter(|v| !v.is_empty()) {
         return PathBuf::from(p);
     }
-    rustudio_core::paths::config()
-        .join("rustudio")
+    roblox_editor_core::paths::config()
+        .join("roblox-editor")
         .join("addon-permissions.json")
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 fn load_store() -> PermissionStore {
-    if rustudio_core::deterministic()
-        && std::env::var_os("RUSTUDIO_ADDON_PERMISSIONS").is_none()
+    if roblox_editor_core::deterministic()
+        && std::env::var_os("ROBLOX_EDITOR_ADDON_PERMISSIONS").is_none()
     {
         return PermissionStore::default();
     }
@@ -199,8 +199,8 @@ fn load_store() -> PermissionStore {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn save_store(store: &PermissionStore) {
-    if rustudio_core::deterministic()
-        && std::env::var_os("RUSTUDIO_ADDON_PERMISSIONS").is_none()
+    if roblox_editor_core::deterministic()
+        && std::env::var_os("ROBLOX_EDITOR_ADDON_PERMISSIONS").is_none()
     {
         return;
     }
@@ -511,7 +511,7 @@ mod tests {
         let store = PermissionStore::default();
         let all = caps(Capability::ALL);
         assert_eq!(
-            store.check("rustudio.builtin", true, &all),
+            store.check("roblox_editor.builtin", true, &all),
             PermissionStatus::Granted(all.clone())
         );
         assert_eq!(

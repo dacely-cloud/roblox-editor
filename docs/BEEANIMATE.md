@@ -102,7 +102,7 @@ On desktop, open Clip Editor+ in the same place to resume the latest local scene
 
 The dot on **Project** (**More** in narrow layouts) shows the latest snapshot status. Blue means writing, green means a local snapshot exists and orange means recovery needs attention. Open the menu for the timestamp or error. Choose **Version history** and confirm a timestamp to restore an earlier scene. If a snapshot is damaged or a rig is missing, automatic recovery pauses. Reopen after restoring the hierarchy, choose an older snapshot, or choose **Start saving current scene**.
 
-Snapshots stay on this device under Rustudio’s AutoSaves/ClipEditorPlus directory. CE+ keeps up to 12 snapshots per place, including the two latest and older minute checkpoints. Roblox places use their place ID. Local files and folder projects use their path. Untitled places share a separate history under **Version history → Untitled places** and never restore automatically.
+Snapshots stay on this device under Roblox editor’s AutoSaves/ClipEditorPlus directory. CE+ keeps up to 12 snapshots per place, including the two latest and older minute checkpoints. Roblox places use their place ID. Local files and folder projects use their path. Untitled places share a separate history under **Version history → Untitled places** and never restore automatically.
 
 Save the place itself to keep models and linked ModuleScripts. Recovery does not publish clips, sync to collaborators or replace a portable project backup.
 
@@ -114,7 +114,7 @@ Use the **Project** menu below the joint list (**More** in narrow layouts) for p
 
 ## Authoring animations through MCP
 
-Connect to the Rustudio window with the place open in Edit mode. Enable Clip Editor+ in Manage Plugins. Inspection and sampling use the Read group. Opening, editing, posing and saving use Edit and follow the window's confirmation and Team Create settings.
+Connect to the Roblox editor window with the place open in Edit mode. Enable Clip Editor+ in Manage Plugins. Inspection and sampling use the Read group. Opening, editing, posing and saving use Edit and follow the window's confirmation and Team Create settings.
 
 1. Find the rig Model with `get_tree`. Pass its path or ID to `bee_inspect`. Use the returned part names, parent links and C0/C1 offsets. A Motor6D named RightShoulder might drive a part named RightUpperArm. Key the part.
 2. Call `bee_open` with `{"rig":"Workspace.Dancer","new_clip":"Greeting","fps":30}`. For an existing animation, use `saved_clip` with an ID from inspection. Supplying just `rig` focuses that actor. Other actors stay in the scene. Get the current `clip.clip_id` from the response before editing.

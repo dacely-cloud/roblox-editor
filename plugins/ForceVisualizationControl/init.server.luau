@@ -1,6 +1,6 @@
 --!strict
 --[[
-    Rustudio Built-in Suite: Force Visualization Control (Luau / Vide)
+    Roblox editor Built-in Suite: Force Visualization Control (Luau / Vide)
 
     1:1 RE recreation of Roblox Studio's ForceVisualizationControl built-in
     plugin (ForceVisualizationControl/Src/Components/MainGui.luac.s):
@@ -288,7 +288,7 @@ local function ForceVisOverlay()
 	end
 
 	return create "ScreenGui" {
-		Name = "RustudioForceVisualization",
+		Name = "RobloxEditorForceVisualization",
 		DisplayOrder = 14,
 		ResetOnSpawn = false,
 		ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
@@ -418,7 +418,7 @@ local function teardown()
 		unmount = nil
 		fn()
 	end
-	local stale = CoreGui:FindFirstChild("RustudioForceVisualization")
+	local stale = CoreGui:FindFirstChild("RobloxEditorForceVisualization")
 	if stale then
 		stale:Destroy()
 	end
@@ -428,7 +428,7 @@ local function syncHud()
 	toggleButton:SetActive(enabled)
 	if enabled then
 		if not unmount then
-			local stale = CoreGui:FindFirstChild("RustudioForceVisualization")
+			local stale = CoreGui:FindFirstChild("RobloxEditorForceVisualization")
 			if stale then
 				stale:Destroy()
 			end

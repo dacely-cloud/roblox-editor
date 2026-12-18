@@ -9,10 +9,10 @@
 //! place file, downloaded like any other place. Both lists are public; the
 //! place download needs the login session.
 //!
-//! rustudio does the same: the list and icons come from Roblox when it can
+//! Roblox editor does the same: the list and icons come from Roblox when it can
 //! reach it (else the list measured on 2026-11-11, below); a template's
 //! place is downloaded with the session and kept in
-//! `~/.cache/rustudio/templates`, else read from that cache or the place
+//! `~/.cache/roblox-editor/templates`, else read from that cache or the place
 //! cache, else, for Baseplate, Classic Baseplate and Flat Terrain, built
 //! from `builtin.rs`: Studio's DataModel after opening each template,
 //! property for property.
@@ -28,7 +28,7 @@ use rbx_dom_weak::types::{
 };
 use rbx_dom_weak::{InstanceBuilder, WeakDom};
 
-use rustudio_core::doc::Document;
+use roblox_editor_core::doc::Document;
 
 /// Studio's template tabs (TemplatesPage: All, Blank, Gameplay, Themed).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -175,7 +175,7 @@ fn get(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, String> {
 /// The template list from Roblox (public; no sign-in needed).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn fetch_list(develop: &str) -> Result<Vec<TemplateInfo>, String> {
-    let agent = rustudio_account::session::session_agent();
+    let agent = roblox_editor_account::session::session_agent();
     let bytes = get(&agent, &format!("{develop}/v1/gametemplates"))?;
     parse_list(&String::from_utf8_lossy(&bytes))
 }
@@ -183,7 +183,7 @@ pub fn fetch_list(develop: &str) -> Result<Vec<TemplateInfo>, String> {
 #[cfg(target_arch = "wasm32")]
 pub async fn fetch_list_async(develop: &str) -> Result<Vec<TemplateInfo>, String> {
     let url = format!("{develop}/v1/gametemplates");
-    let r = rustudio_account::web::web_http::rbx_fetch("GET", &url, None, None, None, None)
+    let r = roblox_editor_account::web::web_http::rbx_fetch("GET", &url, None, None, None, None)
         .await
         .map_err(|e| e.0)?;
     if r.status != 200 {
@@ -195,7 +195,7 @@ pub async fn fetch_list_async(develop: &str) -> Result<Vec<TemplateInfo>, String
 /// Each universe's game icon (PNG bytes), as Studio's tiles show them.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn fetch_icons(thumbnails: &str, universes: &[u64]) -> Vec<(u64, Vec<u8>)> {
-    let agent = rustudio_account::session::session_agent();
+    let agent = roblox_editor_account::session::session_agent();
     let mut out = Vec::new();
     for chunk in universes.chunks(50) {
         let ids: Vec<String> = chunk.iter().map(|i| i.to_string()).collect();
@@ -229,7 +229,7 @@ pub async fn fetch_icons_async(thumbnails: &str, universes: &[u64]) -> Vec<(u64,
             "{thumbnails}/v1/games/icons?universeIds={}&size=256x256&format=Png&isCircular=false",
             ids.join(",")
         );
-        let Ok(r) = rustudio_account::web::web_http::rbx_fetch("GET", &url, None, None, None, None).await else {
+        let Ok(r) = roblox_editor_account::web::web_http::rbx_fetch("GET", &url, None, None, None, None).await else {
             continue;
         };
         if r.status != 200 {
@@ -246,7 +246,7 @@ pub async fn fetch_icons_async(thumbnails: &str, universes: &[u64]) -> Vec<(u64,
             if t.get("state").and_then(|s| s.as_str()) != Some("Completed") {
                 continue;
             }
-            if let Ok(ir) = rustudio_account::web::web_http::rbx_fetch("GET", img_url, None, None, None, None).await {
+            if let Ok(ir) = roblox_editor_account::web::web_http::rbx_fetch("GET", img_url, None, None, None, None).await {
                 if ir.status == 200 && !ir.bytes.is_empty() {
                     out.push((id, ir.bytes));
                 }
@@ -266,10 +266,10 @@ pub enum Source {
     BuiltIn,
 }
 
-/// `~/.cache/rustudio/templates/<placeId>/v<N>.rbxl` (RUSTUDIO_CACHE_DIR
+/// `~/.cache/roblox-editor/templates/<placeId>/v<N>.rbxl` (ROBLOX_EDITOR_CACHE_DIR
 /// moves it with the place cache).
 pub fn cache_dir() -> PathBuf {
-    let places = rustudio_account::cloud::PlaceCache::default().root;
+    let places = roblox_editor_account::cloud::PlaceCache::default().root;
     places.parent().map(|p| p.join("templates")).unwrap_or_else(|| PathBuf::from("templates"))
 }
 
@@ -286,12 +286,12 @@ fn newest(dir: &std::path::Path) -> Option<(u64, PathBuf)> {
         .max_by_key(|(v, _)| *v)
 }
 
-/// A cached copy of the template's place: rustudio's template cache, else
+/// A cached copy of the template's place: Roblox editor's template cache, else
 /// the place cache (a template opened by its place ID).
 pub fn cached(place_id: u64) -> Option<(u64, Vec<u8>)> {
     let dirs = [
         cache_dir().join(place_id.to_string()),
-        rustudio_account::cloud::PlaceCache::default().dir(place_id),
+        roblox_editor_account::cloud::PlaceCache::default().dir(place_id),
     ];
     dirs.iter().find_map(|d| {
         let (v, p) = newest(d)?;
@@ -305,7 +305,7 @@ pub fn cached(place_id: u64) -> Option<(u64, Vec<u8>)> {
 pub fn has_cached(place_id: u64) -> bool {
     let dirs = [
         cache_dir().join(place_id.to_string()),
-        rustudio_account::cloud::PlaceCache::default().dir(place_id),
+        roblox_editor_account::cloud::PlaceCache::default().dir(place_id),
     ];
     dirs.iter().any(|d| newest(d).is_some())
 }
@@ -326,7 +326,7 @@ pub fn has_builtin(place_id: u64) -> bool {
     }
     #[cfg(target_arch = "wasm32")]
     if place_id == 203810088
-        && rustudio_core::assets::read_studio_file("templates/castle.rbxl").is_some()
+        && roblox_editor_core::assets::read_studio_file("templates/castle.rbxl").is_some()
     {
         return true;
     }
@@ -354,7 +354,7 @@ fn store(place_id: u64, version: u64, bytes: &[u8]) {
 /// cache holds it already), else a cached copy. Err says why neither was
 /// possible.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn fetch_place(api: Option<&rustudio_account::CloudApi>, place_id: u64) -> Result<(Vec<u8>, Source), String> {
+pub fn fetch_place(api: Option<&roblox_editor_account::CloudApi>, place_id: u64) -> Result<(Vec<u8>, Source), String> {
     let cache = cached(place_id);
     let why = match api {
         None => "not signed in to Roblox".to_string(),
@@ -383,7 +383,7 @@ pub fn fetch_place(api: Option<&rustudio_account::CloudApi>, place_id: u64) -> R
 
 #[cfg(target_arch = "wasm32")]
 pub async fn fetch_place_async(
-    api: Option<&rustudio_account::CloudApi>,
+    api: Option<&roblox_editor_account::CloudApi>,
     place_id: u64,
 ) -> Result<(Vec<u8>, Source), String> {
     if let Some(api) = api {
@@ -393,7 +393,7 @@ pub async fn fetch_place_async(
     }
     // Bundled Castle template fallback when signed out on web.
     if place_id == 203810088 {
-        if let Some(bytes) = rustudio_core::assets::read_studio_file("templates/castle.rbxl") {
+        if let Some(bytes) = roblox_editor_core::assets::read_studio_file("templates/castle.rbxl") {
             return Ok((bytes.to_vec(), Source::BuiltIn));
         }
     }
@@ -579,8 +579,8 @@ pub fn build_dom(base: &[Inst], patch: Option<&Patch>) -> WeakDom {
 pub const FLAT_TERRAIN_VOXELS: ([i32; 3], [i32; 3]) = ([-256, -14, -256], [255, 1, 255]);
 
 fn flat_terrain_grid() -> Vec<u8> {
-    let mut v = rustudio_core::terrain::Voxels::empty();
-    let grass = rustudio_core::terrain::material_index("Grass").unwrap_or(2);
+    let mut v = roblox_editor_core::terrain::Voxels::empty();
+    let grass = roblox_editor_core::terrain::material_index("Grass").unwrap_or(2);
     let (lo, hi) = FLAT_TERRAIN_VOXELS;
     let cells = (lo[0]..=hi[0]).flat_map(move |x| {
         (lo[1]..=hi[1]).flat_map(move |y| (lo[2]..=hi[2]).map(move |z| ([x, y, z], (grass, 255u8, 0u16))))
@@ -622,7 +622,7 @@ const ORIGINAL_TECHNOLOGY: &str = "RBX_OriginalTechnologyOnFileLoad";
 /// Technology it was opened with.
 pub fn migrate_lighting(doc: &mut Document) {
     let Some(l) = doc.find_child(doc.dom.root_ref(), "Lighting") else { return };
-    let tech = rustudio_render::scene::enum_u32(doc.prop(l, "Technology")).unwrap_or(rustudio_core::mech::TECHNOLOGY_SOFT[1]);
+    let tech = roblox_editor_render::scene::enum_u32(doc.prop(l, "Technology")).unwrap_or(roblox_editor_core::mech::TECHNOLOGY_SOFT[1]);
     let Some(i) = doc.dom.get_by_ref_mut(l) else { return };
     let key = rbx_dom_weak::ustr("Attributes");
     let mut attrs = match i.properties.get(&key) {
@@ -630,7 +630,7 @@ pub fn migrate_lighting(doc: &mut Document) {
         _ => Attributes::default(),
     };
     if attrs.get(MIGRATED).is_none() {
-        let soft = rustudio_core::mech::TECHNOLOGY_SOFT.contains(&tech);
+        let soft = roblox_editor_core::mech::TECHNOLOGY_SOFT.contains(&tech);
         i.properties.insert(rbx_dom_weak::ustr("LightingStyle"), Variant::Enum(Enum::from_u32(u32::from(soft))));
         attrs.insert(MIGRATED.into(), Variant::Bool(true));
     }

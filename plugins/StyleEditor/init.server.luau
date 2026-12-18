@@ -1,6 +1,6 @@
 --!strict
 --[[
-    Rustudio Built-in Suite: Style Editor (Luau / Vide)
+    Roblox editor Built-in Suite: Style Editor (Luau / Vide)
 
     1:1 recreation of Roblox Studio's StyleEditor built-in plugin:
       - OnboardingPage when no StyleSheet exists ("Design your UI with Styles"
@@ -37,7 +37,7 @@ local widget = plugin:CreateDockWidgetPluginGui(
 	DockWidgetPluginGuiInfo.new(Enum.InitialDockState.Right, false, false, 480, 500, 250, 200)
 )
 widget.Title = "Style Editor"
-widget.Name = "RustudioStyleEditor"
+widget.Name = "RobloxEditorStyleEditor"
 
 local ICON_BASE = "rbxasset://studio_svg_textures/Lua/StyleEditor/Dark/Standard/"
 local ICON_DESIGN = ICON_BASE .. "StyleSheetDesign.png"

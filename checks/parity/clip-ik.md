@@ -25,17 +25,17 @@ off-path limbs rigid, so that trial is excluded from the numeric test.
 | Measurement | Update 1 | Update 5 | Update 20 |
 | --- | ---: | ---: | ---: |
 | Studio hand Z, torso pinned | -0.06135 | -0.27433 | -0.74795 |
-| Rustudio hand Z, torso pinned | -0.06135033 | -0.27432990 | -0.74795276 |
+| Roblox editor hand Z, torso pinned | -0.06135033 | -0.27432990 | -0.74795276 |
 | Studio hand Z, left hand pinned | -0.06406 | -0.28149 | -0.73409 |
-| Rustudio hand Z, left hand pinned | -0.06406431 | -0.28149417 | -0.73408705 |
+| Roblox editor hand Z, left hand pinned | -0.06406431 | -0.28149417 | -0.73408705 |
 | Studio hand pitch, left hand pinned | 33.86° | 45.00° | 45.00° |
-| Rustudio hand pitch, left hand pinned | 33.85689° | 44.99986° | 45.00001° |
+| Roblox editor hand pitch, left hand pinned | 33.85689° | 44.99986° | 45.00001° |
 
 The rotation trial leaves a small difference in torso Z at update 20.
-Studio measured 0.01780 studs and Rustudio measured 0.01766. The regression
+Studio measured 0.01780 studs and Roblox editor measured 0.01766. The regression
 limits are 0.00002 studs per hand axis, 0.01° of pitch and 0.0002 studs per
 torso axis. The measurements compare calls, so they do not establish matching
-mouse event timing. Separate Rustudio tests cover viewport preview, keying on
+mouse event timing. Separate Roblox editor tests cover viewport preview, keying on
 release, undo, R15 foot planting, rig eligibility and upgraded attachments.
 
 ## Evidence for the implementation
@@ -63,4 +63,4 @@ factor of 0.1 and a 3° orientation step. A unit cube targeting 45° X turned
   Move and 0.7 for Rotate, with no collisions.
 - `endDrag`, `ikDragEnd` and `restoreParts` recover joint-local frames using
   `inverse(C0) * inverse(Part0) * Part1 * C1` and submit the keys together.
-  Rustudio uses a private mechanism to avoid editing the live rig's joints.
+  Roblox editor uses a private mechanism to avoid editing the live rig's joints.

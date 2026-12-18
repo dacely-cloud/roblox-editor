@@ -18,7 +18,7 @@
 
 use glam::Vec3;
 
-use rustudio_core::terrain::{Voxels, VOXEL, WATER};
+use roblox_editor_core::terrain::{Voxels, VOXEL, WATER};
 
 pub const VR: f32 = VOXEL;
 /// Constants.MinimumOccupancy / MaximumOccupancy / MinimumSmooth.
@@ -35,7 +35,7 @@ pub const STRENGTH_MIN: f32 = 0.0;
 
 /// One operation step per frame (BaseOperation yields task.wait(0)
 /// between steps; Sculpt / Smooth / Paint have no budget). Studio runs at
-/// 60 frames a second in edit mode, so rustudio steps at that rate however
+/// 60 frames a second in edit mode, so Roblox editor steps at that rate however
 /// fast it draws.
 pub const INTERVAL_S: f32 = 1.0 / 60.0;
 /// Flatten's 0.5 ms budget lets it step a few times in one frame; three

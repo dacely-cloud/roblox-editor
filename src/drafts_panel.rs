@@ -1,13 +1,13 @@
 //! Native dockable Team Create Drafts panel and colored line-diff viewer.
 //!
-//! Styled after Rustudio's Character Creator chrome: flat `PANEL`/`PANEL_DARK`
+//! Styled after Roblox editor's Character Creator chrome: flat `PANEL`/`PANEL_DARK`
 //! surfaces, `1px DIVIDER` hairlines, Tabler vector icons, and compact rows.
 
 use std::collections::HashSet;
 
 use egui::{Color32, FontId, RichText, Sense, Stroke, Vec2};
 use rbx_dom_weak::types::Ref;
-use rustudio_engine::theme;
+use roblox_editor_engine::theme;
 
 use crate::icons;
 
@@ -254,7 +254,7 @@ fn small_icon_btn(ui: &mut egui::Ui, icon: &str, tip: &str) -> bool {
     if resp.hovered() {
         ui.painter().rect_filled(r, 4.0, theme::hover_bg());
     }
-    rustudio_engine::ti::paint(
+    roblox_editor_engine::ti::paint(
         ui.painter(),
         r.shrink(3.0),
         icon,

@@ -9,7 +9,7 @@
 #include <wasi/api.h>
 
 /* Optional weak hook implemented in Rust (using browser performance.now / Date.now). */
-__attribute__((weak)) uint64_t rustudio_wasi_clock_ns(uint32_t clock_id) {
+__attribute__((weak)) uint64_t roblox_editor_wasi_clock_ns(uint32_t clock_id) {
     (void)clock_id;
     static uint64_t fake_ns = 1700000000000000000ULL;
     fake_ns += 1000ULL;
@@ -50,7 +50,7 @@ __wasi_errno_t __wasi_clock_time_get(
     __wasi_timestamp_t *retptr0
 ) {
     (void)precision;
-    if (retptr0) *retptr0 = rustudio_wasi_clock_ns((uint32_t)id);
+    if (retptr0) *retptr0 = roblox_editor_wasi_clock_ns((uint32_t)id);
     return __WASI_ERRNO_SUCCESS;
 }
 
@@ -244,7 +244,7 @@ __wasi_errno_t __wasi_sched_yield(void) {
 
 __wasi_errno_t __wasi_random_get(uint8_t *buf, __wasi_size_t buf_len) {
     static uint64_t state = 0x9e3779b97f4a7c15ULL;
-    state ^= rustudio_wasi_clock_ns(0);
+    state ^= roblox_editor_wasi_clock_ns(0);
     for (__wasi_size_t i = 0; i < buf_len; ++i) {
         state ^= state >> 12;
         state ^= state << 25;

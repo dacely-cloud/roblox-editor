@@ -254,7 +254,7 @@ mod tests {
     #[test]
     fn right_click_reopens_cleanly_on_spam_and_closes_on_drag_or_outside_click() {
         let ctx = egui::Context::default();
-        let mut app = crate::app::RustudioApp::new_in(
+        let mut app = crate::app::RobloxEditorApp::new_in(
             &ctx,
             None,
             None,

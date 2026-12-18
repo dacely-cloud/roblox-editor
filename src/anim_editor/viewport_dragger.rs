@@ -1,5 +1,5 @@
 //! 1:1 3D Viewport Draggers, Joint/Bone Picking, and TransformHandles math
-//! for Rustudio's native `AnimationClipEditor`.
+//! for Roblox editor's native `AnimationClipEditor`.
 //!
 //! Derived from:
 //! - `Components/InstanceSelector`
@@ -15,11 +15,11 @@ use egui::{Color32, FontId, PointerButton, Pos2, Rect, Stroke, Vec2};
 use glam::{Mat3, Vec3};
 use rbx_dom_weak::types::Ref;
 
-use rustudio_core::doc::{self, Document};
-use rustudio_core::math::{cf_inv, cf_mul, snap, Ray, Xform};
-use rustudio_core::mech;
-use rustudio_render::camera::Camera;
-use rustudio_render::scene::Scene;
+use roblox_editor_core::doc::{self, Document};
+use roblox_editor_core::math::{cf_inv, cf_mul, snap, Ray, Xform};
+use roblox_editor_core::mech;
+use roblox_editor_render::camera::Camera;
+use roblox_editor_render::scene::Scene;
 
 use crate::anim_editor::curves;
 use crate::anim_editor::model::{KeyframeValue, Tick, TrackType};
@@ -1308,7 +1308,7 @@ pub fn handle_viewport_interaction(
     let secondary_down = ctx.input(|i| i.pointer.button_down(PointerButton::Secondary));
     let modifiers = ctx.input(|i| i.modifiers);
     let cam_rotating = secondary_down || (modifiers.alt && resp.dragged_by(PointerButton::Primary));
-    let touch_ui = cfg!(target_os = "android") || rustudio_core::rustudio_settings::mobile_ui();
+    let touch_ui = cfg!(target_os = "android") || roblox_editor_core::roblox_editor_settings::mobile_ui();
     // Respect `resp.sense.interactive()` so clicks/drags on overlaying HUD bars,
     // the Animation Editor bottom sheet, or the mobile fly joystick never leak
     // through into the full-bleed 3D viewport behind them.

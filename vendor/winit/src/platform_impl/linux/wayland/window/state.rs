@@ -141,7 +141,7 @@ pub struct WindowState {
     /// The state of the frame callback.
     frame_callback_state: FrameCallbackState,
 
-    /// rustudio: frame callbacks requested and not yet done, and how many
+    /// Roblox editor: frame callbacks requested and not yet done, and how many
     /// may be: redraws are held while that many are out (1 upstream).
     frame_callbacks_in_flight: u8,
     max_frame_callbacks_in_flight: u8,
@@ -272,7 +272,7 @@ impl WindowState {
         }
     }
 
-    /// rustudio: how many frame callbacks may be in flight before redraws are
+    /// Roblox editor: how many frame callbacks may be in flight before redraws are
     /// held (at least 1). With 2, a frame can begin before the compositor
     /// has shown the one before it.
     pub fn set_max_frame_callbacks_in_flight(&mut self, frames: u8) {

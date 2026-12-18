@@ -1,6 +1,6 @@
 //! A selection snapshot plus original media. The model retains its Roblox URIs.
 use rbx_dom_weak::types::Ref;
-use rustudio_core::{asset_import, doc::Document};
+use roblox_editor_core::{asset_import, doc::Document};
 use std::collections::HashMap;
 
 pub(crate) struct Bundle {

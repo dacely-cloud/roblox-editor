@@ -1,6 +1,6 @@
 //! Floating toast notifications for publishing places to Roblox.
 //!
-//! Styled using Rustudio's active UI theme (`theme::toast_*`, automatically
+//! Styled using Roblox editor's active UI theme (`theme::toast_*`, automatically
 //! derived from `panel` / `text` / `divider` / `select`/`accent` for built-in
 //! and addon themes, with optional explicit `toast_bg`, `toast_text`,
 //! `toast_action`, and `toast_border` overrides in theme TOML):
@@ -15,8 +15,8 @@ use egui::{
     vec2, Align2, Color32, CornerRadius, CursorIcon, Frame, Id, Margin, Order, RichText, Sense,
     Shadow, Stroke,
 };
-use rustudio_core::time::Instant;
-use rustudio_engine::theme;
+use roblox_editor_core::time::Instant;
+use roblox_editor_engine::theme;
 
 /// Auto-dismiss duration for completed publish toasts (`5000 ms`).
 pub const AUTO_DISMISS: Duration = Duration::from_secs(5);
@@ -41,7 +41,7 @@ pub struct ToastPalette {
 }
 
 impl ToastPalette {
-    /// Reads the live active Rustudio UI theme tokens.
+    /// Reads the live active Roblox editor UI theme tokens.
     pub fn active() -> Self {
         Self {
             background: theme::toast_bg(),
@@ -174,7 +174,7 @@ impl PublishToasts {
         self.toasts.retain(|t| t.kind != PublishToastKind::Published);
         let action = (universe_id > 0).then(|| ToastAction {
             label: "Manage experience".into(),
-            url: rustudio_account::game_settings::creator_hub::configure(universe_id),
+            url: roblox_editor_account::game_settings::creator_hub::configure(universe_id),
         });
         self.push(
             PublishToastKind::Published,
@@ -241,7 +241,7 @@ impl PublishToasts {
         let dark = theme::is_dark();
         let palette = ToastPalette::active();
         let screen = ctx.content_rect();
-        let mobile = rustudio_core::rustudio_settings::mobile_ui();
+        let mobile = roblox_editor_core::roblox_editor_settings::mobile_ui();
         let bottom_offset = if mobile {
             let insets = crate::android_bridge::safe_insets_for(ctx);
             (insets[3].max(12.0) + 84.0).min((screen.height() * 0.35).max(32.0))
@@ -466,7 +466,7 @@ mod tests {
         let prev = theme::palette();
 
         // Standard built-in / addon theme derives toast colors from its own tokens.
-        let (rose_vampire, warnings) = rustudio_addons::ui_theme::UiTheme::parse_toml(
+        let (rose_vampire, warnings) = roblox_editor_addons::ui_theme::UiTheme::parse_toml(
             r##"
 id = "test.rose-vampire"
 name = "Rose Vampire"
@@ -496,7 +496,7 @@ corner_radius_window = 4
         assert_eq!(p.corner_radius, 9);
 
         // Explicit `toast_*` TOML overrides take precedence over derived tokens.
-        let (custom, warnings) = rustudio_addons::ui_theme::UiTheme::parse_toml(
+        let (custom, warnings) = roblox_editor_addons::ui_theme::UiTheme::parse_toml(
             r##"
 id = "test.custom-toast"
 name = "Custom Toast"

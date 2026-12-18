@@ -31,16 +31,16 @@ use std::sync::{Arc, Mutex};
 
 use egui::{Pos2, Rect};
 use glam::{Mat3, Vec3};
-use rustudio_core::mech;
+use roblox_editor_core::mech;
 use rbx_dom_weak::types::{Ref, Variant};
 use rbx_dom_weak::ustr;
 
 use crate::app::Editor;
-use rustudio_core::math::{Ray, Xform};
-use rustudio_physics::ik::IkDragger;
-use rustudio_render::render::MeshKind;
+use roblox_editor_core::math::{Ray, Xform};
+use roblox_editor_physics::ik::IkDragger;
+use roblox_editor_render::render::MeshKind;
 
-/// Shared handle to an active Studio IK solver session (`rustudio_physics::ik::IkDragger`),
+/// Shared handle to an active Studio IK solver session (`roblox_editor_physics::ik::IkDragger`),
 /// allowing `PartDrag` / `GizmoDrag` to stay `Clone + Debug`.
 #[derive(Clone)]
 pub struct IkSession(pub Arc<Mutex<IkDragger>>);
@@ -164,7 +164,7 @@ impl SoftSnapper {
         let snap = self.snaps[best_idx];
         let margin_factor = crate::studio_settings::studio(
             "DraggerSoftSnapMarginFactor",
-            rustudio_core::mech::SOFT_SNAP_MARGIN as f64,
+            roblox_editor_core::mech::SOFT_SNAP_MARGIN as f64,
         ) as f32;
         if margin_factor <= 0.0 {
             self.active = None;
@@ -364,19 +364,19 @@ impl Solid {
     pub fn raycast(&self, ray: &Ray) -> Option<(f32, Vec3)> {
         match self.kind {
             MeshKind::Ball => {
-                return rustudio_physics::query_shapes::ray_part(
+                return roblox_editor_physics::query_shapes::ray_part(
                     &self.xf,
                     self.size,
-                    rustudio_physics::query_shapes::BALL,
+                    roblox_editor_physics::query_shapes::BALL,
                     ray.origin,
                     ray.dir,
                 );
             }
             MeshKind::Cylinder => {
-                return rustudio_physics::query_shapes::ray_part(
+                return roblox_editor_physics::query_shapes::ray_part(
                     &self.xf,
                     self.size,
-                    rustudio_physics::query_shapes::CYLINDER,
+                    roblox_editor_physics::query_shapes::CYLINDER,
                     ray.origin,
                     ray.dir,
                 );
@@ -809,7 +809,7 @@ impl FreeDrag {
         let mut target_hs = glam::Vec2::ZERO;
         if let (Some((cpos, cfwd, fov)), Some(ts)) = (opts.soft, tsize) {
             let centre = l + rt * (self.bbox.offset - self.dragged);
-            let thr = 0.02 * fov.to_radians().sin() * (hit - cpos).dot(cfwd) * crate::studio_settings::studio("DraggerSoftSnapMarginFactor", rustudio_core::mech::SOFT_SNAP_MARGIN as f64) as f32;
+            let thr = 0.02 * fov.to_radians().sin() * (hit - cpos).dot(cfwd) * crate::studio_settings::studio("DraggerSoftSnapMarginFactor", roblox_editor_core::mech::SOFT_SNAP_MARGIN as f64) as f32;
             let sgn = |v: f32| if v > 0.0 { 1.0 } else if v < 0.0 { -1.0 } else { 0.0 };
             target_cx = sgn(l.x) * 0.5 * ts.x;
             target_cz = sgn(l.z) * 0.5 * ts.y;
@@ -997,9 +997,9 @@ impl XformMul for Xform {
 // ------------------------------------------------------------- editor
 
 /// Smooth trilinear solid-terrain density at world point `p`, matching the
-/// `0.5 + 0.5 * o` solid field that `rustudio_core::terrain` meshes at ISO = 0.5.
-fn terrain_solid_density(v: &rustudio_core::terrain::Voxels, p: Vec3) -> f32 {
-    let f = p / rustudio_core::terrain::VOXEL - Vec3::splat(0.5);
+/// `0.5 + 0.5 * o` solid field that `roblox_editor_core::terrain` meshes at ISO = 0.5.
+fn terrain_solid_density(v: &roblox_editor_core::terrain::Voxels, p: Vec3) -> f32 {
+    let f = p / roblox_editor_core::terrain::VOXEL - Vec3::splat(0.5);
     let base = f.floor();
     let t = f - base;
     let (ix, iy, iz) = (base.x as i32, base.y as i32, base.z as i32);
@@ -1011,7 +1011,7 @@ fn terrain_solid_density(v: &rustudio_core::terrain::Voxels, p: Vec3) -> f32 {
             for dx in 0..=1 {
                 let wx = if dx == 0 { 1.0 - t.x } else { t.x };
                 let (m, o) = v.get(ix + dx, iy + dy, iz + dz);
-                let d = if m != 0 && m != rustudio_core::terrain::WATER {
+                let d = if m != 0 && m != roblox_editor_core::terrain::WATER {
                     0.5 + 0.5 * o
                 } else {
                     0.0
@@ -1053,8 +1053,8 @@ fn ray_terrain_tri(o: Vec3, d: Vec3, t: &[Vec3; 3]) -> Option<(f32, Vec3)> {
 
 /// Chunk keys whose terrain mesh can overlap world AABB `[lo, hi]`.
 fn terrain_chunk_keys_for_aabb(lo: Vec3, hi: Vec3) -> impl Iterator<Item = [i32; 3]> {
-    let chunk = rustudio_core::terrain::VOXEL * 32.0;
-    let pad = rustudio_core::terrain::VOXEL * 2.0;
+    let chunk = roblox_editor_core::terrain::VOXEL * 32.0;
+    let pad = roblox_editor_core::terrain::VOXEL * 2.0;
     let c0 = ((lo - Vec3::splat(pad)) / chunk).floor().as_ivec3();
     let c1 = ((hi + Vec3::splat(pad)) / chunk).floor().as_ivec3();
     (c0.z..=c1.z).flat_map(move |z| {
@@ -1065,7 +1065,7 @@ fn terrain_chunk_keys_for_aabb(lo: Vec3, hi: Vec3) -> impl Iterator<Item = [i32;
 /// Exact raycast against the rendered solid terrain triangles (skipping water),
 /// meshing each touched chunk at most once into `cache`.
 fn ray_terrain_tris(
-    v: &rustudio_core::terrain::Voxels,
+    v: &roblox_editor_core::terrain::Voxels,
     cache: &mut HashMap<[i32; 3], Vec<[Vec3; 3]>>,
     ray: &Ray,
     max_t: f32,
@@ -1075,7 +1075,7 @@ fn ray_terrain_tris(
         return None;
     }
     let (vlo, vhi) = v.bounds()?;
-    let vox = rustudio_core::terrain::VOXEL;
+    let vox = roblox_editor_core::terrain::VOXEL;
     let pad = vox * 2.0;
     let lo = Vec3::new(vlo[0] as f32, vlo[1] as f32, vlo[2] as f32) * vox - Vec3::splat(pad);
     let hi = Vec3::new((vhi[0] + 1) as f32, (vhi[1] + 1) as f32, (vhi[2] + 1) as f32) * vox + Vec3::splat(pad);
@@ -1109,7 +1109,7 @@ fn ray_terrain_tris(
                 continue;
             }
             let tris = cache.entry(key).or_insert_with(|| {
-                let verts = rustudio_core::terrain::chunk_triangles(v, key, &|_| false);
+                let verts = roblox_editor_core::terrain::chunk_triangles(v, key, &|_| false);
                 verts
                     .chunks_exact(3)
                     .map(|tri| [Vec3::from(tri[0].pos), Vec3::from(tri[1].pos), Vec3::from(tri[2].pos)])
@@ -1133,7 +1133,7 @@ fn ray_terrain_tris(
 
 /// Raycast solid (non-water) terrain triangles up to `max_t`.
 pub(crate) fn ray_terrain_surface(
-    v: &rustudio_core::terrain::Voxels,
+    v: &roblox_editor_core::terrain::Voxels,
     ray: &Ray,
     max_t: f32,
 ) -> Option<(f32, Vec3, Vec3)> {
@@ -1144,7 +1144,7 @@ pub(crate) fn ray_terrain_surface(
 /// Additional lift along outward terrain normal `n` so no bottom corner or edge
 /// midpoint of the dragged selection OBB sinks below curved/sloped terrain.
 fn terrain_surface_lift(
-    v: &rustudio_core::terrain::Voxels,
+    v: &roblox_editor_core::terrain::Voxels,
     cache: &mut HashMap<[i32; 3], Vec<[Vec3; 3]>>,
     moved_basis: &Xform,
     offset: Vec3,
@@ -1191,12 +1191,12 @@ fn terrain_surface_lift(
 
 /// Whether an OBB (`xf`, `size`) penetrates solid terrain (solid field >= 0.5)
 /// by more than `tol`.
-fn obb_overlaps_terrain(v: &rustudio_core::terrain::Voxels, xf: &Xform, size: Vec3, tol: f32) -> bool {
+fn obb_overlaps_terrain(v: &roblox_editor_core::terrain::Voxels, xf: &Xform, size: Vec3, tol: f32) -> bool {
     let half = (size * 0.5 - Vec3::splat(tol)).max(Vec3::ZERO);
     let r = xf.rot;
     let world_half = r.col(0).abs() * half.x + r.col(1).abs() * half.y + r.col(2).abs() * half.z;
-    let lo = ((xf.pos - world_half) / rustudio_core::terrain::VOXEL).floor() - Vec3::ONE;
-    let hi = ((xf.pos + world_half) / rustudio_core::terrain::VOXEL).ceil() + Vec3::ONE;
+    let lo = ((xf.pos - world_half) / roblox_editor_core::terrain::VOXEL).floor() - Vec3::ONE;
+    let hi = ((xf.pos + world_half) / roblox_editor_core::terrain::VOXEL).ceil() + Vec3::ONE;
     // Cap scan volume for huge parts to keep interactive dragging fast.
     let span = hi - lo;
     if span.x * span.y * span.z > 8_000.0 {
@@ -1217,10 +1217,10 @@ fn obb_overlaps_terrain(v: &rustudio_core::terrain::Voxels, xf: &Xform, size: Ve
         for iy in lo.y as i32..=hi.y as i32 {
             for ix in lo.x as i32..=hi.x as i32 {
                 let (m, o) = v.get(ix, iy, iz);
-                if m == 0 || m == rustudio_core::terrain::WATER || o <= 0.0 {
+                if m == 0 || m == roblox_editor_core::terrain::WATER || o <= 0.0 {
                     continue;
                 }
-                let wp = Vec3::new(ix as f32 + 0.5, iy as f32 + 0.5, iz as f32 + 0.5) * rustudio_core::terrain::VOXEL;
+                let wp = Vec3::new(ix as f32 + 0.5, iy as f32 + 0.5, iz as f32 + 0.5) * roblox_editor_core::terrain::VOXEL;
                 let local = inv * (wp - xf.pos);
                 let closest = local.clamp(-half, half);
                 let world_pt = xf.apply(closest);
@@ -1234,7 +1234,7 @@ fn obb_overlaps_terrain(v: &rustudio_core::terrain::Voxels, xf: &Xform, size: Ve
 }
 
 impl Editor {
-    pub(crate) fn solid_of(&self, sp: &rustudio_render::scene::ScenePart) -> Solid {
+    pub(crate) fn solid_of(&self, sp: &roblox_editor_render::scene::ScenePart) -> Solid {
         Solid { xf: sp.xf, size: sp.size, kind: sp.draw.mesh }
     }
 
@@ -1664,9 +1664,9 @@ impl Editor {
             let Some(inst) = self.game.doc.dom.get_by_ref(r) else { continue };
             let class = inst.class.as_str();
             let is_weld_constraint = class == "WeldConstraint";
-            let is_joint_inst = rustudio_core::doc::is_a(class, "JointInstance");
-            if (is_weld_constraint || is_joint_inst) && rustudio_core::body::joint_enabled(&self.game.doc, r) {
-                if let Some((p0, p1)) = rustudio_core::body::joint_parts(&self.game.doc, r) {
+            let is_joint_inst = roblox_editor_core::doc::is_a(class, "JointInstance");
+            if (is_weld_constraint || is_joint_inst) && roblox_editor_core::body::joint_enabled(&self.game.doc, r) {
+                if let Some((p0, p1)) = roblox_editor_core::body::joint_parts(&self.game.doc, r) {
                     let in0 = dragged_set.contains(&p0);
                     let in1 = dragged_set.contains(&p1);
                     if in0 != in1 {
@@ -1763,10 +1763,10 @@ impl Editor {
             "BottomSurface",
             "FrontSurface",
         ];
-        let surface_of = |doc: &rustudio_core::doc::Document, part: Ref, face_id: u8| -> u32 {
+        let surface_of = |doc: &roblox_editor_core::doc::Document, part: Ref, face_id: u8| -> u32 {
             FACE_PROPS
                 .get(face_id as usize)
-                .and_then(|prop| rustudio_core::doc::enum_u32(doc.prop(part, prop)))
+                .and_then(|prop| roblox_editor_core::doc::enum_u32(doc.prop(part, prop)))
                 .unwrap_or(0)
         };
         let rotating_class = |s: u32| -> Option<&'static str> {
@@ -1926,7 +1926,7 @@ impl Editor {
         }
         let max_snaps = crate::studio_settings::studio(
             "DraggerMaxSoftSnaps",
-            rustudio_core::mech::MAX_SOFT_SNAPS as f64,
+            roblox_editor_core::mech::MAX_SOFT_SNAPS as f64,
         )
         .max(0.0) as usize;
         if max_snaps == 0 {
@@ -1956,7 +1956,7 @@ impl Editor {
         // to <= MIN_PART_SIZE (e.g. snapping the +Y face down onto a flush
         // Baseplate at the -Y face), which would otherwise poison snap_origin
         // with MIN_PART_SIZE (0.001).
-        let min_valid_scale_dist = -(2.0 * sel_half_along - rustudio_core::mech::MIN_PART_SIZE) + 1e-4;
+        let min_valid_scale_dist = -(2.0 * sel_half_along - roblox_editor_core::mech::MIN_PART_SIZE) + 1e-4;
 
         let mut raw_snaps: Vec<AxisSoftSnap> = Vec::new();
         let mut seen_dists: Vec<f32> = Vec::new();
@@ -2129,12 +2129,12 @@ impl Editor {
 
 /// Undirected adjacency map of all enabled rigid joints in `doc`.
 pub(crate) fn build_rigid_links(
-    doc: &rustudio_core::doc::Document,
+    doc: &roblox_editor_core::doc::Document,
 ) -> rustc_hash::FxHashMap<Ref, Vec<Ref>> {
     let mut links: rustc_hash::FxHashMap<Ref, Vec<Ref>> = rustc_hash::FxHashMap::default();
     for i in doc.dom.descendants() {
         let r = i.referent();
-        if !rustudio_core::body::is_rigid_joint(&i.class) {
+        if !roblox_editor_core::body::is_rigid_joint(&i.class) {
             continue;
         }
         if i.class == "AnimationConstraint"
@@ -2142,10 +2142,10 @@ pub(crate) fn build_rigid_links(
         {
             continue;
         }
-        if !rustudio_core::body::joint_enabled(doc, r) {
+        if !roblox_editor_core::body::joint_enabled(doc, r) {
             continue;
         }
-        if let Some((a, b)) = rustudio_core::body::joint_parts(doc, r) {
+        if let Some((a, b)) = roblox_editor_core::body::joint_parts(doc, r) {
             if a != b {
                 links.entry(a).or_default().push(b);
                 links.entry(b).or_default().push(a);
@@ -2183,7 +2183,7 @@ pub(crate) fn rigid_assembly_with_links(
 /// `Motor`, `Motor6D`, `WeldConstraint`, `RigidConstraint`, and kinematic
 /// `AnimationConstraint`) to any of `start`: the assembly Studio's IK dragger
 /// carries along and Properties uses for Edit-mode assembly facts.
-pub(crate) fn rigid_assembly(doc: &rustudio_core::doc::Document, start: &[Ref]) -> Vec<Ref> {
+pub(crate) fn rigid_assembly(doc: &roblox_editor_core::doc::Document, start: &[Ref]) -> Vec<Ref> {
     let links = build_rigid_links(doc);
     rigid_assembly_with_links(&links, start)
 }
@@ -2228,8 +2228,8 @@ impl Editor {
             }
             let (delta, moved) = ik.move_to(
                 target_delta,
-                rustudio_core::mech::IK_MOVE_TRANSLATE_STIFFNESS,
-                rustudio_core::mech::IK_MOVE_ROTATE_STIFFNESS,
+                roblox_editor_core::mech::IK_MOVE_TRANSLATE_STIFFNESS,
+                roblox_editor_core::mech::IK_MOVE_ROTATE_STIFFNESS,
                 self.collisions,
             );
             let origs: Vec<(Ref, Xform)> = moved
@@ -2310,7 +2310,7 @@ pub(crate) fn safe_amount(last_good: f32, wanted: f32, eps: f32, overlaps: impl 
     }
     let start = if overlaps(last_good) && !overlaps(0.0) { 0.0 } else { last_good };
     let (mut a, mut b) = (start, wanted);
-    for _ in 0..rustudio_core::mech::COLLISION_STEPS {
+    for _ in 0..roblox_editor_core::mech::COLLISION_STEPS {
         if (a - b).abs() < eps {
             break;
         }
@@ -2332,7 +2332,7 @@ impl Editor {
     /// Collisions: whether parts at these (CFrame, Size) would overlap any
     /// part that isn't among them by more than COLLISION_OVERLAP.
     pub(crate) fn overlaps_others(&self, moved: &[(Ref, Xform, Vec3)]) -> bool {
-        self.overlaps_others_tol(moved, rustudio_core::mech::COLLISION_OVERLAP)
+        self.overlaps_others_tol(moved, roblox_editor_core::mech::COLLISION_OVERLAP)
     }
 
     pub(crate) fn overlaps_others_tol(&self, moved: &[(Ref, Xform, Vec3)], tol: f32) -> bool {
@@ -2384,7 +2384,7 @@ impl Editor {
     /// 32,34,39 behind, key chips rgb 106,111,129).
     pub(crate) fn draw_drag_hotkeys(&self, painter: &egui::Painter, rect: Rect) {
         if cfg!(target_os = "android")
-            || rustudio_core::rustudio_settings::mobile_ui()
+            || roblox_editor_core::roblox_editor_settings::mobile_ui()
             || HOTKEY_HELP_HIDDEN.load(std::sync::atomic::Ordering::Relaxed)
         {
             return;
@@ -2433,11 +2433,11 @@ impl Editor {
 }
 
 /// Whether an enabled joint or rigid constraint already connects `a` and `b`.
-fn joined(doc: &rustudio_core::doc::Document, a: Ref, b: Ref) -> bool {
+fn joined(doc: &roblox_editor_core::doc::Document, a: Ref, b: Ref) -> bool {
     let matches_pair = |r: Ref, class: &str| {
-        (rustudio_core::doc::is_a(class, "JointInstance") || rustudio_core::body::is_rigid_joint(class))
-            && rustudio_core::body::joint_enabled(doc, r)
-            && rustudio_core::body::joint_parts(doc, r)
+        (roblox_editor_core::doc::is_a(class, "JointInstance") || roblox_editor_core::body::is_rigid_joint(class))
+            && roblox_editor_core::body::joint_enabled(doc, r)
+            && roblox_editor_core::body::joint_parts(doc, r)
                 .is_some_and(|(p0, p1)| (p0 == a && p1 == b) || (p0 == b && p1 == a))
     };
     [a, b].iter().any(|&p| {
@@ -2451,7 +2451,7 @@ fn joined(doc: &rustudio_core::doc::Document, a: Ref, b: Ref) -> bool {
 
 /// JointPairs' `hasHumanoidAncestor`: recursively checks every ancestor for a
 /// child of class `Humanoid` (no surface joints inside a character or its accessories).
-fn in_humanoid_model(doc: &rustudio_core::doc::Document, r: Ref) -> bool {
+fn in_humanoid_model(doc: &roblox_editor_core::doc::Document, r: Ref) -> bool {
     let mut cur = doc.dom.get_by_ref(r).map(|i| i.parent());
     while let Some(anc) = cur.filter(|p| p.is_some()) {
         if let Some(inst) = doc.dom.get_by_ref(anc) {
@@ -2777,17 +2777,17 @@ mod tests {
         // Repeated snapped Move steps of 0.1 and 0.25 stay exact.
         let mut x = 0.0f32;
         for i in 1..=40 {
-            x += rustudio_core::math::snap(0.249, 0.25);
+            x += roblox_editor_core::math::snap(0.249, 0.25);
             assert_eq!(x, 0.25 * i as f32);
         }
-        assert_eq!(rustudio_core::math::snap(0.375, 0.25), 0.5);
-        assert_eq!(rustudio_core::math::snap(0.36, 0.1), 0.4);
+        assert_eq!(roblox_editor_core::math::snap(0.375, 0.25), 0.5);
+        assert_eq!(roblox_editor_core::math::snap(0.36, 0.1), 0.4);
     }
 }
 
 /// Editor pivot lookup mirrors Model:GetPivot: PrimaryPart (including its
 /// PivotOffset), authored WorldPivotData, then the world bounds of descendants.
-pub(crate) fn editor_model_pivot(doc: &rustudio_core::doc::Document, r: Ref) -> Option<Xform> {
+pub(crate) fn editor_model_pivot(doc: &roblox_editor_core::doc::Document, r: Ref) -> Option<Xform> {
     if doc.class_of(r)? != "Model" { return None; }
     if let Some(Variant::Ref(pp)) = doc.prop(r, "PrimaryPart") {
         if let Some(Variant::CFrame(cf)) = doc.prop(pp, "CFrame") {
@@ -2804,11 +2804,11 @@ pub(crate) fn editor_model_pivot(doc: &rustudio_core::doc::Document, r: Ref) -> 
     }
     let (mut lo, mut hi) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
     for part in doc.dom.descendants_of(r) {
-        if !rustudio_core::doc::is_a(&part.class, "BasePart") { continue; }
+        if !roblox_editor_core::doc::is_a(&part.class, "BasePart") { continue; }
         let Some(Variant::CFrame(cf)) = doc.prop(part.referent(), "CFrame") else { continue };
         let xf = Xform::from_cframe(&cf);
         let size = match doc.prop(part.referent(), "Size") {
-            Some(Variant::Vector3(v)) => rustudio_core::math::v3(v), _ => Vec3::ONE,
+            Some(Variant::Vector3(v)) => roblox_editor_core::math::v3(v), _ => Vec3::ONE,
         };
         let half = Vec3::new(half_extent(&xf,size,Vec3::X),half_extent(&xf,size,Vec3::Y),half_extent(&xf,size,Vec3::Z));
         lo = lo.min(xf.pos-half); hi = hi.max(xf.pos+half);
@@ -2819,7 +2819,7 @@ pub(crate) fn editor_model_pivot(doc: &rustudio_core::doc::Document, r: Ref) -> 
 #[derive(Clone, Debug)]
 pub(crate) struct PivotSnapshot { pub r: Ref, old: Option<Variant>, xf: Xform }
 
-pub(crate) fn selected_model_pivots(doc: &rustudio_core::doc::Document) -> Vec<PivotSnapshot> {
+pub(crate) fn selected_model_pivots(doc: &roblox_editor_core::doc::Document) -> Vec<PivotSnapshot> {
     let mut seen = HashSet::new();
     let mut result = Vec::new();
     for root in &doc.selection {
@@ -2833,7 +2833,7 @@ pub(crate) fn selected_model_pivots(doc: &rustudio_core::doc::Document) -> Vec<P
     }
     result
 }
-pub(crate) fn apply_model_pivots(doc: &mut rustudio_core::doc::Document, pivots: &[PivotSnapshot], delta: Xform) {
+pub(crate) fn apply_model_pivots(doc: &mut roblox_editor_core::doc::Document, pivots: &[PivotSnapshot], delta: Xform) {
     for p in pivots {
         let xf = Xform { pos: delta.apply(p.xf.pos), rot: delta.rot * p.xf.rot };
         doc.set_prop_live(p.r,ustr("WorldPivotData"),Variant::OptionalCFrame(Some(xf.to_cframe())));
@@ -2843,7 +2843,7 @@ pub(crate) fn apply_model_pivots(doc: &mut rustudio_core::doc::Document, pivots:
 /// Pivot-relative model pivot update (avoids `new.pos - rot * old.pos`
 /// cancellation far from the world origin).
 pub(crate) fn apply_model_pivots_about(
-    doc: &mut rustudio_core::doc::Document,
+    doc: &mut roblox_editor_core::doc::Document,
     pivots: &[PivotSnapshot],
     pivot_old: Vec3,
     pivot_new: Vec3,
@@ -2924,15 +2924,15 @@ pub(crate) fn round_turned(xf: Xform) -> Xform {
 /// and moves the selected Models' WorldPivots with them, as one undo step.
 /// Studio takes the box's frame from the last part of its list, which is
 /// sorted by heap address (a std::set in Studio), so effectively any
-/// part; rustudio uses the last selected part. Locked parts turn too, the
+/// part; Roblox editor uses the last selected part. Locked parts turn too, the
 /// grid is ignored, nothing is pushed out of overlaps.
-pub(crate) fn quarter_turn_selection(doc: &mut rustudio_core::doc::Document, parts: &[Ref], m: Mat3, tilt: bool) {
+pub(crate) fn quarter_turn_selection(doc: &mut roblox_editor_core::doc::Document, parts: &[Ref], m: Mat3, tilt: bool) {
     let boxes: Vec<(Ref, Xform, Vec3)> = parts
         .iter()
         .filter_map(|&r| {
             let Some(Variant::CFrame(cf)) = doc.prop(r, "CFrame") else { return None };
             let size = match doc.prop(r, "Size") {
-                Some(Variant::Vector3(v)) => rustudio_core::math::v3(v),
+                Some(Variant::Vector3(v)) => roblox_editor_core::math::v3(v),
                 _ => Vec3::ONE,
             };
             Some((r, Xform::from_cframe(&cf), size))
@@ -2954,7 +2954,7 @@ pub(crate) fn quarter_turn_selection(doc: &mut rustudio_core::doc::Document, par
     doc.record_props(if tilt { "SelectionTilt" } else { "SelectionRotate" }, changes);
 }
 
-pub(crate) fn pivot_changes(doc: &rustudio_core::doc::Document, pivots: &[PivotSnapshot]) -> Vec<(Ref,rbx_dom_weak::Ustr,Option<Variant>,Variant)> {
+pub(crate) fn pivot_changes(doc: &roblox_editor_core::doc::Document, pivots: &[PivotSnapshot]) -> Vec<(Ref,rbx_dom_weak::Ustr,Option<Variant>,Variant)> {
     pivots.iter().filter_map(|p| Some((p.r,ustr("WorldPivotData"),p.old.clone(),doc.prop(p.r,"WorldPivotData")?))).collect()
 }
 
@@ -2986,7 +2986,7 @@ mod quarter_turn_tests {
     #[test]
     fn studio_quarter_turns() {
         for &(name, sel, model, cam_pos, tilt, want) in CASES {
-            let mut doc = rustudio_core::doc::Document::empty();
+            let mut doc = roblox_editor_core::doc::Document::empty();
             let root = doc.dom.root_ref();
             let parent = if model {
                 doc.dom.insert(root, InstanceBuilder::new("Model").with_name("M").with_property("WorldPivotData", Variant::OptionalCFrame(Some(pivot().to_cframe()))))
@@ -3072,7 +3072,7 @@ mod quarter_turn_tests {
 /// afterwards ("M" = the Model's GetPivot()).
 #[cfg(test)]
 pub(crate) mod quarter_turn_cases {
-    use rustudio_core::math::Xform;
+    use roblox_editor_core::math::Xform;
     use glam::{Mat3, Vec3};
 
     pub type Cf = [f32; 12];
@@ -3131,7 +3131,7 @@ mod model_pivot_tests {
     use rbx_dom_weak::InstanceBuilder;
     #[test]
     fn studio_world_pivot_translation_and_undo() {
-        let mut doc = rustudio_core::doc::Document::empty();
+        let mut doc = roblox_editor_core::doc::Document::empty();
         let model = doc.dom.insert(doc.dom.root_ref(), InstanceBuilder::new("Model")
             .with_property("WorldPivotData", Variant::OptionalCFrame(Some(Xform { pos: Vec3::new(23.,5.,1.), rot: glam::Mat3::IDENTITY }.to_cframe()))));
         let part = doc.dom.insert(model, InstanceBuilder::new("Part")
@@ -3152,7 +3152,7 @@ mod model_pivot_tests {
 }
 
 /// Snapshot the copies at the duplication point without changing drag geometry.
-pub(crate) fn pivot_undo_baseline(doc: &rustudio_core::doc::Document, pivots: &[PivotSnapshot]) -> Vec<PivotSnapshot> {
+pub(crate) fn pivot_undo_baseline(doc: &roblox_editor_core::doc::Document, pivots: &[PivotSnapshot]) -> Vec<PivotSnapshot> {
     pivots.iter().cloned().map(|mut p| { p.old = doc.prop(p.r, "WorldPivotData"); p }).collect()
 }
 
@@ -3264,7 +3264,7 @@ pub(crate) mod studio_cases {
 mod studio_parity_tests {
     use super::*;
     use super::studio_cases::*;
-    use rustudio_render::camera::Camera;
+    use roblox_editor_render::camera::Camera;
     use egui::Vec2;
 
     const W: f32 = 862.0;
@@ -3398,19 +3398,19 @@ mod studio_parity_tests {
     fn studio_move_handle_collision() {
         let wall = block([8.0, 4.0, 0.0], [2.0, 8.0, 8.0]);
         let at = |x: f32| block([x, 2.0, 0.0], [4.0; 3]);
-        let hits = |x: f32| solids_overlap(&at(x), &wall, rustudio_core::mech::COLLISION_OVERLAP);
+        let hits = |x: f32| solids_overlap(&at(x), &wall, roblox_editor_core::mech::COLLISION_OVERLAP);
         // The mouse passes through intermediate points as Studio's did.
         let mut good = 0.0;
         for i in 1..=16 {
-            good = safe_amount(good, 7.98286 * i as f32 / 16.0, rustudio_core::mech::COLLISION_EPS, hits);
+            good = safe_amount(good, 7.98286 * i as f32 / 16.0, roblox_editor_core::mech::COLLISION_EPS, hits);
         }
         assert!((good - 5.00074).abs() < 0.001, "{good}");
         assert!(good <= 5.001);
         // Flush faces only touch; a jump past the wall is allowed.
         assert!(!hits(5.0) && hits(5.01));
-        assert_eq!(safe_amount(5.0, 12.0022, rustudio_core::mech::COLLISION_EPS, hits), 12.0022);
+        assert_eq!(safe_amount(5.0, 12.0022, roblox_editor_core::mech::COLLISION_EPS, hits), 12.0022);
         // The baseplate under the cube is touching, not overlapping.
-        assert!(!solids_overlap(&at(0.0), &block([0.0, -2.0, 0.0], [512.0, 4.0, 512.0]), rustudio_core::mech::COLLISION_OVERLAP));
+        assert!(!solids_overlap(&at(0.0), &block([0.0, -2.0, 0.0], [512.0, 4.0, 512.0]), roblox_editor_core::mech::COLLISION_OVERLAP));
     }
 
     /// The camera ray is Studio's ViewportPointToRay: the centre pixel looks
@@ -3476,7 +3476,7 @@ pub(crate) mod mode_cases {
     ];
 
     /// Camera:ViewportPointToRay(px).Direction in that Studio for the pixels
-    /// used (the measured drags are reproduced from these rays; rustudio's
+    /// used (the measured drags are reproduced from these rays; Roblox editor's
     /// own Camera::ray at 1506x842 differs, so the self-test turns them
     /// back into its view pixels with Camera::project).
     pub fn studio_ray(px: f32, py: f32) -> Option<Vec3> {
@@ -3491,8 +3491,8 @@ pub(crate) mod mode_cases {
         t.iter().find(|(p, _)| *p == (px, py)).map(|(_, d)| Vec3::from(*d))
     }
 
-    pub fn camera() -> rustudio_render::camera::Camera {
-        let mut c = rustudio_render::camera::Camera::default();
+    pub fn camera() -> roblox_editor_render::camera::Camera {
+        let mut c = roblox_editor_render::camera::Camera::default();
         c.pos = Vec3::new(0.0, 20.0, 20.0);
         let f = (Vec3::new(0.0, 0.0, -5.0) - c.pos).normalize();
         let r = f.cross(Vec3::Y).normalize();
@@ -3560,11 +3560,11 @@ mod mode_tests {
 
     #[test]
     fn terrain_surface_drag_places_part_on_voxels() {
-        let mut vox = rustudio_core::terrain::Voxels::empty();
+        let mut vox = roblox_editor_core::terrain::Voxels::empty();
         for x in -4..=4 {
             for z in -4..=4 {
                 vox.set([x, 0, z], 2, 1.0); // Full grass slab at y=0 -> rendered top surface at y ≈ 6.0
-                vox.set([x, 1, z], rustudio_core::terrain::WATER, 1.0); // Water above is ignored
+                vox.set([x, 1, z], roblox_editor_core::terrain::WATER, 1.0); // Water above is ignored
             }
         }
         let ray = Ray { origin: Vec3::new(0.0, 20.0, 0.0), dir: -Vec3::Y };

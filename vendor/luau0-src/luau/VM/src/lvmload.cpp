@@ -122,7 +122,7 @@ void luaV_getimport(lua_State* L, LuaTable* env, TValue* k, StkId res, uint32_t 
         luaV_gettable(L, res, &k[id2], res);
 }
 
-// rustudio: bytecode is read with bounds checks. Upstream trusts it, so a
+// Roblox editor: bytecode is read with bounds checks. Upstream trusts it, so a
 // malformed chunk (a game's bytecode stored in a place file through a lossy
 // UTF-8 conversion, every invalid byte widened to EF BF BD) read past its
 // buffer and indexed its string and proto tables out of range: a SIGSEGV
@@ -193,7 +193,7 @@ static uint64_t readVarInt64(const char* data, size_t size, size_t& offset)
     return result;
 }
 
-// rustudio: an id past the string table fails the read (NULL, `offset` past `size`).
+// Roblox editor: an id past the string table fails the read (NULL, `offset` past `size`).
 static TString* readString(TempBuffer<TString*>& strings, const char* data, size_t size, size_t& offset)
 {
     unsigned int id = readVarInt(data, size, offset);
@@ -207,7 +207,7 @@ static TString* readString(TempBuffer<TString*>& strings, const char* data, size
     return id == 0 ? NULL : strings[id - 1];
 }
 
-// rustudio: fails the load of a malformed chunk; luau_load reports it as
+// Roblox editor: fails the load of a malformed chunk; luau_load reports it as
 // "<chunk>: malformed bytecode (<what>)".
 static l_noret malformed(lua_State* L, const char* what)
 {
@@ -221,7 +221,7 @@ static void check(lua_State* L, bool ok, const char* what)
         malformed(L, what);
 }
 
-// rustudio: imports resolve against the chunk's own environment `env` (the
+// Roblox editor: imports resolve against the chunk's own environment `env` (the
 // one luau_load was given) and only when that environment is safe. Upstream
 // uses the loading thread's globals, which is the same table when the host
 // loads each script on a thread whose globals are its environment (Roblox);
@@ -287,7 +287,7 @@ static uint8_t remapUserdataType(uint8_t type, uint8_t* userdataRemapping, uint3
     return type;
 }
 
-// rustudio: also checks the layout native code generation relies on
+// Roblox editor: also checks the layout native code generation relies on
 // (CodeGen BytecodeAnalysis.cpp loadBytecodeTypeInfo): argument types
 // 2 + numparams bytes long, a type for every upvalue, the locals' entries
 // inside the buffer and nothing after them. False: malformed. A `count` of 0
@@ -434,7 +434,7 @@ static int loadsafe(
 
     // string table
     unsigned int stringCount = readVarInt(data, size, offset);
-    // rustudio: (every count is checked against the bytes left, each entry
+    // Roblox editor: (every count is checked against the bytes left, each entry
     // taking at least one, before it sizes an allocation)
     check(L, fits(size, offset, stringCount), "string table");
     strings.allocate(L, stringCount);
@@ -511,7 +511,7 @@ static int loadsafe(
                 {
                     uint8_t* types = (uint8_t*)data + offset;
 
-                    // rustudio: the layout native code generation relies on (remapUserdataTypes)
+                    // Roblox editor: the layout native code generation relies on (remapUserdataTypes)
                     check(L, typesize == unsigned(2 + p->numparams) && types[1] == p->numparams, "type info");
                     LUAU_ASSERT(types[0] == LBC_TYPE_FUNCTION);
 
@@ -734,7 +734,7 @@ static int loadsafe(
                 uint8_t numPrivateMethods = read<uint8_t>(data, size, offset);
                 uint32_t numProperties = readVarInt(data, size, offset);
                 uint32_t numMethods = readVarInt(data, size, offset);
-                // rustudio: every member name read below is a string
+                // Roblox editor: every member name read below is a string
                 // constant (checked before anything is allocated for it)
                 check(L, numPrivateFields <= numProperties && numPrivateMethods <= numMethods, "class shape");
                 uint32_t named = (numProperties - numPrivateFields) + (numMethods - numPrivateMethods);
@@ -797,7 +797,7 @@ static int loadsafe(
             }
         }
 
-        // rustudio: every instruction is a known opcode whose operands lie in
+        // Roblox editor: every instruction is a known opcode whose operands lie in
         // the code, and the constant a field access names is a string. (Only
         // the structure is checked: like upstream, the instructions' operands
         // are trusted to be in range when they run.)
@@ -964,7 +964,7 @@ static int loadsafe(
                 p->cost = readVarInt64(data, size, offset);
         }
 
-        // rustudio: a proto that read past its end or past the chunk's is malformed.
+        // Roblox editor: a proto that read past its end or past the chunk's is malformed.
         check(L, !readFailed(size, offset), "truncated");
         if (version >= 12)
         {
@@ -1033,7 +1033,7 @@ int luau_load(lua_State* L, const char* chunkname, const char* data, size_t size
         return 1;
     }
 
-    // rustudio: any other error raised while loading (malformed bytecode:
+    // Roblox editor: any other error raised while loading (malformed bytecode:
     // a constant table keyed by a nil constant raises "table index is nil")
     // fails the load with that message. Upstream asserts it can't happen
     // and, in a release build, returned success with the message where the

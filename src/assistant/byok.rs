@@ -1,4 +1,4 @@
-//! Bring-Your-Own-Key (BYOK) LLM providers for Rustudio AI Assistant.
+//! Bring-Your-Own-Key (BYOK) LLM providers for Roblox editor AI Assistant.
 //!
 //! Supports:
 //! - Anthropic Messages API (`claude-sonnet-4-6`, `claude-opus-4-6`, `claude-haiku-4-5`, or any custom model)
@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value as J};
 
-use rustudio_account::assistant::{
+use roblox_editor_account::assistant::{
     ApiMessage, ContentBlock, StreamEvent, StreamMetadata, ToolDefinition,
 };
 
@@ -277,7 +277,7 @@ impl ByokConfig {
         }
         #[cfg(target_arch = "wasm32")]
         {
-            let Some(raw) = rustudio_account::store::load_str("rustudio_assistant_byok_v1") else {
+            let Some(raw) = roblox_editor_account::store::load_str("roblox_editor_assistant_byok_v1") else {
                 return Self::default();
             };
             serde_json::from_str(&raw).unwrap_or_default()
@@ -304,25 +304,25 @@ impl ByokConfig {
         }
         #[cfg(target_arch = "wasm32")]
         {
-            rustudio_account::store::save_str("rustudio_assistant_byok_v1", &json_str);
+            roblox_editor_account::store::save_str("roblox_editor_assistant_byok_v1", &json_str);
         }
     }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 fn config_path() -> Option<std::path::PathBuf> {
-    dirs::config_dir().map(|d| d.join("rustudio").join("assistant_byok.json"))
+    dirs::config_dir().map(|d| d.join("roblox-editor").join("assistant_byok.json"))
 }
 
-/// Builds a concise, high-signal system prompt for BYOK models with full Rustudio MCP access.
+/// Builds a concise, high-signal system prompt for BYOK models with full Roblox editor MCP access.
 pub fn build_byok_system_prompt(plan_mode: bool) -> String {
     let mode_guidance = if plan_mode {
         "You are currently in PLAN mode (read-only). Inspect the place thoroughly using read tools, ask clarifying questions with `ask_questions` if needed, and present a clear implementation plan using `finalize_plan` (and `update_plan`). Do not attempt mutating actions."
     } else {
-        "You are in AGENT mode with FULL Rustudio MCP tool access. You can inspect the DataModel, read/grep/edit scripts (`multi_edit` or `set_source`), create/modify/clone/move/delete instances (`create_instance`, `set_properties`, `clone_instance`, `move_instance`, `delete_instances`), run Luau in Edit/Server/Client (`run_luau`), start/stop Play & Run sessions (`play`, `stop`), move the camera (`set_camera`), capture viewport screenshots (`screenshot`), read Output logs (`read_output`), run live MicroProfiler captures (`capture_profile`), manage Team Create drafts, and (when signed in to Roblox) search/insert Creator Store assets (`search_asset`, `insert_asset`)."
+        "You are in AGENT mode with FULL Roblox editor MCP tool access. You can inspect the DataModel, read/grep/edit scripts (`multi_edit` or `set_source`), create/modify/clone/move/delete instances (`create_instance`, `set_properties`, `clone_instance`, `move_instance`, `delete_instances`), run Luau in Edit/Server/Client (`run_luau`), start/stop Play & Run sessions (`play`, `stop`), move the camera (`set_camera`), capture viewport screenshots (`screenshot`), read Output logs (`read_output`), run live MicroProfiler captures (`capture_profile`), manage Team Create drafts, and (when signed in to Roblox) search/insert Creator Store assets (`search_asset`, `insert_asset`)."
     };
     format!(
-        "You are an expert Roblox game development AI assistant embedded inside Rustudio (a native Roblox Studio editor).\n\
+        "You are an expert Roblox game development AI assistant embedded inside Roblox editor (a native Roblox Studio editor).\n\
          {mode_guidance}\n\n\
          Guidelines:\n\
          - Always inspect the place before making assumptions about existing instances or scripts.\n\

@@ -1,4 +1,4 @@
-//! Virtual persistent filesystem for Rustudio Web plugins (`wasm32`).
+//! Virtual persistent filesystem for Roblox editor Web plugins (`wasm32`).
 //!
 //! Small JSON state (metadata, permissions, plugin settings, shortcuts, widget
 //! layout, built-in suite prefs) is stored synchronously in `localStorage`.

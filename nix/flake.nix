@@ -1,5 +1,5 @@
 {
-  description = "Development shell for rustudio with fast linker (mold / lld)";
+  description = "Development shell for Roblox editor with fast linker (mold / lld)";
 
   inputs = {
     nixpkgs.url = "nixpkgs";

@@ -1,5 +1,5 @@
 use egui::{Event, Modifiers, MouseWheelUnit, Pos2, TouchId, TouchPhase, Vec2};
-use rustudio_core::time::Instant;
+use roblox_editor_core::time::Instant;
 
 const START_DISTANCE: f32 = 10.0;
 const VERTICAL_START_DISTANCE: f32 = 6.5;

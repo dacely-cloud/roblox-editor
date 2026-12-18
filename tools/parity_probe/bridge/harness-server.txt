@@ -65,7 +65,7 @@ Errors from xkbcomp are not fatal to the X server
 WARNING: radv is not a conformant Vulkan implementation, testing use only.
 [Warn] [Server] Trying to get gravity data on a device without a accelerometer.
 [Warn] [Server] Trying to get rotation data on a device without a gyroscope.
-[shot] /home/user/projects/rustudio/app/tools/parity_probe/bridge/server.png
-[shot] /home/user/projects/rustudio/app/tools/parity_probe/bridge/server.view.png
+[shot] /home/user/projects/roblox-editor/app/tools/parity_probe/bridge/server.png
+[shot] /home/user/projects/roblox-editor/app/tools/parity_probe/bridge/server.view.png
 [gamescope] [[0;34mInfo[0m]  [0;37mlaunch:[0m Primary child shut down!
 (EE) failed to read Wayland events: Broken pipe

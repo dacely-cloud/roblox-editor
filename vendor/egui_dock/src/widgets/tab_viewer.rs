@@ -17,12 +17,12 @@ pub trait TabViewer {
     /// The title to be displayed in the tab bar.
     fn title(&mut self, tab: &mut Self::Tab) -> WidgetText;
 
-    /// rustudio: optional leading icon size (square) painted before the tab title.
+    /// Roblox editor: optional leading icon size (square) painted before the tab title.
     fn tab_icon(&mut self, _tab: &mut Self::Tab) -> Option<f32> {
         None
     }
 
-    /// rustudio: paint the leading tab icon inside `rect`.
+    /// Roblox editor: paint the leading tab icon inside `rect`.
     fn paint_tab_icon(&mut self, _ui: &mut Ui, _tab: &mut Self::Tab, _rect: egui::Rect) {}
 
     /// Actual tab content.
@@ -37,28 +37,28 @@ pub trait TabViewer {
     /// Called after each tab button is shown, so you can add a tooltip, check for clicks, etc.
     fn on_tab_button(&mut self, _tab: &mut Self::Tab, _response: &egui::Response) {}
 
-    /// rustudio: whether the tab shows a pop-out button just left of its
+    /// Roblox editor: whether the tab shows a pop-out button just left of its
     /// close button (moves the tab into its own OS window).
     fn show_pop_out_button(&self, _tab: &Self::Tab) -> bool {
         false
     }
 
-    /// rustudio: the tab's pop-out button was clicked.
+    /// Roblox editor: the tab's pop-out button was clicked.
     fn on_pop_out(&mut self, _tab: &mut Self::Tab) {}
 
-    /// rustudio: whether the tab's context menu has egui_dock's own "Eject"
-    /// (a new floating window; rustudio's menu has Pop Out instead).
+    /// Roblox editor: whether the tab's context menu has egui_dock's own "Eject"
+    /// (a new floating window; Roblox editor's menu has Pop Out instead).
     fn show_eject_in_context_menu(&self, _tab: &Self::Tab) -> bool {
         true
     }
 
-    /// rustudio: the button docks the tab back instead (drawn with the
+    /// Roblox editor: the button docks the tab back instead (drawn with the
     /// arrow pointing into the box).
     fn pop_out_docks_back(&self, _tab: &Self::Tab) -> bool {
         false
     }
 
-    /// rustudio: the pop-out button's tooltip.
+    /// Roblox editor: the pop-out button's tooltip.
     fn pop_out_tooltip(&self, _tab: &Self::Tab) -> String {
         String::from("Pop out into its own window")
     }
@@ -121,7 +121,7 @@ pub trait TabViewer {
         None
     }
 
-    /// rustudio: per-leaf style override with access to all tabs in the leaf.
+    /// Roblox editor: per-leaf style override with access to all tabs in the leaf.
     /// Defaults to [`Self::tab_style_override`].
     fn leaf_tab_style_override(
         &self,
@@ -132,14 +132,14 @@ pub trait TabViewer {
         self.tab_style_override(tab, global_style)
     }
 
-    /// rustudio: override `TabBarStyle::fill_tab_bar` per leaf.
+    /// Roblox editor: override `TabBarStyle::fill_tab_bar` per leaf.
     /// `Some(false)` uses compact content-sized tabs aligned to the left;
     /// `Some(true)` stretches tabs across the tab bar; `None` uses the style default.
     fn fill_tab_bar(&self, _tabs: &[Self::Tab]) -> Option<bool> {
         None
     }
 
-    /// rustudio: true draws a leaf with these tabs without any tab bar
+    /// Roblox editor: true draws a leaf with these tabs without any tab bar
     /// (and without the button that shows it again).
     fn no_tab_bar(&self, _tabs: &[Self::Tab]) -> bool {
         false

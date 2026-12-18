@@ -19,7 +19,7 @@ needs enough clearance between the sides of a doorway.
 Run the geometry suite from the repository root.
 
 ```sh
-cargo test --locked -p rustudio-engine --features egui-wgpu/capture --lib geometry::
+cargo test --locked -p roblox-editor-engine --features egui-wgpu/capture --lib geometry::
 ```
 
 - A 2,999-stud route crosses an offset six-stud opening. A three-stud

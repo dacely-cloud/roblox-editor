@@ -1,7 +1,7 @@
 //! Dockable Luau Bytecode inspector (`Tab::Bytecode`, Window > Script > Bytecode).
 //!
 //! Compiles the active (or pinned/selected) Script live using Roblox Studio's
-//! Luau compiler configuration (`rustudio_engine::bytecode_dump`) and displays:
+//! Luau compiler configuration (`roblox_editor_engine::bytecode_dump`) and displays:
 //! - Syntax-highlighted Luau bytecode disassembly (O0/O1/O2, G0/G1/G2, T0/T1,
 //!   source interleaving, line numbers, compiler remarks, constants, locals, types)
 //! - Source Remarks view (annotated Luau source with `-- remark:` comments)
@@ -17,11 +17,11 @@ use std::collections::HashSet;
 use egui::text::{LayoutJob, TextFormat};
 use egui::{Color32, CornerRadius, FontId, RichText, Sense, Stroke, Vec2};
 use rbx_dom_weak::types::{Ref, Variant};
-use rustudio_core::time::{Duration, Instant};
-use rustudio_engine::bytecode_dump::{
+use roblox_editor_core::time::{Duration, Instant};
+use roblox_editor_engine::bytecode_dump::{
     self, BytecodeCompileError, BytecodeDumpOptions, NativeTarget,
 };
-use rustudio_engine::{theme, ti};
+use roblox_editor_engine::{theme, ti};
 
 use crate::app::Editor;
 
@@ -191,7 +191,7 @@ fn is_script_class(class: &str) -> bool {
     matches!(class, "Script" | "LocalScript" | "ModuleScript")
 }
 
-fn is_script_in_dom(doc: &rustudio_core::doc::Document, r: Ref) -> bool {
+fn is_script_in_dom(doc: &roblox_editor_core::doc::Document, r: Ref) -> bool {
     doc.dom
         .get_by_ref(r)
         .is_some_and(|inst| is_script_class(inst.class.as_str()))

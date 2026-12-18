@@ -1,5 +1,5 @@
 //! Comprehensive end-to-end QA, headless UI, R15 rig lifecycle, and Curve Editor
-//! integration tests for Rustudio's native 1:1 Animation Editor port.
+//! integration tests for Roblox editor's native 1:1 Animation Editor port.
 
 use std::path::PathBuf;
 
@@ -8,10 +8,10 @@ use glam::{Mat3, Vec3};
 use rbx_dom_weak::types::{Ref, Variant};
 use rbx_dom_weak::{InstanceBuilder, WeakDom};
 
-use rustudio_core::doc::{self, Document};
-use rustudio_core::math::{cf_mul, Xform};
-use rustudio_render::camera::Camera;
-use rustudio_render::scene::Scene;
+use roblox_editor_core::doc::{self, Document};
+use roblox_editor_core::math::{cf_mul, Xform};
+use roblox_editor_render::camera::Camera;
+use roblox_editor_render::scene::Scene;
 
 use crate::anim_editor::constants::{
     ANIMSAVES_NAME, AUTOMATIC_SAVE_NAME, PROP_POSITION, PROP_ROTATION, PROP_Y, RBX_ANIMSAVES_NAME,
@@ -1795,7 +1795,7 @@ fn studio_parity_generate_and_eval() {
         "KeyframeSequence": eval_clip(&loaded_kf_data),
         "CurveAnimation": eval_clip(&loaded_curve_data),
     });
-    let json_path = out_path.join("rustudio_frames.json");
+    let json_path = out_path.join("roblox_editor_frames.json");
     std::fs::write(&json_path, serde_json::to_string_pretty(&out_json).unwrap()).unwrap();
     println!("Wrote {} and {}", rbxl_path.display(), json_path.display());
 }
@@ -2001,7 +2001,7 @@ fn anim_editor_sync_selection_switches_rigs_and_loads_latest_clip() {
     );
 
     let ctx = egui::Context::default();
-    let mut app = crate::app::RustudioApp::new_in(
+    let mut app = crate::app::RobloxEditorApp::new_in(
         &ctx,
         None,
         None,
@@ -2957,7 +2957,7 @@ fn bee_fragment_crossings_pass_context_and_reload_disarmed() {
 fn bee_fragment_executes_in_edit_vm_with_real_rig_and_undo() {
     use crate::anim_editor::event_preview::Invocation;
     let context=egui::Context::default();
-    let mut app=crate::app::RustudioApp::new_in(&context,None,None,None,crate::app::Harness::test_empty(),false);
+    let mut app=crate::app::RobloxEditorApp::new_in(&context,None,None,None,crate::app::Harness::test_empty(),false);
     let ed=&mut app.ed;
     let ws=ed.game.doc.workspace().unwrap();
     let rig=ed.game.doc.insert(ws,InstanceBuilder::new("Model").with_name("Dancer"));
@@ -2989,7 +2989,7 @@ fn bee_mcp_r15_author_sample_history_and_save() {
     use crate::mcp::{tree,Step};
     use serde_json::{Value as J,json};
     let context=egui::Context::default();
-    let mut app=crate::app::RustudioApp::new_in(&context,None,None,None,crate::app::Harness::test_empty(),false);
+    let mut app=crate::app::RobloxEditorApp::new_in(&context,None,None,None,crate::app::Harness::test_empty(),false);
     let ed=&mut app.ed;
     let (mut doc,r)=build_r15_rig_document();
     doc.insert(doc.dom.root_ref(),InstanceBuilder::new("ReplicatedStorage").with_name("ReplicatedStorage"));
@@ -3265,7 +3265,7 @@ fn clip_editor_plus_imports_animation_from_roblox_id_and_handles_errors_and_canc
     use crate::bee_animate::BeeAnimatePlugin;
     use crate::plugin_host::native::{NativeHostCtx, NativePlugin};
     use rbx_dom_weak::types::{CFrame, Enum, Matrix3, Vector3};
-    use rustudio_core::assets::AssetRef;
+    use roblox_editor_core::assets::AssetRef;
 
     // 1. Create and cache a valid KeyframeSequence .rbxm under a synthetic asset ID.
     let mut src = Document::new_place();
@@ -3323,8 +3323,8 @@ fn clip_editor_plus_imports_animation_from_roblox_id_and_handles_errors_and_canc
             }
         }
     }
-    let good_path = rustudio_core::assets::cache_path(AssetRef { id: GOOD_ID, version: None });
-    let bad_path = rustudio_core::assets::cache_path(AssetRef { id: BAD_ID, version: None });
+    let good_path = roblox_editor_core::assets::cache_path(AssetRef { id: GOOD_ID, version: None });
+    let bad_path = roblox_editor_core::assets::cache_path(AssetRef { id: BAD_ID, version: None });
     if let Some(p) = good_path.parent() {
         std::fs::create_dir_all(p).unwrap();
     }

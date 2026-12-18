@@ -3,7 +3,7 @@ use super::*;
 impl crate::app::Editor {
     /// The MCP server's frame: settings, listening, calls, pending work.
     pub fn mcp_tick(&mut self, ctx: &egui::Context) {
-        if rustudio_core::offline::enabled() {
+        if roblox_editor_core::offline::enabled() {
             #[cfg(target_os = "linux")]
             if self.harness.run.no_ui && worker::requested() {
                 if self.mcp.worker.is_none() {
@@ -112,7 +112,7 @@ impl crate::app::Editor {
             .is_some_and(|(_, _, at)| at.elapsed() > CONFIRM_TIMEOUT)
         {
             let (job, act, _) = self.mcp.confirm.pop_front().unwrap();
-            self.mcp_finish(job.reply, act, ToolResult::error("Nobody allowed this call in rustudio within 2 minutes (the MCP panel asks the person to allow writes)."));
+            self.mcp_finish(job.reply, act, ToolResult::error("Nobody allowed this call in Roblox editor within 2 minutes (the MCP panel asks the person to allow writes)."));
         }
         let pending = std::mem::take(&mut self.mcp.pending);
         for mut p in pending {

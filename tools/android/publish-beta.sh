@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds (unless --skip-build) and publishes a signed Android beta APK +
-# latest.json update manifest to web.rustudio.org (/opt/rustudio-web/android/).
+# latest.json update manifest to web.rustudio.org (/opt/roblox-editor-web/android/).
 #
 # Usage:
 #   ./tools/android/publish-beta.sh --notes "Keyboard & updater fixes"
@@ -11,9 +11,9 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 ROOT=$(pwd)
 
-SSH_HOST="${RUSTUDIO_WEB_HOST:-rustudio-web}"
-REMOTE_DIR="${RUSTUDIO_ANDROID_REMOTE_DIR:-/opt/rustudio-web/android}"
-BASE_URL="${RUSTUDIO_ANDROID_BASE_URL:-https://web.rustudio.org/android}"
+SSH_HOST="${ROBLOX_EDITOR_WEB_HOST:-roblox-editor-web}"
+REMOTE_DIR="${ROBLOX_EDITOR_ANDROID_REMOTE_DIR:-/opt/roblox-editor-web/android}"
+BASE_URL="${ROBLOX_EDITOR_ANDROID_BASE_URL:-https://web.rustudio.org/android}"
 NOTES=""
 BUMP=1
 SKIP_BUILD=0
@@ -72,7 +72,7 @@ if [ "$SKIP_BUILD" -eq 0 ]; then
     ANDROID_VERSION_CODE="$VERSION_CODE" ./tools/android/build-apk.sh "$BUILD_FLAG"
 fi
 
-APK_LOCAL="$ROOT/target/android/rustudio-${VERSION}-${ABI}.apk"
+APK_LOCAL="$ROOT/target/android/roblox-editor-${VERSION}-${ABI}.apk"
 if [ ! -f "$APK_LOCAL" ]; then
     echo "APK not found: $APK_LOCAL" >&2
     exit 1
@@ -80,7 +80,7 @@ fi
 
 SHA256=$(sha256sum "$APK_LOCAL" | awk '{print $1}')
 SIZE=$(stat -c '%s' "$APK_LOCAL")
-REMOTE_NAME="rustudio-${VERSION}-b${CUR_BUILD}-${ABI}.apk"
+REMOTE_NAME="roblox-editor-${VERSION}-b${CUR_BUILD}-${ABI}.apk"
 MANIFEST_LOCAL="$ROOT/target/android/latest.json"
 
 python3 - "$MANIFEST_LOCAL" "$VERSION" "$VERSION_CODE" "$NOTES" "$ABI" "$REMOTE_NAME" "$BASE_URL/$REMOTE_NAME" "$SHA256" "$SIZE" <<'PY'
@@ -107,15 +107,15 @@ with open(out, "w", encoding="utf-8") as f:
 PY
 
 echo "==> Uploading $REMOTE_NAME ($SIZE bytes, sha256=${SHA256:0:12}…) to $SSH_HOST:$REMOTE_DIR"
-ssh -o BatchMode=yes "$SSH_HOST" "mkdir -p '$REMOTE_DIR' && chown rustudio:rustudio '$REMOTE_DIR'"
+ssh -o BatchMode=yes "$SSH_HOST" "mkdir -p '$REMOTE_DIR' && chown roblox-editor:roblox-editor '$REMOTE_DIR'"
 scp -o BatchMode=yes "$APK_LOCAL" "$SSH_HOST:$REMOTE_DIR/$REMOTE_NAME.tmp"
 scp -o BatchMode=yes "$MANIFEST_LOCAL" "$SSH_HOST:$REMOTE_DIR/latest.json.tmp"
 ssh -o BatchMode=yes "$SSH_HOST" "
     mv '$REMOTE_DIR/$REMOTE_NAME.tmp' '$REMOTE_DIR/$REMOTE_NAME' &&
     mv '$REMOTE_DIR/latest.json.tmp' '$REMOTE_DIR/latest.json' &&
-    chown rustudio:rustudio '$REMOTE_DIR/$REMOTE_NAME' '$REMOTE_DIR/latest.json' &&
+    chown roblox-editor:roblox-editor '$REMOTE_DIR/$REMOTE_NAME' '$REMOTE_DIR/latest.json' &&
     chmod 0644 '$REMOTE_DIR/$REMOTE_NAME' '$REMOTE_DIR/latest.json' &&
-    ls -1t '$REMOTE_DIR'/rustudio-*.apk 2>/dev/null | tail -n +4 | xargs -r rm -f
+    ls -1t '$REMOTE_DIR'/roblox-editor-*.apk 2>/dev/null | tail -n +4 | xargs -r rm -f
 "
 
 echo "==> Published!"

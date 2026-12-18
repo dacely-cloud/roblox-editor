@@ -9,8 +9,8 @@
 //! ("Grass"), anything else (an Instance, a function) as its type name.
 //! GetSetting of a missing key is nil.
 //!
-//! The files live under rustudio's plugin store root (`<data>/rustudio`,
-//! matching `plugin_store::default_root()`; `RUSTUDIO_PLUGIN_DATA` moves it,
+//! The files live under Roblox editor's plugin store root (`<data>/roblox-editor`,
+//! matching `plugin_store::default_root()`; `ROBLOX_EDITOR_PLUGIN_DATA` moves it,
 //! for tests), never in a Studio or Vinegar folder. Legacy files written
 //! under `<data>/plugin-data` are still read as a fallback if no file exists
 //! at the store root yet.
@@ -25,7 +25,7 @@ use serde_json::{Map, Value as Json};
 /// The signed-in user's id (0 signed out): the settings folder, and
 /// GetStudioUserId. (It lives in the engine: StudioService.GetUserId reads
 /// it there too.)
-pub use rustudio_engine::runtime::domains::plugin_api::{set_user_id, user_id};
+pub use roblox_editor_engine::runtime::domains::plugin_api::{set_user_id, user_id};
 
 /// Serializes reads and writes of the settings files (the edit and Play
 /// VMs share them).
@@ -75,7 +75,7 @@ pub fn data_root() -> PathBuf {
         return crate::plugin_store::default_root();
     }
     #[cfg(not(target_arch = "wasm32"))]
-    match std::env::var_os("RUSTUDIO_PLUGIN_DATA") {
+    match std::env::var_os("ROBLOX_EDITOR_PLUGIN_DATA") {
         Some(p) if !p.is_empty() => PathBuf::from(p),
         _ => crate::plugin_store::default_root(),
     }
@@ -83,13 +83,13 @@ pub fn data_root() -> PathBuf {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn legacy_file(key: &str) -> Option<PathBuf> {
-    if std::env::var_os("RUSTUDIO_PLUGIN_DATA").is_some_and(|p| !p.is_empty())
-        || std::env::var_os("RUSTUDIO_PLUGIN_ROOT").is_some_and(|p| !p.is_empty())
+    if std::env::var_os("ROBLOX_EDITOR_PLUGIN_DATA").is_some_and(|p| !p.is_empty())
+        || std::env::var_os("ROBLOX_EDITOR_PLUGIN_ROOT").is_some_and(|p| !p.is_empty())
     {
         return None;
     }
     Some(
-        rustudio_core::paths::data()
+        roblox_editor_core::paths::data()
             .join("plugin-data")
             .join(user_id().to_string())
             .join("InstalledPlugins")
@@ -209,7 +209,7 @@ fn set_at(
 
 #[cfg(target_arch = "wasm32")]
 fn web_settings_key(key: &str) -> String {
-    format!("rustudio.plugin_settings.v1.{}.{key}", user_id())
+    format!("roblox_editor.plugin_settings.v1.{}.{key}", user_id())
 }
 
 pub fn get(key: &str, name: &str) -> Option<Json> {
@@ -290,7 +290,7 @@ fn studio_json(v: &Json, top: bool) -> String {
 /// part (`{1,2,x=3}` → `[1,2]`, `{[1]=1,[3]=3}` → `[1]`); otherwise its
 /// keys become strings (`{[10]="a"}` → `{"10":"a"}`). NaN and infinities:
 /// Studio writes a bare `NAN` / `INF` that makes the whole shared file
-/// unreadable (F25, every setting lost); rustudio stores nothing for that
+/// unreadable (F25, every setting lost); Roblox editor stores nothing for that
 /// key instead, so the other plugins' settings survive.
 pub fn to_json(lua: &Lua, v: &Value, depth: usize) -> Option<Json> {
     Some(match v {
@@ -341,7 +341,7 @@ pub fn to_json(lua: &Lua, v: &Value, depth: usize) -> Option<Json> {
             let ty = lua_typeof(lua, v);
             match ty.as_str() {
                 "EnumItem" => {
-                    let name = ud.borrow::<rustudio_engine::ltypes::LEnumItem>().map(|e| e.name.clone()).ok();
+                    let name = ud.borrow::<roblox_editor_engine::ltypes::LEnumItem>().map(|e| e.name.clone()).ok();
                     Json::String(name.unwrap_or_else(|| lua_tostring(lua, v)))
                 }
                 "Instance" | "RBXScriptSignal" | "RBXScriptConnection" => Json::String(ty),
@@ -413,7 +413,7 @@ mod tests {
     #[test]
     fn corrupt_settings_file_is_not_wiped_by_set() {
         let dir = std::env::temp_dir().join(format!(
-            "rustudio-settings-corrupt-{}-{}",
+            "roblox-editor-settings-corrupt-{}-{}",
             std::process::id(),
             TMP_SEQ.fetch_add(1, Ordering::Relaxed)
         ));
@@ -440,7 +440,7 @@ mod tests {
     #[test]
     fn concurrent_set_preserves_all_keys() {
         let dir = std::env::temp_dir().join(format!(
-            "rustudio-settings-concurrent-{}-{}",
+            "roblox-editor-settings-concurrent-{}-{}",
             std::process::id(),
             TMP_SEQ.fetch_add(1, Ordering::Relaxed)
         ));

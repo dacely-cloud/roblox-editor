@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Writes corpus/terraincolor.rbxlx (round 26): flat terrain slabs of the
-grey materials (Rock bluer in rustudio than in Studio, terrain T4 / T5) and
+grey materials (Rock bluer in Roblox editor than in Studio, terrain T4 / T5) and
 a few others, seen from straight above while a client script changes the
 light: Ambient alone, OutdoorAmbient alone, the sun alone, then the terrain
 place's own light (Ambient = OutdoorAmbient = 128, the sun at 14:00)."""

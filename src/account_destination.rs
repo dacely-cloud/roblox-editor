@@ -2,13 +2,13 @@ use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use egui::{Button, Color32, RichText};
-use rustudio_account::{
+use roblox_editor_account::{
     cloud::{CloudPlace, GroupInfo},
     Client, CloudApi, CreatorKind, Error, Experience, ExperienceSource, VersionType,
 };
 
 use super::{client_snapshot, divider, theme, Editor, SessionState};
-use rustudio_core::{assets::SharedClient, doc::DocKind};
+use roblox_editor_core::{assets::SharedClient, doc::DocKind};
 
 #[derive(Clone)]
 struct Target {
@@ -41,7 +41,7 @@ enum Reply {
 
 impl Request {
     #[cfg(not(target_arch = "wasm32"))]
-    fn execute(self, client: Client) -> rustudio_account::Result<Reply> {
+    fn execute(self, client: Client) -> roblox_editor_account::Result<Reply> {
         match self {
             Self::CreateExperience(name, description, group) => {
                 let (universe, place) = client.create_experience(&name, &description, group)?;
@@ -84,7 +84,7 @@ impl Request {
     }
 
     #[cfg(target_arch = "wasm32")]
-    async fn execute_async(self, client: Client) -> rustudio_account::Result<Reply> {
+    async fn execute_async(self, client: Client) -> roblox_editor_account::Result<Reply> {
         match self {
             Self::CreateExperience(name, description, group) => {
                 let (universe, place) = client
@@ -138,14 +138,14 @@ pub(crate) struct Picker {
     place_choice: Option<PlaceChoice>,
     thumbnails: HashMap<u64, egui::TextureHandle>,
     thumbnail_worker: Option<Receiver<(u64, egui::ColorImage)>>,
-    groups: Option<rustudio_account::Result<Vec<GroupInfo>>>,
-    group_worker: Option<Receiver<rustudio_account::Result<Vec<GroupInfo>>>>,
+    groups: Option<roblox_editor_account::Result<Vec<GroupInfo>>>,
+    group_worker: Option<Receiver<roblox_editor_account::Result<Vec<GroupInfo>>>>,
     search: String,
     name: String,
     description: String,
     error: Option<String>,
     submitted: Option<(u64, u64)>,
-    worker: Option<Receiver<rustudio_account::Result<Reply>>>,
+    worker: Option<Receiver<roblox_editor_account::Result<Reply>>>,
     creating: bool,
     show_sign_in: bool,
 }
@@ -211,8 +211,8 @@ impl Picker {
         &self,
         ctx: &egui::Context,
         client: SharedClient,
-        fetch: impl FnOnce(Client) -> rustudio_account::Result<T> + Send + 'static,
-    ) -> Receiver<rustudio_account::Result<T>> {
+        fetch: impl FnOnce(Client) -> roblox_editor_account::Result<T> + Send + 'static,
+    ) -> Receiver<roblox_editor_account::Result<T>> {
         let (tx, rx) = mpsc::channel();
         let owner = self.owner;
         let ctx = ctx.clone();
@@ -238,7 +238,7 @@ impl Picker {
         &self,
         ctx: &egui::Context,
         client: SharedClient,
-    ) -> Receiver<rustudio_account::Result<Vec<GroupInfo>>> {
+    ) -> Receiver<roblox_editor_account::Result<Vec<GroupInfo>>> {
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.fetch(ctx, client, |client| {
@@ -348,7 +348,7 @@ impl Picker {
         let ctx = ctx.clone();
         #[cfg(not(target_arch = "wasm32"))]
         std::thread::spawn(move || {
-            use rustudio_account::characters::{thumbnails, Thumb};
+            use roblox_editor_account::characters::{thumbnails, Thumb};
             for batch in ids.chunks(12) {
                 let Ok(images) = thumbnails(Thumb::Asset, batch) else {
                     continue;
@@ -489,7 +489,7 @@ enum Action {
 impl Editor {
     pub(crate) fn check_beta_publish(&self, vt: VersionType) -> Result<(), String> {
         if vt == VersionType::Published {
-            rustudio_core::beta::check_publish(&self.game.doc)?;
+            roblox_editor_core::beta::check_publish(&self.game.doc)?;
         }
         Ok(())
     }
@@ -638,7 +638,7 @@ impl Editor {
                 if let Some(error) = picker.error.as_deref().or(target_error) {
                     ui.add_space(8.0);
                     ui.label(RichText::new(error).color(theme::error()));
-                    if error == rustudio_core::local_assets::LOCAL_SAVE_WARNING && ui.button("Open Local Assets").clicked() {
+                    if error == roblox_editor_core::local_assets::LOCAL_SAVE_WARNING && ui.button("Open Local Assets").clicked() {
                         action = Some(Action::LocalAssets);
                     }
                 }
@@ -766,7 +766,7 @@ impl Picker {
                     };
                     let button = ui.add_sized(
                         [creator_width, ui.spacing().interact_size.y],
-                        Button::new(creator_name).right_text(rustudio_engine::ti::text("chevron-down", 12.0)).truncate(),
+                        Button::new(creator_name).right_text(roblox_editor_engine::ti::text("chevron-down", 12.0)).truncate(),
                     );
                     egui::Popup::menu(&button)
                         .width(creator_width)
@@ -1371,7 +1371,7 @@ fn paint_thumbnail(
             )
         };
         painter.circle_filled(bounds.center(), 22.0, circle_bg);
-        rustudio_engine::ti::paint(
+        roblox_editor_engine::ti::paint(
             painter,
             egui::Rect::from_center_size(bounds.center(), egui::Vec2::splat(20.0)),
             "plus",

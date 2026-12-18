@@ -533,7 +533,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     })?;
     let m: Table = lua
         .load(BUILTIN_LUA)
-        .set_name("=rustudio.plugin_builtin")
+        .set_name("=roblox_editor.plugin_builtin")
         .call((make_qwidget, get_uri))?;
     lua.set_named_registry_value("rs_plugin_builtin", m)
 }
@@ -919,17 +919,17 @@ pub fn call(lua: &Lua, class: &str, name: &str, this: Ref, args: &MultiValue) ->
 
 /// Decodes an image asset referenced by ContentId (`rbxtemp://`, `rbxassetid://`,
 /// `rbxasset://`, or file path) into RGBA8 pixels + dimensions.
-fn load_heightmap_image(id: &str) -> Result<rustudio_core::texture::Rgba, String> {
+fn load_heightmap_image(id: &str) -> Result<roblox_editor_core::texture::Rgba, String> {
     if id.is_empty() {
         return Err("Empty asset id".into());
     }
-    let bytes = if let Some(g) = rustudio_core::assets::generated(id) {
+    let bytes = if let Some(g) = roblox_editor_core::assets::generated(id) {
         g
     } else if let Some(b) = {
         #[cfg(target_arch = "wasm32")]
         {
             id.strip_prefix("rbxasset://")
-                .and_then(rustudio_core::assets::read_studio_file)
+                .and_then(roblox_editor_core::assets::read_studio_file)
                 .or_else(|| {
                     crate::plugin_store::web_fs::read(std::path::Path::new(id))
                         .map(std::sync::Arc::new)
@@ -937,7 +937,7 @@ fn load_heightmap_image(id: &str) -> Result<rustudio_core::texture::Rgba, String
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            rustudio_core::assets::content_blocking(id)
+            roblox_editor_core::assets::content_blocking(id)
                 .ok()
                 .or_else(|| std::fs::read(id).ok().map(std::sync::Arc::new))
         }
@@ -946,7 +946,7 @@ fn load_heightmap_image(id: &str) -> Result<rustudio_core::texture::Rgba, String
     } else {
         return Err(format!("Could not load image {id}"));
     };
-    rustudio_core::texture::decode(&bytes).map_err(|e| format!("Invalid image {id}: {e}"))
+    roblox_editor_core::texture::decode(&bytes).map_err(|e| format!("Invalid image {id}: {e}"))
 }
 
 /// `HeightmapImporterService` methods used by Studio's built-in TerrainEditor:
@@ -967,8 +967,8 @@ pub(super) fn heightmap_call(
                 Ok(img) => Ok(MultiValue::from_iter([
                     Value::Boolean(true),
                     lstr(lua, "")?,
-                    rustudio_engine::lua_int(img.width as i64),
-                    rustudio_engine::lua_int(img.height as i64),
+                    roblox_editor_engine::lua_int(img.width as i64),
+                    roblox_editor_engine::lua_int(img.height as i64),
                     Value::Integer(4),
                     Value::Integer(1),
                 ])),
@@ -988,8 +988,8 @@ pub(super) fn heightmap_call(
                 Ok(img) => Ok(MultiValue::from_iter([
                     Value::Boolean(true),
                     lstr(lua, "")?,
-                    rustudio_engine::lua_int(img.width as i64),
-                    rustudio_engine::lua_int(img.height as i64),
+                    roblox_editor_engine::lua_int(img.width as i64),
+                    roblox_editor_engine::lua_int(img.height as i64),
                     Value::Integer(4),
                 ])),
                 Err(e) => Ok(MultiValue::from_iter([
@@ -1007,14 +1007,14 @@ pub(super) fn heightmap_call(
             Ok(MultiValue::from_iter([lstr(lua, &id)?, Value::Boolean(false)]))
         })(),
         "ImportHeightmap" | "ImportHeightmapWithMaterialSlotsAsync" => (|| {
-            let rg = opt_ud::<rustudio_engine::ltypes::LRegion3>(&argv(args, 1))
+            let rg = opt_ud::<roblox_editor_engine::ltypes::LRegion3>(&argv(args, 1))
                 .ok_or_else(|| rt_err(format!("HeightmapImporterService:{name}: Region3 expected")))?;
             let hm_id = arg_string(args, 2).unwrap_or_default();
             let cm_id = arg_string(args, 3).unwrap_or_default();
-            let grass = rustudio_core::terrain::material_index("Grass").unwrap_or(2);
+            let grass = roblox_editor_core::terrain::material_index("Grass").unwrap_or(2);
             let default_mat = if name == "ImportHeightmap" {
-                opt_ud::<rustudio_engine::ltypes::LEnumItem>(&argv(args, 4))
-                    .and_then(|e| rustudio_core::terrain::material_index(&e.name))
+                opt_ud::<roblox_editor_engine::ltypes::LEnumItem>(&argv(args, 4))
+                    .and_then(|e| roblox_editor_core::terrain::material_index(&e.name))
                     .unwrap_or(grass)
             } else {
                 match argv(args, 4) {
@@ -1025,8 +1025,8 @@ pub(super) fn heightmap_call(
             };
             let hm_img = load_heightmap_image(&hm_id).map_err(rt_err)?;
             let cm_img = if cm_id.is_empty() { None } else { load_heightmap_image(&cm_id).ok() };
-            let lo = (rg.min / rustudio_core::terrain::VOXEL).round().as_ivec3().to_array();
-            let hi = (rg.max / rustudio_core::terrain::VOXEL).round().as_ivec3().to_array();
+            let lo = (rg.min / roblox_editor_core::terrain::VOXEL).round().as_ivec3().to_array();
+            let hi = (rg.max / roblox_editor_core::terrain::VOXEL).round().as_ivec3().to_array();
             let size = [0, 1, 2].map(|k| (hi[k] - lo[k]).max(1));
 
             let terrain_ref = {
@@ -1052,19 +1052,19 @@ pub(super) fn heightmap_call(
                         w.terrain_edit = Some((r, v));
                         match w.d().prop(terrain_ref, "SmoothGrid") {
                             Some(rbx_dom_weak::types::Variant::BinaryString(b)) => {
-                                rustudio_core::terrain::Voxels::decode(AsRef::<[u8]>::as_ref(&b))
-                                    .unwrap_or_else(|_| rustudio_core::terrain::Voxels::empty())
+                                roblox_editor_core::terrain::Voxels::decode(AsRef::<[u8]>::as_ref(&b))
+                                    .unwrap_or_else(|_| roblox_editor_core::terrain::Voxels::empty())
                             }
-                            _ => rustudio_core::terrain::Voxels::empty(),
+                            _ => roblox_editor_core::terrain::Voxels::empty(),
                         }
                     }
                 } else {
                     match w.d().prop(terrain_ref, "SmoothGrid") {
                         Some(rbx_dom_weak::types::Variant::BinaryString(b)) => {
-                            rustudio_core::terrain::Voxels::decode(AsRef::<[u8]>::as_ref(&b))
-                                .unwrap_or_else(|_| rustudio_core::terrain::Voxels::empty())
+                            roblox_editor_core::terrain::Voxels::decode(AsRef::<[u8]>::as_ref(&b))
+                                .unwrap_or_else(|_| roblox_editor_core::terrain::Voxels::empty())
                         }
-                        _ => rustudio_core::terrain::Voxels::empty(),
+                        _ => roblox_editor_core::terrain::Voxels::empty(),
                     }
                 }
             };

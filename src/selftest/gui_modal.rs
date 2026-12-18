@@ -8,8 +8,8 @@ use egui::Event;
 
 use super::{SelfTest, Step};
 use crate::app::Editor;
-use rustudio_core::doc::Document;
-use rustudio_engine::runtime::Side;
+use roblox_editor_core::doc::Document;
+use roblox_editor_engine::runtime::Side;
 
 #[derive(Default)]
 pub(super) struct GuiModalTest {
@@ -63,7 +63,7 @@ impl SelfTest {
                 let showed_client = ed.game.play_shows_client;
                 ed.game.play_shows_client = true;
                 ed.set_document(Document::new_place());
-                ed.start_play(rustudio_engine::runtime::RunMode::Play);
+                ed.start_play(roblox_editor_engine::runtime::RunMode::Play);
                 self.gmodal = GuiModalTest { started: f, ok: true, showed_client, ..Default::default() };
             }
             246 if t == 60 => {

@@ -1,7 +1,7 @@
 //! Self-test step for what client scripts read off moving parts. The client
 //! simulates the parts its own scripts made (physics_client.rs); Studio's
 //! client reports their velocities from that simulation, and a replicated
-//! part's from the server. rustudio read 0 for every client-made part
+//! part's from the server. Roblox editor read 0 for every client-made part
 //! (AssemblyLinearVelocity / Velocity / AssemblyAngularVelocity): the
 //! client's velocity table held only the server's parts.
 //!
@@ -12,8 +12,8 @@
 
 use super::{SelfTest, Step};
 use crate::app::Editor;
-use rustudio_core::doc::Document;
-use rustudio_engine::runtime::Side;
+use roblox_editor_core::doc::Document;
+use roblox_editor_engine::runtime::Side;
 
 #[derive(Default)]
 pub(super) struct ClientVelocityTest {
@@ -68,7 +68,7 @@ impl SelfTest {
         match self.r4.phase {
             244 if self.cvel.started == 0 => {
                 ed.set_document(Document::new_place());
-                ed.start_play(rustudio_engine::runtime::RunMode::Play);
+                ed.start_play(roblox_editor_engine::runtime::RunMode::Play);
                 self.cvel = ClientVelocityTest { started: f, ok: true, ..Default::default() };
             }
             244 if t == 60 => {

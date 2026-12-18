@@ -1,6 +1,6 @@
-//! Lightweight WASM stubs for native-only `rustudio` subsystems (plugins,
+//! Lightweight WASM stubs for native-only `Roblox editor` subsystems (plugins,
 //! Roblox cloud/account sync, Team Create, MCP server, local project sync,
-//! CLI selftest/update/hyprland) so the real 1:1 desktop `RustudioApp` UI
+//! CLI selftest/update/hyprland) so the real 1:1 desktop `RobloxEditorApp` UI
 //! compiles directly to `wasm32-unknown-unknown`.
 
 use std::path::PathBuf;
@@ -9,7 +9,7 @@ use crate::app::{Editor, Tab};
 
 pub(crate) struct WebLiveActivity {
     pub joined: bool,
-    pub last_sent: Option<rustudio_core::time::Instant>,
+    pub last_sent: Option<roblox_editor_core::time::Instant>,
     pub pending_commits: usize,
     pub unsynced: usize,
     pub sync_failed: bool,
@@ -34,9 +34,9 @@ pub mod studio_hooks {
         });
     }
 
-    pub fn new_runtime() -> Result<rustudio_engine::runtime::Runtime, String> {
+    pub fn new_runtime() -> Result<roblox_editor_engine::runtime::Runtime, String> {
         install();
-        rustudio_engine::runtime::Runtime::new()
+        roblox_editor_engine::runtime::Runtime::new()
     }
 }
 
@@ -114,12 +114,12 @@ pub mod cloud_ui {
     use std::sync::mpsc::{channel, Receiver, Sender};
     use std::sync::Arc;
     use rbx_dom_weak::types::Ref;
-    use rustudio_account::{
+    use roblox_editor_account::{
         CloudApi, CloudOrigin, Endpoints, Experience, PlaceCache, SaveOutcome, TeamCreateStatus,
         VersionType,
     };
-    use rustudio_core::log::Level;
-    use rustudio_core::time::Instant;
+    use roblox_editor_core::log::Level;
+    use roblox_editor_core::time::Instant;
 
     pub(crate) type ApiFactory = Arc<dyn Fn() -> Option<CloudApi> + Send + Sync>;
 
@@ -239,8 +239,8 @@ pub mod cloud_ui {
     pub(crate) struct LiveView {
         pub universe: u64,
         pub place: u64,
-        pub session: rustudio_net::live::LiveSession,
-        pub model: rustudio_net::model::LiveModel,
+        pub session: roblox_editor_net::live::LiveSession,
+        pub model: roblox_editor_net::model::LiveModel,
         pub drafts: crate::live_drafts::DraftStore,
         pub document_id: Option<u64>,
         pub origin: Option<CloudOrigin>,
@@ -261,12 +261,12 @@ pub mod cloud_ui {
         /// Pending `SendAtomicOperation` requests: `(server_id, sent_at, text, is_live_auto)`.
         pub script_commits: HashMap<u64, (u64, Instant, String, bool)>,
         /// Active Jupiter OT live-scripting sessions keyed by local script `Ref`.
-        pub live_ot_sessions: HashMap<Ref, rustudio_net::jupiter::JupiterClient>,
+        pub live_ot_sessions: HashMap<Ref, roblox_editor_net::jupiter::JupiterClient>,
         /// Reverse lookup from `LiveScriptingService` session id to local script `Ref`.
         pub ot_by_session_id: HashMap<i32, Ref>,
         pub next_ot_session_id: i32,
         /// Peer remote cursors per open script (`RemoteCursorService`).
-        pub remote_cursors: HashMap<Ref, Vec<rustudio_net::jupiter::UserCursors>>,
+        pub remote_cursors: HashMap<Ref, Vec<roblox_editor_net::jupiter::UserCursors>>,
         /// Peer script editors reported by `VersionControlService` (`script_guid -> user_ids`).
         pub vc_script_editors: HashMap<String, HashSet<u64>>,
         /// Script GUIDs for which we sent `VersionControlService.ScriptStartEdit`.
@@ -284,8 +284,8 @@ pub mod cloud_ui {
         pub last_presence: Option<Instant>,
         pub last_activity: Instant,
         pub terrain_lods: HashMap<[i32; 3], u8>,
-        pub terrain_shared: Option<std::sync::Arc<rustudio_core::terrain_store::Shared>>,
-        pub terrain_synced: Option<rustudio_core::terrain::Voxels>,
+        pub terrain_shared: Option<std::sync::Arc<roblox_editor_core::terrain_store::Shared>>,
+        pub terrain_synced: Option<roblox_editor_core::terrain::Voxels>,
         pub last_terrain_flush: Option<Instant>,
     }
 
@@ -370,7 +370,7 @@ pub mod cloud_ui {
             let (save_tx, save_rx) = channel();
             let accepted = web_sys::window()
                 .and_then(|w| w.local_storage().ok().flatten())
-                .and_then(|s| s.get_item("rustudio_tc_warning_accepted").ok().flatten())
+                .and_then(|s| s.get_item("roblox_editor_tc_warning_accepted").ok().flatten())
                 .is_some_and(|v| v == "1");
             Self {
                 open: false,
@@ -426,11 +426,11 @@ pub mod cloud_ui {
             self.status = None;
         }
         pub fn open_picker(&mut self, _tab: PickerTab) {}
-        pub fn refresh(&mut self, _client: Option<rustudio_core::assets::SharedClient>, _tab: Option<PickerTab>) {}
+        pub fn refresh(&mut self, _client: Option<roblox_editor_core::assets::SharedClient>, _tab: Option<PickerTab>) {}
         pub fn icon(&self, universe: u64) -> Option<egui::TextureHandle> {
             self.icons.get(&universe).cloned()
         }
-        pub(crate) fn factory(&self, client: Option<rustudio_core::assets::SharedClient>) -> ApiFactory {
+        pub(crate) fn factory(&self, client: Option<roblox_editor_core::assets::SharedClient>) -> ApiFactory {
             let ep = self.endpoints.clone();
             Arc::new(move || {
                 let session = {
@@ -442,7 +442,7 @@ pub mod cloud_ui {
         }
         pub(crate) fn request_experience_icons(
             &mut self,
-            client: Option<rustudio_core::assets::SharedClient>,
+            client: Option<roblox_editor_core::assets::SharedClient>,
             ids: Vec<u64>,
         ) {
             let missing: Vec<u64> = ids
@@ -475,8 +475,8 @@ pub mod cloud_ui {
         }
         pub(crate) fn start_save(
             &mut self,
-            client: Option<rustudio_core::assets::SharedClient>,
-            doc: &rustudio_core::doc::Document,
+            client: Option<roblox_editor_core::assets::SharedClient>,
+            doc: &roblox_editor_core::doc::Document,
             mut job: SaveJob,
             overwrite: bool,
         ) {
@@ -495,7 +495,7 @@ pub mod cloud_ui {
                 let result: Result<SaveOutcome, String> = async {
                     let api = factory()
                         .ok_or_else(|| "Sign in to save or publish places to Roblox".to_owned())?;
-                    rustudio_core::local_assets::validate_snapshot(&snapshot)?;
+                    roblox_editor_core::local_assets::validate_snapshot(&snapshot)?;
                     let mut bytes = Vec::new();
                     snapshot
                         .encode_binary_zstd(&mut bytes)
@@ -618,8 +618,8 @@ pub mod ui_shots {
     }
 }
 
-fn live_source_text(value: &rustudio_net::replicator::PropValue) -> Option<String> {
-    use rustudio_net::replicator::PropValue as P;
+fn live_source_text(value: &roblox_editor_net::replicator::PropValue) -> Option<String> {
+    use roblox_editor_net::replicator::PropValue as P;
     match value {
         P::String(s) => Some(s.clone()),
         P::SharedString(b) | P::CachedSharedString { bytes: b, .. } => {
@@ -630,13 +630,13 @@ fn live_source_text(value: &rustudio_net::replicator::PropValue) -> Option<Strin
 }
 
 fn format_cloud_save_message(
-    vt: rustudio_account::VersionType,
+    vt: roblox_editor_account::VersionType,
     place_name: &str,
     game_name: &str,
     is_save_as: bool,
     still_editing: Option<&str>,
 ) -> String {
-    let publish = vt == rustudio_account::VersionType::Published;
+    let publish = vt == roblox_editor_account::VersionType::Published;
     if !is_save_as {
         return if publish {
             format!("Published new changes in \"{place_name}\" to Roblox.")
@@ -657,8 +657,8 @@ fn format_cloud_save_message(
     }
 }
 
-fn format_cloud_save_failed(vt: rustudio_account::VersionType, place_name: &str) -> String {
-    if vt == rustudio_account::VersionType::Published {
+fn format_cloud_save_failed(vt: roblox_editor_account::VersionType, place_name: &str) -> String {
+    if vt == roblox_editor_account::VersionType::Published {
         format!("{place_name} publish failed.")
     } else {
         format!("{place_name} save failed.")
@@ -667,7 +667,7 @@ fn format_cloud_save_failed(vt: rustudio_account::VersionType, place_name: &str)
 
 fn persist_tc_warning_accepted_web() {
     if let Some(s) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
-        let _ = s.set_item("rustudio_tc_warning_accepted", "1");
+        let _ = s.set_item("roblox_editor_tc_warning_accepted", "1");
     }
 }
 
@@ -677,7 +677,7 @@ fn page_is_hidden_web() -> bool {
         .is_some_and(|d| d.hidden())
 }
 
-fn auto_reconnect_backoff(attempt: u8) -> rustudio_core::time::Duration {
+fn auto_reconnect_backoff(attempt: u8) -> roblox_editor_core::time::Duration {
     let ms = match attempt {
         0 => 1_000,
         1 => 2_000,
@@ -685,7 +685,7 @@ fn auto_reconnect_backoff(attempt: u8) -> rustudio_core::time::Duration {
         3 => 8_000,
         _ => 16_000,
     };
-    rustudio_core::time::Duration::from_millis(ms)
+    roblox_editor_core::time::Duration::from_millis(ms)
 }
 
 impl Editor {
@@ -702,7 +702,7 @@ impl Editor {
         self.cloud.open_error = None;
         if rec.attempt < cloud_ui::MAX_AUTO_RECONNECT_ATTEMPTS {
             let delay = auto_reconnect_backoff(rec.attempt);
-            rec.next_at = rustudio_core::time::Instant::now() + delay;
+            rec.next_at = roblox_editor_core::time::Instant::now() + delay;
             let attempt = rec.attempt;
             log::warn!(
                 "Team Create (web) auto-reconnect attempt {attempt}/{} failed ({reason}); retrying in {}ms",
@@ -752,15 +752,15 @@ impl Editor {
                 j.found(universe, name, exp);
             }
         }
-        match rustudio_net::live::LiveSession::connect(universe, place) {
+        match roblox_editor_net::live::LiveSession::connect(universe, place) {
             Ok(session) => {
-                let now = rustudio_core::time::Instant::now();
+                let now = roblox_editor_core::time::Instant::now();
                 let origin = pending_origin;
                 self.cloud.live = Some(cloud_ui::LiveView {
                     universe,
                     place,
                     session,
-                    model: rustudio_net::model::LiveModel::new(),
+                    model: roblox_editor_net::model::LiveModel::new(),
                     drafts: crate::live_drafts::DraftStore::for_place(place),
                     document_id: None,
                     origin,
@@ -816,7 +816,7 @@ impl Editor {
         }
     }
 
-    pub fn begin_team_create_join(&mut self, mut o: rustudio_account::CloudOrigin) {
+    pub fn begin_team_create_join(&mut self, mut o: roblox_editor_account::CloudOrigin) {
         o.team_create = Some(true);
         o.local_copy = false;
         let j = self
@@ -850,7 +850,7 @@ impl Editor {
                 );
                 ui.add_space(6.0);
                 ui.label(
-                    "Joining a live Team Create session from Rustudio Web runs RUPP + QUIC v1 + \
+                    "Joining a live Team Create session from Roblox editor Web runs RUPP + QUIC v1 + \
                      TLS 1.3 directly in your browser over the local WebSocket-to-UDP relay. \
                      Using an unofficial client may risk account moderation or sync issues \
                      compared to opening a local copy.",
@@ -909,7 +909,7 @@ impl Editor {
         self.cloud.toasts.clear_publishing();
     }
 
-    pub fn open_roblox_destination(&mut self, vt: rustudio_account::VersionType) {
+    pub fn open_roblox_destination(&mut self, vt: roblox_editor_account::VersionType) {
         if let Err(error) = self.check_cloud_submission(vt) {
             self.warn(error.clone());
             self.cloud.save_error = Some(error);
@@ -919,7 +919,7 @@ impl Editor {
         self.cloud.upload_result = None;
     }
 
-    pub fn cloud_upload_mode(&self) -> Option<rustudio_account::VersionType> {
+    pub fn cloud_upload_mode(&self) -> Option<roblox_editor_account::VersionType> {
         self.cloud
             .upload_mode
             .filter(|(doc, _)| *doc == self.game.doc.id)
@@ -942,7 +942,7 @@ impl Editor {
         &mut self,
         universe: u64,
         place: u64,
-        vt: rustudio_account::VersionType,
+        vt: roblox_editor_account::VersionType,
     ) -> Result<(), String> {
         self.check_cloud_submission(vt)?;
         if self.cloud_upload_mode() != Some(vt) {
@@ -966,7 +966,7 @@ impl Editor {
         Ok(())
     }
 
-    pub fn save_cloud(&mut self, vt: rustudio_account::VersionType, overwrite: bool) {
+    pub fn save_cloud(&mut self, vt: roblox_editor_account::VersionType, overwrite: bool) {
         if let Err(error) = self.save_linked_cloud(vt, overwrite, false) {
             self.warn(error.clone());
             self.cloud.save_error = Some(error);
@@ -975,7 +975,7 @@ impl Editor {
 
     fn save_linked_cloud(
         &mut self,
-        vt: rustudio_account::VersionType,
+        vt: roblox_editor_account::VersionType,
         overwrite: bool,
         from_dialog: bool,
     ) -> Result<(), String> {
@@ -1021,13 +1021,13 @@ impl Editor {
                 self.cloud.upload_result = None;
             }
             if !from_dialog {
-                if vt == rustudio_account::VersionType::Published {
+                if vt == roblox_editor_account::VersionType::Published {
                     self.cloud.toasts.show_publishing(&live_place_name);
                 } else {
                     self.cloud.toasts.show_saving(&live_place_name);
                 }
             }
-            self.system(if vt == rustudio_account::VersionType::Published {
+            self.system(if vt == roblox_editor_account::VersionType::Published {
                 "Sent message to server to publish."
             } else {
                 "Saving to Roblox..."
@@ -1061,10 +1061,10 @@ impl Editor {
         &mut self,
         universe: u64,
         place: u64,
-        vt: rustudio_account::VersionType,
+        vt: roblox_editor_account::VersionType,
         overwrite: bool,
         from_dialog: bool,
-        origin: Option<rustudio_account::CloudOrigin>,
+        origin: Option<roblox_editor_account::CloudOrigin>,
     ) {
         if self.refuse_during_play("save to Roblox") {
             return;
@@ -1110,7 +1110,7 @@ impl Editor {
             self.cloud.upload_result = None;
         }
         if !from_dialog {
-            if vt == rustudio_account::VersionType::Published {
+            if vt == roblox_editor_account::VersionType::Published {
                 self.cloud.toasts.show_publishing(&toast_place_name);
             } else {
                 self.cloud.toasts.show_saving(&toast_place_name);
@@ -1125,9 +1125,9 @@ impl Editor {
     fn finish_cloud_save(
         &mut self,
         job: cloud_ui::SaveJob,
-        result: Result<rustudio_account::SaveOutcome, String>,
+        result: Result<roblox_editor_account::SaveOutcome, String>,
     ) {
-        use rustudio_account::{SaveOutcome, VersionType};
+        use roblox_editor_account::{SaveOutcome, VersionType};
         self.cloud.save_pending = false;
         let current = self.game.doc.id == job.document;
         let place_name = job
@@ -1280,7 +1280,7 @@ impl Editor {
                     } else {
                         origin.name.clone()
                     };
-                    match rustudio_core::doc::Document::from_place_bytes(&bytes, title.clone()) {
+                    match roblox_editor_core::doc::Document::from_place_bytes(&bytes, title.clone()) {
                         Ok(mut doc) => {
                             crate::start_page::templates::migrate_lighting(&mut doc);
                             doc.cloud = Some(origin.clone());
@@ -1335,8 +1335,8 @@ impl Editor {
     }
 
     fn flush_live_marks_web(&mut self, live: &mut cloud_ui::LiveView) {
-        match self.game.doc.marks_for(rustudio_core::doc::Reader::TeamCreate) {
-            rustudio_core::doc::Marks::All => {
+        match self.game.doc.marks_for(roblox_editor_core::doc::Reader::TeamCreate) {
+            roblox_editor_core::doc::Marks::All => {
                 live.sync_failed = true;
                 let entry = "a burst of edits too large for the change journal".to_string();
                 if !live.unsynced.contains(&entry) {
@@ -1344,7 +1344,7 @@ impl Editor {
                 }
                 self.error("Team Create: too many edits at once for the change journal");
             }
-            rustudio_core::doc::Marks::Some(marks) if !marks.is_empty() => {
+            roblox_editor_core::doc::Marks::Some(marks) if !marks.is_empty() => {
                 let collab_editing = self.live_collab_editing_enabled();
                 crate::live_sync::renew_shared_script_guids(
                     &mut self.game.doc,
@@ -1441,7 +1441,7 @@ impl Editor {
                                                 vc,
                                                 "VersionControlService".into(),
                                                 "ScriptStartEdit".into(),
-                                                rustudio_net::scripts::version_control_start_edit(&guid),
+                                                roblox_editor_net::scripts::version_control_start_edit(&guid),
                                             );
                                         }
                                     }
@@ -1454,7 +1454,7 @@ impl Editor {
                                 if let Some(client) = live.live_ot_sessions.get_mut(&r) {
                                     if client.opened {
                                         if let Some(jupiter_op) = client.local_edit(&text) {
-                                            let args = rustudio_net::scripts::send_operation(
+                                            let args = roblox_editor_net::scripts::send_operation(
                                                 i64::from(client.session_id),
                                                 jupiter_op.to_json(),
                                             );
@@ -1493,7 +1493,7 @@ impl Editor {
                                     if Self::ensure_live_scripting_config_sent(live).is_ok() {
                                         let request = live.next_script_request;
                                         live.next_script_request = live.next_script_request.saturating_add(1);
-                                        let args = rustudio_net::scripts::replace(
+                                        let args = roblox_editor_net::scripts::replace(
                                             request as i64,
                                             guid,
                                             &base,
@@ -1510,7 +1510,7 @@ impl Editor {
                                                     request,
                                                     (
                                                         id,
-                                                        rustudio_core::time::Instant::now(),
+                                                        roblox_editor_core::time::Instant::now(),
                                                         text.clone(),
                                                         true,
                                                     ),
@@ -1527,7 +1527,7 @@ impl Editor {
                                         id,
                                         class,
                                         "Source".into(),
-                                        rustudio_net::replicator::PropValue::String(text.clone()),
+                                        roblox_editor_net::replicator::PropValue::String(text.clone()),
                                     ) {
                                         self.warn(format!("Live Scripting: source property update failed: {error}"));
                                     } else {
@@ -1547,9 +1547,9 @@ impl Editor {
                         crate::live_sync::LiveOp::Terrain { reference, id } => {
                             let after = match self.game.doc.prop(reference, "SmoothGrid") {
                                 Some(rbx_types::Variant::BinaryString(bytes)) => {
-                                    rustudio_core::terrain::Voxels::decode(bytes.as_ref())
+                                    roblox_editor_core::terrain::Voxels::decode(bytes.as_ref())
                                 }
-                                None => Ok(rustudio_core::terrain::Voxels::empty()),
+                                None => Ok(roblox_editor_core::terrain::Voxels::empty()),
                                 _ => Err("SmoothGrid is not a BinaryString".into()),
                             };
                             match after {
@@ -1558,7 +1558,7 @@ impl Editor {
                                         .terrain_synced
                                         .clone()
                                         .or_else(|| live.terrain_shared.as_ref().map(|s| s.snapshot().0))
-                                        .unwrap_or_else(rustudio_core::terrain::Voxels::empty);
+                                        .unwrap_or_else(roblox_editor_core::terrain::Voxels::empty);
                                     let chunks = crate::live_sync::diff_terrain_chunks(&before, &after);
                                     if chunks.is_empty() {
                                         live.terrain_synced = Some(after);
@@ -1585,7 +1585,7 @@ impl Editor {
                     }
                 }
             }
-            rustudio_core::doc::Marks::Some(_) => {}
+            roblox_editor_core::doc::Marks::Some(_) => {}
         }
     }
 
@@ -1651,17 +1651,17 @@ impl Editor {
                     {
                         if let Some(id) = live.model.server_id(terrain_ref) {
                             self.terrain_ed.live_dirty_box = None;
-                            live.last_terrain_flush = Some(rustudio_core::time::Instant::now());
+                            live.last_terrain_flush = Some(roblox_editor_core::time::Instant::now());
                             let before = live.terrain_synced.get_or_insert_with(|| {
                                 live.terrain_shared
                                     .as_ref()
                                     .map(|s| s.snapshot().0)
                                     .unwrap_or_else(|| match self.game.doc.prop(terrain_ref, "SmoothGrid") {
                                         Some(rbx_types::Variant::BinaryString(b)) => {
-                                            rustudio_core::terrain::Voxels::decode(b.as_ref())
-                                                .unwrap_or_else(|_| rustudio_core::terrain::Voxels::empty())
+                                            roblox_editor_core::terrain::Voxels::decode(b.as_ref())
+                                                .unwrap_or_else(|_| roblox_editor_core::terrain::Voxels::empty())
                                         }
-                                        _ => rustudio_core::terrain::Voxels::empty(),
+                                        _ => roblox_editor_core::terrain::Voxels::empty(),
                                     })
                             });
                             let chunks = crate::live_sync::diff_terrain_chunks_in_box(before, after, lo, hi);
@@ -1704,11 +1704,11 @@ impl Editor {
                 if let Err(error) = self.check_beta_publish(save.vt) {
                     self.fail_live_save(&mut live, error);
                 } else if let Some(service) = live.publish_service {
-                    use rustudio_net::replicator::PropValue as P;
+                    use roblox_editor_net::replicator::PropValue as P;
                     let options = P::Dictionary(vec![
                         (
                             "publish".into(),
-                            P::Bool(save.vt == rustudio_account::VersionType::Published),
+                            P::Bool(save.vt == roblox_editor_account::VersionType::Published),
                         ),
                         ("upload_to_edge".into(), P::Bool(false)),
                     ]);
@@ -1718,7 +1718,7 @@ impl Editor {
                         "TeamCreatePlaceUploadRequest".into(),
                         vec![options],
                     ) {
-                        Ok(()) => save.sent = Some(rustudio_core::time::Instant::now()),
+                        Ok(()) => save.sent = Some(roblox_editor_core::time::Instant::now()),
                         Err(error) => self.fail_live_save(&mut live, error.to_string()),
                     }
                 } else {
@@ -1726,7 +1726,7 @@ impl Editor {
                 }
             } else if save
                 .sent
-                .is_some_and(|at| at.elapsed() > rustudio_core::time::Duration::from_secs(120))
+                .is_some_and(|at| at.elapsed() > roblox_editor_core::time::Duration::from_secs(120))
             {
                 self.fail_live_save(
                     &mut live,
@@ -1739,14 +1739,14 @@ impl Editor {
         let mut keep = true;
         let mut changed = false;
         let mut live_rebuild = false;
-        let mut live_marks: Vec<rustudio_core::doc::Mark> = Vec::new();
+        let mut live_marks: Vec<roblox_editor_core::doc::Mark> = Vec::new();
         let was_dirty = self.game.doc.dirty();
         let joining = live.document_id.is_none();
 
-        let poll_started = rustudio_core::time::Instant::now();
+        let poll_started = roblox_editor_core::time::Instant::now();
         let mut drained_batches = 0usize;
         while let Ok(event) = live.session.events.try_recv() {
-            use rustudio_net::live::LiveEvent;
+            use roblox_editor_net::live::LiveEvent;
             match event {
                 LiveEvent::Stage(s) => {
                     if let Some(j) = self.cloud.join.as_mut() {
@@ -1772,21 +1772,21 @@ impl Editor {
                     if live.document_id.is_some() {
                         std::mem::swap(live.model.dom_mut(), &mut self.game.doc.dom);
                     }
-                    let mut terrain_packets: Vec<(u64, Vec<rustudio_net::replicator::TerrainChunk>)> = Vec::new();
+                    let mut terrain_packets: Vec<(u64, Vec<roblox_editor_net::replicator::TerrainChunk>)> = Vec::new();
                     for op in ops {
-                        if let rustudio_net::replicator::RepOp::Terrain { id, chunks } = op {
+                        if let roblox_editor_net::replicator::RepOp::Terrain { id, chunks } = op {
                             terrain_packets.push((id, chunks));
                             continue;
                         }
-                        if let rustudio_net::replicator::RepOp::Event { id, name, args } = &op {
+                        if let roblox_editor_net::replicator::RepOp::Event { id, name, args } = &op {
                             if name == "Player.CloudEditSelectionChanged" {
                                 let refs = args
                                     .first()
                                     .and_then(|v| match v {
-                                        rustudio_net::replicator::PropValue::Array(a) => Some(
+                                        roblox_editor_net::replicator::PropValue::Array(a) => Some(
                                             a.iter()
                                                 .filter_map(|x| match x {
-                                                    rustudio_net::replicator::PropValue::Ref(Some(r)) => Some(*r),
+                                                    roblox_editor_net::replicator::PropValue::Ref(Some(r)) => Some(*r),
                                                     _ => None,
                                                 })
                                                 .collect::<Vec<_>>(),
@@ -1803,7 +1803,7 @@ impl Editor {
                             if Some(*id) == live.script_service
                                 && name == "LiveScriptingService.SendAtomicUpdateResponse"
                             {
-                                use rustudio_net::replicator::PropValue as P;
+                                use roblox_editor_net::replicator::PropValue as P;
                                 if let [P::Int(request) | P::Int64(request), P::Enum(status)] =
                                     args.as_slice()
                                 {
@@ -1839,7 +1839,7 @@ impl Editor {
                             if Some(*id) == live.script_service
                                 && name == "LiveScriptingService.OpenedWithSource"
                             {
-                                use rustudio_net::replicator::PropValue as P;
+                                use roblox_editor_net::replicator::PropValue as P;
                                 if let [P::Int(sid) | P::Int64(sid), P::String(source)] =
                                     args.as_slice()
                                 {
@@ -1865,7 +1865,7 @@ impl Editor {
                                         if let Some(buf) = self.scripts.bufs.get_mut(&script_ref) {
                                             buf.text = source.clone();
                                         }
-                                        live_marks.push(rustudio_core::doc::Mark::Prop(
+                                        live_marks.push(roblox_editor_core::doc::Mark::Prop(
                                             script_ref,
                                             rbx_dom_weak::ustr("Source"),
                                         ));
@@ -1875,12 +1875,12 @@ impl Editor {
                             if Some(*id) == live.script_service
                                 && name == "LiveScriptingService.SendOperation"
                             {
-                                use rustudio_net::replicator::PropValue as P;
+                                use roblox_editor_net::replicator::PropValue as P;
                                 if let [P::Int(sid) | P::Int64(sid), P::String(op_json)] =
                                     args.as_slice()
                                 {
                                     if let Ok(remote_op) =
-                                        rustudio_net::jupiter::JupiterOp::from_json(op_json)
+                                        roblox_editor_net::jupiter::JupiterOp::from_json(op_json)
                                     {
                                         if let Some(&script_ref) =
                                             live.ot_by_session_id.get(&(*sid as i32))
@@ -1916,12 +1916,12 @@ impl Editor {
                                                 {
                                                     if let Some(cr) = st.cursor.char_range() {
                                                         let max_ch = new_text.chars().count();
-                                                        let p = rustudio_net::jupiter::transform_char_offset(
+                                                        let p = roblox_editor_net::jupiter::transform_char_offset(
                                                             cr.primary.index.0,
                                                             &transformed_atoms,
                                                         )
                                                         .min(max_ch);
-                                                        let s = rustudio_net::jupiter::transform_char_offset(
+                                                        let s = roblox_editor_net::jupiter::transform_char_offset(
                                                             cr.secondary.index.0,
                                                             &transformed_atoms,
                                                         )
@@ -1935,7 +1935,7 @@ impl Editor {
                                                         st.store(ctx, ed_id);
                                                     }
                                                 }
-                                                live_marks.push(rustudio_core::doc::Mark::Prop(
+                                                live_marks.push(roblox_editor_core::doc::Mark::Prop(
                                                     script_ref,
                                                     rbx_dom_weak::ustr("Source"),
                                                 ));
@@ -1948,7 +1948,7 @@ impl Editor {
                                 && (name == "LiveScriptingService.KickFromEdit"
                                     || name == "LiveScriptingService.FailedToOpen")
                             {
-                                use rustudio_net::replicator::PropValue as P;
+                                use roblox_editor_net::replicator::PropValue as P;
                                 if let Some(P::Int(sid) | P::Int64(sid)) = args.first() {
                                     if let Some(script_ref) =
                                         live.ot_by_session_id.remove(&(*sid as i32))
@@ -1966,7 +1966,7 @@ impl Editor {
                             if Some(*id) == live.script_service
                                 && name == "LiveScriptingService.BroadcastMessage"
                             {
-                                use rustudio_net::replicator::PropValue as P;
+                                use roblox_editor_net::replicator::PropValue as P;
                                 if let Some(P::String(msg)) = args.first() {
                                     match args.get(1) {
                                         Some(P::Enum(1)) => {
@@ -1983,7 +1983,7 @@ impl Editor {
                                 && (name == "RemoteCursorService.BroadcastRemoteCursorPositions"
                                     || name == "RemoteCursorService.BroadcastRemoteCursorPositionsWithConnectionId")
                             {
-                                use rustudio_net::replicator::PropValue as P;
+                                use roblox_editor_net::replicator::PropValue as P;
                                 let (target_ref, json_opt): (Option<Ref>, Option<&str>) =
                                     match args.as_slice() {
                                         [P::String(guid), P::String(json)] => {
@@ -2019,7 +2019,7 @@ impl Editor {
                                     };
                                 if let (Some(script_ref), Some(json)) = (target_ref, json_opt) {
                                     let incoming =
-                                        rustudio_net::jupiter::decode_remote_cursors(json);
+                                        roblox_editor_net::jupiter::decode_remote_cursors(json);
                                     let slot = live.remote_cursors.entry(script_ref).or_default();
                                     for uc in incoming {
                                         slot.retain(|existing| {
@@ -2035,7 +2035,7 @@ impl Editor {
                                 && (name == "VersionControlService.ScriptEditorAdded"
                                     || name == "VersionControlService.ScriptEditorRemoved")
                             {
-                                use rustudio_net::replicator::PropValue as P;
+                                use roblox_editor_net::replicator::PropValue as P;
                                 if let Some(P::String(guid)) = args.first() {
                                     let editor_uid = match args.get(1) {
                                         Some(P::Int(u) | P::Int64(u)) if *u > 0 => Some(*u as u64),
@@ -2059,7 +2059,7 @@ impl Editor {
                             if Some(*id) == live.publish_service
                                 && name == "TeamCreatePublishService.TeamCreatePlaceUploadResponse"
                             {
-                                use rustudio_net::replicator::PropValue as P;
+                                use roblox_editor_net::replicator::PropValue as P;
                                 if !matches!(args.first(), Some(P::Bool(true))) {
                                     self.fail_live_save(
                                         &mut live,
@@ -2111,7 +2111,7 @@ impl Editor {
                                         false,
                                         None,
                                     ));
-                                    if save.vt == rustudio_account::VersionType::Published {
+                                    if save.vt == roblox_editor_account::VersionType::Published {
                                         let universe_id = live
                                             .origin
                                             .as_ref()
@@ -2143,7 +2143,7 @@ impl Editor {
                                                         .await
                                                     {
                                                         let _ = tx.send(cloud_ui::CloudSaveMsg::Log(
-                                                            rustudio_core::log::Level::Warn,
+                                                            roblox_editor_core::log::Level::Warn,
                                                             format!("Place published, but could not update experience Avatar Type: {err}"),
                                                         ));
                                                     }
@@ -2159,10 +2159,10 @@ impl Editor {
                                 }
                             }
                         }
-                        if let rustudio_net::replicator::RepOp::ChangeProperty { id, name, value } = &op {
+                        if let roblox_editor_net::replicator::RepOp::ChangeProperty { id, name, value } = &op {
                             if name == "UserId" {
-                                if let rustudio_net::replicator::PropValue::Int(u)
-                                | rustudio_net::replicator::PropValue::Int64(u) = value
+                                if let roblox_editor_net::replicator::PropValue::Int(u)
+                                | roblox_editor_net::replicator::PropValue::Int64(u) = value
                                 {
                                     let is_player = live
                                         .model
@@ -2186,7 +2186,7 @@ impl Editor {
                                 }
                             }
                         }
-                        if let rustudio_net::replicator::RepOp::NewInstance {
+                        if let roblox_editor_net::replicator::RepOp::NewInstance {
                             id,
                             class,
                             props,
@@ -2199,8 +2199,8 @@ impl Editor {
                                     .find_map(|(k, v)| {
                                         if k == "UserId" {
                                             match v {
-                                                rustudio_net::replicator::PropValue::Int(u)
-                                                | rustudio_net::replicator::PropValue::Int64(u)
+                                                roblox_editor_net::replicator::PropValue::Int(u)
+                                                | roblox_editor_net::replicator::PropValue::Int64(u)
                                                     if *u > 0 =>
                                                 {
                                                     Some(*u as u64)
@@ -2226,7 +2226,7 @@ impl Editor {
                             }
                         }
                         let source_id = match &op {
-                            rustudio_net::replicator::RepOp::NewInstance { id, class, props, .. } => {
+                            roblox_editor_net::replicator::RepOp::NewInstance { id, class, props, .. } => {
                                 let source = props
                                     .iter()
                                     .find_map(|(k, v)| (k == "Source").then(|| live_source_text(v)).flatten());
@@ -2237,7 +2237,7 @@ impl Editor {
                                 if source.is_some() || is_script {
                                     let guid = props.iter().find_map(|(k, v)| {
                                         if k == "ScriptGuid" {
-                                            if let rustudio_net::replicator::PropValue::String(g) = v {
+                                            if let roblox_editor_net::replicator::PropValue::String(g) = v {
                                                 Some(g.as_str())
                                             } else {
                                                 None
@@ -2254,7 +2254,7 @@ impl Editor {
                                     None
                                 }
                             }
-                            rustudio_net::replicator::RepOp::ChangeProperty { id, name, value }
+                            roblox_editor_net::replicator::RepOp::ChangeProperty { id, name, value }
                                 if name == "Source" =>
                             {
                                 let ot_active = live
@@ -2276,14 +2276,14 @@ impl Editor {
                             _ => None,
                         };
                         let collaborator = match &op {
-                            rustudio_net::replicator::RepOp::NewInstance { id, class, .. }
+                            roblox_editor_net::replicator::RepOp::NewInstance { id, class, .. }
                                 if class == "Collaborator" =>
                             {
                                 Some(*id)
                             }
                             _ => None,
                         };
-                        use rustudio_net::replicator::RepOp as Op;
+                        use roblox_editor_net::replicator::RepOp as Op;
                         let touched = match &op {
                             Op::NewInstance { id, .. } | Op::Reparent { id, .. } => Some((*id, None)),
                             Op::ChangeProperty { id, name, .. } => Some((*id, Some(name.clone()))),
@@ -2296,7 +2296,7 @@ impl Editor {
                         };
                         live.model.apply(op);
                         for r in live.model.take_resolved() {
-                            live_marks.push(rustudio_core::doc::Mark::Prop(
+                            live_marks.push(roblox_editor_core::doc::Mark::Prop(
                                 r,
                                 rbx_dom_weak::ustr("SolidMeshHolder"),
                             ));
@@ -2309,9 +2309,9 @@ impl Editor {
                             {
                                 live_marks.push(match prop {
                                     Some(name) => {
-                                        rustudio_core::doc::Mark::Prop(r, rbx_dom_weak::ustr(&name))
+                                        roblox_editor_core::doc::Mark::Prop(r, rbx_dom_weak::ustr(&name))
                                     }
-                                    None => rustudio_core::doc::Mark::Tree(r),
+                                    None => roblox_editor_core::doc::Mark::Tree(r),
                                 });
                             }
                         }
@@ -2372,7 +2372,7 @@ impl Editor {
                                         live.terrain_synced = Some(shared.snapshot().0);
                                     }
                                     if let Some(r) = reference.filter(|_| live.document_id.is_some()) {
-                                        live_marks.push(rustudio_core::doc::Mark::Prop(r, "SmoothGrid".into()));
+                                        live_marks.push(roblox_editor_core::doc::Mark::Prop(r, "SmoothGrid".into()));
                                         changed = true;
                                     }
                                 }
@@ -2412,7 +2412,7 @@ impl Editor {
                             .filter(|s| !s.is_empty())
                             .unwrap_or_else(|| format!("Place {}", live.place));
                         let mut document =
-                            rustudio_core::doc::Document::from_play_dom(dom, format!("{title} (Live)"));
+                            roblox_editor_core::doc::Document::from_play_dom(dom, format!("{title} (Live)"));
                         document.cloud = live.origin.clone();
                         document.ensure_current_camera();
                         if let Some(origin) = live.origin.clone() {
@@ -2426,10 +2426,10 @@ impl Editor {
                         self.cloud.live_ended = None;
                         self.cloud.live_banner_dismissed = false;
                         if was_reconnect {
-                            self.cloud.live_reconnected_at = Some((self.game.doc.id, rustudio_core::time::Instant::now()));
+                            self.cloud.live_reconnected_at = Some((self.game.doc.id, roblox_editor_core::time::Instant::now()));
                             ctx.request_repaint();
                         }
-                        self.game.doc.marks_for(rustudio_core::doc::Reader::TeamCreate);
+                        self.game.doc.marks_for(roblox_editor_core::doc::Reader::TeamCreate);
                         Self::sync_live_peers_from_dom(&self.game.doc.dom, &mut live);
                         log::info!(
                             "Team Create (web) ready peers: {} players, {} collaborators, own_player={:?}",
@@ -2484,7 +2484,7 @@ impl Editor {
                                 vc,
                                 "VersionControlService".into(),
                                 "RequestAllEditorsSignal".into(),
-                                rustudio_net::scripts::version_control_request_editors(),
+                                roblox_editor_net::scripts::version_control_request_editors(),
                             );
                         }
                         if let Some(ann_svc) = live.annotations_service {
@@ -2492,7 +2492,7 @@ impl Editor {
                                 ann_svc,
                                 "AnnotationsService".into(),
                                 "ServerLoadAnnotations".into(),
-                                vec![rustudio_net::replicator::PropValue::Bool(false)],
+                                vec![roblox_editor_net::replicator::PropValue::Bool(false)],
                             );
                         }
                         Self::send_collab_status(&mut live, 1);
@@ -2596,7 +2596,7 @@ impl Editor {
                             doc_id: self.game.doc.id,
                             disconnect_revision: self.game.doc.place_revision,
                             attempt: 0,
-                            next_at: rustudio_core::time::Instant::now()
+                            next_at: roblox_editor_core::time::Instant::now()
                                 + auto_reconnect_backoff(0),
                             in_flight: false,
                         });
@@ -2616,18 +2616,18 @@ impl Editor {
         if changed {
             Self::sync_live_peers_from_dom(&self.game.doc.dom, &mut live);
             let place_rev_before = self.game.doc.place_revision;
-            if live_rebuild || live_marks.len() > rustudio_core::mech::JOURNAL_READER_LAG / 2 {
+            if live_rebuild || live_marks.len() > roblox_editor_core::mech::JOURNAL_READER_LAG / 2 {
                 self.game.doc.mark_all();
             } else {
                 for m in live_marks {
                     match m {
-                        rustudio_core::doc::Mark::Prop(r, name) => self.game.doc.mark_prop(r, name),
-                        rustudio_core::doc::Mark::Tree(r) => self.game.doc.mark_tree(r),
+                        roblox_editor_core::doc::Mark::Prop(r, name) => self.game.doc.mark_prop(r, name),
+                        roblox_editor_core::doc::Mark::Tree(r) => self.game.doc.mark_tree(r),
                     }
                 }
             }
             self.game.doc.place_revision = place_rev_before;
-            self.game.doc.marks_for(rustudio_core::doc::Reader::TeamCreate);
+            self.game.doc.marks_for(roblox_editor_core::doc::Reader::TeamCreate);
             if !was_dirty {
                 self.game.doc.mark_saved_at(self.game.doc.place_revision);
             }
@@ -2635,12 +2635,12 @@ impl Editor {
 
         // 3. Send collaborator presence (camera, selection, active) every 200ms.
         if ctx.input(|i| !i.raw.events.is_empty()) {
-            live.last_activity = rustudio_core::time::Instant::now();
+            live.last_activity = roblox_editor_core::time::Instant::now();
         }
         if live.document_id.is_some()
             && live
                 .last_presence
-                .is_none_or(|t| t.elapsed() >= rustudio_core::time::Duration::from_millis(200))
+                .is_none_or(|t| t.elapsed() >= roblox_editor_core::time::Duration::from_millis(200))
         {
             let camera = [
                 self.game.cam.pos.x,
@@ -2654,7 +2654,7 @@ impl Editor {
                     let right = self.game.cam.right();
                     let up = self.game.cam.up();
                     let back = -self.game.cam.forward();
-                    let value = rustudio_net::replicator::PropValue::CFrame {
+                    let value = roblox_editor_net::replicator::PropValue::CFrame {
                         pos: self.game.cam.pos.to_array(),
                         rot: [right.x, up.x, back.x, right.y, up.y, back.y, right.z, up.z, back.z],
                     };
@@ -2676,7 +2676,7 @@ impl Editor {
                         .iter()
                         .filter_map(|r| live.model.server_id(*r))
                         .take(512)
-                        .map(|id| rustudio_net::replicator::PropValue::Ref(Some(id)))
+                        .map(|id| roblox_editor_net::replicator::PropValue::Ref(Some(id)))
                         .collect();
                     if live
                         .session
@@ -2684,7 +2684,7 @@ impl Editor {
                             player,
                             "Player".into(),
                             "CloudEditSelectionChanged".into(),
-                            vec![rustudio_net::replicator::PropValue::Array(refs)],
+                            vec![roblox_editor_net::replicator::PropValue::Array(refs)],
                         )
                         .is_ok()
                     {
@@ -2692,7 +2692,7 @@ impl Editor {
                     }
                 }
                 let active =
-                    live.last_activity.elapsed() < rustudio_core::time::Duration::from_secs(300);
+                    live.last_activity.elapsed() < roblox_editor_core::time::Duration::from_secs(300);
                 if live.last_active != Some(active)
                     && live
                         .session
@@ -2700,13 +2700,13 @@ impl Editor {
                             player,
                             "Player".into(),
                             "CloudEditPlayerActive".into(),
-                            rustudio_net::replicator::PropValue::Bool(active),
+                            roblox_editor_net::replicator::PropValue::Bool(active),
                         )
                         .is_ok()
                 {
                     live.last_active = Some(active);
                 }
-                live.last_presence = Some(rustudio_core::time::Instant::now());
+                live.last_presence = Some(roblox_editor_core::time::Instant::now());
             }
         }
 
@@ -2718,7 +2718,7 @@ impl Editor {
             .script_commits
             .iter()
             .filter_map(|(req, (_, sent, _, is_live_auto))| {
-                (sent.elapsed() > rustudio_core::time::Duration::from_secs(60))
+                (sent.elapsed() > roblox_editor_core::time::Duration::from_secs(60))
                     .then_some((*req, *is_live_auto))
             })
             .collect();
@@ -2763,15 +2763,15 @@ impl Editor {
         if self.game.is_playing() || page_is_hidden_web() {
             // Wait until the tab is foregrounded and Play has stopped, then give
             // the mobile network stack a brief moment to settle before reconnecting.
-            rec.next_at = rustudio_core::time::Instant::now()
-                + rustudio_core::time::Duration::from_millis(1200);
+            rec.next_at = roblox_editor_core::time::Instant::now()
+                + roblox_editor_core::time::Duration::from_millis(1200);
             ctx.request_repaint_after(std::time::Duration::from_millis(500));
             return;
         }
-        let now = rustudio_core::time::Instant::now();
+        let now = roblox_editor_core::time::Instant::now();
         if now < rec.next_at {
             let wait = (rec.next_at - now)
-                .min(rustudio_core::time::Duration::from_millis(500));
+                .min(roblox_editor_core::time::Duration::from_millis(500));
             ctx.request_repaint_after(std::time::Duration::from_millis(wait.as_millis().max(16) as u64));
             return;
         }
@@ -2971,13 +2971,13 @@ impl Editor {
     }
 
     fn collect_live_collaborators_web(&mut self, live: &cloud_ui::LiveView) {
-        let mut entries: Vec<(f32, rustudio_core::math::Xform, [f32; 3], String)> = Vec::new();
+        let mut entries: Vec<(f32, roblox_editor_core::math::Xform, [f32; 3], String)> = Vec::new();
         let mut seen_users: std::collections::HashSet<u64> = std::collections::HashSet::new();
         let mut seen_players: std::collections::HashSet<u64> = std::collections::HashSet::new();
         let push_selection_highlight =
-            |doc: &rustudio_core::doc::Document,
-             scene: &rustudio_render::scene::Scene,
-             extra_highlights: &mut Vec<rustudio_render::highlight::HighlightDraw>,
+            |doc: &roblox_editor_core::doc::Document,
+             scene: &roblox_editor_render::scene::Scene,
+             extra_highlights: &mut Vec<roblox_editor_render::highlight::HighlightDraw>,
              selection: &[u64],
              color: [f32; 3]| {
                 let mut items = Vec::new();
@@ -3000,7 +3000,7 @@ impl Editor {
                     }
                 }
                 if !items.is_empty() {
-                    extra_highlights.push(rustudio_render::highlight::HighlightDraw {
+                    extra_highlights.push(roblox_editor_render::highlight::HighlightDraw {
                         items,
                         fill: [color[0], color[1], color[2], 0.25],
                         outline: [color[0], color[1], color[2], 1.0],
@@ -3099,7 +3099,7 @@ impl Editor {
                         .and_then(Self::cframe_from_variant)
                 });
             let Some(frame) = cframe else { continue };
-            let xf = rustudio_core::math::Xform::from_cframe(&frame);
+            let xf = roblox_editor_core::math::Xform::from_cframe(&frame);
             let name = player_inst
                 .map(|p| p.name.clone())
                 .unwrap_or_else(|| collab_name.to_string());
@@ -3146,7 +3146,7 @@ impl Editor {
             else {
                 continue;
             };
-            let xf = rustudio_core::math::Xform::from_cframe(&frame);
+            let xf = roblox_editor_core::math::Xform::from_cframe(&frame);
             let dist_sq = (xf.pos - self.game.cam.pos).length_squared();
             entries.push((dist_sq, xf, color, player_inst.name.clone()));
         }
@@ -3155,14 +3155,14 @@ impl Editor {
         for (_, xf, color, name) in entries {
             self.game
                 .extra_adorn
-                .extend(rustudio_render::adorn::collaborator_camera_draws(xf, color));
+                .extend(roblox_editor_render::adorn::collaborator_camera_draws(xf, color));
             self.cloud.collaborator_labels.push((xf.pos, name));
         }
     }
 
     pub(crate) fn live_universe_and_origin(
         &self,
-    ) -> (Option<u64>, Option<rustudio_account::CloudOrigin>) {
+    ) -> (Option<u64>, Option<roblox_editor_account::CloudOrigin>) {
         let origin = self
             .cloud
             .live_origin
@@ -3534,8 +3534,8 @@ impl Editor {
         };
         use rbx_dom_weak::InstanceBuilder;
         use rbx_types::{Color3, Variant, Vector3};
-        use rustudio_net::model::typed_value;
-        use rustudio_net::replicator::PropValue;
+        use roblox_editor_net::model::typed_value;
+        use roblox_editor_net::replicator::PropValue;
 
         let _ = self.part_comments.take_missing_user_ids();
         let actions = self.part_comments.take_pending_actions();
@@ -3826,7 +3826,7 @@ impl Editor {
         let (Some(svc), Some(user_id)) = (live.collaborators_service, live.owner_user) else {
             return;
         };
-        let args = rustudio_net::scripts::collaborator_status_request(user_id as i64, status);
+        let args = roblox_editor_net::scripts::collaborator_status_request(user_id as i64, status);
         if live
             .session
             .send_event(
@@ -3849,7 +3849,7 @@ impl Editor {
                         service,
                         "LiveScriptingService".into(),
                         "LiveEditingClientConfiguration".into(),
-                        vec![rustudio_net::scripts::client_configuration()],
+                        vec![roblox_editor_net::scripts::client_configuration()],
                     )
                     .map_err(|e| e.to_string())?;
                 live.script_configuration_sent = true;
@@ -3881,7 +3881,7 @@ impl Editor {
                         "Team Create is on for this experience. Reopen the live session to merge current changes.",
                     )
                     .small()
-                    .color(rustudio_engine::theme::warn()),
+                    .color(roblox_editor_engine::theme::warn()),
                 );
             }
             ui.horizontal(|ui| {
@@ -3945,14 +3945,14 @@ impl Editor {
             ui.label(egui::RichText::new("This is a local copy").strong());
             ui.label(format!(
                 "Team Create is on for {exp}: others may be editing it live. {} this copy replaces the server copy with yours (Roblox's version is checked first).",
-                if vt == rustudio_account::VersionType::Published {
+                if vt == roblox_editor_account::VersionType::Published {
                     "Publishing"
                 } else {
                     "Saving"
                 }
             ));
             ui.horizontal(|ui| {
-                let label = if vt == rustudio_account::VersionType::Published {
+                let label = if vt == roblox_editor_account::VersionType::Published {
                     "Publish to Roblox anyway"
                 } else {
                     "Save to Roblox anyway"
@@ -3982,7 +3982,7 @@ impl Editor {
             ui.label(egui::RichText::new("Not saved to Roblox").strong());
             ui.label(&e);
             ui.horizontal(|ui| {
-                if e == rustudio_core::local_assets::LOCAL_SAVE_WARNING && ui.button("Open Local Assets").clicked() {
+                if e == roblox_editor_core::local_assets::LOCAL_SAVE_WARNING && ui.button("Open Local Assets").clicked() {
                     self.open_local_assets();
                     close = true;
                 }
@@ -4016,9 +4016,9 @@ impl Editor {
     }
 
     fn live_connection_banner_ui(&mut self, ctx: &egui::Context) {
-        use rustudio_engine::theme;
+        use roblox_editor_engine::theme;
         let doc_id = self.game.play_saved_doc().map(|d| d.id).unwrap_or(self.game.doc.id);
-        let mobile = rustudio_core::rustudio_settings::mobile_ui();
+        let mobile = roblox_editor_core::roblox_editor_settings::mobile_ui();
         let screen = ctx.content_rect();
         let compact = mobile && screen.height() > screen.width();
         let stack_offset = if self.game.is_play_starting() { 42.0 } else { 0.0 };
@@ -4122,7 +4122,7 @@ impl Editor {
             });
             if retry_now {
                 if let Some(r) = self.cloud.live_reconnect.as_mut() {
-                    r.next_at = rustudio_core::time::Instant::now();
+                    r.next_at = roblox_editor_core::time::Instant::now();
                 }
             }
             if cancel {
@@ -4312,7 +4312,7 @@ impl Editor {
                     };
                     ui.label(
                         egui::RichText::new(label)
-                            .color(rustudio_engine::theme::warn())
+                            .color(roblox_editor_engine::theme::warn())
                             .strong(),
                     );
                     if ui.small_button("Cancel").clicked() {
@@ -4338,7 +4338,7 @@ impl Editor {
         let mut disconnect = false;
         ui.horizontal(|ui| {
             let dot = if live.sync_failed || unsynced > 0 {
-                rustudio_engine::theme::warn()
+                roblox_editor_engine::theme::warn()
             } else {
                 egui::Color32::from_rgb(76, 195, 114)
             };
@@ -4347,14 +4347,14 @@ impl Editor {
                 ui.label(
                     egui::RichText::new(format!("{collab_count} online"))
                         .small()
-                        .color(rustudio_engine::theme::text_dim()),
+                        .color(roblox_editor_engine::theme::text_dim()),
                 );
             }
             if draft_count > 0 {
                 ui.label(
                     egui::RichText::new(format!("{draft_count} draft(s)"))
                         .small()
-                        .color(rustudio_engine::theme::warn()),
+                        .color(roblox_editor_engine::theme::warn()),
                 );
             }
             if ui.small_button("Disconnect").clicked() {
@@ -4416,13 +4416,13 @@ impl Editor {
         hint: Option<crate::start_page::CloudOpenHint>,
     ) {
         self.cloud.open_hint = hint;
-        rustudio_account::session::set_place_context(place_id);
+        roblox_editor_account::session::set_place_context(place_id);
         self.request(crate::app::PendingAction::OpenCloud(place_id, ver, copy));
     }
 
     pub fn perform_open_cloud(&mut self, place_id: u64, ver: Option<u64>, copy: bool) {
         let copy = copy || ver.is_some();
-        rustudio_account::session::set_place_context(place_id);
+        roblox_editor_account::session::set_place_context(place_id);
         let hint = self.cloud.open_hint.take().filter(|h| h.place_id == place_id);
         self.cloud.open_error = None;
         let session = self
@@ -4447,9 +4447,9 @@ impl Editor {
         self.info(format!("Opening place {place_id} from Roblox…"));
         wasm_bindgen_futures::spawn_local(async move {
             use std::sync::atomic::Ordering;
-            let api = rustudio_account::CloudApi::new(session, ep, None);
+            let api = roblox_editor_account::CloudApi::new(session, ep, None);
 
-            let apply_hint = |origin: &mut rustudio_account::CloudOrigin,
+            let apply_hint = |origin: &mut roblox_editor_account::CloudOrigin,
                               h: &crate::start_page::CloudOpenHint| {
                 if origin.team_create.is_none() {
                     origin.team_create = h.team_create;
@@ -4476,7 +4476,7 @@ impl Editor {
                         let mut origin = api
                             .origin_for_universe_async(place_id, h.universe_id, 0)
                             .await
-                            .unwrap_or_else(|_| rustudio_account::CloudOrigin {
+                            .unwrap_or_else(|_| roblox_editor_account::CloudOrigin {
                                 universe_id: h.universe_id,
                                 place_id,
                                 version: 0,
@@ -4488,7 +4488,7 @@ impl Editor {
                                 experience: h.name.clone(),
                                 root_place_id: place_id,
                                 creator_id: 0,
-                                creator_type: rustudio_account::CreatorKind::User,
+                                creator_type: roblox_editor_account::CreatorKind::User,
                                 creator_name: String::new(),
                                 team_create: h.team_create,
                                 local_copy: false,
@@ -4582,22 +4582,22 @@ impl Editor {
         let server = live.drafts.source(id).unwrap_or("").to_string();
         let mut action = 0;
         egui::Frame::NONE
-            .fill(rustudio_engine::theme::panel_dark())
+            .fill(roblox_editor_engine::theme::panel_dark())
             .stroke(egui::Stroke::new(
                 1.0,
                 if conflict {
-                    rustudio_engine::theme::warn()
+                    roblox_editor_engine::theme::warn()
                 } else {
-                    rustudio_engine::theme::divider()
+                    roblox_editor_engine::theme::divider()
                 },
             ))
             .inner_margin(egui::Margin::symmetric(10, 5))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     let dot_col = if conflict {
-                        rustudio_engine::theme::warn()
+                        roblox_editor_engine::theme::warn()
                     } else {
-                        rustudio_engine::theme::accent()
+                        roblox_editor_engine::theme::accent()
                     };
                     ui.label(egui::RichText::new("●").size(10.0).color(dot_col));
                     ui.label(
@@ -4610,9 +4610,9 @@ impl Editor {
                         })
                         .size(12.0)
                         .color(if conflict {
-                            rustudio_engine::theme::warn()
+                            roblox_editor_engine::theme::warn()
                         } else {
-                            rustudio_engine::theme::text()
+                            roblox_editor_engine::theme::text()
                         }),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -4622,7 +4622,7 @@ impl Editor {
                                 egui::Button::new(
                                     egui::RichText::new("Discard")
                                         .size(11.5)
-                                        .color(rustudio_engine::theme::text_dim()),
+                                        .color(roblox_editor_engine::theme::text_dim()),
                                 ),
                             )
                             .on_hover_text("Revert to the server version")
@@ -4638,9 +4638,9 @@ impl Editor {
                                     egui::Button::new(
                                         egui::RichText::new(label)
                                             .size(11.5)
-                                            .color(rustudio_engine::theme::text_on(rustudio_engine::theme::accent())),
+                                            .color(roblox_editor_engine::theme::text_on(roblox_editor_engine::theme::accent())),
                                     )
-                                    .fill(rustudio_engine::theme::accent()),
+                                    .fill(roblox_editor_engine::theme::accent()),
                                 )
                                 .clicked()
                             {
@@ -4693,7 +4693,7 @@ impl Editor {
                                 service,
                                 "LiveScriptingService".into(),
                                 "LiveEditingClientConfiguration".into(),
-                                vec![rustudio_net::scripts::client_configuration()],
+                                vec![roblox_editor_net::scripts::client_configuration()],
                             )
                             .map_err(|e| e.to_string())?;
                         live.script_configuration_sent = true;
@@ -4707,7 +4707,7 @@ impl Editor {
                         .drafts
                         .source(id)
                         .ok_or("The server source is unavailable")?;
-                    let args = rustudio_net::scripts::replace(request as i64, &guid, base, &text);
+                    let args = roblox_editor_net::scripts::replace(request as i64, &guid, base, &text);
                     live.session
                         .send_event(
                             service,
@@ -4718,7 +4718,7 @@ impl Editor {
                         .map_err(|e| e.to_string())?;
                     live.script_commits.insert(
                         request,
-                        (id, rustudio_core::time::Instant::now(), text, false),
+                        (id, roblox_editor_core::time::Instant::now(), text, false),
                     );
                     Ok(true)
                 } else {
@@ -4727,7 +4727,7 @@ impl Editor {
                             id,
                             inst.class.to_string(),
                             "Source".into(),
-                            rustudio_net::replicator::PropValue::String(text),
+                            roblox_editor_net::replicator::PropValue::String(text),
                         )
                         .map_err(|e| e.to_string())?;
                     live.drafts.submitted(id);
@@ -4749,7 +4749,7 @@ impl Editor {
                 self.game
                     .doc
                     .set_prop_live(reference, rbx_dom_weak::ustr("Source"), Variant::String(source));
-                self.game.doc.marks_for(rustudio_core::doc::Reader::TeamCreate);
+                self.game.doc.marks_for(roblox_editor_core::doc::Reader::TeamCreate);
                 self.info("Restored server version of script");
             }
         }
@@ -4817,7 +4817,7 @@ impl Editor {
                         let sid = live.next_ot_session_id;
                         live.next_ot_session_id = live.next_ot_session_id.saturating_add(1);
                         let mut client =
-                            rustudio_net::jupiter::JupiterClient::new(sid, guid.clone());
+                            roblox_editor_net::jupiter::JupiterClient::new(sid, guid.clone());
                         client.text = current_source;
                         if live
                             .session
@@ -4825,7 +4825,7 @@ impl Editor {
                                 service,
                                 "LiveScriptingService".into(),
                                 "BeginEdit".into(),
-                                rustudio_net::scripts::begin_edit(i64::from(sid), &guid),
+                                roblox_editor_net::scripts::begin_edit(i64::from(sid), &guid),
                             )
                             .is_ok()
                         {
@@ -4839,7 +4839,7 @@ impl Editor {
                         rcs,
                         "RemoteCursorService".into(),
                         "RequestAllRemoteCursorPositionForScript".into(),
-                        rustudio_net::scripts::remote_cursor_request_all(&guid),
+                        roblox_editor_net::scripts::remote_cursor_request_all(&guid),
                     );
                 }
             }
@@ -4851,7 +4851,7 @@ impl Editor {
                         vc,
                         "VersionControlService".into(),
                         "ScriptStartEdit".into(),
-                        rustudio_net::scripts::version_control_start_edit(&guid),
+                        roblox_editor_net::scripts::version_control_start_edit(&guid),
                     );
                 }
             }
@@ -4881,12 +4881,12 @@ impl Editor {
             live.last_remote_cursor_sent.remove(&reference);
             if let Some(rcs) = live.remote_cursor_service {
                 let clear_payload =
-                    rustudio_net::jupiter::encode_remote_cursor(&[], client.timestamps());
+                    roblox_editor_net::jupiter::encode_remote_cursor(&[], client.timestamps());
                 let _ = live.session.send_event(
                     rcs,
                     "RemoteCursorService".into(),
                     "UpdateClientRemoteCursorPosition".into(),
-                    rustudio_net::scripts::remote_cursor_update(&client.script_guid, clear_payload),
+                    roblox_editor_net::scripts::remote_cursor_update(&client.script_guid, clear_payload),
                 );
             }
             if let Some(service) = live.script_service {
@@ -4894,7 +4894,7 @@ impl Editor {
                     service,
                     "LiveScriptingService".into(),
                     "EndEdit".into(),
-                    rustudio_net::scripts::end_edit(i64::from(client.session_id)),
+                    roblox_editor_net::scripts::end_edit(i64::from(client.session_id)),
                 );
             }
         }
@@ -4905,7 +4905,7 @@ impl Editor {
                         vc,
                         "VersionControlService".into(),
                         "ScriptStopEdit".into(),
-                        rustudio_net::scripts::version_control_stop_edit(&g),
+                        roblox_editor_net::scripts::version_control_stop_edit(&g),
                     );
                 }
             }
@@ -4919,7 +4919,7 @@ impl Editor {
     pub fn live_script_remote_cursors(
         &self,
         reference: Ref,
-    ) -> Vec<(String, [f32; 3], Vec<rustudio_net::jupiter::CursorSpan>)> {
+    ) -> Vec<(String, [f32; 3], Vec<roblox_editor_net::jupiter::CursorSpan>)> {
         let Some(live) = self
             .cloud
             .live
@@ -4991,7 +4991,7 @@ impl Editor {
         };
         let key = (anchor_line, anchor_col, pos_line, pos_col);
         if let Some((prev, at)) = live.last_remote_cursor_sent.get(&reference) {
-            if *prev == key || at.elapsed() < rustudio_core::time::Duration::from_millis(80) {
+            if *prev == key || at.elapsed() < roblox_editor_core::time::Duration::from_millis(80) {
                 return;
             }
         }
@@ -5000,8 +5000,8 @@ impl Editor {
             .get(&reference)
             .map(|c| c.timestamps())
             .unwrap_or_default();
-        let payload = rustudio_net::jupiter::encode_remote_cursor(
-            &[rustudio_net::jupiter::CursorSpan {
+        let payload = roblox_editor_net::jupiter::encode_remote_cursor(
+            &[roblox_editor_net::jupiter::CursorSpan {
                 anchor_line,
                 anchor_col,
                 pos_line,
@@ -5015,12 +5015,12 @@ impl Editor {
                 rcs,
                 "RemoteCursorService".into(),
                 "UpdateClientRemoteCursorPosition".into(),
-                rustudio_net::scripts::remote_cursor_update(&guid, payload),
+                roblox_editor_net::scripts::remote_cursor_update(&guid, payload),
             )
             .is_ok()
         {
             live.last_remote_cursor_sent
-                .insert(reference, (key, rustudio_core::time::Instant::now()));
+                .insert(reference, (key, roblox_editor_core::time::Instant::now()));
         }
     }
 
@@ -5191,7 +5191,7 @@ impl Editor {
                                 rbx_dom_weak::ustr("Source"),
                                 Variant::String(text),
                             );
-                            self.game.doc.marks_for(rustudio_core::doc::Reader::TeamCreate);
+                            self.game.doc.marks_for(roblox_editor_core::doc::Reader::TeamCreate);
                         }
                     }
                 }
@@ -5237,7 +5237,7 @@ impl Editor {
                             service,
                             "LiveScriptingService".into(),
                             "LiveEditingClientConfiguration".into(),
-                            vec![rustudio_net::scripts::client_configuration()],
+                            vec![roblox_editor_net::scripts::client_configuration()],
                         )
                         .map_err(|e| e.to_string())?;
                     live.script_configuration_sent = true;
@@ -5251,7 +5251,7 @@ impl Editor {
                     .drafts
                     .source(id)
                     .ok_or("The server source is unavailable")?;
-                let args = rustudio_net::scripts::replace(request as i64, &guid, base, &text);
+                let args = roblox_editor_net::scripts::replace(request as i64, &guid, base, &text);
                 live.session
                     .send_event(
                         service,
@@ -5262,7 +5262,7 @@ impl Editor {
                     .map_err(|e| e.to_string())?;
                 live.script_commits.insert(
                     request,
-                    (id, rustudio_core::time::Instant::now(), text, false),
+                    (id, roblox_editor_core::time::Instant::now(), text, false),
                 );
                 Ok(true)
             } else {
@@ -5271,7 +5271,7 @@ impl Editor {
                         id,
                         inst.class.to_string(),
                         "Source".into(),
-                        rustudio_net::replicator::PropValue::String(text),
+                        roblox_editor_net::replicator::PropValue::String(text),
                     )
                     .map_err(|e| e.to_string())?;
                 live.drafts.submitted(id);
@@ -5363,7 +5363,7 @@ impl Editor {
             .game
             .doc
             .class_of(reference)
-            .is_some_and(|c| rustudio_core::doc::is_a(c.as_str(), "LuaSourceContainer"));
+            .is_some_and(|c| roblox_editor_core::doc::is_a(c.as_str(), "LuaSourceContainer"));
         let Some(live) = self.cloud.live.as_ref().filter(|l| l.document_id == Some(self.game.doc.id)) else {
             return Err("This tab isn't in a live Team Create session".into());
         };
@@ -5435,21 +5435,21 @@ impl Editor {
             drag: &'a mut Option<crate::viewport::GizmoDrag>,
         }
         impl crate::game::GameHost for WebGameHost<'_> {
-            fn document_changed(&mut self, doc: &rustudio_core::doc::Document) {
+            fn document_changed(&mut self, doc: &roblox_editor_core::doc::Document) {
                 self.explorer.expand_defaults(doc);
                 *self.drag = None;
             }
-            fn load_plugins(&mut self, runtime: &rustudio_engine::runtime::Runtime) {
+            fn load_plugins(&mut self, runtime: &roblox_editor_engine::runtime::Runtime) {
                 if let Some((args, _)) = &self.plugins.playtest {
-                    if let Err(err) = rustudio_engine::runtime::domains::testing::set_test_args(&runtime.lua, args) {
+                    if let Err(err) = roblox_editor_engine::runtime::domains::testing::set_test_args(&runtime.lua, args) {
                         if let Some(mut world) = runtime.world_mut() {
-                            world.output.push((rustudio_core::log::Level::Error, err.to_string()));
+                            world.output.push((roblox_editor_core::log::Level::Error, err.to_string()));
                         }
                     }
                 }
                 self.plugins.load_into_play(runtime);
             }
-            fn unload_plugins(&mut self, runtime: &rustudio_engine::runtime::Runtime) {
+            fn unload_plugins(&mut self, runtime: &roblox_editor_engine::runtime::Runtime) {
                 self.plugins.unload_from_play(runtime);
             }
             fn plugin_pins(&self, lua: &mlua::Lua) -> std::collections::HashSet<Ref> {
@@ -5457,17 +5457,17 @@ impl Editor {
             }
             fn keep_play_layout(
                 &self,
-                old: &std::collections::HashMap<Ref, rustudio_engine::gui::GuiBox>,
-                new: &mut std::collections::HashMap<Ref, rustudio_engine::gui::GuiBox>,
+                old: &std::collections::HashMap<Ref, roblox_editor_engine::gui::GuiBox>,
+                new: &mut std::collections::HashMap<Ref, roblox_editor_engine::gui::GuiBox>,
             ) {
                 crate::plugin_host::widgets_ui::keep_play_layout(old, new);
             }
-            fn end_test(&mut self, value: String, log: &[rustudio_core::log::LogLine]) {
+            fn end_test(&mut self, value: String, log: &[roblox_editor_core::log::LogLine]) {
                 if let Some((_, completion)) = self.plugins.playtest.take() {
                     let _ = completion.set(Ok(value));
                     return;
                 }
-                rustudio_engine::runtime::domains::testing::report_test_run(&value, log);
+                roblox_editor_engine::runtime::domains::testing::report_test_run(&value, log);
             }
         }
         let mut host = WebGameHost {
@@ -5483,11 +5483,11 @@ impl Editor {
         false
     }
 
-    pub fn start_play(&mut self, mode: rustudio_engine::runtime::RunMode) {
+    pub fn start_play(&mut self, mode: roblox_editor_engine::runtime::RunMode) {
         if self.game.is_playing() {
             return;
         }
-        let clear_output = rustudio_core::rustudio_settings::studio_flag(
+        let clear_output = roblox_editor_core::roblox_editor_settings::studio_flag(
             "Studio",
             "Clear Output On Start",
             true,
@@ -5498,17 +5498,17 @@ impl Editor {
             .or_else(|| self.game.doc.cloud.as_ref().map(|c| c.place_id))
             .filter(|&p| p != 0)
         {
-            rustudio_account::session::set_place_context(place);
+            roblox_editor_account::session::set_place_context(place);
         }
-        if rustudio_core::rustudio_settings::mobile_ui() {
+        if roblox_editor_core::roblox_editor_settings::mobile_ui() {
             // Reclaim Edit-mode loose CPU pixel copies and raw downloaded asset
             // bytes before Play clones the Server & Client DataModels + Luau VMs.
             self.game.textures.evict_all_loose();
             self.game.assets.trim_memory();
-            rustudio_core::studio_vfs::trim_rbx_assets(8 * 1024 * 1024);
+            roblox_editor_core::studio_vfs::trim_rbx_assets(8 * 1024 * 1024);
         }
         self.flush_pending_asset_retries_for_play();
-        if mode == rustudio_engine::runtime::RunMode::Play {
+        if mode == roblox_editor_engine::runtime::RunMode::Play {
             self.game
                 .account
                 .refresh_avatar_if_stale(std::time::Duration::from_secs(15));
@@ -5523,7 +5523,7 @@ impl Editor {
         if self.game.is_playing() {
             return;
         }
-        let clear_output = rustudio_core::rustudio_settings::studio_flag(
+        let clear_output = roblox_editor_core::roblox_editor_settings::studio_flag(
             "Studio",
             "Clear Output On Start",
             true,
@@ -5543,7 +5543,7 @@ impl Editor {
             if game.render_state.is_some() {
                 if let Some(s) = game.play.as_mut() {
                     s.multi_window = true;
-                    s.showing = rustudio_engine::runtime::Side::Server;
+                    s.showing = roblox_editor_engine::runtime::Side::Server;
                     s.focused_client = (count > 0).then_some(0);
                     s.default_full_quality = default_hq;
                     if default_hq {
@@ -5584,7 +5584,7 @@ impl Editor {
 
     pub(crate) fn start_plugin_playtest(
         &mut self,
-        mode: rustudio_engine::runtime::RunMode,
+        mode: roblox_editor_engine::runtime::RunMode,
         args: String,
         completion: crate::plugin_host::PlaytestCompletion,
     ) {
@@ -5620,10 +5620,10 @@ impl Editor {
         self.release_anim_editor_for_play();
         self.plugins.stop_edit_audio_vm_state();
         self.finish_stopped_plugin_playtest();
-        if rustudio_core::rustudio_settings::mobile_ui() {
+        if roblox_editor_core::roblox_editor_settings::mobile_ui() {
             self.game.textures.evict_all_loose();
             self.game.assets.trim_memory();
-            rustudio_core::studio_vfs::trim_rbx_assets(8 * 1024 * 1024);
+            roblox_editor_core::studio_vfs::trim_rbx_assets(8 * 1024 * 1024);
         }
     }
 
@@ -5661,7 +5661,7 @@ impl Editor {
         }
     }
 
-    pub fn show_play_side(&mut self, side: rustudio_engine::runtime::Side) {
+    pub fn show_play_side(&mut self, side: roblox_editor_engine::runtime::Side) {
         self.with_web_game_host(|game, host| game.show_play_side(side, host));
     }
 

@@ -217,7 +217,7 @@ pub struct ContactPair {
     pub(crate) event_status: PairEventStatus,
     #[cfg_attr(feature = "serde-serialize", serde(skip))]
     pub(crate) contact_epoch: u64,
-    /// (rustudio) The two collider poses of the last full contact update, kept
+    /// (Roblox editor) The two collider poses of the last full contact update, kept
     /// while that update's manifolds are still current (see
     /// `NarrowPhase::skip_unmoved_pairs`).
     #[cfg_attr(feature = "serde-serialize", serde(skip))]
@@ -298,7 +298,7 @@ pub struct RigidPairContacts {
     /// for every other pair.
     #[cfg_attr(feature = "serde-serialize", serde(skip))]
     pub(crate) soft: Option<Box<SoftRigidContacts>>,
-    /// (rustudio) The filters' solver flags of a pair whose contacts an external narrow
+    /// (Roblox editor) The filters' solver flags of a pair whose contacts an external narrow
     /// phase makes (`PhysicsHooks::external_contacts`): no manifolds are computed for it.
     #[cfg_attr(feature = "serde-serialize", serde(skip))]
     pub(crate) external: Option<SolverFlags>,
@@ -538,7 +538,7 @@ impl ContactPair {
     }
 
     /// Is there any active contact in this contact pair?
-    /// (rustudio) The filters' solver flags when the pair's contacts are made by an
+    /// (Roblox editor) The filters' solver flags when the pair's contacts are made by an
     /// external narrow phase (`PhysicsHooks::external_contacts`); None otherwise.
     pub fn external_solver_flags(&self) -> Option<SolverFlags> {
         match &self.contacts {

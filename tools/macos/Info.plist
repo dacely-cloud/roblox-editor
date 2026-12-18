@@ -5,17 +5,17 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>en</string>
 	<key>CFBundleDisplayName</key>
-	<string>rustudio</string>
+	<string>roblox-editor</string>
 	<key>CFBundleExecutable</key>
-	<string>rustudio</string>
+	<string>roblox-editor</string>
 	<key>CFBundleIconFile</key>
-	<string>rustudio</string>
+	<string>roblox-editor</string>
 	<key>CFBundleIdentifier</key>
-	<string>io.github.rippelz.rustudio</string>
+	<string>io.github.rippelz.robloxeditor</string>
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
-	<string>rustudio</string>
+	<string>roblox-editor</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
@@ -30,7 +30,7 @@
 	<true/>
 	<key>NSHumanReadableCopyright</key>
 	<string>GPL-3.0-only. Not affiliated with Roblox Corporation.</string>
-	<!-- Places and models open in rustudio from Finder ("Open With"); an
+	<!-- Places and models open in roblox-editor from Finder ("Open With"); an
 	     installed Roblox Studio stays the default (Alternate rank). -->
 	<key>CFBundleDocumentTypes</key>
 	<array>
@@ -55,7 +55,7 @@
 			<string>Alternate</string>
 			<key>LSItemContentTypes</key>
 			<array>
-				<string>io.github.rippelz.rustudio.model</string>
+				<string>io.github.rippelz.robloxeditor.model</string>
 			</array>
 		</dict>
 	</array>
@@ -83,7 +83,7 @@
 		</dict>
 		<dict>
 			<key>UTTypeIdentifier</key>
-			<string>io.github.rippelz.rustudio.model</string>
+			<string>io.github.rippelz.robloxeditor.model</string>
 			<key>UTTypeDescription</key>
 			<string>Roblox Model</string>
 			<key>UTTypeConformsTo</key>

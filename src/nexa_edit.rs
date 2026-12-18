@@ -10,10 +10,10 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use rbx_dom_weak::types::Ref;
-use rustudio_core::doc::{is_model_deserializable, is_service, DocKind, Document};
-use rustudio_core::log::Level;
-use rustudio_engine::runtime::{describe_error, security, RunMode, Runtime, World};
-use rustudio_player::luau_eval;
+use roblox_editor_core::doc::{is_model_deserializable, is_service, DocKind, Document};
+use roblox_editor_core::log::Level;
+use roblox_editor_engine::runtime::{describe_error, security, RunMode, Runtime, World};
+use roblox_editor_player::luau_eval;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -414,7 +414,7 @@ fn execute(mut req: Request) -> Result<Value, String> {
         let bytes = match selection {
             Some(root) => doc.encode_local(&[root], xml)?,
             None => {
-                rustudio_player::preview::frame_unposed_place(&mut doc);
+                roblox_editor_player::preview::frame_unposed_place(&mut doc);
                 doc.encode_all(xml)?
             }
         };
@@ -429,7 +429,7 @@ fn execute(mut req: Request) -> Result<Value, String> {
             report["skippedUnknownPropertyCount"] = json!(missing.len());
         }
     }
-    let embedded = rustudio_core::embedded_assets::stored_ids(&doc.dom).into_iter().collect();
+    let embedded = roblox_editor_core::embedded_assets::stored_ids(&doc.dom).into_iter().collect();
     references.append(&mut report, &embedded);
     if let Some(packs) = materials {
         report["materialPacks"] = json!(packs.ranked());
@@ -451,8 +451,8 @@ fn transaction() -> Result<Value, String> {
 }
 
 pub fn run() -> i32 {
-    rustudio_core::offline::enable();
-    rustudio_core::embedded_assets::disable_install();
+    roblox_editor_core::offline::enable();
+    roblox_editor_core::embedded_assets::disable_install();
     let (reply, status) = match transaction() {
         Ok(result) => (result, 0),
         Err(mut error) => {

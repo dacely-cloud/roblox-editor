@@ -1,8 +1,8 @@
 //! Customizable keyboard shortcuts for built-in Studio actions (and, on
 //! desktop, plugin actions via `plugin_host::ui_shortcuts`).
 //!
-//! Works on both native desktop (`<config>/rustudio/shortcuts.json`) and Web
-//! (`wasm32`, persisted in `localStorage` under `rustudio.shortcuts.v1`).
+//! Works on both native desktop (`<config>/roblox-editor/shortcuts.json`) and Web
+//! (`wasm32`, persisted in `localStorage` under `roblox_editor.shortcuts.v1`).
 //!
 //! File > Customize Shortcuts opens the "Keyboard and Mouse" dialog, listing
 //! every built-in action (menus + viewport/editor/tool shortcuts) and any
@@ -17,10 +17,10 @@ use egui::{Key, KeyboardShortcut, Modifiers, RichText};
 
 use crate::app::Editor;
 use crate::studio_ui::{shortcut_label, MENUS, M};
-use rustudio_engine::theme;
+use roblox_editor_engine::theme;
 
 #[cfg(target_arch = "wasm32")]
-const WEB_STORAGE_KEY: &str = "rustudio.shortcuts.v1";
+const WEB_STORAGE_KEY: &str = "roblox_editor.shortcuts.v1";
 
 /// Scope in which a built-in shortcut is active.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -564,10 +564,10 @@ fn modifier_count(ks: KeyboardShortcut) -> u8 {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn file() -> PathBuf {
-    if let Some(p) = std::env::var_os("RUSTUDIO_SHORTCUTS") {
+    if let Some(p) = std::env::var_os("ROBLOX_EDITOR_SHORTCUTS") {
         return PathBuf::from(p);
     }
-    rustudio_core::paths::config().join("rustudio").join("shortcuts.json")
+    roblox_editor_core::paths::config().join("roblox-editor").join("shortcuts.json")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -854,7 +854,7 @@ impl ShortcutBindings {
 
     /// Syncs custom bindings to `web/index.html` (`window.__rswSetCustomShortcuts`)
     /// so the browser does not hijack user-bound `Ctrl+...` / `Alt+...` / `F1..F11`
-    /// combos on Rustudio Web.
+    /// combos on Roblox editor Web.
     #[cfg(target_arch = "wasm32")]
     fn sync_web_hooks(&mut self) {
         let Some(win) = web_sys::window() else {

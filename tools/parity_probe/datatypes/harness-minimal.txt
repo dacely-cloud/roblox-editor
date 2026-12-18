@@ -66,7 +66,7 @@ Errors from xkbcomp are not fatal to the X server
 [gamescope] [[0;34mInfo[0m]  [0;37mvblank:[0m Using timerfd.
 WARNING: radv is not a conformant Vulkan implementation, testing use only.
 [Error] [Client] bad argument #1 to `LVector3.__add`: runtime error: Vector3 expected, got nil
-[shot] /home/user/projects/rustudio/app/tools/parity_probe/datatypes/minimal.png
-[shot] /home/user/projects/rustudio/app/tools/parity_probe/datatypes/minimal.view.png
+[shot] /home/user/projects/roblox-editor/app/tools/parity_probe/datatypes/minimal.png
+[shot] /home/user/projects/roblox-editor/app/tools/parity_probe/datatypes/minimal.view.png
 [gamescope] [[0;34mInfo[0m]  [0;37mlaunch:[0m Primary child shut down!
 (EE) failed to read Wayland events: Broken pipe

@@ -17,8 +17,8 @@
 //! "" when unbound), and pressing it fires Triggered. Defaults: no
 //! shortcut. A PluginMenu shows a bound action's shortcut on the right.
 //!
-//! rustudio keeps the bindings in `<config>/rustudio/plugin-shortcuts.json`
-//! under the same keys. rustudio's own menu commands are listed with their
+//! Roblox editor keeps the bindings in `<config>/roblox-editor/plugin-shortcuts.json`
+//! under the same keys. Roblox editor's own menu commands are listed with their
 //! fixed shortcuts (not rebindable here).
 
 use std::collections::{BTreeMap, HashMap};
@@ -37,10 +37,10 @@ pub struct Shortcuts {
 }
 
 pub fn file() -> PathBuf {
-    if let Some(p) = std::env::var_os("RUSTUDIO_PLUGIN_SHORTCUTS") {
+    if let Some(p) = std::env::var_os("ROBLOX_EDITOR_PLUGIN_SHORTCUTS") {
         return PathBuf::from(p);
     }
-    rustudio_core::paths::config().join("rustudio").join("plugin-shortcuts.json")
+    roblox_editor_core::paths::config().join("roblox-editor").join("plugin-shortcuts.json")
 }
 
 impl Shortcuts {
@@ -48,7 +48,7 @@ impl Shortcuts {
         self.bindings.get_or_insert_with(|| {
             #[cfg(target_arch = "wasm32")]
             {
-                crate::plugin_store::web_fs::local_storage_get("rustudio.plugin_shortcuts.v1")
+                crate::plugin_store::web_fs::local_storage_get("roblox_editor.plugin_shortcuts.v1")
                     .and_then(|t| serde_json::from_str::<BTreeMap<String, String>>(&t).ok())
                     .unwrap_or_default()
             }
@@ -89,7 +89,7 @@ impl Shortcuts {
         #[cfg(target_arch = "wasm32")]
         {
             let text = serde_json::to_string(&map).map_err(|e| e.to_string())?;
-            return crate::plugin_store::web_fs::local_storage_set("rustudio.plugin_shortcuts.v1", &text);
+            return crate::plugin_store::web_fs::local_storage_set("roblox_editor.plugin_shortcuts.v1", &text);
         }
         #[cfg(not(target_arch = "wasm32"))]
         {

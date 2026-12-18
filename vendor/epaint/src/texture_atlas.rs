@@ -81,16 +81,16 @@ pub struct TextureAtlas {
     /// Controls how to convert glyph coverage to alpha.
     options: TextOptions,
 
-    /// rustudio: lay text out without rasterizing glyphs (see
+    /// Roblox editor: lay text out without rasterizing glyphs (see
     /// [`crate::text::Fonts::set_measure_only`]).
     pub(crate) measure_only: bool,
 
-    /// rustudio: the height last uploaded, when the image has grown taller
+    /// Roblox editor: the height last uploaded, when the image has grown taller
     /// since (`take_delta` then sends a full image marked
     /// [`crate::ImageDelta::grown`], with `dirty` the texels that changed).
     grown_from: Option<usize>,
 
-    /// rustudio: monotonic generation bumped whenever this atlas is created
+    /// Roblox editor: monotonic generation bumped whenever this atlas is created
     /// fresh or wraps around on overflow (invalidating cached glyph positions).
     generation: u64,
 }
@@ -167,13 +167,13 @@ impl TextureAtlas {
         self.image.size
     }
 
-    /// rustudio: monotonic generation bumped on creation or overflow wrap-around.
+    /// Roblox editor: monotonic generation bumped on creation or overflow wrap-around.
     #[inline]
     pub fn generation(&self) -> u64 {
         self.generation
     }
 
-    /// rustudio: whether pixels or height changed since the last `take_delta`.
+    /// Roblox editor: whether pixels or height changed since the last `take_delta`.
     #[inline]
     pub fn has_dirty(&self) -> bool {
         self.dirty != Rectu::NOTHING || self.grown_from.is_some()
@@ -215,7 +215,7 @@ impl TextureAtlas {
         self.max_height()
     }
 
-    /// rustudio: drops the rows below what is allocated (down to a
+    /// Roblox editor: drops the rows below what is allocated (down to a
     /// power-of-two height of at least 32).
     pub(crate) fn shrink_to_used(&mut self) {
         let used = self.cursor.1 + self.row_height;
@@ -328,7 +328,7 @@ impl TextureAtlas {
         } else {
             let old_height = self.image.height();
             if resize_to_min_height(&mut self.image, required_height) {
-                // (rustudio: the rows above stay as they were; see `grown_from`)
+                // (Roblox editor: the rows above stay as they were; see `grown_from`)
                 if self.dirty != Rectu::EVERYTHING {
                     self.grown_from.get_or_insert(old_height);
                 }

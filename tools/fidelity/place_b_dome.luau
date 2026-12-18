@@ -1,7 +1,7 @@
 -- Place B Newer's sky domes (round 26): HallowsVille.HallowsvilleSky is a
 -- 2 048-stud sphere MeshPart (DoubleSided) around the hill houses with a
 -- SurfaceAppearance (cloud ColorMap, Color tint (85, 39, 19), Overlay).
--- Studio draws it plain orange, rustudio drew the clouds. The same mesh and
+-- Studio draws it plain orange, Roblox editor drew the clouds. The same mesh and
 -- SurfaceAppearance do show in Studio at 100-1200 studs and from inside a
 -- 300-stud copy (sa-mesh, sa-far), so this checks the size: from the N5
 -- spot, each step held 16 s (Studio runs this place's scripts 8-14 s

@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 
 use rbx_dom_weak::types::{Ref, Variant};
 use rbx_dom_weak::{ustr, InstanceBuilder};
-use rustudio_core::doc::Document;
+use roblox_editor_core::doc::Document;
 use serde_json::{json, Value as J};
 
 use super::tree;
@@ -189,7 +189,7 @@ pub fn report(doc: &Document, p: &Plan) -> J {
 pub(crate) fn create(doc: &mut Document, parent: Ref, s: &Snap) -> Result<Ref, String> {
     if let Some((dom, kids)) = &s.dom {
         let mut bytes = Vec::new();
-        rustudio_core::doc::binary_to_writer(&mut bytes, dom, kids).map_err(|e| format!("{}: {e}", s.name))?;
+        roblox_editor_core::doc::binary_to_writer(&mut bytes, dom, kids).map_err(|e| format!("{}: {e}", s.name))?;
         let r = if kids.len() == 1 {
             let refs = doc.paste(&bytes, parent, "Apply project");
             let r = *refs.first().ok_or_else(|| format!("{}: its model file didn't paste", s.name))?;
@@ -267,7 +267,7 @@ mod tests {
     use super::*;
 
     fn project_dir() -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("rustudio-mcp-project-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let dir = std::env::temp_dir().join(format!("roblox-editor-mcp-project-{}-{:?}", std::process::id(), std::thread::current().id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("src/server/Lib")).unwrap();
         std::fs::write(

@@ -10,7 +10,7 @@ use rbx_dom_weak::InstanceBuilder;
 
 use super::{SelfTest, Step};
 use crate::app::Editor;
-use rustudio_core::doc::Document;
+use roblox_editor_core::doc::Document;
 
 const SRC: &str = r#"local function mk(name, id, looped)
 	local s = Instance.new("Sound")
@@ -75,7 +75,7 @@ impl SelfTest {
     /// Phases 94..=95.
     pub(super) fn tick_sound(&mut self, f: u64, ed: &mut Editor) -> bool {
         if self.r4.phase == 94 {
-            let dir = rustudio_core::assets::content_dir().join("sounds");
+            let dir = roblox_editor_core::assets::content_dir().join("sounds");
             let _ = std::fs::create_dir_all(&dir);
             for (name, secs) in [
                 ("snd-once", 0.2),
@@ -105,7 +105,7 @@ impl SelfTest {
                 t0: Some(std::time::Instant::now()),
                 ..Default::default()
             };
-            ed.start_play(rustudio_engine::runtime::RunMode::Run);
+            ed.start_play(roblox_editor_engine::runtime::RunMode::Run);
             self.r4.phase = 95;
             return false;
         }

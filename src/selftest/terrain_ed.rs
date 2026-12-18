@@ -11,10 +11,10 @@ use glam::Vec3;
 
 use super::{SelfTest, Step};
 use crate::app::Editor;
-use rustudio_core::terrain::Voxels;
+use roblox_editor_core::terrain::Voxels;
 use crate::terrain_editor::{RegionBox, RegionHandle, Tool};
 use crate::terrain_gen::Biome;
-use rustudio_core::terrain_region::{self as region, Region};
+use roblox_editor_core::terrain_region::{self as region, Region};
 
 #[derive(Default)]
 pub(super) struct TerrainEdTest {
@@ -60,7 +60,7 @@ fn snow_count(v: &Voxels) -> usize {
 
 /// Looking down on the middle of the place (new_place resets the camera).
 fn look_down(ed: &mut Editor) {
-    ed.game.cam.mode = rustudio_render::camera::CameraMode::Fly;
+    ed.game.cam.mode = roblox_editor_render::camera::CameraMode::Fly;
     ed.game.cam.basis = None;
     ed.game.cam.pos = Vec3::new(0.0, 90.0, 40.0);
     ed.game.cam.focus = Vec3::ZERO;
@@ -215,7 +215,7 @@ impl SelfTest {
                 // A known box for the rest: 32 studs a side in the middle of
                 // the hills, looked at from above (the camera may have moved).
                 let b = RegionBox { lo: [-4, 0, -4], size: [8, 8, 8] };
-                ed.game.cam.mode = rustudio_render::camera::CameraMode::Fly;
+                ed.game.cam.mode = roblox_editor_render::camera::CameraMode::Fly;
                 ed.game.cam.basis = None;
                 ed.game.cam.pos = Vec3::new(0.0, 90.0, 40.0);
                 ed.game.cam.focus = Vec3::ZERO;

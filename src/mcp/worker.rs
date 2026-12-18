@@ -14,7 +14,7 @@ const MAX_REPLY: usize = 16 << 20;
 
 pub(super) fn requested() -> bool {
     static REQUESTED: LazyLock<bool> = LazyLock::new(|| {
-        std::env::var_os("RUSTUDIO_NEXA_EDITOR").is_some_and(|value| value == "1")
+        std::env::var_os("ROBLOX_EDITOR_NEXA_EDITOR").is_some_and(|value| value == "1")
     });
     *REQUESTED
 }

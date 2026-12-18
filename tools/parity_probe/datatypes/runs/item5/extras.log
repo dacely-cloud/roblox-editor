@@ -1,4 +1,4 @@
-Info: rustudio 0.1.0 ready. Reflection database has 931 classes.
+Info: Roblox editor 0.1.0 ready. Reflection database has 931 classes.
 Info: Loaded the sample scene
 Info: Checking the Roblox session…
 Info: Signed in as user (@Owner1) (session from the login keyring)
@@ -8,7 +8,7 @@ Info: Not shown yet:  (MoodAnimation)
 Info: Avatar ready for Play (user 100000002, R6): the next character uses it
 Info: Default player scripts from Studio: PlayerScriptsLoader, PlayerModule, RbxCharacterSounds
 Info: ▶ Play: a server and a client are running; WASD + Space to move, Shift+F5 to stop
-Info: [Server] Hello from rustudio  —  ServerScriptService.Main:1
+Info: [Server] Hello from Roblox editor  —  ServerScriptService.Main:1
 Info: Character: R15 (from the place setting)
 Info: Sky: 1024px faces, light from above 0.156 0.399 0.666
 Info: [Client] DT|client|Vector3.writeKnown|false|string|X cannot be assigned to  —  Players.Owner1.PlayerScripts.DatatypeExtras:2
@@ -188,5 +188,5 @@ Info: [Client] DT|client|signal.Connect.missing|true|Connection  —  Players.Ow
 Error: [Client] Attempt to connect failed: Passed value is not a function
 Info: [Client] DT|client|signal.Once.missing|true|Connection  —  Players.Owner1.PlayerScripts.DatatypeExtras:2
 Info: [Client] DT|client|EXTRA_DONE|  —  Players.Owner1.PlayerScripts.DatatypeExtras:2
-[shot] /home/user/projects/rustudio/app/tools/parity_probe/datatypes/runs/item5/extras.png
-[shot] /home/user/projects/rustudio/app/tools/parity_probe/datatypes/runs/item5/extras.view.png
+[shot] /home/user/projects/roblox-editor/app/tools/parity_probe/datatypes/runs/item5/extras.png
+[shot] /home/user/projects/roblox-editor/app/tools/parity_probe/datatypes/runs/item5/extras.view.png

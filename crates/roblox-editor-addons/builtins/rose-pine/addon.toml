@@ -1,0 +1,12 @@
+schema = 1
+id = "roblox_editor.rose-pine"
+name = "Rosé Pine"
+version = "1.0.0"
+author = "Original authors"
+description = "Muted dark UI and Luau syntax theme built on the Rosé Pine palette."
+min_roblox_editor = "0.8.0"
+platforms = ["desktop", "web"]
+
+[contributes]
+ui_themes = ["themes/rose-pine-ui.toml"]
+script_themes = ["themes/rose-pine-script.toml"]

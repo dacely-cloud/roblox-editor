@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""crate_graph.py - rustudio's module import graph and wrong-way reference check.
+"""crate_graph.py - Roblox editor's module import graph and wrong-way reference check.
 
 Walks every workspace crate's module tree from its crate root (``src/lib.rs``
 when it exists, otherwise ``src/main.rs``), follows ``#[path]`` attributes the
 way ``mod`` resolution does, and records every ``crate::``, ``super::`` and
-``rustudio_<crate>::`` reference between top-level modules.  Top-level modules
+``roblox_editor_<crate>::`` reference between top-level modules.  Top-level modules
 are mapped to their workspace owners and upward dependencies are reported.
 A reference through a submodule is attributed to its top-level module.
 
@@ -49,13 +49,13 @@ import sys
 
 CRATE_MODULES = {
     # ~25k lines: document, math, shared data types, asset cache, terrain data,
-    # logging, bench.  May use rbx_*, glam, rustudio-account only.
+    # logging, bench.  May use rbx_*, glam, roblox-editor-account only.
     'core': (
         'math', 'mech', 'paths', 'platform', 'heap', 'sim_clock', 'load_trace',
         'log', 'bench', 'crash', 'api', 'api_stubs', 'telemetry',
         'collision_groups', 'editable_source',
         'doc', 'mesh', 'mesh_bvh', 'vertex', 'truss', 'fbx', 'fbx_anim', 'cage_rbf',
-        'texture', 'texture_pack', 'game_settings', 'rustudio_settings', 'project_values',
+        'texture', 'texture_pack', 'game_settings', 'roblox_editor_settings', 'project_values',
         'assets', 'studio_content', 'terrain', 'terrain_region', 'terrain_mat',
         'grass_stream', 'default_scripts', 'rig_type',
         # Attachment frames are read by
@@ -120,12 +120,12 @@ ALLOWED = {
 # (source tree relative to the repository root, the crate it holds, package
 # name). The account and network crates are outside this graph.
 CRATE_TREES = (
-    ('src', None, 'rustudio'),
-    ('crates/rustudio-core/src', 'core', 'rustudio_core'),
-    ('crates/rustudio-physics/src', 'physics', 'rustudio_physics'),
-    ('crates/rustudio-render/src', 'render', 'rustudio_render'),
-    ('crates/rustudio-engine/src', 'engine', 'rustudio_engine'),
-    ('crates/rustudio-player/src', 'player', 'rustudio_player'),
+    ('src', None, 'Roblox editor'),
+    ('crates/roblox-editor-core/src', 'core', 'roblox_editor_core'),
+    ('crates/roblox-editor-physics/src', 'physics', 'roblox_editor_physics'),
+    ('crates/roblox-editor-render/src', 'render', 'roblox_editor_render'),
+    ('crates/roblox-editor-engine/src', 'engine', 'roblox_editor_engine'),
+    ('crates/roblox-editor-player/src', 'player', 'roblox_editor_player'),
 )
 
 WORKSPACE_PACKAGES = tuple(package for _, _, package in CRATE_TREES)
@@ -141,7 +141,7 @@ EXTERNAL_CRATES = (
     'egui', 'eframe', 'egui_dock', 'egui_wgpu', 'wgpu', 'mlua', 'rapier3d',
     'parry3d', 'rbx_dom_weak', 'rbx_binary', 'rbx_xml', 'rbx_reflection',
     'rbx_reflection_database', 'rbx_types', 'rodio', 'ureq', 'tungstenite',
-    'rfd', 'notify', 'rustudio_net', 'rustudio_account', 'image', 'glam',
+    'rfd', 'notify', 'roblox_editor_net', 'roblox_editor_account', 'image', 'glam',
     'serde_json', 'winit', 'draco_core', 'zstd',
 )
 
@@ -475,7 +475,7 @@ class Graph:
         self.orphans = sorted(set().union(*(
             self._all_sources(tree) for tree, _, _ in self.trees)) - set(self.files))
         # The tree a module lives in and the table must agree: core's modules
-        # are under crates/rustudio-core and no longer under the root src/.
+        # are under crates/roblox-editor-core and no longer under the root src/.
         moved = {crate for _, crate, _ in self.trees if crate}
         for path, mp in self.files.items():
             if not mp:
@@ -1112,8 +1112,8 @@ use crate::StudioApp as Aliases;
             assert bool(graph.wrong_way().get(('core', 'studio'))) == prod, name
             assert bool(graph.wrong_way(True).get(('core', 'studio'))) == tests, name
         (studio / 'doc.rs').write_text('')
-        core = root / 'crates/rustudio-core/src/lib.rs'
-        core.write_text('fn boundary() { rustudio::studio_function(); }')
+        core = root / 'crates/roblox-editor-core/src/lib.rs'
+        core.write_text('fn boundary() { roblox_editor::studio_function(); }')
         assert Graph(temp).build().wrong_way().get(('core', 'studio')), 'root caller'
     print(f'{len(sources) + 1} scanner fixtures passed')
     return 0
@@ -1121,7 +1121,7 @@ use crate::StudioApp as Aliases;
 
 def main(argv=None):
     parser = argparse.ArgumentParser(
-        description='rustudio module import graph and wrong-way reference check.')
+        description='Roblox editor module import graph and wrong-way reference check.')
     parser.add_argument('--root', metavar='DIR',
                         help='repository root (default: found from the cwd)')
     parser.add_argument('--check', nargs='?', metavar='CRATES', const='',

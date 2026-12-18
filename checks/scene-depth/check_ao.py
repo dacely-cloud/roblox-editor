@@ -1,7 +1,7 @@
 """Check ambient occlusion against Studio 0.750 Play, Soft, quality 21.
 
 From app/ with Python 3 and Pillow:
-    python3 checks/scene-depth/check_ao.py target/release/rustudio /tmp/ao
+    python3 checks/scene-depth/check_ao.py target/release/roblox-editor /tmp/ao
     python3 checks/scene-depth/check_ao.py /tmp/ao/ao-2s.png
 
 The setup in ao.luau disables direct lighting and cast shadows. Measure

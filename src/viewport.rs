@@ -7,11 +7,11 @@ use rbx_dom_weak::types::{Ref, Variant};
 use rbx_dom_weak::ustr;
 
 use crate::app::{Editor, Tool};
-use rustudio_core::math::{snap, Xform};
-use rustudio_core::mech;
-use rustudio_render::render::LineVertex;
-use rustudio_render::scene::{self, ScenePart};
-use rustudio_engine::theme;
+use roblox_editor_core::math::{snap, Xform};
+use roblox_editor_core::mech;
+use roblox_editor_render::render::LineVertex;
+use roblox_editor_render::scene::{self, ScenePart};
+use roblox_editor_engine::theme;
 
 pub const AXIS_COLORS: [Color32; 3] = [
     Color32::from_rgb(232, 76, 61),
@@ -425,7 +425,7 @@ impl AdornPick {
         }
     }
 
-    fn ray_hit(self, ray: &rustudio_core::math::Ray) -> Option<f32> {
+    fn ray_hit(self, ray: &roblox_editor_core::math::Ray) -> Option<f32> {
         match self {
             AdornPick::Sphere { center, radius, .. } => {
                 let oc = center - ray.origin;
@@ -514,7 +514,7 @@ struct HoverKey {
 }
 
 fn enter_obb_normal(
-    ray: &rustudio_core::math::Ray,
+    ray: &roblox_editor_core::math::Ray,
     xf: &Xform,
     size: Vec3,
 ) -> Option<(f32, Vec3)> {
@@ -533,9 +533,9 @@ fn enter_obb_normal(
 /// picking: exact Wedge, CornerWedge, Ball, Cylinder, and loaded MeshPart/Union BVH
 /// instead of a full bounding box). Returns `(distance, world_normal)`.
 pub(crate) fn ray_scene_part(
-    doc: &rustudio_core::doc::Document,
-    ray: &rustudio_core::math::Ray,
-    sp: &rustudio_render::scene::ScenePart,
+    doc: &roblox_editor_core::doc::Document,
+    ray: &roblox_editor_core::math::Ray,
+    sp: &roblox_editor_render::scene::ScenePart,
 ) -> Option<(f32, Vec3)> {
     ray_scene_part_for_pick(doc, ray, sp, None)
 }
@@ -545,8 +545,8 @@ pub(crate) fn ray_scene_part(
 /// worker. Until a tree is ready use the usual unloaded-mesh box for hover.
 /// Clicks and draggers still resolve the exact surface synchronously.
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-fn hover_mesh(id: &str, ctx: &egui::Context) -> Option<std::sync::Arc<rustudio_core::mesh_bvh::MeshBvh>> {
-    use rustudio_core::mesh_bvh;
+fn hover_mesh(id: &str, ctx: &egui::Context) -> Option<std::sync::Arc<roblox_editor_core::mesh_bvh::MeshBvh>> {
+    use roblox_editor_core::mesh_bvh;
     use std::sync::{mpsc, Mutex, OnceLock};
     if let Some(tree) = mesh_bvh::cached(id) {
         return Some(tree);
@@ -561,7 +561,7 @@ fn hover_mesh(id: &str, ctx: &egui::Context) -> Option<std::sync::Arc<rustudio_c
                 let ready = mesh_bvh::for_mesh(&id).is_some();
                 PENDING.lock().unwrap().retain(|item| *item != id);
                 if ready {
-                    rustudio_core::assets::bump_mesh_generation();
+                    roblox_editor_core::assets::bump_mesh_generation();
                     ctx.request_repaint();
                 }
             }
@@ -576,9 +576,9 @@ fn hover_mesh(id: &str, ctx: &egui::Context) -> Option<std::sync::Arc<rustudio_c
 }
 
 fn ray_scene_part_for_pick(
-    doc: &rustudio_core::doc::Document,
-    ray: &rustudio_core::math::Ray,
-    sp: &rustudio_render::scene::ScenePart,
+    doc: &roblox_editor_core::doc::Document,
+    ray: &roblox_editor_core::math::Ray,
+    sp: &roblox_editor_render::scene::ScenePart,
     _hover: Option<&egui::Context>,
 ) -> Option<(f32, Vec3)> {
     let Some(class) = doc.class_of(sp.r) else {
@@ -599,14 +599,14 @@ fn ray_scene_part_for_pick(
                 if let Some(ctx) = _hover {
                     return hover_mesh(&a.id, ctx);
                 }
-                rustudio_core::mesh_bvh::for_mesh(&a.id)
+                roblox_editor_core::mesh_bvh::for_mesh(&a.id)
             })
         {
             let inv = gxf.rot.transpose();
             // Match the renderer's Size / InitialSize scaling of mesh units.
             let mut size = sp.size;
             if sp.mesh_asset.as_ref().is_some_and(|a| a.fit_to_part) {
-                if let Some(initial) = rustudio_render::skin::initial_size_of(doc, sp.r) {
+                if let Some(initial) = roblox_editor_render::skin::initial_size_of(doc, sp.r) {
                     size *= bvh.extent / initial;
                 }
             }
@@ -619,9 +619,9 @@ fn ray_scene_part_for_pick(
         }
         return enter_obb_normal(ray, &gxf, sp.size);
     }
-    let kind = rustudio_physics::query_shapes::kind_of(doc, sp.r, &class);
-    if kind != rustudio_physics::query_shapes::BOX {
-        return rustudio_physics::query_shapes::ray_part(&sp.xf, sp.size, kind, ray.origin, ray.dir);
+    let kind = roblox_editor_physics::query_shapes::kind_of(doc, sp.r, &class);
+    if kind != roblox_editor_physics::query_shapes::BOX {
+        return roblox_editor_physics::query_shapes::ray_part(&sp.xf, sp.size, kind, ray.origin, ray.dir);
     }
     enter_obb_normal(ray, &sp.xf, sp.size)
 }
@@ -682,14 +682,14 @@ impl Editor {
     /// Wedge, CornerWedge, or loaded MeshPart/Union BVH), returning `(distance, world_normal)`.
     pub(crate) fn ray_part(
         &self,
-        ray: &rustudio_core::math::Ray,
-        sp: &rustudio_render::scene::ScenePart,
+        ray: &roblox_editor_core::math::Ray,
+        sp: &roblox_editor_render::scene::ScenePart,
     ) -> Option<(f32, Vec3)> {
         ray_scene_part(&self.game.doc, ray, sp)
     }
 
     /// Distance along a ray to the nearest visible part (locked ones count).
-    pub fn ray_distance(&self, ray: &rustudio_core::math::Ray) -> Option<f32> {
+    pub fn ray_distance(&self, ray: &roblox_editor_core::math::Ray) -> Option<f32> {
         let mut best = f32::INFINITY;
         self.game.scene.raycast_candidates(ray.origin, ray.dir, best, |_idx, sp, max_t| {
             if sp.draw.alpha <= 0.02 {
@@ -708,7 +708,7 @@ impl Editor {
 
     /// Closest hit among currently drawn 3D adornment markers matching `filter`.
     /// Returns `(ray_t, always_on_top, target_ref)`.
-    fn pick_adorn(&self, ray: &rustudio_core::math::Ray, filter: impl Fn(Ref) -> bool) -> Option<(f32, bool, Ref)> {
+    fn pick_adorn(&self, ray: &roblox_editor_core::math::Ray, filter: impl Fn(Ref) -> bool) -> Option<(f32, bool, Ref)> {
         let mut best_top: Option<(f32, Ref)> = None;
         let mut best_depth: Option<(f32, Ref)> = None;
         for &marker in &self.adorn_picks {
@@ -736,7 +736,7 @@ impl Editor {
     }
 
     fn pick_impl(&self, rect: Rect, p: Pos2, raw: bool, lock_tool: bool, hover: Option<&egui::Context>) -> Option<Ref> {
-        let _p = rustudio_core::bench::scope("viewport_pick");
+        let _p = roblox_editor_core::bench::scope("viewport_pick");
         let ray = self.game.cam.ray(rect, p);
         let adorn = if lock_tool { None } else { self.pick_adorn(&ray, |_| true) };
         let mut best: Option<(f32, Ref)> = None;
@@ -803,11 +803,11 @@ impl Editor {
             return Vec::new();
         }
         let mut parts = Vec::new();
-        if self.game.doc.class_of(target).is_some_and(|c| rustudio_core::doc::is_a(&c, "BasePart")) {
+        if self.game.doc.class_of(target).is_some_and(|c| roblox_editor_core::doc::is_a(&c, "BasePart")) {
             parts.push(target);
         }
         for inst in self.game.doc.dom.descendants_of(target) {
-            if rustudio_core::doc::is_a(inst.class.as_str(), "BasePart") {
+            if roblox_editor_core::doc::is_a(inst.class.as_str(), "BasePart") {
                 parts.push(inst.referent());
             }
         }
@@ -846,7 +846,7 @@ impl Editor {
     fn hover_pick(&mut self, ctx: &egui::Context, rect: Rect, point: Pos2, raw: bool) -> Option<Ref> {
         let lock_tool = self.tool == Tool::Lock;
         let key = HoverKey {
-            mesh_generation: rustudio_core::assets::mesh_generation(),
+            mesh_generation: roblox_editor_core::assets::mesh_generation(),
             doc: self.game.doc.id,
             journal: self.game.doc.journal_end(),
             rect,
@@ -905,7 +905,7 @@ impl Editor {
         let doc = &self.game.doc;
         let mut out = Vec::new();
         for &r in &doc.selection {
-            if doc.class_of(r).is_some_and(|c| rustudio_core::doc::is_a(&c, "Attachment"))
+            if doc.class_of(r).is_some_and(|c| roblox_editor_core::doc::is_a(&c, "Attachment"))
                 && !out.contains(&r)
             {
                 out.push(r);
@@ -923,7 +923,7 @@ impl Editor {
             let frames: Vec<Xform> = self
                 .selected_attachments()
                 .iter()
-                .filter_map(|&r| rustudio_core::attachment::world(&self.game.doc, r, true))
+                .filter_map(|&r| roblox_editor_core::attachment::world(&self.game.doc, r, true))
                 .collect();
             let first = *frames.first()?;
             let mut lo = Vec3::splat(f32::INFINITY);
@@ -1062,8 +1062,8 @@ impl Editor {
         exclude: Option<Handle>,
     ) -> Option<Handle> {
         let touch = cfg!(any(target_os = "android", target_os = "ios"))
-            || rustudio_core::rustudio_settings::mobile_ui()
-            || rustudio_core::rustudio_settings::touch_device();
+            || roblox_editor_core::roblox_editor_settings::mobile_ui()
+            || roblox_editor_core::roblox_editor_settings::touch_device();
         let size = gizmo_size();
         let thickness = gizmo_thickness();
         let hit_px = if touch {
@@ -1215,8 +1215,8 @@ impl Editor {
             })
             .filter_map(|r| {
                 let doc = &self.game.doc;
-                let world = rustudio_core::attachment::world(doc, r, true)?;
-                let parent = rustudio_core::attachment::parent(doc, r, true)
+                let world = roblox_editor_core::attachment::world(doc, r, true)?;
+                let parent = roblox_editor_core::attachment::parent(doc, r, true)
                     .unwrap_or(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY });
                 Some((r, world, parent))
             })
@@ -1234,7 +1234,7 @@ impl Editor {
         let prepared_joints = self.prepare_drag_joints(&part_refs_vec, !use_ik);
         let ik = if use_ik {
             Some(crate::part_drag::IkSession::new(
-                rustudio_physics::ik::IkDragger::new(&self.game.doc, &part_refs_vec, origin),
+                roblox_editor_physics::ik::IkDragger::new(&self.game.doc, &part_refs_vec, origin),
             ))
         } else {
             None
@@ -1308,15 +1308,15 @@ impl Editor {
                     *xf = Xform::from_cframe(cf);
                 }
                 if let Some(Variant::Vector3(v)) = inst.properties.get(&ustr("Size")) {
-                    *size = rustudio_core::math::v3(*v);
+                    *size = roblox_editor_core::math::v3(*v);
                 }
             }
         }
         for (r, world, parent) in &mut drag.attachments {
-            if let Some(w) = rustudio_core::attachment::world(&self.game.doc, *r, true) {
+            if let Some(w) = roblox_editor_core::attachment::world(&self.game.doc, *r, true) {
                 *world = w;
             }
-            if let Some(p) = rustudio_core::attachment::parent(&self.game.doc, *r, true) {
+            if let Some(p) = roblox_editor_core::attachment::parent(&self.game.doc, *r, true) {
                 *parent = p;
             }
         }
@@ -1568,7 +1568,7 @@ impl Editor {
         for (r, xf, size) in updates {
             self.game.doc.set_prop_live(r, ustr("CFrame"), Variant::CFrame(xf.to_cframe()));
             if any_scale {
-                self.game.doc.set_prop_live(r, ustr("Size"), Variant::Vector3(rustudio_core::math::rv3(size)));
+                self.game.doc.set_prop_live(r, ustr("Size"), Variant::Vector3(roblox_editor_core::math::rv3(size)));
             }
         }
         for (r, world) in gizmo_attachment_updates_pair(&drag_snap, h2, amount1, amount2) {
@@ -1595,7 +1595,7 @@ impl Editor {
         }
         let start_dist = (t2.1 - t1.1).length().max(24.0);
         let start_center = Pos2::new((t1.1.x + t2.1.x) * 0.5, (t1.1.y + t2.1.y) * 0.5);
-        let base_extent = (half * 2.0).max_element().max(rustudio_core::mech::MIN_PART_SIZE);
+        let base_extent = (half * 2.0).max_element().max(roblox_editor_core::mech::MIN_PART_SIZE);
         self.pinch_scale = Some(PinchScaleDrag {
             touches: (t1.0, t2.0),
             pos: (t1.1, t2.1),
@@ -1687,7 +1687,7 @@ impl Editor {
         }
         for (r, xf, size) in make(factor) {
             self.game.doc.set_prop_live(r, ustr("CFrame"), Variant::CFrame(xf.to_cframe()));
-            self.game.doc.set_prop_live(r, ustr("Size"), Variant::Vector3(rustudio_core::math::rv3(size)));
+            self.game.doc.set_prop_live(r, ustr("Size"), Variant::Vector3(roblox_editor_core::math::rv3(size)));
         }
     }
 
@@ -1719,7 +1719,7 @@ impl Editor {
                 changes.push((
                     *r,
                     ustr("Size"),
-                    Some(Variant::Vector3(rustudio_core::math::rv3(*size))),
+                    Some(Variant::Vector3(roblox_editor_core::math::rv3(*size))),
                     new_size,
                 ));
             }
@@ -1748,7 +1748,7 @@ impl Editor {
                     *xf = Xform::from_cframe(cf);
                 }
                 if let Some(Variant::Vector3(v)) = inst.properties.get(&ustr("Size")) {
-                    *size = rustudio_core::math::v3(*v);
+                    *size = roblox_editor_core::math::v3(*v);
                 }
             }
         }
@@ -2092,7 +2092,7 @@ impl Editor {
                 .set_prop_live(r, ustr("CFrame"), Variant::CFrame(xf.to_cframe()));
             if h.tool == Tool::Scale {
                 self.game.doc
-                    .set_prop_live(r, ustr("Size"), Variant::Vector3(rustudio_core::math::rv3(size)));
+                    .set_prop_live(r, ustr("Size"), Variant::Vector3(roblox_editor_core::math::rv3(size)));
             }
         }
         // Attachments use the same amount; their world frame turns back into
@@ -2142,7 +2142,7 @@ impl Editor {
             let props = &self.game.doc.dom.get_by_ref(*r)?.properties;
             let Variant::CFrame(cf) = props.get(&ustr("CFrame"))? else { return None };
             let Variant::Vector3(size) = props.get(&ustr("Size"))? else { return None };
-            Some((*r, Xform::from_cframe(cf), rustudio_core::math::v3(*size)))
+            Some((*r, Xform::from_cframe(cf), roblox_editor_core::math::v3(*size)))
         }).collect());
         d.prepared_joints = crate::part_drag::PreparedDragJoints::default();
         d.joint_highlights.clear();
@@ -2169,7 +2169,7 @@ impl Editor {
         });
         if let Some((part_refs, origin)) = rebuild_ik {
             let new_ik = crate::part_drag::IkSession::new(
-                rustudio_physics::ik::IkDragger::new(&self.game.doc, &part_refs, origin),
+                roblox_editor_physics::ik::IkDragger::new(&self.game.doc, &part_refs, origin),
             );
             if let Some(d) = self.drag.as_mut() {
                 d.ik = Some(new_ik);
@@ -2206,7 +2206,7 @@ impl Editor {
                     changes.push((
                         *r,
                         ustr("Size"),
-                        Some(Variant::Vector3(rustudio_core::math::rv3(*size))),
+                        Some(Variant::Vector3(roblox_editor_core::math::rv3(*size))),
                         new_size,
                     ));
                 }
@@ -2277,7 +2277,7 @@ impl Editor {
 
     fn viewport_ui_inner(&mut self, ui: &mut egui::Ui, immersive: bool) {
         let full = ui.available_rect_before_wrap();
-        let mobile = rustudio_core::rustudio_settings::mobile_ui();
+        let mobile = roblox_editor_core::roblox_editor_settings::mobile_ui();
         // Test > Device Simulator: its bar over the view; the 3D view, its
         // tools and picking live in the simulated device's screen; the rest
         // of the panel is letterbox (presses there do nothing).
@@ -2305,7 +2305,7 @@ impl Editor {
         };
         self.game.device = if immersive { None } else { self.device_sim.view(view_area, ui.ctx().pixels_per_point()) };
         self.game.controller_on = !immersive && self.device_sim.controller;
-        let frame_art = self.game.device.as_ref().and_then(|v| rustudio_core::devices::frame_art(&v.device.id));
+        let frame_art = self.game.device.as_ref().and_then(|v| roblox_editor_core::devices::frame_art(&v.device.id));
         let rect = match &self.game.device {
             Some(v) => {
                 // (a device bigger than the panel: its scroll bar and the
@@ -2349,13 +2349,13 @@ impl Editor {
         };
         self.game.viewport_rect = rect;
         self.game.native_safe_insets = crate::android_bridge::play_safe_insets_for(ui.ctx());
-        rustudio_render::grass_temporal::tick(&mut self.game.cam, ui.ctx());
+        roblox_editor_render::grass_temporal::tick(&mut self.game.cam, ui.ctx());
         let selector = self.view_selector_rect(ui.ctx(), rect);
         let native_view_selector = !immersive
             && !self.mobile_chrome_hidden()
             && self.native_tool_loaded(crate::plugin_host::builtin_suite::VIEW_SELECTOR_ID)
             && self.ui.show_view_selector;
-        let inspecting_pixel = rustudio_core::profiler::pixel_inspect::armed();
+        let inspecting_pixel = roblox_editor_core::profiler::pixel_inspect::armed();
         let driving_play = self.game.play_game_input() && !inspecting_pixel;
         let ctx = ui.ctx().clone();
         let vp_layer = ui.layer_id();
@@ -2372,7 +2372,7 @@ impl Editor {
             || self.ui.insert_popup.is_some()
             || self.ui.studio_settings.open
             || self.ui.beta_features.is_some()
-            || (rustudio_core::rustudio_settings::mobile_ui()
+            || (roblox_editor_core::roblox_editor_settings::mobile_ui()
                 && (self.props.number_seq_editor.is_some() || self.props.color_seq_editor.is_some()))
             || game_settings_open
             || self.game.account.open
@@ -2387,7 +2387,7 @@ impl Editor {
                 && self.mobile_ui.wide_drawer_fullscreen));
         let joy_layer = egui::LayerId::new(egui::Order::Middle, egui::Id::new("edit_fly_joystick_area"));
         let alt_layer = egui::LayerId::new(egui::Order::Middle, egui::Id::new("edit_fly_altitude_area"));
-        let mobile_ui_on = rustudio_core::rustudio_settings::mobile_ui();
+        let mobile_ui_on = roblox_editor_core::roblox_editor_settings::mobile_ui();
         let is_viewport_layer = |ed: &Editor, p: Pos2| -> bool {
             if modal_open && !immersive {
                 return false;
@@ -2502,7 +2502,7 @@ impl Editor {
                 let ray = self.game.cam.ray(rect, p);
                 let hit = self.ray_distance(&ray);
                 let prefs = crate::studio_settings::camera_prefs();
-                if self.game.cam.mode == rustudio_render::camera::CameraMode::Orbit {
+                if self.game.cam.mode == roblox_editor_render::camera::CameraMode::Orbit {
                     self.game.cam.orbit_wheel(notches, shift, &prefs);
                 } else {
                     self.game.cam.zoom_toward(ray.dir, notches, shift, &prefs);
@@ -2520,7 +2520,7 @@ impl Editor {
             }
             if resp.dragged_by(PointerButton::Middle) {
                 if delta != egui::Vec2::ZERO {
-                    self.game.cam.mode = rustudio_render::camera::CameraMode::Fly;
+                    self.game.cam.mode = roblox_editor_render::camera::CameraMode::Fly;
                 }
                 self.game.cam.pan(delta.x, delta.y, &prefs);
             }
@@ -2601,7 +2601,7 @@ impl Editor {
             if mag > 1e-4 {
                 moving = true;
                 ramp_mag = mag;
-                self.game.cam.mode = rustudio_render::camera::CameraMode::Fly;
+                self.game.cam.mode = roblox_editor_render::camera::CameraMode::Fly;
                 self.game.cam.fly(
                     move_vec,
                     dt,
@@ -2628,9 +2628,9 @@ impl Editor {
         }
 
         // ---------------------------------------------------------- render
-        let vf_snaps = rustudio_engine::gui::vf_snap_pending();
+        let vf_snaps = roblox_editor_engine::gui::vf_snap_pending();
         {
-            let _s = rustudio_core::bench::scope("vp_scene_sync");
+            let _s = roblox_editor_core::bench::scope("vp_scene_sync");
             self.game.scene.sync(&mut self.game.doc);
             // The parts of the ViewportFrames the GUI drew last frame
             // (plus Toolbox detail previews, plugin widgets, and pending
@@ -2731,8 +2731,8 @@ impl Editor {
         // highlights over every part under the thumb.)
         let in_play = driving;
         let touch_ui = cfg!(any(target_os = "android", target_os = "ios"))
-            || rustudio_core::rustudio_settings::mobile_ui()
-            || rustudio_core::rustudio_settings::touch_device();
+            || roblox_editor_core::roblox_editor_settings::mobile_ui()
+            || roblox_editor_core::roblox_editor_settings::touch_device();
         let roblox_dragger_idle = !self.native_tool_loaded(crate::plugin_host::builtin_suite::DRAGGERS_ID)
             && self.tool == Tool::None
             && self.weld_place.is_none();
@@ -2758,7 +2758,7 @@ impl Editor {
                                 .doc
                                 .class_of(r)
                                 .as_deref()
-                                .is_some_and(|c| rustudio_core::doc::is_a(c, "BasePart"))
+                                .is_some_and(|c| roblox_editor_core::doc::is_a(c, "BasePart"))
                         })
                     } else {
                         self.hover_pick(&ctx, rect, p, alt)
@@ -2771,12 +2771,12 @@ impl Editor {
         self.game.sync_view_draws(&ctx);
         self.sync_bee_preview(immersive);
         let mut lines: Vec<LineVertex> = Vec::new();
-        // (RUSTUDIO_NO_GRID hides it for lighting comparisons with Studio;
+        // (ROBLOX_EDITOR_NO_GRID hides it for lighting comparisons with Studio;
         // Studio's Play view has none, tools/fidelity demo shots.)
         if self.show_grid
             && !driving
-            && self.game.doc.kind == rustudio_core::doc::DocKind::Place
-            && std::env::var_os("RUSTUDIO_NO_GRID").is_none()
+            && self.game.doc.kind == roblox_editor_core::doc::DocKind::Place
+            && std::env::var_os("ROBLOX_EDITOR_NO_GRID").is_none()
             && !self.clean_view
             && !immersive
         {
@@ -2849,8 +2849,8 @@ impl Editor {
             self.plugin_ui.collect_vf_requests(&self.game.doc, &mut extra);
             for &(_, vf) in &vf_snaps {
                 let laid = self.game.gui.vf_size_of(vf).or_else(|| self.plugin_ui.vf_size_of(vf));
-                let size = rustudio_engine::gui::vf_snapshot_size(&self.game.doc, vf, laid);
-                if let Some(req) = rustudio_engine::gui::vf_request_for(&self.game.doc, vf, size) {
+                let size = roblox_editor_engine::gui::vf_snapshot_size(&self.game.doc, vf, laid);
+                if let Some(req) = roblox_editor_engine::gui::vf_request_for(&self.game.doc, vf, size) {
                     extra.insert(vf, req);
                 }
             }
@@ -2860,16 +2860,16 @@ impl Editor {
                 self.plugin_ui.set_vf_textures(|vf| r.vf_texture(vf));
                 for &(snap_id, vf) in &vf_snaps {
                     if !extra.contains_key(&vf) {
-                        rustudio_engine::gui::vf_snap_complete(snap_id, String::new());
+                        roblox_editor_engine::gui::vf_snap_complete(snap_id, String::new());
                     } else if let Some(png) = r.readback_vf_png(rs, vf) {
-                        let uri = format!("rbxtemp://rustudio/vf_snap_{snap_id}.png");
-                        rustudio_core::assets::register_generated(&uri, png);
-                        rustudio_engine::gui::vf_snap_complete(snap_id, uri);
+                        let uri = format!("rbxtemp://roblox-editor/vf_snap_{snap_id}.png");
+                        roblox_editor_core::assets::register_generated(&uri, png);
+                        roblox_editor_engine::gui::vf_snap_complete(snap_id, uri);
                     }
                 }
             } else {
                 for &(snap_id, _) in &vf_snaps {
-                    rustudio_engine::gui::vf_snap_complete(snap_id, String::new());
+                    roblox_editor_engine::gui::vf_snap_complete(snap_id, String::new());
                 }
             }
         }
@@ -2946,7 +2946,7 @@ impl Editor {
                     .doc
                     .class_of(p0)
                     .as_deref()
-                    .is_some_and(|c| rustudio_core::doc::is_a(c, "BasePart"));
+                    .is_some_and(|c| roblox_editor_core::doc::is_a(c, "BasePart"));
             if !valid {
                 self.weld_place = Some(None);
             }
@@ -2956,7 +2956,7 @@ impl Editor {
             self.props.ref_pick = None;
         }
         if inspecting_pixel && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            rustudio_core::profiler::pixel_inspect::set_armed(false);
+            roblox_editor_core::profiler::pixel_inspect::set_armed(false);
             ctx.request_repaint();
         }
         if self.part_comments.cursor_mode
@@ -2975,7 +2975,7 @@ impl Editor {
             self.weld_place = None;
             ctx.request_repaint();
         }
-        let inspecting_pixel = rustudio_core::profiler::pixel_inspect::armed();
+        let inspecting_pixel = roblox_editor_core::profiler::pixel_inspect::armed();
         let picking_ref = self.props.ref_pick.is_some();
         let comment_pick = self.part_comments.cursor_mode;
         let weld_pick = self.weld_place.is_some();
@@ -2995,11 +2995,11 @@ impl Editor {
 
         #[cfg(test)]
         let mobile_on = gizmo_tests::test_mobile_ui_override()
-            .unwrap_or_else(rustudio_core::rustudio_settings::mobile_ui);
+            .unwrap_or_else(roblox_editor_core::roblox_editor_settings::mobile_ui);
         #[cfg(not(test))]
-        let mobile_on = rustudio_core::rustudio_settings::mobile_ui();
-        let touch_dev = rustudio_core::rustudio_settings::touch_device();
-        let desktop_fly_pad = !mobile_on && rustudio_core::rustudio_settings::desktop_fly_pad();
+        let mobile_on = roblox_editor_core::roblox_editor_settings::mobile_ui();
+        let touch_dev = roblox_editor_core::roblox_editor_settings::touch_device();
+        let desktop_fly_pad = !mobile_on && roblox_editor_core::roblox_editor_settings::desktop_fly_pad();
         let has_raw_touch = ctx.input(|i| {
             i.any_touches() || i.events.iter().any(|ev| matches!(ev, egui::Event::Touch { .. }))
         });
@@ -3426,7 +3426,7 @@ impl Editor {
             let allow_long_press = if mobile_on {
                 self.mobile_ui.layout.long_press_menu && !self.mobile_ui.hud_hidden
             } else {
-                rustudio_core::rustudio_settings::touch_device() || !raw_touch_events.is_empty()
+                roblox_editor_core::roblox_editor_settings::touch_device() || !raw_touch_events.is_empty()
             };
             if allow_long_press && !box_select_active && !plugin_owns_viewport && !exclusive_user_plugin {
                 let (primary_down, primary_pressed, cur_pos, multi_touch) = ctx.input(|i| (
@@ -3513,7 +3513,7 @@ impl Editor {
                                 && self.handle_at(rect, &handles, pos).is_none()
                             {
                                 self.mobile_ui.long_press = Some((
-                                    rustudio_core::time::Instant::now(),
+                                    roblox_editor_core::time::Instant::now(),
                                     pos,
                                     LongPressPhase::Pending,
                                 ));
@@ -3696,7 +3696,7 @@ impl Editor {
                     && (self.mobile_ui.look_touch.is_some()
                         || !self.mobile_ui.viewport_touches.is_empty())
                 {
-                    rustudio_core::android_telemetry::push(
+                    roblox_editor_core::android_telemetry::push(
                         "input",
                         &format!(
                             "touch_reset kind=viewport focus_lost=true look={} vp_touches={}",
@@ -3763,7 +3763,7 @@ impl Editor {
                         self.game.cam.pan(mt.translation_delta.x, mt.translation_delta.y, &prefs);
                     }
                     if (mt.zoom_delta - 1.0).abs() > 1e-3 {
-                        if self.game.cam.mode == rustudio_render::camera::CameraMode::Orbit {
+                        if self.game.cam.mode == roblox_editor_render::camera::CameraMode::Orbit {
                             self.game.cam.orbit_zoom(mt.zoom_delta);
                         } else {
                             let notches = (mt.zoom_delta - 1.0) * 14.0;
@@ -3788,7 +3788,7 @@ impl Editor {
                         }
                         if (mt.zoom_delta - 1.0).abs() > 1e-3 {
                             if split_cam
-                                || self.game.cam.mode == rustudio_render::camera::CameraMode::Orbit
+                                || self.game.cam.mode == roblox_editor_render::camera::CameraMode::Orbit
                             {
                                 self.game.cam.orbit_zoom(mt.zoom_delta);
                             } else {
@@ -3901,10 +3901,10 @@ impl Editor {
                 if rect.width() > 0.0 && rect.height() > 0.0 {
                     let u = ((p.x - rect.min.x) / rect.width()).clamp(0.0, 1.0);
                     let v = ((p.y - rect.min.y) / rect.height()).clamp(0.0, 1.0);
-                    rustudio_core::profiler::pixel_inspect::request_pick(
-                        rustudio_core::profiler::pixel_inspect::PixelPickRequest {
+                    roblox_editor_core::profiler::pixel_inspect::request_pick(
+                        roblox_editor_core::profiler::pixel_inspect::PixelPickRequest {
                             uv: [u, v],
-                            include_shader_probe: rustudio_core::profiler::pixel_inspect::include_shader_probe(),
+                            include_shader_probe: roblox_editor_core::profiler::pixel_inspect::include_shader_probe(),
                         },
                     );
                     ctx.request_repaint();
@@ -3960,7 +3960,7 @@ impl Editor {
                         .doc
                         .class_of(r)
                         .as_deref()
-                        .is_some_and(|c| rustudio_core::doc::is_a(c, "BasePart"))
+                        .is_some_and(|c| roblox_editor_core::doc::is_a(c, "BasePart"))
                 });
                 if let Some(target) = hit {
                     match self.weld_place {
@@ -3970,7 +3970,7 @@ impl Editor {
                             ctx.request_repaint();
                         }
                         Some(Some(p0)) if target != p0 => {
-                            if let Some(w) = rustudio_core::constraint::insert_between(
+                            if let Some(w) = roblox_editor_core::constraint::insert_between(
                                 &mut self.game.doc,
                                 "WeldConstraint",
                                 p0,
@@ -4064,7 +4064,7 @@ impl Editor {
                             && prev_hit == hit
                     });
                 if touch_look_mode {
-                    self.mobile_ui.last_tap = Some((rustudio_core::time::Instant::now(), p, hit));
+                    self.mobile_ui.last_tap = Some((roblox_editor_core::time::Instant::now(), p, hit));
                 }
                 match (hit, add_mode) {
                     (Some(r), true) => {
@@ -4128,7 +4128,7 @@ impl Editor {
 
         // ------------------------------------------------------- overlays
         self.game.scene.sync(&mut self.game.doc);
-        let _overlays = rustudio_core::bench::scope("viewport_overlays");
+        let _overlays = roblox_editor_core::bench::scope("viewport_overlays");
         let gpu_px_per_pt = self
             .game
             .renderer
@@ -4144,7 +4144,7 @@ impl Editor {
         // adornments (e.g. Animation Editor), suppress Studio's whole-model outline.
         let suppress_studio_selection = self.native_plugins_suppress_selection();
         if !self.clean_view && !suppress_studio_selection {
-            let _s = rustudio_core::bench::scope("vp_selection_outline");
+            let _s = roblox_editor_core::bench::scope("vp_selection_outline");
             if let Some(px_per_pt) = gpu_px_per_pt {
                 let refs = self.selected_parts_shared();
                 let stroke_px = crate::studio_settings::selection_outline_px();
@@ -4158,7 +4158,7 @@ impl Editor {
             }
         }
         if let Some(pick) = self.props.ref_pick.as_ref() {
-            let msg = if cfg!(any(target_os = "android", target_os = "ios")) || rustudio_core::rustudio_settings::mobile_ui() {
+            let msg = if cfg!(any(target_os = "android", target_os = "ios")) || roblox_editor_core::roblox_editor_settings::mobile_ui() {
                 format!("Pick {} for {} — tap in Explorer or Viewport", pick.expected_class, pick.prop)
             } else {
                 format!(
@@ -4179,7 +4179,7 @@ impl Editor {
         let mut gpu_weld_p0: Option<([Ref; 1], [f32; 4], f32)> = None;
         if let Some(weld_state) = self.weld_place {
             let mobile_hint = cfg!(any(target_os = "android", target_os = "ios"))
-                || rustudio_core::rustudio_settings::mobile_ui();
+                || roblox_editor_core::roblox_editor_settings::mobile_ui();
             let msg = match weld_state {
                 None => {
                     if mobile_hint {
@@ -4223,11 +4223,11 @@ impl Editor {
                 } else {
                     self.draw_outline_union(&painter, rect, &[p0], Stroke::new(p0_px, p0_col), false);
                 }
-                if let Some(xf0) = rustudio_core::doc::xform_of(&self.game.doc, p0) {
+                if let Some(xf0) = roblox_editor_core::doc::xform_of(&self.game.doc, p0) {
                     if let Some(a) = self.game.cam.project(rect, xf0.pos) {
                         let hovered_p1 = self.hover.filter(|&h| h != p0);
                         let b = hovered_p1
-                            .and_then(|h| rustudio_core::doc::xform_of(&self.game.doc, h))
+                            .and_then(|h| roblox_editor_core::doc::xform_of(&self.game.doc, h))
                             .and_then(|xf1| self.game.cam.project(rect, xf1.pos))
                             .or(pointer);
                         if let Some(b) = b {
@@ -4270,7 +4270,7 @@ impl Editor {
                     || suppress_studio_selection
                     || !self.selection_contains(h))
         }) {
-            let _s = rustudio_core::bench::scope("vp_hover_outline");
+            let _s = roblox_editor_core::bench::scope("vp_hover_outline");
             self.sync_hover_refs(h);
             let stroke_color = if self.tool == Tool::Lock {
                 if self.is_lock_target_locked(h) {
@@ -4319,9 +4319,9 @@ impl Editor {
             }
         }
         if gpu_sel.is_some() || gpu_hover.is_some() || gpu_weld_p0.is_some() {
-            let mut gpu_outlines: Vec<rustudio_render::highlight::HighlightDrawRef<'_>> = Vec::with_capacity(3);
+            let mut gpu_outlines: Vec<roblox_editor_render::highlight::HighlightDrawRef<'_>> = Vec::with_capacity(3);
             if let Some((ref refs, outline, outline_px)) = gpu_sel {
-                gpu_outlines.push(rustudio_render::highlight::HighlightDrawRef {
+                gpu_outlines.push(roblox_editor_render::highlight::HighlightDrawRef {
                     items: refs,
                     fill: [0.0; 4],
                     outline,
@@ -4331,7 +4331,7 @@ impl Editor {
                 });
             }
             if let Some((ref refs, outline, outline_px)) = gpu_weld_p0 {
-                gpu_outlines.push(rustudio_render::highlight::HighlightDrawRef {
+                gpu_outlines.push(roblox_editor_render::highlight::HighlightDrawRef {
                     items: refs,
                     fill: [0.0; 4],
                     outline,
@@ -4341,7 +4341,7 @@ impl Editor {
                 });
             }
             if let Some((outline, outline_px)) = gpu_hover {
-                gpu_outlines.push(rustudio_render::highlight::HighlightDrawRef {
+                gpu_outlines.push(roblox_editor_render::highlight::HighlightDrawRef {
                     items: &self.hover_outline_refs.1,
                     fill: [0.0; 4],
                     outline,
@@ -4442,7 +4442,7 @@ impl Editor {
             let fwd = self.game.cam.forward();
             let d0 = p0.dot(fwd);
             let d1 = p1.dot(fwd);
-            let near = rustudio_core::mech::NEAR + 0.05;
+            let near = roblox_editor_core::mech::NEAR + 0.05;
             if d0 > near || d1 > near {
                 if d0 < near {
                     let t = (near - d0) / (d1 - d0);
@@ -4660,7 +4660,7 @@ impl Editor {
                 let badge = Rect::from_center_size(center, Vec2::splat(22.0));
                 painter.rect_filled(badge, 5.0, Color32::from_rgba_unmultiplied(22, 25, 32, 225));
                 painter.rect_stroke(badge, 5.0, Stroke::new(1.25, border), egui::StrokeKind::Inside);
-                rustudio_engine::ti::paint(&painter, Rect::from_center_size(center, Vec2::splat(15.0)), icon_name, accent);
+                roblox_editor_engine::ti::paint(&painter, Rect::from_center_size(center, Vec2::splat(15.0)), icon_name, accent);
             }
         }
         // Native 2D GUI gizmos (hover/selection outlines, single & multi-select
@@ -4692,7 +4692,7 @@ impl Editor {
         // Studio's Client Play view shows the game alone: no tool readout, axis
         // compass or border; Server view and Run mode keep editing overlays.
         if !driving && !self.clean_view {
-            let _s = rustudio_core::bench::scope("vp_view_selector");
+            let _s = roblox_editor_core::bench::scope("vp_view_selector");
             self.draw_drag_overlays(&painter, rect);
             self.draw_viewport_hud(ui, rect);
             self.draw_drag_hotkeys(&painter, rect);
@@ -4897,7 +4897,7 @@ impl Editor {
             let quick = self.outline_quick_key(rect, vp);
             let mut cache = self.outline_cache.borrow_mut();
             if let Some(i) = cache.entries.iter().position(|e| e.2 == Some(quick) && e.0.refs == refs) {
-                let _s = rustudio_core::bench::scope("ol_quick_replay");
+                let _s = roblox_editor_core::bench::scope("ol_quick_replay");
                 let e = cache.entries.remove(i);
                 painter.extend(e.1.iter().map(|edge| egui::Shape::line_segment(*edge, stroke)));
                 cache.entries.push(e);
@@ -4927,7 +4927,7 @@ impl Editor {
                 }
             }
         }
-        let _key_scope = rustudio_core::bench::scope("ol_key");
+        let _key_scope = roblox_editor_core::bench::scope("ol_key");
         // What the outline is made from (OutlineKey): the view, the parts and
         // their drawn transforms, sizes, shapes and loaded meshes, and the
         // document's change journal (Bone, Motor6D and property edits). A
@@ -4939,7 +4939,7 @@ impl Editor {
         // parts share a mesh, and one not parsed yet is read from disk again
         // on every lookup; equal ids at two addresses are just looked up twice)
         #[allow(clippy::type_complexity)]
-        let mut meshes: rustc_hash::FxHashMap<(usize, usize), (Option<std::sync::Arc<Vec<[Vec3; 3]>>>, Option<std::sync::Arc<rustudio_render::skin::Base>>)> =
+        let mut meshes: rustc_hash::FxHashMap<(usize, usize), (Option<std::sync::Arc<Vec<[Vec3; 3]>>>, Option<std::sync::Arc<roblox_editor_render::skin::Base>>)> =
             rustc_hash::FxHashMap::default();
         for r in refs {
             let Some(sp) = self.game.scene.get(*r) else {
@@ -4951,7 +4951,7 @@ impl Editor {
             let (asset, skin) = match &sp.mesh_asset {
                 Some(a) => meshes
                     .entry((a.id.as_ptr() as usize, a.id.len()))
-                    .or_insert_with(|| (rustudio_core::assets::mesh_triangles(&a.id), rustudio_render::skin::cached_base(&a.id)))
+                    .or_insert_with(|| (roblox_editor_core::assets::mesh_triangles(&a.id), roblox_editor_render::skin::cached_base(&a.id)))
                     .clone(),
                 None => (None, None),
             };
@@ -4980,10 +4980,10 @@ impl Editor {
         let mut cache = self.outline_cache.borrow_mut();
         let cache = &mut *cache;
         if reuse {
-            let _hit_scope = rustudio_core::bench::scope("ol_hit_lookup");
+            let _hit_scope = roblox_editor_core::bench::scope("ol_hit_lookup");
             if let Some(i) = cache.entries.iter().position(|e| e.0 == key) {
                 drop(_hit_scope);
-                let _s = rustudio_core::bench::scope("ol_hit_replay");
+                let _s = roblox_editor_core::bench::scope("ol_hit_replay");
                 let mut e = cache.entries.remove(i);
                 painter.extend(e.1.iter().map(|edge| egui::Shape::line_segment(*edge, stroke)));
                 e.2 = quick;
@@ -4991,7 +4991,7 @@ impl Editor {
                 return;
             }
         }
-        let _mask_scope = rustudio_core::bench::scope("ol_mask");
+        let _mask_scope = roblox_editor_core::bench::scope("ol_mask");
         // What gets rasterized: each part's triangles, skipping parts wholly
         // outside the view (every triangle would be rejected on its own).
         let mut jobs: Vec<OutlineJob> = Vec::with_capacity(sources.len());
@@ -4999,11 +4999,11 @@ impl Editor {
             // A skinned mesh: its deformed triangles (Studio's selection
             // box and Highlight trace the drawn shape). Only a mesh with a
             // parsed skinning base can have them (posed_triangles).
-            let posed = sp.mesh_asset.as_ref().filter(|_| *skinned).and_then(|a| rustudio_render::skin::posed_triangles(&self.game.doc, *r, &a.id));
+            let posed = sp.mesh_asset.as_ref().filter(|_| *skinned).and_then(|a| roblox_editor_render::skin::posed_triangles(&self.game.doc, *r, &a.id));
             let (bounds, tris) = match posed {
                 Some(v) => (triangle_bounds(&v), std::sync::Arc::new(IndexedTris::unshared(&v))),
                 None => {
-                    let t = asset.as_deref().map(Vec::as_slice).unwrap_or_else(|| rustudio_render::render::outline_triangles(d.mesh));
+                    let t = asset.as_deref().map(Vec::as_slice).unwrap_or_else(|| roblox_editor_render::render::outline_triangles(d.mesh));
                     let e = cache.bounds
                         .entry((t.as_ptr() as usize, t.len()))
                         .or_insert_with(|| (triangle_bounds(t), std::sync::Arc::new(IndexedTris::new(t)), asset.clone()));
@@ -5086,7 +5086,7 @@ impl Editor {
     /// `SurfaceLight`) for selected lights when `Studio["Show Light Guides"]` is
     /// enabled and Roblox's `LightGuides.rbxm` built-in plugin is not running.
     pub(crate) fn append_light_guide_lines(&self, lines: &mut Vec<LineVertex>) {
-        use rustudio_core::doc::{self, enum_u32, f32_of, vec3_of, xform_of};
+        use roblox_editor_core::doc::{self, enum_u32, f32_of, vec3_of, xform_of};
 
         if !crate::studio_settings::flag("Studio", "Show Light Guides", true)
             || self.roblox_builtin_running("LightGuides")
@@ -5143,7 +5143,7 @@ impl Editor {
                     .unwrap_or(Vec3::ONE);
                 (xf.pos, xf.rot, sz)
             } else if doc::is_a(hcls.as_str(), "Attachment") {
-                let Some(xf) = rustudio_core::attachment::world(doc, host, true) else { continue };
+                let Some(xf) = roblox_editor_core::attachment::world(doc, host, true) else { continue };
                 (xf.pos, xf.rot, Vec3::ZERO)
             } else {
                 continue;
@@ -5281,7 +5281,7 @@ impl Editor {
     /// Appends wireframe BlastRadius spheres for selected `Explosion` instances
     /// in Studio.
     pub(crate) fn append_explosion_guide_lines(&self, lines: &mut Vec<LineVertex>) {
-        use rustudio_core::doc::{f32_of, vec3_of};
+        use roblox_editor_core::doc::{f32_of, vec3_of};
         let doc = &self.game.doc;
         let push_circle = |lines: &mut Vec<LineVertex>, center: Vec3, u: Vec3, v: Vec3, r: f32, segs: usize, color: [f32; 4]| {
             if r <= 1e-4 {
@@ -5379,7 +5379,7 @@ impl Editor {
     /// Keeps `self.visible_attachments` up to date with `self.game.doc`,
     /// preserving the cache across camera-only journal marks.
     fn sync_visible_attachments(&mut self) {
-        use rustudio_core::doc;
+        use roblox_editor_core::doc;
         let doc = &self.game.doc;
         let tree_key = (doc.id, doc.place_tree_revision);
         let prop_key = (doc.id, doc.journal_end());
@@ -5449,10 +5449,10 @@ impl Editor {
     /// `self.game.extra_adorn`, and updates `self.adorn_picks` for single-click
     /// 3D viewport picking and `RefPick`.
     pub(crate) fn collect_attachment_gizmos(&mut self) {
-        use rustudio_core::doc::{self, enum_u32, f32_of, vec3_of, xform_of};
-        use rustudio_render::adorn::{self, ConstraintVizParams};
+        use roblox_editor_core::doc::{self, enum_u32, f32_of, vec3_of, xform_of};
+        use roblox_editor_render::adorn::{self, ConstraintVizParams};
 
-        let _p = rustudio_core::bench::scope("vp_attachment_gizmos");
+        let _p = roblox_editor_core::bench::scope("vp_attachment_gizmos");
         self.adorn_picks.clear();
         let on_top = self.draw_constraints_on_top;
         let show_details = self.show_constraint_details;
@@ -5475,7 +5475,7 @@ impl Editor {
                 if doc.class_of(r).as_deref() != Some("Attachment") || !drawn_atts.insert(r) {
                     continue;
                 }
-                if let Some(xf) = rustudio_core::attachment::world(doc, r, true) {
+                if let Some(xf) = roblox_editor_core::attachment::world(doc, r, true) {
                     for mut d in adorn::attachment_gizmo_draws(xf) {
                         d.always_on_top = on_top;
                         draws.push(d);
@@ -5497,7 +5497,7 @@ impl Editor {
                 if !drawn_atts.insert(r) {
                     continue;
                 }
-                if let Some(xf) = rustudio_core::attachment::world(doc, r, true) {
+                if let Some(xf) = roblox_editor_core::attachment::world(doc, r, true) {
                     if show_details {
                         for mut d in adorn::attachment_gizmo_draws(xf) {
                             d.always_on_top = on_top;
@@ -5544,7 +5544,7 @@ impl Editor {
                 if !visible {
                     continue;
                 }
-                let Some(xf) = rustudio_core::attachment::world(doc, r, true) else {
+                let Some(xf) = roblox_editor_core::attachment::world(doc, r, true) else {
                     continue;
                 };
                 let child_positions: Vec<Vec3> = doc
@@ -5555,7 +5555,7 @@ impl Editor {
                             .iter()
                             .copied()
                             .filter(|&c| doc.class_of(c).as_deref() == Some("Bone"))
-                            .filter_map(|c| rustudio_core::attachment::world(doc, c, true).map(|cx| cx.pos))
+                            .filter_map(|c| roblox_editor_core::attachment::world(doc, c, true).map(|cx| cx.pos))
                             .collect()
                     })
                     .unwrap_or_default();
@@ -5582,7 +5582,7 @@ impl Editor {
                 if !show_welds && !selected_set.contains(&r) {
                     continue;
                 }
-                let Some((p0, p1)) = rustudio_core::body::joint_parts(doc, r) else {
+                let Some((p0, p1)) = roblox_editor_core::body::joint_parts(doc, r) else {
                     continue;
                 };
                 let (pos0, pos1) = if doc.class_of(r).as_deref() == Some("RigidConstraint") {
@@ -5590,8 +5590,8 @@ impl Editor {
                         Some(Variant::Ref(x)) if x.is_some() => Some(x),
                         _ => None,
                     };
-                    let a0 = refp("Attachment0").and_then(|a| rustudio_core::attachment::world(doc, a, true));
-                    let a1 = refp("Attachment1").and_then(|a| rustudio_core::attachment::world(doc, a, true));
+                    let a0 = refp("Attachment0").and_then(|a| roblox_editor_core::attachment::world(doc, a, true));
+                    let a1 = refp("Attachment1").and_then(|a| roblox_editor_core::attachment::world(doc, a, true));
                     match (a0, a1) {
                         (Some(x0), Some(x1)) => (x0.pos, x1.pos),
                         _ => match (xform_of(doc, p0), xform_of(doc, p1)) {
@@ -5605,7 +5605,7 @@ impl Editor {
                         _ => continue,
                     }
                 };
-                let enabled = rustudio_core::body::joint_enabled(doc, r);
+                let enabled = roblox_editor_core::body::joint_enabled(doc, r);
                 let is_rigid = doc.class_of(r).as_deref() == Some("RigidConstraint");
                 draws.extend(adorn::weld_gizmo_draws(pos0, pos1, enabled, is_rigid, on_top));
                 picks.push(AdornPick::Segment {
@@ -5631,7 +5631,7 @@ impl Editor {
                 };
                 let class = class_u.as_str();
                 let (a0, a1) = if class == "NoCollisionConstraint" {
-                    let Some((p0, p1)) = rustudio_core::body::joint_parts(doc, r) else {
+                    let Some((p0, p1)) = roblox_editor_core::body::joint_parts(doc, r) else {
                         continue;
                     };
                     let (Some(x0), Some(x1)) = (xform_of(doc, p0), xform_of(doc, p1)) else {
@@ -5646,11 +5646,11 @@ impl Editor {
                     let Some(att0) = refp("Attachment0") else {
                         continue;
                     };
-                    let Some(x0) = rustudio_core::attachment::world(doc, att0, true) else {
+                    let Some(x0) = roblox_editor_core::attachment::world(doc, att0, true) else {
                         continue;
                     };
                     let x1 = refp("Attachment1")
-                        .and_then(|att1| rustudio_core::attachment::world(doc, att1, true));
+                        .and_then(|att1| roblox_editor_core::attachment::world(doc, att1, true));
                     (x0, x1)
                 };
 
@@ -5671,7 +5671,7 @@ impl Editor {
                     _ => d,
                 };
                 let enu = |k: &str, d: u32| enum_u32(doc.prop(r, k)).unwrap_or(d);
-                let enabled = rustudio_core::body::joint_enabled(doc, r);
+                let enabled = roblox_editor_core::body::joint_enabled(doc, r);
 
                 let length = if class == "RopeConstraint" && flag("WinchEnabled", false) {
                     num("WinchTarget", num("Length", 5.0))
@@ -5796,7 +5796,7 @@ impl Editor {
     /// reuses the scratch buffer so dragging 1 px without crossing a target
     /// never reallocates or invalidates downstream selection caches.
     fn marquee_pick_live(&mut self, rect: Rect, area: Rect) {
-        let _p = rustudio_core::bench::scope("marquee_pick");
+        let _p = roblox_editor_core::bench::scope("marquee_pick");
         let vp_rel = self.game.cam.view_proj_rel(rect);
         let cam_pos_d = self.game.cam.pos_d();
         let view_proj_key = self.game.cam.view_proj(rect);
@@ -5835,7 +5835,7 @@ impl Editor {
     /// camera and the box's corners (the same as projecting inside the box,
     /// in front of the camera). Added to the base selection (Shift / Ctrl).
     fn marquee_pick(&mut self, rect: Rect, area: Rect) -> Vec<Ref> {
-        let _p = rustudio_core::bench::scope("marquee_pick");
+        let _p = roblox_editor_core::bench::scope("marquee_pick");
         let vp_rel = self.game.cam.view_proj_rel(rect);
         let cam_pos_d = self.game.cam.pos_d();
         let view_proj_key = self.game.cam.view_proj(rect);
@@ -5943,14 +5943,14 @@ impl Editor {
     }
 
     fn collect_marquee_centres(&mut self) -> Vec<(Ref, Vec3)> {
-        let _p = rustudio_core::bench::scope("marquee_centres");
+        let _p = roblox_editor_core::bench::scope("marquee_centres");
         self.sync_visible_attachments();
         let doc = &self.game.doc;
         let dom = &doc.dom;
         let stop = doc.default_parent();
         let root = dom.root_ref();
-        let k_locked = rustudio_core::doc::key("Locked");
-        let k_visible = rustudio_core::doc::key("Visible");
+        let k_locked = roblox_editor_core::doc::key("Locked");
+        let k_visible = roblox_editor_core::doc::key("Visible");
 
         // Memoize parent -> outermost Model below Workspace so parts sharing a
         // Model or Folder never re-walk their ancestor chain.
@@ -6017,7 +6017,7 @@ impl Editor {
             &self.visible_attachments.visible_attachments
         };
         for &r in att_list {
-            if let Some(xf) = rustudio_core::attachment::world(doc, r, true) {
+            if let Some(xf) = roblox_editor_core::attachment::world(doc, r, true) {
                 targets.push((r, xf.pos));
             }
         }
@@ -6030,7 +6030,7 @@ impl Editor {
                     continue;
                 }
             }
-            if let Some(xf) = rustudio_core::attachment::world(doc, r, true) {
+            if let Some(xf) = roblox_editor_core::attachment::world(doc, r, true) {
                 targets.push((r, xf.pos));
             }
         }
@@ -6038,7 +6038,7 @@ impl Editor {
     }
 
     pub(crate) fn view_selector_rect(&self, ctx: &egui::Context, rect: Rect) -> Rect {
-        if rustudio_core::rustudio_settings::mobile_ui() {
+        if roblox_editor_core::roblox_editor_settings::mobile_ui() {
             if self.device_sim.shown && self.game.device.is_some() {
                 let sz = (rect.width().min(rect.height()) * 0.22).clamp(44.0, 68.0);
                 return Rect::from_min_size(egui::pos2(rect.right() - sz - 8.0, rect.top() + 8.0), Vec2::splat(sz));
@@ -6062,7 +6062,7 @@ impl Editor {
             if let Some(w) = self.mobile_ui.layout.widget("view_cube") {
                 let pl = w.placement(portrait);
                 let base_sz = match w.kind {
-                    rustudio_core::mobile_layout::WidgetKind::ViewCube { size } => size,
+                    roblox_editor_core::mobile_layout::WidgetKind::ViewCube { size } => size,
                     _ => 84.0,
                 };
                 let sz = (base_sz * pl.scale * if portrait { 0.90 } else { 1.0 }).clamp(52.0, 128.0);
@@ -6093,7 +6093,7 @@ impl Editor {
         {
             return;
         }
-        if rustudio_core::rustudio_settings::mobile_ui() {
+        if roblox_editor_core::roblox_editor_settings::mobile_ui() {
             if self.mobile_chrome_hidden()
                 || (!self.mobile_ui.customize_mode && self.mobile_ui.hud_hide_eased() >= 0.995)
             {
@@ -6125,10 +6125,10 @@ impl Editor {
             .input(|i| i.pointer.hover_pos().or_else(|| i.pointer.interact_pos()))
             .filter(|p| !self.plugin_ui.core_gui_at(*p));
         let selector_bytes = |id: &str| -> Option<Vec<u8>> {
-            if let Some(b) = rustudio_core::assets::read_local_bytes(id, None) {
+            if let Some(b) = roblox_editor_core::assets::read_local_bytes(id, None) {
                 return Some(b.as_ref().clone());
             }
-            let root = rustudio_core::assets::content_dir().canonicalize().ok()?;
+            let root = roblox_editor_core::assets::content_dir().canonicalize().ok()?;
             let p = root.parent()?.join("StudioContent").join(id.strip_prefix("rbxasset://")?);
             std::fs::read(p).ok()
         };
@@ -6144,12 +6144,12 @@ impl Editor {
         }
         // Render the shipped rounded mesh once. Backface culling prevents
         // translucent rear surfaces and overlapping guessed face fills.
-        static SELECTOR: std::sync::OnceLock<rustudio_core::mesh::MeshData> = std::sync::OnceLock::new();
+        static SELECTOR: std::sync::OnceLock<roblox_editor_core::mesh::MeshData> = std::sync::OnceLock::new();
         // An existing content download can gain the selector while this
         // editor is running. Only cache a mesh after a successful read.
         if SELECTOR.get().is_none() {
             if let Some(geometry) = selector_bytes("rbxasset://models/ViewSelector/Basic.mesh")
-                .and_then(|bytes| rustudio_core::mesh::parse(&bytes).ok())
+                .and_then(|bytes| roblox_editor_core::mesh::parse(&bytes).ok())
             {
                 let _ = SELECTOR.set(geometry);
             }
@@ -6259,8 +6259,8 @@ impl Editor {
                 (Vec2::new(0.0,40.0), -self.game.cam.up())] {
                 let c=center+offset;
                 let d=offset.normalized(); let t=Vec2::new(-d.y,d.x);
-                let hit_sz = if rustudio_core::rustudio_settings::mobile_ui()
-                    || rustudio_core::rustudio_settings::touch_device()
+                let hit_sz = if roblox_editor_core::roblox_editor_settings::mobile_ui()
+                    || roblox_editor_core::roblox_editor_settings::touch_device()
                 {
                     24.0
                 } else {
@@ -6656,7 +6656,7 @@ struct SelectorPrep {
     faces: [Vec<SelectorFaceTri>; 6],
 }
 
-fn selector_prep(geometry: &'static rustudio_core::mesh::MeshData) -> &'static SelectorPrep {
+fn selector_prep(geometry: &'static roblox_editor_core::mesh::MeshData) -> &'static SelectorPrep {
     static PREP: std::sync::OnceLock<SelectorPrep> = std::sync::OnceLock::new();
     PREP.get_or_init(|| {
         let mut body = Vec::new();
@@ -6700,7 +6700,7 @@ struct PartSig {
     pos: [u32; 3],
     rot: [[u32; 3]; 3],
     size: [u32; 3],
-    mesh: rustudio_render::render::MeshKind,
+    mesh: roblox_editor_render::render::MeshKind,
     /// The loaded mesh / skinning base (their allocation: a new download is a new one).
     asset: usize,
     skin: usize,
@@ -6738,7 +6738,7 @@ impl Editor {
             scene: (self.game.scene.doc_id, self.game.scene.parts.len()),
             // (no renderer: no draws to differ)
             items: self.game.renderer.as_ref().map_or(u64::MAX, |r| r.items_generation()),
-            meshes: rustudio_core::assets::mesh_generation(),
+            meshes: roblox_editor_core::assets::mesh_generation(),
         }
     }
 }
@@ -6800,7 +6800,7 @@ fn outline_thread_count(triangles: usize) -> usize {
 fn visible_outline_edges(
     rect: Rect, vp_rel: Mat4, eye_d: glam::DVec3, prepared: &mut PreparedOutline, main: &mut MaskScratch, extra: &mut Vec<MaskScratch>,
 ) -> Vec<[Pos2; 2]> {
-    let scope = rustudio_core::bench::scope("ol_prepared_cull");
+    let scope = roblox_editor_core::bench::scope("ol_prepared_cull");
     let eye = eye_d.as_vec3();
     let eye_key = eye.to_array().map(f32::to_bits);
     if prepared.sorted_from != Some(eye_key) {
@@ -6859,7 +6859,7 @@ impl IndexedTris {
 /// deltas, summed after: the union (coverage > 0), and so the edges and
 /// their order, are the same as on one thread.
 fn union_edges(rect: Rect, vp_rel: Mat4, eye_d: glam::DVec3, jobs: &[impl std::borrow::Borrow<OutlineJob> + Sync], main: &mut MaskScratch, extra: &mut Vec<MaskScratch>, threads: usize) -> Vec<[Pos2; 2]> {
-    let _mask_scope = rustudio_core::bench::scope("ol_raster");
+    let _mask_scope = roblox_editor_core::bench::scope("ol_raster");
     // One job: its triangles, unless every row it could touch is covered
     // already (its triangles would each skip those rows: SilhouetteMask::triangle).
     let draw = |mask: &mut SilhouetteMask<'_>, clip: &mut Vec<glam::Vec4>, (tris, xf, size): &OutlineJob| {
@@ -6920,7 +6920,7 @@ fn union_edges(rect: Rect, vp_rel: Mat4, eye_d: glam::DVec3, jobs: &[impl std::b
             let boxes: Vec<_> = handles.into_iter().map(|h| h.join().unwrap_or((usize::MAX, 0, usize::MAX, 0))).collect();
             (m, boxes)
         });
-        let _merge = rustudio_core::bench::scope("ol_merge");
+        let _merge = roblox_editor_core::bench::scope("ol_merge");
         let stride = mask.width + 1;
         for (scratch, &(x0, x1, y0, y1)) in extra.iter_mut().zip(&boxes) {
             if x0 > x1 || y0 >= y1 {
@@ -6942,7 +6942,7 @@ fn union_edges(rect: Rect, vp_rel: Mat4, eye_d: glam::DVec3, jobs: &[impl std::b
         mask
     };
     drop(_mask_scope);
-    let _edges_scope = rustudio_core::bench::scope("ol_edges");
+    let _edges_scope = roblox_editor_core::bench::scope("ol_edges");
     mask.edges()
 }
 
@@ -6985,11 +6985,11 @@ const OUTLINE_PARALLEL_TRIANGLES: usize = 20_000;
 /// At most this many (a low-end laptop has four cores; the main thread is one).
 const OUTLINE_THREADS: usize = 4;
 
-/// OUTLINE_THREADS, or RUSTUDIO_OUTLINE_THREADS (1..=16, for measuring).
+/// OUTLINE_THREADS, or ROBLOX_EDITOR_OUTLINE_THREADS (1..=16, for measuring).
 fn outline_threads() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| {
-        std::env::var("RUSTUDIO_OUTLINE_THREADS").ok().and_then(|v| v.parse().ok()).map_or(OUTLINE_THREADS, |n: usize| n.clamp(1, 16))
+        std::env::var("ROBLOX_EDITOR_OUTLINE_THREADS").ok().and_then(|v| v.parse().ok()).map_or(OUTLINE_THREADS, |n: usize| n.clamp(1, 16))
     })
 }
 
@@ -7440,7 +7440,7 @@ mod outline_tests {
     fn skipped_parts_draw_nothing() {
         let mut seed = 5u64;
         let (mut scratch, mut extra) = (MaskScratch::default(), Vec::new());
-        let cube = rustudio_render::render::outline_triangles(rustudio_render::render::MeshKind::Block);
+        let cube = roblox_editor_render::render::outline_triangles(roblox_editor_render::render::MeshKind::Block);
         let rect = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(952.0, 569.0));
         let (mut skipped, mut drawn) = (0, 0);
         for _ in 0..4000 {
@@ -7491,7 +7491,7 @@ mod outline_tests {
         let rect = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(952.0, 569.0));
         let vp = Mat4::perspective_rh(1.2, rect.width() / rect.height(), 0.1, 1000.0)
             * Mat4::look_at_rh(Vec3::new(0.0, 5.0, 60.0), Vec3::new(0.0, -10.0, 0.0), Vec3::Y);
-        let cube = rustudio_render::render::outline_triangles(rustudio_render::render::MeshKind::Block);
+        let cube = roblox_editor_render::render::outline_triangles(roblox_editor_render::render::MeshKind::Block);
         let ground = IndexedTris::new(cube);
         let mut scratch = MaskScratch::default();
         let mut mask = SilhouetteMask::new(rect, &mut scratch);
@@ -7516,7 +7516,7 @@ mod outline_tests {
         let mut seed = 11u64;
         let (mut one, mut one_extra) = (MaskScratch::default(), Vec::new());
         let (mut many, mut many_extra) = (MaskScratch::default(), Vec::new());
-        let cube = rustudio_render::render::outline_triangles(rustudio_render::render::MeshKind::Block);
+        let cube = roblox_editor_render::render::outline_triangles(roblox_editor_render::render::MeshKind::Block);
         let mut with_edges = 0;
         for case in 0..40 {
             let rect = match case % 3 {
@@ -7724,16 +7724,16 @@ pub(crate) mod gizmo_tests {
         assert!((u_multi[0].2.y - 2.70).abs() < 1e-4, "got {:?}", u_multi[0].2);
     }
 
-    fn scale_test_editor(size: Vec3, pos: Vec3) -> (crate::app::RustudioApp, Ref, Rect) {
+    fn scale_test_editor(size: Vec3, pos: Vec3) -> (crate::app::RobloxEditorApp, Ref, Rect) {
         let ctx = egui::Context::default();
         let mut harness = crate::app::Harness::test_empty();
         harness.no_plugins = true;
         harness.no_addons = true;
-        let mut app = crate::app::RustudioApp::new_in(&ctx, None, None, None, harness, false);
+        let mut app = crate::app::RobloxEditorApp::new_in(&ctx, None, None, None, harness, false);
         let ed = &mut app.ed;
-        ed.game.doc = rustudio_core::doc::Document::new_place();
-        ed.game.scene = rustudio_render::scene::Scene::default();
-        ed.game.cam = rustudio_render::camera::Camera::default();
+        ed.game.doc = roblox_editor_core::doc::Document::new_place();
+        ed.game.scene = roblox_editor_render::scene::Scene::default();
+        ed.game.cam = roblox_editor_render::camera::Camera::default();
         ed.game.cam.pos = Vec3::new(0.0, 4.0, 20.0);
         ed.game.cam.yaw = 0.0;
         ed.game.cam.pitch = 0.0;
@@ -7744,7 +7744,7 @@ pub(crate) mod gizmo_tests {
         let ws = ed.game.doc.workspace().unwrap();
         let r = ed.game.doc.insert(
             ws,
-            rustudio_core::doc::new_part("ScalePart", 1, pos, size, [160, 160, 160]),
+            roblox_editor_core::doc::new_part("ScalePart", 1, pos, size, [160, 160, 160]),
         );
         ed.select(vec![r]);
         ed.game.scene.sync(&mut ed.game.doc);
@@ -7761,7 +7761,7 @@ pub(crate) mod gizmo_tests {
         let Variant::CFrame(cf) = inst.properties.get(&ustr("CFrame")).unwrap() else {
             panic!("missing CFrame");
         };
-        (rustudio_core::math::v3(*s), Xform::from_cframe(cf).pos)
+        (roblox_editor_core::math::v3(*s), Xform::from_cframe(cf).pos)
     }
 
     #[test]
@@ -7846,7 +7846,7 @@ pub(crate) mod gizmo_tests {
         let ws = ed.game.doc.workspace().unwrap();
         ed.game.doc.insert(
             ws,
-            rustudio_core::doc::new_part("Wall", 1, Vec3::new(5.0, 4.0, 0.0), Vec3::new(2.0, 10.0, 10.0), [120, 120, 120]),
+            roblox_editor_core::doc::new_part("Wall", 1, Vec3::new(5.0, 4.0, 0.0), Vec3::new(2.0, 10.0, 10.0), [120, 120, 120]),
         );
         ed.game.scene.sync(&mut ed.game.doc);
         ed.collisions = true;
@@ -7869,12 +7869,12 @@ pub(crate) mod gizmo_tests {
     #[test]
     fn custom_transform_gizmos_follow_settings() {
         // Isolate global settings from other viewport tests running in parallel.
-        const CHILD: &str = "RUSTUDIO_TEST_CUSTOM_GIZMOS";
+        const CHILD: &str = "ROBLOX_EDITOR_TEST_CUSTOM_GIZMOS";
         if std::env::var_os(CHILD).is_none() {
             let status = std::process::Command::new(std::env::current_exe().unwrap())
                 .arg("custom_transform_gizmos_follow_settings")
                 .env(CHILD, "1")
-                .env_remove("RUSTUDIO_STUDIO_SETTINGS")
+                .env_remove("ROBLOX_EDITOR_STUDIO_SETTINGS")
                 .status().unwrap();
             assert!(status.success());
             return;
@@ -8143,8 +8143,8 @@ pub(crate) mod gizmo_tests {
         use rbx_dom_weak::types::{ContentId, Vector3};
         let (mut app, _, _) = scale_test_editor(Vec3::ONE, Vec3::splat(100.0));
         let game = &mut app.ed.game;
-        let id = "rbxtemp://rustudio/test/mesh-pick-initial-size";
-        rustudio_core::assets::register_generated(id,
+        let id = "rbxtemp://roblox-editor/test/mesh-pick-initial-size";
+        roblox_editor_core::assets::register_generated(id,
             b"version 1.01\n1\n[0,1,0][0,0,1][0,0,0][2,1,0][0,0,1][1,0,0][0,3,1][0,0,1][0,1,0]".to_vec());
         let r = game.doc.insert(
             game.doc.workspace().unwrap(),
@@ -8155,7 +8155,7 @@ pub(crate) mod gizmo_tests {
         );
         game.scene.sync(&mut game.doc);
         let sp = game.scene.get(r).unwrap();
-        let ray = |x| rustudio_core::math::Ray {
+        let ray = |x| roblox_editor_core::math::Ray {
             origin: sp.xf.pos + Vec3::new(x, -0.5, 5.0), dir: -Vec3::Z,
         };
         // The mesh spans [-1,1] along X, the nominal part spans [-2,2].
@@ -8164,7 +8164,7 @@ pub(crate) mod gizmo_tests {
         assert!(ray_scene_part(&game.doc, &ray(-1.5), sp).is_none());
         assert!(ray_scene_part(&game.doc, &ray(-0.5), sp).is_some());
         assert!(ray_scene_part_for_pick(&game.doc, &ray(-1.5), sp, Some(&ctx)).is_none());
-        rustudio_core::assets::unregister_generated(id);
+        roblox_editor_core::assets::unregister_generated(id);
     }
 
     #[test]
@@ -8220,11 +8220,11 @@ pub(crate) mod gizmo_tests {
         let model = ed.game.doc.insert(ws, rbx_dom_weak::InstanceBuilder::new("Model").with_name("House"));
         let p1 = ed.game.doc.insert(
             model,
-            rustudio_core::doc::new_part("Wall1", 1, pos, Vec3::new(4.0, 4.0, 4.0), [180, 180, 180]),
+            roblox_editor_core::doc::new_part("Wall1", 1, pos, Vec3::new(4.0, 4.0, 4.0), [180, 180, 180]),
         );
         let p2 = ed.game.doc.insert(
             model,
-            rustudio_core::doc::new_part("Wall2", 1, Vec3::new(6.0, 2.0, 0.0), Vec3::new(4.0, 4.0, 4.0), [180, 180, 180]),
+            roblox_editor_core::doc::new_part("Wall2", 1, Vec3::new(6.0, 2.0, 0.0), Vec3::new(4.0, 4.0, 4.0), [180, 180, 180]),
         );
         ed.game.scene.sync(&mut ed.game.doc);
         let pt = ed.game.cam.project(rect, pos).unwrap();
@@ -8319,7 +8319,7 @@ pub(crate) mod gizmo_tests {
 
         // 3) Clamping when pushing both blue handles inward past MIN_PART_SIZE.
         let out = gizmo_updates_pair(&d, h_neg_z, -10.0, -10.0, false, false);
-        assert!((out[0].2.z - rustudio_core::mech::MIN_PART_SIZE).abs() < 1e-4);
+        assert!((out[0].2.z - roblox_editor_core::mech::MIN_PART_SIZE).abs() < 1e-4);
 
         let out = gizmo_updates_pair(&d, h_neg_z, 1500.0, 1500.0, false, false);
         assert_eq!(out[0].2.z, 2048.0);
@@ -8355,8 +8355,8 @@ pub(crate) mod gizmo_tests {
 
         // Pinching way down respects MIN_PART_SIZE without inverting.
         let tiny = pinch_scale_updates(&parts, Vec3::ZERO, 0.0001);
-        assert!(tiny[0].2.min_element() >= rustudio_core::mech::MIN_PART_SIZE - 1e-5);
-        assert!(tiny[1].2.min_element() >= rustudio_core::mech::MIN_PART_SIZE - 1e-5);
+        assert!(tiny[0].2.min_element() >= roblox_editor_core::mech::MIN_PART_SIZE - 1e-5);
+        assert!(tiny[1].2.min_element() >= roblox_editor_core::mech::MIN_PART_SIZE - 1e-5);
     }
 
     #[test]
@@ -8366,12 +8366,12 @@ pub(crate) mod gizmo_tests {
         let ws = ed.game.doc.workspace().unwrap();
         let inner = ed.game.doc.insert(
             ws,
-            rustudio_core::doc::new_part("Inner", 1, Vec3::new(0.0, 0.0, -8.0), Vec3::splat(2.0), [200, 80, 80]),
+            roblox_editor_core::doc::new_part("Inner", 1, Vec3::new(0.0, 0.0, -8.0), Vec3::splat(2.0), [200, 80, 80]),
         );
         // A second enclosing part that the camera is also inside, to test nested shells.
         let _mid = ed.game.doc.insert(
             ws,
-            rustudio_core::doc::new_part("Mid", 1, Vec3::ZERO, Vec3::splat(24.0), [80, 200, 80]),
+            roblox_editor_core::doc::new_part("Mid", 1, Vec3::ZERO, Vec3::splat(24.0), [80, 200, 80]),
         );
         ed.game.scene.sync(&mut ed.game.doc);
 
@@ -8478,13 +8478,13 @@ pub(crate) mod gizmo_tests {
         // the readout amount to -(4.0 - MIN_PART_SIZE) = -3.999.
         ed.update_drag_with_modifiers(rect, p_past_min, false, false, false);
         let clamped_amount = ed.drag.as_ref().unwrap().amount;
-        let expected_min = -(orig_size.x - rustudio_core::mech::MIN_PART_SIZE);
+        let expected_min = -(orig_size.x - roblox_editor_core::mech::MIN_PART_SIZE);
         assert!(
             (clamped_amount - expected_min).abs() < 1e-4,
             "expected {expected_min}, got {clamped_amount}"
         );
         let (s, _) = part_size_pos(ed, r);
-        assert!((s.x - rustudio_core::mech::MIN_PART_SIZE).abs() < 1e-4);
+        assert!((s.x - roblox_editor_core::mech::MIN_PART_SIZE).abs() < 1e-4);
     }
 
     #[test]
@@ -8494,7 +8494,7 @@ pub(crate) mod gizmo_tests {
         let ws = ed.game.doc.workspace().unwrap();
         let _neighbor = ed.game.doc.insert(
             ws,
-            rustudio_core::doc::new_part("Neighbor", 1, Vec3::new(3.0, 4.0, 0.0), Vec3::new(2.0, 2.0, 2.0), [120, 120, 120]),
+            roblox_editor_core::doc::new_part("Neighbor", 1, Vec3::new(3.0, 4.0, 0.0), Vec3::new(2.0, 2.0, 2.0), [120, 120, 120]),
         );
         ed.game.scene.sync(&mut ed.game.doc);
         ed.game.snap_move = true;
@@ -8562,7 +8562,7 @@ pub(crate) mod gizmo_tests {
         let ws = ed.game.doc.workspace().unwrap();
         let _base = ed.game.doc.insert(
             ws,
-            rustudio_core::doc::new_part("Baseplate", 1, Vec3::new(0.0, -8.0, 0.0), Vec3::new(512.0, 16.0, 512.0), [99, 95, 98]),
+            roblox_editor_core::doc::new_part("Baseplate", 1, Vec3::new(0.0, -8.0, 0.0), Vec3::new(512.0, 16.0, 512.0), [99, 95, 98]),
         );
         ed.game.scene.sync(&mut ed.game.doc);
         ed.game.cam.pos = Vec3::new(0.0, 4.0, 16.0);
@@ -8602,7 +8602,7 @@ pub(crate) mod gizmo_tests {
         let ws = ed.game.doc.workspace().unwrap();
         let _wall = ed.game.doc.insert(
             ws,
-            rustudio_core::doc::new_part("Wall", 1, Vec3::new(10.0, 4.0, 0.0), Vec3::new(2.0, 6.0, 6.0), [140, 140, 140]),
+            roblox_editor_core::doc::new_part("Wall", 1, Vec3::new(10.0, 4.0, 0.0), Vec3::new(2.0, 6.0, 6.0), [140, 140, 140]),
         );
         ed.game.scene.sync(&mut ed.game.doc);
         ed.game.cam.pos = Vec3::new(5.0, 4.0, 24.0);
@@ -8696,11 +8696,11 @@ pub(crate) mod gizmo_tests {
         let ws = ed.game.doc.workspace().unwrap();
         let old_partner = ed.game.doc.insert(
             ws,
-            rustudio_core::doc::new_part("OldPartner", 1, Vec3::new(-2.0, 4.0, 0.0), Vec3::splat(2.0), [120, 120, 120]),
+            roblox_editor_core::doc::new_part("OldPartner", 1, Vec3::new(-2.0, 4.0, 0.0), Vec3::splat(2.0), [120, 120, 120]),
         );
         let new_partner = ed.game.doc.insert(
             ws,
-            rustudio_core::doc::new_part("NewPartner", 1, Vec3::new(4.0, 4.0, 0.0), Vec3::splat(2.0), [120, 120, 120]),
+            roblox_editor_core::doc::new_part("NewPartner", 1, Vec3::new(4.0, 4.0, 0.0), Vec3::splat(2.0), [120, 120, 120]),
         );
         // Existing outsider Weld between `r` and `old_partner`.
         let old_weld = ed.game.doc.dom.insert(
@@ -8760,7 +8760,7 @@ pub(crate) mod gizmo_tests {
         let ws = ed.game.doc.workspace().unwrap();
         let crate_r = ed.game.doc.insert(
             ws,
-            rustudio_core::doc::new_part("Crate", 1, Vec3::new(3.0, 4.0, 0.0), Vec3::splat(2.0), [180, 140, 90]),
+            roblox_editor_core::doc::new_part("Crate", 1, Vec3::new(3.0, 4.0, 0.0), Vec3::splat(2.0), [180, 140, 90]),
         );
         ed.game.doc.set_prop_live(crate_r, ustr("Anchored"), Variant::Bool(false));
         ed.game.scene.sync(&mut ed.game.doc);
@@ -8795,13 +8795,13 @@ pub(crate) mod gizmo_tests {
         let ws = ed.game.doc.workspace().unwrap();
         let old: Vec<Ref> = ed.game.doc.dom.get_by_ref(ws).unwrap().children().to_vec();
         for c in old {
-            if ed.game.doc.class_of(c).is_some_and(|k| rustudio_core::doc::is_a(k.as_str(), "BasePart") && k.as_str() != "Terrain") {
+            if ed.game.doc.class_of(c).is_some_and(|k| roblox_editor_core::doc::is_a(k.as_str(), "BasePart") && k.as_str() != "Terrain") {
                 ed.game.doc.dom.destroy(c);
             }
         }
         // Camera looking down -Z from (0, 2, 20) toward (0, 2, 0).
         let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0));
-        ed.game.cam = rustudio_render::camera::Camera::default();
+        ed.game.cam = roblox_editor_render::camera::Camera::default();
         ed.game.cam.pos = Vec3::new(0.0, 2.0, 20.0);
         ed.game.cam.set_rotation(Mat3::IDENTITY);
         ed.game.cam.fov_deg = 70.0;
@@ -8809,7 +8809,7 @@ pub(crate) mod gizmo_tests {
         // Backing wall behind all shapes at z = -6 so empty-bbox clicks fall through to it.
         let back = ed.game.doc.insert(
             ws,
-            rustudio_core::doc::new_part("BackWall", 1, Vec3::new(0.0, 2.0, -6.0), Vec3::new(40.0, 20.0, 1.0), [120, 120, 120]),
+            roblox_editor_core::doc::new_part("BackWall", 1, Vec3::new(0.0, 2.0, -6.0), Vec3::new(40.0, 20.0, 1.0), [120, 120, 120]),
         );
 
         // CornerWedgePart at (0, 2, 0), size (4, 4, 4): apex is at (+2, +4, -2),
@@ -8846,14 +8846,14 @@ pub(crate) mod gizmo_tests {
         // Ball at (6, 2, 0), size (4, 4, 4): corner (7.8, 3.8, 0) is outside radius 2 sphere.
         let ball = ed.game.doc.insert(
             ws,
-            rustudio_core::doc::new_part("Ball", 0, Vec3::new(6.0, 2.0, 0.0), Vec3::splat(4.0), [200, 100, 100]),
+            roblox_editor_core::doc::new_part("Ball", 0, Vec3::new(6.0, 2.0, 0.0), Vec3::splat(4.0), [200, 100, 100]),
         );
 
         // Cylinder at (12, 2, 0), size (4, 4, 4) rotated 90° around Y so axis is along Z;
         // corner (13.8, 3.8, 0) is outside radius 2 cylinder.
         let cyl = ed.game.doc.insert(
             ws,
-            rustudio_core::doc::new_part("Cylinder", 2, Vec3::new(12.0, 2.0, 0.0), Vec3::splat(4.0), [100, 200, 100]),
+            roblox_editor_core::doc::new_part("Cylinder", 2, Vec3::new(12.0, 2.0, 0.0), Vec3::splat(4.0), [100, 200, 100]),
         );
         ed.game.doc.set_prop_live(
             cyl,
@@ -9408,7 +9408,7 @@ pub(crate) mod gizmo_tests {
         ed.start.visible = false;
         let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(746.0, 343.0));
         let ctx = egui::Context::default();
-        rustudio_engine::ti::install(&ctx);
+        roblox_editor_engine::ti::install(&ctx);
         ctx.set_zoom_factor(0.76);
         let mut time = 0.0_f64;
         let mut run_frame = |ed: &mut Editor, events: Vec<egui::Event>| {
@@ -9560,7 +9560,7 @@ pub(crate) mod gizmo_tests {
 
         let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(746.0, 343.0));
         let ctx = egui::Context::default();
-        rustudio_engine::ti::install(&ctx);
+        roblox_editor_engine::ti::install(&ctx);
         let mut time = 0.0_f64;
         let mut run_frame = |ed: &mut Editor, events: Vec<egui::Event>| {
             time += 0.016;
@@ -9688,7 +9688,7 @@ pub(crate) mod gizmo_tests {
 
         let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(844.0, 390.0));
         let ctx = egui::Context::default();
-        rustudio_engine::ti::install(&ctx);
+        roblox_editor_engine::ti::install(&ctx);
         let mut time = 0.0_f64;
         let mut run_frame = |ed: &mut Editor| {
             time += 0.016;
@@ -9724,7 +9724,7 @@ pub(crate) mod gizmo_tests {
         );
 
         // Switch to Server view -> full mobile editor HUD + fly pad + eye toggle appear.
-        ed.show_play_side(rustudio_engine::runtime::Side::Server);
+        ed.show_play_side(roblox_editor_engine::runtime::Side::Server);
         assert!(!ed.mobile_client_playing());
         assert!(ed.mobile_server_editor());
 
@@ -9751,11 +9751,11 @@ pub(crate) mod gizmo_tests {
             "Server view must render the bottom-right HUD eye toggle"
         );
         // Edit-only actions remain disabled while playing; live server tools stay enabled.
-        assert!(!ed.is_mobile_action_enabled(rustudio_core::mobile_layout::MobileAction::CustomizeUi));
-        assert!(!ed.is_mobile_action_enabled(rustudio_core::mobile_layout::MobileAction::DrawerAnim));
-        assert!(ed.is_mobile_action_enabled(rustudio_core::mobile_layout::MobileAction::ToolMove));
-        assert!(ed.is_mobile_action_enabled(rustudio_core::mobile_layout::MobileAction::DrawerExplorer));
-        assert!(ed.is_mobile_action_enabled(rustudio_core::mobile_layout::MobileAction::DrawerTerrain));
+        assert!(!ed.is_mobile_action_enabled(roblox_editor_core::mobile_layout::MobileAction::CustomizeUi));
+        assert!(!ed.is_mobile_action_enabled(roblox_editor_core::mobile_layout::MobileAction::DrawerAnim));
+        assert!(ed.is_mobile_action_enabled(roblox_editor_core::mobile_layout::MobileAction::ToolMove));
+        assert!(ed.is_mobile_action_enabled(roblox_editor_core::mobile_layout::MobileAction::DrawerExplorer));
+        assert!(ed.is_mobile_action_enabled(roblox_editor_core::mobile_layout::MobileAction::DrawerTerrain));
 
         // Hiding HUD via eye button in Server view keeps the Stop/Switch pill reachable.
         ed.mobile_ui.hud_hidden = true;
@@ -9777,16 +9777,16 @@ pub(crate) mod gizmo_tests {
     #[test]
     fn marquee_screen_grid_matches_bruteforce_across_models_attachments_and_camera_moves() {
         use rbx_dom_weak::InstanceBuilder;
-        use rustudio_core::math::rv3;
+        use roblox_editor_core::math::rv3;
 
         let ctx = egui::Context::default();
         let mut harness = crate::app::Harness::test_empty();
         harness.no_plugins = true;
         harness.no_addons = true;
-        let mut app = crate::app::RustudioApp::new_in(&ctx, None, None, None, harness, false);
+        let mut app = crate::app::RobloxEditorApp::new_in(&ctx, None, None, None, harness, false);
         let ed = &mut app.ed;
-        ed.game.doc = rustudio_core::doc::Document::new_place();
-        ed.game.scene = rustudio_render::scene::Scene::default();
+        ed.game.doc = roblox_editor_core::doc::Document::new_place();
+        ed.game.scene = roblox_editor_render::scene::Scene::default();
         let ws = ed.game.doc.workspace().unwrap();
         // Create loose parts (including locked + behind camera), a multi-part Model,
         // and visible / hidden Attachments.
@@ -9896,7 +9896,7 @@ pub(crate) mod gizmo_tests {
         if let Some(cam_ref) = ed.game.doc.dom.descendants_of(ws).find(|i| i.class == "Camera").map(|i| i.referent()) {
             ed.game.doc.set_prop_live(
                 cam_ref,
-                rustudio_core::doc::key("CFrame"),
+                roblox_editor_core::doc::key("CFrame"),
                 Variant::CFrame(rbx_dom_weak::types::CFrame::new(
                     rv3(Vec3::new(2.0, 28.0, 48.0)),
                     rbx_dom_weak::types::Matrix3::identity(),
@@ -9971,7 +9971,7 @@ pub(crate) mod gizmo_tests {
 
         let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(746.0, 343.0));
         let ctx = egui::Context::default();
-        rustudio_engine::ti::install(&ctx);
+        roblox_editor_engine::ti::install(&ctx);
         let mut time = 0.0_f64;
         let mut run_frame = |ed: &mut Editor, events: Vec<egui::Event>| {
             time += 0.016;
@@ -10436,8 +10436,8 @@ pub(crate) mod gizmo_tests {
     fn mobile_touch_look_works_during_exclusive_user_plugin_and_select_deactivates_it() {
         let _lock = PLUGIN_SHARE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         {
-            let _ch = rustudio_engine::gui::share_channel(1);
-            rustudio_engine::gui::share().mouse_edges.clear();
+            let _ch = roblox_editor_engine::gui::share_channel(1);
+            roblox_editor_engine::gui::share().mouse_edges.clear();
         }
         struct MobileUiGuard(Option<bool>);
         impl Drop for MobileUiGuard {
@@ -10534,8 +10534,8 @@ pub(crate) mod gizmo_tests {
     fn mobile_touch_arc_handles_drag_and_stale_handle_press_recovery() {
         let _lock = PLUGIN_SHARE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         {
-            let _ch = rustudio_engine::gui::share_channel(1);
-            rustudio_engine::gui::share().mouse_edges.clear();
+            let _ch = roblox_editor_engine::gui::share_channel(1);
+            roblox_editor_engine::gui::share().mouse_edges.clear();
         }
         struct MobileUiGuard(Option<bool>);
         impl Drop for MobileUiGuard {
@@ -10725,7 +10725,7 @@ pub(crate) mod gizmo_tests {
             .plugins
             .take_log()
             .into_iter()
-            .filter(|(lvl, _)| *lvl == rustudio_core::log::Level::Error)
+            .filter(|(lvl, _)| *lvl == roblox_editor_core::log::Level::Error)
             .collect();
         assert!(errs.is_empty(), "unexpected plugin errors: {errs:?}");
     }

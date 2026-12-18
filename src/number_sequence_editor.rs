@@ -21,7 +21,7 @@
 
 use egui::{Color32, CornerRadius, CursorIcon, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
 use rbx_dom_weak::types::{NumberSequence, NumberSequenceKeypoint, Ref, Variant};
-use rustudio_engine::theme;
+use roblox_editor_engine::theme;
 
 use crate::properties::fmt_num;
 
@@ -680,7 +680,7 @@ impl NumberSequenceEditor {
         let had_edit_field = self.edit_field.is_some();
 
         let pal = Palette::current();
-        let mobile = rustudio_core::rustudio_settings::mobile_ui();
+        let mobile = roblox_editor_core::roblox_editor_settings::mobile_ui();
         let screen = ctx.content_rect();
         let avail_screen = (screen.size() - Vec2::new(16.0, 24.0)).max(Vec2::new(280.0, 240.0));
         let mobile_portrait = mobile && screen.width() < 520.0;
@@ -1454,7 +1454,7 @@ impl NumberSequenceEditor {
         let kp = self.keypoints[idx];
         let x = self.time_to_x(plot, kp.time);
         let cy = self.value_to_y(plot, kp.value);
-        let min_off = if rustudio_core::rustudio_settings::mobile_ui() {
+        let min_off = if roblox_editor_core::roblox_editor_settings::mobile_ui() {
             20.0
         } else {
             MIN_ENV_HANDLE_PX
@@ -1477,7 +1477,7 @@ impl NumberSequenceEditor {
     }
 
     fn hit_test_keypoint(&self, plot: Rect, pos: Pos2) -> Option<usize> {
-        let hit_r = if rustudio_core::rustudio_settings::mobile_ui() { 22.0 } else { HIT_RADIUS };
+        let hit_r = if roblox_editor_core::roblox_editor_settings::mobile_ui() { 22.0 } else { HIT_RADIUS };
         let mut best: Option<(usize, f32)> = None;
         for (i, kp) in self.keypoints.iter().enumerate() {
             let p = Pos2::new(self.time_to_x(plot, kp.time), self.value_to_y(plot, kp.value));
@@ -1490,7 +1490,7 @@ impl NumberSequenceEditor {
     }
 
     fn hit_test_env_handle(&self, canvas: Rect, plot: Rect, pos: Pos2) -> Option<DragKind> {
-        let hit_r = if rustudio_core::rustudio_settings::mobile_ui() { 22.0 } else { HIT_RADIUS };
+        let hit_r = if roblox_editor_core::roblox_editor_settings::mobile_ui() { 22.0 } else { HIT_RADIUS };
         let idx = self.selected.min(self.keypoints.len().saturating_sub(1));
         let (top, bot) = self.selected_env_handles(canvas, plot);
         let top_d = top.map(|(p, ay)| (p.distance(pos), ay - p.y)).filter(|(d, _)| *d <= hit_r);

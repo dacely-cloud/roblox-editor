@@ -1,6 +1,6 @@
 // Compile this standalone check with rustc -O --edition 2021.
 // Compare equal capacity and the same number of duplicate misses in each run.
-#[path = "../../crates/rustudio-core/src/studio_vfs/preview.rs"]
+#[path = "../../crates/roblox-editor-core/src/studio_vfs/preview.rs"]
 #[allow(dead_code)]
 mod preview;
 use preview::{next_preview_miss, record, trace_preview_misses};

@@ -3,10 +3,10 @@
 
 For each corpus place, the SAME moments are captured twice: once in real
 Studio (offline Studio, through its MCP; never the person's own
-Studio) and once in rustudio. Then the two are compared.
+Studio) and once in Roblox editor. Then the two are compared.
 
     fidelity.py run [--places place_a,demo,control] [--times 2,5,10,20,40]
-                    [--skip-studio] [--skip-rustudio] [--round N]
+                    [--skip-studio] [--skip-roblox-editor] [--round N]
     fidelity.py compare [--places …]          # only re-compare captures
     fidelity.py spread [--places …] [--runs 3] # run-to-run spread per area
     fidelity.py perf [--round N]               # the fps gate alone (also part of run)
@@ -15,15 +15,15 @@ A round fails on a gate, or on an area score below the last round that
 scored it the same way by more than that place's measured run-to-run
 spread (checks/compare/spread.json); drops inside it are listed as noise.
 It also fails on the perf gate (round 20): Place B (Play and Edit), Place C
-and Place A benched with `rustudio --bench` on /tmp copies at 1265x900 must hold
+and Place A benched with `Roblox editor --bench` on /tmp copies at 1265x900 must hold
 PERF_FLOOR_FPS and not fall more than PERF_MAX_DROP below the last round
 that benched them.
 
 Per place, under checks/compare/<place>/:
     studio/  shot-<t>s.png, output.log, capture.json, physics.json
-    rustudio/ shot-<t>s.png (the 3D view), output.log, capture.json,
+    roblox-editor/ shot-<t>s.png (the 3D view), output.log, capture.json,
               physics.json, frames.json
-    report.md, report.json, side-<t>s.png (Studio | rustudio), diff-<t>s.png
+    report.md, report.json, side-<t>s.png (Studio | Roblox editor), diff-<t>s.png
 and checks/compare/score.json gains this round's scores per area.
 
 Captures run tools/fidelity/capture.luau (structure, lighting, camera,
@@ -47,15 +47,15 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 APP = os.path.dirname(os.path.dirname(HERE))
 PROJECT = os.path.dirname(APP)
 # A git worktree (app/.worktrees/NAME) shares the main checkout's
-# checks/ (its Studio captures), while RUSTUDIO stays the worktree's build.
+# checks/ (its Studio captures), while ROBLOX_EDITOR stays the worktree's build.
 if os.path.basename(os.path.dirname(os.path.dirname(APP))) == ".worktrees":
     PROJECT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(APP))))
 # RS_FIDELITY_CHECKS / RS_FIDELITY_TMP: a private checks folder and temp
 # folder, so several runs (parallel agents) don't overwrite each other.
 CHECKS = os.environ.get("RS_FIDELITY_CHECKS") or os.path.join(PROJECT, "checks", "compare")
-# RUSTUDIO_BIN: score a kept binary (a round's own) while target/ rebuilds.
-RUSTUDIO = os.environ.get("RUSTUDIO_BIN") or os.path.join(APP, "target", "release", "rustudio")
-# Below this pixel MAE a near-empty rustudio view matches Studio's (round 23).
+# ROBLOX_EDITOR_BIN: score a kept binary (a round's own) while target/ rebuilds.
+ROBLOX_EDITOR = os.environ.get("ROBLOX_EDITOR_BIN") or os.path.join(APP, "target", "release", "roblox-editor")
+# Below this pixel MAE a near-empty Roblox editor view matches Studio's (round 23).
 EMPTY_MAE_MIN = 8.0
 RUN_TMP = os.environ.get("RS_FIDELITY_TMP") or os.path.join("/tmp", "rs-fidelity-run")  # /tmp is RAM: wiped at the start of every run
 CORPUS = json.load(open(os.path.join(HERE, "corpus.json")))
@@ -88,7 +88,7 @@ class Mcp:
         try:
             self.sid, _ = self._post({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
                 "protocolVersion": "2025-03-26", "capabilities": {},
-                "clientInfo": {"name": "rustudio-fidelity", "version": "1"}}})
+                "clientInfo": {"name": "roblox-editor-fidelity", "version": "1"}}})
             self._post({"jsonrpc": "2.0", "method": "notifications/initialized"})
             return True
         except Exception:
@@ -149,7 +149,7 @@ def stop_host(host):
 
 
 def luau_wrapped(path, cfg=None):
-    """capture/physics code run as a task (rustudio's harness chunks can't yield)."""
+    """capture/physics code run as a task (Roblox editor's harness chunks can't yield)."""
     pre = ""
     if cfg and cfg.get("camera_at") is not None:
         pre = f"local FID_CAMERA_AT = {float(cfg['camera_at'])}\n"
@@ -173,9 +173,9 @@ def place_events(cfg):
 def project_copy(name, cfg):
     """A corpus place kept as a project folder: copied to /tmp (never read
     in place by either engine, never written), with the place file it names
-    put beside its project file. Returns (folder for rustudio, place file for
+    put beside its project file. Returns (folder for Roblox editor, place file for
     Studio): Studio gets `argon build` of the copy when the project is all
-    files, else rustudio's `--build` (project over its place file)."""
+    files, else Roblox editor's `--build` (project over its place file)."""
     src = os.path.expanduser(cfg["project"])
     dst = os.path.join(RUN_TMP, "projects", name)
     os.makedirs(dst, exist_ok=True)
@@ -184,13 +184,13 @@ def project_copy(name, cfg):
     if cfg.get("place_file"):
         shutil.copy(os.path.join(dst, cfg["place_file"]), os.path.join(dst, proj["name"] + ".rbxl"))
     built = os.path.join(RUN_TMP, f"{name}-built.rbxl")
-    if cfg.get("studio_build") == "none":  # the perf bench: rustudio alone
+    if cfg.get("studio_build") == "none":  # the perf bench: Roblox editor alone
         return dst, None
     if cfg.get("studio_build", "argon") == "argon":
         subprocess.run(["argon", "build", os.path.join(dst, "default.project.json"), "-o", built, "-y"],
                        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     else:
-        subprocess.run([RUSTUDIO, "--build", built, dst], check=True, stdout=subprocess.DEVNULL)
+        subprocess.run([ROBLOX_EDITOR, "--build", built, dst], check=True, stdout=subprocess.DEVNULL)
     return dst, built
 
 
@@ -303,7 +303,7 @@ def studio_clock_base(studio_dir):
     return float(cap["clock"]) - float(cap["gameTime"])
 
 
-def rustudio_capture(place, out, times, clock_base=None, cfg=None):
+def roblox_editor_capture(place, out, times, clock_base=None, cfg=None):
     os.makedirs(out, exist_ok=True)
     scripts = []
     for at, src in place_events(cfg or {}):
@@ -311,25 +311,25 @@ def rustudio_capture(place, out, times, clock_base=None, cfg=None):
         open(p, "w").write(luau_wrapped(src, cfg))
         scripts += ["--luau", "client", f"{p}@{fmt(at)}"]
     shot = os.path.join(out, "shot.png")
-    cmd = [RUSTUDIO, place, "--play", "--from-play", "--window", "1148x1072",  # viewport 863x675, the same as Studio's hidden window
+    cmd = [ROBLOX_EDITOR, place, "--play", "--from-play", "--window", "1148x1072",  # viewport 863x675, the same as Studio's hidden window
            "--shots", ",".join(fmt(t) for t in times), "--screenshot", shot,
            "--log", os.path.join(out, "output.log")] + scripts
-    env = dict(os.environ, RUSTUDIO_NO_AUDIO="1")  # test runs are silent, like the hidden Studios
+    env = dict(os.environ, ROBLOX_EDITOR_NO_AUDIO="1")  # test runs are silent, like the hidden Studios
     # A place's own switches (terrain: material packs off, as the offline
     # Studio can't load them).
-    env.update((cfg or {}).get("rustudio_env", {}))
-    # Every API member scripts touch, and the ones rustudio lacks or stubs:
+    env.update((cfg or {}).get("roblox_editor_env", {}))
+    # Every API member scripts touch, and the ones Roblox editor lacks or stubs:
     # scripting_api's call-weighted coverage.
     gaps = os.path.join(out, "gaps.json")
     if os.path.exists(gaps):
         os.remove(gaps)
-    env["RUSTUDIO_GAPS"] = gaps
+    env["ROBLOX_EDITOR_GAPS"] = gaps
     # Round 23: every image / mesh the place names, loaded or not (asset_audit.py).
-    env["RUSTUDIO_ASSET_REPORT"] = os.path.join(out, "assets.json")
+    env["ROBLOX_EDITOR_ASSET_REPORT"] = os.path.join(out, "assets.json")
     if clock_base is not None:
         # Time-driven game code (Place A's menu camera sways on os.clock) runs in
         # the same phase as in Studio's capture.
-        env["RUSTUDIO_CLOCK_BASE"] = f"{clock_base:.4f}"
+        env["ROBLOX_EDITOR_CLOCK_BASE"] = f"{clock_base:.4f}"
     subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=max(times) + 240, env=env)
     for t in times:
         v = os.path.join(out, f"shot-{fmt(t)}s.view.png")
@@ -363,7 +363,7 @@ def parse_log(path):
         lvl = (m.group("lvl") or "info").lower()
         lvl = {"warn": "warning", "output": "info", "print": "info"}.get(lvl, lvl)
         text = m.group("text")
-        text = re.sub(r"\s+—\s+\S+:\d+$", "", text)  # rustudio's "— Script:line"
+        text = re.sub(r"\s+—\s+\S+:\d+$", "", text)  # Roblox editor's "— Script:line"
         rows.append((lvl, text))
     return rows
 
@@ -411,11 +411,11 @@ OFFLINE = re.compile(r"Failed to load animation|failed due to: Request asset was
 
 def norm(text):
     text = re.sub(r"\[(Client|Server)\]\s*", "", text)
-    # Offline Studio uses Player; rustudio uses the signed-in player's name.
+    # Offline Studio uses Player; Roblox editor uses the signed-in player's name.
     # The same game error under PlayerScripts must compare equal in either
     # session (otherwise errors_as_studio rejects even the baseline build).
     text = re.sub(r"\bPlayers\.[^.\"\s]+(?=\.PlayerScripts\b)", "Players.<Player>", text)
-    # rustudio puts the script and line in front ("ServerScriptService.X:12:
+    # Roblox editor puts the script and line in front ("ServerScriptService.X:12:
     # msg"); Studio prints the message alone (its "Script 'X', Line 12" is a
     # separate Info line).
     text = re.sub(r"^(?:[\w \-()]+\.)*[\w \-()]+:\d+:\s+", "", text.strip())
@@ -433,7 +433,7 @@ def common(a, b, top_crop_a=0):
     """Both images on one aspect and size. Studio's 38 px device bar lies
     over the top of its 3D view (the view is the whole 675 rows), so those
     rows are cut from both images (round 21: until then only Studio's were,
-    which compared its view shifted and zoomed 6% against rustudio's:
+    which compared its view shifted and zoomed 6% against Roblox editor's:
     demo 22.5 -> 13.5, Place A 32.4 -> 18.7 MAE once aligned)."""
     from PIL import Image
     if top_crop_a:
@@ -494,10 +494,10 @@ def coarse_mae(sa, rb, k=4):
 def state_diff(sc, rc, volatile=None):
     out = {"services": {}, "parts": {}, "lighting": {}, "camera": {}, "character": {}, "classes": {}}
     if not sc or not rc:
-        out["missing"] = "capture missing on " + ("Studio" if not sc else "rustudio")
+        out["missing"] = "capture missing on " + ("Studio" if not sc else "roblox-editor")
         return out
     s_srv, r_srv = set(sc["services"]), set(rc["services"])
-    out["services"] = {"only_studio": sorted(s_srv - r_srv), "only_rustudio": sorted(r_srv - s_srv)}
+    out["services"] = {"only_studio": sorted(s_srv - r_srv), "only_roblox_editor": sorted(r_srv - s_srv)}
 
     def keyed(parts):
         d, seen = {}, {}
@@ -509,7 +509,7 @@ def state_diff(sc, rc, volatile=None):
 
     def pair_duplicates(sparts, rparts):
         # Same-path parts (Place A has many "P004016_0"s) come back in no fixed
-        # order: pair each Studio one with the rustudio one that looks the
+        # order: pair each Studio one with the Roblox editor one that looks the
         # same (class, size, colour, material), the nearest among those.
         # (By position alone, a group posed differently, like the lobby
         # avatar's gun mid-animation, paired unrelated parts.)
@@ -563,9 +563,9 @@ def state_diff(sc, rc, volatile=None):
             bad += 1
             if len(issues) < 40:
                 issues.append({"part": k.rsplit("#", 1)[0], "diff": why})
-    out["parts"] = {"studio": len(sp), "rustudio": len(rp), "matched": matched, "differ": bad,
+    out["parts"] = {"studio": len(sp), "roblox-editor": len(rp), "matched": matched, "differ": bad,
                     "only_studio": sorted(k.rsplit("#", 1)[0] for k in sp if k not in rp)[:40],
-                    "only_rustudio": sorted(k.rsplit("#", 1)[0] for k in rp if k not in sp)[:40],
+                    "only_roblox_editor": sorted(k.rsplit("#", 1)[0] for k in rp if k not in sp)[:40],
                     "issues": issues}
     li = {}
     for k, v in sc["lighting"].items():
@@ -581,7 +581,7 @@ def state_diff(sc, rc, volatile=None):
             ok = rv is not None and abs(v - rv) <= 0.01
         else:
             ok = v == rv
-        li[k] = {"studio": v, "rustudio": rv, "ok": ok}
+        li[k] = {"studio": v, "roblox-editor": rv, "ok": ok}
     out["lighting"] = li
     scam, rcam = sc.get("camera") or {}, rc.get("camera") or {}
     if scam and rcam:
@@ -593,8 +593,8 @@ def state_diff(sc, rc, volatile=None):
             dp = math.dist(scam["position"], rcam["position"])
         dot = sum(a * b for a, b in zip(scam["look"], rcam["look"]))
         ang = math.degrees(math.acos(max(-1.0, min(1.0, dot))))
-        out["camera"] = {"position_studio": scam["position"], "position_rustudio": rcam["position"],
-                         "offset_studio": scam.get("offset"), "offset_rustudio": rcam.get("offset"),
+        out["camera"] = {"position_studio": scam["position"], "position_roblox_editor": rcam["position"],
+                         "offset_studio": scam.get("offset"), "offset_roblox_editor": rcam.get("offset"),
                          "distance": round(dp, 3), "look_angle_deg": round(ang, 2),
                          "fov": [scam["fov"], rcam["fov"]], "type": [scam["type"], rcam["type"]],
                          "subject": [scam["subject"], rcam["subject"]]}
@@ -605,8 +605,8 @@ def state_diff(sc, rc, volatile=None):
             and max(abs(a - b) for a, b in zip(sparts[n][2], rparts[n][2])) <= TOL["position"]
             and sparts[n][4] == rparts[n][4]]
     out["character"] = {"rig": [sch.get("rig"), rch.get("rig")], "parts_studio": len(sparts),
-                        "parts_rustudio": len(rparts), "parts_same": len(same),
-                        "tracks_studio": sch.get("tracks", []), "tracks_rustudio": rch.get("tracks", [])}
+                        "parts_roblox_editor": len(rparts), "parts_same": len(same),
+                        "tracks_studio": sch.get("tracks", []), "tracks_roblox_editor": rch.get("tracks", [])}
     sc_cls, rc_cls = sc.get("classes", {}), rc.get("classes", {})
     out["classes"] = {k: [sc_cls.get(k, 0), rc_cls.get(k, 0)] for k in sorted(set(sc_cls) | set(rc_cls))
                       if sc_cls.get(k, 0) != rc_cls.get(k, 0)}
@@ -615,15 +615,15 @@ def state_diff(sc, rc, volatile=None):
 
 def physics_diff(sp, rp):
     if not sp or not rp:
-        return {"missing": "physics capture missing on " + ("Studio" if not sp else "rustudio")}
+        return {"missing": "physics capture missing on " + ("Studio" if not sp else "roblox-editor")}
     if "skipped" in sp or "skipped" in rp:
         return {"skipped": [sp.get("skipped"), rp.get("skipped")]}
     rows = {}
     for k, tol in PHYS_TOL.items():
         a, b = sp.get(k), rp.get(k)
         ok = isinstance(a, (int, float)) and isinstance(b, (int, float)) and abs(a - b) <= tol + 1e-9
-        rows[k] = {"studio": a, "rustudio": b, "tolerance": tol, "ok": ok}
-    rows["rigType"] = {"studio": sp.get("rigType"), "rustudio": rp.get("rigType"),
+        rows[k] = {"studio": a, "roblox-editor": b, "tolerance": tol, "ok": ok}
+    rows["rigType"] = {"studio": sp.get("rigType"), "roblox-editor": rp.get("rigType"),
                        "ok": sp.get("rigType") == rp.get("rigType")}
     return rows
 
@@ -639,7 +639,7 @@ def tagged(rows, tag):
 
 
 def api_coverage(path):
-    """Call-weighted API coverage from a RUSTUDIO_GAPS file: per member,
+    """Call-weighted API coverage from a ROBLOX_EDITOR_GAPS file: per member,
     its touches (property reads/writes, method lookups) against its gap
     counts (missing, stubbed, unimplemented, default-only, write-ignored,
     unwired events). score = 100 x (1 - gap calls / calls)."""
@@ -672,7 +672,7 @@ def frac(ok, total):
 
 def compare_place(name, times):
     base = os.path.join(CHECKS, name)
-    sdir, rdir = os.path.join(base, "studio"), os.path.join(base, "rustudio")
+    sdir, rdir = os.path.join(base, "studio"), os.path.join(base, "roblox-editor")
     slog, rlog = parse_log(os.path.join(sdir, "output.log")), parse_log(os.path.join(rdir, "output.log"))
     sc, rc = assemble(slog, "FIDCAP"), assemble(rlog, "FIDCAP")
     studio_valid = sc is not None
@@ -684,11 +684,11 @@ def compare_place(name, times):
         sa, rb = os.path.join(sdir, f"shot-{fmt(t)}s.png"), os.path.join(rdir, f"shot-{fmt(t)}s.png")
         row = {"t": t}
         if os.path.exists(rb):
-            row["rustudio_empty"], row["rustudio_std"], row["rustudio_top_colour"] = empty_view(load_rgb(rb))
+            row["roblox_editor_empty"], row["roblox_editor_std"], row["roblox_editor_top_colour"] = empty_view(load_rgb(rb))
             # A view Studio draws near-empty too (a dark cave wall) isn't a
             # broken render (round 21).
-            if row["rustudio_empty"] and os.path.exists(sa) and empty_view(load_rgb(sa))[0]:
-                row["rustudio_empty"] = False
+            if row["roblox_editor_empty"] and os.path.exists(sa) and empty_view(load_rgb(sa))[0]:
+                row["roblox_editor_empty"] = False
                 row["studio_empty_too"] = True
         if not studio_valid:
             row["missing"] = ["Studio capture invalid (no FIDCAP in its Output: the playtest didn't run)"]
@@ -716,35 +716,35 @@ def compare_place(name, times):
     s_off = {norm(t) for l, t in sl if l == "error" and OFFLINE.search(t)}
     r_err = {norm(t) for l, t in rl if l == "error"}
     s_warn, r_warn = {norm(t) for l, t in sl if l == "warning"}, {norm(t) for l, t in rl if l == "warning"}
-    rep["log"] = {"studio": counts(sl), "rustudio": counts(rl),
-                  "rustudio_error_lines": sum(1 for l, _ in rl if l == "error"),
-                  "errors_only_rustudio": sorted(r_err - s_err)[:30],
+    rep["log"] = {"studio": counts(sl), "roblox-editor": counts(rl),
+                  "roblox_editor_error_lines": sum(1 for l, _ in rl if l == "error"),
+                  "errors_only_roblox_editor": sorted(r_err - s_err)[:30],
                   "errors_only_studio": sorted(s_err - r_err)[:30],
                   "studio_offline_errors": sorted(s_off)[:15],
-                  "warnings_only_rustudio": sorted(r_warn - s_warn)[:30],
+                  "warnings_only_roblox_editor": sorted(r_warn - s_warn)[:30],
                   "warnings_only_studio": sorted(s_warn - r_warn)[:30]}
     rep["state"] = state_diff(sc, rc, CORPUS[name].get("volatile_parts"))
     # The match moment each engine reached (corpus places with place_a_match.luau).
-    rep["match"] = {"studio": tagged(slog, "FIDMATCH|"), "rustudio": tagged(rlog, "FIDMATCH|")}
+    rep["match"] = {"studio": tagged(slog, "FIDMATCH|"), "roblox-editor": tagged(rlog, "FIDMATCH|")}
     rep["physics"] = physics_diff(sp, rp)
     rf = os.path.join(rdir, "frames.json")
-    rep["frame"] = {"rustudio": json.load(open(rf)) if os.path.exists(rf) else None,
-                    "rustudio_capture_ms": (rc or {}).get("frame", {}).get("mean_ms"),
+    rep["frame"] = {"roblox-editor": json.load(open(rf)) if os.path.exists(rf) else None,
+                    "roblox_editor_capture_ms": (rc or {}).get("frame", {}).get("mean_ms"),
                     "studio_capture_ms": (sc or {}).get("frame", {}).get("mean_ms"),
                     "note": "Studio runs hidden under a headless gamescope, so its frame time is not a fair speed reference"}
     # Gate: what makes a round red.
     maes = [s["mae"] for s in rep["shots"] if "mae" in s]
     # Offline Studio is still loading at 2 s and 5 s (sky only, fading
-    # menus); rustudio is there sooner. Load time isn't what the pixel gate
+    # menus); Roblox editor is there sooner. Load time isn't what the pixel gate
     # measures, so it judges the settled shots; the early ones are reported.
     settled = [s["mae"] for s in rep["shots"] if "mae" in s and s["t"] >= SETTLED_S]
     # Round 23: a near-empty view is a broken render only when it's also far
     # from Studio's; terrain's cave wall is dark in both (MAE 4.8) and only
     # lacks Studio's light-grid creases (reported as "flat_close").
     for s in rep["shots"]:
-        if s.get("rustudio_empty") and s.get("mae", EMPTY_MAE_MIN) < EMPTY_MAE_MIN:
-            s["rustudio_empty"], s["flat_close"] = False, True
-    empties = [s["t"] for s in rep["shots"] if s.get("rustudio_empty")]
+        if s.get("roblox_editor_empty") and s.get("mae", EMPTY_MAE_MIN) < EMPTY_MAE_MIN:
+            s["roblox_editor_empty"], s["flat_close"] = False, True
+    empties = [s["t"] for s in rep["shots"] if s.get("roblox_editor_empty")]
     thr = CORPUS[name].get("max_mae", 40.0)
     # Places whose Studio view isn't reproducible shot for shot (corpus
     # "pixel_gate": false, with its why) report their pixels and keep the
@@ -753,9 +753,9 @@ def compare_place(name, times):
     # A place whose own scripts error in Studio too (Place B: DataStores in an
     # unpublished place, remotes its kit never made) fails only on errors
     # Studio doesn't show; every other place on any error line.
-    gate_errors = (len(rep["log"]["errors_only_rustudio"]) if CORPUS[name].get("errors_as_studio")
-                   else rep["log"]["rustudio_error_lines"])
-    # Round 23: images / meshes rustudio stopped showing (asset_audit.py).
+    gate_errors = (len(rep["log"]["errors_only_roblox_editor"]) if CORPUS[name].get("errors_as_studio")
+                   else rep["log"]["roblox_editor_error_lines"])
+    # Round 23: images / meshes Roblox editor stopped showing (asset_audit.py).
     import asset_audit
     aud = asset_audit.audit(base, slog)
     if aud:
@@ -763,7 +763,7 @@ def compare_place(name, times):
         open(os.path.join(base, "assets.md"), "w").write(asset_audit.markdown(aud))
         gate_errors += len(aud["regressions"])
     rep["gate"] = {"studio_valid": studio_valid,
-                   "error_lines": rep["log"]["rustudio_error_lines"], "gate_errors": gate_errors, "empty_views_at": empties,
+                   "error_lines": rep["log"]["roblox_editor_error_lines"], "gate_errors": gate_errors, "empty_views_at": empties,
                    "asset_regressions": len(aud["regressions"]) if aud else None,
                    "worst_mae": max(settled) if settled else None, "settled_from_s": SETTLED_S,
                    "mae_threshold": thr if pixel_gate else None,
@@ -782,8 +782,8 @@ def compare_place(name, times):
                             mat_total) if mat_total else None
     prow = [v for k, v in ph.items() if isinstance(v, dict) and "ok" in v]
     sc_["physics"] = frac(sum(1 for v in prow if v["ok"]), len(prow)) if prow else None
-    # Round 15: the share of the place's API calls rustudio really serves,
-    # weighted by how often its scripts make them (RUSTUDIO_GAPS: every
+    # Round 15: the share of the place's API calls Roblox editor really serves,
+    # weighted by how often its scripts make them (ROBLOX_EDITOR_GAPS: every
     # member touched, and the gaps among them). It used to be 100 minus
     # Output errors, which read 100 with ~10% of the API there.
     rep["api"] = api_coverage(os.path.join(rdir, "gaps.json"))
@@ -806,7 +806,7 @@ def compare_place(name, times):
     sc_["avatar"] = frac(ch.get("parts_same", 0), ch.get("parts_studio", 0)) if ch.get("parts_studio") else None
     # Slot when captured (Animate picks a slot's variant at random), else id.
     ts = {t[3] if len(t) > 3 else t[0] for t in ch.get("tracks_studio", [])}
-    tr = {t[3] if len(t) > 3 else t[0] for t in ch.get("tracks_rustudio", [])}
+    tr = {t[3] if len(t) > 3 else t[0] for t in ch.get("tracks_roblox_editor", [])}
     sc_["animation"] = frac(len(ts & tr), len(ts | tr)) if (ts or tr) else None
     # Round 21: terrain, for places that are terrain views (corpus
     # "terrain": true): every shot (no settling), half full-size MAE and
@@ -834,7 +834,7 @@ def compare_place(name, times):
 def report_md(rep):
     L = [f"# Fidelity: {rep['place']}", "", f"Place: `{rep['file']}`. Studio (offline Studio, offline) is the reference.", ""]
     g = rep["gate"]
-    L += [f"**Gate: {'PASS' if g['passed'] else 'FAIL'}**: rustudio error lines {g['error_lines']}, "
+    L += [f"**Gate: {'PASS' if g['passed'] else 'FAIL'}**: Roblox editor error lines {g['error_lines']}, "
           f"empty views at {g['empty_views_at'] or 'none'}, worst pixel MAE {g['worst_mae']} (threshold {g['mae_threshold']}).", ""]
     L += ["## Scores", "", "| Area | Score |", "|---|---|"]
     for k, v in rep["scores"].items():
@@ -842,26 +842,26 @@ def report_md(rep):
     if rep.get("assets"):
         a = rep["assets"]
         L += ["", "## Assets", "",
-              "rustudio: " + "; ".join(f"{k}: " + ", ".join(f"{n} {s}" for s, n in sorted(v.items()))
+              "Roblox editor: " + "; ".join(f"{k}: " + ", ".join(f"{n} {s}" for s, n in sorted(v.items()))
                                        for k, v in sorted(a["summary"].items())),
-              f"Asset regressions (rustudio fails, Studio doesn't, not an access refusal): {len(a['regressions'])}. "
+              f"Asset regressions (Roblox editor fails, Studio doesn't, not an access refusal): {len(a['regressions'])}. "
               "Every id with its status: assets.md."]
     if rep.get("movement"):
         mv = rep["movement"]
         L += ["", "## Movement (movement_probe.luau traces)", "",
-              "| Segment | Score | pos err | vel err | yaw err | same state | same floor | end Studio | end rustudio |",
+              "| Segment | Score | pos err | vel err | yaw err | same state | same floor | end Studio | end Roblox editor |",
               "|---|---|---|---|---|---|---|---|---|"]
         for n, v in sorted(mv["segments"].items(), key=lambda kv: kv[1]["score"]):
             L.append(f"| {n} | {v['score']} | {v['pos_err']} | {v['vel_err']} | {v['yaw_err']} | {v['state_same']} | "
-                     f"{v['floor_same']} | {v['end_studio']} | {v['end_rustudio']} |")
-    L += ["", "## Screenshots (Studio | rustudio)", "", "| t (s) | MAE | % px > 32 | rustudio empty |", "|---|---|---|---|"]
+                     f"{v['floor_same']} | {v['end_studio']} | {v['end_roblox_editor']} |")
+    L += ["", "## Screenshots (Studio | Roblox editor)", "", "| t (s) | MAE | % px > 32 | Roblox editor empty |", "|---|---|---|---|"]
     for s in rep["shots"]:
-        L.append(f"| {s['t']} | {round(s['mae'], 2) if 'mae' in s else '-'} | {round(s['over32_pct'], 1) if 'over32_pct' in s else '-'} | {s.get('rustudio_empty', '-')} |")
+        L.append(f"| {s['t']} | {round(s['mae'], 2) if 'mae' in s else '-'} | {round(s['over32_pct'], 1) if 'over32_pct' in s else '-'} | {s.get('roblox_editor_empty', '-')} |")
         if "mae" in s:
             L.append(f"\n![t={s['t']}](side-{fmt(s['t'])}s.png)\n")
     lg = rep["log"]
-    L += ["", "## Output", "", f"Studio {lg['studio']}, rustudio {lg['rustudio']}.", ""]
-    for k in ("errors_only_rustudio", "errors_only_studio", "studio_offline_errors", "warnings_only_rustudio", "warnings_only_studio"):
+    L += ["", "## Output", "", f"Studio {lg['studio']}, Roblox editor {lg['Roblox editor']}.", ""]
+    for k in ("errors_only_roblox_editor", "errors_only_studio", "studio_offline_errors", "warnings_only_roblox_editor", "warnings_only_studio"):
         if lg[k]:
             L.append(f"**{k.replace('_', ' ')}**:")
             L += [f"- `{x}`" for x in lg[k][:15]]
@@ -872,8 +872,8 @@ def report_md(rep):
         L.append(st["missing"])
     else:
         p = st["parts"]
-        L.append(f"Services only in Studio: {st['services']['only_studio']}; only in rustudio: {st['services']['only_rustudio']}.")
-        L.append(f"Parts: Studio {p['studio']}, rustudio {p['rustudio']}, matched {p['matched']}, differing {p['differ']}.")
+        L.append(f"Services only in Studio: {st['services']['only_studio']}; only in Roblox editor: {st['services']['only_roblox_editor']}.")
+        L.append(f"Parts: Studio {p['studio']}, Roblox editor {p['Roblox editor']}, matched {p['matched']}, differing {p['differ']}.")
         for i in p["issues"][:15]:
             L.append(f"- {i['part']}: {'; '.join(i['diff'])}")
         bad = {k: v for k, v in st["lighting"].items() if not v["ok"]}
@@ -886,9 +886,9 @@ def report_md(rep):
     if "missing" in ph or "skipped" in ph:
         L.append(str(ph))
     else:
-        L += ["| Fact | Studio | rustudio | Tolerance | OK |", "|---|---|---|---|---|"]
+        L += ["| Fact | Studio | Roblox editor | Tolerance | OK |", "|---|---|---|---|---|"]
         for k, v in ph.items():
-            L.append(f"| {k} | {v.get('studio')} | {v.get('rustudio')} | {v.get('tolerance', '=')} | {v['ok']} |")
+            L.append(f"| {k} | {v.get('studio')} | {v.get('Roblox editor')} | {v.get('tolerance', '=')} | {v['ok']} |")
     api = rep.get("api")
     L += ["", "## Scripting API (call-weighted)", ""]
     if api:
@@ -896,9 +896,9 @@ def report_md(rep):
                  f"{api['gap_calls']} of them hit a gap ({api['members_with_gaps']} members): score {api['score']}.")
         L += [f"- `{g['member']}`: {g['calls']}" for g in api["top_gaps"]]
     else:
-        L.append("No gaps.json from the rustudio run.")
-    if rep.get("match", {}).get("studio") or rep.get("match", {}).get("rustudio"):
-        L += ["", "## Match", "", f"Studio {rep['match']['studio']}; rustudio {rep['match']['rustudio']}."]
+        L.append("No gaps.json from the Roblox editor run.")
+    if rep.get("match", {}).get("studio") or rep.get("match", {}).get("roblox-editor"):
+        L += ["", "## Match", "", f"Studio {rep['match']['studio']}; Roblox editor {rep['match']['Roblox editor']}."]
     L += ["", "## Frame time", "", str(rep["frame"]), ""]
     return "\n".join(L)
 
@@ -989,7 +989,7 @@ def scorecard(reps, round_no):
 
 
 # ------------------------------------------------------------------ perf gate
-# (place, mode): what `rustudio --bench` measures for the gate. The copies
+# (place, mode): what `Roblox editor --bench` measures for the gate. The copies
 # are the harness's own (project folders with their place file beside).
 PERF = [("place_b", "play"), ("place_b", "edit"), ("place_c", "play"), ("place_a", "play")]
 PERF_FLOOR_FPS = 60.0  # the person's target (round 20), Play and Edit
@@ -1013,9 +1013,9 @@ def perf_bench(n, mode):
     for _ in range(PERF_TRIES):
         if os.path.exists(out):
             os.remove(out)
-        cmd = [RUSTUDIO, place, "--bench", out, "--seconds", str(PERF_SECONDS)] + (["--play"] if mode == "play" else [])
+        cmd = [ROBLOX_EDITOR, place, "--bench", out, "--seconds", str(PERF_SECONDS)] + (["--play"] if mode == "play" else [])
         subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=600,
-                       env=dict(os.environ, RUSTUDIO_NO_AUDIO="1"))
+                       env=dict(os.environ, ROBLOX_EDITOR_NO_AUDIO="1"))
         if not os.path.exists(out):
             continue
         r = json.load(open(out))
@@ -1074,7 +1074,7 @@ def run_perf(round_no):
 
 
 def run_place(n, a, state):
-    """Captures one corpus place in Studio (unless skipped) and rustudio,
+    """Captures one corpus place in Studio (unless skipped) and Roblox editor,
     then compares them. `state` holds the offline Studio MCP and its host."""
     cfg = CORPUS[n]
     times = [float(t) for t in (a.times.split(",") if a.times else cfg.get("times", [2, 5, 10, 20, 40]))]
@@ -1086,7 +1086,7 @@ def run_place(n, a, state):
             rplace = splace = os.path.expanduser(cfg["path"])
             if not os.path.isabs(rplace):
                 rplace = splace = os.path.join(HERE, rplace)
-        # Studio first: rustudio's os.clock is then put in phase with it.
+        # Studio first: Roblox editor's os.clock is then put in phase with it.
         if not a.skip_studio:
             print(f"[{n}] Studio …", flush=True)
             try:
@@ -1098,9 +1098,9 @@ def run_place(n, a, state):
                 state["mcp"] = Mcp()
                 state["host"] = ensure_host(state["mcp"])
                 studio_capture(state["mcp"], splace, os.path.join(base, "studio"), times, cfg)
-        if not a.skip_rustudio:
-            print(f"[{n}] rustudio …", flush=True)
-            rustudio_capture(rplace, os.path.join(base, "rustudio"), times,
+        if not a.skip_roblox_editor:
+            print(f"[{n}] Roblox editor …", flush=True)
+            roblox_editor_capture(rplace, os.path.join(base, "roblox-editor"), times,
                              studio_clock_base(os.path.join(base, "studio")), cfg)
     rep = compare_place(n, times)
     print(f"[{n}] gate {'PASS' if rep['gate']['passed'] else 'FAIL'} {rep['gate']} scores {rep['scores']}", flush=True)
@@ -1116,7 +1116,7 @@ def main():
     ap.add_argument("--places", default=",".join(n for n, c in CORPUS.items() if not c.get("calibration")))
     ap.add_argument("--times", help="seconds after Play to shoot (default: the place's corpus times, else 2,5,10,20,40)")
     ap.add_argument("--skip-studio", action="store_true")
-    ap.add_argument("--skip-rustudio", action="store_true")
+    ap.add_argument("--skip-roblox-editor", action="store_true")
     ap.add_argument("--round", type=int, default=0)
     ap.add_argument("--runs", type=int, default=3, help="spread: plays per place")
     ap.add_argument("--skip-perf", action="store_true", help="run: leave out the fps gate")
@@ -1151,7 +1151,7 @@ def main():
                 out["places"][n] = areas
                 out["at"] = datetime.datetime.now().isoformat(timespec="seconds")
                 out["runs"] = a.runs
-                out["about"] = ("each place played --runs times on one build (Studio and rustudio both re-captured); "
+                out["about"] = ("each place played --runs times on one build (Studio and Roblox editor both re-captured); "
                                 "spread = max − min per area; fidelity.py fails a round only on drops past it")
                 json.dump(out, open(SPREAD, "w"), indent=1)
                 print(f"[{n}] spread {{{', '.join(f'{k}: {v['spread']}' for k, v in areas.items())}}}", flush=True)

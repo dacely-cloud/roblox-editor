@@ -116,7 +116,7 @@ local segments = {
 	{ "friction_005", 3, walkThen(FWD, 1), nil, Vector3.new(0, 1, 0) },
 	{ "friction_02", 3, walkThen(FWD, 1), nil, Vector3.new(0, 1, 0) },
 	{ "friction_w1", 3, walkThen(FWD, 1), nil, Vector3.new(0, 1, 0) },
-	-- Round 23: jump into a wall holding forward (it hung there in rustudio).
+	-- Round 23: jump into a wall holding forward (it hung there in Roblox editor).
 	{ "wall_jump", 2.5, jumpAt(0.35, FWD) },
 	{ "wall_jump_diag", 2.5, jumpAt(0.35, (FWD + RIGHT * 0.5).Unit) },
 	{ "grippy", 3, walkThen(FWD, 1), nil, Vector3.new(0, 1, 0) },

@@ -7,17 +7,17 @@ use std::time::Duration;
 
 use egui::{Color32, ColorImage, Pos2, Rect, Sense, TextureHandle, TextureOptions};
 
-/// True during December (local clock), except under `RUSTUDIO_DETERMINISTIC`
+/// True during December (local clock), except under `ROBLOX_EDITOR_DETERMINISTIC`
 /// so automated checks stay stable year-round.
-/// `RUSTUDIO_CHRISTMAS=1` / `0` overrides for local testing.
+/// `ROBLOX_EDITOR_CHRISTMAS=1` / `0` overrides for local testing.
 pub fn is_active() -> bool {
     static ACTIVE: OnceLock<bool> = OnceLock::new();
     *ACTIVE.get_or_init(|| {
-        if rustudio_core::deterministic() {
+        if roblox_editor_core::deterministic() {
             return false;
         }
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(v) = std::env::var_os("RUSTUDIO_CHRISTMAS") {
+        if let Some(v) = std::env::var_os("ROBLOX_EDITOR_CHRISTMAS") {
             return v != "0" && !v.is_empty();
         }
         use chrono::Datelike;
@@ -158,7 +158,7 @@ fn play_santa_and_bells() {
         return;
     }
     let spawned = std::thread::Builder::new()
-        .name("rustudio-christmas-sfx".into())
+        .name("roblox-editor-christmas-sfx".into())
         .spawn(|| {
             struct Guard;
             impl Drop for Guard {
@@ -567,7 +567,7 @@ pub fn paint_menu_strip(ui: &mut egui::Ui, rect: Rect) -> egui::Response {
         }
     }
 
-    let tex_id = egui::Id::new("rustudio-christmas-menu-strip-tex");
+    let tex_id = egui::Id::new("roblox-editor-christmas-menu-strip-tex");
     let mut tex = ctx.data_mut(|d| d.get_temp::<TextureHandle>(tex_id));
     if tex.is_none() || need_upload {
         if let Ok(st) = menu_strip_state().lock() {
@@ -576,7 +576,7 @@ pub fn paint_menu_strip(ui: &mut egui::Ui, rect: Rect) -> egui::Response {
                 handle.set(image, TextureOptions::NEAREST);
             } else {
                 let handle = ctx.load_texture(
-                    "rustudio-christmas-menu-strip",
+                    "roblox-editor-christmas-menu-strip",
                     image,
                     TextureOptions::NEAREST,
                 );
@@ -599,7 +599,7 @@ pub fn paint_menu_strip(ui: &mut egui::Ui, rect: Rect) -> egui::Response {
         ctx.request_repaint_after(delay);
     }
 
-    let resp = ui.interact(rect, egui::Id::new("rustudio-christmas-menu-strip-hit"), Sense::click());
+    let resp = ui.interact(rect, egui::Id::new("roblox-editor-christmas-menu-strip-hit"), Sense::click());
     if resp.hovered() {
         ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
     }

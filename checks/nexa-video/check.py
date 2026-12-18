@@ -13,14 +13,14 @@ def check(binary, work):
     script = Path(__file__).with_name("move.luau").resolve()
     env = dict(os.environ, HOME=str(work), XDG_RUNTIME_DIR=str(work),
                XDG_CACHE_HOME=str(work), XDG_CONFIG_HOME=str(work),
-               XDG_STATE_HOME=str(work), RUSTUDIO_NEXA_OFFLINE="1",
-               RUSTUDIO_DETERMINISTIC="1", RUSTUDIO_NO_SESSION="1")
+               XDG_STATE_HOME=str(work), ROBLOX_EDITOR_NEXA_OFFLINE="1",
+               ROBLOX_EDITOR_DETERMINISTIC="1", ROBLOX_EDITOR_NO_SESSION="1")
     for variable in ("DISPLAY", "WAYLAND_DISPLAY"):
         env.pop(variable, None)
     subprocess.run([binary, "--nexa-edit"], text=True, env=env, check=True, timeout=30,
                    input=json.dumps({"output": str(place)}), stdout=subprocess.DEVNULL)
-    env.update(RUSTUDIO_NEXA_VIDEO=str(video), RUSTUDIO_NEXA_FPS=str(fps),
-               RUSTUDIO_NEXA_FRAMES=str(fps), RUSTUDIO_NEXA_TICKS="60")
+    env.update(ROBLOX_EDITOR_NEXA_VIDEO=str(video), ROBLOX_EDITOR_NEXA_FPS=str(fps),
+               ROBLOX_EDITOR_NEXA_FRAMES=str(fps), ROBLOX_EDITOR_NEXA_TICKS="60")
     subprocess.run([binary, place, "--headless", "--play-only", "--from-play",
                     "--fixed-dt", "60hz", "--window", f"{width}x{height}",
                     "--luau", "client", f"{script}@0", "--result", result,
@@ -54,5 +54,5 @@ def check(binary, work):
 
 
 if __name__ == "__main__":
-    with tempfile.TemporaryDirectory(prefix="rustudio-video-") as directory:
+    with tempfile.TemporaryDirectory(prefix="roblox-editor-video-") as directory:
         check(sys.argv[1], Path(directory))

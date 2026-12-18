@@ -1,5 +1,5 @@
 //! 3D Viewport Microbone Visualization, FloorGrid, and SelectionBox adornments
-//! for Rustudio's native `AnimationClipEditor`.
+//! for Roblox editor's native `AnimationClipEditor`.
 //!
 //! Derived from:
 //! - `Util/RigVisualization` & `Util/Adorn`
@@ -12,11 +12,11 @@ use egui::{Color32, Pos2, Rect, Stroke, Vec2};
 use glam::{Mat3, Vec3};
 use rbx_dom_weak::types::{Ref, Variant};
 
-use rustudio_core::doc::{self, Document};
-use rustudio_core::math::{cf_mul, Ray, Xform};
-use rustudio_render::camera::Camera;
-use rustudio_render::render::LineVertex;
-use rustudio_render::scene::Scene;
+use roblox_editor_core::doc::{self, Document};
+use roblox_editor_core::math::{cf_mul, Ray, Xform};
+use roblox_editor_render::camera::Camera;
+use roblox_editor_render::render::LineVertex;
+use roblox_editor_render::scene::Scene;
 
 use crate::anim_editor::constants::{
     BONE_LINK_TRANSPARENCY, BONE_NODE_TRANSPARENCY, BONE_TRANSPARENCY_DEFAULT,

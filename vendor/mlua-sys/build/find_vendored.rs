@@ -23,7 +23,7 @@ pub fn probe_lua() {
 
     #[cfg(feature = "luau")]
     let artifacts = luau0_src::Build::new()
-        // rustudio: the vendored tree next to this crate, found at run time
+        // Roblox editor: the vendored tree next to this crate, found at run time
         // (the luau0-src crate's compile-time path is stale when a target
         // dir was copied from another checkout: a build slot compiled
         // another tree's older Luau).

@@ -262,7 +262,7 @@ pub struct FontTweak {
     /// Default: `4.0`.
     pub tab_size: f32,
 
-    /// rustudio: when used as a fallback face, scale this face by
+    /// Roblox editor: when used as a fallback face, scale this face by
     /// `primary_row_height_per_em / fallback_row_height_per_em` so its line
     /// height matches the primary face (Roblox Studio fallback sizing).
     #[cfg_attr(feature = "serde", serde(default))]
@@ -635,7 +635,7 @@ pub(super) struct CachedFamily {
     /// not on variation coordinates).
     pub face_cache: ahash::HashMap<char, FontFaceKey>,
 
-    /// rustudio: cache for emoji-presentation lookup (`char → color face`).
+    /// Roblox editor: cache for emoji-presentation lookup (`char → color face`).
     pub color_face_cache: ahash::HashMap<char, FontFaceKey>,
 }
 
@@ -704,7 +704,7 @@ impl CachedFamily {
         None
     }
 
-    /// rustudio: walk the fallback chain preferring a color-glyph (COLR/CPAL)
+    /// Roblox editor: walk the fallback chain preferring a color-glyph (COLR/CPAL)
     /// face that supports `c` (for emoji presentation sequences like `1️⃣`, `❤️`).
     pub(crate) fn find_color_face_for_char(
         &self,
@@ -778,7 +778,7 @@ impl Fonts {
         self.fonts.atlas.fill_ratio() > 0.8
     }
 
-    /// rustudio: lay text out for its size only. Glyphs are not rasterized
+    /// Roblox editor: lay text out for its size only. Glyphs are not rasterized
     /// into the atlas, so galleys from these fonts have the same layout
     /// (positions, sizes, rows) but nothing to paint. For trial layouts
     /// that are measured and thrown away (TextScaled's size search).
@@ -845,14 +845,14 @@ impl Fonts {
         self.fonts.atlas.fill_ratio()
     }
 
-    /// rustudio: monotonic generation of the backing font atlas (bumped on
+    /// Roblox editor: monotonic generation of the backing font atlas (bumped on
     /// recreate or overflow wrap-around).
     #[inline]
     pub fn font_atlas_generation(&self) -> u64 {
         self.fonts.atlas.generation()
     }
 
-    /// rustudio: whether the backing font atlas has pending unwritten pixels
+    /// Roblox editor: whether the backing font atlas has pending unwritten pixels
     /// or height growth since the last `font_image_delta`.
     #[inline]
     pub fn font_atlas_has_dirty(&self) -> bool {
@@ -971,14 +971,14 @@ impl FontsView<'_> {
         self.fonts.atlas.fill_ratio()
     }
 
-    /// rustudio: monotonic generation of the backing font atlas (bumped on
+    /// Roblox editor: monotonic generation of the backing font atlas (bumped on
     /// recreate or overflow wrap-around).
     #[inline]
     pub fn font_atlas_generation(&self) -> u64 {
         self.fonts.atlas.generation()
     }
 
-    /// rustudio: whether the backing font atlas has pending unwritten pixels
+    /// Roblox editor: whether the backing font atlas has pending unwritten pixels
     /// or height growth since the last `font_image_delta`.
     #[inline]
     pub fn font_atlas_has_dirty(&self) -> bool {
@@ -1049,7 +1049,7 @@ impl FontsImpl {
     /// This call is expensive, so only create one [`FontsImpl`] and then reuse it.
     pub fn new(options: TextOptions, definitions: FontDefinitions) -> Self {
         let texture_width = options.max_texture_side.at_most(16 * 1024);
-        // rustudio: start with about 8M texels on desktop (a power-of-two height,
+        // Roblox editor: start with about 8M texels on desktop (a power-of-two height,
         // so glyph UVs and their texel footprint are exactly what a doubled
         // small atlas gives). On wasm32 (especially mobile Safari's ~1 GB Jetsam
         // budget), 8M texels is 32 MB GPU + 32 MB WASM right at boot, so start
@@ -1061,10 +1061,10 @@ impl FontsImpl {
         let initial_height = (INITIAL_TEXELS / texture_width.max(1))
             .next_power_of_two()
             .clamp(32, texture_width.max(32));
-        // (RUSTUDIO_ATLAS_START_ROWS: a test switch that starts it shorter,
+        // (ROBLOX_EDITOR_ATLAS_START_ROWS: a test switch that starts it shorter,
         // so captures go through the atlas growing taller)
         #[cfg(not(target_arch = "wasm32"))]
-        let initial_height = std::env::var("RUSTUDIO_ATLAS_START_ROWS")
+        let initial_height = std::env::var("ROBLOX_EDITOR_ATLAS_START_ROWS")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|h| h.is_power_of_two() && *h >= 32)
@@ -1166,7 +1166,7 @@ struct GalleyCache {
     /// Atlas generation that cached galley UVs belong to; cleared on overflow.
     atlas_gen: u64,
     cache: nohash_hasher::IntMap<u64, CachedGalley>,
-    /// rustudio: shaped text kept across wrap widths (`text_layout::ShapedCache`).
+    /// Roblox editor: shaped text kept across wrap widths (`text_layout::ShapedCache`).
     shaped: super::text_layout::ShapedCache,
 }
 
@@ -1178,7 +1178,7 @@ impl GalleyCache {
         pixels_per_point: f32,
         allow_split_paragraphs: bool,
     ) -> (u64, Arc<Galley>) {
-        // rustudio: a Studio text job (a GUI object's text) wraps where Roblox
+        // Roblox editor: a Studio text job (a GUI object's text) wraps where Roblox
         // does, at the whole device px its box holds (gui_walk.rs `wrap_width`):
         // its width is kept as given.
         let studio = job.sections.iter().any(|s| s.format.studio_text_size.is_some());

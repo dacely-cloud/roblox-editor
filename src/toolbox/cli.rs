@@ -2,7 +2,7 @@
 //! a signed-in session):
 //!
 //! ```text
-//! rustudio --toolbox-get <url> [--out FILE]        read-only GET with the session (recording replies)
+//! Roblox editor --toolbox-get <url> [--out FILE]        read-only GET with the session (recording replies)
 //! ```
 //! The editor-side deep links are `--action toolbox:search:<category>:<query>`
 //! and `--action toolbox:insert:<assetId>` (src/toolbox/mod.rs).
@@ -16,11 +16,11 @@ pub fn run(argv: &[String]) -> Option<i32> {
     }
     let r: Result<(), String> = (|| {
         let url = arg("--toolbox-get").ok_or("--toolbox-get URL")?;
-        let signed_out = std::env::var_os("RUSTUDIO_NO_SESSION").is_some();
+        let signed_out = std::env::var_os("ROBLOX_EDITOR_NO_SESSION").is_some();
         let (st, body) = if signed_out {
             super::api::anon_get(&url).map_err(|e| e.to_string())?
         } else {
-            let client = rustudio_account::Client::open(rustudio_account::AccountConfig::load().map_err(|e| e.0)?)
+            let client = roblox_editor_account::Client::open(roblox_editor_account::AccountConfig::load().map_err(|e| e.0)?)
                 .map_err(|e| e.describe())?;
             let (st, b) = client.session.fetch_bytes(&url, true).map_err(|e| e.0)?;
             (st, b)

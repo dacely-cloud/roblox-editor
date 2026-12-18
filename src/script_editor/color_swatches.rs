@@ -12,7 +12,7 @@ use std::ops::Range;
 
 use egui::text::CCursor;
 use egui::{Align2, Color32, FontId, Mesh, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Vec2};
-use rustudio_engine::theme;
+use roblox_editor_engine::theme;
 
 use super::decor;
 

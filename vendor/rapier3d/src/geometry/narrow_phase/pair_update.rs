@@ -161,7 +161,7 @@ pub(super) fn process_pair(
         return OUTCOME_SKIPPED;
     }
 
-    // (rustudio) Neither pose changed since the last full update: its manifolds are
+    // (Roblox editor) Neither pose changed since the last full update: its manifolds are
     // what a recomputation from the same poses would refresh, so keep them (the
     // epoch too, which tells the external solver its rows are still current).
     if skip_unmoved
@@ -505,7 +505,7 @@ pub(super) fn process_pair(
             rigid.workspace = None;
         }
 
-        // (rustudio) Contacts made by an external narrow phase: keep the filters' verdict,
+        // (Roblox editor) Contacts made by an external narrow phase: keep the filters' verdict,
         // compute no manifolds.
         if !soft_surface_pair
             && hooks.external_contacts(&PairFilterContext {

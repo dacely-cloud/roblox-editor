@@ -21,7 +21,7 @@ pub use require::{FsRequirer, NavigateError, Require};
 
 #[cfg(feature = "luau-jit")]
 pub(crate) fn init_jit_flags() {
-    // rustudio: scripts compile and run exactly as without the code
+    // Roblox editor: scripts compile and run exactly as without the code
     // generator (Roblox's flags, runtime::luau_flags): these experimental
     // call-feedback / inliner flags would change every script's bytecode.
     // Native code is generated for --!native modules only (state/raw.rs).

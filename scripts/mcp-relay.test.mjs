@@ -81,7 +81,7 @@ test("Streamable HTTP round-trip: auth, initialize, tools/call, CORS, disconnect
             response: {
               jsonrpc: "2.0",
               id: m.id,
-              result: { protocolVersion: "2025-11-25", serverInfo: { name: "rustudio" }, capabilities: { tools: {} } },
+              result: { protocolVersion: "2025-11-25", serverInfo: { name: "roblox-editor" }, capabilities: { tools: {} } },
             },
           };
         }
@@ -127,7 +127,7 @@ test("Streamable HTTP round-trip: auth, initialize, tools/call, CORS, disconnect
     const mcpSid = initRes.headers.get("mcp-session-id");
     assert.ok(mcpSid && mcpSid.length >= 16);
     const initBody = await initRes.json();
-    assert.equal(initBody.result.serverInfo.name, "rustudio");
+    assert.equal(initBody.result.serverInfo.name, "roblox-editor");
 
     // 4. Notification -> 202
     const notif = await fetch(`${srv.base}/__mcp/${session}`, {
@@ -183,7 +183,7 @@ test("OAuth 2.1 full flow: discovery, DCR, PKCE S256, in-tab approval, refresh, 
         };
       },
       onAuthRequest() {
-        return true; // user taps Allow inside Rustudio Web
+        return true; // user taps Allow inside Roblox editor Web
       },
     });
 

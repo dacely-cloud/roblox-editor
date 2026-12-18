@@ -13,7 +13,7 @@ use rbx_dom_weak::InstanceBuilder;
 
 use super::{SelfTest, Step};
 use crate::app::Editor;
-use rustudio_core::doc::Document;
+use roblox_editor_core::doc::Document;
 
 /// Parts per wave, waves.
 const PER_WAVE: usize = 1000;
@@ -112,7 +112,7 @@ impl SelfTest {
                 mark: ed.game.log.len(),
                 ..Default::default()
             };
-            ed.start_play(rustudio_engine::runtime::RunMode::Run);
+            ed.start_play(roblox_editor_engine::runtime::RunMode::Run);
             self.r4.phase = 241;
             return false;
         }

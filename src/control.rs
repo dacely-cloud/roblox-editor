@@ -1,5 +1,5 @@
-//! `RUSTUDIO_CONTROL=PATH`: drive a running rustudio over a Unix socket, so
-//! comparison captures (Studio vs rustudio, from the same camera) don't
+//! `ROBLOX_EDITOR_CONTROL=PATH`: drive a running Roblox editor over a Unix socket, so
+//! comparison captures (Studio vs Roblox editor, from the same camera) don't
 //! restart it for every picture.
 //!
 //! One command per line, one reply line each:
@@ -19,7 +19,7 @@
 //!   program's view without rescaling either picture; A × B is the window's
 //!   inner size in points, for `--window` next time); `error …` if the window
 //!   manager won't let it get there.
-//! - `quit` → `ok`, then rustudio closes.
+//! - `quit` → `ok`, then Roblox editor closes.
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixListener;
@@ -81,7 +81,7 @@ impl Control {
                         if tx.send((line.trim().to_string(), reply_tx)).is_err() {
                             return;
                         }
-                        let reply = reply_rx.recv().unwrap_or_else(|_| "error rustudio closed".into());
+                        let reply = reply_rx.recv().unwrap_or_else(|_| "error Roblox editor closed".into());
                         if writeln!(out, "{reply}").is_err() {
                             return;
                         }
@@ -187,7 +187,7 @@ impl crate::app::Editor {
                 let inner = ctx.input(|i| i.viewport().inner_rect);
                 if off == [0, 0] {
                     // With the window's inner size (points, as `--window`
-                    // takes it), so a caller can start the next rustudio at
+                    // takes it), so a caller can start the next Roblox editor at
                     // that size and skip the fitting.
                     let window = inner.map(|r| format!(" window {}x{}", r.width().round(), r.height().round())).unwrap_or_default();
                     let _ = f.reply.send(format!("ok {}x{}{window}", now[0], now[1]));
@@ -209,10 +209,10 @@ impl crate::app::Editor {
                     && self.game.viewport_rect.is_positive()
                     && !self.place_loading()
                     && self.game.draw_cache.waiting.is_empty()
-                    && rustudio_core::assets::content_queue_size() == 0
+                    && roblox_editor_core::assets::content_queue_size() == 0
                     && !self.game.assets.busy()
                     && !self.game.textures.decoding();
-                if std::env::var_os("RUSTUDIO_CONTROL_DEBUG").is_some() {
+                if std::env::var_os("ROBLOX_EDITOR_CONTROL_DEBUG").is_some() {
                     eprintln!(
                         "[control] {:.2}s frame {} moved {} view {} loading {} waiting {} queue {} assets {} decoding {}",
                         s.asked.elapsed().as_secs_f32(),
@@ -221,7 +221,7 @@ impl crate::app::Editor {
                         self.game.viewport_rect.is_positive(),
                         self.place_loading(),
                         self.game.draw_cache.waiting.len(),
-                        rustudio_core::assets::content_queue_size(),
+                        roblox_editor_core::assets::content_queue_size(),
                         self.game.assets.busy(),
                         self.game.textures.decoding()
                     );
@@ -238,7 +238,7 @@ impl crate::app::Editor {
                         .as_ref()
                         .zip(self.game.render_state.as_ref())
                         .and_then(|(r, rs)| r.read_frame(rs));
-                    if std::env::var_os("RUSTUDIO_CONTROL_DEBUG").is_some() {
+                    if std::env::var_os("ROBLOX_EDITOR_CONTROL_DEBUG").is_some() {
                         eprintln!(
                             "[control] read the frame in {:.0} ms ({})",
                             t_read.elapsed().as_secs_f64() * 1000.0,
@@ -261,7 +261,7 @@ impl crate::app::Editor {
                             Ok(()) => format!("ok {} {w}x{h}{}", s.path.display(), if s.settled { "" } else { " unsettled" }),
                             Err(e) => format!("error {e}"),
                         };
-                        if std::env::var_os("RUSTUDIO_CONTROL_DEBUG").is_some() {
+                        if std::env::var_os("ROBLOX_EDITOR_CONTROL_DEBUG").is_some() {
                             let epoch = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
                             eprintln!("[control] shot saved {:.0} ms after it was read, reply sent at {:.3}", t_read.elapsed().as_secs_f64() * 1000.0, epoch.as_secs_f64());
                         }

@@ -155,7 +155,7 @@ pub(crate) fn panel(ui: &egui::Ui, rect: egui::Rect, state: &mut EditorState) ->
     let targeted = from_virtual_keyboard(ui.ctx())
         || ui.rect_contains_pointer(rect)
         || (ui.ctx().pointer_hover_pos().is_none()
-            && rustudio_core::rustudio_settings::mobile_ui());
+            && roblox_editor_core::roblox_editor_settings::mobile_ui());
     targeted && handle(ui.ctx(), state, true)
 }
 

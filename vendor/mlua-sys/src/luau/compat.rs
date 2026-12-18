@@ -13,7 +13,7 @@ use super::luacode::*;
 pub const LUA_RESUMEERROR: c_int = -1;
 
 // Keep in sync with Bytecode.h
-// rustudio: Luau 745 writes bytecode v13 (max 14).
+// Roblox editor: Luau 745 writes bytecode v13 (max 14).
 const LBC_VERSION_MAX: u8 = 14;
 const LBC_TYPE_VERSION_MIN: u8 = 1;
 const LBC_TYPE_VERSION_MAX: u8 = 3;

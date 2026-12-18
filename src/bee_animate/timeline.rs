@@ -14,7 +14,7 @@ use crate::{
 };
 use egui::{Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2};
 use glam::{EulerRot, Mat3};
-use rustudio_render::camera::Camera;
+use roblox_editor_render::camera::Camera;
 
 use crate::anim_editor::{surfaces as form, theme::AceTheme};
 const RATE: f32 = TICK_FREQUENCY as f32;

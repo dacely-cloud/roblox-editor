@@ -1,6 +1,6 @@
 //! Modular native Rust plugins hosted inside [`super::PluginHost`].
 //!
-//! Native Rust tools (such as Rustudio's Animation Editor, and future modular
+//! Native Rust tools (such as Roblox editor's Animation Editor, and future modular
 //! ports of Toolbox / Terrain Editor / Asset Manager) implement [`NativePlugin`]
 //! and register into the same plugin host as Luau plugins rather than being
 //! hardcoded fields and `Tab::*` variants on `Editor`.
@@ -14,11 +14,11 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use rbx_dom_weak::types::Ref;
-use rustudio_core::doc::Document;
-use rustudio_core::rustudio_settings::{BuiltinTool, BuiltinToolChoices};
-use rustudio_render::camera::Camera;
-use rustudio_render::render::LineVertex;
-use rustudio_render::scene::Scene;
+use roblox_editor_core::doc::Document;
+use roblox_editor_core::roblox_editor_settings::{BuiltinTool, BuiltinToolChoices};
+use roblox_editor_render::camera::Camera;
+use roblox_editor_render::render::LineVertex;
+use roblox_editor_render::scene::Scene;
 use serde::{Deserialize, Serialize};
 
 use crate::app::Level;
@@ -46,7 +46,7 @@ pub struct NativeWidgetSpec {
 /// Static manifest describing one modular native Rust plugin.
 #[derive(Clone, Copy, Debug)]
 pub struct NativePluginMeta {
-    /// Stable unique id (e.g. `"rustudio_AnimationEditor"`).
+    /// Stable unique id (e.g. `"roblox_editor_AnimationEditor"`).
     pub id: &'static str,
     /// Human-readable name (e.g. `"Animation Editor"`).
     pub display_name: &'static str,
@@ -54,7 +54,7 @@ pub struct NativePluginMeta {
     pub description: &'static str,
     /// If this plugin provides one of the duplicated Studio tools, which one.
     /// Used to coordinate cleanly with `BuiltinToolChoices` (loading when set
-    /// to Rustudio's implementation, unloading when switched to Roblox's).
+    /// to Roblox editor's implementation, unloading when switched to Roblox's).
     pub builtin_tool: Option<BuiltinTool>,
     /// Logical shell capability / ribbon action id this plugin provides
     /// (e.g. `"clip_editor"`).
@@ -246,8 +246,8 @@ impl SuitePrefs {
             return PathBuf::from("/web-plugins/plugin_suite.json");
         }
         #[cfg(not(target_arch = "wasm32"))]
-        rustudio_core::paths::config()
-            .join("rustudio")
+        roblox_editor_core::paths::config()
+            .join("roblox-editor")
             .join("plugin_suite.json")
     }
 
@@ -255,7 +255,7 @@ impl SuitePrefs {
         #[cfg(target_arch = "wasm32")]
         {
             let _ = path;
-            return crate::plugin_store::web_fs::local_storage_get("rustudio.suite_prefs.v1")
+            return crate::plugin_store::web_fs::local_storage_get("roblox_editor.suite_prefs.v1")
                 .and_then(|s| serde_json::from_str(&s).ok())
                 .unwrap_or_default();
         }
@@ -271,7 +271,7 @@ impl SuitePrefs {
         {
             let _ = path;
             if let Ok(json) = serde_json::to_string(self) {
-                let _ = crate::plugin_store::web_fs::local_storage_set("rustudio.suite_prefs.v1", &json);
+                let _ = crate::plugin_store::web_fs::local_storage_set("roblox_editor.suite_prefs.v1", &json);
             }
             return;
         }
@@ -597,7 +597,7 @@ impl NativePluginHost {
     }
 }
 
-/// Registers Rustudio's default suite of modular native Rust plugins into `host`.
+/// Registers Roblox editor's default suite of modular native Rust plugins into `host`.
 pub fn register_default_suite(host: &mut NativePluginHost) {
     host.register_factory(crate::anim_editor::host::plugin_entry());
     host.register_factory(crate::bee_animate::host::plugin_entry());

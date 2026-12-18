@@ -1,4 +1,4 @@
-# rbx_binary 3.0.1, patched for rustudio
+# rbx_binary 3.0.1, patched for roblox-editor
 
 Vendored from crates.io (`rbx_binary` 3.0.1, part of
 [rbx-dom](https://github.com/rojo-rbx/rbx-dom), MIT; `LICENSE.txt` is
@@ -13,7 +13,7 @@ Changes, all in `src/deserializer/state.rs` (plus removing unused `benches/`):
   overrides before attaching the template in `finish()`.
 - Tracks `written_keys` / `templated_keys` so property migrations and duplicate
   chunks preserve last-writer-wins semantics.
-- Respects `RUSTUDIO_NO_SHARE_PROPS` to disable streaming template sharing for
+- Respects `ROBLOX_EDITOR_NO_SHARE_PROPS` to disable streaming template sharing for
   diagnostics.
 
 Why: Decoding 1M+ instance `.rbxl` places allocated ~4–5 GiB of duplicate

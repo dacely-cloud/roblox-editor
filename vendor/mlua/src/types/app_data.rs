@@ -20,7 +20,7 @@ type Slot = RefCell<Box<dyn Any>>;
 #[cfg(feature = "send")]
 type Slot = RefCell<Box<dyn Any + Send>>;
 
-/// rustudio: entries recently looked up, in front of the map (a runtime
+/// Roblox editor: entries recently looked up, in front of the map (a runtime
 /// looks the same few types up thousands of times a frame; the map probe
 /// and the `Any` downcast were ~140 instructions an access). Each holds a
 /// type and its slot in the map, valid until the map changes (`insert` /
@@ -35,7 +35,7 @@ pub struct AppData {
     borrow: Cell<usize>,
     recent: [Cell<Option<(TypeId, *const Slot)>>; RECENT],
     next: Cell<usize>,
-    /// rustudio: fixed-index direct slots `(RefCell ptr, typed data ptr)` for hot
+    /// Roblox editor: fixed-index direct slots `(RefCell ptr, typed data ptr)` for hot
     /// engine singletons (`World`, `Cache`, `Signals`, `Sched`, `Reentry`, `Budget`,
     /// `ChildIndex`, `Invokes`). Cleared on every `insert` / `remove`.
     fast_slots: [Cell<(*const Slot, *mut ())>; FAST_SLOTS],
@@ -164,7 +164,7 @@ impl AppData {
         }
     }
 
-    /// rustudio: scoped immutable access skipping `Ref::filter_map`, `Any::downcast_ref` vtable,
+    /// Roblox editor: scoped immutable access skipping `Ref::filter_map`, `Any::downcast_ref` vtable,
     /// and `self.borrow` cell bump. Safe because `slot::<T>()` matched `TypeId::of::<T>()`.
     #[inline]
     pub(crate) fn try_with_ref<T: 'static, R>(&self, f: impl FnOnce(&T) -> R) -> Option<R> {
@@ -174,7 +174,7 @@ impl AppData {
         Some(f(unsafe { &*ptr }))
     }
 
-    /// rustudio: scoped mutable access skipping `RefMut::filter_map`, `Any::downcast_mut` vtable,
+    /// Roblox editor: scoped mutable access skipping `RefMut::filter_map`, `Any::downcast_mut` vtable,
     /// and `self.borrow` cell bump. Safe because `slot::<T>()` matched `TypeId::of::<T>()`.
     #[inline]
     pub(crate) fn try_with_mut<T: 'static, R>(&self, f: impl FnOnce(&mut T) -> R) -> Option<R> {
@@ -184,7 +184,7 @@ impl AppData {
         Some(f(unsafe { &mut *ptr }))
     }
 
-    /// rustudio: O(1) fixed-slot immutable access (zero TypeId compare, zero recent loop,
+    /// Roblox editor: O(1) fixed-slot immutable access (zero TypeId compare, zero recent loop,
     /// zero downcast, zero borrow counter). Caller must use a unique `SLOT` per type `T`.
     #[inline(always)]
     pub(crate) fn try_with_fast_ref<const SLOT: usize, T: 'static, R>(
@@ -204,7 +204,7 @@ impl AppData {
         Some(f(unsafe { &*ptr }))
     }
 
-    /// rustudio: O(1) fixed-slot mutable access (zero TypeId compare, zero recent loop,
+    /// Roblox editor: O(1) fixed-slot mutable access (zero TypeId compare, zero recent loop,
     /// zero downcast, zero borrow counter). Caller must use a unique `SLOT` per type `T`.
     #[inline(always)]
     pub(crate) fn try_with_fast_mut<const SLOT: usize, T: 'static, R>(

@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use glam::{EulerRot, Mat3, Quat, Vec3};
-use rustudio_core::math::Xform;
+use roblox_editor_core::math::Xform;
 use serde::{Deserialize, Serialize};
 
 use crate::anim_editor::constants::{
@@ -118,7 +118,7 @@ pub fn path_value(path: &[String]) -> f64 {
 
 pub(crate) fn generate_guid() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
-    use rustudio_core::time::{SystemTime, UNIX_EPOCH};
+    use roblox_editor_core::time::{SystemTime, UNIX_EPOCH};
     static COUNTER: AtomicU64 = AtomicU64::new(1);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)

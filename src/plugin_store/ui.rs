@@ -16,8 +16,8 @@ use egui::{Align, Color32, Layout, RichText, Sense, Vec2};
 use super::manager::PluginManager;
 use super::permissions::{self, Ask};
 use super::{PluginKind, PluginSource};
-use rustudio_core::assets::SharedClient;
-use rustudio_engine::theme;
+use roblox_editor_core::assets::SharedClient;
+use roblox_editor_engine::theme;
 
 /// Kind of a Built-in Suite entry shown in Manage Plugins.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -167,7 +167,7 @@ impl ManageUi {
             .filter(|p| p.kind == PluginKind::Local)
             .map(|p| p.id.clone())
             .collect();
-        self.import_local_watch = Some((existing, rustudio_core::log::debug_entry_count()));
+        self.import_local_watch = Some((existing, roblox_editor_core::log::debug_entry_count()));
         self.import_status = None;
     }
 
@@ -213,10 +213,10 @@ pub fn show_with_suite(
             .filter(|p| p.kind == PluginKind::Local && !prev_ids.contains(&p.id))
             .map(|p| p.name.clone())
             .collect();
-        let cur_log_len = rustudio_core::log::debug_entry_count();
+        let cur_log_len = roblox_editor_core::log::debug_entry_count();
         let mut err_msg: Option<String> = None;
         if cur_log_len != prev_log_len {
-            let snap = rustudio_core::log::debug_snapshot("", None, &[]);
+            let snap = roblox_editor_core::log::debug_snapshot("", None, &[]);
             if let Some(line) = snap
                 .lines()
                 .rev()
@@ -523,7 +523,7 @@ fn plugin_matches_filter(p: &PluginSource, desc: &str, query_lower: &str) -> boo
 fn filter_bar(ui: &mut egui::Ui, value: &mut String, hint: &str, count: Option<(usize, usize)>) {
     ui.horizontal(|ui| {
         let (icon_r, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
-        rustudio_engine::ti::paint(ui.painter(), icon_r.shrink(1.0), "search", theme::text_dim());
+        roblox_editor_engine::ti::paint(ui.painter(), icon_r.shrink(1.0), "search", theme::text_dim());
         let reserve = if value.is_empty() { 0.0 } else { 92.0 };
         let w = (ui.available_width() - reserve).max(120.0);
         let resp = ui.add(
@@ -686,7 +686,7 @@ fn suite_row(ui: &mut egui::Ui, item: &SuiteItem, alt: bool, actions: &mut Vec<S
         });
         if item.overridden_by_roblox {
             ui.label(
-                RichText::new("Using Roblox's built-in plugin (change in Studio Settings > rustudio)")
+                RichText::new("Using Roblox's built-in plugin (change in Studio Settings > Roblox editor)")
                     .small()
                     .color(theme::warn()),
             );
@@ -739,7 +739,7 @@ fn header_actions(
         {
             m.update_all(client.clone());
         }
-        // "+": find plugins (Studio opens the Toolbox's Plugins; rustudio
+        // "+": find plugins (Studio opens the Toolbox's Plugins; Roblox editor
         // searches the Creator Store here).
         let plus = ui.add(
             egui::Button::new(RichText::new("+").strong().color(on_blue).size(16.0))
@@ -819,7 +819,7 @@ fn card(ui: &mut egui::Ui, m: &mut PluginManager, client: Option<SharedClient>, 
             }
             None => {
                 ui.painter().rect_filled(r, 2.0, theme::panel_alt());
-                rustudio_engine::ti::paint(ui.painter(), r.shrink(14.0), if p.kind == PluginKind::Local { "file" } else { "plug" }, theme::text_dim());
+                roblox_editor_engine::ti::paint(ui.painter(), r.shrink(14.0), if p.kind == PluginKind::Local { "file" } else { "plug" }, theme::text_dim());
             }
         }
         ui.add_space(14.0);
@@ -957,7 +957,7 @@ fn perm_summary(ui: &mut egui::Ui, m: &mut PluginManager, p: &PluginSource) {
         if !perms.http.is_empty() {
             let ok = perms.http.values().filter(|v| **v).count();
             ui.label(RichText::new("HTTP Requests").small());
-            ui.label(rustudio_engine::ti::text("check", 12.0));
+            ui.label(roblox_editor_engine::ti::text("check", 12.0));
             ui.label(RichText::new(ok.to_string()).small());
             ui.label(RichText::new("|").small().color(theme::text_dim()));
         }
@@ -965,7 +965,7 @@ fn perm_summary(ui: &mut egui::Ui, m: &mut PluginManager, p: &PluginSource) {
             ui.label(RichText::new(if si { "Script Injection Allowed" } else { "Script Injection Denied" }).small());
             ui.label(RichText::new("|").small().color(theme::text_dim()));
         }
-        if ui.small_button(rustudio_engine::ti::text("pencil", 12.0)).on_hover_text("Edit permissions").clicked() {
+        if ui.small_button(roblox_editor_engine::ti::text("pencil", 12.0)).on_hover_text("Edit permissions").clicked() {
             m.ui.perms_page = Some(p.id.clone());
         }
     });
@@ -1183,7 +1183,7 @@ fn import_window(ctx: &egui::Context, m: &mut PluginManager) {
         .collapsible(false)
         .default_width(win_w)
         .show(ctx, |ui| {
-        ui.label("Copies the local and installed plugins (and their settings) of a Roblox Studio install into rustudio. Studio's files are only read.");
+        ui.label("Copies the local and installed plugins (and their settings) of a Roblox Studio install into Roblox editor. Studio's files are only read.");
         ui.separator();
         let found = super::import::detect();
         if found.is_empty() {
@@ -1289,7 +1289,7 @@ fn publish_dialog(ctx: &egui::Context, m: &mut PluginManager, client: Option<Sha
     });
     if let Some(overwrite) = send {
         let d = m.ui.publish.take().unwrap();
-        let req = rustudio_account::plugins::PublishRequest { overwrite, name: d.name.trim().to_string(), description: d.description, group_id: None };
+        let req = roblox_editor_account::plugins::PublishRequest { overwrite, name: d.name.trim().to_string(), description: d.description, group_id: None };
         m.publish(client, req, d.rbxm);
     } else if close {
         m.ui.publish = None;
@@ -1308,8 +1308,8 @@ pub fn open_plugins_folder(m: &mut PluginManager) {
     #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
     match m.store.ensure_plugins_dir() {
         Ok(d) => {
-            if std::env::var_os("RUSTUDIO_NO_OPEN").is_none() {
-                let _ = rustudio_core::platform::open_path(&d);
+            if std::env::var_os("ROBLOX_EDITOR_NO_OPEN").is_none() {
+                let _ = roblox_editor_core::platform::open_path(&d);
             }
             m.lines.push(super::manager::Line { level: super::watcher::Level::Info, text: format!("Plugins folder: {}", d.display()) });
         }

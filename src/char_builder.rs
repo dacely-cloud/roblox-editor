@@ -2,7 +2,7 @@
 //! from Roblox outfits and avatars. Studio's Rig Builder plugin is a list of
 //! outfit ids (RigPresets: GetHumanoidDescriptionFromOutfitId →
 //! CreateHumanoidModelFromDescription, grey 0.5 body, prebaked animations
-//! cleared, model "Rig" dropped where the screen centre hits). rustudio's
+//! cleared, model "Rig" dropped where the screen centre hits). Roblox editor's
 //! keeps those presets and adds thumbnails, the person's own saved outfits,
 //! friends and player search, options (anchored, clothing, real colours,
 //! Animate script) and inserting as StarterPlayer.StarterCharacter.
@@ -14,16 +14,16 @@ use egui::{Color32, Rect, Sense, Vec2};
 use rbx_dom_weak::types::{Ref, Variant};
 use rbx_dom_weak::{ustr, InstanceBuilder};
 #[cfg(not(target_arch = "wasm32"))]
-use rustudio_account::characters::{self, Outfit, Person, Thumb};
+use roblox_editor_account::characters::{self, Outfit, Person, Thumb};
 #[cfg(target_arch = "wasm32")]
 use self::web_characters::{self as characters, Outfit, Person, Thumb};
-use rustudio_core::time::{Duration, Instant};
+use roblox_editor_core::time::{Duration, Instant};
 
 use crate::app::Editor;
-use rustudio_engine::avatar::{self, AvatarLook};
-use rustudio_core::doc;
-use rustudio_engine::rig::{self, RigType};
-use rustudio_engine::theme;
+use roblox_editor_engine::avatar::{self, AvatarLook};
+use roblox_editor_core::doc;
+use roblox_editor_engine::rig::{self, RigType};
+use roblox_editor_engine::theme;
 
 /// Studio's presets (RigGenerator/Src/RigPresets): label, masculine outfit,
 /// feminine outfit.
@@ -266,7 +266,7 @@ fn tab_button(ui: &mut egui::Ui, icon: &str, label: &str, on: bool) -> bool {
         p.rect_filled(r, 4.0, theme::hover_bg());
     }
     let col = if on { Color32::WHITE } else { theme::text_dim() };
-    rustudio_engine::ti::paint(p, Rect::from_center_size(egui::pos2(r.min.x + 14.0, r.center().y), Vec2::splat(15.0)), icon, col);
+    roblox_editor_engine::ti::paint(p, Rect::from_center_size(egui::pos2(r.min.x + 14.0, r.center().y), Vec2::splat(15.0)), icon, col);
     p.text(egui::pos2(r.min.x + 25.0, r.center().y), egui::Align2::LEFT_CENTER, label, font, col);
     if on {
         p.rect_filled(Rect::from_min_max(egui::pos2(r.min.x + 4.0, r.max.y - 2.0), egui::pos2(r.max.x - 4.0, r.max.y)), 1.0, theme::accent());
@@ -330,7 +330,7 @@ impl CharBuilder {
                     Pick::Outfit { .. } => "shirt",
                     Pick::User { .. } => "user",
                 };
-                rustudio_engine::ti::paint(ui.painter(), Rect::from_center_size(img.center(), Vec2::splat(34.0)), icon, theme::text_dim());
+                roblox_editor_engine::ti::paint(ui.painter(), Rect::from_center_size(img.center(), Vec2::splat(34.0)), icon, theme::text_dim());
             }
         }
         if busy {
@@ -700,7 +700,7 @@ impl Editor {
         let m = rig::insert_character(&mut tmp.dom, root, &name, rig_type, &look.colors, &scales, humanoid);
         avatar::dress(&mut tmp, m, &look);
         if animate {
-            rustudio_core::default_scripts::insert_character_scripts(&mut tmp, m, rig_type);
+            roblox_editor_core::default_scripts::insert_character_scripts(&mut tmp, m, rig_type);
             if rig_type == RigType::R15 {
                 avatar::put_on_animations(&mut tmp, m, &look);
             }
@@ -717,7 +717,7 @@ impl Editor {
             .into_iter()
             .filter_map(|c| {
                 let i = tmp.dom.get_by_ref(c)?;
-                doc::is_a(&i.class, "BasePart").then(|| (c, rustudio_engine::rig::studio_collides(&i.name, rig_type)))
+                doc::is_a(&i.class, "BasePart").then(|| (c, roblox_editor_engine::rig::studio_collides(&i.name, rig_type)))
             })
             .collect();
         for (c, on) in body {
@@ -1021,7 +1021,7 @@ impl Editor {
                 let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 28.0), Sense::hover());
                 ui.painter().rect_filled(r, 5.0, theme::panel_dark());
                 ui.painter().rect_stroke(r, 5.0, egui::Stroke::new(1.0, theme::divider()), egui::StrokeKind::Inside);
-                rustudio_engine::ti::paint(ui.painter(), Rect::from_center_size(egui::pos2(r.min.x + 15.0, r.center().y), Vec2::splat(15.0)), "search", theme::text_dim());
+                roblox_editor_engine::ti::paint(ui.painter(), Rect::from_center_size(egui::pos2(r.min.x + 15.0, r.center().y), Vec2::splat(15.0)), "search", theme::text_dim());
                 let edit = egui::TextEdit::singleline(&mut cb.query)
                     .hint_text("Find a player by name or id")
                     .frame(egui::Frame::NONE)
@@ -1033,7 +1033,7 @@ impl Editor {
                 if !cb.query.is_empty() {
                     let x = Rect::from_center_size(egui::pos2(r.max.x - 14.0, r.center().y), Vec2::splat(18.0));
                     let xr = ui.interact(x, ui.id().with("char-search-clear"), Sense::click());
-                    rustudio_engine::ti::paint(ui.painter(), x.shrink(2.0), "x", if xr.hovered() { theme::text() } else { theme::text_dim() });
+                    roblox_editor_engine::ti::paint(ui.painter(), x.shrink(2.0), "x", if xr.hovered() { theme::text() } else { theme::text_dim() });
                     if xr.clicked() {
                         cb.query.clear();
                         cb.searched.clear();
@@ -1168,7 +1168,7 @@ impl Editor {
 /// Moves a model so its feet stand on `ground` (its root over it), turned
 /// `yaw` radians about Y from the rig's built facing.
 fn place_model(d: &mut doc::Document, m: Ref, ground: glam::Vec3, yaw: f32) {
-    use rustudio_core::math::Xform;
+    use roblox_editor_core::math::Xform;
     let parts: Vec<Ref> = d.dom.descendants_of(m).filter(|i| doc::is_a(&i.class, "BasePart")).map(|i| i.referent()).collect();
     let xf = |d: &doc::Document, r: Ref| match d.dom.get_by_ref(r).and_then(|i| i.properties.get(&ustr("CFrame"))) {
         Some(Variant::CFrame(c)) => Some(Xform::from_cframe(c)),
@@ -1242,7 +1242,7 @@ fn fix_color_types(d: &mut doc::Document, m: Ref) {
 /// in the rest pose: Part1 = Part0 · C0 · C1⁻¹ (Motor6D, Weld, ManualWeld,
 /// Snap, Glue), either way round, each part once.
 fn solve_rest_pose(d: &mut doc::Document, m: Ref) {
-    use rustudio_core::math::Xform;
+    use roblox_editor_core::math::Xform;
     use std::collections::{HashMap, HashSet, VecDeque};
     let cf = |d: &doc::Document, r: Ref, k: &str| match d.dom.get_by_ref(r).and_then(|i| i.properties.get(&ustr(k))) {
         Some(Variant::CFrame(c)) => Some(Xform::from_cframe(c)),
@@ -1292,19 +1292,19 @@ fn solve_rest_pose(d: &mut doc::Document, m: Ref) {
 }
 
 /// Async browser (`wasm32`) Roblox character / outfit / thumbnail / avatar-asset
-/// loader using `rustudio_account`'s existing same-origin `/__rbx/` fetch bridge.
+/// loader using `roblox_editor_account`'s existing same-origin `/__rbx/` fetch bridge.
 #[cfg(target_arch = "wasm32")]
 mod web_characters {
     use std::collections::HashSet;
 
     use rbx_dom_weak::types::Variant;
     use rbx_dom_weak::{ustr, WeakDom};
-    use rustudio_account::avatar::AvatarInfo;
-    use rustudio_account::session::Session;
-    use rustudio_account::web::web_http;
-    use rustudio_core::doc;
-    use rustudio_engine::avatar::{self, AvatarLook};
-    use rustudio_engine::rig::{BodyColors, Scales};
+    use roblox_editor_account::avatar::AvatarInfo;
+    use roblox_editor_account::session::Session;
+    use roblox_editor_account::web::web_http;
+    use roblox_editor_core::doc;
+    use roblox_editor_engine::avatar::{self, AvatarLook};
+    use roblox_editor_engine::rig::{BodyColors, Scales};
 
     #[derive(Debug, Clone)]
     pub struct Person {
@@ -1640,7 +1640,7 @@ mod web_characters {
             wasm_bindgen_futures::spawn_local(async move {
                 let bytes = match sess.download_asset_async(id, None).await {
                     Ok(b) => Ok(b),
-                    Err(_) => rustudio_account::api::public_asset_async(id)
+                    Err(_) => roblox_editor_account::api::public_asset_async(id)
                         .await
                         .map_err(|e| e.to_string()),
                 };
@@ -1765,7 +1765,7 @@ mod web_characters {
         prefetch_ids.dedup();
         for uri in prefetch_ids {
             wasm_bindgen_futures::spawn_local(async move {
-                let _ = rustudio_core::assets::prefetch_content_async(&uri).await;
+                let _ = roblox_editor_core::assets::prefetch_content_async(&uri).await;
             });
         }
         Ok(look)

@@ -1,5 +1,5 @@
 //! Drawing the Asset Manager panel 1:1 with Roblox Studio's modern Asset
-//! Manager, in rustudio's dark Studio theme (`theme.rs`) and Tabler icons.
+//! Manager, in Roblox editor's dark Studio theme (`theme.rs`) and Tabler icons.
 
 use egui::{Align2, Color32, FontFamily, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2};
 use rbx_dom_weak::types::Ref;
@@ -10,7 +10,7 @@ use super::{
 };
 use crate::toolbox::thumbs::Thumb;
 use crate::toolbox::ui::ToolboxDrag;
-use rustudio_engine::theme;
+use roblox_editor_engine::theme;
 
 /// The Asset Manager search box's narrowest width.
 const SEARCH_MIN_W: f32 = 110.0;
@@ -36,7 +36,7 @@ fn medium(size: f32) -> FontId {
 }
 
 fn icon(p: &egui::Painter, r: Rect, name: &str, c: Color32) {
-    rustudio_engine::ti::paint(p, r, name, c);
+    roblox_editor_engine::ti::paint(p, r, name, c);
 }
 
 fn kind_color(k: AssetKind) -> Color32 {
@@ -689,7 +689,7 @@ impl AssetManager {
     fn draw_sidebar(&mut self, ui: &mut egui::Ui, rect: Rect, dctx: &DrawCtx<'_>) {
         ui.painter().rect_filled(rect, 0.0, theme::panel_dark());
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(Vec2::new(4.0, 6.0))));
-        let mobile = cfg!(target_os = "android") || rustudio_core::rustudio_settings::mobile_ui();
+        let mobile = cfg!(target_os = "android") || roblox_editor_core::roblox_editor_settings::mobile_ui();
         egui::ScrollArea::vertical()
             .id_salt("am_sidebar")
             .scroll_source(egui::scroll_area::ScrollSource {
@@ -1140,7 +1140,7 @@ impl AssetManager {
 
         // Only the rows on screen are drawn (a group with 8290 experiences
         // assets drew every tile each frame: 18 fps).
-        let mobile = cfg!(target_os = "android") || rustudio_core::rustudio_settings::mobile_ui();
+        let mobile = cfg!(target_os = "android") || roblox_editor_core::roblox_editor_settings::mobile_ui();
         egui::ScrollArea::vertical()
             .id_salt("am_grid_scroll")
             .scroll_source(egui::scroll_area::ScrollSource {
@@ -1263,7 +1263,7 @@ impl AssetManager {
 
     fn draw_asset_card(&mut self, ui: &mut egui::Ui, entry: &AssetEntry, visible: &[AssetEntry], size: Vec2, universe_id: Option<u64>) {
         let selected = self.selected.contains(&entry.id);
-        let mobile = cfg!(target_os = "android") || rustudio_core::rustudio_settings::mobile_ui();
+        let mobile = cfg!(target_os = "android") || roblox_editor_core::roblox_editor_settings::mobile_ui();
         let (r, resp) = ui.allocate_exact_size(
             size,
             if mobile { Sense::click() } else { Sense::click_and_drag() },
@@ -1463,7 +1463,7 @@ impl AssetManager {
         });
 
         let row_h = 28.0;
-        let mobile = cfg!(target_os = "android") || rustudio_core::rustudio_settings::mobile_ui();
+        let mobile = cfg!(target_os = "android") || roblox_editor_core::roblox_editor_settings::mobile_ui();
         egui::ScrollArea::vertical()
             .id_salt("am_list_scroll")
             .scroll_source(egui::scroll_area::ScrollSource {
@@ -1639,7 +1639,7 @@ impl AssetManager {
             return;
         };
 
-        let mobile = cfg!(target_os = "android") || rustudio_core::rustudio_settings::mobile_ui();
+        let mobile = cfg!(target_os = "android") || roblox_editor_core::roblox_editor_settings::mobile_ui();
         egui::ScrollArea::vertical()
             .id_salt("am_details_scroll")
             .scroll_source(egui::scroll_area::ScrollSource {
@@ -2190,7 +2190,7 @@ impl AssetManager {
                     let is_local_importable = |p: &std::path::Path| {
                         p.extension()
                             .and_then(|e| e.to_str())
-                            .is_some_and(rustudio_core::asset_import::is_supported_import_ext)
+                            .is_some_and(roblox_editor_core::asset_import::is_supported_import_ext)
                     };
                     let is_local_ready = |i: &super::ImportItem| {
                         matches!(i.status, ImportStatus::Pending | ImportStatus::Failed(_))

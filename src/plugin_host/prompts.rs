@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 #[cfg(any(target_os = "ios", target_os = "android"))]
-use rustudio_core::ios_dialog as rfd;
+use roblox_editor_core::ios_dialog as rfd;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum PromptKind {
@@ -247,7 +247,7 @@ pub fn open_url_later(url: String) {
 pub fn model_upload(title: &str, description: &str, user_id: u64) -> (&'static str, String, serde_json::Value) {
     (
         "POST",
-        rustudio_account::plugins::USER_AUTH_ASSETS_URL.to_string(),
+        roblox_editor_account::plugins::USER_AUTH_ASSETS_URL.to_string(),
         serde_json::json!({
             "assetType": "Model",
             "displayName": title,
@@ -259,7 +259,7 @@ pub fn model_upload(title: &str, description: &str, user_id: u64) -> (&'static s
 
 /// The Asset Configuration windows: Save uploads the selection on a worker
 /// thread (only from a person's click: harness answers never upload).
-fn asset_config_ui(ctx: &egui::Context, _doc: &rustudio_core::doc::Document) {
+fn asset_config_ui(ctx: &egui::Context, _doc: &roblox_editor_core::doc::Document) {
     CONFIGS.with(|c| {
         let mut close = Vec::new();
         for cfg in c.borrow_mut().iter_mut() {
@@ -294,7 +294,7 @@ fn asset_config_ui(ctx: &egui::Context, _doc: &rustudio_core::doc::Document) {
 /// context; `doc` answers ExportPlace / ExportSelection). File dialogs are
 /// native (rfd), awaited off the UI thread; the asset-id picker is a
 /// window like Studio's Asset Configuration.
-pub fn ui(ctx: &egui::Context, doc: &rustudio_core::doc::Document) {
+pub fn ui(ctx: &egui::Context, doc: &roblox_editor_core::doc::Document) {
     for (id, kind) in take_new() {
         match kind {
             PromptKind::ImportFile { filters, multi } => {
@@ -473,14 +473,14 @@ fn spawn(ctx: &egui::Context, id: u64, d: rfd::AsyncFileDialog, pick: Pick, job:
 
 /// Wavefront OBJ of the parts under `refs` (each part as its box; a
 /// MeshPart / union as its bounding box).
-pub fn obj_text(doc: &rustudio_core::doc::Document, refs: &[rbx_dom_weak::types::Ref]) -> String {
+pub fn obj_text(doc: &roblox_editor_core::doc::Document, refs: &[rbx_dom_weak::types::Ref]) -> String {
     use rbx_dom_weak::types::Variant;
-    let mut out = String::from("# Exported by rustudio\n");
+    let mut out = String::from("# Exported by Roblox editor\n");
     let mut base = 1;
     let mut seen = std::collections::HashSet::new();
     for r in refs {
         for i in doc.dom.descendants_of(*r) {
-            if !seen.insert(i.referent()) || !rustudio_core::doc::is_a(i.class.as_str(), "BasePart") {
+            if !seen.insert(i.referent()) || !roblox_editor_core::doc::is_a(i.class.as_str(), "BasePart") {
                 continue;
             }
             let (Some(Variant::CFrame(cf)), Some(Variant::Vector3(size))) =

@@ -52,19 +52,19 @@ private typealias ObjcExceptionCallback = @convention(c) (
 private var gPreviousObjCExceptionHandler: (@convention(c) (NSException) -> Void)?
 private var gObjcExceptionCb: ObjcExceptionCallback?
 
-private let rustudioUncaughtObjCExceptionHandler: @convention(c) (NSException) -> Void = { exception in
+private let robloxEditorUncaughtObjCExceptionHandler: @convention(c) (NSException) -> Void = { exception in
     let name = exception.name.rawValue
     let reason = exception.reason ?? ""
     let stack = exception.callStackSymbols.joined(separator: "\n")
-    RustudioIosBridge.shared.recordUncaughtException(name: name, reason: reason, stack: stack)
+    RobloxEditorIosBridge.shared.recordUncaughtException(name: name, reason: reason, stack: stack)
     gPreviousObjCExceptionHandler?(exception)
 }
 
 /// Real `UIApplicationDelegate` instantiated by `UIApplicationMain` (wired via
 /// vendored `winit`). Handles cold- and warm-launch document opens from the iOS
 /// Files app, AirDrop, Discord, and the Share Sheet.
-@objc(RustudioAppDelegate)
-public final class RustudioAppDelegate: NSObject, UIApplicationDelegate {
+@objc(RobloxEditorAppDelegate)
+public final class RobloxEditorAppDelegate: NSObject, UIApplicationDelegate {
     public override init() {
         super.init()
     }
@@ -74,7 +74,7 @@ public final class RustudioAppDelegate: NSObject, UIApplicationDelegate {
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
         if let url = launchOptions?[.url] as? URL {
-            RustudioIosBridge.shared.noteLaunchURL(url)
+            RobloxEditorIosBridge.shared.noteLaunchURL(url)
         }
         return true
     }
@@ -84,12 +84,12 @@ public final class RustudioAppDelegate: NSObject, UIApplicationDelegate {
         open url: URL,
         options: [UIApplication.OpenURLOptionsKey: Any] = [:]
     ) -> Bool {
-        RustudioIosBridge.shared.clearLaunchURL()
-        return RustudioIosBridge.shared.handleIncomingOpenURL(url)
+        RobloxEditorIosBridge.shared.clearLaunchURL()
+        return RobloxEditorIosBridge.shared.handleIncomingOpenURL(url)
     }
 }
 
-private final class RustudioIosTextPosition: UITextPosition {
+private final class RobloxEditorIosTextPosition: UITextPosition {
     let offset: Int
 
     init(offset: Int) {
@@ -98,15 +98,15 @@ private final class RustudioIosTextPosition: UITextPosition {
     }
 }
 
-private final class RustudioIosTextRange: UITextRange {
-    let startPos: RustudioIosTextPosition
-    let endPos: RustudioIosTextPosition
+private final class RobloxEditorIosTextRange: UITextRange {
+    let startPos: RobloxEditorIosTextPosition
+    let endPos: RobloxEditorIosTextPosition
 
     init(start: Int, end: Int) {
         let lo = min(start, end)
         let hi = max(start, end)
-        self.startPos = RustudioIosTextPosition(offset: lo)
-        self.endPos = RustudioIosTextPosition(offset: hi)
+        self.startPos = RobloxEditorIosTextPosition(offset: lo)
+        self.endPos = RobloxEditorIosTextPosition(offset: hi)
         super.init()
     }
 
@@ -116,13 +116,13 @@ private final class RustudioIosTextRange: UITextRange {
 }
 
 /// Invisible full-bounds `UITextInput` responder that owns the iOS/iPadOS
-/// software keyboard session so Rustudio gets:
+/// software keyboard session so Roblox editor gets:
 /// - Native iPadOS shortcut bar (`inputAssistantItem`) / iPhone toolbar
 ///   (`inputAccessoryView`) with Undo, Redo, Select All, Cut, Copy, Paste, Done
 /// - Spacebar trackpad floating cursor (`begin/update/endFloatingCursor`)
 /// - Marked-text / IME composition support and reliable Return key delivery
-private final class RustudioIosTextInputView: UIView, UITextInput {
-    weak var bridge: RustudioIosBridge?
+private final class RobloxEditorIosTextInputView: UIView, UITextInput {
+    weak var bridge: RobloxEditorIosBridge?
     weak var inputDelegate: UITextInputDelegate?
     var markedTextStyle: [NSAttributedString.Key: Any]?
 
@@ -149,7 +149,7 @@ private final class RustudioIosTextInputView: UIView, UITextInput {
 
     var hasActiveMarkedText: Bool { !markedText.isEmpty }
 
-    init(bridge: RustudioIosBridge) {
+    init(bridge: RobloxEditorIosBridge) {
         self.bridge = bridge
         super.init(frame: .zero)
         self.isUserInteractionEnabled = false
@@ -369,17 +369,17 @@ private final class RustudioIosTextInputView: UIView, UITextInput {
     // MARK: - UITextInput
 
     var beginningOfDocument: UITextPosition {
-        RustudioIosTextPosition(offset: 0)
+        RobloxEditorIosTextPosition(offset: 0)
     }
 
     var endOfDocument: UITextPosition {
-        RustudioIosTextPosition(offset: docUtf16Length)
+        RobloxEditorIosTextPosition(offset: docUtf16Length)
     }
 
     var selectedTextRange: UITextRange? {
         get {
             let pos = defaultCaretOffset
-            return RustudioIosTextRange(start: pos, end: pos)
+            return RobloxEditorIosTextRange(start: pos, end: pos)
         }
         set {
             // Selection state lives in egui/Rust.
@@ -388,7 +388,7 @@ private final class RustudioIosTextInputView: UIView, UITextInput {
 
     var markedTextRange: UITextRange? {
         guard !markedText.isEmpty else { return nil }
-        return RustudioIosTextRange(start: 1, end: 1 + markedText.utf16.count)
+        return RobloxEditorIosTextRange(start: 1, end: 1 + markedText.utf16.count)
     }
 
     var tokenizer: UITextInputTokenizer {
@@ -396,7 +396,7 @@ private final class RustudioIosTextInputView: UIView, UITextInput {
     }
 
     func text(in range: UITextRange) -> String? {
-        guard let r = range as? RustudioIosTextRange else { return nil }
+        guard let r = range as? RobloxEditorIosTextRange else { return nil }
         let doc = virtualDocument
         let utf16 = doc.utf16
         let start = clampOffset(r.startPos.offset)
@@ -426,17 +426,17 @@ private final class RustudioIosTextInputView: UIView, UITextInput {
     }
 
     func textRange(from fromPosition: UITextPosition, to toPosition: UITextPosition) -> UITextRange? {
-        guard let a = fromPosition as? RustudioIosTextPosition,
-              let b = toPosition as? RustudioIosTextPosition
+        guard let a = fromPosition as? RobloxEditorIosTextPosition,
+              let b = toPosition as? RobloxEditorIosTextPosition
         else { return nil }
-        return RustudioIosTextRange(start: clampOffset(a.offset), end: clampOffset(b.offset))
+        return RobloxEditorIosTextRange(start: clampOffset(a.offset), end: clampOffset(b.offset))
     }
 
     func position(from position: UITextPosition, offset: Int) -> UITextPosition? {
-        guard let p = position as? RustudioIosTextPosition else { return nil }
+        guard let p = position as? RobloxEditorIosTextPosition else { return nil }
         let target = p.offset + offset
         guard target >= 0 && target <= docUtf16Length else { return nil }
-        return RustudioIosTextPosition(offset: target)
+        return RobloxEditorIosTextPosition(offset: target)
     }
 
     func position(from position: UITextPosition, in direction: UITextLayoutDirection, offset: Int) -> UITextPosition? {
@@ -453,8 +453,8 @@ private final class RustudioIosTextInputView: UIView, UITextInput {
     }
 
     func compare(_ position: UITextPosition, to other: UITextPosition) -> ComparisonResult {
-        guard let a = position as? RustudioIosTextPosition,
-              let b = other as? RustudioIosTextPosition
+        guard let a = position as? RobloxEditorIosTextPosition,
+              let b = other as? RobloxEditorIosTextPosition
         else { return .orderedSame }
         if a.offset < b.offset { return .orderedAscending }
         if a.offset > b.offset { return .orderedDescending }
@@ -462,14 +462,14 @@ private final class RustudioIosTextInputView: UIView, UITextInput {
     }
 
     func offset(from: UITextPosition, to toPosition: UITextPosition) -> Int {
-        guard let a = from as? RustudioIosTextPosition,
-              let b = toPosition as? RustudioIosTextPosition
+        guard let a = from as? RobloxEditorIosTextPosition,
+              let b = toPosition as? RobloxEditorIosTextPosition
         else { return 0 }
         return b.offset - a.offset
     }
 
     func position(within range: UITextRange, farthestIn direction: UITextLayoutDirection) -> UITextPosition? {
-        guard let r = range as? RustudioIosTextRange else { return nil }
+        guard let r = range as? RobloxEditorIosTextRange else { return nil }
         switch direction {
         case .left, .up:
             return r.startPos
@@ -481,14 +481,14 @@ private final class RustudioIosTextInputView: UIView, UITextInput {
     }
 
     func characterRange(byExtending position: UITextPosition, in direction: UITextLayoutDirection) -> UITextRange? {
-        guard let p = position as? RustudioIosTextPosition else { return nil }
+        guard let p = position as? RobloxEditorIosTextPosition else { return nil }
         switch direction {
         case .left, .up:
-            return RustudioIosTextRange(start: 0, end: clampOffset(p.offset))
+            return RobloxEditorIosTextRange(start: 0, end: clampOffset(p.offset))
         case .right, .down:
-            return RustudioIosTextRange(start: clampOffset(p.offset), end: docUtf16Length)
+            return RobloxEditorIosTextRange(start: clampOffset(p.offset), end: docUtf16Length)
         @unknown default:
-            return RustudioIosTextRange(start: clampOffset(p.offset), end: docUtf16Length)
+            return RobloxEditorIosTextRange(start: clampOffset(p.offset), end: docUtf16Length)
         }
     }
 
@@ -511,7 +511,7 @@ private final class RustudioIosTextInputView: UIView, UITextInput {
     }
 
     func closestPosition(to point: CGPoint) -> UITextPosition? {
-        RustudioIosTextPosition(offset: defaultCaretOffset)
+        RobloxEditorIosTextPosition(offset: defaultCaretOffset)
     }
 
     func closestPosition(to point: CGPoint, within range: UITextRange) -> UITextPosition? {
@@ -586,9 +586,9 @@ private final class RustudioIosTextInputView: UIView, UITextInput {
     }
 }
 
-/// Native UIKit/AVFoundation bridge called from Rust (`crates/rustudio-core/src/ios_ffi.rs`).
-private final class RustudioIosBridge: NSObject {
-    static let shared = RustudioIosBridge()
+/// Native UIKit/AVFoundation bridge called from Rust (`crates/roblox-editor-core/src/ios_ffi.rs`).
+private final class RobloxEditorIosBridge: NSObject {
+    static let shared = RobloxEditorIosBridge()
 
     private let lock = NSLock()
     private var cachedSafeInsets: (Float, Float, Float, Float) = (0, 0, 0, 0)
@@ -604,7 +604,7 @@ private final class RustudioIosBridge: NSObject {
     private var exceptionHandlerInstalled = false
     private var isRedirectingFirstResponder = false
     private var nativeAccessoryHidden = false
-    private var textInputView: RustudioIosTextInputView?
+    private var textInputView: RobloxEditorIosTextInputView?
     private var hardwareKeyboardConnected = false
     private var sawHardwareKey = false
     private var modifierMask: UInt32 = 0
@@ -624,9 +624,9 @@ private final class RustudioIosBridge: NSObject {
     private var backgroundTaskId: UIBackgroundTaskIdentifier = .invalid
 
     func install() {
-        // Keep `RustudioAppDelegate` linked and registered with the ObjC runtime
+        // Keep `RobloxEditorAppDelegate` linked and registered with the ObjC runtime
         // before `winit` calls `UIApplicationMain`.
-        _ = RustudioAppDelegate.self
+        _ = RobloxEditorAppDelegate.self
         installUncaughtExceptionHandlerIfNeeded()
         if Thread.isMainThread {
             let pad = UIDevice.current.userInterfaceIdiom == .pad
@@ -658,7 +658,7 @@ private final class RustudioIosBridge: NSObject {
         exceptionHandlerInstalled = true
         lock.unlock()
         gPreviousObjCExceptionHandler = NSGetUncaughtExceptionHandler()
-        NSSetUncaughtExceptionHandler(rustudioUncaughtObjCExceptionHandler)
+        NSSetUncaughtExceptionHandler(robloxEditorUncaughtObjCExceptionHandler)
     }
 
     func setObjcExceptionCallback(_ cb: ObjcExceptionCallback?) {
@@ -666,7 +666,7 @@ private final class RustudioIosBridge: NSObject {
     }
 
     func recordUncaughtException(name: String, reason: String, stack: String) {
-        NSLog("[RustudioIosBridge] Uncaught NSException %@: %@\n%@", name, reason, stack)
+        NSLog("[RobloxEditorIosBridge] Uncaught NSException %@: %@\n%@", name, reason, stack)
         if let cb = gObjcExceptionCb {
             name.withCString { namePtr in
                 reason.withCString { reasonPtr in
@@ -686,7 +686,7 @@ private final class RustudioIosBridge: NSObject {
             return
         }
         let crashDir = caches
-            .appendingPathComponent("rustudio", isDirectory: true)
+            .appendingPathComponent("roblox-editor", isDirectory: true)
             .appendingPathComponent("crash", isDirectory: true)
         try? fm.createDirectory(at: crashDir, withIntermediateDirectories: true)
         let df = DateFormatter()
@@ -697,9 +697,9 @@ private final class RustudioIosBridge: NSObject {
         let path = crashDir.appendingPathComponent("\(stamp)-\(pid).txt")
         let summary = reason.isEmpty ? name : "\(name): \(reason)"
         let body = """
-        rustudio crashed: fatal objc exception: \(summary)
+        Roblox editor crashed: fatal objc exception: \(summary)
 
-        rustudio (ios pre-init) crashed: objc exception
+        Roblox editor (ios pre-init) crashed: objc exception
         pid \(pid)
 
         NSException: \(name)
@@ -742,9 +742,9 @@ private final class RustudioIosBridge: NSObject {
         let fm = FileManager.default
         if let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first {
             try? fm.createDirectory(at: docs, withIntermediateDirectories: true)
-            // iOS Files hides an app's "On My iPhone/iPad > Rustudio" folder while
+            // iOS Files hides an app's "On My iPhone/iPad > Roblox editor" folder while
             // `Documents/` is empty. Pre-create user-facing subfolders so the
-            // Rustudio folder appears in Files immediately on first launch.
+            // Roblox editor folder appears in Files immediately on first launch.
             try? fm.createDirectory(
                 at: docs.appendingPathComponent("Projects", isDirectory: true),
                 withIntermediateDirectories: true
@@ -766,7 +766,7 @@ private final class RustudioIosBridge: NSObject {
             options: []
         ) else { return }
         let cutoff = Date().addingTimeInterval(-3600.0)
-        for item in items where item.lastPathComponent.hasPrefix("rustudio_export_") {
+        for item in items where item.lastPathComponent.hasPrefix("roblox_editor_export_") {
             let mtime = (try? item.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate)
                 ?? .distantPast
             if mtime < cutoff {
@@ -931,7 +931,7 @@ private final class RustudioIosBridge: NSObject {
         endBackgroundKeepAliveTask()
         let app = UIApplication.shared
         var taskId: UIBackgroundTaskIdentifier = .invalid
-        taskId = app.beginBackgroundTask(withName: "RustudioNetworkKeepAlive") { [weak self] in
+        taskId = app.beginBackgroundTask(withName: "RobloxEditorNetworkKeepAlive") { [weak self] in
             if let self {
                 self.lock.lock()
                 let current = self.backgroundTaskId
@@ -1087,7 +1087,7 @@ private final class RustudioIosBridge: NSObject {
         notifyInputWake()
     }
 
-    fileprivate func ensureTextInputView(in root: UIView) -> RustudioIosTextInputView {
+    fileprivate func ensureTextInputView(in root: UIView) -> RobloxEditorIosTextInputView {
         lock.lock()
         let hidden = nativeAccessoryHidden
         lock.unlock()
@@ -1102,7 +1102,7 @@ private final class RustudioIosBridge: NSObject {
             }
             return existing
         }
-        let view = RustudioIosTextInputView(bridge: self)
+        let view = RobloxEditorIosTextInputView(bridge: self)
         view.setNativeAccessoryHidden(hidden)
         view.frame = root.bounds
         root.addSubview(view)
@@ -1164,7 +1164,7 @@ private final class RustudioIosBridge: NSObject {
         guard Thread.isMainThread else { return }
         guard !openUrlHookInstalled else { return }
         guard let delegate = UIApplication.shared.delegate else { return }
-        if delegate is RustudioAppDelegate {
+        if delegate is RobloxEditorAppDelegate {
             openUrlHookInstalled = true
             return
         }
@@ -1176,7 +1176,7 @@ private final class RustudioIosBridge: NSObject {
         let origImp = hadMethod ? class_getMethodImplementation(delegateCls, openSel) : nil
         let openBlock: @convention(block) (AnyObject, UIApplication, NSURL, NSDictionary) -> Bool = { obj, app, nsUrl, options in
             let url = nsUrl as URL
-            if RustudioIosBridge.shared.handleIncomingOpenURL(url) {
+            if RobloxEditorIosBridge.shared.handleIncomingOpenURL(url) {
                 return true
             }
             if hadMethod, let origImp {
@@ -1236,7 +1236,7 @@ private final class RustudioIosBridge: NSObject {
         let ext = url.pathExtension.lowercased()
         let supported = ["rbxl", "rbxlx", "rbxm", "rbxmx", "lua", "luau"]
         guard supported.contains(ext) else {
-            NSLog("[RustudioIosBridge] handleIncomingOpenURL: ignoring unsupported file %@", url.path)
+            NSLog("[RobloxEditorIosBridge] handleIncomingOpenURL: ignoring unsupported file %@", url.path)
             return false
         }
 
@@ -1301,7 +1301,7 @@ private final class RustudioIosBridge: NSObject {
             let canPerformSel = #selector(UIResponder.canPerformAction(_:withSender:))
             let origCanPerform = class_getMethodImplementation(viewCls, canPerformSel)
             let canPerformBlock: @convention(block) (AnyObject, Selector, AnyObject?) -> Bool = { obj, action, sender in
-                if RustudioIosBridge.shared.canPerformEditAction(action) {
+                if RobloxEditorIosBridge.shared.canPerformEditAction(action) {
                     return true
                 }
                 guard let origCanPerform else { return false }
@@ -1316,16 +1316,16 @@ private final class RustudioIosBridge: NSObject {
             class_replaceMethod(viewCls, canPerformSel, imp_implementationWithBlock(canPerformBlock), "B@::@")
 
             let pasteBlock: @convention(block) (AnyObject, AnyObject?) -> Void = { _, _ in
-                RustudioIosBridge.shared.enqueuePaste(shift: false)
+                RobloxEditorIosBridge.shared.enqueuePaste(shift: false)
             }
             let copyBlock: @convention(block) (AnyObject, AnyObject?) -> Void = { _, _ in
-                RustudioIosBridge.shared.enqueueSimpleAction("A:copy")
+                RobloxEditorIosBridge.shared.enqueueSimpleAction("A:copy")
             }
             let cutBlock: @convention(block) (AnyObject, AnyObject?) -> Void = { _, _ in
-                RustudioIosBridge.shared.enqueueSimpleAction("A:cut")
+                RobloxEditorIosBridge.shared.enqueueSimpleAction("A:cut")
             }
             let selectAllBlock: @convention(block) (AnyObject, AnyObject?) -> Void = { _, _ in
-                RustudioIosBridge.shared.enqueueSimpleAction("A:select_all")
+                RobloxEditorIosBridge.shared.enqueueSimpleAction("A:select_all")
             }
             class_replaceMethod(viewCls, #selector(UIResponderStandardEditActions.paste(_:)), imp_implementationWithBlock(pasteBlock), "v@:@")
             class_replaceMethod(viewCls, #selector(UIResponderStandardEditActions.copy(_:)), imp_implementationWithBlock(copyBlock), "v@:@")
@@ -1340,7 +1340,7 @@ private final class RustudioIosBridge: NSObject {
             let becomeSel = #selector(UIResponder.becomeFirstResponder)
             let origBecome = class_getMethodImplementation(viewCls, becomeSel)
             let becomeBlock: @convention(block) (AnyObject) -> Bool = { obj in
-                let bridge = RustudioIosBridge.shared
+                let bridge = RobloxEditorIosBridge.shared
                 if let view = obj as? UIView,
                    !bridge.isRedirectingFirstResponder,
                    view.window?.rootViewController?.presentedViewController == nil
@@ -1360,7 +1360,7 @@ private final class RustudioIosBridge: NSObject {
             let resignSel = #selector(UIResponder.resignFirstResponder)
             let origResign = class_getMethodImplementation(viewCls, resignSel)
             let resignBlock: @convention(block) (AnyObject) -> Bool = { obj in
-                let bridge = RustudioIosBridge.shared
+                let bridge = RobloxEditorIosBridge.shared
                 if !bridge.isRedirectingFirstResponder {
                     bridge.isRedirectingFirstResponder = true
                     bridge.resignTextInputIfNeeded()
@@ -1395,11 +1395,11 @@ private final class RustudioIosBridge: NSObject {
                     event.map { Unmanaged.passUnretained($0).toOpaque() }
                 )
             }
-            guard let window = obj as? UIWindow, RustudioIosBridge.shared.shouldInterceptWindow(window) else {
+            guard let window = obj as? UIWindow, RobloxEditorIosBridge.shared.shouldInterceptWindow(window) else {
                 forward(presses)
                 return
             }
-            let unhandled = RustudioIosBridge.shared.handlePresses(window: window, presses: presses, phase: phase)
+            let unhandled = RobloxEditorIosBridge.shared.handlePresses(window: window, presses: presses, phase: phase)
             if !unhandled.isEmpty {
                 forward(unhandled as NSSet)
             }
@@ -1529,7 +1529,7 @@ private final class RustudioIosBridge: NSObject {
             }
 
             if textFocused {
-                // Let `RustudioIosTextInputView` (`UITextInput`) handle plain/Shift/Option
+                // Let `RobloxEditorIosTextInputView` (`UITextInput`) handle plain/Shift/Option
                 // typing and plain/Shift Backspace (preserves dead keys, accents, CJK
                 // composition, and OS key-repeat with zero double-input).
                 // Intercept plain Return directly unless an IME composition is active, so
@@ -1729,7 +1729,7 @@ private final class RustudioIosBridge: NSObject {
         // iCloud/FileProvider downloads complete and UIKit sandbox/tmp purges
         // never invalidate the path before Rust opens it asynchronously.
         guard let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first else {
-            NSLog("[RustudioIosBridge] importScopedFile: missing Documents directory for %@", resolvedPath)
+            NSLog("[RobloxEditorIosBridge] importScopedFile: missing Documents directory for %@", resolvedPath)
             return retainAndReturnOriginal()
         }
         let imported = docs.appendingPathComponent("Imported", isDirectory: true)
@@ -1747,7 +1747,7 @@ private final class RustudioIosBridge: NSObject {
         do {
             try fm.createDirectory(at: slotDir, withIntermediateDirectories: true)
         } catch {
-            NSLog("[RustudioIosBridge] importScopedFile: createDirectory failed for %@: %@", slotDir.path, error.localizedDescription)
+            NSLog("[RobloxEditorIosBridge] importScopedFile: createDirectory failed for %@: %@", slotDir.path, error.localizedDescription)
             return retainAndReturnOriginal()
         }
 
@@ -1773,7 +1773,7 @@ private final class RustudioIosBridge: NSObject {
                 } catch let secondErr {
                     copyError = secondErr
                     NSLog(
-                        "[RustudioIosBridge] importScopedFile: coordinated copy failed for %@ (copyItem: %@, Data: %@)",
+                        "[RobloxEditorIosBridge] importScopedFile: coordinated copy failed for %@ (copyItem: %@, Data: %@)",
                         srcURL.path,
                         firstErr.localizedDescription,
                         secondErr.localizedDescription
@@ -1784,7 +1784,7 @@ private final class RustudioIosBridge: NSObject {
 
         if let coordinatorError {
             NSLog(
-                "[RustudioIosBridge] importScopedFile: NSFileCoordinator error for %@: %@",
+                "[RobloxEditorIosBridge] importScopedFile: NSFileCoordinator error for %@: %@",
                 url.path,
                 coordinatorError.localizedDescription
             )
@@ -1810,7 +1810,7 @@ private final class RustudioIosBridge: NSObject {
                     return dest.path
                 } catch let directDataErr {
                     NSLog(
-                        "[RustudioIosBridge] importScopedFile: direct fallback copy failed for %@ (copyItem: %@, Data: %@)",
+                        "[RobloxEditorIosBridge] importScopedFile: direct fallback copy failed for %@ (copyItem: %@, Data: %@)",
                         resolvedPath,
                         directCopyErr.localizedDescription,
                         directDataErr.localizedDescription
@@ -2002,7 +2002,7 @@ private final class RustudioIosBridge: NSObject {
     ) {
         let alert = UIAlertController(
             title: title,
-            message: "Save to On My iPhone/iPad > Rustudio, or choose any folder in the Files app.",
+            message: "Save to On My iPhone/iPad > Roblox editor, or choose any folder in the Files app.",
             preferredStyle: .alert
         )
         alert.addTextField { tf in
@@ -2028,13 +2028,13 @@ private final class RustudioIosBridge: NSObject {
             self.lock.unlock()
             let fm = FileManager.default
             let stageDir = fm.temporaryDirectory.appendingPathComponent(
-                "rustudio_export_\(stamp)_\(seq)",
+                "roblox_editor_export_\(stamp)_\(seq)",
                 isDirectory: true
             )
             do {
                 try fm.createDirectory(at: stageDir, withIntermediateDirectories: true)
             } catch {
-                NSLog("[RustudioIosBridge] presentSaveDialog: createDirectory failed for %@: %@", stageDir.path, error.localizedDescription)
+                NSLog("[RobloxEditorIosBridge] presentSaveDialog: createDirectory failed for %@: %@", stageDir.path, error.localizedDescription)
                 completion(nil)
                 return
             }
@@ -2043,7 +2043,7 @@ private final class RustudioIosBridge: NSObject {
             completion(stagedPath)
         })
 
-        alert.addAction(UIAlertAction(title: "Save to Rustudio Folder", style: .default) { [weak alert] _ in
+        alert.addAction(UIAlertAction(title: "Save to Roblox editor Folder", style: .default) { [weak alert] _ in
             let raw = alert?.textFields?.first?.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let safeName = (raw.isEmpty ? defaultName : raw).replacingOccurrences(of: "/", with: "_")
             guard let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else {
@@ -2087,7 +2087,7 @@ private final class RustudioIosBridge: NSObject {
 
                 for item in items {
                     let name = item.lastPathComponent
-                    if name.hasSuffix(".tmp") || name.hasPrefix(".rustudio_") {
+                    if name.hasSuffix(".tmp") || name.hasPrefix(".roblox_editor_") {
                         hasTmp = true
                         continue
                     }
@@ -2236,65 +2236,65 @@ private func dupCString(_ s: String?) -> UnsafeMutablePointer<CChar>? {
     return strdup(s)
 }
 
-@_cdecl("rustudio_ios_init_bridge")
-public func rustudio_ios_init_bridge() {
-    RustudioIosBridge.shared.install()
+@_cdecl("roblox_editor_ios_init_bridge")
+public func roblox_editor_ios_init_bridge() {
+    RobloxEditorIosBridge.shared.install()
 }
 
-@_cdecl("rustudio_ios_free_str")
-public func rustudio_ios_free_str(_ ptr: UnsafeMutablePointer<CChar>?) {
+@_cdecl("roblox_editor_ios_free_str")
+public func roblox_editor_ios_free_str(_ ptr: UnsafeMutablePointer<CChar>?) {
     if let ptr {
         free(ptr)
     }
 }
 
-@_cdecl("rustudio_ios_safe_insets")
-public func rustudio_ios_safe_insets(_ outLtrb: UnsafeMutablePointer<Float>?) {
+@_cdecl("roblox_editor_ios_safe_insets")
+public func roblox_editor_ios_safe_insets(_ outLtrb: UnsafeMutablePointer<Float>?) {
     guard let outLtrb else { return }
-    let (l, t, r, b) = RustudioIosBridge.shared.safeInsets()
+    let (l, t, r, b) = RobloxEditorIosBridge.shared.safeInsets()
     outLtrb[0] = l
     outLtrb[1] = t
     outLtrb[2] = r
     outLtrb[3] = b
 }
 
-@_cdecl("rustudio_ios_ime_height")
-public func rustudio_ios_ime_height() -> Float {
-    RustudioIosBridge.shared.imeHeight()
+@_cdecl("roblox_editor_ios_ime_height")
+public func roblox_editor_ios_ime_height() -> Float {
+    RobloxEditorIosBridge.shared.imeHeight()
 }
 
-@_cdecl("rustudio_ios_take_input_blurred")
-public func rustudio_ios_take_input_blurred() -> Bool {
-    RustudioIosBridge.shared.takeInputBlurred()
+@_cdecl("roblox_editor_ios_take_input_blurred")
+public func roblox_editor_ios_take_input_blurred() -> Bool {
+    RobloxEditorIosBridge.shared.takeInputBlurred()
 }
 
-@_cdecl("rustudio_ios_show_keyboard")
-public func rustudio_ios_show_keyboard() {
-    RustudioIosBridge.shared.showKeyboard()
+@_cdecl("roblox_editor_ios_show_keyboard")
+public func roblox_editor_ios_show_keyboard() {
+    RobloxEditorIosBridge.shared.showKeyboard()
 }
 
-@_cdecl("rustudio_ios_hide_keyboard")
-public func rustudio_ios_hide_keyboard() {
-    RustudioIosBridge.shared.hideKeyboard()
+@_cdecl("roblox_editor_ios_hide_keyboard")
+public func roblox_editor_ios_hide_keyboard() {
+    RobloxEditorIosBridge.shared.hideKeyboard()
 }
 
-@_cdecl("rustudio_ios_set_keyboard_accessory_hidden")
-public func rustudio_ios_set_keyboard_accessory_hidden(_ hidden: Bool) {
-    RustudioIosBridge.shared.setKeyboardAccessoryHidden(hidden)
+@_cdecl("roblox_editor_ios_set_keyboard_accessory_hidden")
+public func roblox_editor_ios_set_keyboard_accessory_hidden(_ hidden: Bool) {
+    RobloxEditorIosBridge.shared.setKeyboardAccessoryHidden(hidden)
 }
 
-@_cdecl("rustudio_ios_set_orientation")
-public func rustudio_ios_set_orientation(_ mode: UInt8) {
-    RustudioIosBridge.shared.setOrientation(mode: mode)
+@_cdecl("roblox_editor_ios_set_orientation")
+public func roblox_editor_ios_set_orientation(_ mode: UInt8) {
+    RobloxEditorIosBridge.shared.setOrientation(mode: mode)
 }
 
-@_cdecl("rustudio_ios_haptic")
-public func rustudio_ios_haptic(_ kind: UInt8) {
-    RustudioIosBridge.shared.haptic(kind: kind)
+@_cdecl("roblox_editor_ios_haptic")
+public func roblox_editor_ios_haptic(_ kind: UInt8) {
+    RobloxEditorIosBridge.shared.haptic(kind: kind)
 }
 
-@_cdecl("rustudio_ios_clipboard_set")
-public func rustudio_ios_clipboard_set(_ text: UnsafePointer<CChar>?) {
+@_cdecl("roblox_editor_ios_clipboard_set")
+public func roblox_editor_ios_clipboard_set(_ text: UnsafePointer<CChar>?) {
     guard let text else { return }
     let s = String(cString: text)
     if Thread.isMainThread {
@@ -2306,34 +2306,34 @@ public func rustudio_ios_clipboard_set(_ text: UnsafePointer<CChar>?) {
     }
 }
 
-@_cdecl("rustudio_ios_clipboard_get")
-public func rustudio_ios_clipboard_get() -> UnsafeMutablePointer<CChar>? {
-    dupCString(RustudioIosBridge.shared.readPasteboardText())
+@_cdecl("roblox_editor_ios_clipboard_get")
+public func roblox_editor_ios_clipboard_get() -> UnsafeMutablePointer<CChar>? {
+    dupCString(RobloxEditorIosBridge.shared.readPasteboardText())
 }
 
-@_cdecl("rustudio_ios_share_text")
-public func rustudio_ios_share_text(
+@_cdecl("roblox_editor_ios_share_text")
+public func roblox_editor_ios_share_text(
     _ title: UnsafePointer<CChar>?,
     _ text: UnsafePointer<CChar>?
 ) -> Bool {
     let t = title.map { String(cString: $0) } ?? ""
     let b = text.map { String(cString: $0) } ?? ""
-    return RustudioIosBridge.shared.shareText(title: t, text: b)
+    return RobloxEditorIosBridge.shared.shareText(title: t, text: b)
 }
 
-@_cdecl("rustudio_ios_open_url")
-public func rustudio_ios_open_url(_ url: UnsafePointer<CChar>?) {
+@_cdecl("roblox_editor_ios_open_url")
+public func roblox_editor_ios_open_url(_ url: UnsafePointer<CChar>?) {
     guard let url else { return }
-    RustudioIosBridge.shared.openURL(String(cString: url))
+    RobloxEditorIosBridge.shared.openURL(String(cString: url))
 }
 
-@_cdecl("rustudio_ios_low_memory")
-public func rustudio_ios_low_memory() -> Bool {
-    RustudioIosBridge.shared.lowMemory()
+@_cdecl("roblox_editor_ios_low_memory")
+public func roblox_editor_ios_low_memory() -> Bool {
+    RobloxEditorIosBridge.shared.lowMemory()
 }
 
-@_cdecl("rustudio_ios_memory_stats")
-public func rustudio_ios_memory_stats(
+@_cdecl("roblox_editor_ios_memory_stats")
+public func roblox_editor_ios_memory_stats(
     _ outFootprintMb: UnsafeMutablePointer<UInt64>?,
     _ outAvailMb: UnsafeMutablePointer<UInt64>?
 ) {
@@ -2354,8 +2354,8 @@ public func rustudio_ios_memory_stats(
 
 private let cachedMetalDevice: MTLDevice? = MTLCreateSystemDefaultDevice()
 
-@_cdecl("rustudio_ios_memory_breakdown")
-public func rustudio_ios_memory_breakdown(
+@_cdecl("roblox_editor_ios_memory_breakdown")
+public func roblox_editor_ios_memory_breakdown(
     _ outHeapUsedMb: UnsafeMutablePointer<UInt64>?,
     _ outHeapAllocMb: UnsafeMutablePointer<UInt64>?,
     _ outMetalMb: UnsafeMutablePointer<UInt64>?
@@ -2368,13 +2368,13 @@ public func rustudio_ios_memory_breakdown(
     outMetalMb?.pointee = metalBytes >> 20
 }
 
-@_cdecl("rustudio_ios_take_pending_open_url")
-public func rustudio_ios_take_pending_open_url() -> UnsafeMutablePointer<CChar>? {
-    dupCString(RustudioIosBridge.shared.takePendingOpenPath())
+@_cdecl("roblox_editor_ios_take_pending_open_url")
+public func roblox_editor_ios_take_pending_open_url() -> UnsafeMutablePointer<CChar>? {
+    dupCString(RobloxEditorIosBridge.shared.takePendingOpenPath())
 }
 
-@_cdecl("rustudio_ios_file_dialog")
-public func rustudio_ios_file_dialog(
+@_cdecl("roblox_editor_ios_file_dialog")
+public func roblox_editor_ios_file_dialog(
     _ mode: UInt8,
     _ title: UnsafePointer<CChar>?,
     _ defaultName: UnsafePointer<CChar>?,
@@ -2383,7 +2383,7 @@ public func rustudio_ios_file_dialog(
     let t = title.map { String(cString: $0) } ?? ""
     let n = defaultName.map { String(cString: $0) } ?? ""
     let e = extensionsCsv.map { String(cString: $0) } ?? ""
-    return dupCString(RustudioIosBridge.shared.runFileDialog(
+    return dupCString(RobloxEditorIosBridge.shared.runFileDialog(
         mode: mode,
         title: t,
         defaultName: n,
@@ -2391,18 +2391,18 @@ public func rustudio_ios_file_dialog(
     ))
 }
 
-@_cdecl("rustudio_ios_alert")
-public func rustudio_ios_alert(
+@_cdecl("roblox_editor_ios_alert")
+public func roblox_editor_ios_alert(
     _ title: UnsafePointer<CChar>?,
     _ body: UnsafePointer<CChar>?
 ) {
-    let t = title.map { String(cString: $0) } ?? "Rustudio"
+    let t = title.map { String(cString: $0) } ?? "Roblox editor"
     let b = body.map { String(cString: $0) } ?? ""
-    RustudioIosBridge.shared.presentAlert(title: t, body: b)
+    RobloxEditorIosBridge.shared.presentAlert(title: t, body: b)
 }
 
-@_cdecl("rustudio_ios_fallback_fonts")
-public func rustudio_ios_fallback_fonts() -> UnsafeMutablePointer<CChar>? {
+@_cdecl("roblox_editor_ios_fallback_fonts")
+public func roblox_editor_ios_fallback_fonts() -> UnsafeMutablePointer<CChar>? {
     // Keep only lightweight single-face symbol/script fallbacks on iOS.
     // Loading multi-face CJK `.ttc` collections (PingFang/Hiragino/AppleSDGothicNeo)
     // and SFUI into Rust's leaked font Vec adds ~145 MiB of permanent heap at boot
@@ -2450,34 +2450,34 @@ public func rustudio_ios_fallback_fonts() -> UnsafeMutablePointer<CChar>? {
     return found.isEmpty ? nil : dupCString(found.joined(separator: "\n"))
 }
 
-@_cdecl("rustudio_ios_is_ipad")
-public func rustudio_ios_is_ipad() -> Bool {
-    RustudioIosBridge.shared.isIpad()
+@_cdecl("roblox_editor_ios_is_ipad")
+public func roblox_editor_ios_is_ipad() -> Bool {
+    RobloxEditorIosBridge.shared.isIpad()
 }
 
-@_cdecl("rustudio_ios_has_hardware_keyboard")
-public func rustudio_ios_has_hardware_keyboard() -> Bool {
-    RustudioIosBridge.shared.hasHardwareKeyboard()
+@_cdecl("roblox_editor_ios_has_hardware_keyboard")
+public func roblox_editor_ios_has_hardware_keyboard() -> Bool {
+    RobloxEditorIosBridge.shared.hasHardwareKeyboard()
 }
 
-@_cdecl("rustudio_ios_modifier_flags")
-public func rustudio_ios_modifier_flags() -> UInt32 {
-    RustudioIosBridge.shared.currentModifierFlags()
+@_cdecl("roblox_editor_ios_modifier_flags")
+public func roblox_editor_ios_modifier_flags() -> UInt32 {
+    RobloxEditorIosBridge.shared.currentModifierFlags()
 }
 
-@_cdecl("rustudio_ios_pop_input_event")
-public func rustudio_ios_pop_input_event() -> UnsafeMutablePointer<CChar>? {
-    dupCString(RustudioIosBridge.shared.popInputEvent())
+@_cdecl("roblox_editor_ios_pop_input_event")
+public func roblox_editor_ios_pop_input_event() -> UnsafeMutablePointer<CChar>? {
+    dupCString(RobloxEditorIosBridge.shared.popInputEvent())
 }
 
-@_cdecl("rustudio_ios_set_input_wake_cb")
-public func rustudio_ios_set_input_wake_cb(_ cb: (@convention(c) () -> Void)?) {
-    RustudioIosBridge.shared.setInputWakeCallback(cb)
+@_cdecl("roblox_editor_ios_set_input_wake_cb")
+public func roblox_editor_ios_set_input_wake_cb(_ cb: (@convention(c) () -> Void)?) {
+    RobloxEditorIosBridge.shared.setInputWakeCallback(cb)
 }
 
-@_cdecl("rustudio_ios_set_objc_exception_cb")
-public func rustudio_ios_set_objc_exception_cb(
+@_cdecl("roblox_editor_ios_set_objc_exception_cb")
+public func roblox_editor_ios_set_objc_exception_cb(
     _ cb: (@convention(c) (UnsafePointer<CChar>, UnsafePointer<CChar>, UnsafePointer<CChar>) -> Void)?
 ) {
-    RustudioIosBridge.shared.setObjcExceptionCallback(cb)
+    RobloxEditorIosBridge.shared.setObjcExceptionCallback(cb)
 }

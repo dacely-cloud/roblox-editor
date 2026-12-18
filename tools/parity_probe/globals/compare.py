@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Diff rustudio globals-probe logs against the captured Studio 0.744 results.
+"""Diff Roblox editor globals-probe logs against the captured Studio 0.744 results.
 
-usage: compare.py [RUSTUDIO_LOG ...]   (default: the *-final / extra rustudio logs)
+usage: compare.py [ROBLOX_EDITOR_LOG ...]   (default: the *-final / extra Roblox editor logs)
 
 Each probe key is compared per side (server/client) as a set of normalized
 values across GlobalsProbe1/2. Normalization removes only what is legitimately
@@ -14,8 +14,8 @@ from pathlib import Path
 
 P = Path(__file__).parent
 STUDIO = ['studio-complete.log']
-DEFAULT = ['rustudio-server-final.log', 'rustudio-client-final.log',
-           'rustudio-extra-server.log', 'rustudio-extra-client.log']
+DEFAULT = ['roblox-editor-server-final.log', 'roblox-editor-client-final.log',
+           'roblox-editor-extra-server.log', 'roblox-editor-extra-client.log']
 LINE = re.compile(r'GLOBALS\|(server|client)\|([^|]+)\|(.*)')
 # Keys whose values are timings / memory / clocks: compare number *shape* only.
 DYNAMIC = re.compile(r'^(gc\.count|gc\.info|os$|clock\.delta|task\.wait|wait$|misc\.(elapsedTime|time|tick))')
@@ -71,7 +71,7 @@ def main():
         elif not (s[k] & r[k]) and s[k] != r[k]:
             mism.append(k)
     for k in mism:
-        print(f'MISMATCH {k[0]} {k[1]}\n   studio:   {sorted(s[k])[:2]}\n   rustudio: {sorted(r[k])[:2]}')
+        print(f'MISMATCH {k[0]} {k[1]}\n   studio:   {sorted(s[k])[:2]}\n   Roblox editor: {sorted(r[k])[:2]}')
     for k in missing:
         print(f'MISSING  {k[0]} {k[1]}')
     # environment surface: names visible through getfenv() that Studio lacks
@@ -80,7 +80,7 @@ def main():
     extra = sorted(rv - sv)
     print(f'EXTRA_VISIBLE {len(extra)}: {" ".join(x.removeprefix("inventory.visible.") for x in extra)[:600]}')
     envk = {k[1] for k in r if k[1].startswith('inventory.env.') and k[1].count('.') == 2}
-    print(f'ENV_PAIRS rustudio: {sorted(x.removeprefix("inventory.env.") for x in envk)}')
+    print(f'ENV_PAIRS Roblox editor: {sorted(x.removeprefix("inventory.env.") for x in envk)}')
     print(f'TOTAL compared={len(keys)} mismatch={len(mism)} missing={len(missing)} extra_visible={len(extra)}')
 
 

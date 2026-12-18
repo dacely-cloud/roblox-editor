@@ -102,7 +102,7 @@ fn asset_id(value: &str) -> Option<u64> {
         if value.contains(['?', '#', '%']) {
             return None;
         }
-        return rustudio_core::assets::asset_ref(value).map(|asset| asset.id);
+        return roblox_editor_core::assets::asset_ref(value).map(|asset| asset.id);
     }
     let digits = if let Some(id) = value.strip_prefix("rbxassetid://") {
         id
@@ -167,7 +167,7 @@ impl References {
     }
 
     /// `embedded`: the ids the place carries in its own asset store
-    /// (`rustudio_core::embedded_assets`); the host needs no file for them.
+    /// (`roblox_editor_core::embedded_assets`); the host needs no file for them.
     pub(super) fn append(self, report: &mut Value, embedded: &BTreeSet<u64>) {
         let carried: Vec<String> = self.ids.intersection(embedded).map(u64::to_string).collect();
         if !carried.is_empty() {

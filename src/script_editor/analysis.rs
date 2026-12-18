@@ -12,8 +12,8 @@ use std::ops::Range;
 
 use rbx_dom_weak::types::Ref;
 use rbx_dom_weak::WeakDom;
-use rustudio_core::api::{self, Api};
-use rustudio_engine::runtime::{self, DiagSeverity, ScriptDiag};
+use roblox_editor_core::api::{self, Api};
+use roblox_editor_engine::runtime::{self, DiagSeverity, ScriptDiag};
 
 use super::{tokenize, Tok};
 
