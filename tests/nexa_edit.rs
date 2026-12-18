@@ -446,3 +446,30 @@ fn skips_only_unknown_properties_and_bounds_the_report() {
     fields["Extra"] = json!(1);
     tmp.run(json!({"input":path,"settings":{"Workspace":fields}}), false);
 }
+
+#[test]
+fn imports_every_model_the_request_names() {
+    let tmp = Scratch::new("many-imports");
+    let output = tmp.0.join("kit.rbxl");
+    let imports: Vec<Value> = (0..40)
+        .map(|index| {
+            let path = tmp.0.join(format!("piece{index}.rbxmx"));
+            fs::write(
+                &path,
+                format!(
+                    r#"<roblox version="4"><Item class="Model" referent="RBX1"><Properties><string name="Name">Piece{index}</string></Properties></Item></roblox>"#
+                ),
+            )
+            .unwrap();
+            json!({"path": path, "parent": "ServerStorage"})
+        })
+        .collect();
+    let reply = tmp.run(
+        json!({
+            "output": output, "imports": imports,
+            "script": "assert(#game:GetService('ServerStorage'):GetChildren() == 40)"
+        }),
+        true,
+    );
+    assert_eq!(reply["saved"], true);
+}

@@ -291,8 +291,8 @@ fn export_root(doc: &Document, path: &str) -> Result<Ref, String> {
 
 fn execute(mut req: Request) -> Result<Value, String> {
     let depth = req.depth.unwrap_or(3);
-    if depth > 16 || req.imports.len() > 32 {
-        return Err("Use depth 0–16 and at most 32 imports".into());
+    if depth > 16 {
+        return Err("Use depth 0–16".into());
     }
     let kind = match &req.selection {
         Some(path) => {
