@@ -43,6 +43,11 @@ mod walk;
 pub(crate) use walk::padded as read_padding;
 #[path = "gui_fx.rs"]
 mod fx;
+#[path = "gui_gradient.rs"]
+mod gradient;
+use gradient::{recolor_galley_grad, Grad, GradLut, GradSample};
+#[cfg(test)]
+use gradient::grad_basis;
 #[path = "gui_canvas_gpu.rs"]
 mod canvas_gpu;
 #[path = "gui_adorn.rs"]
@@ -865,9 +870,11 @@ struct ImagePressure {
 
 impl ImagePressure {
     /// The largest side (px) and the mip levels a GUI image is decoded with.
-    /// Phones keep 512 px, the size of the phone UI atlases games ship (their
-    /// ImageRectOffset / SliceCenter cells halve and blur at 256), with one
-    /// mip; low-VRAM GPUs 512 px and two. An out-of-memory error drops to 64
+    /// Phones keep 512 px (this player's own limit, not a Roblox one: a
+    /// 512 px atlas's ImageRectOffset / SliceCenter cells would halve and
+    /// blur at 256; measured here, a 1024 px and a 512 px atlas then take
+    /// 2,621,440 bytes of GUI texture memory instead of 655,360, about a
+    /// tenth of the web's 24 MiB phone budget), with one mip; low-VRAM GPUs 512 px and two. An out-of-memory error drops to 64
     /// (phones, low VRAM) or 128 px without mips; the texture budget steps
     /// down to 256 px at half, 128 at four fifths and 64 when full.
     fn gui_image_limits(self) -> (u32, usize) {
@@ -1476,120 +1483,6 @@ fn name_of(d: &Document, r: Ref) -> String {
         .unwrap_or_default()
 }
 
-/// Gradient colour and transparency at t (0..1) along a UIGradient.
-fn sample_gradient(d: &Document, g: Ref, t: f32) -> ([f32; 3], f32) {
-    sample_seqs(&eff_prop(d, g, "Color"), &eff_prop(d, g, "Transparency"), t)
-}
-
-/// Colour and transparency at t (0..1) of a UIGradient's Color and
-/// Transparency (read once by the caller).
-fn sample_seqs(color: &Option<Variant>, transparency: &Option<Variant>, t: f32) -> ([f32; 3], f32) {
-    let t = t.clamp(0.0, 1.0);
-    let c = match color {
-        Some(Variant::ColorSequence(seq)) if !seq.keypoints.is_empty() => {
-            let k = &seq.keypoints;
-            let mut out = [k[0].color.r, k[0].color.g, k[0].color.b];
-            for w in k.windows(2) {
-                if t >= w[0].time && t <= w[1].time {
-                    let f = if w[1].time > w[0].time {
-                        (t - w[0].time) / (w[1].time - w[0].time)
-                    } else {
-                        0.0
-                    };
-                    out = [
-                        w[0].color.r + (w[1].color.r - w[0].color.r) * f,
-                        w[0].color.g + (w[1].color.g - w[0].color.g) * f,
-                        w[0].color.b + (w[1].color.b - w[0].color.b) * f,
-                    ];
-                }
-            }
-            if t > k[k.len() - 1].time {
-                let l = &k[k.len() - 1].color;
-                out = [l.r, l.g, l.b];
-            }
-            out
-        }
-        _ => [1.0, 1.0, 1.0],
-    };
-    let a = match transparency {
-        Some(Variant::NumberSequence(seq)) if !seq.keypoints.is_empty() => {
-            let k = &seq.keypoints;
-            let mut out = k[0].value;
-            for w in k.windows(2) {
-                if t >= w[0].time && t <= w[1].time {
-                    let f = if w[1].time > w[0].time {
-                        (t - w[0].time) / (w[1].time - w[0].time)
-                    } else {
-                        0.0
-                    };
-                    out = w[0].value + (w[1].value - w[0].value) * f;
-                }
-            }
-            if t > k[k.len() - 1].time {
-                out = k[k.len() - 1].value;
-            }
-            out
-        }
-        _ => 0.0,
-    };
-    (c, a)
-}
-
-/// Pixel-space UIGradient basis for `rect`: `(center, unit_dir, full_length_px)`.
-/// Projects along the true geometric angle `rot` in pixel space, scaled so the
-/// gradient span `[0, 1]` crosses the rectangle's bounding edge along `rot`.
-fn grad_basis(rect: Rect, rot: f32, offset: [f32; 2]) -> (Pos2, egui::Vec2, f32) {
-    let w = rect.width().max(1e-3);
-    let h = rect.height().max(1e-3);
-    let (s, c) = rot.sin_cos();
-    let dir = egui::vec2(c, s);
-    let diag_sin = h / w.hypot(h);
-    let half_len = if s.abs() <= diag_sin {
-        0.5 * w / c.abs().max(1e-6)
-    } else {
-        0.5 * h / s.abs().max(1e-6)
-    };
-    let center = rect.center() + egui::vec2(offset[0] * w, offset[1] * h);
-    (center, dir, (2.0 * half_len).max(1e-3))
-}
-
-/// A UIGradient over a rect, owned (sampled into a table), for text glyphs
-/// and stroke paths whose colour callbacks outlive the walk's borrow.
-#[derive(Clone)]
-struct GradLut {
-    lut: Arc<Vec<([f32; 3], f32)>>,
-    center: Pos2,
-    dir: egui::Vec2,
-    inv_len: f32,
-}
-
-impl GradLut {
-    const STEPS: usize = 256;
-    fn new(d: &Document, g: Ref, rect: Rect) -> GradLut {
-        let rot = num(d, g, "Rotation", 0.0).to_radians();
-        let offset = vec2(d, g, "Offset", [0.0, 0.0]);
-        let (center, dir, full_len) = grad_basis(rect, rot, offset);
-        GradLut {
-            lut: Arc::new((0..Self::STEPS).map(|i| sample_gradient(d, g, i as f32 / (Self::STEPS - 1) as f32)).collect()),
-            center,
-            dir,
-            inv_len: 1.0 / full_len,
-        }
-    }
-    fn at(&self, p: Pos2) -> ([f32; 3], f32) {
-        let dp = p - self.center;
-        let t = ((dp.x * self.dir.x + dp.y * self.dir.y) * self.inv_len + 0.5).clamp(0.0, 1.0);
-        self.lut[(t * (Self::STEPS - 1) as f32).round() as usize]
-    }
-    /// A premultiplied colour times the gradient at p.
-    fn tint(&self, p: Pos2, c: Color32) -> Color32 {
-        let (g, t) = self.at(p);
-        let k = 1.0 - t;
-        let m = |x: u8, f: f32| (x as f32 * f * k).round().clamp(0.0, 255.0) as u8;
-        Color32::from_rgba_premultiplied(m(c.r(), g[0]), m(c.g(), g[1]), m(c.b(), g[2]), m(c.a(), 1.0))
-    }
-}
-
 /// A copy of a laid-out galley drawn at `pos` with every vertex colour
 /// replaced by `f(screen position, colour)` (UIGradient over text).
 fn recolor_galley(
@@ -1618,339 +1511,6 @@ fn recolor_galley(
         }
     }
     Arc::new(g)
-}
-
-/// Applies a `Grad` (`UIGradient`) to a laid-out galley, slicing glyph triangles
-/// along every interior gradient stop in `grad.cuts` so sharp `NumberSequence`
-/// / `ColorSequence` transitions (e.g. liquid-fill text masks) stay razor-sharp
-/// instead of blurring across glyph quad corners.
-fn recolor_galley_grad(galley: &Arc<egui::Galley>, pos: Pos2, grad: &Grad) -> Arc<egui::Galley> {
-    let mut g = (**galley).clone();
-    for pr in &mut g.rows {
-        let off = pos.to_vec2() + pr.pos.to_vec2();
-        let row = Arc::make_mut(&mut pr.row);
-        let color_starts = &row.visuals.color_glyph_vertex_starts;
-        let is_color_vert = |vi: usize| -> bool {
-            !color_starts.is_empty() && color_starts.iter().any(|&s| vi >= s as usize && vi < s as usize + 4)
-        };
-        let mesh = &mut row.visuals.mesh;
-        let needs_slice = grad.cuts.len() > 2 && {
-            let mut any = false;
-            for tri in mesh.indices.chunks_exact(3) {
-                let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
-                if is_color_vert(i0) {
-                    continue;
-                }
-                let (Some(a), Some(b), Some(c)) = (mesh.vertices.get(i0), mesh.vertices.get(i1), mesh.vertices.get(i2)) else {
-                    continue;
-                };
-                let (ta, tb, tc) = (grad.t(a.pos + off), grad.t(b.pos + off), grad.t(c.pos + off));
-                let (lo, hi) = (ta.min(tb).min(tc), ta.max(tb).max(tc));
-                let first = grad.cuts.partition_point(|&k| k <= lo + 1e-4);
-                if first < grad.cuts.len() && grad.cuts[first] < hi - 1e-4 {
-                    any = true;
-                    break;
-                }
-            }
-            any
-        };
-        if !needs_slice {
-            for (vi, v) in mesh.vertices.iter_mut().enumerate() {
-                if !is_color_vert(vi) {
-                    v.color = grad.tint(v.pos + off, v.color);
-                }
-            }
-            continue;
-        }
-        let mut out = Mesh::with_texture(mesh.texture_id);
-        out.vertices.reserve(mesh.vertices.len());
-        out.indices.reserve(mesh.indices.len());
-        let mut new_color_starts: Vec<u32> = Vec::with_capacity(color_starts.len());
-        let mut shared: Vec<Option<u32>> = vec![None; mesh.vertices.len()];
-        let mut pieces: Vec<Vec<Vertex>> = Vec::new();
-        let mut next: Vec<Vec<Vertex>> = Vec::new();
-        for &s in color_starts {
-            let su = s as usize;
-            if su + 4 <= mesh.vertices.len() {
-                let new_start = out.vertices.len() as u32;
-                new_color_starts.push(new_start);
-                for k in 0..4 {
-                    shared[su + k] = Some(new_start + k as u32);
-                    out.vertices.push(mesh.vertices[su + k]);
-                }
-            }
-        }
-        for tri in mesh.indices.chunks_exact(3) {
-            let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
-            if is_color_vert(i0) {
-                if let (Some(a), Some(b), Some(c)) = (shared[i0], shared[i1], shared[i2]) {
-                    out.indices.extend_from_slice(&[a, b, c]);
-                }
-                continue;
-            }
-            let (Some(a), Some(b), Some(c)) = (mesh.vertices.get(i0), mesh.vertices.get(i1), mesh.vertices.get(i2)) else {
-                continue;
-            };
-            let (ta, tb, tc) = (grad.t(a.pos + off), grad.t(b.pos + off), grad.t(c.pos + off));
-            let (lo, hi) = (ta.min(tb).min(tc), ta.max(tb).max(tc));
-            let first = grad.cuts.partition_point(|&k| k <= lo + 1e-4);
-            let end = grad.cuts.partition_point(|&k| k < hi - 1e-4).max(first);
-            let inside = &grad.cuts[first..end];
-            if inside.is_empty() {
-                for &i in tri {
-                    let idx = i as usize;
-                    let o = *shared[idx].get_or_insert_with(|| {
-                        let mut v = mesh.vertices[idx];
-                        v.color = grad.tint(v.pos + off, v.color);
-                        out.vertices.push(v);
-                        out.vertices.len() as u32 - 1
-                    });
-                    out.indices.push(o);
-                }
-                continue;
-            }
-            pieces.clear();
-            pieces.push(vec![*a, *b, *c]);
-            for &cut in inside {
-                next.clear();
-                for poly in &pieces {
-                    let ts: Vec<f32> = poly.iter().map(|v| grad.t(v.pos + off)).collect();
-                    if ts.iter().all(|&t| t >= cut) || ts.iter().all(|&t| t <= cut) {
-                        next.push(poly.clone());
-                        continue;
-                    }
-                    let (mut below, mut above) = (Vec::new(), Vec::new());
-                    for k in 0..poly.len() {
-                        let j = (k + 1) % poly.len();
-                        if ts[k] <= cut {
-                            below.push(poly[k]);
-                        }
-                        if ts[k] >= cut {
-                            above.push(poly[k]);
-                        }
-                        if (ts[k] < cut) != (ts[j] < cut) && ts[k] != cut && ts[j] != cut {
-                            let (p, q, tp, tq) = if (poly[k].pos.x, poly[k].pos.y) <= (poly[j].pos.x, poly[j].pos.y) {
-                                (&poly[k], &poly[j], ts[k], ts[j])
-                            } else {
-                                (&poly[j], &poly[k], ts[j], ts[k])
-                            };
-                            let v = lerp_vertex(p, q, (cut - tp) / (tq - tp));
-                            below.push(v);
-                            above.push(v);
-                        }
-                    }
-                    for side in [below, above] {
-                        if side.len() >= 3 {
-                            next.push(side);
-                        }
-                    }
-                }
-                std::mem::swap(&mut pieces, &mut next);
-            }
-            for poly in &pieces {
-                let base = out.vertices.len() as u32;
-                for v in poly {
-                    let mut tv = *v;
-                    tv.color = grad.tint(tv.pos + off, tv.color);
-                    out.vertices.push(tv);
-                }
-                for k in 1..poly.len() as u32 - 1 {
-                    out.indices.extend_from_slice(&[base, base + k, base + k + 1]);
-                }
-            }
-        }
-        *mesh = out;
-        row.visuals.color_glyph_vertex_starts = new_color_starts;
-    }
-    Arc::new(g)
-}
-/// A UIGradient over a rect: point → (colour, transparency).
-struct Grad {
-    color: Option<Variant>,
-    transparency: Option<Variant>,
-    center: Pos2,
-    dir: egui::Vec2,
-    inv_len: f32,
-    /// Where the colour or transparency can bend: every keypoint time, and
-    /// 0 and 1 (past them the sequence is held). Between two of these both
-    /// are linear in t, so a mesh cut along them is exact (`Grad::mesh`);
-    /// spans where both change are cut finer (`Grad::new`).
-    cuts: Vec<f32>,
-}
-
-impl Grad {
-    fn new(d: &Document, g: Ref, rect: Rect) -> Grad {
-        let rot = num(d, g, "Rotation", 0.0).to_radians();
-        let offset = vec2(d, g, "Offset", [0.0, 0.0]);
-        let (center, dir, full_len) = grad_basis(rect, rot, offset);
-        let (color, transparency) = (eff_prop(d, g, "Color"), eff_prop(d, g, "Transparency"));
-        let mut cuts = vec![0.0, 1.0];
-        if let Some(Variant::ColorSequence(s)) = &color {
-            cuts.extend(s.keypoints.iter().map(|k| k.time));
-        }
-        if let Some(Variant::NumberSequence(s)) = &transparency {
-            cuts.extend(s.keypoints.iter().map(|k| k.time));
-        }
-        cuts.retain(|t| (0.0..=1.0).contains(t));
-        cuts.sort_by(f32::total_cmp);
-        cuts.dedup();
-        // Where colour and transparency both change between two cuts, the
-        // premultiplied colour the GPU interpolates (their product) is
-        // quadratic in t, not linear: cut that span into n so the error,
-        // dc * da / (4 n^2), stays under one 8-bit step, but no finer than
-        // a pixel apart.
-        let px_per_t = full_len;
-        let mut fine = Vec::with_capacity(cuts.len());
-        for w in cuts.windows(2) {
-            fine.push(w[0]);
-            let ((c0, a0), (c1, a1)) = (sample_seqs(&color, &transparency, w[0]), sample_seqs(&color, &transparency, w[1]));
-            let dc = (0..3).map(|i| (c1[i] - c0[i]).abs()).fold(0.0, f32::max);
-            let q = dc * (a1 - a0).abs();
-            let n = ((q * 255.0 / 4.0).sqrt().ceil()).min(((w[1] - w[0]) * px_per_t).ceil()).max(1.0) as usize;
-            fine.extend((1..n).map(|i| w[0] + (w[1] - w[0]) * i as f32 / n as f32));
-        }
-        fine.extend(cuts.last());
-        Grad {
-            color,
-            transparency,
-            center,
-            dir,
-            inv_len: 1.0 / full_len,
-            cuts: fine,
-        }
-    }
-    /// The gradient position at p (unclamped; 0..1 across the gradient).
-    fn t(&self, p: Pos2) -> f32 {
-        let dp = p - self.center;
-        (dp.x * self.dir.x + dp.y * self.dir.y) * self.inv_len + 0.5
-    }
-    fn at(&self, p: Pos2) -> ([f32; 3], f32) {
-        sample_seqs(&self.color, &self.transparency, self.t(p))
-    }
-    /// A premultiplied colour multiplied by the gradient at `p`.
-    fn tint(&self, p: Pos2, c: Color32) -> Color32 {
-        let (g, t) = self.at(p);
-        let k = 1.0 - t;
-        let m = |x: u8, f: f32| (x as f32 * f * k).round().clamp(0.0, 255.0) as u8;
-        Color32::from_rgba_premultiplied(m(c.r(), g[0]), m(c.g(), g[1]), m(c.b(), g[2]), m(c.a(), 1.0))
-    }
-    /// `m` (drawn in white, its vertex alpha the coverage: 0 on an
-    /// anti-aliased fringe) coloured by `col` under this gradient. Vertex
-    /// colours are interpolated linearly, so the triangles are first cut
-    /// along every line where t crosses a keypoint: a hard step (a health
-    /// bar cut by a 0.001-wide transparency step) stays a hard step instead
-    /// of blurring across the whole triangle, and a narrow peak between
-    /// two vertices isn't lost.
-    fn mesh(&self, m: Mesh, col: &dyn Fn(Pos2) -> Color32) -> Mesh {
-        self.mesh_with(m, |v| {
-            let c = col(v.pos);
-            let k = v.color.a() as f32 / 255.0;
-            let s = |x: u8| (x as f32 * k).round() as u8;
-            Vertex {
-                pos: v.pos,
-                uv: v.uv,
-                color: Color32::from_rgba_premultiplied(s(c.r()), s(c.g()), s(c.b()), s(c.a())),
-            }
-        })
-    }
-    /// Modulates an already-coloured premultiplied mesh by `tint`, `alpha`,
-    /// and this gradient, cutting triangles at gradient keypoints so steps
-    /// stay sharp while preserving each vertex's own RGB and alpha (e.g. a
-    /// black silhouette `ViewportFrame` inside a `CanvasGroup`).
-    fn modulate_mesh(&self, m: Mesh, tint: [f32; 3], alpha: f32) -> Mesh {
-        self.mesh_with(m, |v| {
-            let (gc, gt) = self.at(v.pos);
-            let a = (alpha * (1.0 - gt)).clamp(0.0, 1.0);
-            let r = (v.color.r() as f32 * tint[0] * gc[0] * a).round().clamp(0.0, 255.0) as u8;
-            let g = (v.color.g() as f32 * tint[1] * gc[1] * a).round().clamp(0.0, 255.0) as u8;
-            let b = (v.color.b() as f32 * tint[2] * gc[2] * a).round().clamp(0.0, 255.0) as u8;
-            let ca = (v.color.a() as f32 * a).round().clamp(0.0, 255.0) as u8;
-            Vertex {
-                pos: v.pos,
-                uv: v.uv,
-                color: Color32::from_rgba_premultiplied(r, g, b, ca),
-            }
-        })
-    }
-    fn mesh_with(&self, m: Mesh, paint: impl Fn(&Vertex) -> Vertex) -> Mesh {
-        let mut out = Mesh::with_texture(m.texture_id);
-        // Most triangles cross no cut: they keep their shared vertices,
-        // each coloured once.
-        let ts: Vec<f32> = m.vertices.iter().map(|v| self.t(v.pos)).collect();
-        let mut shared: Vec<Option<u32>> = vec![None; m.vertices.len()];
-        let mut pieces: Vec<Vec<Vertex>> = Vec::new();
-        let mut next: Vec<Vec<Vertex>> = Vec::new();
-        for tri in m.indices.chunks_exact(3) {
-            let (Some(a), Some(b), Some(c)) = (
-                m.vertices.get(tri[0] as usize),
-                m.vertices.get(tri[1] as usize),
-                m.vertices.get(tri[2] as usize),
-            ) else { continue };
-            let [ta, tb, tc] = [0, 1, 2].map(|i| ts[tri[i] as usize]);
-            let (lo, hi) = (ta.min(tb).min(tc), ta.max(tb).max(tc));
-            // The cuts strictly inside the triangle's span (sorted).
-            let first = self.cuts.partition_point(|&k| k <= lo);
-            let inside = &self.cuts[first..self.cuts.partition_point(|&k| k < hi).max(first)];
-            if inside.is_empty() {
-                for &i in tri {
-                    let o = *shared[i as usize].get_or_insert_with(|| {
-                        out.vertices.push(paint(&m.vertices[i as usize]));
-                        out.vertices.len() as u32 - 1
-                    });
-                    out.indices.push(o);
-                }
-                continue;
-            }
-            pieces.clear();
-            pieces.push(vec![*a, *b, *c]);
-            for &cut in inside {
-                next.clear();
-                for poly in &pieces {
-                    let ts: Vec<f32> = poly.iter().map(|v| self.t(v.pos)).collect();
-                    if ts.iter().all(|&t| t >= cut) || ts.iter().all(|&t| t <= cut) {
-                        next.push(poly.clone());
-                        continue;
-                    }
-                    let (mut below, mut above) = (Vec::new(), Vec::new());
-                    for k in 0..poly.len() {
-                        let j = (k + 1) % poly.len();
-                        if ts[k] <= cut {
-                            below.push(poly[k]);
-                        }
-                        if ts[k] >= cut {
-                            above.push(poly[k]);
-                        }
-                        if (ts[k] < cut) != (ts[j] < cut) && ts[k] != cut && ts[j] != cut {
-                            // Interpolate from the same end whichever triangle
-                            // owns the edge, so neighbours meet without a crack.
-                            let (p, q, tp, tq) = if (poly[k].pos.x, poly[k].pos.y) <= (poly[j].pos.x, poly[j].pos.y) {
-                                (&poly[k], &poly[j], ts[k], ts[j])
-                            } else {
-                                (&poly[j], &poly[k], ts[j], ts[k])
-                            };
-                            let v = lerp_vertex(p, q, (cut - tp) / (tq - tp));
-                            below.push(v);
-                            above.push(v);
-                        }
-                    }
-                    for side in [below, above] {
-                        if side.len() >= 3 {
-                            next.push(side);
-                        }
-                    }
-                }
-                std::mem::swap(&mut pieces, &mut next);
-            }
-            for poly in &pieces {
-                let base = out.vertices.len() as u32;
-                out.vertices.extend(poly.iter().map(&paint));
-                for k in 1..poly.len() as u32 - 1 {
-                    out.indices.extend_from_slice(&[base, base + k, base + k + 1]);
-                }
-            }
-        }
-        out
-    }
 }
 
 /// Quarter-circle unit `(cos, sin)` samples from `0°` to `90°` inclusive (`n + 1` points),
@@ -5276,7 +4836,7 @@ mod tests {
     }
 
     /// A mesh's interpolated (premultiplied) vertex colour at p.
-    fn mesh_rgba_at(m: &Mesh, p: Pos2) -> Option<[f32; 4]> {
+    pub(super) fn mesh_rgba_at(m: &Mesh, p: Pos2) -> Option<[f32; 4]> {
         for t in m.indices.chunks_exact(3) {
             let [a, b, c] = [0, 1, 2].map(|i| m.vertices[t[i] as usize]);
             let d = (b.pos.y - c.pos.y) * (a.pos.x - c.pos.x) + (c.pos.x - b.pos.x) * (a.pos.y - c.pos.y);
@@ -5386,14 +4946,14 @@ mod tests {
             .with_property("Offset", Vector2::new(0.1, 0.0)));
         let rect = Rect::from_min_size(Pos2::new(0.0, 0.0), egui::vec2(200.0, 17.0));
         let gr = Grad::new(&doc, g, rect);
-        let col = |p: Pos2| rgba([1.0, 0.0, 0.0], 1.0 - gr.at(p).1);
+        let paint = |(_, t): GradSample| rgba([1.0, 0.0, 0.0], 1.0 - t);
         let white = |_: Pos2| Color32::WHITE;
         let uv = Rect::from_min_max(egui::epaint::WHITE_UV, egui::epaint::WHITE_UV);
         for (name, shape) in [
             ("square", quad_mesh(rect, uv, egui::TextureId::default(), &white, 1)),
             ("rounded", fill_rounded_aa_mesh(rect, 6.0, 1.0, None, egui::TextureId::default(), &white, true)),
         ] {
-            let m = gr.mesh(shape, &col);
+            let m = gr.mesh(shape, &paint);
             for y in [3.0, 8.5, 14.0] {
                 // The cut is at x = 120 (0.2 px wide); 1 px either side is
                 // fully drawn / fully cut.
@@ -5431,13 +4991,11 @@ mod tests {
             }));
         let rect = Rect::from_min_size(Pos2::new(0.0, 0.0), egui::vec2(200.0, 20.0));
         let gr = Grad::new(&doc, g, rect);
-        let col = |p: Pos2| {
-            let (c, t) = gr.at(p);
-            rgba(c, 1.0 - t)
-        };
+        let paint = |(c, t): GradSample| rgba(c, 1.0 - t);
+        let col = |p: Pos2| paint(gr.at(p));
         let white = |_: Pos2| Color32::WHITE;
         let uv = Rect::from_min_max(egui::epaint::WHITE_UV, egui::epaint::WHITE_UV);
-        let m = gr.mesh(quad_mesh(rect, uv, egui::TextureId::default(), &white, 1), &col);
+        let m = gr.mesh(quad_mesh(rect, uv, egui::TextureId::default(), &white, 1), &paint);
         for x in [25.0, 50.0, 100.0, 150.0] {
             let p = Pos2::new(x, 10.0);
             let want = col(p);
@@ -5482,15 +5040,13 @@ mod tests {
                 .with_property("Rotation", rot)
                 .with_property("Offset", Vector2::new(0.15, -0.1)));
             let gr = Grad::new(&doc, g, rect);
-            let col = |p: Pos2| {
-                let (c, t) = gr.at(p);
-                rgba(c, 1.0 - t)
-            };
+            let paint = |(c, t): GradSample| rgba(c, 1.0 - t);
+            let col = |p: Pos2| paint(gr.at(p));
             for (name, shape) in [
                 ("square", quad_mesh(rect, uv, egui::TextureId::default(), &white, 1)),
                 ("rounded", fill_rounded_aa_mesh(rect, 8.0, 1.0, None, egui::TextureId::default(), &white, true)),
             ] {
-                let m = gr.mesh(shape, &col);
+                let m = gr.mesh(shape, &paint);
                 for i in 0..20 {
                     for j in 0..6 {
                         let p = Pos2::new(rect.left() + 12.0 + i as f32 * 7.0, rect.top() + 6.0 + j as f32 * 7.0);
@@ -5506,6 +5062,202 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A UIGradient from black to white (so its red channel is `t`) with
+    /// `props` set.
+    fn ramp_gradient(props: &[(&str, Variant)]) -> (Document, Ref) {
+        use rbx_dom_weak::{
+            types::{Color3, ColorSequence, ColorSequenceKeypoint},
+            InstanceBuilder,
+        };
+        let mut doc = Document::new_place();
+        let root = doc.dom.root_ref();
+        let mut b = InstanceBuilder::new("UIGradient").with_property("Color", ColorSequence {
+            keypoints: vec![
+                ColorSequenceKeypoint::new(0.0, Color3::new(0.0, 0.0, 0.0)),
+                ColorSequenceKeypoint::new(1.0, Color3::new(1.0, 0.0, 0.0)),
+            ],
+        });
+        for (name, v) in props {
+            b = b.with_property(*name, v.clone());
+        }
+        let g = doc.dom.insert(root, b);
+        (doc, g)
+    }
+
+    /// Where each GradientType puts the gradient over a 200 x 100 box, with
+    /// Rotation, Offset, Scale and each TileMode, and the colour table text
+    /// uses agreeing. The expected values follow create.roblox.com's
+    /// GradientType, GradientTileMode and UIGradient (Rotation, Offset,
+    /// Scale) reference pages; the ones marked "estimate" are our reading
+    /// where those pages say nothing.
+    #[test]
+    fn gradient_types_place_t_like_roblox() {
+        use rbx_dom_weak::types::{Enum, Vector2};
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(200.0, 100.0));
+        let kind = |k: u32| ("Type", Variant::Enum(Enum::from_u32(k)));
+        let tile = |k: u32| ("TileMode", Variant::Enum(Enum::from_u32(k)));
+        let scale = |s: f32| ("Scale", Variant::Float32(s));
+        let rot = |r: f32| ("Rotation", Variant::Float32(r));
+        let on_circle = |deg: f32, r: f32| {
+            let a = deg.to_radians();
+            (100.0 + r * a.cos(), 50.0 + r * a.sin())
+        };
+        let check = |props: &[(&str, Variant)], pts: &[((f32, f32), f32)]| {
+            let (doc, g) = ramp_gradient(props);
+            let gr = Grad::new(&doc, g, rect);
+            let lut = GradLut::new(&doc, g, rect);
+            for &((x, y), want) in pts {
+                let p = Pos2::new(x, y);
+                let got = gr.at(p).0[0];
+                assert!((got - want).abs() < 2e-3, "{props:?} at {p:?}: t {got}, want {want}");
+                let from_lut = lut.tint(p, Color32::WHITE).r() as f32 / 255.0;
+                assert!((from_lut - want).abs() < 3.0 / 255.0, "{props:?} at {p:?}: table {from_lut}, want {want}");
+            }
+        };
+        // Radial: (w + h) / 4 = 75 px from the centre, Rotation ignored,
+        // Offset moves the centre.
+        let radial = [((100.0, 50.0), 0.0), ((137.5, 50.0), 0.5), ((100.0, 87.5), 0.5), ((175.0, 50.0), 1.0), ((195.0, 90.0), 1.0)];
+        check(&[kind(1)], &radial);
+        check(&[kind(1), rot(70.0)], &radial);
+        check(&[kind(1), ("Offset", Variant::Vector2(Vector2::new(0.1, 0.0)))], &[((120.0, 50.0), 0.0), ((157.5, 50.0), 0.5)]);
+        // Elliptical: radii w / 2 and h / 2, turned by Rotation.
+        check(&[kind(3)], &[((150.0, 50.0), 0.5), ((100.0, 75.0), 0.5), ((200.0, 50.0), 1.0), ((100.0, 100.0), 1.0)]);
+        check(&[kind(3), rot(90.0)], &[((100.0, 75.0), 0.25), ((150.0, 50.0), 1.0)]);
+        // Conical: clockwise from Rotation, a full turn (0 points right as
+        // UIGradient.Rotation runs "from left to right"; the angle measured
+        // in pixels is an estimate).
+        check(
+            &[kind(2)],
+            &[((150.0, 50.01), 0.0), ((100.0, 90.0), 0.25), ((50.0, 50.0), 0.5), ((100.0, 10.0), 0.75), ((150.0, 49.99), 1.0)],
+        );
+        check(&[kind(2), rot(90.0)], &[((99.99, 90.0), 0.0), ((50.0, 50.0), 0.25), ((100.0, 10.0), 0.5), ((150.0, 50.0), 0.75)]);
+        // Scale: Linear's span (about its centre: an estimate), the radius,
+        // the radii and the sweep.
+        check(&[scale(0.5)], &[((50.0, 50.0), 0.0), ((75.0, 50.0), 0.25), ((150.0, 50.0), 1.0), ((25.0, 50.0), 0.0)]);
+        check(&[kind(1), scale(2.0)], &[((175.0, 50.0), 0.5)]);
+        check(&[kind(3), scale(0.5)], &[((125.0, 50.0), 0.5), ((100.0, 62.5), 0.5)]);
+        check(&[kind(2), scale(0.5)], &[((100.0, 90.0), 0.5), ((100.0, 10.0), 1.0)]);
+        check(&[kind(2), scale(4.0)], &[((50.0, 50.0), 0.5)]);
+        check(&[scale(0.0)], &[((100.2, 50.0), 1.0), ((99.8, 50.0), 0.0)]);
+        // TileMode past the sequence's ends.
+        check(&[scale(0.5), tile(1)], &[((25.0, 50.0), 0.75), ((175.0, 50.0), 0.25), ((100.0, 50.0), 0.5)]);
+        check(&[scale(0.5), tile(2)], &[((25.0, 50.0), 0.25), ((175.0, 50.0), 0.75), ((160.0, 50.0), 0.9)]);
+        check(&[kind(1), scale(0.5), tile(1)], &[((146.875, 50.0), 0.25)]);
+        check(&[kind(1), scale(0.5), tile(2)], &[((146.875, 50.0), 0.75)]);
+        check(&[kind(2), scale(0.25), tile(1)], &[(on_circle(112.5, 40.0), 0.25)]);
+        check(&[kind(2), scale(0.25), tile(2)], &[(on_circle(112.5, 40.0), 0.75)]);
+    }
+
+    /// Cut and refined gradient meshes match every GradientType and
+    /// TileMode inside the shape, to within a third of a pixel, square or
+    /// rounded.
+    #[test]
+    fn gradient_type_meshes_match_the_gradient() {
+        use rbx_dom_weak::types::{Color3, ColorSequence, ColorSequenceKeypoint, Enum, NumberSequence, NumberSequenceKeypoint, Vector2};
+        let colours: Vec<_> = (0..=6)
+            .map(|i| {
+                let f = i as f32 / 6.0;
+                ColorSequenceKeypoint::new(f, Color3::new((f * 7.0).sin().abs(), 1.0 - f, (i % 2) as f32))
+            })
+            .collect();
+        let tr = NumberSequence {
+            keypoints: vec![
+                NumberSequenceKeypoint::new(0.0, 0.0, 0.0),
+                NumberSequenceKeypoint::new(0.3, 0.6, 0.0),
+                NumberSequenceKeypoint::new(1.0, 0.2, 0.0),
+            ],
+        };
+        let rect = Rect::from_min_size(Pos2::new(10.0, 20.0), egui::vec2(160.0, 48.0));
+        let white = |_: Pos2| Color32::WHITE;
+        let uv = Rect::from_min_max(egui::epaint::WHITE_UV, egui::epaint::WHITE_UV);
+        let near: Vec<egui::Vec2> = (0..8).map(|i| egui::Vec2::angled(i as f32 * std::f32::consts::FRAC_PI_4) * 0.33).collect();
+        for kind in [0u32, 1, 2, 3] {
+            for tile in [0u32, 1, 2] {
+                for scale in [1.0f32, 0.4] {
+                    let (doc, g) = ramp_gradient(&[
+                        ("Type", Variant::Enum(Enum::from_u32(kind))),
+                        ("TileMode", Variant::Enum(Enum::from_u32(tile))),
+                        ("Scale", Variant::Float32(scale)),
+                        ("Rotation", Variant::Float32(30.0)),
+                        ("Offset", Variant::Vector2(Vector2::new(0.1, -0.05))),
+                        ("Color", Variant::ColorSequence(ColorSequence { keypoints: colours.clone() })),
+                        ("Transparency", Variant::NumberSequence(tr.clone())),
+                    ]);
+                    let gr = Grad::new(&doc, g, rect);
+                    let paint = |(c, t): GradSample| rgba(c, 1.0 - t);
+                    let center = rect.center() + egui::vec2(0.1 * 160.0, -0.05 * 48.0);
+                    for (name, shape) in [
+                        ("square", quad_mesh(rect, uv, egui::TextureId::default(), &white, 1)),
+                        ("rounded", fill_rounded_aa_mesh(rect, 8.0, 1.0, None, egui::TextureId::default(), &white, true)),
+                    ] {
+                        let m = gr.mesh(shape, &paint);
+                        for i in 0..20 {
+                            for j in 0..6 {
+                                let p = Pos2::new(rect.left() + 12.0 + i as f32 * 7.0, rect.top() + 6.0 + j as f32 * 7.0);
+                                if kind == 2 && (p - center).length() < 2.0 {
+                                    continue;
+                                }
+                                let got = mesh_rgba_at(&m, p).unwrap();
+                                // The gradient a third of a pixel either way.
+                                let u = gr.u(p);
+                                let du = near.iter().map(|&dp| (gr.u(p + dp) - u).abs()).fold(0.0, f32::max);
+                                let err = (0..=64)
+                                    .map(|s| {
+                                        let want = paint(gr.at_u(u - du + 2.0 * du * s as f32 / 64.0)).to_array();
+                                        (0..4).map(|k| (got[k] - want[k] as f32).abs()).fold(0.0, f32::max)
+                                    })
+                                    .fold(f32::INFINITY, f32::min);
+                                assert!(
+                                    err <= 3.0,
+                                    "{name} type {kind} tile {tile} scale {scale} at {p:?} (u {}): {got:?}, want {:?}",
+                                    gr.u(p),
+                                    paint(gr.at(p)).to_array()
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Text under a Radial gradient: glyph triangles are cut and refined
+    /// so the colour follows the circle, and colour glyphs are left alone.
+    #[test]
+    fn radial_gradient_over_text_follows_the_circle() {
+        use rbx_dom_weak::types::Enum;
+        let ctx = egui::Context::default();
+        let mut galley = None;
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let job = egui::text::LayoutJob::simple_singleline(
+                "MMMMMMMMMMMM".into(),
+                egui::FontId::new(40.0, FontFamily::Proportional),
+                Color32::WHITE,
+            );
+            galley = Some(ui.ctx().fonts_mut(|f| f.layout_job(job)));
+        });
+        out.textures_delta.clear();
+        let galley = galley.unwrap();
+        let rect = Rect::from_min_size(Pos2::ZERO, galley.size());
+        let (doc, g) = ramp_gradient(&[("Type", Variant::Enum(Enum::from_u32(1)))]);
+        let gr = Grad::new(&doc, g, rect);
+        let colored = recolor_galley_grad(&galley, Pos2::ZERO, &gr);
+        let verts = |g: &egui::Galley| g.rows.iter().map(|r| r.row.visuals.mesh.vertices.len()).sum::<usize>();
+        assert!(verts(&colored) > verts(&galley), "glyphs were cut");
+        let mut checked = 0;
+        for pr in &colored.rows {
+            for v in &pr.row.visuals.mesh.vertices {
+                let p = v.pos + pr.pos.to_vec2();
+                if v.color.a() == 255 {
+                    let want = gr.at(p).0[0] * 255.0;
+                    assert!((v.color.r() as f32 - want).abs() <= 1.0, "at {p:?}: {} want {want}", v.color.r());
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 100, "{checked}");
     }
 
     #[test]

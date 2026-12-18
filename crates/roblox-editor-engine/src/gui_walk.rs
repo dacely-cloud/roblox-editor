@@ -4135,8 +4135,7 @@ impl Walk<'_, '_> {
             let mesh = match bg_grad {
                 Some(g) => {
                     let gr = Grad::new(d, g, rect);
-                    let f = |p: Pos2| {
-                        let (c, t) = gr.at(p);
+                    let f = |(c, t): GradSample| {
                         rgba(
                             [
                                 bg[0] * c[0] * tint[0],
@@ -4730,8 +4729,7 @@ impl Walk<'_, '_> {
         let mesh = match child_of_class(d, b.stroke, "UIGradient") {
             Some(g) => {
                 let gr = Grad::new(d, g, rect.expand(b.shift + b.th * 0.5));
-                let f = |p: Pos2| {
-                    let (c, t) = gr.at(p);
+                let f = |(c, t): GradSample| {
                     rgba([col[0] * c[0], col[1] * c[1], col[2] * c[2]], a * (1.0 - t))
                 };
                 gr.mesh(stroke_band_mesh(inner, outer, feather, crisp, Color32::WHITE), &f)
@@ -4893,21 +4891,18 @@ impl Walk<'_, '_> {
         let alpha = (1.0 - it) * me.alpha;
         let tint = me.tint;
         let grad = gradient.map(|g| Grad::new(d, g, rect));
-        let paint = |p: Pos2| match &grad {
-            Some(g) => {
-                let (c, t) = g.at(p);
-                rgba(
-                    [
-                        ic[0] * c[0] * tint[0],
-                        ic[1] * c[1] * tint[1],
-                        ic[2] * c[2] * tint[2],
-                    ],
-                    alpha * (1.0 - t),
-                )
-            }
-            None => rgba([ic[0] * tint[0], ic[1] * tint[1], ic[2] * tint[2]], alpha),
+        let paint = |(c, t): GradSample| {
+            rgba(
+                [
+                    ic[0] * c[0] * tint[0],
+                    ic[1] * c[1] * tint[1],
+                    ic[2] * c[2] * tint[2],
+                ],
+                alpha * (1.0 - t),
+            )
         };
-        let col = |p: Pos2| if grad.is_some() { Color32::WHITE } else { paint(p) };
+        let flat = if grad.is_some() { Color32::WHITE } else { paint(([1.0; 3], 0.0)) };
+        let col = |_: Pos2| flat;
         let mut meshes: Vec<Mesh> = Vec::new();
         // ScaleType: Stretch 0, Slice 1, Tile 2, Fit 3, Crop 4.
         let scale_type = enum_u32(eff_prop(d, r, "ScaleType")).unwrap_or(0);
@@ -5703,13 +5698,10 @@ impl Walk<'_, '_> {
             if bt < 1.0 {
                 let base_c = std::array::from_fn::<f32, 3, _>(|k| bg[k] * ic[k] * me.tint[k]);
                 let alpha = (1.0 - bt) * (1.0 - it) * me.alpha;
-                let paint = |p: Pos2| match &grad {
-                    Some(g) => {
-                        let (gc, gt) = g.at(p);
-                        rgba([base_c[0] * gc[0], base_c[1] * gc[1], base_c[2] * gc[2]], alpha * (1.0 - gt))
-                    }
-                    None => rgba(base_c, alpha),
+                let paint = |(gc, gt): GradSample| {
+                    rgba([base_c[0] * gc[0], base_c[1] * gc[1], base_c[2] * gc[2]], alpha * (1.0 - gt))
                 };
+                let flat = if grad.is_some() { Color32::WHITE } else { paint(([1.0; 3], 0.0)) };
                 let m = if has_corner {
                     let shape = fill_rounded_aa_mesh_radii(
                         rect,
@@ -5717,7 +5709,7 @@ impl Walk<'_, '_> {
                         feather,
                         None,
                         egui::TextureId::default(),
-                        &|p| if grad.is_some() { Color32::WHITE } else { paint(p) },
+                        &|_| flat,
                         grad.is_some(),
                     );
                     match &grad {
@@ -5729,7 +5721,7 @@ impl Walk<'_, '_> {
                         rect,
                         Rect::from_min_max(egui::epaint::WHITE_UV, egui::epaint::WHITE_UV),
                         egui::TextureId::default(),
-                        &|p| if grad.is_some() { Color32::WHITE } else { paint(p) },
+                        &|_| flat,
                         1,
                     );
                     match &grad {
@@ -5757,24 +5749,21 @@ impl Walk<'_, '_> {
         let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
         let base_c = std::array::from_fn::<f32, 3, _>(|k| ic[k] * me.tint[k]);
         let alpha = (1.0 - it) * me.alpha;
-        let paint = |p: Pos2| match &grad {
-            Some(g) => {
-                let (gc, gt) = g.at(p);
-                rgba([base_c[0] * gc[0], base_c[1] * gc[1], base_c[2] * gc[2]], alpha * (1.0 - gt))
-            }
-            None => rgba(base_c, alpha),
+        let paint = |(gc, gt): GradSample| {
+            rgba([base_c[0] * gc[0], base_c[1] * gc[1], base_c[2] * gc[2]], alpha * (1.0 - gt))
         };
+        let flat = if grad.is_some() { Color32::WHITE } else { paint(([1.0; 3], 0.0)) };
         let shape = if has_corner {
             rounded_quad_mesh_radii(
                 rect,
                 uv,
                 id,
-                &|p| if grad.is_some() { Color32::WHITE } else { paint(p) },
+                &|_| flat,
                 corner_arr,
                 feather,
             )
         } else {
-            quad_mesh(rect, uv, id, &|p| if grad.is_some() { Color32::WHITE } else { paint(p) }, 1)
+            quad_mesh(rect, uv, id, &|_| flat, 1)
         };
         let m = match &grad {
             Some(g) => g.mesh(shape, &paint),
@@ -6427,6 +6416,52 @@ mod layout_tests {
             let a = m.vertices.iter().map(|v| v.color.a()).max().unwrap();
             assert!((a as i32 - 128).abs() <= 2, "half transparent at the fullest: {a}");
             assert!(m.vertices.iter().any(|v| v.color.a() == 0), "faded out at the edge");
+        });
+        out.textures_delta.clear();
+    }
+
+    /// A Frame's UIGradient draws its Type, Scale and TileMode: Radial
+    /// rings around the centre, repeated at half the radius.
+    #[test]
+    fn frame_background_draws_a_radial_repeat_gradient() {
+        use rbx_dom_weak::types::{Color3, ColorSequence, ColorSequenceKeypoint};
+        let mut doc = Document::new_place();
+        let root = doc.dom.root_ref();
+        let page = doc.dom.insert(root, InstanceBuilder::new("Frame"));
+        let frame = doc.dom.insert(page, InstanceBuilder::new("Frame")
+            .with_property("Position", UDim2::new(UDim::new(0.0, 50), UDim::new(0.0, 50)))
+            .with_property("Size", UDim2::new(UDim::new(0.0, 200), UDim::new(0.0, 100)))
+            .with_property("BackgroundColor3", Color3::new(1.0, 1.0, 1.0))
+            .with_property("BackgroundTransparency", 0.0f32));
+        doc.dom.insert(frame, InstanceBuilder::new("UIGradient")
+            .with_property("Color", ColorSequence {
+                keypoints: vec![
+                    ColorSequenceKeypoint::new(0.0, Color3::new(0.0, 0.0, 0.0)),
+                    ColorSequenceKeypoint::new(1.0, Color3::new(1.0, 1.0, 1.0)),
+                ],
+            })
+            .with_property("Type", Enum::from_u32(1))
+            .with_property("TileMode", Enum::from_u32(1))
+            .with_property("Scale", 0.5f32));
+        let ctx = egui::Context::default();
+        let mut gui = Gui::default();
+        let cam = Camera::default();
+        let mut store = AssetStore::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(300.0, 200.0));
+        let mut input = DrawIn { render_state: None, doc: &doc, cam: &cam, rect, store: &mut store, doc_dir: None, playing: false, fixed_step: true, roots: Default::default() };
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let ctx = ui.ctx();
+            let mut walk = Walk { gui: &mut gui, ctx, input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
+            walk.children(page, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0 });
+            let bounds = |it: &Item| it.shape.visual_bounding_rect();
+            let bg = walk.items.iter().find(|it| (bounds(it).min.x - 50.0).abs() < 0.01 && (bounds(it).max.x - 250.0).abs() < 0.01).expect("the background");
+            let Shape::Mesh(m) = &bg.shape else { panic!("a mesh") };
+            // Centre (150, 100); radius (200 + 100) / 4 * 0.5 = 37.5 px.
+            let grey = |x: f32, y: f32| crate::gui::tests::mesh_rgba_at(m, Pos2::new(x, y)).expect("inside")[0];
+            for (x, y, want) in [(150.0, 100.0, 0.0), (150.0 + 18.75, 100.0, 127.5), (150.0, 100.0 - 28.125, 191.25), (150.0 + 46.875, 100.0, 63.75), (60.0, 100.0, 102.0)] {
+                let got = grey(x, y);
+                assert!((got - want).abs() <= 3.0, "at ({x}, {y}): {got}, want {want}");
+            }
         });
         out.textures_delta.clear();
     }

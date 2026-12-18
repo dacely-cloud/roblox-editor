@@ -567,8 +567,7 @@ impl Walk<'_, '_> {
                 mesh = subtract_convex_from_mesh(mesh, &parent_hole);
             }
             if let Some(gr) = &grad {
-                let col_fn = |p: Pos2| {
-                    let (gc, gt) = gr.at(p);
+                let col_fn = |(gc, gt): GradSample| {
                     rgba([ct[0] * gc[0], ct[1] * gc[1], ct[2] * gc[2]], a * (1.0 - gt))
                 };
                 mesh = gr.mesh(mesh, &col_fn);
@@ -672,8 +671,7 @@ impl Walk<'_, '_> {
                 mesh = clip_mesh_rounded(mesh, rect, corner);
             }
             if let Some(gr) = &grad {
-                let col_fn = |p: Pos2| {
-                    let (gc, gt) = gr.at(p);
+                let col_fn = |(gc, gt): GradSample| {
                     rgba([ct[0] * gc[0], ct[1] * gc[1], ct[2] * gc[2]], a * (1.0 - gt))
                 };
                 mesh = gr.mesh(mesh, &col_fn);
@@ -1068,8 +1066,7 @@ impl Walk<'_, '_> {
             let base_col = if grad.is_some() { Color32::WHITE } else { rgba(ct, a) };
             let mut mesh = tessellate_polyline_aa(&poly, closed, thickness, feather, base_col);
             if let Some(gr) = &grad {
-                let col_fn = |p: Pos2| {
-                    let (gc, gt) = gr.at(p);
+                let col_fn = |(gc, gt): GradSample| {
                     rgba([ct[0] * gc[0], ct[1] * gc[1], ct[2] * gc[2]], a * (1.0 - gt))
                 };
                 mesh = gr.mesh(mesh, &col_fn);
@@ -1204,8 +1201,7 @@ impl Walk<'_, '_> {
                 let mesh = match gradient {
                     Some(g) => {
                         let gr = Grad::new(d, g, rect);
-                        let col_fn = |p: Pos2| {
-                            let (gc, gt) = gr.at(p);
+                        let col_fn = |(gc, gt): GradSample| {
                             rgba([tint[0] * gc[0], tint[1] * gc[1], tint[2] * gc[2]], a * (1.0 - gt))
                         };
                         gr.mesh(quad_mesh(rect, uv, tex_id, &|_| Color32::WHITE, 1), &col_fn)
@@ -1339,8 +1335,7 @@ impl Walk<'_, '_> {
         let mesh = match gradient {
             Some(g) => {
                 let gr = Grad::new(d, g, rect);
-                let col_fn = |p: Pos2| {
-                    let (gc, gt) = gr.at(p);
+                let col_fn = |(gc, gt): GradSample| {
                     rgba([tint[0] * gc[0], tint[1] * gc[1], tint[2] * gc[2]], a * (1.0 - gt))
                 };
                 gr.mesh(quad_mesh(rect, uv, tex_id, &|_| Color32::WHITE, 1), &col_fn)
