@@ -826,6 +826,77 @@ pub fn retry_surface_appearance_pack(pack: u64) -> bool {
     false
 }
 
+/// The SurfaceAppearance TexturePacks that `arrived` can complete, cleared so
+/// they are built again: a failed pack that is among them or whose XML names
+/// one of them, and a built pack whose missing map is among them. A preview
+/// player gets a pack's bytes from its host only after the first build missed
+/// them, and the maps the pack names after that. Returns the packs cleared
+/// (without the key bit), whose parts are drawn again.
+pub fn retry_surface_appearance_packs(arrived: &[u64]) -> Vec<u64> {
+    let arrived: std::collections::HashSet<u64> = arrived.iter().copied().filter(|&id| id != 0).collect();
+    if arrived.is_empty() {
+        return Vec::new();
+    }
+    let s = store();
+    let (failed, incomplete): (Vec<u64>, Vec<u64>) = {
+        let states = s.states.lock().expect("material states");
+        let mut failed = Vec::new();
+        let mut incomplete = Vec::new();
+        for (&key, state) in states.iter() {
+            if !is_surface_appearance_pack(key) {
+                continue;
+            }
+            match state {
+                State::Failed(_) => failed.push(key),
+                State::Ready(maps) => {
+                    let missing = maps.source_maps.is_some_and(|sources| {
+                        sources.iter().zip(maps.found).any(|(id, found)| {
+                            !found && id.is_some_and(|id| arrived.contains(&id))
+                        })
+                    });
+                    if missing {
+                        incomplete.push(key);
+                    }
+                }
+                State::Pending => {}
+            }
+        }
+        (failed, incomplete)
+    };
+    let mut cleared: Vec<u64> = incomplete;
+    for key in failed {
+        let pack = key & !SURFACE_APPEARANCE_BIT;
+        let names_arrival = arrived.contains(&pack)
+            || roblox_editor_core::assets::cached_bytes(&format!("rbxassetid://{pack}"), None)
+                .or_else(|| roblox_editor_core::studio_vfs::read_rbx_asset(pack).map(|b| (*b).clone()))
+                .and_then(|xml| roblox_editor_core::texture_pack::parse_pack(&String::from_utf8_lossy(&xml)).ok())
+                .is_some_and(|parsed| {
+                    [parsed.color, parsed.normal, parsed.roughness, parsed.metalness, parsed.height, parsed.emissive]
+                        .into_iter()
+                        .flatten()
+                        .any(|id| arrived.contains(&id))
+                });
+        if names_arrival {
+            cleared.push(key);
+        }
+    }
+    if cleared.is_empty() {
+        return cleared;
+    }
+    {
+        let mut states = s.states.lock().expect("material states");
+        cleared.retain(|key| {
+            matches!(states.get(key), Some(State::Failed(_) | State::Ready(_))) && states.remove(key).is_some()
+        });
+    }
+    let ids: Vec<u64> = arrived.into_iter().collect();
+    roblox_editor_core::assets::forget_refusal_ids(&ids);
+    if !cleared.is_empty() {
+        s.generation.fetch_add(1, Ordering::Relaxed);
+    }
+    cleared.into_iter().map(|key| key & !SURFACE_APPEARANCE_BIT).collect()
+}
+
 /// As `pack_maps` for what only reads `Maps::preview` / `mean` (thumbnails):
 /// the full maps are not kept for it.
 pub fn pack_preview(pack: u64, color: u32) -> Lookup {
@@ -1972,5 +2043,37 @@ mod ktx2_tests {
 
         roblox_editor_core::studio_vfs::remove_rbx_asset(pack_id);
         roblox_editor_core::studio_vfs::remove_rbx_asset(normal_id);
+    }
+
+    #[test]
+    fn a_delivered_pack_or_map_clears_its_failed_surface_appearance_pack() {
+        let pack_id = 9_999_999_871u64;
+        let color_id = 9_999_999_872u64;
+        let other_id = 9_999_999_879u64;
+        let key = pack_id | SURFACE_APPEARANCE_BIT;
+        let fail = || {
+            store()
+                .states
+                .lock()
+                .expect("material states")
+                .insert(key, State::Failed("not delivered yet".into()));
+        };
+        fail();
+        assert!(retry_surface_appearance_packs(&[other_id]).is_empty());
+        assert!(is_surface_appearance_pack_failed(pack_id));
+        assert_eq!(retry_surface_appearance_packs(&[pack_id]), vec![pack_id]);
+        assert!(!is_surface_appearance_pack_failed(pack_id));
+
+        // The pack came, the colour map it names did not: that map's delivery
+        // clears the pack again.
+        let xml = format!(
+            "<roblox><texturepack_version>2</texturepack_version><usage version=\"1\">3</usage><color>{color_id}</color></roblox>"
+        );
+        roblox_editor_core::studio_vfs::insert_rbx_asset(pack_id, Arc::new(xml.into_bytes()));
+        fail();
+        assert!(retry_surface_appearance_packs(&[other_id]).is_empty());
+        assert_eq!(retry_surface_appearance_packs(&[color_id]), vec![pack_id]);
+        assert!(!is_surface_appearance_pack_failed(pack_id));
+        roblox_editor_core::studio_vfs::remove_rbx_asset(pack_id);
     }
 }

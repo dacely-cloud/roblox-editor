@@ -305,6 +305,24 @@ pub fn add_assets(game: &mut Game, count: usize, bytes: &[u8]) -> Result<(), Err
         .map(|&id| roblox_editor_core::assets::AssetRef { id, version: None })
         .collect();
     game.meshes.retry(&meshes);
+    // A SurfaceAppearance pack that failed before its bytes or maps came is
+    // built again, and the parts showing it (hair, layered clothing, dynamic
+    // heads) are drawn again.
+    let packs = roblox_editor_render::matpack::retry_surface_appearance_packs(ids);
+    if !packs.is_empty() {
+        for (scene, cache) in [
+            (&game.scene, &mut game.draw_cache),
+            (&game.vf_scene, &mut game.vf_draw_cache),
+        ] {
+            for part in &scene.parts {
+                if roblox_editor_render::scene::surface_appearance_pack(&game.doc, part.r)
+                    .is_some_and(|pack| packs.contains(&pack))
+                {
+                    cache.refresh_material(part.r);
+                }
+            }
+        }
+    }
     game.draw_cache.refresh_preview_assets();
     game.vf_draw_cache.refresh_preview_assets();
     game.asset_gen += 1;
