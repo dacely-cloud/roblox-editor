@@ -29,15 +29,23 @@ pub fn read(input: impl Read) -> Result<PreviewDocument, Error> {
     // GPU drivers need substantially more virtual address space, so restore
     // the original soft limit before creating the wgpu instance.
     #[cfg(target_os = "linux")]
-    let restore = bound_decoder().map_err(|_| Error::Invalid)?;
+    let restore = bound_decoder(bytes.len()).map_err(|_| Error::Invalid)?;
     let result = PreviewDocument::decode(kind, "Preview".into(), bytes);
     #[cfg(target_os = "linux")]
     restore().map_err(|_| Error::Invalid)?;
     result
 }
 
+/// Decoding holds the file, its decompressed chunks and the asset copies, so
+/// the bound grows with the file instead of capping it.
 #[cfg(target_os = "linux")]
-fn bound_decoder() -> Result<impl FnOnce() -> Result<(), &'static str>, &'static str> {
+fn decoder_space(length: usize) -> u64 {
+    let expanded = roblox_editor_player::preview::expansion_limit(length) as u64;
+    (3u64 << 30) + (length as u64).saturating_mul(2) + expanded
+}
+
+#[cfg(target_os = "linux")]
+fn bound_decoder(length: usize) -> Result<impl FnOnce() -> Result<(), &'static str>, &'static str> {
     let mut original = libc::rlimit {
         rlim_cur: 0,
         rlim_max: 0,
@@ -48,7 +56,7 @@ fn bound_decoder() -> Result<impl FnOnce() -> Result<(), &'static str>, &'static
         return Err("cannot inspect decoder limit");
     }
     let restricted = libc::rlimit {
-        rlim_cur: original.rlim_cur.min(3 * 1024 * 1024 * 1024),
+        rlim_cur: original.rlim_cur.min(decoder_space(length)),
         ..original
     };
     if unsafe { libc::setrlimit(libc::RLIMIT_AS, &restricted) } != 0 {
@@ -65,7 +73,7 @@ fn bound_decoder() -> Result<impl FnOnce() -> Result<(), &'static str>, &'static
 #[cfg(test)]
 mod tests {
     use super::*;
-    use roblox_editor_player::preview::{valid_envelope, MAX_EXPANDED};
+    use roblox_editor_player::preview::{expansion_limit, valid_envelope};
 
     #[test]
     fn frame_does_not_wait_for_eof_or_consume_more_messages() {
@@ -96,10 +104,14 @@ mod tests {
         bytes[..8].copy_from_slice(b"<roblox!");
         bytes[32..36].copy_from_slice(b"INST");
         bytes[36..40].copy_from_slice(&4u32.to_le_bytes());
-        bytes[40..44].copy_from_slice(&(MAX_EXPANDED as u32).to_le_bytes());
+        let limit = expansion_limit(bytes.len());
+        bytes[40..44].copy_from_slice(&(limit as u32).to_le_bytes());
         bytes[52..56].copy_from_slice(b"END\0");
         assert!(valid_envelope(&bytes));
-        for (offset, value) in [(16, 8193), (20, 200001), (36, 3), (36, u32::MAX), (60, 1)] {
+        bytes[20..24].copy_from_slice(&((limit / 4) as u32).to_le_bytes());
+        assert!(valid_envelope(&bytes));
+        let instances = (limit / 4 + 1) as u32;
+        for (offset, value) in [(16, 8193), (20, instances), (36, 3), (36, u32::MAX), (40, limit as u32 + 1), (60, 1)] {
             let mut invalid = bytes;
             invalid[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
             assert!(!valid_envelope(&invalid));

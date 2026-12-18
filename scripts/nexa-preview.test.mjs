@@ -66,7 +66,7 @@ test('rejects invalid names, non-Roblox data and excessive binary allocations be
     assert.ok(!boundedPlace({name, bytes}));
   }
   const name = 'game.rbxl';
-  for (const invalid of [null, new Uint8Array(bytes), new ArrayBuffer(0), new ArrayBuffer(128 * 1024 * 1024 + 1)]) {
+  for (const invalid of [null, new Uint8Array(bytes), new ArrayBuffer(0), new ArrayBuffer(512 * 1024 * 1024 + 1)]) {
     assert.ok(!boundedPlace({name, bytes: invalid}));
   }
   const binary = new ArrayBuffer(48);
@@ -84,9 +84,9 @@ test('rejects invalid names, non-Roblox data and excessive binary allocations be
   }
 });
 
-test('large places fit the preview budget with a separate bound on decoded chunks', () => {
-  const {boundedPlace} = preview();
-  for (const size of [54_784_046, 128 * 1024 * 1024, 128 * 1024 * 1024 + 1]) {
+test('large places fit the package budget with a bound on decoded chunks that grows with the file', () => {
+  const {boundedPlace, expansionLimit} = preview();
+  for (const size of [54_784_046, 512 * 1024 * 1024, 512 * 1024 * 1024 + 1]) {
     const bytes = new ArrayBuffer(size);
     const header = new DataView(bytes);
     header.setUint32(0, 0x3c726f62);
@@ -97,9 +97,11 @@ test('large places fit the preview budget with a separate bound on decoded chunk
     header.setUint32(40, 256 * 1024 * 1024, true);
     header.setUint32(size - 16, 0x454e4400);
     const place = {name: 'large.rbxl', bytes};
-    assert.equal(boundedPlace(place), size <= 128 * 1024 * 1024);
-    header.setUint32(40, 512 * 1024 * 1024 + 1, true);
-    assert.ok(!boundedPlace(place));
+    assert.equal(boundedPlace(place), size <= 512 * 1024 * 1024);
+    if (expansionLimit(size) < 0xffffffff) {
+      header.setUint32(40, expansionLimit(size) + 1, true);
+      assert.ok(!boundedPlace(place));
+    }
   }
 });
 
@@ -124,13 +126,13 @@ test('authorized asset frames check the nested document, exact lengths and IDs b
   const accepted = bytes => boundedPlace({name: 'place.rbxl', bytes});
   const xml = new TextEncoder().encode('<roblox version="4"></roblox>').buffer;
   const packet = envelope(xml);
-  assert.ok(accepted(envelope(xml, Array.from({length:128}, (_, i) => BigInt(i+1)))));
+  assert.ok(accepted(envelope(xml, Array.from({length:20000}, (_, i) => BigInt(i+1)))));
   assert.ok(accepted(packet));
   for (let i = 0; i < packet.byteLength; i++) assert.ok(!accepted(packet.slice(0, i)));
   const extra = new Uint8Array(packet.byteLength + 1);
   extra.set(new Uint8Array(packet));
   assert.ok(!accepted(extra.buffer));
-  for (const ids of [[], [0n], [1n, 1n], [1n << 63n], Array.from({length:129}, (_, i) => BigInt(i+1))]) {
+  for (const ids of [[], [0n], [1n, 1n], [1n << 63n]]) {
     assert.ok(!accepted(envelope(xml, ids)));
   }
   for (const offset of [8, 12, 16 + xml.byteLength + 8]) {

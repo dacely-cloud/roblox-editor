@@ -15,8 +15,9 @@ fn read(input: &mut impl Read) -> io::Result<Update> {
     input.read_exact(&mut header)?;
     let length = u32::from_le_bytes(header[..4].try_into().unwrap()) as usize;
     let count = u32::from_le_bytes(header[4..].try_into().unwrap()) as usize;
-    // The length includes the count, followed by NEXAPAK1 entry records.
-    if !(1..=128).contains(&count) || !(4 + count * 13..=MAX_BYTES).contains(&length) {
+    // The length includes the count, followed by NEXAPAK1 entry records of at
+    // least 13 bytes each. A batch may carry any number of them.
+    if !(17..=MAX_BYTES).contains(&length) || !(1..=(length - 4) / 13).contains(&count) {
         return Err(io::ErrorKind::InvalidData.into());
     }
     let mut bytes = vec![0; length - 4];

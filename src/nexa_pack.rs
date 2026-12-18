@@ -22,13 +22,12 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 const REQUEST_BYTES: usize = 4 * 1024 * 1024;
-/// Largest input place, and largest place this writes.
-const PLACE_BYTES: usize = 128 * 1024 * 1024;
-/// Largest written place; leaves room under the 128 MiB readers.
-const OUTPUT_BYTES: usize = 120 * 1024 * 1024;
-const ASSET_BYTES: u64 = 64 * 1024 * 1024;
-const TOTAL_ASSET_BYTES: u64 = 512 * 1024 * 1024;
-const MAX_ASSETS: usize = 4096;
+/// Largest input place, and largest place this writes: what our native player
+/// reads. Ours; there is no file count, and the files are read one at a time.
+const PLACE_BYTES: usize = roblox_editor_player::preview::MAX_BYTES;
+/// Largest source file. A 4096 by 4096 picture with 16-bit RGBA channels is
+/// 128 MiB before PNG compression; ours.
+const ASSET_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -125,7 +124,7 @@ fn write_out(path: &Path, encoded: &[u8], xml: bool, spill: &Spill, limit: usize
         out.flush().map_err(|e| e.to_string())?;
         if written > limit as u64 {
             return Err(format!(
-                "the packed place would be {} MiB, over the {} MiB limit; use smaller textures (maxSize) for some assets",
+                "the packed place would be {} MiB, over the {} MiB our players read; use smaller textures (maxSize) for some assets",
                 written >> 20,
                 limit >> 20
             ));
@@ -302,10 +301,6 @@ fn stored_zip(files: &[(&str, &[u8])]) -> Vec<u8> {
 /// Checks each asset and its file without reading it: the packer reads one file
 /// at a time while it writes, so the files never sit in memory together.
 fn sources(assets: Vec<Asset>) -> Result<Vec<Source>, String> {
-    if assets.len() > MAX_ASSETS {
-        return Err(format!("At most {MAX_ASSETS} assets"));
-    }
-    let mut total = 0u64;
     let mut out = Vec::with_capacity(assets.len());
     for asset in assets {
         let id: u64 = asset
@@ -323,10 +318,7 @@ fn sources(assets: Vec<Asset>) -> Result<Vec<Source>, String> {
                 return Err(format!("Asset {id}: maxSize is 256, 512, 1024, 2048 or 4096"));
             }
         }
-        total += file_size(&asset.path, ASSET_BYTES)?;
-        if total > TOTAL_ASSET_BYTES {
-            return Err(format!("Assets exceed {} MiB together", TOTAL_ASSET_BYTES >> 20));
-        }
+        file_size(&asset.path, ASSET_BYTES)?;
         let input = Input::File { path: asset.path, limit: ASSET_BYTES };
         out.push(Source { id, kind, input, priority: asset.priority, max_size: asset.max_size });
     }
@@ -356,7 +348,7 @@ fn execute(req: Request) -> Result<Value, String> {
     let report = pack::pack(&mut doc.dom, sources, &Options { loader: req.loader, texture_tier: tier }, Some(&spill))?;
     let encoded = doc.encode_all(xml)?;
     drop(doc);
-    let output_bytes = write_out(&req.output, &encoded, xml, &spill, OUTPUT_BYTES)?;
+    let output_bytes = write_out(&req.output, &encoded, xml, &spill, PLACE_BYTES)?;
     if let Some(kit) = &req.kit {
         let readme = readme(&req.output, &report);
         save(kit, &stored_zip(&[(PLUGIN_FILE, &pack::plugin_model()?), ("README.txt", readme.as_bytes())]))?;

@@ -60,9 +60,12 @@ pub(super) fn delivered(id: u64) {
 // Only enabled by single-document playtests. Never retain URLs, script
 // source, account data, or raw bytes. No lookup can cause a network call.
 static TRACE_MISSES: AtomicBool = AtomicBool::new(false);
-/// Share the document capacity with the host snapshot. Recording a miss
+/// Distinct missing IDs one player reports to its host. Ours, and not a file
+/// count: places carry any number of files, and real games ask for thousands.
+/// It only stops a script that invents IDs in a loop from growing this table
+/// and the host's queue without end (about 1 MiB of IDs). Recording a miss
 /// never grants permission to retrieve the corresponding file.
-pub const PREVIEW_ASSET_LIMIT: usize = 128;
+pub const PREVIEW_ASSET_LIMIT: usize = 1 << 17;
 static PREVIEW_MISSES: LazyLock<Mutex<PreviewMisses>> = LazyLock::new(Mutex::default);
 
 #[derive(Default)]
@@ -131,13 +134,14 @@ fn preview_misses_are_bounded_and_reported_once() {
     misses.record(2000);
     misses.resolved(2000);
     assert_eq!(misses.next(), None);
-    for id in 1..1000 {
+    let past = PREVIEW_ASSET_LIMIT as u64 + 1000;
+    for id in 1..past {
         misses.record(id);
     }
-    assert_eq!(misses.ids.len(), 128);
+    assert_eq!(misses.ids.len(), PREVIEW_ASSET_LIMIT);
     assert_eq!(
         std::iter::from_fn(|| misses.next()).collect::<Vec<_>>(),
-        (1..128).collect::<Vec<_>>()
+        (1..PREVIEW_ASSET_LIMIT as u64).collect::<Vec<_>>()
     );
 }
 

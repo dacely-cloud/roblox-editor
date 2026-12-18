@@ -17,6 +17,19 @@ function embeddingOrigin() {
 
 // Chat may supply pre-authorized assets alongside the original document.
 // Keep the transferable intact. Only the document slice is an RBXL or RBXM.
+// The most bytes one package may hold, loaded at once or added later. It is
+// the player's own frame limit (preview::MAX_BYTES for wasm32), not a file
+// count; Chat reads it from the ready message as packageBytes.
+const PACKAGE_BYTES = 512 * 1024 * 1024;
+// Smallest NEXAPAK1 entry record: an 8-byte ID, a 4-byte length, one byte.
+const MIN_RECORD = 13;
+
+// The decompressed bytes a file of `length` bytes may declare, as in the
+// player: 16 times the file, and at least 512 MiB.
+function expansionLimit(length) {
+  return Math.max(512 * 1024 * 1024, length * 16);
+}
+
 function documentView(bytes) {
   const view = new DataView(bytes);
   // NEXAPAK1
@@ -24,14 +37,14 @@ function documentView(bytes) {
   if (view.byteLength < 16) return null;
   const length = view.getUint32(8, true);
   const count = view.getUint32(12, true);
-  if (!length || !count || count > 128) return null;
+  if (!length || !count || count > (view.byteLength - 16 - length) / MIN_RECORD) return null;
   let offset = 16 + length;
   const ids = new Set();
   for (let i = 0; i < count; ++i) {
     if (offset + 12 > view.byteLength) return null;
     const id = view.getBigUint64(offset, true);
     const size = view.getUint32(offset + 8, true);
-    if (!id || id > 0x7fffffffffffffffn || ids.has(id) || !size || size > 8 * 1024 * 1024) return null;
+    if (!id || id > 0x7fffffffffffffffn || ids.has(id) || !size) return null;
     ids.add(id);
     offset += 12 + size;
   }
@@ -43,7 +56,7 @@ function documentView(bytes) {
 function boundedPlace(data) {
   const {name, bytes} = data;
   if (typeof name !== 'string' || name.length > 255 || !/^[^/\\\x00-\x1f]+\.rbx[lm]x?$/i.test(name) ||
-      !(bytes instanceof ArrayBuffer) || !bytes.byteLength || bytes.byteLength > 128 * 1024 * 1024) {
+      !(bytes instanceof ArrayBuffer) || !bytes.byteLength || bytes.byteLength > PACKAGE_BYTES) {
     return false;
   }
   const view = documentView(bytes);
@@ -52,7 +65,8 @@ function boundedPlace(data) {
     const prefix = new TextDecoder().decode(new Uint8Array(bytes, view.byteOffset, Math.min(1024, view.byteLength)));
     return /^\s*(?:<\?xml\s|<roblox[\s>])/.test(prefix);
   }
-  if (view.byteLength < 32 || view.getUint32(16, true) > 8192 || view.getUint32(20, true) > 200000) {
+  const limit = expansionLimit(view.byteLength);
+  if (view.byteLength < 32 || view.getUint32(16, true) > 8192 || view.getUint32(20, true) > limit / 4) {
     return false;
   }
   let expanded = 0;
@@ -60,7 +74,7 @@ function boundedPlace(data) {
     const compressed = view.getUint32(offset + 4, true);
     const length = view.getUint32(offset + 8, true);
     expanded += length;
-    if ((compressed && compressed < 4) || expanded > 512 * 1024 * 1024) return false;
+    if ((compressed && compressed < 4) || expanded > limit) return false;
     const next = offset + 16 + (compressed || length);
     if (next > view.byteLength) return false;
     if (view.getUint32(offset) === 0x454e4400) return true; // END\0
@@ -483,7 +497,7 @@ async function boot(origin, isolated) {
       try {
         if (data.type === 'load') {
           if (opened) return fail('Open a new preview for another file.');
-          if (!boundedPlace(data)) return fail('Choose a valid Roblox place or model up to 128 MiB.');
+          if (!boundedPlace(data)) return fail(`Choose a valid Roblox place or model up to ${PACKAGE_BYTES >> 20} MiB.`);
           opened = true;
           reportFrames = data.frames === true;
           const assetReplies = data.assetReplies === true;
@@ -493,8 +507,8 @@ async function boot(origin, isolated) {
           if (!failed) status.textContent = '';
           reply('loaded');
         } else if (opened && data.type === 'addAssets') {
-          if (!(data.bytes instanceof ArrayBuffer) || data.bytes.byteLength > 128 * 1024 * 1024 ||
-              !Number.isInteger(data.count) || data.count < 1 || data.count > 128) {
+          if (!(data.bytes instanceof ArrayBuffer) || data.bytes.byteLength > PACKAGE_BYTES ||
+              !Number.isInteger(data.count) || data.count < 1 || data.count > data.bytes.byteLength / MIN_RECORD) {
             return reply('assetsRejected');
           }
           // The parent toolbar took keyboard focus. Restore the input target
@@ -530,7 +544,7 @@ async function boot(origin, isolated) {
       }
     });
     status.textContent = 'Waiting for a place or model…';
-    if (!failed) post({channel, type: 'ready', renderer: desktop ? player.renderer : undefined, frames: true, assetUpdates: true, assetReplies: true, output: true, mute: true, quality: true});
+    if (!failed) post({channel, type: 'ready', renderer: desktop ? player.renderer : undefined, frames: true, assetUpdates: true, assetReplies: true, output: true, mute: true, quality: true, packageBytes: PACKAGE_BYTES});
   } catch {
     fail('Could not start the preview. Check WebGPU or WebGL2 support.');
   }

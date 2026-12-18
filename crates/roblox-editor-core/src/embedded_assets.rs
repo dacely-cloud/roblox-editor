@@ -50,8 +50,9 @@ pub const STORE: &str = "NexaAssets";
 pub const SOUND_STORE: &str = "NexaSounds";
 /// Attribute marking the loader scripts this engine skips.
 pub const LOADER_ATTRIBUTE: &str = "NexaEmbeddedLoader";
-/// Largest payload one asset may expand to.
-const MAX_PAYLOAD: usize = 96 * 1024 * 1024;
+/// Largest payload one asset may expand to: the packer's largest source file,
+/// so it only stops a forged Bytes attribute. Ours.
+const MAX_PAYLOAD: usize = 256 * 1024 * 1024;
 
 static RESOLVED: AtomicBool = AtomicBool::new(false);
 static INSTALL_OFF: AtomicBool = AtomicBool::new(false);

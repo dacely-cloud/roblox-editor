@@ -111,7 +111,10 @@ fn read_preview(path: &std::path::Path) -> Result<Option<PreviewDocument>, Strin
         return Ok(None);
     }
     if metadata.len() > preview::MAX_BYTES as u64 {
-        return Err("Model and asset previews require a file up to 128 MiB.".into());
+        return Err(format!(
+            "Model and asset previews require a file up to {} MiB.",
+            preview::MAX_BYTES >> 20
+        ));
     }
     let mut bytes = Vec::with_capacity(metadata.len() as usize);
     bytes.extend_from_slice(&prefix);

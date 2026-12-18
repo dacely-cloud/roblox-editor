@@ -1,12 +1,16 @@
 //! A host-authorized asset snapshot, never a request to access a URL or account.
-//! The frame limits match the Nexa transport and browser preflight.
+//! There is no file count and no per-file size: a package holds any number of
+//! files of any size its u32 lengths can express, within [`MAX_BYTES`] in all.
+//! Memory is the real limit: natively the decoder runs under an address-space
+//! bound that grows with the file, and in a browser the package must fit
+//! wasm32 memory.
 
 use super::{Error, MAX_BYTES};
 use std::collections::HashSet;
 
 pub const PACKAGE_MAGIC: &[u8; 8] = b"NEXAPAK1";
-use roblox_editor_core::studio_vfs::PREVIEW_ASSET_LIMIT as MAX_ASSETS;
-const MAX_ASSET_BYTES: usize = 16 * 1024 * 1024;
+/// An entry record is an 8-byte ID, a 4-byte length and at least one byte.
+const MIN_RECORD: usize = 13;
 
 pub(super) struct Payload {
     pub document: Vec<u8>,
@@ -36,7 +40,7 @@ pub(super) fn decode(bytes: Vec<u8>) -> Result<Payload, Error> {
     };
     let size = length(&mut source)?;
     let count = length(&mut source)?;
-    if size == 0 || !(1..=MAX_ASSETS).contains(&count) {
+    if size == 0 || count == 0 {
         return Err(Error::Invalid);
     }
     let document = take(&mut source, size)?;
@@ -57,10 +61,7 @@ pub(super) fn additions(
     existing: &[u64],
     used: usize,
 ) -> Result<Vec<(u64, Vec<u8>)>, Error> {
-    if count == 0
-        || count > MAX_ASSETS.saturating_sub(existing.len())
-        || source.len() > MAX_BYTES.saturating_sub(used)
-    {
+    if count == 0 || count > source.len() / MIN_RECORD || source.len() > MAX_BYTES.saturating_sub(used) {
         return Err(Error::Invalid);
     }
     let mut entries = Vec::with_capacity(count);
@@ -74,7 +75,7 @@ pub(super) fn additions(
         let size = length(&mut source)?;
         if !(1..=i64::MAX as u64).contains(&id)
             || !ids.insert(id)
-            || !(1..=MAX_ASSET_BYTES).contains(&size)
+            || size == 0
         {
             return Err(Error::Invalid);
         }
@@ -111,7 +112,8 @@ mod tests {
         assert_eq!(additions(batch, 2, &[3], available).unwrap().len(), 2);
         assert!(additions(batch, 2, &[5], available).is_err());
         assert!(additions(batch, 2, &[3], available + 1).is_err());
-        assert!(additions(batch, 2, &[1; 127], 0).is_err());
+        assert!(additions(batch, 2, &[1; 4096], 0).is_ok());
+        assert!(additions(batch, 3, &[], 0).is_err());
         assert!(additions(batch, 1, &[], 0).is_err());
         assert!(additions(&batch[..batch.len() - 1], 2, &[], 0).is_err());
         assert!(additions(&[], 0, &[], 0).is_err());
@@ -149,11 +151,10 @@ mod tests {
             vec![0],
             vec![42, 42],
             vec![1 << 63],
-            (1..=129).collect(),
         ] {
             assert!(decode(frame(doc, &ids)).is_err());
         }
-        assert!(decode(frame(doc, &(1..=128).collect::<Vec<_>>())).is_ok());
+        assert!(decode(frame(doc, &(1..=20_000).collect::<Vec<_>>())).is_ok());
         for offset in [8, 12, 16 + doc.len() + 8] {
             for value in [0, u32::MAX] {
                 let mut bad = bytes.clone();
@@ -164,15 +165,17 @@ mod tests {
     }
 
     #[test]
-    fn asset_and_frame_budgets_are_independent() {
+    fn one_file_may_use_the_whole_frame() {
         let mut bytes = frame(b"doc", &[42]);
         let offset = bytes.len() - 6;
-        bytes[offset..offset + 4].copy_from_slice(&(MAX_ASSET_BYTES as u32).to_le_bytes());
-        bytes.resize(offset + 4 + MAX_ASSET_BYTES, 0);
+        let size = 64 * 1024 * 1024;
+        bytes[offset..offset + 4].copy_from_slice(&(size as u32).to_le_bytes());
+        bytes.resize(offset + 4 + size, 0);
         assert!(decode(bytes.clone()).is_ok());
-        bytes[offset..offset + 4].copy_from_slice(&(MAX_ASSET_BYTES as u32 + 1).to_le_bytes());
+        bytes[offset..offset + 4].copy_from_slice(&(size as u32 + 1).to_le_bytes());
+        assert!(decode(bytes.clone()).is_err());
         bytes.push(0);
-        assert!(decode(bytes).is_err());
-        assert!(decode(vec![0; MAX_BYTES + 1]).is_err());
+        assert!(decode(bytes).is_ok());
+        assert!(additions(&[0; 13], 1, &[], MAX_BYTES - 12).is_err());
     }
 }

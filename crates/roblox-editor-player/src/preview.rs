@@ -19,10 +19,34 @@ use roblox_editor_engine::rig::RigType;
 use roblox_editor_engine::runtime::{RunMode, Side};
 use std::collections::HashSet;
 
-pub const MAX_BYTES: usize = 128 * 1024 * 1024;
-pub const MAX_EXPANDED: usize = 512 * 1024 * 1024;
+/// Largest document or package one player accepts. Ours, and set by the
+/// transport, not by a file count: the native frame is a u32 whose top bit
+/// marks a model. Memory is checked separately, against what the device has.
+#[cfg(not(target_arch = "wasm32"))]
+pub const MAX_BYTES: usize = (1 << 31) - 1;
+/// The browser copies a package into wasm32 linear memory, which this build
+/// caps at 2 GiB (`--max-memory` in scripts/build-nexa-preview.sh). Ours,
+/// from a measurement: the native player's peak resident memory grew 1.4
+/// times a 196 MB package's size, so a 512 MiB package leaves the game about
+/// half of that space. web/preview/preview.js mirrors this as PACKAGE_BYTES.
+#[cfg(target_arch = "wasm32")]
+pub const MAX_BYTES: usize = 512 * 1024 * 1024;
+/// Every file may expand this much while its chunks decompress, which stops a
+/// decompression bomb without capping large games. Measured places expand
+/// about 1.1 to 3 times; ours.
+const EXPANSION: usize = 16;
+/// Small files keep the headroom they always had.
+pub const MIN_EXPANDED: usize = 512 * 1024 * 1024;
+/// Distinct class names in one file. Roblox has about a thousand classes, so
+/// this only stops a forged header; ours.
 const MAX_CLASSES: usize = 8192;
-const MAX_INSTANCES: usize = 200_000;
+/// An INST chunk stores at least a 4-byte referent per instance.
+const REFERENT_BYTES: usize = 4;
+
+/// The decompressed bytes a file of `length` bytes may declare.
+pub fn expansion_limit(length: usize) -> usize {
+    length.saturating_mul(EXPANSION).max(MIN_EXPANDED)
+}
 /// Only the stock Studio rig can substitute its block geometry during a host miss.
 /// Preserve the original humanoid, poses, sizes, colours and game transparency.
 pub(crate) fn pending_avatar_mesh(content: &str) -> Option<roblox_editor_render::render::MeshKind> {
@@ -71,10 +95,11 @@ pub fn valid_envelope(bytes: &[u8]) -> bool {
                 .and_then(|rest| rest.first())
                 .is_some_and(u8::is_ascii_whitespace);
     }
-    if bytes.len() < 32 || word(bytes, 16) > MAX_CLASSES || word(bytes, 20) > MAX_INSTANCES {
+    let limit = expansion_limit(bytes.len());
+    if bytes.len() < 32 || word(bytes, 16) > MAX_CLASSES || word(bytes, 20) > limit / REFERENT_BYTES {
         return false;
     }
-    let mut remaining = MAX_EXPANDED;
+    let mut remaining = limit;
     let mut chunks = &bytes[32..];
     while chunks.len() >= 16 {
         let compressed = word(chunks, 4);
@@ -355,9 +380,6 @@ impl Game {
 
 /// Bound decoded XML and binary data before adding any synthetic model services.
 fn validate(dom: &WeakDom, kind: DocKind) -> Result<Option<RigType>, Error> {
-    if dom.len().saturating_sub(1) > MAX_INSTANCES {
-        return Err(Error::Invalid);
-    }
     let mut classes = HashSet::new();
     for item in dom.descendants().skip(1) {
         classes.insert(item.class);

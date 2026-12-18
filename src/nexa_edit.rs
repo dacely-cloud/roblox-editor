@@ -72,7 +72,9 @@ fn new_place() -> Result<Document, String> {
 }
 
 const REQUEST_BYTES: usize = 1024 * 1024;
-const FILE_BYTES: usize = 128 * 1024 * 1024;
+/// Largest place, with its imports, the worker reads or saves: what our native
+/// player reads, so a packed game stays editable. Ours.
+const FILE_BYTES: usize = roblox_editor_player::preview::MAX_BYTES;
 const MAX_EDIT_FRAMES: usize = 600;
 
 // Luau's allocator cannot see the decoded DOM, terrain, or serialized
@@ -150,7 +152,7 @@ fn read(path: &Path, kind: DocKind, remaining: &mut usize) -> Result<Vec<u8>, St
     check_path(path, kind)?;
     let metadata = fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
     if !metadata.is_file() || metadata.len() > *remaining as u64 {
-        return Err("Expected regular files totaling at most 128 MiB".into());
+        return Err(format!("Expected regular files totaling at most {} MiB", FILE_BYTES >> 20));
     }
     let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     bounded_read(file, remaining)
@@ -159,7 +161,7 @@ fn read(path: &Path, kind: DocKind, remaining: &mut usize) -> Result<Vec<u8>, St
 /// Never truncate an input in place, including when the write fails.
 fn save(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if bytes.len() > FILE_BYTES {
-        return Err("Saved place would exceed 128 MiB".into());
+        return Err(format!("Saved place would exceed {} MiB", FILE_BYTES >> 20));
     }
     let tmp = path.with_file_name(format!(".nexa-edit-{}.tmp", std::process::id()));
     let mut options = File::options();
