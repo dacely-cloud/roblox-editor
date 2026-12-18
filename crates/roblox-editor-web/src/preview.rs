@@ -11,6 +11,7 @@ use roblox_editor_player::{
 use wasm_bindgen::{JsCast as _, prelude::*};
 
 mod screen;
+mod simulation;
 mod worker;
 
 pub fn initialize() {
@@ -110,6 +111,14 @@ impl Preview {
         self.player()?.add_assets(count, &bytes)
     }
 
+    pub fn present(&self, bytes: &[u8]) -> Result<bool, JsValue> {
+        self.player()?.present(bytes)
+    }
+
+    pub fn controls(&self) -> Result<Vec<u8>, JsValue> {
+        self.player()?.controls()
+    }
+
     pub fn play(&self, restart: bool) -> Result<(), JsValue> {
         self.player()?.play(restart)
     }
@@ -142,6 +151,7 @@ impl Preview {
 
 /// The game and its viewport, whichever thread and canvas they run on.
 struct Player {
+    playback: Option<preview::Playback>,
     hooks: Hooks,
     render_quality: Option<(u8, u32)>,
     game: Game,
@@ -204,6 +214,7 @@ impl Player {
         game.allow_multi_window = false;
         game.keep_game_settings = false;
         Ok(Player {
+            playback: None,
             hooks,
             render_quality: None,
             game,
@@ -254,6 +265,21 @@ impl Player {
         Ok(())
     }
 
+    fn controls(&mut self) -> Result<Vec<u8>, JsValue> {
+        let playback = self.playback.as_mut().ok_or("The simulation is stopped.")?;
+        Ok(playback.controls(&mut self.game)?)
+    }
+
+    fn present(&mut self, bytes: &[u8]) -> Result<bool, JsValue> {
+        if self.playback.is_none() {
+            self.started = Instant::now();
+            self.last_frame = self.started;
+        }
+        self.playback.get_or_insert_with(Default::default).apply(&mut self.game, bytes)?;
+        self.context.request_repaint();
+        Ok(self.game.is_playing())
+    }
+
     fn play(&mut self, restart: bool) -> Result<(), JsValue> {
         let kind = self
             .loaded
@@ -301,6 +327,7 @@ impl Player {
     }
 
     fn stop(&mut self) {
+        self.playback = None;
         self.game.release_game_mouse(&self.context);
         if self.game.is_playing() {
             self.game.stop_play(&mut ());
@@ -357,7 +384,12 @@ impl Player {
         game.frame_no += 1;
         game.poll_assets();
         if game.is_playing() {
-            game.play_tick(&self.context, game.play_step(dt), &mut (), true, false);
+            if let Some(playback) = self.playback.as_mut() {
+                playback.sample_keys(game, &self.context);
+                playback.draw_pose(game);
+            } else {
+                game.play_tick(&self.context, game.play_step(dt), &mut (), true, false);
+            }
             if !game.is_playing() {
                 game.reset_preview_touches();
                 let _ = self.hooks.stopped.call0(&JsValue::NULL);

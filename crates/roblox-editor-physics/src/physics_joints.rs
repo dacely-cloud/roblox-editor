@@ -1096,12 +1096,12 @@ impl Physics {
             }
         });
         let (mut enabled, a0, a1, one) = (k.enabled, k.a0, k.a1, k.one);
-        // A predicted Humanoid's rigid limbs share one solver body. These
+        // A Humanoid's rigid limbs share one solver body. These
         // two-ended rig constraints would always be disabled by the body
         // equality check below. Keep their dependencies and collision masks,
-        // but skip reconstructing two world frames on every replay step.
+        // but skip reconstructing two world frames on every simulation step.
         // Recheck membership even if neither attachment itself was edited.
-        if self.is_prediction() && matches!(class.as_str(), "AnimationConstraint" | "BallSocketConstraint") {
+        if matches!(class.as_str(), "AnimationConstraint" | "BallSocketConstraint") {
             let rig_body = |att| {
                 let part = attachment_part(doc, att)?;
                 if self.parts.contains_key(&part) || self.hums.desc_remap.contains_key(&part) {
@@ -1923,7 +1923,12 @@ mod tests {
     }
 
     #[test]
-    fn prediction_keeps_contact_masks_and_reactivates_rebound_rig_joints() {
+    fn keeps_contact_masks_and_reactivates_rebound_rig_joints() {
+        check_rig_joints(false);
+        check_rig_joints(true);
+    }
+
+    fn check_rig_joints(prediction: bool) {
         let mut doc = Document::new_place();
         let ws = doc.workspace().unwrap();
         let model = doc.dom.insert(ws, InstanceBuilder::new("Model"));
@@ -1939,7 +1944,11 @@ mod tests {
                 .with_property("Attachment1", b).with_property("IsKinematic", false))
         });
         let groups = roblox_editor_core::collision_groups::shared_from_place(&doc);
-        let mut p = Physics::new_prediction(&mut doc, ws, groups, HashSet::default());
+        let mut p = if prediction {
+            Physics::new_prediction(&mut doc, ws, groups, HashSet::default())
+        } else {
+            Physics::new(&mut doc)
+        };
         p.skip.extend([root, head]);
         p.refresh(vec![root, head]);
         p.sync(&mut doc);

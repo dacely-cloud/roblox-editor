@@ -55,6 +55,7 @@ pub(crate) fn is_effect_class(class: &str) -> bool {
 // ------------------------------------------------------------ script calls
 
 #[derive(Clone, Copy)]
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 enum Req {
     Emit(u32),
     Clear,
@@ -68,6 +69,7 @@ enum Req {
 /// the viewport next draws that document.
 static REQUESTS: Mutex<Vec<(u64, Ref, Req)>> = Mutex::new(Vec::new());
 
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 pub(crate) struct SnapshotRequests(Vec<(Ref, Req)>);
 
 impl SnapshotRequests {

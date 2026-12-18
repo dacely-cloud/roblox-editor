@@ -1,0 +1,83 @@
+//! CPU-only instance of the player in the preview's simulation worker.
+use super::*;
+use roblox_editor_core::mech::{MAX_FRAME_DT, SIM_HZ};
+
+#[wasm_bindgen]
+pub struct SimulationWorker {
+    simulation: preview::Simulation,
+    due: f64,
+}
+
+#[wasm_bindgen]
+impl SimulationWorker {
+    pub fn load(name: String, bytes: Vec<u8>, replies: bool, touch: bool) -> Result<Self, JsValue> {
+        roblox_editor_core::roblox_editor_settings::set_touch_device(touch);
+        roblox_editor_core::studio_vfs::trace_preview_misses();
+        if replies {
+            roblox_editor_core::assets::preview_delivery::enable();
+        }
+        let mut game = Game::new(None);
+        let doc = PreviewDocument::decode(DocKind::Place, name, bytes)
+            .map_err(|error| JsValue::from_str(error.message()))?;
+        doc.install(&mut game);
+        Ok(Self {
+            simulation: preview::Simulation::new(game),
+            due: 0.0,
+        })
+    }
+
+    pub fn quality(&mut self, level: u8) {
+        self.simulation.game().set_preview_quality(level);
+    }
+
+    pub fn assets(&mut self, count: usize, bytes: &[u8]) {
+        // The other instance can have requested an asset independently.
+        let _ = preview::add_assets(self.simulation.game(), count, bytes);
+    }
+
+    /// Let the renderer deduplicate requests and validate negative host replies
+    /// for animation and script assets only the simulation has looked up.
+    pub fn request(id: String) {
+        if let Ok(id) = id.parse() {
+            let _ = roblox_editor_core::studio_vfs::read_rbx_asset(id);
+        }
+    }
+
+    pub fn missing(&self) -> Option<String> {
+        roblox_editor_core::studio_vfs::next_preview_miss().map(|id| id.to_string())
+    }
+
+    pub fn play(&mut self) -> Result<Vec<u8>, JsValue> {
+        self.stop();
+        let initial = self.simulation.start()?;
+        self.resume();
+        Ok(initial)
+    }
+
+    pub fn stop(&mut self) {
+        self.simulation.game().stop_play(&mut ());
+    }
+
+    pub fn controls(&mut self, bytes: &[u8]) -> Result<(), JsValue> {
+        Ok(self.simulation.accept(bytes)?)
+    }
+
+    pub fn resume(&mut self) {
+        self.due = super::super::perf_now_ms() + 1000.0 / SIM_HZ;
+    }
+
+    pub fn delay(&self) -> f64 {
+        self.due - super::super::perf_now_ms()
+    }
+
+    pub fn tick(&mut self, publish: bool) -> Result<Vec<u8>, JsValue> {
+        if self.delay() > 0.0 {
+            return Ok(Vec::new());
+        }
+        if self.delay() < -1000.0 * f64::from(MAX_FRAME_DT) {
+            self.due = super::super::perf_now_ms();
+        }
+        self.due += 1000.0 / SIM_HZ;
+        Ok(self.simulation.tick(publish)?)
+    }
+}

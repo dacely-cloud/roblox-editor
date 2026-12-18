@@ -9,6 +9,7 @@ use roblox_editor_render::{camera::Camera, render::Renderer, scene::Scene};
 
 /// A device without a keyboard or mouse that was given one (Device Simulator).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 pub enum InputFlip {
     #[default]
     None,

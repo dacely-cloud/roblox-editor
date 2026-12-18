@@ -77,6 +77,17 @@ pub struct WorkerPreview {
 
 #[wasm_bindgen]
 impl WorkerPreview {
+    /// Apply only complete, ordered publications from our simulation worker.
+    pub fn present(&mut self, bytes: &[u8]) -> Result<bool, JsValue> {
+        let playing = self.player.present(bytes)?;
+        self.repaint.asap();
+        Ok(playing)
+    }
+
+    pub fn controls(&mut self) -> Result<Vec<u8>, JsValue> {
+        self.player.controls()
+    }
+
     /// Starts the renderer on a canvas the page transferred. `search` is the page's query string.
     pub async fn open(
         canvas: web_sys::OffscreenCanvas,

@@ -66,6 +66,7 @@ pub enum Change {
 
 /// One entry in a document's change journal.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 pub enum Mark {
     /// A property (or the Name) of an instance changed.
     Prop(Ref, Ustr),

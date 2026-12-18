@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 
 /// The physical key positions held this frame.
 #[derive(Clone, Default)]
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 pub struct PhysicalKeys {
     down: BTreeSet<egui::Key>,
 }

@@ -5,6 +5,7 @@ pub(crate) mod camera;
 mod clip;
 mod envelope;
 mod opening;
+pub use crate::play_worker::preview::*;
 pub use opening::frame_unposed_place;
 pub use envelope::PACKAGE_MAGIC;
 mod sprites;

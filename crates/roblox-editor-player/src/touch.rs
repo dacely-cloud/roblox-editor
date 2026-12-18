@@ -22,6 +22,7 @@ pub struct PointerSample {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 pub enum GestureState {
     Begin,
     Change,
@@ -29,6 +30,7 @@ pub enum GestureState {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 pub enum SwipeDirection {
     Right,
     Left,
@@ -37,6 +39,7 @@ pub enum SwipeDirection {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 pub enum TouchEvent {
     Began { id: u32, pos: Pos2 },
     Moved { id: u32, pos: Pos2, delta: Vec2 },

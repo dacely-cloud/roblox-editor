@@ -407,6 +407,7 @@ struct PlayKeys {
     perf_stats_toggle: bool,
 }
 
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 pub(crate) struct PlayKeyboard {
     focused: bool,
     blocked: bool,
@@ -419,6 +420,16 @@ pub(crate) struct PlayKeyboard {
 }
 
 impl PlayKeyboard {
+    pub(crate) fn merge_edges(&mut self, previous: &Self) {
+        self.shift_tapped |= previous.shift_tapped;
+        self.perf_stats_toggle |= previous.perf_stats_toggle;
+    }
+
+    pub(crate) fn clear_edges(&mut self) {
+        self.shift_tapped = false;
+        self.perf_stats_toggle = false;
+    }
+
     pub(crate) fn unfocused() -> Self {
         Self {
             focused: false,
@@ -2052,7 +2063,13 @@ impl Game {
     /// The camera other characters' animation LOD measures from: the shown
     /// client's camera (its CFrame and FieldOfView) over the viewport.
     pub(super) fn lod_view(&self) -> Option<roblox_editor_physics::client_joints::LodView> {
-        let cd = self.play.as_ref()?.other_doc.as_ref()?;
+        let s = self.play.as_ref()?;
+        // The preview worker must supply new endpoints for every rig each
+        // step. A skipped pose would hold still across several display frames.
+        if s.map.dedicated_simulation {
+            return None;
+        }
+        let cd = s.other_doc.as_ref()?;
         let cam = Self::doc_camera(cd)?;
         let xf = roblox_editor_render::scene::xform_of(cd, cam)?;
         let fov = f32_of(cd.prop(cam, "FieldOfView")).unwrap_or(mech::FOV_DEG);
@@ -4776,6 +4793,7 @@ impl Game {
     /// `dispatch` false: the change handlers wait for the clients' dispatch
     /// after their legacy queue (`receive_point`).
     fn replicate_with(&mut self, budgeted: bool, dispatch: bool) {
+        let _scope = roblox_editor_core::bench::scope("replicate_with");
         // (players a server script took out of Players: the InvokeClient
         // calls waiting on them fail, REE loopback/player_leaving "Player
         // <name> disconnected during remote call to ...")
@@ -9025,8 +9043,12 @@ impl Game {
         {
             let _cj = roblox_editor_core::bench::scope("p6a_client_joints");
             let view = self.lod_view();
-            let cam_pos = view.map_or(self.cam.pos, |v| v.pos);
-            roblox_editor_engine::runtime::domains::anim::anim_tracks::set_camera_pos(cam_pos);
+            // The separate Wasm instance never opts in to the drawing
+            // thread's additional distance-based keyframe decimation.
+            if !self.play.as_ref().is_some_and(|s| s.map.dedicated_simulation) {
+                let cam_pos = view.map_or(self.cam.pos, |v| v.pos);
+                roblox_editor_engine::runtime::domains::anim::anim_tracks::set_camera_pos(cam_pos);
+            }
             if let Some(s) = self.play.as_mut() {
                 s.client_joints.set_view(view);
                 s.client_joints.set_own_root(s.character.as_ref().and_then(|c| s.map.s2c.get(&c.rig.root).copied()));

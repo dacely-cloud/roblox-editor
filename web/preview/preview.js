@@ -234,14 +234,20 @@ async function compilePlayer(source) {
 }
 
 // The script of the worker that runs the player (worker.js).
+function simulationWorkerScript(glue) {
+  return [glue, relayedAudio, simulationWorker, 'simulationWorker();'].join('\n');
+}
+
 function playerWorkerScript(glue) {
-  return [glue, relayedAudio, hardwareAdapter, compilePlayer, decodeWorkers, playerWorker, 'playerWorker();'].join('\n');
+  const simulation = simulationWorkerScript(glue);
+  return [glue, relayedAudio, hardwareAdapter, compilePlayer, decodeWorkers, simulationBridge, playerWorker,
+    `playerWorker(${JSON.stringify(simulation)});`].join('\n');
 }
 
 // Runs the player in this page, where loading a place holds it and any page that
 // shares its thread. Only for browsers that cannot draw from a worker.
-async function framePlayer(canvas, {bindings, wasm, decoder, decoders, desktop, touch, audio, on}) {
-  const {default: init, Preview} = await bindings();
+async function framePlayer(canvas, {bindings, wasm, simulation, decoder, decoders, desktop, touch, audio, on}) {
+  const {default: init, Preview, SimulationWorker} = await bindings();
   const module = await compilePlayer(wasm);
   await init({module_or_path: module});
   const pool = decodeWorkers(module, decoder, decoders);
@@ -266,9 +272,26 @@ async function framePlayer(canvas, {bindings, wasm, decoder, decoders, desktop, 
   };
   canvas.addEventListener('webglcontextlost', lost);
   const player = new Preview();
+  const relay = playRelayed(audio, data => bridge.audio(data));
+  const bridge = simulationBridge(player, module, touch, simulation, audio, data => {
+    if (data.type === 'audio') relay(data);
+    else on[data.type]?.(data);
+  }, SimulationWorker.request);
+  const {signal} = ended;
+  forwardGamepads(data => bridge.gamepads(data), signal);
+  const visibility = () => bridge.visible({on: !document.hidden});
+  document.addEventListener('visibilitychange', visibility, {signal});
+  visibility();
+  function controls() {
+    if (signal.aborted) return;
+    bridge.controls();
+    requestAnimationFrame(controls);
+  }
+  requestAnimationFrame(controls);
   let renderer;
   function destroy() {
     ended.abort();
+    bridge.destroy();
     pool?.stop();
     player.destroy();
     player.free();
@@ -302,17 +325,11 @@ async function framePlayer(canvas, {bindings, wasm, decoder, decoders, desktop, 
   }
   return {
     renderer,
-    load: async (name, bytes, assetReplies) => player.load(name, new Uint8Array(bytes), assetReplies),
-    addAssets: async (count, bytes) => player.add_assets(count, new Uint8Array(bytes)),
-    async play(restart) {
-      if (restart) audio.stopAll();
-      player.play(restart);
-    },
-    async stop() {
-      player.stop();
-      audio.stopAll();
-    },
-    quality: async level => player.set_quality(level),
+    load: (name, bytes, assetReplies) => bridge.load({name, bytes, assetReplies}),
+    addAssets: async (count, bytes) => bridge.addAssets({count, bytes}),
+    play: async restart => bridge.play({restart}),
+    stop: async () => bridge.stop(),
+    quality: async level => bridge.quality({level}),
     destroy,
   };
 }
@@ -407,6 +424,7 @@ async function boot(origin, isolated) {
     const given = {place: null, assets: [], playing: false, quality: null, losses: 0, lostAt: 0};
     const options = {
       bindings, wasm, desktop, touch, audio,
+      simulation: glue && simulationWorkerScript(glue),
       decoder: glue && glue + decodeWorkerBody,
       // Each worker holds its own runtime memory, so phones and small machines get one.
       decoders: coarse || (navigator.hardwareConcurrency ?? 2) < 4 ? 1 : 2,

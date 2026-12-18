@@ -7,12 +7,14 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+serde = { version = "1", features = ["derive"] }
+rmp-serde = "1"
 roblox-editor-core = { path = "../roblox-editor-core" }
 roblox-editor-physics = { path = "../roblox-editor-physics" }
 roblox-editor-render = { path = "../roblox-editor-render" }
 roblox-editor-engine = { path = "../roblox-editor-engine" }
 eframe = { version = "0.36", default-features = false, features = ["wgpu", "default_fonts", "links"] }
-egui = "0.36"
+egui = { version = "0.36", features = ["serde"] }
 roblox-editor-profiler-ui = { path = "../roblox-editor-profiler-ui" }
 egui-wgpu = "0.36"
 rbx_dom_weak = "4"
@@ -28,8 +30,6 @@ roblox-editor-account = { path = "../roblox-editor-account" }
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 eframe = { version = "0.36", default-features = false, features = ["wgpu", "wayland", "x11", "default_fonts", "links"] }
 pollster = "1"
-serde = { version = "1", features = ["derive"] }
-rmp-serde = "1"
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 tokio = { version = "1", features = ["rt", "net", "time", "macros", "sync", "io-util"] }

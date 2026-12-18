@@ -21,7 +21,7 @@ function connectIsolatedPlayer() {
     const text = document.querySelector('script[type="module"]')?.textContent ?? '';
     const end = text.indexOf('\n//# player-glue-end\n');
     const glue = end > 0 ? text.slice(0, end) : null;
-    void boot(creator, {port: port1, bindings: () => ({default: __wbg_init, Preview}), wasm: data, glue});
+    void boot(creator, {port: port1, bindings: () => ({default: __wbg_init, Preview, SimulationWorker}), wasm: data, glue});
   };
   window.parent.postMessage({channel, type: 'connect', key}, creator, [port2]);
 }

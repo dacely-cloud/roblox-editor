@@ -1065,3 +1065,20 @@ mod tests {
         }
     }
 }
+
+// roblox-editor: the worker sends the visible map, independent of the
+// simulation's template allocation and copy-on-write history.
+#[cfg(target_arch = "wasm32")]
+impl serde::Serialize for PropMap {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(self.iter())
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl<'de> serde::Deserialize<'de> for PropMap {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let entries: Vec<(Ustr, Variant)> = serde::Deserialize::deserialize(d)?;
+        Ok(entries.into_iter().collect())
+    }
+}

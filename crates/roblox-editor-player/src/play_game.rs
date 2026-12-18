@@ -18,6 +18,7 @@ pub mod game_menu;
 
 /// What's under the cursor (refs belong to the DataModel shown when picked).
 #[derive(Debug, Clone, Copy)]
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 pub struct Pointer {
     pub origin: Vec3,
     pub dir: Vec3,
@@ -33,6 +34,7 @@ pub struct Pointer {
 
 /// Input the viewport collected for the next play tick.
 #[derive(Default)]
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 pub struct PlayInput {
     pub pointer: Option<Pointer>,
     /// (part clicked, where the click ray met it, mouse button 1 or 2).
@@ -172,6 +174,7 @@ struct Track {
 }
 
 #[derive(Clone)]
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 pub struct Flash {
     pub pos: Vec3,
     pub radius: f32,
@@ -4018,7 +4021,7 @@ impl Game {
             }
             *last
         });
-        let threaded = self.play_thread.is_some();
+        let threaded = self.play_thread.is_some() || self.play.as_ref().is_some_and(|s| s.presentation.is_some());
         let pos = touch_pos.map(|p| self.gui_pos_to_window(p)).or_else(|| {
             roblox_editor_engine::mouse_lock::game_pointer(self.lock_center_held(), rect, resp.hover_pos())
         });

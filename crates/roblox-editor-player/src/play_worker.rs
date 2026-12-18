@@ -2,19 +2,25 @@
 //! Messages contain input and published frame data; Lua handles never cross
 //! the boundary.
 
-use std::io;
-use std::sync::mpsc::{self, Receiver, Sender};
-use std::thread::{self, JoinHandle};
+#[cfg(not(target_arch = "wasm32"))]
+use std::{
+    io,
+    sync::mpsc::{self, Receiver, Sender},
+    thread::{self, JoinHandle},
+};
 
 use crate::game::Game;
 
+#[cfg(not(target_arch = "wasm32"))]
 type Job = Box<dyn FnOnce(&mut Game, &mut WorkerHost) + Send>;
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct PlayWorker {
     jobs: Option<Sender<Job>>,
     thread: Option<JoinHandle<()>>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl PlayWorker {
     fn spawn(
         hooks: Box<dyn GameHost + Send>,
@@ -72,6 +78,7 @@ impl PlayWorker {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Drop for PlayWorker {
     fn drop(&mut self) {
         self.jobs.take();
@@ -723,6 +730,7 @@ use crate::{
 
 /// Information needed by the Play chrome and the game viewport. The
 /// presentation copy contains no Runtime, simulated bodies, or Lua values.
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 pub(super) struct PlayView {
     pub(crate) has_character: bool,
     pub(crate) skip: rustc_hash::FxHashSet<Ref>,
@@ -731,7 +739,7 @@ pub(super) struct PlayView {
     pub(crate) backpack_on: bool,
     pub(crate) emotes_on: bool,
     pub(crate) hotbar: Vec<(String, String, bool)>,
-    status: String,
+    pub(crate) status: String,
     /// The client's UserGameSettings (the in-game menu's Settings page
     /// shows them; the main thread has no client to ask).
     pub(crate) settings: Option<crate::play::game::game_menu::MenuSettings>,
@@ -764,6 +772,7 @@ struct SnapshotSources {
     last_main: Option<(Side, usize)>,
 }
 
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 struct Presentation {
     snapshot: RenderSnapshot,
     view: PlayView,
@@ -776,6 +785,7 @@ struct Presentation {
     focused_client: Option<usize>,
     client_ids: Vec<u64>,
     client_names: Vec<String>,
+    #[cfg_attr(target_arch = "wasm32", serde(skip))]
     client_frames: Vec<ClientWindowFrame>,
     mouse_behavior: u32,
     mouse_icon: bool,
@@ -791,24 +801,30 @@ struct Presentation {
     core_scripts_active: bool,
 }
 
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 enum PublishedFrame {
     Updated(Presentation),
     Reuse,
     Stopped,
 }
 
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 struct Publication {
     frame: PublishedFrame,
     log: Vec<LogLine>,
     end_test: Option<String>,
+    #[cfg_attr(target_arch = "wasm32", serde(skip))]
     scopes: Vec<(&'static str, f64, u64)>,
     follow_local_input: bool,
+    #[cfg_attr(target_arch = "wasm32", serde(skip))]
     publish_ui: Option<Box<dyn FnOnce() + Send>>,
     /// The coarse terrain levels' chunks the step changed, meshed on the
     /// worker (`Game::terrain_lod`).
+    #[cfg_attr(target_arch = "wasm32", serde(skip))]
     terrain_lod: Vec<roblox_editor_core::terrain::LodMesh>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct ThreadedPlay {
     worker: PlayWorker,
     pending: Option<Receiver<(Publication, SnapshotSources)>>,
@@ -823,8 +839,10 @@ pub(crate) struct ThreadedPlay {
 /// Non-blocking two-phase Play startup state machine so `android_main` (and
 /// desktop UI) never stalls on avatar HTTP checks, `DataModelPatch.rbxm`,
 /// DataModel replication, Physics init, or Luau compilation.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct PendingPlayStart(PendingPlayStartInner);
 
+#[cfg(not(target_arch = "wasm32"))]
 enum PendingPlayStartInner {
     WaitAccount {
         mode: RunMode,
@@ -844,11 +862,13 @@ enum PendingPlayStartInner {
     },
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 struct WorkerHost {
     hooks: Box<dyn GameHost + Send>,
     end_test: Option<String>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl GameHost for WorkerHost {
     fn load_plugins(&mut self, runtime: &roblox_editor_engine::runtime::Runtime) {
         self.hooks.load_plugins(runtime);
@@ -871,14 +891,17 @@ impl GameHost for WorkerHost {
     }
 }
 
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 struct Input {
     keyboard: PlayKeyboard,
     phys: PhysicalKeys,
     viewport: Rect,
     native_safe_insets: [f32; 4],
+    #[cfg_attr(target_arch = "wasm32", serde(skip))]
     device: Option<crate::device_view::DeviceView>,
     input_flip: crate::game::InputFlip,
     controller_on: bool,
+    #[cfg_attr(target_arch = "wasm32", serde(skip))]
     editor_camera: Option<Camera>,
     frame_no: u64,
     profile_lua: bool,
@@ -899,6 +922,7 @@ struct Input {
     leave: bool,
     key_taps: Vec<(egui::Key, bool)>,
     active: bool,
+    #[cfg_attr(target_arch = "wasm32", serde(skip, default = "preview_edits"))]
     edits: EditorEdits,
     /// Multi-window mode: which Client OS window currently has focus (`None`
     /// when the Server window is focused).
@@ -1747,6 +1771,7 @@ impl Publication {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Game {
     /// On for Play and Run; `ROBLOX_EDITOR_PLAY_WORKER=0` steps on the main
     /// thread. A `--fixed-dt` replay steps directly unless it is set to 1:
@@ -2295,18 +2320,21 @@ impl Game {
 
 /// How long `ThreadedPlay::receive` waits for the step in flight.
 #[derive(Clone, Copy)]
+#[cfg(not(target_arch = "wasm32"))]
 enum Join {
     Block,
     Upto(std::time::Duration),
     Poll,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 enum Receive {
     Available,
     Pending,
     Stopped,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl ThreadedPlay {
     fn queue_edits(&mut self, edits: EditorEdits) {
         if let Some(queued) = &mut self.queued_edits {
@@ -2357,6 +2385,7 @@ impl ThreadedPlay {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Game {
     pub(super) fn show_worker_target(&mut self, side: Side, client_idx: usize, host: &mut dyn GameHost) {
         let Some(mut threaded) = self.play_thread.take() else { return };
@@ -2492,6 +2521,7 @@ impl Game {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Game {
     /// Begins the close (Stop) on the gameplay worker, where the runtimes are.
     pub(crate) fn begin_close_worker(&mut self) {
@@ -2523,3 +2553,12 @@ impl Game {
         }
     }
 }
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) use crate::wasm_stubs::play_worker::{PendingPlayStart, ThreadedPlay};
+
+fn preview_edits() -> EditorEdits {
+    EditorEdits { side: Side::Client, edits: Vec::new(), client_edits: Vec::new() }
+}
+
+pub(crate) mod preview;

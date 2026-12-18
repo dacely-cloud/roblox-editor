@@ -65,6 +65,7 @@ pub struct SnapshotReceiver {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MissingSnapshot;
 
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 pub struct RenderSnapshot {
     serial: u64,
     source_document_id: u64,
@@ -76,8 +77,10 @@ pub struct RenderSnapshot {
 /// When Play shows the client, map the server's scripted effects to it.
 pub type ServerEffects<'a> = (u64, &'a dyn Fn(Ref) -> Option<Ref>);
 
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 enum Body {
     Replace {
+        #[cfg_attr(target_arch = "wasm32", serde(with = "mirror"))]
         mirror: Box<Document>,
         /// Optional `old_displayed_ref -> new_displayed_ref` mapping for
         /// seamless scene/renderer rekeying across Edit ↔ Server ↔ Client.
@@ -87,6 +90,7 @@ enum Body {
 }
 
 #[derive(Default)]
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 struct Delta {
     marks: Vec<Mark>,
     tree: AHashMap<Ref, Instance>,
@@ -94,6 +98,7 @@ struct Delta {
     properties: Vec<PropertyEdit>,
 }
 
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 enum PropertyEdit {
     Value(Ref, Ustr, Option<Variant>),
     Map(Ref, PropMap),
@@ -165,6 +170,18 @@ impl SnapshotSource {
 }
 
 impl RenderSnapshot {
+    /// Parts and animated joints with new transforms in this publication.
+    pub fn pose_changes(&self) -> impl Iterator<Item = (Ref, Ustr)> + '_ {
+        let marks: &[Mark] = match &self.body {
+            Body::Replace { .. } => &[],
+            Body::Delta(delta) => &delta.marks,
+        };
+        marks.iter().filter_map(|mark| match *mark {
+            Mark::Prop(r, key) if matches!(key.as_str(), "CFrame" | "Transform") => Some((r, key)),
+            _ => None,
+        })
+    }
+
     pub fn serial(&self) -> u64 {
         self.serial
     }
@@ -609,5 +626,24 @@ mod tests {
         assert!(source
             .capture(&mut Document::new_place(), &view)
             .replaces_document());
+    }
+}
+
+// Only a replacement carries the tree. Later publications send journal deltas.
+#[cfg(target_arch = "wasm32")]
+mod mirror {
+    use super::*;
+    use serde::{Deserialize, Serialize};
+
+    pub fn serialize<S: serde::Serializer>(doc: &Document, s: S) -> Result<S::Ok, S::Error> {
+        let nodes: Vec<_> = doc.dom.descendants().collect();
+        (doc.dom.root_ref(), &doc.title, nodes).serialize(s)
+    }
+
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Box<Document>, D::Error> {
+        let (root, title, nodes): (Ref, String, Vec<Instance>) = Deserialize::deserialize(d)?;
+        let map = nodes.into_iter().map(|node| (node.referent(), node)).collect();
+        let dom = rbx_dom_weak::WeakDom::from_raw(root, map);
+        Ok(Box::new(Document::from_play_dom(dom, title)))
     }
 }

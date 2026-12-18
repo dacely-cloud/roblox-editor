@@ -426,6 +426,8 @@ pub struct RepMap {
     frame_allowance: Option<Duration>,
     frame_used: Duration,
     frame_items: u32,
+    /// A separate preview worker has its own clock and no drawing deadline.
+    pub dedicated_simulation: bool,
     /// A fixed allowance in place of the budget's (tests).
     frame_budget: Option<Duration>,
     /// Bumped by every link / unlink (readers caching a mapped set).
@@ -1620,7 +1622,7 @@ fn drain(server: &Document, client: &Runtime, map: &mut RepMap, budgeted: bool, 
     let limit = if budgeted { map.frame_limit() } else { Duration::MAX };
     let used = map.frame_used;
     // At least one piece a frame, as Studio's job always takes a packet.
-    // On wasm32, also cap items per frame so browsers with coarsened timers
+    // When drawing on this Wasm thread, also cap items per frame so browsers with coarsened timers
     // (e.g. Firefox privacy.resistFingerprinting's 16.67 ms clock step) cannot
     // overrun a 4 ms budget into 20–90 ms stalls.
     let over = |map: &RepMap| {
@@ -1628,7 +1630,7 @@ fn drain(server: &Document, client: &Runtime, map: &mut RepMap, budgeted: bool, 
             return false;
         }
         #[cfg(target_arch = "wasm32")]
-        if map.frame_items >= 16 {
+        if !map.dedicated_simulation && map.frame_items >= 16 {
             return true;
         }
         used + start.elapsed() >= limit
@@ -1643,7 +1645,7 @@ fn drain(server: &Document, client: &Runtime, map: &mut RepMap, budgeted: bool, 
             break;
         }
         #[cfg(target_arch = "wasm32")]
-        if budgeted && !created.is_empty() && created.len() >= 24 {
+        if !map.dedicated_simulation && budgeted && created.len() >= 24 {
             break;
         }
         if matches!(p.kind, PendingKind::Op(RepOp::Moved(_))) {
@@ -2137,7 +2139,7 @@ fn attach(
             break;
         }
         #[cfg(target_arch = "wasm32")]
-        if did && created.len() >= 24 {
+        if !map.dedicated_simulation && did && created.len() >= 24 {
             k -= 1;
             break;
         }

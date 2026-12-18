@@ -44,6 +44,7 @@ version = "3.1.0"
 features = ["serde"]
 
 [dependencies.serde]
+features = ["derive"]
 version = "1.0.137"
 
 [dependencies.ustr]

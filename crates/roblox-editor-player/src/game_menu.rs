@@ -57,6 +57,7 @@ impl MenuSlider {
 
 /// The client's UserGameSettings the Settings page shows.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 pub(crate) struct MenuSettings {
     pub(crate) sensitivity: f64,
     pub(crate) volume: f64,

@@ -582,19 +582,6 @@ pub mod play_worker {
     pub struct ThreadedPlay;
     pub struct PendingPlayStart;
 
-    #[derive(Default)]
-    pub(crate) struct PlayView {
-        pub(crate) has_character: bool,
-        pub(crate) skip: rustc_hash::FxHashSet<Ref>,
-        pub(crate) chat_on: bool,
-        pub(crate) topbar_inset: Option<roblox_editor_engine::ltypes::LRect>,
-        pub(crate) backpack_on: bool,
-        pub(crate) emotes_on: bool,
-        pub(crate) hotbar: Vec<(String, String, bool)>,
-        pub(crate) status: String,
-        pub(crate) settings: Option<crate::play::game::game_menu::MenuSettings>,
-    }
-
     impl Game {
         pub fn use_gameplay_worker(&self) -> bool {
             false

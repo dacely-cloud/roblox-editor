@@ -7,6 +7,7 @@ use roblox_editor_core::math::Ray;
 use roblox_editor_core::mech;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 pub enum CameraMode {
     Fly,
     Orbit,
@@ -48,6 +49,7 @@ impl Default for CameraPrefs {
 }
 
 #[derive(Debug, Clone)]
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 pub struct Camera {
     pub pos: Vec3,
     pub yaw: f32,

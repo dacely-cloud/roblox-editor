@@ -20,7 +20,6 @@ mod play_link;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod play_teleport;
 pub mod touch;
-#[cfg(not(target_arch = "wasm32"))]
 mod play_worker;
 #[cfg(not(target_arch = "wasm32"))]
 mod gamepad;
@@ -36,5 +35,5 @@ pub mod run_harness;
 mod wasm_stubs;
 #[cfg(target_arch = "wasm32")]
 pub use wasm_stubs::{
-    asset_report, gamepad, offscreen, play_teleport, play_worker, player_app, run_harness,
+    asset_report, gamepad, offscreen, play_teleport, player_app, run_harness,
 };

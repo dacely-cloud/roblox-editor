@@ -80,6 +80,7 @@ pub enum RunMode {
 
 /// Which DataModel a runtime drives in a Play session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 pub enum Side {
     Server,
     Client,

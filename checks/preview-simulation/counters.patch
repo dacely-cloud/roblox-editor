@@ -1,0 +1,92 @@
+--- a/crates/roblox-editor-player/src/play.rs
++++ b/crates/roblox-editor-player/src/play.rs
+@@ -7672,3 +7672,15 @@
+     pub(crate) fn step_play(&mut self, dt: f32, host: &mut dyn GameHost, keyboard: &PlayKeyboard, render_in_parallel: bool) -> bool {
++        use roblox_editor_core::time::Instant;
++        thread_local! { static CLOCK: std::cell::Cell<(Instant,u32)> = std::cell::Cell::new((Instant::now(),0)); }
++        let (since,n) = CLOCK.get();
++        CLOCK.set((since,n+1));
++        if since.elapsed().as_secs_f32() >= 2.0 {
++            let ms=since.elapsed().as_secs_f64()*1000.;
++            let message=format!("MEASURE {ms:.1} steps={n} backlog={}", self.play.as_ref().map_or(0, |p|p.map.backlog()));
++            #[cfg(not(target_arch="wasm32"))]
++            eprintln!("{message}");
++            self.info(message);
++            CLOCK.set((Instant::now(),1));
++        }
+         let mut dt = dt;
+         let mut display_keys = None;
+--- a/crates/roblox-editor-player/src/preview.rs
++++ b/crates/roblox-editor-player/src/preview.rs
+@@ -496,4 +496,6 @@
+ /// pose once so model scripts may still control it for the rest of Play.
+ pub fn start(game: &mut Game, kind: DocKind) {
++        let sss=game.doc.find_child(game.doc.dom.root_ref(),"ServerScriptService").unwrap();
++        game.doc.dom.insert(sss,rbx_dom_weak::InstanceBuilder::new("Script").with_name("DriveProbe").with_property("Source",include_str!("../../../checks/preview-simulation/drive.luau").to_string()));
+     roblox_editor_render::matpack::preview::request_missing();
+     if kind == DocKind::Place {
+--- a/crates/roblox-editor-player/src/preview/camera.rs
++++ b/crates/roblox-editor-player/src/preview/camera.rs
+@@ -22,4 +22,54 @@
+                 && self.play.as_ref().is_some_and(|s| !s.camera_scriptable));
+         self.draw_player_viewport(ui, started, orbit);
++        if self.is_playing() {
++            use rbx_dom_weak::types::Ref;
++            #[derive(Default)]
++            struct Sample {
++                start: Option<Instant>, frames:u32, poses:u32, cars:u32, samples:u32, changes:u32,
++                limbs:Vec<(Ref,Ref,Mat3)>, chassis:Vec<(Ref,glam::Vec3)>,
++            }
++            thread_local! {static SAMPLE:std::cell::RefCell<Sample>=Default::default();}
++            SAMPLE.with_borrow_mut(|s| {
++                if s.start.is_none() {
++                    s.start=Some(Instant::now());
++                    for part in &self.scene.parts {
++                        let Some(i)=self.doc.dom.get_by_ref(part.r) else {continue};
++                        if i.name=="Chassis" {s.chassis.push((part.r,part.xf.pos));}
++                        if i.name=="LeftLowerLeg" || i.name=="Left Leg" {
++                            if let Some(root)=self.doc.dom.get_by_ref(i.parent()).and_then(|m|m.children().iter().copied().find(|r|self.doc.dom.get_by_ref(*r).is_some_and(|x| matches!(x.name.as_str(),"UpperTorso"|"Torso")))) {
++                                s.limbs.push((part.r,root,Mat3::IDENTITY));
++                            }
++                        }
++                    }
++                }
++                let mut changed=false;
++                for (limb,base,last) in &mut s.limbs {
++                    if let (Some(p),Some(q))=(self.scene.get(*limb),self.scene.get(*base)) {
++                        let now=q.xf.rot.transpose()*p.xf.rot;
++                        if s.frames>0 {s.samples+=1;s.changes+=(!last.abs_diff_eq(now,0.0001)) as u32;}
++                        changed |= !last.abs_diff_eq(now,0.0001);
++                        *last=now;
++                    }
++                }
++                s.poses+=changed as u32;
++                let mut moved=false;
++                for (car,last) in &mut s.chassis {
++                    if let Some(p)=self.scene.get(*car) {
++                        moved |= !last.abs_diff_eq(p.xf.pos,0.0001);
++                        *last=p.xf.pos;
++                    }
++                }
++                s.cars+=moved as u32;
++                s.frames+=1;
++                let seconds=s.start.unwrap().elapsed().as_secs_f64();
++                if seconds>=2.0 {
++                    let msg=format!("PROBE display {seconds:.3} frames {} limb {} of {} rigs car {} of {} samples {}/{}",s.frames,s.poses,s.limbs.len(),s.cars,s.chassis.len(),s.changes,s.samples);
++                    #[cfg(not(target_arch="wasm32"))]
++                    eprintln!("{msg}");
++                    self.info(msg);
++                    *s=Sample::default();
++                }
++            });
++        }
+         self.request_preview_assets(ui.ctx());
+     }
+--- a/crates/roblox-editor-player/src/bin/nexa-player.rs
++++ b/crates/roblox-editor-player/src/bin/nexa-player.rs
+@@ -410,4 +410,5 @@
+             }
+             self.ready.store(true, Ordering::Release);
++            self.play();
+             if status("NEXA_PLAYER_READY").is_err() {
+                 std::process::exit(1);

@@ -142,7 +142,7 @@ function relayedAudio(post) {
 
 // Runs the player on a canvas the page transfers. Every message has a type.
 // Those with an id are answered by a "done" message with the same id.
-function playerWorker() {
+function playerWorker(simulationScript) {
   const post = (data, transfer = []) => self.postMessage(data, transfer);
   // The engine looks for the page's hooks on the window, and web_sys checks its class.
   self.window = self;
@@ -161,6 +161,7 @@ function playerWorker() {
   Object.defineProperty(navigator, 'getGamepads', {value: () => pads});
   self.addEventListener('unhandledrejection', () => post({type: 'crash'}));
 
+  let bridge;
   let player;
   let visible = true;
   let scheduled = false;
@@ -168,6 +169,7 @@ function playerWorker() {
     scheduled = false;
     if (!visible) return;
     player.tick();
+    bridge.controls();
     schedule();
   }
   function schedule() {
@@ -205,27 +207,23 @@ function playerWorker() {
         copy: text => post({type: 'copy', text}),
         typing: (place, another) => post({type: 'typing', place, another}),
       }, search, touch);
+      bridge = simulationBridge(player, module, touch, simulationScript, audio, post, SimulationWorker.request);
       schedule();
       return renderer;
     },
-    load({name, bytes, assetReplies}) { player.load(name, new Uint8Array(bytes), assetReplies); },
-    addAssets({count, bytes}) { player.add_assets(count, new Uint8Array(bytes)); },
-    play({restart}) {
-      if (restart) audio.stopAll();
-      player.play(restart);
-    },
-    stop() {
-      player.stop();
-      audio.stopAll();
-    },
-    quality({level}) { player.set_quality(level); },
+    load: data => bridge.load(data),
+    addAssets: data => bridge.addAssets(data),
+    play: data => bridge.play(data),
+    stop: () => bridge.stop(),
+    quality: data => bridge.quality(data),
     input({name, args}) { if (input.has(name)) player[name](...args); },
     turn({x, y}) { turned = [turned[0] + x, turned[1] + y]; },
     unlocked() { turned = [0, 0]; },
-    audio({report}) { audio.update(report); },
-    gamepads({list}) { pads = list; },
-    visible({on}) {
-      visible = on;
+    audio(data) { if (bridge) bridge.audio(data); else audio.update(data.report); },
+    gamepads(data) { pads = data.list; bridge.gamepads(data); },
+    visible(data) {
+      visible = data.on;
+      bridge.visible(data);
       schedule();
     },
   };
@@ -246,4 +244,165 @@ function playerWorker() {
     return !!probe || !!navigator.gpu;
   }
   post({type: 'alive', supported: canDraw(), gpu: !!navigator.gpu});
+}
+
+// Shared by the OffscreenCanvas renderer and browsers that draw on the page.
+function simulationBridge(player, module, mobile, simulationScript, audio, post, request) {
+  let quality, simulation, running, acknowledge = 0, visible = true;
+  let epoch = 0;
+  let loaded, started, ready = false;
+  function receive({data}) {
+    if (data.type === 'loaded') return loaded.resolve();
+    if (data.type === 'missing') return request(data.id);
+    if (data.type !== 'pose') return post(data);
+    if (!running || data.epoch !== epoch) return;
+    if (!player.present(data.bytes)) {
+      actions.stop();
+      post({type: 'stopped'});
+      return;
+    }
+    if (data.initial) started.resolve();
+    acknowledge++;
+  }
+  async function load(data) {
+    player.load(data.name, new Uint8Array(data.bytes), data.assetReplies);
+    if (!simulationScript || typeof Worker !== 'function' || !/\.rbxlx?$/i.test(data.name)) return;
+    loaded = Promise.withResolvers();
+    const url = self.location.protocol === 'data:'
+      ? 'data:text/javascript;charset=utf-8,' + encodeURIComponent(simulationScript)
+      : URL.createObjectURL(new Blob([simulationScript], {type: 'text/javascript'}));
+    try {
+      simulation = new Worker(url, {name: 'preview-simulation'});
+      simulation.onmessage = receive;
+      simulation.onerror = () => {
+        loaded.reject();
+        started?.reject();
+        post({type: 'crash'});
+      };
+      simulation.postMessage({...data, type: 'load', module, touch: mobile}, [data.bytes]);
+      await loaded.promise;
+      ready = true;
+      if (quality) simulation.postMessage({type: 'quality', level: quality});
+      simulation.postMessage({type: 'visible', on: visible});
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+  }
+  const actions = {
+    load,
+    addAssets({count, bytes}) {
+      player.add_assets(count, new Uint8Array(bytes));
+      simulation?.postMessage({type: 'addAssets', count, bytes}, [bytes]);
+    },
+    play({restart}) {
+      if (restart) audio.stopAll();
+      if (!simulation) return player.play(restart);
+      if (running && !restart) return started.promise;
+      if (running) actions.stop();
+      running = true;
+      started = Promise.withResolvers();
+      simulation.postMessage({type: 'play', epoch: ++epoch});
+      return started.promise;
+    },
+    stop() {
+      running = false;
+      started?.resolve();
+      acknowledge = 0;
+      simulation?.postMessage({type: 'stop'});
+      player.stop();
+      audio.stopAll();
+    },
+    quality({level}) {
+      quality = level;
+      player.set_quality(level);
+      if (ready) simulation.postMessage({type: 'quality', level});
+    },
+    audio({report}) { if (simulation) simulation.postMessage({type: 'audio', report}); else audio.update(report); },
+    gamepads({list}) { simulation?.postMessage({type: 'gamepads', list}); },
+    visible({on}) {
+      visible = on;
+      simulation?.postMessage({type: 'visible', on});
+    },
+    controls() {
+      if (running && acknowledge) {
+        const bytes = player.controls();
+        simulation.postMessage({type: 'controls', bytes, epoch, acknowledge}, [bytes.buffer]);
+        acknowledge = 0;
+      }
+    },
+    destroy() { simulation?.terminate(); },
+  };
+  return actions;
+}
+
+// Lives in a separate Wasm instance. No canvas, requestAnimationFrame or
+// shared memory. A credit bounds the number of unconsumed journal deltas.
+function simulationWorker() {
+  self.window = self;
+  self.Window = self.DedicatedWorkerGlobalScope;
+  self.__rswSleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+  const audio = relayedAudio((data, transfer) => postMessage(data, transfer));
+  self.__rswAudio = audio;
+  let pads = [];
+  Object.defineProperty(navigator, 'getGamepads', {value: () => pads});
+  let simulation, timer, epoch, pending, visible = true, playing = false;
+  const wake = new MessageChannel();
+  wake.port1.onmessage = () => { if (visible && playing) step(); };
+  function schedule() {
+    clearTimeout(timer);
+    if (!visible || !playing) return;
+    // Browsers clamp nested timers. Yield to messages when already due.
+    const delay = simulation.delay();
+    if (delay <= 0) wake.port2.postMessage(null);
+    else timer = setTimeout(step, delay);
+  }
+  function step() {
+    const bytes = simulation.tick(pending < 2);
+    if (bytes.length) {
+      pending++;
+      postMessage({type: 'pose', epoch, bytes}, [bytes.buffer]);
+    }
+    for (let id; (id = simulation.missing()) !== undefined;) postMessage({type: 'missing', id});
+    schedule();
+  }
+  self.onmessage = ({data}) => {
+    switch (data.type) {
+      case 'load':
+        __wbg_init({module_or_path: data.module}).then(() => {
+          simulation = SimulationWorker.load(data.name, new Uint8Array(data.bytes), data.assetReplies, data.touch);
+          postMessage({type: 'loaded'});
+        }).catch(error => { setTimeout(() => { throw error; }); });
+        break;
+      case 'play': {
+        epoch = data.epoch;
+        playing = true;
+        pending = 1;
+        const bytes = simulation.play();
+        postMessage({type: 'pose', epoch, bytes, initial: true}, [bytes.buffer]);
+        schedule();
+        break;
+      }
+      case 'controls':
+        if (epoch === data.epoch && playing) {
+          simulation.controls(data.bytes);
+          pending -= data.acknowledge;
+        }
+        break;
+      case 'stop':
+        playing = false;
+        schedule();
+        simulation.stop();
+        audio.stopAll();
+        break;
+      case 'quality': simulation.quality(data.level); break;
+      case 'addAssets': simulation.assets(data.count, new Uint8Array(data.bytes)); break;
+      case 'audio': audio.update(data.report); break;
+      case 'gamepads': pads = data.list; break;
+      case 'visible':
+        visible = data.on;
+        if (visible && playing) simulation.resume();
+        schedule();
+        break;
+    }
+  };
 }

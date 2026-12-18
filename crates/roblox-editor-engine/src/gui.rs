@@ -58,6 +58,7 @@ pub mod textbox;
 /// Where a GuiObject ended up (the values scripts read as AbsolutePosition /
 /// AbsoluteSize / AbsoluteRotation), plus its text's size (TextBounds).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 pub struct GuiBox {
     pub pos: [f32; 2],
     pub size: [f32; 2],
@@ -79,6 +80,7 @@ pub struct GuiBox {
 /// A ScrollingFrame's layout facts behind `GuiBox::canvas`: the canvas is
 /// max(CanvasSize.Scale x parent_content + Offset x scale, floor).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 pub struct CanvasFit {
     /// The parent's content size that CanvasSize.Scale multiplies.
     pub basis: [f32; 2],
@@ -684,9 +686,10 @@ pub(crate) fn has_eff_prop(d: &Document, r: Ref, name: &str) -> bool {
 
 /// Something for the game to hear about (fired on the client).
 #[derive(Debug, Clone)]
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 pub enum GuiEvent {
     /// Instance, event name, arguments.
-    Fire(Ref, &'static str, Vec<GuiArg>),
+    Fire(Ref, #[cfg_attr(target_arch = "wasm32", serde(deserialize_with = "event_name"))] SignalName, Vec<GuiArg>),
     /// A TextBox's text typed by the player.
     SetText(Ref, String),
     /// A TextBox edit/navigation commit with Roblox's exact signal ordering
@@ -727,6 +730,7 @@ pub(crate) struct TouchScroll {
 }
 
 #[derive(Debug, Clone)]
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 pub enum GuiArg {
     /// An InputObject: mouse button (1/2, 0 = none), began, position.
     Input {
@@ -6392,4 +6396,13 @@ mod ui_fix_tests {
             "sharp UIGradient cuts must subdivide glyph triangles ({new_verts} <= {orig_verts})"
         );
     }
+}
+
+type SignalName = &'static str;
+
+// The event names come from the viewport's fixed set of GUI signals.
+#[cfg(target_arch = "wasm32")]
+fn event_name<'de, D: serde::Deserializer<'de>>(d: D) -> Result<&'static str, D::Error> {
+    let name: String = serde::Deserialize::deserialize(d)?;
+    Ok(rbx_dom_weak::ustr(&name).as_str())
 }

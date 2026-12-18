@@ -6,6 +6,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+serde = { version = "1", features = ["derive"] }
+ahash = { version = "0.8", features = ["serde"] }
 log = "0.4"
 roblox-editor-core = { path = "../roblox-editor-core" }
 # wgpu comes through egui-wgpu (`use egui_wgpu::wgpu`), the same wgpu the

@@ -156,6 +156,7 @@ fn main() -> ExitCode {
 }
 
 struct Preview {
+    simulation: Option<preview::NativePlayback>,
     game: Game,
     kind: DocKind,
     asset_count: usize,
@@ -197,6 +198,7 @@ impl Preview {
         let now = Instant::now();
         Self {
             game,
+            simulation: None,
             kind,
             asset_count,
             updates: updates::listen(cc.egui_ctx.clone()),
@@ -212,6 +214,7 @@ impl Preview {
     }
 
     fn stop(&mut self) {
+        self.simulation.take();
         self.show_controls = false;
         self.game.release_game_mouse(&self.context);
         if self.game.is_playing() {
@@ -223,7 +226,11 @@ impl Preview {
 
     fn play(&mut self) {
         self.stop();
-        preview::start(&mut self.game, self.kind);
+        if self.kind == DocKind::Place {
+            self.simulation = preview::NativePlayback::start(&mut self.game);
+        } else {
+            preview::start(&mut self.game, self.kind);
+        }
         self.failed = !self.game.is_playing();
         self.started = Instant::now();
         self.last_frame = self.started;
@@ -434,7 +441,11 @@ impl eframe::App for Preview {
         game.frame_no += 1;
         game.poll_assets();
         if game.is_playing() {
-            game.play_tick(&self.context, game.play_step(dt), &mut (), true, false);
+            if let Some(simulation) = self.simulation.as_mut() {
+                simulation.frame(game, &self.context);
+            } else {
+                game.play_tick(&self.context, game.play_step(dt), &mut (), true, false);
+            }
         }
         game.game_keys(&self.context, true);
         egui::CentralPanel::default()

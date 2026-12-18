@@ -461,7 +461,7 @@ impl Game {
             let mut owned = Vec::new();
             owned.extend(s.character.as_ref().and_then(|c| c.seat));
             owned.extend(s.physics.owned().iter().copied());
-            s.physics.add_grouped_movers(cd, &s.map.s2c, &s.map.c2s, &grouped, &owned);
+            s.physics.add_grouped_movers(cd, &s.map.s2c, &s.map.c2s, &grouped, &owned, Some(s.map.revision()));
             s.physics.owned_joint_edits(&self.doc, cd, &s.map.s2c, &s.map.c2s);
             if !char_server_owned {
                 s.physics.set_client_movers(cd, &s.map.c2s, mc);

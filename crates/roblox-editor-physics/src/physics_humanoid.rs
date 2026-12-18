@@ -354,8 +354,19 @@ pub struct ArticulatedHum {
     pub ragdoll_synth: bool,
 }
 
+/// The seat owner's client-side endpoints. Assembly membership and motor
+/// settings remain live, including changes between PreAnimation and PreSimulation.
+struct MoverLinks {
+    document: u64,
+    mapping: Option<u64>,
+    cursor: u64,
+    constraints: Vec<Ref>,
+    links: Vec<(Ref, Ref, Vec<(Ref, Ref)>)>,
+}
+
 #[derive(Default)]
 pub struct Hums {
+    mover_links: Option<MoverLinks>,
     force_models: Vec<Ref>,
     pub by_model: HashMap<Ref, HumBody>,
     /// Part → its character model.
@@ -2357,7 +2368,7 @@ impl Physics {
     /// clients' movers (used in multi-client Play after `clear_client_movers`).
     /// `owned_joint_edits` then reposes this client's assemblies.
     pub fn add_owned_movers(&mut self, cd: &Document, s2c: &roblox_editor_core::RefMap, c2s: &roblox_editor_core::RefMap, owned: &[Ref]) {
-        self.add_grouped_movers(cd, s2c, c2s, &[], owned);
+        self.add_grouped_movers(cd, s2c, c2s, &[], owned, None);
     }
 
     /// The server has already expanded `grouped` through its own active
@@ -2371,6 +2382,7 @@ impl Physics {
         c2s: &roblox_editor_core::RefMap,
         grouped: &[Ref],
         owned: &[Ref],
+        mapping: Option<u64>,
     ) {
         self.hums.owned_asms.clear();
         if owned.is_empty() && grouped.is_empty() {
@@ -2382,22 +2394,44 @@ impl Physics {
             return;
         }
         // The joint constraints, with their attachments' parts (client, server).
-        let cons: Vec<(Ref, Ref, Vec<(Ref, Ref)>)> = self
-            .joint_cons
-            .iter()
-            .filter_map(|r| s2c.get(r).map(|c| (*r, *c)))
-            .map(|(r, cr)| {
-                let parts = ["Attachment0", "Attachment1"]
-                    .iter()
-                    .filter_map(|n| match cd.prop(cr, n) {
-                        Some(Variant::Ref(a)) if !a.is_none() => cd.dom.get_by_ref(a).map(|i| i.parent()),
-                        _ => None,
-                    })
-                    .filter_map(|cp| c2s.get(&cp).map(|sp| (cp, *sp)))
-                    .collect();
-                (r, cr, parts)
-            })
-            .collect();
+        // A drive used to look up both attachments on every joint in
+        // the city twice per frame. Invalidate on either document's topology
+        // changes, a rebind, remapping, or a missed journal window.
+        let cached = self.hums.mover_links.as_ref().is_some_and(|c| {
+            c.document == cd.id && mapping.is_some() && c.mapping == mapping
+                && c.constraints.iter().eq(self.joint_cons.iter())
+                && cd.marks_since(c.cursor).is_some_and(|marks| marks.iter().all(|m| {
+                    matches!(m, doc::Mark::Prop(_, key) if !matches!(key.as_str(), "Attachment0" | "Attachment1"))
+                }))
+        });
+        if !cached {
+            let links = self
+                .joint_cons
+                .iter()
+                .filter_map(|r| s2c.get(r).map(|c| (*r, *c)))
+                .map(|(r, cr)| {
+                    let parts = ["Attachment0", "Attachment1"]
+                        .iter()
+                        .filter_map(|n| match cd.prop(cr, n) {
+                            Some(Variant::Ref(a)) if !a.is_none() => cd.dom.get_by_ref(a).map(|i| i.parent()),
+                            _ => None,
+                        })
+                        .filter_map(|cp| c2s.get(&cp).map(|sp| (cp, *sp)))
+                        .collect();
+                    (r, cr, parts)
+                })
+                .collect();
+            self.hums.mover_links = Some(MoverLinks {
+                document: cd.id,
+                mapping,
+                cursor: cd.journal_end(),
+                constraints: self.joint_cons.iter().copied().collect(),
+                links,
+            });
+        }
+        let cache = self.hums.mover_links.as_mut().unwrap();
+        cache.cursor = cd.journal_end();
+        let cons = &cache.links;
         // Only moving assemblies: a hinge to an anchored part ends the unit.
         let asm_of = |sp: &Ref| {
             self.parts
@@ -2407,7 +2441,7 @@ impl Physics {
         };
         while !asms.is_empty() {
             let before = asms.len();
-            for (_, _, parts) in &cons {
+            for (_, _, parts) in cons {
                 if parts.iter().any(|(_, sp)| asm_of(sp).is_some_and(|a| asms.contains(&a))) {
                     asms.extend(parts.iter().filter_map(|(_, sp)| asm_of(sp)));
                 }
@@ -2477,20 +2511,22 @@ impl Physics {
         // owner, though the server never hears the values (the owner steps
         // its mechanism from its own DataModel, as with the movers above).
         if self.studio.is_some() {
-            for (r, cr, parts) in cons {
+            let links = self.hums.mover_links.take().unwrap();
+            for (r, cr, parts) in &links.links {
                 if !parts.iter().any(|(_, sp)| self.parts.get(sp).and_then(|p| p.asm).is_some_and(|a| asms.contains(&a)))
                     || parts.iter().any(|(_, sp)| self.parts.get(sp).and_then(|p| p.asm).is_some_and(|a| !asms.contains(&a)))
                 {
                     continue;
                 }
                 self.hums.desc_remap.clear();
-                self.hums.desc_remap.extend(parts);
-                if let Some(d) = self.studio_desc(cd, cws, cr) {
-                    self.hums.owned_movers.insert(r);
-                    self.hums.owned_descs.insert(r, d);
+                self.hums.desc_remap.extend(parts.iter().copied());
+                if let Some(d) = self.studio_desc(cd, cws, *cr) {
+                    self.hums.owned_movers.insert(*r);
+                    self.hums.owned_descs.insert(*r, d);
                 }
             }
             self.hums.desc_remap.clear();
+            self.hums.mover_links = mapping.map(|_| links);
         }
         self.hums.owned_asms = asms.iter().copied().collect();
         // Movers created on the client (only in `cd`, not replicated from the

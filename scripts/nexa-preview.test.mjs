@@ -381,3 +381,48 @@ test('a worker without the page\'s WebGPU hands the player back', async () => {
   assert.deepEqual(await attempt(true, [false, false]), {addresses: ['data:', 'blob:'], transfers: 0});
   assert.deepEqual(await attempt(false, [false, false]), {addresses: ['data:', 'blob:'], transfers: 2});
 });
+
+test('preview ignores late poses after restart and acknowledges only consumed deltas', async () => {
+  let worker;
+  const sent = [], shown = [];
+  class Worker {
+    constructor() { worker = this; }
+    postMessage(message) { sent.push(message); }
+    deliver(data) { this.onmessage({data}); }
+  }
+  const context = {Worker, Blob, URL, self: {location: {protocol: 'blob:'}}};
+  workerScript.runInNewContext(context);
+  const player = {
+    load() {}, stop() {}, controls: () => new Uint8Array(1),
+    present(bytes) { shown.push(bytes[0]); return true; },
+  };
+  const bridge = context.simulationBridge(player, {}, false, 'worker', {stopAll() {}}, assert.fail);
+  const load = bridge.load({bytes: new ArrayBuffer(1), name: 'city.rbxl'});
+  assert.equal(sent[0].type, 'load');
+  worker.deliver({type: 'loaded'});
+  await load;
+  const pose = (epoch, id, initial = false) => worker.deliver({type: 'pose', epoch, initial, bytes: Uint8Array.of(id)});
+  const first = bridge.play({});
+  pose(1, 1, true);
+  await first;
+  const next = bridge.play({restart: true});
+  pose(1, 2);
+  pose(2, 3, true);
+  await next;
+  pose(2, 4);
+  bridge.controls();
+  bridge.controls();
+  bridge.stop();
+  pose(2, 5);
+  assert.deepEqual(shown, [1, 3, 4]);
+  assert.deepEqual(sent.filter(m => m.type === 'controls').map(m => m.acknowledge), [2]);
+});
+
+test('the renderer accepts audio reports while its canvas is still opening', async () => {
+  const self = {postMessage() {}, addEventListener() {}};
+  const context = {self, navigator: {}, performance};
+  workerScript.runInNewContext(context);
+  context.playerWorker('');
+  const report = {seq: 0, at: 0, running: true, durations: [], loops: [], finished: [], voices: []};
+  await self.onmessage({data: {type: 'audio', report}});
+});
