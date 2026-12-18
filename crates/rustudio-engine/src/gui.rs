@@ -851,6 +851,76 @@ fn downscale_rgba(mut img: rustudio_core::texture::Rgba, max_dim: u32) -> rustud
     img
 }
 
+/// What decides how large GUI and effect images are kept: a phone-sized UI
+/// (`mobile_ui` on the web, iOS or Android), a low-VRAM GPU, an out-of-memory
+/// error seen, and the GUI texture budget with the bytes already in it.
+#[derive(Clone, Copy, Debug)]
+struct ImagePressure {
+    mobile: bool,
+    low: bool,
+    oom: bool,
+    budget: usize,
+    used: usize,
+}
+
+impl ImagePressure {
+    /// The largest side (px) and the mip levels a GUI image is decoded with.
+    /// Phones keep 512 px, the size of the phone UI atlases games ship (their
+    /// ImageRectOffset / SliceCenter cells halve and blur at 256), with one
+    /// mip; low-VRAM GPUs 512 px and two. An out-of-memory error drops to 64
+    /// (phones, low VRAM) or 128 px without mips; the texture budget steps
+    /// down to 256 px at half, 128 at four fifths and 64 when full.
+    fn gui_image_limits(self) -> (u32, usize) {
+        let (mut max_dim, mut max_mips) = if self.mobile {
+            (512u32, 1usize)
+        } else if self.low {
+            (512u32, 2usize)
+        } else {
+            (u32::MAX, 8usize)
+        };
+        if self.oom {
+            max_dim = max_dim.min(if self.low || self.mobile { 64 } else { 128 });
+            max_mips = 0;
+        }
+        if self.budget < usize::MAX {
+            let b = self.budget.max(1);
+            if self.used >= b {
+                max_dim = max_dim.min(64);
+                max_mips = 0;
+            } else if self.used.saturating_mul(5) >= b.saturating_mul(4) {
+                max_dim = max_dim.min(128);
+                max_mips = 0;
+            } else if self.used.saturating_mul(2) >= b {
+                max_dim = max_dim.min(if self.oom { 64 } else { 256 });
+                max_mips = max_mips.min(1);
+            }
+        }
+        (max_dim, max_mips)
+    }
+
+    /// The largest side (px) of a 3D effect image (particles, beams,
+    /// trails): 256 on phones and low-VRAM GPUs, stepping down under an
+    /// out-of-memory error and the texture budget.
+    fn fx_image_max_dim(self) -> u32 {
+        let small = self.low || self.mobile;
+        let mut max_dim = if small { 256u32 } else { u32::MAX };
+        if self.oom {
+            max_dim = max_dim.min(if small { 64 } else { 128 });
+        }
+        if self.budget < usize::MAX {
+            let b = self.budget.max(1);
+            if self.used >= b {
+                max_dim = max_dim.min(64);
+            } else if self.used.saturating_mul(5) >= b.saturating_mul(4) {
+                max_dim = max_dim.min(if small || self.oom { 64 } else { 256 });
+            } else if self.used.saturating_mul(2) >= b {
+                max_dim = max_dim.min(if small || self.oom { 64 } else { 512 });
+            }
+        }
+        max_dim
+    }
+}
+
 fn decode_gui_image(bytes: &[u8], max_dim: u32, max_mips: usize) -> Option<(egui::ColorImage, Vec<egui::ColorImage>)> {
     // Keep GUI spritesheets crisp up to 512px on mobile AND preserve the
     // original image dimensions in `source_size` so `ImageRectOffset`,
@@ -4100,58 +4170,24 @@ impl Gui {
         }
     }
 
+    /// The device and memory state the image size limits depend on.
+    fn image_pressure(&self) -> ImagePressure {
+        ImagePressure {
+            mobile: cfg!(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))
+                && rustudio_core::rustudio_settings::mobile_ui(),
+            low: rustudio_render::gpu_caps::is_low_vram_global(),
+            oom: rustudio_render::gpu_health::oom_seen(),
+            budget: rustudio_render::gpu_caps::gui_vram_budget(),
+            used: self.gui_vram_bytes,
+        }
+    }
+
     fn gui_image_limits(&self) -> (u32, usize) {
-        let low = rustudio_render::gpu_caps::is_low_vram_global();
-        let mobile = cfg!(any(target_arch = "wasm32", target_os = "ios", target_os = "android")) && rustudio_core::rustudio_settings::mobile_ui();
-        let oom = rustudio_render::gpu_health::oom_seen();
-        let budget = rustudio_render::gpu_caps::gui_vram_budget();
-        let (mut max_dim, mut max_mips) = if mobile {
-            (256u32, 1usize)
-        } else if low {
-            (512u32, 2usize)
-        } else {
-            (u32::MAX, 8usize)
-        };
-        if oom {
-            max_dim = max_dim.min(if low || mobile { 64 } else { 128 });
-            max_mips = 0;
-        }
-        if budget < usize::MAX {
-            let b = budget.max(1);
-            if self.gui_vram_bytes >= b {
-                max_dim = max_dim.min(64);
-                max_mips = 0;
-            } else if self.gui_vram_bytes.saturating_mul(5) >= b.saturating_mul(4) {
-                max_dim = max_dim.min(128);
-                max_mips = 0;
-            } else if self.gui_vram_bytes.saturating_mul(2) >= b {
-                max_dim = max_dim.min(if oom { 64 } else { 256 });
-                max_mips = max_mips.min(1);
-            }
-        }
-        (max_dim, max_mips)
+        self.image_pressure().gui_image_limits()
     }
 
     fn fx_image_max_dim(&self) -> u32 {
-        let low = rustudio_render::gpu_caps::is_low_vram_global();
-        let mobile = cfg!(any(target_arch = "wasm32", target_os = "ios", target_os = "android")) && rustudio_core::rustudio_settings::mobile_ui();
-        let oom = rustudio_render::gpu_health::oom_seen();
-        let budget = rustudio_render::gpu_caps::gui_vram_budget();
-        let mut max_dim = if low || mobile { 256u32 } else { u32::MAX };
-        if oom {
-            max_dim = max_dim.min(if low || mobile { 64 } else { 128 });
-        }
-        if budget < usize::MAX {
-            let b = budget.max(1);
-            if self.gui_vram_bytes >= b {
-                max_dim = max_dim.min(64);
-            } else if self.gui_vram_bytes.saturating_mul(5) >= b.saturating_mul(4) {
-                max_dim = max_dim.min(if low || mobile || oom { 64 } else { 256 });
-            } else if self.gui_vram_bytes.saturating_mul(2) >= b {
-                max_dim = max_dim.min(if low || mobile || oom { 64 } else { 512 });
-            }
-        }
-        max_dim
+        self.image_pressure().fx_image_max_dim()
     }
 
     /// Makes the textures of images decoded off the main thread, at most
@@ -5015,6 +5051,67 @@ mod tests {
         assert_eq!(h.size, [2, 1]);
         assert_eq!(h.pixels[0], px(128));
         assert_eq!(h.pixels[1], px(20));
+    }
+
+    /// Phones keep GUI images at 512 px with one mip; out-of-memory and the
+    /// texture budget still step them down to 64 / 128 / 256 px as before,
+    /// and 3D effect images stay at 256 px on phones.
+    #[test]
+    fn gui_image_limits_on_phones_and_under_pressure() {
+        const MB: usize = 1 << 20;
+        let calm = ImagePressure { mobile: false, low: false, oom: false, budget: usize::MAX, used: 0 };
+        let phone = ImagePressure { mobile: true, budget: 24 * MB, ..calm };
+        assert_eq!(phone.gui_image_limits(), (512, 1));
+        assert_eq!(ImagePressure { oom: true, ..phone }.gui_image_limits(), (64, 0));
+        assert_eq!(ImagePressure { used: 12 * MB, ..phone }.gui_image_limits(), (256, 1));
+        assert_eq!(ImagePressure { used: 20 * MB, ..phone }.gui_image_limits(), (128, 0));
+        assert_eq!(ImagePressure { used: 24 * MB, ..phone }.gui_image_limits(), (64, 0));
+        assert_eq!(ImagePressure { used: 12 * MB - 1, ..phone }.gui_image_limits(), (512, 1));
+        let low = ImagePressure { low: true, ..calm };
+        assert_eq!(low.gui_image_limits(), (512, 2));
+        assert_eq!(ImagePressure { oom: true, ..low }.gui_image_limits(), (64, 0));
+        assert_eq!(calm.gui_image_limits(), (u32::MAX, 8));
+        assert_eq!(ImagePressure { oom: true, ..calm }.gui_image_limits(), (128, 0));
+        assert_eq!(phone.fx_image_max_dim(), 256);
+        assert_eq!(ImagePressure { oom: true, ..phone }.fx_image_max_dim(), 64);
+        assert_eq!(ImagePressure { used: 12 * MB, ..phone }.fx_image_max_dim(), 64);
+        assert_eq!(calm.fx_image_max_dim(), u32::MAX);
+    }
+
+    /// GUI texture bytes on a phone (`ImagePressure::mobile`) for a 1024 px
+    /// and a 512 px RGBA atlas, counted as `finish_image` adds them to
+    /// `gui_vram_bytes` (base level plus mips): 256 px with one mip before,
+    /// 512 px with one mip now (`cargo test gui_image_phone_atlas_bytes --
+    /// --nocapture` prints them).
+    #[test]
+    fn gui_image_phone_atlas_bytes() {
+        let png = |side: u32| {
+            let img = image::RgbaImage::from_fn(side, side, |x, y| image::Rgba([(x % 256) as u8, (y % 256) as u8, 128, 255]));
+            let mut out = std::io::Cursor::new(Vec::new());
+            img.write_to(&mut out, image::ImageFormat::Png).unwrap();
+            out.into_inner()
+        };
+        let atlases = [(1024, png(1024)), (512, png(512))];
+        let bytes = |max_dim: u32, max_mips: usize| -> (usize, Vec<[usize; 2]>) {
+            let mut total = 0;
+            let mut sizes = Vec::new();
+            for (side, a) in &atlases {
+                let (base, levels) = decode_gui_image(a, max_dim, max_mips).unwrap();
+                assert_eq!(base.source_size, egui::vec2(*side as f32, *side as f32), "rect cells stay in source px");
+                total += base.pixels.len() * 4 + levels.iter().map(|l| l.pixels.len() * 4).sum::<usize>();
+                sizes.push(base.size);
+            }
+            (total, sizes)
+        };
+        let phone = ImagePressure { mobile: true, low: false, oom: false, budget: 24 << 20, used: 0 };
+        let (dim, mips) = phone.gui_image_limits();
+        let (before, before_sizes) = bytes(256, 1);
+        let (after, after_sizes) = bytes(dim, mips);
+        eprintln!("phone GUI atlases 1024 px + 512 px: {before} bytes at 256 px {before_sizes:?}, {after} bytes at {dim} px {after_sizes:?}");
+        assert_eq!(before_sizes, vec![[256, 256], [256, 256]]);
+        assert_eq!(after_sizes, vec![[512, 512], [512, 512]]);
+        assert_eq!(before, 2 * (256 * 256 + 128 * 128) * 4);
+        assert_eq!(after, 2 * (512 * 512 + 256 * 256) * 4);
     }
 
     #[test]
