@@ -1,10 +1,16 @@
-//! Presentation pacing for the standalone player. Keep native vsync and
-//! leave the game's elapsed-time, simulation and recording clocks untouched.
+//! Presentation pacing for the standalone player. Game clocks use elapsed time.
 
 use roblox_editor_core::mech::NEXA_PREVIEW_FPS;
 use std::time::{Duration, Instant};
 
-const PERIOD: Duration = Duration::from_nanos(1_000_000_000_u64.div_ceil(NEXA_PREVIEW_FPS as u64));
+fn period() -> Duration {
+    static PERIOD: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *PERIOD.get_or_init(|| {
+        let fps = std::env::var("NEXA_PREVIEW_CAP").ok()
+            .and_then(|s| s.parse::<u32>().ok()).unwrap_or(NEXA_PREVIEW_FPS);
+        if fps == 0 { Duration::ZERO } else { Duration::from_nanos(1_000_000_000_u64.div_ceil(fps.into())) }
+    })
+}
 
 #[derive(Default)]
 pub(super) struct FramePacer {
@@ -20,8 +26,8 @@ impl FramePacer {
     fn advance(&mut self, now: Instant) {
         // Maintain phase through timer jitter. Drop missed slots after a
         // slow render, vsync wait or idle period instead of replaying them.
-        let next = self.next.map(|due| due + PERIOD);
-        self.next = Some(next.filter(|&due| due > now).unwrap_or(now + PERIOD));
+        let next = self.next.map(|due| due + period());
+        self.next = Some(next.filter(|&due| due > now).unwrap_or(now + period()));
     }
 
     pub(super) fn begin(&mut self) -> Duration {
@@ -54,7 +60,7 @@ mod tests {
         for i in 1..=240 {
             now += Duration::from_millis(1);
             now += pacer.remaining(now);
-            assert_eq!(now, start + PERIOD * i);
+            assert_eq!(now, start + period() * i);
             now += Duration::from_micros(75);
             pacer.advance(now);
         }
@@ -75,7 +81,7 @@ mod tests {
             now += Duration::from_secs(60);
             assert!(pacer.remaining(now).is_zero());
             pacer.advance(now);
-            assert_eq!(pacer.remaining(now), PERIOD);
+            assert_eq!(pacer.remaining(now), period());
         }
     }
 }

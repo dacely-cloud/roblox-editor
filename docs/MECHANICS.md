@@ -1,3 +1,7 @@
+## Adaptive solver estimates
+
+The fork requests 120 Hz at twice default gravity and 240 Hz at four times default gravity or three island joints. These cutoffs are estimates. [Adaptive timestepping](https://create.roblox.com/docs/physics/adaptive-timestepping) lists speed, acceleration and mechanism complexity without thresholds.
+
 ## Read from Studio's program (Studio)
 
 | Rule | What the code does | Where |

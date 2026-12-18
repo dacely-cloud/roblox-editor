@@ -382,7 +382,31 @@ test('a worker without the page\'s WebGPU hands the player back', async () => {
   assert.deepEqual(await attempt(false, [false, false]), {addresses: ['data:', 'blob:'], transfers: 2});
 });
 
-test('preview ignores late poses after restart and acknowledges only consumed deltas', async () => {
+test('busy draws coalesce page callbacks and measure elapsed time at dispatch', async () => {
+  const sent = [];
+  let tick, now = 10;
+  const context = { document: {}, performance: {now: () => now}, requestAnimationFrame(f) { tick = f; } };
+  pageScript.runInNewContext(context);
+  const ended = new AbortController();
+  const first = Promise.withResolvers();
+  context.scheduleFrames(time => {
+    sent.push(time);
+    return first.promise;
+  }, ended.signal, assert.fail);
+  tick(10);
+  tick(14);
+  tick(18);
+  assert.deepEqual(sent, [10]);
+  now = 25;
+  first.resolve();
+  await first.promise;
+  assert.deepEqual(sent, [10, 25]);
+  ended.abort();
+  tick(26);
+  assert.equal(sent.length, 2);
+});
+
+test('preview ignores late poses after restart and draws once for each completed client frame', async () => {
   let worker;
   const sent = [], shown = [];
   class Worker {
@@ -409,13 +433,17 @@ test('preview ignores late poses after restart and acknowledges only consumed de
   pose(1, 2);
   pose(2, 3, true);
   await next;
+  assert.equal(bridge.frame(100), false);
+  const draw = bridge.frame(104);
+  assert.equal(bridge.frame(106), false);
   pose(2, 4);
-  bridge.controls();
-  bridge.controls();
+  assert.equal(await draw, true);
+  const interrupted = bridge.frame(109);
   bridge.stop();
   pose(2, 5);
   assert.deepEqual(shown, [1, 3, 4]);
-  assert.deepEqual(sent.filter(m => m.type === 'controls').map(m => m.acknowledge), [2]);
+  assert.equal(await interrupted, false);
+  assert.deepEqual(sent.filter(m => m.type === 'frame').map(m => m.dt), [0.004, 0.005]);
 });
 
 test('the renderer accepts audio reports while its canvas is still opening', async () => {

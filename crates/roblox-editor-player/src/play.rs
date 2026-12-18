@@ -399,6 +399,7 @@ struct PlayFrameInput {
     earlier: StepResult,
 }
 
+#[derive(Default)]
 struct PlayKeys {
     focused: bool,
     keys: HashSet<String>,
@@ -962,6 +963,19 @@ impl ClientWindowState {
     }
 }
 
+/// The standalone preview services two deadlines on one VM owner thread.
+/// Contacts cross the boundary once, even when several ticks precede a draw.
+#[derive(Default)]
+pub(crate) struct PreviewClocks {
+    pub side: Option<Side>,
+    client_time: f64,
+    to_client: Vec<PlayTouch>,
+    to_server: Vec<PlayTouch>,
+    server_humanoids: Vec<HumPhaseEvents>,
+    client_humanoids: Vec<HumPhaseEvents>,
+    npcs: Vec<npc::NpcEvent>,
+}
+
 /// The Enum.CloseReason a Studio Stop gives BindToClose callbacks.
 const CLOSE_REASON: &str = "DeveloperShutdown";
 
@@ -1188,6 +1202,7 @@ pub struct PlaySession {
     pub(crate) bg_accum_dt: f32,
     /// True when the active client stepped its client Lua/sim on the current tick.
     pub(crate) bg_stepped: bool,
+    pub(crate) preview: PreviewClocks,
     /// True when the active client is pinned to full quality / full frame rate.
     pub(crate) full_quality: bool,
     /// True when the Server viewport is pinned to full quality / full frame rate
@@ -1319,6 +1334,7 @@ impl PlaySession {
             client_names: Vec::new(),
             client_user_ids: Vec::new(),
             client_slots: Vec::new(),
+            preview: PreviewClocks::default(),
             bg_accum_dt: 0.0,
             bg_stepped: true,
             full_quality: false,
@@ -5225,6 +5241,10 @@ impl Game {
                 }
             });
         }
+        if self.preview_side() == Some(Side::Server) {
+            self.swap_client(viewed);
+            return;
+        }
         for idx in 0..client_count {
             self.swap_client(idx);
             self.with_side(Side::Client, |rt, _, _| {
@@ -7687,6 +7707,30 @@ impl Game {
         }
     }
 
+    /// Publish at the render boundary. The display can consume this frame
+    /// while PreAnimation through Heartbeat run on the same client clock.
+    pub(crate) fn preview_render(&mut self, dt: f32) {
+        self.server_front();
+        let crs = self.play.as_ref().and_then(|s| s.other_doc.as_ref())
+            .and_then(|d| d.find_child(d.dom.root_ref(), "RunService"));
+        self.with_side(Side::Client, |rt, _, _| {
+            rt.resume_legacy(dt as f64);
+            rt.dispatch();
+            Self::render_callbacks(rt, crs, dt);
+        });
+        if let Some(s) = self.play.as_mut() {
+            if let Some(cd) = s.other_doc.as_mut() {
+                s.client_joints.solve(cd, &s.map.c2s);
+            }
+        }
+        self.pose_client_rejoined();
+        self.finish_view(RunMode::Play, dt, 1, 0);
+    }
+
+    fn preview_side(&self) -> Option<Side> {
+        self.play.as_ref()?.preview.side
+    }
+
     pub(crate) fn step_play(&mut self, dt: f32, host: &mut dyn GameHost, keyboard: &PlayKeyboard, render_in_parallel: bool) -> bool {
         let mut dt = dt;
         let mut display_keys = None;
@@ -7816,9 +7860,9 @@ impl Game {
         if realtime && dt > elapsed {
             roblox_editor_core::bench::add("physics_elapsed_clipped", f64::from(dt - elapsed) * 1000.0, 1);
         }
-        let dt = elapsed;
-        // Fixed simulation: the whole 1/60 s frames this frame's time covers
-        // (after the clamp and the time a late step carried).
+        let client = self.preview_side() != Some(Side::Server);
+        let server = self.preview_side() != Some(Side::Client);
+        let dt = if server { elapsed } else { dt };
         let fixed = self.play.as_mut().and_then(|s| {
             let f = s.fixed.as_mut()?;
             let first = f.frame();
@@ -7936,13 +7980,19 @@ impl Game {
                 let model = s.character.as_ref().map(|c| c.model);
                 s.physics.link_client_bodies(&s.client_sim, &s.map.c2s, model);
             }
-            s.time += dt as f64;
+            if server {
+                s.time += dt as f64;
+            } else {
+                s.preview.client_time += dt as f64;
+            }
         }
-
         drop(sc);
-        self.receive_point(dt);
-        // Clicks, chat, tool keys and mouse buttons from the viewport (for viewed client).
-        self.game_inputs();
+        if server {
+            self.receive_point(dt);
+        }
+        if client {
+            self.game_inputs();
+        }
         if let Some((k, first)) = fixed {
             self.step_fixed_frames(host, keyboard, &mut display_keys, mode, dt, realtime, k, first);
             return true;
@@ -7965,7 +8015,11 @@ impl Game {
         // 2. Characters (one per alive client, all simulated in the shared world).
         let sc = roblox_editor_core::bench::scope("p2_character");
         let mut hum_outs: Vec<(usize, hum_glue::HumFrameOut)> = Vec::new();
-        if mode == RunMode::Play {
+        let local_character = self.play.as_ref().is_some_and(|s| {
+            s.physics.studio.is_some() && !s.character_server_owned(&self.doc)
+        });
+        let step_character = if local_character { client } else { server };
+        if mode == RunMode::Play && step_character {
             let _s = roblox_editor_core::bench::scope("p2_player_humanoid");
             if let Some(s) = self.play.as_mut() {
                 s.physics.clear_client_movers();
@@ -7984,7 +8038,7 @@ impl Game {
                 }
             }
         }
-        {
+        if server {
             let _s = roblox_editor_core::bench::scope("p2_npc_pre");
             self.npc_pre(dt);
             // Flush NPC state/jump events on the server in the PreAnimation
@@ -8071,7 +8125,7 @@ impl Game {
                 self.hum_pose();
             }
         }
-        {
+        if server {
             let _pose = roblox_editor_core::bench::scope("p2_npc_pose");
             self.npc_pose();
             self.server_pose_rigs();
@@ -8085,7 +8139,7 @@ impl Game {
         // up to 1.6 for running characters [measured: limb vs joint in the
         // published frame, 60 s with ~30 other players' characters].
         // Each client in multi-client Play solves its own.
-        {
+        if client {
             let _cj = roblox_editor_core::bench::scope("p2c_client_joints");
             let active = self.play.as_ref().map_or(0, |s| s.active_client);
             for idx in 0..client_count {
@@ -8105,6 +8159,11 @@ impl Game {
         // on its owned world. Commit and replicate at the next frame boundary.
         let sc = roblox_editor_core::bench::scope("p3_physics_step");
         self.sync_touch_interest();
+        if !server {
+            // Apply client-only simulation and owner velocity requests before
+            // the shared world's owner solve and this frame's PostSimulation.
+            self.step_client_physics(elapsed);
+        }
         let input = PlayFrameInput {
             mode, dt, realtime, humanoids: hum_outs, local_input_edge: self.play_input_pose_due,
             sim_frames: None, earlier: StepResult::default(),
@@ -8112,7 +8171,20 @@ impl Game {
         let s = self.play.as_mut().expect("playing");
         let mut physics = s.physics.0.take().expect("physics is ready");
         physics.set_realtime(realtime);
-        let queued = if realtime {
+        if let Some(side) = s.preview.side {
+            let player = s.player;
+            let owners = s.server.as_ref().and_then(|x| x.world.as_ref()).map(|w| &w.network_owners);
+            let model = s.character.as_ref().filter(|_| local_character).map(|c| c.model);
+            // A seat weld can put the ownership root on the other solver
+            // body. Resolve the same mechanism root as SetNetworkOwner.
+            roblox_editor_engine::runtime::domains::world::part::with_graph(&self.doc, |graph| {
+                physics.preview_partition(side == Side::Client, model, |part| {
+                    !s.authority.server && player.is_some()
+                        && owners.is_some_and(|o| o.owner(graph.ownership_root(&self.doc, part)) == player)
+                });
+            });
+        }
+        let queued = if realtime && s.preview.side.is_none() {
             let skip = physics.skip.clone();
             physics.start_frame(&mut self.doc, dt).map(|job| (job, skip))
         } else {
@@ -8126,10 +8198,18 @@ impl Game {
                 self.shown_front();
             }
             Err(mut physics) => {
-                let result = physics.step(&mut self.doc, dt);
+                // The optional Rapier backend has no body partition. Advance
+                // that shared world once on the server, never on both clocks.
+                let result = if !server && physics.studio.is_none() {
+                    StepResult::default()
+                } else {
+                    physics.step(&mut self.doc, elapsed)
+                };
                 s.physics.0 = Some(physics);
                 drop(sc);
-                let keys = display_keys.get_or_insert_with(|| self.capture_play_keys(keyboard));
+                let keys = display_keys.get_or_insert_with(|| {
+                    if client { self.capture_play_keys(keyboard) } else { PlayKeys::default() }
+                });
                 self.finish_play_tick(host, input, result, keys);
             }
         }
@@ -8161,7 +8241,7 @@ impl Game {
         let client_count = self.play.as_ref().map_or(0, |s| s.client_count);
         let mut char_touches_list: Vec<(usize, Ref, rustc_hash::FxHashSet<(Ref, Ref)>)> = Vec::new();
         let mut hum_events: Vec<HumPhaseEvents> = Vec::new();
-        if sim_frames != Some(0) {
+        if sim_frames != Some(0) && self.preview_side() != Some(Side::Client) {
             let _s = roblox_editor_core::bench::scope("p3a_npc_post");
             self.npc_post();
             self.server_pose_rigs();
@@ -8328,6 +8408,28 @@ impl Game {
             mode, dt, realtime, part_touches, client_only, velocities,
             state_names, npc_events, hum_events, server_out: Default::default(), sim_frames,
         };
+        if let Some(s) = &mut self.play {
+            match s.preview.side {
+                Some(Side::Client) => {
+                    s.preview.to_server.extend_from_slice(&phase.part_touches);
+                    s.preview.client_humanoids.extend_from_slice(&phase.hum_events);
+                    phase.hum_events.append(&mut s.preview.server_humanoids);
+                    phase.npc_events.append(&mut s.preview.npcs);
+                    phase.part_touches.append(&mut s.preview.to_client);
+                    // Present the solved owner pose to PostSimulation in this frame.
+                    self.replicate_with(true, false);
+                    return phase;
+                }
+                Some(Side::Server) => {
+                    s.preview.to_client.extend_from_slice(&phase.part_touches);
+                    phase.part_touches.append(&mut s.preview.to_server);
+                    s.preview.server_humanoids.extend_from_slice(&phase.hum_events);
+                    s.preview.npcs.append(&mut phase.npc_events);
+                    phase.hum_events.append(&mut s.preview.client_humanoids);
+                }
+                None => {}
+            }
+        }
         phase.server_out = self
             .with_side(Side::Server, |rt, _, _| {
                 if let Some(mut w) = rt.world_mut() {
@@ -8442,7 +8544,7 @@ impl Game {
         let viewed_client = self.play.as_ref().map_or(0, |s| s.viewed_client);
         let focused_client = self.focused_play_client();
         let sc = roblox_editor_core::bench::scope("p6_client_lua");
-        if mode == RunMode::Play && client_count > 0 {
+        if mode == RunMode::Play && client_count > 0 && self.preview_side() != Some(Side::Server) {
             // In interactive multi-window Server & Clients mode, unfocused
             // background Client windows pace their client-side Lua/ClientSim
             // ticks (~20 Hz, staggered at most 1 background client per frame)
@@ -8478,7 +8580,9 @@ impl Game {
                             || s.game.leave_request
                     });
                 let client_dt = if let Some(s) = self.play.as_mut() {
-                    if must_step {
+                    if s.preview.side == Some(Side::Client) {
+                        dt
+                    } else if must_step {
                         s.bg_stepped = true;
                         (dt + std::mem::take(&mut s.bg_accum_dt))
                             .min(roblox_editor_core::mech::MAX_FRAME_DT)
@@ -8525,6 +8629,10 @@ impl Game {
         }
         drop(sc);
 
+        if self.preview_side() == Some(Side::Client) {
+            self.shown_front();
+            return;
+        }
         self.collect_garbage(dt, host);
 
         // 6. Deaths and respawns (across all clients + NPCs).
@@ -8682,6 +8790,14 @@ impl Game {
 
         self.game_tick_end();
 
+        if self.preview_side() == Some(Side::Server) {
+            self.shown_front();
+            return;
+        }
+        self.finish_view(mode, dt, client_count, viewed_client);
+    }
+
+    fn finish_view(&mut self, mode: RunMode, dt: f32, client_count: usize, viewed_client: usize) {
         // 7. The view is the viewed client's Workspace.CurrentCamera, whatever its
         // CameraType: Roblox's CameraModule (or the place's own camera
         // script) moves it. Looking at the server side frees the editor camera.
@@ -8759,6 +8875,72 @@ impl Game {
         }
         self.swap_client(viewed_client);
         self.shown_front();
+    }
+
+    fn render_callbacks(rt: &Runtime, crs: Option<Ref>, dt: f32) {
+        let d_val = || Value::Number(dt as f64);
+        // Render step (Studio 0.747 `render_step_order`):
+        // BindToRenderStep -> Tween step (held) -> Style pass (held) -> early MessageOut
+        // -> 1 deferred pass -> RenderStepped -> PreRender -> release tween+style signals
+        // -> full flush -> render-step MessageOut.
+        if let Some(rs) = crs {
+            // (the render step's scripts keep subnormals: float_mode)
+            let render_float = roblox_editor_engine::float_mode::RenderStepFloat::enter();
+            let early_mark = roblox_editor_engine::runtime::domains::services::snapshot_client_msg_out(&rt.lua);
+            let saved_time = rt.world_mut().map(|mut w| {
+                let t = w.time;
+                w.time = t + 0.001;
+                t
+            });
+            if let Ok(run_bound) = rt.lua.globals().get::<mlua::Function>("__rs_run_render_steps") {
+                let _ = run_bound.call::<()>(d_val());
+            }
+            if let Some(mut w) = rt.world_mut() {
+                w.hold_events = true;
+                w.tweens_stepped_in_render = true;
+            }
+            let _ = roblox_editor_engine::runtime::domains::anim::step_tweens_now(&rt.lua, dt as f64);
+            let held_tween = rt
+                .world_mut()
+                .map(|mut w| {
+                    w.hold_events = false;
+                    std::mem::take(&mut w.held_events)
+                })
+                .unwrap_or_default();
+            roblox_editor_engine::runtime::domains::gui_input::restyle_dt(&rt.lua, dt as f64);
+            roblox_editor_engine::runtime::domains::services::deliver_client_msg_out(&rt.lua, Some(early_mark));
+            roblox_editor_engine::runtime::domains::services::set_in_msg_out(&rt.lua, true);
+            rt.dispatch_rounds(1);
+            roblox_editor_engine::runtime::domains::services::set_in_msg_out(&rt.lua, false);
+            rt.fire(rs, "RenderStepped", vec![d_val()]);
+            rt.fire(rs, "PreRender", vec![d_val()]);
+            if !held_tween.is_empty() {
+                if let Some(mut w) = rt.world_mut() {
+                    w.events.extend(held_tween);
+                }
+            }
+            roblox_editor_engine::runtime::domains::gui_input::flush_style_signals(&rt.lua);
+            rt.dispatch();
+            // (the CurrentCamera gets the window once the PreRender
+            // handlers ran; its Changed handlers run next: REE
+            // camera_current_screen "preRender: New Changed ViewportSize")
+            if matches!(roblox_editor_engine::runtime::domains::world::render_step(&rt.lua), Ok(true)) {
+                rt.dispatch();
+            }
+            roblox_editor_engine::runtime::domains::services::deliver_client_msg_out(&rt.lua, None);
+            roblox_editor_engine::runtime::domains::services::set_in_msg_out(&rt.lua, true);
+            rt.dispatch();
+            roblox_editor_engine::runtime::domains::services::set_in_msg_out(&rt.lua, false);
+            if let Some(mut w) = rt.world_mut() {
+                w.tweens_stepped_in_render = false;
+            }
+            if let (Some(t), Some(mut w)) = (saved_time, rt.world_mut()) {
+                w.time = t;
+            }
+            drop(render_float);
+            // (its legacy queue, and the WaitForChild waits ended by
+            // then, resume at its receive point: `receive_point`)
+        }
     }
 
     /// Runs the client script, input, animation, joint and local-physics phase
@@ -9050,7 +9232,7 @@ impl Game {
                 roblox_editor_engine::runtime::domains::anim::anim_tracks::set_camera_pos(cam_pos);
             }
             if let Some(s) = self.play.as_mut() {
-                s.client_joints.set_view(view);
+                s.client_joints.set_view(if s.map.dedicated_simulation { None } else { view });
                 s.client_joints.set_own_root(s.character.as_ref().and_then(|c| s.map.s2c.get(&c.rig.root).copied()));
                 s.client_joints.set_lod(Self::client_lod(self.fixed_dt.is_some(), s.multi_window && s.client_count > 1, is_focused));
                 if let Some(cd) = s.other_doc.as_mut() {
@@ -9073,6 +9255,7 @@ impl Game {
         // (the PlayerModule's VehicleController writes them on
         // RenderStepped, before a Heartbeat script's write replicates;
         // here the keys are read before the frame's scripts run).
+        let rendered = self.preview_side() == Some(Side::Client);
         let keys_now = vehicle_input.map(|(seat, _, tf, sf)| (seat, tf, sf));
         let key_write = vehicle_input.filter(|_| self.play.as_ref().is_some_and(|s| s.vehicle_keys != keys_now));
         if let Some(s) = self.play.as_mut() {
@@ -9446,67 +9629,8 @@ impl Game {
             }
             rt.dispatch();
 
-            // Render step (Studio 0.747 `render_step_order`):
-            // BindToRenderStep -> Tween step (held) -> Style pass (held) -> early MessageOut
-            // -> 1 deferred pass -> RenderStepped -> PreRender -> release tween+style signals
-            // -> full flush -> render-step MessageOut.
-            if let Some(rs) = crs {
-                // (the render step's scripts keep subnormals: float_mode)
-                let render_float = roblox_editor_engine::float_mode::RenderStepFloat::enter();
-                let early_mark = roblox_editor_engine::runtime::domains::services::snapshot_client_msg_out(&rt.lua);
-                let saved_time = rt.world_mut().map(|mut w| {
-                    let t = w.time;
-                    w.time = t + 0.001;
-                    t
-                });
-                if let Ok(run_bound) = rt.lua.globals().get::<mlua::Function>("__rs_run_render_steps") {
-                    let _ = run_bound.call::<()>(d_val());
-                }
-                if let Some(mut w) = rt.world_mut() {
-                    w.hold_events = true;
-                    w.tweens_stepped_in_render = true;
-                }
-                let _ = roblox_editor_engine::runtime::domains::anim::step_tweens_now(&rt.lua, dt as f64);
-                let held_tween = rt
-                    .world_mut()
-                    .map(|mut w| {
-                        w.hold_events = false;
-                        std::mem::take(&mut w.held_events)
-                    })
-                    .unwrap_or_default();
-                roblox_editor_engine::runtime::domains::gui_input::restyle_dt(&rt.lua, dt as f64);
-                roblox_editor_engine::runtime::domains::services::deliver_client_msg_out(&rt.lua, Some(early_mark));
-                roblox_editor_engine::runtime::domains::services::set_in_msg_out(&rt.lua, true);
-                rt.dispatch_rounds(1);
-                roblox_editor_engine::runtime::domains::services::set_in_msg_out(&rt.lua, false);
-                rt.fire(rs, "RenderStepped", vec![d_val()]);
-                rt.fire(rs, "PreRender", vec![d_val()]);
-                if !held_tween.is_empty() {
-                    if let Some(mut w) = rt.world_mut() {
-                        w.events.extend(held_tween);
-                    }
-                }
-                roblox_editor_engine::runtime::domains::gui_input::flush_style_signals(&rt.lua);
-                rt.dispatch();
-                // (the CurrentCamera gets the window once the PreRender
-                // handlers ran; its Changed handlers run next: REE
-                // camera_current_screen "preRender: New Changed ViewportSize")
-                if matches!(roblox_editor_engine::runtime::domains::world::render_step(&rt.lua), Ok(true)) {
-                    rt.dispatch();
-                }
-                roblox_editor_engine::runtime::domains::services::deliver_client_msg_out(&rt.lua, None);
-                roblox_editor_engine::runtime::domains::services::set_in_msg_out(&rt.lua, true);
-                rt.dispatch();
-                roblox_editor_engine::runtime::domains::services::set_in_msg_out(&rt.lua, false);
-                if let Some(mut w) = rt.world_mut() {
-                    w.tweens_stepped_in_render = false;
-                }
-                if let (Some(t), Some(mut w)) = (saved_time, rt.world_mut()) {
-                    w.time = t;
-                }
-                drop(render_float);
-                // (its legacy queue, and the WaitForChild waits ended by
-                // then, resume at its receive point: `receive_point`)
+            if !rendered {
+                Self::render_callbacks(rt, crs, dt);
             }
             if let Some(mut w) = rt.world_mut() {
                 w.realtime = realtime;
@@ -9593,6 +9717,13 @@ impl Game {
         }
         self.pose_client_rejoined();
         drop(_cj);
+        if !rendered {
+            self.step_client_physics(dt);
+        }
+    }
+
+    fn step_client_physics(&mut self, dt: f32) {
+        let server_doc_id = self.doc.id;
         let _cp = roblox_editor_core::bench::scope("p6e_client_physics");
         let mut client_fallen_signals: Vec<(Ref, Ref, Vec<Ref>)> = Vec::new();
         if let Some(s) = self.play.as_mut() {

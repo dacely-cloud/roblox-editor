@@ -428,6 +428,8 @@ pub struct RepMap {
     frame_items: u32,
     /// A separate preview worker has its own clock and no drawing deadline.
     pub dedicated_simulation: bool,
+    /// Actual physics deliveries. A local write after delivery supersedes the sample.
+    pub preview_motion: rustc_hash::FxHashMap<Ref, roblox_editor_core::math::Xform>,
     /// A fixed allowance in place of the budget's (tests).
     frame_budget: Option<Duration>,
     /// Bumped by every link / unlink (readers caching a mapped set).
@@ -1701,6 +1703,11 @@ fn drain(server: &Document, client: &Runtime, map: &mut RepMap, budgeted: bool, 
                             other => other.clone(),
                         };
                         if !locally_anchored && i.properties.get(&cframe) != Some(&wire_val) {
+                            if map.dedicated_simulation {
+                                if let Variant::CFrame(cf) = &wire_val {
+                                    map.preview_motion.insert(target, roblox_editor_core::math::Xform::from_cframe(cf));
+                                }
+                            }
                             i.properties.insert(cframe, wire_val);
                             d.mark_prop(target, cframe);
                         }

@@ -1,6 +1,5 @@
-//! Fixed-clock preview. The simulation owns the two VMs. Only the display
-//! owns a renderer. A slow display can leave a publication outstanding while
-//! the simulation keeps stepping and accumulating changes in the journal.
+//! Presentation requests one client frame at a time. A separate deadline
+//! advances the local server even when no frames are requested.
 use super::*;
 use glam::{Mat3, Quat};
 use roblox_editor_core::{math::Xform, mech::SIM_HZ, time::Instant};
@@ -31,22 +30,67 @@ impl Simulation {
         self.keyboard = input.apply(&mut self.game);
     }
 
-    fn step(&mut self) {
+    fn render(&mut self, dt: f32) {
+        if self.game.play.as_ref().is_some_and(|s| s.fixed.is_none()) {
+            self.game.preview_render(dt);
+        }
+    }
+
+    fn step(&mut self, side: Side, dt: f32) {
         let game = &mut self.game;
+        let Some(s) = game.play.as_mut() else { return };
+        // Rollback sessions have their own paired fixed simulation scheduler.
+        if s.fixed.is_some() && side == Side::Server {
+            return;
+        }
+        s.preview.side = s.fixed.is_none().then_some(side);
         game.frame_no += 1;
         game.poll_assets();
-        game.step_play(STEP as f32, &mut (), &self.keyboard, true);
-        self.keyboard.clear_edges();
+        game.step_play(dt, &mut (), &self.keyboard, true);
+        if side == Side::Client {
+            self.keyboard.clear_edges();
+        }
         game.update_close_state();
     }
 
-    fn capture(&mut self) -> Publication {
-        Publication::capture(&mut self.game, &mut self.source, None, true, None)
+    fn capture(&mut self) -> Frame {
+        let remote = self
+            .game
+            .play
+            .as_mut()
+            .map(|s| {
+                s.map
+                    .preview_motion
+                    .drain()
+                    .filter_map(|(part, received)| {
+                        let source = *s.map.c2s.get(&part)?;
+                        (!s.physics.preview_owned(source)
+                            && pose(&self.game.doc, part) == Some(received))
+                        .then_some(part)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Frame {
+            publication: Publication::capture(&mut self.game, &mut self.source, None, true, None),
+            remote,
+        }
     }
 }
 
-fn pose(doc: &Document, r: Ref, key: Ustr) -> Option<Xform> {
-    match doc.dom.get_by_ref(r)?.properties.get(&key)? {
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
+struct Frame {
+    publication: Publication,
+    remote: Vec<Ref>,
+}
+
+fn pose(doc: &Document, r: Ref) -> Option<Xform> {
+    match doc
+        .dom
+        .get_by_ref(r)?
+        .properties
+        .get(&rbx_dom_weak::ustr("CFrame"))?
+    {
         Variant::CFrame(cf) => Some(Xform::from_cframe(cf)),
         _ => None,
     }
@@ -67,25 +111,26 @@ fn blend(a: Xform, b: Xform, alpha: f32) -> Xform {
 }
 
 struct Motion {
-    part: Ref,
-    key: Ustr,
     from: Xform,
     to: Xform,
+    at: Instant,
 }
 
-/// Two adjacent poses, kept entirely on the presentation side.
 #[derive(Default)]
 pub struct Playback {
     receiver: SnapshotReceiver,
     keyboard: Option<PlayKeyboard>,
-    moves: Vec<Motion>,
-    cameras: Option<(Camera, Camera, Instant)>,
+    moves: rustc_hash::FxHashMap<Ref, Motion>,
 }
 
 impl Playback {
-    fn receive(&mut self, game: &mut Game, frame: Publication, at: Instant) {
+    fn receive(&mut self, game: &mut Game, packet: Frame, at: Instant) {
+        let Frame {
+            publication: frame,
+            remote,
+        } = packet;
         let PublishedFrame::Updated(update) = &frame.frame else {
-            self.restore(game);
+            self.moves.clear();
             frame.apply(game, &mut self.receiver, &mut ());
             return;
         };
@@ -101,80 +146,42 @@ impl Playback {
             game.log_cleared = true;
             game.log_drained = 0;
         }
-        self.restore(game);
-        let last = game.cam.clone();
-        let replace = update.snapshot.replaces_document();
-        self.moves.clear();
+        if update.snapshot.replaces_document() {
+            self.moves.clear();
+        }
         for (part, key) in update.snapshot.pose_changes() {
-            if let Some(from) = pose(&game.doc, part, key) {
-                self.moves.push(Motion {
-                    part,
-                    key,
-                    from,
-                    to: from,
-                });
+            if key == "CFrame" && self.moves.remove(&part).is_some() {
+                game.doc.clear_visual_part_cframe(part);
             }
         }
+        let old: Vec<_> = remote
+            .into_iter()
+            .filter_map(|part| Some((part, pose(&game.doc, part)?)))
+            .collect();
         if let Some(saved) = frame.apply_with_keep_old(game, &mut self.receiver, &mut (), initial) {
             game.play.as_mut().unwrap().saved_doc = Some(saved);
         }
-        self.moves.retain_mut(|m| {
-            let Some(to) = pose(&game.doc, m.part, m.key) else {
-                return false;
-            };
-            m.to = to;
-            m.from != to
-        });
-        self.cameras = (!replace).then(|| (last, game.cam.clone(), at));
-    }
-
-    fn restore(&mut self, game: &mut Game) {
-        if let Some((_, latest, _)) = self.cameras.take() {
-            game.cam = latest;
-            for m in &self.moves {
-                if m.key == "CFrame" {
-                    game.doc.clear_visual_part_cframe(m.part);
-                } else {
-                    game.doc
-                        .set_prop_live(m.part, m.key, Variant::CFrame(m.to.to_cframe()));
-                }
+        for (part, from) in old {
+            if let Some(to) = pose(&game.doc, part).filter(|to| *to != from) {
+                self.moves.insert(part, Motion { from, to, at });
             }
         }
     }
 
     pub fn draw_pose(&mut self, game: &mut Game) {
-        let Some((old, new, at)) = &self.cameras else {
-            return;
-        };
-        let alpha = (at.elapsed().as_secs_f64() / STEP).min(1.0) as f32;
-        if alpha >= 1.0 {
-            self.restore(game);
-            return;
-        }
-        let camera = |cam: &Camera| Xform {
-            pos: cam.pos,
-            rot: Mat3::from_cols(cam.right(), cam.up(), -cam.forward()),
-        };
-        let xf = blend(camera(old), camera(new), alpha);
-        game.cam.set_rotation(xf.rot);
-        game.cam.pos = xf.pos;
-        game.cam.pos_d = xf.pos.as_dvec3();
-        game.cam.focus = old.focus.lerp(new.focus, alpha);
-        game.cam.focus_d = game.cam.focus.as_dvec3();
-        for m in &self.moves {
-            let xf = blend(m.from, m.to, alpha);
-            if m.key == "CFrame" {
-                game.doc.set_visual_part_cframe(m.part, xf);
-            } else {
-                // Bones and animated joints drive skinning on the mirror.
-                game.doc
-                    .set_prop_live(m.part, m.key, Variant::CFrame(xf.to_cframe()));
+        let now = Instant::now();
+        self.moves.retain(|&part, m| {
+            let alpha = (now.duration_since(m.at).as_secs_f64() / STEP) as f32;
+            if alpha >= 1.0 || !game.doc.exists(part) {
+                game.doc.clear_visual_part_cframe(part);
+                return false;
             }
-        }
+            game.doc
+                .set_visual_part_cframe(part, blend(m.from, m.to, alpha));
+            true
+        });
     }
-}
 
-impl Playback {
     /// Hold one-shot key events between consecutive simulation publications.
     pub fn sample_keys(&mut self, game: &Game, ctx: &egui::Context) {
         let mut keyboard = PlayKeyboard::read(ctx, game.gui.focus.is_some(), true, false);
@@ -196,17 +203,16 @@ mod native {
     use std::time::{Duration, Instant};
 
     pub struct NativePlayback {
-        frames: Receiver<(Publication, Instant)>,
-        commands: Option<Sender<(Input, usize)>>,
+        frames: Receiver<(Frame, Instant)>,
+        commands: Option<Sender<(Input, f32)>>,
         thread: Option<JoinHandle<()>>,
         playback: Playback,
-        first: bool,
     }
 
     impl NativePlayback {
         pub fn start(game: &mut Game) -> Option<Self> {
-            let (tx, frames) = mpsc::sync_channel(2);
-            let (commands, rx) = mpsc::channel::<(Input, usize)>();
+            let (tx, frames) = mpsc::sync_channel(1);
+            let (commands, rx) = mpsc::channel::<(Input, f32)>();
             let doc = Document::from_play_dom(game.doc.dom.clone(), game.doc.title.clone());
             let cam = game.cam.clone();
             let viewport = game.viewport_rect;
@@ -226,33 +232,29 @@ mod native {
                     }
                     let period = Duration::from_secs_f64(STEP);
                     let mut due = Instant::now() + period;
-                    // Two outstanding deltas let the simulation publish while
-                    // the previous frame is being drawn. Never wait for a draw.
-                    let mut available = 0;
                     if tx.send((sim.capture(), Instant::now())).is_err() {
                         return;
                     }
                     while sim.game.is_playing() {
                         match rx.recv_timeout(due.saturating_duration_since(Instant::now())) {
-                            Ok((input, consumed)) => {
+                            Ok((input, dt)) => {
                                 sim.controls(input);
-                                available += consumed;
+                                sim.render(dt);
+                                if tx.send((sim.capture(), Instant::now())).is_err() {
+                                    break;
+                                }
+                                sim.step(Side::Client, dt);
                             }
                             Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                            Err(mpsc::RecvTimeoutError::Timeout) => {
-                                sim.step();
-                                if available > 0 {
-                                    if tx.send((sim.capture(), Instant::now())).is_err() {
-                                        break;
-                                    }
-                                    available -= 1;
-                                }
-                                due += period;
-                                let budget =
-                                    Duration::from_secs_f32(roblox_editor_core::mech::MAX_FRAME_DT);
-                                if due.elapsed() > budget {
-                                    due = Instant::now();
-                                }
+                            Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        }
+                        if Instant::now() >= due && sim.game.is_playing() {
+                            sim.step(Side::Server, STEP as f32);
+                            due += period;
+                            let budget =
+                                Duration::from_secs_f32(roblox_editor_core::mech::MAX_FRAME_DT);
+                            if due.elapsed() > budget {
+                                due = Instant::now();
                             }
                         }
                     }
@@ -266,38 +268,21 @@ mod native {
                 frames,
                 commands: Some(commands),
                 thread: Some(thread),
-                first: true,
                 playback,
             })
         }
 
-        pub fn frame(&mut self, game: &mut Game, ctx: &egui::Context) {
-            let mut consumed = if std::mem::take(&mut self.first) {
-                2
-            } else {
-                0
-            };
-            loop {
-                match self.frames.try_recv() {
-                    Ok((frame, at)) => {
-                        self.playback.receive(game, frame, at);
-                        consumed += 1;
-                    }
-                    Err(mpsc::TryRecvError::Empty) => break,
-                    Err(mpsc::TryRecvError::Disconnected) => {
-                        game.stop_play_now(&mut ());
-                        return;
-                    }
+        pub fn frame(&mut self, game: &mut Game, ctx: &egui::Context, dt: f32) {
+            self.playback.sample_keys(game, ctx);
+            let input = self.playback.input(game);
+            if self.commands.as_ref().unwrap().send((input, dt)).is_ok() {
+                if let Ok((frame, at)) = self.frames.recv() {
+                    self.playback.receive(game, frame, at);
+                    self.playback.draw_pose(game);
+                    return;
                 }
             }
-            if game.is_playing() {
-                self.playback.sample_keys(game, ctx);
-                if consumed > 0 {
-                    let input = self.playback.input(game);
-                    let _ = self.commands.as_ref().unwrap().send((input, consumed));
-                }
-                self.playback.draw_pose(game);
-            }
+            game.stop_play_now(&mut ());
         }
     }
 
@@ -336,13 +321,17 @@ impl Simulation {
         Ok(())
     }
 
-    pub fn tick(&mut self, publish: bool) -> Result<Vec<u8>, String> {
-        self.step();
-        if publish || !self.game.is_playing() {
-            self.publish()
-        } else {
-            Ok(Vec::new())
-        }
+    pub fn server(&mut self) {
+        self.step(Side::Server, STEP as f32);
+    }
+
+    pub fn frame(&mut self, dt: f32) -> Result<Vec<u8>, String> {
+        self.render(dt);
+        self.publish()
+    }
+
+    pub fn simulate(&mut self, dt: f32) {
+        self.step(Side::Client, dt);
     }
 
     fn publish(&mut self) -> Result<Vec<u8>, String> {
@@ -370,6 +359,46 @@ mod tests {
     use glam::Vec3;
 
     #[test]
+    fn client_callbacks_follow_frames_while_server_keeps_its_period() {
+        let mut game = Game::new(None);
+        game.doc = Document::new_place();
+        game.start_play_joined();
+        game.play.as_mut().unwrap().map.dedicated_simulation = true;
+        assert_eq!(game.run_luau(Side::Server, r#"
+            _G.n = 0
+            game:GetService("RunService").Heartbeat:Connect(function() _G.n += 1 end)
+        "#), None);
+        assert_eq!(game.run_luau(Side::Client, r#"
+            local rs = game:GetService("RunService")
+            _G.events = {}
+            for i, name in {"RenderStepped", "PreRender", "PreAnimation", "Stepped", "PreSimulation", "PostSimulation", "Heartbeat"} do
+                rs[name]:Connect(function(a, b)
+                    table.insert(_G.events, {i, b or a})
+                end)
+            end
+        "#), None);
+        let mut sim = Simulation::new(game);
+        for _ in 0..60 {
+            sim.step(Side::Server, STEP as f32);
+            for _ in 0..4 {
+                sim.render(1.0 / 240.0);
+                sim.step(Side::Client, 1.0 / 240.0);
+            }
+        }
+        sim.render(0.023);
+        sim.step(Side::Client, 0.023);
+        assert_eq!(sim.game.run_luau(Side::Server, "assert(_G.n == 60, _G.n)"), None);
+        assert_eq!(sim.game.run_luau(Side::Client, r#"
+            assert(#_G.events == 241 * 7, #_G.events)
+            for n, event in _G.events do
+                assert(event[1] == (n-1)%7 + 1, n)
+                assert(math.abs(event[2] - (if n <= 240*7 then 1/240 else 0.023)) < 1e-6, n)
+            end
+        "#), None);
+        sim.game.stop_play_now(&mut ());
+    }
+
+    #[test]
     fn interpolation_keeps_rigid_rotations_and_exact_endpoints() {
         let a = Xform {
             pos: Vec3::ZERO,
@@ -383,9 +412,10 @@ mod tests {
         assert_eq!(blend(a, b, 1.0), b);
         let mid = blend(a, b, 0.5);
         assert_eq!(mid.pos, Vec3::X);
-        assert!(mid
-            .rot
-            .abs_diff_eq(Mat3::from_rotation_y(std::f32::consts::FRAC_PI_4), 1e-5));
+        assert!(
+            mid.rot
+                .abs_diff_eq(Mat3::from_rotation_y(std::f32::consts::FRAC_PI_4), 1e-5)
+        );
     }
 
     #[test]
@@ -397,12 +427,12 @@ mod tests {
         let start = game.play.as_ref().unwrap().time;
         // No draw and no credits. The next delta must cover multiple steps.
         std::thread::sleep(std::time::Duration::from_millis(150));
-        player.frame(&mut game, &ctx);
+        player.frame(&mut game, &ctx, STEP as f32);
         let deadline = Instant::now() + std::time::Duration::from_secs(5);
         while game.play.as_ref().unwrap().time == start {
             assert!(Instant::now() < deadline);
             std::thread::sleep(std::time::Duration::from_millis(5));
-            player.frame(&mut game, &ctx);
+            player.frame(&mut game, &ctx, STEP as f32);
         }
         assert!(game.play.as_ref().unwrap().time - start >= STEP * 2.0);
         drop(player);

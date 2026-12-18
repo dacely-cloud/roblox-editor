@@ -7,6 +7,11 @@ print("PROBE",count,#V.active)
 local car=V.active[1]
 local h=p.Character:FindFirstChildOfClass("Humanoid")
 car.seat:Sit(h)
+-- Wait for the occupant handler, which explicitly selects server ownership.
+task.wait(0.5)
+if car.seat.Occupant ~= h then car.seat:Sit(h) task.wait(0.5) end
+car.chassis:SetNetworkOwner(p)
+print("DRIVE owner",car.chassis:GetNetworkOwner())
 while task.wait(1) do
     car.hands={throttle=0.7,steer=0.15}
     print("DRIVE",car.mode,car.chassis.Position)

@@ -282,9 +282,9 @@ async function framePlayer(canvas, {bindings, wasm, simulation, decoder, decoder
   const visibility = () => bridge.visible({on: !document.hidden});
   document.addEventListener('visibilitychange', visibility, {signal});
   visibility();
-  function controls() {
+  function controls(time) {
     if (signal.aborted) return;
-    bridge.controls();
+    bridge.frame(time);
     requestAnimationFrame(controls);
   }
   requestAnimationFrame(controls);

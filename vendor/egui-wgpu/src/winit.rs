@@ -68,7 +68,59 @@ fn is_windows_software_adapter(info: &wgpu::AdapterInfo) -> bool {
         || lower.contains("softpipe")
 }
 
+// Linux Vulkan can block in Queue::present for the entire GPU frame.
+// Opt in only for the standalone player. One outstanding present per
+// surface, drained before acquire, reconfiguration or destruction.
+#[cfg(target_os = "linux")]
+static PRESENT_THREAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(target_os = "linux")]
+pub fn enable_present_thread() {
+    PRESENT_THREAD.store(true, Ordering::Relaxed);
+}
+
+#[cfg(target_os = "linux")]
+struct Presenter {
+    send: std::sync::mpsc::SyncSender<(wgpu::Queue, wgpu::SurfaceTexture)>,
+    done: std::sync::mpsc::Receiver<()>,
+    pending: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl Presenter {
+    fn new() -> Option<Self> {
+        let (send, frames) = std::sync::mpsc::sync_channel::<(wgpu::Queue, wgpu::SurfaceTexture)>(1);
+        let (complete, done) = std::sync::mpsc::sync_channel(1);
+        std::thread::Builder::new().name("preview-present".into()).spawn(move || {
+            while let Ok((queue, frame)) = frames.recv() {
+                queue.present(frame);
+                if complete.send(()).is_err() {
+                    break;
+                }
+            }
+        }).ok()?;
+        Some(Self {send, done, pending: false})
+    }
+
+    fn finish(&mut self) {
+        if std::mem::take(&mut self.pending) {
+            self.done.recv().expect("presentation thread stopped");
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Presenter {
+    fn drop(&mut self) {
+        if self.pending {
+            let _ = self.done.recv();
+        }
+    }
+}
+
 struct SurfaceState {
+    #[cfg(target_os = "linux")]
+    presenter: Option<Presenter>,
     surface: wgpu::Surface<'static>,
     alpha_mode: wgpu::CompositeAlphaMode,
     // Roblox editor: the surface's present modes, so a Mailbox request falls back
@@ -162,6 +214,10 @@ impl Painter {
     ) -> bool {
         profiling::function_scope!();
 
+        #[cfg(target_os = "linux")]
+        if let Some(p) = &mut surface_state.presenter {
+            p.finish();
+        }
         let SurfaceConfig {
             present_mode,
             desired_maximum_frame_latency,
@@ -638,6 +694,9 @@ impl Painter {
         self.surfaces.insert(
             viewport_id,
             SurfaceState {
+                #[cfg(target_os = "linux")]
+                presenter: (viewport_id == ViewportId::ROOT && PRESENT_THREAD.load(Ordering::Relaxed))
+                    .then(Presenter::new).flatten(),
                 surface,
                 present_modes,
                 is_root: viewport_id == ViewportId::ROOT,
@@ -1032,6 +1091,10 @@ impl Painter {
             profiling::scope!("get_current_texture");
             // This is what vsync-waiting happens on my Mac.
             let start = web_time::Instant::now();
+            #[cfg(target_os = "linux")]
+            if let Some(p) = &mut surface_state.presenter {
+                p.finish();
+            }
             let output_frame = surface_state.surface.get_current_texture();
             vsync_sec += start.elapsed().as_secs_f32();
             output_frame
@@ -1234,6 +1297,14 @@ impl Painter {
             profiling::scope!("present");
             // wgpu doesn't document where vsync can happen. Maybe here?
             let start = web_time::Instant::now();
+            #[cfg(target_os = "linux")]
+            if let Some(p) = &mut surface_state.presenter {
+                p.send.send((render_state.queue.clone(), output_frame)).expect("presentation thread stopped");
+                p.pending = true;
+            } else {
+                render_state.queue.present(output_frame);
+            }
+            #[cfg(not(target_os = "linux"))]
             render_state.queue.present(output_frame);
             vsync_sec += start.elapsed().as_secs_f32();
         }

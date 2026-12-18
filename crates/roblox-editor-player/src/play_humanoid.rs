@@ -335,28 +335,35 @@ impl Game {
         let root = self.doc.dom.root_ref();
         let srs = self.doc.find_child(root, "RunService");
         let d = Value::Number(dt as f64);
-        self.with_side(Side::Server, |rt, _, _| {
-            let Some(rs) = srs else { return };
-            if phase == 0 {
-                rt.advance_time(dt as f64);
-                if let Some(mut w) = rt.world_mut() {
-                    w.time_advanced_this_frame = true;
+        if self.preview_side() != Some(Side::Client) {
+            self.with_side(Side::Server, |rt, _, _| {
+                let Some(rs) = srs else { return };
+                if phase == 0 {
+                    rt.advance_time(dt as f64);
+                    if let Some(mut w) = rt.world_mut() {
+                        w.time_advanced_this_frame = true;
+                    }
+                    rt.fire_bare(rs, "PreAnimation", vec![d.clone()]);
+                } else {
+                    if !fixed {
+                        rt.queue_frame_hook(rs, "PreAnimation", dt as f64);
+                        rt.dispatch();
+                    }
+                    // Stepped and PreSimulation are one invocation point: work
+                    // deferred in Stepped runs after PreSimulation's handlers
+                    // (Studio 0.747: REE frame_phases "simulation-step",
+                    // deferred_points "from-Stepped").
+                    rt.fire(rs, "Stepped", vec![Value::Number(time), d.clone()]);
+                    rt.fire(rs, "PreSimulation", vec![d.clone()]);
                 }
-                rt.fire_bare(rs, "PreAnimation", vec![d.clone()]);
-            } else {
-                if !fixed {
-                    rt.queue_frame_hook(rs, "PreAnimation", dt as f64);
-                    rt.dispatch();
-                }
-                // Stepped and PreSimulation are one invocation point: work
-                // deferred in Stepped runs after PreSimulation's handlers
-                // (Studio 0.747: REE frame_phases "simulation-step",
-                // deferred_points "from-Stepped").
-                rt.fire(rs, "Stepped", vec![Value::Number(time), d.clone()]);
-                rt.fire(rs, "PreSimulation", vec![d.clone()]);
-            }
-            rt.dispatch();
-        });
+                rt.dispatch();
+            });
+        }
+        if self.preview_side() == Some(Side::Server) {
+            return;
+        }
+        let time = self.play.as_ref().filter(|s| s.preview.side.is_some())
+            .map_or(time, |s| s.preview.client_time);
         if mode != RunMode::Play {
             return;
         }

@@ -1,39 +1,49 @@
 --- a/crates/roblox-editor-player/src/play.rs
 +++ b/crates/roblox-editor-player/src/play.rs
-@@ -7672,3 +7672,15 @@
-     pub(crate) fn step_play(&mut self, dt: f32, host: &mut dyn GameHost, keyboard: &PlayKeyboard, render_in_parallel: bool) -> bool {
-+        use roblox_editor_core::time::Instant;
-+        thread_local! { static CLOCK: std::cell::Cell<(Instant,u32)> = std::cell::Cell::new((Instant::now(),0)); }
-+        let (since,n) = CLOCK.get();
-+        CLOCK.set((since,n+1));
-+        if since.elapsed().as_secs_f32() >= 2.0 {
-+            let ms=since.elapsed().as_secs_f64()*1000.;
-+            let message=format!("MEASURE {ms:.1} steps={n} backlog={}", self.play.as_ref().map_or(0, |p|p.map.backlog()));
-+            #[cfg(not(target_arch="wasm32"))]
-+            eprintln!("{message}");
-+            self.info(message);
-+            CLOCK.set((Instant::now(),1));
-+        }
-         let mut dt = dt;
-         let mut display_keys = None;
+@@ -15,2 +15,12 @@
+ use std::collections::{HashMap, HashSet};
++
++thread_local! {
++    pub(crate) static IDS: std::cell::Cell<[Option<Ref>;2]> = const {std::cell::Cell::new([None;2])};
++    pub(crate) static SERVER: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
++    pub(crate) static RENDER: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
++    pub(crate) static HEART: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
++    pub(crate) static COUNTS: std::cell::Cell<[u32; 4]> = const { std::cell::Cell::new([0;4]) };
++    pub(crate) static OWNED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
++    pub(crate) static REQUEST: std::cell::Cell<Option<roblox_editor_core::time::Instant>> = const { std::cell::Cell::new(None) };
++}
+
+@@ -8461,3 +8471,3 @@
+                 if let Some(rs) = run_service {
+-                    rt.fire_event_now_then_dispatch(rs, "Heartbeat", vec![Value::Number(dt as f64)]);
++                    SERVER.set(SERVER.get()+1); rt.fire_event_now_then_dispatch(rs, "Heartbeat", vec![Value::Number(dt as f64)]);
+                 }
+@@ -8914,3 +8924,3 @@
+             roblox_editor_engine::runtime::domains::services::set_in_msg_out(&rt.lua, false);
+-            rt.fire(rs, "RenderStepped", vec![d_val()]);
++            RENDER.set(RENDER.get()+1); rt.fire(rs, "RenderStepped", vec![d_val()]);
+             rt.fire(rs, "PreRender", vec![d_val()]);
+@@ -9404,3 +9414,3 @@
+                 rt.step_tasks(dt as f64);
+-                rt.fire_event_now_then_dispatch(rs, "Heartbeat", vec![d_val()]);
++                HEART.set(HEART.get()+1); rt.fire_event_now_then_dispatch(rs, "Heartbeat", vec![d_val()]);
+                 if studio_path() {
 --- a/crates/roblox-editor-player/src/preview.rs
 +++ b/crates/roblox-editor-player/src/preview.rs
-@@ -496,4 +496,6 @@
- /// pose once so model scripts may still control it for the rest of Play.
+@@ -498,2 +498,4 @@
  pub fn start(game: &mut Game, kind: DocKind) {
 +        let sss=game.doc.find_child(game.doc.dom.root_ref(),"ServerScriptService").unwrap();
 +        game.doc.dom.insert(sss,rbx_dom_weak::InstanceBuilder::new("Script").with_name("DriveProbe").with_property("Source",include_str!("../../../checks/preview-simulation/drive.luau").to_string()));
      roblox_editor_render::matpack::preview::request_missing();
-     if kind == DocKind::Place {
 --- a/crates/roblox-editor-player/src/preview/camera.rs
 +++ b/crates/roblox-editor-player/src/preview/camera.rs
-@@ -22,4 +22,54 @@
-                 && self.play.as_ref().is_some_and(|s| !s.camera_scriptable));
+@@ -23,2 +23,73 @@
          self.draw_player_viewport(ui, started, orbit);
 +        if self.is_playing() {
 +            use rbx_dom_weak::types::Ref;
 +            #[derive(Default)]
 +            struct Sample {
++                ids:[Option<Ref>;2], last:[Option<Xform>;2], owned:u32, samples_by_id:[u32;2], changed_by_id:[u32;2], counts:[u32;3], latency:f64,
 +                start: Option<Instant>, frames:u32, poses:u32, cars:u32, samples:u32, changes:u32,
 +                limbs:Vec<(Ref,Ref,Mat3)>, chassis:Vec<(Ref,glam::Vec3)>,
 +            }
@@ -48,6 +58,18 @@
 +                            if let Some(root)=self.doc.dom.get_by_ref(i.parent()).and_then(|m|m.children().iter().copied().find(|r|self.doc.dom.get_by_ref(*r).is_some_and(|x| matches!(x.name.as_str(),"UpperTorso"|"Torso")))) {
 +                                s.limbs.push((part.r,root,Mat3::IDENTITY));
 +                            }
++                        }
++                    }
++                }
++                s.ids=crate::play::IDS.get(); s.owned+=crate::play::OWNED.take() as u32;
++                let c=crate::play::COUNTS.take();
++                for i in 0..3 { s.counts[i]+=c[i]; }
++                if let Some(t)=crate::play::REQUEST.take() {s.latency+=t.elapsed().as_secs_f64()*1000.;}
++                for i in 0..2 {
++                    if let Some(p)=s.ids[i].and_then(|id|self.scene.get(id)) {
++                        if let Some(x)=s.last[i].replace(p.xf) {
++                            s.samples_by_id[i]+=1;
++                            s.changed_by_id[i]+=(!x.pos.abs_diff_eq(p.xf.pos,0.0001)||!x.rot.abs_diff_eq(p.xf.rot,0.0001)) as u32;
 +                        }
 +                    }
 +                }
@@ -74,6 +96,14 @@
 +                if seconds>=2.0 {
 +                    let msg=format!("PROBE display {seconds:.3} frames {} limb {} of {} rigs car {} of {} samples {}/{}",s.frames,s.poses,s.limbs.len(),s.cars,s.chassis.len(),s.changes,s.samples);
 +                    #[cfg(not(target_arch="wasm32"))]
++                    {
++                        let mut sections = roblox_editor_core::bench::take_sections();
++                        sections.sort_by(|a,b|b.1.total_cmp(&a.1));
++                        let top:Vec<_>=sections.iter().filter(|(k,_,_)| !k.starts_with("count:") && !k.contains("pct") && !k.contains("bytes")).take(7).map(|(k,t,_)|(*k, (t*100./s.frames as f64) as u64)).collect();
++                        eprintln!("TIMING {top:?}");
++                    }
++                    let msg=format!("{msg} counts={:?} poses={:?}/{:?} ms={:.2} backlog={} owned={}",s.counts,s.changed_by_id,s.samples_by_id,s.latency/s.frames as f64,c[3],s.owned);
++                    #[cfg(not(target_arch="wasm32"))]
 +                    eprintln!("{msg}");
 +                    self.info(msg);
 +                    *s=Sample::default();
@@ -81,12 +111,60 @@
 +            });
 +        }
          self.request_preview_assets(ui.ctx());
-     }
 --- a/crates/roblox-editor-player/src/bin/nexa-player.rs
 +++ b/crates/roblox-editor-player/src/bin/nexa-player.rs
-@@ -410,4 +410,5 @@
-             }
+@@ -112,2 +112,9 @@
+     let ready = Arc::new(AtomicBool::new(false));
++    egui_wgpu::winit::set_present_observer(|stage,_,_|{
++        use egui_wgpu::winit::PresentStage::*;
++        thread_local! {static START:std::cell::Cell<Instant>=std::cell::Cell::new(Instant::now());}
++        let then=START.replace(Instant::now());
++        let name=match stage {Acquire=>"before", Acquired=>"acquire", Submitted(_)=>"submit",Present=>"before_present",Presented=>"present"};
++        roblox_editor_core::bench::add(name,then.elapsed().as_secs_f64()*1000.,1);
++    });
+     let options = eframe::NativeOptions {
+@@ -418,2 +425,3 @@
              self.ready.store(true, Ordering::Release);
 +            self.play();
              if status("NEXA_PLAYER_READY").is_err() {
-                 std::process::exit(1);
+@@ -435,2 +443,3 @@
+         }
++        let _total=roblox_editor_core::bench::scope("player_inside");
+         self.controls(ui);
+@@ -447,2 +456,3 @@
+                 if ui.ctx().current_pass_index() == 0 {
++                    let _sim=roblox_editor_core::bench::scope("player_wait");
+                     simulation.frame(game, &self.context, dt);
+--- a/crates/roblox-editor-player/src/play_worker/preview.rs
++++ b/crates/roblox-editor-player/src/play_worker/preview.rs
+@@ -48,2 +48,3 @@
+         game.poll_assets();
++        let _timer = roblox_editor_core::bench::scope(if side==Side::Server {"server_step"} else {"client_step"});
+         game.step_play(dt, &mut (), &self.keyboard, true);
+@@ -73,3 +74,12 @@
+             .unwrap_or_default();
++        use crate::play::*;
+         Frame {
++            ids:self.game.play.as_ref().and_then(|s| {
++                let d=s.other_doc.as_ref()?;
++                let ch=s.character.as_ref()?;
++                let car=ch.seat.and_then(|seat|d.find_named(d.dom.get_by_ref(seat)?.parent(),"Chassis"));
++                OWNED.set(car.is_some_and(|r|s.physics.preview_owned(r)));
++                Some([car.and_then(|r|s.map.s2c.get(&r).copied()),s.map.s2c.get(&ch.rig.root).copied()])
++            }).unwrap_or_default(),
++            owned: OWNED.take(), counts: [SERVER.take(),RENDER.take(),HEART.take(),self.game.play.as_ref().map_or(0,|s|s.map.backlog() as u32)],
+             publication: Publication::capture(&mut self.game, &mut self.source, None, true, None),
+@@ -82,2 +92,3 @@
+ struct Frame {
++    ids: [Option<Ref>;2], owned: bool, counts: [u32; 4],
+     publication: Publication,
+@@ -127,3 +138,5 @@
+     fn receive(&mut self, game: &mut Game, packet: Frame, at: Instant) {
++        crate::play::OWNED.set(packet.owned); crate::play::IDS.set(packet.ids); crate::play::COUNTS.set(packet.counts);
+         let Frame {
++            ids: _, owned: _, counts: _,
+             publication: frame,
+@@ -194,2 +207,3 @@
+     fn input(&mut self, game: &mut Game) -> Input {
++        crate::play::REQUEST.set(Some(Instant::now()));
+         let keyboard = self.keyboard.take().unwrap_or_else(PlayKeyboard::unfocused);

@@ -3054,7 +3054,7 @@ impl Physics {
         for &model in &models {
             let Some(hb) = self.hums.by_model.get_mut(&model) else { continue };
             let handle = hb.body;
-            if self.controller_bodies.contains(&handle) {
+            if self.controller_bodies.contains(&handle) || self.studio.as_ref().is_some_and(|sv| sv.preview_held(handle)) {
                 continue;
             }
             let mut level = None;

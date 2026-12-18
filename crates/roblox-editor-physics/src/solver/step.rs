@@ -33,6 +33,9 @@ pub struct StudioSolver {
     /// throttle.rs): only the bodies in `throttle_exempt` (Humanoid assemblies) step.
     pub throttled: bool,
     pub throttle_exempt: rustc_hash::FxHashSet<rp::RigidBodyHandle>,
+    /// Local preview shares a broad phase. Only one side integrates each body.
+    pub preview_client: Option<bool>,
+    pub preview_owned: rustc_hash::FxHashSet<rp::RigidBodyHandle>,
     /// Bodies held still on every tick while the client's streaming integrity
     /// pauses them (physics.rs `set_stream_pause`): frozen like a throttled tick's
     /// environment, their velocity kept for when they go on.
@@ -95,6 +98,8 @@ impl StudioSolver {
             path,
             throttled: false,
             throttle_exempt: Default::default(),
+            preview_client: None,
+            preview_owned: Default::default(),
             paused: Default::default(),
             remote: Default::default(),
             env_phase: None,
@@ -404,6 +409,10 @@ impl StudioSolver {
         state_hash(self);
     }
 
+    pub fn preview_held(&self, body: rp::RigidBodyHandle) -> bool {
+        self.preview_client.is_some_and(|client| self.preview_owned.contains(&body) != client)
+    }
+
     /// Touched / TouchEnded of the pairs narrow.rs makes alone, through rapier's event
     /// handler (physics.rs's collector), as rapier's own pairs report them.
     /// A throttled 60 Hz frame (Studio steps solver set S only, Studio): every
@@ -417,14 +426,15 @@ impl StudioSolver {
         }
         let env_only = self.env_phase.is_some();
         let throttled = self.throttled || env_only;
-        if !throttled && self.paused.is_empty() && self.remote.is_empty() {
+        if self.preview_client.is_none() && !throttled && self.paused.is_empty() && self.remote.is_empty() {
             return;
         }
         for s in 0..b.len() {
             let f = b.flags[s];
             let h = &b.handle[s];
             if f & (flag::DYNAMIC | flag::AWAKE) == (flag::DYNAMIC | flag::AWAKE)
-                && (self.paused.contains(h) || self.remote.contains_key(h) || (throttled && self.throttle_exempt.contains(h) == env_only))
+                && (self.preview_client.is_some_and(|client| self.preview_owned.contains(h) != client)
+                    || self.paused.contains(h) || self.remote.contains_key(h) || (throttled && self.throttle_exempt.contains(h) == env_only))
             {
                 b.flags[s] = (f & !flag::AWAKE) | flag::FROZEN;
             }
@@ -1017,6 +1027,7 @@ impl StudioSolver {
             }
             if self.cfg.max_level > 1 {
                 let slot0 = box_level(&self.bodies, s, self.bodies.linvel[s], w, &self.cfg);
+                let slot0 = demand(&mut self.bodies.persist[idx as usize], self.bodies.linvel[s], h, self.islands.joint_ids(i).len(), slot0);
                 if let Some(next) = arbiter(&mut self.bodies.persist[idx as usize], slot0, phase, &self.cfg) {
                     let change = LevelChange { idx, gen, ty: 3, level: next };
                     if next < level {
@@ -1314,6 +1325,7 @@ fn solve_island(w: &mut Worker, sh: &Shared, i: usize, h: f32, gravity: Vec3, ph
         }
         let l2 = if sh.cfg.max_level > 1 {
             let slot0 = box_level(sh.bodies, s, o.v, o.w, sh.cfg);
+            let slot0 = demand(&mut p, o.v, cfg.dt, isl.joint_ids(i).len(), slot0);
             arbiter(&mut p, slot0, phase, sh.cfg)
         } else {
             None
@@ -1629,6 +1641,36 @@ fn body_inertia(b: &BodySet, s: usize) -> super::pose::M3 {
         }
     };
     super::body::m3::from_glam(&m)
+}
+
+/// Combine the existing swept-box test with acceleration and constrained
+/// mechanism demand. Island building propagates the fastest request.
+fn demand(p: &mut super::body::Persist, velocity: Vec3, dt: f32, joints: usize, speed: u8) -> u8 {
+    use roblox_editor_core::mech::{ADAPTIVE_ACCELERATION, ADAPTIVE_COMPLEX_JOINTS};
+    let previous = p.last_solve_velocity.replace(velocity).unwrap_or(velocity);
+    let dv = velocity.distance_squared(previous);
+    let limit = (ADAPTIVE_ACCELERATION * dt).powi(2);
+    if joints >= ADAPTIVE_COMPLEX_JOINTS || dv >= 4.0 * limit {
+        1
+    } else if dv >= limit {
+        speed.min(2)
+    } else {
+        speed
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn preview_adaptive_demand_promotes_fast_acceleration_and_mechanisms() {
+    use roblox_editor_core::mech::{ADAPTIVE_ACCELERATION, ADAPTIVE_COMPLEX_JOINTS};
+    let mut p = super::body::Persist::default();
+    let dt = 1.0 / 60.0;
+    let dv = Vec3::X * (ADAPTIVE_ACCELERATION * dt);
+    assert_eq!(demand(&mut p, Vec3::ZERO, dt, 0, 4), 4);
+    assert_eq!(demand(&mut p, 1.5 * dv, dt, 0, 4), 2);
+    assert_eq!(demand(&mut p, 4.0 * dv, dt, 0, 4), 1);
+    assert_eq!(demand(&mut p, 4.0 * dv, dt, ADAPTIVE_COMPLEX_JOINTS, 4), 1);
+    assert_eq!(demand(&mut p, 4.0 * dv, dt, 0, 1), 1);
 }
 
 /// The per-body arbiter Studio (STEP §3.3) and the proposal Studio (§3.5);

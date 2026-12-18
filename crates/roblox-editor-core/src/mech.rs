@@ -353,6 +353,9 @@ pub const SCRIPT_TIMEOUT_S: f32 = 10.0;
 pub const MAX_DISPATCH_ROUNDS: usize = 128; // chained signal fires handled per frame (> MAX_REENTRANCY = 80)
 
 // Physics
+// Preview estimates. Roblox documents the criteria but not the cutoffs.
+pub const ADAPTIVE_ACCELERATION: f32 = 2.0 * GRAVITY;
+pub const ADAPTIVE_COMPLEX_JOINTS: usize = 3;
 pub const GRAVITY: f32 = 196.2; // studs/s², Workspace.Gravity default
 pub const PART_DENSITY: f32 = 0.7; // Plastic, g/cm³ (PhysicalProperties)
 pub const PART_FRICTION: f32 = 0.3; // Plastic

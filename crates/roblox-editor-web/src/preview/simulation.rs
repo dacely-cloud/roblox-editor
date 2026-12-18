@@ -70,14 +70,22 @@ impl SimulationWorker {
         self.due - super::super::perf_now_ms()
     }
 
-    pub fn tick(&mut self, publish: bool) -> Result<Vec<u8>, JsValue> {
+    pub fn tick(&mut self) {
         if self.delay() > 0.0 {
-            return Ok(Vec::new());
+            return;
         }
         if self.delay() < -1000.0 * f64::from(MAX_FRAME_DT) {
             self.due = super::super::perf_now_ms();
         }
         self.due += 1000.0 / SIM_HZ;
-        Ok(self.simulation.tick(publish)?)
+        self.simulation.server();
+    }
+
+    pub fn simulate(&mut self, dt: f32) {
+        self.simulation.simulate(dt);
+    }
+
+    pub fn frame(&mut self, dt: f32) -> Result<Vec<u8>, JsValue> {
+        Ok(self.simulation.frame(dt)?)
     }
 }

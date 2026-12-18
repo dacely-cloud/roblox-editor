@@ -837,6 +837,7 @@ impl ClientSim {
             return StepResult::default();
         }
         let _sc = roblox_editor_core::bench::scope("pc_step");
+        p.preview_clock_enabled = server.preview_clock_enabled;
         p.step(cd, dt)
     }
 }

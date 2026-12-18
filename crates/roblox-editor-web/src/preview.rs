@@ -116,7 +116,11 @@ impl Preview {
     }
 
     pub fn controls(&self) -> Result<Vec<u8>, JsValue> {
-        self.player()?.controls()
+        let mut player = self.player()?;
+        if player.awaiting_draw {
+            return Ok(Vec::new());
+        }
+        player.controls()
     }
 
     pub fn play(&self, restart: bool) -> Result<(), JsValue> {
@@ -152,6 +156,7 @@ impl Preview {
 /// The game and its viewport, whichever thread and canvas they run on.
 struct Player {
     playback: Option<preview::Playback>,
+    awaiting_draw: bool,
     hooks: Hooks,
     render_quality: Option<(u8, u32)>,
     game: Game,
@@ -215,6 +220,7 @@ impl Player {
         game.keep_game_settings = false;
         Ok(Player {
             playback: None,
+            awaiting_draw: false,
             hooks,
             render_quality: None,
             game,
@@ -275,6 +281,7 @@ impl Player {
             self.started = Instant::now();
             self.last_frame = self.started;
         }
+        self.awaiting_draw = true;
         self.playback.get_or_insert_with(Default::default).apply(&mut self.game, bytes)?;
         self.context.request_repaint();
         Ok(self.game.is_playing())
@@ -385,6 +392,7 @@ impl Player {
         game.poll_assets();
         if game.is_playing() {
             if let Some(playback) = self.playback.as_mut() {
+                self.awaiting_draw = false;
                 playback.sample_keys(game, &self.context);
                 playback.draw_pose(game);
             } else {
@@ -425,7 +433,9 @@ impl Player {
                 self.last_report = now;
                 let _ = self.hooks.frame_present.call0(&JsValue::NULL);
             }
-            self.context.request_repaint();
+            if self.playback.is_none() {
+                self.context.request_repaint();
+            }
         }
         self.forward_output();
     }

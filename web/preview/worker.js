@@ -164,19 +164,6 @@ function playerWorker(simulationScript) {
   let bridge;
   let player;
   let visible = true;
-  let scheduled = false;
-  function draw() {
-    scheduled = false;
-    if (!visible) return;
-    player.tick();
-    bridge.controls();
-    schedule();
-  }
-  function schedule() {
-    if (scheduled || !player) return;
-    scheduled = true;
-    requestAnimationFrame(draw);
-  }
   const input = new Set(['resize', 'focus', 'pointer_moved', 'pointer_button', 'pointer_gone',
     'wheel', 'zoom', 'touch', 'key', 'text', 'erase', 'compose', 'commit', 'paste', 'copy', 'cut']);
   const actions = {
@@ -208,7 +195,6 @@ function playerWorker(simulationScript) {
         typing: (place, another) => post({type: 'typing', place, another}),
       }, search, touch);
       bridge = simulationBridge(player, module, touch, simulationScript, audio, post, SimulationWorker.request);
-      schedule();
       return renderer;
     },
     load: data => bridge.load(data),
@@ -224,7 +210,9 @@ function playerWorker(simulationScript) {
     visible(data) {
       visible = data.on;
       bridge.visible(data);
-      schedule();
+    },
+    async frame({time}) {
+      if (visible && await bridge.frame(time)) player.tick();
     },
   };
   self.onmessage = async ({data}) => {
@@ -238,7 +226,7 @@ function playerWorker(simulationScript) {
   };
   // Say first whether this browser can draw from a worker. The page keeps its canvas if not.
   function canDraw() {
-    if (typeof requestAnimationFrame !== 'function' || typeof OffscreenCanvas !== 'function') return false;
+    if (typeof OffscreenCanvas !== 'function') return false;
     const probe = new OffscreenCanvas(1, 1).getContext('webgl2');
     probe?.getExtension('WEBGL_lose_context')?.loseContext();
     return !!probe || !!navigator.gpu;
@@ -248,7 +236,7 @@ function playerWorker(simulationScript) {
 
 // Shared by the OffscreenCanvas renderer and browsers that draw on the page.
 function simulationBridge(player, module, mobile, simulationScript, audio, post, request) {
-  let quality, simulation, running, acknowledge = 0, visible = true;
+  let quality, simulation, running, pending, last, visible = true;
   let epoch = 0;
   let loaded, started, ready = false;
   function receive({data}) {
@@ -256,13 +244,17 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
     if (data.type === 'missing') return request(data.id);
     if (data.type !== 'pose') return post(data);
     if (!running || data.epoch !== epoch) return;
+    if (!data.initial && !pending) return;
     if (!player.present(data.bytes)) {
       actions.stop();
       post({type: 'stopped'});
       return;
     }
-    if (data.initial) started.resolve();
-    acknowledge++;
+    if (data.initial) { ready = true; started.resolve(); }
+    else {
+      pending.resolve(true);
+      pending = undefined;
+    }
   }
   async function load(data) {
     player.load(data.name, new Uint8Array(data.bytes), data.assetReplies);
@@ -300,6 +292,7 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
       if (running && !restart) return started.promise;
       if (running) actions.stop();
       running = true;
+      ready = false;
       started = Promise.withResolvers();
       simulation.postMessage({type: 'play', epoch: ++epoch});
       return started.promise;
@@ -307,7 +300,8 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
     stop() {
       running = false;
       started?.resolve();
-      acknowledge = 0;
+      pending?.resolve(false);
+      pending = last = undefined;
       simulation?.postMessage({type: 'stop'});
       player.stop();
       audio.stopAll();
@@ -321,14 +315,24 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
     gamepads({list}) { simulation?.postMessage({type: 'gamepads', list}); },
     visible({on}) {
       visible = on;
+      last = undefined;
       simulation?.postMessage({type: 'visible', on});
     },
-    controls() {
-      if (running && acknowledge) {
-        const bytes = player.controls();
-        simulation.postMessage({type: 'controls', bytes, epoch, acknowledge}, [bytes.buffer]);
-        acknowledge = 0;
+    frame(time) {
+      if (!running) return true;
+      if (!visible || pending || !ready) return false;
+      if (last === undefined) {
+        last = time;
+        return false;
       }
+      if (time <= last) return false;
+      const bytes = player.controls();
+      if (!bytes.length) return false;
+      const dt = (time - last) / 1000;
+      last = time;
+      pending = Promise.withResolvers();
+      simulation.postMessage({type: 'frame', bytes, dt, epoch}, [bytes.buffer]);
+      return pending.promise;
     },
     destroy() { simulation?.terminate(); },
   };
@@ -336,7 +340,7 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
 }
 
 // Lives in a separate Wasm instance. No canvas, requestAnimationFrame or
-// shared memory. A credit bounds the number of unconsumed journal deltas.
+// shared memory. The timer services only the server deadline.
 function simulationWorker() {
   self.window = self;
   self.Window = self.DedicatedWorkerGlobalScope;
@@ -345,7 +349,7 @@ function simulationWorker() {
   self.__rswAudio = audio;
   let pads = [];
   Object.defineProperty(navigator, 'getGamepads', {value: () => pads});
-  let simulation, timer, epoch, pending, visible = true, playing = false;
+  let simulation, timer, epoch, visible = true, playing = false;
   const wake = new MessageChannel();
   wake.port1.onmessage = () => { if (visible && playing) step(); };
   function schedule() {
@@ -357,11 +361,7 @@ function simulationWorker() {
     else timer = setTimeout(step, delay);
   }
   function step() {
-    const bytes = simulation.tick(pending < 2);
-    if (bytes.length) {
-      pending++;
-      postMessage({type: 'pose', epoch, bytes}, [bytes.buffer]);
-    }
+    simulation.tick();
     for (let id; (id = simulation.missing()) !== undefined;) postMessage({type: 'missing', id});
     schedule();
   }
@@ -376,16 +376,19 @@ function simulationWorker() {
       case 'play': {
         epoch = data.epoch;
         playing = true;
-        pending = 1;
         const bytes = simulation.play();
         postMessage({type: 'pose', epoch, bytes, initial: true}, [bytes.buffer]);
         schedule();
         break;
       }
-      case 'controls':
+      case 'frame':
         if (epoch === data.epoch && playing) {
           simulation.controls(data.bytes);
-          pending -= data.acknowledge;
+          const bytes = simulation.frame(data.dt);
+          postMessage({type: 'pose', epoch, bytes}, [bytes.buffer]);
+          simulation.simulate(data.dt);
+          // Service an expired server deadline while this pose is drawing.
+          if (visible) simulation.tick();
         }
         break;
       case 'stop':

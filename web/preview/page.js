@@ -316,6 +316,30 @@ async function backgroundPlayer(canvas, options) {
   return workerPlayer(canvas, options);
 }
 
+// Coalesce callbacks while the previous draw is busy. A callback's
+// timeline timestamp may already be a refresh behind when the worker
+// becomes free. Measure elapsed time at dispatch so the following frame
+// doesn't count the wait twice or get an artificially tiny delta.
+function scheduleFrames(draw, signal, failed) {
+  let pending = false, requested = false;
+  function pump() {
+    if (pending || !requested || signal.aborted || document.hidden) return;
+    requested = false;
+    pending = true;
+    draw(performance.now()).then(() => {
+      pending = false;
+      pump();
+    }, failed);
+  }
+  function frame() {
+    if (signal.aborted) return;
+    requested = true;
+    pump();
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+}
+
 // One attempt at backgroundPlayer. `on` hears what the game reports.
 function workerPlayer(canvas, {script, inline, wasm, decoder, decoders, desktop, touch, audio, on}) {
   if (!script || !drawsSafelyInWorkers(navigator) || typeof Worker !== 'function' || typeof canvas.transferControlToOffscreen !== 'function') return null;
@@ -366,6 +390,7 @@ function workerPlayer(canvas, {script, inline, wasm, decoder, decoders, desktop,
       canvas: surface, wasm, decoder, decoders, desktop, touch, search: location.search,
     }, [surface]);
     started = true;
+    scheduleFrames(time => call('frame', {time}), ended.signal, broke);
     const send = (name, ...args) => post({type: 'input', name, args});
     installPointerLock(canvas, (x, y) => post({type: 'turn', x, y}), () => post({type: 'unlocked'}), ended.signal);
     watchSize(canvas, send, ended.signal);

@@ -76,8 +76,12 @@ fn choose<T>(
 }
 
 pub fn configuration(failure: Arc<OnceLock<Unavailable>>) -> WgpuConfiguration {
+    #[cfg(target_os = "linux")]
+    egui_wgpu::winit::enable_present_thread();
     let mut options = roblox_editor_player::offscreen::wgpu_options(false);
-    options.surface.present_mode = PresentMode::AutoVsync;
+    options.surface.present_mode = PresentMode::AutoNoVsync;
+    // Allow the GPU to finish a present while the client prepares the next.
+    options.surface.desired_maximum_frame_latency = Some(2);
     let WgpuSetup::CreateNew(setup) = &mut options.wgpu_setup else {
         unreachable!("standalone player always creates a new GPU device")
     };

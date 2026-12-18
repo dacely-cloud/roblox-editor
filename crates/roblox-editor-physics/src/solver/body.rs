@@ -117,6 +117,7 @@ pub struct Persist {
     /// Level requests by slot, body.., and the previous ones,
     /// body.. (STEP §3.3).
     pub requests: [u8; 7],
+    pub last_solve_velocity: Option<Vec3>,
     pub prev_requests: [u8; 7],
     /// Debounce counter in ticks, body (STEP §3.5 / §3.6).
     pub debounce: i32,
@@ -181,6 +182,7 @@ impl Default for Persist {
             node_level: 1,
             pending: false,
             requests: [0; 7],
+            last_solve_velocity: None,
             prev_requests: [0; 7],
             debounce: 0,
             cond: 1.0,

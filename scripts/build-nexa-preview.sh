@@ -5,7 +5,7 @@ cd "$(dirname "$0")/.."
 export PATH="$HOME/.local/bin:$PATH"
 export CARGO_INCREMENTAL=0
 target=wasm32-unknown-unknown
-profile=web-fast
+profile=release-web
 target_dir="${CARGO_TARGET_DIR:-target}/$target/$profile"
 cargo rustc --locked --profile "$profile" --target "$target" -p roblox-editor-web \
   --bin roblox-editor-web --no-default-features --features preview -j "${CARGO_BUILD_JOBS:-6}" \

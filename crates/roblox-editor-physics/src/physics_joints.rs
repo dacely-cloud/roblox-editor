@@ -67,6 +67,8 @@ impl LiveJoint {
 #[derive(Default)]
 pub(super) struct JointReads {
     named: rustc_hash::FxHashMap<Ref, Named>,
+    // The explicit contact filters before adding seat and mechanical pairs.
+    masks: Option<((u64, usize, usize), HashSet<(u32, u32)>)>,
     /// A NoCollisionConstraint's Enabled, Part0 and Part1 (not yet checked to exist).
     no_collide: rustc_hash::FxHashMap<Ref, (bool, Option<Ref>, Option<Ref>)>,
 }
@@ -78,15 +80,18 @@ impl JointReads {
             doc::Marks::All => {
                 self.named.clear();
                 self.no_collide.clear();
+                self.masks = None;
             }
             doc::Marks::Some(ms) => {
-                if self.named.is_empty() && self.no_collide.is_empty() {
+                if self.named.is_empty() && self.no_collide.is_empty() && self.masks.is_none() {
                     return;
                 }
                 for m in ms {
                     let (doc::Mark::Prop(r, _) | doc::Mark::Tree(r)) = m;
                     self.named.remove(r);
-                    self.no_collide.remove(r);
+                    if self.no_collide.remove(r).is_some() || matches!(m, doc::Mark::Tree(_)) {
+                        self.masks = None;
+                    }
                 }
             }
         }
@@ -95,6 +100,7 @@ impl JointReads {
     pub(super) fn clear(&mut self) {
         self.named.clear();
         self.no_collide.clear();
+        self.masks = None;
     }
 }
 
@@ -215,9 +221,16 @@ impl Physics {
             return;
         }
         let Some(ws) = self.root_of(doc) else { return };
-        let cons: Vec<Ref> = self.joint_cons.iter().copied().collect();
+        // Pose-only marks cannot change Part0/Part1 or collider identities.
+        // Body rebuilds bump dyn_version. Tree and constraint edits invalidate
+        // the cached mask in JointReads::forget. Seats are always read live.
+        let stamp = (self.dyn_version, self.world.colliders.len(), self.joint_cons.len());
+        let cacheable = self.studio.as_ref().is_some_and(|sv| sv.preview_client.is_some());
+        let masks = self.joint_reads.masks.as_ref().filter(|(sig, _)| cacheable && *sig == stamp);
+        let reuse = masks.is_some();
+        let mut no_collide = masks.map(|(_, pairs)| pairs.clone()).unwrap_or_default();
+        let cons: Vec<Ref> = if reuse { Vec::new() } else { self.joint_cons.iter().copied().collect() };
         let mut keep: HashSet<Ref> = HashSet::default();
-        let mut no_collide: rustc_hash::FxHashSet<(u32, u32)> = Default::default();
         for r in cons {
             let Some(class) = doc.class_of(r) else {
                 self.joint_cons.remove(&r);
@@ -292,6 +305,9 @@ impl Physics {
                     self.live_joints.insert(r, LiveJoint { handle, bodies: (b0, b1), sig });
                 }
             }
+        }
+        if cacheable && !reuse {
+            self.joint_reads.masks = Some((stamp, no_collide.clone()));
         }
         if self.studio.is_some() {
             // A seated character and its vehicle form a single assembly in Studio
@@ -609,6 +625,9 @@ pub(super) struct SjCache {
     no_collide_pairs: Vec<Option<(u32, u32)>>,
     /// Indices read every frame (ends on a Humanoid's body, client-owned movers).
     volatile: Vec<usize>,
+    /// Both attachments belong to the same rigid Humanoid body. These
+    /// connectors have no solver row. Their masks survive pose changes.
+    rigid: Vec<bool>,
     /// Constraint / attachment / part → the indices whose description reads it.
     deps: HashMap<Ref, Vec<u32>>,
     /// Each constraint's own properties as last read (`studio_desc_kept`), dropped
@@ -672,6 +691,9 @@ impl Physics {
             .chain(self.ropes.iter())
             .chain(self.movers.keys())
             .copied()
+            // apply_joints has already installed these collision masks.
+            // A NoCollisionConstraint never supplies a solver connector.
+            .filter(|r| !self.preview_clock_enabled || !self.joint_reads.no_collide.contains_key(r))
             .filter(|r| seen.insert(*r))
             .collect();
         // A networked client simulates only its character and what its server gave it;
@@ -705,7 +727,12 @@ impl Physics {
         // Drop constraints/movers outside Workspace up front (O(depth * |seen|))
         // so off-Workspace items never trigger a Workspace walk or order rebuild.
         let before = refs.len();
-        refs.retain(|&r| doc.is_ancestor(ws, r));
+        // Membership in Workspace cannot change on pose-only frames.
+        let stable_tree = self.preview_clock_enabled && matches!(&marks, doc::Marks::Some(ms)
+            if !ms.iter().any(|m| matches!(m, doc::Mark::Tree(_))));
+        if !stable_tree || !self.sj_cache.as_ref().is_some_and(|c| c.known == seen) {
+            refs.retain(|&r| doc.is_ancestor(ws, r));
+        }
         if refs.len() < before {
             let inside: HashSet<Ref> = refs.iter().copied().collect();
             let outside = |r: &Ref| seen.contains(r) && !inside.contains(r);
@@ -759,7 +786,12 @@ impl Physics {
             (Some(c), doc::Marks::Some(ms)) => {
                 let mut rebound = false;
                 for mark in ms {
-                    let doc::Mark::Prop(r, key) = mark else { continue };
+                    let doc::Mark::Prop(r, key) = mark else {
+                        if let doc::Mark::Tree(r) = mark {
+                            rebound |= self.preview_clock_enabled && c.deps.contains_key(r);
+                        }
+                        continue;
+                    };
                     if matches!(key.as_str(), "Attachment0" | "Attachment1" | "Part0" | "Part1") && c.known.contains(r) {
                         // Rebinding changes reverse dependencies as well as the frame.
                         rebound = true;
@@ -798,11 +830,15 @@ impl Physics {
                         doc::Mark::Prop(r, _) | doc::Mark::Tree(r) => *r,
                     };
                     if let Some(v) = c.deps.get(&r) {
-                        d.extend(v.iter().map(|&i| i as usize));
-                        // A mark on the constraint itself: its own properties again.
-                        for &i in v {
-                            if c.refs[i as usize] == r {
-                                c.kept[i as usize] = None;
+                        let pose_only = matches!(m, doc::Mark::Prop(_, k) if matches!(k.as_str(), "CFrame" | "Transform"));
+                        for &index in v {
+                            let i = index as usize;
+                            if pose_only && c.rigid[i] {
+                                continue;
+                            }
+                            d.push(i);
+                            if c.refs[i] == r {
+                                c.kept[i] = None;
                             }
                         }
                     }
@@ -830,12 +866,24 @@ impl Physics {
                     descs: Vec::with_capacity(refs.len()),
                     no_collide_pairs: Vec::with_capacity(refs.len()),
                     volatile: Vec::new(),
+                    rigid: Vec::with_capacity(refs.len()),
                     deps: HashMap::default(),
                     kept: Vec::with_capacity(refs.len()),
                 };
                 for (i, &r) in refs.iter().enumerate() {
                     let mut kept = None;
                     c.descs.push(self.studio_desc_of(doc, ws, r, &mut kept));
+                    let rigid = kept.as_ref().and_then(|k| {
+                        if !self.studio.as_ref().is_some_and(|sv| sv.preview_client.is_some()) || c.descs[i].is_some()
+                            || !doc.class_of(r).is_some_and(|cl| matches!(cl.as_str(), "AnimationConstraint" | "BallSocketConstraint"))
+                        {
+                            return None;
+                        }
+                        let a = attachment_part(doc, k.a0?)?;
+                        let b = attachment_part(doc, k.a1?)?;
+                        self.same_rig_body(a, b).then_some([a, b])
+                    });
+                    c.rigid.push(rigid.is_some());
                     c.kept.push(kept);
                     c.no_collide_pairs.push(self.studio_no_collide_pair(doc, ws, r));
                     let mut dep = vec![r];
@@ -857,7 +905,10 @@ impl Physics {
                         dep.push(p);
                         live |= self.hums.desc_remap.contains_key(&p) || self.humanoid_body_of(p).is_some();
                     }
-                    if live {
+                    // dyn_version changes whenever a Humanoid joins or leaves
+                    // the solver. Attachment rebinds and tree changes rebuild
+                    // reverse dependencies, even on a shared body.
+                    if live && rigid.is_none() {
                         c.volatile.push(i);
                     }
                     for d in dep {
@@ -936,6 +987,16 @@ impl Physics {
         }
         c.sig = sig;
         self.sj_cache = Some(c);
+    }
+
+    fn same_rig_body(&self, a: Ref, b: Ref) -> bool {
+        let model = |part| {
+            if self.parts.contains_key(&part) || self.hums.desc_remap.contains_key(&part) {
+                return None;
+            }
+            self.hums.of_part.get(&part)
+        };
+        model(a).is_some_and(|m| Some(m) == model(b) && self.hums.by_model.contains_key(m))
     }
 
     /// Collider pair (lower index first) whose collisions are disabled by an enabled
@@ -1949,6 +2010,9 @@ mod tests {
         } else {
             Physics::new(&mut doc)
         };
+        if !prediction {
+            p.preview_partition(false, None, |_| false);
+        }
         p.skip.extend([root, head]);
         p.refresh(vec![root, head]);
         p.sync(&mut doc);
@@ -1971,6 +2035,8 @@ mod tests {
                 }
             }
         };
+        check(&mut doc, false);
+        doc.set_prop_live(head, "CFrame".into(), CFrame::new(Vector3::new(0.0, 22.1, 0.0), CFrame::identity().orientation).into());
         check(&mut doc, false);
         for endpoint in [ext, b] {
             for joint in joints {
@@ -2071,6 +2137,26 @@ mod tests {
         doc.set_prop_live(filter, "Enabled".into(), false.into());
         refresh(&mut p, &mut doc);
         assert!(p.studio.as_ref().unwrap().contacts.no_collide.is_empty());
+    }
+
+    #[test]
+    fn preview_contact_masks_follow_edits_between_clocks() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let a = doc.dom.insert(ws, part("A", Vec3::Y * 10.0, false));
+        let b = doc.dom.insert(ws, part("B", Vec3::Y * 20.0, false));
+        let filter = doc.dom.insert(ws, InstanceBuilder::new("NoCollisionConstraint")
+            .with_property("Part0", a)
+            .with_property("Part1", b));
+        let mut physics = Physics::new(&mut doc);
+        for enabled in [true, false, true] {
+            doc.set_prop_live(filter, "Enabled".into(), enabled.into());
+            for client in [false, true] {
+                physics.preview_partition(client, None, |part| part == a);
+                physics.step(&mut doc, 1.0 / 60.0);
+                assert_eq!(physics.studio.as_ref().unwrap().contacts.no_collide.len(), usize::from(enabled));
+            }
+        }
     }
 
     #[test]

@@ -1751,6 +1751,8 @@ pub struct Physics {
     joints: HashMap<Ref, (Ref, Ref)>,
     adj: HashMap<Ref, Vec<Ref>>,
     collector: Collector,
+    preview_clock_enabled: bool,
+    preview_clock: (f32, u64, u64),
     accum: f32,
     /// Parts the physics leaves alone (the character's own parts).
     pub skip: HashSet<Ref>,
@@ -2207,6 +2209,8 @@ impl Physics {
             joints: HashMap::default(),
             adj: HashMap::default(),
             collector: Collector::default(),
+            preview_clock_enabled: false,
+            preview_clock: Default::default(),
             accum: 0.0,
             skip: HashSet::default(),
             dead_parts: HashSet::default(),
@@ -2562,6 +2566,8 @@ impl Physics {
             joints: HashMap::default(),
             adj: HashMap::default(),
             collector: Collector::default(),
+            preview_clock_enabled: false,
+            preview_clock: Default::default(),
             accum: 0.0,
             skip: HashSet::default(),
             dead_parts: HashSet::default(),
@@ -6309,6 +6315,33 @@ impl Physics {
         }
     }
 
+    /// Keep separate fractional worldstep debt and adaptive phases. The bodies,
+    /// collision geometry and contact cache survive a change of owner.
+    pub fn preview_partition(&mut self, client: bool, character: Option<Ref>, owns: impl Fn(Ref) -> bool) {
+        self.preview_clock_enabled = true;
+        let Some(sv) = self.studio.as_mut() else { return };
+        if sv.preview_client.unwrap_or(false) != client {
+            std::mem::swap(&mut self.accum, &mut self.preview_clock.0);
+            std::mem::swap(&mut self.steps, &mut self.preview_clock.1);
+            std::mem::swap(&mut sv.ticks, &mut self.preview_clock.2);
+        }
+        sv.preview_client = Some(client);
+        sv.preview_owned.clear();
+        sv.preview_owned.extend(self.link.proxy_bodies());
+        for a in self.asms.values() {
+            if owns(a.root) {
+                sv.preview_owned.insert(a.body);
+            }
+        }
+        if let Some(h) = character.and_then(|m| self.hums.by_model.get(&m)) {
+            sv.preview_owned.insert(h.body);
+        }
+    }
+
+    pub fn preview_owned(&self, part: Ref) -> bool {
+        self.studio.as_ref().is_some_and(|sv| self.body_of(part).is_some_and(|h| sv.preview_owned.contains(&h)))
+    }
+
     pub fn step(&mut self, doc: &mut Document, dt: f32) -> StepResult {
         let solve = roblox_editor_core::bench::scope("physics_solve");
         let frame = self.prepare_frame(doc, dt);
@@ -6503,7 +6536,11 @@ impl Physics {
         // ticks instead ran 3 then 5, and a character walking at the
         // arbiter's level 2 then showed 1 and 3 solves where Studio shows 2
         // and 2.
-        let due = h * 1e-3;
+        let due = if self.preview_clock_enabled {
+            h * (1.0 - 1e-3)
+        } else {
+            h * 1e-3
+        };
         let stepped = self.accum > due;
         self.snapshot_controllers_and_sensors(doc);
         self.hums.frame_start = true;
@@ -6576,6 +6613,9 @@ impl Physics {
         drop(touched);
         let mut same = 0u64;
         for a in self.asms.values_mut() {
+            if self.studio.as_ref().is_some_and(|sv| sv.preview_held(a.body)) {
+                continue;
+            }
             let Some(b) = self.world.bodies.get(a.body) else {
                 continue;
             };
@@ -9556,6 +9596,39 @@ mod tests {
         assert_eq!(physics.steps, 16);
         assert_eq!(pos_of(&doc, cube).x, 8.5);
         assert!((vel_of(&physics, cube).y - before * 2.75).abs() < 1e-5);
+    }
+
+    #[test]
+    fn preview_worldsteps_partition_owners_and_keep_fractional_time() {
+        let (mut doc, mut physics) = hum_world(vec![
+            part("Mine", Vec3::Y * 100.0, false),
+            part("Theirs", Vec3::Y * 200.0, false),
+        ]);
+        let ws = doc.workspace().unwrap();
+        let mine = doc.find_named(ws, "Mine").unwrap();
+        let theirs = doc.find_named(ws, "Theirs").unwrap();
+        let h = 1.0 / mech::PHYSICS_HZ;
+        physics.preview_partition(true, None, |r| r == mine);
+        physics.step(&mut doc, h * 0.5);
+        assert_eq!(physics.steps, 0);
+        physics.preview_partition(false, None, |r| r == mine);
+        physics.step(&mut doc, 4.0 * h);
+        assert_eq!(physics.steps, 4);
+        assert_eq!(pos_of(&doc, mine).y, 100.0);
+        let remote = pos_of(&doc, theirs).y;
+        assert!(remote < 200.0);
+        physics.preview_partition(true, None, |r| r == mine);
+        physics.step(&mut doc, h * 0.5);
+        assert_eq!(physics.steps, 1);
+        assert!(pos_of(&doc, mine).y < 100.0);
+        assert_eq!(pos_of(&doc, theirs).y, remote);
+        let local = pos_of(&doc, mine).y;
+        physics.preview_partition(true, None, |r| r == theirs);
+        physics.step(&mut doc, h * 4.0);
+        assert!(physics.preview_owned(theirs));
+        assert!(!physics.preview_owned(mine));
+        assert!(pos_of(&doc, theirs).y < remote);
+        assert_eq!(pos_of(&doc, mine).y, local);
     }
 
     #[test]

@@ -1,6 +1,8 @@
 {
  "version": 1,
  "values": [
+  {"group":"physics","name":"Adaptive acceleration for 120 Hz (double for 240 Hz)","value":392.4,"unit":"studs/s²","source":"fork estimate"},
+  {"group":"physics","name":"Adaptive mechanism joint count for 240 Hz","value":3,"unit":"joints","source":"fork estimate"},
   {"group":"networking","name":"Player transport ping sample interval","value":0.5,"unit":"s","source":"Studio 0.750"},
   {"group":"characters","name":"Spawn point with no SpawnLocation (height)","value":100,"unit":"studs","source":"Studio 0.747 (REE server.luau Place, loopback/character_r15)"},
   {"group":"characters","name":"Spawned character's lift above its spawn point","value":0.01,"unit":"studs","source":"Studio 0.747 (REE server.luau Place)"},

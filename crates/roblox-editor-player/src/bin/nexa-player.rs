@@ -436,13 +436,17 @@ impl eframe::App for Preview {
         self.controls(ui);
         let now = Instant::now();
         let dt = now.duration_since(self.last_frame).as_secs_f32();
-        self.last_frame = now;
+        if ui.ctx().current_pass_index() == 0 {
+            self.last_frame = now;
+        }
         let game = &mut self.game;
         game.frame_no += 1;
         game.poll_assets();
         if game.is_playing() {
             if let Some(simulation) = self.simulation.as_mut() {
-                simulation.frame(game, &self.context);
+                if ui.ctx().current_pass_index() == 0 {
+                    simulation.frame(game, &self.context, dt);
+                }
             } else {
                 game.play_tick(&self.context, game.play_step(dt), &mut (), true, false);
             }
@@ -462,9 +466,12 @@ impl eframe::App for Preview {
             // egui subtracts predicted_dt from request_repaint_after. Ask
             // winit to wake at our deadline, allowing input while waiting.
             let predicted = self.context.input(|i| i.predicted_dt);
-            self.context.request_repaint_after(
-                self.pacing.remaining(Instant::now()) + std::time::Duration::from_secs_f32(predicted),
-            );
+            let remaining = self.pacing.remaining(Instant::now());
+            if remaining.is_zero() {
+                self.context.request_repaint();
+            } else {
+                self.context.request_repaint_after(remaining + std::time::Duration::from_secs_f32(predicted));
+            }
         }
     }
 
