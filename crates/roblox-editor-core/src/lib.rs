@@ -78,6 +78,7 @@ pub mod editable_source;
 pub mod attachment;
 pub mod authority;
 pub mod game_settings;
+pub mod graphics_quality;
 pub mod experience_security;
 pub mod mobile_layout;
 pub mod roblox_editor_settings;

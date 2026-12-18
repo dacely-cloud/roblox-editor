@@ -1663,9 +1663,9 @@ mod gpu_tests {
         let desc = wgpu::DeviceDescriptor { required_limits: limits, ..Default::default() };
         let (device, _queue) = pollster::block_on(adapter.request_device(&desc)).unwrap();
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        // All distinct, so not indexed: 2048 * 64 bytes is twice the limit.
+        // All distinct, so not indexed: 2048 * 68 bytes is over twice the limit.
         let verts: Vec<Vertex> = (0..2048)
-            .map(|i| Vertex { pos: [i as f32, 0.0, 0.0], normal: [0.0, 1.0, 0.0], uv: [0.0; 2], projection: [0.0; 4], color: [0.0; 4] })
+            .map(|i| Vertex { pos: [i as f32, 0.0, 0.0], normal: [0.0, 1.0, 0.0], uv: [0.0; 2], projection: [0.0; 4], color: [0.0; 4], tangent: [0; 4] })
             .collect();
         let big = Mesh::upload(&device, "loaded mesh", &verts, wgpu::BufferUsages::VERTEX, None);
         let small = Mesh::upload(&device, "loaded mesh", &verts[..96], wgpu::BufferUsages::VERTEX, None);
@@ -2247,6 +2247,95 @@ mod cull_tests {
         assert!(stats.shadow_casters >= 1, "{stats:?}");
     }
 
+    /// GPU skinning turns each corner's tangent with its bones (and keeps
+    /// the handedness) as it does the normal, writing whole 68-byte
+    /// vertices: a quarter turn about Y takes U's +X to -Z.
+    #[test]
+    fn gpu_skinning_turns_the_tangent_with_the_normal() {
+        let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((_r, rs, _block)) = setup() else {
+            eprintln!("no GPU adapter here: skipped");
+            return;
+        };
+        let (device, queue) = (&rs.device, &rs.queue);
+        let positions = vec![Vec3::ZERO, Vec3::new(0.5, 0.0, 0.0), Vec3::new(0.0, 0.5, 0.0)];
+        let normals = vec![Vec3::Z; 3];
+        let uvs: Vec<glam::Vec2> = positions.iter().map(|p| p.truncate()).collect();
+        let base = crate::skin::Base {
+            positions: positions.clone(),
+            normals: normals.clone(),
+            uvs: uvs.clone(),
+            colors: Vec::new(),
+            extent: Vec3::ONE,
+            center: Vec3::ZERO,
+            skin: roblox_editor_core::mesh::Skin {
+                bones: Vec::new(),
+                corner_bones: vec![[0; 4]; 3],
+                corner_weights: vec![[1.0, 0.0, 0.0, 0.0]; 3],
+                corner_vertex: vec![0, 1, 2],
+                vertex_bones: Vec::new(),
+                vertex_weights: Vec::new(),
+            },
+            firsts: vec![0, 1, 2],
+            corner_unique: vec![0, 1, 2],
+            facs: None,
+            whole: true,
+        };
+        let verts = roblox_editor_core::vertex::corners(&positions, &normals, &uvs, &[], &[]);
+        assert_eq!(verts[1].tangent, [127, 0, 0, 127]);
+        let vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("skin test"),
+            contents: bytemuck::cast_slice(&verts),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        });
+        let mut skin = crate::skin_gpu::SkinGpu::new(device, true);
+        let turn = [Xform { pos: Vec3::ZERO, rot: glam::Mat3::from_rotation_y(std::f32::consts::FRAC_PI_2) }];
+        let req = crate::skin_gpu::Request { key: "skin test", base: &base, palette: &turn, scale: Vec3::ONE, origin: Vec3::ZERO };
+        skin.queue(device, queue, 0, &vbuf, &req);
+        let size = (verts.len() * std::mem::size_of::<Vertex>()) as u64;
+        let read = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("skin test read"),
+            size,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        skin.encode(&mut encoder);
+        encoder.copy_buffer_to_buffer(&vbuf, 0, &read, 0, size);
+        queue.submit([encoder.finish()]);
+        read.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        let mapped = read.slice(..).get_mapped_range().expect("skin test buffer mapped");
+        let out: Vec<Vertex> = bytemuck::pod_collect_to_vec(&mapped);
+        let close = |a: [f32; 3], b: Vec3| (Vec3::from(a) - b).length() < 1e-3;
+        assert!(close(out[1].pos, Vec3::new(0.0, 0.0, -0.5)), "{:?}", out[1]);
+        assert!(close(out[1].normal, Vec3::X), "{:?}", out[1]);
+        assert_eq!(out[1].tangent, [0, 0, -127, 127], "{:?}", out[1]);
+        assert_eq!((out[1].uv, out[2].uv), (verts[1].uv, verts[2].uv));
+    }
+
+    /// A shot's statistics count the still parts drawn into the sun's
+    /// cascades as shadow casters, on the frame that redraws the cascades
+    /// and on the next, which reuses them.
+    #[test]
+    fn shot_stats_count_still_shadow_casters() {
+        let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((mut r, rs, block)) = setup() else {
+            eprintln!("no GPU adapter here: skipped");
+            return;
+        };
+        let cam = Vec3::new(0.0, 5.0, 30.0);
+        let dir = (Vec3::ZERO - cam).normalize();
+        r.set_item(Ref::new(), vec![part(block, MeshKind::Block, Vec3::new(0.0, -0.5, 0.0), Vec3::new(200.0, 1.0, 200.0))]);
+        r.set_item(Ref::new(), vec![part(block, MeshKind::Block, Vec3::new(0.0, 6.0, 0.0), Vec3::new(10.0, 2.0, 10.0))]);
+        for frame in 0..2 {
+            draw(&mut r, &rs, cam, dir);
+            let shot = r.shot_stats(Some(21));
+            assert!(shot.shadow_casters >= 1, "frame {frame}: {shot:?} {:?}", r.stats);
+            assert!(shot.draw_calls >= 1 && shot.triangles >= 12, "frame {frame}: {shot:?}");
+        }
+    }
+
     /// Culling is decided on the frame's own camera: a part behind a wall,
     /// or out of view, is drawn in the very frame the camera moves to see it.
     #[test]
@@ -2666,6 +2755,25 @@ pub struct RenderStats {
     /// Moving instances drawn into the sun cascades redrawn this frame.
     pub shadow_casters: usize,
     pub rebuilds: u64,
+    /// Triangles the main view drew (Stats.SceneTriangleCount).
+    pub triangles: u64,
+}
+
+/// What one picture cost to draw, for `--nexa-shot` / `--nexa-views`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShotStats {
+    pub quality: Option<u8>,
+    pub draw_calls: usize,
+    pub drawn_instances: usize,
+    pub triangles: u64,
+    /// Instances in the sun's shadow maps the picture is shadowed by,
+    /// moving and still, summed over the cascades (one in two cascades
+    /// counts twice), whichever frame drew them.
+    pub shadow_casters: usize,
+    /// Part textures, MiB.
+    pub texture_mib: f64,
+    /// Material arrays, MiB.
+    pub material_mib: f64,
 }
 
 /// A small, stable depth nudge per part so exactly coplanar faces of two
@@ -3006,6 +3114,7 @@ fn water_chunk_buffer(device: &wgpu::Device, m: &roblox_editor_core::terrain::Ma
                 projection: [a, b, c, 1.0],
                 uv: tri_uvs[k],
                 color: [0.0; 4],
+                tangent: [0; 4],
             });
         }
     }
@@ -3985,7 +4094,7 @@ fn post_float_formats(device: &wgpu::Device) -> (wgpu::TextureFormat, wgpu::Text
 }
 
 const PART_VERTEX_ATTRS: &[wgpu::VertexAttribute] =
-    &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 8 => Float32x2, 12 => Float32x4, 11 => Float32x4];
+    &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 8 => Float32x2, 12 => Float32x4, 11 => Float32x4, 14 => Snorm8x4];
 const PART_INSTANCE_ATTRS: &[wgpu::VertexAttribute] = &wgpu::vertex_attr_array![
     2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4,
     7 => Float32x4, 9 => Float32x4, 10 => Float32x4, 13 => Float32x4
@@ -5040,7 +5149,7 @@ fn opaque_part_pipeline_inner(
     let vertex_layout = wgpu::VertexBufferLayout {
         array_stride: std::mem::size_of::<Vertex>() as u64,
         step_mode: wgpu::VertexStepMode::Vertex,
-        attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 8 => Float32x2, 12 => Float32x4, 11 => Float32x4],
+        attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 8 => Float32x2, 12 => Float32x4, 11 => Float32x4, 14 => Snorm8x4],
     };
     let instance_layout = wgpu::VertexBufferLayout {
         array_stride: std::mem::size_of::<InstanceRaw>() as u64,
@@ -5435,6 +5544,14 @@ pub struct Renderer {
     /// passes without invalidating the cached shadow cascades of the focused
     /// window.
     preserve_shadow_cache: bool,
+    /// Per sun cascade, the instances drawn into the shadow map it holds,
+    /// still and moving: a frame that redraws no cascade is shadowed by
+    /// them all the same (ShotStats::shadow_casters). A cascade taken from
+    /// the still-caster cache keeps the still count it last had. Kept with
+    /// the maps while sun shadows are off (`sun_shadowed`).
+    sun_casters: [[usize; 2]; crate::sun_shadow::CASCADES],
+    /// Whether the last frame drew sun shadows.
+    sun_shadowed: bool,
     cull_scratch: CullScratch,
 }
 
@@ -6039,7 +6156,7 @@ impl Renderer {
         let vertex_layout = wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<Vertex>() as u64,
             step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 8 => Float32x2, 12 => Float32x4, 11 => Float32x4],
+            attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 8 => Float32x2, 12 => Float32x4, 11 => Float32x4, 14 => Snorm8x4],
         };
         let instance_layout = wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<InstanceRaw>() as u64,
@@ -6484,6 +6601,8 @@ impl Renderer {
             texture_id: None,
             extra_viewports: HashMap::new(),
             preserve_shadow_cache: false,
+            sun_casters: [[0; 2]; crate::sun_shadow::CASCADES],
+            sun_shadowed: false,
             cull_scratch: CullScratch::default(),
         };
         r.add_texture(device, queue, 1, 1, &[255, 255, 255, 255]);
@@ -6817,6 +6936,26 @@ impl Renderer {
         self.add_texture_surface(device, queue, width, height, rgba, mask, None)
     }
 
+    /// The largest side a part texture is uploaded at now: lower on
+    /// low-VRAM GPUs, after an out-of-memory event, and as part textures
+    /// fill their VRAM budget. Larger pictures drop their top mip levels.
+    pub fn texture_max_dim(&self) -> u32 {
+        let mut max_dim = self.caps.initial_texture_max_dim();
+        if crate::gpu_health::oom_seen() {
+            max_dim = max_dim.min(128);
+        }
+        if !self.textures.is_empty() && self.texture_vram_budget < usize::MAX {
+            let used = self.texture_vram_bytes;
+            let budget = self.texture_vram_budget.max(1);
+            if used.saturating_mul(5) >= budget.saturating_mul(4) {
+                max_dim = max_dim.min(128);
+            } else if used.saturating_mul(2) >= budget {
+                max_dim = max_dim.min(256);
+            }
+        }
+        max_dim
+    }
+
     pub fn add_texture_surface(
         &mut self, device: &wgpu::Device, queue: &wgpu::Queue,
         width: u32, height: u32, rgba: &[u8],
@@ -6839,21 +6978,7 @@ impl Renderer {
             }
             return fallback_slot;
         }
-        // Step down maximum uploaded texture dimension on low-VRAM GPUs, after
-        // an OOM event, and progressively as part texture memory fills the budget.
-        let mut max_dim = self.caps.initial_texture_max_dim();
-        if crate::gpu_health::oom_seen() {
-            max_dim = max_dim.min(128);
-        }
-        if !self.textures.is_empty() && self.texture_vram_budget < usize::MAX {
-            let used = self.texture_vram_bytes;
-            let budget = self.texture_vram_budget.max(1);
-            if used.saturating_mul(5) >= budget.saturating_mul(4) {
-                max_dim = max_dim.min(128);
-            } else if used.saturating_mul(2) >= budget {
-                max_dim = max_dim.min(256);
-            }
-        }
+        let max_dim = self.texture_max_dim();
         let (sw0, sh0, sp) = surface.unwrap_or((1, 1, &[128, 128, 255, 0]));
         let (sw0, sh0) = (sw0.max(1), sh0.max(1));
         let s_full_levels = mip_levels(sw0, sh0);
@@ -7566,16 +7691,35 @@ impl Renderer {
         self.terrain_water_chunks.values().map(|c| c.bytes).sum()
     }
 
+    /// GPU bytes of the material arrays: albedo (RGBA8) + surface (RGBA8) +
+    /// emission (RG8) = 10 B a texel, × 4/3 for the mips.
+    fn material_bytes(&self) -> usize {
+        let (size, capacity) = (self.materials.size as usize, self.materials.capacity as usize);
+        size * size * 10 * 4 / 3 * capacity
+    }
+
+    /// The last frame's cost, for a shot's report.
+    pub fn shot_stats(&self, quality: Option<u8>) -> ShotStats {
+        const MIB: f64 = 1024.0 * 1024.0;
+        ShotStats {
+            quality,
+            draw_calls: self.stats.draw_calls,
+            drawn_instances: self.stats.drawn_instances,
+            triangles: self.stats.triangles,
+            shadow_casters: if self.sun_shadowed { self.sun_casters.iter().flatten().sum() } else { 0 },
+            texture_mib: self.texture_vram_bytes as f64 / MIB,
+            material_mib: self.material_bytes() as f64 / MIB,
+        }
+    }
+
     /// Compact one-line breakdown of GPU & CPU render buffers (in MiB) for
     /// mobile/iOS Jetsam memory diagnostics.
     pub fn memory_summary(&self) -> String {
         let part_tex_mib = self.texture_vram_bytes >> 20;
         let part_tex_cnt = self.textures.len();
-        // MaterialArrays: albedo (RGBA8) + surface (RGBA8) + emission (RG8) = 10 B/texel * ~4/3 mips.
         let mat_size = self.materials.size as u64;
         let mat_cap = self.materials.capacity as u64;
-        let mat_bytes = mat_size * mat_size * 10 * 4 / 3 * mat_cap;
-        let mat_mib = mat_bytes >> 20;
+        let mat_mib = self.material_bytes() >> 20;
         let mat_layers = self.materials.layers.len();
         let mat_held = crate::matpack::held_count();
 
@@ -9974,6 +10118,7 @@ impl Renderer {
         } else {
             if !preserve_shadow_cache {
                 self.sun.forget();
+                self.sun_casters = [[0; 2]; crate::sun_shadow::CASCADES];
             }
             [false; crate::sun_shadow::CASCADES]
         };
@@ -10184,6 +10329,7 @@ impl Renderer {
             self.sun.clear_atlas_if_needed(&mut encoder);
         }
         let r_scope = roblox_editor_core::bench::scope("r_sun_encode");
+        let mut sun_casters = self.sun_casters;
         for (ci, cascade) in frame.sun_cascades.iter().enumerate() {
             if !sun_due[ci] {
                 continue;
@@ -10219,13 +10365,14 @@ impl Renderer {
             moving_ranges.extend(moving(&shadow_opaque, shadow_only_base));
             let mut moving_cutout_ranges = moving(&dyn_cutout, dyn_opaque.len() as u32);
             moving_cutout_ranges.extend(moving(&shadow_cutout, shadow_only_base + shadow_opaque.len() as u32));
-            stats.shadow_casters += moving_ranges
+            let moving_casters = moving_ranges
                 .iter()
                 .chain(&moving_cutout_ranges)
                 .chain(&blend_cast_runs)
                 .chain(&blend_cast_cutout_runs)
                 .map(|r| (r.2 - r.1) as usize)
                 .sum::<usize>();
+            stats.shadow_casters += moving_casters;
             let max_shadow = self.shadow_tex.width().min(self.caps.limits.max_texture_dimension_2d.max(1));
             let side = self.sun.tile_side(cascade.tile).min(max_shadow);
             // Small casters are trimmed by their distance from the camera. For
@@ -10289,7 +10436,10 @@ impl Renderer {
                         _ => dst.push((b.key, b.start, b.start + n)),
                     }
                 }
+                let still = shadow_ranges.iter().chain(&shadow_cutout_ranges).map(|r| (r.2 - r.1) as usize).sum::<usize>();
+                sun_casters[ci][0] = still;
             }
+            sun_casters[ci][1] = moving_casters;
             let depth_pass = |encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, label: &str, clear: bool| {
                 let mut pass = encoder
                     .begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -10545,6 +10695,8 @@ impl Renderer {
             self.sun.blur_from(&mut encoder, cascade, ci, blur_bg);
             crate::gpu_timing::mark(&mut encoder, "gpu: sun blur");
         }
+        self.sun_casters = sun_casters;
+        self.sun_shadowed = frame.shadows;
         crate::gpu_timing::mark(&mut encoder, "gpu: sun shadows");
         drop(r_scope);
         let r_scope = roblox_editor_core::bench::scope("r_scene_encode");
@@ -12120,8 +12272,10 @@ impl Renderer {
         } else {
             crate::render_thread::finish(queue, vec![encoder], after);
         }
-        self.stats = stats;
         roblox_editor_core::bench::perf::end_frame(svc_t0.elapsed().as_secs_f64(), 0.0);
+        stats.triangles = roblox_editor_core::bench::perf::frame().n[roblox_editor_core::bench::perf::SCENE + 1];
+        self.stats = stats;
+        roblox_editor_core::bench::perf::set_texture_bytes((self.texture_vram_bytes + self.material_bytes()) as u64);
         draw_top::end_frame();
         self.texture_id
     }
@@ -12651,6 +12805,7 @@ impl Renderer {
             return false;
         }
         let projection = if m.storage { [0.0; 4] } else { projection };
+        let tangents = roblox_editor_core::vertex::tangents(positions, normals, uvs);
         let verts: Vec<Vertex> = positions
             .iter()
             .zip(normals)
@@ -12661,6 +12816,7 @@ impl Renderer {
                 projection,
                 uv: uvs.get(i).map(|u| u.to_array()).unwrap_or([0.0, 0.0]),
                 color: colors.get(i).map(|c| c.to_array()).unwrap_or([0.0; 4]),
+                tangent: tangents.get(i).copied().unwrap_or([0; 4]),
             })
             .collect();
         let Some(verts) = m.contents(&verts) else { return false };
@@ -12770,6 +12926,9 @@ impl Renderer {
                         projection: [0.0; 4],
                         uv: uvs.get(i).map(|u| u.to_array()).unwrap_or([0.0, 0.0]),
                         color: colors.get(i).map(|c| c.to_array()).unwrap_or([0.0; 4]),
+                        // (a pose deformed on the CPU, written every frame:
+                        // no tangents, the shader derives the frame)
+                        tangent: [0; 4],
                     })
                     .collect();
                 if m.count == 0 {
@@ -13877,6 +14036,7 @@ impl MeshBuilder {
                 uv: box_uv(p, fnorm),
                 projection: [0.0; 4],
                 color: [0.0; 4],
+                tangent: [0; 4],
             });
         }
     }

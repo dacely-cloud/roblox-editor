@@ -784,6 +784,9 @@ struct PartIn {
     @location(10) emissive: vec4<f32>, // SurfaceAppearance EmissiveTint^2 x EmissiveStrength
     @location(11) vcol: vec4<f32>,     // per-vertex colour (sRGB; a 0 = the part's Color): a 1 union child colours, a in [-2, -1] mesh vertex colours (alpha -a - 1)
     @location(13) tint: vec4<f32>,     // SurfaceAppearance.Color (sRGB, 0..1), w 1 = drawn with a SurfaceAppearance
+//#if FULL_BINDINGS
+    @location(14) tangent: vec4<f32>,  // the mesh's tangent in its unit box (vertex.rs tangents), w handedness; 0 = none
+//#endif
 };
 
 // Pack three 0..1 channels into an exact 24-bit unsigned integer stored as f32.
@@ -821,6 +824,9 @@ struct PartOut {
     @location(5) p5: vec4<f32>, // xyz = linear part color, w = part alpha (plain floats, never bit-packed)
     @location(6) @interpolate(flat) f0: vec4<f32>, // x = emissive_albedo, y = tint(24b), z = look(8b)|flags(7b)|refl(7b) < 2^22, w = code(13b)|decal_clamp(1b) <= 32767
     @location(7) @interpolate(flat) f1: vec4<f32>, // x = packed(19b)|em_exp(5b), y = size.y, z = mscale.x, w = em_rgb(24b)
+//#if FULL_BINDINGS
+    @location(8) tan: vec4<f32>, // xyz = the mesh's tangent in world space (U's direction), w = handedness; 0 = none
+//#endif
 };
 
 struct PartData {
@@ -1066,6 +1072,18 @@ fn part_out(v: PartIn) -> PartOut {
         v.uvt.x,
         pack3u8_f(em * em_inv_scale),
     );
+//#if FULL_BINDINGS
+    // The tangent turns and stretches with the part like a position does
+    // (unit box × size, then the rotation); a texture tiled backwards
+    // (negative uv scale) mirrors U or V. Projected meshes take their UVs
+    // from the position, not the mesh: none.
+    if (v.tangent.w != 0.0 && !projected_mesh) {
+        let tl = v.tangent.xyz * v.size.xyz;
+        let flip = select(1.0, -1.0, v.uvt.x < 0.0);
+        let hand = sign(v.tangent.w) * flip * select(1.0, -1.0, v.uvt.y < 0.0);
+        o.tan = vec4<f32>((v.r0.xyz * tl.x + v.r1.xyz * tl.y + v.r2.xyz * tl.z) * flip, hand);
+    }
+//#endif
     return o;
 }
 
@@ -2059,6 +2077,19 @@ fn part_shade(in: PartOut) -> vec4<f32> {
     let kind = f32(code & 7u);
     let layer = i32(code >> 4u) - 1;
     let is_glass = SPEC_SPECIAL_KINDS && kind == 3.0;
+    // The mesh's own tangent frame (vertex.rs tangents, as MikkTSpace
+    // bakes): U's direction and, by the handedness, V's, in world space.
+    // Without one (w 0, a box face, or a build without the varying) the
+    // normal-map blocks below take the frame from the screen derivatives.
+    var mesh_t = vec3<f32>(0.0);
+    var mesh_b = vec3<f32>(0.0);
+//#if FULL_BINDINGS
+    if (in.tan.w != 0.0 && dot(in.tan.xyz, in.tan.xyz) > 1e-12) {
+        mesh_t = normalize(in.tan.xyz);
+        mesh_b = cross(normalize(in_normal), mesh_t) * sign(in.tan.w);
+    }
+//#endif
+    let has_mesh_t = dot(mesh_t, mesh_t) > 0.0;
     // Modern Realistic lighting uses the HQ material variant even when
     // an old Technology property is absent (env_spec.z is legacy state).
     // GlassTransparentFS keeps the normal and roughness maps in Soft lighting.
@@ -2178,9 +2209,9 @@ fn part_shade(in: PartOut) -> vec4<f32> {
         mat_metal = sa.a;
         sa_nz = mat_normal(sa).z;
         let det = udx.x * udy.y - udx.y * udy.x;
-        if (abs(det) > 1e-10) {
-            let tangent = (wdx * udy.y - wdy * udx.y) / det;
-            let bitangent = (wdy * udx.x - wdx * udy.x) / det;
+        if (has_mesh_t || abs(det) > 1e-10) {
+            let tangent = select((wdx * udy.y - wdy * udx.y) / det, mesh_t, has_mesh_t);
+            let bitangent = select((wdy * udx.x - wdx * udy.x) / det, mesh_b, has_mesh_t);
             // The HQ SurfaceAppearance pass fades the tangent-space normal
             // toward the geometric normal with the environment specular distance.
             let distance = length(g.cam_pos.xyz - in_world);
@@ -2375,9 +2406,11 @@ fn part_shade(in: PartOut) -> vec4<f32> {
         // Studio WangVS supplies a rotated object tangent; WangFS uses
         // T * normal.x + cross(N, T) * normal.y + N * normal.z.
         let det = mdx.x * mdy.y - mdx.y * mdy.x;
-        if (!lq && abs(det) > 1e-20) {
-            let t = (wdx * mdy.y - wdy * mdx.y) / det;
-            let b = (wdy * mdx.x - wdx * mdy.x) / det;
+        // (the mesh's frame only when the material follows its UVs)
+        let mesh_uv_t = has_mesh_t && (code & 8u) != 0u;
+        if (!lq && (mesh_uv_t || abs(det) > 1e-20)) {
+            let t = select((wdx * mdy.y - wdy * mdx.y) / det, mesh_t, mesh_uv_t);
+            let b = select((wdy * mdx.x - wdx * mdy.x) / det, mesh_b, mesh_uv_t);
             let tt = normalize(t - n * dot(n, t));
             let bb = normalize(b - n * dot(n, b));
             if (is_glass) {

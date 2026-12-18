@@ -221,7 +221,11 @@ impl PreviewDocument {
         // backpack. A staged model has no avatar and keeps its clean viewport.
         game.show_core_gui = self.kind == DocKind::Place;
         game.preview_sprites = roblox_editor_core::offline::enabled().then(Box::default);
-        game.preview_quality = roblox_editor_core::offline::enabled().then(roblox_editor_render::quality::Profile::highest);
+        // The host's level (graphics_quality.rs) if it chose one, else the highest.
+        game.preview_quality = roblox_editor_core::offline::enabled().then(|| {
+            roblox_editor_core::graphics_quality::get()
+                .map_or_else(roblox_editor_render::quality::Profile::highest, roblox_editor_render::quality::Profile::at)
+        });
         match self.kind {
             DocKind::Place => opening::open(game),
             DocKind::Model => {
@@ -327,6 +331,18 @@ pub fn add_assets(game: &mut Game, count: usize, bytes: &[u8]) -> Result<(), Err
     game.vf_draw_cache.refresh_preview_assets();
     game.asset_gen += 1;
     Ok(())
+}
+
+impl Game {
+    /// A preview host's graphics quality (1..=21, graphics_quality.rs):
+    /// the preview draws at it until the in-game menu changes it, and
+    /// scripts read it as SavedQualityLevel.
+    pub fn set_preview_quality(&mut self, level: u8) {
+        roblox_editor_core::graphics_quality::set(Some(level));
+        if self.preview_quality.is_some() {
+            self.preview_quality = roblox_editor_core::graphics_quality::get().map(roblox_editor_render::quality::Profile::at);
+        }
+    }
 }
 
 impl Game {

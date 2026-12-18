@@ -861,6 +861,23 @@ mod tests {
         assert!(!is_supported_image(b"<roblox version=\"4\"></roblox>"));
         assert!(!is_supported_image(b"not an image"));
     }
+
+    /// Shrinking averages what each texel covers (a checker turns grey,
+    /// not black or white), growing blends the two nearest, and only the
+    /// asked channels come out, in the asked order.
+    #[test]
+    fn resampled_channels_are_filtered_not_picked() {
+        let checker: Vec<u8> = (0..16).flat_map(|i| {
+            let v = if (i % 4 + i / 4) % 2 == 0 { 0 } else { 255 };
+            [v, 255 - v, 7, 9]
+        }).collect();
+        assert_eq!(resample_channels(&checker, 4, 4, &[0, 1], 2, 2), [128u8; 8]);
+        let ramp = [0u8, 0, 0, 0, 255, 0, 0, 0];
+        assert_eq!(resample_channels(&ramp, 2, 1, &[0], 4, 1), [0, 64, 191, 255]);
+        let three = [0u8, 0, 0, 0, 90, 0, 0, 0, 255, 0, 0, 0];
+        assert_eq!(resample_channels(&three, 3, 1, &[0], 2, 1), [30, 200]);
+        assert_eq!(resample_channels(&checker, 4, 4, &[3, 2], 4, 4), [9u8, 7].repeat(16));
+    }
 }
 
 
@@ -1056,6 +1073,75 @@ pub fn data_mip_chain(mut w: u32, mut h: u32, rgba: &[u8]) -> Vec<u8> {
         out.extend_from_slice(&next);
         prev = next;
         w = nw; h = nh;
+    }
+    out
+}
+
+/// One output texel's source texels along an axis: the first one and the
+/// weight of each.
+struct Taps {
+    first: usize,
+    weights: Vec<f32>,
+}
+
+/// How each of `n_out` texels is made from `n_in` along one axis: the
+/// average of the source texels it covers when shrinking (a box filter,
+/// edge texels by the share covered), the two nearest blended when growing
+/// (bilinear, edges clamped).
+fn axis_taps(n_in: usize, n_out: usize) -> Vec<Taps> {
+    let scale = n_in as f64 / n_out as f64;
+    (0..n_out)
+        .map(|o| {
+            if scale > 1.0 {
+                let (x0, x1) = (o as f64 * scale, (o + 1) as f64 * scale);
+                let first = x0.floor() as usize;
+                let last = (x1.ceil() as usize).min(n_in);
+                let weights = (first..last)
+                    .map(|i| ((x1.min(i as f64 + 1.0) - x0.max(i as f64)) / scale) as f32)
+                    .collect();
+                Taps { first, weights }
+            } else {
+                let centre = (o as f64 + 0.5) * scale - 0.5;
+                let below = centre.floor();
+                let t = (centre - below) as f32;
+                let a = (below.max(0.0) as usize).min(n_in - 1);
+                let b = ((below + 1.0).max(0.0) as usize).min(n_in - 1);
+                if a == b || t == 0.0 {
+                    Taps { first: a, weights: vec![1.0] }
+                } else {
+                    Taps { first: a, weights: vec![1.0 - t, t] }
+                }
+            }
+        })
+        .collect()
+}
+
+/// The `channels` of an RGBA8 `iw`×`ih` data image (normal, roughness,
+/// metalness: no sRGB) at `w`×`h`, interleaved in that order: box-filtered
+/// along an axis that shrinks, bilinear along one that grows.
+pub fn resample_channels(rgba: &[u8], iw: u32, ih: u32, channels: &[usize], w: u32, h: u32) -> Vec<u8> {
+    let (iw, ih, w, h, nc) = (iw.max(1) as usize, ih.max(1) as usize, w.max(1) as usize, h.max(1) as usize, channels.len());
+    let (across, down) = (axis_taps(iw, w), axis_taps(ih, h));
+    let mut rows = vec![0f32; ih * w * nc];
+    for y in 0..ih {
+        let src = &rgba[y * iw * 4..(y + 1) * iw * 4];
+        for (x, taps) in across.iter().enumerate() {
+            let dst = &mut rows[(y * w + x) * nc..(y * w + x + 1) * nc];
+            for (k, wt) in taps.weights.iter().enumerate() {
+                let at = (taps.first + k) * 4;
+                for (d, &c) in dst.iter_mut().zip(channels) {
+                    *d += wt * f32::from(src[at + c]);
+                }
+            }
+        }
+    }
+    let mut out = vec![0u8; w * h * nc];
+    for (y, taps) in down.iter().enumerate() {
+        let dst = &mut out[y * w * nc..(y + 1) * w * nc];
+        for (i, d) in dst.iter_mut().enumerate() {
+            let v: f32 = taps.weights.iter().enumerate().map(|(k, wt)| wt * rows[(taps.first + k) * w * nc + i]).sum();
+            *d = (v + 0.5).clamp(0.0, 255.0) as u8;
+        }
     }
     out
 }

@@ -179,6 +179,11 @@ usage: Roblox editor [FILE] [--demo] [--play] [--screenshot OUT.png] [--self-tes
                        (see docs/NEXA-EDIT.md)
   --nexa-views JSON    up to 8 pictures from one --headless Play, each with its
                        own file, time and camera (see docs/DEVELOPING.md)
+  --quality N          draw at graphics quality N (1 lowest .. 21 highest);
+                       scripts read it as UserGameSettings.SavedQualityLevel
+  --frame-time N       with --nexa-views: time N frames (after a warm-up)
+                       before each picture; its [render] line gives the
+                       median and 95th percentile GPU and frame times in ms
   FILE                 open a place or model on start
   --demo               start with the sample scene
   --open-roblox ID|URL open a place from Roblox (place id, roblox.com/games/… or
@@ -860,6 +865,7 @@ pub fn run() -> eframe::Result<()> {
     let mut shot_after: Option<f32> = None;
     let mut shots: Vec<f32> = Vec::new();
     let mut views: Option<nexa_views::Views> = None;
+    let mut frame_time: Option<u32> = None;
     let mut from_play = false;
     let mut bench_vsync = false;
     let mut log_out: Option<PathBuf> = None;
@@ -910,6 +916,17 @@ pub fn run() -> eframe::Result<()> {
                     std::process::exit(2);
                 }
             },
+            #[cfg(not(target_arch = "wasm32"))]
+            "--frame-time" => {
+                let v = args.next().unwrap_or_default();
+                match v.parse::<u32>() {
+                    Ok(n) if (1..=nexa_views::MAX_TIMED).contains(&n) => frame_time = Some(n),
+                    _ => {
+                        eprintln!("--frame-time: can't read {v:?} (frames from 1 to {})", nexa_views::MAX_TIMED);
+                        std::process::exit(2);
+                    }
+                }
+            }
             "--camera" => {
                 let v: Vec<f32> = args
                     .next()
@@ -1063,6 +1080,16 @@ pub fn run() -> eframe::Result<()> {
             }
             "--window" => {
                 args.next();
+            }
+            "--quality" => {
+                let v = args.next().unwrap_or_default();
+                match roblox_editor_core::graphics_quality::parse(&v) {
+                    Some(level) => roblox_editor_core::graphics_quality::set(Some(level)),
+                    None => {
+                        eprintln!("--quality: can't read {v:?} (a level from 1 to 21)");
+                        std::process::exit(2);
+                    }
+                }
             }
             // The Device Simulator on that device (Studio's device ids).
             "--device" => {
@@ -1372,6 +1399,14 @@ pub fn run() -> eframe::Result<()> {
     if no_ui && (selftest.is_some() || ui_shots.is_some()) {
         eprintln!("--no-ui: --self-test and --ui-shots drive the editor's UI; run them without --no-ui");
         std::process::exit(2);
+    }
+    match (&mut views, frame_time) {
+        (Some(views), Some(frames)) => views.set_frame_time(frames),
+        (None, Some(_)) => {
+            eprintln!("--frame-time: only with --nexa-views");
+            std::process::exit(2);
+        }
+        _ => {}
     }
     if let Some(views) = &views {
         if !headless || !start_play || !from_play || screenshot.is_some() {

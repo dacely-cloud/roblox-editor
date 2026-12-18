@@ -338,6 +338,11 @@ impl WorkerPreview {
     pub fn stop(&mut self) {
         self.player.stop();
     }
+
+    /// Draw at graphics quality `level` (1..=21).
+    pub fn set_quality(&mut self, level: u8) -> Result<(), JsValue> {
+        self.player.set_quality(level)
+    }
 }
 
 impl WorkerPreview {

@@ -1784,6 +1784,7 @@ fn gpu_vertex(
         uv: uv.to_array(),
         projection: extent.extend(0.0).to_array(),
         color,
+        tangent: [0; 4],
     }
 }
 

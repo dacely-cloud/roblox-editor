@@ -1487,12 +1487,7 @@ impl Game {
                         }
                         if let Some(base) = base {
                             if !maps_waiting {
-                                let (w, h) = if base.width >= 64 && base.height >= 64 {
-                                    (base.width, base.height)
-                                } else {
-                                    let (mw, mh) = px.iter().take(3).flatten().fold((base.width.max(2), base.height.max(2)), |(w, h), im| (w.max(im.width), h.max(im.height)));
-                                    (mw.min(512), mh.min(512))
-                                };
+                                let (w, h) = surface_pack_size(&px, renderer.texture_max_dim());
                                 // The colour map with its packed normal /
                                 // roughness / metalness map and emissive mask,
                                 // made on an asset worker (`surface_composite`)
@@ -1622,8 +1617,7 @@ impl Game {
                         }
                     }
                     if !maps_waiting && px.iter().any(Option::is_some) {
-                        let (mw, mh) = px.iter().take(3).flatten().fold((2u32, 2u32), |(w, h), im| (w.max(im.width), h.max(im.height)));
-                        let (w, h) = (mw.min(512), mh.min(512));
+                        let (w, h) = surface_pack_size(&px, renderer.texture_max_dim());
                         let blank = roblox_editor_core::texture::Rgba { width: 1, height: 1, pixels: vec![0, 0, 0, 0] };
                         let inputs: Vec<&str> = ids.iter().flatten().map(|i| i.as_str()).collect();
                         // (made on an asset worker, uploaded within the
@@ -2285,12 +2279,7 @@ impl Game {
                                         }
                                         if let Some(base) = base {
                                             if !maps_waiting {
-                                                let (w, h) = if base.width >= 64 && base.height >= 64 {
-                                                    (base.width, base.height)
-                                                } else {
-                                                    let (mw, mh) = px.iter().take(3).flatten().fold((base.width.max(2), base.height.max(2)), |(w, h), im| (w.max(im.width), h.max(im.height)));
-                                                    (mw.min(512), mh.min(512))
-                                                };
+                                                let (w, h) = surface_pack_size(&px, renderer.texture_max_dim());
                                                 let inputs: Vec<&str> = std::iter::once(tid.as_str()).chain(ids.iter().flatten().map(|i| i.as_str())).collect();
                                                 let composed = textures.composite(
                                                     &key,
@@ -2398,8 +2387,7 @@ impl Game {
                                         }
                                     }
                                     if !maps_waiting && px.iter().any(Option::is_some) {
-                                        let (mw, mh) = px.iter().take(3).flatten().fold((2u32, 2u32), |(w, h), im| (w.max(im.width), h.max(im.height)));
-                                        let (w, h) = (mw.min(512), mh.min(512));
+                                        let (w, h) = surface_pack_size(&px, renderer.texture_max_dim());
                                         let blank = roblox_editor_core::texture::Rgba { width: 1, height: 1, pixels: vec![0, 0, 0, 0] };
                                         let inputs: Vec<&str> = ids.iter().flatten().map(|i| i.as_str()).collect();
                                         let composed = textures.composite(
@@ -3252,10 +3240,16 @@ impl Game {
     }
 
     pub fn quality_profile(&self) -> Option<roblox_editor_render::quality::Profile> {
+        // A level the run or the preview host chose (`--quality`,
+        // graphics_quality.rs) wins over the player's own setting.
+        let chosen = roblox_editor_core::graphics_quality::get().map(roblox_editor_render::quality::Profile::at);
         // Only an interactive Nexa preview has a manual selection. Workers
         // keep full quality, independent of Studio's automatic settings.
         if roblox_editor_core::offline::enabled() {
-            return Some(self.preview_quality.unwrap_or_else(roblox_editor_render::quality::Profile::highest));
+            return Some(self.preview_quality.or(chosen).unwrap_or_else(roblox_editor_render::quality::Profile::highest));
+        }
+        if chosen.is_some() {
+            return chosen;
         }
         let mut prof = if self.is_playing() {
             if let Some(level) = roblox_editor_engine::gui::share().saved_quality {
@@ -5077,6 +5071,11 @@ impl Game {
         [roblox_editor_render::sun_shadow::Cascade; roblox_editor_render::sun_shadow::CASCADES],
     ) {
         let quality = self.quality_profile();
+        // Scripts read the preview's level (the host's or the in-game
+        // menu's) as UserGameSettings.SavedQualityLevel.
+        if let Some(profile) = self.preview_quality {
+            roblox_editor_core::graphics_quality::set(Some(profile.level()));
+        }
         self.frame_lighting_opts(rect, true, quality)
     }
 
@@ -6619,8 +6618,8 @@ impl Game {
 }
 
 /// Packs SurfaceAppearance NormalMap (RG), RoughnessMap (B), and MetalnessMap (A)
-/// into a single `w x h` RGBA8 buffer with a zero-division fast path when a map
-/// already matches `(w, h)`.
+/// into a single `w x h` RGBA8 buffer: a map of that size is copied, another
+/// one resampled (box filter when it shrinks, bilinear when it grows).
 fn pack_surface_maps(
     w: u32,
     h: u32,
@@ -6633,45 +6632,64 @@ fn pack_surface_maps(
     }
     for (k, map) in maps.iter().take(3).enumerate() {
         let Some(im) = map else { continue };
-        let (iw, ih) = (im.width as usize, im.height as usize);
-        if iw == 0 || ih == 0 {
+        if im.width == 0 || im.height == 0 || im.pixels.len() < (im.width * im.height * 4) as usize {
             continue;
         }
-        if iw == w as usize && ih == h as usize {
-            if k == 0 {
-                for (dst, src) in packed.chunks_exact_mut(4).zip(im.pixels.chunks_exact(4)) {
-                    dst[0] = src[0];
-                    dst[1] = src[1];
-                }
-            } else {
-                let ch = 1 + k;
-                for (dst, src) in packed.chunks_exact_mut(4).zip(im.pixels.chunks_exact(4)) {
-                    dst[ch] = src[0];
+        // The normal map's X and Y go to R and G, the roughness map's red
+        // to B, the metalness map's red to A.
+        let (from, to): (&[usize], &[usize]) = if k == 0 { (&[0, 1], &[0, 1]) } else { (&[0], &[1 + k]) };
+        if (im.width, im.height) == (w, h) {
+            for (dst, src) in packed.chunks_exact_mut(4).zip(im.pixels.chunks_exact(4)) {
+                for (&t, &f) in to.iter().zip(from) {
+                    dst[t] = src[f];
                 }
             }
         } else {
-            let (wu, hu) = (w as usize, h as usize);
-            let x_lut: Vec<usize> = (0..wu).map(|x| (x * iw / wu) * 4).collect();
-            for y in 0..hu {
-                let row_src = (y * ih / hu) * iw * 4;
-                let row_dst = y * wu * 4;
-                if k == 0 {
-                    for (x, &sx) in x_lut.iter().enumerate() {
-                        let q = row_src + sx;
-                        let at = row_dst + x * 4;
-                        packed[at] = im.pixels[q];
-                        packed[at + 1] = im.pixels[q + 1];
-                    }
-                } else {
-                    let ch = 1 + k;
-                    for (x, &sx) in x_lut.iter().enumerate() {
-                        packed[row_dst + x * 4 + ch] = im.pixels[row_src + sx];
-                    }
+            let resampled = roblox_editor_core::texture::resample_channels(&im.pixels, im.width, im.height, from, w, h);
+            for (dst, src) in packed.chunks_exact_mut(4).zip(resampled.chunks_exact(from.len())) {
+                for (&t, v) in to.iter().zip(src) {
+                    dst[t] = *v;
                 }
             }
         }
     }
     packed
+}
+
+/// The size a SurfaceAppearance's normal, roughness and metalness maps are
+/// packed at: the largest of them (not the ColorMap's: a 1K normal map on
+/// a 4K colour map stays 1K, a 4K one on a 512 colour map stays 4K),
+/// halved until it fits `max_side` (Renderer::texture_max_dim) and
+/// mech::SURFACE_MAPS_MAX_SIDE. The others are resampled to it. At least
+/// 2×2: the part shader takes a 1-texel-wide pack for "no maps".
+fn surface_pack_size(maps: &[Option<std::sync::Arc<roblox_editor_core::texture::Rgba>>], max_side: u32) -> (u32, u32) {
+    let (mut w, mut h) = maps.iter().take(3).flatten().fold((2u32, 2u32), |(w, h), im| (w.max(im.width), h.max(im.height)));
+    let limit = max_side.clamp(1, roblox_editor_core::mech::SURFACE_MAPS_MAX_SIDE);
+    while (w > limit || h > limit) && w.min(h) > 2 {
+        (w, h) = ((w / 2).max(2), (h / 2).max(2));
+    }
+    (w.min(limit.max(2)), h.min(limit.max(2)))
+}
+
+/// SurfaceAppearance maps pack at the largest map's size within the
+/// texture budget, and a smaller map is blended up, not repeated.
+#[cfg(test)]
+#[test]
+fn surface_maps_pack_at_the_largest_map_within_the_budget() {
+    use roblox_editor_core::texture::Rgba;
+    let map = |width: u32, height: u32, pixels: Vec<u8>| Some(std::sync::Arc::new(Rgba { width, height, pixels }));
+    let flat = |w: u32, h: u32| map(w, h, vec![0; (w * h * 4) as usize]);
+    assert_eq!(surface_pack_size(&[None, None, None, None], u32::MAX), (2, 2));
+    assert_eq!(surface_pack_size(&[flat(1024, 1024), flat(256, 256), None], u32::MAX), (1024, 1024));
+    assert_eq!(surface_pack_size(&[None, flat(512, 256), flat(2048, 2048)], u32::MAX), (2048, 2048));
+    assert_eq!(surface_pack_size(&[flat(8192, 4096), None, None], u32::MAX), (4096, 2048));
+    assert_eq!(surface_pack_size(&[flat(2048, 2048), None, None], 512), (512, 512));
+    let normal = map(4, 1, [100, 150, 9, 9].repeat(4));
+    let rough = map(2, 1, vec![0, 0, 0, 0, 255, 0, 0, 0]);
+    let (w, h) = surface_pack_size(&[normal.clone(), rough.clone(), None], u32::MAX);
+    assert_eq!((w, h), (4, 2));
+    let packed = pack_surface_maps(4, 1, &[normal, rough, None]);
+    assert_eq!(packed, [100, 150, 0, 0, 100, 150, 64, 0, 100, 150, 191, 0, 100, 150, 255, 0]);
 }
 
 #[cfg(test)]

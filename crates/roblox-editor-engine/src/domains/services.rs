@@ -1326,9 +1326,12 @@ fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: 
         ("Stats", "GetMemoryUsageMbForTag") => {
             let tag = enum_arg(args, 1, "DeveloperMemoryTag")?;
             let lua_mb = lua.used_memory() as f64 / (1024.0 * 1024.0);
+            let texture = LEnumItem::from_name("DeveloperMemoryTag", "GraphicsTexture").map(|e| e.value);
             ok(Value::Number(match tag {
                 0 => (rss_mb() - lua_mb).max(0.0),
                 4 => lua_mb,
+                // The renderer's part textures and material arrays, last frame.
+                t if Some(t) == texture => perf::texture_bytes() as f64 / (1024.0 * 1024.0),
                 _ => 0.0,
             }))
         }
@@ -3469,6 +3472,12 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
                 None => Value::Nil,
             }
         }
+        // SavedQualityLevel: the level the run or the preview host chose
+        // (graphics_quality.rs), as Roblox's QualityLevel1..10.
+        "SavedQualityLevel" if class == "UserGameSettings" && roblox_editor_core::graphics_quality::get().is_some() => {
+            let level = roblox_editor_core::graphics_quality::get().map_or(1, roblox_editor_core::graphics_quality::saved_quality_setting);
+            enum_val(lua, "SavedQualitySetting", u32::from(level))?
+        }
         // UserSettings():GetService("UserGameSettings"): the values live in
         // library.luau's table, which the engine reads (RotationType, the
         // game menu's sliders).
@@ -3619,7 +3628,7 @@ pub mod perf {
     use rbx_dom_weak::types::Variant;
 
     pub use roblox_editor_core::bench::perf::{
-        contacts, draw, end_frame, frame, set_contacts, Frame, SCENE, SHADOW, UI2D, UI3D,
+        contacts, draw, end_frame, frame, set_contacts, texture_bytes, Frame, SCENE, SHADOW, UI2D, UI3D,
     };
 
     // --------------------------------------------------------- network

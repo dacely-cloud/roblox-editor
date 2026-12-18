@@ -40,11 +40,14 @@ impl Shot {
         })
     }
 
-    /// Returns the gameplay camera so the caller restores it before the next tick.
-    pub(crate) fn apply(&self, camera: &mut Camera) -> Camera {
+    /// Returns the gameplay camera so the caller restores it before the next
+    /// tick. `walk`: studs the eye and target are carried forward, level
+    /// (a timed `--frame-time` frame, src/nexa_views.rs).
+    pub(crate) fn apply(&self, camera: &mut Camera, walk: f32) -> Camera {
         let original = camera.clone();
-        camera.pos = self.eye;
-        camera.focus = self.focus;
+        let ahead = (self.focus - self.eye).with_y(0.0).normalize_or_zero() * walk;
+        camera.pos = self.eye + ahead;
+        camera.focus = self.focus + ahead;
         camera.set_rotation(self.rotation);
         camera.fov_deg = self.fov;
         camera.ortho = None;
@@ -68,5 +71,5 @@ pub fn configure(input: &str) -> Result<(), &'static str> {
 
 /// The fixed `--nexa-shot` camera of a recording, if one was given.
 pub fn apply(camera: &mut Camera) -> Option<Camera> {
-    Some(SHOT.get()?.apply(camera))
+    Some(SHOT.get()?.apply(camera, 0.0))
 }

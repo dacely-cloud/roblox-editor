@@ -7,12 +7,22 @@
 //! the picture. Only what is still loading makes it wait longer. The views
 //! follow each other through one frame buffer, so eight of them need about
 //! as much memory as one.
+//!
+//! `--frame-time N` measures what a frame costs before each picture: the
+//! view draws `WARMUP` frames, then N timed ones as in play (the camera
+//! walks forward at `WALK_SPEED`, lights' shadows are spread over frames,
+//! not all redrawn), then the picture from where it stood. Its `[render]`
+//! line gains `frame_ms`: the median and 95th percentile of the frames' GPU
+//! time (timestamp queries: the sum of the timed passes, when the adapter
+//! has them) and of the wall-clock time between their starts (no vsync, so
+//! the CPU's frame and, once the GPU is the slower, the GPU's).
 use crate::nexa_shot::Shot;
 use crate::offscreen;
 use crate::run_harness::save_png;
 use roblox_editor_render::camera::Camera;
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 /// The most views one run takes.
 const LIMIT: usize = 8;
@@ -22,6 +32,18 @@ const FRAMES: u32 = 2;
 
 /// The most frames a view draws while something of it is still loading.
 const LOADING_FRAMES: u32 = 12;
+
+/// `--frame-time`: frames a view draws before the timed ones, for its
+/// pipelines, shadow maps and caches to settle.
+const WARMUP: u32 = 30;
+
+/// The most frames `--frame-time` times per view.
+pub const MAX_TIMED: u32 = 1200;
+
+/// Studs a second a view's camera walks forward through its timed frames,
+/// as a player does (Humanoid.WalkSpeed's default): the sun's cascades
+/// follow it and are redrawn as in play, not kept from a still frame.
+const WALK_SPEED: f32 = 16.0;
 
 /// Memory (MB) that stays free for the rest of the machine.
 const SPARE_MB: u64 = 96;
@@ -62,10 +84,19 @@ pub struct Views {
     drawn: u32,
     /// The view whose frame is being read back, and its time.
     asked: Option<(usize, f32)>,
+    /// What the asked view's frame cost to draw.
+    asked_stats: Option<serde_json::Value>,
     /// Device px per point of the views still to come, and the pixels of a
     /// full-size one.
     scale: f32,
     pixels: u64,
+    /// `--frame-time`: frames timed per view (0: none), the current view's
+    /// frame intervals and GPU times so far (ms), and when its last frame
+    /// began.
+    timed: u32,
+    cpu_ms: Vec<f64>,
+    gpu_ms: Vec<f64>,
+    last_start: Option<Instant>,
 }
 
 impl Views {
@@ -91,7 +122,37 @@ impl Views {
         }
         // (stable: views of one moment keep the order they were given in)
         views.sort_by(|a, b| a.at.total_cmp(&b.at));
-        Ok(Self { views, current: 0, drawn: 0, asked: None, scale: 1.0, pixels: 0 })
+        Ok(Self {
+            views,
+            current: 0,
+            drawn: 0,
+            asked: None,
+            asked_stats: None,
+            scale: 1.0,
+            pixels: 0,
+            timed: 0,
+            cpu_ms: Vec::new(),
+            gpu_ms: Vec::new(),
+            last_start: None,
+        })
+    }
+
+    /// `--frame-time N`: times N frames before each picture.
+    pub fn set_frame_time(&mut self, frames: u32) {
+        self.timed = frames.min(MAX_TIMED);
+        roblox_editor_render::gpu_timing::set_measuring(self.timed > 0);
+    }
+
+    /// Frames a view draws when nothing of it is loading: the warm-up and
+    /// timed ones, then the picture's.
+    fn frames(&self) -> u32 {
+        FRAMES + if self.timed > 0 { WARMUP + self.timed } else { 0 }
+    }
+
+    /// Whether the frame being drawn may be a picture (all shadows redrawn,
+    /// Game::still) rather than one timed as in play.
+    pub fn picture_frame(&self) -> bool {
+        self.drawn + FRAMES > self.frames()
     }
 
     /// The window's size in points and the device px of a point, as asked for.
@@ -110,7 +171,7 @@ impl Views {
         let Some(view) = self.views.get(self.current) else {
             return false;
         };
-        if now.unwrap_or(0.0) + FRAMES as f32 / 60.0 < view.at {
+        if now.unwrap_or(0.0) + self.frames() as f32 / 60.0 < view.at {
             return false;
         }
         if self.drawn == 0 {
@@ -122,21 +183,82 @@ impl Views {
             }
         }
         self.drawn += 1;
+        if self.timed > 0 {
+            self.time_frame();
+        }
         true
+    }
+
+    /// Studs the camera has walked in the frame being drawn: none but in
+    /// timed frames.
+    fn walked(&self) -> f32 {
+        if self.timed == 0 || !(WARMUP + 1..=WARMUP + self.timed).contains(&self.drawn) {
+            return 0.0;
+        }
+        (self.drawn - WARMUP) as f32 * WALK_SPEED / 60.0
+    }
+
+    /// Notes when this frame began: the interval since the last one is a
+    /// timed frame's. The warm-up's GPU times are dropped; the timed frames'
+    /// are collected as the picture's first frame begins (those finished by
+    /// then: a frame's arrive a frame or two after it).
+    fn time_frame(&mut self) {
+        let start = Instant::now();
+        let first_timed = WARMUP + 1;
+        if self.drawn == first_timed {
+            roblox_editor_render::gpu_timing::take();
+            self.cpu_ms.clear();
+            self.gpu_ms.clear();
+        } else if (first_timed + 1..=first_timed + self.timed).contains(&self.drawn) {
+            if let Some(last) = self.last_start {
+                self.cpu_ms.push(start.duration_since(last).as_secs_f64() * 1000.0);
+            }
+            if self.drawn == first_timed + self.timed {
+                self.gpu_ms = roblox_editor_render::gpu_timing::take().1;
+            }
+        }
+        self.last_start = Some(start);
+    }
+
+    /// The timed frames' costs for the `[render]` line, None without
+    /// `--frame-time`. `loading`: something was still loading when the
+    /// picture was asked for, so the times may include that work.
+    fn frame_time(&mut self, loading: bool) -> Option<serde_json::Value> {
+        if self.timed == 0 {
+            return None;
+        }
+        let cpu = summary(&mut std::mem::take(&mut self.cpu_ms));
+        let gpu = summary(&mut std::mem::take(&mut self.gpu_ms));
+        Some(serde_json::json!({
+            "frames": cpu.map(|s| s.0),
+            "cpu_median": cpu.map(|s| s.1),
+            "cpu_p95": cpu.map(|s| s.2),
+            "gpu_frames": gpu.map(|s| s.0),
+            "gpu_median": gpu.map(|s| s.1),
+            "gpu_p95": gpu.map(|s| s.2),
+            "loading": loading,
+        }))
     }
 
     /// Points the camera at the current view. Returns the gameplay camera so
     /// the caller restores it before the next tick, and whether Core UI shows.
     pub fn apply(&self, camera: &mut Camera) -> (Option<Camera>, bool) {
         match self.views.get(self.current) {
-            Some(view) => (view.shot.as_ref().map(|shot| shot.apply(camera)), view.core_ui),
+            Some(view) => (view.shot.as_ref().map(|shot| shot.apply(camera, self.walked())), view.core_ui),
             None => (None, false),
         }
     }
 
     /// After a frame: saves the picture read back since the last one and asks
-    /// for this one when it finished a view. Returns the files written.
-    pub fn end_frame(&mut self, ctx: &egui::Context, now: Option<f32>, loading: bool) -> Option<PathBuf> {
+    /// for this one when it finished a view, noting what that frame cost
+    /// (`stats`, Game::shot_stats). Returns the file written and its cost.
+    pub fn end_frame(
+        &mut self,
+        ctx: &egui::Context,
+        now: Option<f32>,
+        loading: bool,
+        stats: impl FnOnce() -> Option<serde_json::Value>,
+    ) -> Option<(PathBuf, serde_json::Value)> {
         let image = ctx.input(|i| {
             i.raw.events.iter().find_map(|e| match e {
                 egui::Event::Screenshot { image, .. } => Some(image.clone()),
@@ -146,6 +268,7 @@ impl Views {
         let mut written = None;
         if let (Some(image), Some((index, time))) = (image, self.asked) {
             self.asked = None;
+            let stats = self.asked_stats.take().unwrap_or(serde_json::Value::Null);
             let view = &mut self.views[index];
             let error = if image.size == [0, 0] {
                 Some("the renderer returned no picture".to_string())
@@ -155,19 +278,32 @@ impl Views {
             let [width, height] = image.size;
             drop(image);
             release_memory();
+            let mut stats = stats;
+            if let Some(map) = stats.as_object_mut() {
+                map.insert("width".into(), width.into());
+                map.insert("height".into(), height.into());
+            }
             view.taken = Some(match error {
                 Some(error) => serde_json::json!({"output": view.output, "error": error}),
                 None => {
-                    written = Some(view.output.clone());
-                    serde_json::json!({"output": view.output, "time": time, "width": width, "height": height})
+                    written = Some((view.output.clone(), stats.clone()));
+                    serde_json::json!({"output": view.output, "time": time, "width": width, "height": height, "stats": stats})
                 }
             });
         }
         if let (Some(view), Some(now)) = (self.views.get(self.current), now) {
-            let settled = self.drawn >= if loading { LOADING_FRAMES } else { FRAMES };
+            let frames = self.frames();
+            let settled = self.drawn >= if loading { LOADING_FRAMES.max(frames) } else { frames };
             if settled && now >= view.at {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
                 self.asked = Some((self.current, now));
+                let frame_ms = self.frame_time(loading);
+                self.asked_stats = stats().map(|mut stats| {
+                    if let (Some(map), Some(frame_ms)) = (stats.as_object_mut(), frame_ms) {
+                        map.insert("frame_ms".into(), frame_ms);
+                    }
+                    stats
+                });
                 self.current += 1;
                 self.drawn = 0;
             }
@@ -190,6 +326,19 @@ impl Views {
             })
             .collect()
     }
+}
+
+/// The count, median and 95th percentile (nearest rank, ms to 0.01) of
+/// `samples`, None when there are none. Sorts them.
+fn summary(samples: &mut [f64]) -> Option<(usize, f64, f64)> {
+    if samples.is_empty() {
+        return None;
+    }
+    samples.sort_by(f64::total_cmp);
+    let n = samples.len();
+    let rank = |p: f64| samples[((p * n as f64).ceil() as usize).clamp(1, n) - 1];
+    let ms = |v: f64| (v * 100.0).round() / 100.0;
+    Some((n, ms(rank(0.5)), ms(rank(0.95))))
 }
 
 /// A picture appears under its name only when all of it is written, so the
@@ -274,6 +423,35 @@ mod tests {
         assert!(!views.begin_frame(Some(0.9)));
         assert!(views.begin_frame(Some(1.0 - 1.0 / 60.0)));
         assert_eq!(views.drawn, 1);
+    }
+
+    #[test]
+    fn timed_frames_come_before_the_picture_and_play_as_in_game() {
+        let mut views = Views::parse(r#"[{"output":"/a.png","at":3}]"#).unwrap();
+        views.set_frame_time(4);
+        roblox_editor_render::gpu_timing::set_measuring(false);
+        let frames = FRAMES + WARMUP + 4;
+        assert!(!views.begin_frame(Some(2.9 - frames as f32 / 60.0)));
+        let (mut pictures, mut walked) = (0, 0.0f32);
+        for _ in 0..frames {
+            assert!(views.begin_frame(Some(3.0 - frames as f32 / 60.0)));
+            pictures += views.picture_frame() as u32;
+            walked = walked.max(views.walked());
+        }
+        assert_eq!(pictures, FRAMES);
+        assert_eq!((walked, views.walked()), (4.0 * WALK_SPEED / 60.0, 0.0));
+        assert_eq!(views.cpu_ms.len(), 4);
+        let timed = views.frame_time(false).unwrap();
+        assert_eq!(timed["frames"], 4);
+        assert!(timed["gpu_median"].is_null());
+    }
+
+    #[test]
+    fn frame_times_give_the_median_and_95th_percentile() {
+        let mut samples: Vec<f64> = (1..=100).rev().map(f64::from).collect();
+        assert_eq!(summary(&mut samples), Some((100, 50.0, 95.0)));
+        assert_eq!(summary(&mut [7.004]), Some((1, 7.0, 7.0)));
+        assert_eq!(summary(&mut []), None);
     }
 
     #[test]

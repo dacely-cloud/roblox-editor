@@ -2,15 +2,16 @@
 //! positions and normals into that part's own vertex buffer.
 //!
 //! - Per skinned mesh (content id), once: a storage buffer of its corners
-//!   (rest position and normal in the renderer's unit box, four weights and
-//!   four bone indices), 64 bytes a corner.
+//!   (rest position, its tangent's four snorm bytes in the position's w,
+//!   and normal in the renderer's unit box, four weights and four bone
+//!   indices), 64 bytes a corner.
 //! - Per skinned part: its mesh slot (a copy of the mesh made with STORAGE
 //!   usage, uvs and vertex colours written once), a palette buffer (3 × vec4
 //!   per bone: rows of current × bind⁻¹ in part space) and its parameters.
 //! - Per frame the CPU only computes the palette (skin.rs `matrices`) and
-//!   writes it (48 bytes a bone); the dispatch rewrites floats 0..6 of each
-//!   64-byte vertex (shader `Vertex`: pos, normal) and leaves uv, projection
-//!   and colour alone.
+//!   writes it (48 bytes a bone); the dispatch rewrites words 0..6 and 16
+//!   of each 68-byte vertex (shader `Vertex`: pos, normal, tangent) and
+//!   leaves uv, projection and colour alone.
 //!
 //! A part whose bones are all at rest draws the shared mesh and costs
 //! nothing here.
@@ -37,7 +38,7 @@ struct Params {
 @group(0) @binding(0) var<uniform> params: Params;
 @group(0) @binding(1) var<storage, read> src: array<vec4<f32>>;
 @group(0) @binding(2) var<storage, read> palette: array<vec4<f32>>;
-@group(0) @binding(3) var<storage, read_write> dst: array<f32>;
+@group(0) @binding(3) var<storage, read_write> dst: array<u32>;
 
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -50,8 +51,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let n = select(vec3<f32>(0.0), normalize(n_raw), dot(n_raw, n_raw) > 0.0);
     let w = src[i * 4u + 2u];
     let ids = bitcast<vec4<u32>>(src[i * 4u + 3u]);
+    let rest_t = bitcast<u32>(src[i * 4u].w);
+    let t4 = unpack4x8snorm(rest_t);
+    let tp = t4.xyz * params.to_part.xyz;
     var q = vec3<f32>(0.0);
     var m = vec3<f32>(0.0);
+    var mt = vec3<f32>(0.0);
     var total = 0.0;
     for (var k = 0u; k < 4u; k = k + 1u) {
         let wk = w[k];
@@ -62,6 +67,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let r2 = palette[b * 3u + 2u];
             q = q + vec3<f32>(dot(r0.xyz, pp) + r0.w, dot(r1.xyz, pp) + r1.w, dot(r2.xyz, pp) + r2.w) * wk;
             m = m + vec3<f32>(dot(r0.xyz, n), dot(r1.xyz, n), dot(r2.xyz, n)) * wk;
+            mt = mt + vec3<f32>(dot(r0.xyz, tp), dot(r1.xyz, tp), dot(r2.xyz, tp)) * wk;
             total = total + wk;
         }
     }
@@ -76,13 +82,21 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (dot(m, m) > 0.0) {
         nn = normalize(m) * params.to_part.xyz;
     }
-    let o = i * 16u;
-    dst[o] = p.x;
-    dst[o + 1u] = p.y;
-    dst[o + 2u] = p.z;
-    dst[o + 3u] = nn.x;
-    dst[o + 4u] = nn.y;
-    dst[o + 5u] = nn.z;
+    // The tangent turns with the bones (unit box → part, rotated, back),
+    // keeping its handedness; none stays none.
+    var tt = 0u;
+    let tb = mt * params.from_part.xyz;
+    if (t4.w != 0.0 && dot(tb, tb) > 0.0) {
+        tt = pack4x8snorm(vec4<f32>(normalize(tb), t4.w));
+    }
+    let o = i * 17u;
+    dst[o] = bitcast<u32>(p.x);
+    dst[o + 1u] = bitcast<u32>(p.y);
+    dst[o + 2u] = bitcast<u32>(p.z);
+    dst[o + 3u] = bitcast<u32>(nn.x);
+    dst[o + 4u] = bitcast<u32>(nn.y);
+    dst[o + 5u] = bitcast<u32>(nn.z);
+    dst[o + 16u] = tt;
 }
 "#;
 
@@ -164,16 +178,20 @@ impl SkinGpu {
             return s.clone();
         }
         let n = base.positions.len();
-        let mut data: Vec<[f32; 4]> = Vec::with_capacity(n * 4);
+        // (the same tangents the slot's rest copy got: vertex::corners)
+        let tangents = roblox_editor_core::vertex::tangents(&base.positions, &base.normals, &base.uvs);
+        // (as words: the tangent and bone ids are bits, not floats)
+        let mut data: Vec<[u32; 4]> = Vec::with_capacity(n * 4);
         for i in 0..n {
             let p = base.positions[i];
             let nm = base.normals.get(i).copied().unwrap_or(Vec3::Y);
             let ws = base.skin.corner_weights.get(i).copied().unwrap_or([0.0; 4]);
             let ids = base.skin.corner_bones.get(i).copied().unwrap_or([0; 4]);
-            data.push([p.x, p.y, p.z, 0.0]);
-            data.push([nm.x, nm.y, nm.z, 0.0]);
-            data.push(ws);
-            data.push(ids.map(|b| f32::from_bits(b as u32)));
+            let t = tangents.get(i).copied().unwrap_or([0; 4]);
+            data.push([p.x.to_bits(), p.y.to_bits(), p.z.to_bits(), u32::from_le_bytes(t.map(|b| b as u8))]);
+            data.push([nm.x.to_bits(), nm.y.to_bits(), nm.z.to_bits(), 0]);
+            data.push(ws.map(f32::to_bits));
+            data.push(ids.map(|b| b as u32));
         }
         let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("skin source"),

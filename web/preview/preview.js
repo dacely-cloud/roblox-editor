@@ -281,6 +281,7 @@ async function framePlayer(canvas, {bindings, wasm, decoder, decoders, desktop, 
       player.stop();
       audio.stopAll();
     },
+    quality: async level => player.set_quality(level),
     destroy,
   };
 }
@@ -345,7 +346,7 @@ async function boot(origin, isolated) {
     const coarse = matchMedia('(pointer: coarse)').matches;
     const touch = touchPrimary(navigator, coarse);
     if (touch) document.body.classList.add('touch');
-    const given = {working: false, place: null, assets: [], playing: false};
+    const given = {working: false, place: null, assets: [], playing: false, quality: null};
     const options = {
       bindings, wasm, desktop, touch, audio,
       decoder: glue && glue + decodeWorkerBody,
@@ -392,6 +393,7 @@ async function boot(origin, isolated) {
         await next.load(name, await bytes.arrayBuffer(), assetReplies);
       }
       for (const {count, bytes} of given.assets) await next.addAssets(count, await bytes.arrayBuffer());
+      if (given.quality !== null) await next.quality(given.quality);
       if (given.playing) await next.play(false);
       if (focused) canvas.focus({preventScroll: true});
       return next;
@@ -461,6 +463,11 @@ async function boot(origin, isolated) {
         } else if (data.type === 'mute') {
           pageMuted = data.muted === true;
           setMuted(gameMuted || pageMuted);
+        } else if (data.type === 'quality') {
+          // Graphics quality 1 (lowest) to 21 (highest); scripts read it as SavedQualityLevel.
+          if (!Number.isInteger(data.level) || data.level < 1 || data.level > 21) return;
+          given.quality = data.level;
+          await (await player).quality(data.level);
         } else if (opened && data.type === 'stop') {
           given.playing = false;
           await (await player).stop();
@@ -471,7 +478,7 @@ async function boot(origin, isolated) {
       }
     });
     status.textContent = 'Waiting for a place or model…';
-    if (!failed) post({channel, type: 'ready', renderer: desktop ? player.renderer : undefined, frames: true, assetUpdates: true, assetReplies: true, output: true, mute: true});
+    if (!failed) post({channel, type: 'ready', renderer: desktop ? player.renderer : undefined, frames: true, assetUpdates: true, assetReplies: true, output: true, mute: true, quality: true});
   } catch {
     fail('Could not start the preview. Check WebGPU or WebGL2 support.');
   }

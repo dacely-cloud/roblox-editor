@@ -7421,10 +7421,16 @@ impl Editor {
         }
         if let Some(views) = &mut self.harness.views {
             let loading = self.game.scene_loading() || self.game.gui.decoding();
-            if let Some(path) = views.end_frame(ctx, self.harness.run.now(), loading) {
+            let game = &self.game;
+            if let Some((path, stats)) = views.end_frame(ctx, self.harness.run.now(), loading, || game.shot_stats()) {
                 let line = format!("[shot] {}", path.display());
                 println!("{line}");
                 self.harness.run.shot_lines.push(line);
+                if !stats.is_null() {
+                    let line = format!("[render] {stats}");
+                    println!("{line}");
+                    self.harness.run.shot_lines.push(line);
+                }
             }
             if views.finished() {
                 self.finish_run(ctx, "shots");

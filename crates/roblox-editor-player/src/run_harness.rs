@@ -311,10 +311,16 @@ impl RunHarness {
                 }
             }
             extra_shots(&image, &path, &mut written);
+            let stats = (!written.is_empty()).then(|| game.shot_stats()).flatten();
             // The written paths, for callers that don't rebuild the names.
             for p in written {
                 let p = std::path::absolute(&p).unwrap_or(p);
                 let line = format!("[shot] {}", p.display());
+                println!("{line}");
+                self.shot_lines.push(line);
+            }
+            if let Some(stats) = stats {
+                let line = format!("[render] {stats}");
                 println!("{line}");
                 self.shot_lines.push(line);
             }
@@ -860,6 +866,23 @@ impl HarnessInput {
 }
 
 impl Game {
+    /// What the last frame cost to draw, for a shot's report (`[render]`
+    /// lines, `--nexa-views` rows): the quality level, draw calls, drawn
+    /// instances, triangles, shadow casters, texture and material MiB.
+    pub fn shot_stats(&self) -> Option<serde_json::Value> {
+        let s = self.renderer.as_ref()?.shot_stats(self.quality_profile().map(|p| p.level()));
+        let tenths = |mib: f64| (mib * 10.0).round() / 10.0;
+        Some(serde_json::json!({
+            "quality": s.quality,
+            "draw_calls": s.draw_calls,
+            "drawn_instances": s.drawn_instances,
+            "triangles": s.triangles,
+            "shadow_casters": s.shadow_casters,
+            "texture_mib": tenths(s.texture_mib),
+            "material_mib": tenths(s.material_mib),
+        }))
+    }
+
     pub(crate) fn physics_report(&mut self) -> Option<(serde_json::Value, serde_json::Value)> {
         if self.play.as_ref()?.presentation.is_some() {
             return None;

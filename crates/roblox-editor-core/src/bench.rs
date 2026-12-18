@@ -848,6 +848,19 @@ pub mod perf {
         LAST.lock().map(|f| *f).unwrap_or_default()
     }
 
+    /// GPU bytes of the renderer's textures (part textures and material
+    /// arrays), for Stats:GetMemoryUsageMbForTag(GraphicsTexture).
+    static TEXTURE_BYTES: AtomicU64 = AtomicU64::new(0);
+
+    /// The renderer's texture bytes this frame.
+    pub fn set_texture_bytes(bytes: u64) {
+        TEXTURE_BYTES.store(bytes, Relaxed);
+    }
+
+    pub fn texture_bytes() -> u64 {
+        TEXTURE_BYTES.load(Relaxed)
+    }
+
     // --------------------------------------------------------- contacts
 
     static CONTACTS: Mutex<Option<HashMap<u64, usize>>> = Mutex::new(None);

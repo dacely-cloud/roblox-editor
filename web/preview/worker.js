@@ -218,6 +218,7 @@ function playerWorker() {
       player.stop();
       audio.stopAll();
     },
+    quality({level}) { player.set_quality(level); },
     input({name, args}) { if (input.has(name)) player[name](...args); },
     turn({x, y}) { turned = [turned[0] + x, turned[1] + y]; },
     unlocked() { turned = [0, 0]; },

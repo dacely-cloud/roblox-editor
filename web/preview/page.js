@@ -380,6 +380,7 @@ function workerPlayer(canvas, {script, inline, wasm, decoder, decoders, desktop,
       addAssets: (count, bytes) => call('addAssets', {count, bytes}, [bytes]),
       play: restart => call('play', {restart}),
       stop: () => call('stop'),
+      quality: level => call('quality', {level}),
       destroy: close,
     };
   }

@@ -119,6 +119,11 @@ impl Preview {
         Ok(())
     }
 
+    /// Draw at graphics quality `level` (1..=21).
+    pub fn set_quality(&self, level: u8) -> Result<(), JsValue> {
+        self.player()?.set_quality(level)
+    }
+
     pub fn destroy(&self) {
         if let Ok(mut app) = self.player() {
             app.stop();
@@ -226,6 +231,18 @@ impl Player {
             roblox_editor_core::assets::preview_delivery::enable();
         }
         self.loaded = Some(document.install(&mut self.game));
+        self.context.request_repaint();
+        Ok(())
+    }
+
+    /// The host's graphics quality: the renderer draws at it and scripts
+    /// read it as SavedQualityLevel (graphics_quality.rs). The in-game
+    /// menu can still change it.
+    fn set_quality(&mut self, level: u8) -> Result<(), JsValue> {
+        if !roblox_editor_core::graphics_quality::LEVELS.contains(&level) {
+            return Err("Graphics quality is a level from 1 to 21.".into());
+        }
+        self.game.set_preview_quality(level);
         self.context.request_repaint();
         Ok(())
     }

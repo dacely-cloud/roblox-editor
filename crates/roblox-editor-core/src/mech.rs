@@ -648,6 +648,11 @@ pub const WATER_PROC_MAX_CYCLES: f32 = 6.0;
 pub const WATER_PROC_SLOPE_RMS: f32 = 0.2;
 pub const WATER_PROC_ROUGHNESS: f32 = 0.03;
 pub const WATER_PROC_WIND: [f32; 2] = [0.94, 0.34];
+// The largest side of a SurfaceAppearance's packed normal / roughness /
+// metalness texture: Roblox's largest texture side, 4096
+// (https://create.roblox.com/docs/art/modeling/texture-specifications),
+// further capped by our own Renderer::texture_max_dim.
+pub const SURFACE_MAPS_MAX_SIDE: u32 = 4096;
 // Historical area-density inference; NOT a recovered native density.
 // Native queues regular (13) and near (16, .85 size) batches per triangle.
 // triangle+18 is Q14 grass-material weight, 1 for an all-Grass face.

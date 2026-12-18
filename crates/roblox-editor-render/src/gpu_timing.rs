@@ -39,19 +39,32 @@ fn benchmark_enabled() -> bool {
 
 static AUTOMATIC: AtomicBool = AtomicBool::new(false);
 
+/// `--frame-time`: every span is timed and each finished frame's total kept
+/// for `take`, as with the bench switch.
+static MEASURING: AtomicBool = AtomicBool::new(false);
+
+/// Times every frame's GPU work for `take` from now on (`--frame-time`).
+pub fn set_measuring(enabled: bool) {
+    MEASURING.store(enabled, Ordering::Relaxed);
+}
+
+fn measuring() -> bool {
+    MEASURING.load(Ordering::Relaxed)
+}
+
 pub(crate) fn set_automatic(enabled: bool) {
     AUTOMATIC.store(enabled, Ordering::Relaxed);
 }
 
 /// Whether GPU spans are timed now (`end_frame` does nothing otherwise).
 pub fn on() -> bool {
-    benchmark_enabled() || AUTOMATIC.load(Ordering::Relaxed) || roblox_editor_core::profiler::gpu_wanted()
+    benchmark_enabled() || measuring() || AUTOMATIC.load(Ordering::Relaxed) || roblox_editor_core::profiler::gpu_wanted()
 }
 
 /// Every labelled span is timed (the bench or the profiler wants them), not
 /// only the scene span automatic quality reads.
 fn detailed() -> bool {
-    benchmark_enabled() || roblox_editor_core::profiler::gpu_wanted()
+    benchmark_enabled() || measuring() || roblox_editor_core::profiler::gpu_wanted()
 }
 
 /// Keep timestamp queries available if Automatic is selected after startup.
@@ -277,7 +290,7 @@ pub fn end_frame(device: &wgpu::Device, queue: &wgpu::Queue) {
                     st.last_scene_ms = Some(scene as f32);
                 }
             }
-            if benchmark_enabled() {
+            if benchmark_enabled() || measuring() {
                 st.totals.push(total);
             }
         }

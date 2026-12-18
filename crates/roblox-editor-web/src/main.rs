@@ -169,6 +169,15 @@ fn web_options(search_str: &str) -> (eframe::WebOptions, bool, bool) {
     if search_str.trim_start_matches('?').split('&').any(|p| p == "perf=1" || p == "perf=true") {
         roblox_editor_core::load_trace::set_web_perf(true);
     }
+    // ?quality=N: draw at graphics quality N (1..=21), graphics_quality.rs.
+    if let Some(level) = search_str
+        .trim_start_matches('?')
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("quality="))
+        .and_then(roblox_editor_core::graphics_quality::parse)
+    {
+        roblox_editor_core::graphics_quality::set(Some(level));
+    }
     let is_mobile_boot = web_sys::window()
         .and_then(|w| js_sys::Reflect::get(&w, &"__rswIsMobile".into()).ok())
         .and_then(|v| v.dyn_into::<js_sys::Function>().ok())

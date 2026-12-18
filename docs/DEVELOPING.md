@@ -209,7 +209,45 @@ quarter, and the following ones keep that size.
 
 A picture appears under its name only when it is complete, so finished ones
 can be kept if the process ends early. The result's `views` lists each output
-with its `time`, `width` and `height`, or an `error`.
+with its `time`, `width`, `height` and `stats`, or an `error`.
+
+`--quality N` draws at graphics quality N, from 1 (lowest) to 21 (highest);
+without it a Nexa run draws at 21. Scripts read the level as
+`UserSettings().GameSettings.SavedQualityLevel` (QualityLevel1 to 10: our
+level divided by two, rounded up). After each `[shot]` line a `[render]` line
+gives what that frame cost, the same object as a view's `stats`:
+
+```json
+{"quality":21,"draw_calls":412,"drawn_instances":3180,"triangles":1520344,
+ "shadow_casters":96,"texture_mib":88.5,"material_mib":40.0}
+```
+
+`shadow_casters` counts the instances in the sun's shadow maps the picture is
+shadowed by (summed over its cascades, whichever frame drew them),
+`texture_mib` is the part textures (SurfaceAppearance, decals, MeshPart
+textures) and `material_mib` the material arrays. A view's line also gives
+the picture's `width` and `height`. The web preview takes the level as
+`?quality=N` or a `{type: 'quality', level}` message; the desktop preview as
+`NEXA_PLAYER_QUALITY=N`.
+
+`--frame-time N` (1 to 1200) times N frames before each picture. The view
+draws 30 warm-up frames, then the N timed ones as in play: its camera walks
+forward, level, at 16 studs a second so the sun's cascades are redrawn as
+they follow it, and lights' shadows are spread over frames. The picture is
+then taken from where the camera stood. The `[render]` line gains
+`frame_ms`:
+
+```json
+"frame_ms":{"frames":120,"cpu_median":6.1,"cpu_p95":7.4,
+ "gpu_frames":118,"gpu_median":5.2,"gpu_p95":5.9,"loading":false}
+```
+
+`gpu_*` is the GPU time of each frame from timestamp queries (the sum of the
+timed passes; null on adapters without them) and `cpu_*` the wall-clock time
+from one frame's start to the next. `--headless --fixed-dt` runs without
+vsync, so that is the frame's real length, the CPU's or, once the GPU is the
+slower, the GPU's. `loading` says something was still loading when the
+picture was asked for. A view without a camera does not walk.
 
 ## Nexa video export
 

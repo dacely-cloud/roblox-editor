@@ -96,6 +96,10 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     offline();
+    // The host's graphics quality (1..=21), else the highest.
+    if let Some(level) = std::env::var("NEXA_PLAYER_QUALITY").ok().and_then(|v| roblox_editor_core::graphics_quality::parse(&v)) {
+        roblox_editor_core::graphics_quality::set(Some(level));
+    }
     let doc = match place::read(std::io::stdin().lock()) {
         Ok(doc) => doc,
         Err(preview::Error::NeedsRig) => {
