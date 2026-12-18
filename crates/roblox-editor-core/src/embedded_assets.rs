@@ -28,6 +28,8 @@
 //! never runs those two scripts.
 
 pub mod block;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod pack;
 
 use block::Block;
 

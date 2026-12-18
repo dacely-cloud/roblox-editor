@@ -1,0 +1,1648 @@
+--!native
+-- NexaAssetPreview: Studio plugin for edit mode. The "Nexa assets" button shows the embedded meshes
+-- and textures on Archivable=false copies in Workspace.NexaAssetPreview; the saved place is untouched.
+
+-- Codec: shared verbatim by Server.luau, Client.luau and Plugin.luau; the Lune tests check the copies match.
+local Codec = {}
+
+Codec.SCHEMA = "nexa.roblox.embedded.v1"
+Codec.LOG = "[NexaAssets]"
+-- Our device tiers (ours, not Roblox's): the largest texture side and the memory budget for each.
+-- 4096 is the largest texture Roblox supports (Creator Hub, "Texture specifications").
+Codec.TIER_SIZES = { 512, 1024, 2048, 4096 }
+Codec.TIERS = {
+	Low = { size = 512, budgetMb = 64 },
+	Medium = { size = 1024, budgetMb = 160 },
+	High = { size = 2048, budgetMb = 384 },
+	Ultra = { size = 4096, budgetMb = 768 },
+}
+Codec.TIER_RANK = { Low = 1, Medium = 2, High = 3, Ultra = 4 }
+-- Roblox's EditableMesh limit (engine API reference, EditableMesh, "Limitations").
+Codec.MAX_MESH_VERTICES = 60000
+Codec.MAX_MESH_TRIANGLES = 20000
+-- Ours: steady frames before a desktop moves up to Ultra, and the device memory (MB) below which it stays Low.
+Codec.ULTRA_STEADY_FRAMES = 600
+Codec.LOW_MEMORY_MB = 1100
+Codec.MIX_RATE = 48000
+
+-- Content property, then its legacy string twin when there is one.
+Codec.MESH_PROP = { "MeshContent", "MeshId" }
+local decalProps = {
+	{ "TextureContent", "Texture" },
+	{ "ColorMapContent" },
+	{ "NormalMapContent" },
+	{ "MetalnessMapContent" },
+	{ "RoughnessMapContent" },
+	{ "EmissiveMaskContent" },
+}
+Codec.IMAGE_PROPS = {
+	MeshPart = { { "TextureContent", "TextureID" } },
+	Decal = decalProps,
+	Texture = decalProps,
+	Sky = {
+		{ "SkyboxBackContent", "SkyboxBk" },
+		{ "SkyboxDownContent", "SkyboxDn" },
+		{ "SkyboxFrontContent", "SkyboxFt" },
+		{ "SkyboxLeftContent", "SkyboxLf" },
+		{ "SkyboxRightContent", "SkyboxRt" },
+		{ "SkyboxUpContent", "SkyboxUp" },
+		{ "SunTextureContent", "SunTextureId" },
+		{ "MoonTextureContent", "MoonTextureId" },
+	},
+	ParticleEmitter = { { "TextureContent", "Texture" } },
+	Beam = { { "TextureContent", "Texture" } },
+	Trail = { { "TextureContent", "Texture" } },
+	ImageLabel = { { "ImageContent", "Image" } },
+	ImageButton = {
+		{ "ImageContent", "Image" },
+		{ "HoverImageContent", "HoverImage" },
+		{ "PressedImageContent", "PressedImage" },
+	},
+}
+-- CreateSurfaceAppearanceAsync key, then the readable SurfaceAppearance property.
+Codec.SURFACE_MAPS = {
+	{ "ColorMap", "ColorMapContent" },
+	{ "NormalMap", "NormalMapContent" },
+	{ "RoughnessMap", "RoughnessMapContent" },
+	{ "MetalnessMap", "MetalnessMapContent" },
+	{ "EmissiveMask", "EmissiveMaskContent" },
+}
+Codec.WATCHED = { MeshPart = true, SurfaceAppearance = true }
+for className in Codec.IMAGE_PROPS do
+	Codec.WATCHED[className] = true
+end
+
+local OPAQUE = 4278190080
+
+-- Returns the decimal asset id of an rbxassetid:// or roblox.com/asset/?id= reference, without leading zeros.
+function Codec.parseAssetId(value)
+	if type(value) ~= "string" or value == "" then
+		return nil
+	end
+	local s = string.lower((string.gsub(value, "%s", "")))
+	local digits = string.match(s, "^rbxassetid://(%d+)")
+	if not digits and string.find(s, "roblox%.com/asset") then
+		digits = string.match(s, "[%?&]id=(%d+)")
+	end
+	if not digits then
+		return nil
+	end
+	digits = string.match(digits, "^0*(%d+)$")
+	if digits == "0" then
+		return nil
+	end
+	return digits
+end
+
+-- Writes the base64 pieces into one buffer without building the joined string.
+function Codec.joinPieces(pieces)
+	local total = 0
+	for i = 1, #pieces do
+		total += #pieces[i]
+	end
+	local joined = buffer.create(total)
+	local offset = 0
+	for i = 1, #pieces do
+		local piece = pieces[i]
+		buffer.writestring(joined, offset, piece)
+		offset += #piece
+	end
+	return joined
+end
+
+function Codec.decodePayload(pieces, encoding, algorithm, expectedBytes)
+	if type(pieces) ~= "table" then
+		error("payload module did not return a table", 0)
+	end
+	for i = 1, #pieces do
+		if type(pieces[i]) ~= "string" then
+			error("payload piece " .. i .. " is not a string", 0)
+		end
+	end
+	local compressed = encoding:Base64Decode(Codec.joinPieces(pieces))
+	local payload = encoding:DecompressBuffer(compressed, algorithm)
+	if expectedBytes and buffer.len(payload) ~= expectedBytes then
+		error(string.format("payload is %d bytes, expected %d", buffer.len(payload), expectedBytes), 0)
+	end
+	return payload
+end
+
+local function need(buf, size, what)
+	if buffer.len(buf) < size then
+		error(string.format("%s: need %d bytes, have %d", what, size, buffer.len(buf)), 0)
+	end
+end
+
+-- Parses a FileMesh v2-v5 header; vertices and faces stay in the payload buffer.
+function Codec.parseMesh(buf)
+	local len = buffer.len(buf)
+	local newline
+	for i = 0, math.min(len, 32) - 1 do
+		if buffer.readu8(buf, i) == 10 then
+			newline = i
+			break
+		end
+	end
+	if not newline then
+		error("mesh: no version line", 0)
+	end
+	local version = string.gsub(buffer.readstring(buf, 0, newline), "%s+$", "")
+	local h = newline + 1
+	local d = { version = version, boneCount = 0, lodCount = 0, lodSize = 4 }
+	if version == "version 2.00" then
+		need(buf, h + 12, "mesh header")
+		d.headerSize = buffer.readu16(buf, h)
+		d.vertexSize = buffer.readu8(buf, h + 2)
+		d.faceSize = buffer.readu8(buf, h + 3)
+		d.vertexCount = buffer.readu32(buf, h + 4)
+		d.faceCount = buffer.readu32(buf, h + 8)
+	elseif version == "version 3.00" or version == "version 3.01" then
+		need(buf, h + 16, "mesh header")
+		d.headerSize = buffer.readu16(buf, h)
+		d.vertexSize = buffer.readu8(buf, h + 2)
+		d.faceSize = buffer.readu8(buf, h + 3)
+		d.lodSize = buffer.readu16(buf, h + 4)
+		d.lodCount = buffer.readu16(buf, h + 6)
+		d.vertexCount = buffer.readu32(buf, h + 8)
+		d.faceCount = buffer.readu32(buf, h + 12)
+	elseif version == "version 4.00" or version == "version 4.01" or version == "version 5.00" then
+		need(buf, h + (if version == "version 5.00" then 32 else 24), "mesh header")
+		d.headerSize = buffer.readu16(buf, h)
+		d.vertexCount = buffer.readu32(buf, h + 4)
+		d.faceCount = buffer.readu32(buf, h + 8)
+		d.lodCount = buffer.readu16(buf, h + 12)
+		d.boneCount = buffer.readu16(buf, h + 14)
+		d.vertexSize = 40
+		d.faceSize = 12
+	else
+		error("mesh: unsupported " .. version, 0)
+	end
+	if d.vertexSize < 36 or d.faceSize < 12 or d.headerSize < 12 then
+		error(string.format("mesh: bad sizes (vertex %d, face %d, header %d)", d.vertexSize, d.faceSize, d.headerSize), 0)
+	end
+	if d.lodSize < 4 then
+		d.lodCount = 0
+	end
+	d.vertexOffset = h + d.headerSize
+	local envelopes = if d.boneCount > 0 then d.vertexCount * 8 else 0
+	d.faceOffset = d.vertexOffset + d.vertexCount * d.vertexSize + envelopes
+	d.lodOffset = d.faceOffset + d.faceCount * d.faceSize
+	need(buf, d.lodOffset, "mesh faces")
+	d.lod0Start, d.lod0End = 0, d.faceCount
+	if d.lodCount >= 2 and d.lodOffset + d.lodCount * d.lodSize <= len then
+		local first = buffer.readu32(buf, d.lodOffset)
+		local second = buffer.readu32(buf, d.lodOffset + d.lodSize)
+		if first < second and second <= d.faceCount then
+			d.lod0Start, d.lod0End = first, second
+		end
+	end
+	return d
+end
+
+function Codec.readVertex(buf, d, i)
+	local o = d.vertexOffset + i * d.vertexSize
+	local r, g, b, a = 255, 255, 255, 255
+	if d.vertexSize >= 40 then
+		r, g, b, a = buffer.readu8(buf, o + 36), buffer.readu8(buf, o + 37), buffer.readu8(buf, o + 38), buffer.readu8(buf, o + 39)
+	end
+	return buffer.readf32(buf, o),
+		buffer.readf32(buf, o + 4),
+		buffer.readf32(buf, o + 8),
+		buffer.readf32(buf, o + 12),
+		buffer.readf32(buf, o + 16),
+		buffer.readf32(buf, o + 20),
+		buffer.readf32(buf, o + 24),
+		buffer.readf32(buf, o + 28),
+		r,
+		g,
+		b,
+		a
+end
+
+-- Keeps the LOD0 triangles and only the vertices they use; drops degenerate and out-of-range faces.
+function Codec.prepareMesh(buf, d)
+	local remap = buffer.create(d.vertexCount * 4)
+	local order = buffer.create(math.max(1, d.vertexCount) * 4)
+	local faces = buffer.create(math.max(1, d.lod0End - d.lod0Start) * 12)
+	local used, tris, skipped = 0, 0, 0
+	local vc = d.vertexCount
+	for f = d.lod0Start, d.lod0End - 1 do
+		local o = d.faceOffset + f * d.faceSize
+		local a, b, c = buffer.readu32(buf, o), buffer.readu32(buf, o + 4), buffer.readu32(buf, o + 8)
+		if a >= vc or b >= vc or c >= vc or a == b or b == c or a == c then
+			skipped += 1
+		else
+			local fo = tris * 12
+			for k = 0, 2 do
+				local old = if k == 0 then a elseif k == 1 then b else c
+				local mapped = buffer.readu32(remap, old * 4)
+				if mapped == 0 then
+					buffer.writeu32(order, used * 4, old)
+					used += 1
+					mapped = used
+					buffer.writeu32(remap, old * 4, mapped)
+				end
+				buffer.writeu32(faces, fo + k * 4, mapped - 1)
+			end
+			tris += 1
+		end
+	end
+	local anyColor = false
+	if d.vertexSize >= 40 then
+		for i = 0, used - 1 do
+			if buffer.readu32(buf, d.vertexOffset + buffer.readu32(order, i * 4) * d.vertexSize + 36) ~= 0xFFFFFFFF then
+				anyColor = true
+				break
+			end
+		end
+	end
+	return { vertexCount = used, triangleCount = tris, skippedFaces = skipped, order = order, faces = faces, anyColor = anyColor }
+end
+
+local function rgb565(c)
+	local r = bit32.rshift(c, 11)
+	local g = bit32.band(bit32.rshift(c, 5), 63)
+	local b = bit32.band(c, 31)
+	return bit32.bor(bit32.lshift(r, 3), bit32.rshift(r, 2)),
+		bit32.bor(bit32.lshift(g, 2), bit32.rshift(g, 4)),
+		bit32.bor(bit32.lshift(b, 3), bit32.rshift(b, 2))
+end
+
+-- Packed RGB (alpha 0) palette; the last value says index 3 is transparent black.
+local function colorPalette(c0, c1, forceFour)
+	local r0, g0, b0 = rgb565(c0)
+	local r1, g1, b1 = rgb565(c1)
+	local p0 = r0 + g0 * 256 + b0 * 65536
+	local p1 = r1 + g1 * 256 + b1 * 65536
+	if forceFour or c0 > c1 then
+		local p2 = (2 * r0 + r1) // 3 + ((2 * g0 + g1) // 3) * 256 + ((2 * b0 + b1) // 3) * 65536
+		local p3 = (r0 + 2 * r1) // 3 + ((g0 + 2 * g1) // 3) * 256 + ((b0 + 2 * b1) // 3) * 65536
+		return p0, p1, p2, p3, false
+	end
+	return p0, p1, (r0 + r1) // 2 + ((g0 + g1) // 2) * 256 + ((b0 + b1) // 2) * 65536, 0, true
+end
+
+local function alphaPalette(pal, a0, a1)
+	pal[1] = a0
+	pal[2] = a1
+	if a0 > a1 then
+		for i = 1, 6 do
+			pal[i + 2] = ((7 - i) * a0 + i * a1) // 7
+		end
+	else
+		for i = 1, 4 do
+			pal[i + 2] = ((5 - i) * a0 + i * a1) // 5
+		end
+		pal[7] = 0
+		pal[8] = 255
+	end
+end
+
+function Codec.decodeBC1(src, w, h, yieldFn)
+	local bw, bh = (w + 3) // 4, (h + 3) // 4
+	need(src, bw * bh * 8, "bc1")
+	local out = buffer.create(w * h * 4)
+	local so = 0
+	for by = 0, bh - 1 do
+		local py = by * 4
+		local rows = math.min(4, h - py)
+		for bx = 0, bw - 1 do
+			local px = bx * 4
+			local cols = math.min(4, w - px)
+			local p0, p1, p2, p3, three = colorPalette(buffer.readu16(src, so), buffer.readu16(src, so + 2), false)
+			p0 += OPAQUE
+			p1 += OPAQUE
+			p2 += OPAQUE
+			if not three then
+				p3 += OPAQUE
+			end
+			local idx = buffer.readu32(src, so + 4)
+			so += 8
+			for row = 0, rows - 1 do
+				local o = ((py + row) * w + px) * 4
+				local bits = bit32.rshift(idx, row * 8)
+				for _ = 1, cols do
+					local s = bit32.band(bits, 3)
+					buffer.writeu32(out, o, if s == 0 then p0 elseif s == 1 then p1 elseif s == 2 then p2 else p3)
+					bits = bit32.rshift(bits, 2)
+					o += 4
+				end
+			end
+		end
+		if yieldFn then
+			yieldFn()
+		end
+	end
+	return out
+end
+
+function Codec.decodeBC3(src, w, h, yieldFn)
+	local bw, bh = (w + 3) // 4, (h + 3) // 4
+	need(src, bw * bh * 16, "bc3")
+	local out = buffer.create(w * h * 4)
+	local pal = table.create(8, 0)
+	local so = 0
+	for by = 0, bh - 1 do
+		local py = by * 4
+		local rows = math.min(4, h - py)
+		for bx = 0, bw - 1 do
+			local px = bx * 4
+			local cols = math.min(4, w - px)
+			alphaPalette(pal, buffer.readu8(src, so), buffer.readu8(src, so + 1))
+			local lo = buffer.readu16(src, so + 2) + buffer.readu8(src, so + 4) * 65536
+			local hi = buffer.readu8(src, so + 5) + buffer.readu16(src, so + 6) * 256
+			local p0, p1, p2, p3 = colorPalette(buffer.readu16(src, so + 8), buffer.readu16(src, so + 10), true)
+			local idx = buffer.readu32(src, so + 12)
+			so += 16
+			for row = 0, rows - 1 do
+				local o = ((py + row) * w + px) * 4
+				local abits = bit32.rshift(if row < 2 then lo else hi, (row % 2) * 12)
+				local cbits = bit32.rshift(idx, row * 8)
+				for _ = 1, cols do
+					local s = bit32.band(cbits, 3)
+					local rgb = if s == 0 then p0 elseif s == 1 then p1 elseif s == 2 then p2 else p3
+					buffer.writeu32(out, o, rgb + pal[bit32.band(abits, 7) + 1] * 16777216)
+					abits = bit32.rshift(abits, 3)
+					cbits = bit32.rshift(cbits, 2)
+					o += 4
+				end
+			end
+		end
+		if yieldFn then
+			yieldFn()
+		end
+	end
+	return out
+end
+
+function Codec.decodeBC4(src, w, h, yieldFn)
+	local bw, bh = (w + 3) // 4, (h + 3) // 4
+	need(src, bw * bh * 8, "bc4")
+	local out = buffer.create(w * h * 4)
+	local pal = table.create(8, 0)
+	local so = 0
+	for by = 0, bh - 1 do
+		local py = by * 4
+		local rows = math.min(4, h - py)
+		for bx = 0, bw - 1 do
+			local px = bx * 4
+			local cols = math.min(4, w - px)
+			alphaPalette(pal, buffer.readu8(src, so), buffer.readu8(src, so + 1))
+			local lo = buffer.readu16(src, so + 2) + buffer.readu8(src, so + 4) * 65536
+			local hi = buffer.readu8(src, so + 5) + buffer.readu16(src, so + 6) * 256
+			so += 8
+			for row = 0, rows - 1 do
+				local o = ((py + row) * w + px) * 4
+				local bits = bit32.rshift(if row < 2 then lo else hi, (row % 2) * 12)
+				for _ = 1, cols do
+					buffer.writeu32(out, o, pal[bit32.band(bits, 7) + 1] * 65793 + OPAQUE)
+					bits = bit32.rshift(bits, 3)
+					o += 4
+				end
+			end
+		end
+		if yieldFn then
+			yieldFn()
+		end
+	end
+	return out
+end
+
+local normalLut
+-- Blue channel for every (R, G) pair of a BC5 tangent-space normal.
+local function normalZ()
+	if normalLut then
+		return normalLut
+	end
+	normalLut = buffer.create(65536)
+	for r = 0, 255 do
+		local x = r / 255 * 2 - 1
+		for g = 0, 255 do
+			local y = g / 255 * 2 - 1
+			local z = math.sqrt(math.max(0, 1 - x * x - y * y))
+			buffer.writeu8(normalLut, r * 256 + g, math.min(255, math.floor((z * 0.5 + 0.5) * 255 + 0.5)))
+		end
+	end
+	return normalLut
+end
+
+function Codec.decodeBC5(src, w, h, yieldFn)
+	local bw, bh = (w + 3) // 4, (h + 3) // 4
+	need(src, bw * bh * 16, "bc5")
+	local out = buffer.create(w * h * 4)
+	local lut = normalZ()
+	local palR, palG = table.create(8, 0), table.create(8, 0)
+	local so = 0
+	for by = 0, bh - 1 do
+		local py = by * 4
+		local rows = math.min(4, h - py)
+		for bx = 0, bw - 1 do
+			local px = bx * 4
+			local cols = math.min(4, w - px)
+			alphaPalette(palR, buffer.readu8(src, so), buffer.readu8(src, so + 1))
+			local rlo = buffer.readu16(src, so + 2) + buffer.readu8(src, so + 4) * 65536
+			local rhi = buffer.readu8(src, so + 5) + buffer.readu16(src, so + 6) * 256
+			alphaPalette(palG, buffer.readu8(src, so + 8), buffer.readu8(src, so + 9))
+			local glo = buffer.readu16(src, so + 10) + buffer.readu8(src, so + 12) * 65536
+			local ghi = buffer.readu8(src, so + 13) + buffer.readu16(src, so + 14) * 256
+			so += 16
+			for row = 0, rows - 1 do
+				local o = ((py + row) * w + px) * 4
+				local shift = (row % 2) * 12
+				local rbits = bit32.rshift(if row < 2 then rlo else rhi, shift)
+				local gbits = bit32.rshift(if row < 2 then glo else ghi, shift)
+				for _ = 1, cols do
+					local r = palR[bit32.band(rbits, 7) + 1]
+					local g = palG[bit32.band(gbits, 7) + 1]
+					buffer.writeu32(out, o, r + g * 256 + buffer.readu8(lut, r * 256 + g) * 65536 + OPAQUE)
+					rbits = bit32.rshift(rbits, 3)
+					gbits = bit32.rshift(gbits, 3)
+					o += 4
+				end
+			end
+		end
+		if yieldFn then
+			yieldFn()
+		end
+	end
+	return out
+end
+
+-- Returns straight-alpha RGBA8 pixels, row-major from the top-left.
+function Codec.decodeImage(payload, format, w, h, yieldFn)
+	if w <= 0 or h <= 0 then
+		error(string.format("image: bad size %dx%d", w, h), 0)
+	end
+	if format == "rgba8" then
+		if buffer.len(payload) ~= w * h * 4 then
+			error(string.format("rgba8: %d bytes for %dx%d", buffer.len(payload), w, h), 0)
+		end
+		return payload
+	elseif format == "bc1" then
+		return Codec.decodeBC1(payload, w, h, yieldFn)
+	elseif format == "bc3" then
+		return Codec.decodeBC3(payload, w, h, yieldFn)
+	elseif format == "bc4" then
+		return Codec.decodeBC4(payload, w, h, yieldFn)
+	elseif format == "bc5" then
+		return Codec.decodeBC5(payload, w, h, yieldFn)
+	end
+	error("image: unsupported format " .. tostring(format), 0)
+end
+
+-- 2x2 box filter; colour is weighted by alpha so transparent texels do not darken edges.
+function Codec.downscale2x(src, w, h, yieldFn)
+	local w2, h2 = math.max(1, w // 2), math.max(1, h // 2)
+	local out = buffer.create(w2 * h2 * 4)
+	for y = 0, h2 - 1 do
+		local row0 = math.min(2 * y, h - 1) * w
+		local row1 = math.min(2 * y + 1, h - 1) * w
+		local o = y * w2 * 4
+		for x = 0, w2 - 1 do
+			local x0 = math.min(2 * x, w - 1)
+			local x1 = math.min(2 * x + 1, w - 1)
+			local i00, i01, i10, i11 = (row0 + x0) * 4, (row0 + x1) * 4, (row1 + x0) * 4, (row1 + x1) * 4
+			local a00, a01 = buffer.readu8(src, i00 + 3), buffer.readu8(src, i01 + 3)
+			local a10, a11 = buffer.readu8(src, i10 + 3), buffer.readu8(src, i11 + 3)
+			local sa = a00 + a01 + a10 + a11
+			local r, g, b
+			if sa == 1020 or sa == 0 then
+				r = (buffer.readu8(src, i00) + buffer.readu8(src, i01) + buffer.readu8(src, i10) + buffer.readu8(src, i11) + 2) // 4
+				g = (buffer.readu8(src, i00 + 1) + buffer.readu8(src, i01 + 1) + buffer.readu8(src, i10 + 1) + buffer.readu8(src, i11 + 1) + 2) // 4
+				b = (buffer.readu8(src, i00 + 2) + buffer.readu8(src, i01 + 2) + buffer.readu8(src, i10 + 2) + buffer.readu8(src, i11 + 2) + 2) // 4
+			else
+				local half = sa // 2
+				r = (buffer.readu8(src, i00) * a00 + buffer.readu8(src, i01) * a01 + buffer.readu8(src, i10) * a10 + buffer.readu8(src, i11) * a11 + half) // sa
+				g = (buffer.readu8(src, i00 + 1) * a00 + buffer.readu8(src, i01 + 1) * a01 + buffer.readu8(src, i10 + 1) * a10 + buffer.readu8(src, i11 + 1) * a11 + half) // sa
+				b = (buffer.readu8(src, i00 + 2) * a00 + buffer.readu8(src, i01 + 2) * a01 + buffer.readu8(src, i10 + 2) * a10 + buffer.readu8(src, i11 + 2) * a11 + half) // sa
+			end
+			buffer.writeu32(out, o, r + g * 256 + b * 65536 + ((sa + 2) // 4) * 16777216)
+			o += 4
+		end
+		if yieldFn then
+			yieldFn()
+		end
+	end
+	return out, w2, h2
+end
+
+-- Longest side to build at, and why.
+function Codec.targetSize(w, h, maxSize, tierSize)
+	local target, reason = math.max(w, h), "source"
+	if maxSize and maxSize > 0 and maxSize < target then
+		target, reason = maxSize, "MaxSize " .. maxSize
+	end
+	if tierSize and tierSize < target then
+		target, reason = tierSize, "tier " .. tierSize
+	end
+	return target, reason
+end
+
+-- Index of the largest level whose longest side fits the target.
+function Codec.pickLevel(levels, target)
+	local best, bestSide = nil, -1
+	for i, level in levels do
+		local side = math.max(level.w, level.h)
+		if level.w > 0 and level.h > 0 and side <= target and side > bestSide then
+			best, bestSide = i, side
+		end
+	end
+	return best
+end
+
+function Codec.smallestLevel(levels)
+	local best, bestSide = nil, math.huge
+	for i, level in levels do
+		local side = math.max(level.w, level.h)
+		if level.w > 0 and level.h > 0 and side < bestSide then
+			best, bestSide = i, side
+		end
+	end
+	return best
+end
+
+function Codec.nextLowerTier(size)
+	for i = #Codec.TIER_SIZES, 1, -1 do
+		if Codec.TIER_SIZES[i] < size then
+			return Codec.TIER_SIZES[i]
+		end
+	end
+	return nil
+end
+
+function Codec.formatLevels(levels)
+	local parts = table.create(#levels)
+	for i, level in levels do
+		parts[i] = string.format("%d:%dx%d", level.level, level.w, level.h)
+	end
+	return table.concat(parts, ",")
+end
+
+function Codec.parseLevels(text)
+	local levels = {}
+	if type(text) ~= "string" then
+		return levels
+	end
+	for n, w, h in string.gmatch(text, "(%d+):(%d+)x(%d+)") do
+		table.insert(levels, { level = tonumber(n), w = tonumber(w), h = tonumber(h) })
+	end
+	return levels
+end
+
+function Codec.parseSize(text)
+	if type(text) ~= "string" then
+		return 0, 0
+	end
+	local w, h = string.match(text, "^(%d+)x(%d+)$")
+	return tonumber(w) or 0, tonumber(h) or 0
+end
+
+-- Reads RIFF WAVE chunk layout; PCM 8/16/24/32-bit and float 32/64, plain or extensible.
+function Codec.parseWav(buf)
+	local len = buffer.len(buf)
+	if len < 12 or buffer.readstring(buf, 0, 4) ~= "RIFF" or buffer.readstring(buf, 8, 4) ~= "WAVE" then
+		error("wav: not a RIFF WAVE file", 0)
+	end
+	local info
+	local dataOffset, dataLength
+	local o = 12
+	while o + 8 <= len do
+		local id = buffer.readstring(buf, o, 4)
+		local size = buffer.readu32(buf, o + 4)
+		local body = o + 8
+		if id == "fmt " and size >= 16 and body + 16 <= len then
+			local tag = buffer.readu16(buf, body)
+			if tag == 0xFFFE and size >= 40 and body + 26 <= len then
+				tag = buffer.readu16(buf, body + 24)
+			end
+			info = {
+				format = tag,
+				channels = buffer.readu16(buf, body + 2),
+				rate = buffer.readu32(buf, body + 4),
+				blockAlign = buffer.readu16(buf, body + 12),
+				bits = buffer.readu16(buf, body + 14),
+			}
+		elseif id == "data" then
+			dataOffset = body
+			dataLength = math.min(size, len - body)
+		end
+		o = body + size + size % 2
+	end
+	if not info then
+		error("wav: no fmt chunk", 0)
+	end
+	if not dataOffset then
+		error("wav: no data chunk", 0)
+	end
+	local f, bits = info.format, info.bits
+	if not ((f == 1 and (bits == 8 or bits == 16 or bits == 24 or bits == 32)) or (f == 3 and (bits == 32 or bits == 64))) then
+		error(string.format("wav: unsupported format %d with %d bits", f, bits), 0)
+	end
+	if info.channels < 1 or info.rate < 1 then
+		error("wav: bad channel count or rate", 0)
+	end
+	local frameBytes = info.channels * bits // 8
+	if info.blockAlign < frameBytes then
+		info.blockAlign = frameBytes
+	end
+	info.dataOffset = dataOffset
+	info.dataLength = dataLength
+	info.frames = dataLength // info.blockAlign
+	return info
+end
+
+-- Averages the channels into a float32 buffer at the file's own rate.
+function Codec.wavToMono(buf, info, yieldFn)
+	local frames, channels, block = info.frames, info.channels, info.blockAlign
+	local bytes = info.bits // 8
+	local f, bits = info.format, info.bits
+	local out = buffer.create(frames * 4)
+	local scale = 1 / channels
+	local o = info.dataOffset
+	for i = 0, frames - 1 do
+		local sum = 0
+		local so = o
+		for _ = 1, channels do
+			local s
+			if f == 3 then
+				s = if bits == 32 then buffer.readf32(buf, so) else buffer.readf64(buf, so)
+			elseif bits == 16 then
+				s = buffer.readi16(buf, so) / 32768
+			elseif bits == 8 then
+				s = (buffer.readu8(buf, so) - 128) / 128
+			elseif bits == 24 then
+				local v = buffer.readu16(buf, so) + buffer.readu8(buf, so + 2) * 65536
+				if v >= 8388608 then
+					v -= 16777216
+				end
+				s = v / 8388608
+			else
+				s = buffer.readi32(buf, so) / 2147483648
+			end
+			sum += s
+			so += bytes
+		end
+		buffer.writef32(out, i * 4, sum * scale)
+		o += block
+		if yieldFn and i % 65536 == 65535 then
+			yieldFn()
+		end
+	end
+	return out, frames
+end
+
+function Codec.resampleLinear(src, frames, srcRate, dstRate, yieldFn)
+	if srcRate == dstRate or frames == 0 then
+		return src, frames
+	end
+	local outFrames = (frames * dstRate) // srcRate
+	local out = buffer.create(outFrames * 4)
+	local step = srcRate / dstRate
+	local last = frames - 1
+	for i = 0, outFrames - 1 do
+		local p = i * step
+		local i0 = p // 1
+		local s0 = buffer.readf32(src, i0 * 4)
+		local s1 = if i0 < last then buffer.readf32(src, i0 * 4 + 4) else s0
+		buffer.writef32(out, i * 4, s0 + (s1 - s0) * (p - i0))
+		if yieldFn and i % 65536 == 65535 then
+			yieldFn()
+		end
+	end
+	return out, outFrames
+end
+
+function Codec.decodeWavMono(buf, yieldFn)
+	local info = Codec.parseWav(buf)
+	local mono, frames = Codec.wavToMono(buf, info, yieldFn)
+	local data, outFrames = Codec.resampleLinear(mono, frames, info.rate, Codec.MIX_RATE, yieldFn)
+	return data, outFrames, info
+end
+
+-- Playback state for one sound in the mixer; times are seconds, positions are frames at MIX_RATE.
+function Codec.newVoice(data, frames, options)
+	local rate = Codec.MIX_RATE
+	local startFrame, endFrame = 0, frames
+	local rMin, rMax = options.regionMin, options.regionMax
+	if rMin and rMax and rMin ~= rMax then
+		startFrame = math.clamp(rMin * rate, 0, frames)
+		endFrame = math.clamp(rMax * rate, startFrame, frames)
+	end
+	local loopStart, loopEnd = startFrame, endFrame
+	local lMin, lMax = options.loopMin, options.loopMax
+	if lMin and lMax and lMin ~= lMax then
+		loopStart = math.clamp(lMin * rate, startFrame, endFrame)
+		loopEnd = math.clamp(lMax * rate, loopStart, endFrame)
+	end
+	return {
+		data = data,
+		frames = frames,
+		pos = math.max((options.start or 0) * rate, startFrame),
+		speed = options.speed or 1,
+		gain = options.gain or 1,
+		looped = options.looped == true,
+		endFrame = endFrame,
+		loopStart = loopStart,
+		loopEnd = loopEnd,
+		finished = false,
+	}
+end
+
+-- Mixes the voices into a float32 buffer of `frames` samples, clamped to [-1, 1]; sets voice.finished.
+function Codec.mix(out, frames, voices)
+	buffer.fill(out, 0, 0, frames * 4)
+	for _, v in voices do
+		if not v.finished then
+			local data, last = v.data, v.frames - 1
+			local pos, speed, gain = v.pos, math.max(v.speed, 0), v.gain
+			local looped = v.looped and v.loopEnd > v.loopStart
+			local stop = if looped then v.loopEnd else v.endFrame
+			local span = v.loopEnd - v.loopStart
+			for i = 0, frames - 1 do
+				if pos >= stop then
+					if not looped then
+						v.finished = true
+						break
+					end
+					while pos >= stop do
+						pos -= span
+					end
+				end
+				local i0 = pos // 1
+				local s0 = buffer.readf32(data, i0 * 4)
+				local s1 = if i0 < last then buffer.readf32(data, i0 * 4 + 4) else s0
+				buffer.writef32(out, i * 4, buffer.readf32(out, i * 4) + (s0 + (s1 - s0) * (pos - i0)) * gain)
+				pos += speed
+			end
+			if not v.finished and not looped and pos >= stop then
+				v.finished = true
+			end
+			v.pos = pos
+		end
+	end
+	for i = 0, frames - 1 do
+		local s = buffer.readf32(out, i * 4)
+		if s > 1 then
+			buffer.writef32(out, i * 4, 1)
+		elseif s < -1 then
+			buffer.writef32(out, i * 4, -1)
+		end
+	end
+end
+
+-- RollOffMode values: 0 Inverse, 1 Linear, 2 LinearSquare, 3 InverseTapered.
+function Codec.rolloffGain(mode, distance, minDistance, maxDistance)
+	if distance >= maxDistance then
+		return 0
+	end
+	if distance <= minDistance or distance <= 0 then
+		return 1
+	end
+	local inverse = minDistance / distance
+	local linear = (maxDistance - distance) / math.max(maxDistance - minDistance, 1e-6)
+	if mode == 0 then
+		return inverse
+	elseif mode == 1 then
+		return linear
+	elseif mode == 2 then
+		return linear * linear
+	end
+	return math.min(inverse, linear * linear)
+end
+
+-- Device texture tier. A touch device without a keyboard counts as mobile.
+function Codec.chooseTier(touch, keyboard, savedLevel, memoryMb, steadyFastFrames, hadFailure)
+	if hadFailure then
+		return "Low"
+	end
+	local level = savedLevel or 0
+	if touch and not keyboard then
+		if level >= 1 and level <= 3 then
+			return "Low"
+		end
+		if memoryMb and memoryMb > Codec.LOW_MEMORY_MB then
+			return "Low"
+		end
+		if level >= 7 then
+			return "High"
+		end
+		return "Medium"
+	end
+	if level >= 9 then
+		return "Ultra"
+	end
+	if level == 0 then
+		if (steadyFastFrames or 0) >= Codec.ULTRA_STEADY_FRAMES then
+			return "Ultra"
+		end
+		return "High"
+	end
+	if level >= 6 then
+		return "High"
+	end
+	return "Medium"
+end
+
+local warned = {}
+function Codec.warnOnce(key, message)
+	if warned[key] then
+		return
+	end
+	warned[key] = true
+	warn(Codec.LOG .. " " .. message)
+end
+
+function Codec.newPacer(budget)
+	local last = os.clock()
+	return function()
+		if os.clock() - last >= budget then
+			task.wait()
+			last = os.clock()
+		end
+	end
+end
+
+-- Runs build once per key; concurrent callers wait for the first. Returns value, err.
+function Codec.singleFlight(cache, key, build)
+	local slot = cache[key]
+	if slot then
+		while slot.pending do
+			task.wait()
+		end
+		return slot.value, slot.err
+	end
+	slot = { pending = true }
+	cache[key] = slot
+	local ok, value, err = pcall(build)
+	if ok then
+		slot.value, slot.err = value, err
+	else
+		slot.err = tostring(value)
+	end
+	slot.pending = false
+	return slot.value, slot.err
+end
+
+function Codec.findStore(parent, name)
+	local store = parent:FindFirstChild(name)
+	if store and store:GetAttribute("Schema") == Codec.SCHEMA then
+		return store
+	end
+	return nil
+end
+
+-- Stored asset id referenced by a property pair, read from the Content (or the legacy string).
+function Codec.readContentId(inst, pair)
+	local ok, uri = pcall(function()
+		local content = inst[pair[1]]
+		return if content == nil then nil else content.Uri
+	end)
+	if ok then
+		return Codec.parseAssetId(uri)
+	end
+	if pair[2] then
+		local okLegacy, text = pcall(function()
+			return inst[pair[2]]
+		end)
+		if okLegacy then
+			return Codec.parseAssetId(text)
+		end
+	end
+	return nil
+end
+
+function Codec.hasContent(content)
+	local ok, present = pcall(function()
+		return content ~= nil and content.SourceType ~= Enum.ContentSourceType.None
+	end)
+	return ok and present
+end
+
+function Codec.copyAttributesAndTags(from, to)
+	pcall(function()
+		for name, value in from:GetAttributes() do
+			to:SetAttribute(name, value)
+		end
+		for _, tag in from:GetTags() do
+			to:AddTag(tag)
+		end
+	end)
+end
+
+function Codec.createSurfaceAppearance(assetService, maps, dropOrder)
+	local current = table.clone(maps)
+	local leftOut = {}
+	local ok, result = pcall(assetService.CreateSurfaceAppearanceAsync, assetService, current)
+	if ok and result then
+		return result, leftOut
+	end
+	local lastError = result
+	for _, key in dropOrder do
+		if current[key] ~= nil then
+			current[key] = nil
+			table.insert(leftOut, key)
+			ok, result = pcall(assetService.CreateSurfaceAppearanceAsync, assetService, current)
+			if ok and result then
+				return result, leftOut
+			end
+			lastError = result
+		end
+	end
+	return nil, leftOut, tostring(lastError)
+end
+
+-- New unparented SurfaceAppearance with the maps `choose(key, content)` replaces, the others kept.
+-- choose returns replacementContent?, storedId?. Returns nil when nothing was replaced.
+function Codec.rebuildSurfaceAppearance(assetService, sa, choose)
+	local maps, ids, kept, replaced = {}, {}, {}, {}
+	for _, pair in Codec.SURFACE_MAPS do
+		local key = pair[1]
+		local okRead, current = pcall(function()
+			return sa[pair[2]]
+		end)
+		local replacement, id = choose(key, if okRead then current else nil)
+		if replacement then
+			maps[key] = replacement
+			ids[key] = id
+			table.insert(replaced, key)
+		elseif okRead and Codec.hasContent(current) then
+			maps[key] = current
+			table.insert(kept, key)
+		end
+	end
+	if #replaced == 0 then
+		return nil
+	end
+	local dropOrder = table.clone(kept)
+	for _, key in replaced do
+		table.insert(dropOrder, key)
+	end
+	local newSa, leftOut, err = Codec.createSurfaceAppearance(assetService, maps, dropOrder)
+	if not newSa then
+		return nil, leftOut, err
+	end
+	for _, prop in { "AlphaMode", "Color", "EmissiveStrength", "EmissiveTint", "ResampleMode" } do
+		pcall(function()
+			newSa[prop] = sa[prop]
+		end)
+	end
+	newSa.Name = sa.Name
+	Codec.copyAttributesAndTags(sa, newSa)
+	for _, pair in Codec.SURFACE_MAPS do
+		local id = ids[pair[1]]
+		if id then
+			newSa:SetAttribute("NexaImage_" .. pair[1], id)
+		end
+	end
+	pcall(function()
+		newSa:AddTag("NexaImage")
+	end)
+	return newSa, leftOut
+end
+
+local function finite(x)
+	return if x ~= x or x == math.huge or x == -math.huge then 0 else x
+end
+
+local function batchFill(em, prep, positions, normals, uvs, colors, alphas)
+	local A = Enum.MeshAttribute
+	local vIds = em:BatchAdd(A.Vertex, positions)
+	local nIds = em:BatchAdd(A.Normal, normals)
+	local uIds = em:BatchAdd(A.UV, uvs)
+	local cIds = if colors then em:BatchAdd(A.Color, colors, alphas) else nil
+	local n = prep.vertexCount
+	if #vIds ~= n or #nIds ~= n or #uIds ~= n or (cIds and #cIds ~= n) then
+		error("BatchAdd returned the wrong number of ids", 0)
+	end
+	local count = prep.triangleCount
+	local fv, fn, fu = table.create(count), table.create(count), table.create(count)
+	local fc = if cIds then table.create(count) else nil
+	for f = 1, count do
+		local o = (f - 1) * 12
+		local a = buffer.readu32(prep.faces, o) + 1
+		local b = buffer.readu32(prep.faces, o + 4) + 1
+		local c = buffer.readu32(prep.faces, o + 8) + 1
+		fv[f] = { vIds[a], vIds[b], vIds[c] }
+		fn[f] = { nIds[a], nIds[b], nIds[c] }
+		fu[f] = { uIds[a], uIds[b], uIds[c] }
+		if fc then
+			fc[f] = { cIds[a], cIds[b], cIds[c] }
+		end
+	end
+	local fIds = em:BatchAdd(A.Face, fv)
+	if #fIds ~= count then
+		error("BatchAdd(Face) returned the wrong number of ids", 0)
+	end
+	em:BatchSetFaceAttributes(fIds, fn)
+	em:BatchSetFaceAttributes(fIds, fu)
+	if fc then
+		em:BatchSetFaceAttributes(fIds, fc)
+	end
+	em:RemoveUnused()
+end
+
+local function singleFill(em, prep, positions, normals, uvs, colors, alphas, pace)
+	local n = prep.vertexCount
+	local vIds, nIds, uIds = table.create(n), table.create(n), table.create(n)
+	local cIds = if colors then table.create(n) else nil
+	for i = 1, n do
+		vIds[i] = em:AddVertex(positions[i])
+		nIds[i] = em:AddNormal(normals[i])
+		uIds[i] = em:AddUV(uvs[i])
+		if cIds then
+			cIds[i] = em:AddColor(colors[i], alphas[i])
+		end
+		if pace and i % 1024 == 0 then
+			pace()
+		end
+	end
+	for f = 1, prep.triangleCount do
+		local o = (f - 1) * 12
+		local a = buffer.readu32(prep.faces, o) + 1
+		local b = buffer.readu32(prep.faces, o + 4) + 1
+		local c = buffer.readu32(prep.faces, o + 8) + 1
+		local fid = em:AddTriangle(vIds[a], vIds[b], vIds[c])
+		em:SetFaceNormals(fid, { nIds[a], nIds[b], nIds[c] })
+		em:SetFaceUVs(fid, { uIds[a], uIds[b], uIds[c] })
+		if cIds then
+			em:SetFaceColors(fid, { cIds[a], cIds[b], cIds[c] })
+		end
+		if pace and f % 1024 == 0 then
+			pace()
+		end
+	end
+	em:RemoveUnused()
+end
+
+-- Builds an EditableMesh from FileMesh bytes. Returns em or nil, err; a third value notes a fallback.
+function Codec.buildEditableMesh(assetService, payload, d, prep, pace)
+	local n = prep.vertexCount
+	local positions, normals, uvs = table.create(n), table.create(n), table.create(n)
+	local colors = if prep.anyColor then table.create(n) else nil
+	local alphas = if prep.anyColor then table.create(n) else nil
+	for i = 1, n do
+		local px, py, pz, nx, ny, nz, u, v, r, g, b, a = Codec.readVertex(payload, d, buffer.readu32(prep.order, (i - 1) * 4))
+		positions[i] = Vector3.new(finite(px), finite(py), finite(pz))
+		nx, ny, nz = finite(nx), finite(ny), finite(nz)
+		normals[i] = if nx * nx + ny * ny + nz * nz > 1e-12 then Vector3.new(nx, ny, nz) else Vector3.yAxis
+		uvs[i] = Vector2.new(finite(u), finite(v))
+		if colors then
+			colors[i] = Color3.fromRGB(r, g, b)
+			alphas[i] = a / 255
+		end
+		if pace and i % 4096 == 0 then
+			pace()
+		end
+	end
+	local okCreate, em = pcall(assetService.CreateEditableMesh, assetService)
+	if not okCreate or not em then
+		return nil, "CreateEditableMesh failed (editable memory budget): " .. tostring(em)
+	end
+	local okBatch, batchError = pcall(batchFill, em, prep, positions, normals, uvs, colors, alphas)
+	if okBatch then
+		return em
+	end
+	em:Destroy()
+	okCreate, em = pcall(assetService.CreateEditableMesh, assetService)
+	if not okCreate or not em then
+		return nil, "CreateEditableMesh failed (editable memory budget): " .. tostring(em)
+	end
+	local okSingle, singleError = pcall(singleFill, em, prep, positions, normals, uvs, colors, alphas, pace)
+	if not okSingle then
+		em:Destroy()
+		return nil, "EditableMesh build failed: " .. tostring(singleError)
+	end
+	return em, nil, "EditableMesh batch API failed (" .. tostring(batchError) .. "); used the per-element API"
+end
+
+-- Opaque DataModel content for an EditableMesh/EditableImage. Returns content or nil, err.
+-- Roblox's release post says this content replicates server to client and works in published
+-- experiences (DevForum, Roblox staff, "[Full Release] Introducing CreateDataModelContent", topic 4541898).
+function Codec.dataModelContent(assetService, editable)
+	local ok, result, content = pcall(function()
+		return assetService:CreateDataModelContentAsync(Content.fromObject(editable))
+	end)
+	if not ok then
+		return nil, "CreateDataModelContentAsync failed: " .. tostring(result)
+	end
+	if result ~= Enum.CreateContentResult.Success then
+		return nil, "CreateDataModelContentAsync returned " .. tostring(result)
+	end
+	return content
+end
+
+-- Mesh content from FileMesh bytes. Returns content, err, note, keptEditable (object fallback only).
+function Codec.meshContent(assetService, payload, allowObjectContent, pace)
+	local d = Codec.parseMesh(payload)
+	local prep = Codec.prepareMesh(payload, d)
+	if prep.vertexCount > Codec.MAX_MESH_VERTICES or prep.triangleCount > Codec.MAX_MESH_TRIANGLES then
+		return nil,
+			string.format(
+				"%d vertices / %d triangles exceed the EditableMesh limit (%d / %d)",
+				prep.vertexCount,
+				prep.triangleCount,
+				Codec.MAX_MESH_VERTICES,
+				Codec.MAX_MESH_TRIANGLES
+			)
+	end
+	if prep.triangleCount == 0 then
+		return nil, "mesh has no usable triangles"
+	end
+	local notes = {}
+	if d.boneCount > 0 then
+		table.insert(notes, "skinned meshes are built static; bones are ignored")
+	end
+	local em, err, note = Codec.buildEditableMesh(assetService, payload, d, prep, pace)
+	if not em then
+		return nil, err
+	end
+	if note then
+		table.insert(notes, note)
+	end
+	local content, contentError = Codec.dataModelContent(assetService, em)
+	if content then
+		em:Destroy()
+		return content, nil, if #notes > 0 then table.concat(notes, "; ") else nil
+	end
+	if allowObjectContent then
+		table.insert(notes, contentError .. "; using the EditableMesh directly")
+		return Content.fromObject(em), nil, table.concat(notes, "; "), em
+	end
+	em:Destroy()
+	return nil, contentError
+end
+
+function Codec.newEditableImage(assetService, w, h)
+	local okCreate, ei = pcall(assetService.CreateEditableImage, assetService, { Size = Vector2.new(w, h) })
+	if not okCreate or not ei then
+		return nil, "CreateEditableImage " .. w .. "x" .. h .. " failed: " .. tostring(ei)
+	end
+	return ei
+end
+
+-- Image content from RGBA8 pixels written into `ei` (which this takes over).
+-- Returns content, err, keptEditable (object fallback only).
+function Codec.imageContent(assetService, ei, rgba, w, h, allowObjectContent)
+	local okWrite, writeError = pcall(ei.WritePixelsBuffer, ei, Vector2.zero, Vector2.new(w, h), rgba)
+	if not okWrite then
+		ei:Destroy()
+		return nil, "WritePixelsBuffer failed: " .. tostring(writeError)
+	end
+	local content, err = Codec.dataModelContent(assetService, ei)
+	if content then
+		ei:Destroy()
+		return content
+	end
+	if allowObjectContent then
+		return Content.fromObject(ei), err, ei
+	end
+	ei:Destroy()
+	return nil, err
+end
+
+-- Builds an image at the largest stored level fitting `target`, one tier lower after every failure.
+-- Roblox documents EditableImage.Size as at most 1024x1024 (engine API reference, EditableImage.Size);
+-- trying larger stored levels first and stepping down is ours.
+-- The EditableImage is created before the level is decoded, so a size the device refuses costs no
+-- transfer or decoding. ctx: assetService, decode(level) -> rgba, pace, allowObjectContent. Returns
+-- { content, w, h, editable?, notes, failed } or nil, err, failed; failed lists the sides that failed.
+function Codec.buildImage(levels, target, ctx)
+	local notes = {}
+	local failed = {}
+	local rgba, w, h, decodedLevel
+	while true do
+		local index = Codec.pickLevel(levels, target)
+		local level = levels[index or Codec.smallestLevel(levels)]
+		local pw, ph = level.w, level.h
+		while math.max(pw, ph) > target do
+			pw, ph = math.max(1, pw // 2), math.max(1, ph // 2)
+		end
+		local ei, err = Codec.newEditableImage(ctx.assetService, pw, ph)
+		if ei then
+			local okPixels, pixelError = pcall(function()
+				if decodedLevel ~= level then
+					rgba, w, h, decodedLevel = ctx.decode(level), level.w, level.h, level
+					if level.level > 0 then
+						table.insert(notes, "stored copy " .. level.level)
+					end
+				end
+				if w ~= pw or h ~= ph then
+					while w > pw or h > ph do
+						rgba, w, h = Codec.downscale2x(rgba, w, h, ctx.pace)
+					end
+					table.insert(notes, "downscaled")
+				end
+			end)
+			if not okPixels then
+				ei:Destroy()
+				error(pixelError, 0)
+			end
+			local content, contentError, editable = Codec.imageContent(ctx.assetService, ei, rgba, w, h, ctx.allowObjectContent)
+			if content then
+				if contentError then
+					table.insert(notes, contentError .. "; using the EditableImage directly")
+				end
+				return { content = content, w = w, h = h, editable = editable, notes = table.concat(notes, ", "), failed = failed }
+			end
+			err = contentError
+		end
+		table.insert(failed, math.max(pw, ph))
+		local lower = Codec.nextLowerTier(math.max(pw, ph))
+		if not lower then
+			return nil, err, failed
+		end
+		table.insert(notes, err)
+		target = lower
+	end
+end
+
+-- Scales GUI image rectangles from the size they were last scaled for to the new built/source ratio.
+function Codec.rescaleGuiRects(inst, fx, fy)
+	local okPrev, prev = pcall(inst.GetAttribute, inst, "NexaRectScale")
+	local px, py = 1, 1
+	if okPrev and typeof(prev) == "Vector2" and prev.X > 0 and prev.Y > 0 then
+		px, py = prev.X, prev.Y
+	end
+	if fx == px and fy == py then
+		return
+	end
+	pcall(function()
+		local scale = Vector2.new(fx / px, fy / py)
+		inst.ImageRectOffset *= scale
+		inst.ImageRectSize *= scale
+		local slice = inst.SliceCenter
+		inst.SliceCenter = Rect.new(slice.Min.X * scale.X, slice.Min.Y * scale.Y, slice.Max.X * scale.X, slice.Max.Y * scale.Y)
+		inst:SetAttribute("NexaRectScale", if fx == 1 and fy == 1 then nil else Vector2.new(fx, fy))
+	end)
+end
+-- End of Codec.
+
+if NEXA_TEST then
+	return Codec
+end
+
+local plugin = plugin
+if not plugin then
+	return
+end
+local RunService = game:GetService("RunService")
+local okEdit, isEdit = pcall(RunService.IsEdit, RunService)
+if okEdit and not isEdit then
+	return
+end
+
+local AssetService = game:GetService("AssetService")
+local ServerStorage = game:GetService("ServerStorage")
+local Workspace = game:GetService("Workspace")
+
+local LOG = Codec.LOG
+local PREVIEW = "NexaAssetPreview"
+local MAX_SIDE = 4096
+
+local toolbar = plugin:CreateToolbar("Nexa")
+local button = toolbar:CreateButton(
+	"NexaAssetsPreview",
+	"Show the embedded meshes and textures on unsaved preview copies in Workspace.NexaAssetPreview",
+	"",
+	"Nexa assets"
+)
+button.ClickableWhenViewportHidden = true
+
+local session
+
+local function readProp(inst, prop)
+	local ok, value = pcall(function()
+		return inst[prop]
+	end)
+	return if ok then value else nil
+end
+
+-- Plugins can read Source, which avoids require() and its per-module cache.
+local function decodeModule(encoding, module)
+	local okSource, source = pcall(function()
+		return module.Source
+	end)
+	if not okSource then
+		error("cannot read " .. module:GetFullName() .. ": " .. tostring(source), 0)
+	end
+	local pieces = {}
+	for piece in string.gmatch(source, '"([^"]*)"') do
+		table.insert(pieces, piece)
+	end
+	return Codec.decodePayload(pieces, encoding, Enum.CompressionAlgorithm.Zstd, tonumber(module:GetAttribute("Bytes")))
+end
+
+local function indexStore(store)
+	local assets = {}
+	for _, module in store:GetChildren() do
+		local kind = module:GetAttribute("Kind")
+		local id = Codec.parseAssetId("rbxassetid://" .. module.Name)
+		if module:IsA("ModuleScript") and id and (kind == "mesh" or kind == "image") then
+			local entry = { kind = kind, module = module }
+			if kind == "image" then
+				entry.levels = {}
+				local function add(m, n)
+					table.insert(entry.levels, {
+						module = m,
+						level = n,
+						w = tonumber(m:GetAttribute("Width")) or 0,
+						h = tonumber(m:GetAttribute("Height")) or 0,
+						format = m:GetAttribute("Format"),
+					})
+				end
+				add(module, 0)
+				for _, child in module:GetChildren() do
+					local n = tonumber(child.Name)
+					if child:IsA("ModuleScript") and n and n >= 1 then
+						add(child, n)
+					end
+				end
+				table.sort(entry.levels, function(a, b)
+					return a.level < b.level
+				end)
+				entry.role = tostring(module:GetAttribute("Role") or "color")
+				entry.maxSize = tonumber(module:GetAttribute("MaxSize"))
+			end
+			assets[id] = entry
+		end
+	end
+	return assets
+end
+
+local function buildPreview(s, store)
+	local encoding = game:GetService("EncodingService")
+	local assets = indexStore(store)
+	local pace = Codec.newPacer(0.01)
+	local meshCache, imageCache = {}, {}
+	local counts = { parts = 0, meshes = 0, images = 0, failed = 0 }
+	local started = os.clock()
+
+	local function stored(id, kind)
+		return id ~= nil and assets[id] ~= nil and assets[id].kind == kind
+	end
+
+	local function keep(editable)
+		if editable then
+			table.insert(s.editables, editable)
+		end
+	end
+
+	local function meshFor(id)
+		return Codec.singleFlight(meshCache, id, function()
+			local content, err, note, editable = Codec.meshContent(AssetService, decodeModule(encoding, assets[id].module), true, pace)
+			keep(editable)
+			if note then
+				Codec.warnOnce("previewmeshnote:" .. note, note)
+			end
+			if not content then
+				counts.failed += 1
+				warn(string.format("%s preview mesh %s failed: %s", LOG, id, tostring(err)))
+				return nil
+			end
+			counts.meshes += 1
+			return content
+		end)
+	end
+
+	local function imageFor(id)
+		return Codec.singleFlight(imageCache, id, function()
+			local entry = assets[id]
+			local source = entry.levels[1]
+			local target, reason = Codec.targetSize(source.w, source.h, entry.maxSize, MAX_SIDE)
+			local built, err = Codec.buildImage(entry.levels, target, {
+				assetService = AssetService,
+				pace = pace,
+				allowObjectContent = true,
+				decode = function(level)
+					return Codec.decodeImage(decodeModule(encoding, level.module), level.format, level.w, level.h, pace)
+				end,
+			})
+			if not built then
+				counts.failed += 1
+				warn(string.format("%s preview image %s failed: %s", LOG, id, tostring(err)))
+				return nil
+			end
+			keep(built.editable)
+			counts.images += 1
+			if built.notes ~= "" then
+				reason ..= ", " .. built.notes
+			end
+			print(string.format("%s preview image %s %s source %dx%d -> %dx%d (%s)", LOG, id, entry.role, source.w, source.h, built.w, built.h, reason))
+			return built.content
+		end)
+	end
+
+	local function storedImages(inst)
+		local found = false
+		for _, pair in Codec.IMAGE_PROPS[inst.ClassName] or {} do
+			if stored(Codec.readContentId(inst, pair), "image") then
+				found = true
+			end
+		end
+		return found
+	end
+
+	local function storedSurface(sa)
+		for _, pair in Codec.SURFACE_MAPS do
+			local current = readProp(sa, pair[2])
+			if current and stored(Codec.parseAssetId(current.Uri), "image") then
+				return true
+			end
+		end
+		return false
+	end
+
+	local function affected(part)
+		if part:IsA("MeshPart") and (stored(Codec.readContentId(part, Codec.MESH_PROP), "mesh") or storedImages(part)) then
+			return true
+		end
+		for _, child in part:GetChildren() do
+			if (child:IsA("SurfaceAppearance") and storedSurface(child)) or ((child:IsA("Decal") or child:IsA("Texture")) and storedImages(child)) then
+				return true
+			end
+		end
+		return false
+	end
+
+	local function convertImages(inst)
+		for _, pair in Codec.IMAGE_PROPS[inst.ClassName] or {} do
+			local id = Codec.readContentId(inst, pair)
+			if stored(id, "image") then
+				local content = imageFor(id)
+				if content then
+					pcall(function()
+						inst[pair[1]] = content
+					end)
+				end
+			end
+		end
+	end
+
+	local function copyOf(part)
+		local copy
+		if part:IsA("MeshPart") then
+			local meshId = Codec.readContentId(part, Codec.MESH_PROP)
+			local meshContent = if stored(meshId, "mesh") then meshFor(meshId) else readProp(part, "MeshContent")
+			if not meshContent then
+				return nil
+			end
+			local ok, result = pcall(AssetService.CreateMeshPartAsync, AssetService, meshContent, {
+				CollisionFidelity = Enum.CollisionFidelity.Box,
+				RenderFidelity = readProp(part, "RenderFidelity"),
+			})
+			if ok then
+				copy = result
+				pcall(function()
+					copy.TextureContent = part.TextureContent
+				end)
+				convertImages(copy)
+			elseif stored(meshId, "mesh") then
+				counts.failed += 1
+				warn(string.format("%s preview CreateMeshPartAsync for mesh %s failed: %s", LOG, meshId, tostring(result)))
+				return nil
+			end
+		end
+		if not copy then
+			copy = part:Clone()
+			if not copy then
+				return nil
+			end
+			copy:ClearAllChildren()
+			if copy:IsA("MeshPart") then
+				convertImages(copy)
+			end
+		end
+		copy.Name = part.Name
+		for _, prop in { "CFrame", "Size", "Color", "Material", "MaterialVariant", "Transparency", "Reflectance", "CastShadow" } do
+			pcall(function()
+				copy[prop] = part[prop]
+			end)
+		end
+		copy.Anchored = true
+		copy.CanCollide = false
+		copy.CanQuery = false
+		copy.CanTouch = false
+		copy.Locked = true
+		copy.Archivable = false
+		for _, child in part:GetChildren() do
+			if child:IsA("SurfaceAppearance") then
+				local newSa = Codec.rebuildSurfaceAppearance(AssetService, child, function(_, current)
+					local id = if current then Codec.parseAssetId(current.Uri) else nil
+					if stored(id, "image") then
+						local content = imageFor(id)
+						if content then
+							return content, id
+						end
+					end
+					return nil, nil
+				end)
+				newSa = newSa or child:Clone()
+				if newSa then
+					newSa.Archivable = false
+					newSa.Parent = copy
+				end
+			elseif child:IsA("Decal") or child:IsA("Texture") then
+				local decal = child:Clone()
+				if decal then
+					decal:ClearAllChildren()
+					convertImages(decal)
+					decal.Archivable = false
+					decal.Parent = copy
+				end
+			end
+		end
+		return copy
+	end
+
+	local parts = {}
+	for i, inst in Workspace:GetDescendants() do
+		if inst:IsA("BasePart") and not inst:IsDescendantOf(s.folder) and affected(inst) then
+			table.insert(parts, inst)
+		end
+		if i % 4096 == 0 then
+			task.wait()
+		end
+	end
+	for _, part in parts do
+		if s.cancelled then
+			return
+		end
+		local ok, copy = pcall(copyOf, part)
+		if s.cancelled then
+			if ok and copy then
+				copy:Destroy()
+			end
+			return
+		end
+		if ok and copy then
+			copy.Parent = s.folder
+			counts.parts += 1
+		elseif not ok then
+			counts.failed += 1
+			Codec.warnOnce("previewcopy", "preview copy failed: " .. tostring(copy))
+		end
+		pace()
+	end
+	-- Skies and GUIs are not previewed: showing them would mean changing the saved Lighting or StarterGui.
+	print(
+		string.format(
+			"%s preview: %d parts, %d meshes, %d images, %d failed, %.1f s",
+			LOG,
+			counts.parts,
+			counts.meshes,
+			counts.images,
+			counts.failed,
+			os.clock() - started
+		)
+	)
+end
+
+local function stopPreview()
+	local s = session
+	session = nil
+	button:SetActive(false)
+	if not s then
+		return
+	end
+	s.cancelled = true
+	s.folder:Destroy()
+	for _, editable in s.editables do
+		pcall(editable.Destroy, editable)
+	end
+end
+
+local function startPreview()
+	local store = Codec.findStore(ServerStorage, "NexaAssets")
+	if not store then
+		warn(LOG .. " this place has no ServerStorage.NexaAssets store (schema " .. Codec.SCHEMA .. ")")
+		button:SetActive(false)
+		return
+	end
+	local old = Workspace:FindFirstChild(PREVIEW)
+	if old and not old.Archivable then
+		old:Destroy()
+	end
+	local folder = Instance.new("Folder")
+	folder.Name = PREVIEW
+	folder.Archivable = false
+	folder.Parent = Workspace
+	local s = { cancelled = false, editables = {}, folder = folder }
+	session = s
+	button:SetActive(true)
+	task.spawn(function()
+		local ok, err = pcall(buildPreview, s, store)
+		if not ok then
+			warn(LOG .. " preview stopped: " .. tostring(err))
+		end
+	end)
+end
+
+button.Click:Connect(function()
+	if session then
+		stopPreview()
+	else
+		startPreview()
+	end
+end)
+
+plugin.Unloading:Connect(stopPreview)

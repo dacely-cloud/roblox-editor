@@ -88,6 +88,8 @@ pub mod mcp;
 #[cfg(not(target_arch = "wasm32"))]
 mod nexa_edit;
 #[cfg(not(target_arch = "wasm32"))]
+mod nexa_pack;
+#[cfg(not(target_arch = "wasm32"))]
 mod nexa_shot;
 #[cfg(not(target_arch = "wasm32"))]
 mod nexa_views;
@@ -586,6 +588,9 @@ pub fn run_android(android_app: android_activity::AndroidApp) -> eframe::Result<
 pub fn run() -> eframe::Result<()> {
     if std::env::args_os().nth(1).is_some_and(|a| a == "--nexa-edit") {
         std::process::exit(nexa_edit::run());
+    }
+    if std::env::args_os().nth(1).is_some_and(|a| a == "--nexa-pack") {
+        std::process::exit(nexa_pack::run());
     }
     // Dedicated Nexa workers use file I/O and local Play only. Check before
     // dispatching any tool subcommand, loading plugins or starting services.

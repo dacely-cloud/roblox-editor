@@ -1,0 +1,746 @@
+//! Writes the store (see the parent module) into a place.
+
+use super::{base64_encode, block, number, stores, text, Block, LOADER_ATTRIBUTE, SCHEMA, SOUND_STORE, STORE};
+use rbx_dom_weak::{
+    types::{Attributes, Ref, Variant},
+    InstanceBuilder, WeakDom,
+};
+use std::collections::{HashMap, HashSet};
+
+/// Base64 characters per string literal in a module's Source.
+const PIECE: usize = 1_000_000;
+/// Largest side of a stored image.
+pub const MAX_TEXTURE: u32 = 4096;
+/// Smallest side the halved copies go down to.
+const MIN_LEVEL: u32 = 512;
+/// At most this many pixels an image is kept lossless whatever its use.
+const SMALL_IMAGE: u32 = 64 * 64;
+/// Most triangles Roblox builds into one EditableMesh (and accepts in one
+/// uploaded mesh); a heavier mesh shows here but not in Roblox.
+const MAX_TRIANGLES: u32 = 20_000;
+/// Ids this long or longer are local (uploaded Roblox ids are shorter).
+const LOCAL_ID: u64 = 1_000_000_000_000_000;
+
+const SERVER_LOADER: &str = include_str!("loader/Server.luau");
+const CLIENT_LOADER: &str = include_str!("loader/Client.luau");
+const PLUGIN: &str = include_str!("loader/Plugin.luau");
+
+/// What a source file is, as the asset manifest names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SourceKind {
+    Mesh,
+    Texture,
+    Sprite,
+    Sound,
+}
+
+impl SourceKind {
+    /// Reads a manifest kind (`mesh`, `texture`, `sprite`, `flipbook`, `sound`).
+    pub fn parse(kind: &str) -> Option<Self> {
+        Some(match kind {
+            "mesh" => Self::Mesh,
+            "texture" => Self::Texture,
+            "sprite" | "flipbook" => Self::Sprite,
+            "sound" => Self::Sound,
+            _ => return None,
+        })
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Mesh => "mesh",
+            Self::Sound => "sound",
+            Self::Texture | Self::Sprite => "image",
+        }
+    }
+}
+
+/// One asset to store.
+pub struct Source {
+    pub id: u64,
+    pub kind: SourceKind,
+    pub bytes: Vec<u8>,
+    /// Hex sha256 of `bytes`; equal values let a repack keep a module.
+    pub sha256: String,
+    /// Upgrade order on capable devices: 0 normal, 1 first.
+    pub priority: u8,
+    /// Largest side any device may use (and the file keeps).
+    pub max_size: Option<u32>,
+}
+
+/// Packing settings.
+pub struct Options {
+    /// Insert the Luau loader scripts Roblox needs.
+    pub loader: bool,
+    /// The size a server builds textures at.
+    pub texture_tier: u32,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self { loader: true, texture_tier: 1024 }
+    }
+}
+
+/// One stored asset in the report.
+#[derive(Debug, serde::Serialize)]
+pub struct Packed {
+    pub id: String,
+    pub kind: &'static str,
+    pub format: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    /// Triangles of a mesh's full detail level.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub triangles: Option<u32>,
+    /// Smaller copies kept beside the full size.
+    pub copies: usize,
+    /// Source characters written for this asset, copies included.
+    pub stored: usize,
+    /// Kept from the input place unchanged.
+    pub reused: bool,
+}
+
+/// What a pack did.
+#[derive(Debug, serde::Serialize)]
+pub struct Report {
+    pub assets: Vec<Packed>,
+    /// Local ids (16 digits or more) the place uses but no source has.
+    pub missing: Vec<String>,
+    /// Ids that were in the store and are gone now.
+    pub dropped: Vec<String>,
+    /// Meshes over Roblox's 20,000 triangles: they play here, but Roblox
+    /// cannot build them; split or simplify them.
+    pub heavy: Vec<String>,
+}
+
+/// How a place uses an image. A later variant wins when an image has several.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Role {
+    Color,
+    Gray,
+    Normal,
+    Ui,
+}
+
+impl Role {
+    fn name(self) -> &'static str {
+        match self {
+            Role::Color => "color",
+            Role::Gray => "gray",
+            Role::Normal => "normal",
+            Role::Ui => "ui",
+        }
+    }
+}
+
+/// The digits of an asset reference, if `uri` is one.
+pub fn asset_id(uri: &str) -> Option<u64> {
+    let lower = uri.trim().to_ascii_lowercase();
+    let digits = if let Some(rest) = lower.strip_prefix("rbxassetid://") {
+        rest.to_string()
+    } else if lower.contains("roblox.com/asset") {
+        lower.split_once("id=")?.1.to_string()
+    } else {
+        return None;
+    };
+    let digits: String = digits.trim().chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse().ok()
+}
+
+fn role_of(class: &str, property: &str) -> Option<Role> {
+    if ["Mesh", "Sound", "Audio", "Animation"].iter().any(|m| property.contains(m)) {
+        return None;
+    }
+    Some(if property.contains("NormalMap") {
+        Role::Normal
+    } else if ["RoughnessMap", "MetalnessMap", "EmissiveMask"].iter().any(|m| property.contains(m)) {
+        Role::Gray
+    } else if matches!(class, "ImageLabel" | "ImageButton") || property.starts_with("Image") {
+        Role::Ui
+    } else {
+        Role::Color
+    })
+}
+
+/// Every asset id the place refers to through properties, with the image
+/// roles it is used in. Script sources and the store itself are not read.
+fn references(dom: &WeakDom, skip: &HashSet<Ref>) -> HashMap<u64, Vec<Role>> {
+    let mut found: HashMap<u64, Vec<Role>> = HashMap::new();
+    let mut stack = vec![dom.root_ref()];
+    while let Some(r) = stack.pop() {
+        if skip.contains(&r) {
+            continue;
+        }
+        let Some(inst) = dom.get_by_ref(r) else { continue };
+        stack.extend_from_slice(inst.children());
+        for (key, value) in &inst.properties {
+            let uri = match value {
+                Variant::Content(c) => c.as_uri(),
+                Variant::ContentId(c) => Some(c.as_str()),
+                Variant::String(s) if key.as_str() != "Source" && s.len() < 512 => Some(s.as_str()),
+                _ => None,
+            };
+            let Some(id) = uri.and_then(asset_id) else { continue };
+            let roles = found.entry(id).or_default();
+            if let Some(role) = role_of(&inst.class, key.as_str()) {
+                if !roles.contains(&role) {
+                    roles.push(role);
+                }
+            }
+        }
+    }
+    found
+}
+
+/// The top-level instance of `class`, created when the place has none.
+fn service(dom: &mut WeakDom, class: &str) -> Ref {
+    let root = dom.root_ref();
+    let found = dom.root().children().iter().copied().find(|&r| dom.get_by_ref(r).is_some_and(|i| i.class == class));
+    found.unwrap_or_else(|| dom.insert(root, InstanceBuilder::new(class).with_name(class)))
+}
+
+fn child(dom: &mut WeakDom, parent: Ref, class: &str) -> Ref {
+    let found = dom
+        .get_by_ref(parent)
+        .and_then(|p| p.children().iter().copied().find(|&r| dom.get_by_ref(r).is_some_and(|i| i.class == class)));
+    found.unwrap_or_else(|| dom.insert(parent, InstanceBuilder::new(class).with_name(class)))
+}
+
+fn source_text(payload: &[u8]) -> Result<String, String> {
+    let level = if payload.len() > 16 * 1024 * 1024 { 15 } else { 19 };
+    let compressed = zstd::bulk::compress(payload, level).map_err(|e| e.to_string())?;
+    let encoded = base64_encode(&compressed);
+    let mut source = String::with_capacity(encoded.len() + encoded.len() / PIECE * 4 + 16);
+    source.push_str("return {");
+    for (i, piece) in encoded.as_bytes().chunks(PIECE).enumerate() {
+        if i > 0 {
+            source.push_str(",\n");
+        }
+        source.push('"');
+        source.push_str(std::str::from_utf8(piece).map_err(|e| e.to_string())?);
+        source.push('"');
+    }
+    source.push('}');
+    Ok(source)
+}
+
+fn attributes(pairs: &[(&str, Variant)]) -> Attributes {
+    let mut a = Attributes::new();
+    for (k, v) in pairs {
+        a.insert((*k).to_string(), v.clone());
+    }
+    a
+}
+
+fn module(name: &str, pairs: &[(&str, Variant)], payload: &[u8]) -> Result<(InstanceBuilder, usize), String> {
+    let source = source_text(payload)?;
+    let stored = source.len();
+    let mut pairs = pairs.to_vec();
+    pairs.push(("Bytes", Variant::Float64(payload.len() as f64)));
+    let builder = InstanceBuilder::new("ModuleScript")
+        .with_name(name)
+        .with_property("Source", Variant::String(source))
+        .with_property("Attributes", Variant::Attributes(attributes(&pairs)));
+    Ok((builder, stored))
+}
+
+fn sound_format(bytes: &[u8]) -> Result<&'static str, String> {
+    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
+        Ok("wav")
+    } else if bytes.starts_with(b"OggS") {
+        Ok("ogg")
+    } else if bytes.starts_with(b"ID3") || (bytes.len() > 1 && bytes[0] == 0xFF && bytes[1] & 0xE0 == 0xE0) {
+        Ok("mp3")
+    } else {
+        Err("not a WAV, OGG or MP3 file".into())
+    }
+}
+
+/// Scales an image down until its larger side is at most `cap`.
+fn fit(image: image::RgbaImage, cap: u32) -> image::RgbaImage {
+    let (w, h) = image.dimensions();
+    if w.max(h) <= cap {
+        return image;
+    }
+    let scale = cap as f64 / w.max(h) as f64;
+    let (nw, nh) = (((w as f64 * scale).round() as u32).max(1), ((h as f64 * scale).round() as u32).max(1));
+    image::imageops::resize(&image, nw, nh, image::imageops::FilterType::Triangle)
+}
+
+fn image_format(role: Role, image: &image::RgbaImage) -> &'static str {
+    let (w, h) = image.dimensions();
+    if role == Role::Ui || w * h <= SMALL_IMAGE || w < 8 || h < 8 {
+        return "rgba8";
+    }
+    match role {
+        Role::Normal => "bc5",
+        Role::Gray => "bc4",
+        _ if image.pixels().any(|p| p.0[3] < 255) => "bc3",
+        _ => "bc1",
+    }
+}
+
+fn encode_image(format: &str, image: &image::RgbaImage) -> Vec<u8> {
+    let (w, h) = image.dimensions();
+    let block = match format {
+        "bc1" => Block::Bc1,
+        "bc3" => Block::Bc3,
+        "bc4" => Block::Bc4,
+        "bc5" => Block::Bc5,
+        _ => return image.as_raw().clone(),
+    };
+    block::encode(block, image.as_raw(), w, h)
+}
+
+struct Built {
+    module: InstanceBuilder,
+    packed: Packed,
+}
+
+fn build_image(source: &Source, uses: Option<&Vec<Role>>) -> Result<Built, String> {
+    let decoded = image::load_from_memory(&source.bytes).map_err(|e| format!("image {}: {e}", source.id))?.to_rgba8();
+    let role = uses
+        .and_then(|roles| roles.iter().copied().max())
+        .unwrap_or(if source.kind == SourceKind::Sprite { Role::Ui } else { Role::Color });
+    let image = fit(decoded, source.max_size.unwrap_or(MAX_TEXTURE).clamp(1, MAX_TEXTURE));
+    let format = image_format(role, &image);
+    let (w, h) = image.dimensions();
+    let mut pairs = vec![
+        ("Kind", Variant::String("image".into())),
+        ("Format", Variant::String(format.into())),
+        ("Role", Variant::String(role.name().into())),
+        ("Width", Variant::Float64(w as f64)),
+        ("Height", Variant::Float64(h as f64)),
+        ("Priority", Variant::Float64(source.priority as f64)),
+        ("Sha256", Variant::String(source.sha256.clone())),
+    ];
+    if let Some(max) = source.max_size {
+        pairs.push(("MaxSize", Variant::Float64(max as f64)));
+    }
+    let (mut top, mut stored) = module(&source.id.to_string(), &pairs, &encode_image(format, &image))?;
+    let mut copies = 0;
+    if role != Role::Ui {
+        let mut level = image;
+        while level.width().max(level.height()) > MIN_LEVEL {
+            let (lw, lh) = ((level.width() / 2).max(1), (level.height() / 2).max(1));
+            level = image::imageops::resize(&level, lw, lh, image::imageops::FilterType::Triangle);
+            copies += 1;
+            let (copy, size) = module(
+                &copies.to_string(),
+                &[
+                    ("Format", Variant::String(format.into())),
+                    ("Width", Variant::Float64(lw as f64)),
+                    ("Height", Variant::Float64(lh as f64)),
+                ],
+                &encode_image(format, &level),
+            )?;
+            stored += size;
+            top = top.with_child(copy);
+        }
+    }
+    Ok(Built {
+        module: top,
+        packed: Packed {
+            id: source.id.to_string(),
+            kind: "image",
+            format: format.into(),
+            role: Some(role.name().into()),
+            width: Some(w),
+            height: Some(h),
+            triangles: None,
+            copies,
+            stored,
+            reused: false,
+        },
+    })
+}
+
+/// Whether the Studio loader reads these mesh bytes as they are: binary
+/// FileMesh 2.00 to 5.00, the versions `Server.luau` decodes.
+fn loader_reads(bytes: &[u8]) -> bool {
+    const VERSIONS: [&[u8]; 6] =
+        [b"version 2.00", b"version 3.00", b"version 3.01", b"version 4.00", b"version 4.01", b"version 5.00"];
+    VERSIONS.iter().any(|v| bytes.starts_with(v) && matches!(bytes.get(v.len()), Some(b'\n' | b'\r')))
+}
+
+/// Writes a parsed mesh as FileMesh 2.00 (36-byte vertices, shared where a
+/// corner repeats), so OBJ, text 1.xx and gzip-wrapped meshes load in Studio
+/// as they do in our players. UVs keep the image's top-left origin, as 2.00 does.
+fn file_mesh(mesh: &crate::mesh::MeshData) -> Vec<u8> {
+    let mut vertices: Vec<[f32; 8]> = Vec::with_capacity(mesh.positions.len());
+    let mut index: HashMap<[u32; 8], u32> = HashMap::with_capacity(mesh.positions.len());
+    let mut faces: Vec<u32> = Vec::with_capacity(mesh.positions.len());
+    for (i, p) in mesh.positions.iter().enumerate() {
+        let n = mesh.normals.get(i).copied().unwrap_or(glam::Vec3::Y);
+        let uv = mesh.uvs.get(i).copied().unwrap_or(glam::Vec2::ZERO);
+        let v = [p.x, p.y, p.z, n.x, n.y, n.z, uv.x, uv.y];
+        let next = vertices.len() as u32;
+        let at = *index.entry(v.map(f32::to_bits)).or_insert(next);
+        if at == next {
+            vertices.push(v);
+        }
+        faces.push(at);
+    }
+    let mut out = b"version 2.00\n".to_vec();
+    out.extend_from_slice(&12u16.to_le_bytes());
+    out.extend_from_slice(&[36, 12]);
+    out.extend_from_slice(&(vertices.len() as u32).to_le_bytes());
+    out.extend_from_slice(&((faces.len() / 3) as u32).to_le_bytes());
+    for v in &vertices {
+        for f in v.iter().chain(&[0.0]) {
+            out.extend_from_slice(&f.to_le_bytes());
+        }
+    }
+    for f in faces {
+        out.extend_from_slice(&f.to_le_bytes());
+    }
+    out
+}
+
+fn build(source: &Source, uses: Option<&Vec<Role>>) -> Result<Built, String> {
+    let mut triangles = None;
+    let mut converted: Option<Vec<u8>> = None;
+    let format = match source.kind {
+        SourceKind::Texture | SourceKind::Sprite => return build_image(source, uses),
+        SourceKind::Mesh => {
+            let mesh = crate::mesh::parse(&source.bytes).map_err(|e| format!("mesh {}: {e}", source.id))?;
+            triangles = Some((mesh.positions.len() / 3) as u32);
+            if !loader_reads(&source.bytes) && mesh.skin.is_none() {
+                converted = Some(file_mesh(&mesh));
+            }
+            "mesh"
+        }
+        SourceKind::Sound => sound_format(&source.bytes).map_err(|e| format!("sound {}: {e}", source.id))?,
+    };
+    let payload = converted.as_deref().unwrap_or(&source.bytes);
+    let kind = source.kind.name();
+    let mut attrs = vec![
+        ("Kind", Variant::String(kind.into())),
+        ("Format", Variant::String(format.into())),
+        ("Sha256", Variant::String(source.sha256.clone())),
+    ];
+    if let Some(t) = triangles {
+        attrs.push(("Triangles", Variant::Float64(t as f64)));
+    }
+    let (module, stored) = module(&source.id.to_string(), &attrs, payload)?;
+    Ok(Built {
+        module,
+        packed: Packed {
+            id: source.id.to_string(),
+            kind,
+            format: format.into(),
+            role: None,
+            width: None,
+            height: None,
+            triangles,
+            copies: 0,
+            stored,
+            reused: false,
+        },
+    })
+}
+
+/// A module of the input store that a repack may keep: same file, same
+/// settings, readable.
+fn reusable(dom: &WeakDom, module: Ref, source: &Source) -> bool {
+    let Some(m) = dom.get_by_ref(module) else { return false };
+    text(m, "Sha256") == Some(source.sha256.as_str())
+        && text(m, "Kind") == Some(source.kind.name())
+        && number(m, "MaxSize").map(|v| v as u32) == source.max_size
+        && number(m, "Priority").unwrap_or(0.0) as u8 == source.priority
+        && super::payload(m).is_ok()
+}
+
+/// Replaces the place's store with `sources` (keeping unchanged modules) and
+/// installs the loader scripts.
+pub fn pack(dom: &mut WeakDom, sources: Vec<Source>, options: &Options) -> Result<Report, String> {
+    let old_stores = stores(dom);
+    let skip: HashSet<Ref> = old_stores.iter().copied().collect();
+    let uses = references(dom, &skip);
+    let mut old: HashMap<u64, Ref> = HashMap::new();
+    for &store in &old_stores {
+        let children = dom.get_by_ref(store).map(|f| f.children().to_vec()).unwrap_or_default();
+        for m in children {
+            if let Some(id) = dom.get_by_ref(m).and_then(|i| i.name.parse::<u64>().ok()) {
+                old.insert(id, m);
+            }
+        }
+    }
+    let loaders: Vec<Ref> = dom.descendants().filter(|i| super::is_loader(i)).map(|i| i.referent()).collect();
+    for r in loaders {
+        dom.destroy(r);
+    }
+
+    let mut seen = HashSet::new();
+    let sources: Vec<Source> = sources.into_iter().filter(|s| seen.insert(s.id)).collect();
+    let keep: Vec<bool> = sources.iter().map(|s| old.get(&s.id).is_some_and(|&m| reusable(dom, m, s))).collect();
+    let built: Vec<Result<Option<Built>, String>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = sources
+            .iter()
+            .zip(&keep)
+            .map(|(s, &keep)| {
+                let uses = uses.get(&s.id);
+                scope.spawn(move || if keep { Ok(None) } else { build(s, uses).map(Some) })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("encoder panicked".into()))).collect()
+    });
+
+    let folder = |name: &str, tier: Option<u32>| {
+        let mut pairs = vec![("Schema", Variant::String(SCHEMA.into()))];
+        if let Some(t) = tier {
+            pairs.push(("TextureTier", Variant::Float64(t as f64)));
+        }
+        InstanceBuilder::new("Folder").with_name(name).with_property("Attributes", Variant::Attributes(attributes(&pairs)))
+    };
+    let mut store = None;
+    let mut sound_store = None;
+    if sources.iter().any(|s| s.kind != SourceKind::Sound) {
+        let parent = service(dom, "ServerStorage");
+        store = Some(dom.insert(parent, folder(STORE, Some(options.texture_tier))));
+    }
+    if sources.iter().any(|s| s.kind == SourceKind::Sound) {
+        let parent = service(dom, "ReplicatedStorage");
+        sound_store = Some(dom.insert(parent, folder(SOUND_STORE, None)));
+    }
+
+    let mut report = Report { assets: Vec::new(), missing: Vec::new(), dropped: Vec::new(), heavy: Vec::new() };
+    for (source, built) in sources.iter().zip(built) {
+        let parent = if source.kind == SourceKind::Sound { sound_store } else { store }.ok_or("no store")?;
+        match built? {
+            Some(b) => {
+                dom.insert(parent, b.module);
+                report.assets.push(b.packed);
+            }
+            None => {
+                let m = old[&source.id];
+                dom.transfer_within(m, parent);
+                let inst = dom.get_by_ref(m).ok_or("lost a kept module")?;
+                report.assets.push(Packed {
+                    id: source.id.to_string(),
+                    kind: source.kind.name(),
+                    format: text(inst, "Format").unwrap_or_default().into(),
+                    role: text(inst, "Role").map(str::to_string),
+                    width: number(inst, "Width").map(|v| v as u32),
+                    height: number(inst, "Height").map(|v| v as u32),
+                    triangles: number(inst, "Triangles").map(|v| v as u32),
+                    copies: inst.children().len(),
+                    stored: 0,
+                    reused: true,
+                });
+            }
+        }
+    }
+    report.heavy = report
+        .assets
+        .iter()
+        .filter(|a| a.triangles.is_some_and(|t| t > MAX_TRIANGLES))
+        .map(|a| a.id.clone())
+        .collect();
+    report.dropped = old.keys().filter(|id| !seen.contains(id)).map(|id| id.to_string()).collect();
+    report.dropped.sort();
+    for r in old_stores {
+        dom.destroy(r);
+    }
+    let mut missing: Vec<u64> = uses.keys().copied().filter(|id| *id >= LOCAL_ID && !seen.contains(id)).collect();
+    missing.sort_unstable();
+    report.missing = missing.into_iter().map(|id| id.to_string()).collect();
+
+    if options.loader && !sources.is_empty() {
+        let marker = || Variant::Attributes(attributes(&[(LOADER_ATTRIBUTE, Variant::Bool(true))]));
+        let scripts = service(dom, "ServerScriptService");
+        dom.insert(
+            scripts,
+            InstanceBuilder::new("Script")
+                .with_name("NexaAssetLoader")
+                .with_property("Source", Variant::String(SERVER_LOADER.into()))
+                .with_property("Attributes", marker()),
+        );
+        let player = service(dom, "StarterPlayer");
+        let player_scripts = child(dom, player, "StarterPlayerScripts");
+        dom.insert(
+            player_scripts,
+            InstanceBuilder::new("LocalScript")
+                .with_name("NexaAssetClient")
+                .with_property("Source", Variant::String(CLIENT_LOADER.into()))
+                .with_property("Attributes", marker()),
+        );
+    }
+    Ok(report)
+}
+
+/// The edit-mode Studio plugin as an `.rbxmx` model for the user's Plugins folder.
+pub fn plugin_model() -> Result<Vec<u8>, String> {
+    let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+    let root = dom.root_ref();
+    let script = dom.insert(
+        root,
+        InstanceBuilder::new("Script").with_name("NexaAssetPreview").with_property("Source", Variant::String(PLUGIN.into())),
+    );
+    let mut out = Vec::new();
+    rbx_xml::to_writer_default(&mut out, &dom, &[script]).map_err(|e| e.to_string())?;
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::embedded_assets::{asset_bytes, entries};
+
+    const MESH: u64 = 8812345678901234;
+    const IMAGE: u64 = 8823456789012345;
+    const SOUND: u64 = 8834567890123456;
+    const ABSENT: u64 = 8845678901234567;
+
+    /// A FileMesh 2.00 of `triangles` triangles (36-byte vertices, 12-byte faces).
+    fn mesh(triangles: u32) -> Vec<u8> {
+        let mut out = b"version 2.00\n".to_vec();
+        out.extend_from_slice(&12u16.to_le_bytes());
+        out.push(36);
+        out.push(12);
+        out.extend_from_slice(&(triangles * 3).to_le_bytes());
+        out.extend_from_slice(&triangles.to_le_bytes());
+        for t in 0..triangles {
+            for (x, y) in [(0.0f32, 0.0f32), (1.0, 0.0), (0.0, 1.0)] {
+                for v in [x + t as f32, y, 0.0, 0.0, 0.0, 1.0, x, y, 0.0] {
+                    out.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+        }
+        for i in 0..triangles * 3 {
+            out.extend_from_slice(&i.to_le_bytes());
+        }
+        out
+    }
+
+    fn wav() -> Vec<u8> {
+        let mut out = b"RIFF\x24\0\0\0WAVEfmt ".to_vec();
+        out.extend_from_slice(&[16, 0, 0, 0, 1, 0, 1, 0, 0x40, 0x1f, 0, 0, 0x80, 0x3e, 0, 0, 2, 0, 16, 0]);
+        out.extend_from_slice(b"data\0\0\0\0");
+        out
+    }
+
+    fn png(width: u32, height: u32) -> Vec<u8> {
+        let image = image::RgbaImage::from_fn(width, height, |x, y| image::Rgba([(x * 9) as u8, (y * 5) as u8, 90, 255]));
+        let mut out = std::io::Cursor::new(Vec::new());
+        image.write_to(&mut out, image::ImageFormat::Png).unwrap();
+        out.into_inner()
+    }
+
+    fn source(id: u64, kind: SourceKind, bytes: Vec<u8>) -> Source {
+        let sha256 = format!("{:x}", bytes.len() as u64 * 31 + id % 97);
+        Source { id, kind, bytes, sha256, priority: 0, max_size: None }
+    }
+
+    fn place() -> WeakDom {
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let workspace = dom.insert(dom.root_ref(), InstanceBuilder::new("Workspace"));
+        dom.insert(
+            workspace,
+            InstanceBuilder::new("MeshPart")
+                .with_property("MeshId", Variant::ContentId(format!("rbxassetid://{MESH}").into()))
+                .with_property("TextureID", Variant::ContentId(format!("rbxassetid://{IMAGE}").into())),
+        );
+        dom.insert(
+            workspace,
+            InstanceBuilder::new("Sound").with_property("SoundId", Variant::ContentId(format!("rbxassetid://{SOUND}").into())),
+        );
+        dom.insert(
+            workspace,
+            InstanceBuilder::new("Decal").with_property("Texture", Variant::ContentId(format!("rbxassetid://{ABSENT}").into())),
+        );
+        dom
+    }
+
+    /// Attributes come back from a binary place as BinaryString; the reader
+    /// must still find every stored asset after a save and a load.
+    #[test]
+    fn packed_place_survives_a_binary_round_trip() {
+        let mesh = mesh(2);
+        let sound = wav();
+        let mut dom = place();
+        let sources = vec![
+            source(MESH, SourceKind::Mesh, mesh.clone()),
+            source(IMAGE, SourceKind::Texture, png(128, 64)),
+            source(SOUND, SourceKind::Sound, sound.clone()),
+        ];
+        let report = pack(&mut dom, sources, &Options::default()).unwrap();
+        assert_eq!(report.missing, vec![ABSENT.to_string()]);
+        assert!(report.dropped.is_empty());
+        assert!(report.heavy.is_empty());
+        let packed_mesh = report.assets.iter().find(|a| a.kind == "mesh").unwrap();
+        assert_eq!(packed_mesh.triangles, Some(2));
+
+        let mut bytes = Vec::new();
+        rbx_binary::to_writer(&mut bytes, &dom, dom.root().children()).unwrap();
+        let loaded = crate::doc::Document::decode(&bytes).unwrap();
+        let found = entries(&loaded);
+        assert_eq!(found.len(), 3);
+        for entry in &found {
+            let data = asset_bytes(entry).unwrap();
+            match entry.id {
+                MESH => assert_eq!(data, mesh),
+                SOUND => assert_eq!(data, sound),
+                IMAGE => assert!(data.starts_with(b"DDS ")),
+                other => panic!("unexpected id {other}"),
+            }
+        }
+        let loaders = loaded.descendants().filter(|i| super::super::is_loader(i)).count();
+        assert_eq!(loaders, 2);
+    }
+
+    /// A repack with the same sources keeps every module and drops removed ones.
+    #[test]
+    fn repack_reuses_unchanged_modules() {
+        let mut dom = place();
+        let first = vec![source(MESH, SourceKind::Mesh, mesh(1)), source(SOUND, SourceKind::Sound, wav())];
+        pack(&mut dom, first, &Options::default()).unwrap();
+        let again = vec![source(MESH, SourceKind::Mesh, mesh(1))];
+        let report = pack(&mut dom, again, &Options::default()).unwrap();
+        assert!(report.assets.iter().all(|a| a.reused));
+        assert_eq!(report.assets[0].triangles, Some(1));
+        assert_eq!(report.dropped, vec![SOUND.to_string()]);
+        assert_eq!(entries(&dom).len(), 1);
+    }
+
+    /// Meshes over Roblox's EditableMesh limit are reported, not refused.
+    #[test]
+    fn heavy_meshes_are_reported() {
+        let mut dom = place();
+        let report = pack(&mut dom, vec![source(MESH, SourceKind::Mesh, mesh(MAX_TRIANGLES + 1))], &Options::default()).unwrap();
+        assert_eq!(report.heavy, vec![MESH.to_string()]);
+    }
+
+    fn stored_bytes(dom: &WeakDom) -> Vec<u8> {
+        let found = crate::embedded_assets::entries(dom);
+        crate::embedded_assets::asset_bytes(found.iter().find(|e| e.id == MESH).unwrap()).unwrap()
+    }
+
+    /// An OBJ mesh is stored as FileMesh 2.00 with the same triangles, so the
+    /// Studio loader can build it; FileMesh input is stored as it is.
+    #[test]
+    fn obj_meshes_are_stored_as_file_mesh() {
+        let obj = b"v 0 0 0\nv 1 0 0\nv 0 1 0\nv 1 1 0\nvt 0 0\nvt 1 0\nvt 0 1\nvt 1 1\nf 1/1 2/2 3/3\nf 2/2 4/4 3/3\n".to_vec();
+        let mut dom = place();
+        let report = pack(&mut dom, vec![source(MESH, SourceKind::Mesh, obj.clone())], &Options::default()).unwrap();
+        assert_eq!(report.assets[0].triangles, Some(2));
+        let stored = stored_bytes(&dom);
+        assert!(loader_reads(&stored));
+        assert_eq!(&stored[13..16], &[12, 0, 36]);
+        assert_eq!(u32::from_le_bytes(stored[21..25].try_into().unwrap()), 2);
+        let a = crate::mesh::parse(&obj).unwrap();
+        let b = crate::mesh::parse(&stored).unwrap();
+        assert_eq!(a.positions, b.positions);
+        assert_eq!(a.uvs, b.uvs);
+        assert_eq!(a.normals, b.normals);
+        let mut dom = place();
+        let v2 = mesh(3);
+        pack(&mut dom, vec![source(MESH, SourceKind::Mesh, v2.clone())], &Options::default()).unwrap();
+        assert_eq!(stored_bytes(&dom), v2);
+    }
+}
