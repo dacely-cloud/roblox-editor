@@ -1,0 +1,57 @@
+--- a/crates/roblox-editor-player/src/preview/camera.rs
++++ b/crates/roblox-editor-player/src/preview/camera.rs
+@@ -25,7 +25,7 @@
+             use rbx_dom_weak::types::Ref;
+             #[derive(Default)]
+             struct Sample {
+-                ids:[Option<Ref>;2], last:[Option<Xform>;2], owned:u32, samples_by_id:[u32;2], changed_by_id:[u32;2], counts:[u32;3], latency:f64,
++                tracked:Vec<(Ref,usize,Xform)>, camera:Option<glam::Vec3>, sum:[u32;12], n:[u32;12], ids:[Option<Ref>;2], last:[Option<Xform>;2], owned:u32, samples_by_id:[u32;2], changed_by_id:[u32;2], counts:[u32;3], latency:f64,
+                 start: Option<Instant>, frames:u32, poses:u32, cars:u32, samples:u32, changes:u32,
+                 limbs:Vec<(Ref,Ref,Mat3)>, chassis:Vec<(Ref,glam::Vec3)>,
+             }
+@@ -35,7 +35,11 @@
+                     s.start=Some(Instant::now());
+                     for part in &self.scene.parts {
+                         let Some(i)=self.doc.dom.get_by_ref(part.r) else {continue};
+-                        if i.name=="Chassis" {s.chassis.push((part.r,part.xf.pos));}
++                        let group=match i.name.as_str(){
++ "HumanoidRootPart"=>1,"Hull"=>2,"Body"=>3,"Caudal"=>4,"InstrumentHousing"=>5,"MarineSnowVolume"=>6,"DaylightHalo1"=>7,"Chassis"=>8,"Swimmer"=>9,"Platform"=>10,"HatchTrim"=>11,
++ _=>if self.doc.dom.get_by_ref(i.parent()).is_some_and(|m|m.name=="ProteusCreatureVisual"){4}else{continue}};
++ s.tracked.push((part.r,group,part.xf));s.n[group]+=1;
++ if i.name=="Chassis" {s.chassis.push((part.r,part.xf.pos));}
+                         if i.name=="LeftLowerLeg" || i.name=="Left Leg" {
+                             if let Some(root)=self.doc.dom.get_by_ref(i.parent()).and_then(|m|m.children().iter().copied().find(|r|self.doc.dom.get_by_ref(*r).is_some_and(|x| matches!(x.name.as_str(),"UpperTorso"|"Torso")))) {
+                                 s.limbs.push((part.r,root,Mat3::IDENTITY));
+@@ -73,7 +77,11 @@
+                     }
+                 }
+                 s.cars+=moved as u32;
+-                s.frames+=1;
++                for (r,g,x) in &mut s.tracked {if let Some(part)=self.scene.get(*r) {
++ s.sum[*g]+=(!x.pos.abs_diff_eq(part.xf.pos,0.0001)||!x.rot.abs_diff_eq(part.xf.rot,0.0001)) as u32;*x=part.xf;
++ }}
++ s.sum[0]+=s.camera.replace(self.cam.pos).is_some_and(|x|!x.abs_diff_eq(self.cam.pos,0.0001)) as u32;
++ s.frames+=1;
+                 let seconds=s.start.unwrap().elapsed().as_secs_f64();
+                 if seconds>=2.0 {
+                     let msg=format!("PROBE display {seconds:.3} frames {} limb {} of {} rigs car {} of {} samples {}/{}",s.frames,s.poses,s.limbs.len(),s.cars,s.chassis.len(),s.changes,s.samples);
+@@ -87,7 +95,7 @@
+                     let msg=format!("{msg} counts={:?} poses={:?}/{:?} ms={:.2} backlog={} owned={}",s.counts,s.changed_by_id,s.samples_by_id,s.latency/s.frames as f64,c[3],s.owned);
+                     #[cfg(not(target_arch="wasm32"))]
+                     eprintln!("{msg}");
+-                    self.info(msg);
++                    self.info(format!("PROBE {seconds:.3} {} {:?} {:?} {:?} {:.1?}",s.frames,s.counts,s.sum,s.n,self.cam.pos));
+                     *s=Sample::default();
+                 }
+             });
+--- a/crates/roblox-editor-player/src/preview.rs
++++ b/crates/roblox-editor-player/src/preview.rs
+@@ -496,8 +496,6 @@
+ /// The game client creates its own non-replicated camera. Seed its initial
+ /// pose once so model scripts may still control it for the rest of Play.
+ pub fn start(game: &mut Game, kind: DocKind) {
+-        let sss=game.doc.find_child(game.doc.dom.root_ref(),"ServerScriptService").unwrap();
+-        game.doc.dom.insert(sss,rbx_dom_weak::InstanceBuilder::new("Script").with_name("DriveProbe").with_property("Source",include_str!("../../../checks/preview-simulation/drive.luau").to_string()));
+     roblox_editor_render::matpack::preview::request_missing();
+     if kind == DocKind::Place {
+         game.start_play(RunMode::Play, &mut (), true, None);

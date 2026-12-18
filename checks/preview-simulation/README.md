@@ -84,3 +84,25 @@ The six Chrome 60 runs all kept ownership, averaging 53.5, 56.4, 60.7, 60.0, 58.
 Native had local ownership on every sampled frame. In the first capped native drive with 40 rigs the poses changed 357/359 and 359/359 times. In the second drive window 9 had only 14/120 car and 3/120 character changes despite continuous ownership and 121 callbacks of each kind. The counter cannot distinguish a vehicle coming to rest from a simulation stall. That window is included.
 
 The limb totals were 29,683/72,887 valid rig comparisons on uncapped Chrome and 16,390/35,913 on uncapped native. Both uncapped native drives had a changing limb on every draw. The two native means were 26.8 and 42.1 changes/s per rig. Idle rigs, traffic and how many moving rigs stream in affect this metric. The former Chrome figure of 195.5 included synthetic intermediate poses and is no longer a measure of client animation throughput.
+
+## Scripted motion regression
+
+Run `python3 checks/preview-simulation/motion.py` from a scratch directory using the script's absolute path. It writes two small XML places. Both seat the player. The first updates all three movers on a server timer. The second uses [LinearVelocity](https://create.roblox.com/docs/physics/constraints/linear-velocity), [driver ownership](https://create.roblox.com/docs/physics/network-ownership) and a [client render callback](https://create.roblox.com/docs/reference/engine/classes/RunService). The vehicle has forward throttle at rest so the browser comparison needs no input. Check for `DRIVE true`.
+
+For the authoring diagnostic, use the uninstrumented release editor for each place.
+
+```sh
+ROBLOX_EDITOR_NEXA_OFFLINE=1 roblox-editor before.rbxlx --play-only --no-render --from-play --fixed-dt 60hz --result before.json --seconds 6 --key W@3:4
+ROBLOX_EDITOR_NEXA_OFFLINE=1 roblox-editor after.rbxlx --play-only --no-render --from-play --fixed-dt 60hz --result after.json --seconds 6 --key W@3:4
+```
+
+Divide each motion row's intervals by seconds. Expect 5 changes per simulated second for Chassis, Swimmer and Platform at Drive lines 25–27. The second run measured 60 for all three at Drive lines 39 and 38 and Swim line 5. Tests with an isolated editor home used the fallback avatar.
+
+For the independent browser comparison apply `counters.patch`, then `motion.patch` in a disposable checkout before the web build above. The second patch removes the traffic probe. Run each place as riot.rbxl with the existing 60 mode. PROBE prints seconds, frames, signal counts, change counts, instance counts, and camera position. Slots 8–10 are Chassis, Swimmer and Platform. Slot 0 measures camera translation. Compare consecutive draws within each window, excluding its opening draw from the denominator. Use windows 2–6, after seating.
+
+| Chrome WebGPU on 8625d6b | Seconds | Draw intervals | Chassis/s | Swimmer/s | Platform/s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Timer 1 | 10.059 | 604 | 4.97 | 4.97 | 4.97 |
+| Timer 2 | 10.066 | 604 | 4.97 | 4.97 | 4.97 |
+| Physics and local animation 1 | 10.032 | 601 | 59.91 | 59.91 | 59.81 |
+| Physics and local animation 2 | 10.051 | 602 | 59.89 | 59.89 | 59.80 |

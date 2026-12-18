@@ -185,6 +185,9 @@ impl PlayerApp {
         roblox_editor_engine::runtime::domains::assets_cloud::capture::frame_tick(&ctx, game.viewport_rect);
         if self.network.is_none() && self.run.start_play && game.viewport_rect.is_positive() && game.frame_no >= 2 {
             self.run.start_play = false;
+            if self.run.no_render && self.run.result.is_some() && game.fixed_dt.is_some() {
+                roblox_editor_engine::runtime::motion::begin();
+            }
             let multi = self.multi_clients.or_else(|| {
                 let n = roblox_editor_core::roblox_editor_settings::clients();
                 (n > 1).then_some(n)

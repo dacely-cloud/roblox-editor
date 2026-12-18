@@ -1,3 +1,7 @@
+## Playtest motion diagnostics
+
+Our fixed-step, non-rendering Play harness measures client pose changes per simulated second. It traces Luau assignments, PivotTo, tween creation and constraint targets to their writers. We ignore one-off placements, require four intervals between changes and exclude pauses over 0.5 seconds so a parked vehicle does not dilute a drive. These are diagnostic heuristics for finding sustained stepping. Each line reports a representative moving object. Test deliberate steps separately. Missing, stationary or unexercised motion gives no evidence of smoothness. The rate does not measure GPU throughput or live network delivery.
+
 ## Adaptive solver estimates
 
 The fork requests 120 Hz at twice default gravity and 240 Hz at four times default gravity or three island joints. These cutoffs are estimates. [Adaptive timestepping](https://create.roblox.com/docs/physics/adaptive-timestepping) lists speed, acceleration and mechanism complexity without thresholds.

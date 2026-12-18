@@ -30,6 +30,8 @@ use crate::ltypes::*;
 use roblox_editor_core::math::Xform;
 use roblox_editor_core::mech;
 
+#[path = "motion.rs"]
+pub mod motion;
 #[path = "runtime_signals.rs"]
 pub mod signal_timing;
 #[path = "actor_vm.rs"]
@@ -5538,7 +5540,9 @@ fn newindex_entry(lua: &Lua, r: Ref, key: &str, value: Value, atom: i32) -> mlua
             return Ok(());
         }
     }
-    newindex_routed(lua, r, key, value, class_u, &rt)
+    newindex_routed(lua, r, key, value, class_u, &rt)?;
+    motion::writer(lua, r, key, false);
+    Ok(())
 }
 
 fn index(lua: &Lua, r: Ref, key: &str) -> mlua::Result<Value> {
@@ -10037,6 +10041,7 @@ fn primary_part_frame(lua: &Lua, model: Ref, method: &str) -> mlua::Result<(Ref,
 }
 
 fn pivot_to(lua: &Lua, r: Ref, target: Xform) -> mlua::Result<()> {
+    motion::writer(lua, r, "PivotTo", false);
     let (class, _, _) = inst_meta(lua, r)?;
     if doc::is_a(&class, "BasePart") {
         // The pivot (CFrame · PivotOffset) lands on target: CFrame = target · PivotOffset⁻¹.

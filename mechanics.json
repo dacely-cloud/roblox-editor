@@ -1,6 +1,8 @@
 {
  "version": 1,
  "values": [
+  {"group":"diagnostics","name":"Motion idle gap","value":0.5,"unit":"s","source":"fork heuristic"},
+  {"group":"diagnostics","name":"Motion sample minimum","value":4,"unit":"intervals","source":"fork heuristic"},
   {"group":"physics","name":"Adaptive acceleration for 120 Hz (double for 240 Hz)","value":392.4,"unit":"studs/s²","source":"fork estimate"},
   {"group":"physics","name":"Adaptive mechanism joint count for 240 Hz","value":3,"unit":"joints","source":"fork estimate"},
   {"group":"networking","name":"Player transport ping sample interval","value":0.5,"unit":"s","source":"Studio 0.750"},

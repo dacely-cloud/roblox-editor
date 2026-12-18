@@ -42,6 +42,9 @@ impl RunHarness {
         }
         if let Some(out) = self.result.clone() {
             let mut body = self.result_json(game, reason, errors, warnings, code);
+            if let Some(motion) = roblox_editor_engine::runtime::motion::finish() {
+                body["motion"] = motion;
+            }
             let process = body
                 .as_object_mut()
                 .unwrap()

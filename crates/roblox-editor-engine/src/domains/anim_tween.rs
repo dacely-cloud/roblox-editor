@@ -438,6 +438,7 @@ fn create(lua: &Lua, args: MultiValue) -> mlua::Result<Value> {
                 cast_value_name(lua, &goal)
             )));
         }
+        crate::runtime::motion::writer(lua, tr, canon, true);
         validated_goals.push((canon.to_string(), goal));
     }
     let list = validated_goals;

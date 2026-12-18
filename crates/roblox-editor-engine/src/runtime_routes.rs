@@ -1300,6 +1300,7 @@ unsafe fn fast_newindex(l: *mut mlua::ffi::lua_State, atom: std::ffi::c_int) -> 
             return -1;
         }
         let Some(&key) = ATOMS.names.get(atom as usize) else { return -1 };
+        if super::motion::watches(key) { return -1; }
         // (a lower-case spelling goes through newindex_entry's exact-name
         // check: REE camelcase "write | ... error size is not a valid member")
         if key.as_bytes().first().is_some_and(u8::is_ascii_lowercase) {
@@ -1680,6 +1681,7 @@ unsafe fn fast_namecall(
             return -1;
         }
         let Some(&name) = ATOMS.names.get(atom as usize) else { return -1 };
+        if name == "PivotTo" && super::motion::watches(name) { return -1; }
         let check_routes = domains::route_check_on();
         // Fast zero-lock inline methods: IsA, FindFirstChild, FindFirstChildOfClass,
         // WaitForChild (present), GetService (existing), GetAttribute, SetAttribute,

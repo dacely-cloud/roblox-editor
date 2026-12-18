@@ -1,6 +1,10 @@
 //! Every number that shapes how the editor feels. Mirrored, with sources, in
 //! docs/MECHANICS.md and mechanics.json; keep the three in sync.
 
+/// Playtest diagnostics only. Exclude pauses and isolated changes.
+pub const MOTION_IDLE_SECONDS: f64 = 0.5;
+pub const MOTION_MIN_INTERVALS: usize = 4;
+
 // Player ping refresh in the transport statistics path, Studio 0.750.
 pub const PLAYER_PING_INTERVAL_S: f64 = 0.5;
 

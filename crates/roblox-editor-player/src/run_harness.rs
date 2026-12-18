@@ -138,6 +138,18 @@ mod report;
 
 impl RunHarness {
     pub fn tick_before_shot(&mut self, game: &mut Game, last_work_ms: f32) -> Option<&'static str> {
+        if self.no_render && self.result.is_some() && game.fixed_dt.is_some() {
+            if let Some(play) = game.play.as_ref() {
+                let client = if play.showing == roblox_editor_engine::runtime::Side::Client {
+                    Some(&game.doc)
+                } else {
+                    play.other_doc.as_ref()
+                };
+                if let Some(doc) = client {
+                    roblox_editor_engine::runtime::motion::sample(doc, &play.map.s2c, play.time);
+                }
+            }
+        }
         if self.no_render && self.result.is_some() && game.is_playing()
             && roblox_editor_core::offline::enabled()
         {

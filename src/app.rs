@@ -7401,6 +7401,9 @@ impl Editor {
     fn harness_tick(&mut self, ctx: &egui::Context) {
         if self.harness.run.start_play && self.game.viewport_rect.is_positive() && self.game.frame_no >= 2 && !self.place_loading() {
             self.harness.run.start_play = false;
+            if self.harness.run.no_render && self.harness.run.result.is_some() && self.game.fixed_dt.is_some() {
+                roblox_editor_engine::runtime::motion::begin();
+            }
             self.start_harness_play(ctx);
             self.harness.run.play_started = Some(roblox_editor_core::sim_clock::now());
         }
