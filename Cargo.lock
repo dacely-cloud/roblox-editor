@@ -4433,6 +4433,362 @@ dependencies = [
 ]
 
 [[package]]
+name = "roblox-editor"
+version = "0.11.2"
+dependencies = [
+ "android-activity",
+ "blake3",
+ "chrono",
+ "dirs",
+ "draco-core",
+ "eframe",
+ "egui",
+ "egui-wgpu",
+ "egui_dock",
+ "flate2",
+ "glam 0.30.10",
+ "glob",
+ "image",
+ "js-sys",
+ "libc",
+ "log",
+ "mlua",
+ "notify",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
+ "pollster 1.0.1",
+ "proc-macro2",
+ "rbx_binary",
+ "rbx_dom_weak",
+ "rbx_reflection",
+ "rbx_reflection_database",
+ "rbx_types",
+ "rbx_xml",
+ "rfd",
+ "roblox-editor-account",
+ "roblox-editor-addons",
+ "roblox-editor-core",
+ "roblox-editor-engine",
+ "roblox-editor-net",
+ "roblox-editor-physics",
+ "roblox-editor-player",
+ "roblox-editor-profiler-ui",
+ "roblox-editor-render",
+ "rodio",
+ "rustc-hash 2.1.3",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "skrifa",
+ "syn 2.0.119",
+ "toml",
+ "tungstenite",
+ "ureq",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "wayland-client",
+ "wayland-protocols",
+ "wayland-protocols-wlr",
+ "web-sys",
+ "windows-sys 0.61.2",
+ "winit",
+ "winresource",
+ "x11rb",
+]
+
+[[package]]
+name = "roblox-editor-account"
+version = "0.11.2"
+dependencies = [
+ "base64 0.23.1",
+ "dirs",
+ "flate2",
+ "js-sys",
+ "keyring",
+ "md-5",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "toml",
+ "tungstenite",
+ "ureq",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+]
+
+[[package]]
+name = "roblox-editor-addons"
+version = "0.11.2"
+dependencies = [
+ "flate2",
+ "roblox-editor-core",
+ "serde",
+ "serde_json",
+ "toml",
+]
+
+[[package]]
+name = "roblox-editor-android"
+version = "0.11.2"
+dependencies = [
+ "android-activity",
+ "log",
+ "roblox-editor",
+ "roblox-editor-core",
+]
+
+[[package]]
+name = "roblox-editor-core"
+version = "0.11.2"
+dependencies = [
+ "android_log-sys",
+ "blake3",
+ "bytemuck",
+ "chrono",
+ "dirs",
+ "draco-core",
+ "flate2",
+ "getrandom 0.2.17",
+ "getrandom 0.3.4",
+ "glam 0.30.10",
+ "image",
+ "jni-sys 0.3.1",
+ "js-sys",
+ "libc",
+ "log",
+ "lz4_flex",
+ "objc2-foundation 0.3.2",
+ "rbx_binary",
+ "rbx_dom_weak",
+ "rbx_reflection",
+ "rbx_reflection_database",
+ "rbx_types",
+ "rbx_xml",
+ "rmp-serde",
+ "roblox-editor-account",
+ "rustc-hash 2.1.3",
+ "serde",
+ "serde_json",
+ "ureq",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+ "web-time",
+ "windows-sys 0.61.2",
+ "zstd",
+]
+
+[[package]]
+name = "roblox-editor-engine"
+version = "0.11.2"
+dependencies = [
+ "blake2",
+ "blake3",
+ "chrono",
+ "egui",
+ "egui-wgpu",
+ "egui_dock",
+ "flate2",
+ "glam 0.30.10",
+ "image",
+ "js-sys",
+ "libc",
+ "md-5",
+ "mlua",
+ "rapier3d",
+ "rbx_binary",
+ "rbx_dom_weak",
+ "rbx_reflection",
+ "rbx_types",
+ "rbx_xml",
+ "roblox-editor-account",
+ "roblox-editor-core",
+ "roblox-editor-physics",
+ "roblox-editor-render",
+ "rodio",
+ "rustc-hash 2.1.3",
+ "serde",
+ "serde_json",
+ "sha1",
+ "sha2 0.10.9",
+ "skrifa",
+ "tungstenite",
+ "ureq",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+ "zstd",
+]
+
+[[package]]
+name = "roblox-editor-ios"
+version = "0.11.2"
+dependencies = [
+ "log",
+ "roblox-editor",
+ "roblox-editor-core",
+]
+
+[[package]]
+name = "roblox-editor-net"
+version = "0.11.2"
+dependencies = [
+ "aes 0.8.4",
+ "aes-gcm",
+ "base64 0.23.1",
+ "blake2",
+ "bytes",
+ "chacha20 0.9.1",
+ "chacha20poly1305",
+ "ed25519-dalek",
+ "getrandom 0.2.17",
+ "getrandom 0.3.4",
+ "hkdf 0.12.4",
+ "hmac 0.12.1",
+ "js-sys",
+ "log",
+ "md-5",
+ "p256",
+ "p384",
+ "quinn",
+ "quinn-proto",
+ "rbx_binary",
+ "rbx_dom_weak",
+ "rbx_types",
+ "ring",
+ "roblox-editor-account",
+ "roblox-editor-core",
+ "rsa",
+ "rustc-hash 2.1.3",
+ "rustls",
+ "ruzstd",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+ "x25519-dalek",
+ "zstd",
+]
+
+[[package]]
+name = "roblox-editor-physics"
+version = "0.11.2"
+dependencies = [
+ "flate2",
+ "glam 0.30.10",
+ "rapier3d",
+ "rbx_dom_weak",
+ "roblox-editor-core",
+ "rustc-hash 2.1.3",
+ "serde",
+ "serde_json",
+ "zstd",
+]
+
+[[package]]
+name = "roblox-editor-player"
+version = "0.11.2"
+dependencies = [
+ "bytemuck",
+ "chrono",
+ "eframe",
+ "egui",
+ "egui-wgpu",
+ "gilrs",
+ "glam 0.30.10",
+ "image",
+ "libc",
+ "mlua",
+ "pollster 1.0.1",
+ "quinn",
+ "rand 0.8.8",
+ "rapier3d",
+ "rbx_dom_weak",
+ "rcgen",
+ "rmp-serde",
+ "roblox-editor-account",
+ "roblox-editor-core",
+ "roblox-editor-engine",
+ "roblox-editor-physics",
+ "roblox-editor-profiler-ui",
+ "roblox-editor-render",
+ "rustc-hash 2.1.3",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tokio",
+ "wasm-bindgen-futures",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "roblox-editor-profiler-ui"
+version = "0.11.2"
+dependencies = [
+ "eframe",
+ "egui",
+ "image",
+ "log",
+ "pollster 1.0.1",
+ "rfd",
+ "roblox-editor-core",
+ "roblox-editor-engine",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "roblox-editor-render"
+version = "0.11.2"
+dependencies = [
+ "ash",
+ "blake3",
+ "bytemuck",
+ "egui",
+ "egui-wgpu",
+ "flate2",
+ "glam 0.30.10",
+ "image",
+ "log",
+ "pollster 1.0.1",
+ "rbx_dom_weak",
+ "roblox-editor-account",
+ "roblox-editor-core",
+ "rustc-hash 2.1.3",
+ "serde_json",
+ "wasm-bindgen-futures",
+ "zstd",
+]
+
+[[package]]
+name = "roblox-editor-web"
+version = "0.11.2"
+dependencies = [
+ "console_error_panic_hook",
+ "eframe",
+ "egui",
+ "egui-wgpu",
+ "glam 0.30.10",
+ "js-sys",
+ "log",
+ "rbx_dom_weak",
+ "rfd",
+ "roblox-editor",
+ "roblox-editor-core",
+ "roblox-editor-engine",
+ "roblox-editor-player",
+ "roblox-editor-render",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+]
+
+[[package]]
 name = "robust"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4574,362 +4930,6 @@ dependencies = [
  "ring",
  "rustls-pki-types",
  "untrusted",
-]
-
-[[package]]
-name = "roblox-editor"
-version = "0.11.2"
-dependencies = [
- "android-activity",
- "blake3",
- "chrono",
- "dirs",
- "draco-core",
- "eframe",
- "egui",
- "egui-wgpu",
- "egui_dock",
- "flate2",
- "glam 0.30.10",
- "glob",
- "image",
- "js-sys",
- "libc",
- "log",
- "mlua",
- "notify",
- "objc2 0.6.5",
- "objc2-app-kit 0.3.2",
- "objc2-foundation 0.3.2",
- "pollster 1.0.1",
- "proc-macro2",
- "rbx_binary",
- "rbx_dom_weak",
- "rbx_reflection",
- "rbx_reflection_database",
- "rbx_types",
- "rbx_xml",
- "rfd",
- "rodio",
- "rustc-hash 2.1.3",
- "roblox-editor-account",
- "roblox-editor-addons",
- "roblox-editor-core",
- "roblox-editor-engine",
- "roblox-editor-net",
- "roblox-editor-physics",
- "roblox-editor-player",
- "roblox-editor-profiler-ui",
- "roblox-editor-render",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "skrifa",
- "syn 2.0.119",
- "toml",
- "tungstenite",
- "ureq",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "wayland-client",
- "wayland-protocols",
- "wayland-protocols-wlr",
- "web-sys",
- "windows-sys 0.61.2",
- "winit",
- "winresource",
- "x11rb",
-]
-
-[[package]]
-name = "roblox-editor-account"
-version = "0.11.2"
-dependencies = [
- "base64 0.23.1",
- "dirs",
- "flate2",
- "js-sys",
- "keyring",
- "md-5",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "toml",
- "tungstenite",
- "ureq",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "web-sys",
-]
-
-[[package]]
-name = "roblox-editor-addons"
-version = "0.11.2"
-dependencies = [
- "flate2",
- "roblox-editor-core",
- "serde",
- "serde_json",
- "toml",
-]
-
-[[package]]
-name = "roblox-editor-android"
-version = "0.11.2"
-dependencies = [
- "android-activity",
- "log",
- "roblox-editor",
- "roblox-editor-core",
-]
-
-[[package]]
-name = "roblox-editor-core"
-version = "0.11.2"
-dependencies = [
- "android_log-sys",
- "blake3",
- "bytemuck",
- "chrono",
- "dirs",
- "draco-core",
- "flate2",
- "getrandom 0.2.17",
- "getrandom 0.3.4",
- "glam 0.30.10",
- "image",
- "jni-sys 0.3.1",
- "js-sys",
- "libc",
- "log",
- "lz4_flex",
- "objc2-foundation 0.3.2",
- "rbx_binary",
- "rbx_dom_weak",
- "rbx_reflection",
- "rbx_reflection_database",
- "rbx_types",
- "rbx_xml",
- "rmp-serde",
- "rustc-hash 2.1.3",
- "roblox-editor-account",
- "serde",
- "serde_json",
- "ureq",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "web-sys",
- "web-time",
- "windows-sys 0.61.2",
- "zstd",
-]
-
-[[package]]
-name = "roblox-editor-engine"
-version = "0.11.2"
-dependencies = [
- "blake2",
- "blake3",
- "chrono",
- "egui",
- "egui-wgpu",
- "egui_dock",
- "flate2",
- "glam 0.30.10",
- "image",
- "js-sys",
- "libc",
- "md-5",
- "mlua",
- "rapier3d",
- "rbx_binary",
- "rbx_dom_weak",
- "rbx_reflection",
- "rbx_types",
- "rbx_xml",
- "rodio",
- "rustc-hash 2.1.3",
- "roblox-editor-account",
- "roblox-editor-core",
- "roblox-editor-physics",
- "roblox-editor-render",
- "serde",
- "serde_json",
- "sha1",
- "sha2 0.10.9",
- "skrifa",
- "tungstenite",
- "ureq",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "web-sys",
- "zstd",
-]
-
-[[package]]
-name = "roblox-editor-ios"
-version = "0.11.2"
-dependencies = [
- "log",
- "roblox-editor",
- "roblox-editor-core",
-]
-
-[[package]]
-name = "roblox-editor-net"
-version = "0.11.2"
-dependencies = [
- "aes 0.8.4",
- "aes-gcm",
- "base64 0.23.1",
- "blake2",
- "bytes",
- "chacha20 0.9.1",
- "chacha20poly1305",
- "ed25519-dalek",
- "getrandom 0.2.17",
- "getrandom 0.3.4",
- "hkdf 0.12.4",
- "hmac 0.12.1",
- "js-sys",
- "log",
- "md-5",
- "p256",
- "p384",
- "quinn",
- "quinn-proto",
- "rbx_binary",
- "rbx_dom_weak",
- "rbx_types",
- "ring",
- "rsa",
- "rustc-hash 2.1.3",
- "rustls",
- "roblox-editor-account",
- "roblox-editor-core",
- "ruzstd",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tokio",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "web-sys",
- "x25519-dalek",
- "zstd",
-]
-
-[[package]]
-name = "roblox-editor-physics"
-version = "0.11.2"
-dependencies = [
- "flate2",
- "glam 0.30.10",
- "rapier3d",
- "rbx_dom_weak",
- "rustc-hash 2.1.3",
- "roblox-editor-core",
- "serde",
- "serde_json",
- "zstd",
-]
-
-[[package]]
-name = "roblox-editor-player"
-version = "0.11.2"
-dependencies = [
- "bytemuck",
- "chrono",
- "eframe",
- "egui",
- "egui-wgpu",
- "gilrs",
- "glam 0.30.10",
- "image",
- "libc",
- "mlua",
- "pollster 1.0.1",
- "quinn",
- "rand 0.8.8",
- "rapier3d",
- "rbx_dom_weak",
- "rcgen",
- "rmp-serde",
- "rustc-hash 2.1.3",
- "rustls",
- "roblox-editor-account",
- "roblox-editor-core",
- "roblox-editor-engine",
- "roblox-editor-physics",
- "roblox-editor-profiler-ui",
- "roblox-editor-render",
- "serde",
- "serde_json",
- "tokio",
- "wasm-bindgen-futures",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "roblox-editor-profiler-ui"
-version = "0.11.2"
-dependencies = [
- "eframe",
- "egui",
- "image",
- "log",
- "pollster 1.0.1",
- "rfd",
- "roblox-editor-core",
- "roblox-editor-engine",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "roblox-editor-render"
-version = "0.11.2"
-dependencies = [
- "ash",
- "blake3",
- "bytemuck",
- "egui",
- "egui-wgpu",
- "flate2",
- "glam 0.30.10",
- "image",
- "log",
- "pollster 1.0.1",
- "rbx_dom_weak",
- "rustc-hash 2.1.3",
- "roblox-editor-account",
- "roblox-editor-core",
- "serde_json",
- "wasm-bindgen-futures",
- "zstd",
-]
-
-[[package]]
-name = "roblox-editor-web"
-version = "0.11.2"
-dependencies = [
- "console_error_panic_hook",
- "eframe",
- "egui",
- "egui-wgpu",
- "glam 0.30.10",
- "js-sys",
- "log",
- "rbx_dom_weak",
- "rfd",
- "roblox-editor",
- "roblox-editor-core",
- "roblox-editor-engine",
- "roblox-editor-player",
- "roblox-editor-render",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "web-sys",
 ]
 
 [[package]]
