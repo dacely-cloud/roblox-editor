@@ -205,6 +205,10 @@ enum DdsFormat {
     Bc1,
     Bc2,
     Bc3,
+    /// One channel (ATI1), decoded as grey.
+    Bc4,
+    /// Two channels (ATI2): a tangent-space normal map's X and Y, Z rebuilt.
+    Bc5,
     /// Uncompressed, `bytes` per pixel, channel masks R, G, B, A (A may be 0).
     Masked {
         bytes: usize,
@@ -249,6 +253,8 @@ fn parse_dds_header(bytes: &[u8]) -> Result<(u32, u32, u32, DdsFormat, usize), S
             b"DXT1" => DdsFormat::Bc1,
             b"DXT2" | b"DXT3" => DdsFormat::Bc2,
             b"DXT4" | b"DXT5" => DdsFormat::Bc3,
+            b"ATI1" | b"BC4U" => DdsFormat::Bc4,
+            b"ATI2" | b"BC5U" => DdsFormat::Bc5,
             b"DX10" => {
                 let dxgi = le32(bytes, 128).map_err(|_| "dds: truncated DX10 header")?;
                 bytes.get(128..148).ok_or("dds: truncated DX10 header")?;
@@ -257,6 +263,8 @@ fn parse_dds_header(bytes: &[u8]) -> Result<(u32, u32, u32, DdsFormat, usize), S
                     71 | 72 => DdsFormat::Bc1,
                     74 | 75 => DdsFormat::Bc2,
                     77 | 78 => DdsFormat::Bc3,
+                    80 => DdsFormat::Bc4,
+                    83 => DdsFormat::Bc5,
                     // R8G8B8A8 UNORM(/SRGB)
                     28 | 29 => DdsFormat::Masked {
                         bytes: 4,
@@ -316,12 +324,12 @@ fn parse_dds_header(bytes: &[u8]) -> Result<(u32, u32, u32, DdsFormat, usize), S
 
 fn dds_level_bytes(format: DdsFormat, w: usize, h: usize) -> Result<usize, String> {
     match format {
-        DdsFormat::Bc1 => w
+        DdsFormat::Bc1 | DdsFormat::Bc4 => w
             .div_ceil(4)
             .checked_mul(h.div_ceil(4))
             .and_then(|n| n.checked_mul(8))
             .ok_or_else(|| "dds: image too large".to_string()),
-        DdsFormat::Bc2 | DdsFormat::Bc3 => w
+        DdsFormat::Bc2 | DdsFormat::Bc3 | DdsFormat::Bc5 => w
             .div_ceil(4)
             .checked_mul(h.div_ceil(4))
             .and_then(|n| n.checked_mul(16))
@@ -346,6 +354,22 @@ fn decode_dds_level(format: DdsFormat, data: &[u8], w: usize, h: usize) -> Resul
         DdsFormat::Bc3 => decode_bc(data, w, h, 16, |b, out| {
             decode_bc1_color(&b[8..], out, false);
             decode_bc3_alpha(&b[..8], out);
+        }),
+        DdsFormat::Bc4 => decode_bc(data, w, h, 8, |b, out| {
+            decode_bc3_alpha(b, out);
+            for px in out.iter_mut() {
+                *px = [px[3], px[3], px[3], 255];
+            }
+        }),
+        DdsFormat::Bc5 => decode_bc(data, w, h, 16, |b, out| {
+            let mut green = [[0u8; 4]; 16];
+            decode_bc3_alpha(&b[..8], out);
+            decode_bc3_alpha(&b[8..], &mut green);
+            for (px, g) in out.iter_mut().zip(green) {
+                let (x, y) = (px[3] as f32 / 127.5 - 1.0, g[3] as f32 / 127.5 - 1.0);
+                let z = (1.0 - x * x - y * y).max(0.0).sqrt();
+                *px = [px[3], g[3], ((z * 0.5 + 0.5) * 255.0).round() as u8, 255];
+            }
         }),
         DdsFormat::Masked {
             bytes: bpp,
@@ -743,7 +767,7 @@ mod tests {
         assert!(decode(&dds(2, 2, DDPF_RGB, b"\0\0\0\0", 32, masks, &[0; 15])).is_err());
         assert!(decode(&fourcc(0, 4, b"DXT1", &[0; 8])).is_err());
         assert!(decode(&fourcc(u32::MAX, u32::MAX, b"DXT1", &[0; 8])).is_err());
-        assert!(decode(&fourcc(4, 4, b"ATI2", &[0; 16])).is_err());
+        assert!(decode(&fourcc(4, 4, b"ATI2", &[0; 8])).is_err());
     }
 
     #[test]

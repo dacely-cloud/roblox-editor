@@ -737,6 +737,11 @@ impl World {
         if self.mode == RunMode::Edit {
             return false;
         }
+        // A place's embedded-asset loader rebuilds assets for Roblox; this
+        // engine already resolved them when the place loaded.
+        if rustudio_core::embedded_assets::resolved() && rustudio_core::embedded_assets::is_loader(i) {
+            return false;
+        }
         let ctx = rustudio_render::scene::enum_u32(d.prop(r, "RunContext")).unwrap_or(0);
         let root = d.dom.root_ref();
         let under = |class: &str| {

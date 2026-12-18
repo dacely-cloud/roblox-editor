@@ -3313,6 +3313,7 @@ impl Document {
             rbx_binary::Deserializer::new().reflection_database(db()).deserialize(Cursor::new(clean.as_ref())).map_err(|e| e.to_string())?
         };
         crate::asset_import::restore_imports(&mut dom);
+        crate::embedded_assets::install(&dom);
         normalize_color3_types_in_place(&mut dom);
         Ok(dom)
     }

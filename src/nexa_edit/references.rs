@@ -166,7 +166,13 @@ impl References {
         }
     }
 
-    pub(super) fn append(self, report: &mut Value) {
+    /// `embedded`: the ids the place carries in its own asset store
+    /// (`rustudio_core::embedded_assets`); the host needs no file for them.
+    pub(super) fn append(self, report: &mut Value, embedded: &BTreeSet<u64>) {
+        let carried: Vec<String> = self.ids.intersection(embedded).map(u64::to_string).collect();
+        if !carried.is_empty() {
+            report["embeddedAssetIds"] = json!(carried);
+        }
         if !self.ids.is_empty() {
             report["referencedAssetIds"] =
                 json!(self.ids.iter().map(u64::to_string).collect::<Vec<_>>());

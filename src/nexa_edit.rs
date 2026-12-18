@@ -429,7 +429,8 @@ fn execute(mut req: Request) -> Result<Value, String> {
             report["skippedUnknownPropertyCount"] = json!(missing.len());
         }
     }
-    references.append(&mut report);
+    let embedded = rustudio_core::embedded_assets::stored_ids(&doc.dom).into_iter().collect();
+    references.append(&mut report, &embedded);
     if let Some(packs) = materials {
         report["materialPacks"] = json!(packs.ranked());
     }
@@ -451,6 +452,7 @@ fn transaction() -> Result<Value, String> {
 
 pub fn run() -> i32 {
     rustudio_core::offline::enable();
+    rustudio_core::embedded_assets::disable_install();
     let (reply, status) = match transaction() {
         Ok(result) => (result, 0),
         Err(mut error) => {

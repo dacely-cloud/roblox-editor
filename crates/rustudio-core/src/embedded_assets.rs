@@ -1,0 +1,383 @@
+//! Models, pictures and sounds carried inside a place file, so one `.rbxl`
+//! opens complete without uploading anything (schema `nexa.roblox.embedded.v1`).
+//!
+//! The store is ordinary Roblox instances that Studio loads and saves as is:
+//! - `ServerStorage.NexaAssets` (Folder) holds meshes and images,
+//!   `ReplicatedStorage.NexaSounds` (Folder) holds sounds. Both carry the
+//!   attribute `Schema = "nexa.roblox.embedded.v1"`; `NexaAssets` also
+//!   `TextureTier`, the size a server builds textures at (default 1024).
+//! - One ModuleScript per asset, named by its decimal id: the place keeps
+//!   referring to `rbxassetid://<id>`. Its Source is
+//!   `return {"<base64>","<base64>",...}`; the pieces (at most 1,000,000
+//!   characters each) form one base64 string of a zstd frame holding the
+//!   payload. Attributes: `Kind` (mesh, image, sound), `Format`, `Bytes`
+//!   (payload length), `Sha256` (of the source file), and for images
+//!   `Width`, `Height`, `Role` (color, normal, gray, ui), `Priority`,
+//!   `MaxSize`.
+//! - Formats: `mesh` (FileMesh bytes as uploaded), `rgba8` (row-major,
+//!   top-left origin, straight alpha), `bc1`, `bc3`, `bc4`, `bc5` (see
+//!   `block`), `wav`, `ogg`, `mp3` (the file as is).
+//! - Images larger than 512 also keep halved copies as child ModuleScripts
+//!   named `1`, `2`, ... (same layout), so a phone never reads 4K data.
+//!
+//! Roblox cannot read the store by itself: `ServerScriptService.NexaAssetLoader`
+//! and `StarterPlayerScripts.NexaAssetClient` (attribute
+//! `NexaEmbeddedLoader = true`) rebuild the assets at Play with EditableMesh,
+//! EditableImage and `AssetService:CreateDataModelContentAsync`. This engine
+//! resolves the store natively when a place loads ([`install`]) and then
+//! never runs those two scripts.
+
+pub mod block;
+
+use block::Block;
+
+use rbx_dom_weak::{
+    types::{Ref, Variant},
+    Instance, WeakDom,
+};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+
+/// Value of the stores' `Schema` attribute.
+pub const SCHEMA: &str = "nexa.roblox.embedded.v1";
+/// The meshes and images folder, under ServerStorage.
+pub const STORE: &str = "NexaAssets";
+/// The sounds folder, under ReplicatedStorage.
+pub const SOUND_STORE: &str = "NexaSounds";
+/// Attribute marking the loader scripts this engine skips.
+pub const LOADER_ATTRIBUTE: &str = "NexaEmbeddedLoader";
+/// Largest payload one asset may expand to.
+const MAX_PAYLOAD: usize = 96 * 1024 * 1024;
+
+static RESOLVED: AtomicBool = AtomicBool::new(false);
+static INSTALL_OFF: AtomicBool = AtomicBool::new(false);
+
+/// Stops [`install`] for this process (a packer reads the store, it does
+/// not play it).
+pub fn disable_install() {
+    INSTALL_OFF.store(true, Ordering::Relaxed);
+}
+
+/// Whether a loaded place's store was resolved natively, so its loader
+/// scripts must not run here.
+pub fn resolved() -> bool {
+    RESOLVED.load(Ordering::Relaxed)
+}
+
+/// Whether `inst` is one of the store's loader scripts.
+pub fn is_loader(inst: &Instance) -> bool {
+    matches!(attribute(inst, LOADER_ATTRIBUTE), Some(Variant::Bool(true)))
+}
+
+fn attribute<'a>(inst: &'a Instance, name: &str) -> Option<&'a Variant> {
+    match inst.properties.get(&"Attributes".into())? {
+        Variant::Attributes(a) => a.get(name),
+        _ => None,
+    }
+}
+
+fn number(inst: &Instance, name: &str) -> Option<f64> {
+    match attribute(inst, name)? {
+        Variant::Float64(v) => Some(*v),
+        Variant::Float32(v) => Some(*v as f64),
+        Variant::Int32(v) => Some(*v as f64),
+        Variant::Int64(v) => Some(*v as f64),
+        _ => None,
+    }
+}
+
+/// A string attribute. Attribute strings come back from a binary file as
+/// BinaryString, and as String when the instance was built in memory.
+fn text<'a>(inst: &'a Instance, name: &str) -> Option<&'a str> {
+    match attribute(inst, name)? {
+        Variant::String(s) => Some(s.as_str()),
+        Variant::BinaryString(b) => std::str::from_utf8(b.as_ref()).ok(),
+        _ => None,
+    }
+}
+
+/// The store folders of a place or model: Folders with the schema attribute
+/// directly under a top-level instance (a service in a place).
+pub fn stores(dom: &WeakDom) -> Vec<Ref> {
+    let mut found = Vec::new();
+    for &top in dom.root().children() {
+        let Some(top) = dom.get_by_ref(top) else { continue };
+        for &child in top.children() {
+            if let Some(folder) = dom.get_by_ref(child) {
+                if folder.class == "Folder" && text(folder, "Schema") == Some(SCHEMA) {
+                    found.push(child);
+                }
+            }
+        }
+    }
+    found
+}
+
+/// One stored asset as written in the place.
+pub struct Entry<'a> {
+    /// The asset id the place refers to.
+    pub id: u64,
+    /// `mesh`, `image` or `sound`.
+    pub kind: &'a str,
+    /// The payload format.
+    pub format: &'a str,
+    /// The module holding it.
+    pub module: &'a Instance,
+}
+
+/// Every asset in the place's stores.
+pub fn entries(dom: &WeakDom) -> Vec<Entry<'_>> {
+    let mut out = Vec::new();
+    for store in stores(dom) {
+        let Some(store) = dom.get_by_ref(store) else { continue };
+        for &child in store.children() {
+            let Some(module) = dom.get_by_ref(child) else { continue };
+            let Ok(id) = module.name.parse::<u64>() else { continue };
+            if module.class != "ModuleScript" {
+                continue;
+            }
+            let (Some(kind), Some(format)) = (text(module, "Kind"), text(module, "Format")) else {
+                continue;
+            };
+            out.push(Entry { id, kind, format, module });
+        }
+    }
+    out
+}
+
+/// The ids the place carries itself.
+pub fn stored_ids(dom: &WeakDom) -> Vec<u64> {
+    entries(dom).into_iter().map(|e| e.id).collect()
+}
+
+/// Resolves every stored asset into the asset store, as if it had been
+/// downloaded, and marks the loader scripts as unnecessary. Returns how
+/// many assets were installed. `NEXA_EMBEDDED_ASSETS=loader` leaves the
+/// store to the Luau loader, to test it in this engine.
+pub fn install(dom: &WeakDom) -> usize {
+    if INSTALL_OFF.load(Ordering::Relaxed) || std::env::var("NEXA_EMBEDDED_ASSETS").is_ok_and(|v| v == "loader") {
+        return 0;
+    }
+    let mut count = 0;
+    for entry in entries(dom) {
+        match asset_bytes(&entry) {
+            Ok(bytes) => {
+                crate::studio_vfs::insert_rbx_asset(entry.id, Arc::new(bytes));
+                count += 1;
+            }
+            Err(e) => eprintln!("embedded asset {}: {e}", entry.id),
+        }
+    }
+    if count > 0 {
+        RESOLVED.store(true, Ordering::Relaxed);
+    }
+    count
+}
+
+/// The bytes this engine's asset store expects for an entry: meshes and
+/// sounds as is, block formats inside a DDS header, RGBA as a TGA.
+pub fn asset_bytes(entry: &Entry) -> Result<Vec<u8>, String> {
+    let payload = payload(entry.module)?;
+    let size = || -> Result<(u32, u32), String> {
+        let w = number(entry.module, "Width").ok_or("missing Width")?;
+        let h = number(entry.module, "Height").ok_or("missing Height")?;
+        if !(1.0..=16384.0).contains(&w) || !(1.0..=16384.0).contains(&h) {
+            return Err(format!("bad size {w}x{h}"));
+        }
+        Ok((w as u32, h as u32))
+    };
+    let block = |format: Block| -> Result<Vec<u8>, String> {
+        let (w, h) = size()?;
+        if payload.len() != format.size(w, h) {
+            return Err(format!("{} bytes for a {w}x{h} {:?} image", payload.len(), format));
+        }
+        Ok(block::dds(format, w, h, &payload))
+    };
+    match entry.format {
+        "mesh" | "wav" | "ogg" | "mp3" => Ok(payload),
+        "bc1" => block(Block::Bc1),
+        "bc3" => block(Block::Bc3),
+        "bc4" => block(Block::Bc4),
+        "bc5" => block(Block::Bc5),
+        "rgba8" => {
+            let (w, h) = size()?;
+            if payload.len() != w as usize * h as usize * 4 || w > 65535 || h > 65535 {
+                return Err(format!("{} bytes for a {w}x{h} RGBA image", payload.len()));
+            }
+            Ok(tga(w, h, &payload))
+        }
+        other => Err(format!("unknown format {other}")),
+    }
+}
+
+/// Decodes a module's payload.
+pub fn payload(module: &Instance) -> Result<Vec<u8>, String> {
+    let Some(Variant::String(source)) = module.properties.get(&"Source".into()) else {
+        return Err("no Source".into());
+    };
+    let expected = number(module, "Bytes").ok_or("missing Bytes")?;
+    if !(0.0..=MAX_PAYLOAD as f64).contains(&expected) {
+        return Err(format!("payload of {expected} bytes is too large"));
+    }
+    let mut encoded = Vec::with_capacity(source.len());
+    let body = source.trim();
+    let body = body
+        .strip_prefix("return")
+        .map(str::trim_start)
+        .and_then(|s| s.strip_prefix('{'))
+        .and_then(|s| s.trim_end().strip_suffix('}'))
+        .ok_or("Source is not a list of strings")?;
+    for piece in body.split(',') {
+        let piece = piece.trim();
+        if piece.is_empty() {
+            continue;
+        }
+        let inner = piece
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .ok_or("Source is not a list of strings")?;
+        encoded.extend_from_slice(inner.as_bytes());
+    }
+    let compressed = base64_decode(&encoded)?;
+    let bytes = zstd::bulk::decompress(&compressed, expected as usize).map_err(|e| e.to_string())?;
+    if bytes.len() != expected as usize {
+        return Err(format!("{} bytes, expected {expected}", bytes.len()));
+    }
+    Ok(bytes)
+}
+
+/// An uncompressed 32-bit TGA with a top-left origin.
+fn tga(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(18 + rgba.len());
+    out.extend_from_slice(&[0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    out.extend_from_slice(&(width as u16).to_le_bytes());
+    out.extend_from_slice(&(height as u16).to_le_bytes());
+    out.extend_from_slice(&[32, 0x28]);
+    for px in rgba.chunks_exact(4) {
+        out.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+    }
+    out
+}
+
+const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// Standard padded base64.
+pub fn base64_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = (chunk[0] as u32) << 16
+            | (*chunk.get(1).unwrap_or(&0) as u32) << 8
+            | *chunk.get(2).unwrap_or(&0) as u32;
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(ALPHABET[(n >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+fn base64_decode(text: &[u8]) -> Result<Vec<u8>, String> {
+    let mut table = [255u8; 256];
+    for (i, &c) in ALPHABET.iter().enumerate() {
+        table[c as usize] = i as u8;
+    }
+    if text.len() % 4 != 0 {
+        return Err("base64 length is not a multiple of 4".into());
+    }
+    let mut out = Vec::with_capacity(text.len() / 4 * 3);
+    for (i, quad) in text.chunks_exact(4).enumerate() {
+        let last = i == text.len() / 4 - 1;
+        let pad = quad.iter().rev().take_while(|&&c| c == b'=').count();
+        if pad > 2 || (pad > 0 && !last) {
+            return Err("misplaced base64 padding".into());
+        }
+        let mut n = 0u32;
+        for &c in &quad[..4 - pad] {
+            let v = table[c as usize];
+            if v == 255 {
+                return Err("invalid base64 character".into());
+            }
+            n = n << 6 | v as u32;
+        }
+        n <<= 6 * pad as u32;
+        out.extend_from_slice(&n.to_be_bytes()[1..4 - pad]);
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base64_round_trips() {
+        for len in 0..40usize {
+            let bytes: Vec<u8> = (0..len).map(|i| (i * 37 + 11) as u8).collect();
+            let text = base64_encode(&bytes);
+            assert_eq!(base64_decode(text.as_bytes()).unwrap(), bytes);
+        }
+        assert_eq!(base64_encode(b"Man"), "TWFu");
+        assert_eq!(base64_encode(b"Ma"), "TWE=");
+        assert!(base64_decode(b"TW=u").is_err());
+        assert!(base64_decode(b"TWE").is_err());
+    }
+
+    /// A store as Studio saves it: binary attributes come back as
+    /// BinaryString, and the reader must still find and expand every asset.
+    #[test]
+    fn store_survives_a_binary_round_trip() {
+        use rbx_dom_weak::{types::Attributes, InstanceBuilder};
+        let mesh = b"version 2.00\nstored as it is".to_vec();
+        let frame = zstd::bulk::compress(&mesh, 3).unwrap();
+        let encoded = base64_encode(&frame);
+        let (left, right) = encoded.split_at(8);
+        let mut attrs = Attributes::new();
+        attrs.insert("Kind".into(), Variant::String("mesh".into()));
+        attrs.insert("Format".into(), Variant::String("mesh".into()));
+        attrs.insert("Bytes".into(), Variant::Float64(mesh.len() as f64));
+        let mut schema = Attributes::new();
+        schema.insert("Schema".into(), Variant::String(SCHEMA.into()));
+
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let storage = dom.insert(dom.root_ref(), InstanceBuilder::new("ServerStorage"));
+        let store = dom.insert(
+            storage,
+            InstanceBuilder::new("Folder").with_name(STORE).with_property("Attributes", schema),
+        );
+        dom.insert(
+            store,
+            InstanceBuilder::new("ModuleScript")
+                .with_name("8812345678901234")
+                .with_property("Source", Variant::String(format!("return {{\"{left}\",\"{right}\"}}")))
+                .with_property("Attributes", attrs),
+        );
+        let mut marker = Attributes::new();
+        marker.insert(LOADER_ATTRIBUTE.into(), Variant::Bool(true));
+        dom.insert(
+            storage,
+            InstanceBuilder::new("Script").with_name("NexaAssetLoader").with_property("Attributes", marker),
+        );
+
+        let mut bytes = Vec::new();
+        rbx_binary::to_writer(&mut bytes, &dom, dom.root().children()).unwrap();
+        let loaded = crate::doc::Document::decode(&bytes).unwrap();
+        let found = entries(&loaded);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].id, 8812345678901234);
+        assert_eq!(asset_bytes(&found[0]).unwrap(), mesh);
+        assert_eq!(stored_ids(&loaded).len(), 1);
+        assert_eq!(loaded.descendants().filter(|i| is_loader(i)).count(), 1);
+    }
+
+    #[test]
+    fn tga_decodes_with_top_left_origin() {
+        let rgba = [255, 0, 0, 255, 0, 255, 0, 128, 0, 0, 255, 255, 10, 20, 30, 40];
+        let img = crate::texture::decode(&tga(2, 2, &rgba)).unwrap();
+        assert_eq!(img.pixels, rgba);
+    }
+}

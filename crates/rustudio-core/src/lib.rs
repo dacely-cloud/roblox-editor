@@ -56,6 +56,7 @@ pub mod task;
 pub mod apply_budget;
 pub mod assets;
 pub mod asset_import;
+pub mod embedded_assets;
 pub mod local_assets;
 pub mod asset_work;
 pub mod offload;
