@@ -75,9 +75,6 @@ pub const MIN_MODEL_RADIUS: f32 = 2.5;
 /// Padding added outside a bounding sphere so the energy shell wraps cleanly.
 pub const BOUNDS_PADDING: f32 = 0.85;
 
-/// Maximum simultaneous `ForceField` bubbles drawn in a single frame.
-pub const MAX_FORCEFIELDS: usize = 64;
-
 /// Sphere mesh tessellation for the outer translucent shell.
 const SHELL_LON_SEGS: u32 = 36;
 const SHELL_LAT_SEGS: u32 = 20;
@@ -221,9 +218,6 @@ pub fn collect_forcefields(d: &Document, refs: &[Ref]) -> Vec<ForceFieldDraw> {
             continue;
         }
         out.push(ForceFieldDraw { center, radius, phase: phase_for(ff) });
-        if out.len() >= MAX_FORCEFIELDS {
-            break;
-        }
     }
     out
 }
@@ -838,7 +832,7 @@ impl ForceFieldPass {
         if list.is_empty() {
             return;
         }
-        let mut sorted: Vec<ForceFieldDraw> = list.iter().copied().take(MAX_FORCEFIELDS).collect();
+        let mut sorted: Vec<ForceFieldDraw> = list.to_vec();
         // Far-to-near transparency sorting.
         sorted.sort_by(|a, b| {
             let da = (a.center - cam_pos).length_squared();

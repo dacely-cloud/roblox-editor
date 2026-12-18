@@ -2869,9 +2869,6 @@ impl TrailState {
         while self.points.front().is_some_and(|p| now - p.born > life) {
             self.points.pop_front();
         }
-        while self.points.len() > mech::FX_TRAIL_MAX_POINTS {
-            self.points.pop_front();
-        }
         if c.max_length > 0.0 {
             let head = self.points.back().map_or(0.0, |p| p.s);
             while self.points.front().is_some_and(|p| head - p.s > c.max_length) {

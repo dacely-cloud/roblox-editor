@@ -756,7 +756,7 @@ pub const TEXT_WIDTH_PER_SIZE: f32 = 0.5; // TextBounds before the text is first
 // ParticleEmitters, Beams and Trails (effects.rs, round 25). The shapes of
 // the formulas are Studio's (ParticleCustomVS / FS, TrailFSLight); these are
 // the caps and scales the CPU side chooses.
-pub const FX_MAX_DIST: f32 = 1024.0; // effects farther from the camera aren't simulated or drawn (estimated; keeps Place B's far emitters free)
+pub const FX_MAX_DIST: f32 = f32::INFINITY; // effects are simulated and drawn at any distance: Roblox documents no cut-off (was our estimated 1024 studs)
 pub const FX_PARTICLES_PER_EMITTER: usize = 50_000; // live-particle safety guard; rendered lifetimes are capped at 20 s
 pub const FX_MAX_RATE: f32 = 500.0; // particles per second one emitter makes at most (measured: effects-lanes, Rate 1000 covers its screen as ~470 / s would, 2700 at 6 s and 5700 at 12 s, while Rate 100 makes 100 / s; FRMParticleBudget* flags, values not found)
 pub const FX_TRAIL_AGE_LEAD: f32 = 0.12; // s: Studio reads a trail's Color as if each point were this much older, and drops points this much early (measured: effects-lanes, trails at 6 studs/s with Lifetime 1: the white → green ramp fits to ±2 levels with 0.12 s, and the trail is 0.7 studs short)
@@ -769,7 +769,6 @@ pub const FX_PARTICLES_MAX: usize = 100_000; // particles drawn per frame (CPU g
 pub const FX_MIN_PIXELS: f32 = 0.35; // a particle narrower than this on screen is skipped (it can't cover a pixel centre: the pass has no MSAA)
 pub const FX_PARTICLE_HALF_SIZE: f32 = 1.0; // a particle quad's half-width per stud of Size: Size is its radius (measured: effects place, a Size 4 SquareParticle is 71 px wide in Studio, 35 px with Size as the full width)
 pub const FX_BEAM_MAX_SEGMENTS: i32 = 1000; // Beam.Segments is clamped to 1..1000 (Roblox's documented range)
-pub const FX_TRAIL_MAX_POINTS: usize = 2000; // trail points kept per Trail (estimated cap; MinLength 0.1 at 60 fps needs ~60 / s of Lifetime)
 pub const FX_SORT_BIAS: f32 = -0.1; // Studio 0.750 offsets effect sort depth toward the camera, in studs
 pub const FX_DT_MAX: f32 = 0.1; // simulation step cap per frame (s): a hitch doesn't fling particles
 pub const FX_FAST_FORWARD_DT: f32 = 0.01667; // s per frame in ParticleEmitter/Fire/Smoke/Sparkles:FastForward (Studio reads = 0.0166699998)

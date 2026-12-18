@@ -3071,7 +3071,10 @@ fn public_prefetch_inner(id: u64) -> Fetch {
     let mut prev_attempts: u8 = 0;
     match map.get(&id) {
         Some(PrefetchState::Failed { err, attempts, at, permanent }) => {
-            if *permanent || *attempts >= 3 || at.elapsed() < std::time::Duration::from_secs(2) {
+            // A transient failure is retried for the whole session, waiting
+            // 2 s after the first failure and doubling up to 64 s.
+            let wait = std::time::Duration::from_secs(2u64 << (*attempts).saturating_sub(1).min(5));
+            if *permanent || at.elapsed() < wait {
                 return Fetch::Unavailable(err.clone());
             }
             prev_attempts = *attempts;
