@@ -2,11 +2,13 @@
 //! The host may subsequently authorize individual IDs. The scan never fetches content.
 
 use rbx_dom_weak::{types::Variant, Instance};
+use roblox_editor_core::studio_vfs::PREVIEW_ASSET_LIMIT;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 
-// At most 2,817 encoded bytes, within the edit envelope's remaining 4 KiB.
-const LIMIT: usize = 128;
+// Every ID is listed, up to the players' own ID guard (ours, not Roblox's). Each list then takes at
+// most 22 bytes per ID beside the 64 KiB rest of the reply.
+const LIMIT: usize = PREVIEW_ASSET_LIMIT;
 
 // ContentId fields and their migrated Content counterparts from api-dump.json.
 // Exclude executable and document references such as LinkedSource and PackageId.
@@ -225,5 +227,38 @@ mod tests {
         ] {
             assert_eq!(asset_id(uri), None);
         }
+    }
+
+    #[test]
+    fn every_reference_is_listed_up_to_the_guard() {
+        use rbx_dom_weak::{types::ContentId, InstanceBuilder, WeakDom};
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let root = dom.root_ref();
+        for id in 1..=LIMIT as u64 + 1 {
+            dom.insert(
+                root,
+                InstanceBuilder::new("Decal")
+                    .with_property("Texture", ContentId::from(format!("rbxassetid://{id}"))),
+            );
+        }
+        let mut references = References::default();
+        for (seen, child) in dom.root().children().iter().enumerate() {
+            let instance = dom.get_by_ref(*child).unwrap();
+            references.inspect(instance);
+            if seen == 199 {
+                let mut report = json!({});
+                References { ids: references.ids.clone(), truncated: references.truncated }
+                    .append(&mut report, &BTreeSet::from([7, 150]));
+                assert_eq!(report["referencedAssetIds"].as_array().unwrap().len(), 200);
+                assert_eq!(report["embeddedAssetIds"], json!(["7", "150"]));
+                assert!(report.get("assetReferencesTruncated").is_none());
+            }
+        }
+        let mut report = json!({});
+        references.append(&mut report, &BTreeSet::new());
+        let ids = report["referencedAssetIds"].as_array().unwrap();
+        assert_eq!(ids.len(), LIMIT);
+        assert_eq!(ids.last(), Some(&json!(LIMIT.to_string())));
+        assert_eq!(report["assetReferencesTruncated"], json!(true));
     }
 }

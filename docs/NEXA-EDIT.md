@@ -48,25 +48,30 @@ Use a separate Play invocation to test them.
 Successful calls exit 0 and write one JSON object with `ok: true`, `saved`,
 `instances` (descendants excluding the DataModel), `tree` (rows containing
 `path`, `class`, and direct child count `children`), `output` (console lines)
-and `truncated`. The reply fits in 64 KiB. The tree has at most 256 rows
+and `truncated`. Apart from the asset lists below, the reply fits in 64 KiB. The tree has at most 256 rows
 and 40 KiB. Console output has a 20 KiB response budget and clips lines over
 4 KiB. When either budget clips data, `truncated` is true. Request a shallower
 tree or print a more specific query to inspect a large scene.
 
-The optional `referencedAssetIds` list contains up to 128 distinct decimal IDs
-from passive content properties in the edited document. A model export scans
+The optional `referencedAssetIds` list contains every distinct decimal ID
+from passive content properties in the edited document, up to the players'
+131,072-ID guard (ours, not Roblox's). `embeddedAssetIds` lists those the
+place carries in its own asset store, and `materialPacks` lists every
+built-in material pack the place uses, most used first. Each list takes at
+most 22 bytes per ID, so a caller bounds the reply at 64 KiB plus 22 bytes
+for each possible ID. A model export scans
 only the selected subtree. This scan is independent of tree depth and console
 output. It skips source code, arbitrary strings, local paths and explicit
 version requests. Known classic `rbxasset://` paths use the player's
 LegacyContentTable, including old WAV and OGG names for sounds now stored
-as MP3. A further distinct reference sets `assetReferencesTruncated`
+as MP3. A distinct reference past the guard sets `assetReferencesTruncated`
 to true. No account lookup happens here. The caller must separately authorize
 the dependencies it supplies to the player. Runtime-only references may appear
 in Play diagnostics.
 
 Errors exit 1 and return `{"ok":false,"error":"..."}`. The request limit is
-1 MiB, with a 128 MiB aggregate input file budget and a 128 MiB saved place
-limit. File sizes do not bound the decoded DOM or host allocations. On Linux
+1 MiB. Input files together and the saved place each stay within the native
+player's 2 GiB place bound (ours). File sizes do not bound the decoded DOM or host allocations. On Linux
 the worker caps its address space at 3 GiB and preserves stricter inherited
 limits. The caller owns workspace path authorization, process isolation and
 wall-time limits. Treat abnormal termination or a missing reply as failure

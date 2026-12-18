@@ -54,11 +54,7 @@ impl Materials {
             .filter(|(id, _)| matpack::preview::standard(*id))
             .collect();
         packs.sort_unstable_by_key(|&(id, counts)| (Reverse(counts), id));
-        // Keep the extra JSON under 768 bytes in the bounded edit report.
-        packs
-            .into_iter()
-            .take(32)
-            .map(|(id, _)| id.to_string())
-            .collect()
+        // Every pack the place uses, most used first. The engine's fixed table bounds the count.
+        packs.into_iter().map(|(id, _)| id.to_string()).collect()
     }
 }
