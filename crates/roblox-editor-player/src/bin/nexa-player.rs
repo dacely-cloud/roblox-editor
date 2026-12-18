@@ -48,6 +48,13 @@ use std::{
 };
 
 fn offline() {
+    // The host may name a folder holding Roblox's fonts (Desktop downloads
+    // them). It only applies when no Studio install provides the full
+    // content folder, which the player keeps using as before.
+    let fonts = std::env::var_os("ROBLOX_EDITOR_CONTENT_DIR").filter(|dir| {
+        std::path::Path::new(dir).is_absolute()
+            && roblox_editor_core::paths::installed_studio().is_none()
+    });
     // No inherited script hooks, path overrides, traces, sessions, or cloud
     // settings. This runs before creating any application threads.
     for (key, _) in std::env::vars_os() {
@@ -69,6 +76,9 @@ fn offline() {
         "ROBLOX_EDITOR_DATASTORE_MEMORY_ONLY",
     ] {
         std::env::set_var(key, "1");
+    }
+    if let Some(dir) = fonts {
+        std::env::set_var("ROBLOX_EDITOR_CONTENT_DIR", dir);
     }
     roblox_editor_core::offline::enable();
     roblox_editor_core::assets::restrict_local_uris_to_bundle();
