@@ -104,6 +104,11 @@ KNOWN_DEFAULTS = {
     ("ParticleEmitter", "WarpSize"): "NumberSequence.new(1)",
     ("ParticleEmitter", "DetailContent"): 'Content.fromUri("rbxassetid://122825750317644")',
     ("ParticleEmitter", "WarpContent"): 'Content.fromUri("rbxassetid://109051681185542")',
+    # Full-API-Dump.json 0.751.0.7511587 "Default": a white ColorSequence,
+    # true and 1 (Type and TileMode default to their first items already).
+    ("UIGradient", "Color"): "ColorSequence.new(Color3.new(1, 1, 1))",
+    ("UIGradient", "Enabled"): "true",
+    ("UIGradient", "Scale"): "1",
 }
 
 

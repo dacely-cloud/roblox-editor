@@ -22940,6 +22940,37 @@ mod weld_offset_tests {
         assert_eq!(line(&out, "CORNERS"), "0, 8 0.5, 0/0, 8 0, 4/0, 4", "{out:?}");
     }
 
+    /// UIGradient's Type, TileMode and Scale (the Upgraded UI Gradients
+    /// release) read Roblox's defaults (Full-API-Dump 0.751: Linear, Clamp,
+    /// 1) and keep what a script sets, with the GradientType and
+    /// GradientTileMode enums complete.
+    #[test]
+    fn ui_gradient_type_tile_mode_and_scale() {
+        let out = run(|_| {}, r#"
+            local g = Instance.new("UIGradient")
+            local a = tostring(g.Type) .. " " .. tostring(g.TileMode) .. " " .. g.Scale .. " " .. tostring(g.Enabled)
+            g.Type = Enum.GradientType.Elliptical
+            g.TileMode = Enum.GradientTileMode.Mirror
+            g.Scale = 0.25
+            local b = tostring(g.Type) .. " " .. tostring(g.TileMode) .. " " .. g.Scale
+            local names = {}
+            for _, e in { Enum.GradientType, Enum.GradientTileMode } do
+                for _, item in e:GetEnumItems() do
+                    table.insert(names, item.Name .. "=" .. item.Value)
+                end
+            end
+            print("GRAD", a, "|", b, "|", table.concat(names, ","))
+        "#);
+        assert!(out.iter().all(|(l, _)| *l != Level::Error), "{out:?}");
+        assert_eq!(
+            line(&out, "GRAD"),
+            "Enum.GradientType.Linear Enum.GradientTileMode.Clamp 1 true | \
+             Enum.GradientType.Elliptical Enum.GradientTileMode.Mirror 0.25 | \
+             Linear=0,Radial=1,Conical=2,Elliptical=3,Clamp=0,Repeat=1,Mirror=2",
+            "{out:?}"
+        );
+    }
+
     /// A RobloxScript member rustudio doesn't implement yet is a typed stub
     /// for a CoreScript (CoreScripts call
     /// `SystemThemeService:isSystemThemeAvailable` while they start) and
