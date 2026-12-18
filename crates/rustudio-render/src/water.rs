@@ -3,8 +3,9 @@
 //! docs/MECHANICS.md "Round 24: water"): the scene behind the surface shows
 //! through, bent by the ripples and blended toward the lit WaterColor by
 //! depth; the sky reflects by the Fresnel term; the sun glints off the
-//! animated normal maps (PlatformContent textures/water/normal_01..25.dds);
-//! two crossing sine waves move the surface.
+//! animated normal maps (PlatformContent textures/water/normal_01..25.dds,
+//! or our own frames from procedural.rs where that content is absent); two
+//! crossing sine waves move the surface.
 //!
 //! The pass runs after the opaque scene, reading a copy of its colour and
 //! its (multisampled) depth, so it tests depth itself and has no depth
@@ -94,7 +95,8 @@ pub struct WaterPass {
     pub buf: wgpu::Buffer,
     normals: wgpu::TextureView,
     sampler: wgpu::Sampler,
-    layers: u32,
+    /// Whether `normals` holds Studio's frames (else ours).
+    studio: bool,
 }
 
 impl WaterPass {
@@ -171,7 +173,7 @@ impl WaterPass {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let (normals, layers) = load_normals(device, queue);
+        let (normals, studio) = load_normals(device, queue);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("water normals"),
             address_mode_u: wgpu::AddressMode::Repeat,
@@ -192,7 +194,7 @@ impl WaterPass {
             buf,
             normals,
             sampler,
-            layers,
+            studio,
         }
     }
 
@@ -241,23 +243,22 @@ impl WaterPass {
         })
     }
 
-    /// Reloads the 25 animated normal map frames once Studio content finishes
+    /// Replaces our own frames with Studio's once its content finishes
     /// loading in the background (e.g. `studio-extra.pack.gz` on `wasm32`).
-    /// Returns `true` if real normal maps replaced the flat fallback.
+    /// Returns `true` if Studio's normal maps replaced ours.
     pub fn try_reload_normals(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> bool {
-        if self.layers >= FRAMES {
+        if self.studio {
             return false;
         }
         if rustudio_core::assets::read_local_bytes("rbxasset://textures/water/normal_01.dds", None).is_none() {
             return false;
         }
-        let (normals, layers) = load_normals(device, queue);
-        if layers >= FRAMES {
+        let (normals, studio) = load_normals(device, queue);
+        if studio {
             self.normals = normals;
-            self.layers = layers;
-            return true;
+            self.studio = true;
         }
-        false
+        studio
     }
 
     /// The bind group for one render target (its scene copy and depth).
@@ -284,8 +285,8 @@ impl WaterPass {
     /// This frame's uniforms.
     pub fn uniforms(&self, look: &WaterLook, size: [u32; 2], travel: f64) -> WaterRaw {
         let (k, phase, t) = wave_params(look.wave_size, travel);
-        let a = t.floor() as u32 % self.layers;
-        let b = (a + 1) % self.layers;
+        let a = t.floor() as u32 % FRAMES;
+        let b = (a + 1) % FRAMES;
         // Depth blend toward the water colour (Studio's CB3[2], updateWater
         // Studio): cover = clamp(depth × T / (1990 T + 10) + 1 − T), T
         // the transparency: at 0.3 a 50-stud bottom shows 28 %, the sky
@@ -325,9 +326,10 @@ fn water_preserves_authored_roughness_and_completes_partial_mip_chains() {
     assert_eq!(&data[80..], &authored[..4]);
 }
 
-/// The 25 normal map frames as one mipmapped array (a flat map if missing).
-fn load_normals(device: &wgpu::Device, queue: &wgpu::Queue) -> (wgpu::TextureView, u32) {
-    let mips = 32 - SIZE.leading_zeros();
+/// The 25 normal map frames as one mipmapped array: Studio's, or ours
+/// (procedural.rs) when any of them is missing. True for Studio's.
+fn load_normals(device: &wgpu::Device, queue: &wgpu::Queue) -> (wgpu::TextureView, bool) {
+    let mut size = SIZE;
     let mut data = Vec::new();
     let mut layers = 0;
     for i in 1..=FRAMES {
@@ -341,25 +343,26 @@ fn load_normals(device: &wgpu::Device, queue: &wgpu::Queue) -> (wgpu::TextureVie
         append_normal_frame(&mut data, SIZE, levels.into_iter().map(|img| img.pixels));
         layers += 1;
     }
-    if layers != FRAMES {
-        // Flat: x, y at 0.5 (.wy), smooth.
-        layers = if crate::gpu_caps::single_layer_arrays_break(device) { 2 } else { 1 };
-        data.clear();
-        for _ in 0..layers {
-            let flat = [0, 128, 128, 128].repeat((SIZE * SIZE) as usize);
-            append_normal_frame(&mut data, SIZE, std::iter::once(flat));
-        }
+    let studio = layers == FRAMES;
+    if !studio {
+        // Phones and weak web GPUs get our frames at half size: a quarter
+        // of the 8.7 MB (the shader samples by UV, any size tiles alike).
+        let constrained = crate::gpu_caps::web_constrained_gpu() || cfg!(any(target_os = "android", target_os = "ios"));
+        size = if constrained { SIZE / 2 } else { SIZE };
+        let started = rustudio_core::time::Instant::now();
+        data = crate::procedural::water_normals(size, FRAMES);
+        log::info!(target: "rustudio::gpu", "[water] no Studio normal maps: made our own in {:.0} ms", started.elapsed().as_secs_f64() * 1000.0);
     }
     let tex = device.create_texture_with_data(
         queue,
         &wgpu::TextureDescriptor {
             label: Some("water normals"),
             size: wgpu::Extent3d {
-                width: SIZE,
-                height: SIZE,
-                depth_or_array_layers: layers,
+                width: size,
+                height: size,
+                depth_or_array_layers: FRAMES,
             },
-            mip_level_count: mips,
+            mip_level_count: 32 - size.leading_zeros(),
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba8Unorm,
@@ -373,7 +376,7 @@ fn load_normals(device: &wgpu::Device, queue: &wgpu::Queue) -> (wgpu::TextureVie
         dimension: Some(wgpu::TextureViewDimension::D2Array),
         ..Default::default()
     });
-    (view, layers)
+    (view, studio)
 }
 
 /// A 2× box-filtered mip of a square RGBA8 image (linear: normal data).

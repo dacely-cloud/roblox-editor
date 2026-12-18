@@ -633,6 +633,17 @@ pub const WATER_MIN_WAVELENGTH: f32 = 0.001;
 pub const WATER_WAVE_FADE: f32 = 1.0 / 800.0; // waves fade out by this many studs of view depth (CB0[28].y, estimated)
 pub const WATER_DEPTH_SCALE: f32 = 0.0003; // how fast the bottom fades into WaterColor per stud of water (to Studio's 500-stud depth cap), × (1 − T) / (T + WATER_DEPTH_SOFT) (CB3[2].x, fitted to place-b-water W1/W2: 0.05 → MAE 25.5 / 20.6, 0.005 → 20.5 / 17.8, this → 17.1 / 15.7; Studio shows the bottom through 50+ studs at T 0.3)
 pub const WATER_DEPTH_SOFT: f32 = 0.05;
+// Our own water ripple frames when Studio's normal_01..25.dds are absent
+// (rustudio-render procedural.rs; estimates, picked by eye against the HQ
+// water at WaterWaveSize 0.15): wave numbers in cycles per 20-stud tile,
+// the fastest ripple's cycles per animation loop (24 frames: 4 a cycle),
+// the RMS slope, the glint roughness (map .x) and the wind direction (u, v).
+pub const WATER_PROC_K_MIN: f32 = 3.0;
+pub const WATER_PROC_K_MAX: f32 = 40.0;
+pub const WATER_PROC_MAX_CYCLES: f32 = 6.0;
+pub const WATER_PROC_SLOPE_RMS: f32 = 0.2;
+pub const WATER_PROC_ROUGHNESS: f32 = 0.03;
+pub const WATER_PROC_WIND: [f32; 2] = [0.94, 0.34];
 // Historical area-density inference; NOT a recovered native density.
 // Native queues regular (13) and near (16, .85 size) batches per triangle.
 // triangle+18 is Q14 grass-material weight, 1 for an all-Grass face.

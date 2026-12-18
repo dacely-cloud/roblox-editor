@@ -17,7 +17,8 @@
 //!   the view; CloudsReprojectFilterFS / CloudsUpsampleNoHistoryFS at half;
 //!   CloudsCompFS over the scene. Textures: rbxasset://sky/clouds.dds (the
 //!   256×256×32 distance field), cloudAdvection.dds, cloudDetail3D.dds, bn.dds
-//!   (byte-identical to what a running Studio binds, RenderDoc 2026-11-12).
+//!   (byte-identical to what a running Studio binds, RenderDoc 2026-11-12;
+//!   without Studio's content, our own from procedural.rs).
 //! * Sun cover (Studio, getter Studio): target = max(texel, 0.5)
 //!   (this), smoothed cover += (1 − 0.15^dt) · (target − cover), 1.0
 //!   until the first read. It then
@@ -285,8 +286,9 @@ fn try_content_texture(
     Some(upload_dds_texture(device, queue, id, three_d, dds, rgba))
 }
 
-/// A texture from Studio's content (`rbxasset://sky/…`), all its mips; a
-/// 1-texel stand-in when missing (retried later once background content arrives).
+/// A texture from Studio's content (`rbxasset://sky/…`), all its mips; our
+/// own (procedural.rs) when missing, which Studio's replaces once background
+/// content arrives. True for Studio's.
 fn content_texture(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -296,9 +298,12 @@ fn content_texture(
     if let Some(view) = try_content_texture(device, queue, id, three_d) {
         return (view, true);
     }
-    log::info!(target: "rustudio::gpu", "[clouds] {id} not yet available; will retry once Studio content finishes loading");
-    let standin = Dds { mips: vec![(1, 1, 1, vec![255; 4])] };
-    (upload_dds_texture(device, queue, id, three_d, standin, true), false)
+    let started = Instant::now();
+    let (standin, rgba) = crate::procedural::cloud_texture(id)
+        .map(|(mips, rgba)| (Dds { mips }, rgba))
+        .unwrap_or_else(|| (Dds { mips: vec![(1, 1, 1, vec![255; 4])] }, true));
+    log::info!(target: "rustudio::gpu", "[clouds] {id} not available: made our own in {:.0} ms", started.elapsed().as_secs_f64() * 1000.0);
+    (upload_dds_texture(device, queue, id, three_d, standin, rgba), false)
 }
 
 struct Sized {

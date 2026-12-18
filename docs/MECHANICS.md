@@ -1385,6 +1385,7 @@ GBufferDepth; SmoothWaterVS). `water.rs`, `fs_water`.
 | Fresnel | (clamp(0.78 − 2.5 \|N·V\|) + 0.3) × occupancy × CB3[2].z, toward the env map × sky light | the same with WaterReflectance; the sky colour (no SSR) |
 | Sun glint | GGX, F0 0.02, roughness 0.089 + 0.911 × map .x, × N·L × shadow, fading by CB0[28].y | same; fade estimated |
 | Waves (VS) | y += (sin((z − x)k − φ) + sin((z + x)k + φ)) × amplitude × occupancy × fade | wave number and phase from Studio 0.750 (below). Shoreline occupancy and fade remain approximate |
+| Ripples without Studio's content | (Studio always has its normal_01..25.dds) | our own 25 frames made at startup (`procedural.rs`): a wind-driven ocean spectrum, `WATER_PROC_K_MIN`..`K_MAX` cycles per tile, at most `WATER_PROC_MAX_CYCLES` cycles per loop so blended frames don't ghost, RMS slope `WATER_PROC_SLOPE_RMS`; it tiles and loops (frame 25 = frame 1); mips carry the lost slope variance into .x roughness. Studio's frames replace ours as soon as they load. Estimates, picked by eye |
 
 place-b-water (new place, `place_b_water.luau`): render 55.7 with round 23's LQ
 water (murky teal where Studio is clear and bright) → 60.2; terrain 56.1 → 60.8.

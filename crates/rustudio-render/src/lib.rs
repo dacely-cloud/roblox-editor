@@ -28,6 +28,7 @@ pub mod forcefield;
 pub mod adorn;
 pub mod terrain_stream;
 pub mod water;
+mod procedural;
 pub mod clouds;
 pub mod skin;
 pub mod skin_gpu;
