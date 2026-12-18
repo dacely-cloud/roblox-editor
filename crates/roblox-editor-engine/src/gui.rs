@@ -47,7 +47,7 @@ mod fx;
 mod gradient;
 use gradient::{recolor_galley_grad, Grad, GradLut, GradSample};
 #[cfg(test)]
-use gradient::grad_basis;
+use gradient::{grad_basis, linear_to_srgb, srgb_to_linear};
 #[path = "gui_canvas_gpu.rs"]
 mod canvas_gpu;
 #[path = "gui_adorn.rs"]
@@ -5064,8 +5064,49 @@ mod tests {
         }
     }
 
-    /// A UIGradient from black to white (so its red channel is `t`) with
-    /// `props` set.
+    /// Colours mix in linear light, as Roblox's release notes for the
+    /// gradient upgrade say ("Gradients now interpolate colors in linear
+    /// space instead of sRGB space", DevForum "[Full Release] Upgraded UI
+    /// Gradients"). The want values are measured from that post's Linear /
+    /// Radial / Conical picture (upload e08d7b522d6508e138a97665b75ae526956bd157,
+    /// 1662 x 1116): its Linear 1x square, blue (84, 130, 255) to red
+    /// (255, 4, 1) across x 277.5..477.5, read along y = 280. Mixing in sRGB
+    /// is 14 to 62 steps off at these points.
+    #[test]
+    fn gradient_mixes_colours_in_linear_space() {
+        use rbx_dom_weak::{
+            types::{Color3, ColorSequence, ColorSequenceKeypoint},
+            InstanceBuilder,
+        };
+        let c = |r: u8, g: u8, b: u8| Color3::new(r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0);
+        let mut doc = Document::new_place();
+        let root = doc.dom.root_ref();
+        let g = doc.dom.insert(root, InstanceBuilder::new("UIGradient").with_property("Color", ColorSequence {
+            keypoints: vec![ColorSequenceKeypoint::new(0.0, c(84, 130, 255)), ColorSequenceKeypoint::new(1.0, c(255, 4, 1))],
+        }));
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(200.0, 200.0));
+        let gr = Grad::new(&doc, g, rect);
+        let paint = |(c, t): GradSample| rgba(c, 1.0 - t);
+        let white = |_: Pos2| Color32::WHITE;
+        let uv = Rect::from_min_max(egui::epaint::WHITE_UV, egui::epaint::WHITE_UV);
+        let m = gr.mesh(quad_mesh(rect, uv, egui::TextureId::default(), &white, 1), &paint);
+        let measured = [
+            (0.10, [115.0, 123.0, 243.0]),
+            (0.25, [148.0, 112.0, 220.0]),
+            (0.50, [192.0, 91.0, 180.0]),
+            (0.75, [227.0, 64.0, 126.0]),
+            (0.90, [244.0, 42.0, 81.0]),
+        ];
+        for (t, want) in measured {
+            let got = mesh_rgba_at(&m, Pos2::new(200.0 * t, 100.0)).unwrap();
+            for k in 0..3 {
+                assert!((got[k] - want[k]).abs() <= 12.0, "at t {t}: {got:?}, the post's picture {want:?}");
+            }
+        }
+    }
+
+    /// A UIGradient from black to red (so its red channel, decoded to
+    /// linear light, is `t`) with `props` set.
     fn ramp_gradient(props: &[(&str, Variant)]) -> (Document, Ref) {
         use rbx_dom_weak::{
             types::{Color3, ColorSequence, ColorSequenceKeypoint},
@@ -5110,10 +5151,11 @@ mod tests {
             let lut = GradLut::new(&doc, g, rect);
             for &((x, y), want) in pts {
                 let p = Pos2::new(x, y);
-                let got = gr.at(p).0[0];
+                let got = srgb_to_linear(gr.at(p).0[0]);
                 assert!((got - want).abs() < 2e-3, "{props:?} at {p:?}: t {got}, want {want}");
                 let from_lut = lut.tint(p, Color32::WHITE).r() as f32 / 255.0;
-                assert!((from_lut - want).abs() < 3.0 / 255.0, "{props:?} at {p:?}: table {from_lut}, want {want}");
+                let want_red = linear_to_srgb(want);
+                assert!((from_lut - want_red).abs() < 3.0 / 255.0, "{props:?} at {p:?}: table {from_lut}, want {want_red}");
             }
         };
         // Radial: (w + h) / 4 = 75 px from the centre, Rotation ignored,
@@ -5251,8 +5293,11 @@ mod tests {
             for v in &pr.row.visuals.mesh.vertices {
                 let p = v.pos + pr.pos.to_vec2();
                 if v.color.a() == 255 {
+                    // Cut vertices sit within the refinement's quarter pixel
+                    // of their circle, where the sRGB curve near black is
+                    // steep: two 8-bit steps.
                     let want = gr.at(p).0[0] * 255.0;
-                    assert!((v.color.r() as f32 - want).abs() <= 1.0, "at {p:?}: {} want {want}", v.color.r());
+                    assert!((v.color.r() as f32 - want).abs() <= 2.0, "at {p:?}: {} want {want}", v.color.r());
                     checked += 1;
                 }
             }

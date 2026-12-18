@@ -6458,7 +6458,9 @@ mod layout_tests {
             let Shape::Mesh(m) = &bg.shape else { panic!("a mesh") };
             // Centre (150, 100); radius (200 + 100) / 4 * 0.5 = 37.5 px.
             let grey = |x: f32, y: f32| crate::gui::tests::mesh_rgba_at(m, Pos2::new(x, y)).expect("inside")[0];
-            for (x, y, want) in [(150.0, 100.0, 0.0), (150.0 + 18.75, 100.0, 127.5), (150.0, 100.0 - 28.125, 191.25), (150.0 + 46.875, 100.0, 63.75), (60.0, 100.0, 102.0)] {
+            // t at each point, black to white mixed in linear light.
+            for (x, y, t) in [(150.0, 100.0, 0.0), (150.0 + 18.75, 100.0, 0.5), (150.0, 100.0 - 28.125, 0.75), (150.0 + 46.875, 100.0, 0.25), (60.0, 100.0, 0.4)] {
+                let want = 255.0 * crate::gui::gradient::linear_to_srgb(t);
                 let got = grey(x, y);
                 assert!((got - want).abs() <= 3.0, "at ({x}, {y}): {got}, want {want}");
             }

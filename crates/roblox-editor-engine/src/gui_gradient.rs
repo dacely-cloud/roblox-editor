@@ -21,9 +21,14 @@
 //! DevForum announcement "[Full Release] Upgraded UI Gradients". Estimates
 //! where those say nothing: Linear's Scale is applied about the box's
 //! centre, Conical's 0 points right (read from Rotation's "from left to
-//! right") and its angle is measured in pixels. Not done: the announcement
-//! says gradients now mix colours in linear space; here they still mix in
-//! sRGB, as Linear always has.]
+//! right") and its angle is measured in pixels.]
+//!
+//! Between two keypoints the colour mixes in linear space, for every Type:
+//! the announcement's release notes say "Gradients now interpolate colors
+//! in linear space instead of sRGB space", and its Linear / Radial /
+//! Conical picture measures that way (`gradient_mixes_colours_in_linear_space`).
+//! Decoding and encoding with the sRGB transfer curve is our assumption;
+//! the post names no curve. Transparency mixes as a plain number.
 //!
 //! Meshes take the gradient as vertex colours. Their triangles are cut
 //! along every keypoint line (and Repeat / Mirror's tile edges), so a hard
@@ -323,8 +328,32 @@ pub(super) fn grad_basis(rect: Rect, rot: f32, offset: [f32; 2]) -> (Pos2, egui:
     (center, dir, (2.0 * half_len).max(1e-3))
 }
 
+/// An sRGB channel (0..1) in linear light.
+pub(super) fn srgb_to_linear(c: f32) -> f32 {
+    if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+}
+
+/// A linear-light channel (0..1) in sRGB.
+pub(super) fn linear_to_srgb(v: f32) -> f32 {
+    if v <= 0.003_130_8 { v * 12.92 } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 }
+}
+
+/// Two sRGB channels mixed `f` of the way in linear light (the ends come
+/// back exactly).
+fn mix_linear(a: f32, b: f32, f: f32) -> f32 {
+    if f <= 0.0 || a == b {
+        return a;
+    }
+    if f >= 1.0 {
+        return b;
+    }
+    let (la, lb) = (srgb_to_linear(a.clamp(0.0, 1.0)), srgb_to_linear(b.clamp(0.0, 1.0)));
+    linear_to_srgb(la + (lb - la) * f)
+}
+
 /// Colour and transparency at t (0..1) of a UIGradient's Color and
-/// Transparency (read once by the caller).
+/// Transparency (read once by the caller), the colour mixed in linear
+/// light between keypoints.
 pub(super) fn sample_seqs(color: &Option<Variant>, transparency: &Option<Variant>, t: f32) -> GradSample {
     let t = t.clamp(0.0, 1.0);
     let c = match color {
@@ -338,11 +367,8 @@ pub(super) fn sample_seqs(color: &Option<Variant>, transparency: &Option<Variant
                     } else {
                         0.0
                     };
-                    out = [
-                        w[0].color.r + (w[1].color.r - w[0].color.r) * f,
-                        w[0].color.g + (w[1].color.g - w[0].color.g) * f,
-                        w[0].color.b + (w[1].color.b - w[0].color.b) * f,
-                    ];
+                    let (a, b) = (&w[0].color, &w[1].color);
+                    out = [mix_linear(a.r, b.r, f), mix_linear(a.g, b.g, f), mix_linear(a.b, b.b, f)];
                 }
             }
             if t > k[k.len() - 1].time {
@@ -498,11 +524,10 @@ pub(super) struct Grad {
     color: Option<Variant>,
     transparency: Option<Variant>,
     geom: GradGeom,
-    /// Where the colour or transparency can bend within one tile: every
-    /// keypoint time, and 0 and 1 (past them the sequence is held or
-    /// tiled). Between two of these both are linear in t, so a mesh cut
-    /// along them is exact (`Grad::mesh`); spans where both change are cut
-    /// finer (`Grad::new`).
+    /// Where a mesh is cut within one tile: every keypoint time, 0 and 1
+    /// (past them the sequence is held or tiled), and between them enough
+    /// more that the premultiplied colour the GPU interpolates linearly
+    /// (`Grad::new`) stays within an 8-bit step of the gradient.
     cuts: Vec<f32>,
 }
 
@@ -520,23 +545,43 @@ impl Grad {
         cuts.retain(|t| (0.0..=1.0).contains(t));
         cuts.sort_by(f32::total_cmp);
         cuts.dedup();
-        // Where colour and transparency both change between two cuts, the
-        // premultiplied colour the GPU interpolates (their product) is
-        // quadratic in t, not linear: cut that span into n so the error,
-        // dc * da / (4 n^2), stays under one 8-bit step, but no finer than
-        // a pixel apart.
+        // The premultiplied colour (colour mixed in linear light, times
+        // opacity) curves between keypoints, and the GPU draws a straight
+        // line between vertices: halve each span where it is more than one
+        // 8-bit step off that line, down to 1/32 px (where the sRGB curve
+        // near black turns straight).
         let px_per_t = geom.px_per_u;
+        let pm = |t: f32| {
+            let (c, a) = sample_seqs(&color, &transparency, t);
+            [c[0] * (1.0 - a), c[1] * (1.0 - a), c[2] * (1.0 - a), 1.0 - a]
+        };
         let mut fine = Vec::with_capacity(cuts.len());
         for w in cuts.windows(2) {
-            fine.push(w[0]);
-            let ((c0, a0), (c1, a1)) = (sample_seqs(&color, &transparency, w[0]), sample_seqs(&color, &transparency, w[1]));
-            let dc = (0..3).map(|i| (c1[i] - c0[i]).abs()).fold(0.0, f32::max);
-            let q = dc * (a1 - a0).abs();
-            let n = ((q * 255.0 / 4.0).sqrt().ceil()).min(((w[1] - w[0]) * px_per_t).ceil()).max(1.0) as usize;
-            fine.extend((1..n).map(|i| w[0] + (w[1] - w[0]) * i as f32 / n as f32));
+            Self::fine_cuts(&pm, w[0], w[1], px_per_t, 0, &mut fine);
         }
         fine.extend(cuts.last());
         Grad { color, transparency, geom, cuts: fine }
+    }
+
+    /// Pushes `t0` and the cuts inside (t0, t1) that keep `pm` (the
+    /// premultiplied colour) within 1/255 of straight lines between them,
+    /// checked at the span's quarter points.
+    fn fine_cuts(pm: &dyn Fn(f32) -> [f32; 4], t0: f32, t1: f32, px_per_t: f32, depth: u32, out: &mut Vec<f32>) {
+        let mid = 0.5 * (t0 + t1);
+        let (a, b) = (pm(t0), pm(t1));
+        let off = [0.25f32, 0.5, 0.75]
+            .iter()
+            .map(|&f| {
+                let m = pm(t0 + (t1 - t0) * f);
+                (0..4).map(|i| (m[i] - (a[i] + (b[i] - a[i]) * f)).abs()).fold(0.0, f32::max)
+            })
+            .fold(0.0, f32::max);
+        if depth < 16 && off > 1.0 / 255.0 && (t1 - t0) * px_per_t > 1.0 / 32.0 {
+            Self::fine_cuts(pm, t0, mid, px_per_t, depth + 1, out);
+            Self::fine_cuts(pm, mid, t1, px_per_t, depth + 1, out);
+        } else {
+            out.push(t0);
+        }
     }
 
     /// The gradient's colour and transparency at `p`.
