@@ -56,7 +56,7 @@
   {"group":"camera","name":"Preview flight speed","value":32,"unit":"studs/s","estimated":true},
   {"group":"camera","name":"Preview flight speed step","value":1.25,"unit":"factor/notch","estimated":true},
   {"group":"camera","name":"Preview flight speed multiplier limit in either direction","value":16,"estimated":true},
-  {"group":"camera","name":"Preview mouse look","value":0.15,"unit":"deg/px","estimated":true},
+  {"group":"camera","name":"Preview mouse look","value":0.1725,"unit":"deg/px","estimated":true},
   {"group":"camera","name":"Preview zoom step","value":1.1,"unit":"factor/notch","estimated":true},
   {"group":"camera","name":"Preview zoom limit","value":4,"unit":"studs/notch","estimated":true},
   {"group":"camera","name":"Preview wheel points per notch","value":100,"estimated":true},

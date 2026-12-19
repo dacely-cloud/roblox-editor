@@ -400,7 +400,10 @@ fn wheel_and_mouse_look_are_fine_enough_for_a_small_model() {
     assert!(view.game.cam.pos.distance(before.pos) < 0.001);
     view.drag(PointerButton::Secondary);
     let angle = (view.game.cam.yaw - before.yaw).to_degrees().abs();
-    assert!((8.0..16.0).contains(&angle), "90 px turned {angle} degrees");
+    assert!(
+        (angle - 15.525).abs() < 0.001,
+        "90 px turned {angle} degrees"
+    );
 }
 
 #[test]
