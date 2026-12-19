@@ -129,6 +129,27 @@ fn server_reads_the_owners_control_state() {
     assert!(mv > 0.9, "Move {mv}");
 }
 
+#[test]
+fn automatic_respawn_uses_server_delay() {
+    let (mut game, ctx) = playing();
+    let changed = "game.Players:GetPlayers()[1].Character ~= _G.old";
+    let kill = "_G.old = game.Players:GetPlayers()[1].Character; _G.old.Humanoid.Health = 0";
+    run(&mut game, Side::Server, "game.Players.RespawnTime = 0.75");
+    run(&mut game, Side::Server, kill);
+    tick(&mut game, &ctx, 20);
+    assert_eq!(read(&mut game, Side::Server, changed), "false");
+    tick(&mut game, &ctx, 50);
+    assert_eq!(read(&mut game, Side::Server, changed), "true");
+    run(&mut game, Side::Server, "game.Players.RespawnTime = 0");
+    run(&mut game, Side::Server, kill);
+    tick(&mut game, &ctx, 12);
+    assert_eq!(read(&mut game, Side::Server, changed), "true");
+    run(&mut game, Side::Server, "game.Players.CharacterAutoLoads = false");
+    run(&mut game, Side::Server, kill);
+    tick(&mut game, &ctx, 30);
+    assert_eq!(read(&mut game, Side::Server, changed), "false");
+}
+
 /// Review Focus 5: a new character gets a new ControlState and the inputs
 /// follow it.
 #[test]

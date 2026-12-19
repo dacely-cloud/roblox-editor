@@ -3175,7 +3175,7 @@ impl Game {
             self.with_side(Side::Server, |rt, _, _| rt.reset_timer_walls());
             roblox_editor_core::load_trace::mark("play: client player set up");
             if !auto_loads {
-                self.info("No character: Players.CharacterAutoLoads is false (a script's Player:LoadCharacter spawns one)");
+                self.info("No character: Players.CharacterAutoLoads is false (a script's Player:LoadCharacterAsync spawns one)");
             }
         }
         self.shown_front();
@@ -6438,6 +6438,10 @@ impl Game {
     /// the character respawns after Players.RespawnTime.
     fn kill_character(&mut self) {
         let auto = self.character_auto_loads();
+        let delay = self.doc.find_child(self.doc.dom.root_ref(), "Players")
+            .and_then(|p| f32_of(self.doc.prop(p, "RespawnTime")))
+            .filter(|value| value.is_finite())
+            .unwrap_or(mech::RESPAWN_TIME);
         let (model, humanoid, parts) = {
             let Some(s) = self.play.as_mut() else { return };
             let Some(ch) = s.character.as_mut() else {
@@ -6448,7 +6452,7 @@ impl Game {
             }
             ch.dead = true;
             ch.state = State::Dead;
-            s.respawn_at = auto.then(|| s.time + mech::RESPAWN_TIME as f64);
+            s.respawn_at = auto.then(|| s.time + f64::from(delay));
             let mut parts: Vec<Ref> = self
                 .doc
                 .dom
@@ -6531,13 +6535,13 @@ impl Game {
         }
         if auto {
             self.warn(format!(
-                "{} died; respawning in {:.0} s",
+                "{} died; respawning in {} s",
                 self.player_name(),
-                mech::RESPAWN_TIME
+                delay
             ));
         } else {
             self.warn(format!(
-                "{} died (CharacterAutoLoads is off: a script must call LoadCharacter)",
+                "{} died (CharacterAutoLoads is off: a script must call LoadCharacterAsync)",
                 self.player_name()
             ));
         }
