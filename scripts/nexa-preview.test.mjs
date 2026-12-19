@@ -454,3 +454,31 @@ test('the renderer accepts audio reports while its canvas is still opening', asy
   const report = {seq: 0, at: 0, running: true, durations: [], loops: [], finished: [], voices: []};
   await self.onmessage({data: {type: 'audio', report}});
 });
+
+test('software WebGL keeps simulation in the renderer while hardware can run separately', () => {
+  const {sharedSimulation} = preview();
+  assert.ok(sharedSimulation('webgl2', 'ANGLE (SwiftShader Device)', false));
+  assert.ok(sharedSimulation('webgl2', '', true));
+  assert.equal(sharedSimulation('webgl2', 'Adreno', false), false);
+  assert.equal(sharedSimulation('webgpu', 'SwiftShader', true), false);
+});
+
+test('the shared player reuses the document on initial play and restart', async () => {
+  class Worker { constructor() { assert.fail('Unexpected second simulation'); } }
+  const context = {Worker, Blob, URL, self: {location: {protocol: 'blob:'}}};
+  workerScript.runInNewContext(context);
+  for (const [script, shared] of [[null, false], ['worker', true]]) {
+    const calls = [];
+    const player = {
+      load(name) { calls.push(name); },
+      play(restart) { calls.push(restart); },
+      stop() { calls.push('stop'); },
+    };
+    const bridge = context.simulationBridge(player, {}, false, script, {stopAll() {}}, assert.fail);
+    await bridge.load({bytes: new ArrayBuffer(1), name: 'harbor.rbxl', shared});
+    await bridge.play({restart: false});
+    await bridge.play({restart: true});
+    bridge.stop();
+    assert.deepEqual(calls, ['harbor.rbxl', false, true, 'stop']);
+  }
+});

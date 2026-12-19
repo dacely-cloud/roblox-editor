@@ -118,12 +118,23 @@ function fromParent(event, origin) {
   return event.source === window.parent && event.origin === origin && event.data?.channel === channel;
 }
 
+// On software WebGL a separate simulation can replace the render document during
+// the first asynchronous mesh uploads and leave only the avatar and sky. Keep
+// simulation and drawing together there. Mesh and image decoding still use workers.
+function softwareAdapter(name, cpu) {
+  return cpu === true || (typeof name === 'string' && /swiftshader|llvmpipe|softpipe|swrast|software|basic render|\bwarp\b|lavapipe|\bcpu\b/i.test(name));
+}
+
+function sharedSimulation(backend, name, cpu) {
+  return backend === 'webgl2' && softwareAdapter(name, cpu);
+}
+
 // Desktop uses the GPU selected by wgpu for this canvas. WebGPU reports
 // fallback adapters through DeviceType::Cpu. WebGL also needs a renderer
 // check because some drivers label software contexts as "Other".
 function hardwareAdapter(backend, name, cpu, platform) {
   if (cpu !== false || typeof name !== 'string') return false;
-  if (/swiftshader|llvmpipe|softpipe|swrast|software|basic render|\bwarp\b|lavapipe|\bcpu\b/i.test(name)) return false;
+  if (softwareAdapter(name, cpu)) return false;
   // WebKitGTK may mask llvmpipe as "Apple GPU" even with the major
   // performance caveat flag. An Apple label on Linux is not GPU evidence.
   if (/apple/i.test(name) && !/^Mac/.test(platform)) return false;
@@ -240,7 +251,7 @@ function simulationWorkerScript(glue) {
 
 function playerWorkerScript(glue) {
   const simulation = simulationWorkerScript(glue);
-  return [glue, relayedAudio, hardwareAdapter, compilePlayer, decodeWorkers, simulationBridge, installDepthFilters, playerWorker,
+  return [glue, relayedAudio, softwareAdapter, sharedSimulation, hardwareAdapter, compilePlayer, decodeWorkers, simulationBridge, installDepthFilters, playerWorker,
     `playerWorker(${JSON.stringify(simulation)});`].join('\n');
 }
 
@@ -290,6 +301,7 @@ async function framePlayer(canvas, {bindings, wasm, simulation, decoder, decoder
   }
   requestAnimationFrame(controls);
   let renderer;
+  let shared = false;
   function destroy() {
     ended.abort();
     bridge.destroy();
@@ -304,6 +316,7 @@ async function framePlayer(canvas, {bindings, wasm, simulation, decoder, decoder
         on.refused();
         return false;
       }
+      shared = sharedSimulation(backend, name, cpu);
       renderer = backend;
       return true;
     },
@@ -326,7 +339,7 @@ async function framePlayer(canvas, {bindings, wasm, simulation, decoder, decoder
   }
   return {
     renderer,
-    load: (name, bytes, assetReplies) => bridge.load({name, bytes, assetReplies}),
+    load: (name, bytes, assetReplies) => bridge.load({name, bytes, assetReplies, shared}),
     addAssets: async (count, bytes) => bridge.addAssets({count, bytes}),
     play: async restart => bridge.play({restart}),
     stop: async () => bridge.stop(),

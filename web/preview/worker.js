@@ -198,11 +198,13 @@ function playerWorker(simulationScript) {
       await __wbg_init({module_or_path: module});
       decodeWorkers(module, decoder, decoders);
       let renderer;
+      let shared = false;
       player = await WorkerPreview.open(canvas, {
         checkAdapter(backend, name, cpu, deviceLost) {
           if (backend === 'webgpu') deviceLost.then(info => lost(`WebGPU ${info.reason} ${info.message}`), () => lost('WebGPU'));
           // The page checks again in its own player before it refuses the playtest.
           if (desktop && !hardwareAdapter(backend, name, cpu, navigator.platform)) return false;
+          shared = sharedSimulation(backend, name, cpu);
           renderer = backend;
           return true;
         },
@@ -218,7 +220,7 @@ function playerWorker(simulationScript) {
         copy: text => post({type: 'copy', text}),
         typing: (place, another) => post({type: 'typing', place, another}),
       }, search, touch);
-      bridge = simulationBridge(player, module, touch, simulationScript, audio, post, SimulationWorker.request);
+      bridge = simulationBridge(player, module, touch, shared ? null : simulationScript, audio, post, SimulationWorker.request);
       return renderer;
     },
     load: data => bridge.load(data),
@@ -282,7 +284,7 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
   }
   async function load(data) {
     player.load(data.name, new Uint8Array(data.bytes), data.assetReplies);
-    if (!simulationScript || typeof Worker !== 'function' || !/\.rbxlx?$/i.test(data.name)) return;
+    if (data.shared || !simulationScript || typeof Worker !== 'function' || !/\.rbxlx?$/i.test(data.name)) return;
     loaded = Promise.withResolvers();
     const url = self.location.protocol === 'data:'
       ? 'data:text/javascript;charset=utf-8,' + encodeURIComponent(simulationScript)
