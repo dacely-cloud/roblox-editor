@@ -170,6 +170,15 @@ Workspace.AuthorityMode Server (crates/roblox-editor-core/src/authority.rs). Stu
 | Look | Studio's offline colours: head and arms (245, 205, 48), torso (13, 105, 172), legs (164, 189, 71); Place A's viewmodel arms take their colour from these | Roblox Studio |
 | Camera | the client's Workspace.CurrentCamera, moved by Roblox's CameraModule (Classic camera, Poppercam, ZoomController, MouseLockController, TransparencyController); see "Player controller" | Studio: starts 12.5 studs from the head, pitch −15°, both matched |
 
+The offline fallback for both classic and Server Authority uses the same
+12.5 stud starting zoom, 15° downward pitch, ±80° pitch range, 0.5°/pixel
+mouse sensitivity (vertical × 0.77), 4.5 Hz zoom spring and 0.5 stud first
+person view below 1 stud as Studio's CameraModule. It approximates Popper
+by sweeping the near plane out from the character, ignoring water and
+noncollidable parts, trusses and parts with at least 25% local transparency.
+The 32 cast limit per frame is an estimated work bound. Zoom beyond the
+shapecast limit uses a centre ray. The fallback does not predict movement.
+
 ## Player controller (Roblox's default scripts, Play)
 
 Studio's own scripts run unchanged, read from the Studio install at Play

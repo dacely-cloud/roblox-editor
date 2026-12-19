@@ -44,6 +44,7 @@ impl View {
             events,
             ..Default::default()
         };
+        self.game.phys.ingest(&raw);
         let _output = self.ctx.run_ui(raw, |ui| {
             self.game.preview_viewport(ui, self.started, self.kind);
         });
@@ -69,7 +70,7 @@ impl View {
 fn place_orbits_before_play_and_zoom_retains_the_focus() {
     let mut view = View::new(DocKind::Place);
     let initial = view.game.cam.clone();
-    view.drag(PointerButton::Secondary);
+    view.drag(PointerButton::Primary);
     assert_ne!(view.game.cam.yaw, initial.yaw);
     assert_ne!(view.game.cam.pitch, initial.pitch);
     assert_eq!(view.game.cam.focus, initial.focus);
@@ -86,7 +87,7 @@ fn place_orbits_before_play_and_zoom_retains_the_focus() {
 }
 
 #[test]
-fn live_model_orbit_survives_client_ticks_and_defers_to_scriptable_cameras() {
+fn live_model_navigation_survives_client_ticks_and_defers_to_scriptable_cameras() {
     let mut view = View::new(DocKind::Model);
     let focus = view.game.cam.focus;
     view.drag(PointerButton::Primary);
@@ -104,15 +105,21 @@ fn live_model_orbit_survives_client_ticks_and_defers_to_scriptable_cameras() {
     }
     assert!(view.game.play_game_input());
     assert!(preview.distance(view.game.cam.pos) < 0.01);
-    view.drag(PointerButton::Secondary);
+    view.drag(PointerButton::Primary);
     let turned = view.game.cam.pos;
     assert!(turned.distance(preview) > 0.1);
     assert!(view.game.cam.focus.distance(focus) < 0.01);
     tick(&mut view);
     assert!(turned.distance(view.game.cam.pos) < 0.01);
+    view.frame(vec![key(egui::Key::S, true)]);
+    let flown = view.game.cam.pos;
+    assert!(turned.distance(flown) > 0.01);
+    tick(&mut view);
+    assert!(flown.distance(view.game.cam.pos) < 0.01);
     view.game.play.as_mut().unwrap().camera_scriptable = true;
     view.drag(PointerButton::Secondary);
-    assert!(turned.distance(view.game.cam.pos) < 0.01);
+    view.frame(vec![key(egui::Key::S, false)]);
+    assert!(flown.distance(view.game.cam.pos) < 0.01);
     view.game.stop_play(&mut ());
     assert!(preview.distance(view.game.cam.pos) < 0.01);
 }
@@ -167,6 +174,161 @@ fn first_view_uses_spawn_heading_then_leaves_the_player_in_control() {
     check(
         game,
         "assert(workspace.CurrentCamera.CFrame.Position == Vector3.new(10,20,30))",
+    );
+    game.stop_play(&mut ());
+}
+
+fn key(key: egui::Key, pressed: bool) -> Event {
+    Event::Key {
+        key,
+        physical_key: Some(key),
+        pressed,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    }
+}
+
+#[test]
+fn preview_flies_until_key_release_or_blur() {
+    use egui::Key;
+    for kind in [DocKind::Place, DocKind::Model] {
+        let mut view = View::new(kind);
+        view.frame(vec![]);
+        view.game.fixed_dt = Some(1.0 / 60.0);
+        let original = view.game.cam.clone();
+        view.drag(PointerButton::Secondary);
+        assert_eq!(view.game.cam.pos, original.pos);
+        assert_ne!(view.game.cam.yaw, original.yaw);
+        let before = view.game.cam.clone();
+        view.frame(vec![key(Key::W, true)]);
+        let moved = view.game.cam.pos - before.pos;
+        assert!(moved.dot(before.forward()) > 0.01, "W did not fly forward");
+        assert!((view.game.cam.focus - before.focus).distance(moved) < 0.001);
+        let pos = view.game.cam.pos;
+        view.frame(vec![]);
+        assert!(view.game.cam.pos.distance(pos) > 0.01);
+        let pos = view.game.cam.pos;
+        view.frame(vec![key(Key::W, false)]);
+        assert_eq!(view.game.cam.pos, pos);
+        view.frame(vec![
+            Event::ModifiersChanged(Modifiers::CTRL),
+            key(Key::S, true),
+        ]);
+        assert_eq!(view.game.cam.pos, pos);
+        view.frame(vec![Event::ModifiersChanged(Modifiers::SHIFT)]);
+        let slow = view.game.cam.pos - pos;
+        assert!((slow + moved * roblox_editor_core::mech::FLY_SHIFT_FACTOR).length() < 0.001);
+        let pos = view.game.cam.pos;
+        view.frame(vec![
+            Event::ModifiersChanged(Modifiers::NONE),
+            key(Key::S, false),
+            key(Key::D, true),
+            key(Key::E, true),
+        ]);
+        let diagonal = view.game.cam.pos - pos;
+        assert!(diagonal.dot(before.right()) > 0.01 && diagonal.dot(before.up()) > 0.01);
+        assert!((diagonal.length() - moved.length()).abs() < 0.001);
+        view.frame(vec![key(Key::A, true), key(Key::Q, true)]);
+        assert!((view.game.cam.pos - pos).distance(diagonal) < 0.001);
+        view.frame(vec![key(Key::A, false), key(Key::Q, false)]);
+        let pos = view.game.cam.pos;
+        view.frame(vec![Event::WindowFocused(false)]);
+        view.frame(vec![Event::WindowFocused(true)]);
+        assert_eq!(view.game.cam.pos, pos);
+    }
+}
+
+#[test]
+fn play_camera_pulls_in_front_of_walls_and_restores_requested_zoom() {
+    use roblox_editor_engine::runtime::Side;
+    let mut view = View::new(DocKind::Place);
+    let game = &mut view.game;
+    preview::start(game, view.kind);
+    let tick = |game: &mut Game| game.play_tick(&view.ctx, 1.0 / 60.0, &mut (), true, false);
+    for _ in 0..180 {
+        tick(game);
+    }
+    let check = |game: &mut Game, source: &str| {
+        assert_eq!(game.run_luau(Side::Client, source), None);
+    };
+    check(
+        game,
+        r#"
+        local cam = workspace.CurrentCamera
+        local distance = (cam.CFrame.Position - cam.Focus.Position).Magnitude
+        assert(math.abs(distance - 12.5) < 0.05, "unexpected default zoom " .. distance)
+        local wall = Instance.new("Part")
+        wall.Name = "CameraWall"
+        wall.Anchored = true
+        wall.Size = Vector3.new(30, 30, 0.25)
+        wall.CFrame = cam.CFrame * CFrame.new(0, 0, 6 - distance)
+        wall:SetAttribute("Zoom", distance)
+        wall.Parent = workspace
+        local trigger = wall:Clone()
+        trigger.Name = "CameraTrigger"
+        trigger.CFrame *= CFrame.new(0, 0, -4)
+        trigger.Transparency = 1
+        trigger.Parent = workspace
+    "#,
+    );
+    for _ in 0..5 {
+        tick(game);
+    }
+    check(
+        game,
+        r#"
+        local cam = workspace.CurrentCamera
+        local distance = (cam.CFrame.Position - cam.Focus.Position).Magnitude
+        assert(distance > 3 and distance < 6, "camera passed through wall at " .. distance)
+        workspace.CameraWall.Transparency = 1
+    "#,
+    );
+    for _ in 0..90 {
+        tick(game);
+    }
+    check(
+        game,
+        r#"
+        local cam = workspace.CurrentCamera
+        local distance = (cam.CFrame.Position - cam.Focus.Position).Magnitude
+        assert(math.abs(distance - workspace.CameraWall:GetAttribute("Zoom")) < 0.05, "did not zoom back out")
+        workspace.CameraWall.CanCollide = false
+        workspace.CameraWall.Transparency = 0
+        game.Players.LocalPlayer.CameraMaxZoomDistance = 8
+    "#,
+    );
+    for _ in 0..90 {
+        tick(game);
+    }
+    check(
+        game,
+        r#"
+        local cam = workspace.CurrentCamera
+        local distance = (cam.CFrame.Position - cam.Focus.Position).Magnitude
+        assert(math.abs(distance - 8) < 0.05, "non-colliding decoration or zoom bounds " .. distance)
+        game.Players.LocalPlayer.CameraMode = Enum.CameraMode.LockFirstPerson
+    "#,
+    );
+    for _ in 0..60 {
+        tick(game);
+    }
+    check(
+        game,
+        r#"
+        local cam = workspace.CurrentCamera
+        local distance = (cam.CFrame.Position - cam.Focus.Position).Magnitude
+        assert(distance < 1, "first person did not zoom in")
+        assert(game.Players.LocalPlayer.Character.Head.LocalTransparencyModifier > 0.9, "head blocks view")
+        game.Players.LocalPlayer.CameraMode = Enum.CameraMode.Classic
+        game.Players.LocalPlayer.CameraMinZoomDistance = 8
+    "#,
+    );
+    for _ in 0..90 {
+        tick(game);
+    }
+    check(
+        game,
+        "assert(game.Players.LocalPlayer.Character.Head.LocalTransparencyModifier < 0.1, 'head still hidden')",
     );
     game.stop_play(&mut ());
 }

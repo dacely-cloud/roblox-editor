@@ -72,27 +72,7 @@ function PlayerModule:GetClickToMoveController()
 end
 
 if player then
-	local mouseDrag = false
-
-	UserInputService.InputBegan:Connect(function(input, gpe)
-		if gpe then return end
-		if input.UserInputType == Enum.UserInputType.MouseButton2 then
-			mouseDrag = true
-		end
-	end)
-	UserInputService.InputEnded:Connect(function(input)
-		if input.UserInputType == Enum.UserInputType.MouseButton2 then
-			mouseDrag = false
-		end
-	end)
-	UserInputService.InputChanged:Connect(function(input, gpe)
-		if mouseDrag and input.UserInputType == Enum.UserInputType.MouseMovement then
-			camYaw -= input.Delta.X * 0.006
-			camPitch = math.clamp(camPitch + input.Delta.Y * 0.006, -1.2, 1.35)
-		elseif not gpe and input.UserInputType == Enum.UserInputType.MouseWheel then
-			camDist = math.clamp(camDist - input.Position.Z * 1.5, 4, 40)
-		end
-	end)
+	installFollowCamera(player, UserInputService, RunService)
 
 	RunService:BindToRenderStep("ControlScriptRenderstep", Enum.RenderPriority.Input.Value, function()
 		local ch = player.Character
@@ -120,16 +100,6 @@ if player then
 				hum.Jump = true
 			end
 		end
-
-		local cam = workspace.CurrentCamera
-		if not cam or cam.CameraType ~= Enum.CameraType.Custom then
-			return
-		end
-		local root = ch and (ch:FindFirstChild("HumanoidRootPart") or ch.PrimaryPart or ch:FindFirstChild("Torso") or ch:FindFirstChild("UpperTorso"))
-		if not root then
-			return
-		end
-		followRoot(cam, root)
 	end)
 end
 

@@ -34,6 +34,15 @@ pub struct CameraPrefs {
     pub invert_y: bool,
 }
 
+/// Studio's speed multiplier after holding a flight direction for `held` seconds.
+pub fn fly_boost_at(held: f32) -> f32 {
+    let ticks = held * mech::FLY_TICK_HZ;
+    if ticks <= mech::FLY_RAMP_AFTER_TICKS {
+        return 1.0;
+    }
+    (ticks / mech::FLY_RAMP_TICKS_PER_STUD).min(mech::FLY_STEP_CAP) / mech::FLY_BASE_STEP
+}
+
 impl Default for CameraPrefs {
     fn default() -> Self {
         CameraPrefs {

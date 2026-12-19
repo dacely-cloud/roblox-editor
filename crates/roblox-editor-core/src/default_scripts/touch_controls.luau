@@ -141,7 +141,7 @@ local function installTouchControls(player, UserInputService)
 		local delta = input.Position - camTouchLast
 		camTouchLast = input.Position
 		camYaw -= delta.X * 0.008
-		camPitch = math.clamp(camPitch + delta.Y * 0.008, -1.2, 1.35)
+		camPitch = math.clamp(camPitch + delta.Y * 0.008, -pitchLimit, pitchLimit)
 	end)
 	UserInputService.TouchEnded:Connect(function(input)
 		if input == thumbTouch then

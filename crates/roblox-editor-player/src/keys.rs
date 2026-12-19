@@ -71,6 +71,13 @@ impl PhysicalKeys {
         self.down.contains(&k)
     }
 
+    /// Studio's local flight axes, before diagonal normalization.
+    pub fn fly_direction(&self) -> glam::Vec3 {
+        use egui::Key;
+        let axis = |positive, negative| (self.down(positive) as i8 - self.down(negative) as i8) as f32;
+        glam::Vec3::new(axis(Key::D, Key::A), axis(Key::E, Key::Q), axis(Key::W, Key::S))
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = egui::Key> + '_ {
         self.down.iter().copied()
     }

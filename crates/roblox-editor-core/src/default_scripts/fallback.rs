@@ -1,16 +1,19 @@
 //! Built-in controllers used when Studio content is unavailable.
 use super::{child_named, script, Document, InstanceBuilder, Variant};
 
-/// Minimal built-in fallback `PlayerModule` used when Roblox Studio content is
-/// unavailable (offline, mobile first launch while Studio content downloads).
-/// Exposes `:GetControls()` (`:Enable()/:Disable()/:GetMoveVector()`) and
-/// `:GetCameras()`, drives `Humanoid:Move()` from keyboard + touch thumbstick/jump,
-/// and provides a basic follow camera while `CameraType == Custom`.
-const FALLBACK_PLAYER_MODULE: &str = concat!(
-    include_str!("follow_camera.luau"),
-    include_str!("touch_controls.luau"),
-    include_str!("player_module.luau"),
-);
+/// Both controllers run the same Luau camera, with the engine's query
+/// limits and Studio measurements supplied once when constructing the script.
+fn client_script(controller: &str) -> String {
+    use crate::mech::*;
+    let settings = format!(
+        "local initialZoom, initialPitch, pitchLimit = {PLAY_CAMERA_ZOOM}, math.rad({PLAY_CAMERA_PITCH_DEG}), math.rad({PLAY_CAMERA_PITCH_LIMIT_DEG})\n\
+         local springHz, transparencyLimit, castLimit = {PLAY_CAMERA_SPRING_HZ}, {PLAY_CAMERA_TRANSPARENCY}, {PLAY_CAMERA_CAST_LIMIT}\n\
+         local maxCast, maxSize = {SHAPECAST_MAX_DISTANCE}, {SHAPECAST_MAX_SIZE}\n\
+         local degreesPerPixel, verticalScale, wheelScale = {PLAY_CAMERA_LOOK_DEG}, {PLAY_CAMERA_VERTICAL_SCALE}, {POINTER_ACTION_WHEEL_PER_NOTCH}\n\
+         local firstZoom, firstThreshold = {PLAY_CAMERA_FIRST_PERSON}, {PLAY_CAMERA_FIRST_PERSON_THRESHOLD}\n"
+    );
+    [settings.as_str(), include_str!("follow_camera.luau"), include_str!("touch_controls.luau"), controller].concat()
+}
 
 /// Built-in fallback player scripts for classic places when `studio_dir()` is
 /// `None` (mobile / offline). Ensures `PlayerScripts.PlayerModule` always
@@ -40,7 +43,7 @@ pub fn insert_fallback_player_scripts(doc: &mut Document) -> Vec<&'static str> {
     {
         let r = doc.dom.insert(
             sps,
-            script("ModuleScript", "PlayerModule", FALLBACK_PLAYER_MODULE.to_string()),
+            script("ModuleScript", "PlayerModule", client_script(include_str!("player_module.luau"))),
         );
         doc.mark_tree(r);
         added.push("PlayerModule");
@@ -186,12 +189,6 @@ RunService:BindToAnimation(function()
 end, Enum.StepFrequency.Hz60, 100)
 ";
 
-const SA_FALLBACK_CLIENT: &str = concat!(
-    include_str!("follow_camera.luau"),
-    include_str!("touch_controls.luau"),
-    include_str!("server_authority_client.luau"),
-);
-
 /// Built-in Server Authority `StarterPlayer.PlayerModule` fallback used when
 /// `studio_dir()` is `None` (mobile / standalone desktop without Studio content).
 /// Creates `InputContexts`, `ServerAuthorityServer`, and `ServerAuthorityClient`
@@ -274,7 +271,7 @@ pub fn insert_server_authority_fallback(doc: &mut Document) -> Vec<&'static str>
                 .with_property("Enabled", true),
         )
         .with_child(
-            script("Script", "ServerAuthorityClient", SA_FALLBACK_CLIENT.to_string())
+            script("Script", "ServerAuthorityClient", client_script(include_str!("server_authority_client.luau")))
                 .with_property("RunContext", run_ctx(2))
                 .with_property("Enabled", true),
         );

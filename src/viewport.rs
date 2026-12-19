@@ -146,13 +146,7 @@ pub struct PinchScaleDrag {
     pub current_factor: f32,
 }
 
-pub fn fly_boost_at(held: f32) -> f32 {
-    let ticks = held * mech::FLY_TICK_HZ;
-    if ticks <= mech::FLY_RAMP_AFTER_TICKS {
-        return 1.0;
-    }
-    (ticks / mech::FLY_RAMP_TICKS_PER_STUD).min(mech::FLY_STEP_CAP) / mech::FLY_BASE_STEP
-}
+pub use roblox_editor_render::camera::fly_boost_at;
 
 /// World-space axis-aligned bounds of a part.
 pub fn part_aabb(p: &ScenePart) -> (Vec3, Vec3) {
@@ -2574,28 +2568,7 @@ impl Editor {
         let mut moving = false;
         let mut ramp_mag = 0.0_f32;
         if !driving && !context_menu_open {
-            let mut kb_dir = Vec3::ZERO;
-            if keyboard_ok {
-                use egui::Key;
-                if self.game.phys.down(Key::W) {
-                    kb_dir.z += 1.0;
-                }
-                if self.game.phys.down(Key::S) {
-                    kb_dir.z -= 1.0;
-                }
-                if self.game.phys.down(Key::D) {
-                    kb_dir.x += 1.0;
-                }
-                if self.game.phys.down(Key::A) {
-                    kb_dir.x -= 1.0;
-                }
-                if self.game.phys.down(Key::E) {
-                    kb_dir.y += 1.0;
-                }
-                if self.game.phys.down(Key::Q) {
-                    kb_dir.y -= 1.0;
-                }
-            }
+            let kb_dir = if keyboard_ok { self.game.phys.fly_direction() } else { Vec3::ZERO };
             let move_vec = kb_dir.normalize_or_zero() + self.mobile_ui.fly_vec;
             let mag = move_vec.length();
             if mag > 1e-4 {

@@ -240,12 +240,19 @@ assets and remove temporary snapshots when the run finishes.
 
 ## Camera controls
 
-Before Play, drag with either mouse button to orbit the scene, use the
-middle button to pan, and scroll to zoom. On touchscreens, drag with one
-finger to orbit or use two fingers to pan and pinch. Model previews retain
-these controls during Play unless a script takes over the camera. Places
-use their own camera and controls during Play, including right-drag look
-in the default player. The preview leaves the original file untouched.
+Before Play, click the scene and fly with WASD. Q and E move down and up
+along the camera's vertical axis. Hold Shift to slow down. Right-drag to
+look around in place, left-drag to orbit, middle-drag to pan, and scroll
+to zoom. On touchscreens, drag with one finger to orbit or use two fingers
+to pan and pinch. Model previews retain these controls during Play unless
+a script takes over the camera. The preview leaves the original file untouched.
+
+During place Play the game owns the controls. An installed Studio can supply
+its PlayerModule to the native player. The isolated browser has no Studio
+installation. It uses the place's own module when supplied or the built-in
+controller otherwise. The built-in Custom camera pulls in when a solid wall
+blocks the view, then returns to the requested zoom as the view clears.
+A Scriptable camera stays under the game's control.
 
 ## Character motion
 

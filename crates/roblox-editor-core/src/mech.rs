@@ -110,6 +110,17 @@ pub const ALWAYS_SERVICES: &[&str] = &[
 pub const NEAR: f32 = 0.1;
 pub const FAR: f32 = 10_000.0;
 pub const LOOK_DEG_PER_PX: f32 = 0.25;
+/// Offline PlayerModule settings from Studio's Classic camera, ZoomController and Popper.
+pub const PLAY_CAMERA_ZOOM: f32 = 12.5;
+pub const PLAY_CAMERA_PITCH_DEG: f32 = 15.0;
+pub const PLAY_CAMERA_PITCH_LIMIT_DEG: f32 = 80.0;
+pub const PLAY_CAMERA_SPRING_HZ: f32 = 4.5;
+pub const PLAY_CAMERA_TRANSPARENCY: f32 = 0.25;
+pub const PLAY_CAMERA_LOOK_DEG: f32 = 0.5;
+pub const PLAY_CAMERA_VERTICAL_SCALE: f32 = 0.77;
+pub const PLAY_CAMERA_FIRST_PERSON: f32 = 0.5;
+pub const PLAY_CAMERA_FIRST_PERSON_THRESHOLD: f32 = 1.0;
+pub const PLAY_CAMERA_CAST_LIMIT: u32 = 32; // estimated per-frame work budget
 // Studio's fly rule, read from Studio: each camera tick moves
 // FLY_BASE_STEP × CAMERA_SPEED studs; after
 // FLY_RAMP_AFTER_TICKS ticks of holding (no Shift) the step becomes
