@@ -41,6 +41,8 @@ fn passive(name: &str) -> bool {
             | "ColorMap"
             | "ColorMapContent"
             | "EmissiveMaskContent"
+            | "OcclusionMapContent"
+            | "OcclusionMap"
             | "MetalnessMap"
             | "MetalnessMapContent"
             | "NormalMap"

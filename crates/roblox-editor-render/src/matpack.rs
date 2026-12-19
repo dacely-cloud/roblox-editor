@@ -326,6 +326,16 @@ pub fn detile_noise() -> &'static [f32; 1024] {
             for (i, v) in out.iter_mut().enumerate() {
                 *v = img.pixels[i * 4] as f32 / 255.0;
             }
+        } else {
+            // Offline snapshots can lack the stock noise DDS. Keep organic
+            // tiling stable between machines and aligned across map channels.
+            let mut state = 0x6a09e667u32;
+            for value in &mut out {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                *value = (state >> 24) as f32 / 255.0;
+            }
         }
         out
     })

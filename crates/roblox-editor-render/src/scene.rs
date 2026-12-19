@@ -54,7 +54,7 @@ pub struct ScenePart {
     /// (Studio: uvScale = Size / StudsPerTile, uvOffset 0, face UVs from the
     /// primitive's own faces, including wedge slopes); the six ColorMap
     /// decals in `decals` are only the fallback while it can't load.
-    pub variant_pack: Option<(u64, f32)>,
+    pub variant_pack: Option<VariantLayer>,
     /// The box decals sit on: the part's Size, or a Head mesh's drawn size.
     pub decal_size: Vec3,
     /// Where that box sits in the part (a legacy mesh's Offset), part space.
@@ -98,6 +98,8 @@ pub struct DecalDesc {
     pub transparency: f32,
     /// Generated base material layers inherit the host opacity; authored decals do not.
     pub base_surface: bool,
+    pub maps: Option<[Option<String>; 3]>,
+    pub emission: Option<(String, [f32; 3])>,
     /// Texture tiling: studs per tile (u, v) and offset studs (u, v).
     pub tiling: Option<[f32; 4]>,
 }
@@ -119,6 +121,10 @@ pub fn surface_maps(doc: &Document, r: Ref) -> Option<[Option<String>; 3]> {
     let inst = doc.dom.get_by_ref(r)?;
     let sa = inst.children().iter().copied().find(|c| doc.class_of(*c).is_some_and(|k| k == "SurfaceAppearance"))?;
     if sa_unloaded(doc, sa) { return None; }
+    data_maps(doc, sa)
+}
+
+fn data_maps(doc: &Document, sa: Ref) -> Option<[Option<String>; 3]> {
     let maps = ["NormalMap", "RoughnessMap", "MetalnessMap"].map(|n|
         content_string(doc.prop(sa, n)).or_else(|| content_string(doc.prop(sa, &format!("{n}Content")))));
     maps.iter().any(Option::is_some).then_some(maps)
@@ -177,9 +183,13 @@ fn surface_emissive(doc: &Document, inst: &Instance) -> Option<(String, [f32; 3]
     if sa_unloaded(doc, sa) {
         return None;
     }
+    map_emission(doc, sa)
+}
+
+fn map_emission(doc: &Document, sa: Ref) -> Option<(String, [f32; 3])> {
     let mask = content_string(doc.prop(sa, "EmissiveMaskContent"))
         .or_else(|| content_string(doc.prop(sa, "EmissiveMask")))?;
-    let strength = f32_of(doc.prop(sa, "EmissiveStrength")).unwrap_or(1.0);
+    let strength = f32_of(doc.prop(sa, "EmissiveStrength")).unwrap_or(1.0).clamp(0.0, 40.0);
     if strength <= 0.0 {
         return None;
     }
@@ -323,7 +333,8 @@ fn surface_details(
                     .then(|| (color_map, kind, surface_tint(doc, *c)));
             }
             "Decal" | "Texture" => {
-                let Some(id) = content_string(doc.prop(*c, "Texture"))
+                let Some(id) = content_string(doc.prop(*c, "ColorMapContent"))
+                    .or_else(|| content_string(doc.prop(*c, "Texture")))
                     .or_else(|| content_string(doc.prop(*c, "TextureContent")))
                 else {
                     continue;
@@ -346,6 +357,8 @@ fn surface_details(
                     color: tint,
                     transparency: f32_of(doc.prop(*c, "Transparency")).unwrap_or(0.0),
                     base_surface: false,
+                    maps: data_maps(doc, *c),
+                    emission: map_emission(doc, *c),
                     tiling,
                 });
             }
@@ -517,9 +530,17 @@ fn variant_studs(doc: &Document, v: Ref) -> f32 {
     f32_of(doc.prop(v, "StudsPerTile")).unwrap_or(10.0).max(0.01)
 }
 
-/// The part's MaterialVariant as a material pack (its four maps), registered
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VariantLayer {
+    pub pack: u64,
+    pub studs: f32,
+    pub organic: bool,
+    pub emission: [f32; 3],
+}
+
+/// The part's MaterialVariant as a material pack, registered
 /// with matpack like terrain variants, and its StudsPerTile.
-fn material_variant_pack_from_ref(doc: &Document, v: Ref) -> Option<(u64, f32)> {
+fn material_variant_pack_from_ref(doc: &Document, v: Ref) -> Option<VariantLayer> {
     let id = |key: &str| {
         let uri = content_string(doc.prop(v, key))
             .or_else(|| content_string(doc.prop(v, &format!("{key}Content"))))?;
@@ -530,13 +551,20 @@ fn material_variant_pack_from_ref(doc: &Document, v: Ref) -> Option<(u64, f32)> 
         normal: id("NormalMap"),
         roughness: id("RoughnessMap"),
         metalness: id("MetalnessMap"),
+        emissive: id("EmissiveMask"),
         tiling: 1.0,
         ..Default::default()
     };
-    Some((roblox_editor_core::texture_pack::register_terrain_variant(pack), variant_studs(doc, v)))
+    let organic = enum_u32(doc.prop(v, "MaterialPattern")) == Some(1);
+    Some(VariantLayer {
+        pack: roblox_editor_core::texture_pack::register_variant(pack, organic),
+        studs: variant_studs(doc, v),
+        organic,
+        emission: map_emission(doc, v).map_or([0.0; 3], |(_, e)| e),
+    })
 }
 
-fn material_variant_pack(doc: &Document, part: Ref, material: u32) -> Option<(u64, f32)> {
+fn material_variant_pack(doc: &Document, part: Ref, material: u32) -> Option<VariantLayer> {
     let v = material_variant_ref(doc, part, material)?;
     material_variant_pack_from_ref(doc, v)
 }
@@ -2681,6 +2709,8 @@ fn scene_part_same_visual(a: &ScenePart, b: &ScenePart) -> bool {
     a.decals.iter().zip(&b.decals).all(|(da, db)| {
         da.face == db.face
             && da.id == db.id
+            && da.maps == db.maps
+            && da.emission == db.emission
             && da.color == db.color
             && da.transparency == db.transparency
             && da.base_surface == db.base_surface
@@ -2930,6 +2960,8 @@ fn part_draw_with_ctx(
                 color: tint,
                 transparency: 0.0,
                 base_surface: true,
+                maps: None,
+                emission: None,
                 tiling: Some([studs, studs, 0.0, 0.0]),
             });
         }
@@ -2943,6 +2975,8 @@ fn part_draw_with_ctx(
             color: [1.0, 1.0, 1.0],
             transparency: 0.0,
             base_surface: false,
+            maps: None,
+            emission: None,
             tiling: None,
         });
     }
@@ -3202,7 +3236,7 @@ fn part_draw_with_ctx(
     if (flat_texture || plain_mesh) && transparency < mech::MESH_TEXTURE_BLEND_THRESHOLD {
         alpha = 1.0;
     }
-    let material = if has_active_sa || flat_texture {
+    let material = if has_active_sa || flat_texture || (has_variant && material_id == 272) {
         0.0
     } else {
         match material_id {

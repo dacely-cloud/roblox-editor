@@ -1836,8 +1836,8 @@ impl Game {
             // fallback when the pack can't be built.
             let sd_variant = roblox_editor_core::bench::scope("sd_variant");
             let variant_maps = match sp.variant_pack {
-                Some((pack, _)) if d.texture.is_none() && !d.placeholder && d.material < 0.5 => {
-                    match roblox_editor_render::matpack::pack_maps(pack, 0xffff_ffff) {
+                Some(variant) if d.texture.is_none() && !d.placeholder && uses_part_pack(d.material, d.material_id) => {
+                    match roblox_editor_render::matpack::pack_maps(variant.pack, 0xffff_ffff) {
                         roblox_editor_render::matpack::Lookup::Ready(m) if renderer.material_layer(&device, &queue, &m) >= 0 => Some(Some(m)),
                         // (loading, or its released maps on their way back)
                         roblox_editor_render::matpack::Lookup::Ready(_) | roblox_editor_render::matpack::Lookup::Pending => {
@@ -1862,13 +1862,56 @@ impl Game {
                 if dec.base_surface && (variant_maps.is_some() || d.texture.is_some()) {
                     continue;
                 }
-                let Some(t) = textures.image(&dec.id, dir, assets, &mut |img, slot| {
+                let emission = dec.emission.as_ref().map_or([0.0; 3], |(_, e)| *e);
+                let decal_texture = if dec.maps.is_some() || dec.emission.is_some() {
+                    let ids = surface_inputs(dec.maps.clone(), dec.emission.as_ref().map(|(id, _)| id), None);
+                    let key = format!("decal|{}|{ids:?}", dec.id);
+                    if let Some(index) = textures.composite_index(&key) {
+                        index
+                    } else {
+                        let inputs: Vec<&str> = std::iter::once(dec.id.as_str())
+                            .chain(ids.iter().flatten().map(String::as_str)).collect();
+                        for id in &inputs { textures.want_pixels(id); }
+                        let base = textures.fetch_pixels(&dec.id, dir, assets);
+                        let mut pending = false;
+                        let maps: Vec<_> = ids.iter().map(|id| {
+                            let id = id.as_ref()?;
+                            let pixels = textures.fetch_pixels(id, dir, assets);
+                            if pixels.is_none() && !textures.failed(id) {
+                                tex_wait.push(id.clone());
+                                pending = true;
+                            }
+                            pixels
+                        }).collect();
+                        let Some(base) = base else {
+                            if !textures.failed(&dec.id) { tex_wait.push(dec.id.clone()); }
+                            else { textures.release_pixels(inputs); }
+                            continue;
+                        };
+                        if pending { continue; }
+                        let (w, h) = surface_pack_size(&maps, renderer.texture_max_dim());
+                        let result = textures.composite(
+                            &key, &inputs,
+                            move || Some(surface_composite(std::sync::Arc::unwrap_or_clone(base), &maps, w, h)),
+                            &mut |c, slot| {
+                                roblox_editor_render::render::reuse_texture_slot(slot);
+                                renderer.add_texture_surface(&device, &queue, c.image.width, c.image.height,
+                                    &c.image.pixels, c.mask.as_ref().map(|m| (m.width, m.height, m.pixels.as_slice())),
+                                    c.packed.as_ref().map(|(w,h,p)| (*w, *h, p.as_slice())))
+                            },
+                        );
+                        waiting |= result.pending();
+                        if !result.pending() { textures.release_pixels(inputs); }
+                        let Some(index) = result.index() else { continue; };
+                        index
+                    }
+                } else if let Some(t) = textures.image(&dec.id, dir, assets, &mut |img, slot| {
                     roblox_editor_render::render::reuse_texture_slot(slot);
                     renderer.add_texture(&device, &queue, img.width, img.height, &img.pixels)
-                }) else {
-                    if !textures.failed(&dec.id) {
-                        tex_wait.push(dec.id.clone());
-                    }
+                }) {
+                    t.index
+                } else {
+                    if !textures.failed(&dec.id) { tex_wait.push(dec.id.clone()); }
                     continue;
                 };
                 let (axis, sign) = match dec.face {
@@ -1911,12 +1954,12 @@ impl Game {
                     });
                 if face_head {
                     extra.push(PartDraw {
-                        texture: Some(t.index),
+                        texture: Some(decal_texture),
                         tex_mode: TexMode::Decal, color: dec.color,
                         alpha: ((1.0 - dec.transparency) * ltm_keep).clamp(0.0, 1.0),
                         material: 0.0, material_id: 256, mat_layer: -1,
                         surfaces: 0, cast_shadow: false, surface_tint: None, surface_look: 0, uvt: PartDraw::NO_UVT,
-                        emissive: [0.0; 3], reflectance: 0.0,
+                        emissive: emission, reflectance: 0.0,
                         ..d
                     });
                     continue;
@@ -1958,12 +2001,12 @@ impl Game {
                     };
                     let uvt = mesh_texture_uvt(dec.tiling, w, h);
                     extra.push(PartDraw {
-                        custom_mesh: Some(index), texture: Some(t.index),
+                        custom_mesh: Some(index), texture: Some(decal_texture),
                         tex_mode: TexMode::Decal, color: dec.color,
                         alpha: ((1.0 - dec.transparency) * if dec.base_surface { d.alpha } else { ltm_keep }).clamp(0.0, 1.0),
                         material: 0.0, material_id: 256, mat_layer: -1,
                         surfaces: 0, cast_shadow: false, surface_tint: None, surface_look: 0, uvt,
-                        emissive: [0.0; 3], reflectance: 0.0,
+                        emissive: emission, reflectance: 0.0,
                         ..d
                     });
                     continue;
@@ -2106,12 +2149,12 @@ impl Game {
                         mesh_texture_uvt(dec.tiling, w, h)
                     };
                     extra.push(PartDraw {
-                        custom_mesh: Some(index), texture: Some(t.index),
+                        custom_mesh: Some(index), texture: Some(decal_texture),
                         tex_mode: TexMode::Decal, color: dec.color,
                         alpha: ((1.0 - dec.transparency) * if dec.base_surface { d.alpha } else { ltm_keep }).clamp(0.0, 1.0),
                         material: 0.0, material_id: 256, mat_layer: -1,
                         surfaces: 0, cast_shadow: false, surface_tint: None, surface_look: 0, uvt,
-                        emissive: [0.0; 3], reflectance: 0.0,
+                        emissive: emission, reflectance: 0.0,
                         ..d
                     });
                     continue;
@@ -2175,10 +2218,10 @@ impl Game {
                     placeholder: false,
                     reflectance: 0.0,
                     custom_mesh: Some(index),
-                    texture: Some(t.index),
+                    texture: Some(decal_texture),
                     tex_mode: TexMode::Decal,
                     uvt,
-                    emissive: [0.0; 3],
+                    emissive: emission,
                     tex_albedo: 1.0,
                     surfaces: 0,
                     material_id: if sp.draw.material == 2.0 { sp.draw.material_id } else { 256 },
@@ -2426,7 +2469,7 @@ impl Game {
                     roblox_editor_render::wrap::Lookup::None => {}
                 }
             }
-            if let (Some(Some(m)), Some((_, studs))) = (&variant_maps, sp.variant_pack) {
+            if let (Some(Some(m)), Some(variant)) = (&variant_maps, sp.variant_pack) {
                 d.mat_layer = renderer.material_layer(&device, &queue, m);
                 // The variant's ColorMap × Color (the table albedo is not applied).
                 let fb = roblox_editor_render::matpack::fallback_albedo(d.material_id, use2022);
@@ -2439,7 +2482,7 @@ impl Game {
                 d.tex_albedo = 1.0;
                 // Studio: a variant's uv scale is 1 / StudsPerTile on
                 // every shape; render.rs leaves its uvOffset at zero.
-                let k = 1.0 / studs.max(0.01);
+                let k = 1.0 / variant.studs.max(0.01);
                 let union_projection = self.doc.class_of(sp.r).is_some_and(|c|
                     matches!(c.as_str(), "UnionOperation" | "IntersectOperation" | "NegateOperation" | "PartOperation"));
                 let meshpart_projection = d.custom_mesh.is_some() && self.doc.class_of(sp.r).is_some_and(|c| c == "MeshPart");
@@ -2449,8 +2492,9 @@ impl Game {
                     _ => false,
                 };
                 d.uvt = [k, k, 0.0, if union_authored { -3.0 } else if meshpart_projection { -2.0 } else if union_projection { -1.0 } else { 0.0 }];
-                // Plain Tiled shader, textureTiling 1, no detail pack or detiling.
-                renderer.set_material_params(&queue, d.mat_layer, [[-1.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 0.0]]);
+                d.emissive = variant.emission;
+                let pattern = if variant.organic { [0.025, 1.0, 0.0, 0.0] } else { [0.0; 4] };
+                renderer.set_material_params(&queue, d.mat_layer, [[-1.0, 0.0, 0.0, 1.0], pattern]);
             }
             // Material texture packs (matpack.rs) on untextured parts.
             let sd_matpack = roblox_editor_core::bench::scope("sd_matpack");

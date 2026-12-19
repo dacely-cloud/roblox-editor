@@ -146,6 +146,8 @@ impl Kind {
             | "MetalnessMapContent"
             | "EmissiveMask"
             | "EmissiveMaskContent"
+            | "OcclusionMapContent"
+            | "OcclusionMap"
             | "HoverImageContent"
             | "PressedImageContent"
             | "ShirtTemplateContent"

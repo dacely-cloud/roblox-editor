@@ -2203,8 +2203,10 @@ fn part_shade(in: PartOut) -> vec4<f32> {
     var mat_metal = 0.0;
     // The normal map's z (1 flat), for MicroOcclusionStrength.
     var sa_nz = 1.0;
-    if (!(spec_pred(4u, g.perf.w > 0.5) && cheap_material) && (mode == 1u || mode >= 3u) && textureDimensions(surface_tex).x > 1u) {
-        let sa = textureSampleGrad(surface_tex, tex_sampler, in_uv, udx, udy);
+    if (!(spec_pred(4u, g.perf.w > 0.5) && cheap_material) && mode != 0u && textureDimensions(surface_tex).x > 1u) {
+        let margin = 0.5 / vec2<f32>(textureDimensions(surface_tex));
+        let uv = select(in_uv, clamp(in_uv, margin, vec2<f32>(1.0) - margin), pd.decal_clamp);
+        let sa = textureSampleGrad(surface_tex, tex_sampler, uv, udx, udy);
         mat_rough = sa.b;
         mat_metal = sa.a;
         sa_nz = mat_normal(sa).z;
@@ -2335,6 +2337,11 @@ fn part_shade(in: PartOut) -> vec4<f32> {
             let sb = textureSampleGrad(mat_surface, studs_sampler, ub, layer, mdx, mdy);
             su = mix(sa, sb, f);
             nm = mix(mat_normal(sa), mat_normal(sb), f);
+            if (any(pd.emissive > vec3<f32>(0.0))) {
+                let ea = textureSampleGrad(mat_emission, studs_sampler, ua, layer, mdx, mdy).r;
+                let eb = textureSampleGrad(mat_emission, studs_sampler, ub, layer, mdx, mdy).r;
+                material_emission = mix(ea, eb, f) * pd.emissive;
+            }
         } else if (shader_type == 6u) {
             // DefaultUnifiedWangFS: atlas coordinates, gradients of the
             // unsplit uv. Detail normal still uses the original tiled uv.
@@ -2388,6 +2395,8 @@ fn part_shade(in: PartOut) -> vec4<f32> {
         if (shader_type == 9u) {
             let mask = textureSampleGrad(mat_emission, studs_sampler, duv, layer, mdx * dk, mdy * dk).r;
             material_emission = vec3<f32>(mf.w, mc.w, ms.w) * mask;
+        } else if (mp1.y <= 0.5 && any(pd.emissive > vec3<f32>(0.0))) {
+            material_emission = textureSampleGrad(mat_emission, studs_sampler, duv, layer, mdx * dk, mdy * dk).r * pd.emissive;
         }
         var xy = nm.xy;
         let z = nm.z * select(1.0, 10.0, shader_type == 10u || shader_type == 11u);
@@ -2722,8 +2731,10 @@ fn part_shade(in: PartOut) -> vec4<f32> {
     c += material_emission * base;
     // SurfaceAppearance emission: ColorMap x EmissiveMask x EmissiveTint x
     // EmissiveStrength, unlit.
-    if ((mode == 1u || mode >= 3u) && any(pd.emissive > vec3<f32>(0.0))) {
-        let emask = textureSampleGrad(emissive_tex, tex_sampler, in_uv, udx, udy).r;
+    if (mode != 0u && any(pd.emissive > vec3<f32>(0.0))) {
+        let margin = 0.5 / vec2<f32>(textureDimensions(emissive_tex));
+        let uv = select(in_uv, clamp(in_uv, margin, vec2<f32>(1.0) - margin), pd.decal_clamp);
+        let emask = textureSampleGrad(emissive_tex, tex_sampler, uv, udx, udy).r;
         c += t.rgb * emask * pd.emissive;
     }
     // Debug views (ROBLOX_EDITOR_SHADE_DEBUG): world normal, or surface colour.

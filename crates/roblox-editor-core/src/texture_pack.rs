@@ -70,9 +70,15 @@ pub fn is_variant_pack(pack: u64) -> bool {
 
 /// Route authored terrain maps through the regular asynchronous pack loader.
 pub fn register_terrain_variant(pack: Pack) -> u64 {
+    register_variant(pack, false)
+}
+
+/// Organic variants need their own layer because detiling is a per-layer parameter.
+pub fn register_variant(pack: Pack, organic: bool) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    [pack.color, pack.normal, pack.roughness, pack.metalness, pack.height].hash(&mut h);
+    [pack.color, pack.normal, pack.roughness, pack.metalness, pack.height, pack.emissive].hash(&mut h);
+    organic.hash(&mut h);
     // Bit 62 marks a variant; the hash must stay below ACR_BIT (bit 61), or
     // `build` takes the variant for a Studio KTX2 pack, the KTX2 lookup 404s
     // and its fallback asks for the id without bit 61, which nothing
