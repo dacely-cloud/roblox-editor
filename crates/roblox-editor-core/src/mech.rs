@@ -110,6 +110,16 @@ pub const ALWAYS_SERVICES: &[&str] = &[
 pub const NEAR: f32 = 0.1;
 pub const FAR: f32 = 10_000.0;
 pub const LOOK_DEG_PER_PX: f32 = 0.25;
+// Standalone preview tuning (estimates). Independent of the editor tick
+// rate and the game's PlayerModule. Wheel inputs can be fractional.
+pub const PREVIEW_FLY_SPEED: f32 = 32.0; // studs/s
+pub const PREVIEW_SPEED_STEP: f32 = 1.25;
+pub const PREVIEW_SPEED_LIMIT: f32 = 16.0; // multiplier in either direction
+pub const PREVIEW_LOOK_DEG_PER_PX: f32 = 0.15;
+pub const PREVIEW_ZOOM_STEP: f64 = 1.1;
+pub const PREVIEW_ZOOM_LIMIT: f64 = 4.0; // studs/notch
+pub const PREVIEW_WHEEL_POINTS: f32 = 100.0;
+pub const PREVIEW_WHEEL_LINES: f32 = 3.0;
 /// Offline PlayerModule settings from Studio's Classic camera, ZoomController and Popper.
 pub const PLAY_CAMERA_ZOOM: f32 = 12.5;
 pub const PLAY_CAMERA_PITCH_DEG: f32 = 15.0;

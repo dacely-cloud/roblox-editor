@@ -243,6 +243,7 @@ impl PreviewDocument {
         });
         game.preview_assets.append(assets);
         game.doc = self.doc;
+        game.preview_fly_scale = 1.0;
         // Both hosts play a place with Roblox editor's in-game menu, topbar and
         // backpack. A staged model has no avatar and keeps its clean viewport.
         game.show_core_gui = self.kind == DocKind::Place;

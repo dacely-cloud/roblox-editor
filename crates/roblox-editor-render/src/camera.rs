@@ -387,6 +387,38 @@ impl Camera {
         self.set_focus_d(self.focus_d + delta);
     }
 
+    /// Preview wheel zoom. Express the distance in notches, logarithmic
+    /// near a model and linear farther out. Matching the slopes at the
+    /// transition makes fractional steps reversible across it.
+    pub fn preview_wheel(&mut self, notches: f32) {
+        if !notches.is_finite() || notches == 0.0 {
+            return;
+        }
+        self.sync_d();
+        let offset = self.focus_d - self.pos_d;
+        let distance = offset.length().max(0.5);
+        let limit = mech::PREVIEW_ZOOM_LIMIT;
+        let rate = mech::PREVIEW_ZOOM_STEP.ln();
+        let transition = limit / rate;
+        let steps = if distance < transition {
+            (distance / transition).ln() / rate
+        } else {
+            (distance - transition) / limit
+        } - notches as f64;
+        let next = if steps < 0.0 {
+            (transition * (steps * rate).exp()).max(0.5)
+        } else {
+            transition + steps * limit
+        };
+        // Saved Camera.Focus can be off the view axis. Realign the pivot
+        // without teleporting the eye sideways on the first scroll.
+        let forward = self.forward().as_dvec3();
+        if (offset - forward * distance).length() > distance * f32::EPSILON as f64 {
+            self.set_focus_d(self.pos_d + forward * distance);
+        }
+        self.set_pos_d(self.focus_d - forward * next);
+    }
+
     /// Wheel zoom while in Orbit mode: adjusts distance to `self.focus`
     /// without moving `self.focus` off the framed target.
     pub fn orbit_wheel(&mut self, notches: f32, shift: bool, prefs: &CameraPrefs) {

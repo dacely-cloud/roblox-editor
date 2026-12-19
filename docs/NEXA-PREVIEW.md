@@ -243,7 +243,9 @@ assets and remove temporary snapshots when the run finishes.
 Before Play, click the scene and fly with WASD. Q and E move down and up
 along the camera's vertical axis. Hold Shift to slow down. Right-drag to
 look around in place, left-drag to orbit, middle-drag to pan, and scroll
-to zoom. On touchscreens, drag with one finger to orbit or use two fingers
+to zoom. Hold the right mouse button and scroll up to fly faster or down
+to fly slower. Flight speed stays set until you open another file.
+On touchscreens, drag with one finger to orbit or use two fingers
 to pan and pinch. Model previews retain these controls during Play unless
 a script takes over the camera. The preview leaves the original file untouched.
 

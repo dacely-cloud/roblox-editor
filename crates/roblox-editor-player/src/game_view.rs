@@ -5894,11 +5894,6 @@ pub fn wheel_events(ctx: &egui::Context) -> Vec<f32> {
     })
 }
 
-/// The frame's wheel notches, summed.
-pub fn wheel_notches(ctx: &egui::Context) -> f32 {
-    wheel_events(ctx).iter().sum()
-}
-
 impl Game {
     pub fn player_viewport(&mut self, ui: &mut egui::Ui, started: roblox_editor_core::time::Instant) {
         self.draw_player_viewport(ui, started, false);

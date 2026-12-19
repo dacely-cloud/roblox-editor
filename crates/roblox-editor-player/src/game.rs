@@ -150,8 +150,8 @@ pub struct Game {
     pub forcefield_clock: f32,
     /// ParticleEmitters, Beams and Trails (round 25).
     pub effects: roblox_editor_render::effects::Effects,
-    /// Seconds of uninterrupted keyboard flight in the standalone viewport.
-    pub(crate) preview_fly_held: f32,
+    /// Flight speed multiplier selected with right button + wheel in this preview.
+    pub(crate) preview_fly_scale: f32,
     pub(crate) preview_assets: crate::preview::PreviewAssets,
     pub(crate) preview_sprites: Option<Box<crate::preview::Sprites>>,
     /// Accumulated dt for `effects` across skipped background-Server render frames.
@@ -527,7 +527,7 @@ impl Game {
             forcefield_index: None,
             forcefield_clock: 0.0,
             effects: Default::default(),
-            preview_fly_held: 0.0,
+            preview_fly_scale: 1.0,
             preview_assets: Default::default(),
             preview_sprites: None,
             effects_accum_dt: 0.0,

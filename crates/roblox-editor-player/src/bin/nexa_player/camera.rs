@@ -332,3 +332,90 @@ fn play_camera_pulls_in_front_of_walls_and_restores_requested_zoom() {
     );
     game.stop_play(&mut ());
 }
+
+fn wheel(points: f32) -> Event {
+    Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        phase: egui::TouchPhase::Move,
+        delta: vec2(0., points),
+        modifiers: Modifiers::NONE,
+    }
+}
+
+#[test]
+fn flight_is_steady_and_right_button_wheel_only_changes_speed() {
+    use egui::Key;
+    let mut view = View::new(DocKind::Place);
+    view.game.fixed_dt = Some(1.0 / 60.0);
+    let pos = pos2(300., 250.);
+    view.frame(vec![Event::PointerMoved(pos)]);
+    let start = view.game.cam.pos;
+    view.frame(vec![key(Key::W, true)]);
+    let step = view.game.cam.pos.distance(start);
+    for _ in 1..240 {
+        view.frame(vec![]);
+    }
+    let distance = view.game.cam.pos.distance(start);
+    assert!(
+        (distance - 240.0 * step).abs() < 0.01 && step < 1.0,
+        "first step {step}, distance after four seconds {distance}"
+    );
+    let right = |pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Secondary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    view.frame(vec![key(Key::W, false), right(true)]);
+    let before = view.game.cam.clone();
+    view.frame(vec![wheel(-100.)]);
+    assert_eq!(view.game.cam.pos, before.pos);
+    assert_eq!(view.game.cam.focus, before.focus);
+    view.frame(vec![right(false), key(Key::W, true)]);
+    let slow = view.game.cam.pos.distance(before.pos);
+    assert!(slow > 0.0 && slow < step);
+    view.frame(vec![
+        key(Key::W, false),
+        right(true),
+        wheel(100.),
+        right(false),
+    ]);
+    let pos = view.game.cam.pos;
+    view.frame(vec![key(Key::W, true)]);
+    assert!((view.game.cam.pos.distance(pos) - step).abs() < 0.001);
+}
+
+#[test]
+fn wheel_and_mouse_look_are_fine_enough_for_a_small_model() {
+    let mut view = View::new(DocKind::Model);
+    view.frame(vec![Event::PointerMoved(pos2(300., 250.))]);
+    let before = view.game.cam.clone();
+    view.frame(vec![wheel(100.)]);
+    let ratio = view.game.cam.focus_distance() / before.focus_distance();
+    assert!(
+        (0.85..1.0).contains(&ratio),
+        "one scroll left {ratio} of the distance"
+    );
+    view.frame(vec![wheel(-100.)]);
+    assert!(view.game.cam.pos.distance(before.pos) < 0.001);
+    view.drag(PointerButton::Secondary);
+    let angle = (view.game.cam.yaw - before.yaw).to_degrees().abs();
+    assert!((8.0..16.0).contains(&angle), "90 px turned {angle} degrees");
+}
+
+#[test]
+fn scrolling_a_large_place_keeps_small_steps_even_with_an_off_axis_focus() {
+    let mut view = View::new(DocKind::Place);
+    view.frame(vec![Event::PointerMoved(pos2(300., 250.))]);
+    let cam = &mut view.game.cam;
+    cam.focus = cam.pos + cam.forward() * 800.0 + cam.right() * 150.0;
+    let start = cam.pos;
+    let forward = cam.forward();
+    view.frame(vec![wheel(100.)]);
+    let movement = view.game.cam.pos - start;
+    assert!((movement - forward * 4.0).length() < 0.001, "{movement:?}");
+    for _ in 0..4 {
+        view.frame(vec![wheel(-25.)]);
+    }
+    assert!(view.game.cam.pos.distance(start) < 0.001);
+}

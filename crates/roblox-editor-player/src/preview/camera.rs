@@ -1,16 +1,17 @@
 //! The editor normally supplies camera controls outside Play. The standalone
 //! preview has no editor and an isolated model has no avatar or PlayerModule.
-use crate::{game::Game, game_view::wheel_notches};
+use crate::game::Game;
 use egui::{PointerButton, Response, Vec2};
 use glam::{Mat3, Vec3};
 use rbx_dom_weak::{types::Variant, ustr};
 use roblox_editor_core::{
     doc::DocKind,
     math::{v3, Xform},
+    mech,
     time::Instant,
 };
 use roblox_editor_engine::runtime::Side;
-use roblox_editor_render::camera::{fly_boost_at, CameraMode, CameraPrefs};
+use roblox_editor_render::camera::{CameraMode, CameraPrefs};
 
 impl Game {
     /// A live place keeps its own PlayerModule and input handling. Model
@@ -20,19 +21,51 @@ impl Game {
             || (kind == DocKind::Model
                 && self.play_game_input()
                 && self.play.as_ref().is_some_and(|s| !s.camera_scriptable));
-        if !navigate {
-            self.preview_fly_held = 0.0;
-        }
         self.draw_player_viewport(ui, started, navigate);
         self.request_preview_assets(ui.ctx());
     }
+}
+
+/// The web host forwards DOM wheel units directly. Preserve fractional
+/// trackpad input and leave the game's wheel conversion alone.
+fn wheel_notches(input: &egui::InputState) -> (f32, f32) {
+    use egui::{Event, MouseWheelUnit};
+    let (mut zoom, mut speed) = (0.0, 0.0);
+    // The worker may receive press, scroll and release in a single frame.
+    // Walk backwards from the final button state to classify each scroll.
+    let mut right = input.pointer.secondary_down();
+    for event in input.raw.events.iter().rev() {
+        match event {
+            Event::PointerButton {
+                button: PointerButton::Secondary,
+                pressed,
+                ..
+            } => right = !pressed,
+            Event::MouseWheel { unit, delta, .. } if delta.y.is_finite() && delta.y != 0.0 => {
+                let steps = match unit {
+                    MouseWheelUnit::Point => delta.y / mech::PREVIEW_WHEEL_POINTS,
+                    MouseWheelUnit::Line if cfg!(target_arch = "wasm32") => {
+                        delta.y / mech::PREVIEW_WHEEL_LINES
+                    }
+                    MouseWheelUnit::Line => delta.y,
+                    MouseWheelUnit::Page => delta.y.signum(),
+                };
+                if right {
+                    speed += steps;
+                } else {
+                    zoom += steps;
+                }
+            }
+            _ => {}
+        }
+    }
+    (zoom, speed)
 }
 
 pub(crate) fn update(game: &mut Game, response: &Response) {
     let ctx = &response.ctx;
     let (focused, modifiers, dt) = ctx.input(|i| (i.focused, i.modifiers, i.stable_dt.min(0.1)));
     if !focused || game.any_menu_open() || (game.is_playing() && game.gui.pointer_over_sink()) {
-        game.preview_fly_held = 0.0;
         return;
     }
 
@@ -46,15 +79,11 @@ pub(crate) fn update(game: &mut Game, response: &Response) {
         game.phys.fly_direction()
     };
     let dt = game.fixed_dt.unwrap_or(dt);
-    let boost = fly_boost_at(game.preview_fly_held);
-    game.preview_fly_held = if direction == Vec3::ZERO {
-        0.0
-    } else if modifiers.shift {
-        (game.preview_fly_held - dt * 4.0).max(0.0)
-    } else {
-        game.preview_fly_held + dt
+    let prefs = CameraPrefs {
+        fly_speed: mech::PREVIEW_FLY_SPEED,
+        look_sensitivity: mech::PREVIEW_LOOK_DEG_PER_PX / mech::LOOK_DEG_PER_PX,
+        ..CameraPrefs::default()
     };
-    let prefs = CameraPrefs::default();
     let touch = ctx.input(|i| i.multi_touch());
     let gesture = touch.filter(|g| response.rect.contains(g.start_pos));
     let mut pan = Vec2::ZERO;
@@ -73,7 +102,14 @@ pub(crate) fn update(game: &mut Game, response: &Response) {
             drag = response.drag_delta();
         }
         if response.hovered() {
-            wheel = wheel_notches(ctx);
+            let (notches, speed) = ctx.input(wheel_notches);
+            wheel = notches;
+            if speed != 0.0 {
+                let limit = mech::PREVIEW_SPEED_LIMIT;
+                game.preview_fly_scale = (game.preview_fly_scale
+                    * mech::PREVIEW_SPEED_STEP.powf(speed))
+                .clamp(limit.recip(), limit);
+            }
         }
     }
     if direction == Vec3::ZERO
@@ -113,8 +149,21 @@ pub(crate) fn update(game: &mut Game, response: &Response) {
     if zoom != 1.0 {
         camera.orbit_zoom(zoom);
     }
-    camera.orbit_wheel(wheel, modifiers.shift, &prefs);
-    camera.fly(direction, dt, modifiers.shift, boost, &prefs);
+    if wheel != 0.0 {
+        let steps = if modifiers.shift {
+            wheel * prefs.shift_speed
+        } else {
+            wheel
+        };
+        camera.preview_wheel(steps);
+    }
+    camera.fly(
+        direction,
+        dt,
+        modifiers.shift,
+        game.preview_fly_scale,
+        &prefs,
+    );
     let position = Xform {
         pos: camera.pos,
         rot: Mat3::from_cols(camera.right(), camera.up(), -camera.forward()),
