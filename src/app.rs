@@ -7469,7 +7469,7 @@ impl Editor {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn harness_inject(&mut self, raw: &mut egui::RawInput) {
         let mut input = std::mem::take(&mut self.harness.run.input);
-        input.inject(self.game.viewport_rect, self.game.device.as_ref().map_or(1.0, |v| v.k), self.game.lock_center_held(), self.harness.run.now(), raw, |name, raw| {
+        input.inject(self.game.viewport_rect, self.game.device.as_ref().map_or(1.0, |v| v.k), self.game.gui_pos_to_window(egui::Pos2::ZERO), self.game.lock_center_held(), self.harness.run.now(), raw, |name, raw| {
             if self.plugin_widget_action(&name, raw) {
                 // plugin-widget:PLUGIN/WIDGET:CMD
             } else if self.harness_pointer(&name, raw) {

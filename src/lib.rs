@@ -288,6 +288,7 @@ usage: Roblox editor [FILE] [--demo] [--play] [--screenshot OUT.png] [--self-tes
   --type TEXT@S        type TEXT at S seconds (into a focused TextBox)
   --rdrag DX,DY@S      right-drag over the 3D view by DX,DY pixels
   --rhold S:HOLD       hold the right mouse button from S seconds for HOLD seconds
+  --touch X,Y[>X2,Y2]@S[:HOLD]  one finger per command, in GUI points
   --ldrag X1,Y1>X2,Y2@S  left-drag in the 3D view between view positions
   --lhold X,Y@S:HOLD   press the left button at X,Y at S seconds, let go HOLD seconds later
   --click X,Y@S        click the 3D view at X,Y (pixels) S seconds after start
@@ -1021,6 +1022,13 @@ pub fn run() -> eframe::Result<()> {
                 match v.rsplit_once('@').and_then(|(n, at)| Some((at.trim().parse::<f32>().ok()?, n.trim().to_string()))) {
                     Some((at, name)) => actions.push((at, app::HarnessAction::UiAction(name))),
                     None => eprintln!("--action: can't read {v:?} (NAME@SECONDS)"),
+                }
+            }
+            "--touch" => {
+                let v = args.next().unwrap_or_default();
+                match app::HarnessAction::parse_touch(&v, actions.len() as u64 + 1) {
+                    Some(list) => actions.extend(list),
+                    None => eprintln!("--touch: can't read {v:?} (X,Y[>X2,Y2]@SECONDS[:HOLD])"),
                 }
             }
             "--ldrag" => {

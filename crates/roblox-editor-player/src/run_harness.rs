@@ -482,6 +482,8 @@ pub enum HarnessAction {
     /// going down / up.
     PointerAt(f32, f32),
     LeftButton(f32, f32, bool),
+    /// A distinct device contact, kept separate from the desktop mouse.
+    Touch(u64, egui::TouchPhase, f32, f32),
     /// `--luau server|client FILE@S`: run Luau on that side of Play.
     Luau(bool, String),
     /// `--luau client:N FILE@S`: run Luau on a specific simulated client (1-based).
@@ -634,6 +636,41 @@ impl HarnessAction {
         Some((at.trim().parse().ok()?, HarnessAction::Text(text.to_string())))
     }
 
+    /// `--touch X,Y[>X2,Y2]@S[:HOLD]`. Each command owns one finger until release.
+    /// Use the same ten travel samples as --ldrag. An explicit hold deflects the
+    /// stick early, then keeps the contact at its destination for the remaining time.
+    pub fn parse_touch(s: &str, id: u64) -> Option<Vec<(f32, HarnessAction)>> {
+        use egui::TouchPhase::{Start, Move, End};
+        let number = |s: &str| s.trim().parse::<f32>().ok().filter(|x| x.is_finite() && *x >= 0.0);
+        let xy = |s: &str| {
+            let (x, y) = s.split_once(',')?;
+            Some((number(x)?, number(y)?))
+        };
+        let (path, time) = s.split_once('@')?;
+        let (at, hold) = if let Some((at, hold)) = time.split_once(':') {
+            (number(at)?, Some(number(hold)?))
+        } else {
+            (number(time)?, None)
+        };
+        let (start, end) = match path.split_once('>') {
+            Some((a, b)) => (xy(a)?, Some(xy(b)?)),
+            None => (xy(path)?, None),
+        };
+        let (x, y) = start;
+        let mut events = vec![(at, Self::Touch(id, Start, x, y))];
+        if let Some((tx, ty)) = end {
+            let travel = hold.map_or(0.5, |h| (h / 2.0).min(0.1));
+            for k in 1..=10 {
+                let f = k as f32 / 10.0;
+                events.push((at + travel * f, Self::Touch(id, Move, x + (tx - x) * f, y + (ty - y) * f)));
+            }
+        }
+        let (tx, ty) = end.unwrap_or(start);
+        let duration = hold.unwrap_or(if end.is_some() { 0.6 } else { 0.05 });
+        events.push((at + duration, Self::Touch(id, End, tx, ty)));
+        Some(events)
+    }
+
     /// `--ldrag X1,Y1>X2,Y2@S`: left-drag in the 3D view (view coordinates):
     /// press at S, move in 10 steps over 0.5 s, let go at S + 0.6.
     /// `--lhold X,Y@S:HOLD`: the left button pressed at X,Y at S, let go at S + HOLD
@@ -715,7 +752,7 @@ impl HarnessInput {
     /// Timed harness input, injected like real events.
     /// `view_scale`: window points per view unit (a simulated device's
     /// scale: --click X,Y are then the device screen's points).
-    pub fn inject(&mut self, view: egui::Rect, view_scale: f32, locked: bool, now: Option<f32>, raw: &mut egui::RawInput, mut ui_action: impl FnMut(String, &mut egui::RawInput)) {
+    pub fn inject(&mut self, view: egui::Rect, view_scale: f32, touch_origin: egui::Pos2, locked: bool, now: Option<f32>, raw: &mut egui::RawInput, mut ui_action: impl FnMut(String, &mut egui::RawInput)) {
         let Some(t) = now else { return };
         // No 3D view yet (the start page): clicks are window coordinates.
         let vp = if view.is_finite() {
@@ -827,6 +864,17 @@ impl HarnessInput {
                         button: egui::PointerButton::Secondary,
                         pressed,
                         modifiers: egui::Modifiers::NONE,
+                    });
+                }
+                HarnessAction::Touch(id, phase, x, y) => {
+                    // Use GuiObject.AbsolutePosition coordinates. Roblox's GUI origin
+                    // already accounts for the top bar and the device safe area.
+                    raw.events.push(egui::Event::Touch {
+                        device_id: egui::TouchDeviceId(1),
+                        id: egui::TouchId(id),
+                        phase,
+                        pos: touch_origin + egui::vec2(x, y) * view_scale,
+                        force: None,
                     });
                 }
                 HarnessAction::PointerAt(x, y) => {
@@ -985,7 +1033,25 @@ pub fn frame_grid(dt: f32) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::resolve_show_core_gui;
+    use super::{resolve_show_core_gui, HarnessAction};
+
+    #[test]
+    fn simultaneous_touch_contacts_keep_ids_and_release_positions() {
+        use egui::TouchPhase::{Start, Move, End};
+        let stick = HarnessAction::parse_touch("100,295>100,125@1:4.7", 1).unwrap();
+        let jump = HarnessAction::parse_touch("689,276@1.6:3.9", 2).unwrap();
+        assert!(matches!(stick[0].1, HarnessAction::Touch(1, Start, 100., 295.)));
+        assert!(matches!(stick[10].1, HarnessAction::Touch(1, Move, 100., 125.)));
+        assert!(matches!(jump[0].1, HarnessAction::Touch(2, Start, 689., 276.)));
+        assert!(matches!(jump[1].1, HarnessAction::Touch(2, End, 689., 276.)));
+        assert!(matches!(stick[11].1, HarnessAction::Touch(1, End, 100., 125.)));
+        assert!(stick[10].0 < jump[0].0 && jump[1].0 < stick[11].0);
+        assert_eq!(jump[1].0, 5.5);
+        assert_eq!(stick[11].0, 5.7);
+        for bad in ["1,2@NaN","0,1@2:-3","2,3>@1","0,0@1:inf"] {
+            assert!(HarnessAction::parse_touch(bad, 3).is_none());
+        }
+    }
 
     #[test]
     fn show_core_gui_defaults_off_in_headless_and_honors_overrides() {

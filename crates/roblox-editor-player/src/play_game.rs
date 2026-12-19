@@ -4684,7 +4684,8 @@ impl Game {
         }).collect()
     }
 
-    pub(crate) fn gui_pos_to_window(&self, gpos: egui::Pos2) -> egui::Pos2 {
+    /// Convert a Roblox GUI point to the current window, including device and top bar insets.
+    pub fn gui_pos_to_window(&self, gpos: egui::Pos2) -> egui::Pos2 {
         let vx = gpos.x;
         let vy = gpos.y + mech::GUI_TOP_INSET;
         match &self.device {

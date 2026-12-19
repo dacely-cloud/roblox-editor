@@ -242,7 +242,7 @@ impl eframe::App for PlayerApp {
 
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         let now = self.run.now();
-        self.run.input.inject(self.game.viewport_rect, self.game.device.as_ref().map_or(1.0, |v| v.k), self.game.lock_center_held(), now, raw, |_, _| {});
+        self.run.input.inject(self.game.viewport_rect, self.game.device.as_ref().map_or(1.0, |v| v.k), self.game.gui_pos_to_window(egui::Pos2::ZERO), self.game.lock_center_held(), now, raw, |_, _| {});
         // The open profiler takes Esc before the game's menu sees it.
         self.profiler.raw_input(raw, &self.game);
         if self.game.play_game_input() && ctx.memory(|m| m.focused().is_none()) {
@@ -383,6 +383,13 @@ pub fn run() -> eframe::Result<()> {
                         actions.push((at + hold, HarnessAction::Shift(false)));
                     }
                     None => eprintln!("--shift: can't read {v:?} (SECONDS:HOLD)"),
+                }
+            }
+            "--touch" => {
+                let v = args.next().unwrap_or_default();
+                match HarnessAction::parse_touch(&v, actions.len() as u64 + 1) {
+                    Some(list) => actions.extend(list),
+                    None => eprintln!("--touch: can't read {v:?} (X,Y[>X2,Y2]@SECONDS[:HOLD])"),
                 }
             }
             "--ldrag" => {

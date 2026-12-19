@@ -73,6 +73,13 @@ roblox-editor place.rbxl --play --from-play --shots 5 --screenshot t.png \
 # --ldrag alt+X1,Y1>X2,Y2@S / alt+shift+… pinches / pans with two fingers:
 roblox-editor place.rbxl --play-only --window 1914x718 --device iphone_14 --portrait \
   --action device:xbox@8 --screenshot d.png --shot-after 10
+# Independent fingers in GuiObject.AbsolutePosition coordinates. Hold includes travel. A tap defaults
+# to 0.05s, a drag to 0.6s. Explicit holds travel in the first 0.1s or half
+# the hold, whichever is shorter. These are harness timings, not device physics.
+# Each contact follows https://create.roblox.com/docs/reference/engine/classes/UserInputService#TouchStarted
+# through TouchMoved and TouchEnded with the same InputObject.
+roblox-editor place.rbxl --play-only --device iphone_14 --window 750x390 \
+  --touch '100,295>100,125@1:4.7' --touch '689,276@1.6:3.9' --seconds 6
 # A Roblox client at a device pixel scale (a HiDPI display, headless only):
 # the GUI lays out in the 1200x900 logical view (--click positions too) and
 # draws 1.5 device px per px, so the shots are 1800x1350. Text sizes, line
