@@ -284,7 +284,7 @@ pub fn add_assets(game: &mut Game, count: usize, bytes: &[u8]) -> Result<(), Err
         return Ok(());
     }
     // The host supplies a pinned Studio rig before Play. Validate the entire
-    // record independently of ordinary asset IDs and never mount script files.
+    // record independently of ordinary asset IDs before mounting stock scripts.
     if count == 1 && bytes.starts_with(AVATAR_RECORD) {
         if bytes.len() < 12 || word(bytes, 8) != bytes.len() - 12
             || !roblox_editor_core::studio_vfs::install_avatar(&bytes[12..])

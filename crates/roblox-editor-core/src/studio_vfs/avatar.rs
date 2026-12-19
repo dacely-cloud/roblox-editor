@@ -1,6 +1,5 @@
-//! Isolated players accept only the stock rig files from a pinned Studio release.
-//! Keep this mount independent of the full Studio bundle. In particular it must
-//! never imply that PlayerScripts, CoreScripts or local filesystem paths exist.
+//! Isolated players accept pinned Studio player and character scripts alongside
+//! the rig. The host downloads the files. A rig alone never implies scripts exist.
 
 use std::io::Read;
 use std::sync::{Arc, OnceLock};
@@ -73,11 +72,58 @@ fn decode(mut bytes: &[u8]) -> Option<Vec<Arc<Vec<u8>>>> {
     bytes.is_empty().then_some(files)
 }
 
-/// Mount the host-supplied templates atomically, once per isolated player.
+// Tails of the two Studio ZIPs in version-9b2d1d8c74404035 starting at
+// scripts/humanoidAnimatePlayEmote.rbxm and PlayerScripts/CameraScript.rbxp.
+// Include their original central directories. Blank padding restores ZIP
+// offsets without transporting unrelated Studio files into the sandbox.
+const CHARACTER_BYTES: usize = 256_279;
+const SCRIPT_BYTES: usize = CHARACTER_BYTES + 690_022;
+const SCRIPT_HASH: &str = "269e67d513dcf0e3bdd43d633bfdd33aff45acdf2fa00df6e5e6d2649d9ed2df";
+
+fn mount_scripts(bytes: &[u8]) -> bool {
+    use sha2::{Digest, Sha256};
+    if bytes.len() != SCRIPT_BYTES || format!("{:x}", Sha256::digest(bytes)) != SCRIPT_HASH {
+        return false;
+    }
+    let (character, player) = bytes.split_at(CHARACTER_BYTES);
+    let mut archive = vec![0; 2_976_055];
+    archive.extend_from_slice(player);
+    if !matches!(
+        super::install_zip_entries(&archive, "ExtraContent/scripts", |name| {
+            name.starts_with("PlayerScripts/")
+                && !name.starts_with("PlayerScripts/StarterPlayerScripts_old/")
+        }),
+        Ok(1..)
+    ) {
+        return false;
+    }
+    archive.truncate(220_743);
+    archive.extend_from_slice(character);
+    matches!(
+        super::install_zip_entries(&archive, "content/avatar", |name| {
+            name.starts_with("scripts/")
+        }),
+        Ok(1..)
+    )
+}
+
+/// Accept only verified host snapshots. No file names or IDs come from the game.
 pub fn install_avatar(bytes: &[u8]) -> bool {
-    crate::offline::enabled()
-        && !avatar_installed()
-        && decode(bytes).is_some_and(|files| AVATAR.set(files).is_ok())
+    if !crate::offline::enabled() || avatar_installed() {
+        return false;
+    }
+    let (rig, scripts) = bytes.split_at(if bytes.len() >= SCRIPT_BYTES {
+        bytes.len() - SCRIPT_BYTES
+    } else {
+        bytes.len()
+    });
+    if rig.is_empty() {
+        return mount_scripts(scripts);
+    }
+    let Some(files) = decode(rig) else {
+        return false;
+    };
+    (scripts.is_empty() || mount_scripts(scripts)) && AVATAR.set(files).is_ok()
 }
 
 /// Only a VM host with an explicit isolated cache may supply a local snapshot.
@@ -112,6 +158,8 @@ mod tests {
 
     #[test]
     fn only_exact_pinned_members_are_accepted() {
+        assert!(!mount_scripts(&vec![0; SCRIPT_BYTES]));
+        assert!(!mount_scripts(&[]));
         assert_eq!(MEMBERS[..4].iter().map(|m| m.1).sum::<usize>(), RIG_BYTES);
         assert_eq!(MEMBERS.iter().map(|m| m.1).sum::<usize>(), WITH_FACE);
         for size in [0, RIG_BYTES - 1, RIG_BYTES, WITH_FACE, WITH_FACE + 1] {

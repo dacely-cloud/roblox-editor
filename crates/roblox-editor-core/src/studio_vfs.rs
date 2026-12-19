@@ -493,7 +493,7 @@ pub fn read_studio(rel: &str) -> Option<Arc<Vec<u8>>> {
         return avatar::read(rel);
     }
     let b = BUNDLE.read().ok()?;
-    b.files.get(&norm(rel)).cloned()
+    b.files.get(&norm(rel)).cloned().or_else(|| avatar::read(rel))
 }
 
 pub fn read_studio_text(rel: &str) -> Option<String> {
@@ -550,10 +550,10 @@ pub fn list_dir(rel: &str) -> Vec<(String, bool)> {
 
 /// Resolves an `rbxasset://` or `rbxlocaltheme://` URI against the loaded bundle.
 pub fn read_uri(id: &str) -> Option<Arc<Vec<u8>>> {
+    if avatar_installed() && id.trim().eq_ignore_ascii_case("rbxasset://textures/face.png") {
+        return avatar::read("content/textures/face.png");
+    }
     if !is_loaded() {
-        if avatar_installed() && id.trim().eq_ignore_ascii_case("rbxasset://textures/face.png") {
-            return avatar::read("content/textures/face.png");
-        }
         return None;
     }
     let b = BUNDLE.read().ok()?;
