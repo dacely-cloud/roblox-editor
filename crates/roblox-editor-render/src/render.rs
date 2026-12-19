@@ -1222,16 +1222,16 @@ mod gpu_tests {
         }
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let mut r = Renderer::with_caps(&device, &queue, &caps);
-        // Simulate a tight 1 MiB part-texture budget: 512x512 (~1.33 MiB with mips)
-        // hits the budget after one upload, and subsequent uploads must return
-        // the valid white fallback slot (0) with zero validation errors.
+        // A full 512² colour chain would exceed this budget alone.
         r.texture_vram_budget = 1024 * 1024;
         let rgba = vec![180u8; 512 * 512 * 4];
         let first = r.add_texture(&device, &queue, 512, 512, &rgba);
         assert!(first > 0);
-        assert!(r.texture_vram_bytes >= r.texture_vram_budget);
-        let fallback = r.add_texture(&device, &queue, 512, 512, &rgba);
-        assert_eq!(fallback, 0, "over-budget upload must fall back to valid slot 0");
+        let next = r.add_texture(&device, &queue, 512, 512, &rgba);
+        assert!(next > first);
+        assert!(r.texture_vram_bytes <= r.texture_vram_budget);
+        r.texture_vram_budget = r.texture_vram_bytes;
+        assert_eq!(r.add_texture(&device, &queue, 512, 512, &rgba), 0);
         assert!(pollster::block_on(scope.pop()).is_none());
     }
 
@@ -6963,10 +6963,17 @@ impl Renderer {
     ) -> u32 {
         let reuse = REUSE_TEXTURE_SLOT.with(|c| c.take());
         let fallback_slot = reuse.filter(|&i| (i as usize) < self.textures.len()).unwrap_or(0);
-        // Never allocate past the soft part-texture VRAM budget (except slot 0,
-        // the 1×1 white fallback made during init). Under an earlier OOM we
-        // compact resolution instead of refusing every remaining texture.
-        if !self.textures.is_empty() && self.texture_vram_bytes >= self.texture_vram_budget {
+        // A replacement releases its previous resident bytes. Charge the new
+        // set as a whole before allocating any of its three textures.
+        let old = reuse.and_then(|i| self.texture_slot_bytes.get(i as usize)).copied().unwrap_or(0);
+        let available = self.texture_vram_budget.saturating_sub(self.texture_vram_bytes.saturating_sub(old));
+        let surface_size = surface.map_or((1, 1), |(w, h, _)| (w, h));
+        let mask_size = mask.map(|(w, h, _)| (w, h));
+        let max_dim = surface_upload_limit(
+            self.texture_max_dim().min(device.limits().max_texture_dimension_2d),
+            available, (width, height), surface_size, mask_size,
+        );
+        if !self.textures.is_empty() && available < (if mask.is_some() { 12 } else { 8 }) {
             if !self.texture_budget_warned {
                 self.texture_budget_warned = true;
                 log::warn!(
@@ -6978,7 +6985,6 @@ impl Renderer {
             }
             return fallback_slot;
         }
-        let max_dim = self.texture_max_dim();
         let (sw0, sh0, sp) = surface.unwrap_or((1, 1, &[128, 128, 255, 0]));
         let (sw0, sh0) = (sw0.max(1), sh0.max(1));
         let s_full_levels = mip_levels(sw0, sh0);
@@ -14244,6 +14250,45 @@ thread_local! {
     static REUSE_TEXTURE_SLOT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
+/// Choose a common mip ceiling for colour, packed PBR and emission. In
+/// particular, a single 4096² colour + surface pair consumes 170.7 MiB
+/// with mips, exceeding the 96 MiB WebGL budget before the next material.
+/// Keep a fifth of the remaining space for subsequent uploads when possible.
+fn surface_upload_limit(
+    cap: u32,
+    available: usize,
+    color: (u32, u32),
+    surface: (u32, u32),
+    mask: Option<(u32, u32)>,
+) -> u32 {
+    fn bytes((w, h): (u32, u32), limit: u32, mips: bool) -> u64 {
+        let (mut w, mut h) = (w.max(1), h.max(1));
+        let mut total = 0u64;
+        loop {
+            if w.max(h) <= limit {
+                total = total.saturating_add((w as u64 * h as u64).saturating_mul(4));
+                if !mips || w.max(h) == 1 {
+                    return total;
+                }
+            }
+            w = (w / 2).max(1);
+            h = (h / 2).max(1);
+        }
+    }
+    let mut limit = cap.max(1);
+    let target = (available - available / 5) as u64;
+    while limit > 1 {
+        let required = bytes(color, limit, true)
+            .saturating_add(bytes(surface, limit, true))
+            .saturating_add(mask.map_or(0, |size| bytes(size, limit, false)));
+        if required <= target {
+            break;
+        }
+        limit /= 2;
+    }
+    limit
+}
+
 /// Drop top mip levels from a packed RGBA8 mip chain until both dimensions fit
 /// within `max_dim` (zero extra filtering work: the chain is already filtered).
 fn downscale_mip_chain(
@@ -14314,6 +14359,17 @@ fn downscale_rgba_once<'a>(
 #[cfg(test)]
 mod texture_budget_tests {
     use super::*;
+
+    #[test]
+    fn webgl_keeps_room_for_walls_after_a_large_surface() {
+        let hero = (4096, 4096);
+        let wall = (1024, 1024);
+        assert_eq!(surface_upload_limit(8192, 96 << 20, hero, hero, None), 2048);
+        assert_eq!(surface_upload_limit(8192, 53 << 20, wall, wall, None), 8192);
+        assert_eq!(surface_upload_limit(4096, 512 << 20, hero, hero, Some(hero)), 4096);
+        assert_eq!(surface_upload_limit(4096, 240 << 20, hero, hero, Some(hero)), 2048);
+        assert_eq!(surface_upload_limit(4096, 12, hero, hero, Some(hero)), 1);
+    }
 
     #[test]
     fn downscale_mip_chain_skips_top_levels() {
