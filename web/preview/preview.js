@@ -240,13 +240,14 @@ function simulationWorkerScript(glue) {
 
 function playerWorkerScript(glue) {
   const simulation = simulationWorkerScript(glue);
-  return [glue, relayedAudio, hardwareAdapter, compilePlayer, decodeWorkers, simulationBridge, playerWorker,
+  return [glue, relayedAudio, hardwareAdapter, compilePlayer, decodeWorkers, simulationBridge, installDepthFilters, playerWorker,
     `playerWorker(${JSON.stringify(simulation)});`].join('\n');
 }
 
 // Runs the player in this page, where loading a place holds it and any page that
 // shares its thread. Only for browsers that cannot draw from a worker.
 async function framePlayer(canvas, {bindings, wasm, simulation, decoder, decoders, desktop, touch, audio, on}) {
+  installDepthFilters();
   const {default: init, Preview, SimulationWorker} = await bindings();
   const module = await compilePlayer(wasm);
   await init({module_or_path: module});

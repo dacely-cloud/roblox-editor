@@ -140,9 +140,33 @@ function relayedAudio(post) {
   };
 }
 
+// Match the editor's WebGL2 depth texture setup in web/index.html. wgpu-hal
+// 30 leaves the default linear filters on depth textures used by texelFetch.
+// Without an explicit sampler the texture is incomplete and depth reads
+// return zero, so water and glass cover objects in front of them.
+function installDepthFilters() {
+  if (typeof WebGL2RenderingContext === 'undefined' || installDepthFilters.installed) return;
+  const gl = WebGL2RenderingContext.prototype;
+  const depth = new Set([gl.DEPTH_COMPONENT16, gl.DEPTH_COMPONENT24, gl.DEPTH_COMPONENT32F,
+    gl.DEPTH24_STENCIL8, gl.DEPTH32F_STENCIL8]);
+  for (const name of ['texStorage2D', 'texImage2D']) {
+    const allocate = gl[name];
+    gl[name] = function (...args) {
+      const result = allocate.apply(this, args);
+      if (depth.has(args[2])) {
+        this.texParameteri(args[0], this.TEXTURE_MIN_FILTER, this.NEAREST);
+        this.texParameteri(args[0], this.TEXTURE_MAG_FILTER, this.NEAREST);
+      }
+      return result;
+    };
+  }
+  installDepthFilters.installed = true;
+}
+
 // Runs the player on a canvas the page transfers. Every message has a type.
 // Those with an id are answered by a "done" message with the same id.
 function playerWorker(simulationScript) {
+  installDepthFilters();
   const post = (data, transfer = []) => self.postMessage(data, transfer);
   // The engine looks for the page's hooks on the window, and web_sys checks its class.
   self.window = self;
