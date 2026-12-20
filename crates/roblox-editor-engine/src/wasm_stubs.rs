@@ -135,25 +135,36 @@ pub mod audio {
     }
 
     /// Fast synchronous duration extraction for uncompressed PCM WAV (`RIFF....WAVE`).
-    fn wav_duration(bytes: &[u8]) -> Option<f64> {
-        if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+    // Web Audio plays the encoded file. Expose the same samples to Luau
+    // when Sound.PlaybackLoudness or a waveform reader requests PCM.
+    fn wav_chunks(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
+        if bytes.get(..4)? != b"RIFF" || bytes.get(8..12)? != b"WAVE" {
             return None;
         }
-        let mut pos = 12usize;
-        let mut byte_rate = 0u32;
-        let mut data_len = 0u32;
-        while pos + 8 <= bytes.len() {
-            let tag = &bytes[pos..pos + 4];
-            let sz = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().ok()?) as usize;
-            let body = pos + 8;
-            if tag == b"fmt " && body + 12 <= bytes.len() {
-                byte_rate = u32::from_le_bytes(bytes[body + 8..body + 12].try_into().ok()?);
-            } else if tag == b"data" {
-                data_len = sz as u32;
+        let mut chunks = &bytes[12..];
+        let mut format = None;
+        let mut data = None;
+        loop {
+            let tag = chunks.get(..4)?;
+            let size = u32::from_le_bytes(chunks.get(4..8)?.try_into().ok()?) as usize;
+            let body = &chunks[8..];
+            let chunk = body.get(..size)?;
+            if tag == b"fmt " && chunk.len() >= 16 {
+                format = Some(chunk);
+            } else if tag == b"data" && !chunk.is_empty() {
+                data = Some(chunk);
             }
-            pos = body.saturating_add(sz).saturating_add(sz & 1);
+            if let (Some(format), Some(data)) = (format, data) {
+                return Some((format, data));
+            }
+            chunks = body.get(size.checked_add(size & 1)?..)?;
         }
-        (byte_rate > 0 && data_len > 0).then(|| data_len as f64 / byte_rate as f64)
+    }
+
+    fn wav_duration(bytes: &[u8]) -> Option<f64> {
+        let (format, data) = wav_chunks(bytes)?;
+        let byte_rate = u32::from_le_bytes(format[8..12].try_into().ok()?);
+        (byte_rate > 0).then(|| data.len() as f64 / byte_rate as f64)
     }
 
     pub fn volume_gain(volume: f32) -> f32 {
@@ -183,8 +194,24 @@ pub mod audio {
         let _ = call("setStudioMain", &[JsValue::from_f64(v.clamp(0.0, 10.0) as f64)]);
     }
 
-    pub fn decode_pcm(_bytes: &Arc<Vec<u8>>) -> Result<Pcm, String> {
-        Err("raw PCM graph decoding not enabled on wasm32".into())
+    pub fn decode_pcm(bytes: &Arc<Vec<u8>>) -> Result<Pcm, String> {
+        let (format, data) = wav_chunks(bytes).ok_or("expected a WAV file")?;
+        let rate = u32::from_le_bytes(format[4..8].try_into().unwrap());
+        let channels = u16::from_le_bytes([format[2], format[3]]) as usize;
+        let width = channels * 2;
+        if format[..2] != [1, 0] || format[14..16] != [16, 0] || rate == 0
+            || width == 0 || data.len() % width != 0
+            || u16::from_le_bytes([format[12], format[13]]) as usize != width
+        {
+            return Err("expected 16-bit PCM WAV".into());
+        }
+        let mut chans = vec![Vec::with_capacity(data.len() / width); channels];
+        for frame in data.chunks_exact(width) {
+            for (chan, sample) in chans.iter_mut().zip(frame.chunks_exact(2)) {
+                chan.push(i16::from_le_bytes([sample[0], sample[1]]) as f32 / 32768.0);
+            }
+        }
+        Ok(Pcm { rate, chans })
     }
 
     pub fn probe_duration_secs(bytes: &Arc<Vec<u8>>) -> Result<f64, String> {

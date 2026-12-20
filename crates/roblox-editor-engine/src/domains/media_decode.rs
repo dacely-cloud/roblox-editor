@@ -110,8 +110,15 @@ fn probe_jobs() -> &'static std::sync::mpsc::Sender<ProbeJob> {
 pub(super) fn decode(id: &str, bytes: Arc<Vec<u8>>, eager: bool) -> Got {
     #[cfg(target_arch = "wasm32")]
     {
-        let _ = (id, bytes, eager);
-        return Got::Failed("audio decoding not yet enabled on wasm32".into());
+        let _ = eager;
+        return match crate::audio::decode_pcm(&bytes) {
+            Ok(p) => {
+                let pcm = Arc::new(p);
+                pcm_store(id, pcm.clone());
+                Got::Ready(pcm)
+            }
+            Err(e) => Got::Failed(e),
+        };
     }
     #[cfg(not(target_arch = "wasm32"))]
     {

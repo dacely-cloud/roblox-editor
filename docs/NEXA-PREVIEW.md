@@ -185,8 +185,10 @@ Studio content take priority. For a missing cue the player synthesizes and
 caches an original mono PCM waveform locally. Its duration follows the
 built-in timeline, but its timbre differs from the Studio recording.
 The player includes no copies of those recordings and needs no CDN access.
-Check `PlaybackLoudness` during playback to distinguish decoded audio from
-a silent timing placeholder.
+The browser plays the files through Web Audio. After a user gesture enables
+playback, Luau can read [PlaybackLoudness](https://create.roblox.com/docs/reference/engine/classes/Sound#PlaybackLoudness)
+from the same 16-bit PCM WAV data. This sample reader does not decode
+compressed audio formats.
 
 ## Authorized asset previews
 
