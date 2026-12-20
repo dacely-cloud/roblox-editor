@@ -550,6 +550,16 @@ pub fn list_dir(rel: &str) -> Vec<(String, bool)> {
 
 /// Resolves an `rbxasset://` or `rbxlocaltheme://` URI against the loaded bundle.
 pub fn read_uri(id: &str) -> Option<Arc<Vec<u8>>> {
+    bundled_uri(id).or_else(|| {
+        if crate::offline::enabled() {
+            crate::character_audio::offline_sound(id.trim())
+        } else {
+            None
+        }
+    })
+}
+
+fn bundled_uri(id: &str) -> Option<Arc<Vec<u8>>> {
     if avatar_installed() && id.trim().eq_ignore_ascii_case("rbxasset://textures/face.png") {
         return avatar::read("content/textures/face.png");
     }

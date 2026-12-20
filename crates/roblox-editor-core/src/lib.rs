@@ -39,6 +39,7 @@ pub mod load_trace;
 pub mod log;
 pub mod studio_content;
 pub mod studio_vfs;
+mod character_audio;
 pub mod paths;
 pub mod platform;
 #[cfg(target_os = "ios")]

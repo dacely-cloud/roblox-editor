@@ -174,6 +174,20 @@ packs, Team Create, uploads, account services and publishing are unavailable.
 Use an authorized Studio connection for online operations. Roblox editor's
 [engine compatibility limits](ENGINE-GAPS.md) apply.
 
+## Character sounds
+
+The stock `RbxCharacterSounds` script selects the cues, sets playback speed
+and controls state transitions. Both offline players resolve its eight
+[local asset IDs](https://create.roblox.com/docs/projects/assets) through
+the usual [Sound](https://create.roblox.com/docs/reference/engine/classes/Sound)
+path. Running and climbing share the same loop. Bundled files and native
+Studio content take priority. For a missing cue the player synthesizes and
+caches an original mono PCM waveform locally. Its duration follows the
+built-in timeline, but its timbre differs from the Studio recording.
+The player includes no copies of those recordings and needs no CDN access.
+Check `PlaybackLoudness` during playback to distinguish decoded audio from
+a silent timing placeholder.
+
 ## Authorized asset previews
 
 An authorized host can preload the asset bytes available to the user. The
