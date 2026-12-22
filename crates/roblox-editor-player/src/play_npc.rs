@@ -758,7 +758,17 @@ impl Game {
             }
             let doc_root = roblox_editor_render::scene::xform_of(&self.doc, root);
             let seat = self.play.as_ref().and_then(|s| s.npcs.by_model.get(&model)?.seat.seat);
-            let hold = seat.and_then(|seat| Some((seat, self.seat_hold(seat)?)));
+            // Rigidly joined to a part outside it whose assembly it joins (a
+            // cart, whoever carries it, an Anchored part), it is held as in a
+            // seat (the player's: `weld_hold`).
+            let grounded = roblox_editor_engine::runtime::domains::world::part::with_graph(&self.doc, |g| g.grounded(&self.doc, root));
+            let hold = match seat {
+                Some(seat) => self.seat_hold(seat).map(|at| (seat, at)),
+                None => Self::joined_outside(&self.doc, model, root).and_then(|(part, frame)| {
+                    let at = roblox_editor_render::scene::xform_of(&self.doc, part)?;
+                    Some((part, roblox_editor_engine::ltypes::cf_mul(&at, &frame)))
+                }),
+            };
             // The body, at the parts' poses (only when it is built or its
             // parts may have changed).
             let posed = |doc: &Document, list: &[Ref]| -> Vec<(Ref, Xform)> {
@@ -798,6 +808,8 @@ impl Game {
                 }
                 if !s.physics.is_humanoid_articulated(model) {
                     s.physics.seat_humanoid(model, hold);
+                    // (a limb of its own Anchored)
+                    s.physics.anchor_humanoid(model, doc_root.filter(|_| grounded && hold.is_none()));
                 }
                 if let Some(ctl) = s.physics.humanoid_ctl(model) {
                     n.hum = ctl.hum.clone();
@@ -1819,6 +1831,82 @@ mod tests {
             for rig, s in _G.s do
                 assert(s.h:GetState() == Enum.HumanoidStateType.Freefall, rig .. s.h:GetState().Name)
                 assert(not (s.m:FindFirstChild("LeftUpperArm") or s.m["Left Arm"]).CanCollide, "and not out of it")
+            end
+        "#);
+    }
+
+    /// An NPC welded to something heavier, to an Anchored part or to
+    /// another character is part of that assembly.
+    #[test]
+    fn npcs_welded_to_other_assemblies_go_with_them() {
+        let mut game = Game::new(None);
+        game.start_play(RunMode::Run, &mut (), false, None);
+        let ctx = egui::Context::default();
+        let mut run = |frames: usize, src: &str| {
+            for _ in 0..frames {
+                game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+            }
+            assert_eq!(game.run_luau(Side::Server, src), None);
+        };
+        run(0, r#"
+            local rigs = { Enum.HumanoidRigType.R15, Enum.HumanoidRigType.R6 }
+            local function npc(at, rig)
+                local m = game:GetService("Players"):CreateHumanoidModelFromDescription(Instance.new("HumanoidDescription"), rig)
+                m.Parent = workspace
+                m:PivotTo(CFrame.new(at))
+                return m.HumanoidRootPart
+            end
+            local function part(at, size, anchored)
+                local p = Instance.new("Part")
+                p.Anchored, p.Size, p.CFrame, p.Parent = anchored, size, CFrame.new(at), workspace
+                return p
+            end
+            local function weld(a, b)
+                local w = Instance.new("WeldConstraint")
+                w.Part0, w.Part1, w.Parent = a, b, a
+            end
+            _G.pairs = {}
+            for i, rig in rigs do
+                for j, stand in { false, true } do
+                    local at = Vector3.new(4000 + i * 300, 500, j * 300)
+                    local cart = part(at, Vector3.new(12, 2, 12), false)
+                    local lv = Instance.new("LinearVelocity")
+                    lv.Attachment0, lv.MaxForce, lv.VectorVelocity = Instance.new("Attachment", cart), 1e9, Vector3.new(20, 0, 0)
+                    lv.Parent = cart
+                    local hrp = npc(at + Vector3.new(0, 5, 0), rig)
+                    hrp.Parent.Humanoid.PlatformStand = stand
+                    weld(cart, hrp)
+                    table.insert(_G.pairs, { "cart", cart, hrp, cart.CFrame:ToObjectSpace(hrp.CFrame) })
+                end
+                local at = Vector3.new(4000 + i * 300, 500, 900)
+                local post = part(at, Vector3.new(4, 1, 4), true)
+                local hung = npc(at + Vector3.new(0, 8, 0), rig)
+                weld(post, hung)
+                table.insert(_G.pairs, { "post", post, hung, post.CFrame:ToObjectSpace(hung.CFrame) })
+                part(at + Vector3.new(0, 0, 300), Vector3.new(200, 1, 200), true)
+                local carrier = npc(at + Vector3.new(0, 4, 300), rig)
+                local carried = npc(at + Vector3.new(0, 4, 297), rig)
+                carried.Parent.Humanoid.PlatformStand = true
+                for _, p in carried.Parent:GetDescendants() do
+                    if p:IsA("BasePart") then p.Massless = true end
+                end
+                weld(carrier, carried)
+                carrier.Parent.Humanoid:Move(Vector3.new(0, 0, 1))
+                table.insert(_G.pairs, { "carried", carrier, carried, carrier.CFrame:ToObjectSpace(carried.CFrame), carrier.Position })
+            end
+        "#);
+        run(120, r#"
+            for _, p in _G.pairs do
+                local off = (p[2].CFrame:ToObjectSpace(p[3].CFrame).Position - p[4].Position).Magnitude
+                assert(off < 0.1, p[1] .. " drifted " .. off)
+                assert(not p[5] or (p[2].Position - p[5]).Magnitude > 25, "the carrier walks")
+                p[2]:FindFirstChildOfClass("WeldConstraint"):Destroy()
+                p[6] = p[3].Position
+            end
+        "#);
+        run(30, r#"
+            for _, p in _G.pairs do
+                if p[1] == "post" then assert(p[6].Y - p[3].Position.Y > 2, "let go, it falls") end
             end
         "#);
     }

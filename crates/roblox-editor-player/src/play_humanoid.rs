@@ -1672,7 +1672,7 @@ impl Game {
     /// dragged down after it, and popped out of the roof when the weld went.
     /// (the part as this world has it, where it holds the root)
     pub(super) fn weld_hold(&self) -> Option<(Ref, Xform)> {
-        use roblox_editor_engine::ltypes::{cf_inv, cf_mul};
+        use roblox_editor_engine::ltypes::cf_mul;
         let s = self.play.as_ref()?;
         let ch = s.character.as_ref().filter(|c| !c.dead && c.seat.is_none())?;
         let (model, root) = (ch.model, ch.rig.root);
@@ -1684,13 +1684,26 @@ impl Game {
             .filter(|(cd, m, r)| cd.exists(*m) && cd.exists(*r));
         let (d, model_d, root_d) = client.unwrap_or((&self.doc, model, root));
         let to_world = |r: Ref| if client.is_some() { s.map.c2s.get(&r).copied() } else { Some(r) };
-        let mine = |r: Ref| d.is_ancestor(model_d, r);
+        if roblox_editor_engine::runtime::domains::world::part::with_graph(d, |g| g.grounded(d, root_d)) {
+            return None;
+        }
+        let (other, frame) = Self::joined_outside(d, model_d, root_d)?;
+        let other = to_world(other)?;
+        let at = roblox_editor_render::scene::xform_of(&self.doc, other)?;
+        Some((other, cf_mul(&at, &frame)))
+    }
+
+    /// The part outside `model` a rigid joint holds it by, when its
+    /// assembly's root is outside it, and its root in that part's frame.
+    pub(super) fn joined_outside(d: &Document, model: Ref, root: Ref) -> Option<(Ref, Xform)> {
+        use roblox_editor_engine::ltypes::{cf_inv, cf_mul};
+        let mine = |r: Ref| d.is_ancestor(model, r);
         let identity = Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY };
         let (part, other, frame) = roblox_editor_engine::runtime::domains::world::part::with_graph(d, |g| {
-            if g.grounded(d, root_d) || mine(g.root(d, root_d)) {
+            if mine(g.root(d, root)) {
                 return None;
             }
-            let members = g.assembly(root_d);
+            let members = g.assembly(root);
             members.iter().copied().filter(|p| mine(*p)).find_map(|p| {
                 g.joints_of(p).into_iter().find_map(|j| {
                     let ji = d.dom.get_by_ref(j)?;
@@ -1719,25 +1732,26 @@ impl Game {
                             let edge = cf_mul(&cf_mul(&c0, &t), &cf_inv(&c1));
                             if p0 == other { edge } else { cf_inv(&edge) }
                         }
-                        None => {
-                            let (po, pp) = (roblox_editor_render::scene::xform_of(d, other)?, roblox_editor_render::scene::xform_of(d, p)?);
-                            cf_mul(&cf_inv(&po), &pp)
-                        }
+                        None => match roblox_editor_engine::runtime::weld_offset(d, j) {
+                            Some(rel) => if a == other { rel } else { cf_inv(&rel) },
+                            None => {
+                                let (po, pp) = (roblox_editor_render::scene::xform_of(d, other)?, roblox_editor_render::scene::xform_of(d, p)?);
+                                cf_mul(&cf_inv(&po), &pp)
+                            }
+                        },
                     };
                     Some((p, other, frame))
                 })
             })
         })?;
         // The root from the joined part, as the character is posed.
-        let to_root = if part == root_d {
+        let to_root = if part == root {
             identity
         } else {
-            let (pp, rp) = (roblox_editor_render::scene::xform_of(d, part)?, roblox_editor_render::scene::xform_of(d, root_d)?);
+            let (pp, rp) = (roblox_editor_render::scene::xform_of(d, part)?, roblox_editor_render::scene::xform_of(d, root)?);
             cf_mul(&cf_inv(&pp), &rp)
         };
-        let other = to_world(other)?;
-        let at = roblox_editor_render::scene::xform_of(&self.doc, other)?;
-        Some((other, cf_mul(&cf_mul(&at, &frame), &to_root)))
+        Some((other, cf_mul(&frame, &to_root)))
     }
 
     /// Client-only `BasePart`s under the owning client's character model that

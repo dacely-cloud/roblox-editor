@@ -6905,7 +6905,7 @@ fn weld_snaps(d: &Document, subtree: &[Ref]) -> (Vec<(Ref, Xform)>, Vec<(Ref, Xf
 /// (saved: 3 enabled, 0 disabled; a weld that was never in the Workspace
 /// saves State 1 and an identity CFrame0, which holds nothing). A stored
 /// CFrame0 that isn't identity counts too (the live wire carries State 1).
-pub(crate) fn weld_offset(d: &Document, j: Ref) -> Option<Xform> {
+pub fn weld_offset(d: &Document, j: Ref) -> Option<Xform> {
     let i = d.dom.get_by_ref(j)?;
     let stored = match i.properties.get(&ustr("CFrame0")) {
         Some(Variant::CFrame(c)) => Some(Xform::from_cframe(c)),
