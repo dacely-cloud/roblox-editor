@@ -106,6 +106,9 @@ impl Pilot {
                 // A finger reports itself and stands in for the mouse, as in the page's own input.
                 if self.point != Some(at) {
                     self.queued.push(Event::PointerMoved(at));
+                    if touch && self.button && hold.button {
+                        self.touch(at, TouchPhase::Move);
+                    }
                 }
                 if self.button != hold.button {
                     self.press(at, hold.button, touch);
@@ -195,14 +198,18 @@ impl Pilot {
             modifiers: Modifiers::NONE,
         });
         if touch {
-            self.queued.push(Event::Touch {
-                device_id: egui::TouchDeviceId(0),
-                id: egui::TouchId(FINGER),
-                phase: if pressed { TouchPhase::Start } else { TouchPhase::End },
-                pos: at,
-                force: None,
-            });
+            self.touch(at, if pressed { TouchPhase::Start } else { TouchPhase::End });
         }
+    }
+
+    fn touch(&mut self, pos: Pos2, phase: TouchPhase) {
+        self.queued.push(Event::Touch {
+            device_id: egui::TouchDeviceId(0),
+            id: egui::TouchId(FINGER),
+            phase,
+            pos,
+            force: None,
+        });
     }
 
     fn lift(&mut self, touch: bool) {
@@ -261,6 +268,27 @@ mod tests {
         assert!(pilot.merge(&mut raw, false));
         assert!(!pilot.active());
         assert_eq!(keys(&raw), [(Key::W, false), (Key::W, true)]);
+    }
+
+    #[test]
+    fn a_held_finger_drags() {
+        let phases = |touch: bool| {
+            let mut pilot = Pilot::default();
+            let mut raw = egui::RawInput::default();
+            for hold in [r#"{"point":[5,50],"button":true}"#, r#"{"point":[5,20],"button":true}"#, r#"{"point":[5,20]}"#] {
+                pilot.steer(hold, touch).unwrap();
+            }
+            pilot.merge(&mut raw, touch);
+            raw.events
+                .iter()
+                .filter_map(|event| match event {
+                    Event::Touch { phase, pos, .. } => Some((*phase, pos.y)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(phases(true), [(TouchPhase::Start, 50.0), (TouchPhase::Move, 20.0), (TouchPhase::End, 20.0)]);
+        assert!(phases(false).is_empty());
     }
 
     #[test]

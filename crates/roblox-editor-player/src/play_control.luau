@@ -660,6 +660,36 @@ local function onTop(thing)
 	end
 end
 
+-- Where one stands on top of a thing: of a model, its highest part that has room for a character.
+local function summit(thing)
+	if not thing:IsA("Model") then return thing end
+	local best, height, room
+	for _, part in thing:GetDescendants() do
+		if part:IsA("BasePart") and part.CanCollide then
+			local span = extent(part.CFrame, part.Size)
+			local top, wide = part.Position.Y + span.Y / 2, math.min(span.X, span.Z)
+			if wide >= 1.5 and (not best or top > height + 0.5 or (top > height - 0.5 and wide > room)) then
+				best, height, room = part, top, wide
+			end
+		end
+	end
+	return best or thing
+end
+
+-- Steps in from the edge it landed on, and tells whether the character stays up there.
+local function stays(thing)
+	local there = onTop(thing)
+	local memory, left = {}, 0.6
+	while left > 0 do
+		local root = alive()
+		local inward = flat(bounds(thing).Position - root.Position)
+		if inward.Magnitude < 1 then break end
+		left -= frame({ keys = walkKeys(inward, memory) })
+	end
+	rest(0.3)
+	return there(alive())
+end
+
 -- Runs straight at a platform and jumps at the edge or the obstacle before it.
 local function leapOnto(thing)
 	local there = onTop(thing)
@@ -826,19 +856,60 @@ local function clearest(places, coveredAt)
 	return best, cover
 end
 
+-- Waits until a list that glides has come to rest: a press on a moving row hits its neighbour.
+local function settle(object)
+	local last, still, left = object.AbsolutePosition, 0, 1.5
+	while still < 4 and left > 0 do
+		left -= frame()
+		local now = object.AbsolutePosition
+		still = if (now - last).Magnitude < 0.5 then still + 1 else 0
+		last = now
+	end
+end
+
+-- Moves a list with the wheel, or with a finger where there is no wheel, until this is in view.
+local function bringIntoView(object)
+	local turns, drags, wheel = 0, 0, true
+	while true do
+		local low, _, scroller = visibleBox(object)
+		if low then
+			if turns + drags == 0 then return end
+			settle(object)
+			if visibleBox(object) then return end
+		end
+		if not scroller or turns > 60 or drags > 30 then fail("That is outside the visible screen.") end
+		local origin, room = scroller.AbsolutePosition + GuiService:GetGuiInset(), scroller.AbsoluteSize
+		local middle = origin + room / 2
+		local away = object.AbsolutePosition + object.AbsoluteSize / 2 - scroller.AbsolutePosition - room / 2
+		local before = object.AbsolutePosition
+		if wheel then
+			turns += 1
+			frame({ point = { middle.X, middle.Y }, wheel = if away.Y > 0 then -60 else 60 })
+			frame({ point = { middle.X, middle.Y } })
+			if turns % 4 == 0 and (object.AbsolutePosition - before).Magnitude < 0.5 then
+				settle(object)
+				wheel = (object.AbsolutePosition - before).Magnitude >= 0.5
+			end
+		else
+			drags += 1
+			local pull = Vector2.new(math.clamp(-away.X, -room.X * 0.35, room.X * 0.35), math.clamp(-away.Y, -room.Y * 0.35, room.Y * 0.35))
+			frame({ point = { middle.X, middle.Y } })
+			for part = 0, 8 do
+				local at = middle + pull * (part / 8)
+				frame({ point = { at.X, at.Y }, button = true })
+			end
+			-- A finger that rests before it lifts does not throw the list.
+			rest(0.15, { point = { middle.X + pull.X, middle.Y + pull.Y }, button = true })
+			frame({ point = { middle.X + pull.X, middle.Y + pull.Y } })
+			settle(object)
+			if (object.AbsolutePosition - before).Magnitude < 0.5 then fail("That is outside the visible screen.") end
+		end
+	end
+end
+
 local function pressOn(object)
 	if not object.Parent or not shown(object) then fail("That is no longer on the screen.") end
-	local tries = 0
-	while true do
-		local low, high, scroller = visibleBox(object)
-		if low then break end
-		if not scroller or tries > 60 then fail("That is outside the visible screen.") end
-		tries += 1
-		local middle = scroller.AbsolutePosition + scroller.AbsoluteSize / 2 + GuiService:GetGuiInset()
-		local below = object.AbsolutePosition.Y > scroller.AbsolutePosition.Y
-		frame({ point = { middle.X, middle.Y }, wheel = if below then -60 else 60 })
-		frame({ point = { middle.X, middle.Y } })
-	end
+	bringIntoView(object)
 	local low, high = visibleBox(object)
 	local inset = GuiService:GetGuiInset()
 	local places = {}
@@ -1014,8 +1085,11 @@ acts["move-to"] = function(action)
 end
 
 acts.jump = function(action)
+	local wanted, sat = action.ref and byRef[action.ref], select(2, alive()).SeatPart
 	local seat = getUp()
-	if seat and not action.ref then return `Got up from {seat}.` end
+	-- Naming what it sits on means to get off that, not to climb back onto it.
+	if seat and (not wanted or (sat and (sat == wanted or sat:IsDescendantOf(wanted)))) then return `Got up from {seat}.` end
+	local up = if seat then `Got up from {seat}. ` else ""
 	local root, humanoid = alive()
 	if not action.ref then
 		local waited = 0
@@ -1047,24 +1121,25 @@ acts.jump = function(action)
 	end
 	local thing = needThing(action)
 	reachable(thing)
-	local there = onTop(thing)
-	if there(root, humanoid) then return `Already standing on {nameOf(thing)}.` end
+	local top = summit(thing)
+	local there = onTop(top)
+	if there(root, humanoid) then return `{up}{if seat then "Now" else "Already"} standing on {nameOf(thing)}.` end
 	local function goal()
-		local frame, size = bounds(thing)
+		local frame, size = bounds(top)
 		return frame.Position + Vector3.new(0, extent(frame, size).Y / 2 + 1, 0)
 	end
-	if travel(goal, there) then return `Standing on {nameOf(thing)}.` end
+	if travel(goal, there) and stays(top) then return `{up}Standing on {nameOf(thing)}.` end
 	if distanceTo(thing, alive()) > 10 then goNear(thing, 8) end
 	for _ = 1, 3 do
-		if leapOnto(thing) then return `Standing on {nameOf(thing)}.` end
+		if leapOnto(top) and stays(top) then return `{up}Standing on {nameOf(thing)}.` end
 		-- Step back for a run-up.
-		local away = alive().Position - bounds(thing).Position
+		local away = alive().Position - bounds(top).Position
 		local memory, left = {}, 0.5
 		while left > 0 do left -= frame({ keys = walkKeys(flat(away), memory) }) end
 	end
 	root = alive()
-	local frame, size = bounds(thing)
-	fail(`Could not get onto {nameOf(thing)}. Its top is {math.round(frame.Position.Y + extent(frame, size).Y / 2 - feet(root, humanoid))} studs higher and it is {math.round(distanceTo(thing, root))} studs away.`)
+	local frame, size = bounds(top)
+	fail(`{up}Could not get onto {nameOf(thing)}. Its top is {math.round(frame.Position.Y + extent(frame, size).Y / 2 - feet(root, humanoid))} studs higher and it is {math.round(distanceTo(thing, root))} studs away.`)
 end
 
 acts.look = function(action)
