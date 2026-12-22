@@ -148,6 +148,8 @@ pub struct Sleep {
     pub saved_w: Vec3,
     /// Woken in rapier (a property write) while in state 5: handled by pre_contact.
     pub poked: bool,
+    /// A script changed its velocity: pre_contact wakes what is jointed to it.
+    pub written: bool,
     /// Woken in rapier by rapier itself while in state 5: put back to sleep there.
     pub resleep: bool,
     /// A Humanoid stands on it (its floor reaction, Studio, this frame):
@@ -174,6 +176,7 @@ impl Default for Sleep {
             saved_v: Vec3::ZERO,
             saved_w: Vec3::ZERO,
             poked: false,
+            written: false,
             resleep: false,
             floor_wake: false,
             sleep_pos: Vec3::ZERO,
@@ -321,6 +324,13 @@ fn reentry(level: u8, phase: u8) -> u8 {
     l
 }
 
+/// Whether a script's write sets a body at rest moving: its idle history no longer
+/// holds. At rest is within the sleep tolerance: one still awake keeps the last
+/// solve's residue, not zero.
+pub fn launches(old: Vec3, new: Vec3) -> bool {
+    new != Vec3::ZERO && (old == Vec3::ZERO || old.length() < F && new.length() >= F)
+}
+
 impl SleepStage {
     /// preContactStepSleepStage Studio (SLEEP §1 step 2) plus the property-write
     /// wakes rapier reports (§7.2 first bullet): new bodies get their history reset;
@@ -389,6 +399,7 @@ impl SleepStage {
             // Studio(C, root, depth = OptimizedContactWakeDepth − 0).
             self.wake_spread(b, w, s, WAKE_DEPTH, phase, true);
         }
+        self.jointed_wakes(b, w, phase);
         for s in 0..b.len() {
             if b.flags[s] & flag::DYNAMIC == 0 {
                 continue;
@@ -403,6 +414,42 @@ impl SleepStage {
             }
             if sl.state != AWAKE {
                 self.any_asleep = true;
+            }
+        }
+    }
+
+    /// A body whose velocity a script changed takes along what is jointed to it and
+    /// asleep inside the solver (state 4: a car's wheels just before they leave it), or
+    /// about to be: `touch`, as wake_spread has it for an awake partner. The
+    /// solve holds those still, so a chassis' joints spent its launch on its own wheels
+    /// [inferred, as post_contact's rule for joints to state 5; not read from Studio].
+    fn jointed_wakes(&mut self, b: &mut BodySet, w: &World, phase: u8) {
+        self.bfs.clear();
+        for s in 0..b.len() as u32 {
+            if dynamic(b, s) && std::mem::take(&mut st_mut(b, s as usize).written) {
+                self.bfs.push((s, 0));
+            }
+        }
+        let mut k = 0;
+        while let Some(&(s, _)) = self.bfs.get(k) {
+            k += 1;
+            let h = b.handle[s as usize];
+            for inst in w.joints.insts.iter().flatten().filter(|i| i.in_world) {
+                let other = match (inst.a.body, inst.b.body) {
+                    (Some(x), Some(y)) if x == h => y,
+                    (Some(x), Some(y)) if y == h => x,
+                    _ => continue,
+                };
+                let o = b.slot(other);
+                if o == NONE || !dynamic(b, o) {
+                    continue;
+                }
+                match st(b, o as usize) {
+                    sl if sl.state == ASLEEP_IN => wake(b, o as usize, phase, false, &mut self.changed),
+                    sl if sl.state == AWAKE && sl.eligible => st_mut(b, o as usize).touch(),
+                    _ => continue,
+                }
+                self.bfs.push((o, 0));
             }
         }
     }

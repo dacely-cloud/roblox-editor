@@ -747,6 +747,18 @@ pub struct ClientHumOverlay<'a> {
     pub extra_parts: &'a [(Ref, Xform)],
 }
 
+/// A seat's body: its linear and angular velocity and its centre of mass.
+fn seat_motion(b: &rp::RigidBody) -> [Vec3; 3] {
+    [gv(b.linvel()), gv(b.angvel()), gv(b.center_of_mass())]
+}
+
+/// Moves `b` rigidly with such a seat.
+fn ride(b: &mut rp::RigidBody, [v, w, com]: [Vec3; 3]) {
+    let arm = gv(b.center_of_mass()) - com;
+    b.set_linvel(rv(v + w.cross(arm)), true);
+    b.set_angvel(rv(w), true);
+}
+
 impl Physics {
     /// Builds (or rebuilds) a character's body at its parts' current poses.
     /// `parts`: every BasePart of the character with its world pose.
@@ -2785,6 +2797,24 @@ impl Physics {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    /// Who sits on `body` takes the velocity a script gave it: in Roblox its
+    /// SeatWeld makes them one assembly.
+    pub(super) fn riders_take_velocity(&mut self, body: rp::RigidBodyHandle) {
+        let riders: Vec<rp::RigidBodyHandle> = self
+            .hums
+            .by_model
+            .values()
+            .filter(|h| h.seat.is_some_and(|(part, joint)| joint.is_some() && self.body_of(part) == Some(body)))
+            .map(|h| h.body)
+            .collect();
+        let Some(seat) = self.world.bodies.get(body).map(seat_motion) else { return };
+        for rider in riders {
+            if let Some(b) = self.world.bodies.get_mut(rider) {
+                ride(b, seat);
             }
         }
     }

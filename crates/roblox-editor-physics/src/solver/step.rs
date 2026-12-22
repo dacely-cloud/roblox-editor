@@ -356,6 +356,7 @@ impl StudioSolver {
             // SLEEP §1 step 2: preContactStepSleepStage (wakes, state 2 → 3).
             let _pre = roblox_editor_core::bench::scope("sv_sleep_pre");
             self.sleep.pre_contact(&mut self.bodies, &super::sleep::World { contacts: &self.contacts, joints: &self.joints, rb: &world.bodies, colliders: &world.colliders, np: &world.narrow_phase }, phase);
+            self.hold_woken();
             drop(_pre);
             enter_levels(&mut self.bodies, phase, &self.cfg);
             // SLEEP §1 step 4: with nothing due and nobody asleep, postContact is skipped.
@@ -370,6 +371,7 @@ impl StudioSolver {
             let _post = roblox_editor_core::bench::scope("sv_sleep_post");
             if decide {
                 self.sleep.post_contact(&mut self.bodies, &super::sleep::World { contacts: &self.contacts, joints: &self.joints, rb: &world.bodies, colliders: &world.colliders, np: &world.narrow_phase }, phase, self.cfg.max_level);
+                self.hold_woken();
                 if !self.sleep.changed.is_empty() {
                     self.contacts.read_woken(&self.sleep.changed, &self.bodies, &world.bodies, &world.colliders, &world.narrow_phase, &self.prim_id);
                     self.touch_events(world, events);
@@ -437,6 +439,24 @@ impl StudioSolver {
                     || self.paused.contains(h) || self.remote.contains_key(h) || (throttled && self.throttle_exempt.contains(h) == env_only))
             {
                 b.flags[s] = (f & !flag::AWAKE) | flag::FROZEN;
+            }
+        }
+    }
+
+    /// `freeze_throttled` for the bodies woken since that are not this step's to move:
+    /// a sleeping car the server launched moved a tick in the server's half, dragging
+    /// its held wheels along, before its player's half stepped it.
+    fn hold_woken(&mut self) {
+        if self.preview_client.is_none() && self.paused.is_empty() && self.remote.is_empty() {
+            return;
+        }
+        let b = &mut self.bodies;
+        for s in 0..b.len() {
+            let h = &b.handle[s];
+            if b.flags[s] & (flag::DYNAMIC | flag::AWAKE) == (flag::DYNAMIC | flag::AWAKE)
+                && (self.preview_client.is_some_and(|client| self.preview_owned.contains(h) != client) || self.paused.contains(h) || self.remote.contains_key(h))
+            {
+                b.flags[s] = (b.flags[s] & !flag::AWAKE) | flag::FROZEN;
             }
         }
     }
@@ -745,6 +765,17 @@ impl StudioSolver {
         let (i, g) = body.into_raw_parts();
         if let Some(p) = self.bodies.persist.get_mut(i as usize).filter(|p| p.live && p.generation == g) {
             p.sleep.poked = true;
+        }
+    }
+
+    /// A script gave `body` another velocity. Out of the solver, `Sleep::gather` sees
+    /// that; asleep beside an awake neighbour (a parked car under its driver) the solve
+    /// would drop it.
+    pub fn velocity_written(&mut self, body: rp::RigidBodyHandle) {
+        let (i, g) = body.into_raw_parts();
+        if let Some(p) = self.bodies.persist.get_mut(i as usize).filter(|p| p.live && p.generation == g) {
+            p.sleep.poked |= p.sleep.state == super::sleep::ASLEEP_IN;
+            p.sleep.written = true;
         }
     }
 

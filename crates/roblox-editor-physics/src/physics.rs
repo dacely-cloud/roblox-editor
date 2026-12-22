@@ -5885,12 +5885,19 @@ impl Physics {
         if let Some(body) = self.body_of(r) {
             if let Some(b) = self.world.bodies.get_mut(body) {
                 if b.is_dynamic() {
-                    let launch = v != Vec3::ZERO && gv(b.linvel()) == Vec3::ZERO;
+                    let old = gv(b.linvel());
+                    let launch = crate::solver::sleep::launches(old, v);
                     b.set_linvel(rv(v), true);
+                    if let Some(sv) = self.studio.as_mut().filter(|_| v != old) {
+                        sv.velocity_written(body);
+                    }
                     // SLEEP §7.2. Clearing Rapier's sleeping flag alone
                     // misses a launch on the last tick of an idle history.
                     if launch {
                         self.reset_motion_history(body);
+                    }
+                    if v != old {
+                        self.riders_take_velocity(body);
                     }
                     return;
                 }
@@ -6051,8 +6058,14 @@ impl Physics {
                 let old = gv(b.angvel());
                 let w = if add { old + w } else { w };
                 b.set_angvel(rv(w), true);
-                if old == Vec3::ZERO && w != Vec3::ZERO {
+                if let Some(sv) = self.studio.as_mut().filter(|_| w != old) {
+                    sv.velocity_written(body);
+                }
+                if crate::solver::sleep::launches(old, w) {
                     self.reset_motion_history(body);
+                }
+                if w != old {
+                    self.riders_take_velocity(body);
                 }
             }
         }
@@ -10410,6 +10423,114 @@ mod tests {
         }
         let sent: HashSet<Ref> = p.owned_assemblies(&doc).into_iter().map(|(r, _, _)| r).collect();
         assert_eq!(sent, [chassis, wheel].into_iter().collect(), "the unit's roots go to the server");
+    }
+
+    /// A script's velocity throws a car up as one, whenever it comes while the car
+    /// settles. Before, the chassis lost it to wheels that had fallen asleep a moment
+    /// earlier and were still in the solver, held still there, or fell asleep itself
+    /// in the tick of its launch.
+    #[test]
+    fn a_settling_car_takes_a_written_velocity_whole() {
+        let asleep = |p: &Physics, r: Ref| {
+            let i = p.body_of(r).unwrap().into_raw_parts().0 as usize;
+            p.studio.as_ref().unwrap().bodies.persist[i].sleep.state >= 4
+        };
+        for fan in [true, false] {
+            let (mut doc, mut p, chassis, wheels) = settling_car(fan);
+            let sleeps = if fan { wheels[0] } else { chassis };
+            let at = (0..600)
+                .find(|_| {
+                    run(&mut p, &mut doc, 1);
+                    asleep(&p, sleeps)
+                })
+                .expect("it falls asleep");
+            for wait in at - 3..at + 4 {
+                let (mut doc, mut p, chassis, _) = settling_car(fan);
+                run(&mut p, &mut doc, wait);
+                let y = pos_of(&doc, chassis).y;
+                p.set_velocity(chassis, Vec3::new(0.0, 60.0, 0.0));
+                run(&mut p, &mut doc, 6);
+                let rose = pos_of(&doc, chassis).y - y;
+                assert!((2.0..4.0).contains(&rose), "fan {fan}, after {wait} frames it rose {rose}");
+            }
+        }
+        // The chassis itself is due to sleep beside what is still awake and at rest (a
+        // seated driver), with the residue of its last solve on it.
+        let (mut doc, mut p, chassis, _) = drowsy_car();
+        let body = p.body_of(chassis).unwrap();
+        assert!(p.world.bodies[body].linvel().y != 0.0);
+        let y = pos_of(&doc, chassis).y;
+        p.set_velocity(chassis, Vec3::new(0.0, 60.0, 0.0));
+        run(&mut p, &mut doc, 6);
+        let rose = pos_of(&doc, chassis).y - y;
+        assert!((2.0..4.0).contains(&rose), "due to sleep, it rose {rose}");
+    }
+
+    /// The server's half of a step leaves a player's car where it is, also when a server
+    /// script has just woken it: its player's half moves it.
+    #[test]
+    fn a_launched_sleeper_waits_for_its_owners_half() {
+        let (mut doc, mut p, chassis, wheels) = drowsy_car();
+        run(&mut p, &mut doc, 1);
+        let i = p.body_of(chassis).unwrap().into_raw_parts().0 as usize;
+        assert_eq!(p.studio.as_ref().unwrap().bodies.persist[i].sleep.state, 4);
+        let owns = |r: Ref| r == chassis || wheels.contains(&r);
+        let y = pos_of(&doc, chassis).y;
+        p.preview_partition(false, None, owns);
+        p.set_velocity(chassis, Vec3::new(0.0, 60.0, 0.0));
+        run(&mut p, &mut doc, 1);
+        assert_eq!(pos_of(&doc, chassis).y, y);
+        p.preview_partition(true, None, owns);
+        run(&mut p, &mut doc, 1);
+        assert!(pos_of(&doc, chassis).y > y + 0.2);
+    }
+
+    /// A car at rest whose chassis is about to fall asleep before its wheels.
+    fn drowsy_car() -> (Document, Physics, Ref, Vec<Ref>) {
+        let (mut doc, mut p, chassis, wheels) = settling_car(false);
+        run(&mut p, &mut doc, 28);
+        let index = |p: &Physics, r: Ref| p.body_of(r).unwrap().into_raw_parts().0 as usize;
+        for r in &wheels {
+            let i = index(&p, *r);
+            p.studio.as_mut().unwrap().bodies.persist[i].sleep.wake_reset(Vec3::ZERO, Vec3::ZERO);
+        }
+        let i = index(&p, chassis);
+        p.studio.as_mut().unwrap().bodies.persist[i].sleep.eligible = true;
+        (doc, p, chassis, wheels)
+    }
+
+    /// A chassis on four wheels; a turning fan on it keeps it in the solver as a driver
+    /// does.
+    fn settling_car(fan: bool) -> (Document, Physics, Ref, Vec<Ref>) {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let chassis = doc.dom.insert(ws, part("Chassis", Vec3::new(60.0, 2.5, 40.0), false).with_property("Size", Vector3::new(6.0, 1.0, 12.0)));
+        let at = |v: Vec3| CFrame::new(Vector3::new(v.x, v.y, v.z), CFrame::identity().orientation);
+        let mut wheels = Vec::new();
+        for o in [Vec3::new(4.6, -0.7, 4.0), Vec3::new(-4.6, -0.7, 4.0), Vec3::new(4.6, -0.7, -4.0), Vec3::new(-4.6, -0.7, -4.0)] {
+            let ball = part("Wheel", Vec3::new(60.0, 2.5, 40.0) + o, false)
+                .with_property("Shape", Variant::Enum(rbx_dom_weak::types::Enum::from_u32(0)))
+                .with_property("Size", Vector3::new(3.0, 3.0, 3.0));
+            let wheel = doc.dom.insert(ws, ball);
+            let axle = doc.dom.insert(chassis, InstanceBuilder::new("Attachment").with_property("CFrame", at(o)));
+            let hub = doc.dom.insert(wheel, InstanceBuilder::new("Attachment"));
+            doc.dom.insert(chassis, InstanceBuilder::new("HingeConstraint").with_property("Attachment0", axle).with_property("Attachment1", hub));
+            wheels.push(wheel);
+        }
+        if fan {
+            let blade = doc.dom.insert(ws, part("Fan", Vec3::new(60.0, 4.5, 40.0), false).with_property("Size", Vector3::new(1.0, 1.0, 1.0)));
+            let axle = doc.dom.insert(chassis, InstanceBuilder::new("Attachment").with_property("CFrame", at(Vec3::new(0.0, 2.0, 0.0))));
+            let hub = doc.dom.insert(blade, InstanceBuilder::new("Attachment"));
+            let motor = InstanceBuilder::new("HingeConstraint")
+                .with_property("Attachment0", axle)
+                .with_property("Attachment1", hub)
+                .with_property("ActuatorType", Variant::Enum(rbx_dom_weak::types::Enum::from_u32(1)))
+                .with_property("AngularVelocity", 8.0f32)
+                .with_property("MotorMaxTorque", 1.0e6f32);
+            doc.dom.insert(chassis, motor);
+        }
+        let p = Physics::new(&mut doc);
+        (doc, p, chassis, wheels)
     }
 
     /// The root a client sends a car's state for is the one its server
