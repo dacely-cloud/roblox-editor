@@ -167,11 +167,11 @@ async function verify(browser, host, origin) {
     await pause(80);
     await pointer('mousePressed', 250, 160, 2);
     await pause(250);
-    for (let step = 1; step <= 24; step++) {
+    for (let step = 1; step <= 15; step++) {
       await pointer('mouseMoved', 250 + step * 12, 160 + step * 4, 2);
       await pause(32);
     }
-    await pointer('mouseReleased', 538, 256, 0);
+    await pointer('mouseReleased', 430, 220, 0);
   }
   // The place creates a red part on Play. The model starts far from the
   // origin and must already be framed in blue before its script can run.
@@ -569,7 +569,8 @@ async function verify(browser, host, origin) {
   assert.ok(!await hasPart(original) && await hasPart(playing), snapshot ? 'Play must display the supplied asset' : 'Luau must create the red part during Play');
   assert.ok(await screenshot() !== playing, 'Animated scene must progress');
   if (!model && !snapshot && !process.argv[2]) {
-    // Rotating the camera moves the red part out of the center third.
+    // A quarter turn, at the default camera's half degree per pixel, moves the red part out of
+    // the center third. A longer drag brings it round to the camera's side of the character.
     // The part spins on its own, so a frame difference alone proves little.
     assert.ok(await hasPart(playing, false, true), 'The red part must start at screen center');
     await turnCamera();
@@ -617,7 +618,8 @@ try {
         if (event.source === frames[0] && event.origin === '${origin}' && event.data?.channel === channel) {
           // Output lines arrive at any point in Play; the checks wait only for replies.
           if (event.data.type === 'frame') framesRendered++;
-          else if (event.data.type === 'missingAsset') misses.push(event.data.id);
+          // The player asks for its own open fonts by reserved IDs. They are no files of the game.
+          else if (event.data.type === 'missingAsset') { if (!/^87\\d{14}$/.test(event.data.id)) misses.push(event.data.id); }
           else if (event.data.type === 'output') output.push(...event.data.lines);
           // control.mjs matches these to its own questions.
           else if (!['observation', 'acted', 'pointing', 'takeover'].includes(event.data.type)) messages.push(event.data);

@@ -19,6 +19,7 @@
         <string name="Name">Spawn</string>
         <bool name="Anchored">true</bool>
         <Vector3 name="size"><X>8</X><Y>1</Y><Z>8</Z></Vector3>
+        <int name="Duration">0</int>
       </Properties>
     </Item>
   </Item>
