@@ -62,17 +62,17 @@ pub type Bytecode = Arc<[u8]>;
 type BytecodeInternMap = HashMap<(u64, usize), Vec<Weak<[u8]>>>;
 static BYTECODE_INTERN: Mutex<Option<BytecodeInternMap>> = Mutex::new(None);
 
-fn fnv1a_64(bytes: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf29ce484222325;
-    for &b in bytes {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    h
+/// Picks the bucket of a blob; [`intern_bytecode_in`] compares the bytes. The
+/// patch holds ~50k blobs that Play waits for, so this reads whole words.
+fn bucket_hash(bytes: &[u8]) -> u64 {
+    use std::hash::Hasher;
+    let mut hasher = rustc_hash::FxHasher::default();
+    hasher.write(bytes);
+    hasher.finish()
 }
 
 fn intern_bytecode_in(map: &mut BytecodeInternMap, bytes: &[u8]) -> Bytecode {
-    let key = (fnv1a_64(bytes), bytes.len());
+    let key = (bucket_hash(bytes), bytes.len());
     let bucket = map.entry(key).or_default();
     let mut live: Option<Bytecode> = None;
     bucket.retain(|w| match w.upgrade() {
@@ -272,14 +272,25 @@ pub fn read(path: &Path) -> Result<Patch, String> {
     decode(&bytes)
 }
 
-const PROTECTED_STRING: u8 = 0x1d;
 const INT32_PROP: u8 = 0x03;
 const BC_PROP: &str = "__rs_bc";
 
 /// Reads a binary model whose script sources are ProtectedStrings.
+///
+/// The sources (91 MB of the patch) unpack while the rest of the model is
+/// parsed: the parser only needs to know how many there are.
 pub fn decode(file: &[u8]) -> Result<Patch, String> {
-    let (rewritten, sources) = protected_to_marks(file)?;
-    let mut dom = rbx_binary::from_reader(&rewritten[..]).map_err(|e| e.to_string())?;
+    let (rewritten, chunks) = protected_to_marks(file)?;
+    let parse = || rbx_binary::from_reader(&rewritten[..]).map_err(|e| e.to_string());
+    #[cfg(not(target_arch = "wasm32"))]
+    let (sources, dom) = std::thread::scope(|scope| {
+        let sources = scope.spawn(|| read_sources(&chunks));
+        let dom = parse();
+        (sources.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)), dom)
+    });
+    #[cfg(target_arch = "wasm32")]
+    let (sources, dom) = (read_sources(&chunks), parse());
+    let (sources, mut dom) = (sources?, dom?);
     drop(rewritten);
     let mut bytecode = HashMap::with_capacity(sources.len());
     let key = rbx_dom_weak::ustr(BC_PROP);
@@ -320,17 +331,83 @@ impl<'a> Bytes<'a> {
     }
 }
 
+/// The data of one chunk of a binary model, still packed.
+struct Chunk<'a> {
+    payload: &'a [u8],
+    packed: bool,
+    /// Its size unpacked.
+    len: usize,
+}
+
+impl Chunk<'_> {
+    fn unpack(&self) -> Result<Vec<u8>, String> {
+        if !self.packed {
+            Ok(self.payload.to_vec())
+        } else if self.is_zstd() {
+            zstd::bulk::decompress(self.payload, self.len).map_err(|e| e.to_string())
+        } else {
+            lz4_flex::block::decompress(self.payload, self.len).map_err(|e| e.to_string())
+        }
+    }
+
+    /// Its first `n` bytes, or all of it.
+    fn start(&self, n: usize) -> Result<Vec<u8>, String> {
+        use std::io::Read;
+        if !self.packed {
+            return Ok(self.payload[..n.min(self.payload.len())].to_vec());
+        }
+        if !self.is_zstd() {
+            return self.unpack();
+        }
+        let mut out = Vec::with_capacity(n);
+        let stream = zstd::stream::read::Decoder::with_buffer(self.payload).map_err(|e| e.to_string())?;
+        stream.take(n as u64).read_to_end(&mut out).map_err(|e| e.to_string())?;
+        Ok(out)
+    }
+
+    fn is_zstd(&self) -> bool {
+        self.payload.starts_with(&[0x28, 0xb5, 0x2f, 0xfd])
+    }
+}
+
+/// A `Source` PROP chunk of `count` ProtectedStrings.
+struct SourceChunk<'a> {
+    chunk: Chunk<'a>,
+    count: usize,
+}
+
+/// What a PROP chunk of ProtectedStrings called `Source` starts with, after
+/// its type id.
+const SOURCE_HEAD: &[u8] = b"\x06\0\0\0Source\x1d";
+
+/// The bytecode of every chunk, in order.
+fn read_sources(chunks: &[SourceChunk]) -> Result<Vec<Bytecode>, String> {
+    let mut sources = Vec::with_capacity(chunks.iter().map(|c| c.count).sum());
+    for SourceChunk { chunk, count } in chunks {
+        let data = chunk.unpack()?;
+        let mut b = Bytes(&data);
+        b.take(4 + SOURCE_HEAD.len())?;
+        let mut guard = BYTECODE_INTERN.lock().unwrap_or_else(|e| e.into_inner());
+        let intern = guard.get_or_insert_with(HashMap::new);
+        for _ in 0..*count {
+            sources.push(intern_bytecode_in(intern, b.string()?));
+        }
+    }
+    Ok(sources)
+}
+
 /// Copies the file with each `Source` PROP chunk of ProtectedStrings
-/// replaced by an uncompressed chunk of plain strings `SOURCE_MARK<n>`,
-/// `n` indexing the returned bytecode.
-fn protected_to_marks(file: &[u8]) -> Result<(Vec<u8>, Vec<Bytecode>), String> {
+/// replaced by an uncompressed chunk of numbers, which index the bytecode
+/// that [`read_sources`] makes of the returned chunks.
+fn protected_to_marks(file: &[u8]) -> Result<(Vec<u8>, Vec<SourceChunk<'_>>), String> {
     if !file.starts_with(b"<roblox!") || file.len() < 32 {
         return Err("not a binary Roblox model".into());
     }
     let mut out = Vec::with_capacity(file.len());
     out.extend_from_slice(&file[..32]);
     let mut counts: HashMap<u32, usize> = HashMap::new();
-    let mut sources = Vec::new();
+    let mut sources: Vec<SourceChunk> = Vec::new();
+    let mut base = 0;
     let mut rest = Bytes(&file[32..]);
     loop {
         let header = rest.take(16)?;
@@ -338,15 +415,7 @@ fn protected_to_marks(file: &[u8]) -> Result<(Vec<u8>, Vec<Bytecode>), String> {
         let compressed = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
         let len = u32::from_le_bytes(header[8..12].try_into().unwrap()) as usize;
         let payload = rest.take(if compressed == 0 { len } else { compressed })?;
-        let data = || -> Result<Vec<u8>, String> {
-            if compressed == 0 {
-                Ok(payload.to_vec())
-            } else if payload.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
-                zstd::bulk::decompress(payload, len).map_err(|e| e.to_string())
-            } else {
-                lz4_flex::block::decompress(payload, len).map_err(|e| e.to_string())
-            }
-        };
+        let chunk = Chunk { payload, packed: compressed != 0, len };
         let mut replaced = None;
         let mut drop_chunk = false;
         match &name {
@@ -357,7 +426,7 @@ fn protected_to_marks(file: &[u8]) -> Result<(Vec<u8>, Vec<Bytecode>), String> {
                 drop_chunk = true;
             }
             b"INST" => {
-                let data = data()?;
+                let data = chunk.unpack()?;
                 let mut b = Bytes(&data);
                 let type_id = b.u32()?;
                 b.string()?;
@@ -365,24 +434,13 @@ fn protected_to_marks(file: &[u8]) -> Result<(Vec<u8>, Vec<Bytecode>), String> {
                 counts.insert(type_id, b.u32()? as usize);
             }
             b"PROP" => {
-                let data = data()?;
-                let mut b = Bytes(&data);
+                let head = chunk.start(4 + SOURCE_HEAD.len())?;
+                let mut b = Bytes(&head);
                 let type_id = b.u32()?;
-                let prop = b.string()?;
-                if prop == b"Source" && b.0.first() == Some(&PROTECTED_STRING) {
-                    b.take(1)?;
+                if b.0.starts_with(SOURCE_HEAD) {
                     let n = counts.get(&type_id).copied().ok_or("PROP chunk before its INST chunk")?;
                     // Encode the source index as a Roblox Int32 array (zig-zag + byte-interleaved)
                     // to avoid 49k heap String allocations and UTF-8 parsing in rbx_binary.
-                    let base = sources.len();
-                    sources.reserve(n);
-                    {
-                        let mut guard = BYTECODE_INTERN.lock().unwrap_or_else(|e| e.into_inner());
-                        let intern = guard.get_or_insert_with(HashMap::new);
-                        for _ in 0..n {
-                            sources.push(intern_bytecode_in(intern, b.string()?));
-                        }
-                    }
                     let mark_prop = BC_PROP.as_bytes();
                     let mut body = Vec::with_capacity(9 + mark_prop.len() + n * 4);
                     body.extend_from_slice(&type_id.to_le_bytes());
@@ -396,6 +454,8 @@ fn protected_to_marks(file: &[u8]) -> Result<(Vec<u8>, Vec<Bytecode>), String> {
                             body.push(((zz >> shift) & 0xff) as u8);
                         }
                     }
+                    base += n;
+                    sources.push(SourceChunk { chunk, count: n });
                     replaced = Some(body);
                 }
             }
@@ -667,7 +727,7 @@ mod tests {
             };
             if &name == b"PROP" && data[8..14] == *b"Source" {
                 let mut b = data[..14].to_vec();
-                b.push(PROTECTED_STRING);
+                b.push(0x1d);
                 let mut s = Bytes(&data[15..]);
                 while !s.0.is_empty() {
                     let text = s.string().unwrap();
