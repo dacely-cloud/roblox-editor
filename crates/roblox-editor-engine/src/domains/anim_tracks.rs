@@ -2104,10 +2104,12 @@ fn blend_scalar(samples: &mut [(i64, f64, f64)]) -> Option<f64> {
     Some(acc.clamp(0.0, 1.0))
 }
 
+/// The playing tracks' FACS channels, blended, on the rig's FaceControls. On
+/// each side for its own copy, as joints' Transform (the values don't
+/// replicate; faces show in Studio's server view too, devforum 3053154).
 fn write_facs(lua: &Lua, face_controls: &[Ref], tracks_list: &[PoseTrack]) -> mlua::Result<()> {
     if face_controls.is_empty()
         || tracks_list.iter().all(|t| t.seq.facs.is_empty())
-        || world(lua).is_ok_and(|w| w.side == Side::Server)
     {
         return Ok(());
     }

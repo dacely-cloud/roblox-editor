@@ -22,7 +22,7 @@ fn run_probe(code: &str, immediate: bool) {
         }
     }
     let mut world = World::new(doc, RunMode::Edit);
-    world.side = crate::runtime::Side::Client; // FaceControls animate on the client.
+    world.side = crate::runtime::Side::Client;
     rt.enter(world);
     rt.bind_globals().unwrap();
     let setup = r#"
@@ -862,6 +862,47 @@ check()
 src.Parent = graph
 pin.Value = src -- no output endpoint
 check()
+"#,
+    );
+}
+
+/// A CurveAnimation's FaceControls folder drives the face as a
+/// KeyframeSequence's NumberPoses do, and the two blend by priority, weight
+/// and fade.
+#[test]
+fn a_curve_animation_drives_and_blends_the_face() {
+    probe(
+        r#"
+local clip = Instance.new("CurveAnimation")
+clip.Priority, clip.Loop = Enum.AnimationPriority.Action, true
+local faces = Instance.new("Folder", clip)
+faces.Name = "FaceControls"
+local function channel(name, a, b)
+    local c = Instance.new("FloatCurve", faces)
+    c.Name = name
+    c:InsertKey(FloatCurveKey.new(0, a, Enum.KeyInterpolationMode.Linear))
+    c:InsertKey(FloatCurveKey.new(1, b, Enum.KeyInterpolationMode.Linear))
+end
+channel("JawDrop", 0, 1)
+channel("Pucker", 0.5, 0.5)
+local curve = load(provider:RegisterAnimationClip(clip))
+curve:Play(0)
+animator:StepAnimations(0.25)
+near(fc.JawDrop, 0.25)
+near(fc.Pucker, 0.5)
+animator:StepAnimations(0.5)
+near(fc.JawDrop, 0.75)
+-- Half its weight leaves half to the Idle track below it.
+local below = load(sequence(0, nil, 0, 0.25))
+below:Play(0)
+curve:AdjustWeight(0.5, 0)
+curve:AdjustSpeed(0)
+animator:StepAnimations(0.01)
+near(fc.JawDrop, 0.5 * curve.TimePosition + 0.5 * 0.25)
+near(fc.Pucker, 0.25)
+curve:Stop(0)
+animator:StepAnimations(0.01)
+near(fc.JawDrop, 0.25)
 "#,
     );
 }

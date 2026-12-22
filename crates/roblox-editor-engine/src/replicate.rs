@@ -52,7 +52,9 @@ pub const PLAYER_PRIVATE_CONTAINERS: &[&str] = &[
 /// NotReplicated] A joint's Transform stays on the side that wrote it: each
 /// side's Animator poses its own rigs (REE src/loopback/replicate.rs
 /// NOT_REPLICATED; tools/parity/expected/loopback/animation_replication.txt
-/// "E RigS Motor6D transform identity true").
+/// "E RigS Motor6D transform identity true"). FaceControls' controls are tagged
+/// so too (`is_not_replicated_prop`): each side's Animator or scripts pose
+/// its own faces.
 const NOT_REPLICATED_PROPS: &[(&str, &str)] = &[
     ("Workspace", "CurrentCamera"),
     ("ViewportFrame", "CurrentCamera"),
@@ -101,6 +103,7 @@ fn is_not_replicated_prop(class: &str, prop: &str) -> bool {
     NOT_REPLICATED_PROPS
         .iter()
         .any(|(base, p)| *p == prop && (*base == class || roblox_editor_core::doc::is_a(class, base)))
+        || (class == "FaceControls" && crate::runtime::domains::avatar::face::is_control(prop))
 }
 
 // ---------------------------------------------------------- CFrame wire encoding
@@ -4608,6 +4611,26 @@ mod tests {
         assert_eq!(paths(&c), "Workspace.M.F.Deep,Workspace.M.First,Workspace.N.Second");
         assert_eq!(paths(&c), paths(&s));
         assert!(c.lua.load("return workspace.M.First == kept and workspace.N.Second:GetAttribute('Mine')").eval::<bool>().unwrap());
+    }
+
+    /// FaceControls' values stay on the side that set them (API dump: all 50
+    /// are tagged NotReplicated), on the instance's arrival and after.
+    #[test]
+    fn face_controls_values_stay_on_their_side() {
+        let (s, c, mut map) = pair();
+        s.lua.load(r#"
+            local h = Instance.new("MeshPart") h.Name = "Head"
+            local f = Instance.new("FaceControls") f.JawDrop = 0.5 f.Parent = h
+            h.Parent = workspace
+        "#).exec().unwrap();
+        sync(&s, &c, &mut map, false);
+        let jaw = "return workspace.Head.FaceControls.JawDrop";
+        assert_eq!(c.lua.load(jaw).eval::<f64>().unwrap(), 0.0);
+        c.lua.load("workspace.Head.FaceControls.JawDrop = 1").exec().unwrap();
+        s.lua.load("workspace.Head.FaceControls.JawDrop = 0.25").exec().unwrap();
+        sync(&s, &c, &mut map, false);
+        assert_eq!(c.lua.load(jaw).eval::<f64>().unwrap(), 1.0);
+        assert_eq!(s.lua.load(jaw).eval::<f64>().unwrap(), 0.25);
     }
 
     /// A replicated property change counts toward Stats.DataSendKbps (as
