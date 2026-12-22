@@ -336,6 +336,9 @@ parallel phase was lost; `workspace.DistributedGameTime` read 0 there, and
 terrain edited in the same frame read as before the edit; `require` ran and
 events could be read in parallel; `Instance.new` could not be used there.
 
+`BindableFunction:Invoke` waited forever when the callback had been set in
+another VM; it now runs there and answers (actor_invoke.rs).
+
 Left: wasm has one thread, so Actors take turns there (NEXA-PREVIEW.md,
 Player thread).
 

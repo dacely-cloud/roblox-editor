@@ -215,6 +215,7 @@ impl Scheduler {
         for name in names {
             w.output.push((Level::Error, format!("Actor {name} stopped after an internal error in its Luau VM; its scripts no longer run")));
         }
+        w.invoke_owners.retain(|_, vm| *vm != Some(id));
         w.actor_listeners.retain(|_, events| {
             events.retain(|_, targets| {
                 targets.remove(&Some(id));
@@ -244,13 +245,14 @@ impl Scheduler {
     }
 
     fn pump(&mut self, lua: &Lua) -> bool {
-        let (messages, events, stops) = {
+        let (messages, events, stops, invokes) = {
             let Some(mut w) = lua.app_data_mut::<World>() else { return false };
-            (std::mem::take(&mut w.actor_messages), std::mem::take(&mut w.actor_events), std::mem::take(&mut w.actor_stops))
+            (std::mem::take(&mut w.actor_messages), std::mem::take(&mut w.actor_events), std::mem::take(&mut w.actor_stops), std::mem::take(&mut w.actor_invokes))
         };
         let work = !(messages.is_empty()
             && events.is_empty()
             && stops.is_empty()
+            && invokes.is_empty()
             && self.parallel.is_empty()
             && self.serial.is_empty());
         if !stops.is_empty() {
@@ -269,6 +271,7 @@ impl Scheduler {
             }
         }
         self.run_in_order(lua, deliveries);
+        self.run_in_order(lua, invokes);
         for id in std::mem::take(&mut self.serial) {
             self.run(lua, id, vec![Serial::Resume]);
         }

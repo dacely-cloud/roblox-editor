@@ -95,7 +95,7 @@ The fork requests 120 Hz at twice default gravity and 240 Hz at four times defau
 | UnreliableRemoteEvent | same as RemoteEvent, nothing is ever dropped locally | Roblox docs; no packet loss to simulate |
 | RemoteFunction | InvokeServer yields until OnServerInvoke returns (errors are passed back to the caller); InvokeClient not supported | Roblox docs (RemoteFunction) |
 | Remote delivery | at the end of the frame, after both sides ran; values passed by copy, instances mapped to the other side's copy (nil when the other side doesn't have it) | Roblox docs ("argument limitations"); timing estimated |
-| BindableEvent / BindableFunction | same side only, deferred like other signals; Invoke runs OnInvoke and returns its results | Roblox docs |
+| BindableEvent / BindableFunction | same side only, deferred like other signals; Invoke runs OnInvoke and returns its results. Between Actors the callback runs in the VM of the script that set it last, with arguments and results passed by copy; Invoke is not safe in a parallel phase | Roblox docs; between VMs from developers' reports ([DevForum 3920730](https://devforum.roblox.com/t/3920730)), its frame timing estimated |
 | RunService | IsServer / IsClient by side, IsStudio true, IsRunning; server: Stepped, Heartbeat; client: RenderStepped, Stepped, Heartbeat | Roblox docs (RunService) |
 | BindToRenderStep | bound functions run every frame in priority order (lowest first; Enum.RenderPriority values or numbers), each in its own thread so one that yields doesn't hold up the rest | Roblox docs (BindToRenderStep, RenderPriority) |
 | Attributes | a replicated attribute change fires AttributeChanged and GetAttributeChangedSignal on the client, as a local SetAttribute does | Roblox docs |

@@ -42,6 +42,8 @@ mod actor_snapshot;
 pub(crate) mod actor_value;
 #[path = "actor_datatype.rs"]
 mod actor_datatype;
+#[path = "actor_invoke.rs"]
+mod actor_invoke;
 #[path = "actor_crew.rs"]
 mod actor_crew;
 #[path = "actor_scheduler.rs"]
@@ -356,6 +358,10 @@ side {
     remote_queue: rustc_hash::FxHashMap<(Ref, rbx_dom_weak::Ustr), VecDeque<Vec<Xfer>>>,
     remote_drops: rustc_hash::FxHashMap<(Ref, rbx_dom_weak::Ustr), u64>,
     actor_messages: Vec<actor_vm::Message>,
+    /// The VM whose script set each BindableFunction's OnInvoke (None: the
+    /// side's own), and Invokes and answers for another VM.
+    invoke_owners: rustc_hash::FxHashMap<Ref, Option<actor_vm::VmId>>,
+    actor_invokes: Vec<(Option<actor_vm::VmId>, actor_vm::Serial)>,
     actor_stops: Vec<(Option<actor_vm::VmId>, Vec<Ref>, bool)>,
     /// RBXScriptConnections disconnected from another VM than their
     /// owner's: (owner VM, signal, connection id), for the owner to drop.
@@ -2241,6 +2247,8 @@ impl World {
             remote_queue: Default::default(),
             remote_drops: Default::default(),
             actor_messages: Vec::new(),
+            invoke_owners: Default::default(),
+            actor_invokes: Vec::new(),
             actor_stops: Vec::new(),
             actor_disconnects: Vec::new(),
             signal_mode,
@@ -8237,6 +8245,9 @@ fn set_attr(lua: &Lua, r: Ref, name: &str, var: Option<Variant>) -> mlua::Result
 
 pub(crate) fn set_callback(lua: &Lua, r: Ref, key: &str, value: Value) -> mlua::Result<()> {
     callback_written(lua, r);
+    if key == "OnInvoke" {
+        actor_invoke::written(lua, r, matches!(value, Value::Function(_)));
+    }
     let ident = security::current(lua);
     let mut c = cache(lua)?;
     match value {
@@ -10575,6 +10586,11 @@ pub(crate) fn destroy_inst(lua: &Lua, r: Ref) -> mlua::Result<()> {
         }
     }
     if let Ok(mut w) = world(lua) {
+        if !w.invoke_owners.is_empty() {
+            for x in std::iter::once(r).chain(order.iter().map(|x| x.0)) {
+                w.invoke_owners.remove(&x);
+            }
+        }
         if !w.remote_queue.is_empty() || !w.remote_drops.is_empty() {
             let evs = [roblox_editor_core::ukey!("OnClientEvent"), roblox_editor_core::ukey!("OnServerEvent")];
             for x in std::iter::once(r).chain(order.iter().map(|x| x.0)) {
@@ -12228,6 +12244,7 @@ function __rs_invoke_callback(cb, ident, owner, ...)
 end
 local rs_copy_invoke = __rs_copy_invoke
 local rs_run_own = __rs_run_own
+local rs_invoke_elsewhere, rs_invoke_send, rs_invoke_answer = __rs_invoke_elsewhere, __rs_invoke_send, __rs_invoke_answer
 -- Runs target's callback `key` on its own thread (runtime.rs run_own): true
 -- and the packed (true, results...) once it returns, else false and the
 -- error's text. A callback that yields holds its caller until a resumption
@@ -12250,7 +12267,21 @@ function __rs_lua_methods.Invoke(self, ...)
     member(self, "BindableFunction", "Invoke")
     local n = select("#", ...)
     local args = table.pack(rs_copy_invoke(n + 1, ...))
-    __rs_wait_callback(self, "OnInvoke")
+    local elsewhere = rs_invoke_elsewhere(self)
+    while elsewhere == nil do
+        task.wait()
+        elsewhere = rs_invoke_elsewhere(self)
+    end
+    -- Set by a script in another VM (actor_invoke.rs).
+    if elsewhere then
+        can_yield("thread is not yieldable")
+        rs_invoke_send(self, table.unpack(args, 1, args.n))
+        local res = table.pack(yield())
+        if not res[1] then
+            error(res[2], 0)
+        end
+        return table.unpack(res, 2, res.n)
+    end
     local ok, res = __rs_run_invoke_cb(self, "OnInvoke", table.unpack(args, 1, args.n))
     if not ok then
         error(res, 0)
@@ -12260,6 +12291,17 @@ function __rs_lua_methods.Invoke(self, ...)
         return
     end
     return rs_copy_invoke(out_n, table.unpack(res, 2, res.n))
+end
+-- Another VM's Invoke of a callback set here (actor_invoke.rs).
+function __rs_answer_invoke(self, from, id, ...)
+    __rs_wait_callback(self, "OnInvoke")
+    local ok, res = __rs_run_invoke_cb(self, "OnInvoke", ...)
+    if ok then
+        local sent, e = pcall(rs_invoke_answer, from, id, table.unpack(res, 1, res.n))
+        if sent then return end
+        res = tostring(e)
+    end
+    rs_invoke_answer(from, id, false, res)
 end
 function __rs_lua_methods.InvokeServer(self, ...)
     member(self, "RemoteFunction", "InvokeServer")
@@ -13059,6 +13101,7 @@ impl Runtime {
             lua.set_app_data(actor_scheduler::Host::default());
         }
         actor_vm::install(lua)?;
+        actor_invoke::install(lua)?;
         install(lua, &g)?;
 
         let inst = lua.create_table()?;
@@ -14764,6 +14807,7 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
             namecall(lua, name, atom, args)
         })?;
         lua.set_named_registry_value("rs_inst_namecall", crate::cmeta::namecall(lua, rs_namecall)?)?;
+        lua.set_named_registry_value("rs_answer_invoke", lua.globals().get::<Function>("__rs_answer_invoke")?)?;
         lua.set_named_registry_value("rs_lua_methods", lua.globals().get::<Table>("__rs_lua_methods")?)?;
         lock_bridge(lua)?;
         // Studio's fast member reads (runtime_routes.rs), once the bridge
@@ -16866,6 +16910,7 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
             w.once_fired.retain(|(r, _), _| !gone.contains(r));
         }
         c.callbacks.retain(|(r, _), _| !gone.contains(r));
+        w.invoke_owners.retain(|r, _| !gone.contains(r));
         w.remote_queue.retain(|(r, _), _| !gone.contains(r));
         w.remote_drops.retain(|(r, _), _| !gone.contains(r));
         drop(c);

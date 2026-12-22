@@ -240,6 +240,9 @@ pub(super) enum Serial {
     Start(Ref, u8),
     Message(Message),
     Event(Ref, String, Vec<actor_value::Payload>, u64),
+    /// Another VM's Invoke of a callback set here, and an answer to one of ours.
+    Invoke(actor_invoke::Call),
+    Answer(actor_invoke::Answer),
     Resume,
     Timers,
     Stop(Vec<Ref>, bool),
@@ -503,7 +506,7 @@ fn stop_failed(lua: &Lua) {
     stop_script_callbacks(lua, &scripts, true, false);
 }
 
-/// Hands another VM's message or fire to this VM's callbacks.
+/// Hands another VM's message, fire, Invoke or answer to this VM.
 pub(super) fn deliver(lua: &Lua, job: Serial) -> mlua::Result<()> {
     let (r, name, args, seq) = match job {
         Serial::Message(m) => {
@@ -513,6 +516,8 @@ pub(super) fn deliver(lua: &Lua, job: Serial) -> mlua::Result<()> {
         Serial::Event(r, name, args, seq) => {
             (r, name, args.iter().map(|x| x.unpack(lua)).collect::<mlua::Result<Vec<_>>>()?, seq)
         }
+        Serial::Invoke(call) => return actor_invoke::call(lua, call),
+        Serial::Answer(answer) => return actor_invoke::answered(lua, answer),
         _ => return Ok(()),
     };
     signal_timing::deliver_deferred(lua, r, sig_key_name(lua, &name), args, seq, 0);

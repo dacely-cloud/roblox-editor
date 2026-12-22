@@ -834,6 +834,76 @@ fn actor_parallel_fire_reaches_every_vm() {
     });
 }
 
+/// A BindableFunction's Invoke reaches the callback in whichever VM set it,
+/// with its results, its waits and its error, and the last write counts.
+#[test]
+fn actor_invokes_a_callback_of_another_vm() {
+    watchdog(|| for limit in [1, 3] {
+        let answer = r#"
+            local fn = Instance.new("BindableFunction")
+            fn.Name = "Ask" .. script.Parent.Name
+            fn.OnInvoke = function(n, info)
+                if n == 0 then error("no zero", 0) end
+                task.wait(0.05)
+                return script.Parent.Name, n * 2, {at = info.at + Vector3.one}, nil
+            end
+            fn.Parent = game.ReplicatedStorage
+        "#;
+        let ask = r##"
+            local fn = game.ReplicatedStorage:WaitForChild(WHOM)
+            local name, twice, info, last = fn:Invoke(4, {at = Vector3.one})
+            assert(name == "Answers" or name == "main")
+            assert(twice == 8 and info.at == Vector3.one * 2 and last == nil)
+            assert(select("#", fn:Invoke(4, {at = Vector3.one})) == 4)
+            local ok, e = pcall(fn.Invoke, fn, 0)
+            assert(not ok and e == "no zero", tostring(e))
+            workspace:SetAttribute(KEY, "done")
+        "##;
+        let asks = |whom: &str, key: &str| ask.replace("WHOM", &format!("{whom:?}")).replace("KEY", &format!("{key:?}"));
+        let mut d = Document::new_place();
+        let scripts = [
+            actor_script(&mut d, "Answers", answer),
+            actor_script(&mut d, "Asks", &asks("AskAnswers", "ActorToActor")),
+            actor_script(&mut d, "AsksMain", &format!("{}{}", asks("AskMain", "ActorToMain"), r#"
+                task.desynchronize()
+                local ok, e = pcall(function() return game.ReplicatedStorage.AskMain:Invoke(1) end)
+                task.synchronize()
+                workspace:SetAttribute("parallel", tostring(e))
+            "#)),
+        ];
+        let rt = Runtime::new().unwrap();
+        actor_scheduler::set_limit(&rt.lua, limit);
+        rt.enter(World::new(d, RunMode::Run));
+        rt.bind_globals().unwrap();
+        check(&rt, r#"
+            local fn = Instance.new("BindableFunction")
+            fn.Name = "AskMain"
+            fn.OnInvoke = function(n, info)
+                if n == 0 then error("no zero", 0) end
+                return "main", n * 2, {at = info.at + Vector3.one}, nil
+            end
+            fn.Parent = game.ReplicatedStorage
+        "#);
+        for s in scripts { rt.run_script(s); }
+        check(&rt, &format!("task.spawn(function() {} end)", asks("AskAnswers", "MainToActor")));
+        step(&rt, 60);
+        check(&rt, r#"
+            for _, key in {"ActorToActor", "ActorToMain", "MainToActor"} do
+                assert(workspace:GetAttribute(key) == "done", key)
+            end
+            local parallel = workspace:GetAttribute("parallel")
+            assert(parallel:find("BindableFunction.Invoke is not safe to call in parallel", 1, true), parallel)
+            -- The last write counts, also over another VM's callback.
+            local fn = game.ReplicatedStorage.AskAnswers
+            fn.OnInvoke = function() return "taken over" end
+            assert(fn:Invoke() == "taken over")
+        "#);
+        // (Each refused call is reported once, where the callback ran.)
+        let errors: Vec<_> = rt.leave().output.into_iter().filter(|(level, _)| *level == Level::Error).collect();
+        assert!(errors.len() == 3 && errors.iter().all(|(_, e)| e.contains("no zero")), "{errors:?}");
+    });
+}
+
 /// SharedTable as its reference page has it: which keys it takes, and that
 /// `increment` needs a number to add to.
 #[test]
