@@ -110,6 +110,38 @@ fn blend(a: Xform, b: Xform, alpha: f32) -> Xform {
     }
 }
 
+/// The two instances of a web playtest each have their own `gui::share()`, so
+/// what it holds about the focused TextBox travels with the frames.
+#[cfg(target_arch = "wasm32")]
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Typing {
+    input: Input,
+    /// `GuiShare::focus_events`, for the scripts' Focused and FocusLost.
+    focus: Vec<(Ref, bool, bool, Option<(u8, f32, f32)>)>,
+    click: Option<(Ref, usize)>,
+}
+
+/// The scripts' side: CaptureFocus, ReleaseFocus and the caret they set.
+#[cfg(target_arch = "wasm32")]
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Answer {
+    frame: Frame,
+    focus: Vec<Option<Ref>>,
+    caret: Vec<(Ref, Option<i32>, Option<i32>)>,
+}
+
+/// Text the player typed that the scripts have not published yet. The next
+/// key edits this text, not the older one still in the mirror.
+struct Typed {
+    target: Ref,
+    text: String,
+    frames: u8,
+}
+
+/// An edit sent with one frame's input runs after that frame is captured, so
+/// the second publication is the first with the scripts' answer to it.
+const TYPED_FRAMES: u8 = 2;
+
 struct Motion {
     from: Xform,
     to: Xform,
@@ -121,9 +153,24 @@ pub struct Playback {
     receiver: SnapshotReceiver,
     keyboard: Option<PlayKeyboard>,
     moves: rustc_hash::FxHashMap<Ref, Motion>,
+    typed: Option<Typed>,
 }
 
 impl Playback {
+    fn keep_typed(&mut self, game: &mut Game) {
+        let Some(typed) = self.typed.as_mut() else { return };
+        typed.frames = typed.frames.saturating_sub(1);
+        if typed.frames == 0 || !game.doc.exists(typed.target) {
+            self.typed = None;
+            return;
+        }
+        let value = Variant::String(typed.text.clone());
+        let name = rbx_dom_weak::ustr("Text");
+        if game.doc.dom.get_by_ref(typed.target).and_then(|node| node.properties.get(&name)) != Some(&value) {
+            game.doc.set_prop_live(typed.target, name, value);
+        }
+    }
+
     fn receive(&mut self, game: &mut Game, packet: Frame, at: Instant) {
         let Frame {
             publication: frame,
@@ -166,6 +213,7 @@ impl Playback {
                 self.moves.insert(part, Motion { from, to, at });
             }
         }
+        self.keep_typed(game);
     }
 
     pub fn draw_pose(&mut self, game: &mut Game) {
@@ -193,7 +241,13 @@ impl Playback {
 
     fn input(&mut self, game: &mut Game) -> Input {
         let keyboard = self.keyboard.take().unwrap_or_else(PlayKeyboard::unfocused);
-        Input::take(game, keyboard, preview_edits())
+        let input = Input::take(game, keyboard, preview_edits());
+        for event in &input.gui_events {
+            if let GuiEvent::TextBoxUpdate { r, text: Some(text), .. } = event {
+                self.typed = Some(Typed { target: *r, text: text.clone(), frames: TYPED_FRAMES });
+            }
+        }
+        input
     }
 }
 
@@ -316,7 +370,17 @@ impl Simulation {
     }
 
     pub fn accept(&mut self, bytes: &[u8]) -> Result<(), String> {
-        let input: Input = rmp_serde::from_slice(bytes).map_err(|e| e.to_string())?;
+        let Typing { input, focus, click } = rmp_serde::from_slice(bytes).map_err(|e| e.to_string())?;
+        {
+            let mut share = roblox_editor_engine::gui::share();
+            for event in &focus {
+                share.focus = event.1.then_some(event.0);
+            }
+            share.focus_events.extend(focus);
+            if click.is_some() {
+                share.tb_focus_click = click;
+            }
+        }
         self.controls(input);
         Ok(())
     }
@@ -336,20 +400,44 @@ impl Simulation {
 
     fn publish(&mut self) -> Result<Vec<u8>, String> {
         let _scope = roblox_editor_core::bench::scope("encode");
-        rmp_serde::to_vec(&self.capture()).map_err(|e| e.to_string())
+        let frame = self.capture();
+        let mut share = roblox_editor_engine::gui::share();
+        let answer = Answer {
+            frame,
+            focus: std::mem::take(&mut share.focus_req),
+            caret: std::mem::take(&mut share.tb_script_sel),
+        };
+        drop(share);
+        rmp_serde::to_vec(&answer).map_err(|e| e.to_string())
     }
 }
 
 #[cfg(target_arch = "wasm32")]
 impl Playback {
     pub fn apply(&mut self, game: &mut Game, bytes: &[u8]) -> Result<(), String> {
-        let frame = rmp_serde::from_slice(bytes).map_err(|e| e.to_string())?;
+        let Answer { frame, focus, caret } = rmp_serde::from_slice(bytes).map_err(|e| e.to_string())?;
+        {
+            let mut share = roblox_editor_engine::gui::share();
+            if let Some(last) = focus.last() {
+                share.focus = *last;
+            }
+            share.focus_req.extend(focus);
+            share.tb_script_sel.extend(caret);
+        }
         self.receive(game, frame, Instant::now());
         Ok(())
     }
 
     pub fn controls(&mut self, game: &mut Game) -> Result<Vec<u8>, String> {
-        rmp_serde::to_vec(&self.input(game)).map_err(|e| e.to_string())
+        let input = self.input(game);
+        let mut share = roblox_editor_engine::gui::share();
+        let typing = Typing {
+            input,
+            focus: std::mem::take(&mut share.focus_events),
+            click: share.tb_focus_click.take(),
+        };
+        drop(share);
+        rmp_serde::to_vec(&typing).map_err(|e| e.to_string())
     }
 }
 
