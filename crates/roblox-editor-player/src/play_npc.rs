@@ -885,6 +885,7 @@ impl Game {
             }
         };
         // Humanoids whose Jump latch the state machine used up this frame.
+        let mut limbs: Vec<(Ref, bool)> = Vec::new();
         let mut jump_spent: Vec<Ref> = Vec::new();
         let mut sit_spent: Vec<Ref> = Vec::new();
         let mut ps_spent: Vec<Ref> = Vec::new();
@@ -1074,6 +1075,17 @@ impl Game {
                 None => 1,
             };
             if let Some((from, to)) = change {
+                // (as `hum_state_collide`: limbs collide in Swimming, where the
+                // water carries them, and in no other state)
+                let want = to == State::Swimming;
+                if let Some(view) = n.view.as_ref() {
+                    limbs.extend(
+                        view.collide
+                            .iter()
+                            .filter(|&(&r, &on)| on != want && self.doc.dom.get_by_ref(r).is_some_and(|i| hum_glue::is_limb(&i.name)))
+                            .map(|(&r, _)| (r, want)),
+                    );
+                }
                 n.last_speed = if to == State::Running { 0.0 } else { -1.0 };
                 s.npcs.events.push(NpcEvent::State(humanoid, from, to));
             }
@@ -1146,6 +1158,13 @@ impl Game {
                     s.physics.set_velocity(root, v_avg);
                 }
             }
+        }
+        for (r, on) in limbs {
+            if let Some(inst) = self.doc.dom.get_by_ref_mut(r) {
+                inst.properties.insert(ustr("CanCollide"), Variant::Bool(on));
+            }
+            self.doc.mark_prop(r, ustr("CanCollide"));
+            self.record(RepOp::Prop(r, "CanCollide".into()));
         }
         for humanoid in jump_spent {
             if let Some(inst) = self.doc.dom.get_by_ref_mut(humanoid) {
@@ -1753,6 +1772,55 @@ mod tests {
         "#);
         run(3, "assert(_G.t.new.Occupant == _G.t.other.h) _G.t.other.h.Parent:Destroy()");
         run(3, "assert(_G.t.new.Occupant == nil and not _G.t.new:FindFirstChild('SeatWeld'), 'nor do the destroyed')");
+    }
+
+    /// Server Humanoids swim as the player's does: their limbs collide in the water, which
+    /// carries them (Studio: R15 11.12 and R6 13.26 studs/s forward, rising 1.63 and 0.446).
+    #[test]
+    fn npcs_swim_and_float() {
+        let mut game = Game::new(None);
+        game.start_play(RunMode::Run, &mut (), false, None);
+        let ctx = egui::Context::default();
+        let mut run = |frames: usize, src: &str| {
+            for _ in 0..frames {
+                game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+            }
+            assert_eq!(game.run_luau(Side::Server, src), None);
+        };
+        run(0, r#"
+            _G.s = {}
+            for i, rig in { "R15", "R6" } do
+                local at = Vector3.new(600 * i, 500, 0)
+                workspace.Terrain:FillBlock(CFrame.new(at), Vector3.new(160, 80, 160), Enum.Material.Water)
+                local m = game:GetService("Players"):CreateHumanoidModelFromDescription(
+                    Instance.new("HumanoidDescription"), Enum.HumanoidRigType[rig])
+                m.Parent = workspace
+                m:PivotTo(CFrame.new(at))
+                _G.s[rig] = { m = m, h = m.Humanoid, root = m.HumanoidRootPart, y = at.Y }
+            end
+        "#);
+        run(60, r#"
+            for rig, s in _G.s do
+                assert(s.h:GetState() == Enum.HumanoidStateType.Swimming, rig .. s.h:GetState().Name)
+                assert((s.m:FindFirstChild("LeftUpperArm") or s.m["Left Arm"]).CanCollide, "limbs collide in the water")
+                assert(s.root.AssemblyLinearVelocity.Y > 0, rig .. " sinks: " .. s.root.AssemblyLinearVelocity.Y)
+                s.h:Move(-Vector3.zAxis)
+            end
+        "#);
+        run(90, r#"
+            for rig, want in { R15 = { 11.12, 1.63 }, R6 = { 13.26, 0.446 } } do
+                local v = _G.s[rig].root.AssemblyLinearVelocity
+                assert(math.abs(-v.Z - want[1]) < 0.8 and math.abs(v.Y - want[2]) < 0.4, rig .. " swims at " .. tostring(v))
+                _G.s[rig].h:Move(Vector3.zero)
+                _G.s[rig].m:PivotTo(CFrame.new(_G.s[rig].root.Position + Vector3.new(0, 200, 0)))
+            end
+        "#);
+        run(10, r#"
+            for rig, s in _G.s do
+                assert(s.h:GetState() == Enum.HumanoidStateType.Freefall, rig .. s.h:GetState().Name)
+                assert(not (s.m:FindFirstChild("LeftUpperArm") or s.m["Left Arm"]).CanCollide, "and not out of it")
+            end
+        "#);
     }
 
     #[test]

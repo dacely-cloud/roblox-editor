@@ -321,6 +321,12 @@ impl HumDyn {
     }
 }
 
+/// A body part whose CanCollide the Humanoid's state sets (`hum_state_collide`).
+pub(super) fn is_limb(name: &str) -> bool {
+    !matches!(name, "HumanoidRootPart" | "Head" | "Torso" | "UpperTorso" | "LowerTorso")
+        && roblox_editor_core::body::is_body_part_name(name)
+}
+
 impl Game {
     /// The Lua side of the frame before the world steps (Studio's order):
     /// PreAnimation, then (after stepHumanoid, `hum_pre`) the Animator,
@@ -1534,8 +1540,7 @@ impl Game {
             .dom
             .descendants_of(model)
             .filter(|i| doc::is_a(&i.class, "BasePart"))
-            .filter(|i| !matches!(i.name.as_str(), "HumanoidRootPart" | "Head" | "Torso" | "UpperTorso" | "LowerTorso"))
-            .filter(|i| roblox_editor_core::body::is_body_part_name(&i.name))
+            .filter(|i| is_limb(&i.name))
             .map(|i| i.referent())
             .collect();
         for r in limbs {
