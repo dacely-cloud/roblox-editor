@@ -97,11 +97,16 @@ fn nested_scopes_frames_counters_and_tree() {
     assert_eq!(st.self_ns + tree.nodes[o].children.iter().map(|&c| tree.nodes[c].stats.incl_ns).sum::<u64>(), st.incl_ns);
 
     let hot = hot_list(&cap, t0, t1, |_| true);
-    assert_eq!(cap.name(hot[0].name), "inner");
+    // (which scope took longest is the machine's business: a thread that was
+    // put aside in "outer" makes that one the hottest)
+    assert!(hot.windows(2).all(|w| w[0].stats.self_ns >= w[1].stats.self_ns));
+    let hot_inner = hot.iter().find(|e| cap.name(e.name) == "inner").unwrap();
+    assert_eq!((hot_inner.stats.calls, hot_inner.stats.self_ns), (3, inner_node.stats.incl_ns));
 
     let f = cap.render_frames()[1];
     let by = category_breakdown(main, f.start, f.end);
-    assert!(by[Cat::Script as usize] > by[Cat::Physics as usize]);
+    // inner's 500 µs and the script's 100 µs; outer's own 300 µs.
+    assert!(by[Cat::Script as usize] >= 600_000 && by[Cat::Physics as usize] >= 300_000, "{by:?}");
     assert_eq!(by.iter().sum::<u64>(), f.dur());
 }
 

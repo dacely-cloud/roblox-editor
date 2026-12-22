@@ -2360,6 +2360,13 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// The mobile mode is one per process and picks the key of other options
+    /// (the virtual mouse): tests that set it or read through it take turns.
+    fn mobile_mode() -> std::sync::MutexGuard<'static, ()> {
+        static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        ONE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     #[test]
     fn frame_limit_takes_presets_and_typed_numbers() {
         assert_eq!(parse_fps("unlimited"), None);
@@ -2648,6 +2655,7 @@ mod tests {
 
     #[test]
     fn mobile_ui_state_persists_and_restores() {
+        let _mode = mobile_mode();
         let prev_mob = MOBILE_UI_OVERRIDE.load(Ordering::Relaxed);
         let prev_fly = DESKTOP_FLY_PAD_OVERRIDE.load(Ordering::Relaxed);
         let prev_classic = CLASSIC_THUMBSTICK_OVERRIDE.load(Ordering::Relaxed);
@@ -2686,6 +2694,7 @@ mod tests {
 
     #[test]
     fn android_tablet_width_threshold_defaults_to_desktop() {
+        let _mode = mobile_mode();
         assert!(!android_prefers_desktop_ui(0.0));
         assert!(!android_prefers_desktop_ui(412.0));
         assert!(!android_prefers_desktop_ui(599.0));
@@ -2765,6 +2774,7 @@ mod tests {
 
     #[test]
     fn virtual_mouse_settings_defaults_gating_reset_and_layout() {
+        let _mode = mobile_mode();
         set_virtual_mouse_enabled(false);
         assert!(!virtual_mouse_enabled());
         assert_eq!(virtual_mouse_sensitivity_id(), "1.0x");
