@@ -693,6 +693,9 @@ pub enum TexMode {
     /// SurfaceAppearance AlphaMode TintMask: texel alpha says where Color
     /// tints the texture; the part stays opaque.
     TintMask,
+    /// SurfaceAppearance AlphaMode Opaque: the texture times its Color, as if
+    /// every texel's alpha were 1 (Creator docs).
+    Solid,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -12998,6 +13001,7 @@ fn tex_mode(p: &PartDraw) -> f32 {
         (TexMode::Cutout, Some(_)) => CUTOUT_TEX_MODE,
         (TexMode::OpaqueTinted, Some(_)) => 5.0,
         (TexMode::TintMask, Some(_)) => 6.0,
+        (TexMode::Solid, Some(_)) => 7.0,
     }
 }
 

@@ -1982,6 +1982,8 @@ fn shade_opaque_low(in: PartOut, use_shadow_map: bool) -> vec4<f32> {
             base *= squared;
         } else if (mode == 6u) {
             base = sq(raw * mix(vec3<f32>(1.0), pd.tint.rgb, sample.a)) * max(in_emissive_albedo, 0.0);
+        } else if (mode == 7u) {
+            base = sq(raw * pd.tint.rgb) * max(in_emissive_albedo, 0.0);
         } else {
             base = squared * in_emissive_albedo * vertex_tint;
         }
@@ -2203,7 +2205,8 @@ fn part_shade(in: PartOut) -> vec4<f32> {
     // multiplies the raw texel (VARYING7, a per-instance constant), the
     // vertex colour only the part colour (VARYING2); every AlphaMode mixes
     // before squaring. Overlay: mix(VARYING2, texel x Color, a); Transparency:
-    // texel x Color, alpha x a; TintMask: mix(texel, texel x Color, a).
+    // texel x Color, alpha x a; TintMask: mix(texel, texel x Color, a);
+    // Opaque: texel x Color, a taken as 1 (Creator docs).
     let surface = pd.tint.w > 0.5;
     let sa_raw = t_raw * pd.tint.rgb * sqrt(max(in_emissive_albedo, 0.0));
     if (mode == 1u && surface) {
@@ -2215,6 +2218,8 @@ fn part_shade(in: PartOut) -> vec4<f32> {
     } else if (mode == 6u) {
         let raw = t_raw * mix(vec3<f32>(1.0), pd.tint.rgb, t.a) * sqrt(max(in_emissive_albedo, 0.0));
         base = raw * raw;
+    } else if (mode == 7u) {
+        base = sa_raw * sa_raw;
     } else if (mode == 2u) {
         base = t.rgb * base;
         alpha = alpha * t.a;

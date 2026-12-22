@@ -2665,7 +2665,7 @@ impl Game {
                 (sp.mesh_asset.is_some() && d.custom_mesh.is_some()) as u32,
                 matches!(
                     d.tex_mode,
-                    TexMode::Over | TexMode::Opaque | TexMode::OpaqueTinted | TexMode::Cutout | TexMode::TintMask
+                    TexMode::Over | TexMode::Opaque | TexMode::OpaqueTinted | TexMode::Cutout | TexMode::TintMask | TexMode::Solid
                 ) as u32,
                 extra.len() as u32,
                 (sp.clothing.is_some() && d.texture.is_some()) as u32,

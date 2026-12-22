@@ -390,7 +390,7 @@ fn export_material(doc:&Document, r:Ref, sp:&scene::ScenePart, color:[f32;3], al
         let mode=if variant_base.is_some(){TexMode::Opaque}else{sp.tex_kind};
         let key=if variant_base.is_some(){format!("variant:{color:?}:{}",src.key)}else{match mode {
             TexMode::Over=>format!("base:{mode:?}:{color:?}:{tint:?}:{}",src.key),
-            TexMode::TintMask|TexMode::Cutout=>format!("base:{mode:?}:{tint:?}:{}",src.key),
+            TexMode::TintMask|TexMode::Cutout|TexMode::Solid=>format!("base:{mode:?}:{tint:?}:{}",src.key),
             TexMode::OpaqueTinted=>format!("base:{mode:?}:{vertex:?}:{}",src.key),
             _=>format!("base:{mode:?}:{}",src.key),
         }};
@@ -404,7 +404,7 @@ fn export_material(doc:&Document, r:Ref, sp:&scene::ScenePart, color:[f32;3], al
                         TexMode::Over => srgb_linear(color[k])*(1.0-a)+tex*srgb_linear(tint[k])*a,
                         TexMode::TintMask => tex*((1.0-a)+srgb_linear(tint[k])*a),
                         TexMode::OpaqueTinted => tex*srgb_linear(vertex[k]),
-                        TexMode::Cutout => tex*srgb_linear(tint[k]),
+                        TexMode::Cutout|TexMode::Solid => tex*srgb_linear(tint[k]),
                         _ => tex,
                     }};
                     px[k]=pixel_byte(linear_srgb(value));

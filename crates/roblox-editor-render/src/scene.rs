@@ -351,10 +351,11 @@ fn surface_details(
             "SurfaceAppearance" if sa_unloaded(doc, *c) => {}
             "SurfaceAppearance" => {
                 // AlphaMode: Overlay 0 (alpha blends over Color), Transparency 1,
-                // TintMask 2 (alpha says where Color tints).
+                // TintMask 2 (alpha says where Color tints), Opaque 3 (alpha ignored).
                 let kind = match enum_u32(doc.prop(*c, "AlphaMode")) {
                     Some(1) => crate::render::TexMode::Cutout,
                     Some(2) => crate::render::TexMode::TintMask,
+                    Some(3) => crate::render::TexMode::Solid,
                     _ => crate::render::TexMode::Over,
                 };
                 // Without a ColorMap or TexturePack the SurfaceAppearance
@@ -4299,6 +4300,28 @@ mod tests {
         let d = scene.get(dyn_head).expect("dyn_head in scene");
         assert_eq!(d.texture_id.as_deref(), Some("rbxassetid://444"));
         assert_eq!(d.tex_kind, crate::render::TexMode::Over);
+    }
+
+    /// AlphaMode's four values each draw their own way: Opaque "ignores the
+    /// ColorMap alpha channel and assumes an opacity value of 1 everywhere"
+    /// (Creator docs), where it was drawn as Overlay.
+    #[test]
+    fn each_alpha_mode_has_its_own_drawing() {
+        use crate::render::TexMode;
+        use rbx_dom_weak::types::{ContentId, Enum};
+        let mut doc = Document::new_place();
+        let ws = doc.default_parent();
+        let parts = [0, 1, 2, 3].map(|mode| {
+            let sa = InstanceBuilder::new("SurfaceAppearance")
+                .with_property("ColorMap", ContentId::from("rbxassetid://1"))
+                .with_property("AlphaMode", Enum::from_u32(mode));
+            let mesh = InstanceBuilder::new("MeshPart").with_property("MeshId", ContentId::from("rbxassetid://2"));
+            doc.insert(ws, mesh.with_child(sa))
+        });
+        let mut scene = Scene::default();
+        scene.sync(&mut doc);
+        let kinds = parts.map(|p| scene.get(p).expect("in the scene").tex_kind);
+        assert_eq!(kinds, [TexMode::Over, TexMode::Cutout, TexMode::TintMask, TexMode::Solid]);
     }
 
     /// The December 2026 SurfaceAppearance controls: at their defaults the
