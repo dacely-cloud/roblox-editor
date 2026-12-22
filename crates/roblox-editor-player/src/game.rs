@@ -68,6 +68,9 @@ pub struct Game {
     /// Every drawn frame may be a picture: it redraws all shadows its lights
     /// need instead of a few lights per frame.
     pub still: bool,
+    /// A video between two of its frames: this tick updates everything but
+    /// draws no picture of the world.
+    pub(crate) between_frames: bool,
     /// The rig picker: Some(R15 / R6) is an explicit choice that wins over
     /// the place's setting and the avatar; None (Auto) lets them decide.
     pub play_rig: Option<roblox_editor_engine::rig::RigType>,
@@ -487,6 +490,7 @@ impl Game {
             play_input_pose_due: false,
             fixed_dt: None,
             still: false,
+            between_frames: false,
             play_rig: None,
             play_shows_client: true,
             allow_multi_window: true,

@@ -628,6 +628,7 @@ pub fn run() -> eframe::Result<()> {
             },
             move |ctx, rs| PlayerApp::new(ctx, rs, None, open, run, demo, multi_clients, network),
             PlayerApp::frame,
+            |app, skipped| app.game.between_video_frames(skipped),
             |app, ctx, last| {
                 let playing = app.game.is_playing() && app.run.play_game_time.is_some();
                 if playing && last {

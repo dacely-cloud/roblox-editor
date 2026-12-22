@@ -3357,6 +3357,13 @@ impl Game {
         prof
     }
 
+    /// Whether a video skips this tick. Once it skips any, fewer frames are
+    /// drawn than ticks pass, so each must bring all of its shadows up to date.
+    pub fn between_video_frames(&mut self, skipped: bool) {
+        self.between_frames = skipped;
+        self.still |= skipped;
+    }
+
     pub fn draw_world(
         &mut self,
         ctx: &egui::Context,
@@ -3510,8 +3517,9 @@ impl Game {
             }
         }
         // A timed still needs every simulation, lighting, asset and effect
-        // update, but no color target until its warm-up window.
-        if !rasterize {
+        // update, but no color target until its warm-up window. A video needs
+        // none between two of its frames.
+        if !rasterize || self.between_frames {
             roblox_editor_engine::gui::share().blur_detail = quality.map(|p| p.detail() as u8);
             return;
         }

@@ -1587,6 +1587,7 @@ pub fn run() -> eframe::Result<()> {
             },
             move |ctx, rs| app::RobloxEditorApp::new_in(ctx, rs, None, open, harness, demo),
             app::RobloxEditorApp::frame,
+            |app, skipped| app.ed.game.between_video_frames(skipped),
             |app, ctx, last| {
                 let playing = app.ed.game.is_playing() && app.ed.harness.run.play_game_time.is_some();
                 if playing && last {

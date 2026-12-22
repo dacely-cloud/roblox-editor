@@ -80,6 +80,11 @@ impl Request {
         }
     }
 
+    /// Whether the tick after 'elapsed' ones is not video frame 'written' + 1.
+    fn skips(&self, elapsed: u32, written: u32) -> bool {
+        elapsed > 0 && elapsed + 1 != self.sample_tick(written + 1)
+    }
+
     pub(super) fn start(self, format: &str) -> Result<Encoder, String> {
         // Give FFmpeg an exclusively created output in the private staging directory.
         let speaker = Speaker::start()?;
@@ -148,6 +153,12 @@ pub(super) struct Encoder {
 impl Encoder {
     pub(super) fn last_tick(&self) -> bool {
         self.elapsed + 1 == self.request.ticks
+    }
+
+    /// The next Play tick is not one of the video's frames. Loading passes
+    /// before the first tick are always drawn: they warm the renderer up.
+    pub(super) fn between_frames(&self) -> bool {
+        self.request.skips(self.elapsed, self.written)
     }
 
     /// Count only Play ticks. Loading passes and layout passes do not
@@ -318,6 +329,15 @@ mod tests {
                     previous = tick;
                 }
                 assert_eq!(previous, ticks);
+                // Every tick a frame is taken from is drawn. At 60 fps that is all of them.
+                let mut written = 0;
+                for elapsed in 0..ticks {
+                    let taken = elapsed + 1 == request.sample_tick(written + 1);
+                    assert_eq!(request.skips(elapsed, written), elapsed > 0 && !taken);
+                    assert!(fps < PLAY_HZ || !request.skips(elapsed, written));
+                    written += u32::from(taken);
+                }
+                assert_eq!(written, request.frames);
             }
         }
         request.fps = 24;

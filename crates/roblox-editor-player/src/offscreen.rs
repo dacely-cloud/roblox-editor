@@ -156,11 +156,13 @@ fn screenshot(rs: &egui_wgpu::RenderState, [w, h]: [u32; 2], data: &[u8], row: u
 /// Runs the app until it asks to close; returns the exit code.
 /// For MP4 export, 'video_frame' reports whether this pass rendered Play
 /// and finishes the harness when the last requested frame is ready.
+/// 'between_frames' tells the app before each pass whether the video skips it.
 pub fn run<A: eframe::App>(
     config: egui_wgpu::WgpuConfiguration,
     opts: Options,
     make: impl FnOnce(&egui::Context, Option<egui_wgpu::RenderState>) -> A,
     mut draw: impl FnMut(&mut A, &mut egui::Ui),
+    between_frames: impl Fn(&mut A, bool),
     video_frame: impl Fn(&mut A, &egui::Context, bool) -> bool,
 ) -> i32 {
     let ctx = egui::Context::default();
@@ -251,6 +253,9 @@ pub fn run<A: eframe::App>(
             v.monitor_size = Some(points);
         }
         app.raw_input_hook(&ctx, &mut raw);
+        if let Some(encoder) = &video {
+            between_frames(&mut app, encoder.between_frames());
+        }
         let mut playing = false;
         let mut capture = false;
         let mut out = ctx.run_ui(raw, |ui| {
