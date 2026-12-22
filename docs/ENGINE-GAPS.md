@@ -485,6 +485,27 @@ Early Access). Still open:
   the camera, narrow spot and surface light banding at half precision (750);
   MaterialService:SetUse2022Materials (in the current API dump).
 
+## Faces (FACS), December 2026
+
+A head whose mesh carries FACS data is posed by its FaceControls: values a
+script sets (Dec 2026: also before the first Play frame), and the
+FaceControls channels of KeyframeSequences and CurveAnimations playing on an
+Animator, blended as joints are. Rules: the public mesh format description
+(devforum 326114) and the FaceControls reference; checked on Roblox's public
+heads 13021695400 and 13020957350 with its public moods 138554339515833,
+10789316847 and 10789320410. The values stay on the side that set them (API
+dump: NotReplicated). Open:
+
+- **The default character has no face to move**: the public default head
+  11445807850 has face bones but no FACS data and its template no
+  FaceControls; the current one (123480233606534) answers 401 signed out.
+- **Not compared with Studio**: no reference pictures. Estimates: Bone
+  instances named as the face rig's bones take the pose too; the server's
+  Animator evaluates faces.
+- **Script access**: old reports (devforum 2005160, 2512205) say game scripts
+  couldn't use FaceControls' properties; the API dump of today gives them no
+  security, so scripts here can.
+
 ## Rendering against Roblox's documentation (December 2026)
 
 Open, with the reason:

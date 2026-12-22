@@ -38,10 +38,26 @@ pub struct Base {
     pub firsts: Vec<u32>,
     pub corner_unique: Vec<u32>,
     /// The mesh's FACS rig (dynamic heads), posed by a FaceControls child.
-    pub facs: Option<roblox_editor_core::mesh::Facs>,
+    pub facs: Option<FaceRig>,
     /// Every corner's weights sum to 255/255 (else even the rest pose
     /// moves: Studio pulls the missing weight toward the world origin).
     pub whole: bool,
+}
+
+/// A head's FACS poses, its controls as FaceControls' property keys and its
+/// rows as the mesh's bones, so posing a face looks nothing up by name.
+pub struct FaceRig {
+    facs: roblox_editor_core::mesh::Facs,
+    controls: Vec<rbx_dom_weak::Ustr>,
+    rows: Vec<Option<usize>>,
+}
+
+impl FaceRig {
+    pub fn new(facs: roblox_editor_core::mesh::Facs, skin: &roblox_editor_core::mesh::Skin) -> Self {
+        let controls = facs.controls.iter().map(|c| rbx_dom_weak::ustr(roblox_editor_core::mesh::control_property(c))).collect();
+        let rows = facs.bones.iter().map(|n| skin.bones.iter().position(|b| b.name == *n)).collect();
+        Self { facs, controls, rows }
+    }
 }
 
 /// Parsed skinned meshes by content id (None: not skinned / unreadable).
@@ -137,8 +153,8 @@ fn parse_base(bytes: &[u8]) -> Option<Arc<Base>> {
             colors,
             extent,
             center,
+            facs: roblox_editor_core::mesh::parse_mesh_facs(bytes).map(|f| FaceRig::new(f, &skin)),
             skin,
-            facs: roblox_editor_core::mesh::parse_mesh_facs(bytes),
         }))
     })
 }
@@ -822,35 +838,48 @@ pub fn clear_slots() {
     }
 }
 
-/// FACS offsets (bone name → local frame) from the part's FaceControls.
-fn facs_offsets(doc: &Document, part: Ref, base: &Base, scale: Vec3) -> HashMap<String, Xform> {
-    let mut out = HashMap::new();
-    let Some(f) = &base.facs else { return out };
-    let Some(fc) = doc
-        .dom
-        .get_by_ref(part)
-        .and_then(|i| i.children().iter().copied().find(|c| doc.class_of(*c).is_some_and(|k| k == "FaceControls")))
-    else {
-        return out;
-    };
-    let value = |c: &str| {
-        if let Some(&v) = doc.visual_facs.get(&(fc, rbx_dom_weak::ustr(c))) {
-            return v;
-        }
-        match doc.prop(fc, c) {
-            Some(Variant::Float32(v)) => v,
-            Some(Variant::Float64(v)) => v as f32,
-            _ => 0.0,
+/// Each mesh bone's FACS offset (its local frame, in the bone's own) from the
+/// part's FaceControls; None with every control at 0, which costs a look at
+/// the values that were ever set.
+fn facs_offsets(doc: &Document, part: Ref, base: &Base, scale: Vec3) -> Option<Vec<Option<Xform>>> {
+    let f = base.facs.as_ref()?;
+    let fc = doc.dom.get_by_ref(part)?.children().iter().copied().filter_map(|c| doc.dom.get_by_ref(c)).find(|c| c.class == "FaceControls")?;
+    let mut w: Option<Vec<f32>> = None;
+    let mut set = |key: rbx_dom_weak::Ustr, v: f32| {
+        if v != 0.0 || w.is_some() {
+            if let Some(i) = f.controls.iter().position(|c| *c == key) {
+                w.get_or_insert_with(|| vec![0.0; f.controls.len()])[i] = v;
+            }
         }
     };
-    for (name, p, r) in roblox_editor_core::mesh::pose(f, &value) {
+    for (k, v) in fc.properties.iter() {
+        match v {
+            Variant::Float32(v) => set(*k, *v),
+            Variant::Float64(v) => set(*k, *v as f32),
+            _ => {}
+        }
+    }
+    // (Edit mode's preview of an animation stands over the values kept)
+    for (&(r, k), &v) in &doc.visual_facs {
+        if r == fc.referent() {
+            set(k, v);
+        }
+    }
+    let live = f.facs.live_columns(&w?);
+    if live.is_empty() {
+        return None;
+    }
+    let mut out = vec![None; base.skin.bones.len()];
+    for (row, bone) in f.rows.iter().enumerate() {
+        let Some(bone) = *bone else { continue };
+        let (p, r) = f.facs.row_pose(row, &live);
         if p == [0.0; 3] && r == [0.0; 3] {
             continue;
         }
         let rot = Mat3::from_euler(glam::EulerRot::XYZ, r[0].to_radians(), r[1].to_radians(), r[2].to_radians());
-        out.insert(name, Xform { pos: Vec3::from(p) * scale, rot });
+        out[bone] = Some(Xform { pos: Vec3::from(p) * scale, rot });
     }
-    out
+    Some(out)
 }
 
 /// The Bones that may skin a part: its own descendants first, then the
@@ -900,7 +929,7 @@ static WORLD: std::sync::LazyLock<Mutex<WorldMemo>> =
     std::sync::LazyLock::new(|| Mutex::new(WorldMemo { doc: 0, revision: 0, memo: Default::default() }));
 
 impl Frames<'_> {
-    fn world_with_facs(&mut self, r: Ref, facs: Option<&HashMap<String, Xform>>) -> Xform {
+    fn world_with_facs(&mut self, r: Ref, facs: Option<&rustc_hash::FxHashMap<Ref, Xform>>) -> Xform {
         if let Some(x) = self.memo.get(&r) {
             return *x;
         }
@@ -914,7 +943,7 @@ impl Frames<'_> {
             // Compose FaceControls FACS offset onto animated or static Bones.
             // Skip only if avatar_face::step() already baked the exact FACS
             // offset into Bone.Transform (avoids double-application in Play).
-            if let Some(l) = facs.and_then(|f| f.get(&i.name)).copied() {
+            if let Some(l) = facs.and_then(|f| f.get(&r)).copied() {
                 let already_applied = (bone_tr.pos - l.pos).length_squared() < 1e-6
                     && bone_tr.rot.abs_diff_eq(l.rot, 1e-4);
                 if !already_applied {
@@ -948,7 +977,18 @@ impl Frames<'_> {
 /// every bone is at its bind pose.
 pub fn matrices(doc: &Document, part: Ref, base: &Base, scale: Vec3) -> Option<Vec<Xform>> {
     let look = lookup(doc, part, base);
-    let facs = if base.facs.is_some() { facs_offsets(doc, part, base, scale) } else { HashMap::new() };
+    let facs = facs_offsets(doc, part, base, scale);
+    // The Bones among them (a head has none of its own: Roblox keeps its face
+    // rig inside the mesh; an EditableMesh or imported rig may).
+    let bone_facs: rustc_hash::FxHashMap<Ref, Xform> = facs
+        .iter()
+        .flatten()
+        .zip(&look.bones)
+        .filter_map(|(x, t)| match (x, t) {
+            (Some(x), Some(Target::Bone(b))) => Some((*b, *x)),
+            _ => None,
+        })
+        .collect();
     let mut world = WORLD.lock().unwrap_or_else(|e| e.into_inner());
     if world.doc != doc.id || world.revision != doc.revision {
         world.doc = doc.id;
@@ -956,7 +996,7 @@ pub fn matrices(doc: &Document, part: Ref, base: &Base, scale: Vec3) -> Option<V
         world.memo.clear();
     }
     let mut facs_memo = rustc_hash::FxHashMap::default();
-    let mut frames = if facs.is_empty() {
+    let mut frames = if bone_facs.is_empty() {
         Frames { doc, memo: &mut world.memo }
     } else {
         // Keep FACS-posed bone frames isolated from the shared skeleton cache
@@ -964,7 +1004,7 @@ pub fn matrices(doc: &Document, part: Ref, base: &Base, scale: Vec3) -> Option<V
         drop(world);
         Frames { doc, memo: &mut facs_memo }
     };
-    let facs_opt = (!facs.is_empty()).then_some(&facs);
+    let facs_opt = (!bone_facs.is_empty()).then_some(&bone_facs);
     let n = base.skin.bones.len();
     let bind: Vec<Xform> = base
         .skin
@@ -1005,7 +1045,7 @@ pub fn matrices(doc: &Document, part: Ref, base: &Base, scale: Vec3) -> Option<V
                 None => {
                     // No Bone or BasePart: follows its parent rigidly, times
                     // any FaceControls FACS offset for this bone.
-                    let local = facs.get(&sb.name).copied();
+                    let local = facs.as_ref().and_then(|f| f[i]);
                     let apply_facs = |base_m: Xform| match local {
                         Some(l) => mul(&base_m, &mul(&bind[i], &mul(&l, &bind_inv[i]))),
                         None => base_m,
@@ -1827,6 +1867,17 @@ mod tests {
             two: vec![],
             three: vec![],
         };
+        let skin = Skin {
+            bones: vec![
+                SkinBone { name: "Jaw".into(), parent: None, pos: Vec3::ZERO, rot: Mat3::IDENTITY },
+                SkinBone { name: "LowerLip".into(), parent: Some(0), pos: Vec3::new(0.0, -0.2, 0.0), rot: Mat3::IDENTITY },
+            ],
+            corner_bones: vec![[0, 1, 0, 0]; 3],
+            corner_weights: vec![[0.5, 0.5, 0.0, 0.0]; 3],
+            corner_vertex: vec![0, 1, 2],
+            vertex_bones: vec![],
+            vertex_weights: vec![],
+        };
         let base = Base {
             positions: vec![Vec3::ZERO; 3],
             normals: vec![Vec3::Y; 3],
@@ -1834,20 +1885,10 @@ mod tests {
             colors: vec![Vec4::ONE; 3],
             extent: Vec3::splat(2.0),
             center: Vec3::ZERO,
-            skin: Skin {
-                bones: vec![
-                    SkinBone { name: "Jaw".into(), parent: None, pos: Vec3::ZERO, rot: Mat3::IDENTITY },
-                    SkinBone { name: "LowerLip".into(), parent: Some(0), pos: Vec3::new(0.0, -0.2, 0.0), rot: Mat3::IDENTITY },
-                ],
-                corner_bones: vec![[0, 1, 0, 0]; 3],
-                corner_weights: vec![[0.5, 0.5, 0.0, 0.0]; 3],
-                corner_vertex: vec![0, 1, 2],
-                vertex_bones: vec![],
-                vertex_weights: vec![],
-            },
+            facs: Some(FaceRig::new(facs, &skin)),
+            skin,
             firsts: vec![0, 1, 2],
             corner_unique: vec![0, 1, 2],
-            facs: Some(facs),
             whole: true,
         };
 
@@ -1856,6 +1897,13 @@ mod tests {
         let mats = matrices(&doc, head, &base, Vec3::ONE).expect("animated + FACS must produce matrices");
         assert!((mats[0].pos.y - 0.25).abs() < 1e-4, "expected Jaw pos.y=0.25, got {:?}", mats[0].pos);
         assert!((mats[1].pos.y - 0.25).abs() < 1e-4, "expected child LowerLip to inherit Jaw FACS, got {:?}", mats[1].pos);
+
+        // Every control at 0 poses nothing, whatever was set before.
+        assert!(facs_offsets(&doc, head, &base, Vec3::ONE).is_some());
+        let fc = face_controls(&doc, head)[0];
+        doc.dom.get_by_ref_mut(fc).unwrap().properties.insert(rbx_dom_weak::ustr("JawDrop"), Variant::Float32(0.0));
+        assert!(facs_offsets(&doc, head, &base, Vec3::ONE).is_none());
+        doc.dom.get_by_ref_mut(fc).unwrap().properties.insert(rbx_dom_weak::ustr("JawDrop"), Variant::Float32(1.0));
 
         // 2. When avatar_face::step() already baked the exact FACS offset into Bone.Transform,
         //    matrices() must NOT double-apply it (pos.y stays -0.25, not -0.50).
@@ -1991,6 +2039,40 @@ mod cache_probe {
         if let Some(f) = f {
             println!("controls {:?}", &f.controls);
             println!("bones {:?}", &f.bones[..f.bones.len().min(12)]);
+        }
+    }
+
+    /// Cost of posing a real head (µs per head, p50 / p99), its controls at
+    /// 0, a smiling jaw, and all 50 set:
+    /// `SKIN_PROBE=path cargo test --release -p roblox-editor-render -p roblox-editor-player skin::cache_probe::pose_cost -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn pose_cost() {
+        use rbx_dom_weak::{types::Variant, InstanceBuilder, WeakDom};
+        let Ok(p) = std::env::var("SKIN_PROBE") else { return };
+        let base = super::parse_base(&std::fs::read(p).unwrap()).expect("a skinned mesh");
+        let codes = roblox_editor_core::mesh::parse_mesh_facs(&std::fs::read(std::env::var("SKIN_PROBE").unwrap()).unwrap()).expect("FACS").controls;
+        for (label, set) in [("rest", 0usize), ("jaw and smile", 3), ("all", 50)] {
+            let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+            let ws = dom.insert(dom.root_ref(), InstanceBuilder::new("Workspace"));
+            let head = dom.insert(ws, InstanceBuilder::new("MeshPart").with_name("Head"));
+            let mut fc = InstanceBuilder::new("FaceControls");
+            let mut names: Vec<&str> = codes.iter().map(|c| roblox_editor_core::mesh::control_property(c)).collect();
+            names.sort_by_key(|n| !matches!(*n, "JawDrop" | "LeftLipCornerPuller" | "RightLipCornerPuller"));
+            for c in names.into_iter().filter(|c| !c.is_empty()).take(set) {
+                fc = fc.with_property(c, Variant::Float32(0.7));
+            }
+            dom.insert(head, fc);
+            let doc = roblox_editor_core::doc::Document::from_play_dom(dom, "pose_cost".into());
+            let mut t: Vec<f64> = (0..20_000)
+                .map(|_| {
+                    let at = std::time::Instant::now();
+                    std::hint::black_box(super::matrices(&doc, head, &base, glam::Vec3::ONE));
+                    at.elapsed().as_secs_f64() * 1e6
+                })
+                .collect();
+            t.sort_by(f64::total_cmp);
+            println!("{label}: p50 {:.2} p99 {:.2} µs", t[t.len() / 2], t[t.len() * 99 / 100]);
         }
     }
 }

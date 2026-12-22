@@ -1,16 +1,15 @@
 //! FaceControls: the 50 FACS properties really drive the face. Values are
 //! clamped to [0, 1] and kept on the instance (Clone copies them, Changed
-//! fires), as in Studio. When the FaceControls sits in a head MeshPart whose
-//! mesh carries FACS data (mesh v4/v5 trailing block, or the v6/v7 FACS
-//! chunk), every frame with a change poses the head's Bones the way Roblox
-//! does: each bone's offset is the sum over controls of control value ×
-//! that control's pose column, plus the two- and three-control correctives
-//! weighted by the product of their controls; the result is written to
-//! Bone.Transform (position in studs at the part's scale, rotation from the
-//! XYZ Euler degrees in the data). Meshes are fetched once per id, off the
-//! script thread. Mesh skinning in the renderer is outside this domain: the
-//! Bones move (scripts and Bone.TransformedCFrame see them); the drawn
-//! head deforms once the renderer skins meshes.
+//! fires), as in Studio. The renderer poses and skins the drawn head from
+//! them (render's skin.rs, core's mesh.rs has the rules and their source): a
+//! head's face rig is inside its mesh, "not exposed to developers and can
+//! only be accessed through the FaceControls instance"
+//! (https://create.roblox.com/docs/reference/engine/classes/FaceControls).
+//! Where a head does have Bone instances of the rig's names (an EditableMesh's,
+//! an imported rig's), every frame with a change writes the same pose to
+//! their Transform (position in studs at the part's scale), so scripts and
+//! Bone.TransformedCFrame see it [estimate]. Those meshes are fetched once
+//! per id, off the script thread.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -156,6 +155,11 @@ pub fn step(lua: &Lua) -> mlua::Result<()> {
             let d = w.d();
             let Some(p) = d.dom.get_by_ref(fc).map(|i| i.parent()) else { continue };
             if !d.class_of(p).is_some_and(|c| c == "MeshPart") {
+                continue;
+            }
+            // (a head's rig is in its mesh: nothing here to pose, and no
+            // mesh to fetch)
+            if !d.dom.descendants_of(p).any(|i| i.class == "Bone") {
                 continue;
             }
             p

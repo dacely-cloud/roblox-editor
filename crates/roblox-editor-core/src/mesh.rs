@@ -3,7 +3,8 @@
 //!
 //! Every read is bounds-checked; malformed or unsupported input yields
 //! `Err(String)` rather than a panic. Positions, normals, UVs, vertex colours
-//! and skinning are extracted; tangents, subsets and FACS data are skipped.
+//! and skinning are extracted; tangents and subsets are skipped, and a head's
+//! FACS data is read apart (`parse_mesh_facs`).
 //! The default parser returns LOD0. Renderers can opt into all stored LODs.
 //!
 //! UVs follow the image convention: (0,0) is the top-left of the texture and
@@ -474,7 +475,7 @@ fn parse_v3(body: &[u8], render_lods: Option<&mut LodRequest>) -> Result<MeshDat
 /// u32 face count, u16 LOD count, u16 bone count, u32 bone-name bytes, u16
 /// subset count, u8 HQ LOD count, u8 padding, [u32 FACS format, u32 FACS size].
 /// Body: 40-byte vertices, skinning (8 bytes/vertex, only if bones > 0), faces,
-/// LOD offsets, then bones/names/subsets/FACS (ignored).
+/// LOD offsets, then bones/names/subsets/FACS (`parse_mesh_facs`).
 fn parse_v4(body: &[u8], min_header: usize, render_lods: Option<&mut LodRequest>) -> Result<MeshData, String> {
     let mut r = Reader::new(body);
     let header_size = r.u16()? as usize;
@@ -698,7 +699,7 @@ fn parse_chunked(body: &[u8], render_lods: Option<&mut LodRequest>) -> Result<Me
                 lods = read_lods(data, c.pos, num_lods, 4)?;
             }
             b"SKINNING" if version == 1 => skinning = Some(data),
-            // FACS, HSRAVIS, other LODS versions, unknown types.
+            // FACS (`parse_mesh_facs`), HSRAVIS, other LODS versions, unknown types.
             _ => {}
         }
     }
@@ -2311,6 +2312,13 @@ mod csg_v4_tests {
 }
 
 // ------------------------------------------------------------------- FACS
+//
+// The block's layout, the control codes, the correctives and how poses add up
+// follow the public mesh format description, "Roblox Mesh Format"
+// (https://devforum.roblox.com/t/326114, its FACS sections), checked against
+// Roblox's own public head 13021695400 (version 5.00: 33 bones, 48 controls,
+// 54 two- and 9 three-pose correctives). The control names are FaceControls'
+// properties (https://create.roblox.com/docs/reference/engine/classes/FaceControls).
 
 /// A mesh's FACS control code (Roblox's head meshes name them c_JD, l_EC …)
 /// → the FaceControls property. Full names pass through.
@@ -2375,18 +2383,25 @@ impl<'a> Rd<'a> {
 }
 
 fn names(b: &[u8]) -> Vec<String> {
+    // (each name ends in a NUL. An empty one keeps its place: the matrices'
+    // rows and columns and the correctives count on it)
+    let b = b.strip_suffix(&[0]).unwrap_or(b);
+    if b.is_empty() {
+        return Vec::new();
+    }
     b.split(|c| *c == 0)
-        .filter(|s| !s.is_empty())
         .map(|s| String::from_utf8_lossy(s).into_owned())
         .collect()
 }
 
-/// Parses a FACS data block (the format both mesh layouts share).
+/// Parses a FACS data block (the format both mesh layouts share). None when
+/// it is cut short, its six matrices differ in size, or a value isn't finite
+/// (mesh files are untrusted: a NaN would take the whole head with it).
 pub fn parse_facs_block(b: &[u8]) -> Option<Facs> {
     let mut r = Rd { b, o: 0 };
     let bone_names = r.u32()? as usize;
     let control_names = r.u32()? as usize;
-    let quant = r.u64()? as usize;
+    let quant = usize::try_from(r.u64()?).ok()?;
     let two = r.u32()? as usize;
     let three = r.u32()? as usize;
     let bones = names(r.take(bone_names)?);
@@ -2394,16 +2409,20 @@ pub fn parse_facs_block(b: &[u8]) -> Option<Facs> {
     let qb = r.take(quant)?;
     let mut q = Rd { b: qb, o: 0 };
     let mut mats: [Vec<f32>; 6] = Default::default();
-    let mut cols = 0;
+    let mut size = None;
     for m in mats.iter_mut() {
         let version = q.u16()?;
         let rows = q.u32()? as usize;
         let c = q.u32()? as usize;
-        cols = c;
-        let n = rows.checked_mul(c)?;
-        if n > 1 << 24 {
+        if *size.get_or_insert((rows, c)) != (rows, c) {
             return None;
         }
+        let n = rows.checked_mul(c)?;
+        // (raw f32 or quantized u16 values: no more than the bytes left hold)
+        if n.checked_mul(if version == 1 { 4 } else { 2 })? > quant.saturating_sub(q.o) {
+            return None;
+        }
+        m.reserve_exact(n);
         match version {
             1 => {
                 for _ in 0..n {
@@ -2420,7 +2439,11 @@ pub fn parse_facs_block(b: &[u8]) -> Option<Facs> {
             }
             _ => return None,
         }
+        if !m.iter().all(|v| v.is_finite()) {
+            return None;
+        }
     }
+    let (_, cols) = size?;
     let tb = r.take(two)?;
     let two = tb
         .chunks_exact(4)
@@ -2499,7 +2522,8 @@ pub fn parse_mesh_facs(bytes: &[u8]) -> Option<Facs> {
     let owned;
     let bytes = if bytes.starts_with(&[0x1f, 0x8b]) {
         use std::io::Read;
-        let mut d = flate2::read::GzDecoder::new(bytes);
+        // (as much as `parse` reads of the same file)
+        let mut d = flate2::read::GzDecoder::new(bytes).take(64 * 1024 * 1024);
         let mut v = Vec::new();
         d.read_to_end(&mut v).ok()?;
         owned = v;
@@ -2542,41 +2566,58 @@ pub fn parse_mesh_facs(bytes: &[u8]) -> Option<Facs> {
     if facs_size == 0 || facs_format == 0 {
         return None;
     }
+    // (counts straight from the file: 32-bit wasm overflows on them)
     let mut off = header;
-    off += verts * 40;
-    if bones > 0 {
-        off += verts * 8;
+    for (count, size) in [(verts, if bones > 0 { 48 } else { 40 }), (faces, 12), (lods, 4), (bones, 60), (bone_names, 1), (subsets, 72)] {
+        off = off.checked_add(count.checked_mul(size)?)?;
     }
-    off += faces * 12 + lods * 4 + bones * 60 + bone_names + subsets * 72;
-    parse_facs_block(body.get(off..off + facs_size)?)
+    parse_facs_block(body.get(off..off.checked_add(facs_size)?)?)
+}
+
+impl Facs {
+    /// The pose columns with weight, for each control's value (`w`, in
+    /// `controls` order): the controls' own, then the correctives', each
+    /// weighted by the product of its controls (three controls at once bring
+    /// in their pairs' correctives too). A value that isn't a number counts
+    /// as 0.
+    pub fn live_columns(&self, w: &[f32]) -> Vec<(usize, f32)> {
+        let n = self.controls.len();
+        let at = |i: usize| w.get(i).copied().filter(|v| i < n && v.is_finite()).unwrap_or(0.0);
+        let mut live: Vec<(usize, f32)> = (0..n).map(|i| (i, at(i))).filter(|(_, x)| *x != 0.0).collect();
+        if live.len() > 1 {
+            let two = self.two.iter().map(|t| t.iter().map(|i| at(*i as usize)).product::<f32>());
+            let three = self.three.iter().map(|t| t.iter().map(|i| at(*i as usize)).product::<f32>());
+            live.extend(two.chain(three).enumerate().map(|(k, x)| (n + k, x)).filter(|(_, x)| *x != 0.0));
+        }
+        live.retain(|(c, _)| *c < self.cols);
+        live
+    }
+
+    /// Bone `row`'s pose: (position, Euler XYZ degrees), each the weighted sum
+    /// over `live` columns. Positions and angles add up as vectors before a
+    /// rotation is made of them, and the position is in the bone's own frame,
+    /// not turned by the pose.
+    pub fn row_pose(&self, row: usize, live: &[(usize, f32)]) -> ([f32; 3], [f32; 3]) {
+        let acc = |m: &Vec<f32>| {
+            let row = m.get(row * self.cols..(row + 1) * self.cols).unwrap_or_default();
+            live.iter().map(|&(c, w)| w * row.get(c).copied().unwrap_or(0.0)).sum::<f32>()
+        };
+        let [px, py, pz, rx, ry, rz] = self.mats.each_ref().map(acc);
+        ([px, py, pz], [rx, ry, rz])
+    }
 }
 
 /// Each face bone's pose for the given control values: (position, Euler
 /// XYZ degrees).
 pub fn pose(f: &Facs, value: &dyn Fn(&str) -> f32) -> Vec<(String, [f32; 3], [f32; 3])> {
-    let n = f.controls.len();
-    let mut w: Vec<f32> = f.controls.iter().map(|c| value(control_property(c))).collect();
-    for t in &f.two {
-        w.push(t.iter().map(|i| w.get(*i as usize).copied().unwrap_or(0.0)).product());
-    }
-    for t in &f.three {
-        w.push(t.iter().map(|i| w.get(*i as usize).copied().unwrap_or(0.0)).product());
-    }
-    let cols = f.cols.max(1);
-    let _ = n;
-    // Only the columns with weight (a face usually moves a few controls).
-    let live: Vec<(usize, f32)> = w.iter().copied().enumerate().take(cols).filter(|(_, x)| *x != 0.0).collect();
+    let w: Vec<f32> = f.controls.iter().map(|c| value(control_property(c))).collect();
+    let live = f.live_columns(&w);
     f.bones
         .iter()
         .enumerate()
         .map(|(row, name)| {
-            let mut acc = [0.0f32; 6];
-            for (k, m) in f.mats.iter().enumerate() {
-                for &(c, wc) in &live {
-                    acc[k] += wc * m.get(row * cols + c).copied().unwrap_or(0.0);
-                }
-            }
-            (name.clone(), [acc[0], acc[1], acc[2]], [acc[3], acc[4], acc[5]])
+            let (p, r) = f.row_pose(row, &live);
+            (name.clone(), p, r)
         })
         .collect()
 }
@@ -2622,6 +2663,59 @@ mod facs_tests {
         // y: -0.5·1 + 0·0.5 + 0.25·(1·0.5); rx: 20·1
         assert!((p[0].1[1] - (-0.375)).abs() < 1e-6, "{p:?}");
         assert!((p[0].2[0] - 20.0).abs() < 1e-6);
+    }
+
+    /// Three controls at once apply their own poses, each pair's corrective
+    /// and the three's: seven columns (the mesh format description's table).
+    #[test]
+    fn three_controls_apply_every_corrective_between_them() {
+        let f = Facs {
+            bones: vec!["Jaw".into()],
+            controls: ["c_JD", "c_PK", "c_FN"].map(String::from).to_vec(),
+            mats: [0, 1, 2, 3, 4, 5].map(|k| if k == 0 { vec![1.0, 10.0, 100.0, 1e3, 1e4, 1e5, 1e6] } else { vec![0.0; 7] }),
+            cols: 7,
+            two: vec![[0, 1], [1, 2], [0, 2]],
+            three: vec![[0, 1, 2]],
+        };
+        let x = |w: [f32; 3]| f.row_pose(0, &f.live_columns(&w)).0[0];
+        assert_eq!(x([1.0, 1.0, 1.0]), 1_111_111.0);
+        assert_eq!(x([1.0, 0.0, 1.0]), 1.0 + 100.0 + 1e5);
+        assert_eq!(x([0.5, 0.5, 0.0]), 0.5 + 5.0 + 0.25 * 1e3);
+        assert!(f.live_columns(&[0.0; 3]).is_empty());
+        assert_eq!(f.live_columns(&[f32::NAN, 1.0, 0.0]), vec![(1, 1.0)], "a NaN control is left out");
+    }
+
+    /// An untrusted block: cut anywhere, with sizes past its end, matrices
+    /// that disagree or values that aren't numbers, it is refused; an empty
+    /// name keeps its row; correctives of controls it hasn't are no weight.
+    #[test]
+    fn a_bad_facs_block_is_refused() {
+        let good = block();
+        for n in 0..good.len() {
+            assert_eq!(parse_facs_block(&good[..n]), None, "cut at {n}");
+        }
+        let quant = 24 + b"JawBone\0JawDrop\0Pucker\0".len();
+        let put = |at: usize, v: &[u8]| {
+            let mut b = good.clone();
+            b[at..at + v.len()].copy_from_slice(v);
+            parse_facs_block(&b)
+        };
+        assert_eq!(put(8, &u64::MAX.to_le_bytes()), None, "matrix bytes");
+        assert_eq!(put(quant + 2, &u32::MAX.to_le_bytes()), None, "rows");
+        assert_eq!(put(quant + 22 + 6, &2u32.to_le_bytes()), None, "a matrix of another size");
+        assert_eq!(put(quant + 10, &f32::NAN.to_le_bytes()), None, "NaN");
+        let far = put(good.len() - 4, &[0xff; 4]).unwrap();
+        assert_eq!(far.live_columns(&[1.0, 1.0]), vec![(0, 1.0), (1, 1.0)]);
+        assert_eq!(names(b"a\0\0b\0"), ["a", "", "b"]);
+
+        // A v5 header whose counts overflow.
+        let mut m = b"version 5.00\n".to_vec();
+        m.extend(32u16.to_le_bytes());
+        m.extend(0u16.to_le_bytes());
+        m.extend([0xff; 24]);
+        m.extend(1u32.to_le_bytes());
+        m.extend(u32::MAX.to_le_bytes());
+        assert_eq!(parse_mesh_facs(&m), None);
     }
 
     #[test]
