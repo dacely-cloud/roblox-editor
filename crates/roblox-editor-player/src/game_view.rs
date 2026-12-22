@@ -4264,14 +4264,14 @@ impl Game {
     /// `PlaySession::saved_doc`).
     pub(crate) fn apply_rekeyed_document(
         &mut self,
-        old_doc: roblox_editor_core::doc::Document,
+        mut old_doc: roblox_editor_core::doc::Document,
         rekey_map: Option<rustc_hash::FxHashMap<Ref, Ref>>,
         keep_old: bool,
         host: &mut dyn crate::game::GameHost,
     ) -> Option<roblox_editor_core::doc::Document> {
         let _p = roblox_editor_core::bench::scope("scene_rekey");
         let rekeyed = if let Some(map) = rekey_map.as_ref() {
-            if let Some(res) = self.scene.rekey_and_diff(&old_doc, &mut self.doc, map) {
+            if let Some(res) = self.scene.rekey_and_diff(&mut old_doc, &mut self.doc, map) {
                 self.draw_cache.rekey(&res.surviving, map, self.renderer.as_deref_mut());
                 roblox_editor_render::skin::rekey_parts(map);
                 if let Some(rend) = self.renderer.as_mut() {

@@ -203,7 +203,9 @@ pub fn surface_appearance_pack(doc: &Document, part: Ref) -> Option<u64> {
 }
 
 /// A SurfaceAppearance's emission: EmissiveMaskContent with
-/// EmissiveTint (squared) × EmissiveStrength.
+/// EmissiveTint (squared) × EmissiveStrength (no maximum is documented, only
+/// that what passes the dynamic range draws white: the ceiling here is a
+/// half-float render target's).
 fn surface_emissive(doc: &Document, inst: &Instance) -> Option<(String, [f32; 3])> {
     let sa = inst
         .children()
@@ -219,7 +221,7 @@ fn surface_emissive(doc: &Document, inst: &Instance) -> Option<(String, [f32; 3]
 fn map_emission(doc: &Document, sa: Ref) -> Option<(String, [f32; 3])> {
     let mask = content_string(doc.prop(sa, "EmissiveMaskContent"))
         .or_else(|| content_string(doc.prop(sa, "EmissiveMask")))?;
-    let strength = f32_of(doc.prop(sa, "EmissiveStrength")).unwrap_or(1.0).clamp(0.0, 40.0);
+    let strength = f32_of(doc.prop(sa, "EmissiveStrength")).unwrap_or(1.0).clamp(0.0, 65504.0);
     if strength <= 0.0 {
         return None;
     }
@@ -640,7 +642,7 @@ fn material_variant_ref(doc: &Document, part: Ref, material: u32) -> Option<Ref>
 }
 
 /// What changed in the scene since the viewport last asked.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct SceneChanges {
     /// Everything was rebuilt.
     pub full: bool,
@@ -658,6 +660,23 @@ pub struct SceneChanges {
     /// skinned copies are posed again, by the viewport.
     pub reposed: Vec<Ref>,
     pub removed: Vec<Ref>,
+}
+
+impl SceneChanges {
+    /// Adds what was still `pending` before the document was swapped, for the
+    /// parts that survived it (`old_ref -> new_ref`). Those that didn't leave
+    /// with their items (`Renderer::rekey_items`).
+    fn carry(&mut self, pending: SceneChanges, surviving: &rustc_hash::FxHashMap<Ref, Ref>) {
+        self.full |= pending.full;
+        for (to, from) in [
+            (&mut self.changed, pending.changed),
+            (&mut self.moved, pending.moved),
+            (&mut self.restyled, pending.restyled),
+            (&mut self.reposed, pending.reposed),
+        ] {
+            to.extend(from.iter().filter_map(|r| surviving.get(r)));
+        }
+    }
 }
 
 /// A property whose change only moves what is skinned to the instance
@@ -1882,11 +1901,17 @@ impl Scene {
     /// `ScenePart`s in place and emitting only incremental `SceneChanges`
     /// (`changed` / `moved`) for parts that were added or actually modified.
     ///
+    /// Play swaps documents twice (Edit, the running place, the client's
+    /// replica), and a slow machine draws no frame in between: what the
+    /// viewport hasn't taken yet of the last swap or of `old_doc`'s own edits
+    /// is carried over, under the new `Ref`s. (Dropped, every part the first
+    /// swap had added stayed undrawn for the rest of the session.)
+    ///
     /// Returns `Some(RekeyResult)` on success, or `None` if the caller should
     /// fall back to a normal full rebuild.
     pub fn rekey_and_diff(
         &mut self,
-        old_doc: &Document,
+        old_doc: &mut Document,
         new_doc: &mut Document,
         old_to_new: &rustc_hash::FxHashMap<Ref, Ref>,
     ) -> Option<RekeyResult> {
@@ -1911,6 +1936,12 @@ impl Scene {
             return None;
         }
 
+        // (the parts are compared document to document below: they have to
+        // stand where `old_doc` does)
+        if self.doc_id == old_doc.id {
+            self.sync(old_doc);
+        }
+        let old_doc = &*old_doc;
         let _ = new_doc.marks_for(doc::Reader::Scene);
         self.doc_id = new_doc.id;
         self.visual_pose_rev = new_doc.visual_pose_revision;
@@ -1980,7 +2011,7 @@ impl Scene {
         self.index.clear();
         self.owners.clear();
         self.motion_owners.clear();
-        self.changes = SceneChanges::default();
+        let pending = std::mem::take(&mut self.changes);
         self.parts.reserve(new_parts_info.len());
         self.bounds.reserve(new_parts_info.len());
         self.index.reserve(new_parts_info.len());
@@ -2119,6 +2150,8 @@ impl Scene {
                 self.bounds.push(b);
             }
         }
+
+        self.changes.carry(pending, &surviving);
 
         // 3. Rebuild dependency reverse-maps (98%+ of parts have empty deps).
         for p in &self.parts {
@@ -3819,6 +3852,51 @@ fn studio_avatar_mesh(rel: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Play swaps the document twice; with no frame drawn in between, what
+    /// the first swap added is still handed to the viewport.
+    #[test]
+    fn a_second_swap_keeps_what_the_first_left_undrawn() {
+        let mut edit = Document::new_place();
+        let ws = Scene::root(&edit).unwrap();
+        edit.dom.insert(ws, InstanceBuilder::new("Part"));
+        let mut scene = Scene::default();
+        scene.sync(&mut edit);
+        scene.take_changes();
+
+        let (mut run, to_run) = edit.clone_for_play_mapped("run".into());
+        let run_ws = Scene::root(&run).unwrap();
+        let added = run.dom.insert(run_ws, InstanceBuilder::new("Part"));
+        scene.rekey_and_diff(&mut edit, &mut run, &to_run).unwrap();
+        let (mut client, to_client) = run.clone_for_play_mapped("client".into());
+        scene.rekey_and_diff(&mut run, &mut client, &to_client).unwrap();
+
+        let changes = scene.take_changes();
+        assert!(changes.full || changes.changed.contains(&to_client[&added]), "{changes:?}");
+    }
+
+    /// A rebuild nobody drew yet, and an edit nobody read yet, both survive
+    /// a swap.
+    #[test]
+    fn a_swap_keeps_an_undrawn_rebuild_and_an_unread_edit() {
+        let mut edit = Document::new_place();
+        let ws = Scene::root(&edit).unwrap();
+        let part = edit.dom.insert(ws, InstanceBuilder::new("Part"));
+        let mut scene = Scene::default();
+        scene.sync(&mut edit);
+        let (mut run, to_run) = edit.clone_for_play_mapped("run".into());
+        scene.rekey_and_diff(&mut edit, &mut run, &to_run).unwrap();
+        assert!(scene.take_changes().full);
+
+        let part = to_run[&part];
+        run.set_prop_live(part, rbx_dom_weak::ustr("Transparency"), Variant::Float32(0.5));
+        let (mut client, to_client) = run.clone_for_play_mapped("client".into());
+        scene.rekey_and_diff(&mut run, &mut client, &to_client).unwrap();
+        let part = to_client[&part];
+        assert_eq!(scene.get(part).unwrap().draw.alpha, 0.5);
+        let changes = scene.take_changes();
+        assert!(changes.restyled.contains(&part) || changes.changed.contains(&part), "{changes:?}");
+    }
     use rbx_dom_weak::InstanceBuilder;
 
     #[test]

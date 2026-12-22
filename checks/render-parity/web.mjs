@@ -2,7 +2,8 @@
 //   node checks/render-parity/web.mjs PREVIEW_DIR PLACE.rbxl webgpu|webgl2 OUT.png [QUALITY] [SECONDS]
 // call_ms is the draw call on the CPU, drawn_ms until the GPU has finished it.
 // CHROME names the browser; SOFTWARE=1 draws with SwiftShader. A place
-// needs its own camera script.
+// needs its own camera script. HOLD=2000 draws nothing for that many ms after
+// Play while the simulation goes on, as a busy machine does.
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
 import {once} from 'node:events';
@@ -21,7 +22,8 @@ const types = {html: 'text/html', css: 'text/css', js: 'text/javascript', wasm: 
 // that draws it, then the wait until the GPU has finished it.
 const swaps = [
   ['const lost = detail =>', 'self.canvas = canvas; const lost = detail =>'],
-  ['player.tick();', `{
+  ['play: data => bridge.play(data),', `play(data) { self.held = performance.now() + ${+(process.env.HOLD ?? 0)}; return bridge.play(data); },`],
+  ['player.tick();', `if (!(performance.now() < self.held)) {
     const from = performance.now();
     player.tick();
     const called = performance.now();
