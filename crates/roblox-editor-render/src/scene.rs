@@ -2100,8 +2100,12 @@ impl Scene {
                             _ => false,
                         }));
 
+            // Something its skinned copies are posed by differs between the
+            // documents (a FaceControls or Bone a script wrote before the
+            // first Play frame was drawn).
+            let posed_apart = !sp.motion_deps.is_empty() && !deps_unchanged(&sp.motion_deps);
             if fast_identical {
-                if !sp.motion_deps.is_empty() && !deps_unchanged(&sp.motion_deps) {
+                if posed_apart {
                     self.changes.reposed.push(new_r);
                 }
                 sp.r = new_r;
@@ -2138,6 +2142,11 @@ impl Scene {
                 let rot_same = sp.xf.rot.abs_diff_eq(fresh.xf.rot, 1e-3);
                 if !pos_same || !rot_same {
                     self.changes.moved.push(new_r);
+                }
+                // (the look compared above is the part's own: its pose
+                // comes from its motion deps, one added since included)
+                if posed_apart || fresh.motion_deps.iter().any(|d| !sp.motion_deps.iter().any(|o| old_to_new.get(o) == Some(d))) {
+                    self.changes.reposed.push(new_r);
                 }
             } else {
                 self.changes.changed.push(new_r);
@@ -3917,6 +3926,31 @@ mod tests {
 
         let changes = scene.take_changes();
         assert!(changes.full || changes.changed.contains(&to_client[&added]), "{changes:?}");
+    }
+
+    /// A face a script set (or a Bone it turned) before the first Play frame
+    /// was drawn differs between the two documents: the head is posed again,
+    /// one whose face stayed as it was isn't.
+    #[test]
+    fn a_swap_poses_a_face_set_before_the_first_play_frame() {
+        let mut edit = Document::new_place();
+        let ws = Scene::root(&edit).unwrap();
+        let mut head = |name: &str| {
+            let head = edit.dom.insert(ws, InstanceBuilder::new("MeshPart").with_name(name));
+            (head, edit.dom.insert(head, InstanceBuilder::new("FaceControls")))
+        };
+        let ((speaking, face), (still, _)) = (head("Speaking"), head("Still"));
+        let mut scene = Scene::default();
+        scene.sync(&mut edit);
+        scene.take_changes();
+
+        let (mut run, to_run) = edit.clone_for_play_mapped("run".into());
+        run.set_prop_live(to_run[&face], rbx_dom_weak::ustr("JawDrop"), Variant::Float32(1.0));
+        scene.rekey_and_diff(&mut edit, &mut run, &to_run).unwrap();
+        let changes = scene.take_changes();
+        let (speaking, still) = (to_run[&speaking], to_run[&still]);
+        assert!(changes.reposed.contains(&speaking) || changes.changed.contains(&speaking), "{changes:?}");
+        assert!(!changes.reposed.contains(&still) && !changes.changed.contains(&still), "{changes:?}");
     }
 
     /// A rebuild nobody drew yet, and an edit nobody read yet, both survive

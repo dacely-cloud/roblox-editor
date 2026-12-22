@@ -827,6 +827,14 @@ impl Game {
             self.wrap_gen = wrap_gen;
             self.asset_gen += 1;
         }
+        // Skinned bases parsed on the asset workers: a part drawn at rest
+        // until its base is in is posed then, even when no other asset
+        // arrives after it (a head whose FaceControls were set before).
+        let skin_gen = roblox_editor_render::skin::base_generation();
+        if skin_gen != self.skin_gen {
+            self.skin_gen = skin_gen;
+            self.asset_gen += 1;
+        }
         // Web Studio background packs (`studio-extra`, `studio-coreui`, CDN zips)
         // stream files into the in-memory VFS after frame 1.
         let vfs_gen = roblox_editor_core::studio_vfs::generation();
