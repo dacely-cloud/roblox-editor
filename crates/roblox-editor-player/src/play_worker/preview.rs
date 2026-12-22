@@ -284,7 +284,7 @@ mod native {
 
     pub struct NativePlayback {
         frames: Receiver<(Frame, Instant)>,
-        commands: Option<Sender<(Input, f32)>>,
+        commands: Option<Sender<(Input, u32, f32)>>,
         thread: Option<JoinHandle<()>>,
         playback: Playback,
     }

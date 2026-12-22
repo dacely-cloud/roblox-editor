@@ -19,8 +19,8 @@ local FULL_CIRCLE = 2 * math.pi
 
 ---------------------------------------------------------------- names and refs
 
-local refs = setmetatable({}, { __mode = "k" })
-local byRef = setmetatable({}, { __mode = "v" })
+-- Strong on purpose: a caller may use a ref long after the observation that gave it.
+local refs, byRef = {}, {}
 local count = 0
 
 local function refOf(thing)
@@ -32,6 +32,12 @@ local function refOf(thing)
 		byRef[ref] = thing
 	end
 	return ref
+end
+
+local function forgetRemoved()
+	for thing, ref in refs do
+		if not thing:IsDescendantOf(game) then refs[thing], byRef[ref] = nil, nil end
+	end
 end
 
 local function clean(text, limit)
@@ -305,7 +311,7 @@ local function describe()
 	elseif player.Character and player.Character:FindFirstChildOfClass("Humanoid") then
 		table.insert(parts, "the character is dead and will respawn")
 	else
-		table.insert(parts, "no character")
+		table.insert(parts, if Players.CharacterAutoLoads then "the character has not entered yet" else "no character")
 	end
 	local list, held = tools()
 	if held then table.insert(parts, "holding " .. clean(held.Name, 40)) end
@@ -314,6 +320,7 @@ local function describe()
 end
 
 local function observe()
+	forgetRemoved()
 	local state, root, bag, held = describe()
 	local items = {}
 	local buttons, texts = interface()
@@ -343,7 +350,8 @@ local function observe()
 		end
 	end
 	local acts = { "press", "type" }
-	if root then for _, act in { "move-to", "jump", "look", "use", "equip" } do table.insert(acts, act) end end
+	-- An act waits for a character that is about to enter.
+	if root or Players.CharacterAutoLoads then for _, act in { "move-to", "jump", "look", "use", "equip" } do table.insert(acts, act) end end
 	return { state = state, items = items, acts = acts }
 end
 

@@ -43,6 +43,8 @@ export async function checkControl(call, evaluate, command, origin) {
   await done({act: 'jump'}, '');
   const chest = await find('Chest');
   assert.ok(!(await observe()).items.some(item => /password/i.test(item.name)), 'A password field must not be offered');
+  // A ref stays good while the game runs on and collects its garbage.
+  for (let i = 0; i < 20; i++) { await observe(); await pause(150); }
   await done({act: 'use', ref: chest}, 'Used');
   await printed('chest opened');
   await done({act: 'press', ref: await find('Start round')}, 'Round started');
