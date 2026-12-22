@@ -1823,6 +1823,52 @@ mod tests {
         "#);
     }
 
+    /// A rig's own joints make no connector while both ends are on its one body
+    /// (`SjCache::rigid`); one hung on a loose part instead holds that part.
+    #[test]
+    fn a_rig_joint_moved_to_a_loose_part_holds_it() {
+        let mut game = Game::new(None);
+        game.start_play(RunMode::Run, &mut (), false, None);
+        let ctx = egui::Context::default();
+        let mut run = |frames: usize, src: &str| {
+            for _ in 0..frames {
+                game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+            }
+            assert_eq!(game.run_luau(Side::Server, src), None);
+        };
+        run(0, r#"
+            local floor = Instance.new("Part")
+            floor.Anchored, floor.Size, floor.CFrame, floor.Parent = true, Vector3.new(40, 1, 40), CFrame.new(5000, 500, 5000), workspace
+            local m = game:GetService("Players"):CreateHumanoidModelFromDescription(
+                Instance.new("HumanoidDescription"), Enum.HumanoidRigType.R15)
+            m.Parent = workspace
+            m:PivotTo(CFrame.new(5000, 504, 5000))
+            _G.m = m
+            local loose = Instance.new("Part")
+            loose.Size, loose.CFrame, loose.Parent = Vector3.one, CFrame.new(5010, 501, 5000), workspace
+            _G.loose = loose
+        "#);
+        run(60, r#"
+            local socket
+            for _, d in _G.m:GetDescendants() do
+                if d:IsA("BallSocketConstraint") and d.Attachment1 and d.Attachment1.Parent.Name:find("Hand") then socket = d end
+            end
+            assert(socket, "an R15 wrist")
+            local loose = _G.loose
+            loose.CFrame = CFrame.new(socket.Attachment0.WorldPosition + Vector3.new(0, 0, 1))
+            socket.Attachment1.CFrame = CFrame.identity
+            socket.Attachment1.Parent = loose
+            _G.socket = socket
+        "#);
+        let held = r#"
+            local gap = (_G.socket.Attachment1.WorldPosition - _G.socket.Attachment0.WorldPosition).Magnitude
+            assert(gap < 0.5, "held at the wrist: " .. gap)
+            _G.socket.Attachment1.CFrame = CFrame.new(0, 3, 0)
+        "#;
+        run(90, held);
+        run(90, held);
+    }
+
     #[test]
     fn change_state_jumping_makes_an_npc_jump() {
         let mut game = Game::new(None);

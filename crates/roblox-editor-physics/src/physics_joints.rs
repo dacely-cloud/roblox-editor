@@ -788,7 +788,8 @@ impl Physics {
                 for mark in ms {
                     let doc::Mark::Prop(r, key) = mark else {
                         if let doc::Mark::Tree(r) = mark {
-                            rebound |= self.preview_clock_enabled && c.deps.contains_key(r);
+                            // (a skipped pair's ends may be on two bodies now)
+                            rebound |= c.deps.get(r).is_some_and(|v| self.preview_clock_enabled || v.iter().any(|&i| c.rigid[i as usize]));
                         }
                         continue;
                     };
@@ -874,7 +875,7 @@ impl Physics {
                     let mut kept = None;
                     c.descs.push(self.studio_desc_of(doc, ws, r, &mut kept));
                     let rigid = kept.as_ref().and_then(|k| {
-                        if !self.studio.as_ref().is_some_and(|sv| sv.preview_client.is_some()) || c.descs[i].is_some()
+                        if c.descs[i].is_some()
                             || !doc.class_of(r).is_some_and(|cl| matches!(cl.as_str(), "AnimationConstraint" | "BallSocketConstraint"))
                         {
                             return None;
