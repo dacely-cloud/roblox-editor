@@ -417,6 +417,10 @@ pub struct ColliderFlags {
     /// part). An intersection (sensor) pair whose two colliders are both quiet is never
     /// created nor tested; contact pairs are unaffected.
     pub touch_quiet: bool,
+    /// Overlaps with colliders its groups keep it from colliding with are still wanted
+    /// (Roblox editor: Workspace.TouchesUseCollisionGroups off). Two such colliders get an
+    /// intersection pair, as if one were a sensor, instead of no pair.
+    pub touch_any_group: bool,
 }
 
 impl Default for ColliderFlags {
@@ -429,6 +433,7 @@ impl Default for ColliderFlags {
             active_events: ActiveEvents::empty(),
             enabled: ColliderEnabled::Enabled,
             touch_quiet: false,
+            touch_any_group: false,
         }
     }
 }

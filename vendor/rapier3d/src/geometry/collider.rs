@@ -474,13 +474,33 @@ impl Collider {
         }
     }
 
-    /// Whether an intersection pair between these two colliders is wanted: false when
-    /// one of them is a sensor and both are quiet.
+    /// Whether a pair between these two colliders is wanted: false when it would only
+    /// detect overlaps (`overlaps_only`) and both are quiet, and when their collision
+    /// groups filter it out (`ColliderFlags::touch_any_group` keeps its overlaps).
     #[inline]
     pub fn touch_wanted(&self, other: &Collider) -> bool {
-        !(self.flags.touch_quiet
-            && other.flags.touch_quiet
-            && (self.is_sensor() || other.is_sensor()))
+        (self.flags.collision_groups.test(other.flags.collision_groups)
+            || (self.flags.touch_any_group && other.flags.touch_any_group))
+            && !(self.flags.touch_quiet && other.flags.touch_quiet && self.overlaps_only(other))
+    }
+
+    /// Whether a pair of these colliders belongs in the intersection graph: one of them
+    /// is a sensor, or their groups don't collide and both still want the overlap.
+    #[inline]
+    pub fn overlaps_only(&self, other: &Collider) -> bool {
+        self.is_sensor()
+            || other.is_sensor()
+            || (self.flags.touch_any_group
+                && other.flags.touch_any_group
+                && !self.flags.collision_groups.test(other.flags.collision_groups))
+    }
+
+    /// Sets `ColliderFlags::touch_any_group`.
+    pub fn set_touch_any_group(&mut self, on: bool) {
+        if self.flags.touch_any_group != on {
+            self.changes.insert(ColliderChanges::GROUPS);
+            self.flags.touch_any_group = on;
+        }
     }
 
     /// The solver groups for this collider (advanced collision filtering).
@@ -732,6 +752,8 @@ pub struct ColliderBuilder {
     pub position: Pose,
     /// Is this collider a sensor?
     pub is_sensor: bool,
+    /// See `ColliderFlags::touch_any_group`.
+    pub touch_any_group: bool,
     /// Contact pairs enabled for this collider.
     pub active_collision_types: ActiveCollisionTypes,
     /// Physics hooks enabled for this collider.
@@ -769,6 +791,7 @@ impl ColliderBuilder {
             position: Pose::IDENTITY,
             is_sensor: false,
             user_data: 0,
+            touch_any_group: false,
             collision_groups: InteractionGroups::all(),
             solver_groups: InteractionGroups::all(),
             friction_combine_rule: CoefficientCombineRule::Average,
@@ -1233,6 +1256,12 @@ impl ColliderBuilder {
         self
     }
 
+    /// See `ColliderFlags::touch_any_group`.
+    pub fn touch_any_group(mut self, on: bool) -> Self {
+        self.touch_any_group = on;
+        self
+    }
+
     /// Sets which collision groups this collider belongs to and can interact with.
     ///
     /// Use this to control what can collide with what (like collision layers).
@@ -1518,6 +1547,7 @@ impl ColliderBuilder {
                 ColliderEnabled::Disabled
             },
             touch_quiet: false,
+            touch_any_group: self.touch_any_group,
         };
         let changes = ColliderChanges::all();
         let pos = ColliderPosition(self.position);

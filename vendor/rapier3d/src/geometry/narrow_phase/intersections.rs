@@ -101,13 +101,7 @@ impl NarrowPhase {
                     break 'emit_events;
                 }
 
-                // Filter based on collision groups.
-                if !co1.flags.collision_groups.test(co2.flags.collision_groups) {
-                    edge.weight.intersecting = false;
-                    break 'emit_events;
-                }
-
-                // Nobody needs this pair's overlaps.
+                // The collision groups filter this pair out, or nobody needs its overlaps.
                 if !co1.touch_wanted(co2) {
                     edge.weight.intersecting = false;
                     break 'emit_events;

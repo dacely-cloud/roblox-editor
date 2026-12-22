@@ -97,21 +97,52 @@ pub fn phys_props(d: &Document, r: Ref) -> PhysicalProperties {
     if let Some(Variant::PhysicalProperties(rbx_dom_weak::types::PhysicalProperties::Custom(c))) =
         d.prop(r, "CustomPhysicalProperties")
     {
-        let mut p = PhysicalProperties::for_material("Plastic");
-        p.density = c.density();
-        p.friction = c.friction();
-        p.elasticity = c.elasticity();
-        p.friction_weight = c.friction_weight();
-        p.elasticity_weight = c.elasticity_weight();
-        // (all six come from the custom value: Studio 0.747,
-        // instance_api_texts "physical custom 2, 0.4, 0.6, 3, 4, 1")
-        p.acoustic_absorption = c.acoustic_absorption();
-        return p;
+        return custom_props(&c);
     }
     let mat = enum_u32(d.prop(r, "Material"))
         .and_then(|v| doc::enum_item_name("Material", v))
         .unwrap_or_else(|| "Plastic".into());
-    PhysicalProperties::for_material(&mat)
+    variant_props(d, r, &mat).unwrap_or_else(|| PhysicalProperties::for_material(&mat))
+}
+
+fn custom_props(c: &rbx_dom_weak::types::CustomPhysicalProperties) -> PhysicalProperties {
+    let mut p = PhysicalProperties::for_material("Plastic");
+    p.density = c.density();
+    p.friction = c.friction();
+    p.elasticity = c.elasticity();
+    p.friction_weight = c.friction_weight();
+    p.elasticity_weight = c.elasticity_weight();
+    // (all six come from the custom value: Studio 0.747,
+    // instance_api_texts "physical custom 2, 0.4, 0.6, 3, 4, 1")
+    p.acoustic_absorption = c.acoustic_absorption();
+    p
+}
+
+/// The CustomPhysicalProperties of the MaterialVariant a part's material resolves
+/// to: the one it names, else MaterialService's override for its base material, which
+/// a variant without its own values also falls back to (create.roblox.com,
+/// MaterialVariant.CustomPhysicalProperties).
+fn variant_props(d: &Document, r: Ref, mat: &str) -> Option<PhysicalProperties> {
+    let ms = d.dom.get_by_ref(d.find_child(d.dom.root_ref(), "MaterialService")?)?;
+    if ms.children().is_empty() {
+        return None;
+    }
+    let base = |v: Ref| {
+        enum_u32(d.prop(v, "BaseMaterial")).and_then(|v| doc::enum_item_name("Material", v)).unwrap_or_else(|| "Plastic".into())
+    };
+    let of = |name: Option<Variant>| {
+        let Some(Variant::String(name)) = name.filter(|n| !matches!(n, Variant::String(s) if s.is_empty())) else { return None };
+        let v = d
+            .dom
+            .descendants_of(ms.referent())
+            .find(|i| i.class == "MaterialVariant" && i.name == name && base(i.referent()) == mat)?
+            .referent();
+        match d.prop(v, "CustomPhysicalProperties") {
+            Some(Variant::PhysicalProperties(rbx_dom_weak::types::PhysicalProperties::Custom(c))) => Some(custom_props(&c)),
+            _ => None,
+        }
+    };
+    of(d.prop(r, "MaterialVariant")).or_else(|| of(d.prop(ms.referent(), &format!("{mat}Name"))))
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -2114,6 +2145,17 @@ fn new_world(gravity: f32) -> rp::PhysicsWorld {
 struct GroupSnapshot {
     inner: roblox_editor_core::collision_groups::CollisionGroups,
     default: rp::InteractionGroups,
+    /// `touches_any_group`.
+    touch_any: bool,
+}
+
+/// Whether parts whose groups don't collide still fire Touched: unless
+/// Workspace.TouchesUseCollisionGroups (or its rollout twin
+/// TouchEventsUseCollisionGroups, Enabled = 2) is on, which it isn't by default
+/// (create.roblox.com, Workspace.TouchesUseCollisionGroups and BasePart.CanTouch).
+fn touches_any_group(doc: &Document, ws: Ref) -> bool {
+    !matches!(doc.prop(ws, "TouchesUseCollisionGroups"), Some(Variant::Bool(true)))
+        && enum_u32(doc.prop(ws, "TouchEventsUseCollisionGroups")) != Some(2)
 }
 
 impl GroupSnapshot {
@@ -3112,7 +3154,7 @@ impl Physics {
                 }
             }
         }
-        let groups_snap = self.snapshot_groups();
+        let groups_snap = self.snapshot_groups(doc, ws);
         if info.len() >= 128 {
             self.parts.reserve(info.len());
             self.by_collider.reserve(info.len());
@@ -3199,7 +3241,7 @@ impl Physics {
                 if let (true, Some(m)) = (pending, sig.mesh.clone()) {
                     self.mesh_pending.insert(*r, (m, sig.fidelity));
                 }
-                let b = b.collision_groups(groups.of_part(doc, *r));
+                let b = b.collision_groups(groups.of_part(doc, *r)).touch_any_group(groups.touch_any);
                 // Where the client has it (follow_client): only the
                 // character's queries see it.
                 let b = if self.client_over.contains_key(r) {
@@ -3391,7 +3433,7 @@ impl Physics {
                 };
                 (mp, buoy)
             };
-            let b = b.mass_properties(mp).collision_groups(groups.of_part(doc, *r));
+            let b = b.mass_properties(mp).collision_groups(groups.of_part(doc, *r)).touch_any_group(groups.touch_any);
             let c = self
                 .world
                 .insert_collider(b.position(local * offset), Some(body));
@@ -3731,6 +3773,7 @@ impl Physics {
                     | "Attachment1"
                     | "IsKinematic"
                     | "Enabled"
+                    | "MaterialVariant"
                     | "CollisionGroup"
                     | "CollisionGroupId"
                     | "Material"
@@ -6247,6 +6290,10 @@ impl Physics {
         let h = ws.and_then(|w| f32_of(doc.prop(w, "FallenPartsDestroyHeight"))).unwrap_or(mech::FALLEN_PARTS_HEIGHT);
         // Studio clamps the property to -50 000 (it cannot be set lower).
         self.fallen_height = if h.is_finite() { h.max(-50_000.0) } else { mech::FALLEN_PARTS_HEIGHT };
+        // "When false, the kill plane … is disabled" (Workspace.FallHeightEnabled, default true).
+        if ws.is_some_and(|w| matches!(doc.prop(w, "FallHeightEnabled"), Some(Variant::Bool(false)))) {
+            self.fallen_height = f32::NEG_INFINITY;
+        }
         self.fluid_forces = ws
             .and_then(|w| enum_u32(doc.prop(w, "FluidForces")))
             == Some(1);
@@ -7015,7 +7062,7 @@ impl Physics {
         self.studio.as_ref().map(|s| s.stats)
     }
 
-    fn snapshot_groups(&self) -> GroupSnapshot {
+    fn snapshot_groups(&self, doc: &Document, ws: Ref) -> GroupSnapshot {
         let inner = self.groups.lock().map(|g| g.clone()).unwrap_or_default();
         let (m, f) = inner.bits(roblox_editor_core::collision_groups::DEFAULT);
         let default = rp::InteractionGroups::new(
@@ -7023,7 +7070,7 @@ impl Physics {
             rp::Group::from_bits_truncate(f),
             rp::InteractionTestMode::And,
         );
-        GroupSnapshot { inner, default }
+        GroupSnapshot { inner, default, touch_any: touches_any_group(doc, ws) }
     }
 
     /// A part's interaction groups from its CollisionGroup.
@@ -11946,6 +11993,94 @@ mod tests {
             let slid = (pos_of(&doc, block) - from).length();
             assert!((slid - 6.5).abs() < 0.4, "after {wait} frames: slid {slid}");
         }
+    }
+
+    /// Workspace.TouchesUseCollisionGroups is off by default: parts whose groups don't
+    /// collide pass through each other and still touch. On, they do neither.
+    #[test]
+    fn parts_in_groups_that_dont_collide_still_touch() {
+        for (by_groups, solid_later) in [(false, false), (true, false), (false, true)] {
+            let mut doc = Document::new_place();
+            let ws = doc.workspace().unwrap();
+            doc.set_prop_live(ws, ustr("TouchesUseCollisionGroups"), Variant::Bool(by_groups));
+            let group = |b: InstanceBuilder, g: &str| b.with_property("CollisionGroup", g);
+            let gate = doc.dom.insert(ws, group(part("Gate", Vec3::Y * 40.0, true), "Gates"));
+            let ball = doc.dom.insert(ws, group(part("Ball", Vec3::Y * 44.0, false), "Players"));
+            let mut p = Physics::new(&mut doc);
+            if let Ok(mut g) = p.groups.lock() {
+                g.register("Gates").unwrap();
+                g.register("Players").unwrap();
+                g.set_collidable("Gates", "Players", false);
+            }
+            let (mut began, mut ended) = (0, 0);
+            for i in 0..45 {
+                if solid_later && i == 5 {
+                    if let Ok(mut g) = p.groups.lock() {
+                        g.set_collidable("Gates", "Players", true);
+                    }
+                }
+                p.sync(&mut doc);
+                for &(a, b, on) in &p.step(&mut doc, DT).touches {
+                    if (a, b) == (gate, ball) || (a, b) == (ball, gate) {
+                        if on { began += 1 } else { ended += 1 }
+                    }
+                }
+            }
+            let y = pos_of(&doc, ball).y;
+            if solid_later {
+                assert!((y - 42.0).abs() < 0.2 && began == ended + 1, "lands, still touching: y {y}, {began}/{ended}");
+            } else {
+                assert!(y < 36.0, "falls through: {y}");
+                let want = i32::from(!by_groups);
+                assert_eq!((began, ended), (want, want), "TouchesUseCollisionGroups {by_groups}");
+            }
+        }
+    }
+
+    #[test]
+    fn fall_height_enabled_off_keeps_fallen_parts() {
+        for on in [true, false] {
+            let mut doc = Document::new_place();
+            let ws = doc.workspace().unwrap();
+            doc.set_prop_live(ws, ustr("FallHeightEnabled"), Variant::Bool(on));
+            doc.dom.insert(ws, part("Low", Vec3::new(900.0, -520.0, 0.0), false));
+            let mut p = Physics::new(&mut doc);
+            p.sync(&mut doc);
+            assert_eq!(p.step(&mut doc, DT).fallen.is_empty(), !on);
+        }
+    }
+
+    /// A part weighs and slides as the MaterialVariant its material resolves to says.
+    #[test]
+    fn material_variants_give_their_physical_properties() {
+        let props = |density| {
+            Variant::PhysicalProperties(rbx_dom_weak::types::PhysicalProperties::Custom(
+                rbx_dom_weak::types::CustomPhysicalProperties::new(density, 0.1, 0.0, 1.0, 1.0, 1.0),
+            ))
+        };
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let root = doc.dom.root_ref();
+        let ms = doc.find_child(root, "MaterialService").unwrap_or_else(|| doc.dom.insert(root, InstanceBuilder::new("MaterialService")));
+        let wood = rbx_dom_weak::types::Enum::from_u32(512);
+        for (name, density) in [("Heavy", Some(5.0)), ("Default", Some(3.0)), ("Looks", None)] {
+            let mut b = InstanceBuilder::new("MaterialVariant").with_name(name).with_property("BaseMaterial", wood);
+            if let Some(d) = density {
+                b = b.with_property("CustomPhysicalProperties", props(d));
+            }
+            doc.dom.insert(ms, b);
+        }
+        doc.set_prop_live(ms, ustr("WoodName"), Variant::String("Default".into()));
+        let make = |doc: &mut Document, variant: &str| {
+            doc.dom.insert(ws, part("P", Vec3::Y * 50.0, false).with_property("Material", wood).with_property("MaterialVariant", variant))
+        };
+        for (variant, want) in [("Heavy", 5.0), ("", 3.0), ("Looks", 3.0), ("Missing", 3.0)] {
+            let r = make(&mut doc, variant);
+            assert_eq!(phys_props(&doc, r).density, want, "{variant:?}");
+        }
+        let own = make(&mut doc, "Heavy");
+        doc.set_prop_live(own, ustr("CustomPhysicalProperties"), props(9.0));
+        assert_eq!(phys_props(&doc, own).density, 9.0, "the part's own values win");
     }
 
     #[test]
