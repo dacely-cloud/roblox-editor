@@ -21396,6 +21396,33 @@ mod tests {
         );
     }
 
+    /// ScaleTo scales a model around its pivot (Roblox), and a PrimaryPart's
+    /// pivot is the model's: its PivotOffset scales too, so the pivot stays
+    /// where it was and a building placed by its foot keeps standing there.
+    #[test]
+    fn scale_to_keeps_the_pivot_of_the_primary_part() {
+        let out = run(r#"
+            local function near(a, b) return (a - b).Magnitude < 1e-3 end
+            local model = Instance.new("Model", workspace)
+            local tower = Instance.new("Part", model)
+            tower.Anchored, tower.Size, tower.Position = true, Vector3.new(4, 20, 4), Vector3.new(8, 10, 0)
+            tower.PivotOffset = CFrame.new(0, -10, 0) * CFrame.Angles(0, 0.5, 0)
+            model.PrimaryPart = tower
+            for _, scale in { 0.5, 2, 1 } do
+                model:ScaleTo(scale)
+                assert(near(model:GetPivot().Position, Vector3.new(8, 0, 0)), "pivot at " .. scale .. ": " .. tostring(model:GetPivot()))
+                assert(near(tower.PivotOffset.Position, Vector3.new(0, -10 * scale, 0)), "offset: " .. tostring(tower.PivotOffset))
+                model:PivotTo(CFrame.new(8, 0, 0) * model:GetPivot().Rotation)
+                assert(near(tower.Position, Vector3.new(8, 10 * scale, 0)), "foot at " .. scale .. ": " .. tostring(tower.Position))
+            end
+            print("scaled around the pivot")
+        "#);
+        assert!(
+            out.iter().any(|(level, line)| *level == Level::Info && line.starts_with("scaled around the pivot")),
+            "{out:?}"
+        );
+    }
+
     /// A BasePart's pivot is CFrame · PivotOffset (Roblox): PivotTo puts that
     /// point on the target, so the part's CFrame is target · PivotOffset⁻¹.
     #[test]

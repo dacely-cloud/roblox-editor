@@ -2916,7 +2916,8 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
 
 // ------------------------------------------------------------------ Model
 
-/// Model:ScaleTo(s): parts' sizes and offsets from the pivot, attachments,
+/// Model:ScaleTo(s): parts' sizes, offsets from the pivot and own pivots
+/// (a PrimaryPart's is the model's, which stays where it is), attachments,
 /// joint offsets and the rest scaled by s / GetScale() (Studio: s must be
 /// positive; NaN warns and is ignored).
 fn scale_to(lua: &Lua, model: Ref, args: &MultiValue) -> mlua::Result<MultiValue> {
@@ -2948,6 +2949,9 @@ fn scale_to(lua: &Lua, model: Ref, args: &MultiValue) -> mlua::Result<MultiValue
                     let pos = pivot.pos + (x.pos - pivot.pos) * k;
                     writes.push((r, "Size", v3(size * k)));
                     writes.push((r, "CFrame", Variant::CFrame(Xform { pos, rot: x.rot }.to_cframe())));
+                }
+                if let Some(x) = xf(d, r, "PivotOffset") {
+                    writes.push((r, "PivotOffset", Variant::CFrame(scale_xf(x).to_cframe())));
                 }
             } else if c == "Attachment" || c == "Bone" {
                 if let Some(x) = xf(d, r, "CFrame") {
