@@ -625,6 +625,41 @@ local function covering(object, x, y)
 	return nil
 end
 
+-- Where the bubbles of the prompts in reach float. They take a press before the screen
+-- behind them does, and their own positions are not on the screen but in the bubble.
+local function bubbles()
+	local found = {}
+	local gui = player:FindFirstChildOfClass("PlayerGui"):FindFirstChild("ProximityPrompts")
+	for _, bubble in if gui then gui:GetChildren() else {} do
+		local on = bubble:IsA("BillboardGui") and bubble.Enabled and bubble.Adornee
+		local frame = on and bounds(on)
+		if frame then
+			local at, visible = workspace.CurrentCamera:WorldToScreenPoint(frame.Position)
+			if visible then table.insert(found, Vector2.new(at.X, at.Y)) end
+		end
+	end
+	return found
+end
+
+local BUBBLE = 170
+
+-- The first of these places that nothing covers, or the one farthest from a bubble.
+local function clearest(places, coveredAt)
+	local around = bubbles()
+	local cover, best, clear
+	for _, at in places do
+		local above = coveredAt(at)
+		if above then
+			cover = above
+		else
+			local room = BUBBLE
+			for _, bubble in around do room = math.min(room, (at - bubble).Magnitude) end
+			if not best or room > clear then best, clear = at, room end
+		end
+	end
+	return best, cover
+end
+
 local function pressOn(object)
 	if not object.Parent or not shown(object) then fail("That is no longer on the screen.") end
 	local tries = 0
@@ -640,16 +675,13 @@ local function pressOn(object)
 	end
 	local low, high = visibleBox(object)
 	local inset = GuiService:GetGuiInset()
-	local cover
-	for _, spot in { { 0.5, 0.5 }, { 0.2, 0.5 }, { 0.8, 0.5 }, { 0.5, 0.2 }, { 0.5, 0.8 } } do
-		local at = Vector2.new(low.X + (high.X - low.X) * spot[1], low.Y + (high.Y - low.Y) * spot[2])
-		cover = covering(object, at.X, at.Y)
-		if not cover then
-			click(at.X + inset.X, at.Y + inset.Y)
-			return
-		end
+	local places = {}
+	for _, spot in { { 0.5, 0.5 }, { 0.1, 0.5 }, { 0.9, 0.5 }, { 0.5, 0.1 }, { 0.5, 0.9 } } do
+		table.insert(places, Vector2.new(low.X + (high.X - low.X) * spot[1], low.Y + (high.Y - low.Y) * spot[2]))
 	end
-	fail(`{labelOf(cover)} is in front of it.`)
+	local best, cover = clearest(places, function(at) return covering(object, at.X, at.Y) end)
+	if not best then fail(`{labelOf(cover)} is in front of it.`) end
+	click(best.X + inset.X, best.Y + inset.Y)
 end
 
 ---------------------------------------------------------------- what an act changed
@@ -884,8 +916,18 @@ acts.use = function(action)
 	if thing == holding then
 		local fired = false
 		local connection = thing.Activated:Connect(function() fired = true end)
-		local view = workspace.CurrentCamera.ViewportSize
-		click(view.X * 0.5, view.Y * 0.42)
+		local view, inset, places = workspace.CurrentCamera.ViewportSize, GuiService:GetGuiInset(), {}
+		for _, spot in { { 0.5, 0.42 }, { 0.3, 0.3 }, { 0.7, 0.3 }, { 0.5, 0.15 }, { 0.5, 0.7 } } do
+			table.insert(places, Vector2.new(view.X * spot[1] - inset.X, view.Y * spot[2] - inset.Y))
+		end
+		local gui = player:FindFirstChildOfClass("PlayerGui")
+		local at = clearest(places, function(at)
+			for _, above in gui:GetGuiObjectsAtPosition(at.X, at.Y) do
+				if above:IsA("GuiButton") or above.Active then return above end
+			end
+			return nil
+		end) or places[1]
+		click(at.X + inset.X, at.Y + inset.Y)
 		connection:Disconnect()
 		if fired then return if target then `Used {thing.Name} on {nameOf(target)}.` else `Used {thing.Name}.` end
 		fail(`{thing.Name} did not react.`)
