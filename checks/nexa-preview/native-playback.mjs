@@ -33,6 +33,11 @@ function marker(window) {
   return red > 300 && green > 300;
 }
 
+// The player asks for its own open fonts by reserved IDs. They are no files of the game.
+async function* answers(lines) {
+  for await (const line of lines) if (!/^NEXA_ASSET_MISS 87\d{14}$/.test(line)) yield line;
+}
+
 async function check(kind) {
   const {dynamicDocument, assetSnapshot, id, expected} = kind === 'crowded' ? crowdedScene() : playback(kind);
   const profile = await mkdtemp(join(tmpdir(), 'nexa-native-media-'));
@@ -41,7 +46,7 @@ async function check(kind) {
     stdio: ['pipe', 'pipe', 'inherit'], timeout: 45000, killSignal: 'SIGKILL',
   });
   const closed = once(child, 'close');
-  const replies = createInterface({input: child.stdout})[Symbol.asyncIterator]();
+  const replies = answers(createInterface({input: child.stdout}));
   try {
     child.stdin.write(frame(dynamicDocument));
     assert.equal((await replies.next()).value, 'NEXA_PLAYER_READY');
