@@ -697,6 +697,17 @@ local function lit(part)
 	return nil
 end
 
+-- The person, animal or enemy that a part belongs to. Their limbs move and leave with them.
+local function creatureOf(part)
+	local above = part:FindFirstAncestorOfClass("Model")
+	while above do
+		local humanoid = above:FindFirstChildOfClass("Humanoid")
+		if humanoid then return above, humanoid end
+		above = above:FindFirstAncestorOfClass("Model")
+	end
+	return nil
+end
+
 -- How the parts around the player look right now.
 local function surroundings()
 	local parts, count = {}, 0
@@ -705,7 +716,7 @@ local function surroundings()
 	local character = player.Character
 	for _, part in workspace:GetPartBoundsInRadius(root.Position, WORLD_REACH) do
 		if count >= WORLD_PARTS then break end
-		if part ~= workspace.Terrain and not part:IsDescendantOf(character) then
+		if part ~= workspace.Terrain and not part:IsDescendantOf(character) and not creatureOf(part) then
 			count += 1
 			parts[part] = { title = titleOf(part), color = part.BrickColor.Name, material = part.Material.Name, clear = part.Transparency,
 				solid = part.CanCollide, at = part.Position, turn = part.CFrame.LookVector, lit = lit(part) }
@@ -717,6 +728,8 @@ end
 -- How many acts already saw a part move or change by itself.
 local habits = setmetatable({}, { __mode = "k" })
 local HABIT = 3
+-- How far from the character something that it picks up or breaks while walking may be, in studs.
+local PICKED = 12
 local watch = { old = {}, restless = {}, fresh = {} }
 
 local function sameLook(a, b)
@@ -734,11 +747,24 @@ local function markRestless()
 			habits[part] = (habits[part] or 0) + 1
 		end
 	end
+	for part in watch.old do
+		if not part:IsDescendantOf(workspace) then watch.restless[part] = true end
+	end
 end
 
 local function watchWorld()
-	if watch.added then watch.added:Disconnect() end
+	if watch.added then
+		watch.added:Disconnect()
+		watch.removing:Disconnect()
+	end
 	watch = { old = surroundings(), restless = {}, fresh = {}, frames = 0 }
+	local old, restless = watch.old, watch.restless
+	-- On a walk, only what vanishes close by was picked up or broken. Traffic further away comes and goes.
+	watch.removing = workspace.DescendantRemoving:Connect(function(thing)
+		if not old[thing] then return end
+		local root, humanoid = body()
+		if root and humanoid.MoveDirection.Magnitude > 0 and (thing.Position - root.Position).Magnitude > thing.Size.Magnitude / 2 + PICKED then restless[thing] = true end
+	end)
 	local fresh = watch.fresh
 	watch.added = workspace.DescendantAdded:Connect(function(thing)
 		if thing:IsA("BasePart") then fresh[thing] = true end
@@ -876,7 +902,15 @@ local function snapshot()
 		if button.role == "button" and button.state ~= "scrolled out of view" then lines[button.name] = true end
 	end
 	for _, text in texts do lines[text.name] = true end
-	return { values = values, bag = bag, health = humanoid and humanoid.Health or 0, lines = lines }
+	local creatures = {}
+	local root = body()
+	if root then
+		for _, part in workspace:GetPartBoundsInRadius(root.Position, WORLD_REACH) do
+			local creature, life = creatureOf(part)
+			if creature and creature ~= player.Character then creatures[life] = { name = nameOf(creature), health = life.Health } end
+		end
+	end
+	return { values = values, bag = bag, health = humanoid and humanoid.Health or 0, lines = lines, creatures = creatures }
 end
 
 local function changes(before)
@@ -894,6 +928,10 @@ local function changes(before)
 	end
 	if math.abs(after.health - before.health) >= 1 then
 		table.insert(words, `health went from {math.round(before.health)} to {math.round(after.health)}`)
+	end
+	for life, was in before.creatures do
+		if was.health > 0 and life.Health <= 0 then table.insert(words, `{was.name} died`)
+		elseif was.health - life.Health >= 1 then table.insert(words, `the health of {was.name} went from {math.round(was.health)} to {math.round(life.Health)}`) end
 	end
 	local fresh = 0
 	for line in after.lines do
@@ -998,7 +1036,7 @@ acts.jump = function(action)
 			flown += frame()
 			root, humanoid = alive()
 			top = math.max(top, root.Position.Y - start)
-			if humanoid.FloorMaterial ~= Enum.Material.Air and (top > 1 or flown > 0.7) then break end
+			if humanoid.FloorMaterial ~= Enum.Material.Air and root.AssemblyLinearVelocity.Y < 1 and (top > 1 or flown > 0.7) then break end
 		end
 		if top > 1 then
 			if humanoid.FloorMaterial == Enum.Material.Air then return "Jumped and is still in the air." end

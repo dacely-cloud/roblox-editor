@@ -52,6 +52,8 @@ export async function checkControl(call, evaluate, command, origin) {
   const opened = await done({act: 'use', ref: chest}, 'Used');
   assert.match(opened.say, /Lamp started to glow/, 'An act must say what it changed in the world');
   assert.doesNotMatch(opened.say, /Lift/, 'What moves by itself is not the result of an act');
+  assert.match(opened.say, /the health of Guard went from 100 to 60/i, 'Hurting somebody must be told');
+  assert.doesNotMatch(opened.say, /Paw/, 'The limbs of others are not told one by one');
   await done({act: 'move-to', ref: chest, to: [0, 0, 0]}, 'Already next to Open Chest');
   await printed('chest opened');
   await done({act: 'press', ref: await find('Start round')}, 'Round started');
