@@ -390,6 +390,10 @@ async function verify(browser, host, origin) {
     const {checkTyping} = await import('./typing.mjs');
     return checkTyping(call, evaluate, command);
   }
+  if (String(fixture).endsWith('control.rbxlx')) {
+    const {checkControl} = await import('./control.mjs');
+    return checkControl(call, evaluate, command, origin);
+  }
   if (standalone) {
     // Exclude the clock, progress bar and pointer. Only the actual 3D pose
     // above the timeline should differ between the two scrub positions.
@@ -615,7 +619,8 @@ try {
           if (event.data.type === 'frame') framesRendered++;
           else if (event.data.type === 'missingAsset') misses.push(event.data.id);
           else if (event.data.type === 'output') output.push(...event.data.lines);
-          else messages.push(event.data);
+          // control.mjs matches these to its own questions.
+          else if (!['observation', 'acted', 'pointing', 'takeover'].includes(event.data.type)) messages.push(event.data);
         }
       });
       window.sendCommand = type => {

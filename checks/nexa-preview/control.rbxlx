@@ -1,0 +1,45 @@
+<roblox version="4">
+<Item class="Workspace" referent="ws"><Properties><string name="Name">Workspace</string></Properties>
+<Item class="Script" referent="world"><Properties><string name="Name">World</string><ProtectedString name="Source"><![CDATA[
+local function part(name, size, position)
+  local made = Instance.new("Part")
+  made.Name = name
+  made.Size = size
+  made.Position = position
+  made.Anchored = true
+  made.Parent = workspace
+  return made
+end
+part("Ground", Vector3.new(400, 1, 400), Vector3.new(0, -0.5, 0))
+part("Wall", Vector3.new(30, 12, 2), Vector3.new(0, 6, -14))
+local chest = part("Chest", Vector3.new(4, 3, 3), Vector3.new(0, 1.5, -24))
+part("Far Tower", Vector3.new(8, 40, 8), Vector3.new(150, 20, 0))
+local prompt = Instance.new("ProximityPrompt")
+prompt.ActionText = "Open"
+prompt.ObjectText = "Chest"
+prompt.HoldDuration = 0.3
+prompt.Parent = chest
+prompt.Triggered:Connect(function() print("chest opened") end)
+]]></ProtectedString></Properties></Item></Item>
+<Item class="StarterGui" referent="sg"><Properties><string name="Name">StarterGui</string></Properties>
+<Item class="LocalScript" referent="screen"><Properties><string name="Name">Screen</string><ProtectedString name="Source"><![CDATA[
+local gui = Instance.new("ScreenGui")
+gui.Parent = game:GetService("Players").LocalPlayer:WaitForChild("PlayerGui")
+local function field(class, name, y, text)
+  local made = Instance.new(class)
+  made.Name = name
+  made.Size = UDim2.fromOffset(220, 40)
+  made.Position = UDim2.new(1, -240, 0, y)
+  made.Text = text
+  made.Parent = gui
+  return made
+end
+local button = field("TextButton", "Start", 80, "Start round")
+button.Activated:Connect(function() button.Text = "Round started" end)
+local box = field("TextBox", "Hero", 140, "")
+box.PlaceholderText = "Hero name"
+box.FocusLost:Connect(function(enter) print("hero=" .. box.Text .. " enter=" .. tostring(enter)) end)
+field("TextBox", "Password", 200, "").PlaceholderText = "Password"
+print("control ready")
+]]></ProtectedString></Properties></Item></Item>
+</roblox>
