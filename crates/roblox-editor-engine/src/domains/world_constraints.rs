@@ -223,6 +223,9 @@ fn sensor_part(d: &Document, r: Ref) -> Option<Ref> {
     None
 }
 
+/// What a ControllerPartSensor reads before the physics world has published it:
+/// the part under the sensor's, or in a ladder mode the truss ahead of it within
+/// `LadderSearch`'s heights. (A ladder made of rungs shows once physics runs.)
 fn dom_part_sensor_raycast(d: &Document, sensor: Ref, host: Ref) -> (Option<Ref>, Xform, Vec3) {
     let ident = Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY };
     let (Some(ws), Some(pxf)) = (d.workspace(), xf(d, host, "CFrame")) else {
@@ -232,7 +235,7 @@ fn dom_part_sensor_raycast(d: &Document, sensor: Ref, host: Ref) -> (Option<Ref>
     if dist <= 1e-5 {
         return (None, ident, Vec3::ZERO);
     }
-    let ladder = roblox_editor_render::scene::enum_u32(d.prop(sensor, "SensorMode")) == Some(1);
+    let ladder = roblox_editor_render::scene::enum_u32(d.prop(sensor, "SensorMode")).is_some_and(|m| matches!(m, 1 | 3));
     let dir = if ladder {
         let f = -pxf.rot.z_axis;
         Vec3::new(f.x, 0.0, f.z).normalize_or(Vec3::NEG_Z)
@@ -254,11 +257,19 @@ fn dom_part_sensor_raycast(d: &Document, sensor: Ref, host: Ref) -> (Option<Ref>
         }
         cur = d.dom.get_by_ref(p).map(|i| i.parent());
     }
-    let ray = roblox_editor_core::math::Ray { origin: pxf.pos, dir };
-    let mut best: Option<(f32, Ref, Xform, Vec3)> = None;
+    use roblox_editor_core::mech;
+    let heights: Vec<f32> = if ladder {
+        let search = roblox_editor_physics::controller::LadderSearch::of(d, sensor);
+        let step = (search.offset / mech::CLIMB_SCAN_DIVISOR * mech::CLIMB_SCAN_STEP_FACTOR).max(0.1);
+        let count = (search.height / step) as usize;
+        (0..=count).map(|i| i as f32 * step - search.offset).collect()
+    } else {
+        vec![0.0]
+    };
+    let mut best: Option<(f32, Vec3, Ref, Xform, Vec3)> = None;
     for i in d.dom.descendants_of(ws) {
         let q = i.referent();
-        if q == host || !doc::is_a(&i.class, "BasePart") || i.class == "Terrain" {
+        if q == host || !doc::is_a(&i.class, "BasePart") || i.class == "Terrain" || ladder && i.class != "TrussPart" {
             continue;
         }
         if char_model.is_some_and(|m| d.is_ancestor(m, q)) {
@@ -268,16 +279,18 @@ fn dom_part_sensor_raycast(d: &Document, sensor: Ref, host: Ref) -> (Option<Ref>
             continue;
         }
         let (Some(qx), Some(qsz)) = (xf(d, q, "CFrame"), v3p(d, q, "Size")) else { continue };
-        if let Some(t) = ray.hit_obb(&qx, qsz).filter(|&t| t > 1e-5 && t <= dist) {
-            if best.is_none_or(|(bt, ..)| t < bt) {
-                best = Some((t, q, qx, qsz));
+        for y in &heights {
+            let ray = roblox_editor_core::math::Ray { origin: pxf.pos + Vec3::Y * *y, dir };
+            if let Some(t) = ray.hit_obb(&qx, qsz).filter(|&t| t > 1e-5 && t <= dist) {
+                if best.is_none_or(|(bt, ..)| t < bt) {
+                    best = Some((t, ray.at(t), q, qx, qsz));
+                }
             }
         }
     }
-    let Some((t, hit_part, hx, hsz)) = best else {
+    let Some((_, hit_pos, hit_part, hx, hsz)) = best else {
         return (None, ident, Vec3::ZERO);
     };
-    let hit_pos = ray.at(t);
     let hs = (hsz * 0.5).max(Vec3::splat(1e-4));
     let l = hx.rot.transpose() * (hit_pos - hx.pos) / hs;
     let a = l.abs();
@@ -678,4 +691,60 @@ pub fn step(lua: &Lua, _dt: f64) -> mlua::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use rbx_dom_weak::InstanceBuilder;
+    use roblox_editor_core::{doc::Document, log::Level};
+
+    /// A ladder sensor read before physics runs covers the documented heights,
+    /// -LadderSearchOffset to LadderSearchHeight - LadderSearchOffset, and
+    /// takes no wall for a ladder. Before, it looked at its own height only.
+    #[test]
+    fn a_ladder_sensor_read_before_physics_covers_its_heights() {
+        use crate::runtime::{RunMode, Runtime, World};
+        let mut d = Document::new_place();
+        let sss = d.find_child(d.dom.root_ref(), "ServerScriptService").unwrap();
+        let s = d.dom.insert(
+            sss,
+            InstanceBuilder::new("Script").with_property(
+                "Source",
+                r#"
+local p = Instance.new("Part")
+p.Anchored = true
+p.CFrame = CFrame.new(0, 100, 0)
+p.Parent = workspace
+local s = Instance.new("ControllerPartSensor")
+s.SensorMode = Enum.SensorMode.Ladder
+s.SearchDistance = 3
+s.Parent = p
+local function sensed(class, y)
+    local t = Instance.new(class)
+    t.Anchored, t.Size, t.Position = true, Vector3.new(2, 2, 2), Vector3.new(0, 100 + y, -3)
+    t.Parent = workspace
+    local hit = s.SensedPart
+    t:Destroy()
+    return hit == t
+end
+assert(sensed("TrussPart", 0) and sensed("TrussPart", -5) and sensed("TrussPart", 1.5))
+assert(not sensed("TrussPart", 3) and not sensed("TrussPart", -7))
+assert(not sensed("Part", 0), "a wall")
+s.LadderSearchHeight = 8
+assert(sensed("TrussPart", 3))
+s.LadderSearchOffset = 0
+assert(not sensed("TrussPart", -3) and sensed("TrussPart", 7))
+print("ladder-pass")
+"#
+                .to_string(),
+            ),
+        );
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.run_script(s);
+        rt.step(1.0 / 60.0);
+        let out = rt.leave().output;
+        assert!(out.iter().any(|(l, t)| *l != Level::Error && t.contains("ladder-pass")), "{out:?}");
+    }
 }
