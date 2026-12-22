@@ -566,6 +566,14 @@ impl Guest {
         Ok(())
     }
 
+    /// Takes in what the host sent while no frame is drawn, so that it does
+    /// not pile up in the link.
+    pub fn keep_up(&mut self, game: &mut Game) -> Result<(), String> {
+        self.arrive(game, 0.0)?;
+        game.shown_front();
+        Ok(())
+    }
+
     pub fn step(&mut self, game: &mut Game, keyboard: &PlayKeyboard, dt: f32) -> Result<(), String> {
         self.classic_step(game, &mut (), keyboard, dt)
     }

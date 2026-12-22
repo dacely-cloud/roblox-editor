@@ -108,6 +108,11 @@ with whole pixels, 120 with the pen). The value is read once at startup.
 `ROBLOX_EDITOR_HEADLESS_HZ=144` paces a headless run (and a `--bench` with it,
 which is otherwise unpaced) at that display rate instead of 60 Hz, to see
 how Play behaves on a faster monitor.
+`ROBLOX_EDITOR_SERVER_THREAD=1` plays the native player's server on a thread
+of its own, its client being a guest over an in-process link: a slow server
+script then does not hold the player's own character. `0` keeps both on one
+thread, as do `--fixed-dt`, Server Authority and leaving it unset
+(crates/roblox-editor-player/src/play_worker/server_thread.rs, which says why).
 `ROBLOX_EDITOR_MOTION_TRACE=FILE` writes how the player's character moves from
 one displayed frame to the next, for finding stutter: a line for each
 displayed frame, gameplay step and worker step

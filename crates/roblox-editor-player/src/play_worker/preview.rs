@@ -278,6 +278,9 @@ impl Playback {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+#[path = "server_thread.rs"]
+mod server_thread;
+#[cfg(not(target_arch = "wasm32"))]
 mod native {
     use super::*;
     use std::time::{Duration, Instant};
@@ -291,6 +294,16 @@ mod native {
 
     impl NativePlayback {
         pub fn start(game: &mut Game) -> Option<Self> {
+            if server_thread::wanted(game) {
+                if let Some(playback) = server_thread::start(game) {
+                    return Some(playback);
+                }
+            }
+            Self::start_together(game)
+        }
+
+        /// The server and its client on one thread.
+        fn start_together(game: &mut Game) -> Option<Self> {
             let (tx, frames) = mpsc::sync_channel(1);
             let (commands, rx) = mpsc::channel::<(Input, u32, f32)>();
             let doc = Document::from_play_dom(game.doc.dom.clone(), game.doc.title.clone());
@@ -341,6 +354,16 @@ mod native {
                     sim.game.stop_play_now(&mut ());
                 })
                 .ok()?;
+            Self::receive_first(game, frames, commands, thread)
+        }
+
+        /// Shows the simulation's first publication.
+        pub(super) fn receive_first(
+            game: &mut Game,
+            frames: Receiver<(Frame, Instant)>,
+            commands: Sender<(Input, u32, f32)>,
+            thread: JoinHandle<()>,
+        ) -> Option<Self> {
             let mut playback = Playback::default();
             let (initial, at) = frames.recv().ok()?;
             playback.receive(game, initial, at);
