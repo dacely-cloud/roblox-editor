@@ -114,7 +114,8 @@ fn join(sim: &mut Simulation, guest: &mut Guest) -> Result<(), String> {
 pub(super) fn start(game: &mut Game) -> Option<NativePlayback> {
     let (tx, frames) = mpsc::sync_channel(1);
     let (commands, rx) = mpsc::channel::<(Input, u32, f32)>();
-    let doc = Document::from_play_dom(game.doc.dom.clone(), game.doc.title.clone());
+    let mut doc = Document::from_play_dom(game.doc.dom.clone(), game.doc.title.clone());
+    doc.cloud.clone_from(&game.doc.cloud);
     let cam = game.cam.clone();
     let viewport = game.viewport_rect;
     let thread = thread::Builder::new()
@@ -166,7 +167,7 @@ pub(super) fn start(game: &mut Game) -> Option<NativePlayback> {
             sim.game.stop_play_now(&mut ());
         })
         .ok()?;
-    NativePlayback::receive_first(game, frames, commands, thread)
+    NativePlayback::receive_first(game, frames, commands, thread, Playback::default())
 }
 
 #[cfg(test)]

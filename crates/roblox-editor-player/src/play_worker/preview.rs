@@ -173,6 +173,8 @@ pub struct Playback {
     typed: Option<Typed>,
     /// How many inputs were sent.
     sent: u32,
+    /// A teleport's new session keeps the Output, as Studio's does.
+    teleported: bool,
 }
 
 impl Playback {
@@ -213,9 +215,11 @@ impl Playback {
                 game.cam.clone(),
                 game.doc.selection.clone(),
             ));
-            game.log.clear();
-            game.log_cleared = true;
-            game.log_drained = 0;
+            if !self.teleported {
+                game.log.clear();
+                game.log_cleared = true;
+                game.log_drained = 0;
+            }
         }
         if update.snapshot.replaces_document() {
             self.moves.clear();
@@ -294,7 +298,8 @@ mod native {
 
     impl NativePlayback {
         pub fn start(game: &mut Game) -> Option<Self> {
-            if server_thread::wanted(game) {
+            // (a teleport's destination plays on one thread)
+            if game.teleport_to.is_none() && server_thread::wanted(game) {
                 if let Some(playback) = server_thread::start(game) {
                     return Some(playback);
                 }
@@ -306,7 +311,10 @@ mod native {
         fn start_together(game: &mut Game) -> Option<Self> {
             let (tx, frames) = mpsc::sync_channel(1);
             let (commands, rx) = mpsc::channel::<(Input, u32, f32)>();
-            let doc = Document::from_play_dom(game.doc.dom.clone(), game.doc.title.clone());
+            let teleport = game.teleport_to.take();
+            let mut doc = Document::from_play_dom(game.doc.dom.clone(), game.doc.title.clone());
+            doc.cloud.clone_from(&game.doc.cloud);
+            let playback = Playback { teleported: teleport.is_some(), ..Default::default() };
             let cam = game.cam.clone();
             let viewport = game.viewport_rect;
             let thread = thread::Builder::new()
@@ -315,6 +323,7 @@ mod native {
                 .spawn(move || {
                     let mut sim = Simulation::new(Game::new(None));
                     sim.game.doc = doc;
+                    sim.game.teleport_to = teleport;
                     sim.game.cam = cam;
                     sim.game.viewport_rect = viewport;
                     sim.game.is_play_worker_game = true;
@@ -354,7 +363,7 @@ mod native {
                     sim.game.stop_play_now(&mut ());
                 })
                 .ok()?;
-            Self::receive_first(game, frames, commands, thread)
+            Self::receive_first(game, frames, commands, thread, playback)
         }
 
         /// Shows the simulation's first publication.
@@ -363,8 +372,8 @@ mod native {
             frames: Receiver<(Frame, Instant)>,
             commands: Sender<(Input, u32, f32)>,
             thread: JoinHandle<()>,
+            mut playback: Playback,
         ) -> Option<Self> {
-            let mut playback = Playback::default();
             let (initial, at) = frames.recv().ok()?;
             playback.receive(game, initial, at);
             game.is_playing().then_some(Self {
@@ -382,19 +391,37 @@ mod native {
                 if let Ok((frame, at)) = self.frames.recv() {
                     self.playback.receive(game, frame, at);
                     self.playback.draw_pose(game);
+                    if game.poll_teleport() {
+                        self.arrive(game);
+                    }
                     return;
                 }
             }
             game.stop_play_now(&mut ());
         }
-    }
 
-    impl Drop for NativePlayback {
-        fn drop(&mut self) {
+        /// A play-testing teleport whose destination is ready: this session
+        /// ends and another starts on the destination (play_teleport.rs).
+        fn arrive(&mut self, game: &mut Game) {
+            self.end();
+            game.stop_play(&mut ());
+            match Self::start(game) {
+                Some(next) => *self = next,
+                None => game.stop_play_now(&mut ()),
+            }
+        }
+
+        fn end(&mut self) {
             self.commands.take();
             if let Some(thread) = self.thread.take() {
                 let _ = thread.join();
             }
+        }
+    }
+
+    impl Drop for NativePlayback {
+        fn drop(&mut self) {
+            self.end();
         }
     }
 }
