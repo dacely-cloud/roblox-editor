@@ -6401,18 +6401,14 @@ pub fn dress_from_description(lua: &Lua, model: Ref, desc: Ref) -> mlua::Result<
         }
         d.dom.destroy(holder);
     }
-    dress_clothing_from_description(lua, model, desc)?;
-    // The Humanoid keeps a copy of the description, as in Studio.
-    let mut w = world(lua)?;
-    let d = w.dm();
-    if let Some(hum) = d.dom.get_by_ref(model).and_then(|m| {
-        m.children().iter().copied().find(|c| d.dom.get_by_ref(*c).is_some_and(|i| i.class == "Humanoid"))
-    }) {
-        let copy = d.dom.clone_within(desc);
-        d.dom.transfer_within(copy, hum);
-        d.mark_tree(copy);
-    }
-    Ok(())
+    dress_clothing_from_description(lua, model, desc)
+}
+
+/// What classic clothing or a face shows while its asset is not here: in a Nexa preview the host
+/// delivers it after the character is made, so the asset itself stands in for the template it names.
+/// The texture resolver takes the asset's own document or its picture, and draws it on arrival.
+fn late_picture(id: i64) -> Option<String> {
+    roblox_editor_core::offline::enabled().then(|| format!("rbxassetid://{id}"))
 }
 
 /// Applies Shirt, Pants, GraphicTShirt, and Face from a HumanoidDescription to `model`.
@@ -6452,17 +6448,22 @@ fn dress_clothing_from_description(lua: &Lua, model: Ref, desc: Ref) -> mlua::Re
         if id <= 0 {
             continue;
         }
-        let Ok(holder) = load_asset(lua, id as u64) else {
-            continue;
+        let url = match load_asset(lua, id as u64) {
+            Ok(holder) => {
+                let mut w = world(lua)?;
+                let d = w.dm();
+                let url = d
+                    .dom
+                    .descendants_of(holder)
+                    .find(|i| i.class == class)
+                    .and_then(|i| read_content(d, i.referent(), field));
+                d.dom.destroy(holder);
+                url
+            }
+            Err(_) => late_picture(id),
         };
         let mut w = world(lua)?;
         let d = w.dm();
-        let url = d
-            .dom
-            .descendants_of(holder)
-            .find(|i| i.class == class)
-            .and_then(|i| read_content(d, i.referent(), field));
-        d.dom.destroy(holder);
         if let Some(url) = url {
             let old: Vec<Ref> = d
                 .dom
@@ -6486,18 +6487,22 @@ fn dress_clothing_from_description(lua: &Lua, model: Ref, desc: Ref) -> mlua::Re
     }
     let face_id = read_id(world(lua)?.d(), "Face");
     if face_id > 0 && crate::avatar::allows_classic_face(world(lua)?.d(), model) {
-        if let Ok(holder) = load_asset(lua, face_id as u64) {
-            let mut w = world(lua)?;
-            let d = w.dm();
-            let url = d
-                .dom
-                .descendants_of(holder)
-                .find(|i| i.class == "Decal")
-                .and_then(|i| read_content(d, i.referent(), "Texture"));
-            d.dom.destroy(holder);
-            if let Some(url) = url {
-                crate::avatar::set_classic_face(d, model, url);
+        let url = match load_asset(lua, face_id as u64) {
+            Ok(holder) => {
+                let mut w = world(lua)?;
+                let d = w.dm();
+                let url = d
+                    .dom
+                    .descendants_of(holder)
+                    .find(|i| i.class == "Decal")
+                    .and_then(|i| read_content(d, i.referent(), "Texture"));
+                d.dom.destroy(holder);
+                url
             }
+            Err(_) => late_picture(face_id),
+        };
+        if let Some(url) = url {
+            crate::avatar::set_classic_face(world(lua)?.dm(), model, url);
         }
     }
     Ok(())

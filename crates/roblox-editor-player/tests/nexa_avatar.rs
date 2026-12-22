@@ -193,3 +193,53 @@ fn anonymous_r15_walks_with_the_upstream_appearance_and_respects_custom_characte
     );
     game.stop_play(&mut ());
 }
+
+/// The host delivers a description's clothing and face after the character is made, so the character
+/// must already hold them for the pictures to appear on it.
+#[test]
+fn characters_from_a_description_keep_the_clothing_and_face_their_host_delivers_later() {
+    offline::enable();
+    let mut game = Game::new(None);
+    let context = Context::default();
+    game.fixed_dt = Some(1.0 / 60.0);
+    game.start_play_joined();
+    tick(&mut game, &context, 30);
+    assert_eq!(
+        game.run_luau(
+            Side::Server,
+            r#"
+        -- IDs that no local asset cache holds.
+        local d = Instance.new("HumanoidDescription")
+        d.Shirt, d.Pants, d.GraphicTShirt, d.Face = 9000000000000011, 9000000000000012, 9000000000000013, 9000000000000014
+        local function worn(ch)
+            assert(ch.Shirt.ShirtTemplate == "rbxassetid://9000000000000011", ch.Shirt.ShirtTemplate)
+            assert(ch.Pants.PantsTemplate == "rbxassetid://9000000000000012", ch.Pants.PantsTemplate)
+            assert(ch["Shirt Graphic"].Graphic == "rbxassetid://9000000000000013")
+            assert(ch.Head.face.Texture == "rbxassetid://9000000000000014", ch.Head.face.Texture)
+        end
+        task.spawn(function()
+            local ch = game.Players:CreateHumanoidModelFromDescription(d, Enum.HumanoidRigType.R6)
+            ch.Parent = workspace
+            worn(ch)
+            -- One description: the next ApplyDescription compares with it.
+            local kept = 0
+            for _, x in ch.Humanoid:GetChildren() do
+                kept += if x:IsA("HumanoidDescription") then 1 else 0
+            end
+            assert(kept == 1, kept)
+            ch.Humanoid:ApplyDescriptionReset(Instance.new("HumanoidDescription"))
+            assert(not ch:FindFirstChildOfClass("Shirt"))
+            ch.Humanoid:ApplyDescription(d)
+            worn(ch)
+            workspace:SetAttribute("Worn", true)
+        end)
+    "#
+        ),
+        None
+    );
+    tick(&mut game, &context, 120);
+    assert_eq!(
+        game.run_luau(Side::Server, r#"assert(workspace:GetAttribute("Worn"))"#),
+        None
+    );
+}

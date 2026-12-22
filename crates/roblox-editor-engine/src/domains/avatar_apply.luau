@@ -14,7 +14,7 @@
 -- on: R15 swaps the rig's MeshParts, R6 its CharacterMeshes and head mesh.
 -- See checks/parity/avatar.md.
 
-local server_made, fire, load_start, load_poll, wrap_deform, wrap_bind, set_spawn_effect_played, spawn_effects_enabled, SPAWN_EFFECT_LIFETIME_S, SPAWN_EFFECT_DESTROY_DELAY_S, wrap_prepare, wrap_cage, wrap_target = ...
+local server_made, fire, load_start, load_poll, wrap_deform, wrap_bind, set_spawn_effect_played, spawn_effects_enabled, SPAWN_EFFECT_LIFETIME_S, SPAWN_EFFECT_DESTROY_DELAY_S, wrap_prepare, wrap_cage, wrap_target, delivers_late = ...
 local M = __rs_lua_methods
 
 local applied = setmetatable({}, { __mode = "k" }) -- AccessoryDescription / MakeupDescription → instance
@@ -36,7 +36,8 @@ local function fetch(id, format)
 end
 __rs_avatar_load = fetch
 
-local function load(id, format)
+-- `quiet` when the caller shows the asset without its model.
+local function load(id, format, quiet)
 	if id == nil or id <= 0 then
 		return nil
 	end
@@ -46,7 +47,7 @@ local function load(id, format)
 		local r, err = fetch(id, format)
 		m = r or false
 		loaded[key] = m
-		if not r then
+		if not r and not quiet then
 			warn(string.format("Humanoid::ApplyDescription() could not load asset %d: %s", id, tostring(err)))
 		end
 	end
@@ -381,18 +382,20 @@ local function set_clothing(char, prop, class, name, field, id, old_id, reset)
 	if id == 0 then
 		return cur ~= nil
 	end
-	local m = load(id)
+	local m = load(id, nil, delivers_late)
 	local src = first(m, class)
-	if src then
+	-- A Nexa preview's host delivers the asset later (runtime_ext.rs, late_picture).
+	local template = src and src[field] or (delivers_late and not m and "rbxassetid://" .. id) or nil
+	if template then
 		local c = Instance.new(class)
 		c.Name = name
-		c[field] = src[field]
+		c[field] = template
 		c.Parent = char
 	end
 	if m then
 		m:Destroy()
 	end
-	return cur ~= nil or src ~= nil
+	return cur ~= nil or template ~= nil
 end
 
 -- BasePart.OutfitChanged (no parameters, deprecated): fires once per apply on
@@ -420,9 +423,9 @@ local function set_face(char, id, old_id, reset, fresh)
 	if id == 0 then
 		texture = "rbxasset://textures/face.png"
 	else
-		local m = load(id)
+		local m = load(id, nil, delivers_late)
 		local src = first(m, "Decal")
-		texture = src and src.Texture
+		texture = src and src.Texture or (delivers_late and not m and "rbxassetid://" .. id) or nil
 		if m then
 			m:Destroy()
 		end

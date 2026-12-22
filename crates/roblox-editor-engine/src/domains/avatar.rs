@@ -354,6 +354,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             wrap_prepare,
             wrap_cage,
             wrap_target,
+            roblox_editor_core::offline::enabled(),
         ))?;
     lua.set_named_registry_value("rs_wrap_deformer_refresh", refresh)?;
     Ok(())
