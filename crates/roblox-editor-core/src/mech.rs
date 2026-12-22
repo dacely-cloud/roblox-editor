@@ -130,7 +130,6 @@ pub const PLAY_CAMERA_LOOK_DEG: f32 = 0.5;
 pub const PLAY_CAMERA_VERTICAL_SCALE: f32 = 0.77;
 pub const PLAY_CAMERA_FIRST_PERSON: f32 = 0.5;
 pub const PLAY_CAMERA_FIRST_PERSON_THRESHOLD: f32 = 1.0;
-pub const PLAY_CAMERA_CAST_LIMIT: u32 = 32; // estimated per-frame work budget
 // Studio's fly rule, read from Studio: each camera tick moves
 // FLY_BASE_STEP × CAMERA_SPEED studs; after
 // FLY_RAMP_AFTER_TICKS ticks of holding (no Shift) the step becomes

@@ -7,7 +7,7 @@ fn client_script(controller: &str) -> String {
     use crate::mech::*;
     let settings = format!(
         "local initialZoom, initialPitch, pitchLimit = {PLAY_CAMERA_ZOOM}, math.rad({PLAY_CAMERA_PITCH_DEG}), math.rad({PLAY_CAMERA_PITCH_LIMIT_DEG})\n\
-         local springHz, transparencyLimit, castLimit = {PLAY_CAMERA_SPRING_HZ}, {PLAY_CAMERA_TRANSPARENCY}, {PLAY_CAMERA_CAST_LIMIT}\n\
+         local springHz, transparencyLimit = {PLAY_CAMERA_SPRING_HZ}, {PLAY_CAMERA_TRANSPARENCY}\n\
          local maxCast, maxSize = {SHAPECAST_MAX_DISTANCE}, {SHAPECAST_MAX_SIZE}\n\
          local degreesPerPixel, verticalScale, wheelScale = {PLAY_CAMERA_LOOK_DEG}, {PLAY_CAMERA_VERTICAL_SCALE}, {POINTER_ACTION_WHEEL_PER_NOTCH}\n\
          local firstZoom, firstThreshold = {PLAY_CAMERA_FIRST_PERSON}, {PLAY_CAMERA_FIRST_PERSON_THRESHOLD}\n"

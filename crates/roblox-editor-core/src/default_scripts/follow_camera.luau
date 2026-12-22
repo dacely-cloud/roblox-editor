@@ -20,8 +20,8 @@ local function clearDistance(cam, character, focus, rot)
 	local direction = -rot.LookVector * camDist
 	table.clear(excluded)
 	excluded[1] = character
-	-- Bound the work even for a stack of invisible collision volumes.
-	for attempt = 1, castLimit do
+	-- (each pass leaves one more see-through part out, so it ends)
+	while true do
 		query.FilterDescendantsInstances = excluded
 		local hit
 		if camDist < maxCast and width <= maxSize then
@@ -33,7 +33,7 @@ local function clearDistance(cam, character, focus, rot)
 		if not hit then return camDist end
 		local part = hit.Instance
 		local opaque = part:IsA("Terrain") or (1 - part.Transparency) * (1 - part.LocalTransparencyModifier) > 1 - transparencyLimit
-		if attempt == castLimit or (opaque and not part:IsA("TrussPart")) then
+		if opaque and not part:IsA("TrussPart") then
 			return hit.Distance
 		end
 		table.insert(excluded, part)
