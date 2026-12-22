@@ -406,6 +406,9 @@ function workerPlayer(canvas, {script, inline, wasm, decoder, decoders, desktop,
       play: restart => call('play', {restart}),
       stop: () => call('stop'),
       quality: level => call('quality', {level}),
+      observe: () => call('observe'),
+      act: action => call('act', {action}),
+      halt: () => post({type: 'halt'}),
       destroy: close,
     };
   }

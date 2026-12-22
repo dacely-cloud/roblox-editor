@@ -5,6 +5,7 @@ use roblox_editor_engine::theme;
 use roblox_editor_player::{
     game::Game,
     keys::PhysicalKeys,
+    play_control::Pilot,
     preview::{self, PreviewDocument},
     profiler_overlay::ProfilerOverlay,
 };
@@ -42,6 +43,8 @@ struct Hooks {
     frame_present: js_sys::Function,
     /// The render quality level and anti-aliasing in use.
     quality: js_sys::Function,
+    /// The person used their own keys, mouse or touch during an act.
+    takeover: js_sys::Function,
 }
 
 impl Hooks {
@@ -53,6 +56,7 @@ impl Hooks {
             output: hook(page, "output")?,
             frame_present: hook(page, "framePresent")?,
             quality: hook(page, "quality")?,
+            takeover: hook(page, "takeover")?,
         })
     }
 }
@@ -137,6 +141,22 @@ impl Preview {
         self.player()?.set_quality(level)
     }
 
+    /// Asks the game running in this instance (play_control.rs).
+    pub fn control(&self, call: &str, value: &str) -> Result<String, JsValue> {
+        self.player()?.control(call, value)
+    }
+
+    /// Holds an act's keys and pointer for the next frame.
+    pub fn steer(&self, hold: &str) -> Result<(), JsValue> {
+        self.player()?.steer(hold)
+    }
+
+    /// Lets go of everything an act holds.
+    pub fn release(&self) -> Result<(), JsValue> {
+        self.player()?.release();
+        Ok(())
+    }
+
     pub fn destroy(&self) {
         if let Ok(mut app) = self.player() {
             app.stop();
@@ -160,6 +180,9 @@ struct Player {
     hooks: Hooks,
     render_quality: Option<(u8, u32)>,
     game: Game,
+    /// An act's held input, on a touchscreen or not.
+    pilot: Pilot,
+    touch: bool,
     /// Output lines already sent, counted from the first line ever logged.
     sent: usize,
     context: egui::Context,
@@ -224,6 +247,8 @@ impl Player {
             hooks,
             render_quality: None,
             game,
+            pilot: Pilot::default(),
+            touch,
             sent: 0,
             context: context.clone(),
             loaded: None,
@@ -274,6 +299,21 @@ impl Player {
     fn controls(&mut self) -> Result<Vec<u8>, JsValue> {
         let playback = self.playback.as_mut().ok_or("The simulation is stopped.")?;
         Ok(playback.controls(&mut self.game)?)
+    }
+
+    fn control(&mut self, call: &str, value: &str) -> Result<String, JsValue> {
+        Ok(self.game.play_control(call, value)?)
+    }
+
+    fn steer(&mut self, hold: &str) -> Result<(), JsValue> {
+        self.pilot.steer(hold, self.touch)?;
+        self.context.request_repaint();
+        Ok(())
+    }
+
+    fn release(&mut self) {
+        self.pilot.release(self.touch);
+        self.context.request_repaint();
     }
 
     fn present(&mut self, bytes: &[u8]) -> Result<bool, JsValue> {
@@ -335,6 +375,7 @@ impl Player {
 
     fn stop(&mut self) {
         self.playback = None;
+        self.pilot = Pilot::default();
         self.game.release_game_mouse(&self.context);
         if self.game.is_playing() {
             self.game.stop_play(&mut ());
@@ -362,6 +403,9 @@ impl eframe::App for Player {
 impl Player {
     /// Prepares one frame's input before egui sees it.
     fn raw_input(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        if self.pilot.merge(raw, self.touch) {
+            let _ = self.hooks.takeover.call0(&JsValue::NULL);
+        }
         // The open profiler takes Esc before the game's menu sees it.
         self.profiler.raw_input(raw, &self.game);
         if self.game.play_game_input() && ctx.memory(|memory| memory.focused().is_none()) {

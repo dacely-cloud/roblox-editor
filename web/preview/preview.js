@@ -328,6 +328,8 @@ async function framePlayer(canvas, {bindings, wasm, simulation, decoder, decoder
     output: (lines, cleared) => on.output({lines, cleared}),
     framePresent: on.frame,
     quality: (level, smoothing) => on.quality({level, smoothing}),
+    // The player reports from inside its own frame and must return first.
+        takeover: () => queueMicrotask(() => bridge.halt('takeover')),
   };
   try {
     await player.start(canvas, hooks, touch);
@@ -344,6 +346,9 @@ async function framePlayer(canvas, {bindings, wasm, simulation, decoder, decoder
     play: async restart => bridge.play({restart}),
     stop: async () => bridge.stop(),
     quality: async level => bridge.quality({level}),
+    observe: bridge.observe,
+    act: bridge.act,
+    halt: () => bridge.halt('halted'),
     destroy,
   };
 }
@@ -370,6 +375,21 @@ async function afterGpuRestart(open) {
     }
   }
   return open();
+}
+
+// The fields of an act the game script reads, or null. Everything else is dropped.
+function gameAct(value) {
+  const {act, ref, text, to, amount} = value ?? {};
+  if (!['move-to', 'jump', 'look', 'use', 'press', 'equip', 'type'].includes(act)) return null;
+  const point = Array.isArray(to) && to.length === 3 && to.every(Number.isFinite) ? to : undefined;
+  if (act === 'move-to' && !point && typeof ref !== 'string') return null;
+  return {
+    act,
+    to: point,
+    ref: typeof ref === 'string' ? ref.slice(0, 40) : undefined,
+    text: typeof text === 'string' ? text.slice(0, 500) : undefined,
+    amount: Number.isFinite(amount) ? Math.max(-360, Math.min(360, amount)) : undefined,
+  };
 }
 
 // A website can also supply the pinned runtime over a private port in an
@@ -464,6 +484,11 @@ async function boot(origin, isolated) {
         quality({level, smoothing}) {
           canvas.dataset.renderQuality = level;
           canvas.dataset.antiAliasing = smoothing;
+        },
+        takeover() { reply('takeover'); },
+        // Where an act presses, in this page's pixels, for the host to mark.
+        pointing({x, y}) {
+          if (!failed) post({channel, type: 'pointing', x, y});
         },
       },
     };
@@ -566,6 +591,15 @@ async function boot(origin, isolated) {
           if (!Number.isInteger(data.level) || data.level < 1 || data.level > 21) return;
           given.quality = data.level;
           await (await player).quality(data.level);
+        } else if (opened && data.type === 'observe' && Number.isSafeInteger(data.id)) {
+          const value = await (await player).observe().catch(() => null);
+          if (!failed) post({channel, type: 'observation', id: data.id, value});
+        } else if (opened && data.type === 'act' && Number.isSafeInteger(data.id)) {
+          const action = gameAct(data.action);
+          const result = action ? await (await player).act(action) : {ok: false, say: 'The game cannot do that.', ended: 'done'};
+          if (!failed) post({channel, type: 'acted', id: data.id, ...result});
+        } else if (opened && data.type === 'halt') {
+          (await player).halt();
         } else if (opened && data.type === 'stop') {
           given.playing = false;
           await (await player).stop();
@@ -576,7 +610,7 @@ async function boot(origin, isolated) {
       }
     });
     status.textContent = 'Waiting for a place or model…';
-    if (!failed) post({channel, type: 'ready', renderer: desktop ? player.renderer : undefined, frames: true, assetUpdates: true, assetReplies: true, output: true, mute: true, quality: true, packageBytes: PACKAGE_BYTES});
+    if (!failed) post({channel, type: 'ready', renderer: desktop ? player.renderer : undefined, frames: true, assetUpdates: true, assetReplies: true, output: true, mute: true, quality: true, control: true, packageBytes: PACKAGE_BYTES});
   } catch {
     fail('Could not start the preview. Check WebGPU or WebGL2 support.');
   }

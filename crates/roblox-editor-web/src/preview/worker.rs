@@ -350,6 +350,24 @@ impl WorkerPreview {
         self.player.stop();
     }
 
+    /// Asks the game running in this instance (play_control.rs).
+    pub fn control(&mut self, call: &str, value: &str) -> Result<String, JsValue> {
+        self.player.control(call, value)
+    }
+
+    /// Holds an act's keys and pointer for the next frame.
+    pub fn steer(&mut self, hold: &str) -> Result<(), JsValue> {
+        self.player.steer(hold)?;
+        self.repaint.asap();
+        Ok(())
+    }
+
+    /// Lets go of everything an act holds.
+    pub fn release(&mut self) {
+        self.player.release();
+        self.repaint.asap();
+    }
+
     /// Draw at graphics quality `level` (1..=21).
     pub fn set_quality(&mut self, level: u8) -> Result<(), JsValue> {
         self.player.set_quality(level)

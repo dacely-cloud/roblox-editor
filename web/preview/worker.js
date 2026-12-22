@@ -216,6 +216,8 @@ function playerWorker(simulationScript) {
         output: (lines, cleared) => post({type: 'output', lines, cleared}),
         framePresent: () => post({type: 'frame'}),
         quality: (level, smoothing) => post({type: 'quality', level, smoothing}),
+        // The player reports from inside its own frame and must return first.
+        takeover: () => queueMicrotask(() => bridge.halt('takeover')),
         cursor: name => post({type: 'cursor', name}),
         copy: text => post({type: 'copy', text}),
         typing: (place, another) => post({type: 'typing', place, another}),
@@ -228,6 +230,9 @@ function playerWorker(simulationScript) {
     play: data => bridge.play(data),
     stop: () => bridge.stop(),
     quality: data => bridge.quality(data),
+    observe: () => bridge.observe(),
+    act: data => bridge.act(data.action),
+    halt: () => bridge.halt('halted'),
     input({name, args}) { if (input.has(name)) player[name](...args); },
     turn({x, y}) { turned = [turned[0] + x, turned[1] + y]; },
     unlocked() { turned = [0, 0]; },
@@ -265,9 +270,19 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
   let quality, simulation, running, pending, last, visible = true;
   let epoch = 0;
   let loaded, started, ready = false;
+  // One act at a time, and the questions the simulation has not answered yet.
+  let act, asked = 0;
+  const questions = new Map();
   function receive({data}) {
     if (data.type === 'loaded') return loaded.resolve();
     if (data.type === 'missing') return request(data.id);
+    if (data.type === 'control') {
+      const question = questions.get(data.id);
+      questions.delete(data.id);
+      if (data.failed) question?.reject(data.result);
+      else question?.resolve(data.result);
+      return;
+    }
     if (data.type !== 'pose') return post(data);
     if (!running || data.epoch !== epoch) return;
     if (!data.initial && !pending) return;
@@ -281,6 +296,50 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
       pending.resolve(true);
       pending = undefined;
     }
+  }
+  async function control(call, value = {}) {
+    const text = JSON.stringify(value);
+    if (!simulation) return JSON.parse(player.control(call, text));
+    const question = Promise.withResolvers();
+    questions.set(++asked, question);
+    simulation.postMessage({type: 'control', id: asked, call, text});
+    return JSON.parse(await question.promise);
+  }
+  // Asks what to hold next and holds it, once per drawn frame.
+  async function steer(time) {
+    const current = act;
+    if (!current?.ready || current.busy) return;
+    current.busy = true;
+    const dt = current.time === undefined ? 0 : (time - current.time) / 1000;
+    current.time = time;
+    try {
+      const hold = await control('step', {dt});
+      if (act !== current) return;
+      if (hold.done) return finish(hold.ok, hold.say);
+      player.steer(JSON.stringify(hold));
+      if (hold.point && hold.button && !current.pressing) post({type: 'pointing', x: hold.point[0], y: hold.point[1]});
+      current.pressing = hold.button;
+      if (!current.moved && (hold.keys || hold.point)) {
+        current.moved = true;
+        current.first = performance.now() - current.began;
+      }
+    } catch {
+      if (act === current) finish(false, 'The playtest stopped.');
+    } finally {
+      current.busy = false;
+    }
+  }
+  function finish(ok, say, ended = 'done') {
+    const {settle, first} = act;
+    act = undefined;
+    player.release();
+    settle({ok, say, ended, first});
+  }
+  function halt(ended) {
+    if (!act) return;
+    finish(false, ended === 'takeover' ? 'The person took over the controls.' : 'Stopped.', ended);
+    if (ended === 'takeover') post({type: 'takeover'});
+    control('cancel').catch(() => {});
   }
   async function load(data) {
     player.load(data.name, new Uint8Array(data.bytes), data.assetReplies);
@@ -308,11 +367,27 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
   }
   const actions = {
     load,
+    observe: () => control('observe'),
+    async act(action) {
+      halt('halted');
+      const {promise, resolve: settle} = Promise.withResolvers();
+      const current = act = {settle, began: performance.now()};
+      // Take the controls now, so the person's own input counts from here on.
+      player.steer('{}');
+      control('begin', action).then(({done, ok, say}) => {
+        if (act !== current) return;
+        if (done) finish(ok, say);
+        else current.ready = true;
+      }, () => { if (act === current) finish(false, 'The playtest is not running.'); });
+      return promise;
+    },
+    halt,
     addAssets({count, bytes}) {
       player.add_assets(count, new Uint8Array(bytes));
       simulation?.postMessage({type: 'addAssets', count, bytes}, [bytes]);
     },
     play({restart}) {
+      halt('halted');
       if (restart) audio.stopAll();
       if (!simulation) return player.play(restart);
       if (running && !restart) return started.promise;
@@ -324,6 +399,7 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
       return started.promise;
     },
     stop() {
+      halt('halted');
       running = false;
       started?.resolve();
       pending?.resolve(false);
@@ -342,9 +418,12 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
     visible({on}) {
       visible = on;
       last = undefined;
+      // Nothing is drawn in a hidden page, so an act would hold its keys there.
+      if (!on) halt('halted');
       simulation?.postMessage({type: 'visible', on});
     },
     frame(time) {
+      void steer(time);
       if (!running) return true;
       if (!visible || pending || !ready) return false;
       if (last === undefined) {
@@ -422,6 +501,13 @@ function simulationWorker() {
         schedule();
         simulation.stop();
         audio.stopAll();
+        break;
+      case 'control':
+        try {
+          postMessage({type: 'control', id: data.id, result: simulation.control(data.call, data.text)});
+        } catch (error) {
+          postMessage({type: 'control', id: data.id, failed: true, result: String(error)});
+        }
         break;
       case 'quality': simulation.quality(data.level); break;
       case 'addAssets': simulation.assets(data.count, new Uint8Array(data.bytes)); break;

@@ -62,6 +62,11 @@ impl SimulationWorker {
         Ok(self.simulation.accept(bytes)?)
     }
 
+    /// Asks the running game (play_control.rs). Its answer steers the renderer's input.
+    pub fn control(&mut self, call: &str, value: &str) -> Result<String, JsValue> {
+        Ok(self.simulation.game().play_control(call, value)?)
+    }
+
     pub fn resume(&mut self) {
         self.due = super::super::perf_now_ms() + 1000.0 / SIM_HZ;
     }
