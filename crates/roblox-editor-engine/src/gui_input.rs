@@ -8,6 +8,7 @@ use glam::Mat3;
 
 use super::walk::{padded, Aff, Down, Walk};
 use super::*;
+use crate::gui_sight;
 use roblox_editor_core::math::Xform;
 use roblox_editor_core::mech;
 use roblox_editor_render::scene::{vec3_of, xform_of};
@@ -5459,6 +5460,11 @@ impl Gui {
                 ((max_d - dist) / (0.1 * max_d)).clamp(0.0, 1.0)
             }
         };
+        // Whose NameOcclusion counts: the viewer's Humanoid, when it has one.
+        let viewer = local_char.and_then(|ch| {
+            children(d, ch).into_iter().find(|&c| d.class_of(c).as_deref() == Some("Humanoid"))
+        });
+        let team_of = |ch: Ref| char_players.iter().find(|(c, ..)| *c == ch).and_then(|(_, rgb, _)| *rgb);
         struct Entry {
             cam_dist: f32,
             center: Pos2,
@@ -5553,6 +5559,19 @@ impl Gui {
                 || center.y < rect.min.y - 120.0
                 || center.y > rect.max.y + 120.0
             {
+                continue;
+            }
+            // (last: it casts a ray)
+            let hides = match gui_sight::rule(d, viewer, hum) {
+                gui_sight::OCCLUDE_ALL => true,
+                gui_sight::ENEMY_OCCLUSION => {
+                    let team = team_of(model);
+                    team.is_none() || team != local_char.and_then(team_of)
+                }
+                _ => false,
+            };
+            let head_at = Vec3::new(hcf.position.x, hcf.position.y, hcf.position.z);
+            if hides && inp.sight.is_some_and(|s| s.blocked(d, inp.cam.pos, head_at)) {
                 continue;
             }
             let font_size = if cam_dist < 20.0 {
@@ -6840,6 +6859,7 @@ mod billboard_canvas_tests {
                         rect,
                         store,
                         doc_dir: None,
+                        sight: None,
                         playing,
                         fixed_step: false,
                         roots: Roots::View,
@@ -6902,7 +6922,7 @@ mod edit_screen_gui_tests {
             let mut output = ctx.run_ui(raw, |ui| {
                 gui.draw(ui.ctx(), ui.painter(), DrawIn {
                     render_state: None, doc: d, cam: &cam, rect, store: &mut store,
-                    doc_dir: None, playing: false, fixed_step: true, roots: Roots::Widget(widget),
+                    doc_dir: None, sight: None, playing: false, fixed_step: true, roots: Roots::Widget(widget),
                 });
             });
             output.textures_delta.clear();
@@ -6974,7 +6994,7 @@ mod edit_screen_gui_tests {
             gui.draw(
                 ui.ctx(),
                 &painter,
-                DrawIn { render_state: None, doc: &d, cam: &cam, rect, store: &mut store, doc_dir: None, playing: false, fixed_step: true, roots: Roots::View },
+                DrawIn { render_state: None, doc: &d, cam: &cam, rect, store: &mut store, doc_dir: None, sight: None, playing: false, fixed_step: true, roots: Roots::View },
             );
         });
         out.textures_delta.clear();
@@ -7006,7 +7026,7 @@ mod edit_screen_gui_tests {
             gui.draw(
                 ui.ctx(),
                 &painter,
-                DrawIn { render_state: None, doc: &d, cam: &cam, rect, store: &mut store, doc_dir: None, playing: false, fixed_step: true, roots: Roots::View },
+                DrawIn { render_state: None, doc: &d, cam: &cam, rect, store: &mut store, doc_dir: None, sight: None, playing: false, fixed_step: true, roots: Roots::View },
             );
         });
         out.textures_delta.clear();
@@ -7095,6 +7115,7 @@ mod device_screen_tests {
                     rect: safe,
                     store: &mut store,
                     doc_dir: None,
+                    sight: None,
                     playing: true,
                     fixed_step: true,
                     roots: Roots::View,
@@ -7173,6 +7194,7 @@ mod device_screen_tests {
                     rect,
                     store: &mut store,
                     doc_dir: None,
+                    sight: None,
                     playing: true,
                     fixed_step: true,
                     roots: Roots::View,
@@ -7247,6 +7269,7 @@ mod device_screen_tests {
                         rect,
                         store: &mut store,
                         doc_dir: None,
+                        sight: None,
                         playing: true,
                         fixed_step: true,
                         roots: Roots::View,
@@ -7310,6 +7333,7 @@ mod device_screen_tests {
                         rect,
                         store: &mut store,
                         doc_dir: None,
+                        sight: None,
                         playing: true,
                         fixed_step: true,
                         roots: Roots::View,
@@ -7390,6 +7414,7 @@ mod device_screen_tests {
                                 rect,
                                 store: &mut store,
                                 doc_dir: None,
+                                sight: None,
                                 playing: false,
                                 fixed_step: true,
                                 roots: Roots::CoreGui,
@@ -7509,6 +7534,7 @@ mod device_screen_tests {
                                 rect,
                                 store: &mut store,
                                 doc_dir: None,
+                                sight: None,
                                 playing: false,
                                 fixed_step: true,
                                 roots: Roots::CoreGui,
@@ -7628,6 +7654,7 @@ mod device_screen_tests {
                         rect,
                         store: &mut store,
                         doc_dir: None,
+                        sight: None,
                         playing: true,
                         fixed_step: true,
                         roots: Roots::View,
@@ -7808,6 +7835,7 @@ mod device_screen_tests {
                     rect,
                     store: &mut store,
                     doc_dir: None,
+                    sight: None,
                     playing: false,
                     fixed_step: true,
                     roots: Roots::CoreGui,
@@ -7852,6 +7880,7 @@ mod device_screen_tests {
                     rect,
                     store: &mut store,
                     doc_dir: None,
+                    sight: None,
                     playing: false,
                     fixed_step: true,
                     roots: Roots::CoreGui,
@@ -7916,7 +7945,7 @@ mod device_screen_tests {
             let painter = ui.painter_at(rect);
             gui.draw(ui.ctx(), &painter, DrawIn {
                 render_state: None, doc: &d, cam: &cam, rect,
-                store: &mut store, doc_dir: None, playing: false,
+                store: &mut store, doc_dir: None, sight: None, playing: false,
                 fixed_step: true, roots: Roots::CoreGui,
             });
             let _ = gui.input(ui.ctx(), &resp, rect);
@@ -7962,6 +7991,7 @@ mod device_screen_tests {
                     rect,
                     store: &mut store,
                     doc_dir: None,
+                    sight: None,
                     playing: false,
                     fixed_step: true,
                     roots: Roots::CoreGui,
@@ -7993,7 +8023,7 @@ mod device_screen_tests {
             let painter = ui.painter_at(rect);
             gui.draw(ui.ctx(), &painter, DrawIn {
                 render_state: None, doc: &d, cam: &cam, rect,
-                store: &mut store, doc_dir: None, playing: false,
+                store: &mut store, doc_dir: None, sight: None, playing: false,
                 fixed_step: true, roots: Roots::CoreGui,
             });
             took1 = gui.input(ui.ctx(), &resp, rect);
@@ -8458,6 +8488,7 @@ mod image_waiter_tests {
                     rect,
                     store: &mut store,
                     doc_dir: None,
+                    sight: None,
                     playing: true,
                     fixed_step: true,
                     roots: Roots::View,
@@ -8522,6 +8553,7 @@ mod image_waiter_tests {
                     rect,
                     store: &mut store,
                     doc_dir: None,
+                    sight: None,
                     playing: true,
                     fixed_step: true,
                     roots: Roots::View,
@@ -8745,6 +8777,7 @@ mod image_waiter_tests {
                         rect,
                         store: &mut store,
                         doc_dir: None,
+                        sight: None,
                         playing: false,
                         fixed_step: false,
                         roots: Roots::CoreGui,

@@ -2025,6 +2025,9 @@ Studio Play used Soft lighting, quality 21 and a 1736 × 852 viewport.
   The centre red values in `vfx-light.luau` differ by one level on each
   strip. Green and blue are still slightly low.
 
+`python3 checks/render-parity/run.py target/release/roblox-editor /tmp/render-parity` captures the
+places for documented rendering properties; each prints what its picture must show.
+
 From the app root, run `python3 checks/scene-depth/check_ao.py target/release/roblox-editor /tmp/ao`
 and `python3 checks/scene-depth/check_layers.py target/release/roblox-editor /tmp/layers`.
 The VFX check accepts an existing 1736 × 852 capture of `vfx-light.luau`

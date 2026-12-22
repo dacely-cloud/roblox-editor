@@ -1366,6 +1366,8 @@ pub struct DrawIn<'a> {
     pub rect: Rect,
     pub store: &'a mut AssetStore,
     pub doc_dir: Option<&'a std::path::Path>,
+    /// The drawn world, for what hides a Humanoid's name (None: nothing does).
+    pub sight: Option<crate::gui_sight::Sight<'a>>,
     /// Play (the LocalPlayer's PlayerGui) or edit (StarterGui).
     pub playing: bool,
     /// Fixed-step replays resolve layout synchronously so measured bounds
@@ -6199,7 +6201,7 @@ pub(crate) fn layout_slots(
     let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(size[0], size[1]));
     let mut input = DrawIn {
         render_state: None, doc: d, cam: &cam, rect, store: &mut store,
-        doc_dir: None, playing: false, fixed_step: true, roots: Roots::View,
+        doc_dir: None, sight: None, playing: false, fixed_step: true, roots: Roots::View,
     };
     let mut walk = walk::Walk {
         gui: &mut gui, ctx: &ctx, input: &mut input, items: Vec::new(),

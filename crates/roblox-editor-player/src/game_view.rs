@@ -3452,7 +3452,7 @@ impl Game {
             let now = roblox_editor_core::sim_clock::since(started).as_secs_f64();
             let dt = ctx.input(|i| i.unstable_dt);
             let (doc, scene) = (&self.doc, &self.scene);
-            let ray = |o: Vec3, d: Vec3, len: f32| roblox_editor_engine::env_probe::world_ray(doc, scene, o, d, len);
+            let ray = |o: Vec3, d: Vec3, len: f32| roblox_editor_engine::env_probe::world_ray(doc, scene, o, d, len, &|_| false);
             self.env_probe.update(self.cam.pos, self.cam.forward(), dt, now, revision, &ray)
         });
         if !bg_server {
@@ -3638,7 +3638,7 @@ impl Game {
             let (topbar_chat, topbar_inset) = self.play_topbar();
             let hide_touch_cursor =
                 direct_touch || (self.touch_mode() && !vm_active && self.input_flip != crate::game::InputFlip::Mouse);
-            let Game { doc, cam, assets, play, gui, game_grab, fixed_dt, show_core_gui, .. } = self;
+            let Game { doc, cam, assets, play, gui, game_grab, fixed_dt, show_core_gui, scene, terrain_drawn, .. } = self;
             let show_core_gui = *show_core_gui;
             gui.hide_core_gui = !show_core_gui;
             // (ROBLOX_EDITOR_NO_GUI hides every GUI, to tell GUI from 3D in tests.)
@@ -3662,6 +3662,10 @@ impl Game {
                         rect: gui_rect,
                         store: assets,
                         doc_dir: doc_dir.as_deref(),
+                        sight: Some(roblox_editor_engine::gui_sight::Sight {
+                            scene,
+                            terrain: terrain_drawn.as_ref().map(|(_, _, voxels)| voxels),
+                        }),
                         playing,
                         fixed_step: fixed_dt.is_some(),
                         roots: roblox_editor_engine::gui::Roots::View,
@@ -6454,7 +6458,7 @@ impl Game {
         let doc_dir = self.doc.path.as_ref().and_then(|p| p.parent()).map(|p| p.to_path_buf());
         let gui_took = {
             let _sgui = roblox_editor_core::bench::scope("client_win_gui");
-            let Game { assets, play, render_state, fixed_dt, show_core_gui, .. } = self;
+            let Game { assets, play, render_state, fixed_dt, show_core_gui, terrain_drawn, .. } = self;
             let show_core_gui = *show_core_gui;
             let mut took = false;
             if let Some(win) = play.as_mut().and_then(|s| s.client_windows.get_mut(idx)) {
@@ -6479,6 +6483,10 @@ impl Game {
                             rect,
                             store: assets,
                             doc_dir: doc_dir.as_deref(),
+                            sight: Some(roblox_editor_engine::gui_sight::Sight {
+                                scene: &win.scene,
+                                terrain: terrain_drawn.as_ref().map(|(_, _, voxels)| voxels),
+                            }),
                             playing: true,
                             fixed_step: fixed_dt.is_some(),
                             roots: roblox_editor_engine::gui::Roots::View,

@@ -290,8 +290,16 @@ fn commit(
 /// filter) over the editor scene, with the runtime's ray rules
 /// (runtime_ext.rs cast_swept, plain rays): CanQuery only counts once
 /// CanCollide is off; stored collision pieces, then the mesh, then the box
-/// for MeshParts and unions; exact balls, cylinders and wedges.
-pub fn world_ray(d: &roblox_editor_core::doc::Document, scene: &roblox_editor_render::scene::Scene, o: Vec3, dir: Vec3, len: f32) -> Option<f32> {
+/// for MeshParts and unions; exact balls, cylinders and wedges. `skip`
+/// names the parts the ray passes through, asked once their box is hit.
+pub fn world_ray(
+    d: &roblox_editor_core::doc::Document,
+    scene: &roblox_editor_render::scene::Scene,
+    o: Vec3,
+    dir: Vec3,
+    len: f32,
+    skip: &dyn Fn(&roblox_editor_render::scene::ScenePart) -> bool,
+) -> Option<f32> {
     use rbx_dom_weak::types::Variant;
     let ray = roblox_editor_core::math::Ray { origin: o, dir };
     let mut best: Option<f32> = None;
@@ -305,7 +313,7 @@ pub fn world_ray(d: &roblox_editor_core::doc::Document, scene: &roblox_editor_re
         }
         let collide = !matches!(d.prop(sp.r, "CanCollide"), Some(Variant::Bool(false)));
         let query = !matches!(d.prop(sp.r, "CanQuery"), Some(Variant::Bool(false)));
-        if !query && !collide {
+        if (!query && !collide) || skip(sp) {
             return cur_max_t;
         }
         let Some(class) = d.class_of(sp.r) else { return cur_max_t };

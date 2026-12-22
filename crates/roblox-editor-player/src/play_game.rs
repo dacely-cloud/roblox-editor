@@ -5300,6 +5300,7 @@ script.Parent.Activated:Connect(function() print("gui activated") end)
                         rect,
                         store: &mut store,
                         doc_dir: None,
+                        sight: None,
                         playing: true,
                         fixed_step: true,
                         roots: Roots::View,
