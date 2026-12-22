@@ -4170,7 +4170,7 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
                     t.raw_set(key, v.clone())?;
                     if changed {
                         sync_ugs_side_effects(lua, r, key, &v)?;
-                        persist_ugs_prop(key, &v);
+                        persist_ugs_prop(lua, key, &v);
                         let mut w = world(lua)?;
                         w.fire(r, "Changed", vec![Value::String(lua.create_string(key)?)]);
                         w.fire(r, &format!("Changed:{key}"), vec![]);
@@ -4180,7 +4180,7 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
                 t.raw_set(key, v.clone())?;
                 if changed {
                     sync_ugs_side_effects(lua, r, key, &v)?;
-                    persist_ugs_prop(key, &v);
+                    persist_ugs_prop(lua, key, &v);
                 }
             }
             Ok(false)
@@ -4733,18 +4733,25 @@ fn sync_ugs_side_effects(lua: &Lua, r: Ref, key: &str, v: &Value) -> mlua::Resul
     Ok(())
 }
 
-static KEEP_UGS_PERSIST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
 thread_local! {
+    /// Whether the VMs made on this thread keep UserGameSettings. A session's VMs are
+    /// made on the thread that called `set_keep_game_settings`; one flag for the process
+    /// let a session starting on another thread turn a bench's or a test's saving on
+    /// between its call and its VMs.
+    static KEEP_UGS_PERSIST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static TEST_UGS_SETTINGS_FILE: std::cell::RefCell<Option<std::path::PathBuf>> =
         const { std::cell::RefCell::new(None) };
 }
 
 /// Enable disk persistence of UserGameSettings (`user-game-settings.json`) for
-/// interactive Play sessions (`Game::keep_game_settings`).
+/// interactive Play sessions (`Game::keep_game_settings`): for the VMs this thread makes
+/// from now on. One already made keeps what it started with (`UgsFile`).
 pub fn set_keep_game_settings(on: bool) {
-    KEEP_UGS_PERSIST.store(on, std::sync::atomic::Ordering::Relaxed);
+    KEEP_UGS_PERSIST.set(on);
 }
+
+/// The file a VM's UserGameSettings came from and are saved to; None: they aren't kept.
+struct UgsFile(Option<std::path::PathBuf>);
 
 /// Test-only thread-local override for `user-game-settings.json`. Unlike
 /// `ROBLOX_EDITOR_GAME_SETTINGS_FILE`, this still honors `KEEP_UGS_PERSIST` so tests
@@ -4757,9 +4764,7 @@ pub fn set_test_ugs_settings_file(path: Option<std::path::PathBuf>) {
 
 fn ugs_settings_path() -> Option<std::path::PathBuf> {
     if let Some(p) = TEST_UGS_SETTINGS_FILE.with(|cell| cell.borrow().clone()) {
-        return KEEP_UGS_PERSIST
-            .load(std::sync::atomic::Ordering::Relaxed)
-            .then_some(p);
+        return KEEP_UGS_PERSIST.get().then_some(p);
     }
     if cfg!(test) || roblox_editor_core::deterministic() {
         return None;
@@ -4769,7 +4774,7 @@ fn ugs_settings_path() -> Option<std::path::PathBuf> {
             return Some(std::path::PathBuf::from(p));
         }
     }
-    if !KEEP_UGS_PERSIST.load(std::sync::atomic::Ordering::Relaxed)
+    if !KEEP_UGS_PERSIST.get()
         || std::env::var_os("ROBLOX_EDITOR_NO_SETTINGS_SAVE").is_some()
     {
         return None;
@@ -4823,17 +4828,14 @@ fn persist_shared_setting(key: &str, v: &Value) -> bool {
     true
 }
 
-fn persist_ugs_prop(key: &str, v: &Value) {
-    if matches!(key, "MasterVolume" | "MouseSensitivity" | "CameraYInverted") {
-        if ugs_settings_path().is_some() {
-            persist_shared_setting(key, v);
-        }
+fn persist_ugs_prop(lua: &Lua, key: &str, v: &Value) {
+    let Some(path) = lua.app_data_ref::<UgsFile>().and_then(|f| f.0.clone()) else { return };
+    if persist_shared_setting(key, v) {
         return;
     }
     if !PERSISTED_UGS_KEYS.contains(&key) {
         return;
     }
-    let Some(path) = ugs_settings_path() else { return };
     let json_val = match v {
         Value::Boolean(b) => serde_json::Value::Bool(*b),
         Value::Integer(i) => serde_json::json!(i),
@@ -4865,7 +4867,9 @@ fn persist_ugs_prop(key: &str, v: &Value) {
 }
 
 fn hydrate_persisted_ugs(lua: &Lua) -> mlua::Result<()> {
-    let Some(path) = ugs_settings_path() else { return Ok(()) };
+    let path = ugs_settings_path();
+    lua.set_app_data(UgsFile(path.clone()));
+    let Some(path) = path else { return Ok(()) };
     let Ok(text) = std::fs::read_to_string(&path) else { return Ok(()) };
     let Ok(map) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&text) else {
         return Ok(());
@@ -5326,6 +5330,47 @@ end
 mod offline_data_model_tests {
     use crate::runtime::{RunMode, Runtime, World};
     use roblox_editor_core::doc::Document;
+
+    /// A VM keeps UserGameSettings by what its own thread asked for before making it,
+    /// whatever sessions on other threads ask for, and goes on as it started.
+    #[test]
+    fn user_game_settings_are_kept_per_session() {
+        use super::{set_keep_game_settings, set_test_ugs_settings_file, ugs};
+        let path = std::env::temp_dir().join(format!("roblox-editor-ugs-{}.json", std::process::id()));
+        std::fs::write(&path, r#"{"PerformanceStatsVisible":true}"#).unwrap();
+        set_test_ugs_settings_file(Some(path.clone()));
+        let make = || {
+            let rt = Runtime::new().unwrap();
+            rt.enter(World::new(Document::new_place(), RunMode::Run));
+            rt.bind_globals().unwrap();
+            rt
+        };
+        let shown = |rt: &Runtime| ugs(&rt.lua).unwrap().raw_get::<bool>("PerformanceStatsVisible").unwrap();
+        let toggle = |rt: &Runtime| {
+            super::super::super::security::with_main_identity(&rt.lua, super::super::super::security::CORE, || {
+                rt.lua.load("local g = UserSettings():GetService('UserGameSettings') g.PerformanceStatsVisible = not g.PerformanceStatsVisible").exec()
+            }).unwrap();
+        };
+        let saved = || std::fs::read_to_string(&path).unwrap().contains("true");
+
+        set_keep_game_settings(false);
+        std::thread::spawn(|| set_keep_game_settings(true)).join().unwrap();
+        let bench = make();
+        assert!(!shown(&bench), "another thread's session must not make this one read the file");
+
+        set_keep_game_settings(true);
+        let kept = make();
+        assert!(shown(&kept));
+        // (ends on false, which a save would have written)
+        toggle(&bench);
+        toggle(&bench);
+        set_keep_game_settings(false);
+        assert!(saved(), "the bench session saves nothing");
+        toggle(&kept);
+        assert!(!saved(), "the kept session still saves");
+        set_test_ugs_settings_file(None);
+        let _ = std::fs::remove_file(&path);
+    }
 
     #[test]
     fn api_tail_offline_server_region_is_read_only() {
