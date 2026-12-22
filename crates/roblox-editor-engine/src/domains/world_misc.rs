@@ -31,10 +31,10 @@
 //!   is dropped) / AddPath (loop closes it) / AddText (size 12) / Clear keep
 //!   the geometry the viewport draws (viewport.rs): only with an Adornee
 //!   (none: Studio draws nothing), at Adornee.CFrame × CFrame × (Scale ⊙ p),
-//!   1-pixel unlit lines in Color3 (Transparency), depth-tested unless
-//!   AlwaysOnTop; text at CFrame × p (Studio ignores the Adornee for text),
-//!   monospace, baseline-left on the point. Thickness has no visible effect
-//!   in Studio's lines.
+//!   1-pixel unlit lines in the Color3 and Transparency they were added with
+//!   (Creator docs), depth-tested unless AlwaysOnTop; text at CFrame × p
+//!   (Studio ignores the Adornee for text), monospace, baseline-left on the
+//!   point. Thickness has no visible effect in Studio's lines.
 //! - DragDetector, outside a drag (the drag itself and its DragStart /
 //!   DragContinue / DragEnd are world_drag.rs):
 //!   GetReferenceFrame is ReferenceInstance's frame (an Attachment's world
@@ -196,11 +196,23 @@ fn dragger(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Result<
 }
 
 /// A WireframeHandleAdornment's lines (its own space, before Scale) and
-/// texts (point, text, size in pixels).
+/// texts (point, text, size in pixels), each with the colour and opacity it
+/// was drawn in.
 #[derive(Clone, Default)]
 pub struct Wire {
-    pub lines: Vec<(Vec3, Vec3)>,
-    pub texts: Vec<(Vec3, String, f32)>,
+    pub lines: Vec<(Vec3, Vec3, [f32; 4])>,
+    pub texts: Vec<(Vec3, String, f32, [f32; 4])>,
+}
+
+/// The adornment's Color3 and opacity now. They "only affect subsequent draws and
+/// do not update lines already drawn into the adornment" (Creator docs).
+fn wire_colour(d: &roblox_editor_core::doc::Document, r: Ref) -> [f32; 4] {
+    let [red, green, blue] = match d.prop(r, "Color3") {
+        Some(Variant::Color3(c)) => [c.r, c.g, c.b],
+        Some(Variant::Color3uint8(c)) => [c.r as f32 / 255.0, c.g as f32 / 255.0, c.b as f32 / 255.0],
+        _ => [0.05, 0.41, 0.67],
+    };
+    [red, green, blue, (1.0 - f32p(d, r, "Transparency", 0.0)).clamp(0.0, 1.0)]
 }
 
 /// Every wireframe with geometry on a document (the renderer's view).
@@ -240,21 +252,13 @@ pub fn wire_geometry(d: &roblox_editor_core::doc::Document) -> (Vec<([f32; 3], [
         let own = xf(d, r, "CFrame").unwrap_or(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY });
         let frame = mul(&base, &own);
         let scale = v3p(d, r, "Scale").unwrap_or(Vec3::ONE);
-        let rgb = match d.prop(r, "Color3") {
-            Some(Variant::Color3(c)) => [c.r, c.g, c.b],
-            Some(Variant::Color3uint8(c)) => [c.r as f32 / 255.0, c.g as f32 / 255.0, c.b as f32 / 255.0],
-            _ => [0.05, 0.41, 0.67],
-        };
-        let alpha = (1.0 - f32p(d, r, "Transparency", 0.0)).clamp(0.0, 1.0);
-        let top = boolp(d, r, "AlwaysOnTop", false);
-        let flagged = [rgb[0], rgb[1], rgb[2], alpha + 2.0 + if top { 2.0 } else { 0.0 }];
-        for (a, b) in &w.lines {
+        let flags = if boolp(d, r, "AlwaysOnTop", false) { 4.0 } else { 2.0 };
+        for (a, b, [red, green, blue, alpha]) in &w.lines {
+            let flagged = [*red, *green, *blue, alpha + flags];
             lines.push((frame.apply(*a * scale).to_array(), flagged));
             lines.push((frame.apply(*b * scale).to_array(), flagged));
         }
-        for (p, t, size) in &w.texts {
-            texts.push((own.apply(*p), t.clone(), *size, [rgb[0], rgb[1], rgb[2], alpha]));
-        }
+        texts.extend(w.texts.iter().map(|(p, t, size, colour)| (own.apply(*p), t.clone(), *size, *colour)));
     }
     (lines, texts)
 }
@@ -271,7 +275,10 @@ fn points_arg(args: &MultiValue, i: usize) -> mlua::Result<Vec<Vec3>> {
 }
 
 fn wireframe(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Result<MultiValue> {
-    let id = world(lua)?.d().id;
+    let (id, colour) = {
+        let w = world(lua)?;
+        (w.d().id, wire_colour(w.d(), this))
+    };
     let mut add_lines: Vec<(Vec3, Vec3)> = Vec::new();
     let mut text = None;
     match name {
@@ -308,9 +315,9 @@ fn wireframe(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Resul
     WIREFRAMES.with(|m| {
         let mut m = m.borrow_mut();
         let w = m.entry((id, this)).or_default();
-        w.lines.extend(add_lines);
-        if let Some(t) = text {
-            w.texts.push(t);
+        w.lines.extend(add_lines.into_iter().map(|(a, b)| (a, b, colour)));
+        if let Some((at, s, size)) = text {
+            w.texts.push((at, s, size, colour));
         }
     });
     none()
@@ -595,6 +602,43 @@ pub fn flag_captured(rt: &Runtime, a: Ref, b: Ref) {
 mod tests {
     use crate::runtime::{RunMode, Runtime, World};
     use roblox_editor_core::doc::Document;
+
+    /// Color3 and Transparency "only affect subsequent draws and do not update
+    /// lines already drawn into the adornment" (Creator docs, with a multicolour
+    /// sample); Clear forgets them all.
+    #[test]
+    fn a_wireframe_keeps_the_colour_each_line_was_drawn_in() {
+        use rbx_dom_weak::InstanceBuilder;
+        let mut d = Document::new_place();
+        let sss = d.find_child(d.dom.root_ref(), "ServerScriptService").unwrap();
+        let source = r#"
+local v = Vector3.new
+local w = Instance.new("WireframeHandleAdornment")
+w.Adornee = workspace.Terrain
+w:AddLine(v(9, 9, 9), v(8, 8, 8))
+w:Clear()
+w.Color3 = Color3.new(1, 0, 0)
+w:AddLine(v(0, 0, 0), v(1, 0, 0))
+w.Color3 = Color3.new(0, 1, 0)
+w.Transparency = 0.5
+w:AddLines({v(0, 1, 0), v(1, 1, 0)})
+w:AddText(v(0, 2, 0), "green")
+w.Color3 = Color3.new(0, 0, 1)
+w.Parent = workspace
+"#;
+        let s = d.dom.insert(sss, InstanceBuilder::new("Script").with_property("Source", source.to_string()));
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.run_script(s);
+        rt.step(1.0 / 60.0);
+        let w = rt.leave();
+        let (lines, texts) = super::wire_geometry(w.doc.as_ref().unwrap());
+        let colours: Vec<[f32; 4]> = lines.iter().map(|l| l.1).collect();
+        let (red, green) = ([1.0, 0.0, 0.0, 3.0], [0.0, 1.0, 0.0, 2.5]);
+        assert_eq!(colours, [red, red, green, green], "{:?}", w.output);
+        assert_eq!(texts.iter().map(|t| t.3).collect::<Vec<_>>(), [[0.0, 1.0, 0.0, 0.5]]);
+    }
 
     /// FlagStand.FlagCaptured(player) through a server script, from touches
     /// the way play.rs reports them (`flag_captured` beside Touched).
