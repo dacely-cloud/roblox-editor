@@ -4151,6 +4151,10 @@ pub struct LightingState {
     /// a ~0.3 s worker thread per frame and starved the whole process).
     sky_base: Option<std::sync::Arc<SkyFaces>>,
     sky_orient: Vec3,
+    /// The six files of the sky on the GPU, turned by `sky_orient` (None: the gradient sky).
+    sky_shown: Option<Vec<std::sync::Arc<Vec<u8>>>>,
+    /// The files of the sky being prepared, shown once its job is done.
+    sky_files: Vec<std::sync::Arc<Vec<u8>>>,
     sky_turned_at: Option<roblox_editor_core::time::Instant>,
     /// Studio's studs.dds was looked for (loaded when found).
     studs_tried: bool,
@@ -4466,6 +4470,20 @@ impl Game {
         }
         self.lighting.sky_key = key.clone();
         self.lighting.sky_failed = false;
+        // Without a renderer nothing shows a sky (`--no-render`).
+        if self.renderer.is_none() {
+            self.lighting.sky_job = None;
+            return;
+        }
+        // Play asks for Edit's faces again under a key of its own: the same
+        // files turned the same way are on the GPU already.
+        if self.lighting.sky_job.is_none()
+            && self.lighting.sky_base.is_some()
+            && self.lighting.sky_orient == orient
+            && self.lighting.sky_shown.as_ref() == Some(&bytes)
+        {
+            return;
+        }
         self.lighting.sky_base = None;
         self.lighting.sky_turned_at = Some(roblox_editor_core::sim_clock::now());
         if bytes.len() != 6 {
@@ -4474,9 +4492,11 @@ impl Game {
             return;
         }
         let (tx, rx) = std::sync::mpsc::channel();
+        let faces = bytes.clone();
         let _ = roblox_editor_core::task::spawn_named("sky-prepare", move || {
-            let _ = tx.send(prepare_sky(&bytes, orient));
+            let _ = tx.send(prepare_sky(&faces, orient));
         });
+        self.lighting.sky_files = bytes;
         self.lighting.sky_job = Some((key, rx));
     }
 
@@ -4488,6 +4508,7 @@ impl Game {
         };
         let Some((size, cube, irr)) = sky else {
             renderer.set_sky(&rs.device, &rs.queue, 0, None);
+            self.lighting.sky_shown = None;
             // The gradient sky: its colours, squared.
             let top = roblox_editor_render::lighting::sq(mech::SKY_GRADIENT_TOP);
             let hor = roblox_editor_render::lighting::sq(mech::SKY_GRADIENT_HORIZON);
@@ -4496,6 +4517,7 @@ impl Game {
             return;
         };
         renderer.set_sky(&rs.device, &rs.queue, size, Some(&cube));
+        self.lighting.sky_shown = Some(self.lighting.sky_files.clone());
         self.lighting.sky_irr = irr;
         let up = self.lighting.sky_irr[2];
         self.info(format!(
@@ -4511,6 +4533,10 @@ impl Game {
     /// on a worker, and uploaded when done; the GPU keeps the last one (with
     /// its own origin) meanwhile. Returns its globals entry (w 0 = none yet).
     fn sync_lightgrid(&mut self, lights: &[roblox_editor_render::render::LightRaw], sun: Vec3, shadows: bool, voxel_lights: bool) -> [f32; 4] {
+        // Without a renderer nothing samples the grid (`--no-render`).
+        if self.renderer.is_none() {
+            return [0.0; 4];
+        }
         // Realistic parts use tiled lights, but lit beams sample the voxel
         // volume. Effects are submitted after lighting, so a newly visible
         // beam requests local patches on the next frame.
@@ -4944,7 +4970,7 @@ impl Game {
     /// last one (with its own origin) until the new one arrives. Returns its
     /// globals entry (w 0 = no grid yet, or no shadowed light to block).
     fn sync_lightocc(&mut self, lights: &[roblox_editor_render::render::LightRaw]) -> [f32; 4] {
-        if roblox_editor_render::lighting::soft_style(&self.doc) || !lights.iter().any(|l| l.extra[2] > 0.5) {
+        if self.renderer.is_none() || roblox_editor_render::lighting::soft_style(&self.doc) || !lights.iter().any(|l| l.extra[2] > 0.5) {
             return [0.0; 4];
         }
         let st = &mut self.lighting;

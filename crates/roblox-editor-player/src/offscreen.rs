@@ -385,6 +385,12 @@ pub fn run<A: eframe::App>(
         }
         if close || video_error.is_some() {
             app.on_exit();
+            // The caller ends the process now. A Nexa worker's files are in a
+            // private folder its host removes, so nothing is left for the
+            // place, scripts and pictures to clean up one by one.
+            if roblox_editor_core::offline::enabled() {
+                std::mem::forget(app);
+            }
             if let Some(e) = video_error {
                 eprintln!("video: {e}");
                 return 1;

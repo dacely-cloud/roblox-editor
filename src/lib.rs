@@ -1572,6 +1572,10 @@ pub fn run() -> eframe::Result<()> {
         if let Some(views) = &mut harness.views {
             views.set_size(px, device_scale.unwrap_or(1.0));
         }
+        // Play's CoreScripts decode while the GPU device is made and the place opens.
+        if harness.run.start_play {
+            roblox_editor_player::play::prefetch_for_play();
+        }
         let code = offscreen::run(
             wgpu_options,
             // (ROBLOX_EDITOR_HEADLESS_HZ paces a bench too: frame work at a display's rate)
