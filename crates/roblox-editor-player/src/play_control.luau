@@ -981,13 +981,16 @@ local function snapshot()
 			if creature and creature ~= player.Character then creatures[life] = { name = nameOf(creature), health = life.Health } end
 		end
 	end
-	return { values = values, bag = bag, health = humanoid and humanoid.Health or 0, lines = lines, creatures = creatures }
+	return { seat = humanoid and humanoid.SeatPart, values = values, bag = bag, health = humanoid and humanoid.Health or 0, lines = lines, creatures = creatures }
 end
 
 local function changes(before)
 	local after, words = snapshot(), {}
 	local window = robloxWindow()
 	if window then table.insert(words, `Roblox's own {window} window is open; only the person can answer it`) end
+	if after.seat ~= before.seat then
+		table.insert(words, if after.seat then `the character is now sitting on {titleOf(after.seat)}` else "the character is no longer sitting")
+	end
 	for name, value in after.values do
 		if before.values[name] ~= value then table.insert(words, `{name} went from {before.values[name] or "nothing"} to {value}`) end
 	end
@@ -1053,6 +1056,29 @@ local function getUp()
 	return if seat then titleOf(seat) else "the seat"
 end
 
+-- Walks off what the seat belongs to when the character still stands on it. Stays up there when it is high.
+local function stepOff(seat)
+	local ride = seat and seat:FindFirstAncestorWhichIsA("Model")
+	local floor = floorUnder(alive())
+	if not ride or not floor or not floor:IsDescendantOf(ride) then return end
+	local from = alive().Position
+	local middle, size = bounds(ride)
+	local wide = extent(middle, size)
+	local spots = {}
+	for _, way in { Vector3.xAxis, -Vector3.xAxis, Vector3.zAxis, -Vector3.zAxis } do
+		local spot = from + way * (math.abs((middle.Position + way * wide / 2 - from):Dot(way)) + 4)
+		local hit = ground(spot, { player.Character, ride })
+		if hit and from.Y - hit.Position.Y < 15 then table.insert(spots, hit.Position) end
+	end
+	table.sort(spots, function(one, other) return flat(one - from).Magnitude < flat(other - from).Magnitude end)
+	for _, spot in spots do
+		local function off(root) return flat(spot - root.Position).Magnitude < 1.5 end
+		if steer(function() return spot end, off, false) then break end
+	end
+	local air = 1.5
+	while air > 0 and select(2, alive()).FloorMaterial == Enum.Material.Air do air -= frame() end
+end
+
 -- Runs through a thing that reacts to being touched, such as a coin, a pad or a seat.
 local function walkInto(thing)
 	goNear(thing, 3)
@@ -1088,7 +1114,11 @@ acts.jump = function(action)
 	local wanted, sat = action.ref and byRef[action.ref], select(2, alive()).SeatPart
 	local seat = getUp()
 	-- Naming what it sits on means to get off that, not to climb back onto it.
-	if seat and (not wanted or (sat and (sat == wanted or sat:IsDescendantOf(wanted)))) then return `Got up from {seat}.` end
+	if seat and (not wanted or (sat and (sat == wanted or sat:IsDescendantOf(wanted)))) then
+		stepOff(sat)
+		local floor = floorUnder(alive())
+		return `Got up from {seat}.{if floor then ` Now standing on {titleOf(floor)}.` else ""}`
+	end
 	local up = if seat then `Got up from {seat}. ` else ""
 	local root, humanoid = alive()
 	if not action.ref then
