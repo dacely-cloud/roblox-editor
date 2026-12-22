@@ -91,6 +91,94 @@ impl Bundle {
         self.files.insert(key, Arc::new(data_vec));
         true
     }
+
+    /// The files of a ZIP archive accepted by `filter`, under `mount_prefix`; returns how many.
+    fn insert_zip(
+        &mut self,
+        zip_bytes: &[u8],
+        mount_prefix: &str,
+        mobile: bool,
+        filter: impl Fn(&str) -> bool,
+    ) -> Result<usize, String> {
+        let eocd_off = zip_bytes
+            .windows(4)
+            .rposition(|w| w == b"PK\x05\x06")
+            .ok_or_else(|| "ZIP end-of-central-directory not found".to_string())?;
+        if eocd_off + 22 > zip_bytes.len() {
+            return Err("truncated ZIP EOCD".into());
+        }
+        let cd_size = u32::from_le_bytes(zip_bytes[eocd_off + 12..eocd_off + 16].try_into().unwrap()) as usize;
+        let cd_off = u32::from_le_bytes(zip_bytes[eocd_off + 16..eocd_off + 20].try_into().unwrap()) as usize;
+        let cd_end = cd_off
+            .checked_add(cd_size)
+            .filter(|&end| end <= zip_bytes.len())
+            .ok_or_else(|| "ZIP central directory out of bounds".to_string())?;
+
+        let prefix = mount_prefix.trim_matches(['/', '\\']);
+        let mut pos = cd_off;
+        let mut added = 0usize;
+
+        while pos + 46 <= cd_end {
+            if &zip_bytes[pos..pos + 4] != b"PK\x01\x02" {
+                break;
+            }
+            let method = u16::from_le_bytes(zip_bytes[pos + 10..pos + 12].try_into().unwrap());
+            let comp_size = u32::from_le_bytes(zip_bytes[pos + 20..pos + 24].try_into().unwrap()) as usize;
+            let uncomp_size = u32::from_le_bytes(zip_bytes[pos + 24..pos + 28].try_into().unwrap()) as usize;
+            let name_len = u16::from_le_bytes(zip_bytes[pos + 28..pos + 30].try_into().unwrap()) as usize;
+            let extra_len = u16::from_le_bytes(zip_bytes[pos + 30..pos + 32].try_into().unwrap()) as usize;
+            let comment_len = u16::from_le_bytes(zip_bytes[pos + 32..pos + 34].try_into().unwrap()) as usize;
+            let local_off = u32::from_le_bytes(zip_bytes[pos + 42..pos + 46].try_into().unwrap()) as usize;
+
+            let name_end = pos + 46 + name_len;
+            if name_end > cd_end {
+                break;
+            }
+            let raw_name = String::from_utf8_lossy(&zip_bytes[pos + 46..name_end]).replace('\\', "/");
+            pos = name_end + extra_len + comment_len;
+
+            if raw_name.ends_with('/') || raw_name.is_empty() || !filter(&raw_name) {
+                continue;
+            }
+            let clean = raw_name.trim_start_matches('/');
+            let full_path = if prefix.is_empty() {
+                clean.to_string()
+            } else {
+                format!("{prefix}/{clean}")
+            };
+            if Bundle::should_skip_mobile(&norm(&full_path), mobile) {
+                continue;
+            }
+            if local_off + 30 > zip_bytes.len() || &zip_bytes[local_off..local_off + 4] != b"PK\x03\x04" {
+                continue;
+            }
+            let l_name = u16::from_le_bytes(zip_bytes[local_off + 26..local_off + 28].try_into().unwrap()) as usize;
+            let l_extra = u16::from_le_bytes(zip_bytes[local_off + 28..local_off + 30].try_into().unwrap()) as usize;
+            let data_start = local_off + 30 + l_name + l_extra;
+            let Some(data_end) = data_start.checked_add(comp_size) else { continue };
+            if data_end > zip_bytes.len() {
+                continue;
+            }
+            let raw = &zip_bytes[data_start..data_end];
+            let data_vec = match method {
+                0 => raw.to_vec(),
+                8 => {
+                    let mut out = Vec::with_capacity(uncomp_size.min(64 * 1024 * 1024));
+                    let mut dec = flate2::read::DeflateDecoder::new(raw);
+                    if dec.read_to_end(&mut out).is_err() {
+                        continue;
+                    }
+                    out
+                }
+                _ => continue,
+            };
+            if self.insert_entry(&full_path, data_vec, mobile) {
+                added += 1;
+            }
+        }
+
+        Ok(added)
+    }
 }
 
 /// True on browsers with strict per-tab RAM limits (mobile Safari/Android,
@@ -398,84 +486,10 @@ pub fn install_zip_entries(
     #[cfg(not(target_arch = "wasm32"))]
     let mobile = false;
 
-    let eocd_off = zip_bytes
-        .windows(4)
-        .rposition(|w| w == b"PK\x05\x06")
-        .ok_or_else(|| "ZIP end-of-central-directory not found".to_string())?;
-    if eocd_off + 22 > zip_bytes.len() {
-        return Err("truncated ZIP EOCD".into());
-    }
-    let cd_size = u32::from_le_bytes(zip_bytes[eocd_off + 12..eocd_off + 16].try_into().unwrap()) as usize;
-    let cd_off = u32::from_le_bytes(zip_bytes[eocd_off + 16..eocd_off + 20].try_into().unwrap()) as usize;
-    let cd_end = cd_off
-        .checked_add(cd_size)
-        .filter(|&end| end <= zip_bytes.len())
-        .ok_or_else(|| "ZIP central directory out of bounds".to_string())?;
-
-    let prefix = mount_prefix.trim_matches(['/', '\\']);
-    let mut b = BUNDLE.write().map_err(|_| "studio vfs poisoned".to_string())?;
-    let mut pos = cd_off;
-    let mut added = 0usize;
-
-    while pos + 46 <= cd_end {
-        if &zip_bytes[pos..pos + 4] != b"PK\x01\x02" {
-            break;
-        }
-        let method = u16::from_le_bytes(zip_bytes[pos + 10..pos + 12].try_into().unwrap());
-        let comp_size = u32::from_le_bytes(zip_bytes[pos + 20..pos + 24].try_into().unwrap()) as usize;
-        let uncomp_size = u32::from_le_bytes(zip_bytes[pos + 24..pos + 28].try_into().unwrap()) as usize;
-        let name_len = u16::from_le_bytes(zip_bytes[pos + 28..pos + 30].try_into().unwrap()) as usize;
-        let extra_len = u16::from_le_bytes(zip_bytes[pos + 30..pos + 32].try_into().unwrap()) as usize;
-        let comment_len = u16::from_le_bytes(zip_bytes[pos + 32..pos + 34].try_into().unwrap()) as usize;
-        let local_off = u32::from_le_bytes(zip_bytes[pos + 42..pos + 46].try_into().unwrap()) as usize;
-
-        let name_end = pos + 46 + name_len;
-        if name_end > cd_end {
-            break;
-        }
-        let raw_name = String::from_utf8_lossy(&zip_bytes[pos + 46..name_end]).replace('\\', "/");
-        pos = name_end + extra_len + comment_len;
-
-        if raw_name.ends_with('/') || raw_name.is_empty() || !filter(&raw_name) {
-            continue;
-        }
-        let clean = raw_name.trim_start_matches('/');
-        let full_path = if prefix.is_empty() {
-            clean.to_string()
-        } else {
-            format!("{prefix}/{clean}")
-        };
-        if Bundle::should_skip_mobile(&norm(&full_path), mobile) {
-            continue;
-        }
-        if local_off + 30 > zip_bytes.len() || &zip_bytes[local_off..local_off + 4] != b"PK\x03\x04" {
-            continue;
-        }
-        let l_name = u16::from_le_bytes(zip_bytes[local_off + 26..local_off + 28].try_into().unwrap()) as usize;
-        let l_extra = u16::from_le_bytes(zip_bytes[local_off + 28..local_off + 30].try_into().unwrap()) as usize;
-        let data_start = local_off + 30 + l_name + l_extra;
-        let Some(data_end) = data_start.checked_add(comp_size) else { continue };
-        if data_end > zip_bytes.len() {
-            continue;
-        }
-        let raw = &zip_bytes[data_start..data_end];
-        let data_vec = match method {
-            0 => raw.to_vec(),
-            8 => {
-                let mut out = Vec::with_capacity(uncomp_size.min(64 * 1024 * 1024));
-                let mut dec = flate2::read::DeflateDecoder::new(raw);
-                if dec.read_to_end(&mut out).is_err() {
-                    continue;
-                }
-                out
-            }
-            _ => continue,
-        };
-        if b.insert_entry(&full_path, data_vec, mobile) {
-            added += 1;
-        }
-    }
-
+    let added = BUNDLE
+        .write()
+        .map_err(|_| "studio vfs poisoned".to_string())?
+        .insert_zip(zip_bytes, mount_prefix, mobile, filter)?;
     if added > 0 {
         LOADED.store(true, Ordering::Release);
         GENERATION.fetch_add(1, Ordering::Release);
@@ -906,24 +920,21 @@ mod tests {
     }
 
     #[test]
-    fn install_zip_entries_handles_stored_deflated_and_rejects_traversal() {
+    fn zip_entries_handle_stored_deflated_and_reject_traversal() {
         let zip = make_zip(&[
             ("families/BuilderSans.json", br#"{"name":"BuilderSans"}"#, true),
             ("plain.txt", b"hello-vfs", false),
             ("../escape.txt", b"nope", false),
             ("skip.bin", b"ignored", false),
         ]);
-        let n = install_zip_entries(&zip, "__test_zip_mount", |name| !name.ends_with(".bin")).unwrap();
+        // (Its own bundle: the process's VFS, once loaded, is Studio's folder for every other test.)
+        let mut bundle = Bundle::default();
+        let n = bundle.insert_zip(&zip, "__test_zip_mount", false, |name| !name.ends_with(".bin")).unwrap();
         assert_eq!(n, 2);
-        assert_eq!(
-            read_studio("__test_zip_mount/families/BuilderSans.json").as_deref().map(Vec::as_slice),
-            Some(&br#"{"name":"BuilderSans"}"#[..]),
-        );
-        assert_eq!(
-            read_studio("__test_zip_mount/plain.txt").as_deref().map(Vec::as_slice),
-            Some(&b"hello-vfs"[..]),
-        );
-        assert!(read_studio("__test_zip_mount/skip.bin").is_none());
-        assert!(read_studio("escape.txt").is_none());
+        let read = |path: &str| bundle.files.get(path).map(|b| b.as_slice());
+        assert_eq!(read("__test_zip_mount/families/buildersans.json"), Some(&br#"{"name":"BuilderSans"}"#[..]));
+        assert_eq!(read("__test_zip_mount/plain.txt"), Some(&b"hello-vfs"[..]));
+        assert_eq!(bundle.files.len(), 2);
+        assert!(!is_loaded());
     }
 }

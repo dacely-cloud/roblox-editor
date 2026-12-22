@@ -229,11 +229,13 @@ mod tests {
             let mut raw = egui::RawInput { screen_rect: Some(self.screen), events, ..Default::default() };
             self.overlay.take_escape(&mut raw);
             let overlay = &mut self.overlay;
-            let out = self.ctx.run_ui(raw, |ui| {
+            let mut out = self.ctx.run_ui(raw, |ui| {
                 let ctx = ui.ctx().clone();
                 overlay.show(&ctx);
             });
-            self.shapes = out.shapes;
+            self.shapes = std::mem::take(&mut out.shapes);
+            // (Nothing draws here: the font atlas goes nowhere.)
+            out.textures_delta.clear();
         }
 
         fn idle(&mut self) {

@@ -6641,13 +6641,15 @@ mod tests {
                 receive.recv_timeout(Duration::from_millis(200)).is_err(),
                 "a fifth preload started while four were running"
             );
-            // A needed download still goes through at once.
+            // A needed download still goes through at once: to that worker,
+            // the only one waiting (a second `next` here would race it for
+            // the job, and the loser would wait forever).
             scheduler.push(Priority::Needed, note("needed-late"));
-            let (job, priority) = scheduler.next();
-            assert_eq!(priority, Priority::Needed);
-            job();
+            assert_eq!(receive.recv_timeout(Duration::from_secs(5)).unwrap(), Priority::Needed);
             scheduler.finished(Priority::Preload);
-            assert_eq!(receive.recv_timeout(Duration::from_secs(5)).unwrap(), Priority::Preload);
+            let (job, priority) = scheduler.next();
+            assert_eq!(priority, Priority::Preload);
+            job();
         });
         assert_eq!(order.lock().unwrap().len(), MAX_PRELOAD_DOWNLOADS + 3);
     }
