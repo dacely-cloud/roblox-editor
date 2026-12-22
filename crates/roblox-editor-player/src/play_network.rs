@@ -540,6 +540,7 @@ impl Guest {
                 Variant::Enum(rbx_dom_weak::types::Enum::from_u32(mech::CAMERA_TYPE_FIXED)),
             );
         }
+        roblox_editor_engine::runtime::domains::services::set_keep_game_settings(game.keep_game_settings);
         let mut side = new_side(RunMode::Play, Side::Client, true, SignalMode::of(&client))?;
         let authority = roblox_editor_core::authority::effective(&mirror);
         let w = side.world.as_mut().unwrap();

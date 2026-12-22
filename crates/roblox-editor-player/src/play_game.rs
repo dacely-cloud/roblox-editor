@@ -5893,6 +5893,8 @@ mod world_mouse_tests {
     fn mobile_hotbar_touch_claims_gpe_and_does_not_activate_world_tap() {
         let _touch_guard = crate::game::TOUCH_VM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut game = Game::new(None);
+        // Not this machine's saved settings: a performance readout needs fonts this test does not load.
+        game.keep_game_settings = false;
         game.force_native_touch = true;
         game.show_core_gui = true;
         game.play_shows_client = true;
