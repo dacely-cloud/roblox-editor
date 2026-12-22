@@ -6421,6 +6421,7 @@ impl Physics {
             std::mem::swap(&mut sv.ticks, &mut self.preview_clock.2);
         }
         sv.preview_client = Some(client);
+        sv.preview_other_ticks = self.preview_clock.2;
         sv.preview_owned.clear();
         sv.preview_owned.extend(self.link.proxy_bodies());
         for a in self.asms.values() {
@@ -10483,6 +10484,65 @@ mod tests {
         p.preview_partition(true, None, owns);
         run(&mut p, &mut doc, 1);
         assert!(pos_of(&doc, chassis).y > y + 0.2);
+    }
+
+    /// One frame of the local preview: the server's half, then the player's.
+    fn preview_frame(p: &mut Physics, doc: &mut Document, owns: impl Fn(Ref) -> bool + Copy) {
+        for client in [false, true] {
+            p.preview_partition(client, None, owns);
+            run(p, doc, 1);
+        }
+    }
+
+    /// A player's stack stands on a part the server simulates. Before, each
+    /// block's contacts stored up impulses against the immovable base and the
+    /// stack threw itself over within seconds.
+    #[test]
+    fn a_players_stack_stands_on_the_servers_part() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let sized = |n: &str, at: Vec3, s: Vector3, anchored| part(n, at, anchored).with_property("Size", s);
+        doc.dom.insert(ws, sized("Ground", Vec3::new(0.0, 19.5, 0.0), Vector3::new(200.0, 1.0, 200.0), true));
+        let base = doc.dom.insert(ws, sized("Base", Vec3::new(0.0, 21.02, 0.0), Vector3::new(12.0, 2.0, 12.0), false));
+        let stack: Vec<Ref> = (0..5).map(|i| doc.dom.insert(ws, sized("Block", Vec3::new(0.0, 23.03 + 2.01 * i as f32, 0.0), Vector3::new(3.0, 2.0, 3.0), false))).collect();
+        let mut p = Physics::new(&mut doc);
+        for _ in 0..600 {
+            preview_frame(&mut p, &mut doc, |r| r != base);
+        }
+        for (i, r) in stack.iter().enumerate() {
+            let at = pos_of(&doc, *r);
+            assert!(at.x.hypot(at.z) < 0.3 && (at.y - (23.0 + 2.0 * i as f32)).abs() < 0.4, "block {i} is at {at}");
+        }
+    }
+
+    /// A server's hinged plank made around a player's part lets it go gently.
+    /// Before, each half met the other's part at the velocity it had itself
+    /// given it, and the part left at hundreds of studs/s.
+    #[test]
+    fn a_plank_made_around_a_players_part_does_not_throw_it() {
+        for k in 0..12 {
+            let mut doc = Document::new_place();
+            let ws = doc.workspace().unwrap();
+            let sized = |n: &str, at: Vec3, s: Vector3, anchored| part(n, at, anchored).with_property("Size", s);
+            doc.dom.insert(ws, sized("Ground", Vec3::new(0.0, 19.5, 0.0), Vector3::new(200.0, 1.0, 200.0), true));
+            let x = 0.7 * k as f32;
+            let mine = doc.dom.insert(ws, sized("Legs", Vec3::new(x, 21.95, 0.0), Vector3::new(2.0, 3.9, 1.0), false));
+            let torso = doc.dom.insert(ws, sized("Torso", Vec3::new(x, 24.9, 0.0), Vector3::new(2.0, 2.0, 1.0), false));
+            doc.dom.insert(mine, InstanceBuilder::new("WeldConstraint").with_property("Part0", mine).with_property("Part1", torso));
+            let plank = doc.dom.insert(ws, sized("Plank", Vec3::new(0.0, 24.0, 0.0), Vector3::new(24.0, 1.0, 6.0), false));
+            let axle = doc.dom.insert(ws, sized("Axle", Vec3::new(0.0, 24.0, 10.0), Vector3::new(1.0, 1.0, 1.0), true));
+            let turn = |z: f32| CFrame::new(Vector3::new(0.0, 0.0, z), rbx_dom_weak::types::Matrix3::new(Vector3::new(0.0, 0.0, 1.0), Vector3::new(0.0, 1.0, 0.0), Vector3::new(-1.0, 0.0, 0.0)));
+            let a = doc.dom.insert(axle, InstanceBuilder::new("Attachment").with_property("CFrame", turn(0.0)));
+            let b = doc.dom.insert(plank, InstanceBuilder::new("Attachment").with_property("CFrame", turn(10.0)));
+            doc.dom.insert(axle, InstanceBuilder::new("HingeConstraint").with_property("Attachment0", a).with_property("Attachment1", b));
+            let mut p = Physics::new(&mut doc);
+            let mut top = 0.0f32;
+            for _ in 0..240 {
+                preview_frame(&mut p, &mut doc, |r| r == mine || r == torso);
+                top = top.max(p.world.bodies[p.body_of(mine).unwrap()].linvel().length());
+            }
+            assert!(top < 5.0, "offset {k}: thrown at {top} studs/s");
+        }
     }
 
     /// A car at rest whose chassis is about to fall asleep before its wheels.
