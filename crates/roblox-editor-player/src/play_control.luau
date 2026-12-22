@@ -447,8 +447,8 @@ end
 
 -- Follows a route to `goal()`. `arrived` decides when the character is there.
 local function travel(goal, arrived, avoid)
-	local attempt, nudges, nearestYet = 0, 0, math.huge
-	while attempt < 5 do
+	local attempt, nudges, nearestYet, stall, side = 0, 0, math.huge, nil, 5
+	while attempt < 7 do
 		attempt += 1
 		local root, humanoid = alive()
 		-- A route starts on the floor, so let a jump land first.
@@ -510,6 +510,18 @@ local function travel(goal, arrived, avoid)
 			if arrived(root, humanoid) then return true end
 			-- Left behind by a moving target, or off the route: plan again from here.
 			if not ok or (goal() - target).Magnitude > 5 then lost = true break end
+		end
+		if lost then
+			root = alive()
+			if stall and flat(stall - root.Position).Magnitude < 4 then
+				-- The route clips something here and the next one would too. Step around it,
+				-- a little further on each side every time.
+				local ahead = flat(target - root.Position).Unit
+				local aside = root.Position + Vector3.new(-ahead.Z, 0, ahead.X) * side - ahead * 2
+				steer(function() return aside end, function(body) return flat(aside - body.Position).Magnitude < 1.5 end, false)
+				side = -side * 1.5
+			end
+			stall = root.Position
 		end
 		if not lost and arrived(root, humanoid) then return true end
 		if not lost and attempt > 1 then return false end
