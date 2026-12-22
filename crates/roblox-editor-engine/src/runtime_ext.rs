@@ -12762,6 +12762,17 @@ mod tests {
             local b9 = mk(false) b9.CFrame = CFrame.new(0, 180, -2) weld(a9, b9)
             a9:PivotTo(CFrame.new(2, 180, 0))
             near(b9, 2, 180, -2, "PivotTo")
+            -- so does a Model's PivotTo, with what is outside the model
+            local car = Instance.new("Model") car.Parent = f
+            local c1, c2 = mk(false, car), mk(false, car)
+            c1.CFrame = CFrame.new(0, 200, 0) c2.CFrame = CFrame.new(0, 200, -2) weld(c1, c2)
+            local rider = mk(false) rider.CFrame = CFrame.new(0, 200, -4) weld(c2, rider)
+            local hat = mk(false) hat.CFrame = CFrame.new(0, 200, -6) weld(rider, hat)
+            local by = mk(false) by.CFrame = CFrame.new(9, 200, 0)
+            car.PrimaryPart = c1
+            car:PivotTo(CFrame.new(5, 200, 0) * CFrame.Angles(0, math.rad(90), 0))
+            near(c2, 3, 200, 0, "in the model") near(rider, 1, 200, 0, "outside the model")
+            near(hat, -1, 200, 0, "beyond it") near(by, 9, 200, 0, "not joined")
         "#).exec().unwrap();
     }
 

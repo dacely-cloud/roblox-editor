@@ -1276,6 +1276,17 @@ pub fn with_graph<R>(d: &Document, f: impl FnOnce(&Graph) -> R) -> R {
     })
 }
 
+fn within(d: &Document, model: Ref, part: Ref) -> bool {
+    let mut at = part;
+    while at != model {
+        match d.dom.get_by_ref(at).map(|i| i.parent()) {
+            Some(up) if up.is_some() => at = up,
+            _ => return false,
+        }
+    }
+    true
+}
+
 /// ROBLOX_EDITOR_GRAPH_CHECK=1: compare every incremental update with a full build.
 fn graph_check() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1528,6 +1539,22 @@ impl Graph {
                 out.push(q);
                 queue.push(q);
             }
+        }
+        out
+    }
+
+    /// Whether a joint of `part`, one of `model`'s, leads out of the model.
+    pub fn joined_outside(&self, d: &Document, model: Ref, part: Ref) -> bool {
+        self.rigid.get(&part).is_some_and(|joined| joined.iter().any(|&q| !within(d, model, q)))
+    }
+
+    /// What `Model:PivotTo` carries along with `model`'s own `parts`: the
+    /// rest of their assemblies (a driver its seat holds, `carried_by_move`).
+    pub fn carried_by_model(&self, d: &Document, model: Ref, parts: impl Iterator<Item = Ref>) -> Vec<Ref> {
+        let mut seen: rustc_hash::FxHashSet<Ref> = Default::default();
+        let mut out = Vec::new();
+        for p in parts.filter(|p| self.joined_outside(d, model, *p)) {
+            out.extend(self.carried_by_move(d, p).into_iter().filter(|q| !within(d, model, *q) && seen.insert(*q)));
         }
         out
     }

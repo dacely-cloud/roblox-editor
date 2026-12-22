@@ -10236,6 +10236,19 @@ fn move_model(lua: &Lua, r: Ref, target: Xform, primary: Option<(Ref, Xform)>, i
         _ => None,
     })?;
     let delta = cf_mul(&target, &cf_inv(&pivot));
+    // The rest of the parts' assemblies comes along, as with a part's CFrame
+    // write: a seated driver goes with the car.
+    let carried: Vec<(Ref, Xform)> = {
+        let w = world(lua)?;
+        let d = w.d();
+        let rest = domains::world::part::with_graph(d, |g| g.carried_by_model(d, r, parts.iter().map(|(p, _)| *p)));
+        rest.into_iter()
+            .filter_map(|q| match d.prop(q, "CFrame") {
+                Some(Variant::CFrame(cf)) => Some((q, cf_mul(&delta, &Xform::from_cframe(&cf)).orthonormalized())),
+                _ => None,
+            })
+            .collect()
+    };
     for (part, frame) in parts {
         let moved = if let Some((root, off)) = direct_root.filter(|(root, _)| part == *root) {
             // Set PrimaryPart CFrame directly from target (and PivotOffset⁻¹ if non-identity)
@@ -10249,6 +10262,9 @@ fn move_model(lua: &Lua, r: Ref, target: Xform, primary: Option<(Ref, Xform)>, i
         if moved != frame {
             script_moved_part(lua, part)?;
         }
+    }
+    if !carried.is_empty() {
+        apply_assembly_pose(&mut *world(lua)?, carried);
     }
     // Roblox: after PivotTo the model's pivot *is* the target (GetPivot
     // returns it). With a PrimaryPart that follows from the part having

@@ -2264,6 +2264,10 @@ unsafe fn fast_namecall(
                                                 return false;
                                             }
                                         }
+                                        // (move_model carries what is joined to it.)
+                                        if domains::world::part::with_graph(d, |g| part_list.iter().any(|&(p, _)| g.joined_outside(d, r, p))) {
+                                            return false;
+                                        }
                                         let pivot = model_pivot(w, r);
                                         let delta = cf_mul(&target, &cf_inv(&pivot));
                                         let k_cf = roblox_editor_core::ukey!("CFrame");
