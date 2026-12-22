@@ -166,13 +166,28 @@ fn surface_composite(
     w: u32,
     h: u32,
 ) -> roblox_editor_core::assets::Composite {
-    let packed = pack_surface_maps(w, h, maps);
-    let mut c = roblox_editor_core::assets::Composite::new(base);
-    c.mask = maps.get(3).cloned().flatten();
-    if maps.len() > 4 {
-        c.mask = Some(std::sync::Arc::new(mask_with_occlusion(c.mask.as_deref(), maps[4].as_deref())));
-    }
-    c.packed = Some((w, h, roblox_editor_core::texture::data_mip_chain(w, h, &packed)));
+    let pack = || roblox_editor_core::texture::data_mip_chain(w, h, &pack_surface_maps(w, h, maps));
+    let mask = || {
+        let mask = maps.get(3).cloned().flatten();
+        if maps.len() > 4 {
+            return Some(std::sync::Arc::new(mask_with_occlusion(mask.as_deref(), maps[4].as_deref())));
+        }
+        mask
+    };
+    let (mut c, packed, mask) = if roblox_editor_core::texture::frame_threads() > 1 {
+        std::thread::scope(|scope| {
+            let (packed, mask) = (scope.spawn(pack), scope.spawn(mask));
+            let c = roblox_editor_core::assets::Composite::new(base);
+            match (packed.join(), mask.join()) {
+                (Ok(packed), Ok(mask)) => (c, packed, mask),
+                (Err(e), _) | (_, Err(e)) => std::panic::resume_unwind(e),
+            }
+        })
+    } else {
+        (roblox_editor_core::assets::Composite::new(base), pack(), mask())
+    };
+    c.mask = mask;
+    c.packed = Some((w, h, packed));
     c
 }
 
@@ -884,9 +899,14 @@ impl Game {
     /// A mesh, texture or material of the scene is still on its way to the
     /// renderer, so a later frame shows more than this one.
     pub fn scene_loading(&self) -> bool {
+        self.renderer.as_ref().is_some_and(|r| r.material_deferred()) || self.loading_elsewhere()
+    }
+
+    /// `scene_loading` for more than the next material's turn to be uploaded
+    /// (one a frame): other threads or the network are still at work on it.
+    pub fn loading_elsewhere(&self) -> bool {
         !self.draw_cache.deferred_set.is_empty()
             || !self.vf_draw_cache.deferred_set.is_empty()
-            || self.renderer.as_ref().is_some_and(|r| r.material_deferred())
             || roblox_editor_render::matpack::loading_since(self.material_gen)
             || self.assets.pending_count() > 0
             || self.textures.counts().0 > 0
@@ -1157,6 +1177,18 @@ impl Game {
         drop(queue_scope);
         let mut refresh_skin_deps: Vec<Ref> = Vec::new();
         let started = roblox_editor_core::time::Instant::now();
+        if roblox_editor_core::texture::frame_threads() > 1 {
+            let doc = &self.doc;
+            textures.expect(queued.iter().filter_map(|(_, r)| scene.get(*r)).flat_map(|sp| {
+                let maps = roblox_editor_render::scene::surface_maps(doc, sp.r).into_iter().flatten().flatten();
+                sp.texture_id
+                    .clone()
+                    .into_iter()
+                    .chain(maps)
+                    .chain(sp.emissive.as_ref().map(|(id, _)| id.clone()))
+                    .chain(roblox_editor_render::scene::surface_occlusion_map(doc, sp.r))
+            }));
+        }
         let mut todo = queued.into_iter();
         while let Some((pos, r)) = todo.next() {
             if budget.is_some_and(|b| started.elapsed() >= b) {
@@ -3364,6 +3396,7 @@ impl Game {
         self.still |= skipped;
     }
 
+    /// Returns whether the world was drawn into its texture this frame.
     pub fn draw_world(
         &mut self,
         ctx: &egui::Context,
@@ -3373,7 +3406,7 @@ impl Game {
         started: roblox_editor_core::time::Instant,
         dt: f32,
         rasterize: bool,
-    ) {
+    ) -> bool {
         // Accumulate even across cached server frames. Effects must be ready
         // before the scene transparency pass, including its water snapshot.
         self.effects_accum_dt = (self.effects_accum_dt + self.fixed_dt.unwrap_or(dt)).min(mech::FX_DT_MAX);
@@ -3409,7 +3442,7 @@ impl Game {
                         Color32::WHITE,
                     );
                     self.viewport_drawn = true;
-                    return;
+                    return false;
                 }
             }
         } else if let Some(s) = self.play.as_mut() {
@@ -3519,9 +3552,13 @@ impl Game {
         // A timed still needs every simulation, lighting, asset and effect
         // update, but no color target until its warm-up window. A video needs
         // none between two of its frames.
-        if !rasterize || self.between_frames {
+        let only_waits = self.only_waits && probe.as_ref().is_none_or(|p| p.tasks.is_empty() && !p.swap);
+        if !rasterize || self.between_frames || only_waits {
             roblox_editor_engine::gui::share().blur_detail = quality.map(|p| p.detail() as u8);
-            return;
+            if let Some(r) = self.renderer.as_mut() {
+                r.pass_frame();
+            }
+            return false;
         }
         let vp_render = roblox_editor_core::bench::scope("vp_render");
         let tex = match (self.renderer.as_mut(), self.render_state.as_ref()) {
@@ -3597,7 +3634,7 @@ impl Game {
                 painter.text(at, egui::Align2::LEFT_BOTTOM, text, egui::FontId::monospace(size), col);
             }
         }
-
+        true
     }
 
     pub fn draw_view_gui(
@@ -4009,6 +4046,9 @@ impl Game {
                 // Highlights last, over the finished image (highlight.rs).
                 r.draw_highlights(rs, &hl);
             }
+        } else if self.only_waits && !self.forcefield_draws().is_empty() {
+            // (they move on in a frame that isn't drawn, as everything does)
+            self.forcefield_clock += step_dt.clamp(0.0, 0.1);
         }
         if let Some(s) = self
             .play

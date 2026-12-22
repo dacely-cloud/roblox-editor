@@ -550,6 +550,11 @@ impl VoxelizedVolume {
                 }
             }
 
+            #[cfg(feature = "dim3")]
+            let tri_min = tri_pts[0].min(tri_pts[1]).min(tri_pts[2]);
+            #[cfg(feature = "dim3")]
+            let tri_max = tri_pts[0].max(tri_pts[1]).max(tri_pts[2]);
+
             ijk0 = (ijk0 - IVector::ONE).max(IVector::ZERO);
             #[cfg(feature = "dim2")]
             let resolution_vec = IVector::new(self.resolution[0] as Int, self.resolution[1] as Int);
@@ -624,9 +629,16 @@ impl VoxelizedVolume {
                             #[cfg(feature = "dim3")]
                             {
                                 let triangle = crate::shape::Triangle::from(tri_pts);
-                                let intersect = query::details::intersection_test_aabb_triangle(
-                                    &aabb, &triangle,
-                                );
+                                // roblox-editor: the test's own first step (the box's
+                                // faces), inline: it turns most voxels away.
+                                let half = aabb.half_extents();
+                                let to_box = -aabb.center();
+                                let apart = (tri_min + to_box - half).max_element() > 0.0
+                                    || (-(tri_max + to_box) - half).max_element() > 0.0;
+                                let intersect = !apart
+                                    && query::details::intersection_test_aabb_triangle(
+                                        &aabb, &triangle,
+                                    );
 
                                 if intersect {
                                     *value = VoxelValue::PrimitiveOnSurface;

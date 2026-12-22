@@ -7989,6 +7989,12 @@ impl Renderer {
         layer as i32
     }
 
+    /// A frame that draws no picture passed: the next one's share of material
+    /// uploads (MATERIAL_LAYERS_PER_FRAME) begins, as it does with a drawn one.
+    pub fn pass_frame(&mut self) {
+        self.material_uploads = 0;
+    }
+
     /// Preview paint scheduling must observe, never consume, an upload retry.
     pub fn material_deferred(&self) -> bool {
         self.material_deferred

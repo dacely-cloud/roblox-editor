@@ -2775,6 +2775,7 @@ impl Editor {
                 Some(views) => {
                     let draws = views.begin_frame(run.now());
                     self.game.still = views.picture_frame();
+                    self.game.only_waits = draws && views.only_waits(self.game.scene_loading() || self.game.gui.decoding());
                     let (camera, core_gui) = views.apply(&mut self.game.cam);
                     (draws, camera, Some(core_gui))
                 }
@@ -2782,15 +2783,19 @@ impl Editor {
                 None => (true, None, None),
             }
         };
-        if immersive {
-            // Render at the real viewport's physical size (respecting user
-            // Performance resolution, bypassing any device/test size override).
-            let previous = self.game.view_render_size.take();
-            self.game.draw_world(&ctx, &painter, rect, lines, self.harness.run.started, dt, draws);
+        // Render at the real viewport's physical size (respecting user
+        // Performance resolution, bypassing any device/test size override).
+        let previous = immersive.then(|| self.game.view_render_size.take());
+        let rasterized = self.game.draw_world(&ctx, &painter, rect, lines, self.harness.run.started, dt, draws);
+        if let Some(previous) = previous {
             self.game.view_render_size = previous;
-        } else {
-            self.game.draw_world(&ctx, &painter, rect, lines, self.harness.run.started, dt, draws);
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(views) = self.harness.views.as_mut().filter(|_| rasterized) {
+            views.frame_rasterized();
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = rasterized;
         self.hud.viewport_drawn |= self.game.viewport_drawn;
         self.hud.viewport_layer = Some(resp.layer_id);
 

@@ -1959,7 +1959,7 @@ fn material_cache_dir() -> Option<PathBuf> {
 /// Writes a file that appears under its name only when it is complete. An
 /// ended process leaves nothing behind: until then the file has no name.
 #[cfg(target_os = "linux")]
-fn link_whole_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub fn link_whole_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::{Error, ErrorKind, Write};
     use std::os::fd::AsRawFd;
     use std::os::unix::ffi::OsStrExt;
@@ -5023,6 +5023,10 @@ pub struct TextureCache {
     /// Decodes running on worker threads, and finished ones not yet uploaded.
     decoding: std::collections::HashSet<String>,
     decoded: HashMap<String, (texture::Decoded, u64)>,
+    /// Images parts still to be drawn this frame will ask for (`expect`), and
+    /// the ones decoded that way before (not decoded ahead a second time).
+    expected: std::collections::VecDeque<String>,
+    asked: std::collections::HashSet<String>,
     decode_frame: u64,
     /// Upload time spent this frame (mip chain + GPU copy), and whether a
     /// decoded texture was held back for the next frame by that budget.
@@ -5118,7 +5122,7 @@ impl TextureCache {
                 // decoding. Small images were decoded here, their mips made at
                 // upload (`sd_texture` reached tens of ms of a frame as
                 // characters arrived).
-                Fetch::Ready(bytes) if sync_decode() => Some(texture::decode(&bytes).map(|i| (i, None, None))),
+                Fetch::Ready(bytes) if sync_decode() => Some(self.decode_now(id, bytes, doc_dir, store)),
                 Fetch::Ready(bytes) => {
                     if self.decoding.len() + self.decoded.len() >= max_inflight_decodes() {
                         self.deferred = true;
@@ -5303,7 +5307,8 @@ impl TextureCache {
                     self.entries.insert(id.to_string(), None);
                     return None;
                 }
-                Fetch::Ready(bytes) if bytes.len() <= 16 * 1024 || sync_decode() => {
+                Fetch::Ready(bytes) if sync_decode() => self.decode_now(id, bytes, doc_dir, store),
+                Fetch::Ready(bytes) if bytes.len() <= 16 * 1024 => {
                     texture::decode(&bytes).map(|i| (i, None, None))
                 }
                 Fetch::Ready(bytes) => {
@@ -5337,6 +5342,51 @@ impl TextureCache {
                 None
             }
         }
+    }
+
+    /// The images the parts about to be drawn show, in the order they are
+    /// drawn. Where a frame decodes what it shows (`sync_decode`), asking for
+    /// one decodes the next few with it, on as many threads.
+    pub fn expect(&mut self, ids: impl Iterator<Item = String>) {
+        self.expected.clear();
+        if texture::frame_threads() > 1 {
+            let mut seen = std::collections::HashSet::new();
+            self.expected.extend(ids.filter(|id| !self.asked.contains(id) && seen.insert(id.clone())));
+        }
+    }
+
+    /// The image `id` (its file's `bytes`) decoded in this frame, and the
+    /// next expected ones with it, left in `decoded` for when they are asked.
+    fn decode_now(&mut self, id: &str, bytes: Arc<Vec<u8>>, doc_dir: Option<&Path>, store: &mut AssetStore) -> texture::Decoded {
+        let mut ids = vec![id.to_string()];
+        let mut files = vec![bytes];
+        if !self.expected.is_empty() {
+            self.asked.insert(id.to_string());
+        }
+        while files.len() < texture::frame_threads() {
+            let Some(next) = self.expected.pop_front() else { break };
+            if self.asked.contains(&next)
+                || self.entries.contains_key(&next)
+                || self.pixels.contains_key(&next)
+                || self.decoded.contains_key(&next)
+                || !store.allows(&next)
+                || next.starts_with("rbxtemp://")
+            {
+                continue;
+            }
+            // (one that can't be had is reported when its part asks for it)
+            if let Fetch::Ready(bytes) = store.texture_content(&next, doc_dir) {
+                self.asked.insert(next.clone());
+                ids.push(next);
+                files.push(bytes);
+            }
+        }
+        let mut done = texture::decode_many(&files).into_iter().map(|d| d.map(|i| (i, None, None)));
+        let first = done.next().unwrap_or_else(|| Err("texture: not decoded".into()));
+        for (id, image) in ids.into_iter().skip(1).zip(done) {
+            self.decoded.insert(id, (image, self.decode_frame));
+        }
+        first
     }
 
     /// A loaded texture's pixels for a composite: the kept ones, else its

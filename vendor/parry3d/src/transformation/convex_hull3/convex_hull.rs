@@ -4,7 +4,27 @@ use crate::math::Vector3;
 use crate::transformation::convex_hull_utils::indexed_support_point_nth;
 use crate::transformation::convex_hull_utils::{indexed_support_point_id, normalize};
 use crate::utils;
-use alloc::{vec, vec::Vec};
+use alloc::vec::Vec;
+
+// roblox-editor: buffers a hull reuses between its steps, and a caller of many hulls
+// between hulls (V-HACD asks for hundreds per mesh). A step took a zeroed array of
+// all points and a growing list per new facet from the allocator; threads that
+// decompose at once spent most of their time waiting for its lock.
+/// The buffers of [`try_convex_hull_with`].
+#[derive(Default)]
+pub(crate) struct HullWorkspace {
+    normalized: Vec<Vector3>,
+    undecidable: Vec<usize>,
+    silhouette: Vec<(usize, usize)>,
+    removed: Vec<usize>,
+    /// Per point, how often the silhouette uses it. All zero between steps.
+    uses: Vec<u32>,
+    /// Emptied point lists of removed facets, for new ones.
+    lists: Vec<Vec<usize>>,
+    triangles: Vec<TriangleFacet>,
+    /// The facets a step adds, before they join the others.
+    new_facets: Vec<TriangleFacet>,
+}
 
 /// Computes the convex hull of a set of 3D points.
 ///
@@ -107,25 +127,50 @@ pub fn convex_hull(points: &[Vector3]) -> (Vec<Vector3>, Vec<[u32; 3]>) {
 pub fn try_convex_hull(
     points: &[Vector3],
 ) -> Result<(Vec<Vector3>, Vec<[u32; 3]>), ConvexHullError> {
+    try_convex_hull_with(points, &mut HullWorkspace::default())
+}
+
+/// [`try_convex_hull`] with buffers that the next hull can use again.
+pub(crate) fn try_convex_hull_with(
+    points: &[Vector3],
+    workspace: &mut HullWorkspace,
+) -> Result<(Vec<Vector3>, Vec<[u32; 3]>), ConvexHullError> {
     if points.len() < 3 {
         return Err(ConvexHullError::IncompleteInput);
     }
 
     // print_buildable_vec("input", points);
 
-    let mut normalized_points = points.to_vec();
+    let HullWorkspace {
+        normalized: normalized_points,
+        undecidable: undecidable_points,
+        silhouette: silhouette_loop_facets_and_idx,
+        removed: removed_facets,
+        uses,
+        lists,
+        triangles,
+        new_facets,
+    } = workspace;
+
+    // (a hull that ended early may have left something in any of them)
+    normalized_points.clear();
+    normalized_points.extend_from_slice(points);
+    undecidable_points.clear();
+    uses.clear();
+    uses.resize(points.len(), 0);
+    new_facets.clear();
+    for mut facet in triangles.drain(..) {
+        if facet.visible_points.capacity() > 0 {
+            facet.visible_points.clear();
+            lists.push(facet.visible_points);
+        }
+    }
+
     let _ = normalize(&mut normalized_points[..]);
 
-    let mut undecidable_points = Vec::new();
-    let mut silhouette_loop_facets_and_idx = Vec::new();
-    let mut removed_facets = Vec::new();
-
-    let mut triangles;
-
-    match super::try_get_initial_mesh(points, &mut normalized_points[..], &mut undecidable_points)?
-    {
+    match super::try_get_initial_mesh(points, &mut normalized_points[..], undecidable_points, lists)? {
         InitialMesh::Facets(facets) => {
-            triangles = facets;
+            triangles.extend(facets);
         }
         InitialMesh::ResultMesh(vertices, indices) => {
             return Ok((vertices, indices));
@@ -160,9 +205,9 @@ pub fn try_convex_hull(
                     triangles[i].adj[j],
                     triangles[i].indirect_adj_id[j],
                     point,
-                    &mut silhouette_loop_facets_and_idx,
+                    silhouette_loop_facets_and_idx,
                     &normalized_points[..],
-                    &mut removed_facets,
+                    removed_facets,
                     &mut triangles[..],
                 );
             }
@@ -171,10 +216,11 @@ pub fn try_convex_hull(
             // 1. Contain self-intersections (i.e. a single vertex is used by more than two edges).
             // 2. Contain multiple disjoint (but nested) loops.
             fix_silhouette_topology(
-                &normalized_points,
-                &mut silhouette_loop_facets_and_idx,
-                &mut removed_facets,
+                normalized_points,
+                silhouette_loop_facets_and_idx,
+                removed_facets,
                 &mut triangles[..],
+                uses,
             )?;
 
             // Check that the silhouette is valid.
@@ -211,9 +257,11 @@ pub fn try_convex_hull(
                 &silhouette_loop_facets_and_idx[..],
                 point,
                 &normalized_points[..],
-                &mut triangles,
+                triangles,
                 &removed_facets[..],
-                &mut undecidable_points,
+                undecidable_points,
+                lists,
+                new_facets,
             );
 
             // println!("Verifying facets at iteration: {}, k: {}", i, k);
@@ -299,9 +347,8 @@ fn fix_silhouette_topology(
     out_facets_and_idx: &mut Vec<(usize, usize)>,
     removed_facets: &mut Vec<usize>,
     triangles: &mut [TriangleFacet],
+    workspace: &mut [u32],
 ) -> Result<(), ConvexHullError> {
-    // TODO: don't allocate this everytime.
-    let mut workspace = vec![0; points.len()];
     let mut needs_fixing = false;
 
     // NOTE: we wore with the second_point_from_edge instead
@@ -385,6 +432,14 @@ fn fix_silhouette_topology(
         }
 
         // println!();
+
+        for (facet, adj_id) in &old_facets_and_idx {
+            workspace[triangles[*facet].second_point_from_edge(*adj_id)] = 0;
+        }
+    } else {
+        for (facet, adj_id) in &*out_facets_and_idx {
+            workspace[triangles[*facet].second_point_from_edge(*adj_id)] = 0;
+        }
     }
 
     Ok(())
@@ -397,9 +452,10 @@ fn attach_and_push_facets(
     triangles: &mut Vec<TriangleFacet>,
     removed_facets: &[usize],
     undecidable: &mut Vec<usize>,
+    lists: &mut Vec<Vec<usize>>,
+    new_facets: &mut Vec<TriangleFacet>,
 ) {
     // The silhouette is built to be in CCW order.
-    let mut new_facets = Vec::with_capacity(silhouette_loop_facets_and_idx.len());
 
     // Create new facets.
     let mut adj_facet: usize;
@@ -445,7 +501,9 @@ fn attach_and_push_facets(
     // Assign to each facets some of the points which can see it.
     // TODO: refactor this with the others.
     for curr_facet in removed_facets.iter() {
-        for visible_point in triangles[*curr_facet].visible_points.iter() {
+        // (a removed facet's points are not read again)
+        let mut visible_points = core::mem::take(&mut triangles[*curr_facet].visible_points);
+        for visible_point in visible_points.iter() {
             if points[*visible_point] == points[point] {
                 continue;
             }
@@ -466,11 +524,15 @@ fn attach_and_push_facets(
 
             if furthest != usize::MAX && new_facets[furthest].can_see_point(*visible_point, points)
             {
-                new_facets[furthest].add_visible_point(*visible_point, points);
+                add_visible_point(&mut new_facets[furthest], *visible_point, points, lists);
             }
 
             // If none of the facet can be seen from the point, it is implicitly
             // deleted because it won't be referenced by any facet.
+        }
+        if visible_points.capacity() > 0 {
+            visible_points.clear();
+            lists.push(visible_points);
         }
     }
 
@@ -494,7 +556,7 @@ fn attach_and_push_facets(
         }
 
         if furthest != usize::MAX {
-            new_facets[furthest].add_visible_point(undecidable_point, points);
+            add_visible_point(&mut new_facets[furthest], undecidable_point, points, lists);
             let _ = undecidable.swap_remove(i);
         } else {
             i += 1;
@@ -502,8 +564,22 @@ fn attach_and_push_facets(
     }
 
     // Push facets.
-    // TODO: can we avoid the tmp vector `new_facets` ?
-    triangles.append(&mut new_facets);
+    triangles.append(new_facets);
+}
+
+/// Gives the facet a point that sees it, in a list a removed facet left if there is one.
+fn add_visible_point(
+    facet: &mut TriangleFacet,
+    point: usize,
+    points: &[Vector3],
+    lists: &mut Vec<Vec<usize>>,
+) {
+    if facet.visible_points.capacity() == 0 {
+        if let Some(list) = lists.pop() {
+            facet.visible_points = list;
+        }
+    }
+    facet.add_visible_point(point, points);
 }
 
 #[cfg(test)]

@@ -581,6 +581,34 @@ fn decode_masked(
 mod tests {
     use super::*;
 
+    /// Every texel of a chain is the average of the 2×2 above it, edges
+    /// repeated, however many threads make it.
+    #[test]
+    fn halved_chains_average_the_level_above() {
+        for (w, h) in [(1usize, 1usize), (5, 3), (1, 9), (1024, 517)] {
+            let rgba: Vec<u8> = (0..w * h * 4).map(|i| (i * 31 % 251) as u8).collect();
+            let mut want = rgba.clone();
+            let (mut cw, mut ch, mut prev) = (w, h, rgba.clone());
+            while cw > 1 || ch > 1 {
+                let (nw, nh) = ((cw / 2).max(1), (ch / 2).max(1));
+                let mut next = Vec::new();
+                for i in 0..nw * nh * 4 {
+                    let (x, y, c) = (i / 4 % nw, i / 4 / nw, i % 4);
+                    let sum: u16 = [(0, 0), (1, 0), (0, 1), (1, 1)]
+                        .iter()
+                        .map(|(dx, dy)| u16::from(prev[((y * 2 + dy).min(ch - 1) * cw + (x * 2 + dx).min(cw - 1)) * 4 + c]))
+                        .sum();
+                    next.push(((sum + 2) / 4) as u8);
+                }
+                want.extend_from_slice(&next);
+                (cw, ch, prev) = (nw, nh, next);
+            }
+            let average = |t: [[u8; 4]; 4]| std::array::from_fn(|c| ((t.iter().map(|t| u16::from(t[c])).sum::<u16>() + 2) / 4) as u8);
+            assert_eq!(data_mip_chain(w as u32, h as u32, &rgba), want);
+            assert_eq!(halved_chain(w as u32, h as u32, &rgba, 7, average), want);
+        }
+    }
+
     /// Builds a DDS file: header with the given pixel format, then `data`.
     fn dds(
         w: u32,
@@ -1057,24 +1085,94 @@ pub fn mip_chain_for(img: &Rgba) -> Option<Vec<u8>> {
 
 /// An RGBA8 data image (normal / roughness / metalness: no sRGB) followed
 /// by its mip levels, 2×2 texels averaged as stored.
-pub fn data_mip_chain(mut w: u32, mut h: u32, rgba: &[u8]) -> Vec<u8> {
-    let mut out = rgba.to_vec();
-    let mut prev = rgba.to_vec();
-    while w > 1 || h > 1 {
-        let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
-        let mut next = vec![0; (nw * nh * 4) as usize];
-        for y in 0..nh { for x in 0..nw { for c in 0..4 {
-            let mut sum = 0u16;
-            for (dx, dy) in [(0,0), (1,0), (0,1), (1,1)] {
-                sum += prev[(((y*2+dy).min(h-1)*w + (x*2+dx).min(w-1))*4) as usize + c] as u16;
+pub fn data_mip_chain(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
+    halved_chain(w, h, rgba, frame_threads(), |texels| {
+        std::array::from_fn(|c| {
+            let sum: u16 = texels.iter().map(|t| u16::from(t[c])).sum();
+            ((sum + 2) / 4) as u8
+        })
+    })
+}
+
+/// `rgba` followed by its mip levels, each texel made by `average` from the
+/// 2×2 it covers in the level above (the last row and column repeat).
+fn halved_chain(w: u32, h: u32, rgba: &[u8], threads: usize, average: impl Fn([[u8; 4]; 4]) -> [u8; 4] + Sync) -> Vec<u8> {
+    let (mut cw, mut ch) = (w as usize, h as usize);
+    // (exactly the chain's size: growing a Vec of level 0 by doubling held
+    // half as much again as the chain needs)
+    let mut total = rgba.len();
+    while cw > 1 || ch > 1 {
+        (cw, ch) = ((cw / 2).max(1), (ch / 2).max(1));
+        total += cw * ch * 4;
+    }
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(rgba);
+    out.resize(total, 0);
+    let (mut cw, mut ch) = (w as usize, h as usize);
+    let (mut prev, mut rest) = out.split_at_mut(rgba.len());
+    while cw > 1 || ch > 1 {
+        let (nw, nh) = ((cw / 2).max(1), (ch / 2).max(1));
+        let (next, after) = rest.split_at_mut(nw * nh * 4);
+        let from: &[u8] = prev;
+        // (a band of rows for each thread; a small level isn't worth one)
+        let band = nh.div_ceil(if nw * nh >= 1 << 16 { threads } else { 1 });
+        let fill = |first: usize, rows: &mut [u8]| {
+            for (y, row) in rows.chunks_exact_mut(nw * 4).enumerate() {
+                let y = (first + y) * 2;
+                let above = &from[y.min(ch - 1) * cw * 4..][..cw * 4];
+                let below = &from[(y + 1).min(ch - 1) * cw * 4..][..cw * 4];
+                for (x, texel) in row.chunks_exact_mut(4).enumerate() {
+                    let (l, r) = ((x * 2).min(cw - 1) * 4, (x * 2 + 1).min(cw - 1) * 4);
+                    let at = |line: &[u8], o: usize| [line[o], line[o + 1], line[o + 2], line[o + 3]];
+                    texel.copy_from_slice(&average([at(above, l), at(above, r), at(below, l), at(below, r)]));
+                }
             }
-            next[((y*nw+x)*4) as usize+c] = ((sum+2)/4) as u8;
-        }}}
-        out.extend_from_slice(&next);
-        prev = next;
-        w = nw; h = nh;
+        };
+        if band >= nh {
+            fill(0, next);
+        } else {
+            std::thread::scope(|scope| {
+                for (i, rows) in next.chunks_mut(band * nw * 4).enumerate() {
+                    let fill = &fill;
+                    scope.spawn(move || fill(i * band, rows));
+                }
+            });
+        }
+        (prev, rest) = (next, after);
+        (cw, ch) = (nw, nh);
     }
     out
+}
+
+/// How many threads image work of the frame may use: a capture's, which is
+/// made in the frame that asks and holds it up (`assets::sync_decode`). One
+/// otherwise: that work runs on the asset workers, several images at once.
+pub fn frame_threads() -> usize {
+    if cfg!(target_arch = "wasm32") || !crate::assets::sync_decode() {
+        return 1;
+    }
+    static THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *THREADS.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 8))
+}
+
+/// Decodes each of `files`, in that order, on up to `frame_threads` threads.
+pub fn decode_many(files: &[std::sync::Arc<Vec<u8>>]) -> Vec<Result<Rgba, String>> {
+    let threads = frame_threads().min(files.len());
+    if threads <= 1 {
+        return files.iter().map(|bytes| decode(bytes)).collect();
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let done: Vec<std::sync::OnceLock<Result<Rgba, String>>> = files.iter().map(|_| std::sync::OnceLock::new()).collect();
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(bytes) = files.get(i) else { break };
+                let _ = done[i].set(decode(bytes));
+            });
+        }
+    });
+    done.into_iter().map(|d| d.into_inner().unwrap_or_else(|| Err("texture: not decoded".into()))).collect()
 }
 
 /// One output texel's source texels along an axis: the first one and the
@@ -1179,44 +1277,14 @@ pub fn mip_chain(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
     static TH: OnceLock<[f32; 255]> = OnceLock::new();
     let th = TH.get_or_init(|| std::array::from_fn(|i| ((i as f32 + 0.5) / 255.0).powf(2.2)));
     let to_srgb = |v: f32| th.partition_point(|&t| t <= v) as u8;
-    // (exactly the chain's size: growing a Vec of level 0 by doubling held
-    // half as much again as the chain needs)
-    let mut total = rgba.len();
-    let (mut cw, mut ch) = (w, h);
-    while cw > 1 || ch > 1 {
-        (cw, ch) = ((cw / 2).max(1), (ch / 2).max(1));
-        total += (cw * ch * 4) as usize;
-    }
-    let mut out = Vec::with_capacity(total);
-    out.extend_from_slice(rgba);
-    let (mut cw, mut ch) = (w, h);
-    let mut prev = rgba.to_vec();
-    while cw > 1 || ch > 1 {
-        let (nw, nh) = ((cw / 2).max(1), (ch / 2).max(1));
-        let mut next = vec![0u8; (nw * nh * 4) as usize];
-        for y in 0..nh {
-            for x in 0..nw {
-                let mut acc = [0f32; 4];
-                for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
-                    let sx = (x * 2 + dx).min(cw - 1);
-                    let sy = (y * 2 + dy).min(ch - 1);
-                    let o = ((sy * cw + sx) * 4) as usize;
-                    for c in 0..3 {
-                        acc[c] += to_lin[prev[o + c] as usize];
-                    }
-                    acc[3] += prev[o + 3] as f32;
-                }
-                let o = ((y * nw + x) * 4) as usize;
-                for c in 0..3 {
-                    next[o + c] = to_srgb(acc[c] * 0.25);
-                }
-                next[o + 3] = (acc[3] * 0.25 + 0.5) as u8;
+    halved_chain(w, h, rgba, frame_threads(), |texels| {
+        let mut acc = [0f32; 4];
+        for t in texels {
+            for c in 0..3 {
+                acc[c] += to_lin[t[c] as usize];
             }
+            acc[3] += t[3] as f32;
         }
-        out.extend_from_slice(&next);
-        prev = next;
-        cw = nw;
-        ch = nh;
-    }
-    out
+        [to_srgb(acc[0] * 0.25), to_srgb(acc[1] * 0.25), to_srgb(acc[2] * 0.25), (acc[3] * 0.25 + 0.5) as u8]
+    })
 }
