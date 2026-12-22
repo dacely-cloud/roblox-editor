@@ -1741,6 +1741,10 @@ impl Game {
                         s.game.sit_on = seat;
                     }
                 }
+            } else if side == Side::Server {
+                if let Some(s) = self.play.as_mut() {
+                    s.npcs.sit_on.insert(h, seat);
+                }
             }
         }
         for (h, state, on) in reqs.state_enabled {

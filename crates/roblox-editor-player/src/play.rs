@@ -593,7 +593,15 @@ impl ServerPhase {
                 State::FallingDown => rt.fire(h, "FallingDown", vec![Value::Boolean(enter)]),
                 State::GettingUp => rt.fire(h, "GettingUp", vec![Value::Boolean(enter)]),
                 State::Ragdoll | State::Physics => rt.fire(h, "Ragdoll", vec![Value::Boolean(enter)]),
-                State::Seated => rt.fire(h, "Seated", vec![Value::Boolean(enter), Value::Nil]),
+                State::Seated => {
+                    // (the seat it sat in; none for Sit = true with no seat)
+                    let seat = rt.world_mut().and_then(|w| w.d().prop(h, "SeatPart")).filter(|_| enter);
+                    let seat = match seat {
+                        Some(Variant::Ref(s)) if s.is_some() => rt.inst(s),
+                        _ => Value::Nil,
+                    };
+                    rt.fire(h, "Seated", vec![Value::Boolean(enter), seat]);
+                }
                 State::PlatformStanding => rt.fire(h, "PlatformStanding", vec![Value::Boolean(enter)]),
                 State::Swimming => rt.fire(h, "Swimming", vec![Value::Number(0.0)]),
                 State::Climbing => rt.fire(h, "Climbing", vec![Value::Number(0.0)]),
@@ -7001,14 +7009,6 @@ impl Game {
                 seen,
             )
         };
-        let seat_part = |doc: &Document, r: Ref| {
-            doc.class_of(r)
-                .is_some_and(|c| c == "Seat" || c == "VehicleSeat")
-                && doc.dom.get_by_ref(r).is_some_and(|i| i.parent().is_some())
-        };
-        let usable = |doc: &Document, r: Ref| {
-            seat_part(doc, r) && !matches!(doc.prop(r, "Disabled"), Some(Variant::Bool(true)))
-        };
         // The client's Sit going from true to false (its LocalScript stood up).
         let client_sit = matches!(self.owned_humanoid_prop(humanoid, "Sit"), Some(Variant::Bool(true)));
         let client_stood = {
@@ -7081,10 +7081,7 @@ impl Game {
                 seat: Some(seat),
             });
         }
-        let empty = |doc: &Document, r: Ref| match doc.prop(r, "Occupant") {
-            Some(Variant::Ref(o)) => o.is_none() || o == humanoid,
-            _ => true,
-        };
+        let empty = |doc: &Document, r: Ref| seat_empty(doc, r, humanoid);
         // Only a touch that began (Studio: standing on a seat after jumping
         // off it doesn't sit again; round 22 movement_probe seat).
         // The seat just left doesn't seat again for a while; another one
@@ -7121,7 +7118,7 @@ impl Game {
         // with a torso, in Workspace), the seat's Occupant and SeatWeld,
         // never Disabled [verified: matches Roblox]; a game that disables its car
         // seats for touch seats its driver with Sit from a prompt.
-        let asked = asked.filter(|r| seat_part(&self.doc, *r));
+        let asked = asked.filter(|r| seat_part(&self.doc, *r) && empty(&self.doc, *r));
         let by_sit = asked.is_some_and(|r| !usable(&self.doc, r));
         let pick = asked.or(touched)?;
         self.with_side(Side::Server, |rt, _, _| {
@@ -7164,7 +7161,7 @@ impl Game {
     /// The Seat / VehicleSeat holding `root` by a Weld named SeatWeld under
     /// it whose Part1 is `root` (as Roblox matches it: the name, then IsA
     /// Weld).
-    fn seat_weld_holding(&self, root: Ref) -> Option<Ref> {
+    pub(super) fn seat_weld_holding(&self, root: Ref) -> Option<Ref> {
         let joints = roblox_editor_engine::runtime::domains::world::part::with_graph(&self.doc, |g| g.joints_of(root));
         joints.into_iter().find_map(|j| {
             let inst = self.doc.dom.get_by_ref(j)?;
@@ -8301,6 +8298,11 @@ impl Game {
         drop(sc);
         // Touch events (CanTouch parts only).
         let sc = roblox_editor_core::bench::scope("p3b_touch_prep");
+        for &(a, b, began) in &result.touches {
+            if began {
+                self.npc_seat_touch(a, b);
+            }
+        }
         // (A part only the client has, met by its character (physics_client_link.rs),
         // is read from the client's document.)
         let client_doc = self.play.as_ref().and_then(|s| s.other_doc.as_ref());
@@ -10222,6 +10224,25 @@ fn studio_path() -> bool {
     roblox_editor_physics::solver::kind() != roblox_editor_physics::solver::SolverKind::Rapier
 }
 
+/// A Seat or VehicleSeat in the tree.
+fn seat_part(doc: &Document, r: Ref) -> bool {
+    doc.class_of(r).is_some_and(|c| c == "Seat" || c == "VehicleSeat")
+        && doc.dom.get_by_ref(r).is_some_and(|i| i.parent().is_some())
+}
+
+/// A seat a touch seats a Humanoid in.
+fn usable(doc: &Document, r: Ref) -> bool {
+    seat_part(doc, r) && !matches!(doc.prop(r, "Disabled"), Some(Variant::Bool(true)))
+}
+
+/// Nobody but `humanoid` sits in the seat.
+fn seat_empty(doc: &Document, r: Ref, humanoid: Ref) -> bool {
+    match doc.prop(r, "Occupant") {
+        Some(Variant::Ref(o)) => o.is_none() || o == humanoid,
+        _ => true,
+    }
+}
+
 impl Game {
     /// The parts whose touches a script hears, on either side (`World::touch_refs`):
     /// the part itself, or every part of a character whose Humanoid.Touched is heard
@@ -10283,6 +10304,11 @@ impl Game {
                     && matches!(self.doc.prop(inst.referent(), "AllowTeamChangeOnTouch"), Some(Variant::Bool(true)))
                     && matches!(self.doc.prop(inst.referent(), "Neutral"), Some(Variant::Bool(false)))
                 {
+                    parts.insert(inst.referent());
+                    continue;
+                }
+                // A Humanoid that touches a seat sits in it (play_npc.rs).
+                if matches!(inst.class.as_str(), "Seat" | "VehicleSeat") {
                     parts.insert(inst.referent());
                     continue;
                 }

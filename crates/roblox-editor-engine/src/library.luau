@@ -2908,7 +2908,7 @@ function __rs_unseat(humanoid, seat)
         for _, w in seat:GetChildren() do
             if w.Name == "SeatWeld" and w:IsA("Weld") then w:Destroy() end
         end
-        if seat.Occupant == humanoid then __rs_set_raw(seat, "Occupant", nil) end
+        if not humanoid or seat.Occupant == humanoid then __rs_set_raw(seat, "Occupant", nil) end
         if seat:IsA("VehicleSeat") then
             seat.Throttle = 0
             seat.ThrottleFloat = 0
@@ -2916,8 +2916,11 @@ function __rs_unseat(humanoid, seat)
             seat.SteerFloat = 0
         end
     end
-    __rs_set_raw(humanoid, "SeatPart", nil)
-    humanoid.Sit = false
+    -- (no humanoid: the sitter was destroyed in its seat)
+    if humanoid then
+        __rs_set_raw(humanoid, "SeatPart", nil)
+        humanoid.Sit = false
+    end
 end
 
 -------------------------------------- RaycastParams / OverlapParams / CatalogSearchParams

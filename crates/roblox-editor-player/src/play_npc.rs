@@ -12,8 +12,7 @@
 //! Humanoid:Move did nothing to it, and two characters walking into each
 //! other passed at full speed (probe T11).
 //!
-//! Not here yet: seats, ladders and water for these Humanoids (they stand,
-//! walk, jump, fall, tip over and get up).
+//! They stand, walk, jump, climb, swim, sit, fall, tip over and get up.
 
 use super::*;
 use roblox_editor_physics::humanoid::{FrameIn, Humanoid, StepIn};
@@ -22,6 +21,19 @@ use rapier3d::rayon::prelude::*;
 
 /// Frames between looks for new / gone Humanoids under Workspace.
 const SCAN_EVERY: u32 = 30;
+
+/// The seat a Humanoid sits in, as `Character::seat` and its neighbours keep it.
+#[derive(Default)]
+struct NpcSeat {
+    seat: Option<Ref>,
+    /// Seated by a SeatWeld or Seat:Sit: a seat that is Disabled keeps it.
+    by_weld: bool,
+    /// The seat it left last, and how long that one doesn't seat it again.
+    left: Option<Ref>,
+    cooldown: f32,
+    /// A seat it began to touch.
+    touched: Option<Ref>,
+}
 
 pub(crate) struct Npc {
     humanoid: Ref,
@@ -37,6 +49,7 @@ pub(crate) struct Npc {
     last_speed: f32,
     last_root: Option<Xform>,
     floor_material: u32,
+    seat: NpcSeat,
     /// Humanoid.Jump / :ChangeState(Jumping) asked for a jump.
     jump: bool,
     /// Whether a Neck joint connecting Torso/UpperTorso and Head was present
@@ -116,6 +129,8 @@ pub(crate) struct Npcs {
     pub(super) client_events: Vec<NpcEvent>,
     /// Pending `Humanoid:ChangeState(s)` requests for server NPCs.
     pub(super) forced: rustc_hash::FxHashMap<Ref, String>,
+    /// Seat:Sit calls for them (Humanoid → seat), kept until the scan has the Humanoid.
+    pub(super) sit_on: rustc_hash::FxHashMap<Ref, Ref>,
     /// Dead ones asked another state, by the state, until the scan takes
     /// them up again in it.
     pub(super) revived: rustc_hash::FxHashMap<Ref, State>,
@@ -331,6 +346,7 @@ impl Game {
                 last_speed: if revived.is_none_or(|st| st == State::Running) { 0.0 } else { -1.0 },
                 last_root: None,
                 floor_material: mech::MATERIAL_AIR,
+                seat: NpcSeat::default(),
                 jump: false,
                 had_neck: false,
                 neck_joint: None,
@@ -375,6 +391,7 @@ impl Game {
             }
         }
         let v = s.physics.humanoid_root(model).map(|(_, v, _)| v);
+        s.physics.seat_humanoid(model, None);
         s.physics.remove_humanoid(model);
         s.physics.skip.retain(|x| !n.parts.contains(x));
         let live: Vec<Ref> = n.parts.iter().copied().filter(|p| self.doc.exists(*p)).collect();
@@ -384,6 +401,105 @@ impl Game {
                 s.physics.set_velocity(*r, v);
             }
         }
+        // Dead or gone, it leaves its seat (one only anchored stays in it).
+        let dead = s.npcs.dead.contains(&n.humanoid);
+        if let Some(seat) = n.seat.seat {
+            let there = self.doc.workspace().is_some_and(|ws| self.doc.exists(n.humanoid) && self.doc.is_ancestor(ws, n.humanoid));
+            if dead || !there {
+                self.npc_unseat(self.doc.exists(n.humanoid).then_some(n.humanoid), seat);
+            }
+        }
+    }
+
+    fn npc_unseat(&mut self, humanoid: Option<Ref>, seat: Ref) {
+        let seat = self.doc.exists(seat).then_some(seat);
+        self.with_side(Side::Server, |rt, _, _| {
+            let arg = |r: Option<Ref>| r.map_or(Value::Nil, |r| rt.inst(r));
+            rt.spawn_global("__rs_unseat", vec![arg(humanoid), arg(seat)]);
+            rt.dispatch();
+        });
+    }
+
+    /// A touch that began between a part of one of these Humanoids and a seat.
+    pub(super) fn npc_seat_touch(&mut self, a: Ref, b: Ref) {
+        let Some(s) = self.play.as_mut() else { return };
+        let can = |r: Ref| !matches!(self.doc.prop(r, "CanTouch"), Some(Variant::Bool(false)));
+        for (part, seat) in [(a, b), (b, a)] {
+            if let Some((model, _)) = s.npcs.member_of.get(&part) {
+                if usable(&self.doc, seat) && can(part) && can(seat) {
+                    if let Some(n) = s.npcs.by_model.get_mut(model) {
+                        n.seat.touched = Some(seat);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Seats for these Humanoids, by the rules `update_seat` has for the
+    /// player's: a touch that begins or Seat:Sit seats, a SeatWeld someone
+    /// made does too; a jump, Sit = false, a Disabled or lost seat or weld
+    /// gets it up. Returns the ones that got up this frame.
+    fn npc_seats(&mut self, models: &[Ref], dt: f32) -> rustc_hash::FxHashSet<Ref> {
+        let mut up = rustc_hash::FxHashSet::default();
+        let Some(ws) = self.doc.workspace() else { return up };
+        if let Some(s) = self.play.as_mut() {
+            let doc = &self.doc;
+            s.npcs.sit_on.retain(|&h, seat| doc.exists(h) && doc.is_ancestor(ws, h) && seat_part(doc, *seat));
+        }
+        for &model in models {
+            let Some(s) = self.play.as_mut() else { return up };
+            let Some(n) = s.npcs.by_model.get_mut(&model) else { continue };
+            let (humanoid, root) = (n.humanoid, n.root);
+            n.seat.cooldown = (n.seat.cooldown - dt).max(0.0);
+            let touched = n.seat.touched.take();
+            let asked = s.npcs.sit_on.remove(&humanoid);
+            if !self.doc.exists(humanoid) || !self.doc.exists(root) {
+                continue;
+            }
+            let on = |k: &str| matches!(self.doc.prop(humanoid, k), Some(Variant::Bool(true)));
+            let off = |k: &str| s.npcs.states_off.get(&humanoid).is_some_and(|o| o.contains(k));
+            if let Some(seat) = n.seat.seat {
+                let held = if n.seat.by_weld { seat_part(&self.doc, seat) } else { usable(&self.doc, seat) };
+                let by_height = matches!(self.doc.prop(humanoid, "UseJumpPower"), Some(Variant::Bool(false)));
+                let height = if by_height { "JumpHeight" } else { "JumpPower" };
+                let jumps = (n.jump || on("Jump"))
+                    && n.hum.state == State::Seated
+                    && !off("Jumping")
+                    && !matches!(self.doc.prop(humanoid, height), Some(Variant::Float32(v)) if v <= 0.0);
+                if held && on("Sit") && !jumps && self.doc.find_named(seat, "SeatWeld").is_some() {
+                    continue;
+                }
+                n.seat = NpcSeat { left: Some(seat), cooldown: mech::SEAT_COOLDOWN_S, ..Default::default() };
+                up.insert(model);
+                self.npc_unseat(Some(humanoid), seat);
+                continue;
+            }
+            if off("Seated") {
+                continue;
+            }
+            let refused = n.seat.left.filter(|_| n.seat.cooldown > 0.0);
+            if let Some(seat) = self.seat_weld_holding(root) {
+                self.with_side(Side::Server, |rt, _, _| {
+                    rt.spawn_global("__rs_seated", vec![rt.inst(humanoid), rt.inst(seat)]);
+                    rt.dispatch();
+                });
+                if let Some(n) = self.play.as_mut().and_then(|s| s.npcs.by_model.get_mut(&model)) {
+                    n.seat = NpcSeat { seat: Some(seat), by_weld: true, ..Default::default() };
+                }
+                continue;
+            }
+            let touched = touched.filter(|r| usable(&self.doc, *r) && refused != Some(*r));
+            let Some(seat) = asked.or(touched).filter(|r| seat_empty(&self.doc, *r, humanoid)) else { continue };
+            let by_weld = !usable(&self.doc, seat);
+            if let Some(n) = self.play.as_mut().and_then(|s| s.npcs.by_model.get_mut(&model)) {
+                n.seat = NpcSeat { seat: Some(seat), by_weld, ..Default::default() };
+            }
+            self.with_side(Side::Server, |rt, _, _| {
+                rt.spawn_global("__rs_seat", vec![rt.inst(humanoid), rt.inst(seat), rt.inst(root)]);
+                rt.dispatch();
+            });
+        }
+        up
     }
 
     /// stepHumanoid for every other Humanoid (the player's: `hum_pre`).
@@ -513,6 +629,7 @@ impl Game {
             }
             s.physics.set_ownership_split_multi(&clients, &server);
         }
+        let stood_up = self.npc_seats(&models, dt);
         let workspace = self.doc.workspace();
         // Build bodies and apply script teleports before taking the frame's
         // floor snapshot. Every sensor reads the same collision world.
@@ -640,6 +757,8 @@ impl Game {
                 }
             }
             let doc_root = roblox_editor_render::scene::xform_of(&self.doc, root);
+            let seat = self.play.as_ref().and_then(|s| s.npcs.by_model.get(&model)?.seat.seat);
+            let hold = seat.and_then(|seat| Some((seat, self.seat_hold(seat)?)));
             // The body, at the parts' poses (only when it is built or its
             // parts may have changed).
             let posed = |doc: &Document, list: &[Ref]| -> Vec<(Ref, Xform)> {
@@ -673,6 +792,12 @@ impl Game {
                             n.last_root = Some(xf);
                         }
                     }
+                }
+                if let Some((_, at)) = hold {
+                    n.last_root = Some(at);
+                }
+                if !s.physics.is_humanoid_articulated(model) {
+                    s.physics.seat_humanoid(model, hold);
                 }
                 if let Some(ctl) = s.physics.humanoid_ctl(model) {
                     n.hum = ctl.hum.clone();
@@ -868,7 +993,7 @@ impl Game {
                 jump,
                 jump_velocity,
                 sit: sit_eff,
-                has_seat: false,
+                has_seat: n.seat.seat.is_some() || stood_up.contains(&model),
                 platform_stand: platform_eff,
                 dead: false,
                 anchored: false,
@@ -1060,6 +1185,18 @@ impl Game {
             HashSet::default()
         };
         {
+            if let doc::Marks::Some(list) = &marks {
+                // (a seat that arrives in Play is heard as the others are)
+                for m in list {
+                    if let doc::Mark::Tree(t) = *m {
+                        for r in self.doc.subtree(t) {
+                            if seat_part(&self.doc, r) {
+                                s.physics.hear_touches(r);
+                            }
+                        }
+                    }
+                }
+            }
             let npcs = &mut s.npcs;
             // The scan's Humanoids: new ones arrive by tree changes.
             npcs.cands_pos = self.doc.journal_end();
@@ -1528,6 +1665,96 @@ mod tests {
     /// Humanoid:ChangeState(Jumping) on a grounded server NPC jumps it, as
     /// Humanoid.Jump does (Studio 0.750, unanchored server-owned NPC: the
     /// root rose from 3.0 to 10.26 and the state went to Freefall).
+    /// A server Humanoid that isn't a player's sits in a seat it walks into and in one
+    /// Seat:Sit names, rides an unanchored one, and gets up by a jump, by Sit = false
+    /// and by dying.
+    #[test]
+    fn npcs_sit_ride_and_get_up() {
+        let mut game = Game::new(None);
+        game.start_play(RunMode::Run, &mut (), false, None);
+        let ctx = egui::Context::default();
+        let mut run = |frames: usize, src: &str| {
+            for _ in 0..frames {
+                game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+            }
+            assert_eq!(game.run_luau(Side::Server, src), None);
+        };
+        run(0, r#"
+            local function part(class, size, pos, anchored)
+                local p = Instance.new(class)
+                p.Size, p.CFrame, p.Anchored, p.Parent = size, CFrame.new(pos), anchored, workspace
+                return p
+            end
+            part("Part", Vector3.new(400, 2, 100), Vector3.new(5000, 499, 5000), true)
+            local function npc(x, seated)
+                local m = Instance.new("Model")
+                local root = Instance.new("Part")
+                root.Name, root.Size = "HumanoidRootPart", Vector3.new(2, 2, 1)
+                root.CFrame, root.Parent = CFrame.new(x, 503.5, 5000), m
+                local h = Instance.new("Humanoid")
+                h.HipHeight, h.Parent, m.PrimaryPart, m.Parent = 2.5, m, root, workspace
+                local n = { h = h, root = root, heard = {} }
+                h.Seated:Connect(function(on, seat) table.insert(n.heard, { on, seat }) end)
+                h.StateChanged:Connect(function(_, new) n.states = (n.states or "") .. new.Name .. " " end)
+                return n
+            end
+            _G.t = {
+                walker = npc(5000), bench = part("Seat", Vector3.new(4, 1, 4), Vector3.new(5010, 502.6, 5000), true),
+                driver = npc(5050), car = part("VehicleSeat", Vector3.new(4, 1, 4), Vector3.new(5070, 500.6, 5000), false),
+                late = npc(5090), other = npc(5110),
+            }
+            _G.t.car.Disabled = true
+            _G.t.car:Sit(_G.t.driver.h)
+        "#);
+        run(60, r#"
+            local t = _G.t
+            t.walker.h:Move(Vector3.xAxis)
+            assert(t.car.Occupant == t.driver.h and t.driver.h.SeatPart == t.car and t.driver.h.Sit, "Sit() seats, a Disabled seat too")
+            assert(t.driver.h:GetState() == Enum.HumanoidStateType.Seated, t.driver.h:GetState().Name)
+            assert(t.driver.heard[1][1] == true and t.driver.heard[1][2] == t.car, "Seated(true, seat)")
+            t.car:Sit(t.other.h)
+            t.off = t.driver.root.Position - t.car.Position
+            t.car.AssemblyLinearVelocity = Vector3.new(0, 40, 0)
+        "#);
+        run(12, r#"
+            local t = _G.t
+            assert(t.car.Position.Y > 504, "the car flies: " .. t.car.Position.Y)
+            assert((t.driver.root.Position - t.car.Position - t.off).Magnitude < 0.05, "its driver rides it")
+            assert(t.car.Occupant == t.driver.h and not t.other.h.Sit, "a taken seat stays its sitter's")
+        "#);
+        run(60, r#"
+            local t = _G.t
+            assert(t.bench.Occupant == t.walker.h, "touching a seat seats: x " .. t.walker.root.Position.X)
+            assert((t.walker.root.Position - t.bench.Position) * Vector3.new(1, 0, 1) == Vector3.zero or
+                ((t.walker.root.Position - t.bench.Position) * Vector3.new(1, 0, 1)).Magnitude < 0.05, "over the seat")
+            t.walker.h:Move(Vector3.zero)
+            t.walker.h.Jump = true
+            t.driver.h.Sit = false
+        "#);
+        run(3, r#"
+            local t = _G.t
+            assert(t.bench.Occupant == nil and t.walker.h.SeatPart == nil and not t.walker.h.Sit, "a jump gets it up")
+            assert(t.walker.states:find("Seated Jumping") and t.walker.root.AssemblyLinearVelocity.Y > 30, t.walker.states)
+            assert(t.car.Occupant == nil and not t.car:FindFirstChild("SeatWeld"), "Sit = false gets it up")
+            assert(t.walker.heard[2][1] == false, "Seated(false)")
+            t.new = Instance.new("Seat")
+            t.new.Size, t.new.Anchored = Vector3.new(4, 1, 4), true
+            t.new.Position, t.new.Parent = Vector3.new(5098, 502.6, 5000), workspace
+            t.late.h:Move(Vector3.xAxis)
+        "#);
+        run(60, r#"
+            local t = _G.t
+            assert(t.new.Occupant == t.late.h, "a seat made in Play seats too")
+            t.late.h.Health = 0
+        "#);
+        run(3, r#"
+            assert(_G.t.new.Occupant == nil and not _G.t.new:FindFirstChild("SeatWeld"), "the dead leave the seat")
+            _G.t.new:Sit(_G.t.other.h)
+        "#);
+        run(3, "assert(_G.t.new.Occupant == _G.t.other.h) _G.t.other.h.Parent:Destroy()");
+        run(3, "assert(_G.t.new.Occupant == nil and not _G.t.new:FindFirstChild('SeatWeld'), 'nor do the destroyed')");
+    }
+
     #[test]
     fn change_state_jumping_makes_an_npc_jump() {
         let mut game = Game::new(None);

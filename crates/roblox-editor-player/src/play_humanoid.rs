@@ -1626,7 +1626,11 @@ impl Game {
 
     /// Where the SeatWeld holds the root: seat · C0 · C1⁻¹.
     pub(super) fn seat_root_xform(&self) -> Option<Xform> {
-        let seat = self.play.as_ref()?.character.as_ref()?.seat?;
+        self.seat_hold(self.play.as_ref()?.character.as_ref()?.seat?)
+    }
+
+    /// Where a seat's SeatWeld holds its sitter's root: seat · C0 · C1⁻¹.
+    pub(super) fn seat_hold(&self, seat: Ref) -> Option<Xform> {
         let xf = roblox_editor_render::scene::xform_of(&self.doc, seat)?;
         let weld = self.doc.find_named(seat, "SeatWeld")?;
         let cf = |k: &str| match self.doc.prop(weld, k) {

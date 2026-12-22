@@ -6322,6 +6322,13 @@ impl Physics {
         }
     }
 
+    /// One more part whose overlaps are heard (a seat that arrived in Play).
+    pub fn hear_touches(&mut self, part: Ref) {
+        if self.touch_parts.as_mut().is_some_and(|set| set.insert(part)) {
+            self.touch_refresh = true;
+        }
+    }
+
     fn register_collider(&mut self, handle: rp::ColliderHandle, part: Ref) {
         self.by_collider.insert(handle, part);
         // Insert into the query broad phase immediately so floor raycasts see
