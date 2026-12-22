@@ -964,6 +964,42 @@ mod pressure_tests {
 }
 
 #[cfg(test)]
+mod settings_tests {
+    use super::*;
+    use roblox_editor_engine::runtime::domains::services;
+
+    /// A guest's VM reads and saves this machine's UserGameSettings exactly
+    /// when its game keeps them, whatever the thread's last session did.
+    #[test]
+    fn a_guest_keeps_its_settings_only_when_its_game_does() {
+        let file = std::env::temp_dir().join(format!("rustudio-guest-ugs-{}.json", std::process::id()));
+        for keep in [true, false] {
+            std::fs::write(&file, r#"{"ReducedMotion": true}"#).unwrap();
+            services::set_test_ugs_settings_file(Some(file.clone()));
+            let mut mirror = Document::new_place();
+            let players = mirror.find_child(mirror.dom.root_ref(), "Players").unwrap();
+            let player = mirror.dom.insert(players, rbx_dom_weak::InstanceBuilder::new("Player").with_name("Guest"));
+            let mut game = Game::new(None);
+            game.fixed_dt = Some(1.0 / 60.0);
+            game.keep_game_settings = keep;
+            services::set_keep_game_settings(!keep);
+            Guest::join(&mut game, mirror, player).unwrap();
+            let read = format!(
+                "local s = UserSettings():GetService('UserGameSettings') assert(s.ReducedMotion == {keep}, tostring(s.ReducedMotion)) s.ReducedMotion = false"
+            );
+            let id = roblox_editor_engine::runtime::security::CORE;
+            assert_eq!(game.run_luau_as(Side::Client, &read, id), None, "keep {keep}");
+            let saved = std::fs::read_to_string(&file).unwrap();
+            assert_eq!(saved.contains("true"), !keep, "keep {keep}: {saved}");
+            game.stop_play(&mut ());
+        }
+        services::set_test_ugs_settings_file(None);
+        services::set_keep_game_settings(false);
+        let _ = std::fs::remove_file(&file);
+    }
+}
+
+#[cfg(test)]
 mod animation_tests {
     use super::*;
 
