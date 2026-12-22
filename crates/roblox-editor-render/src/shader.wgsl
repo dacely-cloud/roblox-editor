@@ -1792,10 +1792,11 @@ fn see_out(c: vec3<f32>, w: f32, a: f32) -> vec4<f32> {
 /// CoatColor): a clear dielectric layer (F0 0.04) over the lit base `c`. Its
 /// Fresnel takes energy from the base, which CoatColor tints; its own
 /// lobe reflects the sky, the sun and local lights. `coat` = row 2 (weight,
-/// roughness, flatten, darkening), `tint` CoatColor (linear).
+/// roughness, flatten, darkening), `tint` CoatColor (linear). `through` is
+/// what the coat lets through, for the light the base gives off itself.
 fn coat_layer(c: vec3<f32>, coat: vec4<f32>, tint: vec3<f32>, n: vec3<f32>, geo_n: vec3<f32>,
               v: vec3<f32>, l: vec3<f32>, world: vec3<f32>, sv: f32, ss: f32, shadow: f32,
-              occ_i: f32, occ_d: f32) -> vec3<f32> {
+              occ_i: f32, occ_d: f32, through: ptr<function, vec3<f32>>) -> vec3<f32> {
     let w = coat.x;
     // CoatFlattenNormal 1: smooth over the normal map.
     let nc = normalize(mix(n, geo_n, coat.z));
@@ -1818,8 +1819,8 @@ fn coat_layer(c: vec3<f32>, coat: vec4<f32>, tint: vec3<f32>, n: vec3<f32>, geo_
         spec += fs * dterm * max(dot(nc, l), 0.0) * shadow * g.sun_color.rgb * g.sun_dir.w * spec_cover * occ_d;
         spec += local_pbr(world, nc, v, rough, vec3<f32>(0.04), 0.0, ss).specular * occ_d;
     }
-    let through = mix(vec3<f32>(1.0), tint, w) * (1.0 - w * fe);
-    return c * through + spec * w;
+    *through = mix(vec3<f32>(1.0), tint, w) * (1.0 - w * fe);
+    return c * *through + spec * w;
 }
 
 @fragment
@@ -2308,6 +2309,8 @@ fn part_shade(in: PartOut) -> vec4<f32> {
         }
     }
     var material_emission = vec3<f32>(0.0);
+    // What a SurfaceAppearance's coat lets through (all, without one).
+    var coat_through = vec3<f32>(1.0);
     // Treat a pending glass map as an unmarked texel. The stock glass
     // textures carry near-zero alpha except at surface imperfections.
     var glass_alpha = clamp(2.0 * alpha - 1.0, 0.0, 1.0);
@@ -2719,7 +2722,7 @@ fn part_shade(in: PartOut) -> vec4<f32> {
             c += env_spec_term + sun_spec;
         }
         if (coat_on) {
-            c = coat_layer(c, look2, look3.rgb, n, geo_n, v, l, in_world, sv, sS, shadow, occ_i, occ_d);
+            c = coat_layer(c, look2, look3.rgb, n, geo_n, v, l, in_world, sv, sS, shadow, occ_i, occ_d, &coat_through);
         }
 //#if PIXEL_PROBE
         let voxel_sun = spec_pred(16u, g.sun_color.w > 0.5) && !spec_pred(32u, g.env_spec.z > 0.5);
@@ -2777,12 +2780,13 @@ fn part_shade(in: PartOut) -> vec4<f32> {
     }
     c += material_emission * base;
     // SurfaceAppearance emission: ColorMap x EmissiveMask x EmissiveTint x
-    // EmissiveStrength, unlit.
+    // EmissiveStrength, unlit; under the coat, which tints all that is seen
+    // through it (CoatColor, devforum 5027583).
     if (mode != 0u && any(pd.emissive > vec3<f32>(0.0))) {
         let margin = 0.5 / vec2<f32>(textureDimensions(emissive_tex));
         let uv = select(in_uv, clamp(in_uv, margin, vec2<f32>(1.0) - margin), pd.decal_clamp);
         let emask = textureSampleGrad(emissive_tex, tex_sampler, uv, udx, udy).r;
-        c += t.rgb * emask * pd.emissive;
+        c += t.rgb * emask * pd.emissive * coat_through;
     }
     // Debug views (ROBLOX_EDITOR_SHADE_DEBUG): world normal, or surface colour.
     if (!SPEC_DEBUG_VIEWS) {
