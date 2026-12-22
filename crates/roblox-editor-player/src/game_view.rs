@@ -1958,7 +1958,7 @@ impl Game {
                         tex_mode: TexMode::Decal, color: dec.color,
                         alpha: ((1.0 - dec.transparency) * ltm_keep).clamp(0.0, 1.0),
                         material: 0.0, material_id: 256, mat_layer: -1,
-                        surfaces: 0, cast_shadow: false, surface_tint: None, surface_look: 0, uvt: PartDraw::NO_UVT,
+                        surfaces: dec.edge_and_turn(), cast_shadow: false, surface_tint: None, surface_look: 0, uvt: dec.uvt(PartDraw::NO_UVT),
                         emissive: emission, reflectance: 0.0,
                         ..d
                     });
@@ -2005,7 +2005,7 @@ impl Game {
                         tex_mode: TexMode::Decal, color: dec.color,
                         alpha: ((1.0 - dec.transparency) * if dec.base_surface { d.alpha } else { ltm_keep }).clamp(0.0, 1.0),
                         material: 0.0, material_id: 256, mat_layer: -1,
-                        surfaces: 0, cast_shadow: false, surface_tint: None, surface_look: 0, uvt,
+                        surfaces: dec.edge_and_turn(), cast_shadow: false, surface_tint: None, surface_look: 0, uvt: dec.uvt(uvt),
                         emissive: emission, reflectance: 0.0,
                         ..d
                     });
@@ -2153,7 +2153,7 @@ impl Game {
                         tex_mode: TexMode::Decal, color: dec.color,
                         alpha: ((1.0 - dec.transparency) * if dec.base_surface { d.alpha } else { ltm_keep }).clamp(0.0, 1.0),
                         material: 0.0, material_id: 256, mat_layer: -1,
-                        surfaces: 0, cast_shadow: false, surface_tint: None, surface_look: 0, uvt,
+                        surfaces: dec.edge_and_turn(), cast_shadow: false, surface_tint: None, surface_look: 0, uvt: dec.uvt(uvt),
                         emissive: emission, reflectance: 0.0,
                         ..d
                     });
@@ -2220,10 +2220,10 @@ impl Game {
                     custom_mesh: Some(index),
                     texture: Some(decal_texture),
                     tex_mode: TexMode::Decal,
-                    uvt,
+                    uvt: dec.uvt(uvt),
                     emissive: emission,
                     tex_albedo: 1.0,
-                    surfaces: 0,
+                    surfaces: dec.edge_and_turn(),
                     material_id: if sp.draw.material == 2.0 { sp.draw.material_id } else { 256 },
                     mat_layer: -1,
                     surface_tint: None,

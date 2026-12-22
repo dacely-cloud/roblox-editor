@@ -1029,18 +1029,35 @@ fn part_out(v: PartIn) -> PartOut {
         uv_out = v.uv * v.uvt.x + v.uvt.yz;
     }
 
+    // A Decal / Texture (mode 2) has no legacy surfaces: their bits say
+    // whether the image ends at its edges and how far it is turned about its
+    // middle, clockwise (scene.rs DecalDesc::edge_and_turn).
+    let mode = u32(v.extra.w + 0.5) & 0xFu;
+    var packed = u32(v.extra.y + 0.5) & 0x7FFFFu;
+    var decal_clamp = 0u;
+    var turned = false;
+    if (mode == 2u) {
+        decal_clamp = (packed >> 1u) & 1u;
+        let turn = f32(packed >> 2u) * (6.28318530718 / 131072.0);
+        packed = packed & 1u;
+        if (turn != 0.0) {
+            turned = true;
+            let c = cos(turn);
+            let s = sin(turn);
+            let at = uv_out - vec2<f32>(0.5);
+            uv_out = vec2<f32>(c * at.x + s * at.y, c * at.y - s * at.x) + vec2<f32>(0.5);
+        }
+    }
+
     let half = v.size.xyz * 0.5;
     let corner = local + half;
     let code = u32(v.extra.x + 0.5) & 0x1FFFu;
-    let packed = u32(v.extra.y + 0.5) & 0x7FFFFu;
     let refl = clamp(v.extra.z, 0.0, 1.0);
     let refl_u7 = u32(refl * 127.0 + 0.5) & 127u;
-    let mode = u32(v.extra.w + 0.5) & 0xFu;
     let oblique = select(0u, 1u, v.projection.x == -99.0);
     let tint_on = select(0u, 1u, v.tint.w > 0.5);
     // tint.w = 1 + the SurfaceAppearance look slot.
     let look = select(0u, u32(v.tint.w - 0.5) & 255u, v.tint.w > 0.5);
-    let decal_clamp = select(0u, 1u, mode == 2u && all(abs(v.uvt - vec4<f32>(1.0, 1.0, 0.0, 0.0)) < vec4<f32>(1e-4)));
     let flags_u7 = mode | (has_vtint << 4u) | (tint_on << 5u) | (oblique << 6u);
     let em = max(v.emissive.xyz, vec3<f32>(0.0));
     let em_max = max(em.x, max(em.y, em.z));
@@ -1076,8 +1093,9 @@ fn part_out(v: PartIn) -> PartOut {
     // The tangent turns and stretches with the part like a position does
     // (unit box × size, then the rotation); a texture tiled backwards
     // (negative uv scale) mirrors U or V. Projected meshes take their UVs
-    // from the position, not the mesh: none.
-    if (v.tangent.w != 0.0 && !projected_mesh) {
+    // from the position, not the mesh: none; nor a turned decal, whose U
+    // runs another way than the mesh's.
+    if (v.tangent.w != 0.0 && !projected_mesh && !turned) {
         let tl = v.tangent.xyz * v.size.xyz;
         let flip = select(1.0, -1.0, v.uvt.x < 0.0);
         let hand = sign(v.tangent.w) * flip * select(1.0, -1.0, v.uvt.y < 0.0);

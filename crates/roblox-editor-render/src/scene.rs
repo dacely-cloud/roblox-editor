@@ -102,6 +102,36 @@ pub struct DecalDesc {
     pub emission: Option<(String, [f32; 3])>,
     /// Texture tiling: studs per tile (u, v) and offset studs (u, v).
     pub tiling: Option<[f32; 4]>,
+    /// UVScale (x, y) and UVOffset (x, y), applied to the image coordinates
+    /// after the tiling.
+    pub uv: [f32; 4],
+    /// Rotation, degrees clockwise.
+    pub rotation: f32,
+}
+
+impl DecalDesc {
+    /// UVScale (1, 1), UVOffset (0, 0).
+    pub const PLAIN_UV: [f32; 4] = [1.0, 1.0, 0.0, 0.0];
+
+    /// The part shader's uv scale and offset for this image, over `tiles`
+    /// (the uv scale and offset its tiling gives on the face).
+    pub fn uvt(&self, tiles: [f32; 4]) -> [f32; 4] {
+        if self.uv == Self::PLAIN_UV {
+            return tiles;
+        }
+        let [su, sv, ou, ov] = self.uv;
+        [tiles[0] * su, tiles[1] * sv, tiles[2] * su + ou, tiles[3] * sv + ov]
+    }
+
+    /// What `PartDraw::surfaces` carries for a decal draw: bit 0, the image
+    /// ends at its edges (a Decal; a Texture repeats), and above it the
+    /// rotation in 1 / 131072 turns (shader.wgsl part_out).
+    pub fn edge_and_turn(&self) -> u32 {
+        const STEPS: f32 = 131072.0;
+        let turn = (self.rotation / 360.0).rem_euclid(1.0);
+        let steps = if turn.is_finite() { (turn * STEPS).round() as u32 % STEPS as u32 } else { 0 };
+        u32::from(self.tiling.is_none()) | steps << 1
+    }
 }
 
 /// A SurfaceAppearance saved with a TexturePack (newer Studio packs its maps
@@ -351,21 +381,39 @@ fn surface_details(
                         f32_of(doc.prop(*c, "OffsetStudsV")).unwrap_or(0.0),
                     ]
                 });
-                decals.push(DecalDesc {
+                let xy = |name: &str, plain: f32| match doc.prop(*c, name) {
+                    Some(Variant::Vector2(v)) => [v.x, v.y],
+                    _ => [plain, plain],
+                };
+                let ([su, sv], [ou, ov]) = (xy("UVScale", 1.0), xy("UVOffset", 0.0));
+                let z = match doc.prop(*c, "ZIndex") {
+                    Some(Variant::Int32(z)) => z,
+                    _ => 1,
+                };
+                let own = f32_of(doc.prop(*c, "Transparency")).unwrap_or(0.0);
+                let local = f32_of(doc.prop(*c, "LocalTransparencyModifier")).unwrap_or(0.0);
+                decals.push((z, DecalDesc {
                     face: enum_u32(doc.prop(*c, "Face")).unwrap_or(5),
                     id,
                     color: tint,
-                    transparency: f32_of(doc.prop(*c, "Transparency")).unwrap_or(0.0),
+                    // (the local modifier as on a part: 0 leaves the decal's
+                    // own Transparency, 1 hides it)
+                    transparency: 1.0 - (1.0 - own) * (1.0 - local),
                     base_surface: false,
                     maps: data_maps(doc, *c),
                     emission: map_emission(doc, *c),
                     tiling,
-                });
+                    uv: [su, sv, ou, ov],
+                    rotation: f32_of(doc.prop(*c, "Rotation")).unwrap_or(0.0),
+                }));
             }
             _ => {}
         }
     }
-    (texture, decals)
+    // Lower ZIndex first (stable: equal ones in tree order); draws at one
+    // distance keep this order.
+    decals.sort_by_key(|(z, _)| *z);
+    (texture, decals.into_iter().map(|(_, d)| d).collect())
 }
 
 /// Shirt / Pants templates (and the T-shirt graphic) on the part's character model.
@@ -2715,6 +2763,8 @@ fn scene_part_same_visual(a: &ScenePart, b: &ScenePart) -> bool {
             && da.transparency == db.transparency
             && da.base_surface == db.base_surface
             && da.tiling == db.tiling
+            && da.uv == db.uv
+            && da.rotation == db.rotation
     })
 }
 
@@ -2963,6 +3013,8 @@ fn part_draw_with_ctx(
                 maps: None,
                 emission: None,
                 tiling: Some([studs, studs, 0.0, 0.0]),
+                uv: DecalDesc::PLAIN_UV,
+                rotation: 0.0,
             });
         }
     }
@@ -2978,6 +3030,8 @@ fn part_draw_with_ctx(
             maps: None,
             emission: None,
             tiling: None,
+            uv: DecalDesc::PLAIN_UV,
+            rotation: 0.0,
         });
     }
     let mut mesh_asset = if class == "MeshPart" {
@@ -3777,6 +3831,31 @@ mod tests {
             .with_property("TopSurface", rbx_dom_weak::types::Enum::from_u32(0))
             .with_property("BottomSurface", rbx_dom_weak::types::Enum::from_u32(0)));
         assert_eq!(surfaces_of(doc.dom.get_by_ref(smooth).unwrap()), 0);
+    }
+
+    #[test]
+    fn decals_follow_zindex_uv_rotation_and_the_local_modifier() {
+        let mut doc = Document::new_place();
+        let root = doc.default_parent();
+        let part = doc.insert(root, InstanceBuilder::new("Part"));
+        let image = |class: &str, id: &str, z: i32| InstanceBuilder::new(class)
+            .with_property("Texture", format!("rbxassetid://{id}").as_str())
+            .with_property("ZIndex", z);
+        let v2 = rbx_dom_weak::types::Vector2::new;
+        doc.insert(part, image("Decal", "3", 7).with_property("Transparency", 0.5f32)
+            .with_property("LocalTransparencyModifier", 0.5f32));
+        doc.insert(part, image("Decal", "1", -2).with_property("Rotation", -90.0f32));
+        doc.insert(part, image("Texture", "2", 1).with_property("UVScale", v2(2.0, 3.0))
+            .with_property("UVOffset", v2(0.25, -0.5)));
+        doc.insert(part, image("Decal", "4", 7));
+        let (_, decals) = surface_details(&doc, doc.dom.get_by_ref(part).unwrap());
+        let ids: Vec<&str> = decals.iter().map(|d| d.id.trim_start_matches("rbxassetid://")).collect();
+        assert_eq!(ids, ["1", "2", "3", "4"], "lower ZIndex first, equal ones in tree order");
+        assert_eq!(decals[0].edge_and_turn(), 1 | (131072 * 3 / 4) << 1, "a Decal ends at its edges; -90 is 270");
+        assert_eq!(decals[1].edge_and_turn(), 0, "a Texture repeats");
+        assert_eq!(decals[1].uvt([4.0, 5.0, 0.5, 0.5]), [8.0, 15.0, 1.25, 1.0]);
+        assert_eq!(decals[2].uvt(crate::render::PartDraw::NO_UVT), crate::render::PartDraw::NO_UVT);
+        assert_eq!(decals[2].transparency, 0.75);
     }
 
     #[test]
