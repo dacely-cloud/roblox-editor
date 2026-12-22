@@ -33,6 +33,7 @@ export async function checkControl(call, evaluate, command, origin) {
   const done = async (action, expected) => {
     const result = await act(action);
     assert.ok(result.ok && result.ended === 'done' && result.say.includes(expected), JSON.stringify(result));
+    return result;
   };
   const printed = async text => assert.ok(
     (await evaluate('window.output.map(([, text]) => text).join("|")')).includes(text), `The game never printed ${text}`);
@@ -45,7 +46,10 @@ export async function checkControl(call, evaluate, command, origin) {
   assert.ok(!(await observe()).items.some(item => /password/i.test(item.name)), 'A password field must not be offered');
   // A ref stays good while the game runs on and collects its garbage.
   for (let i = 0; i < 20; i++) { await observe(); await pause(150); }
-  await done({act: 'use', ref: chest}, 'Used');
+  const opened = await done({act: 'use', ref: chest}, 'Used');
+  assert.match(opened.say, /Lamp started to glow/, 'An act must say what it changed in the world');
+  assert.doesNotMatch(opened.say, /Lift/, 'What moves by itself is not the result of an act');
+  await done({act: 'move-to', ref: chest, to: [0, 0, 0]}, 'Already next to Open Chest');
   await printed('chest opened');
   await done({act: 'press', ref: await find('Start round')}, 'Round started');
   await done({act: 'type', ref: await find('Hero'), text: 'Bob'}, 'Bob');
@@ -73,6 +77,17 @@ export async function checkControl(call, evaluate, command, origin) {
     await call('Input.dispatchKeyEvent', {type, key: 'a', code: 'KeyA', windowsVirtualKeyCode: 65});
   assert.equal((await evaluate('walk')).ended, 'takeover');
   assert.equal(await evaluate('takeovers'), 1);
+  // Nothing the host sends may answer a purchase window, not even the click that opened it.
+  const offer = await find('Gems');
+  await act({act: 'press', ref: offer});
+  await pause(300);
+  const waiting = await observe();
+  assert.match(waiting.state, /purchase window is open/);
+  assert.ok(!waiting.items.some(item => item.name === 'Buy'), 'The purchase button must not be offered');
+  for (const action of [{act: 'press', ref: offer}, {act: 'jump'}, {act: 'use', ref: chest}])
+    assert.equal((await act(action)).ok, false);
+  await pause(300);
+  assert.equal(await evaluate(`window.output.filter(([, text]) => text.includes('bought')).length`), 0, 'The host confirmed a purchase');
   await command('stop', 'stopped');
-  console.log('The host opened a chest, pressed a button, typed a name, halted a walk and gave way to a key press.');
+  console.log('The host opened a chest, pressed a button, typed a name, halted a walk, gave way to a key press and left a purchase to the person.');
 }

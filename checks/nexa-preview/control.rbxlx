@@ -13,13 +13,21 @@ end
 part("Ground", Vector3.new(400, 1, 400), Vector3.new(0, -0.5, 0))
 part("Wall", Vector3.new(30, 12, 2), Vector3.new(0, 6, -14))
 local chest = part("Chest", Vector3.new(4, 3, 3), Vector3.new(0, 1.5, -24))
+local lamp = part("Lamp", Vector3.new(2, 2, 2), Vector3.new(4, 8, -24))
 part("Far Tower", Vector3.new(8, 40, 8), Vector3.new(150, 20, 0))
 local prompt = Instance.new("ProximityPrompt")
 prompt.ActionText = "Open"
 prompt.ObjectText = "Chest"
 prompt.HoldDuration = 0.3
 prompt.Parent = chest
-prompt.Triggered:Connect(function() print("chest opened") end)
+prompt.Triggered:Connect(function()
+  print("chest opened")
+  lamp.Material = Enum.Material.Neon
+end)
+local lift = part("Lift", Vector3.new(4, 1, 4), Vector3.new(12, 6, -24))
+task.spawn(function()
+  while true do lift.Position = Vector3.new(12, 6 + 3 * math.sin(3 * time()), -24) task.wait() end
+end)
 ]]></ProtectedString></Properties></Item></Item>
 <Item class="StarterGui" referent="sg"><Properties><string name="Name">StarterGui</string></Properties>
 <Item class="LocalScript" referent="screen"><Properties><string name="Name">Screen</string><ProtectedString name="Source"><![CDATA[
@@ -40,6 +48,19 @@ local box = field("TextBox", "Hero", 140, "")
 box.PlaceholderText = "Hero name"
 box.FocusLost:Connect(function(enter) print("hero=" .. box.Text .. " enter=" .. tostring(enter)) end)
 field("TextBox", "Password", 200, "").PlaceholderText = "Password"
+-- Shaped like the window Roblox opens for a purchase. It opens the moment a button goes
+-- down, right under the pointer, where a careless click would confirm it.
+local offer = field("TextButton", "Offer", 260, "Gems")
+offer.MouseButton1Down:Connect(function()
+  local window = Instance.new("ScreenGui")
+  window.Name = "PurchasePrompt"
+  window.DisplayOrder = 1000
+  local buy = field("TextButton", "Buy", 240, "Buy")
+  buy.Size = UDim2.fromOffset(220, 90)
+  buy.Parent = window
+  buy.Activated:Connect(function() print("bought") end)
+  window.Parent = gui.Parent
+end)
 print("control ready")
 ]]></ProtectedString></Properties></Item></Item>
 </roblox>

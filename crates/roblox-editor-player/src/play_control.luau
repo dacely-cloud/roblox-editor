@@ -126,6 +126,28 @@ local function nameOf(thing)
 	return clean(thing.Name, 100)
 end
 
+-- The name a person would give a part: its own, or that of the named thing it belongs to.
+local function titleOf(part)
+	local above = part.Parent
+	if generic[part.Name] and above and above:IsA("Model") and above ~= workspace and not generic[above.Name] then return nameOf(above) end
+	return nameOf(part)
+end
+
+-- Which way the view faces, clockwise from north (-Z).
+local function heading()
+	local look = workspace.CurrentCamera.CFrame.LookVector
+	return math.round(math.deg(math.atan2(look.X, -look.Z))) % 360
+end
+
+local function floorUnder(root)
+	local rules = RaycastParams.new()
+	rules.FilterType = Enum.RaycastFilterType.Exclude
+	rules.FilterDescendantsInstances = { player.Character }
+	rules.RespectCanCollide = true
+	local hit = workspace:Raycast(root.Position, Vector3.new(0, -8, 0), rules)
+	return hit and hit.Instance
+end
+
 ---------------------------------------------------------------- the interface on screen
 
 local function shown(object)
@@ -172,6 +194,22 @@ local function labelOf(object)
 	return if #texts > 0 then clean(table.concat(texts, ", "), 80) else clean(object.Name, 80)
 end
 
+-- The windows Roblox itself opens over a game. Their buttons spend Robux or change the
+-- person's account, so only the person presses them. They are never listed, and no input
+-- leaves this script while one is open.
+local ROBLOX_WINDOWS = { PurchasePrompt = "purchase", InExperienceShop = "purchase", RobloxSubscriptionPurchaseOverlay = "subscription",
+	CancelSubscriptionApp = "subscription", GroupJoinPrompt = "group", EventRsvpPrompt = "event", GameInvite = "invite",
+	ExperienceNotificationPrompt = "notification" }
+
+local function robloxWindow()
+	local gui = player:FindFirstChildOfClass("PlayerGui")
+	for _, screen in if gui then gui:GetChildren() else {} do
+		local kind = ROBLOX_WINDOWS[screen.Name]
+		if kind and screen:IsA("ScreenGui") and screen.Enabled then return kind, screen end
+	end
+	return nil
+end
+
 local function interface()
 	local buttons, texts, visited = {}, {}, 0
 	local gui = player:FindFirstChildOfClass("PlayerGui")
@@ -205,7 +243,7 @@ local function interface()
 		for _, child in object:GetChildren() do visit(child, inside) end
 	end
 	for _, screen in gui:GetChildren() do
-		if screen:IsA("ScreenGui") and screen.Enabled and screen.Name ~= "ProximityPrompts" and screen.Name ~= "TouchGui" then visit(screen, false) end
+		if screen:IsA("ScreenGui") and screen.Enabled and screen.Name ~= "ProximityPrompts" and screen.Name ~= "TouchGui" and not ROBLOX_WINDOWS[screen.Name] then visit(screen, false) end
 	end
 	table.sort(texts, function(a, b) return a.size > b.size end)
 	for _, text in texts do text.size = nil end
@@ -306,12 +344,25 @@ local function describe()
 		local p = root.Position
 		table.insert(parts, `health {math.round(humanoid.Health)}/{math.round(humanoid.MaxHealth)}`)
 		table.insert(parts, `at {math.round(p.X)} {math.round(p.Y)} {math.round(p.Z)}`)
-		if humanoid.Sit then table.insert(parts, "sitting")
-		elseif humanoid.FloorMaterial == Enum.Material.Air then table.insert(parts, "in the air") end
+		table.insert(parts, `facing {heading()} degrees`)
+		if humanoid.Sit then table.insert(parts, `sitting{if humanoid.SeatPart then " on " .. titleOf(humanoid.SeatPart) else ""}; moving away or jumping gets up`)
+		elseif humanoid.FloorMaterial == Enum.Material.Air then table.insert(parts, "in the air")
+		else
+			local floor = floorUnder(root)
+			table.insert(parts, if floor then "standing on " .. titleOf(floor) else "standing")
+		end
 	elseif player.Character and player.Character:FindFirstChildOfClass("Humanoid") then
 		table.insert(parts, "the character is dead and will respawn")
 	else
 		table.insert(parts, if Players.CharacterAutoLoads then "the character has not entered yet" else "no character")
+	end
+	local window, screen = robloxWindow()
+	if window then
+		local words = {}
+		for _, label in screen:GetDescendants() do
+			if label:IsA("TextLabel") and label.Visible and #words < 3 then table.insert(words, clean(label.Text, 120)) end
+		end
+		table.insert(parts, 1, `Roblox's own {window} window is open and waits for the person: "{table.concat(words, " ")}"`)
 	end
 	local list, held = tools()
 	if held then table.insert(parts, "holding " .. clean(held.Name, 40)) end
@@ -361,9 +412,30 @@ local function fail(words)
 	error({ words = words }, 0)
 end
 
--- Holds this input for one frame and returns the seconds that passed.
+local pressing = false
+local STANDSTILL = 5
+
+-- Holds this input for one frame and returns the seconds that passed in the game. On a
+-- busy device the game's clock runs slower than the wall's, and a key held by the wall's
+-- clock would be let go before a prompt has seen it long enough.
 local function frame(input)
-	return coroutine.yield(input or {})
+	input = input or {}
+	if (pressing or input.button or input.keys or input.wheel or input.text) and robloxWindow() then
+		-- Let go away from the window, so that a button held down cannot press what just opened.
+		if pressing then coroutine.yield({ point = { -50, -50 }, button = true }) end
+		pressing = false
+		fail("Not possible right now.")
+	end
+	pressing = input.button == true
+	local from, waited = time(), 0
+	waited += coroutine.yield(input)
+	-- Text and wheel turns count once; only what is held goes on until the game has seen it.
+	local held = { keys = input.keys, point = input.point, button = input.button }
+	while time() == from do
+		if waited > STANDSTILL then fail("The game stands still.") end
+		waited += coroutine.yield(held)
+	end
+	return time() - from
 end
 
 local function rest(seconds, input)
@@ -606,12 +678,74 @@ local function leapOnto(thing)
 	end
 end
 
+---------------------------------------------------------------- the world before and after
+
+local WORLD_REACH, WORLD_PARTS = 90, 1500
+local LIGHTS = { "PointLight", "SpotLight", "SurfaceLight", "Fire", "ParticleEmitter" }
+
+local function lit(part)
+	for _, class in LIGHTS do
+		local light = part:FindFirstChildOfClass(class)
+		if light then return light.Enabled end
+	end
+	return nil
+end
+
+-- How the parts around the player look right now.
+local function surroundings()
+	local parts, count = {}, 0
+	local root = body()
+	if not root then return parts end
+	local character = player.Character
+	for _, part in workspace:GetPartBoundsInRadius(root.Position, WORLD_REACH) do
+		if count >= WORLD_PARTS then break end
+		if part ~= workspace.Terrain and not part:IsDescendantOf(character) then
+			count += 1
+			parts[part] = { title = titleOf(part), color = part.BrickColor.Name, material = part.Material.Name, clear = part.Transparency,
+				solid = part.CanCollide, at = part.Position, turn = part.CFrame.LookVector, lit = lit(part) }
+		end
+	end
+	return parts
+end
+
+-- How many acts already saw a part move or change by itself.
+local habits = setmetatable({}, { __mode = "k" })
+local HABIT = 3
+local watch = { old = {}, restless = {}, fresh = {} }
+
+local function sameLook(a, b)
+	return (a.at - b.at).Magnitude < 0.01 and a.turn:Dot(b.turn) > 0.9999 and a.color == b.color and a.material == b.material
+		and a.clear == b.clear and a.lit == b.lit and a.solid == b.solid
+end
+
+-- Called when an act is about to have its effect: whatever changed until now did so by itself.
+local function markRestless()
+	for part, is in surroundings() do
+		local was = watch.old[part]
+		if not was then watch.old[part] = is
+		elseif not sameLook(was, is) and not watch.restless[part] then
+			watch.restless[part] = true
+			habits[part] = (habits[part] or 0) + 1
+		end
+	end
+end
+
+local function watchWorld()
+	if watch.added then watch.added:Disconnect() end
+	watch = { old = surroundings(), restless = {}, fresh = {}, frames = 0 }
+	local fresh = watch.fresh
+	watch.added = workspace.DescendantAdded:Connect(function(thing)
+		if thing:IsA("BasePart") then fresh[thing] = true end
+	end)
+end
+
 ---------------------------------------------------------------- pointer
 
 -- Clicks a point of the view, in the pixels of the player's own window.
 local function click(x, y)
 	frame({ point = { x, y } })
 	frame({ point = { x, y } })
+	markRestless()
 	rest(0.07, { point = { x, y }, button = true })
 	frame({ point = { x, y } })
 	frame({ point = { x, y } })
@@ -686,6 +820,45 @@ end
 
 ---------------------------------------------------------------- what an act changed
 
+-- What happened to the world since `watchWorld`, without what was moving or changing by itself.
+local function worldChanges()
+	local old, restless, fresh = watch.old, watch.restless, watch.fresh
+	local now, list, told = surroundings(), {}, {}
+	local root = body()
+	if not root then return list end
+	local function tell(title, words)
+		local line = title .. " " .. words
+		if #list < 4 and not told[line] then
+			told[line] = true
+			table.insert(list, line)
+		end
+	end
+	for part, was in old do
+		if restless[part] or (habits[part] or 0) >= HABIT then continue end
+		local is = now[part]
+		if not is then
+			if not part:IsDescendantOf(workspace) then tell(was.title, "is gone") end
+			continue
+		end
+		if is.clear >= 0.95 and was.clear < 0.95 then tell(was.title, "became invisible")
+		elseif was.clear >= 0.95 and is.clear < 0.95 then tell(is.title, "became visible") end
+		if is.lit ~= was.lit and is.lit ~= nil then tell(was.title, if is.lit then "lit up" else "went out") end
+		if is.color ~= was.color then tell(was.title, `changed colour from {string.lower(was.color)} to {string.lower(is.color)}`) end
+		if is.material ~= was.material then tell(was.title, if is.material == "Neon" then "started to glow" elseif was.material == "Neon" then "stopped glowing" else `changed from {was.material} to {is.material}`) end
+		local moved = is.at - was.at
+		if moved.Magnitude > 0.4 then
+			local up = math.abs(moved.Y) > flat(moved).Magnitude
+			tell(was.title, `moved {string.format("%.1f", moved.Magnitude)} studs{if up then if moved.Y > 0 then " up" else " down" else ""}`)
+		elseif is.turn:Dot(was.turn) < 0.985 then tell(was.title, "turned") end
+		if is.solid ~= was.solid then tell(was.title, if is.solid then "is solid now" else "can be walked through now") end
+	end
+	for part, is in now do
+		-- Walking brings other parts into reach. Only what was not in the game before has appeared.
+		if not old[part] and is.clear < 0.95 and fresh[part] then tell(is.title, "appeared") end
+	end
+	return list
+end
+
 local function snapshot()
 	local values, bag = {}, {}
 	for _, stat in stats() do values[stat[1]] = stat[2] end
@@ -702,6 +875,8 @@ end
 
 local function changes(before)
 	local after, words = snapshot(), {}
+	local window = robloxWindow()
+	if window then table.insert(words, `Roblox's own {window} window is open; only the person can answer it`) end
 	for name, value in after.values do
 		if before.values[name] ~= value then table.insert(words, `{name} went from {before.values[name] or "nothing"} to {value}`) end
 	end
@@ -730,6 +905,7 @@ local function changes(before)
 			end
 		end
 	end
+	for _, line in worldChanges() do table.insert(words, line) end
 	return if #words > 0 then " " .. string.upper(string.sub(words[1], 1, 1)) .. string.sub(table.concat(words, "; "), 2) .. "." else ""
 end
 
@@ -743,9 +919,29 @@ local function needThing(action)
 	return thing
 end
 
+-- Jumps out of a seat, the way a player does. Says what the character sat on.
+local function getUp()
+	local root, humanoid = alive()
+	if not humanoid.Sit then return nil end
+	local seat, left = humanoid.SeatPart, 2
+	while humanoid.Sit do
+		if left <= 0 then fail("The character cannot get up from its seat.") end
+		left -= frame({ keys = { "Space" } })
+		root, humanoid = alive()
+	end
+	-- Land first: a jump is no place to start walking from.
+	local air = 1.5
+	while air > 0 and humanoid.FloorMaterial == Enum.Material.Air do
+		air -= frame()
+		root, humanoid = alive()
+	end
+	return if seat then titleOf(seat) else "the seat"
+end
+
 -- Runs through a thing that reacts to being touched, such as a coin, a pad or a seat.
 local function walkInto(thing)
 	goNear(thing, 3)
+	markRestless()
 	local function there(root, humanoid)
 		return not thing:IsDescendantOf(workspace) or distanceTo(thing, root) < 1.6 or humanoid.SeatPart == thing
 	end
@@ -753,8 +949,8 @@ local function walkInto(thing)
 end
 
 acts["move-to"] = function(action)
-	alive()
-	if action.to then
+	getUp()
+	if action.to and not action.ref then
 		local goal = Vector3.new(action.to[1], action.to[2], action.to[3])
 		local function arrived(root) return flat(goal - root.Position).Magnitude < 2.5 and math.abs(goal.Y - root.Position.Y) < 8 end
 		if travel(function() return goal end, arrived) then return "Reached that point." end
@@ -765,6 +961,8 @@ acts["move-to"] = function(action)
 	if thing:IsA("BasePart") and not thing.CanCollide then
 		local name = nameOf(thing)
 		if walkInto(thing) then return `Walked through {name}.` end
+	elseif distanceTo(thing, alive()) <= 6 then
+		return `Already next to {nameOf(thing)}.`
 	elseif goNear(thing, 6) then
 		return `Now next to {nameOf(thing)}.`
 	end
@@ -772,6 +970,8 @@ acts["move-to"] = function(action)
 end
 
 acts.jump = function(action)
+	local seat = getUp()
+	if seat and not action.ref then return `Got up from {seat}.` end
 	local root, humanoid = alive()
 	if not action.ref then
 		local waited = 0
@@ -798,6 +998,7 @@ acts.jump = function(action)
 	local thing = needThing(action)
 	reachable(thing)
 	local there = onTop(thing)
+	if there(root, humanoid) then return `Already standing on {nameOf(thing)}.` end
 	local function goal()
 		local frame, size = bounds(thing)
 		return frame.Position + Vector3.new(0, extent(frame, size).Y / 2 + 1, 0)
@@ -823,9 +1024,9 @@ acts.look = function(action)
 		reachable(thing)
 		if turnTo(function() return flat(bounds(thing).Position - alive().Position) end, 0.09) then return `Facing {nameOf(thing)}.` end
 	else
-		local degrees = action.amount or 90
+		local degrees, from = action.amount or 90, heading()
 		local look = CFrame.Angles(0, -math.rad(degrees), 0) * flat(workspace.CurrentCamera.CFrame.LookVector)
-		if turnTo(function() return look end, 0.09) then return `Turned {math.abs(math.round(degrees))} degrees {if degrees > 0 then "right" else "left"}.` end
+		if turnTo(function() return look end, 0.09) then return `Turned {math.abs(math.round(degrees))} degrees {if degrees > 0 then "right" else "left"}, from facing {from} to facing {heading()} degrees.` end
 	end
 	fail("This game controls the camera itself, so it did not turn.")
 end
@@ -845,6 +1046,7 @@ local function usePrompt(prompt)
 			end
 			turnTo(function() return flat(bounds(prompt).Position - alive().Position) end, 0.4)
 			rest(0.2)
+			markRestless()
 			local key = prompt.KeyboardKeyCode.Name
 			local left = prompt.HoldDuration + 0.25
 			while left > 0 and not fired do left -= frame({ keys = { KEYS[key] or key } }) end
@@ -907,6 +1109,11 @@ acts.use = function(action)
 		if not thing:IsA("GuiButton") and not thing:IsA("TextBox") then fail("That is only text on the screen.") end
 		return acts.press(action)
 	end
+	local _, humanoid = alive()
+	if humanoid.Sit then
+		if humanoid.SeatPart and (thing == humanoid.SeatPart or humanoid.SeatPart:IsDescendantOf(thing)) then return `Already sitting on {nameOf(thing)}.`, true end
+		if thing ~= holding then getUp() end
+	end
 	local target = thing ~= holding and holding and thing:IsA("Model") and thing:FindFirstChildOfClass("Humanoid") and thing
 	if target then
 		if not goNear(target, 5) then fail(`Could not get close to {nameOf(target)}.`) end
@@ -929,19 +1136,19 @@ acts.use = function(action)
 		end) or places[1]
 		click(at.X + inset.X, at.Y + inset.Y)
 		connection:Disconnect()
-		if fired then return if target then `Used {thing.Name} on {nameOf(target)}.` else `Used {thing.Name}.` end
+		if fired then return if target then `Used {thing.Name} on {nameOf(target)}.` else `Used {thing.Name}.`, target == nil end
 		fail(`{thing.Name} did not react.`)
 	end
 	if thing:IsA("ProximityPrompt") then return usePrompt(thing) end
 	if thing:IsA("ClickDetector") then return useDetector(thing) end
 	if thing:IsA("Tool") then
-		if thing.Parent == player:FindFirstChildOfClass("Backpack") then return acts.equip(action) end
+		if thing.Parent == player:FindFirstChildOfClass("Backpack") then return acts.equip(action), true end
 		steer(function() return bounds(thing).Position end, function() return thing.Parent == player.Character or thing:IsDescendantOf(player) end, false)
 		if thing:IsDescendantOf(workspace) and thing.Parent ~= player.Character then
 			goNear(thing, 3)
 			steer(function() return bounds(thing).Position end, function() return thing.Parent == player.Character or thing:IsDescendantOf(player) end, false)
 		end
-		if thing.Parent == player.Character or thing:IsDescendantOf(player) then return `Picked up {thing.Name}.` end
+		if thing.Parent == player.Character or thing:IsDescendantOf(player) then return `Picked up {thing.Name}.`, true end
 		fail(`Could not pick up {thing.Name}.`)
 	end
 	local prompt = thing:FindFirstChildWhichIsA("ProximityPrompt", true)
@@ -950,6 +1157,14 @@ acts.use = function(action)
 	if detector then return useDetector(detector) end
 	-- Doors, coins and pads react to being touched.
 	local name = nameOf(thing)
+	if (thing:IsA("Seat") or thing:IsA("VehicleSeat")) and onTop(thing)(alive()) then
+		-- A seat only takes someone who comes to it. Step off first.
+		local off, start, left = flat(workspace.CurrentCamera.CFrame.LookVector) * 20, alive().Position, 2
+		steer(function() return start + off end, function(root)
+			left -= 1 / 60
+			return left <= 0 or flat(root.Position - start).Magnitude > 7
+		end, false)
+	end
 	if not walkInto(thing) then fail(`Could not reach {name}.`) end
 	local _, humanoid = body()
 	if thing:IsA("Seat") or thing:IsA("VehicleSeat") then
@@ -961,8 +1176,8 @@ acts.use = function(action)
 		end
 		if not (humanoid and humanoid.Sit) then fail(`Touched {name}, but the character did not sit down.`) end
 	end
-	if humanoid and humanoid.Sit then return `Now sitting on {name}.` end
-	return `Walked into {name}; it has nothing to press.`
+	if humanoid and humanoid.Sit then return `Now sitting on {name}.`, true end
+	return `Walked into {name}.`, not thing:IsDescendantOf(workspace)
 end
 
 local slots = setmetatable({}, { __mode = "k" })
@@ -1030,14 +1245,32 @@ local function awaitCharacter()
 		waited += frame()
 	end
 	before = snapshot()
+	watchWorld()
+end
+
+-- Waits for the answer of the game to an act, and says what is different then.
+-- `plain` acts say themselves whether they worked; a click or a key only shows by what changes.
+local function effect(act, plain)
+	-- The server needs a moment to answer what the act set off.
+	if act ~= "look" and act ~= "move-to" then rest(0.45) end
+	local seen = changes(before)
+	if plain or (act ~= "press" and act ~= "use") then return seen end
+	local left = 0.8
+	while seen == "" and left > 0 do
+		rest(0.15)
+		left -= 0.15
+		seen = changes(before)
+	end
+	return if seen == "" then " No change is visible on the screen or near the player." else seen
 end
 
 local function begin(action)
 	local act = acts[action.act]
 	if not act then return { done = true, ok = false, say = "The game cannot do that." } end
 	before = snapshot()
+	watchWorld()
 	running = coroutine.create(function()
-		local ok, words = pcall(function()
+		local ok, words, plain = pcall(function()
 			if action.act ~= "press" and action.act ~= "type" then awaitCharacter() end
 			return act(action)
 		end)
@@ -1045,23 +1278,25 @@ local function begin(action)
 			if type(words) ~= "table" then error(words, 0) end
 			return { done = true, ok = false, say = words.words .. changes(before) }
 		end
-		-- The server needs a moment to answer what the act set off.
-		if action.act ~= "look" and action.act ~= "move-to" then rest(0.45) end
-		local seen = changes(before)
-		if seen == "" and action.act == "press" then seen = " Nothing visible changed." end
-		return { done = true, ok = true, say = words .. seen }
+		return { done = true, ok = true, say = words .. effect(action.act, plain) }
 	end)
 	return {}
 end
 
 local function step(dt)
 	if not running then return { done = true, ok = false, say = "Nothing is running." } end
+	-- Nothing an act does shows this early. What moves now moves by itself.
+	watch.frames += 1
+	if watch.frames == 4 then markRestless() end
 	local ok, out = coroutine.resume(running, dt)
 	if not ok then
 		running = nil
 		return { done = true, ok = false, say = "The game stopped this: " .. clean(out, 160) }
 	end
-	if out.done then running = nil end
+	if out.done then
+		running = nil
+		if watch.added then watch.added:Disconnect() end
+	end
 	return out
 end
 
