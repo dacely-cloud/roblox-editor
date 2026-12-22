@@ -1,6 +1,7 @@
 //! Native networked Play. A host slot keeps the filtered replica and runs
 //! character physics. The peer runs the actual client VM and viewport.
 //! The transport is opt-in. Local Play never creates a socket or codec.
+use super::guest_character as character;
 use super::*;
 use crate::play_link::{Link, Listener};
 use roblox_editor_engine::anim_replicate::{collect_client_tracks, ClientTrackSnap, SLOTS};
@@ -20,16 +21,35 @@ mod sync;
 mod streams;
 #[path = "play_network_simulation.rs"]
 mod simulation;
+#[path = "play_network_sounds.rs"]
+mod sounds;
 #[path = "play_wire.rs"]
-mod wire;
+pub(super) mod wire;
 use wire::{decode, encode, Call, CallKind, Motion, ToHost, Update};
 
 pub(crate) enum Network {
-    Host(Listener, Vec<Peer>),
+    Host(Accept, Vec<Peer>),
     Guest(Guest),
 }
 
+/// Where a host's guests come from.
+pub(crate) enum Accept {
+    Quic(Listener),
+    /// This process's own player, once.
+    Local(std::cell::Cell<Option<Link>>),
+}
+
+impl Accept {
+    fn accept(&self) -> Option<Link> {
+        match self {
+            Accept::Quic(l) => l.accept(),
+            Accept::Local(l) => l.take(),
+        }
+    }
+}
+
 pub(crate) struct Peer {
+    character: character::Host,
     simulation: simulation::Host,
     next_ping: f64,
     id: u64,
@@ -41,6 +61,8 @@ pub(crate) struct Peer {
     joined: bool,
     invokes: HashSet<u64>,
     streams: Vec<(u64, Arc<AtomicBool>)>,
+    /// It was told that it is kicked.
+    kicked: bool,
 }
 
 pub(crate) struct Guest {
@@ -73,24 +95,26 @@ impl Network {
             .map_err(|e| format!("Create a new Play invite file: {e}"))?;
         writeln!(file, "{}", listener.invite()).map_err(|e| e.to_string())?;
         eprintln!("Play server listening on {}", listener.addr());
-        Ok(Self::Host(listener, Vec::new()))
+        Ok(Self::Host(Accept::Quic(listener), Vec::new()))
+    }
+
+    #[cfg(test)]
+    pub fn addr(&self) -> Option<SocketAddr> {
+        match self {
+            Network::Host(Accept::Quic(l), _) => Some(l.addr()),
+            _ => None,
+        }
     }
 
     pub fn connect(addr: SocketAddr, invite: &str) -> Result<Self, String> {
-        let link = Link::connect(addr, invite.trim())?;
-        Ok(Self::Guest(Guest {
-            simulation: Default::default(),
-            link,
-            bodies: Default::default(),
-            movement: None,
-            terrain: Default::default(),
-            tracks: None,
-            targets: Default::default(),
-            camera_subject: None,
-            memory_check_at: 0.0,
-            low_memory: false,
-            streams: streams::Requests::default(),
-        }))
+        Ok(Self::Guest(Guest::new(Link::connect(addr, invite.trim())?)))
+    }
+
+    /// A server for this process's own player, and that player's client: each
+    /// runs on its own thread.
+    pub fn local() -> (Self, Guest) {
+        let (a, b) = Link::pair();
+        (Self::Host(Accept::Local(std::cell::Cell::new(Some(a))), Vec::new()), Guest::new(b))
     }
 
     pub fn tick(
@@ -112,10 +136,15 @@ impl Network {
                 // Slot numbers shift on disconnect. Resolve by session ID,
                 // never by a user ID or player supplied by a client.
                 if let Some(link) = listener.accept() {
-                    if let Some(slot) = game.add_play_slot(host, true) {
+                    let joins = match listener {
+                        Accept::Quic(_) => super::Joins::Guest,
+                        Accept::Local(_) => super::Joins::Own,
+                    };
+                    if let Some(slot) = game.add_play_slot(host, joins) {
                         let id = game.play.as_ref().unwrap().client_ids[slot];
                         peers.push(Peer {
                             next_ping: 0.0,
+                            character: Default::default(),
                             simulation: Default::default(),
                             id,
                             link,
@@ -126,6 +155,7 @@ impl Network {
                             joined: false,
                             invokes: HashSet::new(),
                             streams: Vec::new(),
+                            kicked: false,
                         });
                     }
                 }
@@ -150,11 +180,16 @@ impl Network {
                         game.server_front();
                         game.swap_client(slot);
                         let result = if publish {
+                            peer.character.assign(game);
                             let schemas = input::schemas(game, &mut peer.sent_fields);
                             let ack = peer.targets.capture(game);
                             peer.publish(game.play.as_mut().unwrap(), schemas, ack)
                         } else {
-                            peer.receive(game.play.as_mut().unwrap())
+                            peer.receive(game.play.as_mut().unwrap()).map(|requests| {
+                                for request in requests {
+                                    peer.character.serve(game, request);
+                                }
+                            })
                         };
                         game.shown_front();
                         if let Err(e) = result {
@@ -170,7 +205,10 @@ impl Network {
                 }
                 Ok(())
             }
-            Network::Guest(guest) => guest.tick(game, host, ctx, dt, shift),
+            Network::Guest(guest) => {
+                let keyboard = PlayKeyboard::read(ctx, game.gui.focus.is_some(), true, shift);
+                guest.tick(game, host, &keyboard, dt)
+            }
         }
     }
 }
@@ -184,6 +222,10 @@ fn send_update(link: &Link, mut update: Update) -> Result<(), String> {
                 simulation: None,
                 lifecycle: vec![],
                 bodies: vec![],
+                character: None,
+                chat: vec![],
+                sounds: vec![],
+                kicked: None,
                 ack: None,
                 welcome: None,
                 rtt: None,
@@ -201,6 +243,10 @@ fn send_update(link: &Link, mut update: Update) -> Result<(), String> {
             && update.simulation.is_none()
             && update.lifecycle.is_empty()
             && update.bodies.is_empty()
+            && update.character.is_none()
+            && update.chat.is_empty()
+            && update.sounds.is_empty()
+            && update.kicked.is_none()
             && update.ack.is_none()
             && update.changes.is_empty()
             && update.calls.is_empty()
@@ -297,12 +343,19 @@ impl Peer {
         let lifecycle = std::mem::take(&mut proxy.lifecycle);
         let persistent_loaded = std::mem::take(&mut proxy.persistent_loaded);
         let bodies = self.bodies.publish(s, &mut changes);
+        let character = self.character.publish(s, &mut changes);
+        let sounds = sounds::publish(s, welcome.is_none());
+        let kicked = s.game.kicked.clone().filter(|_| !std::mem::replace(&mut self.kicked, s.game.kicked.is_some()));
         send_update(
             &self.link,
             Update {
                 simulation,
                 lifecycle,
                 bodies,
+                character,
+                chat: std::mem::take(&mut self.character.said),
+                sounds,
+                kicked,
                 ack,
                 welcome,
                 rtt,
@@ -316,7 +369,9 @@ impl Peer {
         )
     }
 
-    fn receive(&mut self, s: &mut PlaySession) -> Result<(), String> {
+    /// The guest's packets; what it asks of the server is for the caller.
+    fn receive(&mut self, s: &mut PlaySession) -> Result<Vec<character::Request>, String> {
+        let mut requests = Vec::new();
         let mut bytes = 0;
         for _ in 0..32 {
             let Some(data) = self.link.recv()? else { break };
@@ -332,6 +387,8 @@ impl Peer {
             let doc = s.other_doc.as_ref().ok_or("missing client replica")?;
             match decode::<ToHost>(&data)? {
                 ToHost::Collected(ids) => s.map.release_parked(&ids),
+                ToHost::Character(frame) => self.character.receive(s, frame)?,
+                ToHost::Request(request) => requests.push(request),
                 ToHost::TouchInterest(ids) => {
                     // A guest can request overlap tests for visible objects.
                     // Contact pairs and begin/end decisions only come from the solver.
@@ -467,7 +524,7 @@ impl Peer {
                 break;
             }
         }
-        Ok(())
+        Ok(requests)
     }
 }
 
@@ -483,6 +540,36 @@ fn valid_tracks(tracks: &[ClientTrackSnap]) -> bool {
 }
 
 impl Guest {
+    fn new(link: Link) -> Self {
+        Self {
+            simulation: Default::default(),
+            link,
+            bodies: Default::default(),
+            movement: None,
+            terrain: Default::default(),
+            tracks: None,
+            targets: Default::default(),
+            camera_subject: None,
+            memory_check_at: 0.0,
+            low_memory: false,
+            streams: streams::Requests::default(),
+        }
+    }
+
+    /// The first half of a classic guest's frame: what the host sent and
+    /// PreRender. The frame can be shown then; `step` does the rest of it.
+    pub fn render(&mut self, game: &mut Game, dt: f32) -> Result<(), String> {
+        self.arrive(game, dt)?;
+        if game.play.is_some() {
+            self.classic_render(game, dt)?;
+        }
+        Ok(())
+    }
+
+    pub fn step(&mut self, game: &mut Game, keyboard: &PlayKeyboard, dt: f32) -> Result<(), String> {
+        self.classic_step(game, &mut (), keyboard, dt)
+    }
+
     fn send_tracks(&mut self, game: &mut Game) -> Result<(), String> {
         let pair = game.play.as_ref().and_then(|s| {
             let doc = s.other_doc.as_ref()?;
@@ -565,6 +652,12 @@ impl Guest {
         session.physics = PlayPhysics(Some(Box::new(physics)));
         session.authority = authority;
         session.showing = Side::Client;
+        // It owns its character and steps it (play_guest_character.rs);
+        // under Server Authority it predicts instead.
+        if !authority.server {
+            session.guest = Some(Box::default());
+            session.preview.side = Some(Side::Client);
+        }
         game.play = Some(session);
         game.with_side(Side::Client, |rt, _, map| {
             rt.bind_globals()
@@ -606,7 +699,11 @@ impl Guest {
             } // early unreliable datagram
             wire::apply(&mut game.doc, frame.changes, &mut self.terrain)?
         };
+        if let Some(g) = game.play.as_mut().and_then(|s| s.guest.as_mut()) {
+            frame.character.into_iter().for_each(|grant| g.receive(grant));
+        }
         self.bodies.deliver_with_mirror(game.play.as_mut().unwrap(), &game.doc, frame.bodies);
+        sounds::announce(game.play.as_mut().unwrap(), &frame.sounds);
         let player = game.play.as_ref().unwrap().player;
         game.with_side(Side::Client, |rt, mirror, map| {
             if let Some(rtt) = frame.rtt.filter(|v| v.is_finite() && *v >= 0.0) {
@@ -714,6 +811,15 @@ impl Guest {
             }
             rt.dispatch();
         });
+        for said in frame.chat {
+            game.hear(said);
+        }
+        if let Some(msg) = frame.kicked {
+            game.guest_kicked(&msg);
+        }
+        for (sound, order) in frame.sounds {
+            game.transport_sound(sound, order);
+        }
         if let Some(sim) = frame.simulation {
             let own = self.camera_subject.and_then(|h| game.play.as_ref()?.map.c2s.get(&h).copied());
             self.simulation.receive(*sim, own);
@@ -728,10 +834,20 @@ impl Guest {
         &mut self,
         game: &mut Game,
         host: &mut dyn GameHost,
-        ctx: &egui::Context,
+        keyboard: &PlayKeyboard,
         dt: f32,
-        shift: bool,
     ) -> Result<(), String> {
+        self.arrive(game, dt)?;
+        let Some(s) = game.play.as_ref() else { return Ok(()) };
+        if s.authority.server {
+            return self.authority_step(game, host, keyboard, dt);
+        }
+        self.classic_render(game, dt)?;
+        self.classic_step(game, host, keyboard, dt)
+    }
+
+    /// Takes in what the host sent, and starts this frame.
+    fn arrive(&mut self, game: &mut Game, dt: f32) -> Result<(), String> {
         game.server_front();
         for _ in 0..32 {
             let Some(buf) = self.link.recv()? else { break };
@@ -758,21 +874,18 @@ impl Guest {
                 }
             }
         }
-        let keyboard = PlayKeyboard::read(ctx, game.gui.focus.is_some(), true, shift);
-        let mut keys = game.capture_play_keys(&keyboard);
-        let held = |k: &str| i32::from(keys.keys.contains(k)) as f32;
-        let forward = (game.cam.forward() * Vec3::new(1., 0., 1.)).normalize_or_zero();
-        let mut direction = (forward * (held("W") - held("S")) + forward.cross(Vec3::Y) * (held("D") - held("A")))
-            .clamp_length_max(1.);
-        let jump = keys.began.iter().any(|(key, consumed)| key == "Space" && !consumed);
+        Ok(())
+    }
+
+    fn authority_step(
+        &mut self,
+        game: &mut Game,
+        host: &mut dyn GameHost,
+        keyboard: &PlayKeyboard,
+        dt: f32,
+    ) -> Result<(), String> {
+        let mut keys = game.capture_play_keys(keyboard);
         let sim_frames = input::step(game, dt, |frame| self.link.send(encode(&ToHost::Input(frame))?, false))?;
-        if sim_frames.is_none() {
-            // Classic guests have no host simulation phase of their own.
-            // Run the same PreAnimation, Animator and PreSimulation work as
-            // the local client before Heartbeat and RenderStepped.
-            game.lua_pre_physics(RunMode::Play, dt, 0);
-            game.lua_pre_physics(RunMode::Play, dt, 1);
-        }
         if sim_frames.is_some_and(|n| n > 0) {
             self.targets.update(game.play.as_ref().unwrap(), &self.link)?;
         }
@@ -801,11 +914,109 @@ impl Guest {
             &phase.state_names,
         );
         self.simulation.recycle(phase);
-        if sim_frames.is_none() {
-            self.send_tracks(game)?;
-        }
         game.collect_garbage(dt, host);
-        let s = game.play.as_mut().unwrap();
+        self.send_world(game)?;
+        if let Some(cam) = game.play.as_ref().and_then(|s| Game::camera_from_doc(s.other_doc.as_ref()?)) {
+            game.cam = cam;
+        }
+        game.shown_front();
+        Ok(())
+    }
+
+    /// A classic guest's frame is the client half of local Play:
+    /// `preview_render`, after which the frame can be shown, then
+    /// (`classic_step`) `step_play` with `PreviewClocks::side` = Client, its
+    /// character with it when the host granted it.
+    fn classic_render(&mut self, game: &mut Game, dt: f32) -> Result<(), String> {
+        let mut arrived = ServerPhase {
+            mode: RunMode::Play,
+            dt,
+            realtime: game.fixed_dt.is_none(),
+            part_touches: vec![],
+            client_only: Default::default(),
+            velocities: Default::default(),
+            state_names: Default::default(),
+            npc_events: vec![],
+            hum_events: vec![],
+            server_out: Default::default(),
+            sim_frames: None,
+        };
+        self.simulation.prepare(&mut arrived);
+        if let Some(s) = game.play.as_mut() {
+            self.simulation.move_bodies(s);
+            if let Some(g) = s.guest.as_mut() {
+                g.arrived = Some(arrived);
+            }
+        }
+        character::Guest::prepare(game)?;
+        // (Both start and end with the shown side in front.)
+        game.shown_front();
+        game.preview_render(dt);
+        Ok(())
+    }
+
+    fn classic_step(
+        &mut self,
+        game: &mut Game,
+        host: &mut dyn GameHost,
+        keyboard: &PlayKeyboard,
+        dt: f32,
+    ) -> Result<(), String> {
+        game.step_play(dt, host, keyboard, true);
+        if game.play.is_none() {
+            return Ok(());
+        }
+        game.server_front();
+        game.deliver_arrivals();
+        game.game_tick_end();
+        if let Some(arrived) = game.play.as_mut().and_then(|s| s.guest.as_mut()?.arrived.take()) {
+            self.simulation.recycle(arrived);
+        }
+        self.send_tracks(game)?;
+        game.collect_garbage(dt, host);
+        let Some(s) = game.play.as_mut() else { return Ok(()) };
+        // (What it asks for, before the pose it asks it from; a Jump's
+        // state comes after the property that made it.)
+        let owns = s.guest.as_ref().is_some_and(|g| g.owns());
+        for request in s.guest.as_mut().map(|g| std::mem::take(&mut g.requests)).unwrap_or_default() {
+            self.link.send(encode(&ToHost::Request(request))?, false)?;
+        }
+        if let Some(frame) = character::Guest::frame(s, &game.doc) {
+            self.link.send(encode(&ToHost::Character(frame))?, false)?;
+        }
+        self.send_world(game)?;
+        // A character the server steps still walks as its player asks.
+        if owns {
+            self.movement = None;
+        } else {
+            let direction = Self::move_direction(game).unwrap_or(Vec3::ZERO);
+            self.send_movement(direction, false)?;
+        }
+        game.shown_front();
+        Ok(())
+    }
+
+    /// The client's Humanoid.MoveDirection.
+    fn move_direction(game: &Game) -> Option<Vec3> {
+        let s = game.play.as_ref()?;
+        let doc = s.other_doc.as_ref()?;
+        let Variant::Ref(model) = doc.prop(*s.map.s2c.get(&s.player)?, "Character")? else { return None };
+        let Variant::Vector3(v) = doc.prop(doc.find_child(model, "Humanoid")?, "MoveDirection")? else { return None };
+        (v.x.is_finite() && v.z.is_finite()).then(|| Vec3::new(v.x, 0., v.z).clamp_length_max(1.))
+    }
+
+    fn send_movement(&mut self, direction: Vec3, jump: bool) -> Result<(), String> {
+        let movement = direction.to_array();
+        if self.movement != Some(movement) || jump {
+            self.link.send(encode(&ToHost::Movement(movement, jump))?, false)?;
+            self.movement = Some(movement);
+        }
+        Ok(())
+    }
+
+    /// What the client changed or called this step.
+    fn send_world(&mut self, game: &mut Game) -> Result<(), String> {
+        let Some(s) = game.play.as_mut() else { return Ok(()) };
         self.bodies.send(s, &self.link)?;
         for batch in s.map.guest_collected().chunks(4096) {
             self.link.send(encode(&ToHost::Collected(batch.to_vec()))?, false)?;
@@ -833,6 +1044,8 @@ impl Guest {
                 .chain(writes.linear.drain(..).map(|(r, v)| (r, Motion::Linear(v))))
                 .chain(writes.angular.drain(..).map(|(r, v, add)| (r, Motion::Angular(v, add))))
                 .filter_map(|(r, v)| Some((*s.map.c2s.get(&r)?, v)))
+                // (What it steps with its character goes with that.)
+                .filter(|(r, _)| !s.physics.owned().contains(r))
                 .collect::<Vec<_>>();
             if !motions.is_empty() {
                 self.link.send(encode(&ToHost::Bodies(motions))?, false)?;
@@ -859,27 +1072,6 @@ impl Guest {
         while let Some(message) = self.streams.take() {
             self.link.send(encode(&message)?, false)?;
         }
-        let doc = s.other_doc.as_ref().unwrap();
-        if let Some(&local) = s.map.s2c.get(&s.player) {
-            if let Some(Variant::Ref(model)) = doc.prop(local, "Character") {
-                if let Some(h) = doc.find_child(model, "Humanoid") {
-                    if let Some(Variant::Vector3(v)) = doc.prop(h, "MoveDirection") {
-                        if direction == Vec3::ZERO && v.x.is_finite() && v.z.is_finite() {
-                            direction = Vec3::new(v.x, 0., v.z).clamp_length_max(1.);
-                        }
-                    }
-                }
-            }
-        }
-        if let Some(cam) = Game::camera_from_doc(doc) {
-            game.cam = cam;
-        }
-        let movement = direction.to_array();
-        if !s.authority.server && (self.movement != Some(movement) || jump) {
-            self.link.send(encode(&ToHost::Movement(movement, jump))?, false)?;
-            self.movement = Some(movement);
-        }
-        game.shown_front();
         Ok(())
     }
 }
@@ -926,7 +1118,7 @@ mod pressure_tests {
 
         let listener = Listener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let (addr, invite) = (listener.addr(), listener.invite());
-        let mut server = Network::Host(listener, Vec::new());
+        let mut server = Network::Host(Accept::Quic(listener), Vec::new());
         let ctx = egui::Context::default();
         let mut wait_views = |outer: &[bool]| {
             let deadline = Instant::now() + Duration::from_secs(10);

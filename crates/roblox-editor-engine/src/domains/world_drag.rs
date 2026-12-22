@@ -423,6 +423,12 @@ pub fn active(lua: &Lua) -> Option<Ref> {
     DRAGS.with(|m| m.borrow().get(&id).map(|d| d.det))
 }
 
+/// The player whose drag runs on this document, if any.
+pub fn dragger(lua: &Lua) -> Option<Ref> {
+    let id = world(lua).ok()?.d().id;
+    DRAGS.with(|m| m.borrow().get(&id).map(|d| d.player))
+}
+
 /// Script: DragDetector:RestartDrag() — the drag starts again from where
 /// the pivot is now (new start pivot and reference, DragFrame identity).
 pub fn restart(lua: &Lua, det: Ref) -> mlua::Result<()> {

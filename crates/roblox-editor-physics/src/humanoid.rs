@@ -210,7 +210,7 @@ pub fn yaw_of_look(look: Vec3) -> f32 {
 
 /// The floor sensor's result (Studio, per frame from Studio):
 /// averaged ray hits and the floor's physical facts.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct Floor {
     /// Mean hit height (sensor), point (), normal ().
     pub y: f32,
@@ -1222,7 +1222,7 @@ impl Humanoid {
 }
 
 /// What the per-step half reads that the frame left behind.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct StepIn {
     pub floor: Option<Floor>,
     pub full_hip: f32,

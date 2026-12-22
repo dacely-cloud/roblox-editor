@@ -94,10 +94,30 @@ pub(super) struct Guest {
     events: Vec<HumPhaseEvents>,
     npc_events: Vec<npc::NpcEvent>,
     contacts: Vec<PlayTouch>,
+    /// Velocities and spins since the last step, for the mirror's bodies.
+    moved: Vec<(Ref, Vec3)>,
+    turned: Vec<(Ref, Vec3)>,
 }
 
 impl Guest {
+    /// The mirror's bodies move as the host's do: what stands on one is
+    /// carried by it. (Not the character stepped here, nor what this client
+    /// steps.)
+    pub(super) fn move_bodies(&mut self, s: &mut PlaySession) {
+        let own = |r: &Ref| s.physics.hums.of_part.contains_key(r) || s.physics.link_owns(*r) || s.physics.owned().contains(r);
+        let mine: Vec<bool> = self.moved.iter().chain(&self.turned).map(|(r, _)| own(r)).collect();
+        let (moved, turned) = mine.split_at(self.moved.len());
+        for ((r, v), _) in self.moved.drain(..).zip(moved).filter(|(_, own)| !**own) {
+            s.physics.set_velocity(r, v);
+        }
+        for ((r, w), _) in self.turned.drain(..).zip(turned).filter(|(_, own)| !**own) {
+            s.physics.set_spin(r, w, false);
+        }
+    }
+
     pub(super) fn receive(&mut self, frame: Frame, own: Option<Ref>) {
+        self.moved.extend(frame.velocities.iter().map(|(r, v)| (*r, v.unwrap_or(Vec3::ZERO))));
+        self.turned.extend(frame.spins.iter().map(|(r, w)| (*r, w.map_or(Vec3::ZERO, |w| w.0))));
         for (id, value) in frame.velocities {
             if let Some(v) = value {
                 self.velocities.insert(id, v);

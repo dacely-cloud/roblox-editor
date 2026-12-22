@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use egui::{Color32, Rect};
 
+use super::guest_character::{ClickEvent, Request, Transport};
 use super::*;
 use roblox_editor_engine::audio::Audio;
 use roblox_editor_engine::runtime::ext::SoundCmd;
@@ -78,6 +79,11 @@ impl WorldMouseButtons {
     pub(crate) fn is_held(&self, button: u8) -> bool {
         button.checked_sub(1).and_then(|index| self.held.get(usize::from(index))).copied().unwrap_or(false)
     }
+}
+
+/// The Tool events a client sends its server.
+fn tool_event(name: &str) -> Option<&'static str> {
+    ["Activated", "Deactivated"].into_iter().find(|e| *e == name)
 }
 
 struct Equipped {
@@ -220,6 +226,9 @@ pub struct GameState {
     last_listener: Option<(Vec3, f64)>,
     occlusion_ema: HashMap<u64, f32>,
     removed_sounds: Vec<roblox_editor_engine::audio_scene::RemovedSound>,
+    /// What the server did with its Sounds since the last publication to
+    /// this networked guest (play_network_sounds.rs).
+    pub(super) sound_orders: Vec<(Ref, Transport)>,
     /// SoundService:PlayLocalSound calls so far (keys their copies).
     local_plays: u64,
     pub flashes: Vec<Flash>,
@@ -846,6 +855,11 @@ impl Game {
                 },
                 None => None,
             };
+            if self.play.as_mut().is_some_and(|s| {
+                s.guest.is_some() && s.ask_host(Request::TextChat(pc::Outgoing { channel: server_ch, ..m.clone() }))
+            }) {
+                continue;
+            }
             let to = self
                 .with_side(Side::Server, |rt, _, _| {
                     let ids = pc::server_receive(&rt.lua, player, server_ch, &m);
@@ -923,34 +937,11 @@ impl Game {
             let already_kicked = self.play.as_ref().is_some_and(|s| s.game.kicked.is_some());
             if !already_kicked {
                 self.release_server_tool();
-                self.release_client_tool();
-                self.end_client_tool_mouse();
+                self.show_kick(&msg);
                 if let Some(s) = self.play.as_mut() {
-                    s.game.kicked = Some(msg.clone());
-                    s.game.world_mouse = Default::default();
-                    let active = s.active_client;
-                    if let Some(win) = s.client_windows.get_mut(active) {
-                        win.kicked = Some(msg.clone());
-                        win.mouse_behavior = 0;
-                        win.game_grab = None;
-                    }
+                    s.ask_host(Request::Kick(msg));
                 }
-                self.game_grab = None;
                 let kicked_player = self.play.as_ref().map(|s| s.player).unwrap_or(player);
-                self.error(format!("Server Kick Message: {msg}; Metadata:"));
-                // Update client GuiService error state and fire ErrorMessageChanged.
-                let msg_for_lua = msg.clone();
-                self.with_side(Side::Client, |rt, _, _| {
-                    if let Ok(f) = rt.lua.globals().get::<mlua::Function>("__rs_set_gui_error") {
-                        let code = rt
-                            .lua
-                            .load("return Enum.ConnectionError.DisconnectLuaKick")
-                            .eval::<Value>()
-                            .unwrap_or(Value::Nil);
-                        let _ = f.call::<()>((code, msg_for_lua));
-                        rt.dispatch();
-                    }
-                });
                 // (with other clients the leave fires CharacterRemoving:
                 // `finalize_kicked_multi_clients`)
                 let model = self.play.as_ref().and_then(|s| s.character.as_ref()).map(|c| c.model);
@@ -974,25 +965,66 @@ impl Game {
                             rt.dispatch();
                         });
                     }
-                    let client_pair = self.play.as_ref().and_then(|s| {
-                        Some((s.map.s2c.get(&ps).copied()?, s.map.s2c.get(&kicked_player).copied()?))
-                    });
-                    if let Some((cps, cp)) = client_pair {
-                        self.with_side(Side::Client, |rt, _, _| {
-                            let reason = rt
-                                .lua
-                                .load("return Enum.PlayerExitReason.CreatorKick")
-                                .eval::<Value>()
-                                .unwrap_or(Value::Nil);
-                            rt.fire(cps, "PlayerRemoving", vec![rt.inst(cp), reason]);
-                            rt.dispatch();
-                        });
-                    }
+                    self.client_sees_kick(ps, kicked_player);
                 }
             }
             if target_slot.is_some() {
                 self.swap_client(prev_slot);
             }
+        }
+    }
+
+    /// The front client is disconnected by a kick: its tool goes, the message
+    /// covers its view and GuiService tells its scripts.
+    fn show_kick(&mut self, msg: &str) {
+        self.release_client_tool();
+        self.end_client_tool_mouse();
+        if let Some(s) = self.play.as_mut() {
+            s.game.kicked = Some(msg.to_string());
+            s.game.world_mouse = Default::default();
+            let active = s.active_client;
+            if let Some(win) = s.client_windows.get_mut(active) {
+                win.kicked = Some(msg.to_string());
+                win.mouse_behavior = 0;
+                win.game_grab = None;
+            }
+        }
+        self.game_grab = None;
+        self.error(format!("Server Kick Message: {msg}; Metadata:"));
+        // Update client GuiService error state and fire ErrorMessageChanged.
+        self.with_side(Side::Client, |rt, _, _| {
+            if let Ok(f) = rt.lua.globals().get::<mlua::Function>("__rs_set_gui_error") {
+                let code = rt
+                    .lua
+                    .load("return Enum.ConnectionError.DisconnectLuaKick")
+                    .eval::<Value>()
+                    .unwrap_or(Value::Nil);
+                let _ = f.call::<()>((code, msg.to_string()));
+                rt.dispatch();
+            }
+        });
+    }
+
+    /// PlayerRemoving of the kicked `player` in the front client.
+    fn client_sees_kick(&mut self, players: Ref, player: Ref) {
+        let Some((players, player)) = self.client_of(players).zip(self.client_of(player)) else { return };
+        self.with_side(Side::Client, |rt, _, _| {
+            let reason = rt
+                .lua
+                .load("return Enum.PlayerExitReason.CreatorKick")
+                .eval::<Value>()
+                .unwrap_or(Value::Nil);
+            rt.fire(players, "PlayerRemoving", vec![rt.inst(player), reason]);
+            rt.dispatch();
+        });
+    }
+
+    /// The host kicked this guest.
+    pub(super) fn guest_kicked(&mut self, msg: &str) {
+        let Some(player) = self.play.as_ref().filter(|s| s.game.kicked.is_none()).map(|s| s.player) else { return };
+        self.show_kick(msg);
+        if let Some(players) = self.doc.find_child(self.doc.dom.root_ref(), "Players") {
+            self.client_sees_kick(players, player);
         }
     }
 
@@ -1009,6 +1041,9 @@ impl Game {
         }
         if let Some(s) = self.play.as_mut() {
             s.game.idled_at = now;
+        }
+        if let Some(s) = self.play.as_mut() {
+            s.ask_host(Request::Idled(idle));
         }
         self.with_side(Side::Server, |rt, _, _| rt.fire(player, "Idled", vec![Value::Number(idle)]));
         if let Some(cp) = self.client_of(player) {
@@ -1037,6 +1072,9 @@ impl Game {
             return;
         };
         let ev = event.to_string();
+        if let Some((s, event)) = self.play.as_mut().zip(ClickEvent::from_name(event)) {
+            s.ask_host(Request::Click(server_target, event));
+        }
         self.with_side(Side::Server, |rt, _, _| {
             rt.fire(server_target, &ev, vec![rt.inst(player)])
         });
@@ -1065,8 +1103,14 @@ impl Game {
     fn fire_both(&mut self, server_target: Ref, event: &str) {
         let ev = event.to_string();
         self.with_side(Side::Server, |rt, _, _| rt.fire(server_target, &ev, vec![]));
+        let guest = self.play.as_ref().is_some_and(|s| s.guest.is_some());
         if let Some(c) = self.client_of(server_target) {
-            self.with_side(Side::Client, |rt, _, _| rt.fire(c, &ev, vec![]));
+            self.with_side(Side::Client, |rt, _, _| {
+                rt.fire(c, &ev, vec![]);
+                if let Some((mut w, ev)) = rt.world_mut().zip(tool_event(&ev)).filter(|_| guest) {
+                    w.outbox.push(roblox_editor_engine::runtime::RemoteMsg { inst: c, target: None, kind: RemoteKind::ToolEvent(ev), args: Vec::new() });
+                }
+            });
         }
     }
 
@@ -1165,6 +1209,20 @@ impl Game {
         Some(root.map_or(c.body.pos, |xf| xf.pos))
     }
 
+    /// Whether a networked player's click on `detector` can be in reach: its
+    /// ray stays with the guest, so any part the detector serves may be what
+    /// it met, and the way it walked meanwhile is allowed for (estimate:
+    /// half a second at the default WalkSpeed).
+    pub(super) fn detector_in_reach(&self, detector: Ref) -> bool {
+        let Some(root) = self.character_pos() else { return true };
+        let max = f32_prop(&self.doc, detector, "MaxActivationDistance", mech::CLICK_DISTANCE) + mech::WALK_SPEED * 0.5;
+        let Some(owner) = self.doc.dom.get_by_ref(detector).map(|i| i.parent()) else { return false };
+        self.doc.dom.descendants_of(owner).any(|i| {
+            let half = vec3_of(self.doc.prop(i.referent(), "Size")).map_or(0.0, |s| s.length() * 0.5);
+            roblox_editor_render::scene::xform_of(&self.doc, i.referent()).is_some_and(|xf| xf.pos.distance(root) <= max + half)
+        })
+    }
+
     fn in_reach(&self, detector: Ref, hit: Vec3) -> bool {
         reach_in(&self.doc, detector, hit, self.character_pos())
     }
@@ -1198,6 +1256,9 @@ impl Game {
             if let Some(s) = self.play.as_mut() {
                 s.game.chat_log.push((line, now));
             }
+            if let Some(s) = self.play.as_mut() {
+                s.ask_host(Request::Chat(msg.clone()));
+            }
             let m = msg.clone();
             self.with_side(Side::Server, |rt, _, _| {
                 if let Ok(text) = rt.lua.create_string(&m) {
@@ -1214,7 +1275,10 @@ impl Game {
         }
 
         self.pump_text_chat();
-        self.fire_idled(now);
+        // (A networked guest tells of its own.)
+        if !self.client_is_replica() {
+            self.fire_idled(now);
+        }
 
         // Hovering a ClickDetector.
         let pointer = self.play.as_ref().and_then(|s| s.game.last_pointer);
@@ -1269,6 +1333,13 @@ impl Game {
                 .play
                 .as_ref()
                 .and_then(|s| s.game.equipped.as_ref().map(|e| e.tool));
+            // (A networked guest's server moves its tools.)
+            if let Some(s) = self.play.as_mut().filter(|s| s.guest.is_some()) {
+                if tool.is_some() {
+                    s.ask_host(Request::Equip(tool.filter(|_| tool != equipped), false));
+                }
+                continue;
+            }
             match tool {
                 Some(t) if Some(t) == equipped => self.unequip_tool(),
                 Some(t) => self.equip_tool(t),
@@ -1276,7 +1347,10 @@ impl Game {
             }
         }
         if input.drop_tool {
-            self.drop_held_tool();
+            let held = self.play.as_ref().and_then(|s| s.game.equipped_tool());
+            if !self.play.as_mut().is_some_and(|s| s.ask_host(Request::Equip(held, true))) {
+                self.drop_held_tool();
+            }
         }
 
         // Mouse buttons: the equipped tool activates; both PlayerMouse and the
@@ -1336,7 +1410,7 @@ impl Game {
 
     // Clear ownership before invoking callbacks. Do not release the unrelated side
     // when a client-only or a server-backed tool is independently unequipped.
-    fn release_server_tool(&mut self) {
+    pub(super) fn release_server_tool(&mut self) {
         let tool = self.play.as_mut().and_then(|s| s.game.active_server_tool.take());
         if let Some(t) = tool.filter(|t| self.doc.exists(*t)) {
             self.fire_both(t, "Deactivated");
@@ -1542,6 +1616,7 @@ impl Game {
             }
         };
         let client_count = self.play.as_ref().map_or(0, |s| s.client_count);
+        self.tell_sounds(side, &reqs.sounds, &reqs.sound_seeks);
         for (r, cmd) in reqs.sounds {
             if cmd == SoundCmd::PlayLocal {
                 // The client's own instance only (its copy of a server Sound
@@ -1691,7 +1766,9 @@ impl Game {
                 // client sent before it: `server_equip`)
                 let tool = tool.and_then(|t| self.server_of(t));
                 if let Some(s) = self.play.as_mut() {
-                    s.server_equips.push((idx, tool, by_parent));
+                    if !s.ask_host(Request::Equip(tool, by_parent)) {
+                        s.server_equips.push((idx, tool, by_parent));
+                    }
                 }
                 continue;
             }
@@ -1834,6 +1911,18 @@ impl Game {
         if !in_ws {
             return;
         }
+        self.hold_tool(tool);
+        self.with_side(Side::Server, |rt, _, _| {
+            if !rt.take_equipped_fired(tool) {
+                let m = rt.begin_tool_mouse();
+                rt.fire(tool, "Equipped", vec![m]);
+            }
+        });
+    }
+
+    /// The held tool's parts ride the hand: out of the loose simulation, each
+    /// where it is from the handle now.
+    pub(super) fn hold_tool(&mut self, tool: Ref) {
         let handle = tool_handle(&self.doc, tool);
         let parts: Vec<Ref> = self
             .doc
@@ -1862,12 +1951,6 @@ impl Game {
                 client_told: false,
             });
         }
-        self.with_side(Side::Server, |rt, _, _| {
-            if !rt.take_equipped_fired(tool) {
-                let m = rt.begin_tool_mouse();
-                rt.fire(tool, "Equipped", vec![m]);
-            }
-        });
     }
 
     /// Equips a Tool only the client has (client ref): into the client's character, its
@@ -2910,10 +2993,13 @@ impl Game {
     /// Whether the currently active client slot should output audible audio.
     /// In single-client Play Solo / Run mode this is always true; in multi-client
     /// only the currently focused/viewed client is audible so N clients never
-    /// layer N copies of the game's audio simultaneously.
+    /// layer N copies of the game's audio simultaneously. A networked guest
+    /// hears its game in its own process.
     pub(super) fn active_client_audible(&self) -> bool {
         let Some(s) = self.play.as_ref() else { return true };
-        if s.client_count <= 1 {
+        if s.client.as_ref().is_some_and(SideState::is_replica) {
+            false
+        } else if s.client_count <= 1 {
             true
         } else if s.multi_window {
             s.focused_client == Some(s.active_client)
@@ -2942,7 +3028,7 @@ impl Game {
             }
         };
         let sync = |side: Option<&SideState>, audio: Option<&mut Audio>, idx| {
-            let muted = !is_audible(idx);
+            let muted = !is_audible(idx) || side.is_some_and(SideState::is_replica);
             if let Some(side) = side {
                 roblox_editor_engine::runtime::domains::media::set_output_muted(&side.runtime.lua, muted);
             }
@@ -3071,6 +3157,62 @@ impl Game {
                     s.game.tracks.remove(&key);
                 }
             }
+        }
+    }
+
+    /// The transport of Sounds that runs in another process too: the server's
+    /// at each guest, a guest's own at its host.
+    fn tell_sounds(&mut self, side: Side, commands: &[(Ref, SoundCmd)], seeks: &[(Ref, f64)]) {
+        let Some(s) = self.play.as_mut() else { return };
+        let world = match side {
+            Side::Server => s.server.as_ref(),
+            Side::Client => s.client.as_ref(),
+        };
+        let Some(at) = world.and_then(|x| x.world.as_ref()).map(|w| &w.input.sound_pos) else { return };
+        let orders = commands
+            .iter()
+            .filter(|(_, cmd)| *cmd != SoundCmd::PlayLocal)
+            .map(|(r, cmd)| (*r, Transport::Run(*cmd, at.get(r).copied().unwrap_or(0.0))))
+            .chain(seeks.iter().map(|(r, t)| (*r, Transport::Seek(*t))))
+            .collect::<Vec<_>>();
+        if orders.is_empty() {
+            return;
+        }
+        if side == Side::Client {
+            for (r, order) in orders {
+                if let Some(&r) = s.map.c2s.get(&r) {
+                    s.ask_host(Request::Sound(r, order));
+                }
+            }
+            return;
+        }
+        if s.client.as_ref().is_some_and(SideState::is_replica) {
+            s.game.sound_orders.extend_from_slice(&orders);
+        }
+        for slot in s.client_slots.iter_mut().flatten() {
+            if slot.side.as_ref().is_some_and(SideState::is_replica) {
+                slot.game.sound_orders.extend_from_slice(&orders);
+            }
+        }
+    }
+
+    /// Runs what `tell_sounds` told of here. `sound`: the server's here, or
+    /// what this guest has of it.
+    pub(super) fn transport_sound(&mut self, sound: Ref, order: Transport) {
+        let client = self.client_of(sound);
+        match order {
+            Transport::Run(cmd, at) => {
+                if matches!(cmd, SoundCmd::Play | SoundCmd::Resume) {
+                    self.set_sound_info(Some(sound), client, |inp, r| {
+                        inp.sound_pos.insert(r, at);
+                    });
+                    self.set_sound_doc(Some(sound), client, |i| {
+                        i.properties.insert(ustr("TimePosition"), Variant::Float64(at));
+                    });
+                }
+                self.sound_command(Some(sound), client, cmd);
+            }
+            Transport::Seek(at) => self.seek_sound(Some(sound), client, at),
         }
     }
 
@@ -5056,6 +5198,15 @@ impl GameState {
     /// (play_npc.rs walks it there).
     pub(crate) fn walk_target(&self, humanoid: Ref) -> Option<Vec3> {
         self.walks.get(&humanoid).map(|w| w.target)
+    }
+
+    pub(super) fn equipped_tool(&self) -> Option<Ref> {
+        self.equipped.as_ref().map(|e| e.tool)
+    }
+
+    /// No tool is in the hand any more; its parts, if one was.
+    pub(super) fn let_go(&mut self) -> Option<Vec<Ref>> {
+        self.equipped.take().map(|e| e.offsets.into_iter().map(|(r, _)| r).collect())
     }
 }
 

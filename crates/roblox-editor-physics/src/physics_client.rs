@@ -282,6 +282,24 @@ impl Physics {
         Some((parts, meshes))
     }
 
+    /// One part of each loose assembly in `part`'s ownership unit
+    /// (`set_owned`), the assembly's root: what a seated driver's client
+    /// steps with its character.
+    pub fn unit_roots(&self, doc: &Document, part: Ref) -> Vec<Ref> {
+        let unit = self.ownership_unit(doc, &HashSet::from_iter([part]));
+        let mut roots: Vec<Ref> = unit.iter().filter_map(|r| Some(self.asms.get(&self.parts.get(r)?.asm?)?.root)).collect();
+        roots.sort_unstable_by_key(|r| rbx_dom_weak::ref_order(*r));
+        roots.dedup();
+        roots
+    }
+
+    /// `set_owned` where the unit's bodies are already dynamic ones that
+    /// another process stepped (a classic guest's mirror): none is rebuilt.
+    pub fn own_unit_in_place(&mut self, doc: &Document, part: Option<Ref>) {
+        self.owned_given = part.into_iter().collect();
+        self.update_owned_units(doc);
+    }
+
     /// Only called for a host-selected, validated grant root. Tie-breaking
     /// can choose a different internal root in the two solver worlds.
     pub fn apply_remote_pose(&mut self, grant_root: Ref, xf: &Xform) {

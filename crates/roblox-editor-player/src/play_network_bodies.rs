@@ -448,7 +448,12 @@ impl Host {
         };
         let mut start = Vec::new();
         if !s.map.gameplay_paused() && !owners.is_empty() {
+            // (The car it drives goes with its character.)
+            let ridden = s.character.as_ref().and_then(|c| c.remote.as_ref()).map(|r| r.ridden()).unwrap_or_default();
             'assigned: for part in owners.assigned_to(s.player) {
+                if !ridden.is_empty() && s.physics.ownership_geometry(part).is_some_and(|g| ridden.contains(&g.0)) {
+                    continue;
+                }
                 let Some(&id) = s.map.s2c.get(&part) else {
                     continue;
                 };

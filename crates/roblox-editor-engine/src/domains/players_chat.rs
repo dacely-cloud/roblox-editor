@@ -2538,6 +2538,7 @@ pub fn account_identity(uid: i64, max: std::time::Duration) -> Option<Identity> 
 
 /// A line or command the local player sent (TextChannel:SendAsync, whisper,
 /// or legacy chat), to carry to the server runtime.
+#[derive(Clone, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Outgoing {
     pub kind: String,
     pub channel: Option<Ref>,

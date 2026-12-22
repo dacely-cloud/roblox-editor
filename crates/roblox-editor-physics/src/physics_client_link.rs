@@ -667,6 +667,11 @@ impl Physics {
         }
     }
 
+    /// Whether this client steps the replicated part `r`.
+    pub fn link_owns(&self, r: Ref) -> bool {
+        self.link.delegated.contains(&r)
+    }
+
     /// Whether this world has stand-ins of client bodies.
     pub fn link_active(&self) -> bool {
         !self.link.proxies.is_empty()

@@ -36,6 +36,9 @@ use roblox_editor_engine::runtime::signal_timing::SignalMode;
 use roblox_editor_engine::runtime::{PlayerSignal, RemoteKind, RepOp, RunMode, Runtime, Side, World};
 use roblox_editor_render::scene::f32_of;
 
+#[path = "play_guest_character.rs"]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) mod guest_character;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "play_network.rs"]
 pub(crate) mod network;
@@ -170,6 +173,9 @@ pub struct Character {
     /// Parts welded onto the body after it spawned (play_npc.rs `npc_journal`):
     /// taken out of the loose simulation while they hang from it.
     pub(crate) carried: HashSet<Ref>,
+    /// Its player's own process steps it (play_guest_character.rs): the
+    /// body here follows what comes from there.
+    pub(crate) remote: Option<Box<guest_character::Remote>>,
 }
 
 /// FindLadder's period in a state, vtable : Running (and Landed,
@@ -280,6 +286,12 @@ impl SideState {
             Some(w) => Some(f(w)),
             None => self.runtime.world_mut().map(|w| f(&w)),
         }
+    }
+
+    /// Whether this is what a networked guest was sent, not a client this
+    /// process runs.
+    pub(super) fn is_replica(&self) -> bool {
+        self.with_world(|w| w.play_peer.is_some()).unwrap_or(false)
     }
 }
 
@@ -987,8 +999,22 @@ pub(crate) struct PreviewClocks {
 /// The Enum.CloseReason a Studio Stop gives BindToClose callbacks.
 const CLOSE_REASON: &str = "DeveloperShutdown";
 
+/// Who a player slot added to a running session is for.
+#[derive(Clone, Copy, PartialEq)]
+enum Joins {
+    /// A client this process runs.
+    Here,
+    /// A networked guest.
+    Guest,
+    /// This process's own player, whose client runs on another thread: named
+    /// as single-player Play names it.
+    Own,
+}
+
 pub struct PlaySession {
     pub mode: RunMode,
+    /// A networked guest's session: it has no server of its own.
+    pub(crate) guest: Option<Box<guest_character::Guest>>,
     /// Stop has begun closing the session the way Studio does: the clients
     /// left, and the server runs its BindToClose callbacks (since this instant).
     pub(crate) closing: Option<roblox_editor_core::time::Instant>,
@@ -1244,6 +1270,7 @@ pub(crate) fn vehicle_seat_int(f: f32) -> i32 {
 impl PlaySession {
     pub(super) fn new(mode: RunMode, saved_doc: Document, saved_cam: Camera, saved_sel: Vec<Ref>) -> Self {
         Self {
+            guest: None,
             npcs: Default::default(),
             own_client: Default::default(),
             gui_character: None,
@@ -1484,6 +1511,14 @@ impl PlaySession {
 
     fn follow_clients(&mut self, doc: &Document) {
         if self.authority.server || self.client_count == 0 {
+            return;
+        }
+        if self.guest.is_some() {
+            // (Here `doc` is the replica, which only this client changes.)
+            if let Some(client) = self.other_doc.as_mut() {
+                let owned = self.physics.owned().clone();
+                self.physics.follow_client_input(doc, client, &self.map.c2s, true, |r| owned.contains(&r));
+            }
             return;
         }
         let Some(w) = self.server.as_ref().and_then(|s| s.world.as_ref()) else { return };
@@ -3206,10 +3241,10 @@ impl Game {
     /// multi-client ("Server & Clients") session, up to 8 concurrent clients.
     /// Returns the new client's slot index on success.
     pub fn add_play_client(&mut self, host: &mut dyn GameHost) -> Option<usize> {
-        self.add_play_slot(host, false)
+        self.add_play_slot(host, Joins::Here)
     }
 
-    fn add_play_slot(&mut self, host: &mut dyn GameHost, remote: bool) -> Option<usize> {
+    fn add_play_slot(&mut self, host: &mut dyn GameHost, joins: Joins) -> Option<usize> {
         if self.play_thread.is_some() {
             return self.add_worker_client(host);
         }
@@ -3240,7 +3275,10 @@ impl Game {
             let s = self.play.as_mut().expect("playing");
             let num = s.next_client_number.max(1);
             s.next_client_number = num + 1;
-            (num, num as u64, format!("Player{num}"), -(num as i64))
+            match joins {
+                Joins::Own => (num, num as u64, mech::PLAYER_NAME.to_string(), 1),
+                _ => (num, num as u64, format!("Player{num}"), -(num as i64)),
+            }
         };
         roblox_editor_engine::lua_bridge::seed_vm(&side.runtime.lua, 2 + client_id);
         let (s2c_lag, c2s_lag) = configured_network_lag();
@@ -3263,7 +3301,7 @@ impl Game {
         if s2c_lag > 0.0 || c2s_lag > 0.0 {
             map.set_network_lag(s2c_lag, c2s_lag);
         }
-        let cs = if remote {
+        let cs = if joins != Joins::Here {
             map.retain_for_guest();
             side.world.as_mut()?.play_peer = Some(Box::default());
             None
@@ -4740,6 +4778,12 @@ impl Game {
         );
     }
 
+    /// Whether the active client's document here is what a networked guest was
+    /// sent, not the one its scripts run in.
+    fn client_is_replica(&self) -> bool {
+        self.play.as_ref().and_then(|s| s.client.as_ref()).is_some_and(SideState::is_replica)
+    }
+
     /// Whether the client's copy of the server's tool `t` is in a Backpack.
     fn client_copy_in_backpack(&mut self, t: Ref) -> bool {
         self.with_side(Side::Client, |rt, _, map| {
@@ -5030,6 +5074,10 @@ impl Game {
     /// ownership check), and the server's Throttle / Steer follow them
     /// [verified: matches Roblox].
     fn replicate_vehicle_seat(&mut self, seat: Ref, cseat: Ref) {
+        // (a networked guest's come as `Request::Drive`)
+        if self.client_is_replica() {
+            return;
+        }
         let floats = |d: &Document, r: Ref| {
             let f = |k: &str| match d.prop(r, k) {
                 Some(Variant::Float32(f)) => f,
@@ -5041,7 +5089,25 @@ impl Game {
         let Some(client) = self.with_side(Side::Client, |rt, _, _| rt.world_mut().map(|w| floats(w.d(), cseat))).flatten() else {
             return;
         };
-        let server = floats(&self.doc, seat);
+        if self.play.as_mut().is_some_and(|s| {
+            s.guest.as_mut().is_some_and(|g| {
+                g.drive(seat, client);
+                true
+            })
+        }) {
+            return;
+        }
+        self.apply_vehicle_seat(seat, client);
+    }
+
+    /// The driver's ThrottleFloat and SteerFloat on the server's seat.
+    pub(super) fn apply_vehicle_seat(&mut self, seat: Ref, client: [f32; 2]) {
+        let float = |k: &str| match self.doc.prop(seat, k) {
+            Some(Variant::Float32(f)) => f,
+            Some(Variant::Int32(n)) => n as f32,
+            _ => 0.0,
+        };
+        let server = [float("ThrottleFloat"), float("SteerFloat")];
         let changed: Vec<(&'static str, f32)> = ["ThrottleFloat", "SteerFloat"]
             .into_iter()
             .zip(client)
@@ -5124,6 +5190,16 @@ impl Game {
         if sends.is_empty() {
             return;
         }
+        if let Some(g) = self.play.as_mut().and_then(|s| s.guest.as_mut()) {
+            for ((r, name), v) in sends {
+                g.requests.extend(guest_character::Request::owner_prop(name, &v));
+                // (What the server has now, for the next comparison.)
+                if let Some(i) = self.doc.dom.get_by_ref_mut(r) {
+                    i.properties.insert(ustr(name), v);
+                }
+            }
+            return;
+        }
         self.with_side(Side::Server, |rt, _, _| {
             for ((r, name), v) in sends {
                 rt.apply_prop_from_client(r, name, v);
@@ -5136,6 +5212,18 @@ impl Game {
     /// replicated PlayerGui during local Play.
     fn fire_server_gui_buttons(&mut self, buttons: Vec<GuiEvent>) {
         if buttons.is_empty() {
+            return;
+        }
+        if let Some(s) = self.play.as_mut().filter(|s| s.guest.is_some()) {
+            for event in buttons {
+                let GuiEvent::Fire(client, name, args) = event else { continue };
+                let Some(&button) = s.map.c2s.get(&client) else { continue };
+                let at = match args.as_slice() {
+                    [GuiArg::Num(x), GuiArg::Num(y), ..] if name == "MouseButton1Down" => Some([*x, *y]),
+                    _ => None,
+                };
+                s.ask_host(guest_character::Request::Button(button, at));
+            }
             return;
         }
         let Some(gui) = self.play.as_ref()
@@ -5194,8 +5282,9 @@ impl Game {
                 // UnequipTools in the same frame or the next: the client's
                 // moves reached the server themselves, and it grips nothing,
                 // REE loopback/character_client_tools "equip and unequip in
-                // a frame: both then: A Backpack, no grip")
-                if !by_parent && tool.is_some_and(|t| self.client_copy_in_backpack(t)) {
+                // a frame: both then: A Backpack, no grip". A networked guest's
+                // copy here is the server's replica, which moves with it.)
+                if !by_parent && !self.client_is_replica() && tool.is_some_and(|t| self.client_copy_in_backpack(t)) {
                     continue;
                 }
                 let start = self.server_world().map_or(0, |w| w.rep.len());
@@ -5223,6 +5312,24 @@ impl Game {
             self.replicate_with(true, false);
             self.deliver_to_clients();
         }
+        self.deliver_arrivals();
+        if self.preview_side() == Some(Side::Server) {
+            self.swap_client(viewed);
+            return;
+        }
+        for idx in 0..client_count {
+            self.swap_client(idx);
+            self.with_side(Side::Client, |rt, _, _| {
+                rt.resume_legacy(dt as f64);
+                rt.dispatch();
+            });
+        }
+        self.swap_client(viewed);
+    }
+
+    /// Events that waited for what they are about to replicate reach each
+    /// client (`ClientArrival`).
+    fn deliver_arrivals(&mut self) {
         let arrivals = self.play.as_mut().map(|s| std::mem::take(&mut s.arrivals)).unwrap_or_default();
         for a in arrivals {
             self.swap_client(a.idx);
@@ -5251,18 +5358,6 @@ impl Game {
                 }
             });
         }
-        if self.preview_side() == Some(Side::Server) {
-            self.swap_client(viewed);
-            return;
-        }
-        for idx in 0..client_count {
-            self.swap_client(idx);
-            self.with_side(Side::Client, |rt, _, _| {
-                rt.resume_legacy(dt as f64);
-                rt.dispatch();
-            });
-        }
-        self.swap_client(viewed);
     }
 
     /// What each client sent the server (`receive_point`).
@@ -5577,6 +5672,76 @@ impl Game {
             .with_child(InstanceBuilder::new("Animator").with_name("Animator"))
     }
 
+    /// A Humanoid's character standing where its body is made (Freefall, as
+    /// one that spawns above its SpawnLocation).
+    fn character_at(&self, model: Ref, humanoid: Ref, rig_type: RigType, yaw: f32) -> Character {
+        let root_lift = rig::root_height(&self.doc, model)
+            - (mech::CHARACTER_HALF_HEIGHT + mech::CHARACTER_RADIUS + mech::CHARACTER_HOVER);
+        Character {
+            model,
+            accessories_seen: usize::MAX,
+            floor_material: 0,
+            humanoid,
+            rig: Rig::read(&self.doc, model),
+            rig_key: rig::joints_key(&self.doc, model),
+            rig_type,
+            body: CharBody {
+                vel_y: 0.0,
+                grounded: false,
+                // Not just off a ledge: no coyote jump mid-air at spawn.
+                air_time: f32::MAX,
+                ..Default::default()
+            },
+            root_lift,
+            yaw,
+            velocity: Vec3::ZERO,
+            dead: false,
+            touching: HashSet::new(),
+            touch_pairs: Default::default(),
+            seat_seen: HashSet::new(),
+            state: State::Freefall,
+            jump_request: false,
+            landed_for: 0.0,
+            last_speed: -1.0,
+            last_root: None,
+            server_anchored: false,
+            server_anchor_fresh: false,
+            client_rejoined: HashSet::new(),
+            seat: None,
+            client_sit: false,
+            shape: hum_shape(&self.doc, model, root_lift),
+            hum_mode_left: false,
+            pitch: 0.0,
+            wall: None,
+            seat_cooldown: 0.0,
+            forced: None,
+            forced_for: 0.0,
+            last_move_speed: -1.0,
+            ladder: None,
+            ladder_wait: 0,
+            dynamic: Default::default(),
+            carried: HashSet::new(),
+            remote: None,
+        }
+    }
+
+    /// The front client's character from now on: its parts leave the loose
+    /// simulation for its body.
+    fn take_character_parts(&mut self, ch: Character) {
+        let parts: Vec<Ref> = self
+            .doc
+            .dom
+            .descendants_of(ch.model)
+            .filter(|i| doc::is_a(&i.class, "BasePart"))
+            .map(|i| i.referent())
+            .collect();
+        if let Some(p) = self.play.as_mut() {
+            p.physics.skip.extend(parts.iter().copied());
+            p.physics.refresh(parts);
+            p.character = Some(ch);
+        }
+    }
+
     fn spawn_character(&mut self) {
         let Some(player) = self.play.as_ref().map(|p| p.player).filter(|p| p.is_some()) else {
             self.warn("No character: the play session has no Player (Run has none; Play makes one)");
@@ -5831,8 +5996,6 @@ impl Game {
                 }
             }
         }
-        let rig = Rig::read(&self.doc, m);
-        let rig_key = rig::joints_key(&self.doc, m);
 
         let (base, start_yaw, spawn_ff_duration) = self.character_spawn_point();
         let root_lift =
@@ -5850,69 +6013,15 @@ impl Game {
         };
         let root_y = (base.y + mech::SPAWN_LIFT) + above;
         let start = Vec3::new(base.x, body_y_for_root(root_y, root_lift), base.z);
-        let ch = Character {
-            model: m,
-            accessories_seen: usize::MAX,
-            floor_material: 0,
-            humanoid,
-            rig,
-            rig_key,
-            rig_type,
-            body: CharBody {
-                pos: start,
-                vel_y: 0.0,
-                grounded: false,
-                // Not just off a ledge: no coyote jump mid-air at spawn.
-                air_time: f32::MAX,
-                ..Default::default()
-            },
-            root_lift,
-            yaw: start_yaw,
-            velocity: Vec3::ZERO,
-            dead: false,
-            touching: HashSet::new(),
-            touch_pairs: Default::default(),
-            seat_seen: HashSet::new(),
-            state: State::Freefall,
-            jump_request: false,
-            landed_for: 0.0,
-            last_speed: -1.0,
-            last_root: None,
-            server_anchored: false,
-            server_anchor_fresh: false,
-            client_rejoined: HashSet::new(),
-            seat: None,
-            client_sit: false,
-            shape: hum_shape(&self.doc, m, root_lift),
-            hum_mode_left: false,
-            pitch: 0.0,
-            wall: None,
-            seat_cooldown: 0.0,
-            forced: None,
-            forced_for: 0.0,
-            last_move_speed: -1.0,
-            ladder: None,
-            ladder_wait: 0,
-            dynamic: Default::default(),
-            carried: HashSet::new(),
-        };
-        let mut ch = ch;
+        let mut ch = self.character_at(m, humanoid, rig_type, start_yaw);
+        ch.body.pos = start;
         let pose = character_pose(&ch, &HashMap::new());
         // Where it stands now: a script moving it before the first frame
         // (PivotTo at spawn) is a teleport too.
         ch.last_root = pose.iter().find(|(r, _)| *r == ch.rig.root).map(|(_, x)| *x);
         rig::write_pose(&mut self.doc, &pose, None);
-        let parts: Vec<Ref> = self
-            .doc
-            .dom
-            .descendants_of(m)
-            .filter(|i| doc::is_a(&i.class, "BasePart"))
-            .map(|i| i.referent())
-            .collect();
+        self.take_character_parts(ch);
         if let Some(p) = self.play.as_mut() {
-            p.physics.skip.extend(parts.iter().copied());
-            p.physics.refresh(parts);
-            p.character = Some(ch);
             p.respawn_at = None;
         }
 
@@ -6455,6 +6564,10 @@ impl Game {
             .and_then(|p| f32_of(self.doc.prop(p, "RespawnTime")))
             .filter(|value| value.is_finite())
             .unwrap_or(mech::RESPAWN_TIME);
+        if self.play.as_ref().is_some_and(|s| s.guest.is_some()) {
+            self.guest_character_died();
+            return;
+        }
         let (model, humanoid, parts) = {
             let Some(s) = self.play.as_mut() else { return };
             let Some(ch) = s.character.as_mut() else {
@@ -6931,9 +7044,11 @@ impl Game {
         let Some(ch) = s.character.as_ref() else {
             return out;
         };
-        let server_owned = s.character_server_owned(&self.doc);
+        // (A networked guest's joints are in its own process: here the
+        // server's Animator plays the tracks it sent.)
+        let server_side = s.character_server_owned(&self.doc) || ch.remote.is_some();
         for j in &ch.rig.joints {
-            let client = (!server_owned)
+            let client = (!server_side)
                 .then(|| s.other_doc.as_ref().zip(s.map.s2c.get(&j.motor).copied()))
                 .flatten();
             let v = match client {
@@ -7032,10 +7147,12 @@ impl Game {
             if !(jump || gone || dead) {
                 return None;
             }
-            self.with_side(Side::Server, |rt, _, _| {
-                rt.spawn_global("__rs_unseat", vec![rt.inst(humanoid), rt.inst(seat)]);
-                rt.dispatch();
-            });
+            if !self.guest_stands(humanoid, seat) {
+                self.with_side(Side::Server, |rt, _, _| {
+                    rt.spawn_global("__rs_unseat", vec![rt.inst(humanoid), rt.inst(seat)]);
+                    rt.dispatch();
+                });
+            }
             // Out of the seat: the capsule rises clear of the seat's top (it
             // sat sunk into it).
             let top = roblox_editor_render::scene::xform_of(&self.doc, seat).map(|xf| {
@@ -7072,7 +7189,7 @@ impl Game {
         // Disabled nor Occupant [verified: matches Roblox]. Seats disabled for
         // touch and filled by the server's Sit had the character standing
         // in its car, and a VehicleSeat never got its Throttle and Steer.
-        if let Some(seat) = self.seat_weld_holding(root) {
+        if let Some(seat) = self.seat_weld_holding(root).filter(|seat| !self.guest_left_seat(*seat)) {
             self.with_side(Side::Server, |rt, _, _| {
                 rt.spawn_global("__rs_seated", vec![rt.inst(humanoid), rt.inst(seat)]);
                 rt.dispatch();
@@ -7081,6 +7198,7 @@ impl Game {
                 ch.seat = Some(seat);
                 ch.dynamic.seat_by_weld = true;
             }
+            self.guest_sits(humanoid, seat);
             return Some(SeatChange {
                 active: true,
                 seat: Some(seat),
@@ -7126,6 +7244,10 @@ impl Game {
         let asked = asked.filter(|r| seat_part(&self.doc, *r) && empty(&self.doc, *r));
         let by_sit = asked.is_some_and(|r| !usable(&self.doc, r));
         let pick = asked.or(touched)?;
+        // (The host seats it: its SeatWeld arriving does here.)
+        if self.play.as_mut()?.ask_host(guest_character::Request::Sit(pick)) {
+            return None;
+        }
         self.with_side(Side::Server, |rt, _, _| {
             rt.spawn_global(
                 "__rs_seat",
@@ -7921,7 +8043,8 @@ impl Game {
         let should_respawn = avatar_updated
             && self.character_auto_loads()
             && self.play.as_ref().is_some_and(|s| {
-                s.character.is_some()
+                s.guest.is_none()
+                    && s.character.is_some()
                     && ((cfg!(target_arch = "wasm32") && avatar_was_none)
                         || (!s.player_moved && s.time <= 3.0))
             });
@@ -7931,6 +8054,13 @@ impl Game {
         let client_count = self.play.as_ref().map_or(0, |s| s.client_count);
         for idx in 0..client_count {
             self.swap_client(idx);
+            if self.play.as_mut().is_some_and(|s| {
+                s.guest.is_some()
+                    && std::mem::take(&mut s.game.reset_request)
+                    && s.ask_host(guest_character::Request::Reset)
+            }) {
+                continue;
+            }
             if let Some(h) = self.play.as_mut().and_then(|s| {
                 std::mem::take(&mut s.game.reset_request)
                     .then(|| s.character.as_ref().map(|c| c.humanoid))
@@ -7961,8 +8091,13 @@ impl Game {
         {
             let cam_pos = self.cam.pos;
             let s = self.play.as_mut().expect("playing");
-            let w = s.server.as_mut().and_then(|server| server.world.as_mut()).expect("server world");
-            let vel = std::mem::take(&mut w.velocity_requests);
+            // (none on a networked guest)
+            let vel = s
+                .server
+                .as_mut()
+                .and_then(|server| server.world.as_mut())
+                .map(|w| std::mem::take(&mut w.velocity_requests))
+                .unwrap_or_default();
             s.physics.set_terrain_focus(Some(cam_pos));
             s.physics.sync(&mut self.doc);
             if s.client_count <= 1 {
@@ -8048,7 +8183,12 @@ impl Game {
                 if self.play_has_character()
                     && !self.play.as_ref().is_some_and(|s| s.map.gameplay_paused())
                 {
-                    hum_outs.push((idx, self.hum_pre(dt)));
+                    let remote = self.play.as_ref().and_then(|s| s.character.as_ref()).is_some_and(|c| c.remote.is_some());
+                    if !remote {
+                        hum_outs.push((idx, self.hum_pre(dt)));
+                    } else if let Some(out) = self.remote_character_pre(dt) {
+                        hum_outs.push((idx, out));
+                    }
                 }
             }
         }
@@ -8099,7 +8239,8 @@ impl Game {
             }
             for &(idx, _) in &hum_outs {
                 self.swap_client(idx);
-                if let Some(model) = self.play.as_ref().and_then(|s| s.character.as_ref()).map(|c| c.model) {
+                let own = self.play.as_ref().and_then(|s| s.character.as_ref()).filter(|c| c.remote.is_none());
+                if let Some(model) = own.map(|c| c.model) {
                     self.hum_client_writes(model);
                 }
             }
@@ -8188,12 +8329,14 @@ impl Game {
         if let Some(side) = s.preview.side {
             let player = s.player;
             let owners = s.server.as_ref().and_then(|x| x.world.as_ref()).map(|w| &w.network_owners);
+            // (What a guest's host gave it: `Order::Ride`.)
+            let given = physics.owned().clone();
             let model = s.character.as_ref().filter(|_| local_character).map(|c| c.model);
             // A seat weld can put the ownership root on the other solver
             // body. Resolve the same mechanism root as SetNetworkOwner.
             roblox_editor_engine::runtime::domains::world::part::with_graph(&self.doc, |graph| {
                 physics.preview_partition(side == Side::Client, model, |part| {
-                    !s.authority.server && player.is_some()
+                    given.contains(&part) || !s.authority.server && player.is_some()
                         && owners.is_some_and(|o| o.owner(graph.ownership_root(&self.doc, part)) == player)
                 });
             });
@@ -8243,6 +8386,7 @@ impl Game {
     fn finish_server_phase(&mut self, input: PlayFrameInput, result: StepResult) -> ServerPhase {
         let PlayFrameInput { mode, dt, realtime, humanoids: hum_outs, sim_frames, earlier, .. } = input;
         let mut result = result;
+        self.put_back_remote_characters();
         if !earlier.moved.is_empty() || !earlier.touches.is_empty() || !earlier.fallen.is_empty() {
             // The frame's earlier simulation frames (play_fixed_sim.rs) first.
             let StepResult { mut moved, mut touches, mut fallen } = earlier;
@@ -8288,6 +8432,11 @@ impl Game {
         }
         if let Some(v) = self.play.as_ref().map(|s| s.viewed_client) {
             self.swap_client(v);
+        }
+        if self.play.as_ref().is_some_and(|s| s.guest.is_some()) {
+            self.show_guest_ride(&result.moved);
+            // (What falls out of the world is the host's to take out.)
+            result.fallen.clear();
         }
         for (r, _) in &result.moved {
             self.record(RepOp::Moved(*r));
@@ -8430,11 +8579,19 @@ impl Game {
         if let Some(s) = &mut self.play {
             match s.preview.side {
                 Some(Side::Client) => {
+                    if s.guest.is_some() {
+                        // (The rest of the world is the host's to tell of.)
+                        phase.part_touches.retain(|t| t.character);
+                    }
                     s.preview.to_server.extend_from_slice(&phase.part_touches);
                     s.preview.client_humanoids.extend_from_slice(&phase.hum_events);
                     phase.hum_events.append(&mut s.preview.server_humanoids);
                     phase.npc_events.append(&mut s.preview.npcs);
                     phase.part_touches.append(&mut s.preview.to_client);
+                    if let Some(g) = s.guest.as_mut() {
+                        let own = s.character.as_ref().map(|c| (c.humanoid, &s.physics.hums.of_part));
+                        g.merge(&mut phase, own, s.physics.owned());
+                    }
                     // Present the solved owner pose to PostSimulation in this frame.
                     self.replicate_with(true, false);
                     return phase;
@@ -8449,6 +8606,7 @@ impl Game {
                 None => {}
             }
         }
+        self.take_remote_phase(&mut phase);
         phase.server_out = self
             .with_side(Side::Server, |rt, _, _| {
                 if let Some(mut w) = rt.world_mut() {
@@ -9671,7 +9829,7 @@ impl Game {
         // If a classic R6 rig or gear lazily created a client-only Animator under
         // the character's Humanoid without a server Animator, create & map the
         // server Animator automatically so client animations replicate to server.
-        let ensure_pair = self.play.as_ref().filter(|s| !s.authority.server).and_then(|s| {
+        let ensure_pair = self.play.as_ref().filter(|s| !s.authority.server && s.guest.is_none()).and_then(|s| {
             let hum = s.character.as_ref()?.humanoid;
             let sa = self
                 .doc
@@ -9753,7 +9911,8 @@ impl Game {
                     if let Some(writes) = &mut w.guest_writes {
                         if let Some(cd) = &s.other_doc {
                             use roblox_editor_physics::physics::live;
-                            let mapped = |r| s.map.c2s.contains_key(&r) && !s.client_sim.delegated(r);
+                            let owned = s.physics.owned();
+                            let mapped = |r| s.map.c2s.get(&r).is_some_and(|sr| !owned.contains(sr)) && !s.client_sim.delegated(r);
                             writes.linear.extend(w.velocity_requests.extract_if(.., |(r, _)| mapped(*r)));
                             writes.angular.extend(live::take_spin_sets_of(cd.id, mapped).into_iter().map(|(r, v)| (r, v, false)));
                             writes.angular.extend(live::take_spins_of(cd.id, mapped).into_iter().map(|(r, v)| (r, v, true)));
@@ -9769,10 +9928,13 @@ impl Game {
             };
             let player = s.player;
             let owners = s.server.as_ref().and_then(|x| x.world.as_ref()).map(|w| &w.network_owners);
-            if let Some(owners) = owners.filter(|_| player.is_some() && !s.authority.server && s.physics.has_loose_assemblies()) {
-                let owns = |root: &Ref| owners.owner(*root) == player;
+            let given = s.physics.owned().clone();
+            // (A guest's other parts are its client simulation's.)
+            let shared = |r: &Ref| owners.is_some() || given.contains(r);
+            if player.is_some() && !s.authority.server && (owners.is_some() || !given.is_empty()) && s.physics.has_loose_assemblies() {
+                let owns = |root: &Ref| given.contains(root) || owners.is_some_and(|o| o.owner(*root) == player);
                 vel.retain(|&(r, v)| {
-                    let Some(&sr) = s.map.c2s.get(&r) else { return true };
+                    let Some(&sr) = s.map.c2s.get(&r).filter(|r| shared(r)) else { return true };
                     let Some(parts) = s.physics.loose_members(sr) else { return true };
                     if parts.iter().any(owns) {
                         s.physics.set_velocity(sr, v);
@@ -9782,7 +9944,7 @@ impl Game {
                 if let Some(cid) = s.other_doc.as_ref().map(|d| d.id) {
                     // Consume every replicated loose body's spin request now.
                     // A non-owner's impulse must not survive a later handoff.
-                    let pick = |r: Ref| s.map.c2s.get(&r).is_some_and(|sr| s.physics.loose_members(*sr).is_some());
+                    let pick = |r: Ref| s.map.c2s.get(&r).is_some_and(|sr| shared(sr) && s.physics.loose_members(*sr).is_some());
                     let sets = roblox_editor_physics::physics::live::take_spin_sets_of(cid, pick);
                     let adds = roblox_editor_physics::physics::live::take_spins_of(cid, pick);
                     for (r, w, add) in sets.into_iter().map(|(r, w)| (r, w, false)).chain(adds.into_iter().map(|(r, w)| (r, w, true))) {

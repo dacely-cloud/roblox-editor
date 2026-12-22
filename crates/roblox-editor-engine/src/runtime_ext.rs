@@ -13,7 +13,7 @@ use super::*;
 #[path = "runtime_json.rs"]
 mod json;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SoundCmd {
     Play,
     Stop,

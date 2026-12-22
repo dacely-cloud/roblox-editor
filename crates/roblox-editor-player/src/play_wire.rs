@@ -71,6 +71,8 @@ pub(super) enum ToHost {
     MemoryPressure(bool),
     TouchInterest(Vec<Ref>),
     Collected(Vec<(Ref, u64)>),
+    Character(super::character::Frame),
+    Request(super::character::Request),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -78,6 +80,11 @@ pub(super) struct Update {
     pub simulation: Option<Box<super::simulation::Frame>>,
     pub lifecycle: Vec<(Ref, PlayerSignal, Ref)>,
     pub bodies: Vec<super::bodies::Grant>,
+    pub character: Option<super::character::Grant>,
+    pub chat: Vec<super::character::Said>,
+    pub sounds: Vec<(Ref, super::character::Transport)>,
+    /// The guest was kicked, with this message.
+    pub kicked: Option<String>,
     pub ack: Option<super::sync::Ack>,
     pub schemas: super::input::Schemas,
     pub welcome: Option<(String, Ref)>,
@@ -90,7 +97,7 @@ pub(super) struct Update {
 }
 
 #[derive(Serialize, Deserialize)]
-pub(super) enum Change {
+pub(in super::super) enum Change {
     Create {
         id: Ref,
         parent: Ref,
@@ -688,11 +695,16 @@ pub(super) fn apply(d: &mut Document, changes: Vec<Change>, terrain: &mut Terrai
                     } else {
                         ops.push(RepOp::Destroy(id));
                     }
+                    // (Destroyed, the root no longer names what was in it:
+                    // each is marked, or the physics keeps its body.)
+                    let gone: Vec<Ref> = d.dom.descendants_of(id).map(|i| i.referent()).collect();
                     d.dom.destroy(id);
                     if terrain.0.as_ref().is_some_and(|(r, _)| !d.exists(*r)) {
                         terrain.0 = None;
                     }
-                    d.mark_tree(id);
+                    for r in gone {
+                        d.mark_tree(r);
+                    }
                 }
             }
         }

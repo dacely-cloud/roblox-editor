@@ -58,6 +58,38 @@ pub struct HumCtl {
     pub level: u8,
 }
 
+/// How far one step's drive may put a pushing character, studs (estimate: a
+/// 16 stud/s walk's frame at 30 Hz).
+const PUSH_REACH: f32 = 0.5;
+
+/// A character's `HumCtl` for a world that has its body from another process.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct HumPush {
+    hum: Humanoid,
+    step: StepIn,
+    pub floor_part: Option<Ref>,
+    level: u8,
+}
+
+impl HumPush {
+    /// From another process: no number that would poison a solve.
+    pub fn valid(&self) -> bool {
+        let h = &self.hum;
+        let floor = self.step.floor.iter().flat_map(|f| [f.point, f.normal, f.v, f.w, Vec3::new(f.y, f.mu, 0.0)]);
+        let vectors = [
+            h.jump_dir, h.floor_v, h.floor_w, h.v_des, h.w_des, h.slide, h.carry, h.v_air, h.w_air, h.v_target, h.v_swim, h.contact_n,
+            Vec3::new(h.timer, h.air, h.bal_p),
+            Vec3::new(h.bal_d, h.pd_err, 0.0),
+            Vec3::new(h.nudge, h.w_target_y, h.scale),
+            Vec3::new(h.unstick_y, h.unstick_t, h.unstick_gs),
+            Vec3::new(self.step.full_hip, self.step.cos_max_slope, self.step.jump_velocity),
+            Vec3::splat(self.step.accel_scale),
+        ];
+        // (no floor yet: an infinite target)
+        !h.floor_target_y.is_nan() && vectors.into_iter().chain(floor).all(|v| v.is_finite() && v.abs().max_element() < 1e6)
+    }
+}
+
 pub struct HumBody {
     pub body: rp::RigidBodyHandle,
     /// The assembly root (the body's frame): the HumanoidRootPart.
@@ -2801,6 +2833,20 @@ impl Physics {
         }
     }
 
+    /// Puts a character seated on a loose seat where the seat holds it, moving
+    /// with it: the seat was placed, not stepped here (another machine steps
+    /// the vehicle), and their joint alone would drag the two together.
+    pub fn follow_seat(&mut self, model: Ref) {
+        let Some((body, part, at)) = self.hums.by_model.get(&model).and_then(|h| Some((h.body, h.seat.filter(|s| s.1.is_some())?.0, h.seat_local))) else { return };
+        let Some(seat) = self.body_of(part).and_then(|b| self.world.bodies.get(b)) else { return };
+        let to = *seat.position() * at;
+        let seat = seat_motion(seat);
+        if let Some(b) = self.world.bodies.get_mut(body) {
+            b.set_position(to, true);
+            ride(b, seat);
+        }
+    }
+
     /// Who sits on `body` takes the velocity a script gave it: in Roblox its
     /// SeatWeld makes them one assembly.
     pub(super) fn riders_take_velocity(&mut self, body: rp::RigidBodyHandle) {
@@ -3391,15 +3437,84 @@ impl Physics {
             Some(p) => self.floor_mix(doc, p, f.point),
             None => mech::PART_FRICTION,
         };
+        let solid = self.floor_solid(model, f.part);
+        (Floor { y: f.y, point: f.point, normal: f.normal, v, w, mu, solid }, f.part)
+    }
+
+    /// `Floor::solid`.
+    fn floor_solid(&self, model: Ref, part: Option<Ref>) -> bool {
         let my_mass = self.humanoid_mass(model).unwrap_or(0.0);
-        let solid = match f.part.and_then(|p| self.body_of(p)) {
+        match part.and_then(|p| self.body_of(p)) {
             None => true,
             Some(fb) => match self.world.bodies.get(fb) {
                 Some(b) if b.is_dynamic() => b.mass() >= SOLID_FLOOR_MASS_MULT * my_mass,
                 _ => true,
             },
-        };
-        (Floor { y: f.y, point: f.point, normal: f.normal, v, w, mu, solid }, f.part)
+        }
+    }
+
+    /// What the controller drives a character with against the parts it meets
+    /// or stands on that `loose` names: for the world that steps those parts
+    /// (`push_humanoid`), when this one only has their poses.
+    pub fn humanoid_push(&self, model: Ref, met: bool, loose: impl Fn(Ref) -> bool) -> Option<HumPush> {
+        let h = self.hums.by_model.get(&model).filter(|h| h.seat.is_none() && !h.anchored)?;
+        let ctl = h.ctl.as_ref()?;
+        let floor_part = ctl.floor_part.filter(|r| loose(*r));
+        (floor_part.is_some() || met).then(|| HumPush { hum: ctl.hum.clone(), step: ctl.step, floor_part, level: ctl.level })
+    }
+
+    /// Has a held character (`hold_remote`) move as its player drives it for
+    /// this world's next step of `dt`, and weigh on the loose floor it stands
+    /// on. A held body does not integrate: it is put where the drive brings it,
+    /// or the hair between it and what stops it in its player's world (whose
+    /// limbs are posed a moment apart from these) would keep them from meeting.
+    pub fn push_humanoid(&mut self, model: Ref, push: &HumPush, dt: f32) {
+        let Some(hrp) = self.hums.by_model.get(&model).map(|h| h.root) else { return };
+        let mut step = push.step;
+        if let Some(floor) = step.floor.as_mut() {
+            floor.solid = self.floor_solid(model, push.floor_part);
+        }
+        if matches!(push.hum.state, roblox_editor_core::body::State::Running | roblox_editor_core::body::State::Landed) {
+            let Some(at) = self.humanoid_body(model) else { return };
+            let drive = push.hum.v_des + push.hum.floor_v;
+            let drive = Vec3::new(drive.x, 0.0, drive.z);
+            let speed = drive.length();
+            let mut to = drive;
+            if speed > 0.0 {
+                // Wedged between what gives way and what does not, it presses
+                // the first aside: the less it gets ahead, the more its drive
+                // turns towards what it meets (estimate).
+                let ahead = drive / speed;
+                let blocked = (1.0 - at.v.dot(ahead) / speed).clamp(0.0, 1.0);
+                let mut aside = Vec3::ZERO;
+                let met: HashSet<Ref> = self.humanoid_touching(model).into_iter().map(|(_, r)| r).collect();
+                for r in met {
+                    let body = self.body_of(r).and_then(|b| self.world.bodies.get(b)).filter(|b| b.is_dynamic());
+                    if let Some(b) = body {
+                        let d = gv(b.center_of_mass()) - at.pos;
+                        aside += Vec3::new(d.x, 0.0, d.z).normalize_or_zero();
+                        self.wake_part(r);
+                    }
+                }
+                to = (ahead + aside.normalize_or_zero() * blocked).normalize_or(ahead) * speed;
+                let body = self.hums.by_model.get(&model).and_then(|h| self.world.bodies.get_mut(h.body));
+                if let Some(b) = body {
+                    b.set_translation(b.translation() + rv((to * dt).clamp_length_max(PUSH_REACH)), true);
+                }
+            }
+            self.set_humanoid_velocity(model, Some(to + Vec3::Y * at.v.y), None);
+        }
+        if push.floor_part.is_some() {
+            let ctl = HumCtl { hum: push.hum.clone(), step, floor_part: push.floor_part, hrp, last: Default::default(), level: push.level.clamp(1, 2) };
+            self.set_humanoid_ctl(model, Some(ctl));
+        }
+    }
+
+    /// After the step of `push_humanoid`: where and as it was.
+    pub fn put_back_humanoid(&mut self, model: Ref, root: &Xform, v: Vec3, w: Vec3) {
+        self.set_humanoid_ctl(model, None);
+        self.teleport_humanoid(model, root);
+        self.set_humanoid_velocity(model, Some(v), Some(w));
     }
 
     /// Studio's friction mix of a floor with the character's Plastic

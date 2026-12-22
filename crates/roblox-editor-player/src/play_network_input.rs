@@ -287,7 +287,7 @@ mod tests {
         roblox_editor_core::authority::set_server(&mut host.doc);
         host.start_play_multi(0, &mut (), false, None);
         for i in 0..2 {
-            assert_eq!(host.add_play_slot(&mut (), true), Some(i));
+            assert_eq!(host.add_play_slot(&mut (), super::super::Joins::Guest), Some(i));
         }
         let ctx = egui::Context::default();
         let tick = |host: &mut Game| {
@@ -350,6 +350,10 @@ mod tests {
             lifecycle: vec![],
             ack: None,
             bodies: vec![],
+            character: None,
+            chat: vec![],
+            sounds: vec![],
+            kicked: None,
             welcome: Some(("test".into(), player)),
             rtt: None,
             persistent_loaded: false,

@@ -71,12 +71,12 @@ const RUNTIME_FLUSH_TIMEOUT: Duration = Duration::from_millis(250);
 const ENDPOINT_CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_millis(30);
 
 /// ALPN identifier isolating Roblox editor playtest QUIC connections.
-const ALPN_PROTO: &[u8] = b"roblox-editor-play-v1";
+const ALPN_PROTO: &[u8] = b"roblox-editor-play-v2";
 /// Fixed synthetic SNI used for the ephemeral self-signed certificate (RFC 2606 `.invalid`).
 const SERVER_SNI: &str = "roblox-editor-play.invalid";
 
 /// Wire magic + protocol version sent by the client before its 128-bit bearer key.
-const AUTH_MAGIC: [u8; 4] = *b"RPL1";
+const AUTH_MAGIC: [u8; 4] = *b"RPL2";
 /// Wire acknowledgement sent by the server after bearer admission succeeds.
 const AUTH_OK: [u8; 4] = *b"OKAY";
 /// Length of the 128-bit bearer admission key in bytes.
@@ -184,10 +184,10 @@ impl Listener {
     pub fn accept(&self) -> Option<Link> {
         let mut rx = self.accepted_rx.lock().unwrap_or_else(|e| e.into_inner());
         match rx.try_recv() {
-            Ok(channels) => Some(Link {
+            Ok(channels) => Some(Link(Kind::Quic(QuicLink {
                 channels,
                 _runtime: Arc::clone(&self.runtime),
-            }),
+            }))),
             Err(_) => None,
         }
     }
@@ -212,7 +212,15 @@ impl Drop for Listener {
 ///
 /// Both [`Link::send`] and [`Link::recv`] are strictly non-blocking and safe to call
 /// from the game tick. Dropping a `Link` triggers a clean, bounded disconnect shutdown.
-pub struct Link {
+pub struct Link(Kind);
+
+enum Kind {
+    Quic(QuicLink),
+    /// Both ends in this process (the server on its own thread).
+    Local(std_mpsc::Sender<Vec<u8>>, Mutex<std_mpsc::Receiver<Vec<u8>>>),
+}
+
+struct QuicLink {
     channels: LinkChannels,
     _runtime: Arc<RuntimeHost>,
 }
@@ -220,15 +228,50 @@ pub struct Link {
 impl fmt::Debug for Link {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Link")
-            .field("closed", &self.channels.closed.load(Ordering::Acquire))
+            .field("local", &matches!(self.0, Kind::Local(..)))
             .finish()
     }
 }
 
 impl Link {
+    #[cfg(test)]
+    fn quic(&self) -> &QuicLink {
+        match &self.0 {
+            Kind::Quic(q) => q,
+            Kind::Local(..) => panic!("a local link"),
+        }
+    }
+
+    pub(crate) fn pair() -> (Self, Self) {
+        let (a, b) = std_mpsc::channel();
+        let (c, d) = std_mpsc::channel();
+        (Self(Kind::Local(a, Mutex::new(d))), Self(Kind::Local(c, Mutex::new(b))))
+    }
+
     /// Smoothed QUIC round trip, excluding Luau and replication work.
     pub(crate) fn rtt(&self) -> Duration {
-        self.channels.connection.rtt()
+        match &self.0 {
+            Kind::Quic(q) => q.channels.connection.rtt(),
+            Kind::Local(..) => Duration::ZERO,
+        }
+    }
+
+    pub fn send(&self, bytes: Vec<u8>, unreliable: bool) -> Result<(), String> {
+        match &self.0 {
+            Kind::Quic(q) => q.send(bytes, unreliable),
+            Kind::Local(tx, _) => tx.send(bytes).map_err(|_| "link disconnected".into()),
+        }
+    }
+
+    pub fn recv(&self) -> Result<Option<Vec<u8>>, String> {
+        match &self.0 {
+            Kind::Quic(q) => q.recv(),
+            Kind::Local(_, rx) => match rx.lock().unwrap_or_else(|e| e.into_inner()).try_recv() {
+                Ok(b) => Ok(Some(b)),
+                Err(std_mpsc::TryRecvError::Empty) => Ok(None),
+                Err(_) => Err("link disconnected".into()),
+            },
+        }
     }
 
     /// Connect to a playtest [`Listener`] at `addr`, pinning its certificate and presenting
@@ -268,10 +311,10 @@ impl Link {
         });
 
         match done_rx.recv() {
-            Ok(Ok(channels)) => Ok(Self {
+            Ok(Ok(channels)) => Ok(Self(Kind::Quic(QuicLink {
                 channels,
                 _runtime: runtime,
-            }),
+            }))),
             Ok(Err(err)) => {
                 drop(runtime);
                 Err(err)
@@ -283,6 +326,9 @@ impl Link {
         }
     }
 
+}
+
+impl QuicLink {
     /// Queue a message for transmission without blocking the caller.
     ///
     /// - When `unreliable` is `false`, the message is sent in order on the reliable
@@ -1804,10 +1850,10 @@ mod tests {
 
         // Accepted links share the listener's dedicated runtime thread instead of
         // spawning an extra thread per connection.
-        assert!(Arc::ptr_eq(&listener.runtime, &server._runtime));
+        assert!(Arc::ptr_eq(&listener.runtime, &server.quic()._runtime));
 
         let server_exited = Arc::clone(&listener.runtime.thread_exited);
-        let client_exited = Arc::clone(&client._runtime.thread_exited);
+        let client_exited = Arc::clone(&client.quic()._runtime.thread_exited);
         assert!(!server_exited.load(Ordering::SeqCst));
         assert!(!client_exited.load(Ordering::SeqCst));
 

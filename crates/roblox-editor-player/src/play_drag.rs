@@ -19,6 +19,24 @@ struct Active {
     view: Xform,
 }
 
+/// What the dragging client tells its server of a drag.
+#[derive(Clone, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) enum DragStep {
+    /// A press on `part` at `hit`, whose face has `normal`.
+    Start { part: Ref, hit: Vec3, normal: Vec3, at: Cursor },
+    Move(Cursor),
+    End,
+}
+
+/// The cursor's ray, the camera's CFrame and whether the mode key is down.
+#[derive(Clone, Copy, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Cursor {
+    pub origin: Vec3,
+    pub dir: Vec3,
+    pub view: Xform,
+    pub mode: bool,
+}
+
 thread_local! {
     static ACTIVE: RefCell<Option<Active>> = const { RefCell::new(None) };
 }
@@ -130,10 +148,9 @@ impl Game {
                 // The client fires its events whatever the server's permission
                 // says (Studio: a refused drag still fires on the client).
                 self.drag_client_event(det, "DragStart", &ray, view, Some((drag::hit_frame(hit, normal), part)), mode);
-                let started = self
-                    .with_side(Side::Server, |rt, _, _| drag::start(&rt.lua, part, player, &ray, view, hit, normal, mode).ok().flatten())
-                    .flatten();
-                ACTIVE.with(|a| *a.borrow_mut() = Some(Active { det, server: started.is_some(), part, last: (p.origin, p.dir), view }));
+                let at = Cursor { origin: p.origin, dir: p.dir, view, mode };
+                let server = self.server_drag(player, DragStep::Start { part, hit, normal, at });
+                ACTIVE.with(|a| *a.borrow_mut() = Some(Active { det, server, part, last: (p.origin, p.dir), view }));
             }
             (Some(a), p) => {
                 if let Some(p) = p {
@@ -145,7 +162,7 @@ impl Game {
                         let ray = drag::cursor_ray(p.origin, p.dir);
                         self.drag_client_event(a.det, "DragContinue", &ray, view, None, mode);
                         if a.server {
-                            self.with_side(Side::Server, |rt, _, _| drag::motion(&rt.lua, &ray, view, mode));
+                            self.server_drag(player, DragStep::Move(Cursor { origin: p.origin, dir: p.dir, view, mode }));
                         }
                         ACTIVE.with(|x| *x.borrow_mut() = Some(Active { last: (p.origin, p.dir), view, ..a }));
                     }
@@ -154,7 +171,7 @@ impl Game {
                     let ray = drag::cursor_ray(a.last.0, a.last.1);
                     self.drag_client_event(a.det, "DragEnd", &ray, a.view, None, mode);
                     if a.server {
-                        self.with_side(Side::Server, |rt, _, _| drag::end(&rt.lua));
+                        self.server_drag(player, DragStep::End);
                     }
                     ACTIVE.with(|x| *x.borrow_mut() = None);
                     let _ = a.part;
@@ -162,6 +179,33 @@ impl Game {
             }
             _ => {}
         }
+    }
+
+    /// `player`'s drag on the server, here or at a guest's host. Whether the
+    /// server took a Start (a guest goes on as if: its host drops the rest).
+    pub(super) fn server_drag(&mut self, player: Ref, step: DragStep) -> bool {
+        if self.play.as_mut().is_some_and(|s| s.guest.is_some() && s.ask_host(guest_character::Request::Drag(step.clone()))) {
+            return true;
+        }
+        self.with_side(Side::Server, |rt, _, _| match step {
+            DragStep::Start { part, hit, normal, at } => {
+                let ray = drag::cursor_ray(at.origin, at.dir);
+                drag::start(&rt.lua, part, player, &ray, at.view, hit, normal, at.mode).ok().flatten().is_some()
+            }
+            DragStep::Move(at) => drag::motion(&rt.lua, &drag::cursor_ray(at.origin, at.dir), at.view, at.mode).is_ok(),
+            DragStep::End => drag::end(&rt.lua).is_ok(),
+        })
+        .unwrap_or(false)
+    }
+
+    /// Whether `player`'s character may start the drag of `part`, as its own
+    /// client decides it.
+    pub(super) fn drag_in_reach(&self, part: Ref) -> bool {
+        let Some(det) = drag::detector_for(&self.doc, part) else { return false };
+        let reach = roblox_editor_render::scene::f32_of(self.doc.prop(det, "MaxActivationDistance")).unwrap_or(32.0);
+        self.character_pos_for_drag()
+            .zip(roblox_editor_render::scene::xform_of(&self.doc, part))
+            .is_none_or(|(at, x)| (x.pos - at).length() <= reach + mech::WALK_SPEED * 0.5)
     }
 
     /// The player's character position (for MaxActivationDistance).

@@ -635,7 +635,7 @@ impl Game {
     /// The root scripts put on either side since the last published pose.
     /// Studio drops owner poses older than a server CFrame write until the
     /// client acknowledges it.
-    fn hum_written_root(doc: &Document, s: &PlaySession) -> Option<Xform> {
+    pub(super) fn hum_written_root(doc: &Document, s: &PlaySession) -> Option<Xform> {
         let ch = s.character.as_ref()?;
         let last = ch.last_root?;
         let root = ch.rig.root;
@@ -958,7 +958,9 @@ impl Game {
                 if let Some(s) = self.play.as_mut() {
                     s.game.move_target = None;
                 }
-                self.with_side(Side::Server, |rt, _, _| rt.fire(humanoid, "MoveToFinished", vec![Value::Boolean(true)]));
+                if !self.play.as_mut().is_some_and(|s| s.ask_host(guest_character::Request::Walked)) {
+                    self.with_side(Side::Server, |rt, _, _| rt.fire(humanoid, "MoveToFinished", vec![Value::Boolean(true)]));
+                }
                 dir = Vec3::ZERO;
                 mag = 0.0;
             } else {
@@ -1532,7 +1534,7 @@ impl Game {
     /// buoyancy and drag; false in Running / Freefall / Jumping / GettingUp;
     /// Studio probe T17: a limb a script made collide stays so until the next
     /// state change; the HumanoidRootPart is never reset), on both copies.
-    fn hum_state_collide(&mut self, model: Ref, state: State) {
+    pub(super) fn hum_state_collide(&mut self, model: Ref, state: State) {
         let want = state == State::Swimming;
         let limbs: Vec<Ref> = self
             .doc
@@ -1566,7 +1568,7 @@ impl Game {
 
     /// The colliders follow each part's CanCollide and CollisionGroup (the
     /// owning client's copy).
-    fn hum_sync_collide(&mut self, model: Ref) {
+    pub(super) fn hum_sync_collide(&mut self, model: Ref) {
         let Some(s) = self.play.as_mut() else { return };
         let client = s.other_doc.as_ref().filter(|_| !s.character_server_owned(&self.doc));
         let mut collide: HashMap<Ref, bool> = HashMap::new();
@@ -1858,7 +1860,7 @@ impl Game {
     }
 
     /// Builds the character's body when it has none (spawn, a rebuilt world).
-    fn ensure_hum_body(&mut self, model: Ref, root: Ref) {
+    pub(super) fn ensure_hum_body(&mut self, model: Ref, root: Ref) {
         let mut seen = 0usize;
         let mut parts: Vec<(Ref, Xform)> = self
             .doc
@@ -2124,7 +2126,8 @@ impl Game {
         let state = ch.state;
         // Humanoid.FloorMaterial: the floor's material in the floor states,
         // else Air (Seated, PlatformStanding, FallingDown…).
-        let floor = match ch.dynamic.floor_part.filter(|_| senses_floor(state) && ch.dynamic.had_floor) {
+        let remote = ch.remote.as_ref().map(|r| r.floor);
+        let floor = remote.unwrap_or_else(|| match ch.dynamic.floor_part.filter(|_| senses_floor(state) && ch.dynamic.had_floor) {
             None => mech::MATERIAL_AIR,
             Some(p) if self.doc.class_of(p).is_some_and(|k| k == "Terrain") => s
                 .physics
@@ -2136,12 +2139,12 @@ impl Game {
             Some(p) => roblox_editor_render::scene::enum_u32(self.doc.prop(p, "Material"))
                 .or_else(|| s.other_doc.as_ref().and_then(|cd| roblox_editor_render::scene::enum_u32(cd.prop(p, "Material"))))
                 .unwrap_or(256),
-        };
+        });
         if floor != ch.floor_material {
             ch.floor_material = floor;
             out.floor_changed = Some(floor);
         }
-        out.touches = Some(s.physics.humanoid_touching(model));
+        out.touches = ch.remote.is_none().then(|| s.physics.humanoid_touching(model));
         let root = ch.rig.root;
         let server_owned = s.character_server_owned(&self.doc);
         let fell = root_xf.pos.y < s.physics.fallen_height;
@@ -2177,13 +2180,18 @@ impl Game {
             }
         }
         if fell {
-            if let Some(inst) = self.doc.dom.get_by_ref_mut(humanoid) {
-                inst.properties.insert(ustr("Health"), Variant::Float32(0.0));
-            }
-            self.doc.mark_prop(humanoid, ustr("Health"));
-            self.record(RepOp::Prop(humanoid, "Health".into()));
-            self.kill_character();
+            self.character_fell(humanoid);
         }
+    }
+
+    /// Below FallenPartsDestroyHeight.
+    pub(super) fn character_fell(&mut self, humanoid: Ref) {
+        if let Some(inst) = self.doc.dom.get_by_ref_mut(humanoid) {
+            inst.properties.insert(ustr("Health"), Variant::Float32(0.0));
+        }
+        self.doc.mark_prop(humanoid, ustr("Health"));
+        self.record(RepOp::Prop(humanoid, "Health".into()));
+        self.kill_character();
     }
 }
 
