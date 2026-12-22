@@ -447,10 +447,21 @@ end
 
 -- Follows a route to `goal()`. `arrived` decides when the character is there.
 local function travel(goal, arrived, avoid)
-	for attempt = 1, 5 do
+	local attempt, nudges, nearestYet = 0, 0, math.huge
+	while attempt < 5 do
+		attempt += 1
 		local root, humanoid = alive()
+		-- A route starts on the floor, so let a jump land first.
+		local air = 1.5
+		while air > 0 and humanoid.FloorMaterial == Enum.Material.Air do
+			air -= frame()
+			root, humanoid = alive()
+		end
 		if arrived(root, humanoid) then return true end
 		local target = goal()
+		-- Every part of the way that was really walked earns fresh tries.
+		local remaining = (target - root.Position).Magnitude
+		if remaining < nearestYet - 8 then nearestYet, attempt = remaining, 1 end
 		local from = root.Position
 		local points = route(from, target)
 		if not points then
@@ -470,14 +481,29 @@ local function travel(goal, arrived, avoid)
 				if points then break end
 			end
 		end
-		if not points then return false end
+		if not points then
+			-- No route starts on a car's roof or beside a wall. Walk on a little and look again.
+			if nudges == 2 then return false end
+			nudges += 1
+			local time = 0.9
+			steer(function() return target end, function(body, being)
+				time -= 1 / 60
+				return time <= 0 or arrived(body, being)
+			end, false)
+			continue
+		end
+		nudges = 0
 		local lost = false
 		for index = 2, #points do
 			local waypoint = points[index]
 			local last = index == #points
+			local along = flat(waypoint.Position - points[index - 1].Position)
 			local ok = steer(function() return waypoint.Position end, function(body, being)
 				if arrived(body, being) then return true end
-				local away = flat(waypoint.Position - body.Position).Magnitude
+				local remains = flat(waypoint.Position - body.Position)
+				local away = remains.Magnitude
+				local walked = waypoint.Action ~= Enum.PathWaypointAction.Jump and not last
+				if walked and away < 5 and remains:Dot(along) < 0 then return true end
 				return away < (if last then 1 else 2.2) and (waypoint.Action ~= Enum.PathWaypointAction.Jump or being.FloorMaterial ~= Enum.Material.Air)
 			end, waypoint.Action == Enum.PathWaypointAction.Jump)
 			root, humanoid = alive()
@@ -633,9 +659,18 @@ local function changes(before)
 	end
 	local fresh = 0
 	for line in after.lines do
-		if not before.lines[line] and fresh < 3 then
+		-- A running clock is not a result.
+		if not string.match(line, "^%d+:%d%d$") and not before.lines[line] and fresh < 3 then
 			fresh += 1
 			table.insert(words, `the screen now shows "{line}"`)
+		end
+	end
+	if fresh == 0 then
+		for line in before.lines do
+			if not after.lines[line] and not string.match(line, "^%d+:%d%d$") and fresh < 2 then
+				fresh += 1
+				table.insert(words, `the screen no longer shows "{line}"`)
+			end
 		end
 	end
 	return if #words > 0 then " " .. string.upper(string.sub(words[1], 1, 1)) .. string.sub(table.concat(words, "; "), 2) .. "." else ""
@@ -801,7 +836,10 @@ acts.use = function(action)
 	local _, holding = tools()
 	local thing = if action.ref then needThing(action) else holding
 	if not thing then fail("The character holds nothing to use.") end
-	if thing:IsA("GuiObject") then return acts.press(action) end
+	if thing:IsA("GuiObject") then
+		if not thing:IsA("GuiButton") and not thing:IsA("TextBox") then fail("That is only text on the screen.") end
+		return acts.press(action)
+	end
 	local target = thing ~= holding and holding and thing:IsA("Model") and thing:FindFirstChildOfClass("Humanoid") and thing
 	if target then
 		if not goNear(target, 5) then fail(`Could not get close to {nameOf(target)}.`) end
@@ -837,6 +875,15 @@ acts.use = function(action)
 	local name = nameOf(thing)
 	if not walkInto(thing) then fail(`Could not reach {name}.`) end
 	local _, humanoid = body()
+	if thing:IsA("Seat") or thing:IsA("VehicleSeat") then
+		-- The server seats the character a moment after the touch.
+		for _ = 1, 60 do
+			if humanoid and humanoid.Sit then break end
+			frame()
+			_, humanoid = alive()
+		end
+		if not (humanoid and humanoid.Sit) then fail(`Touched {name}, but the character did not sit down.`) end
+	end
 	if humanoid and humanoid.Sit then return `Now sitting on {name}.` end
 	return `Walked into {name}; it has nothing to press.`
 end
@@ -909,7 +956,9 @@ local function begin(action)
 		end
 		-- The server needs a moment to answer what the act set off.
 		if action.act ~= "look" and action.act ~= "move-to" then rest(0.45) end
-		return { done = true, ok = true, say = words .. changes(before) }
+		local seen = changes(before)
+		if seen == "" and action.act == "press" then seen = " Nothing visible changed." end
+		return { done = true, ok = true, say = words .. seen }
 	end)
 	return {}
 end
