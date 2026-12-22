@@ -66,6 +66,8 @@ export async function checkControl(call, evaluate, command, origin) {
   await pause(500);
   assert.deepEqual(await place(), rested, 'The character kept walking after a halt');
 
+  // The page takes the keyboard and gives it back, with no click in the game.
+  await evaluate(`(() => { const button = document.body.appendChild(document.createElement('button')); button.focus(); document.querySelector('iframe').focus(); button.remove(); })()`);
   await walk();
   for (const type of ['keyDown', 'keyUp'])
     await call('Input.dispatchKeyEvent', {type, key: 'a', code: 'KeyA', windowsVirtualKeyCode: 65});

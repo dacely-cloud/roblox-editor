@@ -406,6 +406,10 @@ async function boot(origin, isolated) {
     canvas.focus();
   });
   document.body.append(enable);
+  // A page that focuses this frame again reaches its body. The next key belongs to the game.
+  window.addEventListener('focus', () => {
+    if (document.activeElement === document.body) canvas.focus({preventScroll: true});
+  });
   window.__rswAudioState = (state, voices) => {
     enable.hidden = !voices || state !== 'suspended';
   };
