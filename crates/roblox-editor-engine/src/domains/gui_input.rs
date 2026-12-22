@@ -798,7 +798,7 @@ fn input_object(lua: &Lua, fields: Table) -> mlua::Result<Value> {
 pub fn install(lua: &Lua) -> mlua::Result<()> {
     path2d::install(lua)?;
     let g = lua.create_table()?;
-    g.set("require_serial_input", lua.create_function(|lua, ()| crate::runtime::actor_vm::require_serial(lua))?)?;
+    g.set("require_serial_input", lua.create_function(|lua, function: String| crate::runtime::actor_vm::require_serial(lua, &function))?)?;
     // fire(inst, name, ...): queue an event the way the engine does.
     g.set(
         "fire",

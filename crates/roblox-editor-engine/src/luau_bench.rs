@@ -381,7 +381,7 @@ fn react_cases(filter: &str, report: &mut dyn FnMut(&str, (f64, f64))) {
     let rt = Runtime::new().unwrap();
     rt.enter(World::new(doc, RunMode::Run));
     rt.bind_globals().unwrap();
-    crate::runtime::world(&rt.lua).unwrap().core_scripts = installed;
+    crate::runtime::world(&rt.lua).unwrap().core_scripts = installed.into();
     let core = crate::runtime::security::CORE;
     let cases = crate::runtime::security::with_main_identity(&rt.lua, core, || load(&rt, REACT));
     rt.dispatch();

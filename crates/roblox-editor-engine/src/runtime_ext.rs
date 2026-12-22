@@ -753,7 +753,12 @@ fn terrain_call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Re
     let (mut voxels, pending) = {
         let mut w = world(lua)?;
         match w.terrain_edit.take() {
-            Some((r, v)) if r == this => (Grid::Own(v), true),
+            // (A parallel phase shares the copy with other VMs and only reads.)
+            Some((r, v)) if r == this && read_only => {
+                w.terrain_edit = Some((r, v.clone()));
+                (Grid::Shared(v), false)
+            }
+            Some((r, v)) if r == this => (Grid::Own(std::sync::Arc::unwrap_or_clone(v)), true),
             other => {
                 w.terrain_edit = other;
                 if read_only {
@@ -1212,14 +1217,14 @@ fn terrain_call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Re
         Ok((mutated, val)) => {
             if mutated || pending {
                 if let Grid::Own(v) = voxels {
-                    world(lua)?.terrain_edit = Some((this, v));
+                    world(lua)?.terrain_edit = Some((this, v.into()));
                 }
             }
             Ok(val)
         }
         Err(e) => {
             if let (true, Grid::Own(v)) = (pending, voxels) {
-                world(lua)?.terrain_edit = Some((this, v));
+                world(lua)?.terrain_edit = Some((this, v.into()));
             }
             Err(e)
         }
@@ -1265,6 +1270,7 @@ pub fn flush_terrain(lua: &Lua) {
     let Some((r, v)) = w.terrain_edit.take() else {
         return;
     };
+    let v = std::sync::Arc::unwrap_or_clone(v);
     if w.d().dom.get_by_ref(r).is_none() {
         return;
     }
@@ -1659,7 +1665,7 @@ fn sync_tag_cache<'a>(
         doc::Mark::Prop(r, n) if n == key => prop_marks.push(r),
         _ => {}
     };
-    let incremental = if w.actor_owner.is_some() {
+    let incremental = if w.vm.is_some() {
         match w.vm_marks(doc::Reader::Tags, &mut c.cursor) {
             doc::Marks::Some(m) if !need_all => { m.iter().for_each(visit); true }
             _ => false,
@@ -2713,7 +2719,7 @@ fn query_parts(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
         .ok_or_else(|| rt_err("query cache missing"))?;
     let mut m = std::mem::take(&mut c.scratch_marks);
     m.clear();
-    let incremental = if w.actor_owner.is_some() {
+    let incremental = if w.vm.is_some() {
         match w.vm_marks(doc::Reader::Query, &mut c.cursor) {
             doc::Marks::Some(marks) if c.doc_id == w.d().id => {
                 m.extend_from_slice(&marks);

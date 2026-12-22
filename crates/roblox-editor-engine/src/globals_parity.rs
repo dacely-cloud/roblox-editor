@@ -20,6 +20,8 @@
 use mlua::{ffi, Function, Lua, Table, Thread, Value};
 use std::ffi::CStr;
 use std::os::raw::{c_char, c_int};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{LazyLock, Mutex, MutexGuard};
 
 /// The compatibility version Studio reports.
 pub const VERSION: &str = "0.744.0.7441077";
@@ -51,43 +53,51 @@ pub fn current_thread_env(lua: &Lua) -> Option<Table> {
     }
 }
 
-thread_local! {
-    static MEM_CAT_NONEMPTY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static MEM_CATS: std::cell::RefCell<rustc_hash::FxHashMap<usize, String>> =
-        std::cell::RefCell::new(rustc_hash::FxHashMap::default());
+/// `debug.setmemorycategory` tags by Luau thread. Process-wide: an Actor's
+/// Luau VM runs on whichever crew thread takes it.
+static MEM_CATS: LazyLock<Mutex<rustc_hash::FxHashMap<usize, String>>> = LazyLock::new(Mutex::default);
+/// Whether any thread has a tag (the calls below run at every resume).
+static MEM_CAT_NONEMPTY: AtomicBool = AtomicBool::new(false);
+
+fn mem_cats() -> MutexGuard<'static, rustc_hash::FxHashMap<usize, String>> {
+    MEM_CATS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[inline]
+fn any_mem_cats() -> bool {
+    MEM_CAT_NONEMPTY.load(Ordering::Acquire)
 }
 
 #[inline]
 pub(crate) fn set_memory_category(thread_ptr: usize, tag: String) -> Option<String> {
-    MEM_CAT_NONEMPTY.with(|f| f.set(true));
-    MEM_CATS.with(|m| m.borrow_mut().insert(thread_ptr, tag))
+    let mut map = mem_cats();
+    MEM_CAT_NONEMPTY.store(true, Ordering::Release);
+    map.insert(thread_ptr, tag)
 }
 
 #[inline]
 pub(crate) fn get_memory_category(thread_ptr: usize) -> Option<String> {
-    if !MEM_CAT_NONEMPTY.with(|f| f.get()) {
+    if !any_mem_cats() {
         return None;
     }
-    MEM_CATS.with(|m| m.borrow().get(&thread_ptr).cloned())
+    mem_cats().get(&thread_ptr).cloned()
 }
 
 #[inline]
 pub(crate) fn inherit_memory_category(parent_ptr: usize, child_ptr: usize) {
-    if !MEM_CAT_NONEMPTY.with(|f| f.get()) {
+    if !any_mem_cats() {
         return;
     }
-    MEM_CATS.with(|m| {
-        let mut map = m.borrow_mut();
-        if let Some(tag) = map.get(&parent_ptr).cloned() {
-            map.insert(child_ptr, tag);
-        }
-    });
+    let mut map = mem_cats();
+    if let Some(tag) = map.get(&parent_ptr).cloned() {
+        map.insert(child_ptr, tag);
+    }
 }
 
 /// Gives thread `to` the memory category thread `from` has now (or none).
 #[inline]
 pub(crate) fn copy_memory_category(from: usize, to: usize) {
-    if !MEM_CAT_NONEMPTY.with(|f| f.get()) {
+    if !any_mem_cats() {
         return;
     }
     match get_memory_category(from) {
@@ -100,16 +110,14 @@ pub(crate) fn copy_memory_category(from: usize, to: usize) {
 
 #[inline]
 pub(crate) fn forget_memory_category(thread_ptr: usize) {
-    if !MEM_CAT_NONEMPTY.with(|f| f.get()) {
+    if !any_mem_cats() {
         return;
     }
-    MEM_CATS.with(|m| {
-        let mut map = m.borrow_mut();
-        map.remove(&thread_ptr);
-        if map.is_empty() {
-            MEM_CAT_NONEMPTY.with(|f| f.set(false));
-        }
-    });
+    let mut map = mem_cats();
+    map.remove(&thread_ptr);
+    if map.is_empty() {
+        MEM_CAT_NONEMPTY.store(false, Ordering::Release);
+    }
 }
 
 /// Zero-overhead raw-state version of `current_thread_env`: returns `None` when
@@ -968,9 +976,11 @@ pub fn new_env_in(lua: &Lua, script: Option<Value>, vm: Option<&Table>) -> mlua:
 /// [verified: Roblox engineers on the DevForum, "Insufficient documentation
 /// about actors" (2619278) and "Data stored in Roblox global `shared` seems
 /// to cross actor boundaries" (2746571): `shared` and `_G` belong to a VM;
-/// several Actors may share one, as many as the CPU has cores. Each Actor
-/// getting a VM to itself is an estimate of that assignment, which the
-/// engine picks and scripts can't observe]
+/// several Actors may share one, as many as the CPU has cores. The engine
+/// picks which; every Actor seeing its own `_G`, `shared` and module results
+/// whichever VM it shares is an estimate, the Actor reference's own words:
+/// "ModuleScripts required by an Actor are not shared or cached across
+/// Actors"]
 pub fn actor_vm(lua: &Lua, actor: rbx_dom_weak::types::Ref) -> mlua::Result<Table> {
     let vms = reg::<Table>(lua, "rs_actor_vms")?;
     let key = actor.to_string();
@@ -984,6 +994,13 @@ pub fn actor_vm(lua: &Lua, actor: rbx_dom_weak::types::Ref) -> mlua::Result<Tabl
     vm.raw_set("loading_by", lua.create_table()?)?;
     vms.raw_set(key, &vm)?;
     Ok(vm)
+}
+
+/// Drops what `actor_vm` keeps for a destroyed Actor.
+pub fn forget_actor_vm(lua: &Lua, actor: rbx_dom_weak::types::Ref) {
+    if let Ok(vms) = reg::<Table>(lua, "rs_actor_vms") {
+        let _ = vms.raw_remove(actor.to_string());
+    }
 }
 
 /// The test harness's environment: scripts' `_G` and `shared`, and every

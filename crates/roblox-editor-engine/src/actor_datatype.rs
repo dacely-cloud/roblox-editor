@@ -22,7 +22,7 @@ pub(crate) struct Datatype(Arc<dyn Fn(&Lua) -> mlua::Result<Value> + Send + Sync
 /// it at its next resumption point.
 #[derive(Clone)]
 pub(super) struct ForeignConn {
-    owner: Option<Ref>,
+    owner: Option<actor_vm::VmId>,
     key: (Ref, rbx_dom_weak::Ustr),
     id: u64,
     live: Arc<AtomicBool>,
@@ -46,9 +46,9 @@ impl UserData for ForeignConn {
     }
 }
 
-/// The Actor whose VM `lua` is (None: the side's own).
-fn owner_of(lua: &Lua) -> Option<Ref> {
-    lua.try_app_data_ref::<actor_vm::Local>().ok().flatten().map(|a| a.actor)
+/// Which of the side's Actors' VMs `lua` is (None: the side's own).
+fn owner_of(lua: &Lua) -> Option<actor_vm::VmId> {
+    lua.try_app_data_ref::<World>().ok().flatten().and_then(|w| w.vm)
 }
 
 /// A signal's event name (the text of a script-named slot).
@@ -60,7 +60,7 @@ fn signal_name(lua: &Lua, name: rbx_dom_weak::Ustr) -> String {
 }
 
 /// A connection made in VM `owner`, rebuilt in another VM.
-fn connection(owner: Option<Ref>, key: (Ref, rbx_dom_weak::Ustr), id: u64, live: Arc<AtomicBool>) -> Datatype {
+fn connection(owner: Option<actor_vm::VmId>, key: (Ref, rbx_dom_weak::Ustr), id: u64, live: Arc<AtomicBool>) -> Datatype {
     Datatype(Arc::new(move |lua| {
         let ud = if owner_of(lua) == owner {
             lua.create_userdata(LConn { key, id })?

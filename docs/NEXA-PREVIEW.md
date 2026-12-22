@@ -122,6 +122,18 @@ WebGPU the check reads each frame back from the player's own device.
 The typing check covers keys, editing, inserted text and an input method in a
 game TextBox, then confirms that keys return to the game.
 
+Actors run on that one thread, taking turns: their phases and results are
+those of the native player, without the speed of several cores. Running them
+at once needs WebAssembly memory shared between workers, which a browser
+allows only in a cross-origin isolated document. Chat and the shared page
+open the player from a `blob:` URL in a sandboxed frame, which takes its
+isolation from the page around it. Measured in Chrome 156: with an ordinary
+page the frame and a blob worker in it are not isolated and a shared memory cannot be
+posted (DataCloneError). They are isolated if the whole page is, through
+`Document-Isolation-Policy: isolate-and-require-corp`, or COOP and COEP
+with `allow="cross-origin-isolated"` on the frame. The player would then
+also need a second build, with atomics and a rebuilt standard library.
+
 ## Desktop graphics
 
 The desktop frame checks the wgpu adapter used by the actual presentation

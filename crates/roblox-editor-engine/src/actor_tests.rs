@@ -409,7 +409,7 @@ fn actor_parallel_signal_preserves_phase_after_wait_and_defer() {
 }
 
 #[test]
-fn actor_parallel_destroy_retires_worker_before_parked_write() {
+fn actor_parallel_destroy_drops_a_parked_write() {
     watchdog(|| {
         let mut d = Document::new_place();
         let script = actor_script(&mut d, "Retired", r#"
@@ -428,58 +428,581 @@ fn actor_parallel_destroy_retires_worker_before_parked_write() {
     });
 }
 
-/// An engine panic inside one Actor's VM stops that Actor only: the side's
-/// DataModel comes back, the failure is reported, the worker is dropped
-/// (its thread joined), and other Actors and the side's VM keep running.
+/// A place whose scripts sit under Actors `name1`..., started in order.
+fn run_actors(limit: usize, sources: &[(&str, &str)]) -> Runtime {
+    let mut d = Document::new_place();
+    let scripts: Vec<Ref> = sources.iter().map(|(name, source)| actor_script(&mut d, name, source)).collect();
+    let rt = Runtime::new().unwrap();
+    actor_scheduler::set_limit(&rt.lua, limit);
+    rt.enter(World::new(d, RunMode::Run));
+    rt.bind_globals().unwrap();
+    for s in scripts { rt.run_script(s); }
+    rt
+}
+
+fn step(rt: &Runtime, frames: usize) {
+    for _ in 0..frames { rt.step(1.0 / 60.0); }
+}
+
+fn check(rt: &Runtime, source: &str) {
+    rt.lua.load(source).exec().unwrap();
+}
+
+/// An engine panic under one Actor's script stops that Actor only: it is
+/// reported, and the Actors sharing its Luau VM, other VMs and the side's
+/// own keep running.
 #[test]
-fn actor_worker_panic_stops_only_that_actor() {
-    watchdog(|| {
-        let mut d = Document::new_place();
-        let broken = actor_script(&mut d, "Broken", r#"
-            task.wait()
-            __rs_actor_test_panic()
-        "#);
-        let healthy = actor_script(&mut d, "Healthy", r#"
+fn actor_panic_stops_only_that_actor() {
+    watchdog(|| for limit in [1, 2] {
+        let healthy = r#"
             for i = 1, 4 do
                 task.wait()
-                workspace:SetAttribute("healthy", i)
+                workspace:SetAttribute(script.Parent.Name, i)
             end
+        "#;
+        let broken = r#"
+            task.delay(0.1, function() workspace:SetAttribute("zombie", true) end)
+            task.wait()
+            __rs_actor_test_panic()
+        "#;
+        let in_parallel = r#"
+            task.delay(0.1, function() workspace:SetAttribute("zombie", true) end)
+            task.desynchronize()
+            __rs_actor_test_panic()
+        "#;
+        let rt = run_actors(limit, &[("Broken", broken), ("Left", healthy), ("Torn", in_parallel), ("Right", healthy)]);
+        assert_eq!(actor_scheduler::census(&rt.lua), (limit, 4));
+        step(&rt, 12);
+        check(&rt, r#"
+            workspace:SetAttribute("host", true)
+            assert(workspace:GetAttribute("Left") == 4 and workspace:GetAttribute("Right") == 4 and workspace:GetAttribute("host"))
+            assert(not workspace:GetAttribute("zombie"), "a stopped Actor's thread ran")
         "#);
-        let rt = Runtime::new().unwrap();
-        rt.enter(World::new(d, RunMode::Run));
-        rt.bind_globals().unwrap();
-        rt.run_script(broken);
-        rt.run_script(healthy);
-        assert_eq!(actor_scheduler::workers(&rt.lua), 2);
-        for _ in 0..8 { rt.step(1.0 / 60.0); }
-        rt.lua.load(r#"workspace:SetAttribute("host", true)"#).exec().unwrap();
-        rt.lua.load(r#"assert(workspace:GetAttribute("healthy") == 4 and workspace:GetAttribute("host"))"#).exec().unwrap();
-        assert_eq!(actor_scheduler::workers(&rt.lua), 1, "the failed worker is dropped");
+        assert_eq!(actor_scheduler::census(&rt.lua).0, limit, "the VM goes on without the failed Actor");
         let out = rt.leave().output;
-        assert!(out.iter().any(|(level, line)| *level == Level::Error && line.contains("Broken") && line.contains("internal error")), "{out:?}");
+        for name in ["Broken", "Torn"] {
+            assert!(out.iter().any(|(level, line)| *level == Level::Error && line.contains(name) && line.contains("internal error")), "{out:?}");
+        }
     });
 }
 
-/// Destroying Actors ends their VMs: no worker (thread) outlives its Actor.
+/// Destroyed Actors leave their VMs, which take the next Actors.
 #[test]
-fn actor_destroy_joins_its_worker() {
+fn actor_destroy_frees_its_place() {
     watchdog(|| {
         let mut d = Document::new_place();
         let scripts: Vec<Ref> = (0..6).map(|i| actor_script(&mut d, &format!("A{i}"), "task.wait(60)")).collect();
         let rt = Runtime::new().unwrap();
+        actor_scheduler::set_limit(&rt.lua, 4);
         rt.enter(World::new(d, RunMode::Run));
         rt.bind_globals().unwrap();
         for s in scripts { rt.run_script(s); }
-        rt.step(1.0 / 60.0);
-        assert_eq!(actor_scheduler::workers(&rt.lua), 6);
-        rt.lua.load(r#"
-            for _, a in game:GetService("ServerScriptService"):GetChildren() do
-                if a:IsA("Actor") then a:Destroy() end
-            end
-        "#).exec().unwrap();
-        rt.step(1.0 / 60.0);
-        assert_eq!(actor_scheduler::workers(&rt.lua), 0);
+        step(&rt, 1);
+        assert_eq!(actor_scheduler::census(&rt.lua), (4, 6));
+        for round in 0..3 {
+            check(&rt, r#"
+                local sss = game:GetService("ServerScriptService")
+                local keep = sss.A1:Clone()
+                for _, a in sss:GetChildren() do if a:IsA("Actor") then a:Destroy() end end
+                keep.Parent = sss
+            "#);
+            step(&rt, 2);
+            assert_eq!(actor_scheduler::census(&rt.lua), (4, 1), "round {round}");
+        }
         check_output(rt, "", 0);
     });
 }
 
+/// Many more Actors than VMs: each still has its own `_G`, `shared` and
+/// module results, its messages reach it alone, and its phases switch.
+#[test]
+fn actors_sharing_a_vm_stay_apart() {
+    watchdog(|| for limit in [1, 3] {
+        const N: usize = 40;
+        let mut d = Document::new_place();
+        let rs = d.find_child(d.dom.root_ref(), "ReplicatedStorage").unwrap();
+        d.dom.insert(rs, InstanceBuilder::new("ModuleScript").with_name("Mine").with_property("Source", r#"
+            shared.loads = (shared.loads or 0) + 1
+            return {id = 0}
+        "#));
+        let scripts: Vec<Ref> = (0..N).map(|i| actor_script(&mut d, &format!("A{i}"), r#"
+            local actor = script:GetActor()
+            assert(_G.owner == nil and shared.owner == nil and shared.loads == nil, "another Actor's globals")
+            _G.owner, shared.owner = actor.Name, actor.Name
+            local mine = require(game.ReplicatedStorage.Mine)
+            assert(mine.id == 0 and shared.loads == 1, "another Actor's module")
+            mine.id = actor.Name
+            actor:BindToMessageParallel("ping", function(n)
+                assert(not pcall(function() workspace.Name = "x" end), "wrote in parallel")
+                assert(_G.owner == actor.Name and require == require)
+                task.synchronize()
+                assert(shared.owner == actor.Name and mine.id == actor.Name)
+                workspace:SetAttribute(actor.Name, (workspace:GetAttribute(actor.Name) or 0) + n)
+            end)
+        "#)).collect();
+        let rt = Runtime::new().unwrap();
+        actor_scheduler::set_limit(&rt.lua, limit);
+        rt.enter(World::new(d, RunMode::Run));
+        rt.bind_globals().unwrap();
+        for s in scripts { rt.run_script(s); }
+        assert_eq!(actor_scheduler::census(&rt.lua), (limit, N));
+        check(&rt, r#"
+            for i, a in game:GetService("ServerScriptService"):GetChildren() do a:SendMessage("ping", i) end
+            assert(_G.owner == nil and shared.owner == nil)
+        "#);
+        step(&rt, 2);
+        check(&rt, r#"
+            for i, a in game:GetService("ServerScriptService"):GetChildren() do
+                assert(workspace:GetAttribute(a.Name) == i, a.Name)
+            end
+        "#);
+        check_output(rt, "", 0);
+    });
+}
+
+/// A Script may bind to the messages of any Actor above it, no other's.
+#[test]
+fn actor_messages_bind_only_below_the_actor() {
+    watchdog(|| for limit in [1, 2] {
+        let mut d = Document::new_place();
+        let sss = d.find_child(d.dom.root_ref(), "ServerScriptService").unwrap();
+        let outer = d.dom.insert(sss, InstanceBuilder::new("Actor").with_name("Outer"));
+        let inner = d.dom.insert(outer, InstanceBuilder::new("Actor").with_name("Inner"));
+        let source = r#"
+            assert(script:GetActor() == script.Parent, "the nearest Actor")
+            local outer = game:GetService("ServerScriptService").Outer
+            local function try(actor)
+                return pcall(function()
+                    actor:BindToMessage("hello", function() print(script.Name, "heard", actor.Name) end)
+                end)
+            end
+            print(script.Name, try(outer), try(outer.Inner))
+        "#;
+        let scripts = [(outer, "OuterScript"), (inner, "InnerScript")]
+            .map(|(a, name)| d.dom.insert(a, InstanceBuilder::new("Script").with_name(name).with_property("Source", source)));
+        let rt = Runtime::new().unwrap();
+        actor_scheduler::set_limit(&rt.lua, limit);
+        rt.enter(World::new(d, RunMode::Run));
+        rt.bind_globals().unwrap();
+        for s in scripts { rt.run_script(s); }
+        check(&rt, r#"
+            local outer = game:GetService("ServerScriptService").Outer
+            outer:SendMessage("hello")
+            outer.Inner:SendMessage("hello")
+        "#);
+        step(&rt, 1);
+        let mut out: Vec<String> = rt.leave().output.into_iter().map(|(_, l)| l.split("  —  ").next().unwrap().to_owned()).collect();
+        out.sort();
+        assert_eq!(out, [
+            "InnerScript heard Inner", "InnerScript heard Outer", "InnerScript true true",
+            "OuterScript heard Outer",
+            "OuterScript true false Calling BindToMessage on an Actor is only allowed in scripts that are a descendent of that Actor",
+        ]);
+    });
+}
+
+/// What the API dump and the Parallel Luau pages allow in a parallel phase,
+/// with Studio's errors for the rest.
+#[test]
+fn actor_parallel_thread_safety() {
+    watchdog(|| {
+        let mut d = Document::new_place();
+        let rs = d.find_child(d.dom.root_ref(), "ReplicatedStorage").unwrap();
+        d.dom.insert(rs, InstanceBuilder::new("ModuleScript").with_name("M").with_property("Source", "return 1"));
+        let s = actor_script(&mut d, "A", r#"
+            local run = game:GetService("RunService")
+            local part = Instance.new("Part", workspace)
+            local frame = Instance.new("Frame")
+            local module = game.ReplicatedStorage.M
+            task.desynchronize()
+            local function refused(text, f)
+                local ok, why = pcall(f)
+                assert(not ok and tostring(why):find(text, 1, true), `{text}: {ok} {why}`)
+            end
+            refused("Property BasePart.CFrame is not safe to write in parallel", function() part.CFrame = CFrame.new() end)
+            refused("Property Instance.Parent is not safe to write in parallel", function() part.Parent = nil end)
+            refused("Property Instance.Parent is not safe to write in parallel", function() Instance.new("Part", workspace) end)
+            refused("Function Instance.Destroy is not safe to call in parallel", function() part:Destroy() end)
+            refused("Function Instance.SetAttribute is not safe to call in parallel", function() part:SetAttribute("a", 1) end)
+            refused("Function Instance.Destroy is not safe to call in parallel", function() part.Destroy(part) end)
+            refused("Function WorldRoot.Shapecast is not safe to call in parallel", function() workspace:Shapecast(part, Vector3.yAxis) end)
+            refused("Event RunService.Heartbeat is not safe to access in parallel", function() return run.Heartbeat end)
+            refused("Property GuiBase2d.AbsoluteSize is not safe to read in parallel", function() return frame.AbsoluteSize end)
+            refused("Function require is not safe to call in parallel", function() return require(module) end)
+            refused("Nothing is not a valid member of Part \"Workspace.Part\"", function() part:Nothing() end)
+            refused("Nothing is not a valid member of Part \"Workspace.Part\"", function() part.Nothing = 1 end)
+            refused("Nothing is not a valid member of Part \"Workspace.Part\"", function() return part.Nothing end)
+            -- (The Parallel Luau page's hit-detection sample.)
+            local made = Instance.new("Explosion")
+            local kept = Instance.new("Folder")
+            assert(made.ClassName == "Explosion" and made.Name == "Explosion" and made.Parent == nil)
+            assert(made.BlastRadius == 4 and made:IsA("Explosion") and made ~= kept)
+            task.synchronize()
+            made.DestroyJointRadiusPercent = 0
+            made.BlastPressure = 0
+            kept.Name = "Kept"
+            kept.Parent = workspace
+            assert(workspace:FindFirstChild("Kept") == kept and require(module) == 1)
+            task.desynchronize()
+            assert(workspace.Kept == kept and made.BlastPressure == 0)
+            print("rules done")
+        "#);
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.run_script(s);
+        step(&rt, 6);
+        check_output(rt, "rules done", 1);
+    });
+}
+
+/// Every thread-safe function answers in a parallel phase what it answers
+/// in a serial one.
+#[test]
+fn actor_parallel_reads_match_serial() {
+    watchdog(|| {
+        let mut d = Document::new_place();
+        let s = actor_script(&mut d, "A", r#"
+            local function make(class, props, parent)
+                local i = Instance.new(class)
+                for k, v in props do i[k] = v end
+                i.Parent = parent
+                return i
+            end
+            local players, http, tags = game:GetService("Players"), game:GetService("HttpService"), game:GetService("CollectionService")
+            local run, light, tweens = game:GetService("RunService"), game:GetService("Lighting"), game:GetService("TweenService")
+            local encoding, tables = game:GetService("EncodingService"), game:GetService("SharedTableRegistry")
+            local model = make("Model", {Name = "M"}, workspace)
+            local a = make("Part", {Name = "A", Anchored = true, Size = Vector3.new(4, 1, 4), Position = Vector3.new(0, 30, 0)}, model)
+            local b = make("Part", {Name = "B", Size = Vector3.new(2, 2, 2), Position = Vector3.new(0, 31.5, 0)}, model)
+            make("WeldConstraint", {Part0 = a, Part1 = b}, a)
+            local loose = make("Part", {Name = "Loose", Position = Vector3.new(0, 400, 90)}, workspace)
+            local hum = make("Humanoid", {}, model)
+            model.PrimaryPart = a
+            a:SetAttribute("n", 3)
+            tags:AddTag(b, "tagged")
+            workspace.Terrain:FillBall(Vector3.new(60, 20, 0), 8, Enum.Material.Grass)
+            local region = Region3.new(Vector3.new(48, 8, -12), Vector3.new(72, 32, 12)):ExpandToGrid(4)
+            local shared_table = SharedTable.new({n = 4})
+            tables:SetSharedTable("t", shared_table)
+            local camera = make("Camera", {CFrame = CFrame.lookAt(Vector3.new(0, 30, 30), Vector3.new(0, 30, 0))}, workspace)
+            local team = make("Team", {}, game:GetService("Teams"))
+            task.wait(0.1)
+            local params = RaycastParams.new()
+            params.FilterDescendantsInstances = {b}
+            local calls = {
+                raycast = function() return workspace:Raycast(Vector3.new(0, 40, 0), Vector3.new(0, -20, 0)) end,
+                filtered = function() return workspace:Raycast(Vector3.new(0, 40, 0), Vector3.new(0, -20, 0), params) end,
+                terrain = function() return workspace:Raycast(Vector3.new(60, 60, 0), Vector3.new(0, -60, 0)) end,
+                blockcast = function() return workspace:Blockcast(CFrame.new(0, 40, 0), Vector3.one, Vector3.new(0, -20, 0)) end,
+                spherecast = function() return workspace:Spherecast(Vector3.new(0, 40, 0), 1, Vector3.new(0, -20, 0)) end,
+                box = function() return workspace:GetPartBoundsInBox(CFrame.new(0, 31, 0), Vector3.one * 3) end,
+                radius = function() return workspace:GetPartBoundsInRadius(Vector3.new(0, 31, 0), 3) end,
+                inside = function() return workspace:GetPartsInPart(b) end,
+                voxels = function() return workspace.Terrain:ReadVoxels(region, 4) end,
+                channels = function() return workspace.Terrain:ReadVoxelChannels(region, 4, {"SolidMaterial", "SolidOccupancy"}) end,
+                material = function() return workspace.Terrain:GetMaterialColor(Enum.Material.Grass) end,
+                awake = function() return workspace:GetNumAwakeParts() end,
+                throttling = function() return workspace:GetPhysicsThrottling() end,
+                servertime = function() return workspace:GetServerTimeNow() > 0 end,
+                gametime = function() return workspace.DistributedGameTime > 0 end,
+                pivot = function() return model:GetPivot(), a:GetPivot() end,
+                collide = function() return a:CanCollideWith(b) end,
+                connected = function() return a:GetConnectedParts(true) end,
+                joints = function() return a:GetJoints() end,
+                mass = function() return b:GetMass(), b.AssemblyMass, b.AssemblyCenterOfMass, b.AssemblyRootPart, b.Mass end,
+                root = function() return b:GetRootPart() end,
+                velocity = function() return b:GetVelocityAtPosition(Vector3.zero), b.AssemblyLinearVelocity end,
+                grounded = function() return b:IsGrounded(), a:IsGrounded() end,
+                find = function() return workspace:FindFirstChild("B", true), workspace:FindFirstChildOfClass("Terrain"), workspace:FindFirstChildWhichIsA("Model") end,
+                up = function() return b:FindFirstAncestor("M"), b:FindFirstAncestorOfClass("Model"), b:FindFirstAncestorWhichIsA("PVInstance") end,
+                actor = function() return script:GetActor(), a:GetActor() end,
+                attributes = function() return a:GetAttribute("n"), a:GetAttributes() end,
+                children = function() return model:GetChildren(), model:GetDescendants() end,
+                names = function() return b:GetFullName(), b:IsDescendantOf(model), model:IsAncestorOf(b), b:IsA("BasePart") end,
+                tags = function() return b:GetTags(), b:HasTag("tagged"), tags:GetTagged("tagged"), tags:GetAllTags(), tags:HasTag(b, "tagged"), tags:GetTags(b) end,
+                json = function() return http:JSONEncode({1, 2, {a = true}}), http:JSONDecode('{"a":[1,2]}').a, http:UrlEncode("a b") end,
+                guid = function() return #http:GenerateGUID(false) end,
+                hash = function() return encoding:ComputeStringHash("x", Enum.HashAlgorithm.Sha256), encoding:Base64Encode(buffer.fromstring("hello")) end,
+                humanoid = function() return hum:GetState(), hum:GetStateEnabled(Enum.HumanoidStateType.Jumping), hum:GetCanCollideOnDeath(b, true), hum.Health, hum.MoveDirection, hum.FloorMaterial end,
+                sky = function() return light:GetMinutesAfterMidnight(), light:GetMoonDirection(), light:GetSunDirection() end,
+                camera = function() return camera:ScreenPointToRay(5, 6, 1), camera:ViewportPointToRay(5, 6, 1), camera:WorldToScreenPoint(Vector3.new(0, 30, 0)), camera:WorldToViewportPoint(Vector3.new(0, 30, 0)), camera.ViewportSize end,
+                players = function() return players:GetPlayers(), players:GetPlayerByUserId(1), team:GetPlayers(), players.MaxPlayers end,
+                sides = function() return run:IsClient(), run:IsServer(), run:IsRunMode(), run:IsStudio(), run:IsResimulating() end,
+                service = function() return game:FindService("Lighting"), game.JobId, game.PlaceId, game.CreatorId end,
+                sharedtable = function() return tables:GetSharedTable("t") == shared_table, shared_table.n end,
+                tween = function() return tweens:GetValue(0.3, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), tweens:SmoothDamp(0, 1, 0, 0.5, 10, 0.1) end,
+                shape = function() return b.CenterOfMass, b.CurrentPhysicalProperties, b.CollisionGroup end,
+                falling = function() return loose:GetNetworkOwner(), loose:GetNetworkOwnershipAuto(), loose.AssemblyLinearVelocity, loose:IsGrounded() end,
+                dug = function() return workspace.Terrain:ReadVoxels(Region3.new(Vector3.new(148, 8, -12), Vector3.new(172, 32, 12)):ExpandToGrid(4), 4) end,
+            }
+            local function text(v)
+                if typeof(v) == "table" then
+                    local out = {}
+                    for k, x in v do table.insert(out, `{k}={text(x)}`) end
+                    table.sort(out)
+                    return "{" .. table.concat(out, ",") .. "}"
+                elseif typeof(v) == "buffer" then return buffer.tostring(v)
+                elseif typeof(v) == "Instance" then return v:GetFullName() end
+                return `{typeof(v)}:{v}`
+            end
+            local function answers()
+                local out = {}
+                for name, f in calls do
+                    local r = table.pack(pcall(f))
+                    local parts = {}
+                    for i = 1, r.n do parts[i] = text(r[i]) end
+                    out[name] = table.concat(parts, "; ")
+                end
+                return out
+            end
+            workspace.Terrain:FillBall(Vector3.new(160, 20, 0), 8, Enum.Material.Rock) -- not written back yet
+            local serial = answers()
+            task.desynchronize()
+            local parallel = answers()
+            task.synchronize()
+            local after = answers()
+            for name in calls do
+                if serial[name] == after[name] and serial[name] ~= parallel[name] then
+                    print("DIFFERS", name, serial[name]:sub(1, 300), "|", parallel[name]:sub(1, 300))
+                elseif serial[name] ~= after[name] then
+                    print("MOVED", name, serial[name]:sub(1, 200), "|", after[name]:sub(1, 200))
+                elseif serial[name]:sub(1, 12) == "boolean:fals" then
+                    print("FAILED", name, serial[name])
+                end
+            end
+            print("answers done")
+        "#);
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.run_script(s);
+        step(&rt, 12);
+        let out = rt.leave().output;
+        assert_eq!(out.len(), 1, "{out:#?}");
+        assert!(out[0].1.starts_with("answers done"), "{out:#?}");
+    });
+}
+
+/// `BindableEvent:Fire` is thread-safe: a fire from a parallel phase reaches
+/// every listener once the phase ends, in its own VM and in others, as often
+/// as it was fired and in order.
+#[test]
+fn actor_parallel_fire_reaches_every_vm() {
+    watchdog(|| for limit in [1, 3] {
+        let listen = r#"
+            local heard = {}
+            local event = game.ReplicatedStorage:WaitForChild("Shout")
+            event.Event:Connect(function(from, info)
+                assert(typeof(info.at) == "Vector3")
+                table.insert(heard, from .. info.n)
+                workspace:SetAttribute(script.Parent.Name, table.concat(heard, " "))
+            end)
+            event.Event:ConnectParallel(function()
+                assert(not pcall(function() workspace.Name = "x" end))
+                task.synchronize()
+                workspace:SetAttribute("parallel", (workspace:GetAttribute("parallel") or 0) + 1)
+            end)
+        "#;
+        let shout = format!("{listen}{}", r#"
+            task.wait(0.05)
+            task.desynchronize()
+            for n = 1, 3 do event:Fire("s", {n = n, at = Vector3.one}) end
+        "#);
+        let mut d = Document::new_place();
+        let rs = d.find_child(d.dom.root_ref(), "ReplicatedStorage").unwrap();
+        d.dom.insert(rs, InstanceBuilder::new("BindableEvent").with_name("Shout"));
+        let scripts = [actor_script(&mut d, "Quiet", listen), actor_script(&mut d, "Loud", &shout), actor_script(&mut d, "Other", listen)];
+        let rt = Runtime::new().unwrap();
+        actor_scheduler::set_limit(&rt.lua, limit);
+        rt.enter(World::new(d, RunMode::Run));
+        rt.bind_globals().unwrap();
+        check(&rt, r#"
+            game.ReplicatedStorage.Shout.Event:Connect(function(from, info)
+                workspace:SetAttribute("main", (workspace:GetAttribute("main") or "") .. from .. info.n)
+            end)
+        "#);
+        for s in scripts { rt.run_script(s); }
+        step(&rt, 8);
+        check(&rt, r#"
+            for _, name in {"Quiet", "Loud", "Other"} do
+                assert(workspace:GetAttribute(name) == "s1 s2 s3", `{name} heard {workspace:GetAttribute(name)}`)
+            end
+            assert(workspace:GetAttribute("main") == "s1s2s3" and workspace:GetAttribute("parallel") == 9)
+        "#);
+        check_output(rt, "", 0);
+    });
+}
+
+/// SharedTable as its reference page has it: which keys it takes, and that
+/// `increment` needs a number to add to.
+#[test]
+fn shared_table_keys_and_increment() {
+    let rt = run_actors(2, &[]);
+    check(&rt, r#"
+        local st = SharedTable.new({5, 6, name = "x"})
+        assert(st[1] == 5 and st[2] == 6 and SharedTable.size(st) == 3)
+        st[0] = true
+        st[4294967295] = "last"
+        assert(st[0] == true and st[4294967295] == "last")
+        for _, key in {-1, 1.5, 4294967296, true, Vector3.one} do
+            assert(not pcall(function() st[key] = 1 end), tostring(key))
+            assert(not pcall(SharedTable.new, {[key] = 1}), tostring(key))
+        end
+        assert(SharedTable.increment(st, 1, 2) == 5 and st[1] == 7)
+        assert(not pcall(SharedTable.increment, st, "missing", 1) and st.missing == nil)
+        assert(not pcall(SharedTable.increment, st, "name", 1) and st.name == "x")
+        local frozen = SharedTable.cloneAndFreeze(st)
+        assert(not pcall(SharedTable.increment, frozen, 1, 1) and frozen[1] == 7)
+        assert(st ~= SharedTable.clone(st) and st == st)
+    "#);
+}
+
+/// Every property a script may read answers in a parallel phase what it
+/// answers in a serial one, on an instance of every class it can make and on
+/// the services.
+#[test]
+fn actor_parallel_property_sweep_matches_serial() {
+    use roblox_editor_core::api::{Kind, ThreadSafety};
+    watchdog(|| {
+        let api = roblox_editor_core::api::get().unwrap();
+        let mut source = String::from("local classes = {}\n");
+        let mut names: Vec<&String> = api.classes.keys().collect();
+        names.sort();
+        for class in names {
+            let service = doc::is_service(class);
+            if !service && !doc::is_script_creatable(class) { continue }
+            let mut props = Vec::new();
+            let mut at = Some(class.as_str());
+            while let Some(c) = at {
+                let info = &api.classes[c];
+                props.extend(info.members.iter().filter(|(_, m)| m.kind == Kind::Property && m.thread_safety != ThreadSafety::Unsafe).map(|(n, _)| format!("{n:?}")));
+                at = info.superclass.as_deref();
+            }
+            props.sort();
+            source += &format!("classes[{class:?}] = {{{service}, {{{}}}}}\n", props.join(","));
+        }
+        source += r#"
+            local made = {}
+            local folder = Instance.new("Folder", workspace)
+            for class, info in classes do
+                local ok, i = pcall(function()
+                    if info[1] then return game:FindService(class) end
+                    local i = Instance.new(class)
+                    if class ~= "Player" then i.Parent = folder end
+                    return i
+                end)
+                if ok and i then made[class] = i end
+            end
+            task.wait(0.1)
+            local function read()
+                local out = {}
+                for class, i in made do
+                    for _, name in classes[class][2] do
+                        local ok, v = pcall(function() return i[name] end)
+                        out[class .. "." .. name] = `{ok} {typeof(v)} {if typeof(v) == "table" or typeof(v) == "userdata" then "" else tostring(v)}`
+                    end
+                end
+                return out
+            end
+            local before = read()
+            task.desynchronize()
+            local parallel = read()
+            task.synchronize()
+            local after = read()
+            local n = 0
+            for name, v in before do
+                n += 1
+                if parallel[name] ~= v and parallel[name] ~= after[name] then print("DIFFERS", name, v, "|", parallel[name]) end
+            end
+            assert(n > 5000, n)
+            print("sweep done")
+        "#;
+        let mut d = Document::new_place();
+        let s = actor_script(&mut d, "A", &source);
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.run_script(s);
+        step(&rt, 12);
+        let out: Vec<String> = rt.leave().output.into_iter().map(|(_, l)| l).filter(|l| l.starts_with("DIFFERS") || l.contains("sweep done") || l.contains("Stack")).collect();
+        assert!(out.len() == 1 && out[0].starts_with("sweep done"), "{out:#?}");
+    });
+}
+
+/// How many VMs the Actors share changes nothing an Actor can see: waits,
+/// phases, messages between Actors, and Actors cloned, nested, reparented
+/// and destroyed while running.
+#[test]
+fn actor_histories_do_not_depend_on_the_vm_count() {
+    let run = |limit: usize| {
+        let source = r#"
+            local actor = script:GetActor()
+            local log, n = {}, 0
+            local function note(what)
+                table.insert(log, what)
+                workspace:SetAttribute(actor.Name, table.concat(log, " "))
+            end
+            actor:BindToMessage("hi", function(from) note("hi:" .. from) end)
+            actor:BindToMessageParallel("sum", function(a, b)
+                local s = a + b
+                task.synchronize()
+                note("sum:" .. s)
+            end)
+            note("start")
+            local index = tonumber(actor.Name:match("%d+"))
+            for round = 1, 6 do
+                task.wait(index % 3 / 60)
+                task.desynchronize()
+                local hit = workspace:Raycast(Vector3.new(0, 20, 0), Vector3.new(0, -40, 0))
+                local y = if hit then hit.Position.Y else -1
+                task.synchronize()
+                note(`r{round}:{y}`)
+                local other = game:GetService("ServerScriptService"):FindFirstChild("A" .. (index % 9 + 1))
+                if other then
+                    other:SendMessage("hi", actor.Name)
+                    other:SendMessage("sum", index, round)
+                end
+            end
+            note("end")
+        "#;
+        let mut d = Document::new_place();
+        let scripts: Vec<Ref> = (1..=9).map(|i| actor_script(&mut d, &format!("A{i}"), source)).collect();
+        let rt = Runtime::new().unwrap();
+        actor_scheduler::set_limit(&rt.lua, limit);
+        rt.enter(World::new(d, RunMode::Run));
+        rt.bind_globals().unwrap();
+        check(&rt, r#"
+            local p = Instance.new("Part")
+            p.Anchored, p.Position, p.Parent = true, Vector3.new(0, 3, 0), workspace
+        "#);
+        for s in scripts { rt.run_script(s); }
+        step(&rt, 4);
+        check(&rt, r#"
+            local sss = game:GetService("ServerScriptService")
+            local nested = sss.A1:Clone()
+            nested.Name = "N11"
+            nested.Parent = sss.A2
+            local far = sss.A3:Clone()
+            far.Name = "N12"
+            far.Parent = workspace
+            sss.A4:Destroy()
+            sss.A5.Parent = workspace
+        "#);
+        step(&rt, 30);
+        let w = rt.leave();
+        let ws = w.d().find_child(w.d().dom.root_ref(), "Workspace").unwrap();
+        let Some(rbx_dom_weak::types::Variant::Attributes(attributes)) = w.d().prop(ws, "Attributes") else { panic!("no history: {:?}", w.output) };
+        let mut histories: Vec<(String, String)> = attributes.iter().map(|(k, v)| (k.to_string(), format!("{v:?}"))).collect();
+        histories.sort();
+        histories
+    };
+    watchdog(move || {
+        let one = run(1);
+        assert_eq!(one.len(), 11, "{one:#?}");
+        assert!(one.iter().filter(|(_, h)| h.contains("end")).count() == 10, "{one:#?}");
+        for limit in [2, 5, 64] {
+            assert_eq!(run(limit), one, "{limit} VMs");
+        }
+    });
+}

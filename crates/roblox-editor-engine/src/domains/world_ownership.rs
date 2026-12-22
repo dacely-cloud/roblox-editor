@@ -7,6 +7,7 @@ use roblox_editor_core::mech;
 use roblox_editor_physics::physics::Physics;
 use std::sync::Arc;
 
+#[derive(Clone)]
 struct Region {
     player: Ref,
     next_adjustment: f64,
@@ -80,6 +81,7 @@ impl Region {
     }
 }
 
+#[derive(Clone)]
 struct Grant {
     // A server grant is retained only until its transfer buffer expires.
     player: Ref,
@@ -95,7 +97,7 @@ impl Grant {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct NetworkOwners {
     // Ref::none() is an explicit server assignment, distinct from automatic.
     manual: FxHashMap<Ref, Ref>,

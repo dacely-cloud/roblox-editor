@@ -598,7 +598,7 @@ pub(crate) unsafe fn fire_bindable_direct(
             }
         }
         let Some((immediate, seq)) = Lua::rs_fast_app_ref::<SLOT_WORLD, World, _>(l, |w| {
-            (w.signal_mode != SignalMode::Deferred && w.now.is_empty() && w.actor_owner.is_none() && !w.has_actors, w.conn_seq)
+            (w.signal_mode != SignalMode::Deferred && w.now.is_empty() && w.vm.is_none() && !w.has_actors, w.conn_seq)
         }) else {
             return false;
         };

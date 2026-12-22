@@ -2266,7 +2266,7 @@ pub(super) fn apply_plugin_ui_flush(
             w.input.gui_layout = layout;
         }
         if let Some(keys) = flush.keys {
-            w.keys_down = keys;
+            *w.keys_down = keys;
         }
     }
     crate::plugin_host::api::mouse::set_pointer_in_view(lua, view.xy.is_some());

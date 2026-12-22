@@ -41,7 +41,7 @@ pub fn thread_died(vm:usize,thread:usize){
 }
 /// Drops this VM's destroyed threads from the map (before a new thread can
 /// reuse an address).
-fn drain_dead(lua:&Lua){
+pub(crate) fn drain_dead(lua:&Lua){
     let vm=lua.app_data_ref::<Memory>().map_or(0,|m|m.vm);
     if vm==0{return}
     let Some(dead)=DEAD.with(|d|d.borrow_mut().remove(&vm))else{return};

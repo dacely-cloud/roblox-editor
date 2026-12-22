@@ -96,7 +96,7 @@ thread_local! {
 fn voxels(lua: &Lua, this: Ref) -> mlua::Result<Voxels> {
     let mut w = world(lua)?;
     Ok(match w.terrain_edit.take() {
-        Some((r, v)) if r == this => v,
+        Some((r, v)) if r == this => std::sync::Arc::unwrap_or_clone(v),
         Some(other) => {
             w.terrain_edit = Some(other);
             match Voxels::from_dom(&w.d().dom) {
@@ -112,7 +112,7 @@ fn voxels(lua: &Lua, this: Ref) -> mlua::Result<Voxels> {
 }
 
 fn put_back(lua: &Lua, this: Ref, v: Voxels) -> mlua::Result<()> {
-    world(lua)?.terrain_edit = Some((this, v));
+    world(lua)?.terrain_edit = Some((this, v.into()));
     Ok(())
 }
 

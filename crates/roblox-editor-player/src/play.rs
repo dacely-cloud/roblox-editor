@@ -8442,7 +8442,7 @@ impl Game {
                     w.velocities.clear();
                     w.velocities.reserve(phase.velocities.len());
                     w.velocities.extend(phase.velocities.iter().map(|(k, v)| (*k, *v)));
-                    w.humanoid_states.clone_from(&phase.state_names);
+                    (*w.humanoid_states).clone_from(&phase.state_names);
                 }
                 roblox_editor_engine::runtime::domains::anim::set_physics_humanoids(
                     &rt.lua,
@@ -9303,7 +9303,7 @@ impl Game {
                 }
             }
             if let Some(mut w) = rt.world_mut() {
-                w.velocities = client_velocities;
+                *w.velocities = client_velocities;
                 let _s = roblox_editor_core::bench::scope("p6b_mirror");
                 // The event map above contains only contact and character
                 // refs. A spinning loose body need not have either event.
@@ -9316,8 +9316,8 @@ impl Game {
                     client_own.iter().map(|(r, m)| (*r, (m.1, m.2))),
                 );
                 drop(_s);
-                w.keys_down = keys.clone();
-                w.humanoid_states = client_states;
+                *w.keys_down = keys.clone();
+                *w.humanoid_states = client_states;
                 let phys_hums: Vec<Ref> = w.humanoid_states.keys().copied().collect();
                 if !gui_layout.is_empty() {
                     let old = std::mem::replace(&mut w.input.gui_layout, gui_layout);

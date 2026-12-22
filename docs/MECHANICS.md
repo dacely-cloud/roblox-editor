@@ -73,7 +73,10 @@ The fork requests 120 Hz at twice default gravity and 240 Hz at four times defau
 | A player leaving | Players.DescendantRemoving; CharacterRemoving, the character unparented, Character nil; the PlayerGui destroyed; the rest of DescendantRemoving; PlayerRemoving; ChildRemoved; then its Parent locks, the character goes 1 s on and the Player 5 s on (Workspace.PlayerCharacterDestroyBehavior Disabled keeps both); each client sees CharacterRemoving with the Character change and PlayerRemoving before the player's ChildRemoved; a kicked player leaves the same way (one with no client of the session about a second on: 62 frames at 60 Hz) | measured, Studio 0.747 (REE services/players.rs; loopback/player_leaving) |
 | View while playing | the client's (Studio's Play shows the client); the Explorer's Server / Client toggle switches | Roblox Studio (offline Studio) |
 | Scripts started later | a Script / LocalScript parented (or cloned) into a place where it runs starts at the next dispatch, once; e.g. Place A starts each match by cloning a folder of Scripts into an Actor under ServerScriptService | Roblox docs; Place A (Server/Matches) |
-| Scripts under an Actor | run in a Luau VM of the Actor's own: their `_G` and `shared` are that VM's, and a module they require runs again there (once for the Actor's scripts) instead of handing over the main VM's result; serial and parallel phases still run in one thread | Roblox engineers on the DevForum (topics 2619278, 2746571: `_G` / `shared` belong to a VM; several Actors may share one, which one is the engine's choice: one each is estimated) |
+| Scripts under an Actor | run apart from the main Luau VM: each Actor has its own `_G` and `shared`, and a module its scripts require runs again there, once for that Actor. A nested Actor's scripts belong to the nearest one | the Actor reference ("ModuleScripts required by an Actor are not shared or cached across Actors or with the main thread"); Roblox engineers on the DevForum (topics 2619278, 2746571: `_G` / `shared` belong to a VM, which several Actors may share as the engine picks; never sharing them is estimated) |
+| Actors' Luau VMs | a side has at most one per CPU core, made as Actors with scripts turn up (all those about to start at once), then each new Actor goes to the VM with the fewest; no limit on Actors. A parallel phase runs the VMs at once on a crew of threads (one thread in the browser and the wasm player, where Actors take turns), each VM's Actors in turn, then the serial phase resumes them in order | Roblox engineers on the DevForum (2746571: "The number of VMs is limited and depends on the number CPU cores"; 2399970: all of a phase's workers end before the next resumption point); the exact number is the engine's |
+| Parallel phase, what is allowed | functions the API dump marks Safe (raycasts, spatial queries, ReadVoxels, FindFirst*, GetAttribute, BindableEvent:Fire, SendMessage…) and every property it does not mark Unsafe to read. No write, no other function, no event and no `require`: `Function Instance.Destroy is not safe to call in parallel`, `Property BasePart.CFrame is not safe to write in parallel`, `Event RunService.Heartbeat is not safe to access in parallel`. `Instance.new` without a parent works; the instance joins the DataModel when the phase ends. A BindableEvent fired there is heard by every VM once the phase ends | api-dump.json ThreadSafety; Roblox's Parallel Luau page (its hit-detection sample makes an Explosion before synchronizing); error texts from Studio as quoted on the DevForum (3224823 for events); staff on `require` (1836187). Estimated: the wording for `require` and for an unsafe read, and when the fire is heard |
+| An engine fault under an Actor's script | that Actor's scripts stop with an error in Output; other Actors go on | engine safety, not a Roblox behaviour |
 | Script teleports | when a script moves the HumanoidRootPart (PivotTo / CFrame) more than 0.5 studs from where the character controller put it, on either side, the character carries on from there | Roblox behaviour; threshold estimated |
 | Scripts that run | Script (RunContext Legacy) under Workspace / ServerScriptService, Script with RunContext Server anywhere replicated or server-only, Script with RunContext Client on the client; LocalScript only in StarterPlayerScripts (as PlayerScripts), StarterCharacterScripts (copied into the character), PlayerGui, Backpack, the character, and ReplicatedFirst. Disabled / Enabled=false scripts skip | Roblox docs (Script, LocalScript, RunContext) |
 | Instance collector | every 0.5 s of Play (`GC_INTERVAL`) a pass looks at up to 20 000 unparented instances per side (`GC_BUDGET`) and frees those no script holds; a pass stops after 4 ms per side (`GC_PASS_MS`) and the next one runs the following frame | Roblox frees destroyed instances incrementally (its per-frame LuauGc job is bounded by FInt LuaGcMaxKb); the 4 ms is estimated (a map destroyed piece by piece made 37–57 ms passes) |
@@ -3025,13 +3028,16 @@ The 107 left (client + server rows): RaycastResult (56) and SharedTable (47) are
   (new, clone, cloneAndFreeze, isFrozen, size, clear, increment, update)
   are dtmeta-wrapped constructors (named, `invalid argument #1 to 'new'
   (table expected, got string)`). Frozen = the inner table is read-only.
-  roblox-editor runs every script and Actor of a side in one Luau state, so a
-  SharedTable is shared across Actors by reference and
+  A side's Luau VM and its Actors' share a SharedTable by reference (its
+  contents live outside any VM, behind a lock), and
   SharedTableRegistry:GetSharedTable hands out one object per name.
-  Estimated (no Studio row): string/number keys only, functions and threads
-  refused as values, plain tables stored are copied into SharedTables,
-  writes to a frozen one say "attempt to modify a readonly table",
-  `increment` treats nil as 0 and returns the old value.
+  From its reference page: keys are strings or whole numbers from 0 up to
+  2^32 - 1, others are refused; `increment` needs an element that is a number
+  and returns the old value; `SharedTable.new` turns nested tables into
+  SharedTables. Estimated (no Studio row): the wording of those errors,
+  functions and threads refused as values, a plain table assigned to an
+  element becoming a SharedTable, and "attempt to modify a readonly table"
+  for a write to a frozen one.
 - **Signals**: every read of an event is a new RBXScriptSignal userdata over
   one state table per (instance, event) (weak-valued cache keyed
   "slot:event"; the state keeps the cache entry alive while any object

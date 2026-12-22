@@ -42,6 +42,8 @@ mod actor_snapshot;
 pub(crate) mod actor_value;
 #[path = "actor_datatype.rs"]
 mod actor_datatype;
+#[path = "actor_crew.rs"]
+mod actor_crew;
 #[path = "actor_scheduler.rs"]
 mod actor_scheduler;
 
@@ -316,10 +318,16 @@ macro_rules! world_fields {
 
 world_fields! {
 local {
-    /// The Actor whose VM this World is in (None: the side's own VM).
-    actor_owner: Option<Ref>,
+    /// Which of the side's Actors' VMs this World is in (None: its own VM).
+    vm: Option<actor_vm::VmId>,
     /// The DataModel an Actor reads in its parallel phase.
     read_view: Option<std::sync::Arc<Document>>,
+    /// The instances a parallel phase made (`Instance.new`), which join the
+    /// DataModel when the phase ends.
+    made: Vec<(Ref, rbx_dom_weak::Ustr)>,
+    /// The events a parallel phase fired (BindableEvent:Fire), packed for
+    /// the other VMs: listeners hear them once the phase ends.
+    fired: Vec<actor_scheduler::Fired>,
     /// Re-entrancy depth fires made now get (set while a deferred event's
     /// handlers run).
     defer_depth: u32,
@@ -348,10 +356,10 @@ side {
     remote_queue: rustc_hash::FxHashMap<(Ref, rbx_dom_weak::Ustr), VecDeque<Vec<Xfer>>>,
     remote_drops: rustc_hash::FxHashMap<(Ref, rbx_dom_weak::Ustr), u64>,
     actor_messages: Vec<actor_vm::Message>,
-    actor_stops: Vec<(Option<Ref>, Vec<Ref>, bool)>,
+    actor_stops: Vec<(Option<actor_vm::VmId>, Vec<Ref>, bool)>,
     /// RBXScriptConnections disconnected from another VM than their
-    /// owner's: (owner Actor, signal, connection id), for the owner to drop.
-    actor_disconnects: Vec<(Option<Ref>, (Ref, rbx_dom_weak::Ustr), u64)>,
+    /// owner's: (owner VM, signal, connection id), for the owner to drop.
+    actor_disconnects: Vec<(Option<actor_vm::VmId>, (Ref, rbx_dom_weak::Ustr), u64)>,
     /// A privileged DataModel:Shutdown call asks the host to end Play.
     pub shutdown_requested: bool,
     pub doc: Option<Document>,
@@ -366,9 +374,9 @@ side {
     pub rep: Vec<RepOp>,
     pub stream_requests: Vec<crate::replicate::StreamRequest>,
     replication_foci: HashSet<(Ref, Ref)>,
-    pub persistent_players: HashMap<Ref, HashSet<Ref>>,
+    pub persistent_players: crate::lent::Lent<HashMap<Ref, HashSet<Ref>>>,
     /// Classic physics ownership moves with the server DataModel between VMs.
-    pub network_owners: domains::world::part::NetworkOwners,
+    pub network_owners: crate::lent::Lent<domains::world::part::NetworkOwners>,
     /// Remote calls waiting to cross to the other side.
     pub outbox: Vec<RemoteMsg>,
     pub play_peer: Option<Box<PlayPeer>>,
@@ -399,7 +407,7 @@ side {
     pub display_command_as_4: bool,
     /// Last laid-out placement `[rel_x, rel_y, anchor_x, anchor_y]` of a GuiObject detached
     /// from a `LayerCollector` tree (Studio 0.747 `gui_detached` parity).
-    pub kept_gui_pos: rustc_hash::FxHashMap<Ref, [f32; 4]>,
+    pub kept_gui_pos: crate::lent::Lent<rustc_hash::FxHashMap<Ref, [f32; 4]>>,
     /// Server: the order instances came into the replicated containers in
     /// play, which a joining client's lists follow (`note_rep_rank`,
     /// `replicate::join_order`); the last one given.
@@ -447,7 +455,7 @@ side {
     pub players_left: Vec<Ref>,
     /// Players that left: their Parent is locked (REE loopback/player_leaving
     /// "The Parent property of <name> is locked, current parent: NULL").
-    pub left_players: HashSet<Ref>,
+    pub left_players: crate::lent::Lent<HashSet<Ref>>,
     /// The player whose leave is moving it out of Players now: its
     /// Players.DescendantRemoving went first, and PlayerRemoving goes before
     /// its ChildRemoved (players_chat.rs player_leaving).
@@ -489,7 +497,7 @@ side {
     /// Round-trip seconds. The host keeps a distinct measured value per
     /// connected player in addition to the simulated session default.
     pub network_ping: f64,
-    pub player_pings: HashMap<Ref, f32>,
+    pub player_pings: crate::lent::Lent<HashMap<Ref, f32>>,
     /// The place's Workspace.SignalBehavior, read when the world is made.
     pub signal_mode: signal_timing::SignalMode,
     /// The settings Play runs with (Workspace.AuthorityMode Server forces
@@ -499,7 +507,7 @@ side {
     pub sim: SimState,
     /// Server Authority, server: each Player's camera as its client last
     /// sent it (input_stream.rs; `Player:GetCameraState`).
-    pub camera_states: HashMap<Ref, crate::input_stream::CameraState>,
+    pub camera_states: crate::lent::Lent<HashMap<Ref, crate::input_stream::CameraState>>,
     /// Server Authority, client: what it predicts (`RunService:
     /// GetPredictionStatus` / `SetPredictionMode`, sim_access.rs).
     pub predicted: crate::prediction::Predicted,
@@ -508,10 +516,10 @@ side {
     pub stitch: crate::stitch::Stitch,
     /// Instances were reparented, created or destroyed.
     pub structure_changed: bool,
-    pub destroyed: HashSet<Ref>,
+    pub destroyed: crate::lent::Lent<HashSet<Ref>>,
     pub output: Vec<(Level, String)>,
     /// Velocities read from physics (AssemblyLinearVelocity).
-    pub velocities: rustc_hash::FxHashMap<Ref, Vec3>,
+    pub velocities: crate::lent::Lent<rustc_hash::FxHashMap<Ref, Vec3>>,
     /// Velocities scripts asked for.
     pub velocity_requests: Vec<(Ref, Vec3)>,
     /// Humanoids that died this frame.
@@ -529,18 +537,18 @@ side {
     /// The DataModel is closing (Stop): BindToClose callbacks are running.
     pub closing: bool,
     /// KeyCode names held down (UserInputService:IsKeyDown).
-    pub keys_down: HashSet<String>,
+    pub keys_down: crate::lent::Lent<HashSet<String>>,
     /// Enum.CoreGuiType names turned off by StarterGui:SetCoreGuiEnabled.
-    pub core_gui_off: HashSet<String>,
+    pub core_gui_off: crate::lent::Lent<HashSet<String>>,
     /// StarterGui:SetCore("TopbarEnabled", false) hid Roblox's top bar
     /// (the menu button and the chat button over the game view).
     pub topbar_off: bool,
     /// The free area published by the active top-bar CoreScript.
     pub topbar_inset: Option<LRect>,
     /// Current Enum.HumanoidStateType name per Humanoid (Humanoid:GetState).
-    pub humanoid_states: HashMap<Ref, &'static str>,
+    pub humanoid_states: crate::lent::Lent<HashMap<Ref, &'static str>>,
     /// Humanoid:SetStateEnabled(state, false) per Humanoid (state names).
-    pub states_disabled: HashMap<Ref, HashSet<String>>,
+    pub states_disabled: crate::lent::Lent<HashMap<Ref, HashSet<String>>>,
     /// PhysicsService collision groups: one table per Play session, shared
     /// by the server and client runtimes and the physics (replicated in Roblox).
     pub groups: roblox_editor_core::collision_groups::Shared,
@@ -550,7 +558,7 @@ side {
     /// The avatar type of each HumanoidDescription made by
     /// GetHumanoidDescriptionFromUserId (true R15): the rig
     /// CreateHumanoidModelFromUserId builds.
-    pub desc_rig: HashMap<Ref, bool>,
+    pub desc_rig: crate::lent::Lent<HashMap<Ref, bool>>,
     /// Humanoids the server made and replicated to this client
     /// (replicate::note_server_humanoids): their ApplyDescription is the
     /// server's (Studio's `Humanoid::setupApplyDescription`).
@@ -584,9 +592,9 @@ side {
     /// Engine requests scripts made this frame, handled by the play session.
     pub requests: ext::Requests,
     /// What the play session tells scripts about the mouse, sounds, etc.
-    pub input: ext::Inputs,
+    pub input: crate::lent::Lent<ext::Inputs>,
     /// Scripts that have run on this side (each starts once).
-    pub started: HashSet<Ref>,
+    pub started: crate::lent::Lent<HashSet<Ref>>,
     /// Unparented instances the collector (`Runtime::collect`) looks at:
     /// freed with their subtree once no Lua value of any of them is left.
     pub orphans: HashSet<Ref>,
@@ -608,7 +616,7 @@ side {
     pub client_joined: bool,
     /// Terrain edited by scripts this frame (Terrain:Fill…): its voxels,
     /// written back to SmoothGrid once per step (runtime_ext::flush_terrain).
-    pub terrain_edit: Option<(Ref, roblox_editor_core::terrain::Voxels)>,
+    pub terrain_edit: Option<(Ref, std::sync::Arc<roblox_editor_core::terrain::Voxels>)>,
     /// The streaming server's published script edits. Each client has a
     /// separate filtered store, advanced only on its own delivery tick.
     terrain_publication: Option<std::sync::Arc<roblox_editor_core::terrain_store::Shared>>,
@@ -707,7 +715,7 @@ side {
     /// Roblox's CoreScripts and CorePackages put in this DataModel
     /// (`Runtime::start_core_scripts`): the modules' bytecode by instance
     /// and the CoreScripts by name.
-    pub core_scripts: roblox_editor_core::core_scripts::Installed,
+    pub core_scripts: crate::lent::Lent<roblox_editor_core::core_scripts::Installed>,
     /// Set if any runtime tag is written under CorePackages / CoreGui.RobloxGui.Modules
     /// (so `sync_tag_cache` can skip those ~53,000 static bytecode modules on initial scan).
     pub(crate) core_scripts_tagged: bool,
@@ -715,7 +723,7 @@ side {
     pub(crate) step_physics: HashMap<Ref, Box<roblox_editor_physics::physics::Physics>>,
     /// Raw (non-UTF-8) instance name bytes when `Name` was cut mid-character or
     /// assigned non-UTF-8 bytes; empty for normal UTF-8 names.
-    pub(crate) raw_names: rustc_hash::FxHashMap<Ref, Vec<u8>>,
+    pub(crate) raw_names: crate::lent::Lent<rustc_hash::FxHashMap<Ref, Vec<u8>>>,
 }
 }
 
@@ -843,7 +851,7 @@ impl World {
     /// order with the threads and events queued around it (REE
     /// script_starts "A childadded A_s / A_s start / A defer-after").
     fn queue_start(&mut self, s: Ref) {
-        if self.actor_owner.is_some() {
+        if self.vm.is_some() {
             self.to_start.push(s);
             return;
         }
@@ -2223,8 +2231,10 @@ impl World {
 
     fn with_document(doc: Option<Document>, mode: RunMode, signal_mode: signal_timing::SignalMode) -> Self {
         World {
-            actor_owner: None,
+            vm: None,
             read_view: None,
+            made: Vec::new(),
+            fired: Vec::new(),
             has_actors: false,
             actor_listeners: Default::default(),
             actor_events: Vec::new(),
@@ -2236,7 +2246,7 @@ impl World {
             signal_mode,
             authority: Default::default(),
             sim: SimState::default(),
-            camera_states: HashMap::new(),
+            camera_states: Default::default(),
             predicted: Default::default(),
             stitch: Default::default(),
             doc,
@@ -2248,7 +2258,7 @@ impl World {
             rep: Vec::new(),
             stream_requests: Vec::new(),
             replication_foci: HashSet::new(),
-            persistent_players: HashMap::new(),
+            persistent_players: Default::default(),
             network_owners: Default::default(),
             outbox: Vec::new(),
             play_peer: None,
@@ -2280,7 +2290,7 @@ impl World {
             hums_left: Vec::new(),
             character_writes: HashSet::new(),
             players_left: Vec::new(),
-            left_players: HashSet::new(),
+            left_players: Default::default(),
             leaving_player: Ref::none(),
             players_leaving: HashSet::new(),
             unsettled_tools: Vec::new(),
@@ -2290,13 +2300,13 @@ impl World {
             held_events: Vec::new(),
             tweens_stepped_in_render: false,
             network_ping: 0.0,
-            player_pings: HashMap::new(),
+            player_pings: Default::default(),
             events: Vec::new(),
             now: Vec::new(),
             defer_depth: 0,
             conn_seq: 0,
             structure_changed: false,
-            destroyed: HashSet::new(),
+            destroyed: Default::default(),
             output: Vec::new(),
             message_out_depth: 0,
             errored_script: None,
@@ -2309,15 +2319,15 @@ impl World {
             close_callbacks: Vec::new(),
             closing: false,
             close_threads: Vec::new(),
-            keys_down: HashSet::new(),
-            core_gui_off: HashSet::new(),
+            keys_down: Default::default(),
+            core_gui_off: Default::default(),
             topbar_off: false,
             topbar_inset: None,
-            humanoid_states: HashMap::new(),
-            states_disabled: HashMap::new(),
+            humanoid_states: Default::default(),
+            states_disabled: Default::default(),
             groups: roblox_editor_core::collision_groups::shared(),
             avatar: None,
-            desc_rig: HashMap::new(),
+            desc_rig: Default::default(),
             server_humanoids: Default::default(),
             listening: Default::default(),
             has_once: Default::default(),
@@ -2374,7 +2384,7 @@ impl World {
             step_physics: HashMap::new(),
             requests: Default::default(),
             input: Default::default(),
-            started: HashSet::new(),
+            started: Default::default(),
             orphans: HashSet::new(),
             freed: 0,
             to_start: Vec::new(),
@@ -2384,7 +2394,7 @@ impl World {
             client_joined: true,
             terrain_edit: None,
             terrain_publication: None,
-            raw_names: rustc_hash::FxHashMap::default(),
+            raw_names: Default::default(),
         }
     }
 
@@ -2410,7 +2420,7 @@ impl World {
     }
 
     fn vm_marks(&mut self, reader: doc::Reader, pos: &mut Option<u64>) -> doc::Marks {
-        if self.actor_owner.is_none() { return self.dm().marks_for(reader); }
+        if self.vm.is_none() { return self.dm().marks_for(reader); }
         let d = self.d();
         let prev = pos.replace(d.journal_end());
         prev.and_then(|p| d.marks_since(p)).map_or(doc::Marks::All, |m| doc::Marks::Some(m.to_vec()))
@@ -2513,7 +2523,7 @@ impl World {
     /// `actor_scheduler::start` records the side VM's earlier listeners.
     #[inline]
     pub(crate) fn note_actor_listener(&mut self, r: Ref, name: &str, seq: u64) {
-        if self.has_actors || self.actor_owner.is_some() {
+        if self.has_actors || self.vm.is_some() {
             actor_scheduler::listen(self, r, name, seq);
         }
     }
@@ -2642,6 +2652,12 @@ impl World {
     /// own preceding `Set`).
     pub fn fire_at_seq(&mut self, r: Ref, name: &str, args: Vec<Value>, seq: u64) {
         roblox_editor_core::telemetry::fired(name);
+        if self.read_view.is_some() {
+            // (This VM's own listeners get the values as they are.)
+            self.fired.push(actor_scheduler::Fired::pack(r, name, &args));
+            self.events.push((r, ustr(name), args, seq, self.defer_depth));
+            return;
+        }
         actor_scheduler::multicast(self, r, name, &args);
         if name == "Changed" || name.starts_with("Tag") {
             domains::services::on_fire(self, r, name, &args);
@@ -4095,7 +4111,7 @@ fn member_self(lua: &Lua, args: &MultiValue, base: &str, name: &str) -> mlua::Re
     if !doc::is_a(&class, base) {
         return Err(expected());
     }
-    actor_vm::check_method(lua, class.as_str(), name)?;
+    actor_vm::check_method(lua, this, class.as_str(), name)?;
     // (A method taken as a value, `inst.Destroy(inst)`: the same rule as
     // `inst:Destroy()` inside a simulation callback, sim_access.rs.)
     if in_simulation() {
@@ -4222,7 +4238,7 @@ fn namecall(lua: &Lua, name: &str, atom: i32, args: MultiValue) -> mlua::Result<
         }
     }
     let class_u = inst_class(lua, this)?.0;
-    if let Err(e) = actor_vm::check_method(lua, class_u.as_str(), name) {
+    if let Err(e) = actor_vm::check_method(lua, this, class_u.as_str(), name) {
         return checked(lua, Err(e));
     }
     roblox_editor_core::telemetry::touch(class_u.as_str(), name);
@@ -5503,7 +5519,7 @@ fn mirror_vf_camera(w: &mut World, r: Ref, name: &str) {
 /// `inst.key = value` from a script (the Instance `__newindex`): the
 /// capability gates for members a rule names, then `newindex`.
 fn newindex_entry(lua: &Lua, r: Ref, key: &str, value: Value, atom: i32) -> mlua::Result<()> {
-    actor_vm::require_serial(lua)?;
+    actor_vm::check_write(lua, r, key)?;
     let (class_u, _) = inst_class(lua, r)?;
     let rt = routes::route(class_u, key, atom);
     // Inside a simulation callback, a property without simulation access on
@@ -8976,7 +8992,7 @@ fn stop_script(lua: &Lua, r: Ref) {
     // (lists taken out while Lua's debug.info runs)
     if let Ok(mut w) = world(lua) {
         if w.has_actors {
-            let owner = w.actor_owner;
+            let owner = w.vm;
             w.actor_stops.push((owner, vec![r], false));
         }
     }
@@ -9064,7 +9080,7 @@ fn stop_code_of(lua: &Lua, set: &HashSet<Ref>, lazy: bool) {
     let _scope = roblox_editor_core::bench::scope("stop_script_subtree");
     if let Ok(mut w) = world(lua) {
         if w.has_actors {
-            let owner = w.actor_owner;
+            let owner = w.vm;
             w.actor_stops.push((owner, set.iter().copied().collect(), true));
         }
         for r in set {
@@ -9845,7 +9861,7 @@ fn get_service(lua: &Lua, class: &str, create: bool) -> mlua::Result<Option<Ref>
     if !create {
         return Ok(None);
     }
-    actor_vm::require_serial(lua)?;
+    actor_vm::require_serial(lua, "ServiceProvider.GetService")?;
     security::check_create(lua, class)?;
     let service_name = match class {
         "RunService" => "Run Service",
@@ -10091,7 +10107,7 @@ pub(crate) fn model_parts(lua: &Lua, model: Ref) -> mlua::Result<std::rc::Rc<[(R
         .ok_or_else(|| rt_err("model part lists missing"))?;
     let c = &mut *c;
     // An Actor's VM keeps its own place in the journal (World::vm_marks).
-    let actor_marks = w.actor_owner.is_some().then(|| w.vm_marks(doc::Reader::ModelParts, &mut c.cursor));
+    let actor_marks = w.vm.is_some().then(|| w.vm_marks(doc::Reader::ModelParts, &mut c.cursor));
     let d = w.dm();
     if c.doc_id != d.id || c.lists.is_empty() {
         c.lists.clear();
@@ -11972,6 +11988,9 @@ local function require_path(path, ctx)
     return node
 end
 local function require_impl(m, script)
+    -- (Roblox staff, DevForum 1836187: "require() is no longer allowed
+    -- during the parallel phase"; the wording is estimated.)
+    if __rs_actor_in_parallel() then error("Function require is not safe to call in parallel", 0) end
     local raw_path = nil
     if type(m) == "string" then
         raw_path = m
@@ -13028,7 +13047,6 @@ impl Runtime {
 
         let inst = lua.create_table()?;
         let inst_new = lua.create_function(|lua, args: MultiValue| {
-                actor_vm::require_serial(lua)?;
                 let raw_class = match args.front() {
                     None => {
                         return Err(crate::cmeta::located(
@@ -13093,6 +13111,9 @@ impl Runtime {
                             InstanceBuilder::new(class.as_str()).with_name(doc::default_instance_name(&class)),
                         );
                         w.structure_changed = true;
+                        if w.read_view.is_some() {
+                            w.made.push((r, class_u));
+                        }
                         // (Server Authority: the client's own instances are never
                         // predicted automatically, prediction.rs.)
                         if is_client && w.authority.server {
@@ -13118,6 +13139,7 @@ impl Runtime {
                             crate::cmeta::type_name(&parent)
                         )));
                     };
+                    actor_vm::check_write(lua, r, "Parent")?;
                     if security::is_sandboxed(lua) {
                         security::sandbox_check_reparent(lua, r, Some(p))?;
                     }
@@ -13177,7 +13199,7 @@ impl Runtime {
                     && ty1 == ffi::LUA_TSTRING
                     && !in_simulation()
                     && !security::is_sandboxed_state(l)
-                    && Lua::rs_fast_app_ref::<SLOT_WORLD, World, _>(l, |w| w.actor_owner.is_none()).unwrap_or(false)
+                    && Lua::rs_fast_app_ref::<SLOT_WORLD, World, _>(l, |w| w.vm.is_none()).unwrap_or(false)
                 {
                     let mut len = 0usize;
                     let p = ffi::lua_tolstring(l, 1, &mut len);
@@ -13307,7 +13329,7 @@ impl Runtime {
         // properties (not its children), parentless (Studio: Name and
         // values kept, Parent nil).
         let inst_from_existing = lua.create_function(|lua, v: Value| {
-                actor_vm::require_serial(lua)?;
+                actor_vm::require_serial(lua, "Instance.fromExisting")?;
                 let src = opt_inst(&v).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
                 let class = world(lua)?.d().class_of(src).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
                 // (a service is no class to make, before any capability:
@@ -13417,7 +13439,7 @@ impl Runtime {
                 if n >= 1
                     && ffi::lua_type(l, 1) == ffi::LUA_TFUNCTION
                     && !crate::script_profiler::on()
-                    && Lua::rs_fast_app_ref::<SLOT_WORLD, World, _>(l, |w| w.actor_owner.is_none()).unwrap_or(false)
+                    && Lua::rs_fast_app_ref::<SLOT_WORLD, World, _>(l, |w| w.vm.is_none()).unwrap_or(false)
                     && !roblox_editor_core::bench::hitch_on()
                 {
                     ffi::luaL_checkstack(l, 3, std::ptr::null());
@@ -13505,7 +13527,7 @@ impl Runtime {
                 let n = ffi::lua_gettop(l);
                 let point = if n == 1 && ffi::lua_type(l, 1) == ffi::LUA_TFUNCTION && !crate::script_profiler::on() {
                     Lua::rs_fast_app_ref::<SLOT_WORLD, World, _>(l, |w| {
-                        (w.actor_owner.is_none() && w.defer_depth < signal_timing::MAX_REENTRANCY && !w.drop_deferred)
+                        (w.vm.is_none() && w.defer_depth < signal_timing::MAX_REENTRANCY && !w.drop_deferred)
                             .then(|| DeferPoint::at(w))
                     }).flatten()
                 } else {
@@ -13583,7 +13605,7 @@ impl Runtime {
                     && ffi::lua_type(l, 1) == ffi::LUA_TNUMBER
                     && ffi::lua_type(l, 2) == ffi::LUA_TFUNCTION
                     && !crate::script_profiler::on()
-                    && Lua::rs_fast_app_ref::<SLOT_WORLD, World, _>(l, |w| w.actor_owner.is_none()).unwrap_or(false)
+                    && Lua::rs_fast_app_ref::<SLOT_WORLD, World, _>(l, |w| w.vm.is_none()).unwrap_or(false)
                 {
                     let t = ffi::lua_tonumber(l, 1);
                     if let Some(now) = Lua::rs_fast_app_ref::<SLOT_WORLD, World, _>(l, |w| w.time) {
@@ -15606,7 +15628,7 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
     /// (core_scripts.rs), which adds the others.
     pub fn start_core_scripts(&self, installed: roblox_editor_core::core_scripts::Installed) -> Result<(), String> {
         if let Ok(mut w) = world(&self.lua) {
-            w.core_scripts = installed;
+            w.core_scripts = installed.into();
         }
         match start_core_script(&self.lua, "StarterScript", Ref::none()) {
             Ok(Some(_)) => Ok(()),
@@ -15674,9 +15696,8 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
         // A game script under an Actor runs in that Actor's own VM.
         if ident == security::GAME && !in_actor_vm(lua) {
             if let Ok(Some(actor)) = find_ancestor(lua, r, |i| i.class == "Actor") {
-                if actor_scheduler::start(self, actor, r, ident) {
-                    return;
-                }
+                actor_scheduler::start(self, actor, r, ident);
+                return;
             }
         }
         if let Ok(mut w) = world(lua) {
@@ -15707,17 +15728,7 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
         }
         // A script under an Actor runs in that Actor's VM
         // (globals_parity::actor_vm).
-        let actor = world(lua).ok().and_then(|w| {
-            let d = w.d();
-            let mut cur = d.dom.get_by_ref(r)?.parent();
-            while let Some(i) = d.dom.get_by_ref(cur) {
-                if i.class == "Actor" {
-                    return Some(cur);
-                }
-                cur = i.parent();
-            }
-            None
-        });
+        let actor = world(lua).ok().and_then(|w| actor_vm::nearest_actor(w.d(), r));
         let started = actor
             .map(|a| crate::globals_parity::actor_vm(lua, a))
             .transpose()
@@ -16359,7 +16370,7 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
         }
         let _st = roblox_editor_core::bench::scope("rt_timers");
         self.resume_due_timers(now, realtime, fixed_step, which);
-        actor_scheduler::timers(lua, dt);
+        actor_scheduler::timers(lua);
         // The engine step after the waits and delays: Debris items due
         // (library.luau), before the timers' deferred pass.
         if let Ok(Some(f)) = lua.globals().raw_get::<Option<Function>>("__rs_debris_step") {
@@ -16424,12 +16435,9 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
 
     /// An Actor VM's frame: only its due waits and delays (the side's VM
     /// runs the domains and dispatches).
-    fn step_actor_timers(&self, _dt: f64) {
+    fn step_actor_timers(&self) {
         let lua = &self.lua;
         let Some((now, realtime)) = lua.app_data_ref::<World>().map(|w| (w.time, w.realtime)) else { return };
-        if let Ok(mut s) = sched(lua) {
-            s.step += 1;
-        }
         self.resume_due_timers(now, realtime, !realtime && fixed_dt_env(), Due::All);
         self.resume_ended_child_waits();
     }
@@ -17021,7 +17029,7 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
             let actors_ran = actor_scheduler::pump(lua);
             let starting: Vec<Ref> = lua
                 .app_data_mut::<World>()
-                .filter(|w| w.actor_owner.is_none())
+                .filter(|w| w.vm.is_none())
                 .map(|mut w| std::mem::take(&mut w.to_start))
                 .unwrap_or_default();
             let mut freed_slots = Vec::new();
@@ -17040,7 +17048,7 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
             // Immediate listeners may themselves have queued more work.
             let more = || {
                 sched(lua).is_ok_and(|s| !s.deferred.is_empty())
-                    || lua.app_data_ref::<World>().is_some_and(|w| w.actor_owner.is_none() && !w.to_start.is_empty())
+                    || lua.app_data_ref::<World>().is_some_and(|w| w.vm.is_none() && !w.to_start.is_empty())
             };
             if deferred.is_empty() && events.is_empty() && starting.is_empty() && !more() && !actors_ran {
                 if let Ok(mut s) = signals(lua) {
@@ -17366,7 +17374,7 @@ fn note_errored_script(lua: &Lua, thread: *mut mlua::ffi::lua_State) {
 /// through `resume` (actor_vm::route), never a raw fast path.
 #[inline(always)]
 pub(crate) fn in_actor_vm(lua: &Lua) -> bool {
-    unsafe { lua.with_fast_slot_ref::<SLOT_WORLD, World, _>(|w| w.actor_owner.is_some()) }
+    unsafe { lua.with_fast_slot_ref::<SLOT_WORLD, World, _>(|w| w.vm.is_some()) }
         .unwrap_or_else(|| lua.app_data_ref::<actor_vm::Local>().is_some())
 }
 
@@ -18206,7 +18214,7 @@ pub fn resume(lua: &Lua, th: &Thread, args: Vec<Value>) {
         if st == ffi::LUA_OK || st == ffi::LUA_YIELD {
             Ok(())
         } else {
-            Err(unsafe {
+            let error = || unsafe {
                 lua.exec_raw_lua(|raw| {
                     let ty = ffi::lua_type(co, -1);
                     if matches!(ty, ffi::LUA_TSTRING | ffi::LUA_TNUMBER | ffi::LUA_TUSERDATA) {
@@ -18221,11 +18229,29 @@ pub fn resume(lua: &Lua, th: &Thread, args: Vec<Value>) {
                         mlua::Error::RuntimeError("Error occurred, no output from Luau.".into())
                     }
                 })
-            })
+            };
+            // (An engine panic under a script's call comes out here: under
+            // an Actor it ends that Actor alone.)
+            #[cfg(not(target_arch = "wasm32"))]
+            let error = if in_actor_vm(lua) {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(error)).ok()
+            } else {
+                Some(error())
+            };
+            #[cfg(target_arch = "wasm32")]
+            let error = Some(error());
+            match error {
+                Some(e) => Err(e),
+                None => {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    actor_vm::fail(lua, co);
+                    Ok(())
+                }
+            }
         }
     } else {
         match th.resume::<MultiValue>(MultiValue::from_vec(args)) {
-            Ok(_) if !AWAITING.get() || th.status() == ThreadStatus::Resumable => Ok(()),
+            Ok(_) if !awaiting() || th.status() == ThreadStatus::Resumable => Ok(()),
             r => {
                 let outcome = match &r {
                     Ok(vals) => std::iter::once(Value::Boolean(true)).chain(vals.iter().cloned()).collect(),
@@ -18291,10 +18317,15 @@ struct Awaits {
     ended: Vec<(Awaiter, Vec<Value>)>,
 }
 
+/// Whether any VM may await an end (the scheduler's check per end).
+static AWAITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[inline(always)]
+fn awaiting() -> bool {
+    AWAITING.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 thread_local! {
-    /// Whether any VM on this thread may await an end (the scheduler's
-    /// check per end).
-    static AWAITING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Threads the collector destroyed while something may await ends
     /// (security::userthread, where nothing may touch Lua), by VM (its
     /// callbacks address), dropped from its `Awaits` at its next use.
@@ -18319,12 +18350,12 @@ fn await_end(lua: &Lua, th: &Thread, awaiter: Awaiter) {
     if let Some(mut a) = lua.app_data_mut::<Awaits>() {
         a.awaited.insert(th.to_pointer() as usize, awaiter);
     }
-    AWAITING.set(true);
+    AWAITING.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// A destroyed thread (security::userthread): no Lua access here.
 pub(crate) fn awaited_thread_died(vm: usize, thread: usize) {
-    if AWAITING.get() {
+    if awaiting() {
         AWAITED_DEAD.with(|d| d.borrow_mut().entry(vm).or_default().push(thread));
     }
 }
@@ -18346,6 +18377,13 @@ fn drop_dead_awaited(lua: &Lua, vm: usize) {
     drop(gone);
 }
 
+/// Takes this thread's notes of `lua`'s dead threads (actor_vm::settle).
+fn settle_awaited(lua: &Lua) {
+    if awaiting() {
+        drop_dead_awaited(lua, vm_key(lua));
+    }
+}
+
 fn take_awaiter(lua: &Lua, vm: usize, th: usize) -> Option<Awaiter> {
     drop_dead_awaited(lua, vm);
     lua.app_data_mut::<Awaits>()?.awaited.remove(&th)
@@ -18359,7 +18397,7 @@ fn take_awaiter(lua: &Lua, vm: usize, th: usize) -> Option<Awaiter> {
 /// `raw` is the running state's, `co` a thread of its VM that just ended.
 #[inline(always)]
 unsafe fn ended_for_awaiter(raw: &mlua::state::RawLua, co: *mut mlua::ffi::lua_State, st: std::ffi::c_int, leave: bool) -> bool {
-    st != mlua::ffi::LUA_YIELD && AWAITING.get() && unsafe { take_end(raw, co, st, leave) }
+    st != mlua::ffi::LUA_YIELD && awaiting() && unsafe { take_end(raw, co, st, leave) }
 }
 
 /// `ended_for_awaiter`: what it returned is copied for the awaiter and, with
@@ -18416,7 +18454,7 @@ unsafe fn take_outcome(raw: &mlua::state::RawLua, co: *mut mlua::ffi::lua_State,
 /// deferred step that defers its resumption with the outcome, a module's
 /// load at once.
 fn hand_on_ends(lua: &Lua) {
-    if !AWAITING.get() {
+    if !awaiting() {
         return;
     }
     let ended = match lua.app_data_mut::<Awaits>() {

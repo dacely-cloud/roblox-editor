@@ -1,30 +1,39 @@
-//! An Actor owns its Lua state and all its suspended stacks. On native targets
-//! each Actor runs on its own OS worker thread and only typed, owned engine
-//! data crosses its channel; on wasm32 the worker executes in-process on the
-//! main thread while preserving isolated VMs and parallel write isolation.
+//! A Luau VM that runs Actors' scripts. A side has a few of these
+//! (actor_scheduler.rs), each running the scripts of several Actors, as in
+//! Roblox; each Actor in one keeps its own `_G`, `shared` and module results
+//! (globals_parity::actor_vm). Only typed, owned engine data crosses between
+//! VMs.
 //!
-//! A job that panics (an engine bug inside the Actor's VM) is caught on the
-//! worker: the side's DataModel goes back to the coordinator, the worker
-//! stops, and the coordinator reports the Actor and drops it
-//! (actor_scheduler.rs). Dropping a worker joins its thread.
+//! Serial jobs run on the side's thread with the side's DataModel moved into
+//! the VM. A parallel phase runs on any thread of the crew (actor_crew.rs):
+//! the whole VM moves there with a read lease of the DataModel, and back.
+//!
+//! An engine panic under a script's call ends that script's Actor (`fail`).
+//! One anywhere else in a job ends the VM and every Actor in it: the side's
+//! DataModel goes back to the coordinator, which reports them.
 use super::*;
 use actor_snapshot::Snapshot;
+use roblox_editor_core::api;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-#[cfg(not(target_arch = "wasm32"))]
-use std::sync::mpsc;
+
+/// One of a side's Actors' VMs: its place in actor_scheduler::Scheduler.
+pub(crate) type VmId = u32;
 
 pub(super) type Resources = (crate::sharedtable::Realm, domains::assets_cloud::scene::Blocked);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Phase { Serial, Parallel }
 
+/// What only an Actors' VM has.
 pub(super) struct Local {
-    pub actor: Ref,
     pub phase: Phase,
     wanted: Table,
     serial: Vec<(Thread, Vec<Value>)>,
     parallel: Vec<(Thread, Vec<Value>)>,
+    /// Actors an engine panic ended (`fail`), whose scripts stop at the next
+    /// serial job.
+    failed: Vec<Ref>,
 }
 
 impl Local {
@@ -37,28 +46,24 @@ impl Local {
 #[derive(Clone)]
 pub(super) struct Message {
     pub actor: Ref,
-    pub topic: String,
+    /// The signal its topic's callbacks are connected to (library.luau).
+    pub event: String,
     pub args: Vec<actor_value::Payload>,
 }
 
 pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     let g = lua.globals();
-    // Whether the running VM is Actor `r`'s (any Actor's for nil). The
-    // side's own VM owns the Actors without a VM of their own.
+    // Whether the running script is under Actor `r` (REE actor_message_args
+    // "bind on a new Actor: false Calling BindToMessage ..."); for nil,
+    // whether this VM runs Actors.
     g.set("__rs_actor_owns", lua.create_function(|lua, r: Option<LInst>| {
-        Ok(match lua.app_data_ref::<Local>() {
-            Some(a) => r.is_none_or(|r| r.0 == a.actor),
-            // (and only to a script under that Actor: REE actor_message_args
-            // "bind on a new Actor: false Calling BindToMessage ...")
-            None => r.is_some_and(|r| {
-                !actor_scheduler::has_worker(lua, r.0)
-                    && security::current_script(lua)
-                        .is_some_and(|s| world(lua).is_ok_and(|w| w.d().is_ancestor(r.0, s)))
-            }),
+        Ok(match r {
+            None => lua.app_data_ref::<Local>().is_some(),
+            Some(r) => security::current_script(lua)
+                .is_some_and(|s| world(lua).is_ok_and(|w| w.d().is_ancestor(r.0, s))),
         })
     })?)?;
-    // (The side's own VM has no phases: a script under an Actor that runs
-    // there, past the Actor VM limit, switches nothing.)
+    // (The side's own VM has no phases.)
     g.set("__rs_actor_phase", lua.create_function(|lua, (th, parallel): (Thread, bool)| {
         let Some(mut a) = lua.app_data_mut::<Local>() else { return Ok(false) };
         let phase = if parallel { Phase::Parallel } else { Phase::Serial };
@@ -70,7 +75,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         }
         Ok(true)
     })?)?;
-    // (Tests: an engine bug inside an Actor's VM.)
+    // (Tests: an engine bug under an Actor's script.)
     #[cfg(test)]
     g.set("__rs_actor_test_panic", lua.create_function(|_, ()| -> mlua::Result<()> { panic!("actor test panic") })?)?;
     // The running Actor VM's phase (nil in the side's own VM).
@@ -78,7 +83,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         Ok(lua.app_data_ref::<Local>().map(|a| a.phase == Phase::Parallel))
     })?)?;
     g.set("__rs_actor_send", lua.create_function(|lua, (actor, topic, args): (LInst, String, Variadic<Value>)| {
-        let msg = Message { actor: actor.0, topic, args: args.iter().map(actor_value::Payload::pack).collect::<mlua::Result<_>>()? };
+        let msg = Message { actor: actor.0, event: format!("ActorMessage:{topic}"), args: args.iter().map(actor_value::Payload::pack).collect::<mlua::Result<_>>()? };
         world(lua)?.actor_messages.push(msg);
         Ok(())
     })?)
@@ -124,25 +129,57 @@ pub(super) fn parallel(lua: &Lua) -> bool {
     in_actor_vm(lua) && lua.app_data_ref::<Local>().is_some_and(|a| a.phase == Phase::Parallel)
 }
 
-pub(crate) fn require_serial(lua: &Lua) -> mlua::Result<()> {
-    if parallel(lua) { return Err(rt_err("Roblox editor: DataModel write requires the serial Actor phase")); }
+/// The error of something only a serial phase may do, in Studio's words:
+/// `what` is "Function X.Y", "Property X.Y", "Event X.Y".
+fn unsafe_here(what: &str, act: &str) -> mlua::Error {
+    rt_err(format!("{what} is not safe to {act} in parallel"))
+}
+
+/// Refuses a call of `function` in a parallel phase.
+pub(crate) fn require_serial(lua: &Lua, function: &str) -> mlua::Result<()> {
+    if parallel(lua) { return Err(unsafe_here(&format!("Function {function}"), "call")); }
     Ok(())
 }
 
-pub(super) fn check_method(lua: &Lua, class: &str, name: &str) -> mlua::Result<()> {
-    if parallel(lua) && !roblox_editor_core::api::get()
-        .and_then(|api| api.lookup(class, name)).is_some_and(|(_, m)| m.thread_safety == roblox_editor_core::api::ThreadSafety::Safe) {
-        return Err(rt_err(format!("Roblox editor: {class}.{name} requires the serial Actor phase")));
+/// The member `name` of `class` in the API dump, with the class that
+/// declares it.
+fn member(class: &str, name: &str) -> Option<(&'static str, &'static api::Member)> {
+    api::get()?.lookup(class, name)
+}
+
+/// `inst:name()` in a parallel phase: only functions the API dump marks
+/// thread-safe.
+pub(super) fn check_method(lua: &Lua, r: Ref, class: &str, name: &str) -> mlua::Result<()> {
+    if !parallel(lua) { return Ok(()); }
+    match member(class, name) {
+        Some((_, m)) if m.kind != api::Kind::Function || m.thread_safety == api::ThreadSafety::Safe => Ok(()),
+        Some((base, _)) => Err(unsafe_here(&format!("Function {base}.{name}"), "call")),
+        None => Err(not_member(lua, r, class, name)),
     }
-    Ok(())
 }
 
+/// `inst.name` in a parallel phase: every property but the ones the API
+/// dump marks unsafe to read; no event is safe.
 pub(super) fn check_read(lua: &Lua, class: &str, name: &str) -> mlua::Result<()> {
-    if parallel(lua) && roblox_editor_core::api::get().and_then(|api| api.lookup(class, name))
-        .is_some_and(|(_, m)| m.kind == roblox_editor_core::api::Kind::Property && m.thread_safety == roblox_editor_core::api::ThreadSafety::Unsafe) {
-        return Err(rt_err(format!("Roblox editor: reading {class}.{name} requires the serial Actor phase")));
+    if !parallel(lua) { return Ok(()); }
+    match member(class, name) {
+        Some((base, m)) if m.kind == api::Kind::Event => Err(unsafe_here(&format!("Event {base}.{name}"), "access")),
+        Some((base, m)) if m.kind == api::Kind::Property && m.thread_safety == api::ThreadSafety::Unsafe =>
+            Err(unsafe_here(&format!("Property {base}.{name}"), "read")),
+        _ => Ok(()),
     }
-    Ok(())
+}
+
+/// `inst.name = value` in a parallel phase: no property can be written (the
+/// three the API dump marks safe to write are read-only).
+pub(super) fn check_write(lua: &Lua, r: Ref, name: &str) -> mlua::Result<()> {
+    if !parallel(lua) { return Ok(()); }
+    let class = inst_class(lua, r)?.0;
+    Err(match member(&class, name) {
+        Some((base, m)) if matches!(m.kind, api::Kind::Property | api::Kind::Callback) =>
+            unsafe_here(&format!("{:?} {base}.{name}", m.kind), "write"),
+        _ => not_member(lua, r, &class, name),
+    })
 }
 
 /// RBXScriptConnections handed to another VM (actor_datatype.rs), by
@@ -169,7 +206,7 @@ pub(super) fn drain_foreign_disconnects(lua: &Lua) {
         if w.actor_disconnects.is_empty() {
             Vec::new()
         } else {
-            let owner = w.actor_owner;
+            let owner = w.vm;
             let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut w.actor_disconnects).into_iter().partition(|(o, _, _)| *o == owner);
             w.actor_disconnects = rest;
             mine.into_iter().map(|(_, key, id)| (key, id)).collect()
@@ -204,7 +241,7 @@ pub(super) enum Serial {
     Message(Message),
     Event(Ref, String, Vec<actor_value::Payload>, u64),
     Resume,
-    Timers(f64),
+    Timers,
     Stop(Vec<Ref>, bool),
 }
 
@@ -213,363 +250,293 @@ pub(super) struct Pending { pub parallel: bool }
 pub(super) struct ParallelResult {
     pub output: Vec<(Level, String)>,
     pub messages: Vec<Message>,
-    pub disconnects: Vec<(Option<Ref>, (Ref, rbx_dom_weak::Ustr), u64)>,
+    pub made: Vec<(Ref, rbx_dom_weak::Ustr)>,
+    pub fired: Vec<actor_scheduler::Fired>,
+    pub disconnects: Vec<(Option<VmId>, (Ref, rbx_dom_weak::Ustr), u64)>,
     pub serial: bool,
     pub listeners: actor_scheduler::Listeners,
 }
 
-fn init_actor_rt(actor: Ref, resources: Resources) -> Result<Runtime, String> {
-    let rt = Runtime::new_vm(Some(resources))?;
-    let wanted = rt.lua.create_table().and_then(|t| {
-        let mt = rt.lua.create_table()?;
-        mt.raw_set("__mode", "k")?;
-        t.set_metatable(Some(mt))?;
-        Ok(t)
-    }).map_err(|e| e.to_string())?;
-    rt.lua.set_app_data(Local { actor, phase: Phase::Serial, wanted, serial: vec![], parallel: vec![] });
-    Ok(rt)
+/// One Actors' VM: the engine installed in its own Lua state, with the
+/// queues that stay with it between jobs.
+pub(super) struct Vm {
+    rt: std::mem::ManuallyDrop<Runtime>,
+    queues: LocalQueues,
+    /// Its globals name the side's DataModel (its first job binds them).
+    bound: bool,
+    /// A job panicked in the engine: it takes no more.
+    dead: bool,
+    /// How many Actors live here (actor_scheduler::Scheduler::home).
+    pub actors: usize,
 }
 
-fn exec_roots(rt: &Runtime) -> (Vec<Ref>, Vec<Ref>) {
-    crate::sharedtable::prune_originals(&rt.lua);
-    let Some(mut c) = rt.lua.app_data_mut::<Cache>() else { return (Vec::new(), Vec::new()) };
-    let Cache { weak, slots, fresh, .. } = &mut *c;
-    slots.retain(|_, slot| weak.as_ref().is_some_and(|t| t.raw_get::<bool>(*slot).unwrap_or(true)));
-    let roots = slots.keys().copied().collect();
-    (roots, std::mem::take(fresh))
-}
-
-fn exec_serial(
-    rt: &Runtime,
-    bound: &mut bool,
-    queues: &mut LocalQueues,
-    s: Box<SideState>,
-    action: Serial,
-) -> (Box<SideState>, Pending) {
-    let q = std::mem::take(queues);
-    rt.lua.set_app_data(World::join(s, q));
-    if !*bound {
-        // (What Runtime::enter does for the side's VM.)
-        domains::services::on_enter(&rt.lua);
-        match rt.bind_globals() {
-            Ok(()) => *bound = true,
-            Err(e) => report(&rt.lua, &e),
+impl Drop for Vm {
+    fn drop(&mut self) {
+        // (Dropping a VM a panic left broken could panic again: it leaks.)
+        if !self.dead {
+            // SAFETY: dropped once, here, and not used after.
+            unsafe { std::mem::ManuallyDrop::drop(&mut self.rt) }
         }
     }
-    if *bound {
-        if let Err(e) = serial(rt, action) { report(&rt.lua, &e); }
+}
+
+/// A whole VM on its way to another thread.
+pub(super) struct Cargo(pub Box<Vm>);
+
+// SAFETY: a VM is a closed world: its Lua state, the Rust values in its app
+// data and userdata, and the queues holding its Lua values move together,
+// and one thread at a time owns the box (handed over through a mutex or a
+// channel, which order its memory). Nothing of it stays behind: engine
+// caches in thread-locals hold no Lua value or `Rc` of a VM past a call,
+// and the notes the collector leaves there about a VM's dead threads are
+// taken before it leaves (`settle`).
+unsafe impl Send for Cargo {}
+
+/// Whether `f` ran to its end (a panic in it is caught: an engine bug).
+fn guarded<R>(f: impl FnOnce() -> R) -> Option<R> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).ok()
     }
-    let w = rt.lua.remove_app_data::<World>().expect("worker owns serial world");
-    let (s, q) = w.split();
-    *queues = q;
-    let pending = Pending {
-        parallel: rt.lua.app_data_ref::<Local>().is_some_and(|a| !a.parallel.is_empty()),
-    };
-    (s, pending)
-}
-
-fn exec_parallel(
-    rt: &Runtime,
-    actor: Ref,
-    queues: &mut LocalQueues,
-    snapshot: Arc<Snapshot>,
-) -> ParallelResult {
-    let world = snapshot.view(actor, queues.conn_seq);
-    drop(snapshot);
-    rt.lua.set_app_data(world);
-    let waiting = {
-        let mut a = rt.lua.app_data_mut::<Local>().expect("Actor Local");
-        a.phase = Phase::Parallel;
-        std::mem::take(&mut a.parallel)
-    };
-    for (th, args) in waiting { resume(&rt.lua, &th, args); }
-    let mut a = rt.lua.app_data_mut::<Local>().expect("Actor Local");
-    a.phase = Phase::Serial;
-    let serial = !a.serial.is_empty();
-    drop(a);
-    let mut w = rt.lua.remove_app_data::<World>().expect("worker owns parallel snapshot");
-    queues.conn_seq = w.conn_seq;
-    let result = ParallelResult {
-        output: std::mem::take(&mut w.output),
-        messages: std::mem::take(&mut w.actor_messages),
-        disconnects: std::mem::take(&mut w.actor_disconnects),
-        serial,
-        listeners: std::mem::take(&mut w.actor_listeners),
-    };
-    drop(w); // release the read lease before acknowledging the barrier
-    result
-}
-
-/// After a job panicked: the side's DataModel back out of the VM (still in
-/// its app data: World is set first and taken out last).
-fn recover_side(rt: &Runtime) -> Option<Box<SideState>> {
-    if let Some(mut a) = rt.lua.try_app_data_mut::<Local>().ok().flatten() {
-        a.phase = Phase::Serial;
-    }
-    rt.lua.try_app_data_mut::<World>().ok()?;
-    rt.lua.remove_app_data::<World>().filter(|w| w.read_view.is_none()).map(|w| w.split().0)
-}
-
-/// A job's reply that may never come (its worker died).
-#[cfg(not(target_arch = "wasm32"))]
-pub(super) struct PendingResult<T>(mpsc::Receiver<T>);
-
-#[cfg(not(target_arch = "wasm32"))]
-impl<T> PendingResult<T> {
-    pub fn recv(self) -> Option<T> {
-        self.0.recv().ok()
+    // (wasm32 builds abort on a panic.)
+    #[cfg(target_arch = "wasm32")]
+    {
+        Some(f())
     }
 }
 
-#[cfg(target_arch = "wasm32")]
-pub(super) struct PendingResult<T>(Option<T>);
+/// Takes what this thread's caches noted about `lua`'s dead threads, before
+/// the VM moves to another one.
+fn settle(lua: &Lua) {
+    settle_awaited(lua);
+    domains::assets_cloud::scene::drain_dead(lua);
+}
 
-#[cfg(target_arch = "wasm32")]
-impl<T> PendingResult<T> {
-    pub fn recv(self) -> Option<T> {
-        self.0
+/// A new VM, on any thread.
+pub(super) fn build((id, resources): (VmId, Resources)) -> Result<Cargo, String> {
+    guarded(|| {
+        let rt = Runtime::new_vm(Some(resources))?;
+        let wanted = rt.lua.create_table().and_then(|t| {
+            let mt = rt.lua.create_table()?;
+            mt.raw_set("__mode", "k")?;
+            t.set_metatable(Some(mt))?;
+            Ok(t)
+        }).map_err(|e| e.to_string())?;
+        rt.lua.set_app_data(Local { phase: Phase::Serial, wanted, serial: vec![], parallel: vec![], failed: vec![] });
+        settle(&rt.lua);
+        let queues = LocalQueues { vm: Some(id), ..Default::default() };
+        Ok(Cargo(Box::new(Vm { rt: std::mem::ManuallyDrop::new(rt), queues, bound: false, dead: false, actors: 0 })))
+    })
+    .unwrap_or_else(|| Err("an internal error".to_string()))
+}
+
+/// One VM's parallel phase, on any thread. None: it panicked (and is dead).
+pub(super) fn run_parallel((mut vm, snapshot, flush): (Cargo, Arc<Snapshot>, bool)) -> (Cargo, Option<ParallelResult>) {
+    let _flush = flush.then(crate::float_mode::FloatFlushGuard::enter);
+    let result = vm.0.parallel(snapshot);
+    (vm, result)
+}
+
+impl Vm {
+    /// Readies the VM to move to another thread.
+    pub fn settle(&self) {
+        settle(&self.rt.lua);
     }
-}
 
-#[cfg(not(target_arch = "wasm32"))]
-enum Job {
-    Serial(Box<SideState>, Serial, mpsc::Sender<(Option<Box<SideState>>, Option<Pending>)>),
-    Parallel(Arc<Snapshot>, mpsc::Sender<ParallelResult>),
-    Roots(mpsc::Sender<(Vec<Ref>, Vec<Ref>)>),
-}
-
-/// How a worker ended: `dead` once a job panicked (it takes no more jobs);
-/// `failed` until the coordinator reported it.
-#[derive(Default)]
-struct Health {
-    dead: AtomicBool,
-    failed: AtomicBool,
-}
-
-impl Health {
-    fn fail(&self) {
-        self.dead.store(true, Ordering::Release);
-        self.failed.store(true, Ordering::Release);
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-pub(super) struct Worker {
-    tx: Option<mpsc::Sender<Job>>,
-    join: Option<std::thread::JoinHandle<()>>,
-    health: Arc<Health>,
-}
-
-/// An Actor VM's thread stack: the engine's deepest Rust recursion (nested
-/// requires, deep table copies) runs on it as on the main thread.
-#[cfg(not(target_arch = "wasm32"))]
-const WORKER_STACK: usize = 8 << 20;
-
-#[cfg(not(target_arch = "wasm32"))]
-impl Worker {
-    pub fn new(actor: Ref, resources: Resources) -> Result<Self, String> {
-        let (tx, rx) = mpsc::channel::<Job>();
-        let (ready, started) = mpsc::channel();
-        let health = Arc::new(Health::default());
-        let thread_health = Arc::clone(&health);
-        let join = std::thread::Builder::new().name("luau-actor".into()).stack_size(WORKER_STACK).spawn(move || {
-            use std::panic::{catch_unwind, AssertUnwindSafe};
-            let rt = match catch_unwind(AssertUnwindSafe(|| init_actor_rt(actor, resources))) {
-                Ok(Ok(rt)) => rt,
-                Ok(Err(e)) => { let _ = ready.send(Err(e)); return }
-                Err(_) => { let _ = ready.send(Err("its Luau VM failed to start".to_string())); return }
-            };
-            if ready.send(Ok(())).is_err() { return; }
-            let mut queues = LocalQueues { actor_owner: Some(actor), ..Default::default() };
-            let mut bound = false;
-            for job in rx {
-                match job {
-                    Job::Roots(reply) => {
-                        match catch_unwind(AssertUnwindSafe(|| exec_roots(&rt))) {
-                            Ok(roots) => { let _ = reply.send(roots); }
-                            Err(_) => { thread_health.fail(); break; }
-                        }
-                    }
-                    Job::Serial(s, action, reply) => {
-                        match catch_unwind(AssertUnwindSafe(|| exec_serial(&rt, &mut bound, &mut queues, s, action))) {
-                            Ok((s, pending)) => { let _ = reply.send((Some(s), Some(pending))); }
-                            Err(_) => {
-                                thread_health.fail();
-                                let _ = reply.send((recover_side(&rt), None));
-                                break;
-                            }
-                        }
-                    }
-                    Job::Parallel(snapshot, reply) => {
-                        match catch_unwind(AssertUnwindSafe(|| exec_parallel(&rt, actor, &mut queues, snapshot))) {
-                            Ok(result) => { let _ = reply.send(result); }
-                            Err(_) => {
-                                thread_health.fail();
-                                // (The read lease goes with the view; no reply.)
-                                let _ = recover_side(&rt);
-                                break;
-                            }
-                        }
-                    }
+    /// Runs serial jobs with the side's DataModel; it always comes back.
+    /// None for the pending phase: a job panicked, the VM is dead.
+    pub fn serial(&mut self, s: Box<SideState>, jobs: Vec<Serial>) -> (Box<SideState>, Option<Pending>) {
+        let q = std::mem::take(&mut self.queues);
+        self.rt.lua.set_app_data(World::join(s, q));
+        let (rt, bound) = (&*self.rt, &mut self.bound);
+        let ran = guarded(|| {
+            if !*bound {
+                // (What Runtime::enter does for the side's VM.)
+                domains::services::on_enter(&rt.lua);
+                match rt.bind_globals() {
+                    Ok(()) => *bound = true,
+                    Err(e) => report(&rt.lua, &e),
                 }
             }
-            // A worker that failed may hold a broken VM: dropping it could
-            // panic again, so it is leaked (once, with its thread's end).
-            if thread_health.dead.load(Ordering::Acquire) {
-                std::mem::forget(rt);
+            if *bound {
+                for job in jobs {
+                    if let Err(e) = serial(rt, job) { report(&rt.lua, &e); }
+                }
             }
-        }).map_err(|e| e.to_string())?;
-        match started.recv() {
-            Ok(Ok(())) => Ok(Self { tx: Some(tx), join: Some(join), health }),
-            Ok(Err(e)) => {
-                let _ = join.join();
-                Err(e)
-            }
-            Err(_) => {
-                let _ = join.join();
-                Err("its Luau VM failed to start".to_string())
+        });
+        if ran.is_none() {
+            self.dead = true;
+            if let Ok(Some(mut a)) = self.rt.lua.try_app_data_mut::<Local>() {
+                a.phase = Phase::Serial;
             }
         }
+        // (World is set first and taken out last, and a panic's unwinding
+        // ends every borrow of it.)
+        let w = self.rt.lua.remove_app_data::<World>().expect("the VM holds the side's DataModel");
+        let (s, q) = w.split();
+        self.queues = q;
+        let pending = ran.map(|()| Pending {
+            parallel: self.rt.lua.app_data_ref::<Local>().is_some_and(|a| !a.parallel.is_empty()),
+        });
+        (s, pending)
     }
 
-    pub fn is_dead(&self) -> bool {
-        self.health.dead.load(Ordering::Acquire)
-    }
-
-    /// Whether this worker failed since the last ask.
-    pub fn take_failure(&self) -> bool {
-        self.health.failed.swap(false, Ordering::AcqRel)
-    }
-
-    fn send(&self, job: Job) -> Result<(), Job> {
-        if self.is_dead() {
-            return Err(job);
-        }
-        match &self.tx {
-            Some(tx) => tx.send(job).map_err(|e| e.0),
-            None => Err(job),
-        }
-    }
-
-    /// Runs a serial job; the side's state always comes back. None for the
-    /// pending phase: the worker is dead (its job may not have run).
-    pub fn serial(&self, s: Box<SideState>, job: Serial) -> (Box<SideState>, Option<Pending>) {
-        let (tx, rx) = mpsc::channel();
-        if let Err(Job::Serial(s, ..)) = self.send(Job::Serial(s, job, tx)) {
-            return (s, None);
-        }
-        match rx.recv() {
-            Ok((Some(s), pending)) => (s, pending),
-            // (Unreachable short of an abort: a job's panic is caught on the
-            // worker, which hands the state back first.)
-            Ok((None, _)) | Err(_) => {
-                self.health.fail();
-                panic!("Actor worker lost the side's DataModel");
-            }
-        }
-    }
-
-    pub fn parallel(&self, s: Arc<Snapshot>) -> PendingResult<ParallelResult> {
-        let (tx, rx) = mpsc::channel();
-        // (A dead worker drops the job, its lease and reply sender with it.)
-        let _ = self.send(Job::Parallel(s, tx));
-        PendingResult(rx)
-    }
-
-    pub fn roots(&self) -> PendingResult<(Vec<Ref>, Vec<Ref>)> {
-        let (tx, rx) = mpsc::channel();
-        let _ = self.send(Job::Roots(tx));
-        PendingResult(rx)
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl Drop for Worker {
-    fn drop(&mut self) {
-        // The worker's loop ends with its channel; joining waits for its
-        // VM to be dropped on its own thread.
-        self.tx.take();
-        if let Some(j) = self.join.take() {
-            let _ = j.join();
-        }
-    }
-}
-
-#[cfg(target_arch = "wasm32")]
-pub(super) struct Worker {
-    actor: Ref,
-    rt: Runtime,
-    queues: std::cell::RefCell<LocalQueues>,
-    bound: std::cell::Cell<bool>,
-    health: Health,
-}
-
-#[cfg(target_arch = "wasm32")]
-impl Worker {
-    pub fn new(actor: Ref, resources: Resources) -> Result<Self, String> {
-        let rt = init_actor_rt(actor, resources)?;
-        let queues = LocalQueues { actor_owner: Some(actor), ..Default::default() };
-        Ok(Self {
-            actor,
-            rt,
-            queues: std::cell::RefCell::new(queues),
-            bound: std::cell::Cell::new(false),
-            health: Health::default(),
+    fn parallel(&mut self, snapshot: Arc<Snapshot>) -> Option<ParallelResult> {
+        let view = snapshot.view(self.queues.vm, self.queues.conn_seq);
+        drop(snapshot);
+        let lua = &self.rt.lua;
+        lua.set_app_data(view);
+        let ran = guarded(|| {
+            let waiting = {
+                let mut a = lua.app_data_mut::<Local>().expect("Actor Local");
+                a.phase = Phase::Parallel;
+                std::mem::take(&mut a.parallel)
+            };
+            for (th, args) in waiting { resume(lua, &th, args); }
+            let mut a = lua.app_data_mut::<Local>().expect("Actor Local");
+            a.phase = Phase::Serial;
+            let serial = !a.serial.is_empty() || !a.failed.is_empty();
+            drop(a);
+            settle(lua);
+            serial
+        });
+        let mut w = lua.remove_app_data::<World>().expect("the VM holds its view");
+        self.queues.conn_seq = w.conn_seq;
+        self.queues.events.append(&mut w.events);
+        self.dead |= ran.is_none();
+        // (`w`, and with it the read lease, goes before the phase ends.)
+        let fired = !self.queues.events.is_empty();
+        ran.map(|serial| ParallelResult {
+            output: std::mem::take(&mut w.output),
+            messages: std::mem::take(&mut w.actor_messages),
+            made: std::mem::take(&mut w.made),
+            fired: std::mem::take(&mut w.fired),
+            disconnects: std::mem::take(&mut w.actor_disconnects),
+            serial: serial || fired,
+            listeners: std::mem::take(&mut w.actor_listeners),
         })
     }
 
-    pub fn is_dead(&self) -> bool {
-        self.health.dead.load(Ordering::Acquire)
+    /// The instances this VM's scripts hold, and those they made since the
+    /// last ask.
+    pub fn roots(&self) -> (Vec<Ref>, Vec<Ref>) {
+        crate::sharedtable::prune_originals(&self.rt.lua);
+        let Some(mut c) = self.rt.lua.app_data_mut::<Cache>() else { return (Vec::new(), Vec::new()) };
+        let Cache { weak, slots, fresh, .. } = &mut *c;
+        slots.retain(|_, slot| weak.as_ref().is_some_and(|t| t.raw_get::<bool>(*slot).unwrap_or(true)));
+        let roots = slots.keys().copied().collect();
+        (roots, std::mem::take(fresh))
     }
 
-    pub fn take_failure(&self) -> bool {
-        self.health.failed.swap(false, Ordering::AcqRel)
+    /// Begins a frame here: whether any wait, delay or leftover needs a job.
+    pub fn frame(&self, now: f64, realtime: bool, disconnects: bool) -> bool {
+        let lua = &self.rt.lua;
+        let q = &self.queues;
+        let timers = lua.app_data_mut::<Sched>().is_some_and(|mut s| {
+            s.step += 1;
+            // (A wait on the wall clock can be due with its game time still
+            // ahead: extract_due looks at each.)
+            (realtime && !s.timer_map.is_empty())
+                || s.timer_heap.peek().is_some_and(|t| t.at <= now + 1e-9)
+                || !(s.wfc_ended.is_empty() && s.ready.is_empty() && s.deferred.is_empty())
+        });
+        timers
+            || disconnects
+            || !(q.events.is_empty() && q.held_events.is_empty() && q.now.is_empty())
+            || lua.app_data_ref::<NativeQueue>().is_some_and(|n| !n.items.is_empty())
+            || lua.app_data_ref::<Exported>().is_some_and(|e| !e.0.is_empty())
     }
 
-    pub fn serial(&self, s: Box<SideState>, job: Serial) -> (Box<SideState>, Option<Pending>) {
-        let mut bound = self.bound.get();
-        let mut queues = self.queues.borrow_mut();
-        let (s, pending) = exec_serial(&self.rt, &mut bound, &mut queues, s, job);
-        self.bound.set(bound);
-        (s, Some(pending))
+    /// Drops a destroyed Actor's `_G`, `shared` and module results.
+    pub fn forget_actor(&self, actor: Ref) {
+        crate::globals_parity::forget_actor_vm(&self.rt.lua, actor);
     }
+}
 
-    pub fn parallel(&self, s: Arc<Snapshot>) -> PendingResult<ParallelResult> {
-        let mut queues = self.queues.borrow_mut();
-        PendingResult(Some(exec_parallel(&self.rt, self.actor, &mut queues, s)))
+/// The Actor whose scripts `script` runs with: its nearest one above.
+pub(super) fn nearest_actor(d: &Document, script: Ref) -> Option<Ref> {
+    let mut cur = d.dom.get_by_ref(script)?.parent();
+    while let Some(i) = d.dom.get_by_ref(cur) {
+        if i.class == "Actor" {
+            return Some(cur);
+        }
+        cur = i.parent();
     }
+    None
+}
 
-    pub fn roots(&self) -> PendingResult<(Vec<Ref>, Vec<Ref>)> {
-        PendingResult(Some(exec_roots(&self.rt)))
+/// An engine panic came out of thread `co`'s resumption: its Actor ends (its
+/// scripts stop at the next serial job), the VM's others go on.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn fail(lua: &Lua, co: *mut mlua::ffi::lua_State) {
+    // SAFETY: a thread of this VM, just resumed.
+    let script = unsafe { security::script_of_state(lua, co) };
+    let Ok(mut w) = world(lua) else { return };
+    let Some(actor) = script.and_then(|s| nearest_actor(w.d(), s)) else {
+        w.output.push((Level::Error, "A script under an Actor stopped after an internal error".into()));
+        return;
+    };
+    let mut a = lua.app_data_mut::<Local>().expect("Actor Local");
+    if !a.failed.contains(&actor) {
+        a.failed.push(actor);
+        let name = w.full_name(actor);
+        w.output.push((Level::Error, format!("Actor {name} stopped after an internal error; its scripts no longer run")));
     }
+}
+
+/// Stops the scripts of the Actors `fail` ended.
+fn stop_failed(lua: &Lua) {
+    let failed = lua.app_data_mut::<Local>().map(|mut a| std::mem::take(&mut a.failed)).unwrap_or_default();
+    if failed.is_empty() {
+        return;
+    }
+    let scripts: HashSet<Ref> = {
+        let Ok(w) = world(lua) else { return };
+        let d = w.d();
+        failed
+            .iter()
+            .flat_map(|&a| d.dom.descendants_of(a).map(move |i| (a, i)))
+            .filter(|(a, i)| i.class.ends_with("Script") && nearest_actor(d, i.referent()) == Some(*a))
+            .map(|(_, i)| i.referent())
+            .collect()
+    };
+    stop_script_callbacks(lua, &scripts, true, false);
+}
+
+/// Hands another VM's message or fire to this VM's callbacks.
+pub(super) fn deliver(lua: &Lua, job: Serial) -> mlua::Result<()> {
+    let (r, name, args, seq) = match job {
+        Serial::Message(m) => {
+            let args = m.args.iter().map(|x| super::table_copy::message_arg(lua, x)).collect::<mlua::Result<Vec<_>>>()?;
+            (m.actor, m.event, args, world(lua)?.conn_seq)
+        }
+        Serial::Event(r, name, args, seq) => {
+            (r, name, args.iter().map(|x| x.unpack(lua)).collect::<mlua::Result<Vec<_>>>()?, seq)
+        }
+        _ => return Ok(()),
+    };
+    signal_timing::deliver_deferred(lua, r, sig_key_name(lua, &name), args, seq, 0);
+    Ok(())
 }
 
 fn serial(rt: &Runtime, action: Serial) -> mlua::Result<()> {
     let lua = &rt.lua;
     drain_foreign_disconnects(lua);
+    stop_failed(lua);
     match action {
         Serial::Start(r, ident) => rt.run_script_as(r, ident),
         Serial::Resume => {
             let threads = std::mem::take(&mut lua.app_data_mut::<Local>().expect("Actor Local").serial);
             for (th, args) in threads { resume(lua, &th, args); }
         }
-        Serial::Message(m) => {
-            let seq = world(lua)?.conn_seq;
-            let args = m.args.iter().map(|x| super::table_copy::message_arg(lua, x)).collect::<mlua::Result<Vec<_>>>()?;
-            let key = sig_key_name(lua, &format!("ActorMessage:{}", m.topic));
-            signal_timing::deliver_deferred(lua, m.actor, key, args, seq, 0);
-        }
-        Serial::Event(r, name, args, seq) => {
-            let args = args.iter().map(|x| x.unpack(lua)).collect::<mlua::Result<Vec<_>>>()?;
-            let key = sig_key_name(lua, &name);
-            signal_timing::deliver_deferred(lua, r, key, args, seq, 0);
-        }
-        Serial::Timers(dt) => rt.step_actor_timers(dt),
+        Serial::Timers => rt.step_actor_timers(),
         Serial::Stop(ids, retired) => {
             stop_script_callbacks(lua, &ids.into_iter().collect(), retired, false);
         }
+        delivery => deliver(lua, delivery)?,
     }
     native_drain(lua);
     rt.dispatch();
+    stop_failed(lua);
     Ok(())
 }

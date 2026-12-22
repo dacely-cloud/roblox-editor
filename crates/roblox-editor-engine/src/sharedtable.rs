@@ -20,8 +20,11 @@
 //! `SharedTable.increment` and `update` are atomic across VMs: `update`
 //! calls its function again when another VM wrote the table meanwhile.
 //!
-//! Estimated (no Studio row): functions, threads and coroutines are refused as
-//! values; a plain table stored in a SharedTable becomes a SharedTable.
+//! Per the SharedTable reference: other keys are not supported, `increment`
+//! needs an existing number, and `SharedTable.new` turns nested tables into
+//! SharedTables. Estimated (no Studio row): the wording of these errors,
+//! functions and threads refused as values, and a plain table assigned to an
+//! element becoming a SharedTable too.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -403,8 +406,9 @@ fn parse_key(k: &Value) -> mlua::Result<Key> {
         Value::Number(n) if n.is_finite() && *n >= 0.0 && *n <= u32::MAX as f64 && n.fract() == 0.0 => {
             Ok(Key::Int(*n as u32))
         }
-        Value::Integer(i) => Ok(Key::Str(Arc::from(i.to_string().as_bytes()))),
-        Value::Number(n) => Ok(Key::Str(Arc::from(n.to_string().as_bytes()))),
+        Value::Integer(_) | Value::Number(_) => {
+            Err(err(format!("{LOCATED}SharedTable keys must be strings or whole numbers from 0 up to 2^32 - 1")))
+        }
         other => Err(err(format!(
             "{LOCATED}invalid argument #2 (string or number expected, got {})",
             type_name(other)
@@ -661,8 +665,11 @@ pub fn install(lua: &Lua, g: &Table) -> mlua::Result<()> {
             };
             // (One lock: atomic across VMs.)
             let mut entries = inner.lock();
+            if inner.frozen() {
+                return Err(readonly());
+            }
             let old = match entries.get(&key) {
-                None => 0.0,
+                None => return Err(err(format!("{LOCATED}SharedTable.increment: no element has that key"))),
                 Some(Elem::Plain(Xfer::Num(n))) => *n,
                 Some(other) => {
                     let other = other.clone();

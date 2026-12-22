@@ -1047,7 +1047,7 @@ pub(super) fn heightmap_call(
                 let mut w = world(lua)?;
                 if let Some((r, v)) = w.terrain_edit.take() {
                     if r == terrain_ref {
-                        v
+                        std::sync::Arc::unwrap_or_clone(v)
                     } else {
                         w.terrain_edit = Some((r, v));
                         match w.d().prop(terrain_ref, "SmoothGrid") {

@@ -323,6 +323,25 @@ error lines. Wall buys and doors (hold F), auto and R reload and the HUD
 (points, weapon, clip / reserve, buy hints) work. Noted, not an engine
 issue: `place-a.rbxl` is older than the Place A source (built 2026-10-26).
 
+### Actors in the hundreds
+
+Each Actor used to own a Luau VM and a thread, and past 64 the rest ran in
+the side's own VM, where `task.desynchronize` changed nothing. A frame also
+visited every Actor, idle or not. Actors now share at most one VM per core
+(actor_scheduler.rs, actor_vm.rs), keep their own `_G`, `shared` and modules
+there, and have no limit; a VM with nothing due is not visited, and a
+parallel phase starts the next VM as soon as a thread is free
+(actor_crew.rs). Found on the way and closed: `BindableEvent:Fire` in a
+parallel phase was lost; `workspace.DistributedGameTime` read 0 there, and
+terrain edited in the same frame read as before the edit; `require` ran and
+events could be read in parallel; `Instance.new` could not be used there.
+
+Left: wasm has one thread, so Actors take turns there (NEXA-PREVIEW.md,
+Player thread).
+
+`cargo run --release -p roblox-editor-engine --example actor_bench -- heavy
+256 300` measures a place; `checks/actors/run.mjs` prints the table.
+
 ### Match Actors and RemoteEvent delivery
 
 An Actor-only OnServerEvent connection was invisible to the reliable

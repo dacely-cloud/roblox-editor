@@ -558,8 +558,8 @@ function M.GetActor(self)
     return nil
 end
 
--- Actor messaging. Each Actor runs its scripts in its own Luau VM
--- (runtime/actor_vm.rs): SendMessage copies the arguments as Studio does,
+-- Actor messaging. Actors run their scripts in Luau VMs apart from this
+-- side's own (runtime/actor_vm.rs): SendMessage copies the arguments as Studio does,
 -- then hands them to the engine, which delivers them to the bound
 -- callbacks of the owning VM at its next resumption point, in parallel for
 -- BindToMessageParallel.
