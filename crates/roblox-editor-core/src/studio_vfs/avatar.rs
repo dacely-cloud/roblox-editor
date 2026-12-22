@@ -123,7 +123,12 @@ pub fn install_avatar(bytes: &[u8]) -> bool {
     let Some(files) = decode(rig) else {
         return false;
     };
-    (scripts.is_empty() || mount_scripts(scripts)) && AVATAR.set(files).is_ok()
+    let installed = (scripts.is_empty() || mount_scripts(scripts)) && AVATAR.set(files).is_ok();
+    if installed {
+        // The place is on screen by now: what it looked for in vain is asked again.
+        super::GENERATION.fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+    installed
 }
 
 /// Only a VM host with an explicit isolated cache may supply a local snapshot.

@@ -5,10 +5,12 @@
 // needs its own camera script. HOLD=2000 draws nothing for that many ms after
 // Play while the simulation goes on, as a busy machine does. Fonts the player
 // asks for are answered from assets/fonts, as its host does; FONTS=off does not.
+// CONTENT names a player cache (ROBLOX_EDITOR_CACHE_DIR): its nexa-avatar.bin is
+// handed over before Play and its assets/ID_vlatest.bin when they are asked for.
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
 import {once} from 'node:events';
-import {mkdtemp, readFile, rm, writeFile} from 'node:fs/promises';
+import {mkdtemp, readFile, readdir, rm, writeFile} from 'node:fs/promises';
 import {createServer} from 'node:http';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
@@ -25,6 +27,15 @@ if (process.env.FONTS !== 'off') {
     const [id, file] = line.split('\t');
     if (/^\d+$/.test(id)) files.set(id, new URL(file, fonts));
   }
+}
+const content = process.env.CONTENT;
+if (content) {
+  for (const file of await readdir(join(content, 'assets'))) {
+    const [, id] = file.match(/^(\d+)_vlatest\.bin$/) ?? [];
+    if (id) files.set(id, join(content, 'assets', file));
+  }
+  const avatar = join(content, 'nexa-avatar.bin');
+  if (await readFile(avatar).catch(() => undefined)) files.set('avatar', avatar);
 }
 const types = {html: 'text/html', css: 'text/css', js: 'text/javascript', wasm: 'application/wasm'};
 // The player's own code, and what goes in its place to time a frame: the call
@@ -74,33 +85,34 @@ try {
   });
   const host = await listen(async (request, response) => {
     if (request.url === '/place') return response.end(await readFile(place));
-    const font = files.get(request.url.slice('/font/'.length));
-    if (font) return response.end(await readFile(font));
+    const asset = files.get(request.url.slice('/asset/'.length));
+    if (asset) return response.end(await readFile(asset));
     response.setHeader('Content-Type', 'text/html');
     response.end(`<!doctype html><link rel="icon" href="data:,"><body style="margin:0"><script>
       window.messages = [];
       const channel = 'nexa.roblox.preview.v1';
-      const fonts = new Set(${JSON.stringify([...files.keys()])});
+      const assets = new Set(${JSON.stringify([...files.keys()])});
       // One batch at a time: the player answers each with assetsAdded.
       let delivery = Promise.resolve(), added;
       const deliver = async id => {
-        const font = new Uint8Array(await (await fetch('/font/' + id)).arrayBuffer());
-        const record = new DataView(new ArrayBuffer(12 + font.length));
-        record.setBigUint64(0, BigInt(id), true);
-        record.setUint32(8, font.length, true);
-        new Uint8Array(record.buffer).set(font, 12);
+        const asset = new Uint8Array(await (await fetch('/asset/' + id)).arrayBuffer());
+        const record = new DataView(new ArrayBuffer(12 + asset.length));
+        if (id === 'avatar') new Uint8Array(record.buffer).set(new TextEncoder().encode('NEXAAVT1'));
+        else record.setBigUint64(0, BigInt(id), true);
+        record.setUint32(8, asset.length, true);
+        new Uint8Array(record.buffer).set(asset, 12);
         const answer = new Promise(resolve => added = resolve);
         say('addAssets', {count: 1, bytes: record.buffer});
         await answer;
       };
       addEventListener('message', ({source, data}) => {
         if (source !== frames[0] || data?.channel !== channel) return;
-        if (data.type === 'missingAsset' && fonts.has(data.id)) delivery = delivery.then(() => deliver(data.id));
-        else if (data.type === 'assetsAdded') added();
+        if (data.type === 'missingAsset' && assets.has(data.id)) delivery = delivery.then(() => deliver(data.id));
+        else if (data.type === 'assetsAdded' || data.type === 'assetsRejected') added();
         else if (!['frame', 'missingAsset', 'output'].includes(data.type)) messages.push(data);
       });
       window.say = async (type, more = {}) => {
-        if (type === 'load') more = {name: 'place.rbxl', bytes: await (await fetch('/place')).arrayBuffer()};
+        if (type === 'load') more = {name: 'place.rbxl', assetReplies: true, bytes: await (await fetch('/place')).arrayBuffer()};
         frames[0].postMessage({channel, type, ...more}, '${origin}', more.bytes ? [more.bytes] : []);
       };
     </script><iframe width="${width}" height="${height}" style="border:0" referrerpolicy="origin"
@@ -158,6 +170,7 @@ try {
   await run(`say('quality', {level: ${Number(quality)}})`);
   await run("say('load')");
   await until('loaded');
+  if (files.has('avatar')) await run("delivery = delivery.then(() => deliver('avatar'))");
   await run("say('play')");
   await until('playing');
   await pause(Number(process.env.SETTLE ?? 8) * 1000);

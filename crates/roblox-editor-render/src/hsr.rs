@@ -139,6 +139,8 @@ struct Garment {
 #[derive(Clone)]
 enum State {
     Pending,
+    /// See wrap.rs `State::Awaiting`.
+    Awaiting(u64),
     Ready(Option<String>),
 }
 
@@ -209,50 +211,52 @@ pub fn body_mesh(doc: &Document, part: Ref, mesh_id: &str) -> Look {
         Some(State::Ready(Some(id))) => return Look::Ready(id.clone()),
         Some(State::Ready(None)) => return Look::None,
         Some(State::Pending) => return Look::Pending,
-        None => {}
+        Some(State::Awaiting(seen)) if *seen == roblox_editor_core::studio_vfs::rbx_asset_inserts() => return Look::Pending,
+        Some(State::Awaiting(_)) | None => {}
     }
     s.insert(key.clone(), State::Pending);
     drop(s);
     let mesh_id = mesh_id.to_string();
+    let mut ids: Vec<String> = vec![mesh_id.clone(), cage.clone(), format!("rbxassetid://{body_hsr}")];
+    for g in &garments {
+        ids.push(format!("rbxassetid://{}", g.hsr));
+        ids.push(g.inner.clone());
+    }
+    ids.sort();
+    ids.dedup();
     #[cfg(not(target_arch = "wasm32"))]
     std::thread::Builder::new()
         .name("hsr".into())
         .spawn(move || {
-            let out = match hidden_mesh(&mesh_id, body_hsr, &cage, &garments) {
-                Ok(v) => v,
-                Err(e) => {
-                    if std::env::var_os("ROBLOX_EDITOR_HSR_TRACE").is_some() {
-                        eprintln!("hsr: {e}");
-                    }
-                    None
-                }
-            };
-            states().lock().unwrap_or_else(|e| e.into_inner()).insert(key, State::Ready(out));
+            let state = finished(&ids, &mesh_id, body_hsr, &cage, &garments);
+            states().lock().unwrap_or_else(|e| e.into_inner()).insert(key, state);
             crate::wrap::bump_generation();
         })
         .ok();
     #[cfg(target_arch = "wasm32")]
     wasm_bindgen_futures::spawn_local(async move {
-        let mut ids: Vec<String> = vec![
-            mesh_id.clone(),
-            cage.clone(),
-            format!("rbxassetid://{body_hsr}"),
-        ];
-        for g in &garments {
-            ids.push(format!("rbxassetid://{}", g.hsr));
-            ids.push(g.inner.clone());
-        }
-        ids.sort();
-        ids.dedup();
         for id in &ids {
             let _ = roblox_editor_core::assets::prefetch_content_async(id).await;
         }
         roblox_editor_core::studio_vfs::sleep_ms(0).await;
-        let out = hidden_mesh(&mesh_id, body_hsr, &cage, &garments).unwrap_or(None);
-        states().lock().unwrap_or_else(|e| e.into_inner()).insert(key, State::Ready(out));
+        let state = finished(&ids, &mesh_id, body_hsr, &cage, &garments);
+        states().lock().unwrap_or_else(|e| e.into_inner()).insert(key, state);
         crate::wrap::bump_generation();
     });
     Look::Pending
+}
+
+/// The trimmed mesh, or what it waits for.
+fn finished(ids: &[String], mesh_id: &str, body_hsr: u64, cage: &str, garments: &[Garment]) -> State {
+    if let Some(seen) = crate::wrap::awaiting(ids) {
+        return State::Awaiting(seen);
+    }
+    State::Ready(hidden_mesh(mesh_id, body_hsr, cage, garments).unwrap_or_else(|e| {
+        if std::env::var_os("ROBLOX_EDITOR_HSR_TRACE").is_some() {
+            eprintln!("hsr: {e}");
+        }
+        None
+    }))
 }
 
 /// The faces of a body mesh its garments hide (indices of the render

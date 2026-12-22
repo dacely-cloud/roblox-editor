@@ -926,7 +926,7 @@ impl Game {
     /// `sync_draws` for one scene: the world's, or (`layered`) the parts
     /// in ViewportFrames, each in its frame's renderer layer.
     fn sync_draws_of(&mut self, layered: bool, live_redo: &[Ref], retry_maps: bool) {
-        use roblox_editor_core::assets::{clothing_role, composite_over, template_box, ClothingLayer, Composed, Composite};
+        use roblox_editor_core::assets::{clothing_role, composite_over, fill_template_gutters, template_box, ClothingLayer, Composed, Composite};
         use roblox_editor_render::render::{PartDraw, TexMode};
         let mut changes = self.scene.take_changes();
         changes.changed.extend(live_redo.iter().copied().filter(|r| self.scene.get(*r).is_some()));
@@ -1183,6 +1183,8 @@ impl Game {
             // Textures and the mesh still on their way (the part is redone
             // when one can get further); `waiting` is for everything else.
             let mut tex_wait: Vec<String> = Vec::new();
+            // The layered garments (their Handles) drawn with this part.
+            let mut garments_drawn: Vec<Ref> = Vec::new();
             let mut mesh_wait: Option<String> = None;
             // A file mesh with no mesh id (an empty SpecialMesh FileMesh):
             // nothing to draw, as in Studio (Place B's striped ground cover, round 23).
@@ -1669,18 +1671,22 @@ impl Game {
                     // (made on the asset workers: `waiting` until uploaded,
                     // the part drawn without its clothing meanwhile)
                     if let (Some(_), Some(asset)) = (r15, &sp.mesh_asset) {
-                        let key = format!("r15-clothing|{name}|{}", asset.id);
+                        // (without the faces layered clothing hides, as the body)
+                        let source = hsr_id.as_deref().unwrap_or(&asset.id);
+                        let key = format!("r15-clothing|{name}|{source}");
                         let part = name.clone();
-                        let made = meshes.derived(&key, &asset.id, dir, assets, move |bytes| {
+                        let made = meshes.derived(&key, source, dir, assets, move |bytes| {
                             let (p, n, uv) = roblox_editor_core::assets::mesh_for_upload(bytes)?;
                             let uv = roblox_editor_core::assets::r15_atlas_uvs(&part, &uv)?;
                             Some((p, n, uv))
                         }, &mut |p, n, uv| renderer.add_mesh(&device, p, n, uv));
                         mesh = made.map(|m| m.unwrap_or(box_mesh));
                     } else if let (true, Some(asset)) = (has_mesh, &sp.mesh_asset) {
-                        let key = format!("body-clothing|{name}|{}", asset.id);
+                        // (without the faces layered clothing hides, as the body)
+                        let source = hsr_id.as_deref().unwrap_or(&asset.id);
+                        let key = format!("body-clothing|{name}|{source}");
                         let part = name.clone();
-                        let made = meshes.derived(&key, &asset.id, dir, assets, move |bytes| {
+                        let made = meshes.derived(&key, source, dir, assets, move |bytes| {
                             let (p, n, _) = roblox_editor_core::assets::mesh_for_upload(bytes)?;
                             let uv = roblox_editor_core::assets::body_template_uvs(&part, &p)?;
                             Some((p, n, uv))
@@ -1709,7 +1715,8 @@ impl Game {
                     let is_settled = |id: &Option<String>, got: Option<roblox_editor_core::assets::LoadedTexture>| {
                         id.as_ref().is_none_or(|id| got.is_some() || textures.failed(id))
                     };
-                    let settled = is_settled(shirt, s) && is_settled(pants, p);
+                    let (shirt_in, pants_in) = (is_settled(shirt, s), is_settled(pants, p));
+                    let settled = shirt_in && pants_in;
                     let r15_tex = r15.filter(|_| settled).and_then(|look| {
                         let key = format!("r15|{shirt:?}|{pants:?}|{}", look.key());
                         if let Some(i) = textures.composite_index(&key) {
@@ -1727,30 +1734,31 @@ impl Game {
                             &mut upload,
                         ))
                     });
-                    let tex = if r15.is_some() { r15_tex } else { match role.layer {
-                        ClothingLayer::Shirt => s.as_ref().map(|t| Composed::Ready(t.index)),
-                        ClothingLayer::Pants => p.as_ref().map(|t| Composed::Ready(t.index)),
-                        ClothingLayer::Torso if !settled => None,
-                        ClothingLayer::Torso => {
-                            let key = format!("torso|{shirt:?}|{pants:?}");
-                            Some(match textures.composite_index(&key) {
-                                Some(i) => Composed::Ready(i),
-                                None => {
-                                    let spx = s.and(shirt.as_ref()).and_then(|id| textures.pixel_source(id, dir, assets));
-                                    let ppx = p.and(pants.as_ref()).and_then(|id| textures.pixel_source(id, dir, assets));
-                                    textures.composite(
-                                        &key,
-                                        &inputs,
-                                        move || {
-                                            let (s, p) = (spx.and_then(|x| x.get()), ppx.and_then(|x| x.get()));
-                                            composite_over(p.as_deref(), s.as_deref()).map(Composite::new)
-                                        },
-                                        &mut upload,
-                                    )
-                                }
-                            })
+                    let tex = if r15.is_some() { r15_tex } else {
+                        let (under, u, over, o, ready) = match role.layer {
+                            ClothingLayer::Shirt => (&None, None, shirt, s, shirt_in),
+                            ClothingLayer::Pants => (&None, None, pants, p, pants_in),
+                            ClothingLayer::Torso => (pants, p, shirt, s, settled),
+                        };
+                        let key = format!("template|{under:?}|{over:?}");
+                        if !ready || (u.is_none() && o.is_none()) {
+                            None
+                        } else if let Some(i) = textures.composite_index(&key) {
+                            Some(Composed::Ready(i))
+                        } else {
+                            let upx = u.and(under.as_ref()).and_then(|id| textures.pixel_source(id, dir, assets));
+                            let opx = o.and(over.as_ref()).and_then(|id| textures.pixel_source(id, dir, assets));
+                            Some(textures.composite(
+                                &key,
+                                &inputs,
+                                move || {
+                                    let (u, o) = (upx.and_then(|x| x.get()), opx.and_then(|x| x.get()));
+                                    composite_over(u.as_deref(), o.as_deref()).map(fill_template_gutters).map(Composite::new)
+                                },
+                                &mut upload,
+                            ))
                         }
-                    } };
+                    };
                     let tex = tex.and_then(|t| {
                         waiting |= t.pending();
                         t.index()
@@ -2251,6 +2259,7 @@ impl Game {
                         // Each garment skinned to the body parts (wrap.rs), drawn with its main part.
                         for (gi, gm) in fit.garments.iter().enumerate().filter(|(_, g)| g.owner == r) {
                             let Some(palette) = roblox_editor_render::wrap::garment_palette(&self.doc, gm) else { continue };
+                            garments_drawn.push(gm.handle);
                             let corners = gm.base.positions.len();
                             let slot_key = gm.handle;
                             let have = roblox_editor_render::skin::slot_of(slot_key, corners);
@@ -2675,10 +2684,22 @@ impl Game {
                 let mesh = sp.mesh_asset.as_ref()
                     .filter(|_| d.custom_mesh.is_none() && mesh_wait.is_none())
                     .map(|m| m.id.as_str());
-                let maps = sp.texture_id.as_deref().into_iter()
-                    .chain(sp.decals.iter().map(|decal| decal.id.as_str()))
-                    .filter(|id| textures.failed(id));
-                draw_cache.track_preview_misses(r, mesh.into_iter().chain(maps));
+                // Every image this part shows, its layered garments' too: the
+                // body part that draws a garment is redone for its maps.
+                let mut maps: Vec<String> = Vec::new();
+                if let Some((_, shirt, pants)) = &sp.clothing {
+                    maps.extend(shirt.iter().chain(pants).cloned());
+                }
+                for part in std::iter::once(r).chain(garments_drawn) {
+                    let Some(shown) = scene.get(part) else { continue };
+                    maps.extend(shown.texture_id.iter().cloned());
+                    maps.extend(shown.decals.iter().map(|decal| decal.id.clone()));
+                    let surface = roblox_editor_render::scene::surface_maps(&self.doc, part);
+                    let occlusion = roblox_editor_render::scene::surface_occlusion_map(&self.doc, part);
+                    maps.extend(surface_inputs(surface, shown.emissive.as_ref().map(|(id, _)| id), occlusion).into_iter().flatten());
+                }
+                maps.retain(|id| textures.failed(id));
+                draw_cache.track_preview_misses(r, mesh.into_iter().chain(maps.iter().map(String::as_str)));
             }
             draw_cache.skin.insert(r, recipe);
             draw_cache.set(r, sp.xf, flags, waiting || !tex_wait.is_empty() || mesh_wait.is_some());

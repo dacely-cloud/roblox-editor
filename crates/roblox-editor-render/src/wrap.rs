@@ -118,9 +118,35 @@ struct Job {
     layers: Vec<Layer>,
 }
 
+impl Job {
+    /// Every mesh and cage the fitting reads.
+    fn contents(&self) -> Vec<String> {
+        let bodies = self.targets.iter().flat_map(|t| [&t.mesh, &t.cage]);
+        let garments = self.layers.iter().flat_map(|l| [&l.mesh, &l.inner, &l.outer]);
+        let mut ids: Vec<String> = bodies.chain(garments).cloned().collect();
+        ids.sort();
+        ids.dedup();
+        ids
+    }
+}
+
+/// The fitting, or what it waits for.
+fn finished(job: &Job, contents: &[String]) -> State {
+    if let Some(seen) = awaiting(contents) {
+        return State::Awaiting(seen);
+    }
+    match fit(job) {
+        Ok(f) => State::Ready(Arc::new(f)),
+        Err(e) => State::Failed(e),
+    }
+}
+
 #[derive(Clone)]
 enum State {
     Pending,
+    /// A preview's host has files of it to hand over still: tried again
+    /// when `studio_vfs::rbx_asset_inserts` has moved from this.
+    Awaiting(u64),
     Ready(Arc<Fitted>),
     Failed(String),
 }
@@ -128,6 +154,24 @@ enum State {
 fn states() -> &'static Mutex<HashMap<String, State>> {
     static S: OnceLock<Mutex<HashMap<String, State>>> = OnceLock::new();
     S.get_or_init(Default::default)
+}
+
+/// Asks for all of `ids`; the delivery count to try again after when a
+/// preview's host still has some to hand over. (Read before asking, so a
+/// file that comes meanwhile isn't missed.)
+pub(crate) fn awaiting(ids: &[String]) -> Option<u64> {
+    if !roblox_editor_core::offline::enabled() {
+        return None;
+    }
+    let seen = roblox_editor_core::studio_vfs::rbx_asset_inserts();
+    let missing = ids
+        .iter()
+        .filter(|id| {
+            roblox_editor_core::assets::content_blocking(id).is_err()
+                && roblox_editor_core::assets::preview_delivery::waiting(id, false)
+        })
+        .count();
+    (missing > 0).then_some(seen)
 }
 
 static GENERATION: AtomicU64 = AtomicU64::new(0);
@@ -364,8 +408,11 @@ pub fn fitted(doc: &Document, model: Ref) -> Lookup {
     match s.get(&key) {
         Some(State::Ready(f)) => return Lookup::Ready(f.clone()),
         Some(State::Pending) => return Lookup::Pending,
+        Some(State::Awaiting(seen)) if *seen == roblox_editor_core::studio_vfs::rbx_asset_inserts() => {
+            return Lookup::Pending
+        }
         Some(State::Failed(e)) => return Lookup::Failed(e.clone()),
-        None => {}
+        Some(State::Awaiting(_)) | None => {}
     }
     s.insert(key.clone(), State::Pending);
     drop(s);
@@ -374,10 +421,7 @@ pub fn fitted(doc: &Document, model: Ref) -> Lookup {
     std::thread::Builder::new()
         .name("layered clothing".into())
         .spawn(move || {
-            let st = match fit(&job) {
-                Ok(f) => State::Ready(Arc::new(f)),
-                Err(e) => State::Failed(e),
-            };
+            let st = finished(&job, &job.contents());
             states()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -387,26 +431,12 @@ pub fn fitted(doc: &Document, model: Ref) -> Lookup {
         .ok();
     #[cfg(target_arch = "wasm32")]
     wasm_bindgen_futures::spawn_local(async move {
-        let mut ids: Vec<String> = Vec::new();
-        for t in &job.targets {
-            ids.push(t.mesh.clone());
-            ids.push(t.cage.clone());
-        }
-        for l in &job.layers {
-            ids.push(l.mesh.clone());
-            ids.push(l.inner.clone());
-            ids.push(l.outer.clone());
-        }
-        ids.sort();
-        ids.dedup();
+        let ids = job.contents();
         for id in &ids {
             let _ = roblox_editor_core::assets::prefetch_content_async(id).await;
         }
         roblox_editor_core::studio_vfs::sleep_ms(0).await;
-        let st = match fit(&job) {
-            Ok(f) => State::Ready(Arc::new(f)),
-            Err(e) => State::Failed(e),
-        };
+        let st = finished(&job, &ids);
         states()
             .lock()
             .unwrap_or_else(|e| e.into_inner())

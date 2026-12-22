@@ -399,6 +399,7 @@ mod tests {
                 "Source",
                 r#"
 local char = Instance.new("Model", workspace)
+Instance.new("Part", char).Name = "HumanoidRootPart"
 local head = Instance.new("Part", char)
 head.Name = "Head"
 local hum = Instance.new("Humanoid", char)

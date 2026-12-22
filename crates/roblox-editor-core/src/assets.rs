@@ -5547,6 +5547,52 @@ pub const LEFT_LIMB: BoxRegions = BoxRegions {
     bottom: [308.0, 485.0, 64.0, 64.0],
 };
 
+/// A classic clothing image with the edge texels of each template region
+/// carried a few texels outwards. The template leaves its gutters empty, and
+/// filtering blends them into the faces: body-coloured lines along every edge
+/// of an R6 character, which Roblox's own pictures of the same shirt don't show.
+pub fn fill_template_gutters(mut img: Rgba) -> Rgba {
+    let (w, h) = (img.width as i32, img.height as i32);
+    let (sx, sy) = (w as f32 / TEMPLATE_W, h as f32 / TEMPLATE_H);
+    // x0, y0, x1, y1 (exclusive) in texels.
+    let rects: Vec<[i32; 4]> = [TORSO, RIGHT_LIMB, LEFT_LIMB]
+        .iter()
+        .flat_map(|b| [b.front, b.back, b.px, b.nx, b.top, b.bottom])
+        .map(|[x, y, rw, rh]| {
+            let at = |v: f32, s: f32, max: i32| ((v * s).round() as i32).clamp(0, max);
+            [at(x, sx, w), at(y, sy, h), at(x + rw, sx, w), at(y + rh, sy, h)]
+        })
+        .filter(|r| r[0] < r[2] && r[1] < r[3])
+        .collect();
+    let reach = (TEMPLATE_GUTTER_FILL * sx.max(sy)).ceil() as i32;
+    // Nearest region last, so it wins where two reach the same texel.
+    for d in (1..=reach).rev() {
+        for r in &rects {
+            let mut put = |x: i32, y: i32| {
+                let inside = |q: &[i32; 4]| x >= q[0] && x < q[2] && y >= q[1] && y < q[3];
+                if x < 0 || y < 0 || x >= w || y >= h || rects.iter().any(inside) {
+                    return;
+                }
+                let from = ((y.clamp(r[1], r[3] - 1) * w + x.clamp(r[0], r[2] - 1)) * 4) as usize;
+                img.pixels.copy_within(from..from + 4, ((y * w + x) * 4) as usize);
+            };
+            for x in r[0] - d..r[2] + d {
+                put(x, r[1] - d);
+                put(x, r[3] - 1 + d);
+            }
+            for y in r[1] - d..r[3] + d {
+                put(r[0] - d, y);
+                put(r[2] - 1 + d, y);
+            }
+        }
+    }
+    img
+}
+
+/// Template texels `fill_template_gutters` reaches past a region: enough for
+/// the mip levels a character is seen at.
+const TEMPLATE_GUTTER_FILL: f32 = 4.0;
+
 /// Which clothing image a body part uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClothingLayer {
@@ -7294,6 +7340,31 @@ mod tests {
         assert!(pos
             .iter()
             .all(|v| v.x.abs() <= 0.5001 && v.y.abs() <= 0.5001));
+    }
+
+    #[test]
+    fn template_gutters_take_the_nearest_regions_edge() {
+        let (w, h) = (TEMPLATE_W as u32, TEMPLATE_H as u32);
+        let mut img = Rgba { width: w, height: h, pixels: vec![0; (w * h * 4) as usize] };
+        let at = |x: u32, y: u32| ((y * w + x) * 4) as usize;
+        for (rect, c) in [(TORSO.front, [9, 0, 0, 255]), (TORSO.nx, [0, 9, 0, 255])] {
+            for y in rect[1] as u32..(rect[1] + rect[3]) as u32 {
+                for x in rect[0] as u32..(rect[0] + rect[2]) as u32 {
+                    img.pixels[at(x, y)..at(x, y) + 4].copy_from_slice(&c);
+                }
+            }
+        }
+        let before = img.clone();
+        let out = fill_template_gutters(img);
+        let px = |x, y| out.pixels[at(x, y)..at(x, y) + 4].to_vec();
+        // The gutter between front (ends at 359) and -X (starts at 361).
+        assert_eq!(px(359, 100), [9, 0, 0, 255]);
+        assert_eq!(px(360, 100), [0, 9, 0, 255]);
+        // Region texels stay as drawn, far ones stay empty.
+        assert_eq!(px(300, 100), [9, 0, 0, 255]);
+        let t = at(231, 60);
+        assert_eq!(out.pixels[t..t + 4], before.pixels[t..t + 4]);
+        assert_eq!(px(5, 5), [0, 0, 0, 0]);
     }
 
     #[test]

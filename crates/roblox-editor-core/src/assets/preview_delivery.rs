@@ -51,7 +51,8 @@ fn apply(id: u64, action: impl FnOnce(&mut Request)) -> bool {
     true
 }
 
-pub(super) fn waiting(uri: &str, texture: bool) -> bool {
+/// Whether the host may still answer for `uri`, which is missing now.
+pub fn waiting(uri: &str, texture: bool) -> bool {
     ENABLED.load(Ordering::Acquire)
         && asset_ref(uri)
             .filter(|a| a.version.is_none())

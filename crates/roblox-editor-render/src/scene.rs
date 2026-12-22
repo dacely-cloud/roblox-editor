@@ -32,6 +32,8 @@ pub struct ScenePart {
     pub size: Vec3,
     /// Mesh geometry this part would like drawn, if it can be loaded.
     pub mesh_asset: Option<MeshAsset>,
+    /// It has one of Studio's own avatar meshes, which isn't there (yet).
+    wants_studio_mesh: bool,
     /// MeshPart TextureID, SurfaceAppearance ColorMap or SpecialMesh TextureId.
     pub texture_id: Option<String>,
     /// How that texture covers the part (Opaque, Over, Cutout).
@@ -1208,6 +1210,8 @@ impl PartBvhCache {
 pub struct Scene {
     /// Document the parts came from (0 = none yet).
     pub doc_id: u64,
+    /// `studio_vfs::generation()` the parts were last checked against.
+    studio_generation: u64,
     pub(crate) glass_generation: u64,
     pub parts: Vec<ScenePart>,
     /// Part → its slot in `parts` (Fx hashing: looked up per part per
@@ -1379,6 +1383,16 @@ impl Scene {
             doc::Marks::All => self.rebuild(doc),
             doc::Marks::Some(m) if m.is_empty() => {}
             doc::Marks::Some(m) => self.apply(doc, &m),
+        }
+        // A preview's host hands the avatar meshes over after the place is
+        // shown: the heads that were drawn without theirs are read again.
+        let studio = roblox_editor_core::studio_vfs::generation();
+        if self.studio_generation != studio {
+            self.studio_generation = studio;
+            let again: Vec<_> = self.parts.iter().filter(|p| p.wants_studio_mesh).map(|p| doc::Mark::Tree(p.r)).collect();
+            if !again.is_empty() {
+                self.apply(doc, &again);
+            }
         }
         if self.visual_pose_rev != doc.visual_pose_revision {
             self.apply_visual_poses(doc);
@@ -2980,6 +2994,7 @@ fn part_draw_with_ctx(
     let mut draw_offset = Vec3::ZERO;
     let mut ellipsoid = false;
     let mut head_mesh = false;
+    let mut wants_studio_mesh = false;
     // Legacy shape meshes (Brick, Wedge, Sphere, … SpecialMesh; BlockMesh,
     // CylinderMesh) carry their part's Decals on the stretched shape: Pirate
     // Island's rear sail is a 0.47-stud part whose Brick mesh is scaled to 37 studs.
@@ -3161,7 +3176,9 @@ fn part_draw_with_ctx(
             doc.class_of(*c).is_some_and(|k| matches!(k.as_str(), "SpecialMesh" | "FileMesh" | "BlockMesh" | "CylinderMesh"))
         })
     {
-        if let Some(id) = builtin.and_then(|name| studio_avatar_mesh(&format!("meshes/{name}.mesh"))) {
+        let id = builtin.and_then(|name| studio_avatar_mesh(&format!("meshes/{name}.mesh")));
+        wants_studio_mesh = id.is_none();
+        if let Some(id) = id {
             mesh_asset = Some(MeshAsset {
                 id,
                 fit_to_part: true,
@@ -3250,6 +3267,7 @@ fn part_draw_with_ctx(
                         });
                         placeholder = true;
                     } else {
+                        wants_studio_mesh = true;
                         (draw_rot, draw_size) = vertical(draw_size);
                         mesh = MeshKind::Cylinder;
                         ellipsoid = true;
@@ -3440,6 +3458,7 @@ fn part_draw_with_ctx(
         xf,
         size,
         mesh_asset,
+        wants_studio_mesh,
         texture_id,
         tex_kind,
         emissive: sa_emissive,
@@ -3831,18 +3850,24 @@ fn character_mesh_asset_id(doc: &Document, r: Ref) -> Option<String> {
 /// place, so they still draw while scripts run, when local paths aren't
 /// place content (assets::place_content_allowed). Read once per file.
 fn studio_avatar_mesh(rel: &str) -> Option<String> {
-    static IDS: std::sync::Mutex<Option<std::collections::HashMap<String, Option<String>>>> =
+    // Each file's id, or the content generation it was missing at.
+    static IDS: std::sync::Mutex<Option<std::collections::HashMap<String, Result<String, u64>>>> =
         std::sync::Mutex::new(None);
+    let generation = roblox_editor_core::studio_vfs::generation();
     let mut g = IDS.lock().ok()?;
-    g.get_or_insert_with(Default::default)
-        .entry(rel.to_string())
-        .or_insert_with(|| {
-            let bytes = roblox_editor_core::assets::read_studio_file(&format!("content/avatar/{rel}"))?.as_ref().clone();
-            let id = format!("rbxtemp://roblox-editor/avatar/{rel}");
-            roblox_editor_core::assets::register_generated(&id, bytes);
-            Some(id)
-        })
-        .clone()
+    let ids = g.get_or_insert_with(Default::default);
+    match ids.get(rel) {
+        Some(Ok(id)) => return Some(id.clone()),
+        Some(Err(missing)) if *missing == generation => return None,
+        _ => {}
+    }
+    let found = roblox_editor_core::assets::read_studio_file(&format!("content/avatar/{rel}")).map(|bytes| {
+        let id = format!("rbxtemp://roblox-editor/avatar/{rel}");
+        roblox_editor_core::assets::register_generated(&id, bytes.as_ref().clone());
+        id
+    });
+    ids.insert(rel.to_string(), found.clone().ok_or(generation));
+    found
 }
 
 #[cfg(test)]
