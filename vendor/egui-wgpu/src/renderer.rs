@@ -10,13 +10,13 @@ use wgpu::util::DeviceExt as _;
 // Only implements Send + Sync on wasm32 in order to allow storing wgpu resources on the type map.
 #[cfg(not(all(
     target_arch = "wasm32",
-    not(feature = "fragile-send-sync-non-atomic-wasm"),
+    any(not(feature = "fragile-send-sync-non-atomic-wasm"), target_feature = "atomics"),
 )))]
 /// You can use this for storage when implementing [`CallbackTrait`].
 pub type CallbackResources = type_map::concurrent::TypeMap;
 #[cfg(all(
     target_arch = "wasm32",
-    not(feature = "fragile-send-sync-non-atomic-wasm"),
+    any(not(feature = "fragile-send-sync-non-atomic-wasm"), target_feature = "atomics"),
 ))]
 /// You can use this for storage when implementing [`CallbackTrait`].
 pub type CallbackResources = type_map::TypeMap;
@@ -1788,7 +1788,7 @@ fn downsample_rgba8_to_max(data: &[u8], width: u32, height: u32, max_dim: u32) -
 // Look at the feature flag for an explanation.
 #[cfg(not(all(
     target_arch = "wasm32",
-    not(feature = "fragile-send-sync-non-atomic-wasm"),
+    any(not(feature = "fragile-send-sync-non-atomic-wasm"), target_feature = "atomics"),
 )))]
 #[test]
 fn renderer_impl_send_sync() {

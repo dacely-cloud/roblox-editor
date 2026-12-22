@@ -5,6 +5,7 @@
 //! `cargo check --workspace` and local UI iteration work seamlessly.
 
 #[cfg(all(target_arch = "wasm32", feature = "preview", not(feature = "editor")))]
+#[cfg_attr(target_feature = "atomics", path = "preview/crew.rs")]
 mod preview;
 
 #[cfg(target_arch = "wasm32")]
@@ -16,6 +17,8 @@ static WASM_MAIN_STARTED: std::sync::atomic::AtomicBool =
 extern "C" {
     #[wasm_bindgen(js_namespace = performance, js_name = now)]
     fn perf_now_ms() -> f64;
+    #[wasm_bindgen(thread_local_v2, js_namespace = performance, js_name = timeOrigin)]
+    static TIME_ORIGIN: f64;
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -31,7 +34,10 @@ pub extern "C" fn roblox_editor_wasi_clock_ns(clock_id: u32) -> u64 {
         (js_sys::Date::now().max(0.0) * 1_000_000.0) as u64
     } else {
         // CLOCK_MONOTONIC / process clocks: high-res performance.now() -> ns.
-        (perf_now_ms().max(0.0) * 1_000_000.0) as u64
+        // Each worker counts from its own start, so where several share the
+        // memory the clock counts from the epoch (as roblox_editor_core::time does).
+        let origin = if cfg!(target_feature = "atomics") { TIME_ORIGIN.with(|t| *t) } else { 0.0 };
+        ((origin + perf_now_ms()).max(0.0) * 1_000_000.0) as u64
     }
 }
 
@@ -47,13 +53,18 @@ unsafe extern "C" {
 
 #[cfg(target_arch = "wasm32")]
 fn main() {
+    // Every worker of the build with atomics runs `main` on the same memory,
+    // the page's first one before the others start.
+    if WASM_MAIN_STARTED.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
     // Run C++ static constructors (Luau FFlags, libc++, etc.) exactly once,
     // before marking main started so any ctor clock query returns 0 without
     // touching JS imports prematurely.
     unsafe {
         __wasm_call_ctors();
     }
-    WASM_MAIN_STARTED.store(true, std::sync::atomic::Ordering::Relaxed);
+    WASM_MAIN_STARTED.store(true, std::sync::atomic::Ordering::Release);
 
     #[cfg(feature = "editor")]
     {
@@ -137,7 +148,7 @@ fn initialize_editor() {
 }
 
 /// The page's query string. A worker has none of its own and is told its page's.
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
 fn page_search() -> String {
     web_sys::window()
         .and_then(|w| w.location().search().ok())
@@ -145,7 +156,7 @@ fn page_search() -> String {
 }
 
 /// Whether this page or worker can draw with WebGL2.
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
 fn webgl2_context_available() -> bool {
     use wasm_bindgen::JsCast as _;
     match web_sys::window().and_then(|w| w.document()) {
@@ -162,7 +173,7 @@ fn webgl2_context_available() -> bool {
     }
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
 fn web_options(search_str: &str) -> (eframe::WebOptions, bool, bool) {
     use wasm_bindgen::JsCast as _;
     let mut web_options = eframe::WebOptions::default();

@@ -6652,17 +6652,14 @@ impl Renderer {
                     full_mat_params(&r.caps),
                 );
                 let (tx, rx) = std::sync::mpsc::channel();
-                let spawned = std::thread::Builder::new()
-                    .name("roblox-editor-pipelines".into())
-                    .stack_size(crate::SHADER_STACK_SIZE)
-                    .spawn(move || {
+                let spawned = crate::own_thread::spawn("roblox-editor-pipelines", Some(crate::SHADER_STACK_SIZE), move || {
                     let Some(_gpu) = crate::render_thread::gpu_work() else { return };
                     let (device, queue, g, t, gl, tr, tx) = (device, queue, g, t, gl, tr, tx);
                     let made = ViewportPipelines::new(&device, &queue, &g, &t, &gl, &tr, samples, reduced, tight, clamp, storage_lights, full_mat, None);
                     made.warm_all(&device);
                     let _ = tx.send(made);
                 });
-                if spawned.is_ok() {
+                if spawned {
                     r.pipelines_pending[sample_slot(samples)] = Some(rx);
                 }
             }

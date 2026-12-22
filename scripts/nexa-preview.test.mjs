@@ -177,7 +177,7 @@ test('desktop refuses software devices and unverifiable GL renderers', () => {
 });
 
 const isolated = new vm.Script(readFileSync(new URL('../web/preview/isolated.js', import.meta.url), 'utf8'));
-test('the isolated player returns a private port only to its blob creator', () => {
+test('the isolated player returns a private port only to the page that framed it', () => {
   const key = 'f30ca40b-4cfb-4472-8817-d68809e3507c';
   const messages = [];
   const context = {
@@ -203,6 +203,15 @@ test('the isolated player returns a private port only to its blob creator', () =
   assert.equal(message.channel, context.channel);
   assert.equal(ports.length, 1);
   ports[0].close();
+  // The same document at an address of the site's own, in an opaque frame.
+  context.location = {href: 'https://chat.example.org/player.html?v=1#' + key, hash: '#' + key};
+  isolated.runInNewContext(context);
+  assert.equal(messages[1][1], 'https://chat.example.org');
+  messages[1][2][0].close();
+  // Opened on its own, it has no page to ask for a place.
+  context.window.parent = context.window;
+  isolated.runInNewContext(context);
+  assert.equal(messages.length, 2);
 });
 
 const workerScript = new vm.Script(readFileSync(new URL('../web/preview/worker.js', import.meta.url), 'utf8'));
@@ -444,6 +453,52 @@ test('preview ignores late poses after restart and draws once for each completed
   assert.deepEqual(shown, [1, 3, 4]);
   assert.equal(await interrupted, false);
   assert.deepEqual(sent.filter(m => m.type === 'frame').map(m => m.dt), [0.004, 0.005]);
+});
+
+// A bridge for a place with parallel Actors, and what its simulations were sent.
+function parallelBridge(crew) {
+  const workers = [];
+  class Worker {
+    sent = [];
+    constructor() { workers.push(this); }
+    postMessage(message) { this.sent.push(message); }
+  }
+  const context = {Worker, Blob, URL, self: {location: {protocol: 'blob:'}}};
+  workerScript.runInNewContext(context);
+  const player = {load: () => true, add_assets() {}};
+  const bridge = context.simulationBridge(player, 'module', false, 'worker', {stopAll() {}}, assert.fail, undefined, crew);
+  return {bridge, workers};
+}
+const place = () => ({bytes: new ArrayBuffer(1), name: 'city.rbxl'});
+const settled = () => new Promise(resolve => setImmediate(resolve));
+
+test('a place with parallel Actors runs in the crew, with assets that came while it opened', async () => {
+  const answer = Promise.withResolvers();
+  const {bridge, workers} = parallelBridge(() => answer.promise);
+  const load = bridge.load(place());
+  const added = bridge.addAssets({count: 1, bytes: new ArrayBuffer(1)});
+  await settled();
+  const port = {sent: [], postMessage(message) { this.sent.push(message); }};
+  answer.resolve(port);
+  await added;
+  assert.deepEqual(port.sent.map(m => m.type), ['load', 'addAssets']);
+  // The crew has a module of its own.
+  assert.equal(port.sent[0].module, undefined);
+  port.onmessage({data: {type: 'loaded'}});
+  await load;
+  assert.equal(workers.length, 0);
+});
+
+test('without a crew the same place runs in the one simulation worker', async () => {
+  for (const crew of [null, async () => null]) {
+    const {bridge, workers} = parallelBridge(crew);
+    const load = bridge.load(place());
+    await settled();
+    assert.equal(workers.length, 1);
+    assert.equal(workers[0].sent[0].module, 'module');
+    workers[0].onmessage({data: {type: 'loaded'}});
+    await load;
+  }
 });
 
 test('the renderer accepts audio reports while its canvas is still opening', async () => {

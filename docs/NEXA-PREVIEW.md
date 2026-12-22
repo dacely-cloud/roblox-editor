@@ -122,17 +122,43 @@ WebGPU the check reads each frame back from the player's own device.
 The typing check covers keys, editing, inserted text and an input method in a
 game TextBox, then confirms that keys return to the game.
 
-Actors run on that one thread, taking turns: their phases and results are
-those of the native player, without the speed of several cores. Running them
-at once needs WebAssembly memory shared between workers, which a browser
-allows only in a cross-origin isolated document. Chat and the shared page
-open the player from a `blob:` URL in a sandboxed frame, which takes its
-isolation from the page around it. Measured in Chrome 156: with an ordinary
-page the frame and a blob worker in it are not isolated and a shared memory cannot be
-posted (DataCloneError). They are isolated if the whole page is, through
-`Document-Isolation-Policy: isolate-and-require-corp`, or COOP and COEP
-with `allow="cross-origin-isolated"` on the frame. The player would then
-also need a second build, with atomics and a rebuilt standard library.
+## Actors in parallel
+
+Actors ordinarily take turns on the simulation's one thread: their phases and
+results are those of the native player, without the speed of several cores.
+In a cross-origin isolated document the player can do better. A place that has
+Actors and a parallel phase in its scripts (`runs_parallel_actors`,
+`crates/roblox-editor-player/src/preview.rs`) then gets a crew: a second build
+of the simulation, `crew.bin`, whose workers share one WebAssembly memory. One
+worker runs the simulation as before and up to seven others take the parallel
+phases (`openCrew` in `web/preview/page.js`, `actor_crew.rs`). The page starts
+and watches them all, because a simulation waiting for its hands cannot hear a
+worker fail. Any other place, a browser without isolation, and a crew that
+cannot start keep the one simulation worker and today's build.
+
+The build leaves `dist/crew.bin` beside the player's directory. It is the
+length of the packed glue (little-endian u32), the gzipped glue and the gzipped module.
+The build needs the `rust-src` component, because std is rebuilt with atomics.
+Nothing in it draws: wgpu's objects stay on the thread that made them there.
+
+A `blob:` document takes its isolation from the page that made it. To isolate
+the player alone, serve the document that `package-nexa-offline.mjs` packs at
+an address of its own with these headers, and keep the frame's `sandbox`:
+
+```
+Document-Isolation-Policy: isolate-and-require-corp
+Content-Security-Policy: sandbox allow-scripts allow-pointer-lock; frame-ancestors 'self'
+```
+
+The embedding page needs no header and is not isolated (measured in Chrome
+156). The frame's origin stays opaque: the page, its cookies and its storage
+are out of reach as they are from a blob, also when the address is opened
+directly, where the player refuses to start. Browsers that do not know
+`Document-Isolation-Policy` ignore it and keep the one simulation worker.
+
+The packed player asks its host with `{type: "crew"}` when such a place loads,
+and only then does the host need the file. It answers `{type: "crew", file}` with `crew.bin` as a Blob, or null.
+`node checks/actors/browser.mjs` measures builds against each other that way.
 
 ## Desktop graphics
 

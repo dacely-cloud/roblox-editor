@@ -410,6 +410,20 @@ fn named_ids(dom: &WeakDom) -> HashSet<u64> {
     ids
 }
 
+/// Whether the file's scripts can run Actors in parallel: it has an Actor or
+/// a script that makes one, and a script that calls something that starts a
+/// parallel phase. The browser starts workers for these places only. Without
+/// them every phase still runs, one Actor at a time.
+pub fn runs_parallel_actors(dom: &WeakDom) -> bool {
+    const PARALLEL: [&str; 4] =
+        ["desynchronize", "ConnectParallel", "connectParallel", "BindToMessageParallel"];
+    let source = |i: &rbx_dom_weak::Instance, names: &[&str]| {
+        matches!(i.properties.get(&ustr("Source")), Some(Variant::String(s)) if names.iter().any(|n| s.contains(n)))
+    };
+    dom.descendants().any(|i| i.class == "Actor" || source(i, &["\"Actor\"", "'Actor'"]))
+        && dom.descendants().any(|i| source(i, &PARALLEL))
+}
+
 /// Bound decoded XML and binary data before adding any synthetic model services.
 fn validate(dom: &WeakDom, kind: DocKind) -> Result<Option<RigType>, Error> {
     let mut classes = HashSet::new();

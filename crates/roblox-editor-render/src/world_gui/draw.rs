@@ -195,7 +195,7 @@ impl WorldGuiPass {
                         let (pipeline, bgl, sampler) = (this.mip_pipeline.clone(), this.mip_bgl.clone(), this.mip_sampler.clone());
                         let source = tex.clone();
                         let need = mip_tex_bytes(&tex);
-                        let made = std::thread::Builder::new().name("gui-mips".into()).spawn(move || {
+                        let made = crate::own_thread::spawn("gui-mips", None, move || {
                             // (GPU objects drop before the hold: render_thread::quiesce)
                             let Some(_gpu) = crate::render_thread::gpu_work() else { return };
                             let (device, queue, pipeline, bgl, sampler, source, tx) = (device, queue, pipeline, bgl, sampler, source, tx);
@@ -222,7 +222,7 @@ impl WorldGuiPass {
                             let view = copy.create_view(&Default::default());
                             let _ = tx.send((copy, view));
                         });
-                        if made.is_ok() {
+                        if made {
                             this.mips_making.insert(tex.clone(), (rx, need));
                             return None;
                         }

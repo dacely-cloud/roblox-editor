@@ -15,6 +15,8 @@ pub mod ui_blur;
 pub mod postfx;
 pub mod occlusion;
 pub mod render;
+mod own_thread;
+pub use own_thread::{GpuJob, OwnThread};
 pub mod render_thread;
 pub mod gpu_timing;
 pub mod gpu_health;

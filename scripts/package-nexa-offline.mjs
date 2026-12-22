@@ -37,4 +37,8 @@ const payload = Buffer.concat([documentBytes, gzipSync(wasm, {level: 6})]);
 if (payload.length > 64 * 1024 * 1024) throw new Error('Player exceeds the offline budget');
 const sha256 = createHash('sha256').update(payload).digest('hex');
 writeFileSync(resolve(root, 'dist/preview.bin'), payload);
-console.log(JSON.stringify({sha256, bytes: payload.length, html: documentBytes.length}));
+// Chat fetches the build for Actors by itself, and serves the same document at
+// an address of its own where the browser can isolate it.
+const crew = readFileSync(resolve(root, 'dist/crew.bin'));
+console.log(JSON.stringify({sha256, bytes: payload.length, html: documentBytes.length,
+  crew: {sha256: createHash('sha256').update(crew).digest('hex'), bytes: crew.length}}));

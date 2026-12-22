@@ -4598,6 +4598,7 @@ dependencies = [
  "libc",
  "md-5",
  "mlua",
+ "parking_lot_core",
  "rapier3d",
  "rbx_binary",
  "rbx_dom_weak",

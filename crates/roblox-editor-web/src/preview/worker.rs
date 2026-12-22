@@ -333,7 +333,8 @@ impl WorkerPreview {
         self.push(egui::Event::Cut);
     }
 
-    pub fn load(&mut self, name: String, bytes: Vec<u8>, asset_replies: bool) -> Result<(), JsValue> {
+    /// Whether the place can run Actors in parallel (`preview::runs_parallel_actors`).
+    pub fn load(&mut self, name: String, bytes: Vec<u8>, asset_replies: bool) -> Result<bool, JsValue> {
         self.player.load(name, bytes, asset_replies)
     }
 

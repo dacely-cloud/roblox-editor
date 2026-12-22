@@ -754,6 +754,16 @@ impl ContextImpl {
 #[derive(Clone)]
 pub struct Context(Arc<RwLock<ContextImpl>>);
 
+// SAFETY: Roblox editor's only build with atomics is the browser player's
+// simulation. A dropped file's browser handle is the one thing here that is
+// not `Send` there, and only eframe's canvas makes those: that build has none.
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+#[allow(unsafe_code)]
+unsafe impl Send for Context {}
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+#[allow(unsafe_code)]
+unsafe impl Sync for Context {}
+
 impl core::fmt::Debug for Context {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Context").finish_non_exhaustive()

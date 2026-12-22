@@ -21,7 +21,10 @@ use std::sync::{Condvar, LazyLock, Mutex};
 
 use egui_wgpu::wgpu;
 
-type Job = Box<dyn FnOnce() + Send>;
+use crate::own_thread::{GpuJob as Job, OwnThread};
+
+/// A job on its way to the thread.
+type Sent = Box<dyn FnOnce() + Send>;
 
 struct Done {
     /// Jobs finished (or panicked).
@@ -33,7 +36,7 @@ struct Done {
 }
 
 struct Thread {
-    tx: Mutex<std::sync::mpsc::Sender<Job>>,
+    tx: Mutex<std::sync::mpsc::Sender<Sent>>,
     done: Mutex<Done>,
     cv: Condvar,
 }
@@ -44,7 +47,7 @@ static THREAD: LazyLock<Option<Thread>> = LazyLock::new(|| {
     if cfg!(target_arch = "wasm32") || std::env::var("ROBLOX_EDITOR_RENDER_THREAD").is_ok_and(|v| v == "0") {
         return None;
     }
-    let (tx, rx) = std::sync::mpsc::channel::<Job>();
+    let (tx, rx) = std::sync::mpsc::channel::<Sent>();
     let spawned = std::thread::Builder::new()
         .name("roblox-editor-render".into())
         .stack_size(crate::SHADER_STACK_SIZE)
@@ -95,8 +98,15 @@ pub fn is_inline() -> bool {
     INLINE.load(Ordering::Acquire)
 }
 
+/// Performs `job` here: that build has no render thread.
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+pub fn run(job: impl FnOnce() + 'static) {
+    job();
+}
+
 /// Runs `job` on the render thread after the work handed over before it
 /// (here, now, without one).
+#[cfg(not(all(target_arch = "wasm32", target_feature = "atomics")))]
 pub fn run(job: impl FnOnce() + Send + 'static) {
     if INLINE.load(Ordering::Acquire) {
         let _p = roblox_editor_core::bench::scope("render_inline_perform");
@@ -152,7 +162,7 @@ impl Owner {
     }
 }
 
-static HELD: Mutex<Held> = Mutex::new(Held { owner: None, bufs: Vec::new(), after: Vec::new() });
+static HELD: Mutex<OwnThread<Held>> = Mutex::new(OwnThread::new(Held { owner: None, bufs: Vec::new(), after: Vec::new() }));
 
 /// Submits what is held for `owner` (another owner's on its own first)
 /// with `bufs`, then runs the held and the given `after`s.

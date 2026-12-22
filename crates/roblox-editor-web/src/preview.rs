@@ -106,7 +106,8 @@ impl Preview {
             .await
     }
 
-    pub fn load(&self, name: String, bytes: Vec<u8>, asset_replies: bool) -> Result<(), JsValue> {
+    /// Whether the place can run Actors in parallel (`preview::runs_parallel_actors`).
+    pub fn load(&self, name: String, bytes: Vec<u8>, asset_replies: bool) -> Result<bool, JsValue> {
         self.player()?.load(name, bytes, asset_replies)
     }
 
@@ -259,7 +260,7 @@ impl Player {
         })
     }
 
-    fn load(&mut self, name: String, bytes: Vec<u8>, asset_replies: bool) -> Result<(), JsValue> {
+    fn load(&mut self, name: String, bytes: Vec<u8>, asset_replies: bool) -> Result<bool, JsValue> {
         if self.loaded.is_some() {
             return Err("Open a fresh preview for a different place or model.".into());
         }
@@ -274,7 +275,7 @@ impl Player {
         }
         self.loaded = Some(document.install(&mut self.game));
         self.context.request_repaint();
-        Ok(())
+        Ok(preview::runs_parallel_actors(&self.game.doc.dom))
     }
 
     /// The host's graphics quality: the renderer draws at it and scripts

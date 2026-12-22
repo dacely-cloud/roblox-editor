@@ -282,6 +282,8 @@ mod wasm {
     extern "C" {
         #[wasm_bindgen(js_namespace = performance, js_name = now)]
         fn perf_now_ms() -> f64;
+        #[wasm_bindgen(thread_local_v2, js_namespace = performance, js_name = timeOrigin)]
+        static TIME_ORIGIN: f64;
         #[wasm_bindgen(js_namespace = console, js_name = error)]
         fn console_error(s: &str);
     }
@@ -292,7 +294,9 @@ mod wasm {
         if !STARTED.load(Ordering::Relaxed) {
             return 0;
         }
-        let ms = if clock_id == 0 { js_sys::Date::now() } else { perf_now_ms() };
+        // (Each worker counts `now` from its own start.)
+        let origin = if cfg!(target_feature = "atomics") { TIME_ORIGIN.with(|t| *t) } else { 0.0 };
+        let ms = if clock_id == 0 { js_sys::Date::now() } else { origin + perf_now_ms() };
         (ms.max(0.0) * 1e6) as u64
     }
 
@@ -301,14 +305,30 @@ mod wasm {
     }
 
     pub fn start() {
+        // (With atomics every worker's instance runs `main`.)
+        if STARTED.load(Ordering::Acquire) {
+            return;
+        }
         unsafe { __wasm_call_ctors() };
-        STARTED.store(true, Ordering::Relaxed);
+        STARTED.store(true, Ordering::Release);
         std::panic::set_hook(Box::new(|info| console_error(&info.to_string())));
     }
 
     #[wasm_bindgen]
     pub fn bench(kind: &str, actors: usize, frames: usize) -> String {
         super::bench(kind, actors, frames)
+    }
+
+    #[cfg(target_feature = "atomics")]
+    #[wasm_bindgen]
+    pub fn expect(workers: usize) {
+        roblox_editor_engine::runtime::expect_actor_workers(workers);
+    }
+
+    #[cfg(target_feature = "atomics")]
+    #[wasm_bindgen]
+    pub fn serve() {
+        roblox_editor_engine::runtime::serve_actors();
     }
 }
 

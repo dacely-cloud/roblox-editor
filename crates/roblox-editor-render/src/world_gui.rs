@@ -9,6 +9,7 @@
 //! egui's: premultiplied, gamma-space, on an Rgba8Unorm target (egui's
 //! "gamma framebuffer" path), so they come out as egui would paint them.
 
+use crate::own_thread::OwnThread;
 use egui_wgpu::wgpu;
 
 /// One world-GUI vertex (`BillboardGui` or curved `SurfaceGui`): NDC position,
@@ -481,7 +482,8 @@ impl SurfaceStore {
 /// keeps no texture): ViewportFrame images (vf_render.rs), with a count
 /// bumped each time one is drawn again. Without this a SurfaceGui's or
 /// BillboardGui's ViewportFrame drew only its background.
-static NATIVE: std::sync::Mutex<Option<std::collections::HashMap<egui::TextureId, (wgpu::Texture, u64)>>> = std::sync::Mutex::new(None);
+static NATIVE: std::sync::Mutex<OwnThread<Option<std::collections::HashMap<egui::TextureId, (wgpu::Texture, u64)>>>> =
+    std::sync::Mutex::new(OwnThread::new(None));
 
 pub fn register_native(id: egui::TextureId, tex: wgpu::Texture) {
     NATIVE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(id, (tex, 0));

@@ -188,10 +188,16 @@ function playerWorker(simulationScript) {
   let bridge;
   let player;
   let visible = true;
+  let crewAnswer;
+  function askCrew() {
+    crewAnswer = Promise.withResolvers();
+    post({type: 'crew'});
+    return crewAnswer.promise;
+  }
   const input = new Set(['resize', 'focus', 'pointer_moved', 'pointer_button', 'pointer_gone',
     'wheel', 'zoom', 'touch', 'key', 'text', 'erase', 'compose', 'commit', 'paste', 'copy', 'cut']);
   const actions = {
-    async start({canvas, wasm, decoder, decoders, desktop, search, touch}) {
+    async start({canvas, wasm, decoder, decoders, desktop, search, touch, crew}) {
       const lost = detail => post({type: 'gpuLost', detail});
       canvas.addEventListener('webglcontextlost', event => lost('WebGL ' + event.statusMessage), {once: true});
       const module = await compilePlayer(wasm);
@@ -222,9 +228,10 @@ function playerWorker(simulationScript) {
         copy: text => post({type: 'copy', text}),
         typing: (place, another) => post({type: 'typing', place, another}),
       }, search, touch);
-      bridge = simulationBridge(player, module, touch, shared ? null : simulationScript, audio, post, SimulationWorker.request);
+      bridge = simulationBridge(player, module, touch, shared ? null : simulationScript, audio, post, SimulationWorker.request, crew ? askCrew : null);
       return renderer;
     },
+    crew: ({port}) => crewAnswer.resolve(port),
     load: data => bridge.load(data),
     addAssets: data => bridge.addAssets(data),
     play: data => bridge.play(data),
@@ -266,10 +273,14 @@ function playerWorker(simulationScript) {
 }
 
 // Shared by the OffscreenCanvas renderer and browsers that draw on the page.
-function simulationBridge(player, module, mobile, simulationScript, audio, post, request) {
+// `crew`, where the page can share memory, opens the simulation for Actors
+// (page.js openCrew).
+function simulationBridge(player, module, mobile, simulationScript, audio, post, request, crew) {
   let quality, simulation, running, pending, last, visible = true;
   let epoch = 0;
   let loaded, started, ready = false;
+  // Settles once a crew has answered. Assets that arrive before it wait.
+  let opening;
   // One act at a time, and the questions the simulation has not answered yet.
   let act, asked = 0;
   const questions = new Map();
@@ -342,28 +353,46 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
     control('cancel').catch(() => {});
   }
   async function load(data) {
-    player.load(data.name, new Uint8Array(data.bytes), data.assetReplies);
+    const parallel = player.load(data.name, new Uint8Array(data.bytes), data.assetReplies);
     if (data.shared || !simulationScript || typeof Worker !== 'function' || !/\.rbxlx?$/i.test(data.name)) return;
     loaded = Promise.withResolvers();
+    let forget;
+    if (parallel && crew) {
+      const {promise, resolve} = Promise.withResolvers();
+      opening = promise;
+      const port = await crew();
+      if (port) {
+        port.onmessage = receive;
+        simulation = port;
+      }
+      resolve();
+    }
+    // (A crew has its own module, and this one could not reach it from a data
+    // worker, whose origin is another.)
+    const code = simulation ? undefined : module;
+    if (code) forget = startSimulation();
+    simulation.postMessage({...data, type: 'load', module: code, touch: mobile}, [data.bytes]);
+    try {
+      await loaded.promise;
+    } finally {
+      forget?.();
+    }
+    ready = true;
+    if (quality) simulation.postMessage({type: 'quality', level: quality});
+    simulation.postMessage({type: 'visible', on: visible});
+  }
+  function startSimulation() {
     const url = self.location.protocol === 'data:'
       ? 'data:text/javascript;charset=utf-8,' + encodeURIComponent(simulationScript)
       : URL.createObjectURL(new Blob([simulationScript], {type: 'text/javascript'}));
-    try {
-      simulation = new Worker(url, {name: 'preview-simulation'});
-      simulation.onmessage = receive;
-      simulation.onerror = () => {
-        loaded.reject();
-        started?.reject();
-        post({type: 'crash'});
-      };
-      simulation.postMessage({...data, type: 'load', module, touch: mobile}, [data.bytes]);
-      await loaded.promise;
-      ready = true;
-      if (quality) simulation.postMessage({type: 'quality', level: quality});
-      simulation.postMessage({type: 'visible', on: visible});
-    } finally {
-      URL.revokeObjectURL(url);
-    }
+    simulation = new Worker(url, {name: 'preview-simulation'});
+    simulation.onmessage = receive;
+    simulation.onerror = () => {
+      loaded.reject();
+      started?.reject();
+      post({type: 'crash'});
+    };
+    return () => URL.revokeObjectURL(url);
   }
   const actions = {
     load,
@@ -382,8 +411,9 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
       return promise;
     },
     halt,
-    addAssets({count, bytes}) {
+    async addAssets({count, bytes}) {
       player.add_assets(count, new Uint8Array(bytes));
+      await opening;
       simulation?.postMessage({type: 'addAssets', count, bytes}, [bytes]);
     },
     play({restart}) {
@@ -439,18 +469,20 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
       simulation.postMessage({type: 'frame', bytes, dt, epoch}, [bytes.buffer]);
       return pending.promise;
     },
-    destroy() { simulation?.terminate(); },
+    destroy() { simulation?.terminate?.(); },
   };
   return actions;
 }
 
-// Lives in a separate Wasm instance. No canvas, requestAnimationFrame or
-// shared memory. The timer services only the server deadline.
-function simulationWorker() {
+// Lives in a separate Wasm instance. No canvas or requestAnimationFrame. The
+// timer services only the server deadline. `host` is what the bridge posts to:
+// the worker itself, or a port from the page to one of a crew.
+function simulationWorker(host) {
   self.window = self;
   self.Window = self.DedicatedWorkerGlobalScope;
   self.__rswSleep = ms => new Promise(resolve => setTimeout(resolve, ms));
-  const audio = relayedAudio((data, transfer) => postMessage(data, transfer));
+  const postMessage = (data, transfer = []) => host.postMessage(data, transfer);
+  const audio = relayedAudio(postMessage);
   self.__rswAudio = audio;
   let pads = [];
   Object.defineProperty(navigator, 'getGamepads', {value: () => pads});
@@ -470,7 +502,7 @@ function simulationWorker() {
     for (let id; (id = simulation.missing()) !== undefined;) postMessage({type: 'missing', id});
     schedule();
   }
-  self.onmessage = ({data}) => {
+  host.onmessage = ({data}) => {
     switch (data.type) {
       case 'load':
         __wbg_init({module_or_path: data.module}).then(() => {
@@ -519,5 +551,24 @@ function simulationWorker() {
         schedule();
         break;
     }
+  };
+}
+
+// Every worker of a crew (page.js openCrew). The first one runs the simulation
+// and gives the page the memory. The page starts the others on it, and they
+// stay in the engine for the Actors' parallel phases.
+function crewWorker() {
+  self.window = self;
+  self.Window = self.DedicatedWorkerGlobalScope;
+  self.onmessage = async ({data}) => {
+    if (data.memory) {
+      await __wbg_init({module_or_path: data.module, memory: data.memory});
+      return serve_actors();
+    }
+    const module = await compilePlayer(data.wasm);
+    const {memory} = await __wbg_init({module_or_path: module});
+    expect_actor_workers(data.hands);
+    simulationWorker(data.port);
+    self.postMessage({module, memory});
   };
 }

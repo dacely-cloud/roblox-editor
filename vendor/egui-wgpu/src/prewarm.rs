@@ -40,8 +40,10 @@ struct Pool {
     served: Vec<Key>,
 }
 
+#[cfg(not(all(target_arch = "wasm32", target_feature = "atomics")))]
 static POOL: Mutex<Pool> = Mutex::new(Pool { ready: Vec::new(), making: Vec::new(), served: Vec::new() });
 
+#[cfg(not(all(target_arch = "wasm32", target_feature = "atomics")))]
 fn pool() -> std::sync::MutexGuard<'static, Pool> {
     POOL.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -57,6 +59,10 @@ pub fn prewarm_once(device: &wgpu::Device, queue: &wgpu::Queue, key: Key) {
     prewarm_inner(device, queue, key, true);
 }
 
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+fn prewarm_inner(_: &wgpu::Device, _: &wgpu::Queue, _: Key, _: bool) {}
+
+#[cfg(not(all(target_arch = "wasm32", target_feature = "atomics")))]
 fn prewarm_inner(device: &wgpu::Device, queue: &wgpu::Queue, key: Key, once: bool) {
     if single_thread_gpu() || device.adapter_info().backend == wgpu::Backend::Gl {
         return;
@@ -111,7 +117,15 @@ fn prewarm_inner(device: &wgpu::Device, queue: &wgpu::Queue, key: Key, once: boo
     }
 }
 
+/// With atomics, wasm's wgpu handles stay on the thread that made them, and
+/// no thread can be started from here: nothing is made ahead.
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+pub fn take(_: Key) -> Option<wgpu::Texture> {
+    None
+}
+
 /// A made texture for `key`, if one is ready.
+#[cfg(not(all(target_arch = "wasm32", target_feature = "atomics")))]
 pub fn take(key: Key) -> Option<wgpu::Texture> {
     let mut p = pool();
     let i = p.ready.iter().position(|(k, _)| *k == key)?;
@@ -124,7 +138,11 @@ pub fn take(key: Key) -> Option<wgpu::Texture> {
     Some(p.ready.swap_remove(i).1)
 }
 
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+pub fn drop_except(_: &[Key]) {}
+
 /// Drops ready textures no one took that are not for `keep`.
+#[cfg(not(all(target_arch = "wasm32", target_feature = "atomics")))]
 pub fn drop_except(keep: &[Key]) {
     let mut gone = Vec::new();
     pool().ready.retain_mut(|(k, t)| {
@@ -144,9 +162,15 @@ pub fn drop_except(keep: &[Key]) {
     drop_gpu_later(gone);
 }
 
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+pub fn drop_later<T: 'static>(value: T) {
+    drop(value);
+}
+
 /// Drops `value` (CPU data, or GPU objects on multi-threaded backends) on a
 /// thread: freeing a large allocation can cost tens of milliseconds on the
 /// main thread. For values owning `wgpu` handles, use [`drop_gpu_later`].
+#[cfg(not(all(target_arch = "wasm32", target_feature = "atomics")))]
 pub fn drop_later<T: Send + 'static>(value: T) {
     type Job = Box<dyn Send>;
     static DROPPER: Mutex<Option<std::sync::mpsc::Sender<Job>>> = Mutex::new(None);
@@ -170,7 +194,7 @@ pub fn drop_later<T: Send + 'static>(value: T) {
 /// Like [`drop_later`], for values owning `wgpu` handles (textures, views,
 /// bind groups): drops on the calling thread when [`single_thread_gpu`] is
 /// active (OpenGL), so `"gpu-drop"` never contends on the GL context lock.
-pub fn drop_gpu_later<T: Send + 'static>(value: T) {
+pub fn drop_gpu_later<T: wgpu::WasmNotSend + 'static>(value: T) {
     if single_thread_gpu() {
         drop(value);
     } else {
@@ -182,7 +206,7 @@ pub fn drop_gpu_later<T: Send + 'static>(value: T) {
 /// frees the memory there, instead of when wgpu next collects resources on
 /// the thread that submits. Only for textures nothing will draw with again.
 /// On single-context backends (OpenGL), runs on the calling thread.
-pub fn destroy_later<T: Send + 'static>(textures: Vec<wgpu::Texture>, rest: T) {
+pub fn destroy_later<T: wgpu::WasmNotSend + 'static>(textures: Vec<wgpu::Texture>, rest: T) {
     struct Destroy(Vec<wgpu::Texture>);
     impl Drop for Destroy {
         fn drop(&mut self) {

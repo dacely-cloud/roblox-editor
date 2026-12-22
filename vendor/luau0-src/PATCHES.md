@@ -72,6 +72,16 @@ Bytecode dock panel.
 `luau_codegen_get_assembly` / `luau_codegen_free` expose `Luau::CodeGen::getAssembly`
 to inspect native IR and x86_64/ARM64 assembly in the Bytecode dock panel.
 
+## Wasm with atomics (2026-12-22)
+
+`src/lib.rs`: when the target has `atomics`, Luau is compiled and linked with
+wasi-sdk's `wasm32-wasip1-threads` sysroot and `-pthread`. `wasi_shim.c`
+(roblox-editor's own file) then takes malloc and its family from Rust.
+
+Why: the browser player's build for Actors runs Luau VMs in several workers on
+one memory (docs/NEXA-PREVIEW.md, "Actors in parallel"). wasi-libc's malloc
+starts at `__heap_base`, where wasm-bindgen keeps its thread counter.
+
 ## setfenv(0) sets the thread's Roblox-visible environment (2026-12-13)
 
 `luau/VM/src/lbaselib.cpp` `luaB_setfenv`: `setfenv(0, t)` records `t` as

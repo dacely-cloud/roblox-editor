@@ -420,7 +420,7 @@ impl PixelProbe {
 
     /// Marks the capture as submitted and returns the `after` closure to hand to
     /// `render_thread::perform` so `map_async` runs immediately after submit.
-    pub fn finish_recording(&self) -> Option<Box<dyn FnOnce() + Send + 'static>> {
+    pub fn finish_recording(&self) -> Option<crate::GpuJob> {
         if !self.is_recording() {
             return None;
         }

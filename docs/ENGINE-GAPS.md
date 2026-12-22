@@ -339,8 +339,8 @@ events could be read in parallel; `Instance.new` could not be used there.
 `BindableFunction:Invoke` waited forever when the callback had been set in
 another VM; it now runs there and answers (actor_invoke.rs).
 
-Left: wasm has one thread, so Actors take turns there (NEXA-PREVIEW.md,
-Player thread).
+In a browser, Actors run in parallel where the player's document is isolated
+and take turns elsewhere (NEXA-PREVIEW.md, Actors in parallel).
 
 `cargo run --release -p roblox-editor-engine --example actor_bench -- heavy
 256 300` measures a place; `checks/actors/run.mjs` prints the table.

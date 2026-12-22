@@ -8,6 +8,56 @@
 #include <stdint.h>
 #include <wasi/api.h>
 
+#ifdef __wasm_atomics__
+/* The build with atomics allocates through Rust: wasi-libc's malloc starts at
+ * `__heap_base`, where wasm-bindgen keeps its thread counter
+ * (crates/roblox-editor-engine/src/shared_alloc.rs). */
+#include <errno.h>
+#include <string.h>
+
+void *roblox_editor_c_alloc(size_t size, size_t align);
+size_t roblox_editor_c_size(const void *block);
+void roblox_editor_c_free(void *block);
+
+void *malloc(size_t size) { return roblox_editor_c_alloc(size, 16); }
+
+void free(void *block) {
+    if (block) roblox_editor_c_free(block);
+}
+
+void *calloc(size_t count, size_t size) {
+    size_t bytes;
+    if (__builtin_mul_overflow(count, size, &bytes)) return NULL;
+    void *block = malloc(bytes);
+    return block ? memset(block, 0, bytes) : NULL;
+}
+
+void *realloc(void *block, size_t size) {
+    void *next = malloc(size);
+    if (!block || !next) return next;
+    size_t had = roblox_editor_c_size(block);
+    memcpy(next, block, had < size ? had : size);
+    free(block);
+    return next;
+}
+
+void *aligned_alloc(size_t align, size_t size) { return roblox_editor_c_alloc(size, align); }
+
+int posix_memalign(void **out, size_t align, size_t size) {
+    void *block = roblox_editor_c_alloc(size, align);
+    if (!block) return ENOMEM;
+    *out = block;
+    return 0;
+}
+
+size_t malloc_usable_size(void *block) { return block ? roblox_editor_c_size(block) : 0; }
+
+/* (libc.a's own callers. Without these its malloc is linked as well.) */
+void *__libc_malloc(size_t size) { return malloc(size); }
+void __libc_free(void *block) { free(block); }
+void *__libc_calloc(size_t count, size_t size) { return calloc(count, size); }
+#endif
+
 /* Optional weak hook implemented in Rust (using browser performance.now / Date.now). */
 __attribute__((weak)) uint64_t roblox_editor_wasi_clock_ns(uint32_t clock_id) {
     (void)clock_id;

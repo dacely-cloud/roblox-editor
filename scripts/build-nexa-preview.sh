@@ -11,12 +11,34 @@ cargo rustc --locked --profile "$profile" --target "$target" -p roblox-editor-we
   --bin roblox-editor-web --no-default-features --features preview -j "${CARGO_BUILD_JOBS:-6}" \
   -- -Clink-arg=--max-memory=2147483648
 
+# The simulation again for places with Actors, with memory that workers share
+# (docs/NEXA-PREVIEW.md, "Actors in parallel"). Stable Rust has no std with atomics,
+# so this one builds std from the rust-src component. C++ comes out threaded
+# too (vendor/luau0-src).
+crew_dir="${CARGO_TARGET_DIR:-target}/crew"
+crew_flags='"-Ctarget-feature=+atomics"'
+for arg in --shared-memory --import-memory --max-memory=2147483648 \
+  --export=__wasm_init_tls --export=__tls_size --export=__tls_align --export=__tls_base --export=__heap_base; do
+  crew_flags+=",\"-Clink-arg=$arg\""
+done
+# (--config adds to the target's flags in .cargo/config.toml. RUSTFLAGS would replace them.)
+RUSTC_BOOTSTRAP=1 CARGO_TARGET_DIR="$crew_dir" \
+  cargo rustc --locked --profile "$profile" --target "$target" -Zbuild-std=std,panic_abort \
+  --config "target.$target.rustflags=[$crew_flags]" \
+  -p roblox-editor-web --bin roblox-editor-web --no-default-features --features preview -j "${CARGO_BUILD_JOBS:-6}"
+
 # Generate bindings in temporary storage. Keep the last working preview on tool failure.
 mkdir -p dist
 stage="$(mktemp -d dist/.preview.XXXXXXXX)"
-trap 'rm -rf "$stage"' EXIT
+trap 'rm -rf "$stage" dist/.crew.bin' EXIT
 wasm-bindgen --target web --no-typescript --out-dir "$stage" --out-name player \
   "$target_dir/roblox-editor-web.wasm"
+bindings="$stage/crew"
+mkdir "$bindings"
+wasm-bindgen --target web --no-typescript --out-dir "$bindings" --out-name crew \
+  "$crew_dir/$target/$profile/roblox-editor-web.wasm"
+node scripts/package-nexa-crew.mjs "$bindings" dist/.crew.bin
+rm -r "$bindings"
 cp web/preview/{index.html,preview.css} "$stage/"
 cat web/audio.js web/preview/{worker,page,preview}.js > "$stage/preview.js"
 test -s "$stage/player.js"
@@ -24,4 +46,5 @@ test -s "$stage/player_bg.wasm"
 chmod 755 "$stage"
 rm -rf dist/preview
 mv "$stage" dist/preview
+mv dist/.crew.bin dist/crew.bin
 du -sh dist/preview

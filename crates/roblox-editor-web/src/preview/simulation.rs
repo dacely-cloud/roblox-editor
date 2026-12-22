@@ -1,6 +1,8 @@
 //! CPU-only instance of the player in the preview's simulation worker.
-use super::*;
+use roblox_editor_core::doc::DocKind;
 use roblox_editor_core::mech::{MAX_FRAME_DT, SIM_HZ};
+use roblox_editor_player::{game::Game, preview::{self, PreviewDocument}};
+use wasm_bindgen::prelude::*;
 
 #[wasm_bindgen]
 pub struct SimulationWorker {

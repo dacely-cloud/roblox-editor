@@ -246,7 +246,12 @@ async function compilePlayer(source) {
 
 // The script of the worker that runs the player (worker.js).
 function simulationWorkerScript(glue) {
-  return [glue, relayedAudio, simulationWorker, 'simulationWorker();'].join('\n');
+  return [glue, relayedAudio, simulationWorker, 'simulationWorker(self);'].join('\n');
+}
+
+// The script of a crew's workers, from the glue of the build that shares memory.
+function crewWorkerScript(glue) {
+  return [glue, relayedAudio, compilePlayer, simulationWorker, crewWorker, 'crewWorker();'].join('\n');
 }
 
 function playerWorkerScript(glue) {
@@ -257,7 +262,7 @@ function playerWorkerScript(glue) {
 
 // Runs the player in this page, where loading a place holds it and any page that
 // shares its thread. Only for browsers that cannot draw from a worker.
-async function framePlayer(canvas, {bindings, wasm, simulation, decoder, decoders, desktop, touch, audio, on}) {
+async function framePlayer(canvas, {bindings, wasm, simulation, decoder, decoders, desktop, touch, audio, crew, on}) {
   installDepthFilters();
   const {default: init, Preview, SimulationWorker} = await bindings();
   const module = await compilePlayer(wasm);
@@ -288,7 +293,14 @@ async function framePlayer(canvas, {bindings, wasm, simulation, decoder, decoder
   const bridge = simulationBridge(player, module, touch, simulation, audio, data => {
     if (data.type === 'audio') relay(data);
     else on[data.type]?.(data);
-  }, SimulationWorker.request);
+  }, SimulationWorker.request, crew ? startCrew : null);
+  let stopCrew;
+  async function startCrew() {
+    const opened = await openCrew(crew, on.crash);
+    if (ended.signal.aborted) opened?.stop();
+    else stopCrew = opened?.stop;
+    return opened?.port;
+  }
   const {signal} = ended;
   forwardGamepads(data => bridge.gamepads(data), signal);
   const visibility = () => bridge.visible({on: !document.hidden});
@@ -305,6 +317,7 @@ async function framePlayer(canvas, {bindings, wasm, simulation, decoder, decoder
   function destroy() {
     ended.abort();
     bridge.destroy();
+    stopCrew?.();
     pool?.stop();
     player.destroy();
     player.free();
@@ -452,6 +465,9 @@ async function boot(origin, isolated) {
     const wasm = isolated ? isolated.wasm : new URL('./player_bg.wasm', import.meta.url).href;
     const source = isolated ? isolated.glue : await fetch(new URL('./player.js', import.meta.url))
       .then(response => (response.ok ? response.text() : null), () => null);
+    // Shared memory needs an isolated document: Chat's own address for this
+    // frame has it in browsers with Document-Isolation-Policy.
+    const crew = crossOriginIsolated && crewHands() > 0 && isolated ? isolated.crew : null;
     isolated = undefined;
     const glue = source && classicGlue(source);
     const desktop = location.hash === '#windows' || location.hash === '#desktop';
@@ -461,7 +477,7 @@ async function boot(origin, isolated) {
     // What the game was given, to open the place again if it loses the GPU.
     const given = {place: null, assets: [], playing: false, quality: null, losses: 0, lostAt: 0};
     const options = {
-      bindings, wasm, desktop, touch, audio,
+      bindings, wasm, desktop, touch, audio, crew,
       simulation: glue && simulationWorkerScript(glue),
       decoder: glue && glue + decodeWorkerBody,
       // Each worker holds its own runtime memory, so phones and small machines get one.
@@ -619,7 +635,8 @@ async function boot(origin, isolated) {
     fail('Could not start the preview. Check WebGPU or WebGL2 support.');
   }
 }
-if (location.protocol !== 'blob:') {
+// A page that supplies the runtime itself names its key (isolated.js).
+if (location.protocol !== 'blob:' && !/^#[0-9a-f-]{36}$/.test(location.hash)) {
   const origin = embeddingOrigin();
   if (origin && origin !== location.origin) void boot(origin);
   else status.textContent = 'Open this preview from Nexa.';

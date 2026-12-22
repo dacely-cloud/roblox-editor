@@ -18,6 +18,8 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
+
+use crate::own_thread::OwnThread;
 use roblox_editor_core::time::Instant;
 
 use egui_wgpu::wgpu;
@@ -30,7 +32,7 @@ struct Cache {
     saved: Mutex<(u64, usize)>,
 }
 
-static CACHE: OnceLock<Option<Cache>> = OnceLock::new();
+static CACHE: OnceLock<OwnThread<Option<Cache>>> = OnceLock::new();
 /// Pipeline descriptors that asked for the cache ([`current`] calls).
 static MADE: AtomicU64 = AtomicU64::new(0);
 /// When the last one asked, as milliseconds since [`epoch`].
@@ -86,58 +88,61 @@ pub fn is_disabled_for(info: &wgpu::AdapterInfo) -> bool {
 /// the device feature (the descriptor asks for it where the adapter has
 /// it: offscreen.rs `wgpu_options`), or a second time.
 pub fn init(device: &wgpu::Device, info: &wgpu::AdapterInfo, dir: PathBuf) {
-    let _ = CACHE.get_or_init(|| {
-        if std::env::var_os("ROBLOX_EDITOR_NO_PIPELINE_CACHE").is_some() {
-            return None;
-        }
-        if !device.features().contains(wgpu::Features::PIPELINE_CACHE) {
-            log::info!("pipeline cache: not kept ({:?} has no PIPELINE_CACHE feature)", info.backend);
-            return None;
-        }
-        let path = file_for(&dir, info)?;
-        let disabled = path.with_extension("disabled");
-        let guard = path.with_extension("guard");
-        if disabled.is_file() {
-            log::info!("pipeline cache: skipped (disabled for this driver)");
-            return None;
-        }
-        if guard.is_file() {
-            let _ = std::fs::remove_file(&path);
-            let _ = std::fs::remove_file(&guard);
-            let _ = std::fs::write(&disabled, b"disabled after prior crash\n");
-            log::warn!("pipeline cache: disabled after previous crash during init");
-            return None;
-        }
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let _ = std::fs::write(&guard, b"init\n");
-        let data = std::fs::read(&path).ok();
-        let t0 = Instant::now();
-        // SAFETY: the data is what `get_data` of a cache made here returned
-        // (`save`), or anything else on disk: wgpu validates its header and
-        // the driver its own, and `fallback` makes an empty cache instead
-        // of using a blob it doesn't recognise.
-        let cache = unsafe {
-            device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
-                label: Some("Roblox editor pipeline cache"),
-                data: data.as_deref(),
-                fallback: true,
-            })
-        };
+    let _ = CACHE.get_or_init(|| OwnThread::new(open(device, info, dir)));
+}
+
+/// The cache kept under `dir`, or a new one.
+fn open(device: &wgpu::Device, info: &wgpu::AdapterInfo, dir: PathBuf) -> Option<Cache> {
+    if std::env::var_os("ROBLOX_EDITOR_NO_PIPELINE_CACHE").is_some() {
+        return None;
+    }
+    if !device.features().contains(wgpu::Features::PIPELINE_CACHE) {
+        log::info!("pipeline cache: not kept ({:?} has no PIPELINE_CACHE feature)", info.backend);
+        return None;
+    }
+    let path = file_for(&dir, info)?;
+    let disabled = path.with_extension("disabled");
+    let guard = path.with_extension("guard");
+    if disabled.is_file() {
+        log::info!("pipeline cache: skipped (disabled for this driver)");
+        return None;
+    }
+    if guard.is_file() {
+        let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(&guard);
-        let primed = data.as_ref().map_or(0, |d| d.len());
-        log::info!(
-            "pipeline cache: {} ({}, {} ms)",
-            path.display(),
-            if primed > 0 { format!("primed with {} KB from the last run", primed / 1024) } else { "empty: the first run on this driver".to_string() },
-            t0.elapsed().as_millis()
-        );
-        if roblox_editor_core::load_trace::startup_trace() {
-            eprintln!("[startup] pipeline cache {}", if primed > 0 { format!("primed with {} KB", primed / 1024) } else { "empty (first run on this driver)".to_string() });
-        }
-        Some(Cache { cache, path, saved: Mutex::new((0, primed)) })
-    });
+        let _ = std::fs::write(&disabled, b"disabled after prior crash\n");
+        log::warn!("pipeline cache: disabled after previous crash during init");
+        return None;
+    }
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(&guard, b"init\n");
+    let data = std::fs::read(&path).ok();
+    let t0 = Instant::now();
+    // SAFETY: the data is what `get_data` of a cache made here returned
+    // (`save`), or anything else on disk: wgpu validates its header and
+    // the driver its own, and `fallback` makes an empty cache instead
+    // of using a blob it doesn't recognise.
+    let cache = unsafe {
+        device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
+            label: Some("Roblox editor pipeline cache"),
+            data: data.as_deref(),
+            fallback: true,
+        })
+    };
+    let _ = std::fs::remove_file(&guard);
+    let primed = data.as_ref().map_or(0, |d| d.len());
+    log::info!(
+        "pipeline cache: {} ({}, {} ms)",
+        path.display(),
+        if primed > 0 { format!("primed with {} KB from the last run", primed / 1024) } else { "empty: the first run on this driver".to_string() },
+        t0.elapsed().as_millis()
+    );
+    if roblox_editor_core::load_trace::startup_trace() {
+        eprintln!("[startup] pipeline cache {}", if primed > 0 { format!("primed with {} KB", primed / 1024) } else { "empty (first run on this driver)".to_string() });
+    }
+    Some(Cache { cache, path, saved: Mutex::new((0, primed)) })
 }
 
 /// The cache for a pipeline descriptor's `cache` field (None before

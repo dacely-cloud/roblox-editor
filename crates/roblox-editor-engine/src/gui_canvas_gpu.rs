@@ -92,7 +92,7 @@ const UNIFORM_BYTES: usize = 48;
 
 pub(crate) struct GpuCanvasJob {
     pub(crate) tex_id: egui::TextureId,
-    pub(crate) view: wgpu::TextureView,
+    pub(crate) view: roblox_editor_render::OwnThread<wgpu::TextureView>,
     pub(crate) size: [u32; 2],
     pub(crate) rect: egui::Rect,
     pub(crate) radii: [f32; 4],
@@ -147,7 +147,7 @@ impl GpuCanvasTarget {
         );
         let job = Arc::new(GpuCanvasJob {
             tex_id,
-            view: view.clone(),
+            view: roblox_editor_render::OwnThread::new(view.clone()),
             size,
             rect,
             radii,
@@ -174,7 +174,7 @@ impl GpuCanvasTarget {
     ) {
         self.job = Arc::new(GpuCanvasJob {
             tex_id: self.tex_id,
-            view: self.view.clone(),
+            view: roblox_editor_render::OwnThread::new(self.view.clone()),
             size: self.size,
             rect,
             radii,
@@ -204,7 +204,7 @@ impl GpuCanvasTarget {
         }
         self.job = Arc::new(GpuCanvasJob {
             tex_id: self.tex_id,
-            view: self.view.clone(),
+            view: roblox_editor_render::OwnThread::new(self.view.clone()),
             size: self.size,
             rect: self.job.rect,
             radii: self.job.radii,
@@ -753,7 +753,7 @@ mod tests {
         // Black silhouette vertex color on ViewportFrame (just like Aquarius bell/radio!) + 16px UICorner.
         let job = Arc::new(GpuCanvasJob {
             tex_id: cg_id,
-            view: cg_view.clone(),
+            view: roblox_editor_render::OwnThread::new(cg_view.clone()),
             size: [64, 64],
             rect,
             radii: [16.0; 4],
@@ -842,7 +842,7 @@ mod tests {
         // Inner CanvasGroup: opaque green background + opaque red box overlapping (tests Porter-Duff OVER).
         let inner_job = Arc::new(GpuCanvasJob {
             tex_id: inner_id,
-            view: inner_view,
+            view: roblox_editor_render::OwnThread::new(inner_view),
             size: [32, 32],
             rect,
             radii: [0.0; 4],
@@ -856,7 +856,7 @@ mod tests {
         // Outer CanvasGroup: composites inner at 50% GroupTransparency (premultiplied alpha 128).
         let outer_job = Arc::new(GpuCanvasJob {
             tex_id: outer_id,
-            view: outer_view,
+            view: roblox_editor_render::OwnThread::new(outer_view),
             size: [32, 32],
             rect,
             radii: [0.0; 4],

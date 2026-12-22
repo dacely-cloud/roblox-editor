@@ -148,6 +148,11 @@ impl Build {
         } else {
             None
         };
+        // Roblox editor: the player's build with atomics (its Actors' Luau VMs run
+        // in several workers) needs every object made for shared memory.
+        let wasm_threads = is_wasm_unknown
+            && env::var("CARGO_CFG_TARGET_FEATURE").is_ok_and(|f| f.split(',').any(|f| f == "atomics"));
+        let wasi_target = if wasm_threads { "wasm32-wasip1-threads" } else { "wasm32-wasip1" };
 
         // Configure C++
         let mut config = cc::Build::new();
@@ -162,8 +167,8 @@ impl Build {
             config
                 .compiler(sdk.join("bin/clang++"))
                 .archiver(sdk.join("bin/llvm-ar"))
-                .target("wasm32-wasip1")
-                .flag("--target=wasm32-wasip1")
+                .target(wasi_target)
+                .flag(format!("--target={wasi_target}"))
                 .flag(format!("--sysroot={}", sysroot.display()))
                 // Re-enable standard Wasm-native C++ exceptions (try_table, matching wasi-sdk's eh/libc++.a).
                 .flag("-fexceptions")
@@ -177,6 +182,9 @@ impl Build {
                 .define("_WASI_EMULATED_PROCESS_CLOCKS", None)
                 .define("_WASI_EMULATED_SIGNAL", None)
                 .define("_WASI_EMULATED_GETPID", None);
+            if wasm_threads {
+                config.flag("-pthread");
+            }
             if std::env::var_os("CARGO_CFG_DEBUG_ASSERTIONS").is_none() {
                 config.opt_level(3);
             }
@@ -429,18 +437,18 @@ impl Build {
                 .cargo_metadata(false)
                 .compiler(sdk.join("bin/clang"))
                 .archiver(sdk.join("bin/llvm-ar"))
-                .target("wasm32-wasip1")
-                .flag("--target=wasm32-wasip1")
+                .target(wasi_target)
+                .flag(format!("--target={wasi_target}"))
                 .flag(format!("--sysroot={}", sysroot.display()))
                 .file(&shim_src)
                 .out_dir(&build_dir)
                 .compile("luauwasishim");
 
-            extra_link_dirs.push(sysroot.join("lib/wasm32-wasip1/eh"));
-            extra_link_dirs.push(sysroot.join("lib/wasm32-wasip1"));
+            extra_link_dirs.push(sysroot.join("lib").join(wasi_target).join("eh"));
+            extra_link_dirs.push(sysroot.join("lib").join(wasi_target));
             if let Ok(entries) = fs::read_dir(sdk.join("lib/clang")) {
                 for entry in entries.flatten() {
-                    let rt = entry.path().join("lib/wasm32-unknown-wasip1");
+                    let rt = entry.path().join("lib").join(wasi_target.replace("wasm32-", "wasm32-unknown-"));
                     if rt.is_dir() {
                         extra_link_dirs.push(rt);
                         break;

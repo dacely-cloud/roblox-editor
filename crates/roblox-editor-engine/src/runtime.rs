@@ -46,6 +46,9 @@ mod actor_datatype;
 mod actor_invoke;
 #[path = "actor_crew.rs"]
 mod actor_crew;
+/// The player's page starts the workers its Actors run in (web/preview/worker.js).
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+pub use actor_crew::{expect as expect_actor_workers, serve as serve_actors};
 #[path = "actor_scheduler.rs"]
 mod actor_scheduler;
 

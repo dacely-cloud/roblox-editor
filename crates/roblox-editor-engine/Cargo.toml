@@ -63,6 +63,11 @@ tungstenite = { version = "0.30", features = ["rustls-tls-native-roots", "rustls
 [target.'cfg(target_os = "ios")'.dependencies]
 tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 
+# egui's locks sleep only with this feature in a wasm build with atomics
+# (scripts/build-nexa-preview.sh); without it the first contended one aborts.
+[target.'cfg(all(target_arch = "wasm32", target_feature = "atomics"))'.dependencies]
+parking_lot_core = { version = "0.9", features = ["nightly"] }
+
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 chrono = { version = "0.4.35", default-features = false, features = ["clock", "wasmbind"] }
 mlua = { version = "0.12", features = ["luau"] }

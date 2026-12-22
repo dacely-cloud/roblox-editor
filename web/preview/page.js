@@ -305,6 +305,59 @@ function drawsSafelyInWorkers(nav) {
   return !/^Apple/.test(nav.vendor);
 }
 
+// How many workers join the simulation's own for the Actors' parallel phases.
+// The renderer and this page keep a core each. Each worker costs a Luau VM a side.
+const CREW_HANDS = 7;
+function crewHands() {
+  return Math.min(CREW_HANDS, (navigator.hardwareConcurrency ?? 1) - 3);
+}
+
+// Starts the simulation of a place with Actors in the player's build that
+// shares its memory between workers. Resolves to the bridge's port and `stop`,
+// or to null where it cannot start: the ordinary simulation takes the place.
+// The page starts every worker itself, because one that fails must be heard
+// while the simulation waits for it.
+async function openCrew(file, lost) {
+  const workers = [];
+  let source;
+  function stop() {
+    for (const worker of workers) worker.terminate();
+    URL.revokeObjectURL(source);
+  }
+  try {
+    const packed = await file();
+    if (!packed) return null;
+    const start = 4 + new DataView(await packed.slice(0, 4).arrayBuffer()).getUint32(0, true);
+    const glue = classicGlue(await new Response(
+      packed.slice(4, start).stream().pipeThrough(new DecompressionStream('gzip'))).text());
+    if (!glue) return null;
+    source = URL.createObjectURL(new Blob([crewWorkerScript(glue)], {type: 'text/javascript'}));
+    const {port1, port2} = new MessageChannel();
+    const {promise, resolve, reject} = Promise.withResolvers();
+    let failed = reject;
+    function startWorker(name, data, transfer) {
+      const worker = new Worker(source, {name});
+      worker.onerror = event => {
+        event.preventDefault();
+        failed(event);
+      };
+      worker.postMessage(data, transfer);
+      workers.push(worker);
+      return worker;
+    }
+    const hands = crewHands();
+    startWorker('preview-simulation', {wasm: packed.slice(start), hands, port: port2}, [port2])
+      .onmessage = ({data}) => resolve(data);
+    const shared = await promise;
+    failed = lost;
+    for (let i = 0; i < hands; ++i) startWorker('preview-actors', shared, []);
+    return {port: port1, stop};
+  } catch {
+    stop();
+    return null;
+  }
+}
+
 // Starts the player in a worker, or resolves to null when this browser cannot.
 // A blob worker in an opaque frame is no secure context and so has no WebGPU. A
 // data worker does, where the embedding page's policy allows one.
@@ -341,7 +394,7 @@ function scheduleFrames(draw, signal, failed) {
 }
 
 // One attempt at backgroundPlayer. `on` hears what the game reports.
-function workerPlayer(canvas, {script, inline, wasm, decoder, decoders, desktop, touch, audio, on}) {
+function workerPlayer(canvas, {script, inline, wasm, decoder, decoders, desktop, touch, audio, crew, on}) {
   if (!script || !drawsSafelyInWorkers(navigator) || typeof Worker !== 'function' || typeof canvas.transferControlToOffscreen !== 'function') return null;
   const {promise, resolve} = Promise.withResolvers();
   const calls = new Map();
@@ -364,6 +417,7 @@ function workerPlayer(canvas, {script, inline, wasm, decoder, decoders, desktop,
     ended.abort();
     typing?.field.remove();
     worker.terminate();
+    stopCrew?.();
     URL.revokeObjectURL(source);
   }
   function giveUp() {
@@ -387,7 +441,7 @@ function workerPlayer(canvas, {script, inline, wasm, decoder, decoders, desktop,
   async function start() {
     const surface = canvas.transferControlToOffscreen();
     const renderer = await call('start', {
-      canvas: surface, wasm, decoder, decoders, desktop, touch, search: location.search,
+      canvas: surface, wasm, decoder, decoders, desktop, touch, search: location.search, crew: !!crew,
     }, [surface]);
     started = true;
     scheduleFrames(time => call('frame', {time}), ended.signal, broke);
@@ -412,8 +466,15 @@ function workerPlayer(canvas, {script, inline, wasm, decoder, decoders, desktop,
       destroy: close,
     };
   }
+  async function startCrew() {
+    const opened = await openCrew(crew, broke);
+    if (ended.signal.aborted) return opened?.stop();
+    stopCrew = opened?.stop;
+    post({type: 'crew', port: opened?.port}, opened ? [opened.port] : []);
+  }
   const relay = playRelayed(audio, post);
   let typing;
+  let stopCrew;
   worker.onerror = broke;
   worker.onmessageerror = broke;
   worker.onmessage = ({data}) => {
@@ -439,6 +500,7 @@ function workerPlayer(canvas, {script, inline, wasm, decoder, decoders, desktop,
         on.gpuLost().then(() => { for (const {done} of calls.values()) done(); });
         break;
       case 'audio': relay(data); break;
+      case 'crew': void startCrew(); break;
       case 'lock': window.__rswSetPointerLock?.(data.on); break;
       case 'cursor': canvas.style.cursor = data.name; break;
       case 'typing': typing?.show(data.place, data.another); break;

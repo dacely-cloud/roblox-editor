@@ -11,6 +11,7 @@
 //! TIMESTAMP_QUERY_INSIDE_ENCODERS. Automatic quality uses the scene's
 //! encoder start and end timestamps in both timing modes.
 
+use crate::own_thread::OwnThread;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -109,7 +110,7 @@ struct State {
     late_resolve: bool,
 }
 
-static STATE: Mutex<Option<State>> = Mutex::new(None);
+static STATE: Mutex<OwnThread<Option<State>>> = Mutex::new(OwnThread::new(None));
 static UNSUPPORTED: OnceLock<()> = OnceLock::new();
 
 fn init(device: &wgpu::Device, queue: &wgpu::Queue) -> Option<State> {
@@ -184,7 +185,7 @@ pub fn begin(device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::Com
     }
     let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
     if g.is_none() {
-        *g = init(device, queue);
+        **g = init(device, queue);
     }
     let Some(st) = g.as_mut() else { return };
     st.last = write(st, encoder);

@@ -787,7 +787,7 @@ impl CloudsGpu {
 
     /// The frame is recorded: what starts mapping the sun cover copied this
     /// frame, to run once that frame is submitted (on the render thread).
-    pub fn after_submit(&mut self) -> Option<Box<dyn FnOnce() + Send>> {
+    pub fn after_submit(&mut self) -> Option<crate::GpuJob> {
         self.active = false;
         if self.readback != 1 {
             return None;
