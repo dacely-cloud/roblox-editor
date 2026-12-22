@@ -118,9 +118,9 @@ function fromParent(event, origin) {
   return event.source === window.parent && event.origin === origin && event.data?.channel === channel;
 }
 
-// On software WebGL a separate simulation can replace the render document during
-// the first asynchronous mesh uploads and leave only the avatar and sky. Keep
-// simulation and drawing together there. Mesh and image decoding still use workers.
+// Software WebGL draws on the CPU, so a separate simulation competes with it for
+// cores: on a busy machine frames took 147 to 195 ms with one and 127 to 134 ms
+// without. Mesh and image decoding still use workers.
 function softwareAdapter(name, cpu) {
   return cpu === true || (typeof name === 'string' && /swiftshader|llvmpipe|softpipe|swrast|software|basic render|\bwarp\b|lavapipe|\bcpu\b/i.test(name));
 }
