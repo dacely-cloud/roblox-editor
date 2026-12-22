@@ -535,10 +535,6 @@ not implemented.
 - A `VelocityMotor` on a `Hole` (a `MotorFeature` in a part) does nothing here. Studio's
   capture only covers one without a Hole, which does nothing there either. All three classes
   are deprecated, and how a feature places its axis has no reference yet.
-- `ControllerPartSensor` in Ladder mode reads `LadderSearchOffset` as the height of its scan
-  and never reads `LadderSearchHeight`. The docs' region runs from `-LadderSearchOffset` up to
-  `LadderSearchHeight - LadderSearchOffset`. The defaults (5 and 6) give today's fixed top.
-  It needs a top parameter on `Physics::ladder_hit_scaled` and the read in `play_humanoid.rs`.
 
 ### UIBlur (Studio 0.750)
 

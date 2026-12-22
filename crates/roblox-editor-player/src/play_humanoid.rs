@@ -1389,16 +1389,15 @@ impl Game {
                         let reach = if search_dist > 0.0 {
                             search_dist
                         } else {
-                            (if shape.r6 { mech::CLIMB_REACH } else { mech::CLIMB_REACH_R15 }) * scale
+                            // (how far the Humanoid's own rays go)
+                            (if shape.r6 { mech::CLIMB_REACH } else { mech::CLIMB_REACH_R15 }) * scale * 2.0 * mech::CLIMB_QUERY_DEPTH_FACTOR
                         };
-                        let height = roblox_editor_render::scene::f32_of(self.doc.prop(sensor, "LadderSearchOffset"))
-                            .filter(|v| *v > 0.0)
-                            .unwrap_or(shape.hip + shape.root_size.y * 0.5);
-                        if let Some((part, pt, nrm_v)) =
-                            s.physics.ladder_hit_scaled(&self.doc, root_xf.pos, facing, height, reach, own)
+                        let search = roblox_editor_physics::controller::LadderSearch::of(&self.doc, sensor);
+                        if let Some(roblox_editor_physics::physics::LadderHit { part, point, normal, .. }) =
+                            s.physics.ladder_sensor_hit(root_xf.pos, facing, search, reach, own)
                         {
-                            let cf = Xform { pos: pt, rot: Mat3::IDENTITY }.to_cframe();
-                            let nrm = rbx_dom_weak::types::Vector3::new(nrm_v.x, nrm_v.y, nrm_v.z);
+                            let cf = Xform { pos: point, rot: Mat3::IDENTITY }.to_cframe();
+                            let nrm = rbx_dom_weak::types::Vector3::new(normal.x, normal.y, normal.z);
                             let mat = roblox_editor_render::scene::enum_u32(self.doc.prop(part, "Material")).unwrap_or(256);
                             results.push((sensor, part, cf, nrm, mat));
                         } else {

@@ -7298,11 +7298,40 @@ impl Physics {
         self.ladder_hit_scaled(doc, root, dir, height, reach, own).map(|(_, _, n)| n)
     }
 
-    /// Ladder scan returning `(hit_part, hit_point, hit_normal)` for both the
-    /// legacy Humanoid ladder sensor and `ControllerPartSensor` (`SensorMode.Ladder`).
+    /// Ladder scan returning `(hit_part, hit_point, hit_normal)`: the legacy
+    /// Humanoid's, whose region ends `CLIMB_QUERY_TOP` above the root.
     pub fn ladder_hit_scaled<S: std::hash::BuildHasher>(&self, doc: &Document, root: Vec3, dir: Vec3, height: f32, reach: f32, own: &std::collections::HashSet<Ref, S>) -> Option<(Ref, Vec3, Vec3)> {
-        if height <= mech::CLIMB_BOTTOM_MARGIN || reach <= 0.0 { return None; }
+        let by_collider = &self.by_collider;
+        let not_own = |h: rp::ColliderHandle, _: &rp::Collider| by_collider.get(&h).is_none_or(|r| !own.contains(r)) && !self.link.hides_from(h, by_collider, own);
+        let truss = |r: Ref| doc.class_of(r).is_some_and(|c| c == "TrussPart");
+        self.ladder_scan(root, dir, height, mech::CLIMB_QUERY_TOP, reach, rp::QueryFilter::default().exclude_sensors().predicate(&not_own), &truss)
+            .map(|h| (h.part, h.point, h.normal))
+    }
+
+    /// `ControllerPartSensor` in a ladder mode, as Roblox documents it: the
+    /// Humanoid's ladder detection along the part's forward vector, over the
+    /// heights from `-LadderSearchOffset` to `LadderSearchHeight -
+    /// LadderSearchOffset` from the part, up to `SearchDistance` away. The
+    /// offset is the Humanoid's scan height: it scales the rung spacing.
+    /// The defaults (5 and 6) end at the Humanoid's own top, 1 stud up.
+    pub fn ladder_sensor_hit<S: std::hash::BuildHasher>(&self, root: Vec3, dir: Vec3, search: crate::controller::LadderSearch, distance: f32, own: &std::collections::HashSet<Ref, S>) -> Option<LadderHit> {
+        let by_collider = &self.by_collider;
+        let not_own = |h: rp::ColliderHandle, _: &rp::Collider| by_collider.get(&h).is_none_or(|r| !own.contains(r)) && !self.link.hides_from(h, by_collider, own);
+        self.ladder_sensor_scan(root, dir, search, distance, rp::QueryFilter::default().exclude_sensors().predicate(&not_own))
+    }
+
+    fn ladder_sensor_scan(&self, root: Vec3, dir: Vec3, search: crate::controller::LadderSearch, distance: f32, filter: rp::QueryFilter) -> Option<LadderHit> {
+        // (the scan's rays are this much longer than its reach)
+        let reach = distance / (2.0 * mech::CLIMB_QUERY_DEPTH_FACTOR);
+        self.ladder_scan(root, dir, search.offset, search.height - search.offset, reach, filter, &|r| self.truss_parts.contains(&r))
+    }
+
+    /// FindLadder over a region from `height` (less the bottom margin) below
+    /// `root` to `top` above it.
+    #[allow(clippy::too_many_arguments)]
+    fn ladder_scan(&self, root: Vec3, dir: Vec3, height: f32, top: f32, reach: f32, filter: rp::QueryFilter, truss: &dyn Fn(Ref) -> bool) -> Option<LadderHit> {
         let max_drop = height - mech::CLIMB_BOTTOM_MARGIN;
+        if max_drop <= 0.0 || reach <= 0.0 || top <= -max_drop { return None; }
         let by_collider = &self.by_collider;
         let look = dir.normalize_or_zero();
         // Studio broad query: a world box reach × 0.75 (Studio)
@@ -7315,10 +7344,9 @@ impl Physics {
         let r = reach * mech::CLIMB_QUERY_DEPTH_FACTOR;
         let centre = root + look * r;
         let lo = Vec3::new(centre.x - r, root.y - max_drop, centre.z - r);
-        let hi = Vec3::new(centre.x + r, root.y + mech::CLIMB_QUERY_TOP, centre.z + r);
+        let hi = Vec3::new(centre.x + r, root.y + top, centre.z + r);
         let candidates: HashSet<rp::ColliderHandle> = {
-            let not_own = |h: rp::ColliderHandle, _: &rp::Collider| by_collider.get(&h).is_none_or(|r| !own.contains(r)) && !self.link.hides_from(h, by_collider, own);
-            let qp = self.world.query_pipeline_with_filter(rp::QueryFilter::default().exclude_sensors().predicate(&not_own));
+            let qp = self.world.query_pipeline_with_filter(filter);
             qp.intersect_aabb_conservative(rp::Aabb::new(rv(lo), rv(hi)))
                 .filter(|(_, co)| {
                     let b = co.compute_aabb();
@@ -7341,25 +7369,30 @@ impl Physics {
         let mut normal = -dir.normalize_or_zero();
         let mut hit_part: Option<Ref> = None;
         let mut hit_point = root;
+        let mut hit_collider = None;
         let mut gap = None;
         let mut gap_size = 0.0;
         let mut second = false;
-        let samples = (max_drop / step) as usize + mech::CLIMB_SCAN_EXTRA_SAMPLES;
+        // Studio's samples for the Humanoid's own top; a sensor's other top
+        // moves the last one by as much.
+        let samples = ((max_drop / step) as i32 + mech::CLIMB_SCAN_EXTRA_SAMPLES as i32
+            + ((top - mech::CLIMB_QUERY_TOP) / step).ceil() as i32).max(2);
         for sample in 1..samples {
             let y = sample as f32 * step;
             let orig = root + Vec3::Y * (y - drop);
             let ray = rp::Ray::new(rv(orig), rv(look));
             let contact = qp.cast_ray_and_get_normal(&ray, reach * 2.0 * mech::CLIMB_QUERY_DEPTH_FACTOR, true);
             let hit = contact.and_then(|(h, _)| self.by_collider.get(&h).copied());
-            if let Some((_, h)) = contact {
+            if let Some((collider, h)) = contact {
                 normal = gv(h.normal);
                 if let Some(pr) = hit {
                     hit_part = Some(pr);
+                    hit_collider = Some(collider);
                     hit_point = orig + look * h.time_of_impact;
                 }
             }
-            if let Some(pr) = hit.filter(|r| doc.class_of(*r).is_some_and(|c| c == "TrussPart")) {
-                return Some((pr, hit_point, normal));
+            if let Some(part) = hit.filter(|r| truss(*r)) {
+                return hit_collider.map(|collider| LadderHit { part, collider, point: hit_point, normal });
             }
             if hit.is_some() {
                 if first.is_none() { first = Some(y); }
@@ -7371,7 +7404,8 @@ impl Physics {
         }
         first.filter(|f| *f < limit && gap_size > 0.0 && gap_size < limit
             && (second || *f > limit / mech::CLIMB_SINGLE_RUNG_DIVISOR))
-            .and_then(|_| hit_part.map(|pr| (pr, hit_point, normal)))
+            .and_then(|_| hit_part.zip(hit_collider))
+            .map(|(part, collider)| LadderHit { part, collider, point: hit_point, normal })
     }
 
 }
@@ -7382,6 +7416,23 @@ impl Physics {
 /// its bottom is the root's, so anything lower than the hip passes under
 /// it and the floor rays lift the character over it), and how
 /// far the root sits above `CharBody::pos`.
+impl crate::controller::LadderSearch {
+    /// The sensor's values: 6 and 5 unless set, never negative (Roblox's docs).
+    pub fn of(doc: &Document, sensor: Ref) -> Self {
+        let read = |name, default| num(doc, sensor, name, default).max(0.0);
+        Self { height: read("LadderSearchHeight", 6.0), offset: read("LadderSearchOffset", 5.0) }
+    }
+}
+
+/// What a ladder scan found (`Physics::ladder_scan`).
+#[derive(Debug, Clone, Copy)]
+pub struct LadderHit {
+    pub part: Ref,
+    pub collider: rp::ColliderHandle,
+    pub point: Vec3,
+    pub normal: Vec3,
+}
+
 impl Physics {
     fn is_prediction(&self) -> bool {
         self.root.is_none() && matches!(self.journal, JournalSource::Cursor { .. })
@@ -7786,7 +7837,8 @@ impl Physics {
             let kind = match class.as_str() {
                 "ControllerPartSensor" => crate::controller::SensorKind::Part {
                     search_distance: num(doc, s, "SearchDistance", 2.0).max(0.0),
-                    ladder: matches!(enum_u32(doc.prop(s, "SensorMode")), Some(1 | 3)),
+                    ladder: matches!(enum_u32(doc.prop(s, "SensorMode")), Some(1 | 3))
+                        .then(|| crate::controller::LadderSearch::of(doc, s)),
                 },
                 "BuoyancySensor" => crate::controller::SensorKind::Buoyancy,
                 _ => continue,
@@ -7913,7 +7965,7 @@ impl Physics {
                                 .groups(groups)
                                 .predicate(&keep),
                         );
-                        let dir = if ladder {
+                        let dir = if ladder.is_some() {
                             let f = -pxf.rot.z_axis;
                             (f - s.up_direction * f.dot(s.up_direction)).normalize_or(Vec3::NEG_Z)
                         } else {
@@ -7927,22 +7979,10 @@ impl Physics {
                             }
                             None
                         };
-                        let best = if ladder {
-                            let mut found = None;
-                            for dy in [0.0f32, -s.part_size.y * 0.35, s.part_size.y * 0.35] {
-                                let o = pxf.pos + s.up_direction * dy;
-                                if let Some((toi, nrm, ch)) = cast(o) {
-                                    let part = self.by_collider.get(&ch).copied();
-                                    let climbable = part.is_some_and(|p| self.truss_parts.contains(&p));
-                                    if climbable || found.is_none() {
-                                        found = Some((o, toi, nrm, ch, part));
-                                        if climbable {
-                                            break;
-                                        }
-                                    }
-                                }
-                            }
-                            found.map(|(o, toi, nrm, ch, part)| (o + dir * toi, nrm, ch, part))
+                        let best = if let Some(search) = ladder {
+                            let filter = rp::QueryFilter::default().exclude_sensors().groups(groups).predicate(&keep);
+                            self.ladder_sensor_scan(pxf.pos, dir, search, search_distance, filter)
+                                .map(|h| (h.point, h.normal, h.collider, Some(h.part)))
                         } else {
                             let sx = s.part_size.x * 0.35;
                             let sz = s.part_size.z * 0.35;
@@ -9109,6 +9149,80 @@ mod tests {
             let (doc, p) = hum_world(vec![truss_box(Vec3::new(0.0, bottom + 1.0, -1.5), Vec3::splat(2.0), 0.0)]);
             assert_eq!(p.ladder_ahead_scaled(&doc, Vec3::Y * 10.0, -Vec3::Z, 3.0, 0.7, &own), found, "bottom {bottom}");
         }
+    }
+
+    /// ControllerPartSensor's region (Roblox's docs): from -LadderSearchOffset
+    /// up to LadderSearchHeight - LadderSearchOffset, SearchDistance ahead.
+    #[test]
+    fn ladder_sensor_searches_the_documented_heights() {
+        use crate::controller::LadderSearch;
+        let own: HashSet<Ref> = HashSet::default();
+        let search = |height, offset| LadderSearch { height, offset };
+        // A 2-stud truss from `bottom`, its face 0.5 ahead of a root at Y 10.
+        let at = |bottom: f32, s: LadderSearch, distance: f32| {
+            let (_, p) = hum_world(vec![truss_box(Vec3::new(0.0, bottom + 1.0, -1.5), Vec3::splat(2.0), 0.0)]);
+            p.ladder_sensor_hit(Vec3::Y * 10.0, -Vec3::Z, s, distance, &own).is_some()
+        };
+        for (height, offset, bottom, found) in [
+            (6.0, 5.0, 10.9, true),
+            (6.0, 5.0, 11.1, false),
+            (10.0, 5.0, 14.8, true),
+            (10.0, 5.0, 15.1, false),
+            (30.0, 5.0, 34.5, true),
+            (3.0, 5.0, 7.9, true),
+            (3.0, 5.0, 8.1, false),
+            // A lower bottom takes the top down with it.
+            (6.0, 3.0, 12.8, true),
+            (6.0, 3.0, 13.1, false),
+            // Nothing between the two bounds.
+            (0.0, 5.0, 4.0, false),
+        ] {
+            assert_eq!(at(bottom, search(height, offset), 1.0), found, "height {height} offset {offset} bottom {bottom}");
+        }
+        assert!(!at(10.0, search(6.0, 5.0), 0.4) && at(10.0, search(6.0, 5.0), 0.6), "SearchDistance");
+        // The defaults find what the Humanoid's scan finds, wherever it stands.
+        for lane in ["truss", "rungs", "rungs+platform", "rung2.6", "table2to3", "shelf1to3", "block4"] {
+            let (doc, p) = hum_world(ledge_lane(lane));
+            for k in 0..60 {
+                let root = Vec3::new(0.0, 1.0 + k as f32 * 0.25, -5.5);
+                let hum = p.ladder_hit_scaled(&doc, root, -Vec3::Z, 5.0, 0.7, &own).map(|h| h.0);
+                let sensor = p.ladder_sensor_hit(root, -Vec3::Z, search(6.0, 5.0), 1.05, &own).map(|h| h.part);
+                assert_eq!(hum, sensor, "{lane} at {root}");
+            }
+        }
+    }
+
+    /// The physics worker's sensor reads both properties, and a plain wall is
+    /// no ladder ("the same ladder detection logic used by a Humanoid").
+    #[test]
+    fn controller_ladder_sensor_reads_its_search_heights() {
+        let sense = |ladder: InstanceBuilder, props: &[(&str, f32)]| {
+            let mut doc = Document::new_place();
+            let ws = doc.workspace().unwrap();
+            let ladder = doc.dom.insert(ws, ladder);
+            let root = doc.dom.insert(ws, part("Root", Vec3::new(0.0, 10.0, 0.0), true).with_property("Size", Vector3::new(2.0, 2.0, 1.0)));
+            let mut b = InstanceBuilder::new("ControllerPartSensor")
+                .with_property("SensorMode", Variant::Enum(rbx_dom_weak::types::Enum::from_u32(1)))
+                .with_property("SearchDistance", 1.5f32);
+            for (k, v) in props {
+                b = b.with_property(*k, *v);
+            }
+            let sensor = doc.dom.insert(root, b);
+            doc.mark_all();
+            let mut p = Physics::new(&mut doc);
+            p.sync(&mut doc);
+            p.step(&mut doc, 1.0 / 60.0);
+            match live::with_stats(doc.id, |s| s.sensors.get(&sensor).copied()).flatten() {
+                Some(live::SensorOut::Part { sensed_part, .. }) => sensed_part == Some(ladder),
+                other => panic!("{other:?}"),
+            }
+        };
+        let high = || truss_box(Vec3::new(0.0, 15.0, -2.0), Vec3::splat(2.0), 0.0);
+        assert!(!sense(high(), &[]), "4 studs up is over the default top");
+        assert!(sense(high(), &[("LadderSearchHeight", 10.0)]));
+        assert!(!sense(high(), &[("LadderSearchHeight", 10.0), ("LadderSearchOffset", 8.0)]));
+        let wall = part("Wall", Vec3::new(0.0, 10.0, -2.0), true).with_property("Size", Vector3::new(10.0, 40.0, 2.0));
+        assert!(!sense(wall, &[]), "a wall is not a ladder");
     }
 
     /// The ledge probe place's lanes (own hidden Studio, ledge-r6.rbxlx and

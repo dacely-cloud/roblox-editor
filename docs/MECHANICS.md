@@ -865,6 +865,15 @@ The controller's character never tips,   so roblox-editor leaves GettingUp on th
 - ClimbSensorUseLookAsNormal (registered Studio, value Studio;
   `game:GetFastFlag` → true) is read only in Studio (Studio): the ControllerManager sensor replaces its
   normal with the look. The classic Humanoid keeps the ray's hit normal.
+- ControllerPartSensor in a ladder mode (Roblox's class reference,
+  2026-12-22): the same scan along the part's forward vector, over
+  [-LadderSearchOffset, LadderSearchHeight - LadderSearchOffset] from the
+  part (6 and 5 unless set, never negative), SearchDistance ahead. The
+  offset takes the Humanoid's hip + half root as the scan's height, which
+  scales the rung spacing. The defaults end 1 stud up, where the Humanoid's
+  query box ends (`CLIMB_QUERY_TOP`). Estimates: the samples' number for
+  another top (as many more as reach it), and that the docs' bottom keeps
+  the Humanoid's `CLIMB_BOTTOM_MARGIN`. Not measured in Studio.
 - When FindLadder runs (Studio): only if the state's row of the
   transition table Studio (0x4c per state, 18 = none) has a ladder
   entry and Climbing is enabled — Running (found → Climbing), Freefall

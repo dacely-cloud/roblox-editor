@@ -93,6 +93,9 @@ SCRIPT_SECURITY = {"None", "LocalUserSecurity", "RobloxScriptSecurity"}
 # the Detail & Warp textures a new ParticleEmitter reads (REE
 # particle_detail_warp, Studio 0.749 with its beta; the dump has no value).
 KNOWN_DEFAULTS = {
+    # Roblox's class reference (ControllerPartSensor)
+    ("ControllerPartSensor", "LadderSearchHeight"): "6",
+    ("ControllerPartSensor", "LadderSearchOffset"): "5",
     ("AvatarAccessoryRules", "EnableSpawnEffects"): "true",
     ("ForceField", "Visible"): "true",
     ("UIBlur", "Color"): "Color3.new(1, 1, 1)",

@@ -159,10 +159,18 @@ pub struct ManagerCfg {
     pub impulse_applied: bool,
 }
 
+/// `ControllerPartSensor.LadderSearchHeight` and `LadderSearchOffset`, studs.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LadderSearch {
+    pub height: f32,
+    pub offset: f32,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub enum SensorKind {
-    /// `ControllerPartSensor` (`SensorMode`: Floor = 0, Ladder = 1).
-    Part { search_distance: f32, ladder: bool },
+    /// `ControllerPartSensor` (`SensorMode`: Floor = 0, Ladder = 1); `ladder`
+    /// is the region a ladder mode searches.
+    Part { search_distance: f32, ladder: Option<LadderSearch> },
     /// `BuoyancySensor`.
     Buoyancy,
 }
