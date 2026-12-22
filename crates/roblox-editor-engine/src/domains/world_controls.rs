@@ -597,6 +597,7 @@ fn skateboards(lua: &Lua) -> mlua::Result<()> {
                     ax.push("Steer");
                 }
                 let sticky = matches!(d.prop(b, "StickyWheels"), Some(Variant::Bool(true)));
+                let gravity = d.workspace().map_or(196.2, |ws| f32p(d, ws, "Gravity", 196.2)).abs();
                 let anchored = matches!(d.prop(b, "Anchored"), Some(Variant::Bool(true)));
                 let vel = w.velocities.get(&b).copied().unwrap_or(Vec3::ZERO);
                 let fwd_speed = vel.dot(fwd);
@@ -630,9 +631,11 @@ fn skateboards(lua: &Lua) -> mlua::Result<()> {
                         let delta_v = (target_fwd - fwd_speed).clamp(-ACCEL * dt, ACCEL * dt);
                         new_vel += fwd * delta_v;
                     }
-                    if sticky && !airborne {
-                        // Gentle downward adhesion along board -Y when StickyWheels is enabled.
-                        new_vel -= bx.rot.y_axis * (12.0 * dt);
+                    if sticky && !airborne && throttle == 0 {
+                        // StickyWheels: the wheels don't roll without input, so the board
+                        // slides on them, slowed by a plastic part's friction.
+                        let grip = roblox_editor_core::mech::PhysicalProperties::for_material("Plastic").friction * gravity * dt;
+                        new_vel -= fwd * fwd_speed.clamp(-grip, grip);
                     }
                     if (new_vel - vel).length_squared() > 1e-6 {
                         w.velocity_requests.push((b, new_vel));
@@ -1048,6 +1051,36 @@ print("extents-pass")
         rt.step(1.0 / 60.0);
         let out = rt.leave().output;
         assert!(out.iter().any(|(_, t)| t.contains("extents-pass")), "{out:?}");
+    }
+
+    /// StickyWheels: "If true, wheels won't roll without user input" (Creator docs). The
+    /// board is slowed along its own direction only, and not while it is driven.
+    #[test]
+    fn sticky_wheels_stop_a_board_nobody_drives() {
+        for (sticky, throttle, want) in [(true, 0.0f32, 10.0 - 0.3 * 196.2 / 60.0), (false, 0.0, 10.0), (true, 1.0, 10.0 + 36.0 / 60.0)] {
+            let mut d = doc::Document::new_place();
+            let ws = d.workspace().unwrap();
+            let board = d.dom.insert(ws, InstanceBuilder::new("SkateboardPlatform")
+                .with_property("StickyWheels", sticky).with_property("Throttle", throttle));
+            let humanoid = d.dom.insert(ws, InstanceBuilder::new("Humanoid")
+                .with_property("Health", 100.0f32).with_property("PlatformStand", true));
+            let id = d.id;
+            let rt = Runtime::new().unwrap();
+            let mut w = World::new(d, RunMode::Run);
+            w.side = Side::Server;
+            // Forward is -Z; 2 studs/s of it are sideways.
+            w.velocities.insert(board, Vec3::new(2.0, 0.0, -10.0));
+            rt.enter(w);
+            rt.bind_globals().unwrap();
+            let mut mount = BoardMount { humanoid, controller: Some(board), weld: None, throttle: 0, steer: 0, move_state: 0 };
+            mount.throttle = throttle as i32;
+            BOARDS.with(|m| m.borrow_mut().insert((id, board), mount));
+            skateboards(&rt.lua).unwrap();
+            BOARDS.with(|m| m.borrow_mut().clear());
+            let w = rt.leave();
+            let v = w.velocity_requests.iter().find(|(r, _)| *r == board).map_or(Vec3::new(2.0, 0.0, -10.0), |(_, v)| *v);
+            assert!((-v.z - want).abs() < 1e-3 && v.x == 2.0 && v.y == 0.0, "sticky {sticky}, throttle {throttle}: {v:?}, want {want}");
+        }
     }
 
     #[test]
