@@ -20,6 +20,7 @@ mod play_link;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod play_teleport;
 pub mod touch;
+pub mod play_control;
 mod play_worker;
 #[cfg(not(target_arch = "wasm32"))]
 mod gamepad;

@@ -1,0 +1,939 @@
+-- Reads the running game for an outside caller and turns one request ("move to the
+-- shop") into the keys and clicks a person would use. It runs as an ordinary client
+-- script and changes nothing in the game itself: every act is a coroutine that yields
+-- the input to hold for the next frame, and the player feeds that through its keyboard
+-- and pointer. play_control.rs loads this once per client and calls the functions.
+local prefix = ...
+
+local Players = game:GetService("Players")
+local HttpService = game:GetService("HttpService")
+local GuiService = game:GetService("GuiService")
+local PathfindingService = game:GetService("PathfindingService")
+local player = Players.LocalPlayer
+
+local MAX_ITEMS = 80
+local MAX_VISITED = 6000
+local FULL_CIRCLE = 2 * math.pi
+
+---------------------------------------------------------------- names and refs
+
+local refs = setmetatable({}, { __mode = "k" })
+local byRef = setmetatable({}, { __mode = "v" })
+local count = 0
+
+local function refOf(thing)
+	local ref = refs[thing]
+	if not ref then
+		count += 1
+		ref = prefix .. "-" .. count
+		refs[thing] = ref
+		byRef[ref] = thing
+	end
+	return ref
+end
+
+local function clean(text, limit)
+	text = string.gsub(tostring(text), "<[^<>]->", "")
+	text = string.gsub(text, "%s+", " ")
+	text = string.match(text, "^%s*(.-)%s*$")
+	if utf8.len(text) == nil then return "" end
+	if utf8.len(text) > limit then text = string.sub(text, 1, utf8.offset(text, limit) - 1) .. "…" end
+	return text
+end
+
+-- Text fields a caller may never see or fill in.
+local function private(box)
+	local words = string.lower(box.Name .. " " .. box.PlaceholderText)
+	for _, word in { "password", "passcode", "code", "pin", "card", "cvv", "cvc", "secret", "token", "key" } do
+		if string.find(words, "%f[%a]" .. word .. "s?%f[%A]") or string.find(words, "pass" .. word, 1, true) then return true end
+	end
+	return string.find(words, "password", 1, true) ~= nil
+end
+
+---------------------------------------------------------------- character and camera
+
+local function body()
+	local character = player.Character
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	local root = humanoid and humanoid.RootPart
+	if root and humanoid.Health > 0 then return root, humanoid, character end
+	return nil
+end
+
+local function flat(v)
+	return Vector3.new(v.X, 0, v.Z)
+end
+
+-- Radians to turn right from the camera's heading to `direction`.
+local function bearing(direction)
+	local camera = workspace.CurrentCamera
+	local look, right = flat(camera.CFrame.LookVector), flat(camera.CFrame.RightVector)
+	return math.atan2(direction:Dot(right), direction:Dot(look))
+end
+
+local function bounds(thing)
+	if thing:IsA("Model") then return thing:GetBoundingBox() end
+	if thing:IsA("Attachment") then return thing.WorldCFrame, Vector3.zero end
+	if thing:IsA("BasePart") then return thing.CFrame, thing.Size end
+	local handle = thing:IsA("Tool") and thing:FindFirstChild("Handle")
+	if handle then return handle.CFrame, handle.Size end
+	if thing.Parent and thing.Parent ~= game then
+		if thing:IsA("ProximityPrompt") or thing:IsA("ClickDetector") then return bounds(thing.Parent) end
+	end
+	return nil
+end
+
+-- The point of a thing's box nearest to `from`, and the top of the box above its middle.
+local function nearest(thing, from)
+	local frame, size = bounds(thing)
+	if not frame then return nil end
+	local at, half = frame:PointToObjectSpace(from), size / 2
+	return frame:PointToWorldSpace(Vector3.new(
+		math.clamp(at.X, -half.X, half.X), math.clamp(at.Y, -half.Y, half.Y), math.clamp(at.Z, -half.Z, half.Z)))
+end
+
+local function extent(frame, size)
+	local x, y, z = frame.XVector * size.X, frame.YVector * size.Y, frame.ZVector * size.Z
+	return Vector3.new(math.abs(x.X) + math.abs(y.X) + math.abs(z.X),
+		math.abs(x.Y) + math.abs(y.Y) + math.abs(z.Y), math.abs(x.Z) + math.abs(y.Z) + math.abs(z.Z))
+end
+
+local function feet(root, humanoid)
+	return root.Position.Y - root.Size.Y / 2 - math.max(humanoid.HipHeight, humanoid.RigType == Enum.HumanoidRigType.R6 and 2 or 0)
+end
+
+local generic = { Part = true, MeshPart = true, UnionOperation = true, Union = true, WedgePart = true, Wedge = true,
+	CornerWedgePart = true, TrussPart = true, Truss = true, Model = true, SpawnLocation = false, Handle = true }
+
+local function nameOf(thing)
+	if thing:IsA("ProximityPrompt") then
+		local owner = thing.ObjectText ~= "" and thing.ObjectText or (thing.Parent and nameOf(thing.Parent.ClassName == "Attachment" and thing.Parent.Parent or thing.Parent) or "")
+		return clean(thing.ActionText .. " " .. owner, 100)
+	end
+	if thing:IsA("ClickDetector") then return thing.Parent and nameOf(thing.Parent) or "clickable" end
+	if thing:IsA("BasePart") then
+		local color = string.lower(thing.BrickColor.Name)
+		if generic[thing.Name] then return color .. " " .. string.lower(thing.Name) end
+	end
+	return clean(thing.Name, 100)
+end
+
+---------------------------------------------------------------- the interface on screen
+
+local function shown(object)
+	if object.AbsoluteSize.X < 2 or object.AbsoluteSize.Y < 2 then return false end
+	local at = object
+	while at and at:IsA("GuiObject") do
+		if not at.Visible then return false end
+		if at:IsA("CanvasGroup") and at.GroupTransparency >= 0.98 then return false end
+		at = at.Parent
+	end
+	while at and not at:IsA("LayerCollector") do at = at.Parent end
+	return at ~= nil and at:IsA("ScreenGui") and at.Enabled
+end
+
+-- The part of an element inside the view and every clipping ancestor, and the
+-- scrolling frame that hides it when nothing is left.
+local function visibleBox(object)
+	local inset = GuiService:GetGuiInset()
+	local view = workspace.CurrentCamera.ViewportSize
+	local low, high = object.AbsolutePosition, object.AbsolutePosition + object.AbsoluteSize
+	local scroller
+	low, high = low:Max(-inset), high:Min(view - inset)
+	local at = object.Parent
+	while at and at:IsA("GuiObject") do
+		if at.ClipsDescendants or at:IsA("ScrollingFrame") then
+			low, high = low:Max(at.AbsolutePosition), high:Min(at.AbsolutePosition + at.AbsoluteSize)
+			if at:IsA("ScrollingFrame") and not scroller then scroller = at end
+		end
+		at = at.Parent
+	end
+	if high.X - low.X < 2 or high.Y - low.Y < 2 then return nil, nil, scroller end
+	return low, high, scroller
+end
+
+local function labelOf(object)
+	if (object:IsA("TextButton") or object:IsA("TextLabel") or object:IsA("TextBox")) and clean(object.Text, 80) ~= "" then return clean(object.Text, 80) end
+	local texts = {}
+	for _, child in object:GetDescendants() do
+		if child:IsA("TextLabel") and child.Visible and clean(child.Text, 60) ~= "" then
+			table.insert(texts, clean(child.Text, 60))
+			if #texts == 3 then break end
+		end
+	end
+	return if #texts > 0 then clean(table.concat(texts, ", "), 80) else clean(object.Name, 80)
+end
+
+local function interface()
+	local buttons, texts, visited = {}, {}, 0
+	local gui = player:FindFirstChildOfClass("PlayerGui")
+	if not gui then return buttons, texts end
+	local function visit(object, inside)
+		visited += 1
+		if visited > MAX_VISITED then return end
+		if object:IsA("GuiObject") then
+			if not object.Visible then return end
+			if object:IsA("GuiButton") then
+				if shown(object) then
+					local low, _, scroller = visibleBox(object)
+					if low or scroller then
+						table.insert(buttons, { ref = refOf(object), role = "button", name = labelOf(object),
+							state = if not object.Active and not object.AutoButtonColor and not object.Interactable then "disabled" elseif not low then "scrolled out of view" else nil })
+					end
+				end
+				inside = true
+			elseif object:IsA("TextBox") then
+				if shown(object) and visibleBox(object) and not private(object) then
+					table.insert(buttons, { ref = refOf(object), role = "textbox",
+						name = clean(object.PlaceholderText ~= "" and object.PlaceholderText or object.Name, 80), value = clean(object.Text, 200) })
+				end
+			elseif object:IsA("TextLabel") and not inside and object.TextTransparency < 0.95 then
+				local text = clean(object.Text, 110)
+				if text ~= "" and shown(object) and visibleBox(object) then
+					table.insert(texts, { ref = refOf(object), role = "text", name = text, size = object.AbsoluteSize.Y })
+				end
+			end
+		end
+		for _, child in object:GetChildren() do visit(child, inside) end
+	end
+	for _, screen in gui:GetChildren() do
+		if screen:IsA("ScreenGui") and screen.Enabled and screen.Name ~= "ProximityPrompts" and screen.Name ~= "TouchGui" then visit(screen, false) end
+	end
+	table.sort(texts, function(a, b) return a.size > b.size end)
+	for _, text in texts do text.size = nil end
+	return buttons, texts
+end
+
+---------------------------------------------------------------- the world around the player
+
+local function side(direction)
+	local degrees = math.deg(bearing(direction))
+	if math.abs(degrees) < 30 then return "ahead" end
+	if math.abs(degrees) > 150 then return "behind" end
+	return if degrees > 0 then "right" else "left"
+end
+
+local function whereIs(point, from)
+	local away = point - from
+	local words = math.round(away.Magnitude) .. " studs " .. side(flat(away))
+	if math.abs(away.Y) > 6 then words ..= if away.Y > 0 then ", above" else ", below" end
+	return words
+end
+
+local function world(from)
+	local found, visited = {}, 0
+	local function add(thing, role, weight, extra)
+		local point = nearest(thing, from)
+		if not point then return end
+		local distance = (point - from).Magnitude
+		table.insert(found, { thing = thing, role = role, point = point, extra = extra, score = distance * weight })
+	end
+	local function visit(thing, listed)
+		visited += 1
+		if visited > MAX_VISITED or thing == player.Character then return end
+		if thing:IsA("Terrain") or thing:IsA("Camera") then return end
+		if thing:IsA("ProximityPrompt") then
+			if thing.Enabled then add(thing, "interact", 0.3) end
+		elseif thing:IsA("ClickDetector") then
+			if thing.MaxActivationDistance > 0 then add(thing, "click", 0.3) end
+		elseif thing:IsA("Tool") then
+			add(thing, "pickup", 0.3)
+			return
+		elseif thing:IsA("Model") then
+			local owner = Players:GetPlayerFromCharacter(thing)
+			local humanoid = thing:FindFirstChildOfClass("Humanoid")
+			if owner or humanoid then
+				add(thing, if owner then "player" else "character", 0.5, humanoid and `health {math.round(humanoid.Health)}`)
+				listed = true
+			elseif not listed and thing:FindFirstChildWhichIsA("BasePart", true) then
+				local _, size = thing:GetBoundingBox()
+				if math.max(size.X, size.Z) <= 120 then
+					add(thing, "object", if generic[thing.Name] then 2.5 else 1)
+					listed = true
+				end
+			end
+		elseif thing:IsA("BasePart") then
+			-- A part with something to use is already listed by that.
+			local usable = thing:FindFirstChildOfClass("ClickDetector") or thing:FindFirstChildOfClass("ProximityPrompt")
+			if not listed and not usable and thing.Transparency < 1 and thing.Size.Magnitude > 1 then
+				add(thing, if thing:IsA("Seat") or thing:IsA("VehicleSeat") then "seat" else "object", if generic[thing.Name] then 2.5 else 1)
+			end
+		end
+		for _, child in thing:GetChildren() do visit(child, listed) end
+	end
+	for _, child in workspace:GetChildren() do visit(child, false) end
+	table.sort(found, function(a, b) return a.score < b.score end)
+	return found
+end
+
+local function stats()
+	local values = {}
+	local folder = player:FindFirstChild("leaderstats")
+	if folder then
+		for _, value in folder:GetChildren() do
+			if value:IsA("ValueBase") then table.insert(values, { clean(value.Name, 30), clean(value.Value, 30) }) end
+		end
+	end
+	return values
+end
+
+local function tools()
+	local list = {}
+	local character = player.Character
+	local held = character and character:FindFirstChildOfClass("Tool")
+	if held then table.insert(list, held) end
+	local bag = player:FindFirstChildOfClass("Backpack")
+	if bag then
+		for _, tool in bag:GetChildren() do
+			if tool:IsA("Tool") then table.insert(list, tool) end
+		end
+	end
+	return list, held
+end
+
+local function describe()
+	local root, humanoid = body()
+	local parts = {}
+	if root then
+		local p = root.Position
+		table.insert(parts, `health {math.round(humanoid.Health)}/{math.round(humanoid.MaxHealth)}`)
+		table.insert(parts, `at {math.round(p.X)} {math.round(p.Y)} {math.round(p.Z)}`)
+		if humanoid.Sit then table.insert(parts, "sitting")
+		elseif humanoid.FloorMaterial == Enum.Material.Air then table.insert(parts, "in the air") end
+	elseif player.Character and player.Character:FindFirstChildOfClass("Humanoid") then
+		table.insert(parts, "the character is dead and will respawn")
+	else
+		table.insert(parts, "no character")
+	end
+	local list, held = tools()
+	if held then table.insert(parts, "holding " .. clean(held.Name, 40)) end
+	for _, stat in stats() do table.insert(parts, stat[1] .. " " .. stat[2]) end
+	return clean(table.concat(parts, ", "), 700), root, list, held
+end
+
+local function observe()
+	local state, root, bag, held = describe()
+	local items = {}
+	local buttons, texts = interface()
+	for index, button in buttons do
+		if index > 30 then break end
+		table.insert(items, button)
+	end
+	for _, tool in bag do
+		table.insert(items, { ref = refOf(tool), role = "tool", name = clean(tool.Name, 80), state = if tool == held then "in hand" else "in the backpack" })
+	end
+	for index, text in texts do
+		if index > 15 then break end
+		table.insert(items, text)
+	end
+	local camera = workspace.CurrentCamera
+	local from = root and root.Position or camera.CFrame.Position
+	local seen = {}
+	for _, entry in world(from) do
+		if #items >= MAX_ITEMS then break end
+		local name = nameOf(entry.thing)
+		local key = entry.role .. name
+		seen[key] = (seen[key] or 0) + 1
+		if seen[key] <= 3 and name ~= "" then
+			local words = whereIs(entry.point, from)
+			table.insert(items, { ref = refOf(entry.thing), role = entry.role, name = name,
+				state = if entry.extra then words .. ", " .. entry.extra else words })
+		end
+	end
+	local acts = { "press", "type" }
+	if root then for _, act in { "move-to", "jump", "look", "use", "equip" } do table.insert(acts, act) end end
+	return { state = state, items = items, acts = acts }
+end
+
+---------------------------------------------------------------- acts
+
+local function fail(words)
+	error({ words = words }, 0)
+end
+
+-- Holds this input for one frame and returns the seconds that passed.
+local function frame(input)
+	return coroutine.yield(input or {})
+end
+
+local function rest(seconds, input)
+	while seconds > 0 do seconds -= frame(input) end
+end
+
+local function alive()
+	local root, humanoid = body()
+	if not root then fail("The character died or is not in the game.") end
+	return root, humanoid
+end
+
+local COMPASS = { [0] = { "W" }, { "W", "D" }, { "D" }, { "S", "D" }, { "S" }, { "S", "A" }, { "A" }, { "W", "A" } }
+
+-- Camera-relative walking keys towards `direction`. The camera follows with its own
+-- arrow keys, so the person sees where the character goes.
+local function walkKeys(direction, memory)
+	local angle = bearing(direction)
+	local sector = memory.sector
+	if not sector or math.abs((angle - sector * math.pi / 4 + math.pi) % FULL_CIRCLE - math.pi) > math.rad(30) then
+		sector = math.round(angle / (math.pi / 4)) % 8
+		memory.sector = sector
+	end
+	local keys = table.clone(COMPASS[sector])
+	if workspace.CurrentCamera.CameraType ~= Enum.CameraType.Scriptable then
+		if math.abs(angle) > math.rad(40) then memory.turning = true end
+		if math.abs(angle) < math.rad(12) then memory.turning = false end
+		if memory.turning then table.insert(keys, if angle > 0 then "ArrowRight" else "ArrowLeft") end
+	end
+	return keys
+end
+
+local function turnTo(direction, tolerance)
+	if workspace.CurrentCamera.CameraType == Enum.CameraType.Scriptable then return false end
+	local best, idle = math.huge, 0
+	while true do
+		local angle = bearing(direction())
+		if math.abs(angle) <= tolerance then return true end
+		if math.abs(angle) < best - 0.01 then best, idle = math.abs(angle), 0 else idle += 1 end
+		if idle > 40 then return false end
+		-- Close to the target, tap instead of holding, so the view does not swing past it.
+		frame({ keys = { if angle > 0 then "ArrowRight" else "ArrowLeft" } })
+		if math.abs(angle) < 0.35 then frame() frame() end
+	end
+end
+
+local AGENT = { AgentRadius = 2, AgentHeight = 5, AgentCanJump = true, AgentCanClimb = true, WaypointSpacing = 6 }
+
+-- Waypoints from the character to `goal`, or nil. The search runs beside the frames.
+local function route(from, goal)
+	local result, finished
+	task.spawn(function()
+		pcall(function()
+			local path = PathfindingService:CreatePath(AGENT)
+			path:ComputeAsync(from, goal)
+			if path.Status == Enum.PathStatus.Success then result = path:GetWaypoints() end
+		end)
+		finished = true
+	end)
+	while not finished do frame() end
+	return result
+end
+
+local function ground(point, ignore)
+	local rules = RaycastParams.new()
+	rules.FilterType = Enum.RaycastFilterType.Exclude
+	rules.FilterDescendantsInstances = ignore
+	rules.RespectCanCollide = true
+	return workspace:Raycast(point + Vector3.new(0, 4, 0), Vector3.new(0, -60, 0), rules)
+end
+
+-- Steers straight at a point until `there` says so. Returns false once it stops getting closer.
+local function steer(point, there, jump)
+	local memory, best, stuck, hop = {}, math.huge, 0, if jump then 0.2 else 0
+	while true do
+		local root, humanoid = alive()
+		if there(root, humanoid) then return true end
+		local away = flat(point() - root.Position)
+		if away.Magnitude < 0.3 then return false end
+		if away.Magnitude < best - 0.25 then best, stuck = away.Magnitude, 0 end
+		local keys = walkKeys(away, memory)
+		if hop > 0 then table.insert(keys, "Space") end
+		local dt = frame({ keys = keys })
+		stuck += dt
+		hop -= dt
+		-- A step or a low obstacle: try one jump before giving up on this line.
+		if stuck > 0.7 and hop < -1.5 then hop = 0.2 end
+		if stuck > 1.8 then return false end
+	end
+end
+
+-- Follows a route to `goal()`. `arrived` decides when the character is there.
+local function travel(goal, arrived, avoid)
+	for attempt = 1, 5 do
+		local root, humanoid = alive()
+		if arrived(root, humanoid) then return true end
+		local target = goal()
+		local from = root.Position
+		local points = route(from, target)
+		if not points then
+			-- The middle of a thing is often inside it. Look for floor around it.
+			local spots = {}
+			for _, radius in { 4, 9 } do
+				for turn = 0, 7 do
+					local around = Vector3.new(math.cos(turn * math.pi / 4), 0, math.sin(turn * math.pi / 4)) * radius
+					local hit = ground(target + around, { player.Character, avoid })
+					if hit then table.insert(spots, hit.Position + Vector3.new(0, 1, 0)) end
+				end
+			end
+			table.sort(spots, function(a, b) return (a - from).Magnitude < (b - from).Magnitude end)
+			for index, spot in spots do
+				if index > 6 then break end
+				points = route(from, spot)
+				if points then break end
+			end
+		end
+		if not points then return false end
+		local lost = false
+		for index = 2, #points do
+			local waypoint = points[index]
+			local last = index == #points
+			local ok = steer(function() return waypoint.Position end, function(body, being)
+				if arrived(body, being) then return true end
+				local away = flat(waypoint.Position - body.Position).Magnitude
+				return away < (if last then 1 else 2.2) and (waypoint.Action ~= Enum.PathWaypointAction.Jump or being.FloorMaterial ~= Enum.Material.Air)
+			end, waypoint.Action == Enum.PathWaypointAction.Jump)
+			root, humanoid = alive()
+			if arrived(root, humanoid) then return true end
+			-- Left behind by a moving target, or off the route: plan again from here.
+			if not ok or (goal() - target).Magnitude > 5 then lost = true break end
+		end
+		if not lost and arrived(root, humanoid) then return true end
+		if not lost and attempt > 1 then return false end
+	end
+	local root, humanoid = alive()
+	return arrived(root, humanoid)
+end
+
+local function distanceTo(thing, root)
+	local point = nearest(thing, root.Position)
+	return point and (point - root.Position).Magnitude or math.huge
+end
+
+local function reachable(thing)
+	if not bounds(thing) then fail("That is no longer in the game.") end
+end
+
+-- The person's place next to a thing, close enough to touch or use it.
+local function goNear(thing, reach)
+	reachable(thing)
+	local function goal()
+		reachable(thing)
+		local root = alive()
+		local frame, size = bounds(thing)
+		local base = nearest(thing, root.Position)
+		-- Walk to the foot of tall things, and to the middle of wide low ones.
+		local low = frame.Position.Y - extent(frame, size).Y / 2
+		if extent(frame, size).Y < 3 then base = frame.Position end
+		local hit = ground(Vector3.new(base.X, math.max(low, base.Y), base.Z), { player.Character, thing })
+		return hit and hit.Position + Vector3.new(0, 1, 0) or base
+	end
+	local function arrived(root)
+		return distanceTo(thing, root) <= reach
+	end
+	if travel(goal, arrived, thing) then return true end
+	-- The last steps, straight at it.
+	return steer(function() return nearest(thing, alive().Position) end, arrived, false)
+end
+
+local function onTop(thing)
+	return function(root, humanoid)
+		if humanoid.FloorMaterial == Enum.Material.Air then return false end
+		local frame, size = bounds(thing)
+		local span = extent(frame, size)
+		local away = root.Position - frame.Position
+		return math.abs(away.X) <= span.X / 2 + 0.5 and math.abs(away.Z) <= span.Z / 2 + 0.5
+			and math.abs(feet(root, humanoid) - (frame.Position.Y + span.Y / 2)) < 1.6
+	end
+end
+
+-- Runs straight at a platform and jumps at the edge or the obstacle before it.
+local function leapOnto(thing)
+	local there = onTop(thing)
+	local memory, best, stuck, hop = {}, math.huge, 0, 0
+	while true do
+		local root, humanoid = alive()
+		if there(root, humanoid) then return true end
+		local point = nearest(thing, root.Position)
+		local gap = flat(point - root.Position)
+		local away = flat(bounds(thing).Position - root.Position)
+		if away.Magnitude < best - 0.25 then best, stuck = away.Magnitude, 0 end
+		local ahead = root.Position + away.Unit * 2.5
+		local below = ground(ahead - Vector3.new(0, 3, 0), { player.Character })
+		local edge = not below or below.Position.Y < feet(root, humanoid) - 3
+		if hop <= -0.4 and humanoid.FloorMaterial ~= Enum.Material.Air and (edge or gap.Magnitude < 4.5) then hop = 0.25 end
+		local keys = walkKeys(away, memory)
+		if hop > 0 then table.insert(keys, "Space") end
+		local dt = frame({ keys = keys })
+		hop -= dt
+		stuck += dt
+		if stuck > 2.5 then return false end
+	end
+end
+
+---------------------------------------------------------------- pointer
+
+-- Clicks a point of the view, in the pixels of the player's own window.
+local function click(x, y)
+	frame({ point = { x, y } })
+	frame({ point = { x, y } })
+	rest(0.07, { point = { x, y }, button = true })
+	frame({ point = { x, y } })
+	frame({ point = { x, y } })
+end
+
+local function covering(object, x, y)
+	for _, above in player:FindFirstChildOfClass("PlayerGui"):GetGuiObjectsAtPosition(x, y) do
+		if above == object or above:IsDescendantOf(object) then return nil end
+		if above:IsA("GuiButton") or above.Active then return above end
+	end
+	return nil
+end
+
+local function pressOn(object)
+	if not object.Parent or not shown(object) then fail("That is no longer on the screen.") end
+	local tries = 0
+	while true do
+		local low, high, scroller = visibleBox(object)
+		if low then break end
+		if not scroller or tries > 60 then fail("That is outside the visible screen.") end
+		tries += 1
+		local middle = scroller.AbsolutePosition + scroller.AbsoluteSize / 2 + GuiService:GetGuiInset()
+		local below = object.AbsolutePosition.Y > scroller.AbsolutePosition.Y
+		frame({ point = { middle.X, middle.Y }, wheel = if below then -60 else 60 })
+		frame({ point = { middle.X, middle.Y } })
+	end
+	local low, high = visibleBox(object)
+	local inset = GuiService:GetGuiInset()
+	local cover
+	for _, spot in { { 0.5, 0.5 }, { 0.2, 0.5 }, { 0.8, 0.5 }, { 0.5, 0.2 }, { 0.5, 0.8 } } do
+		local at = Vector2.new(low.X + (high.X - low.X) * spot[1], low.Y + (high.Y - low.Y) * spot[2])
+		cover = covering(object, at.X, at.Y)
+		if not cover then
+			click(at.X + inset.X, at.Y + inset.Y)
+			return
+		end
+	end
+	fail(`{labelOf(cover)} is in front of it.`)
+end
+
+---------------------------------------------------------------- what an act changed
+
+local function snapshot()
+	local values, bag = {}, {}
+	for _, stat in stats() do values[stat[1]] = stat[2] end
+	for _, tool in tools() do bag[tool] = tool.Name end
+	local _, humanoid = body()
+	local _, texts = interface()
+	local lines = {}
+	for _, text in texts do lines[text.name] = true end
+	return { values = values, bag = bag, health = humanoid and humanoid.Health or 0, lines = lines }
+end
+
+local function changes(before)
+	local after, words = snapshot(), {}
+	for name, value in after.values do
+		if before.values[name] ~= value then table.insert(words, `{name} went from {before.values[name] or "nothing"} to {value}`) end
+	end
+	for tool, name in after.bag do
+		if not before.bag[tool] then table.insert(words, `got {name}`) end
+	end
+	for tool, name in before.bag do
+		if not after.bag[tool] then table.insert(words, `no longer has {name}`) end
+	end
+	if math.abs(after.health - before.health) >= 1 then
+		table.insert(words, `health went from {math.round(before.health)} to {math.round(after.health)}`)
+	end
+	local fresh = 0
+	for line in after.lines do
+		if not before.lines[line] and fresh < 3 then
+			fresh += 1
+			table.insert(words, `the screen now shows "{line}"`)
+		end
+	end
+	return if #words > 0 then " " .. string.upper(string.sub(words[1], 1, 1)) .. string.sub(table.concat(words, "; "), 2) .. "." else ""
+end
+
+---------------------------------------------------------------- the acts themselves
+
+local acts = {}
+
+local function needThing(action)
+	local thing = action.ref and byRef[action.ref]
+	if not thing or not thing:IsDescendantOf(game) then fail("That is no longer in the game.") end
+	return thing
+end
+
+-- Runs through a thing that reacts to being touched, such as a coin, a pad or a seat.
+local function walkInto(thing)
+	goNear(thing, 3)
+	local function there(root, humanoid)
+		return not thing:IsDescendantOf(workspace) or distanceTo(thing, root) < 1.6 or humanoid.SeatPart == thing
+	end
+	return steer(function() return bounds(thing) and bounds(thing).Position or alive().Position end, there, false)
+end
+
+acts["move-to"] = function(action)
+	alive()
+	if action.to then
+		local goal = Vector3.new(action.to[1], action.to[2], action.to[3])
+		local function arrived(root) return flat(goal - root.Position).Magnitude < 2.5 and math.abs(goal.Y - root.Position.Y) < 8 end
+		if travel(function() return goal end, arrived) then return "Reached that point." end
+		fail(`No way to walk there. Stopped {math.round((goal - alive().Position).Magnitude)} studs away.`)
+	end
+	local thing = needThing(action)
+	if thing:IsA("GuiObject") then fail("That is on the screen, not in the world.") end
+	if thing:IsA("BasePart") and not thing.CanCollide then
+		local name = nameOf(thing)
+		if walkInto(thing) then return `Walked through {name}.` end
+	elseif goNear(thing, 6) then
+		return `Now next to {nameOf(thing)}.`
+	end
+	fail(`Could not find a way to {nameOf(thing)}. Stopped {math.round(distanceTo(thing, alive()))} studs away.`)
+end
+
+acts.jump = function(action)
+	local root, humanoid = alive()
+	if not action.ref then
+		local start, top = root.Position.Y, 0
+		rest(0.15, { keys = { "Space" } })
+		for _ = 1, 40 do
+			frame()
+			root, humanoid = alive()
+			top = math.max(top, root.Position.Y - start)
+			if top > 1 and humanoid.FloorMaterial ~= Enum.Material.Air then break end
+		end
+		if top > 1 then return "Jumped." end
+		fail("The character did not leave the ground. This game may not allow jumping here.")
+	end
+	local thing = needThing(action)
+	reachable(thing)
+	local there = onTop(thing)
+	local function goal()
+		local frame, size = bounds(thing)
+		return frame.Position + Vector3.new(0, extent(frame, size).Y / 2 + 1, 0)
+	end
+	if travel(goal, there) then return `Standing on {nameOf(thing)}.` end
+	if distanceTo(thing, alive()) > 10 then goNear(thing, 8) end
+	for _ = 1, 3 do
+		if leapOnto(thing) then return `Standing on {nameOf(thing)}.` end
+		-- Step back for a run-up.
+		local away = alive().Position - bounds(thing).Position
+		local memory, left = {}, 0.5
+		while left > 0 do left -= frame({ keys = walkKeys(flat(away), memory) }) end
+	end
+	root = alive()
+	local frame, size = bounds(thing)
+	fail(`Could not get onto {nameOf(thing)}. Its top is {math.round(frame.Position.Y + extent(frame, size).Y / 2 - feet(root, humanoid))} studs higher and it is {math.round(distanceTo(thing, root))} studs away.`)
+end
+
+acts.look = function(action)
+	alive()
+	if action.ref then
+		local thing = needThing(action)
+		reachable(thing)
+		if turnTo(function() return flat(bounds(thing).Position - alive().Position) end, 0.09) then return `Facing {nameOf(thing)}.` end
+	else
+		local degrees = action.amount or 90
+		local look = CFrame.Angles(0, -math.rad(degrees), 0) * flat(workspace.CurrentCamera.CFrame.LookVector)
+		if turnTo(function() return look end, 0.09) then return `Turned {math.abs(math.round(degrees))} degrees {if degrees > 0 then "right" else "left"}.` end
+	end
+	fail("This game controls the camera itself, so it did not turn.")
+end
+
+local KEYS = { One = "1", Two = "2", Three = "3", Four = "4", Five = "5", Six = "6", Seven = "7", Eight = "8", Nine = "9", Zero = "0",
+	Return = "Enter", LeftShift = "ShiftLeft", LeftControl = "ControlLeft" }
+
+local function usePrompt(prompt)
+	if not prompt.Enabled then fail("That cannot be used right now.") end
+	local fired = false
+	local connection = prompt.Triggered:Connect(function() fired = true end)
+	local name = nameOf(prompt)
+	local ok, problem = pcall(function()
+		for attempt = 1, 3 do
+			if not goNear(prompt, math.max(prompt.MaxActivationDistance * 0.7 / attempt, 2)) and distanceTo(prompt, alive()) > prompt.MaxActivationDistance then
+				fail(`Could not get close enough to {name}. Stopped {math.round(distanceTo(prompt, alive()))} studs away.`)
+			end
+			turnTo(function() return flat(bounds(prompt).Position - alive().Position) end, 0.4)
+			rest(0.2)
+			local key = prompt.KeyboardKeyCode.Name
+			local left = prompt.HoldDuration + 0.25
+			while left > 0 and not fired do left -= frame({ keys = { KEYS[key] or key } }) end
+			rest(0.1)
+			if fired then return end
+		end
+		fail(`{name} did not react to its key.`)
+	end)
+	connection:Disconnect()
+	if not ok then error(problem, 0) end
+	return `Used {name}.`
+end
+
+-- Where a thing can be clicked on the screen, clear of the interface, or nil.
+local function screenPoint(thing)
+	local at, visible = workspace.CurrentCamera:WorldToViewportPoint(bounds(thing).Position)
+	if not visible then return nil end
+	local inset = GuiService:GetGuiInset()
+	for _, above in player:FindFirstChildOfClass("PlayerGui"):GetGuiObjectsAtPosition(at.X - inset.X, at.Y - inset.Y) do
+		if above:IsA("GuiButton") or above.Active then return nil end
+	end
+	return at
+end
+
+local function useDetector(detector)
+	local fired, name = false, nameOf(detector)
+	local connection = detector.MouseClick:Connect(function() fired = true end)
+	local ok, problem = pcall(function()
+		for attempt = 1, 3 do
+			if not goNear(detector, math.min(detector.MaxActivationDistance * 0.7, 14) / attempt) and distanceTo(detector, alive()) > detector.MaxActivationDistance then
+				fail(`Could not get close enough to {name}.`)
+			end
+			turnTo(function() return flat(bounds(detector).Position - alive().Position) end, 0.15)
+			rest(0.15)
+			local at = screenPoint(detector)
+			if at then click(at.X, at.Y) rest(0.15) end
+			if fired then return end
+		end
+		fail(`{name} did not react to a click.`)
+	end)
+	connection:Disconnect()
+	if not ok then error(problem, 0) end
+	return `Clicked {name}.`
+end
+
+acts.press = function(action)
+	local object = needThing(action)
+	if not object:IsA("GuiObject") then fail("That is in the world, not on the screen.") end
+	local name = labelOf(object)
+	pressOn(object)
+	return `Pressed {name}.`
+end
+
+acts.use = function(action)
+	alive()
+	local _, holding = tools()
+	local thing = if action.ref then needThing(action) else holding
+	if not thing then fail("The character holds nothing to use.") end
+	if thing:IsA("GuiObject") then return acts.press(action) end
+	local target = thing ~= holding and holding and thing:IsA("Model") and thing:FindFirstChildOfClass("Humanoid") and thing
+	if target then
+		if not goNear(target, 5) then fail(`Could not get close to {nameOf(target)}.`) end
+		turnTo(function() return flat(bounds(target).Position - alive().Position) end, 0.2)
+		thing = holding
+	end
+	if thing == holding then
+		local fired = false
+		local connection = thing.Activated:Connect(function() fired = true end)
+		local view = workspace.CurrentCamera.ViewportSize
+		click(view.X * 0.5, view.Y * 0.42)
+		connection:Disconnect()
+		if fired then return if target then `Used {thing.Name} on {nameOf(target)}.` else `Used {thing.Name}.` end
+		fail(`{thing.Name} did not react.`)
+	end
+	if thing:IsA("ProximityPrompt") then return usePrompt(thing) end
+	if thing:IsA("ClickDetector") then return useDetector(thing) end
+	if thing:IsA("Tool") then
+		if thing.Parent == player:FindFirstChildOfClass("Backpack") then return acts.equip(action) end
+		steer(function() return bounds(thing).Position end, function() return thing.Parent == player.Character or thing:IsDescendantOf(player) end, false)
+		if thing:IsDescendantOf(workspace) and thing.Parent ~= player.Character then
+			goNear(thing, 3)
+			steer(function() return bounds(thing).Position end, function() return thing.Parent == player.Character or thing:IsDescendantOf(player) end, false)
+		end
+		if thing.Parent == player.Character or thing:IsDescendantOf(player) then return `Picked up {thing.Name}.` end
+		fail(`Could not pick up {thing.Name}.`)
+	end
+	local prompt = thing:FindFirstChildWhichIsA("ProximityPrompt", true)
+	if prompt and prompt.Enabled then return usePrompt(prompt) end
+	local detector = thing:FindFirstChildWhichIsA("ClickDetector", true)
+	if detector then return useDetector(detector) end
+	-- Doors, coins and pads react to being touched.
+	local name = nameOf(thing)
+	if not walkInto(thing) then fail(`Could not reach {name}.`) end
+	local _, humanoid = body()
+	if humanoid and humanoid.Sit then return `Now sitting on {name}.` end
+	return `Walked into {name}; it has nothing to press.`
+end
+
+local slots = setmetatable({}, { __mode = "k" })
+
+acts.equip = function(action)
+	alive()
+	local tool = needThing(action)
+	if not tool:IsA("Tool") then fail("That is not a tool.") end
+	local function inHand() return tool.Parent == player.Character end
+	if inHand() then return `Already holding {tool.Name}.` end
+	if not tool:IsDescendantOf(player) then fail("That tool is not in the backpack.") end
+	local list = tools()
+	local order = {}
+	if slots[tool] then table.insert(order, slots[tool]) end
+	local place = table.find(list, tool)
+	if place and place <= 10 then table.insert(order, place) end
+	for slot = 1, math.min(#list, 10) do
+		if not table.find(order, slot) then table.insert(order, slot) end
+	end
+	for _, slot in order do
+		rest(0.08, { keys = { tostring(slot % 10) } })
+		local left = 0.5
+		while left > 0 and not inHand() do left -= frame() end
+		local _, now = tools()
+		if now then slots[now] = slot end
+		if inHand() then return `Now holding {tool.Name}.` end
+	end
+	fail(`{tool.Name} did not come into the hand.`)
+end
+
+acts.type = function(action)
+	local box = needThing(action)
+	if not box:IsA("TextBox") then fail("That is not a text field.") end
+	if private(box) then fail("That field is private. The person has to fill it in.") end
+	pressOn(box)
+	for _ = 1, 20 do
+		if box:IsFocused() then break end
+		frame()
+	end
+	if not box:IsFocused() then fail("The text field did not open.") end
+	if box.Text ~= "" and not box.ClearTextOnFocus then
+		frame({ keys = { "End" } })
+		for _ = 1, math.min(#box.Text, 200) do
+			frame({ keys = { "Backspace" } })
+			frame()
+		end
+	end
+	frame({ text = action.text or "" })
+	rest(0.1)
+	local text = clean(box.Text, 60)
+	rest(0.06, { keys = { "Enter" } })
+	return `Typed "{text}".`
+end
+
+---------------------------------------------------------------- driver
+
+local running, before
+
+local function begin(action)
+	local act = acts[action.act]
+	if not act then return { done = true, ok = false, say = "The game cannot do that." } end
+	before = snapshot()
+	running = coroutine.create(function()
+		local ok, words = pcall(act, action)
+		if not ok then
+			if type(words) ~= "table" then error(words, 0) end
+			return { done = true, ok = false, say = words.words .. changes(before) }
+		end
+		-- The server needs a moment to answer what the act set off.
+		if action.act ~= "look" and action.act ~= "move-to" then rest(0.45) end
+		return { done = true, ok = true, say = words .. changes(before) }
+	end)
+	return {}
+end
+
+local function step(dt)
+	if not running then return { done = true, ok = false, say = "Nothing is running." } end
+	local ok, out = coroutine.resume(running, dt)
+	if not ok then
+		running = nil
+		return { done = true, ok = false, say = "The game stopped this: " .. clean(out, 160) }
+	end
+	if out.done then running = nil end
+	return out
+end
+
+return function(name, text)
+	local value = HttpService:JSONDecode(text)
+	local result
+	if name == "observe" then result = observe()
+	elseif name == "begin" then result = begin(value)
+	elseif name == "step" then result = step(value.dt)
+	elseif name == "cancel" then
+		running = nil
+		result = { state = (describe()) }
+	else error("unknown call") end
+	return HttpService:JSONEncode(result)
+end
