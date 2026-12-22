@@ -245,8 +245,8 @@ then taken from where the camera stood. The `[render]` line gains
 `frame_ms`:
 
 ```json
-"frame_ms":{"frames":120,"cpu_median":6.1,"cpu_p95":7.4,
- "gpu_frames":118,"gpu_median":5.2,"gpu_p95":5.9,"loading":false}
+"frame_ms":{"frames":120,"cpu_median":6.1,"cpu_p95":7.4,"cpu_p99":8.0,
+ "gpu_frames":118,"gpu_median":5.2,"gpu_p95":5.9,"gpu_p99":6.3,"loading":false}
 ```
 
 `gpu_*` is the GPU time of each frame from timestamp queries (the sum of the

@@ -12,7 +12,7 @@
 //! view draws `WARMUP` frames, then N timed ones as in play (the camera
 //! walks forward at `WALK_SPEED`, lights' shadows are spread over frames,
 //! not all redrawn), then the picture from where it stood. Its `[render]`
-//! line gains `frame_ms`: the median and 95th percentile of the frames' GPU
+//! line gains `frame_ms`: the median, 95th and 99th percentile of the frames' GPU
 //! time (timestamp queries: the sum of the timed passes, when the adapter
 //! has them) and of the wall-clock time between their starts (no vsync, so
 //! the CPU's frame and, once the GPU is the slower, the GPU's).
@@ -22,7 +22,7 @@ use crate::run_harness::save_png;
 use roblox_editor_render::camera::Camera;
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// The most views one run takes.
 const LIMIT: usize = 8;
@@ -30,8 +30,18 @@ const LIMIT: usize = 8;
 /// Frames drawn for each view. The last one is the picture.
 const FRAMES: u32 = 2;
 
-/// The most frames a view draws while something of it is still loading.
+/// Frames a view draws at least while something of it is still loading.
 const LOADING_FRAMES: u32 = 12;
+
+/// How long (wall clock) a view waits for what is still loading. Twelve
+/// frames alone are a fifth of a second on a GPU, less than it takes to
+/// decode one material, so the picture showed flat colours. A software
+/// renderer passes this within its twelve frames.
+const LOADING_WAIT: Duration = Duration::from_secs(10);
+
+/// The pause after a frame that only waits: loading goes on in other
+/// threads, while every frame moves Play's clock on past the time asked for.
+const LOADING_PAUSE: Duration = Duration::from_millis(100);
 
 /// `--frame-time`: frames a view draws before the timed ones, for its
 /// pipelines, shadow maps and caches to settle.
@@ -97,6 +107,8 @@ pub struct Views {
     cpu_ms: Vec<f64>,
     gpu_ms: Vec<f64>,
     last_start: Option<Instant>,
+    /// When the current view drew its first frame.
+    waited: Option<Instant>,
 }
 
 impl Views {
@@ -134,6 +146,7 @@ impl Views {
             cpu_ms: Vec::new(),
             gpu_ms: Vec::new(),
             last_start: None,
+            waited: None,
         })
     }
 
@@ -175,6 +188,7 @@ impl Views {
             return false;
         }
         if self.drawn == 0 {
+            self.waited = Some(Instant::now());
             let first = self.current == 0;
             let scale = available_mb().map_or(self.scale, |mb| fitting_scale(self.scale, self.pixels, mb, first));
             if scale < self.scale {
@@ -233,9 +247,11 @@ impl Views {
             "frames": cpu.map(|s| s.0),
             "cpu_median": cpu.map(|s| s.1),
             "cpu_p95": cpu.map(|s| s.2),
+            "cpu_p99": cpu.map(|s| s.3),
             "gpu_frames": gpu.map(|s| s.0),
             "gpu_median": gpu.map(|s| s.1),
             "gpu_p95": gpu.map(|s| s.2),
+            "gpu_p99": gpu.map(|s| s.3),
             "loading": loading,
         }))
     }
@@ -293,7 +309,12 @@ impl Views {
         }
         if let (Some(view), Some(now)) = (self.views.get(self.current), now) {
             let frames = self.frames();
-            let settled = self.drawn >= if loading { LOADING_FRAMES.max(frames) } else { frames };
+            let waiting = loading
+                && (self.drawn < LOADING_FRAMES || self.waited.is_some_and(|since| since.elapsed() < LOADING_WAIT));
+            let settled = self.drawn >= frames && !waiting;
+            if waiting && self.drawn >= frames && now >= view.at {
+                std::thread::sleep(LOADING_PAUSE);
+            }
             if settled && now >= view.at {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
                 self.asked = Some((self.current, now));
@@ -306,6 +327,7 @@ impl Views {
                 });
                 self.current += 1;
                 self.drawn = 0;
+                self.waited = None;
             }
         }
         written
@@ -328,9 +350,9 @@ impl Views {
     }
 }
 
-/// The count, median and 95th percentile (nearest rank, ms to 0.01) of
+/// The count, median, 95th and 99th percentile (nearest rank, ms to 0.01) of
 /// `samples`, None when there are none. Sorts them.
-fn summary(samples: &mut [f64]) -> Option<(usize, f64, f64)> {
+fn summary(samples: &mut [f64]) -> Option<(usize, f64, f64, f64)> {
     if samples.is_empty() {
         return None;
     }
@@ -338,7 +360,7 @@ fn summary(samples: &mut [f64]) -> Option<(usize, f64, f64)> {
     let n = samples.len();
     let rank = |p: f64| samples[((p * n as f64).ceil() as usize).clamp(1, n) - 1];
     let ms = |v: f64| (v * 100.0).round() / 100.0;
-    Some((n, ms(rank(0.5)), ms(rank(0.95))))
+    Some((n, ms(rank(0.5)), ms(rank(0.95)), ms(rank(0.99))))
 }
 
 /// A picture appears under its name only when all of it is written, so the
@@ -426,6 +448,27 @@ mod tests {
     }
 
     #[test]
+    fn a_view_waits_for_what_is_loading_but_not_forever() {
+        let ctx = egui::Context::default();
+        let mut views = Views::parse(r#"[{"output":"/a.png","at":1}]"#).unwrap();
+        for _ in 0..LOADING_FRAMES + 2 {
+            assert!(views.begin_frame(Some(1.0)));
+            views.end_frame(&ctx, Some(1.0), true, || None);
+        }
+        assert!(views.asked.is_none(), "twelve frames pass before a material is decoded");
+        views.waited = Instant::now().checked_sub(LOADING_WAIT);
+        views.end_frame(&ctx, Some(1.0), true, || None);
+        assert!(views.asked.is_some());
+
+        let mut views = Views::parse(r#"[{"output":"/a.png","at":1}]"#).unwrap();
+        for _ in 0..FRAMES {
+            views.begin_frame(Some(1.0));
+        }
+        views.end_frame(&ctx, Some(1.0), false, || None);
+        assert!(views.asked.is_some(), "nothing loading: the usual two frames");
+    }
+
+    #[test]
     fn timed_frames_come_before_the_picture_and_play_as_in_game() {
         let mut views = Views::parse(r#"[{"output":"/a.png","at":3}]"#).unwrap();
         views.set_frame_time(4);
@@ -447,10 +490,10 @@ mod tests {
     }
 
     #[test]
-    fn frame_times_give_the_median_and_95th_percentile() {
+    fn frame_times_give_the_median_and_high_percentiles() {
         let mut samples: Vec<f64> = (1..=100).rev().map(f64::from).collect();
-        assert_eq!(summary(&mut samples), Some((100, 50.0, 95.0)));
-        assert_eq!(summary(&mut [7.004]), Some((1, 7.0, 7.0)));
+        assert_eq!(summary(&mut samples), Some((100, 50.0, 95.0, 99.0)));
+        assert_eq!(summary(&mut [7.004]), Some((1, 7.0, 7.0, 7.0)));
         assert_eq!(summary(&mut []), None);
     }
 
