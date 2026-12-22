@@ -1124,7 +1124,7 @@ impl Game {
             if died {
                 let set = self
                     .with_side(Side::Server, |rt, _, _| {
-                        rt.apply_prop(humanoid, "Health", Variant::Float32(0.0));
+                        rt.keep_dead(humanoid);
                         rt.dispatch();
                     })
                     .is_some();
@@ -1247,12 +1247,12 @@ impl Game {
         if died {
             // Dead (event 0): the server's Health follows and the assembly
             // splits (BreakJointsOnDeath).
-            // Set the way a script would on the server, so its HealthChanged and Died
-            // fire there too (Studio: the server's Humanoid dies about two frames after
+            // Its HealthChanged fires there too, and Died with the death
+            // (`kill_character`; Studio: the server's Humanoid dies about two frames after
             // the owner's, probe T14srv_parts, lane DEATH).
             let set = self
                 .with_side(Side::Server, |rt, _, _| {
-                    rt.apply_prop(humanoid, "Health", Variant::Float32(0.0));
+                    rt.keep_dead(humanoid);
                     rt.dispatch();
                 })
                 .is_some();

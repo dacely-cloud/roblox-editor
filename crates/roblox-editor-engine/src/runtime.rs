@@ -19312,7 +19312,7 @@ impl Runtime {
 
     /// Replication: sets a property as the server did (fires Changed here).
     pub fn apply_prop(&self, r: Ref, name: &str, v: Variant) {
-        self.apply_prop_opts(r, name, v, true)
+        self.apply_prop_opts(r, name, v, true, true)
     }
 
     /// A server's side of a property its client sent (the owner's Humanoid
@@ -19338,10 +19338,18 @@ impl Runtime {
     /// pose walk is wasted (one whole-assembly walk per weld of a
     /// streaming map).
     pub fn apply_prop_arrived(&self, r: Ref, name: &str, v: Variant) {
-        self.apply_prop_opts(r, name, v, false)
+        self.apply_prop_opts(r, name, v, false, true)
     }
 
-    fn apply_prop_opts(&self, r: Ref, name: &str, v: Variant, pose_joints: bool) {
+    /// The server's 0 Health for a Humanoid that is dead. Health changes and
+    /// Died does not fire: it belongs to the death, not to Health, which a
+    /// script can heal and hurt afterwards (REE server/humanoid_death "dead,
+    /// healed").
+    pub fn keep_dead(&self, humanoid: Ref) {
+        self.apply_prop_opts(humanoid, "Health", Variant::Float32(0.0), true, false)
+    }
+
+    fn apply_prop_opts(&self, r: Ref, name: &str, v: Variant, pose_joints: bool, dies: bool) {
         // A Humanoid's Health from the server fires HealthChanged here, and
         // a player's character's Died when it reaches 0 (another Humanoid's
         // Died comes with its Dead state: REE tools/parity/expected/loopback/
@@ -19460,12 +19468,12 @@ impl Runtime {
         if let (Some((old, new, character)), Ok(mut w)) = (health, world(&self.lua)) {
             if new != old {
                 w.fire(r, "HealthChanged", vec![Value::Number(new as f64)]);
-                if character && new <= 0.0 && old > 0.0 {
+                if character && dies && new <= 0.0 && old > 0.0 {
                     w.fire(r, "Died", vec![]);
                 }
             }
             drop(w);
-            if !character && new <= 0.0 && old > 0.0 {
+            if !character && dies && new <= 0.0 && old > 0.0 {
                 domains::anim::server_died(&self.lua, r);
             }
         }

@@ -6594,6 +6594,12 @@ impl Game {
             parts.extend(carried_ext);
             (ch.model, ch.humanoid, parts)
         };
+        // Once per death, whatever took its Health: a script's damage leaves it
+        // at 0 before the character dies, a fall or ChangeState does not.
+        self.with_side(Side::Server, |rt, _, _| {
+            rt.fire(humanoid, "Died", Vec::new());
+            rt.dispatch();
+        });
         let break_joints = !matches!(
             self.doc.prop(humanoid, "BreakJointsOnDeath"),
             Some(Variant::Bool(false))
@@ -12609,6 +12615,37 @@ mod character_weld_and_fall_tests {
         "#), None);
         tick(&mut game, 10);
         assert!(game.play.as_ref().unwrap().character.as_ref().unwrap().dead);
+    }
+
+    /// Roblox's Health script goes on after a death. The dead character stays
+    /// at 0 on both sides and dies once.
+    #[test]
+    fn a_dead_character_is_not_healed_before_it_respawns() {
+        let mut game = with_floor();
+        game.start_play_joined();
+        tick(&mut game, 30);
+        assert_eq!(game.run_luau(Side::Server, r#"
+            local character = game:GetService("Players"):GetPlayers()[1].Character
+            _G.old, _G.died = character, 0
+            character.Humanoid.Died:Connect(function() _G.died += 1 end)
+        "#), None);
+        tick(&mut game, 2);
+        assert_eq!(game.run_luau(Side::Server, r#"
+            _G.old.Humanoid.Health = 0
+            task.delay(0.5, function() _G.old.Humanoid.Health = 25 end)
+        "#), None);
+        tick(&mut game, 20);
+        assert_eq!(game.run_luau(Side::Server, "assert(_G.died == 1, 'died ' .. _G.died)"), None);
+        tick(&mut game, 150);
+        assert_eq!(game.run_luau(Side::Server, r#"
+            assert(game:GetService("Players"):GetPlayers()[1].Character == _G.old, "respawned")
+            assert(_G.old.Humanoid.Health == 0, "health " .. _G.old.Humanoid.Health)
+            assert(_G.died == 1, "died " .. _G.died)
+        "#), None);
+        assert_eq!(game.run_luau(Side::Client, r#"
+            local health = game:GetService("Players").LocalPlayer.Character.Humanoid.Health
+            assert(health == 0, "client health " .. health)
+        "#), None);
     }
 
     /// Studio (measured in Play): a part below FallenPartsDestroyHeight goes

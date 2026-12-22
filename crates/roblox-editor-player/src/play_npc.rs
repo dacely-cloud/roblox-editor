@@ -570,12 +570,16 @@ impl Game {
         }
         // A dead one healed or hurt below 0 and not asked another state goes
         // back to no Health (REE server/humanoid_death "dead, healed":
-        // Changed Health 0, no Died again; "dead, hurt": -10 to 0).
+        // Changed Health 0, no Died again; "dead, hurt": -10 to 0). A player's
+        // character too: Roblox's own Health script goes on healing it until it
+        // respawns.
         let healed: Vec<Ref> = self.play.as_ref().map_or_else(Vec::new, |s| {
+            let characters = s.character.iter().chain(s.client_slots.iter().flatten().filter_map(|slot| slot.character.as_ref()));
             s.npcs
                 .dead
                 .iter()
                 .copied()
+                .chain(characters.filter(|c| c.dead).map(|c| c.humanoid))
                 .filter(|&h| match self.doc.prop_key(h, roblox_editor_core::ukey!("Health")) {
                     Some(Variant::Float32(v)) => v != 0.0,
                     Some(Variant::Float64(v)) => v != 0.0,
@@ -586,7 +590,7 @@ impl Game {
         if !healed.is_empty() {
             self.with_side(Side::Server, |rt, _, _| {
                 for &h in &healed {
-                    rt.apply_prop(h, "Health", Variant::Float32(0.0));
+                    rt.keep_dead(h);
                 }
                 rt.dispatch();
             });
