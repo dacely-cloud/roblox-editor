@@ -21,6 +21,8 @@ pub mod client;
 pub mod client_link;
 #[path = "physics_joints.rs"]
 mod joints;
+#[path = "physics_variants.rs"]
+mod variants;
 #[path = "physics_humanoid.rs"]
 pub mod hum_body;
 
@@ -1823,6 +1825,10 @@ pub struct Physics {
     pub(super) sj_cache: Option<joints::SjCache>,
     /// Constraints' own properties as the per-frame scans read them (physics_joints.rs).
     joint_reads: joints::JointReads,
+    /// MaterialService's physical properties as the parts were last built with them.
+    variants: variants::Variants,
+    /// Bumped whenever a fixed part's collider goes: its index may name another part next.
+    fixed_version: u64,
     /// How far a fixed collider may lag its part's CFrame (studs, rotation):
     /// exact on the server, FOLLOWER_EPS_* in the client world.
     pub(super) follower_eps: (f32, f32),
@@ -2265,6 +2271,8 @@ impl Physics {
             loose_motion: 0,
             sj_cache: None,
             joint_reads: Default::default(),
+            variants: Default::default(),
+            fixed_version: 0,
             follower_eps: (1e-5, 1e-9),
             fresh: None,
             anchored_marks: None,
@@ -2622,6 +2630,8 @@ impl Physics {
             loose_motion: 0,
             sj_cache: None,
             joint_reads: Default::default(),
+            variants: Default::default(),
+            fixed_version: 0,
             follower_eps: (1e-5, 1e-9),
             fresh: None,
             anchored_marks: None,
@@ -2788,6 +2798,7 @@ impl Physics {
         }
         self.sj_cache = None;
         self.joint_reads.clear();
+        self.variants = variants::Variants::read(doc);
         self.link.new_world();
         self.touch_pending.clear();
         self.union_offsets.clear();
@@ -2984,6 +2995,7 @@ impl Physics {
             match pb.asm {
                 Some(id) => asms.push(id),
                 None => {
+                    self.fixed_version += 1;
                     self.world.remove_collider(pb.collider);
                 }
             }
@@ -3793,6 +3805,9 @@ impl Physics {
         }
         let marks_scope = roblox_editor_core::bench::scope("ps_marks");
         roblox_editor_core::bench::add("ps_mark_count", 0.0, marks.len() as u64);
+        if marks.iter().any(|m| variants::Variants::touched_by(doc, m)) {
+            seeds.extend(self.variant_edits(doc));
+        }
         for m in marks {
             match m {
                 doc::Mark::Prop(r, name) => {
@@ -11935,6 +11950,104 @@ mod tests {
         }
     }
 
+    /// A rope's winch, WinchSpeed 2 both ways. An assembly solved every tick (Fixed) moves at
+    /// WinchSpeed. One solved every fourth reels in at a quarter of it: the rope's length
+    /// drops WinchSpeed/240 per solve whatever the solve spans (the Studio lab noted at
+    /// `winch_step`; its capture isn't in this repository), and pays out at WinchSpeed.
+    #[test]
+    fn a_winch_reels_at_winch_speed_per_solve() {
+        if crate::solver::kind() != crate::solver::SolverKind::Studio {
+            return;
+        }
+        for (fixed, from, to, want) in [(true, 20.0f32, 5.0f32, 2.0f32), (true, 5.0, 20.0, -2.0), (false, 20.0, 5.0, 0.5), (false, 5.0, 20.0, -2.0)] {
+            let mut doc = Document::new_place();
+            let ws = doc.workspace().unwrap();
+            if fixed {
+                doc.dom.get_by_ref_mut(ws).unwrap().properties.insert(
+                    ustr("PhysicsSteppingMethod"), Variant::Enum(rbx_dom_weak::types::Enum::from_u32(1)),
+                );
+            }
+            let top = doc.dom.insert(ws, part("Top", Vec3::Y * 80.0, true));
+            let load = doc.dom.insert(ws, part("Load", Vec3::Y * (80.0 - from), false));
+            let a0 = doc.dom.insert(top, InstanceBuilder::new("Attachment"));
+            let a1 = doc.dom.insert(load, InstanceBuilder::new("Attachment"));
+            doc.dom.insert(top, InstanceBuilder::new("RopeConstraint").with_property("Attachment0", a0)
+                .with_property("Attachment1", a1).with_property("Length", from).with_property("WinchEnabled", true)
+                .with_property("WinchTarget", to).with_property("WinchSpeed", 2.0f32).with_property("WinchForce", 1.0e5f32));
+            let mut p = Physics::new(&mut doc);
+            run(&mut p, &mut doc, 30);
+            let y = pos_of(&doc, load).y;
+            run(&mut p, &mut doc, 120);
+            let speed = (pos_of(&doc, load).y - y) / 2.0;
+            assert!((speed - want).abs() < 0.1, "fixed {fixed}, {from} to {to}: {speed} studs/s, want {want}");
+        }
+    }
+
+    /// A block asleep on a part falls through it once a NoCollisionConstraint names the
+    /// two: made, enabled or pointed at them.
+    #[test]
+    fn a_no_collision_constraint_wakes_what_rests_on_its_part() {
+        if crate::solver::kind() == crate::solver::SolverKind::Rapier {
+            return;
+        }
+        for case in ["new", "Enabled", "Part1"] {
+            let mut doc = Document::new_place();
+            let ws = doc.workspace().unwrap();
+            let bp = doc.find_named(ws, "Baseplate").unwrap();
+            doc.dom.destroy(bp);
+            let plate = doc.dom.insert(ws, part("Plate", Vec3::new(0.0, 9.0, 0.0), true));
+            let block = doc.dom.insert(ws, part("Block", Vec3::new(0.0, 11.0, 0.0), false));
+            let make = |on: bool, b: Ref| InstanceBuilder::new("NoCollisionConstraint")
+                .with_property("Enabled", on).with_property("Part0", plate).with_property("Part1", b);
+            let made = (case != "new").then(|| {
+                let b = if case == "Part1" { Ref::none() } else { block };
+                doc.dom.insert(plate, make(case != "Enabled", b))
+            });
+            let mut p = Physics::new(&mut doc);
+            assert!(run_to_sleep(&mut p, &mut doc, block), "{case}");
+            let y0 = pos_of(&doc, block).y;
+            match made {
+                None => {
+                    let r = doc.dom.insert(plate, make(true, block));
+                    doc.mark_tree(r);
+                }
+                Some(r) if case == "Enabled" => doc.set_prop_live(r, ustr("Enabled"), Variant::Bool(true)),
+                Some(r) => doc.set_prop_live(r, ustr("Part1"), Variant::Ref(block)),
+            }
+            run(&mut p, &mut doc, 30);
+            let y = pos_of(&doc, block).y;
+            assert!(y < y0 - 5.0, "{case}: falls: {y} (was {y0})");
+        }
+    }
+
+    /// The client keeps its contact masks between frames; two fixed parts rebuilt in one
+    /// frame can swap collider indices, and the mask has to follow the parts.
+    #[test]
+    fn kept_contact_masks_follow_rebuilt_fixed_parts() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let [a, b, c] = [0.0, 20.0, 40.0].map(|x| doc.dom.insert(ws, part("P", Vec3::new(x, 9.0, 0.0), true)));
+        doc.dom.insert(a, InstanceBuilder::new("NoCollisionConstraint").with_property("Part0", a).with_property("Part1", c));
+        let mut p = Physics::new(&mut doc);
+        p.preview_partition(true, None, |_| false);
+        if p.studio.is_none() {
+            return;
+        }
+        let mut check = |doc: &mut Document| {
+            run(&mut p, doc, 1);
+            let id = |r: Ref| p.parts[&r].collider.into_raw_parts().0;
+            let want = (id(a).min(id(c)), id(a).max(id(c)));
+            let have = &p.studio.as_ref().unwrap().contacts.no_collide;
+            assert!(have.len() == 1 && have.contains(&want), "{have:?}, want {want:?}");
+            id(a)
+        };
+        let before = check(&mut doc);
+        for r in [a, b] {
+            doc.set_prop_live(r, ustr("Size"), Variant::Vector3(Vector3::new(3.0, 2.0, 3.0)));
+        }
+        assert_ne!(check(&mut doc), before, "the two swapped indices");
+    }
+
     /// The same page: a Workspace.Gravity change wakes the assemblies.
     #[test]
     fn a_gravity_change_wakes_sleeping_assemblies() {
@@ -12088,6 +12201,64 @@ mod tests {
         let own = make(&mut doc, "Heavy");
         doc.set_prop_live(own, ustr("CustomPhysicalProperties"), props(9.0));
         assert_eq!(phys_props(&doc, own).density, 9.0, "the part's own values win");
+    }
+
+    /// An edit of a MaterialVariant (or of the service's override) reaches the parts that
+    /// use it, asleep or not, and no others.
+    #[test]
+    fn a_material_variant_edit_reaches_the_parts_using_it() {
+        let props = |density: f32, friction: f32| {
+            Variant::PhysicalProperties(rbx_dom_weak::types::PhysicalProperties::Custom(
+                rbx_dom_weak::types::CustomPhysicalProperties::new(density, friction, 0.0, 100.0, 1.0, 1.0),
+            ))
+        };
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let root = doc.dom.root_ref();
+        let ms = doc.find_child(root, "MaterialService").unwrap_or_else(|| doc.dom.insert(root, InstanceBuilder::new("MaterialService")));
+        let wood = rbx_dom_weak::types::Enum::from_u32(512);
+        let variant = |doc: &mut Document, name: &str, density, friction| {
+            doc.dom.insert(ms, InstanceBuilder::new("MaterialVariant").with_name(name)
+                .with_property("BaseMaterial", wood).with_property("CustomPhysicalProperties", props(density, friction)))
+        };
+        let grip = variant(&mut doc, "Grip", 1.0, 1.0);
+        variant(&mut doc, "Ice", 3.0, 0.0);
+        let tilt = Quat::from_rotation_z(-0.15);
+        let cf = |at: Vec3| Variant::CFrame(Xform { pos: at, rot: glam::Mat3::from_quat(tilt) }.to_cframe());
+        let slope = |doc: &mut Document, x: f32, variant: &str| {
+            let at = Vec3::new(x, 30.0, 0.0);
+            let up = at + tilt * Vec3::Y * 1.5;
+            let floor = doc.dom.insert(ws, part("Floor", at, true).with_property("Size", Vector3::new(30.0, 1.0, 30.0))
+                .with_property("CFrame", cf(at)).with_property("Material", wood).with_property("MaterialVariant", variant));
+            (floor, doc.dom.insert(ws, part("Block", up, false).with_property("CFrame", cf(up))
+                .with_property("Material", wood).with_property("MaterialVariant", variant)))
+        };
+        let (_, named) = slope(&mut doc, 0.0, "Grip");
+        let (_, by_default) = slope(&mut doc, 100.0, "");
+        let mut p = Physics::new(&mut doc);
+        run(&mut p, &mut doc, 240);
+        let mass = |p: &Physics, r: Ref| p.world.bodies.get(p.asms[&p.parts[&r].asm.unwrap()].body).unwrap().mass();
+        let (m0, d0) = (mass(&p, named), mass(&p, by_default));
+        let (from, d_from) = (pos_of(&doc, named), pos_of(&doc, by_default));
+
+        // Nothing physical: no part is rebuilt.
+        let built = p.dyn_version;
+        doc.set_prop_live(grip, ustr("StudsPerTile"), Variant::Float32(3.0));
+        run(&mut p, &mut doc, 1);
+        assert_eq!(p.dyn_version, built);
+
+        doc.set_prop_live(grip, ustr("CustomPhysicalProperties"), props(4.0, 0.0));
+        run(&mut p, &mut doc, 40);
+        assert!((mass(&p, named) / m0 - 4.0).abs() < 1e-3, "four times as dense");
+        // ½·g·sin(0.15)·(40/60)² = 6.5 studs.
+        let slid = (pos_of(&doc, named) - from).length();
+        assert!((slid - 6.5).abs() < 0.5, "slid {slid}");
+        assert_eq!(mass(&p, by_default), d0, "a plain Wood part is untouched");
+        assert!((pos_of(&doc, by_default) - d_from).length() < 0.05);
+
+        doc.set_prop_live(ms, ustr("WoodName"), Variant::String("Ice".into()));
+        run(&mut p, &mut doc, 40);
+        assert!((pos_of(&doc, by_default) - d_from).length() > 5.0, "the override lets it go");
     }
 
     #[test]

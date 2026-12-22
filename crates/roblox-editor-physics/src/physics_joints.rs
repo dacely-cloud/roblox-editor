@@ -68,9 +68,12 @@ impl LiveJoint {
 pub(super) struct JointReads {
     named: rustc_hash::FxHashMap<Ref, Named>,
     // The explicit contact filters before adding seat and mechanical pairs.
-    masks: Option<((u64, usize, usize), HashSet<(u32, u32)>)>,
+    masks: Option<((u64, u64, usize, usize), HashSet<(u32, u32)>)>,
     /// A NoCollisionConstraint's Enabled, Part0 and Part1 (not yet checked to exist).
     no_collide: rustc_hash::FxHashMap<Ref, (bool, Option<Ref>, Option<Ref>)>,
+    /// Parts of NoCollisionConstraints that came, changed or went since the last masks:
+    /// a body asleep on the other part has to notice.
+    changed: Vec<Ref>,
 }
 
 impl JointReads {
@@ -89,8 +92,12 @@ impl JointReads {
                 for m in ms {
                     let (doc::Mark::Prop(r, _) | doc::Mark::Tree(r)) = m;
                     self.named.remove(r);
-                    if self.no_collide.remove(r).is_some() || matches!(m, doc::Mark::Tree(_)) {
+                    let old = self.no_collide.remove(r);
+                    if old.is_some() || matches!(m, doc::Mark::Tree(_)) {
                         self.masks = None;
+                    }
+                    if let Some((true, a, b)) = old {
+                        self.changed.extend(a.into_iter().chain(b));
                     }
                 }
             }
@@ -222,9 +229,9 @@ impl Physics {
         }
         let Some(ws) = self.root_of(doc) else { return };
         // Pose-only marks cannot change Part0/Part1 or collider identities.
-        // Body rebuilds bump dyn_version. Tree and constraint edits invalidate
+        // Body rebuilds bump dyn_version, a fixed part's rebuild fixed_version. Tree and constraint edits invalidate
         // the cached mask in JointReads::forget. Seats are always read live.
-        let stamp = (self.dyn_version, self.world.colliders.len(), self.joint_cons.len());
+        let stamp = (self.dyn_version, self.fixed_version, self.world.colliders.len(), self.joint_cons.len());
         let cacheable = self.studio.as_ref().is_some_and(|sv| sv.preview_client.is_some());
         let masks = self.joint_reads.masks.as_ref().filter(|(sig, _)| cacheable && *sig == stamp);
         let reuse = masks.is_some();
@@ -262,7 +269,11 @@ impl Physics {
                 // (Enabled, Part0, Part1 kept: `JointReads`; joint_parts' parts must exist.)
                 let (enabled, p0, p1) = *self.joint_reads.no_collide.entry(r).or_insert_with(|| {
                     let raw = |name: &str| ref_prop(doc, r, name);
-                    (bool_prop(doc, r, "Enabled", true), raw("Part0"), raw("Part1"))
+                    let read = (bool_prop(doc, r, "Enabled", true), raw("Part0"), raw("Part1"));
+                    if read.0 {
+                        self.joint_reads.changed.extend(read.1.into_iter().chain(read.2));
+                    }
+                    read
                 });
                 if enabled {
                     let exists = |p: Option<Ref>| p.filter(|p| doc.dom.get_by_ref(*p).is_some());
@@ -328,6 +339,9 @@ impl Physics {
         }
         if let Some(sv) = self.studio.as_mut() {
             sv.contacts.no_collide = no_collide;
+            for r in std::mem::take(&mut self.joint_reads.changed) {
+                self.wake_part(r);
+            }
         }
         let gone: Vec<Ref> = self.live_joints.keys().filter(|r| !keep.contains(r)).copied().collect();
         for r in gone {
