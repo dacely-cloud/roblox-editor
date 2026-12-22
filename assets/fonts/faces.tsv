@@ -1,0 +1,73 @@
+# The open file drawn for each face of Roblox's font families when Studio's own is not here:
+# family<TAB>weight<TAB>style<TAB>file[<TAB>ascent<TAB>line height]
+# Ascent and line height, in ems of the file, stand in for the file's own where it differs from the
+# face Roblox draws: text then keeps that face's total width, line height and baseline.
+AccanthisADFStd	400	normal	AccanthisADFStd-Regular.otf
+AmaticSC	400	normal	AmaticSC-Regular.ttf
+AmaticSC	700	normal	AmaticSC-Bold.ttf
+Arimo	400	normal	Arimo-Regular.ttf
+Arimo	700	normal	Arimo-Bold.ttf
+Balthazar	400	normal	Balthazar-Regular.ttf
+Bangers	400	normal	Bangers-Regular.ttf
+BuilderExtended	400	normal	Montserrat-Medium.ttf	0.9834	1.2643
+BuilderExtended	600	normal	Montserrat-Bold.ttf	0.9828	1.2637
+BuilderExtended	700	normal	Montserrat-Bold.ttf	0.9663	1.2424
+BuilderMono	300	normal	RobotoMono-Light.ttf	0.9802	1.2602
+BuilderMono	400	normal	RobotoMono-Regular.ttf	0.9802	1.2602
+BuilderMono	700	normal	RobotoMono-Bold.ttf	0.9802	1.2602
+BuilderSans	400	normal	Figtree-Regular.ttf	0.9833	1.2643
+BuilderSans	500	normal	Figtree-Medium.ttf	0.9748	1.2533
+BuilderSans	700	normal	Figtree-Bold.ttf	0.9639	1.2393
+BuilderSans	800	normal	Figtree-ExtraBold.ttf	0.9453	1.2154
+ComicNeueAngular	400	normal	ComicNeue-Angular-Bold.ttf
+Creepster	400	normal	Creepster-Regular.ttf
+DenkOne	400	normal	DenkOne-Regular.ttf
+Fondamento	400	normal	Fondamento-Regular.ttf
+Fondamento	400	italic	Fondamento-Italic.ttf
+FredokaOne	400	normal	FredokaOne-Regular.ttf
+GrenzeGotisch	400	normal	GrenzeGotisch-Regular.ttf
+GrenzeGotisch	700	normal	GrenzeGotisch-Bold.ttf
+Guru	400	normal	Guru-Regular.ttf
+HighwayGothic	400	normal	Overpass-Bold.ttf	0.9981	1.2773
+Inconsolata	400	normal	Inconsolata-Regular.ttf
+IndieFlower	400	normal	IndieFlower-Regular.ttf
+JosefinSans	400	normal	JosefinSans-Regular.ttf
+Jura	400	normal	Jura-Regular.ttf
+Kalam	400	normal	Kalam-Regular.ttf
+LegacyArial	400	normal	Arimo-Regular.ttf
+LegacyArial	700	normal	Arimo-Bold.ttf
+LegacyArimo	400	normal	Arimo-Regular.ttf
+LegacyArimo	700	normal	Arimo-Bold.ttf
+LuckiestGuy	400	normal	LuckiestGuy-Regular.ttf
+Merriweather	400	normal	Merriweather-Regular.ttf
+Merriweather	400	italic	Merriweather-Italic.ttf
+Michroma	400	normal	Michroma-Regular.ttf
+Montserrat	400	normal	Montserrat-Regular.ttf
+Montserrat	500	normal	Montserrat-Medium.ttf
+Montserrat	700	normal	Montserrat-Bold.ttf
+Montserrat	900	normal	Montserrat-Black.ttf
+Nunito	400	normal	Nunito-Regular.ttf
+Oswald	400	normal	Oswald-Regular.ttf
+Oswald	700	normal	Oswald-Bold.ttf
+PatrickHand	400	normal	PatrickHand-Regular.ttf
+PermanentMarker	400	normal	PermanentMarker-Regular.ttf
+PressStart2P	400	normal	PressStart2P-Regular.ttf	1.5017	1.8339
+Roboto	400	normal	Roboto-Regular.ttf
+Roboto	400	italic	Roboto-Italic.ttf
+Roboto	700	normal	Roboto-Bold.ttf
+RobotoCondensed	400	normal	RobotoCondensed-Regular.ttf
+RobotoMono	400	normal	RobotoMono-Regular.ttf
+RomanAntique	400	normal	IMFellEnglish-Regular.ttf	1.3138	1.6043
+Sarpanch	400	normal	Sarpanch-Regular.ttf
+Sarpanch	700	normal	Sarpanch-Bold.ttf
+SourceSansPro	300	normal	SourceSansPro-Light.ttf
+SourceSansPro	400	normal	SourceSansPro-Regular.ttf
+SourceSansPro	400	italic	SourceSansPro-It.ttf
+SourceSansPro	600	normal	SourceSansPro-Semibold.ttf
+SourceSansPro	700	normal	SourceSansPro-Bold.ttf
+SpecialElite	400	normal	SpecialElite-Regular.ttf
+TitilliumWeb	400	normal	TitilliumWeb-Regular.ttf
+TitilliumWeb	700	normal	TitilliumWeb-Bold.ttf
+Ubuntu	400	normal	Ubuntu-Regular.ttf
+Ubuntu	400	italic	Ubuntu-Italic.ttf
+Zekton	400	normal	Electrolize-Regular.ttf	0.9920	1.1964

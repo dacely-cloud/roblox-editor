@@ -648,10 +648,19 @@ pub fn trace_preview_preload(content: &str) {
 
 pub use preview::{next_preview_miss, preview_wait, resolved_preview_asset, trace_preview_misses, PreviewWait, PREVIEW_ASSET_LIMIT};
 
+static RBX_INSERTS: AtomicU64 = AtomicU64::new(0);
+
+/// How many times [`insert_rbx_asset`] stored something: unchanged, nothing
+/// that was missing has arrived.
+pub fn rbx_asset_inserts() -> u64 {
+    RBX_INSERTS.load(Ordering::Acquire)
+}
+
 /// Stores a dynamically fetched `rbxassetid://<id>` binary in memory.
 pub fn insert_rbx_asset(id: u64, bytes: Arc<Vec<u8>>) {
     if let Ok(mut m) = RBX_DYNAMIC.lock() {
         m.insert(id, bytes);
+        RBX_INSERTS.fetch_add(1, Ordering::Release);
         preview::delivered(id);
     }
 }

@@ -110,3 +110,16 @@ When a Chinese, Japanese or Korean glyph is missing, native builds can cache
 See the [copyright notices](assets/fallback/NOTICE.txt),
 [SIL Open Font License](assets/fallback/OFL.txt) and
 [Twemoji credits and license](assets/fallback/Twemoji-LICENSE.md).
+
+## Openly licensed fonts for the offline players
+
+`assets/fonts` holds unmodified files, from their official sources, for the
+faces Roblox's font families name. [files.tsv](assets/fonts/files.tsv) gives
+each file's source, checksum and licence; the licence texts are in
+[licenses](assets/fonts/licenses). They are not compiled into any build: a
+player without Studio's content asks its host for the ones a place uses.
+
+Builder Sans, Builder Extended, Builder Mono, Highway Gothic, Roman Antique
+and Zekton have no open licence. [faces.tsv](assets/fonts/faces.tsv) names
+what is drawn instead: Figtree, Montserrat, Roboto Mono, Overpass, IM Fell
+English and Electrolize, with the line height of the original.

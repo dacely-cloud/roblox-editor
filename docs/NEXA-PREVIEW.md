@@ -227,6 +227,18 @@ its pending playback can start on the original track. The host never issues
 a second Play command. Restart only to replay
 events that have already ended or to recreate a deleted instance.
 
+### Fonts
+
+IDs of 16 digits starting with 87 are the player's own, not Roblox's: each is
+an openly licensed font file in `assets/fonts`, listed by `files.tsv` with its
+size and SHA-256. Text asks for the file of its face the first time it is
+drawn, and uses the nearest face already here, or the default font, until the
+file arrives. A host serves the folder as static files (with `licenses`) and
+answers these IDs from it without asking Roblox. They need no choice by the
+user, carry nothing about the place, and count towards the 128 reported IDs.
+A host that leaves them unanswered gets the default font, as before.
+`FONTS=off` in `checks/render-parity/web.mjs` shows that case.
+
 Run `PREVIEW_ASSETS=discover node checks/nexa-preview/check.mjs` to exercise
 a script that constructs an image reference during Play. The check verifies
 the exact ID, the absence of network requests from the player, live texture

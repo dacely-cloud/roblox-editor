@@ -32,6 +32,7 @@ pub mod fallback;
 pub mod float_mode;
 pub mod gui;
 pub mod font_enum;
+mod open_fonts;
 pub mod gui_modal;
 pub mod gui_sight;
 pub mod mouse_lock;

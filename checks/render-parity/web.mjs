@@ -3,7 +3,8 @@
 // call_ms is the draw call on the CPU, drawn_ms until the GPU has finished it.
 // CHROME names the browser; SOFTWARE=1 draws with SwiftShader. A place
 // needs its own camera script. HOLD=2000 draws nothing for that many ms after
-// Play while the simulation goes on, as a busy machine does.
+// Play while the simulation goes on, as a busy machine does. Fonts the player
+// asks for are answered from assets/fonts, as its host does; FONTS=off does not.
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
 import {once} from 'node:events';
@@ -17,6 +18,14 @@ import {keepFrames, readFrame} from '../nexa-preview/webgpu-canvas.mjs';
 const [dir, place, backend, output, quality = '13', seconds = '6'] = process.argv.slice(2);
 assert.ok(['webgpu', 'webgl2'].includes(backend) && output, 'PREVIEW_DIR PLACE.rbxl webgpu|webgl2 OUT.png [QUALITY] [SECONDS]');
 const [width, height] = [1280, 720];
+const fonts = new URL('../../assets/fonts/', import.meta.url);
+const files = new Map();
+if (process.env.FONTS !== 'off') {
+  for (const line of (await readFile(new URL('files.tsv', fonts), 'utf8')).split('\n')) {
+    const [id, file] = line.split('\t');
+    if (/^\d+$/.test(id)) files.set(id, new URL(file, fonts));
+  }
+}
 const types = {html: 'text/html', css: 'text/css', js: 'text/javascript', wasm: 'application/wasm'};
 // The player's own code, and what goes in its place to time a frame: the call
 // that draws it, then the wait until the GPU has finished it.
@@ -65,12 +74,30 @@ try {
   });
   const host = await listen(async (request, response) => {
     if (request.url === '/place') return response.end(await readFile(place));
+    const font = files.get(request.url.slice('/font/'.length));
+    if (font) return response.end(await readFile(font));
     response.setHeader('Content-Type', 'text/html');
     response.end(`<!doctype html><link rel="icon" href="data:,"><body style="margin:0"><script>
       window.messages = [];
       const channel = 'nexa.roblox.preview.v1';
+      const fonts = new Set(${JSON.stringify([...files.keys()])});
+      // One batch at a time: the player answers each with assetsAdded.
+      let delivery = Promise.resolve(), added;
+      const deliver = async id => {
+        const font = new Uint8Array(await (await fetch('/font/' + id)).arrayBuffer());
+        const record = new DataView(new ArrayBuffer(12 + font.length));
+        record.setBigUint64(0, BigInt(id), true);
+        record.setUint32(8, font.length, true);
+        new Uint8Array(record.buffer).set(font, 12);
+        const answer = new Promise(resolve => added = resolve);
+        say('addAssets', {count: 1, bytes: record.buffer});
+        await answer;
+      };
       addEventListener('message', ({source, data}) => {
-        if (source === frames[0] && data?.channel === channel && !['frame', 'missingAsset', 'output'].includes(data.type)) messages.push(data);
+        if (source !== frames[0] || data?.channel !== channel) return;
+        if (data.type === 'missingAsset' && fonts.has(data.id)) delivery = delivery.then(() => deliver(data.id));
+        else if (data.type === 'assetsAdded') added();
+        else if (!['frame', 'missingAsset', 'output'].includes(data.type)) messages.push(data);
       });
       window.say = async (type, more = {}) => {
         if (type === 'load') more = {name: 'place.rbxl', bytes: await (await fetch('/place')).arrayBuffer()};

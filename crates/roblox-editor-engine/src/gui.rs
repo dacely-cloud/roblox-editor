@@ -1117,6 +1117,8 @@ pub struct Gui {
     fonts_failed: HashSet<String>,
     /// The document `preload_faces` last ran for.
     faces_preloaded: Option<u64>,
+    /// Open font files here when faces were last chosen.
+    open_fonts_seen: usize,
     /// egui font size per Roblox TextSize, by family.
     em_ratio: HashMap<String, f32>,
     /// TextScaled sizes and reusable measurements of their size probes.
@@ -2959,7 +2961,7 @@ fn face_file(
             best = Some((cost, id));
         }
     }
-    best.map(|(_, id)| id.clone())
+    best.map(|(_, id)| id.clone()).or_else(|| crate::open_fonts::face(family, weight, italic))
 }
 
 /// Fonts for glyphs a game font lacks, matching Roblox Studio's fallback order:
@@ -3141,7 +3143,16 @@ impl Gui {
     /// one has turned up (what was drawn without it must be walked again).
     /// A GUI with text in a missing face (the test place's 200 NPC name tags)
     /// was walked every frame so that `family` would ask again.
+    ///
+    /// An open font file that arrived may be nearer than the face standing in
+    /// for it: every face is then chosen again.
     pub(crate) fn retry_missing_faces(&mut self, store: &mut AssetStore) -> bool {
+        let arrived = crate::open_fonts::arrived();
+        if arrived != self.open_fonts_seen {
+            self.open_fonts_seen = arrived;
+            self.faces.clear();
+            return true;
+        }
         let due: Vec<(String, u32, bool)> = self
             .faces
             .iter()
@@ -3225,7 +3236,8 @@ impl Gui {
             // drawn without it are kept until it turns up)
             return FontFamily::Proportional;
         };
-        if !store.allows(&path) {
+        let open = crate::open_fonts::is_face(&path);
+        if !open && !store.allows(&path) {
             return FontFamily::Proportional;
         }
         let reset_gen = FONT_RESET_GEN.load(std::sync::atomic::Ordering::Acquire);
@@ -3245,7 +3257,12 @@ impl Gui {
         if self.fonts_failed.contains(&path) {
             return FontFamily::Proportional;
         }
-        let bytes = match store.content(&path, None) {
+        let fetched = if open {
+            crate::open_fonts::bytes(&path).map_or_else(|| Fetch::Unavailable(path.clone()), Fetch::Ready)
+        } else {
+            store.content(&path, None)
+        };
+        let bytes = match fetched {
             Fetch::Ready(b) => b,
             Fetch::Pending => {
                 self.no_cache = Some("font loading");
@@ -5690,6 +5707,14 @@ struct StandaloneFonts {
 static STANDALONE_FONTS: std::sync::Mutex<Option<StandaloneFonts>> = std::sync::Mutex::new(None);
 
 fn local_face_bytes(family_json: &str, weight: u32, italic: bool) -> Option<(String, Vec<u8>)> {
+    studio_face_bytes(family_json, weight, italic).or_else(|| {
+        let id = crate::open_fonts::face(family_json, weight, italic)?;
+        let bytes = crate::open_fonts::bytes(&id)?;
+        Some((id, bytes.as_ref().clone()))
+    })
+}
+
+fn studio_face_bytes(family_json: &str, weight: u32, italic: bool) -> Option<(String, Vec<u8>)> {
     let raw = roblox_editor_core::assets::read_local_bytes(family_json, None)?;
     let j: serde_json::Value = serde_json::from_slice(&raw).ok()?;
     let mut best: Option<(u32, String, Vec<u8>)> = None;
