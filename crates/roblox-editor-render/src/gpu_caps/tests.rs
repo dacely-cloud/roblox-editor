@@ -419,6 +419,13 @@ fn powervr_vulkan_preferred_over_gles_and_rogue_uses_tight_bindings() {
         ..pvr_vk_caps
     };
     assert!(low_vk_caps.tight_bindings());
+
+    let low_webgpu_caps = GpuCaps {
+        name: "SwiftShader".into(),
+        backend: wgpu::Backend::BrowserWebGpu,
+        ..low_vk_caps
+    };
+    assert!(low_webgpu_caps.reduced_bindings() && !low_webgpu_caps.tight_bindings());
 }
 
 #[test]

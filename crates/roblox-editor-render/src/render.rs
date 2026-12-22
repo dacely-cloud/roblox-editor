@@ -45,8 +45,9 @@ const LSHADOW_FACE_STRIDE: u64 = 256;
 const LSHADOW_BLUR_STRIDE: u64 = 256;
 /// Tiles across each side of the local light shadow scratch atlas (4 × 4 = 16 faces per chunk).
 const LSHADOW_BLUR_GRID: u32 = 4;
-/// Floats per ShadowSlot (shader.wgsl): 6 view-projections, pos, fade.
-const LSHADOW_SLOT_FLOATS: usize = 6 * 16 + 4 + 4;
+/// Floats per ShadowSlot (shader.wgsl): pos, tile, and the projected face's
+/// clip x, y and w rows. 128 slots fit WebGL2's 16 KB uniform block.
+const LSHADOW_SLOT_FLOATS: usize = 5 * 4;
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -184,17 +185,17 @@ struct LShadowWork {
 /// with moving casters in the compact `work` scratch grid and filtered via
 /// separable EVSM blur (lshadow.rs).
 pub struct LightShadows {
-    _moments_tex: wgpu::Texture,
     moments_view: wgpu::TextureView,
     statics_tex: wgpu::Texture,
     sampler: wgpu::Sampler,
-    /// Atlas texture side in texels (`LSHADOW_ATLAS * scale`).
-    atlas_side: u32,
+    /// The faces' corner in the moments texture: below the sun's cascades when
+    /// they share its atlas.
+    top: u32,
     /// Small face side in texels (`LSHADOW_FACE * scale`); big faces are `unit * 2`.
     unit: u32,
     /// Compact scratch depth + linear-depth + separable EVSM blur resources (None when disabled).
     work: Option<LShadowWork>,
-    /// ShadowSlot per light (6 view-projections, position and signed inverse far distance, fade).
+    /// ShadowSlot per light.
     slots_buf: wgpu::Buffer,
     /// What slots_buf holds.
     slot_data: Vec<f32>,
@@ -207,19 +208,22 @@ pub struct LightShadows {
     /// Where each light's faces sit, and each slot's Studio chart size.
     atlas: crate::lshadow::Atlas,
     sizes: Vec<crate::lshadow::ChartSize>,
-    /// True when the atlas is a 1x1 dummy (WebGL2 / mobile budget); never render into it.
+    /// True when the atlas is a 1x1 dummy (tight bindings / mobile budget); never render into it.
     disabled: bool,
 }
 
 impl LightShadows {
-    fn new(device: &wgpu::Device, caps: &crate::gpu_caps::GpuCaps, reduced: bool, storage_buffers: bool) -> Self {
-        // Reduced-binding / mobile devices never bind or render the local light
-        // shadow atlas; avoid allocating unused VRAM. On capable desktop GPUs,
+    /// `shared`: the sun's atlas and its rows for the light faces, for devices
+    /// without a texture unit to spare for an atlas of their own.
+    fn new(device: &wgpu::Device, caps: &crate::gpu_caps::GpuCaps, disabled: bool, storage_buffers: bool, shared: Option<(wgpu::TextureView, crate::sun_shadow::LightArea)>) -> Self {
+        // Mobile devices never render light shadows; avoid allocating unused
+        // VRAM. On capable desktop GPUs,
         // double the atlas to 4096 (128 px small / 256 px big faces, matching
         // Studio's 128-384 px charts) while keeping the 160-block capacity and
         // storing static caches in 16-bit linear depth + a 1024² scratch grid
         // (~174 MB total vs Studio's ~220-250 MB local shadow budget).
-        let scale = if !reduced
+        let scale = if !disabled
+            && shared.is_none()
             && !cfg!(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))
             && !roblox_editor_core::roblox_editor_settings::weak_gpu()
             && caps.device_type != wgpu::DeviceType::Cpu
@@ -229,12 +233,13 @@ impl LightShadows {
         } else {
             1u32
         };
-        let side = if reduced { 1 } else { roblox_editor_core::mech::LSHADOW_ATLAS * scale };
+        let own = roblox_editor_core::mech::LSHADOW_ATLAS * scale;
+        let [width, height] = if disabled { [1, 1] } else { shared.as_ref().map_or([own, own], |(_, a)| a.size) };
         let unit = roblox_editor_core::mech::LSHADOW_FACE * scale;
-        let tex = |label: &str, side: u32, format, usage| {
+        let tex = |label: &str, [width, height]: [u32; 2], format, usage| {
             device.create_texture(&wgpu::TextureDescriptor {
                 label: Some(label),
-                size: wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 1 },
+                size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
@@ -244,9 +249,11 @@ impl LightShadows {
             })
         };
         use wgpu::TextureUsages as U;
-        let moments_tex = tex("light shadow moments", side, LSHADOW_FORMAT, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING);
-        let moments_view = moments_tex.create_view(&Default::default());
-        let statics_tex = tex("light shadow statics", side, LSHADOW_LIN_FORMAT, U::COPY_SRC | U::COPY_DST);
+        let (moments_view, top) = match shared {
+            Some((view, area)) => (view, area.top),
+            None => (tex("light shadow moments", [width, height], LSHADOW_FORMAT, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING).create_view(&Default::default()), 0),
+        };
+        let statics_tex = tex("light shadow statics", [width, height], LSHADOW_LIN_FORMAT, U::COPY_SRC | U::COPY_DST);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("light shadow"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -254,20 +261,20 @@ impl LightShadows {
             ..Default::default()
         });
         let n = roblox_editor_core::mech::LSHADOW_MAX_LIGHTS.max(1);
-        let work = if reduced {
+        let work = if disabled {
             None
         } else {
             let work_side = (unit * 2) * LSHADOW_BLUR_GRID;
             let lin_tex = tex(
                 "light shadow work lin",
-                work_side,
+                [work_side; 2],
                 LSHADOW_LIN_FORMAT,
                 U::RENDER_ATTACHMENT | U::TEXTURE_BINDING | U::COPY_SRC | U::COPY_DST,
             );
             let lin_view = lin_tex.create_view(&Default::default());
-            let depth_view = tex("light shadow work depth", work_side, DEPTH_FORMAT, U::RENDER_ATTACHMENT)
+            let depth_view = tex("light shadow work depth", [work_side; 2], DEPTH_FORMAT, U::RENDER_ATTACHMENT)
                 .create_view(&Default::default());
-            let blur_tex = tex("light shadow blur", work_side, LSHADOW_FORMAT, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING);
+            let blur_tex = tex("light shadow blur", [work_side; 2], LSHADOW_FORMAT, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING);
             let blur_view = blur_tex.create_view(&Default::default());
             let buf = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("light shadow blur passes"),
@@ -403,12 +410,8 @@ impl LightShadows {
         };
         let slots_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("light shadow slots"),
-            size: if storage_buffers { (n * LSHADOW_SLOT_FLOATS * 4) as u64 } else { 16 },
-            usage: if storage_buffers {
-                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST
-            } else {
-                wgpu::BufferUsages::COPY_DST
-            },
+            size: (n * LSHADOW_SLOT_FLOATS * 4) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | if storage_buffers { wgpu::BufferUsages::STORAGE } else { wgpu::BufferUsages::UNIFORM },
             mapped_at_creation: false,
         });
         let face_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -443,11 +446,10 @@ impl LightShadows {
             }],
         });
         Self {
-            _moments_tex: moments_tex,
             moments_view,
             statics_tex,
             sampler,
-            atlas_side: side,
+            top,
             unit,
             work,
             slots_buf,
@@ -456,13 +458,21 @@ impl LightShadows {
             face_layout,
             face_bg,
             planner: Default::default(),
-            atlas: crate::lshadow::Atlas::new((side / (unit * 3)) as usize, (side / (unit * 2)) as usize),
+            atlas: crate::lshadow::Atlas::new((width / (unit * 3)) as usize, (height / (unit * 2)) as usize),
             sizes: Vec::new(),
-            disabled: reduced,
+            disabled,
         }
     }
 
-    /// The six face view-projections of a light: 93° frusta (Studio's
+    /// Every face is to be drawn again (the atlas was cleared).
+    fn forget(&mut self) {
+        for slot in self.atlas.retain(|_| false) {
+            self.planner.forget(slot);
+        }
+    }
+
+    /// The six face view-projections of a light (shader.wgsl light_shadow
+    /// projects onto the same faces): 93° frusta (Studio's
     /// 1/0.94896), near LSHADOW_NEAR, far its Range.
     fn faces(pos: Vec3, range: f32) -> [(Mat4, Vec3); 6] {
         let axes = [Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y, Vec3::Z, -Vec3::Z];
@@ -2374,7 +2384,7 @@ mod cull_tests {
         let Some((mut r, rs, block)) = setup() else {
             return;
         };
-        if r.reduced || r.lshadow.disabled {
+        if r.lshadow.disabled {
             return;
         }
         // Floor + diagonal caster bar + shadowed PointLight above.
@@ -5809,7 +5819,11 @@ impl Renderer {
                 frag(
                     17,
                     wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        ty: if storage_lights {
+                            wgpu::BufferBindingType::Storage { read_only: true }
+                        } else {
+                            wgpu::BufferBindingType::Uniform
+                        },
                         has_dynamic_offset: false,
                         min_binding_size: None,
                     },
@@ -6003,15 +6017,11 @@ impl Renderer {
             anisotropy_clamp: low_aniso,
             ..Default::default()
         });
-        let lshadow = LightShadows::new(
-            device,
-            &caps,
-            reduced
+        let no_lshadow = tight
                 || cfg!(any(target_os = "ios", target_os = "android"))
-                || (cfg!(target_arch = "wasm32") && roblox_editor_core::roblox_editor_settings::mobile_ui()),
-            storage_lights,
-        );
-        let sun = crate::sun_shadow::SunShadows::new(device, &shadow_view);
+                || (cfg!(target_arch = "wasm32") && roblox_editor_core::roblox_editor_settings::mobile_ui());
+        let sun = crate::sun_shadow::SunShadows::new(device, &shadow_view, reduced && !no_lshadow);
+        let lshadow = LightShadows::new(device, &caps, no_lshadow, storage_lights, sun.light_area.map(|a| (sun.atlas_view.clone(), a)));
         // Studio's scene environment probe (env_probe.rs): binding 13 is its
         // current slot, 21 the slot it blends to.
         let probe = env_probe_gpu::ProbeGpu::new(device, queue, startup_samples(&caps), DEPTH_FORMAT, std::mem::size_of::<Globals>() as u64);
@@ -9415,6 +9425,7 @@ impl Renderer {
         // cam_pos.w is unused by the camera math. Keep material animation
         // continuous across scene rebuilds, independently of lighting time.
         let mut globals = frame.globals;
+        globals.sun_rect = globals.sun_rect.map(|r| self.sun.atlas_rect(r));
         self.last_view_proj = Mat4::from_cols_array_2d(&frame.globals.view_proj);
         self.last_cam_pos = Vec3::new(frame.globals.cam_pos[0], frame.globals.cam_pos[1], frame.globals.cam_pos[2]);
         self.last_cull_vp = frame.cull_view_proj;
@@ -9764,7 +9775,7 @@ impl Renderer {
         };
         // Each shadowed light's position and reach (its range around the
         // whole emitting rectangle, as its shadow pass below).
-        let lit_reach: Vec<(Vec3, f32)> = if self.reduced || self.lshadow.disabled {
+        let lit_reach: Vec<(Vec3, f32)> = if self.lshadow.disabled {
             Vec::new()
         } else {
             frame.lights[..frame.lights.len().min(roblox_editor_core::mech::MAX_LIGHTS)]
@@ -10329,8 +10340,9 @@ impl Renderer {
             }
         }
         crate::gpu_timing::mark(&mut encoder, "gpu: clouds");
-        if frame.shadows {
-            self.sun.clear_atlas_if_needed(&mut encoder);
+        if frame.shadows && self.sun.clear_atlas_if_needed(&mut encoder) && self.reduced {
+            // (the light faces share that atlas)
+            self.lshadow.forget();
         }
         let r_scope = roblox_editor_core::bench::scope("r_sun_encode");
         let mut sun_casters = self.sun_casters;
@@ -10711,8 +10723,8 @@ impl Renderer {
         // light or the static scene it sees changes; its moving casters are
         // drawn over a copy of that when they change; at most a budget of
         // lights a frame, the nearest and longest waiting first.
-        // (the reduced binding set and mobile memory budget have no light shadow atlas to read)
-        if !frame.wireframe && !self.reduced && !self.lshadow.disabled {
+        // (tight bindings and the mobile memory budget have no light shadow atlas)
+        if !frame.wireframe && !self.lshadow.disabled {
             let _ls = roblox_editor_core::bench::scope("r_lshadow");
             let unit = self.lshadow.unit;
             struct Lit<'a> {
@@ -10898,7 +10910,6 @@ impl Renderer {
             }
             let place_of: HashMap<usize, crate::lshadow::Place> =
                 updates.iter().filter_map(|u| self.lshadow.atlas.place(u.slot).map(|p| (u.slot, p))).collect();
-            let atlas_px = self.lshadow.atlas_side as f32;
             roblox_editor_core::bench::add("count: lshadow lights", lits.len() as f64, 1);
             roblox_editor_core::bench::add("count: lshadow lit movers", movers.len() as f64, 1);
             roblox_editor_core::bench::add("count: lshadow lights updated", updates.len() as f64, 1);
@@ -10913,7 +10924,6 @@ impl Renderer {
                 let o = l.slot * LSHADOW_SLOT_FLOATS;
                 let mut face_data = vec![0u8; 6 * LSHADOW_FACE_STRIDE as usize];
                 for (f, (vp, axis)) in l.faces[..l.count].iter().enumerate() {
-                    self.lshadow.slot_data[o + f * 16..o + f * 16 + 16].copy_from_slice(&vp.to_cols_array());
                     let mut uf = [0f32; 24];
                     uf[..16].copy_from_slice(&vp.to_cols_array());
                     uf[16..20].copy_from_slice(&[l.origin.x, l.origin.y, l.origin.z, l.inv]);
@@ -10922,11 +10932,15 @@ impl Renderer {
                     face_data[fo..fo + 96].copy_from_slice(bytemuck::cast_slice(&uf));
                 }
                 let signed_inv = if l.count == 1 { -l.inv } else { l.inv };
-                self.lshadow.slot_data[o + 96..o + 100].copy_from_slice(&[l.origin.x, l.origin.y, l.origin.z, signed_inv]);
-                // (fade, then the block's corner and a face's side in the atlas's uv)
+                let projected = l.faces[0].0;
+                for (at, row) in [(8, 0), (12, 1), (16, 3)] {
+                    self.lshadow.slot_data[o + at..o + at + 4].copy_from_slice(&projected.row(row).to_array());
+                }
+                self.lshadow.slot_data[o..o + 4].copy_from_slice(&[l.origin.x, l.origin.y, l.origin.z, signed_inv]);
+                // (fade, then the block's corner and a face's side in the atlas)
                 let p = place_of[&l.slot];
                 let (x0, y0) = p.face_origin(0, unit);
-                self.lshadow.slot_data[o + 101..o + 104].copy_from_slice(&[x0 as f32 / atlas_px, y0 as f32 / atlas_px, p.face_px(unit) as f32 / atlas_px]);
+                self.lshadow.slot_data[o + 5..o + 8].copy_from_slice(&[x0 as f32, (self.lshadow.top + y0) as f32, p.face_px(unit) as f32]);
                 queue.write_buffer(&self.lshadow.face_buf, l.slot as u64 * 6 * LSHADOW_FACE_STRIDE, &face_data);
                 slots_changed = true;
             }
@@ -10940,7 +10954,7 @@ impl Renderer {
                 } else {
                     0.0
                 };
-                let at = l.slot * LSHADOW_SLOT_FLOATS + 100;
+                let at = l.slot * LSHADOW_SLOT_FLOATS + 4;
                 if self.lshadow.slot_data[at] != fade {
                     self.lshadow.slot_data[at] = fade;
                     slots_changed = true;
@@ -11124,7 +11138,7 @@ impl Renderer {
                         let (hw, vw, vo) = lshadow_blur_kernel(side);
                         let raw_u = LBlurRaw {
                             tile_rect: [tx as f32, ty as f32, side as f32, 0.0],
-                            atlas_rect: [o.x as f32, o.y as f32, 0.0, 0.0],
+                            atlas_rect: [o.x as f32, (self.lshadow.top + o.y) as f32, 0.0, 0.0],
                             hw,
                             vw,
                             vo,
@@ -11221,8 +11235,9 @@ impl Renderer {
                             pass.set_pipeline(&work.v_pipe);
                             pass.set_bind_group(1, &work.v_bg, &[]);
                             for (j, &(_, _, o, side)) in chunk.iter().enumerate() {
-                                pass.set_viewport(o.x as f32, o.y as f32, side as f32, side as f32, 0.0, 1.0);
-                                pass.set_scissor_rect(o.x, o.y, side, side);
+                                let y = self.lshadow.top + o.y;
+                                pass.set_viewport(o.x as f32, y as f32, side as f32, side as f32, 0.0, 1.0);
+                                pass.set_scissor_rect(o.x, y, side, side);
                                 pass.set_bind_group(0, &work.pass_bg, &[((base + j) as u64 * LSHADOW_BLUR_STRIDE) as u32]);
                                 pass.draw(0..3, 0..1);
                             }
@@ -13640,12 +13655,12 @@ pub const UNIFORM_MAX_LIGHTS: usize = 64;
 
 /// shader.wgsl with the measured constants from mech.rs put in front.
 /// Globals bindings the reduced set leaves out: the local light shadow
-/// atlas (15), local light shadow slots (17), the BRDF table (14), the
-/// scene probe's blend target (21) and the lights per cell (23; every
+/// atlas (15; the faces share the sun's), the BRDF table (14), the scene
+/// probe's blend target (21) and the lights per cell (23; every
 /// light is walked there). With them the part pass binds 10 + 3 + 2
 /// textures, post 10 + 3 + 3: OpenGL's 16 texture units per pipeline, and
 /// zero storage buffers on OpenGL 4.0 / WebGL2.
-pub const REDUCED_BINDINGS: [u32; 5] = [14, 15, 17, 21, 23];
+pub const REDUCED_BINDINGS: [u32; 4] = [14, 15, 21, 23];
 
 /// Additional globals bindings dropped in ultra-tight mode (PowerVR Rogue GLES,
 /// MAX_TEXTURE_IMAGE_UNITS = 13): voxel occupancy (12) and indoor probe (13).
@@ -13790,9 +13805,15 @@ fn shader_source_all() -> String {
     )
 }
 
-/// Sun-shadow caster constants injected into `shader.wgsl`.
+/// Shadow constants injected into `shader.wgsl`.
 fn shadow_consts() -> String {
-    format!("const SHADOW_CASTER_MIN_ALPHA: f32 = {:?};\n", roblox_editor_core::mech::SHADOW_CASTER_MIN_ALPHA)
+    use roblox_editor_core::mech as m;
+    format!(
+        "const SHADOW_CASTER_MIN_ALPHA: f32 = {:?};\nconst LSHADOW_TAN_HALF_FOV: f32 = {:?};\nconst LSHADOW_MAX_LIGHTS: u32 = {}u;\n",
+        m::SHADOW_CASTER_MIN_ALPHA,
+        m::LSHADOW_TAN_HALF_FOV,
+        m::LSHADOW_MAX_LIGHTS
+    )
 }
 
 fn mip_levels(w: u32, h: u32) -> u32 {

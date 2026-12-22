@@ -186,6 +186,11 @@ impl Cascade {
         self.centre = (centre + correction(self.right) + correction(self.up)).as_vec3();
     }
 
+    /// Studs from depth 0 to depth 1.
+    fn depth(&self) -> f32 {
+        2.0 * self.radius + mech::SUN_CASCADE_PANCAKE
+    }
+
     fn matrix_at(&self, toward_sun: f32, sx: f32, sy: f32, ox: f32, oy: f32, c: Vec3) -> Mat4 {
         let r = self.radius;
         let depth = 2.0 * r + toward_sun;
@@ -261,10 +266,19 @@ pub fn uniforms(c: &[Cascade; CASCADES]) -> ([[[f32; 4]; 4]; CASCADES], [[f32; 4
     )
 }
 
+/// Clip space whose depth 0..1 also holds `extra` depths in front of the near
+/// plane. Without a depth clamp, moving the vertices in front of that plane
+/// onto it would tilt every tall or wide caster away from the sun, and its
+/// shadow would come off the ground; the blur undoes this per texel instead.
+fn extend_near(extra: f32) -> Mat4 {
+    let k = 1.0 / (1.0 + extra);
+    Mat4::from_cols(Vec4::X, Vec4::Y, Vec4::new(0.0, 0.0, k, 0.0), Vec4::new(0.0, 0.0, extra * k, 1.0))
+}
+
 const BLUR_WGSL: &str = r#"
 struct SunPass {
     vp: mat4x4<f32>,
-    rect: vec4<f32>,            // x tile texels, zw the tile's corner in the atlas
+    rect: vec4<f32>,            // x tile texels, y the depth map's extra range toward the sun (in cascade depths), zw the tile's corner in the atlas
     hw: array<vec4<f32>, 3>,    // across: centre weight, then one per texel out
     vw: array<vec4<f32>, 2>,    // down: centre weight, then one per tap pair
     vo: vec4<f32>,              // down: the tap pairs' texel offsets
@@ -282,7 +296,8 @@ fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
 
 fn moments(px: vec2<i32>) -> vec4<f32> {
     let hi = i32(u.rect.x) - 1;
-    let z = 2.0 * textureLoad(depth_tex, clamp(px, vec2<i32>(0), vec2<i32>(hi)), 0) - 1.0;
+    let d = textureLoad(depth_tex, clamp(px, vec2<i32>(0), vec2<i32>(hi)), 0);
+    let z = 2.0 * max(d - u.rect.y * (1.0 - d), 0.0) - 1.0;
     let ep = exp(EVSM_POS_EXP * z);
     let en = -exp(-EVSM_NEG_EXP * z);
     return vec4<f32>(ep, ep * ep, en, en * en);
@@ -343,8 +358,18 @@ struct Drawn {
     scene: u64,
 }
 
+/// The part of the atlas that holds the local lights' faces (render.rs
+/// LightShadows): every column from row `top`.
+#[derive(Clone, Copy, Debug)]
+pub struct LightArea {
+    pub top: u32,
+    pub size: [u32; 2],
+}
+
 /// The atlas, its passes and which tiles are current.
 pub struct SunShadows {
+    /// Rows below the cascades for the local lights, when they share the atlas.
+    pub light_area: Option<LightArea>,
     pub atlas_view: wgpu::TextureView,
     temp_view: wgpu::TextureView,
     /// Integer downscale divisor when `max_texture_dimension_2d < 3200` (e.g.
@@ -352,6 +377,8 @@ pub struct SunShadows {
     /// `[384, 768, 1024, 2048]` divide cleanly by 2 or 4 while keeping
     /// identical normalized UV rects in `Cascade::rect()`.
     scale: u32,
+    /// The depth pipelines clamp depth per fragment (`unclipped_depth`).
+    depth_clamp: bool,
     pass_buf: wgpu::Buffer,
     /// Group 1 of the depth pipelines: the cascade's SunPass.
     pub pass_layout: wgpu::BindGroupLayout,
@@ -370,8 +397,10 @@ pub struct SunShadows {
 
 impl SunShadows {
     /// `depth`: the square depth map the cascades are drawn into one at a
-    /// time (at least the largest scaled tile across).
-    pub fn new(device: &wgpu::Device, depth: &wgpu::TextureView) -> Self {
+    /// time (at least the largest scaled tile across). `lights`: with room for
+    /// the local lights' faces.
+    pub fn new(device: &wgpu::Device, depth: &wgpu::TextureView, lights: bool) -> Self {
+        let depth_clamp = device.features().contains(wgpu::Features::DEPTH_CLIP_CONTROL);
         let max_dim = device.limits().max_texture_dimension_2d.max(1);
         let max_atlas = mech::SUN_SHADOW_ATLAS[0].max(mech::SUN_SHADOW_ATLAS[1]);
         let mut scale = if max_atlas <= max_dim {
@@ -415,7 +444,9 @@ impl SunShadows {
             (mech::SUN_SHADOW_ATLAS[0] / scale).max(1),
             (mech::SUN_SHADOW_ATLAS[1] / scale).max(1),
         ];
-        let atlas_view = tex("sun shadow atlas", atlas_size);
+        let light_area = lights.then_some(LightArea { top: atlas_size[1], size: [atlas_size[0], mech::SUN_SHADOW_LIGHT_ROWS] });
+        let rows = atlas_size[1] + light_area.map_or(0, |a| a.size[1]);
+        let atlas_view = tex("sun shadow atlas", [atlas_size[0], rows]);
         let temp_view = tex("sun shadow blur", [side, side]);
         let pass_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("sun shadow passes"),
@@ -548,9 +579,11 @@ impl SunShadows {
         let h_pipe = pipe("sun shadow blur across", "fs_h", &[Some(&h_layout)]);
         let v_pipe = pipe("sun shadow blur down", "fs_v", &[Some(&pass_layout), Some(&v_layout)]);
         SunShadows {
+            light_area,
             atlas_view,
             temp_view,
             scale,
+            depth_clamp,
             pass_buf,
             pass_layout,
             pass_bg,
@@ -565,6 +598,13 @@ impl SunShadows {
             needs_clear: true,
             frame: 0,
         }
+    }
+
+    /// A cascade's tile (`Cascade::rect`) in the UV of this atlas, taller by the
+    /// light area.
+    pub fn atlas_rect(&self, [x, y, w, h]: [f32; 4]) -> [f32; 4] {
+        let k = self.light_area.map_or(1.0, |a| a.top as f32 / (a.top + a.size[1]) as f32);
+        [x, y * k, w, h * k]
     }
 
     /// Scaled square tile size in texels for cascade `tile`.
@@ -628,9 +668,10 @@ impl SunShadows {
 
     /// Clears the shadow atlas to unshadowed EVSM moments whenever the atlas
     /// is newly created, was forgotten, or cascade tile dimensions changed.
-    pub fn clear_atlas_if_needed(&mut self, encoder: &mut wgpu::CommandEncoder) {
+    /// Whether it did: the light area is cleared with it.
+    pub fn clear_atlas_if_needed(&mut self, encoder: &mut wgpu::CommandEncoder) -> bool {
         if !self.needs_clear {
-            return;
+            return false;
         }
         self.needs_clear = false;
         let far_p = mech::EVSM_POS_EXP.exp() as f64;
@@ -656,6 +697,7 @@ impl SunShadows {
             occlusion_query_set: None,
             multiview_mask: None,
         }));
+        true
     }
 
     /// Record that cascade `i` is being redrawn this frame outside `plan()`.
@@ -674,9 +716,10 @@ impl SunShadows {
             let tile = self.tile_side(c.tile);
             let ox = c.origin[0] / self.scale;
             let oy = c.origin[1] / self.scale;
+            let extra = if self.depth_clamp { 0.0 } else { mech::SUN_CASCADE_UNCLAMPED_DEPTH / c.depth() };
             let mut raw = PassRaw {
-                vp: c.view_proj_rel().to_cols_array_2d(),
-                rect: [tile as f32, 0.0, ox as f32, oy as f32],
+                vp: (extend_near(extra) * c.view_proj_rel()).to_cols_array_2d(),
+                rect: [tile as f32, extra, ox as f32, oy as f32],
                 hw: [0.0; 12],
                 vw: [0.0; 8],
                 vo: EVSM_V_OFFSETS[k],

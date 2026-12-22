@@ -248,18 +248,23 @@ fn light_culled(s: LightSpan, j: u32, world: vec3<f32>, n: vec3<f32>) -> bool {
 // Local light shadows (Studio's Future path, Studio measurements "Local light
 // shadows"): EVSM moments per cube face, packed in one atlas.
 struct ShadowSlot {
-    vp: array<mat4x4<f32>, 6>, // per face (+X, −X, +Y, −Y, +Z, −Z): view-projection
-    pos: vec4<f32>,            // light position, w 1 / Range
-    tile: vec4<f32>,           // x fade-in, yz the light's face block in the atlas (uv), w a face's side (lshadow.rs)
+    pos: vec4<f32>,  // light position, w 1 / Range (negative: a SurfaceLight's one projected face)
+    tile: vec4<f32>, // x fade-in, yz the light's face block in the atlas, w a face's side (texels; lshadow.rs)
+    x: vec4<f32>,    // the projected face's clip x, y and w of a world position
+    y: vec4<f32>,
+    w: vec4<f32>,
 };
-// (Bindings 14, 15, 17 and 21 are left out of the reduced binding set for
-// OpenGL's 16 texture units / WebGL2 & OpenGL 4.0 without storage buffers: render.rs REDUCED_BINDINGS.)
+// (Bindings 14, 15 and 21 are left out of the reduced binding set for
+// OpenGL's 16 texture units: render.rs REDUCED_BINDINGS. The light faces
+// then share the sun's atlas, as in Studio.)
 //#if FULL_BINDINGS
 @group(0) @binding(15) var lshadow_tex: texture_2d<f32>;
 //#endif
 @group(0) @binding(16) var lshadow_sampler: sampler;
-//#if FULL_BINDINGS
+//#if STORAGE_LIGHTS
 @group(0) @binding(17) var<storage, read> lshadow_slots: array<ShadowSlot>;
+//#else
+@group(0) @binding(17) var<uniform> lshadow_slots: array<ShadowSlot, LSHADOW_MAX_LIGHTS>;
 //#endif
 @group(0) @binding(20) var localgrid_tex: texture_3d<f32>;
 //#if STANDARD_BINDINGS
@@ -1511,43 +1516,62 @@ fn local_pbr(world: vec3<f32>, n: vec3<f32>, v: vec3<f32>, rough: f32,
     return result;
 }
 
+/// The atlas holding the light faces.
+fn lshadow_size() -> vec2<f32> {
+//#if FULL_BINDINGS
+    return vec2<f32>(textureDimensions(lshadow_tex));
+//#else
+    return vec2<f32>(textureDimensions(sun_evsm_tex));
+//#endif
+}
+fn lshadow_moments(uv: vec2<f32>) -> vec4<f32> {
+//#if FULL_BINDINGS
+    return textureSampleLevel(lshadow_tex, lshadow_sampler, uv, 0.0);
+//#else
+    return textureSampleLevel(sun_evsm_tex, lshadow_sampler, uv, 0.0);
+//#endif
+}
+
 /// Studio samples EVSM moments from the projected SurfaceLight shadow or
 /// the cube face along the light-to-point direction's largest axis.
 fn light_shadow(slot: i32, world: vec3<f32>) -> f32 {
-//#if FULL_BINDINGS
-    // (the slot's fields read where used: a copy of its six matrices,
-    // indexed by face, spilled out of registers per light per pixel)
     let pos = lshadow_slots[slot].pos;
-    let v = world - pos.xyz;
-    let a = abs(v);
-    var f = 0u;
-    // A negative inverse far distance selects the single projected face.
-    if (pos.w > 0.0) {
-        if (a.x >= a.y && a.x >= a.z) {
-            f = select(1u, 0u, v.x > 0.0);
-        } else if (a.y >= a.z) {
-            f = select(3u, 2u, v.y > 0.0);
-        } else {
-            f = select(5u, 4u, v.z > 0.0);
-        }
-    }
-    let clip = lshadow_slots[slot].vp[f] * vec4<f32>(world, 1.0);
-    let w = max(clip.w, 1e-4);
-    let ndc = clamp(clip.xy / w, vec2<f32>(-1.0), vec2<f32>(1.0));
     // (tile: x the shadow's fade-in, 0 while nothing of this light is drawn;
     // yz its block of 3 × 2 faces in the atlas, w a face's side: lshadow.rs)
     let t = lshadow_slots[slot].tile;
-    let cell = vec2<f32>(f32(f % 3u), f32(f / 3u));
-    let half_texel = 0.5 / vec2<f32>(textureDimensions(lshadow_tex));
-    let face_min = t.yz + cell * t.w + half_texel;
-    let face_max = t.yz + (cell + vec2<f32>(1.0)) * t.w - half_texel;
-    let uv = clamp(t.yz + (cell + ndc * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5)) * t.w, face_min, face_max);
-    let m = textureSampleLevel(lshadow_tex, lshadow_sampler, uv, 0.0);
+    if (t.x <= 0.0) {
+        return 1.0;
+    }
+    // The face's clip x, y and w (render.rs LightShadows::faces).
+    var clip: vec3<f32>;
+    var cell = vec2<f32>(0.0);
+    if (pos.w > 0.0) {
+        let v = world - pos.xyz;
+        let a = abs(v);
+        if (a.x >= a.y && a.x >= a.z) {
+            let back = v.x <= 0.0;
+            clip = vec3<f32>(select(v.z, -v.z, back), v.y, a.x);
+            cell = vec2<f32>(select(0.0, 1.0, back), 0.0);
+        } else if (a.y >= a.z) {
+            let back = v.y <= 0.0;
+            clip = vec3<f32>(select(v.x, -v.x, back), v.z, a.y);
+            cell = select(vec2<f32>(2.0, 0.0), vec2<f32>(0.0, 1.0), back);
+        } else {
+            let back = v.z <= 0.0;
+            clip = vec3<f32>(select(-v.x, v.x, back), v.y, a.z);
+            cell = vec2<f32>(select(1.0, 2.0, back), 1.0);
+        }
+        clip = vec3<f32>(clip.xy / LSHADOW_TAN_HALF_FOV, clip.z);
+    } else {
+        let p = vec4<f32>(world, 1.0);
+        clip = vec3<f32>(dot(lshadow_slots[slot].x, p), dot(lshadow_slots[slot].y, p), dot(lshadow_slots[slot].w, p));
+    }
+    let w = max(clip.z, 1e-4);
+    let ndc = clamp(clip.xy / w, vec2<f32>(-1.0), vec2<f32>(1.0));
+    let face_min = t.yz + cell * t.w;
+    let texel = clamp(face_min + (ndc * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5)) * t.w, face_min + vec2<f32>(0.5), face_min + vec2<f32>(t.w - 0.5));
+    let m = lshadow_moments(texel / lshadow_size());
     return mix(1.0, evsm_visibility(m, 2.0 * (w * abs(pos.w)) - 1.0), t.x);
-//#else
-    // Reduced bindings: no light shadow atlas (render.rs skips its pass).
-    return 1.0;
-//#endif
 }
 
 // The light shadow pass: one cube face at a time (render.rs), writing EVSM

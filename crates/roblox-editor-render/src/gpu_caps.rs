@@ -469,11 +469,11 @@ impl GpuCaps {
     }
 
     /// The renderer's main pass binds 13 + 3 + 2 textures in one stage; under
-    /// 24 (OpenGL's 16) it drops the local light shadow atlas, the scene
-    /// probe's blend target and the BRDF table (render.rs REDUCED_BINDINGS).
-    /// OpenGL also numbers texture units across every group of a pipeline
-    /// layout, whatever the stage, with 16 in all. Adapters without storage
-    /// buffers (OpenGL 4.0) also use reduced bindings to drop `lshadow_slots`.
+    /// 24 (OpenGL's 16) it draws the local light shadows into the sun's atlas
+    /// and drops the scene probe's blend target and the BRDF table (render.rs
+    /// REDUCED_BINDINGS). OpenGL also numbers texture units across every group
+    /// of a pipeline layout, whatever the stage, with 16 in all. Adapters
+    /// without storage buffers (OpenGL 4.0) use the same set: it has none.
     pub fn reduced_bindings(&self) -> bool {
         self.backend == wgpu::Backend::Gl
             || self.limits.max_sampled_textures_per_shader_stage < FULL_SAMPLED_TEXTURES
@@ -486,11 +486,13 @@ impl GpuCaps {
     /// while ANGLE/PowerVR rejects fragment shaders above `MAX_TEXTURE_IMAGE_UNITS(13)`.
     /// Tight mode also drops `lightocc_tex`, `indoor_tex`, and glass refraction
     /// snapshots so the main part shader fits in 11 fragment texture units.
+    /// 16 is WebGPU's own minimum, which its implementations hold to, so there
+    /// the reduced set is enough, as on WebGL2.
     pub fn tight_bindings(&self) -> bool {
         self.limits.max_sampled_textures_per_shader_stage < 16
             || is_powervr_rogue_gpu(&self.name)
             || (self.backend == wgpu::Backend::Gl && is_powervr_gpu(&self.name))
-            || (self.backend != wgpu::Backend::Gl
+            || (!matches!(self.backend, wgpu::Backend::Gl | wgpu::Backend::BrowserWebGpu)
                 && self.limits.max_sampled_textures_per_shader_stage <= 16)
     }
 
@@ -964,7 +966,7 @@ pub fn decide_lowend(caps: &GpuCaps) -> bool {
     if caps.reduced_bindings() {
         log::info!(
             target: "roblox_editor::gpu",
-            "reduced shader bindings ({:?}, {} sampled textures per stage): no local light shadows, scene probe blending or BRDF table (analytic fit)",
+            "reduced shader bindings ({:?}, {} sampled textures per stage): local light shadows in the sun's atlas, no scene probe blending or BRDF table (analytic fit)",
             caps.backend, caps.limits.max_sampled_textures_per_shader_stage
         );
     }

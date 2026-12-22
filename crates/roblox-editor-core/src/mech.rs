@@ -1127,11 +1127,13 @@ pub const SUN_CASCADE_SPLITS: [f32; 5] = [1e-5, 20.0, 45.0, 140.0, 600.0]; // vi
 pub const SUN_CASCADE_TILES: [u32; 4] = [384, 768, 1024, 2048]; // texels across each cascade's tile (a running Studio's atlas matrices)
 pub const SUN_CASCADE_SNAP: f32 = 8.0; // cascades 1..3 sit on a light-space grid of 2 × radius / this
 pub const SUN_CASCADE_PANCAKE: f32 = 64.0; // studs toward the sun a cascade's depth reaches beyond its sphere (a running Studio's matrices are 2 × radius + 64 deep)
+pub const SUN_CASCADE_UNCLAMPED_DEPTH: f32 = 8000.0; // studs more toward the sun a cascade's depth map holds where the GPU can't clamp depth (WebGL2); the blur flattens them onto the cascade's near side, texel by texel
 pub const SUN_CASCADE_CASTER_DEPTH: f32 = 2000.0; // studs toward the sun casters are gathered from
 pub const SUN_SHADOW_SWEEP: f32 = 2000.0; // studs a caster out of view is swept the way the sun's light travels: it casts only if that reaches the view (Studio 0.748 ShadowCascadeDispatchView::shouldVisitNode, its constant 2000)
 pub const SUN_CASCADE_UP_FLIP: f32 = 0.7; // light space's up turns from +Y to +Z when the light's |y| reaches this
 pub const SHADOW_SOFTNESS_BLUR: [f32; 2] = [1.71, 0.05]; // the blur's reach in studs = ShadowSoftness × [0] + [1] (as Studio); also what a cascade's sphere gives up for the shader's test
 pub const SUN_SHADOW_ATLAS: [u32; 2] = [3200, 2048]; // Roblox editor's atlas for the four tiles (Studio shares a 4096 × 7680 one with the local lights)
+pub const SUN_SHADOW_LIGHT_ROWS: u32 = 1024; // rows under the cascades for the local lights' faces where they share the sun's atlas (OpenGL, WebGL2): 1600 wide in a browser, 64 blocks of six 64 px faces, one for each light a uniform block holds
 pub const SUN_CASCADE_ORIGINS: [[u32; 2]; 4] = [[2816, 1024], [2048, 1024], [2048, 0], [0, 0]]; // each tile's corner in that atlas
 pub const SUN_DIST: f32 = 580.0; // Globals.sunDist: the sun's map hands off to the voxel sun from here, over 1 / HYBRID_LERP_SLOPE studs
 pub const LIGHT_INNER: f32 = 0.71; // light record m1 = Range × 1000 + this: full brightness to this × Range (all lights read)
