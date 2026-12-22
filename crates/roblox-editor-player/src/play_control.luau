@@ -1036,7 +1036,9 @@ acts.look = function(action)
 		reachable(thing)
 		if turnTo(function() return flat(bounds(thing).Position - alive().Position) end, 0.09) then return `Facing {nameOf(thing)}.` end
 	else
-		local degrees, from = action.amount or 90, heading()
+		-- Turning by a guess would be told as if it had been asked for.
+		local degrees, from = action.amount or 0, heading()
+		if degrees == 0 then fail("It needs an item to look at, or in amount the degrees to turn, such as 180 to turn around.") end
 		local look = CFrame.Angles(0, -math.rad(degrees), 0) * flat(workspace.CurrentCamera.CFrame.LookVector)
 		if turnTo(function() return look end, 0.09) then return `Turned {math.abs(math.round(degrees))} degrees {if degrees > 0 then "right" else "left"}, from facing {from} to facing {heading()} degrees.` end
 	end

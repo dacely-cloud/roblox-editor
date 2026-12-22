@@ -43,6 +43,8 @@ export async function checkControl(call, evaluate, command, origin) {
   while (!(await observe())) await pause(20);
   await done({act: 'jump'}, 'Jumped and landed');
   assert.doesNotMatch((await observe()).state, /in the air/, 'A jump is over only on the ground');
+  const guess = await act({act: 'look'});
+  assert.ok(!guess.ok && /degrees/.test(guess.say), 'A turn without an angle must ask for one');
   const chest = await find('Chest');
   assert.ok(!(await observe()).items.some(item => /password/i.test(item.name)), 'A password field must not be offered');
   // A ref stays good while the game runs on and collects its garbage.
