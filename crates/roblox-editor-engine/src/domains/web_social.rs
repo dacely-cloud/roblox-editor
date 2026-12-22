@@ -4,6 +4,10 @@
 use crate::runtime::*;
 use mlua::{Lua, MultiValue, Table, Value};
 use rbx_dom_weak::types::Ref;
+/// A player's policies when no account can be asked for them. Without them
+/// Roblox's own core scripts take the strictest region and draw its notices
+/// over the game.
+const DEFAULT_POLICY_JSON: &str = r#"{"areAdsAllowed":true,"arePaidRandomItemsRestricted":false,"allowedExternalLinkReferences":[],"isEligibleToPurchaseSubscription":false,"isPaidItemTradingAllowed":true,"isSubjectToChinaPolicies":false,"isContentSharingAllowed":true}"#;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "web_social_bulk.rs"]
 mod bulk;

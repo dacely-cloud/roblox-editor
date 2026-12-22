@@ -150,6 +150,24 @@ fn automatic_respawn_uses_server_delay() {
     assert_eq!(read(&mut game, Side::Server, changed), "false");
 }
 
+/// Without an account a player has Roblox's ordinary policies. No answer at all
+/// made the core scripts show the notices of the strictest region over the game.
+#[test]
+fn a_player_without_an_account_has_ordinary_policies() {
+    let (mut game, ctx) = playing();
+    run(&mut game, Side::Client, r#"
+        task.spawn(function()
+            _G.policies = game:GetService('PolicyService'):GetPolicyInfoForPlayerAsync(game.Players.LocalPlayer)
+        end)
+    "#);
+    for _ in 0..200 {
+        tick(&mut game, &ctx, 1);
+        if read(&mut game, Side::Client, "_G.policies ~= nil") == "true" { break }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(read(&mut game, Side::Client, "_G.policies.IsSubjectToChinaPolicies"), "false");
+}
+
 /// Review Focus 5: a new character gets a new ControlState and the inputs
 /// follow it.
 #[test]

@@ -68,8 +68,6 @@ fn status_err(code: u16) -> String {
     format!("HTTP {code} ({reason})")
 }
 
-const DEFAULT_POLICY_JSON: &str = r#"{"areAdsAllowed":true,"arePaidRandomItemsRestricted":false,"allowedExternalLinkReferences":[],"isEligibleToPurchaseSubscription":false,"isPaidItemTradingAllowed":true,"isSubjectToChinaPolicies":false,"isContentSharingAllowed":true}"#;
-
 pub fn install(lua: &Lua) -> mlua::Result<()> {
     lua.set_app_data(Jobs::default());
     lua.globals().set(

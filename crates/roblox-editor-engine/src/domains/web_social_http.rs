@@ -239,19 +239,25 @@ fn read(lua: &Lua, name: &str, a: &mlua::Table) -> mlua::Result<Read> {
         _ => return Err(rt_err("Unsupported web read")),
     })
 }
-pub(super) fn background(
+/// Runs `work` away from the Lua thread; `__ws_poll` returns its answer.
+fn job(
     lua: &Lua,
-    work: impl FnOnce(std::sync::Arc<roblox_editor_account::Session>, roblox_editor_account::web_social::CacheScope) -> Result<serde_json::Value,String> + Send + 'static,
+    work: impl FnOnce(roblox_editor_account::web_social::CacheScope) -> Result<String,String> + Send + 'static,
 ) -> mlua::Result<u64> {
     let (tx,rx)=mpsc::channel();
     let mut jobs=lua.app_data_mut::<Jobs>().ok_or_else(||rt_err("Web requests unavailable"))?;
     jobs.next+=1;let id=jobs.next;jobs.pending.insert(id,rx);
     let scope=jobs.scope.clone();drop(jobs);
     crate::runtime::domains::spawn_io(move || {
-        let result=login_session().and_then(|session|work(session,scope)).map(|value|value.to_string());
-        let _=tx.send(result);
+        let _=tx.send(work(scope));
     });
     Ok(id)
+}
+pub(super) fn background(
+    lua: &Lua,
+    work: impl FnOnce(std::sync::Arc<roblox_editor_account::Session>, roblox_editor_account::web_social::CacheScope) -> Result<serde_json::Value,String> + Send + 'static,
+) -> mlua::Result<u64> {
+    job(lua, move |scope| login_session().and_then(|session| work(session, scope)).map(|value| value.to_string()))
 }
 pub fn install(lua: &Lua) -> mlua::Result<()> {
     lua.globals().set("__ws_info_type", lua.create_function(|_, value: Value| {
@@ -317,6 +323,12 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                     let _ = tx.send(result);
                 });
                 return Ok(id);
+            }
+            if matches!(request, Read::Policy) {
+                return job(lua, move |scope| match login_session() {
+                    Ok(session) => request.fetch_in(&session, &scope).map(|value| value.to_string()).map_err(|e| e.to_string()),
+                    Err(_) => Ok(DEFAULT_POLICY_JSON.into()),
+                });
             }
             background(lua,move |session,scope|request.fetch_in(&session,&scope).map_err(|e|e.to_string()))
         })?,
