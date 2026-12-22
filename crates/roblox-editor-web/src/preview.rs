@@ -455,6 +455,9 @@ impl Player {
             let _scope = roblox_editor_core::bench::scope("viewport");
             game.preview_viewport(ui, self.started, kind)
         });
+        if let Some(playback) = self.playback.as_mut() {
+            playback.show_typed(game);
+        }
         self.profiler.frame(&self.context, game, false);
         roblox_editor_player::profiler_counters::sample(game);
         // Diagnostics stay on this canvas. Never expose adapter identifiers to the parent.

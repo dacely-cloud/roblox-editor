@@ -10,6 +10,8 @@ local HttpService = game:GetService("HttpService")
 local GuiService = game:GetService("GuiService")
 local PathfindingService = game:GetService("PathfindingService")
 local player = Players.LocalPlayer
+-- Asked before the player joined. The next question loads this again.
+if not player then error("The player has not joined yet.") end
 
 local MAX_ITEMS = 80
 local MAX_VISITED = 6000
@@ -362,7 +364,7 @@ end
 
 local function alive()
 	local root, humanoid = body()
-	if not root then fail("The character died or is not in the game.") end
+	if not root then fail("The character died.") end
 	return root, humanoid
 end
 
@@ -649,8 +651,11 @@ local function snapshot()
 	for _, stat in stats() do values[stat[1]] = stat[2] end
 	for _, tool in tools() do bag[tool] = tool.Name end
 	local _, humanoid = body()
-	local _, texts = interface()
+	local buttons, texts = interface()
 	local lines = {}
+	for _, button in buttons do
+		if button.role == "button" and button.state ~= "scrolled out of view" then lines[button.name] = true end
+	end
 	for _, text in texts do lines[text.name] = true end
 	return { values = values, bag = bag, health = humanoid and humanoid.Health or 0, lines = lines }
 end
@@ -729,8 +734,18 @@ end
 acts.jump = function(action)
 	local root, humanoid = alive()
 	if not action.ref then
-		local start, top = root.Position.Y, 0
-		rest(0.15, { keys = { "Space" } })
+		local waited = 0
+		while humanoid.FloorMaterial == Enum.Material.Air and humanoid:GetState() ~= Enum.HumanoidStateType.Swimming and waited < 3 do
+			waited += frame()
+			root, humanoid = alive()
+		end
+		-- Right after the character enters, its controls may not listen yet: hold the key until it rises.
+		local start, top, held = root.Position.Y, 0, 0
+		while held < 0.15 or (top < 0.5 and held < 2) do
+			held += frame({ keys = { "Space" } })
+			root = alive()
+			top = math.max(top, root.Position.Y - start)
+		end
 		for _ = 1, 40 do
 			frame()
 			root, humanoid = alive()
@@ -956,12 +971,26 @@ end
 
 local running, before
 
+-- The character enters a moment after Play starts, and again after a death.
+local ENTRY_SECONDS = 10
+local function awaitCharacter()
+	local waited = 0
+	while not body() do
+		if waited > ENTRY_SECONDS then fail("The game has not given the player a character.") end
+		waited += frame()
+	end
+	before = snapshot()
+end
+
 local function begin(action)
 	local act = acts[action.act]
 	if not act then return { done = true, ok = false, say = "The game cannot do that." } end
 	before = snapshot()
 	running = coroutine.create(function()
-		local ok, words = pcall(act, action)
+		local ok, words = pcall(function()
+			if action.act ~= "press" and action.act ~= "type" then awaitCharacter() end
+			return act(action)
+		end)
 		if not ok then
 			if type(words) ~= "table" then error(words, 0) end
 			return { done = true, ok = false, say = words.words .. changes(before) }

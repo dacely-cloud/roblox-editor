@@ -10,6 +10,9 @@ pub struct Simulation {
     game: Game,
     keyboard: PlayKeyboard,
     source: SnapshotSources,
+    /// The last input taken, and the last one the scripts have run with.
+    taken: u32,
+    applied: u32,
 }
 
 impl Simulation {
@@ -20,10 +23,13 @@ impl Simulation {
             game,
             keyboard: PlayKeyboard::unfocused(),
             source: SnapshotSources::default(),
+            taken: 0,
+            applied: 0,
         }
     }
 
-    fn controls(&mut self, mut input: Input) {
+    fn controls(&mut self, mut input: Input, number: u32) {
+        self.taken = number;
         // The simulation clock must never jump to the display frame number.
         input.frame_no = self.game.frame_no;
         input.keyboard.merge_edges(&self.keyboard);
@@ -48,6 +54,7 @@ impl Simulation {
         game.poll_assets();
         game.step_play(dt, &mut (), &self.keyboard, true);
         if side == Side::Client {
+            self.applied = self.taken;
             self.keyboard.clear_edges();
         }
         game.update_close_state();
@@ -74,6 +81,7 @@ impl Simulation {
         Frame {
             publication: Publication::capture(&mut self.game, &mut self.source, None, true, None),
             remote,
+            applied: self.applied,
         }
     }
 }
@@ -82,6 +90,8 @@ impl Simulation {
 struct Frame {
     publication: Publication,
     remote: Vec<Ref>,
+    /// The last input whose effects this publication includes.
+    applied: u32,
 }
 
 fn pose(doc: &Document, r: Ref) -> Option<Xform> {
@@ -116,6 +126,7 @@ fn blend(a: Xform, b: Xform, alpha: f32) -> Xform {
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Typing {
     input: Input,
+    number: u32,
     /// `GuiShare::focus_events`, for the scripts' Focused and FocusLost.
     focus: Vec<(Ref, bool, bool, Option<(u8, f32, f32)>)>,
     click: Option<(Ref, usize)>,
@@ -135,12 +146,18 @@ struct Answer {
 struct Typed {
     target: Ref,
     text: String,
-    frames: u8,
+    /// The input that carries it.
+    number: u32,
 }
 
-/// An edit sent with one frame's input runs after that frame is captured, so
-/// the second publication is the first with the scripts' answer to it.
-const TYPED_FRAMES: u8 = 2;
+impl Typed {
+    fn last(events: &[GuiEvent], number: u32) -> Option<Self> {
+        events.iter().rev().find_map(|event| match event {
+            GuiEvent::TextBoxUpdate { r, text: Some(text), .. } => Some(Self { target: *r, text: text.clone(), number }),
+            _ => None,
+        })
+    }
+}
 
 struct Motion {
     from: Xform,
@@ -154,13 +171,19 @@ pub struct Playback {
     keyboard: Option<PlayKeyboard>,
     moves: rustc_hash::FxHashMap<Ref, Motion>,
     typed: Option<Typed>,
+    /// How many inputs were sent.
+    sent: u32,
 }
 
 impl Playback {
-    fn keep_typed(&mut self, game: &mut Game) {
-        let Some(typed) = self.typed.as_mut() else { return };
-        typed.frames = typed.frames.saturating_sub(1);
-        if typed.frames == 0 || !game.doc.exists(typed.target) {
+    /// Shows what the player just typed without waiting for the scripts. Call
+    /// after each drawn frame: a page can draw twice between two publications.
+    pub fn show_typed(&mut self, game: &mut Game) {
+        if let Some(waiting) = game.play.as_ref().and_then(|s| Typed::last(&s.game.gui_events, self.sent + 1)) {
+            self.typed = Some(waiting);
+        }
+        let Some(typed) = &self.typed else { return };
+        if !game.doc.exists(typed.target) {
             self.typed = None;
             return;
         }
@@ -175,6 +198,7 @@ impl Playback {
         let Frame {
             publication: frame,
             remote,
+            applied,
         } = packet;
         let PublishedFrame::Updated(update) = &frame.frame else {
             self.moves.clear();
@@ -213,7 +237,10 @@ impl Playback {
                 self.moves.insert(part, Motion { from, to, at });
             }
         }
-        self.keep_typed(game);
+        if self.typed.as_ref().is_some_and(|typed| applied >= typed.number) {
+            self.typed = None;
+        }
+        self.show_typed(game);
     }
 
     pub fn draw_pose(&mut self, game: &mut Game) {
@@ -242,10 +269,9 @@ impl Playback {
     fn input(&mut self, game: &mut Game) -> Input {
         let keyboard = self.keyboard.take().unwrap_or_else(PlayKeyboard::unfocused);
         let input = Input::take(game, keyboard, preview_edits());
-        for event in &input.gui_events {
-            if let GuiEvent::TextBoxUpdate { r, text: Some(text), .. } = event {
-                self.typed = Some(Typed { target: *r, text: text.clone(), frames: TYPED_FRAMES });
-            }
+        self.sent += 1;
+        if let Some(typed) = Typed::last(&input.gui_events, self.sent) {
+            self.typed = Some(typed);
         }
         input
     }
@@ -266,7 +292,7 @@ mod native {
     impl NativePlayback {
         pub fn start(game: &mut Game) -> Option<Self> {
             let (tx, frames) = mpsc::sync_channel(1);
-            let (commands, rx) = mpsc::channel::<(Input, f32)>();
+            let (commands, rx) = mpsc::channel::<(Input, u32, f32)>();
             let doc = Document::from_play_dom(game.doc.dom.clone(), game.doc.title.clone());
             let cam = game.cam.clone();
             let viewport = game.viewport_rect;
@@ -291,8 +317,8 @@ mod native {
                     }
                     while sim.game.is_playing() {
                         match rx.recv_timeout(due.saturating_duration_since(Instant::now())) {
-                            Ok((input, dt)) => {
-                                sim.controls(input);
+                            Ok((input, number, dt)) => {
+                                sim.controls(input, number);
                                 sim.render(dt);
                                 if tx.send((sim.capture(), Instant::now())).is_err() {
                                     break;
@@ -329,7 +355,7 @@ mod native {
         pub fn frame(&mut self, game: &mut Game, ctx: &egui::Context, dt: f32) {
             self.playback.sample_keys(game, ctx);
             let input = self.playback.input(game);
-            if self.commands.as_ref().unwrap().send((input, dt)).is_ok() {
+            if self.commands.as_ref().unwrap().send((input, self.playback.sent, dt)).is_ok() {
                 if let Ok((frame, at)) = self.frames.recv() {
                     self.playback.receive(game, frame, at);
                     self.playback.draw_pose(game);
@@ -361,6 +387,8 @@ impl Simulation {
     pub fn start(&mut self) -> Result<Vec<u8>, String> {
         self.source = SnapshotSources::default();
         self.keyboard = PlayKeyboard::unfocused();
+        // The next playtest numbers its inputs from the start.
+        (self.taken, self.applied) = (0, 0);
         crate::preview::start(&mut self.game, roblox_editor_core::doc::DocKind::Place);
         if !self.game.is_playing() {
             return Err("Could not start the simulation".into());
@@ -370,7 +398,7 @@ impl Simulation {
     }
 
     pub fn accept(&mut self, bytes: &[u8]) -> Result<(), String> {
-        let Typing { input, focus, click } = rmp_serde::from_slice(bytes).map_err(|e| e.to_string())?;
+        let Typing { input, number, focus, click } = rmp_serde::from_slice(bytes).map_err(|e| e.to_string())?;
         {
             let mut share = roblox_editor_engine::gui::share();
             for event in &focus {
@@ -381,7 +409,7 @@ impl Simulation {
                 share.tb_focus_click = click;
             }
         }
-        self.controls(input);
+        self.controls(input, number);
         Ok(())
     }
 
@@ -433,6 +461,7 @@ impl Playback {
         let mut share = roblox_editor_engine::gui::share();
         let typing = Typing {
             input,
+            number: self.sent,
             focus: std::mem::take(&mut share.focus_events),
             click: share.tb_focus_click.take(),
         };
