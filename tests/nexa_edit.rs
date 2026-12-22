@@ -473,3 +473,20 @@ fn imports_every_model_the_request_names() {
     );
     assert_eq!(reply["saved"], true);
 }
+
+#[test]
+fn a_script_gets_the_union_and_the_cut_it_waits_for() {
+    let tmp = Scratch::new("csg");
+    let reply = tmp.run(
+        json!({
+            "output": tmp.0.join("scene.rbxl"),
+            "script": "local a = Instance.new('Part') a.Size = Vector3.new(3, 3, 3) a.Parent = workspace\n\
+                local b = a:Clone() b.Shape = 'Ball' b.CFrame = CFrame.new(1, 1, 1) b.Parent = workspace\n\
+                print(a:UnionAsync({b}).ClassName, a:SubtractAsync({b}).ClassName)",
+            "depth": 0,
+        }),
+        true,
+    );
+    let said = reply["output"][0].as_str().unwrap();
+    assert!(said.contains("UnionOperation UnionOperation"), "{said}");
+}

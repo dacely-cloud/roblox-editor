@@ -1335,6 +1335,11 @@ fn ops_poll(lua: &Lua, id: u64) -> mlua::Result<MultiValue> {
     Ok(MultiValue::from_iter([Value::Boolean(true), Value::Boolean(true), val]))
 }
 
+/// Whether a union, cut or sweep is still being worked out on another thread.
+pub fn working(lua: &Lua) -> bool {
+    lua.app_data_ref::<CsgJobs>().is_some_and(|jobs| !jobs.pending.is_empty())
+}
+
 pub fn step(lua: &Lua, _dt: f64) -> mlua::Result<()> {
     let Some(mut jobs) = lua.app_data_mut::<CsgJobs>() else {
         return Ok(());

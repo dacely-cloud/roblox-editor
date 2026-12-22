@@ -16117,6 +16117,11 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
         self.step_timers(dt, Due::Tasks);
     }
 
+    /// Whether a UnionAsync or its like still runs on another thread.
+    pub fn geometry_working(&self) -> bool {
+        domains::geometry::ops::working(&self.lua)
+    }
+
     /// One frame of Studio's edit DataModel (Studio 0.748 edit session, REE
     /// edit_points, style_edit_points). A render step (`rendering`: the view
     /// is drawn): the BindToRenderStep callbacks one after another,

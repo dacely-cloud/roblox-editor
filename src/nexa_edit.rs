@@ -195,7 +195,8 @@ fn edit(doc: Document, script: &str) -> Result<(Document, Vec<(Level, String)>),
     rt.bind_globals().map_err(|e| describe_error(&e))?;
     luau_eval::start_with_env(&rt.lua, script, 1, security::COMMAND, "=nexa", |_| Ok(()))?;
     rt.dispatch();
-    for frame in 0..=MAX_EDIT_FRAMES {
+    let mut frames = 0;
+    loop {
         if let Some(done) = luau_eval::poll_status(&rt.lua, 1) {
             done?;
             let mut world = rt.leave();
@@ -210,11 +211,17 @@ fn edit(doc: Document, script: &str) -> Result<(Document, Vec<(Level, String)>),
             doc.commit_pending_script_changes("Nexa edit");
             return Ok((doc, world.output));
         }
-        if frame < MAX_EDIT_FRAMES {
-            rt.edit_frame(1.0 / 60.0, false);
+        // UnionAsync and its like finish on another thread, in real time.
+        // (a job is dropped after 30 s: `geometry_ops::step`)
+        if rt.geometry_working() {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        } else if frames == MAX_EDIT_FRAMES {
+            return Err("Script did not finish within 600 edit frames".into());
+        } else {
+            frames += 1;
         }
+        rt.edit_frame(1.0 / 60.0, false);
     }
-    Err("Script did not finish within 600 edit frames".into())
 }
 
 // Keep the complete envelope under 64 KiB, counting JSON escaping.
