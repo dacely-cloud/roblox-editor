@@ -1945,6 +1945,94 @@ pub fn public_cached(id: u64) -> Result<Arc<Vec<u8>>, String> {
     result
 }
 
+/// A folder of Roblox's built-in material files that outlives this process,
+/// named by `ROBLOX_EDITOR_MATERIAL_CACHE`. Off unless that is set.
+///
+/// A Nexa editor session starts with an empty cache folder of its own, so
+/// without it every session downloads the same material maps again before the
+/// first picture of a part.
+#[cfg(target_os = "linux")]
+fn material_cache_dir() -> Option<PathBuf> {
+    std::env::var_os("ROBLOX_EDITOR_MATERIAL_CACHE").filter(|dir| !dir.is_empty()).map(PathBuf::from)
+}
+
+/// Writes a file that appears under its name only when it is complete. An
+/// ended process leaves nothing behind: until then the file has no name.
+#[cfg(target_os = "linux")]
+fn link_whole_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind, Write};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::OpenOptionsExt;
+    let dir = path.parent().ok_or(ErrorKind::InvalidInput)?;
+    let mut file = std::fs::OpenOptions::new().write(true).mode(0o600).custom_flags(libc::O_TMPFILE).open(dir)?;
+    file.write_all(bytes)?;
+    let from = std::ffi::CString::new(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
+    let to = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: both paths are NUL-terminated and outlive the call.
+    let linked = unsafe {
+        libc::linkat(libc::AT_FDCWD, from.as_ptr(), libc::AT_FDCWD, to.as_ptr(), libc::AT_SYMLINK_FOLLOW)
+    };
+    if linked == 0 { Ok(()) } else { Err(Error::last_os_error()) }
+}
+
+/// Replaces a kept file. Another process may have done the same just now.
+#[cfg(target_os = "linux")]
+fn keep_material(path: &Path, bytes: &[u8]) {
+    let _ = std::fs::remove_file(path);
+    if let Err(e) = link_whole_file(path, bytes) {
+        if e.kind() != std::io::ErrorKind::AlreadyExists {
+            log::warn!(target: "roblox_editor::assets", "material cache: {}: {e}", path.display());
+        }
+    }
+}
+
+/// [`public_cached`] for a file of a built-in material, read by `parse`.
+///
+/// With a material cache the file is kept there for later sessions. A kept
+/// file that `parse` refuses is downloaded again. `refresh`: Roblox can change
+/// this file under its id (a texture pack, not a picture), so a kept copy is
+/// compared with Roblox's in the background and replaced for the next session.
+pub fn material_cached<T>(
+    id: u64,
+    refresh: bool,
+    parse: impl Fn(&[u8]) -> Result<T, String>,
+) -> Result<T, String> {
+    // (a local override is this machine's own file, not Roblox's)
+    #[cfg(target_os = "linux")]
+    if let Some(dir) = material_cache_dir().filter(|_| local_asset_path(id).is_none()) {
+        let path = dir.join(format!("{id}.bin"));
+        if let Some(bytes) = read_cache_file(&path) {
+            if let Ok(parsed) = parse(&bytes) {
+                if refresh && !offline() {
+                    refresh_material(id, path, bytes);
+                }
+                return Ok(parsed);
+            }
+        }
+        let bytes = public_cached(id)?;
+        let parsed = parse(&bytes)?;
+        keep_material(&path, &bytes);
+        return Ok(parsed);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = refresh;
+    parse(&public_cached(id)?)
+}
+
+/// Downloads a kept file again and replaces it when Roblox has another one.
+/// Nothing waits for it: a failed download leaves the kept copy.
+#[cfg(target_os = "linux")]
+fn refresh_material(id: u64, path: PathBuf, kept: Vec<u8>) {
+    let _ = crate::task::spawn_named("material-refresh", move || {
+        if let Ok(bytes) = download_asset_bytes(id) {
+            if !bytes.is_empty() && bytes != kept {
+                keep_material(&path, &bytes);
+            }
+        }
+    });
+}
+
 /// Roblox's own copy of an asset (disk cache, else download), skipping the
 /// local store: the upload ledger holds an upload's source file (a decal's
 /// .png), not the asset Roblox made of it (a Model holding the Decal).
@@ -7253,6 +7341,24 @@ mod tests {
         std::env::remove_var("ROBLOX_EDITOR_LOCAL_ASSETS");
         std::env::remove_var("ROBLOX_EDITOR_CACHE_DIR");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A kept file appears whole under its name, never replaces one by
+    /// itself, and an unreadable one gives way to a new copy.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn material_files_are_kept_whole() {
+        let dir = std::env::temp_dir().join(format!("roblox-editor-materials-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("5.bin");
+        link_whole_file(&path, b"first").unwrap();
+        assert_eq!(read_cache_file(&path).as_deref(), Some(b"first".as_slice()));
+        assert_eq!(link_whole_file(&path, b"second").unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(read_cache_file(&path).as_deref(), Some(b"first".as_slice()));
+        keep_material(&path, b"second");
+        assert_eq!(read_cache_file(&path).as_deref(), Some(b"second".as_slice()));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

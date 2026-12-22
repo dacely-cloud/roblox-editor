@@ -1000,8 +1000,18 @@ pub fn wait(e: &Entry, timeout: std::time::Duration) -> Lookup {
 
 fn image(id: u64) -> Result<roblox_editor_core::texture::Rgba, String> {
     let bytes = roblox_editor_core::assets::public_cached(id)?;
-    let img = roblox_editor_core::texture::decode(&bytes).map_err(|e| format!("image {id}: {e}"))?;
+    layer_image(id, &bytes)
+}
+
+fn layer_image(id: u64, bytes: &[u8]) -> Result<roblox_editor_core::texture::Rgba, String> {
+    let img = roblox_editor_core::texture::decode(bytes).map_err(|e| format!("image {id}: {e}"))?;
     Ok(resized(img, LAYER_SIZE))
+}
+
+/// A map of one of Roblox's own materials: those are the same in every place,
+/// so a session may take them from an earlier one (`assets::material_cached`).
+fn builtin_image(id: u64) -> Result<roblox_editor_core::texture::Rgba, String> {
+    roblox_editor_core::assets::material_cached(id, false, |bytes| layer_image(id, bytes))
 }
 
 fn resized(img: roblox_editor_core::texture::Rgba, size: u32) -> roblox_editor_core::texture::Rgba {
@@ -1104,10 +1114,16 @@ fn build_pixels(pack_id: u64, color: u32) -> Result<([bool; 5], Pixels), String>
         });
     }
     let registered = roblox_editor_core::texture_pack::variant_pack(pack_id);
+    let builtin = registered.is_none() && preview::standard(pack_id);
     let pack = if let Some(pack) = registered { pack } else {
-        let xml = roblox_editor_core::assets::public_cached(pack_id)?;
-        roblox_editor_core::texture_pack::parse_pack(&String::from_utf8_lossy(&xml)).map_err(|e| format!("pack {pack_id}: {e}"))?
+        let parse = |xml: &[u8]| roblox_editor_core::texture_pack::parse_pack(&String::from_utf8_lossy(xml)).map_err(|e| format!("pack {pack_id}: {e}"));
+        if builtin {
+            roblox_editor_core::assets::material_cached(pack_id, true, parse)?
+        } else {
+            parse(&roblox_editor_core::assets::public_cached(pack_id)?)?
+        }
     };
+    let image = if builtin { builtin_image } else { image };
     let n = (LAYER_SIZE * LAYER_SIZE) as usize;
     let colour = pack.color.map(image).transpose()?;
     // A snapshot may carry the authored color without every auxiliary map.
