@@ -106,26 +106,32 @@ fn palette(c0: u16, c1: u16) -> [[i32; 3]; 4] {
     [p0, p1, mix(2, 1), mix(1, 2)]
 }
 
-/// Best indices for a palette, and the summed squared error.
-fn fit(texels: &[[u8; 4]; 16], pal: &[[i32; 3]; 4]) -> (u32, u64) {
-    let (mut bits, mut error) = (0u32, 0u64);
-    for (i, t) in texels.iter().enumerate() {
-        let (best, e) = (0..4)
-            .map(|k| {
-                let d: i32 = (0..3).map(|c| (t[c] as i32 - pal[k][c]).pow(2)).sum();
-                (k as u32, d as u64)
-            })
-            .min_by_key(|&(_, d)| d)
-            .unwrap_or((0, 0));
-        bits |= best << (2 * i);
-        error += e;
+/// A block's red, green and blue, a channel at a time.
+type Channels = [[i16; 16]; 3];
+
+/// Best indices for a palette (the first of equals), and the summed squared error.
+fn fit(texels: &Channels, pal: &[[i32; 3]; 4]) -> (u32, u64) {
+    let (mut best, mut least) = ([0i32; 16], [i32::MAX; 16]);
+    for (k, colour) in pal.iter().enumerate() {
+        let c = colour.map(|v| v as i16);
+        for i in 0..16 {
+            let square = |ch: usize| {
+                let d = (texels[ch][i] - c[ch]) as i32;
+                d * d
+            };
+            let d = square(0) + square(1) + square(2);
+            best[i] = if d < least[i] { k as i32 } else { best[i] };
+            least[i] = least[i].min(d);
+        }
     }
-    (bits, error)
+    let bits = best.iter().enumerate().fold(0u32, |bits, (i, &k)| bits | (k as u32) << (2 * i));
+    (bits, least.iter().sum::<i32>() as u64)
 }
 
 /// One colour block in four-colour mode (`c0 > c1`, or a solid `c0 == c1`
 /// with every index 0), valid for BC1 and as BC3's colour half.
 fn color_block(texels: &[[u8; 4]; 16]) -> [u8; 8] {
+    let channels: Channels = std::array::from_fn(|c| std::array::from_fn(|i| texels[i][c] as i16));
     let px: Vec<[f32; 3]> = texels.iter().map(|t| [t[0] as f32, t[1] as f32, t[2] as f32]).collect();
     let mean: [f32; 3] = std::array::from_fn(|c| px.iter().map(|p| p[c]).sum::<f32>() / 16.0);
     let mut cov = [[0f32; 3]; 3];
@@ -151,14 +157,14 @@ fn color_block(texels: &[[u8; 4]; 16]) -> [u8; 8] {
     let inset = (hi - lo) / 16.0;
     let end = |t: f32| -> [f32; 3] { std::array::from_fn(|c| mean[c] + axis[c] * t) };
     let mut ends = (end(hi - inset), end(lo + inset));
-    let mut best = finish(texels, pack565(ends.0), pack565(ends.1));
+    let mut best = finish(&channels, pack565(ends.0), pack565(ends.1));
     for _ in 0..2 {
         let Some(refined) = least_squares(&px, best.2) else { break };
         if refined.0 == ends.0 && refined.1 == ends.1 {
             break;
         }
         ends = refined;
-        let candidate = finish(texels, pack565(ends.0), pack565(ends.1));
+        let candidate = finish(&channels, pack565(ends.0), pack565(ends.1));
         if candidate.1 < best.1 {
             best = candidate;
         } else {
@@ -177,7 +183,7 @@ fn color_block(texels: &[[u8; 4]; 16]) -> [u8; 8] {
                         continue;
                     }
                     let moved = (c & !(max << shift)) | ((v as u16) << shift);
-                    let candidate = if end == 0 { finish(texels, moved, c1) } else { finish(texels, c0, moved) };
+                    let candidate = if end == 0 { finish(&channels, moved, c1) } else { finish(&channels, c0, moved) };
                     if candidate.1 < best.1 {
                         best = candidate;
                         improved = true;
@@ -193,7 +199,7 @@ fn color_block(texels: &[[u8; 4]; 16]) -> [u8; 8] {
 }
 
 /// Orders the endpoints for four-colour mode and picks indices.
-fn finish(texels: &[[u8; 4]; 16], a: u16, b: u16) -> ([u8; 8], u64, [u8; 16]) {
+fn finish(texels: &Channels, a: u16, b: u16) -> ([u8; 8], u64, [u8; 16]) {
     let (c0, c1) = if a >= b { (a, b) } else { (b, a) };
     let (bits, error) = if c0 == c1 {
         let pal = palette(c0, c1);
@@ -367,6 +373,32 @@ mod tests {
             }
         }
         mean_error(src, &out, &[0, 1, 2])
+    }
+
+    /// The first of equally near colours is taken, as a plain search takes it.
+    #[test]
+    fn fit_matches_a_plain_search() {
+        let mut seed = 1u32;
+        let mut next = |range: u32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 16) % range
+        };
+        for round in 0..5000 {
+            let range = [4, 40, 256][round % 3];
+            let texels: Channels = std::array::from_fn(|_| std::array::from_fn(|_| next(range) as i16));
+            let mut pal = palette(next(65536) as u16, next(65536) as u16);
+            if round % 5 == 0 {
+                pal[3] = pal[1];
+            }
+            let (mut bits, mut error) = (0u32, 0u64);
+            for i in 0..16 {
+                let far = |k: usize| (0..3).map(|c| (texels[c][i] as i32 - pal[k][c]).pow(2)).sum::<i32>();
+                let k = (0..4).min_by_key(|&k| far(k)).unwrap();
+                bits |= (k as u32) << (2 * i);
+                error += far(k) as u64;
+            }
+            assert_eq!(fit(&texels, &pal), (bits, error));
+        }
     }
 
     #[test]

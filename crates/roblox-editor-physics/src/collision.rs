@@ -230,15 +230,14 @@ fn save_cached(id: &str, fidelity: u32, hulls: &[Vec<Vec3>]) {
 #[cfg(target_os = "linux")]
 mod kept {
     use super::*;
-    use std::time::SystemTime;
+    use roblox_editor_core::kept as files;
 
     /// Above this many bytes the files unused for longest go, down to 3/4 of it
     /// (a decomposition takes about 20 KB).
     const LIMIT: u64 = 64 << 20;
 
     pub fn file(verts: &[rp::Vector], faces: &[[u32; 3]], fidelity: u32) -> Option<PathBuf> {
-        let dir = PathBuf::from(std::env::var_os("ROBLOX_EDITOR_COLLISION_CACHE").filter(|dir| !dir.is_empty())?);
-        Some(dir.join(name(verts, faces, fidelity)))
+        Some(files::folder("ROBLOX_EDITOR_COLLISION_CACHE")?.join(name(verts, faces, fidelity)))
     }
 
     pub fn name(verts: &[rp::Vector], faces: &[[u32; 3]], fidelity: u32) -> String {
@@ -257,53 +256,13 @@ mod kept {
     }
 
     pub fn load(path: &std::path::Path) -> Option<Vec<Vec<Vec3>>> {
-        let file = std::fs::File::open(path).ok()?;
-        let mut bytes = Vec::new();
-        std::io::Read::read_to_end(&mut &file, &mut bytes).ok()?;
-        let hulls = read_pieces(&bytes).filter(|h| !h.is_empty());
-        if hulls.is_some() {
-            // (its last use, for `prune`; a file that can't say so only goes sooner)
-            let _ = file.set_modified(SystemTime::now());
-        } else {
-            let _ = std::fs::remove_file(path);
-        }
-        hulls
+        files::load(path, |bytes| read_pieces(&bytes).filter(|h| !h.is_empty()))
     }
 
     pub fn save(path: &std::path::Path, hulls: &[Vec<Vec3>]) {
         static PRUNED: std::sync::Once = std::sync::Once::new();
-        PRUNED.call_once(|| path.parent().into_iter().for_each(|dir| prune(dir, LIMIT)));
-        // (another process may have kept the same shape just now)
-        if let Err(e) = roblox_editor_core::assets::link_whole_file(path, &pieces_bytes(hulls)) {
-            if e.kind() != std::io::ErrorKind::AlreadyExists {
-                eprintln!("collision: {} not kept: {e}", path.display());
-            }
-        }
-    }
-
-    /// Run before a process keeps its first shape.
-    pub fn prune(dir: &std::path::Path, limit: u64) {
-        let Ok(entries) = std::fs::read_dir(dir) else { return };
-        let mut files: Vec<(SystemTime, u64, PathBuf)> = entries
-            .flatten()
-            .filter_map(|e| {
-                let m = e.metadata().ok().filter(|m| m.is_file())?;
-                Some((m.modified().ok()?, m.len(), e.path()))
-            })
-            .collect();
-        let mut total: u64 = files.iter().map(|f| f.1).sum();
-        if total <= limit {
-            return;
-        }
-        files.sort();
-        for (_, len, path) in files {
-            if total <= limit / 4 * 3 {
-                break;
-            }
-            if std::fs::remove_file(path).is_ok() {
-                total -= len;
-            }
-        }
+        PRUNED.call_once(|| path.parent().into_iter().for_each(|dir| files::prune(dir, LIMIT)));
+        files::save(path, &pieces_bytes(hulls));
     }
 }
 
@@ -844,9 +803,9 @@ mod tests {
         }
         assert_eq!(kept::load(&paths[0]), Some(hulls.clone()));
         let len = std::fs::metadata(&paths[0]).unwrap().len();
-        kept::prune(&dir, len * 4);
+        roblox_editor_core::kept::prune(&dir, len * 4);
         assert!(paths.iter().all(|p| p.exists()));
-        kept::prune(&dir, len * 3);
+        roblox_editor_core::kept::prune(&dir, len * 3);
         assert_eq!(paths.each_ref().map(|p| p.exists()), [true, false, false, true]);
         std::fs::write(&paths[0], b"broken").unwrap();
         assert_eq!(kept::load(&paths[0]), None);

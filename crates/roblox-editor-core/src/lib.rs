@@ -58,6 +58,8 @@ pub mod apply_budget;
 pub mod assets;
 pub mod asset_import;
 pub mod embedded_assets;
+#[cfg(target_os = "linux")]
+pub mod kept;
 pub mod local_assets;
 pub mod asset_work;
 pub mod offload;
