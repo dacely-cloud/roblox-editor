@@ -291,10 +291,11 @@ local function world(from)
 			if owner or humanoid then
 				add(thing, if owner then "player" else "character", 0.5, humanoid and `health {math.round(humanoid.Health)}`)
 				listed = true
-			elseif not listed and thing:FindFirstChildWhichIsA("BasePart", true) then
+			elseif not (listed and generic[thing.Name]) and thing:FindFirstChildWhichIsA("BasePart", true) then
+				-- A named model inside another one, such as a chest in a house, comes after what stands alone.
 				local _, size = thing:GetBoundingBox()
 				if math.max(size.X, size.Z) <= 120 then
-					add(thing, "object", if generic[thing.Name] then 2.5 else 1)
+					add(thing, "object", if listed then 3 elseif generic[thing.Name] then 2.5 else 1)
 					listed = true
 				end
 			end
@@ -309,7 +310,7 @@ local function world(from)
 	end
 	for _, child in workspace:GetChildren() do visit(child, false) end
 	table.sort(found, function(a, b) return a.score < b.score end)
-	return found
+	return found, visited > MAX_VISITED
 end
 
 local function stats()
@@ -389,8 +390,12 @@ local function observe()
 	local camera = workspace.CurrentCamera
 	local from = root and root.Position or camera.CFrame.Position
 	local seen = {}
-	for _, entry in world(from) do
-		if #items >= MAX_ITEMS then break end
+	local found, cut = world(from)
+	for _, entry in found do
+		if #items >= MAX_ITEMS then
+			cut = true
+			break
+		end
 		local name = nameOf(entry.thing)
 		local key = entry.role .. name
 		seen[key] = (seen[key] or 0) + 1
@@ -403,6 +408,7 @@ local function observe()
 	local acts = { "press", "type" }
 	-- An act waits for a character that is about to enter.
 	if root or Players.CharacterAutoLoads then for _, act in { "move-to", "jump", "look", "use", "equip" } do table.insert(acts, act) end end
+	if cut then state ..= ", more things further away are not listed" end
 	return { state = state, items = items, acts = acts }
 end
 
@@ -986,13 +992,19 @@ acts.jump = function(action)
 			root = alive()
 			top = math.max(top, root.Position.Y - start)
 		end
-		for _ = 1, 40 do
-			frame()
+		-- A jump is over when the character has landed. Low gravity or a deep fall may take longer.
+		local flown = 0
+		while flown < 3 do
+			flown += frame()
 			root, humanoid = alive()
 			top = math.max(top, root.Position.Y - start)
-			if top > 1 and humanoid.FloorMaterial ~= Enum.Material.Air then break end
+			if humanoid.FloorMaterial ~= Enum.Material.Air and (top > 1 or flown > 0.7) then break end
 		end
-		if top > 1 then return "Jumped." end
+		if top > 1 then
+			if humanoid.FloorMaterial == Enum.Material.Air then return "Jumped and is still in the air." end
+			local floor = floorUnder(root)
+			return if floor then `Jumped and landed on {titleOf(floor)}.` else "Jumped and landed."
+		end
 		fail("The character did not leave the ground. This game may not allow jumping here.")
 	end
 	local thing = needThing(action)
