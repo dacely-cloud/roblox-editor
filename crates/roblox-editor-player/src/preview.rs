@@ -14,7 +14,7 @@ pub(crate) use sprites::Sprites;
 
 use crate::game::Game;
 use glam::Vec3;
-use rbx_dom_weak::{types::Vector3, ustr, InstanceBuilder, WeakDom};
+use rbx_dom_weak::{types::{Variant, Vector3}, ustr, InstanceBuilder, WeakDom};
 use roblox_editor_core::doc::{self, DocKind, Document};
 use roblox_editor_engine::rig::RigType;
 use roblox_editor_engine::runtime::{RunMode, Side};
@@ -153,6 +153,8 @@ pub(crate) struct PreviewAssets {
     materials: Vec<u64>,
     material_bytes: usize,
     used: usize,
+    /// Every number in the opened file that can be a cloud asset ID ([`named_ids`]).
+    named: HashSet<u64>,
 }
 
 impl PreviewAssets {
@@ -235,6 +237,7 @@ impl PreviewDocument {
         }
         game.preview_assets.clear();
         game.preview_assets.used = self.used;
+        game.preview_assets.named = named_ids(&self.doc.dom);
         // Desktop can attach the pinned record at open, before the Play button
         // appears. An ordinary asset ID with unrelated bytes stays an asset.
         let mut assets = self.assets;
@@ -373,11 +376,38 @@ impl Game {
 }
 
 impl Game {
+    /// Warns about a texture the host cannot deliver, except one that only the
+    /// player's own default character shows: that is no fault of the game.
     pub(crate) fn preview_asset_unavailable(&mut self, id: u64) {
-        if roblox_editor_core::assets::preview_delivery::finish(id, false) {
+        if roblox_editor_core::assets::preview_delivery::finish(id, false)
+            && (self.preview_assets.named.contains(&id) || !roblox_editor_engine::rig::stock_character_asset(id))
+        {
             self.warn(format!("Texture rbxassetid://{id} unavailable in this preview"));
         }
     }
+}
+
+/// The cloud assets a file names: in its content, and as any number written in
+/// a script or another text, which is how scripts give their asset IDs.
+fn named_ids(dom: &WeakDom) -> HashSet<u64> {
+    let mut ids = HashSet::new();
+    let mut text = |s: &str| {
+        ids.extend(
+            s.split(|c: char| !c.is_ascii_digit())
+                .filter(|n| (6..=19).contains(&n.len()))
+                .filter_map(|n| n.parse::<u64>().ok()),
+        );
+    };
+    for value in dom.descendants().flat_map(|i| i.properties.values()) {
+        match value {
+            Variant::String(s) => text(s),
+            Variant::ContentId(c) => text(c.as_str()),
+            Variant::Content(c) => text(c.as_uri().unwrap_or_default()),
+            Variant::Int64(n) => text(&n.to_string()),
+            _ => {}
+        }
+    }
+    ids
 }
 
 /// Bound decoded XML and binary data before adding any synthetic model services.

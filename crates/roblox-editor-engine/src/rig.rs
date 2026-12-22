@@ -710,6 +710,34 @@ pub fn studio_character_file(rig: RigType) -> Option<std::path::PathBuf> {
     (roblox_editor_core::studio_vfs::exists_vfs_path(&p) || p.exists()).then_some(p)
 }
 
+/// Whether Roblox's own default character names this cloud asset: a player
+/// asks for it with every character, whatever the place holds. Read from the
+/// installed character files, so no list of IDs can go out of date.
+pub fn stock_character_asset(id: u64) -> bool {
+    [RigType::R15, RigType::R6]
+        .into_iter()
+        .filter_map(studio_character_file)
+        .flat_map(|path| [path.with_file_name("defaultDynamicHead.rbxm"), path])
+        .filter_map(|path| {
+            let bytes = roblox_editor_core::studio_vfs::read_vfs_path(&path)
+                .map(|b| b.as_ref().clone())
+                .or_else(|| std::fs::read(&path).ok())?;
+            Document::decode(&bytes).ok()
+        })
+        .any(|file| {
+            file.descendants().any(|i| {
+                i.properties.values().any(|v| {
+                    let uri = match v {
+                        Variant::ContentId(c) => Some(c.as_str()),
+                        Variant::Content(c) => c.as_uri(),
+                        _ => None,
+                    };
+                    uri.and_then(roblox_editor_core::assets::asset_ref).is_some_and(|a| a.id == id)
+                })
+            })
+        })
+}
+
 fn dom_child(dom: &rbx_dom_weak::WeakDom, parent: Ref, name: &str) -> Option<Ref> {
     dom.get_by_ref(parent)?
         .children()
