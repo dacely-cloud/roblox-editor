@@ -25,9 +25,27 @@ const MEMBERS: &[(&str, usize, usize)] = &[
     ("content/textures/face.png", 760, 766),
 ];
 
+// The classic (R6) body's meshes: bytes [217895,220704) of the same
+// content-avatar.zip, the local headers between them included, as (path, offset, compressed,
+// expanded). A host that has them appends them to either pack above; without
+// them these limbs are plain boxes.
+const LIMBS_BYTES: usize = 2_809;
+const RIG_AND_LIMBS: usize = RIG_BYTES + LIMBS_BYTES;
+const FACE_AND_LIMBS: usize = WITH_FACE + LIMBS_BYTES;
+const LIMBS_HASH: &str = "edd1746bc8c59bf0723e2a83c51891fe1989c7ecaf5fbb601cdfe015d7bec0ad";
+const LIMBS: &[(&str, usize, usize, usize)] = &[
+    ("content/avatar/meshes/leftarm.mesh", 0, 534, 2_065),
+    ("content/avatar/meshes/leftleg.mesh", 583, 518, 2_065),
+    ("content/avatar/meshes/rightarm.mesh", 1_151, 521, 2_065),
+    ("content/avatar/meshes/rightleg.mesh", 1_722, 513, 2_065),
+    ("content/avatar/meshes/torso.mesh", 2_282, 527, 2_065),
+];
+
+type Mounted = Vec<(&'static str, Arc<Vec<u8>>)>;
+
 // A native child or WASM instance serves one isolated game. Restart retains
 // the same read-only mount. No game script can choose paths or replace bytes.
-static AVATAR: OnceLock<Vec<Arc<Vec<u8>>>> = OnceLock::new();
+static AVATAR: OnceLock<Mounted> = OnceLock::new();
 
 pub fn avatar_installed() -> bool {
     AVATAR.get().is_some()
@@ -37,39 +55,47 @@ pub(super) fn read(path: &str) -> Option<Arc<Vec<u8>>> {
     let files = AVATAR.get()?;
     #[cfg(windows)]
     let path = path.trim_start_matches('\\').replace('\\', "/");
-    let index = MEMBERS
-        .iter()
-        .position(|(name, _, _)| path.eq_ignore_ascii_case(name))?;
-    files.get(index).cloned()
+    files.iter().find(|(name, _)| path.eq_ignore_ascii_case(name)).map(|(_, file)| file.clone())
 }
 
-fn decode(mut bytes: &[u8]) -> Option<Vec<Arc<Vec<u8>>>> {
-    let expected = match bytes.len() {
-        RIG_BYTES => RIG_HASH,
-        WITH_FACE => WITH_FACE_HASH,
+fn inflate(source: &[u8], expanded: usize) -> Option<Arc<Vec<u8>>> {
+    let mut file = Vec::with_capacity(expanded);
+    flate2::read::DeflateDecoder::new(source)
+        .take(expanded as u64 + 1)
+        .read_to_end(&mut file)
+        .ok()?;
+    (file.len() == expanded).then(|| Arc::new(file))
+}
+
+fn matches_hash(bytes: &[u8], hash: &str) -> bool {
+    blake3::hash(bytes).to_hex().as_str() == hash
+}
+
+fn decode(bytes: &[u8]) -> Option<Mounted> {
+    let (hash, size) = match bytes.len() {
+        RIG_BYTES | RIG_AND_LIMBS => (RIG_HASH, RIG_BYTES),
+        WITH_FACE | FACE_AND_LIMBS => (WITH_FACE_HASH, WITH_FACE),
         _ => return None,
     };
-    if blake3::hash(bytes).to_hex().as_str() != expected {
+    let (mut rig, limbs) = bytes.split_at(size);
+    if !matches_hash(rig, hash) || !(limbs.is_empty() || matches_hash(limbs, LIMBS_HASH)) {
         return None;
     }
-    let mut files = Vec::with_capacity(MEMBERS.len());
-    for &(_, compressed, expanded) in MEMBERS {
-        if bytes.is_empty() {
+    let mut files = Vec::with_capacity(MEMBERS.len() + LIMBS.len());
+    for &(name, compressed, expanded) in MEMBERS {
+        if rig.is_empty() {
             break;
         }
-        let (source, rest) = bytes.split_at_checked(compressed)?;
-        let mut file = Vec::with_capacity(expanded);
-        flate2::read::DeflateDecoder::new(source)
-            .take(expanded as u64 + 1)
-            .read_to_end(&mut file)
-            .ok()?;
-        if file.len() != expanded {
-            return None;
-        }
-        files.push(Arc::new(file));
-        bytes = rest;
+        let (source, rest) = rig.split_at_checked(compressed)?;
+        files.push((name, inflate(source, expanded)?));
+        rig = rest;
     }
-    bytes.is_empty().then_some(files)
+    if !limbs.is_empty() {
+        for &(name, offset, compressed, expanded) in LIMBS {
+            files.push((name, inflate(limbs.get(offset..offset + compressed)?, expanded)?));
+        }
+    }
+    rig.is_empty().then_some(files)
 }
 
 // Tails of the two Studio ZIPs in version-9b2d1d8c74404035 starting at
@@ -140,15 +166,15 @@ pub fn load_cached_avatar() {
     let path = std::path::PathBuf::from(dir).join("nexa-avatar.bin");
     if !crate::offline::enabled()
         || !path.symlink_metadata().is_ok_and(|m| {
-            m.is_file() && (m.len() == RIG_BYTES as u64 || m.len() == WITH_FACE as u64)
+            m.is_file() && [RIG_BYTES, WITH_FACE, RIG_AND_LIMBS, FACE_AND_LIMBS].contains(&(m.len() as usize))
         })
     {
         return;
     }
     if let Ok(file) = std::fs::File::open(path) {
-        let mut bytes = Vec::with_capacity(WITH_FACE);
+        let mut bytes = Vec::with_capacity(FACE_AND_LIMBS);
         if file
-            .take(WITH_FACE as u64 + 1)
+            .take(FACE_AND_LIMBS as u64 + 1)
             .read_to_end(&mut bytes)
             .is_ok()
         {
@@ -167,8 +193,38 @@ mod tests {
         assert!(!mount_scripts(&[]));
         assert_eq!(MEMBERS[..4].iter().map(|m| m.1).sum::<usize>(), RIG_BYTES);
         assert_eq!(MEMBERS.iter().map(|m| m.1).sum::<usize>(), WITH_FACE);
-        for size in [0, RIG_BYTES - 1, RIG_BYTES, WITH_FACE, WITH_FACE + 1] {
+        // The limbs lie where the archive's local headers put them, to the last byte.
+        for w in LIMBS.windows(2) {
+            assert_eq!(w[1].1, w[0].1 + w[0].2 + 30 + w[1].0["content/avatar/".len()..].len());
+        }
+        let last = LIMBS[LIMBS.len() - 1];
+        assert_eq!(last.1 + last.2, LIMBS_BYTES);
+        for size in [0, RIG_BYTES - 1, RIG_BYTES, WITH_FACE, WITH_FACE + 1, RIG_AND_LIMBS, FACE_AND_LIMBS] {
             assert!(decode(&vec![0; size]).is_none());
+        }
+    }
+
+    /// The pack a host assembles from the public archives (Roblox content,
+    /// so kept outside the repository).
+    #[test]
+    #[ignore = "set STUDIO_AVATAR_PACK to a host's pack with face and limbs"]
+    fn a_real_pack_mounts_the_classic_limbs() {
+        let bytes = std::fs::read(std::env::var_os("STUDIO_AVATAR_PACK").unwrap()).unwrap();
+        assert_eq!(bytes.len(), FACE_AND_LIMBS);
+        let names = |b: &[u8]| decode(b).map(|f| f.iter().map(|(n, _)| *n).collect::<Vec<_>>());
+        let all = names(&bytes).unwrap();
+        assert_eq!(all.len(), MEMBERS.len() + LIMBS.len());
+        // As hosts sent it before, and without the optional face.
+        assert_eq!(names(&bytes[..WITH_FACE]).unwrap().len(), MEMBERS.len());
+        let plain = [&bytes[..RIG_BYTES], &bytes[WITH_FACE..]].concat();
+        assert_eq!(names(&plain).unwrap().len(), MEMBERS.len() - 1 + LIMBS.len());
+        for at in [0, WITH_FACE, FACE_AND_LIMBS - 1] {
+            let mut changed = bytes.clone();
+            changed[at] ^= 1;
+            assert!(names(&changed).is_none(), "byte {at}");
+        }
+        for (_, mesh) in &decode(&bytes).unwrap()[MEMBERS.len()..] {
+            assert!(crate::assets::mesh_for_upload(mesh).is_some_and(|(p, _, _)| p.len() >= 36));
         }
     }
 }
