@@ -140,6 +140,13 @@ pub(crate) fn canvas_axis(
 }
 
 impl GuiBox {
+    /// Whether a ScrollingFrame shows its horizontal bar, which then cuts the
+    /// window's height. A vertical bar alone also leaves the canvas wider
+    /// than the window, but has nothing to grab along the lower edge.
+    pub fn shows_horizontal_bar(&self) -> bool {
+        self.window.is_some_and(|window| window[1] < self.size[1].abs() - 0.5)
+    }
+
     /// The canvas a ScrollingFrame would get now with CanvasSize `cs`
     /// (scale x, offset x, scale y, offset y), at its last laid-out size.
     pub fn canvas_for(&self, cs: [f32; 4]) -> Option<[f32; 2]> {

@@ -15,6 +15,21 @@ part("Wall", Vector3.new(30, 12, 2), Vector3.new(0, 6, -14))
 local chest = part("Chest", Vector3.new(4, 3, 3), Vector3.new(0, 1.5, -24))
 local lamp = part("Lamp", Vector3.new(2, 2, 2), Vector3.new(4, 8, -24))
 part("Far Tower", Vector3.new(8, 40, 8), Vector3.new(150, 20, 0))
+-- A hut has a roof and walls with a gap for the door. An oak has only a roof of leaves.
+local hut = Instance.new("Model")
+hut.Name = "Hut"
+part("Roof", Vector3.new(16, 1, 16), Vector3.new(-40, 10.5, -30)).Parent = hut
+part("Wall", Vector3.new(16, 10, 1), Vector3.new(-40, 5, -37.5)).Parent = hut
+part("Wall", Vector3.new(1, 10, 16), Vector3.new(-47.5, 5, -30)).Parent = hut
+part("Wall", Vector3.new(1, 10, 16), Vector3.new(-32.5, 5, -30)).Parent = hut
+part("Wall", Vector3.new(5, 10, 1), Vector3.new(-45.5, 5, -22.5)).Parent = hut
+part("Wall", Vector3.new(5, 10, 1), Vector3.new(-34.5, 5, -22.5)).Parent = hut
+hut.Parent = workspace
+local oak = Instance.new("Model")
+oak.Name = "Oak"
+part("Trunk", Vector3.new(2, 10, 2), Vector3.new(-40, 5, 20)).Parent = oak
+part("Leaves", Vector3.new(14, 6, 14), Vector3.new(-40, 13, 20)).Parent = oak
+oak.Parent = workspace
 local guard = Instance.new("Model")
 guard.Name = "Guard"
 local rump = part("HumanoidRootPart", Vector3.new(2, 2, 1), Vector3.new(-9, 3, -24))

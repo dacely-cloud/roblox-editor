@@ -3155,7 +3155,7 @@ impl Gui {
                             if canvas[1] > win[1] + 1.0 && in_vbar {
                                 thumb_grab = true;
                                 TouchScrollMode::ThumbY((canvas[1] / win[1].max(1.0)).clamp(1.0, 20.0))
-                            } else if canvas[0] > win[0] + 1.0 && p.y >= max_y - hit_th {
+                            } else if canvas[0] > win[0] + 1.0 && b.shows_horizontal_bar() && p.y >= max_y - hit_th {
                                 thumb_grab = true;
                                 TouchScrollMode::ThumbX((canvas[0] / win[0].max(1.0)).clamp(1.0, 20.0))
                             } else {
@@ -3784,7 +3784,7 @@ impl Gui {
                                 self.mouse_scroll_drag = Some((sf.r, false, ratio, p));
                                 started_scroll_drag = true;
                                 took = true;
-                            } else if canvas[0] > win[0] + 1.0 && p.y >= max_y - hit_th {
+                            } else if canvas[0] > win[0] + 1.0 && gb.shows_horizontal_bar() && p.y >= max_y - hit_th {
                                 let ratio = (canvas[0] / win[0].max(1.0)).clamp(1.0, 40.0);
                                 self.mouse_scroll_drag = Some((sf.r, true, ratio, p));
                                 started_scroll_drag = true;
@@ -8303,6 +8303,59 @@ mod image_waiter_tests {
         assert_eq!(inline_res.text.as_deref(), Some("title"));
         assert_eq!(inline_res.finish, Some(true));
         gui.blur_inline_edit(lbl);
+    }
+
+    /// A vertical list is told a window that is narrower than its canvas by its
+    /// own bar. Its lowest row must still take a tap, and only a horizontal bar
+    /// that is shown may take it away.
+    #[test]
+    fn a_tap_on_the_lowest_row_of_a_vertical_list_reaches_it() {
+        let quad = |r: Rect| [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()];
+        let view = Rect::from_min_max(Pos2::ZERO, Pos2::new(800.0, 600.0));
+        for (window_height, reached) in [(200.0, true), (187.0, false)] {
+            let mut gui = Gui::default();
+            gui.input_inset = Some(0.0);
+            let list = Ref::new();
+            let row = Ref::new();
+            let list_rect = Rect::from_min_max(Pos2::new(100.0, 100.0), Pos2::new(400.0, 300.0));
+            let row_rect = Rect::from_min_max(Pos2::new(100.0, 270.0), Pos2::new(380.0, 300.0));
+            let hit = |r: Ref, rect: Rect, button: bool| Hit {
+                r,
+                quad: quad(rect),
+                clip: button.then(|| quad(list_rect)),
+                corner: [0.0; 4],
+                local_rect: rect,
+                inv_aff: None,
+                button,
+                textbox: false,
+                sink: true,
+                scrolling: !button,
+                scroll_left: false,
+                scroll_thickness: if button { 0.0 } else { 12.0 },
+                page_layout: None,
+                drag: false,
+                painted: true,
+            };
+            gui.hits = vec![hit(list, list_rect, false), hit(row, row_rect, true)];
+            gui.layout.insert(
+                list,
+                crate::gui::GuiBox {
+                    pos: [100.0, 100.0],
+                    size: [300.0, 200.0],
+                    canvas: Some([300.0, 600.0]),
+                    window: Some([287.0, window_height]),
+                    ..Default::default()
+                },
+            );
+            let ctx = egui::Context::default();
+            let at = Pos2::new(200.0, 285.0);
+            gui.input_touches(&ctx, view, &[(7, 0, at)]);
+            gui.input_touches(&ctx, view, &[(7, 2, at)]);
+            assert_eq!(
+                gui.events.iter().any(|e| matches!(e, GuiEvent::Fire(r, "Activated", _) if *r == row)),
+                reached
+            );
+        }
     }
 
     #[test]

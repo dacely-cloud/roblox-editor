@@ -55,6 +55,14 @@ export async function checkControl(call, evaluate, command, origin) {
   assert.match(opened.say, /the health of Guard went from 100 to 60/i, 'Hurting somebody must be told');
   assert.doesNotMatch(opened.say, /Paw/, 'The limbs of others are not told one by one');
   await done({act: 'move-to', ref: chest, to: [0, 0, 0]}, 'Already next to Open Chest');
+  // Next to a hut is not inside of it, and standing under a tree is not being in it.
+  const hut = await find('Hut');
+  assert.match((await act({act: 'move-to', ref: hut})).say, /^Now next to Hut\. It has room inside/);
+  assert.doesNotMatch((await observe()).state, /inside/);
+  await done({act: 'use', ref: hut}, 'Went inside Hut');
+  assert.match((await observe()).state, /inside Hut/);
+  assert.equal((await act({act: 'move-to', ref: await find('Oak')})).say, 'Now next to Oak.');
+  assert.doesNotMatch((await observe()).state, /inside/);
   await printed('chest opened');
   await done({act: 'press', ref: await find('Start round')}, 'Round started');
   await done({act: 'type', ref: await find('Hero'), text: 'Bob'}, 'Bob');
@@ -94,5 +102,5 @@ export async function checkControl(call, evaluate, command, origin) {
   await pause(300);
   assert.equal(await evaluate(`window.output.filter(([, text]) => text.includes('bought')).length`), 0, 'The host confirmed a purchase');
   await command('stop', 'stopped');
-  console.log('The host opened a chest, pressed a button, typed a name, halted a walk, gave way to a key press and left a purchase to the person.');
+  console.log('The host opened a chest, went into a hut, pressed a button, typed a name, halted a walk, gave way to a key press and left a purchase to the person.');
 }

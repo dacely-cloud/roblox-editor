@@ -148,6 +148,38 @@ local function floorUnder(root)
 	return hit and hit.Instance
 end
 
+-- Whether a point has the thing above it and on most sides of it, as in a house, a cave or a tent.
+-- A tree or a table has a roof but no walls.
+local function encloses(thing, point)
+	local rules = RaycastParams.new()
+	rules.FilterType = Enum.RaycastFilterType.Include
+	rules.FilterDescendantsInstances = { thing }
+	rules.RespectCanCollide = true
+	local span = extent(bounds(thing)).Magnitude
+	if not workspace:Raycast(point, Vector3.new(0, span, 0), rules) then return false end
+	local walls = 0
+	for turn = 0, 7 do
+		local angle = turn * math.pi / 4 + 0.2
+		if workspace:Raycast(point, Vector3.new(math.cos(angle), 0, math.sin(angle)) * span, rules) then walls += 1 end
+	end
+	return walls >= 5
+end
+
+-- The named thing that the character is inside of.
+local function around(root)
+	local rules = RaycastParams.new()
+	rules.FilterType = Enum.RaycastFilterType.Exclude
+	rules.FilterDescendantsInstances = { player.Character }
+	rules.RespectCanCollide = true
+	local roof = workspace:Raycast(root.Position, Vector3.new(0, 120, 0), rules)
+	local thing = roof and roof.Instance:FindFirstAncestorOfClass("Model")
+	while thing do
+		if not generic[thing.Name] and encloses(thing, root.Position) then return thing end
+		thing = thing:FindFirstAncestorOfClass("Model")
+	end
+	return nil
+end
+
 ---------------------------------------------------------------- the interface on screen
 
 local function shown(object)
@@ -351,6 +383,8 @@ local function describe()
 		else
 			local floor = floorUnder(root)
 			table.insert(parts, if floor then "standing on " .. titleOf(floor) else "standing")
+			local house = around(root)
+			if house then table.insert(parts, "inside " .. nameOf(house)) end
 		end
 	elseif player.Character and player.Character:FindFirstChildOfClass("Humanoid") then
 		table.insert(parts, "the character is dead and will respawn")
@@ -647,6 +681,46 @@ local function goNear(thing, reach)
 	if travel(goal, arrived, thing) then return true end
 	-- The last steps, straight at it.
 	return steer(function() return nearest(thing, alive().Position) end, arrived, false)
+end
+
+-- Where a character can stand inside a thing, the middle first.
+local function rooms(thing)
+	if not thing:IsA("Model") or thing:FindFirstChildOfClass("Humanoid") then return {} end
+	local frame, size = bounds(thing)
+	local span = extent(frame, size)
+	if span.Y < 5 or math.min(span.X, span.Z) < 5 then return {} end
+	local rules = OverlapParams.new()
+	rules.FilterType = Enum.RaycastFilterType.Exclude
+	rules.FilterDescendantsInstances = { player.Character }
+	rules.RespectCanCollide = true
+	local spots, low = {}, frame.Position.Y - span.Y / 2
+	for x = -3, 3 do
+		for z = -3, 3 do
+			local hit = ground(Vector3.new(frame.Position.X + span.X * x / 8, low, frame.Position.Z + span.Z * z / 8), { player.Character })
+			local spot = hit and hit.Position + Vector3.new(0, 3, 0)
+			if spot and #workspace:GetPartBoundsInBox(CFrame.new(spot + Vector3.new(0, 0.2, 0)), Vector3.new(2, 4.6, 2), rules) == 0 and encloses(thing, spot) then
+				table.insert(spots, spot)
+			end
+		end
+	end
+	table.sort(spots, function(a, b) return flat(a - frame.Position).Magnitude < flat(b - frame.Position).Magnitude end)
+	return spots
+end
+
+-- Walks into a thing with room inside. nil: it has none, or no open way leads there.
+local function goInside(thing)
+	local spots = rooms(thing)
+	if #spots == 0 then return nil end
+	if encloses(thing, alive().Position) then return `Already inside {nameOf(thing)}.` end
+	for index, spot in spots do
+		if index > 4 then break end
+		if route(alive().Position, spot) then
+			local function arrived(root) return flat(spot - root.Position).Magnitude < 1.8 and encloses(thing, root.Position) end
+			if travel(function() return spot end, arrived) then return `Went inside {nameOf(thing)}.` end
+			return nil
+		end
+	end
+	return nil
 end
 
 local function onTop(thing)
@@ -1102,10 +1176,13 @@ acts["move-to"] = function(action)
 	if thing:IsA("BasePart") and not thing.CanCollide then
 		local name = nameOf(thing)
 		if walkInto(thing) then return `Walked through {name}.` end
-	elseif distanceTo(thing, alive()) <= 6 then
-		return `Already next to {nameOf(thing)}.`
-	elseif goNear(thing, 6) then
-		return `Now next to {nameOf(thing)}.`
+	else
+		local already = distanceTo(thing, alive()) <= 6
+		if already or goNear(thing, 6) then
+			local inside = around(alive()) == thing
+			local room = not inside and #rooms(thing) > 0
+			return `{if already then "Already" else "Now"} {if inside then "inside" else "next to"} {nameOf(thing)}.{if room then " It has room inside: use goes in." else ""}`
+		end
 	end
 	fail(`Could not find a way to {nameOf(thing)}. Stopped {math.round(distanceTo(thing, alive()))} studs away.`)
 end
@@ -1308,6 +1385,8 @@ acts.use = function(action)
 		if thing.Parent == player.Character or thing:IsDescendantOf(player) then return `Picked up {thing.Name}.`, true end
 		fail(`Could not pick up {thing.Name}.`)
 	end
+	local inside = goInside(thing)
+	if inside then return inside, true end
 	local prompt = thing:FindFirstChildWhichIsA("ProximityPrompt", true)
 	if prompt and prompt.Enabled then return usePrompt(prompt) end
 	local detector = thing:FindFirstChildWhichIsA("ClickDetector", true)
