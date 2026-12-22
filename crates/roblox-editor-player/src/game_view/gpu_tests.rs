@@ -21,7 +21,10 @@ impl TestDevice {
 impl Drop for TestDevice {
     fn drop(&mut self) {
         roblox_editor_render::render_thread::wait();
-        let limit = std::time::Duration::from_secs_f32(roblox_editor_core::mech::GPU_WORKER_EXIT_WAIT_S);
+        // (work that never ends is the failure here, not slow work: a software
+        // renderer builds the pipelines for several seconds, longer than a
+        // closing app waits)
+        let limit = std::time::Duration::from_secs(120);
         if !roblox_editor_render::render_thread::drain_workers(limit) && !std::thread::panicking() {
             panic!("GPU work outlived the viewport test");
         }
