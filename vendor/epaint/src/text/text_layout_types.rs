@@ -94,6 +94,10 @@ pub struct LayoutJob {
     /// If `true`, trailing whitespace is included in the row width used for alignment.
     /// This is desirable for text editors where the user expects to see their spaces.
     pub keep_trailing_whitespace: bool,
+
+    /// Roblox editor: pins every paragraph's base direction (right to left when
+    /// `true`); `None` takes it from the first strong character.
+    pub base_rtl: Option<bool>,
 }
 
 impl Default for LayoutJob {
@@ -109,6 +113,7 @@ impl Default for LayoutJob {
             justify: false,
             round_output_to_gui: true,
             keep_trailing_whitespace: false,
+            base_rtl: None,
         }
     }
 }
@@ -317,6 +322,7 @@ impl core::hash::Hash for LayoutJob {
             justify,
             round_output_to_gui,
             keep_trailing_whitespace,
+            base_rtl,
         } = self;
 
         text.hash(state);
@@ -328,6 +334,7 @@ impl core::hash::Hash for LayoutJob {
         justify.hash(state);
         round_output_to_gui.hash(state);
         keep_trailing_whitespace.hash(state);
+        base_rtl.hash(state);
     }
 }
 

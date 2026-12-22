@@ -8051,6 +8051,7 @@ fn layout_parent_and_children(d: &Document, r: Ref) -> (Ref, &[Ref]) {
 pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
     let mut fires: Vec<(Ref, &'static str)> = Vec::new();
     let mut view_fire = None;
+    crate::runtime::domains::world::camera::hold_field_of_view(lua)?;
     let topbar_due;
     {
         let _s = roblox_editor_core::bench::scope("lc_scan");

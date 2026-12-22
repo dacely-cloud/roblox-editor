@@ -176,6 +176,20 @@ fn max_axis_deg(radians: f32, (width, height): (f32, f32)) -> f32 {
     (t * (width / height).max(1.0)).atan() * 2.0 * 180.0 / PI
 }
 
+/// The vertical angle (radians) that gives this DiagonalFieldOfView.
+fn diagonal_to_fov(degrees: f32, (width, height): (f32, f32)) -> f32 {
+    let a = width / height;
+    let x = (degrees * PI / 180.0 * 0.5).tan();
+    (x / (1.0 + a * a)).sqrt().atan() * 2.0
+}
+
+/// The vertical angle (radians) that gives this MaxAxisFieldOfView.
+fn max_axis_to_fov(degrees: f32, (width, height): (f32, f32)) -> f32 {
+    let x = (degrees * PI / 180.0 * 0.5).tan();
+    let t = if width > height { x * (height / width) } else { x };
+    t.atan() * 2.0
+}
+
 fn write_fov_radians(lua: &Lua, cam: Ref, first_prop: Option<&str>, radians: f32) -> mlua::Result<()> {
     let radians = if radians.is_nan() {
         radians
@@ -199,6 +213,36 @@ fn write_fov_radians(lua: &Lua, cam: Ref, first_prop: Option<&str>, radians: f32
         }
     }
     Ok(())
+}
+
+/// The view was resized: the CurrentCamera's FieldOfViewMode names the angle
+/// that stays (Vertical 0, Diagonal 1, MaxAxis 2: Camera.FieldOfViewMode's
+/// documentation), and FieldOfView, always the vertical one, follows it.
+/// Before ViewportSize's Changed, so a handler that sets a field of view has
+/// the last word.
+pub fn hold_field_of_view(lua: &Lua) -> mlua::Result<()> {
+    let (cam, mode, old, new) = {
+        let w = world(lua)?;
+        let new = w.input.view_size;
+        let Some(old) = w.viewport_seen else { return Ok(()) };
+        if old == new || new[0] <= 0.0 || new[1] <= 0.0 {
+            return Ok(());
+        }
+        let Some(cam) = w.d().workspace().and_then(|ws| refp(w.d(), ws, "CurrentCamera")) else { return Ok(()) };
+        let mode = roblox_editor_render::scene::enum_u32(w.d().prop(cam, "FieldOfViewMode"));
+        let whole = |v: [f32; 2]| (v[0].round().max(1.0), v[1].round().max(1.0));
+        (cam, mode, whole(old), whole(new))
+    };
+    if !has_screen(lua, cam)? {
+        return Ok(());
+    }
+    let held = fov_radians(lua, cam)?;
+    let radians = match mode {
+        Some(1) => diagonal_to_fov(diagonal_deg(held, old), new),
+        Some(2) => max_axis_to_fov(max_axis_deg(held, old), new),
+        _ => return Ok(()),
+    };
+    write_fov_radians(lua, cam, None, radians)
 }
 
 /// Whether Camera accepts a CFrame write: every position and rotation entry
@@ -823,20 +867,15 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
         "DiagonalFieldOfView" => {
             let d = view_written_f32(lua, value)?;
             if !d.is_nan() {
-                let (width, height) = viewport_whole(lua, r)?;
-                let a = width / height;
-                let x = (d * PI / 180.0 * 0.5).tan();
-                let rad = (x / (1.0 + a * a)).sqrt().atan() * 2.0;
+                let rad = diagonal_to_fov(d, viewport_whole(lua, r)?);
                 write_fov_radians(lua, r, Some("DiagonalFieldOfView"), rad)?;
             }
         }
         "MaxAxisFieldOfView" => {
             let m = view_written_f32(lua, value)?;
             if !m.is_nan() {
-                let (width, height) = viewport_whole(lua, r)?;
-                let x = (m * PI / 180.0 * 0.5).tan();
-                let t = if width > height { x * (height / width) } else { x };
-                write_fov_radians(lua, r, Some("MaxAxisFieldOfView"), t.atan() * 2.0)?;
+                let rad = max_axis_to_fov(m, viewport_whole(lua, r)?);
+                write_fov_radians(lua, r, Some("MaxAxisFieldOfView"), rad)?;
             }
         }
         // Studio clamps OrthographicSize to [0.001, 100000].
@@ -1275,6 +1314,33 @@ mod tests {
             end
         "#).exec().expect("orthographic modes");
         rt.leave();
+    }
+
+    /// FieldOfViewMode's angle outlives a resize; FieldOfView follows it.
+    #[test]
+    fn a_resize_keeps_the_field_of_view_the_mode_names() {
+        for (mode, kept) in [("Vertical", "FieldOfView"), ("Diagonal", "DiagonalFieldOfView"), ("MaxAxis", "MaxAxisFieldOfView")] {
+            let rt = Runtime::new().expect("runtime");
+            let mut w = World::new(Document::new_place(), RunMode::Edit);
+            w.input.view_size = [1280.0, 720.0];
+            rt.enter(w);
+            rt.bind_globals().expect("globals");
+            rt.step(1.0 / 60.0);
+            crate::runtime::ext::fire_layout_changes(&rt.lua).expect("first layout");
+            rt.lua.load(format!(r#"
+                cam = workspace.CurrentCamera
+                cam.FieldOfViewMode = Enum.FieldOfViewMode.{mode}
+                was, vertical = cam.{kept}, cam.FieldOfView
+            "#)).exec().expect("mode");
+            world(&rt.lua).expect("world").input.view_size = [600.0, 900.0];
+            crate::runtime::ext::fire_layout_changes(&rt.lua).expect("resized layout");
+            rt.lua.load(format!(r#"
+                assert(cam.ViewportSize == Vector2.new(600, 900))
+                assert(math.abs(cam.{kept} - was) < 1e-3, "{mode}: " .. was .. " became " .. cam.{kept})
+                assert((cam.FieldOfView == vertical) == ("{mode}" == "Vertical"), "{mode}: " .. cam.FieldOfView)
+            "#)).exec().expect("resized");
+            rt.leave();
+        }
     }
 
     /// Edit-mode plugins (such as Moon Animator 2) run in a `RunMode::Edit`

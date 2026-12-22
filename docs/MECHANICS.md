@@ -487,8 +487,11 @@ now sit where Place A puts them (Attachment.WorldCFrame was missing).
 
 | Value | Setting | Source |
 |---|---|---|
-| BlockMesh / CylinderMesh | Scale stretches and Offset shifts the drawn shape; CylinderMesh is a vertical (Y) cylinder fitted to the part | Roblox docs (DataModelMesh); vertical orientation estimated |
-| SpecialMesh shapes | Head (vertical cylinder), Torso / Brick (block), Wedge, Sphere (an ellipsoid fitted to Size × Scale), Cylinder (along X), CornerWedge; Prism / Pyramid / ramps draw as blocks for now | Roblox docs (MeshType); shapes estimated |
+| BlockMesh / CylinderMesh | Scale stretches and Offset shifts the drawn shape; CylinderMesh is a vertical (Y) cylinder as tall as the part, its cross section a circle on the lower of the X and Z sizes | Roblox docs (DataModelMesh, CylinderMesh: "always remain a circle"); taken after Scale: estimated; vertical orientation estimated |
+| SpecialMesh shapes | Head (vertical cylinder), Torso / Brick (block), Wedge, Sphere (an ellipsoid fitted to Size × Scale), Cylinder (along X, round as a Part's), CornerWedge; Prism / Pyramid / ramps draw as blocks: the docs only name them, no size or orientation is published | Roblox docs (MeshType: Cylinder "identical to a Part with Shape of Cylinder"); the rest estimated |
+| Camera.FieldOfViewMode | a resized view keeps the angle the mode names (Vertical, Diagonal, MaxAxis); FieldOfView, always the vertical one, follows it before ViewportSize's Changed fires | Roblox docs (Camera.FieldOfViewMode, FieldOfView); the order against Changed is estimated |
+| TextDirection | LeftToRight and RightToLeft set the paragraph direction of the Unicode bidirectional algorithm, Auto takes it from the first strong character; TextXAlignment is unaffected | Roblox docs (TextDirection), UAX #9 |
+| HandleAdornment.DoubleSided | on: the back faces draw too, so a translucent adornment shows both sides; off: front faces only | Roblox docs (HandleAdornment.DoubleSided) |
 | Rotations | CFrames are squared up (orthonormalised) before drawing, so slightly skewed rotations in old places don't stretch parts | estimated |
 
 ## Scripting APIs added this round

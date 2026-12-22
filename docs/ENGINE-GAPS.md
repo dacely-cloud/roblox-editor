@@ -482,6 +482,27 @@ Early Access). Still open:
   the camera, narrow spot and surface light banding at half precision (750);
   MaterialService:SetUse2022Materials (in the current API dump).
 
+## Rendering against Roblox's documentation (December 2026)
+
+Open, with the reason:
+
+- **HandleAdornment.AdornCullingMode**: every adornment draws at any
+  distance (what Never does). Automatic is documented as culling by distance,
+  without the distance.
+- **SpecialMesh Prism, Pyramid, ParallelRamp and RightAngleRamp**: drawn
+  as blocks. The documentation only names them. Torso is "a block with sloped
+  sides"; how much they slope isn't published.
+- **Model.LevelOfDetail**: StreamingMesh and SLIM stand in for models outside
+  the streamed area. No imposter is drawn there.
+- **ImageHandleAdornment.DoubleSided**: always drawn from both sides; which
+  side is the front isn't documented.
+- **TextDirection in rich text**: each run of tags resolves its own
+  direction, as Auto does.
+- **R6 limbs in browser previews** are boxes: the avatar pack a host delivers
+  carries the head mesh, not the limb meshes.
+- **Signed-out characters**: a user's dynamic head answers 401 without a
+  session, so that character is drawn without a head.
+
 ## Studio-side services plugins call
 
 StudioDeviceSimulatorService:GetDeviceAsync (a cloud plugin's

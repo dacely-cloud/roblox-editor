@@ -116,6 +116,9 @@ pub struct AdornDraw {
     pub always_on_top: bool,
     /// Shaded by a light from above; else its plain colour.
     pub lit: bool,
+    /// The faces that look away from the camera instead of those that look at
+    /// it: a DoubleSided adornment draws both, these first.
+    pub inside: bool,
 }
 
 /// Build an orthonormal basis whose `+X` axis points along unit vector `dir`,
@@ -152,6 +155,7 @@ pub fn collaborator_camera_draws(xf: Xform, color: [f32; 3]) -> [AdornDraw; 3] {
         color: col,
         always_on_top: false,
         lit: true,
+        inside: false,
     };
 
     let cone_base = xf.apply(origin_local + dir_local * inv_div);
@@ -162,6 +166,7 @@ pub fn collaborator_camera_draws(xf: Xform, color: [f32; 3]) -> [AdornDraw; 3] {
         color: col,
         always_on_top: false,
         lit: true,
+        inside: false,
     };
 
     let sphere = AdornDraw {
@@ -171,6 +176,7 @@ pub fn collaborator_camera_draws(xf: Xform, color: [f32; 3]) -> [AdornDraw; 3] {
         color: col,
         always_on_top: false,
         lit: true,
+        inside: false,
     };
 
     [cyl, cone, sphere]
@@ -200,6 +206,7 @@ fn attachment_arrow_draws(pos: Vec3, dir: Vec3, color: [f32; 3], on_top: bool) -
             color: col,
             always_on_top: on_top,
             lit: true,
+            inside: false,
         },
         AdornDraw {
             xf: Xform { pos: pos + dir * head_base, rot: basis },
@@ -208,6 +215,7 @@ fn attachment_arrow_draws(pos: Vec3, dir: Vec3, color: [f32; 3], on_top: bool) -
             color: col,
             always_on_top: on_top,
             lit: true,
+            inside: false,
         },
     ]
 }
@@ -227,6 +235,7 @@ pub fn attachment_sphere_draw(xf: Xform) -> AdornDraw {
         ],
         always_on_top: true,
         lit: true,
+        inside: false,
     }
 }
 
@@ -368,6 +377,7 @@ fn sphere_draw(pos: Vec3, radius: f32, color: [f32; 4], on_top: bool) -> AdornDr
         color,
         always_on_top: on_top,
         lit: true,
+        inside: false,
     }
 }
 
@@ -385,6 +395,7 @@ fn segment_draw(a: Vec3, b: Vec3, radius: f32, color: [f32; 4], on_top: bool) ->
         color,
         always_on_top: on_top,
         lit: true,
+        inside: false,
     })
 }
 
@@ -398,6 +409,7 @@ fn cylinder_axis_draw(center: Vec3, axis: Vec3, half_len: f32, radius: f32, colo
         color,
         always_on_top: on_top,
         lit: true,
+        inside: false,
     }
 }
 
@@ -411,6 +423,7 @@ fn cone_draw(base: Vec3, dir: Vec3, height: f32, radius: f32, color: [f32; 4], o
         color,
         always_on_top: on_top,
         lit: true,
+        inside: false,
     }
 }
 
@@ -1452,6 +1465,16 @@ fn upload_mesh(device: &wgpu::Device, queue: &wgpu::Queue, label: &str, verts: &
     GpuMesh { vb, ib, indices: idxs.len() as u32 }
 }
 
+/// The same faces seen from their other side.
+fn turn_inside_out(verts: &mut [AdornVertex], idxs: &mut [u32]) {
+    for v in verts {
+        v.normal = v.normal.map(|n| -n);
+    }
+    for t in idxs.chunks_exact_mut(3) {
+        t.swap(1, 2);
+    }
+}
+
 const SHADER_BODY: &str = r#"
 struct Params {
     view_proj: mat4x4<f32>,
@@ -1534,8 +1557,8 @@ pub struct AdornPass {
     params: wgpu::Buffer,
     insts: wgpu::Buffer,
     inst_cap: usize,
-    /// The shapes of the last drawn list.
-    meshes: std::collections::HashMap<AdornShape, GpuMesh>,
+    /// The shapes of the last drawn list, and whether seen from inside.
+    meshes: std::collections::HashMap<(AdornShape, bool), GpuMesh>,
 }
 
 impl AdornPass {
@@ -1682,10 +1705,13 @@ impl AdornPass {
         };
         queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
 
-        self.meshes.retain(|shape, _| list.iter().any(|d| d.shape == *shape));
+        self.meshes.retain(|shape, _| list.iter().any(|d| (d.shape, d.inside) == *shape));
         for d in list {
-            self.meshes.entry(d.shape).or_insert_with(|| {
-                let (verts, idxs) = d.shape.mesh();
+            self.meshes.entry((d.shape, d.inside)).or_insert_with(|| {
+                let (mut verts, mut idxs) = d.shape.mesh();
+                if d.inside {
+                    turn_inside_out(&mut verts, &mut idxs);
+                }
                 upload_mesh(device, queue, "adorn3d mesh", &verts, &idxs)
             });
         }
@@ -1740,7 +1766,7 @@ impl AdornPass {
             pass.set_bind_group(0, &bg, &[]);
             pass.set_vertex_buffer(1, self.insts.slice(..));
             for (idx, item) in list.iter().enumerate() {
-                let mesh = &self.meshes[&item.shape];
+                let mesh = &self.meshes[&(item.shape, item.inside)];
                 pass.set_vertex_buffer(0, mesh.vb.slice(..));
                 pass.set_index_buffer(mesh.ib.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..mesh.indices, 0, idx as u32..(idx as u32 + 1));
@@ -1760,6 +1786,17 @@ mod tests {
         let (verts, idxs) = shape.mesh();
         let at = |i: u32| Vec3::from(verts[i as usize].pos);
         idxs.chunks_exact(3).map(|t| at(t[0]).dot(at(t[1]).cross(at(t[2]))) / 6.0).sum()
+    }
+
+    #[test]
+    fn a_double_sided_shapes_far_faces_look_inward() {
+        let (mut verts, mut idxs) = AdornShape::Box.mesh();
+        turn_inside_out(&mut verts, &mut idxs);
+        for t in idxs.chunks_exact(3) {
+            let [a, b, c] = [0, 1, 2].map(|i| Vec3::from(verts[t[i] as usize].pos));
+            let n = (b - a).cross(c - a);
+            assert!(n.dot(a) < 0.0 && n.dot(Vec3::from(verts[t[0] as usize].normal)) > 0.0);
+        }
     }
 
     #[test]

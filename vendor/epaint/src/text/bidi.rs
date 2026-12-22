@@ -128,22 +128,25 @@ fn bidi_class(c: char) -> BidiClass {
 }
 
 /// Resolve UAX #9 embedding levels for each `char` in `text`.
-/// Returns `(base_is_rtl, levels)`.
-pub(super) fn resolve_levels(text: &str) -> (bool, Vec<u8>) {
+/// `base_rtl` pins the paragraph's direction; `None` takes the first strong
+/// character's (P2 / P3). Returns `(base_is_rtl, levels)`.
+pub(super) fn resolve_levels(text: &str, base_rtl: Option<bool>) -> (bool, Vec<u8>) {
     let mut classes: Vec<BidiClass> = text.chars().map(bidi_class).collect();
     if classes.is_empty() {
-        return (false, Vec::new());
+        return (base_rtl == Some(true), Vec::new());
     }
 
     // P2/P3: Paragraph embedding level from first strong character.
-    let base_rtl = classes
-        .iter()
-        .find_map(|&c| match c {
-            BidiClass::L => Some(false),
-            BidiClass::R | BidiClass::AL => Some(true),
-            _ => None,
-        })
-        .unwrap_or(false);
+    let base_rtl = base_rtl.unwrap_or_else(|| {
+        classes
+            .iter()
+            .find_map(|&c| match c {
+                BidiClass::L => Some(false),
+                BidiClass::R | BidiClass::AL => Some(true),
+                _ => None,
+            })
+            .unwrap_or(false)
+    });
     let base_level: u8 = if base_rtl { 1 } else { 0 };
     let sos = if base_rtl { BidiClass::R } else { BidiClass::L };
 
@@ -376,14 +379,24 @@ mod tests {
 
     #[test]
     fn test_bidi_levels_pure_arabic() {
-        let (rtl, levels) = resolve_levels("مرحبا بالعالم");
+        let (rtl, levels) = resolve_levels("مرحبا بالعالم", None);
         assert!(rtl);
         assert!(levels.iter().all(|&l| l == 1), "levels={levels:?}");
     }
 
+    /// A pinned base direction wins over the first strong character: Latin
+    /// words stay readable, the punctuation after them moves to the left.
+    #[test]
+    fn test_bidi_levels_pinned_base() {
+        assert_eq!(resolve_levels("Hi!", Some(true)), (true, vec![2, 2, 1]));
+        assert_eq!(resolve_levels("Hi!", Some(false)), (false, vec![0, 0, 0]));
+        assert_eq!(resolve_levels("שב!", Some(false)), (false, vec![1, 1, 0]));
+        assert_eq!(resolve_levels("שב!", None), (true, vec![1, 1, 1]));
+    }
+
     #[test]
     fn test_bidi_levels_mixed_ltr_base() {
-        let (rtl, levels) = resolve_levels("Hello مرحبا World");
+        let (rtl, levels) = resolve_levels("Hello مرحبا World", None);
         assert!(!rtl);
         // "Hello " -> 0, "مرحبا" -> 1, " World" -> 0
         assert_eq!(&levels[0..6], &[0, 0, 0, 0, 0, 0]);
@@ -393,7 +406,7 @@ mod tests {
 
     #[test]
     fn test_bidi_levels_hebrew_base_with_latin() {
-        let (rtl, levels) = resolve_levels("שלום עולם Hello 42");
+        let (rtl, levels) = resolve_levels("שלום עולם Hello 42", None);
         assert!(rtl);
         // "שלום עולם " (10 chars) -> 1, "Hello 42" (8 chars) -> 2
         assert_eq!(&levels[0..10], &[1; 10]);

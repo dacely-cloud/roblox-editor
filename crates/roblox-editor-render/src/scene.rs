@@ -3222,7 +3222,6 @@ fn part_draw_with_ctx(
             if child.class == "CylinderMesh" {
                 (draw_rot, draw_size) = vertical(draw_size);
                 mesh = MeshKind::Cylinder;
-                ellipsoid = true;
             } else {
                 mesh = MeshKind::Block;
             }
@@ -3262,10 +3261,7 @@ fn part_draw_with_ctx(
                     mesh = MeshKind::Ball;
                     ellipsoid = true;
                 }
-                4 => {
-                    mesh = MeshKind::Cylinder;
-                    ellipsoid = true;
-                }
+                4 => mesh = MeshKind::Cylinder,
                 11 => mesh = MeshKind::CornerWedge,
                 5 => {
                     placeholder = true;
@@ -3360,8 +3356,8 @@ fn part_draw_with_ctx(
             a.vertex_colors = false;
         }
     }
-    // Part balls and cylinders keep round ends (the shortest side wins);
-    // mesh ellipsoids stretch to the size.
+    // Balls and cylinders keep round ends (the shortest side wins), a
+    // CylinderMesh's and a SpecialMesh's cylinder too; Sphere meshes stretch.
     match mesh {
         MeshKind::Ball if !ellipsoid => draw_size = Vec3::splat(draw_size.min_element()),
         MeshKind::Cylinder if !ellipsoid => {
@@ -3852,6 +3848,28 @@ fn studio_avatar_mesh(rel: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// "The cross section of the cylinder will always remain a circle"
+    /// (Roblox docs, CylinderMesh); a SpecialMesh's is the Part shape's.
+    #[test]
+    fn mesh_cylinders_stay_round() {
+        let mut doc = Document::new_place();
+        let ws = Scene::root(&doc).unwrap();
+        let mut part = |mesh: InstanceBuilder| {
+            doc.dom.insert(
+                ws,
+                InstanceBuilder::new("Part")
+                    .with_property("Size", rbx_dom_weak::types::Vector3::new(4.0, 6.0, 2.0))
+                    .with_child(mesh),
+            )
+        };
+        let upright = part(InstanceBuilder::new("CylinderMesh"));
+        let lying = part(InstanceBuilder::new("SpecialMesh").with_property("MeshType", rbx_dom_weak::types::Enum::from_u32(4)));
+        let mut scene = Scene::default();
+        scene.sync(&mut doc);
+        assert_eq!(scene.get(upright).unwrap().draw.size, Vec3::new(6.0, 2.0, 2.0));
+        assert_eq!(scene.get(lying).unwrap().draw.size, Vec3::new(4.0, 2.0, 2.0));
+    }
 
     /// Play swaps the document twice; with no frame drawn in between, what
     /// the first swap added is still handed to the viewport.

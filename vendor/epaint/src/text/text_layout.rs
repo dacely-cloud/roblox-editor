@@ -112,7 +112,7 @@ pub fn layout(fonts: &mut FontsImpl, pixels_per_point: f32, job: Arc<LayoutJob>)
 
 /// Roblox editor: the sections of a job as shaped into paragraphs (before any
 /// wrapping), kept between layouts of the same text in the same fonts.
-/// Shaping reads the text, its sections, `break_on_newline` and the pixels
+/// Shaping reads the text, its sections, `break_on_newline`, `base_rtl` and the pixels
 /// per point, never the wrap: a TextScaled size search, or a canvas whose
 /// width changed, lays the same text out again at a new width.
 #[derive(Default)]
@@ -126,6 +126,7 @@ struct ShapedEntry {
     text: String,
     sections: Vec<LayoutSection>,
     break_on_newline: bool,
+    base_rtl: Option<bool>,
     pixels_per_point: u32,
     paragraphs: Arc<Vec<Paragraph>>,
 }
@@ -202,12 +203,13 @@ pub(crate) fn layout_shaped(
     let paragraphs = match shaped {
         None => shape_sections(fonts, pixels_per_point, &job),
         Some(cache) => {
-            let key = crate::util::hash((&job.text, &job.sections, job.break_on_newline, pixels_per_point.to_bits()));
+            let key = crate::util::hash((&job.text, &job.sections, job.break_on_newline, job.base_rtl, pixels_per_point.to_bits()));
             let generation = cache.generation;
             let same = |e: &ShapedEntry| {
                 e.text == job.text
                     && e.sections == job.sections
                     && e.break_on_newline == job.break_on_newline
+                    && e.base_rtl == job.base_rtl
                     && e.pixels_per_point == pixels_per_point.to_bits()
             };
             match cache.map.get_mut(&key).filter(|e| same(e)) {
@@ -222,6 +224,7 @@ pub(crate) fn layout_shaped(
                         text: job.text.clone(),
                         sections: job.sections.clone(),
                         break_on_newline: job.break_on_newline,
+                        base_rtl: job.base_rtl,
                         pixels_per_point: pixels_per_point.to_bits(),
                         paragraphs: Arc::new(paragraphs.clone()),
                     });
@@ -698,9 +701,9 @@ fn layout_section(
             continue;
         }
 
-        let bidi_levels = if super::bidi::has_rtl(segment) {
+        let bidi_levels = if job.base_rtl == Some(true) || super::bidi::has_rtl(segment) {
             paragraph.has_rtl = true;
-            Some(super::bidi::resolve_levels(segment).1)
+            Some(super::bidi::resolve_levels(segment, job.base_rtl).1)
         } else {
             None
         };

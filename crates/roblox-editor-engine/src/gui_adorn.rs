@@ -415,27 +415,30 @@ fn draw_culled_faces(
     cam_pos: Vec3,
     rect: Rect,
     faces: Vec<Vec<Vec3>>,
+    double_sided: bool,
     col: Color32,
     painter: &egui::Painter,
     bounds: &mut Option<Rect>,
 ) {
-    let mut visible: Vec<(f32, Vec<Vec3>)> = faces
+    let mut visible: Vec<(bool, f32, Vec<Vec3>)> = faces
         .into_iter()
         .filter_map(|poly| {
             if poly.len() < 3 {
                 return None;
             }
             let n = (poly[1] - poly[0]).cross(poly[2] - poly[0]);
-            if n.dot(cam_pos - poly[0]) <= 0.0 {
+            let front = n.dot(cam_pos - poly[0]) > 0.0;
+            if !front && !double_sided {
                 return None;
             }
             let center: Vec3 = poly.iter().copied().sum::<Vec3>() / poly.len() as f32;
-            Some(((center - cam_pos).length_squared(), poly))
+            Some((front, (center - cam_pos).length_squared(), poly))
         })
         .collect();
-    visible.sort_by(|a, b| b.0.total_cmp(&a.0));
+    // The far side of a double-sided shape is behind its near side.
+    visible.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.total_cmp(&a.1)));
     let mut mesh = egui::Mesh::default();
-    for (_, poly) in visible {
+    for (_, _, poly) in visible {
         if let Some(screen) = clip_project_poly(vp, rect, &poly) {
             if screen.len() < 3 {
                 continue;
@@ -538,6 +541,7 @@ impl Gui {
                             color: [srgb[0], srgb[1], srgb[2], (1.0 - surf_t) * alpha],
                             always_on_top: false,
                             lit: false,
+                            inside: false,
                         });
                     }
                     let lt = num(d, a, "LineThickness", 0.15).max(0.02);
@@ -561,6 +565,7 @@ impl Gui {
                                     color,
                                     always_on_top: false,
                                     lit: false,
+                                    inside: false,
                                 });
                             }
                         }
@@ -578,6 +583,7 @@ impl Gui {
                             color: [srgb[0], srgb[1], srgb[2], (1.0 - surf_t) * alpha],
                             always_on_top: false,
                             lit: false,
+                            inside: false,
                         });
                     }
                 }
@@ -598,17 +604,18 @@ impl Gui {
                     };
                     let rel = vec3_of(d.prop(a, "SizeRelativeOffset")).unwrap_or(Vec3::ZERO);
                     let base = then(&Xform { pos: cf.apply(size * rel * 0.5), rot: cf.rot }, &local);
+                    let first = out.len();
                     match class.as_str() {
                         "BoxHandleAdornment" => {
                             let s = vec3_of(d.prop(a, "Size")).unwrap_or(Vec3::ONE);
                             if s.x > 1e-5 && s.y > 1e-5 && s.z > 1e-5 {
-                                out.push(AdornDraw { xf: base, scale: s, shape: AdornShape::Box, color, always_on_top, lit });
+                                out.push(AdornDraw { xf: base, scale: s, shape: AdornShape::Box, color, always_on_top, lit, inside: false });
                             }
                         }
                         "SphereHandleAdornment" => {
                             let r = num(d, a, "Radius", 1.0).max(0.0);
                             if r > 1e-5 {
-                                out.push(AdornDraw { xf: base, scale: Vec3::splat(r), shape: AdornShape::Sphere, color, always_on_top, lit });
+                                out.push(AdornDraw { xf: base, scale: Vec3::splat(r), shape: AdornShape::Sphere, color, always_on_top, lit, inside: false });
                             }
                         }
                         "CylinderHandleAdornment" => {
@@ -625,6 +632,7 @@ impl Gui {
                                     color,
                                     always_on_top,
                                     lit,
+                                    inside: false,
                                 });
                             } else if r > 1e-5 && h > 1e-5 && whole {
                                 out.push(AdornDraw {
@@ -634,6 +642,7 @@ impl Gui {
                                     color,
                                     always_on_top,
                                     lit,
+                                    inside: false,
                                 });
                             }
                         }
@@ -648,6 +657,7 @@ impl Gui {
                                     color,
                                     always_on_top,
                                     lit,
+                                    inside: false,
                                 });
                             }
                         }
@@ -663,6 +673,7 @@ impl Gui {
                                     color,
                                     always_on_top,
                                     lit,
+                                    inside: false,
                                 });
                             }
                         }
@@ -680,10 +691,17 @@ impl Gui {
                                     color,
                                     always_on_top,
                                     lit,
+                                    inside: false,
                                 });
                             }
                         }
                         _ => {}
+                    }
+                    if boolp(d, a, "DoubleSided", false) {
+                        // (an open cone's mesh has both sides already)
+                        for at in (first..out.len()).rev().filter(|at| out[*at].shape != AdornShape::OpenCone).collect::<Vec<_>>() {
+                            out.insert(at, AdornDraw { inside: true, ..out[at] });
+                        }
                     }
                 }
                 _ => {}
@@ -793,7 +811,7 @@ impl Gui {
                             vec![pt(-1., -1., 1.), pt(1., -1., 1.), pt(1., 1., 1.), pt(-1., 1., 1.)],
                             vec![pt(-1., -1., -1.), pt(-1., 1., -1.), pt(1., 1., -1.), pt(1., -1., -1.)],
                         ];
-                        draw_culled_faces(vp, cam.pos, rect, faces, scol, painter, &mut None);
+                        draw_culled_faces(vp, cam.pos, rect, faces, false, scol, painter, &mut None);
                     }
                     let lt = num(d, a, "LineThickness", 0.15).max(0.02);
                     let wpp = cam.world_per_px(rect, cf.pos).max(1e-4);
@@ -922,7 +940,7 @@ impl Gui {
                             cap.reverse();
                             cfaces.push(cap);
                             let mut cone_bounds: Option<Rect> = None;
-                            draw_culled_faces(vp, cam.pos, rect, cfaces, col, painter, &mut cone_bounds);
+                            draw_culled_faces(vp, cam.pos, rect, cfaces, false, col, painter, &mut cone_bounds);
                             if alpha > 0.01 {
                                 if let Some(cb) = cone_bounds {
                                     if cb.intersects(rect) {
@@ -1011,6 +1029,7 @@ impl Gui {
                     };
                     let rel = vec3_of(d.prop(a, "SizeRelativeOffset")).unwrap_or(Vec3::ZERO);
                     let base = then(&Xform { pos: cf.apply(size * rel * 0.5), rot: cf.rot }, &local);
+                    let double_sided = boolp(d, a, "DoubleSided", false);
                     let boxed = |s: Vec3, off: Vec3, hit: &mut Option<Rect>| {
                         let h = s * 0.5;
                         let c = |x: f32, y: f32, z: f32| base.apply(off + Vec3::new(x * h.x, y * h.y, z * h.z));
@@ -1022,7 +1041,7 @@ impl Gui {
                             vec![c(-1., -1., 1.), c(1., -1., 1.), c(1., 1., 1.), c(-1., 1., 1.)],
                             vec![c(-1., -1., -1.), c(-1., 1., -1.), c(1., 1., -1.), c(1., -1., -1.)],
                         ];
-                        draw_culled_faces(vp, cam.pos, rect, faces, col, painter, hit);
+                        draw_culled_faces(vp, cam.pos, rect, faces, double_sided, col, painter, hit);
                     };
                     let skip_2d = self.depth_tested_adorn_gpu && !Look::of(d, a).on_painter();
                     match class.as_str() {
@@ -1179,7 +1198,7 @@ impl Gui {
                                             faces.push(vec![ring_pt(inner, 0, z0), ring_pt(r, 0, z0), ring_pt(r, 0, z1), ring_pt(inner, 0, z1)]);
                                             faces.push(vec![ring_pt(r, segs, z0), ring_pt(inner, segs, z0), ring_pt(inner, segs, z1), ring_pt(r, segs, z1)]);
                                         }
-                                        draw_culled_faces(vp, cam.pos, rect, faces, col, painter, &mut hit_bounds);
+                                        draw_culled_faces(vp, cam.pos, rect, faces, double_sided, col, painter, &mut hit_bounds);
                                     }
                                 } else {
                                     // Solid cylinder (e.g. SpotLight / SurfaceLight rays, dragger shafts).
@@ -1227,7 +1246,7 @@ impl Gui {
                                                 faces.push(vec![ring_pt(segs, z0), c0, c1, ring_pt(segs, z1)]);
                                             }
                                         }
-                                        draw_culled_faces(vp, cam.pos, rect, faces, col, painter, &mut hit_bounds);
+                                        draw_culled_faces(vp, cam.pos, rect, faces, double_sided, col, painter, &mut hit_bounds);
                                     }
                                 }
                             }
@@ -1271,7 +1290,7 @@ impl Gui {
                                     } else {
                                         faces.push(base_cap);
                                     }
-                                    draw_culled_faces(vp, cam.pos, rect, faces, col, painter, &mut hit_bounds);
+                                    draw_culled_faces(vp, cam.pos, rect, faces, double_sided, col, painter, &mut hit_bounds);
                                 }
                             }
                         }
@@ -1307,7 +1326,7 @@ impl Gui {
                                         faces.push(vec![b0, apex, b1]);
                                     }
                                     faces.push(ring);
-                                    draw_culled_faces(vp, cam.pos, rect, faces, col, painter, &mut hit_bounds);
+                                    draw_culled_faces(vp, cam.pos, rect, faces, double_sided, col, painter, &mut hit_bounds);
                                 }
                             }
                         }

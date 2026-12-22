@@ -5128,6 +5128,12 @@ impl Walk<'_, '_> {
         // TextXAlignment: Left 0, Right 1, Center 2. TextYAlignment: Top 0, Center 1, Bottom 2.
         let xa = enum_u32(eff_prop(d, r, "TextXAlignment")).unwrap_or(2);
         let ya = enum_u32(eff_prop(d, r, "TextYAlignment")).unwrap_or(1);
+        // TextDirection: Auto 0, LeftToRight 1, RightToLeft 2.
+        let base_rtl = match enum_u32(eff_prop(d, r, "TextDirection")) {
+            Some(1) => Some(false),
+            Some(2) => Some(true),
+            _ => None,
+        };
         let tint = me.tint;
         let alpha = me.alpha;
         let ui_scale = me.scale;
@@ -5246,6 +5252,7 @@ impl Walk<'_, '_> {
             };
             job.keep_trailing_whitespace = true;
             job.round_output_to_gui = false;
+            job.base_rtl = base_rtl;
             job
         };
         let ctx = self.ctx;
@@ -5495,6 +5502,7 @@ impl Walk<'_, '_> {
             job.halign = galley.job.halign;
             job.keep_trailing_whitespace = galley.job.keep_trailing_whitespace;
             job.round_output_to_gui = galley.job.round_output_to_gui;
+            job.base_rtl = galley.job.base_rtl;
             for (run, (fam, em, real_italic, has_bold)) in runs.iter().zip(&run_fonts) {
                 let mut rs = run.size.map(|s| s * ui_scale * legacy_scale).unwrap_or(size);
                 if run.smallcaps {
