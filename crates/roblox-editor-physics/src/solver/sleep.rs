@@ -489,7 +489,10 @@ impl SleepStage {
             let (s, d) = self.bfs[k];
             k += 1;
             if st(b, s as usize).state != AWAKE {
-                wake(b, s as usize, phase, keep_rapier_v && s == s0, &mut self.changed);
+                // A body written to in the same frame keeps the written velocity,
+                // whichever wake reaches it first (its support moved, a neighbour poked).
+                let written = st(b, s as usize).poked;
+                wake(b, s as usize, phase, written || (keep_rapier_v && s == s0), &mut self.changed);
             }
             if d < 0 {
                 continue;

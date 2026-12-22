@@ -6236,6 +6236,13 @@ impl Physics {
         if g.is_finite() && g != self.gravity {
             self.gravity = g;
             self.world.gravity = rp::Vector::new(0.0, -g, 0.0);
+            // A gravity change wakes every assembly it acts on
+            // (create.roblox.com/docs/physics/sleep-system).
+            if let Some(sv) = self.studio.as_mut() {
+                for asm in self.asms.values() {
+                    sv.property_wake(asm.body);
+                }
+            }
         }
         let h = ws.and_then(|w| f32_of(doc.prop(w, "FallenPartsDestroyHeight"))).unwrap_or(mech::FALLEN_PARTS_HEIGHT);
         // Studio clamps the property to -50 000 (it cannot be set lower).
@@ -11816,6 +11823,128 @@ mod tests {
             } else {
                 assert!(y < y0 - 5.0, "{case}: falls: {y} (was {y0})");
             }
+        }
+    }
+
+    /// Runs until `r`'s assembly sleeps; false when it never does.
+    fn run_to_sleep(p: &mut Physics, doc: &mut Document, r: Ref) -> bool {
+        (0..900).any(|_| {
+            run(p, doc, 1);
+            let id = p.parts.get(&r).and_then(|pb| pb.asm).expect("dynamic");
+            p.world.bodies.get(p.asms[&id].body).is_some_and(|b| b.is_sleeping())
+        })
+    }
+
+    /// create.roblox.com/docs/physics/sleep-system, "Additional wake situations": any
+    /// property change of a constraint attached to a sleeping assembly wakes it.
+    #[test]
+    fn a_constraint_edit_wakes_the_sleeping_assembly_it_holds() {
+        if crate::solver::kind() == crate::solver::SolverKind::Rapier {
+            return;
+        }
+        for (class, set, prop, to, drop) in [
+            ("RopeConstraint", "Length", "Length", Variant::Float32(9.0), 3.0f32),
+            ("RodConstraint", "Length", "Length", Variant::Float32(9.0), 3.0),
+            ("SpringConstraint", "FreeLength", "FreeLength", Variant::Float32(9.0), 3.0),
+            ("RopeConstraint", "Length", "WinchEnabled", Variant::Bool(true), -0.1),
+        ] {
+            let mut doc = Document::new_place();
+            let ws = doc.workspace().unwrap();
+            let top = doc.dom.insert(ws, part("Top", Vec3::Y * 40.0, true));
+            let load = doc.dom.insert(ws, part("Load", Vec3::Y * 34.0, false));
+            let a0 = doc.dom.insert(top, InstanceBuilder::new("Attachment"));
+            let a1 = doc.dom.insert(load, InstanceBuilder::new("Attachment"));
+            let mut b = InstanceBuilder::new(class)
+                .with_property("Attachment0", a0)
+                .with_property("Attachment1", a1)
+                .with_property(set, 6.0f32);
+            if class == "SpringConstraint" {
+                b = b.with_property("Stiffness", 5000.0f32).with_property("Damping", 200.0f32);
+            } else if class == "RopeConstraint" {
+                b = b
+                    .with_property("WinchTarget", 2.0f32)
+                    .with_property("WinchSpeed", 4.0f32)
+                    .with_property("WinchForce", 1.0e5f32);
+            }
+            let joint = doc.dom.insert(top, b);
+            let mut p = Physics::new(&mut doc);
+            assert!(run_to_sleep(&mut p, &mut doc, load), "{class} {prop}: the load settles");
+            let y0 = pos_of(&doc, load).y;
+            doc.set_prop_live(joint, ustr(prop), to);
+            run(&mut p, &mut doc, 120);
+            let moved = y0 - pos_of(&doc, load).y;
+            if drop > 0.0 {
+                assert!((moved - drop).abs() < 0.2, "{class} {prop}: dropped {moved}");
+            } else {
+                assert!(moved < drop, "{class} {prop}: raised {}", -moved);
+            }
+        }
+    }
+
+    /// The same page: a Workspace.Gravity change wakes the assemblies.
+    #[test]
+    fn a_gravity_change_wakes_sleeping_assemblies() {
+        if crate::solver::kind() == crate::solver::SolverKind::Rapier {
+            return;
+        }
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        doc.dom.insert(ws, part("Plate", Vec3::new(0.0, 9.0, 0.0), true));
+        let block = doc.dom.insert(ws, part("Block", Vec3::new(0.0, 11.0, 0.0), false));
+        let mut p = Physics::new(&mut doc);
+        assert!(run_to_sleep(&mut p, &mut doc, block));
+        let y0 = pos_of(&doc, block).y;
+        doc.set_prop_live(ws, ustr("Gravity"), Variant::Float32(-20.0));
+        run(&mut p, &mut doc, 60);
+        // ½·20·1² = 10 studs up.
+        let up = pos_of(&doc, block).y - y0;
+        assert!((up - 10.0).abs() < 0.5, "rose {up}");
+    }
+
+    /// A velocity written to a sleeping body in the frame its support changes is kept.
+    #[test]
+    fn a_support_change_keeps_the_velocity_written_that_frame() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let plate = doc.dom.insert(ws, part("Plate", Vec3::new(0.0, 9.0, 0.0), true));
+        let block = doc.dom.insert(ws, part("Block", Vec3::new(0.0, 11.0, 0.0), false));
+        let mut p = Physics::new(&mut doc);
+        assert!(run_to_sleep(&mut p, &mut doc, block));
+        doc.set_prop_live(plate, ustr("CanCollide"), Variant::Bool(false));
+        p.set_velocity(block, Vec3::X * 20.0);
+        run(&mut p, &mut doc, 15);
+        let x = pos_of(&doc, block).x;
+        assert!((x - 5.0).abs() < 0.3, "moved {x}");
+    }
+
+    /// New CustomPhysicalProperties on the anchored part under a block act on the
+    /// contact it already has, asleep or awake.
+    #[test]
+    fn a_floor_made_slippery_lets_go_of_what_rests_on_it() {
+        let ice = Variant::PhysicalProperties(rbx_dom_weak::types::PhysicalProperties::Custom(
+            rbx_dom_weak::types::CustomPhysicalProperties::new(1.0, 0.0, 0.0, 100.0, 1.0, 1.0),
+        ));
+        for wait in [20, 240] {
+            let mut doc = Document::new_place();
+            let ws = doc.workspace().unwrap();
+            let tilt = Quat::from_rotation_z(-0.15);
+            let cf = |at: Vec3| Variant::CFrame(Xform { pos: at, rot: glam::Mat3::from_quat(tilt) }.to_cframe());
+            let at = Vec3::new(0.0, 30.0, 0.0);
+            let floor = doc.dom.insert(
+                ws,
+                part("Floor", at, true).with_property("Size", Vector3::new(30.0, 1.0, 30.0)).with_property("CFrame", cf(at)),
+            );
+            let up = at + tilt * Vec3::Y * 1.5;
+            let block = doc.dom.insert(ws, part("Block", up, false).with_property("CFrame", cf(up)));
+            let mut p = Physics::new(&mut doc);
+            run(&mut p, &mut doc, wait);
+            let from = pos_of(&doc, block);
+            assert!((from - up).length() < 0.1, "friction holds the block first");
+            doc.set_prop_live(floor, ustr("CustomPhysicalProperties"), ice.clone());
+            run(&mut p, &mut doc, 40);
+            // ½·g·sin(0.15)·(40/60)² = 6.5 studs.
+            let slid = (pos_of(&doc, block) - from).length();
+            assert!((slid - 6.5).abs() < 0.4, "after {wait} frames: slid {slid}");
         }
     }
 

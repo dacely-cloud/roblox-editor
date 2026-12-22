@@ -716,8 +716,6 @@ impl ContactStore {
             self.place(slot, s1, s2, h1, h2, pair, co1, co2, false, both, body::q(co2.position().rotation), lower_centre(co1, co2), pkey);
             let st = &mut self.slots[slot as usize];
             st.external = external.is_some();
-            st.col1 = Some(pair.collider1);
-            st.col2 = Some(pair.collider2);
             let now = st.touching && st.external;
             if now != was {
                 self.events.push((pair.collider1, pair.collider2, now));
@@ -866,6 +864,15 @@ impl ContactStore {
     fn place(&mut self, slot: u32, s1: u32, s2: u32, h1: Option<rp::RigidBodyHandle>, h2: Option<rp::RigidBodyHandle>, pair: &rp::ContactPair, co1: &rp::Collider, co2: &rp::Collider, parry: bool, both_dynamic: bool, frame2: Quat, lower: (Vec3, Quat), pkey: impl FnOnce() -> (u64, u64)) {
         let st = &mut self.slots[slot as usize];
         let cn = st.n as usize;
+        // A part rebuilt with another material or CustomPhysicalProperties gets its
+        // collider's index back: the connectors live on, with the new surface's μ and e.
+        let cols = (Some(pair.collider1), Some(pair.collider2));
+        if (st.col1, st.col2) != cols {
+            (st.col1, st.col2) = cols;
+            for c in &mut st.conns[..cn] {
+                (c.mu, c.e) = mix_with_terrain(co1, co2, st.key, &self.terrain_mats);
+            }
+        }
         let nt = self.temp.len().min(32);
         if nt == 0 && cn == 0 {
             st.touching = false;
