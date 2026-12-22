@@ -984,6 +984,12 @@ fn copy_subtree(
             map.reentering.push((s, cp));
             continue;
         }
+        // (one the client already has, moved in under the new root in the
+        // same frame: its own move follows and brings that copy here. Copied
+        // again, the old one stayed where it was, a part nobody owned)
+        if map.s2c.contains_key(&s) {
+            continue;
+        }
         let Some(cc) = copy_one(src, s, dst, cp, map, created) else {
             continue;
         };
@@ -4567,6 +4573,41 @@ mod tests {
         assert!(roblox_editor_core::mesh::union_mesh(&sd, u).is_some(), "server");
         let (cd, map) = initial_client(&sd, "c".into());
         assert!(roblox_editor_core::mesh::union_mesh(&cd, map.s2c[&u]).is_some(), "client");
+    }
+
+    /// A part the client has, moved into a model made in the same frame,
+    /// is that part there too: one instance, the client's own object.
+    #[test]
+    fn a_part_moved_into_a_model_new_that_frame_moves_on_the_client() {
+        let (s, c, mut map) = pair();
+        s.lua.load(r#"
+            for _, n in { "First", "Second", "Deep" } do
+                local p = Instance.new("Part") p.Name = n p.Parent = workspace
+            end
+        "#).exec().unwrap();
+        sync(&s, &c, &mut map, false);
+        c.lua.load("kept = workspace.First; workspace.Second:SetAttribute('Mine', true)").exec().unwrap();
+        s.lua.load(r#"
+            local m = Instance.new("Model") m.Name = "M" m.Parent = workspace
+            workspace.First.Parent = m
+            local n = Instance.new("Model") n.Name = "N" workspace.Second.Parent = n n.Parent = workspace
+            local f = Instance.new("Folder") f.Name = "F" f.Parent = m
+            workspace.Deep.Parent = f
+        "#).exec().unwrap();
+        sync(&s, &c, &mut map, false);
+        let paths = |rt: &Runtime| -> String {
+            rt.lua.load(r#"
+                local out = {}
+                for _, d in workspace:GetDescendants() do
+                    if d.Name == "First" or d.Name == "Second" or d.Name == "Deep" then table.insert(out, d:GetFullName()) end
+                end
+                table.sort(out)
+                return table.concat(out, ",")
+            "#).eval().unwrap()
+        };
+        assert_eq!(paths(&c), "Workspace.M.F.Deep,Workspace.M.First,Workspace.N.Second");
+        assert_eq!(paths(&c), paths(&s));
+        assert!(c.lua.load("return workspace.M.First == kept and workspace.N.Second:GetAttribute('Mine')").eval::<bool>().unwrap());
     }
 
     /// A replicated property change counts toward Stats.DataSendKbps (as
