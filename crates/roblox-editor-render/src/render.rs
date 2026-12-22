@@ -6947,10 +6947,8 @@ impl Renderer {
         if !self.textures.is_empty() && self.texture_vram_budget < usize::MAX {
             let used = self.texture_vram_bytes;
             let budget = self.texture_vram_budget.max(1);
-            if used.saturating_mul(5) >= budget.saturating_mul(4) {
-                max_dim = max_dim.min(128);
-            } else if used.saturating_mul(2) >= budget {
-                max_dim = max_dim.min(256);
+            if used.saturating_mul(2) >= budget {
+                max_dim = max_dim.min(shared_upload_side(budget - used.min(budget)));
             }
         }
         max_dim
@@ -14250,6 +14248,14 @@ thread_local! {
     static REUSE_TEXTURE_SLOT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
+/// The largest side of a colour texture that, with its mips, takes no more
+/// than a sixteenth of what's left of the budget. Later pictures lose detail
+/// gradually and the budget never runs out at once.
+fn shared_upload_side(left: usize) -> u32 {
+    let texels = left / 16 / 4 * 3 / 4;
+    1 << (texels.max(1).ilog2() / 2)
+}
+
 /// Choose a common mip ceiling for colour, packed PBR and emission. In
 /// particular, a single 4096² colour + surface pair consumes 170.7 MiB
 /// with mips, exceeding the 96 MiB WebGL budget before the next material.
@@ -14369,6 +14375,20 @@ mod texture_budget_tests {
         assert_eq!(surface_upload_limit(4096, 512 << 20, hero, hero, Some(hero)), 4096);
         assert_eq!(surface_upload_limit(4096, 240 << 20, hero, hero, Some(hero)), 2048);
         assert_eq!(surface_upload_limit(4096, 12, hero, hero, Some(hero)), 1);
+    }
+
+    #[test]
+    fn a_filling_budget_lowers_later_textures_gradually() {
+        let budget = 256 << 20;
+        let (mut used, mut sides) = (0usize, Vec::new());
+        for _ in 0..200 {
+            let side = if used * 2 >= budget { shared_upload_side(budget - used).min(1024) } else { 1024 };
+            used += (side as usize).pow(2) * 4 * 4 / 3;
+            sides.push(side);
+        }
+        assert!(used < budget && sides.is_sorted_by(|a, b| a >= b), "{sides:?}");
+        assert!(sides.iter().filter(|s| **s == 1024).count() >= 28, "{sides:?}");
+        assert!(sides[90] >= 256 && sides[199] >= 64, "{sides:?}");
     }
 
     #[test]

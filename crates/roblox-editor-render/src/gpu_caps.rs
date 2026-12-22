@@ -302,6 +302,12 @@ pub fn web_constrained_gpu() -> bool {
     WEB_CONSTRAINED_GPU.load(Ordering::Relaxed)
 }
 
+/// A browser on a computer: weak only for its WebGL backend, not for memory.
+#[cfg(target_arch = "wasm32")]
+fn web_desktop() -> bool {
+    !roblox_editor_core::roblox_editor_settings::mobile_ui() && !web_constrained_gpu()
+}
+
 /// True when a browser WebGL renderer string identifies a mobile SoC GPU
 /// (Adreno, Mali, PowerVR, Immortalis, Xclipse, Maleoon). Excludes Windows /
 /// Direct3D11/12 so Snapdragon X Windows laptops are not misclassified.
@@ -701,7 +707,11 @@ pub(crate) fn texture_vram_budget_for(
         None => {
             #[cfg(target_arch = "wasm32")]
             {
-                if weak { 96 * MIB } else { 512 * MIB }
+                match weak {
+                    false => 512 * MIB,
+                    true if web_desktop() => 256 * MIB,
+                    true => 96 * MIB,
+                }
             }
             #[cfg(not(target_arch = "wasm32"))]
             {
@@ -729,7 +739,11 @@ pub(crate) fn gui_vram_budget_for(
         None => {
             #[cfg(target_arch = "wasm32")]
             {
-                if weak { 64 * MIB } else { 256 * MIB }
+                match weak {
+                    false => 256 * MIB,
+                    true if web_desktop() => 128 * MIB,
+                    true => 64 * MIB,
+                }
             }
             #[cfg(not(target_arch = "wasm32"))]
             {
@@ -790,7 +804,7 @@ pub fn world_gui_mips_budget() -> usize {
         return 0;
     }
     #[cfg(target_arch = "wasm32")]
-    if roblox_editor_core::roblox_editor_settings::weak_gpu() {
+    if roblox_editor_core::roblox_editor_settings::weak_gpu() && !web_desktop() {
         // Mobile browsers (especially iOS Safari) run under strict ~350–500 MB
         // process Jetsam limits; skip duplicate mipmapped copies of world GUI /
         // particle textures and sample the base textures directly instead.
