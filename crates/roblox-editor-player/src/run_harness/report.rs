@@ -127,6 +127,7 @@ impl RunHarness {
             "state": if self.play_started.is_some() { "play" } else { "edit" },
             "no_ui": self.no_ui,
             "end_test_value": value,
+            "default_scripts": game.script_origin.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|o| o.to_json()),
             "seconds": self.now(),
             "errors": errors,
             "warnings": warnings,

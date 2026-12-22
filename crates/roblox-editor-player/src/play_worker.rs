@@ -1970,6 +1970,7 @@ impl Game {
         let show_client = self.play_shows_client;
         let keep_game_settings = self.keep_game_settings;
         let fixed_dt = self.fixed_dt;
+        let script_origin = self.script_origin.clone();
         // The view and the simulated device as Play starts: client scripts
         // that start with it (the PlayerModule) read the device's input
         // before the first frame's input reaches the worker.
@@ -1999,6 +2000,7 @@ impl Game {
             game.play_shows_client = show_client && !multi_window;
             game.keep_game_settings = keep_game_settings;
             game.fixed_dt = fixed_dt;
+            game.script_origin = script_origin;
             game.viewport_rect = viewport_rect;
             game.native_safe_insets = native_safe_insets;
             game.device = device;

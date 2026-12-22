@@ -186,6 +186,14 @@ server. An enabled HttpService still cannot contact any host. Studio local
 secrets stay in memory. The browser preview calls
 `roblox_editor_core::offline::enable()` before creating the player.
 
+A Play result names the scripts Play added itself, because a place's own
+script of the same name wins. `default_scripts` has `player` (what went into
+StarterPlayer), `characters` (one row per spawn with its Health and Animate)
+and `studio` (read from Roblox's files, or Roblox editor's own stand-ins).
+It is null when Play adds none. Inside a `--luau` chunk
+`default_script(instance)` says whether that script, with every script under
+it, is still one Play added. It is nil where nothing records that.
+
 Bundled assets, the local asset store and previously cached files remain
 available. Missing cloud assets produce explicit failures. Supply approved
 assets to the worker separately. The older `ROBLOX_EDITOR_OFFLINE=1` option

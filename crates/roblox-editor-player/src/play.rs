@@ -2647,6 +2647,8 @@ impl Game {
         } else {
             Vec::new()
         };
+        *self.script_origin.lock().unwrap_or_else(|e| e.into_inner()) = (two && self.default_player_scripts)
+            .then(|| roblox_editor_core::default_scripts::ScriptOrigin::new(&server_doc, &defaults));
         match roblox_editor_core::default_scripts::insert_platform_libraries(&mut server_doc) {
             Ok(libs) => defaults.extend(libs),
             Err(error) => {
@@ -5744,7 +5746,10 @@ impl Game {
             }
         }
         // Roblox's Health and Animate, unless the place brought its own.
-        roblox_editor_core::default_scripts::insert_character_scripts(&mut self.doc, m, rig_type);
+        let added = roblox_editor_core::default_scripts::insert_character_scripts(&mut self.doc, m, rig_type);
+        if let Some(origin) = self.script_origin.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            origin.spawned(&self.doc, m, added);
+        }
         // Animations (R15 only, as on Roblox): the avatar's packages unless
         // the game picks Standard, then the game's per-slot overrides and
         // custom clips (game_avatar.rs).
@@ -9810,6 +9815,26 @@ impl Game {
     }
 
 
+    /// The harness chunks' environment, with `default_script(instance)`: is
+    /// that script (and every script under it) one Play added, not the
+    /// place's own? nil where Play adds none (`ScriptOrigin`).
+    fn chunk_env(
+        rt: &roblox_editor_engine::runtime::Runtime,
+        origin: &std::sync::Arc<std::sync::Mutex<Option<roblox_editor_core::default_scripts::ScriptOrigin>>>,
+    ) -> mlua::Result<mlua::Table> {
+        let env = roblox_editor_engine::globals_parity::harness_env(&rt.lua)?;
+        let origin = origin.clone();
+        let check = rt.lua.create_function(move |lua, script: mlua::Value| {
+            let origin = origin.lock().unwrap_or_else(|e| e.into_inner());
+            let (Some(origin), Some(r)) = (origin.as_ref(), roblox_editor_engine::runtime::opt_inst(&script)) else {
+                return Ok(None);
+            };
+            Ok(Some(origin.is_default(roblox_editor_engine::runtime::world(lua)?.d(), r)))
+        })?;
+        env.raw_set("default_script", check)?;
+        Ok(env)
+    }
+
     /// Runs a Luau chunk on one side of the Play session (test harness);
     /// its prints go to Output like a script's. Returns an error message.
     pub fn run_luau(&mut self, side: Side, code: &str) -> Option<String> {
@@ -9845,9 +9870,10 @@ impl Game {
     /// Runs a Luau chunk on the currently active client slot (caller MUST
     /// already have `server_front()` active).
     fn run_luau_as_active_client(&mut self, code: &str, id: u8) -> Option<String> {
+        let origin = self.script_origin.clone();
         self.with_side(Side::Client, |rt, _, _| {
             let out = roblox_editor_engine::runtime::security::with_main_identity(&rt.lua, id, || {
-                let env = roblox_editor_engine::globals_parity::harness_env(&rt.lua)?;
+                let env = Self::chunk_env(rt, &origin)?;
                 let f = rt.lua.load(code).set_name("=harness").set_environment(env).into_function()?;
                 let th = roblox_editor_engine::runtime::domains::assets_cloud::scene::create_thread(&rt.lua, f)?;
                 th.resume::<mlua::MultiValue>(()).map(|_| ())
@@ -9877,12 +9903,13 @@ impl Game {
             self.flush_direct_editor_edits();
         }
         self.server_front();
+        let origin = self.script_origin.clone();
         let r = self.with_side(side, |rt, _, _| {
             // The given identity, for this chunk and what it spawns.
             let _flush = roblox_editor_engine::float_mode::FloatFlushGuard::enter();
             let out = roblox_editor_engine::runtime::security::with_main_identity(&rt.lua, id, || {
                 // Scripts' _G and shared, with every host global.
-                let env = roblox_editor_engine::globals_parity::harness_env(&rt.lua)?;
+                let env = Self::chunk_env(rt, &origin)?;
                 // As a thread, like the Studio command bar: the chunk may
                 // yield (task.wait), and its errors still come back here.
                 let f = rt.lua.load(code).set_name("=harness").set_environment(env).into_function()?;

@@ -29,6 +29,10 @@ pub struct Game {
     /// Studio does. The REE parity harness runs without them, as REE's
     /// captures do (loopback/clients_private "PlayerScripts={}").
     pub default_player_scripts: bool,
+    /// Which player and character scripts Play added this session, and which
+    /// the place brought (None: no Play yet, or one that adds none). The
+    /// Play worker's game shares it.
+    pub script_origin: std::sync::Arc<std::sync::Mutex<Option<roblox_editor_core::default_scripts::ScriptOrigin>>>,
     pub log_cleared: bool,
     pub log_drained: usize,
     pub viewport_drawn: bool,
@@ -461,6 +465,7 @@ impl Game {
             fullscreen: false,
             keep_game_settings: true,
             default_player_scripts: true,
+            script_origin: Default::default(),
             log_cleared: false,
             log_drained: 0,
             viewport_drawn: false,

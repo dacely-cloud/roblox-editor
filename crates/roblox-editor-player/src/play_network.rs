@@ -523,6 +523,8 @@ impl Guest {
             return Err("Missing joining player".into());
         }
         let scripts_running = roblox_editor_core::assets::ScriptsRunning::new();
+        // (The host added the scripts: only it knows which are the place's.)
+        *game.script_origin.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let (mut client, mut map) = replicate::initial_streamed_client(&mirror, player);
         let local = *map.s2c.get(&player).ok_or("Missing local player")?;
         let players = client

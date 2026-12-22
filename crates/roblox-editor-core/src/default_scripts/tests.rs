@@ -396,6 +396,65 @@ fn default_scripts_from_studio_folder() {
     assert!(child_named(&d, anim, "walk").is_some());
 }
 
+/// Which scripts are Play's own: by what it added, not by name or by what
+/// Roblox's scripts say today.
+#[test]
+fn script_origin_tells_added_scripts_from_the_places_own() {
+    let source = |d: &mut Document, r: Ref, s: &str| {
+        d.set_prop_live(r, rbx_dom_weak::ustr("Source"), Variant::String(s.into()));
+    };
+    // The place's own loader, and a module (with one inside) that Play adds.
+    let mut d = Document::empty();
+    let root = d.dom.root_ref();
+    let sp = d.dom.insert(root, InstanceBuilder::new("StarterPlayer").with_name("StarterPlayer"));
+    let sps = d.dom.insert(sp, InstanceBuilder::new("StarterPlayerScripts").with_name("StarterPlayerScripts"));
+    let own = d.dom.insert(sps, script("LocalScript", "PlayerScriptsLoader", "-- mine".into()));
+    let module = d.dom.insert(
+        sps,
+        script("ModuleScript", "PlayerModule", "return 1".into())
+            .with_child(script("ModuleScript", "CameraModule", "return 2".into()))
+            .with_child(script("ModuleScript", "ControlModule", "return 3".into())),
+    );
+    let mut origin = ScriptOrigin::new(&d, &["PlayerModule"]);
+    let camera = child_named(&d, module, "CameraModule").unwrap();
+    assert!(origin.is_default(&d, module) && origin.is_default(&d, camera));
+    assert!(!origin.is_default(&d, own));
+    assert!(!origin.is_default(&d, sps), "a container is no script");
+    // A copy elsewhere (the client's PlayerScripts), children in any order.
+    let mut client = Document::new_place();
+    let ws = client.workspace().unwrap();
+    let copy = client.dom.insert(
+        ws,
+        script("ModuleScript", "PlayerModule", "return 1".into())
+            .with_child(script("ModuleScript", "ControlModule", "return 3".into()))
+            .with_child(script("ModuleScript", "CameraModule", "return 2".into())),
+    );
+    assert!(origin.is_default(&client, copy));
+    // Changed since, in it or under it: no longer Play's.
+    let control = child_named(&client, copy, "ControlModule").unwrap();
+    source(&mut client, control, "return 4");
+    assert!(!origin.is_default(&client, copy) && !origin.is_default(&client, control));
+    assert!(origin.is_default(&client, child_named(&client, copy, "CameraModule").unwrap()));
+    // Each character by itself.
+    let ws = d.dom.insert(root, InstanceBuilder::new("Workspace").with_name("Workspace"));
+    for (name, added) in [("A", vec!["Animate"]), ("B", vec![])] {
+        let ch = d.dom.insert(ws, InstanceBuilder::new("Model").with_name(name));
+        let text = if added.is_empty() { "-- the place's" } else { "-- Roblox's" };
+        let animate = d.dom.insert(ch, script("LocalScript", "Animate", text.into()));
+        let stock = !added.is_empty();
+        origin.spawned(&d, ch, added);
+        assert_eq!(origin.is_default(&d, animate), stock, "{name}");
+    }
+    assert_eq!(
+        origin.to_json(),
+        serde_json::json!({
+            "studio": studio_dir().is_some(),
+            "player": ["PlayerModule"],
+            "characters": [{"character": "A", "scripts": ["Animate"]}, {"character": "B", "scripts": []}],
+        })
+    );
+}
+
 /// AuthorityMode Server: the PlayerModule's ServerAuthority scripts run
 /// (Studio 0.749: both `Enabled` at Play); an
 /// Automatic place keeps them off, as the project file has them.

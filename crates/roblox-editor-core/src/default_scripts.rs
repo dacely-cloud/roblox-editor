@@ -502,6 +502,8 @@ pub fn insert_player_scripts(doc: &mut Document) -> Result<Vec<&'static str>, St
 }
 
 mod fallback;
+mod origin;
+pub use origin::ScriptOrigin;
 pub use fallback::{insert_fallback_player_scripts, insert_server_authority_fallback, PLAYER_SCRIPTS_LOADER};
 use fallback::insert_own_loader;
 
