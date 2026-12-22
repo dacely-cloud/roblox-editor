@@ -357,6 +357,11 @@ impl ClientSim {
         self.delegated.contains(&r)
     }
 
+    /// The replicated parts this client steps.
+    pub(super) fn delegated_parts(&self) -> impl Iterator<Item = Ref> + '_ {
+        self.delegated.iter().copied()
+    }
+
     pub fn delegate(&mut self, r: Ref, motion: Option<(Vec3, Vec3)>) {
         if let Some(motion) = motion {
             self.seeds.insert(r, motion);

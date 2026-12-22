@@ -108,6 +108,10 @@ pub struct Link {
     /// the client simulates its character against its own copy, so the
     /// player's character passes through them; everything else still meets them.
     pub(super) nocollide: HashSet<Ref>,
+    /// Replicated parts whose assembly this client steps (network ownership,
+    /// `ClientSim::delegate`): the character meets their stand-ins, not this
+    /// world's own copies, which stay where the server last had them.
+    delegated: HashSet<Ref>,
     /// The player's character body (the only thing a stand-in touches).
     pub(super) player: Option<rp::RigidBodyHandle>,
     /// Its HumanoidRootPart (a query by the character has it in `own`).
@@ -132,6 +136,7 @@ impl Link {
     pub(super) fn new_world(&mut self) {
         self.proxies.clear();
         self.part_body.clear();
+        self.delegated.clear();
         self.proxy_colliders.clear();
         self.friction.clear();
         self.player = None;
@@ -145,11 +150,16 @@ impl Link {
     }
 
     fn all_server_parts_visible(&self) -> bool {
-        self.hidden.is_empty() && self.nocollide.is_empty() && self.unstreamed.is_empty()
+        self.hidden.is_empty() && self.nocollide.is_empty() && self.unstreamed.is_empty() && self.delegated.is_empty()
     }
 
     fn hides_part(&self, r: &Ref) -> bool {
-        self.hidden.contains_key(r) || self.nocollide.contains(r) || self.unstreamed.contains(r)
+        self.hidden.contains_key(r) || self.nocollide.contains(r) || self.unstreamed.contains(r) || self.delegated.contains(r)
+    }
+
+    /// The stand-in of a part this client owns.
+    pub(super) fn delegated_body(&self, r: Ref) -> Option<rp::RigidBodyHandle> {
+        self.delegated.contains(&r).then(|| self.part_body.get(&r).copied()).flatten()
     }
 
     pub(super) fn body_of(&self, r: Ref) -> Option<rp::RigidBodyHandle> {
@@ -172,7 +182,7 @@ impl Link {
         }
         let player = self.player_root.is_some_and(|r| own.contains(&r));
         if player {
-            by_collider.get(&h).is_some_and(|r| self.hides_part(r))
+            !self.proxy_colliders.contains(&h) && by_collider.get(&h).is_some_and(|r| self.hides_part(r))
         } else {
             self.proxy_colliders.contains(&h)
         }
@@ -272,6 +282,8 @@ impl Physics {
         }
         let player = player_model.and_then(|m| self.hums.by_model.get(&m)).map(|h| h.body);
         self.link.player = player;
+        self.link.delegated.clear();
+        self.link.delegated.extend(cs.delegated_parts().filter_map(|r| c2s.get(&r)));
         self.link.player_root = player_model.and_then(|m| self.hums.by_model.get(&m)).map(|h| h.root);
         let mut want: Vec<rp::RigidBodyHandle> = Vec::new();
         let region = player.and_then(|b| self.world.bodies.get(b)).and_then(|b| {
@@ -294,7 +306,8 @@ impl Physics {
             asms.sort_unstable_by_key(|a| a.body.into_raw_parts());
             for a in asms {
                 let Some(b) = cp.world.bodies.get(a.body) else { continue };
-                if !b.is_dynamic() || a.parts.iter().any(|r| cp.external.contains(r) || c2s.contains_key(r) || self.hums.of_part.contains_key(r)) {
+                let shared = |r: &Ref| c2s.contains_key(r) && !cs.delegated(*r);
+                if !b.is_dynamic() || a.parts.iter().any(|r| cp.external.contains(r) || shared(r) || self.hums.of_part.contains_key(r)) {
                     continue;
                 }
                 let mut bb: Option<rp::Aabb> = None;
@@ -340,7 +353,7 @@ impl Physics {
                 let Some(b) = cp.world.bodies.get(cb) else { continue };
                 let (pose, v, w) = (*b.position(), gv(b.linvel()), gv(b.angvel()));
                 if !self.link.proxies.contains_key(&cb) {
-                    self.make_proxy(cp, cb);
+                    self.make_proxy(cp, cb, c2s);
                 }
                 let Some(p) = self.link.proxies.get_mut(&cb) else { continue };
                 p.v0 = v;
@@ -514,7 +527,7 @@ impl Physics {
         }
     }
 
-    fn make_proxy(&mut self, cp: &Physics, cb: rp::RigidBodyHandle) {
+    fn make_proxy(&mut self, cp: &Physics, cb: rp::RigidBodyHandle, c2s: &roblox_editor_core::RefMap) {
         let Some(b) = cp.world.bodies.get(cb) else { return };
         let Some(a) = cp.asms.values().find(|a| a.body == cb) else { return };
         let mprops = b.mass_properties().local_mprops;
@@ -528,7 +541,12 @@ impl Physics {
         let mut parts = Vec::new();
         for r in &a.parts {
             let Some(c) = cp.parts.get(r).and_then(|pb| cp.world.colliders.get(pb.collider)) else { continue };
-            parts.push(*r);
+            // (A part the client owns answers to the ref of its server copy too.)
+            for known in [Some(*r), c2s.get(r).copied()].into_iter().flatten() {
+                self.link.part_body.insert(known, body);
+                parts.push(known);
+            }
+            self.link.friction.insert(*r, (c.friction(), hum_body::weights_of(c).0));
             if c.is_sensor() {
                 continue;
             }
@@ -559,12 +577,6 @@ impl Physics {
             }
             if let Some(l) = len {
                 sv.note_char_len(body, l);
-            }
-        }
-        for r in &parts {
-            self.link.part_body.insert(*r, body);
-            if let Some(c) = cp.parts.get(r).and_then(|pb| cp.world.colliders.get(pb.collider)) {
-                self.link.friction.insert(*r, (c.friction(), hum_body::weights_of(c).0));
             }
         }
         self.dyn_version += 1;

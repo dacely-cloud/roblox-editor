@@ -7981,9 +7981,17 @@ impl Game {
             // The client's own loose parts near the character, in this world as
             // stand-ins the character stands on and pushes (studio path,
             // physics_client_link.rs). Disabled under Server Authority and multi-client.
-            if studio_path() && mode == RunMode::Play && !s.authority.server && s.client_count <= 1 {
+            // (The client half's work alone: the server's leaves them as the
+            // character's step did.)
+            if studio_path() && mode == RunMode::Play && !s.authority.server && s.client_count <= 1 && s.preview.side != Some(Side::Server) {
                 let _l = roblox_editor_core::bench::scope("p1b_client_link");
                 let model = s.character.as_ref().map(|c| c.model);
+                // (The client half steps the client's bodies before the
+                // character: its push on them is the last step's, told
+                // before the stand-ins start again from their bodies.)
+                if s.preview.side == Some(Side::Client) && s.physics.link_active() {
+                    s.client_sim.kick(&s.physics.link_kicks(), &[]);
+                }
                 s.physics.link_client_bodies(&s.client_sim, &s.map.c2s, model);
             }
             if server {
@@ -9787,7 +9795,8 @@ impl Game {
             }
             let linked = studio_path() && s.physics.link_active() && s.client_count <= 1;
             if linked {
-                let kicks = s.physics.link_kicks();
+                // (The client half told them before it linked its bodies.)
+                let kicks = if s.preview.side == Some(Side::Client) { Vec::new() } else { s.physics.link_kicks() };
                 let bodies = s.physics.link_bodies();
                 s.client_sim.kick(&kicks, &bodies);
             }

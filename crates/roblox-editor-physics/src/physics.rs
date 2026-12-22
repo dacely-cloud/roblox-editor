@@ -5613,6 +5613,9 @@ impl Physics {
         let Some(pb) = self.parts.get(&r) else {
             return self.link.body_of(r).or_else(|| self.humanoid_body_of(r));
         };
+        if let Some(body) = self.link.delegated_body(r) {
+            return Some(body);
+        }
         let id = pb.asm?;
         self.asms.get(&id).map(|a| a.body)
     }
@@ -5923,7 +5926,10 @@ impl Physics {
     pub fn sync_guest_colliders(&mut self, mirror: &mut Document) {
         self.sync(mirror);
         self.sync_terrain_colliders();
-        self.world.detect_collisions(&(), &());
+        // (With the filter of the solve: a pair found without it would keep
+        // its contacts there.)
+        let owner_hooks = hum_body::OwnerHooks(&self.hums.roles, self.gravity, &self.hums.mid, &self.link, &self.by_collider);
+        self.world.detect_collisions(&owner_hooks, &());
     }
 
     /// A grant is valid for one body lifetime. Rebuilding a body clears

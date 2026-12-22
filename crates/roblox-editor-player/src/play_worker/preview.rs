@@ -515,6 +515,50 @@ mod tests {
         sim.game.stop_play_now(&mut ());
     }
 
+    /// A loose part only the client has is stepped by the client half before
+    /// its character: the character's push must reach it there.
+    #[test]
+    fn the_character_pushes_a_part_only_its_client_has() {
+        let mut game = Game::new(None);
+        game.doc = Document::new_place();
+        game.start_play_joined();
+        game.play.as_mut().unwrap().map.dedicated_simulation = true;
+        let mut sim = Simulation::new(game);
+        let step = |sim: &mut Simulation, frames: usize| {
+            for _ in 0..frames {
+                sim.step(Side::Server, STEP as f32);
+                sim.render(STEP as f32);
+                sim.step(Side::Client, STEP as f32);
+            }
+        };
+        for _ in 0..600 {
+            let s = sim.game.play.as_ref().unwrap();
+            if s.character.as_ref().is_some_and(|c| c.body.grounded) {
+                break;
+            }
+            step(&mut sim, 1);
+            thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let on_client = |sim: &mut Simulation, code: &str| {
+            let code = format!("local root = game.Players.LocalPlayer.Character.HumanoidRootPart {code}");
+            assert_eq!(sim.game.run_luau(Side::Client, &code), None);
+        };
+        on_client(&mut sim, r#"
+            local box = Instance.new("Part")
+            box.Name, box.Size, box.Position = "Box", Vector3.new(4, 4, 4), root.Position + Vector3.new(8, 0, 0)
+            box.CustomPhysicalProperties = PhysicalProperties.new(0.2, 0.1, 0)
+            box.Parent = workspace
+            _G.from = root.Position
+            root.Parent.Humanoid:MoveTo(root.Position + Vector3.new(80, 0, 0))
+        "#);
+        step(&mut sim, 150);
+        on_client(&mut sim, r#"
+            local walked, pushed = root.Position.X - _G.from.X, workspace.Box.Position.X - _G.from.X - 8
+            assert(pushed > 5 and walked > 10, "walked " .. walked .. ", pushed it " .. pushed)
+        "#);
+        sim.game.stop_play_now(&mut ());
+    }
+
     #[test]
     fn interpolation_keeps_rigid_rotations_and_exact_endpoints() {
         let a = Xform {
