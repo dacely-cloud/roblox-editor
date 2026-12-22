@@ -378,6 +378,38 @@ fn draw_clipped_polyline(
 /// Paints camera-facing 3D polygons sorted far-to-near with near-plane clipping.
 /// Uses an indexed `egui::Mesh` rather than `Shape::convex_polygon` so acute
 /// cone/pyramid tip triangles never trigger egui's AA feather miter spikes.
+/// How a HandleAdornment meets the scene (Shading, AlwaysOnTop, ZIndex).
+#[derive(Clone, Copy)]
+struct Look {
+    on_top: bool,
+    lit: bool,
+    /// The drawing order among those on top (0 for the others).
+    z: i32,
+}
+
+impl Look {
+    /// Enum.AdornShading: Default 0 (unlit; AlwaysOnTop decides, which
+    /// ZIndex -1 overrides), Shaded 1, XRay 2, XRayShaded 3, AlwaysOnTop 4.
+    fn of(d: &Document, a: Ref) -> Self {
+        let z = match d.prop(a, "ZIndex") {
+            Some(Variant::Int32(z)) => z,
+            _ => -1,
+        };
+        let shading = roblox_editor_render::scene::enum_u32(d.prop(a, "Shading")).unwrap_or(0);
+        let on_top = match shading {
+            0 => z != -1 && boolp(d, a, "AlwaysOnTop", false),
+            shading => shading >= 2,
+        };
+        Self { on_top, lit: shading == 1 || shading == 3, z: if on_top { z } else { 0 } }
+    }
+
+    /// Flat and over everything: painted with the GUI. The rest needs the
+    /// scene's depth or a light (`collect_depth_tested_adornments`).
+    fn on_painter(self) -> bool {
+        self.on_top && !self.lit
+    }
+}
+
 fn draw_culled_faces(
     vp: glam::Mat4,
     cam_pos: Vec3,
@@ -505,6 +537,7 @@ impl Gui {
                             shape: AdornShape::Box,
                             color: [srgb[0], srgb[1], srgb[2], (1.0 - surf_t) * alpha],
                             always_on_top: false,
+                            lit: false,
                         });
                     }
                     let lt = num(d, a, "LineThickness", 0.15).max(0.02);
@@ -527,6 +560,7 @@ impl Gui {
                                     shape: AdornShape::Box,
                                     color,
                                     always_on_top: false,
+                                    lit: false,
                                 });
                             }
                         }
@@ -543,6 +577,7 @@ impl Gui {
                             shape: AdornShape::Sphere,
                             color: [srgb[0], srgb[1], srgb[2], (1.0 - surf_t) * alpha],
                             always_on_top: false,
+                            lit: false,
                         });
                     }
                 }
@@ -552,9 +587,11 @@ impl Gui {
                 | "ConeHandleAdornment"
                 | "PyramidHandleAdornment"
                 | "LineHandleAdornment" => {
-                    if boolp(d, a, "AlwaysOnTop", false) {
+                    let look = Look::of(d, a);
+                    if look.on_painter() {
                         continue;
                     }
+                    let (always_on_top, lit) = (look.on_top, look.lit);
                     let local = match d.prop(a, "CFrame") {
                         Some(Variant::CFrame(c)) => Xform::from_cframe(&c),
                         _ => Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY },
@@ -565,13 +602,13 @@ impl Gui {
                         "BoxHandleAdornment" => {
                             let s = vec3_of(d.prop(a, "Size")).unwrap_or(Vec3::ONE);
                             if s.x > 1e-5 && s.y > 1e-5 && s.z > 1e-5 {
-                                out.push(AdornDraw { xf: base, scale: s, shape: AdornShape::Box, color, always_on_top: false });
+                                out.push(AdornDraw { xf: base, scale: s, shape: AdornShape::Box, color, always_on_top, lit });
                             }
                         }
                         "SphereHandleAdornment" => {
                             let r = num(d, a, "Radius", 1.0).max(0.0);
                             if r > 1e-5 {
-                                out.push(AdornDraw { xf: base, scale: Vec3::splat(r), shape: AdornShape::Sphere, color, always_on_top: false });
+                                out.push(AdornDraw { xf: base, scale: Vec3::splat(r), shape: AdornShape::Sphere, color, always_on_top, lit });
                             }
                         }
                         "CylinderHandleAdornment" => {
@@ -579,13 +616,24 @@ impl Gui {
                             let h = num(d, a, "Height", 1.0).max(0.0);
                             let inner = num(d, a, "InnerRadius", 0.0).clamp(0.0, r);
                             let angle_deg = num(d, a, "Angle", 360.0).clamp(0.0, 360.0);
-                            if r > 1e-5 && h > 1e-5 && inner <= 1e-4 && angle_deg >= 359.9 {
+                            let whole = inner <= 1e-4 && angle_deg >= 359.9;
+                            if r > 1e-5 && h > 1e-5 && angle_deg > 0.05 && !whole {
+                                out.push(AdornDraw {
+                                    xf: base,
+                                    scale: Vec3::new(r, r, h),
+                                    shape: AdornShape::ring(inner / r, if angle_deg >= 359.9 { 360.0 } else { angle_deg }),
+                                    color,
+                                    always_on_top,
+                                    lit,
+                                });
+                            } else if r > 1e-5 && h > 1e-5 && whole {
                                 out.push(AdornDraw {
                                     xf: Xform { pos: base.pos, rot: base.rot * z_to_x },
                                     scale: Vec3::new(h * 0.5, r, r),
                                     shape: AdornShape::Cylinder,
                                     color,
-                                    always_on_top: false,
+                                    always_on_top,
+                                    lit,
                                 });
                             }
                         }
@@ -596,9 +644,10 @@ impl Gui {
                                 out.push(AdornDraw {
                                     xf: Xform { pos: base.pos, rot: base.rot * neg_z_to_x },
                                     scale: Vec3::new(h, r, r),
-                                    shape: AdornShape::Cone,
+                                    shape: if boolp(d, a, "Hollow", false) { AdornShape::OpenCone } else { AdornShape::Cone },
                                     color,
-                                    always_on_top: false,
+                                    always_on_top,
+                                    lit,
                                 });
                             }
                         }
@@ -606,13 +655,14 @@ impl Gui {
                             let h = num(d, a, "Height", 1.0).max(0.0);
                             let s = num(d, a, "Size", 1.0).max(0.0);
                             let sides = (num(d, a, "Sides", 4.0).round() as i32).clamp(3, 32);
-                            if s > 1e-5 && h > 1e-5 && sides == 4 {
+                            if s > 1e-5 && h > 1e-5 {
                                 out.push(AdornDraw {
                                     xf: base,
                                     scale: Vec3::new(s, s, h),
-                                    shape: AdornShape::Pyramid,
+                                    shape: AdornShape::Pyramid(sides as u8),
                                     color,
-                                    always_on_top: false,
+                                    always_on_top,
+                                    lit,
                                 });
                             }
                         }
@@ -628,7 +678,8 @@ impl Gui {
                                     scale: Vec3::new(l * 0.5, r, r),
                                     shape: AdornShape::Cylinder,
                                     color,
-                                    always_on_top: false,
+                                    always_on_top,
+                                    lit,
                                 });
                             }
                         }
@@ -665,6 +716,9 @@ impl Gui {
             }
             list.extend(self.adorn_pg_order.iter().flatten().copied().filter(|r| d.exists(*r)));
         }
+        // Those over the scene cover one another by ZIndex, whatever their
+        // distance (stable: equal ones in tree order).
+        list.sort_by_key(|a| Look::of(d, *a).z);
         let vp = cam.view_proj(rect);
         let proj = |p: Vec3| cam.project(rect, p);
         for a in list {
@@ -762,7 +816,7 @@ impl Gui {
                 "SelectionSphere" => {
                     let rad = (size * 0.5).length().max(0.5);
                     let surf_t = num(d, a, "SurfaceTransparency", 1.0).clamp(0.0, 1.0);
-                    if surf_t < 0.999 {
+                    if surf_t < 0.999 && !self.depth_tested_adorn_gpu {
                         if let Some(p) = proj(cf.pos) {
                             let px = rad / cam.world_per_px(rect, cf.pos).max(1e-4);
                             let srgb = adorn_rgb(d, a, "SurfaceColor3", "SurfaceColor", rgb);
@@ -970,8 +1024,7 @@ impl Gui {
                         ];
                         draw_culled_faces(vp, cam.pos, rect, faces, col, painter, hit);
                     };
-                    let always_on_top = boolp(d, a, "AlwaysOnTop", false);
-                    let skip_2d = self.depth_tested_adorn_gpu && !always_on_top;
+                    let skip_2d = self.depth_tested_adorn_gpu && !Look::of(d, a).on_painter();
                     match class.as_str() {
                         "SphereHandleAdornment" => {
                             let rad = num(d, a, "Radius", 1.0);
@@ -1058,7 +1111,7 @@ impl Gui {
                             let h = num(d, a, "Height", 1.0).max(0.0);
                             let inner = num(d, a, "InnerRadius", 0.0).clamp(0.0, r);
                             let angle_deg = num(d, a, "Angle", 360.0).clamp(0.0, 360.0);
-                            if skip_2d && inner <= 1e-4 && angle_deg >= 359.9 {
+                            if skip_2d {
                                 for z in [-h * 0.5, h * 0.5] {
                                     for (x, y) in [(r, 0.0), (-r, 0.0), (0.0, r), (0.0, -r)] {
                                         if let Some(p) = proj(base.apply(Vec3::new(x, y, z))) {
@@ -1210,7 +1263,14 @@ impl Gui {
                                         faces.push(vec![p1, p0, apex]);
                                         base_cap.push(p0);
                                     }
-                                    faces.push(base_cap);
+                                    if boolp(d, a, "Hollow", false) {
+                                        // (its inside, seen through the open base)
+                                        let inside: Vec<Vec<Vec3>> =
+                                            faces.iter().map(|f: &Vec<Vec3>| f.iter().rev().copied().collect()).collect();
+                                        faces.extend(inside);
+                                    } else {
+                                        faces.push(base_cap);
+                                    }
                                     draw_culled_faces(vp, cam.pos, rect, faces, col, painter, &mut hit_bounds);
                                 }
                             }
@@ -1233,7 +1293,7 @@ impl Gui {
                                     })
                                     .collect();
                                 let apex = base.apply(Vec3::new(0.0, 0.0, -h));
-                                if skip_2d && sides == 4 {
+                                if skip_2d {
                                     for pt in ring.iter().copied().chain(std::iter::once(apex)) {
                                         if let Some(p) = proj(pt) {
                                             extend_rect(&mut hit_bounds, p);

@@ -61,13 +61,45 @@ pub const ATTACHMENT_ARROW_HEAD_LEN_R: f32 = 1.0;
 pub const ATTACHMENT_ARROW_SHAFT_RADIUS_R: f32 = 0.15;
 pub const ATTACHMENT_ARROW_HEAD_RADIUS_R: f32 = 0.3;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AdornShape {
     Sphere,
     Cylinder,
     Cone,
+    /// A cone without its base cap, seen from inside too.
+    OpenCone,
     Box,
-    Pyramid,
+    /// A pyramid on a regular base of this many sides, `z = 0` to its tip at
+    /// `z = -1` (PyramidHandleAdornment); 1 across.
+    Pyramid(u8),
+    /// A cylinder along Z (radius 1, height 1) with a hole and / or only a
+    /// sector of its turn (CylinderHandleAdornment's InnerRadius and Angle),
+    /// both in 1 / 4096 of the whole.
+    Ring { inner: u16, sweep: u16 },
+}
+
+impl AdornShape {
+    const PARTS: f32 = 4096.0;
+
+    /// The ring with a hole of `inner` (of the radius) over `degrees`.
+    pub fn ring(inner: f32, degrees: f32) -> Self {
+        let parts = |x: f32| (x.clamp(0.0, 1.0) * Self::PARTS).round() as u16;
+        Self::Ring { inner: parts(inner), sweep: parts(degrees / 360.0) }
+    }
+
+    fn mesh(self) -> (Vec<AdornVertex>, Vec<u32>) {
+        match self {
+            Self::Sphere => build_sphere_mesh(),
+            Self::Cylinder => build_cylinder_mesh(),
+            Self::Cone => build_cone_mesh(),
+            Self::OpenCone => build_open_cone_mesh(),
+            Self::Box => build_box_mesh(),
+            Self::Pyramid(sides) => build_pyramid_mesh(u32::from(sides)),
+            Self::Ring { inner, sweep } => {
+                build_ring_mesh(f32::from(inner) / Self::PARTS, f32::from(sweep) / Self::PARTS)
+            }
+        }
+    }
 }
 
 /// One 3D adornment mesh instance to draw in world space, depth-tested against
@@ -82,6 +114,8 @@ pub struct AdornDraw {
     pub color: [f32; 4],
     /// Skip the scene-depth test: the object draws over the scene.
     pub always_on_top: bool,
+    /// Shaded by a light from above; else its plain colour.
+    pub lit: bool,
 }
 
 /// Build an orthonormal basis whose `+X` axis points along unit vector `dir`,
@@ -117,6 +151,7 @@ pub fn collaborator_camera_draws(xf: Xform, color: [f32; 3]) -> [AdornDraw; 3] {
         shape: AdornShape::Cylinder,
         color: col,
         always_on_top: false,
+        lit: true,
     };
 
     let cone_base = xf.apply(origin_local + dir_local * inv_div);
@@ -126,6 +161,7 @@ pub fn collaborator_camera_draws(xf: Xform, color: [f32; 3]) -> [AdornDraw; 3] {
         shape: AdornShape::Cone,
         color: col,
         always_on_top: false,
+        lit: true,
     };
 
     let sphere = AdornDraw {
@@ -134,6 +170,7 @@ pub fn collaborator_camera_draws(xf: Xform, color: [f32; 3]) -> [AdornDraw; 3] {
         shape: AdornShape::Sphere,
         color: col,
         always_on_top: false,
+        lit: true,
     };
 
     [cyl, cone, sphere]
@@ -162,6 +199,7 @@ fn attachment_arrow_draws(pos: Vec3, dir: Vec3, color: [f32; 3], on_top: bool) -
             shape: AdornShape::Cylinder,
             color: col,
             always_on_top: on_top,
+            lit: true,
         },
         AdornDraw {
             xf: Xform { pos: pos + dir * head_base, rot: basis },
@@ -169,6 +207,7 @@ fn attachment_arrow_draws(pos: Vec3, dir: Vec3, color: [f32; 3], on_top: bool) -
             shape: AdornShape::Cone,
             color: col,
             always_on_top: on_top,
+            lit: true,
         },
     ]
 }
@@ -187,6 +226,7 @@ pub fn attachment_sphere_draw(xf: Xform) -> AdornDraw {
             ATTACHMENT_GIZMO_ALPHA,
         ],
         always_on_top: true,
+        lit: true,
     }
 }
 
@@ -327,6 +367,7 @@ fn sphere_draw(pos: Vec3, radius: f32, color: [f32; 4], on_top: bool) -> AdornDr
         shape: AdornShape::Sphere,
         color,
         always_on_top: on_top,
+        lit: true,
     }
 }
 
@@ -343,6 +384,7 @@ fn segment_draw(a: Vec3, b: Vec3, radius: f32, color: [f32; 4], on_top: bool) ->
         shape: AdornShape::Cylinder,
         color,
         always_on_top: on_top,
+        lit: true,
     })
 }
 
@@ -355,6 +397,7 @@ fn cylinder_axis_draw(center: Vec3, axis: Vec3, half_len: f32, radius: f32, colo
         shape: AdornShape::Cylinder,
         color,
         always_on_top: on_top,
+        lit: true,
     }
 }
 
@@ -367,6 +410,7 @@ fn cone_draw(base: Vec3, dir: Vec3, height: f32, radius: f32, color: [f32; 4], o
         shape: AdornShape::Cone,
         color,
         always_on_top: on_top,
+        lit: true,
     }
 }
 
@@ -1294,32 +1338,99 @@ fn build_box_mesh() -> (Vec<AdornVertex>, Vec<u32>) {
     (verts, idxs)
 }
 
-/// Unit 4-sided pyramid: square base at `z = 0` (`x, y in [-0.5, 0.5]`), apex at `(0, 0, -1)`,
-/// matching Roblox's `PyramidHandleAdornment` local orientation.
-fn build_pyramid_mesh() -> (Vec<AdornVertex>, Vec<u32>) {
-    let mut verts = Vec::with_capacity(16);
-    let mut idxs = Vec::with_capacity(18);
-    let b0 = Vec3::new(-0.5, -0.5, 0.0);
-    let b1 = Vec3::new(0.5, -0.5, 0.0);
-    let b2 = Vec3::new(0.5, 0.5, 0.0);
-    let b3 = Vec3::new(-0.5, 0.5, 0.0);
-    let apex = Vec3::new(0.0, 0.0, -1.0);
-    // 4 triangular sides (CCW outward)
-    for (p0, p1) in [(b0, b1), (b1, b2), (b2, b3), (b3, b0)] {
-        let n = (apex - p0).cross(p1 - p0).normalize_or(Vec3::NEG_Z).to_array();
-        let base = verts.len() as u32;
-        verts.push(AdornVertex { pos: p0.to_array(), normal: n });
-        verts.push(AdornVertex { pos: apex.to_array(), normal: n });
-        verts.push(AdornVertex { pos: p1.to_array(), normal: n });
-        idxs.extend_from_slice(&[base, base + 1, base + 2]);
-    }
-    // Base cap facing +Z (CCW outward when viewed from +Z: b0 -> b3 -> b2 -> b1 -> wait: (b1-b0)x(b2-b0) = (+X)x(+Y) = +Z!)
+/// Adds a flat convex polygon, its corners counter-clockwise from outside.
+fn add_face(verts: &mut Vec<AdornVertex>, idxs: &mut Vec<u32>, corners: &[Vec3]) {
+    let [a, b, c, ..] = *corners else { return };
+    let normal = (b - a).cross(c - a).normalize_or(Vec3::Z).to_array();
     let base = verts.len() as u32;
-    let bn = [0.0, 0.0, 1.0];
-    for p in [b0, b1, b2, b3] {
-        verts.push(AdornVertex { pos: p.to_array(), normal: bn });
+    verts.extend(corners.iter().map(|p| AdornVertex { pos: p.to_array(), normal }));
+    for i in 1..corners.len() as u32 - 1 {
+        idxs.extend_from_slice(&[base, base + i, base + i + 1]);
     }
-    idxs.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+}
+
+/// `AdornShape::Pyramid`: the base's flat side faces -Y, as
+/// `PyramidHandleAdornment` stands.
+fn build_pyramid_mesh(sides: u32) -> (Vec<AdornVertex>, Vec<u32>) {
+    let (mut verts, mut idxs) = (Vec::new(), Vec::new());
+    let n = sides.max(3) as f32;
+    let flat = (std::f32::consts::PI / n).cos();
+    let radius = 1.0 / (flat + if sides % 2 == 1 { 1.0 } else { flat });
+    let start = std::f32::consts::PI / n + std::f32::consts::FRAC_PI_2;
+    let ring: Vec<Vec3> = (0..sides.max(3))
+        .map(|i| {
+            let (s, c) = (start + i as f32 * std::f32::consts::TAU / n).sin_cos();
+            Vec3::new(c, s, 0.0) * radius
+        })
+        .collect();
+    for (i, corner) in ring.iter().enumerate() {
+        add_face(&mut verts, &mut idxs, &[*corner, Vec3::NEG_Z, ring[(i + 1) % ring.len()]]);
+    }
+    add_face(&mut verts, &mut idxs, &ring);
+    (verts, idxs)
+}
+
+/// `AdornShape::OpenCone`: the cone's side from outside and from inside.
+fn build_open_cone_mesh() -> (Vec<AdornVertex>, Vec<u32>) {
+    let (mut verts, mut idxs) = build_cone_mesh();
+    let side = (RADIAL_SEGS + 1) * 2;
+    verts.truncate(side as usize);
+    idxs.truncate(RADIAL_SEGS as usize * 3);
+    let inside: Vec<AdornVertex> =
+        verts.iter().map(|v| AdornVertex { pos: v.pos, normal: v.normal.map(|x| -x) }).collect();
+    let turned: Vec<u32> = idxs.chunks_exact(3).flat_map(|t| [t[0] + side, t[2] + side, t[1] + side]).collect();
+    verts.extend(inside);
+    idxs.extend(turned);
+    (verts, idxs)
+}
+
+/// `AdornShape::Ring`: `inner` of the radius is the hole, `sweep` of a turn
+/// is drawn, from +X toward +Y.
+fn build_ring_mesh(inner: f32, sweep: f32) -> (Vec<AdornVertex>, Vec<u32>) {
+    let (mut verts, mut idxs) = (Vec::new(), Vec::new());
+    let segs = (sweep * 64.0).ceil().max(1.0) as u32;
+    let at = |r: f32, i: u32, z: f32| {
+        let (s, c) = (i as f32 / segs as f32 * sweep * std::f32::consts::TAU).sin_cos();
+        Vec3::new(c * r, s * r, z)
+    };
+    let hollow = inner > 0.0;
+    for i in 0..segs {
+        let j = i + 1;
+        // The top and the bottom.
+        let (top, bottom) = if hollow {
+            (
+                vec![at(inner, i, 0.5), at(1.0, i, 0.5), at(1.0, j, 0.5), at(inner, j, 0.5)],
+                vec![at(1.0, i, -0.5), at(inner, i, -0.5), at(inner, j, -0.5), at(1.0, j, -0.5)],
+            )
+        } else {
+            (
+                vec![Vec3::Z * 0.5, at(1.0, i, 0.5), at(1.0, j, 0.5)],
+                vec![Vec3::Z * -0.5, at(1.0, j, -0.5), at(1.0, i, -0.5)],
+            )
+        };
+        add_face(&mut verts, &mut idxs, &top);
+        add_face(&mut verts, &mut idxs, &bottom);
+        // The walls, round.
+        for (r, out) in [(1.0, 1.0_f32), (inner, -1.0)] {
+            if r <= 0.0 {
+                continue;
+            }
+            let (a, b) = if out > 0.0 { (i, j) } else { (j, i) };
+            let base = verts.len() as u32;
+            for (k, z) in [(a, -0.5), (b, -0.5), (b, 0.5), (a, 0.5)] {
+                let normal = (at(1.0, k, 0.0) * out).to_array();
+                verts.push(AdornVertex { pos: at(r, k, z).to_array(), normal });
+            }
+            idxs.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        }
+    }
+    if sweep < 1.0 {
+        // The sector's two cuts.
+        add_face(&mut verts, &mut idxs, &[at(inner, 0, -0.5), at(1.0, 0, -0.5), at(1.0, 0, 0.5), at(inner, 0, 0.5)]);
+        add_face(&mut verts, &mut idxs, &[
+            at(1.0, segs, -0.5), at(inner, segs, -0.5), at(inner, segs, 0.5), at(1.0, segs, 0.5),
+        ]);
+    }
     (verts, idxs)
 }
 
@@ -1363,7 +1474,7 @@ struct VOut {
     @builtin(position) clip: vec4<f32>,
     @location(0) normal: vec3<f32>,
     @location(1) color: vec4<f32>,
-    @location(2) always_on_top: f32,
+    @location(2) @interpolate(flat) look: f32,
 };
 
 @vertex
@@ -1378,19 +1489,23 @@ fn vs_main(v: VIn) -> VOut {
     out.clip = p.view_proj * vec4<f32>(rel, 1.0);
     out.normal = wn;
     out.color = v.color;
-    // scale.w: 1 = alwaysOnTop, 0 = depth-tested against the scene.
-    out.always_on_top = v.scale.w;
+    // scale.w: 1 = depth-tested against the scene, 2 = always on top;
+    // -1 / -2 the same without the light.
+    out.look = v.scale.w;
     return out;
 }
 
 @fragment
 fn fs_main(in: VOut) -> @location(0) vec4<f32> {
-    if in.always_on_top < 0.5 {
+    if abs(in.look) < 1.5 {
         let px = vec2<i32>(in.clip.xy);
         let scene_d = sample_depth(px);
         if in.clip.z < scene_d {
             discard;
         }
+    }
+    if in.look < 0.0 {
+        return in.color;
     }
     let n = normalize(in.normal);
     let ndl = max(dot(n, p.light_dir.xyz), 0.0);
@@ -1419,11 +1534,8 @@ pub struct AdornPass {
     params: wgpu::Buffer,
     insts: wgpu::Buffer,
     inst_cap: usize,
-    sphere: GpuMesh,
-    cylinder: GpuMesh,
-    cone: GpuMesh,
-    box_mesh: GpuMesh,
-    pyramid: GpuMesh,
+    /// The shapes of the last drawn list.
+    meshes: std::collections::HashMap<AdornShape, GpuMesh>,
 }
 
 impl AdornPass {
@@ -1523,22 +1635,13 @@ impl AdornPass {
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let (sv, si) = build_sphere_mesh();
-        let (cv, ci) = build_cylinder_mesh();
-        let (kv, ki) = build_cone_mesh();
-        let (bv, bi) = build_box_mesh();
-        let (pv, pi) = build_pyramid_mesh();
         Self {
             pipe,
             layout,
             params,
             insts,
             inst_cap,
-            sphere: upload_mesh(device, queue, "adorn sphere", &sv, &si),
-            cylinder: upload_mesh(device, queue, "adorn cylinder", &cv, &ci),
-            cone: upload_mesh(device, queue, "adorn cone", &kv, &ki),
-            box_mesh: upload_mesh(device, queue, "adorn box", &bv, &bi),
-            pyramid: upload_mesh(device, queue, "adorn pyramid", &pv, &pi),
+            meshes: Default::default(),
         }
     }
 
@@ -1579,6 +1682,19 @@ impl AdornPass {
         };
         queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
 
+        self.meshes.retain(|shape, _| list.iter().any(|d| d.shape == *shape));
+        for d in list {
+            self.meshes.entry(d.shape).or_insert_with(|| {
+                let (verts, idxs) = d.shape.mesh();
+                upload_mesh(device, queue, "adorn3d mesh", &verts, &idxs)
+            });
+        }
+        // They leave no depth: the farther ones first, those over the scene
+        // last and in their own order.
+        let mut list: Vec<&AdornDraw> = list.iter().collect();
+        let depth = |d: &AdornDraw| if d.always_on_top { -1.0 } else { d.xf.pos.distance_squared(cam_pos) };
+        list.sort_by(|a, b| depth(b).total_cmp(&depth(a)));
+
         let inst_data: Vec<AdornInst> = list
             .iter()
             .map(|d| {
@@ -1589,7 +1705,7 @@ impl AdornPass {
                     r0: [c0.x, c0.y, c0.z, d.xf.pos.x],
                     r1: [c1.x, c1.y, c1.z, d.xf.pos.y],
                     r2: [c2.x, c2.y, c2.z, d.xf.pos.z],
-                    scale: [d.scale.x, d.scale.y, d.scale.z, if d.always_on_top { 1.0 } else { 0.0 }],
+                    scale: [d.scale.x, d.scale.y, d.scale.z, (if d.always_on_top { 2.0 } else { 1.0 }) * if d.lit { 1.0 } else { -1.0 }],
                     color: d.color,
                 }
             })
@@ -1624,13 +1740,7 @@ impl AdornPass {
             pass.set_bind_group(0, &bg, &[]);
             pass.set_vertex_buffer(1, self.insts.slice(..));
             for (idx, item) in list.iter().enumerate() {
-                let mesh = match item.shape {
-                    AdornShape::Sphere => &self.sphere,
-                    AdornShape::Cylinder => &self.cylinder,
-                    AdornShape::Cone => &self.cone,
-                    AdornShape::Box => &self.box_mesh,
-                    AdornShape::Pyramid => &self.pyramid,
-                };
+                let mesh = &self.meshes[&item.shape];
                 pass.set_vertex_buffer(0, mesh.vb.slice(..));
                 pass.set_index_buffer(mesh.ib.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..mesh.indices, 0, idx as u32..(idx as u32 + 1));
@@ -1644,6 +1754,29 @@ impl AdornPass {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Positive for a closed shape whose faces all look outward.
+    fn volume(shape: AdornShape) -> f32 {
+        let (verts, idxs) = shape.mesh();
+        let at = |i: u32| Vec3::from(verts[i as usize].pos);
+        idxs.chunks_exact(3).map(|t| at(t[0]).dot(at(t[1]).cross(at(t[2]))) / 6.0).sum()
+    }
+
+    #[test]
+    fn rings_sectors_and_pyramids_are_closed_and_face_outward() {
+        let pi = std::f32::consts::PI;
+        for (shape, want) in [
+            (AdornShape::ring(0.5, 360.0), pi * 0.75),
+            (AdornShape::ring(0.5, 90.0), pi * 0.75 / 4.0),
+            (AdornShape::ring(0.0, 250.0), pi * 250.0 / 360.0),
+            (AdornShape::Pyramid(4), 1.0 / 3.0),
+            (AdornShape::Pyramid(6), 3.0_f32.sqrt() / 2.0 / 3.0),
+        ] {
+            let got = volume(shape);
+            assert!((got - want).abs() < 0.01 * want, "{shape:?}: {got}, not {want}");
+        }
+        assert!(volume(AdornShape::OpenCone).abs() < 1e-4, "both sides of the shell");
+    }
 
     #[test]
     fn collaborator_gizmo_matches_studio_re() {
