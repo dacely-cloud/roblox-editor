@@ -5933,12 +5933,16 @@ impl Game {
                 }
                 // The avatar's equipped emotes and spawn effect (Humanoid:PlayEmote,
                 // /e, emote wheel, and Studio 0.750 playSpawnEffect read them from here).
-                if let Some(look) = self
+                let emotes = rig::user_emotes(&self.doc);
+                if let Some(mut look) = self
                     .account
                     .avatar()
-                    .filter(|l| !l.emotes.is_empty() || l.spawn_effect.is_some())
+                    .filter(|l| emotes && !l.emotes.is_empty() || l.spawn_effect.is_some())
                     .cloned()
                 {
+                    if !emotes {
+                        look.emotes.clear();
+                    }
                     if let Some(h) = self.doc.dom.descendants_of(m).find(|i| i.class == "Humanoid").map(|i| i.referent()) {
                         self.doc.dom.insert(h, roblox_editor_engine::avatar::emote_description(&look));
                     }
@@ -5954,6 +5958,13 @@ impl Game {
         // sockets; custom StarterCharacter models keep their authored Motor6Ds.
         if !custom_starter && rig_type == RigType::R15 && rig::joint_upgrade(&self.doc) {
             rig::upgrade_rig(&mut self.doc.dom, m);
+        }
+        if !rig::breaks_on_death(&self.doc) {
+            if let Some(h) = self.doc.find_child(m, "Humanoid") {
+                if let Some(i) = self.doc.dom.get_by_ref_mut(h) {
+                    i.properties.insert(ustr("BreakJointsOnDeath"), Variant::Bool(false));
+                }
+            }
         }
         // StarterCharacterScripts go into the character.
         let root_ref = self.doc.dom.root_ref();
@@ -6690,6 +6701,8 @@ impl Game {
                 self.doc.mark_prop(b, ustr("Enabled"));
                 self.record(RepOp::Prop(b, "Enabled".into()));
             }
+        } else {
+            self.ragdoll(model);
         }
         let collides = self.death_collisions(humanoid, &parts);
         for (r, on) in parts.iter().zip(collides) {
@@ -6739,6 +6752,30 @@ impl Game {
                 "{} died (CharacterAutoLoads is off: a script must call LoadCharacterAsync)",
                 self.player_name()
             ));
+        }
+    }
+
+    /// A dead player's character without StarterPlayer.ClassicDeath: only the
+    /// ball sockets of its upgraded body hold on (that its
+    /// AnimationConstraints are disabled for it is an estimate).
+    fn ragdoll(&mut self, model: Ref) {
+        if roblox_editor_engine::rig::classic_death(&self.doc) {
+            return;
+        }
+        let root = self.doc.dom.root_ref();
+        let players = self.doc.find_child(root, "Players").and_then(|p| self.doc.dom.get_by_ref(p));
+        let of_player = players.is_some_and(|p| {
+            p.children().iter().any(|c| matches!(self.doc.prop(*c, "Character"), Some(Variant::Ref(m)) if m == model))
+        });
+        if !of_player {
+            return;
+        }
+        for c in roblox_editor_engine::rig::socketed_joints(&self.doc, model) {
+            if let Some(inst) = self.doc.dom.get_by_ref_mut(c) {
+                inst.properties.insert(ustr("Enabled"), Variant::Bool(false));
+            }
+            self.doc.mark_prop(c, ustr("Enabled"));
+            self.record(RepOp::Prop(c, "Enabled".into()));
         }
     }
 
@@ -6865,6 +6902,7 @@ impl Game {
                     rt.dispatch();
                 });
             }
+            self.ragdoll(model);
             self.npc_remove(model);
             return;
         }
