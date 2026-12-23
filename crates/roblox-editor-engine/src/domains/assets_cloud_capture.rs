@@ -9,7 +9,13 @@ static NEXT:AtomicU64=AtomicU64::new(1);
 struct Captures { pending:HashMap<u64,(Ref,Receiver<Result<Vec<u8>,String>>)>, objects:HashMap<Ref,Info>, prompts:Vec<mlua::Function> }
 struct Info {time:i64,id:String}
 pub const LUA_METHODS:&[(&str,&str)]=&[("CaptureScreenshot","CaptureService"),("TakeScreenshotCaptureAsync","CaptureService"),("StartVideoCaptureAsync","CaptureService"),("StopVideoCapture","CaptureService"),("ReadCapturesFromGalleryAsync","CaptureService"),("PromptSaveCapturesToGallery","CaptureService"),("PromptShareCapture","CaptureService")];
-pub const EVENTS:&[(&str,&str)]=&[];
+/// CaptureBegan / CaptureEnded: a game hides its interface between the two.
+fn signal(lua:&Lua,service:Ref,event:&str)->mlua::Result<()> {
+    let kind=crate::ltypes::enum_value_of(lua,"CaptureType",1)?.unwrap_or(Value::Nil);
+    world(lua)?.fire(service,event,vec![kind]);Ok(())
+}
+/// The website's preview draws in another worker, which sends no picture back.
+fn no_viewport()->bool {cfg!(target_arch="wasm32")&&roblox_editor_core::assets::offline()}
 /// Called by the editor after drawing the viewport; captures only its own GPU frame.
 pub fn frame_tick(ctx:&egui::Context, rect:egui::Rect) {
     let mut queue=FRAMES.lock().unwrap_or_else(|e|e.into_inner());
@@ -61,16 +67,21 @@ pub fn install(lua:&Lua)->mlua::Result<()> {
         let r=opt_inst(&provider).ok_or_else(||rt_err("Instance expected"))?;
         let token=NEXT.fetch_add(1,Ordering::Relaxed);
         let(tx,rx)=mpsc::channel();
-        FRAMES.lock().unwrap_or_else(|e|e.into_inner()).pending.push(tx);
+        if no_viewport() {let _=tx.send(Err("Captures are not available in the website's preview. This one fails with OtherError.".into()));}
+        else {
+            signal(lua,r,"CaptureBegan")?;
+            FRAMES.lock().unwrap_or_else(|e|e.into_inner()).pending.push(tx);
+        }
         lua.app_data_mut::<Captures>().unwrap().pending.insert(token,(r,rx));
         Ok(token)
     })?)?;
     lua.globals().set("__ac_capture_poll",lua.create_function(|lua,token:u64| {
         let mut captures=lua.app_data_mut::<Captures>().unwrap();
         let(provider,rx)=captures.pending.get(&token).ok_or_else(||rt_err("Unknown capture"))?;
-        let _provider=*provider;
+        let provider=*provider;
         let result=match rx.try_recv(){Err(TryRecvError::Empty)=>return Ok((false,Value::Nil,Value::Nil,None)),Err(_)=>Err("Capture renderer disconnected".into()),Ok(v)=>v};
         captures.pending.remove(&token);drop(captures);
+        if !no_viewport() {signal(lua,provider,"CaptureEnded")?;}
         match result {
             Ok(bytes)=>{
                 let id=format!("rbxtemp://roblox-editor/capture/{token}.png");
@@ -118,8 +129,9 @@ local function capture(self,callback,object)
         while true do
             local done,id,instance,err=__ac_capture_poll(token)
             if done then
+                if err then warn('CaptureService: '..err) end
                 if object then callback(err and Enum.ScreenshotCaptureResult.OtherError or Enum.ScreenshotCaptureResult.Success,instance)
-                elseif not err then callback(id) else warn(err) end
+                elseif not err then callback(id) end
                 return
             end
             task.wait()
@@ -128,6 +140,9 @@ local function capture(self,callback,object)
 end
 -- The Studio Play frontend does not present these native gallery prompts.
 -- Native calls keep callbacks pending; no gallery save/share event is emitted.
+local function no_prompt(name)
+    warn('CaptureService:'..name.." shows no prompt in a play test, as in Studio, and its callback isn't called. Players see it on their devices.")
+end
 M.PromptSaveCapturesToGallery=function(self,captures,callback)
     if captures==nil then error('Argument 1 missing or nil',2) end
     if type(captures)~='table' then error('Unable to cast value to Array',2) end
@@ -138,6 +153,7 @@ M.PromptSaveCapturesToGallery=function(self,captures,callback)
     for _,value in captures do
         if not __ac_capture_known(value,true) then error('PromptSaveCapturesToGallery: Invalid content',0) end
     end
+    no_prompt('PromptSaveCapturesToGallery')
     __ac_capture_prompt({callback})
 end
 M.PromptShareCapture=function(self,content,launchData,accepted,denied)
@@ -149,6 +165,7 @@ M.PromptShareCapture=function(self,content,launchData,accepted,denied)
     if type(accepted)~='function' or type(denied)~='function' then error('Unable to cast value to function',2) end
     if __ac_is_server() then error('PromptShareCapture can only be called on the client',0) end
     if not __ac_capture_known(content,false) then error('PromptShareCapture: Invalid capture Content: '..tostring(content),0) end
+    no_prompt('PromptShareCapture')
     __ac_capture_prompt({accepted,denied})
 end
 -- Desktop Studio has no video capture device and no granted gallery
@@ -189,6 +206,8 @@ pub fn prop_get(lua:&Lua,r:Ref,class:&str,key:&str)->mlua::Result<Option<Value>>
     // CaptureType / SourcePlaceId / SourceUniverseId are stored on the
     // instance (__ac_capture_poll).
     Ok(match key {
+        // (`rbxtemp://<key>` once the picture is stored, which it is from the start)
+        "LocalId"=>Some(Value::String(lua.create_string(&info.id)?)),
         "CaptureTime"=>Some(Value::UserData(lua.create_userdata(LDateTime{millis:info.time})?)),
         _=>None,
     })
