@@ -764,4 +764,60 @@ print("ladder-pass")
         let out = rt.leave().output;
         assert!(out.iter().any(|(l, t)| *l != Level::Error && t.contains("ladder-pass")), "{out:?}");
     }
+
+    /// FluidForceSensor reads its whole assembly: what the air does to every
+    /// part of it, turned about the assembly's centre of mass.
+    #[test]
+    fn a_fluid_sensor_reads_its_whole_assembly() {
+        use crate::runtime::{RunMode, Runtime, World};
+        // (FluidForces is NotScriptable: the place sets it)
+        for on in [false, true] {
+            let mut d = Document::new_place();
+            let ws = d.workspace().unwrap();
+            d.set_prop_live(ws, "FluidForces".into(), rbx_dom_weak::types::Variant::Enum(rbx_dom_weak::types::Enum::from_u32(u32::from(on))));
+            let sss = d.find_child(d.dom.root_ref(), "ServerScriptService").unwrap();
+            let s = d.dom.insert(
+                sss,
+                InstanceBuilder::new("Script").with_property(
+                    "Source",
+                    r#"
+workspace.GlobalWind = Vector3.new(50, 0, 0)
+local function part(x, z)
+    local p = Instance.new("Part")
+    p.Size, p.Position = Vector3.one * 4, Vector3.new(x, 50, z)
+    p.Parent = workspace
+    return p
+end
+local function sensor(p)
+    local s = Instance.new("FluidForceSensor")
+    s.Parent = p
+    return s
+end
+local alone, a, b = part(100, 0), part(0, 0), part(0, 20)
+local w = Instance.new("WeldConstraint")
+w.Part0, w.Part1, w.Parent = a, b, a
+local one, both = sensor(alone), sensor(a)
+local f = one.Force
+if f == Vector3.zero then assert(both.Force == f and both.Torque == f, "off") print("fluid-off") return end
+assert(f.X > 1, "wind")
+assert(both.Force:FuzzyEq(f * 2, 1e-3), "force")
+assert(both.Torque.Magnitude < f.X * 1e-2 and both.CenterOfPressure.Magnitude < 1e-2, "even")
+b.EnableFluidForces = false
+assert(both.Force:FuzzyEq(f, 1e-3), "one part")
+assert(both.Torque:FuzzyEq(Vector3.new(0, -10 * f.X, 0), 1e-3), "torque")
+assert(both.CenterOfPressure:FuzzyEq(Vector3.new(0, 0, -10), 1e-3), "centre")
+print("fluid-pass")
+"#
+                    .to_string(),
+                ),
+            );
+            let rt = Runtime::new().unwrap();
+            rt.enter(World::new(d, RunMode::Run));
+            rt.bind_globals().unwrap();
+            rt.run_script(s);
+            rt.step(1.0 / 60.0);
+            let out = rt.leave().output;
+            assert!(out.iter().any(|(l, t)| *l != Level::Error && t.contains(if on { "fluid-pass" } else { "fluid-off" })), "{out:?}");
+        }
+    }
 }
