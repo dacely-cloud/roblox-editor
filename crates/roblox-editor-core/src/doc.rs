@@ -2288,6 +2288,15 @@ impl Document {
         out
     }
 
+    /// Whether `reader` has marks it hasn't seen, which stay unseen.
+    pub fn has_marks_for(&self, reader: Reader) -> bool {
+        let j = &self.journal;
+        match filtered_slot(reader) {
+            Some(slot) => j.filtered[slot].as_ref().is_none_or(|q| !q.is_empty()),
+            None => j.read[reader as usize].is_none_or(|pos| pos < j.base || pos < j.base + j.marks.len() as u64),
+        }
+    }
+
     /// Visits every mark `reader` hasn't seen yet without cloning the journal
     /// slice. Returns `false` when `reader` must rebuild from scratch (`Marks::All`).
     pub fn visit_marks_for(&mut self, reader: Reader, mut visit: impl FnMut(&Mark)) -> bool {

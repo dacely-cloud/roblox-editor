@@ -11,8 +11,17 @@ pub(crate) struct WebLiveActivity {
     pub joined: bool,
     pub last_sent: Option<roblox_editor_core::time::Instant>,
     pub pending_commits: usize,
-    pub unsynced: usize,
     pub sync_failed: bool,
+}
+
+/// Scripts of `doc` with a draft in its live session.
+fn live_drafts(doc: &roblox_editor_core::doc::Document, live: &cloud_ui::LiveView) -> Vec<Ref> {
+    doc.dom
+        .descendants()
+        .filter(|i| matches!(i.class.as_str(), "Script" | "LocalScript" | "ModuleScript"))
+        .map(|i| i.referent())
+        .filter(|r| live.model.server_id(*r).is_some_and(|id| live.drafts.get(id).is_some()))
+        .collect()
 }
 
 pub mod native_loop {
@@ -5291,23 +5300,37 @@ impl Editor {
             joined: live.document_id == Some(self.game.doc.id),
             last_sent: Some(live.last_activity),
             pending_commits: live.script_commits.len(),
-            unsynced: live.unsynced.len(),
             sync_failed: live.sync_failed,
         })
+    }
+
+    /// The live session of the place this window edits, which Play puts
+    /// aside: (universe, place).
+    pub(crate) fn mcp_live_place(&self) -> Option<(u64, u64)> {
+        let doc = self.game.play_saved_doc().unwrap_or(&self.game.doc);
+        self.cloud.live.as_ref().filter(|l| l.document_id == Some(doc.id)).map(|l| (l.universe, l.place))
+    }
+
+    /// Whether that session holds edits its server lacks; None without one.
+    /// During Play, edits made to the place put aside wait for Stop.
+    pub(crate) fn mcp_live_holds_edits(&self) -> Option<bool> {
+        let aside = self.game.play_saved_doc();
+        let doc = aside.unwrap_or(&self.game.doc);
+        let live = self.cloud.live.as_ref().filter(|l| l.document_id == Some(doc.id))?;
+        Some(
+            live.sync_failed
+                || !live.unsynced.is_empty()
+                || !live.script_commits.is_empty()
+                || aside.is_some_and(|d| d.has_marks_for(roblox_editor_core::doc::Reader::TeamCreate))
+                || !live_drafts(doc, live).is_empty(),
+        )
     }
 
     pub(crate) fn mcp_live_drafts(&self) -> Vec<Ref> {
         let Some(live) = self.cloud.live.as_ref().filter(|l| l.document_id == Some(self.game.doc.id)) else {
             return Vec::new();
         };
-        self.game
-            .doc
-            .dom
-            .descendants()
-            .filter(|i| matches!(i.class.as_str(), "Script" | "LocalScript" | "ModuleScript"))
-            .map(|i| i.referent())
-            .filter(|r| live.model.server_id(*r).is_some_and(|id| live.drafts.get(id).is_some()))
-            .collect()
+        live_drafts(&self.game.doc, live)
     }
 
     pub(crate) fn mcp_live_status(&self) -> serde_json::Value {
