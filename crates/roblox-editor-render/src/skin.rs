@@ -1076,14 +1076,13 @@ pub fn matrices(doc: &Document, part: Ref, base: &Base, scale: Vec3) -> Option<V
     (!rest || !base.whole).then_some(mats)
 }
 
-/// Deformed positions and normals (normalized space) for the matrices:
-/// each mesh vertex once, copied to its corners. `origin` is the world
-/// origin in part space (studs): the weight a vertex lacks from 1 pulls it
-/// there, as Studio blends in world space.
-pub fn deform(base: &Base, mats: &[Xform], scale: Vec3, origin: Vec3) -> (Vec<Vec3>, Vec<Vec3>) {
+/// One corner's deformed position and normal (normalized space) for the
+/// matrices. `origin` is the world origin in part space (studs): the weight a
+/// vertex lacks from 1 pulls it there, as Studio blends in world space.
+fn deformed<'a>(base: &'a Base, mats: &'a [Xform], scale: Vec3, origin: Vec3) -> impl Fn(usize) -> (Vec3, Vec3) + 'a {
     let to_part = base.extent * scale;
     let from_part = Vec3::ONE / to_part.max(Vec3::splat(1e-6));
-    let one = |i: usize| -> (Vec3, Vec3) {
+    move |i: usize| -> (Vec3, Vec3) {
         let pp = base.positions[i] * to_part;
         // Rest-space normal in part space (inverse-transpose of rest scale):
         // `base.normals` stores `n_mesh * extent`, so `* from_part` gives `n_mesh / scale`.
@@ -1112,8 +1111,20 @@ pub fn deform(base: &Base, mats: &[Xform], scale: Vec3, origin: Vec3) -> (Vec<Ve
         // Multiply by `to_part` so the vertex shader's `normal / s` (where `s == to_part`)
         // recovers the exact deformed part-space normal even under non-uniform scale.
         (q * from_part, m.normalize_or_zero() * to_part)
-    };
-    let verts: Vec<(Vec3, Vec3)> = base.firsts.iter().map(|&c| one(c as usize)).collect();
+    }
+}
+
+/// Every distinct vertex deformed once, in the order of `Base::firsts`.
+pub fn deform_vertices(base: &Base, mats: &[Xform], scale: Vec3, origin: Vec3) -> Vec<(Vec3, Vec3)> {
+    let one = deformed(base, mats, scale, origin);
+    base.firsts.iter().map(|&c| one(c as usize)).collect()
+}
+
+/// Deformed positions and normals of all corners: each mesh vertex once,
+/// copied to its corners.
+pub fn deform(base: &Base, mats: &[Xform], scale: Vec3, origin: Vec3) -> (Vec<Vec3>, Vec<Vec3>) {
+    let one = deformed(base, mats, scale, origin);
+    let verts = deform_vertices(base, mats, scale, origin);
     let mut pos = Vec::with_capacity(base.positions.len());
     let mut nrm = Vec::with_capacity(base.positions.len());
     for (c, u) in base.corner_unique.iter().enumerate() {

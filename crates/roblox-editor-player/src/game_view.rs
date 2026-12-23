@@ -1338,8 +1338,7 @@ impl Game {
                                                 roblox_editor_render::skin::same_pose(sp.r, 0, &base, &palette, scale, origin);
                                             }
                                             if skin_on_cpu {
-                                                let (p, n) = roblox_editor_render::skin::deform(&base, &palette, scale, origin);
-                                                renderer.set_mesh(&device, &queue, have, &p, &n, &base.uvs, &base.colors)
+                                                renderer.pose_mesh(&device, &queue, have, &base, &palette, scale, origin, true)
                                             } else {
                                                 let req = roblox_editor_render::skin_gpu::Request { key: mesh_id, base: &base, palette: &palette, scale, origin };
                                                 renderer.skin_mesh(&device, &queue, have, &req)
@@ -1818,8 +1817,7 @@ impl Game {
                                             roblox_editor_render::skin::same_pose(sp.r, tag, &cb, palette, *scale, *origin);
                                         }
                                         if skin_on_cpu {
-                                            let (p, n) = roblox_editor_render::skin::deform(&cb, palette, *scale, *origin);
-                                            renderer.set_mesh(&device, &queue, have, &p, &n, &cb.uvs, &cb.colors)
+                                            renderer.pose_mesh(&device, &queue, have, &cb, palette, *scale, *origin, true)
                                         } else {
                                             let ckey = format!("r15cloth|{name}|{sid}");
                                             let req = roblox_editor_render::skin_gpu::Request { key: &ckey, base: &cb, palette, scale: *scale, origin: *origin };
@@ -2014,8 +2012,7 @@ impl Game {
                         Some((palette, scale, origin)) => {
                             let have = roblox_editor_render::skin::slot_of_tag(sp.r, tag, corners);
                             let idx = if skin_on_cpu {
-                                let (p, n) = roblox_editor_render::skin::deform(&db, palette, *scale, *origin);
-                                renderer.set_mesh(&device, &queue, have, &p, &n, &db.uvs, &[])
+                                renderer.pose_mesh(&device, &queue, have, &db, palette, *scale, *origin, false)
                             } else {
                                 let dkey = format!("{}|decal{}", skin_base.as_ref().map(|s| s.0.as_str()).unwrap_or(""), dec.face);
                                 let req = roblox_editor_render::skin_gpu::Request { key: &dkey, base: &db, palette, scale: *scale, origin: *origin };
@@ -2291,8 +2288,7 @@ impl Game {
                             let slot_key = gm.handle;
                             let have = roblox_editor_render::skin::slot_of(slot_key, corners);
                             let mesh = if skin_on_cpu {
-                                let (p, n) = roblox_editor_render::skin::deform(&gm.base, &palette, Vec3::ONE, Vec3::ZERO);
-                                renderer.set_mesh(&device, &queue, have, &p, &n, &gm.base.uvs, &[])
+                                renderer.pose_mesh(&device, &queue, have, &gm.base, &palette, Vec3::ONE, Vec3::ZERO, false)
                             } else {
                                 let req = roblox_editor_render::skin_gpu::Request { key: &gm.key, base: &gm.base, palette: &palette, scale: Vec3::ONE, origin: Vec3::ZERO };
                                 renderer.skin_mesh(&device, &queue, have, &req)
@@ -5835,9 +5831,7 @@ fn repose(
             continue;
         }
         let idx = if on_cpu {
-            let (p, n) = skin::deform(&job.base, palette, scale, origin);
-            let colors: &[glam::Vec4] = if job.colors { &job.base.colors } else { &[] };
-            renderer.set_mesh(device, queue, have, &p, &n, &job.base.uvs, colors)
+            renderer.pose_mesh(device, queue, have, &job.base, palette, scale, origin, job.colors)
         } else {
             let req = roblox_editor_render::skin_gpu::Request { key: &job.key, base: &job.base, palette, scale, origin };
             renderer.skin_mesh(device, queue, have, &req)
