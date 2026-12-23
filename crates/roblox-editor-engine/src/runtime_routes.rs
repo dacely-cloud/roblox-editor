@@ -151,6 +151,8 @@ pub(super) struct SetInfo {
     pub read_only: bool,
     /// The runtime or a domain acts on a plain write of it (write_acts).
     pub acts: bool,
+    /// Nothing reads the stored value either (no_effect.rs).
+    pub no_effect: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -256,6 +258,7 @@ fn compute(class: rbx_dom_weak::Ustr, key: &str) -> Route {
         },
         read_only,
         acts: ext::write_acts(c, canon) || domains::write_acts(c, canon),
+        no_effect: super::no_effect::property(c, canon),
     });
     let mut domains_bits = domains::claims(c, key);
     let restricted = (security::restricted_names().is_some_and(|n| n.contains(key)) && security::rule(c, key).is_some())

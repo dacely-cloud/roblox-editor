@@ -385,6 +385,15 @@ pub fn assign(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlua:
         return Err(rt_err(format!(
             "Unable to assign property {key}. Property is read only"
         )));
+    match s.kind {
+        Kind::Callback if !value.is_nil() && !REAL_CALLBACKS.contains(&s.member) => {
+            no_effect::tell(lua, class, s.member, no_effect::Silent::Callback);
+        }
+        Kind::Property if !old.equals(value).unwrap_or(false) => {
+            no_effect::tell(lua, class, s.member, no_effect::Silent::Property);
+        }
+        _ => {}
+    }
     }
     let is_bool = s.kind == Kind::Property && matches!(s.default, "false" | "true");
     let cast;

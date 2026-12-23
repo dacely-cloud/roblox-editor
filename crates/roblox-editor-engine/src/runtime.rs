@@ -74,6 +74,8 @@ pub mod instance_handle;
 pub mod remote_xfer;
 #[path = "value_codec.rs"]
 pub mod value_codec;
+#[path = "no_effect.rs"]
+mod no_effect;
 pub use remote_xfer::{
     Xfer, XferContent, export, export_args, import, wire_tuple_bytes, wire_xfer_bytes,
 };
@@ -5194,6 +5196,7 @@ pub(crate) fn typed_write(lua: &Lua, r: Ref, key: &str, atom: i32, val: FastVal<
         if matches!(instance.properties.get(&info.canon), Some(Variant::String(s)) if s.as_bytes() == b) {
             roblox_editor_core::telemetry::touch(class, key);
             if !info.acts {
+        || info.no_effect
                 crate::lua_bridge::plain_write(lua, class, canon);
             }
             return Some(Ok(w.now.is_empty()));
@@ -8874,6 +8877,9 @@ fn newindex_routed(
     if let (Some(opposite), Variant::Float32(distance)) = (camera_zoom_opposite(class, canon), &v) {
         let w = world(lua)?;
         if let Some(bound) = roblox_editor_render::scene::f32_of(w.d().prop(r, opposite)) {
+    if info.no_effect && world(lua)?.d().prop_key(r, info.canon).as_ref() != Some(&v) {
+        no_effect::tell(lua, class, canon, no_effect::Silent::Property);
+    }
             v = Variant::Float32(if canon == "CameraMinZoomDistance" {
                 distance.min(bound)
             } else {
@@ -14055,6 +14061,10 @@ impl Runtime {
                     if is_server_rs && !security::plugin_caller(lua) {
                         return Err(rt_err("RenderStepped event can only be used from local scripts"));
                     }
+                let class = world(lua)?.d().class_of(inst.0);
+                if let Some(class) = class {
+                    no_effect::connected(lua, class.as_str(), &name);
+                }
                 }
                 let uname = sig_key_name(lua, &name);
                 if replay_equipped(lua, (inst.0, uname), None, Some(&th)) {
@@ -14212,6 +14222,10 @@ impl Runtime {
                     if is_server_rs && !security::plugin_caller(lua) {
                         return Err(rt_err("RenderStepped event can only be used from local scripts"));
                     }
+                }
+                let class = world(lua)?.d().class_of(inst.0);
+                if let Some(class) = class {
+                    no_effect::connected(lua, class.as_str(), &name);
                 }
                 let dead = dead.unwrap_or(false);
                 let uname = sig_key_name(lua, &name);
@@ -18073,7 +18087,7 @@ pub(crate) unsafe fn connect_signal_fast(
             | "AncestryChanged"
             | "DescendantAdded"
             | "DescendantRemoving"
-    ) && (security::is_restricted_event(name) || is_remote_event_signal(name))
+    ) && (security::is_restricted_event(name) || is_remote_event_signal(name) || no_effect::event(name))
     {
         return false;
     }
