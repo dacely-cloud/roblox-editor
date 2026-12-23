@@ -45,6 +45,8 @@ const STEP: f32 = 1.05;
 const JUMP: f32 = 6.6;
 const MAX_REQUEST: f32 = 3000.0;
 const SNAP_BELOW: f32 = 40.0;
+/// Rounding between two parts that share a face, in studs.
+const HAIR: f32 = 1e-3;
 /// Studio drops off ledges up to here (100 studs found a path, 110 not).
 const MAX_DROP: f32 = 105.0;
 
@@ -402,10 +404,11 @@ fn column_interval(o: &Obstacle, x: f32, z: f32) -> Option<(f32, f32, Vec2)> {
     let mut slab = |b: f32, d: f32, e: f32, axis: Vec3| -> bool {
         if d.abs() < 1e-7 {
             // Half-open bounds assign a cell centre on a shared face to
-            // one box. A thin upright divider still occupies one column.
+            // one box, also when rounding moves the two faces a hair apart.
+            // A thin upright divider still occupies one column.
             if o.shape == 0 && o.xf.rot == glam::Mat3::IDENTITY {
                 let width = e.max(0.5);
-                return b >= -width && b < width;
+                return b >= -width - HAIR && b < width - HAIR;
             }
             return b.abs() <= e;
         }
@@ -1311,6 +1314,8 @@ fn solve_gathered(input: &NavInput) -> Solved {
                         .enumerate()
                         .filter(|(l, n)| n.h <= h + JUMP && n.h >= h - MAX_DROP && usable(&f, agent, j, *l))
                         .filter(|(_, n)| crossed || n.h < h - STEP || n.h > h + STEP)
+                        // A floor under a deck is no landing: the deck is in the way.
+                        .filter(|(_, n)| !f.solids(j).iter().any(|&(lo, _)| lo > n.h && lo < h + agent.height))
                         .max_by(|a, b| {
                             // Prefer the surface nearest the agent's height.
                             (b.1.h - h).abs().total_cmp(&(a.1.h - h).abs())

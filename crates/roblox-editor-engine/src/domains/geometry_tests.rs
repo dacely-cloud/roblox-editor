@@ -1071,3 +1071,20 @@ print("csg-parity-pass")
     };
     assert!((vol - 48.0).abs() < 0.5, "Carved 4^3 - 2*4*2 exact volume should be ~48, got {vol}");
 }
+
+/// A last step onto a deck may be higher than a walk allows. The floor under
+/// the deck is no landing for that jump, and nobody drops through a deck.
+#[test]
+fn pathfinding_jumps_onto_a_deck_and_not_under_it() {
+    let out = run_with(&format!("{PATH_SETUP}{}", r#"
+local function p2(sz,pos) local b=Instance.new("Part") b.Anchored=true b.Size=sz b.Position=pos b.Parent=workspace return b end
+p2(Vector3.new(12,1,12),Vector3.new(20,19.5,40))
+for i=1,19 do p2(Vector3.new(6,1,2.2),Vector3.new(20,i-0.5,34.8-(19-i)*2.2)) end
+local p=PS:CreatePath({WaypointSpacing=math.huge}) p:ComputeAsync(Vector3.new(20,3,-20),Vector3.new(20,21,40)) print("deck",p.Status.Name,fmt(p))
+local p=PS:CreatePath({WaypointSpacing=math.huge}) p:ComputeAsync(Vector3.new(20,21,40),Vector3.new(20,3,40)) print("under",p.Status.Name)
+for _,w in p:GetWaypoints() do if w.Action==Enum.PathWaypointAction.Jump and w.Position.Y<1 and math.abs(w.Position.X-20)<6 and math.abs(w.Position.Z-40)<6 then print("through the deck") end end
+"#), |_| {}, 60);
+    assert!(out.contains("deck Success") && out.contains("(20.0,20.0,40.0 Walk Plastic)"), "{out}");
+    assert!(out.contains("under Success"), "{out}");
+    assert!(!out.contains("through the deck"), "{out}");
+}
