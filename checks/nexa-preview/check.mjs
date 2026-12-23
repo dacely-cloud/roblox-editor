@@ -234,10 +234,14 @@ async function verify(browser, host, origin, layout, size) {
     let png = await screenshot();
     // On slow adapters Play can begin well before character replication.
     // Wait for the fixture's spawn signal before sending camera input. (The
-    // features place waits for its own answers first, each with a limit.)
+    // features place waits for its own answers first, each with a limit, and a
+    // machine that draws two pictures a second needs minutes for them: the place
+    // itself says when something is wrong.)
     if (!kind) {
-      const deadline = Date.now() + 90000;
-      while (!await hasPart(png) && Date.now() < deadline) png = await screenshot(350);
+      const deadline = Date.now() + 600000;
+      const failed = () => evaluate("window.output.filter(([level]) => level === 'error').map(([, text]) => text).join('\\n')");
+      while (!await hasPart(png) && !await failed() && Date.now() < deadline) png = await screenshot(350);
+      assert.equal(await failed(), '', 'The place must run without an error');
     }
     // The first GUI draw can precede the GPU upload of its image.
     if (snapshot || discover) {
