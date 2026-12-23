@@ -245,6 +245,7 @@ impl PreviewDocument {
             *id != u64::from_le_bytes(*AVATAR_RECORD) || !roblox_editor_core::studio_vfs::install_avatar(data)
         });
         game.preview_assets.append(assets);
+        roblox_editor_core::embedded_assets::address::keep(&self.doc.dom);
         game.doc = self.doc;
         game.preview_fly_scale = 1.0;
         // Both hosts play a place with Roblox editor's in-game menu, topbar and
