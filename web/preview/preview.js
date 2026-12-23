@@ -533,12 +533,12 @@ async function boot(origin, isolated) {
       script: glue && playerWorkerScript(glue),
       on: {
         crash,
-        gpuLost: () => recover('The graphics device was lost, so the place started again.'),
+        gpuLost: () => recover('The graphics device was lost, so the game started again from the beginning.'),
         fault({cause, detail}) {
-          if (cause === 'scripts') return recover(`The scripts stopped unexpectedly, so the place started again. ${detail}`, crash);
+          if (cause === 'scripts') return recover(`The scripts stopped unexpectedly, so the game started again from the beginning. ${detail}`, crash);
           // WebGPU here cannot draw this game. WebGL2 is other code in the browser.
           options.webgl = true;
-          return recover(`The graphics device refused the picture, so the place started again with WebGL2. ${detail}`);
+          return recover(`The graphics device refused the picture, so the game started again from the beginning with WebGL2. ${detail}`);
         },
         refused: () => fail('Desktop playtests require a hardware GPU. Enable acceleration or download the place.'),
         stopped() {
@@ -631,7 +631,7 @@ async function boot(origin, isolated) {
         return giveBack();
       }
       audio.stopAll();
-      status.textContent = 'Reopening the place…';
+      status.textContent = given.playing ? 'The game stopped and starts again from the beginning…' : 'Reopening the place…';
       reply('reopening');
       const attempt = reopen();
       player = attempt;
