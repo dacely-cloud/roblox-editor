@@ -3505,9 +3505,9 @@ fn lower_prop_alias(class: &str, name: &str) -> Option<&'static str> {
 }
 
 /// A property the bundled reflection database does not know yet, resolved from
-/// `api-dump.json` (`roblox_editor_core::api::get()`). Only enums and plain
-/// primitive values are taken from the dump; complex `DataType` / `Class`
-/// properties require a reflection descriptor.
+/// `api-dump.json` (`roblox_editor_core::api::get()`): one that is not saved
+/// (core's newer_api.rs adds the saved ones to the database). Only enums and
+/// plain primitive values are taken from the dump.
 fn dump_prop_desc<'a>(class: &str, name: &'a str) -> Option<(&'a str, DataType<'static>, bool)> {
     let api = roblox_editor_core::api::get()?;
     let (_, member) = api.lookup(class, name)?;
@@ -3574,6 +3574,7 @@ fn prop_signal_canon<'a>(class: &str, p: &'a str, canon: Option<&'a str>) -> &'a
 
 /// Reflected property metadata for `TweenService:Create` validation.
 pub(crate) fn tween_prop_info<'a>(
+
     class: &str,
     key: &'a str,
 ) -> Option<(&'a str, VariantType, bool)> {
@@ -20403,94 +20404,36 @@ mod tests {
         assert!(!out.iter().any(|(_, t)| t.contains("BYTECODE RAN")), "{out:?}");
     }
 
-    /// Properties newer than the bundled reflection database resolve their enum
-    /// or primitive type from `api-dump.json` via `dump_prop_desc`, allowing
-    /// typed reads/writes and rejecting wrong-type assignments.
+    /// Members newer than the bundled reflection database (core's
+    /// newer_api.rs) are typed properties of the instance: their published
+    /// defaults, their casts, and kept by Clone.
     #[test]
-    fn dump_only_enum_and_primitive_properties_resolve_from_api_dump() {
-        let api = roblox_editor_core::api::get().expect("bundled api-dump.json");
-        let db = doc::db();
-        let in_db = |class: &str, prop: &str| {
-            db.classes
-                .get(class)
-                .is_some_and(|c| db.superclasses_iter(c).any(|cls| cls.properties.contains_key(prop)))
-        };
-
-        // Find a writable, creatable dump-only Enum property with >= 2 enum items.
-        let mut enum_case: Option<(String, String, String, String)> = None;
-        // Find a writable, creatable dump-only Primitive (bool or float) property.
-        let mut prim_case: Option<(String, String, String)> = None;
-
-        for class_name in &api.class_order {
-            let class = &api.classes[class_name];
-            // (a class a game script cannot make: AnimationPlayer, whose
-            // members 0.750 opened while Instance.new stays RobloxScript)
-            if !class.creatable || security::has_create_restriction(class_name) {
-                continue;
-            }
-            for prop_name in &class.order {
-                let m = &class.members[prop_name];
-                if m.kind != roblox_editor_core::api::Kind::Property || m.read_only || m.security != "None" {
-                    continue;
-                }
-                if in_db(class_name, prop_name) {
-                    continue;
-                }
-                if let Some((cat, ty)) = m.value_type.as_ref() {
-                    if enum_case.is_none() && cat == "Enum" {
-                        if let Some(items) = api.enums.get(ty) {
-                            if let Some((item_name, _)) = items.iter().find(|(_, v)| *v != 0).or_else(|| items.first()) {
-                                enum_case = Some((class_name.clone(), prop_name.clone(), ty.clone(), item_name.clone()));
-                            }
-                        }
-                    }
-                    if prim_case.is_none()
-                        && cat == "Primitive"
-                        && matches!(ty.as_str(), "float" | "double" | "int" | "int64")
-                    {
-                        prim_case = Some((class_name.clone(), prop_name.clone(), ty.clone()));
-                    }
-                }
-                if enum_case.is_some() && prim_case.is_some() {
-                    break;
-                }
-            }
-            if enum_case.is_some() && prim_case.is_some() {
-                break;
-            }
-        }
-
-        let (e_cls, e_prop, e_ty, e_item) = enum_case.expect("expected at least one dump-only enum property");
-        assert!(matches!(prop_desc(&e_cls, &e_prop), Some((_, DataType::Enum(t), false)) if t == e_ty));
-        let out = run(&format!(
-            r#"
-            local inst = Instance.new("{e_cls}")
-            inst.{e_prop} = Enum.{e_ty}.{e_item}
-            assert(typeof(inst.{e_prop}) == "EnumItem", typeof(inst.{e_prop}))
-            assert(inst.{e_prop} == Enum.{e_ty}.{e_item}, tostring(inst.{e_prop}))
-            local ok = pcall(function() inst.{e_prop} = Enum.Material.Grass end)
-            print("enum-ok:" .. tostring(not ok))
-            "#
-        ));
+    fn properties_newer_than_the_database_are_typed_and_cloned() {
+        let out = run(r#"
+            local e = Instance.new("ParticleEmitter2D")
+            assert(e.Rate == 20 and e.EmissionMode == Enum.ParticleEmitter2DEmissionMode.BoundingBox)
+            assert(e.Lifetime == NumberRange.new(5, 10) and e.Color.Keypoints[1].Value == Color3.new(1, 1, 1))
+            local heard = 0
+            e:GetPropertyChangedSignal("AlphaErosion"):Connect(function() heard += 1 end)
+            e.AlphaErosion = NumberSequence.new(0, 1)
+            e.WarpRotation = NumberRange.new(-5, 5)
+            e.DetailContent = Content.fromUri("rbxassetid://1")
+            e.EmissionMode = Enum.ParticleEmitter2DEmissionMode.Point
+            e.EmissionOffset = Vector2.new(3, 4)
+            assert(not pcall(function() e.EmissionMode = Enum.Material.Grass end))
+            assert(not pcall(function() e.AlphaErosion = "text" end))
+            -- (text that is no number writes 0, as in Roblox: REE
+            -- tools/parity/expected/coercion.txt "five" -> 0)
+            e.Rate = "not a number"
+            local c = e:Clone()
+            assert(c.Rate == 0 and c.AlphaErosion == NumberSequence.new(0, 1) and c.WarpRotation == NumberRange.new(-5, 5))
+            assert(c.DetailContent.Uri == "rbxassetid://1" and c.EmissionOffset == Vector2.new(3, 4))
+            assert(c.EmissionMode == Enum.ParticleEmitter2DEmissionMode.Point)
+            task.wait()
+            print("newer-ok:" .. heard)
+        "#);
         let text = out.iter().map(|(_, s)| s.as_str()).collect::<Vec<_>>().join("\n");
-        assert!(text.contains("enum-ok:true"), "{e_cls}.{e_prop}: {text}");
-
-        let (p_cls, p_prop, p_ty) = prim_case.expect("expected at least one dump-only primitive property");
-        assert!(matches!(prop_desc(&p_cls, &p_prop), Some((_, DataType::Value(_), false))));
-        let good_val = if matches!(p_ty.as_str(), "int" | "int64") { "7" } else { "0.5" };
-        // (text that is no number writes 0, as in Roblox: REE
-        // tools/parity/expected/coercion.txt "five" -> 0)
-        let out = run(&format!(
-            r#"
-            local inst = Instance.new("{p_cls}")
-            inst.{p_prop} = {good_val}
-            assert(inst.{p_prop} == {good_val}, tostring(inst.{p_prop}))
-            local ok = pcall(function() inst.{p_prop} = "not a number" end)
-            print("prim-ok:" .. tostring(ok and inst.{p_prop} == 0))
-            "#
-        ));
-        let text = out.iter().map(|(_, s)| s.as_str()).collect::<Vec<_>>().join("\n");
-        assert!(text.contains("prim-ok:true"), "{p_cls}.{p_prop}: {text}");
+        assert!(text.contains("newer-ok:1"), "{text}");
     }
 
     #[test]

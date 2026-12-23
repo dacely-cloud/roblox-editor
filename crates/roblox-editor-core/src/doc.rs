@@ -742,6 +742,7 @@ pub fn db() -> &'static rbx_reflection::ReflectionDatabase<'static> {
             ("OcclusionStrength", f(1.0)),
             ("MicroOcclusionStrength", f(0.0)),
         ]);
+        crate::newer_api::extend(&mut db);
         db
     })
 }

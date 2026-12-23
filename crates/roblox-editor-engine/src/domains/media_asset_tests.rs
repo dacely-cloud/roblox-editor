@@ -132,6 +132,8 @@ fn stream_writer_samples_reach_a_wired_reader() {
         w.SourceInstance, w.TargetInstance, w.Parent = wr, rd, workspace
         print("format", wr.SampleRate, rd.SampleRate, wr.SampleFormat, rd.SampleFormat)
         print("space", wr:Space())
+        wr.WindowSize, rd.WindowSize = Enum.AudioWindowSize.Small, Enum.AudioWindowSize.Small
+        print("small", wr:Space())
         local src = buffer.create(200 * 4)
         for i = 0, 199 do buffer.writef32(src, i * 4, (i + 1) / 256) end
         print("wrote", wr:Write({ src }), wr:Space())
@@ -157,7 +159,8 @@ fn stream_writer_samples_reach_a_wired_reader() {
     );
     for want in [
         "format 48000 48000 Enum.AudioSampleFormat.Float32 Enum.AudioSampleFormat.Float32",
-        "space 256",
+        "space 1024",
+        "small 256",
         "wrote 200 56",
         "full 56 0",
         "recovered 256",
