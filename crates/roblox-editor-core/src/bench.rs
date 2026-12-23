@@ -7,6 +7,9 @@ use crate::time::Instant;
 
 thread_local! {
     static SECTIONS: RefCell<Vec<(&'static str, f64, u64)>> = const { RefCell::new(Vec::new()) };
+    /// Where in SECTIONS a name was last found, by its address: a guess that
+    /// `add` checks, so it needs no clearing with them.
+    static FOUND: [std::cell::Cell<u16>; 512] = const { [const { std::cell::Cell::new(0) }; 512] };
 }
 
 /// Adds the time until the guard drops to section `name`.
@@ -386,10 +389,18 @@ pub fn add(name: &'static str, ms: f64, calls: u64) {
         // By address first (each name is mostly one literal, so the text
         // isn't compared against every section on each scope's drop), then
         // by text, for a name written in two places.
-        let at = s
-            .iter()
-            .position(|e| std::ptr::eq(e.0, name))
-            .or_else(|| s.iter().position(|e| e.0 == name));
+        let slot = (name.as_ptr() as usize).wrapping_mul(0x9E37_79B1) >> 7 & 511;
+        let guess = FOUND.with(|f| f[slot].get()) as usize;
+        let at = if s.get(guess).is_some_and(|e| std::ptr::eq(e.0, name)) {
+            Some(guess)
+        } else {
+            let at = s
+                .iter()
+                .position(|e| std::ptr::eq(e.0, name))
+                .or_else(|| s.iter().position(|e| e.0 == name));
+            FOUND.with(|f| f[slot].set(at.unwrap_or(s.len()).min(u16::MAX as usize) as u16));
+            at
+        };
         match at {
             Some(i) => {
                 s[i].1 += ms;
