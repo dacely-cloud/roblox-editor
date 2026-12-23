@@ -663,3 +663,27 @@ fn an_open_question_says_that_it_waits_for_the_person() {
     settle(&rt);
     assert_eq!(asked(), None);
 }
+
+/// Every screen of the interface comes from a file that is known here, so that a
+/// new window in which Roblox asks something cannot miss `window()` of
+/// core_window.luau, which tells the host to keep its hand still.
+#[test]
+fn no_window_is_made_beside_the_one_place_for_them() {
+    const SCREENS: [&str; 5] =
+        ["core_backpack.luau", "core_notifications.luau", "core_window.luau", "gui_input.luau", "players_chat_ui.luau"];
+    let domains = concat!(env!("CARGO_MANIFEST_DIR"), "/src/domains");
+    let mut makers = Vec::new();
+    for file in std::fs::read_dir(domains).unwrap() {
+        let path = file.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let Ok(source) = std::fs::read_to_string(&path) else { continue };
+        // (tests of a .rs file make screens of games)
+        let source = source.split("#[cfg(test)]").next().unwrap_or_default();
+        let makes = |quote| [format!("Instance.new({quote}ScreenGui{quote}"), format!("make({quote}ScreenGui{quote}")].iter().any(|call| source.contains(call));
+        if !name.ends_with("_tests.rs") && (makes('"') || makes('\'')) {
+            makers.push(name);
+        }
+    }
+    makers.sort();
+    assert_eq!(makers, SCREENS, "a window that asks the person something is made with window(); any other screen is listed here");
+}
