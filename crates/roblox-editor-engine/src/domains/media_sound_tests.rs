@@ -66,3 +66,47 @@ fn resident_probe_respects_the_frame_budget_and_asset_version() {
     assert!(matches!(super::sound::initial_length(id), Some(super::GotLen::Ready(t)) if t == 0.25));
     super::begin_frame_decodes();
 }
+
+/// A sound the place carries plays under its Studio address, also when a
+/// script sets it; another hash or id stays silent and asks nobody.
+#[test]
+fn stored_sounds_play_under_their_studio_address() {
+    use roblox_editor_core::embedded_assets::{address, pack};
+    const ID: u64 = 8812345678901024;
+    super::begin_frame_decodes();
+    let _clip = Clip(ID);
+    let bytes = crate::audio::tests::wav(0.25, 16000).as_ref().clone();
+    let source = pack::Source { id: ID, kind: pack::SourceKind::Sound, input: pack::Input::Bytes(bytes), priority: 0, max_size: None };
+    let mut dom = rbx_dom_weak::WeakDom::new(rbx_dom_weak::InstanceBuilder::new("DataModel"));
+    pack::pack(&mut dom, vec![source], &pack::Options::default(), None).unwrap();
+    roblox_editor_core::embedded_assets::install(&dom);
+    let hash = dom
+        .descendants()
+        .find(|i| i.name == ID.to_string())
+        .and_then(|i| match i.properties.get(&"Attributes".into()) {
+            Some(rbx_dom_weak::types::Variant::Attributes(a)) => match a.get("Sha256") {
+                Some(rbx_dom_weak::types::Variant::String(s)) => Some(s.clone()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .unwrap();
+    let uri = format!("rbxasset://nexa/{}", address::file_name(ID, &hash, "wav").unwrap());
+    let out = run_for(
+        &format!(
+            r#"
+            local parent = game:GetService("SoundService")
+            for name, id in {{ stored = "{uri}", hash = "rbxasset://nexa/{ID}-0000000000000000.wav", id = "rbxasset://nexa/8812345678901025-{}.wav" }} do
+                local s = Instance.new("Sound", parent)
+                s.SoundId = id
+                task.delay(0.2, function() print(name, s.IsLoaded, s.TimeLength) end)
+            end
+            "#,
+            &hash[..address::HASH]
+        ),
+        30,
+    );
+    for want in ["stored true 0.25", "hash false 0", "id false 0"] {
+        assert!(out.iter().any(|line| line == want), "missing {want} in {out:?}");
+    }
+}
