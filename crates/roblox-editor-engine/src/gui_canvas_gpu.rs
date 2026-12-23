@@ -45,15 +45,19 @@ fn unpack_color(c: u32) -> vec4<f32> {
     ) / 255.0;
 }
 
+fn on_canvas(p: vec2<f32>) -> vec4<f32> {
+    let local = (p - u.rect_min) / max(u.rect_size, vec2<f32>(1e-4, 1e-4));
+    return vec4<f32>(local.x * 2.0 - 1.0, 1.0 - local.y * 2.0, 0.0, 1.0);
+}
+
 @vertex
 fn vs_mesh(
     @location(0) a_pos: vec2<f32>,
     @location(1) a_uv: vec2<f32>,
     @location(2) a_color: u32,
 ) -> VsOut {
-    let local = (a_pos - u.rect_min) / max(u.rect_size, vec2<f32>(1e-4, 1e-4));
     var out: VsOut;
-    out.position = vec4<f32>(local.x * 2.0 - 1.0, 1.0 - local.y * 2.0, 0.0, 1.0);
+    out.position = on_canvas(a_pos);
     out.uv = a_uv;
     out.color = unpack_color(a_color);
     return out;
@@ -86,6 +90,49 @@ fn fs_mask(@builtin(position) frag_coord: vec4<f32>) -> @location(0) vec4<f32> {
     let cov = clamp(0.5 - sdf * u.extra.x, 0.0, 1.0);
     return vec4<f32>(0.0, 0.0, 0.0, cov);
 }
+
+// A ParticleEmitter2D's particles with a Detail, a Warp or Alpha Erosion:
+// world.wgsl's fs_fx_layered, on egui's premultiplied textures.
+@group(2) @binding(0) var detail_tex: texture_2d<f32>;
+@group(2) @binding(1) var detail_samp: sampler;
+@group(3) @binding(0) var warp_tex: texture_2d<f32>;
+@group(3) @binding(1) var warp_samp: sampler;
+
+struct LayeredOut {
+    @builtin(position) position: vec4<f32>,
+    @location(0) at: vec2<f32>,
+    @location(1) layers: vec4<f32>,
+    @location(2) color: vec4<f32>,
+    @location(3) @interpolate(flat) cell: vec4<f32>,
+    @location(4) @interpolate(flat) amount: vec4<f32>,
+};
+
+@vertex
+fn vs_layered(
+    @location(0) a_pos: vec2<f32>,
+    @location(1) a_at: vec2<f32>,
+    @location(2) a_color: u32,
+    @location(3) a_cell: vec4<f32>,
+    @location(4) a_layers: vec4<f32>,
+    @location(5) a_amount: vec4<f32>,
+) -> LayeredOut {
+    return LayeredOut(on_canvas(a_pos), a_at, a_layers, unpack_color(a_color), a_cell, a_amount);
+}
+
+@fragment
+fn fs_layered(in: LayeredOut) -> @location(0) vec4<f32> {
+    // (the textures repeat; the gradients are taken before fract)
+    let warp_px = textureSampleGrad(warp_tex, warp_samp, fract(in.layers.zw), dpdx(in.layers.zw), dpdy(in.layers.zw));
+    let warp = (warp_px.rg / max(warp_px.a, 1e-4) * 255.0 - 128.0) / 127.0 * WARP_UV;
+    let detail_at = fract(in.layers.xy + warp * in.amount.y);
+    let detail = textureSampleGrad(detail_tex, detail_samp, detail_at, dpdx(in.layers.xy), dpdy(in.layers.xy));
+    let at = in.cell.xy + clamp(in.at + warp * in.amount.x, vec2<f32>(0.0), vec2<f32>(1.0)) * in.cell.zw;
+    let image = textureSampleGrad(r_tex, r_samp, at, dpdx(in.at) * in.cell.zw, dpdy(in.at) * in.cell.zw);
+    let rgb = mix(image.rgb / max(image.a, 1e-4), detail.rgb / max(detail.a, 1e-4), detail.a * in.amount.w);
+    let erosion = in.amount.z;
+    let left = select(clamp((image.a - erosion) / max(1.0 - erosion, 1e-4), 0.0, 1.0), 0.0, erosion >= 1.0);
+    return in.color * vec4<f32>(rgb * left, left);
+}
 "#;
 
 const UNIFORM_BYTES: usize = 48;
@@ -97,8 +144,48 @@ pub(crate) struct GpuCanvasJob {
     pub(crate) rect: egui::Rect,
     pub(crate) radii: [f32; 4],
     pub(crate) meshes: Vec<Arc<Mesh>>,
+    /// The particles to draw instead of `meshes`.
+    pub(crate) layered: Option<LayeredQuads>,
     pub(crate) dynamic: bool,
     pub(crate) dirty: AtomicBool,
+}
+
+/// One corner of a ParticleEmitter2D's particle with a Detail, a Warp or
+/// Alpha Erosion.
+#[derive(Clone, Copy)]
+pub(crate) struct LayeredVertex {
+    pub(crate) pos: [f32; 2],
+    /// Its place on the quad (0..1).
+    pub(crate) at: [f32; 2],
+    pub(crate) color: egui::Color32,
+    /// The flipbook frame's first UV and size.
+    pub(crate) cell: [f32; 4],
+    /// Its place in the Detail's and in the Warp's texture.
+    pub(crate) layers: [f32; 4],
+    /// render::world_gui::FxLayer::amount
+    pub(crate) amount: [f32; 4],
+}
+
+impl LayeredVertex {
+    const BYTES: u64 = 68;
+
+    fn push(&self, out: &mut Vec<u8>) {
+        for v in self.pos.iter().chain(&self.at) {
+            push_f32(out, *v);
+        }
+        out.extend_from_slice(&self.color.to_array());
+        for v in self.cell.iter().chain(&self.layers).chain(&self.amount) {
+            push_f32(out, *v);
+        }
+    }
+}
+
+/// An emitter's particles, four corners each.
+pub(crate) struct LayeredQuads {
+    pub(crate) corners: Vec<LayeredVertex>,
+    /// The image, the Detail and the Warp (the image again for one that is
+    /// off: its amounts are 0).
+    pub(crate) textures: [egui::TextureId; 3],
 }
 
 pub(crate) struct GpuCanvasTarget {
@@ -152,6 +239,7 @@ impl GpuCanvasTarget {
             rect,
             radii,
             meshes,
+            layered: None,
             dynamic,
             dirty: AtomicBool::new(true),
         });
@@ -179,7 +267,23 @@ impl GpuCanvasTarget {
             rect,
             radii,
             meshes,
+            layered: None,
             dynamic,
+            dirty: AtomicBool::new(true),
+        });
+    }
+
+    /// Shows an emitter's layered particles, `rect` of the screen.
+    pub(crate) fn show_layered(&mut self, rect: egui::Rect, quads: LayeredQuads) {
+        self.job = Arc::new(GpuCanvasJob {
+            tex_id: self.tex_id,
+            view: roblox_editor_render::OwnThread::new(self.view.clone()),
+            size: self.size,
+            rect,
+            radii: [0.0; 4],
+            meshes: Vec::new(),
+            layered: Some(quads),
+            dynamic: true,
             dirty: AtomicBool::new(true),
         });
     }
@@ -209,6 +313,7 @@ impl GpuCanvasTarget {
             rect: self.job.rect,
             radii: self.job.radii,
             meshes,
+            layered: None,
             dynamic: self.job.dynamic,
             dirty: AtomicBool::new(true),
         });
@@ -230,13 +335,17 @@ struct GpuCanvasPipeline {
     vertex_cap: u64,
     index_buf: wgpu::Buffer,
     index_cap: u64,
+    layered_pipeline: wgpu::RenderPipeline,
+    layered_buf: Option<wgpu::Buffer>,
 }
 
 impl GpuCanvasPipeline {
     fn new(device: &wgpu::Device, texture_layout: &wgpu::BindGroupLayout) -> Self {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("canvas_group_gpu"),
-            source: wgpu::ShaderSource::Wgsl(CANVAS_WGSL.into()),
+            source: wgpu::ShaderSource::Wgsl(
+                format!("const WARP_UV: f32 = {:?};\n{CANVAS_WGSL}", roblox_editor_core::mech::FX_WARP_UV).into(),
+            ),
         });
         let uniform_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("canvas_group_uniform_layout"),
@@ -255,6 +364,42 @@ impl GpuCanvasPipeline {
             label: Some("canvas_group_mesh_layout"),
             bind_group_layouts: &[Some(&uniform_layout), Some(texture_layout)],
             immediate_size: 0,
+        });
+        let layered_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("canvas_layered_particles_layout"),
+            bind_group_layouts: &[Some(&uniform_layout), Some(texture_layout), Some(texture_layout), Some(texture_layout)],
+            immediate_size: 0,
+        });
+        let layered_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("canvas_layered_particles"),
+            layout: Some(&layered_pl),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs_layered"),
+                compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: LayeredVertex::BYTES,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &wgpu::vertex_attr_array![
+                        0 => Float32x2, 1 => Float32x2, 2 => Uint32, 3 => Float32x4, 4 => Float32x4, 5 => Float32x4
+                    ],
+                })],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs_layered"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
         });
         let mesh_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("canvas_group_mesh"),
@@ -378,6 +523,8 @@ impl GpuCanvasPipeline {
             vertex_cap,
             index_buf,
             index_cap,
+            layered_pipeline,
+            layered_buf: None,
         }
     }
 
@@ -451,7 +598,10 @@ impl egui_wgpu::CallbackTrait for GpuCanvasBatch {
             job: &'a Arc<GpuCanvasJob>,
             uniform_offset: u32,
             draws: Vec<(egui::TextureId, u32, u32)>,
+            /// Its first corner in `layered_bytes` and its indices.
+            layered: Option<(i32, std::ops::Range<u32>)>,
         }
+        let mut layered_bytes: Vec<u8> = Vec::new();
         let mut plans: Vec<PassPlan<'_>> = Vec::with_capacity(to_run.len());
         let mut vert_cursor: u32 = 0;
         let mut idx_cursor: u32 = 0;
@@ -504,10 +654,25 @@ impl egui_wgpu::CallbackTrait for GpuCanvasBatch {
                     draws.push((m.texture_id, idx_start, idx_end));
                 }
             }
+            let layered = job.layered.as_ref().map(|quads| {
+                let first = (layered_bytes.len() as u64 / LayeredVertex::BYTES) as i32;
+                for c in &quads.corners {
+                    c.push(&mut layered_bytes);
+                }
+                let start = idx_cursor;
+                for base in (0..quads.corners.len() as u32).step_by(4) {
+                    for i in [0, 1, 2, 0, 2, 3] {
+                        index_bytes.extend_from_slice(&(base + i).to_le_bytes());
+                    }
+                    idx_cursor += 6;
+                }
+                (first, start..idx_cursor)
+            });
             plans.push(PassPlan {
                 job,
                 uniform_offset,
                 draws,
+                layered,
             });
         }
 
@@ -541,6 +706,21 @@ impl egui_wgpu::CallbackTrait for GpuCanvasBatch {
                 pipeline.vertex_cap = new_cap;
             }
             queue.write_buffer(&pipeline.vertex_buf, 0, &vertex_bytes);
+        }
+
+        if !layered_bytes.is_empty() {
+            let size = layered_bytes.len() as u64;
+            let buf = match pipeline.layered_buf.take() {
+                Some(b) if b.size() >= size => b,
+                _ => device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("canvas_layered_particles"),
+                    size: size.next_power_of_two(),
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }),
+            };
+            queue.write_buffer(&buf, 0, &layered_bytes);
+            pipeline.layered_buf = Some(buf);
         }
 
         if !index_bytes.is_empty() {
@@ -587,6 +767,20 @@ impl egui_wgpu::CallbackTrait for GpuCanvasBatch {
                     };
                     rpass.set_bind_group(1, bg, &[]);
                     rpass.draw_indexed(start..end, 0, 0..1);
+                }
+            }
+            if let (Some(quads), Some((first, indices)), Some(buf)) =
+                (&plan.job.layered, &plan.layered, &pipeline.layered_buf)
+            {
+                if let [Some(image), Some(detail), Some(warp)] = quads.textures.map(|t| textures.bind_group(&t)) {
+                    rpass.set_pipeline(&pipeline.layered_pipeline);
+                    rpass.set_bind_group(0, &pipeline.uniform_bg, &[plan.uniform_offset]);
+                    for (group, texture) in (1..).zip([image, detail, warp]) {
+                        rpass.set_bind_group(group, texture, &[]);
+                    }
+                    rpass.set_vertex_buffer(0, buf.slice(..));
+                    rpass.set_index_buffer(pipeline.index_buf.slice(..), wgpu::IndexFormat::Uint32);
+                    rpass.draw_indexed(indices.clone(), *first, 0..1);
                 }
             }
             if plan.job.radii.iter().any(|&r| r >= 0.5) {
@@ -758,6 +952,7 @@ mod tests {
             rect,
             radii: [16.0; 4],
             meshes: vec![quad(rect, vf_id, Color32::from_rgba_premultiplied(0, 0, 0, 255))],
+            layered: None,
             dynamic: true,
             dirty: AtomicBool::new(true),
         });
@@ -782,6 +977,93 @@ mod tests {
         assert_eq!(at(48, 32), [0, 0, 0, 255], "opaque silhouette pixel must be black");
         // Top-right extreme corner (63, 0) is outside 16px UICorner radius -> masked to transparent!
         assert_eq!(at(63, 0), [0, 0, 0, 0], "UICorner SDF must mask corner outside radius");
+    }
+
+    /// Alpha Erosion takes the image's low alpha, a Detail lies over it by
+    /// its own alpha, and a Warp moves what is read.
+    #[test]
+    fn layered_particles_erode_and_take_a_detail_and_a_warp() {
+        let instance = wgpu::Instance::default();
+        let Some(adapter) = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok() else {
+            return;
+        };
+        let Ok((device, queue)) = block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())) else {
+            return;
+        };
+        let mut renderer =
+            egui_wgpu::Renderer::new(&device, wgpu::TextureFormat::Rgba8Unorm, egui_wgpu::RendererOptions::default());
+        let mut texture = |size: [u32; 2], usage: wgpu::TextureUsages, pixels: Option<&[u8]>| {
+            let extent = wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 };
+            let t = device.create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size: extent,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: usage | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            if let Some(px) = pixels {
+                let layout = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(size[0] * 4), rows_per_image: None };
+                queue.write_texture(t.as_image_copy(), px, layout, extent);
+            }
+            let view = t.create_view(&Default::default());
+            let id = renderer.register_native_texture(&device, &view, wgpu::FilterMode::Nearest);
+            (t, view, id)
+        };
+        // White at half alpha beside opaque white (premultiplied).
+        let image = texture([2, 1], wgpu::TextureUsages::empty(), Some(&[128, 128, 128, 128, 255, 255, 255, 255])).2;
+        let red = texture([1, 1], wgpu::TextureUsages::empty(), Some(&[255, 0, 0, 255])).2;
+        let right = texture([1, 1], wgpu::TextureUsages::empty(), Some(&[255, 128, 0, 255])).2;
+        let target_use = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC;
+        let (target, view, tex_id) = texture([20, 10], target_use, None);
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(20.0, 10.0));
+        let mut draw = |textures: [egui::TextureId; 3], amount: [f32; 4]| {
+            let corners = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]
+                .map(|at| LayeredVertex {
+                    pos: [at[0] * 20.0, at[1] * 10.0],
+                    at,
+                    color: Color32::WHITE,
+                    cell: [0.0, 0.0, 1.0, 1.0],
+                    layers: [0.5; 4],
+                    amount,
+                })
+                .to_vec();
+            let job = Arc::new(GpuCanvasJob {
+                tex_id,
+                view: roblox_editor_render::OwnThread::new(view.clone()),
+                size: [20, 10],
+                rect,
+                radii: [0.0; 4],
+                meshes: Vec::new(),
+                layered: Some(LayeredQuads { corners, textures }),
+                dynamic: true,
+                dirty: AtomicBool::new(true),
+            });
+            let cb = egui_wgpu::Callback::new_paint_callback(rect, GpuCanvasBatch { passes: vec![job] });
+            let prims = vec![egui::ClippedPrimitive {
+                clip_rect: rect,
+                primitive: egui::epaint::Primitive::Callback(cb),
+            }];
+            let sd = egui_wgpu::ScreenDescriptor { size_in_pixels: [20, 10], pixels_per_point: 1.0 };
+            let mut enc = device.create_command_encoder(&Default::default());
+            let extra = renderer.update_buffers(&device, &queue, &mut enc, &prims, &sd);
+            queue.submit(extra.into_iter().chain([enc.finish()]));
+            let px = readback_rgba(&device, &queue, &target, 20, 10);
+            // In the left texel, just left of the middle, and in the right one.
+            [2, 9, 17].map(|x: usize| {
+                let i = (5 * 20 + x) * 4;
+                [px[i], px[i + 1], px[i + 2], px[i + 3]]
+            })
+        };
+        let (half, full, none) = ([128; 4], [255; 4], [0; 4]);
+        assert_eq!(draw([image; 3], [0.0; 4]), [half, half, full], "the image alone");
+        assert_eq!(draw([image; 3], [0.0, 0.0, 0.6, 0.0]), [none, none, full], "eroded");
+        assert_eq!(draw([image; 3], [0.0, 0.0, 1.0, 0.0]), [none; 3], "eroded away");
+        assert_eq!(draw([image, red, image], [0.0, 0.0, 0.0, 1.0]), [[128, 0, 0, 128], [128, 0, 0, 128], [255, 0, 0, 255]]);
+        // (0.1 of the width to the right: from just left of the middle over it)
+        assert_eq!(draw([image, image, right], [1.0, 0.0, 0.0, 0.0]), [half, full, full], "warped");
     }
 
     #[test]
@@ -850,6 +1132,7 @@ mod tests {
                 quad(rect, white_id, Color32::from_rgba_premultiplied(0, 200, 0, 255)),
                 quad(Rect::from_min_size(Pos2::new(8.0, 8.0), egui::vec2(16.0, 16.0)), white_id, Color32::from_rgba_premultiplied(200, 0, 0, 255)),
             ],
+            layered: None,
             dynamic: false,
             dirty: AtomicBool::new(true),
         });
@@ -861,6 +1144,7 @@ mod tests {
             rect,
             radii: [0.0; 4],
             meshes: vec![quad(rect, inner_id, Color32::from_rgba_premultiplied(128, 128, 128, 128))],
+            layered: None,
             dynamic: false,
             dirty: AtomicBool::new(false), // must still run because inner_job rendered!
         });
