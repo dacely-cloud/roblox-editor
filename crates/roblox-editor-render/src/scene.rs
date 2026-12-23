@@ -752,6 +752,9 @@ struct BvhNode {
     count: u32,
 }
 
+/// Moved parts one worker looks up at least: fewer take less time than waking it.
+const MOVED_SHARE: usize = 512;
+
 #[derive(Default)]
 struct PartBvhCache {
     /// True once the static BVH and `part_bounds` / `dynamic_pos` mirror `Scene::parts`.
@@ -1242,6 +1245,9 @@ pub struct Scene {
     /// Reusable scratch sets for `Scene::apply`.
     scratch_full: rustc_hash::FxHashSet<Ref>,
     scratch_moved: rustc_hash::FxHashSet<Ref>,
+    /// The moved parts of one `apply` in order, and each worker's share of them placed.
+    scratch_order: Vec<Ref>,
+    scratch_poses: Vec<Vec<(usize, Ref, Xform)>>,
     scratch_restyled: rustc_hash::FxHashSet<Ref>,
     scratch_retinted: rustc_hash::FxHashSet<Ref>,
     /// Last `Document::visual_pose_revision` synced into `parts` / `changes`.
@@ -2595,13 +2601,18 @@ fn affects_parent_draw(class: &str) -> bool {
                 self.changes.restyled.push(r);
             }
         }
-        for r in moved.drain() {
-            if full.contains(&r) {
-                continue;
-            }
-            let (Some(&i), Some(xf)) = (self.index.get(&r), xform_of(doc, r)) else {
-                continue;
-            };
+        // Looking the parts up is most of the work: in shares over the worker threads,
+        // then written in the same order as in one pass.
+        let mut order = std::mem::take(&mut self.scratch_order);
+        let mut poses = std::mem::take(&mut self.scratch_poses);
+        order.clear();
+        order.extend(moved.drain().filter(|r| !full.contains(r)));
+        let index = &self.index;
+        let shares = roblox_editor_core::pool::shares(&order, MOVED_SHARE, &mut poses, |share, out| {
+            out.clear();
+            out.extend(share.iter().filter_map(|&r| Some((*index.get(&r)?, r, xform_of(doc, r)?))));
+        });
+        for &(i, r, xf) in shares.iter().flatten() {
             let p = &mut self.parts[i];
             p.xf = xf;
             p.draw.xf = Xform {
@@ -2615,6 +2626,8 @@ fn affects_parent_draw(class: &str) -> bool {
             self.bvh.get_mut().mark_updated(i, &self.parts[i]);
             self.changes.moved.push(r);
         }
+        self.scratch_order = order;
+        self.scratch_poses = poses;
         for r in reposed {
             if !full.contains(&r) && self.index.contains_key(&r) {
                 self.changes.reposed.push(r);
