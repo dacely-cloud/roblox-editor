@@ -70,6 +70,9 @@ export async function checkControl(call, evaluate, command, origin) {
   assert.match((await near('Swing')).state, /to sit in/);
   assert.match((await near('Cart')).state, /to drive or ride/);
   assert.match((await near('Pie')).near, /beside it reads "Pie: 5 Shells"/);
+  const toll = await near('Toll Post');
+  assert.equal(toll.value, 'Crossing: 9 Shells', 'A sign is listed with its words, however far away it stands');
+  assert.match(toll.state, /^\d+ studs [a-z]+, bright yellow, wood planks$/, 'A thing is told with how it looks');
   await done({act: 'use', ref: await find('Swing')}, 'Now sitting on Swing');
   assert.match((await observe()).state, /sitting on the Seat of Swing/, 'A seat is told by what it belongs to');
   assert.match((await near('Swing')).state, /they sit in it now/);

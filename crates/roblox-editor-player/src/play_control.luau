@@ -329,6 +329,7 @@ end
 local function signOf(gui)
 	local part = gui.Adornee or gui.Parent
 	if not gui.Enabled or not part or not (part:IsA("BasePart") or part:IsA("Attachment") or part:IsA("Model")) or not part:IsDescendantOf(workspace) then return nil end
+	if player.Character and part:IsDescendantOf(player.Character) then return nil end
 	local texts = {}
 	for _, label in gui:GetDescendants() do
 		if (label:IsA("TextLabel") or label:IsA("TextButton")) and label.Visible and label.TextTransparency < 0.95 then
@@ -336,7 +337,7 @@ local function signOf(gui)
 			if text ~= "" and #texts < 3 then table.insert(texts, text) end
 		end
 	end
-	return if #texts > 0 then { part = part, text = clean(table.concat(texts, ", "), 100) } else nil
+	return if #texts > 0 then { part = part, text = clean(table.concat(texts, ", "), 160) } else nil
 end
 
 local SIGN_REACH = 6
@@ -356,7 +357,66 @@ local function signsBy(thing, signs)
 	end
 	table.sort(beside, function(a, b) return a.away < b.away end)
 	if #beside == 0 then return nil end
-	return `beside it reads "{beside[1].text}{if beside[2] then `; {beside[2].text}` else ""}"`
+	local second = if beside[2] and beside[2].text ~= beside[1].text then "; " .. beside[2].text else ""
+	return `beside it reads "{beside[1].text}{second}"`
+end
+
+local bare = { Plastic = true, SmoothPlastic = true, Neon = true, ForceField = true }
+
+-- The colours and the material that a thing mostly has, by which a person tells it from others.
+local function looks(thing)
+	if thing:IsA("ProximityPrompt") or thing:IsA("ClickDetector") then thing = thing.Parent end
+	if thing and thing:IsA("Attachment") then thing = thing.Parent end
+	if not thing or thing == workspace then return nil end
+	local parts = if thing:IsA("BasePart") then { thing } else thing:GetDescendants()
+	local colors, materials, looked = {}, {}, 0
+	for _, part in parts do
+		if looked >= 60 then break end
+		if not part:IsA("BasePart") or part.Transparency >= 0.9 then continue end
+		looked += 1
+		-- A picture on a mesh hides the colour below it.
+		local mesh = part:FindFirstChildOfClass("SpecialMesh")
+		if (part:IsA("MeshPart") and part.TextureID ~= "") or part:FindFirstChildOfClass("SurfaceAppearance") or (mesh and mesh.TextureId ~= "") then continue end
+		local size = part.Size
+		local seen = size.X * size.Y + size.Y * size.Z + size.X * size.Z
+		local color = string.lower(part.BrickColor.Name)
+		colors[color] = (colors[color] or 0) + seen
+		if not bare[part.Material.Name] then
+			local material = string.lower((string.gsub(part.Material.Name, "(%l)(%u)", "%1 %2")))
+			materials[material] = (materials[material] or 0) + seen
+		end
+	end
+	local function most(kinds)
+		local names = {}
+		for name in kinds do table.insert(names, name) end
+		table.sort(names, function(a, b) return if kinds[a] == kinds[b] then a < b else kinds[a] > kinds[b] end)
+		return names
+	end
+	local names = most(colors)
+	if #names == 0 then return nil end
+	local words = if names[2] and colors[names[2]] >= colors[names[1]] * 0.35 then names[1] .. " and " .. names[2] else names[1]
+	local material = most(materials)[1]
+	return if material then `{words}, {material}` else words
+end
+
+-- Every sign belongs to the closest listed thing that it hangs on. One on nothing listed stands for itself.
+local function readable(found, signs)
+	local listed, reads = {}, {}
+	for _, entry in found do
+		if entry.role == "object" or entry.role == "character" or entry.role == "seat" then listed[entry.thing] = true end
+	end
+	for _, sign in signs do
+		local home = sign.part
+		while home and home ~= workspace and not listed[home] do home = home.Parent end
+		if home and home ~= workspace then
+			reads[home] = reads[home] or {}
+			if #reads[home] < 3 and not table.find(reads[home], sign.text) then table.insert(reads[home], sign.text) end
+		else
+			reads[sign.part] = reads[sign.part] or {}
+			if not table.find(reads[sign.part], sign.text) then table.insert(reads[sign.part], sign.text) end
+		end
+	end
+	return reads
 end
 
 -- Whether a seat is of the thing itself, and not of another named one in it, such as a car in a garage.
@@ -435,13 +495,26 @@ local function world(from)
 		for _, child in thing:GetChildren() do visit(child, listed) end
 	end
 	for _, child in workspace:GetChildren() do visit(child, false) end
-	table.sort(found, function(a, b) return a.score < b.score end)
 	-- Signs may also be kept in the player's interface and only point at the world.
 	local gui = player:FindFirstChildOfClass("PlayerGui")
 	for _, sign in if gui then gui:GetDescendants() else {} do
 		if (sign:IsA("SurfaceGui") or sign:IsA("BillboardGui")) and sign.Parent.Name ~= "ProximityPrompts" then table.insert(signs, signOf(sign)) end
 	end
-	return found, visited > MAX_VISITED, signs
+	-- What can be read tells about other things as well, such as a price, so it comes before what can not.
+	local reads = readable(found, signs)
+	local listed = {}
+	for _, entry in found do
+		listed[entry.thing] = true
+		if reads[entry.thing] then entry.score *= 0.5 end
+	end
+	for _, sign in signs do
+		if reads[sign.part] and not listed[sign.part] then
+			listed[sign.part] = true
+			add(sign.part, "sign", 0.5)
+		end
+	end
+	table.sort(found, function(a, b) return a.score < b.score end)
+	return found, visited > MAX_VISITED, signs, reads
 end
 
 local function stats()
@@ -532,24 +605,29 @@ local function observe()
 	local camera = workspace.CurrentCamera
 	local from = root and root.Position or camera.CFrame.Position
 	local seen = {}
-	local found, cut, signs = world(from)
+	local found, cut, signs, reads = world(from)
 	for _, entry in found do
 		if #items >= MAX_ITEMS then
 			cut = true
 			break
 		end
 		local name = nameOf(entry.thing)
-		local key = entry.role .. name
+		local words = reads[entry.thing] and table.concat(reads[entry.thing], "; ")
+		-- Several of one name are told apart by what they say.
+		local key = entry.role .. name .. (words or "")
 		seen[key] = (seen[key] or 0) + 1
 		if seen[key] <= 3 and name ~= "" then
-			local words = whereIs(entry.point, from)
 			local control = setsOff(entry.thing)
 			local usable = control or entry.role == "interact" or entry.role == "click" or entry.role == "pickup" or entry.role == "seat"
 			local near = {}
 			table.insert(near, control and nameOf(control))
+			local told = { whereIs(entry.point, from) }
+			table.insert(told, entry.extra)
+			table.insert(told, if entry.role ~= "character" and entry.role ~= "player" then looks(entry.thing) else nil)
 			table.insert(near, usable and signsBy(entry.thing, signs) or nil)
 			table.insert(items, { ref = refOf(entry.thing), role = entry.role, name = name, near = if #near > 0 then table.concat(near, ", ") else nil,
-				state = if entry.extra then words .. ", " .. entry.extra else words })
+				value = words,
+				state = table.concat(told, ", ") })
 		end
 	end
 	local acts = { "press", "type" }

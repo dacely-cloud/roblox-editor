@@ -77,6 +77,16 @@ local words = Instance.new("TextLabel")
 words.Text = "Pie: 5 Shells"
 words.Size = UDim2.fromScale(1, 1)
 words.Parent = sign
+local toll = Instance.new("Model")
+toll.Name = "Toll Post"
+local panel = part("Panel", Vector3.new(6, 4, 0.5), Vector3.new(70, 6, 60))
+panel.BrickColor = BrickColor.new("Bright yellow")
+panel.Material = Enum.Material.WoodPlanks
+panel.Parent = toll
+local far = sign:Clone()
+far.TextLabel.Text = "Crossing: 9 Shells"
+far.Parent = panel
+toll.Parent = workspace
 local lift = part("Lift", Vector3.new(4, 1, 4), Vector3.new(12, 6, -24))
 task.spawn(function()
   while true do lift.Position = Vector3.new(12, 6 + 3 * math.sin(3 * time()), -24) task.wait() end
