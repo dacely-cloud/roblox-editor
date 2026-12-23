@@ -9,6 +9,8 @@ local function window(name, width, height)
 		ResetOnSpawn = false,
 		IgnoreGuiInset = true,
 	})
+	-- Says for as long as it is open that it waits for the person (gui_asking.rs).
+	gui:SetAttribute("AsksThePerson", true)
 	local shade = make("Frame", gui, {
 		Name = "Shade",
 		Size = UDim2.fromScale(1, 1),

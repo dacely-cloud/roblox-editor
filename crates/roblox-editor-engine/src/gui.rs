@@ -36,6 +36,9 @@ const GUI_DECODES_IN_FLIGHT: usize = 16;
 #[path = "gui_input.rs"]
 mod input;
 pub use input::InlineEditResult;
+#[path = "gui_asking.rs"]
+mod asking;
+pub use asking::asking;
 #[path = "gui_message.rs"]
 mod message;
 #[path = "gui_walk.rs"]

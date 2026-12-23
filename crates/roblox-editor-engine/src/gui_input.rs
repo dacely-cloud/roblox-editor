@@ -333,7 +333,7 @@ const MOUSE_PRESS: u32 = 0;
 
 /// Of the hits under a point, bottom to top, those input still reaches: none
 /// beneath the topmost with InputSink All.
-fn reached(mut under: Vec<Hit>) -> Vec<Hit> {
+pub(super) fn reached(mut under: Vec<Hit>) -> Vec<Hit> {
     if let Some(i) = under.iter().rposition(|h| h.input_sink == Some(InputSink::All)) {
         under.drain(..i);
     }
@@ -342,7 +342,7 @@ fn reached(mut under: Vec<Hit>) -> Vec<Hit> {
 
 /// The topmost button or text box that a press reaches: an InputSink above it
 /// keeps the press, while `Active` alone keeps it from the world only.
-fn interactive_at(under: &[Hit]) -> Option<usize> {
+pub(super) fn interactive_at(under: &[Hit]) -> Option<usize> {
     let keeps = |h: &Hit| h.input_sink.is_some_and(|s| s != InputSink::None);
     let i = under.iter().rposition(|h| h.button || h.textbox || keeps(h))?;
     (under[i].button || under[i].textbox).then_some(i)
@@ -350,7 +350,7 @@ fn interactive_at(under: &[Hit]) -> Option<usize> {
 
 /// The buttons a press reaches beneath the topmost one, which only one with
 /// InputSink None lets through.
-fn passed_buttons(under: &[Hit]) -> Vec<Ref> {
+pub(super) fn passed_buttons(under: &[Hit]) -> Vec<Ref> {
     let mut out = Vec::new();
     let Some(mut top) = interactive_at(under) else { return out };
     while under[top].button && !under[top].sink {

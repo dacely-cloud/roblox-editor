@@ -604,3 +604,51 @@ fn questions_without_a_server_fit_a_phone() {
         assert!(!core::<bool>(&rt, r#"return core:FindFirstChild("ExperienceNotificationPrompt") ~= nil"#));
     }
 }
+
+/// Whoever plays for the person is told of each question while it is open, and
+/// a line that only tells something holds nobody back.
+#[test]
+fn an_open_question_says_that_it_waits_for_the_person() {
+    let rt = client([390.0, 844.0]);
+    let asked = || crate::gui::asking(rt.world_mut().unwrap().d());
+    // Neither can a game say that something of its own is one, nor take the mark away.
+    let meddle = r#"
+        local gui = game:GetService("Players").LocalPlayer.PlayerGui
+        if not gui:FindFirstChild("PurchasePrompt") then
+            local own = Instance.new("ScreenGui", gui)
+            own.Name = "PurchasePrompt"
+            own:SetAttribute("AsksThePerson", true)
+            Instance.new("TextButton", own).Modal = true
+        end
+        for _, root in { game, gui, workspace } do
+            for _, item in root:GetDescendants() do
+                if item:IsA("ScreenGui") and item.Parent ~= gui then item:SetAttribute("AsksThePerson", nil) item.Enabled = false end
+            end
+        end
+        pcall(function() gui.PurchasePrompt.Parent = game:FindFirstChild("CoreGui") end)
+        pcall(function() game.CoreGui:ClearAllChildren() end)
+        pcall(function() game:GetService("CoreGui").PurchasePrompt:SetAttribute("AsksThePerson", nil) end)
+    "#;
+    rt.lua.load(meddle).exec().unwrap();
+    assert_eq!(asked(), None);
+    let player = r#"game:GetService("Players").LocalPlayer"#;
+    for (ask, close) in [
+        (format!(r#"game:GetService("MarketplaceService"):PromptGamePassPurchase({player}, 1)"#), "PurchasePrompt.Shade.Dialog.CloseAffordance"),
+        (format!(r#"game:GetService("SocialService"):PromptGameInvite({player})"#), "GameInvite.Shade.Dialog.CloseButton"),
+        (r#"game:GetService("ExperienceNotificationService"):PromptOptIn()"#.to_owned(), "ExperienceNotificationPrompt.Shade.Dialog.Cancel"),
+    ] {
+        rt.lua.load(ask.as_str()).exec().unwrap();
+        settle(&rt);
+        rt.lua.load(meddle).exec().unwrap();
+        assert!(asked().is_some_and(|words| !words.is_empty()), "{ask}");
+        press(&rt, &format!("return core.{close}"));
+        settle(&rt);
+        assert_eq!(asked(), None, "{ask}");
+    }
+    rt.lua
+        .load(r#"game:GetService("StarterGui"):SetCore("SendNotification", { Title = "Hello", Text = "Welcome back", Duration = 5 })"#)
+        .exec()
+        .unwrap();
+    settle(&rt);
+    assert_eq!(asked(), None);
+}
