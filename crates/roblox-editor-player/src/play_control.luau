@@ -126,6 +126,15 @@ local function nameOf(thing)
 	return clean(thing.Name, 100)
 end
 
+-- What a prompt belongs to, without the deed that it offers. One walks to a box and not to "Open Box".
+local function placeOf(thing)
+	if not thing:IsA("ProximityPrompt") then return nameOf(thing) end
+	if thing.ObjectText ~= "" then return clean(thing.ObjectText, 100) end
+	local home = thing.Parent
+	if home and home:IsA("Attachment") then home = home.Parent end
+	return home and nameOf(home) or nameOf(thing)
+end
+
 -- The name a person would give a part: its own, or that of the named thing it belongs to.
 local function titleOf(part)
 	local above = part.Parent
@@ -1398,10 +1407,10 @@ acts["move-to"] = function(action)
 		if already or goNear(thing, 6) then
 			local inside = around(alive()) == thing
 			local room = not inside and #rooms(thing) > 0
-			return `{if already then "Already" else "Now"} {if inside then "inside" else "next to"} {nameOf(thing)}.{if room then " It has room inside: use goes in." else ""}`
+			return `{if already then "Already" else "Now"} {if inside then "inside" else "next to"} {placeOf(thing)}.{if room then " It has room inside: use goes in." else ""}`
 		end
 	end
-	fail(`Could not find a way to {nameOf(thing)}. Stopped {math.round(distanceTo(thing, alive()))} studs away.`)
+	fail(`Could not find a way to {placeOf(thing)}. Stopped {math.round(distanceTo(thing, alive()))} studs away.`)
 end
 
 acts.jump = function(action)
@@ -1471,7 +1480,7 @@ acts.look = function(action)
 	if action.ref then
 		local thing = needThing(action)
 		reachable(thing)
-		if turnTo(function() return flat(bounds(thing).Position - alive().Position) end, 0.09) then return `Facing {nameOf(thing)}.` end
+		if turnTo(function() return flat(bounds(thing).Position - alive().Position) end, 0.09) then return `Facing {placeOf(thing)}.` end
 	else
 		-- Turning by a guess would be told as if it had been asked for.
 		local degrees, from = action.amount or 0, heading()
@@ -1526,7 +1535,7 @@ local function usePrompt(prompt)
 	end)
 	connection:Disconnect()
 	if not ok then error(problem, 0) end
-	return `Used {name}.`
+	return if prompt.ActionText ~= "" then `Used {placeOf(prompt)}: {clean(prompt.ActionText, 60)}.` else `Used {name}.`
 end
 
 -- Where a thing can be clicked on the screen, clear of the interface, or nil.

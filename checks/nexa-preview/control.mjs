@@ -54,7 +54,7 @@ export async function checkControl(call, evaluate, command, origin) {
   assert.doesNotMatch(opened.say, /Lift/, 'What moves by itself is not the result of an act');
   assert.match(opened.say, /the health of Guard went from 100 to 60/i, 'Hurting somebody must be told');
   assert.doesNotMatch(opened.say, /Paw/, 'The limbs of others are not told one by one');
-  await done({act: 'move-to', ref: chest, to: [0, 0, 0]}, 'Already next to Open Chest');
+  await done({act: 'move-to', ref: chest, to: [0, 0, 0]}, 'Already next to Chest');
   // Next to a hut is not inside of it, and standing under a tree is not being in it.
   const hut = await find('Hut');
   assert.match((await act({act: 'move-to', ref: hut})).say, /^Now next to Hut\. It has room inside/);
