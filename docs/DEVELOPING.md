@@ -241,7 +241,10 @@ farthest the attribute `ShortTime` was from the picture's own second, if the
 place writes it), `unloaded`, script `errors`, `seconds` spent, and `frames`,
 ten a second: `t`, the `camera`, and for each actor in the picture the boxes
 of `head` and `body` as shares of the picture, `hidden` and `covered`,
-`facing` (1 looks into the camera, -1 away) and `at`. `hidden` follows what is
+`facing` (1 looks into the camera, -1 away) and `at`. `parts` has the limbs
+(`head`, `torso`, `left arm`, `left hand` and so on, the same for R6 and R15)
+as `[share, x0, y0, x1, y1]`: how much of the limb is in the picture (1 whole,
+0 outside or behind something, between is cut by an edge) and its box. `hidden` follows what is
 drawn: the back of a single-sided mesh hides nothing.
 
 ## Nexa captures

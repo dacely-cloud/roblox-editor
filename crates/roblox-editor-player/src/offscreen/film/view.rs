@@ -91,6 +91,7 @@ fn actor(game: &Game, picture: Rect, model: Ref) -> Option<Value> {
     Some(json!({
         "head": face.map(rounded),
         "body": rounded(body),
+        "parts": limbs(game, picture, model, &own),
         "hidden": outside || covered >= HIDDEN,
         "covered": round(covered as f64 / POINTS.len() as f64, 1e2),
         // Which side is the front is only known of a head.
@@ -99,12 +100,95 @@ fn actor(game: &Game, picture: Rect, model: Ref) -> Option<Value> {
     }))
 }
 
+/// Which limb of a character a body part belongs to, R15 and R6 alike.
+fn limb(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "Head" => "head",
+        "UpperTorso" | "LowerTorso" | "Torso" => "torso",
+        "LeftUpperArm" | "LeftLowerArm" | "Left Arm" => "left arm",
+        "RightUpperArm" | "RightLowerArm" | "Right Arm" => "right arm",
+        "LeftHand" => "left hand",
+        "RightHand" => "right hand",
+        "LeftUpperLeg" | "LeftLowerLeg" | "LeftFoot" | "Left Leg" => "left leg",
+        "RightUpperLeg" | "RightLowerLeg" | "RightFoot" | "Right Leg" => "right leg",
+        _ => return None,
+    })
+}
+
+/// Every limb with the share of it inside the picture and its box: 1 is wholly
+/// inside, 0 is outside, all between is cut by an edge. A cut limb whose rest
+/// stands behind something else is 0 as well, because nobody sees it.
+fn limbs(game: &Game, picture: Rect, model: Ref, own: &HashSet<Ref>) -> serde_json::Map<String, Value> {
+    let doc = &game.doc;
+    let mut groups: BTreeMap<&str, Vec<Part>> = BTreeMap::new();
+    for i in doc.dom.descendants_of(model).filter(|i| is_a(&i.class, "BasePart") && opaque(doc, i.referent())) {
+        let (Some(name), Some(part)) = (limb(&i.name), part(doc, i.referent())) else { continue };
+        // R6 has the hand in the arm: its lowest quarter.
+        if let Some(hand) = match i.name.as_str() {
+            "Left Arm" => Some("left hand"),
+            "Right Arm" => Some("right hand"),
+            _ => None,
+        } {
+            let down = part.xf.rot * Vec3::new(0.0, part.size.y * -0.375, 0.0);
+            let xf = Xform { pos: part.xf.pos + down, ..part.xf };
+            groups.entry(hand).or_default().push(Part { xf, size: part.size * Vec3::new(1.0, 0.25, 1.0) });
+        }
+        groups.entry(name).or_default().push(part);
+    }
+    let shown = groups.into_iter().filter_map(|(name, parts)| {
+        let [x0, y0, x1, y1] = bounds(&game.cam, picture, &parts)?;
+        let row = [inside(game, picture, &parts, own), x0, y0, x1, y1];
+        Some((name.to_owned(), json!(row.map(|v| round(f64::from(v), 1e3)))))
+    });
+    shown.collect()
+}
+
+/// The share of a grid of points through the parts that is in the picture.
+fn inside(game: &Game, picture: Rect, parts: &[Part], own: &HashSet<Ref>) -> f32 {
+    let cam = &game.cam;
+    // 27 points: three along each side.
+    let step = |i: usize| (i % 3) as f32 * 0.4 - 0.4;
+    let grid = (0..27).map(|i| Vec3::new(step(i), step(i / 3), step(i / 9))).collect::<Vec<_>>();
+    let points: Vec<Vec3> = parts.iter().flat_map(|p| grid.iter().map(|at| p.xf.pos + p.xf.rot * (p.size * *at))).collect();
+    let (within, total) = (
+        points.iter().copied().filter(|at| cam.project(picture, *at).is_some_and(|p| picture.contains(p))).collect::<Vec<_>>(),
+        points.len().max(1),
+    );
+    let seen = |at: &Vec3| {
+        let way = *at - cam.pos;
+        let len = way.length();
+        len < 1e-3 || !drawn_before(game, cam.pos, way / len, len - 0.05, own)
+    };
+    if within.len() < total && !within.iter().step_by(3).any(seen) {
+        return 0.0;
+    }
+    within.len() as f32 / total as f32
+}
+
+/// A part as it is drawn: a classic head is a wide part with a round mesh that
+/// is as wide as the part's smaller side.
 fn part(doc: &Document, r: Ref) -> Option<Part> {
     let size = match doc.prop(r, "Size")? {
         Variant::Vector3(v) => Vec3::new(v.x, v.y, v.z),
         _ => return None,
     };
+    let size = drawn_size(doc, r, size);
     Some(Part { xf: xform_of(doc, r)?, size })
+}
+
+fn drawn_size(doc: &Document, r: Ref, size: Vec3) -> Vec3 {
+    let Some(part) = doc.dom.get_by_ref(r) else { return size };
+    let head = part.children().iter().copied().find(|c| {
+        let special = doc.dom.get_by_ref(*c).is_some_and(|i| i.class == "SpecialMesh");
+        special && matches!(doc.prop(*c, "MeshType"), Some(Variant::Enum(kind)) if kind.to_u32() == 0)
+    });
+    let Some(mesh) = head else { return size };
+    let scale = match doc.prop(mesh, "Scale") {
+        Some(Variant::Vector3(v)) => Vec3::new(v.x, v.y, v.z),
+        _ => Vec3::ONE,
+    };
+    let across = size.x.min(size.z);
+    Vec3::new(across, size.y, across) * scale
 }
 
 fn opaque(doc: &Document, r: Ref) -> bool {
@@ -156,7 +240,7 @@ fn drawn_before(game: &Game, eye: Vec3, dir: Vec3, len: f32, own: &HashSet<Ref>)
         } else {
             None
         };
-        let size = part.size;
+        let size = drawn_size(doc, part.r, part.size);
         let hit = if let Some(tree) = mesh.as_deref().filter(|id| !id.is_empty()).and_then(mesh_bvh::for_mesh) {
             let (inv, unit) = (xf.rot.transpose(), size.max(Vec3::splat(1e-4)));
             let (o, d) = (inv * (eye - xf.pos) / unit, inv * dir / unit);
