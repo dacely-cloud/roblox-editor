@@ -944,6 +944,7 @@ impl Guest {
             server_out: Default::default(),
             sim_frames,
         };
+            summaries: vec![],
         self.simulation.prepare(&mut phase);
         game.finish_one_client(
             host,
@@ -983,6 +984,7 @@ impl Guest {
             server_out: Default::default(),
             sim_frames: None,
         };
+            summaries: vec![],
         self.simulation.prepare(&mut arrived);
         if let Some(s) = game.play.as_mut() {
             self.simulation.move_bodies(s);

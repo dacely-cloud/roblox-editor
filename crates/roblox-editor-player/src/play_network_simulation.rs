@@ -258,6 +258,7 @@ mod tests {
             state_names: Default::default(),
             npc_events: vec![],
             hum_events: vec![],
+            summaries: vec![],
             server_out: Default::default(),
             sim_frames: None,
         };

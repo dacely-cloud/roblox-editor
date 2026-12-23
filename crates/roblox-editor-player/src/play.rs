@@ -50,6 +50,8 @@ mod drag_input;
 mod hum_glue;
 #[path = "play_npc.rs"]
 mod npc;
+#[path = "play_summaries.rs"]
+mod summaries;
 #[path = "play_fixed_sim.rs"]
 mod fixed_sim_loop;
 #[path = "play_sa_physics.rs"]
@@ -590,6 +592,8 @@ pub(crate) struct ServerPhase {
     npc_events: Vec<npc::NpcEvent>,
     /// Per-client humanoid transition events (one per stepped player character).
     hum_events: Vec<HumPhaseEvents>,
+    /// The server's own collision summaries (play_summaries.rs).
+    summaries: Vec<roblox_editor_physics::solver::summary::ContactSummary>,
     server_out: (Vec<Ref>, Vec<Ref>),
     sim_frames: Option<u32>,
 }
@@ -819,6 +823,7 @@ pub(super) struct ClientSlot {
     client_joints: roblox_editor_physics::client_joints::ClientJoints,
     client_sim: roblox_editor_physics::physics::client::ClientSim,
     client_touches: Vec<(Ref, Ref, bool)>,
+    client_summaries: Vec<roblox_editor_physics::solver::summary::ContactSummary>,
     game: game::GameState,
     spawns: u32,
     clock_started: bool,
@@ -1141,6 +1146,7 @@ pub struct PlaySession {
     /// part is simulated, so a LocalScript's clones (a pot lid and
     /// ingredients) touch on their client.
     client_touches: Vec<(Ref, Ref, bool)>,
+    client_summaries: Vec<roblox_editor_physics::solver::summary::ContactSummary>,
     /// Humanoid state transitions so far (shown in Output, read by the self-test).
     pub state_log: Vec<String>,
     /// Clicks, chat, tools, sounds and other in-game interaction.
@@ -1340,6 +1346,7 @@ impl PlaySession {
             server_joints: Default::default(),
             client_sim: Default::default(),
             client_touches: Vec::new(),
+            client_summaries: Vec::new(),
             state_log: Vec::new(),
             game: Default::default(),
             mouse_delta: glam::Vec2::ZERO,
@@ -1429,6 +1436,7 @@ impl PlaySession {
             client_joints: std::mem::replace(&mut self.client_joints, incoming.client_joints),
             client_sim: std::mem::replace(&mut self.client_sim, incoming.client_sim),
             client_touches: std::mem::replace(&mut self.client_touches, incoming.client_touches),
+            client_summaries: std::mem::replace(&mut self.client_summaries, incoming.client_summaries),
             game: std::mem::replace(&mut self.game, incoming.game),
             spawns: std::mem::replace(&mut self.spawns, incoming.spawns),
             clock_started: std::mem::replace(&mut self.clock_started, incoming.clock_started),
@@ -2845,6 +2853,7 @@ impl Game {
                 client_joints: Default::default(),
                 client_sim: Default::default(),
                 client_touches: Vec::new(),
+                client_summaries: Vec::new(),
                 game: Default::default(),
                 spawns: 0,
                 clock_started: false,
@@ -3343,6 +3352,7 @@ impl Game {
                 s.client_joints = Default::default();
                 s.client_sim = Default::default();
                 s.client_touches.clear();
+                s.client_summaries.clear();
                 s.game = Default::default();
                 s.spawns = 0;
                 s.mouse_delta = glam::Vec2::ZERO;
@@ -3391,6 +3401,7 @@ impl Game {
                     client_joints: Default::default(),
                     client_sim: Default::default(),
                     client_touches: Vec::new(),
+                    client_summaries: Vec::new(),
                     game: Default::default(),
                     spawns: 0,
                     clock_started: false,
@@ -3594,6 +3605,7 @@ impl Game {
                 s.client_joints = Default::default();
                 s.client_sim = Default::default();
                 s.client_touches.clear();
+                s.client_summaries.clear();
                 s.game = Default::default();
                 s.spawns = 0;
                 s.mouse_delta = glam::Vec2::ZERO;
@@ -8440,13 +8452,14 @@ impl Game {
         let PlayFrameInput { mode, dt, realtime, humanoids: hum_outs, sim_frames, earlier, .. } = input;
         let mut result = result;
         self.put_back_remote_characters();
-        if !earlier.moved.is_empty() || !earlier.touches.is_empty() || !earlier.fallen.is_empty() {
+        if !earlier.moved.is_empty() || !earlier.touches.is_empty() || !earlier.fallen.is_empty() || !earlier.summaries.is_empty() {
             // The frame's earlier simulation frames (play_fixed_sim.rs) first.
-            let StepResult { mut moved, mut touches, mut fallen } = earlier;
+            let StepResult { mut moved, mut touches, mut fallen, mut summaries } = earlier;
             moved.append(&mut result.moved);
             touches.append(&mut result.touches);
             fallen.append(&mut result.fallen);
-            result = StepResult { moved, touches, fallen };
+            summaries.append(&mut result.summaries);
+            result = StepResult { moved, touches, fallen, summaries };
         }
         let sc = roblox_editor_core::bench::scope("p3_physics_publish");
         let client_count = self.play.as_ref().map_or(0, |s| s.client_count);
@@ -8627,7 +8640,7 @@ impl Game {
         let run_service = self.doc.find_child(root, "RunService");
         let mut phase = ServerPhase {
             mode, dt, realtime, part_touches, client_only, velocities,
-            state_names, npc_events, hum_events, server_out: Default::default(), sim_frames,
+            state_names, npc_events, hum_events, summaries, server_out: Default::default(), sim_frames,
         };
         if let Some(s) = &mut self.play {
             match s.preview.side {
@@ -8640,6 +8653,10 @@ impl Game {
                     s.preview.client_humanoids.extend_from_slice(&phase.hum_events);
                     phase.hum_events.append(&mut s.preview.server_humanoids);
                     phase.npc_events.append(&mut s.preview.npcs);
+        let summaries = match self.play.as_mut() {
+            Some(s) if !result.summaries.is_empty() => s.route_summaries(&self.doc, result.summaries),
+            _ => Vec::new(),
+        };
                     phase.part_touches.append(&mut s.preview.to_client);
                     if let Some(g) = s.guest.as_mut() {
                         let own = s.character.as_ref().map(|c| (c.humanoid, &s.physics.hums.of_part));
@@ -8688,6 +8705,7 @@ impl Game {
                     w.realtime = realtime;
                 }
                 rt.step_tasks(dt as f64);
+                rt.fire_collision_summaries(&phase.summaries);
                 if let Some(rs) = run_service {
                     rt.fire_event_now_then_dispatch(rs, "Heartbeat", vec![Value::Number(dt as f64)]);
                 }
@@ -9273,6 +9291,7 @@ impl Game {
                     s.game.menu_open,
                 ),
                 None => Default::default(),
+        let client_summaries = self.play.as_mut().map(|s| std::mem::take(&mut s.client_summaries)).unwrap_or_default();
             };
         let touch_input = self.play.as_mut().map(|s| std::mem::take(&mut s.game.touch_input)).unwrap_or_default();
         let touch_mode = self.touch_mode();
@@ -9596,6 +9615,7 @@ impl Game {
                     };
                     if sc.active {
                         let s = cseat?;
+            rt.fire_collision_summaries(&client_summaries);
                         if d.class_of(s).as_deref() == Some("VehicleSeat") && cur == Some(chum) {
                             Some((cam, s))
                         } else {
@@ -10039,6 +10059,11 @@ impl Game {
     }
 
 
+                // (A pair both sides have is the shared physics', unless a
+                // guest's own assembly is in it.)
+                let (map, sim) = (&s.map, &s.client_sim);
+                let own = |r: &Ref| !map.c2s.contains_key(r) || sim.delegated(*r);
+                s.client_summaries.extend(out.summaries.into_iter().filter(|c| own(&c.part) || own(&c.other)));
     /// The harness chunks' environment, with `default_script(instance)`: is
     /// that script (and every script under it) one Play added, not the
     /// place's own? nil where Play adds none (`ScriptOrigin`).
@@ -10505,7 +10530,7 @@ impl Game {
         let srev = server.with_world(|w| w.touch_rev).unwrap_or(0);
         let clients = std::iter::once((s.client.as_ref(), s.other_doc.as_ref(), &s.map))
             .chain(s.client_slots.iter().flatten().map(|slot| (slot.side.as_ref(), slot.doc.as_ref(), &slot.map)));
-        let crev = clients.clone().filter_map(|(side, _, _)| side?.with_world(|w| w.touch_rev))
+        let crev = clients.filter_map(|(side, _, _)| side?.with_world(|w| w.touch_rev))
             .fold(0u64, u64::wrapping_add);
         if s.touch_seen == Some((srev, crev)) {
             return;
@@ -10526,6 +10551,10 @@ impl Game {
                     for &c in model.children() {
                         if d.dom.get_by_ref(c).is_some_and(|ci| doc::is_a(&ci.class, "BasePart")) {
                             insert(c);
+        s.sync_summary_parts();
+        let Some(server) = s.server.as_ref() else { return };
+        let clients = std::iter::once((s.client.as_ref(), s.other_doc.as_ref(), &s.map))
+            .chain(s.client_slots.iter().flatten().map(|slot| (slot.side.as_ref(), slot.doc.as_ref(), &slot.map)));
                         }
                     }
                 }

@@ -292,6 +292,7 @@ impl Game {
                 earlier.moved.extend(result.moved);
                 earlier.touches.extend(result.touches);
                 earlier.fallen.extend(result.fallen);
+                earlier.summaries.extend(result.summaries);
                 continue;
             }
             // Merge carried earlier-subframe transitions for each client.

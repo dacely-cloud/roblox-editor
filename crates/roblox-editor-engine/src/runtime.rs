@@ -625,6 +625,9 @@ side {
     pub touch_refs: rustc_hash::FxHashSet<Ref>,
     /// Bumped when `touch_refs` grows.
     pub touch_rev: u64,
+    /// Parts with a BindToCollisionSummaries subscription (a change bumps
+    /// `touch_rev` too).
+    pub summary_refs: rustc_hash::FxHashSet<Ref>,
     /// Something connected to (or waits on) game.ItemChanged: every
     /// property change then becomes a Changed fire and an ItemChanged
     /// (services' `on_fire`). Set on connect, recomputed once a frame
@@ -2384,6 +2387,7 @@ impl World {
             dyn_sigs: Default::default(),
             touch_refs: Default::default(),
             touch_rev: 0,
+            summary_refs: Default::default(),
             item_changed: false,
             class_watches: Vec::new(),
             abs_seen: HashMap::new(),
@@ -2584,6 +2588,9 @@ impl World {
             if let Some(ids) = &mut self.guest_touch_interest {
                 ids.push(r);
             }
+        }
+        if name == SUMMARY_SIGNAL && self.summary_refs.insert(r) {
+            self.touch_rev += 1;
         }
     }
 
@@ -4481,6 +4488,9 @@ pub fn take_class_events(lua: &Lua, id: usize) -> mlua::Result<Vec<(bool, Value)
     }
     Ok(out)
 }
+
+/// The signal BasePart:BindToCollisionSummaries connects to.
+pub(crate) const SUMMARY_SIGNAL: &str = "__CollisionSummaries";
 
 /// Whether `r` has a connection or a waiter on `event` (true when the
 /// signal tables are busy: then the fire is made and sorted out later).
@@ -16091,6 +16101,43 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
     }
 
     pub fn inst(&self, r: Ref) -> Value {
+    /// A frame's contact summaries, each part's to its subscriptions in one
+    /// call. A part nobody is subscribed to any more is no longer recorded.
+    pub fn fire_collision_summaries(&self, all: &[roblox_editor_physics::solver::summary::ContactSummary]) {
+        let mut parts: Vec<Ref> = Vec::new();
+        for c in all {
+            if !parts.contains(&c.part) {
+                parts.push(c.part);
+            }
+        }
+        for part in parts {
+            let heard = signals(&self.lua).is_ok_and(|s| s.conns.contains_key(&(part, ustr(SUMMARY_SIGNAL))));
+            if !heard {
+                if let Some(mut w) = self.world_mut() {
+                    w.summary_refs.remove(&part);
+                    w.touch_rev += 1;
+                }
+                continue;
+            }
+            let list = all.iter().filter(|c| c.part == part).map(|c| self.collision_summary(c)).collect::<mlua::Result<Vec<_>>>();
+            if let Ok(list) = list.and_then(|l| self.lua.create_sequence_from(l)) {
+                self.fire(part, SUMMARY_SIGNAL, vec![Value::Table(list)]);
+            }
+        }
+    }
+
+    fn collision_summary(&self, c: &roblox_editor_physics::solver::summary::ContactSummary) -> mlua::Result<Table> {
+        let t = self.lua.create_table_with_capacity(0, 7)?;
+        t.raw_set("Time", c.time)?;
+        t.raw_set("Part0", self.inst(c.part))?;
+        t.raw_set("Part1", self.inst(c.other))?;
+        t.raw_set("Point", LVector3(c.point).into_value())?;
+        t.raw_set("Normal", LVector3(c.normal).into_value())?;
+        t.raw_set("RelativeVelocity", LVector3(c.velocity).into_value())?;
+        t.raw_set("Area", c.area as f64)?;
+        Ok(t)
+    }
+
         inst_value(&self.lua, r).unwrap_or(Value::Nil)
     }
 

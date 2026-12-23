@@ -316,6 +316,8 @@ impl Physics {
 /// The client DataModel's simulation (built on first use).
 #[derive(Default)]
 pub struct ClientSim {
+    /// Its parts whose contacts a script reads (`Physics::set_summary_parts`).
+    summary_parts: rustc_hash::FxHashSet<Ref>,
     pub(super) physics: Option<Physics>,
     /// Replicated parts in the client world now (as fixed followers), with
     /// the frame each was last inside a client body's neighbourhood.
@@ -457,6 +459,13 @@ impl ClientSim {
         out
     }
 
+    pub fn set_summary_parts(&mut self, parts: rustc_hash::FxHashSet<Ref>) {
+        if let Some(p) = self.physics.as_mut() {
+            p.set_summary_parts(parts.clone());
+        }
+        self.summary_parts = parts;
+    }
+
     /// One client frame: syncs the client DataModel's changes, keeps the
     /// replicated parts near its own bodies in its world, and steps.
     /// `vel`: velocities client scripts set (they only reach the client's
@@ -561,6 +570,7 @@ impl ClientSim {
             p.fresh = Some(Vec::new());
             p.anchored_marks = Some(Vec::new());
             p.follower_eps = (FOLLOWER_EPS_POS, FOLLOWER_EPS_ROT);
+            p.set_summary_parts(self.summary_parts.clone());
             p
         });
         p.char_group = server.char_group.clone();
