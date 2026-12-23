@@ -7,7 +7,8 @@
 //!   attribute `Schema = "nexa.roblox.embedded.v1"`; `NexaAssets` also
 //!   `TextureTier`, the size a server builds textures at (default 1024).
 //! - One ModuleScript per asset, named by its decimal id: the place keeps
-//!   referring to `rbxassetid://<id>`. Its Source is
+//!   referring to `rbxassetid://<id>`, or to [`address`], which Studio can
+//!   read from its content folder as well. Its Source is
 //!   `return {"<base64>","<base64>",...}`; the pieces (at most 1,000,000
 //!   characters each) form one base64 string of a zstd frame holding the
 //!   payload. Attributes: `Kind` (mesh, image, sound), `Format`, `Bytes`
@@ -27,6 +28,7 @@
 //! resolves the store natively when a place loads ([`install`]) and then
 //! never runs those two scripts.
 
+pub mod address;
 pub mod block;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod pack;
@@ -168,6 +170,9 @@ pub fn install(dom: &WeakDom) -> usize {
         match asset_bytes(&entry) {
             Ok(bytes) => {
                 crate::studio_vfs::insert_rbx_asset(entry.id, Arc::new(bytes));
+                if let Some(sha256) = text(entry.module, "Sha256") {
+                    address::register(entry.id, sha256);
+                }
                 count += 1;
             }
             Err(e) => eprintln!("embedded asset {}: {e}", entry.id),
