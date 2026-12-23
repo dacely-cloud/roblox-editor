@@ -305,14 +305,41 @@ fn dot_side(j: &[f32], u: &[f32; 12], mut acc: Vec4) -> Vec4 {
     acc
 }
 
+/// A body's u; None for a static side (NONE lies beyond every body).
+#[inline(always)]
+fn body_row(u: &[[f32; 12]], body: u32) -> Option<&[f32; 12]> {
+    const { assert!(NONE == u32::MAX) };
+    u.get(body as usize)
+}
+
+/// λ within its bounds. Written out: `f64::max` and `f64::min` are calls into a
+/// maths library in WebAssembly, and this runs for every row of every sweep.
+#[inline(always)]
+fn within(x: f64, lo: f64, hi: f64) -> f64 {
+    let x = if x > lo { x } else { lo };
+    if x < hi { x } else { hi }
+}
+
+/// Ĵ = s·J, per lane.
+#[inline(always)]
+fn scaled(j: &[f32; 24], s: [f32; 2]) -> [f32; 24] {
+    let s = Vec4::new(s[0], s[1], s[0], s[1]);
+    let mut out = [0.0; 24];
+    for (o, j) in out.as_chunks_mut::<4>().0.iter_mut().zip(j.as_chunks::<4>().0) {
+        *o = (s * Vec4::from_array(*j)).to_array();
+    }
+    out
+}
+
 #[inline(always)]
 fn dot_lane(jh: &[f32; 24], u: &[[f32; 12]], pair: [u32; 2]) -> [f32; 2] {
     let mut s = Vec4::ZERO;
-    if pair[0] != NONE {
-        s = dot_side(&jh[..12], &u[pair[0] as usize], s);
+    let (a, b) = jh.split_at(12);
+    if let Some(u) = body_row(u, pair[0]) {
+        s = dot_side(a, u, s);
     }
-    if pair[1] != NONE {
-        s = dot_side(&jh[12..], &u[pair[1] as usize], s);
+    if let Some(u) = body_row(u, pair[1]) {
+        s = dot_side(b, u, s);
     }
     [s.x + s.z, s.y + s.w]
 }
@@ -321,10 +348,7 @@ fn dot_lane(jh: &[f32; 24], u: &[[f32; 12]], pair: [u32; 2]) -> [f32; 2] {
 fn add_lane(u: &mut [[f32; 12]], pair: [u32; 2], d: [f32; 2], w: &[f32; 24]) {
     let d = Vec4::new(d[0], d[1], d[0], d[1]);
     for side in 0..2 {
-        if pair[side] == NONE {
-            continue;
-        }
-        let us = &mut u[pair[side] as usize];
+        let Some(us) = u.get_mut(pair[side] as usize) else { continue };
         let (out, _) = us.as_chunks_mut::<4>();
         let w = w.as_chunks::<4>().0;
         for a in 0..3 {
@@ -335,15 +359,12 @@ fn add_lane(u: &mut [[f32; 12]], pair: [u32; 2], d: [f32; 2], w: &[f32; 24]) {
 
 /// The contact block's update (DUAL §3.3 step 5): u += Δn·W_0 + Δ1·W_1 + Δ2·W_2.
 #[inline(always)]
-fn add_block(u: &mut [[f32; 12]], pair: [u32; 2], d: &[[f32; 2]; 3], w: &[[f32; 24]]) {
+fn add_block(u: &mut [[f32; 12]], pair: [u32; 2], d: &[[f32; 2]; 3], w: &[[f32; 24]; 3]) {
     let d4 = |r: usize| Vec4::new(d[r][0], d[r][1], d[r][0], d[r][1]);
     let (d0, d1, d2) = (d4(0), d4(1), d4(2));
     let (w0, w1, w2) = (w[0].as_chunks::<4>().0, w[1].as_chunks::<4>().0, w[2].as_chunks::<4>().0);
     for side in 0..2 {
-        if pair[side] == NONE {
-            continue;
-        }
-        let us = &mut u[pair[side] as usize];
+        let Some(us) = u.get_mut(pair[side] as usize) else { continue };
         let (out, _) = us.as_chunks_mut::<4>();
         for a in 0..3 {
             let i = 3 * side + a;
@@ -604,9 +625,7 @@ impl DualBatch {
         self.jh.resize(self.j.len(), [0.0; 24]);
         for r in 0..self.j.len() {
             let s = [rcp(self.diag[r][0]) * self.omega[r][0], rcp(self.diag[r][1]) * self.omega[r][1]];
-            for k in 0..24 {
-                self.jh[r][k] = s[k & 1] * self.j[r][k];
-            }
+            self.jh[r] = scaled(&self.j[r], s);
             self.st[r][4] *= s[0] as f64;
             self.st[r][5] *= s[1] as f64;
         }
@@ -617,9 +636,7 @@ impl DualBatch {
         self.ldl.seps.resize(nl, [0.0; 2]);
         for r in 0..nl {
             let s = [rcp(self.ldl.diag[r][0] + self.ldl.eps[r][0]), rcp(self.ldl.diag[r][1] + self.ldl.eps[r][1])];
-            for k in 0..24 {
-                self.ldl.jh[r][k] = s[k & 1] * self.ldl.j[r][k];
-            }
+            self.ldl.jh[r] = scaled(&self.ldl.j[r], s);
             for l in 0..2 {
                 self.ldl.srhs[r][l] = s[l] as f64 * self.ldl.rhs[r][l] as f64;
                 self.ldl.seps[r][l] = s[l] as f64 * self.ldl.eps[r][l] as f64;
@@ -689,9 +706,7 @@ impl DualBatch {
             match ty {
                 ctype::CONTACT => self.contact_block(first, pair),
                 ctype::JOINT => {
-                    for r in first..first + rows as usize {
-                        self.box_row(r);
-                    }
+                    self.box_rows(first, rows as usize);
                 }
                 ctype::DOUBLE_VEL | ctype::TRIPLE_VEL => self.ball_block(first, rows as usize, pair),
                 _ => {
@@ -738,21 +753,24 @@ impl DualBatch {
         }
     }
 
-    /// Studio (DUAL §3.4), one box row, both lanes:
+    /// Studio (DUAL §3.4), box rows one after the other, both lanes of each:
     /// λ' = clamp(d·(rhs − Ĵ·u + λ), lo, hi); Δ = (f32)(λ' − λ); u += Δ·W.
     #[inline]
-    fn box_row(&mut self, r: usize) {
-        let p = self.pair[r];
-        let ju = dot_lane(&self.jh[r], &self.u, p);
-        let st = &mut self.st[r];
-        let mut dl = [0.0f32; 2];
-        for l in 0..2 {
-            let x = self.d[r][l] * (st[4 + l] - ju[l] as f64 + st[6 + l]);
-            let nl = x.max(st[l]).min(st[2 + l]);
-            dl[l] = (nl - st[6 + l]) as f32;
-            st[6 + l] = nl;
+    fn box_rows(&mut self, first: usize, n: usize) {
+        let rows = first..first + n;
+        let u = &mut self.u[..];
+        let state = self.st[rows.clone()].iter_mut().zip(&self.d[rows.clone()]);
+        let shape = self.pair[rows.clone()].iter().zip(&self.jh[rows.clone()]).zip(&self.w[rows]);
+        for ((st, d), ((&p, jh), w)) in state.zip(shape) {
+            let ju = dot_lane(jh, u, p);
+            let mut dl = [0.0f32; 2];
+            for l in 0..2 {
+                let nl = within(d[l] * (st[4 + l] - ju[l] as f64 + st[6 + l]), st[l], st[2 + l]);
+                dl[l] = (nl - st[6 + l]) as f32;
+                st[6 + l] = nl;
+            }
+            add_lane(u, p, dl, w);
         }
-        add_lane(&mut self.u, p, dl, &self.w[r]);
     }
 
     /// Studio (DUAL §3.3, DUALROWS §3): one contact connector, rows n, t1, t2
@@ -760,40 +778,43 @@ impl DualBatch {
     /// λn'·[lo, hi] from this sweep's λn'.
     #[inline]
     fn contact_block(&mut self, r0: usize, p: [u32; 2]) {
-        let j0 = dot_lane(&self.jh[r0], &self.u, p);
-        let j1 = dot_lane(&self.jh[r0 + 1], &self.u, p);
-        let j2 = dot_lane(&self.jh[r0 + 2], &self.u, p);
+        let (Some(jh), Some(w)) = (self.jh[r0..].first_chunk::<3>(), self.w[r0..].first_chunk::<3>()) else { return };
+        let Some([s0, s1, s2]) = self.st[r0..].first_chunk_mut::<3>() else { return };
+        let j0 = dot_lane(&jh[0], &self.u, p);
+        let j1 = dot_lane(&jh[1], &self.u, p);
+        let j2 = dot_lane(&jh[2], &self.u, p);
         let mut dl = [[0.0f32; 2]; 3];
         for l in 0..2 {
-            let d = self.st[r0][l];
-            let s0 = &mut self.st[r0];
-            let n = (d * (s0[4 + l] - j0[l] as f64 + s0[6 + l])).max(0.0);
+            let d = s0[l];
+            let x = d * (s0[4 + l] - j0[l] as f64 + s0[6 + l]);
+            let n = if x > 0.0 { x } else { 0.0 };
             dl[0][l] = (n - s0[6 + l]) as f32;
             s0[6 + l] = n;
-            for (k, jk) in [(1usize, j1), (2, j2)] {
-                let s = &mut self.st[r0 + k];
+            for (k, s, jk) in [(1usize, &mut *s1, j1), (2, &mut *s2, j2)] {
                 let x = d * (s[4 + l] - jk[l] as f64 + s[6 + l]);
-                let nl = x.max(n * s[l]).min(n * s[2 + l]);
+                let nl = within(x, n * s[l], n * s[2 + l]);
                 dl[k][l] = (nl - s[6 + l]) as f32;
                 s[6 + l] = nl;
             }
         }
-        add_block(&mut self.u, p, &dl, &self.w[r0..r0 + 3]);
+        add_block(&mut self.u, p, &dl, w);
     }
 
     /// Studio (DUAL §4.2): bilateral rows, unclamped GS on (JM⁻¹Jᵀ + ε)λ = rhs:
     /// δ = s·rhs − (s·ε)·λ − Ĵ·u; λ += δ; u += (f32)δ·W.
     fn bilateral_sweep(&mut self) {
-        for r in 0..self.ldl.len() {
-            let p = self.ldl.pair[r];
-            let ju = dot_lane(&self.ldl.jh[r], &self.u, p);
+        let LdlSet { pair, jh, w, srhs, seps, lambda, .. } = &mut self.ldl;
+        let u = &mut self.u[..];
+        let state = lambda.iter_mut().zip(srhs.iter().zip(seps.iter()));
+        for ((lambda, (rhs, eps)), ((&p, jh), w)) in state.zip(pair.iter().zip(jh.iter()).zip(w.iter())) {
+            let ju = dot_lane(jh, u, p);
             let mut dl = [0.0f32; 2];
             for l in 0..2 {
-                let d = self.ldl.srhs[r][l] - self.ldl.seps[r][l] * self.ldl.lambda[r][l] - ju[l] as f64;
-                self.ldl.lambda[r][l] += d;
+                let d = rhs[l] - eps[l] * lambda[l] - ju[l] as f64;
+                lambda[l] += d;
                 dl[l] = d as f32;
             }
-            add_lane(&mut self.u, p, dl, &self.ldl.w[r]);
+            add_lane(u, p, dl, w);
         }
     }
 
