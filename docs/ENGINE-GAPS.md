@@ -517,8 +517,7 @@ Early Access). Still open:
 - **MaterialVariant textures** pack at 1024² (`matpack` LAYER_SIZE) where
   4K ColorMaps load at 4096 on desktop (devforum 4316229).
 - **Release notes 749 to 751, renderer side, not done**:
-  ColorCorrectionEffect.ColorLutContent (its layout is not public), automatic
-  resolution scaling by device memory, fewer ambient-occlusion creases near
+  automatic resolution scaling by device memory, fewer ambient-occlusion creases near
   the camera, narrow spot and surface light banding at half precision (750);
   MaterialService:SetUse2022Materials (in the current API dump).
 
@@ -702,8 +701,8 @@ Closed with it:
   their instance like any other: saved in both file formats, cloned,
   replicated, with their published defaults (`newer_api.rs`,
   `tools/api-defaults.json`).
-- **ColorCorrectionEffect.ColorLutContent** stays without effect: Roblox does
-  not document how the image lays out its colours.
+- **Lighting.LightAttenuationMode** stays without effect: release notes 748 name
+  it, but neither its curve nor a date is published.
 
 Members that are kept without effect are listed in `no_effect.rs`: the first
 use in a game script says so in Output, as does an unknown callback. Take a

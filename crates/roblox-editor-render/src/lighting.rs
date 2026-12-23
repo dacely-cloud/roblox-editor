@@ -172,6 +172,9 @@ pub struct Effects {
     /// `None` when no enabled `BloomEffect` exists (falls back to Studio default Neon glow).
     pub bloom: Option<(f32, f32, f32)>,
     pub cc: Option<(f32, f32, f32, Vec3)>,
+    /// `ColorLutContent` (`register_lut_uri`) and `ColorLutIntensity` of the last enabled
+    /// `ColorCorrectionEffect` that has one.
+    pub lut: Option<(u32, f32)>,
     pub blur: f32,
     pub dof: Option<[f32; 4]>,
     pub sun_rays: Option<(f32, f32)>,
@@ -235,6 +238,9 @@ pub fn effects(d: &Document, cam_obj: Option<Ref>) -> Effects {
                         s + num("Saturation", 0.0),
                         t * tint,
                     ));
+                    if let Some(uri) = roblox_editor_core::doc::content_string(d.prop(c, "ColorLutContent")) {
+                        e.lut = Some((register_lut_uri(&uri), num("ColorLutIntensity", 1.0).clamp(0.0, 1.0)));
+                    }
                 }
                 "BlurEffect" => e.blur = e.blur.max(num("Size", 24.0).max(0.0)),
                 // Studio: SunRays Intensity sums, Spread takes max.
@@ -804,6 +810,8 @@ pub fn globals(
         cc_contrast: ccc,
         cc_saturation: ccs,
         cc_tint: cct.to_array(),
+        lut_token: fx.lut.as_ref().filter(|_| !raw_debug).map_or(0, |(token, _)| *token),
+        lut_intensity: fx.lut.as_ref().map_or(0.0, |(_, i)| *i),
         sun_rays_enabled: fx.sun_rays.is_some() && !raw_debug,
         sun_rays_intensity: sr_intensity,
         sun_rays_spread: sr_spread,
@@ -1343,6 +1351,36 @@ pub(crate) fn register_sun_texture_uri(uri: &str) -> u32 {
     }
     table.push(uri.to_string());
     table.len() as u32
+}
+
+/// The lookup textures in use: what names each without its generation (an
+/// EditableImage gets a new id with each edit), its present id and token.
+static LUT_URIS: std::sync::Mutex<(u32, Vec<(String, String, u32)>)> = std::sync::Mutex::new((0, Vec::new()));
+
+fn register_lut_uri(uri: &str) -> u32 {
+    let key = roblox_editor_core::editable_source::strip_generations(uri).unwrap_or_else(|| uri.to_string());
+    let mut table = LUT_URIS.lock().unwrap_or_else(|e| e.into_inner());
+    let (last, entries) = &mut *table;
+    match entries.iter_mut().find(|(k, _, _)| *k == key) {
+        Some((_, now, token)) if now == uri => *token,
+        Some((_, now, token)) => {
+            *last += 1;
+            uri.clone_into(now);
+            *token = *last;
+            *last
+        }
+        None => {
+            *last += 1;
+            entries.push((key, uri.to_string(), *last));
+            *last
+        }
+    }
+}
+
+/// The id behind a `PostFxParams::lut_token`.
+pub(crate) fn lut_uri(token: u32) -> Option<String> {
+    let table = LUT_URIS.lock().unwrap_or_else(|e| e.into_inner());
+    table.1.iter().find(|(_, _, t)| *t == token).map(|(_, uri, _)| uri.clone())
 }
 
 /// Resolves a token returned by [`register_sun_texture_uri`] back to its URI.

@@ -20,7 +20,6 @@ const PROPERTIES: &[(&str, &[&str])] = &[
     ("AudioTextToSpeech", &["VoiceId"]),
     ("BodyPartDescription", &["HeadShape"]),
     ("Camera", &["VRTiltAndRollEnabled"]),
-    ("ColorCorrectionEffect", &["ColorLutContent", "ColorLutIntensity"]),
     ("DragDetector", &["VRSwitchKeyCode"]),
     ("FloorWire", &["CycleOffset", "StudsBetweenTextures", "Texture", "TextureSize", "Velocity"]),
     ("GroundController", &["AccelerationLean"]),

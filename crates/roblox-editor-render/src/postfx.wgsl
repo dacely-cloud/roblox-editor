@@ -32,7 +32,7 @@ struct PostFxUniform {
     sun1: vec4<f32>,
     // sun2: (sun_color.r, sun_color.g, sun_color.b, taps_count)
     sun2: vec4<f32>,
-    // sun3: (inv_proj_x, inv_proj_y, 0, 0)
+    // sun3: (inv_proj_x, inv_proj_y, ColorLutIntensity or 0 without a lookup texture, 0)
     sun3: vec4<f32>,
     // extra: pass-specific parameters
     extra: vec4<f32>,
@@ -42,6 +42,7 @@ struct PostFxUniform {
 @group(0) @binding(1) var samp_lin: sampler;
 @group(0) @binding(2) var samp_near: sampler;
 @group(0) @binding(3) var samp_repeat_near: sampler;
+@group(0) @binding(4) var color_lut: texture_2d<f32>;
 
 @group(1) @binding(0) var tex0: texture_2d<f32>;
 @group(1) @binding(1) var tex1: texture_2d<f32>;
@@ -619,5 +620,18 @@ fn fs_image_process(in: PostOut) -> @location(0) vec4<f32> {
         dot(tm, u.cc_g.xyz) + u.cc_g.w,
         dot(tm, u.cc_b.xyz) + u.cc_b.w,
     );
-    return vec4<f32>(clamp(cc, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+    let graded = clamp(cc, vec3<f32>(0.0), vec3<f32>(1.0));
+    if (u.sun3.z <= 0.0) { return vec4<f32>(graded, 1.0); }
+    return vec4<f32>(mix(graded, look_up(graded), u.sun3.z), 1.0);
+}
+
+// ColorCorrectionEffect.ColorLutContent: 32 tiles of 32×32 side by side, red to
+// the right and green down within a tile, blue from tile to tile.
+fn look_up(c: vec3<f32>) -> vec3<f32> {
+    let blue = c.b * 31.0;
+    let tile = min(floor(blue), 30.0);
+    let uv = vec2<f32>((c.r * 31.0 + 0.5) / 1024.0, (c.g * 31.0 + 0.5) / 32.0);
+    let near = textureSampleLevel(color_lut, samp_lin, uv + vec2<f32>(tile / 32.0, 0.0), 0.0).rgb;
+    let far = textureSampleLevel(color_lut, samp_lin, uv + vec2<f32>((tile + 1.0) / 32.0, 0.0), 0.0).rgb;
+    return mix(near, far, blue - tile);
 }
