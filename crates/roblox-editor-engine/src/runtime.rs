@@ -8489,7 +8489,7 @@ fn newindex_routed(
                 "Unable to assign property ClassName. Property is read only",
             ))
         }
-        "OnInvoke" | "OnServerInvoke" | "OnClientInvoke" => {
+        "OnInvoke" | "OnServerInvoke" | "OnClientInvoke" | "OnClose" => {
             return set_callback(lua, r, key, value)
         }
         // Script.Enabled is Disabled turned round: places save Disabled, and
@@ -18328,6 +18328,17 @@ pub fn begin_close(lua: &Lua, reason: &str) -> mlua::Result<()> {
         w.closing = true;
         std::mem::take(&mut w.close_callbacks)
     };
+    // (deprecated: one callback, called without a reason)
+    let on_close = {
+        let game = world(lua)?.d().dom.root_ref();
+        cache(lua)?.callbacks.get(&(game, "OnClose".to_string())).cloned()
+    };
+    if let Some((f, ident, _)) = on_close {
+        let th = domains::assets_cloud::scene::create_thread(lua, f)?;
+        security::set(&th, ident);
+        world(lua)?.close_threads.push(th.clone());
+        resume(lua, &th, vec![]);
+    }
     let reason: Value = lua
         .load(format!("return Enum.CloseReason.{reason}"))
         .set_name("=roblox_editor.close")
@@ -25500,7 +25511,11 @@ mod weld_offset_tests {
                     task.wait(0.25)
                     print('close saved')
                     print('rebind', pcall(game.BindToClose, game, function() end))
-                end)"
+                end)
+                game.OnClose = function(...)
+                    task.wait(0.1)
+                    print('old close', select('#', ...))
+                end"
                 .to_string(),
             ),
         );
@@ -25521,6 +25536,7 @@ mod weld_offset_tests {
         let has = |p: &str| out.iter().any(|l| l.starts_with(p));
         assert!(has("close begins Enum.CloseReason.DeveloperShutdown"), "{out:?}");
         assert!(has("close saved"), "{out:?}");
+        assert!(has("old close 0"), "{out:?}");
         assert!(has("rebind false BindToClose failed because the model is already being closed."), "{out:?}");
     }
 

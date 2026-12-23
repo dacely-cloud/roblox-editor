@@ -25,6 +25,7 @@ pub const REAL_CALLBACKS: &[&str] = &[
     "OnInvoke",
     "OnServerInvoke",
     "OnClientInvoke",
+    "OnClose",
     "ProcessReceipt",
     "OnIncomingMessage",
     "ShouldDeliverCallback",
