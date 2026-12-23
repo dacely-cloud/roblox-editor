@@ -608,6 +608,46 @@ Closed with it:
 - **RaycastParams.Margin / SizeGradient** in every cast, against parts,
   collision pieces and terrain. The text of the size error of a ray's margin
   is an estimate (the Shapecast one).
+- **Player.RespawnLocation**: the player spawns there while it is an enabled
+  SpawnLocation in Workspace, Neutral or of the player's TeamColor.
+- **SerializationService:SerializeValue / DeserializeValue** for every
+  documented type and limit. The bytes are this engine's own (Roblox does not
+  publish its format), so a buffer made in Roblox is refused here and the
+  other way round. The error texts are estimates.
+- **EditableImage** draws with the blend modes Darken to Difference and with
+  ImageAlphaType in every call (released 2026-12-03). SoftLight's curve and
+  the rounding of the seven modes are estimates.
+- **BasePart:BindToCollisionSummaries**: one summary a contact patch and
+  world tick, in one call a frame, on the side that owns the collision. The
+  text of the error for a part outside Workspace is an estimate, as is the
+  angle by which terrain contacts are split into patches.
+- **RunService:BindToSimulationParallel / BindToAnimationParallel**: the
+  serial bindings run first, then each Actor's parallel ones by priority, in
+  the same simulation frame. The error for a script outside an Actor has
+  ConnectParallel's words (an estimate).
+- **GeometryService:SplitApartAsync** for unions, intersections and
+  MeshParts. A MeshPart's pieces lose its texture coordinates, as those of
+  FragmentAsync do, and the pieces carry no history for Separate. The error
+  for other classes is an estimate.
+- **InstanceHandle:Wait**, and handles that name an instance the other side
+  does not have yet, in remotes and attributes. A copy that streaming took
+  out but that a script still holds is still found by Get.
+- **FluidForceSensor:EvaluateAsync** reports the whole assembly's force and
+  torque and its centre of pressure.
+- **ParticleEmitter's Detail, Warp and AlphaErosion** (a Studio beta). Roblox
+  publishes no shader: the erosion curve, the detail lying over the image by
+  its own alpha, and scrolling along the particle's own axes are estimates.
+  ParticleEmitter2D keeps them without effect.
+- **Members newer than the bundled reflection database** are properties of
+  their instance like any other: saved in both file formats, cloned,
+  replicated, with their published defaults (`newer_api.rs`,
+  `tools/api-defaults.json`).
+- **ColorCorrectionEffect.ColorLutContent** stays without effect: Roblox does
+  not document how the image lays out its colours.
+
+Members that are kept without effect are listed in `no_effect.rs`: the first
+use in a game script says so in Output, as does an unknown callback. Take a
+member off the list with the change that makes it work.
 
 What 0.750 changes against the 0.747 REE captures (not gaps: the dump is
 what users run): WrapLayer.RotateScaleDeformationMap /

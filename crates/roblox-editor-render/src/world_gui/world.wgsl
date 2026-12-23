@@ -60,6 +60,10 @@ struct Glass { x: vec4<f32>, y: vec4<f32>, z: vec4<f32>, pos: vec4<f32> };
 @group(0) @binding(7) var<storage, read> glass_idx: array<u32>;
 @group(1) @binding(0) var tex: texture_2d<f32>;
 @group(1) @binding(1) var samp: sampler;
+@group(2) @binding(0) var detail_tex: texture_2d<f32>;
+@group(2) @binding(1) var detail_samp: sampler;
+@group(3) @binding(0) var warp_tex: texture_2d<f32>;
+@group(3) @binding(1) var warp_samp: sampler;
 // SurfaceGuis' placements this frame (SurfacePlace), by slot.
 struct Place { clip: array<vec4<f32>, 3>, rel: array<vec4<f32>, 3> };
 @group(0) @binding(8) var<storage, read> places: array<Place>;
@@ -371,6 +375,10 @@ struct ParticleIn {
 // centre FX_LIGHT_TOWARD_CAMERA toward the camera (ParticleLightingVS).
 @vertex
 fn vs_particle(v: ParticleIn, @builtin(vertex_index) vi: u32) -> VOut {
+    return particle_corner(v, vi);
+}
+
+fn particle_corner(v: ParticleIn, vi: u32) -> VOut {
     var o: VOut;
     var corners = array<u32, 6>(0u, 1u, 2u, 0u, 2u, 3u);
     let k = corners[vi];
@@ -411,6 +419,69 @@ fn vs_particle(v: ParticleIn, @builtin(vertex_index) vi: u32) -> VOut {
         o.light = vec3<f32>(v.look.x);
     }
     fx_checked(&o, o.light * t, v.check);
+    return o;
+}
+
+// A particle with a Detail or Warp texture or Alpha Erosion: FxParticle, its
+// first fields in pairs to stay within 16 attributes, and FxLayer.
+struct LayeredIn {
+    @location(0) centre_zoffset: vec4<f32>,
+    @location(1) e1_soft: vec4<f32>,
+    @location(2) e2_blend: vec4<f32>,
+    @location(3) uv01: vec4<f32>,
+    @location(4) cell: vec2<f32>,
+    @location(5) color: vec4<f32>,
+    @location(6) look: vec4<f32>,
+    @location(7) check: vec3<f32>,
+    @location(8) glass: vec2<u32>,
+    @location(9) detail: vec4<f32>,
+    @location(10) warp: vec4<f32>,
+    @location(11) offset: vec4<f32>,
+    @location(12) amount: vec4<f32>,
+};
+
+struct LayeredOut {
+    @builtin(position) pos: vec4<f32>,
+    // The place on the quad, and there the detail's and the warp's.
+    @location(0) at: vec2<f32>,
+    @location(1) layers: vec4<f32>,
+    @location(2) color: vec4<f32>,
+    // rgb the light, w the clip w.
+    @location(3) light: vec4<f32>,
+    @location(4) dist: f32,
+    @location(5) @interpolate(flat) uv01: vec4<f32>,
+    @location(6) @interpolate(flat) cell: vec2<f32>,
+    // alpha_mul, blend, soft
+    @location(7) @interpolate(flat) mode: vec4<f32>,
+    @location(8) @interpolate(flat) amount: vec4<f32>,
+};
+
+@vertex
+fn vs_layered(v: LayeredIn, @builtin(vertex_index) vi: u32) -> LayeredOut {
+    var p: ParticleIn;
+    p.centre = v.centre_zoffset.xyz;
+    p.zoffset = v.centre_zoffset.w;
+    p.e1 = v.e1_soft.xyz;
+    p.soft = v.e1_soft.w;
+    p.e2 = v.e2_blend.xyz;
+    p.blend = v.e2_blend.w;
+    p.cell = vec2<f32>(1.0);
+    p.color = v.color;
+    p.look = v.look;
+    p.check = v.check;
+    p.glass = v.glass;
+    let c = particle_corner(p, vi);
+    var o: LayeredOut;
+    o.pos = c.pos;
+    o.at = c.uv;
+    o.layers = vec4<f32>(dot(v.detail.xy, c.uv), dot(v.detail.zw, c.uv), dot(v.warp.xy, c.uv), dot(v.warp.zw, c.uv)) + v.offset;
+    o.color = c.color;
+    o.light = vec4<f32>(c.light, c.vw);
+    o.dist = c.dist;
+    o.uv01 = v.uv01;
+    o.cell = v.cell;
+    o.mode = vec4<f32>(c.alpha_mul, c.blend, c.soft);
+    o.amount = v.amount;
     return o;
 }
 
@@ -686,7 +757,11 @@ fn fs_fx_particle(in: VOut) -> @location(0) vec4<f32> {
     if (in.blend > 0.0) {
         f1 = textureSampleGrad(tex, samp, in.uv2, dx, dy);
     }
-    let tex_a = mix(f0.a, f1.a, in.blend);
+    return particle_pixel(in, mix(f0.rgb * f0.a, f1.rgb * f1.a, in.blend), mix(f0.a, f1.a, in.blend));
+}
+
+// A particle's pixel from its image: `image` premultiplied, `tex_a` its alpha.
+fn particle_pixel(in: VOut, image: vec3<f32>, tex_a: f32) -> vec4<f32> {
     var v_a = in.color.a * in.dist;
     if (v_a * tex_a <= 1e-4) {
         discard;
@@ -700,10 +775,42 @@ fn fs_fx_particle(in: VOut) -> @location(0) vec4<f32> {
         let pd = min(in.vw - in.soft.y, SOFT_DEPTH_MAX - 1.0 / in.soft.x);
         v_a *= clamp(abs(sd - pd) * in.soft.x, 0.0, 1.0);
     }
-    let c = mix(f0.rgb * f0.a, f1.rgb * f1.a, in.blend) * in.color.rgb;
+    let c = image * in.color.rgb;
     let lin = c * c * in.light;
     let enc = sqrt(clamp(max(lin, vec3<f32>(0.0)) * tone.fog_rgb.w, vec3<f32>(0.0), vec3<f32>(1.0)));
     return vec4<f32>(enc * v_a, v_a * tex_a * in.alpha_mul);
+}
+
+// The beta "Detail & Warp" particle (t/5016333; Roblox publishes no shader).
+// The warp texture's red and green, 0.5 for none, move the places the image
+// and the detail are read at. Erosion takes the image's low alpha away first
+// (an estimate of its curve). The detail lies over the image by its own
+// alpha (an estimate) and leaves the particle's alpha alone (documented).
+@fragment
+fn fs_fx_layered(in: LayeredOut) -> @location(0) vec4<f32> {
+    let dx = dpdx(in.at) * in.cell;
+    let dy = dpdy(in.at) * in.cell;
+    let warp = (textureSample(warp_tex, warp_samp, in.layers.zw).rg * 255.0 - 128.0) / 127.0 * FX_WARP_UV;
+    let detail = textureSample(detail_tex, detail_samp, in.layers.xy + warp * in.amount.y);
+    // (kept to the flipbook's cell)
+    let at = clamp(in.at + warp * in.amount.x, vec2<f32>(0.0), vec2<f32>(1.0)) * in.cell;
+    let f0 = textureSampleGrad(tex, samp, in.uv01.xy + at, dx, dy);
+    let f1 = textureSampleGrad(tex, samp, in.uv01.zw + at, dx, dy);
+    let blend = in.mode.y;
+    let tex_a = mix(f0.a, f1.a, blend);
+    var image = mix(f0.rgb * f0.a, f1.rgb * f1.a, blend) / max(tex_a, 1e-4);
+    image = mix(image, detail.rgb, detail.a * in.amount.w);
+    let erosion = in.amount.z;
+    let left = select(clamp((tex_a - erosion) / max(1.0 - erosion, 1e-4), 0.0, 1.0), 0.0, erosion >= 1.0);
+    var p: VOut;
+    p.pos = in.pos;
+    p.color = in.color;
+    p.light = in.light.rgb;
+    p.vw = in.light.w;
+    p.dist = in.dist;
+    p.alpha_mul = in.mode.x;
+    p.soft = in.mode.zw;
+    return particle_pixel(p, image * left, left);
 }
 
 // Studio's ParticleCurveCrazySparklesFS (Sparkles): straight RGBA sparkles_main.dds

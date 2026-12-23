@@ -797,6 +797,7 @@ pub const FX_GLASS_MIN_ALPHA: f32 = 0.02; // see-through parts more opaque than 
 pub const FX_PARTICLES_MAX: usize = 100_000; // particles drawn per frame (CPU guard, nearest emitters first); Village fields alone need ~45,000
 pub const FX_MIN_PIXELS: f32 = 0.35; // a particle narrower than this on screen is skipped (it can't cover a pixel centre: the pass has no MSAA)
 pub const FX_PARTICLE_HALF_SIZE: f32 = 1.0; // a particle quad's half-width per stud of Size: Size is its radius (measured: effects place, a Size 4 SquareParticle is 71 px wide in Studio, 35 px with Size as the full width)
+pub const FX_WARP_UV: f32 = 0.1; // how far a warp texture of full red or green moves a particle's image at strength 1, in UVs (t/5016333)
 pub const FX_BEAM_MAX_SEGMENTS: i32 = 1000; // Beam.Segments is clamped to 1..1000 (Roblox's documented range)
 pub const FX_SORT_BIAS: f32 = -0.1; // Studio 0.750 offsets effect sort depth toward the camera, in studs
 pub const FX_DT_MAX: f32 = 0.1; // simulation step cap per frame (s): a hitch doesn't fling particles

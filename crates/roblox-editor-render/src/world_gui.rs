@@ -114,6 +114,20 @@ pub struct FxParticle {
     pub glass: [u32; 2],
 }
 
+/// What a particle with a Detail or Warp texture or Alpha Erosion has more.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct FxLayer {
+    /// From a place on the quad to one in the Detail's and in the Warp's
+    /// texture: two rows each, and both offsets.
+    pub detail: [f32; 4],
+    pub warp: [f32; 4],
+    pub offset: [f32; 4],
+    /// How far the warp moves the image and the detail, the erosion, and 1
+    /// with a detail.
+    pub amount: [f32; 4],
+}
+
 /// A see-through part effects behind it are dimmed by (effects::Glass):
 /// its rotation's columns with the half size in w, and its position with
 /// the opacity in w.
@@ -138,6 +152,9 @@ pub enum FxKind {
     CurveAdd,
     CurveCrazy,
     CurveModulate,
+    /// A ParticleEmitter with extra textures: its first in `FxFrame::layers`,
+    /// and its Detail and Warp texture (none: still loading, or off).
+    Layered(u32, [Option<egui::TextureId>; 2]),
 }
 
 /// One draw of effects, far to near: a texture and a range of `FxFrame`'s
@@ -174,6 +191,8 @@ pub struct FxFrame {
     pub lit_beams: bool,
     pub indices: Vec<u32>,
     pub particles: Vec<FxParticle>,
+    /// Of the particles of `FxKind::Layered` draws, in their order.
+    pub layers: Vec<FxLayer>,
     /// Source effect `Ref` for each entry in `particles` (1:1 when populated by `Effects::frame`).
     pub particle_sources: Vec<rbx_dom_weak::types::Ref>,
     /// Source effect `Ref` and `(start_index, end_index)` into `indices` for each drawn strip.
@@ -194,6 +213,7 @@ impl FxFrame {
         self.lit_beams = false;
         self.indices.clear();
         self.particles.clear();
+        self.layers.clear();
         self.particle_sources.clear();
         self.strip_sources.clear();
     }
@@ -215,6 +235,15 @@ impl FxFrame {
         let start = self.particles.len() as u32;
         self.particles.extend_from_slice(particles);
         self.join(FxDraw { depth: self.sort_depth, texture, wrap: false, kind: FxKind::Particles, start, end: self.particles.len() as u32 });
+    }
+
+    /// Appends particles with their extra textures, `layers` one for each.
+    pub fn push_layered(&mut self, texture: egui::TextureId, maps: [Option<egui::TextureId>; 2], particles: &[FxParticle], layers: &[FxLayer]) {
+        let start = self.particles.len() as u32;
+        let kind = FxKind::Layered(self.layers.len() as u32, maps);
+        self.particles.extend_from_slice(particles);
+        self.layers.extend_from_slice(layers);
+        self.join(FxDraw { depth: self.sort_depth, texture, wrap: false, kind, start, end: self.particles.len() as u32 });
     }
 
     /// Appends legacy Sparkles particles (ParticleCurveCrazySparklesFS).
@@ -672,6 +701,7 @@ pub struct WorldGuiPass {
     strip_pipeline: wgpu::RenderPipeline,
     particle_pipeline: wgpu::RenderPipeline,
     sparkles_pipeline: wgpu::RenderPipeline,
+    layered_pipeline: wgpu::RenderPipeline,
     curve_add_pipeline: wgpu::RenderPipeline,
     curve_crazy_pipeline: wgpu::RenderPipeline,
     curve_modulate_pipeline: wgpu::RenderPipeline,
@@ -689,7 +719,7 @@ pub struct WorldGuiPass {
     storage_buffers: bool,
     /// Vertex / index buffers kept from frame to frame, grown as needed
     /// (Studio's particle buffer is one 4 MB dynamic vertex buffer).
-    bufs: [Option<wgpu::Buffer>; 5],
+    bufs: [Option<wgpu::Buffer>; 6],
     previous_fx: FxUploads,
     /// The glass and its lists (FxFrame::glass / glass_idx), never empty.
     glass: [Option<wgpu::Buffer>; 2],
@@ -706,6 +736,8 @@ pub struct WorldGuiPass {
     scratch_vertices: Vec<GuiVertex>,
     scratch_indices: Vec<u32>,
     scratch_draws: Vec<(Kind, wgpu::BindGroup, u32, u32, u32)>,
+    /// The Detail and Warp textures of `Kind::Layered` draws.
+    scratch_maps: Vec<[wgpu::BindGroup; 2]>,
 }
 
 /// Studio's R10G10B10A2 sqrt-encoded scene target
@@ -762,6 +794,8 @@ enum Kind {
     CurveAdd,
     CurveCrazy,
     CurveModulate,
+    /// Its first in `FxFrame::layers`, and its `scratch_maps`.
+    Layered(u32, u32),
     Surface,
 }
 
@@ -776,6 +810,7 @@ struct FxUploads {
     vertices: Vec<u8>,
     indices: Vec<u8>,
     particles: Vec<u8>,
+    layers: Vec<u8>,
 }
 
 fn changed(previous: &mut Vec<u8>, bytes: &[u8], limit: usize) -> bool {
@@ -827,7 +862,7 @@ fn stage(
 fn fx_constants() -> String {
     let w = egui::epaint::WHITE_UV;
     format!(
-        "const FX_VOXEL: f32 = {:?};\nconst FX_GRID_BORDER: f32 = {:?};\nconst FX_LOCAL_REACH: f32 = {:?};\nconst FX_LOCAL_SLOPE: f32 = {:?};\nconst FX_LIGHT_INTENSITY: f32 = {:?};\nconst FX_LIGHT_CAP: f32 = {:?};\nconst FX_LIGHT_TOWARD_CAMERA: f32 = {:?};\nconst FX_WHITE_UV = vec2<f32>({:?}, {:?});\n",
+        "const FX_VOXEL: f32 = {:?};\nconst FX_GRID_BORDER: f32 = {:?};\nconst FX_LOCAL_REACH: f32 = {:?};\nconst FX_LOCAL_SLOPE: f32 = {:?};\nconst FX_LIGHT_INTENSITY: f32 = {:?};\nconst FX_LIGHT_CAP: f32 = {:?};\nconst FX_LIGHT_TOWARD_CAMERA: f32 = {:?};\nconst FX_WARP_UV: f32 = {:?};\nconst FX_WHITE_UV = vec2<f32>({:?}, {:?});\n",
         roblox_editor_core::terrain::VOXEL,
         roblox_editor_core::mech::LIGHTGRID_BORDER,
         roblox_editor_core::mech::FX_LOCAL_REACH,
@@ -835,6 +870,7 @@ fn fx_constants() -> String {
         roblox_editor_core::mech::LIGHT_INTENSITY,
         roblox_editor_core::mech::FX_LIGHT_CAP,
         roblox_editor_core::mech::FX_LIGHT_TOWARD_CAMERA,
+        roblox_editor_core::mech::FX_WARP_UV,
         w.x,
         w.y,
     )
