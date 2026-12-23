@@ -5502,6 +5502,8 @@ pub struct Renderer {
     world_gui: [Option<crate::world_gui::WorldGuiPass>; 3],
     /// Terrain water (round 24, water.rs).
     glass_layout: wgpu::BindGroupLayout,
+    /// Copies depth by drawing where the library's copy fails (OpenGL).
+    depth_copy: std::sync::OnceLock<crate::depth_copy::DepthCopy>,
     material_epoch: Instant,
     /// Fog for the world GUI pass (gui_fog).
     gui_fog: ([f32; 4], [f32; 3]),
@@ -6701,6 +6703,7 @@ impl Renderer {
             last_cam_pos: Vec3::ZERO,
             last_cull_vp: Mat4::IDENTITY,
             glass_layout,
+            depth_copy: std::sync::OnceLock::new(),
             material_epoch: Instant::now(),
             post_due: false,
             post_encoder: None,
@@ -11584,6 +11587,15 @@ impl Renderer {
                 self.gui_fog.0, self.gui_fog.1, self.gui_exposure,
             )
         });
+        let copy_depth = |encoder: &mut wgpu::CommandEncoder, from: &wgpu::TextureView, to: &wgpu::TextureView| {
+            if crate::gpu_caps::depth_loads_as_float(device) {
+                self.depth_copy
+                    .get_or_init(|| crate::depth_copy::DepthCopy::new(device, DEPTH_FORMAT))
+                    .record(device, encoder, from, to);
+            } else {
+                encoder.copy_texture_to_texture(from.texture().as_image_copy(), to.texture().as_image_copy(), to.texture().size());
+            }
+        };
         let effects = prepared.as_ref().map(|up| (self.world_gui[sample_slot(samples)].as_ref().unwrap(), up));
         // Only GL with both overlapping layers and active effects needs a
         // second copy. Keep the sampled surface separate from the framebuffer.
@@ -11595,7 +11607,7 @@ impl Renderer {
                 sample_count: samples,
                 dimension: wgpu::TextureDimension::D2,
                 format: DEPTH_FORMAT,
-                usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::RENDER_ATTACHMENT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
                 view_formats: &[],
             }).create_view(&Default::default()))
         });
@@ -12351,11 +12363,7 @@ impl Renderer {
             if layered {
                 // Opaque depth stays immutable for reflection rays, SSAO,
                 // world GUI, and the next frame's static-depth reuse.
-                encoder.copy_texture_to_texture(
-                    target.depth.texture().as_image_copy(),
-                    target.water_depth.texture().as_image_copy(),
-                    target.depth.texture().size(),
-                );
+                copy_depth(&mut encoder, &target.depth, &target.water_depth);
             }
             let glass_depth = (layered || effects.is_some()) && refract_glass;
             if has_water || glass_depth {
@@ -12435,11 +12443,7 @@ impl Renderer {
                 crate::gpu_timing::mark(&mut encoder, "gpu: terrain water");
             }
             if let Some(attachment) = gl_layer_depth {
-                encoder.copy_texture_to_texture(
-                    target.water_depth.texture().as_image_copy(),
-                    attachment.texture().as_image_copy(),
-                    attachment.texture().size(),
-                );
+                copy_depth(&mut encoder, &target.water_depth, attachment);
             }
             {
                 let mut pass = scene_pass(&mut encoder, "see-through", false, true);

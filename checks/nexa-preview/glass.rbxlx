@@ -1,0 +1,78 @@
+<roblox version="4">
+  <Item class="Workspace" referent="ws"><Properties><string name="Name">Workspace</string></Properties>
+    <Item class="SpawnLocation" referent="spawn"><Properties><bool name="Anchored">true</bool></Properties></Item>
+  </Item>
+  <Item class="StarterGui" referent="gui"><Properties><string name="Name">StarterGui</string></Properties>
+    <Item class="LocalScript" referent="test"><Properties>
+      <ProtectedString name="Source"><![CDATA[
+        -- Each press of H shows the next scene: see-through things before a white board.
+        local camera = workspace.CurrentCamera
+        camera.CameraType = Enum.CameraType.Scriptable
+        camera.CFrame = CFrame.new(0, 40, 18)
+        local terrain = workspace.Terrain
+        terrain.WaterColor = Color3.fromRGB(20, 40, 220)
+        terrain.WaterTransparency = 0
+        terrain.WaterWaveSize = 0
+        local shown
+        local function block(at, size, color)
+            local part = Instance.new("Part")
+            part.Anchored = true
+            part.Size = size
+            part.Position = at
+            part.Color = color
+            part.Parent = shown
+            return part
+        end
+        local function pane(x, y, z)
+            local glass = block(Vector3.new(x, y, z), Vector3.new(4, 4, .3), Color3.fromRGB(20, 190, 40))
+            glass.Material = Enum.Material.Glass
+            glass.Transparency = .5
+        end
+        local function sparks(z)
+            local at = block(Vector3.new(0, 40, z), Vector3.new(.2, .2, .2), Color3.new(1, 1, 1))
+            at.Transparency = 1
+            local emitter = Instance.new("ParticleEmitter")
+            emitter.Texture = "rbxasset://textures/particles/sparkles_main.dds"
+            emitter.Color = ColorSequence.new(Color3.new(1, 0, 0))
+            emitter.Size = NumberSequence.new(4)
+            emitter.Speed = NumberRange.new(0)
+            emitter.Lifetime = NumberRange.new(4)
+            emitter.Rate = 20
+            emitter.LightInfluence = 0
+            emitter.Parent = at
+        end
+        local scenes = {
+            function() pane(-5, 40, 0) end,
+            function() pane(-5, 40, 0) pane(5, 40, 0) end,
+            function()
+                for layer = 0, 2 do
+                    for column = -2, 2 do
+                        for row = -1, 1 do pane(column * 5, 40 + row * 5, -layer) end
+                    end
+                end
+            end,
+            function()
+                terrain:FillBlock(CFrame.new(0, 40, -8), Vector3.new(40, 16, 8), Enum.Material.Water)
+                pane(-5, 40, 0)
+            end,
+            function() pane(-5, 40, 0) pane(5, 40, 0) sparks(2) end,
+            function() terrain:FillBlock(CFrame.new(0, 40, -8), Vector3.new(40, 16, 8), Enum.Material.Water) pane(-5, 40, 0) sparks(2) end,
+        }
+        local scene = 0
+        local function nextScene()
+            if shown then shown:Destroy() end
+            terrain:Clear()
+            shown = Instance.new("Folder")
+            shown.Parent = workspace
+            scene = scene % #scenes + 1
+            block(Vector3.new(0, 40, -14), Vector3.new(60, 40, .5), Color3.new(1, 1, 1))
+            scenes[scene]()
+        end
+        nextScene()
+        game:GetService("UserInputService").InputBegan:Connect(function(input, processed)
+            if not processed and input.KeyCode == Enum.KeyCode.H then nextScene() end
+        end)
+      ]]></ProtectedString>
+    </Properties></Item>
+  </Item>
+</roblox>

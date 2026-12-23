@@ -39,6 +39,13 @@ Run `node checks/nexa-preview/check.mjs checks/nexa-preview/occlusion.rbxlx`
 to check depth on a SurfaceGui. A blue pillar should hide the center of the
 red panel until H turns on AlwaysOnTop. A second press restores occlusion.
 
+Run `node checks/nexa-preview/check.mjs checks/nexa-preview/glass.rbxlx` after a
+change to how see-through things are drawn: one, two and many panes of glass,
+water behind a pane and particles before one. Two see-through surfaces draw
+against a copy of the scene's depth, and WebGL2 needs a copy of its own
+(depth_copy.rs), so run it without `PREVIEW_GPU`, which draws with WebGL2, and
+with `PREVIEW_GPU=webgpu`, which uses WebGPU on Chrome's software adapter.
+
 Before a release, play as a phone does: with Roblox's own scripts (the record
 from [Pictures of the stock controls](#pictures-of-the-stock-controls)), drawn in
 the page, upright and sideways. The check looks for the thumbstick and the jump

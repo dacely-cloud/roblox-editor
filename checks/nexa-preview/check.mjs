@@ -26,6 +26,8 @@ assert.ok(extension, 'Expected a Roblox place or model fixture');
 const model = /^rbxm/i.test(extension);
 const gpu = process.env.PREVIEW_GPU;
 const hardware = gpu === 'hardware';
+// Chrome's own software adapter for WebGPU, on a computer without a GPU.
+const softwareWebGpu = gpu === 'webgpu';
 const lossBackend = process.env.PREVIEW_GPU_LOSS;
 const loseContext = ['webgl2', 'webgpu', 'process'].includes(lossBackend);
 if (lossBackend !== undefined) {
@@ -39,7 +41,7 @@ const script = await readFile(new URL('preview.js', base), 'utf8');
 const decision = "return backend === 'webgl2' && softwareAdapter(name, cpu);";
 assert.ok(script.includes(decision), 'sharedSimulation() changed: update this check');
 const scriptApart = script.replace(decision, 'return false;');
-const layouts = hardware || desktop ? ['apart'] : process.env.PREVIEW_SIMULATION ? [process.env.PREVIEW_SIMULATION] : ['together', 'apart'];
+const layouts = hardware || desktop || softwareWebGpu ? ['apart'] : process.env.PREVIEW_SIMULATION ? [process.env.PREVIEW_SIMULATION] : ['together', 'apart'];
 assert.ok(layouts.every(layout => ['together', 'apart'].includes(layout)), 'PREVIEW_SIMULATION is together or apart');
 // "frame" takes away worker canvases, so the player has to run in its page.
 const inFrame = process.env.PREVIEW_THREAD === 'frame';
@@ -262,7 +264,7 @@ async function verify(browser, host, origin, layout, size) {
     if (exceptionDetails) throw new Error(exceptionDetails.exception?.description ?? exceptionDetails.text);
     return result.value;
   };
-  if (renderer === 'webgpu' && !loseContext) {
+  if ((renderer === 'webgpu' || softwareWebGpu) && !loseContext) {
     inPlayer = beside(player);
     await inPlayer(keepFrames);
   }
@@ -513,7 +515,8 @@ async function verify(browser, host, origin, layout, size) {
   }
   const occlusion = /(?:^|[/\\])occlusion\.rbxlx$/i.test(String(fixture));
   const sides = String(fixture).endsWith('sides.rbxlx');
-  if (sides || occlusion || /(?:^|[/\\])hud\.rbxlx$/i.test(String(fixture))) {
+  const glass = String(fixture).endsWith('glass.rbxlx');
+  if (sides || glass || occlusion || /(?:^|[/\\])hud\.rbxlx$/i.test(String(fixture))) {
     async function press(key, windowsVirtualKeyCode, code = key, modifiers = 0) {
       for (const type of ['keyDown', 'keyUp']) {
         await call('Input.dispatchKeyEvent', {type, key, code, windowsVirtualKeyCode, modifiers});
@@ -544,6 +547,10 @@ async function verify(browser, host, origin, layout, size) {
     if (sides) {
       const {checkSides} = await import('./sides.mjs');
       return checkSides(call, evaluate, measure, press);
+    }
+    if (glass) {
+      const {checkGlass} = await import('./glass.mjs');
+      return checkGlass(measure, press);
     }
     async function renderedControls(delay) {
       return measure(delay, `
@@ -742,6 +749,7 @@ async function checkLayout(layout, size) {
     // The headless software tests need no connection to an existing desktop.
     if (!hardware && process.platform === 'linux') delete env.DISPLAY;
     const flags = lossBackend === 'webgl2' ? ['--disable-webgpu'] : [];
+    if (softwareWebGpu) flags.push('--enable-unsafe-webgpu', '--enable-features=Vulkan,WebGPU', '--use-webgpu-adapter=swiftshader');
     if (hearing) flags.push('--autoplay-policy=document-user-activation-required');
     if (gpu === 'reject-software') {
       delete env.VK_DRIVER_FILES;
