@@ -2664,18 +2664,27 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             Ok(Value::Function(f))
         })?,
     )?;
-    // Studio's legacy Dialog conversations (CoreScripts/MainBotChatScript2.lua
-    // from the Studio install): its CoreGui-only pieces (RobloxGui, the
+    // Dialog conversations: with Roblox's CoreScripts on, theirs
+    // (CoreScripts/MainBotChatScript2.lua of the Studio install), whose CoreGui-only pieces (RobloxGui, the
     // SetDialogInUse remote, three CoreGui modules, analytics, core actions,
     // SignalDialogChoiceSelected, the dialog collection) point at stand-ins
     // gui_input.luau passes in as `...`.
     g.set(
         "dialog_ui",
         lua.create_function(|lua, ()| {
-            let Some(dir) = roblox_editor_core::default_scripts::studio_dir() else { return Ok(Value::Nil) };
+            let named = |src: String, name: &str| {
+                let env = crate::globals_parity::new_privileged_env(lua, None)?;
+                lua.load(src).set_name(name).set_environment(env).into_function()
+            };
+            let own = concat!(include_str!("core_ui_kit.luau"), include_str!("core_dialog.luau"));
+            let own = || named(own.to_string(), "=roblox_editor.dialog");
+            if !roblox_editor_core::roblox_editor_settings::core_scripts() {
+                return own();
+            }
+            let Some(dir) = roblox_editor_core::default_scripts::studio_dir() else { return own() };
             let path = dir.join("ExtraContent/scripts/CoreScripts/CoreScripts/MainBotChatScript2.lua");
             let Some(mut src) = roblox_editor_core::studio_vfs::read_vfs_path_text(&path)
-                .or_else(|| std::fs::read_to_string(&path).ok()) else { return Ok(Value::Nil) };
+                .or_else(|| std::fs::read_to_string(&path).ok()) else { return own() };
             let once: [(&str, &str); 14] = [
                 ("local CoreGui = game:GetService(\"CoreGui\")", "local CoreGui = __D.coregui"),
                 ("local CorePackages = game:GetService(\"CorePackages\")", ""),
@@ -2694,7 +2703,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             ];
             for (from, to) in once {
                 if !src.contains(from) {
-                    return Ok(Value::Nil);
+                    return own();
                 }
                 src = src.replacen(from, to, 1);
             }
@@ -2705,8 +2714,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                 .replace("SelectedCoreObject", "SelectedObject")
                 .replace("game:GetEngineFeature(\"ClosestVisibleDialogAPI\")", "false");
             let src = format!("local __D = ...\n{src}");
-            let f = lua.load(src).set_name("=CoreGui.RobloxGui.CoreScripts/MainBotChatScript2").set_environment(crate::globals_parity::new_privileged_env(lua, None)?).into_function()?;
-            Ok(Value::Function(f))
+            named(src, "=CoreGui.RobloxGui.CoreScripts/MainBotChatScript2")
         })?,
     )?;
     // TextGenerator: Studio's user-auth generateText call on a worker

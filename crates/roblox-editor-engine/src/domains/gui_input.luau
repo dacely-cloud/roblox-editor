@@ -4037,10 +4037,11 @@ prompt_key = function(kc, down)
         end
     end
 end
--- Legacy Dialogs: Studio's MainBotChatScript2 with stand-ins for what only
--- CoreGui has. Measured (offline Studio): InUse goes true on the client then the
--- server (GetCurrentPlayers then lists the player), DialogChoiceSelected
--- (player, choice) fires on the client only, InUse false at the end.
+-- Legacy Dialogs: Studio's MainBotChatScript2 where its CoreScripts run,
+-- else core_dialog.luau, with stand-ins for what only CoreGui has. Measured
+-- (offline Studio): InUse goes true on the client then the server
+-- (GetCurrentPlayers then lists the player), DialogChoiceSelected (player,
+-- choice) fires on the client only, InUse false at the end.
 local dialog_set = {}
 local dialog_added, dialog_removed
 local function dialog_track(i)
@@ -4132,9 +4133,9 @@ local function start_dialog_ui()
         end,
     }
     local ok, f = pcall(G.dialog_ui)
-    if ok and f then
+    if ok then
         task.spawn(f, D)
-    elseif not ok then
+    else
         log("warn", "Dialog UI: " .. tostring(f))
     end
 end
@@ -4966,7 +4967,7 @@ function M.remote_in(p, player, kind, ...)
         local set_ = dialog_players[p] or {}
         dialog_players[p] = set_
         set_[player] = on and true or nil
-        p.InUse = on == true
+        p.InUse = next(set_) ~= nil
         return
     end
     if not isa(p, "ProximityPrompt") or not isa(player, "Player") or select("#", ...) ~= 0 then return end

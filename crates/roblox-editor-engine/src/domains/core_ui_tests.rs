@@ -35,7 +35,8 @@ fn client(view: [f32; 2]) -> Runtime {
             .with_name("Tester")
             .with_property("UserId", Variant::Int64(1))
             .with_property("Character", Variant::Ref(character))
-            .with_child(InstanceBuilder::new("Backpack").with_name("Backpack")),
+            .with_child(InstanceBuilder::new("Backpack").with_name("Backpack"))
+            .with_child(InstanceBuilder::new("PlayerGui").with_name("PlayerGui")),
     );
     if let Some(i) = d.dom.get_by_ref_mut(players) {
         i.properties.insert("LocalPlayer".into(), Variant::Ref(player));
@@ -52,6 +53,7 @@ fn client(view: [f32; 2]) -> Runtime {
 
 /// Runs `code` as Roblox's own scripts do, with `core` = CoreGui, `player`,
 /// and `texts(root)`: the texts of the shown labels, top to bottom as made.
+#[track_caller]
 fn core<T: mlua::FromLuaMulti>(rt: &Runtime, code: &str) -> T {
     let setup = r#"
         local core, player = game:GetService("CoreGui"), game:GetService("Players").LocalPlayer
@@ -72,14 +74,20 @@ fn core<T: mlua::FromLuaMulti>(rt: &Runtime, code: &str) -> T {
             return table.concat(out, "|")
         end
     "#;
-    with_main_identity(&rt.lua, CORE, || rt.lua.load(format!("{setup}\n{code}")).eval().unwrap())
+    let out = with_main_identity(&rt.lua, CORE, || rt.lua.load(format!("{setup}\n{code}")).eval());
+    out.unwrap()
 }
 
-/// A quarter of a second of real time passes, then one frame.
+/// Half a second of real time passes, then two slow frames of game time.
 fn settle(rt: &Runtime) {
     std::thread::sleep(std::time::Duration::from_millis(550));
-    rt.step(1.0 / 30.0);
-    rt.step(1.0 / 30.0);
+    let run: mlua::Value = core(rt, r#"return game:GetService("RunService")"#);
+    let run = opt_inst(&run).unwrap();
+    for _ in 0..2 {
+        rt.step(0.5);
+        rt.fire(run, "Heartbeat", vec![mlua::Value::Number(0.5)]);
+        rt.dispatch();
+    }
 }
 
 fn press(rt: &Runtime, find: &str) {
@@ -237,6 +245,90 @@ fn the_controls_menu_leaves_out_what_the_game_switched_off() {
     crate::gui::share().core_requests.clear();
     press(&rt, r#"return core:FindFirstChild("ControlsMenu", true).Respawn.Button"#);
     assert_eq!(std::mem::take(&mut crate::gui::share().core_requests), [crate::gui::CoreRequest::Respawn]);
+}
+
+#[test]
+fn a_dialog_talks_until_the_player_walks_away() {
+    // Where Studio is installed, Roblox's own dialog script runs instead.
+    if roblox_editor_core::roblox_editor_settings::core_scripts() && roblox_editor_core::default_scripts::studio_dir().is_some() {
+        eprintln!("skipped: run with ROBLOX_EDITOR_CORE_SCRIPTS=0");
+        return;
+    }
+    let rt = client([1280.0, 720.0]);
+    core::<()>(
+        &rt,
+        r#"
+        local root = Instance.new("Part")
+        root.Name, root.Position, root.Anchored = "HumanoidRootPart", Vector3.new(0, 5, 0), true
+        root.Parent = player.Character
+        local npc = Instance.new("Part", workspace)
+        npc.Name, npc.Position, npc.Anchored = "Npc", Vector3.new(0, 5, -10), true
+        local dialog = Instance.new("Dialog")
+        dialog.InitialPrompt, dialog.Purpose, dialog.GoodbyeDialog = "Hello", Enum.DialogPurpose.Quest, "Bye"
+        local function choice(parent, name, mine, answer)
+            local item = Instance.new("DialogChoice")
+            item.Name, item.UserDialog, item.ResponseDialog, item.GoodbyeChoiceActive = name, mine, answer, false
+            item.Parent = parent
+            return item
+        end
+        choice(dialog, "2", "Later", "Fine")
+        choice(choice(dialog, "1", "A quest?", "Find the chest"), "1", "Where?", "Behind the waterfall")
+        _G.chosen = {}
+        dialog.DialogChoiceSelected:Connect(function(who, item) table.insert(_G.chosen, who.Name .. ":" .. item.UserDialog) end)
+        dialog.Parent = npc
+        "#,
+    );
+    settle(&rt);
+    let mark = r#"
+        local gui = core.DialogBubbles.Mark
+        return if gui.Enabled then gui.Adornee.Name .. gui.Talk.Text else ""
+    "#;
+    let choices = r#"
+        local card, out = core.DialogBubbles.Choices, {}
+        for _, row in card:GetChildren() do
+            if row:IsA("GuiButton") then table.insert(out, row.Text) end
+        end
+        return card.Visible and table.concat(out, "|") or ""
+    "#;
+    assert_eq!(core::<String>(&rt, mark), "Npc!");
+    press(&rt, "return core.DialogBubbles.Mark.Talk");
+    assert_eq!(core::<String>(&rt, choices), "A quest?|Later|Bye");
+    assert!(core::<bool>(&rt, "return workspace.Npc.Dialog.InUse and not core.DialogBubbles.Mark.Enabled"));
+    press(&rt, "return core.DialogBubbles.Choices.Choice1");
+    settle(&rt);
+    assert_eq!(core::<String>(&rt, r#"return table.concat(_G.chosen, "|")"#), "Tester:A quest?");
+    assert_eq!(core::<String>(&rt, choices), "Where?", "without a goodbye of its own");
+    core::<()>(&rt, "player.Character.HumanoidRootPart.Position = Vector3.new(0, 5, 100)");
+    settle(&rt);
+    assert_eq!(core::<String>(&rt, choices), "");
+    assert!(!core::<bool>(&rt, "return workspace.Npc.Dialog.InUse"));
+    // Too far to talk, then back again.
+    assert!(!core::<bool>(&rt, "return core.DialogBubbles.Mark.Enabled"));
+    core::<()>(&rt, "player.Character.HumanoidRootPart.Position = Vector3.new(0, 5, 0)");
+    settle(&rt);
+    assert_eq!(core::<String>(&rt, mark), "Npc!");
+}
+
+#[test]
+fn the_open_menu_hides_tools_and_player_list() {
+    let rt = client([1280.0, 720.0]);
+    core::<()>(&rt, r#"Instance.new("Tool", player.Backpack)"#);
+    settle(&rt);
+    let seen = r#"
+        local function on(name)
+            local item = core:FindFirstChild(name, true)
+            while item and item:IsA("GuiObject") and item.Visible do item = item.Parent end
+            return item ~= nil and item:IsA("LayerCollector") and item.Enabled
+        end
+        return on("PlayerList"), on("Hotbar")
+    "#;
+    assert_eq!(core::<(bool, bool)>(&rt, seen), (true, true));
+    core::<()>(&rt, r#"game:GetService("GuiService"):SetMenuIsOpen(true, "SettingsMenu")"#);
+    settle(&rt);
+    assert_eq!(core::<(bool, bool)>(&rt, seen), (false, false));
+    core::<()>(&rt, r#"game:GetService("GuiService"):SetMenuIsOpen(false, "SettingsMenu")"#);
+    settle(&rt);
+    assert_eq!(core::<(bool, bool)>(&rt, seen), (true, true));
 }
 
 #[test]
