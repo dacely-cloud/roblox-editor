@@ -296,6 +296,8 @@ async function framePlayer(canvas, {bindings, wasm, simulation, decoder, decoder
   canvas.addEventListener('webglcontextlost', lost);
   const player = new Preview();
   const relay = playRelayed(audio, data => bridge.audio(data));
+  const haptics = playHaptics(ended.signal);
+  window.__rswHaptics = haptics.turn;
   // (from inside the player's own frame, as `takeover`)
   const fault = data => queueMicrotask(() => {
     if (ended.signal.aborted) return;
@@ -304,6 +306,7 @@ async function framePlayer(canvas, {bindings, wasm, simulation, decoder, decoder
   });
   const bridge = simulationBridge(player, module, touch, simulation, audio, data => {
     if (data.type === 'audio') relay(data);
+    else if (data.type === 'haptics') haptics.turn(data.pad, data.levels);
     else if (data.type === 'fault') fault(data);
     else on[data.type]?.(data);
   }, SimulationWorker.request, crew ? startCrew : null);
@@ -350,6 +353,7 @@ async function framePlayer(canvas, {bindings, wasm, simulation, decoder, decoder
     stopped() {
       bridge.stopped();
       audio.stopAll();
+      haptics.stop();
       on.stopped();
     },
     drawn: () => bridge.drawn(),
@@ -373,7 +377,10 @@ async function framePlayer(canvas, {bindings, wasm, simulation, decoder, decoder
     renderer,
     load: (name, bytes, assetReplies) => bridge.load({name, bytes, assetReplies, shared}),
     addAssets: async (count, bytes) => bridge.addAssets({count, bytes}),
-    play: async restart => bridge.play({restart}),
+    async play(restart) {
+      haptics.start();
+      return bridge.play({restart});
+    },
     stop: async () => bridge.stop(),
     quality: async level => bridge.quality({level}),
     observe: bridge.observe,

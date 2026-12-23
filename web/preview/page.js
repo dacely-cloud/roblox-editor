@@ -279,6 +279,60 @@ function forwardGamepads(post, signal) {
   }, {signal});
 }
 
+// Turns motors: a controller's by its index, the device's own with none. The
+// levels (0 to 1: large, small, left and right trigger) hold until the next
+// call. Browsers end every effect by themselves, so a level that holds is
+// played again. Safari on iPhone has no vibration for pages. Only between
+// `start` and `stop`: a stopped game's last call may arrive late.
+function playHaptics(signal) {
+  const LASTS = 1000;
+  const motors = new Map();
+  let timer = null;
+  let playing = false;
+  function play(pad, [large, small, left, right]) {
+    if (pad === null) {
+      // The device's motor only turns on and off: a weaker level is on for
+      // less of every 40 ms (our estimate).
+      const on = Math.round(large * 40);
+      navigator.vibrate?.(on ? Array.from({length: LASTS / 20}, (_, i) => (i % 2 ? 40 - on : on)) : 0);
+      return;
+    }
+    const actuator = navigator.getGamepads()[pad]?.vibrationActuator;
+    const kind = (left || right) && actuator?.effects?.includes('trigger-rumble') ? 'trigger-rumble' : 'dual-rumble';
+    const quiet = !(large || small || left || right);
+    const played = quiet ? actuator?.reset?.() : actuator?.playEffect?.(kind, {
+      duration: LASTS, strongMagnitude: large, weakMagnitude: small, leftTrigger: left, rightTrigger: right,
+    });
+    // (a controller that is just unplugged, or without motors)
+    played?.catch(() => {});
+  }
+  function turn(pad, levels) {
+    if (!playing) return;
+    const steps = Array.from(levels, level => Math.round(level * 20) / 20);
+    const before = motors.get(pad);
+    if (steps.every((level, i) => level === (before?.[i] ?? 0))) return;
+    if (steps.some(Boolean)) motors.set(pad, steps);
+    else motors.delete(pad);
+    if (!document.hidden) play(pad, steps);
+    if (!motors.size) {
+      clearInterval(timer);
+      timer = null;
+    }
+    timer ??= motors.size ? setInterval(() => {
+      if (!document.hidden) for (const [index, held] of motors) play(index, held);
+    }, LASTS * 0.8) : null;
+  }
+  function stop() {
+    for (const pad of [...motors.keys()]) turn(pad, [0, 0, 0, 0]);
+    playing = false;
+  }
+  document.addEventListener('visibilitychange', () => {
+    for (const [pad, held] of motors) play(pad, document.hidden ? [0, 0, 0, 0] : held);
+  }, {signal});
+  signal.addEventListener('abort', stop);
+  return {turn, stop, start() { playing = true; }};
+}
+
 // Makes the worker's sound calls and reports back while anything plays.
 function playRelayed(audio, post) {
   const allowed = new Set(['play', 'configure', 'seek', 'pause', 'resume', 'stop', 'stopAll', 'setVolume',
@@ -462,13 +516,17 @@ function workerPlayer(canvas, {script, inline, wasm, decoder, decoders, desktop,
     typing = textField(canvas, send);
     forwardInput(canvas, typing, send, ended.signal);
     forwardGamepads(post, ended.signal);
+    haptics = playHaptics(ended.signal);
     document.addEventListener('visibilitychange', () => post({type: 'visible', on: !document.hidden}), {signal: ended.signal});
     post({type: 'visible', on: !document.hidden});
     return {
       renderer,
       load: (name, bytes, assetReplies) => call('load', {name, bytes, assetReplies}, [bytes]),
       addAssets: (count, bytes) => call('addAssets', {count, bytes}, [bytes]),
-      play: restart => call('play', {restart}),
+      play(restart) {
+        haptics.start();
+        return call('play', {restart});
+      },
       stop: () => call('stop'),
       quality: level => call('quality', {level}),
       observe: () => call('observe'),
@@ -484,6 +542,7 @@ function workerPlayer(canvas, {script, inline, wasm, decoder, decoders, desktop,
     post({type: 'crew', port: opened?.port}, opened ? [opened.port] : []);
   }
   const relay = playRelayed(audio, post);
+  let haptics;
   let typing;
   let stopCrew;
   worker.onerror = broke;
@@ -516,6 +575,11 @@ function workerPlayer(canvas, {script, inline, wasm, decoder, decoders, desktop,
         break;
       case 'audio': relay(data); break;
       case 'crew': void startCrew(); break;
+      case 'haptics': haptics?.turn(data.pad, data.levels); break;
+      case 'stopped':
+        haptics?.stop();
+        on.stopped(data);
+        break;
       case 'lock': window.__rswSetPointerLock?.(data.on); break;
       case 'cursor': canvas.style.cursor = data.name; break;
       case 'typing': typing?.show(data.place, data.another); break;

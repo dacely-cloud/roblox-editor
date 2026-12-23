@@ -9598,6 +9598,7 @@ impl Game {
         if let Some(s) = self.play.as_mut() {
             s.vehicle_keys = keys_now;
         }
+        let mut motors = Vec::new();
         self.with_side(Side::Client, |rt, _, map| {
             if let Some((_, cseat, tf, sf)) = key_write {
                 let (ti, si) = (vehicle_seat_int(tf), vehicle_seat_int(sf));
@@ -9973,7 +9974,11 @@ impl Game {
             if let Some(mut w) = rt.world_mut() {
                 w.realtime = realtime;
             }
+            motors = roblox_editor_engine::runtime::domains::gui_input::take_haptics(&rt.lua);
         });
+        if let Some(s) = self.play.as_mut().filter(|_| is_focused) {
+            s.gamepads.vibrate(&motors);
+        }
         drop(lua_sc);
         if let Some((seat, cseat)) = vehicle_seat {
             self.replicate_vehicle_seat(seat, cseat);

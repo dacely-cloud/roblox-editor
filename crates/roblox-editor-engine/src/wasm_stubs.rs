@@ -531,6 +531,16 @@ pub mod wasm_gamepad {
         axes
     }
 
+    /// Asks the page to turn the motors of the browser's controller `pad`, or
+    /// the device's own, to `levels`: large, small, left and right trigger.
+    pub fn vibrate(pad: Option<u32>, levels: [f32; 4]) {
+        let Some(win) = web_sys::window() else { return };
+        let hook = js_sys::Reflect::get(&win, &JsValue::from_str("__rswHaptics")).ok();
+        let Some(hook) = hook.and_then(|f| f.dyn_into::<js_sys::Function>().ok()) else { return };
+        let pad = pad.map_or(JsValue::NULL, JsValue::from);
+        let _ = hook.call2(&JsValue::NULL, &pad, &js_sys::Float32Array::from(&levels[..]));
+    }
+
     /// Polls `navigator.getGamepads()` and returns snapshots for all connected
     /// gamepads. Safely returns an empty list if unavailable or blocked by
     /// permissions policy.

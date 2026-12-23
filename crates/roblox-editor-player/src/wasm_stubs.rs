@@ -245,6 +245,23 @@ pub mod gamepad {
             frame
         }
 
+        /// Turns the motors to their new levels, until the next.
+        pub fn vibrate(&mut self, motors: &[roblox_editor_engine::runtime::domains::gui_input::Haptics]) {
+            for m in motors {
+                let pad = match usize::from(m.pad).checked_sub(1) {
+                    None => None,
+                    Some(i) => match &self.slots[i] {
+                        Some((id, _)) => Some(*id),
+                        None => continue,
+                    },
+                };
+                #[cfg(target_arch = "wasm32")]
+                roblox_editor_engine::audio::wasm_gamepad::vibrate(pad, [m.large, m.small, m.left_trigger, m.right_trigger]);
+                #[cfg(not(target_arch = "wasm32"))]
+                let _ = pad;
+            }
+        }
+
         fn connected(&self) -> u8 {
             self.slots.iter().enumerate().fold(0, |mask, (slot, entry)| {
                 mask | (u8::from(entry.is_some() || self.reserved == Some(slot)) << slot)

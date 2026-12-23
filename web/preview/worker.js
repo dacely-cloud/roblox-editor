@@ -205,6 +205,7 @@ function playerWorker(simulationScript) {
   self.__rswAudio = audio;
   self.__rswSleep = ms => new Promise(resolve => setTimeout(resolve, ms));
   self.__rswSetPointerLock = on => post({type: 'lock', on});
+  self.__rswHaptics = (pad, levels) => post({type: 'haptics', pad, levels});
   let turned = [0, 0];
   self.__rswTakeLockDelta = () => {
     const delta = turned;
@@ -604,6 +605,7 @@ function simulationWorker(host) {
   const postMessage = (data, transfer = []) => host.postMessage(data, transfer);
   const audio = relayedAudio(postMessage);
   self.__rswAudio = audio;
+  self.__rswHaptics = (pad, levels) => postMessage({type: 'haptics', pad, levels});
   let pads = [];
   Object.defineProperty(navigator, 'getGamepads', {value: () => pads});
   let simulation, pulse, timer, epoch, visible = true, playing = false;

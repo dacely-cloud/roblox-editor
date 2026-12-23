@@ -1,9 +1,12 @@
 //! Map host controllers to stable Roblox gamepad slots during Play.
 
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
-use gilrs::{Axis, Button, Gamepad, GamepadId, Gilrs};
+use gilrs::{
+    ff::{BaseEffect, BaseEffectType, Effect, EffectBuilder},
+    Axis, Button, Gamepad, GamepadId, Gilrs,
+};
 use glam::{Vec2, Vec3};
-use roblox_editor_engine::runtime::ext::GamepadDevice;
+use roblox_editor_engine::runtime::{domains::gui_input::Haptics, ext::GamepadDevice};
 
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 const BUTTONS: [(Button, &str); 16] = [
@@ -43,6 +46,8 @@ struct Slot {
     id: GamepadId,
     state: State,
     keys: Vec<&'static str>,
+    /// What its motors play now; dropped, they stop.
+    rumble: Option<Effect>,
 }
 
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
@@ -89,6 +94,8 @@ impl Gamepads {
         }
         frame
     }
+
+    pub fn vibrate(&mut self, _motors: &[Haptics]) {}
 }
 
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
@@ -185,6 +192,32 @@ impl Gamepads {
         frame
     }
 
+    /// Turns the motors to their new levels, until the next. (gilrs has no
+    /// trigger motors, and a computer none of its own.)
+    pub fn vibrate(&mut self, motors: &[Haptics]) {
+        let Some(host) = &mut self.host else { return };
+        for m in motors {
+            let Some(slot) = usize::from(m.pad).checked_sub(1).and_then(|i| self.slots[i].as_mut()) else { continue };
+            slot.rumble = None;
+            if (m.large <= 0.0 && m.small <= 0.0) || !host.gamepad(slot.id).is_ff_supported() {
+                continue;
+            }
+            let magnitude = |level: f32| (level * f32::from(u16::MAX)) as u16;
+            let [strong, weak] = [
+                BaseEffectType::Strong { magnitude: magnitude(m.large) },
+                BaseEffectType::Weak { magnitude: magnitude(m.small) },
+            ]
+            .map(|kind| BaseEffect { kind, ..Default::default() });
+            slot.rumble = EffectBuilder::new()
+                .add_effect(strong)
+                .add_effect(weak)
+                .gamepads(&[slot.id])
+                .finish(host)
+                .ok()
+                .filter(|effect| effect.play().is_ok());
+        }
+    }
+
     fn connected(&self) -> u8 {
         let connected = self.slots.iter().enumerate().fold(0, |mask, (slot, entry)| {
             mask | (u8::from(entry.is_some() || self.reserved == Some(slot)) << slot)
@@ -231,6 +264,7 @@ impl Gamepads {
                 id,
                 state,
                 keys: supported_keys(pad),
+                rumble: None,
             });
             frame.added |= 1 << slot;
         }
