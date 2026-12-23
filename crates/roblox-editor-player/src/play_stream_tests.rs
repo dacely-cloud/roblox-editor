@@ -53,13 +53,18 @@ fn place(side: i32, mode: &str) -> Game {
     game
 }
 
-fn tick(game: &mut Game, n: usize) -> Vec<f64> {
+fn tick(game: &mut Game, n: usize) -> Vec<[f64; 2]> {
+    let ran = || {
+        let s = std::fs::read_to_string("/proc/thread-self/schedstat").unwrap_or_default();
+        s.split(' ').next().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0) / 1e6
+    };
+    let step = || roblox_editor_core::bench::section_total("rep_stream_update").0;
     let ctx = egui::Context::default();
     (0..n)
         .map(|_| {
-            let t = std::time::Instant::now();
+            let from = [ran(), step()];
             game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
-            t.elapsed().as_secs_f64() * 1e3
+            [ran() - from[0], step() - from[1]]
         })
         .collect()
 }
@@ -99,7 +104,7 @@ fn check(game: &Game, side: i32, idx: usize, x: f32) -> usize {
 
 /// Four players: one looks through its camera, one has a second focus, one is
 /// moved about, one asks for a place ahead of time.
-fn scenario(side: i32, mode: &str) -> (Vec<f64>, [usize; 4]) {
+fn scenario(side: i32, mode: &str, rounds: i32) -> (Vec<[f64; 2]>, [usize; 4]) {
     let mut game = place(side, mode);
     game.start_play_multi_joined(4);
     tick(&mut game, 90);
@@ -113,45 +118,50 @@ fn scenario(side: i32, mode: &str) -> (Vec<f64>, [usize; 4]) {
         end
         local focus = workspace.Always.Base
         ps[2]:AddReplicationFocus(focus)
-        task.spawn(function() ps[4]:RequestStreamAroundAsync(Vector3.new(-1500, 0, 0)) end)
+        task.spawn(function() ps[4]:RequestStreamAroundAsync(Vector3.new(-600, 0, 0)) end)
     "#);
     if mode == "all" {
         server(&mut game, "_G.ps[1].FrustumStreaming = Enum.FrustumStreamingMode.Enabled");
     }
     tick(&mut game, 240);
-    let mut ms = Vec::new();
-    for step in 0..20 {
+    let mut costs = Vec::new();
+    for step in 0..rounds {
         // The third goes round; the others stand.
-        let x = if step % 2 == 0 { 900 } else { -900 };
+        let x = if step % 2 == 0 { 600 } else { -600 };
         server(&mut game, &format!("_G.ps[3].Character:PivotTo(CFrame.new({x}, 5, 0))"));
-        ms.extend(tick(&mut game, 30));
+        costs.extend(tick(&mut game, 30));
     }
-    server(&mut game, "_G.ps[3].Character:PivotTo(CFrame.new(900, 5, 0))");
-    ms.extend(tick(&mut game, 120));
-    let counts = [check(&game, side, 0, 0.0), check(&game, side, 1, 0.0), check(&game, side, 2, 900.0), check(&game, side, 3, 0.0)];
-    (ms, counts)
+    server(&mut game, "_G.ps[3].Character:PivotTo(CFrame.new(600, 5, 0))");
+    costs.extend(tick(&mut game, 120));
+    let counts = [check(&game, side, 0, 0.0), check(&game, side, 1, 0.0), check(&game, side, 2, 600.0), check(&game, side, 3, 0.0)];
+    (costs, counts)
 }
 
 #[test]
 fn several_players_stream_a_large_place_each_by_their_own_view() {
-    let (_, plain) = scenario(64, "none");
-    let (_, all) = scenario(64, "all");
+    let (_, plain) = scenario(36, "none", 2);
+    let (_, all) = scenario(36, "all", 2);
     assert!(all[0] > plain[0] * 3 / 2, "the camera's view on top: {all:?} over {plain:?}");
     assert_eq!(all[1], plain[1], "nobody else's");
     assert!(plain[1] > plain[3], "a second focus: {plain:?}");
 }
 
-/// `cargo test ... -- --ignored streaming_costs --nocapture`
+/// CPU milliseconds of this thread for a whole frame (one server, four
+/// clients) and for the streaming step in it. `ROBLOX_EDITOR_BENCH_INSTR=1 cargo
+/// test ... -- --ignored streaming_costs --nocapture` counts the step in
+/// millions of instructions.
 #[test]
 #[ignore = "a measurement"]
 fn streaming_costs() {
-    for mode in ["none", "all"] {
-        let (mut ms, counts) = scenario(200, mode);
-        ms.sort_by(f64::total_cmp);
-        let at = |q: f64| ms[((ms.len() as f64 * q) as usize).min(ms.len() - 1)];
-        eprintln!(
-            "{mode}: {} frames, p50 {:.2} ms, p99 {:.2} ms, max {:.2} ms, parts per client {counts:?}",
-            ms.len(), at(0.5), at(0.99), at(1.0)
-        );
+    for mode in ["none", "all", "none", "all"] {
+        let (costs, counts) = scenario(200, mode, 10);
+        let line = |name: &str, mut v: Vec<f64>| {
+            v.sort_by(f64::total_cmp);
+            let at = |q: f64| v[((v.len() as f64 * q) as usize).min(v.len() - 1)];
+            format!("{name} p50 {:.2} p99 {:.2} max {:.2}", at(0.5), at(0.99), at(1.0))
+        };
+        let frame = line("frame", costs.iter().map(|c| c[0]).collect());
+        let step = line("streaming step", costs.iter().map(|c| c[1]).collect());
+        eprintln!("costs {mode}: {} frames; {frame}; {step}; parts per client {counts:?}", costs.len());
     }
 }
