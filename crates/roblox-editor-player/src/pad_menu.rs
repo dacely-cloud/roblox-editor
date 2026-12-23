@@ -1,6 +1,7 @@
 //! A controller in the player's own menu (game_menu.rs): Start opens and
 //! closes it, and while it is open the pad moves in it and the game hears
-//! nothing but the releases of what it already heard go down.
+//! nothing but the releases of what it already heard go down. A window in which
+//! Roblox asks something takes the pad in the same way (gui_asking.rs).
 use glam::Vec3;
 use roblox_editor_engine::gui::{share, CoreRequest};
 
@@ -9,9 +10,16 @@ use crate::gamepad::Input;
 /// A stick counts as pushed past this, and as let go under half of it.
 const PUSH: f32 = 0.55;
 
+/// Who has the pad instead of the game.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Taker {
+    Menu,
+    Question,
+}
+
 #[derive(Default)]
 pub(crate) struct PadMenu {
-    was_open: bool,
+    was_taken: bool,
     /// What the game heard go down and not yet up: (slot, key).
     held: Vec<(usize, &'static str)>,
     /// Which way the left stick was pushed.
@@ -19,11 +27,13 @@ pub(crate) struct PadMenu {
 }
 
 impl PadMenu {
-    /// Takes the menu's inputs out of this frame's.
-    pub(crate) fn route(&mut self, inputs: &mut Vec<Input>, open: bool) {
+    /// Takes the inputs that are not the game's out of this frame's, and gives
+    /// back those that answer a question.
+    pub(crate) fn route(&mut self, inputs: &mut Vec<Input>, taker: Option<Taker>) -> Vec<Input> {
+        let mut answers = Vec::new();
         let mut asked = Vec::new();
         let mut heard = Vec::with_capacity(inputs.len());
-        if open && !self.was_open {
+        if taker.is_some() && !self.was_taken {
             heard.extend(self.held.drain(..).map(|(slot, key)| Input {
                 slot,
                 key,
@@ -32,7 +42,7 @@ impl PadMenu {
                 delta: glam::Vec2::ZERO,
             }));
         }
-        self.was_open = open;
+        self.was_taken = taker.is_some();
         for input in inputs.drain(..) {
             if input.key == "ButtonStart" {
                 if input.state == "Begin" {
@@ -40,9 +50,16 @@ impl PadMenu {
                 }
                 continue;
             }
-            if open {
-                asked.extend(self.ask(&input));
-                continue;
+            match taker {
+                Some(Taker::Menu) => {
+                    asked.extend(self.ask(&input));
+                    continue;
+                }
+                Some(Taker::Question) => {
+                    answers.push(input);
+                    continue;
+                }
+                None => {}
             }
             let id = (input.slot, input.key);
             let at = self.held.iter().position(|h| *h == id);
@@ -68,6 +85,7 @@ impl PadMenu {
         if !asked.is_empty() {
             share().core_requests.extend(asked);
         }
+        answers
     }
 
     fn ask(&mut self, input: &Input) -> Option<CoreRequest> {
@@ -117,7 +135,7 @@ mod tests {
         let mut pad = PadMenu::default();
         let mut step = |inputs: &[(&'static str, &'static str)], open: bool| {
             let mut inputs: Vec<Input> = inputs.iter().map(|(k, s)| input(k, s)).collect();
-            pad.route(&mut inputs, open);
+            pad.route(&mut inputs, open.then_some(Taker::Menu));
             let heard: Vec<_> = inputs.iter().map(|i| (i.key, i.state)).collect();
             (heard, std::mem::take(&mut share().core_requests))
         };
@@ -130,5 +148,20 @@ mod tests {
             (vec![], vec![CoreRequest::MenuMove(0, 1)])
         );
         assert_eq!(step(&[("ButtonX", "End"), ("ButtonY", "Begin")], false), (vec![("ButtonY", "Begin")], vec![]));
+    }
+
+    #[test]
+    fn a_question_takes_the_pad_and_the_game_gets_its_releases() {
+        let mut pad = PadMenu::default();
+        let mut step = |inputs: &[(&'static str, &'static str)], taker: Option<Taker>| {
+            let mut inputs: Vec<Input> = inputs.iter().map(|(k, s)| input(k, s)).collect();
+            let answers = pad.route(&mut inputs, taker);
+            let keys = |all: &[Input]| all.iter().map(|i| (i.key, i.state)).collect::<Vec<_>>();
+            (keys(&inputs), keys(&answers))
+        };
+        assert_eq!(step(&[("ButtonA", "Begin")], None), (vec![("ButtonA", "Begin")], vec![]));
+        assert_eq!(step(&[], Some(Taker::Question)), (vec![("ButtonA", "End")], vec![]));
+        assert_eq!(step(&[("ButtonB", "Begin")], Some(Taker::Question)), (vec![], vec![("ButtonB", "Begin")]));
+        assert_eq!(step(&[("ButtonB", "End")], None), (vec![], vec![]));
     }
 }

@@ -82,7 +82,8 @@ export async function checkWindows(call, evaluate, command, origin, finger) {
       await pause(150);
     }
     await until(true, name);
-    await pause(2500);
+    // Buy takes no press in its first three seconds.
+    await pause(5000);
     // (Not the button beneath: the hand may press that again as soon as the window is gone.)
     let trying = true;
     const hand = (async () => { while (trying) await act({act: 'jump'}); })();
@@ -90,7 +91,8 @@ export async function checkWindows(call, evaluate, command, origin, finger) {
     // What was bought is told first, and the game hears of it with the person's OK.
     if (bought === 'true') {
       await until(true, name, 'succeeded');
-      await pause(500);
+      // (The words are told as the script writes them, a while before a busy machine has drawn OK.)
+      await pause(3000);
       await click(bottom(264));
     }
     const end = Date.now() + 40000;

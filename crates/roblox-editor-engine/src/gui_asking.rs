@@ -9,10 +9,12 @@ use rbx_dom_weak::ustr;
 use roblox_editor_core::doc::{is_a, Document};
 
 use super::input::{interactive_at, passed_buttons, reached};
-use super::{boolp, point_in_hit, text_prop, Gui};
+use super::{boolp, point_in_hit, text_prop, Gui, GuiEvent, Hit};
 
 /// Set by the function that opens every such window (domains/core_window.luau).
 const ASKS: &str = "AsksThePerson";
+/// On a button of such a window: the controller's button that presses it.
+const ANSWER: &str = "Answer";
 /// How many of a window's lines are told.
 const LINES: usize = 4;
 
@@ -24,16 +26,32 @@ pub fn asking(d: &Document) -> Option<String> {
     let Some(core) = d.find_child(d.dom.root_ref(), "CoreGui") else {
         return Some(String::new());
     };
-    let screens = d.dom.get_by_ref(core)?.children();
-    let open = screens.iter().copied().find(|&screen| boolp(d, screen, "Enabled", true) && (declared(d, screen) || keeps_mouse(d, screen)))?;
     let mut words = Vec::new();
-    read(d, open, &mut words);
+    read(d, question_in(d, core)?, &mut words);
     Some(words.join(" "))
 }
 
+/// The window in which Roblox asks the person something, for their own
+/// controller and keys.
+pub fn question(d: &Document) -> Option<Ref> {
+    question_in(d, d.find_child(d.dom.root_ref(), "CoreGui")?)
+}
+
+/// The open window of `core` that asks, the uppermost of several.
+fn question_in(d: &Document, core: Ref) -> Option<Ref> {
+    let screens = d.dom.get_by_ref(core)?.children();
+    screens.iter().copied().rfind(|&screen| boolp(d, screen, "Enabled", true) && (declared(d, screen) || keeps_mouse(d, screen)))
+}
+
+fn attribute<'a>(d: &'a Document, item: Ref, name: &str) -> Option<&'a Variant> {
+    match d.dom.get_by_ref(item)?.properties.get(&ustr("Attributes")) {
+        Some(Variant::Attributes(all)) => all.get(name),
+        _ => None,
+    }
+}
+
 fn declared(d: &Document, screen: Ref) -> bool {
-    let attributes = d.dom.get_by_ref(screen).and_then(|node| node.properties.get(&ustr("Attributes")));
-    matches!(attributes, Some(Variant::Attributes(all)) if all.get(ASKS).is_some())
+    attribute(d, screen, ASKS).is_some()
 }
 
 /// The shown GUI objects directly in `parent`.
@@ -62,6 +80,35 @@ fn read(d: &Document, parent: Ref, words: &mut Vec<String>) {
 }
 
 impl Gui {
+    /// The button of `screen` that a controller's `key` ("A" or "B") presses.
+    /// A window that only tells something has one button, for both.
+    pub(super) fn answer(&self, d: &Document, screen: Ref, key: &str) -> Option<Ref> {
+        let own = |hit: &&Hit| d.is_ancestor(screen, hit.r);
+        // (a button that takes no press yet, as Buy at first, has its name already)
+        let named = |hit: &&Hit| matches!(attribute(d, hit.r, ANSWER), Some(Variant::String(name)) if name == key);
+        let only = || {
+            let mut buttons = self.hits.iter().filter(own).filter(|hit| hit.button);
+            buttons.next().filter(|_| key == "B" && buttons.next().is_none())
+        };
+        self.hits.iter().filter(own).rfind(named).or_else(only).map(|hit| hit.r)
+    }
+
+    /// Shows a person who holds a controller which button of an open window
+    /// ButtonA presses.
+    pub fn select_answer(&mut self, d: &Document) {
+        let Some(screen) = question(d) else {
+            return;
+        };
+        let guide = d.find_child(d.dom.root_ref(), "GuiService");
+        if matches!(guide.and_then(|s| d.prop(s, "SelectedCoreObject")), Some(Variant::Ref(on)) if d.is_ancestor(screen, on)) {
+            return;
+        }
+        if let Some(main) = self.answer(d, screen, "A") {
+            super::share().selection_visible = true;
+            self.events.push(GuiEvent::SelectCore(Some(main)));
+        }
+    }
+
     /// Whether a press at `p` would reach something of Roblox's own: a button or
     /// text box, or with none there, a panel that keeps it from the world. A
     /// plain panel over a button of the game, such as the chat's, lets it
@@ -83,7 +130,6 @@ impl Gui {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gui::Hit;
     use egui::{pos2, Rect};
     use rbx_dom_weak::InstanceBuilder;
 

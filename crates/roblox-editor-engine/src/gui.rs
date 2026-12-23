@@ -38,7 +38,7 @@ mod input;
 pub use input::InlineEditResult;
 #[path = "gui_asking.rs"]
 mod asking;
-pub use asking::asking;
+pub use asking::{asking, question};
 #[path = "gui_message.rs"]
 mod message;
 #[path = "gui_walk.rs"]

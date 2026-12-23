@@ -19,6 +19,7 @@ use mlua::Value;
 use rbx_dom_weak::types::{Ref, Variant};
 use rbx_dom_weak::{ustr, InstanceBuilder};
 
+use crate::pad_menu::Taker;
 use crate::game::{Game, GameHost};
 use roblox_editor_render::camera::{Camera, CameraMode};
 use roblox_editor_core::doc::{self, Document};
@@ -9457,6 +9458,9 @@ impl Game {
         } else {
             None
         };
+        let asked = is_focused
+            && self.play.as_ref().and_then(|s| s.other_doc.as_ref()).is_some_and(|cd| roblox_editor_engine::gui::question(cd).is_some());
+        let mut answers: Vec<crate::gamepad::Input> = Vec::new();
         let gamepads = if is_focused {
             self.play
                 .as_mut()
@@ -9470,8 +9474,9 @@ impl Game {
                         frame.inputs.extend(s.virtual_pad.release_all());
                     }
                     s.virtual_pad.heard = accepts_gamepad && !menu_open;
-                    if pad_menu || menu_open {
-                        s.pad_menu.route(&mut frame.inputs, menu_open);
+                    let taker = if menu_open { Some(Taker::Menu) } else { asked.then_some(Taker::Question) };
+                    if pad_menu || taker.is_some() {
+                        answers = s.pad_menu.route(&mut frame.inputs, taker);
                     }
                     if let Some(slot) = s.virtual_pad.slot {
                         frame.devices[slot] = Some(s.virtual_pad.device());
@@ -9482,12 +9487,12 @@ impl Game {
         } else {
             Default::default()
         };
-        if !gamepads.inputs.is_empty() {
+        if !gamepads.inputs.is_empty() || !answers.is_empty() {
             let mut nav_dir: Option<(f32, f32, &'static str)> = None;
             let mut nav_activate = false;
             let mut nav_back = false;
             let mut nav_toggle = false;
-            for input in &gamepads.inputs {
+            for input in gamepads.inputs.iter().chain(&answers) {
                 if input.state == "Begin" {
                     match input.key {
                         "DPadUp" => nav_dir = Some((0.0, -1.0, "NextSelectionUp")),
@@ -9532,6 +9537,14 @@ impl Game {
             if nav_dir.is_some() || nav_activate || nav_back || nav_toggle {
                 if let Some(cd) = self.play.as_ref().and_then(|s| s.other_doc.as_ref()) {
                     self.gui.navigate_gamepad(cd, nav_dir, nav_activate, nav_back, nav_toggle);
+                }
+            }
+        }
+        if asked && !menu_open {
+            // (`centre_dot`: the controller was used last)
+            if let Some(s) = self.play.as_ref().filter(|s| s.client.as_ref().and_then(|c| c.world.as_ref()).is_some_and(|w| w.input.centre_dot)) {
+                if let Some(cd) = s.other_doc.as_ref() {
+                    self.gui.select_answer(cd);
                 }
             }
         }
@@ -11686,6 +11699,100 @@ mod client_start_order_tests {
         };
         game.play.as_mut().unwrap().pad_inputs.push(input);
         ptick(game, 3);
+    }
+
+    /// A person with a controller or a keyboard can answer a window of Roblox:
+    /// ButtonB is its Cancel, ButtonA its main button, and the D-pad or, after
+    /// `\`, the arrow keys go from one to the other. The game hears none of it.
+    #[test]
+    fn a_controller_and_the_keys_answer_a_purchase() {
+        // (what is selected and shown is shared by all games of a process)
+        let _alone = crate::game::TOUCH_VM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut game = pad_game(None);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 700.0));
+        game.viewport_rect = screen;
+        let ctx = egui::Context::default();
+        let mut time = 0.0;
+        let mut frame = |game: &mut Game, events: Vec<egui::Event>| {
+            for events in [events, vec![], vec![], vec![], vec![]] {
+                time += 1.0 / 60.0;
+                let raw = egui::RawInput { focused: true, time: Some(time), screen_rect: Some(screen), events, ..Default::default() };
+                let mut out = ctx.run_ui(raw, |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let resp = ui.interact(screen, ui.id().with("world"), egui::Sense::click_and_drag());
+                        let painter = ui.painter_at(screen);
+                        let gui_took = game.draw_view_gui(ui.ctx(), &painter, screen, &resp, true);
+                        game.game_viewport(ui, screen, &resp, gui_took);
+                        game.finish_view_gui(ui.ctx(), screen, 1.0 / 60.0);
+                    });
+                    game.play_tick(ui.ctx(), 1.0 / 60.0, &mut (), true, false);
+                });
+                out.textures_delta.clear();
+            }
+        };
+        let mut pad = |game: &mut Game, frame: &mut dyn FnMut(&mut Game, Vec<egui::Event>), key: &'static str| {
+            for state in ["Begin", "End"] {
+                let position = glam::Vec3::new(0.0, 0.0, if state == "Begin" { 1.0 } else { 0.0 });
+                game.play.as_mut().unwrap().pad_inputs.push(crate::gamepad::Input { slot: 0, state, key, position, delta: glam::Vec2::ZERO });
+                frame(game, vec![]);
+            }
+        };
+        let seconds = |game: &mut Game, frame: &mut dyn FnMut(&mut Game, Vec<egui::Event>), count: u32| {
+            for _ in 0..count * 12 {
+                frame(game, vec![]);
+            }
+        };
+        let words = |game: &Game| roblox_editor_engine::gui::asking(&game.doc);
+        // (a transfer needs no answer of Roblox to be asked for)
+        let ask = |game: &mut Game, frame: &mut dyn FnMut(&mut Game, Vec<egui::Event>)| {
+            assert_eq!(words(game), None);
+            let code = r#"task.spawn(function()
+                game:GetService("MarketplaceService"):PromptRobuxTransferAsync(game:GetService("Players"):GetPlayers()[1], 55, 20)
+            end)"#;
+            assert_eq!(game.run_luau(Side::Server, code), None);
+            seconds(game, frame, 1);
+            assert!(words(game).is_some_and(|words| words.contains("Send 20 Robux")), "{:?}", words(game));
+        };
+        game.play.as_mut().unwrap().gamepads.plugged = true;
+        let listen = r#"game:GetService("UserInputService").InputBegan:Connect(function(input) _G.heard = input.KeyCode.Name end)"#;
+        assert_eq!(game.run_luau(Side::Client, listen), None);
+
+        ask(&mut game, &mut frame);
+        pad(&mut game, &mut frame, "ButtonB");
+        assert_eq!(words(&game), None, "ButtonB cancels");
+
+        ask(&mut game, &mut frame);
+        pad(&mut game, &mut frame, "ButtonA");
+        seconds(&mut game, &mut frame, 1);
+        assert!(words(&game).is_some_and(|words| words.contains("Send 20 Robux")), "a jump press buys nothing");
+        seconds(&mut game, &mut frame, 3);
+        pad(&mut game, &mut frame, "ButtonA");
+        seconds(&mut game, &mut frame, 2);
+        assert!(words(&game).is_some_and(|words| words.contains("transfer sent")), "ButtonA buys: {:?}", words(&game));
+        pad(&mut game, &mut frame, "ButtonA");
+        assert_eq!(words(&game), None, "ButtonA presses OK");
+
+        ask(&mut game, &mut frame);
+        pad(&mut game, &mut frame, "DPadLeft");
+        pad(&mut game, &mut frame, "ButtonA");
+        assert_eq!(words(&game), None, "left of Buy is Cancel");
+        assert_eq!(game.run_luau(Side::Client, "assert(_G.heard == nil, _G.heard)"), None, "the game hears none of it");
+
+        let key = |key| egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers: Default::default() };
+        // (the mouse takes over from the controller)
+        game.play.as_mut().unwrap().game.uis_mouse.push((1, true, false));
+        seconds(&mut game, &mut frame, 1);
+        roblox_editor_engine::gui::share().selection_visible = false;
+        ask(&mut game, &mut frame);
+        seconds(&mut game, &mut frame, 3);
+        frame(&mut game, vec![key(egui::Key::Enter)]);
+        assert!(words(&game).is_some_and(|words| words.contains("Send 20 Robux")), "Enter alone answers nothing");
+        // (a person's presses are frames apart, a selection shows a frame later)
+        for press in [egui::Key::Backslash, egui::Key::ArrowLeft, egui::Key::Enter] {
+            frame(&mut game, vec![key(press)]);
+            seconds(&mut game, &mut frame, 1);
+        }
+        assert_eq!(words(&game), None, "the keys reach Cancel");
     }
 
     /// BindActivate's key on the dot in the middle of the view clicks a

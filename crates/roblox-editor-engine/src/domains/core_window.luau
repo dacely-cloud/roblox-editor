@@ -1,3 +1,6 @@
+-- Roblox's own takes "2-3 seconds" (devforum 4558256, April 2026).
+local BUY_WAIT = 3
+
 -- The window in which the player is asked something (after core_ui_kit.luau).
 -- It stands in CoreGui, where no game script can reach, restyle or answer it,
 -- over a dimmed screen: `width` by `height` pixels, or as large as a phone
@@ -75,23 +78,49 @@ local function window(name, width, height)
 	end
 
 	-- Along the bottom: on the left (0), on the right (1), or all of it (nil).
+	-- `Answer` names the controller's button that presses it (gui_asking.rs).
 	function self.button(item, text, side, blue, on_click)
-		return self.key(box, item, text, blue, on_click, {
+		local made = self.key(box, item, text, blue, on_click, {
 			AnchorPoint = Vector2.new(side or 0, 1),
 			Position = UDim2.new(side or 0, if side == 1 then -20 else 20, 1, -20),
 			Size = if side then UDim2.new(0.5, -26, 0, 40) else UDim2.new(1, -40, 0, 40),
 			Modal = true,
 		})
+		made:SetAttribute("Answer", if blue then "A" else "B")
+		return made
+	end
+
+	-- A button that spends something takes no press at first, so that a jump or
+	-- a click meant for the game buys nothing; a line along it shows the wait.
+	function self.later(button)
+		button.Interactable = false
+		button.BackgroundTransparency, button.TextTransparency = 0.6, 0.5
+		local line = make("Frame", button, {
+			Name = "Wait",
+			AnchorPoint = Vector2.new(0, 1),
+			Position = UDim2.fromScale(0, 1),
+			Size = UDim2.new(0, 0, 0, 4),
+			BackgroundColor3 = THEME.text,
+		})
+		local fill = TweenInfo.new(BUY_WAIT, Enum.EasingStyle.Linear)
+		game:GetService("TweenService"):Create(line, fill, { Size = UDim2.new(1, 0, 0, 4) }):Play()
+		task.delay(BUY_WAIT, function()
+			line:Destroy()
+			button.Interactable = true
+			button.BackgroundTransparency, button.TextTransparency = 0, 0
+		end)
 	end
 
 	-- The mark in the corner that closes.
 	function self.corner(item, on_click)
-		return self.key(box, item, "×", false, on_click, {
+		local made = self.key(box, item, "×", false, on_click, {
 			AnchorPoint = Vector2.new(1, 0),
 			Position = UDim2.new(1, -12, 0, 12),
 			Size = UDim2.fromOffset(36, 36),
 			TextSize = 24,
 		})
+		made:SetAttribute("Answer", "B")
+		return made
 	end
 
 	function self.field(item, hint, y, tall)
