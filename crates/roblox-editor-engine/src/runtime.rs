@@ -5706,6 +5706,11 @@ fn index_routed(
             eprintln!("ROUTE MISS ext answers {class}.{key}");
         }
     }
+    if rt.prop.is_none() {
+        if let Some(v) = stubs::index_renamed(lua, r, class, key)? {
+            return Ok(v);
+        }
+    }
     if let Some(v) = prop_get_routed(lua, r, class, key, rt.core_special, rt.prop)? {
         return Ok(v);
     }
@@ -5925,13 +5930,7 @@ fn prop_get_special(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<O
                         [c.r, c.g, c.b]
                     }
                     Some(Variant::Color3uint8(c)) => [c.r, c.g, c.b],
-                    _ => match world(lua)?.d().prop(r, "Color") {
-                        Some(Variant::BrickColor(b)) => {
-                            let c = b.to_color3uint8();
-                            [c.r, c.g, c.b]
-                        }
-                        _ => [13, 105, 172],
-                    },
+                    _ => [13, 105, 172],
                 };
                 return Ok(Some(Value::UserData(
                     lua.create_userdata(LBrickColor(nearest_brick(rgb)))?,
@@ -5943,13 +5942,7 @@ fn prop_get_special(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<O
                     Some(Variant::Color3uint8(c)) => {
                         Some([c.r as f32 / 255.0, c.g as f32 / 255.0, c.b as f32 / 255.0])
                     }
-                    _ => match world(lua)?.d().prop(r, "Color") {
-                        Some(Variant::BrickColor(b)) => {
-                            let u = b.to_color3uint8();
-                            Some([u.r as f32 / 255.0, u.g as f32 / 255.0, u.b as f32 / 255.0])
-                        }
-                        _ => None,
-                    },
+                    _ => None,
                 };
                 if let Some([cr, cg, cb]) = c {
                     return Ok(Some(Value::UserData(
@@ -8708,7 +8701,6 @@ fn newindex_routed(
             u.g as f32 / 255.0,
             u.b as f32 / 255.0,
         );
-        store_prop(lua, r, "Color", Variant::BrickColor(b.0))?;
         return store_prop(lua, r, "Color3", Variant::Color3(c3));
     }
     if doc::is_a(class, "GuiObject") {

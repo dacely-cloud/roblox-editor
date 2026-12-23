@@ -274,6 +274,27 @@ fn function(lua: &Lua, s: &'static Stub) -> mlua::Result<Value> {
     Ok(Value::Function(f))
 }
 
+/// A property read by the name it had before (`old_names`), else None.
+pub fn index_renamed(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Option<Value>> {
+    let Some(new) = roblox_editor_core::old_names::renamed(class, key) else { return Ok(None) };
+    let v = super::index(lua, r, new)?;
+    Ok(Some(if let Some(spread) = opt_ud::<LVector2>(&v) {
+        // (one number for both of SpreadAngle's)
+        Value::Number(spread.0.x.into())
+    } else if let Some(c) = opt_ud::<LColor3>(&v) {
+        Value::UserData(lua.create_userdata(LBrickColor(nearest_brick_f32(c.0)))?)
+    } else if key == "FontSize" {
+        // (estimate for a size without an item: the next smaller one)
+        let points = v.as_f32().unwrap_or_default();
+        let sized = |i: u32| {
+            LEnumItem::from_value("FontSize", i).filter(|e| i == 0 || e.name["Size".len()..].parse().is_ok_and(|size: f32| size <= points))
+        };
+        enum_value(lua, (0..).map_while(sized).last().ok_or_else(|| rt_err("no FontSize"))?)?
+    } else {
+        v
+    }))
+}
+
 /// Indexing a member the runtime doesn't know: the stub's value, or None.
 pub fn index(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Option<Value>> {
     let Some(s) = lookup(class, key) else {
@@ -373,6 +394,18 @@ pub fn assign(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlua:
     } else {
         value
     };
+    if let Some(new) = roblox_editor_core::old_names::renamed(class, key) {
+        let value = if key == "VelocitySpread" {
+            let v = value.as_f32().unwrap_or_default();
+            Value::UserData(lua.create_userdata(LVector2(glam::Vec2::splat(v)))?)
+        } else if let Some(b) = opt_ud::<LBrickColor>(value) {
+            let c = b.0.to_color3uint8();
+            Value::UserData(lua.create_userdata(LColor3([c.r, c.g, c.b].map(|c| f32::from(c) / 255.0)))?)
+        } else {
+            value.clone()
+        };
+        return super::newindex(lua, r, new, value).map(|()| true);
+    }
     crate::lua_bridge::gap(lua, "stub-write", s.class, s.member);
     let st = store(lua)?;
     let t: Table = match st.get::<Option<Table>>(slot(r))? {
@@ -1234,4 +1267,44 @@ pub fn validate_method_args(
         }
     }
     Ok(coerced.map(MultiValue::from_vec))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every deprecated name reads and writes the property that replaced it.
+    #[test]
+    fn old_names_reach_the_new_ones() {
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(Document::new_place(), RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.lua
+            .load(
+                r#"
+                local red = BrickColor.new("Bright red")
+                local function same(class, old, value, new, want)
+                    local i = Instance.new(class)
+                    i[old] = value
+                    assert(i[old] == value, class .. "." .. old .. " reads " .. tostring(i[old]))
+                    local got = i[new]
+                    assert(if typeof(want) == "Color3" then got:ToHex() == want:ToHex() else got == want, class .. "." .. old)
+                end
+                for _, text in { "TextLabel", "TextButton", "TextBox" } do
+                    same(text, "TextWrap", true, "TextWrapped", true)
+                    same(text, "FontSize", Enum.FontSize.Size24, "TextSize", 24)
+                    same(text, "TextColor", red, "TextColor3", red.Color)
+                    same(text, "BackgroundColor", red, "BackgroundColor3", red.Color)
+                end
+                same("SelectionBox", "Color", red, "Color3", red.Color)
+                same("SelectionBox", "SurfaceColor", red, "SurfaceColor3", red.Color)
+                same("SelectionSphere", "SurfaceColor", red, "SurfaceColor3", red.Color)
+                same("Sound", "MinDistance", 7, "RollOffMinDistance", 7)
+                same("ParticleEmitter", "VelocitySpread", 30, "SpreadAngle", Vector2.new(30, 30))
+                same("TorsionSpringConstraint", "LimitEnabled", true, "LimitsEnabled", true)
+                "#,
+            )
+            .exec()
+            .unwrap();
+    }
 }

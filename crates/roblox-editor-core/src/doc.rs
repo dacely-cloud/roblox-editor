@@ -3495,6 +3495,7 @@ impl Document {
         };
         crate::asset_import::restore_imports(&mut dom);
         crate::embedded_assets::install(&dom);
+        crate::old_names::take_new_names(&mut dom);
         normalize_color3_types_in_place(&mut dom);
         Ok(dom)
     }
