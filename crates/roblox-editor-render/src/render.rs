@@ -10619,7 +10619,7 @@ impl Renderer {
             } else {
                 (cam, 0.0f32)
             };
-            let cache_key = if ci > 0 && self.sun_cache.enabled() {
+            let cache_key = if self.sun_cache.enabled_for(ci) {
                 use std::hash::{Hash, Hasher};
                 let mut h = std::collections::hash_map::DefaultHasher::new();
                 // (in-place caster writes are handled by their spheres)
@@ -10633,6 +10633,7 @@ impl Renderer {
             } else {
                 None
             };
+            let cache_key = cache_key.filter(|&key| ci > 0 || self.sun_cache.near_rests(key));
             let cached_entry = cache_key.and_then(|k| self.sun_cache.lookup(ci, side, k));
             let mut shadow_ranges: Vec<((usize, usize), u32, u32)> = Vec::new();
             let mut shadow_cutout_ranges: Vec<((usize, usize), u32, u32)> = Vec::new();
@@ -10836,9 +10837,10 @@ impl Renderer {
                 }
                 terrain(pass, false);
             };
-            // Cascade 0 follows the camera (redrawn every frame anyway, and
-            // small); 1..3 snap and hold still in an LRU ring of cached static
-            // depth maps so turning left/right reuses previous directions.
+            // Cascade 0 follows the camera: its static depth map is kept only
+            // while the camera rests. 1..3 snap and hold still in an LRU ring
+            // of cached static depth maps so turning left/right reuses
+            // previous directions.
             let mut used_cache_entry: Option<usize> = None;
             let mut blur_with_work = false;
             if let Some(key) = cache_key {
@@ -10875,6 +10877,8 @@ impl Renderer {
                         || !moving_cutout_ranges.is_empty()
                         || !entry.skinned_ranges.is_empty()
                         || !entry.skinned_cutout_ranges.is_empty()
+                        || !blend_cast_runs.is_empty()
+                        || !blend_cast_cutout_runs.is_empty()
                         || (grass_shadows && ci <= 1 && !self.terrain_grass.is_empty());
                     if has_moving_work {
                         // Full-texture hardware depth-to-depth copy between exact-sized
@@ -12595,9 +12599,13 @@ impl Renderer {
 /// 60-68k (stats().ShadowsTriangleCount). ROBLOX_EDITOR_SHADOW_CACHE=0: off.
 struct SunCache {
     enabled: bool,
+    /// Little graphics memory (phones).
+    tight: bool,
     max_entries: usize,
     tick: u64,
     drawings: u64,
+    /// Cascade 0's key in the last frame it was drawn.
+    near_key: Option<u64>,
     slots: [Option<SunCacheSlot>; crate::sun_shadow::CASCADES],
 }
 
@@ -12645,8 +12653,16 @@ impl SunCache {
         *ON.get_or_init(|| std::env::var("ROBLOX_EDITOR_SHADOW_CACHE").ok().as_deref() != Some("0"))
     }
 
-    fn enabled(&self) -> bool {
-        self.enabled
+    /// Whether cascade `ci`'s static depths may be kept. Cascade 0's take
+    /// memory for the frames the camera rests only: not where it is short.
+    fn enabled_for(&self, ci: usize) -> bool {
+        self.enabled && (ci > 0 || !self.tight)
+    }
+
+    /// Whether cascade 0 has the same static depths as in the frame before
+    /// (`key`): the camera and what stands around it rest.
+    fn near_rests(&mut self, key: u64) -> bool {
+        self.near_key.replace(key) == Some(key)
     }
 
     fn clear(&mut self) {
@@ -12671,9 +12687,11 @@ impl SunCache {
         };
         SunCache {
             enabled,
+            tight: tight || cfg!(any(target_os = "ios", target_os = "android")),
             max_entries,
             tick: 0,
             drawings: 0,
+            near_key: None,
             slots: std::array::from_fn(|_| None),
         }
     }
@@ -12809,7 +12827,7 @@ impl SunCache {
         }
         self.tick = self.tick.wrapping_add(1);
         let tick = self.tick;
-        let max_entries = if crate::gpu_health::oom_seen() { 1 } else { self.max_entries };
+        let max_entries = if ci == 0 || crate::gpu_health::oom_seen() { 1 } else { self.max_entries };
         let slot = self.slots[ci].as_mut()?;
         // Prefer an already-invalidated entry first.
         if let Some(idx) = slot.entries.iter().position(|e| e.key.is_none()) {
