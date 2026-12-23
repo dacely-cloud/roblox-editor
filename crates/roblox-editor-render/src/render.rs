@@ -3694,6 +3694,8 @@ pub(crate) struct Mesh {
     ibuf: Option<wgpu::Buffer>,
     /// Corner -> vertex, for in-place rewrites of an indexed mesh.
     remap: Option<std::sync::Arc<[u32]>>,
+    /// How poses go into this mesh where the GPU can't skin (skin_cpu.rs).
+    pose_plan: Option<std::sync::Arc<crate::skin_cpu::PosePlan>>,
     /// The vertices' box in the unit box (loaded meshes): terrain water is
     /// split into pieces sharing one box, each culled by its own.
     bounds: Option<(Vec3, Vec3)>,
@@ -3993,7 +3995,7 @@ impl Mesh {
                     high_quality_lods: 1,
                     fidelity: MeshFidelity::Precise,
                     ibuf: index.as_ref().map(|_| slab.ibuf.clone()),
-                    remap: index.map(std::sync::Arc::from),
+                    remap: index.map(std::sync::Arc::from), pose_plan: None,
                     bounds,
                     cull,
                     storage: false,
@@ -4019,7 +4021,7 @@ impl Mesh {
             contents: bytemuck::cast_slice(vdata),
             usage,
         });
-        Mesh { vbuf, base_vertex: 0, first_index: 0, bind_key: fresh_bind_key(), _pool_range: None, count, lod_offsets: None, high_quality_lods: 1, fidelity: MeshFidelity::Precise, ibuf, remap, bounds, cull, storage: false, occluder: None }
+        Mesh { vbuf, base_vertex: 0, first_index: 0, bind_key: fresh_bind_key(), _pool_range: None, count, lod_offsets: None, high_quality_lods: 1, fidelity: MeshFidelity::Precise, ibuf, remap, pose_plan: None, bounds, cull, storage: false, occluder: None }
     }
 
     /// `corners` (one vertex per corner, as uploaded) as this mesh's
@@ -12977,7 +12979,7 @@ impl Renderer {
             contents: bytemuck::cast_slice(&verts),
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::STORAGE,
         });
-        let mesh = Mesh { vbuf, base_vertex: 0, first_index: 0, bind_key: fresh_bind_key(), _pool_range: None, count: verts.len() as u32, lod_offsets: None, high_quality_lods: 1, fidelity: MeshFidelity::Precise, ibuf: None, remap: None, bounds: None, cull: None, storage, occluder: None };
+        let mesh = Mesh { vbuf, base_vertex: 0, first_index: 0, bind_key: fresh_bind_key(), _pool_range: None, count: verts.len() as u32, lod_offsets: None, high_quality_lods: 1, fidelity: MeshFidelity::Precise, ibuf: None, remap: None, pose_plan: None, bounds: None, cull: None, storage, occluder: None };
         let mesh = if let Some(err) = crate::gpu_caps::pop_error_scope(oom_scope) {
             crate::gpu_health::mark_oom("loaded mesh", &err.to_string());
             self.meshes[0].clone()
@@ -13008,7 +13010,7 @@ impl Renderer {
             crate::gpu_health::mark_oom("live mesh", &err.to_string());
             self.meshes[0].clone()
         } else {
-            Mesh { vbuf, base_vertex: 0, first_index: 0, bind_key: fresh_bind_key(), _pool_range: None, count: verts.len() as u32, lod_offsets: None, high_quality_lods: 1, fidelity: MeshFidelity::Precise, ibuf: None, remap: None, bounds: None, cull: None, storage: false, occluder: None }
+            Mesh { vbuf, base_vertex: 0, first_index: 0, bind_key: fresh_bind_key(), _pool_range: None, count: verts.len() as u32, lod_offsets: None, high_quality_lods: 1, fidelity: MeshFidelity::Precise, ibuf: None, remap: None, pose_plan: None, bounds: None, cull: None, storage: false, occluder: None }
         };
         self.meshes.push(mesh);
         (self.meshes.len() - 1 - BUILTIN_MESHES) as u32
@@ -13188,6 +13190,34 @@ impl Renderer {
         self.skin.take_bytes()
     }
 
+    /// Writes a skinned mesh's pose where the GPU can't skin: `set_mesh` of
+    /// `skin::deform`, without comparing all corners again for every pose.
+    pub fn pose_mesh(
+        &mut self, device: &wgpu::Device, queue: &wgpu::Queue, index: Option<u32>,
+        base: &std::sync::Arc<crate::skin::Base>, palette: &[Xform], scale: Vec3, origin: Vec3, colors: bool,
+    ) -> u32 {
+        if let Some(i) = index {
+            if let Some(m) = self.meshes.get_mut(i as usize + BUILTIN_MESHES).filter(|m| m.count > 0 && m.corners() as usize == base.positions.len()) {
+                if !m.pose_plan.as_ref().is_some_and(|p| p.is_for(base, colors)) {
+                    m.pose_plan = crate::skin_cpu::PosePlan::new(base, colors, m.remap.as_deref()).map(std::sync::Arc::new);
+                }
+                if let Some(plan) = &m.pose_plan {
+                    let pose = crate::skin::deform_vertices(base, palette, scale, origin);
+                    if let Some((verts, bounds)) = plan.posed(&pose) {
+                        self.mesh_gen += 1;
+                        m.bounds = bounds;
+                        self.pool.flush();
+                        queue.write_buffer(&m.vbuf, m.base_vertex as u64 * std::mem::size_of::<Vertex>() as u64, bytemuck::cast_slice(&verts));
+                        return i;
+                    }
+                }
+            }
+        }
+        let (positions, normals) = crate::skin::deform(base, palette, scale, origin);
+        let colors: &[glam::Vec4] = if colors { &base.colors } else { &[] };
+        self.set_mesh(device, queue, index, &positions, &normals, &base.uvs, colors)
+    }
+
     /// Rewrites a loaded mesh's vertices in place (skinned parts re-upload
     /// their deformed copy, skin.rs), or adds a new mesh when `index` is
     /// None or its size differs. Returns the index to draw with.
@@ -13311,7 +13341,7 @@ impl Renderer {
             let bias = bias_of(&draws);
             self.vf.touch(layer);
             self.vf.prepare(layer, r, &draws, bias);
-            self.items.insert(r, Item { draws, bias, state: ItemState::Dynamic, moved: Instant::now(), cell: NO_CELL });
+            self.items.insert(r, Item { draws, bias, state: ItemState::Dynamic, moved: roblox_editor_core::sim_clock::scenery_now(), cell: NO_CELL });
             return;
         }
         let Renderer {
@@ -13344,7 +13374,7 @@ impl Renderer {
                 draws,
                 bias,
                 state: ItemState::Pending,
-                moved: Instant::now(),
+                moved: roblox_editor_core::sim_clock::scenery_now(),
                 cell: NO_CELL,
             });
             // (its cell settles from its first waiting part: a game that
@@ -13443,7 +13473,7 @@ impl Renderer {
                     ItemState::Pending => pending += 1,
                     _ => {}
                 }
-                if item.moved.elapsed().as_secs_f32() < roblox_editor_core::mech::DYNAMIC_SETTLE_S {
+                if roblox_editor_core::sim_clock::scenery_since(item.moved).as_secs_f32() < roblox_editor_core::mech::DYNAMIC_SETTLE_S {
                     recent += 1;
                 }
                 if !item.draws.iter().all(|d| !shows(d) || pass_of(d).is_some()) {
@@ -13456,7 +13486,7 @@ impl Renderer {
         for r in &self.per_frame {
             let Some(item) = self.items.get_mut(r) else { continue };
             if item.state == ItemState::Dynamic
-                && item.moved.elapsed().as_secs_f32() >= roblox_editor_core::mech::DYNAMIC_SETTLE_S
+                && roblox_editor_core::sim_clock::scenery_since(item.moved).as_secs_f32() >= roblox_editor_core::mech::DYNAMIC_SETTLE_S
                 && item.draws.iter().all(|d| !shows(d) || pass_of(d).is_some())
             {
                 item.state = ItemState::Pending;
@@ -13831,7 +13861,7 @@ fn update_item_slots(
         _ => {}
     }
     if !same_bounds {
-        item.moved = Instant::now();
+        item.moved = roblox_editor_core::sim_clock::scenery_now();
     }
 }
 

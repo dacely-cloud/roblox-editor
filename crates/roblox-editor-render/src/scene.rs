@@ -1781,33 +1781,26 @@ impl Scene {
         self.query_aabb_pred(|lo, hi| aabb_overlaps(min, max, lo, hi), visit);
     }
 
-    /// Conservative world-space vertical span `(min_y, max_y)` of all finite
-    /// parts in `self`, read in O(1) from the cached BVH root and dynamic overlay.
+    /// Conservative world-space vertical span `(min_y, max_y)` of all finite parts
+    /// in `self`: the box of the tree as it was built, and the boxes of the parts that
+    /// moved since. It is read each frame, so it neither refits nor rebuilds the tree
+    /// (with thousands of parts moving, that would be a new tree per frame).
     pub fn world_y_bounds(&self) -> Option<(f32, f32)> {
         if self.parts.is_empty() {
             return None;
         }
-        self.ensure_bvh();
+        if !self.bvh.borrow().built {
+            self.ensure_bvh();
+        }
         let bvh = self.bvh.borrow();
-        let (mut lo_y, mut hi_y) = (f32::INFINITY, f32::NEG_INFINITY);
-        if let Some(root) = bvh.nodes.first() {
-            if aabb_valid(root.min, root.max) {
-                lo_y = lo_y.min(root.min.y);
-                hi_y = hi_y.max(root.max.y);
-            }
-        }
-        if let Some(root) = bvh.dynamic_nodes.first() {
-            if aabb_valid(root.min, root.max) {
-                lo_y = lo_y.min(root.min.y);
-                hi_y = hi_y.max(root.max.y);
-            }
-        } else if let Some((dmin, dmax)) = bvh.dynamic_aabb {
-            if aabb_valid(dmin, dmax) {
-                lo_y = lo_y.min(dmin.y);
-                hi_y = hi_y.max(dmax.y);
-            }
-        }
-        (lo_y <= hi_y).then_some((lo_y, hi_y))
+        let root = bvh.nodes.first().map(|n| (n.min, n.max));
+        let moved = bvh.dynamic.iter().map(|&i| bvh.part_bounds[i as usize]);
+        let (lo, hi) = root
+            .into_iter()
+            .chain(moved)
+            .filter(|(min, max)| aabb_valid(*min, *max))
+            .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), (min, max)| (lo.min(min.y), hi.max(max.y)));
+        (lo <= hi).then_some((lo, hi))
     }
 
     fn rebuild(&mut self, doc: &Document) {
@@ -4840,6 +4833,33 @@ mod tests {
         }
         scene.sync(&mut doc);
         verify(&scene, "after_repush", 400);
+        assert_eq!(scene.bvh_rebuild_count(), 1);
+    }
+
+    #[test]
+    fn the_vertical_span_follows_thousands_of_moving_parts_without_a_new_tree() {
+        let mut doc = Document::empty();
+        let ws = doc.insert(doc.dom.root_ref(), InstanceBuilder::new("Workspace"));
+        let at = |i: usize, y: f32| {
+            let pos = Vec3::new((i % 50) as f32 * 4.0, y, (i / 50) as f32 * 4.0);
+            Variant::CFrame(Xform { pos, rot: Mat3::IDENTITY }.to_cframe())
+        };
+        let refs: Vec<Ref> = (0..3000)
+            .map(|i| doc.insert(ws, InstanceBuilder::new("Part").with_property("CFrame", at(i, 5.0))))
+            .collect();
+        let mut scene = Scene::default();
+        scene.sync(&mut doc);
+        scene.world_y_bounds().unwrap();
+        for step in 1..4 {
+            for (i, &r) in refs.iter().enumerate() {
+                let y = if i % 2 == 0 { 40.0 } else { -40.0 } * step as f32;
+                doc.set_prop_live(r, rbx_dom_weak::ustr("CFrame"), at(i, y));
+            }
+            scene.sync(&mut doc);
+            let (lo, hi) = scene.world_y_bounds().unwrap();
+            let reach = 40.0 * step as f32;
+            assert!(lo <= -reach && hi >= reach && hi - lo < 2.0 * reach + 10.0, "{lo} {hi}");
+        }
         assert_eq!(scene.bvh_rebuild_count(), 1);
     }
 

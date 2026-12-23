@@ -237,7 +237,7 @@ impl SelfTest {
                 self.pm.notes.push(format!("Shift tapped inside one frame: shift-lock on (MouseBehavior LockCenter, RotationType CameraRelative): {on}"));
                 // MouseLockController's icon (PlayerMouse.Icon), drawn in the
                 // middle of the view with the system cursor hidden.
-                let icon = ed.game.play.as_ref().and_then(|s| s.cursor_image.clone()).unwrap_or_default();
+                let icon = ed.game.play.as_ref().and_then(|s| s.cursor_image.clone()).map(|c| c.uri).unwrap_or_default();
                 let drawn = icon == "rbxasset://textures/MouseLockedCursor.png"
                     && ed.game.lock_center_held()
                     && ed.game.gui.pointer_override == Some(vp.center())

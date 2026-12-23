@@ -97,12 +97,13 @@ struct NpcView {
     /// character a change journal entry is about.
     members: Vec<Ref>,
     /// The body's signature as `refresh_humanoid` last found it matching
-    /// the document, when everything it hashes is final (no mesh still
-    /// loading or being decomposed): the check can be skipped while the
-    /// body still carries it and nothing changed.
-    verified: Option<u64>,
+    /// the document, and the meshes it was without: the check can be
+    /// skipped while the body still carries it and none of them changed.
+    verified: Option<(u64, roblox_editor_physics::physics::hum_body::MeshWaits)>,
     /// The journal says something it was read from changed.
     stale: bool,
+    /// The rig's joints whose C0, C1 or attachments moved since it was read.
+    reframed: Vec<Ref>,
     /// Collider settings already applied to this body.
     applied_collide: Option<rapier3d::prelude::RigidBodyHandle>,
     applied_freefall: Option<(rapier3d::prelude::RigidBodyHandle, bool)>,
@@ -726,6 +727,18 @@ impl Game {
                 self.npc_remove(model);
                 continue;
             }
+            // A script moving a joint (its C0 each frame, as procedural
+            // animation does) needs only that joint's frames read again.
+            if let Some(n) = self.play.as_mut().and_then(|s| s.npcs.by_model.get_mut(&model)) {
+                if let Some(v) = n.view.as_mut().filter(|v| !v.reframed.is_empty()) {
+                    let joints = std::mem::take(&mut v.reframed);
+                    if !v.stale {
+                        v.stale = !joints.into_iter().all(|j| n.rig.reframe(&self.doc, j));
+                        n.rest = None;
+                        n.posed_on = None;
+                    }
+                }
+            }
             if self.play.as_ref().and_then(|s| s.npcs.by_model.get(&model)).is_some_and(|n| n.view.as_ref().is_none_or(|v| v.stale)) {
                 let rig_key = rig::joints_key(&self.doc, model);
                 if let Some(s) = self.play.as_mut() {
@@ -752,8 +765,9 @@ impl Game {
                                     changed.push(r);
                                 }
                             }
+                            s.physics.release_limbs(model, n.rig.loose.iter().copied());
                             for &r in &n.parts {
-                                if !now.contains(&r) {
+                                if !now.contains(&r) && !n.rig.loose.contains(&r) {
                                     s.physics.skip.remove(&r);
                                     if self.doc.exists(r) {
                                         changed.push(r);
@@ -799,12 +813,11 @@ impl Game {
                     n.last_root = doc_root;
                 } else {
                     let sig = s.physics.humanoid_sig_of(model);
-                    if view.verified.is_none() || view.verified != sig {
+                    if !view.verified.as_ref().is_some_and(|(at, waits)| Some(*at) == sig && waits.unchanged()) {
+                        let waits = roblox_editor_physics::physics::Physics::humanoid_waits(&self.doc, &view.parts);
                         let parts = posed(&self.doc, &view.parts);
                         s.physics.refresh_humanoid(&self.doc, model, root, &parts);
-                        view.verified = roblox_editor_physics::physics::Physics::humanoid_parts_settled(&self.doc, &view.parts)
-                            .then(|| s.physics.humanoid_sig_of(model))
-                            .flatten();
+                        view.verified = s.physics.humanoid_sig_of(model).map(|sig| (sig, waits));
                     }
                     // A script moved the root: the whole assembly goes there.
                     let last = n.last_root;
@@ -1167,11 +1180,12 @@ impl Game {
             } else if is_art {
                 let recoupled = s.physics.set_humanoid_articulated(&mut self.doc, model, root, false, false);
                 if let Some((rxf, v_avg)) = recoupled {
+                    let loose = n.rig.loose.clone();
                     let parts: Vec<(Ref, Xform)> = self
                         .doc
                         .dom
                         .descendants_of(model)
-                        .filter(|i| doc::is_a(&i.class, "BasePart"))
+                        .filter(|i| doc::is_a(&i.class, "BasePart") && !loose.contains(&i.referent()))
                         .filter_map(|i| {
                             let r = i.referent();
                             roblox_editor_render::scene::xform_of(&self.doc, r).map(|x| (r, x))
@@ -1180,6 +1194,7 @@ impl Game {
                     s.physics.add_humanoid(&self.doc, model, root, &parts);
                     s.physics.teleport_humanoid(model, &rxf);
                     s.physics.set_velocity(root, v_avg);
+                    s.physics.release_limbs(model, loose);
                 }
             }
         }
@@ -1290,6 +1305,7 @@ impl Game {
                 }
             }
             let mut dirty: Vec<Ref> = Vec::new();
+            let mut reframed: Vec<(Ref, Ref)> = Vec::new();
             match marks {
                 doc::Marks::All => dirty.extend(npcs.by_model.keys().copied()),
                 doc::Marks::Some(list) => {
@@ -1325,17 +1341,51 @@ impl Game {
                             }
                         }
                     };
+                    // A rigid joint's C0, C1 or attachment moved: the rigs it
+                    // holds a part of are behind.
+                    let mut reframe = |j: Ref, dirty_players: &mut HashSet<Ref>| {
+                        let Some((a, b)) = roblox_editor_core::body::joint_parts(&self.doc, j) else { return };
+                        for ep in [a, b] {
+                            if let Some(&(model, _)) = npcs.member_of.get(&ep) {
+                                if !reframed.contains(&(model, j)) {
+                                    reframed.push((model, j));
+                                }
+                            }
+                            // (`ensure_hum_body` watches the joints of a
+                            // player's own rig every frame.)
+                            let mut cur = ep;
+                            while let Some(i) = self.doc.dom.get_by_ref(cur) {
+                                if mines.contains(&cur) {
+                                    if !rig::in_joints_key(&self.doc, cur, j) {
+                                        dirty_players.insert(cur);
+                                    }
+                                    break;
+                                }
+                                cur = i.parent();
+                            }
+                        }
+                    };
                     MOTION.with(|motion| {
                         for m in list {
                             match m {
                                 doc::Mark::Prop(r, name) => {
                                     // 98%+ of per-frame marks are pose/velocity writes; skip before hashing member_of.
-                                    if name == cf_key || name == tr_key || name == alv_key || name == aav_key {
+                                    if name == cf_key {
+                                        for &j in s.physics.rigid_joints_at(r) {
+                                            reframe(j, &mut dirty_players);
+                                        }
+                                        continue;
+                                    }
+                                    if name == tr_key || name == alv_key || name == aav_key {
+                                        continue;
+                                    }
+                                    if matches!(name.as_str(), "C0" | "C1") {
+                                        reframe(r, &mut dirty_players);
                                         continue;
                                     }
                                     let is_joint_prop = matches!(
                                         name.as_str(),
-                                        "Part0" | "Part1" | "Part0Internal" | "Part1Internal" | "Enabled" | "Attachment0" | "Attachment1"
+                                        "Part0" | "Part1" | "Part0Internal" | "Part1Internal" | "Enabled" | "Attachment0" | "Attachment1" | "IsKinematic"
                                     );
                                     if let Some(&(model, part)) = npcs.member_of.get(&r) {
                                         let relevant = if part { !motion.contains(&name) } else { name == name_key || is_joint_prop };
@@ -1388,6 +1438,11 @@ impl Game {
                             }
                         }
                     });
+                }
+            }
+            for (m, j) in reframed {
+                if let Some(v) = npcs.by_model.get_mut(&m).and_then(|n| n.view.as_mut()) {
+                    v.reframed.push(j);
                 }
             }
             for m in dirty {
@@ -1598,7 +1653,8 @@ fn npc_view(doc: &Document, npcs: &mut Npcs, model: Ref) {
         members.push(r);
         npcs.member_of.insert(r, (model, part));
         // (A part without a pose isn't part of the body.)
-        if part && roblox_editor_render::scene::xform_of(doc, r).is_some() {
+        // (Nor is a limb its joint leaves to the physics.)
+        if part && !n.rig.loose.contains(&r) && roblox_editor_render::scene::xform_of(doc, r).is_some() {
             parts.push(r);
         }
     }
@@ -1626,10 +1682,10 @@ fn npc_view(doc: &Document, npcs: &mut Npcs, model: Ref) {
     } else {
         0.0
     };
-    let own: std::collections::HashSet<Ref, rustc_hash::FxBuildHasher> = parts.iter().copied().collect();
+    let own: std::collections::HashSet<Ref, rustc_hash::FxBuildHasher> = parts.iter().chain(&n.rig.loose).copied().collect();
     let collide: HashMap<Ref, bool> = parts.iter().map(|r| (*r, !matches!(doc.prop(*r, "CanCollide"), Some(Variant::Bool(false))))).collect();
     let head = doc.find_named(model, "Head");
-    n.view = Some(NpcView { parts, own, collide, legs, head, members, verified: None, stale: false, applied_collide: None, applied_freefall: None });
+    n.view = Some(NpcView { parts, own, collide, legs, head, members, verified: None, stale: false, reframed: Vec::new(), applied_collide: None, applied_freefall: None });
 }
 
 
@@ -1923,6 +1979,90 @@ mod tests {
         "#);
     }
 
+    /// A script moving a joint of a standing NPC (C0, C1, or the attachment
+    /// that is one) moves the limb and what is held on it, with no other
+    /// change to the character; so does moving the joint every frame.
+    #[test]
+    fn moving_a_joint_of_a_standing_npc_moves_what_it_holds() {
+        let mut game = Game::new(None);
+        game.start_play(RunMode::Run, &mut (), false, None);
+        let ctx = egui::Context::default();
+        let mut run = |frames: usize, src: &str| {
+            for _ in 0..frames {
+                game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+            }
+            assert_eq!(game.run_luau(Side::Server, src), None);
+        };
+        run(0, r#"
+            local floor = Instance.new("Part")
+            floor.Anchored, floor.Size, floor.CFrame, floor.Parent = true, Vector3.new(80, 1, 40), CFrame.new(5000, 500, 5000), workspace
+            local function npc(x, kind)
+                local m = game:GetService("Players"):CreateHumanoidModelFromDescription(Instance.new("HumanoidDescription"), kind)
+                m.Parent = workspace
+                m:PivotTo(CFrame.new(x, 504, 5000))
+                return m
+            end
+            local function prop(m, limb, class, outside)
+                local p = Instance.new("Part")
+                p.Size, p.CanCollide, p.Massless, p.CFrame, p.Parent = Vector3.one, false, true, limb.CFrame, outside and workspace or m
+                local j = Instance.new(class)
+                if class == "Weld" then
+                    j.Part0, j.Part1 = limb, p
+                else
+                    local a, b = Instance.new("Attachment"), Instance.new("Attachment")
+                    a.Parent, b.Parent = limb, p
+                    j.Attachment0, j.Attachment1 = a, b
+                end
+                j.Parent = p
+                return p, j
+            end
+            local r6, r15 = npc(4990, Enum.HumanoidRigType.R6), npc(5010, Enum.HumanoidRigType.R15)
+            _G.t = { r6 = r6, r15 = r15 }
+            _G.t.welded, _G.t.weld = prop(r6, r6.Head, "Weld", true)
+            _G.t.fixed, _G.t.rigid = prop(r15, r15.Head, "RigidConstraint")
+            function _G.at(limb, part) return limb.CFrame:PointToObjectSpace(part.Position) end
+        "#);
+        run(120, r#"
+            local t = _G.t
+            local shoulder = t.r6.Torso["Right Shoulder"]
+            assert(shoulder:IsA("Motor6D"), shoulder.ClassName)
+            local arm = t.r15:FindFirstChild("RightShoulder", true)
+            t.a, t.b = _G.at(t.r6.Torso, t.r6["Right Arm"]), _G.at(t.r15.UpperTorso, t.r15.RightUpperArm)
+            t.c, t.d = _G.at(t.r6.Head, t.welded), _G.at(t.r15.Head, t.fixed)
+            shoulder.C0 = CFrame.new(0, 2, 0) * shoulder.C0
+            if arm:IsA("AnimationConstraint") then
+                arm.Attachment0.CFrame = CFrame.new(0, 2, 0) * arm.Attachment0.CFrame
+            else
+                arm.C0 = CFrame.new(0, 2, 0) * arm.C0
+            end
+            t.weld.C0 = CFrame.new(0, 2, 0)
+            t.rigid.Attachment0.CFrame = CFrame.new(0, 2, 0)
+        "#);
+        run(10, r#"
+            local t = _G.t
+            local function up(what, now, before)
+                local d = now - before
+                assert(d.Y > 1.8 and d.Y < 2.2, what .. " moved " .. tostring(d))
+            end
+            up("Motor6D.C0", _G.at(t.r6.Torso, t.r6["Right Arm"]), t.a)
+            up("shoulder attachment", _G.at(t.r15.UpperTorso, t.r15.RightUpperArm), t.b)
+            up("Weld.C0", _G.at(t.r6.Head, t.welded), t.c)
+            up("RigidConstraint attachment", _G.at(t.r15.Head, t.fixed), t.d)
+            t.n = 0
+            t.step = game:GetService("RunService").Stepped:Connect(function()
+                t.n += 1
+                t.r6.Torso["Right Shoulder"].C1 *= CFrame.new(0, 0.01, 0)
+            end)
+            t.a = _G.at(t.r6.Torso, t.r6["Right Arm"])
+        "#);
+        run(60, r#"
+            local t = _G.t
+            t.step:Disconnect()
+            local d = (_G.at(t.r6.Torso, t.r6["Right Arm"]) - t.a).Magnitude
+            assert(t.n >= 50 and math.abs(d - t.n * 0.01) < 0.03, "each frame: " .. d .. " after " .. t.n)
+        "#);
+    }
+
     /// A rig's own joints make no connector while both ends are on its one body
     /// (`SjCache::rigid`); one hung on a loose part instead holds that part.
     #[test]
@@ -2185,6 +2325,128 @@ mod tests {
                     assert(r.torso:FindFirstChild("Neck") ~= nil, 'BreakJointsOnDeath=false must keep Neck intact')
                 "#
             ),
+            None
+        );
+    }
+
+    /// Roblox's ragdoll for upgraded avatar joints (devforum 4656414): the
+    /// limbs' AnimationConstraints stop being kinematic, Root and Waist stay,
+    /// the avatar's own BallSocketConstraints hold and limit the limbs. Back
+    /// to IsKinematic, the joints follow the animation again.
+    #[test]
+    fn upgraded_joints_ragdoll_and_return_to_the_animation() {
+        let mut game = Game::new(None);
+        game.start_play(RunMode::Run, &mut (), false, None);
+        let setup = r#"
+            local floor = Instance.new("Part")
+            floor.Anchored = true
+            floor.Size = Vector3.new(100, 1, 100)
+            floor.CFrame = CFrame.new(5000, 500, 5000)
+            floor.Parent = workspace
+            local m = game:GetService("Players"):CreateHumanoidModelFromDescription(
+                Instance.new("HumanoidDescription"), Enum.HumanoidRigType.R15)
+            m:PivotTo(CFrame.new(5000, 504, 5000))
+            m.Parent = workspace
+            local joints = {}
+            for _, j in m:GetDescendants() do
+                if j:IsA("AnimationConstraint") then joints[j.Name] = j end
+            end
+            assert(joints.Neck and joints.LeftElbow and joints.Root, "upgraded joints")
+            assert(joints.Neck.IsKinematic, "an avatar's joints are kinematic")
+            assert(not pcall(function() joints.Neck.C0 = CFrame.new(1, 2, 3) end) , "C0 is read-only")
+            local function set(on)
+                m.Humanoid.PlatformStand = on
+                for name, j in joints do
+                    if name ~= "Root" and name ~= "Waist" then
+                        j.IsKinematic = not on
+                        j.MaxForce, j.MaxTorque = 0, 0
+                    end
+                end
+            end
+            local function bend(name)
+                local j = joints[name]
+                local rel = j.Attachment0.WorldCFrame:ToObjectSpace(j.Attachment1.WorldCFrame)
+                return select(2, (rel * j.Transform:Inverse()):ToAxisAngle()), rel.Position.Magnitude
+            end
+            _G.rag = { m = m, set = set, bend = bend, joints = joints }
+        "#;
+        assert_eq!(game.run_luau(Side::Server, setup), None);
+        let ctx = egui::Context::default();
+        let mut ticks = |game: &mut Game, n| {
+            for _ in 0..n {
+                game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+            }
+        };
+        ticks(&mut game, 60);
+        let follows = r#"
+            for name in _G.rag.joints do
+                local turn, apart = _G.rag.bend(name)
+                assert(turn < 0.05 and apart < 0.05, `{name} is off by {turn} rad, {apart} studs`)
+            end
+        "#;
+        assert_eq!(game.run_luau(Side::Server, follows), None);
+        // One arm goes limp on its own: the character stands on, the arm
+        // hangs from its shoulder.
+        let arm = r#"
+            for _, name in { "RightShoulder", "RightElbow" } do
+                local j = _G.rag.joints[name]
+                j.IsKinematic = ARM
+                j.MaxForce, j.MaxTorque = 0, 0
+            end
+        "#;
+        assert_eq!(game.run_luau(Side::Server, &arm.replace("ARM", "false")), None);
+        assert_eq!(game.run_luau(Side::Server, "_G.rag.m.RightHand:ApplyImpulse(Vector3.new(0, 0, 8))"), None);
+        ticks(&mut game, 12);
+        assert_eq!(
+            game.run_luau(
+                Side::Server,
+                r#"
+                    local r = _G.rag
+                    local turn, apart = r.bend("RightShoulder")
+                    assert(turn > 0.1 and apart < 0.2, `the arm swings: {turn} rad, {apart} studs`)
+                    assert(r.bend("LeftShoulder") < 0.05, "the other arm holds")
+                    assert(r.m.Head.Position.Y > 504, "it stands")
+                "#
+            ),
+            None
+        );
+        assert_eq!(game.run_luau(Side::Server, &arm.replace("ARM", "true")), None);
+        ticks(&mut game, 30);
+        assert_eq!(game.run_luau(Side::Server, follows), None);
+        assert_eq!(game.run_luau(Side::Server, "_G.rag.set(true)"), None);
+        ticks(&mut game, 2);
+        // (Its new state left the limbs without collisions.)
+        assert_eq!(
+            game.run_luau(
+                Side::Server,
+                "for _, p in _G.rag.m:GetChildren() do if p:IsA('BasePart') and p.Name ~= 'HumanoidRootPart' then p.CanCollide = true end end"
+            ),
+            None
+        );
+        ticks(&mut game, 150);
+        assert_eq!(
+            game.run_luau(
+                Side::Server,
+                r#"
+                    local r, moved = _G.rag, 0
+                    for name in r.joints do
+                        local turn, apart = r.bend(name)
+                        assert(apart < 0.35, `{name} came apart: {apart}`)
+                        if turn > 0.2 then moved += 1 end
+                    end
+                    assert(moved >= 4, `only {moved} joints gave way`)
+                    assert(r.bend("Waist") < 0.05, "Waist stays kinematic")
+                    assert(r.m.Head.Position.Y < 504, "it lies down: " .. r.m.Head.Position.Y)
+                    r.set(false)
+                    r.m.Humanoid:ChangeState(Enum.HumanoidStateType.GettingUp)
+                "#
+            ),
+            None
+        );
+        ticks(&mut game, 180);
+        assert_eq!(game.run_luau(Side::Server, follows), None);
+        assert_eq!(
+            game.run_luau(Side::Server, "assert(_G.rag.m.Head.Position.Y > 504, 'stands: ' .. _G.rag.m.Head.Position.Y)"),
             None
         );
     }

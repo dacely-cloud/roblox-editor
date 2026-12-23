@@ -88,17 +88,11 @@ pub(super) fn is_adornment(class: &str) -> bool {
         )
 }
 
-fn adorn_rgb(d: &Document, a: Ref, key_c3: &str, key_bc: &str, default: [f32; 3]) -> [f32; 3] {
-    match d.prop(a, key_c3) {
+fn adorn_rgb(d: &Document, a: Ref, key: &str, default: [f32; 3]) -> [f32; 3] {
+    match d.prop(a, key) {
         Some(Variant::Color3(c)) => [c.r, c.g, c.b],
-        Some(Variant::Color3uint8(c)) => [c.r as f32 / 255.0, c.g as f32 / 255.0, c.b as f32 / 255.0],
-        _ => match d.prop(a, key_bc) {
-            Some(Variant::BrickColor(b)) => {
-                let u = b.to_color3uint8();
-                [u.r as f32 / 255.0, u.g as f32 / 255.0, u.b as f32 / 255.0]
-            }
-            _ => default,
-        },
+        Some(Variant::Color3uint8(c)) => [c.r, c.g, c.b].map(|c| f32::from(c) / 255.0),
+        _ => default,
     }
 }
 
@@ -526,14 +520,14 @@ impl Gui {
                 continue;
             }
             let Some((cf, size)) = adornee(d, a) else { continue };
-            let rgb = adorn_rgb(d, a, "Color3", "Color", [13.0 / 255.0, 105.0 / 255.0, 172.0 / 255.0]);
+            let rgb = adorn_rgb(d, a, "Color3", [13.0 / 255.0, 105.0 / 255.0, 172.0 / 255.0]);
             let color = [rgb[0], rgb[1], rgb[2], alpha];
             match class.as_str() {
                 "SelectionBox" => {
                     let h = size * 0.5 + Vec3::splat(0.02);
                     let surf_t = num(d, a, "SurfaceTransparency", 1.0).clamp(0.0, 1.0);
                     if surf_t < 0.999 {
-                        let srgb = adorn_rgb(d, a, "SurfaceColor3", "SurfaceColor", rgb);
+                        let srgb = adorn_rgb(d, a, "SurfaceColor3", rgb);
                         out.push(AdornDraw {
                             xf: cf,
                             scale: h * 2.0,
@@ -575,7 +569,7 @@ impl Gui {
                     let surf_t = num(d, a, "SurfaceTransparency", 1.0).clamp(0.0, 1.0);
                     if surf_t < 0.999 {
                         let rad = (size * 0.5).length().max(0.5);
-                        let srgb = adorn_rgb(d, a, "SurfaceColor3", "SurfaceColor", rgb);
+                        let srgb = adorn_rgb(d, a, "SurfaceColor3", rgb);
                         out.push(AdornDraw {
                             xf: cf,
                             scale: Vec3::splat(rad),
@@ -748,7 +742,7 @@ impl Gui {
             if alpha <= 0.001 {
                 continue;
             }
-            let rgb = adorn_rgb(d, a, "Color3", "Color", [13.0 / 255.0, 105.0 / 255.0, 172.0 / 255.0]);
+            let rgb = adorn_rgb(d, a, "Color3", [13.0 / 255.0, 105.0 / 255.0, 172.0 / 255.0]);
             let col = rgba(rgb, alpha);
 
             // Non-Adornee 3D adornments: SelectionPartLasso, SelectionPointLasso, FloorWire.
@@ -801,7 +795,7 @@ impl Gui {
                     let pt = |x: f32, y: f32, z: f32| cf.apply(Vec3::new(x * h.x, y * h.y, z * h.z));
                     let surf_t = num(d, a, "SurfaceTransparency", 1.0).clamp(0.0, 1.0);
                     if surf_t < 0.999 {
-                        let srgb = adorn_rgb(d, a, "SurfaceColor3", "SurfaceColor", rgb);
+                        let srgb = adorn_rgb(d, a, "SurfaceColor3", rgb);
                         let scol = rgba(srgb, (1.0 - surf_t) * alpha);
                         let faces = vec![
                             vec![pt(1., -1., -1.), pt(1., 1., -1.), pt(1., 1., 1.), pt(1., -1., 1.)],
@@ -837,7 +831,7 @@ impl Gui {
                     if surf_t < 0.999 && !self.depth_tested_adorn_gpu {
                         if let Some(p) = proj(cf.pos) {
                             let px = rad / cam.world_per_px(rect, cf.pos).max(1e-4);
-                            let srgb = adorn_rgb(d, a, "SurfaceColor3", "SurfaceColor", rgb);
+                            let srgb = adorn_rgb(d, a, "SurfaceColor3", rgb);
                             painter.circle_filled(p, px, rgba(srgb, (1.0 - surf_t) * alpha));
                         }
                     }

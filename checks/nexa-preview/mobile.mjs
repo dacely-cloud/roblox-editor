@@ -74,8 +74,9 @@ export async function checkMobile(call, evaluate, command, screenshot, {width, h
   await expectHud('11110');
   await touch('touchCancel');
   await expectHud('11111');
-  await touch('touchStart', forward);
-  await command('restart', 'playing');
+  // A finger that lands in the very moment of Restart belongs to the game that ends.
+  await Promise.all([touch('touchStart', forward), command('restart', 'playing')]);
+  await pause(3000);
   await touch('touchEnd');
   await expectHud('10000');
   if (stock) {

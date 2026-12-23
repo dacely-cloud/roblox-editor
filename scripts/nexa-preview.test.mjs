@@ -341,6 +341,52 @@ test('named keys are left to the game and empty the field', () => {
   assert.equal(field.value, '');
 });
 
+test('motors hold their level until the next call and rest while the page is hidden or the game has stopped', () => {
+  const calls = [];
+  let repeat;
+  const listeners = {};
+  const document = {hidden: false, addEventListener: (type, handler) => { listeners[type] = handler; }};
+  const vibrationActuator = {
+    effects: ['dual-rumble', 'trigger-rumble'],
+    async playEffect(kind, {strongMagnitude, rightTrigger}) { calls.push([kind, strongMagnitude, rightTrigger]); },
+    async reset() { calls.push(['reset']); },
+  };
+  const context = {
+    document,
+    navigator: {
+      getGamepads: () => [null, {vibrationActuator}, {}],
+      vibrate: pattern => calls.push(['device', pattern ? pattern.slice(0, 2).join() : 0]),
+    },
+    setInterval: handler => { repeat = handler; return 1; },
+    clearInterval: () => { repeat = undefined; },
+  };
+  pageScript.runInNewContext(context);
+  const ended = new AbortController();
+  const haptics = context.playHaptics(ended.signal);
+  const taken = () => calls.splice(0);
+  haptics.turn(1, [1, 0, 0, 0]);
+  assert.deepEqual(taken(), [], 'no game plays');
+  haptics.start();
+  haptics.turn(1, new Float32Array([0.5, 0, 0, 0]));
+  haptics.turn(1, new Float32Array([0.501, 0, 0, 0]));
+  haptics.turn(2, [1, 0, 0, 0]);
+  assert.deepEqual(taken(), [['dual-rumble', 0.5, 0]]);
+  repeat();
+  haptics.turn(1, [0.5, 0, 0, 1]);
+  assert.deepEqual(taken(), [['dual-rumble', 0.5, 0], ['trigger-rumble', 0.5, 1]]);
+  document.hidden = true;
+  listeners.visibilitychange();
+  repeat();
+  assert.deepEqual(taken(), [['reset']]);
+  document.hidden = false;
+  haptics.turn(null, [0.25, 0, 0, 0]);
+  haptics.stop();
+  assert.deepEqual(taken(), [['device', '10,30'], ['reset'], ['device', 0]]);
+  assert.equal(repeat, undefined);
+  haptics.turn(1, [1, 0, 0, 0]);
+  assert.deepEqual(taken(), []);
+});
+
 test('WebKit keeps its canvas and never starts the player in a worker', () => {
   const start = vendor => {
     let workers = 0;

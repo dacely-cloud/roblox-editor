@@ -19,7 +19,7 @@ pub enum MenuPage {
     #[default]
     People,
     Settings,
-    Captures,
+    Gallery,
     Report,
     Help,
     ConfirmReset,
@@ -29,7 +29,7 @@ pub enum MenuPage {
 const TABS: [(MenuPage, &str, &str); 5] = [
     (MenuPage::People, "People", "users"),
     (MenuPage::Settings, "Settings", "settings"),
-    (MenuPage::Captures, "Captures", "camera"),
+    (MenuPage::Gallery, "Gallery", "photo"),
     (MenuPage::Report, "Report", "flag"),
     (MenuPage::Help, "Help", "help-circle"),
 ];
@@ -88,6 +88,15 @@ pub(crate) fn user_game_settings(lua: &mlua::Lua) -> Option<MenuSettings> {
     })
 }
 
+/// Something in the menu that can be chosen.
+#[derive(Clone, Copy)]
+struct Item {
+    id: egui::Id,
+    rect: Rect,
+    /// On the page (it scrolls), not on the bars around it.
+    paged: bool,
+}
+
 /// The menu's own state for a play session.
 #[derive(Default)]
 pub struct MenuState {
@@ -101,6 +110,16 @@ pub struct MenuState {
     scroll: [f32; 5],
     /// Where each button was drawn last frame (self-test clicks them).
     pub rects: HashMap<&'static str, Rect>,
+    /// What can be chosen, as drawn this frame and the last one, for a
+    /// controller and the arrow keys.
+    items: Vec<Item>,
+    items_before: Vec<Item>,
+    /// The item a controller or the arrow keys are on.
+    nav: Option<egui::Id>,
+    /// It was pressed: the next frame drawn clicks it.
+    press: bool,
+    /// A controller was the last to ask for something.
+    pad: bool,
     /// Client Luau to run next tick (UserGameSettings changes).
     pub lua: Vec<String>,
     /// The Volume slider's level before the first change (MasterVolume × 10).
@@ -158,13 +177,31 @@ const NOMINAL: f32 = 0.794;
 const OPEN_S: f64 = 0.5;
 const CLOSE_S: f64 = 0.4;
 
-const ESC_ICON: &str = "rbxasset://textures/ui/Settings/Help/EscapeIcon.png";
-const LEAVE_ICON: &str = "rbxasset://textures/ui/Settings/Help/LeaveIcon.png";
-const RESET_ICON: &str = "rbxasset://textures/ui/Settings/Help/ResetIcon.png";
-const LESS: &str = "rbxasset://textures/ui/Settings/Slider/Less.png";
-const MORE: &str = "rbxasset://textures/ui/Settings/Slider/More.png";
-const LEFT: &str = "rbxasset://textures/ui/Settings/Slider/Left.png";
-const RIGHT: &str = "rbxasset://textures/ui/Settings/Slider/Right.png";
+/// The Resume button, the menu's first choice.
+const PRIMARY: Color32 = Color32::from_rgb(51, 95, 230);
+
+/// The menu's measures: on a phone the bars take less of the screen.
+#[derive(Clone, Copy)]
+struct Measure {
+    compact: bool,
+    bar: f32,
+    bottom: f32,
+    pad_x: f32,
+    pad_bottom: f32,
+}
+
+impl Measure {
+    fn of(safe: Rect) -> Self {
+        let compact = safe.width() < 640.0 || safe.height() < 480.0;
+        Self {
+            compact,
+            bar: if compact { 48.0 } else { BAR_H },
+            bottom: if compact { 60.0 } else { BOTTOM_H },
+            pad_x: if compact { 10.0 } else { PAD_X },
+            pad_bottom: if compact { 0.0 } else { PAD_BOTTOM },
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 enum Weight {
@@ -239,6 +276,20 @@ struct Asked {
     inspect_user: Option<i64>,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum ButtonLook {
+    Plain,
+    Primary,
+    /// Shown, but it does nothing now.
+    Off,
+}
+
+impl ButtonLook {
+    fn plain(interactive: bool) -> Self {
+        if interactive { Self::Plain } else { Self::Off }
+    }
+}
+
 impl Game {
     /// The Device Simulator's Android back button: Roblox's in-game menu
     /// opens or closes (GuiService.MenuOpened fires), with no key event
@@ -288,10 +339,124 @@ hub:ToggleVisibility()"#,
             g.menu.changed_at = Some(now);
             if g.menu_open {
                 // SettingsHub opens on its first tab (People).
+                g.menu.nav = None;
                 g.menu.page = MenuPage::People;
                 g.menu.back = None;
             }
         }
+    }
+
+    /// What was asked for in the top bar or on a controller.
+    pub(crate) fn core_request(&mut self, request: CoreRequest) {
+        if !self.show_core_gui {
+            return;
+        }
+        let open = self.play.as_ref().is_some_and(|s| s.game.menu_open);
+        if let Some(s) = self.play.as_mut() {
+            s.game.menu.pad = !matches!(request, CoreRequest::Menu | CoreRequest::Emotes);
+        }
+        match request {
+            CoreRequest::Menu | CoreRequest::MenuPad => {
+                if self.gui.focus.take().is_some() {
+                    roblox_editor_engine::gui::share().focus = None;
+                }
+                if let Some(s) = self.play.as_mut() {
+                    s.game.chat_open = false;
+                }
+                self.android_back();
+            }
+            CoreRequest::Emotes => crate::emote_wheel::toggle(),
+            CoreRequest::Report | CoreRequest::Respawn => {
+                if !open {
+                    self.core_request(CoreRequest::Menu);
+                }
+                if let Some(g) = self.play.as_mut().map(|s| &mut s.game).filter(|g| g.menu_open) {
+                    if request == CoreRequest::Report {
+                        g.menu.page = MenuPage::Report;
+                    } else {
+                        g.menu.back = Some(MenuPage::People);
+                        g.menu.page = MenuPage::ConfirmReset;
+                    }
+                }
+            }
+            CoreRequest::MenuMove(x, y) if open => self.menu_move(x, y),
+            CoreRequest::MenuPress if open => {
+                if let Some(s) = self.play.as_mut() {
+                    s.game.menu.press = true;
+                }
+            }
+            CoreRequest::MenuTab(by) if open => {
+                if let Some(m) = self.play.as_mut().map(|s| &mut s.game.menu).filter(|m| m.back.is_none()) {
+                    let at = TABS.iter().position(|t| t.0 == m.page).unwrap_or(0) as i32;
+                    m.page = TABS[(at + i32::from(by)).rem_euclid(TABS.len() as i32) as usize].0;
+                    m.nav = None;
+                }
+            }
+            CoreRequest::MenuMove(..) | CoreRequest::MenuPress | CoreRequest::MenuTab(_) => {}
+        }
+    }
+
+    /// Goes to the nearest item that way, scrolling the page to it.
+    fn menu_move(&mut self, x: i8, y: i8) {
+        let Some(m) = self.play.as_mut().map(|s| &mut s.game.menu) else { return };
+        let way = Vec2::new(f32::from(x), f32::from(y));
+        let from = m.items_before.iter().find(|i| Some(i.id) == m.nav).copied();
+        let next = match from {
+            None => m.items_before.first().copied(),
+            Some(from) => m
+                .items_before
+                .iter()
+                .filter(|i| i.id != from.id)
+                .filter_map(|i| {
+                    // (from edge to edge along the way, so wide rows count as near)
+                    let gap = i.rect.center() - from.rect.center();
+                    let along = gap.dot(way);
+                    let across = if x != 0 {
+                        (i.rect.top() - from.rect.bottom()).max(from.rect.top() - i.rect.bottom()).max(0.0)
+                    } else {
+                        (i.rect.left() - from.rect.right()).max(from.rect.left() - i.rect.right()).max(0.0)
+                    };
+                    (along > 1.0).then_some((along + 3.0 * across, *i))
+                })
+                .min_by(|a, b| a.0.total_cmp(&b.0))
+                .map(|(_, i)| i),
+        };
+        let Some(next) = next else { return };
+        m.nav = Some(next.id);
+        if let Some(view) = m.rects.get("page").copied().filter(|_| next.paged) {
+            let tab = TABS.iter().position(|t| t.0 == m.page).unwrap_or(0);
+            let under = next.rect.bottom() + 8.0 - view.bottom();
+            let over = view.top() + 8.0 - next.rect.top();
+            m.scroll[tab] = (m.scroll[tab] + under.max(0.0) - over.max(0.0)).max(0.0);
+        }
+    }
+
+    /// One thing that can be chosen: (pointed at or selected, chosen).
+    fn menu_hit(&mut self, ui: &egui::Ui, p: &egui::Painter, r: Rect, key: impl std::hash::Hash + std::fmt::Debug, interactive: bool) -> (bool, bool) {
+        let id = ui.id().with(("game_menu", key));
+        let resp = ui.interact(r, id, Sense::click());
+        let Some(m) = self.play.as_mut().map(|s| &mut s.game.menu).filter(|_| interactive) else {
+            return (false, false);
+        };
+        let paged = m.rects.get("page").is_some_and(|v| p.clip_rect().bottom() <= v.bottom() + 1.0);
+        m.items.push(Item { id, rect: r, paged });
+        let on = m.nav == Some(id);
+        if on {
+            p.rect_stroke(r, CornerRadius::same(RADIUS as u8), Stroke::new(2.0, Color32::WHITE), egui::StrokeKind::Inside);
+        }
+        (resp.hovered() || on, resp.clicked() || on && m.press)
+    }
+
+    /// ResetButtonCallback(false) takes the player's way to respawn away.
+    fn menu_can_reset(&self) -> bool {
+        self.play.as_ref().and_then(|s| s.presentation.as_ref()).map_or_else(
+            || {
+                self.play_side_lua(Side::Client)
+                    .and_then(|lua| roblox_editor_engine::runtime::ext::reset_enabled(lua).ok())
+                    .unwrap_or(true)
+            },
+            |view| view.reset_on,
+        )
     }
 
     /// Keys while the menu is open: R and L open Reset Character / Leave
@@ -306,12 +471,30 @@ hub:ToggleVisibility()"#,
         {
             self.toggle_game_menu();
         }
-        let Some(g) = self.play.as_mut().map(|s| &mut s.game).filter(|g| g.menu_open) else {
+        if !self.play.as_ref().is_some_and(|s| s.game.menu_open) {
             return false;
-        };
+        }
+        if let Some(s) = self.play.as_mut().filter(|_| !taps.is_empty()) {
+            s.game.menu.pad = false;
+        }
+        let can_reset = self.menu_can_reset();
+        let picked = self.play.as_ref().is_some_and(|s| s.game.menu.nav.is_some());
         for k in taps {
+            match k {
+                Key::ArrowUp => self.menu_move(0, -1),
+                Key::ArrowDown => self.menu_move(0, 1),
+                Key::ArrowLeft if picked => self.menu_move(-1, 0),
+                Key::ArrowRight if picked => self.menu_move(1, 0),
+                Key::Enter => {
+                    if let Some(s) = self.play.as_mut() {
+                        s.game.menu.press = true;
+                    }
+                }
+                _ => {}
+            }
+            let Some(g) = self.play.as_mut().map(|s| &mut s.game) else { break };
             let on_tab = g.menu.back.is_none();
-            if let Some(profile) = self.preview_quality.as_mut().filter(|_| on_tab) {
+            if let Some(profile) = self.preview_quality.as_mut().filter(|_| on_tab && !picked) {
                 if *k == Key::F10 || *k == Key::Tab {
                     g.menu.page = MenuPage::Settings;
                 }
@@ -334,7 +517,7 @@ hub:ToggleVisibility()"#,
                 }
             }
             match k {
-                egui::Key::R if on_tab => {
+                egui::Key::R if on_tab && can_reset => {
                     g.menu.back = Some(g.menu.page);
                     g.menu.page = MenuPage::ConfirmReset;
                 }
@@ -370,14 +553,17 @@ hub:ToggleVisibility()"#,
     /// (28, 28) in it; a 608 px column centred with "<name>'s Avatar" (bold
     /// 20) 208 px down, the Robux total under it, "Buy items" (120 × 40) on
     /// the right; then a 100 px row per item, 16 px apart (placeholder rows
-    /// while loading). Buying is not wired: it never spends Robux here.
+    /// while loading). Buying needs Roblox: the button is off and says so.
     pub(crate) fn inspect_menu(&mut self, ui: &mut egui::Ui, rect: Rect) {
         let Some(view) = roblox_editor_engine::gui::share().inspect.clone() else { return };
         let ctx = ui.ctx().clone();
         let painter = ui.painter_at(rect);
+        let rect = self.menu_safe_rect(rect);
+        let small = rect.width() < 700.0 || rect.height() < 480.0;
+        let side = if small { 8.0 } else { 31.0 };
         let panel = Rect::from_min_max(
-            Pos2::new(rect.left() + 31.0, rect.top() + 92.0),
-            Pos2::new(rect.right() - 31.0, rect.bottom() - 35.0),
+            Pos2::new(rect.left() + side, rect.top() + if small { 60.0 } else { 92.0 }),
+            Pos2::new(rect.right() - side, rect.bottom() - if small { 8.0 } else { 35.0 }),
         );
         painter.rect_filled(panel, CornerRadius::same(8), Color32::from_rgba_unmultiplied(17, 18, 21, 217));
         // Back arrow.
@@ -395,9 +581,12 @@ hub:ToggleVisibility()"#,
         // Wheel scrolls the list.
         let hovered = ctx.input(|i| i.pointer.hover_pos()).is_some_and(|p| panel.contains(p));
         let wheel = if hovered { ctx.input(|i| i.smooth_scroll_delta.y) } else { 0.0 };
-        let x0 = panel.center().x - 304.0;
+        let column = 608.0_f32.min(panel.width() - 24.0);
+        let x0 = panel.center().x - column / 2.0;
+        // (the title's height in the panel)
+        let head = if small { 60.0 } else { 208.0 };
         let rows = view.items.len().max(if view.loading { 3 } else { 0 });
-        let content_h = 257.0 + rows as f32 * 116.0;
+        let content_h = head + 49.0 + rows as f32 * 116.0;
         let max_scroll = (content_h - panel.height()).max(0.0);
         let scroll = (view.scroll - wheel).clamp(0.0, max_scroll);
         if scroll != view.scroll {
@@ -408,24 +597,24 @@ hub:ToggleVisibility()"#,
         let clip = painter.with_clip_rect(panel.shrink(4.0));
         let top = panel.top() - scroll;
         clip.text(
-            Pos2::new(x0, top + 208.0),
+            Pos2::new(x0, top + head),
             egui::Align2::LEFT_CENTER,
             &view.title,
             font(&ctx, 20.0, Weight::Bold),
             white(1.0),
         );
         clip.text(
-            Pos2::new(x0 + 2.0, top + 231.0),
+            Pos2::new(x0 + 2.0, top + head + 23.0),
             egui::Align2::LEFT_CENTER,
             format!("{} Robux", view.robux),
             font(&ctx, 16.0, Weight::Regular),
             white(0.85),
         );
-        let buy = Rect::from_min_size(Pos2::new(x0 + 488.0, top + 199.0), Vec2::new(120.0, 40.0));
-        clip.rect_filled(buy, CornerRadius::same(8), Color32::from_rgb(44, 64, 140));
-        clip.text(buy.center(), egui::Align2::CENTER_CENTER, "Buy items", font(&ctx, 14.0, Weight::Medium), white(0.7));
+        let buy = Rect::from_min_size(Pos2::new(x0 + column - 120.0, top + head - 9.0), Vec2::new(120.0, 40.0));
+        clip.rect_filled(buy, CornerRadius::same(8), white(0.08));
+        clip.text(buy.center(), egui::Align2::CENTER_CENTER, "Buy in Roblox", font(&ctx, 14.0, Weight::Medium), white(0.45));
         for i in 0..rows {
-            let r = Rect::from_min_size(Pos2::new(x0, top + 257.0 + i as f32 * 116.0), Vec2::new(608.0, 100.0));
+            let r = Rect::from_min_size(Pos2::new(x0, top + head + 49.0 + i as f32 * 116.0), Vec2::new(column, 100.0));
             clip.rect_filled(r, CornerRadius::ZERO, white(0.08));
             if let Some((name, price)) = view.items.get(i) {
                 clip.text(
@@ -496,24 +685,31 @@ hub:ToggleVisibility()"#,
 
         let page = self.play.as_ref().map(|s| s.game.menu.page).unwrap_or_default();
         let confirm = matches!(page, MenuPage::ConfirmReset | MenuPage::ConfirmLeave);
-        // SettingsHub's sizes: the page view is as tall as the screen allows
-        // (5% margins, the bars), at most 600 and at least 150.
-        let pad_x = PAD_X.min((rect.width() * 0.05).max(8.0));
-        let hub_w = HUB_W.min((rect.width() - 2.0 * pad_x - 16.0).max(160.0));
-        let buffer = 0.05 * rect.height();
-        let page_h = (rect.height() - 2.0 * buffer - BAR_H - BOTTOM_H).clamp(120.0, 600.0);
-        let size = if confirm {
-            // The confirmation page: its question (200 tall) and two 200×50 buttons.
-            Vec2::new(hub_w + 2.0 * pad_x, 250.0 + PAD_BOTTOM + 20.0)
+        // The page view is as tall as the screen allows, at most 600.
+        let safe = self.menu_safe_rect(rect);
+        let measure = Measure::of(safe);
+        let pad_x = measure.pad_x;
+        let hub_w = HUB_W.min((safe.width() - 2.0 * pad_x - if measure.compact { 0.0 } else { 16.0 }).max(160.0));
+        let bars = measure.bar + measure.bottom + measure.pad_bottom;
+        // It leaves the top bar free, and as much of the bottom as Roblox's does.
+        let room = if measure.compact {
+            safe.shrink2(Vec2::new(0.0, 4.0))
         } else {
-            Vec2::new(hub_w + 2.0 * pad_x, BAR_H + page_h + BOTTOM_H + PAD_BOTTOM)
+            Rect::from_min_max(safe.min + Vec2::new(0.0, 66.0), safe.max - Vec2::new(0.0, 46.0))
         };
-        // Centred, 10 px low (Theme.MenuContainerPosition).
-        let container = Rect::from_center_size(rect.center() + Vec2::new(0.0, 10.0 + dy), size);
+        let page_h = (room.height() - bars).clamp(60.0, 600.0);
+        let size = if confirm {
+            // The confirmation page: its question and two buttons.
+            Vec2::new(hub_w + 2.0 * pad_x, 270.0_f32.min(safe.height() - 8.0))
+        } else {
+            Vec2::new(hub_w + 2.0 * pad_x, page_h + bars)
+        };
+        let container = Rect::from_center_size(if confirm { safe } else { room }.center() + Vec2::new(0.0, dy), size);
         painter.rect_filled(
             container,
             CornerRadius::same(CONTAINER_RADIUS as u8),
-            Color32::from_black_alpha((CONTAINER_ALPHA * 255.0) as u8),
+            // (over the top bar on a small screen: its buttons must not shine through)
+            Color32::from_black_alpha((if measure.compact { 0.94 } else { CONTAINER_ALPHA } * 255.0) as u8),
         );
         // The menu takes the mouse over the whole view (its Modal shield):
         // nothing under it is hovered or clicked.
@@ -521,7 +717,7 @@ hub:ToggleVisibility()"#,
         let _ = shield;
         let inner = Rect::from_min_max(
             container.min + Vec2::new(pad_x, 0.0),
-            container.max - Vec2::new(pad_x, PAD_BOTTOM),
+            container.max - Vec2::new(pad_x, measure.pad_bottom),
         );
         let mut asked = Asked::default();
         let mut rects: HashMap<&'static str, Rect> = HashMap::new();
@@ -531,8 +727,8 @@ hub:ToggleVisibility()"#,
         if confirm {
             self.menu_confirm(ui, &painter, inner, page, interactive, &mut asked, &mut rects);
         } else {
-            // HubBar: five tabs, 1/5 wide each, a divider underneath.
-            let bar = Rect::from_min_size(inner.min, Vec2::new(inner.width(), BAR_H));
+            // HubBar: the tabs side by side, a divider underneath.
+            let bar = Rect::from_min_size(inner.min, Vec2::new(inner.width(), measure.bar));
             self.menu_tabs(ui, &painter, bar, page, interactive, &mut asked);
             let view = Rect::from_min_size(
                 Pos2::new(inner.min.x, bar.max.y + 1.0),
@@ -542,11 +738,20 @@ hub:ToggleVisibility()"#,
             self.menu_page(ui, &painter, view, page, interactive, &mut asked, &mut rects);
             let bottom = Rect::from_min_size(
                 Pos2::new(inner.min.x, view.max.y),
-                Vec2::new(inner.width(), BOTTOM_H),
+                Vec2::new(inner.width(), measure.bottom),
             );
             self.menu_bottom(ui, &painter, bottom, interactive, &mut asked, &mut rects);
         }
+        if let Some(m) = self.play.as_mut().map(|s| &mut s.game.menu) {
+            m.items_before = std::mem::take(&mut m.items);
+            m.press = false;
+        }
         self.menu_apply(&ctx, asked, rects);
+    }
+
+    /// The part of the view that no notch or rounded corner cuts.
+    fn menu_safe_rect(&self, rect: Rect) -> Rect {
+        self.device.as_ref().map_or_else(|| self.native_safe_rect(rect), |v| v.safe_rect_win())
     }
 
     fn menu_apply(&mut self, ctx: &egui::Context, asked: Asked, rects: HashMap<&'static str, Rect>) {
@@ -569,6 +774,7 @@ hub:ToggleVisibility()"#,
                 _ => g.menu.back = None,
             }
             g.menu.page = p;
+            g.menu.nav = None;
         }
         if keep && (asked.sensitivity.is_some() || asked.volume.is_some() || asked.inverted.is_some()) {
             roblox_editor_core::game_settings::update(|saved| {
@@ -663,8 +869,7 @@ hub:ToggleVisibility()"#,
         }
     }
 
-    /// A Utility:MakeStyledButton: clear, a 1 px White 0.3 stroke, 8 px
-    /// corners, IGM_ButtonHover under the pointer.
+    /// A button of the bottom bar or a page, with the key that does the same.
     #[allow(clippy::too_many_arguments)]
     fn menu_button(
         &mut self,
@@ -674,50 +879,38 @@ hub:ToggleVisibility()"#,
         id: &'static str,
         label: &str,
         hint: Option<&str>,
-        text_px: f32,
-        interactive: bool,
+        look: ButtonLook,
         rects: &mut HashMap<&'static str, Rect>,
     ) -> bool {
         let ctx = ui.ctx().clone();
-        let resp = ui.interact(r, ui.id().with(("game_menu", id)), Sense::click());
         rects.insert(id, r);
-        let hovered = interactive && resp.hovered();
-        if hovered {
-            painter.rect_filled(r, CornerRadius::same(RADIUS as u8), HOVER);
+        let (hovered, clicked) = self.menu_hit(ui, painter, r, id, look != ButtonLook::Off);
+        let corner = CornerRadius::same(RADIUS as u8);
+        let alpha = if look == ButtonLook::Off { 0.3 } else { 0.95 };
+        if look == ButtonLook::Primary {
+            painter.rect_filled(r, corner, if hovered { PRIMARY.gamma_multiply(1.2) } else { PRIMARY });
+        } else {
+            painter.rect_filled(r, corner, if hovered { HOVER } else { white(0.08) });
         }
-        painter.rect_stroke(
-            r,
-            CornerRadius::same(RADIUS as u8),
-            Stroke::new(1.0, white(SECONDARY_A)),
-            egui::StrokeKind::Inside,
-        );
-        let mut text_rect = r;
-        if let Some(icon) = hint {
-            // The key hint: 33 × 33, 2.5% in from the left, tinted like the text.
-            let pad = r.width() * 0.025;
-            let ir = Rect::from_min_size(
-                Pos2::new(r.min.x + pad, r.center().y - 16.5),
-                Vec2::splat(33.0),
+        let text = painter.layout_no_wrap(label.to_string(), font(&ctx, 22.0 * NOMINAL, Weight::Medium), white(alpha));
+        let hint = hint
+            .map(|key| painter.layout_no_wrap(key.to_string(), font(&ctx, 13.0, Weight::Bold), white(alpha)))
+            // (the bar's three buttons alike: all with their key or none)
+            .filter(|_| r.width() >= 150.0);
+        // The key and the label, centred together.
+        let mut middle = r.center().x;
+        if let Some(key) = hint {
+            let side = (key.size().x + 6.0).max(26.0);
+            middle += (side + 14.0) / 2.0;
+            let cap = Rect::from_center_size(
+                Pos2::new(middle - text.size().x / 2.0 - 14.0 - side / 2.0, r.center().y),
+                Vec2::new(side, 26.0),
             );
-            if let Some((tex, _)) = self.gui.texture(&ctx, &mut self.assets, None, icon) {
-                painter.image(
-                    tex,
-                    ir,
-                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                    white(SECONDARY_A),
-                );
-            }
-            text_rect.min.x = ir.max.x;
-            text_rect.max.x -= pad;
+            painter.rect_stroke(cap, CornerRadius::same(4), Stroke::new(1.5, white(0.7 * alpha)), egui::StrokeKind::Inside);
+            painter.galley(cap.center() - key.size() / 2.0, key, white(alpha));
         }
-        painter.text(
-            text_rect.center(),
-            egui::Align2::CENTER_CENTER,
-            label,
-            font(&ctx, text_px, Weight::Medium),
-            white(SECONDARY_A),
-        );
-        interactive && resp.clicked()
+        painter.galley(Pos2::new(middle, r.center().y) - text.size() / 2.0, text, white(alpha));
+        clicked
     }
 
     fn menu_tabs(
@@ -730,18 +923,14 @@ hub:ToggleVisibility()"#,
         asked: &mut Asked,
     ) {
         let ctx = ui.ctx().clone();
-        // The offline player has neither a capture gallery nor a reporting
-        // endpoint. Keep People, Settings and Help in the existing menu.
-        let offline = roblox_editor_core::offline::enabled();
-        let tabs = TABS.iter().filter(|tab| {
-            !offline || !matches!(tab.0, MenuPage::Captures | MenuPage::Report)
-        });
-        let w = bar.width() / tabs.clone().count() as f32;
-        let title = font(&ctx, 24.0 * NOMINAL, Weight::Medium);
-        for (n, (p, name, icon)) in tabs.enumerate() {
+        let w = bar.width() / TABS.len() as f32;
+        // Under 120 px a tab shows its icon over a small title.
+        let small = w < 120.0;
+        let title = font(&ctx, if small { 12.0 } else { 24.0 * NOMINAL }, Weight::Medium);
+        for (n, (p, name, icon)) in TABS.iter().enumerate() {
             let r = Rect::from_min_size(bar.min + Vec2::new(w * n as f32, 0.0), Vec2::new(w, bar.height()));
-            let resp = ui.interact(r, ui.id().with(("game_menu_tab", n)), Sense::click());
-            if interactive && resp.clicked() && *p != page {
+            let (_, clicked) = self.menu_hit(ui, painter, r, ("tab", n), interactive);
+            if clicked && *p != page {
                 asked.page = Some(*p);
             }
             let on = *p == page;
@@ -750,20 +939,19 @@ hub:ToggleVisibility()"#,
             let c = white(if on { 1.0 } else { 0.5 });
             let galley = painter.layout_no_wrap(name.to_string(), title.clone(), c);
             // Icon 36 × 2/3 = 24, 10 px, the title; centred together.
-            let icon_s = 24.0;
-            let total = icon_s + 10.0 + galley.size().x;
-            let x0 = r.center().x - total / 2.0;
-            roblox_editor_engine::ti::paint(
-                painter,
-                Rect::from_min_size(Pos2::new(x0, r.center().y - icon_s / 2.0), Vec2::splat(icon_s)),
-                icon,
-                c,
-            );
-            painter.galley(
-                Pos2::new(x0 + icon_s + 10.0, r.center().y - galley.size().y / 2.0 - 2.0),
-                galley,
-                c,
-            );
+            let icon_s = if small { 20.0 } else { 24.0 };
+            let (at, text) = if small {
+                let half = galley.size().x / 2.0;
+                (Pos2::new(r.center().x - 10.0, r.min.y + 5.0), Pos2::new(r.center().x - half, r.min.y + 26.0))
+            } else {
+                let x0 = r.center().x - (icon_s + 10.0 + galley.size().x) / 2.0;
+                (
+                    Pos2::new(x0, r.center().y - icon_s / 2.0),
+                    Pos2::new(x0 + icon_s + 10.0, r.center().y - galley.size().y / 2.0 - 2.0),
+                )
+            };
+            roblox_editor_engine::ti::paint(painter, Rect::from_min_size(at, Vec2::splat(icon_s)), icon, c);
+            painter.galley(text, galley, c);
             if on {
                 painter.rect_filled(
                     Rect::from_min_size(
@@ -782,7 +970,7 @@ hub:ToggleVisibility()"#,
         );
     }
 
-    /// BottomButtonFrame: Reset Character (R), Leave (L), Resume (Esc).
+    /// The bottom bar: Leave (L), Respawn (R), Resume (Esc).
     fn menu_bottom(
         &mut self,
         ui: &mut egui::Ui,
@@ -796,16 +984,16 @@ hub:ToggleVisibility()"#,
         let total = 3.0 * bw + 2.0 * BUTTON_GAP;
         let mut x = bottom.center().x - total / 2.0;
         let y = bottom.center().y - BUTTON.y / 2.0;
-        // (addBottomBarButtonOld's text is Size24 under a Button-font
-        // UITextSizeConstraint: 22 × 0.794.)
-        let px = 22.0 * NOMINAL;
-        for (id, label, icon) in [
-            ("reset", "Reset Character", RESET_ICON),
-            ("leave", "Leave", LEAVE_ICON),
-            ("resume", "Resume", ESC_ICON),
-        ] {
+        let can_reset = self.menu_can_reset();
+        let keys = !self.device_input().flags.touch;
+        for (id, label, key) in [("leave", "Leave", "L"), ("reset", "Respawn", "R"), ("resume", "Resume", "ESC")] {
             let r = Rect::from_min_size(Pos2::new(x, y), Vec2::new(bw, BUTTON.y));
-            if self.menu_button(ui, painter, r, id, label, Some(icon), px, interactive, rects) {
+            let look = match id {
+                "reset" if !can_reset => ButtonLook::Off,
+                "resume" if interactive => ButtonLook::Primary,
+                _ => ButtonLook::plain(interactive),
+            };
+            if self.menu_button(ui, painter, r, id, label, keys.then_some(key), look, rects) {
                 match id {
                     "reset" => asked.page = Some(MenuPage::ConfirmReset),
                     "leave" => asked.page = Some(MenuPage::ConfirmLeave),
@@ -816,8 +1004,7 @@ hub:ToggleVisibility()"#,
         }
     }
 
-    /// ResetCharacter.lua / LeaveGame.lua: the question in Bold 28 over a
-    /// 200 px band, then two 200 × 50 buttons 20 apart.
+    /// The question before a respawn or before leaving, and its two buttons.
     #[allow(clippy::too_many_arguments)]
     fn menu_confirm(
         &mut self,
@@ -831,31 +1018,32 @@ hub:ToggleVisibility()"#,
     ) {
         let ctx = ui.ctx().clone();
         let (question, yes, no) = if page == MenuPage::ConfirmReset {
-            ("Are you sure you want to reset your character?", "Reset", "Don't Reset")
+            ("Are you sure you want to respawn your character?", "Respawn", "Don't Respawn")
         } else {
             ("Are you sure you want to leave the experience?", "Leave", "Don't Leave")
         };
-        let band = Rect::from_min_size(inner.min + Vec2::new(0.0, 10.0), Vec2::new(inner.width(), 200.0));
+        let bw = 200.0_f32.min((inner.width() - 20.0) / 2.0);
+        let y = inner.max.y - 60.0;
+        let band = Rect::from_min_max(inner.min, Pos2::new(inner.max.x, y));
         let galley = painter.layout(
             question.to_string(),
-            font(&ctx, 28.0, Weight::Bold),
+            font(&ctx, if inner.width() < 500.0 { 22.0 } else { 28.0 }, Weight::Bold),
             Color32::WHITE,
-            band.width() - 40.0,
+            band.width() - 20.0,
         );
         painter.galley(band.center() - galley.size() / 2.0, galley, Color32::WHITE);
-        let y = band.max.y;
-        let x = inner.center().x - 210.0;
-        let a = Rect::from_min_size(Pos2::new(x, y), Vec2::new(200.0, 50.0));
-        let b = Rect::from_min_size(Pos2::new(x + 220.0, y), Vec2::new(200.0, 50.0));
-        let px = 22.0 * NOMINAL;
-        if self.menu_button(ui, painter, a, "confirm", yes, None, px, interactive, rects) {
+        let x = inner.center().x - bw - 10.0;
+        let a = Rect::from_min_size(Pos2::new(x, y), Vec2::new(bw, 50.0));
+        let b = Rect::from_min_size(Pos2::new(x + bw + 20.0, y), Vec2::new(bw, 50.0));
+        let look = ButtonLook::plain(interactive);
+        if self.menu_button(ui, painter, a, "confirm", yes, None, look, rects) {
             if page == MenuPage::ConfirmReset {
                 asked.reset = true;
             } else {
                 asked.leave = true;
             }
         }
-        if self.menu_button(ui, painter, b, "cancel", no, None, px, interactive, rects) {
+        if self.menu_button(ui, painter, b, "cancel", no, None, look, rects) {
             let back = self
                 .play
                 .as_ref()
@@ -882,39 +1070,37 @@ hub:ToggleVisibility()"#,
         let p = painter.with_clip_rect(view);
         // (5 px top padding: PageViewInnerFrame's UIPadding)
         let top = view.min + Vec2::new(0.0, 5.0 - scroll);
+        // (rows scrolled away cannot be hit under the bars, and a finger
+        // drags the page)
+        let clip = ui.clip_rect();
+        ui.set_clip_rect(view.intersect(clip));
+        let drag = ui.interact(view, ui.id().with("game_menu_page"), Sense::drag()).drag_delta().y;
         let height = match page {
             MenuPage::People => self.menu_people(ui, &p, top, view.width(), interactive, asked),
-            MenuPage::Settings => {
-                // Scrolled rows cannot cover the tab bar or the Resume button.
-                let clip = ui.clip_rect();
-                ui.set_clip_rect(view.intersect(clip));
-                let height = self.menu_settings(ui, &p, view, top, interactive, asked);
-                ui.set_clip_rect(clip);
-                height
-            }
-            MenuPage::Captures => {
-                let c = Pos2::new(view.center().x, top.y + 120.0);
-                roblox_editor_engine::ti::paint(&p, Rect::from_center_size(c, Vec2::splat(48.0)), "photo", white(0.5));
-                p.text(
-                    c + Vec2::new(0.0, 48.0),
-                    egui::Align2::CENTER_CENTER,
-                    "No captures yet",
-                    font(&ctx, 18.0, Weight::Medium),
-                    Color32::WHITE,
-                );
-                p.text(
-                    c + Vec2::new(0.0, 76.0),
-                    egui::Align2::CENTER_CENTER,
-                    "Screenshots you take in this experience show up here.",
-                    font(&ctx, 16.0 * NOMINAL, Weight::Regular),
-                    white(0.7),
-                );
-                240.0
-            }
-            MenuPage::Report => self.menu_report(ui, &p, view, top, interactive, rects),
+            MenuPage::Settings => self.menu_settings(ui, &p, view, top, interactive, asked, rects),
+            MenuPage::Gallery => menu_absent(
+                &ctx,
+                &p,
+                view,
+                top,
+                "photo",
+                "No captures",
+                "Captures are kept in your Roblox account, which this player is not signed in to.",
+            ),
+            MenuPage::Report => menu_absent(
+                &ctx,
+                &p,
+                view,
+                top,
+                "flag",
+                "Reports can't be sent from here",
+                "Reports go to Roblox's moderators, and this player is not connected to Roblox. \
+                 To report an experience or a player, open the experience in Roblox and use Report there.",
+            ),
             MenuPage::Help => self.menu_help(&ctx, &p, top, view.width()),
             _ => 0.0,
         };
+        ui.set_clip_rect(clip);
         // The wheel scrolls the page view (PageView, a ScrollingFrame).
         if interactive {
             let over = ctx.input(|i| i.pointer.latest_pos()).is_some_and(|q| view.contains(q));
@@ -939,7 +1125,7 @@ hub:ToggleVisibility()"#,
             let max = (height + 10.0 - view.height()).max(0.0);
             if let Some(s) = self.play.as_mut() {
                 let v = &mut s.game.menu.scroll[tab];
-                *v = (*v - wheel).clamp(0.0, max);
+                *v = (*v - wheel - drag).clamp(0.0, max);
             }
             if max > 0.0 {
                 // DefaultScrollBarThickness 1.
@@ -954,6 +1140,24 @@ hub:ToggleVisibility()"#,
             }
         }
     }
+}
+
+/// A page whose content only Roblox has: what is missing, and why.
+fn menu_absent(ctx: &egui::Context, p: &egui::Painter, view: Rect, top: Pos2, icon: &str, title: &str, why: &str) -> f32 {
+    let x = view.center().x;
+    roblox_editor_engine::ti::paint(p, Rect::from_center_size(Pos2::new(x, top.y + 48.0), Vec2::splat(40.0)), icon, white(0.5));
+    p.text(Pos2::new(x, top.y + 92.0), egui::Align2::CENTER_CENTER, title, font(ctx, 18.0, Weight::Medium), Color32::WHITE);
+    let mut job = egui::text::LayoutJob::simple(
+        why.to_string(),
+        font(ctx, 15.0, Weight::Regular),
+        white(0.7),
+        (view.width() - 24.0).min(460.0),
+    );
+    job.halign = egui::Align::Center;
+    let text = p.layout_job(job);
+    let height = text.size().y;
+    p.galley(Pos2::new(x, top.y + 112.0), text, white(0.7));
+    112.0 + height
 }
 
 #[path = "game_menu_pages.rs"]

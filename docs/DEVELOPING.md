@@ -388,7 +388,9 @@ Use `cargo check --workspace --all-targets` and `cargo test --workspace` to chec
 | `crates/roblox-editor-core/src/default_scripts.rs` | Roblox's default player / character scripts, read from the Studio install at Play |
 | `crates/roblox-editor-core/src/mesh.rs`, `crates/roblox-editor-core/src/texture.rs`, `crates/roblox-editor-core/src/assets.rs` | mesh parsing (Roblox mesh 1–7, OBJ), PNG/JPEG/DDS, asset download and cache, clothing |
 | `crates/roblox-editor-engine/src/runtime_ext.rs`, `crates/roblox-editor-engine/src/library.luau` | engine members beyond the core API (ClickDetector, Sound, Mouse, tags, raycasts…) and services written in Luau (TweenService, Debris, DataStores…) |
-| `crates/roblox-editor-player/src/play_game.rs` | in-game interaction in Play: clicks, chat, tools and hotbar, explosions, sounds, NPC MoveTo |
+| `crates/roblox-editor-player/src/play_game.rs` | in-game interaction in Play: clicks, chat, tools, explosions, sounds, NPC MoveTo |
+| `crates/roblox-editor-engine/src/domains/core_*.luau`, `players_hud.luau`, `players_chat_ui.luau` | the player's own interface without Roblox's CoreScripts: top bar and controls menu, player list, backpack, notifications, health, chat (loaded together by `players_chat.rs`) |
+| `crates/roblox-editor-player/src/game_menu.rs`, `game_menu_pages.rs`, `pad_menu.rs` | the Esc menu, its pages, and a controller in it |
 | `crates/roblox-editor-core/src/terrain.rs`, `crates/roblox-editor-engine/src/audio.rs` | voxel terrain (SmoothGrid) decoding and meshing; sound playback (rodio) |
 | `crates/roblox-editor-core/src/bench.rs` | frame-time measurement and the section timers |
 | `crates/roblox-editor-engine/src/gui.rs`, `crates/roblox-editor-engine/src/gui_walk.rs`, `crates/roblox-editor-engine/src/gui_input.rs` | GUIs: fonts, images, rich text; layout and drawing of one GUI; placing GUIs on screen / surfaces / billboards and the mouse and keyboard |

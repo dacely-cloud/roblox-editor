@@ -1509,6 +1509,29 @@ impl Gui {
                 }
             }
         }
+        // An AnimationPlayer's next frame redraws only its label's ScreenGui.
+        let sprites = {
+            let sh = super::share();
+            (sh.sprites_rev != self.sprites_rev).then(|| (sh.sprites_rev, sh.sprites.clone()))
+        };
+        if let Some((rev, now)) = sprites {
+            self.sprites_rev = rev;
+            let was = std::mem::replace(&mut self.last_sprites, now);
+            let now = &self.last_sprites;
+            let changed: Vec<Ref> = now
+                .iter()
+                .filter(|(l, s)| was.get(l) != Some(s))
+                .map(|(l, _)| *l)
+                .chain(was.keys().filter(|l| !now.contains_key(l)).copied())
+                .collect();
+            for l in changed {
+                self.invalidate_billboard_archive(l);
+                if let Some((g, _, _)) = self.cache_owner.get(&l).copied() {
+                    self.cache.remove(&g);
+                    self.memo_up(d, l, g);
+                }
+            }
+        }
         // Path2D control points, SortOrder.Custom orders, and StyleSheet overrides mutate GuiShare outside the DOM.
         let (p2d_rev, cs_rev, st_rev) = {
             let sh = super::share();
@@ -4737,6 +4760,9 @@ impl Gui {
         let Some(gs) = doc.find_child(doc.dom.root_ref(), "GuiService") else {
             return;
         };
+        // (Off, a script's own selection can still be activated: an estimate.)
+        let navigable = super::share().core_menu_open || boolp(doc, gs, "GuiNavigationEnabled", true);
+        let (dir, toggle_nav) = (dir.filter(|_| navigable), toggle_nav && navigable);
         let selected_core = match doc.prop(gs, "SelectedCoreObject") {
             Some(Variant::Ref(r)) if doc.exists(r) => Some(r),
             _ => None,
@@ -8692,14 +8718,15 @@ mod image_waiter_tests {
     /// With a Tool held a SurfaceGui takes clicks only within its
     /// ToolPunchThroughDistance of the character; without one always.
     /// Select picks the topmost selectable object of the game's GUI, unless
-    /// GuiService.AutoSelectGuiEnabled is off.
+    /// GuiService.AutoSelectGuiEnabled is off, or GuiNavigationEnabled, which
+    /// keeps the selection where it is.
     #[test]
     fn select_starts_navigation_only_with_auto_select() {
         let mut d = Document::new_place();
         let root = d.dom.root_ref();
         let gs = d.find_child(root, "GuiService").unwrap_or_else(|| d.insert(root, InstanceBuilder::new("GuiService")));
         let buttons = [1, 5, 5].map(|z| d.insert(root, InstanceBuilder::new("TextButton").with_property("ZIndex", z)));
-        let mut picked = |on: Option<bool>| {
+        let picked = |d: &mut Document, on: Option<bool>| {
             if let Some(on) = on {
                 d.set_prop_live(gs, "AutoSelectGuiEnabled".into(), Variant::Bool(on));
             }
@@ -8709,15 +8736,17 @@ mod image_waiter_tests {
                 button: true, textbox: false, sink: true, scrolling: false, scroll_left: false, scroll_thickness: 0.0,
                 page_layout: None, drag: false, painted: true,
             }));
-            gui.navigate_step(&d, None, false, false, true);
+            gui.navigate_step(d, None, false, false, true);
             gui.events.iter().find_map(|e| match e {
                 GuiEvent::Select(r) => *r,
                 _ => None,
             })
         };
-        assert_eq!(picked(None), Some(buttons[1]));
-        assert_eq!(picked(Some(false)), None);
-        assert_eq!(picked(Some(true)), Some(buttons[1]));
+        assert_eq!(picked(&mut d, None), Some(buttons[1]));
+        assert_eq!(picked(&mut d, Some(false)), None);
+        assert_eq!(picked(&mut d, Some(true)), Some(buttons[1]));
+        d.set_prop_live(gs, "GuiNavigationEnabled".into(), Variant::Bool(false));
+        assert_eq!(picked(&mut d, None), None);
     }
 
     #[test]

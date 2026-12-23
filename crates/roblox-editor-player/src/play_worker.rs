@@ -412,14 +412,12 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(600));
         draw_menu(&mut game, &ctx, time, None);
 
-        let view = game.play.as_ref().unwrap().game.menu.rects["page"];
-        let w = view.width();
-        let top = view.min + egui::vec2(0.0, 5.0);
-        let sens_more = egui::pos2(view.max.x - 96.0, top.y + 25.0);
-        let vol_less = egui::pos2(view.max.x - 0.6 * w + 16.0, top.y + 75.0);
-        let inv_arrow = egui::pos2(view.max.x - 16.0, top.y + 125.0);
-        let stats_arrow = egui::pos2(view.max.x - 16.0, top.y + 225.0);
-        let micro_arrow = egui::pos2(view.max.x - 16.0, top.y + 275.0);
+        let rects = game.play.as_ref().unwrap().game.menu.rects.clone();
+        let sens_more = rects["sensitivity"].right_center() - egui::vec2(16.0, 0.0);
+        let vol_less = rects["volume"].left_center() + egui::vec2(16.0, 0.0);
+        let inv_arrow = rects["inv"].center();
+        let stats_arrow = rects["stats"].center();
+        let micro_arrow = rects["micro"].center();
 
         // 1. Toggle CameraYInverted Off -> On.
         time += 0.1;
@@ -746,7 +744,8 @@ pub(super) struct PlayView {
     pub(crate) topbar_inset: Option<roblox_editor_engine::ltypes::LRect>,
     pub(crate) backpack_on: bool,
     pub(crate) emotes_on: bool,
-    pub(crate) hotbar: Vec<(String, String, bool)>,
+    /// ResetButtonCallback leaves the player the menu's Respawn.
+    pub(crate) reset_on: bool,
     pub(crate) status: String,
     /// The client's UserGameSettings (the in-game menu's Settings page
     /// shows them; the main thread has no client to ask).
@@ -1173,8 +1172,6 @@ impl Input {
                 p.input.clicks.extend(ray_clicks);
                 p.input.buttons.extend(self.events.buttons);
                 p.input.chat.extend(self.events.chat);
-                p.input.slots.extend(self.events.slots);
-                p.input.slot_moves.extend(self.events.slot_moves);
                 p.input.drop_tool |= self.events.drop_tool;
                 p.gui_events.extend(self.gui_events);
                 s.mouse_delta += self.mouse_delta;
@@ -1209,8 +1206,6 @@ impl Input {
             p.input.clicks.extend(ray_clicks);
             p.input.buttons.extend(self.events.buttons);
             p.input.chat.extend(self.events.chat);
-            p.input.slots.extend(self.events.slots);
-            p.input.slot_moves.extend(self.events.slot_moves);
             p.input.drop_tool |= self.events.drop_tool;
             p.gui_events.extend(self.gui_events);
             if let Some(layout) = self.gui_layout {
@@ -1401,13 +1396,14 @@ impl Publication {
             PublishedFrame::Reuse
         } else {
             let (chat_on, topbar_inset) = game.play_topbar();
-            let (backpack_on, emotes_on, settings) = game.with_play_side(Side::Client, |rt, _, _| {
+            let (backpack_on, emotes_on, reset_on, settings) = game.with_play_side(Side::Client, |rt, _, _| {
                 let (backpack_on, emotes_on) = rt.world_mut().map_or((true, true), |w| {
-                    (!w.core_gui_off.contains("Backpack"), !w.core_gui_off.contains("EmotesMenu"))
+                    (w.core_gui_on("Backpack"), w.core_gui_on("EmotesMenu"))
                 });
                 let settings = crate::play::game::game_menu::user_game_settings(&rt.lua);
-                (backpack_on, emotes_on, settings)
-            }).unwrap_or((true, true, None));
+                let reset_on = roblox_editor_engine::runtime::ext::reset_enabled(&rt.lua).unwrap_or(true);
+                (backpack_on, emotes_on, reset_on, settings)
+            }).unwrap_or((true, true, true, None));
             let status = game.play_status().unwrap_or_default();
             let (
                 showing,
@@ -1444,7 +1440,7 @@ impl Publication {
                     topbar_inset,
                     backpack_on,
                     emotes_on,
-                    hotbar: game.play_hotbar(),
+                    reset_on,
                     status,
                     settings,
                 };
@@ -1537,7 +1533,7 @@ impl Publication {
                                 .client
                                 .as_ref()
                                 .and_then(|c| c.world.as_ref())
-                                .map_or((true, None), |w| (!w.core_gui_off.contains("Chat"), w.topbar_inset));
+                                .map_or((true, None), |w| (w.core_gui_on("Chat"), w.topbar_inset));
                             let fl = s.game.flashes.clone();
                             let src = sources.clients.entry(client_id).or_default();
                             let needs_snapshot = s.bg_stepped || !src.has_captured();

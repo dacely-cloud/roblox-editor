@@ -518,6 +518,7 @@ fn is_rig_or_joint_mark(m: &doc::Mark) -> bool {
                 | "Attachment0"
                 | "Attachment1"
                 | "Enabled"
+                | "IsKinematic"
                 | "Anchored"
                 | "PrimaryPart"
         ),
@@ -1024,6 +1025,10 @@ impl ClientJoints {
                 return None;
             }
             if class == "AnimationConstraint" {
+                // (One that isn't kinematic only pulls: the physics places its parts.)
+                if !roblox_editor_core::body::is_rigid_joint_inst(cd, j) {
+                    return None;
+                }
                 if let (Some(a0), Some(a1)) = (part_ref(cd, j, ukey!("Attachment0")), part_ref(cd, j, ukey!("Attachment1"))) {
                     let ((p0, c0), (p1, c1)) = (attachment_in_part(cd, a0)?, attachment_in_part(cd, a1)?);
                     return Some((p0, p1, c0, c1));
@@ -1895,7 +1900,10 @@ mod tests {
         let a1 = d.dom.insert(hand, InstanceBuilder::new("Attachment").with_property("CFrame", at(0.0, 0.0, 0.0)));
         let held = d.dom.insert(
             hand,
-            InstanceBuilder::new("AnimationConstraint").with_property("Attachment0", a0).with_property("Attachment1", a1),
+            InstanceBuilder::new("AnimationConstraint")
+                .with_property("Attachment0", a0)
+                .with_property("Attachment1", a1)
+                .with_property("IsKinematic", true),
         );
         let replicated = [root, limb, joint, held].into_iter().map(|r| (r, r)).collect();
         d.mark_all();

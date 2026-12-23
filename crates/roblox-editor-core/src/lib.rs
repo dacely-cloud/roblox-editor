@@ -42,6 +42,7 @@ pub mod studio_content;
 pub mod studio_vfs;
 mod character_audio;
 mod control_pictures;
+pub mod old_names;
 pub mod paths;
 pub mod platform;
 #[cfg(target_os = "ios")]
@@ -90,6 +91,7 @@ pub mod roblox_editor_settings;
 pub mod fbx;
 pub mod fixed_sim;
 pub mod fbx_anim;
+pub mod anim_image;
 pub mod api;
 pub mod api_stubs;
 pub mod telemetry;

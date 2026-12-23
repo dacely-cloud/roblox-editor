@@ -78,8 +78,8 @@ pub struct WorkerPreview {
 #[wasm_bindgen]
 impl WorkerPreview {
     /// Apply only complete, ordered publications from our simulation worker.
-    pub fn present(&mut self, bytes: &[u8]) -> Result<bool, JsValue> {
-        let playing = self.player.present(bytes)?;
+    pub fn present(&mut self, bytes: &[u8], initial: bool) -> Result<bool, JsValue> {
+        let playing = self.player.present(bytes, initial)?;
         self.repaint.asap();
         Ok(playing)
     }

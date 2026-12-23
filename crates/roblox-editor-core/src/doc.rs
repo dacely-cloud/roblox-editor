@@ -280,6 +280,13 @@ pub struct Document {
     /// Bumped when tree structure or style-relevant properties (Name, Tags,
     /// Attributes, Selector, Priority, StyleSheet) change.
     pub style_revision: u64,
+    /// Bumped when Terrain, MaterialService or its variants change
+    /// (`terrain_mat::palette_generation` reads nothing else).
+    pub materials_revision: u64,
+    /// The last parent whose children were marked, with the structure it was looked up in.
+    marked_below: Option<(Ref, u64, Standing)>,
+    /// The last property name marked: writes come in long runs of the same name.
+    marked_name: Option<(Ustr, NameTraits)>,
     journal: Journal,
     /// ChangeHistoryService's state (doc_history.rs).
     history: history::History,
@@ -1211,31 +1218,119 @@ pub fn in_unsaved_service(d: &Document, r: Ref) -> bool {
     false
 }
 
-/// True when `r` exists in `d.dom` outside the DataModel root (`Parent == nil`
-/// or under an orphan root such as `Plugin` or `GlobalSettings`). Returns
-/// `false` for `root` itself, descendants of `root`, and removed/limbo
-/// instances that are no longer in `d.dom`.
-fn is_orphan_in_dom(d: &Document, r: Ref) -> bool {
+/// Where an instance hangs, as far as the revisions care.
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+struct Standing {
+    /// `in_unsaved_service`.
+    unsaved: bool,
+    /// It exists outside the DataModel root (`Parent == nil`, or under an orphan
+    /// root such as `Plugin` or `GlobalSettings`). False for the root and for
+    /// removed instances, which are no longer in the DOM.
+    orphan: bool,
+    /// It is below MaterialService.
+    materials: bool,
+}
+
+/// What hangs below `parent`, from one walk up the tree.
+fn standing_below(d: &Document, parent: Ref) -> Standing {
     let root = d.dom.root_ref();
-    if r == root {
-        return false;
-    }
-    let Some(mut inst) = d.dom.get_by_ref(r) else {
-        return false;
-    };
+    let mut cur = parent;
     loop {
-        let p = inst.parent();
-        if p == root {
-            return false;
+        // (a parent that is no more: its child is outside the DataModel)
+        let Some(i) = d.dom.get_by_ref(cur) else {
+            return Standing { orphan: true, ..Default::default() };
+        };
+        if i.parent() == root {
+            let class = i.class.as_str();
+            return Standing {
+                unsaved: UNSAVED_SERVICES.contains(&class),
+                orphan: false,
+                materials: class == "MaterialService",
+            };
         }
-        if p.is_none() {
-            return true;
-        }
-        match d.dom.get_by_ref(p) {
-            Some(parent_inst) => inst = parent_inst,
-            None => return true,
-        }
+        cur = i.parent();
     }
+}
+
+/// What the marks need to know of a property's name.
+#[derive(Clone, Copy, Default, PartialEq)]
+struct NameTraits(u16);
+
+impl NameTraits {
+    const NAME: u16 = 1;
+    const ICON: u16 = 1 << 1;
+    const ATTRIBUTES: u16 = 1 << 2;
+    const STYLE: u16 = 1 << 3;
+    const QUERY: u16 = 1 << 4;
+    const TAGS: u16 = 1 << 5;
+    const BINDING: u16 = 1 << 6;
+    const SIM: u16 = 1 << 7;
+    const CHAT: u16 = 1 << 8;
+    const TRANSFORM: u16 = 1 << 9;
+    const CAMERA: u16 = 1 << 10;
+    const MATERIAL: u16 = 1 << 11;
+
+    fn of(s: &str) -> NameTraits {
+        let mut bits = 0;
+        let mut note = |yes: bool, bit: u16| bits |= if yes { bit } else { 0 };
+        note(s == "Name", Self::NAME);
+        note(matches!(s, "IconTint" | "Shape"), Self::ICON);
+        note(s == "Attributes", Self::ATTRIBUTES);
+        note(
+            matches!(s, "Name" | "Tags" | "Attributes" | "Selector" | "Priority" | "StyleSheet" | "Interactable"),
+            Self::STYLE,
+        );
+        note(matches!(s, "CFrame" | "Size" | "CanCollide" | "CanQuery" | "SmoothGrid" | "Shape"), Self::QUERY);
+        note(s == "Tags", Self::TAGS);
+        note(matches!(s, "Part0" | "Part1" | "Attachment0" | "Attachment1" | "Enabled"), Self::BINDING);
+        note(matches!(s, "Anchored" | "CanCollide"), Self::SIM);
+        note(
+            matches!(
+                s,
+                "Team"
+                    | "Neutral"
+                    | "TeamColor"
+                    | "UserId"
+                    | "CreateDefaultTextChannels"
+                    | "CreateDefaultCommands"
+                    | "AddPlayersOnJoin"
+                    | "ChatVersion"
+                    | "Enabled"
+                    | "TargetTextChannel"
+                    | "Name"
+            ),
+            Self::CHAT,
+        );
+        note(s == "Transform", Self::TRANSFORM);
+        note(s == "CurrentCamera", Self::CAMERA);
+        // (what `terrain_mat::palette_generation` reads; `<Material>Name` too)
+        note(
+            s.ends_with("Name")
+                || matches!(
+                    s.strip_suffix("Content").unwrap_or(s),
+                    "MaterialColors"
+                        | "Use2022Materials"
+                        | "Use2022MaterialsXml"
+                        | "BaseMaterial"
+                        | "StudsPerTile"
+                        | "TexturePack"
+                        | "ColorMap"
+                        | "NormalMap"
+                        | "RoughnessMap"
+                        | "MetalnessMap"
+                ),
+            Self::MATERIAL,
+        );
+        NameTraits(bits)
+    }
+
+    fn has(self, bit: u16) -> bool {
+        self.0 & bit != 0
+    }
+}
+
+fn is_material_class(class: &str) -> bool {
+    matches!(class, "Terrain" | "MaterialService" | "MaterialVariant")
 }
 
 /// True when `r` is a `Plugin` orphan root or a descendant of one.
@@ -1616,7 +1711,11 @@ pub fn prune_model_dom(tmp: &mut WeakDom, allow_root_services: bool) -> Vec<Ref>
 }
 
 pub fn editor_visible(class: &str) -> bool {
-    class != "UIBlur" || crate::beta::enabled(&crate::beta::UI_BLUR)
+    match class {
+        "UIBlur" => crate::beta::enabled(&crate::beta::UI_BLUR),
+        "AnimationPlayer" => crate::beta::enabled(&crate::beta::ANIMATED_IMAGE),
+        _ => true,
+    }
 }
 
 pub fn is_creatable(class: &str) -> bool {
@@ -1813,6 +1912,9 @@ impl Document {
             place_tree_revision: 0,
             place_attributes_revision: 0,
             style_revision: 0,
+            materials_revision: 0,
+            marked_below: None,
+            marked_name: None,
             journal: Journal {
                 base: 0,
                 marks: Vec::new(),
@@ -1840,40 +1942,75 @@ impl Document {
 
     // -------------------------------------------------------------- journal
 
+    fn standing(&mut self, r: Ref) -> Standing {
+        let root = self.dom.root_ref();
+        let Some(inst) = self.dom.get_by_ref(r).filter(|_| r != root) else {
+            return Standing::default();
+        };
+        let parent = inst.parent();
+        if parent == root {
+            // (A service itself appearing, as GetService makes one a file
+            // left out, isn't an edit of the place either.)
+            let class = inst.class.as_str();
+            return Standing {
+                unsaved: UNSAVED_SERVICES.contains(&class) || is_service(class),
+                orphan: false,
+                materials: class == "MaterialService",
+            };
+        }
+        match self.marked_below {
+            Some((p, rev, standing)) if p == parent && rev == self.structure_revision => standing,
+            _ => {
+                let standing = standing_below(self, parent);
+                self.marked_below = Some((parent, self.structure_revision, standing));
+                standing
+            }
+        }
+    }
+
+    fn name_traits(&mut self, name: Ustr) -> NameTraits {
+        match self.marked_name {
+            Some((last, traits)) if last == name => traits,
+            _ => {
+                let traits = NameTraits::of(name.as_str());
+                self.marked_name = Some((name, traits));
+                traits
+            }
+        }
+    }
+
     /// Notes a property change (and bumps the revision).
     pub fn mark_prop(&mut self, r: Ref, name: Ustr) {
         self.revision += 1;
-        let in_unsaved = in_unsaved_service(self, r);
-        let s = name.as_str();
+        let Standing { unsaved: in_unsaved, orphan, .. } = self.standing(r);
+        let traits = self.name_traits(name);
+        let class = self.dom.get_by_ref(r).map_or("", |i| i.class.as_str());
         let is_local_only = in_unsaved
-            || is_orphan_in_dom(self, r)
-            || self.dom.get_by_ref(r).is_some_and(|i| {
-                i.class.as_str() == "Camera"
-                    || (i.class.as_str() == "Workspace" && s == "CurrentCamera")
-                    || (s == "Transform"
-                        && matches!(
-                            i.class.as_str(),
-                            "Motor6D" | "AnimationConstraint" | "Bone"
-                        ))
-            });
+            || orphan
+            || class == "Camera"
+            || (traits.has(NameTraits::CAMERA) && class == "Workspace")
+            || (traits.has(NameTraits::TRANSFORM) && matches!(class, "Motor6D" | "AnimationConstraint" | "Bone"));
         if !is_local_only {
             self.place_revision = self.place_revision.wrapping_add(1);
         }
-        if s == "Name" {
+        if traits.has(NameTraits::MATERIAL) && (class.is_empty() || is_material_class(class)) {
+            self.materials_revision += 1;
+        }
+        if traits.has(NameTraits::NAME) {
             self.tree_revision += 1;
             if !in_unsaved {
                 self.place_tree_revision += 1;
             }
-        } else if matches!(s, "IconTint" | "Shape") {
+        } else if traits.has(NameTraits::ICON) {
             self.icon_revision = self.icon_revision.wrapping_add(1);
-        } else if s == "Attributes" && !in_unsaved {
+        } else if traits.has(NameTraits::ATTRIBUTES) && !in_unsaved {
             self.place_attributes_revision += 1;
         }
         let mark = Mark::Prop(r, name);
-        if matches!(s, "Name" | "Tags" | "Attributes" | "Selector" | "Priority" | "StyleSheet" | "Interactable") {
+        if traits.has(NameTraits::STYLE) {
             self.push_style_mark(mark);
         }
-        self.push_mark(mark);
+        self.push_mark(mark, traits);
     }
 
     /// Preview-only numeric animation. Never write keys to the DOM, undo history or Team Create.
@@ -2012,7 +2149,7 @@ impl Document {
         self.revision += 1;
         self.tree_revision += 1;
         self.structure_revision += 1;
-        let in_unsaved = in_unsaved_service(self, r);
+        let Standing { unsaved: in_unsaved, orphan, materials } = self.standing(r);
         let is_local_only = in_unsaved
             || in_plugin_tree(self, r)
             || self.dom.get_by_ref(r).is_some_and(|i| i.class.as_str() == "Camera");
@@ -2023,9 +2160,17 @@ impl Document {
             self.place_tree_revision += 1;
             self.place_attributes_revision += 1;
         }
+        // (a folder of variants can leave MaterialService for anywhere)
+        if materials
+            || orphan
+            || self.dom.get_by_ref(r).is_none_or(|i| matches!(i.class.as_str(), "Workspace" | "DataModel"))
+            || self.dom.descendants_of(r).any(|i| is_material_class(i.class.as_str()))
+        {
+            self.materials_revision += 1;
+        }
         let mark = Mark::Tree(r);
         self.push_style_mark(mark);
-        self.push_mark(mark);
+        self.push_mark(mark, NameTraits::default());
     }
 
     /// Everything may have changed: readers rebuild.
@@ -2035,6 +2180,7 @@ impl Document {
         self.journal.styles = None;
         self.style_revision += 1;
         self.structure_revision += 1;
+        self.materials_revision += 1;
         self.reset_general_marks();
     }
 
@@ -2085,7 +2231,7 @@ impl Document {
         self.journal.styles.replace(Vec::new()).map_or(Marks::All, Marks::Some)
     }
 
-    fn push_mark(&mut self, m: Mark) {
+    fn push_mark(&mut self, m: Mark, traits: NameTraits) {
         let j = &mut self.journal;
         let push_slot = |slot: &mut Option<Vec<Mark>>| {
             if let Some(marks) = slot.as_mut() {
@@ -2102,43 +2248,17 @@ impl Document {
                     push_slot(slot);
                 }
             }
-            Mark::Prop(_, name) => {
-                let s = name.as_str();
-                if j.filtered[0].is_some()
-                    && matches!(s, "CFrame" | "Size" | "CanCollide" | "CanQuery" | "SmoothGrid" | "Shape")
-                {
-                    push_slot(&mut j.filtered[0]);
-                }
-                if j.filtered[1].is_some() && s == "Tags" {
-                    push_slot(&mut j.filtered[1]);
-                }
-                if j.filtered[7].is_some()
-                    && matches!(s, "Part0" | "Part1" | "Attachment0" | "Attachment1" | "Enabled")
-                {
-                    push_slot(&mut j.filtered[7]);
-                }
-                if j.filtered[8].is_some()
-                    && matches!(s, "Anchored" | "CanCollide")
-                {
-                    push_slot(&mut j.filtered[8]);
-                }
-                if j.filtered[9].is_some()
-                    && matches!(
-                        s,
-                        "Team"
-                            | "Neutral"
-                            | "TeamColor"
-                            | "UserId"
-                            | "CreateDefaultTextChannels"
-                            | "CreateDefaultCommands"
-                            | "AddPlayersOnJoin"
-                            | "ChatVersion"
-                            | "Enabled"
-                            | "TargetTextChannel"
-                            | "Name"
-                    )
-                {
-                    push_slot(&mut j.filtered[9]);
+            Mark::Prop(..) => {
+                for (slot, bit) in [
+                    (0, NameTraits::QUERY),
+                    (1, NameTraits::TAGS),
+                    (7, NameTraits::BINDING),
+                    (8, NameTraits::SIM),
+                    (9, NameTraits::CHAT),
+                ] {
+                    if traits.has(bit) {
+                        push_slot(&mut j.filtered[slot]);
+                    }
                 }
             }
         }
@@ -3375,6 +3495,7 @@ impl Document {
         };
         crate::asset_import::restore_imports(&mut dom);
         crate::embedded_assets::install(&dom);
+        crate::old_names::take_new_names(&mut dom);
         normalize_color3_types_in_place(&mut dom);
         Ok(dom)
     }
@@ -5209,6 +5330,86 @@ impl Document {
             .descendants()
             .filter(|i| is_a(&i.class, base))
             .count()
+    }
+}
+
+#[cfg(test)]
+mod mark_tests {
+    use super::*;
+    use rbx_dom_weak::InstanceBuilder;
+
+    fn add(doc: &mut Document, parent: Ref, class: &str) -> Ref {
+        let r = doc.dom.insert(parent, InstanceBuilder::new(class));
+        doc.mark_tree(r);
+        r
+    }
+
+    /// Whether writing `name` of `r` counts as an edit of the place.
+    fn edits(doc: &mut Document, r: Ref, name: &str) -> bool {
+        let before = doc.place_revision;
+        doc.mark_prop(r, ustr(name));
+        doc.place_revision != before
+    }
+
+    #[test]
+    fn a_mark_follows_its_instance_when_an_ancestor_moves() {
+        let mut doc = Document::empty();
+        let root = doc.dom.root_ref();
+        let workspace = add(&mut doc, root, "Workspace");
+        let core_gui = add(&mut doc, root, "CoreGui");
+        let model = add(&mut doc, workspace, "Model");
+        let folder = add(&mut doc, model, "Folder");
+        let (a, b) = (add(&mut doc, folder, "Part"), add(&mut doc, folder, "Part"));
+        assert!(edits(&mut doc, a, "CFrame") && edits(&mut doc, b, "CFrame"));
+        doc.dom.transfer_within(model, core_gui);
+        doc.mark_tree(model);
+        assert!(!edits(&mut doc, a, "CFrame") && !edits(&mut doc, b, "CFrame"));
+        doc.dom.transfer_within(model, Ref::none());
+        doc.mark_tree(model);
+        assert!(!edits(&mut doc, a, "CFrame") && !edits(&mut doc, folder, "Name"));
+        doc.dom.transfer_within(model, workspace);
+        doc.mark_tree(model);
+        assert!(edits(&mut doc, a, "CFrame"));
+        let camera = add(&mut doc, workspace, "Camera");
+        let motor = add(&mut doc, a, "Motor6D");
+        assert!(!edits(&mut doc, camera, "CFrame") && !edits(&mut doc, workspace, "CurrentCamera"));
+        assert!(!edits(&mut doc, motor, "Transform") && edits(&mut doc, motor, "C0"));
+        assert!(!edits(&mut doc, core_gui, "Name"));
+    }
+
+    #[test]
+    fn materials_revision_sees_what_the_palette_reads_and_no_moving_part() {
+        let mut doc = Document::empty();
+        let root = doc.dom.root_ref();
+        let workspace = add(&mut doc, root, "Workspace");
+        let part = add(&mut doc, workspace, "Part");
+        let mut seen = |doc: &mut Document, act: &dyn Fn(&mut Document)| {
+            let before = doc.materials_revision;
+            act(doc);
+            doc.materials_revision != before
+        };
+        for name in ["CFrame", "Name", "Color", "TeamColorName"] {
+            assert!(!seen(&mut doc, &|d| d.mark_prop(part, ustr(name))), "{name}");
+        }
+        assert!(!seen(&mut doc, &|d| { add(d, workspace, "Part"); }));
+        assert!(seen(&mut doc, &|d| { add(d, root, "MaterialService"); }));
+        let service = doc.find_child(root, "MaterialService").unwrap();
+        let folder = add(&mut doc, service, "Folder");
+        let variant = doc.dom.insert(folder, InstanceBuilder::new("MaterialVariant"));
+        assert!(seen(&mut doc, &|d| d.mark_tree(variant)));
+        for (r, name) in [
+            (service, "GrassName"),
+            (service, "Use2022Materials"),
+            (variant, "Name"),
+            (variant, "ColorMapContent"),
+            (variant, "StudsPerTile"),
+        ] {
+            assert!(seen(&mut doc, &|d| d.mark_prop(r, ustr(name))), "{name}");
+        }
+        doc.dom.transfer_within(folder, workspace);
+        assert!(seen(&mut doc, &|d| d.mark_tree(folder)));
+        assert!(seen(&mut doc, &|d| { add(d, workspace, "Terrain"); }));
+        assert!(seen(&mut doc, &|d| d.mark_all()));
     }
 }
 

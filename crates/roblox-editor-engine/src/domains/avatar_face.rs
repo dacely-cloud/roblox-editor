@@ -106,6 +106,41 @@ pub fn newindex(lua: &Lua, r: Ref, key: &str, value: &Value) -> mlua::Result<boo
     Ok(true)
 }
 
+/// GetStaticFacialPose / SetStaticFacialPose: "so plugins and Open Cloud can
+/// read, copy, and set the static facial pose of a dynamic head whose facial
+/// animation is turned off"
+/// (create.roblox.com/docs/release-notes/release-notes-751). The pose is the
+/// 50 controls' values on a FaceControls of its own (estimate: the reference
+/// gives the types only).
+pub fn static_pose(lua: &Lua, this: Ref, set: bool, args: &mlua::MultiValue) -> mlua::Result<mlua::MultiValue> {
+    let (from, to) = if set {
+        let pose = match args.get(1) {
+            None | Some(Value::Nil) => return Err(rt_err("Argument 1 missing or nil")),
+            Some(v) => opt_inst(v).ok_or_else(|| rt_err(format!("Unable to cast {} to Object", v.type_name())))?,
+        };
+        if !world(lua)?.d().class_of(pose).is_some_and(|c| roblox_editor_core::doc::is_a(&c, "FaceControls")) {
+            return Err(rt_err("SetStaticFacialPose needs a FaceControls"));
+        }
+        (pose, this)
+    } else {
+        (this, ext::create_any(lua, "FaceControls")?)
+    };
+    for control in CONTROLS {
+        let value = match world(lua)?.d().prop(from, control) {
+            Some(Variant::Float32(f)) => f,
+            _ => 0.0,
+        };
+        store_prop(lua, to, control, Variant::Float32(value))?;
+    }
+    if set {
+        if let Some(mut d) = lua.app_data_mut::<Dirty>() {
+            d.0.insert(to);
+        }
+        return Ok(mlua::MultiValue::new());
+    }
+    Ok(mlua::MultiValue::from_iter([inst_value(lua, to)?]))
+}
+
 fn mesh_uri(lua: &Lua, part: Ref) -> mlua::Result<Option<String>> {
     let w = world(lua)?;
     let d = w.d();

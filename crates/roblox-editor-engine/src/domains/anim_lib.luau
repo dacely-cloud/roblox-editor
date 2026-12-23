@@ -584,6 +584,74 @@ local function user_check(self, user)
 end
 local ACP = {}
 function ACP.RegisterAnimationClip(self, clip) return provider_reg(self, clip, false) end
+-- AnimatedImage content (anim_images.rs): the async functions wait for it
+-- and raise what it failed with.
+local function image_uri(content)
+    if content == nil then error("Argument 1 missing or nil", 0) end
+    if typeof(content) ~= "Content" then error("Unable to cast " .. cast_name(content) .. " to Content", 0) end
+    if not content.Uri then error("The content is not an animated image", 0) end
+    return content.Uri
+end
+local function image_clips(uri)
+    local clips = __rs_anim_image_clips(uri)
+    while clips == nil do
+        task.wait()
+        clips = __rs_anim_image_clips(uri)
+    end
+    return clips
+end
+local function loaded_clips(content)
+    local uri = image_uri(content)
+    local clips = image_clips(uri)
+    if type(clips) == "string" then error(clips, 0) end
+    return clips, uri
+end
+local function clip_names(clips)
+    local names = {}
+    for i, c in clips do names[i] = c.Name end
+    return names
+end
+local function clip_named(clips, name)
+    for _, c in clips do
+        if c.Name == name then return c end
+    end
+    error('There is no clip "' .. tostring(name) .. '"', 0)
+end
+local image_signals = {}
+function ACP.GetAnimatedImageClipsAsync(self, content)
+    return clip_names((loaded_clips(content)))
+end
+function ACP.GetAnimatedImageClipFramesAsync(self, content, name)
+    return clip_named(loaded_clips(content), name).Frames
+end
+function ACP.GetAnimatedImageFrameIndexAtTimeAsync(self, content, name, time)
+    local clips, uri = loaded_clips(content)
+    clip_named(clips, name)
+    return __rs_anim_image_index(uri, name, tonumber(time) or 0)
+end
+function ACP.AddAnimatedImageClipAsync(self, content, name, frames)
+    if type(name) ~= "string" then error("Argument 2 missing or nil", 0) end
+    if type(frames) ~= "table" then error("Argument 3 missing or nil", 0) end
+    local _, uri = loaded_clips(content)
+    __rs_anim_image_add(uri, name, frames)
+    local signal = image_signals[uri]
+    if signal then signal:Fire(clip_names(__rs_anim_image_clips(uri))) end
+end
+function ACP.GetAnimatedImageClipsChangedSignal(self, content)
+    local uri = image_uri(content)
+    local signal = image_signals[uri]
+    if not signal then
+        signal = create("BindableEvent")
+        image_signals[uri] = signal
+        if __rs_anim_image_clips(uri) == nil then
+            task.spawn(function()
+                local clips = image_clips(uri)
+                if type(clips) == "table" then signal:Fire(clip_names(clips)) end
+            end)
+        end
+    end
+    return signal.Event
+end
 function ACP.RegisterActiveAnimationClip(self, clip) return provider_reg(self, clip, true) end
 -- through InsertService (Studio: "Animation failed to load, assetId: …").
 function ACP.GetAnimationClipAsync(self, id)
@@ -1195,6 +1263,8 @@ local YIELDING = {
     "PlayEmote", "PlayEmoteAndGetAnimTrackById", "PlayEmoteAsync", "ApplyAvatarRulesAsync",
     "GetAnimationClipAsync", "GetKeyframeSequenceAsync", "GetKeyframeSequence", "GetKeyframeSequenceById",
     "GetAnimations", "GetAnimationsAsync",
+    "GetAnimatedImageClipsAsync", "GetAnimatedImageClipFramesAsync",
+    "GetAnimatedImageFrameIndexAtTimeAsync", "AddAnimatedImageClipAsync",
 }
 for _, name in YIELDING do
     local prev = __rs_lua_methods[name]

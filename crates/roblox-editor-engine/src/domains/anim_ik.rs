@@ -1,6 +1,8 @@
-//! IKControl: inverse kinematics on Motor6D chains, run every frame after
-//! the Animator's tracks have written their Transforms (the Animator frame
-//! hook runs them after the tracks, anim.rs `animate`). Measured in Studio 0.746 through
+//! IKControl: inverse kinematics on Motor6D / AnimationConstraint / Bone
+//! chains, run each step after RunService.Stepped's handlers and before
+//! PreSimulation's (Roblox staff, devforum 1999010 #69 and #112, 3987013); under
+//! fixed simulation after the BindToSimulation callbacks (Roblox's
+//! procedural animation page). Measured in Studio 0.746 through
 //! an offline Studio (R15 right arm, ChainRoot RightUpperArm, EndEffector RightHand):
 //!
 //! - The chain is the joints from the ChainRoot's joint down to the
@@ -23,20 +25,37 @@
 //!   effector's LookVector at the target.
 //! - The solve starts from the joints' current Transforms: with no track
 //!   playing nothing resets them, so a disabled or zero-weight control
-//!   leaves the last solved pose, as Studio does.
+//!   leaves the last solved pose, as Studio does. A zero-weight control is
+//!   still solved, toward the pose it finds: its SmoothTime and Pole keep
+//!   acting (IKControl.Weight's documentation).
 //!
-//! The solver itself is FABRIK on the node positions (with the Pole, when
-//! set, choosing the bend plane), turned back into joint rotations; Studio's
-//! own iteration details are not reproduced bit for bit.
-
-use std::collections::HashMap;
+//! What the documentation says and the measurements don't cover:
+//!
+//! - The control's parent is a Humanoid or AnimationController that has an
+//!   Animator; anything else has no effect.
+//! - BallSocketConstraint, HingeConstraint and UniversalConstraint limit the
+//!   chain's joints when they are in the control's Model, join the same two
+//!   parts (or Bones) and have their attachments at the joint's C0 and C1
+//!   (devforum 2227050), unless Workspace.IKControlConstraintSupport is
+//!   Disabled.
+//! - Without a Pole, a hand solved from its upper arm and a foot from its
+//!   upper leg (R15 names) bend as an elbow and a knee do.
+//!
+//! The solver itself is this engine's own: the chain is swung rigidly onto the
+//! goal's line with its bend toward the pole (so a hinge keeps its axis), two
+//! segments are placed exactly and longer chains by FABRIK, and a chain with
+//! constraints is then corrected joint by joint inside the limits (cyclic
+//! coordinate descent). Studio's iteration details are not reproduced bit for
+//! bit.
 
 use glam::{Mat3, Quat, Vec3};
 use mlua::{Lua, Value};
 use rbx_dom_weak::types::{CFrame, Ref, Variant};
+use rustc_hash::FxHashMap;
 
 use roblox_editor_core::doc::{self, Document};
 use roblox_editor_core::math::Xform;
+use roblox_editor_core::mech;
 
 pub const REACH: f32 = 0.9913;
 
@@ -85,7 +104,6 @@ fn ortho(m: Mat3) -> Mat3 {
 pub struct Link {
     pub motor: Ref,
     pub part0: Ref,
-    #[allow(dead_code)]
     pub part1: Ref,
     pub c0: Xform,
     pub c1: Xform,
@@ -124,45 +142,131 @@ fn ancestor_bone_or_part(d: &Document, start: Ref) -> Option<(Ref, Xform)> {
     None
 }
 
-/// The Motor6D / AnimationConstraint whose Part1 is `part`, within `scope`'s descendants.
-fn joint_above(d: &Document, scope: Ref, part: Ref) -> Option<Link> {
-    if scope.is_none() || !d.exists(scope) {
-        return None;
-    }
-    d.dom.descendants_of(scope).find_map(|i| {
-        if !crate::rig::is_animated_joint(&i.class) {
-            return None;
-        }
-        let r = i.referent();
-        if matches!(d.prop(r, "Enabled"), Some(Variant::Bool(false))) {
-            return None;
-        }
-        let (p0, p1, c0, c1) = roblox_editor_core::body::joint_frames(d, r)?;
-        if p1 != part {
-            return None;
-        }
-        Some(Link { motor: r, part0: p0, part1: p1, c0, c1, t: cf_or(d, r, "Transform") })
-    })
+/// The joints and limiting constraints of one Model, found once per step and
+/// shared by every control of that rig. Transforms are read when a chain is
+/// built: an earlier control may have written them.
+#[derive(Default)]
+pub struct Rig {
+    joints: Vec<Link>,
+    limits: Vec<(Ref, Ref, JointLimit)>,
 }
 
-/// The driving link above `node`: for a `Bone`, the Bone itself relative to
-/// its parent Bone or host BasePart; for a `BasePart`, the Motor6D /
-/// AnimationConstraint whose Part1 is `node`.
-fn link_above(d: &Document, scope: Ref, node: Ref) -> Option<Link> {
-    if d.class_of(node).as_deref() == Some("Bone") {
-        let parent = d.dom.get_by_ref(node)?.parent();
-        let (p0, att_off) = ancestor_bone_or_part(d, parent)?;
-        let c0 = mul(&att_off, &cf_or(d, node, "CFrame"));
-        return Some(Link {
-            motor: node,
-            part0: p0,
-            part1: node,
-            c0,
-            c1: ident(),
-            t: cf_or(d, node, "Transform"),
-        });
+impl Rig {
+    fn of(d: &Document, parts: &RigParts, limited: bool) -> Rig {
+        let on = |r: Ref| !matches!(d.prop(r, "Enabled"), Some(Variant::Bool(false)));
+        Rig {
+            joints: parts
+                .joints
+                .iter()
+                .filter(|r| on(**r))
+                .filter_map(|r| {
+                    let (part0, part1, c0, c1) = roblox_editor_core::body::joint_frames(d, *r)?;
+                    Some(Link { motor: *r, part0, part1, c0, c1, t: ident() })
+                })
+                .collect(),
+            limits: if limited {
+                parts.limits.iter().filter(|r| on(**r)).filter_map(|r| JointLimit::read(d, *r)).collect()
+            } else {
+                Vec::new()
+            },
+        }
     }
-    joint_above(d, scope, node)
+
+    /// The driving link above `node`: for a `Bone`, the Bone itself relative
+    /// to its parent Bone or host BasePart; for a `BasePart`, the Motor6D /
+    /// AnimationConstraint whose Part1 is `node`.
+    fn link_above(&self, d: &Document, node: Ref) -> Option<Link> {
+        if d.class_of(node).as_deref() == Some("Bone") {
+            let (part0, off) = ancestor_bone_or_part(d, d.dom.get_by_ref(node)?.parent())?;
+            return Some(Link {
+                motor: node,
+                part0,
+                part1: node,
+                c0: mul(&off, &cf_or(d, node, "CFrame")),
+                c1: ident(),
+                t: cf_or(d, node, "Transform"),
+            });
+        }
+        let l = self.joints.iter().find(|l| l.part1 == node)?;
+        Some(Link { t: cf_or(d, l.motor, "Transform"), ..*l })
+    }
+
+    /// World frame of a part or Bone from the Transforms above it (forward
+    /// kinematics up to a part no joint holds), so a server-side rig whose
+    /// parts sit in the rest pose still solves from the animated one.
+    fn world_of(&self, d: &Document, node: Ref, depth: usize) -> Xform {
+        if depth < 32 {
+            if let Some(j) = self.link_above(d, node) {
+                let p0 = self.world_of(d, j.part0, depth + 1);
+                return mul(&mul(&mul(&p0, &j.c0), &j.t), &j.c1.inverse());
+            }
+        }
+        cf_or(d, node, "CFrame")
+    }
+
+    /// The constraint limiting a link, seen from the link's Part0.
+    fn limit(&self, l: &Link) -> Option<JointLimit> {
+        let at = |a: &Xform, c: &Xform| a.pos.distance(c.pos) <= mech::IK_CONSTRAINT_TOLERANCE;
+        self.limits.iter().find_map(|(p0, p1, lim)| {
+            let lim = if (*p0, *p1) == (l.part0, l.part1) {
+                *lim
+            } else if (*p1, *p0) == (l.part0, l.part1) {
+                JointLimit { a0: lim.a1, a1: lim.a0, flipped: true, ..*lim }
+            } else {
+                return None;
+            };
+            (at(&lim.a0, &l.c0) && at(&lim.a1, &l.c1)).then_some(lim)
+        })
+    }
+}
+
+/// A Model's joints and constraints; a joint enters or leaves it only with a
+/// change of the tree.
+struct RigParts {
+    joints: Vec<Ref>,
+    limits: Vec<Ref>,
+}
+
+/// Each rig's instances (kept while the tree stands) and this step's values.
+#[derive(Default)]
+pub struct Rigs {
+    tree: (u64, u64),
+    limited: bool,
+    parts: FxHashMap<Ref, RigParts>,
+    now: FxHashMap<Ref, Rig>,
+}
+
+impl Rigs {
+    /// Starts a step: values read in the last one are stale.
+    pub fn begin(&mut self, d: &Document) {
+        self.now.clear();
+        if self.tree != (d.id, d.tree_revision) {
+            self.tree = (d.id, d.tree_revision);
+            self.parts.clear();
+        }
+        // Enum.IKControlConstraintSupport: Default 0 (enabled), Disabled 1.
+        self.limited = !d
+            .workspace()
+            .is_some_and(|ws| matches!(d.prop(ws, "IKControlConstraintSupport"), Some(Variant::Enum(e)) if e.to_u32() == 1));
+    }
+
+    fn rig(&mut self, d: &Document, model: Ref) -> &Rig {
+        let Rigs { limited, parts, now, .. } = self;
+        now.entry(model).or_insert_with(|| {
+            let parts = parts.entry(model).or_insert_with(|| {
+                let mut p = RigParts { joints: Vec::new(), limits: Vec::new() };
+                for i in d.dom.descendants_of(model) {
+                    match i.class.as_str() {
+                        c if crate::rig::is_animated_joint(c) => p.joints.push(i.referent()),
+                        "BallSocketConstraint" | "HingeConstraint" | "UniversalConstraint" => p.limits.push(i.referent()),
+                        _ => {}
+                    }
+                }
+                p
+            });
+            Rig::of(d, parts, *limited)
+        })
+    }
 }
 
 /// The model a rig part or Bone belongs to (its topmost Model ancestor below
@@ -202,147 +306,114 @@ fn rig_scope(d: &Document, node: Ref) -> Option<Ref> {
     (best.is_some() && d.exists(best)).then_some(best)
 }
 
-/// Joint constraint on a chain link (BallSocketConstraint / HingeConstraint).
+/// What a constraint leaves free about its attachments' frames.
 #[derive(Clone, Copy)]
-enum JointLimit {
-    BallSocket {
-        a0: Xform,
-        a1: Xform,
-        limits: bool,
-        upper: f32,
-        twist_limits: bool,
-        twist_lo: f32,
-        twist_hi: f32,
-    },
-    Hinge {
-        a0: Xform,
-        a1: Xform,
-        limits: bool,
-        lo: f32,
-        hi: f32,
-    },
+enum Freedom {
+    /// Swing of the X axis up to `cone`, twist about it within `twist`.
+    BallSocket { cone: Option<f32>, twist: Option<(f32, f32)> },
+    /// Twist about X only.
+    Hinge { twist: Option<(f32, f32)> },
+    /// The Y axes stay perpendicular; X swings up to `cone`.
+    Universal { cone: Option<f32> },
 }
 
-fn link_constraints(d: &Document, scope: Ref, links: &[Link]) -> Vec<Option<JointLimit>> {
-    let mut out = vec![None; links.len()];
-    if scope.is_none() || !d.exists(scope) {
-        return out;
-    }
-    for i in d.dom.descendants_of(scope) {
-        let cls = i.class.as_str();
-        if cls != "BallSocketConstraint" && cls != "HingeConstraint" {
-            continue;
-        }
-        let r = i.referent();
-        if matches!(d.prop(r, "Enabled"), Some(Variant::Bool(false))) {
-            continue;
-        }
-        let (Some(att0), Some(att1)) = (refp(d, r, "Attachment0"), refp(d, r, "Attachment1")) else {
-            continue;
+#[derive(Clone, Copy)]
+struct JointLimit {
+    a0: Xform,
+    a1: Xform,
+    /// Attachment0 is on the link's Part1: angles count the other way.
+    flipped: bool,
+    free: Freedom,
+}
+
+/// A limit on one link, with the parts of its frames that stay as they are:
+/// Attachment1 seen from Attachment0 is `a · Transform · b`.
+#[derive(Clone, Copy)]
+struct Held {
+    a: Mat3,
+    b: Mat3,
+    flipped: bool,
+    free: Freedom,
+}
+
+impl JointLimit {
+    fn read(d: &Document, r: Ref) -> Option<(Ref, Ref, JointLimit)> {
+        // An attachment may sit in another one (the rig attachments of the
+        // IK guide): its frame is taken in its part or Bone.
+        let (p0, a0) = ancestor_bone_or_part(d, refp(d, r, "Attachment0")?)?;
+        let (p1, a1) = ancestor_bone_or_part(d, refp(d, r, "Attachment1")?)?;
+        let on = |k: &str| matches!(d.prop(r, k), Some(Variant::Bool(true)));
+        let deg = |k: &str, def: f32| num(d, r, k, def).to_radians();
+        let range = |lo: &str, hi: &str| {
+            let (lo, hi) = (deg(lo, -45.0), deg(hi, 45.0));
+            (lo.min(hi), lo.max(hi))
         };
-        let (Some(p0), Some(p1)) = (
-            d.dom.get_by_ref(att0).map(|x| x.parent()),
-            d.dom.get_by_ref(att1).map(|x| x.parent()),
-        ) else {
-            continue;
+        let limits = on("LimitsEnabled");
+        let cone = |k: &str| limits.then(|| deg(k, 45.0).clamp(0.0, std::f32::consts::PI));
+        let free = match d.class_of(r)?.as_str() {
+            "BallSocketConstraint" => Freedom::BallSocket {
+                cone: cone("UpperAngle"),
+                // TwistLimitsEnabled counts only with LimitsEnabled.
+                twist: (limits && on("TwistLimitsEnabled")).then(|| range("TwistLowerAngle", "TwistUpperAngle")),
+            },
+            "HingeConstraint" => Freedom::Hinge { twist: limits.then(|| range("LowerAngle", "UpperAngle")) },
+            "UniversalConstraint" => Freedom::Universal { cone: cone("MaxAngle") },
+            _ => return None,
         };
-        let (f0, f1) = (cf_or(d, att0, "CFrame"), cf_or(d, att1, "CFrame"));
-        for (idx, l) in links.iter().enumerate() {
-            if out[idx].is_some() {
-                continue;
-            }
-            let (a0, a1) = if p0 == l.part0 && p1 == l.part1 {
-                (f0, f1)
-            } else if p0 == l.part1 && p1 == l.part0 {
-                (f1, f0)
-            } else {
-                continue;
-            };
-            let limits = matches!(d.prop(r, "LimitsEnabled"), Some(Variant::Bool(true)));
-            if cls == "BallSocketConstraint" {
-                let twist_limits = matches!(d.prop(r, "TwistLimitsEnabled"), Some(Variant::Bool(true)));
-                if !limits && !twist_limits {
-                    continue;
-                }
-                let upper = num(d, r, "UpperAngle", 45.0).clamp(0.0, 180.0).to_radians();
-                let twist_lo = num(d, r, "TwistLowerAngle", -45.0).to_radians();
-                let twist_hi = num(d, r, "TwistUpperAngle", 45.0).to_radians();
-                out[idx] = Some(JointLimit::BallSocket { a0, a1, limits, upper, twist_limits, twist_lo, twist_hi });
-            } else {
-                let lo = num(d, r, "LowerAngle", -45.0).to_radians();
-                let hi = num(d, r, "UpperAngle", 45.0).to_radians();
-                out[idx] = Some(JointLimit::Hinge { a0, a1, limits, lo, hi });
-            }
+        if matches!(free, Freedom::BallSocket { cone: None, twist: None }) {
+            return None;
+        }
+        Some((p0, p1, JointLimit { a0, a1, flipped: false, free }))
+    }
+
+    /// The limit on a link: Part1 = Part0 · C0 · T · C1⁻¹.
+    fn on(&self, l: &Link) -> Held {
+        Held {
+            a: self.a0.rot.transpose() * l.c0.rot,
+            b: l.c1.rot.transpose() * self.a1.rot,
+            flipped: self.flipped,
+            free: self.free,
         }
     }
-    out
 }
 
-/// Enforces BallSocketConstraint / HingeConstraint limits on a link's Transform rotation.
-/// Both constraints use the attachment's primary X axis.
-fn clamp_link(l: &mut Link, lim: Option<JointLimit>) {
-    let Some(lim) = lim else { return };
-    let (a0, a1) = match lim {
-        JointLimit::BallSocket { a0, a1, .. } | JointLimit::Hinge { a0, a1, .. } => (a0, a1),
-    };
-    // Part1 = Part0 * C0 * T * C1^-1 => A1_in_A0 = A0^-1 * C0 * T * C1^-1 * A1
-    let rel_rot = a0.rot.transpose() * l.c0.rot * l.t.rot * l.c1.rot.transpose() * a1.rot;
-    let mut q = Quat::from_mat3(&rel_rot).normalize();
-    if q.w < 0.0 {
-        q = -q;
-    }
-    // Swing-twist decomposition about local X axis: q = q_swing * q_twist
-    let mut q_twist = Quat::from_xyzw(q.x, 0.0, 0.0, q.w);
-    let t_len = q_twist.length();
-    q_twist = if t_len > 1e-6 { q_twist / t_len } else { Quat::IDENTITY };
-    let mut twist_ang = 2.0 * q_twist.x.atan2(q_twist.w);
-    if twist_ang > std::f32::consts::PI {
-        twist_ang -= std::f32::consts::TAU;
-    } else if twist_ang < -std::f32::consts::PI {
-        twist_ang += std::f32::consts::TAU;
-    }
-    let q_clamped = match lim {
-        JointLimit::Hinge { limits, lo, hi, .. } => {
-            let a = if limits { twist_ang.clamp(lo.min(hi), lo.max(hi)) } else { twist_ang };
-            Quat::from_rotation_x(a)
+impl Held {
+    /// The rotation of a Transform, turned back inside the limits.
+    fn clamp(&self, t: Mat3) -> Mat3 {
+        let rel = self.a * t * self.b;
+        let mut q = Quat::from_mat3(&rel).normalize();
+        if q.w < 0.0 {
+            q = -q;
         }
-        JointLimit::BallSocket { limits, upper, twist_limits, twist_lo, twist_hi, .. } => {
-            let mut q_swing = (q * q_twist.conjugate()).normalize();
-            if q_swing.w < 0.0 {
-                q_swing = -q_swing;
+        let twist = 2.0 * q.x.atan2(q.w);
+        let hold = |a: f32, range: Option<(f32, f32)>| match range {
+            Some((lo, hi)) if self.flipped => a.clamp(-hi, -lo),
+            Some((lo, hi)) => a.clamp(lo, hi),
+            None => a,
+        };
+        let cone = |axis: Vec3, max: Option<f32>| {
+            let (ang, max) = (axis.x.clamp(-1.0, 1.0).acos(), max.unwrap_or(std::f32::consts::PI));
+            if ang <= max {
+                return axis;
             }
-            if limits {
-                let (axis, ang) = q_swing.to_axis_angle();
-                if ang > upper {
-                    q_swing = Quat::from_axis_angle(axis, upper);
-                }
+            let side = Vec3::new(0.0, axis.y, axis.z).try_normalize().unwrap_or(Vec3::Y);
+            Vec3::X * max.cos() + side * max.sin()
+        };
+        let kept = match self.free {
+            Freedom::Hinge { twist: range } => Quat::from_rotation_x(hold(twist, range)),
+            Freedom::BallSocket { cone: max, twist: range } => {
+                let x = cone(q * Vec3::X, max);
+                Quat::from_rotation_arc(Vec3::X, x) * Quat::from_rotation_x(hold(twist, range))
             }
-            let tw = if twist_limits {
-                twist_ang.clamp(twist_lo.min(twist_hi), twist_lo.max(twist_hi))
-            } else {
-                twist_ang
-            };
-            (q_swing * Quat::from_rotation_x(tw)).normalize()
-        }
-    };
-    let clamped_mat = Mat3::from_quat(q_clamped);
-    l.t.rot = ortho(l.c0.rot.transpose() * a0.rot * clamped_mat * a1.rot.transpose() * l.c1.rot);
-}
-
-/// World frame of a part or Bone from its joints'/Bones' Transforms (forward
-/// kinematics up to a part no Motor6D holds), so a server-side rig whose parts
-/// sit in the rest pose still solves from the animated one.
-fn world_of(d: &Document, scope: Ref, node: Ref, depth: usize) -> Xform {
-    if depth < 32 {
-        if let Some(j) = link_above(d, scope, node) {
-            let p0 = world_of(d, scope, j.part0, depth + 1);
-            return mul(&mul(&mul(&p0, &j.c0), &j.t), &j.c1.inverse());
-        }
+            Freedom::Universal { cone: max } => {
+                let x = cone(q * Vec3::X, max);
+                let base = Quat::from_rotation_y((-x.z).atan2(x.x)) * Quat::from_rotation_z(x.y.clamp(-1.0, 1.0).asin());
+                let [a, b] = [1.0f32, -1.0].map(|s| base * Quat::from_rotation_x(s * std::f32::consts::FRAC_PI_2));
+                if a.dot(q).abs() >= b.dot(q).abs() { a } else { b }
+            }
+        };
+        self.a.transpose() * Mat3::from_quat(kept) * self.b.transpose()
     }
-    if is_a(d, node, "Attachment") {
-        return roblox_editor_core::attachment::world(d, node, true).unwrap_or_else(ident);
-    }
-    cf_or(d, node, "CFrame")
 }
 
 /// Resolves a `ChainRoot` instance (BasePart, Bone, Attachment, Motor6D,
@@ -375,197 +446,424 @@ fn effector(d: &Document, ik: Ref) -> Option<(Ref, Xform)> {
         return Some((e, extra));
     }
     if doc::is_a(&class, "Attachment") {
-        let p = d.dom.get_by_ref(e)?.parent();
-        let (host, att_off) = ancestor_bone_or_part(d, p)?;
-        return Some((host, mul(&mul(&att_off, &cf_or(d, e, "CFrame")), &extra)));
+        let (host, at) = ancestor_bone_or_part(d, e)?;
+        return Some((host, mul(&at, &extra)));
     }
     if crate::rig::is_animated_joint(&class) {
         let (_, p1, _, _) = roblox_editor_core::body::joint_frames(d, e)?;
         return Some((p1, extra));
     }
     if doc::is_a(&class, "Model") {
-        let pp = refp(d, e, "PrimaryPart")?;
-        return Some((pp, extra));
+        return Some((refp(d, e, "PrimaryPart")?, extra));
     }
     None
 }
 
-/// The chain from the ChainRoot's joint/Bone down to the effector's, root first.
-/// Supports Motor6D, AnimationConstraint, skinned Bone hierarchies, and mixed
-/// Motor6D/AnimationConstraint + Bone chains.
-pub fn chain(d: &Document, ik: Ref) -> Option<(Ref, Vec<Link>, Ref, Xform)> {
-    let root = resolve_root(d, refp(d, ik, "ChainRoot")?)?;
-    let (eff, eoff) = effector(d, ik)?;
-    let scope = rig_scope(d, eff)?;
-    let mut links = Vec::new();
-    let mut node = eff;
-    // A ChainRoot that is the effector itself still needs one link: the
-    // effector's own joint or Bone.
-    loop {
-        let j = link_above(d, scope, node)?;
-        links.push(j);
-        if node == root {
-            break;
-        }
-        if links.len() > 64 {
-            return None;
-        }
-        node = j.part0;
-        if node == root {
-            if let Some(j) = link_above(d, scope, node) {
-                links.push(j);
+/// A limb the solver knows how to bend without a Pole.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Limb {
+    Arm,
+    Leg,
+}
+
+/// The documented condition: a hand solved from its upper arm is an arm, a
+/// foot from its upper leg a leg (R15 part names, same side).
+fn limb(d: &Document, root: Ref, eff: Ref) -> Option<Limb> {
+    let name = |r: Ref| d.dom.get_by_ref(r).map(|i| i.name.as_str());
+    match (name(root)?, name(eff)?) {
+        ("LeftUpperArm", "LeftHand") | ("RightUpperArm", "RightHand") => Some(Limb::Arm),
+        ("LeftUpperLeg", "LeftFoot") | ("RightUpperLeg", "RightFoot") => Some(Limb::Leg),
+        _ => None,
+    }
+}
+
+/// A control's chain, root first.
+struct Chain {
+    /// World frame of the part or Bone the first joint hangs from.
+    base: Xform,
+    links: Vec<Link>,
+    limits: Vec<Option<Held>>,
+    /// Each joint's frame without its Transform, seen from the joint above
+    /// (the first one's in the world).
+    offs: Vec<Xform>,
+    /// World frame of each joint (Part0 · C0 · Transform), kept with the
+    /// Transforms: a solve turns joints hundreds of times.
+    nodes: Vec<Xform>,
+    /// The effector seen from the last joint (rigid: below it).
+    eff_rel: Xform,
+    limb: Option<Limb>,
+}
+
+impl Chain {
+    /// The joints / Bones from the ChainRoot's down to the effector's. A
+    /// ChainRoot that is the effector itself has one: its own.
+    fn find(d: &Document, rigs: &mut Rigs, ik: Ref) -> Option<Chain> {
+        let root = resolve_root(d, refp(d, ik, "ChainRoot")?)?;
+        let (end, eff) = effector(d, ik)?;
+        let own = {
+            let mut cur = d.dom.get_by_ref(ik)?.parent();
+            loop {
+                match d.dom.get_by_ref(cur) {
+                    Some(i) if i.class == "Model" => break Some(cur),
+                    Some(i) => cur = i.parent(),
+                    None => break None,
+                }
             }
-            break;
+        };
+        let try_in = |rigs: &mut Rigs, model: Ref| -> Option<Chain> {
+            let rig = rigs.rig(d, model);
+            let mut links: Vec<Link> = Vec::with_capacity(4);
+            let mut node = end;
+            loop {
+                match rig.link_above(d, node) {
+                    Some(j) => links.push(j),
+                    // (a ChainRoot no joint holds: the chain starts below it)
+                    None if node == root && !links.is_empty() => break,
+                    None => return None,
+                }
+                if node == root {
+                    break;
+                }
+                if links.len() > mech::IK_CHAIN_MAX {
+                    return None;
+                }
+                node = links[links.len() - 1].part0;
+            }
+            links.reverse();
+            let base = rig.world_of(d, links[0].part0, 0);
+            let mut above = base;
+            let mut offs = Vec::with_capacity(links.len());
+            for l in &links {
+                offs.push(mul(&above, &l.c0));
+                above = l.c1.inverse();
+            }
+            let mut c = Chain {
+                base,
+                limits: links.iter().map(|l| Some(rig.limit(l)?.on(l))).collect(),
+                nodes: offs.clone(),
+                offs,
+                links,
+                eff_rel: mul(&above, &eff),
+                limb: limb(d, root, end),
+            };
+            c.place(0);
+            Some(c)
+        };
+        // The control's own Model, or the topmost one around the effector
+        // for a rig made of nested Models.
+        own.and_then(|m| try_in(rigs, m)).or_else(|| {
+            let top = rig_scope(d, end)?;
+            (Some(top) != own).then(|| try_in(rigs, top)).flatten()
+        })
+    }
+
+    /// Works out the world frames from joint `from` down.
+    fn place(&mut self, from: usize) {
+        for i in from..self.links.len() {
+            let rest = if i == 0 { self.offs[0] } else { mul(&self.nodes[i - 1], &self.offs[i]) };
+            self.nodes[i] = mul(&rest, &self.links[i].t);
         }
     }
-    links.reverse();
-    Some((scope, links, eff, eoff))
-}
 
-/// Node world frames (joint frames Part0 · C0 · Transform) for a chain.
-pub fn nodes(d: &Document, scope: Ref, links: &[Link]) -> (Xform, Vec<Xform>) {
-    let base = links.first().map(|l| world_of(d, scope, l.part0, 0)).unwrap_or_else(ident);
-    let mut out = Vec::with_capacity(links.len());
-    let mut p0 = base;
-    for l in links {
-        let n = mul(&mul(&p0, &l.c0), &l.t);
-        out.push(n);
-        p0 = mul(&n, &l.c1.inverse());
+    /// Turns joint `i` by the world rotation `q` as far as its limits let it,
+    /// and everything below with it.
+    fn turn_held(&mut self, i: usize, q: Quat) {
+        let (t, node) = (self.links[i].t.rot, self.nodes[i].rot);
+        let turned = t * (node.transpose() * Mat3::from_quat(q) * node);
+        self.links[i].t.rot = self.limits[i].map_or(turned, |lim| lim.clamp(turned));
+        self.place(i);
     }
-    (base, out)
+
+    /// Turns the last joint to the world rotation `rot`.
+    fn face(&mut self, rot: Mat3) {
+        let i = self.links.len() - 1;
+        let now = self.nodes[i].rot;
+        self.turn_held(i, Quat::from_mat3(&ortho(rot * now.transpose())));
+    }
+
+    /// Where the effector is.
+    fn end(&self) -> Vec3 {
+        let last = &self.nodes[self.nodes.len() - 1];
+        last.pos + last.rot * self.eff_rel.pos
+    }
+
+    /// Point `i` of `points`.
+    fn point(&self, i: usize, carried: bool) -> Vec3 {
+        if carried && i > 0 && i + 1 >= self.nodes.len() { self.end() } else { self.nodes[i].pos }
+    }
+
+    /// The points the positional solve moves: the joints, and for Position
+    /// the effector itself in place of the last joint, which keeps its
+    /// Transform and so rides rigidly on the segment above it.
+    fn points(&self, carried: bool) -> Vec<Vec3> {
+        let mut p: Vec<Vec3> = self.nodes.iter().map(|n| n.pos).collect();
+        if carried {
+            let last = p.len() - 1;
+            let end = self.end();
+            if last == 0 {
+                p.push(end);
+            } else {
+                p[last] = end;
+            }
+        }
+        p
+    }
+
+    /// The way the limb bends by itself, in the world: an elbow points to
+    /// the back of its upper arm, a knee to the front of its upper leg.
+    fn natural(&self) -> Option<Vec3> {
+        let part = self.nodes[0].rot * self.links[0].c1.rot.transpose();
+        Some(match self.limb? {
+            Limb::Arm => part * Vec3::Z,
+            Limb::Leg => part * Vec3::NEG_Z,
+        })
+    }
+
+    /// Brings the chain's end to `goal`; `carried` as in `points`.
+    fn reach(&mut self, goal: Vec3, pole: Option<Vec3>, carried: bool) {
+        for (l, lim) in self.links.iter_mut().zip(&self.limits) {
+            if let Some(lim) = lim {
+                l.t.rot = lim.clamp(l.t.rot);
+            }
+        }
+        self.place(0);
+        let mut pts = self.points(carried);
+        let m = pts.len();
+        if m < 2 {
+            return;
+        }
+        let lens: Vec<f32> = pts.windows(2).map(|w| w[1].distance(w[0])).collect();
+        let total: f32 = lens.iter().sum();
+        if total < 1e-5 {
+            return;
+        }
+        let base = pts[0];
+        // An unreachable goal stretches the chain to REACH; a single
+        // segment only points.
+        let to = goal - base;
+        let goal = if m > 2 && to.length() > total * REACH { base + to.normalize() * total * REACH } else { goal };
+        let seg = |i: usize| (0..i + 1).fold(0.0, |s, k| s + lens[k]);
+        let old_axis = (pts[m - 1] - base).try_normalize().or_else(|| (pts[1] - base).try_normalize()).unwrap_or(Vec3::NEG_Y);
+        let axis = (goal - base).try_normalize().unwrap_or(old_axis);
+        let mut bend = Vec3::ZERO;
+        let mut swing = Quat::from_rotation_arc(old_axis, axis);
+        if m > 2 {
+            // Where the chain bends now: its joints' offset from the line.
+            let across = |v: Vec3, axis: Vec3| v - axis * v.dot(axis);
+            let mut off: Vec3 = pts[1..m - 1].iter().map(|p| across(*p - base, old_axis)).sum::<Vec3>() / (m - 2) as f32;
+            match self.natural().and_then(|n| across(n, old_axis).try_normalize()) {
+                // A limb never bends the wrong way, and a straight one
+                // starts the right way.
+                Some(n) => off += n * (total * mech::IK_BEND_START - off.dot(n).min(0.0)),
+                None if off.length() < total * mech::IK_STRAIGHT => {
+                    // A straight chain has to leave its line somewhere: to
+                    // the back (else the right) of its first joint.
+                    let f = self.nodes[0].rot;
+                    let side = if (f * Vec3::Z).dot(old_axis).abs() < 0.9 { f * Vec3::Z } else { f * Vec3::X };
+                    off = across(side, old_axis).normalize_or_zero();
+                }
+                None => {}
+            }
+            let old_bend = off.normalize_or_zero();
+            let carried_bend = across(swing * old_bend, axis).normalize_or_zero();
+            bend = pole.and_then(|p| across(p - base, axis).try_normalize()).unwrap_or(carried_bend);
+            if old_bend != Vec3::ZERO && bend != Vec3::ZERO {
+                // The whole chain turns, so its hinges keep their axes.
+                let frame = |a: Vec3, b: Vec3| Mat3::from_cols(a, b, a.cross(b));
+                swing = Quat::from_mat3(&ortho(frame(axis, bend) * frame(old_axis, old_bend).transpose()));
+            }
+        }
+        for p in &mut pts[1..] {
+            *p = base + swing * (*p - base);
+        }
+        self.turn_held(0, swing);
+        if m == 3 {
+            // Two segments: the triangle.
+            let (a, b) = (lens[0], lens[1]);
+            let c = goal.distance(base).clamp((a - b).abs(), a + b).max(1e-5);
+            let x = ((a * a + c * c - b * b) / (2.0 * c)).clamp(-a, a);
+            pts[1] = base + axis * x + bend * (a * a - x * x).max(0.0).sqrt();
+            pts[2] = goal;
+        } else if m > 3 {
+            let straight = pts[1..m - 1].iter().all(|p| {
+                let v = *p - base;
+                (v - axis * v.dot(axis)).length() < total * mech::IK_BEND_START
+            });
+            if straight {
+                for i in 1..m - 1 {
+                    let along = seg(i - 1) / total;
+                    pts[i] += bend * (total * 4.0 * mech::IK_BEND_START * (std::f32::consts::PI * along).sin());
+                }
+            }
+            fabrik(&mut pts, &lens, goal);
+        }
+        for i in 0..m - 1 {
+            let (at, next) = (self.point(i, carried), self.point(i + 1, carried));
+            let (Some(a), Some(b)) = ((next - at).try_normalize(), (pts[i + 1] - at).try_normalize()) else {
+                continue;
+            };
+            self.turn_held(i, Quat::from_rotation_arc(a, b));
+        }
+        if m > 2 && self.limits[..m - 1].iter().any(Option::is_some) {
+            self.settle(goal, bend, carried);
+        }
+    }
+
+    /// Inside its limits a joint may stop short of its place: each joint in
+    /// turn brings the end nearer (cyclic coordinate descent), the first ones
+    /// also keeping the bend's side. The nearest pose found is kept. A round
+    /// that brings the end no nearer ends its half: a goal out of reach would
+    /// otherwise cost every round.
+    fn settle(&mut self, goal: Vec3, bend: Vec3, carried: bool) {
+        // (`points` has one more than the joints when a single joint carries.)
+        let m = self.points(carried).len();
+        let miss = |c: &Chain| c.point(m - 1, carried).distance(goal);
+        let turns = |c: &Chain| c.links.iter().map(|l| l.t.rot).collect::<Vec<Mat3>>();
+        let mut best = (miss(self), turns(self));
+        let (mut last, mut keep_side) = (best.0, true);
+        for pass in 0..mech::IK_LIMIT_PASSES {
+            if best.0 < 1e-3 {
+                break;
+            }
+            keep_side &= pass < mech::IK_LIMIT_PASSES / 2;
+            let base = self.point(0, carried);
+            if keep_side {
+                if let Some(axis) = (self.point(m - 1, carried) - base).try_normalize() {
+                    let v = self.point(m / 2, carried) - base;
+                    let (a, b) = (v - axis * v.dot(axis), bend - axis * bend.dot(axis));
+                    if let (Some(a), Some(b)) = (a.try_normalize(), b.try_normalize()) {
+                        self.turn_held(0, Quat::from_axis_angle(axis, a.cross(b).dot(axis).atan2(a.dot(b))));
+                    }
+                }
+            }
+            for i in (0..m - 1).rev() {
+                let (at, end) = (self.point(i, carried), self.point(m - 1, carried));
+                if let (Some(a), Some(b)) = ((end - at).try_normalize(), (goal - at).try_normalize()) {
+                    self.turn_held(i, Quat::from_rotation_arc(a, b));
+                }
+            }
+            let now = miss(self);
+            if now < best.0 {
+                best = (now, turns(self));
+            }
+            if (last - now).abs() < mech::IK_SETTLED {
+                if !keep_side {
+                    break;
+                }
+                keep_side = false;
+            }
+            last = now;
+        }
+        for (l, rot) in self.links.iter_mut().zip(best.1) {
+            l.t.rot = rot;
+        }
+        self.place(0);
+    }
+
+    /// Points the effector's -Z axis at `at`, every joint taking an even
+    /// share of what is left; joints a limit stops leave theirs to the next
+    /// round.
+    fn look(&mut self, at: Vec3) {
+        let n = self.links.len();
+        let rounds = if self.limits.iter().any(Option::is_some) { mech::IK_LIMIT_PASSES } else { 2 };
+        let mut before = f32::MIN;
+        for _ in 0..rounds {
+            let mut left = 0.0f32;
+            for i in 0..n {
+                let e = mul(&self.nodes[n - 1], &self.eff_rel);
+                let look = (e.rot * Vec3::NEG_Z).normalize_or_zero();
+                let Some(want) = (at - e.pos).try_normalize() else { return };
+                if i == 0 {
+                    left = look.dot(want);
+                    if left > 1.0 - 1e-7 {
+                        break;
+                    }
+                }
+                let full = Quat::from_rotation_arc(look, want);
+                self.turn_held(i, Quat::IDENTITY.slerp(full, 1.0 / (n - i) as f32));
+            }
+            // (There, or its limits let it no nearer.)
+            if left > 1.0 - 1e-7 || (left - before).abs() < 1e-7 {
+                break;
+            }
+            before = left;
+        }
+    }
 }
 
-fn target_frame(d: &Document, ik: Ref) -> Option<Xform> {
-    let t = refp(d, ik, "Target")?;
-    let base = if is_a(d, t, "BasePart") {
-        cf_or(d, t, "CFrame")
-    } else if is_a(d, t, "Attachment") {
-        roblox_editor_core::attachment::world(d, t, true)?
-    } else if is_a(d, t, "Model") {
-        let pp = refp(d, t, "PrimaryPart")?;
-        cf_or(d, pp, "CFrame")
-    } else {
-        return None;
-    };
-    Some(mul(&base, &cf_or(d, ik, "Offset")))
-}
-
-fn pole_point(d: &Document, ik: Ref) -> Option<Vec3> {
-    let p = refp(d, ik, "Pole")?;
-    if is_a(d, p, "BasePart") {
-        Some(cf_or(d, p, "CFrame").pos)
-    } else if is_a(d, p, "Attachment") {
-        roblox_editor_core::attachment::world(d, p, true).map(|x| x.pos)
+/// The world frame of a Target or Pole: anything with a place in the world
+/// (documented: BasePart, Attachment, Bone, Motor6D).
+fn place_of(d: &Document, r: Ref) -> Option<Xform> {
+    let class = d.class_of(r)?;
+    if doc::is_a(&class, "BasePart") {
+        Some(cf_or(d, r, "CFrame"))
+    } else if doc::is_a(&class, "Attachment") {
+        roblox_editor_core::attachment::world(d, r, true)
+    } else if crate::rig::is_animated_joint(&class) {
+        let (_, p1, _, c1) = roblox_editor_core::body::joint_frames(d, r)?;
+        Some(mul(&cf_or(d, p1, "CFrame"), &c1))
+    } else if doc::is_a(&class, "Model") {
+        Some(cf_or(d, refp(d, r, "PrimaryPart")?, "CFrame"))
     } else {
         None
     }
 }
 
-/// FABRIK on node positions: `pts[0]` stays, the last goes to `goal`.
-fn fabrik(pts: &mut [Vec3], goal: Vec3, pole: Option<Vec3>) {
+/// FABRIK on joint positions: `pts[0]` stays, the last goes to `goal`.
+fn fabrik(pts: &mut [Vec3], lens: &[f32], goal: Vec3) {
     let n = pts.len();
-    if n < 2 {
-        return;
-    }
-    let lens: Vec<f32> = (0..n - 1).map(|i| (pts[i + 1] - pts[i]).length()).collect();
-    let total: f32 = lens.iter().sum();
     let base = pts[0];
-    let mut goal = goal;
-    let to = goal - base;
-    if to.length() > total * REACH {
-        goal = base + to.normalize_or_zero() * total * REACH;
-    }
-    // Bend plane from the pole: each middle node turned about the
-    // root-goal line to face it.
-    if let Some(pole) = pole {
-        let axis = (goal - base).normalize_or_zero();
-        if axis != Vec3::ZERO {
-            for i in 1..n - 1 {
-                let proj = |p: Vec3| {
-                    let v = p - base;
-                    v - axis * v.dot(axis)
-                };
-                let a = proj(pts[i]);
-                let b = proj(pole);
-                if a.length() > 1e-5 && b.length() > 1e-5 {
-                    let q = Quat::from_rotation_arc(a.normalize(), b.normalize());
-                    pts[i] = base + q * (pts[i] - base);
-                }
-            }
-        }
-    }
-    for _ in 0..24 {
-        if (pts[n - 1] - goal).length() < 1e-4 {
+    for _ in 0..mech::IK_FABRIK_PASSES {
+        if pts[n - 1].distance(goal) < 1e-4 {
             break;
         }
         pts[n - 1] = goal;
         for i in (0..n - 1).rev() {
-            let dir = (pts[i] - pts[i + 1]).normalize_or_zero();
-            pts[i] = pts[i + 1] + dir * lens[i];
+            pts[i] = pts[i + 1] + (pts[i] - pts[i + 1]).normalize_or_zero() * lens[i];
         }
         pts[0] = base;
         for i in 0..n - 1 {
-            let dir = (pts[i + 1] - pts[i]).normalize_or_zero();
-            pts[i + 1] = pts[i] + dir * lens[i];
+            pts[i + 1] = pts[i] + (pts[i + 1] - pts[i]).normalize_or_zero() * lens[i];
         }
     }
 }
 
 /// Per-control state kept between frames.
-#[derive(Default, Clone)]
+#[derive(Default, Clone, Debug)]
 pub struct IkState {
     pub raw: Option<Xform>,
     pub smoothed: Option<Xform>,
     pub vel: Vec3,
 }
 
-/// Turns joint `i` so the world rotation `q` (about its node) applies to
-/// everything below it.
-fn turn(links: &mut [Link], i: usize, q: Quat, p0w: &Xform) {
-    let l = &mut links[i];
-    let n = mul(&mul(p0w, &l.c0), &l.t);
-    let rot = ortho(Mat3::from_quat(q) * n.rot);
-    let new_n = Xform { pos: n.pos, rot };
-    l.t = mul(&mul(p0w, &l.c0).inverse(), &new_n);
-    l.t.rot = ortho(l.t.rot);
-}
-
-fn p0_world(base: &Xform, links: &[Link], i: usize) -> Xform {
-    let mut p0 = *base;
-    for l in &links[..i] {
-        p0 = mul(&mul(&mul(&p0, &l.c0), &l.t), &l.c1.inverse());
+/// The Animator whose rig the control poses: it only has an effect in a
+/// Humanoid or AnimationController with one.
+pub fn animator_of(d: &Document, ik: Ref) -> Option<Ref> {
+    let p = d.dom.get_by_ref(d.dom.get_by_ref(ik)?.parent())?;
+    if !matches!(p.class.as_str(), "Humanoid" | "AnimationController") {
+        return None;
     }
-    p0
+    p.children().iter().copied().find(|c| d.dom.get_by_ref(*c).is_some_and(|i| i.class == "Animator"))
 }
 
 /// Solves one control; returns the joints' new Transforms.
-pub fn solve(d: &Document, ik: Ref, st: &mut IkState, dt: f32) -> Option<Vec<(Ref, Xform)>> {
-    if !d.exists(ik) || matches!(d.prop(ik, "Enabled"), Some(Variant::Bool(false))) {
+pub fn solve(d: &Document, rigs: &mut Rigs, ik: Ref, st: &mut IkState, dt: f32) -> Option<Vec<(Ref, Xform)>> {
+    if !d.exists(ik) || matches!(d.prop(ik, "Enabled"), Some(Variant::Bool(false))) || animator_of(d, ik).is_none() {
         return None;
     }
-    let target = target_frame(d, ik)?;
-    let (scope, links0, _eff, eoff) = chain(d, ik)?;
-    if links0.is_empty() {
-        return None;
-    }
+    let target = mul(&place_of(d, refp(d, ik, "Target")?)?, &cf_or(d, ik, "Offset"));
+    let mut chain = Chain::find(d, rigs, ik)?;
+    let before: Vec<Xform> = chain.links.iter().map(|l| l.t).collect();
     let weight = num(d, ik, "Weight", 1.0).clamp(0.0, 1.0);
-    if weight <= 0.0 {
-        return None;
-    }
     let smooth_time = num(d, ik, "SmoothTime", 0.05).max(0.0);
+    // Enum.IKControlType: Transform 0, Position 1, Rotation 2, LookAt 3.
     let kind = match d.prop(ik, "Type") {
         Some(Variant::Enum(e)) => e.to_u32(),
         _ => 0,
     };
-    // Enum.IKControlType: Transform 0, Position 1, Rotation 2, LookAt 3.
-    let mut links = links0.clone();
-    let limits = link_constraints(d, scope, &links);
-    let has_limits = limits.iter().any(Option::is_some);
-    let last = links.len() - 1;
-    let (base, ns) = nodes(d, scope, &links);
-    // Effector frame relative to the last node (rigid: below it).
-    let eff_rel = mul(&links[last].c1.inverse(), &eoff);
-    let eff_world = mul(&ns[last], &eff_rel);
+    let last = chain.nodes[chain.links.len() - 1];
+    let eff_rel = chain.eff_rel;
+    let eff_world = mul(&last, &eff_rel);
     // Raw final target (Studio 0.748):
     // - LookAt: world target position with identity rotation.
     // - Rotation: current effector position with target rotation, carried back to last node.
@@ -577,12 +875,8 @@ pub fn solve(d: &Document, ik: Ref, st: &mut IkState, dt: f32) -> Option<Vec<(Re
     } else {
         let want_pos = if kind == 2 { eff_world.pos } else { target.pos };
         let want_rot = if kind == 1 { eff_world.rot } else { target.rot };
-        let raw_full = mul(&Xform { pos: want_pos, rot: want_rot }, &eff_rel.inverse());
-        if weight < 1.0 {
-            xf_lerp(&ns[last], &raw_full, weight)
-        } else {
-            raw_full
-        }
+        let full = mul(&Xform { pos: want_pos, rot: want_rot }, &eff_rel.inverse());
+        if weight < 1.0 { xf_lerp(&last, &full, weight) } else { full }
     };
     st.raw = Some(raw);
     // Smoothing (SmoothDamp, ω = 2 / SmoothTime).
@@ -604,88 +898,26 @@ pub fn solve(d: &Document, ik: Ref, st: &mut IkState, dt: f32) -> Option<Vec<(Re
         }
     };
     st.smoothed = Some(goal);
-    let pole = pole_point(d, ik);
+    let pole = refp(d, ik, "Pole").and_then(|p| place_of(d, p)).map(|x| x.pos);
     match kind {
-        // LookAt: point effector's LookVector (-Z) at smoothed target `goal.pos`.
-        3 => {
-            let n = links.len();
-            for i in 0..n {
-                let p0w = p0_world(&base, &links, i);
-                let mut node_l = links.clone();
-                let (_, ns) = nodes_from(&p0w, &mut node_l[i..]);
-                let ew = mul(&ns[ns.len() - 1], &eff_rel);
-                let look = -(ew.rot * Vec3::Z);
-                let want = (goal.pos - ew.pos).normalize_or_zero();
-                if want == Vec3::ZERO {
-                    break;
-                }
-                let full = Quat::from_rotation_arc(look.normalize_or_zero(), want);
-                let share = 1.0 / (n - i) as f32;
-                turn(&mut links, i, Quat::IDENTITY.slerp(full, share), &p0w);
-                clamp_link(&mut links[i], limits[i]);
-            }
-            return Some(
-                links
-                    .iter()
-                    .zip(&links0)
-                    .map(|(l, o)| (l.motor, xf_lerp(&o.t, &l.t, weight)))
-                    .collect(),
-            );
-        }
+        3 => chain.look(goal.pos),
+        1 => chain.reach(mul(&goal, &eff_rel).pos, pole, true),
+        2 => chain.face(goal.rot),
         _ => {
-            if kind != 2 && links.len() >= 2 {
-                // Bones between the nodes; iterate more when constraints restrict motion.
-                let iters = if has_limits { 10 } else { 4 };
-                let eff_goal_pos = mul(&goal, &eff_rel).pos;
-                for _ in 0..iters {
-                    let (_, cur) = nodes_from(&base, &mut links.clone());
-                    let goal_pos = if kind == 1 {
-                        let ew = mul(&cur[last], &eff_rel);
-                        let at = Xform { pos: eff_goal_pos, rot: ew.rot };
-                        mul(&at, &eff_rel.inverse()).pos
-                    } else {
-                        goal.pos
-                    };
-                    let mut pts: Vec<Vec3> = cur.iter().map(|n| n.pos).collect();
-                    fabrik(&mut pts, goal_pos, pole);
-                    for i in 0..last {
-                        let (_, cur) = nodes_from(&base, &mut links.clone());
-                        let a = (cur[i + 1].pos - cur[i].pos).normalize_or_zero();
-                        let b = (pts[i + 1] - cur[i].pos).normalize_or_zero();
-                        if a == Vec3::ZERO || b == Vec3::ZERO {
-                            continue;
-                        }
-                        let p0w = p0_world(&base, &links, i);
-                        turn(&mut links, i, Quat::from_rotation_arc(a, b), &p0w);
-                        clamp_link(&mut links[i], limits[i]);
-                    }
-                }
-            }
-            if kind == 0 || kind == 2 {
-                // The end joint takes the target's rotation.
-                let p0w = p0_world(&base, &links, last);
-                let l = &mut links[last];
-                let node = mul(&mul(&p0w, &l.c0), &l.t);
-                let want = Xform { pos: node.pos, rot: goal.rot };
-                l.t = mul(&mul(&p0w, &l.c0).inverse(), &want);
-                l.t.rot = ortho(l.t.rot);
-                clamp_link(l, limits[last]);
-            }
+            chain.reach(goal.pos, pole, false);
+            chain.face(goal.rot);
         }
     }
-    Some(links.iter().map(|l| (l.motor, l.t)).collect())
-}
-
-/// Nodes of a chain from its base part's world frame.
-fn nodes_from(base: &Xform, links: &mut [Link]) -> (Xform, Vec<Xform>) {
-    let mut out = Vec::with_capacity(links.len());
-    let mut p0 = *base;
-    for l in links.iter() {
-        let n = mul(&mul(&p0, &l.c0), &l.t);
-        out.push(n);
-        p0 = mul(&n, &l.c1.inverse());
-    }
-    (*base, out)
+    let out: Vec<(Ref, Xform)> = chain
+        .links
+        .iter()
+        .zip(&before)
+        .map(|(l, o)| {
+            let t = Xform { pos: l.t.pos, rot: ortho(l.t.rot) };
+            (l.motor, if kind == 3 { xf_lerp(o, &t, weight) } else { t })
+        })
+        .collect();
+    out.iter().all(|(_, t)| t.rot.is_finite() && t.pos.is_finite()).then_some(out)
 }
 
 /// IKControl getters (Studio's numbers in edit mode too).
@@ -698,14 +930,16 @@ pub fn getter(lua: &Lua, d: &Document, ik: Ref, st: Option<&IkState>, name: &str
         "GetSmoothedFinalTarget" => return cfv(st.and_then(|s| s.smoothed).unwrap_or_else(ident)),
         _ => {}
     }
-    let Some((scope, links, _, _)) = chain(d, ik) else {
+    let mut rigs = Rigs::default();
+    rigs.begin(d);
+    let Some(chain) = Chain::find(d, &mut rigs, ik) else {
         return match name {
             "GetChainCount" => Ok(Value::Integer(0)),
             "GetChainLength" => Ok(Value::Number(0.0)),
             _ => cfv(ident()),
         };
     };
-    let (base, ns) = nodes(d, scope, &links);
+    let ns = &chain.nodes;
     let count = ns.len().saturating_sub(1);
     match name {
         "GetChainCount" => Ok(crate::lua_int(count as i64)),
@@ -720,23 +954,12 @@ pub fn getter(lua: &Lua, d: &Document, ik: Ref, st: Option<&IkState>, name: &str
             if name == "GetNodeWorldCFrame" {
                 cfv(ns[i])
             } else {
-                let parent = if i == 0 { base } else { ns[i - 1] };
+                let parent = if i == 0 { chain.base } else { ns[i - 1] };
                 cfv(mul(&parent.inverse(), &ns[i]))
             }
         }
         _ => Ok(Value::Nil),
     }
-}
-
-/// Every IKControl in a document, by Priority (lowest first).
-pub fn controls(d: &Document) -> Vec<Ref> {
-    let all: Vec<Ref> = d
-        .dom
-        .descendants_of(d.dom.root_ref())
-        .filter(|i| i.class == "IKControl")
-        .map(|i| i.referent())
-        .collect();
-    by_priority(d, &all)
 }
 
 /// IKControls in solving order: by Priority, ties in the given order.
@@ -751,9 +974,4 @@ pub fn by_priority(d: &Document, iks: &[Ref]) -> Vec<Ref> {
 
 pub fn to_variant(x: &Xform) -> Variant {
     Variant::CFrame(CFrame::from(x.to_cframe()))
-}
-
-#[allow(dead_code)]
-pub fn hashmap() -> HashMap<Ref, IkState> {
-    HashMap::new()
 }

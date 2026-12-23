@@ -327,7 +327,7 @@ impl Game {
     /// emote error toast over the game view. Number keys 1–8 pick from the
     /// wheel while it's open. Returns `true` when the open wheel consumed
     /// pointer input so world clicks don't pass through.
-    pub fn emote_wheel(&mut self, ui: &mut egui::Ui, rect: Rect, slots: &mut Vec<usize>) -> bool {
+    pub fn emote_wheel(&mut self, ui: &mut egui::Ui, rect: Rect, picks: &[usize]) -> bool {
         let Ok(mut w) = wheel().lock() else { return false };
         if self.play.is_none() {
             w.open = false;
@@ -585,7 +585,7 @@ impl Game {
                 }
             }
         }
-        for s in std::mem::take(slots) {
+        for &s in picks {
             if s < SLOT_COUNT {
                 if let Some((_, name, _)) = &slot_items[s] {
                     picked = Some(name.clone());

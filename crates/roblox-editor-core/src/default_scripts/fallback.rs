@@ -10,9 +10,10 @@ fn client_script(controller: &str) -> String {
          local springHz, transparencyLimit = {PLAY_CAMERA_SPRING_HZ}, {PLAY_CAMERA_TRANSPARENCY}\n\
          local maxCast, maxSize = {SHAPECAST_MAX_DISTANCE}, {SHAPECAST_MAX_SIZE}\n\
          local degreesPerPixel, verticalScale, wheelScale = {PLAY_CAMERA_LOOK_DEG}, {PLAY_CAMERA_VERTICAL_SCALE}, {POINTER_ACTION_WHEEL_PER_NOTCH}\n\
-         local firstZoom, firstThreshold = {PLAY_CAMERA_FIRST_PERSON}, {PLAY_CAMERA_FIRST_PERSON_THRESHOLD}\n"
+         local firstZoom, firstThreshold = {PLAY_CAMERA_FIRST_PERSON}, {PLAY_CAMERA_FIRST_PERSON_THRESHOLD}\n\
+         local stickDeadzone, stickDegreesPerSecond = {PLAY_STICK_DEADZONE}, {PLAY_CAMERA_STICK_DEG_S}\n"
     );
-    [settings.as_str(), include_str!("follow_camera.luau"), include_str!("touch_controls.luau"), controller].concat()
+    [settings.as_str(), include_str!("gamepad_controls.luau"), include_str!("follow_camera.luau"), include_str!("touch_controls.luau"), controller].concat()
 }
 
 /// Built-in fallback player scripts for classic places when `studio_dir()` is

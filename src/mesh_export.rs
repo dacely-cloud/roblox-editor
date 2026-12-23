@@ -662,7 +662,8 @@ fn terrain_faces(doc:&Document,r:Ref,cache:&mut ExportImageCache,notes:&mut Vec<
         let id=pal/3;
         let color=terrain_material(doc,r,id).color;
         let table=tm::material(id,modern);
-        let override_tex=tm::terrain_override(doc,id,modern);
+        let [top,side,bottom]=tm::terrain_overrides(doc,id,modern);
+        let override_tex=match pal%3{0=>top,1=>side,_=>bottom};
         let tint=modern||override_tex.is_some();
         let tex=override_tex.or_else(||table.and_then(|t|t.faces[(pal%3) as usize].clone())).unwrap_or_default();
         let maps=if tex.pack==0{TerrainMaps::default()}else{packs.entry(tex.pack).or_insert_with(||terrain_maps(doc,tex.pack,cache,notes)).clone()};

@@ -1390,6 +1390,13 @@ pub struct Rig {
     pub root: Ref,
     pub joints: Vec<Joint>,
     pub attached: Vec<Attached>,
+    /// The parts of the model that hang from the body by a joint the physics
+    /// holds (an AnimationConstraint whose IsKinematic is false: a ragdoll's
+    /// limbs) with all they carry. They are assemblies of their own, so the
+    /// rig doesn't pose them and the character's body is without them.
+    pub loose: std::collections::HashSet<Ref>,
+    /// The parts of each such joint.
+    soft: Vec<[Ref; 2]>,
 }
 
 fn cf_prop(doc: &Document, r: Ref, name: &str) -> Xform {
@@ -1422,7 +1429,7 @@ pub fn joints_key(doc: &Document, model: Ref) -> u64 {
             continue;
         }
         let Some((p0, p1, c0, c1)) = joint_frames(doc, i.referent()) else { continue };
-        (i.referent(), p0, p1).hash(&mut h);
+        (i.referent(), p0, p1, roblox_editor_core::body::is_rigid_joint_inst(doc, i.referent())).hash(&mut h);
         for x in [c0, c1] {
             for f in x.pos.to_array().into_iter().chain(x.rot.to_cols_array()) {
                 f.to_bits().hash(&mut h);
@@ -1523,7 +1530,26 @@ fn push_rigid_edge(
     }
 }
 
+/// Whether `joints_key` of `model` sees `joint`'s frames.
+pub fn in_joints_key(doc: &Document, model: Ref, joint: Ref) -> bool {
+    doc.class_of(joint).is_some_and(|c| is_rig_joint(&c)) && doc.is_ancestor(model, joint)
+}
+
 impl Rig {
+    /// Reads one joint's C0 and C1 (or attachments) again, after a script
+    /// moved them. False when the rig has to be read again: `joint` isn't one
+    /// of its own joints, or holds other parts now.
+    pub fn reframe(&mut self, doc: &Document, joint: Ref) -> bool {
+        let Some(j) = self.joints.iter_mut().find(|j| j.motor == joint) else { return false };
+        match joint_frames(doc, joint) {
+            Some((p0, p1, c0, c1)) if (p0, p1) == (j.part0, j.part1) => (j.c0, j.c1) = (c0, c1),
+            // (a Weld read from its Part1's side: `read`)
+            Some((p0, p1, c0, c1)) if (p1, p0) == (j.part0, j.part1) => (j.c0, j.c1) = (c1, c0),
+            _ => return false,
+        }
+        true
+    }
+
     /// Every non-root part posed by this rig (`joints` and `attached`).
     pub fn posed_parts(&self) -> impl Iterator<Item = Ref> + '_ {
         self.joints
@@ -1536,6 +1562,7 @@ impl Rig {
     /// and attaches accessories by matching attachment names.
     pub fn read(doc: &Document, model: Ref) -> Rig {
         let root = rig_root(doc, model).unwrap_or_else(Ref::none);
+        let mut soft = Vec::new();
         let mut motors: Vec<(Joint, bool)> = doc
             .dom
             .descendants_of(model)
@@ -1546,6 +1573,10 @@ impl Rig {
                     return None;
                 }
                 let (part0, part1, c0, c1) = joint_frames(doc, r)?;
+                if !roblox_editor_core::body::is_rigid_joint_inst(doc, r) {
+                    soft.push([part0, part1]);
+                    return None;
+                }
                 let is_weld = matches!(i.class.as_str(), "Weld" | "ManualWeld");
                 Some((Joint { motor: r, name: i.name.clone(), part0, part1, c0, c1 }, is_weld))
             })
@@ -1597,6 +1628,8 @@ impl Rig {
             root,
             joints: ordered,
             attached: Vec::new(),
+            loose: Default::default(),
+            soft,
         };
         rig.refresh_attached(doc, model);
         rig
@@ -1607,6 +1640,28 @@ impl Rig {
     pub fn refresh_accessories(&mut self, doc: &Document, model: Ref) {
         self.attached.clear();
         self.attach_accessories(doc, model);
+        self.find_loose(doc, model);
+        self.attached.retain(|a| !self.loose.contains(&a.handle) && !self.loose.contains(&a.part));
+    }
+
+    /// Reads `loose` from the assemblies past the joints the physics holds.
+    fn find_loose(&mut self, doc: &Document, model: Ref) {
+        self.loose.clear();
+        if self.soft.is_empty() {
+            return;
+        }
+        let (root, soft) = (self.root, &self.soft);
+        self.loose = crate::runtime::domains::world::part::with_graph(doc, |g| {
+            let home = g.root(doc, root);
+            let off: std::collections::HashSet<Ref> =
+                soft.iter().flatten().map(|&p| g.root(doc, p)).filter(|&r| r != home).collect();
+            doc.dom
+                .descendants_of(model)
+                .filter(|i| doc::is_a(&i.class, "BasePart"))
+                .map(|i| i.referent())
+                .filter(|&p| off.contains(&g.root(doc, p)))
+                .collect()
+        });
     }
 
     /// Accessories, then every other part in the model (or external unanchored

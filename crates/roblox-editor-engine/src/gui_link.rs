@@ -13,6 +13,7 @@ use rbx_dom_weak::types::Ref;
 use rbx_dom_weak::Ustr;
 
 use super::{share, CoreRequest, FocusEvent, InspectView, Path2DPointData, StyledNode};
+use crate::runtime::domains::anim::anim_images::Shown;
 use crate::runtime::domains::assets_cloud::capture;
 use crate::runtime::editable::{self, ImageUpdate};
 
@@ -124,6 +125,7 @@ pub struct ScriptNotes {
     pages: Changes<Ref, (Ref, Ref, f32, i8)>,
     path2d: Changes<Ref, Vec<Path2DPointData>>,
     sorts: Changes<Ref, Vec<Ref>>,
+    sprites: Changes<Ref, Shown>,
     styled: Vec<(u64, Ref, Option<StyledNode>)>,
     images: Vec<ImageUpdate>,
     /// Meshes made or edited while the game runs, by content id.
@@ -152,10 +154,11 @@ pub struct ScriptLink {
     ui_nav_toggle_disabled: bool,
     selection_visible: bool,
     quality: Option<u8>,
-    revs: [u64; 3],
+    revs: [u64; 4],
     pages: HashMap<Ref, (Ref, Ref, f32, i8)>,
     path2d: HashMap<Ref, Vec<Path2DPointData>>,
     sorts: HashMap<Ref, Vec<Ref>>,
+    sprites: HashMap<Ref, Shown>,
     images: HashMap<Ref, u64>,
     captures: HashSet<Ref>,
 }
@@ -235,6 +238,7 @@ impl ViewLink {
         merge(&mut sh.pages, &mut sh.pages_rev, notes.pages);
         merge(&mut sh.path2d, &mut sh.path2d_rev, notes.path2d);
         merge(&mut sh.custom_sorts, &mut sh.custom_sorts_rev, notes.sorts);
+        merge(&mut sh.sprites, &mut sh.sprites_rev, notes.sprites);
         drop(guard);
         super::put_styled(notes.styled);
         if notes.capture {
@@ -300,7 +304,7 @@ impl ScriptLink {
         let captures = editable::take_captures(&mut self.captures);
         let styled = super::take_styled();
         let mut sh = share();
-        let revs = [sh.pages_rev, sh.path2d_rev, sh.custom_sorts_rev];
+        let revs = [sh.pages_rev, sh.path2d_rev, sh.custom_sorts_rev, sh.sprites_rev];
         let old = std::mem::replace(&mut self.revs, revs);
         ScriptNotes {
             focus: std::mem::take(&mut sh.focus_req),
@@ -318,6 +322,7 @@ impl ScriptLink {
             pages: if old[0] == revs[0] { Vec::new() } else { changes(&mut self.pages, &sh.pages) },
             path2d: if old[1] == revs[1] { Vec::new() } else { changes(&mut self.path2d, &sh.path2d) },
             sorts: if old[2] == revs[2] { Vec::new() } else { changes(&mut self.sorts, &sh.custom_sorts) },
+            sprites: if old[3] == revs[3] { Vec::new() } else { changes(&mut self.sprites, &sh.sprites) },
             styled,
             images,
             meshes,
@@ -363,6 +368,8 @@ mod tests {
             sh.pages_rev += 1;
             sh.path2d.insert(b, vec![Path2DPointData::default()]);
             sh.path2d_rev += 1;
+            sh.sprites.insert(b, Shown { uri: "s".into(), offset: [8.0, 0.0], size: [4.0, 4.0] });
+            sh.sprites_rev += 1;
             sh.core_menu_open = true;
             drop(sh);
             super::super::update_styled_props(7, &[(a, ustr("Visible"), Variant::Bool(false))], &[], Vec::new());
@@ -376,13 +383,14 @@ mod tests {
             assert_eq!(std::mem::take(&mut sh.core_requests), [CoreRequest::Menu]);
             assert_eq!(sh.pages.get(&a), Some(&(a, b, 0.5, 1)));
             assert!(sh.path2d.contains_key(&b) && sh.core_menu_open);
+            assert_eq!(sh.sprites[&b].offset, [8.0, 0.0]);
             assert_eq!(sh.styled_by_doc[&7][&a].values[&ustr("Visible")], Variant::Bool(false));
         }
         // Nothing changed since: nothing travels. Then an entry goes.
         {
             let _c = share_channel(SCRIPTS);
             let quiet = scripts.take();
-            assert!(quiet.pages.is_empty() && quiet.path2d.is_empty() && quiet.styled.is_empty() && quiet.requests.is_empty());
+            assert!(quiet.sprites.is_empty() && quiet.pages.is_empty() && quiet.path2d.is_empty() && quiet.styled.is_empty() && quiet.requests.is_empty());
             assert_eq!(quiet.core_menu_open, None);
             let mut sh = share();
             sh.pages.remove(&a);

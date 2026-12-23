@@ -7,7 +7,9 @@
 //! rebuilt on its own, nearest the camera first, within a per-frame budget.
 //! The frame only snapshots the cell's draws and, once the static-cells
 //! worker has sorted them into batches and occluders, writes the region and
-//! uploads it. Roblox updates changed parts the same way, within
+//! uploads it. On simulated time (`--fixed-dt`) nothing depends on the
+//! machine's speed: every due cell is sorted in its frame and lands in the
+//! next one. Roblox updates changed parts the same way, within
 //! `FIntGfxPartInvalidationBudgetMs` = 4 a frame, by cluster rather than
 //! the whole scene [verified: matches Roblox].
 //!
@@ -22,6 +24,7 @@ use crate::occlusion::{OccluderBox, OccluderCell};
 use egui_wgpu::wgpu;
 use glam::Vec3;
 use rbx_dom_weak::types::Ref;
+use roblox_editor_core::sim_clock;
 use roblox_editor_core::time::Instant;
 use std::sync::mpsc;
 
@@ -140,7 +143,8 @@ pub(super) fn build(cell: u32, gen: u64, owners: Vec<Ref>, rows: Vec<Row>) -> Bu
     Built { cell, gen, owners, slots, batches, occluders, occluder_cells, bounds }
 }
 
-/// Runs `job` on the static-cells worker (inline on wasm32).
+/// Runs `job` on the static-cells worker (inline on wasm32 and on simulated
+/// time).
 fn spawn(job: impl FnOnce() + Send + 'static) {
     #[cfg(target_arch = "wasm32")]
     {
@@ -148,6 +152,9 @@ fn spawn(job: impl FnOnce() + Send + 'static) {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
+        if sim_clock::on() {
+            return job();
+        }
         type Job = Box<dyn FnOnce() + Send>;
         static TX: std::sync::LazyLock<std::sync::Mutex<mpsc::Sender<Job>>> = std::sync::LazyLock::new(|| {
             let (tx, rx) = mpsc::channel::<Job>();
@@ -201,7 +208,7 @@ impl StaticLayout {
         cell.members.insert(r);
         cell.pending += 1;
         cell.gen += 1;
-        cell.dirty_at.get_or_insert_with(Instant::now);
+        cell.dirty_at.get_or_insert_with(sim_clock::scenery_now);
     }
 
     /// A stationary pending mesh can become visible or change draw keys
@@ -276,7 +283,7 @@ impl StaticLayout {
             }
             if cell.building {
                 cell.gen += 1;
-                cell.dirty_at.get_or_insert_with(Instant::now);
+                cell.dirty_at.get_or_insert_with(sim_clock::scenery_now);
             }
         }
     }
@@ -314,10 +321,12 @@ impl Renderer {
     pub(super) fn update_static(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, cam: Vec3) -> u64 {
         use roblox_editor_core::mech;
         let started = Instant::now();
-        let budget = std::time::Duration::from_secs_f32(mech::STATIC_CELL_BUDGET_MS / 1000.0);
+        let limit = std::time::Duration::from_secs_f32(mech::STATIC_CELL_BUDGET_MS / 1000.0);
+        let simulated = sim_clock::on();
+        let in_budget = || simulated || started.elapsed() < limit;
         let mut new_batches: Vec<Batch> = Vec::new();
         let mut rebuilt: Vec<u32> = Vec::new();
-        while started.elapsed() < budget {
+        while in_budget() {
             let Ok(built) = self.st.cells.results.1.try_recv() else { break };
             self.st.cells.in_flight -= 1;
             let cell = &mut self.st.cells.list[built.cell as usize];
@@ -352,7 +361,7 @@ impl Renderer {
                     && ((c.pending > 0
                         && (first
                             || c.pending >= mech::PENDING_MAX
-                            || c.dirty_at.is_some_and(|t| t.elapsed().as_secs_f32() >= settle)))
+                            || c.dirty_at.is_some_and(|t| sim_clock::scenery_since(t).as_secs_f32() >= settle)))
                         || (c.hidden as usize >= mech::STATIC_COMPACT_MIN && c.hidden * 4 > c.used))
             })
             .map(|(i, c)| {
@@ -362,7 +371,7 @@ impl Renderer {
             .collect();
         due.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
         for (_, c) in due {
-            if self.st.cells.in_flight >= mech::STATIC_CELL_BUILDS || started.elapsed() >= budget {
+            if !in_budget() || !simulated && self.st.cells.in_flight >= mech::STATIC_CELL_BUILDS {
                 break;
             }
             self.start_cell(c);
@@ -568,7 +577,7 @@ mod tests {
             draws: Vec::new(),
             bias: 0.0,
             state: ItemState::Pending,
-            moved: Instant::now(),
+            moved: sim_clock::scenery_now(),
             cell: NO_CELL,
         };
         layout.join(r, &mut item);

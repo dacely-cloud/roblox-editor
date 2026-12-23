@@ -79,7 +79,8 @@ if player then
 		local hum = ch and ch:FindFirstChildOfClass("Humanoid")
 		if controlsEnabled and hum then
 			local kx, ky = 0, 0
-			local jump = readTouchJump()
+			local touchJump, padJumped = readTouchJump(), readPadJump()
+			local jump = touchJump or padJumped
 			if not UserInputService:GetFocusedTextBox() then
 				if UserInputService:IsKeyDown(Enum.KeyCode.W) or UserInputService:IsKeyDown(Enum.KeyCode.Up) then ky += 1 end
 				if UserInputService:IsKeyDown(Enum.KeyCode.S) or UserInputService:IsKeyDown(Enum.KeyCode.Down) then ky -= 1 end
@@ -87,8 +88,8 @@ if player then
 				if UserInputService:IsKeyDown(Enum.KeyCode.A) or UserInputService:IsKeyDown(Enum.KeyCode.Left) then kx -= 1 end
 				if UserInputService:IsKeyDown(Enum.KeyCode.Space) then jump = true end
 			end
-			local mx = kx + touchX
-			local my = ky + touchY
+			local mx = kx + touchX + padX
+			local my = ky + touchY + padY
 			local mag = math.sqrt(mx * mx + my * my)
 			if mag > 1 then
 				mx /= mag
@@ -96,9 +97,7 @@ if player then
 			end
 			moveVector = Vector3.new(mx, 0, -my)
 			hum:Move(moveVector, true)
-			if jump then
-				hum.Jump = true
-			end
+			hum.Jump = jump
 		end
 	end)
 end

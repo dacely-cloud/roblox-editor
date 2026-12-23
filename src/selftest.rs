@@ -2108,7 +2108,7 @@ impl SelfTest {
                             s.game.input.clicks.push((b, Vec3::new(6.0, 2.0, 0.0), 1));
                         }
                         24 => s.game.input.chat.push("hello Roblox editor".into()),
-                        28 => s.game.input.slots.push(0),
+                        28 => s.game.key_taps.push((egui::Key::Num1, false)),
                         40 => {
                             s.game.input.buttons.push((1, true));
                             s.game.input.buttons.push((1, false));
@@ -2139,13 +2139,12 @@ impl SelfTest {
                         .copied()
                         .filter(|w| !found.contains(w))
                         .collect();
-                    let slots = ed.game.play.as_ref().map(|s| s.game.slots.len()).unwrap_or(0);
                     ed.stop_play();
                     self.steps.push(Step {
                         step: "game-api",
                         passed: missing.is_empty() && hits_ok,
                         detail: format!(
-                            "in Play: ClickDetector MouseClick + MouseHoverEnter with the player, Player.Chatted from the chat box, Tool equipped from hotbar slot 1 ({slots} tool) and Activated by a click, Sound.Ended (silent WAV from the content folder), Explosion.Hit; missing: {missing:?}, explosion hit something: {hits_ok}"
+                            "in Play: ClickDetector MouseClick + MouseHoverEnter with the player, Player.Chatted from the chat box, Tool equipped with key 1 and Activated by a click, Sound.Ended (silent WAV from the content folder), Explosion.Hit; missing: {missing:?}, explosion hit something: {hits_ok}"
                         ),
                     });
                     self.r4.phase = 10;

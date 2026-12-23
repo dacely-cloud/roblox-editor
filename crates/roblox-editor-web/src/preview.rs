@@ -128,8 +128,8 @@ impl Preview {
         self.player()?.add_assets(count, &bytes)
     }
 
-    pub fn present(&self, bytes: &[u8]) -> Result<bool, JsValue> {
-        self.player()?.present(bytes)
+    pub fn present(&self, bytes: &[u8], initial: bool) -> Result<bool, JsValue> {
+        self.player()?.present(bytes, initial)
     }
 
     pub fn controls(&self) -> Result<Vec<u8>, JsValue> {
@@ -221,6 +221,8 @@ struct Player {
     /// An act's held input, on a touchscreen or not.
     pilot: Pilot,
     touch: bool,
+    /// The next frame's touches were made on the game before this one.
+    old_touches: bool,
     /// Output lines already sent, counted from the first line ever logged.
     sent: usize,
     context: egui::Context,
@@ -293,6 +295,7 @@ impl Player {
             game,
             pilot: Pilot::default(),
             touch,
+            old_touches: false,
             sent: 0,
             context: context.clone(),
             loaded: None,
@@ -360,7 +363,11 @@ impl Player {
         self.context.request_repaint();
     }
 
-    fn present(&mut self, bytes: &[u8]) -> Result<bool, JsValue> {
+    /// Shows a publication of the simulation. `initial` is the first of a new test.
+    fn present(&mut self, bytes: &[u8], initial: bool) -> Result<bool, JsValue> {
+        if initial && self.game.is_playing() {
+            self.forget_touches();
+        }
         if self.playback.is_none() {
             self.started = Instant::now();
             self.last_frame = self.started;
@@ -467,8 +474,15 @@ impl Player {
             self.game.stop_play(&mut ());
         }
         self.game.phys.clear();
-        self.game.reset_preview_touches();
+        self.forget_touches();
         self.context.request_repaint();
+    }
+
+    /// Fingers belong to the game they touched: a restarted one must not walk by them,
+    /// also not by those the next frame would read.
+    fn forget_touches(&mut self) {
+        self.game.reset_preview_touches();
+        self.old_touches = true;
     }
 }
 
@@ -489,6 +503,9 @@ impl eframe::App for Player {
 impl Player {
     /// Prepares one frame's input before egui sees it.
     fn raw_input(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        if std::mem::take(&mut self.old_touches) {
+            raw.events.retain(|event| !matches!(event, egui::Event::Touch { .. }));
+        }
         if self.pilot.merge(raw, self.touch) {
             let _ = self.hooks.takeover.call0(&JsValue::NULL);
         }

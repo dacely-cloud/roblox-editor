@@ -33,6 +33,7 @@ pub mod water;
 mod procedural;
 pub mod clouds;
 pub mod skin;
+mod skin_cpu;
 pub mod skin_gpu;
 pub mod wrap;
 pub mod hsr;

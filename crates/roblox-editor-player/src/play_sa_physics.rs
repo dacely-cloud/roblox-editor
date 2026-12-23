@@ -22,7 +22,7 @@ struct CharacterSim {
     rig: Rig,
     parts: Vec<Ref>,
     own: HashSet<Ref>,
-    verified: Option<u64>,
+    verified: Option<(u64, roblox_editor_physics::physics::hum_body::MeshWaits)>,
     posed_on: Option<rapier3d::prelude::RigidBodyHandle>,
     pose_local: FxHashMap<Ref, Xform>,
     dynamic: hum_glue::HumDyn,
@@ -139,7 +139,7 @@ impl ClientPhysics {
                     | "AssemblyAngularVelocity"
                     | "LocalTransparencyModifier"
                     | "Transparency" => false,
-                    "Name" | "C0" | "C1" | "Part0" | "Part1" | "Attachment0" | "Attachment1" | "HipHeight"
+                    "Name" | "C0" | "C1" | "IsKinematic" | "Part0" | "Part1" | "Attachment0" | "Attachment1" | "HipHeight"
                     | "RigType" | "Scale" => true,
                     "Enabled" => doc.class_of(r).is_some_and(|cl| {
                         matches!(cl.as_str(), "Motor6D" | "Weld" | "ManualWeld" | "AnimationConstraint")
@@ -194,6 +194,7 @@ impl ClientPhysics {
                 );
                 c.own.clear();
                 c.own.extend(c.parts.iter().copied());
+                c.parts.retain(|r| !c.rig.loose.contains(r));
             }
             skip.extend(c.parts.iter().copied());
         }
@@ -224,9 +225,10 @@ impl ClientPhysics {
         this.roots = roots;
         for (&model, c) in &mut this.characters {
             // Mesh resolution can change collision geometry between frames
-            // without a mark. Keep checking until every shape is final.
+            // without a mark: look again when one it waits for has.
             let sig = p.humanoid_sig_of(model);
-            if sig.is_none() || c.verified != sig {
+            if !c.verified.as_ref().is_some_and(|(at, waits)| Some(*at) == sig && waits.unchanged()) {
+                let waits = Physics::humanoid_waits(w.d(), &c.parts);
                 let body: Vec<_> = c.parts.iter().filter_map(|&r| Some((r, xform_of(w.d(), r)?))).collect();
                 if p.has_humanoid(model) {
                     p.refresh_humanoid(w.d(), model, c.root, &body);
@@ -237,9 +239,7 @@ impl ClientPhysics {
                         .unwrap_or((w.velocities.get(&c.root).copied(), None));
                     p.set_humanoid_velocity(model, v, spin);
                 }
-                c.verified = Physics::humanoid_parts_settled(w.d(), &c.parts)
-                    .then(|| p.humanoid_sig_of(model))
-                    .flatten();
+                c.verified = p.humanoid_sig_of(model).map(|sig| (sig, waits));
             }
             c.pre(p, model, w, input);
         }
@@ -304,6 +304,7 @@ impl ClientPhysics {
             }
         }
         roblox_editor_engine::runtime::domains::anim::anim_tracks::capture_clocks(&rt.lua, &mut snap);
+        roblox_editor_engine::runtime::domains::anim::capture_ik(&rt.lua, &mut snap);
         w.predicted.push_snapshot(snap);
     }
 

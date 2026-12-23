@@ -237,7 +237,9 @@ fn compute(class: rbx_dom_weak::Ustr, key: &str) -> Route {
         || (doc::is_a(c, "GuiObject")
             && (matches!(key, "BackgroundColor" | "BorderColor")
                 || (key == "TextColor" && matches!(c, "TextLabel" | "TextButton" | "TextBox"))));
-    let prop = prop_desc(c, key).map(|(canon, dt, _)| PropInfo {
+    // (an old name is read and written through the new one's: stubs.rs)
+    let described = if roblox_editor_core::old_names::renamed(c, key).is_some() { None } else { prop_desc(c, key) };
+    let prop = described.clone().map(|(canon, dt, _)| PropInfo {
         canon: ustr(canon),
         enum_name: match &dt {
             DataType::Enum(e) => Some(ustr(e).as_str()),
@@ -249,7 +251,7 @@ fn compute(class: rbx_dom_weak::Ustr, key: &str) -> Route {
         },
         hidden,
     });
-    let set = prop_desc(c, key).map(|(canon, dt, read_only)| SetInfo {
+    let set = described.map(|(canon, dt, read_only)| SetInfo {
         canon: ustr(canon),
         ty: match &dt {
             DataType::Value(t) => Some((*t, None)),

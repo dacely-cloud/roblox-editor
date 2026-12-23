@@ -132,14 +132,6 @@ pub struct Game {
     pub multi_touch: crate::touch::MultiTouchTracker,
     pub(crate) multi_touch_active_frame: bool,
     pub(crate) multi_touch_frame_events: Vec<(crate::touch::TouchEvent, bool)>,
-    /// Native hotbar slot captured by an active touch finger (`touch_id -> (start_slot, cur_pos)`).
-    pub(crate) hotbar_touch_slot: std::collections::HashMap<u32, (usize, egui::Pos2)>,
-    /// Native hotbar slots tapped via direct touch this frame (drained in `game_viewport`).
-    pub(crate) pending_hotbar_touch_slots: Vec<usize>,
-    /// Native hotbar slot drag-to-reorder moves `(from, to)` queued via touch this frame.
-    pub(crate) pending_hotbar_slot_moves: Vec<(usize, usize)>,
-    /// Active mouse drag source slot index on the native hotbar.
-    pub(crate) hotbar_mouse_drag: Option<usize>,
     /// A key (or a console's mouse) was used on a device without them.
     pub input_flip: InputFlip,
     /// The modifier keys last frame (LeftAlt, Shift and Ctrl count as keys
@@ -233,6 +225,8 @@ pub struct Game {
     /// the material-pack generation they were built at.
     pub terrain_params_dirty: bool,
     pub terrain_params_gen: u64,
+    /// The palette's generation, with the document, its materials and the packs it was read from.
+    pub terrain_palette: Option<((u64, u64, u64), u64)>,
     pub terrain_present: [bool; roblox_editor_core::terrain::MATERIAL_SLOTS],
     /// Chunks with Grass tops (decoration candidates) and those whose blades
     /// are built.
@@ -548,10 +542,6 @@ impl Game {
             multi_touch: Default::default(),
             multi_touch_active_frame: false,
             multi_touch_frame_events: Vec::new(),
-            hotbar_touch_slot: std::collections::HashMap::new(),
-            pending_hotbar_touch_slots: Vec::new(),
-            pending_hotbar_slot_moves: Vec::new(),
-            hotbar_mouse_drag: None,
             input_flip: InputFlip::None,
             mods_prev: egui::Modifiers::NONE,
             controller_on: false,
@@ -604,6 +594,7 @@ impl Game {
             terrain_shared: None,
             terrain_params_dirty: true,
             terrain_params_gen: u64::MAX,
+            terrain_palette: None,
             terrain_present: [false; roblox_editor_core::terrain::MATERIAL_SLOTS],
             terrain_grass_chunks: Default::default(),
             terrain_grass_built: Default::default(),
@@ -746,11 +737,13 @@ impl Game {
             if core_scripts || !self.game_menu_keys(&taps) {
                 // (A focused TextBox has them: game-processed, Enter included.)
                 let processed = self.gui.focus.is_some();
+                // (The open emote wheel has the digits.)
+                let wheel = !core_scripts && crate::emote_wheel::is_open();
                 if let Some(s) = self.play.as_mut() {
                     if !processed && !core_scripts && !self.controller_on {
-                        s.game.hotbar_taps.extend(taps.iter().copied());
+                        s.game.view_taps.extend(taps.iter().copied());
                     }
-                    s.game.key_taps.extend(taps.into_iter().map(|k| (k, processed)));
+                    s.game.key_taps.extend(taps.into_iter().map(|k| (k, processed || wheel && digit(k))));
                 }
             }
             // No UI: the menu has Escape first, and UserInputService hears it
@@ -1292,6 +1285,12 @@ pub fn build_demo_parts(doc: &mut Document) -> Ref {
             );
         }
         last
+}
+
+/// A digit key, which the open emote wheel takes.
+fn digit(key: Key) -> bool {
+    use Key::*;
+    matches!(key, Num0 | Num1 | Num2 | Num3 | Num4 | Num5 | Num6 | Num7 | Num8 | Num9)
 }
 
 #[cfg(test)]

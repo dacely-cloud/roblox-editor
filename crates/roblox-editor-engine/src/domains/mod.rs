@@ -96,6 +96,7 @@ use rbx_dom_weak::types::Ref;
 #[path = "media.rs"] pub mod media;
 #[path = "services.rs"] pub mod services;
 #[path = "players_chat.rs"] pub mod players_chat;
+#[cfg(test)] #[path = "core_ui_tests.rs"] mod core_ui_tests;
 #[path = "assets_cloud.rs"] pub mod assets_cloud;
 #[path = "testing.rs"] pub mod testing;
 // The engine's side of Studio Settings (installed by src/studio_settings.rs).

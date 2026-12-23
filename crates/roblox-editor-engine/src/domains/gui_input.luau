@@ -4037,10 +4037,11 @@ prompt_key = function(kc, down)
         end
     end
 end
--- Legacy Dialogs: Studio's MainBotChatScript2 with stand-ins for what only
--- CoreGui has. Measured (offline Studio): InUse goes true on the client then the
--- server (GetCurrentPlayers then lists the player), DialogChoiceSelected
--- (player, choice) fires on the client only, InUse false at the end.
+-- Legacy Dialogs: Studio's MainBotChatScript2 where its CoreScripts run,
+-- else core_dialog.luau, with stand-ins for what only CoreGui has. Measured
+-- (offline Studio): InUse goes true on the client then the server
+-- (GetCurrentPlayers then lists the player), DialogChoiceSelected (player,
+-- choice) fires on the client only, InUse false at the end.
 local dialog_set = {}
 local dialog_added, dialog_removed
 local function dialog_track(i)
@@ -4132,9 +4133,9 @@ local function start_dialog_ui()
         end,
     }
     local ok, f = pcall(G.dialog_ui)
-    if ok and f then
+    if ok then
         task.spawn(f, D)
-    elseif not ok then
+    else
         log("warn", "Dialog UI: " .. tostring(f))
     end
 end
@@ -4263,6 +4264,15 @@ function prompt_ui_state.start_fallback()
         [Enum.KeyCode.F4] = "F4", [Enum.KeyCode.F5] = "F5", [Enum.KeyCode.F6] = "F6",
         [Enum.KeyCode.F7] = "F7", [Enum.KeyCode.F8] = "F8", [Enum.KeyCode.F9] = "F9",
         [Enum.KeyCode.F10] = "F10", [Enum.KeyCode.F11] = "F11", [Enum.KeyCode.F12] = "F12",
+        -- (a controller's, as its caps are marked)
+        [Enum.KeyCode.ButtonA] = "A", [Enum.KeyCode.ButtonB] = "B",
+        [Enum.KeyCode.ButtonX] = "X", [Enum.KeyCode.ButtonY] = "Y",
+        [Enum.KeyCode.ButtonL1] = "LB", [Enum.KeyCode.ButtonR1] = "RB",
+        [Enum.KeyCode.ButtonL2] = "LT", [Enum.KeyCode.ButtonR2] = "RT",
+        [Enum.KeyCode.ButtonL3] = "LS", [Enum.KeyCode.ButtonR3] = "RS",
+        [Enum.KeyCode.ButtonSelect] = "Select", [Enum.KeyCode.ButtonStart] = "Menu",
+        [Enum.KeyCode.DPadUp] = "↑", [Enum.KeyCode.DPadDown] = "↓",
+        [Enum.KeyCode.DPadLeft] = "←", [Enum.KeyCode.DPadRight] = "→",
     }
     local key_font_size = {
         [Enum.KeyCode.LeftControl] = 12, [Enum.KeyCode.RightControl] = 12,
@@ -4274,6 +4284,7 @@ function prompt_ui_state.start_fallback()
         [Enum.KeyCode.PageUp] = 8, [Enum.KeyCode.PageDown] = 8,
         [Enum.KeyCode.Home] = 8, [Enum.KeyCode.End] = 10,
         [Enum.KeyCode.Insert] = 10, [Enum.KeyCode.Delete] = 10,
+        [Enum.KeyCode.ButtonSelect] = 8, [Enum.KeyCode.ButtonStart] = 8,
     }
 
     local entries = {} -- [prompt] = { cleanup }
@@ -4966,7 +4977,7 @@ function M.remote_in(p, player, kind, ...)
         local set_ = dialog_players[p] or {}
         dialog_players[p] = set_
         set_[player] = on and true or nil
-        p.InUse = on == true
+        p.InUse = next(set_) ~= nil
         return
     end
     if not isa(p, "ProximityPrompt") or not isa(player, "Player") or select("#", ...) ~= 0 then return end

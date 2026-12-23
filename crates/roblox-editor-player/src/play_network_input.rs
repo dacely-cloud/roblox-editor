@@ -139,6 +139,7 @@ pub(super) fn step(
                 ClientPhysics::begin(&mut sim, &mut w, Some(&input), None);
             }
             rt.sim_binds(BindKind::Simulation, frame);
+            rt.step_ik((1.0 / mech::SIM_HZ) as f32);
             if let Some(mut w) = rt.world_mut() {
                 ClientPhysics::finish(&mut sim, rt, &mut w, frame);
                 w.sim.frame = frame + 1;

@@ -791,6 +791,42 @@ fn ride(b: &mut rp::RigidBody, [v, w, com]: [Vec3; 3]) {
     b.set_angvel(rv(w), true);
 }
 
+/// What a mesh's collision pieces are now.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum MeshAnswer {
+    Ready,
+    Pending,
+    /// Not here (it may still come). `true`: its triangles are, which an
+    /// anchored part collides with.
+    Unavailable(bool),
+}
+
+/// The meshes a character's body still stands without, and what each last
+/// was (`Physics::humanoid_waits`). A mesh that never arrives costs one look
+/// a step, not a comparison of every part.
+#[derive(Clone, Default, Debug)]
+pub struct MeshWaits {
+    /// Id, fidelity and whether the part is anchored.
+    meshes: Vec<(String, u32, bool, MeshAnswer)>,
+    /// A union without stored pieces: nothing says when its shape is final.
+    always: bool,
+}
+
+impl MeshWaits {
+    fn ask(id: &str, fidelity: u32, anchored: bool) -> MeshAnswer {
+        match crate::collision::hulls(id, fidelity) {
+            crate::collision::Lookup::Ready(_) => MeshAnswer::Ready,
+            crate::collision::Lookup::Pending => MeshAnswer::Pending,
+            crate::collision::Lookup::Unavailable => MeshAnswer::Unavailable(anchored && roblox_editor_core::assets::mesh_triangles(id).is_some()),
+        }
+    }
+
+    /// Whether the body's signature can't have changed by a mesh since.
+    pub fn unchanged(&self) -> bool {
+        !self.always && self.meshes.iter().all(|(id, fidelity, anchored, was)| Self::ask(id, *fidelity, *anchored) == *was)
+    }
+}
+
 impl Physics {
     /// Builds (or rebuilds) a character's body at its parts' current poses.
     /// `parts`: every BasePart of the character with its world pose.
@@ -1009,12 +1045,20 @@ impl Physics {
         self.hums.by_model.get(&model).map(|h| h.sig)
     }
 
-    /// Whether everything `humanoid_sig` reads from these parts is final:
-    /// no mesh whose collision shape or (a Head's) mass still waits for its
-    /// download or decomposition. Until then the signature can change
-    /// without any property changing, so it has to be checked every frame.
-    pub fn humanoid_parts_settled(doc: &Document, parts: &[Ref]) -> bool {
-        use crate::collision::{self as col, Lookup};
+    /// The meshes `humanoid_sig` reads from these parts whose collision shape
+    /// or (a Head's) mass isn't there: until they are, the signature can
+    /// change without any property changing. Asked before the signature is
+    /// taken, so that a mesh arriving in between is seen the next time.
+    pub fn humanoid_waits(doc: &Document, parts: &[Ref]) -> MeshWaits {
+        use crate::collision as col;
+        let mut waits = MeshWaits::default();
+        let mut wait = |id: &str, fid: u32, anchored: bool| {
+            let answer = MeshWaits::ask(id, fid, anchored);
+            if answer != MeshAnswer::Ready {
+                waits.meshes.push((id.to_string(), fid, anchored, answer));
+            }
+        };
+        let mut unions = false;
         let mesh_id = |r: Ref| match doc.prop(r, "MeshId") {
             Some(Variant::ContentId(c)) => c.as_str().to_string(),
             Some(Variant::Content(c)) => c.as_uri().unwrap_or("").to_string(),
@@ -1029,9 +1073,7 @@ impl Physics {
                 let id = mesh_id(*r);
                 if !id.is_empty() {
                     let fid = enum_u32(doc.prop(*r, "CollisionFidelity")).unwrap_or(col::FIDELITY_DEFAULT);
-                    if !matches!(col::hulls(&id, fid), Lookup::Ready(_)) {
-                        return false;
-                    }
+                    wait(&id, fid, false);
                 }
             }
             let Some(id) = sig.mesh.as_deref() else { continue };
@@ -1043,15 +1085,15 @@ impl Physics {
             if sig.pieces != 0 || sig.fidelity == col::FIDELITY_BOX {
                 continue;
             }
-            if inst.class != "MeshPart" {
-                return false;
-            }
             let fid = if !sig.collide && !sig.anchored { col::FIDELITY_HULL } else { sig.fidelity };
-            if !matches!(col::hulls(id, fid), Lookup::Ready(_)) {
-                return false;
+            if inst.class == "MeshPart" {
+                wait(id, fid, sig.anchored);
+            } else {
+                unions = true;
             }
         }
-        true
+        waits.always |= unions;
+        waits
     }
 
     /// The character's parts changed (an avatar's scale or meshes arrived, a
@@ -1646,6 +1688,28 @@ impl Physics {
         self.refresh(art.parts.iter().copied());
         self.sync(doc);
         root_xf.map(|xf| (xf, v_avg))
+    }
+
+    /// Lets those of `parts` that are in a character's body go: they simulate
+    /// as assemblies of their own from now on (limbs held by joints that are
+    /// no longer kinematic), with the motion they had in it. The caller
+    /// builds the body again without them.
+    pub fn release_limbs(&mut self, model: Ref, parts: impl IntoIterator<Item = Ref>) {
+        let gone: Vec<Ref> = parts.into_iter().filter(|r| self.skip.remove(r)).collect();
+        if gone.is_empty() {
+            return;
+        }
+        let motion = self.humanoid_root(model).map(|(at, v, w)| {
+            let each: Vec<Vec3> = gone
+                .iter()
+                .map(|&r| self.live_part_xform(r).map_or(v, |x| v + w.cross(x.pos - at.pos)))
+                .collect();
+            each
+        });
+        self.refresh(gone.iter().copied());
+        for (&r, v) in gone.iter().zip(motion.into_iter().flatten()) {
+            self.pending_vel.insert(r, (v, 30));
+        }
     }
 
     /// Takes a character's body out of the world (death splits it; Play stops).
@@ -3130,7 +3194,17 @@ impl Physics {
         for &model in &models {
             let Some(hb) = self.hums.by_model.get_mut(&model) else { continue };
             let handle = hb.body;
-            if self.controller_bodies.contains(&handle) || self.studio.as_ref().is_some_and(|sv| sv.preview_held(handle)) {
+            if self.controller_bodies.contains(&handle) {
+                continue;
+            }
+            if self.studio.as_ref().is_some_and(|sv| sv.preview_held(handle)) {
+                // The other side's character stands on its legs here too, or what lies
+                // on its head would sink into it (`StudioSolver::mark_guests`).
+                if let (Some(c), Some(b)) = (hb.ctl.as_ref(), self.world.bodies.get_mut(handle)) {
+                    b.add_force(rv(c.last.force), false);
+                    b.add_torque(rv(c.last.torque), false);
+                    self.pushed.insert(handle);
+                }
                 continue;
             }
             let mut level = None;
@@ -3582,4 +3656,36 @@ fn box_kept(lo: Vec3, hi: Vec3, v: Vec3, w: Vec3, t: f32) -> f32 {
         return 0.0;
     }
     o.x * o.y * o.z / vol
+}
+
+#[cfg(test)]
+mod waits_tests {
+    use super::*;
+    use rbx_dom_weak::types::ContentId;
+    use rbx_dom_weak::InstanceBuilder;
+
+    /// A character whose head's mesh isn't there isn't compared part by part
+    /// every step, and is looked at again once the mesh has arrived.
+    #[test]
+    fn a_character_is_looked_at_again_when_the_mesh_it_waits_for_arrives() {
+        let id = "rbxtemp://roblox-editor/test/late-head.obj";
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let model = doc.dom.insert(ws, InstanceBuilder::new("Model"));
+        doc.dom.insert(model, InstanceBuilder::new("Humanoid"));
+        let head = InstanceBuilder::new("MeshPart")
+            .with_name("Head")
+            .with_property("MeshId", ContentId::from(id))
+            .with_property("CollisionFidelity", rbx_dom_weak::types::Enum::from_u32(crate::collision::FIDELITY_HULL));
+        let head = doc.dom.insert(model, head);
+        let torso = doc.dom.insert(model, InstanceBuilder::new("Part").with_name("Torso"));
+        assert!(Physics::humanoid_waits(&doc, &[torso]).meshes.is_empty());
+        let waits = Physics::humanoid_waits(&doc, &[torso, head]);
+        assert!(!waits.meshes.is_empty() && waits.unchanged() && waits.unchanged());
+        roblox_editor_core::assets::register_generated(id, crate::collision::l_prism_obj().into_bytes());
+        // (a missing mesh is asked for again after half a second)
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        assert!(!waits.unchanged());
+        assert!(Physics::humanoid_waits(&doc, &[torso, head]).meshes.is_empty());
+    }
 }

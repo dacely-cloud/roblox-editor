@@ -488,7 +488,7 @@ fn samples(lua: &Lua, r: Ref, args: &MultiValue) -> mlua::Result<MultiValue> {
     Ok(one(Value::Table(out)))
 }
 
-fn video_call(lua: &Lua, r: Ref, class: &str, name: &str) -> mlua::Result<MultiValue> {
+pub(super) fn video_call(lua: &Lua, r: Ref, class: &str, name: &str) -> mlua::Result<MultiValue> {
     let id = content_of(lua, r, class)?;
     {
         let mut m = misc(lua)?;

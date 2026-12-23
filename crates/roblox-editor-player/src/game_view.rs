@@ -1338,8 +1338,7 @@ impl Game {
                                                 roblox_editor_render::skin::same_pose(sp.r, 0, &base, &palette, scale, origin);
                                             }
                                             if skin_on_cpu {
-                                                let (p, n) = roblox_editor_render::skin::deform(&base, &palette, scale, origin);
-                                                renderer.set_mesh(&device, &queue, have, &p, &n, &base.uvs, &base.colors)
+                                                renderer.pose_mesh(&device, &queue, have, &base, &palette, scale, origin, true)
                                             } else {
                                                 let req = roblox_editor_render::skin_gpu::Request { key: mesh_id, base: &base, palette: &palette, scale, origin };
                                                 renderer.skin_mesh(&device, &queue, have, &req)
@@ -1818,8 +1817,7 @@ impl Game {
                                             roblox_editor_render::skin::same_pose(sp.r, tag, &cb, palette, *scale, *origin);
                                         }
                                         if skin_on_cpu {
-                                            let (p, n) = roblox_editor_render::skin::deform(&cb, palette, *scale, *origin);
-                                            renderer.set_mesh(&device, &queue, have, &p, &n, &cb.uvs, &cb.colors)
+                                            renderer.pose_mesh(&device, &queue, have, &cb, palette, *scale, *origin, true)
                                         } else {
                                             let ckey = format!("r15cloth|{name}|{sid}");
                                             let req = roblox_editor_render::skin_gpu::Request { key: &ckey, base: &cb, palette, scale: *scale, origin: *origin };
@@ -2014,8 +2012,7 @@ impl Game {
                         Some((palette, scale, origin)) => {
                             let have = roblox_editor_render::skin::slot_of_tag(sp.r, tag, corners);
                             let idx = if skin_on_cpu {
-                                let (p, n) = roblox_editor_render::skin::deform(&db, palette, *scale, *origin);
-                                renderer.set_mesh(&device, &queue, have, &p, &n, &db.uvs, &[])
+                                renderer.pose_mesh(&device, &queue, have, &db, palette, *scale, *origin, false)
                             } else {
                                 let dkey = format!("{}|decal{}", skin_base.as_ref().map(|s| s.0.as_str()).unwrap_or(""), dec.face);
                                 let req = roblox_editor_render::skin_gpu::Request { key: &dkey, base: &db, palette, scale: *scale, origin: *origin };
@@ -2291,8 +2288,7 @@ impl Game {
                             let slot_key = gm.handle;
                             let have = roblox_editor_render::skin::slot_of(slot_key, corners);
                             let mesh = if skin_on_cpu {
-                                let (p, n) = roblox_editor_render::skin::deform(&gm.base, &palette, Vec3::ONE, Vec3::ZERO);
-                                renderer.set_mesh(&device, &queue, have, &p, &n, &gm.base.uvs, &[])
+                                renderer.pose_mesh(&device, &queue, have, &gm.base, &palette, Vec3::ONE, Vec3::ZERO, false)
                             } else {
                                 let req = roblox_editor_render::skin_gpu::Request { key: &gm.key, base: &gm.base, palette: &palette, scale: Vec3::ONE, origin: Vec3::ZERO };
                                 renderer.skin_mesh(&device, &queue, have, &req)
@@ -3175,7 +3171,13 @@ impl Game {
     /// blending, MaterialColors recolour): rebuilt after a terrain change and
     /// while texture packs are still arriving.
     fn sync_terrain_params(&mut self) {
-        let generation = roblox_editor_core::terrain_mat::palette_generation(&self.doc, roblox_editor_render::matpack::generation());
+        let from = (self.doc.id, self.doc.materials_revision, roblox_editor_render::matpack::generation());
+        let generation = match self.terrain_palette {
+            Some((of, generation)) if of == from => generation,
+            _ => roblox_editor_core::terrain_mat::palette_generation(&self.doc, from.2),
+        };
+        debug_assert_eq!(generation, roblox_editor_core::terrain_mat::palette_generation(&self.doc, from.2));
+        self.terrain_palette = Some((from, generation));
         if !self.terrain_params_dirty && generation == self.terrain_params_gen {
             return;
         }
@@ -3213,13 +3215,13 @@ impl Game {
             // grey Concrete and Slate pads); another colour turns its luma and
             // chroma from the default's to it.
             let [k, cs, sn] = roblox_editor_core::terrain_mat::recolor(unit(t.default_color), unit(rgb));
-            for face in 0..3u8 {
+            let overrides = roblox_editor_core::terrain_mat::terrain_overrides(&self.doc, m, use2022);
+            for (face, ovr) in (0..3u8).zip(overrides) {
                 let i = roblox_editor_core::terrain::palette(m, face) as usize * 4;
                 let mut layer = -1.0f32;
                 // A MaterialService override's loaded ColorMap: its mean is
                 // the decoration grass blade base (matpack::mean_albedo).
                 let mut blade_base = None;
-                let ovr = roblox_editor_core::terrain_mat::terrain_override(&self.doc, m, use2022);
                 let is_override = ovr.is_some();
                 let tex = ovr.or_else(|| t.faces[face as usize].clone()).unwrap_or_default();
                 if self.terrain_present[m as usize] && tex.pack != 0 {
@@ -3254,7 +3256,7 @@ impl Game {
                     params[i + 3] = [b[0], b[1], b[2], 1.0];
                 }
                 roblox_editor_core::terrain_mat::set_emissive(&mut params, i, m);
-                roblox_editor_core::terrain_mat::set_override_tint(&mut params, i, &self.doc, m, use2022, rgb);
+                roblox_editor_core::terrain_mat::set_override_tint(&mut params, i, m, use2022, is_override, rgb);
             }
         }
         if std::env::var_os("ROBLOX_EDITOR_PALETTE_DEBUG").is_some() {
@@ -3508,7 +3510,7 @@ impl Game {
         .then(|| {
             let _p = roblox_editor_core::bench::scope("env_probe");
             let revision = self.renderer.as_ref().map_or(0, |r| r.static_gen());
-            let now = roblox_editor_core::sim_clock::since(started).as_secs_f64();
+            let now = roblox_editor_core::sim_clock::scenery_since(started).as_secs_f64();
             let dt = ctx.input(|i| i.unstable_dt);
             let (doc, scene) = (&self.doc, &self.scene);
             let ray = |o: Vec3, d: Vec3, len: f32| roblox_editor_engine::env_probe::world_ray(doc, scene, o, d, len, &|_| false);
@@ -3590,7 +3592,7 @@ impl Game {
                         lines: &lines,
                         sky: self.cam.ortho.is_none(),
                         water: roblox_editor_render::water::WaterLook {
-                            time: std::env::var("ROBLOX_EDITOR_CAPTURE_WATER_TIME").ok().and_then(|s| s.parse().ok()).unwrap_or_else(|| roblox_editor_core::sim_clock::since(started).as_secs_f32()),
+                            time: std::env::var("ROBLOX_EDITOR_CAPTURE_WATER_TIME").ok().and_then(|s| s.parse().ok()).unwrap_or_else(|| roblox_editor_core::sim_clock::scenery_since(started).as_secs_f32()),
                             ..self.water_waves
                         },
                         clouds: quality.is_none_or(|p| p.clouds())
@@ -3856,7 +3858,6 @@ impl Game {
             let is_game_layer = |pos: Pos2| -> bool {
                 touch_targets_game_viewport(rect, vp_layer, modal_open, ctx.layer_id_at(pos), pos)
             };
-            let hotbar_rects = self.native_hotbar_rects(rect);
             let took = if use_multi_touch {
                 if !vm_active {
                     self.gui.clear_hover();
@@ -3864,70 +3865,27 @@ impl Game {
                 let t = ctx.input(|i| i.time);
                 let mut gui_touches = Vec::with_capacity(real_touches.len());
                 let mut resolved = Vec::with_capacity(real_touches.len());
-                let mut hotbar_claimed: std::collections::HashSet<u32> =
-                    std::collections::HashSet::new();
                 for (tid, phase, pos) in &real_touches {
                     if matches!(phase, egui::TouchPhase::Start) && !is_game_layer(*pos) {
                         continue;
                     }
                     if let Some(id) = self.multi_touch.resolve_id(*tid, *phase) {
-                        let slot_hit = hotbar_rects.iter().position(|r| r.contains(*pos));
-                        let claimed_by_hotbar = match phase {
-                            egui::TouchPhase::Start => {
-                                if let Some(slot) = slot_hit {
-                                    self.hotbar_touch_slot.insert(id, (slot, *pos));
-                                    true
-                                } else {
-                                    false
-                                }
-                            }
-                            egui::TouchPhase::Move => {
-                                if let Some(entry) = self.hotbar_touch_slot.get_mut(&id) {
-                                    entry.1 = *pos;
-                                    true
-                                } else {
-                                    false
-                                }
-                            }
-                            egui::TouchPhase::End => {
-                                if let Some((start_slot, _)) = self.hotbar_touch_slot.remove(&id) {
-                                    if slot_hit == Some(start_slot) {
-                                        self.pending_hotbar_touch_slots.push(start_slot);
-                                    } else if let Some(end_slot) = slot_hit {
-                                        self.pending_hotbar_slot_moves.push((start_slot, end_slot));
-                                    }
-                                    true
-                                } else {
-                                    false
-                                }
-                            }
-                            egui::TouchPhase::Cancel => {
-                                self.hotbar_touch_slot.remove(&id).is_some()
-                            }
+                        let phase_u8 = match phase {
+                            egui::TouchPhase::Start => 0u8,
+                            egui::TouchPhase::Move => 1u8,
+                            egui::TouchPhase::End | egui::TouchPhase::Cancel => 2u8,
                         };
-                        if claimed_by_hotbar {
-                            hotbar_claimed.insert(id);
-                        } else {
-                            let phase_u8 = match phase {
-                                egui::TouchPhase::Start => 0u8,
-                                egui::TouchPhase::Move => 1u8,
-                                egui::TouchPhase::End | egui::TouchPhase::Cancel => 2u8,
-                            };
-                            gui_touches.push((id, phase_u8, *pos));
-                        }
+                        gui_touches.push((id, phase_u8, *pos));
                         resolved.push((*tid, *phase, *pos, id));
                     }
                 }
                 let gui_hits = self.gui.input_touches(&ctx, gui_rect, &gui_touches);
                 let mut hit_by_id: std::collections::HashMap<u32, bool> =
-                    std::collections::HashMap::with_capacity(gui_hits.len() + hotbar_claimed.len());
-                let mut any_took = !hotbar_claimed.is_empty();
+                    std::collections::HashMap::with_capacity(gui_hits.len());
+                let mut any_took = false;
                 for (id, hit) in gui_hits {
                     hit_by_id.insert(id, hit);
                     any_took |= hit;
-                }
-                for id in hotbar_claimed {
-                    hit_by_id.insert(id, true);
                 }
                 for (tid, phase, win_pos, id) in resolved {
                     let xy = self.view_xy(win_pos);
@@ -3976,11 +3934,7 @@ impl Game {
                 }
                 any_took
             } else {
-                let over_hotbar = resp
-                    .hover_pos()
-                    .or_else(|| ctx.input(|i| i.pointer.interact_pos()))
-                    .is_some_and(|p| hotbar_rects.iter().any(|r| r.contains(p)));
-                self.gui.input(&ctx, &resp, gui_rect) || over_hotbar
+                self.gui.input(&ctx, &resp, gui_rect)
             };
             if self.gui.wheel_sunk() {
                 if let Some(s) = self.play.as_mut() {
@@ -3994,10 +3948,6 @@ impl Game {
             if menu_open {
                 self.gui.clear_hover();
                 self.multi_touch.clear();
-                self.hotbar_touch_slot.clear();
-                self.pending_hotbar_touch_slots.clear();
-                self.pending_hotbar_slot_moves.clear();
-                self.hotbar_mouse_drag = None;
             }
             false
         }
@@ -4116,7 +4066,7 @@ impl LightingState {
         }
         let since = self
             .lightgrid_at
-            .map(|t| roblox_editor_core::sim_clock::since(t).as_secs_f32())
+            .map(|t| roblox_editor_core::sim_clock::scenery_since(t).as_secs_f32())
             .unwrap_or(f32::INFINITY);
         let mut wait_s: Option<f32> = None;
         let mut want = |rem: f32| {
@@ -4142,7 +4092,7 @@ impl LightingState {
         if self.lightgrid_local_dirty {
             let local_since = self
                 .lightgrid_local_at
-                .map(|t| roblox_editor_core::sim_clock::since(t).as_secs_f32())
+                .map(|t| roblox_editor_core::sim_clock::scenery_since(t).as_secs_f32())
                 .unwrap_or(f32::INFINITY);
             let cadence = if cfg!(target_arch = "wasm32") { 0.25 } else { 0.0 };
             want(cadence - local_since);
@@ -4150,7 +4100,7 @@ impl LightingState {
         if self.lightocc_dirty {
             let occ_since = self
                 .lightocc_at
-                .map(|t| roblox_editor_core::sim_clock::since(t).as_secs_f32())
+                .map(|t| roblox_editor_core::sim_clock::scenery_since(t).as_secs_f32())
                 .unwrap_or(f32::INFINITY);
             let cadence = if cfg!(target_arch = "wasm32") {
                 4.0
@@ -4497,9 +4447,9 @@ impl Game {
             // The same faces turned: turn the prepared ones again.
             let st = &mut self.lighting;
             if let Some(base) = st.sky_base.clone().filter(|_| {
-                sky_turn_due(st.sky_orient, orient, st.sky_job.is_some(), st.sky_turned_at.map(roblox_editor_core::sim_clock::since))
+                sky_turn_due(st.sky_orient, orient, st.sky_job.is_some(), st.sky_turned_at.map(roblox_editor_core::sim_clock::scenery_since))
             }) {
-                st.sky_turned_at = Some(roblox_editor_core::sim_clock::now());
+                st.sky_turned_at = Some(roblox_editor_core::sim_clock::scenery_now());
                 let (tx, rx) = std::sync::mpsc::channel();
                 let _ = roblox_editor_core::task::spawn_named("sky-turn", move || {
                     let sky = turn_sky(&base, orient);
@@ -4547,7 +4497,7 @@ impl Game {
             return;
         }
         self.lighting.sky_base = None;
-        self.lighting.sky_turned_at = Some(roblox_editor_core::sim_clock::now());
+        self.lighting.sky_turned_at = Some(roblox_editor_core::sim_clock::scenery_now());
         if bytes.len() != 6 {
             self.lighting.sky_job = None;
             self.apply_sky(None);
@@ -4740,7 +4690,7 @@ impl Game {
         let sun = if shadows { (Vec3::from_array(sun_key.map(|v| v as f32)) / 512.0).normalize_or(sun) } else { sun };
         let key = (origin, self.doc.id);
         let moved = st.lightgrid_key != Some(key);
-        let since = st.lightgrid_at.map(|t| roblox_editor_core::sim_clock::since(t).as_secs_f32());
+        let since = st.lightgrid_at.map(|t| roblox_editor_core::sim_clock::scenery_since(t).as_secs_f32());
         // On single-threaded wasm32, lightgrid rebuilds run synchronously on
         // the main thread (~200ms); throttle ALL subsequent rebuilds (including
         // camera chunk moves) once a grid is shown, and skip move-only rebuilds
@@ -4894,7 +4844,7 @@ impl Game {
             if unresolved.is_empty() && same_terrain && st.lightgrid_inputs.as_ref().is_some_and(|(k, _)| *k == inputs_sig) && st.lightgrid_shown == Some(origin) {
                 roblox_editor_core::bench::add("lightgrid_unchanged", 0.0, 1);
                 st.lightgrid_key = Some(key);
-                st.lightgrid_at = Some(roblox_editor_core::sim_clock::now());
+                st.lightgrid_at = Some(roblox_editor_core::sim_clock::scenery_now());
                 st.lightgrid_dirty = pending_meshes;
                 st.lightgrid_moves = false;
                 break 'build;
@@ -4967,7 +4917,7 @@ impl Game {
             });
             st.lightgrid_job = Some(rx);
             st.lightgrid_key = Some(key);
-            st.lightgrid_at = Some(roblox_editor_core::sim_clock::now());
+            st.lightgrid_at = Some(roblox_editor_core::sim_clock::scenery_now());
             st.lightgrid_dirty = pending_meshes;
             st.lightgrid_moves = false;
             }
@@ -4979,7 +4929,7 @@ impl Game {
         // thread, so throttle repeated local light updates to avoid per-frame
         // hitches from moving/animated lights.
         let local_ready = if cfg!(target_arch = "wasm32") {
-            st.lightgrid_local_at.is_none_or(|t| roblox_editor_core::sim_clock::since(t).as_secs_f32() >= 0.25)
+            st.lightgrid_local_at.is_none_or(|t| roblox_editor_core::sim_clock::scenery_since(t).as_secs_f32() >= 0.25)
         } else {
             true
         };
@@ -4987,7 +4937,7 @@ impl Game {
             if let (Some(occ), Some(locals)) = (st.lightgrid_occ.clone(), st.lightgrid_locals.as_mut()) {
                 if Some(locals.origin) == st.lightgrid_shown {
                     let _b = roblox_editor_core::bench::scope("lightgrid_local");
-                    st.lightgrid_local_at = Some(roblox_editor_core::sim_clock::now());
+                    st.lightgrid_local_at = Some(roblox_editor_core::sim_clock::scenery_now());
                     match locals.update(&occ, &st.lightgrid_lights, mech::LIGHTGRID_LOCAL_PATCH_MAX) {
                         Ok(patches) => {
                             if let (Some(renderer), Some(rs)) = (self.renderer.as_mut(), self.render_state.as_ref()) {
@@ -5067,7 +5017,7 @@ impl Game {
         };
         let occ_ready = st
             .lightocc_at
-            .is_none_or(|t| roblox_editor_core::sim_clock::since(t).as_secs_f32() >= occ_refresh_s);
+            .is_none_or(|t| roblox_editor_core::sim_clock::scenery_since(t).as_secs_f32() >= occ_refresh_s);
         let stale = st.lightocc_dirty && occ_ready;
         let run_occ = if cfg!(target_arch = "wasm32") {
             st.lightocc_shown.is_none() || ((moved || stale) && occ_ready)
@@ -5142,7 +5092,7 @@ impl Game {
             });
             st.lightocc_job = Some(rx);
             st.lightocc_origin = Some(key);
-            st.lightocc_at = Some(roblox_editor_core::sim_clock::now());
+            st.lightocc_at = Some(roblox_editor_core::sim_clock::scenery_now());
             st.lightocc_dirty = false;
         }
         match st.lightocc_shown {
@@ -5829,9 +5779,7 @@ fn repose(
             continue;
         }
         let idx = if on_cpu {
-            let (p, n) = skin::deform(&job.base, palette, scale, origin);
-            let colors: &[glam::Vec4] = if job.colors { &job.base.colors } else { &[] };
-            renderer.set_mesh(device, queue, have, &p, &n, &job.base.uvs, colors)
+            renderer.pose_mesh(device, queue, have, &job.base, palette, scale, origin, job.colors)
         } else {
             let req = roblox_editor_render::skin_gpu::Request { key: &job.key, base: &job.base, palette, scale, origin };
             renderer.skin_mesh(device, queue, have, &req)
@@ -6631,7 +6579,7 @@ impl Game {
                             lines: &lines,
                             sky: self.cam.ortho.is_none(),
                             water: roblox_editor_render::water::WaterLook {
-                                time: roblox_editor_core::sim_clock::since(started).as_secs_f32(),
+                                time: roblox_editor_core::sim_clock::scenery_since(started).as_secs_f32(),
                                 ..self.water_waves
                             },
                             clouds,
@@ -6854,14 +6802,8 @@ impl Game {
                     }
                 });
                 if !core_scripts && !ctx.egui_wants_keyboard_input() && win.gui.focus.is_none() {
-                    use egui::Key::*;
-                    let keys = [Num1, Num2, Num3, Num4, Num5, Num6, Num7, Num8, Num9];
-                    for &(k, _) in &win.pending_key_taps {
-                        if let Some(slot_idx) = keys.iter().position(|&cand| cand == k) {
-                            win.pending_input.slots.push(slot_idx);
-                        } else if k == Backspace {
-                            win.pending_input.drop_tool = true;
-                        }
+                    if win.pending_key_taps.iter().any(|&(k, _)| k == egui::Key::Backspace) {
+                        win.pending_input.drop_tool = true;
                     }
                 }
                 if win.clickable && !over_gui && !lock_center_held {

@@ -16,16 +16,13 @@ use roblox_editor_core::doc;
 const PROPERTIES: &[(&str, &[&str])] = &[
     ("CompressorSoundEffect", &["SideChain"]),
     ("ColorCorrectionEffect", &["ColorLutContent", "ColorLutIntensity"]),
-    ("Dialog", &["BehaviorType", "ConversationDistance", "GoodbyeChoiceActive", "GoodbyeDialog", "InitialPrompt", "Purpose", "TriggerDistance", "TriggerOffset"]),
-    ("DialogChoice", &["GoodbyeChoiceActive", "GoodbyeDialog", "ResponseDialog", "UserDialog"]),
-    ("GuiService", &["GuiNavigationEnabled"]),
     ("HandleAdornment", &["AdornCullingMode"]),
     ("FloorWire", &["CycleOffset", "StudsBetweenTextures", "Texture", "TextureSize", "Velocity"]),
     ("GroundController", &["AccelerationLean"]),
     ("RocketPropulsion", &["ThrustD", "ThrustP"]),
     ("InputBinding", &["PointerIndex"]),
+    ("NavigationMeshConfiguration", &["AgentHeight", "AgentMaxSlopeAngle", "AgentMaxStepHeight", "AgentRadius", "SupportedMaterials"]),
     ("TextChannelWindow", &["ShowAvatars"]),
-    ("Tool", &["ToolTip"]),
 ];
 
 const EVENTS: &[(&str, &[&str])] = &[
@@ -113,14 +110,14 @@ mod tests {
         let mut d = Document::new_place();
         let sss = d.find_child(d.dom.root_ref(), "ServerScriptService").unwrap();
         let s = d.dom.insert(sss, InstanceBuilder::new("Script").with_name("T").with_property("Source", r#"
-            local a, b = Instance.new("Tool"), Instance.new("Tool")
-            a.ToolTip = a.ToolTip
+            local a, b = Instance.new("ColorCorrectionEffect"), Instance.new("ColorCorrectionEffect")
+            a.ColorLutIntensity = a.ColorLutIntensity
             print("same")
-            a.ToolTip = "5"
-            b.ToolTip = "7"
+            a.ColorLutIntensity = 0.5
+            b.ColorLutIntensity = 0.25
             game:GetService("SocialService").ShareSheetClosed:Connect(print)
-            a.CanBeDropped = false
-            print(a.ToolTip, b.ToolTip)
+            a.Enabled = false
+            print(a.ColorLutIntensity, b.ColorLutIntensity)
         "#.to_string()));
         let rt = Runtime::new().unwrap();
         rt.enter(World::new(d, RunMode::Run));
@@ -128,9 +125,9 @@ mod tests {
         rt.run_script(s);
         let out: Vec<String> = rt.leave().output.into_iter().map(|(_, t)| t).collect();
         assert!(out[0].starts_with("same"), "{out:?}");
-        assert_eq!(out[1], "Roblox editor: Tool.ToolTip is kept but has no effect here", "{out:?}");
+        assert_eq!(out[1], "Roblox editor: ColorCorrectionEffect.ColorLutIntensity is kept but has no effect here", "{out:?}");
         assert_eq!(out[2], "Roblox editor: SocialService.ShareSheetClosed never fires here", "{out:?}");
-        assert!(out[3].starts_with("5 7"), "{out:?}");
+        assert!(out[3].starts_with("0.5 0.25"), "{out:?}");
         assert_eq!(out.len(), 4, "{out:?}");
     }
 }

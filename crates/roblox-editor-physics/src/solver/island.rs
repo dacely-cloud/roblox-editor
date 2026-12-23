@@ -75,7 +75,7 @@ impl Islands {
         let n = bodies.len();
         self.parent.clear();
         self.parent.extend(0..n as u32);
-        let solved = |b: &BodySet, s: u32| s != NONE && b.flags[s as usize] & (body::flag::AWAKE | body::flag::DYNAMIC) == (body::flag::AWAKE | body::flag::DYNAMIC);
+        let solved = BodySet::in_solve;
         for i in 0..contacts.manifold_count() {
             let (a, b) = (contacts.a[i], contacts.b[i]);
             if solved(bodies, a) && solved(bodies, b) {

@@ -18,7 +18,7 @@ use roblox_editor_engine::runtime::Side;
 const PAGES: [MenuPage; 7] = [
     MenuPage::People,
     MenuPage::Settings,
-    MenuPage::Captures,
+    MenuPage::Gallery,
     MenuPage::Report,
     MenuPage::Help,
     MenuPage::ConfirmReset,

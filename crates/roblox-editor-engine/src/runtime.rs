@@ -602,7 +602,7 @@ side {
     /// CreateHumanoidModelFromUserId builds.
     pub desc_rig: crate::lent::Lent<HashMap<Ref, bool>>,
     /// Humanoids the server made and replicated to this client
-    /// (replicate::note_server_humanoids): their ApplyDescription is the
+    /// (replicate::note_from_server): their ApplyDescription is the
     /// server's (Studio's `Humanoid::setupApplyDescription`).
     pub server_humanoids: rustc_hash::FxHashSet<Ref>,
     /// Characters with the avatar rules' single collider are watched
@@ -2518,7 +2518,7 @@ impl World {
                     max: glam::Vec2::new(width, mech::GUI_TOP_INSET),
                 };
             }
-            let chat = self.side != Side::Client || !self.core_gui_off.contains("Chat");
+            let chat = self.side != Side::Client || self.core_gui_on("Chat");
             crate::gui::fallback_topbar_inset(width, chat)
         })
     }
@@ -2699,6 +2699,12 @@ impl World {
 
     pub fn conn_seq(&self) -> u64 {
         self.conn_seq
+    }
+
+    /// Whether a CoreGuiType shows: on, and the top bar with it, since
+    /// SetCore("TopbarEnabled", false) takes them all away.
+    pub fn core_gui_on(&self, name: &str) -> bool {
+        !self.topbar_off && !self.core_gui_off.contains(name)
     }
 
     pub fn fire(&mut self, r: Ref, name: &str, args: Vec<Value>) {
@@ -5706,6 +5712,11 @@ fn index_routed(
             eprintln!("ROUTE MISS ext answers {class}.{key}");
         }
     }
+    if rt.prop.is_none() {
+        if let Some(v) = stubs::index_renamed(lua, r, class, key)? {
+            return Ok(v);
+        }
+    }
     if let Some(v) = prop_get_routed(lua, r, class, key, rt.core_special, rt.prop)? {
         return Ok(v);
     }
@@ -5925,13 +5936,7 @@ fn prop_get_special(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<O
                         [c.r, c.g, c.b]
                     }
                     Some(Variant::Color3uint8(c)) => [c.r, c.g, c.b],
-                    _ => match world(lua)?.d().prop(r, "Color") {
-                        Some(Variant::BrickColor(b)) => {
-                            let c = b.to_color3uint8();
-                            [c.r, c.g, c.b]
-                        }
-                        _ => [13, 105, 172],
-                    },
+                    _ => [13, 105, 172],
                 };
                 return Ok(Some(Value::UserData(
                     lua.create_userdata(LBrickColor(nearest_brick(rgb)))?,
@@ -5943,13 +5948,7 @@ fn prop_get_special(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<O
                     Some(Variant::Color3uint8(c)) => {
                         Some([c.r as f32 / 255.0, c.g as f32 / 255.0, c.b as f32 / 255.0])
                     }
-                    _ => match world(lua)?.d().prop(r, "Color") {
-                        Some(Variant::BrickColor(b)) => {
-                            let u = b.to_color3uint8();
-                            Some([u.r as f32 / 255.0, u.g as f32 / 255.0, u.b as f32 / 255.0])
-                        }
-                        _ => None,
-                    },
+                    _ => None,
                 };
                 if let Some([cr, cg, cb]) = c {
                     return Ok(Some(Value::UserData(
@@ -8708,7 +8707,6 @@ fn newindex_routed(
             u.g as f32 / 255.0,
             u.b as f32 / 255.0,
         );
-        store_prop(lua, r, "Color", Variant::BrickColor(b.0))?;
         return store_prop(lua, r, "Color3", Variant::Color3(c3));
     }
     if doc::is_a(class, "GuiObject") {
@@ -15924,7 +15922,9 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
             let hook = if name == "PreRender" && w.tweens_stepped_in_render {
                 None
             } else {
-                domains::anim::hook_after(w.side, name).map(|h| (h, args.first().cloned()))
+                // (Stepped's first argument is the time, its second the step)
+                let dt = if name == "Stepped" { args.get(1) } else { args.first() };
+                domains::anim::hook_after(w.side, name).map(|h| (h, dt.cloned()))
             };
             let seq = if name == "Heartbeat" { w.heartbeat_seq.take() } else { None };
             match seq {
@@ -15941,6 +15941,9 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
     /// stepHumanoid between PreAnimation and the Animator (gameStep
     /// Studio), so Play queues the Animator itself (`queue_frame_hook`).
     pub fn fire_bare(&self, r: Ref, name: &str, args: Vec<Value>) {
+        if name == "Stepped" {
+            domains::media::audio_new_step(&self.lua);
+        }
         if let Some(mut w) = self.lua.app_data_mut::<World>() {
             w.fire(r, name, args);
         }
@@ -16129,6 +16132,16 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
         t.raw_set("RelativeVelocity", LVector3(c.velocity).into_value())?;
         t.raw_set("Area", c.area as f64)?;
         Ok(t)
+    }
+
+    /// The IKControls of one fixed simulation frame: after its
+    /// BindToSimulation callbacks, before physics.
+    pub fn step_ik(&self, dt: f32) {
+        if let Err(e) = domains::anim::step_ik(&self.lua, dt) {
+            if let Some(mut w) = self.world_mut() {
+                w.output.push((Level::Error, describe_error(&e)));
+            }
+        }
     }
 
     pub fn inst(&self, r: Ref) -> Value {
@@ -17629,7 +17642,7 @@ fn parse_frame(l: &str) -> Option<(String, u32, Option<String>)> {
     (!path.starts_with('[') && !path.starts_with("roblox_editor.")).then(|| (path.to_string(), line, func))
 }
 
-fn report(lua: &Lua, e: &mlua::Error) {
+pub(crate) fn report(lua: &Lua, e: &mlua::Error) {
     // (no thread's frames: no thread's script either)
     if let Ok(Some(mut w)) = lua.try_app_data_mut::<World>() {
         w.errored_script = None;
@@ -19451,6 +19464,11 @@ impl Runtime {
     }
 
     fn apply_prop_opts(&self, r: Ref, name: &str, v: Variant, pose_joints: bool, dies: bool) {
+        match domains::media::transport_from_server(&self.lua, r, name, &v) {
+            Ok(false) => {}
+            Ok(true) => return,
+            Err(e) => return report(&self.lua, &e),
+        }
         // A Humanoid's Health from the server fires HealthChanged here, and
         // a player's character's Died when it reaches 0 (another Humanoid's
         // Died comes with its Dead state: REE tools/parity/expected/loopback/

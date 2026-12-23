@@ -1124,6 +1124,7 @@ pub struct PlaySession {
     /// The Device Simulator's virtual controller (keys as a gamepad) and
     /// the gamepad input it made since the last gamepad poll.
     pub(crate) virtual_pad: crate::virtual_pad::VirtualPad,
+    pub(crate) pad_menu: crate::pad_menu::PadMenu,
     pad_inputs: Vec<crate::gamepad::Input>,
     /// When the instance collector last ran (`collect_garbage`), and parts the
     /// engine itself took out of the tree (fallen) for it to free.
@@ -1335,6 +1336,7 @@ impl PlaySession {
             window_focused: true,
             gamepads: Default::default(),
             virtual_pad: Default::default(),
+            pad_menu: Default::default(),
             pad_inputs: Vec::new(),
             gc_at: 0.0,
             gc_more: false,
@@ -4438,7 +4440,7 @@ impl Game {
         // What the client got in its first copy came from the server.
         self.with_side(Side::Client, |rt, _, map| {
             let replicated: Vec<Ref> = map.c2s.keys().copied().collect();
-            replicate::note_server_humanoids(rt, &replicated);
+            replicate::note_from_server(rt, &replicated);
         });
         if let Some(cdoc) = self.play.as_mut().and_then(|s| s.other_doc.as_mut()) {
             let root = cdoc.dom.root_ref();
@@ -7777,8 +7779,6 @@ impl Game {
                 p.input.clicks.extend(ray_clicks);
                 p.input.buttons.extend(events.buttons);
                 p.input.chat.extend(events.chat);
-                p.input.slots.extend(events.slots);
-                p.input.slot_moves.extend(events.slot_moves);
                 p.input.drop_tool |= events.drop_tool;
                 p.gui_events.extend(gui_events);
                 s.mouse_delta += mouse_delta;
@@ -7859,7 +7859,7 @@ impl Game {
                     .client
                     .as_ref()
                     .and_then(|c| c.world.as_ref())
-                    .map_or((true, None), |w| (!w.core_gui_off.contains("Chat"), w.topbar_inset));
+                    .map_or((true, None), |w| (w.core_gui_on("Chat"), w.topbar_inset));
                 let fl = s.game.flashes.clone();
                 let map_ref = &s.map.s2c;
                 let lookup = |r: Ref| map_ref.get(&r).copied();
@@ -8191,6 +8191,16 @@ impl Game {
         let client_count = self.play.as_ref().map_or(0, |s| s.client_count);
         for idx in 0..client_count {
             self.swap_client(idx);
+            // (a ResetButtonCallback event has the player's reset instead)
+            if self.play.as_ref().is_some_and(|s| s.game.reset_request)
+                && self
+                    .with_side(Side::Client, |rt, _, _| roblox_editor_engine::runtime::ext::reset_confirmed(&rt.lua))
+                    .is_some_and(|taken| taken.unwrap_or(false))
+            {
+                if let Some(s) = self.play.as_mut() {
+                    s.game.reset_request = false;
+                }
+            }
             if self.play.as_mut().is_some_and(|s| {
                 s.guest.is_some()
                     && std::mem::take(&mut s.game.reset_request)
@@ -9406,7 +9416,9 @@ impl Game {
         } else {
             None
         };
-        let accepts_gamepad = is_focused && focused_now && (self.is_multi_window() || self.play_game_input()) && !menu_open;
+        let accepts_gamepad = is_focused && focused_now && (self.is_multi_window() || self.play_game_input());
+        // (Roblox's own menu, where it runs, hears the pad as a script.)
+        let pad_menu = !self.play.as_ref().is_some_and(|s| s.game.core_scripts_active) && self.show_core_gui;
         let device_pad = self.device.as_ref().is_some_and(|v| v.device.native_gamepad()) || self.controller_on;
         let virtual_pad = if is_focused {
             self.play.as_mut().and_then(|s| {
@@ -9429,7 +9441,10 @@ impl Game {
                         frame.inputs.extend(pad.into_iter().filter(|i| i.state == "End" || (i.state == "Change" && i.position == glam::Vec3::ZERO)));
                         frame.inputs.extend(s.virtual_pad.release_all());
                     }
-                    s.virtual_pad.heard = accepts_gamepad;
+                    s.virtual_pad.heard = accepts_gamepad && !menu_open;
+                    if pad_menu || menu_open {
+                        s.pad_menu.route(&mut frame.inputs, menu_open);
+                    }
                     if let Some(slot) = s.virtual_pad.slot {
                         frame.devices[slot] = Some(s.virtual_pad.device());
                     }
@@ -9583,6 +9598,7 @@ impl Game {
         if let Some(s) = self.play.as_mut() {
             s.vehicle_keys = keys_now;
         }
+        let mut motors = Vec::new();
         self.with_side(Side::Client, |rt, _, map| {
             if let Some((_, cseat, tf, sf)) = key_write {
                 let (ti, si) = (vehicle_seat_int(tf), vehicle_seat_int(sf));
@@ -9958,7 +9974,11 @@ impl Game {
             if let Some(mut w) = rt.world_mut() {
                 w.realtime = realtime;
             }
+            motors = roblox_editor_engine::runtime::domains::gui_input::take_haptics(&rt.lua);
         });
+        if let Some(s) = self.play.as_mut().filter(|_| is_focused) {
+            s.gamepads.vibrate(&motors);
+        }
         drop(lua_sc);
         if let Some((seat, cseat)) = vehicle_seat {
             self.replicate_vehicle_seat(seat, cseat);
@@ -10261,7 +10281,7 @@ impl Game {
         s.client
             .as_ref()
             .and_then(|c| c.world.as_ref())
-            .map_or((true, None), |w| (!w.core_gui_off.contains("Chat"), w.topbar_inset))
+            .map_or((true, None), |w| (w.core_gui_on("Chat"), w.topbar_inset))
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -11046,7 +11066,7 @@ mod client_start_order_tests {
             _G.out = tostring(_G.fine) .. " " .. tostring(_G.damaged) .. " " .. tostring(char and char:FindFirstChild("Humanoid") ~= nil)
         "#);
         assert_eq!(out, "true nil true");
-        assert!(game.log.iter().any(|l| l.text.contains("Damaged: malformed bytecode")), "{:?}", game.log.iter().map(|l| &l.text).collect::<Vec<_>>());
+        assert!(game.log.iter().any(|l| l.text.contains("Damaged: attempt to load a binary chunk")), "{:?}", game.log.iter().map(|l| &l.text).collect::<Vec<_>>());
     }
 
     #[test]
@@ -11384,7 +11404,10 @@ mod client_start_order_tests {
     /// A Play on a phone (or Current device) with a client logger of
     /// gamepad events and flags in `_G.log`.
     fn pad_game(device: Option<&str>) -> Game {
-        let mut game = Game::new(None);
+        pad_game_in(Game::new(None), device)
+    }
+
+    fn pad_game_in(mut game: Game, device: Option<&str>) -> Game {
         let root = game.doc.dom.root_ref();
         let rf = game.doc.find_child(root, "ReplicatedFirst")
             .unwrap_or_else(|| game.doc.dom.insert(root, InstanceBuilder::new("ReplicatedFirst").with_name("ReplicatedFirst")));
@@ -11732,6 +11755,8 @@ mod client_start_order_tests {
     fn a_real_controller_is_the_preferred_input_while_it_is_used() {
         let mut game = pad_game(None);
         let run = |game: &mut Game, code: &str| assert_eq!(game.run_luau(Side::Client, code), None);
+        game.play.as_mut().unwrap().game.uis_mouse.extend([(1, true, false), (1, false, false)]);
+        ptick(&mut game, 5);
         game.play.as_mut().unwrap().gamepads.plugged = true;
         ptick(&mut game, 5);
         run(&mut game, r#"
@@ -11751,9 +11776,10 @@ mod client_start_order_tests {
                 delta: glam::Vec2::new(0.0, y),
             });
         };
-        stick(&mut game, 1.0);
+        // (the first motion is what tells that it is used)
+        stick(&mut game, 0.5);
         ptick(&mut game, 10);
-        stick(&mut game, 0.9);
+        stick(&mut game, 1.0);
         ptick(&mut game, 20);
         run(&mut game, r#"
             assert(_G.U.PreferredInput == Enum.PreferredInput.Gamepad, "used")
@@ -11768,6 +11794,77 @@ mod client_start_order_tests {
         game.play.as_mut().unwrap().game.uis_mouse.push((1, true, false));
         ptick(&mut game, 3);
         run(&mut game, "assert(_G.U.PreferredInput == Enum.PreferredInput.KeyboardAndMouse, tostring(_G.last))");
+    }
+
+    /// Without Roblox's own scripts the built-in controllers, classic and
+    /// Server Authority, walk, jump and look around by a gamepad too.
+    #[test]
+    fn the_built_in_controllers_follow_a_gamepad() {
+        use roblox_editor_core::default_scripts::{insert_fallback_player_scripts, insert_server_authority_fallback};
+        for server in [false, true] {
+            let mut game = Game::new(None);
+            if server {
+                roblox_editor_core::authority::set_server(&mut game.doc);
+                insert_server_authority_fallback(&mut game.doc);
+            } else {
+                insert_fallback_player_scripts(&mut game.doc);
+            }
+            let mut game = pad_game_in(game, None);
+            game.play.as_mut().unwrap().gamepads.plugged = true;
+            ptick(&mut game, 60);
+            let run = |game: &mut Game, code: &str| assert_eq!(game.run_luau(Side::Client, code), None, "server authority {server}");
+            let stick = |game: &mut Game, key: &'static str, x: f32, y: f32| {
+                game.play.as_mut().unwrap().pad_inputs.push(crate::gamepad::Input {
+                    slot: 0,
+                    state: "Change",
+                    key,
+                    position: glam::Vec3::new(x, y, 0.0),
+                    delta: glam::Vec2::new(x, y),
+                });
+            };
+            run(&mut game, r#"
+                _G.root = game.Players.LocalPlayer.Character.HumanoidRootPart
+                _G.from, _G.look = _G.root.Position, workspace.CurrentCamera.CFrame.LookVector
+            "#);
+            stick(&mut game, "Thumbstick1", 0.0, 1.0);
+            ptick(&mut game, 40);
+            stick(&mut game, "Thumbstick1", 0.0, 0.0);
+            ptick(&mut game, 30);
+            run(&mut game, r#"
+                local flat = Vector3.new(1, 0, 1)
+                local way = (_G.root.Position - _G.from) * flat
+                assert(way.Magnitude > 3 and way.Unit:Dot((_G.look * flat).Unit) > 0.9, "walks ahead " .. tostring(way))
+                _G.from, _G.top = _G.root.Position, _G.root.Position.Y
+                game:GetService("RunService").Heartbeat:Connect(function() _G.top = math.max(_G.top, _G.root.Position.Y) end)
+            "#);
+            pad_key(&mut game, "ButtonA", true);
+            pad_key(&mut game, "ButtonA", false);
+            ptick(&mut game, 60);
+            run(&mut game, "assert(_G.top - _G.from.Y > 2, 'jumps ' .. _G.top - _G.from.Y) assert((_G.root.Position - _G.from).Magnitude < 1, 'stands')");
+            stick(&mut game, "Thumbstick2", 1.0, 0.0);
+            ptick(&mut game, 20);
+            stick(&mut game, "Thumbstick2", 0.0, 0.0);
+            ptick(&mut game, 5);
+            run(&mut game, r#"
+                local now = workspace.CurrentCamera.CFrame.LookVector
+                assert(_G.look:Cross(now).Y < -0.3, "looks right " .. tostring(now))
+                _G.look = now
+            "#);
+            ptick(&mut game, 10);
+            run(&mut game, "assert((workspace.CurrentCamera.CFrame.LookVector - _G.look).Magnitude < 0.05, 'stops turning')");
+            assert_eq!(game.run_luau(Side::Server, r#"
+                local t = Instance.new("Tool")
+                t.RequiresHandle = false
+                t.Activated:Connect(function() workspace:SetAttribute("Used", true) end)
+                local plr = game.Players:GetPlayers()[1]
+                t.Parent = plr.Backpack
+                plr.Character.Humanoid:EquipTool(t)
+            "#), None);
+            ptick(&mut game, 10);
+            pad_key(&mut game, "ButtonR2", true);
+            pad_key(&mut game, "ButtonR2", false);
+            assert_eq!(game.run_luau(Side::Server, "assert(workspace:GetAttribute('Used'), 'ButtonR2 uses the tool')"), None, "server authority {server}");
+        }
     }
 
     /// Opening the Controller Emulator on a phone (measured in Studio):

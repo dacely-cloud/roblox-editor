@@ -633,6 +633,9 @@ pub(super) struct SjCache {
     sig: (u64, usize, usize),
     refs: Vec<Ref>,
     known: HashSet<Ref>,
+    /// The listed constraints, in the order their sets gave them, when `refs`
+    /// holds every one of them: the same list again has the same `refs`.
+    listed: Option<Vec<Ref>>,
     descs: Vec<Option<solver_joints::Desc>>,
     /// Per-constraint collider pair (lower index first) whose collisions are disabled
     /// while enabled (`BallSocketConstraint`, `HingeConstraint`, `UniversalConstraint`, `Rotate*`).
@@ -698,8 +701,7 @@ impl Physics {
             return;
         }
         let Some(ws) = self.root_of(doc) else { return };
-        let mut seen: HashSet<Ref> = HashSet::default();
-        let mut refs: Vec<Ref> = self
+        let raw: Vec<Ref> = self
             .joint_cons
             .iter()
             .chain(self.ropes.iter())
@@ -708,86 +710,20 @@ impl Physics {
             // apply_joints has already installed these collision masks.
             // A NoCollisionConstraint never supplies a solver connector.
             .filter(|r| !self.preview_clock_enabled || !self.joint_reads.no_collide.contains_key(r))
-            .filter(|r| seen.insert(*r))
             .collect();
-        // A networked client simulates only its character and what its server gave it;
-        // every other part is a fixed collider here (`all_external`). A constraint or
-        // mover on fixed parts alone makes no connector, and thousands of them coming
-        // and going (a map falling apart: ~11 ms a step, 40 ms at worst) re-read every
-        // description and walked the Workspace each step. They stay listed: one whose
-        // part turns simulated (ownership) is picked up then.
-        let listed = seen.len();
-        if self.all_external {
-            let mut reads = std::mem::take(&mut self.joint_reads);
-            refs.retain(|r| self.acts_on_simulated(doc, *r, &mut reads));
-            self.joint_reads = reads;
-            seen = refs.iter().copied().collect();
-        } else if self.fresh.is_some() && !self.skip.is_empty() {
-            // ClientSim keeps only nearby replicated parts in its world.
-            // A replicated rig still writes Transform and limb CFrames every
-            // frame. With neither end simulated, those marks only rebuild
-            // disabled connectors. Keep the candidates in joint_cons and
-            // recheck both ends on every pass, including ownership changes
-            // with no edit to the joint itself.
-            refs.retain(|&r| {
-                if self.client_omits_connector(doc, r) {
-                    seen.remove(&r);
-                    false
-                } else {
-                    true
-                }
-            });
-        }
-        // Drop constraints/movers outside Workspace up front (O(depth * |seen|))
-        // so off-Workspace items never trigger a Workspace walk or order rebuild.
-        let before = refs.len();
         // Membership in Workspace cannot change on pose-only frames.
         let stable_tree = self.preview_clock_enabled && matches!(&marks, doc::Marks::Some(ms)
             if !ms.iter().any(|m| matches!(m, doc::Mark::Tree(_))));
-        if !stable_tree || !self.sj_cache.as_ref().is_some_and(|c| c.known == seen) {
-            refs.retain(|&r| doc.is_ancestor(ws, r));
-        }
-        if refs.len() < before {
-            let inside: HashSet<Ref> = refs.iter().copied().collect();
-            let outside = |r: &Ref| seen.contains(r) && !inside.contains(r);
-            self.joint_cons.retain(|r| !outside(r));
-            self.ropes.retain(|r| !outside(r));
-            self.movers.retain(|r, _| !outside(r));
-            seen = inside;
-        }
-        // Connectors are allocated (and keyed: the batch's sort key, DUAL §1 step 5) in
-        // document order, standing in for Studio's creation order: new Instances are
-        // upserted in the order the Workspace lists them.
-        let new_refs: Vec<Ref> = match &self.sj_cache {
-            Some(c) => refs.iter().copied().filter(|r| !c.known.contains(r)).collect(),
-            None => refs.clone(),
+        let omits = self.all_external || self.fresh.is_some() && !self.skip.is_empty();
+        let same = stable_tree && !omits && self.sj_cache.as_ref().is_some_and(|c| c.listed.as_ref() == Some(&raw));
+        let (refs, listed, new) = if same {
+            let refs = self.sj_cache.as_ref().map(|c| c.refs.clone()).unwrap_or_default();
+            let listed = refs.len();
+            (refs, listed, false)
+        } else {
+            self.order_connectors(doc, ws, &raw, stable_tree)
         };
-        let new = self.sj_cache.is_none() || !new_refs.is_empty();
-        if new {
-            let _w = roblox_editor_core::bench::scope("sj_walk");
-            if let Some(c) = &self.sj_cache {
-                if new_refs.len() <= 64 {
-                    // Incremental exact document-order insertion: O(k * log n * depth)
-                    // instead of walking all 100k+ Workspace descendants.
-                    let mut ordered: Vec<Ref> = c.refs.iter().copied().filter(|r| seen.contains(r)).collect();
-                    for r in new_refs {
-                        let idx = ordered
-                            .binary_search_by(|&other| doc_order_cmp(&doc.dom, ws, other, r))
-                            .unwrap_or_else(|i| i);
-                        ordered.insert(idx, r);
-                    }
-                    refs = ordered;
-                } else {
-                    refs = doc.dom.descendants_of(ws).map(|i| i.referent()).filter(|r| seen.contains(r)).collect();
-                }
-            } else if refs.len() <= 256 {
-                refs.sort_by(|&a, &b| doc_order_cmp(&doc.dom, ws, a, b));
-            } else {
-                refs = doc.dom.descendants_of(ws).map(|i| i.referent()).filter(|r| seen.contains(r)).collect();
-            }
-        } else if let Some(c) = &self.sj_cache {
-            refs = c.refs.iter().copied().filter(|r| seen.contains(r)).collect();
-        }
+        let whole = !omits && refs.len() == listed;
         // Change tracking: a description is read again only when a journal mark touches
         // the constraint, one of its attachments or their parts; all of them when the set
         // of constraints, the bodies (dyn_version) or the collider / body counts change,
@@ -877,6 +813,7 @@ impl Physics {
                 let mut c = SjCache {
                     sig,
                     known: refs.iter().copied().collect(),
+                    listed: None,
                     refs: refs.clone(),
                     descs: Vec::with_capacity(refs.len()),
                     no_collide_pairs: Vec::with_capacity(refs.len()),
@@ -965,10 +902,12 @@ impl Physics {
         drop(_descs);
         let Some(sv) = self.studio.as_mut() else { return };
         sv.joints.begin_sync();
-        let changed: HashSet<usize> = if full { (0..c.refs.len()).collect() } else { dirty.iter().copied().collect() };
+        // (`dirty` is in order)
+        let mut dirty = dirty.into_iter().peekable();
         for (i, (r, d)) in c.refs.iter().zip(&c.descs).enumerate() {
+            let changed = full || dirty.next_if_eq(&i).is_some();
             let Some(d) = d else { continue };
-            if changed.contains(&i) {
+            if changed {
                 for body in sv.joints.upsert(*r, d, wake_joints.contains(r)).into_iter().flatten() {
                     sv.property_wake(body);
                 }
@@ -1001,7 +940,93 @@ impl Physics {
             sv.contacts.no_collide.extend(art.synth_no_collide.iter().copied());
         }
         c.sig = sig;
+        if !same {
+            c.listed = whole.then_some(raw);
+        }
         self.sj_cache = Some(c);
+    }
+
+    /// The listed constraints that act here in the order their connectors are
+    /// made, how many were listed, and whether one of them is new.
+    fn order_connectors(&mut self, doc: &Document, ws: Ref, raw: &[Ref], stable_tree: bool) -> (Vec<Ref>, usize, bool) {
+        let mut seen: HashSet<Ref> = HashSet::default();
+        let mut refs: Vec<Ref> = raw.iter().copied().filter(|r| seen.insert(*r)).collect();
+        // A networked client simulates only its character and what its server gave it;
+        // every other part is a fixed collider here (`all_external`). A constraint or
+        // mover on fixed parts alone makes no connector, and thousands of them coming
+        // and going (a map falling apart: ~11 ms a step, 40 ms at worst) re-read every
+        // description and walked the Workspace each step. They stay listed: one whose
+        // part turns simulated (ownership) is picked up then.
+        let listed = seen.len();
+        if self.all_external {
+            let mut reads = std::mem::take(&mut self.joint_reads);
+            refs.retain(|r| self.acts_on_simulated(doc, *r, &mut reads));
+            self.joint_reads = reads;
+            seen = refs.iter().copied().collect();
+        } else if self.fresh.is_some() && !self.skip.is_empty() {
+            // ClientSim keeps only nearby replicated parts in its world.
+            // A replicated rig still writes Transform and limb CFrames every
+            // frame. With neither end simulated, those marks only rebuild
+            // disabled connectors. Keep the candidates in joint_cons and
+            // recheck both ends on every pass, including ownership changes
+            // with no edit to the joint itself.
+            refs.retain(|&r| {
+                if self.client_omits_connector(doc, r) {
+                    seen.remove(&r);
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        // Drop constraints/movers outside Workspace up front (O(depth * |seen|))
+        // so off-Workspace items never trigger a Workspace walk or order rebuild.
+        let before = refs.len();
+        if !stable_tree || !self.sj_cache.as_ref().is_some_and(|c| c.known == seen) {
+            refs.retain(|&r| doc.is_ancestor(ws, r));
+        }
+        if refs.len() < before {
+            let inside: HashSet<Ref> = refs.iter().copied().collect();
+            let outside = |r: &Ref| seen.contains(r) && !inside.contains(r);
+            self.joint_cons.retain(|r| !outside(r));
+            self.ropes.retain(|r| !outside(r));
+            self.movers.retain(|r, _| !outside(r));
+            seen = inside;
+        }
+        // Connectors are allocated (and keyed: the batch's sort key, DUAL §1 step 5) in
+        // document order, standing in for Studio's creation order: new Instances are
+        // upserted in the order the Workspace lists them.
+        let new_refs: Vec<Ref> = match &self.sj_cache {
+            Some(c) => refs.iter().copied().filter(|r| !c.known.contains(r)).collect(),
+            None => refs.clone(),
+        };
+        let new = self.sj_cache.is_none() || !new_refs.is_empty();
+        if new {
+            let _w = roblox_editor_core::bench::scope("sj_walk");
+            if let Some(c) = &self.sj_cache {
+                if new_refs.len() <= 64 {
+                    // Incremental exact document-order insertion: O(k * log n * depth)
+                    // instead of walking all 100k+ Workspace descendants.
+                    let mut ordered: Vec<Ref> = c.refs.iter().copied().filter(|r| seen.contains(r)).collect();
+                    for r in new_refs {
+                        let idx = ordered
+                            .binary_search_by(|&other| doc_order_cmp(&doc.dom, ws, other, r))
+                            .unwrap_or_else(|i| i);
+                        ordered.insert(idx, r);
+                    }
+                    refs = ordered;
+                } else {
+                    refs = doc.dom.descendants_of(ws).map(|i| i.referent()).filter(|r| seen.contains(r)).collect();
+                }
+            } else if refs.len() <= 256 {
+                refs.sort_by(|&a, &b| doc_order_cmp(&doc.dom, ws, a, b));
+            } else {
+                refs = doc.dom.descendants_of(ws).map(|i| i.referent()).filter(|r| seen.contains(r)).collect();
+            }
+        } else if let Some(c) = &self.sj_cache {
+            refs = c.refs.iter().copied().filter(|r| seen.contains(r)).collect();
+        }
+        (refs, listed, new)
     }
 
     fn same_rig_body(&self, a: Ref, b: Ref) -> bool {

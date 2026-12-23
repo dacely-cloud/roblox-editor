@@ -1094,7 +1094,7 @@ pub(super) struct Item {
     pub shape: Shape,
     pub clip: Rect,
     /// Canvas-space half-planes `[nx, ny, d]` (`nx*x + ny*y + d >= 0` inside)
-    /// from rotated `ClipsDescendants` / `CanvasGroup` ancestors, if any.
+    /// from rotated `CanvasGroup` ancestors, if any.
     pub rot_clips: Option<Arc<[[f32; 3]]>>,
     pub aff: Aff,
     pub z: i32,
@@ -4327,7 +4327,10 @@ impl Walk<'_, '_> {
         self.gui.layout.insert(r, gb);
         self.boxes.push((r, gb));
 
-        // Children: inside the border inset + padding; clipped by ClipsDescendants (not when turned).
+        // Children: inside the border inset + padding; clipped by ClipsDescendants.
+        // A turned object clips turned children only as a CanvasGroup (staff,
+        // devforum.roblox.com/t/4737864, 2026-07-14: "Rotated parent shapes
+        // themselves still cannot apply a clip to their children").
         // (an AutomaticSize object its children pushed further lays them out
         // against the size they measured it at, `Sizer::own_size_in_auto`)
         let base_rect = self.gui.auto_bases.get(&r).map_or(rect, |&b| Rect::from_min_size(rect.min, b));
@@ -4359,7 +4362,7 @@ impl Walk<'_, '_> {
             }
             if child_me.aff.is_id() {
                 child_me.clip = child_me.clip.intersect(clip_box);
-            } else {
+            } else if is_canvas_group {
                 let prev_len = self.gui.rot_clips.len();
                 let prev_arc = self.gui.rot_clips_arc.clone();
                 let pts = [
@@ -4869,7 +4872,13 @@ impl Walk<'_, '_> {
         let cls = d.class_of(r);
         let video = matches!(cls.as_deref(), Some("VideoFrame" | "VideoDisplay"));
         let key_label = cls.as_deref() == Some("InputActionLabel");
-        let id = if video {
+        // (an AnimationPlayer's frame in place of the label's own image)
+        let sprite = (cls.as_deref() == Some("ImageLabel"))
+            .then(|| crate::runtime::domains::anim::anim_images::shown(d, r))
+            .flatten();
+        let id = if let Some(s) = &sprite {
+            s.uri.clone()
+        } else if video {
             self.gui.no_cache = Some("video");
             crate::runtime::domains::media::video::surface_uri(r).unwrap_or_default()
         } else {
@@ -4904,6 +4913,7 @@ impl Walk<'_, '_> {
         let (tw, th) = (tw as f32, th as f32);
         let off = vec2(d, r, if video { "VideoRectOffset" } else { "ImageRectOffset" }, [0.0, 0.0]);
         let sz = vec2(d, r, if video { "VideoRectSize" } else { "ImageRectSize" }, [0.0, 0.0]);
+        let (off, sz) = sprite.as_ref().map_or((off, sz), |s| (s.offset, s.size));
         // ImageRectSize supports negative axes for horizontal/vertical flipping;
         // clamp both endpoints into [0, tex_size] while preserving flip orientation.
         let (src_min, src_max) = if sz[0] != 0.0 || sz[1] != 0.0 {
@@ -4947,7 +4957,7 @@ impl Walk<'_, '_> {
         // (An InputActionLabel has none: its icon keeps its shape, an estimate.)
         let scale_type = if key_label { 3 } else { enum_u32(eff_prop(d, r, "ScaleType")).unwrap_or(0) };
         // Minified Stretch / Fit / Crop images sample a mip copy (skipped for Pixelated).
-        let tex = if !pixelated && matches!(scale_type, 0 | 3 | 4) && rect.width() > 0.0 && rect.height() > 0.0 {
+        let tex = if !pixelated && sprite.is_none() && matches!(scale_type, 0 | 3 | 4) && rect.width() > 0.0 && rect.height() > 0.0 {
             let ppp = self.ctx.pixels_per_point();
             let m = (src_w.abs() / (rect.width() * ppp)).min(src_h.abs() / (rect.height() * ppp));
             self.gui.mip(&id, tex, m)
@@ -8053,7 +8063,7 @@ mod layout_tests {
     }
 
     #[test]
-    fn canvas_group_color_only_tinting_and_rotated_clips_descendants() {
+    fn canvas_group_color_only_tinting_and_a_turned_frame_that_clips_nothing() {
         use rbx_dom_weak::types::Color3;
         let (mut doc, pg) = player_gui_doc();
         let sg = doc.dom.insert(pg, InstanceBuilder::new("ScreenGui"));
@@ -8090,10 +8100,9 @@ mod layout_tests {
         let id = gui.canvas_groups[&cg].id();
         let img = gui.canvas_group_cpu.get(&id).expect("CPU mirror");
         let w = img.size[0];
-        // Center of the rotated 40x40 clip frame at (50, 50) is filled white.
-        assert_eq!(img.pixels[50 * w + 50].a(), 255, "center inside rotated ClipsDescendants should be opaque");
-        // Point at (5, 5) is inside the oversized child frame but outside the rotated clip frame -> must be clipped!
-        assert_eq!(img.pixels[5 * w + 5].a(), 0, "outside rotated ClipsDescendants inside CanvasGroup must be clipped");
+        assert_eq!(img.pixels[50 * w + 50].a(), 255, "inside the turned frame");
+        // Its child is larger: only a CanvasGroup clips when turned.
+        assert_eq!(img.pixels[10 * w + 50].a(), 255, "beside the turned frame, inside its child");
     }
 
     #[test]

@@ -27,6 +27,10 @@ pub mod flag {
     /// Awake but held still this tick: the environmental throttle skips its
     /// 60 Hz frame (throttle.rs). Not solved, no contacts of its own, no sleep step.
     pub const FROZEN: u8 = 32;
+    /// A `FROZEN` body of the other side of the local preview that this side's bodies
+    /// touch or are joined to (`StudioSolver::mark_guests`): solved with its own mass,
+    /// so that it gives way as it will on its own side, but moved there alone.
+    pub const GUEST: u8 = 64;
 }
 
 /// Studio's f32 3×3 rotation, row-major as a CoordinateFrame keeps it (STEP §4.2 [L2]),
@@ -267,6 +271,22 @@ struct MassInput {
 }
 
 impl BodySet {
+    /// Whether the slot takes part in this tick's solve: its own bodies and the guests.
+    #[inline]
+    pub fn in_solve(&self, s: u32) -> bool {
+        s != NONE && {
+            let f = self.flags[s as usize];
+            f & flag::DYNAMIC != 0 && f & (flag::AWAKE | flag::GUEST) != 0
+        }
+    }
+
+    /// Whether this tick's solve moves the slot (a guest it only reads).
+    #[inline]
+    pub fn moves(&self, s: u32) -> bool {
+        const OWN: u8 = flag::DYNAMIC | flag::AWAKE;
+        s != NONE && self.flags[s as usize] & OWN == OWN
+    }
+
     pub fn len(&self) -> usize {
         self.handle.len()
     }

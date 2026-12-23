@@ -779,7 +779,8 @@ local function resolved(label)
         local at = uis:GetImageForKeyCode(k)
         if at ~= "" then return "", Content.fromUri(at) end
         local name = uis:GetStringForKeyCode(k)
-        names[#names + 1] = if name ~= "" then name else k.Name
+        -- (Space's string is a blank, which nobody could read: an estimate.)
+        names[#names + 1] = if string.find(name, "%S") then name else k.Name
     end
     if b.DisplayName ~= "" then return b.DisplayName, Content.none end
     return table.concat(names, " + "), Content.none
@@ -792,13 +793,14 @@ local shown_label = {}
 local function step_labels()
     for l in tracked.InputActionLabel do
         local text, image = resolved(l)
-        local uri = image.Uri or ""
         local old = shown_label[l]
-        if not old or old.text ~= text or old.uri ~= uri then
-            shown_label[l] = { text = text, uri = uri }
+        if not old or old.text ~= text or old.image ~= image then
+            shown_label[l] = { text = text, image = image }
             -- (storing it tells of the change)
             if not old or old.text ~= text then __rs_set_raw(l, "ResolvedText", text) end
-            if not old or old.uri ~= uri then __rs_set_raw(l, "ResolvedImageContent", image) end
+            if not old or old.image ~= image then
+                __rs_set_raw(l, "ResolvedImageContent", Content.fromUri(G.drawn_uri(l, "ResolvedImageContent", image)))
+            end
         end
     end
 end

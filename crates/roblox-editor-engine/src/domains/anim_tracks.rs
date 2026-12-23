@@ -52,7 +52,6 @@ fn root_motion_key() -> JointName {
         *ROOT_PART_USTR.get_or_init(|| ustr("HumanoidRootPart")),
     )
 }
-#[cfg(target_arch = "wasm32")]
 static CFRAME_KEY: OnceLock<Ustr> = OnceLock::new();
 
 static CAM_POS_SET: AtomicBool = AtomicBool::new(false);
@@ -60,8 +59,8 @@ static CAM_POS_X: AtomicU32 = AtomicU32::new(0);
 static CAM_POS_Y: AtomicU32 = AtomicU32::new(0);
 static CAM_POS_Z: AtomicU32 = AtomicU32::new(0);
 
-/// Updates the current camera position so distant animated rigs can reduce
-/// keyframe evaluation frequency on `wasm32`.
+/// Updates the current camera position, from which a client's Animators are
+/// throttled (`Throttle`).
 pub fn set_camera_pos(pos: Vec3) {
     CAM_POS_X.store(pos.x.to_bits(), Ordering::Relaxed);
     CAM_POS_Y.store(pos.y.to_bits(), Ordering::Relaxed);
@@ -69,7 +68,6 @@ pub fn set_camera_pos(pos: Vec3) {
     CAM_POS_SET.store(true, Ordering::Relaxed);
 }
 
-#[cfg(target_arch = "wasm32")]
 fn camera_pos() -> Option<Vec3> {
     if !CAM_POS_SET.load(Ordering::Relaxed) {
         return None;
@@ -261,6 +259,8 @@ pub struct Tracks {
     order: Vec<Ref>,
     activation_count: u64,
     all: rustc_hash::FxHashMap<Ref, Track>,
+    /// The joint last found in each stepped rig (`joint_of`).
+    joint_in: rustc_hash::FxHashMap<Ref, Ref>,
     seqs: rustc_hash::FxHashMap<String, Rc<Seq>>,
     /// Shared per numeric ID by all active, idle and graph tracks awaiting a host response.
     preview_waits: rustc_hash::FxHashMap<u64, roblox_editor_core::studio_vfs::PreviewWait>,
@@ -281,8 +281,10 @@ pub struct Tracks {
     prev_transforms: rustc_hash::FxHashMap<Ref, (Xform, Xform, f64)>,
     /// Last evaluated `(RootMotion, RootMotionWeight)` per `Animator` instance.
     root_motion: rustc_hash::FxHashMap<Ref, (Xform, f32)>,
-    #[cfg(target_arch = "wasm32")]
+    /// Rigs evaluated at least once, which may be throttled.
     posed_once: FxHashSet<Ref>,
+    /// Animators the last step left at their previous pose.
+    throttled: FxHashSet<Ref>,
     steps: u64,
     /// The step `load_ms` is for, and the time spent loading clips in it.
     load_step: u64,
@@ -2534,12 +2536,93 @@ fn under_world_root(d: &roblox_editor_core::doc::Document, r: Ref) -> bool {
     false
 }
 
-/// Whether `rig` holds a joint an Animator poses (a Motor6D or another
-/// JointInstance, a Bone, an AnimationConstraint).
-fn has_joint(d: &roblox_editor_core::doc::Document, rig: Ref) -> bool {
-    d.dom.descendants_of(rig).any(|i| {
-        matches!(i.class.as_str(), "Bone" | "AnimationConstraint") || roblox_editor_core::doc::is_a(i.class.as_str(), "JointInstance")
-    })
+fn is_joint(class: &str) -> bool {
+    matches!(class, "Bone" | "AnimationConstraint") || roblox_editor_core::doc::is_a(class, "JointInstance")
+}
+
+/// A joint of `rig` that an Animator poses (a Motor6D or another
+/// JointInstance, a Bone, an AnimationConstraint): `known`, the one found
+/// before, while the rig still holds it.
+fn joint_of(d: &roblox_editor_core::doc::Document, rig: Ref, known: Option<Ref>) -> Option<Ref> {
+    known
+        .filter(|&j| d.dom.get_by_ref(j).is_some() && d.is_ancestor(rig, j))
+        .or_else(|| d.dom.descendants_of(rig).find(|i| is_joint(i.class.as_str())).map(|i| i.referent()))
+}
+
+/// A client's Animator throttling: "animations on remotely-simulated Model
+/// instances will begin to throttle"
+/// (create.roblox.com/docs/reference/engine/classes/Workspace#ClientAnimatorThrottling).
+/// Roblox weighs visibility, frame rate and the number of animations and
+/// publishes no figures; here a character far from the camera is evaluated
+/// every third or sixth step (`mech::ANIM_THROTTLE`, estimates).
+struct Throttle {
+    camera: Vec3,
+    step: u64,
+    own: Option<Ref>,
+}
+
+impl Throttle {
+    /// None where nothing is throttled: on the server, without a camera, with
+    /// ClientAnimatorThrottling Disabled, and with Default outside the
+    /// browser's single worker, which has the time to evaluate every rig.
+    fn of(lua: &Lua) -> mlua::Result<Option<Throttle>> {
+        let w = world(lua)?;
+        if w.side != Side::Client {
+            return Ok(None);
+        }
+        let d = w.d();
+        let root = d.dom.root_ref();
+        let mode = d.find_child(root, "Workspace").and_then(|ws| match d.prop(ws, "ClientAnimatorThrottling") {
+            Some(Variant::Enum(e)) => Some(e.to_u32()),
+            _ => None,
+        });
+        let on = match mode {
+            Some(1) => false,
+            Some(2) => true,
+            _ => cfg!(target_arch = "wasm32"),
+        };
+        let Some(camera) = on.then(camera_pos).flatten() else { return Ok(None) };
+        let refp = |r: Ref, k: &str| match d.prop(r, k) {
+            Some(Variant::Ref(v)) if v.is_some() => Some(v),
+            _ => None,
+        };
+        let own = d
+            .find_child(root, "Players")
+            .and_then(|p| refp(p, "LocalPlayer"))
+            .and_then(|p| refp(p, "Character"));
+        Ok(Some(Throttle { camera, step: tracks(lua).steps, own }))
+    }
+
+    /// Whether this step reuses the rig's pose (Animator.EvaluationThrottled).
+    fn skips(&self, lua: &Lua, rig: Ref, animator: Ref, root_part: Option<Ref>) -> mlua::Result<bool> {
+        if self.own == Some(rig) {
+            return Ok(false);
+        }
+        let w = world(lua)?;
+        let d = w.d();
+        let key = CFRAME_KEY.get_or_init(|| ustr("CFrame"));
+        let at = root_part.and_then(|p| d.dom.get_by_ref(p)).and_then(|i| match i.properties.get(key) {
+            Some(Variant::CFrame(c)) => Some(Vec3::new(c.position.x, c.position.y, c.position.z)),
+            _ => None,
+        });
+        let Some(away) = at.map(|p| p.distance_squared(self.camera)) else { return Ok(false) };
+        let stride = roblox_editor_core::mech::ANIM_THROTTLE
+            .iter()
+            .find(|(studs, _)| away > studs * studs)
+            .map_or(1, |(_, stride)| *stride);
+        if stride == 1 || matches!(d.prop(animator, "PreferLodEnabled"), Some(Variant::Bool(false))) {
+            return Ok(false);
+        }
+        use std::hash::{Hash, Hasher};
+        let mut h = rustc_hash::FxHasher::default();
+        rig.hash(&mut h);
+        Ok(self.step.wrapping_add(h.finish()) % stride != 0)
+    }
+}
+
+/// Animator.EvaluationThrottled: the last step reused this Animator's pose.
+pub fn throttled(lua: &Lua, animator: Ref) -> bool {
+    lua.app_data_ref::<Tracks>().is_some_and(|t| t.throttled.contains(&animator))
 }
 
 fn step_filtered(lua: &Lua, only_owner: Option<Ref>, dt: f64) -> mlua::Result<()> {
@@ -2561,6 +2644,7 @@ fn step_filtered(lua: &Lua, only_owner: Option<Ref>, dt: f64) -> mlua::Result<()
                 };
                 t.all.retain(|r, _| alive.contains(r));
                 t.order = alive;
+                t.joint_in.clear();
             }
         }
         if dt > 0.0 {
@@ -2621,9 +2705,16 @@ fn step_filtered(lua: &Lua, only_owner: Option<Ref>, dt: f64) -> mlua::Result<()
                     // stay at 0 with no weight, REE animation_stepping
                     // "workspace no joints ... moved false ... weight 0")
                     let on = owner.is_none() || {
+                        let known = tracks(lua).joint_in.get(&rig).copied();
                         let w = world(lua)?;
                         let d = w.d();
-                        under_world_root(d, owner) && (rig.is_none() || has_joint(d, rig))
+                        under_world_root(d, owner) && (rig.is_none() || {
+                            let joint = joint_of(d, rig, known);
+                            if let Some(j) = joint.filter(|_| joint != known) {
+                                tracks(lua).joint_in.insert(rig, j);
+                            }
+                            joint.is_some()
+                        })
                     };
                     in_world.insert(owner, on);
                     on
@@ -2675,12 +2766,16 @@ fn step_filtered(lua: &Lua, only_owner: Option<Ref>, dt: f64) -> mlua::Result<()
     }
     let (retarget, legacy) = if by_rig.is_empty() { (false, false) } else { animation_settings(lua)? };
     rigs.reserve(by_rig.len());
-    #[cfg(target_arch = "wasm32")]
-    let (cam_pos, step_num) = if only_owner.is_none() {
-        (camera_pos(), tracks(lua).steps)
-    } else {
-        (None, 0)
-    };
+    {
+        let mut t = tracks(lua);
+        match only_owner {
+            Some(owner) => {
+                t.throttled.remove(&owner);
+            }
+            None => t.throttled.clear(),
+        }
+    }
+    let throttle = if only_owner.is_none() && !by_rig.is_empty() { Throttle::of(lua)? } else { None };
     for (rig, list) in &mut by_rig {
         let cached = {
             let t = tracks(lua);
@@ -2699,47 +2794,15 @@ fn step_filtered(lua: &Lua, only_owner: Option<Ref>, dt: f64) -> mlua::Result<()
                 out
             }
         };
-        #[cfg(target_arch = "wasm32")]
-        {
-            if let (Some(cam), Some(rp)) = (cam_pos, root_part) {
-                let already_posed = tracks(lua).posed_once.contains(rig);
-                if already_posed {
-                    let dist_sq = {
-                        let w = world(lua)?;
-                        let d = w.d();
-                        let cf_key = *CFRAME_KEY.get_or_init(|| ustr("CFrame"));
-                        d.dom.get_by_ref(rp).and_then(|i| match i.properties.get(&cf_key) {
-                            Some(Variant::CFrame(cf)) => {
-                                let p = Vec3::new(cf.position.x, cf.position.y, cf.position.z);
-                                Some(p.distance_squared(cam))
-                            }
-                            _ => None,
-                        })
-                    };
-                    if let Some(d2) = dist_sq {
-                        let stride: u64 = if d2 > 220.0 * 220.0 {
-                            6
-                        } else if d2 > 100.0 * 100.0 {
-                            3
-                        } else {
-                            1
-                        };
-                        if stride > 1 {
-                            use std::hash::{Hash, Hasher};
-                            let mut h = rustc_hash::FxHasher::default();
-                            rig.hash(&mut h);
-                            if (step_num.wrapping_add(h.finish())) % stride != 0 {
-                                continue;
-                            }
-                        }
-                    }
-                } else {
-                    tracks(lua).posed_once.insert(*rig);
+        if let Some(throttle) = &throttle {
+            let owner = list.first().and_then(|r| tracks(lua).all.get(r).map(|s| s.owner));
+            if let Some(owner) = owner {
+                if !tracks(lua).posed_once.insert(*rig) && throttle.skips(lua, *rig, owner, root_part)? {
+                    tracks(lua).throttled.insert(owner);
+                    continue;
                 }
             }
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        let _ = root_part;
         let tracks_start = pose_tracks.len();
         {
             let t = tracks(lua);
@@ -2921,7 +2984,6 @@ fn step_filtered(lua: &Lua, only_owner: Option<Ref>, dt: f64) -> mlua::Result<()
             t.animated.remove(r);
             t.char_rigs.remove(r);
             t.retain_retargeters(|rig| rig != *r);
-            #[cfg(target_arch = "wasm32")]
             t.posed_once.remove(r);
             false
         });
@@ -3499,6 +3561,7 @@ pub(super) fn test_clock_snapshot(lua: &Lua, animator: Value) -> mlua::Result<ml
         frame: 0,
         instances: Default::default(),
         animation: vec![],
+        ik: vec![],
     };
     frame.instances.insert(
         me_ref(&animator).unwrap(),

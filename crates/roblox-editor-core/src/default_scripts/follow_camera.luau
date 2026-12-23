@@ -74,6 +74,7 @@ local function followRoot(cam, root, character, dt)
 end
 
 local function installFollowCamera(player, inputService, runService)
+	installGamepadControls(inputService)
 	local dragging = false
 	local firstPerson = false
 	local unlockedZoom
@@ -118,6 +119,8 @@ local function installFollowCamera(player, inputService, runService)
 		local root = ch and (ch:FindFirstChild("HumanoidRootPart") or ch.PrimaryPart or ch:FindFirstChild("Torso") or ch:FindFirstChild("UpperTorso"))
 		local active = root and cam and cam.CameraType == Enum.CameraType.Custom
 		if active then
+			camYaw -= math.rad(padLookX * stickDegreesPerSecond) * dt
+			camPitch = math.clamp(camPitch - math.rad(padLookY * stickDegreesPerSecond * verticalScale) * dt, -pitchLimit, pitchLimit)
 			camDist = math.clamp(camDist, player.CameraMinZoomDistance, player.CameraMaxZoomDistance)
 			if player.CameraMode == Enum.CameraMode.LockFirstPerson then
 				unlockedZoom = unlockedZoom or camDist

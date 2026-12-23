@@ -27,3 +27,5 @@ bytecode in a `Source` corrupts the process's memory. It now fails to load
 as a syntax error does. Bytecode the engine made or ships itself is loaded
 with `ChunkMode::Binary`. Keep this when updating mlua
 (`runtime::tests::a_source_holding_bytecode_does_not_load`).
+`../mlua-sys/src/luau/compat.rs` puts the script's name before that error,
+as `luau_load` does with its own.

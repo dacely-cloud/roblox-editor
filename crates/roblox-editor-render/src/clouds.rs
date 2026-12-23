@@ -521,7 +521,7 @@ impl CloudsGpu {
             adv_ok,
             detail_ok,
             noise_ok,
-            last_tex_retry: (!all_ok).then(roblox_editor_core::sim_clock::now),
+            last_tex_retry: (!all_ok).then(roblox_editor_core::sim_clock::scenery_now),
             work_format,
             bsm,
             cover_tex,
@@ -538,8 +538,8 @@ impl CloudsGpu {
             comp_pipe,
             sized: None,
             bsm_key: None,
-            started: roblox_editor_core::sim_clock::now(),
-            last: roblox_editor_core::sim_clock::now(),
+            started: roblox_editor_core::sim_clock::scenery_now(),
+            last: roblox_editor_core::sim_clock::scenery_now(),
             offset: Vec3::ZERO,
             readback: 0,
             mapped: Default::default(),
@@ -692,7 +692,7 @@ impl CloudsGpu {
         sun_y: f32,
         full: [u32; 2],
     ) {
-        let now = roblox_editor_core::sim_clock::now();
+        let now = roblox_editor_core::sim_clock::scenery_now();
         let dt = now.duration_since(self.last).as_secs_f32().min(1.0);
         self.last = now;
         self.retry_missing_textures(device, queue, now);
@@ -701,7 +701,7 @@ impl CloudsGpu {
         let time = std::env::var("ROBLOX_EDITOR_CLOUDS_TIME")
             .ok()
             .and_then(|s| s.parse::<f32>().ok())
-            .unwrap_or_else(|| roblox_editor_core::sim_clock::since(self.started).as_secs_f32());
+            .unwrap_or_else(|| roblox_editor_core::sim_clock::scenery_since(self.started).as_secs_f32());
         let wind = if look.wind.length() > WIND_MAX { look.wind.normalize() * WIND_MAX } else { look.wind };
         // fmodf: the sign follows the dividend.
         self.offset.x = (self.offset.x - WIND_KM * wind.x * dt) % WIND_WRAP;

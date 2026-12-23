@@ -24,6 +24,7 @@ pub mod play_control;
 mod play_worker;
 #[cfg(not(target_arch = "wasm32"))]
 mod gamepad;
+mod pad_menu;
 mod virtual_pad;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod player_app;

@@ -685,7 +685,7 @@ impl Guest {
             rt.bind_globals()
                 .and_then(|_| roblox_editor_engine::runtime::domains::services::wrap_post_bind(&rt.lua))
                 .map_err(|e| roblox_editor_engine::runtime::describe_error(&e))?;
-            replicate::note_server_humanoids(rt, &map.c2s.keys().copied().collect::<Vec<_>>());
+            replicate::note_from_server(rt, &map.c2s.keys().copied().collect::<Vec<_>>());
             Ok::<_, String>(())
         })
         .ok_or("missing Play client")??;

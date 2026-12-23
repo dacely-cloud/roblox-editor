@@ -42,6 +42,8 @@ pub const METHODS: &[(&str, &str)] = &[
     ("SetFingerTip", "DigitsRigDescription"),
     ("SetJoint", "DigitsRigDescription"),
     ("GetAccessoryType", "AvatarEditorService"),
+    ("GetStaticFacialPose", "FaceControls"),
+    ("SetStaticFacialPose", "FaceControls"),
 ];
 pub const EVENTS: &[(&str, &str)] = &[
     ("PromptAllowInventoryReadAccessCompleted", "AvatarEditorService"),
@@ -143,6 +145,9 @@ pub fn call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> Option<mlua:
         if let Some(r) = rig::call(lua, &class, name, this, args) {
             return Some(r);
         }
+    }
+    if matches!(name, "GetStaticFacialPose" | "SetStaticFacialPose") {
+        return Some(face::static_pose(lua, this, name == "SetStaticFacialPose", args));
     }
     None
 }
@@ -620,6 +625,31 @@ print("scale-pass")
         }
         let out = rt.leave().output;
         assert!(out.iter().any(|(_, t)| t.contains("scale-pass")), "{out:?}");
+    }
+
+    /// FaceControls' static pose: a plugin reads, copies and sets it, a game
+    /// script lacks the capability (API dump: PluginOrOpenCloud).
+    #[test]
+    fn static_facial_pose_is_the_plugins() {
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(Document::new_place(), RunMode::Run));
+        rt.bind_globals().unwrap();
+        let src = r#"
+local a, b = Instance.new("FaceControls"), Instance.new("FaceControls")
+a.JawDrop, a.LeftEyeClosed, b.Pucker = 0.5, 1, 0.25
+local pose = a:GetStaticFacialPose()
+assert(pose ~= a and pose.Parent == nil and pose:IsA("FaceControls"))
+assert(pose.JawDrop == 0.5 and pose.LeftEyeClosed == 1)
+a.JawDrop = 0
+assert(pose.JawDrop == 0.5, "a copy")
+b:SetStaticFacialPose(pose)
+assert(b.JawDrop == 0.5 and b.LeftEyeClosed == 1 and b.Pucker == 0)
+assert(not pcall(function() b:SetStaticFacialPose(Instance.new("Folder")) end))
+assert(not pcall(function() (b :: any):SetStaticFacialPose() end))
+"#;
+        let out = rt.lua.load(src).exec();
+        assert!(out.is_err_and(|e| e.to_string().contains("PluginOrOpenCloud")), "a game script is refused");
+        crate::runtime::security::with_main_identity(&rt.lua, crate::runtime::security::PLUGIN_IDENT, || rt.lua.load(src).exec()).unwrap();
     }
 
     /// OutfitChanged fires once per apply on each body part a removed Shirt /

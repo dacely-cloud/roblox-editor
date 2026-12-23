@@ -14,6 +14,8 @@ use std::sync::{Arc, LazyLock, Mutex};
 
 const FAMILIES: &str = "rbxasset://fonts/families/";
 const SCHEME: &str = "openfont://";
+/// The icons of the player's own interface, compiled in.
+const ICONS: &str = "openfont://icons";
 
 struct Face {
     weight: u32,
@@ -54,6 +56,9 @@ static TABLE: LazyLock<Table> = LazyLock::new(|| {
 
 /// Whether text in this Roblox family file is drawn with an open font instead.
 pub fn stands_in(family: &str) -> bool {
+    if family == crate::ti::CORE_ICONS {
+        return true;
+    }
     let drawn = crate::font_enum::drawn_family(family);
     let name = drawn.strip_prefix(FAMILIES).and_then(|file| file.strip_suffix(".json"));
     name.is_some_and(|name| TABLE.families.contains_key(name))
@@ -62,6 +67,9 @@ pub fn stands_in(family: &str) -> bool {
 /// The nearest open face that is here for a Roblox family file, as an ID for
 /// [`bytes`]. The nearest of all is asked of the host when it isn't here yet.
 pub(crate) fn face(family: &str, weight: u32, italic: bool) -> Option<String> {
+    if family == crate::ti::CORE_ICONS {
+        return Some(ICONS.to_string());
+    }
     let family = family.strip_prefix(FAMILIES)?.strip_suffix(".json")?;
     let mut order = TABLE.families.get(family)?.clone();
     order.sort_by_key(|&row| {
@@ -80,6 +88,9 @@ pub(crate) fn face(family: &str, weight: u32, italic: bool) -> Option<String> {
 
 /// The font file of an ID [`face`] returned, with Roblox's line metrics.
 pub(crate) fn bytes(id: &str) -> Option<Arc<Vec<u8>>> {
+    if id == ICONS {
+        return Some(crate::ti::outline_font());
+    }
     let face = TABLE.faces.get(id.strip_prefix(SCHEME)?.parse::<usize>().ok()?)?;
     let bytes = studio_vfs::cached_rbx_asset(face.asset)?;
     Some(match face.metrics {
@@ -169,6 +180,7 @@ mod tests {
             assert!(TABLE.families.contains_key(name), "Enum.Font {value}: {name}");
             assert!(stands_in(&font.family), "{}", font.family);
         }
+        assert!(stands_in(crate::ti::CORE_ICONS));
         assert!(!stands_in("rbxasset://fonts/families/NoSuchFont.json"));
         assert_eq!(TABLE.faces.len(), rows(include_str!("../../../assets/fonts/faces.tsv")).count());
     }

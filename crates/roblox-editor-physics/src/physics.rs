@@ -1787,6 +1787,12 @@ pub struct Physics {
     /// Rigid joints: joint → (Part0, Part1), and part → its joints.
     joints: HashMap<Ref, (Ref, Ref)>,
     adj: HashMap<Ref, Vec<Ref>>,
+    /// The attachments of `joints` that hold their parts by attachments
+    /// (RigidConstraint, AnimationConstraint) → those joints: an attachment
+    /// that moves is their C0 or C1 changing.
+    joints_at: HashMap<Ref, Vec<Ref>>,
+    /// Those joints → the attachments they are listed under in `joints_at`.
+    joint_atts: HashMap<Ref, [Option<Ref>; 2]>,
     collector: Collector,
     preview_clock_enabled: bool,
     preview_clock: (f32, u64, u64),
@@ -2263,6 +2269,8 @@ impl Physics {
             touch_pending: Vec::new(),
             joints: HashMap::default(),
             adj: HashMap::default(),
+            joints_at: HashMap::default(),
+            joint_atts: HashMap::default(),
             collector: Collector::default(),
             preview_clock_enabled: false,
             preview_clock: Default::default(),
@@ -2624,6 +2632,8 @@ impl Physics {
             touch_pending: Vec::new(),
             joints: HashMap::default(),
             adj: HashMap::default(),
+            joints_at: HashMap::default(),
+            joint_atts: HashMap::default(),
             collector: Collector::default(),
             preview_clock_enabled: false,
             preview_clock: Default::default(),
@@ -2826,6 +2836,8 @@ impl Physics {
         self.by_collider.clear();
         self.joints.clear();
         self.adj.clear();
+        self.joints_at.clear();
+        self.joint_atts.clear();
         self.movers.clear();
         self.ropes.clear();
         self.joint_cons.clear();
@@ -2942,6 +2954,14 @@ impl Physics {
                 }
                 touched.push(p);
             }
+            for att in self.joint_atts.remove(&j).into_iter().flatten().flatten() {
+                if let Some(list) = self.joints_at.get_mut(&att) {
+                    list.retain(|x| *x != j);
+                    if list.is_empty() {
+                        self.joints_at.remove(&att);
+                    }
+                }
+            }
         }
         let class = doc.class_of(j);
         // Only a kinematic AnimationConstraint (IsKinematic == true; Studio default is false)
@@ -2969,11 +2989,23 @@ impl Physics {
                     self.joints.insert(j, (a, b));
                     self.adj.entry(a).or_default().push(j);
                     self.adj.entry(b).or_default().push(j);
+                    if class.is_some_and(|c| matches!(c.as_str(), "RigidConstraint" | "AnimationConstraint")) {
+                        let atts = [ref_prop(doc, j, "Attachment0"), ref_prop(doc, j, "Attachment1")];
+                        for att in atts.into_iter().flatten() {
+                            self.joints_at.entry(att).or_default().push(j);
+                        }
+                        self.joint_atts.insert(j, atts);
+                    }
                     touched.extend([a, b]);
                 }
             }
         }
         touched
+    }
+
+    /// The rigid joints that hold their parts by the attachment `att`.
+    pub fn rigid_joints_at(&self, att: Ref) -> &[Ref] {
+        self.joints_at.get(&att).map_or(&[], Vec::as_slice)
     }
 
     fn neighbours(&self, r: Ref) -> impl Iterator<Item = Ref> + '_ {
@@ -3032,6 +3064,12 @@ impl Physics {
         doc.class_of(r).is_some_and(|c| c == "Terrain") && doc.is_ancestor(ws, r)
     }
 
+    /// Where a part stands among the others: its serial (the document's order at
+    /// load, then the order parts came in), the same on every run of a place.
+    pub(super) fn part_order(&self, r: Ref) -> (u64, u128) {
+        (self.studio.as_ref().and_then(|sv| sv.part_serial(r)).unwrap_or(u64::MAX), rbx_dom_weak::ref_order(r))
+    }
+
     /// Rebuilds the assemblies around `seeds`: everything welded to them and
     /// everything that shared an assembly with them. `ends`: the seeds that
     /// are only there as ends of a joint that changed.
@@ -3039,11 +3077,7 @@ impl Physics {
         // 1. Close over welds and old assemblies.
         let b1 = roblox_editor_core::bench::scope("pb_close");
         let mut all: HashSet<Ref> = HashSet::default();
-        // (Sets are walked in ref order: with ROBLOX_EDITOR_DETERMINISTIC refs follow
-        // creation order, and rapier's arena indices — the solver's body and contact
-        // order — come out the same on every run.)
         let mut stack: Vec<Ref> = seeds.iter().copied().collect();
-        stack.sort_unstable_by_key(|r| rbx_dom_weak::ref_order(*r));
         // Each old assembly's parts go on the stack once, not once per part
         // reached (a 300-part welded model pushed 90 000 refs).
         let mut asms_seen: HashSet<u32> = HashSet::default();
@@ -3088,8 +3122,11 @@ impl Physics {
         let b2 = roblox_editor_core::bench::scope("pb_drop");
         // 2. Drop what's there now (remembering dynamic bodies' velocity so
         //    rebuilding an assembly, e.g. adding a Weld, preserves motion).
+        // Parts are taken in their serials' order: rapier's arena indices, the
+        // solver's body and contact order, follow it. In the order of the
+        // random refs the same place went another way on every run.
         let mut all: Vec<Ref> = all.into_iter().filter(|r| !support.contains(r)).collect();
-        all.sort_unstable_by_key(|r| rbx_dom_weak::ref_order(*r));
+        all.sort_by_cached_key(|r| self.part_order(*r));
         let mut prev_vel: HashMap<Ref, (Vec3, Vec3)> = HashMap::default();
         for r in &all {
             if let Some(b) = self.body_of(*r).and_then(|h| self.world.bodies.get(h)) {
@@ -3186,8 +3223,7 @@ impl Physics {
         if info.len() >= 128 {
             done.reserve(info.len());
         }
-        let mut keys: Vec<Ref> = info.keys().copied().collect();
-        keys.sort_unstable_by_key(|r| rbx_dom_weak::ref_order(*r));
+        let keys: Vec<Ref> = all.iter().filter(|r| info.contains_key(r)).copied().collect();
         let mut group = Vec::new();
         let mut stack = Vec::new();
         for start in keys {
@@ -3217,7 +3253,7 @@ impl Physics {
                 group.push(r);
                 stack.extend(self.neighbours(r));
             }
-            group.sort_unstable_by_key(|r| rbx_dom_weak::ref_order(*r));
+            group.sort_by_cached_key(|r| self.part_order(*r));
             // Held by a kept fixed part, or welded to Terrain: fixed. (A
             // neighbour being rebuilt is no Terrain.)
             let held = held
@@ -3776,6 +3812,8 @@ impl Physics {
         }
         let mut seeds: HashSet<Ref> = std::mem::take(&mut self.queued);
         let mut ends: HashSet<Ref> = HashSet::default();
+        // The seeds in the journal's order, for the serials of new parts.
+        let mut came: Vec<Ref> = Vec::new();
         let mut moved: Vec<Ref> = Vec::new();
         let cframe = ustr("CFrame");
         let structural = |n: &str| {
@@ -3825,6 +3863,8 @@ impl Physics {
                     if name == cframe {
                         if self.parts.contains_key(&r) {
                             moved.push(r);
+                        } else {
+                            joint_moved.extend(self.rigid_joints_at(r));
                         }
                         continue;
                     }
@@ -3877,8 +3917,8 @@ impl Physics {
                             || doc.class_of(d).is_some_and(|c| is_rigid_joint(&c))
                         {
                             ends.extend(self.read_joint(doc, ws, d));
-                        } else {
-                            seeds.insert(d);
+                        } else if seeds.insert(d) {
+                            came.push(d);
                         }
                     }
                 }
@@ -3932,6 +3972,9 @@ impl Physics {
             self.parts.contains_key(r)
                 || doc.class_of(*r).is_some_and(|c| doc::is_a(&c, "BasePart"))
         });
+        if let Some(sv) = self.studio.as_mut() {
+            sv.number_parts(came.into_iter().filter(|r| seeds.contains(r)));
+        }
         if !seeds.is_empty() {
             let _p = roblox_editor_core::bench::scope("ps_build");
             roblox_editor_core::bench::add("ps_seeds", 0.0, seeds.len() as u64);
@@ -4076,6 +4119,11 @@ impl Physics {
         if let Some(b) = self.world.bodies.get_mut(body) {
             b.recompute_mass_properties_from_colliders(&self.world.colliders);
             b.wake_up(true);
+        }
+        // (the solver's own sleep: rapier's wake alone is undone, and an
+        // assembly asleep publishes no poses)
+        if let Some(sv) = &mut self.studio {
+            sv.property_wake(body);
         }
         {
             let (mut lo, mut hi) = (
@@ -6447,7 +6495,6 @@ impl Physics {
             std::mem::swap(&mut sv.ticks, &mut self.preview_clock.2);
         }
         sv.preview_client = Some(client);
-        sv.preview_other_ticks = self.preview_clock.2;
         sv.preview_owned.clear();
         sv.preview_owned.extend(self.link.proxy_bodies());
         for a in self.asms.values() {
@@ -10520,33 +10567,151 @@ mod tests {
         }
     }
 
+    /// A server's plank on a hinge at `at`, 10 studs off its axle. Its part.
+    fn hinged_plank(doc: &mut Document, at: Vec3) -> Ref {
+        let ws = doc.workspace().unwrap();
+        let sized = |n: &str, at: Vec3, s: Vector3, anchored| part(n, at, anchored).with_property("Size", s);
+        let plank = doc.dom.insert(ws, sized("Plank", at, Vector3::new(24.0, 1.0, 6.0), false));
+        let axle = doc.dom.insert(ws, sized("Axle", at + Vec3::Z * 10.0, Vector3::new(1.0, 1.0, 1.0), true));
+        let turn = |z: f32| CFrame::new(Vector3::new(0.0, 0.0, z), rbx_dom_weak::types::Matrix3::new(Vector3::new(0.0, 0.0, 1.0), Vector3::new(0.0, 1.0, 0.0), Vector3::new(-1.0, 0.0, 0.0)));
+        let a = doc.dom.insert(axle, InstanceBuilder::new("Attachment").with_property("CFrame", turn(0.0)));
+        let b = doc.dom.insert(plank, InstanceBuilder::new("Attachment").with_property("CFrame", turn(10.0)));
+        doc.dom.insert(axle, InstanceBuilder::new("HingeConstraint").with_property("Attachment0", a).with_property("Attachment1", b));
+        doc.mark_tree(plank);
+        doc.mark_tree(axle);
+        plank
+    }
+
+    /// The most speed `mine`'s body gets over 4 s of local Play beyond what
+    /// falling from the highest point it was at gives (a post pushed free of
+    /// the plank falls over, at up to 26 studs/s; that is no throw).
+    fn thrown(p: &mut Physics, doc: &mut Document, mine: Ref, own: &[Ref]) -> f32 {
+        let (mut high, mut most) = (f32::MIN, 0.0f32);
+        for _ in 0..240 {
+            preview_frame(p, doc, |r| own.contains(&r));
+            let b = &p.world.bodies[p.body_of(mine).unwrap()];
+            let y = b.center_of_mass().y;
+            high = high.max(y);
+            most = most.max(2.0 * b.kinetic_energy() / b.mass() - 2.0 * 196.2 * (high - y));
+        }
+        most.sqrt()
+    }
+
+    /// A player's post of two welded parts, and a server's hinged plank made
+    /// around it at load, before or after it in the document.
+    fn post_in_plank(x: f32, plank_first: bool) -> (Document, Ref, Ref) {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let sized = |n: &str, at: Vec3, s: Vector3, anchored| part(n, at, anchored).with_property("Size", s);
+        doc.dom.insert(ws, sized("Ground", Vec3::new(0.0, 19.5, 0.0), Vector3::new(200.0, 1.0, 200.0), true));
+        if plank_first {
+            hinged_plank(&mut doc, Vec3::Y * 24.0);
+        }
+        let mine = doc.dom.insert(ws, sized("Legs", Vec3::new(x, 21.95, 0.0), Vector3::new(2.0, 3.9, 1.0), false));
+        let torso = doc.dom.insert(ws, sized("Torso", Vec3::new(x, 24.9, 0.0), Vector3::new(2.0, 2.0, 1.0), false));
+        doc.dom.insert(mine, InstanceBuilder::new("WeldConstraint").with_property("Part0", mine).with_property("Part1", torso));
+        if !plank_first {
+            hinged_plank(&mut doc, Vec3::Y * 24.0);
+        }
+        (doc, mine, torso)
+    }
+
     /// A server's hinged plank made around a player's part lets it go gently.
     /// Before, each half met the other's part at the velocity it had itself
-    /// given it, and the part left at hundreds of studs/s.
+    /// given it, and the part left at hundreds of studs/s; and the sweep of
+    /// fast parts met the plank the part was already in and struck it away.
     #[test]
     fn a_plank_made_around_a_players_part_does_not_throw_it() {
-        for k in 0..12 {
+        for k in 0..72 {
+            let (mut doc, mine, torso) = post_in_plank(0.7 / 3.0 * (k / 2) as f32, k % 2 == 1);
+            let mut p = Physics::new(&mut doc);
+            let speed = thrown(&mut p, &mut doc, mine, &[mine, torso]);
+            assert!(speed < 5.0, "offset {k}: thrown at {speed} studs/s");
+        }
+        // Around a block that stands there already. The plank turns on its hinge
+        // as it comes free and shoves the block at up to 6.4 studs/s.
+        for k in 0..20 {
             let mut doc = Document::new_place();
             let ws = doc.workspace().unwrap();
             let sized = |n: &str, at: Vec3, s: Vector3, anchored| part(n, at, anchored).with_property("Size", s);
             doc.dom.insert(ws, sized("Ground", Vec3::new(0.0, 19.5, 0.0), Vector3::new(200.0, 1.0, 200.0), true));
-            let x = 0.7 * k as f32;
-            let mine = doc.dom.insert(ws, sized("Legs", Vec3::new(x, 21.95, 0.0), Vector3::new(2.0, 3.9, 1.0), false));
-            let torso = doc.dom.insert(ws, sized("Torso", Vec3::new(x, 24.9, 0.0), Vector3::new(2.0, 2.0, 1.0), false));
-            doc.dom.insert(mine, InstanceBuilder::new("WeldConstraint").with_property("Part0", mine).with_property("Part1", torso));
-            let plank = doc.dom.insert(ws, sized("Plank", Vec3::new(0.0, 24.0, 0.0), Vector3::new(24.0, 1.0, 6.0), false));
-            let axle = doc.dom.insert(ws, sized("Axle", Vec3::new(0.0, 24.0, 10.0), Vector3::new(1.0, 1.0, 1.0), true));
-            let turn = |z: f32| CFrame::new(Vector3::new(0.0, 0.0, z), rbx_dom_weak::types::Matrix3::new(Vector3::new(0.0, 0.0, 1.0), Vector3::new(0.0, 1.0, 0.0), Vector3::new(-1.0, 0.0, 0.0)));
-            let a = doc.dom.insert(axle, InstanceBuilder::new("Attachment").with_property("CFrame", turn(0.0)));
-            let b = doc.dom.insert(plank, InstanceBuilder::new("Attachment").with_property("CFrame", turn(10.0)));
-            doc.dom.insert(axle, InstanceBuilder::new("HingeConstraint").with_property("Attachment0", a).with_property("Attachment1", b));
+            let mine = doc.dom.insert(ws, sized("Block", Vec3::new(0.0, 22.0, 0.0), Vector3::new(4.0, 4.0, 4.0), false));
             let mut p = Physics::new(&mut doc);
-            let mut top = 0.0f32;
-            for _ in 0..240 {
-                preview_frame(&mut p, &mut doc, |r| r == mine || r == torso);
-                top = top.max(p.world.bodies[p.body_of(mine).unwrap()].linvel().length());
+            for _ in 0..30 {
+                preview_frame(&mut p, &mut doc, |r| r == mine);
             }
-            assert!(top < 5.0, "offset {k}: thrown at {top} studs/s");
+            hinged_plank(&mut doc, Vec3::new(0.13 * k as f32, 23.0, 0.07 * k as f32));
+            let speed = thrown(&mut p, &mut doc, mine, &[mine]);
+            assert!(speed < 10.0, "block, offset {k}: thrown at {speed} studs/s");
+        }
+    }
+
+    /// A loose plank the server makes in a player's block frees itself without
+    /// throwing it, as when one side simulates both. Before, each half took the
+    /// other's part for immovable, and the block was squeezed out between the
+    /// ground and the plank at up to 42 studs/s in 3 of these 20 places.
+    #[test]
+    fn a_loose_plank_made_in_a_players_block_does_not_throw_it() {
+        for k in 0..20 {
+            let mut doc = Document::new_place();
+            let ws = doc.workspace().unwrap();
+            let sized = |n: &str, at: Vec3, s: Vector3, anchored| part(n, at, anchored).with_property("Size", s);
+            doc.dom.insert(ws, sized("Ground", Vec3::new(0.0, 19.5, 0.0), Vector3::new(200.0, 1.0, 200.0), true));
+            let mine = doc.dom.insert(ws, sized("Block", Vec3::new(0.0, 22.0, 0.0), Vector3::new(4.0, 4.0, 4.0), false));
+            let mut p = Physics::new(&mut doc);
+            for _ in 0..30 {
+                preview_frame(&mut p, &mut doc, |r| r == mine);
+            }
+            let plank = doc.dom.insert(ws, sized("Plank", Vec3::new(0.13 * k as f32, 23.0, 0.07 * k as f32), Vector3::new(24.0, 1.0, 6.0), false));
+            doc.mark_tree(plank);
+            let speed = thrown(&mut p, &mut doc, mine, &[mine]);
+            assert!(speed < 1.0, "offset {k}: thrown at {speed} studs/s");
+        }
+    }
+
+    /// Floors of a tower that the server and the player own in turn stand on
+    /// each other. Before, it fell over within ten seconds.
+    #[test]
+    fn a_tower_of_alternating_owners_stands() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        doc.dom.insert(ws, part("Ground", Vec3::new(0.0, 19.5, 0.0), true).with_property("Size", Vector3::new(200.0, 1.0, 200.0)));
+        let at = |i: usize| Vec3::new(0.0, 21.0 + 2.0 * i as f32, 0.0);
+        let floors: Vec<Ref> = (0..8).map(|i| doc.dom.insert(ws, part("Floor", at(i), false).with_property("Size", Vector3::new(4.0, 2.0, 4.0)))).collect();
+        let mut p = Physics::new(&mut doc);
+        for _ in 0..600 {
+            preview_frame(&mut p, &mut doc, |r| floors.iter().position(|&f| f == r).is_some_and(|i| i % 2 == 1));
+        }
+        for (i, &f) in floors.iter().enumerate() {
+            let off = (gv(p.world.bodies[p.body_of(f).unwrap()].center_of_mass()) - at(i)).length();
+            assert!(off < 0.6, "floor {i} is {off} studs off");
+        }
+    }
+
+    /// The same place goes the same way every time. Before, bodies were made in
+    /// the order of their random refs, and which way a part was pushed out of
+    /// another changed from one run to the next.
+    #[test]
+    fn a_place_goes_the_same_way_every_time() {
+        let run_once = || {
+            let (mut doc, mine, torso) = post_in_plank(0.0, false);
+            let ws = doc.workspace().unwrap();
+            let mut p = Physics::new(&mut doc);
+            for _ in 0..20 {
+                preview_frame(&mut p, &mut doc, |r| r == mine || r == torso);
+            }
+            // Six made at once while it runs, into each other.
+            let model = doc.dom.insert(ws, InstanceBuilder::new("Model"));
+            let more: Vec<Ref> = (0..6).map(|i| doc.dom.insert(model, part("New", Vec3::new(30.0 + 0.5 * i as f32, 21.0 + 0.7 * i as f32, 0.3 * i as f32), false))).collect();
+            doc.mark_tree(model);
+            for _ in 0..120 {
+                preview_frame(&mut p, &mut doc, |r| r == mine || r == torso);
+            }
+            [mine, torso].iter().chain(&more).map(|r| pos_of(&doc, *r).to_array().map(f32::to_bits)).collect::<Vec<_>>()
+        };
+        let first = run_once();
+        for k in 0..8 {
+            assert_eq!(run_once(), first, "run {k}");
         }
     }
 
@@ -12252,6 +12417,98 @@ mod tests {
                 assert!((moved - drop).abs() < 0.2, "{class} {prop}: dropped {moved}");
             } else {
                 assert!(moved < drop, "{class} {prop}: raised {}", -moved);
+            }
+        }
+    }
+
+    /// So does a moved attachment: it is the constraint's own frame.
+    #[test]
+    fn a_moved_attachment_wakes_the_sleeping_assembly_it_holds() {
+        if crate::solver::kind() == crate::solver::SolverKind::Rapier {
+            return;
+        }
+        for class in ["RopeConstraint", "RodConstraint", "SpringConstraint", "BallSocketConstraint", "HingeConstraint", "PrismaticConstraint", "AlignPosition"] {
+            for (end, by) in [("Attachment0", -3.0f32), ("Attachment1", 3.0)] {
+                let mut doc = Document::new_place();
+                let ws = doc.workspace().unwrap();
+                let top = doc.dom.insert(ws, part("Top", Vec3::Y * 40.0, true));
+                let load = doc.dom.insert(ws, part("Load", Vec3::Y * 34.0, false));
+                // (those without a length hold the load clear of Top)
+                let at0 = if matches!(class, "RopeConstraint" | "RodConstraint" | "SpringConstraint") { 0.0f32 } else { -6.0 };
+                let frame = |y: f32| Variant::CFrame(CFrame::new(Vector3::new(0.0, y, 0.0), CFrame::identity().orientation));
+                let a0 = doc.dom.insert(top, InstanceBuilder::new("Attachment").with_property("CFrame", frame(at0)));
+                let a1 = doc.dom.insert(load, InstanceBuilder::new("Attachment"));
+                let mut b = InstanceBuilder::new(class).with_property("Attachment0", a0).with_property("Attachment1", a1);
+                b = match class {
+                    "RopeConstraint" | "RodConstraint" => b.with_property("Length", 6.0f32),
+                    "SpringConstraint" => {
+                        b.with_property("FreeLength", 6.0f32).with_property("Stiffness", 5000.0f32).with_property("Damping", 200.0f32)
+                    }
+                    // (its slide limited to nothing: held where Attachment0 is)
+                    "PrismaticConstraint" => b
+                        .with_property("LimitsEnabled", true)
+                        .with_property("LowerLimit", 0.0f32)
+                        .with_property("UpperLimit", 0.0f32),
+                    // (Attachment0 is the end it pulls to Attachment1)
+                    "AlignPosition" => b
+                        .with_property("Attachment0", a1)
+                        .with_property("Attachment1", a0)
+                        .with_property("RigidityEnabled", true),
+                    _ => b,
+                };
+                doc.dom.insert(top, b);
+                let mut p = Physics::new(&mut doc);
+                assert!(run_to_sleep(&mut p, &mut doc, load), "{class}: the load settles");
+                let y0 = pos_of(&doc, load).y;
+                let (att, y) = if end == "Attachment0" { (a0, at0 + by) } else { (a1, by) };
+                doc.set_prop_live(att, ustr("CFrame"), frame(y));
+                run(&mut p, &mut doc, 240);
+                let moved = pos_of(&doc, load).y - y0;
+                assert!((moved + 3.0).abs() < 0.3, "{class} {end}: moved {moved}");
+            }
+        }
+    }
+
+    /// A joint's C0 or C1, or the attachment that is one (RigidConstraint,
+    /// kinematic AnimationConstraint), moves: the parts of a sleeping assembly
+    /// take their new places in it and its root stays.
+    #[test]
+    fn a_moved_joint_reposes_a_sleeping_rigid_assembly() {
+        for class in ["RigidConstraint", "AnimationConstraint", "Weld", "Motor6D"] {
+            for (on_root, by) in [(true, 3.0f32), (false, -3.0)] {
+                let mut doc = Document::new_place();
+                let ws = doc.workspace().unwrap();
+                doc.dom.insert(ws, part("Floor", Vec3::Y * 10.0, true));
+                let base = doc.dom.insert(ws, part("Base", Vec3::Y * 12.0, false));
+                doc.set_prop_live(base, ustr("RootPriority"), Variant::Int32(5));
+                let arm = doc.dom.insert(ws, part("Arm", Vec3::Y * 12.0, false));
+                let a0 = doc.dom.insert(base, InstanceBuilder::new("Attachment"));
+                let a1 = doc.dom.insert(arm, InstanceBuilder::new("Attachment"));
+                let legacy = matches!(class, "Weld" | "Motor6D");
+                let mut b = InstanceBuilder::new(class);
+                b = if legacy {
+                    b.with_property("Part0", base).with_property("Part1", arm)
+                } else {
+                    b.with_property("Attachment0", a0).with_property("Attachment1", a1)
+                };
+                if class == "AnimationConstraint" {
+                    b = b.with_property("IsKinematic", true);
+                }
+                let joint = doc.dom.insert(base, b);
+                let mut p = Physics::new(&mut doc);
+                assert!(run_to_sleep(&mut p, &mut doc, base), "{class}: settles");
+                let at = pos_of(&doc, base);
+                let (target, key) = match (legacy, on_root) {
+                    (true, true) => (joint, "C0"),
+                    (true, false) => (joint, "C1"),
+                    (false, true) => (a0, "CFrame"),
+                    (false, false) => (a1, "CFrame"),
+                };
+                doc.set_prop_live(target, ustr(key), Variant::CFrame(CFrame::new(Vector3::new(0.0, by, 0.0), CFrame::identity().orientation)));
+                run(&mut p, &mut doc, 10);
+                let (base, arm) = (pos_of(&doc, base), pos_of(&doc, arm));
+                assert!((arm - base - Vec3::Y * 3.0).length() < 0.05, "{class} root {on_root}: {arm} on {base}");
+                assert!((base - at).length() < 0.2, "{class} root {on_root}: the root went from {at} to {base}");
             }
         }
     }
