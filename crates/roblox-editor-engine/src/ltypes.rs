@@ -1136,11 +1136,8 @@ pub(crate) fn rgb_to_hsv(c: [f32; 3]) -> (f32, f32, f32) {
     (h / 6.0, s, v)
 }
 
-/// WCAG relative luminance of an sRGB colour, in f32 as the engine computes
-/// it: each channel clamped to 0..1, linearised (c ≤ 0.04045: c / 12.92,
-/// else ((c + 0.055) / 1.055)^2.4), then 0.2126 R + 0.7152 G + 0.0722 B
-/// [verified: RobloxPlayer 0.747 @0x1030a0966, constants at
-/// 0x10652c758..0x10652c794].
+/// Color3:GetLuminance: WCAG 2.1 relative luminance of the colour read as
+/// gamma-encoded sRGB, each channel clamped to 0..1 first (Roblox docs).
 fn relative_luminance(c: [f32; 3]) -> f32 {
     let lin = |v: f32| {
         let v = v.clamp(0.0, 1.0);
@@ -1149,17 +1146,15 @@ fn relative_luminance(c: [f32; 3]) -> f32 {
     lin(c[0]) * 0.2126 + lin(c[1]) * 0.7152 + lin(c[2]) * 0.0722
 }
 
-/// (lighter + 0.05) / (darker + 0.05) [verified: RobloxPlayer 0.747
-/// @0x1030a0a88].
+/// Color3:GetContrastRatio: WCAG 2.1's (lighter + 0.05) / (darker + 0.05).
 fn contrast_ratio(a: [f32; 3], b: [f32; 3]) -> f32 {
     let (la, lb) = (relative_luminance(a), relative_luminance(b));
     (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
 }
 
-/// The candidate with the highest contrast against `base`; the first wins a
-/// tie, and with no candidates the choice is black or white (black first)
-/// [verified: RobloxPlayer 0.747 @0x1030a0ad2; defaults @0x1030a0be6:
-/// Color3 black (zeroed) and white (1, 1, 1)].
+/// Color3:GetContrastingColor: the candidate with the highest contrast
+/// against `base`, the first of equals; black then white when none is given
+/// (Roblox docs).
 fn contrasting_color(base: [f32; 3], candidates: &[LColor3]) -> LColor3 {
     let defaults = [LColor3([0.0; 3]), LColor3([1.0; 3])];
     let list = if candidates.is_empty() { &defaults[..] } else { candidates };
@@ -1173,22 +1168,6 @@ fn contrasting_color(base: [f32; 3], candidates: &[LColor3]) -> LColor3 {
         }
     }
     best
-}
-
-/// Color3:GetContrastRatio / GetContrastingColor exist behind
-/// FFlagColor3ContrastMethods: off in the player's compiled-in defaults
-/// (byte 0 at 0x1073cc358), true in Roblox's served client flags
-/// (PCDesktopClient); with it off both raise "Color3:<name> is not yet
-/// enabled" [verified: RobloxPlayer 0.747 @0x1014a7b22 / @0x1014a7b7e].
-/// (A place-filtered value is not looked up: no place id here.)
-fn contrast_methods_enabled(name: &str) -> LResult<()> {
-    let on = roblox_editor_core::client_flags::current()
-        .and_then(|f| f.flag("Color3ContrastMethods", 0))
-        .unwrap_or_else(|| {
-            roblox_editor_core::engine_flags::engine_variable("Color3ContrastMethods")
-                .is_some_and(|v| v.eq_ignore_ascii_case("true"))
-        });
-    if on { Ok(()) } else { Err(rt_err(format!("Color3:{name} is not yet enabled"))) }
 }
 
 impl UserData for LColor3 {
@@ -1247,12 +1226,11 @@ impl UserData for LColor3 {
             // Lower case, as Studio's (0.747: MainBackground:ToHex() "191a1f").
             Ok(format!("{:02x}{:02x}{:02x}", c[0], c[1], c[2]))
         });
+        m.add_method("GetLuminance", |_, this, ()| Ok(relative_luminance(this.0) as f64));
         m.add_method("GetContrastRatio", |_, this, o: LColor3| {
-            contrast_methods_enabled("GetContrastRatio")?;
             Ok(contrast_ratio(this.0, o.0) as f64)
         });
         m.add_method("GetContrastingColor", |_, this, candidates: mlua::Variadic<LColor3>| {
-            contrast_methods_enabled("GetContrastingColor")?;
             Ok(contrasting_color(this.0, &candidates))
         });
         m.add_meta_method(MetaMethod::ToString, |_, this, ()| {
@@ -5579,7 +5557,7 @@ mod tests {
         }
     }
 
-    /// WCAG contrast as the player computes it: black on white is 21:1, a
+    /// WCAG 2.1 (Roblox docs): black on white is 21:1, a
     /// colour against itself 1:1; the most contrasting candidate wins (the
     /// first on a tie), black or white when none is given.
     #[test]
@@ -5595,9 +5573,16 @@ mod tests {
         let navy = LColor3([0.0, 0.0, 0.5]);
         assert_eq!(contrasting_color([1.0; 3], &[red, navy]).0, navy.0);
         assert_eq!(contrasting_color([1.0; 3], &[red, red]).0, red.0);
-        let lua = lua();
-        let err = lua.load("return Color3.new(1, 1, 1):GetContrastingColor()").exec().unwrap_err().to_string();
-        assert!(err.contains("Color3:GetContrastingColor is not yet enabled"), "{err}");
+        let out: String = eval(
+            &lua(),
+            r#"
+            local white, red = Color3.new(1, 1, 1), Color3.new(1, 0, 0)
+            return string.format("%.4f %.4f %.4f %.4f %s %s", white:GetLuminance(), red:GetLuminance(),
+                Color3.new(2, -1, 0):GetLuminance(), red:GetContrastRatio(white),
+                white:GetContrastingColor():ToHex(), white:GetContrastingColor(red, Color3.new(0, 0, 1)):ToHex())
+            "#,
+        );
+        assert_eq!(out, "1.0000 0.2126 0.2126 3.9985 000000 0000ff");
     }
 
     /// Studio's answers (offline Studio, round 19), as GetComponents' 9 rotation numbers.

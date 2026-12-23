@@ -603,6 +603,8 @@ Closed with it:
   at Hz60 unless asked (Hz30 up to 0.749).
 - **Player.Presence** (joins as Loading, Connected once the client has the
   game; for a networked client when it says so).
+- **Color3:GetLuminance / GetContrastRatio / GetContrastingColor** answer
+  always (released 2026-11-03).
 
 What 0.750 changes against the 0.747 REE captures (not gaps: the dump is
 what users run): WrapLayer.RotateScaleDeformationMap /
