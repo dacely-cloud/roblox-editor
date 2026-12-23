@@ -595,6 +595,69 @@ mod tests {
         sim.game.stop_play_now(&mut ());
     }
 
+    /// In a running game, a server's loose plank frees itself from the player's
+    /// block without throwing it, and one on the head of the player's avatar
+    /// rests there. Before, the block left at up to 54 studs/s, and the plank
+    /// fell through the avatar or threw it.
+    #[test]
+    fn a_servers_loose_plank_gives_way_to_what_the_player_owns() {
+        let mut game = Game::new(None);
+        game.doc = Document::new_place();
+        game.start_play_joined();
+        game.play.as_mut().unwrap().map.dedicated_simulation = true;
+        let mut sim = Simulation::new(game);
+        let step = |sim: &mut Simulation, frames: usize| {
+            for _ in 0..frames {
+                sim.step(Side::Server, STEP as f32);
+                sim.render(STEP as f32);
+                sim.step(Side::Client, STEP as f32);
+            }
+        };
+        for _ in 0..600 {
+            if sim.game.play.as_ref().unwrap().character.as_ref().is_some_and(|c| c.body.grounded) { break; }
+            step(&mut sim, 1);
+            thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(sim.game.run_luau(Side::Server, r#"
+            local slab = Instance.new("Part") slab.Anchored = true slab.Size = Vector3.new(200, 1, 200)
+            slab.Position = Vector3.new(0, 299.5, 0) slab.Parent = workspace
+        "#), None);
+        step(&mut sim, 3);
+        on_client(&mut sim, "root.CFrame = CFrame.new(0, 303, 0) root.AssemblyLinearVelocity = Vector3.zero");
+        step(&mut sim, 60);
+        for k in 14..20 {
+            let code = format!(r#"
+                _G.block = Instance.new("Part") _G.block.Size = Vector3.one * 4
+                _G.block.Position = Vector3.new(0, 302, 9) _G.block.Parent = workspace
+                _G.block:SetNetworkOwner(game.Players:GetPlayers()[1])
+                _G.at = Vector3.new({}, 303, 9 + {})"#, 0.13 * k as f32, 0.07 * k as f32);
+            assert_eq!(sim.game.run_luau(Side::Server, &code), None);
+            step(&mut sim, 30);
+            assert_eq!(sim.game.run_luau(Side::Server, r#"
+                _G.plank = Instance.new("Part") _G.plank.Size = Vector3.new(24, 1, 6)
+                _G.plank.Position = _G.at _G.plank.Parent = workspace _G.plank:SetNetworkOwner(nil)
+                _G.most = 0
+                _G.watch = game:GetService("RunService").PostSimulation:Connect(function()
+                    _G.most = math.max(_G.most, _G.block.AssemblyLinearVelocity.Magnitude)
+                end)"#), None);
+            step(&mut sim, 120);
+            let code = format!(r#"
+                _G.watch:Disconnect() _G.block:Destroy() _G.plank:Destroy()
+                assert(_G.most < 5, `place {k}: the block was thrown at {{_G.most}} studs/s`)"#);
+            assert_eq!(sim.game.run_luau(Side::Server, &code), None);
+        }
+        assert_eq!(sim.game.run_luau(Side::Server, r#"
+            local root = game.Players:GetPlayers()[1].Character.HumanoidRootPart
+            _G.plank = Instance.new("Part") _G.plank.Size = Vector3.new(6, 1, 6)
+            _G.plank.Position = root.Position + Vector3.yAxis * 3.2
+            _G.plank.Parent = workspace _G.plank:SetNetworkOwner(nil)"#), None);
+        step(&mut sim, 240);
+        assert_eq!(sim.game.run_luau(Side::Server, r#"
+            local y = _G.plank.Position.Y - 300
+            assert(y > 5, `the plank on the head is at {y}`)"#), None);
+        sim.game.stop_play_now(&mut ());
+    }
+
     /// A slow screen (a phone, a busy computer) gives the client half long
     /// frames. The character stands on its feet through them and jumps.
     #[test]

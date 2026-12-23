@@ -25,57 +25,6 @@ struct LevelChange {
     level: u8,
 }
 
-/// A body's pose as its own side of the local preview stepped it: at the
-/// start of its last coarsest-level period and of the one before.
-#[derive(Clone, Copy)]
-struct Shown {
-    generation: u32,
-    client: bool,
-    at: [(u64, Vec3, Mat3); 2],
-}
-
-impl Default for Shown {
-    fn default() -> Self {
-        Shown { generation: u32::MAX, client: false, at: [(0, Vec3::ZERO, Mat3::IDENTITY); 2] }
-    }
-}
-
-/// What a side of the local preview knows of the other's bodies' motion.
-struct Held<'a> {
-    client: bool,
-    owned: &'a rustc_hash::FxHashSet<rp::RigidBodyHandle>,
-    shown: &'a [Shown],
-    ticks: u64,
-    h: f32,
-}
-
-impl Held<'_> {
-    /// The velocity a held body meets this side's bodies with: its own, as far
-    /// as its side has seen it move that way.
-    ///
-    /// Both sides take the other's body as immovable. Of two that are wedged
-    /// into each other each would be pushed at the other's velocity and hand
-    /// it back, with nothing to slow either: a character under a hinged plank
-    /// and the plank kept each other at a speed neither moved at, the hinge
-    /// wound up against it, and the character was thrown at up to 430 studs/s
-    /// when the two came apart. (Estimate: how Studio's two processes settle
-    /// it is not recorded.)
-    fn velocity(&self, b: &BodySet, s: usize) -> (Vec3, Vec3) {
-        let own = (b.linvel[s], b.angvel[s]);
-        if self.owned.contains(&b.handle[s]) == self.client {
-            return own;
-        }
-        let (i, g) = b.handle[s].into_raw_parts();
-        let Some(k) = self.shown.get(i as usize).filter(|k| k.generation == g && k.client != self.client) else { return own };
-        let (tick, com, mat) = k.at[0];
-        let Some(ticks) = self.ticks.checked_sub(tick).filter(|n| *n > 0) else { return own };
-        let inv = 1.0 / (ticks as f32 * self.h);
-        let within = |v: Vec3, seen: Vec3| seen.clamp(v.min(Vec3::ZERO), v.max(Vec3::ZERO));
-        let turned = Quat::from_mat3(&(b.mat[s] * mat.transpose())).normalize().to_scaled_axis();
-        (within(own.0, (b.com[s] - com) * inv), within(own.1, turned * inv))
-    }
-}
-
 pub struct StudioSolver {
     /// Which Studio solver: `Studio` = the legacy one (dual LDL + PGS, what 0.747
     /// runs at NextGenerationPhysicsSolver = Default), `StudioNextGen` = primal.
@@ -87,10 +36,11 @@ pub struct StudioSolver {
     /// Local preview shares a broad phase. Only one side integrates each body.
     pub preview_client: Option<bool>,
     pub preview_owned: rustc_hash::FxHashSet<rp::RigidBodyHandle>,
-    /// The other side's world tick count (`ticks` is this side's).
-    pub preview_other_ticks: u64,
-    /// Where each body's own side had it (`Shown`), by rapier arena index.
-    shown: Vec<Shown>,
+    /// `mark_guests`' scratch: slots to mark, the joints between them, their motion
+    /// before a solve that writes in place.
+    guests: Vec<u32>,
+    guest_links: Vec<(u32, u32)>,
+    guest_motion: Vec<(usize, Vec3, Vec3, u8)>,
     /// Bodies held still on every tick while the client's streaming integrity
     /// pauses them (physics.rs `set_stream_pause`): frozen like a throttled tick's
     /// environment, their velocity kept for when they go on.
@@ -157,8 +107,9 @@ impl StudioSolver {
             throttle_exempt: Default::default(),
             preview_client: None,
             preview_owned: Default::default(),
-            preview_other_ticks: 0,
-            shown: Vec::new(),
+            guests: Vec::new(),
+            guest_links: Vec::new(),
+            guest_motion: Vec::new(),
             paused: Default::default(),
             remote: Default::default(),
             env_phase: None,
@@ -419,6 +370,7 @@ impl StudioSolver {
             self.hold_woken();
             drop(_pre);
             enter_levels(&mut self.bodies, phase, &self.cfg);
+            self.mark_guests(world);
             // SLEEP §1 step 4: with nothing due and nobody asleep, postContact is skipped.
             let decide = !super::sleep::nothing_due(&self.bodies, &self.sleep, phase);
             let _contacts = roblox_editor_core::bench::scope("sv_contact_gather");
@@ -456,6 +408,7 @@ impl StudioSolver {
         });
         let ((), c3) = roblox_editor_core::bench::measure(|| {
             let nrows = self.solve_islands(h, gravity, phase);
+            self.joints.end_guest_forces(&mut self.bodies);
             self.stats.rows = nrows as u32;
             self.apply_queue();
         });
@@ -487,10 +440,8 @@ impl StudioSolver {
     fn freeze_throttled(&mut self) {
         let b = &mut self.bodies;
         for s in 0..b.len() {
-            b.flags[s] &= !flag::FROZEN;
+            b.flags[s] &= !(flag::FROZEN | flag::GUEST);
         }
-        self.show_owned();
-        let b = &mut self.bodies;
         let env_only = self.env_phase.is_some();
         let throttled = self.throttled || env_only;
         if self.preview_client.is_none() && !throttled && self.paused.is_empty() && self.remote.is_empty() {
@@ -508,28 +459,75 @@ impl StudioSolver {
         }
     }
 
-    /// Notes where this side's bodies are, for the other side (`Held`). Every
-    /// coarsest-level period, so that a body solved once in it has moved.
-    fn show_owned(&mut self) {
+    /// The other side's bodies that this side's touch or are joined to, with all that
+    /// is joined to those: they are solved here too, with their own mass, and moved
+    /// by their own side alone.
+    ///
+    /// Roblox's docs ("Network ownership", Visualizing ownership) call it the buffer
+    /// zone: "your client is simulating it but it's still owned by something else".
+    /// Staff on what it is for: the body one does not simulate is infinitely massive,
+    /// so the engine starts to simulate it locally (DevForum 163363, post 13). Without
+    /// it a player's block between the ground and a server's loose plank was squeezed
+    /// out at up to 42 studs/s, as neither side's part gave way.
+    fn mark_guests(&mut self, world: &rp::PhysicsWorld) {
         let Some(client) = self.preview_client else { return };
-        let tick = self.ticks.wrapping_sub(1);
-        if self.env_phase.is_some() || tick % self.cfg.max_level as u64 != 0 {
+        let b = &mut self.bodies;
+        let guest = |b: &BodySet, s: u32| {
+            s != NONE && b.flags[s as usize] & flag::FROZEN != 0 && {
+                let h = &b.handle[s as usize];
+                self.preview_owned.contains(h) != client && !self.paused.contains(h) && !self.remote.contains_key(h)
+                    && !((self.throttled || self.env_phase.is_some()) && self.throttle_exempt.contains(h) == self.env_phase.is_some())
+            }
+        };
+        self.guests.clear();
+        let (mut own, mut others) = (0, 0);
+        for s in 0..b.len() as u32 {
+            own += usize::from(b.moves(s));
+            others += usize::from(guest(b, s));
+        }
+        if own == 0 || others == 0 {
             return;
         }
-        let b = &self.bodies;
-        for s in 0..b.len() {
-            if b.flags[s] & (flag::DYNAMIC | flag::AWAKE) != (flag::DYNAMIC | flag::AWAKE) || self.preview_owned.contains(&b.handle[s]) != client {
+        // From whichever side has fewer bodies.
+        let from_own = own <= others;
+        for s in 0..b.len() as u32 {
+            let look = if from_own { b.moves(s) } else { guest(b, s) };
+            if !look {
                 continue;
             }
-            let (i, g) = b.handle[s].into_raw_parts();
-            if self.shown.len() <= i as usize {
-                self.shown.resize(i as usize + 1, Shown::default());
+            let Some(rb) = world.bodies.get(b.handle[s as usize]) else { continue };
+            for &ch in rb.colliders() {
+                for pair in world.narrow_phase.contact_pairs_with(ch) {
+                    let other = if pair.collider1 == ch { pair.collider2 } else { pair.collider1 };
+                    let o = world.colliders.get(other).and_then(|c| c.parent()).map_or(NONE, |h| b.slot(h));
+                    if from_own {
+                        if guest(b, o) {
+                            self.guests.push(o);
+                        }
+                    } else if b.moves(o) {
+                        self.guests.push(s);
+                    }
+                }
             }
-            let k = &mut self.shown[i as usize];
-            let now = (tick, b.com[s], b.mat[s]);
-            // (A body first seen, or seen again after a rest, has one pose only.)
-            let known = k.generation == g && k.client == client && k.at[1].0 + self.cfg.max_level as u64 == tick;
-            *k = Shown { generation: g, client, at: [if known { k.at[1] } else { now }, now] };
+        }
+        // Whole mechanisms: a car gives way as one.
+        self.guest_links.clear();
+        for [x, y] in self.joints.joined(b) {
+            match (guest(b, x), guest(b, y)) {
+                (true, true) => self.guest_links.extend([(x, y), (y, x)]),
+                (true, false) if b.moves(y) => self.guests.push(x),
+                (false, true) if b.moves(x) => self.guests.push(y),
+                _ => {}
+            }
+        }
+        self.guest_links.sort_unstable();
+        while let Some(s) = self.guests.pop() {
+            if b.flags[s as usize] & flag::GUEST != 0 {
+                continue;
+            }
+            b.flags[s as usize] |= flag::GUEST;
+            let first = self.guest_links.partition_point(|l| l.0 < s);
+            self.guests.extend(self.guest_links[first..].iter().take_while(|l| l.0 == s).map(|l| l.1));
         }
     }
 
@@ -1041,9 +1039,7 @@ impl StudioSolver {
         while self.cuts.len() <= threads {
             self.cuts.push(self.due.len());
         }
-        let sh = Shared { bodies: &self.bodies, contacts: &self.contacts, islands: &self.islands, joints: &self.joints, anchored_vel: &self.anchored_vel, cfg: &self.cfg,
-            held: self.preview_client.map(|client| Held { client, owned: &self.preview_owned, shown: &self.shown, ticks: self.preview_other_ticks, h }),
-        };
+        let sh = Shared { bodies: &self.bodies, contacts: &self.contacts, islands: &self.islands, joints: &self.joints, anchored_vel: &self.anchored_vel, cfg: &self.cfg };
         let (due, cuts) = (&self.due, &self.cuts);
         let work = |(w, k): (&mut Worker, usize)| {
             w.reset(sh.bodies.len());
@@ -1086,6 +1082,17 @@ impl StudioSolver {
                 }
                 let idx = self.bodies.handle[s].into_raw_parts().0 as usize;
                 self.bodies.persist[idx] = persist;
+            }
+            // (What two guests, or a guest and the ground, keep is their own side's.)
+            if self.preview_client.is_some() {
+                let (bodies, list, joints) = (&self.bodies, &self.contacts.list, &self.joints);
+                w.kept.retain(|k| {
+                    let m = list.manifold[k.0 as usize] as usize;
+                    bodies.moves(list.a[m]) || bodies.moves(list.b[m])
+                });
+                let ours = |j: u32| bodies.moves(joints.pose_a[j as usize]) || bodies.moves(joints.pose_b[j as usize]);
+                w.joint_state.retain(|k| ours(k.0));
+                w.joint_kept.retain(|k| ours(k.0));
             }
             for (c, kept) in w.kept.drain(..) {
                 self.contacts.conn_mut(c as usize).kept = kept;
@@ -1131,8 +1138,10 @@ impl StudioSolver {
                 lvl = lvl.min(self.bodies.persist[idx].node_level.max(1));
             }
             for &s in self.islands.bodies(i) {
-                let idx = self.bodies.handle[s as usize].into_raw_parts().0 as usize;
-                self.bodies.persist[idx].list_level = lvl;
+                if self.bodies.moves(s) {
+                    let idx = self.bodies.handle[s as usize].into_raw_parts().0 as usize;
+                    self.bodies.persist[idx].list_level = lvl;
+                }
             }
         }
     }
@@ -1145,13 +1154,25 @@ impl StudioSolver {
         let island = &self.islands.order[self.islands.start[i] as usize..self.islands.start[i + 1] as usize];
         self.local.set(&self.bodies, island);
         self.rows.clear();
+        self.guest_motion.clear();
+        self.guest_motion.extend(island.iter().filter(|&&s| !self.bodies.moves(s)).map(|&s| {
+            let s = s as usize;
+            (s, self.bodies.linvel[s], self.bodies.angvel[s], self.bodies.persist[self.bodies.handle[s].into_raw_parts().0 as usize].last_stride)
+        }));
         external(island, &mut self.bodies, tick, level, gravity);
         rows::build_contact_rows_primal(i, &self.islands, &mut self.contacts, &self.bodies, &self.local, &self.cfg, h, &mut self.rows);
         rows::build_joint_rows_primal(i, &self.islands, &self.joints, &self.bodies, &self.local, &self.cfg, h, &mut self.rows);
         self.sys.assemble(island, &self.bodies, &self.rows, h);
         self.sys.factor();
         iterate(island, &mut self.bodies, &self.rows, &mut self.sys, h);
+        for (s, v, w, stride) in self.guest_motion.drain(..) {
+            (self.bodies.linvel[s], self.bodies.angvel[s]) = (v, w);
+            self.bodies.persist[self.bodies.handle[s].into_raw_parts().0 as usize].last_stride = stride;
+        }
         for &s in island {
+            if !self.bodies.moves(s) {
+                continue;
+            }
             let s = s as usize;
             let w = self.bodies.angvel[s];
             let com = self.bodies.com[s] + self.bodies.linvel[s] * h;
@@ -1237,7 +1258,6 @@ struct Shared<'a> {
     joints: &'a JointList,
     anchored_vel: &'a FxHashMap<rp::ColliderHandle, (Vec3, Vec3, Vec3)>,
     cfg: &'a Config,
-    held: Option<Held<'a>>,
 }
 
 /// A solved body's new state and its persistent record (applied serially).
@@ -1365,14 +1385,10 @@ fn solve_island(w: &mut Worker, sh: &Shared, i: usize, h: f32, gravity: Vec3, ph
             let m = isl.contacts[mk] as usize;
             let a = side(w, sh, m, true);
             let b = side(w, sh, m, false);
-            // A held body cannot give way, so nothing bounds what two contacts
-            // that press on both its faces store against each other, and one
-            // breaking off let go of all the other had. Solved afresh each time.
-            let held = sh.held.is_some() && [list.a[m], list.b[m]].iter().any(|&s| s != NONE && sh.bodies.flags[s as usize] & flag::FROZEN != 0);
             let (first, count) = (list.first[m] as usize, list.count[m] as usize);
             let (ra, rb) = (w.batch.body(a), w.batch.body(b));
             for c in first..first + count {
-                let kept = sh.contacts.conn(c).kept.map(|k| if held { (0.0, 0.0, k.s_v, k.s_p) } else { (k.lv, k.lp, k.s_v, k.s_p) });
+                let kept = sh.contacts.conn(c).kept.map(|k| (k.lv, k.lp, k.s_v, k.s_p));
                 let r = w.batch.begin(&kept, &cfg);
                 // The connector's own A / B (narrow.rs: a face point's A is the incident body).
                 let (ca, cb, pair) = if list.swap[c] { (&rb, &ra, [b, a]) } else { (&ra, &rb, [a, b]) };
@@ -1414,6 +1430,9 @@ fn solve_island(w: &mut Worker, sh: &Shared, i: usize, h: f32, gravity: Vec3, ph
     for k in start..end {
         let s = isl.order[k] as usize;
         let l = k - start;
+        if !sh.bodies.moves(s as u32) {
+            continue;
+        }
         let (rec, u, cond) = if constrained {
             (w.batch.rec[l], w.batch.u[l], w.batch.cond[l])
         } else {
@@ -1523,8 +1542,7 @@ fn side(w: &mut Worker, sh: &Shared, m: usize, first: bool) -> u32 {
         // Kinematic / not solved: v = its velocity, infinite mass (STEP §7a step 5).
         let b = sh.bodies;
         let su = s as usize;
-        let (lin, ang) = sh.held.as_ref().filter(|_| b.flags[su] & flag::FROZEN != 0).map_or((b.linvel[su], b.angvel[su]), |held| held.velocity(b, su));
-        let rec = BodyRec { vf: lin, wf: ang, r: b.mat[su], x: b.com[su], v0: lin, w0: ang };
+        let rec = BodyRec { vf: b.linvel[su], wf: b.angvel[su], r: b.mat[su], x: b.com[su], v0: b.linvel[su], w0: b.angvel[su] };
         let li = w.batch.add_body(rec, MassRec::default(), false);
         w.nonsim[su] = li;
         return li;

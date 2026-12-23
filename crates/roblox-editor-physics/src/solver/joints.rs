@@ -752,6 +752,10 @@ pub struct JointList {
     /// RocketPropulsion instances that entered TargetRadius during this frame's ticks.
     pub reached_rockets: Vec<Ref>,
     force_out: Vec<(u32, Vec3, Vec3)>,
+    /// The guests' (`flag::GUEST`) own forces this tick, and what their
+    /// accumulators held before (persist index, force, torque).
+    guest_out: Vec<(u32, Vec3, Vec3)>,
+    guest_before: Vec<(usize, Vec3, Vec3)>,
     had_req: bool,
 }
 
@@ -954,6 +958,23 @@ impl JointList {
         &mut self.insts[i as usize].as_mut().unwrap().conns[k as usize]
     }
 
+    /// The body pairs the Instances join, both ends moving.
+    pub fn joined<'a>(&'a self, bodies: &'a BodySet) -> impl Iterator<Item = [u32; 2]> + 'a {
+        self.insts.iter().flatten().filter(|i| i.in_world && i.active != 0).filter_map(|i| {
+            let ends = [i.a.body, i.b.body].map(|h| h.map_or(NONE, |h| bodies.slot(h)));
+            ends.iter().all(|&s| s != NONE && bodies.flags[s as usize] & body::flag::DYNAMIC != 0).then_some(ends)
+        })
+    }
+
+    /// Takes the guests' forces of `apply_forces` back after the solve: their own side
+    /// applies them.
+    pub fn end_guest_forces(&mut self, bodies: &mut BodySet) {
+        for (idx, f, t) in self.guest_before.drain(..).rev() {
+            let p = &mut bodies.persist[idx];
+            (p.f_solver, p.t_solver) = (f, t);
+        }
+    }
+
     /// SLEEP §2.1 [L2]: edge vtbl[0x78] of connector `c`'s Instance.
     pub fn conn_actuated(&self, c: usize) -> bool {
         static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1010,6 +1031,7 @@ impl JointList {
         };
         let mut rockets: Vec<u32> = Vec::new();
         self.force_out.clear();
+        self.guest_out.clear();
         for &ii in &self.force_inst {
             let inst = self.insts[ii as usize].as_ref().unwrap();
             let Some(f) = inst.force else { continue };
@@ -1026,6 +1048,12 @@ impl JointList {
             let (ra, pa) = rec(sa);
             let (rb, pb) = rec(sb);
             let (fa, ta, fb, tb) = f.eval(&ra, &pa, &rb, &pb);
+            if !bodies.moves(sa) {
+                // A guest's own force, for this solve alone; B's reaction comes on
+                // the tick its own side solves it.
+                self.guest_out.push((sa, fa, ta));
+                continue;
+            }
             self.force_out.push((sa, fa, ta));
             if f.reaction() && sb != NONE {
                 self.force_out.push((sb, fb, tb));
@@ -1040,6 +1068,14 @@ impl JointList {
             }
             let idx = bodies.handle[s].into_raw_parts().0 as usize;
             if let Some(p) = bodies.persist.get_mut(idx) {
+                p.f_solver += f;
+                p.t_solver += t;
+            }
+        }
+        for &(s, f, t) in &self.guest_out {
+            let idx = bodies.handle[s as usize].into_raw_parts().0 as usize;
+            if let Some(p) = bodies.persist.get_mut(idx) {
+                self.guest_before.push((idx, p.f_solver, p.t_solver));
                 p.f_solver += f;
                 p.t_solver += t;
             }
@@ -1073,7 +1109,7 @@ impl JointList {
             }
             let su = sa as usize;
             let isl = bodies.island[su];
-            if bodies.flags[su] & body::flag::DYNAMIC == 0 || isl == NONE || !islands.due[isl as usize] {
+            if !bodies.moves(sa) || isl == NONE || !islands.due[isl as usize] {
                 continue;
             }
             let pa = Pose { r: bodies.mat[su], p: bodies.pos[su] };
@@ -1145,7 +1181,7 @@ impl JointList {
     pub fn winch_callbacks(&mut self, bodies: &BodySet, islands: &Islands, h: f32) {
         for k in 0..self.conn.len() {
             let (ii, ci) = self.conn[k];
-            let due = [self.a[k], self.pose_b[k]].iter().any(|&s| s != NONE && {
+            let due = [self.a[k], self.pose_b[k]].iter().any(|&s| bodies.moves(s) && {
                 let isl = bodies.island[s as usize];
                 isl != NONE && islands.due[isl as usize]
             });

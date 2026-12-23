@@ -480,7 +480,7 @@ impl ContactStore {
         self.list.clear();
         let visit_scope = roblox_editor_core::bench::scope("cg_visit");
         for s in 0..bodies.len() {
-            if bodies.flags[s] & body::flag::AWAKE == 0 || bodies.flags[s] & body::flag::DYNAMIC == 0 {
+            if !bodies.in_solve(s as u32) {
                 continue;
             }
             let Some(b) = rb.get(bodies.handle[s]) else { continue };
@@ -493,7 +493,7 @@ impl ContactStore {
                     // Each pair once: from its lower awake dynamic slot.
                     let other = if pair.collider1 == ch { pair.collider2 } else { pair.collider1 };
                     let os = colliders.get(other).and_then(|c| c.parent()).map(|h| bodies.slot(h)).unwrap_or(NONE);
-                    if os != NONE && (os as usize) < s && bodies.flags[os as usize] & body::flag::AWAKE != 0 && bodies.flags[os as usize] & body::flag::DYNAMIC != 0 {
+                    if (os as usize) < s && bodies.in_solve(os) {
                         continue;
                     }
                     if !parallel && visit_mode == 0 {
@@ -550,7 +550,7 @@ impl ContactStore {
                 continue;
             }
             let visited = |h: Option<rp::RigidBodyHandle>| {
-                h.map(|h| bodies.slot(h)).is_some_and(|s| s != NONE && bodies.flags[s as usize] & body::flag::AWAKE != 0)
+                h.map(|h| bodies.slot(h)).is_some_and(|s| s != NONE && bodies.flags[s as usize] & (body::flag::AWAKE | body::flag::GUEST) != 0)
             };
             if visited(m.body1) || visited(m.body2) || (m.body1.is_none() && m.body2.is_none()) || stale(m, bodies) {
                 if m.touching && m.external {

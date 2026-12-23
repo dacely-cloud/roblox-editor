@@ -3152,7 +3152,17 @@ impl Physics {
         for &model in &models {
             let Some(hb) = self.hums.by_model.get_mut(&model) else { continue };
             let handle = hb.body;
-            if self.controller_bodies.contains(&handle) || self.studio.as_ref().is_some_and(|sv| sv.preview_held(handle)) {
+            if self.controller_bodies.contains(&handle) {
+                continue;
+            }
+            if self.studio.as_ref().is_some_and(|sv| sv.preview_held(handle)) {
+                // The other side's character stands on its legs here too, or what lies
+                // on its head would sink into it (`StudioSolver::mark_guests`).
+                if let (Some(c), Some(b)) = (hb.ctl.as_ref(), self.world.bodies.get_mut(handle)) {
+                    b.add_force(rv(c.last.force), false);
+                    b.add_torque(rv(c.last.torque), false);
+                    self.pushed.insert(handle);
+                }
                 continue;
             }
             let mut level = None;

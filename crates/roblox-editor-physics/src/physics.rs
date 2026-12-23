@@ -6495,7 +6495,6 @@ impl Physics {
             std::mem::swap(&mut sv.ticks, &mut self.preview_clock.2);
         }
         sv.preview_client = Some(client);
-        sv.preview_other_ticks = self.preview_clock.2;
         sv.preview_owned.clear();
         sv.preview_owned.extend(self.link.proxy_bodies());
         for a in self.asms.values() {
@@ -10644,6 +10643,48 @@ mod tests {
             hinged_plank(&mut doc, Vec3::new(0.13 * k as f32, 23.0, 0.07 * k as f32));
             let speed = thrown(&mut p, &mut doc, mine, &[mine]);
             assert!(speed < 10.0, "block, offset {k}: thrown at {speed} studs/s");
+        }
+    }
+
+    /// A loose plank the server makes in a player's block frees itself without
+    /// throwing it, as when one side simulates both. Before, each half took the
+    /// other's part for immovable, and the block was squeezed out between the
+    /// ground and the plank at up to 42 studs/s in 3 of these 20 places.
+    #[test]
+    fn a_loose_plank_made_in_a_players_block_does_not_throw_it() {
+        for k in 0..20 {
+            let mut doc = Document::new_place();
+            let ws = doc.workspace().unwrap();
+            let sized = |n: &str, at: Vec3, s: Vector3, anchored| part(n, at, anchored).with_property("Size", s);
+            doc.dom.insert(ws, sized("Ground", Vec3::new(0.0, 19.5, 0.0), Vector3::new(200.0, 1.0, 200.0), true));
+            let mine = doc.dom.insert(ws, sized("Block", Vec3::new(0.0, 22.0, 0.0), Vector3::new(4.0, 4.0, 4.0), false));
+            let mut p = Physics::new(&mut doc);
+            for _ in 0..30 {
+                preview_frame(&mut p, &mut doc, |r| r == mine);
+            }
+            let plank = doc.dom.insert(ws, sized("Plank", Vec3::new(0.13 * k as f32, 23.0, 0.07 * k as f32), Vector3::new(24.0, 1.0, 6.0), false));
+            doc.mark_tree(plank);
+            let speed = thrown(&mut p, &mut doc, mine, &[mine]);
+            assert!(speed < 1.0, "offset {k}: thrown at {speed} studs/s");
+        }
+    }
+
+    /// Floors of a tower that the server and the player own in turn stand on
+    /// each other. Before, it fell over within ten seconds.
+    #[test]
+    fn a_tower_of_alternating_owners_stands() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        doc.dom.insert(ws, part("Ground", Vec3::new(0.0, 19.5, 0.0), true).with_property("Size", Vector3::new(200.0, 1.0, 200.0)));
+        let at = |i: usize| Vec3::new(0.0, 21.0 + 2.0 * i as f32, 0.0);
+        let floors: Vec<Ref> = (0..8).map(|i| doc.dom.insert(ws, part("Floor", at(i), false).with_property("Size", Vector3::new(4.0, 2.0, 4.0)))).collect();
+        let mut p = Physics::new(&mut doc);
+        for _ in 0..600 {
+            preview_frame(&mut p, &mut doc, |r| floors.iter().position(|&f| f == r).is_some_and(|i| i % 2 == 1));
+        }
+        for (i, &f) in floors.iter().enumerate() {
+            let off = (gv(p.world.bodies[p.body_of(f).unwrap()].center_of_mass()) - at(i)).length();
+            assert!(off < 0.6, "floor {i} is {off} studs off");
         }
     }
 
