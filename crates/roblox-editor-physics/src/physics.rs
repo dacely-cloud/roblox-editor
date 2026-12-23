@@ -3888,6 +3888,17 @@ impl Physics {
                     {
                         terrain = true;
                     }
+                    // CanCollide as the collider has it: nothing to rebuild. A character turns its
+                    // limbs' off and a ragdoll script on again every frame, which made each limb
+                    // a new body every frame, its contacts' and joints' last impulses and its rest
+                    // gone.
+                    if name == "CanCollide" {
+                        let on = !matches!(doc.prop(r, "CanCollide"), Some(Variant::Bool(false)));
+                        let collider = self.parts.get(&r).and_then(|p| self.world.colliders.get(p.collider));
+                        if collider.is_some_and(|c| c.is_sensor() != on) {
+                            continue;
+                        }
+                    }
                     if structural(name.as_str()) {
                         if name == "Anchored" {
                             if let Some(am) = self.anchored_marks.as_mut() {
@@ -10686,6 +10697,89 @@ mod tests {
             let off = (gv(p.world.bodies[p.body_of(f).unwrap()].center_of_mass()) - at(i)).length();
             assert!(off < 0.6, "floor {i} is {off} studs off");
         }
+    }
+
+    /// A limp R15 rig above a floor: 14 parts in ball sockets (60°) with a motor as weak as a
+    /// ragdoll script leaves it. With `root`, also a colliding HumanoidRootPart welded over the
+    /// torso as a character has it, so that thighs and arms press against it.
+    /// Returns its parts and, per joint, the two (part, joint's place in it).
+    #[allow(clippy::type_complexity)]
+    fn limp_rig(doc: &mut Document, at: Vec3, root: bool) -> (Vec<Ref>, Vec<[(Ref, Vec3); 2]>) {
+        // name, size, centre, the joint to an earlier part and where it is
+        const RIG: [(&str, [f32; 3], [f32; 3], usize, [f32; 3]); 14] = [
+            ("LowerTorso", [2.0, 0.4, 1.0], [0.0, 2.2, 0.0], 0, [0.0; 3]),
+            ("UpperTorso", [2.0, 1.6, 1.0], [0.0, 3.2, 0.0], 0, [0.0, 2.4, 0.0]),
+            ("Head", [1.2, 1.2, 1.2], [0.0, 4.6, 0.0], 1, [0.0, 4.0, 0.0]),
+            ("LeftUpperArm", [1.0, 1.2, 1.0], [-1.5, 3.4, 0.0], 1, [-1.0, 3.7, 0.0]),
+            ("LeftLowerArm", [1.0, 1.0, 1.0], [-1.5, 2.5, 0.0], 3, [-1.5, 2.9, 0.0]),
+            ("LeftHand", [1.0, 0.3, 1.0], [-1.5, 1.9, 0.0], 4, [-1.5, 2.05, 0.0]),
+            ("RightUpperArm", [1.0, 1.2, 1.0], [1.5, 3.4, 0.0], 1, [1.0, 3.7, 0.0]),
+            ("RightLowerArm", [1.0, 1.0, 1.0], [1.5, 2.5, 0.0], 6, [1.5, 2.9, 0.0]),
+            ("RightHand", [1.0, 0.3, 1.0], [1.5, 1.9, 0.0], 7, [1.5, 2.05, 0.0]),
+            ("LeftUpperLeg", [1.0, 1.2, 1.0], [-0.5, 1.5, 0.0], 0, [-0.5, 2.0, 0.0]),
+            ("LeftLowerLeg", [1.0, 1.1, 1.0], [-0.5, 0.8, 0.0], 9, [-0.5, 1.1, 0.0]),
+            ("RightUpperLeg", [1.0, 1.2, 1.0], [0.5, 1.5, 0.0], 0, [0.5, 2.0, 0.0]),
+            ("RightLowerLeg", [1.0, 1.1, 1.0], [0.5, 0.8, 0.0], 11, [0.5, 1.1, 0.0]),
+            ("RightFoot", [1.0, 0.3, 1.0], [0.5, 0.2, 0.0], 12, [0.5, 0.3, 0.0]),
+        ];
+        let ws = doc.workspace().unwrap();
+        let v = |a: [f32; 3]| Vector3::new(a[0], a[1], a[2]);
+        let (mut parts, mut ends): (Vec<Ref>, Vec<[(Ref, Vec3); 2]>) = (Vec::new(), Vec::new());
+        for (i, (what, size, c, to, joint)) in RIG.into_iter().enumerate() {
+            let r = doc.dom.insert(ws, part(what, Vec3::from(c) + at, false).with_property("Size", v(size)));
+            parts.push(r);
+            if i == 0 {
+                continue;
+            }
+            let mut hold = |p: Ref, c: [f32; 3]| {
+                let off = Vec3::from(joint) - Vec3::from(c);
+                let at = CFrame::new(Vector3::new(off.x, off.y, off.z), CFrame::identity().orientation);
+                (doc.dom.insert(p, InstanceBuilder::new("Attachment").with_property("CFrame", at)), off)
+            };
+            let (a, b) = (hold(parts[to], RIG[to].2), hold(r, c));
+            ends.push([(parts[to], a.1), (r, b.1)]);
+            let ends = |class| InstanceBuilder::new(class).with_property("Attachment0", a.0).with_property("Attachment1", b.0);
+            doc.dom.insert(r, ends("BallSocketConstraint").with_property("LimitsEnabled", true).with_property("UpperAngle", 60.0f32));
+            doc.dom.insert(r, ends("AnimationConstraint").with_property("IsKinematic", false).with_property("MaxForce", 0.0f32).with_property("MaxTorque", 20.0f32));
+            doc.dom.insert(r, InstanceBuilder::new("NoCollisionConstraint").with_property("Part0", parts[to]).with_property("Part1", r));
+        }
+        if root {
+            let r = doc.dom.insert(ws, part("HumanoidRootPart", Vec3::new(0.0, 3.0, 0.0) + at, false).with_property("Size", v([2.0, 2.0, 1.0])));
+            for b in [parts[0], parts[1]] {
+                doc.dom.insert(r, InstanceBuilder::new("WeldConstraint").with_property("Part0", r).with_property("Part1", b));
+            }
+            parts.push(r);
+        }
+        (parts, ends)
+    }
+
+    /// A ragdoll script turns CanCollide on again every frame after the character turned it off:
+    /// the rig moves exactly as one nobody writes to, and a real change still takes effect.
+    #[test]
+    fn can_collide_written_back_every_frame_changes_nothing() {
+        let play = |write: bool| {
+            let mut doc = Document::new_place();
+            let ws = doc.workspace().unwrap();
+            doc.dom.insert(ws, part("Ground", Vec3::new(0.0, -0.5, 0.0), true).with_property("Size", Vector3::new(200.0, 1.0, 200.0)));
+            let (parts, _) = limp_rig(&mut doc, Vec3::Y * 2.0, true);
+            let mut p = Physics::new(&mut doc);
+            p.set_velocity(parts[1], Vec3::new(5.0, 2.0, 5.0));
+            for _ in 0..240 {
+                for &r in parts.iter().filter(|_| write) {
+                    doc.set_prop_live(r, ustr("CanCollide"), Variant::Bool(false));
+                    doc.set_prop_live(r, ustr("CanCollide"), Variant::Bool(true));
+                }
+                run(&mut p, &mut doc, 1);
+            }
+            let at: Vec<Vec3> = parts.iter().map(|&r| pos_of(&doc, r)).collect();
+            for &r in &parts {
+                doc.set_prop_live(r, ustr("CanCollide"), Variant::Bool(false));
+            }
+            run(&mut p, &mut doc, 60);
+            assert!(pos_of(&doc, parts[0]).y < -5.0, "falls through the floor once CanCollide is off");
+            at
+        };
+        assert_eq!(play(true), play(false));
     }
 
     /// The same place goes the same way every time. Before, bodies were made in
