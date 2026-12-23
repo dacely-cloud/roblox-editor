@@ -292,6 +292,11 @@ impl SkinGpu {
         }
     }
 
+    /// The mesh slots whose pose changed since the last `encode`.
+    pub fn reposed(&self) -> &[u32] {
+        &self.due
+    }
+
     /// Forgets a part's job (its slot went back to the shared mesh or away).
     pub fn drop_slot(&mut self, slot: u32) {
         self.jobs.remove(&slot);
