@@ -1539,9 +1539,6 @@ pub fn on_reparent(
 
 /// Called from `store_prop_in_world` right AFTER storing `key` (and posing joints).
 pub fn on_prop_written(lua: &Lua, d: &Document, r: Ref, name: &str) {
-    if lua.app_data_ref::<SpatialGrid>().is_none() {
-        return;
-    }
     let Some(mut sg) = lua.app_data_mut::<SpatialGrid>() else { return };
     sg.reset_if_doc_changed(d.id);
 

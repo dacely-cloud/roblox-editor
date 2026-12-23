@@ -2383,6 +2383,15 @@ fn affects_parent_draw(class: &str) -> bool {
         let marks_scope = roblox_editor_core::bench::scope("ss_marks");
         for m in marks {
             match *m {
+                // (nearly every mark of a busy frame, so before the names)
+                doc::Mark::Prop(r, name) if name == cframe => {
+                    if self.index.contains_key(&r) {
+                        moved.insert(r);
+                    }
+                    if let Some(o) = self.motion_owners.get(&r) {
+                        reposed.extend(o.iter().copied());
+                    }
+                }
                 doc::Mark::Prop(r, name)
                     if matches!(
                         name.as_str(),
@@ -2425,9 +2434,7 @@ fn affects_parent_draw(class: &str) -> bool {
                         continue;
                     }
                     if let Some(&idx) = self.index.get(&r) {
-                        if name == cframe {
-                            moved.insert(r);
-                        } else if ns == "Locked" {
+                        if ns == "Locked" {
                             self.parts[idx].locked = matches!(doc.prop(r, "Locked"), Some(Variant::Bool(true)));
                         } else if style_prop(ns) {
                             restyled.insert(r);
@@ -2435,8 +2442,7 @@ fn affects_parent_draw(class: &str) -> bool {
                             why[0] += 1;
                             full.insert(r);
                         }
-                    } else if name != cframe
-                        && !Self::non_visual_part_prop(ns)
+                    } else if !Self::non_visual_part_prop(ns)
                         && doc.class_of(r).is_some_and(|c| self.is_part_class(c))
                     {
                         why[0] += 1;
@@ -2456,7 +2462,7 @@ fn affects_parent_draw(class: &str) -> bool {
                     if let Some(o) = motion {
                         reposed.extend(o.iter().copied());
                     }
-                    if let Some(o) = self.owners.get(&r).filter(|_| name != cframe) {
+                    if let Some(o) = self.owners.get(&r) {
                         // A SurfaceAppearance's Color (and its surface controls,
                         // coat and occlusion strengths) are instance data in
                         // Studio (a per-frame tint re-reads no textures or meshes).
