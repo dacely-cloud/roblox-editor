@@ -1,5 +1,6 @@
 // Run from the checkout after scripts/build-nexa-preview.sh. No npm install needed.
 import assert from 'node:assert/strict';
+import {isDeepStrictEqual} from 'node:util';
 import {spawn} from 'node:child_process';
 import {once} from 'node:events';
 import {createReadStream} from 'node:fs';
@@ -549,17 +550,25 @@ async function verify(browser, host, origin, layout, size) {
           stats: count(250, 18, 180, 32, dark) > 3000 && count(250, 18, 180, 32, (r, g, b) => Math.min(r, g, b) > 200) > 30,
           profiler: count(40, 160, 520, 200, dark) > 60000,
         };`);
-      assert.deepEqual(await overlays(0), {stats: false, profiler: false});
+      // Waits for a frame that shows it: a software renderer can need seconds for one.
+      const expectOverlays = async expected => {
+        const deadline = Date.now() + 45000;
+        let actual = await overlays(0);
+        while (!isDeepStrictEqual(actual, expected) && Date.now() < deadline) actual = await overlays(300);
+        assert.deepEqual(actual, expected);
+      };
+      await expectOverlays({stats: false, profiler: false});
       await press('F7', 118, 'F7', 10);
-      assert.deepEqual(await overlays(900), {stats: true, profiler: false});
+      await expectOverlays({stats: true, profiler: false});
       await press('F6', 117, 'F6', 2);
-      assert.deepEqual(await overlays(900), {stats: true, profiler: true});
+      await expectOverlays({stats: true, profiler: true});
       await press('F6', 117, 'F6', 2);
       await press('F7', 118, 'F7', 10);
-      assert.deepEqual(await overlays(900), {stats: false, profiler: false});
+      await expectOverlays({stats: false, profiler: false});
       console.log('Performance Stats and the MicroProfiler opened and closed.');
       async function expectQuality(level, aa) {
-        for (let attempt = 0; attempt < 30; ++attempt) {
+        const deadline = Date.now() + 45000;
+        while (Date.now() < deadline) {
           const actual = await renderQuality();
           if (actual.level === level && actual.aa === aa) return;
           await pause(100);
