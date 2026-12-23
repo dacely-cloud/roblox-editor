@@ -5784,19 +5784,63 @@ impl ExtraViewportScene {
     }
 }
 
-/// Reusable per-frame scratch buffers for `Renderer::render` so culling and
-/// sorting don't reallocate 8 Vecs every frame.
+/// Per-frame items one worker culls at least: fewer take less time than waking it.
+const PER_FRAME_SHARE: usize = 512;
+
+/// What one share of the per-frame items draws, in the items' order.
 #[derive(Default)]
-struct CullScratch {
+struct PerFrameLists {
     dyn_opaque: Vec<((usize, usize), InstanceRaw, f32)>,
     dyn_cutout: Vec<((usize, usize), InstanceRaw, f32)>,
     dyn_decal: Vec<((usize, usize), InstanceRaw)>,
     blended: Vec<(f32, (usize, usize), InstanceRaw)>,
     surface_decals: Vec<(f32, (usize, usize), InstanceRaw)>,
     water: Vec<((usize, usize), InstanceRaw)>,
-    raw: Vec<InstanceRaw>,
     shadow_opaque: Vec<((usize, usize), InstanceRaw, f32)>,
     shadow_cutout: Vec<((usize, usize), InstanceRaw, f32)>,
+    /// Items in view, but too far away or too small to draw.
+    lod_skipped: usize,
+    /// Terrain water's whole box is in view (its pieces may all be culled): the frame
+    /// still takes the water path, as with the water drawn whole.
+    water_seen: bool,
+}
+
+impl PerFrameLists {
+    fn clear(&mut self) {
+        self.dyn_opaque.clear();
+        self.dyn_cutout.clear();
+        self.dyn_decal.clear();
+        self.blended.clear();
+        self.surface_decals.clear();
+        self.water.clear();
+        self.shadow_opaque.clear();
+        self.shadow_cutout.clear();
+        self.lod_skipped = 0;
+        self.water_seen = false;
+    }
+
+    /// Adds the next share's lists after these; `next` keeps its buffers.
+    fn append(&mut self, next: &mut Self) {
+        self.dyn_opaque.append(&mut next.dyn_opaque);
+        self.dyn_cutout.append(&mut next.dyn_cutout);
+        self.dyn_decal.append(&mut next.dyn_decal);
+        self.blended.append(&mut next.blended);
+        self.surface_decals.append(&mut next.surface_decals);
+        self.water.append(&mut next.water);
+        self.shadow_opaque.append(&mut next.shadow_opaque);
+        self.shadow_cutout.append(&mut next.shadow_cutout);
+        self.lod_skipped += next.lod_skipped;
+        self.water_seen |= next.water_seen;
+    }
+}
+
+/// Reusable per-frame scratch buffers for `Renderer::render` so culling and
+/// sorting don't reallocate 8 Vecs every frame.
+#[derive(Default)]
+struct CullScratch {
+    /// Each worker's share of the per-frame lists; joined into the first.
+    per_frame_lists: Vec<PerFrameLists>,
+    raw: Vec<InstanceRaw>,
     /// Generation key `(items_generation, static_gen, mesh_gen, per_frame.len())`
     /// for `per_frame_bounds`.
     per_frame_key: (u64, u64, u64, usize),
@@ -9932,21 +9976,7 @@ impl Renderer {
         // Per-frame items: moving, new and see-through parts. Reuse persistent
         // scratch buffers to avoid per-frame WASM heap allocations.
         let mut scratch = std::mem::take(&mut self.cull_scratch);
-        scratch.dyn_opaque.clear();
-        scratch.dyn_cutout.clear();
-        scratch.dyn_decal.clear();
-        scratch.blended.clear();
-        scratch.surface_decals.clear();
-        scratch.water.clear();
         scratch.raw.clear();
-        scratch.shadow_opaque.clear();
-        scratch.shadow_cutout.clear();
-        let dyn_opaque = &mut scratch.dyn_opaque;
-        let dyn_cutout = &mut scratch.dyn_cutout;
-        let dyn_decal = &mut scratch.dyn_decal;
-        let blended = &mut scratch.blended;
-        let surface_decals = &mut scratch.surface_decals;
-        let water = &mut scratch.water;
         // Moving casters the view leaves out (out of view, past the draw
         // distance or too small on screen) that can still cast into a sun
         // cascade or a shadowed light's range: drawn into those shadow maps
@@ -9955,8 +9985,6 @@ impl Renderer {
         // ShadowCascadeDispatchView::cullJob queries the octree with the
         // cascade's light frustum (Frustum::expandCameraWithBorderAndExtendDepth),
         // ShadowFrustumDispatchView::cullJob a light's].
-        let shadow_opaque = &mut scratch.shadow_opaque;
-        let shadow_cutout = &mut scratch.shadow_cutout;
         let shadow_cull = frame.quality.unwrap_or(crate::quality::Profile::at(21)).shadow_cull_texels();
         // Each cascade's caster box (cascade-relative) and its smallest caster radius (studs).
         let cascade_reach: Vec<([glam::Vec4; 5], Vec3, f32)> = if frame.shadows {
@@ -10006,9 +10034,6 @@ impl Renderer {
                     .any(|(p, centre, r_min)| r >= *r_min && sphere_visible_rel(p, *centre, c, r)))
                 || lit_reach.iter().any(|(p, reach)| (c - *p).length() <= reach + r)
         };
-        // Terrain water's whole box is in view (its pieces may all be culled):
-        // the frame still takes the water path, as with the water drawn whole.
-        let mut water_seen = false;
         let pf_key = (self.items_generation, self.static_gen, self.mesh_gen, self.per_frame.len());
         if scratch.per_frame_key != pf_key {
             scratch.per_frame_key = pf_key;
@@ -10043,105 +10068,120 @@ impl Renderer {
                 }
             }
         }
-        let occ_active = self.occlusion.is_active();
-        for &(r, b_center, b_rad, b_flags) in &scratch.per_frame_bounds {
-            let in_view = sphere_visible_rel(&planes, cam, b_center, b_rad);
-            let dist = (b_center - cam).length();
-            let occluded_whole = in_view
-                && occ_active
-                && (b_flags & 2) == 0
-                && self.occlusion.is_occluded(b_center - Vec3::splat(b_rad), b_center + Vec3::splat(b_rad));
-            if !in_view || occluded_whole || dist - b_rad > draw_distance || b_rad < lod_k * (dist - b_rad).max(0.0) {
-                if (b_flags & 2) == 0 && !(any_shadow && (b_flags & 1) != 0 && casts_into(b_center, b_rad)) {
-                    stats.lod_skipped += usize::from(in_view && !occluded_whole);
-                    continue;
-                }
-            }
-            let Some(item) = self.items.get(&r) else {
-                continue;
-            };
-            let solid_host = item.draws.first().is_none_or(|h| {
-                h.tex_mode != TexMode::Decal
-                    && (!shows(h) || (h.alpha >= 0.999 && h.material_id != 1584))
-            });
-            for d in &item.draws {
-                let rad = radius_of(d);
-                if !shows(d) {
-                    continue;
-                }
-                let in_view = !occluded_whole && sphere_visible_rel(&planes, cam, d.xf.pos, rad);
-                let dist = (d.xf.pos - cam).length();
-                let occluded_draw = in_view
+        // In shares over the worker threads; joined in order, the lists are one pass's.
+        let (items, meshes, occlusion) = (&self.items, &self.meshes, &self.occlusion);
+        let occ_active = occlusion.is_active();
+        let cull_share = |share: &[(Ref, Vec3, f32, u8)], out: &mut PerFrameLists| {
+            for &(r, b_center, b_rad, b_flags) in share {
+                let in_view = sphere_visible_rel(&planes, cam, b_center, b_rad);
+                let dist = (b_center - cam).length();
+                let occluded_whole = in_view
                     && occ_active
                     && (b_flags & 2) == 0
-                    && d.material != 5.0
-                    && self.occlusion.is_occluded(d.xf.pos - Vec3::splat(rad), d.xf.pos + Vec3::splat(rad));
-                // Match the static batch's nearest box distance at the draw
-                // boundary, including broad, thin Parts that face the camera.
-                let beyond_limit = dist > draw_distance && (dist - rad > draw_distance
-                    || mesh_lod_view.distance_squared(&to_raw(d, item.bias)) > draw_dist_sq);
-                if !in_view || occluded_draw || beyond_limit || rad < lod_k * (dist - rad).max(0.0) {
-                    stats.lod_skipped += usize::from(in_view && !occluded_draw);
-                    let pass = pass_of(d);
-                    if any_shadow && d.cast_shadow && matches!(pass, Some(Pass::Opaque | Pass::Cutout)) {
-                        // (a skinned mesh's vertices can leave its box: kept)
-                        if self.meshes.get(mesh_slot(d)).is_some_and(|m| m.storage) || casts_into(d.xf.pos, rad) {
-                            let list = if pass == Some(Pass::Opaque) { &mut *shadow_opaque } else { &mut *shadow_cutout };
-                            list.push((draw_key(d), to_raw(d, item.bias), rad));
-                        }
+                    && occlusion.is_occluded(b_center - Vec3::splat(b_rad), b_center + Vec3::splat(b_rad));
+                if !in_view || occluded_whole || dist - b_rad > draw_distance || b_rad < lod_k * (dist - b_rad).max(0.0) {
+                    if (b_flags & 2) == 0 && !(any_shadow && (b_flags & 1) != 0 && casts_into(b_center, b_rad)) {
+                        out.lod_skipped += usize::from(in_view && !occluded_whole);
+                        continue;
                     }
-                    continue;
                 }
-                // A piece of terrain water: frustum-culled and occlusion-culled by its own box
-                // (every piece has the whole water's box; game_view.rs).
-                let piece_hidden = d.material == 5.0
-                    && d.custom_mesh.is_some()
-                    && self.meshes.get(mesh_slot(d)).and_then(|m| m.bounds).is_some_and(|(lo, hi)| {
-                        let c = d.xf.pos + d.xf.rot * ((lo + hi) * 0.5 * d.size);
-                        let half = (hi - lo) * 0.5 * d.size;
-                        let rad_p = half.length();
-                        if !sphere_visible_rel(&planes, cam, c, rad_p) {
-                            return true;
-                        }
-                        if self.occlusion.is_active() {
-                            let r = d.xf.rot;
-                            let ext = r.x_axis.abs() * half.x + r.y_axis.abs() * half.y + r.z_axis.abs() * half.z;
-                            return self.occlusion.is_occluded(c - ext, c + ext);
-                        }
-                        false
-                    });
-                let raw = to_raw(d, item.bias);
-                match pass_of(d) {
-                    Some(Pass::Opaque) => dyn_opaque.push((draw_key(d), raw, rad)),
-                    Some(Pass::Cutout) => dyn_cutout.push((draw_key(d), raw, rad)),
-                    Some(Pass::Decal) => dyn_decal.push((draw_key(d), raw)),
-                    // A see-through union is drawn two-sided (its winding
-                    // isn't trusted): from inside its box every face Studio
-                    // would draw faces away, so nothing shows (Place B's
-                    // camera inside a Neon union). File meshes have known
-                    // sides: Studio draws a translucent sheet's front from
-                    // inside its box and culls its back (both sides when
-                    // DoubleSided; checks/translucent-inside), as the GPU
-                    // does here. (Not terrain water, material 5, nor
-                    // decals: their boxes span the map / the host.)
-                    None if d.custom_mesh.is_some() && !self.culling_known(mesh_slot(d)) && d.material != 5.0 && d.tex_mode != TexMode::Decal && camera_inside(d, cam) => {}
-                    // Terrain water: its own pass (water.rs).
-                    None if d.custom_mesh.is_some() && d.material == 5.0 => {
-                        water_seen = true;
-                        if !piece_hidden {
-                            water.push((draw_key(d), raw));
-                        }
+                let Some(item) = items.get(&r) else {
+                    continue;
+                };
+                let solid_host = item.draws.first().is_none_or(|h| {
+                    h.tex_mode != TexMode::Decal
+                        && (!shows(h) || (h.alpha >= 0.999 && h.material_id != 1584))
+                });
+                for d in &item.draws {
+                    let rad = radius_of(d);
+                    if !shows(d) {
+                        continue;
                     }
-                    None if solid_host && d.tex_mode == TexMode::Decal && d.texture.is_some() => {
-                        surface_decals.push((dist, draw_key(d), raw))
+                    let in_view = !occluded_whole && sphere_visible_rel(&planes, cam, d.xf.pos, rad);
+                    let dist = (d.xf.pos - cam).length();
+                    let occluded_draw = in_view
+                        && occ_active
+                        && (b_flags & 2) == 0
+                        && d.material != 5.0
+                        && occlusion.is_occluded(d.xf.pos - Vec3::splat(rad), d.xf.pos + Vec3::splat(rad));
+                    // Match the static batch's nearest box distance at the draw
+                    // boundary, including broad, thin Parts that face the camera.
+                    let beyond_limit = dist > draw_distance && (dist - rad > draw_distance
+                        || mesh_lod_view.distance_squared(&to_raw(d, item.bias)) > draw_dist_sq);
+                    if !in_view || occluded_draw || beyond_limit || rad < lod_k * (dist - rad).max(0.0) {
+                        out.lod_skipped += usize::from(in_view && !occluded_draw);
+                        let pass = pass_of(d);
+                        if any_shadow && d.cast_shadow && matches!(pass, Some(Pass::Opaque | Pass::Cutout)) {
+                            // (a skinned mesh's vertices can leave its box: kept)
+                            if meshes.get(mesh_slot(d)).is_some_and(|m| m.storage) || casts_into(d.xf.pos, rad) {
+                                let list = if pass == Some(Pass::Opaque) { &mut out.shadow_opaque } else { &mut out.shadow_cutout };
+                                list.push((draw_key(d), to_raw(d, item.bias), rad));
+                            }
+                        }
+                        continue;
                     }
-                    None => {
-                        let depth = (d.xf.pos - cam).dot(blend_axis);
-                        blended.push((depth, draw_key(d), raw));
+                    // A piece of terrain water: frustum-culled and occlusion-culled by its own box
+                    // (every piece has the whole water's box; game_view.rs).
+                    let piece_hidden = d.material == 5.0
+                        && d.custom_mesh.is_some()
+                        && meshes.get(mesh_slot(d)).and_then(|m| m.bounds).is_some_and(|(lo, hi)| {
+                            let c = d.xf.pos + d.xf.rot * ((lo + hi) * 0.5 * d.size);
+                            let half = (hi - lo) * 0.5 * d.size;
+                            let rad_p = half.length();
+                            if !sphere_visible_rel(&planes, cam, c, rad_p) {
+                                return true;
+                            }
+                            if occlusion.is_active() {
+                                let r = d.xf.rot;
+                                let ext = r.x_axis.abs() * half.x + r.y_axis.abs() * half.y + r.z_axis.abs() * half.z;
+                                return occlusion.is_occluded(c - ext, c + ext);
+                            }
+                            false
+                        });
+                    let raw = to_raw(d, item.bias);
+                    match pass_of(d) {
+                        Some(Pass::Opaque) => out.dyn_opaque.push((draw_key(d), raw, rad)),
+                        Some(Pass::Cutout) => out.dyn_cutout.push((draw_key(d), raw, rad)),
+                        Some(Pass::Decal) => out.dyn_decal.push((draw_key(d), raw)),
+                        // A see-through union is drawn two-sided (its winding
+                        // isn't trusted): from inside its box every face Studio
+                        // would draw faces away, so nothing shows (Place B's
+                        // camera inside a Neon union). File meshes have known
+                        // sides: Studio draws a translucent sheet's front from
+                        // inside its box and culls its back (both sides when
+                        // DoubleSided; checks/translucent-inside), as the GPU
+                        // does here. (Not terrain water, material 5, nor
+                        // decals: their boxes span the map / the host.)
+                        None if d.custom_mesh.is_some() && !culling_known(meshes, mesh_slot(d)) && d.material != 5.0 && d.tex_mode != TexMode::Decal && camera_inside(d, cam) => {}
+                        // Terrain water: its own pass (water.rs).
+                        None if d.custom_mesh.is_some() && d.material == 5.0 => {
+                            out.water_seen = true;
+                            if !piece_hidden {
+                                out.water.push((draw_key(d), raw));
+                            }
+                        }
+                        None if solid_host && d.tex_mode == TexMode::Decal && d.texture.is_some() => {
+                            out.surface_decals.push((dist, draw_key(d), raw))
+                        }
+                        None => {
+                            let depth = (d.xf.pos - cam).dot(blend_axis);
+                            out.blended.push((depth, draw_key(d), raw));
+                        }
                     }
                 }
             }
+        };
+        let shares = roblox_editor_core::pool::shares(&scratch.per_frame_bounds, PER_FRAME_SHARE, &mut scratch.per_frame_lists, |share, out| {
+            out.clear();
+            cull_share(share, out);
+        });
+        let (first, others) = shares.split_at_mut(1);
+        for share in others {
+            first[0].append(share);
         }
+        let PerFrameLists { dyn_opaque, dyn_cutout, dyn_decal, blended, surface_decals, water, shadow_opaque, shadow_cutout, lod_skipped, water_seen } = &mut first[0];
+        let water_seen = *water_seen;
+        stats.lod_skipped += *lod_skipped;
         drop(r_scope);
         let r_scope = roblox_editor_core::bench::scope("r_sort_upload");
         // (stable sorts of indices: the same order as sorting the 144-byte
@@ -12584,8 +12624,13 @@ impl Renderer {
     /// Whether the slot's sides are known (built-in shapes, file meshes)
     /// rather than drawn two-sided for an unknown winding (CSG).
     fn culling_known(&self, slot: usize) -> bool {
-        slot < BUILTIN_MESHES || self.meshes.get(slot).is_some_and(|m| m.cull.is_some())
+        culling_known(&self.meshes, slot)
     }
+}
+
+/// Whether the mesh in `slot` has known sides (drawn one-sided when see-through).
+fn culling_known(meshes: &[Mesh], slot: usize) -> bool {
+    slot < BUILTIN_MESHES || meshes.get(slot).is_some_and(|m| m.cull.is_some())
 }
 
 /// Index into `Renderer::meshes`: built-in shapes first, then loaded meshes.
