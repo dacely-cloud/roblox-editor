@@ -579,19 +579,21 @@ async function verify(browser, host, origin, layout, size) {
       await press('Tab', 9);
       await press('ArrowLeft', 37);
       await expectQuality('20', aa);
-      // Tap the middle of the Settings slider on the 600 × 400 fixture.
-      await pause(900);
-      for (const type of ['mouseMoved', 'mousePressed', 'mouseReleased']) {
-        await call('Input.dispatchMouseEvent', {
-          type, x: 409, y: 114, button: 'left', buttons: type === 'mousePressed' ? 1 : 0, clickCount: 1
-        });
-        await pause(90);
+      // Tap the middle of the Settings slider on the 600 × 400 fixture. The menu takes
+      // no tap before it has slid in, so tap until one is taken.
+      for (const deadline = Date.now() + 45000; (await renderQuality()).level === '20' && Date.now() < deadline;) {
+        for (const type of ['mouseMoved', 'mousePressed', 'mouseReleased']) {
+          await call('Input.dispatchMouseEvent', {
+            type, x: 409, y: 114, button: 'left', buttons: type === 'mousePressed' ? 1 : 0, clickCount: 1
+          });
+          await pause(90);
+        }
+        await pause(500);
       }
       await expectQuality('11', 'edge-filter');
       await press('Home', 36);
       await expectQuality('1', 'edge-filter');
       await command('restart', 'playing');
-      await pause(900);
       await expectQuality('1', 'edge-filter');
       await press('Escape', 27);
       await press('Tab', 9);
