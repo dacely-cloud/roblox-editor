@@ -415,7 +415,7 @@ local function render_subscription(request)
         label('Price',request.display_price or '',228,40,22)
         label('LegalDisclosure',request.trial and ('By clicking “Try it for free,” you agree to the Roblox Subscription Terms. Your free trial will end in '..request.trial..' and you will be charged automatically each month and can cancel at any time.') or 'By subscribing, you agree to the Roblox Subscription Terms. You will be charged automatically each month and can cancel at any time.',276,66,14)
     end
-    local close=Instance.new('TextButton');close.Name='CloseAffordance';close.Text='×';close.Size=UDim2.fromOffset(32,32);close.Position=UDim2.new(1,-40,0,8);button_look(close);close.Parent=frame
+    local close=Instance.new('TextButton');close.Name='CloseAffordance';close.Text='×';close.TextSize=22;close.Size=UDim2.fromOffset(32,32);close.Position=UDim2.new(1,-40,0,8);button_look(close);close.Parent=frame
     close.Activated:Connect(function()module.close(request.token)end)
     local buy=Instance.new('TextButton');buy.Name=request.error and 'OK' or 'Subscribe';buy.Modal=true;buy.Size=UDim2.new(1,-40,0,42);buy.Position=UDim2.fromOffset(20,358);buy.Text=request.error and 'OK' or request.trial and 'Try it for free' or 'Subscribe';buy.TextSize=18;button_look(buy,true);buy.Parent=frame
     buy.Activated:Connect(function()if request.error then module.close(request.token)else module.confirm(request.token)end end)
@@ -431,7 +431,7 @@ local function render(request)
     local disclaimer=Instance.new('TextLabel');disclaimer.Name='TestPurchaseText';disclaimer.Size=UDim2.new(1,-32,0,42);disclaimer.Position=UDim2.fromOffset(16,152);disclaimer.BackgroundTransparency=1;disclaimer.TextColor3=Color3.fromRGB(190,190,190);disclaimer.TextSize=14;disclaimer.TextWrapped=true;disclaimer.Text='This is a test purchase. Your account will not be charged.';disclaimer.Visible=not request.error;font(disclaimer);disclaimer.Parent=frame
     local cancel=Instance.new('TextButton');cancel.Name='Cancel';cancel.Modal=true;cancel.Size=UDim2.new(.5,-28,0,40);cancel.Position=UDim2.fromOffset(16,220);cancel.Text=request.error and 'OK' or 'Cancel';cancel.TextSize=18;button_look(cancel);cancel.Parent=frame
     local buy=Instance.new('TextButton');buy.Name='Buy';buy.Modal=true;buy.Size=UDim2.new(.5,-28,0,40);buy.Position=UDim2.new(.5,12,0,220);buy.Text='Buy';buy.TextSize=18;buy.Visible=not request.error;button_look(buy,true);buy.Parent=frame
-    local close=Instance.new('TextButton');close.Name='CloseAffordance';close.Text='×';close.Size=UDim2.fromOffset(32,32);close.Position=UDim2.new(1,-40,0,8);button_look(close);close.Parent=frame
+    local close=Instance.new('TextButton');close.Name='CloseAffordance';close.Text='×';close.TextSize=22;close.Size=UDim2.fromOffset(32,32);close.Position=UDim2.new(1,-40,0,8);button_look(close);close.Parent=frame
     close.Activated:Connect(function()module.close(request.token)end)
     cancel.Activated:Connect(function()module.close(request.token)end)
     buy.Activated:Connect(function()module.confirm(request.token)end)
