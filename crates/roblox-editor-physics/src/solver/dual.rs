@@ -249,6 +249,7 @@ pub struct DualBatch {
     /// The direct solve of the LDL set (linsys.rs, lane JOINTS); kept between ticks
     /// for its cached symbolic structure (DUAL §6.4).
     pub ldl_solver: crate::solver::linsys::DualLdl,
+    wound: WoundUp,
 }
 
 /// J (24, lane-interleaved, §0.3) from a scratch row's two Jacobians.
@@ -374,6 +375,22 @@ fn add_block(u: &mut [[f32; 12]], pair: [u32; 2], d: &[[f32; 2]; 3], w: &[[f32; 
             out[a] = (Vec4::from_array(out[a]) + delta).to_array();
         }
     }
+}
+
+/// What `weaken_wound_up_groups` works with, kept between solves for its memory.
+#[derive(Default)]
+struct WoundUp {
+    /// Per body: the lowest body that joints connect it to, and whether it has a joint.
+    group: Vec<u32>,
+    jointed: Vec<bool>,
+    /// Per row (`pair`, then `ldl.pair`): the group whose own impulse it is.
+    inside: Vec<Option<usize>>,
+    /// u of the groups' own impulses alone.
+    own: Vec<[f32; 12]>,
+    /// f = ½·a²·quad − a·slope + the rest, a the size of a group's own impulses.
+    quad: Vec<[f64; 2]>,
+    slope: Vec<[f64; 2]>,
+    size: Vec<[f64; 2]>,
 }
 
 impl DualBatch {
@@ -651,6 +668,9 @@ impl DualBatch {
             let l = [self.ldl.lambda[r][0] as f32, self.ldl.lambda[r][1] as f32];
             add_lane(&mut self.u, self.ldl.pair[r], l, &self.ldl.w[r]);
         }
+        if nl > 0 {
+            self.weaken_wound_up_groups();
+        }
         if crate::solver::step::pose_trace() {
             for (b, u) in self.u.iter().enumerate() {
                 eprintln!("u warm body {b} dth [{:e} {:e} {:e}] dw [{:e} {:e} {:e}]", u[3], u[7], u[11], u[2], u[6], u[10]);
@@ -694,6 +714,128 @@ impl DualBatch {
         // §4.3 step 5: it = cfg+4+1 .. cfg+0 − 1, full sweeps incl. Studio.
         for _ in pre + 1..cfg.sweeps {
             self.sweep(true);
+        }
+    }
+
+    /// Not Studio's (its handling of this case is not published): keeps last step's impulses from
+    /// putting energy into jointed bodies. Joints and the contacts between the bodies they join (a
+    /// limp character's thigh against its own root part) press against each other, and their kept
+    /// impulses wind up. When one of them ends or turns, the rest of the balance alone is a push
+    /// the sweeps do not take back whole: a rig of kinetic energy 112 started a step at 6·10⁷, was
+    /// left with 2·10⁴ after it and flew 30 studs up.
+    ///
+    /// The sweeps bring f(λ) = ½·λᵀ(A + ε)λ − λᵀ·rhs down. Per lane and group of bodies that
+    /// joints connect, f is a parabola in the size of the impulses inside the group and between it
+    /// and what does not move (a limb is also caught between the torso and the floor), with
+    /// everything else as it is: where dropping them gives a lower f than keeping them, they are
+    /// scaled to its lowest point (0 ≤ a < ½; a scaled λ keeps its bounds and friction cones).
+    /// Any other start stays as it is, and so do all other contacts: they carry a stack that has
+    /// just landed.
+    fn weaken_wound_up_groups(&mut self) {
+        let mut wound = std::mem::take(&mut self.wound);
+        self.weaken_wound_up(&mut wound);
+        self.wound = wound;
+    }
+
+    fn weaken_wound_up(&mut self, wound: &mut WoundUp) {
+        let WoundUp { group, jointed, inside, own, quad, slope, size } = wound;
+        // The groups: each body's is the lowest of its bodies.
+        group.clear();
+        group.extend(0..self.u.len() as u32);
+        let find = |group: &mut [u32], mut b: u32| {
+            while group[b as usize] != b {
+                group[b as usize] = group[group[b as usize] as usize];
+                b = group[b as usize];
+            }
+            b
+        };
+        let moves = |b: u32| b != NONE && self.scale[b as usize] != 0.0;
+        jointed.clear();
+        jointed.resize(group.len(), false);
+        for &[a, b] in &self.ldl.pair {
+            for b in [a, b] {
+                if moves(b) {
+                    jointed[b as usize] = true;
+                }
+            }
+            if moves(a) && moves(b) {
+                let (a, b) = (find(group, a), find(group, b));
+                group[a.max(b) as usize] = a.min(b);
+            }
+        }
+        for b in 0..group.len() as u32 {
+            group[b as usize] = find(group, b);
+        }
+        let of = |b: u32| if moves(b) { Some(group[b as usize] as usize).filter(|_| jointed[b as usize]) } else { None };
+        inside.clear();
+        inside.extend(self.pair.iter().chain(&self.ldl.pair).map(|&[a, b]| match (moves(a), moves(b)) {
+            (true, true) => of(a).filter(|_| of(a) == of(b)),
+            (true, false) => of(a),
+            _ => of(b),
+        }));
+        let (inside, inside_ldl) = inside.split_at(self.pair.len());
+        // u of the impulses inside the groups alone.
+        own.clear();
+        own.resize(self.u.len(), [0.0f32; 12]);
+        for r in 0..self.st.len() {
+            if inside[r].is_some() {
+                add_lane(own, self.pair[r], [self.st[r][6] as f32, self.st[r][7] as f32], &self.w[r]);
+            }
+        }
+        for r in 0..self.ldl.len() {
+            if inside_ldl[r].is_some() {
+                let l = [self.ldl.lambda[r][0] as f32, self.ldl.lambda[r][1] as f32];
+                add_lane(own, self.ldl.pair[r], l, &self.ldl.w[r]);
+            }
+        }
+        // f = ½·a²·quad − a·slope + the rest, a the size of a group's own impulses.
+        for sum in [&mut *quad, &mut *slope] {
+            sum.clear();
+            sum.resize(self.u.len(), [0.0f64; 2]);
+        }
+        for r in 0..self.st.len() {
+            let Some(g) = inside[r] else { continue };
+            let (own, all) = (dot_lane(&self.j[r], own, self.pair[r]), dot_lane(&self.j[r], &self.u, self.pair[r]));
+            for l in 0..2 {
+                // st's rhs carries the row's scale s (step 1); a row without mass has s = 0.
+                let s = rcp(self.diag[r][l]) * self.omega[r][l];
+                if s != 0.0 {
+                    quad[g][l] += self.st[r][6 + l] * own[l] as f64;
+                    slope[g][l] += self.st[r][6 + l] * (self.st[r][4 + l] / s as f64 - (all[l] - own[l]) as f64);
+                }
+            }
+        }
+        for r in 0..self.ldl.len() {
+            let Some(g) = inside_ldl[r] else { continue };
+            let p = self.ldl.pair[r];
+            let (own, all) = (dot_lane(&self.ldl.j[r], own, p), dot_lane(&self.ldl.j[r], &self.u, p));
+            for l in 0..2 {
+                let x = self.ldl.lambda[r][l];
+                quad[g][l] += x * (own[l] as f64 + self.ldl.eps[r][l] as f64 * x);
+                slope[g][l] += x * (self.ldl.rhs[r][l] as f64 - (all[l] - own[l]) as f64);
+            }
+        }
+        size.clear();
+        size.extend(quad.iter().zip(&*slope).map(|(q, s)| [0, 1].map(|l| if 0.5 * q[l] > s[l] { (s[l] / q[l]).max(0.0) } else { 1.0 })));
+        if size.iter().all(|a| *a == [1.0; 2]) {
+            return;
+        }
+        for r in 0..self.st.len() {
+            if let Some(g) = inside[r] {
+                self.st[r][6] *= size[g][0];
+                self.st[r][7] *= size[g][1];
+            }
+        }
+        for r in 0..self.ldl.len() {
+            if let Some(g) = inside_ldl[r] {
+                self.ldl.lambda[r][0] *= size[g][0];
+                self.ldl.lambda[r][1] *= size[g][1];
+            }
+        }
+        for (b, (u, own)) in self.u.iter_mut().zip(&*own).enumerate() {
+            for (k, (u, own)) in u.iter_mut().zip(own).enumerate() {
+                *u += (size[group[b] as usize][k & 1] - 1.0) as f32 * own;
+            }
         }
     }
 

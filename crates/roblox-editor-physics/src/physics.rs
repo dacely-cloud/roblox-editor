@@ -10773,6 +10773,49 @@ mod tests {
         (parts, ends)
     }
 
+    /// How far the two sides of the rig's joints are apart, and its fastest part.
+    fn rig_state(p: &Physics, parts: &[Ref], ends: &[[(Ref, Vec3); 2]]) -> (f32, f32) {
+        let place = |(r, off): (Ref, Vec3)| {
+            let b = p.world.bodies[p.body_of(r).unwrap()].position();
+            gv(b.translation) + crate::solver::body::q(b.rotation) * off
+        };
+        let gap = ends.iter().map(|&[a, b]| (place(a) - place(b)).length()).fold(0.0, f32::max);
+        let speed = |&r: &Ref| gv(p.world.bodies[p.body_of(r).unwrap()].linvel()).length();
+        (gap, parts.iter().map(speed).fold(0.0, f32::max))
+    }
+
+    /// One ragdoll whose limbs belong to both halves of local Play (d09d239): it falls, lands and
+    /// comes to rest as one owner's does, whichever limbs are whose.
+    #[test]
+    fn a_ragdoll_split_over_both_halves_stays_joined() {
+        type Mine = fn(usize) -> bool;
+        let splits: [(&str, Option<Mine>); 4] =
+            [("one owner", None), ("in turn", Some(|i| i % 2 == 1)), ("limbs the player's", Some(|i| i > 1)), ("trunk the player's", Some(|i| i <= 1))];
+        for (name, mine) in splits {
+            let mut doc = Document::new_place();
+            let ws = doc.workspace().unwrap();
+            doc.dom.insert(ws, part("Ground", Vec3::new(0.0, -0.5, 0.0), true).with_property("Size", Vector3::new(200.0, 1.0, 200.0)));
+            let (parts, ends) = limp_rig(&mut doc, Vec3::Y * 4.0, false);
+            let mut p = Physics::new(&mut doc);
+            p.set_velocity(parts[1], Vec3::new(12.0, 6.0, 12.0));
+            // The landing strains the joints for a moment, with one owner too.
+            let (mut landing, mut gap, mut fast, mut rest) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+            for f in 0..600 {
+                match mine {
+                    None => run(&mut p, &mut doc, 1),
+                    Some(mine) => preview_frame(&mut p, &mut doc, |r| parts.iter().position(|&x| x == r).is_some_and(mine)),
+                }
+                let (g, s) = rig_state(&p, &parts, &ends);
+                fast = fast.max(s);
+                if f < 120 { landing = landing.max(g) } else { gap = gap.max(g) }
+                if f >= 540 {
+                    rest = rest.max(s);
+                }
+            }
+            assert!(landing < 0.6 && gap < 0.1 && fast < 60.0 && rest < 0.5, "{name}: joints {landing} studs apart landing, {gap} later, up to {fast} studs/s, {rest} at rest");
+        }
+    }
+
     /// A ragdoll script turns CanCollide on again every frame after the character turned it off:
     /// the rig moves exactly as one nobody writes to, and a real change still takes effect.
     #[test]
@@ -10800,6 +10843,47 @@ mod tests {
             at
         };
         assert_eq!(play(true), play(false));
+    }
+
+    /// Limp characters on a floor press their thighs and arms against their own root part. They
+    /// may tip over and fall, but win no energy: before, kept impulses of such joints and contacts,
+    /// out of balance once one of them had gone, pushed them (0.8 studs here, 30 in a place with
+    /// ten ragdolls). Measured as the height that the won energy would lift the rig.
+    #[test]
+    fn a_limp_rig_wins_no_energy_from_its_own_root_part() {
+        let height = |p: &Physics, parts: &[Ref]| {
+            let mut bodies: Vec<_> = parts.iter().map(|&r| p.body_of(r).unwrap()).collect();
+            bodies.sort_by_key(|h| h.into_raw_parts());
+            bodies.dedup();
+            let (mut e, mut m) = (0.0f32, 0.0f32);
+            for b in bodies.iter().map(|&h| &p.world.bodies[h]) {
+                let spin = b.rotation().inverse() * b.angvel();
+                let inertia = b.mass_properties().local_mprops.principal_inertia();
+                e += b.mass() * (0.5 * gv(b.linvel()).length_squared() + 196.2 * gv(b.center_of_mass()).y);
+                e += 0.5 * (inertia.x * spin.x * spin.x + inertia.y * spin.y * spin.y + inertia.z * spin.z * spin.z);
+                m += b.mass();
+            }
+            e / m / 196.2
+        };
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        doc.dom.insert(ws, part("Ground", Vec3::new(0.0, -0.5, 0.0), true).with_property("Size", Vector3::new(900.0, 1.0, 900.0)));
+        let rigs: Vec<_> = (0..80).map(|i| limp_rig(&mut doc, Vec3::new((i % 20) as f32 * 17.3, 0.5 + 0.037 * i as f32, (i / 20) as f32 * 17.3), true).0).collect();
+        let mut p = Physics::new(&mut doc);
+        let mut low = vec![f32::INFINITY; rigs.len()];
+        let mut won: Vec<(f32, usize)> = vec![(0.0, 0); rigs.len()];
+        for f in 0..60 {
+            run(&mut p, &mut doc, 1);
+            for (i, parts) in rigs.iter().enumerate() {
+                let e = height(&p, parts);
+                low[i] = low[i].min(e);
+                if e - low[i] > won[i].0 {
+                    won[i] = (e - low[i], f);
+                }
+            }
+        }
+        let (i, (most, f)) = won.iter().copied().enumerate().max_by(|a, b| a.1 .0.total_cmp(&b.1 .0)).unwrap();
+        assert!(most < 0.2, "rig {i} won {most} studs in frame {f}");
     }
 
     /// The same place goes the same way every time. Before, bodies were made in
