@@ -537,3 +537,44 @@ test('the shared player reuses the document on initial play and restart', async 
     assert.deepEqual(calls, ['harbor.rbxl', false, true, 'stop']);
   }
 });
+
+// Plays touches into the page's input and lists what the player is sent.
+function touchInput() {
+  const context = {ArrayBuffer, URL, TextDecoder, queueMicrotask, window: new EventTarget(), navigator: {}};
+  const document = Object.assign(new EventTarget(), {hidden: false, activeElement: null, elementFromPoint: () => null});
+  const canvas = Object.assign(new EventTarget(), {focus() {}, getBoundingClientRect: () => ({left: 10, top: 20})});
+  Object.assign(context, {document, self: context.window});
+  pageScript.runInNewContext(context);
+  const sent = [];
+  const typing = {active: () => false, tapped() {}, field: new EventTarget()};
+  context.forwardInput(canvas, typing, (...call) => sent.push(call), new AbortController().signal);
+  const down = new Map();
+  return (type, id, x = 0, y = 0) => {
+    const finger = {identifier: id, clientX: x + 10, clientY: y + 20, force: 0};
+    if (type === 'touchend' || type === 'touchcancel') down.delete(id);
+    else down.set(id, finger);
+    sent.length = 0;
+    const event = Object.assign(new Event(type), {touches: [...down.values()], changedTouches: [finger]});
+    (type === 'touchstart' ? canvas : document).dispatchEvent(event);
+    return JSON.parse(JSON.stringify(sent));
+  };
+}
+
+test('a second finger leaves what the first one holds alone', () => {
+  const act = touchInput();
+  assert.deepEqual(act('touchstart', 1, 5, 6), [['pointer_button', 5, 6, 0, true, 0], ['touch', 1, 0, 5, 6, 0]]);
+  assert.deepEqual(act('touchstart', 2, 50, 60), [['touch', 2, 0, 50, 60, 0]]);
+  assert.deepEqual(act('touchmove', 2, 51, 60), [['touch', 2, 1, 51, 60, 0]]);
+  assert.deepEqual(act('touchend', 2, 51, 60), [['touch', 2, 2, 51, 60, 0]]);
+  assert.deepEqual(act('touchend', 1, 5, 6),
+    [['pointer_button', 5, 6, 0, false, 0], ['pointer_gone'], ['touch', 1, 2, 5, 6, 0]]);
+  assert.deepEqual(act('touchend', 7, 1, 1), [], 'a finger that never touched the game');
+});
+
+test('a touch the system takes over lets go of the pointer without a click', () => {
+  const act = touchInput();
+  act('touchstart', 1, 5, 60);
+  assert.deepEqual(act('touchcancel', 1, 5, 60),
+    [['pointer_moved', 5, 40, 0], ['pointer_button', 5, 40, 0, false, 0], ['pointer_gone'], ['touch', 1, 3, 5, 60, 0]]);
+  assert.deepEqual(act('touchstart', 2, 5, 6), [['pointer_button', 5, 6, 0, true, 0], ['touch', 2, 0, 5, 6, 0]]);
+});
