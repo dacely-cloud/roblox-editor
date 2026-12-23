@@ -42,8 +42,10 @@
 //!   ClickDetector.
 //! - RunLocally: all of it runs on the client instead, for that player alone,
 //!   and nothing goes to the server (ui/3D-drag-detectors "Replication").
-//! - Each player has a drag of its own; a detector somebody drags takes no
-//!   second one (an estimate).
+//! - Every finger, and the cursor, of every player has a drag of its own; a
+//!   detector somebody drags takes no second one (an estimate).
+//! - A drag ends (DragEnd) when its detector is disabled or its part leaves
+//!   the world, and when its player leaves (estimates).
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -58,13 +60,19 @@ use crate::ltypes::*;
 use roblox_editor_core::math::Xform;
 use crate::runtime::*;
 
-/// One player's drag in progress.
+/// What drags: a player's cursor, or one of the player's fingers.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct Hand {
+    pub player: Ref,
+    pub finger: Option<u32>,
+}
+
+/// A drag in progress.
 #[derive(Clone)]
 struct Drag {
     det: Ref,
     part: Ref,
     pivot_inst: Ref,
-    player: Ref,
     start_pivot: Xform,
     /// The clicked part's CFrame at the start.
     part_start: Xform,
@@ -93,8 +101,8 @@ pub struct Pointing<'a> {
 }
 
 thread_local! {
-    /// By document and player.
-    static DRAGS: RefCell<HashMap<(u64, Ref), Drag>> = RefCell::new(HashMap::new());
+    /// By document and hand.
+    static DRAGS: RefCell<HashMap<(u64, Hand), Drag>> = RefCell::new(HashMap::new());
 }
 
 const IDENT: Xform = Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY };
@@ -112,6 +120,18 @@ pub fn detector_for(d: &doc::Document, part: Ref) -> Option<Ref> {
         cur = inst.parent();
     }
     None
+}
+
+/// Whether `player` is still in the game (a destroyed one lingers, unparented).
+fn present(d: &doc::Document, player: Ref) -> bool {
+    d.dom.get_by_ref(player).is_some_and(|p| p.parent().is_some())
+}
+
+/// Whether a drag of `part` by `det` can go on: the part is in the world, and
+/// the detector above it and enabled.
+pub fn holds(d: &doc::Document, det: Ref, part: Ref) -> bool {
+    let owner = d.dom.get_by_ref(det).map(|i| i.parent());
+    owner.is_some_and(|o| o == part || d.is_ancestor(o, part)) && in_workspace(d, part) && boolp(d, det, "Enabled", true)
 }
 
 /// The hit frame Studio passes: the hit point, Y along the surface normal.
@@ -186,13 +206,14 @@ pub fn mode_keys(d: &doc::Document, det: Ref) -> [String; 2] {
 
 /// A press on `part` (hit at `hit`, surface `normal`) starts a drag
 /// if a DragDetector takes it. Returns the detector.
-pub fn start(lua: &Lua, part: Ref, player: Ref, at: &Pointing, hit: Vec3, normal: Vec3) -> mlua::Result<Option<Ref>> {
-    end(lua, player)?;
+pub fn start(lua: &Lua, part: Ref, hand: Hand, at: &Pointing, hit: Vec3, normal: Vec3) -> mlua::Result<Option<Ref>> {
+    end(lua, hand)?;
+    let player = hand.player;
     let (det, policy) = {
         let w = world(lua)?;
         let d = w.d();
         let Some(det) = detector_for(d, part) else { return Ok(None) };
-        let taken = DRAGS.with(|m| m.borrow().iter().any(|((id, who), drag)| *id == d.id && drag.det == det && d.exists(*who)));
+        let taken = DRAGS.with(|m| m.borrow().iter().any(|((id, by), drag)| *id == d.id && drag.det == det && present(d, by.player)));
         if taken {
             return Ok(None);
         }
@@ -228,7 +249,6 @@ pub fn start(lua: &Lua, part: Ref, player: Ref, at: &Pointing, hit: Vec3, normal
                 det,
                 part,
                 pivot_inst,
-                player,
                 start_pivot,
                 part_start: xf(d, part, "CFrame").unwrap_or(IDENT),
                 hit,
@@ -250,10 +270,10 @@ pub fn start(lua: &Lua, part: Ref, player: Ref, at: &Pointing, hit: Vec3, normal
     }
     store_prop(lua, det, "DragFrame", Variant::CFrame(IDENT.to_cframe()))?;
     let id = world(lua)?.d().id;
-    DRAGS.with(|m| m.borrow_mut().insert((id, player), drag));
+    DRAGS.with(|m| m.borrow_mut().insert((id, hand), drag));
     // Studio runs the motion (style function, constraint functions) for the
     // press itself: DragFrame is set when DragStart fires.
-    apply_motion(lua, player, at)?;
+    apply_motion(lua, hand, at)?;
     let args = event_args(lua, "DragStart", player, at.ray, at.view, Some((hit_frame(hit, normal), part)), at.mode)?;
     world(lua)?.fire(det, "DragStart", args);
     Ok(Some(det))
@@ -310,31 +330,31 @@ fn ball_turn(from: (Vec3, f32), to: (Vec3, f32), sight: Vec3, pull: f32, roll: f
 }
 
 /// The cursor moved. Computes the new DragFrame, moves, fires.
-pub fn motion(lua: &Lua, player: Ref, at: &Pointing) -> mlua::Result<()> {
+pub fn motion(lua: &Lua, hand: Hand, at: &Pointing) -> mlua::Result<()> {
     let id = world(lua)?.d().id;
-    let Some(dr) = DRAGS.with(|m| m.borrow().get(&(id, player)).cloned()) else { return Ok(()) };
-    if !apply_motion(lua, player, at)? {
+    let Some(dr) = DRAGS.with(|m| m.borrow().get(&(id, hand)).cloned()) else { return Ok(()) };
+    if !apply_motion(lua, hand, at)? {
         return Ok(());
     }
-    let args = event_args(lua, "DragContinue", dr.player, at.ray, at.view, None, at.mode)?;
+    let args = event_args(lua, "DragContinue", hand.player, at.ray, at.view, None, at.mode)?;
     world(lua)?.fire(dr.det, "DragContinue", args);
     Ok(())
 }
 
 /// The new DragFrame for a cursor ray, applied (moves / goals). False when
 /// a Scriptable detector has no style function (no motion, no event).
-fn apply_motion(lua: &Lua, player: Ref, at: &Pointing) -> mlua::Result<bool> {
+fn apply_motion(lua: &Lua, hand: Hand, at: &Pointing) -> mlua::Result<bool> {
     let &Pointing { ray, view, mode, .. } = at;
     let id = world(lua)?.d().id;
-    let Some(dr) = DRAGS.with(|m| m.borrow().get(&(id, player)).cloned()) else { return Ok(false) };
+    let Some(dr) = DRAGS.with(|m| m.borrow().get(&(id, hand)).cloned()) else { return Ok(false) };
     let o = ray.origin;
     let dir = ray.direction.normalize_or(Vec3::NEG_Z);
     let (style, s) = {
         let w = world(lua)?;
         let d = w.d();
-        if !d.exists(dr.det) {
+        if !holds(d, dr.det, dr.part) {
             drop(w);
-            end(lua, player)?;
+            end(lua, hand)?;
             return Ok(false);
         }
         let (a, _) = axes(d, dr.det);
@@ -384,7 +404,7 @@ fn apply_motion(lua: &Lua, player: Ref, at: &Pointing) -> mlua::Result<bool> {
                 (ball_turn(from, to, dir, pull, roll) * dr.turn).normalize()
             };
             DRAGS.with(|m| {
-                if let Some(e) = m.borrow_mut().get_mut(&(id, player)) {
+                if let Some(e) = m.borrow_mut().get_mut(&(id, hand)) {
                     (e.ball, e.past, e.turn) = (to.0, to.1, turn);
                     e.rolled |= to.1 > 0.0;
                 }
@@ -436,7 +456,7 @@ fn apply_motion(lua: &Lua, player: Ref, at: &Pointing) -> mlua::Result<bool> {
         }
     }
     DRAGS.with(|m| {
-        if let Some(e) = m.borrow_mut().get_mut(&(id, player)) {
+        if let Some(e) = m.borrow_mut().get_mut(&(id, hand)) {
             e.frame = frame;
         }
     });
@@ -461,8 +481,9 @@ fn apply_motion(lua: &Lua, player: Ref, at: &Pointing) -> mlua::Result<bool> {
             let rotate = matches!(style, 5 | 6 | 7);
             roblox_editor_physics::physics::live::set_drag(
                 id,
-                dr.part,
+                dr.det,
                 Some(roblox_editor_physics::physics::live::DragGoal {
+                    part: dr.part,
                     grab_local: dr.part_start.inverse().apply(dr.hit),
                     goal: delta.apply(dr.hit),
                     goal_rot: rotate.then(|| Quat::from_mat3(&(delta.rot * dr.part_start.rot)).normalize()),
@@ -478,28 +499,50 @@ fn apply_motion(lua: &Lua, player: Ref, at: &Pointing) -> mlua::Result<bool> {
     Ok(true)
 }
 
-/// `player` let go (or the detector went away).
-pub fn end(lua: &Lua, player: Ref) -> mlua::Result<()> {
+/// `hand` let go (or the detector went away).
+pub fn end(lua: &Lua, hand: Hand) -> mlua::Result<()> {
     let id = world(lua)?.d().id;
-    let Some(dr) = DRAGS.with(|m| m.borrow_mut().remove(&(id, player))) else { return Ok(()) };
-    roblox_editor_physics::physics::live::set_drag(id, dr.part, None);
+    let Some(dr) = DRAGS.with(|m| m.borrow_mut().remove(&(id, hand))) else { return Ok(()) };
+    roblox_editor_physics::physics::live::set_drag(id, dr.det, None);
     let exists = world(lua)?.d().exists(dr.part);
     if let (Some(was), true) = (dr.restore_anchor, exists) {
         store_prop(lua, dr.part, "Anchored", Variant::Bool(was))?;
     }
     if world(lua)?.d().exists(dr.det) {
-        let args = vec![inst_value(lua, dr.player)?];
+        let args = vec![inst_value(lua, hand.player)?];
         world(lua)?.fire(dr.det, "DragEnd", args);
     }
     Ok(())
+}
+
+/// Ends the drags of this document that cannot go on, also of a hand that
+/// rests, and those of players who left.
+pub fn end_lost(lua: &Lua) -> mlua::Result<()> {
+    if DRAGS.with(|m| m.borrow().is_empty()) {
+        return Ok(());
+    }
+    let lost: Vec<Hand> = {
+        let w = world(lua)?;
+        let d = w.d();
+        DRAGS.with(|m| {
+            let m = m.borrow();
+            m.iter().filter(|((id, hand), dr)| *id == d.id && !(present(d, hand.player) && holds(d, dr.det, dr.part))).map(|((_, hand), _)| *hand).collect()
+        })
+    };
+    lost.into_iter().try_for_each(|hand| end(lua, hand))
+}
+
+/// A Play world has stopped: its drags go with it.
+pub fn forget(doc: u64) {
+    DRAGS.with(|m| m.borrow_mut().retain(|(id, _), _| *id != doc));
 }
 
 /// Script: DragDetector:RestartDrag() — the drag starts again from where
 /// the pivot is now (new start pivot and reference, DragFrame identity).
 pub fn restart(lua: &Lua, det: Ref) -> mlua::Result<()> {
     let id = world(lua)?.d().id;
-    let running = DRAGS.with(|m| m.borrow().iter().find(|((doc, _), dr)| *doc == id && dr.det == det).map(|(_, dr)| dr.clone()));
-    let Some(mut dr) = running else { return Ok(()) };
+    let running = DRAGS.with(|m| m.borrow().iter().find(|((doc, _), dr)| *doc == id && dr.det == det).map(|((_, hand), dr)| (*hand, dr.clone())));
+    let Some((hand, mut dr)) = running else { return Ok(()) };
     {
         let w = world(lua)?;
         let d = w.d();
@@ -512,7 +555,7 @@ pub fn restart(lua: &Lua, det: Ref) -> mlua::Result<()> {
         dr.rolled = false;
     }
     store_prop(lua, det, "DragFrame", Variant::CFrame(IDENT.to_cframe()))?;
-    DRAGS.with(|m| m.borrow_mut().insert((id, dr.player), dr));
+    DRAGS.with(|m| m.borrow_mut().insert((id, hand), dr));
     Ok(())
 }
 
@@ -521,6 +564,10 @@ mod tests {
     use super::*;
     use crate::runtime::{RunMode, Runtime, World};
     use rbx_dom_weak::InstanceBuilder;
+
+    fn cursor(player: Ref) -> Hand {
+        Hand { player, finger: None }
+    }
 
     /// A script connects DragStart / DragContinue / DragEnd (twice each), the
     /// server state machine is driven through a press, two cursor moves and
@@ -577,23 +624,23 @@ det.DragEnd:Connect(function() print("end2") end)
         let ray = |to: Vec3| cursor_ray(eye, to - eye);
         let view = crate::ltypes::look_at(eye, Vec3::new(0.0, 5.0, 0.0), Vec3::Y);
         let hit = Vec3::new(0.0, 5.6, 0.0);
-        motion(lua, player, &Pointing { ray: &ray(hit), view, mode: false, touch: false }).unwrap();
-        end(lua, player).unwrap();
-        assert_eq!(start(lua, other, player, &Pointing { ray: &ray(hit), view, mode: false, touch: false }, hit, Vec3::Y).unwrap(), None);
+        motion(lua, cursor(player), &Pointing { ray: &ray(hit), view, mode: false, touch: false }).unwrap();
+        end(lua, cursor(player)).unwrap();
+        assert_eq!(start(lua, other, cursor(player), &Pointing { ray: &ray(hit), view, mode: false, touch: false }, hit, Vec3::Y).unwrap(), None);
         rt.step(1.0 / 60.0);
-        assert_eq!(start(lua, part, player, &Pointing { ray: &ray(hit), view, mode: false, touch: false }, hit, Vec3::Y).unwrap(), Some(det));
+        assert_eq!(start(lua, part, cursor(player), &Pointing { ray: &ray(hit), view, mode: false, touch: false }, hit, Vec3::Y).unwrap(), Some(det));
         rt.step(1.0 / 60.0);
-        motion(lua, player, &Pointing { ray: &ray(hit + Vec3::X), view, mode: false, touch: false }).unwrap();
+        motion(lua, cursor(player), &Pointing { ray: &ray(hit + Vec3::X), view, mode: false, touch: false }).unwrap();
         rt.step(1.0 / 60.0);
         // A frame with no cursor move: no DragContinue.
         rt.step(1.0 / 60.0);
-        motion(lua, player, &Pointing { ray: &ray(hit + Vec3::X * 2.0), view, mode: false, touch: false }).unwrap();
+        motion(lua, cursor(player), &Pointing { ray: &ray(hit + Vec3::X * 2.0), view, mode: false, touch: false }).unwrap();
         rt.step(1.0 / 60.0);
-        end(lua, player).unwrap();
+        end(lua, cursor(player)).unwrap();
         rt.step(1.0 / 60.0);
         // After the release nothing is being dragged.
-        motion(lua, player, &Pointing { ray: &ray(hit), view, mode: false, touch: false }).unwrap();
-        end(lua, player).unwrap();
+        motion(lua, cursor(player), &Pointing { ray: &ray(hit), view, mode: false, touch: false }).unwrap();
+        end(lua, cursor(player)).unwrap();
         rt.step(1.0 / 60.0);
         let out: Vec<String> = rt
             .leave()
@@ -640,10 +687,10 @@ det.DragEnd:Connect(function() print("end2") end)
         // Straight down on (x, z), so that a level plane moves by as much.
         let down = |x: f32, z: f32| cursor_ray(Vec3::new(x, 20.0, z), Vec3::NEG_Y);
         let step = |who: Ref, x: f32, z: f32, mode: bool| {
-            motion(lua, who, &Pointing { ray: &down(x, z), view, mode, touch: true }).unwrap();
+            motion(lua, cursor(who), &Pointing { ray: &down(x, z), view, mode, touch: true }).unwrap();
         };
         let begin = |part: Ref, who: Ref, at: Vec3| {
-            start(lua, part, who, &Pointing { ray: &down(at.x, at.z), view, mode: false, touch: true }, at, Vec3::Y).unwrap()
+            start(lua, part, cursor(who), &Pointing { ray: &down(at.x, at.z), view, mode: false, touch: true }, at, Vec3::Y).unwrap()
         };
         let frame = |r: Ref| xf(world(lua).unwrap().d(), r, "CFrame").unwrap();
         assert_eq!(begin(a, p1, Vec3::Y), Some(best));
@@ -670,8 +717,87 @@ det.DragEnd:Connect(function() print("end2") end)
         }
         step(p1, 9.0, 0.5, false);
         assert!((frame(a).pos - Vec3::new(2.0, 0.0, 0.5)).length() < 1e-3, "only where Max > Min: {:?}", frame(a).pos);
-        end(lua, p1).unwrap();
+        end(lua, cursor(p1)).unwrap();
         assert_eq!(begin(a, p2, Vec3::Y), Some(best), "free again");
         rt.leave();
+    }
+
+    /// Two fingers of one player and a finger of another each drag their own
+    /// detector, two of them on one welded pair; the events name the right
+    /// player; a drag whose detector, part or player goes ends by itself.
+    #[test]
+    fn fingers_drag_side_by_side_and_lose_what_goes() {
+        let mut d = doc::Document::new_place();
+        let root = d.dom.root_ref();
+        let ws = d.workspace().unwrap();
+        let players = d.find_child(root, "Players").unwrap();
+        let [p1, p2] = ["P1", "P2"].map(|n| d.dom.insert(players, InstanceBuilder::new("Player").with_name(n)));
+        let parts = [("A", 0.0), ("B", 10.0), ("C", 20.0)].map(|(name, x)| {
+            let at = Xform { pos: Vec3::new(x, 0.0, 0.0), rot: Mat3::IDENTITY };
+            let part = d.dom.insert(ws, InstanceBuilder::new("Part").with_name(name).with_property("CFrame", at.to_cframe()));
+            let style = Variant::Enum(rbx_dom_weak::types::Enum::from_u32(0));
+            (part, d.dom.insert(part, InstanceBuilder::new("DragDetector").with_name("D").with_property("ResponseStyle", style)))
+        });
+        let [(a, da), (b, db), (c, dc)] = parts;
+        let scripts = d.find_child(root, "ServerScriptService").unwrap();
+        let script = d.dom.insert(scripts, InstanceBuilder::new("Script").with_property("Source", r#"
+local w = Instance.new("WeldConstraint") w.Part0, w.Part1, w.Parent = workspace.A, workspace.B, workspace.A
+for _, p in {workspace.A, workspace.B, workspace.C} do
+    for _, e in {"DragStart", "DragEnd"} do
+        p.D[e]:Connect(function(who) print(p.Name, e, who.Name, p.Anchored) end)
+    end
+end
+"#.to_string()));
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.run_script(script);
+        rt.step(1.0 / 60.0);
+        let lua = &rt.lua;
+        let view = crate::ltypes::look_at(Vec3::Y * 20.0, Vec3::ZERO, Vec3::Z);
+        let on = |x: f32, f: &mut dyn FnMut(&Pointing)| {
+            f(&Pointing { ray: &cursor_ray(Vec3::new(x, 20.0, 0.0), Vec3::NEG_Y), view, mode: false, touch: true });
+        };
+        let begin = |part: Ref, hand: Hand, x: f32| {
+            let mut det = None;
+            on(x, &mut |at| det = start(lua, part, hand, at, Vec3::new(x, 1.0, 0.0), Vec3::Y).unwrap());
+            det
+        };
+        let x_of = |r: Ref| xf(world(lua).unwrap().d(), r, "CFrame").unwrap().pos.x;
+        let free = |r: Ref| !boolp(world(lua).unwrap().d(), r, "Anchored", false);
+        let [one, two] = [7, 9].map(|finger| Hand { player: p1, finger: Some(finger) });
+        let other = Hand { player: p2, finger: Some(7) };
+        assert_eq!(begin(a, one, 0.0), Some(da));
+        assert_eq!(begin(a, two, 0.0), None, "one finger has it");
+        assert_eq!(begin(c, two, 20.0), Some(dc));
+        assert_eq!(begin(b, other, 10.0), Some(db), "the other half of the pair");
+        on(22.0, &mut |at| motion(lua, two, at).unwrap());
+        assert!((x_of(c) - 22.0).abs() < 1e-3 && x_of(a).abs() < 1e-3 && (x_of(b) - 10.0).abs() < 1e-3);
+        end(lua, one).unwrap();
+        assert!(free(a) && !free(b) && !free(c), "only its own part is let go");
+        on(13.0, &mut |at| motion(lua, other, at).unwrap());
+        assert!((x_of(b) - 13.0).abs() < 1e-3, "{}", x_of(b));
+
+        store_prop(lua, dc, "Enabled", Variant::Bool(false)).unwrap();
+        rt.step(1.0 / 60.0);
+        assert!(free(c) && !free(b), "a disabled detector lets go under a resting finger");
+        rt.apply_destroy(p2);
+        rt.step(1.0 / 60.0);
+        assert!(free(b), "so does a player who leaves");
+        assert_eq!(begin(a, one, 0.0), Some(da));
+        rt.apply_destroy(a);
+        rt.step(1.0 / 60.0);
+        assert!(DRAGS.with(|m| m.borrow().is_empty()));
+        assert_eq!(begin(b, one, 13.0), Some(db), "the finger is free for another");
+        end(lua, one).unwrap();
+        rt.step(1.0 / 60.0);
+        let out: Vec<String> = rt.leave().output.into_iter().map(|(_, t)| t.split("  —  ").next().unwrap_or_default().to_string()).collect();
+        let expected = [
+            "A DragStart P1 true", "C DragStart P1 true", "B DragStart P2 true", "A DragEnd P1 false", "C DragEnd P1 false",
+            "B DragEnd P2 false", "A DragStart P1 true", "B DragStart P1 true", "B DragEnd P1 false",
+        ];
+        // (deferred: read once the step has run)
+        let names = |l: &str| l.rsplit_once(' ').unwrap().0.to_string();
+        assert_eq!(out.iter().map(|l| names(l)).collect::<Vec<_>>(), expected.map(names), "{out:?}");
     }
 }

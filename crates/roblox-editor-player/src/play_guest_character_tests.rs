@@ -389,6 +389,7 @@ fn a_guest_hears_its_servers_sounds_and_the_host_does_not() {
 #[test]
 fn a_guests_drags_and_idle_time_reach_its_server() {
     use crate::play::drag_input::{Cursor, DragStep};
+    use roblox_editor_engine::runtime::domains::world::drag::Hand;
     Pair::each(|p| {
         p.on_server(
             "local b = part('Handle', Vector3.new(2, 2, 2), Vector3.new(0, 3, -12), true) local d = Instance.new('DragDetector') d.Parent = b
@@ -404,7 +405,7 @@ fn a_guests_drags_and_idle_time_reach_its_server() {
             d.find_named(d.workspace().unwrap(), "Handle").unwrap()
         };
         p.client.shown_front();
-        let player = p.client.play.as_ref().unwrap().player;
+        let hand = Hand { player: p.client.play.as_ref().unwrap().player, finger: None };
         // (the default DragStyle, TranslatePlane: a level plane, from above)
         let at = |x: f32| Cursor {
             origin: Vec3::new(x, 20.0, -12.0),
@@ -413,13 +414,13 @@ fn a_guests_drags_and_idle_time_reach_its_server() {
             mode: false,
             touch: false,
         };
-        assert!(p.client.server_drag(player, DragStep::Start { part: handle, hit: Vec3::new(0.0, 4.0, -12.0), normal: Vec3::Y, at: at(0.0) }));
+        assert!(p.client.server_drag(hand, DragStep::Start { part: handle, hit: Vec3::new(0.0, 4.0, -12.0), normal: Vec3::Y, at: at(0.0) }));
         p.tick(10);
         for i in 1..=10 {
-            p.client.server_drag(player, DragStep::Move(at(i as f32 * 0.3)));
+            p.client.server_drag(hand, DragStep::Move(at(i as f32 * 0.3)));
             p.tick(2);
         }
-        p.client.server_drag(player, DragStep::End);
+        p.client.server_drag(hand, DragStep::End);
         p.client.play.as_mut().unwrap().ask_host(Request::Idled(120.0));
         p.tick(20);
         p.on_server(
@@ -533,5 +534,152 @@ fn a_handle_resolves_when_its_instance_arrives() {
         p.on_server("assert(_G.same == true and _G.own:Get() == nil and _G.own ~= InstanceHandle.new(), 'back') _G.late.Parent = workspace");
         p.tick(40);
         p.on_client("assert(_G.found and _G.found == workspace.Late and _G.attribute == _G.found and _G.handle:Get() == _G.found, 'arrived')");
+    });
+}
+
+/// Two players pull two DragDetectors of one assembly that one of them owns:
+/// it moves for both, each keeps its own when the other lets go, and its owner
+/// simulates it again afterwards.
+#[test]
+fn two_players_drag_one_assembly() {
+    use crate::play::drag_input::{Cursor, DragStep};
+    use roblox_editor_engine::runtime::domains::world::drag::Hand;
+    Pair::each(|p| {
+        p.on_server(
+            "local function half(name, x)
+                local q = Instance.new('Part') q.Name, q.Size, q.Position = name, Vector3.new(2, 2, 2), Vector3.new(x, 1.1, -12)
+                q.CustomPhysicalProperties = PhysicalProperties.new(0.7, 0, 0, 100, 1)
+                -- (a guest is handed plain parts only: the detector is their Model's)
+                local m = Instance.new('Model') q.Parent = m Instance.new('DragDetector', m) m.Parent = workspace return q
+             end
+             local l, r = half('Left', -4), half('Right', 4)
+             _G.left, _G.right = l, r local w = Instance.new('WeldConstraint') w.Part0, w.Part1, w.Parent = l, r, l
+             Instance.new('Folder', workspace).Name = 'Other'
+             l:SetNetworkOwner(plr)",
+        );
+        p.server.server_front();
+        let d = &p.server.doc;
+        let [left, right, other] = ["Left", "Right", "Other"].map(|n| d.find_named(d.workspace().unwrap(), n).unwrap());
+        let players = d.find_child(d.dom.root_ref(), "Players").unwrap();
+        let mut here = d.dom.get_by_ref(players).unwrap().children().iter().copied();
+        let guest = here.find(|&c| d.class_of(c).is_some_and(|c| c == "Player")).unwrap();
+        p.server.shown_front();
+        let owned = move |p: &Pair| p.server.play.as_ref().unwrap().physics.remote_held(left, guest);
+        p.until("the guest to own it", owned);
+        let at = |x: f32, z: f32| Cursor {
+            origin: Vec3::new(x, 20.0, z),
+            dir: Vec3::NEG_Y,
+            view: Xform { pos: Vec3::new(x, 20.0, z), rot: Mat3::IDENTITY },
+            mode: false,
+            touch: true,
+        };
+        let begin = |part: Ref, x: f32| DragStep::Start { part, hit: Vec3::new(x, 2.1, -12.0), normal: Vec3::Y, at: at(x, -12.0) };
+        // (the second player stands in at the host)
+        let (one, two) = (Hand { player: guest, finger: Some(1) }, Hand { player: other, finger: Some(1) });
+        let drag = |p: &mut Pair, hand: Hand, step: DragStep| {
+            p.server.server_front();
+            let took = p.server.server_drag(hand, step);
+            p.server.shown_front();
+            took
+        };
+        assert!(drag(p, one, begin(left, -4.0)));
+        drag(p, one, DragStep::Move(at(-1.0, -12.0)));
+        p.tick(120);
+        p.on_server("local l, r = _G.left.Position, _G.right.Position assert(math.abs(l.X + 1) < 0.3 and math.abs(r.X - 7) < 0.3, tostring(l) .. tostring(r)) assert(_G.left:GetNetworkOwner() == plr)");
+        assert!(!owned(p), "the server moves it");
+        assert!(!drag(p, two, begin(left, -1.0)), "somebody has it");
+        assert!(drag(p, two, begin(right, 7.0)));
+        drag(p, one, DragStep::Move(at(-1.0, -15.0)));
+        drag(p, two, DragStep::Move(at(7.0, -15.0)));
+        p.tick(120);
+        p.on_server("for _, q in {_G.left, _G.right} do assert(math.abs(q.Position.Z + 15) < 0.3, tostring(q.Position)) end");
+        drag(p, one, DragStep::End);
+        p.tick(30);
+        drag(p, two, DragStep::Move(at(9.0, -15.0)));
+        p.tick(120);
+        p.on_server("assert(math.abs(_G.right.Position.X - 9) < 0.3, tostring(_G.right.Position))");
+        assert!(!owned(p), "the other one still drags");
+        drag(p, two, DragStep::End);
+        p.until("its owner to have it again", owned);
+    });
+}
+
+/// A guest that says it drags moves only what its server lets it: every
+/// message here goes out whatever the guest's own client would have said.
+#[test]
+fn the_server_decides_what_a_guest_drags() {
+    use crate::play::drag_input::{Cursor, DragStep};
+    use roblox_editor_engine::runtime::domains::world::drag::Hand;
+    const REFUSED: [&str; 7] = ["Plain", "Disabled", "Nobody", "Scripted", "Local", "Far", "Beside"];
+    Pair::each(|p| {
+        p.on_server(
+            "_G.starts, _G.asked = {}, 0
+             local function block(name, x, z)
+                local q = Instance.new('Part') q.Name, q.Size, q.Position, q.Anchored = name, Vector3.new(2, 2, 2), Vector3.new(x, 3, z), true
+                q.Parent = workspace
+                if name == 'Plain' then return end
+                local d = Instance.new('DragDetector', q)
+                d.DragStart:Connect(function(who) _G.starts[name] = who == plr end)
+                return d
+             end
+             block('Plain', -12, -12)
+             block('Disabled', -9, -12).Enabled = false
+             block('Nobody', -6, -12).PermissionPolicy = Enum.DragDetectorPermissionPolicy.Nobody
+             local s = block('Scripted', -3, -12)
+             s.PermissionPolicy = Enum.DragDetectorPermissionPolicy.Scriptable
+             s:SetPermissionPolicyFunction(function(who, part) _G.asked += 1 return not (who == plr and part.Name == 'Scripted') end)
+             block('Local', 0, -12).RunLocally = true
+             block('Far', 3, -90)
+             block('Beside', 6, -12)
+             local line = block('Line', 9, -12)
+             line.DragStyle, line.Orientation = Enum.DragDetectorDragStyle.TranslateLine, Vector3.zero
+             line.MinDragTranslation, line.MaxDragTranslation = Vector3.new(-1, 0, 0), Vector3.new(4, 0, 0)",
+        );
+        p.tick(60);
+        p.client.server_front();
+        let named = |p: &Pair, name: &str| {
+            let d = &p.client.doc;
+            d.find_named(d.workspace().unwrap(), name).unwrap()
+        };
+        let parts = REFUSED.map(|name| named(p, name));
+        let line = named(p, "Line");
+        p.client.shown_front();
+        let player = p.client.play.as_ref().unwrap().player;
+        let at = |x: f32, z: f32| Cursor {
+            origin: Vec3::new(x, 20.0, z),
+            dir: Vec3::NEG_Y,
+            view: Xform { pos: Vec3::new(x, 20.0, z), rot: Mat3::IDENTITY },
+            mode: false,
+            touch: true,
+        };
+        let press = |part: Ref, x: f32, z: f32| DragStep::Start { part, hit: Vec3::new(x, 4.0, z), normal: Vec3::Y, at: at(x, z) };
+        for (i, (name, part)) in REFUSED.into_iter().zip(parts).enumerate() {
+            let hand = Hand { player, finger: Some(i as u32) };
+            let z = if name == "Far" { -90.0 } else { -12.0 };
+            // (a point nowhere near the part it names)
+            let x = i as f32 * 3.0 - 12.0 + if name == "Beside" { 40.0 } else { 0.0 };
+            p.client.server_drag(hand, press(part, x, z));
+            p.client.server_drag(hand, DragStep::Move(at(x + 5.0, z + 5.0)));
+        }
+        let hand = Hand { player, finger: Some(20) };
+        p.client.server_drag(hand, press(line, 9.0, -12.0));
+        // Far along its line, and far off it.
+        p.client.server_drag(hand, DragStep::Move(Cursor { dir: Vec3::new(0.0, -1.0, 0.5), ..at(60.0, -12.0) }));
+        p.until_server("workspace.Line.Position.X > 9");
+        p.tick(10);
+        for (i, name) in REFUSED.into_iter().enumerate() {
+            let z = if name == "Far" { -90 } else { -12 };
+            p.on_server(&format!(
+                "local at = workspace.{name}.Position assert(not _G.starts.{name} and at == Vector3.new({}, 3, {z}), '{name} ' .. tostring(at))",
+                i as i32 * 3 - 12
+            ));
+        }
+        p.on_server("assert(_G.asked == 1 and _G.starts.Line) local at = workspace.Line.Position assert((at - Vector3.new(13, 3, -12)).Magnitude < 1e-3, tostring(at))");
+        // Switched off while it is dragged: over, whatever the guest goes on to say.
+        p.on_server("workspace.Line.DragDetector.Enabled = false");
+        p.tick(5);
+        p.client.server_drag(hand, DragStep::Move(at(10.0, -12.0)));
+        p.tick(20);
+        p.on_server("assert(math.abs(workspace.Line.Position.X - 13) < 1e-3, tostring(workspace.Line.Position))");
     });
 }

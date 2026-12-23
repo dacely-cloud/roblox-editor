@@ -16295,6 +16295,7 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
     pub fn step(&self, dt: f64) {
         self.advance_unless_advanced(dt);
         self.send_grips();
+        self.end_lost_drags();
         self.step_timers(dt, Due::All);
         if self.resume_parked_paths() {
             self.dispatch();
@@ -16308,6 +16309,7 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
     pub fn step_tasks(&self, dt: f64) {
         self.advance_unless_advanced(dt);
         self.send_grips();
+        self.end_lost_drags();
         self.step_timers(dt, Due::Tasks);
     }
 
@@ -16372,6 +16374,12 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
             None => self.dispatch(),
         }
         self.resume_legacy(dt);
+    }
+
+    fn end_lost_drags(&self) {
+        if let Err(e) = domains::world::drag::end_lost(&self.lua) {
+            self.report_error(&e);
+        }
     }
 
     /// A Play client's own grips made in an earlier step go to its server

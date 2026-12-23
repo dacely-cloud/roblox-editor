@@ -1906,6 +1906,8 @@ pub struct Physics {
     ground: Option<rp::RigidBodyHandle>,
     /// Bodies that carry mover forces from the last step (reset each step).
     pushed: HashSet<rp::RigidBodyHandle>,
+    /// What DragDetectors pull (Physical drags), and where to, last step.
+    dragged: Vec<live::DragGoal>,
     /// Each pushed body's mover force and torque last step: a push that
     /// changes keeps (or wakes) the body awake, a steady one lets it sleep.
     pushed_last: HashMap<rp::RigidBodyHandle, (Vec3, Vec3)>,
@@ -2310,6 +2312,7 @@ impl Physics {
             live_joints: HashMap::default(),
             ground: None,
             pushed: HashSet::default(),
+            dragged: Vec::new(),
             pushed_last: HashMap::default(),
             lv_track: HashMap::default(),
             terrain: None,
@@ -2673,6 +2676,7 @@ impl Physics {
             live_joints: HashMap::default(),
             ground: None,
             pushed: HashSet::default(),
+            dragged: Vec::new(),
             pushed_last: HashMap::default(),
             lv_track: HashMap::default(),
             terrain: None,
@@ -6069,6 +6073,12 @@ impl Physics {
         Some((a.root, a.ownership_center, a.ownership_radius))
     }
 
+    /// Whether a DragDetector's Physical drag pulls this part's assembly.
+    pub fn is_dragged(&self, part: Ref) -> bool {
+        let root = |r: Ref| self.ownership_geometry(r).map(|g| g.0);
+        !self.dragged.is_empty() && root(part).is_some_and(|at| self.dragged.iter().any(|goal| root(goal.part) == Some(at)))
+    }
+
     /// Static scenery and character bodies live elsewhere.
     pub fn loose_assemblies(&self) -> impl Iterator<Item = LooseAssembly> + '_ {
         self.asms.values().filter_map(|a| self.loose_state(a))
@@ -7658,17 +7668,25 @@ impl Physics {
     /// spring of rate Responsiveness (not holding its weight), the force capped by
     /// MaxForce (at the centre of mass with ApplyAtCenterOfMass, else at the
     /// grab point); rotation styles also turn the part toward its goal
-    /// orientation at that rate, the torque capped by MaxTorque.
+    /// orientation at that rate, the torque capped by MaxTorque. The drags of
+    /// one assembly share its mass, so that none undoes another's pull.
     fn apply_drags(&mut self, doc_id: u64) {
         let drags = live::drags(doc_id);
+        let before = std::mem::replace(&mut self.dragged, drags.clone());
+        // (It falls asleep under a hand that rests; the solver wakes it for a
+        // new goal, not for a new force.)
+        for goal in drags.iter().filter(|goal| !before.contains(goal)) {
+            self.wake_part(goal.part);
+        }
         if drags.is_empty() {
             return;
         }
         let h = self.world.integration_parameters.dt;
-        for (part, goal) in drags {
-            let Some(pb) = self.parts.get(&part) else { continue };
+        let bodies: Vec<_> = drags.iter().map(|goal| self.body_of(goal.part)).collect();
+        for (goal, &body) in drags.iter().zip(&bodies) {
+            let (Some(pb), Some(body)) = (self.parts.get(&goal.part), body) else { continue };
             let local = pb.local;
-            let Some(body) = self.body_of(part) else { continue };
+            let share = bodies.iter().filter(|b| **b == Some(body)).count() as f32;
             let Some(b) = self.world.bodies.get(body) else { continue };
             if !b.is_dynamic() {
                 continue;
@@ -7682,7 +7700,7 @@ impl Physics {
             let v_new = critical(v_at, goal.goal - grab, w, h);
             // (The floor carries the weight: Studio's dragged box stays on
             // the ground and only turns about its up axis.)
-            let mut f = st.mass * (v_new - v_at) / h;
+            let mut f = st.mass / share * (v_new - v_at) / h;
             if f.length() > goal.max_force {
                 f = f.normalize_or_zero() * goal.max_force;
             }
@@ -7690,7 +7708,7 @@ impl Physics {
             if let Some(q) = goal.goal_rot {
                 let cur = Quat::from_mat3(&px.rot).normalize();
                 let theta = rot_error(cur, q);
-                let tw = st.torque_for(theta * w, h);
+                let tw = st.torque_for(theta * w, h) / share;
                 t += tw.clamp_length_max(goal.max_torque);
             }
             if f.is_finite() && t.is_finite() {
@@ -8307,9 +8325,10 @@ pub mod live {
         pub sensors: HashMap<Ref, SensorOut>,
     }
 
-    /// A DragDetector Physical drag's goal for one part.
-    #[derive(Clone, Copy, Debug)]
+    /// A DragDetector's Physical drag: its part and where that is to go.
+    #[derive(Clone, Copy, Debug, PartialEq)]
     pub struct DragGoal {
+        pub part: Ref,
         /// The grab point in the part's frame.
         pub grab_local: Vec3,
         /// Where the grab point should be (world).
@@ -8333,8 +8352,8 @@ pub mod live {
         rockets: HashMap<Ref, Option<Vec3>>,
         /// BodyPosition: the goal it last reached (no repeat until it changes).
         bp_done: HashMap<Ref, Vec3>,
-        /// DragDetector Physical drags per document.
-        drags: HashMap<u64, HashMap<Ref, DragGoal>>,
+        /// DragDetector Physical drags per document, by detector, in the order they began.
+        drags: HashMap<u64, Vec<(Ref, DragGoal)>>,
         /// One-shot AirController.LinearImpulse writes per document.
         air_impulses: HashMap<u64, Vec<(Ref, Vec3)>>,
     }
@@ -8349,22 +8368,23 @@ pub mod live {
         shared().air_impulses.remove(&doc).unwrap_or_default()
     }
 
-    pub fn set_drag(doc: u64, part: Ref, goal: Option<DragGoal>) {
+    pub fn set_drag(doc: u64, detector: Ref, goal: Option<DragGoal>) {
         let mut s = shared();
-        match goal {
-            Some(g) => {
-                s.drags.entry(doc).or_default().insert(part, g);
+        let Some(goal) = goal else {
+            if let Some(drags) = s.drags.get_mut(&doc) {
+                drags.retain(|(det, _)| *det != detector);
             }
-            None => {
-                if let Some(m) = s.drags.get_mut(&doc) {
-                    m.remove(&part);
-                }
-            }
+            return;
+        };
+        let drags = s.drags.entry(doc).or_default();
+        match drags.iter_mut().find(|(det, _)| *det == detector) {
+            Some((_, at)) => *at = goal,
+            None => drags.push((detector, goal)),
         }
     }
 
-    pub(super) fn drags(doc: u64) -> Vec<(Ref, DragGoal)> {
-        shared().drags.get(&doc).map(|m| m.iter().map(|(k, v)| (*k, *v)).collect()).unwrap_or_default()
+    pub(super) fn drags(doc: u64) -> Vec<DragGoal> {
+        shared().drags.get(&doc).map(|m| m.iter().map(|(_, goal)| *goal).collect()).unwrap_or_default()
     }
 
     fn shared() -> std::sync::MutexGuard<'static, Shared> {

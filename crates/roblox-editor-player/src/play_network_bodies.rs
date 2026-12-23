@@ -454,6 +454,12 @@ impl Host {
                 if !ridden.is_empty() && s.physics.ownership_geometry(part).is_some_and(|g| ridden.contains(&g.0)) {
                     continue;
                 }
+                // (A DragDetector moves it whoever owns it: DevForum 2387249 #170.
+                // The drag runs here, so the body does for as long.)
+                let linked = owners.delegated_mechanism(part).map_or(&[][..], |mech| mech.bodies.as_slice());
+                if s.physics.is_dragged(part) || linked.iter().any(|&r| s.physics.is_dragged(r)) {
+                    continue;
+                }
                 let Some(&id) = s.map.s2c.get(&part) else {
                     continue;
                 };

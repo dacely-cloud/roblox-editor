@@ -299,8 +299,8 @@ pub struct GameState {
     pub(crate) input_active: bool,
     /// Mouse buttons for UserInputService: (button, down, gameProcessedEvent).
     pub uis_mouse: Vec<(u8, bool, bool)>,
-    /// The finger that grabbed a DragDetector, until it is lifted.
-    pub(super) drag_finger: Option<u32>,
+    /// The DragDetectors its player drags, by finger; None is the cursor's.
+    pub(super) drags: HashMap<Option<u32>, drag_input::Active>,
     /// Mouse-as-touch events (Device Simulator) and their gameProcessedEvent.
     pub touch_input: Vec<(crate::touch::TouchEvent, bool)>,
     /// The in-game menu (Esc) is open: the game gets no keys.
@@ -6189,17 +6189,22 @@ mod world_mouse_tests {
         game.force_native_touch = true;
         game.play_shows_client = true;
         let ws = game.doc.workspace().unwrap();
-        let block = game.doc.dom.insert(ws, InstanceBuilder::new("Part").with_name("Block").with_properties([
-            ("Anchored", Variant::Bool(true)),
-            ("Size", Vector3::new(6.0, 6.0, 1.0).into()),
-            ("CFrame", CFrame::new(Vector3::new(0.0, 40.0, -20.0), Matrix3::identity()).into()),
-        ]));
-        game.doc.dom.insert(block, InstanceBuilder::new("DragDetector").with_property("MaxActivationDistance", 500.0f32));
+        for (name, x) in [("Block", 0.0), ("Right", 9.0)] {
+            let block = game.doc.dom.insert(ws, InstanceBuilder::new("Part").with_name(name).with_properties([
+                ("Anchored", Variant::Bool(true)),
+                ("Size", Vector3::new(6.0, 6.0, 1.0).into()),
+                ("CFrame", CFrame::new(Vector3::new(x, 40.0, -20.0), Matrix3::identity()).into()),
+            ]));
+            game.doc.dom.insert(block, InstanceBuilder::new("DragDetector").with_property("MaxActivationDistance", 500.0f32));
+        }
         let scripts = game.doc.find_child(game.doc.dom.root_ref(), "ReplicatedFirst").unwrap();
         game.doc.dom.insert(scripts, InstanceBuilder::new("LocalScript").with_property("Source", r#"
             local d = workspace:WaitForChild("Block"):WaitForChild("DragDetector")
             d.DragStart:Connect(function() print("grab") end)
             d.DragEnd:Connect(function() print("drop") end)
+            local right = workspace:WaitForChild("Right"):WaitForChild("DragDetector")
+            right.DragStart:Connect(function() print("grab right") end)
+            right.DragEnd:Connect(function() print("drop right") end)
             local UIS = game:GetService("UserInputService")
             UIS.TouchStarted:Connect(function(_, sunk) print("down " .. tostring(sunk)) end)
             UIS.TouchMoved:Connect(function(_, sunk) print("move " .. tostring(sunk)) end)
@@ -6244,7 +6249,7 @@ mod world_mouse_tests {
                 .filter(|l| said.iter().any(|s| l.starts_with(s)))
                 .map(|l| l.split("  ").next().unwrap().to_string()).collect()
         };
-        use egui::TouchPhase::{End, Move, Start};
+        use egui::TouchPhase::{Cancel, End, Move, Start};
         macro_rules! frame { ($($a:expr),*) => { frame_of(&mut game, $($a),*) } }
         for _ in 0..10 {
             frame!(0.05, &[]);
@@ -6271,6 +6276,23 @@ mod world_mouse_tests {
 
         let said = frame!(0.3, &[(5, Start, 430.0), (5, End, 430.0)]);
         assert_eq!(said.iter().filter(|s| *s == "grab" || *s == "drop").collect::<Vec<_>>(), ["grab", "drop"], "a tap");
+
+        let right = 400.0 + 9.0 / 20.0 * 300.0 / (70f32.to_radians() / 2.0).tan();
+        assert!(has(&frame!(0.3, &[(6, Start, 430.0)]), "grab"));
+        let said = frame!(0.05, &[(7, Start, right)]);
+        assert_eq!(said, ["grab right", "down true"], "a second finger, a second detector");
+        assert_eq!(frame!(0.05, &[(8, Start, 430.0)]), ["down false"], "one finger has it");
+        assert_eq!(frame!(0.05, &[(8, End, 430.0)]), ["up false"]);
+        let said = frame!(0.05, &[(6, Move, 440.0), (7, Move, right + 10.0)]);
+        assert_eq!(said, ["move true", "move true"]);
+        assert_eq!(frame!(0.05, &[(6, Cancel, 440.0)]), ["drop", "up true"], "one is taken away");
+        assert_eq!(frame!(0.05, &[(7, Move, right)]), ["move true"], "the other drags on");
+        assert_eq!(game.run_luau(Side::Server, "workspace.Right:Destroy()"), None);
+        for _ in 0..4 {
+            frame!(0.05, &[]);
+        }
+        assert!(game.play.as_ref().unwrap().game.drags.is_empty(), "its detector is gone");
+        assert_eq!(frame!(0.05, &[(7, End, right)]), ["up false"]);
     }
 
     #[test]

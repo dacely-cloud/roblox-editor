@@ -2065,6 +2065,7 @@ impl Game {
     /// so losing focus to Server or another Client never leaves it walking.
     fn release_client_keys(&mut self, idx: usize) {
         self.swap_client(idx);
+        self.end_drags();
         let released: Vec<(String, bool)> = self
             .play
             .as_mut()
@@ -3596,6 +3597,7 @@ impl Game {
         if let Some(s) = self.play.as_mut() {
             if let Some(doc) = &s.other_doc {
                 roblox_editor_physics::physics::live::retire_document(doc.id);
+                roblox_editor_engine::runtime::domains::world::drag::forget(doc.id);
             }
             s.touch_seen = None;
         }
@@ -4126,6 +4128,7 @@ impl Game {
             .chain(s.client_slots.iter().flatten().filter_map(|slot| slot.doc.as_ref()))
         {
             roblox_editor_physics::physics::live::retire_document(doc.id);
+            roblox_editor_engine::runtime::domains::world::drag::forget(doc.id);
         }
         let saved_doc = s.saved_doc.take();
         let spilled_saved_blobs = s.spilled_saved_blobs.take();

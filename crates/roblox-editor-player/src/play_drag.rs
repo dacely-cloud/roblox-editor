@@ -1,18 +1,16 @@
 //! DragDetector drags in Play: the mouse (play_game's pointer and button
-//! events) drives domains/world_drag.rs on the server, and the dragging
+//! events) and every finger on the world, each with a drag of its own, drive domains/world_drag.rs on the server, and the dragging
 //! client fires its own DragStart / DragContinue / DragEnd first, with the
 //! same arguments (Studio 0.705: the client's events come before the
 //! server's). DragContinue goes out once per cursor move.
 
 use super::game::{FingerPhase, WorldFinger};
-use std::cell::RefCell;
-
 use super::*;
-use roblox_editor_engine::runtime::domains::world::drag;
+use roblox_editor_engine::runtime::domains::world::drag::{self, Hand};
 
 /// Where a drag runs.
 #[derive(Clone, Copy, PartialEq)]
-enum Runs {
+pub(super) enum Runs {
     /// On the server, or at a guest's host; the client fires its events first.
     Server,
     /// Nowhere: the server refused it. The client fires its events all the same.
@@ -22,9 +20,10 @@ enum Runs {
 }
 
 #[derive(Clone, Copy)]
-struct Active {
-    /// The detector in the client's DataModel.
+pub(super) struct Active {
+    /// The detector and the part it drags in the client's DataModel.
     det: Ref,
+    part: Ref,
     runs: Runs,
     last: (Vec3, Vec3),
     view: Xform,
@@ -57,15 +56,6 @@ impl Cursor {
     }
 }
 
-thread_local! {
-    static ACTIVE: RefCell<Option<Active>> = const { RefCell::new(None) };
-}
-
-/// Whether a detector is being dragged.
-fn dragging() -> bool {
-    ACTIVE.with(|a| a.borrow().is_some())
-}
-
 /// The face normal of `part`'s box nearest the point `p`.
 fn face_normal(d: &Document, part: Ref, p: Vec3) -> Vec3 {
     let Some(x) = roblox_editor_render::scene::xform_of(d, part) else { return Vec3::Y };
@@ -81,14 +71,14 @@ fn face_normal(d: &Document, part: Ref, p: Vec3) -> Vec3 {
     }
 }
 
-/// One step of `player`'s drag in the world `rt` runs.
-fn run_drag(rt: &Runtime, player: Ref, step: DragStep) -> bool {
+/// One step of `hand`'s drag in the world `rt` runs.
+fn run_drag(rt: &Runtime, hand: Hand, step: DragStep) -> bool {
     match step {
         DragStep::Start { part, hit, normal, at } => {
-            at.on(|at| drag::start(&rt.lua, part, player, at, hit, normal)).ok().flatten().is_some()
+            at.on(|at| drag::start(&rt.lua, part, hand, at, hit, normal)).ok().flatten().is_some()
         }
-        DragStep::Move(at) => at.on(|at| drag::motion(&rt.lua, player, at)).is_ok(),
-        DragStep::End => drag::end(&rt.lua, player).is_ok(),
+        DragStep::Move(at) => at.on(|at| drag::motion(&rt.lua, hand, at)).is_ok(),
+        DragStep::End => drag::end(&rt.lua, hand).is_ok(),
     }
 }
 
@@ -162,7 +152,7 @@ impl Game {
             }
             .filter(|c| !c.trim().is_empty())
         };
-        let dragged = ACTIVE.with(|a| a.borrow().map(|a| a.det));
+        let dragged = s.game.drags.get(&None).or_else(|| s.game.drags.values().next()).map(|a| a.det);
         let on_gui = || {
             let sh = roblox_editor_engine::gui::share();
             let held = sh.buttons[0];
@@ -199,88 +189,92 @@ impl Game {
     }
 
     /// One step of a RunLocally drag, all on the client.
-    fn client_drag(&mut self, step: DragStep) -> bool {
+    fn client_drag(&mut self, finger: Option<u32>, step: DragStep) -> bool {
         let Some(player) = self.play.as_ref().and_then(|s| self.drag_c(s.player)) else { return false };
-        self.with_side(Side::Client, |rt, _, _| run_drag(rt, player, step)).unwrap_or(false)
+        self.with_side(Side::Client, |rt, _, _| run_drag(rt, Hand { player, finger }, step)).unwrap_or(false)
     }
 
     /// Mouse button 1 presses, moves and releases for DragDetectors, and the
     /// fingers on the world: one put down on a detector grabs it at once.
     pub(super) fn drag_detectors(&mut self, buttons: &[(u8, bool)], fingers: &[WorldFinger]) {
-        let Some((player, pointer)) = self.play.as_ref().map(|s| (s.player, s.game.last_pointer)) else {
-            ACTIVE.with(|a| *a.borrow_mut() = None);
-            return;
-        };
-        if self.drag_with_fingers(player, fingers) {
-            return;
-        }
-        // A finger's tap and long press are button 1 as well. They grab nothing:
-        // the finger did when it landed, or it landed elsewhere.
-        let mut edges =
-            buttons.iter().filter_map(|(b, down)| (*b == 1 && !(*down && !fingers.is_empty())).then_some(*down)).peekable();
+        self.drag_with_fingers(fingers);
+        let Some(s) = self.play.as_ref() else { return };
+        // A finger moves the pointer, and its tap and long press are button 1 as
+        // well. They grab nothing: the finger did when it landed, or it landed
+        // elsewhere.
+        let touched = !fingers.is_empty() || s.game.drags.keys().any(Option::is_some);
+        let pointer = s.game.last_pointer.filter(|_| !touched);
+        let mut edges = buttons.iter().filter_map(|(b, down)| (*b == 1 && !(*down && touched)).then_some(*down)).peekable();
         if edges.peek().is_none() {
-            self.drag_detector_step(player, pointer, false, false);
+            self.drag_detector_step(None, pointer, false, false);
         } else {
             for down in edges {
-                self.drag_detector_step(player, pointer, down, !down);
+                self.drag_detector_step(None, pointer, down, !down);
             }
         }
     }
 
-    /// The drag of a finger, and whether there is one. That finger's touch
-    /// events are the detector's (gameProcessedEvent), so the camera stays
-    /// where it is; other fingers go on as they do.
-    fn drag_with_fingers(&mut self, player: Ref, fingers: &[WorldFinger]) -> bool {
-        let mut dragged = false;
+    /// The drags of the fingers. A dragging finger's touch events are the
+    /// detector's (gameProcessedEvent), so the camera stays where it is; the
+    /// others go on as they do.
+    fn drag_with_fingers(&mut self, fingers: &[WorldFinger]) {
+        let mut dragging = Vec::new();
         for finger in fingers {
-            let held = self.play.as_ref().and_then(|s| s.game.drag_finger);
-            let ended = finger.phase == FingerPhase::Ended;
-            if held == Some(finger.id) {
-                self.drag_detector_step(player, Some(finger.pointer), false, ended);
-            } else if finger.phase == FingerPhase::Began && held.is_none() && !dragging() {
+            let id = Some(finger.id);
+            let held = |game: &Self| game.play.as_ref().is_some_and(|s| s.game.drags.contains_key(&id));
+            if finger.phase == FingerPhase::Began {
+                self.drag_detector_step(id, None, false, true);
                 let pointer = self.pointer_hits(finger.pointer);
-                self.drag_detector_step(player, Some(pointer), true, false);
-                if !dragging() {
-                    continue;
-                }
-            } else {
-                continue;
+                self.drag_detector_step(id, Some(pointer), true, false);
+            } else if held(self) {
+                // (what it dragged may be gone by now: the finger stays the detector's)
+                dragging.push(finger.id);
+                self.drag_detector_step(id, Some(finger.pointer), false, finger.phase == FingerPhase::Ended);
             }
-            dragged = true;
-            if let Some(s) = self.play.as_mut() {
-                s.game.drag_finger = (!ended).then_some(finger.id);
-                // (a tap, pan or swipe names no finger: it is this one's while it is alone)
-                let alone = fingers.iter().all(|f| f.id == finger.id);
-                for (event, processed) in &mut s.game.touch_input {
-                    *processed |= event.finger().map_or(alone, |id| id == finger.id);
-                }
+            if held(self) {
+                dragging.push(finger.id);
             }
         }
-        dragged || self.play.as_ref().is_some_and(|s| s.game.drag_finger.is_some())
+        if dragging.is_empty() {
+            return;
+        }
+        // (a tap, pan or swipe names no finger: it is theirs while no other is down)
+        let alone = fingers.iter().all(|f| dragging.contains(&f.id));
+        if let Some(s) = self.play.as_mut() {
+            for (event, processed) in &mut s.game.touch_input {
+                *processed |= event.finger().map_or(alone, |id| dragging.contains(&id));
+            }
+        }
     }
 
-    fn drag_detector_step(&mut self, player: Ref, pointer: Option<super::game::Pointer>, pressed: bool, released: bool) {
-        let touch = self.touch_mode() && !self.play.as_ref().is_some_and(|s| s.game.pad_pointer);
-        // A drag whose detector went away with the session or was destroyed.
-        let gone = |a: &Active| !self.play.as_ref().and_then(|s| s.other_doc.as_ref()).is_some_and(|d| d.exists(a.det));
-        let active = ACTIVE.with(|a| {
-            let mut a = a.borrow_mut();
-            if a.as_ref().is_some_and(gone) {
-                *a = None;
-            }
-            *a
-        });
+    /// Lets go of everything this client's player drags.
+    pub(super) fn end_drags(&mut self) {
+        let held: Vec<_> = self.play.iter().flat_map(|s| s.game.drags.keys().copied()).collect();
+        for finger in held {
+            self.drag_detector_step(finger, None, false, true);
+        }
+    }
+
+    fn drag_detector_step(&mut self, finger: Option<u32>, pointer: Option<super::game::Pointer>, pressed: bool, released: bool) {
+        let Some(s) = self.play.as_ref() else { return };
+        let hand = Hand { player: s.player, finger };
+        let touch = finger.is_some() || self.touch_mode() && !s.game.pad_pointer;
+        let active = s.game.drags.get(&finger).copied();
         match (active, pointer) {
             (None, Some(p)) if pressed && !self.dot_on_gui() => {
                 let Some((hit_ref, hit)) = p.hit else { return };
                 let Some((det, part)) = self.drag_detector_under(p.side, hit_ref) else { return };
-                let Some(cd) = self.play.as_ref().and_then(|s| s.other_doc.as_ref()) else { return };
+                // (another finger has it already)
+                if s.game.drags.values().any(|a| a.det == det) {
+                    return;
+                }
+                let Some(cd) = s.other_doc.as_ref() else { return };
                 let normal = face_normal(cd, part, hit);
                 let local = matches!(cd.prop(det, "RunLocally"), Some(Variant::Bool(true)));
                 let view = self.client_view((p.origin, p.dir));
                 let at = Cursor { origin: p.origin, dir: p.dir, view, mode: self.drag_mode(det), touch };
                 let runs = if local {
-                    if !self.client_drag(DragStep::Start { part, hit, normal, at }) {
+                    if !self.client_drag(finger, DragStep::Start { part, hit, normal, at }) {
                         return;
                     }
                     Runs::Client
@@ -289,30 +283,39 @@ impl Game {
                     // says (Studio: a refused drag still fires on the client).
                     self.drag_client_event(det, "DragStart", &at, Some((drag::hit_frame(hit, normal), part)));
                     let on_server = self.drag_s(Side::Client, part);
-                    match on_server.is_some_and(|part| self.server_drag(player, DragStep::Start { part, hit, normal, at })) {
+                    match on_server.is_some_and(|part| self.server_drag(hand, DragStep::Start { part, hit, normal, at })) {
                         true => Runs::Server,
                         false => Runs::Refused,
                     }
                 };
-                ACTIVE.with(|a| *a.borrow_mut() = Some(Active { det, runs, last: (p.origin, p.dir), view }));
+                if let Some(s) = self.play.as_mut() {
+                    s.game.drags.insert(finger, Active { det, part, runs, last: (p.origin, p.dir), view });
+                }
             }
-            (Some(a), p) => {
+            (Some(mut a), p) => {
                 let mode = self.drag_mode(a.det);
-                if let Some(p) = p {
+                // (its detector or part is gone, or no longer to be dragged)
+                let lost = !s.other_doc.as_ref().is_some_and(|d| drag::holds(d, a.det, a.part));
+                if let Some(p) = p.filter(|_| !lost) {
                     let view = self.client_view((p.origin, p.dir));
                     let moved = (p.origin - a.last.0).length() > 1e-5
                         || (p.dir.normalize_or_zero() - a.last.1.normalize_or_zero()).length() > 1e-6
                         || (view.pos - a.view.pos).length() > 1e-5;
                     if moved {
                         let at = Cursor { origin: p.origin, dir: p.dir, view, mode, touch };
-                        self.drag_on(a, player, DragStep::Move(at), &at);
-                        ACTIVE.with(|x| *x.borrow_mut() = Some(Active { last: (p.origin, p.dir), view, ..a }));
+                        self.drag_on(a, hand, DragStep::Move(at), &at);
+                        (a.last, a.view) = ((p.origin, p.dir), view);
+                        if let Some(s) = self.play.as_mut() {
+                            s.game.drags.insert(finger, a);
+                        }
                     }
                 }
-                if released {
+                if released || lost {
+                    if let Some(s) = self.play.as_mut() {
+                        s.game.drags.remove(&finger);
+                    }
                     let at = Cursor { origin: a.last.0, dir: a.last.1, view: a.view, mode, touch };
-                    self.drag_on(a, player, DragStep::End, &at);
-                    ACTIVE.with(|x| *x.borrow_mut() = None);
+                    self.drag_on(a, hand, DragStep::End, &at);
                 }
             }
             _ => {}
@@ -320,35 +323,44 @@ impl Game {
     }
 
     /// The next step of the drag `a`, where it runs.
-    fn drag_on(&mut self, a: Active, player: Ref, step: DragStep, at: &Cursor) {
+    fn drag_on(&mut self, a: Active, hand: Hand, step: DragStep, at: &Cursor) {
         if a.runs == Runs::Client {
-            self.client_drag(step);
+            self.client_drag(hand.finger, step);
             return;
         }
         let ev = if step == DragStep::End { "DragEnd" } else { "DragContinue" };
-        self.drag_client_event(a.det, ev, at, None);
+        if self.play.as_ref().and_then(|s| s.other_doc.as_ref()).is_some_and(|d| d.exists(a.det)) {
+            self.drag_client_event(a.det, ev, at, None);
+        }
         if a.runs == Runs::Server {
-            self.server_drag(player, step);
+            self.server_drag(hand, step);
         }
     }
 
-    /// `player`'s drag on the server, here or at a guest's host. Whether the
+    /// `hand`'s drag on the server, here or at a guest's host. Whether the
     /// server took a Start (a guest goes on as if: its host drops the rest).
-    pub(super) fn server_drag(&mut self, player: Ref, step: DragStep) -> bool {
-        if self.play.as_mut().is_some_and(|s| s.guest.is_some() && s.ask_host(guest_character::Request::Drag(step.clone()))) {
+    pub(super) fn server_drag(&mut self, hand: Hand, step: DragStep) -> bool {
+        if self.play.as_mut().is_some_and(|s| s.guest.is_some() && s.ask_host(guest_character::Request::Drag(hand.finger, step.clone()))) {
             return true;
         }
-        self.with_side(Side::Server, |rt, _, _| run_drag(rt, player, step)).unwrap_or(false)
+        self.with_side(Side::Server, |rt, _, _| run_drag(rt, hand, step)).unwrap_or(false)
     }
 
-    /// Whether `player`'s character may start the drag of `part`, as its own
-    /// client decides it.
-    pub(super) fn drag_in_reach(&self, part: Ref) -> bool {
-        let Some(det) = drag::detector_for(&self.doc, part) else { return false };
-        let reach = roblox_editor_render::scene::f32_of(self.doc.prop(det, "MaxActivationDistance")).unwrap_or(32.0);
-        self.character_pos_for_drag()
-            .zip(roblox_editor_render::scene::xform_of(&self.doc, part))
-            .is_none_or(|(at, x)| (x.pos - at).length() <= reach + mech::WALK_SPEED * 0.5)
+    /// Whether the server believes a guest that says it presses `part` at
+    /// `hit`: its detector is not the client's own (RunLocally), and part and
+    /// point are where this player reaches, give or take half a second's walk.
+    /// (`drag::start` asks the rest: Enabled and PermissionPolicy.)
+    pub(super) fn guest_may_drag(&self, part: Ref, hit: Vec3) -> bool {
+        let slack = mech::WALK_SPEED * 0.5;
+        let d = &self.doc;
+        let Some(det) = drag::detector_for(d, part) else { return false };
+        let Some(x) = roblox_editor_render::scene::xform_of(d, part) else { return false };
+        let half = roblox_editor_render::scene::vec3_of(d.prop(part, "Size")).unwrap_or(Vec3::ONE) * 0.5;
+        let beside = ((x.rot.transpose() * (hit - x.pos)).abs() - half).max(Vec3::ZERO).length();
+        let reach = roblox_editor_render::scene::f32_of(d.prop(det, "MaxActivationDistance")).unwrap_or(32.0);
+        !matches!(d.prop(det, "RunLocally"), Some(Variant::Bool(true)))
+            && beside <= slack
+            && self.character_pos_for_drag().is_none_or(|at| (x.pos - at).length() <= reach + slack)
     }
 
     /// The player's character position (for MaxActivationDistance).

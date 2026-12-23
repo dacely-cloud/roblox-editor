@@ -10,7 +10,7 @@ use super::*;
 use roblox_editor_engine::runtime::PlayHumanoidEvent;
 use roblox_editor_engine::runtime::ext::SoundCmd;
 use roblox_editor_physics::physics::hum_body::HumPush;
-use roblox_editor_engine::runtime::domains::{players_chat::{self, Outgoing}, world};
+use roblox_editor_engine::runtime::domains::{players_chat::{self, Outgoing}, world::{self, drag::Hand}};
 use serde::{Deserialize, Serialize};
 
 use super::drag_input::{Cursor, DragStep};
@@ -138,8 +138,8 @@ pub(crate) enum Request {
     Button(Ref, Option<[f64; 2]>),
     /// Its own Player:Kick.
     Kick(String),
-    /// A DragDetector's drag.
-    Drag(DragStep),
+    /// A DragDetector's drag, by this finger or by the cursor.
+    Drag(Option<u32>, DragStep),
     /// Its own Play, Stop, Pause, Resume or seek of a server Sound.
     Sound(Ref, Transport),
     /// Player.Idled, with the seconds since its last input.
@@ -537,11 +537,11 @@ impl Host {
                 }
             }
             Request::Kick(_) => {}
-            Request::Drag(step) => {
-                let player = s.player;
+            Request::Drag(finger, step) => {
+                let hand = Hand { player: s.player, finger };
                 let step = match step {
                     DragStep::Start { part, hit, normal, at } => {
-                        let Some(part) = server(part).filter(|r| hit.is_finite() && normal.is_finite() && valid_cursor(&at) && game.drag_in_reach(*r)) else {
+                        let Some(part) = server(part).filter(|r| hit.is_finite() && normal.is_finite() && valid_cursor(&at) && game.guest_may_drag(*r, hit)) else {
                             return;
                         };
                         DragStep::Start { part, hit, normal, at }
@@ -549,7 +549,7 @@ impl Host {
                     DragStep::Move(at) if !valid_cursor(&at) => return,
                     step => step,
                 };
-                game.server_drag(player, step);
+                game.server_drag(hand, step);
             }
             // (As local Play's `game_requests`: the server's Sound and the
             // other clients' follow where the place lets a client's.)

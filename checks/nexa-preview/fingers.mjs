@@ -92,13 +92,20 @@ export async function checkFingers({call, evaluate, command, contexts, origin, s
   const jump = [width - 60, height - 70];
   // Down and up at once: between two of a slow machine's frames a tap would be a long press.
   const tap = (id, x, y) => Promise.all([touch(id, x, y), lift(id)]);
-  const block = (await feels('start', ['ready'])).find(line => line.startsWith('block')).split(' ').slice(1).map(Number);
+  const start = await feels('start', ['ready']);
+  const [block, other] = ['Block', 'Other'].map(name => start.find(line => line.startsWith(name)).split(' ').slice(1).map(Number));
   await touch(20, ...block);
   await feels('a finger on a DragDetector grabs it', ['grab'], ['turn', 'tap']);
   await drag(20, 110);
   await feels('and drags it, not the camera', [], ['turn', 'drop']);
+  await touch(21, ...other);
+  await feels('a second one grabs another', ['grab other'], ['turn', 'tap', 'drop', 'grab']);
   await lift(20);
-  await feels('until it is lifted', ['drop'], ['turn', 'grab', 'tap']);
+  await feels('until it is lifted', ['drop'], ['turn', 'grab', 'tap', 'gone']);
+  await drag(21, 60);
+  await feels('the other drags on, and its block goes', ['gone'], ['turn', 'grab', 'tap', 'drop']);
+  await lift(21);
+  await feels('and it is lifted', [], ['turn', 'grab', 'tap', 'drop']);
   await stick(1);
   await feels('the left thumb walks', ['walk'], ['stand']);
   await touch(2, ...side);
