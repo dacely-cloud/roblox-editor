@@ -20299,6 +20299,86 @@ mod tests {
         assert_eq!(n, "1000000");
     }
 
+    /// Compiled `print("BYTECODE RAN")`, valid UTF-8 and so storable in a
+    /// `Source` or a string argument.
+    fn bytecode_text() -> String {
+        let bytes = crate::bytecode_cache::compiler().compile("print(\"BYTECODE RAN\")").unwrap();
+        let text = String::from_utf8(bytes).expect("this chunk's bytecode is ASCII");
+        // It is what the loader takes for bytecode, and it runs as such.
+        let lua = Lua::new();
+        assert!(lua.load(&text).set_mode(mlua::chunk::ChunkMode::Binary).into_function().is_ok());
+        text
+    }
+
+    /// Bytecode in a place's `Source` fails to load, like a syntax error,
+    /// and never runs: Luau's loader trusts the instructions of a chunk, so
+    /// a hand-made one reaches the process's memory. Scripts, `require` and
+    /// `debug.loadmodule` alike, over and under the bytecode cache's size.
+    #[test]
+    fn a_source_holding_bytecode_does_not_load() {
+        let small = bytecode_text();
+        let big = format!("{small}{}", " ".repeat(4096));
+        for code in [small, big] {
+            let mut d = Document::new_place();
+            let sss = d.find_child(d.dom.root_ref(), "ServerScriptService").unwrap();
+            let script = |class: &str, name: &str, src: &str| {
+                InstanceBuilder::new(class).with_name(name).with_property("Source", src.to_string())
+            };
+            let bad = d.dom.insert(sss, script("Script", "Bad", &code));
+            d.dom.insert(sss, script("ModuleScript", "M", &code));
+            let good = d.dom.insert(sss, script("Script", "Good", "print('REQUIRED', pcall(require, script.Parent.M))"));
+            let rt = Runtime::new().unwrap();
+            rt.enter(World::new(d, RunMode::Run));
+            rt.bind_globals().unwrap();
+            rt.run_script(bad);
+            rt.run_script(good);
+            let f: Value = security::with_main_identity(&rt.lua, security::COMMAND, || {
+                rt.lua.load("return (debug.loadmodule(game.ServerScriptService.M))").set_name("=harness").eval()
+            })
+            .unwrap();
+            assert!(f.is_nil(), "debug.loadmodule loaded bytecode");
+            for _ in 0..5 {
+                rt.step(1.0 / 60.0);
+            }
+            let out = rt.leave().output;
+            assert!(!out.iter().any(|(_, t)| t.contains("BYTECODE RAN")), "{out:?}");
+            assert!(out.iter().any(|(l, _)| *l == Level::Error), "the script reports its error: {out:?}");
+            assert!(out.iter().any(|(_, t)| t.starts_with("REQUIRED false")), "{out:?}");
+            assert!(crate::bytecode_cache::get(&code).is_none(), "bytecode went into the cache");
+            assert!(!check_diagnostics(&code, "Bad").is_empty(), "the script editor shows no error");
+        }
+    }
+
+    /// `LogService:ExecuteScript` (RobloxScriptSecurity) is refused to a
+    /// game's scripts, called or read, and takes only text from the engine's.
+    #[test]
+    fn execute_script_is_not_for_games_and_takes_no_bytecode() {
+        let out = run(r#"
+            local log = game:GetService("LogService")
+            print("CALL", pcall(function() log:ExecuteScript("print('EXECUTED')") end))
+            print("READ", pcall(function() local f = log.ExecuteScript f(log, "print('EXECUTED')") end))
+        "#);
+        for what in ["CALL false", "READ false"] {
+            assert!(out.iter().any(|(_, t)| t.starts_with(what) && t.contains("lacking capability")), "{out:?}");
+        }
+        assert!(!out.iter().any(|(_, t)| t.starts_with("EXECUTED")), "{out:?}");
+
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(Document::new_place(), RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.lua.globals().raw_set("CODE", bytecode_text()).unwrap();
+        security::with_main_identity(&rt.lua, security::CORE, || {
+            rt.lua
+                .load(r#"local log = game:GetService("LogService") log:ExecuteScript("print('EXECUTED')") log:ExecuteScript(CODE)"#)
+                .set_name("=core")
+                .exec()
+        })
+        .unwrap();
+        let out = rt.leave().output;
+        assert!(out.iter().any(|(_, t)| t.starts_with("EXECUTED")), "{out:?}");
+        assert!(!out.iter().any(|(_, t)| t.contains("BYTECODE RAN")), "{out:?}");
+    }
+
     /// Properties newer than the bundled reflection database resolve their enum
     /// or primitive type from `api-dump.json` via `dump_prop_desc`, allowing
     /// typed reads/writes and rejecting wrong-type assignments.

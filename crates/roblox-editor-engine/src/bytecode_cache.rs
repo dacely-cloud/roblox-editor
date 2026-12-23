@@ -93,9 +93,10 @@ fn dir() -> PathBuf {
 
 /// Bytecode for a script's source, compiled once per process (and kept on
 /// disk for big sources). None: compile it the usual way (small, a syntax
-/// error, or the cache is off).
+/// error, or the cache is off). `source` is always compiled as text, so what
+/// is kept, and later loaded as bytecode, is this compiler's own output.
 pub fn get(source: &str) -> Option<Arc<Vec<u8>>> {
-    // (A Source holding bytecode already is loaded as such by mlua.)
+    // (A Source holding bytecode: the usual way refuses it.)
     if !enabled() || source.len() < MIN_MEMORY || source.as_bytes()[0] < 0x09 {
         return None;
     }
