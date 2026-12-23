@@ -1044,15 +1044,11 @@ pub fn dress(doc: &mut doc::Document, model: Ref, look: &AvatarLook) {
 
 /// Whether the place lets players bring their own animation packs, as Game
 /// Settings → Avatar → Animation sets it: AvatarSettings' animation rules
-/// (AnimationPacksMode PlayerChoice 0, StandardR15 1, StandardR6 2) and the
-/// legacy StarterPlayer.AllowCustomAnimations ("Standard" = false).
+/// (AnimationPacksMode PlayerChoice 0, StandardR15 1, StandardR6 2), which
+/// write StarterPlayer.AllowCustomAnimations at every spawn, so that property
+/// ("Standard" = false) decides only in a place without them.
 pub fn place_allows_animation_packs(doc: &doc::Document) -> bool {
     let root = doc.dom.root_ref();
-    if let Some(sp) = doc.find_child(root, "StarterPlayer") {
-        if matches!(doc.prop(sp, "AllowCustomAnimations"), Some(Variant::Bool(false))) {
-            return false;
-        }
-    }
     let rules = doc.find_child(root, "AvatarSettings").and_then(|s| {
         doc.dom
             .descendants_of(s)
@@ -1061,7 +1057,9 @@ pub fn place_allows_animation_packs(doc: &doc::Document) -> bool {
     });
     match rules {
         Some(r) => roblox_editor_render::scene::enum_u32(doc.prop(r, "AnimationPacksMode")).unwrap_or(0) == 0,
-        None => true,
+        None => !doc.find_child(root, "StarterPlayer").is_some_and(|sp| {
+            matches!(doc.prop(sp, "AllowCustomAnimations"), Some(Variant::Bool(false)))
+        }),
     }
 }
 

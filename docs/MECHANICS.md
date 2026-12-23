@@ -224,6 +224,8 @@ classes and DevForum 5022403.
 | Accessory beyond LimitBounds | measured as its box against the body's, in percent of the body's size on each axis; Scale shrinks it about its attachment, or removes it below 5 % | estimated |
 | Clothing beyond LimitBounds | hidden (Transparency 1) | estimated |
 | Overrides of a place saved with 0 in every one | not overridden | estimated |
+| Animation rules (R15 rigs) | write AnimationId of the Animations in the character's Animate: an id is that clip, 0 the standard R15 clip, -1 the character's own clip, or the standard one under StandardR15. Each application sets StarterPlayer.AllowCustomAnimations: false for StandardR15, except the place's own rules with a custom clip | [AvatarAnimationRules](https://create.roblox.com/docs/reference/engine/classes/AvatarAnimationRules); "mutates an existing Animation child's AnimationId in place": a comment in Studio's humanoidAnimateR15.lua |
+| AnimationPacksMode StandardR6 | the standard R15 clips and a warning: the ids of the R6-style clips are not published | gap |
 
 ## Player controller (Roblox's default scripts, Play)
 

@@ -211,3 +211,34 @@ assert(a.Parent == nil, "removed")
         10,
     );
 }
+
+#[test]
+fn animation_rules_write_the_clips_animate_plays() {
+    check(
+        r#"
+local P = E.AvatarSettingsAnimationPacksMode
+local starter = game:GetService("StarterPlayer")
+local function anims(slot) return m.Animate[slot]:GetChildren() end
+local function id(slot, n) return tonumber(string.match(anims(slot)[n or 1].AnimationId, "(%d+)$")) end
+local function rules(t) h:ApplyAvatarRulesAsync({ AvatarRules = { AvatarAnimationRules = t } }) end
+local walk = anims("walk")[1]
+walk.AnimationId = "rbxassetid://71" -- (the player's own pack)
+anims("idle")[2].AnimationId = "rbxassetid://72"
+rules({ WalkAnimationOverride = 81, IdleAnimationOverride = 82, SwimIdleAnimationOverride = 83 })
+assert(anims("walk")[1] == walk and id("walk") == 81, "the same Animation, a new clip")
+assert(id("idle") == 82 and id("idle", 2) == 72 and id("swimidle") == 83 and id("run") == 913376220)
+assert(starter.AllowCustomAnimations == true)
+rules({ WalkAnimationOverride = 0 })
+assert(id("walk") == 913402848 and id("idle") == 507766388 and id("idle", 2) == 72, "0 is the standard clip")
+rules({ AnimationPacksMode = P.StandardR15 })
+assert(id("idle", 2) == 507766666 and starter.AllowCustomAnimations == false)
+rules({})
+assert(id("walk") == 71 and id("idle", 2) == 72 and starter.AllowCustomAnimations == true, "the own pack again")
+rules({ RunAnimationOverride = 84 })
+anims("run")[1].AnimationId = "rbxassetid://73" -- (a script's own choice since)
+rules({})
+assert(id("run") == 73)
+"#,
+        10,
+    );
+}

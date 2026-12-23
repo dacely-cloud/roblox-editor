@@ -3,7 +3,8 @@
 -- and the place's own Avatar Settings at a spawn. Roblox's reference pages of
 -- the classes and DevForum 5022403 (the single collider's rules); what neither
 -- says is an estimate, listed in docs/MECHANICS.md "Avatar rules".
--- (Animation rules are game_avatar.rs's, at the spawn.)
+-- (game_avatar.rs decides at a spawn whether the player's packs are put on,
+-- and carries out what older files and the published game say.)
 
 local place_tree, server_made, set_collision = ...
 local M = { busy = {} } -- (Humanoids whose description the rules are changing)
@@ -204,6 +205,7 @@ local function of_place()
 			end
 		end
 	end
+	spec.of_place = true
 	return if any then spec else nil
 end
 
@@ -594,6 +596,69 @@ local function apply_accessories(h, model, root, rules, clothes)
 	end
 end
 
+-------------------------------------------------------------- animation
+-- Rule prefix → the Animate slot and which of its Animations.
+local MOTIONS = { Idle = { "idle", 1 }, IdleAlt = { "idle", 2 }, Walk = { "walk" }, Run = { "run" }, Jump = { "jump" },
+	Fall = { "fall" }, Climb = { "climb" }, Swim = { "swim" }, SwimIdle = { "swimidle" }, Mood = { "mood" } }
+-- The standard R15 clips (default_scripts.rs built_in_animate).
+local STANDARD = { Idle = 507766388, IdleAlt = 507766666, Walk = 913402848, Run = 913376220, Jump = 507765000, Fall = 507767968,
+	Climb = 507765644, Swim = 913384386, SwimIdle = 913389285, Mood = 14366558676 }
+-- Animation → { own = the id it had without rules, put = the one they wrote }
+local clips = {}
+local said_r6 = false
+
+local function apply_animation(model, rules, of_place)
+	local Mode = Enum.AvatarSettingsAnimationPacksMode
+	local mode = rules.AnimationPacksMode
+	local custom = false
+	for rule in MOTIONS do
+		custom = custom or rules[rule .. "AnimationOverride"] > 0
+	end
+	-- (read only for scripts)
+	__rs_set_raw(game:GetService("StarterPlayer"), "AllowCustomAnimations", mode ~= Mode.StandardR15 or (of_place == true and custom))
+	if mode == Mode.StandardR6 and not said_r6 then
+		said_r6 = true
+		warn("Avatar rules: Roblox does not publish the ids of the R6-style animations, the standard R15 ones play instead")
+	end
+	for x in clips do
+		if x.Parent == nil then
+			clips[x] = nil
+		end
+	end
+	local animate = model:FindFirstChild("Animate")
+	if animate == nil then
+		return
+	end
+	for rule, at in MOTIONS do
+		local slot = animate:FindFirstChild(at[1])
+		local id = rules[rule .. "AnimationOverride"]
+		local n = 0
+		for _, x in if slot then slot:GetChildren() else {} do
+			if not x:IsA("Animation") then
+				continue
+			end
+			n += 1
+			if at[2] and at[2] ~= n then
+				continue
+			end
+			local c = clips[x]
+			local now = x.AnimationId
+			local want
+			if id > 0 then
+				want = "rbxassetid://" .. id
+			elseif id == 0 or mode ~= Mode.PlayerChoice then
+				want = "http://www.roblox.com/asset/?id=" .. STANDARD[rule]
+			else
+				want = if c and c.put == now then c.own else now
+			end
+			if want ~= now then
+				clips[x] = { own = if c and c.put == now then c.own else now, put = want }
+				x.AnimationId = want
+			end
+		end
+	end
+end
+
 ------------------------------------------------------------------ apply
 local function carry_out(h, spec, has)
 	local model = h.Parent
@@ -616,6 +681,7 @@ local function carry_out(h, spec, has)
 	if r15 and h.Parent == model and root.Parent == model then
 		apply_accessories(h, model, root, spec.AvatarAccessoryRules, spec.AvatarClothingRules)
 		apply_collision(h, model, root, spec.AvatarCollisionRules)
+		apply_animation(model, spec.AvatarAnimationRules, spec.of_place)
 	end
 end
 
