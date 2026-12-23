@@ -1,7 +1,9 @@
 -- The window in which the player is asked something (after core_ui_kit.luau).
 -- It stands in CoreGui, where no game script can reach, restyle or answer it,
 -- over a dimmed screen: `width` by `height` pixels, or as large as a phone
--- allows. Text is placed from the top and buttons from the bottom.
+-- allows. While it is open nothing of the game takes a press: `Active` would
+-- keep that from the world alone, not from the game's own buttons. Text is
+-- placed from the top and buttons from the bottom.
 local function window(name, width, height)
 	local gui = make("ScreenGui", nil, {
 		Name = name,
@@ -16,7 +18,7 @@ local function window(name, width, height)
 		Size = UDim2.fromScale(1, 1),
 		BackgroundColor3 = Color3.new(0, 0, 0),
 		BackgroundTransparency = 0.5,
-		Active = true,
+		InputSink = Enum.InputSink.All,
 	})
 	local box = make("Frame", shade, {
 		Name = "Dialog",
