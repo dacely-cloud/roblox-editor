@@ -503,7 +503,7 @@ impl Host {
                 });
             }
             Request::Chat(_) => {}
-            Request::TextChat(message) => {
+            Request::TextChat(mut message) => {
                 let text = [&message.kind, &message.text, &message.raw_text, &message.metadata, &message.id];
                 let channel = message.channel.map(server);
                 if channel == Some(None) || text.iter().any(|t| t.len() > MAX_TEXT) {
@@ -515,7 +515,7 @@ impl Host {
                     _ => 0,
                 };
                 let heard = game.with_side(Side::Server, |rt, _, _| {
-                    let ids = players_chat::server_receive(&rt.lua, player, channel.flatten(), &message);
+                    let ids = players_chat::server_receive(&rt.lua, player, channel.flatten(), &mut message);
                     rt.dispatch();
                     ids
                 });
