@@ -4438,7 +4438,7 @@ impl Game {
         // What the client got in its first copy came from the server.
         self.with_side(Side::Client, |rt, _, map| {
             let replicated: Vec<Ref> = map.c2s.keys().copied().collect();
-            replicate::note_server_humanoids(rt, &replicated);
+            replicate::note_from_server(rt, &replicated);
         });
         if let Some(cdoc) = self.play.as_mut().and_then(|s| s.other_doc.as_mut()) {
             let root = cdoc.dom.root_ref();

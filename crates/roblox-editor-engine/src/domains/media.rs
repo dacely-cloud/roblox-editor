@@ -403,6 +403,9 @@ struct PlayerState {
     playing: bool,
     reset_next: bool,
     failed: bool,
+    /// A client's copy of the server's: "AutoPlay … does not apply to
+    /// AudioPlayers generated via replication", it plays as the server's does.
+    from_server: bool,
 }
 
 #[derive(Default)]
@@ -712,6 +715,7 @@ use playback::{
     asset_changed_opts, cancel, ensure_player, finish_load, loop_region, mixer_now, player_play,
     region, render_pcm, render_player, set_playing, sound_loudness, waveform,
 };
+pub(crate) use playback::{player_from_server, transport_from_server};
 
 #[path = "media_mix.rs"]
 mod mix;

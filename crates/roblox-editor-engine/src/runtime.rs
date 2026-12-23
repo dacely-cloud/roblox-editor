@@ -602,7 +602,7 @@ side {
     /// CreateHumanoidModelFromUserId builds.
     pub desc_rig: crate::lent::Lent<HashMap<Ref, bool>>,
     /// Humanoids the server made and replicated to this client
-    /// (replicate::note_server_humanoids): their ApplyDescription is the
+    /// (replicate::note_from_server): their ApplyDescription is the
     /// server's (Studio's `Humanoid::setupApplyDescription`).
     pub server_humanoids: rustc_hash::FxHashSet<Ref>,
     /// Characters with the avatar rules' single collider are watched
@@ -17673,7 +17673,7 @@ fn parse_frame(l: &str) -> Option<(String, u32, Option<String>)> {
     (!path.starts_with('[') && !path.starts_with("roblox_editor.")).then(|| (path.to_string(), line, func))
 }
 
-fn report(lua: &Lua, e: &mlua::Error) {
+pub(crate) fn report(lua: &Lua, e: &mlua::Error) {
     // (no thread's frames: no thread's script either)
     if let Ok(Some(mut w)) = lua.try_app_data_mut::<World>() {
         w.errored_script = None;
@@ -19495,6 +19495,11 @@ impl Runtime {
     }
 
     fn apply_prop_opts(&self, r: Ref, name: &str, v: Variant, pose_joints: bool, dies: bool) {
+        match domains::media::transport_from_server(&self.lua, r, name, &v) {
+            Ok(false) => {}
+            Ok(true) => return,
+            Err(e) => return report(&self.lua, &e),
+        }
         // A Humanoid's Health from the server fires HealthChanged here, and
         // a player's character's Died when it reaches 0 (another Humanoid's
         // Died comes with its Dead state: REE tools/parity/expected/loopback/

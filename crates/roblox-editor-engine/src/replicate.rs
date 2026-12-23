@@ -1854,7 +1854,7 @@ fn drain(server: &Document, client: &Runtime, map: &mut RepMap, budgeted: bool, 
     map.frame_used += elapsed;
     crate::anim_replicate::sync(&client.lua, std::mem::take(&mut map.anim_dirty));
     seat_occupants(client, &created);
-    note_server_humanoids(client, &created);
+    note_from_server(client, &created);
     created
 }
 
@@ -1902,15 +1902,28 @@ fn seat_occupants(client: &Runtime, created: &[Ref]) {
     }
 }
 
-/// Humanoids the server made (replicated here), for the client's
-/// ApplyDescription check (`World::server_humanoids`).
-pub fn note_server_humanoids(client: &Runtime, created: &[Ref]) {
-    if created.is_empty() {
-        return;
+/// What the server made (replicated here): its Humanoids, for the client's
+/// ApplyDescription check (`World::server_humanoids`), and its media players,
+/// which play as it says (domains/media_playback.rs).
+pub fn note_from_server(client: &Runtime, created: &[Ref]) {
+    let mut players = Vec::new();
+    {
+        let Some(mut w) = client.world_mut() else { return };
+        for &r in created {
+            match w.d().dom.get_by_ref(r).map(|i| i.class).as_ref().map(rbx_dom_weak::Ustr::as_str) {
+                Some("Humanoid") => {
+                    w.server_humanoids.insert(r);
+                }
+                Some(class @ ("AudioPlayer" | "VideoPlayer" | "VideoFrame")) => players.push((r, class)),
+                _ => {}
+            }
+        }
     }
-    let Some(mut w) = client.world_mut() else { return };
-    let found: Vec<Ref> = created.iter().copied().filter(|&c| w.d().class_of(c).is_some_and(|k| k == "Humanoid")).collect();
-    w.server_humanoids.extend(found);
+    for (r, class) in players {
+        if let Err(e) = crate::runtime::domains::media::player_from_server(&client.lua, r, class) {
+            crate::runtime::report(&client.lua, &e);
+        }
+    }
 }
 
 /// Copies a server subtree to the client and parents it there, whole when
@@ -2957,6 +2970,32 @@ mod tests {
         sync(&s, &c, &mut map, false);
         let got: String = c.lua.load("return tostring(workspace.Car.Seat.Occupant) .. ' ' .. tostring(workspace.Ch.Humanoid.SeatPart)").eval().unwrap();
         assert_eq!(got, "Humanoid Seat");
+    }
+
+    /// An AudioPlayer the server plays, pauses and moves does so on its
+    /// clients ("Play … Replicates from server to client"), one that plays
+    /// when it arrives too; AutoPlay of a copy does not start it.
+    #[test]
+    fn a_servers_audio_player_plays_on_its_clients() {
+        let (s, c, mut map) = pair();
+        s.lua.load(r#"
+            p = Instance.new("AudioPlayer") p.Name = "Later" p.Parent = workspace
+            local on = Instance.new("AudioPlayer") on.Name = "On" on:Play() on.Parent = workspace
+            local auto = Instance.new("AudioPlayer") auto.Name = "Auto" auto.AutoPlay = true auto.Parent = workspace
+        "#).exec().unwrap();
+        sync(&s, &c, &mut map, false);
+        let playing = || -> String {
+            c.lua.load("local o = {} for _, n in { 'Later', 'On', 'Auto' } do table.insert(o, tostring(workspace[n].IsPlaying)) end return table.concat(o, ' ')").eval().unwrap()
+        };
+        assert_eq!(playing(), "false true false");
+        c.lua.load("heard = 0 workspace.Later:GetPropertyChangedSignal('IsPlaying'):Connect(function() heard += 1 end)").exec().unwrap();
+        s.lua.load("p.TimePosition = 1.5 p:Play()").exec().unwrap();
+        sync(&s, &c, &mut map, false);
+        assert_eq!(playing(), "true true false");
+        assert_eq!(c.lua.load("return workspace.Later.TimePosition").eval::<f64>().unwrap(), 1.5);
+        s.lua.load("p:Stop()").exec().unwrap();
+        sync(&s, &c, &mut map, false);
+        assert_eq!(playing(), "false true false");
     }
 
     #[test]

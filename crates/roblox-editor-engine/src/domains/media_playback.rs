@@ -19,7 +19,7 @@ pub(super) fn ensure_player(lua: &Lua, r: Ref) -> mlua::Result<()> {
         Some((false, false)) if in_dm(world(lua)?.d(), r) => {
             let defer = !asset_held(lua, r)?;
             asset_changed_opts(lua, r, defer)?;
-            let started = media(lua)?.players.get(&r).is_some_and(|p| p.loading.is_some() && !p.playing);
+            let started = media(lua)?.players.get(&r).is_some_and(|p| p.loading.is_some() && !p.playing && !p.from_server);
             if started && pb(world(lua)?.d(), r, "AutoPlay", false) {
                 set_playing(lua, r, true)?;
             }
@@ -109,7 +109,7 @@ pub(super) fn finish_load(lua: &Lua, r: Ref, got: Got) -> mlua::Result<()> {
                 let Some(p) = m.players.get_mut(&r) else { return Ok(()) };
                 p.pcm = Some(pcm);
                 p.loading = None;
-                !p.playing
+                !p.playing && !p.from_server
             };
             store_prop(lua, r, "IsReady", Variant::Bool(true))?;
             store_prop(lua, r, "TimeLength", Variant::Float64(len))?;
@@ -178,9 +178,49 @@ pub(super) fn set_playing(lua: &Lua, r: Ref, on: bool) -> mlua::Result<()> {
         i.properties.insert(ustr("IsPlaying"), Variant::Bool(on));
     }
     w.dm().mark_prop(r, ustr("IsPlaying"));
+    w.record(RepOp::Prop(r, "IsPlaying".to_string()));
     let name = Value::String(lua.create_string("IsPlaying")?);
     w.fire(r, "Changed", vec![name]);
     w.fire(r, "Changed:IsPlaying", vec![]);
+    Ok(())
+}
+
+/// The server's Play, Pause, Stop or TimePosition of a player on a client:
+/// they replicate (create.roblox.com/docs/reference/engine/classes/AudioPlayer
+/// "IsPlaying … replicates", Play "Replicates from server to client";
+/// VideoPlayer alike). False: another property, stored as it comes.
+pub(crate) fn transport_from_server(lua: &Lua, r: Ref, name: &str, value: &Variant) -> mlua::Result<bool> {
+    if !matches!(name, "IsPlaying" | "Playing" | "TimePosition") {
+        return Ok(false);
+    }
+    let Some(class) = world(lua)?.d().class_of(r) else { return Ok(false) };
+    match (class.as_str(), name, value) {
+        ("AudioPlayer", "IsPlaying", Variant::Bool(on)) => {
+            ensure_player(lua, r)?;
+            set_playing(lua, r, *on)?;
+        }
+        ("VideoPlayer", "IsPlaying", Variant::Bool(on)) | ("VideoFrame", "Playing", Variant::Bool(on)) => {
+            misc::video_call(lua, r, &class, if *on { "Play" } else { "Pause" })?;
+        }
+        ("AudioPlayer" | "VideoPlayer" | "VideoFrame", "TimePosition", Variant::Float64(at)) => {
+            crate::runtime::newindex(lua, r, name, Value::Number(*at))?;
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+/// A player that came to a client from the server: it plays if the server's
+/// does.
+pub(crate) fn player_from_server(lua: &Lua, r: Ref, class: &str) -> mlua::Result<()> {
+    if class == "AudioPlayer" {
+        media(lua)?.players.entry(r).or_default().from_server = true;
+    }
+    let key = if class == "VideoFrame" { "Playing" } else { "IsPlaying" };
+    let on = Variant::Bool(true);
+    if world(lua)?.d().prop(r, key).as_ref() == Some(&on) {
+        transport_from_server(lua, r, key, &on)?;
+    }
     Ok(())
 }
 
