@@ -312,12 +312,17 @@ async function verify(browser, host, origin, layout) {
     return;
   }
   await command('load', 'loaded');
-  const original = await screenshot();
   // Read the actual render target, including the single-sample GL fallback.
+  // (The place is loaded before its first frame is drawn: a frame that would
+  // only wait for pictures is not drawn at all.)
   async function renderQuality() {
-    const {documents, strings} = await call('DOMSnapshot.captureSnapshot', {computedStyles: []});
-    const attrs = documents.flatMap(doc => doc.nodes.attributes)
-      .map(list => list.map(id => strings[id])).find(list => list.includes('data-render-quality'));
+    const until = Date.now() + 30_000;
+    let attrs;
+    do {
+      const {documents, strings} = await call('DOMSnapshot.captureSnapshot', {computedStyles: []});
+      attrs = documents.flatMap(doc => doc.nodes.attributes)
+        .map(list => list.map(id => strings[id])).find(list => list.includes('data-render-quality'));
+    } while (!attrs && Date.now() < until && await pause(100, true));
     assert.ok(attrs, 'No preview render target was allocated');
     return {
       level: attrs[attrs.indexOf('data-render-quality') + 1],
@@ -325,6 +330,7 @@ async function verify(browser, host, origin, layout) {
     };
   }
   const {level, aa} = await renderQuality();
+  const original = await screenshot();
   assert.equal(level, '21');
   assert.match(aa, /^(msaa-4|edge-filter)$/);
   console.log('Preview quality', level, 'anti-aliasing', aa);
