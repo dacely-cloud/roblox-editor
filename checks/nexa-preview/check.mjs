@@ -272,6 +272,10 @@ async function verify(browser, host, origin, layout, size) {
     const backend = await page("document.querySelector('canvas').getContext('webgl2') ? 'webgl2' : 'webgpu'");
     inPlayer = backend === 'webgpu' ? page : undefined;
     if (inPlayer && !await page('!!self.keptFrame')) await page(keepFrames);
+    for (let waited = 0; inPlayer && !await page('!!self.keptFrame.texture'); waited += 100) {
+      assert.ok(waited < 20_000, 'The reopened player must draw');
+      await pause(100);
+    }
     return backend;
   }
   // Takes the GPU away from the running player.
@@ -359,7 +363,7 @@ async function verify(browser, host, origin, layout, size) {
       if (lossBackend === 'process' && loss > 1) {
         // Chrome may refuse this document any more graphics. Then the player has to say so, and Retry has to work.
         for (let waited = 0; waited < 3000 && !await evaluate('window.messages.length'); waited += 100) await pause(100);
-        const [told] = await evaluate('window.messages');
+        const told = (await evaluate('window.messages')).find(({type}) => type !== 'playing');
         if (told) {
           assert.equal(told.message, 'Your browser paused 3D graphics after the GPU crashed twice. Retry to reopen the place.');
           await evaluate("window.messages = []; document.querySelector('iframe').src += ''");
@@ -379,9 +383,11 @@ async function verify(browser, host, origin, layout, size) {
       for (let waited = 0; await evaluate('window.framesRendered') < 2; waited += 100) {
         assert.ok(waited < 20_000, 'The page must reopen the place after loss ' + loss);
         const told = await evaluate('window.messages');
-        assert.equal(told.length, 0, `After loss ${loss}: ${JSON.stringify(told)}`);
+        assert.ok(told.every(({type}) => type === 'playing'), `After loss ${loss}: ${JSON.stringify(told)}`);
         await pause(100);
       }
+      await expect('playing');
+      assert.equal(await evaluate('window.reopenings'), loss, 'The page must say that it reopens the place');
       const backend = await watchReopened();
       assert.ok(await hasPart(await playingFrame()), `The place must run again on ${backend} after loss ${loss}`);
       console.log(`Loss ${loss}: the place runs again on ${backend}.`);
@@ -393,7 +399,7 @@ async function verify(browser, host, origin, layout, size) {
     await pause(1200);
     const events = await evaluate('window.messages');
     assert.deepEqual(events.map(event => event.type), ['error']);
-    assert.match(events[0].message, /GPU connection lost/);
+    assert.match(events[0].message, /stopped four times in a row/);
     console.log('A fourth loss ended the preview with one message.');
     return;
   }
@@ -672,6 +678,7 @@ async function checkLayout(layout, size) {
       response.setHeader('Content-Type', 'text/html');
       response.end(`<!doctype html><link rel="icon" href="data:,"><body style="margin:0"><script>
         window.messages = [];
+        window.reopenings = 0;
         window.output = [];
         window.framesRendered = 0;
         window.misses = [];
@@ -684,6 +691,7 @@ async function checkLayout(layout, size) {
             else if (event.data.type === 'missingAsset') { if (!/^87\\d{14}$/.test(event.data.id)) misses.push(event.data.id); }
             else if (event.data.type === 'output') output.push(...event.data.lines);
             // control.mjs matches these to its own questions.
+            else if (event.data.type === 'reopening') window.reopenings++;
             else if (!['observation', 'acted', 'pointing', 'takeover'].includes(event.data.type)) messages.push(event.data);
           }
         });
