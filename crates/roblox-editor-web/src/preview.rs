@@ -420,7 +420,8 @@ impl Player {
 
     /// Shows a publication of the simulation. `initial` is the first of a new test.
     fn present(&mut self, bytes: &[u8], initial: bool) -> Result<bool, JsValue> {
-        if initial && self.game.is_playing() {
+        // (Also those that landed after the last game was stopped and before this one showed.)
+        if initial {
             self.forget_touches();
         }
         if self.playback.is_none() {
