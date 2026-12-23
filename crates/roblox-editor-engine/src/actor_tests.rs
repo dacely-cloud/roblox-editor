@@ -1076,3 +1076,65 @@ fn actor_histories_do_not_depend_on_the_vm_count() {
         }
     });
 }
+
+/// Roblox's docs of BindToSimulationParallel: the serial bindings run first,
+/// then each Actor's parallel ones by priority; task.synchronize goes on in
+/// the same phase, and the frame doesn't end before it does.
+const BINDS_SCRIPT: &str = r#"
+local rs = game:GetService("RunService")
+local actor = script:GetActor()
+local order = {}
+rs:BindToSimulationParallel(function(dt)
+    table.insert(order, "second")
+    local refused = not pcall(function() actor.Name = "Changed" end)
+    task.synchronize()
+    actor:SetAttribute("Dt", dt)
+    actor:SetAttribute("Refused", refused)
+    actor:SetAttribute("Order", table.concat(order, " "))
+    actor:SetAttribute("Parallel", (actor:GetAttribute("Parallel") or 0) + 1)
+end, Enum.StepFrequency.Hz30, 2)
+rs:BindToSimulationParallel(function() table.insert(order, "first") end, Enum.StepFrequency.Hz30, 1)
+rs:BindToSimulation(function()
+    order = { "serial" }
+    actor:SetAttribute("Serial", (actor:GetAttribute("Serial") or 0) + 1)
+end)
+"#;
+
+#[test]
+fn actor_binds_run_serial_then_parallel() {
+    watchdog(|| {
+        let sources = [("A", BINDS_SCRIPT), ("B", BINDS_SCRIPT), ("C", BINDS_SCRIPT)];
+        let rt = run_actors(2, &sources);
+        rt.world_mut().unwrap().sim.fixed = true;
+        for frame in 0..4 {
+            rt.sim_binds(BindKind::Simulation, frame);
+            check(&rt, &format!(r#"
+                for _, a in game.ServerScriptService:GetChildren() do
+                    assert(a:GetAttribute("Serial") == {}, a.Name)
+                    assert(a:GetAttribute("Parallel") == {}, a.Name)
+                    assert(a:GetAttribute("Refused") and a:GetAttribute("Dt") == 1 / 30)
+                    assert(a:GetAttribute("Order") == "serial first second", a:GetAttribute("Order"))
+                end"#, frame + 1, frame / 2 + 1));
+        }
+        check_output(rt, "none", 0);
+    });
+}
+
+#[test]
+fn actor_binds_run_in_classic_places() {
+    watchdog(|| {
+        let rt = run_actors(2, &[("A", BINDS_SCRIPT), ("B", BINDS_SCRIPT)]);
+        let rs = rt.world_mut().and_then(|w| w.d().find_child(w.d().dom.root_ref(), "RunService")).unwrap();
+        for _ in 0..6 {
+            rt.fire(rs, "PostSimulation", vec![mlua::Value::Number(1.0 / 60.0)]);
+            step(&rt, 1);
+        }
+        check(&rt, r#"
+            for _, a in game.ServerScriptService:GetChildren() do
+                assert(a:GetAttribute("Serial") >= 5 and a:GetAttribute("Parallel") >= 2, a:GetAttribute("Parallel"))
+            end
+            local ok, why = pcall(function() game:GetService("RunService"):BindToSimulationParallel(function() end) end)
+            assert(not ok and string.find(why, "rooted under an Actor"), why)"#);
+        check_output(rt, "none", 0);
+    });
+}

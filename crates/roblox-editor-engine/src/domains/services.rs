@@ -499,6 +499,8 @@ pub const METHODS: &[(&str, &str)] = &[
     ("DetectDlic", "LinkingService"),
     ("BindToSimulation", "RunService"),
     ("BindToAnimation", "RunService"),
+    ("BindToSimulationParallel", "RunService"),
+    ("BindToAnimationParallel", "RunService"),
     ("GetPredictionStatus", "RunService"),
     ("IsResimulating", "RunService"),
     ("SetPredictionMode", "RunService"),
@@ -1251,7 +1253,7 @@ fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: 
         }
 
         // ---------------------------------------------------- RunService
-        ("RunService", "BindToSimulation" | "BindToAnimation") => lcall(lua, name, args.clone()),
+        ("RunService", "BindToSimulation" | "BindToAnimation" | "BindToSimulationParallel" | "BindToAnimationParallel") => lcall(lua, name, args.clone()),
         ("RunService", "GetPredictionStatus") => {
             // The server is authoritative over all of its instances; a
             // client predicts under Server Authority only (prediction.rs).
@@ -4391,6 +4393,14 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     )?;
     rs.set(
         "mark_collections",
+    rs.set("in_actor", lua.create_function(|lua, ()| Ok(world(lua)?.vm.is_some()))?)?;
+    rs.set(
+        "sim_scope",
+        lua.create_function(|lua, (f, args): (mlua::Function, MultiValue)| {
+            let _scope = crate::runtime::SimScope::enter(lua);
+            f.call::<()>(args)
+        })?,
+    )?;
         lua.create_function(|lua, on: bool| {
             state(lua)?.has_collections = on;
             Ok(())
@@ -4975,6 +4985,14 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
     let fixed = world(lua).is_ok_and(|w| w.sim.fixed);
     if hooked && !fixed {
         let mut w = world(lua)?;
+    if !fixed && world(lua).is_ok_and(|w| w.has_actors) {
+        let mut w = world(lua)?;
+        let post_sim = roblox_editor_core::ukey!("PostSimulation");
+        let step = w.now.iter().map(|e| (e.1, &e.2)).chain(w.events.iter().map(|e| (e.1, &e.2))).find(|e| e.0 == post_sim).and_then(|e| e.1.first().cloned());
+        if let Some(dt) = step {
+            crate::runtime::actor_scheduler::run_binds(&mut w, &[dt]);
+        }
+    }
         let rs = w.doc.as_ref().and_then(|d| d.find_child(d.dom.root_ref(), "RunService"));
         if let Some(rs) = rs {
             // The fire sits in `now` (Immediate places) or `events` (Deferred).

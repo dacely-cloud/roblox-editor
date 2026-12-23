@@ -292,6 +292,33 @@ static SIM_RUNNING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUs
 /// thread (set around `Runtime::sim_binds`).
 #[inline]
 pub fn in_simulation() -> bool {
+/// Simulation callbacks of `lua` run on this thread while it lives. Every
+/// member write and call takes the full path meanwhile, where sim_access.rs
+/// checks it.
+pub(crate) struct SimScope<'a> {
+    lua: &'a Lua,
+    fast: Option<routes::FastPaths>,
+}
+
+impl<'a> SimScope<'a> {
+    pub fn enter(lua: &'a Lua) -> Self {
+        let fast = routes::FastPaths::off(lua);
+        SIM_RUNNING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        IN_SIMULATION.with(|c| c.set(true));
+        Self { lua, fast }
+    }
+}
+
+impl Drop for SimScope<'_> {
+    fn drop(&mut self) {
+        IN_SIMULATION.with(|c| c.set(false));
+        SIM_RUNNING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        if let Some(fast) = self.fast.take() {
+            fast.on(self.lua);
+        }
+    }
+}
+
     SIM_RUNNING.load(std::sync::atomic::Ordering::Relaxed) != 0 && IN_SIMULATION.with(|c| c.get())
 }
 
@@ -15386,6 +15413,11 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
                         // base frame: lua_resetthread empties it as new.
                         unsafe { mlua::ffi::lua_resetthread(th.state()) };
                         if lua.app_data_ref::<BoundThreads>().is_none() {
+                    // (A pooled thread's last call may have been in the
+                    // Actor's other phase.)
+                    if in_actor_vm(lua) {
+                        actor_vm::set_parallel(lua, &th, actor_vm::parallel(lua))?;
+                    }
                             lua.set_app_data(BoundThreads::default());
                         }
                         if let Some(mut p) = lua.app_data_mut::<BoundThreads>() {
@@ -15906,19 +15938,6 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
     /// cleared. Uses an RAII `Drop` guard so `IN_SIMULATION`, `SIM_RUNNING`,
     /// and `FastPaths` are always restored even on panic/unwind.
     pub fn sim_binds(&self, kind: BindKind, frame: u64) {
-        struct SimBindGuard<'a> {
-            lua: &'a Lua,
-            fast: Option<routes::FastPaths>,
-        }
-        impl Drop for SimBindGuard<'_> {
-            fn drop(&mut self) {
-                IN_SIMULATION.with(|c| c.set(false));
-                SIM_RUNNING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-                if let Some(fast) = self.fast.take() {
-                    fast.on(self.lua);
-                }
-            }
-        }
         if let Some(mut w) = self.world_mut() {
             w.sim.frame = frame;
         }
@@ -15926,14 +15945,9 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
             BindKind::Animation => "anim",
             BindKind::Simulation => "sim",
         };
-        // (Every member write and call takes the full path meanwhile, where
-        // sim_access.rs checks it.)
-        let fast = routes::FastPaths::off(&self.lua);
-        SIM_RUNNING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        IN_SIMULATION.with(|c| c.set(true));
-        let _guard = SimBindGuard { lua: &self.lua, fast };
+        let scope = SimScope::enter(&self.lua);
         let r = domains::services::run_sim_binds(&self.lua, name, frame);
-        drop(_guard);
+        drop(scope);
         if let Err(e) = r {
             if let Some(mut w) = self.world_mut() {
                 w.output.push((Level::Error, describe_error(&e)));
@@ -15966,6 +15980,11 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
         };
         let Some(rs) = rs else { return };
         let lua = &self.lua;
+        // (The Actors' own after the side's: serial ones, then parallel.)
+        if let Some(mut w) = self.world_mut() {
+            let kind = self.lua.create_string(name).map_or(Value::Nil, Value::String);
+            actor_scheduler::run_binds(&mut w, &[kind, Value::Number(frame as f64)]);
+        }
         let Ok(list) = lua.create_table_with_capacity(reports.len(), 0) else {
             return;
         };
