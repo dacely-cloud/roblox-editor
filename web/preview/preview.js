@@ -252,17 +252,17 @@ async function compilePlayer(source) {
 
 // The script of the worker that runs the player (worker.js).
 function simulationWorkerScript(glue) {
-  return [glue, relayedAudio, simulationWorker, 'simulationWorker(self);'].join('\n');
+  return [glue, relayedAudio, gamepadStates, simulationWorker, 'simulationWorker(self);'].join('\n');
 }
 
 // The script of a crew's workers, from the glue of the build that shares memory.
 function crewWorkerScript(glue) {
-  return [glue, relayedAudio, compilePlayer, simulationWorker, crewWorker, 'crewWorker();'].join('\n');
+  return [glue, relayedAudio, gamepadStates, compilePlayer, simulationWorker, crewWorker, 'crewWorker();'].join('\n');
 }
 
 function playerWorkerScript(glue) {
   const simulation = simulationWorkerScript(glue);
-  return [glue, relayedAudio, softwareAdapter, sharedSimulation, hardwareAdapter, compilePlayer, decodeWorkers, simulationBridge, installDepthFilters, playerWorker,
+  return [glue, relayedAudio, gamepadStates, softwareAdapter, sharedSimulation, hardwareAdapter, compilePlayer, decodeWorkers, simulationBridge, installDepthFilters, playerWorker,
     `playerWorker(${JSON.stringify(simulation)});`].join('\n');
 }
 

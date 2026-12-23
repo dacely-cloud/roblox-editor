@@ -285,7 +285,8 @@ function watchSize(canvas, send, signal) {
   signal.addEventListener('abort', () => observer.disconnect());
 }
 
-// Polls controllers only while one is connected and sends them when they change.
+// Polls controllers only while one is connected and sends them when they change. By
+// the clock, not once per picture: a slow page would miss a button pressed in between.
 function forwardGamepads(post, signal) {
   let polling = false;
   let last = '';
@@ -299,7 +300,7 @@ function forwardGamepads(post, signal) {
     if (now !== last) post({type: 'gamepads', list});
     last = now;
     polling = list.some(Boolean);
-    if (polling) requestAnimationFrame(poll);
+    if (polling) setTimeout(poll, 8);
   }
   window.addEventListener('gamepadconnected', () => {
     if (!polling) poll();
