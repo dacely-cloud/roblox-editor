@@ -1062,7 +1062,7 @@ impl Editor {
             return Ok(());
         }
         if self.game.doc.dirty() && self.live_team_create_ids().is_none() {
-            return Err("The open place has unsaved changes. Save them (save_place / ui_action \"save\") or pass discard_changes: true.".into());
+            return Err("The open place has unsaved changes. Save them (save_place with copy: false, or ui_action \"save\"; a copy leaves them unsaved) or pass discard_changes: true.".into());
         }
         self.mcp_flush_live_edits();
         if let Some(l) = self.mcp_live_activity() {
@@ -1136,7 +1136,7 @@ impl Editor {
         if flag(a, "copy", true) {
             let bytes = self.game.doc.encode_all(xml)?;
             std::fs::write(&file, &bytes).map_err(|e| format!("{}: {e}", file.display()))?;
-            return Ok(ToolResult::text(format!("Saved a copy ({} bytes, {} instances) to {}; the window's place is unchanged", bytes.len(), self.game.doc.dom.descendants().count(), file.display())));
+            return Ok(ToolResult::text(format!("Saved a copy ({} bytes, {} instances) to {}; the window's place is unchanged, and changes not yet saved stay unsaved (copy: false saves the place itself)", bytes.len(), self.game.doc.dom.descendants().count(), file.display())));
         }
         if self.live_team_create_ids().is_some() {
             return Err("A live Team Create place can't become a file's place; save a copy (copy: true)".into());
