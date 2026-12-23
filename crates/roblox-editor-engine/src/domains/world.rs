@@ -177,8 +177,6 @@ pub const METHODS: &[(&str, &str)] = &[
     ("AddPath", "WireframeHandleAdornment"),
     ("AddText", "WireframeHandleAdornment"),
     ("Clear", "WireframeHandleAdornment"),
-    ("ForceGeneration", "ProceduralModel"),
-    ("WaitForGenerationAsync", "ProceduralModel"),
     ("ClearJoinAfterMoveJoints", "JointsService"),
     ("CreateJoinAfterMoveJoints", "JointsService"),
     ("SetJoinAfterMoveInstance", "JointsService"),

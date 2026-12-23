@@ -1903,10 +1903,11 @@ fn seat_occupants(client: &Runtime, created: &[Ref]) {
 }
 
 /// What the server made (replicated here): its Humanoids, for the client's
-/// ApplyDescription check (`World::server_humanoids`), and its media players,
-/// which play as it says (domains/media_playback.rs).
+/// ApplyDescription check (`World::server_humanoids`), its ProceduralModels,
+/// which it generates (domains/procedural.rs), and its media players, which
+/// play as it says (domains/media_playback.rs).
 pub fn note_from_server(client: &Runtime, created: &[Ref]) {
-    let mut players = Vec::new();
+    let (mut models, mut players) = (Vec::new(), Vec::new());
     {
         let Some(mut w) = client.world_mut() else { return };
         for &r in created {
@@ -1914,11 +1915,13 @@ pub fn note_from_server(client: &Runtime, created: &[Ref]) {
                 Some("Humanoid") => {
                     w.server_humanoids.insert(r);
                 }
+                Some("ProceduralModel") => models.push(r),
                 Some(class @ ("AudioPlayer" | "VideoPlayer" | "VideoFrame")) => players.push((r, class)),
                 _ => {}
             }
         }
     }
+    crate::runtime::domains::procedural::note_from_server(&client.lua, models);
     for (r, class) in players {
         if let Err(e) = crate::runtime::domains::media::player_from_server(&client.lua, r, class) {
             crate::runtime::report(&client.lua, &e);

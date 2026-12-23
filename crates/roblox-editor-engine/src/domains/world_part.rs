@@ -2938,7 +2938,7 @@ fn scale_to(lua: &Lua, model: Ref, args: &MultiValue) -> mlua::Result<MultiValue
     if s <= 0.0 {
         return Err(rt_err("Only positive non-zero scale values are allowed."));
     }
-    let (writes, old) = {
+    let writes = {
         let w = world(lua)?;
         let d = w.d();
         let old = roblox_editor_render::scene::f32_of(d.prop(model, "Scale")).unwrap_or(1.0);
@@ -2970,6 +2970,9 @@ fn scale_to(lua: &Lua, model: Ref, args: &MultiValue) -> mlua::Result<MultiValue
                     }
                 }
             } else if r != model && doc::is_a(c, "Model") {
+                if let (true, Some(size)) = (c == "ProceduralModel", v3p(d, r, "Size")) {
+                    writes.push((r, "Size", v3(size * k)));
+                }
                 // A nested model scales with it: its own scale, and its stored
                 // pivot moves about the pivot (REE loopback
                 // replicated_model_moves "inner 3 22.000,20.000,0.000").
@@ -3005,13 +3008,19 @@ fn scale_to(lua: &Lua, model: Ref, args: &MultiValue) -> mlua::Result<MultiValue
                 }
             }
         }
-        (writes, old)
+        // "The Size property represents the physical dimensions of the
+        // ProceduralModel and is affected by ScaleTo."
+        if d.class_of(model).is_some_and(|c| c == "ProceduralModel") {
+            let size = v3p(d, model, "Size").unwrap_or(Vec3::splat(roblox_editor_core::mech::PROCEDURAL_SIZE));
+            writes.push((model, "Size", v3(size * k)));
+        }
+        writes
     };
+    // (the scale first: a ProceduralModel's size at a scale of one stays)
+    store_prop(lua, model, "Scale", Variant::Float32(s))?;
     for (r, key, v) in writes {
         store_prop(lua, r, key, v)?;
     }
-    store_prop(lua, model, "Scale", Variant::Float32(s))?;
-    let _ = old;
     none()
 }
 

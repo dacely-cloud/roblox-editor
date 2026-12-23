@@ -12014,6 +12014,10 @@ end
 local loaded_by, loading_by = {}, {}
 local starting = {}
 local asset_modules, asset_loading = {}, {}
+-- A generator module whose source changed runs again (domains/procedural.rs).
+function __rs_forget_module(m)
+    for _, loaded in loaded_by do loaded[m] = nil end
+end
 local NIL_RESULT = newproxy(false) -- a module that returned nil, cached
 local FAILED = newproxy(false) -- a module whose code raised
 local BAD_RET = newproxy(false) -- a module that did not return exactly one value

@@ -99,6 +99,7 @@ use rbx_dom_weak::types::Ref;
 #[cfg(test)] #[path = "core_ui_tests.rs"] mod core_ui_tests;
 #[path = "assets_cloud.rs"] pub mod assets_cloud;
 #[path = "testing.rs"] pub mod testing;
+#[path = "procedural.rs"] pub mod procedural;
 // The engine's side of Studio Settings (installed by src/studio_settings.rs).
 pub mod settings_host;
 
@@ -140,7 +141,7 @@ pub fn methods() -> impl Iterator<Item = &'static (&'static str, &'static str)> 
 /// optional `LUA_METHODS`; the functions go in `__rs_lua_methods` from the
 /// domain's `install`).
 pub fn lua_methods() -> impl Iterator<Item = &'static (&'static str, &'static str)> {
-    let built_in: [&[(&str, &str)]; 10] = [
+    let built_in: [&[(&str, &str)]; 11] = [
         pages::LUA_METHODS,
         avatar::LUA_METHODS,
         anim::LUA_METHODS,
@@ -151,6 +152,7 @@ pub fn lua_methods() -> impl Iterator<Item = &'static (&'static str, &'static st
         geometry::LUA_METHODS,
         players_chat::LUA_METHODS,
         gui_input::LUA_METHODS,
+        procedural::LUA_METHODS,
     ];
     built_in.into_iter().flatten()
         .chain(plugin_api::registered().into_iter().flat_map(|d| d.lua_methods))
@@ -698,6 +700,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     players_chat::install(lua)?;
     assets_cloud::install(lua)?;
     testing::install(lua)?;
+    procedural::install(lua)?;
     if let Some(d) = plugin_api::registered() {
         (d.install)(lua)?;
     }
@@ -788,6 +791,10 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
             let _s = roblox_editor_core::bench::scope("dstep_testing");
             testing::step(lua, dt)?;
         }
+    }
+    {
+        let _s = roblox_editor_core::bench::scope("dstep_procedural");
+        procedural::step(lua)?;
     }
     if let Some(d) = plugin_api::registered() {
         (d.step)(lua, dt)?;
