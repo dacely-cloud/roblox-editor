@@ -9625,64 +9625,62 @@ mod tests {
             }
             m
         }
-        let per_part_us = |n: usize| -> f64 {
-            (0..3)
-                .map(|_| {
-                    let mut doc = Document::new_place();
-                    let ws = doc.workspace().unwrap();
-                    let base = doc.dom.insert(
-                        ws,
-                        part("Baseplate", Vec3::ZERO, true).with_property("Size", Vector3::new(2048.0, 1.0, 2048.0)),
-                    );
-                    let old: Vec<Ref> = (0..50).map(|i| model(&mut doc, ws, 5000 + i, Some(base))).collect();
-                    let mut p = Physics::new(&mut doc);
-                    p.sync(&mut doc);
-                    let base_collider = p.parts[&base].collider;
-                    let old_part = doc.dom.get_by_ref(old[1]).unwrap().children()[0];
-                    let old_collider = p.parts[&old_part].collider;
-                    let rebuilt = p.rebuilt;
-                    let batch: Vec<Ref> = (0..n).map(|i| model(&mut doc, ws, i, Some(base))).collect();
-                    for m in &batch {
-                        doc.mark_tree(*m);
-                    }
-                    let t = std::time::Instant::now();
-                    p.sync(&mut doc);
-                    let us = t.elapsed().as_secs_f64() * 1e6 / (n * 5) as f64;
-                    assert_eq!(p.rebuilt - rebuilt, n as u64, "one assembly a model, nothing else rebuilt");
-                    assert_eq!(p.parts[&base].collider, base_collider, "the baseplate holding them is untouched");
-                    assert_eq!(p.parts[&old_part].collider, old_collider, "so is what was there");
-                    us
-                })
-                .fold(f64::INFINITY, f64::min)
+        // The same amount of work both ways, in turn, so that a busy machine slows both: `parts`
+        // built in as many batches as it takes, against one.
+        fn in_turn(parts: usize, small: usize, time: impl Fn(usize) -> f64) -> (f64, f64) {
+            let runs = |n: usize| (0..parts / n).map(|_| time(n)).sum::<f64>();
+            (0..5).map(|_| (runs(small), runs(parts))).min_by(|a, b| (a.1 / a.0).total_cmp(&(b.1 / b.0))).unwrap()
+        }
+        let build_us = |n: usize| -> f64 {
+            let mut doc = Document::new_place();
+            let ws = doc.workspace().unwrap();
+            let base = doc.dom.insert(
+                ws,
+                part("Baseplate", Vec3::ZERO, true).with_property("Size", Vector3::new(2048.0, 1.0, 2048.0)),
+            );
+            let old: Vec<Ref> = (0..50).map(|i| model(&mut doc, ws, 5000 + i, Some(base))).collect();
+            let mut p = Physics::new(&mut doc);
+            p.sync(&mut doc);
+            let base_collider = p.parts[&base].collider;
+            let old_part = doc.dom.get_by_ref(old[1]).unwrap().children()[0];
+            let old_collider = p.parts[&old_part].collider;
+            let rebuilt = p.rebuilt;
+            let batch: Vec<Ref> = (0..n).map(|i| model(&mut doc, ws, i, Some(base))).collect();
+            for m in &batch {
+                doc.mark_tree(*m);
+            }
+            let t = std::time::Instant::now();
+            p.sync(&mut doc);
+            let us = t.elapsed().as_secs_f64() * 1e6;
+            assert_eq!(p.rebuilt - rebuilt, n as u64, "one assembly a model, nothing else rebuilt");
+            assert_eq!(p.parts[&base].collider, base_collider, "the baseplate holding them is untouched");
+            assert_eq!(p.parts[&old_part].collider, old_collider, "so is what was there");
+            us
         };
-        let (small, big) = (per_part_us(400), per_part_us(2000));
-        assert!(big < 2.0 * small, "a 10,000-part batch: {big:.1} µs a part, 2,000 parts: {small:.1}");
+        let (small, big) = in_turn(2000, 400, build_us);
+        assert!(big < 2.0 * small, "10,000 parts in one batch: {big:.0} µs, in batches of 2,000: {small:.0}");
         // One welded assembly rebuilt whole (a part welded on).
         let rebuild_us = |n: usize| -> f64 {
-            (0..3)
-                .map(|_| {
-                    let mut doc = Document::new_place();
-                    let ws = doc.workspace().unwrap();
-                    let chain: Vec<Ref> = (0..n).map(|i| doc.dom.insert(ws, part(&format!("C{i}"), Vec3::new(2.0 * i as f32, 30.0, 0.0), false))).collect();
-                    for w in chain.windows(2) {
-                        doc.dom.insert(w[0], InstanceBuilder::new("WeldConstraint").with_property("Part0", w[0]).with_property("Part1", w[1]));
-                    }
-                    let mut p = Physics::new(&mut doc);
-                    p.sync(&mut doc);
-                    let extra = doc.dom.insert(ws, part("Extra", Vec3::new(-2.0, 30.0, 0.0), false));
-                    let w = doc.dom.insert(extra, InstanceBuilder::new("WeldConstraint").with_property("Part0", extra).with_property("Part1", chain[0]));
-                    doc.mark_tree(extra);
-                    doc.mark_tree(w);
-                    let t = std::time::Instant::now();
-                    p.sync(&mut doc);
-                    let us = t.elapsed().as_secs_f64() * 1e6 / (n + 1) as f64;
-                    assert_eq!(p.counts().0, 1, "one assembly");
-                    us
-                })
-                .fold(f64::INFINITY, f64::min)
+            let mut doc = Document::new_place();
+            let ws = doc.workspace().unwrap();
+            let chain: Vec<Ref> = (0..n).map(|i| doc.dom.insert(ws, part(&format!("C{i}"), Vec3::new(2.0 * i as f32, 30.0, 0.0), false))).collect();
+            for w in chain.windows(2) {
+                doc.dom.insert(w[0], InstanceBuilder::new("WeldConstraint").with_property("Part0", w[0]).with_property("Part1", w[1]));
+            }
+            let mut p = Physics::new(&mut doc);
+            p.sync(&mut doc);
+            let extra = doc.dom.insert(ws, part("Extra", Vec3::new(-2.0, 30.0, 0.0), false));
+            let w = doc.dom.insert(extra, InstanceBuilder::new("WeldConstraint").with_property("Part0", extra).with_property("Part1", chain[0]));
+            doc.mark_tree(extra);
+            doc.mark_tree(w);
+            let t = std::time::Instant::now();
+            p.sync(&mut doc);
+            let us = t.elapsed().as_secs_f64() * 1e6;
+            assert_eq!(p.counts().0, 1, "one assembly");
+            us
         };
-        let (small, big) = (rebuild_us(400), rebuild_us(2000));
-        assert!(big < 2.0 * small, "a 2,000-part assembly: {big:.1} µs a part, 400 parts: {small:.1}");
+        let (small, big) = in_turn(2000, 400, rebuild_us);
+        assert!(big < 2.0 * small, "a 2,000-part assembly: {big:.0} µs, five of 400 parts: {small:.0}");
     }
 
     #[test]
