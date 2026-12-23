@@ -684,8 +684,6 @@ pub fn run() -> eframe::Result<()> {
     }
     // os.clock counts from here, as Studio's does from its process start.
     let _ = roblox_editor_engine::runtime::process_start();
-    // Before any thread makes a Luau VM: the flags are process-global.
-    roblox_editor_engine::runtime::luau_flags();
     roblox_editor_render::matpack::init_from_env();
     // ROBLOX_EDITOR_PLACE_CONTEXT=ID: ask asset delivery in that Roblox place's
     // context for a local file (a copy of a Roblox place).

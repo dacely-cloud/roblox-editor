@@ -4,7 +4,6 @@
 use mlua::Lua;
 
 fn main() -> mlua::Result<()> {
-    roblox_editor_engine::runtime::luau_flags();
     let lua = Lua::new();
     lua.set_compiler(roblox_editor_engine::bytecode_cache::compiler());
     let clock = lua.create_function(|_, ()| Ok(roblox_editor_core::bench::instructions() as f64 * 1e-9))?;
