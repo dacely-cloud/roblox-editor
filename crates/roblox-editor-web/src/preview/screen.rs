@@ -1,6 +1,7 @@
 //! Draws egui output to a canvas a page handed to a worker.
 use egui_wgpu::{RenderState, RendererOptions, SurfaceErrorAction, WgpuConfiguration, WgpuSetup, wgpu};
 use std::sync::Arc;
+use wasm_bindgen::{JsCast as _, JsValue};
 
 /// The browser has one display, so the handle carries nothing.
 #[derive(Clone, Debug)]
@@ -83,6 +84,20 @@ impl Screen {
             self.canvas.set_width(width);
             self.canvas.set_height(height);
         }
+    }
+
+    /// What the canvas shows. The browser clears a presented canvas after the
+    /// task that drew it, so this is for right after `paint`.
+    pub fn shown(&self) -> Result<egui::ColorImage, JsValue> {
+        let [width, height] = self.size();
+        let copy = web_sys::OffscreenCanvas::new(width, height)?;
+        let context = copy
+            .get_context("2d")?
+            .ok_or("The browser has no 2D canvas")?
+            .dyn_into::<web_sys::OffscreenCanvasRenderingContext2d>()?;
+        context.draw_image_with_offscreen_canvas(&self.canvas, 0.0, 0.0)?;
+        let pixels = context.get_image_data(0.0, 0.0, f64::from(width), f64::from(height))?.data();
+        Ok(egui::ColorImage::from_rgba_unmultiplied([width as usize, height as usize], &pixels))
     }
 
     /// Draws one frame. Returns whether the surface needs another one to recover.

@@ -7,12 +7,13 @@
 
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
-use std::sync::Arc;
+use std::sync::{mpsc::Receiver, Arc};
 
 use rbx_dom_weak::types::Ref;
 use rbx_dom_weak::Ustr;
 
 use super::{share, CoreRequest, FocusEvent, InspectView, Path2DPointData, StyledNode};
+use crate::runtime::domains::assets_cloud::capture;
 use crate::runtime::editable::{self, ImageUpdate};
 
 /// Bytes that travel as one run, not one element at a time.
@@ -100,6 +101,8 @@ pub struct ViewNotes {
     page_scrolls: Vec<(Ref, i8, bool)>,
     selection_visible: Option<bool>,
     inspect_closed: bool,
+    /// The picture a script's capture waits for, as PNG.
+    picture: Option<Result<Blob, String>>,
 }
 
 /// From the scripts to the viewport.
@@ -125,6 +128,10 @@ pub struct ScriptNotes {
     images: Vec<ImageUpdate>,
     /// Meshes made or edited while the game runs, by content id.
     meshes: Vec<(String, Blob)>,
+    /// A script's captures and the content id each one shows.
+    captures: Vec<(Ref, String)>,
+    /// A script's capture waits for a picture of the next frame.
+    capture: bool,
 }
 
 /// The viewport's end.
@@ -134,6 +141,7 @@ pub struct ViewLink {
     pressed: Option<Ref>,
     loaded: HashSet<String>,
     selection_visible: bool,
+    picture: Option<Receiver<Result<Vec<u8>, String>>>,
 }
 
 /// The scripts' end.
@@ -149,6 +157,7 @@ pub struct ScriptLink {
     path2d: HashMap<Ref, Vec<Path2DPointData>>,
     sorts: HashMap<Ref, Vec<Ref>>,
     images: HashMap<Ref, u64>,
+    captures: HashSet<Ref>,
 }
 
 impl ViewLink {
@@ -157,10 +166,16 @@ impl ViewLink {
         super::forget_published();
         // (no script runtime starts in this memory to do it)
         editable::serve();
+        capture::forget();
         Self::default()
     }
 
     pub fn take(&mut self) -> ViewNotes {
+        let picture = self.picture.as_ref().and_then(|p| p.try_recv().ok());
+        if picture.is_some() {
+            self.picture = None;
+        }
+        let picture = picture.map(|p| p.map(|png| Blob(Arc::new(png))));
         let mut sh = share();
         let loaded: Vec<String> = if sh.loaded.len() == self.loaded.len() {
             Vec::new()
@@ -181,6 +196,7 @@ impl ViewLink {
             page_scrolls: std::mem::take(&mut sh.page_scrolls),
             selection_visible: news(&mut self.selection_visible, &sh.selection_visible),
             inspect_closed: std::mem::take(&mut sh.inspect_closed),
+            picture,
         }
     }
 
@@ -221,8 +237,14 @@ impl ViewLink {
         merge(&mut sh.custom_sorts, &mut sh.custom_sorts_rev, notes.sorts);
         drop(guard);
         super::put_styled(notes.styled);
+        if notes.capture {
+            self.picture = Some(capture::picture());
+        }
         for (id, bytes) in notes.meshes {
             editable::put_mesh(&id, bytes.0);
+        }
+        for (object, id) in notes.captures {
+            editable::show_capture(object, id);
         }
         editable::put_images(notes.images)
     }
@@ -233,11 +255,15 @@ impl ScriptLink {
     pub fn start() -> Self {
         super::forget_published();
         share().styled_changes = Some(Default::default());
+        capture::forget();
         roblox_editor_core::assets::publish_generated();
         Self::default()
     }
 
     pub fn apply(&mut self, notes: ViewNotes) {
+        if let Some(picture) = notes.picture {
+            capture::answer(picture.map(|png| Arc::unwrap_or_clone(png.0)));
+        }
         let mut sh = share();
         for event in &notes.focus {
             sh.focus = event.1.then_some(event.0);
@@ -271,6 +297,7 @@ impl ScriptLink {
         editable::publish_meshes();
         let meshes = roblox_editor_core::assets::take_published().into_iter().map(|(id, bytes)| (id, Blob(bytes))).collect();
         let images = editable::take_images(&mut self.images);
+        let captures = editable::take_captures(&mut self.captures);
         let styled = super::take_styled();
         let mut sh = share();
         let revs = [sh.pages_rev, sh.path2d_rev, sh.custom_sorts_rev];
@@ -294,6 +321,8 @@ impl ScriptLink {
             styled,
             images,
             meshes,
+            captures,
+            capture: capture::ask(),
         }
     }
 }
@@ -307,6 +336,7 @@ mod tests {
     /// The two sides have a share each, as two workers do.
     #[test]
     fn notes_cross_between_two_memories_once() {
+        let _turn = capture::TESTS.lock().unwrap_or_else(|e| e.into_inner());
         const VIEW: u8 = 1;
         const SCRIPTS: u8 = 2;
         let (a, b) = (Ref::new(), Ref::new());
@@ -360,6 +390,23 @@ mod tests {
             super::super::update_styled_props(7, &[], &[(a, None)], Vec::new());
         }
         let notes = { let _c = share_channel(SCRIPTS); scripts.take() };
+        // A capture asks for one picture and gets it with the next notes.
+        let script = capture::picture();
+        let (asks, again) = { let _c = share_channel(SCRIPTS); (scripts.take(), scripts.take()) };
+        assert!(asks.capture && !again.capture && !notes.capture);
+        {
+            let _c = share_channel(VIEW);
+            view.apply(asks);
+            assert!(view.take().picture.is_none(), "no frame is drawn yet");
+            capture::answer(Ok(vec![1, 2]));
+            assert_eq!(view.take().picture, Some(Ok(Blob(Arc::new(vec![1, 2])))));
+            assert!(view.take().picture.is_none());
+        }
+        assert_eq!(script.try_recv(), Ok(Ok(vec![1, 2])));
+        // The capture a script got is known where it is drawn.
+        editable::show_capture(a, "rbxtemp://roblox-editor/capture/test.png".into());
+        let (made, again) = { let _c = share_channel(SCRIPTS); (scripts.take(), scripts.take()) };
+        assert!(made.captures.iter().any(|(r, id)| *r == a && id.ends_with("capture/test.png")) && again.captures.is_empty());
         let _c = share_channel(VIEW);
         let quiet = view.take();
         assert!(quiet.hovered.is_none() && quiet.loaded.is_empty() && quiet.selection_visible.is_none());

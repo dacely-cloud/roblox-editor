@@ -687,7 +687,7 @@ Each call, prompt and event now ends. Output says why once for each function
 | `GenerationService` Generate, Start, Get, List | throw, as documented for a service error. `GetModelGenerationStatus` and `LoadModelGenerationResultAsync` throw for a job that does not exist |
 | `MarketplaceService` product, pass, asset, bundle, subscription, bulk and Robux transfer prompts, `CommerceService:PromptCommerceProductPurchase` | offline, a prompt sells a test item for 0 Robux ("Test product 123"). Receipts, ownership and finished events follow as for a real purchase. Cancel gives the cancelled result |
 | `WebSocketService` | `GetService` gives nil to every script, as in Studio. Scripts use `HttpService:CreateWebStreamClient`: a real connection in the native programs, its `Error` event where there is none |
-| `CaptureService` permission and upload | false, and `NeedPermission`. `CaptureBegan` and `CaptureEnded` fire around a screenshot. The website's preview has no picture to give: `OtherError` |
+| `CaptureService` permission and upload | false, and `NeedPermission`. `CaptureBegan` and `CaptureEnded` fire around a screenshot. The website's preview takes the picture from its own canvas |
 | `SocialService:PromptRateExperienceAsync`, `AuthService` account links | `NotAllowed`, `DeviceIneligible` |
 | `AssetService` CreatePlace, SavePlace and platform content, `ModerationService:CreateReviewableContentAsync` | throw. The prompt returns `UploadFailed` |
 
