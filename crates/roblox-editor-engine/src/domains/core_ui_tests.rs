@@ -427,3 +427,40 @@ fn a_game_cannot_reach_a_question_to_the_player() {
     assert_eq!(rt.lua.load("return _G.answer").eval::<String>().unwrap(), "Success");
     assert!(!core::<bool>(&rt, r#"return core:FindFirstChild("AvatarEditorPrompts") ~= nil"#));
 }
+
+/// GetService and FindService answer nil for CoreGui to a game's script
+/// (measured in Studio: tools/parity_probe/security/studio-final.txt),
+/// whoever ran last: here Roblox's own identity, on the main thread.
+#[test]
+fn a_game_script_gets_no_core_gui_right_after_the_interface_ran() {
+    let rt = client([1280.0, 720.0]);
+    let scripts = {
+        let mut w = world(&rt.lua).unwrap();
+        let root = w.d().dom.root_ref();
+        let player = w.d().find_child(root, "Players").and_then(|p| w.d().find_named(p, "Tester")).unwrap();
+        w.dm().dom.insert(
+            player,
+            InstanceBuilder::new("PlayerScripts").with_name("PlayerScripts").with_child(
+                InstanceBuilder::new("LocalScript").with_name("Reach").with_property(
+                    "Source",
+                    Variant::String(
+                        r#"
+                        print("first", game:GetService("CoreGui") == nil, game:FindService("CoreGui") == nil)
+                        task.wait()
+                        print("later", game:GetService("CoreGui") == nil)
+                        "#
+                        .into(),
+                    ),
+                ),
+            ),
+        )
+    };
+    let script = world(&rt.lua).unwrap().d().dom.get_by_ref(scripts).unwrap().children()[0];
+    with_main_identity(&rt.lua, CORE, || {
+        rt.run_script(script);
+        rt.step(1.0 / 60.0);
+        rt.step(1.0 / 60.0);
+    });
+    let said = world(&rt.lua).unwrap().output.iter().map(|(_, line)| line.clone()).collect::<Vec<_>>().join("\n");
+    assert!(said.contains("first true true") && said.contains("later true"), "{said}");
+}

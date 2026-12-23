@@ -1812,7 +1812,11 @@ unsafe fn fast_namecall(
                         if let Ok(svc_raw) = std::str::from_utf8(std::slice::from_raw_parts(p as *const u8, len)) {
                             let svc = svc_raw.split('\0').next().unwrap_or(svc_raw);
                             let lua = Lua::get_or_init_from_ptr(l);
-                            if !security::service_hidden(lua, svc) && !service_studio_only(lua, svc) {
+                            // (asked for the calling script, not for whoever entered this VM last)
+                            let shown = lua.with_current_state(l, || {
+                                !security::service_hidden(lua, svc) && !service_studio_only(lua, svc)
+                            });
+                            if shown {
                                 let existing = Lua::rs_fast_app_ref::<SLOT_WORLD, World, _>(l, |w| {
                                     let d = w.d();
                                     d.find_child(d.dom.root_ref(), svc)
