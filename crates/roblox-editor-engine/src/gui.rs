@@ -1392,7 +1392,7 @@ pub struct Gui {
     /// replayed items by doubling, copying them about twice more).
     walk_sizes: rustc_hash::FxHashMap<Ref, [usize; 3]>,
     /// Active rotated clip half-planes (`[nx, ny, d]`, canvas space) while walking
-    /// inside a rotated `ClipsDescendants` / `CanvasGroup` / `ScrollingFrame`.
+    /// inside a rotated `CanvasGroup`.
     rot_clips: Vec<[f32; 3]>,
     rot_clips_arc: Option<Arc<[[f32; 3]]>>,
     /// The CoreGui roots as listed, kept from the journal (input::CorePlan).
@@ -2581,7 +2581,7 @@ fn clip_mesh(m: Mesh, clip: Rect) -> Mesh {
 }
 
 /// Clips a mesh's triangles against arbitrary canvas-space half-planes `[nx, ny, d]`
-/// (`nx * x + ny * y + d >= 0` is inside), used for rotated `ClipsDescendants` / `CanvasGroup`s.
+/// (`nx * x + ny * y + d >= 0` is inside), used for rotated `CanvasGroup`s.
 fn clip_mesh_planes(m: Mesh, planes: &[[f32; 3]]) -> Mesh {
     if planes.is_empty()
         || m.vertices
