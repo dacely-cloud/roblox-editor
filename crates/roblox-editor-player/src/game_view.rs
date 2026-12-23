@@ -3175,7 +3175,13 @@ impl Game {
     /// blending, MaterialColors recolour): rebuilt after a terrain change and
     /// while texture packs are still arriving.
     fn sync_terrain_params(&mut self) {
-        let generation = roblox_editor_core::terrain_mat::palette_generation(&self.doc, roblox_editor_render::matpack::generation());
+        let from = (self.doc.id, self.doc.materials_revision, roblox_editor_render::matpack::generation());
+        let generation = match self.terrain_palette {
+            Some((of, generation)) if of == from => generation,
+            _ => roblox_editor_core::terrain_mat::palette_generation(&self.doc, from.2),
+        };
+        debug_assert_eq!(generation, roblox_editor_core::terrain_mat::palette_generation(&self.doc, from.2));
+        self.terrain_palette = Some((from, generation));
         if !self.terrain_params_dirty && generation == self.terrain_params_gen {
             return;
         }

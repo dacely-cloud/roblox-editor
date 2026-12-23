@@ -233,6 +233,8 @@ pub struct Game {
     /// the material-pack generation they were built at.
     pub terrain_params_dirty: bool,
     pub terrain_params_gen: u64,
+    /// The palette's generation, with the document, its materials and the packs it was read from.
+    pub terrain_palette: Option<((u64, u64, u64), u64)>,
     pub terrain_present: [bool; roblox_editor_core::terrain::MATERIAL_SLOTS],
     /// Chunks with Grass tops (decoration candidates) and those whose blades
     /// are built.
@@ -604,6 +606,7 @@ impl Game {
             terrain_shared: None,
             terrain_params_dirty: true,
             terrain_params_gen: u64::MAX,
+            terrain_palette: None,
             terrain_present: [false; roblox_editor_core::terrain::MATERIAL_SLOTS],
             terrain_grass_chunks: Default::default(),
             terrain_grass_built: Default::default(),
