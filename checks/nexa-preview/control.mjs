@@ -18,8 +18,11 @@ export async function openHost(evaluate, origin) {
     window.tell = message => frames[0].postMessage({channel, ...message}, '${origin}');
     window.ask = message => new Promise(resolve => { answers.set(++next, resolve); tell({...message, id: next}); });
   })()`);
-  const observe = async () => (await evaluate(`ask({type: 'observe'})`)).value;
-  const act = action => evaluate(`ask({type: 'act', action: ${JSON.stringify(action)}})`);
+  const observe = async () => (await evaluate(`Promise.race([ask({type: 'observe'}), new Promise(resolve => setTimeout(resolve, 60000))])`)
+    ?? assert.fail('The player told nothing for a minute')).value;
+  // Five minutes are long for any act even at one frame a second.
+  const act = async action => (await evaluate(`Promise.race([ask({type: 'act', action: ${JSON.stringify(action)}}),
+    new Promise(resolve => setTimeout(resolve, 300000))])`)) ?? assert.fail(`${JSON.stringify(action)} never ended: ${JSON.stringify(await observe())}`);
   // The game is ready for the host once the character has entered.
   const entered = async () => {
     const until = Date.now() + 90000;

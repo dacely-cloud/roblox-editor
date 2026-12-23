@@ -699,6 +699,7 @@ async function checkLayout(layout, size) {
   const profile = await mkdtemp(join(tmpdir(), 'nexa-preview-'));
   let browser;
   let watchdog;
+  let pulse;
   try {
     const player = layout === 'apart' ? scriptApart : script;
     const origin = await listen((request, response) => {
@@ -774,16 +775,18 @@ async function checkLayout(layout, size) {
       ...(hardware ? ['--use-gl=angle', '--use-angle=vulkan'] : ['--enable-unsafe-swiftshader', '--use-angle=swiftshader']),
       '--remote-debugging-pipe', '--user-data-dir=' + profile, 'about:blank'
     ], {env, stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe']});
-    // A slow machine takes long over a check and still says something all the time. Every
-    // wait in a check has its own limit; this one is for a browser that fell silent.
+    // However long a slow machine takes over a check, its browser answers. Every wait in a
+    // check has its own limit; this one is for a browser that fell silent.
     watchdog = setTimeout(() => {
       console.error('The browser said nothing for two minutes.');
       browser.kill();
     }, 120_000);
     browser.stdio[4].on('data', () => watchdog.refresh());
+    pulse = setInterval(() => browser.stdio[3].write(JSON.stringify({id: 0, method: 'Browser.getVersion'}) + '\0'), 20_000);
     await verify(browser, host, origin, layout, size);
   } finally {
     clearTimeout(watchdog);
+    clearInterval(pulse);
     for (const server of servers.splice(0)) server.close();
     if (browser?.kill()) await once(browser, 'close');
     await rm(profile, {recursive: true, force: true, maxRetries: 5});
