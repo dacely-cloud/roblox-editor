@@ -548,21 +548,25 @@ step(0, 1)
 }
 
 #[test]
-fn a_graph_moves_bones_and_animation_constraints_like_motors() {
+fn a_graph_moves_the_bones_of_a_skinned_rig() {
     nodes(
         r#"
+shared.Parent:Destroy()
+left.Parent:Destroy()
+right.Parent:Destroy()
 local rig = Instance.new("MeshPart", model)
-rig.Name = "Skin"
+rig.Name = "Root" -- a pose finds a bone by the names of the bone and its parent
+root:Destroy()
 local first = Instance.new("Bone", rig)
 first.Name = "Shared"
-local second = Instance.new("Bone", first)
+local second = Instance.new("Bone", rig)
 second.Name = "Left"
 local n = set(node(kind.Blend1DNode), {Position = 0.5})
 pin(n, "Near", base, {Position = 0})
 pin(n, "Far", clip(8), {Position = 1})
 local t = load()
 t:Play(0)
-step(0.25, 5)
+animator:StepAnimations(0.25)
 near(first.Transform.X, 5)
 near(second.Transform.X, 1.5) -- the near clip alone moves it, at half weight
 "#,
