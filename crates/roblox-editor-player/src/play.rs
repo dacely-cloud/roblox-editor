@@ -5621,9 +5621,24 @@ impl Game {
             .as_ref()
             .map(|p| (p.active_client, p.client_count))
             .unwrap_or((0, 1));
+        // Player.RespawnLocation, while it is in Workspace and Neutral or of
+        // the player's TeamColor (Roblox docs).
+        let own = player.and_then(|p| match d.prop(p, "RespawnLocation") {
+            Some(Variant::Ref(s)) if s.is_some() => Some((s, d.prop(p, "TeamColor"))),
+            _ => None,
+        });
         if let Some(ws) = d.workspace() {
+            let own = own.filter(|(s, team)| {
+                d.class_of(*s).is_some_and(|c| c == "SpawnLocation")
+                    && d.is_ancestor(ws, *s)
+                    && !matches!(d.prop(*s, "Enabled"), Some(Variant::Bool(false)))
+                    && (!matches!(d.prop(*s, "Neutral"), Some(Variant::Bool(false))) || d.prop(*s, "TeamColor") == *team)
+            });
             let mut spawns: Vec<(Vec3, f32, f32, Vec3)> = Vec::new();
             for i in d.dom.descendants_of(ws) {
+                if own.as_ref().is_some_and(|(s, _)| *s != i.referent()) {
+                    continue;
+                }
                 if i.class == "SpawnLocation"
                     && !matches!(d.prop(i.referent(), "Enabled"), Some(Variant::Bool(false)))
                     && fits(i.referent())
@@ -8638,6 +8653,10 @@ impl Game {
         let sc = roblox_editor_core::bench::scope("p4_server_lua");
         let root = self.doc.dom.root_ref();
         let run_service = self.doc.find_child(root, "RunService");
+        let summaries = match self.play.as_mut() {
+            Some(s) if !result.summaries.is_empty() => s.route_summaries(&self.doc, result.summaries),
+            _ => Vec::new(),
+        };
         let mut phase = ServerPhase {
             mode, dt, realtime, part_touches, client_only, velocities,
             state_names, npc_events, hum_events, summaries, server_out: Default::default(), sim_frames,
@@ -8653,10 +8672,6 @@ impl Game {
                     s.preview.client_humanoids.extend_from_slice(&phase.hum_events);
                     phase.hum_events.append(&mut s.preview.server_humanoids);
                     phase.npc_events.append(&mut s.preview.npcs);
-        let summaries = match self.play.as_mut() {
-            Some(s) if !result.summaries.is_empty() => s.route_summaries(&self.doc, result.summaries),
-            _ => Vec::new(),
-        };
                     phase.part_touches.append(&mut s.preview.to_client);
                     if let Some(g) = s.guest.as_mut() {
                         let own = s.character.as_ref().map(|c| (c.humanoid, &s.physics.hums.of_part));
@@ -8690,6 +8705,7 @@ impl Game {
                     phase.state_names.keys().copied(),
                 );
                 phase.fire_touches(rt, None);
+                rt.fire_collision_summaries(&phase.summaries);
                 phase.fire_humanoid_all(rt, None, false);
                 // Server NPC events already fired in PreAnimation right after npc_pre.
                 if let Some(mut w) = rt.world_mut() {
@@ -8705,7 +8721,6 @@ impl Game {
                     w.realtime = realtime;
                 }
                 rt.step_tasks(dt as f64);
-                rt.fire_collision_summaries(&phase.summaries);
                 if let Some(rs) = run_service {
                     rt.fire_event_now_then_dispatch(rs, "Heartbeat", vec![Value::Number(dt as f64)]);
                 }
@@ -9276,6 +9291,7 @@ impl Game {
             .as_mut()
             .map(|s| std::mem::take(&mut s.client_touches))
             .unwrap_or_default();
+        let client_summaries = self.play.as_mut().map(|s| std::mem::take(&mut s.client_summaries)).unwrap_or_default();
         let humanoid_client = humanoid_server.and_then(|h| map_s2c.get(&h).copied());
         let mut client_states: HashMap<Ref, &'static str> = state_names
             .iter()
@@ -9291,7 +9307,6 @@ impl Game {
                     s.game.menu_open,
                 ),
                 None => Default::default(),
-        let client_summaries = self.play.as_mut().map(|s| std::mem::take(&mut s.client_summaries)).unwrap_or_default();
             };
         let touch_input = self.play.as_mut().map(|s| std::mem::take(&mut s.game.touch_input)).unwrap_or_default();
         let touch_mode = self.touch_mode();
@@ -9600,6 +9615,7 @@ impl Game {
                 rt.fire(*a, twin, vec![rt.inst(*b)]);
                 rt.fire(*b, twin, vec![rt.inst(*a)]);
             }
+            rt.fire_collision_summaries(&client_summaries);
             let cseat = seat_server.and_then(|s| map_s2c.get(&s).copied());
             if let (Some(sc), Some(chum)) = (my_hum_ev.and_then(|e| e.seat_change.as_ref()), humanoid_client) {
                 let cam_update = rt.world_mut().and_then(|w| {
@@ -9615,7 +9631,6 @@ impl Game {
                     };
                     if sc.active {
                         let s = cseat?;
-            rt.fire_collision_summaries(&client_summaries);
                         if d.class_of(s).as_deref() == Some("VehicleSeat") && cur == Some(chum) {
                             Some((cam, s))
                         } else {
@@ -10044,6 +10059,11 @@ impl Game {
                 let can_touch = |r: Ref| !matches!(cd.prop(r, "CanTouch"), Some(Variant::Bool(false)));
                 s.client_touches
                     .extend(out.touches.into_iter().filter(|(a, b, _)| can_touch(*a) && can_touch(*b)));
+                // (A pair both sides have is the shared physics', unless a
+                // guest's own assembly is in it.)
+                let (map, sim) = (&s.map, &s.client_sim);
+                let own = |r: &Ref| !map.c2s.contains_key(r) || sim.delegated(*r);
+                s.client_summaries.extend(out.summaries.into_iter().filter(|c| own(&c.part) || own(&c.other)));
                 let (c_sigs, _) = unparent_fallen_parts(cd, &out.fallen);
                 client_fallen_signals.extend(c_sigs);
                 if s.client_sim.has_bodies() {
@@ -10059,11 +10079,6 @@ impl Game {
     }
 
 
-                // (A pair both sides have is the shared physics', unless a
-                // guest's own assembly is in it.)
-                let (map, sim) = (&s.map, &s.client_sim);
-                let own = |r: &Ref| !map.c2s.contains_key(r) || sim.delegated(*r);
-                s.client_summaries.extend(out.summaries.into_iter().filter(|c| own(&c.part) || own(&c.other)));
     /// The harness chunks' environment, with `default_script(instance)`: is
     /// that script (and every script under it) one Play added, not the
     /// place's own? nil where Play adds none (`ScriptOrigin`).
@@ -10536,6 +10551,10 @@ impl Game {
             return;
         }
         s.touch_seen = Some((srev, crev));
+        s.sync_summary_parts();
+        let Some(server) = s.server.as_ref() else { return };
+        let clients = std::iter::once((s.client.as_ref(), s.other_doc.as_ref(), &s.map))
+            .chain(s.client_slots.iter().flatten().map(|slot| (slot.side.as_ref(), slot.doc.as_ref(), &slot.map)));
         let mut parts: rustc_hash::FxHashSet<Ref> = Default::default();
         let mut add = |d: &Document, r: Ref, map: Option<&RepMap>| {
             let mut insert = |part| {
@@ -10551,10 +10570,6 @@ impl Game {
                     for &c in model.children() {
                         if d.dom.get_by_ref(c).is_some_and(|ci| doc::is_a(&ci.class, "BasePart")) {
                             insert(c);
-        s.sync_summary_parts();
-        let Some(server) = s.server.as_ref() else { return };
-        let clients = std::iter::once((s.client.as_ref(), s.other_doc.as_ref(), &s.map))
-            .chain(s.client_slots.iter().flatten().map(|slot| (slot.side.as_ref(), slot.doc.as_ref(), &slot.map)));
                         }
                     }
                 }

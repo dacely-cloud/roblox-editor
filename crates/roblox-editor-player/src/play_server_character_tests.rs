@@ -68,6 +68,31 @@ fn moved(a: (f64, f64), b: (f64, f64)) -> f64 {
     ((a.0 - b.0).powi(2) + (a.1 - b.1).powi(2)).sqrt()
 }
 
+/// Roblox's docs: Player.RespawnLocation is where the player spawns while it
+/// is a SpawnLocation in Workspace, Neutral or of the player's TeamColor.
+#[test]
+fn a_player_spawns_at_its_respawn_location() {
+    let (mut game, ctx) = playing();
+    run(&mut game, Side::Server, r#"
+        for name, x in { Red = 200, Near = 300, Far = 400 } do
+            local s = Instance.new("SpawnLocation") s.Name = name s.Anchored = true
+            s.Position = Vector3.new(x, 5, 0) s.Duration = 0
+            if name == "Red" then s.Neutral = false s.TeamColor = BrickColor.new("Bright red") end
+            s.Parent = workspace
+        end
+    "#);
+    let mut spawned = |setup: &str| {
+        run(&mut game, Side::Server, &format!("local p = game.Players:GetPlayers()[1] {setup} task.spawn(p.LoadCharacterAsync, p)"));
+        tick(&mut game, &ctx, 30);
+        num(&mut game, Side::Server, ROOT_X)
+    };
+    for _ in 0..3 {
+        assert!((spawned("p.RespawnLocation = workspace.Far") - 400.0).abs() < 8.0);
+    }
+    assert!((spawned("p.RespawnLocation = workspace.Red") - 200.0).abs() > 50.0, "a spawn of another team");
+    assert!((spawned("p.Neutral = false p.TeamColor = BrickColor.new('Bright red')") - 200.0).abs() < 8.0);
+}
+
 // ------------------------------------------------------------------ inputs
 
 /// Roblox's docs: input actions under a Player replicate to the server.
