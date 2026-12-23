@@ -318,6 +318,13 @@ local function whereIs(point, from)
 	return words
 end
 
+-- What using a thing would set off, so that a price on it is known beforehand.
+local function setsOff(thing)
+	local prompt = thing:FindFirstChildWhichIsA("ProximityPrompt", true)
+	if prompt and prompt.Enabled then return prompt end
+	return thing:FindFirstChildWhichIsA("ClickDetector", true)
+end
+
 local function world(from)
 	local found, visited = {}, 0
 	local function add(thing, role, weight, extra)
@@ -455,7 +462,8 @@ local function observe()
 		seen[key] = (seen[key] or 0) + 1
 		if seen[key] <= 3 and name ~= "" then
 			local words = whereIs(entry.point, from)
-			table.insert(items, { ref = refOf(entry.thing), role = entry.role, name = name,
+			local control = setsOff(entry.thing)
+			table.insert(items, { ref = refOf(entry.thing), role = entry.role, name = name, near = control and nameOf(control),
 				state = if entry.extra then words .. ", " .. entry.extra else words })
 		end
 	end
@@ -1288,25 +1296,43 @@ end
 local KEYS = { One = "1", Two = "2", Three = "3", Four = "4", Five = "5", Six = "6", Seven = "7", Eight = "8", Nine = "9", Zero = "0",
 	Return = "Enter", LeftShift = "ShiftLeft", LeftControl = "ControlLeft" }
 
+-- The prompts that the screen shows. Of several on one key it is these that the key sets off.
+local shown = {}
+game:GetService("ProximityPromptService").PromptShown:Connect(function(prompt) shown[prompt] = true end)
+game:GetService("ProximityPromptService").PromptHidden:Connect(function(prompt) shown[prompt] = nil end)
+
+local function inFrontOf(prompt)
+	if shown[prompt] then return nil end
+	for other in shown do
+		if other.Exclusivity ~= Enum.ProximityPromptExclusivity.AlwaysShow and other.KeyboardKeyCode == prompt.KeyboardKeyCode then return other end
+	end
+	return nil
+end
+
 local function usePrompt(prompt)
 	if not prompt.Enabled then fail("That cannot be used right now.") end
 	local fired = false
 	local connection = prompt.Triggered:Connect(function() fired = true end)
 	local name = nameOf(prompt)
 	local ok, problem = pcall(function()
+		local other
 		for attempt = 1, 3 do
 			if not goNear(prompt, math.max(prompt.MaxActivationDistance * 0.7 / attempt, 2)) and distanceTo(prompt, alive()) > prompt.MaxActivationDistance then
 				fail(`Could not get close enough to {name}. Stopped {math.round(distanceTo(prompt, alive()))} studs away.`)
 			end
 			turnTo(function() return flat(bounds(prompt).Position - alive().Position) end, 0.4)
 			rest(0.2)
-			markRestless()
-			local key = prompt.KeyboardKeyCode.Name
-			local left = prompt.HoldDuration + 0.25
-			while left > 0 and not fired do left -= frame({ keys = { KEYS[key] or key } }) end
-			rest(0.1)
-			if fired then return end
+			other = inFrontOf(prompt)
+			if not other then
+				markRestless()
+				local key = prompt.KeyboardKeyCode.Name
+				local left = prompt.HoldDuration + 0.25
+				while left > 0 and not fired and not inFrontOf(prompt) do left -= frame({ keys = { KEYS[key] or key } }) end
+				rest(0.1)
+				if fired then return end
+			end
 		end
+		if other then fail(`{name} was not used, because {nameOf(other)} is in front of it.`) end
 		fail(`{name} did not react to its key.`)
 	end)
 	connection:Disconnect()
@@ -1407,10 +1433,9 @@ acts.use = function(action)
 	end
 	local inside = goInside(thing)
 	if inside then return inside, true end
-	local prompt = thing:FindFirstChildWhichIsA("ProximityPrompt", true)
-	if prompt and prompt.Enabled then return usePrompt(prompt) end
-	local detector = thing:FindFirstChildWhichIsA("ClickDetector", true)
-	if detector then return useDetector(detector) end
+	local control = setsOff(thing)
+	if control and control:IsA("ProximityPrompt") then return usePrompt(control) end
+	if control then return useDetector(control) end
 	-- Doors, coins and pads react to being touched.
 	local name = nameOf(thing)
 	if (thing:IsA("Seat") or thing:IsA("VehicleSeat")) and onTop(thing)(alive()) then
