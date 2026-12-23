@@ -359,6 +359,33 @@ local function signsBy(thing, signs)
 	return `beside it reads "{beside[1].text}{if beside[2] then `; {beside[2].text}` else ""}"`
 end
 
+-- Whether a seat is of the thing itself, and not of another named one in it, such as a car in a garage.
+local function ownSeat(seat, thing)
+	local home = seat:FindFirstAncestorWhichIsA("Model")
+	while home and home ~= thing and generic[home.Name] do home = home:FindFirstAncestorWhichIsA("Model") end
+	return home == thing
+end
+
+-- The closest free seat of a kind that a thing has itself, and how many. With `deep` also those of things in it.
+local function seatIn(thing, kind, from, deep)
+	local best, count = nil, 0
+	for _, seat in thing:GetDescendants() do
+		if seat:IsA(kind) and not seat.Disabled and (deep or ownSeat(seat, thing)) then
+			count += 1
+			if not seat.Occupant and (not best or (seat.Position - from).Magnitude < (best.Position - from).Magnitude) then best = seat end
+		end
+	end
+	return best, count
+end
+
+-- What a person sees of a thing that one can sit in.
+local function seating(thing, from)
+	local free, count = seatIn(thing, "Seat", from)
+	local wheel, wheels = seatIn(thing, "VehicleSeat", from)
+	if count + wheels == 0 then return nil end
+	return if wheel then "to drive or ride" elseif free then "to sit in" else "its seats are taken"
+end
+
 local function world(from)
 	local found, visited, signs = {}, 0, {}
 	local function add(thing, role, weight, extra)
@@ -392,7 +419,7 @@ local function world(from)
 				-- A named model inside another one, such as a chest in a house, comes after what stands alone.
 				local _, size = thing:GetBoundingBox()
 				if math.max(size.X, size.Z) <= 120 then
-					add(thing, "object", if listed then 3 elseif generic[thing.Name] then 2.5 else 1)
+					add(thing, "object", if listed then 3 elseif generic[thing.Name] then 2.5 else 1, seating(thing, from))
 					listed = true
 				end
 			end
@@ -1262,25 +1289,6 @@ local function sitOn(seat, name)
 	fail(if touched then `Touched {name}, but the character did not sit down.` else `Could not reach {name}.`)
 end
 
--- Whether a seat is of the thing itself, and not of another named one in it, such as a car in a garage.
-local function ownSeat(seat, thing)
-	local home = seat:FindFirstAncestorWhichIsA("Model")
-	while home and home ~= thing and generic[home.Name] do home = home:FindFirstAncestorWhichIsA("Model") end
-	return home == thing
-end
-
--- The free seat of a kind in a thing that is closest, and how many it has.
-local function seatIn(thing, kind)
-	local best, count, from = nil, 0, alive().Position
-	for _, seat in thing:GetDescendants() do
-		if seat:IsA(kind) and not seat.Disabled then
-			count += 1
-			if not seat.Occupant and (not best or (seat.Position - from).Magnitude < (best.Position - from).Magnitude) then best = seat end
-		end
-	end
-	return best, count
-end
-
 acts["move-to"] = function(action)
 	getUp()
 	if action.to and not action.ref then
@@ -1524,8 +1532,8 @@ acts.use = function(action)
 	local control = setsOff(thing)
 	local whole = thing:IsA("Model") and not thing:FindFirstChildOfClass("Humanoid")
 	-- What one steers is got into at its wheel, not by standing in it.
-	local wheel = whole and not control and seatIn(thing, "VehicleSeat")
-	if wheel and ownSeat(wheel, thing) then return sitOn(wheel, nameOf(thing)), true end
+	local wheel = whole and not control and seatIn(thing, "VehicleSeat", alive().Position)
+	if wheel then return sitOn(wheel, nameOf(thing)), true end
 	local inside = goInside(thing)
 	if inside then return inside, true end
 	if control and control:IsA("ProximityPrompt") then return usePrompt(control) end
@@ -1533,8 +1541,8 @@ acts.use = function(action)
 	if thing:IsA("Seat") or thing:IsA("VehicleSeat") then return sitOn(thing, titleOf(thing)), true end
 	local seat, seats
 	if whole then
-		seat, seats = seatIn(thing, "Seat")
-		if not seat and seats == 0 then seat, seats = seatIn(thing, "VehicleSeat") end
+		seat, seats = seatIn(thing, "Seat", alive().Position, true)
+		if seats == 0 then seat, seats = seatIn(thing, "VehicleSeat", alive().Position, true) end
 	end
 	if seat then return sitOn(seat, nameOf(thing)), true end
 	if seats and seats > 0 then fail(`Every seat of {nameOf(thing)} is taken.`) end
