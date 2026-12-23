@@ -261,7 +261,6 @@ pub fn settings(
 
 const AMBIENT_REVERB_BUS_ID: u64 = 0xA1B1_E27B_0000_0001;
 const AMBIENT_REVERB_FX_ID: u64 = 0xA1B1_E27B_0000_0002;
-const OCCLUSION_EQ_FX_ID: u64 = 0xA1B1_E27B_0000_0003;
 
 /// Maps `Enum.ReverbType` (`SoundService.AmbientReverb`, 0 = NoReverb, 1..=23 presets)
 /// to a `ReverbSoundEffect` parameter set `(DecayTime, Density, Diffusion, WetLevel dB, DryLevel dB)`,
@@ -361,20 +360,6 @@ pub fn doppler_factor(d: &Document, r: Ref, listener_pos: Vec3, listener_vel: Ve
     let num = (speed_of_sound + vl).max(speed_of_sound * 0.25);
     let den = (speed_of_sound + vs).max(speed_of_sound * 0.25);
     (num / den).clamp(0.25, 4.0)
-}
-
-/// Applies acoustic occlusion attenuation & low-pass EQ filtering (`occlusion` in `0.0..=1.0`).
-pub fn apply_occlusion(settings: &mut Settings, occlusion: f32) {
-    let occ = occlusion.clamp(0.0, 1.0);
-    if occ <= 0.01 {
-        return;
-    }
-    settings.gain *= 1.0 - 0.5 * occ;
-    settings.effects.push(Effect {
-        id: OCCLUSION_EQ_FX_ID,
-        kind: "EqualizerSoundEffect".to_string(),
-        p: vec![0.0, -6.0 * occ, -22.0 * occ],
-    });
 }
 
 fn key(r: Ref) -> u64 {
@@ -493,10 +478,5 @@ mod tests {
         );
         let recede = doppler_factor(&d, sound, Vec3::ZERO, Vec3::ZERO);
         assert!(recede < 0.9, "receding emitter should pitch down: {recede}");
-
-        let g0 = s.gain;
-        apply_occlusion(&mut s, 0.8);
-        assert!(s.gain < g0 * 0.7, "occlusion should attenuate gain");
-        assert!(s.effects.iter().any(|e| e.kind == "EqualizerSoundEffect"));
     }
 }

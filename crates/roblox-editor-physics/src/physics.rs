@@ -8545,35 +8545,6 @@ impl Physics {
             || [(-1.0, -1.0), (-1.0, 1.0), (1.0, -1.0), (1.0, 1.0)].iter().any(|(i, j)| hit(Vec3::new(i * s.x, -s.y, j * s.z)))
     }
 
-    /// Casts a fast BVH ray from `from` (audio listener) to `to` (3D sound emitter)
-    /// ignoring `ignore_part` and sensors, returning acoustic occlusion in `0.0..=1.0`
-    /// weighted by the obstructing part's `PhysicalProperties.AcousticAbsorption`.
-    pub fn acoustic_occlusion(&self, doc: &Document, from: Vec3, to: Vec3, ignore_part: Ref) -> f32 {
-        let delta = to - from;
-        let len = delta.length();
-        if len <= 1.5 {
-            return 0.0;
-        }
-        let dir = delta / len;
-        let by_collider = &self.by_collider;
-        let keep = |h: rp::ColliderHandle, _: &rp::Collider| {
-            by_collider.get(&h).is_none_or(|&r| r != ignore_part)
-        };
-        let qp = self.world.query_pipeline_with_filter(
-            rp::QueryFilter::default().exclude_sensors().predicate(&keep),
-        );
-        // Stop 0.25 studs short of emitter center so we don't hit the emitter's own surface.
-        let ray = rp::Ray::new(rv(from + dir * 0.25), rv(dir));
-        let Some((hit_h, _toi)) = qp.cast_ray(&ray, (len - 0.5).max(0.0), true) else {
-            return 0.0;
-        };
-        let Some(&hit_part) = self.by_collider.get(&hit_h) else {
-            return 0.5;
-        };
-        let absorption = phys_props(doc, hit_part).acoustic_absorption;
-        (0.35 + 0.65 * absorption.clamp(0.0, 1.0)).clamp(0.25, 1.0)
-    }
-
     pub fn find_floor<S: std::hash::BuildHasher>(&self, root: Vec3, rot: Quat, sh: &HumShape, had_floor: bool, own: &std::collections::HashSet<Ref, S>) -> Option<HumFloor> {
         let size = sh.root_size.max(Vec3::splat(mech::FLOOR_RAY_MIN_SIZE));
         let len = mech::FLOOR_RAY_EXTRA * (sh.hip + size.y)

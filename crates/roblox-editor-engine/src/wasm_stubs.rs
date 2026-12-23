@@ -628,13 +628,6 @@ pub mod audio_scene {
         let vs = emitter_vel.dot(dir) * doppler_scale;
         (((c + vl).max(c * 0.25)) / ((c + vs).max(c * 0.25))).clamp(0.25, 4.0)
     }
-
-    pub fn apply_occlusion(settings: &mut Settings, occlusion: f32) {
-        let occ = occlusion.clamp(0.0, 1.0);
-        if occ > 0.01 {
-            settings.gain *= 1.0 - 0.5 * occ;
-        }
-    }
 }
 
 /// Browser Gamepad API (`navigator.getGamepads()`) reader using `web_sys::window()`
