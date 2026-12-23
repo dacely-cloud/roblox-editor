@@ -711,3 +711,17 @@ test('a finger whose end the browser lost is let go when the next one lands', ()
   assert.deepEqual(act('touchstart', 2, 8, 9), [[1, 3, 5, 60, 0, true], [2, 0, 8, 9, 0, true]]);
   assert.deepEqual(act('touchstart', 2, 1, 2), [[2, 3, 8, 9, 0, true], [2, 0, 1, 2, 0, true]], 'a used identifier');
 });
+
+test('every worker script brings along the functions it calls', () => {
+  const pages = ['worker', 'page', 'preview'].map(name => readFileSync(new URL(`../web/preview/${name}.js`, import.meta.url), 'utf8'));
+  const context = {location: {origin: 'https://studio.test', hash: '', href: 'https://studio.test/'}, document: {getElementById: () => null, querySelector: () => ({}), referrer: ''}, window: {parent: {}}, ArrayBuffer, URL, TextDecoder};
+  new vm.Script(pages.join('\n').replaceAll('import.meta.url', 'location.href')).runInNewContext(context);
+  const names = pages.flatMap(page => [...page.matchAll(/^(?:async )?function (\w+)/gm)].map(([, name]) => name));
+  assert.ok(names.includes('relayedAudio'));
+  for (const build of ['simulationWorkerScript', 'crewWorkerScript', 'playerWorkerScript']) {
+    // The player's worker carries the simulation's script as text. That one is checked by itself.
+    const code = context[build]('').replace(JSON.stringify(context.simulationWorkerScript('')), '').replace(/^\s*\/\/.*$/gm, '');
+    const missing = names.filter(name => new RegExp(`(?<![.\\w'"])${name}\\(`).test(code) && !new RegExp(`^(?:async )?function ${name}\\(`, 'm').test(code));
+    assert.deepEqual(missing, [], build);
+  }
+});

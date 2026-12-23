@@ -72,6 +72,18 @@ PREVIEW_GPU=hardware PREVIEW_GPU_LOSS=webgl2 node checks/nexa-preview/check.mjs
 PREVIEW_GPU=hardware PREVIEW_GPU_LOSS=webgpu node checks/nexa-preview/check.mjs
 ```
 
+Before every push that touches `web/preview`, `web/audio.js` or the player, open a
+packed player: a page that parses and passes its tests can still fail to load.
+
+```sh
+node --test scripts/nexa-preview.test.mjs
+CHROME=google-chrome PREVIEW_SIMULATION=apart node checks/nexa-preview/check.mjs
+CHROME=google-chrome PREVIEW_SIMULATION=apart PREVIEW_THREAD=frame node checks/nexa-preview/check.mjs
+```
+
+If only the page's scripts changed since the last build, put them into it instead
+of building again: `cat web/audio.js web/preview/{worker,page,preview}.js > dist/preview/preview.js`.
+
 With a GPU the scripts run in a worker of their own, `preview-simulation`, with a
 memory of its own. The player that draws knows only what the frames carry: the
 tree, and in `gui_link.rs` what the two sides otherwise share in `GuiShare`,
