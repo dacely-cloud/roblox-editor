@@ -33,7 +33,7 @@ const PROPERTIES: &[(&str, &[&str])] = &[
     ("NavigationMeshConfiguration", &["AgentHeight", "AgentMaxSlopeAngle", "AgentMaxStepHeight", "AgentRadius", "SupportedMaterials"]),
     ("NavigationModifier", &["ClearanceScale"]),
     ("RocketPropulsion", &["ThrustD", "ThrustP"]),
-    ("StarterGui", &["InteractionMode", "VirtualCursorMode"]),
+    ("StarterGui", &["InteractionMode"]),
     ("TeleportOptions", &["ForcePublicServer"]),
     ("TextChannelWindow", &["ShowAvatars", "UseDefaultFont"]),
     ("VRService", &["ControllerModels"]),
@@ -60,7 +60,6 @@ const INSTEAD: &[(&str, &str)] = &[
     ("NavigationMeshConfiguration.", "the agent settings of PathfindingService:CreatePath"),
     ("NavigationModifier.", "a PathfindingModifier"),
     ("RocketPropulsion.", "MaxThrust and MaxSpeed"),
-    ("StarterGui.VirtualCursorMode", "GamepadService:EnableGamepadCursor"),
     ("Workspace.StreamingAdaptiveRadius", "StreamingTargetRadius"),
 ];
 

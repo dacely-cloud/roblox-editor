@@ -1461,6 +1461,8 @@ methods["UIPageLayout.Next"] = function(pl) shift(pl, 1) end
 methods["UIPageLayout.Previous"] = function(pl) shift(pl, -1) end
 
 local ui_drag = G.ui_drag(G, { svc = svc, isa = isa, methods = methods, set = set })
+local pad_cursor = G.pad_cursor_module(G, { svc = svc, isa = isa, drags = ui_drag.holds_selection })
+ui_drag.cursor = pad_cursor.at
 
 ------------------------------------------------------- 3D handle adornments
 -- The mouse ray against HandleAdornments (their shape at Adornee * CFrame,
@@ -3699,6 +3701,14 @@ do
     local inner = __rs_input_event
     if inner then
         __rs_input_event = function(state, uit, key, x, y, z, dx, dy, gpe, pointer)
+            if gpe == "cursor" then
+                -- (the virtual cursor lets the stick go for the game)
+                gpe = false
+            elseif uit:find("^Gamepad") then
+                local ok, kept = pcall(pad_cursor.input, state, uit, key, x, y)
+                if not ok then log("error", "gui_input: " .. tostring(kept)) end
+                gpe = gpe or ok and kept
+            end
             local ok, err = pcall(on_input, state, uit, key, x, y, z, gpe, dx, dy, pointer)
             if not ok then log("error", "gui_input: " .. tostring(err)) end
             return inner(state, uit, key, x, y, z, dx, dy, gpe, pointer)
@@ -3742,17 +3752,8 @@ local function step_mouse()
 end
 
 -------------------------------------------------------- Gamepad / haptics
-methods["GamepadService.EnableGamepadCursor"] = function(self, obj)
-    if obj ~= nil and typeof(obj) ~= "Instance" then error("Unable to cast value to Object", 0) end
-    -- No cursor without a gamepad (Studio: GamepadCursorEnabled stays false).
-    if G.gamepads() > 0 then
-        __rs_set_raw(self, "GamepadCursorEnabled", true)
-        if isa(obj, "GuiObject") then svc("GuiService").SelectedObject = obj end
-    end
-end
-methods["GamepadService.DisableGamepadCursor"] = function(self)
-    if self.GamepadCursorEnabled then __rs_set_raw(self, "GamepadCursorEnabled", false) end
-end
+methods["GamepadService.EnableGamepadCursor"] = function(_, obj) pad_cursor.enable(obj) end
+methods["GamepadService.DisableGamepadCursor"] = function() pad_cursor.disable() end
 local function pad_index(t)
     if typeof(t) ~= "EnumItem" then return nil end
     local n = t.Name:match("^Gamepad(%d)$")
@@ -5013,6 +5014,7 @@ local function step_all(dt)
     if not edit then G.profile_step(15, step_topbar) end
     G.profile_step(16, step_focus)
     G.profile_step(18, step_pages, dt)
+    if not edit and pad_cursor.is_on() then G.profile_step(19, pad_cursor.step, dt) end
     G.profile_step(19, ui_drag.step, dt)
     G.profile_step(20, step_adorns)
     G.profile_step(21, step_mouse)

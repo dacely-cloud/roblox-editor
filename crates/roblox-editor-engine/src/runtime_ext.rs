@@ -192,6 +192,8 @@ pub struct Inputs {
     /// The player's last input came from a gamepad: the pointer is the dot in
     /// the middle of the view.
     pub centre_dot: bool,
+    /// The controller's virtual cursor while it is on.
+    pub pad_cursor: Option<crate::mouse_lock::PadCursor>,
     /// Held mouse buttons: `[MouseButton1, MouseButton2, MouseButton3]`.
     pub mouse_buttons: [bool; 3],
     pub view_size: [f32; 2],

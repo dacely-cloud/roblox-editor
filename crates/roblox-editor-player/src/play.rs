@@ -7157,9 +7157,10 @@ impl Game {
                 .or_else(|| mouse.and_then(|m| content(m, "Icon")));
             let centred = s.game.pad_pointer;
             let dot = if s.game.clickable { mouse_lock::PAD_DOT_OVER } else { mouse_lock::PAD_DOT };
+            let pad = s.client.as_ref().and_then(|c| c.world.as_ref()?.input.pad_cursor).filter(|_| centred);
             s.cursor_image = uri
                 .or_else(|| centred.then(|| dot.to_string()))
-                .map(|uri| mouse_lock::CursorImage { uri, centred });
+                .map(|uri| mouse_lock::CursorImage { uri, centred, pad });
         }
         if let Some(c) = s.client.as_ref() {
             let rot: Option<String> = c
@@ -11802,6 +11803,75 @@ mod client_start_order_tests {
         ptick(&mut game, 3);
         let s = game.play.as_ref().unwrap();
         assert!(!s.game.pad_pointer && s.cursor_image.as_ref().is_none_or(|c| !c.centred));
+    }
+
+    /// The virtual cursor is the controller's pointer while it is on: what is
+    /// under it is clicked, scripts read its place, and the character stands.
+    #[test]
+    fn the_virtual_cursor_points_and_the_character_stands() {
+        let mut game = pad_game(None);
+        game.play.as_mut().unwrap().gamepads.plugged = true;
+        let run = |game: &mut Game, side: Side, code: &str| {
+            if let Some(e) = game.run_luau(side, code) {
+                panic!("{e}");
+            }
+        };
+        run(&mut game, Side::Server, r#"
+            local p = Instance.new("Part")
+            p.Name, p.Anchored, p.Size, p.Position, p.Parent = "Off", true, Vector3.new(4, 4, 4), Vector3.new(8, 40, -20), workspace
+            Instance.new("ClickDetector", p).MouseClick:Connect(function() _G.clicked = true end)
+            local plr = game.Players:GetPlayers()[1]
+            plr.Character:PivotTo(CFrame.new(0, 40, -10))
+            _G.floor = Instance.new("Part", workspace)
+            _G.floor.Anchored, _G.floor.Size, _G.floor.Position = true, Vector3.new(60, 1, 60), Vector3.new(0, 36, -10)
+        "#);
+        tick(&mut game, 30);
+        run(&mut game, Side::Client, r#"
+            local cam = workspace.CurrentCamera
+            cam.CameraType = Enum.CameraType.Scriptable
+            cam.CFrame = CFrame.lookAt(Vector3.new(0, 40, 5), Vector3.new(0, 40, -20))
+            game:GetService("ContextActionService"):BindActivate(Enum.UserInputType.Gamepad1, Enum.KeyCode.ButtonR2)
+            local s = Instance.new("ScreenGui", game.Players.LocalPlayer.PlayerGui)
+            local v = cam:WorldToScreenPoint(Vector3.new(8, 40, -18))
+            _G.mark = Instance.new("Frame", s)
+            _G.mark.BackgroundTransparency, _G.mark.AnchorPoint = 1, Vector2.new(0.5, 0.5)
+            _G.mark.Position, _G.mark.Size = UDim2.fromOffset(v.X, v.Y), UDim2.fromOffset(4, 4)
+        "#);
+        ptick(&mut game, 5);
+        pad_key(&mut game, "ButtonX", true);
+        pad_key(&mut game, "ButtonX", false);
+        run(&mut game, Side::Client, "game:GetService('GamepadService'):EnableGamepadCursor(_G.mark)");
+        ptick(&mut game, 5);
+        let drawn = game.pad_cursor().expect("the cursor shows");
+        run(&mut game, Side::Client, &format!(
+            "local at = game:GetService('UserInputService'):GetMouseLocation() assert((at - Vector2.new({}, {})).Magnitude < 1, tostring(at))
+             assert(game.Players.LocalPlayer:GetMouse().Target == workspace.Off, 'under it')
+             _G.stood = game.Players.LocalPlayer.Character.HumanoidRootPart.Position",
+            drawn.0.at[0], drawn.0.at[1]
+        ));
+        pad_key(&mut game, "ButtonR2", true);
+        pad_key(&mut game, "ButtonR2", false);
+        run(&mut game, Side::Server, "assert(_G.clicked, 'clicked')");
+        // The stick moves it, not the character.
+        let tilt = |game: &mut Game, x: f32| {
+            game.play.as_mut().unwrap().pad_inputs.push(crate::gamepad::Input {
+                slot: 0,
+                state: "Change",
+                key: "Thumbstick1",
+                position: glam::Vec3::new(x, 0.0, 0.0),
+                delta: glam::Vec2::ZERO,
+            });
+        };
+        tilt(&mut game, -1.0);
+        ptick(&mut game, 20);
+        assert!(game.pad_cursor().unwrap().0.at[0] < drawn.0.at[0] - 100.0);
+        let moved = "local d = (game.Players.LocalPlayer.Character.HumanoidRootPart.Position - _G.stood) * Vector3.new(1, 0, 1)";
+        run(&mut game, Side::Client, &format!("{moved} assert(d.Magnitude < 0.2, tostring(d)) game:GetService('GamepadService'):DisableGamepadCursor()"));
+        ptick(&mut game, 3);
+        assert!(game.pad_cursor().is_none());
+        tilt(&mut game, -0.9);
+        ptick(&mut game, 30);
+        run(&mut game, Side::Client, &format!("{moved} assert(d.Magnitude > 1, tostring(d))"));
     }
 
     /// The player's own controller walks and jumps by the default control

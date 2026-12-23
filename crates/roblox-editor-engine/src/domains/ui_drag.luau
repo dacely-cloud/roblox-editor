@@ -313,7 +313,9 @@ end
 -- takes hold of it while it is down, and the stick, the D-pad or the arrow
 -- keys move it (which input holds and which moves is an estimate; the
 -- speeds are documented). The selection stays where it is meanwhile
--- (`G.selection_drag`, read by the navigation).
+-- (`G.selection_drag`, read by the navigation). With the virtual cursor on
+-- the object follows the cursor, as it does a mouse (`D.cursor` = where that
+-- is, or nil; Roblox's version 746 notes name it dragging UIDragDetectors).
 local HOLD = { ButtonA = true, Return = true }
 local PUSH = {
     DPadUp = -Vector2.yAxis, DPadDown = Vector2.yAxis, DPadLeft = -Vector2.xAxis, DPadRight = Vector2.xAxis,
@@ -337,7 +339,7 @@ function D.key(name, down)
         elseif not drag and G.is_client() then
             local o = svc("GuiService").SelectedObject
             if o and detector_of(o) then
-                local at = o.AbsolutePosition + o.AbsoluteSize / 2
+                local at = D.cursor() or o.AbsolutePosition + o.AbsoluteSize / 2
                 guarded(begin, o, at.X, at.Y)
                 drag.selection, drag.at = name, at
                 G.selection_drag(true)
@@ -345,12 +347,23 @@ function D.key(name, down)
         end
     end
 end
+function D.holds_selection()
+    return drag ~= nil and drag.selection ~= nil
+end
 function D.stick(x, y)
     stick = Vector2.new(x, -y)
 end
 local function step_selection(dt)
     local o, dd = drag.obj, drag.dd
     if svc("GuiService").SelectedObject ~= o or not dd.Enabled or dd.Parent ~= o then release() return end
+    local cursor = D.cursor()
+    if cursor then
+        if cursor ~= drag.at then
+            drag.at = cursor
+            guarded(step, 1, cursor.X, cursor.Y)
+        end
+        return
+    end
     local push = if stick.Magnitude > STICK_REST then stick else Vector2.zero
     for name in pushes do push += PUSH[name] end
     if push.Magnitude > 1 then push = push.Unit end

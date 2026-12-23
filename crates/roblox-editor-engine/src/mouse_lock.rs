@@ -201,6 +201,38 @@ pub struct CursorImage {
     pub uri: String,
     /// Drawn in the middle of the view (a gamepad's dot), not at the mouse.
     pub centred: bool,
+    /// The controller's virtual cursor, drawn in place of the image.
+    #[serde(default)]
+    pub pad: Option<PadCursor>,
+}
+
+/// The controller's virtual cursor (domains/pad_cursor.luau).
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct PadCursor {
+    /// Its middle, as UserInputService:GetMouseLocation gives it.
+    pub at: [f32; 2],
+    /// The way it scrolls the frame under it on each axis, 0 for not.
+    pub scroll: [i8; 2],
+    /// Over something it selects.
+    pub over: bool,
+}
+
+impl PadCursor {
+    /// A ring round what it points at, with an arrow for each way it scrolls
+    /// ("the virtual cursor graphic will display an arrow icon indicating the
+    /// direction it will scroll"; the drawing is this program's own).
+    pub fn draw(&self, painter: &egui::Painter, at: Pos2) {
+        let r = roblox_editor_core::mech::PAD_CURSOR_RADIUS;
+        let white = egui::Color32::from_white_alpha(230);
+        painter.circle(at, r, egui::Color32::from_black_alpha(if self.over { 30 } else { 70 }), egui::Stroke::new(3.0, white));
+        painter.circle_filled(at, 2.5, white);
+        for way in [Vec2::new(self.scroll[0].into(), 0.0), Vec2::new(0.0, self.scroll[1].into())] {
+            if way != Vec2::ZERO {
+                let (tip, side) = (at + way * (r - 5.0), way.rot90() * 6.0);
+                painter.add(egui::Shape::convex_polygon(vec![tip, tip - way * 8.0 + side, tip - way * 8.0 - side], white, egui::Stroke::NONE));
+            }
+        }
+    }
 }
 
 /// The picture to draw over a view, and where. `mouse` is the mouse over the
@@ -213,6 +245,9 @@ pub fn drawn_cursor(
     view: Rect,
     mouse: Option<Pos2>,
 ) -> Option<(String, Pos2)> {
+    if image.is_some_and(|i| i.pad.is_some()) {
+        return None;
+    }
     if image.is_some_and(|i| i.centred) || lock_center {
         return Some((locked_icon(icon_enabled, image.map(|i| i.uri.as_str()))?, view.center()));
     }

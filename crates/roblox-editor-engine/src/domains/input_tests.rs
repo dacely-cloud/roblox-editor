@@ -10,8 +10,11 @@ use roblox_editor_core::doc::Document;
 /// A client with `ctx(name, props)`, `act(ctx, name, type)`, `bind(action, props)`,
 /// `key` / `pad` / `mouse` inputs and `log`, every event of the actions made.
 fn client(setup: &str) -> Runtime {
+    client_of(Document::new_place(), setup)
+}
+fn client_of(d: Document, setup: &str) -> Runtime {
     let rt = Runtime::new().unwrap();
-    let mut w = World::new(Document::new_place(), RunMode::Play);
+    let mut w = World::new(d, RunMode::Play);
     w.side = Side::Client;
     rt.enter(w);
     rt.bind_globals().unwrap();
@@ -687,4 +690,147 @@ fn an_input_action_label_follows_its_binding() {
     assert!(stored("ResolvedImageContent").starts_with("rbxtemp://"), "{}", stored("ResolvedImageContent"));
     run(&rt, "is(label.ResolvedImageContent.Object, made, 'object') space.DisplayImage = Content.none space.KeyCode = K.Space");
     assert!(stored("ResolvedText").ends_with(" + Space"), "{}", stored("ResolvedText"));
+}
+
+/// GamepadService's virtual cursor and StarterGui.VirtualCursorMode, as the
+/// reference page and Roblox's posts give them (domains/pad_cursor.luau).
+#[test]
+fn a_controllers_virtual_cursor() {
+    use crate::runtime::ext::GamepadDevice;
+    let mut d = Document::new_place();
+    let root = d.dom.root_ref();
+    let players = d.find_child(root, "Players").unwrap_or_else(|| d.dom.insert(root, InstanceBuilder::new("Players")));
+    let me = InstanceBuilder::new("Player").with_child(InstanceBuilder::new("PlayerGui").with_name("PlayerGui"));
+    let me = d.dom.insert(players, me);
+    d.dom.get_by_ref_mut(players).unwrap().properties.insert("LocalPlayer".into(), Variant::Ref(me));
+    let rt = client_of(d, r#"pg = game:GetService("Players").LocalPlayer.PlayerGui"#);
+    {
+        let mut w = world(&rt.lua).unwrap();
+        w.input.view_size = [800.0, 600.0];
+        w.input.gamepads[0] = Some(GamepadDevice {
+            keys: vec!["ButtonA", "ButtonSelect", "Thumbstick1"],
+            held: vec![],
+            axes: vec![],
+        });
+    }
+    run(
+        &rt,
+        r#"
+        GS, gui, UIS = game:GetService("GamepadService"), game:GetService("GuiService"), game:GetService("UserInputService")
+        screen = Instance.new("ScreenGui", pg)
+        function button(name, x, y, parent)
+            local b = Instance.new("TextButton")
+            b.Name, b.Position, b.Size, b.Parent = name, UDim2.fromOffset(x, y), UDim2.fromOffset(60, 30), parent or screen
+            for _, e in { "MouseEnter", "MouseLeave", "SelectionGained" } do
+                b[e]:Connect(function() table.insert(log, name .. e) end)
+            end
+            return b
+        end
+        a, b = button("a", 100, 100), button("b", 300, 100)
+        frame = Instance.new("ScrollingFrame", screen)
+        frame.Position, frame.Size, frame.CanvasSize = UDim2.fromOffset(500, 100), UDim2.fromOffset(200, 200), UDim2.fromOffset(0, 1000)
+        deep = button("deep", 0, 600, frame)
+        flips = 0
+        GS:GetPropertyChangedSignal("GamepadCursorEnabled"):Connect(function() flips += 1 end)
+        seen = {}
+        UIS.InputChanged:Connect(function(io, gpe) if io.KeyCode == K.Thumbstick1 then table.insert(seen, gpe) end end)
+        function said() local s = table.concat(log, " ") table.clear(log) return s end
+        "#,
+    );
+    run(
+        &rt,
+        r#"
+        assert(not pcall(GS.EnableGamepadCursor, GS, screen) and not pcall(GS.EnableGamepadCursor, GS, Instance.new("Frame")), "errors")
+        assert(not GS.GamepadCursorEnabled and flips == 0)
+        GS:EnableGamepadCursor(a)
+        assert(GS.GamepadCursorEnabled)
+        "#,
+    );
+    let at = |rt: &Runtime| world(&rt.lua).unwrap().input.pad_cursor.map(|c| (c.at, c.over));
+    assert_eq!(at(&rt), Some(([130.0, 173.0], true)), "in the middle of the button, below the inset");
+    run(&rt, r#"is(flips, 1, "told") is(gui.SelectedObject, a, "selected") is(said(), "aMouseEnter aSelectionGained", "heard") stick("Thumbstick1", 1, 0)"#);
+    for _ in 0..60 {
+        rt.step(1.0 / 60.0);
+        if at(&rt).unwrap().0[0] > 305.0 {
+            break;
+        }
+    }
+    run(
+        &rt,
+        r#"
+        stick("Thumbstick1", 0, 0)
+        assert(#seen >= 1 and seen[1], "the stick is the cursor's")
+        is(gui.SelectedObject, b, "the next one")
+        assert(said():find("aMouseLeave.*bMouseEnter"), "left and entered")
+        b.Selectable = false
+        "#,
+    );
+    run(&rt, r#"is(gui.SelectedObject, nil, "not Selectable") a.Visible = false GS:EnableGamepadCursor(a)"#);
+    assert!(at(&rt).unwrap().0[0] > 300.0, "an object it cannot start on leaves it where it is");
+    // Off: nothing stays selected, and the stick is the game's again.
+    run(&rt, r#"table.clear(seen) GS:DisableGamepadCursor() assert(not GS.GamepadCursorEnabled) stick("Thumbstick1", 1, 0)"#);
+    run(&rt, r#"is(flips, 2, "told") is(seen[1], false, "the game's")"#);
+    assert_eq!(at(&rt), None);
+    // A frame scrolls to what is outside its window, and at its edge.
+    run(&rt, r#"stick("Thumbstick1", 0, 0) GS:EnableGamepadCursor(deep)"#);
+    run(&rt, r#"is(gui.SelectedObject, deep, "scrolled to") is(frame.CanvasPosition.Y, 515, "canvas") GS:EnableGamepadCursor(frame)"#);
+    assert_eq!(at(&rt).unwrap().0, [600.0, 258.0]);
+    run(&rt, r#"was = frame.CanvasPosition.Y stick("Thumbstick1", 0, -1)"#);
+    for _ in 0..60 {
+        rt.step(1.0 / 60.0);
+        if world(&rt.lua).unwrap().input.pad_cursor.unwrap().scroll == [0, 1] {
+            break;
+        }
+    }
+    run(&rt, r#"stick("Thumbstick1", 0, 0)"#);
+    run(&rt, r#"assert(frame.CanvasPosition.Y > was + 5, "scrolls at rest") GS:DisableGamepadCursor()"#);
+    // ButtonA drags a UIDragDetector's object along with it.
+    run(
+        &rt,
+        r#"
+        drags = 0
+        dd = Instance.new("UIDragDetector", b)
+        dd.DragContinue:Connect(function() drags += 1 end)
+        b.Selectable = true
+        GS:EnableGamepadCursor(b)
+        "#,
+    );
+    let from = at(&rt).unwrap().0[0];
+    run(&rt, r#"is(gui.SelectedObject, b, "over it") __rs_input_event("Begin", "Gamepad1", "ButtonA", 0, 0, 1, 0, 0, false) stick("Thumbstick1", 1, 0)"#);
+    for _ in 0..20 {
+        rt.step(1.0 / 60.0);
+    }
+    run(&rt, r#"stick("Thumbstick1", 0, 0)"#);
+    let by = at(&rt).unwrap().0[0] - from;
+    assert!(by > 10.0, "{by}");
+    run(&rt, &format!(r#"assert(drags > 0 and math.abs(b.AbsolutePosition.X - 300 - {by}) < 1.5, `{{b.AbsolutePosition}} not {by}`) is(gui.SelectedObject, b, "kept")"#));
+    run(
+        &rt,
+        r#"
+        __rs_input_event("End", "Gamepad1", "ButtonA", 0, 0, 0, 0, 0, false)
+        GS:DisableGamepadCursor()
+        b.Position = UDim2.fromOffset(300, 100)
+        dd:Destroy()
+        "#,
+    );
+    // The place's own switch: the View button, unless AutoSelectGuiEnabled is off.
+    run(
+        &rt,
+        r#"
+        function view()
+            __rs_input_event("Begin", "Gamepad1", "ButtonSelect", 0, 0, 1, 0, 0, false)
+            __rs_input_event("End", "Gamepad1", "ButtonSelect", 0, 0, 0, 0, 0, false)
+            return GS.GamepadCursorEnabled
+        end
+        assert(not view(), "off by default")
+        __rs_set_raw(game.StarterGui, "VirtualCursorMode", Enum.VirtualCursorMode.Enabled)
+        gui.AutoSelectGuiEnabled = false
+        assert(not view(), "kept out")
+        gui.AutoSelectGuiEnabled = true
+        assert(view(), "on")
+        "#,
+    );
+    assert_eq!(at(&rt).unwrap().0, [400.0, 300.0], "in the middle of the view");
+    run(&rt, "assert(not view(), 'and off')");
+    clean(rt);
 }

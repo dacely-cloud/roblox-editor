@@ -470,7 +470,7 @@ pub fn constructor_default(class: &str, name: &str) -> Option<Variant> {
         ("Lighting", "GlobalShadows") => Some(Variant::Bool(false)),
         // (its page has no default; Studio's Properties show it on, and
         // Select has always started navigation)
-        ("GuiService", "AutoSelectGuiEnabled") => Some(Variant::Bool(true)),
+        ("GuiService", "AutoSelectGuiEnabled" | "GuiNavigationEnabled") => Some(Variant::Bool(true)),
         ("AdGui", "Active" | "AutoLocalize" | "EnableVideoAds" | "Enabled" | "ResetOnSpawn") => Some(Variant::Bool(true)),
         ("AdGui", "Face") => Some(Variant::Enum(Enum::from_u32(5))), // Front
         ("AdGui", "FallbackImageContent") => Some(Variant::Content(Content::none())),

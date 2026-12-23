@@ -4797,6 +4797,7 @@ impl Game {
                 self.input_flip = crate::game::InputFlip::Mouse;
             }
         }
+        let pad_at = self.pad_cursor().map_or(rect.center(), |c| c.1);
         if let Some(s) = self.play.as_mut() {
             s.game.touch_input.extend(touch_events);
             let unfocused = self.gui.focus.is_none();
@@ -4820,7 +4821,7 @@ impl Game {
             s.game.input.buttons.extend(buttons);
             s.game.uis_mouse.extend(uis);
             s.game.input.drop_tool |= drop_tool;
-            s.game.input.dot_sunk = Some(self.gui.sinks_pointer_at(rect.center()));
+            s.game.input.dot_sunk = Some(self.gui.sinks_pointer_at(pad_at));
             if s.game.clickable && !menu && !over_gui {
                 ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
             }
@@ -4875,6 +4876,12 @@ impl Game {
                 WorldFinger { id, phase, pointer }
             })
             .collect()
+    }
+
+    /// The controller's virtual cursor and its middle in the window.
+    pub(crate) fn pad_cursor(&self) -> Option<(roblox_editor_engine::mouse_lock::PadCursor, egui::Pos2)> {
+        let c = self.play.as_ref()?.cursor_image.as_ref()?.pad?;
+        Some((c, self.gui_pos_to_window(egui::pos2(c.at[0], c.at[1] - mech::GUI_TOP_INSET))))
     }
 
     /// Convert a Roblox GUI point to the current window, including device and top bar insets.
@@ -4951,22 +4958,40 @@ impl Game {
         pointer
     }
 
+    /// The client camera's ray through a point of its view.
+    fn client_view_ray(&mut self, at: [f32; 2]) -> Option<(Vec3, Vec3)> {
+        self.with_side(Side::Client, |rt, _, _| {
+            let ray: mlua::AnyUserData = rt
+                .lua
+                .load("local x, y = ... return workspace.CurrentCamera:ViewportPointToRay(x, y)")
+                .set_name("=pad_cursor")
+                .call((at[0], at[1]))
+                .ok()?;
+            let ray = ray.borrow::<roblox_editor_engine::ltypes::LRay>().ok()?;
+            Some((ray.origin, ray.direction))
+        })
+        .flatten()
+    }
+
     /// A gamepad's pointer: the dot in the middle of the client's view. None
     /// while the player's last input came from something else.
     fn centre_dot(&mut self) -> Option<Pointer> {
         let s = self.play.as_ref()?;
         let input = &s.client.as_ref()?.world.as_ref()?.input;
-        if !input.centre_dot || s.mouse_moved {
+        if !(input.centre_dot || input.pad_cursor.is_some()) || s.mouse_moved {
             return None;
         }
         let view = input.view_size;
+        let at = input.pad_cursor.map(|c| c.at);
         let camera = self.client_view((Vec3::ZERO, Vec3::NEG_Z));
+        // (the virtual cursor's own place in the view while it is on)
+        let ray = at.and_then(|at| self.client_view_ray(at)).unwrap_or((camera.pos, -camera.rot.z_axis));
         Some(self.pointer_hits(Pointer {
-            origin: camera.pos,
-            dir: -camera.rot.z_axis,
+            origin: ray.0,
+            dir: ray.1,
             hit: None,
             click: None,
-            xy: [view[0] / 2.0, view[1] / 2.0],
+            xy: at.unwrap_or([view[0] / 2.0, view[1] / 2.0]),
             view,
             side: Side::Client,
         }))

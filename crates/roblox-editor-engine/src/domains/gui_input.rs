@@ -2793,6 +2793,33 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     g.set("input_actions", actions)?;
     let ui_drag = lua.load(include_str!("ui_drag.luau")).set_name("=roblox_editor.ui_drag").into_function()?;
     g.set("ui_drag", ui_drag)?;
+    let cursor = lua.load(include_str!("pad_cursor.luau")).set_name("=roblox_editor.pad_cursor").into_function()?;
+    g.set("pad_cursor_module", cursor)?;
+    g.set(
+        "pad_cursor_tuning",
+        lua.create_function(|lua, ()| {
+            lua.create_table_from([
+                ("radius", mech::PAD_CURSOR_RADIUS),
+                ("rest", mech::PAD_CURSOR_REST),
+                ("speed", mech::PAD_CURSOR_SPEED),
+                ("slow", mech::PAD_CURSOR_SLOW),
+                ("scroll_zone", mech::PAD_CURSOR_SCROLL_ZONE),
+                ("scroll_speed", mech::PAD_CURSOR_SCROLL_SPEED),
+            ])
+        })?,
+    )?;
+    // pad_cursor(x, y, scroll x, scroll y, over): where it is; nothing for off.
+    g.set(
+        "pad_cursor",
+        lua.create_function(|lua, (x, y, sx, sy, over): (Option<f32>, Option<f32>, Option<i8>, Option<i8>, Option<bool>)| {
+            world(lua)?.input.pad_cursor = x.zip(y).map(|(x, y)| crate::mouse_lock::PadCursor {
+                at: [x, y],
+                scroll: [sx.unwrap_or(0), sy.unwrap_or(0)],
+                over: over.unwrap_or(false),
+            });
+            Ok(())
+        })?,
+    )?;
     // A controller or the arrow keys hold the selected object's
     // UIDragDetector: the selection doesn't move meanwhile.
     g.set(

@@ -3729,6 +3729,7 @@ impl Game {
             let (topbar_chat, topbar_inset) = self.play_topbar();
             let hide_touch_cursor =
                 direct_touch || (self.touch_mode() && !vm_active && self.input_flip != crate::game::InputFlip::Mouse);
+            let pad_cursor = self.pad_cursor();
             let Game { doc, cam, assets, play, gui, game_grab, fixed_dt, show_core_gui, scene, terrain_drawn, film, .. } = self;
             let show_core_gui = *show_core_gui;
             gui.hide_core_gui = !show_core_gui;
@@ -3786,6 +3787,9 @@ impl Game {
                     && (play.as_ref().is_some_and(|s| s.game.menu_open)
                         || roblox_editor_engine::gui::share().core_menu_open);
                 let locked_center = gui.pointer_override.is_some() && film.is_none();
+                if let Some((c, at)) = pad_cursor.filter(|_| film.is_none() && !menu) {
+                    c.draw(painter, at);
+                }
                 // A gamepad's dot stays in the middle too.
                 let cursor = play.as_ref().filter(|_| film.is_none() && (locked_center || !menu)).and_then(|s| {
                     // Touch-only devices have no mouse pointer; don't paint a PC
@@ -6673,6 +6677,9 @@ impl Game {
                     let cursor = roblox_editor_engine::mouse_lock::drawn_cursor(
                         win.mouse_icon, win.cursor_image.as_ref(), lock_center_held, rect, mouse,
                     );
+                    if let Some(c) = win.cursor_image.as_ref().and_then(|c| c.pad) {
+                        c.draw(&painter, rect.min + Vec2::from(c.at));
+                    }
                     if let Some((id, at)) = cursor {
                         if win.gui.draw_cursor(&ctx, &painter, assets, doc_dir.as_deref(), &id, at)
                             && !lock_center_held
@@ -6808,7 +6815,8 @@ impl Game {
                         win.pending_input.drop_tool = true;
                     }
                 }
-                win.pending_input.dot_sunk = Some(win.gui.sinks_pointer_at(rect.center()));
+                let pad = win.cursor_image.as_ref().and_then(|c| c.pad);
+                win.pending_input.dot_sunk = Some(win.gui.sinks_pointer_at(pad.map_or(rect.center(), |c| rect.min + Vec2::from(c.at))));
                 if win.clickable && !over_gui && !lock_center_held {
                     ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                 }

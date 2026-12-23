@@ -4823,6 +4823,11 @@ impl Gui {
         let Some(gs) = doc.find_child(doc.dom.root_ref(), "GuiService") else {
             return;
         };
+        // The virtual cursor selects for itself, and its button is its own
+        // (domains/pad_cursor.luau).
+        let cursor = doc.find_child(doc.dom.root_ref(), "GamepadService").is_some_and(|s| boolp(doc, s, "GamepadCursorEnabled", false));
+        let for_cursor = doc.find_child(doc.dom.root_ref(), "StarterGui").is_some_and(|s| enum_u32(doc.prop(s, "VirtualCursorMode")) == Some(2));
+        let (dir, back, toggle_nav) = (dir.filter(|_| !cursor), back && !cursor, toggle_nav && !cursor && !for_cursor);
         // (Off, a script's own selection can still be activated: an estimate.)
         let navigable = super::share().core_menu_open || boolp(doc, gs, "GuiNavigationEnabled", true);
         let (dir, toggle_nav) = (dir.filter(|_| navigable), toggle_nav && navigable);

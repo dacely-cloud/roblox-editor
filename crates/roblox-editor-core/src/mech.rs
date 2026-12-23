@@ -977,6 +977,12 @@ pub const TOUCH_ROTATE_START_RAD: f32 = 0.1; // LeftAlt + drag: TouchRotate begi
 pub const TOUCH_TAP_SLOP: f32 = 8.0; // a press that moves less than this (GUI points) is still a tap, and pans only past it (estimate)
 pub const TOUCH_SWIPE_MIN_SPEED: f32 = 400.0; // a drag let go at this speed or faster (points/s) is a TouchSwipe (estimate)
 pub const TOUCH_MARKER_SIZE: f32 = 46.0; // the disc drawn per finger while LeftAlt is held (measured: about 46 points across)
+pub const PAD_CURSOR_RADIUS: f32 = 22.0; // the controller's virtual cursor: its ring, and how near a button must be to be selected (GUI points, estimate)
+pub const PAD_CURSOR_REST: f32 = 0.2; // the left stick moves the virtual cursor past this much tilt (estimate)
+pub const PAD_CURSOR_SPEED: f32 = 900.0; // the virtual cursor at full tilt (GUI points/s, estimate)
+pub const PAD_CURSOR_SLOW: f32 = 0.4; // of that speed over a selected button or a scrolling edge (Roblox: "slows down"; the factor is an estimate)
+pub const PAD_CURSOR_SCROLL_ZONE: f32 = 32.0; // the edge of a ScrollingFrame where the virtual cursor scrolls it (GUI points, estimate)
+pub const PAD_CURSOR_SCROLL_SPEED: f32 = 400.0; // how fast it scrolls there (canvas points/s, estimate)
 pub const DEVICE_MENU_ROW: f32 = 17.5; // a dropdown row (measured: 26 screen px at 1.5x)
 pub const GUI_FONT_EM_PER_TEXT_SIZE: f32 = 1.04; // font em = TextSize × this / (line height per em): a line is TextSize tall; the 1.04 matches TextService widths ("START GAME" in Oswald 14/18/24/32 → 46/58/78/104 px in Studio)
 pub const GUI_LEGACY_TEXT_SCALE: f32 = 1.5; // Font.Legacy (Arimo) is drawn at TextSize x this: a default TextLabel (Legacy 8) in Studio 0.747 draws "row 1" 26 px wide, 8 px tall (checks/plugins/widgets/captures/studio-wleft.png), Arimo at TextSize 12; other sizes not measured
