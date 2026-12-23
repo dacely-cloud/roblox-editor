@@ -658,6 +658,75 @@ mod tests {
         sim.game.stop_play_now(&mut ());
     }
 
+    /// Ten ragdolls whose script lets their joints go limp and turns their CanCollide on again
+    /// every frame. They fall and lie, but win no energy (before, one in thirty was thrown, up to
+    /// 30 studs), and stay joined; both halves of local Play show the same. Energy counts as the
+    /// height that it would lift the rig.
+    #[test]
+    fn ragdolls_lie_where_they_fall() {
+        let measure = r#"
+            local out = {}
+            for i = 0, 9 do
+                local energy, mass, gap, speed = 0, 0, 0, 0
+                for _, v in workspace["Rag" .. i]:GetDescendants() do
+                    if (v:IsA("AnimationConstraint") or v:IsA("BallSocketConstraint")) and v.Attachment0 and v.Attachment1 then
+                        gap = math.max(gap, (v.Attachment0.WorldPosition - v.Attachment1.WorldPosition).Magnitude)
+                    elseif v:IsA("BasePart") then
+                        local u, s, k = v:GetVelocityAtPosition(v.Position), v.Size, v.Mass
+                        local w = v.CFrame:VectorToObjectSpace(v.AssemblyAngularVelocity)
+                        energy += k * (u:Dot(u) / 2 + workspace.Gravity * v.Position.Y)
+                        energy += k / 24 * (w.X^2 * (s.Y^2 + s.Z^2) + w.Y^2 * (s.X^2 + s.Z^2) + w.Z^2 * (s.X^2 + s.Y^2))
+                        mass += k
+                    end
+                end
+                local at = workspace["Rag" .. i].UpperTorso.Position
+                table.insert(out, string.format("%f %f %f %f %f", energy / mass / workspace.Gravity, gap, at.X, at.Y, at.Z))
+            end
+            error("[" .. table.concat(out, ";") .. "]", 0)"#;
+        let read = |sim: &mut Simulation, side: Side| -> Vec<[f32; 5]> {
+            let told = sim.game.run_luau(side, measure).unwrap();
+            let rigs = &told[told.find('[').unwrap() + 1..told.rfind(']').unwrap()];
+            let numbers = |rig: &str| rig.split(' ').map(|x| x.parse().unwrap()).collect::<Vec<f32>>().try_into().unwrap();
+            rigs.split(';').map(numbers).collect()
+        };
+        for halves in [true, false] {
+            let mut game = Game::new(None);
+            let place = include_bytes!("../../../../checks/nexa-preview/ragdolls.rbxl");
+            game.doc = Document::from_place_bytes(place, "ragdolls.rbxl".into()).unwrap();
+            game.start_play_joined();
+            game.play.as_mut().unwrap().map.dedicated_simulation = true;
+            let mut sim = Simulation::new(game);
+            let mut low = [f32::INFINITY; 10];
+            for f in 0..480 {
+                if halves {
+                    sim.step(Side::Server, STEP as f32);
+                    sim.render(STEP as f32);
+                    sim.step(Side::Client, STEP as f32);
+                } else {
+                    sim.game.play.as_mut().unwrap().preview.side = None;
+                    sim.game.frame_no += 1;
+                    sim.game.poll_assets();
+                    sim.game.step_play(STEP as f32, &mut (), &sim.keyboard, true);
+                }
+                // (the script pushes them after a second)
+                if f < 90 {
+                    continue;
+                }
+                let server = read(&mut sim, Side::Server);
+                for (i, (rig, low)) in server.iter().zip(&mut low).enumerate() {
+                    *low = low.min(rig[0]);
+                    assert!(rig[0] - *low < 0.2, "rig {i} won {} studs by frame {f}, halves {halves}", rig[0] - *low);
+                    assert!(rig[1] < 0.5, "rig {i} came apart by {} studs in frame {f}, halves {halves}", rig[1]);
+                }
+                for (i, (s, c)) in server.iter().zip(read(&mut sim, Side::Client)).enumerate() {
+                    let apart = Vec3::new(s[2] - c[2], s[3] - c[3], s[4] - c[4]).length();
+                    assert!(apart < 0.5, "rig {i}: the halves show it {apart} studs apart in frame {f}, halves {halves}");
+                }
+            }
+            sim.game.stop_play_now(&mut ());
+        }
+    }
+
     /// A slow screen (a phone, a busy computer) gives the client half long
     /// frames. The character stands on its feet through them and jumps.
     #[test]
