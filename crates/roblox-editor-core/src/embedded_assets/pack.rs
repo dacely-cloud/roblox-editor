@@ -6,9 +6,11 @@
 
 mod encoded;
 mod spill;
+mod studio;
 
 use encoded::{Encoded, Part};
 pub use spill::{write_place, Spill};
+pub use studio::{source_hashes, studio_copy, studio_file, StudioFile};
 use super::{base64_encode, block, number, stores, text, Block, LOADER_ATTRIBUTE, SCHEMA, SOUND_STORE, STORE};
 use rbx_dom_weak::{
     types::{Attributes, Ref, Variant},
@@ -71,6 +73,7 @@ impl SourceKind {
 }
 
 /// Where a source's bytes are. A file is read only when a worker takes it.
+#[derive(Clone)]
 pub enum Input {
     Bytes(Vec<u8>),
     /// An absolute path and the most bytes the file may have.
@@ -95,6 +98,7 @@ impl Input {
 }
 
 /// One asset to store.
+#[derive(Clone)]
 pub struct Source {
     pub id: u64,
     pub kind: SourceKind,
@@ -558,6 +562,8 @@ fn spill_kept(dom: &mut WeakDom, module: Ref, spill: &Spill) -> Result<(), Strin
 /// installs the loader scripts. With a `spill`, modules hold markers that
 /// [`write_place`] replaces with their text.
 pub fn pack(dom: &mut WeakDom, sources: Vec<Source>, options: &Options, spill: Option<&Spill>) -> Result<Report, String> {
+    let uploads = studio::uploads(dom);
+    studio::from_studio(dom);
     let old_stores = stores(dom);
     let skip: HashSet<Ref> = old_stores.iter().copied().collect();
     let uses = references(dom, &skip);
@@ -602,7 +608,12 @@ pub fn pack(dom: &mut WeakDom, sources: Vec<Source>, options: &Options, spill: O
         let parent = if source.kind == SourceKind::Sound { sound_store } else { store }.ok_or("no store")?;
         match built? {
             Some(b) => {
-                dom.insert(parent, b.module);
+                let module = dom.insert(parent, b.module);
+                let row = dom.get_by_ref_mut(module).ok_or("lost a built module")?;
+                let uploaded = text(row, "Sha256").and_then(|sha| uploads.get(&(source.id, sha.to_string()))).cloned();
+                if let (Some(id), Some(Variant::Attributes(a))) = (uploaded, row.properties.get_mut(&"Attributes".into())) {
+                    a.insert("UploadedId".into(), Variant::String(id));
+                }
                 report.assets.push(b.packed);
             }
             None => {
@@ -813,6 +824,46 @@ mod tests {
             assert!(crate::studio_vfs::read_uri(absent).is_none());
             assert!(crate::assets::content_blocking(absent).is_err());
         }
+    }
+
+    /// The copy for Studio refers to files, lists them once, holds no data and
+    /// no loader; a repack of it gives the full place again and keeps uploads.
+    #[test]
+    fn studio_copy_and_back() {
+        let sources = vec![
+            source(MESH, SourceKind::Mesh, mesh(2)),
+            source(IMAGE, SourceKind::Texture, png(64, 32)),
+            source(SOUND, SourceKind::Sound, wav()),
+        ];
+        let mut dom = place();
+        let scripts = service(&mut dom, "ServerScriptService");
+        let code = format!("local a = \"rbxassetid://{IMAGE}\" local b = {SOUND}");
+        dom.insert(scripts, InstanceBuilder::new("Script").with_property("Source", Variant::String(code.clone())));
+        pack(&mut dom, sources.clone(), &Options::default(), None).unwrap();
+        let files: Vec<StudioFile> = sources.iter().map(|s| studio_file(s).unwrap().unwrap()).collect();
+        assert_eq!(files[0].bytes, mesh(2));
+        assert_eq!(files[1].bytes, png(64, 32));
+        assert_eq!(studio_copy(&mut dom, &files), vec![SOUND.to_string()]);
+        assert!(entries(&dom).is_empty());
+        assert_eq!(dom.descendants().filter(|i| super::super::is_loader(i)).count(), 0);
+        let part = dom.descendants().find(|i| i.class == "MeshPart").unwrap();
+        let expected = format!("rbxasset://nexa/{}", files[0].name);
+        assert!(matches!(part.properties.get(&"MeshId".into()), Some(Variant::ContentId(c)) if c.as_str() == expected));
+        let script = dom.descendants().find(|i| i.class == "Script").unwrap();
+        assert!(matches!(script.properties.get(&"Source".into()), Some(Variant::String(s)) if s.contains(&files[1].name)));
+
+        let row = dom.descendants().find(|i| i.class == "Configuration" && i.name == MESH.to_string()).unwrap().referent();
+        if let Some(Variant::Attributes(a)) = dom.get_by_ref_mut(row).unwrap().properties.get_mut(&"Attributes".into()) {
+            a.insert("UploadedId".into(), Variant::String("123456".into()));
+        }
+        let report = pack(&mut dom, sources, &Options::default(), None).unwrap();
+        assert_eq!(report.missing, vec![ABSENT.to_string()]);
+        assert_eq!(entries(&dom).len(), 3);
+        assert_eq!(dom.descendants().filter(|i| i.class == "Configuration").count(), 0);
+        let script = dom.descendants().find(|i| i.class == "Script" && i.name != "NexaAssetLoader").unwrap();
+        assert!(matches!(script.properties.get(&"Source".into()), Some(Variant::String(s)) if *s == code));
+        let stored = entries(&dom).into_iter().find(|e| e.id == MESH).unwrap();
+        assert_eq!(text(stored.module, "UploadedId"), Some("123456"));
     }
 
     /// A repack with the same sources keeps every module and drops removed ones.
