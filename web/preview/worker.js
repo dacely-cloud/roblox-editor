@@ -313,6 +313,7 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
   let opening;
   // One act at a time, and the questions the simulation has not answered yet.
   let act, asked = 0;
+  const GAME_STEP_MAX = 1 / 15; // mech::MAX_FRAME_DT
   const questions = new Map();
   function receive({data}) {
     if (data.type === 'loaded') return loaded.resolve();
@@ -348,12 +349,14 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
     simulation.postMessage({type: 'control', id: asked, call, text});
     return JSON.parse(await question.promise);
   }
-  // Asks what to hold next and holds it, once per drawn frame.
+  // Asks what to hold next and holds it, once per drawn frame. A long frame moves the
+  // game by GAME_STEP_MAX at most, so the hand's waits count no more of it either:
+  // at a frame a second, two seconds of patience would be over before a jump rises.
   async function steer(time) {
     const current = act;
     if (!current?.ready || current.busy) return;
     current.busy = true;
-    const dt = current.time === undefined ? 0 : (time - current.time) / 1000;
+    const dt = current.time === undefined ? 0 : Math.min((time - current.time) / 1000, GAME_STEP_MAX);
     current.time = time;
     try {
       const hold = await control('step', {dt});
