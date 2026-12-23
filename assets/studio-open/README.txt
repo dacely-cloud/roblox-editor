@@ -1,5 +1,8 @@
 OPEN {name} IN ROBLOX STUDIO
 
+"Open in Roblox Studio" copies the files of this place into Roblox Studio's
+folder content\nexa on this computer and then opens the place.
+
 Windows
 1. Unpack the whole ZIP: right-click it and choose "Extract All".
 2. Double-click "Open in Roblox Studio". Windows may ask whether to run it,
