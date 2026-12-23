@@ -2125,11 +2125,11 @@ fn write_facs(lua: &Lua, face_controls: &[Ref], tracks_list: &[PoseTrack]) -> ml
     for key in keys {
         samples.clear();
         let sample = |t: &PoseTrack| {
-            Ok::<_, std::convert::Infallible>(t.seq.facs.get(&key).map(|keys| sample_float_keys(keys, t.time)))
+            Ok::<_, std::convert::Infallible>(t.seq.facs.get(&key).map(|keys| (sample_float_keys(keys, t.time), 1.0f32)))
         };
-        for (tr, value) in composed(tracks_list, |t| t.composition, sample, Composition::scalar) {
-            if let Ok(Some(v)) = value {
-                samples.push((tr.rank, v, tr.weight));
+        for (tr, value) in composed(tracks_list, |t| t.composition.as_ref(), sample, Composition::scalar) {
+            if let Ok(Some((v, share))) = value {
+                samples.push((tr.rank, v, tr.weight * share as f64));
             }
         }
         if let Some(v) = blend_scalar(&mut samples) {
@@ -2185,7 +2185,7 @@ struct NativePoseTrack<'a> {
     rank: i64,
     time: f64,
     retargeter: Option<&'a Retargeter>,
-    composition: Option<Composition>,
+    composition: Option<&'a Composition>,
 }
 
 // Each ordinary track occupies one slot. Binary graph operations consume
@@ -2194,18 +2194,22 @@ struct NativePoseTrack<'a> {
 #[inline]
 fn composed<'a, T, V, E>(
     tracks: &'a [T],
-    op: impl Fn(&T) -> Option<Composition>,
+    op: impl Fn(&'a T) -> Option<&'a Composition>,
     sample: impl Fn(&T) -> Result<Option<V>, E>,
-    mix: impl Fn(Composition, Option<V>, Option<V>) -> Option<V>,
+    mix: impl Fn(&Composition, Option<V>, Option<V>) -> Option<V>,
 ) -> impl Iterator<Item = (&'a T, Result<Option<V>, E>)> {
     fn branch<'a, T, V, E>(
         tracks: &mut std::slice::Iter<'a, T>,
-        op: &impl Fn(&T) -> Option<Composition>,
+        op: &impl Fn(&'a T) -> Option<&'a Composition>,
         sample: &impl Fn(&T) -> Result<Option<V>, E>,
-        mix: &impl Fn(Composition, Option<V>, Option<V>) -> Option<V>,
+        mix: &impl Fn(&Composition, Option<V>, Option<V>) -> Option<V>,
     ) -> Result<Option<V>, E> {
         let track = tracks.next().expect("compiled graph operand");
         match op(track) {
+            Some(c) if c.unary() => {
+                let input = branch(tracks, op, sample, mix)?;
+                Ok(mix(c, input, None))
+            }
             Some(c) if c.nested => {
                 let first = branch(tracks, op, sample, mix)?;
                 let second = branch(tracks, op, sample, mix)?;
@@ -2413,10 +2417,12 @@ fn evaluate_native_with(
                 let cf = binding.sample(name, track.keys).and_then(|k| sample_keys(k, track.time));
                 Ok::<_, std::convert::Infallible>(cf)
             })
+            .map(|cf| cf.map(|cf| (cf, 1.0)))
         };
-        for (track, value) in composed(tracks, |t| t.composition, sample, Composition::pose) {
-            if let Ok(Some(cf)) = value {
-                contributions.push((track.rank, cf, track.weight));
+        let mix = |op: &Composition, a, b| op.pose(joint.name.1, a, b);
+        for (track, value) in composed(tracks, |t| t.composition, sample, mix) {
+            if let Ok(Some((cf, share))) = value {
+                contributions.push((track.rank, cf, track.weight * share as f64));
             }
         }
         if let Some(cf) = blend(contributions, legacy) {
@@ -2821,7 +2827,7 @@ fn step_filtered(lua: &Lua, only_owner: Option<Ref>, dt: f64) -> mlua::Result<()
                 rank: t.rank,
                 time: t.time,
                 retargeter: t.retargeter.as_deref(),
-                composition: t.composition,
+                composition: t.composition.as_ref(),
             }));
             inputs.push((joints.as_slice(), start..native_tracks.len()));
         }
@@ -2880,7 +2886,7 @@ fn step_filtered(lua: &Lua, only_owner: Option<Ref>, dt: f64) -> mlua::Result<()
             }
             for joint in joints.iter() {
                 contributions.clear();
-                let sample = |track: &PoseTrack| -> mlua::Result<Option<Xform>> {
+                let sample = |track: &PoseTrack| -> mlua::Result<Option<(Xform, f32)>> {
                     let binding = joint.binding(track.retargeter.as_deref());
                     binding.evaluate(|name| {
                         if let Some(curves) = binding.sample(name, &track.seq.curves) {
@@ -2890,10 +2896,12 @@ fn step_filtered(lua: &Lua, only_owner: Option<Ref>, dt: f64) -> mlua::Result<()
                             Ok(binding.sample(name, &track.seq.keys).and_then(|keys| sample_keys(keys, track.time)))
                         }
                     })
+                    .map(|cf: Option<Xform>| cf.map(|cf| (cf, 1.0)))
                 };
-                for (track, value) in composed(track_slice, |t| t.composition, sample, Composition::pose) {
-                    if let Some(cf) = value? {
-                        contributions.push((track.rank, cf, track.weight));
+                let mix = |op: &Composition, a, b| op.pose(joint.name.1, a, b);
+                for (track, value) in composed(track_slice, |t| t.composition.as_ref(), sample, mix) {
+                    if let Some((cf, share)) = value? {
+                        contributions.push((track.rank, cf, track.weight * share as f64));
                     }
                 }
                 if let Some(cf) = blend(&mut contributions, legacy) {
@@ -3086,6 +3094,24 @@ pub(crate) fn graph_snapshot(lua: &Lua, r: Ref, id: &str, now: f64) -> GraphPara
         .unwrap_or_default()
 }
 
+/// The node states of a graph whose clips are all here, for its observers.
+pub(crate) fn graph_state(lua: &Lua, r: Ref) -> Option<Vec<u8>> {
+    let state = tracks(lua);
+    let graph = state.all.get(&r)?.graph.as_ref()?;
+    graph.pending_inputs().is_none().then(|| graph.encode_state())
+}
+
+/// The server's node states, for a mirrored copy whose clips are all here.
+/// One that is still loading takes the next packet.
+pub(crate) fn receive_graph_state(lua: &Lua, me: &Value, bytes: &[u8]) {
+    let Some(r) = me_ref(me) else { return };
+    let mut state = tracks(lua);
+    let Some(st) = state.all.get_mut(&r).filter(|st| st.mirrored) else { return };
+    if let Some(graph) = st.graph.as_mut().filter(|g| g.pending_inputs().is_none()) {
+        graph.reconcile(bytes);
+    }
+}
+
 /// Only mirrored tracks of the matching graph can consume these overrides.
 /// Defer the latest snapshot until the asset's authored keys are available.
 pub(crate) fn receive_graph(
@@ -3107,10 +3133,10 @@ pub(crate) fn receive_graph(
     };
     let Value::UserData(track) = me else { return Ok(()) };
     for (name, value) in snapshot.entries() {
-        if previous.and_then(|p| p.get(name)) == Some(*value) {
+        if previous.and_then(|p| p.get(name)).as_ref() == Some(value) {
             continue;
         }
-        if let Some(v) = value.with_default(&defaults.raw_get(name.as_str())?) {
+        if let Some(v) = value.with_default(lua, &defaults.raw_get(name.as_str())?) {
             mlua::ObjectLike::call_method::<()>(track, "SetParameter", (name.as_str(), v))?;
         }
     }
@@ -3447,6 +3473,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     let g = lua.globals();
     g.set("__rs_track_new", lua.create_function(new_track)?)?;
     g.set("__rs_anim_graph", lua.create_function(anim_graph::parameters)?)?;
+    g.set("__rs_anim_expression", lua.create_function(anim_graph::expression_parses)?)?;
     g.set("__rs_track_play", lua.create_function(play)?)?;
     g.set("__rs_track_stop", lua.create_function(stop)?)?;
     g.set("__rs_track_speed", lua.create_function(adjust_speed)?)?;

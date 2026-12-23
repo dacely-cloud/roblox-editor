@@ -63,7 +63,13 @@ struct Snap {
 #[derive(Default)]
 struct Published {
     slots: HashMap<Ref, Vec<Option<(Ref, Snap, Option<Ref>)>>>,
+    /// When the next node state of a graph may go out (Server Authority).
+    states: HashMap<Ref, f64>,
 }
+
+/// Node states of a graph per second under Server Authority. Roblox documents
+/// that they replicate, not how often: an estimate.
+const GRAPH_STATE_HZ: f64 = 10.0;
 
 /// Client side: the local track running each replicated slot, and the one
 /// copy of each (Animator, asset) the slots of that asset drive.
@@ -111,9 +117,9 @@ pub struct ClientTrackSnap {
 }
 
 pub fn is_slot_prop(name: &str) -> Option<usize> {
-    for p in ["AnimationId", "AnimTrackMetadata", "AnimTrackPlayState", "AnimTrackWeight", "AnimTrackGraph"] {
-        if let Some(n) = name.strip_prefix(p) {
-            return n.parse::<usize>().ok().filter(|i| *i < SLOTS);
+    for p in ["AnimationId", "AnimTrackMetadata", "AnimTrackPlayState", "AnimTrackWeight", "AnimTrackGraphState", "AnimTrackGraph"] {
+        if let Some(n) = name.strip_prefix(p).and_then(|n| n.parse::<usize>().ok()) {
+            return (n < SLOTS).then_some(n);
         }
     }
     None
@@ -202,7 +208,8 @@ pub fn publish(lua: &Lua) {
         lua.set_app_data(Published::default());
     }
     let Ok(mut w) = crate::runtime::world(lua) else { return };
-    let mut p = lua.app_data_mut::<Published>().expect("published slots");
+    let mut published = lua.app_data_mut::<Published>().expect("published slots");
+    let p = &mut *published;
     let mut by_owner: HashMap<Ref, Vec<&anim_tracks::TrackRep>> = HashMap::new();
     for r in &reps {
         if r.mirrored && r.origin_player.is_none() {
@@ -229,7 +236,7 @@ pub fn publish(lua: &Lua) {
                 .and_then(|a| roblox_editor_render::scene::content_string(w.d().prop(a, "AnimationId")))
                 .unwrap_or_default();
             let snap = Snap {
-                graph: if classic && t.playable_graph {
+                graph: if t.playable_graph {
                     anim_tracks::graph_snapshot(lua, t.track, &id, now)
                 } else {
                     GraphParams::default()
@@ -252,6 +259,21 @@ pub fn publish(lua: &Lua) {
         for u in unplaced {
             if let Some(i) = fresh.iter().position(|s| s.is_none()) {
                 fresh[i] = Some(u);
+            }
+        }
+        if !classic {
+            for (i, fresh) in fresh.iter().enumerate() {
+                let Some((track, snap, ..)) = fresh.as_ref().filter(|(_, s, ..)| s.playing) else { continue };
+                if p.states.get(track).is_some_and(|&at| now < at) {
+                    continue;
+                }
+                if let Some(state) = anim_tracks::graph_state(lua, *track) {
+                    p.states.insert(*track, now + 1.0 / GRAPH_STATE_HZ);
+                    let mut payload = (snap.id.len() as u32).to_le_bytes().to_vec();
+                    payload.extend_from_slice(snap.id.as_bytes());
+                    payload.extend_from_slice(&state);
+                    writes.push((owner, format!("AnimTrackGraphState{i}"), Variant::BinaryString(payload.into())));
+                }
             }
         }
         for i in 0..SLOTS {
@@ -310,7 +332,11 @@ pub fn publish(lua: &Lua) {
             p.slots.remove(&owner);
         }
     }
-    drop(p);
+    if !p.states.is_empty() {
+        let live: std::collections::HashSet<Ref> = reps.iter().map(|r| r.track).collect();
+        p.states.retain(|track, _| live.contains(track));
+    }
+    drop(published);
     for (owner, name, v) in origin_writes {
         let d = w.dm();
         if let Some(i) = d.dom.get_by_ref_mut(owner) {
@@ -413,7 +439,7 @@ pub fn sync(lua: &Lua, dirty: Vec<(Ref, usize)>) {
 }
 
 fn sync_slot(lua: &Lua, helper: &Function, animator: Ref, slot: usize) -> mlua::Result<()> {
-    let (snap, time) = {
+    let (snap, time, state) = {
         let w = crate::runtime::world(lua)?;
         let Some(i) = w.d().dom.get_by_ref(animator) else { return Ok(()) };
         let prop = |n: &str| i.properties.get(&ustr(&format!("{n}{slot}")));
@@ -425,7 +451,7 @@ fn sync_slot(lua: &Lua, helper: &Function, animator: Ref, slot: usize) -> mlua::
         let wt = bytes(prop("AnimTrackWeight"));
         let md = bytes(prop("AnimTrackMetadata"));
         let graph = match prop("AnimTrackGraph") {
-            Some(Variant::BinaryString(blob)) if !w.authority.server => {
+            Some(Variant::BinaryString(blob)) => {
                 serde_json::from_slice::<(String, GraphParams)>(blob.as_ref()).ok()
                     .filter(|(asset, _)| asset == &id).map(|(_, graph)| graph).unwrap_or_default()
             }
@@ -445,6 +471,7 @@ fn sync_slot(lua: &Lua, helper: &Function, animator: Ref, slot: usize) -> mlua::
                 plays: md.get(3).copied().unwrap_or(0),
             },
             f64_at(&ps, 0),
+            bytes(prop("AnimTrackGraphState")),
         )
     };
     let me = crate::runtime::inst_value(lua, animator)?;
@@ -548,6 +575,11 @@ fn sync_slot(lua: &Lua, helper: &Function, animator: Ref, slot: usize) -> mlua::
             }
         }
         (false, false) => {}
+    }
+    if let Some((id, state)) = state.split_first_chunk::<4>().and_then(|(n, rest)| rest.split_at_checked(u32::from_le_bytes(*n) as usize)) {
+        if id == snap.id.as_bytes() && snap.playing {
+            anim_tracks::receive_graph_state(lua, &track, state);
+        }
     }
     if let Some(mut m) = lua.app_data_mut::<Mirrored>() {
         m.slots.insert((animator, slot), (track, snap));

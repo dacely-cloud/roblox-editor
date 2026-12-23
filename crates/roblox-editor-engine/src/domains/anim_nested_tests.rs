@@ -146,8 +146,10 @@ local edge = wire(inner, "Additive", over)
 ow.Value = inner
 over:SetAttribute("Weight", 0)
 check() -- cycle in a hidden subtree
-edge.Value = node(kind.Blend1DNode)
+edge.Value = node(kind.InvalidNode)
 check()
+edge.Value = node(kind.Blend1DNode)
+check(1)
 edge.Value = base
 check(1) -- only the later reference to base is disconnected
 edge.Value = node(kind.ClipNode, sequence(2, nil, 0))
@@ -198,12 +200,16 @@ over:SetOrderedInputPinNames({"Over"})
 check(1) -- the direct connection wins and the speed path is empty
 over:SetOrderedInputPinNames({"Base", "Over", "Base"})
 check(1) -- last index wins
-over:SetOrderedInputPinNames({})
 bw.Value = base
 over.NodeType, ow.Name = kind.AddNode, "Additive"
-check(0.25) -- Additive precedes Base
-over:SetOrderedInputPinNames({"Base"})
+assert(table.concat(over:GetOrderedInputPinNames(), ",") == "Base,Additive") -- a new type resets the pins
 check(1)
+over:SetOrderedInputPinNames({"Additive", "Base"})
+check(0.25)
+over:SetOrderedInputPinNames({"Additive"})
+bw.Value = overlay
+check(0.25) -- Base is not in the list and never plays
+bw.Value = base
 over.NodeType, bw.Name, ow.Name = kind.SubtractNode, "A", "B"
 check(1)
 over:SetOrderedInputPinNames({"B", "A"})
@@ -260,6 +266,7 @@ advance = watch(t)
 t:Play(0)
 advance(0.25, "") -- a silent edge can still claim a node
 t:Stop(0)
+over:SetOrderedInputPinNames({"Over", "Base"})
 over:SetAttribute("Weight", 1)
 ow.Value = node(kind.ClipNode, base:GetAttribute("AnimationId"))
 t = load()

@@ -252,6 +252,8 @@ check()
 ow.Value = node(kind.OverNode)
 check(1) -- empty nested pose leaves the first input intact
 ow.Value = node(kind.MaskNode)
+check(1) -- a mask without a pose is empty as well
+ow.Value = node(kind.InvalidNode)
 check()
 ow.Value = root
 check()
@@ -512,11 +514,8 @@ for _, op in {kind.OverNode, kind.AddNode, kind.SubtractNode} do
     local t = load()
     local advance = watch(t)
     t:Play(0)
-    -- Unordered pins update lexically, so Additive precedes Base.
-    local function both(i)
-        if op == kind.AddNode then return "b"..i..",a"..i end
-        return "a"..i..",b"..i
-    end
+    -- Each type lists its pins with the base first.
+    local function both(i) return "a"..i..",b"..i end
     advance(0.25, if isOver then "a1" else both(1))
     t:SetParameter("Alpha", -0.5)
     advance(0.5, if isOver then "a2" else both(2))
@@ -848,8 +847,8 @@ local function check()
     t:Stop(0)
 end
 for _, text in {
-    "", "math", "return", "Flag", "Missing", "1; error('bad')", "0x1",
-    "return 1", "1e0", string.rep("9", 40), string.rep("1", 256)
+    "", "math", "return", "Flag", "Missing", "1; error('bad')", "Flag and", "x = 1",
+    "return", "math.noise(1)", "clamp(1, 0, 1)", "1 && 1", "1 / 0", string.rep("9", 40), string.rep("1", 256)
 } do
     src:SetAttribute("Expression", text)
     check()
@@ -909,6 +908,9 @@ near(fc.JawDrop, 0.25)
 
 #[path = "anim_nested_tests.rs"]
 mod nested;
+
+#[path = "anim_node_tests.rs"]
+mod node_kinds;
 
 #[path = "anim_state_machine_tests.rs"]
 mod state_machine;

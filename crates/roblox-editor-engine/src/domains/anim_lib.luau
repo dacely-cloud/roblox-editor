@@ -753,6 +753,14 @@ function TRACK.SetTargetInstance() error("AnimationTrack:SetTargetInstance is no
 -- Input pins are an ordered list (duplicates allowed); every call fires
 -- InputPinsChanged, even one that changed nothing.
 local pins = setmetatable({}, { __mode = "k" })
+-- The documented default pins of the node types with fixed inputs. The other
+-- types start with an empty list.
+local PINS = {
+    GraphOutput = {"Pose"}, SpeedNode = {"Pose"}, MaskNode = {"Pose"},
+    OverNode = {"Base", "Over"}, AddNode = {"Base", "Additive"}, SubtractNode = {"A", "B"},
+    OneShotNode = {"Base", "OneShot"},
+}
+local function default_pins(kind) return table.clone(PINS[kind.Name] or {}) end
 local function pin_list(self)
     if pins[self] then return pins[self] end
     local list = {}
@@ -760,6 +768,12 @@ local function pin_list(self)
     -- Studio 0.750 InputPinData. Limits apply when
     -- deserializing the property, not when editing pins in memory.
     local ok, data = pcall(function() return self.InputPinData end)
+    -- A file without the property leaves the list of the node's type.
+    if ok and data == "" then
+        list = default_pins(self.NodeType)
+        pins[self] = list
+        return list
+    end
     if not ok or type(data) ~= "string" or #data < 8 then return list end
     local version, count, pos = string.unpack("<I4I4", data)
     if version ~= 1 or count > 128 then return list end
@@ -1252,6 +1266,18 @@ local function props(self, class, key)
 end
 -- writes(self, class, key, value) → handled.
 local function writes(self, class, key, value)
+    if class == "AnimationNodeDefinition" then
+        -- A new type resets the pins; the engine stores the type itself.
+        local ok, kind = pcall(function()
+            return if typeof(value) == "EnumItem" then value
+                elseif type(value) == "number" then Enum.AnimationNodeType:FromValue(value)
+                else Enum.AnimationNodeType:FromName(value)
+        end)
+        if ok and kind and kind.EnumType == Enum.AnimationNodeType and kind ~= self.NodeType then
+            write_pins(self, default_pins(kind))
+        end
+        return false
+    end
     local w = WRITABLE[class]
     local ty = w and w[key]
     if not ty then return false end

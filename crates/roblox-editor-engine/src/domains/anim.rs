@@ -1687,7 +1687,7 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
             state(lua).dirty = true;
             Ok(false)
         }
-        ("RTAnimationTracker" | "AnimationStreamTrack", _) => {
+        ("RTAnimationTracker" | "AnimationStreamTrack", _) | ("AnimationNodeDefinition", "NodeType") => {
             let f: Function = lua.named_registry_value("rs_anim_writes")?;
             f.call((inst_value(lua, r)?, class, key, value.clone()))
         }

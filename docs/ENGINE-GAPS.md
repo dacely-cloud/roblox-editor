@@ -110,13 +110,14 @@ Device Simulator):
 
 ## Animation and editable assets
 
-[Animation graphs](../checks/parity/animation-graph.md) support direct
-ClipNode playback and nested Speed, Over, Add and Subtract operations.
-The first incoming connection to a shared pose node wins in saved pin
-order. Classic Play forwards track parameter changes to observers.
-Numeric inputs accept simple decimal constants and individual parameter
-references. State machines, general expressions and full graph state
-synchronization remain open. [Retargeting](../checks/retargeting/robust.md)
+Animation graphs play every node of
+`Enum.AnimationNodeType`, parameters, expressions and state machines, and
+follow parameters or the server's state on other clients. Numbers that Roblox
+leaves open are marked as estimates in MECHANICS.md. Open until Studio is
+compared: how a saved Trigger parameter is stored, where a state machine's
+transitions sit in an asset of the graph editor, InertialBlend and DeadBlend,
+the canvas positions of nodes, and root motion of a blend, which follows its
+heaviest input. [Retargeting](../checks/retargeting/robust.md)
 handles described joints and merges selected source rotations. The
 separate limb IK pass and precise per-channel weights are still open.
 The [legacy blending option](../checks/parity/animation-blending.md) has
