@@ -60,6 +60,9 @@ pub struct PostFxParams {
     pub cc_contrast: f32,
     pub cc_saturation: f32,
     pub cc_tint: [f32; 3],
+    /// Token of `ColorCorrectionEffect.ColorLutContent` (`0` = none) and `ColorLutIntensity`.
+    pub lut_token: u32,
+    pub lut_intensity: f32,
     /// `SunRaysEffect` (summed Intensity, max Spread) + precomputed sun/camera terms.
     pub sun_rays_enabled: bool,
     pub sun_rays_intensity: f32,
@@ -99,6 +102,8 @@ impl Default for PostFxParams {
             cc_contrast: 0.0,
             cc_saturation: 0.0,
             cc_tint: [1.0; 3],
+            lut_token: 0,
+            lut_intensity: 0.0,
             sun_rays_enabled: false,
             sun_rays_intensity: 0.0,
             sun_rays_spread: 0.1,
@@ -419,6 +424,7 @@ pub struct PostFx {
     pl_depth_1x: wgpu::PipelineLayout,
     pl_depth_ms: wgpu::PipelineLayout,
     black_view: wgpu::TextureView,
+    lut_view: Option<wgpu::TextureView>,
     noise_view: wgpu::TextureView,
     // Non-depth pipelines
     bloom_extract: wgpu::RenderPipeline,
@@ -526,17 +532,18 @@ impl PostFx {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
-
-        let uniform_bg = Self::create_uniform_bg(
-            device,
-            &uniform_layout,
-            &ubo,
-            &samp_lin,
-            &samp_near,
-            &samp_repeat_near,
-        );
 
         let tex_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
             binding,
@@ -624,6 +631,15 @@ impl PostFx {
             },
         );
         let black_view = black_tex.create_view(&Default::default());
+        let uniform_bg = Self::create_uniform_bg(
+            device,
+            &uniform_layout,
+            &ubo,
+            &samp_lin,
+            &samp_near,
+            &samp_repeat_near,
+            &black_view,
+        );
 
         let noise_bytes = studio_sun_rays_noise();
         let noise_tex = device.create_texture(&wgpu::TextureDescriptor {
@@ -771,6 +787,7 @@ impl PostFx {
             pl_depth_1x,
             pl_depth_ms,
             black_view,
+            lut_view: None,
             noise_view,
             bloom_extract,
             bloom_down,
@@ -804,6 +821,7 @@ impl PostFx {
         samp_lin: &wgpu::Sampler,
         samp_near: &wgpu::Sampler,
         samp_repeat_near: &wgpu::Sampler,
+        lut: &wgpu::TextureView,
     ) -> wgpu::BindGroup {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("postfx uniform"),
@@ -831,6 +849,10 @@ impl PostFx {
                     binding: 3,
                     resource: wgpu::BindingResource::Sampler(samp_repeat_near),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(lut),
+                },
             ],
         })
     }
@@ -853,6 +875,10 @@ impl PostFx {
         old.destroy();
         #[cfg(not(target_arch = "wasm32"))]
         drop(old);
+        self.bind_uniforms(device);
+    }
+
+    fn bind_uniforms(&mut self, device: &wgpu::Device) {
         self.uniform_bg = Self::create_uniform_bg(
             device,
             &self.uniform_layout,
@@ -860,7 +886,18 @@ impl PostFx {
             &self.samp_lin,
             &self.samp_near,
             &self.samp_repeat_near,
+            self.lut_view.as_ref().unwrap_or(&self.black_view),
         );
+    }
+
+    /// The 1024×32 colour lookup texture of the image process pass.
+    pub fn set_lut(&mut self, device: &wgpu::Device, view: Option<wgpu::TextureView>) {
+        self.lut_view = view;
+        self.bind_uniforms(device);
+    }
+
+    fn lut_weight(&self, params: &PostFxParams) -> f32 {
+        if self.lut_view.is_some() && params.lut_token != 0 { params.lut_intensity } else { 0.0 }
     }
 
     /// Drops resolution-dependent post-FX targets (e.g. before a 1× fallback
@@ -1418,7 +1455,7 @@ impl PostFx {
                     sun0: [0.0; 4],
                     sun1: [0.0; 4],
                     sun2: [0.0; 4],
-                    sun3: [params.inv_proj_xy[0], params.inv_proj_xy[1], 0.0, 0.0],
+                    sun3: [params.inv_proj_xy[0], params.inv_proj_xy[1], self.lut_weight(params), 0.0],
                     extra: [0.0; 4],
                 };
                 queue.write_buffer(&self.ubo, 0, bytemuck::bytes_of(&u));
@@ -1528,7 +1565,7 @@ impl PostFx {
             ],
             sun1: [sr_cb_intensity, sr_g, sr_g * sr_g, params.sun_view[2]],
             sun2: [sr_color[0], sr_color[1], sr_color[2], sr_ray_m as f32],
-            sun3: [params.inv_proj_xy[0], params.inv_proj_xy[1], 0.0, 0.0],
+            sun3: [params.inv_proj_xy[0], params.inv_proj_xy[1], self.lut_weight(params), 0.0],
             extra: [0.0; 4],
         };
 

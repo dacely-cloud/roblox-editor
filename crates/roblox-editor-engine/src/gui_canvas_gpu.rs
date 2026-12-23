@@ -200,6 +200,7 @@ pub(crate) struct GpuCanvasTarget {
 impl Drop for GpuCanvasTarget {
     fn drop(&mut self) {
         self.renderer.write().free_texture(&self.tex_id);
+        roblox_editor_render::world_gui::unregister_native(self.tex_id);
     }
 }
 
@@ -232,6 +233,7 @@ impl GpuCanvasTarget {
             &view,
             wgpu::FilterMode::Linear,
         );
+        roblox_editor_render::world_gui::register_native(tex_id, texture.clone());
         let job = Arc::new(GpuCanvasJob {
             tex_id,
             view: roblox_editor_render::OwnThread::new(view.clone()),
@@ -275,6 +277,7 @@ impl GpuCanvasTarget {
 
     /// Shows an emitter's layered particles, `rect` of the screen.
     pub(crate) fn show_layered(&mut self, rect: egui::Rect, quads: LayeredQuads) {
+        roblox_editor_render::world_gui::native_changed(self.tex_id);
         self.job = Arc::new(GpuCanvasJob {
             tex_id: self.tex_id,
             view: roblox_editor_render::OwnThread::new(self.view.clone()),

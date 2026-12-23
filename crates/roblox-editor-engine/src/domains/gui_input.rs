@@ -1369,32 +1369,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     // replacing full-tree Lua game:GetDescendants() scans at Play startup.
     g.set(
         "find_classes",
-        lua.create_function(|lua, classes: Vec<String>| {
-            let found = {
-                let w = world(lua)?;
-                let d = w.d();
-                let mut out = Vec::new();
-                let mut stack = vec![d.dom.root_ref()];
-                while let Some(r) = stack.pop() {
-                    let Some(inst) = d.dom.get_by_ref(r) else { continue };
-                    if inst.class == "CorePackages" {
-                        continue;
-                    }
-                    if classes.iter().any(|c| roblox_editor_core::doc::is_a(&inst.class, c)) {
-                        out.push(r);
-                    }
-                    for &child in inst.children().iter().rev() {
-                        stack.push(child);
-                    }
-                }
-                out
-            };
-            let t = lua.create_table_with_capacity(found.len(), 0)?;
-            for (i, r) in found.into_iter().enumerate() {
-                t.raw_set(i + 1, inst_value(lua, r)?)?;
-            }
-            Ok(t)
-        })?,
+        lua.create_function(find_classes)?,
     )?;
     g.set(
         "profile_step",
@@ -3524,6 +3499,35 @@ fn style_format_g6(v: f64) -> String {
     } else {
         s.to_string()
     }
+}
+
+/// The DataModel's instances of `classes` (IsA), in tree order, CorePackages
+/// (tens of thousands of ModuleScripts) left out.
+pub(crate) fn find_classes(lua: &Lua, classes: Vec<String>) -> mlua::Result<Table> {
+    let found = {
+        let w = world(lua)?;
+        let d = w.d();
+        let mut out = Vec::new();
+        let mut stack = vec![d.dom.root_ref()];
+        while let Some(r) = stack.pop() {
+            let Some(inst) = d.dom.get_by_ref(r) else { continue };
+            if inst.class == "CorePackages" {
+                continue;
+            }
+            if classes.iter().any(|c| roblox_editor_core::doc::is_a(&inst.class, c)) {
+                out.push(r);
+            }
+            for &child in inst.children().iter().rev() {
+                stack.push(child);
+            }
+        }
+        out
+    };
+    let t = lua.create_table_with_capacity(found.len(), 0)?;
+    for (i, r) in found.into_iter().enumerate() {
+        t.raw_set(i + 1, inst_value(lua, r)?)?;
+    }
+    Ok(t)
 }
 
 #[cfg(test)]

@@ -258,6 +258,11 @@ pub fn run<A: eframe::App>(
     let period = Duration::from_secs_f64(1.0 / hz);
     let mut next = Instant::now();
     let mut events: Vec<egui::Event> = vec![egui::Event::WindowFocused(true)];
+    // A world's SurfaceGuis show what the frame before painted (particle
+    // layers, canvases). Frames nobody looks at are not painted, so a shot
+    // after one waits for the next frame.
+    let mut painted = false;
+    let mut waiting = Vec::new();
     loop {
         let fraction = f32::from_bits(REQUESTED_SCALE.swap(0, Ordering::Relaxed));
         if fraction > 0.0 && !recording {
@@ -330,15 +335,21 @@ pub fn run<A: eframe::App>(
         // there is nothing to apply it to without one)
         let mut textures_delta = std::mem::take(&mut out.textures_delta);
         let mut close = false;
-        let mut shots = Vec::new();
+        let mut asked = Vec::new();
         for (_, v) in out.viewport_output.iter() {
             for c in &v.commands {
                 match c {
                     egui::ViewportCommand::Close => close = true,
-                    egui::ViewportCommand::Screenshot(data) => shots.push(data.clone()),
+                    egui::ViewportCommand::Screenshot(data) => asked.push(data.clone()),
                     _ => {}
                 }
             }
+        }
+        let mut shots = std::mem::take(&mut waiting);
+        if painted || close || rs.is_none() {
+            shots.append(&mut asked);
+        } else {
+            waiting = asked;
         }
         let ppp = out.pixels_per_point;
         let mut video_error = film.as_ref().and_then(film::Film::failure);
@@ -355,7 +366,8 @@ pub fn run<A: eframe::App>(
             }
             // Keep the game, VFX and texture updates running at Play speed.
             // Only compose the final UI texture when a consumer needs it.
-            if (video.is_none() && !roblox_editor_core::offline::enabled()) || capture || !shots.is_empty() {
+            painted = (video.is_none() && !roblox_editor_core::offline::enabled()) || capture || !shots.is_empty() || !waiting.is_empty();
+            if painted {
                 let jobs = ctx.tessellate(out.shapes, ppp);
                 let screen = egui_wgpu::ScreenDescriptor { size_in_pixels: size, pixels_per_point: ppp };
                 let mut enc = rs.device.create_command_encoder(&Default::default());

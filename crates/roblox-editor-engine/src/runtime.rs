@@ -8489,7 +8489,7 @@ fn newindex_routed(
                 "Unable to assign property ClassName. Property is read only",
             ))
         }
-        "OnInvoke" | "OnServerInvoke" | "OnClientInvoke" => {
+        "OnInvoke" | "OnServerInvoke" | "OnClientInvoke" | "OnClose" => {
             return set_callback(lua, r, key, value)
         }
         // Script.Enabled is Disabled turned round: places save Disabled, and
@@ -8887,7 +8887,7 @@ fn newindex_routed(
     if !info.acts {
         crate::lua_bridge::plain_write(lua, class, canon);
     }
-    if info.no_effect && world(lua)?.d().prop_key(r, info.canon).as_ref() != Some(&v) {
+    if info.no_effect && !no_effect::is_default(class, canon, &v) {
         no_effect::tell(lua, class, canon, no_effect::Silent::Property);
     }
     // Studio's own setters clamp these (mech::setter_clamp, with addresses).
@@ -12014,6 +12014,10 @@ end
 local loaded_by, loading_by = {}, {}
 local starting = {}
 local asset_modules, asset_loading = {}, {}
+-- A generator module whose source changed runs again (domains/procedural.rs).
+function __rs_forget_module(m)
+    for _, loaded in loaded_by do loaded[m] = nil end
+end
 local NIL_RESULT = newproxy(false) -- a module that returned nil, cached
 local FAILED = newproxy(false) -- a module whose code raised
 local BAD_RET = newproxy(false) -- a module that did not return exactly one value
@@ -12060,8 +12064,15 @@ local function require_path(path, ctx)
             local first = rest:match("^([^/\\]+)") or rest
             local pl = game:FindFirstChild("PlatformLibraries") or game:FindService("PlatformLibraries")
             local rbx = pl and pl:FindFirstChild("rbx")
+            local me = game:GetService("Players").LocalPlayer
+            local scripts = me and me:FindFirstChildOfClass("PlayerScripts")
+            if scripts and not scripts:FindFirstChild(first) then scripts = game:GetService("StarterPlayer") end
             if rbx and rbx:FindFirstChild(first) then
                 node = rbx
+            -- (release notes 735: with PlayerScriptsUseInputActionSystem)
+            elseif first == "PlayerModule" and scripts and scripts:FindFirstChild(first)
+                and __rs_input_action_scripts() then
+                node = scripts
             else
                 error("Unsupported rbx library '" .. first .. "'", 0)
             end
@@ -14340,6 +14351,8 @@ impl Runtime {
             }
         })?;
         lua.globals().set("__rs_resolve_alias", rs_resolve_alias)?;
+        let input_action_scripts = lua.create_function(|lua, ()| Ok(roblox_editor_core::default_scripts::input_action_system_on(world(lua)?.d())))?;
+        lua.globals().set("__rs_input_action_scripts", input_action_scripts)?;
         // print and warn convert their arguments through a C function
         // carrying their own name, so a __tostring sees them one level up
         // (REE engine_functions "levels print @ 390 __tostring / [C] -1 print").
@@ -18295,6 +18308,17 @@ pub fn begin_close(lua: &Lua, reason: &str) -> mlua::Result<()> {
         w.closing = true;
         std::mem::take(&mut w.close_callbacks)
     };
+    // (deprecated: one callback, called without a reason)
+    let on_close = {
+        let game = world(lua)?.d().dom.root_ref();
+        cache(lua)?.callbacks.get(&(game, "OnClose".to_string())).cloned()
+    };
+    if let Some((f, ident, _)) = on_close {
+        let th = domains::assets_cloud::scene::create_thread(lua, f)?;
+        security::set(&th, ident);
+        world(lua)?.close_threads.push(th.clone());
+        resume(lua, &th, vec![]);
+    }
     let reason: Value = lua
         .load(format!("return Enum.CloseReason.{reason}"))
         .set_name("=roblox_editor.close")
@@ -25467,7 +25491,11 @@ mod weld_offset_tests {
                     task.wait(0.25)
                     print('close saved')
                     print('rebind', pcall(game.BindToClose, game, function() end))
-                end)"
+                end)
+                game.OnClose = function(...)
+                    task.wait(0.1)
+                    print('old close', select('#', ...))
+                end"
                 .to_string(),
             ),
         );
@@ -25488,6 +25516,7 @@ mod weld_offset_tests {
         let has = |p: &str| out.iter().any(|l| l.starts_with(p));
         assert!(has("close begins Enum.CloseReason.DeveloperShutdown"), "{out:?}");
         assert!(has("close saved"), "{out:?}");
+        assert!(has("old close 0"), "{out:?}");
         assert!(has("rebind false BindToClose failed because the model is already being closed."), "{out:?}");
     }
 

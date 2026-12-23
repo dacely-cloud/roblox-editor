@@ -32,10 +32,22 @@ pub const VOXEL_STUDS: f32 = 4.0;
 /// carries tint × strength (Studio).
 pub const CRACKED_LAVA_EMISSIVE: f32 = 2.0;
 
-/// A terrain palette entry's emissive strength (tint white), in the free
-/// `.w` of its parameter row 1 (the shader reads it there).
-pub fn set_emissive(params: &mut [[f32; 4]], entry: usize, material: u8) {
-    params[entry + 1][3] = if material == 15 { CRACKED_LAVA_EMISSIVE } else { 0.0 };
+/// The random offset of a terrain override with MaterialPattern Organic, whose
+/// pattern "has less repetition": that of the built-in 2022 Sand, 1 / 3.793
+/// (an estimate; Roblox publishes no number).
+pub const ORGANIC_DETILING: f32 = 1.0 / 3.793;
+
+/// A terrain palette entry's emissive strength in the free `.w` of its
+/// parameter row 1, and its tint in that of row 3: 1 where a decoration blade
+/// takes that row's colour, plus 2 × the tint's bytes inverted, so that white
+/// is nothing (the shader's terrain_glow). `own`: an override's strength and
+/// sRGB tint.
+pub fn set_emissive(params: &mut [[f32; 4]], entry: usize, material: u8, own: Option<(f32, [u8; 3])>) {
+    let (strength, tint) = own.unwrap_or((if material == 15 { CRACKED_LAVA_EMISSIVE } else { 0.0 }, [255; 3]));
+    params[entry + 1][3] = strength;
+    // Seven bits a channel: a float holds 24 bits exactly.
+    let [r, g, b] = tint.map(|c| u32::from((255 - c) >> 1));
+    params[entry + 3][3] += (2 * (r << 14 | g << 7 | b)) as f32;
 }
 
 /// One texture of a material (a face variant).
@@ -53,6 +65,9 @@ pub struct Tex {
     pub blend_min: f32,
     pub blend_max: f32,
     pub blend_scale: f32,
+    /// An override's EmissiveStrength and EmissiveTint (sRGB); a built-in
+    /// material has [`set_emissive`]'s.
+    pub glow: (f32, [u8; 3]),
 }
 
 #[derive(Clone, Debug, Default)]
@@ -97,6 +112,7 @@ fn tex(v: &Value) -> Option<Tex> {
         blend_min: bf("min", 0.0),
         blend_max: bf("max", 1.0),
         blend_scale: bf("scale", 0.1),
+        ..Default::default()
     })
 }
 
@@ -291,8 +307,8 @@ mod tests {
     #[test]
     fn cracked_lava_alone_glows() {
         let mut p = vec![[0.0f32; 4]; 8];
-        set_emissive(&mut p, 0, 15);
-        set_emissive(&mut p, 4, 2);
+        set_emissive(&mut p, 0, 15, None);
+        set_emissive(&mut p, 4, 2, None);
         assert_eq!(p[1][3], 2.0);
         assert_eq!(p[5][3], 0.0);
     }
@@ -362,6 +378,8 @@ pub fn palette_generation(doc: &crate::doc::Document, packs: u64) -> u64 {
         for (face, tex) in terrain_overrides(doc, m, crate::doc::use_2022_materials(doc)).iter().enumerate() {
             if let Some(tex) = tex {
                 (m, face).hash(&mut h); tex.pack.hash(&mut h); tex.tiling.to_bits().hash(&mut h);
+                tex.detiling.to_bits().hash(&mut h);
+                (tex.glow.0.to_bits(), tex.glow.1).hash(&mut h);
             }
         }
     }
@@ -479,9 +497,17 @@ fn override_tex(doc: &crate::doc::Document, v: rbx_dom_weak::types::Ref) -> Opti
         Some(pack) => pack,
         None => crate::texture_pack::register_terrain_variant(crate::texture_pack::Pack {
             color: Some(id("ColorMap")?), normal: id("NormalMap"), roughness: id("RoughnessMap"),
-            metalness: id("MetalnessMap"), tiling: 1.0, ..Default::default() }),
+            metalness: id("MetalnessMap"), emissive: id("EmissiveMask"), tiling: 1.0, ..Default::default() }),
     };
-    Some(Tex { pack, tiling: 1.0 / studs.max(0.01), blend_max: 1.0, blend_scale: 0.1, ..Default::default() })
+    let organic = matches!(doc.prop(v, "MaterialPattern"), Some(Variant::Enum(e)) if e.to_u32() == 1);
+    let strength = match doc.prop(v, "EmissiveStrength") { Some(Variant::Float32(s)) => s.clamp(0.0, 65504.0), _ => 1.0 };
+    let tint = match doc.prop(v, "EmissiveTint") {
+        Some(Variant::Color3(c)) => [c.r, c.g, c.b].map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8),
+        Some(Variant::Color3uint8(c)) => [c.r, c.g, c.b],
+        _ => [255; 3],
+    };
+    Some(Tex { pack, tiling: 1.0 / studs.max(0.01), detiling: if organic { ORGANIC_DETILING } else { 0.0 },
+        blend_max: 1.0, blend_scale: 0.1, glow: (strength, tint), ..Default::default() })
 }
 
 /// Filters a binary Roblox place file (`<roblox!`) down to a tiny valid `.rbxl`
@@ -764,6 +790,38 @@ mod override_tests {
         let mut params = vec![[0.0f32; 4]; 4];
         set_override_tint(&mut params, 0, 4, false, terrain_overrides(&doc, 4, false)[0].is_some(), [127, 102, 63]);
         assert_eq!(params[2][3], 0.0);
+    }
+
+    /// MaterialPattern, EmissiveStrength and EmissiveTint of an override.
+    #[test]
+    fn an_override_has_its_own_pattern_and_glow() {
+        let mut doc = crate::doc::Document::empty();
+        let ms = doc.dom.insert(doc.dom.root_ref(), InstanceBuilder::new("MaterialService")
+            .with_property("ConcreteName", "Mine"));
+        let v = doc.dom.insert(ms, InstanceBuilder::new("MaterialVariant").with_name("Mine")
+            .with_property("BaseMaterial", Variant::Enum(Enum::from_u32(816)))
+            .with_property("ColorMap", "rbxassetid://11")
+            .with_property("EmissiveMaskContent", Variant::Content(rbx_dom_weak::types::Content::from_uri("rbxassetid://12"))));
+        let tex = |doc: &crate::doc::Document| terrain_overrides(doc, 4, false)[0].clone().unwrap();
+        let plain = tex(&doc);
+        assert_eq!((plain.detiling, plain.glow), (0.0, (1.0, [255; 3])));
+        let mut last = palette_generation(&doc, 0);
+        for (name, value) in [("MaterialPattern", Variant::Enum(Enum::from_u32(1))), ("EmissiveStrength", Variant::Float32(3.0)),
+            ("EmissiveTint", Variant::Color3(rbx_dom_weak::types::Color3::new(1.0, 0.0, 0.0)))] {
+            doc.set_prop_live(v, rbx_dom_weak::ustr(name), value);
+            let now = palette_generation(&doc, 0);
+            assert_ne!(now, last, "{name}");
+            last = now;
+        }
+        let own = tex(&doc);
+        assert_eq!((own.detiling, own.glow), (ORGANIC_DETILING, (3.0, [255, 0, 0])));
+        let mut p = vec![[0.0f32; 4]; 4];
+        p[3][3] = 1.0;
+        set_emissive(&mut p, 0, 4, Some(own.glow));
+        assert_eq!(p[1][3], 3.0);
+        // The shader's reading: the low bit is the blades', then b, g, r.
+        let w = p[3][3] as u32;
+        assert_eq!([w & 1, (w >> 1) & 127, (w >> 8) & 127, (w >> 15) & 127], [1, 127, 127, 0]);
     }
 
     /// TerrainDetail reference: it "overrides the terrain appearance of a

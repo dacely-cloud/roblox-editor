@@ -171,6 +171,9 @@ struct Track {
     /// SoundService:PlayLocalSound's copy: plays, but the Sound's own state
     /// (Playing, TimePosition, Ended) is not touched.
     detached: bool,
+    /// The server's clock for a Sound whose client plays its own copy or has
+    /// stopped it: nobody hears it.
+    unheard: bool,
     /// Started via Resume() / Playing = true: start from the current
     /// TimePosition rather than resetting to the explicitly set TimePosition.
     resume: bool,
@@ -1634,7 +1637,10 @@ impl Game {
             }
         };
         let client_count = self.play.as_ref().map_or(0, |s| s.client_count);
-        self.tell_sounds(side, &reqs.sounds, &reqs.sound_seeks);
+        let own = side == Side::Client && self.client_sounds_stay();
+        if !own {
+            self.tell_sounds(side, &reqs.sounds, &reqs.sound_seeks);
+        }
         for (r, cmd) in reqs.sounds {
             if cmd == SoundCmd::PlayLocal {
                 // The client's own instance only (its copy of a server Sound
@@ -1642,19 +1648,32 @@ impl Game {
                 self.sound_command(None, Some(r), cmd);
                 continue;
             }
-            if side == Side::Server && client_count > 1 {
-                for idx in 0..client_count {
-                    self.swap_client(idx);
-                    let client = self.client_of(r);
-                    self.sound_command_inner(Some(r), client, cmd, idx == 0);
+            // The server's reaches every client, and so does a client's own
+            // where the place lets it.
+            let shared = match side {
+                Side::Server => Some(r),
+                Side::Client if own => None,
+                Side::Client => self.server_of(r),
+            };
+            match shared {
+                Some(r) if client_count > 1 => {
+                    for idx in 0..client_count {
+                        self.swap_client(idx);
+                        self.end_own_sound(r);
+                        let client = self.client_of(r);
+                        self.sound_command_inner(Some(r), client, cmd, idx == 0);
+                    }
+                    self.swap_client(prev_active);
                 }
-                self.swap_client(prev_active);
-            } else {
-                let (server, client) = match side {
-                    Side::Server => (Some(r), self.client_of(r)),
-                    Side::Client => (self.server_of(r), Some(r)),
-                };
-                self.sound_command_inner(server, client, cmd, side == Side::Server || client_count <= 1);
+                Some(r) => {
+                    self.end_own_sound(r);
+                    let client = self.client_of(r);
+                    self.sound_command(Some(r), client, cmd);
+                }
+                None => {
+                    self.leave_shared_sound(r);
+                    self.sound_command(None, Some(r), cmd);
+                }
             }
         }
         if !reqs.removed_sounds.is_empty() {
@@ -1671,7 +1690,16 @@ impl Game {
             }
         }
         for (r, t) in reqs.sound_seeks {
-            if side == Side::Server && client_count > 1 {
+            if own {
+                if self.leave_shared_sound(r) {
+                    self.set_sound_info(None, Some(r), |inp, r| {
+                        inp.sound_pos.insert(r, t);
+                    });
+                    self.sound_command(None, Some(r), SoundCmd::Resume);
+                } else {
+                    self.seek_sound(None, Some(r), t);
+                }
+            } else if side == Side::Server && client_count > 1 {
                 for idx in 0..client_count {
                     self.swap_client(idx);
                     let client = self.client_of(r);
@@ -3058,6 +3086,45 @@ impl Game {
         (self.cam.pos, self.cam.right())
     }
 
+    /// SoundService.RespectFilteringEnabled: what a client plays, stops or
+    /// seeks stays on that client (create.roblox.com/docs/reference/engine/
+    /// classes/SoundService#RespectFilteringEnabled). Off, the server and with
+    /// it every other client follow.
+    pub(super) fn client_sounds_stay(&self) -> bool {
+        self.doc
+            .find_child(self.doc.dom.root_ref(), "SoundService")
+            .is_none_or(|s| !matches!(self.doc.prop(s, "RespectFilteringEnabled"), Some(Variant::Bool(false))))
+    }
+
+    /// The active client takes its copy of a server's Sound for itself: the
+    /// voice it shares with the server goes on as the server's clock alone.
+    /// True when there was one.
+    fn leave_shared_sound(&mut self, client: Ref) -> bool {
+        let Some(server) = self.server_of(client) else { return false };
+        let Some(t) = self.play.as_mut().and_then(|s| s.game.tracks.get_mut(&sound_key(server))) else { return false };
+        if t.unheard {
+            return false;
+        }
+        t.unheard = true;
+        t.client = None;
+        true
+    }
+
+    /// The server's order for a Sound replaces what the active client had
+    /// made of its copy.
+    fn end_own_sound(&mut self, server: Ref) {
+        let Some(key) = self.client_of(server).map(sound_key) else { return };
+        let Some(s) = self.play.as_mut() else { return };
+        if let Some(t) = s.game.tracks.get_mut(&sound_key(server)) {
+            t.unheard = false;
+        }
+        if s.game.tracks.remove(&key).is_some() {
+            if let Some(a) = s.game.audio.as_mut() {
+                a.stop(key);
+            }
+        }
+    }
+
     fn sound_command(&mut self, server: Option<Ref>, client: Option<Ref>, cmd: SoundCmd) {
         self.sound_command_inner(server, client, cmd, true);
     }
@@ -3083,7 +3150,7 @@ impl Game {
             key ^= s.game.local_plays.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
             s.game.tracks.insert(
                 key,
-                Track { server, client, pending: None, id: None, detached: true, resume: false },
+                Track { server, client, pending: None, id: None, detached: true, unheard: false, resume: false },
             );
             self.start_sound(key);
             return;
@@ -3097,6 +3164,7 @@ impl Game {
                     pending: None,
                     id: None,
                     detached: false,
+                    unheard: false,
                     resume: cmd == SoundCmd::Resume,
                 });
                 t.server = t.server.or(server);
@@ -3190,9 +3258,31 @@ impl Game {
         }
     }
 
+    /// A guest's order for a server's Sound, where the place lets it reach
+    /// the server: the server and the other clients follow.
+    pub(super) fn guest_sound(&mut self, sound: Ref, order: Transport) {
+        let Some(s) = self.play.as_mut() else { return };
+        for slot in s.client_slots.iter_mut().flatten() {
+            if slot.side.as_ref().is_some_and(SideState::is_replica) {
+                slot.game.sound_orders.push((sound, order));
+            }
+        }
+        let (count, active) = (s.client_count, s.active_client);
+        for idx in 0..count.max(1) {
+            if count > 1 {
+                self.swap_client(idx);
+            }
+            self.transport_sound(sound, order);
+        }
+        if count > 1 {
+            self.swap_client(active);
+        }
+    }
+
     /// Runs what `tell_sounds` told of here. `sound`: the server's here, or
     /// what this guest has of it.
     pub(super) fn transport_sound(&mut self, sound: Ref, order: Transport) {
+        self.end_own_sound(sound);
         let client = self.client_of(sound);
         match order {
             Transport::Run(cmd, at) => {
@@ -3356,7 +3446,7 @@ impl Game {
                     }
                     None => false,
                 };
-                if simulated && !detached {
+                if simulated {
                     if let Some(a) = self.play.as_mut().and_then(|s| s.game.audio.as_mut()) {
                         a.wait_for_world(key);
                     }
@@ -3425,7 +3515,7 @@ impl Game {
                     audio.configure(key, sound.groups, sound.settings);
                     if audio.play(key, bytes, sound.volume, sound.speed, false, sound.position, sound.region).is_ok() {
                         s.game.tracks.insert(key, Track {
-                            server: None, client: None, pending: None, id: None, detached: true, resume: false,
+                            server: None, client: None, pending: None, id: None, detached: true, unheard: false, resume: false,
                         });
                         self.log_audio_start(key, &sound.id);
                     } else {
@@ -3747,7 +3837,7 @@ impl Game {
     /// listener; nothing unless SoundService simulates acoustics.
     fn simulate_acoustics(
         &mut self,
-        tracks: &[(u64, Option<Ref>, Option<Ref>, bool)],
+        tracks: &[(u64, Option<Ref>, Option<Ref>, bool, bool)],
         ear: Vec3,
         now: f64,
     ) -> (HashMap<u64, roblox_editor_engine::acoustics::Heard>, Option<roblox_editor_engine::acoustics::Room>) {
@@ -3761,8 +3851,8 @@ impl Game {
         }
         let sounds: Vec<media::SoundAt> = tracks
             .iter()
-            .filter(|(k, ..)| audio.is_playing(*k))
-            .filter_map(|&(key, server, client, _)| {
+            .filter(|(k, .., unheard)| !unheard && audio.is_playing(*k))
+            .filter_map(|&(key, server, client, ..)| {
                 let (d, sound) = self.sound_doc(server, client)?;
                 // (a sound only the server knows is in the other DataModel)
                 if !std::ptr::eq(d, own) {
@@ -3818,7 +3908,7 @@ impl Game {
                     for k in gone {
                         s.game.tracks.remove(&k);
                         if let Some(a) = s.game.audio.as_mut() {
-                            a.stop(k);
+                            a.cut(k);
                         }
                     }
                 }
@@ -3882,7 +3972,7 @@ impl Game {
                 });
                 self.fire_sound_event(srv, client, "Ended", &id, None);
             }
-            let tracks: Vec<(u64, Option<Ref>, Option<Ref>, bool)> = self
+            let tracks: Vec<(u64, Option<Ref>, Option<Ref>, bool, bool)> = self
                 .play
                 .as_ref()
                 .map(|s| {
@@ -3890,7 +3980,7 @@ impl Game {
                         .tracks
                         .iter()
                         .filter(|(_, t)| t.pending.is_none())
-                        .map(|(k, t)| (*k, t.server, t.client, t.detached))
+                        .map(|(k, t)| (*k, t.server, t.client, t.detached, t.unheard))
                         .collect()
                 })
                 .unwrap_or_default();
@@ -3907,7 +3997,7 @@ impl Game {
             if let Some(a) = self.play.as_mut().and_then(|s| s.game.audio.as_mut()) {
                 a.set_room(room);
             }
-            for (k, server, client, detached) in tracks {
+            for (k, server, client, detached, unheard) in tracks {
                 let playing = self
                     .play
                     .as_ref()
@@ -3949,7 +4039,7 @@ impl Game {
                     }
                     if let Some(a) = ps.game.audio.as_mut() {
                         a.configure(k, groups, settings);
-                        a.set_volume(k, vol);
+                        a.set_volume(k, if unheard { 0.0 } else { vol });
                         a.set_speed(k, speed);
                         a.set_looped(k, looped);
                     }

@@ -3309,7 +3309,7 @@ fn grass_blade_albedo(pal: u32) -> vec3<f32> {
     let rc = tp.p[pal * 4u + 2u];
     if (rc.w > 0.5) {
         let mean = tp.p[pal * 4u + 3u];
-        let blade_base = select(vec3<f32>(194.0, 196.0, 188.0) / 255.0, mean.rgb, mean.w > 0.5);
+        let blade_base = select(vec3<f32>(194.0, 196.0, 188.0) / 255.0, mean.rgb, (u32(mean.w) & 1u) != 0u);
         return blade_base * rc.rgb;
     }
     let y = ycocg(GRASS_BLADE_COLOR);
@@ -3449,6 +3449,15 @@ fn terrain_sample(uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>, pal: u32, cheap: 
     return s;
 }
 
+/// A palette entry's emissive tint × strength (terrain_mat::set_emissive).
+fn terrain_glow(pal: u32) -> vec3<f32> {
+    let k = tp.p[pal * 4u + 1u].w;
+    if (k <= 0.0) { return vec3<f32>(0.0); }
+    let c = u32(tp.p[pal * 4u + 3u].w);
+    let tint = 1.0 - vec3<f32>(vec3<u32>(c >> 15u, c >> 8u, c >> 1u) & vec3<u32>(127u)) / 127.0;
+    return sq(tint) * k;
+}
+
 override TERRAIN_LOW: bool = false;
 
 fn terrain_shade(in: TerrainOut) -> vec4<f32> {
@@ -3522,7 +3531,7 @@ fn terrain_shade(in: TerrainOut) -> vec4<f32> {
     var nxy = s0.nxy;
     var rough_tex = s0.rough;
     var glow_tex = s0.glow;
-    var glow_k = b0.w;
+    var glow_k = terrain_glow(in_palette.x);
     var metal = s0.metal;
     var edge = f32(in_axis.x > 7u);
     if (!single_sample) {
@@ -3542,7 +3551,9 @@ fn terrain_shade(in: TerrainOut) -> vec4<f32> {
         nxy = s0.nxy * w.x + s1.nxy * w.y + s2.nxy * w.z;
         rough_tex = s0.rough * w.x + s1.rough * w.y + s2.rough * w.z;
         glow_tex = s0.glow * w.x + s1.glow * w.y + s2.glow * w.z;
-        glow_k = dot(in_bary, vec3<f32>(b0.w, b1.w, b2.w));
+        if (glow_tex > 0.0) {
+            glow_k = glow_k * in_bary.x + terrain_glow(in_palette.y) * in_bary.y + terrain_glow(in_palette.z) * in_bary.z;
+        }
         metal = dot(vec3<f32>(s0.metal, s1.metal, s2.metal), w);
         edge = dot(vec3<f32>(vec3<u32>(in_axis.x, in_axis.y, in_axis.z) > vec3<u32>(7u)), w);
     }
@@ -3562,9 +3573,9 @@ fn terrain_shade(in: TerrainOut) -> vec4<f32> {
     let bit = mix(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(0.0, -n0.z, n0.y), edge);
     let n = normalize(tan * nb.x + bit * nb.y + n0 * nb.z);
     let rough = 0.089 + 0.911 * rough_tex;
-    // Emission (FS HQ: Σ bary × the material's emissive strength (tint
-    // white), × the blended mask).
-    let glow = vec3<f32>(glow_k * glow_tex);
+    // Emission (FS HQ: Σ bary × the material's emissive tint × strength,
+    // × the blended mask).
+    let glow = glow_k * glow_tex;
     let base = albedo * albedo;
 
     let l = normalize(g.sun_dir.xyz);

@@ -25,6 +25,7 @@ pub const REAL_CALLBACKS: &[&str] = &[
     "OnInvoke",
     "OnServerInvoke",
     "OnClientInvoke",
+    "OnClose",
     "ProcessReceipt",
     "OnIncomingMessage",
     "ShouldDeliverCallback",
@@ -422,7 +423,7 @@ pub fn assign(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlua:
         Kind::Callback if !value.is_nil() && !REAL_CALLBACKS.contains(&s.member) => {
             no_effect::tell(lua, class, s.member, no_effect::Silent::Callback);
         }
-        Kind::Property if !old.equals(value).unwrap_or(false) => {
+        Kind::Property if no_effect::property(class, s.member) && !self::value(lua, r, s)?.equals(value)? => {
             no_effect::tell(lua, class, s.member, no_effect::Silent::Property);
         }
         _ => {}

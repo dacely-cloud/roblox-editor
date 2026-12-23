@@ -1,6 +1,7 @@
 //! Stereo DSP graph used by both the device and the silent WAV renderer.
 //! Reverb is a Schroeder approximation, not FMOD's proprietary SFX implementation.
 use rodio::{ChannelCount, SampleRate, Source};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -21,6 +22,8 @@ pub struct Voice {
 const RUN: u32 = 0;
 const HOLD: u32 = 1;
 const STOP: u32 = 2;
+/// Its input has ended, its effects sound on.
+const RING: u32 = 3;
 impl Voice {
     pub fn new(volume: f32, held: bool) -> Arc<Voice> {
         Arc::new(Voice {
@@ -34,9 +37,16 @@ impl Voice {
     /// Held: silent, and its position stays.
     pub fn hold(&self, on: bool) {
         // (only the game's thread writes it)
-        if self.state.load(Ordering::Relaxed) != STOP {
+        if self.state.load(Ordering::Relaxed) < STOP {
             self.state.store(if on { HOLD } else { RUN }, Ordering::Relaxed);
         }
+    }
+    /// Its recording fades out and it ends with its effects ("SoundEffects
+    /// attached to a Sound no longer cut out the moment the Sound stops
+    /// playing", DevForum 5003368). A held one ends at once.
+    pub fn ring_out(&self) {
+        let next = if self.state.load(Ordering::Relaxed) == RUN { RING } else { STOP };
+        self.state.fetch_max(next, Ordering::Relaxed);
     }
     /// Fades out and ends.
     pub fn stop(&self) {
@@ -50,7 +60,21 @@ impl Voice {
 #[derive(Default)]
 pub struct RoomBus {
     send: AtomicU32,
+    /// The level of each Sound and SoundGroup a compressor follows, by
+    /// `Settings::own`, as of the last frame mixed.
+    levels: Mutex<HashMap<u64, Arc<AtomicU32>>>,
     pub room: Mutex<crate::acoustics::Room>,
+}
+impl RoomBus {
+    fn follow(&self, own: u64) -> Arc<AtomicU32> {
+        let mut levels = self.levels.lock().unwrap();
+        // (only the map holds one nobody follows or feeds)
+        levels.retain(|k, v| *k == own || Arc::strong_count(v) > 1);
+        levels.entry(own).or_default().clone()
+    }
+    fn followed(&self, own: u64) -> Option<Arc<AtomicU32>> {
+        self.levels.lock().unwrap().get(&own).cloned()
+    }
 }
 pub struct RoomSource {
     bus: Arc<RoomBus>,
@@ -134,6 +158,8 @@ struct State {
     low: [f32; 2],
     high: [f32; 2],
     phase: f32,
+    /// The level it follows in place of its input's.
+    side: Option<Arc<AtomicU32>>,
 }
 impl State {
     fn new(spec: Effect) -> Self {
@@ -153,6 +179,7 @@ impl State {
             low: [0.; 2],
             high: [0.; 2],
             phase: 0.,
+            side: None,
         }
     }
     fn process(&mut self, mut x: [f32; 2]) -> [f32; 2] {
@@ -207,7 +234,11 @@ impl State {
                 }
             }
             "CompressorSoundEffect" => {
-                let peak = x[0].abs().max(x[1].abs()).max(1e-12);
+                let peak = match &self.side {
+                    Some(level) => f32::from_bits(level.load(Ordering::Relaxed)),
+                    None => x[0].abs().max(x[1].abs()),
+                }
+                .max(1e-12);
                 let seconds = if peak > self.env {
                     v(2, 0.1)
                 } else {
@@ -388,13 +419,19 @@ pub struct Process<S> {
     frames: u32,
     continuous: bool,
     voice: Option<Arc<Voice>>,
-    room: Option<Arc<RoomBus>>,
+    room: Arc<RoomBus>,
     split: [crate::runtime::domains::media::dsp::Split; 2],
     now: Mix,
     goal: Mix,
     left: u32,
     started: bool,
     midway: bool,
+    /// Where its own level goes, when a compressor follows it.
+    level: Option<Arc<AtomicU32>>,
+    /// Frames its effects sound on for, once its input has ended.
+    ring: Option<u32>,
+    /// What of its input is still heard while it fades out.
+    input: f32,
     key: Option<u64>,
     energy: f64,
     peak: f32,
@@ -402,13 +439,12 @@ pub struct Process<S> {
 impl<S> Process<S> {
     /// A Sound's own stream: its volume and state, and the room it adds to.
     /// `midway`: it starts inside the recording, where a sudden start clicks.
-    pub fn voice(mut self, voice: Arc<Voice>, room: Arc<RoomBus>, midway: bool) -> Self {
+    pub fn voice(mut self, voice: Arc<Voice>, midway: bool) -> Self {
         self.midway = midway;
         self.voice = Some(voice);
-        self.room = Some(room);
         self
     }
-    pub fn new(inner: S, control: Control, continuous: bool) -> Self {
+    pub fn new(inner: S, control: Control, room: Arc<RoomBus>, continuous: bool) -> Self {
         Self {
             inner,
             control,
@@ -418,13 +454,16 @@ impl<S> Process<S> {
             frames: 0,
             continuous,
             voice: None,
-            room: None,
+            room,
             split: Default::default(),
             now: [0.; 8],
             goal: [0.; 8],
             left: 0,
             started: false,
             midway: false,
+            level: None,
+            ring: None,
+            input: 1.,
             key: None,
             energy: 0.,
             peak: 0.,
@@ -433,6 +472,23 @@ impl<S> Process<S> {
     pub fn tagged(mut self, key: u64) -> Self {
         self.key = Some(key);
         self
+    }
+}
+impl<S> Process<S> {
+    /// From here on only what its effects still hold is heard.
+    fn end_input(&mut self) {
+        if self.ring.is_none() {
+            let seconds: f32 = self.settings.effects.iter().map(crate::audio_settings::ring_seconds).sum();
+            let frames = (seconds * RATE as f32) as u32;
+            self.ring = Some(if frames > 0 { frames + RAMP } else { 0 });
+        }
+    }
+}
+impl<S> Drop for Process<S> {
+    fn drop(&mut self) {
+        if let Some(level) = &self.level {
+            level.store(0, Ordering::Relaxed);
+        }
     }
 }
 impl<S: Source> Iterator for Process<S> {
@@ -462,9 +518,22 @@ impl<S: Source> Iterator for Process<S> {
                     })
                     .collect();
             }
+            for state in &mut self.states {
+                state.side = (state.spec.side != 0).then(|| {
+                    state.side.take().filter(|_| self.settings.effects == settings.effects)
+                        .unwrap_or_else(|| self.room.follow(state.spec.side))
+                });
+            }
+            self.level = if settings.own == 0 { None } else { self.room.followed(settings.own) };
             self.settings = settings;
         }
-        let state = self.voice.as_ref().map_or(RUN, |v| v.state.load(Ordering::Relaxed));
+        let mut state = self.voice.as_ref().map_or(RUN, |v| v.state.load(Ordering::Relaxed));
+        if state == RING {
+            if self.ring.is_none() {
+                self.end_input();
+            }
+            state = if self.ring == Some(0) { STOP } else { RUN };
+        }
         if self.frames % 128 == 0 || state != RUN {
             let volume = match &self.voice {
                 Some(_) if state != RUN => 0.,
@@ -499,28 +568,43 @@ impl<S: Source> Iterator for Process<S> {
             }
             self.left -= 1;
         }
-        let left = match self.inner.next() {
-            Some(s) => s,
-            None if self.continuous => 0.,
-            None => return None,
-        };
-        let mut x = [left, self.inner.next().unwrap_or(0.)];
+        let mut x = [0.; 2];
+        if self.input > 0. {
+            match self.inner.next() {
+                Some(left) => x = [left, self.inner.next().unwrap_or(0.)],
+                None if self.continuous => {}
+                None => {
+                    self.end_input();
+                    self.input = 0.;
+                }
+            }
+        }
+        // (a stopped one with nothing to ring out fades as a whole below)
+        if self.ring == Some(0) && state != STOP {
+            return None;
+        }
+        if let Some(left) = self.ring.as_mut().filter(|left| **left > 0) {
+            *left -= 1;
+            x = x.map(|s| s * self.input);
+            self.input = (self.input - 1. / RAMP as f32).max(0.);
+        }
         for s in &mut self.states {
             x = s.process(x);
         }
         let m = &self.now;
         if m[7] > 0. {
-            if let Some(bus) = &self.room {
-                let sum = f32::from_bits(bus.send.load(Ordering::Relaxed));
-                let add = (x[0] + x[1]) * 0.5 * m[7];
-                bus.send.store((sum + add).to_bits(), Ordering::Relaxed);
-            }
+            let sum = f32::from_bits(self.room.send.load(Ordering::Relaxed));
+            let add = (x[0] + x[1]) * 0.5 * m[7];
+            self.room.send.store((sum + add).to_bits(), Ordering::Relaxed);
         }
         let bands = [m[4], m[5], m[6]];
         if bands != [1.; 3] {
             x = [self.split[0].tick(x[0], bands), self.split[1].tick(x[1], bands)];
         }
         x = [m[0] * x[0] + m[1] * x[1], m[2] * x[0] + m[3] * x[1]];
+        if let Some(level) = &self.level {
+            level.store(x[0].abs().max(x[1].abs()).to_bits(), Ordering::Relaxed);
+        }
         self.energy += x.iter().map(|s| (*s as f64).powi(2)).sum::<f64>();
         self.peak = self.peak.max(x[0].abs()).max(x[1].abs());
         if self.frames % RATE == RATE - 1 {
@@ -589,6 +673,7 @@ mod tests {
             id: 1,
             kind: "EchoSoundEffect".into(),
             p: vec![0.01, 0.5, 0., 0.],
+            side: 0,
         });
         assert_eq!(s.process([1.; 2]), [1.; 2]);
         for _ in 1..480 {
@@ -606,6 +691,7 @@ mod tests {
             id: 1,
             kind: "CompressorSoundEffect".into(),
             p: vec![-20., 2., 0.01, 0.1, 0.],
+            side: 0,
         });
         let mut y = [0.; 2];
         for _ in 0..48000 {
@@ -613,12 +699,72 @@ mod tests {
         }
         assert!((y[0] - db(-10.)).abs() < 0.001);
     }
+    fn tone(level: f32, seconds: f32) -> rodio::buffer::SamplesBuffer {
+        rodio::buffer::SamplesBuffer::new(
+            ChannelCount::new(2).unwrap(),
+            SampleRate::new(RATE).unwrap(),
+            vec![level; (seconds * RATE as f32) as usize * 2],
+        )
+    }
+    fn control(own: u64, effect: Option<Effect>) -> Control {
+        Arc::new(Mutex::new(Settings { own, effects: effect.into_iter().collect(), ..Settings::default() }))
+    }
+    #[test]
+    fn a_compressor_follows_its_side_chain() {
+        let room = Arc::new(RoomBus::default());
+        let duck = Effect {
+            id: 1,
+            kind: "CompressorSoundEffect".into(),
+            p: vec![-20., 2., 0.001, 0.05, 0.],
+            side: 7,
+        };
+        let mut music = Process::new(tone(0.05, 2.), control(6, Some(duck)), room.clone(), false);
+        let mut level = |side: Option<&mut Process<rodio::buffer::SamplesBuffer>>| {
+            let mut last = 0.;
+            let mut side = side;
+            for _ in 0..RATE {
+                last = music.next().unwrap();
+                if let Some(s) = side.as_mut() {
+                    s.next();
+                }
+            }
+            last / 0.05
+        };
+        let mut voice = Process::new(tone(1., 1.), control(7, None), room.clone(), false);
+        assert!((level(Some(&mut voice)) - db(-10.)).abs() < 0.001, "20 dB over the threshold at 2:1");
+        drop(voice);
+        assert!((level(None) - 1.).abs() < 0.001, "its own level is under the threshold");
+    }
+    #[test]
+    fn a_stopped_sounds_echo_rings_out() {
+        let echo = Effect { id: 1, kind: "EchoSoundEffect".into(), p: vec![0.1, 0.5, 0., 0.], side: 0 };
+        for (effect, stop) in [(Some(echo.clone()), true), (Some(echo), false), (None, true)] {
+            let rings = effect.is_some();
+            let voice = Voice::new(1., false);
+            let mut p = Process::new(tone(0.1, 0.5), control(1, effect), Default::default(), false).voice(voice.clone(), false);
+            for _ in 0..RATE * if stop { 1 } else { 2 } / 2 {
+                p.next().unwrap();
+            }
+            if stop {
+                voice.ring_out();
+            }
+            let rest: Vec<f32> = p.collect();
+            let seconds = rest.len() as f32 / 2. / RATE as f32;
+            if rings {
+                assert!((1. ..1.7).contains(&seconds), "{seconds}");
+                assert!(rest[RATE as usize / 5].abs() > 0.02 && rest.last().unwrap().abs() < 1e-3);
+            } else {
+                assert!(seconds < 0.02, "{seconds}");
+            }
+        }
+    }
     #[test]
     fn audio_reverb_has_tail_and_is_stable() {
         let mut s = State::new(Effect {
             id: 1,
             kind: "ReverbSoundEffect".into(),
             p: vec![1.5, 1., 0.9, 0., -80.],
+            side: 0,
         });
         s.process([1.; 2]);
         let mut energy = 0.;
@@ -636,6 +782,7 @@ mod tests {
             id: 1,
             kind: "DistortionSoundEffect".into(),
             p: vec![0.0],
+            side: 0,
         });
         assert_eq!(bypass.process([0.25, -0.5]), [0.25, -0.5]);
 
@@ -643,6 +790,7 @@ mod tests {
             id: 2,
             kind: "DistortionSoundEffect".into(),
             p: vec![0.25],
+            side: 0,
         });
         let q = mild.process([0.01, -0.01]);
         assert!(q[0] > 0.01 && q[0] < 0.02, "quiet tail must not blow up: {q:?}");
@@ -653,6 +801,7 @@ mod tests {
             id: 3,
             kind: "DistortionSoundEffect".into(),
             p: vec![0.95],
+            side: 0,
         });
         let h = heavy.process([0.25, -1.0]);
         assert!(h[0] > m[0] && h[0] <= 1.0 && h[1] >= -1.0 && h[1] < -0.99, "{h:?}");

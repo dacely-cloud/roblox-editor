@@ -453,7 +453,7 @@ fn project_starter_player(path: &Path, base: &Path) -> Result<Node, String> {
 /// 0, Disabled 1, Enabled 2) asks for the Input Action System player
 /// scripts: Enabled, or Default once Roblox's rollout makes Default mean
 /// that (`mech::PLAYER_SCRIPTS_DEFAULT_IAS`; see the module docs).
-pub(crate) fn input_action_system_on(doc: &Document) -> bool {
+pub fn input_action_system_on(doc: &Document) -> bool {
     // AuthorityMode Server plays with them whatever the file says
     // (authority.rs).
     if crate::authority::mode(doc) == crate::authority::Mode::Server {

@@ -5638,6 +5638,9 @@ pub struct Renderer {
     brdf_view: wgpu::TextureView,
     sky_sampler: wgpu::Sampler,
     /// Cached `Sky.SunTextureId` / `Sky.MoonTextureId` GPU bind group (`@group(1)`) for `fs_sky`.
+    lut_token: u32,
+    lut_view: Option<wgpu::TextureView>,
+    lut_pending: bool,
     sun_tex_token: u32,
     sun_tex_view: Option<wgpu::TextureView>,
     sun_tex_pending: bool,
@@ -6730,6 +6733,9 @@ impl Renderer {
             probe_globals_bg,
             brdf_view,
             sky_sampler,
+            lut_token: 0,
+            lut_view: None,
+            lut_pending: false,
             sun_tex_token: 0,
             sun_tex_view: None,
             sun_tex_pending: false,
@@ -8350,6 +8356,8 @@ impl Renderer {
         queue: &wgpu::Queue,
         label: &str,
         token: u32,
+        uri_of: fn(u32) -> Option<String>,
+        exact: Option<[u32; 2]>,
         cached_token: &mut u32,
         cached_view: &mut Option<wgpu::TextureView>,
         pending: &mut bool,
@@ -8364,14 +8372,17 @@ impl Renderer {
         if token == *cached_token && !*pending {
             return false;
         }
-        let Some(uri) = crate::lighting::sun_texture_uri(token) else {
+        let Some(uri) = uri_of(token) else {
             let changed = cached_view.is_some();
             *cached_token = token;
             *cached_view = None;
             *pending = false;
             return changed;
         };
-        let bytes = if let Some(b) = roblox_editor_core::assets::read_local_bytes(&uri, None) {
+        let made = roblox_editor_core::editable_source::image_pixels(&uri).map(|(_, img)| img);
+        let bytes = if made.is_some() {
+            None
+        } else if let Some(b) = roblox_editor_core::assets::read_local_bytes(&uri, None) {
             Some(b)
         } else if let Some(a) = roblox_editor_core::assets::asset_ref(&uri) {
             match roblox_editor_core::assets::public_prefetch(a.id) {
@@ -8390,18 +8401,14 @@ impl Renderer {
         };
         *cached_token = token;
         *pending = false;
-        let Some(bytes) = bytes else {
-            let changed = cached_view.is_some();
-            *cached_view = None;
-            return changed;
-        };
-        let Ok(img) = roblox_editor_core::texture::decode(&bytes) else {
+        let pixels = made.or_else(|| roblox_editor_core::texture::decode(&bytes?).ok());
+        let Some(img) = pixels else {
             let changed = cached_view.is_some();
             *cached_view = None;
             return changed;
         };
         let max_dim = device.limits().max_texture_dimension_2d;
-        if img.width == 0 || img.height == 0 || img.width > max_dim || img.height > max_dim
+        if exact.is_some_and(|size| size != [img.width, img.height]) || img.width == 0 || img.height == 0 || img.width > max_dim || img.height > max_dim
             || img.pixels.len() != (img.width as usize) * (img.height as usize) * 4
         {
             let changed = cached_view.is_some();
@@ -8436,13 +8443,25 @@ impl Renderer {
     /// Loads or caches the GPU textures for `Sky.SunTextureId` (`@binding(0)`)
     /// and `Sky.MoonTextureId` (`@binding(2)`) into a single `@group(1)` bind
     /// group for `fs_sky`. Falls back cleanly to procedural discs when absent.
+    /// Takes up `ColorCorrectionEffect.ColorLutContent`; another size than
+    /// 1024×32 has no effect.
+    fn sync_lut(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, token: u32) {
+        let changed = Self::load_celestial_view(
+            device, queue, "color lut", token, crate::lighting::lut_uri, Some([1024, 32]),
+            &mut self.lut_token, &mut self.lut_view, &mut self.lut_pending,
+        );
+        if changed {
+            self.postfx.set_lut(device, self.lut_view.clone());
+        }
+    }
+
     fn sync_celestial_textures(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, sun_token: u32, moon_token: u32) {
         let sun_changed = Self::load_celestial_view(
-            device, queue, "sun texture", sun_token,
+            device, queue, "sun texture", sun_token, crate::lighting::sun_texture_uri, None,
             &mut self.sun_tex_token, &mut self.sun_tex_view, &mut self.sun_tex_pending,
         );
         let moon_changed = Self::load_celestial_view(
-            device, queue, "moon texture", moon_token,
+            device, queue, "moon texture", moon_token, crate::lighting::sun_texture_uri, None,
             &mut self.moon_tex_token, &mut self.moon_tex_view, &mut self.moon_tex_pending,
         );
         if !sun_changed && !moon_changed {
@@ -9649,6 +9668,7 @@ impl Renderer {
             writeln!(f,"{}",serde_json::json!({"frame":n,"shader_time":globals.cam_pos[3],"camera":globals.cam_pos,"spheres":globals.sun_sphere,"matrices":globals.sun_casc,"rects":globals.sun_rect,"viewport":size,"wall":self.material_epoch.elapsed().as_secs_f64()})).unwrap();
         }
         self.update_sky_env(queue, &mut globals);
+        self.sync_lut(device, queue, frame.postfx.lut_token);
         self.sync_celestial_textures(device, queue, frame.postfx.sun_texture_token, frame.postfx.moon_texture_token);
         globals.sun_disc_color[3] = if self.sun_tex_view.is_some() && globals.sun_disc[3] > 0.0 {
             1.0

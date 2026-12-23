@@ -319,10 +319,11 @@ struct Sound {
 }
 
 /// A stopped, replaced or destroyed sound fades within a hundredth of a
-/// second; cut off between two samples it clicks.
+/// second (cut off between two samples it clicks) and rings out with its
+/// effects, unless `Audio::cut` took them too.
 impl Drop for Sound {
     fn drop(&mut self) {
-        self.voice.stop();
+        self.voice.ring_out();
         if let Some(p) = self.player.take() {
             p.detach();
         }
@@ -824,9 +825,9 @@ impl Audio {
                 };
                 let resampled = Resample::new(source, speed_ctl.clone());
                 player.append(
-                    Process::new(resampled, control, false)
+                    Process::new(resampled, control, self.room.clone(), false)
                         .tagged(key)
-                        .voice(voice.clone(), self.room.clone(), start > 0.0),
+                        .voice(voice.clone(), start > 0.0),
                 );
                 target.add(output);
                 (Some(player), Some(ctl), Some(speed_ctl))
@@ -909,7 +910,7 @@ impl Audio {
                         SampleRate::new(dsp::RATE).unwrap(),
                     );
                     let ctl = Arc::new(Mutex::new(settings.clone()));
-                    target.add(Process::new(source, ctl.clone(), true));
+                    target.add(Process::new(source, ctl.clone(), self.room.clone(), true));
                     self.buses.insert(id, (m, ctl));
                 }
             }
@@ -968,6 +969,14 @@ impl Audio {
     pub fn stop(&mut self, key: u64) {
         self.routes.remove(&key);
         self.sounds.remove(&key); // dropping the Player stops it
+    }
+
+    /// Stops a sound that has left the game, its effects with it.
+    pub fn cut(&mut self, key: u64) {
+        if let Some(s) = self.sounds.get(&key) {
+            s.voice.stop();
+        }
+        self.stop(key);
     }
 
     /// View > Mute: silences every sound now and later (they keep time).
@@ -1123,6 +1132,9 @@ impl Audio {
     }
 
     pub fn stop_all(&mut self) {
+        for s in self.sounds.values() {
+            s.voice.stop();
+        }
         self.sounds.clear();
         self.routes.clear();
     }

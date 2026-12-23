@@ -335,7 +335,7 @@ function playHaptics(signal) {
 
 // Makes the worker's sound calls and reports back while anything plays.
 function playRelayed(audio, post) {
-  const allowed = new Set(['play', 'configure', 'seek', 'pause', 'resume', 'stop', 'stopAll', 'setVolume',
+  const allowed = new Set(['play', 'configure', 'seek', 'pause', 'resume', 'stop', 'cut', 'stopAll', 'setVolume',
     'setSpeed', 'setLooped', 'setMaster', 'setStudioMain', 'setMuted', 'setRoom', 'graph', 'graphQueued', 'decode']);
   // Sounds whose length the worker has not heard, by content hash.
   const unmeasured = new Set();

@@ -66,6 +66,11 @@ fn effects(d: &Document, r: Ref) -> Vec<Effect> {
                         .iter()
                         .map(|(k, v)| number(d, *child, k, *v))
                         .collect(),
+                    side: match d.prop(*child, "SideChain") {
+                        Some(Variant::Ref(s)) if c == "CompressorSoundEffect"
+                            && matches!(d.class_of(s).as_deref(), Some("Sound" | "SoundGroup")) => key(s),
+                        _ => 0,
+                    },
                 },
             ));
         }
@@ -248,6 +253,7 @@ pub fn settings(
         groups.push((
             key(group),
             Settings {
+                own: key(group),
                 gain: number(d, group, "Volume", 1.).clamp(0., 10.),
                 effects: effects(d, group),
                 ..Settings::default()
@@ -278,6 +284,7 @@ pub fn settings(
         );
     }
     let mut s = Settings {
+        own: key(r),
         effects: effects(d, r),
         ..Settings::default()
     };
@@ -350,6 +357,7 @@ pub fn ambient_reverb_effect(reverb_type: u32) -> Option<Effect> {
         id: AMBIENT_REVERB_FX_ID,
         kind: "ReverbSoundEffect".to_string(),
         p: params.to_vec(),
+        side: 0,
     })
 }
 

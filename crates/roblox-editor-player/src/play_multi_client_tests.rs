@@ -2562,3 +2562,38 @@ fn multi_client_disconnect_and_stop_retire_solver_mirrors() {
     game.stop_play_now(&mut ());
     assert!(!published(ids[1]));
 }
+
+/// SoundService.RespectFilteringEnabled: on (the default), what a client plays
+/// is its own; off, the server and the other clients follow.
+#[test]
+fn a_clients_sound_reaches_the_others_only_without_filtering() {
+    let mut game = Game::new(None);
+    game.fixed_dt = Some(1.0 / 60.0);
+    game.start_play_multi_joined(2);
+    tick(&mut game, 12);
+    eval_server(&mut game, "(function() local s = Instance.new('Sound') s.Name = 'Song' s.Looped = true s.Parent = workspace end)()");
+    tick(&mut game, 6);
+    let playing = |game: &mut Game| {
+        let on = "workspace.Song.IsPlaying";
+        [eval_server(game, on), eval_client(game, 0, on), eval_client(game, 1, on)].join(" ")
+    };
+    eval_client(&mut game, 0, "workspace.Song:Play()");
+    tick(&mut game, 6);
+    assert_eq!(playing(&mut game), "false true false");
+    // The server's order goes to all, over what a client did of its own.
+    eval_server(&mut game, "workspace.Song:Play()");
+    tick(&mut game, 6);
+    assert_eq!(playing(&mut game), "true true true");
+    eval_client(&mut game, 1, "workspace.Song:Stop()");
+    tick(&mut game, 6);
+    assert_eq!(playing(&mut game), "true true false");
+    eval_server(&mut game, "workspace.Song:Stop()");
+    tick(&mut game, 6);
+    assert_eq!(playing(&mut game), "false false false");
+    eval_server(&mut game, "(function() game:GetService('SoundService').RespectFilteringEnabled = false end)()");
+    tick(&mut game, 6);
+    eval_client(&mut game, 1, "workspace.Song:Play()");
+    tick(&mut game, 6);
+    assert_eq!(playing(&mut game), "true true true");
+    game.stop_play(&mut ());
+}

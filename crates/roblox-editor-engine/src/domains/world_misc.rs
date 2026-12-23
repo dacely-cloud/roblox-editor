@@ -11,9 +11,6 @@
 //! - VehicleSeat.AreHingesDetected: the motorised HingeConstraints joined
 //!   to the seat's assembly.
 //! - StarterGear.Loaded: false (Studio loads no player gear).
-//! - ProceduralModel: GenerationError is ""; ForceGeneration returns true;
-//!   WaitForGenerationAsync errors outside the DataModel (Studio's message)
-//!   and returns true inside (nothing left to generate).
 //! - JointsService (deprecated): SetJoinAfterMoveInstance / Target name a
 //!   moved instance and what to join it to; CreateJoinAfterMoveJoints welds
 //!   their touching faces, ClearJoinAfterMoveJoints forgets them;
@@ -388,15 +385,6 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
             roblox_editor_render::effects::clear(id, this);
             none()
         }
-        ("ProceduralModel", "ForceGeneration") => one(Value::Boolean(true)),
-        ("ProceduralModel", "WaitForGenerationAsync") => {
-            let inside = world(lua).ok()?.d().is_ancestor(world(lua).ok()?.d().dom.root_ref(), this);
-            if inside {
-                one(Value::Boolean(true))
-            } else {
-                Err(rt_err("ProceduralModel outside the DataModel will not generate, can't wait for generation."))
-            }
-        }
         ("JointsService", "SetJoinAfterMoveInstance" | "SetJoinAfterMoveTarget") => {
             let r = opt_inst(&arg(args, 1));
             let id = world(lua).ok()?.d().id;
@@ -518,7 +506,6 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
             crate::lua_int(n as i64)
         }
         ("StarterGear", "Loaded") => Value::Boolean(false),
-        ("ProceduralModel", "GenerationError") => Value::String(lua.create_string("")?),
         _ => return Ok(None),
     }))
 }

@@ -2978,16 +2978,15 @@ impl Gui {
                 }
                 passes.push(target.job.clone());
             }
-            for shape in &out {
-                if let Shape::Mesh(m) = shape {
-                    visit_gpu_canvas(
-                        m.texture_id,
-                        &self.gpu_canvas_by_tex,
-                        &self.gpu_canvas_groups,
-                        &mut visited,
-                        &mut passes,
-                    );
-                }
+            let world = self.world_batches.iter().flat_map(|b| {
+                b.texture.into_iter().chain(b.surface.iter().flat_map(|s| s.meshes.iter().map(|m| m.texture_id)))
+            });
+            let shown = out.iter().filter_map(|shape| match shape {
+                Shape::Mesh(m) => Some(m.texture_id),
+                _ => None,
+            });
+            for tex in world.chain(shown) {
+                visit_gpu_canvas(tex, &self.gpu_canvas_by_tex, &self.gpu_canvas_groups, &mut visited, &mut passes);
             }
             if !passes.is_empty() {
                 clipped.add(egui::Shape::Callback(egui_wgpu::Callback::new_paint_callback(

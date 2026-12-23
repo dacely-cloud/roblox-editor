@@ -238,7 +238,7 @@ pub mod audio {
     fn effects(list: &[Effect]) -> String {
         let one = |e: &Effect| {
             let p: Vec<String> = e.p.iter().map(|v| number(*v)).collect();
-            format!("[\"{}\",\"{}\",[{}]]", e.id, e.kind, p.join(","))
+            format!("[\"{}\",\"{}\",[{}],{:.3},\"{}\"]", e.id, e.kind, p.join(","), crate::audio_settings::ring_seconds(e), e.side)
         };
         format!("[{}]", list.iter().map(one).collect::<Vec<_>>().join(","))
     }
@@ -295,7 +295,8 @@ pub mod audio {
                 .collect();
             let bands = if settings.bands == [1.0; 3] { "null".into() } else { format!("[{}]", settings.bands.map(number).join(",")) };
             let how = format!(
-                "{{\"g\":{},\"p\":{},\"b\":{bands},\"s\":{},\"e\":{},\"groups\":[{}]}}",
+                "{{\"o\":\"{}\",\"g\":{},\"p\":{},\"b\":{bands},\"s\":{},\"e\":{},\"groups\":[{}]}}",
+                settings.own,
                 number(settings.gain.max(0.0)),
                 settings.pan.map_or("null".into(), number),
                 number(send),
@@ -326,6 +327,10 @@ pub mod audio {
 
         pub fn stop(&mut self, key: u64) {
             let _ = call("stop", &[JsValue::from_str(&key.to_string())]);
+        }
+
+        pub fn cut(&mut self, key: u64) {
+            let _ = call("cut", &[JsValue::from_str(&key.to_string())]);
         }
 
         pub fn stop_all(&mut self) {

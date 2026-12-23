@@ -508,7 +508,8 @@ impl SurfaceStore {
 /// Appends a mesh's triangles, starting a new batch when the texture changes
 /// (so later items stay over earlier ones).
 /// Textures egui only knows by bind group (`register_native_texture`
-/// keeps no texture): ViewportFrame images (vf_render.rs), with a count
+/// keeps no texture): ViewportFrame images (vf_render.rs) and layered
+/// particles (gui_canvas_gpu.rs), with a count
 /// bumped each time one is drawn again. Without this a SurfaceGui's or
 /// BillboardGui's ViewportFrame drew only its background.
 static NATIVE: std::sync::Mutex<OwnThread<Option<std::collections::HashMap<egui::TextureId, (wgpu::Texture, u64)>>>> =

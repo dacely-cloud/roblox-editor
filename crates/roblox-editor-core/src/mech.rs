@@ -622,6 +622,8 @@ pub const PRESENT_GPU_MARGIN_MS: f32 = 1.0; // GPU work assumed after a frame's 
 pub const PRESENT_CHAIN_SAMPLES: usize = 32; // recent frames whose redraw time estimates the next one
 pub const PRESENT_CHAIN_QUANTILE: f32 = 0.75; // the estimate is this quantile of them (estimated)
 pub const PRESENT_SLOT_EARLY_MS: f32 = 0.5; // a redraw this close to its frame start runs at once instead of waiting for it (timer wakeups and a new vblank report move the start by less) (estimated)
+pub const PROCEDURAL_SIZE: f32 = 12.0; // ProceduralModel.Size of a new one, each axis (the default the API lists carry)
+pub const PROCEDURAL_FRAME_SECONDS: f64 = 0.004; // a frame's share for ProceduralModel generators; the rest go on next frame, at params:Pause() or the next model (estimated; "calls are low-cost when the frame budget is not exceeded", the budget is not published)
 pub const SCRIPT_FRAME_BUDGET_MS: f64 = 6.0; // per side: waiting scripts past this resume next frame (estimated)
 // Replication apply budget (apply_budget.rs), Roblox's client packet budget
 // [verified: matches Roblox, with its DFInt defaults named below; its

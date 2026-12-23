@@ -57,10 +57,11 @@
   };
   // Active/paused voices by String(key)
   const voices = new Map();
-  // How each sound is heard, by String(key): {g gain, p pan or null, b bands,
-  // s share of the room, e effects, groups root first [{id, g, e}]}
+  // How each sound is heard, by String(key): {o its own id, g gain, p pan or
+  // null, b bands, s share of the room, e effects [id, kind, parameters,
+  // seconds it rings on, id of its side chain], groups root first [{id, g, e}]}
   const configs = new Map();
-  const plain = {g: 1, p: null, b: null, s: 0, e: [], groups: []};
+  const plain = {o: '0', g: 1, p: null, b: null, s: 0, e: [], groups: []};
   const buses = new Map();
   let room = null;
   const finishedKeys = [];
@@ -210,21 +211,48 @@
         },
       };
     },
-    CompressorSoundEffect() {
-      const input = ctx.createDynamicsCompressor(), output = level(1);
-      input.connect(output);
-      input.knee.value = 0;
+    CompressorSoundEffect(side) {
+      const press = ctx.createDynamicsCompressor(), makeUp = level(1);
+      press.knee.value = 0;
+      const set = ([threshold, ratio, attack, release, makeup]) => {
+        const low = within(threshold, -100, 0), r = within(ratio, 1, 20);
+        glide(press.threshold, low);
+        glide(press.ratio, r);
+        glide(press.attack, within(attack, 0, 1));
+        glide(press.release, within(release, 0, 1));
+        // Web Audio adds its own make-up gain, 0.6 of the reduction at 0 dB.
+        glide(makeUp.gain, db(makeup + 0.6 * low * (1 - 1 / r)));
+      };
+      if (side === '0') {
+        press.connect(makeUp);
+        return {input: press, output: makeUp, set};
+      }
+      // The node gives both its channels one gain, from the louder. The side
+      // chain is the left one; a steady signal far below any threshold is the
+      // right one and comes out as that gain, which the sound is multiplied by.
+      const PILOT = 1e-6;
+      const input = level(0), merge = ctx.createChannelMerger(2), split = ctx.createChannelSplitter(2);
+      const pilot = ctx.createConstantSource(), scale = level(1 / PILOT);
+      pilot.offset.value = PILOT;
+      pilot.connect(merge, 0, 1);
+      merge.connect(press).connect(split);
+      split.connect(scale, 1);
+      scale.connect(makeUp).connect(input.gain);
+      pilot.start();
+      let from;
+      const follow = next => {
+        if (next === from) return;
+        // (an output that has ended is disconnected already)
+        try { from?.disconnect(merge); } catch {}
+        next?.connect(merge, 0, 0);
+        from = next;
+      };
+      const update = () => follow(heard.get(side));
+      followers.add(update);
+      update();
       return {
-        input, output,
-        set([threshold, ratio, attack, release, makeup]) {
-          const low = within(threshold, -100, 0), r = within(ratio, 1, 20);
-          glide(input.threshold, low);
-          glide(input.ratio, r);
-          glide(input.attack, within(attack, 0, 1));
-          glide(input.release, within(release, 0, 1));
-          // Web Audio adds its own make-up gain, 0.6 of the reduction at 0 dB.
-          glide(output.gain, db(makeup + 0.6 * low * (1 - 1 / r)));
-        },
+        input, output: input, set, sources: [pilot],
+        end() { followers.delete(update); follow(); },
       };
     },
     ChorusSoundEffect: () => modulated(0.02, 0),
@@ -319,10 +347,20 @@
   }
 
   // `strip` leads its input through its effects to its output, whichever they are now.
+  // Where the Sounds and SoundGroups that play now come out, by their own id.
+  const heard = new Map();
+  const followers = new Set();
+  const hear = (id, output) => {
+    if (heard.get(id) === output) return;
+    if (output) heard.set(id, output);
+    else heard.delete(id);
+    for (const update of followers) update();
+  };
   const newStrip = () => ({input: level(1), output: ctx.createGain(), chain: [], shape: null, bands: null});
   const release = nodes => {
-    for (const {output, sources = []} of nodes) {
+    for (const {output, sources = [], end} of nodes) {
       output.disconnect();
+      end?.();
       for (const source of sources) source.stop();
     }
   };
@@ -333,16 +371,17 @@
       // A sound already heard glides into it.
       if (strip.shape !== null) strip.bands.set([1, 1, 1]);
     }
-    const shape = known.map(([id, kind]) => id + kind).join() + !!strip.bands;
+    const name = ([id, kind, , , side]) => id + kind + side;
+    const shape = known.map(name).join() + !!strip.bands;
     if (shape !== strip.shape) {
       strip.shape = shape;
       const old = new Map(strip.chain.map(effect => [effect.key, effect]));
       strip.input.disconnect();
       for (const effect of strip.chain) effect.output.disconnect();
-      strip.chain = known.map(([id, kind]) => {
-        const kept = old.get(id + kind);
-        old.delete(id + kind);
-        return kept ?? {...effects[kind](), key: id + kind};
+      strip.chain = known.map(effect => {
+        const key = name(effect), kept = old.get(key);
+        old.delete(key);
+        return kept ?? {...effects[effect[1]](effect[4]), key};
       });
       release(old.values());
       let last = strip.input;
@@ -358,6 +397,7 @@
       if (effect.text !== text) effect.set(values);
       effect.text = text;
     });
+    strip.ring = known.reduce((sum, [, , , seconds]) => sum + seconds, 0);
     strip.bands?.set(bands ?? [1, 1, 1]);
   };
   const busFor = groups => {
@@ -367,6 +407,7 @@
       if (!bus) {
         buses.set(id, bus = newStrip());
         bus.output.connect(parent);
+        hear(id, bus.output);
       }
       glide(bus.output.gain, g);
       wire(bus, e);
@@ -450,6 +491,7 @@
     if (!ctx || !v.strip) return;
     const how = configs.get(v.key) ?? plain;
     const {strip} = v;
+    if (how.o !== '0') hear(v.own = how.o, strip.output);
     wire(strip, how.e, how.b);
     glide(strip.output.gain, Math.max(0, v.volume * how.g));
     // In the world a sound is one point. Elsewhere it keeps its channels.
@@ -482,16 +524,22 @@
     glide(cut.gain, 0);
     try { src.stop(ctx.currentTime + 0.015); } catch {}
   };
-  const dropVoice = (v) => {
+  // Voices that ended and whose effects still sound, with what ends each.
+  const ringing = new Map();
+  const dropVoice = (v, cut = false) => {
     stopNode(v);
     const {strip, pan} = v;
     if (!strip) return;
     v.strip = null;
-    setTimeout(() => {
+    if (heard.get(v.own) === strip.output) hear(v.own);
+    const end = () => {
+      ringing.delete(strip);
       release([...strip.chain, strip]);
       strip.send?.disconnect();
       pan?.disconnect();
-    }, 40);
+    };
+    if (cut) glide(strip.output.gain, 0);
+    ringing.set(strip, [setTimeout(end, 40 + (cut ? 0 : 1000 * (strip.ring ?? 0))), end]);
   };
 
   const computePosition = (v) => {
@@ -759,12 +807,14 @@
       v.playing = true;
       if (v.buf) startSource(v, v.offset);
     },
-    stop(keyStr) {
+    // Stops a sound that has left the game, its effects with it.
+    cut(keyStr) { this.stop(keyStr, true); },
+    stop(keyStr, cut = false) {
       const v = voices.get(keyStr);
       if (v) {
         v.gen += 1;
         v.playing = false;
-        dropVoice(v);
+        dropVoice(v, cut);
         voices.delete(keyStr);
       }
       configs.delete(keyStr);
@@ -772,13 +822,15 @@
     },
     stopAll() {
       for (const keyStr of Array.from(voices.keys())) {
-        this.stop(keyStr);
+        this.cut(keyStr);
       }
+      for (const [timer, end] of ringing.values()) { clearTimeout(timer); end(); }
       for (const job of waiting.splice(0)) job.done(null);
       configs.clear();
       release(Array.from(buses.values(), bus => bus.chain).flat());
       for (const bus of buses.values()) release([bus]);
       buses.clear();
+      heard.clear();
       if (room) { room.wet.disconnect(); room = null; }
       graphOpen = false;
       graphFrames = 0;

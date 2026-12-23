@@ -409,8 +409,7 @@ impl Walk<'_, '_> {
             .gui
             .texture(self.ctx, self.input.store, self.input.doc_dir, &tex_id)
             .map(|t| t.0);
-        // (a canvas of its own is drawn for a ScreenGui's emitters only)
-        let layers = if self.screen.is_some() && self.input.render_state.is_some() {
+        let layers = if self.input.render_state.is_some() {
             roblox_editor_render::effects::Layers::read(d, em)
         } else {
             None
@@ -515,7 +514,9 @@ impl Walk<'_, '_> {
     }
 
     /// Puts an emitter's layered particles on a canvas of their own and
-    /// returns the quad that shows it.
+    /// returns the quad that shows it. In the world that is the canvas as the
+    /// last frame left it, at its own place: those guis are drawn before this
+    /// frame's canvases are.
     fn layered_canvas(&mut self, em: Ref, quads: super::canvas_gpu::LayeredQuads, me: &Down) -> Option<Mesh> {
         let rs = self.input.render_state?;
         let mut bounds = Rect::NOTHING;
@@ -554,7 +555,13 @@ impl Walk<'_, '_> {
             self.gui.gpu_canvas_groups.insert(em, target);
         }
         let target = self.gui.gpu_canvas_groups.get_mut(&em)?;
+        let drawn = target.job.rect;
         target.show_layered(rect, quads);
+        let rect = match self.screen {
+            Some(_) => rect,
+            None if kept.is_some() => drawn,
+            None => return None,
+        };
         let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
         Some(quad_mesh(rect, uv, target.tex_id, &|_| Color32::WHITE, 1))
     }
