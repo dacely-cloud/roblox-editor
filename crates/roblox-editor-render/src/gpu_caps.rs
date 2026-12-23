@@ -978,7 +978,9 @@ pub fn decide_lowend(caps: &GpuCaps) -> bool {
 
 mod adapters;
 mod backend;
-pub use adapters::{adapter_rank, discrete_headroom, force_fallback, rank_adapters, wanted_adapter_name};
+mod test_gpu;
+pub use adapters::{adapter_rank, discrete_headroom, force_fallback, is_software, rank_adapters, wanted_adapter_name};
+pub use test_gpu::{software_only, test_adapter, HARDWARE_SWITCH};
 pub use backend::{
     block_on, compact_mat_params, depth_as_float, depth_loads_as_float, depth_sample_type,
     gl_shader, pop_error_scope, shader_for, single_context_backend, single_layer_arrays_break,

@@ -32,13 +32,9 @@ impl Drop for TestDevice {
 }
 
 fn renderer() -> Option<(egui_wgpu::RenderState, roblox_editor_render::render::Renderer)> {
-    let instance = egui_wgpu::wgpu::Instance::default();
-    let Some(adapter) = roblox_editor_render::gpu_caps::block_on(
-        instance.request_adapter(&egui_wgpu::wgpu::RequestAdapterOptions::default()),
-    )
-    .ok() else {
-        return None;
-    };
+    let (instance, adapter) = roblox_editor_render::gpu_caps::test_adapter(
+        egui_wgpu::wgpu::InstanceDescriptor::new_without_display_handle(),
+    )?;
     let limits = roblox_editor_render::gpu_caps::required_limits(&adapter.limits());
     let desc = egui_wgpu::wgpu::DeviceDescriptor {
         required_limits: limits,

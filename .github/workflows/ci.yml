@@ -48,8 +48,11 @@ jobs:
           cargo check --workspace --all-targets --locked
           cargo test --test ui_glyphs --locked
       # Windows runs the full workspace test suite directly (avoids double metadata pass).
+      # (nobody else works on a runner's graphics: tests may use what it has)
       - if: runner.os != 'Linux'
         run: cargo test --workspace --locked
+        env:
+          RUSTUDIO_TEST_GPU: 1
 
   # macOS Apple Silicon (fast): runs on every PR and push to main.
   macos:
@@ -61,6 +64,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --locked
+        env:
+          RUSTUDIO_TEST_GPU: 1
 
   # macOS Intel (slow 3-core VM): runs on main pushes only so PRs aren't blocked ~50 min.
   macos-intel:
@@ -72,6 +77,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --locked
+        env:
+          RUSTUDIO_TEST_GPU: 1
 
   # roblox-editor.app for Apple Silicon and Intel in one (ad-hoc signed, not
   # notarized), built once on main pushes and reused by the v* tag release job.

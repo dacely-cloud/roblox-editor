@@ -890,8 +890,7 @@ mod tests {
 
     #[test]
     fn gpu_canvas_group_composites_user_texture_and_uicorner_sdf() {
-        let instance = wgpu::Instance::default();
-        let Some(adapter) = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok() else {
+        let Some((_instance, adapter)) = roblox_editor_render::gpu_caps::test_adapter(wgpu::InstanceDescriptor::new_without_display_handle()) else {
             return;
         };
         let Ok((device, queue)) = block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())) else {
@@ -986,8 +985,7 @@ mod tests {
     /// its own alpha, and a Warp moves what is read.
     #[test]
     fn layered_particles_erode_and_take_a_detail_and_a_warp() {
-        let instance = wgpu::Instance::default();
-        let Some(adapter) = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok() else {
+        let Some((_instance, adapter)) = roblox_editor_render::gpu_caps::test_adapter(wgpu::InstanceDescriptor::new_without_display_handle()) else {
             return;
         };
         let Ok((device, queue)) = block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())) else {
@@ -1071,8 +1069,7 @@ mod tests {
 
     #[test]
     fn gpu_canvas_group_nested_bottom_up_and_dirty_skip() {
-        let instance = wgpu::Instance::default();
-        let Some(adapter) = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok() else {
+        let Some((_instance, adapter)) = roblox_editor_render::gpu_caps::test_adapter(wgpu::InstanceDescriptor::new_without_display_handle()) else {
             return;
         };
         let Ok((device, queue)) = block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())) else {

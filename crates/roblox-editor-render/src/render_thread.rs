@@ -339,8 +339,7 @@ mod tests {
     #[test]
     fn another_instances_queue_is_another_owner() {
         let queue = || {
-            let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-            let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok()?;
+            let (_instance, adapter) = crate::gpu_caps::test_adapter(wgpu::InstanceDescriptor::new_without_display_handle())?;
             pollster::block_on(adapter.request_device(&Default::default())).ok().map(|(_, q)| q)
         };
         let Some(a) = queue() else {

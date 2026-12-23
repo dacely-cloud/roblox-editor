@@ -10,6 +10,11 @@ cargo build --release
 cargo test --workspace
 ```
 
+Tests draw in software and never take a graphics card, unless
+`RUSTUDIO_TEST_GPU=1` is set. Programs you start yourself do use the card: on
+a shared machine set `WGPU_FORCE_FALLBACK_ADAPTER=1` and, on Linux,
+`VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json` for them.
+
 The workspace is the app (`src/`) plus `crates/roblox-editor-account` (Roblox
 session, downloads, publishing) and `crates/roblox-editor-net` (Team Create /
 network protocol). Crates in `vendor/` are third-party; change them only

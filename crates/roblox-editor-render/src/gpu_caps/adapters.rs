@@ -6,9 +6,7 @@ use egui_wgpu::wgpu;
 /// GPU of a hybrid laptop (observed: it uses the discrete GPU by default).
 /// With WGPU_FORCE_FALLBACK_ADAPTER=1, software adapters rank first.
 pub fn adapter_rank(info: &wgpu::AdapterInfo, force_fallback: bool, wanted: Option<&str>) -> u32 {
-    let cpu = info.device_type == wgpu::DeviceType::Cpu
-        || info.name.contains("Microsoft Basic Render Driver")
-        || info.name.to_ascii_lowercase().contains("llvmpipe");
+    let cpu = is_software(info);
     let device = match info.device_type {
         wgpu::DeviceType::DiscreteGpu => 0,
         wgpu::DeviceType::IntegratedGpu => 1,
@@ -28,6 +26,13 @@ pub fn adapter_rank(info: &wgpu::AdapterInfo, force_fallback: bool, wanted: Opti
         0
     };
     soft * 1000 + other * 100 + api * 10 + device
+}
+
+/// Whether the processor does the drawing (llvmpipe, WARP).
+pub fn is_software(info: &wgpu::AdapterInfo) -> bool {
+    info.device_type == wgpu::DeviceType::Cpu
+        || info.name.contains("Microsoft Basic Render Driver")
+        || info.name.to_ascii_lowercase().contains("llvmpipe")
 }
 
 /// WGPU_FORCE_FALLBACK_ADAPTER=1: pick the software adapter (WARP on
@@ -55,12 +60,14 @@ fn named(info: &wgpu::AdapterInfo, wanted: &str) -> bool {
 
 /// The adapters in the order to try them: surface-compatible ones ranked
 /// by [`adapter_rank`] (so on Windows a real GPU through OpenGL beats WARP,
-/// the only DX12 adapter of an HD 4600 without a DX12 driver).
+/// the only DX12 adapter of an HD 4600 without a DX12 driver). Tests and what
+/// they start get software adapters only (`software_only`).
 pub fn rank_adapters(
     adapters: &[wgpu::Adapter],
     surface: Option<&wgpu::Surface<'_>>,
 ) -> Vec<wgpu::Adapter> {
     let fallback = force_fallback();
+    let software_only = super::software_only();
     let wanted = wanted_adapter_name();
     let wanted = wanted.as_deref();
     let mut found = false;
@@ -70,8 +77,14 @@ pub fn rank_adapters(
             continue;
         }
         let info = a.get_info();
+        if software_only && !is_software(&info) {
+            continue;
+        }
         found |= wanted.is_some_and(|w| named(&info, w));
         ranked.push((adapter_rank(&info, fallback, wanted), a));
+    }
+    if software_only && ranked.is_empty() {
+        log::error!(target: "roblox_editor::gpu", "no software adapter among {}: a test doesn't take the graphics card unless {}=1 is set", adapters.len(), super::HARDWARE_SWITCH);
     }
     if let Some(w) = wanted.filter(|_| !found) {
         log::warn!(target: "roblox_editor::gpu", "WGPU_ADAPTER_NAME={w}: no adapter that can draw here has that name; taking the default one");

@@ -24,7 +24,7 @@ async fn run(){
  }}
  }}
  "#);
- let instance=wgpu::Instance::default();let a=instance.request_adapter(&Default::default()).await.unwrap();let(d,q)=a.request_device(&Default::default()).await.unwrap();
+ let(_instance,a)=roblox_editor_render::gpu_caps::test_adapter(wgpu::InstanceDescriptor::new_without_display_handle()).unwrap();let(d,q)=a.request_device(&Default::default()).await.unwrap();
  let module=d.create_shader_module(wgpu::ShaderModuleDescriptor{label:Some("production DOF regression"),source:wgpu::ShaderSource::Wgsl(shader.into())});
  let pipeline=d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor{label:None,layout:None,module:&module,entry_point:Some("main"),compilation_options:Default::default(),cache:None});
  let out=d.create_buffer(&wgpu::BufferDescriptor{label:None,size:20,usage:wgpu::BufferUsages::STORAGE|wgpu::BufferUsages::COPY_SRC,mapped_at_creation:false});

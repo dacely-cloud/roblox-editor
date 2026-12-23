@@ -8,11 +8,11 @@ use egui_wgpu::wgpu;
 
 #[test]
 fn renderer_builds_on_opengl() {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+    let descriptor = wgpu::InstanceDescriptor {
         backends: wgpu::Backends::GL,
         ..wgpu::InstanceDescriptor::new_without_display_handle()
-    });
-    let Ok(adapter) = roblox_editor_render::gpu_caps::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
+    };
+    let Some((instance, adapter)) = roblox_editor_render::gpu_caps::test_adapter(descriptor) else {
         eprintln!("no OpenGL adapter here: skipped");
         return;
     };

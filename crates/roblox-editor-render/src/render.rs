@@ -1208,9 +1208,7 @@ mod gpu_tests {
 
     #[test]
     fn texture_vram_budget_steps_down_and_falls_back_cleanly() {
-        let instance = wgpu::Instance::default();
-        let adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all()));
-        let Some(adapter) = crate::gpu_caps::rank_adapters(&adapters, None).into_iter().next() else {
+        let Some((instance, adapter)) = crate::gpu_caps::test_adapter(wgpu::InstanceDescriptor::new_without_display_handle()) else {
             return;
         };
         let info = adapter.get_info();
@@ -1251,9 +1249,7 @@ mod gpu_tests {
     #[test]
     fn sun_disc_renders_crisp_white_core_with_sharp_dropoff() {
         let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let instance = wgpu::Instance::default();
-        let adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all()));
-        let Some(adapter) = crate::gpu_caps::rank_adapters(&adapters, None).into_iter().next() else {
+        let Some((instance, adapter)) = crate::gpu_caps::test_adapter(wgpu::InstanceDescriptor::new_without_display_handle()) else {
             return;
         };
         let limits = crate::gpu_caps::required_limits(&adapter.limits());
@@ -1564,8 +1560,7 @@ mod gpu_tests {
     #[test]
     #[ignore = "writes integrated full-domain renderer selection evidence"]
     fn export_integrated_grass_selection() {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).unwrap();
+        let (instance, adapter) = crate::gpu_caps::test_adapter(wgpu::InstanceDescriptor::new_without_display_handle()).unwrap();
         let limits = crate::gpu_caps::required_limits(&adapter.limits());
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor { required_limits: limits, ..Default::default() })).unwrap();
         let mut renderer = Renderer::new(&device, &queue);
@@ -1599,8 +1594,7 @@ mod gpu_tests {
     /// clouds, lower sample counts). Skipped with a note where there is no GPU.
     #[test]
     fn renderer_pipelines_build_on_this_gpu() {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
+        let Some((instance, adapter)) = crate::gpu_caps::test_adapter(wgpu::InstanceDescriptor::new_without_display_handle()) else {
             eprintln!("no GPU adapter here: skipped");
             return;
         };
@@ -1612,8 +1606,7 @@ mod gpu_tests {
     /// reduced binding set.
     #[test]
     fn renderer_builds_with_16_sampled_textures() {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
+        let Some((instance, adapter)) = crate::gpu_caps::test_adapter(wgpu::InstanceDescriptor::new_without_display_handle()) else {
             eprintln!("no GPU adapter here: skipped");
             return;
         };
@@ -1640,8 +1633,7 @@ mod gpu_tests {
     /// and draw without validation errors.
     #[test]
     fn renderer_builds_without_storage_buffers() {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
+        let Some((instance, adapter)) = crate::gpu_caps::test_adapter(wgpu::InstanceDescriptor::new_without_display_handle()) else {
             eprintln!("no GPU adapter here: skipped");
             return;
         };
@@ -1667,8 +1659,7 @@ mod gpu_tests {
     /// corners are over it but whose indexed form fits is still drawn.
     #[test]
     fn oversized_mesh_uploads_empty() {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
+        let Some((instance, adapter)) = crate::gpu_caps::test_adapter(wgpu::InstanceDescriptor::new_without_display_handle()) else {
             eprintln!("no GPU adapter: oversized_mesh_uploads_empty skipped");
             return;
         };
@@ -1704,8 +1695,7 @@ mod gpu_tests {
     /// when its new pose can be indexed within the buffer limit.
     #[test]
     fn oversized_skinned_mesh_keeps_its_slot_and_recovers() {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
+        let Some((instance, adapter)) = crate::gpu_caps::test_adapter(wgpu::InstanceDescriptor::new_without_display_handle()) else {
             eprintln!("no GPU adapter: oversized_skinned_mesh_keeps_its_slot_and_recovers skipped");
             return;
         };
@@ -1738,8 +1728,7 @@ mod gpu_tests {
 
     #[test]
     fn reset_place_gpu_resources_reclaims_textures_meshes_and_preserves_builtins() {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
+        let Some((instance, adapter)) = crate::gpu_caps::test_adapter(wgpu::InstanceDescriptor::new_without_display_handle()) else {
             eprintln!("no GPU adapter: reset_place_gpu_resources_reclaims_textures_meshes_and_preserves_builtins skipped");
             return;
         };
@@ -1850,8 +1839,7 @@ mod cull_tests {
     /// The renderer on this machine's GPU and egui's render state for it
     /// (None without an adapter), and a solid block to copy draws from.
     fn setup() -> Option<(Renderer, egui_wgpu::RenderState, PartDraw)> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok()?;
+        let (instance, adapter) = crate::gpu_caps::test_adapter(wgpu::InstanceDescriptor::new_without_display_handle())?;
         let limits = crate::gpu_caps::required_limits(&adapter.limits());
         let desc = wgpu::DeviceDescriptor { required_limits: limits, ..Default::default() };
         let (device, queue) = pollster::block_on(adapter.request_device(&desc)).ok()?;
