@@ -4060,6 +4060,34 @@ impl LightingState {
             || self.lightgrid_local_job.is_some()
     }
 
+    /// Seconds between two builds of the light grid while parts change. An
+    /// update of the grid shown (`same`: it has not moved) costs a few
+    /// milliseconds for the chunks touched, so it follows as soon as its
+    /// measured cost allows (LIGHTGRID_DUTY), and a creature's soft shadow
+    /// goes with it; before one was measured, and for builds from scratch,
+    /// the fixed intervals hold. Under --fixed-dt every run takes the same.
+    fn lightgrid_pause(&self, same: bool, is_playing: bool, moves: bool) -> f32 {
+        // A browser builds on this thread, between frames: seldom, and never
+        // for parts that only moved.
+        if cfg!(target_arch = "wasm32") && self.lightgrid_shown.is_some() {
+            return if moves { f32::INFINITY } else { mech::LIGHTGRID_WEB_REFRESH_S };
+        }
+        let most = if same && !is_playing {
+            0.016
+        } else if moves {
+            mech::LIGHTGRID_MOVES_REFRESH_S
+        } else {
+            mech::LIGHTGRID_REFRESH_S
+        };
+        if !same {
+            most
+        } else if roblox_editor_core::sim_clock::on() {
+            most.min(0.05)
+        } else {
+            self.lightgrid_cost.map_or(most, |cost| (cost / mech::LIGHTGRID_DUTY).max(0.016).min(most))
+        }
+    }
+
     /// How long until the next light grid update or worker completion needs a
     /// frame (so releasing a dragged part never leaves a stale voxel shadow
     /// frozen on screen until the next mouse move).
@@ -4083,17 +4111,10 @@ impl LightingState {
             });
         };
         if self.lightgrid_dirty {
-            let cadence = if cfg!(target_arch = "wasm32") && self.lightgrid_shown.is_some() {
-                6.0
-            } else if !is_playing && self.lightgrid_shown.is_some() {
-                0.016
-            } else {
-                mech::LIGHTGRID_REFRESH_S
-            };
-            want(cadence - since);
+            want(self.lightgrid_pause(self.lightgrid_shown.is_some(), is_playing, false) - since);
         }
         if self.lightgrid_moves && !cfg!(target_arch = "wasm32") {
-            want(mech::LIGHTGRID_MOVES_REFRESH_S - since);
+            want(self.lightgrid_pause(self.lightgrid_shown.is_some(), is_playing, true) - since);
         }
         if self.lightgrid_local_dirty {
             let local_since = self
@@ -4187,8 +4208,12 @@ pub struct LightingState {
     lightgrid_shown: Option<[i32; 3]>,
     lightgrid_at: Option<roblox_editor_core::time::Instant>,
     lightgrid_dirty: bool,
-    /// Only parts moved since (refreshed every LIGHTGRID_MOVES_REFRESH_S).
+    /// Only parts moved since.
     lightgrid_moves: bool,
+    /// Seconds the last update of the grid took (this thread's share and the
+    /// job's), and this thread's share of the build under way.
+    lightgrid_cost: Option<f32>,
+    lightgrid_gathered_s: f32,
     /// Hull bounds per (mesh id, CollisionFidelity) at unit size.
     lightgrid_hull_boxes: std::collections::HashMap<(String, u32), Vec<(Vec3, Vec3)>>,
     /// Each mesh part's CollisionFidelity as the gather last read it: a
@@ -4203,6 +4228,8 @@ pub struct LightingState {
     lightgrid_inputs: Option<((u64, u64, usize), Option<std::sync::Arc<Vec<u8>>>)>,
     /// Reusable scratch buffer for BVH-gathered part indices in `sync_lightgrid`.
     lightgrid_gather_scratch: Vec<usize>,
+    /// The words of `lightgrid_inputs`' hash (reused).
+    lightgrid_words: Vec<u32>,
     lightgrid_lights: Vec<roblox_editor_render::render::LightRaw>,
     #[allow(clippy::type_complexity)]
     lightgrid_job: Option<std::sync::mpsc::Receiver<(roblox_editor_render::lightgrid::GridBuild, Option<roblox_editor_render::lightgrid_gpu::GridUpload>, f64, Vec<((String, u32), Vec<(Vec3, Vec3)>)>, bool)>>,
@@ -4572,7 +4599,7 @@ impl Game {
             }
         }
         if let Some(rx) = &st.lightgrid_local_job {
-            match rx.try_recv() {
+            match roblox_editor_core::sim_clock::job_recv(rx) {
                 Ok((locals, upload, ms)) => {
                     // (the worker's own time, in the bench as a call per job)
                     roblox_editor_core::bench::add("lightgrid_local_job", ms, 1);
@@ -4608,6 +4635,9 @@ impl Game {
                     st.lightgrid_hull_boxes.extend(learnt);
                     if pending {
                         st.lightgrid_dirty = true;
+                    }
+                    if build.incremental {
+                        st.lightgrid_cost = Some(st.lightgrid_gathered_s + ms as f32 / 1e3);
                     }
                     roblox_editor_core::bench::add(if build.incremental { "lightgrid_job_incremental" } else { "lightgrid_job_full" }, 0.0, 1);
                     let roblox_editor_render::lightgrid::GridBuild { grid, occ, locals, state, .. } = build;
@@ -4697,30 +4727,18 @@ impl Game {
         let key = (origin, self.doc.id);
         let moved = st.lightgrid_key != Some(key);
         let since = st.lightgrid_at.map(|t| roblox_editor_core::sim_clock::scenery_since(t).as_secs_f32());
-        // On single-threaded wasm32, lightgrid rebuilds run synchronously on
-        // the main thread (~200ms); throttle ALL subsequent rebuilds (including
-        // camera chunk moves) once a grid is shown, and skip move-only rebuilds
-        // so flying/playing never suffers periodic 200-350ms lag spikes.
         let is_playing = self.play.is_some();
-        let run_grid = if cfg!(target_arch = "wasm32") && st.lightgrid_shown.is_some() {
-            let ready = since.is_none_or(|t| t >= 6.0);
-            ready && (moved || st.lightgrid_dirty)
-        } else {
-            // In Edit mode with an existing grid at this origin, incremental
-            // dirty-chunk updates run off-thread in ~1–3 ms — refresh every
-            // frame (~16 ms) so moving/scaling large parts never trails a
-            // stale skylight shadow behind them.
-            let dirty_refresh_s = if !is_playing && st.lightgrid_shown == Some(origin) {
-                0.016
-            } else {
-                mech::LIGHTGRID_REFRESH_S
-            };
-            let stale = (st.lightgrid_dirty && since.is_none_or(|t| t >= dirty_refresh_s))
-                || (st.lightgrid_moves && since.is_none_or(|t| t >= mech::LIGHTGRID_MOVES_REFRESH_S));
-            moved || stale
-        };
+        let same = !moved && st.lightgrid_shown == Some(origin);
+        let due = |pause: f32| since.is_none_or(|t| t >= pause);
+        let stale = (st.lightgrid_dirty && due(st.lightgrid_pause(same, is_playing, false)))
+            || (st.lightgrid_moves && due(st.lightgrid_pause(same, is_playing, true)));
+        // A browser builds on this thread: a build from scratch (~200 ms)
+        // waits its interval when the camera moved on, too.
+        let web = cfg!(target_arch = "wasm32") && st.lightgrid_shown.is_some();
+        let run_grid = stale || (moved && (!web || due(mech::LIGHTGRID_WEB_REFRESH_S)));
         if run_grid && st.lightgrid_job.is_none() && st.lightgrid_local_job.is_none() {
             let _b = roblox_editor_core::bench::scope("lightgrid");
+            let began = roblox_editor_core::time::Instant::now();
             // The terrain's share, read again only when the grid moved or
             // the terrain changed.
             let scope = roblox_editor_core::bench::scope("lg_terrain");
@@ -4793,13 +4811,10 @@ impl Game {
             drop(scope);
             let scope = roblox_editor_core::bench::scope("lg_inputs");
             let inputs_sig = {
-                use std::hash::{Hash, Hasher};
-                let mut h1 = std::collections::hash_map::DefaultHasher::new();
-                let mut h2 = rustc_hash::FxHasher::default();
-                let mut feed = |v: u32| {
-                    v.hash(&mut h1);
-                    v.hash(&mut h2);
-                };
+                use std::hash::Hasher;
+                let mut words = std::mem::take(&mut st.lightgrid_words);
+                words.clear();
+                let mut feed = |v: u32| words.push(v);
                 for v in origin {
                     feed(v as u32);
                 }
@@ -4838,6 +4853,12 @@ impl Game {
                         }
                     }
                 }
+                let bytes: &[u8] = bytemuck::cast_slice(&words);
+                let mut h1 = std::collections::hash_map::DefaultHasher::new();
+                h1.write(bytes);
+                let mut h2 = rustc_hash::FxHasher::default();
+                h2.write(bytes);
+                st.lightgrid_words = words;
                 (h1.finish(), h2.finish(), prims.len())
             };
             let same_terrain = match (&terrain, &st.lightgrid_inputs) {
@@ -4926,6 +4947,7 @@ impl Game {
             st.lightgrid_at = Some(roblox_editor_core::sim_clock::scenery_now());
             st.lightgrid_dirty = pending_meshes;
             st.lightgrid_moves = false;
+            st.lightgrid_gathered_s = began.elapsed().as_secs_f32();
             }
         }
         // Lights changed, voxels didn't: re-light the boxes of the lights

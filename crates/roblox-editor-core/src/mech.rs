@@ -335,8 +335,10 @@ pub const LIGHTGRID_CHUNKS: [usize; 3] = [8, 4, 8]; // chunks (32×16×32 voxels
 pub const LIGHTGRID_CHUNKS: [usize; 3] = [4, 2, 4]; // 128×32×128 voxels on wasm32/iOS/Android (8× less CPU+GPU RAM: ~14 MB vs ~134 MB)
 pub const LIGHTGRID_NORMAL_OFFSET: f32 = 6.0; // studs out along the normal the shaders read the grid (DefaultUnified*VS, SmoothClusterVS: pos + normal × 6)
 pub const LIGHTGRID_BORDER: f32 = 0.4921875; // the shaders take the grid only within this share of its size from its centre, per axis, and open sky beyond (CB0 LightConfig3, read from memory: 0.5 − 1/128)
-pub const LIGHTGRID_MOVES_REFRESH_S: f32 = 1.5; // ...and after parts only moved (characters, enemies) at most this often
-pub const LIGHTGRID_REFRESH_S: f32 = 0.25; // rebuild after a part or terrain edit at most this often (Studio updates the touched chunks over a few frames)
+pub const LIGHTGRID_REFRESH_S: f32 = 0.25; // rebuild after a part or terrain edit at most this often until an update on the last grid has been timed
+pub const LIGHTGRID_MOVES_REFRESH_S: f32 = 1.5; // ...and after parts only moved (characters, enemies)
+pub const LIGHTGRID_WEB_REFRESH_S: f32 = 6.0; // ...and in a browser, where the grid is built between frames
+pub const LIGHTGRID_DUTY: f32 = 0.1; // share of the time spent on updates of the last grid while parts keep changing: each waits its own cost divided by this (Studio updates the touched chunks over a few frames)
 pub const LIGHTGRID_LOCAL_PATCH_MAX: usize = 16_384; // bound synchronous light accumulation plus filter voxels; larger updates run on a worker
 // Local lights blocked by parts (round 26, lightocc.rs; corpus lightwall-soft
 // / lightwall-real, docs/MECHANICS.md "Round 26"). Studio: Shadows on blocks them
