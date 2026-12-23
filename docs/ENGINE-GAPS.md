@@ -686,8 +686,8 @@ Closed with it:
 - **ParticleEmitter's Detail, Warp and AlphaErosion** (a Studio beta). Roblox
   publishes no shader: the erosion curve, the detail lying over the image by
   its own alpha, and scrolling along the particle's own axes are estimates.
-  ParticleEmitter2D draws them in a ScreenGui; under a SurfaceGui or
-  BillboardGui its particles show without them.
+  A ParticleEmitter2D under a SurfaceGui or BillboardGui draws them one frame
+  late.
 - **AssetService:ComposeDecalAsync** flattens up to eight layers on the CPU
   (`domains/assets_cloud_compose.rs`). The blending on stored values, the
   result's size and the error texts are estimates.
