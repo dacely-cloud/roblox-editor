@@ -372,59 +372,77 @@ impl DualLdl {
         s
     }
 
-    /// K entry (row r of connector i, row q of connector k) per lane, f32 sums widened
-    /// (DUAL §4.1 step 2: s_A·(J_r,A·W_q,A) + s_B·(J_r,B·W_q,B) over the shared bodies).
-    fn entry(&self, i: usize, r: usize, k: usize, q: usize) -> [f64; 2] {
+    /// The sides (offsets into a row's four vectors) where connector i meets connector k
+    /// at the same sim body, with k's body scale there.
+    fn shared_sides(&self, i: usize, k: usize) -> ([(usize, usize, f32); 4], usize) {
         let (ci, ck) = (&self.conns[i], &self.conns[k]);
-        let ri = &self.rows[(self.row_start[i] as usize) + r];
-        let rk = &self.rows[(self.row_start[k] as usize) + q];
-        let (si, sk) = (self.scale[i], self.scale[k]);
+        let sk = self.scale[k];
+        let mut sides = [(0, 0, 0.0); 4];
+        let mut n = 0;
+        for (xa, bi) in [(0usize, ci.a), (2, ci.b)] {
+            for (ya, bk, sc) in [(0usize, ck.a, sk[0]), (2, ck.b, sk[1])] {
+                if bi == bk && self.sim(bi) {
+                    sides[n] = (xa, ya, sc);
+                    n += 1;
+                }
+            }
+        }
+        (sides, n)
+    }
+
+    /// K entry (a row of connector i, a row of connector k) per lane, f32 sums widened
+    /// (DUAL §4.1 step 2: s_A·(J_r,A·W_q,A) + s_B·(J_r,B·W_q,B) over the shared bodies).
+    #[inline]
+    fn entry(ri: &LdlRow, rk: &LdlRow, sides: &[(usize, usize, f32)]) -> [f64; 2] {
         let mut out = [0.0f64; 2];
         for l in 0..2 {
+            let (j, w) = (&ri.j[l], &rk.w[l]);
             let mut acc = 0.0f32;
-            // side x of i against side y of k when they are the same sim body
-            for (xa, bi) in [(0usize, ci.a), (2, ci.b)] {
-                for (ya, bk) in [(0usize, ck.a), (2, ck.b)] {
-                    if bi != bk || !self.sim(bi) {
-                        continue;
-                    }
-                    let sc = if ya == 0 { sk[0] } else { sk[1] };
-                    let _ = si;
-                    acc += sc * (ri.j[l][xa].dot(rk.w[l][ya]) + ri.j[l][xa + 1].dot(rk.w[l][ya + 1]));
-                }
+            for &(xa, ya, sc) in sides {
+                acc += sc * (j[xa].dot(w[ya]) + j[xa + 1].dot(w[ya + 1]));
             }
             out[l] = acc as f64;
         }
         out
     }
 
+    /// The rows of connector k.
+    fn conn(&self, k: usize) -> &[LdlRow] {
+        &self.rows[self.row_start[k] as usize..self.row_start[k + 1] as usize]
+    }
+
+    /// Diagonal blocks hold their lower triangle only: nothing reads the upper one.
     fn numeric(&mut self) {
         let nv = self.sym.n_values;
-        self.vals.clear();
-        self.vals.resize(nv, [0.0; 2]);
+        let mut vals = std::mem::take(&mut self.vals);
+        vals.clear();
+        vals.resize(nv, [0.0; 2]);
         let n = self.conns.len();
         // assemble: diagonal blocks (+ε on the diagonal) and the off-diagonal blocks of
         // coupled connectors (fill-in blocks stay 0)
         for k in 0..n {
             let nk = self.conns[k].n as usize;
             let d = self.sym.diag_off[k] as usize;
-            for r in 0..nk {
-                for q in 0..nk {
-                    let mut e = self.entry(k, r, k, q);
-                    if r == q {
-                        e[0] += self.eps[k][0] as f64;
-                        e[1] += self.eps[k][1] as f64;
-                    }
-                    self.vals[d + r * nk + q] = e;
+            let rows_k = self.conn(k);
+            let (sides, ns) = self.shared_sides(k, k);
+            for (r, ri) in rows_k.iter().enumerate() {
+                let row = &mut vals[d + r * nk..][..nk];
+                for (e, rk) in row[..=r].iter_mut().zip(rows_k) {
+                    *e = Self::entry(ri, rk, &sides[..ns]);
                 }
+                row[r][0] += self.eps[k][0] as f64;
+                row[r][1] += self.eps[k][1] as f64;
             }
             for li in self.sym.lower_start[k]..self.sym.lower_start[k + 1] {
                 let (i, off) = self.sym.lower[li as usize];
-                let i = i as usize;
-                let ni = self.conns[i].n as usize;
-                for r in 0..ni {
-                    for q in 0..nk {
-                        self.vals[off as usize + r * nk + q] = self.entry(i, r, k, q);
+                let (sides, ns) = self.shared_sides(i as usize, k);
+                if ns == 0 {
+                    continue;
+                }
+                for (r, ri) in self.conn(i as usize).iter().enumerate() {
+                    let row = &mut vals[off as usize + r * nk..][..nk];
+                    for (e, rk) in row.iter_mut().zip(rows_k) {
+                        *e = Self::entry(ri, rk, &sides[..ns]);
                     }
                 }
             }
@@ -433,26 +451,37 @@ impl DualLdl {
         for k in 0..n {
             let nk = self.conns[k].n as usize;
             let d = self.sym.diag_off[k] as usize;
-            dense_ldl(&mut self.vals[d..d + nk * nk], nk);
+            dense_ldl(&mut vals[d..d + nk * nk], nk);
             let (ls, le) = (self.sym.lower_start[k] as usize, self.sym.lower_start[k + 1] as usize);
+            if ls == le {
+                continue;
+            }
+            let mut lk = [[[0.0f64; 2]; MAX_BLOCK]; MAX_BLOCK];
+            let mut dk = [[0.0f64; 2]; MAX_BLOCK];
+            for q in 0..nk {
+                lk[q][..q].copy_from_slice(&vals[d + q * nk..][..q]);
+                dk[q] = vals[d + q * nk + q];
+            }
+            let dk = &dk[..nk];
             // X_i = A_ik · L_k⁻ᵀ (kept in place), then the Schur updates A_ij −= X_i·D_k⁻¹·X_jᵀ,
             // finally L_ik = X_i·D_k⁻¹
             for li in ls..le {
                 let (i, off) = self.sym.lower[li];
                 let ni = self.conns[i as usize].n as usize;
-                for r in 0..ni {
-                    for q in 0..nk {
-                        let mut x = self.vals[off as usize + r * nk + q];
-                        for t in 0..q {
-                            let l = self.vals[d + q * nk + t];
-                            let xt = self.vals[off as usize + r * nk + t];
+                for row in vals[off as usize..][..ni * nk].chunks_exact_mut(nk.max(1)) {
+                    for q in 1..nk {
+                        let (known, rest) = row.split_at_mut(q);
+                        let mut x = rest[0];
+                        for (xt, l) in known.iter().zip(&lk[q]) {
                             x[0] -= xt[0] * l[0];
                             x[1] -= xt[1] * l[1];
                         }
-                        self.vals[off as usize + r * nk + q] = x;
+                        rest[0] = x;
                     }
                 }
             }
+            // (a zero pivot, a row with no sim body, contributes nothing)
+            let regular = dk.iter().all(|p| p[0] != 0.0 && p[1] != 0.0);
             for a in ls..le {
                 let (i, oi) = self.sym.lower[a];
                 let ni = self.conns[i as usize].n as usize;
@@ -471,19 +500,27 @@ impl DualLdl {
                     };
                     let Some(t) = target else { continue };
                     for r in 0..ni {
-                        for c in 0..nj {
+                        let mut xi = [[0.0f64; 2]; MAX_BLOCK];
+                        xi[..nk].copy_from_slice(&vals[oi as usize + r * nk..][..nk]);
+                        let columns = if i == j { r + 1 } else { nj };
+                        for c in 0..columns {
+                            let xj = &vals[oj as usize + c * nk..][..nk];
                             let mut acc = [0.0f64; 2];
-                            for q in 0..nk {
-                                let dq = self.vals[d + q * nk + q];
-                                let xi = self.vals[oi as usize + r * nk + q];
-                                let xj = self.vals[oj as usize + c * nk + q];
-                                for l in 0..2 {
-                                    if dq[l] != 0.0 {
-                                        acc[l] += xi[l] * xj[l] / dq[l];
+                            if regular {
+                                for ((xi, xj), p) in xi.iter().zip(xj).zip(dk) {
+                                    acc[0] += xi[0] * xj[0] / p[0];
+                                    acc[1] += xi[1] * xj[1] / p[1];
+                                }
+                            } else {
+                                for ((xi, xj), p) in xi.iter().zip(xj).zip(dk) {
+                                    for l in 0..2 {
+                                        if p[l] != 0.0 {
+                                            acc[l] += xi[l] * xj[l] / p[l];
+                                        }
                                     }
                                 }
                             }
-                            let e = &mut self.vals[t + r * nj + c];
+                            let e = &mut vals[t + r * nj + c];
                             e[0] -= acc[0];
                             e[1] -= acc[1];
                         }
@@ -493,17 +530,16 @@ impl DualLdl {
             for li in ls..le {
                 let (i, off) = self.sym.lower[li];
                 let ni = self.conns[i as usize].n as usize;
-                for r in 0..ni {
-                    for q in 0..nk {
-                        let dq = self.vals[d + q * nk + q];
-                        let x = &mut self.vals[off as usize + r * nk + q];
+                for row in vals[off as usize..][..ni * nk].chunks_exact_mut(nk.max(1)) {
+                    for (x, p) in row.iter_mut().zip(dk) {
                         for l in 0..2 {
-                            x[l] = if dq[l] != 0.0 { x[l] / dq[l] } else { 0.0 };
+                            x[l] = if p[l] != 0.0 { x[l] / p[l] } else { 0.0 };
                         }
                     }
                 }
             }
         }
+        self.vals = vals;
         // pivot ratio per component (Studio, STEP §3.3a): max / min of the v-lane
         // pivots as f32, `<=` compares, 0 when empty
         self.ratio.clear();
@@ -701,4 +737,213 @@ fn unpack(x: &[f32; 24]) -> [[Vec3; 4]; 2] {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod factor_tests {
+    use super::*;
+
+    /// The factorisation as DUAL §4.1 states it, entry by entry: what `numeric` must equal.
+    impl DualLdl {
+        fn entry_plain(&self, i: usize, r: usize, k: usize, q: usize) -> [f64; 2] {
+        let (ci, ck) = (&self.conns[i], &self.conns[k]);
+        let ri = &self.rows[(self.row_start[i] as usize) + r];
+        let rk = &self.rows[(self.row_start[k] as usize) + q];
+        let (si, sk) = (self.scale[i], self.scale[k]);
+        let mut out = [0.0f64; 2];
+        for l in 0..2 {
+            let mut acc = 0.0f32;
+            // side x of i against side y of k when they are the same sim body
+            for (xa, bi) in [(0usize, ci.a), (2, ci.b)] {
+                for (ya, bk) in [(0usize, ck.a), (2, ck.b)] {
+                    if bi != bk || !self.sim(bi) {
+                        continue;
+                    }
+                    let sc = if ya == 0 { sk[0] } else { sk[1] };
+                    let _ = si;
+                    acc += sc * (ri.j[l][xa].dot(rk.w[l][ya]) + ri.j[l][xa + 1].dot(rk.w[l][ya + 1]));
+                }
+            }
+            out[l] = acc as f64;
+        }
+        out
+    }
+
+    fn numeric_plain(&mut self) {
+        let nv = self.sym.n_values;
+        self.vals.clear();
+        self.vals.resize(nv, [0.0; 2]);
+        let n = self.conns.len();
+        // assemble: diagonal blocks (+ε on the diagonal) and the off-diagonal blocks of
+        // coupled connectors (fill-in blocks stay 0)
+        for k in 0..n {
+            let nk = self.conns[k].n as usize;
+            let d = self.sym.diag_off[k] as usize;
+            for r in 0..nk {
+                for q in 0..nk {
+                    let mut e = self.entry_plain(k, r, k, q);
+                    if r == q {
+                        e[0] += self.eps[k][0] as f64;
+                        e[1] += self.eps[k][1] as f64;
+                    }
+                    self.vals[d + r * nk + q] = e;
+                }
+            }
+            for li in self.sym.lower_start[k]..self.sym.lower_start[k + 1] {
+                let (i, off) = self.sym.lower[li as usize];
+                let i = i as usize;
+                let ni = self.conns[i].n as usize;
+                for r in 0..ni {
+                    for q in 0..nk {
+                        self.vals[off as usize + r * nk + q] = self.entry_plain(i, r, k, q);
+                    }
+                }
+            }
+        }
+        // right-looking block LDLᵀ in elimination (connector) order
+        for k in 0..n {
+            let nk = self.conns[k].n as usize;
+            let d = self.sym.diag_off[k] as usize;
+            dense_ldl(&mut self.vals[d..d + nk * nk], nk);
+            let (ls, le) = (self.sym.lower_start[k] as usize, self.sym.lower_start[k + 1] as usize);
+            // X_i = A_ik · L_k⁻ᵀ (kept in place), then the Schur updates A_ij −= X_i·D_k⁻¹·X_jᵀ,
+            // finally L_ik = X_i·D_k⁻¹
+            for li in ls..le {
+                let (i, off) = self.sym.lower[li];
+                let ni = self.conns[i as usize].n as usize;
+                for r in 0..ni {
+                    for q in 0..nk {
+                        let mut x = self.vals[off as usize + r * nk + q];
+                        for t in 0..q {
+                            let l = self.vals[d + q * nk + t];
+                            let xt = self.vals[off as usize + r * nk + t];
+                            x[0] -= xt[0] * l[0];
+                            x[1] -= xt[1] * l[1];
+                        }
+                        self.vals[off as usize + r * nk + q] = x;
+                    }
+                }
+            }
+            for a in ls..le {
+                let (i, oi) = self.sym.lower[a];
+                let ni = self.conns[i as usize].n as usize;
+                for bq in ls..le {
+                    let (j, oj) = self.sym.lower[bq];
+                    if j > i {
+                        continue;
+                    }
+                    let nj = self.conns[j as usize].n as usize;
+                    // target block: (i, j) with i ≥ j: diagonal of i, or L[i][j] stored under j
+                    let target = if i == j {
+                        Some(self.sym.diag_off[i as usize] as usize)
+                    } else {
+                        let (s, e) = (self.sym.lower_start[j as usize] as usize, self.sym.lower_start[j as usize + 1] as usize);
+                        self.sym.lower[s..e].iter().find(|(x, _)| *x == i).map(|(_, o)| *o as usize)
+                    };
+                    let Some(t) = target else { continue };
+                    for r in 0..ni {
+                        for c in 0..nj {
+                            let mut acc = [0.0f64; 2];
+                            for q in 0..nk {
+                                let dq = self.vals[d + q * nk + q];
+                                let xi = self.vals[oi as usize + r * nk + q];
+                                let xj = self.vals[oj as usize + c * nk + q];
+                                for l in 0..2 {
+                                    if dq[l] != 0.0 {
+                                        acc[l] += xi[l] * xj[l] / dq[l];
+                                    }
+                                }
+                            }
+                            let e = &mut self.vals[t + r * nj + c];
+                            e[0] -= acc[0];
+                            e[1] -= acc[1];
+                        }
+                    }
+                }
+            }
+            for li in ls..le {
+                let (i, off) = self.sym.lower[li];
+                let ni = self.conns[i as usize].n as usize;
+                for r in 0..ni {
+                    for q in 0..nk {
+                        let dq = self.vals[d + q * nk + q];
+                        let x = &mut self.vals[off as usize + r * nk + q];
+                        for l in 0..2 {
+                            x[l] = if dq[l] != 0.0 { x[l] / dq[l] } else { 0.0 };
+                        }
+                    }
+                }
+            }
+        }
+    }
+    }
+
+    struct Dice(u64);
+    impl Dice {
+        fn next(&mut self, below: u64) -> u64 {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (self.0 >> 33) % below
+        }
+        fn vec(&mut self) -> Vec3 {
+            let mut f = || self.next(20001) as f32 / 1000.0 - 10.0;
+            Vec3::new(f(), f(), f())
+        }
+    }
+
+    /// Everything the solve reads, as bits: diagonal blocks up to the diagonal, and L.
+    fn read_values(s: &DualLdl) -> Vec<[u64; 2]> {
+        let mut out = Vec::new();
+        for k in 0..s.conns.len() {
+            let nk = s.conns[k].n as usize;
+            let d = s.sym.diag_off[k] as usize;
+            for r in 0..nk {
+                out.extend(s.vals[d + r * nk..=d + r * nk + r].iter().map(|v| v.map(f64::to_bits)));
+            }
+            for &(i, off) in &s.sym.lower[s.sym.lower_start[k] as usize..s.sym.lower_start[k + 1] as usize] {
+                let len = s.conns[i as usize].n as usize * nk;
+                out.extend(s.vals[off as usize..][..len].iter().map(|v| v.map(f64::to_bits)));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn the_factor_keeps_every_bit_of_the_entry_by_entry_one() {
+        let mut dice = Dice(7);
+        let (mut coupled, mut singular) = (0, 0);
+        for _ in 0..400 {
+            let bodies = 2 + dice.next(8) as u32;
+            let sim = 1 + dice.next(bodies as u64) as u32;
+            let mut s = DualLdl::default();
+            s.begin(sim);
+            for key in 0..1 + dice.next(10) {
+                let a = dice.next(bodies as u64) as u32;
+                let b = if dice.next(6) == 0 { NONE } else { dice.next(bodies as u64) as u32 };
+                let rows: Vec<LdlRow> = (0..1 + dice.next(MAX_BLOCK as u64))
+                    .map(|_| {
+                        let mut row = LdlRow::default();
+                        // (some rows act on nothing: zero pivots)
+                        if dice.next(12) != 0 {
+                            for l in 0..2 {
+                                for x in 0..4 {
+                                    row.j[l][x] = dice.vec();
+                                    row.w[l][x] = row.j[l][x] * 0.25;
+                                }
+                            }
+                        }
+                        row
+                    })
+                    .collect();
+                let eps = if dice.next(4) == 0 { [0.0; 2] } else { [1e-3, 1e-1] };
+                s.push_conn(key, a, b, &rows, [1.0, 0.5], eps);
+            }
+            s.factor();
+            let new = read_values(&s);
+            s.numeric_plain();
+            assert_eq!(new, read_values(&s));
+            coupled += usize::from(!s.sym.lower.is_empty());
+            singular += usize::from(new.iter().any(|v| v[0] == 0));
+        }
+        assert!(coupled > 100 && singular > 50, "{coupled} {singular}");
+    }
 }
