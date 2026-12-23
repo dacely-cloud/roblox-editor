@@ -212,7 +212,7 @@ async function verify(browser, host, origin, layout) {
     let png = await screenshot();
     // On slow adapters Play can begin well before character replication.
     // Wait for the fixture's spawn signal before sending camera input.
-    if (!kind && !process.argv[2]) {
+    if (!kind) {
       const deadline = Date.now() + 30000;
       while (!await hasPart(png) && Date.now() < deadline) png = await screenshot(350);
     }
