@@ -4212,6 +4212,7 @@ struct ViewportPipelines {
     plain_spec_enabled: bool,
     /// Depth-only opaque parts (fs_depth_prepass), [cull back, two-sided].
     depth_prepass: [std::sync::OnceLock<wgpu::RenderPipeline>; 2],
+    glass_surface: [std::sync::OnceLock<wgpu::RenderPipeline>; 2],
     /// opaque_plain further specialised to a frame's globals (shader.wgsl
     /// SPEC_GLOBALS, render.rs spec_mask), made on a worker the first time a
     /// mask is seen (None while it compiles: opaque_plain draws meanwhile).
@@ -4543,6 +4544,7 @@ impl ViewportPipelines {
             opaque_plain,
             plain_spec_enabled,
             depth_prepass: std::array::from_fn(|_| std::sync::OnceLock::new()),
+            glass_surface: std::array::from_fn(|_| std::sync::OnceLock::new()),
             plain_spec: Default::default(),
             plain_src: (spec_base, part_layout, ms),
             transparent_culled: std::sync::OnceLock::new(),
@@ -4926,18 +4928,29 @@ impl ViewportPipelines {
         }))
     }
 
-    // Depth prepass: a few depth ulps farther than the surface (reversed
-    // Z), so the opaque draws' own Greater test still passes for the
-    // nearest surface and picks it exactly as without the prepass.
+    // Depth prepass: a small share farther than the surface (reversed Z), so
+    // the opaque draws' own Greater test still passes for the nearest surface
+    // and picks it exactly as without the prepass. The vertex shader moves it:
+    // what a pipeline's constant bias does to a large triangle differs between
+    // GPUs, and some left black bands on the ground.
     fn depth_prepass(&self, device: &wgpu::Device, two_sided: usize) -> &wgpu::RenderPipeline {
         self.depth_prepass[two_sided].get_or_init(|| {
             let cull = if two_sided == 0 { Some(wgpu::Face::Back) } else { None };
             let buffers = part_vertex_buffers();
             self.make_c(
-                device, "depth prepass", "vs_part", "fs_depth_prepass", &buffers,
+                device, "depth prepass", "vs_depth_prepass", "fs_depth_prepass", &buffers,
                 wgpu::PrimitiveTopology::TriangleList, cull, true, wgpu::CompareFunction::Greater, None, &[],
-                wgpu::DepthBiasState { constant: roblox_editor_core::mech::SCENE_PREPASS_DEPTH_BIAS, slope_scale: 0.0, clamp: 0.0 },
+                Default::default(),
             )
+        })
+    }
+
+    /// The glass parts' own depth, for the passes that read it.
+    fn glass_surface(&self, device: &wgpu::Device, two_sided: usize) -> &wgpu::RenderPipeline {
+        self.glass_surface[two_sided].get_or_init(|| {
+            let cull = if two_sided == 0 { Some(wgpu::Face::Back) } else { None };
+            self.make(device, "glass surface depth", "vs_part", "fs_depth_prepass", &part_vertex_buffers(),
+                wgpu::PrimitiveTopology::TriangleList, cull, true, wgpu::CompareFunction::Greater, None)
         })
     }
 
@@ -12354,7 +12367,7 @@ impl Renderer {
                         pass.set_pipeline(if layered {
                             viewport.layered_glass(device, cull)
                         } else {
-                            viewport.depth_prepass(device, usize::from(!cull))
+                            viewport.glass_surface(device, usize::from(!cull))
                         });
                         draw_scene_dynamic(&mut pass, r.0, r.1..r.2, &mut calls);
                     }
