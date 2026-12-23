@@ -683,3 +683,31 @@ fn the_server_decides_what_a_guest_drags() {
         p.on_server("assert(math.abs(workspace.Line.Position.X - 13) < 1e-3, tostring(workspace.Line.Position))");
     });
 }
+
+/// Whoever hears Landed reads the speed the character came with, not what its legs left of it: the
+/// default sound script plays the landing from 75 studs/s on.
+#[test]
+fn a_guest_lands_with_the_speed_of_its_fall() {
+    Pair::each(|p| {
+        p.on_client(
+            "hum.StateChanged:Connect(function(_, new)
+                 if new == Enum.HumanoidStateType.Landed then _G.v, _G.state = -root.AssemblyLinearVelocity.Y, hum:GetState() end
+             end)
+             game:GetService('RunService').Heartbeat:Connect(function()
+                 if _G.v then _G.played = _G.played or root.Landing.Playing end
+             end)",
+        );
+        for height in [8, 40, 100, 420] {
+            p.on_client(&format!("_G.v, _G.played, _G.rest = nil, nil, _G.rest or root.Position.Y root.CFrame = CFrame.new(0, _G.rest + {height}, 40) root.AssemblyLinearVelocity = Vector3.zero"));
+            p.until_client("_G.v");
+            p.tick(90);
+            p.on_client(&format!(
+                "local fell = math.sqrt(2 * workspace.Gravity * {height})
+                 assert(_G.state == Enum.HumanoidStateType.Landed, tostring(_G.state))
+                 -- (the legs feel the floor before the body is down to its rest)
+                 assert(_G.v > fell * 0.8 and _G.v < fell + 1, `{height} studs: landed at {{_G.v}}, fell at {{fell}}`)
+                 assert((_G.played == true) == (_G.v > 75), `{height} studs: the landing sound at {{_G.v}}`)"
+            ));
+        }
+    });
+}

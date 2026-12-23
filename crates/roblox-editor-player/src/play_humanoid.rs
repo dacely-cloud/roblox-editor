@@ -123,6 +123,9 @@ pub(super) struct HumFrameOut {
     /// The state changes of this rendered frame's earlier simulation
     /// frames, in order (fixed simulation: `absorb_earlier`).
     pub earlier_state_changes: Vec<(State, State)>,
+    /// What the character's own client heard before the world stepped
+    /// (`tell_own_states`): this many of the state changes, and the speed.
+    pub told: (usize, bool),
     pub seat_change: Option<SeatChange>,
     pub move_event: Option<(&'static str, f32)>,
     pub running_speed: Option<f32>,
@@ -140,6 +143,7 @@ impl Default for HumFrameOut {
             touches: None,
             state_change: None,
             earlier_state_changes: Vec::new(),
+            told: (0, false),
             seat_change: None,
             move_event: None,
             running_speed: None,
@@ -155,6 +159,9 @@ impl HumFrameOut {
     /// rendered frame produced, kept for the frame's events (the latest
     /// value of each one-off, every state change in order).
     pub fn absorb_earlier(&mut self, earlier: HumFrameOut) {
+        // (`tell_own_states` tells nothing after a frame it left out, so what was told comes first.)
+        let own_speed = self.move_event.is_some() || self.running_speed.is_some();
+        self.told = (earlier.told.0 + self.told.0, if own_speed { self.told.1 } else { earlier.told.1 });
         let mut states = earlier.earlier_state_changes;
         states.extend(earlier.state_change);
         states.append(&mut self.earlier_state_changes);
@@ -418,6 +425,47 @@ impl Game {
                 }
                 rt.dispatch();
             });
+        }
+    }
+
+    /// The character's own client hears its new state before Stepped and before the world steps, as
+    /// the server hears its NPCs' (`npc_pre`), so a handler reads the speed the character came with:
+    /// after the step the legs have caught a fall, and Roblox's own sound script, which plays the
+    /// landing from 75 studs/s on, never would. Scripts see the same in Roblox: Landed fires before
+    /// the ground is touched (devforum 1434548) and before the fall's velocity is gone (1757017).
+    /// Seats wait for the step, for their weld and SeatPart arrive with it; `carried` = what the
+    /// rendered frame's earlier simulation frames left (a frame after an untold one waits too).
+    pub(super) fn tell_own_states(&mut self, outs: &mut [(usize, HumFrameOut)], carried: &HashMap<usize, HumFrameOut>) {
+        if self.preview_side() == Some(Side::Server) {
+            return;
+        }
+        for (idx, out) in outs {
+            if out.seat_change.is_some() || out.state_change.is_none() && out.move_event.is_none() && out.running_speed.is_none()
+                || carried.get(idx).is_some_and(|c| c.seat_change.is_some() || c.told.0 < c.earlier_state_changes.len() + c.state_change.iter().len())
+            {
+                continue;
+            }
+            self.swap_client(*idx);
+            let own = |s: &PlaySession| s.character.as_ref().is_some_and(|c| c.remote.is_none()) && s.bg_stepped;
+            let Some(h) = self.play.as_ref().filter(|s| own(s)).and_then(|s| s.map.s2c.get(&out.humanoid).copied()) else { continue };
+            let ev = HumPhaseEvents {
+                client_idx: *idx,
+                state_changes: out.state_change.into_iter().collect(),
+                seat_change: None,
+                move_event: out.move_event,
+                running_speed: out.running_speed,
+                humanoid_server: Some(h),
+                seat_server: None,
+                told: (0, false),
+            };
+            self.with_side(Side::Client, |rt, _, _| {
+                if let (Some((_, new)), Some(mut w)) = (out.state_change, rt.world_mut()) {
+                    w.humanoid_states.insert(h, new.enum_name());
+                }
+                ServerPhase::fire_humanoid_list(std::iter::once(&ev), rt, None, true);
+                rt.dispatch();
+            });
+            out.told = (out.state_change.iter().len(), true);
         }
     }
 

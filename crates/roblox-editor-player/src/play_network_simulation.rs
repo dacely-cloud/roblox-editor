@@ -160,6 +160,7 @@ impl Guest {
                 running_speed: event.running,
                 humanoid_server: Some(event.humanoid),
                 seat_server: seat,
+                told: (0, false),
             });
         }
     }

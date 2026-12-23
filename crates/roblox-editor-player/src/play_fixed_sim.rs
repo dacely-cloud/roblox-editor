@@ -209,6 +209,9 @@ impl Game {
                     }
                 }
             }
+            if !server_authority {
+                self.tell_own_states(&mut hum_outs, &carried);
+            }
             {
                 let _s = roblox_editor_core::bench::scope("p2_npc_pre");
                 self.npc_pre(step);

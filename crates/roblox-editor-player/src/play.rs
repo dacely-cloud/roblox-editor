@@ -510,9 +510,25 @@ struct HumPhaseEvents {
     running_speed: Option<f32>,
     humanoid_server: Option<Ref>,
     seat_server: Option<Ref>,
+    /// What client `client_idx` heard before the step (`HumFrameOut::told`).
+    told: (usize, bool),
 }
 
 impl HumPhaseEvents {
+    /// What client `idx` has still to hear of this.
+    fn untold(&self, idx: usize) -> HumPhaseEvents {
+        let mut e = self.clone();
+        if idx == e.client_idx {
+            let (states, speed) = std::mem::take(&mut e.told);
+            e.state_changes.drain(..states);
+            if speed {
+                e.move_event = None;
+                e.running_speed = None;
+            }
+        }
+        e
+    }
+
     /// The server seated the character: a client hears it as its copy of
     /// the seat's weld and SeatPart arrive (`ClientArrival`).
     fn server_seated(&self) -> bool {
@@ -8349,6 +8365,7 @@ impl Game {
                 }
             }
         }
+        self.tell_own_states(&mut hum_outs, &HashMap::new());
         if server {
             let _s = roblox_editor_core::bench::scope("p2_npc_pre");
             self.npc_pre(dt);
@@ -8586,6 +8603,7 @@ impl Game {
                 running_speed: o.running_speed,
                 humanoid_server: o.humanoid.is_some().then_some(o.humanoid),
                 seat_server,
+                told: o.told,
             });
         }
         if let Some(v) = self.play.as_ref().map(|s| s.viewed_client) {
@@ -9735,7 +9753,8 @@ impl Game {
                     rt.set(cam, "CameraSubject", rt.inst(subj));
                 }
             }
-            ServerPhase::fire_humanoid_list(phase.hum_events.iter().filter(|e| !e.server_seated()), rt, Some(&map_s2c), true);
+            let hums: Vec<HumPhaseEvents> = phase.hum_events.iter().filter(|e| !e.server_seated()).map(|e| e.untold(client_idx)).collect();
+            ServerPhase::fire_humanoid_list(hums.iter(), rt, Some(&map_s2c), true);
 
             // Finish the simulation half of the frame: PostSimulation -> task step -> Heartbeat.
             let d_val = || Value::Number(dt as f64);

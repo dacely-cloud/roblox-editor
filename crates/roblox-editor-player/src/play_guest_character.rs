@@ -599,6 +599,7 @@ impl Game {
                 running_speed: None,
                 humanoid_server: Some(humanoid),
                 seat_server: None,
+                told: (0, false),
             });
             self.hum_state_collide(model, State::Dead);
             self.kill_character();
@@ -676,6 +677,7 @@ impl Game {
                     running_speed: e.running,
                     humanoid_server: Some(humanoid),
                     seat_server: None,
+                    told: (0, false),
                 }));
                 let can = |r: &Ref| !matches!(self.doc.prop(*r, "CanTouch"), Some(Variant::Bool(false)));
                 remote.touches.extend(frame.touches.into_iter().filter_map(|(a, b, began)| {
@@ -724,6 +726,7 @@ impl Game {
                     running_speed: None,
                     humanoid_server: Some(humanoid),
                     seat_server: change.seat,
+                    told: (0, false),
                 });
             }
             (ch.state != was).then_some((ch.state, seated))
