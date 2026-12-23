@@ -33,6 +33,16 @@ Run `node checks/nexa-preview/check.mjs checks/nexa-preview/occlusion.rbxlx`
 to check depth on a SurfaceGui. A blue pillar should hide the center of the
 red panel until H turns on AlwaysOnTop. A second press restores occlusion.
 
+Before a release, play as a phone does: with Roblox's own scripts (the record
+from [Pictures of the stock controls](#pictures-of-the-stock-controls)), drawn in
+the page, upright and sideways. The check looks for the thumbstick and the jump
+button, walks, turns the camera, jumps and restarts:
+
+```sh
+STUDIO_PLAY_RECORD=/tmp/record.bin PREVIEW_THREAD=frame PREVIEW_SIMULATION=apart \
+  node checks/nexa-preview/check.mjs checks/nexa-preview/mobile.rbxlx
+```
+
 ## Build and serve
 
 Install the Rust WASM target and WASI SDK as described in [WEB.md](WEB.md).
@@ -93,7 +103,8 @@ Use one frame per file revision and discard the frame on error or close.
 The player runs in a Web Worker and draws to an OffscreenCanvas, so opening a
 large place or starting Play never holds the page or an embedding page that
 shares its process. The worker unpacks and compiles the runtime, reads the
-place, runs the game and starts the texture and mesh decode workers. The page
+place, runs the game and starts the texture and mesh decode workers, each only
+when there is something to decode (it holds the runtime's memory again). The page
 (`web/preview/page.js`) forwards input and the canvas size, polls gamepads,
 holds the pointer lock and the hidden text field for game text boxes, and
 plays sound, which workers cannot do. `web/preview/worker.js` is the other
@@ -262,10 +273,12 @@ and controls state transitions. Both offline players resolve its eight
 [local asset IDs](https://create.roblox.com/docs/projects/assets) through
 the usual [Sound](https://create.roblox.com/docs/reference/engine/classes/Sound)
 path. Running and climbing share the same loop. Bundled files and native
-Studio content take priority. For a missing cue the player synthesizes and
-caches an original mono PCM waveform locally. Its duration follows the
-built-in timeline, but its timbre differs from the Studio recording.
-The player includes no copies of those recordings and needs no CDN access.
+Studio content take priority. Otherwise the player uses its own files in
+`assets/sounds`: real recordings under CC0, listed with source and checksum in
+[files.tsv](../assets/sounds/files.tsv). They have the length of the Studio
+sounds, but sound different. The player includes no copies of Studio's
+recordings and needs no CDN access. Do not add a generated tone here: a sound
+without a good recording stays silent.
 The browser plays the files through Web Audio. After a user gesture enables
 playback, Luau can read [PlaybackLoudness](https://create.roblox.com/docs/reference/engine/classes/Sound#PlaybackLoudness)
 from the same 16-bit PCM WAV data. This sample reader does not decode

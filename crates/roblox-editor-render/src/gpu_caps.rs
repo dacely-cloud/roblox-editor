@@ -503,15 +503,11 @@ impl GpuCaps {
         self.backend != wgpu::Backend::Gl && self.downlevel.contains(wgpu::DownlevelFlags::DEPTH_BIAS_CLAMP)
     }
 
-    /// Whether the opaque pass should run a biased `Depth32Float` depth prepass
-    /// before shading (`render.rs`). Disabled on mobile TBDR GPUs (Android/iOS,
+    /// Whether the opaque pass should run a depth prepass before shading
+    /// (`render.rs`). Disabled on mobile TBDR GPUs (Android/iOS,
     /// Mali, Adreno, PowerVR, Immortalis, Xclipse, Maleoon) and OpenGL/GLES:
     /// TBDR hardware already performs hidden-surface removal / forward pixel
-    /// kill in tile memory (so a prepass doubles vertex/tiler cost), and ARM
-    /// Mali (e.g. Mali-G52 on Vivo Y27) fails `CompareFunction::Greater`
-    /// against `SCENE_PREPASS_DEPTH_BIAS = -4` at `Depth32Float` exponent
-    /// boundaries (`z_ndc = 2^-8, 2^-9, 2^-10`), leaving black horizontal bands
-    /// on large grazing faces like the Baseplate.
+    /// kill in tile memory, so a prepass doubles vertex/tiler cost.
     pub fn use_depth_prepass(&self) -> bool {
         #[cfg(any(target_os = "ios", target_os = "android"))]
         {

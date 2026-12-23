@@ -1,0 +1,9 @@
+file	plays_as	source	author	licence	edits	sha256
+footsteps.flac	rbxasset://sounds/action_footsteps_plastic.mp3	https://opengameart.org/content/fantozzis-footsteps-grasssand-stone	Fantozzi	CC0-1.0	StoneL1, StoneR1, StoneL2, StoneR2, StoneR3: five single steps laid evenly round the loop; softer above 2.6 kHz	28bb4f25d43de41346be5ecc91c33e5c7a0498b251343fe5ee27d4490b67c7b7
+jump.flac	rbxasset://sounds/action_jump.mp3	https://opengameart.org/content/50-rpg-sound-effects	Kenney	CC0-1.0	cloth2: cut	78a118ec315f6cfa19257680b76922387a9b41dd798135174069c40b0474a5ae
+land.flac	rbxasset://sounds/action_jump_land.mp3	https://opengameart.org/content/fantozzis-footsteps-grasssand-stone	Fantozzi	CC0-1.0	StoneL1 and StoneR1 21 ms apart, both feet; softer above 1.5 kHz	6b787e9bef0dc19d9dca8723c458fceed71687bf555ce5eaf1080f796a448673
+get_up.flac	rbxasset://sounds/action_get_up.mp3	https://opengameart.org/content/50-rpg-sound-effects	Kenney	CC0-1.0	cloth1: cut	317971c2578643ac54380c9b90949c1c88022358c40a191294ec049f71c60c28
+falling.flac	rbxasset://sounds/action_falling.ogg	https://opengameart.org/content/storm-arwen-2022	Tsorthan Grove	CC0-1.0	storm_arwen_2022: 10 s from 89 s, the end crossfaded into the start	f938d936786f574ba68f296c333612e1a52e9e5b4266f525b9864bdf13b46b9b
+swim.flac	rbxasset://sounds/action_swim.mp3	https://opengameart.org/content/water-waves	transitking	CC0-1.0	wave_04, wave_03, wave_02: one stroke each, laid evenly round the loop	4d11687f49362901ad34f2349322a26d2df7f4d4286783cc8844a1a72b025157
+splash.flac	rbxasset://sounds/impact_water.mp3	https://opengameart.org/content/water-splash-and-sand-footsteps	Peludo	CC0-1.0	splash1: cut	c948f848bfa276a7e96651f9d1a5433c573606c2150baaecd4921de404b1ee40
+death.flac	rbxasset://sounds/uuhhh.mp3	https://opengameart.org/content/50-rpg-sound-effects	Kenney	CC0-1.0	cloth3: cut	e21c8f5fecdb06f28100471c09f5b68684b826a78c3b3d36d5a98e87b213a504

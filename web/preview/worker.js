@@ -215,6 +215,7 @@ function playerWorker(simulationScript) {
           return true;
         },
         stopped() {
+          bridge.stopped();
           audio.stopAll();
           post({type: 'stopped'});
         },
@@ -227,6 +228,8 @@ function playerWorker(simulationScript) {
         cursor: name => post({type: 'cursor', name}),
         copy: text => post({type: 'copy', text}),
         typing: (place, another) => post({type: 'typing', place, another}),
+        drawn: () => bridge.drawn(),
+        fault: detail => post({type: 'fault', cause: 'drawing', detail}),
       }, search, touch);
       bridge = simulationBridge(player, module, touch, shared ? null : simulationScript, audio, post, SimulationWorker.request, crew ? askCrew : null);
       return renderer;
@@ -278,7 +281,34 @@ function playerWorker(simulationScript) {
 function simulationBridge(player, module, mobile, simulationScript, audio, post, request, crew) {
   let quality, simulation, running, pending, last, visible = true;
   let epoch = 0;
-  let loaded, started, ready = false;
+  // `started` settles with the first complete frame. Until then each pose
+  // counts as a sign of life for the page.
+  let loaded, started, shown = true, ready = false;
+  // This player has been closed, or its scripts' worker has.
+  let gone = false;
+  // Seconds since the pulse of the scripts' worker, undefined before the first.
+  // It comes from a worker inside that one, which ends with it and is never busy.
+  let stopped;
+  // What the scripts' worker does before the place has loaded: nothing yet,
+  // or it has answered and loads.
+  let began = false, loading = false;
+  // Seconds the scripts have owed an answer. A busy script is no dead worker:
+  // say so and wait. Only where no pulse ever came does silence count as its
+  // end: a minute, or two for a place that loads. All of this counts while the
+  // page itself runs, not by the clock.
+  let silent = 0;
+  const watch = setInterval(() => {
+    if (stopped !== undefined && visible && ++stopped === 8) return broke('Their worker ended.');
+    if (!visible || !loading && (!running || ready && !pending)) return heard();
+    silent++;
+    if (silent % 2 === 0) post({type: 'frame'});
+    if (silent === 8 && running && shown) post({type: 'waiting', on: true});
+    if (silent === (loading && began ? 120 : 60) && stopped === undefined) broke('They did not answer.');
+  }, 1000);
+  function heard() {
+    if (silent >= 8 && running) post({type: 'waiting', on: false});
+    silent = 0;
+  }
   // Settles once a crew has answered. Assets that arrive before it wait.
   let opening;
   // One act at a time, and the questions the simulation has not answered yet.
@@ -297,12 +327,14 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
     if (data.type !== 'pose') return post(data);
     if (!running || data.epoch !== epoch) return;
     if (!data.initial && !pending) return;
+    heard();
     if (!player.present(data.bytes)) {
       actions.stop();
       post({type: 'stopped'});
       return;
     }
-    if (data.initial) { ready = true; started.resolve(); }
+    if (!shown) post({type: 'frame'});
+    if (data.initial) ready = true;
     else {
       pending.resolve(true);
       pending = undefined;
@@ -371,15 +403,45 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
     // worker, whose origin is another.)
     const code = simulation ? undefined : module;
     if (code) forget = startSimulation();
+    loading = true;
+    // (or until this player is given up)
+    await Promise.race([listen(), loaded.promise]);
+    if (gone) return forget?.();
     simulation.postMessage({...data, type: 'load', module: code, touch: mobile}, [data.bytes]);
     try {
       await loaded.promise;
     } finally {
       forget?.();
+      loading = false;
+      heard();
     }
     ready = true;
     if (quality) simulation.postMessage({type: 'quality', level: quality});
     simulation.postMessage({type: 'visible', on: visible});
+  }
+  // The scripts' worker is gone and the place can start again, unless its own
+  // code threw while the place loaded, which it would do again.
+  function broke(detail, threw = false) {
+    if (gone) return;
+    gone = true;
+    if (!threw || ready || started) return post({type: 'fault', cause: 'scripts', detail: String(detail).slice(0, 400)});
+    loaded.reject();
+    post({type: 'crash'});
+  }
+  // Follows the pulse of the scripts' worker. A browser can end one without any
+  // error. Resolves with the first pulse, or two seconds after the worker has
+  // answered without one.
+  function listen() {
+    const {promise, resolve} = Promise.withResolvers();
+    const {port1, port2} = new MessageChannel();
+    port1.onmessage = ({data}) => {
+      began = true;
+      if (data === 'began') return setTimeout(resolve, 2000);
+      stopped = 0;
+      resolve();
+    };
+    simulation.postMessage({type: 'pulse', port: port2}, [port2]);
+    return promise;
   }
   function startSimulation() {
     const url = self.location.protocol === 'data:'
@@ -387,10 +449,10 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
       : URL.createObjectURL(new Blob([simulationScript], {type: 'text/javascript'}));
     simulation = new Worker(url, {name: 'preview-simulation'});
     simulation.onmessage = receive;
-    simulation.onerror = () => {
-      loaded.reject();
-      started?.reject();
-      post({type: 'crash'});
+    simulation.onerror = event => {
+      // (or this page reports it as its own)
+      event.preventDefault();
+      broke(event.message, true);
     };
     return () => URL.revokeObjectURL(url);
   }
@@ -419,24 +481,36 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
     play({restart}) {
       halt('halted');
       if (restart) audio.stopAll();
-      if (!simulation) return player.play(restart);
-      if (running && !restart) return started.promise;
+      if (started && !restart) return started.promise;
       if (running) actions.stop();
+      if (!simulation) player.play(restart);
+      shown = false;
+      started = Promise.withResolvers();
+      if (!simulation) return started.promise;
       running = true;
       ready = false;
-      started = Promise.withResolvers();
+      if (!visible) actions.drawn();
       simulation.postMessage({type: 'play', epoch: ++epoch});
       return started.promise;
     },
     stop() {
       halt('halted');
       running = false;
-      started?.resolve();
+      actions.stopped();
       pending?.resolve(false);
       pending = last = undefined;
       simulation?.postMessage({type: 'stop'});
       player.stop();
       audio.stopAll();
+    },
+    drawn() {
+      shown = true;
+      started?.resolve();
+    },
+    // The game has left Play, by itself or by `stop`.
+    stopped() {
+      actions.drawn();
+      started = undefined;
     },
     quality({level}) {
       quality = level;
@@ -451,6 +525,8 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
       // Nothing is drawn in a hidden page, so an act would hold its keys there.
       if (!on) halt('halted');
       simulation?.postMessage({type: 'visible', on});
+      // Nothing is drawn until the page is seen again, so there is no frame to wait for.
+      if (!on) actions.drawn();
     },
     frame(time) {
       void steer(time);
@@ -469,7 +545,14 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
       simulation.postMessage({type: 'frame', bytes, dt, epoch}, [bytes.buffer]);
       return pending.promise;
     },
-    destroy() { simulation?.terminate?.(); },
+    destroy() {
+      gone = true;
+      clearInterval(watch);
+      loaded?.resolve();
+      simulation?.terminate?.();
+      actions.stopped();
+      pending?.resolve(false);
+    },
   };
   return actions;
 }
@@ -486,7 +569,7 @@ function simulationWorker(host) {
   self.__rswAudio = audio;
   let pads = [];
   Object.defineProperty(navigator, 'getGamepads', {value: () => pads});
-  let simulation, timer, epoch, visible = true, playing = false;
+  let simulation, pulse, timer, epoch, visible = true, playing = false;
   const wake = new MessageChannel();
   wake.port1.onmessage = () => { if (visible && playing) step(); };
   function schedule() {
@@ -541,6 +624,18 @@ function simulationWorker(host) {
           postMessage({type: 'control', id: data.id, failed: true, result: String(error)});
         }
         break;
+      case 'pulse': {
+        data.port.postMessage('began');
+        const beat = 'onmessage = ({data}) => { data.postMessage(0); setInterval(() => data.postMessage(0), 1000); };';
+        const url = self.location.protocol === 'data:'
+          ? 'data:text/javascript,' + encodeURIComponent(beat)
+          : URL.createObjectURL(new Blob([beat], {type: 'text/javascript'}));
+        pulse = new Worker(url, {name: 'preview-pulse'});
+        // (without it the player waits longer before it calls this worker dead)
+        pulse.onerror = event => event.preventDefault();
+        pulse.postMessage(data.port, [data.port]);
+        break;
+      }
       case 'quality': simulation.quality(data.level); break;
       case 'addAssets': simulation.assets(data.count, new Uint8Array(data.bytes)); break;
       case 'audio': audio.update(data.report); break;

@@ -14,6 +14,7 @@ output {
   color: #d1d6db;
   font: 14px/1.5 system-ui, sans-serif;
   text-align: center;
+  text-shadow: 0 1px 3px #000;
   pointer-events: none;
 }
 

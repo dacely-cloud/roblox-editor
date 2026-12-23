@@ -7,7 +7,18 @@
 // PLAYER.bin is what package-nexa-offline.mjs writes. CHROME names the browser.
 // Drawing is SwiftShader's WebGL2, or its WebGPU with BACKEND=webgpu. WORKERS=2
 // keeps the simulation in its own worker, as hardware graphics do; without it
-// software WebGL2 shares one.
+// software WebGL2 shares one. PAGE=1 draws in the page, as Safari always does.
+// FAULT provokes one fault after Play, once, and the check fails unless the
+// place starts again and says why:
+//   ended    the browser ends the scripts' worker
+//   loading  the same while the place loads
+//   unborn   the same before that worker has run at all (takes a minute)
+//   silent   the same without the worker's pulse (takes a minute)
+//   thrown   the scripts' worker throws
+//   device   the GPU device is lost (BACKEND=webgpu)
+//   refused  the GPU refuses every frame (BACKEND=webgpu)
+// FAULT=slow only starts the scripts 20 s late, and FAULT=busy keeps them busy
+// for 70 s during play. Nothing may start again then.
 import {spawn} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {once} from 'node:events';
@@ -63,10 +74,55 @@ for (let at = packed.indexOf('\x1f\x8b\x08', 3, 'latin1'); at > 0 && !wasm; at =
   } catch { /* These bytes are inside the page. */ }
 }
 if (!wasm) throw new Error('This is not a packed player');
-if (process.env.WORKERS === '2') {
-  const own = 'function sharedSimulation(backend, name, cpu) {';
-  if (!html.includes(own)) throw new Error('The player no longer has sharedSimulation');
-  html = html.replace(own, () => own + ' return false;');
+const page = process.env.PAGE === '1', fault = process.env.FAULT;
+/** What the Output says after each fault. */
+const reasons = {ended: 'The scripts stopped unexpectedly', loading: 'The scripts stopped unexpectedly', unborn: 'They did not answer', silent: 'They did not answer', thrown: 'provoked', device: 'The graphics device was lost', refused: 'The graphics device refused'};
+{
+  const change = (own, added) => {
+    if (html.split(own).length !== 2) throw new Error('The player no longer has: ' + own);
+    html = html.replace(own, () => added);
+  };
+  if (process.env.WORKERS === '2' || ['ended', 'loading', 'unborn', 'silent', 'thrown', 'slow', 'busy'].includes(fault)) {
+    const own = 'function sharedSimulation(backend, name, cpu) {';
+    change(own, own + ' return false;');
+  }
+  if (page) change('canDraw(), gpu:', 'false, gpu:');
+  // The first player only. The one after it runs in the page.
+  const once = `${page ? '' : "typeof document === 'undefined' && "}!self.provoked && (self.provoked = true)`;
+  const playing = "simulation.postMessage({type: 'play', epoch: ++epoch});";
+  if (fault === 'ended' || fault === 'silent') change(playing, `${playing} if (${once}) { const {terminate} = simulation; setTimeout(() => terminate.call(simulation), 4000); }`);
+  const loading = "simulation.postMessage({...data, type: 'load', module: code, touch: mobile}, [data.bytes]);";
+  if (fault === 'loading') change(loading, `${loading} if (${once}) simulation.terminate();`);
+  const start = 'simulation.onmessage = receive;';
+  if (fault === 'unborn') change(start, `${start} if (${once}) simulation.terminate();`);
+  if (fault === 'silent') change('      stopped = 0;\n      resolve();', '      resolve();');
+  if (fault === 'thrown' || fault === 'busy') {
+    const act = fault === 'busy' ? 'for (const end = Date.now() + 70_000; Date.now() < end;); break;' : "throw new Error('provoked');";
+    change(playing, `${playing} if (${once}) setTimeout(() => simulation.postMessage({type: 'provoke'}), 4000);`);
+    change("case 'pulse': {", `case 'provoke': ${act} case 'pulse': {`);
+  }
+  if (fault === 'slow') change('simulation = SimulationWorker.load(', 'for (const end = Date.now() + 20_000; Date.now() < end;); simulation = SimulationWorker.load(');
+  if (fault === 'device' || fault === 'refused') {
+    // (runs in the page and in each worker, and only the drawing one asks for a device)
+    const provoke = `if (self.GPUAdapter) {
+      const make = GPUAdapter.prototype.requestDevice, {submit} = GPUQueue.prototype;
+      GPUAdapter.prototype.requestDevice = async function (...given) {
+        const device = await make.apply(this, given);
+        if (${once}) setTimeout(() => {
+          if ('${fault}' === 'device') return device.destroy();
+          const same = device.createBuffer({size: 4, usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST});
+          device.queue.submit = function (list) {
+            const bad = device.createCommandEncoder();
+            bad.copyBufferToBuffer(same, 0, same, 0, 4);
+            return submit.call(this, [...list, bad.finish()]);
+          };
+        }, 25_000);
+        return device;
+      };
+    }`;
+    change('<script type="module">', `<script type="module">${provoke}\n`);
+    if (!page) change('function playerWorker(simulationScript) {', `function playerWorker(simulationScript) { ${provoke}`);
+  }
   const script = /<script type="module">([\s\S]*)<\/script>/.exec(html)[1];
   html = html.replace(/'sha256-[^']+'/, `'sha256-${createHash('sha256').update(script).digest('base64')}'`);
 }
@@ -78,6 +134,7 @@ async function open(channel, name) {
   frame.setAttribute('sandbox', 'allow-scripts allow-pointer-lock');
   frame.style = 'width:1280px;height:720px;border:0';
   window.state = 'opening';
+  window.beat = window.longest = 0;
   window.lines = [];
   const port = await new Promise(done => {
     addEventListener('message', ({data, source, ports}) => { if (source === frame.contentWindow && data?.key === key) done(ports[0]); });
@@ -85,9 +142,21 @@ async function open(channel, name) {
     document.body.append(frame);
   });
   port.onmessage = ({data}) => {
+    // The website gives up after 12 s without a frame while the game plays. It
+    // allows a place that opens again as long as the first time.
+    if (data.type === 'reopening') window.opening = true;
+    if (data.type === 'frame' || data.type === 'playing') {
+      const gap = performance.now() - beat;
+      if (beat && !window.opening && gap > longest) {
+        longest = gap;
+        window.gapEnd = state;
+      }
+      if (data.type === 'playing') window.opening = false;
+      beat = performance.now();
+    }
     if (data.type === 'output') lines.push(...data.lines.map(String));
     else if (data.type === 'error') state = 'error: ' + data.message;
-    else if (data.type === 'ready') port.postMessage({channel, type: 'load', name, bytes}, [bytes]);
+    else if (data.type === 'ready') port.postMessage({channel, type: 'load', name, bytes, frames: true}, [bytes]);
     else if (data.type === 'loaded') port.postMessage({channel, type: 'play'});
     if (['ready', 'loaded', 'playing'].includes(data.type)) state = data.type;
   };
@@ -132,18 +201,27 @@ try {
     if (method === 'Runtime.executionContextCreated') drawing.push({contextId: params.context.id, sessionId});
     if (method !== 'Target.attachedToTarget') return;
     const own = params.sessionId;
-    if (params.targetInfo.type === 'worker') drawing.push({sessionId: own});
+    if (['worker', 'iframe'].includes(params.targetInfo.type)) drawing.push({sessionId: own});
     send('Target.setAutoAttach', {autoAttach: true, waitForDebuggerOnStart: false, flatten: true}, own).catch(() => {});
   }
+  // A first frame waits for its shaders, for minutes on a busy machine that
+  // draws in software. So this waits for the frame, and tells what it sees.
   async function picture(sessionId) {
     if (!webgpu) return (await send('Page.captureScreenshot', {format: 'png'}, sessionId)).data;
-    for (const {contextId, sessionId} of drawing.toReversed()) {
-      const evaluate = expression => send('Runtime.evaluate', {expression, contextId, returnByValue: true, awaitPromise: true}, sessionId)
-        .then(({result, exceptionDetails}) => exceptionDetails ? undefined : result.value, () => undefined);
-      const size = await evaluate('self.keptFrame?.texture && [keptFrame.texture.width, keptFrame.texture.height]');
-      if (size) return evaluate(readFrame({x: 0, y: 0, width: size[0], height: size[1]}));
+    for (let begun = Date.now(), told = 0;; await pause(500)) {
+      const seen = [];
+      for (const {contextId, sessionId} of drawing.toReversed()) {
+        const evaluate = expression => send('Runtime.evaluate', {expression, contextId, returnByValue: true, awaitPromise: true}, sessionId)
+          .then(({result, exceptionDetails}) => exceptionDetails ? undefined : result.value, () => undefined);
+        const size = await evaluate('self.keptFrame?.texture && [keptFrame.texture.width, keptFrame.texture.height]');
+        if (size) return evaluate(readFrame({x: 0, y: 0, width: size[0], height: size[1]}));
+        const place = await evaluate(`(self.name || self.constructor.name) + (self.keptFrame ? ': no frame' : '')`);
+        if (place) seen.push(place);
+      }
+      const waited = Math.floor((Date.now() - begun) / 1000);
+      if (waited > 300) throw new Error('The player has drawn nothing with WebGPU');
+      if (waited >= told + 15) console.log(`waiting for a frame, ${told = waited} s: ${seen.join(', ')}`);
     }
-    throw new Error('The player has drawn nothing with WebGPU');
   }
   let id = 0, input = '';
   const send = (method, params = {}, sessionId) => new Promise((resolve, reject) => {
@@ -198,7 +276,15 @@ try {
     // (one missing part of the wall is 0.08 %)
     if (wall < 0.9995) process.exitCode = 1;
   }
-  for (const line of (await run('lines')).slice(0, 12)) console.log(line.slice(0, 200));
+  const lines = await run('lines'), [quiet, last] = await run('[longest, performance.now() - beat]'), when = await run('window.gapEnd');
+  for (const line of lines.slice(0, 12)) console.log(line.slice(0, 300));
+  if (fault) {
+    const told = lines.filter(line => Object.values(reasons).some(reason => line.includes(reason)));
+    console.log(`the longest time without a sign of life: ${(quiet / 1000).toFixed(1)} s (${when}), the last sign ${(last / 1000).toFixed(1)} s ago`, told);
+    if (fault === 'slow' || fault === 'busy' ? told.length : !told.some(line => line.includes(reasons[fault]))) process.exitCode = 1;
+    // (a page that draws in software blocks for longer than hardware would, so only the end counts)
+    if (last > 30_000) process.exitCode = 1;
+  }
 } finally {
   browser.kill();
   if (browser.exitCode === null) await once(browser, 'close');

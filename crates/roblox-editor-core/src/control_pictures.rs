@@ -2,7 +2,7 @@
 //! isolated players that have those scripts but no Studio files: thumbstick,
 //! jump button, lock and tap markers. Each is drawn here from plain shapes at
 //! the size and in the sprite rectangles the scripts cut out. No Studio
-//! picture is embedded or copied. character_audio.rs does this for the sounds.
+//! picture is embedded or copied. character_audio.rs holds the sounds.
 use std::sync::{Arc, OnceLock};
 
 const WHITE: f32 = 1.0;

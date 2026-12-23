@@ -9,6 +9,7 @@ use roblox_editor_player::{
     preview::{self, PreviewDocument},
     profiler_overlay::ProfilerOverlay,
 };
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 use wasm_bindgen::{JsCast as _, prelude::*};
 
 mod screen;
@@ -45,6 +46,10 @@ struct Hooks {
     quality: js_sys::Function,
     /// The person used their own keys, mouse or touch during an act.
     takeover: js_sys::Function,
+    /// The game's first complete frame is on the canvas (`Opening`).
+    drawn: js_sys::Function,
+    /// The GPU refuses this player's frames, with what it said.
+    fault: js_sys::Function,
 }
 
 impl Hooks {
@@ -57,6 +62,8 @@ impl Hooks {
             frame_present: hook(page, "framePresent")?,
             quality: hook(page, "quality")?,
             takeover: hook(page, "takeover")?,
+            drawn: hook(page, "drawn")?,
+            fault: hook(page, "fault")?,
         })
     }
 }
@@ -90,7 +97,12 @@ impl Preview {
         touch: bool,
     ) -> Result<(), JsValue> {
         let hooks = Hooks::read(&page)?;
-        let (mut options, _, _) = super::web_options(&super::page_search());
+        let mut search = super::page_search();
+        // The page starts again so after a `fault`.
+        if js_sys::Reflect::get(&page, &"webgl".into())?.is_truthy() {
+            search.push_str("&webgl=1");
+        }
+        let (mut options, _, _) = super::web_options(&search);
         // eframe schedules on requestAnimationFrame, keeps input live and
         // suppresses painting in hidden tabs. Limit only this preview.
         options.max_fps = Some(roblox_editor_core::mech::NEXA_PREVIEW_FPS);
@@ -174,8 +186,33 @@ impl Preview {
     }
 }
 
+/// The way from Play to the first complete frame. Until then the canvas shows
+/// the place as it was saved: no character, no interface, the saved camera.
+/// Browsers report invalid GPU work only later and draw nothing of it, so the
+/// frame also has to come back from the GPU without an error.
+enum Opening {
+    /// Frames drawn while the character is still missing.
+    Waiting(u32),
+    /// A complete frame was drawn, after this many refusals.
+    Drawn(usize),
+    /// As `Drawn`. True once the GPU has finished it.
+    Checked(usize, Arc<AtomicBool>),
+    Done,
+}
+
+/// A place whose character never comes is shown after this many frames.
+const OPENING_FRAMES: u32 = 120;
+/// So many frames in a row with refused GPU work are a fault.
+const REFUSED_FRAMES: u32 = 10;
+
 /// The game and its viewport, whichever thread and canvas they run on.
 struct Player {
+    opening: Opening,
+    /// None with WebGL2, which draws at once.
+    queue: Option<egui_wgpu::wgpu::Queue>,
+    /// Refusals up to the last frame, and frames in a row that added some.
+    refusals: usize,
+    refused_frames: u32,
     playback: Option<preview::Playback>,
     awaiting_draw: bool,
     hooks: Hooks,
@@ -239,10 +276,16 @@ impl Player {
         roblox_editor_core::roblox_editor_settings::set_touch_device(touch);
         roblox_editor_engine::ti::install(context);
         theme::apply(context);
+        let queue = (info.backend == Backend::BrowserWebGpu).then(|| state.queue.clone());
         let mut game = Game::new(Some(state));
         game.allow_multi_window = false;
         game.keep_game_settings = false;
         Ok(Player {
+            opening: Opening::Waiting(0),
+            queue,
+            // (a player that follows another in this page shares its count)
+            refusals: roblox_editor_render::gpu_health::refused_count(),
+            refused_frames: 0,
             playback: None,
             awaiting_draw: false,
             hooks,
@@ -374,7 +417,49 @@ impl Player {
         let _ = self.hooks.output.call2(&JsValue::NULL, &lines, &JsValue::from_bool(cleared));
     }
 
+    /// Follows the start and the GPU after each frame of a running game.
+    fn watch_frames(&mut self) {
+        use roblox_editor_render::gpu_health;
+        let refusals = gpu_health::refused_count();
+        if refusals != self.refusals {
+            if let (0, Some(why)) = (self.refusals, gpu_health::refused()) {
+                self.game.push_log(Level::Error, format!("The graphics device refused part of the picture. {why}"));
+            }
+            self.refusals = refusals;
+            self.refused_frames += 1;
+            if self.refused_frames == REFUSED_FRAMES {
+                let _ = self.hooks.fault.call1(&JsValue::NULL, &gpu_health::refused().unwrap_or_default().into());
+            }
+        } else {
+            self.refused_frames = 0;
+        }
+        match &mut self.opening {
+            Opening::Waiting(frames) => {
+                *frames += 1;
+                if self.game.play_scene_is_complete() || *frames > OPENING_FRAMES {
+                    self.opening = Opening::Drawn(refusals);
+                }
+            }
+            // (one frame later, when that frame has been submitted)
+            Opening::Drawn(before) => {
+                let finished = Arc::new(AtomicBool::new(self.queue.is_none()));
+                if let Some(queue) = &self.queue {
+                    let finished = Arc::clone(&finished);
+                    queue.on_submitted_work_done(move || finished.store(true, Ordering::Relaxed));
+                }
+                self.opening = Opening::Checked(*before, finished);
+            }
+            Opening::Checked(before, _) if *before != refusals => self.opening = Opening::Drawn(refusals),
+            Opening::Checked(_, finished) if finished.load(Ordering::Relaxed) => {
+                self.opening = Opening::Done;
+                let _ = self.hooks.drawn.call0(&JsValue::NULL);
+            }
+            Opening::Checked(..) | Opening::Done => {}
+        }
+    }
+
     fn stop(&mut self) {
+        self.opening = Opening::Waiting(0);
         self.playback = None;
         self.pilot = Pilot::default();
         self.game.release_game_mouse(&self.context);
@@ -484,6 +569,7 @@ impl Player {
             if self.playback.is_none() {
                 self.context.request_repaint();
             }
+            self.watch_frames();
         }
         self.forward_output();
     }

@@ -1712,7 +1712,24 @@ fn face_studs(objn: vec3<f32>, c: vec3<f32>, size_y: f32, oblique: u32, oblique_
     return vec2<f32>(c.x, size_y - c.y);
 }
 
-// The opaque depth prepass (render.rs): depth only, no colour written.
+struct DepthOut {
+    @builtin(position) @invariant clip: vec4<f32>,
+}
+
+/// mech::SCENE_PREPASS_DEPTH_SCALE.
+const PREPASS_DEPTH_SCALE: f32 = 0.9990234375;
+
+// The opaque depth prepass (render.rs): part_out's position, a constant share
+// farther than the surface.
+@vertex
+fn vs_depth_prepass(v: PartIn) -> DepthOut {
+    var o: DepthOut;
+    o.clip = g.view_proj * vec4<f32>(part_rel(v, g.cam_pos.xyz), 1.0);
+    o.clip.z = o.clip.z * (1.0 + v.size.w) * PREPASS_DEPTH_SCALE;
+    return o;
+}
+
+// Depth only, no colour written.
 @fragment
 fn fs_depth_prepass() -> @location(0) vec4<f32> {
     return vec4<f32>(0.0);

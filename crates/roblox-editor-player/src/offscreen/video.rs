@@ -8,6 +8,7 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const MAX_BYTES: u64 = 128 * 1024 * 1024;
 
@@ -154,6 +155,15 @@ impl Request {
     }
 }
 
+/// Whether the file has a sample of sound so far. The Play report of a video
+/// says it, because an MP4 without a soundtrack looks finished.
+static HEARD: AtomicBool = AtomicBool::new(false);
+
+/// Read with the last Play tick of a video, whose own samples follow after it.
+pub(crate) fn heard() -> bool {
+    HEARD.load(Ordering::Relaxed)
+}
+
 pub(super) struct Encoder {
     request: Request,
     speaker: Speaker,
@@ -180,7 +190,10 @@ impl Encoder {
     pub(super) fn advance(&mut self) -> bool {
         // Sounds keep running before the first written frame. The file starts with that frame.
         match self.elapsed.checked_sub(self.request.sample_tick(self.request.skipped)) {
-            Some(heard) => self.speaker.tick(heard, &mut self.pcm),
+            Some(heard) => {
+                self.speaker.tick(heard, &mut self.pcm);
+                HEARD.store(!self.pcm.is_empty(), Ordering::Relaxed);
+            }
             None => self.speaker.tick(0, &mut Vec::new()),
         }
         self.elapsed += 1;
@@ -402,6 +415,7 @@ mod tests {
             assert!(encoder.advance());
             encoder.write(&[i * 80; 16 * 256], 256).unwrap();
         }
+        assert!(!heard(), "nothing played while these frames were filmed");
         encoder.finish().unwrap();
         fs::remove_file(path).unwrap();
 

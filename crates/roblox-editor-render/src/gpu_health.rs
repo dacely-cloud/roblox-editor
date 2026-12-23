@@ -28,6 +28,10 @@ static OOM_EPOCH: AtomicU64 = AtomicU64::new(0);
 /// editor's Output; taken once.
 static UNCAPTURED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 static UNCAPTURED_COUNT: AtomicUsize = AtomicUsize::new(0);
+/// Validation and internal errors so far, and the first one's text. The GPU
+/// drops the work they are in, so the picture stays what it was.
+static REFUSED_COUNT: AtomicUsize = AtomicUsize::new(0);
+static REFUSED: OnceLock<String> = OnceLock::new();
 
 fn describe(info: &wgpu::AdapterInfo) -> String {
     format!(
@@ -58,6 +62,14 @@ pub fn watch(adapter: &wgpu::Adapter, device: &wgpu::Device) {
             wgpu::Error::Validation { .. } => "GPU validation error",
             wgpu::Error::Internal { .. } => "internal GPU error",
         };
+        if !matches!(error, wgpu::Error::OutOfMemory { .. }) {
+            REFUSED.get_or_init(|| {
+                let text = error.to_string();
+                let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+                format!("{kind}: {}", lines.join(" | ")).chars().take(400).collect()
+            });
+            REFUSED_COUNT.fetch_add(1, Ordering::Relaxed);
+        }
         // Every one goes to the diagnostic log (the first 200 in full).
         if n < 200 {
             log::error!(target: "roblox_editor::gpu", "{kind} on {gpu}: {error:?}");
@@ -200,6 +212,16 @@ pub fn note_vram_reclaimed(label: &str, bytes: usize) {
 /// The first uncaptured GPU error, once (for a warning in Output).
 pub fn take_uncaptured() -> Option<String> {
     UNCAPTURED.lock().ok()?.take()
+}
+
+/// How much work the GPU has refused as invalid.
+pub fn refused_count() -> usize {
+    REFUSED_COUNT.load(Ordering::Relaxed)
+}
+
+/// What the first refusal said, without the adapter's name.
+pub fn refused() -> Option<&'static str> {
+    REFUSED.get().map(String::as_str)
 }
 
 /// Why the device was lost, once it has been.
