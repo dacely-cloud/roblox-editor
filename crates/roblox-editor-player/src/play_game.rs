@@ -409,6 +409,16 @@ pub fn fire_gui_events(rt: &Runtime, events: Vec<roblox_editor_engine::gui::GuiE
     use roblox_editor_engine::gui::{GuiArg, GuiEvent};
     let lua = &rt.lua;
     let debug = std::env::var_os("ROBLOX_EDITOR_GUI_DEBUG").is_some();
+    // What was typed into a box before Enter or a press left it is in its
+    // Text when FocusLost fires, also when one slow frame brings both.
+    let left: Vec<Ref> = roblox_editor_engine::gui::share().focus_events.iter().filter(|e| !e.1).map(|e| e.0).collect();
+    let (typed, events): (Vec<_>, Vec<_>) =
+        events.into_iter().partition(|e| matches!(e, GuiEvent::TextBoxUpdate { r, .. } if left.contains(r)));
+    for ev in typed {
+        if let GuiEvent::TextBoxUpdate { r, text, cursor, selection } = ev {
+            roblox_editor_engine::runtime::domains::gui_input::apply_textbox_edit(lua, r, text, cursor, selection);
+        }
+    }
     roblox_editor_engine::runtime::domains::gui_input::focus_now(lua);
     let is_visible_now = |r: Ref, require_core: bool| -> bool {
         rt.world_mut().is_some_and(|w| {
@@ -6374,6 +6384,51 @@ end)
         assert_eq!(game.play.as_ref().unwrap().game.last_pointer.unwrap().xy, [400., 250.]);
 
         game.stop_play(&mut ());
+    }
+
+    /// A slow frame brings the last letters and Enter together: FocusLost
+    /// must find them in Text.
+    #[test]
+    fn text_typed_in_the_frame_of_enter_is_there_when_focus_is_lost() {
+        use rbx_dom_weak::InstanceBuilder;
+        use roblox_editor_core::doc::Document;
+        use roblox_editor_engine::gui::GuiEvent;
+        use roblox_editor_engine::runtime::{RunMode, Runtime, Side, World, security};
+
+        let mut d = Document::new_place();
+        let root = d.dom.root_ref();
+        let core = d.find_child(root, "CoreGui").unwrap_or_else(|| {
+            d.dom.insert(root, InstanceBuilder::new("CoreGui").with_name("CoreGui"))
+        });
+        let screen = d.dom.insert(core, InstanceBuilder::new("ScreenGui").with_name("Screen"));
+        let field = d.dom.insert(screen, InstanceBuilder::new("TextBox").with_name("Field").with_property("Text", ""));
+        let service = d.find_child(root, "ServerScriptService").unwrap();
+        let source = r#"
+            local field = game:GetService("CoreGui").Screen.Field
+            field.FocusLost:Connect(function(enter) field:SetAttribute("Sent", `{field.Text} {enter}`) end)
+            field:CaptureFocus()
+        "#;
+        let script = d.dom.insert(
+            service,
+            InstanceBuilder::new("Script").with_name("Test").with_property("Source", source.to_string()),
+        );
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(d, RunMode::Play);
+        w.side = Side::Client;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        rt.run_script_as(script, security::CORE);
+        rt.dispatch();
+
+        roblox_editor_engine::gui::share().focus_events.push((field, false, true, Some((0, 0.0, 0.0))));
+        let typed = GuiEvent::TextBoxUpdate { r: field, text: Some("hello".into()), cursor: Some(6), selection: None };
+        fire_gui_events(&rt, vec![typed], None);
+        rt.dispatch();
+        let sent: String = security::with_main_identity(&rt.lua, security::CORE, || {
+            rt.lua.load(r#"return tostring(game:GetService("CoreGui").Screen.Field:GetAttribute("Sent"))"#).eval()
+        })
+        .unwrap();
+        assert_eq!(sent, "hello true");
     }
 
     #[test]
