@@ -5701,6 +5701,35 @@ mod fixed_simulation_bind_tests {
         rt.leave();
     }
 
+    /// The API dump of Studio 0.751: StepFrequency defaults to Hz60.
+    #[test]
+    fn the_default_frequency_is_sixty() {
+        let rt = server_world(true);
+        run(&rt, r#"
+            _G.n, _G.dt = 0, 0
+            game:GetService("RunService"):BindToSimulation(function(dt) _G.n += 1 _G.dt = dt end)
+        "#);
+        frames(&rt, 0..60);
+        assert_eq!(global(&rt, "return string.format('%d %.4f', _G.n, _G.dt)"), "60 0.0167");
+        rt.leave();
+    }
+
+    /// Conditional bindings, released 2026-12-02 (devforum 4918297).
+    #[test]
+    fn if_local_and_while_local_compile_and_bind() {
+        let rt = server_world(false);
+        run(&rt, r#"
+            local function f(t)
+                if const a = t[1] then return "a" .. a elseif local b = t[2] then return "b" .. b else return "none" end
+            end
+            local n, list = 0, { 1, 2, 3 }
+            while local x = table.remove(list) do n += x end
+            _G.out = table.concat({ f({ 1 }), f({ nil, 2 }), f({}), if local q = nil then "q" else "expr", n }, ",")
+        "#);
+        assert_eq!(global(&rt, "return _G.out"), "a1,b2,none,expr,6");
+        rt.leave();
+    }
+
     #[test]
     fn delta_time_is_the_frequency_period() {
         let rt = server_world(true);

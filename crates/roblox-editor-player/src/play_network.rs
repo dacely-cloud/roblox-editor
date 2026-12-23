@@ -59,6 +59,8 @@ pub(crate) struct Peer {
     targets: sync::Targets,
     sent_fields: HashMap<Ref, usize>,
     joined: bool,
+    /// It said that it finished loading, not yet told to the server's game.
+    loaded: bool,
     invokes: HashSet<u64>,
     streams: Vec<(u64, Arc<AtomicBool>)>,
     /// It was told that it is kicked.
@@ -153,6 +155,7 @@ impl Network {
                             targets: Default::default(),
                             sent_fields: HashMap::new(),
                             joined: false,
+                            loaded: false,
                             invokes: HashSet::new(),
                             streams: Vec::new(),
                             kicked: false,
@@ -186,6 +189,9 @@ impl Network {
                             peer.publish(game.play.as_mut().unwrap(), schemas, ack)
                         } else {
                             peer.receive(game.play.as_mut().unwrap()).map(|requests| {
+                                if std::mem::take(&mut peer.loaded) {
+                                    game.player_connected();
+                                }
                                 for request in requests {
                                     peer.character.serve(game, request);
                                 }
@@ -401,6 +407,7 @@ impl Peer {
                     }
                 }
                 ToHost::MemoryPressure(low) => s.map.set_guest_pressure(low),
+                ToHost::Loaded => self.loaded = true,
                 ToHost::Tracks(animator, tracks) => {
                     if s.authority.server {
                         continue;
@@ -819,6 +826,9 @@ impl Guest {
             }
             rt.dispatch();
         });
+        if joining {
+            self.link.send(encode(&ToHost::Loaded)?, false)?;
+        }
         for said in frame.chat {
             game.hear(said);
         }

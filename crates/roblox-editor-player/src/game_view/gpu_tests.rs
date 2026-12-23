@@ -189,7 +189,7 @@ fn a_part_waiting_for_its_redraw_is_drawn_where_it_is() {
     assert!(game.scene.take_changes().changed.contains(&limb));
     let put_off = game
         .draw_cache
-        .put_off(glam::Vec3::new(4.0, 5.0, 0.0), limb);
+        .put_off(super::Turn { pos: glam::Vec3::new(4.0, 5.0, 0.0), r: limb, since: 0, unfinished: false });
     game.draw_cache
         .follow(&[put_off], &game.scene, game.renderer.as_mut().unwrap());
     assert!(

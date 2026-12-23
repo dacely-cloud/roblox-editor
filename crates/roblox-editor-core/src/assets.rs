@@ -5053,6 +5053,9 @@ pub struct TextureCache {
     expected: std::collections::VecDeque<String>,
     asked: std::collections::HashSet<String>,
     decode_frame: u64,
+    /// How many frames the part that waits longest for its turn to be
+    /// resolved has waited (`turns_waited`).
+    turns_waited: u64,
     /// Upload time spent this frame (mip chain + GPU copy), and whether a
     /// decoded texture was held back for the next frame by that budget.
     upload_ms: f32,
@@ -5440,7 +5443,11 @@ impl TextureCache {
         // Waiting tokens. Otherwise they permanently consume the worker budget.
         // Give arrivals several render passes to be requested; upload-budget
         // deferrals refresh their age in image(), so live textures keep waiting.
-        self.decoded.retain(|_, (_, frame)| self.decode_frame - *frame <= 3);
+        // A part that waits for its turn since before a result came has not
+        // been able to ask: dropped then, it was decoded again each turn, and
+        // never drawn.
+        let keep = 3 + self.turns_waited;
+        self.decoded.retain(|_, (_, frame)| self.decode_frame - *frame <= keep);
         self.upload_ms = 0.0;
         self.upload_bytes = 0;
         let mut any = std::mem::take(&mut self.deferred) | self.composing.poll();
@@ -5451,6 +5458,17 @@ impl TextureCache {
             any = true;
         }
         any
+    }
+
+    /// Counts the frames (`poll_decoded`).
+    pub fn frame(&self) -> u64 {
+        self.decode_frame
+    }
+
+    /// The frame since when the longest waiting part waits to be resolved,
+    /// if any does.
+    pub fn turns_waited(&mut self, since: Option<u64>) {
+        self.turns_waited = since.map_or(0, |since| self.decode_frame.saturating_sub(since));
     }
 
     /// Decodes still running.
@@ -7023,6 +7041,26 @@ mod tests {
         assert!(!cache.entries.contains_key("old-area"));
         // Expiration also runs when there are no new completions.
         for _ in 0..4 {
+            cache.poll_decoded();
+        }
+        assert!(cache.decoded.is_empty());
+    }
+
+    /// A part put off keeps its decoded texture until its turn.
+    #[test]
+    fn decode_results_last_until_the_parts_waiting_had_their_turn() {
+        let mut cache = TextureCache::default();
+        cache.poll_decoded();
+        let since = cache.frame();
+        cache.decoded.insert("waiting".into(), (Err("fixture".into()), since));
+        for _ in 0..50 {
+            cache.turns_waited(Some(since));
+            cache.poll_decoded();
+            assert!(cache.decoded.contains_key("waiting"));
+        }
+        // (all that waited before it came had their turn, others wait)
+        for _ in 0..4 {
+            cache.turns_waited(Some(cache.frame()));
             cache.poll_decoded();
         }
         assert!(cache.decoded.is_empty());
