@@ -1616,7 +1616,11 @@ pub fn prune_model_dom(tmp: &mut WeakDom, allow_root_services: bool) -> Vec<Ref>
 }
 
 pub fn editor_visible(class: &str) -> bool {
-    class != "UIBlur" || crate::beta::enabled(&crate::beta::UI_BLUR)
+    match class {
+        "UIBlur" => crate::beta::enabled(&crate::beta::UI_BLUR),
+        "AnimationPlayer" => crate::beta::enabled(&crate::beta::ANIMATED_IMAGE),
+        _ => true,
+    }
 }
 
 pub fn is_creatable(class: &str) -> bool {

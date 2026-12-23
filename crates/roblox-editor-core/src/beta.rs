@@ -27,7 +27,18 @@ pub const UI_BLUR: Feature = Feature {
     publish_restricted_classes: &["UIBlur"],
     requires_restart: !cfg!(target_arch = "wasm32"),
 };
-pub static REGISTRY: &[Feature] = &[UI_BLUR];
+/// On from the start: there is no client release to wait for here. A place
+/// with one still can't be published to Roblox.
+pub const ANIMATED_IMAGE: Feature = Feature {
+    id: "animated_image",
+    title: "AnimatedImage",
+    description: "Play GIF and Aseprite animations on an ImageLabel with an AnimationPlayer. Roblox can't publish places that use it yet.",
+    docs_url: "https://create.roblox.com/docs/ui/animated-images",
+    default_enabled: true,
+    publish_restricted_classes: &["AnimationPlayer"],
+    requires_restart: false,
+};
+pub static REGISTRY: &[Feature] = &[UI_BLUR, ANIMATED_IMAGE];
 
 #[derive(Default, Clone, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(default)]

@@ -4869,7 +4869,13 @@ impl Walk<'_, '_> {
         let cls = d.class_of(r);
         let video = matches!(cls.as_deref(), Some("VideoFrame" | "VideoDisplay"));
         let key_label = cls.as_deref() == Some("InputActionLabel");
-        let id = if video {
+        // (an AnimationPlayer's frame in place of the label's own image)
+        let sprite = (cls.as_deref() == Some("ImageLabel"))
+            .then(|| crate::runtime::domains::anim::anim_images::shown(d, r))
+            .flatten();
+        let id = if let Some(s) = &sprite {
+            s.uri.clone()
+        } else if video {
             self.gui.no_cache = Some("video");
             crate::runtime::domains::media::video::surface_uri(r).unwrap_or_default()
         } else {
@@ -4904,6 +4910,7 @@ impl Walk<'_, '_> {
         let (tw, th) = (tw as f32, th as f32);
         let off = vec2(d, r, if video { "VideoRectOffset" } else { "ImageRectOffset" }, [0.0, 0.0]);
         let sz = vec2(d, r, if video { "VideoRectSize" } else { "ImageRectSize" }, [0.0, 0.0]);
+        let (off, sz) = sprite.as_ref().map_or((off, sz), |s| (s.offset, s.size));
         // ImageRectSize supports negative axes for horizontal/vertical flipping;
         // clamp both endpoints into [0, tex_size] while preserving flip orientation.
         let (src_min, src_max) = if sz[0] != 0.0 || sz[1] != 0.0 {
@@ -4947,7 +4954,7 @@ impl Walk<'_, '_> {
         // (An InputActionLabel has none: its icon keeps its shape, an estimate.)
         let scale_type = if key_label { 3 } else { enum_u32(eff_prop(d, r, "ScaleType")).unwrap_or(0) };
         // Minified Stretch / Fit / Crop images sample a mip copy (skipped for Pixelated).
-        let tex = if !pixelated && matches!(scale_type, 0 | 3 | 4) && rect.width() > 0.0 && rect.height() > 0.0 {
+        let tex = if !pixelated && sprite.is_none() && matches!(scale_type, 0 | 3 | 4) && rect.width() > 0.0 && rect.height() > 0.0 {
             let ppp = self.ctx.pixels_per_point();
             let m = (src_w.abs() / (rect.width() * ppp)).min(src_h.abs() / (rect.height() * ppp));
             self.gui.mip(&id, tex, m)

@@ -1509,6 +1509,29 @@ impl Gui {
                 }
             }
         }
+        // An AnimationPlayer's next frame redraws only its label's ScreenGui.
+        let sprites = {
+            let sh = super::share();
+            (sh.sprites_rev != self.sprites_rev).then(|| (sh.sprites_rev, sh.sprites.clone()))
+        };
+        if let Some((rev, now)) = sprites {
+            self.sprites_rev = rev;
+            let was = std::mem::replace(&mut self.last_sprites, now);
+            let now = &self.last_sprites;
+            let changed: Vec<Ref> = now
+                .iter()
+                .filter(|(l, s)| was.get(l) != Some(s))
+                .map(|(l, _)| *l)
+                .chain(was.keys().filter(|l| !now.contains_key(l)).copied())
+                .collect();
+            for l in changed {
+                self.invalidate_billboard_archive(l);
+                if let Some((g, _, _)) = self.cache_owner.get(&l).copied() {
+                    self.cache.remove(&g);
+                    self.memo_up(d, l, g);
+                }
+            }
+        }
         // Path2D control points, SortOrder.Custom orders, and StyleSheet overrides mutate GuiShare outside the DOM.
         let (p2d_rev, cs_rev, st_rev) = {
             let sh = super::share();

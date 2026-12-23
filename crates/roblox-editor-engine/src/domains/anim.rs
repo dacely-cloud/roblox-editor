@@ -47,6 +47,10 @@ pub(super) fn stash_decoded_dom(id: u64, dom: rbx_dom_weak::WeakDom) {
     STASHED_DOMS.with(|m| m.borrow_mut().insert(id, dom));
 }
 
+#[path = "anim_images.rs"]
+pub mod anim_images;
+#[path = "anim_mood.rs"]
+mod anim_mood;
 #[path = "anim_ik.rs"]
 mod anim_ik;
 pub use anim_ik::IkState;
@@ -235,6 +239,13 @@ pub const METHODS: &[(&str, &str)] = &[
     ("GetRawFinalTarget", "IKControl"),
     ("GetSmoothedFinalTarget", "IKControl"),
     ("SetDesiredAngle", "Motor"),
+    // AnimationPlayer (anim_images.rs)
+    ("Play", "AnimationPlayer"),
+    ("Pause", "AnimationPlayer"),
+    ("Stop", "AnimationPlayer"),
+    ("GetParameter", "AnimationPlayer"),
+    ("SetParameter", "AnimationPlayer"),
+    ("GetAnimatedImageClipsChangedSignal", "AnimationClipProvider"),
 ];
 
 /// Methods that yield, written in Luau and set in `__rs_lua_methods`
@@ -252,12 +263,18 @@ pub const LUA_METHODS: &[(&str, &str)] = &[
     ("GetAnimationsAsync", "AnimationClipProvider"),
     ("GetAnimations", "KeyframeSequenceProvider"),
     ("GetAnimationsAsync", "KeyframeSequenceProvider"),
+    ("GetAnimatedImageClipsAsync", "AnimationClipProvider"),
+    ("GetAnimatedImageClipFramesAsync", "AnimationClipProvider"),
+    ("GetAnimatedImageFrameIndexAtTimeAsync", "AnimationClipProvider"),
+    ("AddAnimatedImageClipAsync", "AnimationClipProvider"),
 ];
 
 /// Events this domain adds. The status events and the tracker events
 /// exist in Studio and never fire there (dead status API; no tracker
 /// device); InputPinsChanged fires on every pin call.
 pub const EVENTS: &[(&str, &str)] = &[
+    ("Ended", "AnimationPlayer"),
+    ("Stopped", "AnimationPlayer"),
     ("StatusAdded", "Humanoid"),
     ("StatusRemoved", "Humanoid"),
     ("CustomStatusAdded", "Humanoid"),
@@ -277,6 +294,7 @@ struct AnimState {
     scanned: bool,
     motors: Vec<Ref>,
     iks: Vec<Ref>,
+    players: Vec<Ref>,
     ik: HashMap<Ref, anim_ik::IkState>,
     rigs: anim_ik::Rigs,
     /// Motors and IKControls, kept from the document's change journal.
@@ -1518,6 +1536,9 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) 
             let fallback = !matches!(arg_at(args, 2), Value::Nil | Value::Boolean(false));
             Ok(MultiValue::from_iter([Value::Boolean(collides_on_death(lua, this, part, fallback))]))
         }
+        "Play" | "Pause" | "Stop" | "GetParameter" | "SetParameter" if class == "AnimationPlayer" => {
+            anim_images::call(lua, name, this, args)
+        }
         "SetDesiredAngle" => {
             let v = match arg_at(args, 1) {
                 Value::Number(n) => n as f32,
@@ -1592,6 +1613,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) 
 
 pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Option<Value>> {
     match (class, key) {
+        ("AnimationPlayer", "IsPlaying" | "TimePosition" | "CurrentFrame") => return anim_images::prop_get(lua, r, key),
         ("Animator", "EvaluationThrottled") => return Ok(Some(Value::Boolean(anim_tracks::throttled(lua, r)))),
         ("Animator", "RootMotionWeight") => {
             return Ok(Some(Value::Number(anim_tracks::root_motion(lua, r).1 as f64)));
@@ -1655,6 +1677,10 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
 
 pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlua::Result<bool> {
     match (class, key) {
+        ("AnimationPlayer", "TimePosition") => {
+            anim_images::set_time(lua, r, value)?;
+            return Ok(true);
+        }
         ("Humanoid", "Health") => {
             let n = match value {
                 Value::Number(v) => *v as f32,
@@ -1731,6 +1757,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     anim_types::install(lua)?;
     anim_tween::install(lua)?;
     anim_tracks::install(lua)?;
+    anim_images::install(lua)?;
     let create = lua.create_function(|lua, class: String| {
         let r = super::super::ext::create_any(lua, &class)?;
         inst_value(lua, r)
@@ -1853,23 +1880,25 @@ fn rescan(lua: &Lua) -> mlua::Result<()> {
         .index
         .take()
         .unwrap_or_else(|| roblox_editor_core::doc::ClassIndex::new(roblox_editor_core::doc::Reader::Anim));
-    let (doc_id, tree_rev, motors, iks) = {
+    let (doc_id, tree_rev, motors, iks, players) = {
         let mut w = world(lua)?;
         let d = w.dm();
         let doc_id = d.id;
         let tree_rev = d.tree_revision;
-        index.update(d, |c| matches!(c, "Motor" | "Motor6D" | "IKControl"));
+        index.update(d, |c| matches!(c, "Motor" | "Motor6D" | "IKControl" | "AnimationPlayer"));
         let mut motors = Vec::new();
         let mut iks = Vec::new();
+        let mut players = Vec::new();
         for r in index.list() {
             match d.dom.get_by_ref(*r).map(|i| i.class.as_str()) {
                 Some("Motor" | "Motor6D") => motors.push(*r),
                 Some("IKControl") => iks.push(*r),
+                Some("AnimationPlayer") => players.push(*r),
                 _ => {}
             }
         }
         let iks = anim_ik::by_priority(d, &iks);
-        (doc_id, tree_rev, motors, iks)
+        (doc_id, tree_rev, motors, iks, players)
     };
     let mut s = state(lua);
     s.index = Some(index);
@@ -1878,6 +1907,7 @@ fn rescan(lua: &Lua) -> mlua::Result<()> {
     s.motors = motors;
     s.ik.retain(|k, _| iks.contains(k));
     s.iks = iks;
+    s.players = players;
     s.dirty = false;
     s.scanned = true;
     Ok(())
@@ -1903,6 +1933,11 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
     if need {
         rescan(lua)?;
     }
+    anim_mood::step(lua)?;
+    let players = std::mem::take(&mut state(lua).players);
+    let played = anim_images::step(lua, &players, dt);
+    state(lua).players = players;
+    played?;
     step_motors(lua, dt as f32)
 }
 

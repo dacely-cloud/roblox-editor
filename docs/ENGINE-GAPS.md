@@ -123,6 +123,39 @@ separate limb IK pass and precise per-channel weights are still open.
 The [legacy blending option](../checks/parity/animation-blending.md) has
 independent priority and tie tests.
 
+IKControl follows its reference and Roblox staff's answers (devforum
+1999010, 2227050, 3965300, 3987013): all types, targets, poles, offsets,
+smoothing, priority, joint limits from BallSocket, Hinge and
+UniversalConstraints, the natural bend of arms and legs, solved after
+Stepped's handlers and before PreSimulation. Open, only Studio can tell:
+
+- **Estimates**: how near a constraint's attachments must be to C0 / C1,
+  how far a limb with unreachable limits stops short, and the side a plain
+  straight chain without a natural bend leaves its line to.
+- **Workspace.IKControlConstraintSupport Disabled** turns joint limits off,
+  as its reference says; a forum post of May 2025 says the opt-out is gone.
+- **Workspace.ClientAnimatorThrottling**: the distances and strides are
+  estimates (docs/MECHANICS.md), and so is a throttled rig's IK resting with
+  its Animator. Default throttles only in the browser player.
+
+Upgraded avatar joints: a limb whose AnimationConstraint has IsKinematic off
+simulates in every Humanoid state, held by its BallSocketConstraint and pulled
+towards the animation by the constraint's MaxTorque (devforum 4656414). Back
+on, it is at its animated pose at once (estimate). The limbs' CanCollide is
+the Humanoid's: a ragdoll script has to turn it on, as in Studio.
+
+AnimatedImage (Studio beta of December 2026): an AnimationPlayer plays GIF
+and Aseprite content on its ImageLabel, and AnimationClipProvider reads and
+makes clips. Open: Roblox's own asset format isn't public, so an uploaded
+AnimatedImage's rbxassetid doesn't play (Output says so once). Estimates:
+frame names ("1", "2" and so on), the order of clips, the picked clip saving
+in `Track`, and scripts not being able to create an AnimationPlayer.
+
+High-Fidelity Motion (Studio beta, devforum 5023799) isn't there: it is
+Roblox's own motion-matching clip set, which has no public format.
+FollowRotationBoneBehavior and FollowTwistBoneBehavior can't be created
+without an internal capability and have no reference page.
+
 [Editable asset checks](../checks/parity/editable-budget.md) cover
 Linux memory budgets, signed threshold boundaries, fixed topology and
 WrapDeformer output lifetime. Windows and Android memory detection
@@ -505,6 +538,15 @@ dump: NotReplicated). Open:
 - **The default character has no face to move**: the public default head
   11445807850 has face bones but no FACS data and its template no
   FaceControls; the current one (123480233606534) answers 401 signed out.
+- **Moods** play from `Animate.mood` on the player's own client, and
+  HumanoidDescription.StaticFacialAnimation holds one still. The track's
+  priority, its fade and the still frame (the first) are estimates; NPCs
+  play none by themselves.
+- **FaceControls:GetStaticFacialPose / SetStaticFacialPose** answer plugins
+  with the controls' values (a copy; an estimate, the shape isn't documented).
+- **Tracking classes** (RTAnimationTracker, TrackerStreamAnimation,
+  FaceAnimatorService): there is no camera tracker, so they answer their
+  defaults and their events don't fire.
 - **Not compared with Studio**: no reference pictures. Estimates: Bone
   instances named as the face rig's bones take the pose too; the server's
   Animator evaluates faces.

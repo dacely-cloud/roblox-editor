@@ -239,6 +239,10 @@ pub struct GuiShare {
     pub custom_sorts: HashMap<Ref, Vec<Ref>>,
     /// Bumped whenever `custom_sorts` changes so cached ScreenGuis re-walk.
     pub custom_sorts_rev: u64,
+    /// The AnimationPlayer frame an ImageLabel shows in place of its Image.
+    pub sprites: HashMap<Ref, crate::runtime::domains::anim::anim_images::Shown>,
+    /// Bumped whenever `sprites` changes, so those labels' ScreenGuis re-walk.
+    pub sprites_rev: u64,
     /// Effective styled properties applied by StyleSheets per document id,
     /// isolated from DOM `Instance.properties` so scripts read own/default
     /// values from `inst[k]` while layout & painting read the styled values
@@ -623,6 +627,8 @@ fn forget_published() {
     sh.path2d_rev = sh.path2d_rev.wrapping_add(1);
     sh.custom_sorts.clear();
     sh.custom_sorts_rev = sh.custom_sorts_rev.wrapping_add(1);
+    sh.sprites.clear();
+    sh.sprites_rev = sh.sprites_rev.wrapping_add(1);
     sh.hovered.clear();
     (sh.pressed, sh.inspect, sh.core_menu_open, sh.selection_visible) = (None, None, false, false);
     (sh.ui_nav_toggle_disabled, sh.saved_quality) = (false, None);
@@ -1441,6 +1447,9 @@ pub struct Gui {
     path2d_rev: u64,
     custom_sorts_rev: u64,
     styled_rev: u64,
+    /// Last `GuiShare::sprites_rev` seen, and the frames of that revision.
+    sprites_rev: u64,
+    last_sprites: HashMap<Ref, crate::runtime::domains::anim::anim_images::Shown>,
 }
 
 /// Everything a draw needs from the editor.

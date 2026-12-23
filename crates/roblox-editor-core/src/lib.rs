@@ -90,6 +90,7 @@ pub mod roblox_editor_settings;
 pub mod fbx;
 pub mod fixed_sim;
 pub mod fbx_anim;
+pub mod anim_image;
 pub mod api;
 pub mod api_stubs;
 pub mod telemetry;

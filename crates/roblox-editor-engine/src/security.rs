@@ -1589,6 +1589,12 @@ pub fn check_create(lua: &Lua, class: &str) -> mlua::Result<()> {
         | "VideoDeviceInput" => Some(Req { legacy: ROBLOX_SCRIPT, sandbox: 0 }),
         _ => None,
     };
+    // (Studio's importer makes AnimationPlayers: with the AnimatedImage beta
+    // on, plugins, the command bar and edits may too; game scripts find the
+    // ones in the place, as the documentation's examples do)
+    if class == "AnimationPlayer" && (plugin_caller(lua) || current(lua) == COMMAND) && roblox_editor_core::doc::editor_visible(class) {
+        return Ok(());
+    }
     if let Some(req) = req {
         if let Some(cap) = req.missing(current(lua)) {
             return Err(denial("create", class, cap));
