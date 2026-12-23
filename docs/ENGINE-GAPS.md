@@ -637,7 +637,18 @@ Closed with it:
 - **ParticleEmitter's Detail, Warp and AlphaErosion** (a Studio beta). Roblox
   publishes no shader: the erosion curve, the detail lying over the image by
   its own alpha, and scrolling along the particle's own axes are estimates.
-  ParticleEmitter2D keeps them without effect.
+  ParticleEmitter2D draws them in a ScreenGui; under a SurfaceGui or
+  BillboardGui its particles show without them.
+- **AssetService:ComposeDecalAsync** flattens up to eight layers on the CPU
+  (`domains/assets_cloud_compose.rs`). The blending on stored values, the
+  result's size and the error texts are estimates.
+- **A Humanoid's scale values** (BodyHeightScale and the others) resize an R15
+  body when they change, unless AutomaticScalingEnabled is off. Accessories
+  that are not on the head, and layered clothing, keep their size.
+- **StarterPlayer.ClassicDeath, CharacterBreakJointsOnDeath and
+  UserEmotesEnabled** act at spawn and, for the ragdoll, on death. That the
+  AnimationConstraints are disabled for the ragdoll is an estimate; a body
+  with Motor6Ds stays stiff.
 - **Members newer than the bundled reflection database** are properties of
   their instance like any other: saved in both file formats, cloned,
   replicated, with their published defaults (`newer_api.rs`,
