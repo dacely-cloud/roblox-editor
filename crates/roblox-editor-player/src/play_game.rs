@@ -78,9 +78,50 @@ pub(crate) enum FingerPhase {
 #[derive(Default)]
 pub(crate) struct WorldMouseButtons {
     held: [bool; 2],
+    /// Where a press that may still become a click began, and how far a locked
+    /// pointer, which stays in place, has been turned since.
+    pressed: [Option<(egui::Pos2, egui::Vec2)>; 2],
 }
 
+/// How far the mouse may move between the press and the release of a click
+/// (points): further is a drag, and the right button's turns the camera.
+/// (egui's distance; Roblox's own is not documented.)
+const CLICK_MOVE: f32 = 6.0;
+
 impl WorldMouseButtons {
+    /// Whether this event ends a click on the world: a release where its press
+    /// was, however long that took. (egui's own click ends after 0.8 s, and one
+    /// slow frame between press and release already lasts that long.)
+    pub(crate) fn click(&mut self, button: u8, pressed: bool, accepts: bool, at: egui::Pos2) -> bool {
+        let Some(press) = button.checked_sub(1).and_then(|index| self.pressed.get_mut(usize::from(index))) else {
+            return false;
+        };
+        if pressed {
+            *press = accepts.then_some((at, egui::Vec2::ZERO));
+            return false;
+        }
+        press.take().is_some_and(|(from, _)| accepts && from.distance(at) <= CLICK_MOVE)
+    }
+
+    /// The pointer moves: what goes further than a click may is a drag, also
+    /// when it comes back.
+    pub(crate) fn moved(&mut self, event: &egui::Event) {
+        for press in &mut self.pressed {
+            let Some((from, turned)) = press else { continue };
+            let way = match event {
+                egui::Event::PointerMoved(at) => from.distance(*at),
+                egui::Event::MouseMoved(by) => {
+                    *turned += *by;
+                    turned.length()
+                }
+                _ => return,
+            };
+            if way > CLICK_MOVE {
+                *press = None;
+            }
+        }
+    }
+
     pub(crate) fn event(&mut self, button: u8, pressed: bool, accepts_press: bool) -> bool {
         let Some(held) = button.checked_sub(1).and_then(|index| self.held.get_mut(usize::from(index))) else {
             return false;
@@ -4342,21 +4383,6 @@ impl Game {
         let mut touch_pointer_override = false;
         let mut clicks = Vec::new();
         let mut ray_clicks = Vec::new();
-        let mut clicked_btns = [false; 3];
-        if !native_touch {
-            if let Some(p) = pointer.filter(|_| !over_gui) {
-                for (btn, id) in [(egui::PointerButton::Primary, 1u8), (egui::PointerButton::Secondary, 2u8)] {
-                    if resp.clicked_by(btn) {
-                        clicked_btns[id as usize] = true;
-                        if threaded {
-                            ray_clicks.push((p, id));
-                        } else if let Some((r, at)) = p.click {
-                            clicks.push((r, at, id));
-                        }
-                    }
-                }
-            }
-        }
         // Any key, click or mouse move is activity (Player.Idled).
         if ctx.input(|i| !i.events.is_empty() || i.pointer.delta() != egui::Vec2::ZERO) {
             if let Some(s) = self.play.as_mut() {
@@ -4370,9 +4396,13 @@ impl Game {
         let grabbed_here = self.game_grab.is_some();
         if !native_touch {
             if let Some(capture) = self.play.as_mut().map(|s| &mut s.game.world_mouse) {
-                let mut lock_clicks = [false; 3];
+                let mut clicked = Vec::new();
                 ctx.input(|i| {
                     for e in &i.events {
+                        // (A pointer held at the centre looks round without a button.)
+                        if !lock_center {
+                            capture.moved(e);
+                        }
                         if let egui::Event::PointerButton { pos, button, pressed, .. } = e {
                             let b = match button {
                                 egui::PointerButton::Primary => 1,
@@ -4385,11 +4415,14 @@ impl Game {
                                 // A release closing a world press is delivered to UIS as well.
                                 uis.push((b, *pressed, over_gui || !in_view));
                             }
-                            if capture.event(b, *pressed, in_view && !over_gui && i.focused && (allow_mouse || b == 1)) {
+                            // A locked pointer clicks at the centre, wherever its events say it is.
+                            let at = if lock_center { rect.center() } else { *pos };
+                            let accepts = in_view && !over_gui && i.focused && (allow_mouse || b == 1);
+                            if capture.click(b, *pressed, accepts, at) {
+                                clicked.push(b);
+                            }
+                            if capture.event(b, *pressed, accepts) {
                                 buttons.push((b, *pressed));
-                                if !*pressed && lock_center && !resp.hovered() && !over_gui && !clicked_btns[b as usize] {
-                                    lock_clicks[b as usize] = true;
-                                }
                             }
                         }
                     }
@@ -4405,13 +4438,11 @@ impl Game {
                     }
                 });
                 if let Some(p) = pointer.filter(|_| !over_gui) {
-                    for id in [1u8, 2u8] {
-                        if lock_clicks[id as usize] {
-                            if threaded {
-                                ray_clicks.push((p, id));
-                            } else if let Some((r, at)) = p.click {
-                                clicks.push((r, at, id));
-                            }
+                    for id in clicked {
+                        if threaded {
+                            ray_clicks.push((p, id));
+                        } else if let Some((r, at)) = p.click {
+                            clicks.push((r, at, id));
                         }
                     }
                 }
@@ -5724,6 +5755,88 @@ mod world_mouse_tests {
             assert!(capture.event(1, false, false));
             assert!(!capture.is_held(1));
             assert!(!capture.event(1, false, false));
+        }
+    }
+
+    #[test]
+    fn a_click_on_the_world_may_take_any_time_but_not_a_way() {
+        let mut capture = WorldMouseButtons::default();
+        let (at, away) = (egui::pos2(50.0, 50.0), egui::pos2(70.0, 50.0));
+        capture.click(1, true, true, at);
+        assert!(capture.click(1, false, true, at));
+        assert!(!capture.click(1, false, true, at), "one release, one click");
+        capture.click(2, true, true, at);
+        assert!(!capture.click(2, false, true, away), "that turned the camera");
+        capture.click(2, true, true, at);
+        capture.moved(&egui::Event::PointerMoved(away));
+        capture.moved(&egui::Event::PointerMoved(at));
+        assert!(!capture.click(2, false, true, at), "and so did this, there and back");
+        capture.click(2, true, true, at);
+        for _ in 0..4 {
+            capture.moved(&egui::Event::MouseMoved(egui::vec2(2.0, 0.0)));
+        }
+        assert!(!capture.click(2, false, true, at), "a locked pointer turned it in place");
+        capture.click(1, true, false, at);
+        assert!(!capture.click(1, false, true, at), "pressed on a button of the GUI");
+        capture.click(1, true, true, at);
+        assert!(!capture.click(1, false, false, at), "released on a button of the GUI");
+    }
+
+    #[test]
+    fn a_click_arrives_at_every_frame_rate_and_after_every_hold() {
+        use egui::PointerButton::{Primary, Secondary};
+        let mut game = Game::new(None);
+        game.show_core_gui = false;
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 700.0));
+        game.viewport_rect = screen;
+        // Something fills the view, whichever way the camera looks.
+        let ws = game.doc.workspace().unwrap();
+        for side in [-1.0_f32, 1.0] {
+            for axis in 0..3 {
+                let at = |on: f32, off: f32| rbx_dom_weak::types::Vector3::new(
+                    if axis == 0 { on } else { off }, if axis == 1 { on } else { off }, if axis == 2 { on } else { off });
+                game.doc.dom.insert(
+                    ws,
+                    InstanceBuilder::new("Part")
+                        .with_property("Anchored", true)
+                        .with_property("CanCollide", false)
+                        .with_property("Size", at(2.0, 200.0))
+                        .with_property("CFrame", rbx_dom_weak::types::CFrame::new(at(90.0 * side, 0.0), rbx_dom_weak::types::Matrix3::identity())),
+                );
+            }
+        }
+        game.start_play_joined();
+        let ctx = egui::Context::default();
+        let mut time = 0.0;
+        let mut frame = |events: Vec<egui::Event>, dt: f64| {
+            time += dt;
+            let raw = egui::RawInput { focused: true, time: Some(time), screen_rect: Some(screen), events, ..Default::default() };
+            let mut out = ctx.run_ui(raw, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let resp = ui.interact(screen, ui.id().with("world"), egui::Sense::click_and_drag());
+                    game.game_viewport(ui, screen, &resp, false);
+                });
+            });
+            out.textures_delta.clear();
+            let input = std::mem::take(&mut game.play.as_mut().unwrap().game.input);
+            input.clicks.iter().map(|click| click.2).chain(input.ray_clicks.iter().map(|click| click.1)).collect::<Vec<u8>>()
+        };
+        let at = egui::pos2(300.0, 260.0);
+        let press = |pos, button, pressed| egui::Event::PointerButton { pos, button, pressed, modifiers: Default::default() };
+        frame(vec![egui::Event::PointerMoved(at)], 0.1);
+        for fps in [1.0, 10.0, 60.0] {
+            for hold in [0.05, 1.0, 8.0] {
+                for (button, turned, clicks) in [(Primary, 0.0, vec![1]), (Secondary, 0.0, vec![2]), (Secondary, 40.0, vec![])] {
+                    let mut seen = frame(vec![press(at, button, true)], 1.0 / fps);
+                    for _ in 1..(hold * fps) as u32 {
+                        seen.extend(frame(vec![], 1.0 / fps));
+                    }
+                    // The browser holds the pointer in place while the camera turns.
+                    seen.extend(frame(vec![egui::Event::MouseMoved(egui::vec2(turned, 0.0)), press(at, button, false)], 1.0 / fps));
+                    seen.extend(frame(vec![], 1.0 / fps));
+                    assert_eq!(seen, clicks, "{button:?}, turned by {turned}, {fps} fps, {hold} s");
+                }
+            }
         }
     }
 

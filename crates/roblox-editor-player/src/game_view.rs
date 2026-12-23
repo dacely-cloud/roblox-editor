@@ -6797,15 +6797,11 @@ impl Game {
             let over_gui = gui_took || win.gui.pointer_over_sink();
             if focused {
                 win.pending_input.pointer = pointer;
-                if let Some(p) = pointer.filter(|_| !over_gui) {
-                    for (btn, id) in [(PointerButton::Primary, 1u8), (PointerButton::Secondary, 2u8)] {
-                        if resp.clicked_by(btn) {
-                            win.pending_input.ray_clicks.push((p, id));
-                        }
-                    }
-                }
                 ctx.input(|i| {
                     for e in &i.events {
+                        if !lock_center_held {
+                            win.world_mouse.moved(e);
+                        }
                         if let egui::Event::PointerButton { pos, button, pressed, .. } = e {
                             let b = match button {
                                 PointerButton::Primary => 1u8,
@@ -6818,7 +6814,11 @@ impl Game {
                             if resp.hovered() || grabbed_here || (!*pressed && was_held) {
                                 win.pending_uis_mouse.push((b, *pressed, over_gui || !in_view));
                             }
-                            if win.world_mouse.event(b, *pressed, in_view && !over_gui && i.focused) {
+                            let accepts = in_view && !over_gui && i.focused;
+                            if win.world_mouse.click(b, *pressed, accepts, *pos) {
+                                win.pending_input.ray_clicks.extend(pointer.map(|p| (p, b)));
+                            }
+                            if win.world_mouse.event(b, *pressed, accepts) {
                                 win.pending_input.buttons.push((b, *pressed));
                             }
                         }
