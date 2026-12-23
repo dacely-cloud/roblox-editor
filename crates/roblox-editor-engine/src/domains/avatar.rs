@@ -383,10 +383,15 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         world(lua)?.avatar_colliders |= single;
         Ok(())
     })?;
+    let own_clip = lua.create_function(|lua, (model, slot, n): (Value, String, usize)| {
+        let w = world(lua)?;
+        let clips = opt_inst(&model).and_then(|m| w.own_packs.get(&m)?.get(&slot));
+        Ok(clips.and_then(|c| c.get(n.wrapping_sub(1)).cloned()))
+    })?;
     let rules: mlua::Table = lua
         .load(include_str!("avatar_place_rules.luau"))
         .set_name("=roblox_editor.avatar.rules")
-        .call((place_tree, made, set_collision))?;
+        .call((place_tree, made, set_collision, own_clip))?;
     lua.set_named_registry_value("rs_avatar_rules_step", rules.get::<mlua::Function>("step")?)?;
     lua.set_named_registry_value("rs_avatar_rules_died", rules.get::<mlua::Function>("died")?)?;
     Ok(())

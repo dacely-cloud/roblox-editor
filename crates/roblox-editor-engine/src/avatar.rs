@@ -1063,6 +1063,31 @@ pub fn place_allows_animation_packs(doc: &doc::Document) -> bool {
     }
 }
 
+/// The Animate slots of animation packages with their clips' ids, in order.
+pub fn pack_clips(packs: &[(String, u64, Vec<u8>)]) -> std::collections::HashMap<String, Vec<String>> {
+    let mut out = std::collections::HashMap::new();
+    for (_, _, bytes) in packs {
+        let Ok(pkg) = decode_model(bytes) else { continue };
+        for slot in pkg.descendants().filter(|i| i.class == "StringValue") {
+            let clips: Vec<String> = slot
+                .children()
+                .iter()
+                .filter_map(|c| pkg.get_by_ref(*c).filter(|i| i.class == "Animation"))
+                .filter_map(|a| match ["AnimationId", "AnimationContent"].iter().find_map(|k| a.properties.get(&ustr(k))) {
+                    Some(Variant::ContentId(id)) => Some(id.as_str().to_string()),
+                    Some(Variant::Content(id)) => id.as_uri().map(str::to_string),
+                    Some(Variant::String(id)) => Some(id.clone()),
+                    _ => None,
+                })
+                .collect();
+            if !clips.is_empty() {
+                out.insert(slot.name.to_string(), clips);
+            }
+        }
+    }
+    out
+}
+
 /// Puts the avatar's animation packages into the character's Animate
 /// script, as Roblox's HumanoidDescription apply does: each package
 /// StringValue (idle, walk, run, jump, fall, climb, swim, swimidle, mood)

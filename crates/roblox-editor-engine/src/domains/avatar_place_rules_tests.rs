@@ -111,6 +111,39 @@ near(h.HipHeight + root.Size.Y / 2, stood, "as before")
 }
 
 #[test]
+fn a_held_tool_counts_as_the_character() {
+    check(
+        r#"
+local tool = Instance.new("Tool")
+local blade = Instance.new("Part", tool)
+blade.Name, blade.CanQuery = "Blade", false
+local handle = Instance.new("Part", tool)
+handle.Name = "Handle"
+local function is(p, collide, touch, query, what)
+    assert(p.CanCollide == collide and p.CanTouch == touch and p.CanQuery == query,
+        `{what}: {p.CanCollide} {p.CanTouch} {p.CanQuery}`)
+end
+collision({ CollisionMode = "SingleCollider", TouchAndQueryDetectionMode = "UseHitbox" })
+tool.Parent = m
+task.wait(0.1)
+is(handle, false, false, false, "only the hitbox is found")
+is(blade, false, false, false, "every part of it")
+handle.CanTouch = true
+tool.Parent = workspace
+task.wait(0.1)
+is(handle, true, true, true, "let go")
+is(blade, true, true, false, "as it was")
+tool.Parent = m
+collision({ CollisionMode = "SingleCollider" })
+is(handle, false, true, true, "UseParts finds it, held as the rules come")
+collision({})
+is(handle, true, true, true, "without a single collider")
+"#,
+        30,
+    );
+}
+
+#[test]
 fn death_takes_the_hitbox_first_and_a_broken_weld_kills() {
     check(
         r#"
@@ -173,6 +206,12 @@ h:ApplyAvatarRulesAsync({ AvatarRules = { AvatarBodyRules = {
 local got = h:GetAppliedDescription()
 near(got.HeightScale, 1.2826929, "height")
 near(got.WidthScale, 0.9 * 1.2826929, "its proportions stay")
+h:ApplyAvatarRulesAsync({ AvatarRules = { AvatarBodyRules = {
+    BuildMode = "CustomBuild", CustomBuildWidth = NumberRange.new(-1, 0), CustomBuildHeight = NumberRange.new(0, 1.1),
+    CustomBuildHead = NumberRange.new(0, 0),
+} } })
+near(h:GetAppliedDescription().WidthScale, 0.9 * 1.2826929, "bounds at 0 do not count")
+near(h:GetAppliedDescription().HeightScale, 1.1, "the other bound does")
 "#,
         10,
     );
@@ -241,4 +280,54 @@ assert(id("run") == 73)
 "#,
         10,
     );
+}
+
+/// A character that spawned without its player's packs gets them once the
+/// rules let players choose, and only where nothing else was written.
+#[test]
+fn player_choice_brings_the_packs_a_spawn_left_out() {
+    let mut d = Document::new_place();
+    let services = d.find_child(d.dom.root_ref(), "ServerScriptService").unwrap();
+    let source = format!(
+        r#"{RIG}
+m.Name = "Me"
+local function id(slot, n) return tonumber(string.match(m.Animate[slot]:GetChildren()[n or 1].AnimationId, "(%d+)$")) end
+local function rules(t) h:ApplyAvatarRulesAsync({{ AvatarRules = {{ AvatarAnimationRules = t }} }}) end
+rules({{ AnimationPacksMode = "StandardR15" }})
+m.Animate.jump:GetChildren()[1].AnimationId = "rbxassetid://9"
+task.wait(0.1)
+assert(id("walk") == 913402848, "the standard one")
+rules({{}})
+assert(id("walk") == 71 and id("idle") == 507766388 and id("idle", 2) == 507766666, `{{id("walk")}} {{id("idle")}}`)
+assert(id("jump") == 9, "a script's own")
+rules({{ AnimationPacksMode = "StandardR15" }})
+assert(id("walk") == 913402848 and id("run") == 913376220)
+rules({{ WalkAnimationOverride = 5 }})
+assert(id("walk") == 5)
+rules({{}})
+assert(id("walk") == 71, "and back")
+print("rules-pass")"#
+    );
+    let script = d.dom.insert(services, InstanceBuilder::new("Script").with_property("Source", source));
+    let rt = Runtime::new().unwrap();
+    rt.enter(World::new(d, RunMode::Run));
+    rt.bind_globals().unwrap();
+    rt.run_script(script);
+    let pack = InstanceBuilder::new("Folder").with_child(InstanceBuilder::new("StringValue").with_name("walk").with_child(
+        InstanceBuilder::new("Animation").with_property("AnimationId", rbx_dom_weak::types::ContentId::from("rbxassetid://71")),
+    ));
+    let dom = rbx_dom_weak::WeakDom::new(InstanceBuilder::new("DataModel").with_child(pack));
+    let mut bytes = Vec::new();
+    rbx_binary::to_writer(&mut bytes, &dom, dom.root().children()).unwrap();
+    let clips = crate::avatar::pack_clips(&[("WalkAnimation".into(), 1, bytes)]);
+    {
+        let mut w = rt.world_mut().unwrap();
+        let me = w.d().find_named(w.d().workspace().unwrap(), "Me").unwrap();
+        w.own_packs.insert(me, clips);
+    }
+    for _ in 0..15 {
+        rt.step(1.0 / 60.0);
+    }
+    let output = rt.leave().output;
+    assert!(output.iter().any(|(_, s)| s.starts_with("rules-pass")), "{output:#?}");
 }

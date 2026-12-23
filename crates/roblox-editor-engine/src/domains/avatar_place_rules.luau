@@ -6,7 +6,7 @@
 -- (game_avatar.rs decides at a spawn whether the player's packs are put on,
 -- and carries out what older files and the published game say.)
 
-local place_tree, server_made, set_collision = ...
+local place_tree, server_made, set_collision, own_clip = ...
 local M = { busy = {} } -- (Humanoids whose description the rules are changing)
 
 local ID = "int64"
@@ -226,6 +226,20 @@ local function fmt8(x)
 end
 
 -- The rules a description carries out: overrides, build limits, height.
+-- A width, height or head bound of CustomBuild: ignored at 0 and below, else
+-- within [0.01, 512] (Roblox's version 750 notes; the words are ours).
+local function bound(name, v, none)
+	if v <= 0 then
+		warn(string.format("Avatar rules ignore the %s bound %g: it must be above 0", name, v))
+		return none
+	end
+	local c = math.clamp(v, 0.01, 512)
+	if c ~= v then
+		warn(string.format("Avatar rules limit the %s bound %g to %g", name, v, c))
+	end
+	return c
+end
+
 local function apply_to_description(h, spec, r15)
 	local d = h:GetAppliedDescription()
 	local changed = false
@@ -275,16 +289,20 @@ local function apply_to_description(h, spec, r15)
 		end
 		if body.BuildMode == Enum.AvatarSettingsBuildMode.CustomBuild then
 			for _, f in {
-				{ "BodyWidthScale", "WidthScale", body.CustomBuildWidth },
-				{ "BodyHeightScale", "HeightScale", body.CustomBuildHeight },
-				{ "HeadScale", "HeadScale", body.CustomBuildHead },
+				{ "BodyWidthScale", "WidthScale", body.CustomBuildWidth, true },
+				{ "BodyHeightScale", "HeightScale", body.CustomBuildHeight, true },
+				{ "HeadScale", "HeadScale", body.CustomBuildHead, true },
 				{ "BodyTypeScale", "BodyTypeScale", body.CustomBuildBodyType },
 				{ "BodyProportionScale", "ProportionScale", body.CustomBuildProportions },
 			} do
 				local v = d[f[2]]
-				local c = math.clamp(v, f[3].Min, f[3].Max)
+				local least, most = f[3].Min, f[3].Max
+				if f[4] then
+					least, most = bound(f[1], least, -math.huge), bound(f[1], most, math.huge)
+				end
+				local c = math.clamp(v, least, most)
 				if c ~= v then
-					warn(string.format("Avatar rules clamped %s from %s to %s (allowed range [%g, %g])", f[1], fmt8(v), fmt8(c), f[3].Min, f[3].Max))
+					warn(string.format("Avatar rules clamped %s from %s to %s (allowed range [%g, %g])", f[1], fmt8(v), fmt8(c), least, most))
 					put(f[2], c)
 				end
 			end
@@ -357,12 +375,49 @@ local function body_parts(model)
 	return out
 end
 
+-- The tool in the hand counts as the character: it stops colliding, and
+-- touches and queries find it only while they find the body's parts.
+local function let_tool(s)
+	for p, was in s.tool_was or {} do
+		for k, v in was do
+			-- (a script's own choice since stays)
+			if not p[k] then
+				p[k] = v
+			end
+		end
+	end
+	s.tool, s.tool_was = nil, nil
+end
+
+local function hold_tool(s)
+	local tool = s.model:FindFirstChildOfClass("Tool")
+	if tool == s.tool then
+		return
+	end
+	let_tool(s)
+	if tool == nil then
+		return
+	end
+	s.tool, s.tool_was = tool, {}
+	for _, p in tool:GetDescendants() do
+		if p:IsA("BasePart") then
+			local was = {}
+			for _, k in if s.by_parts then { "CanCollide" } else { "CanCollide", "CanTouch", "CanQuery" } do
+				was[k] = p[k]
+				p[k] = false
+			end
+			s.tool_was[p] = was
+		end
+	end
+end
+
 local function drop_single(h)
 	local s = single[h]
 	single[h] = nil
 	if s == nil then
 		return
 	end
+	let_tool(s)
 	for p, was in s.was do
 		for _, k in KEPT do
 			if was[k] ~= nil then
@@ -407,7 +462,7 @@ local function apply_collision(h, model, root, rules)
 	local floor = -(h.HipHeight + root.Size.Y / 2)
 	local size = rules.SingleColliderSize
 	local y = if size.Y > hi.Y - floor then floor + size.Y / 2 else hi.Y - size.Y / 2
-	local s = { model = model, was = {}, dead = h.Health <= 0, hip = h.HipHeight }
+	local s = { model = model, was = {}, dead = h.Health <= 0, hip = h.HipHeight, by_parts = by_parts }
 	for _, p in model:GetDescendants() do
 		local limb = p.Parent == model and LIMBS[p.Name]
 		if p:IsA("BasePart") and (limb or p.Parent:IsA("Accoutrement")) then
@@ -438,6 +493,7 @@ local function apply_collision(h, model, root, rules)
 	end
 	s.root, s.collider, s.weld = root, part, weld
 	s.on_death = rules.BodyPartsCollidableOnDeath
+	hold_tool(s)
 	single[h] = s
 end
 
@@ -465,11 +521,13 @@ end
 function M.step()
 	for h, s in single do
 		if h.Parent ~= s.model then
+			let_tool(s)
 			single[h] = nil
 		elseif not s.model:IsDescendantOf(workspace) then
 			continue
 		elseif h.EvaluateStateMachine then
 			keep_limbs(h, s)
+			hold_tool(s)
 			if not s.dead and not holds(s) then
 				h.Health = 0
 			end
@@ -650,6 +708,10 @@ local function apply_animation(model, rules, of_place)
 				want = "http://www.roblox.com/asset/?id=" .. STANDARD[rule]
 			else
 				want = if c and c.put == now then c.own else now
+				-- (a spawn without the player's packs left the standard clips)
+				if tonumber(string.match(want, "(%d+)$")) == STANDARD[rule] then
+					want = own_clip(model, at[1], n) or want
+				end
 			end
 			if want ~= now then
 				clips[x] = { own = if c and c.put == now then c.own else now, put = want }

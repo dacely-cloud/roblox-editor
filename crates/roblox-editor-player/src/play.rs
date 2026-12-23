@@ -6001,11 +6001,15 @@ impl Game {
         if rig_type == RigType::R15 && starter.is_none() {
             let rules = roblox_editor_engine::game_avatar::rules(&self.doc);
             let client = self.account.shared_client();
-            let mut packs = if rules.player_packs {
-                self.account.avatar().map(|l| l.animations.clone()).unwrap_or_default()
-            } else {
-                Vec::new()
-            };
+            let own = self.account.avatar().map(|l| l.animations.clone()).unwrap_or_default();
+            // Kept for a script that lets players choose later
+            // (avatar_place_rules.luau).
+            let left_out = (!rules.player_packs).then(|| roblox_editor_engine::avatar::pack_clips(&own));
+            if let Some(w) = self.play.as_mut().and_then(|s| s.server.as_mut()?.world.as_mut()) {
+                w.own_packs.retain(|&c, _| self.doc.exists(c));
+                w.own_packs.extend(left_out.filter(|c| !c.is_empty()).map(|c| (m, c)));
+            }
+            let mut packs = if rules.player_packs { own } else { Vec::new() };
             for (kind, id) in &rules.overrides {
                 packs.retain(|p| &p.0 != kind);
                 if *id > 0 {

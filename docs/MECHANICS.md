@@ -233,11 +233,14 @@ classes and DevForum 5022403.
 | Order | asset overrides, the build's ranges, then one scale for the whole body to CustomWorldHeight; accessories and clothing; collision | reference pages; 5.5 studs = height scale 1.0078301 (Studio 0.746) |
 | Single collider | CollisionPart, with its top at the body's; one taller than the body stands on the floor. Body parts carry no mass and never collide, whatever a script sets, while EvaluateStateMachine is true. Taking its weld away kills | DevForum 5022403 |
 | HumanoidRootPart under a single collider | X, 2/3 of Y and Z of SingleColliderSize; HipHeight moves so that the character stands where it stood | estimated |
+| A Tool in the hand | stops colliding under a single collider; under UseCollider and UseHitbox touches and queries do not find it either. Its parts get their own settings back when it leaves the hand | [AvatarCollisionRules](https://create.roblox.com/docs/reference/engine/classes/AvatarCollisionRules) names equipped Tools among the character's parts; the way back is estimated |
 | HitboxPart | stands on the floor; goes before the handlers of Died | place estimated |
-| Accessory beyond LimitBounds | measured as its box against the body's, in percent of the body's size on each axis; Scale shrinks it about its attachment, or removes it below 5 % | estimated |
+| Accessory beyond LimitBounds | measured as the box around its Handle against the body's, in percent of the body's size on each axis; Scale shrinks it about its attachment, or removes it below 5 % | [AvatarAccessoryRules](https://create.roblox.com/docs/reference/engine/classes/AvatarAccessoryRules) |
 | Clothing beyond LimitBounds | hidden (Transparency 1) | estimated |
 | Overrides of a place saved with 0 in every one | not overridden | estimated |
 | Animation rules (R15 rigs) | write AnimationId of the Animations in the character's Animate: an id is that clip, 0 the standard R15 clip, -1 the character's own clip, or the standard one under StandardR15. Each application sets StarterPlayer.AllowCustomAnimations: false for StandardR15, except the place's own rules with a custom clip | [AvatarAnimationRules](https://create.roblox.com/docs/reference/engine/classes/AvatarAnimationRules); "mutates an existing Animation child's AnimationId in place": a comment in Studio's humanoidAnimateR15.lua |
+| CustomBuild bounds of width, height and head | 0 and below do not count, others are kept within 0.01 to 512, each with a warning | [version 750 notes](https://create.roblox.com/docs/release-notes/release-notes-750); the warning's words are ours |
+| AnimationPacksMode back to PlayerChoice | a character that spawned with the standard clips gets its player's own pack, where no script and no override wrote another clip | [AvatarAnimationRules](https://create.roblox.com/docs/reference/engine/classes/AvatarAnimationRules) names the modes; that a script's own clips stay is estimated |
 | AnimationPacksMode StandardR6 | the standard R15 clips and a warning: the ids of the R6-style clips are not published | gap |
 
 ## Player controller (Roblox's default scripts, Play)

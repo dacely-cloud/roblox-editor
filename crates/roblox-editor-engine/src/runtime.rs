@@ -608,6 +608,9 @@ side {
     /// Characters with the avatar rules' single collider are watched
     /// (avatar_place_rules.luau's step and its look before Died).
     pub avatar_colliders: bool,
+    /// The players' own animation packs their characters did not get at the
+    /// spawn (AnimationPacksMode), by character: Animate slot → clips.
+    pub own_packs: HashMap<Ref, HashMap<String, Vec<String>>>,
     /// Humanoids whose scale values changed since the last step: the value's
     /// name and what it was ("" for AutomaticScalingEnabled itself).
     pub scale_changes: Vec<(Ref, String, f64)>,
@@ -2384,6 +2387,7 @@ impl World {
             desc_rig: Default::default(),
             server_humanoids: Default::default(),
             avatar_colliders: false,
+            own_packs: Default::default(),
             scale_changes: Vec::new(),
             listening: Default::default(),
             has_once: Default::default(),

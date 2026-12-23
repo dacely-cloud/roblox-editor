@@ -10,6 +10,7 @@ use crate::doc::{enum_item_name, is_a};
 
 /// Class, old name and new name.
 const RENAMED: &[(&str, &str, &str)] = &[
+    ("AvatarCollisionRules", "HitAndTouchDetectionMode", "TouchAndQueryDetectionMode"),
     ("GuiBase3d", "Color", "Color3"),
     ("GuiObject", "BackgroundColor", "BackgroundColor3"),
     ("GuiObject", "BorderColor", "BorderColor3"),
@@ -96,6 +97,7 @@ mod tests {
 <Item class="ParticleEmitter" referent="c"><Properties><float name="VelocitySpread">30</float></Properties></Item>
 <Item class="TorsionSpringConstraint" referent="d"><Properties><bool name="LimitEnabled">true</bool></Properties></Item>
 <Item class="SelectionBox" referent="e"><Properties><int name="SurfaceColor">21</int></Properties></Item>
+<Item class="AvatarCollisionRules" referent="f"><Properties><token name="HitAndTouchDetectionMode">2</token></Properties></Item>
 </roblox>"#;
         let dom = Document::decode(file.as_bytes()).unwrap();
         let at = |i: usize, name: &str| {
@@ -113,5 +115,6 @@ mod tests {
         assert!(matches!(at(3, "SpreadAngle"), Some(Variant::Vector2(v)) if v.x == 30.0 && v.y == 30.0));
         assert_eq!(at(4, "LimitsEnabled"), Some(Variant::Bool(true)));
         assert!(red(at(5, "SurfaceColor3")));
+        assert!(matches!(at(6, "TouchAndQueryDetectionMode"), Some(Variant::Enum(e)) if e.to_u32() == 2));
     }
 }
