@@ -3,7 +3,7 @@
 //! native measurement dismisses Not Now and never joins a real community.
 use super::*;
 pub fn install(lua: &Lua) -> mlua::Result<()> {
-    let ctx = lua.create_table()?;
+    let ctx = super::window_context(lua)?;
     ctx.set(
         "begin",
         lua.create_function(|lua, (kind, group): (String, u64)| {
@@ -93,20 +93,11 @@ local text={["Action.BugReportingEnable"]="Enable",["Action.BugReportingTurnOn"]
 local disabled={BannedFromCommunity='Message.BannedFromGroup',CommunityIsClosed='Message.GroupClosed',MaxCommunitiesJoined='Description.PremiumMaxGroups',AccountCreatedLessThanOneDay='Description.RequiresAccountTenureTooltipOneDay',AccountCreatedLessThanThreeDays='Description.RequiresAccountTenureTooltipThreeDays',AccountCreatedLessThanOneWeek='Description.RequiresAccountTenureTooltipOneWeek',AccountCreatedLessThanOneMonth='Description.RequiresAccountTenureTooltipOneMonth',AccountCreatedLessThanThreeMonths='Description.RequiresAccountTenureTooltipThreeMonths',InsufficientVerificationLevelHigh='Modal.ContentTextHigh',InsufficientVerificationLevelMedium='Modal.ContentTextMedium',InsufficientVerificationLevelLow='Modal.ContentTextLow'}
 local function update(r)
     if ctx.present then ctx.present(r,module.close,module.join);return end
-    local gui=r.gui
-    if not gui then
-        gui=Instance.new('ScreenGui');gui.Name='GroupJoinPrompt';gui.ResetOnSpawn=false;gui.DisplayOrder=1000;r.gui=gui
-        local frame=Instance.new('Frame');frame.Name='Dialog';frame.Size=UDim2.fromOffset(450,340);frame.Position=UDim2.new(.5,-225,.5,-170);frame.BackgroundColor3=Color3.fromRGB(35,37,39);frame.Parent=gui
-        local function label(name,y,height,size)
-            local l=Instance.new('TextLabel');l.Name=name;l.Size=UDim2.new(1,-40,0,height);l.Position=UDim2.fromOffset(20,y);l.TextWrapped=true;l.TextSize=size;l.TextColor3=Color3.new(1,1,1);l.BackgroundTransparency=1;l.Text='';l.Parent=frame;return l
-        end
-        r.title=label('Title',20,64,24);r.owner=label('Owner',86,26,18);r.counts=label('Members',118,26,18);r.sub=label('Description',150,92,16)
-        local function button(name,x,y,width,fn)
-            local b=Instance.new('TextButton');b.Name=name;b.TextSize=18;b.Size=UDim2.fromOffset(width,36);b.Position=UDim2.fromOffset(x,y);b.Activated:Connect(fn);b.Parent=frame;return b
-        end
-        r.close=button('NotNow',230,278,190,module.close);r.close.Modal=true;r.buy=button('JoinCommunity',30,278,190,module.join)
-        local x=button('CloseAffordance',410,4,32,module.close);x.Text='×'
-        gui.Parent=game:GetService('CoreGui')
+    if not r.gui then
+        local w=ctx.window('GroupJoinPrompt',440,340);r.gui=w.gui
+        r.title=w.title('',52);r.owner=w.text('Owner','',76,24);r.counts=w.text('Members','',102,24);r.sub=w.text('Description','',136,136)
+        r.close=w.button('NotNow','',0,false,module.close);r.buy=w.button('JoinCommunity','',1,true,module.join)
+        w.corner('CloseAffordance',module.close);w.show()
     end
     if not r.header then r.title.Text='';r.buy.Visible=false;r.close.Visible=false;return end
     local m=r.membership;local h=r.header;local social=h.hasSocialModules~=false

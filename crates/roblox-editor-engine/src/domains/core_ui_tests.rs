@@ -464,3 +464,143 @@ fn a_game_script_gets_no_core_gui_right_after_the_interface_ran() {
     let said = world(&rt.lua).unwrap().output.iter().map(|(_, line)| line.clone()).collect::<Vec<_>>().join("\n");
     assert!(said.contains("first true true") && said.contains("later true"), "{said}");
 }
+
+/// Every line and button of the open window `name` stands inside it, no line
+/// runs into the button below it, and the window stands inside the screen.
+fn fits(rt: &Runtime, name: &str, view: [f32; 2]) {
+    let faults: String = core(
+        rt,
+        &format!(
+            r#"
+            local box, faults = core["{name}"].Shade.Dialog, {{}}
+            local top, size = box.AbsolutePosition, box.AbsoluteSize
+            if top.X < 12 or size.X > {} - 24 or size.Y > {} - 24 then table.insert(faults, "window " .. tostring(size)) end
+            local buttons = top.Y + size.Y
+            for _, item in box:GetChildren() do
+                if item:IsA("TextButton") and item.Visible and item.AnchorPoint.Y == 1 then buttons = math.min(buttons, item.AbsolutePosition.Y) end
+            end
+            for _, item in box:GetChildren() do
+                if item:IsA("TextLabel") and item.Text ~= "" then
+                    if item.TextBounds.Y > item.AbsoluteSize.Y then table.insert(faults, item.Name .. " is cut") end
+                    if item.AbsolutePosition.Y + item.TextBounds.Y > buttons then table.insert(faults, item.Name .. " runs into the buttons") end
+                end
+            end
+            return table.concat(faults, ", ")
+            "#,
+            view[0], view[1]
+        ),
+    );
+    assert_eq!(faults, "", "{name} at {view:?}");
+}
+
+/// The sides of a common and of a small phone, held upright and lying.
+const PHONES: [[f32; 2]; 4] = [[390.0, 844.0], [844.0, 390.0], [360.0, 640.0], [640.0, 360.0]];
+
+/// The windows that need an answer of Roblox's servers first, answered here:
+/// each fits an upright and a lying phone, and its button does what it says.
+#[test]
+fn a_community_an_event_and_an_experience_fit_a_phone_and_answer() {
+    for view in PHONES {
+        let rt = client(view);
+        rt.lua
+            .load(
+                r#"
+                _G.now, _G.asked = 0, {}
+                local member = false
+                local function answer(kind)
+                    table.insert(_G.asked, kind)
+                    if kind == "join" then member = true return {} end
+                    if kind == "details" or kind == "actions" or kind == "status" then
+                        return {
+                            components = {
+                                CommunityProfileHeader = { name = "The Friendly Builders of Tall Towers", ownerName = "Tester", counts = { membersCount = 2842 } },
+                                Actions = { buttons = { { type = if member then "ViewCommunity" else "JoinCommunity" } } },
+                            },
+                            displayTitle = "Building Night", displayDescription = "Bring your best tower and show it to everybody.",
+                            universeId = 7, userRsvpStatus = "none",
+                            eventTime = { startUtc = "2999-01-01T10:00:00Z", endUtc = "2999-01-01T12:00:00Z" },
+                        }
+                    end
+                    local row = { id = 7, universeId = 7, name = "Tower Town", description = "Build, climb and trade towers with your friends.",
+                        rootPlaceId = 70, creator = { name = "Tester" }, isPlayable = true, playabilityStatus = "Playable", upVotes = 9, downVotes = 1 }
+                    if kind == "playability" then return { row } end
+                    return { data = { row } }
+                end
+                function _G.fill(ctx)
+                    ctx.request, ctx.now, ctx.clock = answer, nil, function() return _G.now end
+                    ctx.universe, ctx.notify = function() return 7 end, function() end
+                    ctx.teleport = function(place) _G.went = place end
+                    ctx.server, ctx.peer = function() return false end, function() return false end
+                    ctx.schedule, ctx.fire = task.spawn, function(_, _, _, bought) _G.answer = tostring(bought) end
+                    ctx.metadata = function()
+                        return { products = { { periodType = "Month", productKey = { id = 1 }, localizedPriceDisplayString = "$4.99",
+                            eligibleOffers = { { offerType = "FreeTrial", freeTrialOffer = { duration = 7, periodType = "Day" } } } } } }
+                    end
+                end
+                "#,
+            )
+            .exec()
+            .unwrap();
+        for (name, source, ctx) in super::web_social::answered_prompts(&rt.lua).unwrap() {
+            let globals = rt.lua.globals().get::<mlua::Table>("_G").unwrap();
+            globals.get::<mlua::Function>("fill").unwrap().call::<()>(&ctx).unwrap();
+            if name == "GroupJoinPrompt" {
+                ctx.set("now", ctx.get::<mlua::Function>("clock").unwrap()).unwrap();
+            }
+            globals.set("module", rt.lua.load(source).set_name("=roblox_editor.web_social.asked").call::<mlua::Table>(ctx).unwrap()).unwrap();
+            let player = "game:GetService('Players').LocalPlayer";
+            let ask = match name {
+                "RobloxSubscriptionPurchaseOverlay" => format!("_G.module.receive(nil, nil, 'prompt', '1', {player}, 'RobloxSubscription', game:GetService('MarketplaceService'))"),
+                "InExperienceShop" => format!("_G.module.receive(nil, nil, {player})"),
+                "InExperienceDetailsPromptApp" => format!("_G.answer = _G.module.prompt(game, {player}, 7).Name"),
+                _ => "_G.answer = _G.module.prompt(game, 7).Name".into(),
+            };
+            rt.lua
+                .load(format!("_G.answer = nil task.spawn(function() local ok, fault = pcall(function() {ask} end) if not ok then _G.answer = fault end end)"))
+                .exec()
+                .unwrap();
+            settle(&rt);
+            fits(&rt, name, view);
+            if name == "InExperienceShop" {
+                let said: String = core(&rt, "return core.InExperienceShop.Shade.Dialog.Empty.Text");
+                assert_eq!(said, "The shop can't be loaded here.");
+            }
+            rt.lua.load("_G.now += 10").exec().unwrap();
+            let (button, answer) = match name {
+                "GroupJoinPrompt" => ("JoinCommunity", "Joined"),
+                "EventRsvpPrompt" => ("Confirm", "Going"),
+                "RobloxSubscriptionPurchaseOverlay" => ("CloseAffordance", "false"),
+                "InExperienceShop" => ("CloseAffordance", "nil"),
+                _ => ("PlayButton", "TeleportAttempted"),
+            };
+            press(&rt, &format!(r#"return core["{name}"].Shade.Dialog.{button}"#));
+            settle(&rt);
+            assert_eq!(rt.lua.load("return tostring(_G.answer)").eval::<String>().unwrap(), answer, "{name}");
+            assert!(!core::<bool>(&rt, &format!(r#"return core:FindFirstChild("{name}") ~= nil"#)), "{name} closes");
+        }
+    }
+}
+
+/// The windows a game can open without Roblox's servers fit as well.
+#[test]
+fn questions_without_a_server_fit_a_phone() {
+    for view in PHONES {
+        let rt = client(view);
+        rt.lua
+            .load(
+                r#"
+                local player = game:GetService("Players").LocalPlayer
+                game:GetService("ExperienceNotificationService"):PromptOptIn()
+                game:GetService("MarketplaceService"):PromptGamePassPurchase(player, 1)
+                "#,
+            )
+            .exec()
+            .unwrap();
+        settle(&rt);
+        fits(&rt, "ExperienceNotificationPrompt", view);
+        fits(&rt, "PurchasePrompt", view);
+        press(&rt, "return core.ExperienceNotificationPrompt.Shade.Dialog.Cancel");
+        settle(&rt);
+        assert!(!core::<bool>(&rt, r#"return core:FindFirstChild("ExperienceNotificationPrompt") ~= nil"#));
+    }
+}

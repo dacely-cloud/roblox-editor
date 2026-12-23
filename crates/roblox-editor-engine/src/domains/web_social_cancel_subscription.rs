@@ -2,7 +2,7 @@
 //! cache update. No cancellation HTTP endpoint is called.
 use super::*;
 pub fn install(lua:&Lua)->mlua::Result<()> {
-    let ctx=lua.create_table()?;
+    let ctx = super::window_context(lua)?;
     ctx.set("server",lua.create_function(|lua,()|Ok(world(lua)?.side==Side::Server))?)?;
     ctx.set("peer",lua.create_function(|lua,()|Ok(world(lua)?.has_peer))?)?;
     ctx.set("begin",lua.create_function(|lua,(user,id):(u64,String)| {
@@ -74,21 +74,21 @@ function module.confirm(token)
 end
 render=function(prompt)
     if ctx.present then return ctx.present(prompt,function()module.close(prompt.token)end,function()module.confirm(prompt.token)end)end
-    local gui=Instance.new('ScreenGui');gui.Name='CancelSubscriptionApp';gui.ResetOnSpawn=false;gui.DisplayOrder=1000;prompt.gui=gui
-    local success=prompt.phase=='Success';local frame=Instance.new('Frame');frame.Name=success and 'SuccessToast'or prompt.phase;frame.Size=UDim2.fromOffset(460,success and 68 or 250);frame.Position=success and UDim2.new(.5,-230,0,20)or UDim2.new(.5,-230,.5,-125);frame.BackgroundColor3=Color3.fromRGB(35,37,39);frame.Parent=gui
-    local label=Instance.new('TextLabel');label.Name='Title';label.Size=UDim2.new(1,-32,0,52);label.Position=UDim2.fromOffset(16,8);label.BackgroundTransparency=1;label.Text=texts[prompt.phase][1];label.TextSize=22;label.TextColor3=Color3.new(1,1,1);label.TextWrapped=true;label.Parent=frame
-    if not success then
-        local ready=clock()+.75
-        local body=label:Clone();body.Name='Body';body.Text=texts[prompt.phase][2]:gsub('{date}',prompt.date or '');body.TextSize=18;body.Size=UDim2.new(1,-32,0,100);body.Position=UDim2.fromOffset(16,64);body.Parent=frame
-        local labels=prompt.phase=='Request'and {"Don't Cancel",'Yes, Cancel'}or {'OK'}
-        for i,text in labels do
-            local button=Instance.new('TextButton');button.Name=i==2 and 'YesCancelButton'or prompt.phase=='Request'and 'DontCancelButton'or 'OkButton';button.Text=text;button.Modal=true;button.TextSize=18;button.Size=UDim2.fromOffset(#labels==1 and 428 or 206,40);button.Position=UDim2.fromOffset(16+(i-1)*222,192);button.Parent=frame
-            button.Activated:Connect(function()if clock()<ready then return end;if i==2 then module.confirm(prompt.token)else module.close(prompt.token)end end)
-        end
+    local title,body=texts[prompt.phase][1],texts[prompt.phase][2]
+    if prompt.phase=='Success'then
+        -- UIBlox Toast has no duration supplied by this CoreScript. Do not invent
+        -- a timed dismissal/status signal. Its onDismissed hook calls module.close.
+        prompt.gui=ctx.toast('CancelSubscriptionApp',title);return
     end
-    -- UIBlox Toast has no duration supplied by this CoreScript. Do not invent
-    -- a timed dismissal/status signal. Its onDismissed hook calls module.close.
-    gui.Parent=game:GetService('CoreGui')
+    local w=ctx.window('CancelSubscriptionApp',400,232);prompt.gui=w.gui
+    local ready=clock()+.75
+    w.title(title);w.text('Body',body:gsub('{date}',prompt.date or ''),56,96)
+    local function answer(fn)return function()if clock()>=ready then fn(prompt.token)end end end
+    if prompt.phase=='Request'then
+        w.button('DontCancelButton',"Don't Cancel",0,false,answer(module.close))
+        w.button('YesCancelButton','Yes, Cancel',1,true,answer(module.confirm))
+    else w.button('OkButton','OK',nil,true,answer(module.close))end
+    w.show()
 end
 local function details(p,id)
     local cached=module.cached('details',p.UserId,id);if cached then return cached end

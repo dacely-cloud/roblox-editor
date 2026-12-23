@@ -2,7 +2,7 @@
 //! dismissed dialogs. Send transport is tested exclusively against localhost.
 use super::*;
 pub fn install(lua:&Lua)->mlua::Result<()> {
-    let ctx=lua.create_table()?;
+    let ctx = super::window_context(lua)?;
     ctx.set("server",lua.create_function(|lua,()|Ok(world(lua)?.side==Side::Server))?)?;
     ctx.set("peer",lua.create_function(|lua,()|Ok(world(lua)?.has_peer))?)?;
     ctx.set("fire",lua.create_function(|lua,args:MultiValue| {
@@ -74,23 +74,19 @@ local function roster()
 end
 local function render(prompt)
     if ctx.present then return ctx.present(prompt,function()module.close(prompt.token)end)end
-    local gui=Instance.new('ScreenGui');gui.Name='GameInvite';gui.ResetOnSpawn=false;gui.DisplayOrder=1000;prompt.gui=gui
-    local shade=Instance.new('TextButton');shade.Name='Background';shade.Size=UDim2.fromScale(1,1);shade.Text='';shade.BackgroundColor3=Color3.new(0,0,0);shade.BackgroundTransparency=.4;shade.Parent=gui
-    local frame=Instance.new('Frame');frame.Name='GameInviteModal';frame.Active=true;frame.Size=UDim2.fromOffset(480,480);frame.Position=UDim2.new(.5,-240,.5,-240);frame.BackgroundColor3=Color3.fromRGB(35,37,39);frame.Parent=gui
-    local title=Instance.new('TextLabel');title.Name='Title';title.BackgroundTransparency=1;title.Size=UDim2.new(1,-80,0,56);title.Position=UDim2.fromOffset(40,0);title.Text='Invite Friends';title.TextSize=24;title.TextColor3=Color3.new(1,1,1);title.Parent=frame
-    local close=Instance.new('TextButton');close.Name='CloseButton';close.Text='X';close.Size=UDim2.fromOffset(40,40);close.Position=UDim2.fromOffset(8,8);close.Parent=frame;close.Activated:Connect(function()module.close(prompt.token)end)
-    local search=Instance.new('TextBox');search.Name='SearchBox';search.PlaceholderText='Search Friends';search.Text='';search.Size=UDim2.new(1,-32,0,40);search.Position=UDim2.fromOffset(16,60);search.Parent=frame
-    local list=Instance.new('ScrollingFrame');list.Name='Friends';list.Size=UDim2.new(1,-32,1,-120);list.Position=UDim2.fromOffset(16,108);list.BackgroundTransparency=1;list.Parent=frame
-    gui.Parent=game:GetService('CoreGui')
+    local w=ctx.window('GameInvite',480,480);prompt.gui=w.gui
+    w.title('Invite Friends');w.corner('CloseButton',function()module.close(prompt.token)end)
+    local search=w.field('SearchBox','Search Friends',60,40);local list=w.list('Friends',112,16)
+    w.show()
     defer(function()
         local ok,rows=pcall(roster);if active~=prompt then return end
         if not ok then rows={}end
+        if #rows==0 then w.text('Empty',ok and 'No friends to invite.'or "Your friends can't be loaded here.",124,48)end
         local rendered={}
         for _,friend in rows do
             local row=Instance.new('Frame');row.Name=tostring(friend.Id);row.Size=UDim2.new(1,-8,0,56);row.BackgroundTransparency=1;row.Parent=list
-            local name=Instance.new('TextLabel');name.Size=UDim2.new(1,-120,1,0);name.BackgroundTransparency=1;name.Text=friend.DisplayName or friend.Username or '';name.TextColor3=Color3.new(1,1,1);name.TextSize=18;name.Parent=row
-            local button=Instance.new('TextButton');button.Name='InviteButton';button.Text='Invite';button.Size=UDim2.fromOffset(100,36);button.Position=UDim2.new(1,-108,0,10);button.Parent=row
-            button.Activated:Connect(function()module.invite(prompt.token,friend.Id,function(status)button.Text=({Pending='Inviting',Success='Invited',Failed='Retry'})[status]end)end)
+            w.label(row,{Name='FriendName',Size=UDim2.new(1,-120,1,0),Text=friend.DisplayName or friend.Username or '',TextTruncate=Enum.TextTruncate.AtEnd})
+            local button;button=w.key(row,'InviteButton','Invite',true,function()module.invite(prompt.token,friend.Id,function(status)button.Text=({Pending='Inviting',Success='Invited',Failed='Retry'})[status]end)end,{Size=UDim2.fromOffset(100,36),Position=UDim2.new(1,-108,0,10)})
             table.insert(rendered,{row=row,search=string.lower((friend.DisplayName or '')..' '..(friend.Username or ''))})
         end
         local function filter()

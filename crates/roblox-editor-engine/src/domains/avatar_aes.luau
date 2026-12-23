@@ -171,16 +171,9 @@ end
 ------------------------------------------------------------- the dialog
 local answer_open -- the open dialog's answer function (tests answer through __rs_avatar_prompt_answer)
 
--- In CoreGui, where no game script can reach, restyle or answer it. At most
--- 400 pixels wide, or as wide as a phone allows.
 local function dialog(title, body, confirm, field, done)
 	local open = true
-	local gui = make("ScreenGui", nil, {
-		Name = "AvatarEditorPrompts",
-		DisplayOrder = 1000,
-		ResetOnSpawn = false,
-		IgnoreGuiInset = true,
-	})
+	local w = window("AvatarEditorPrompts", 400, if field then 248 else 204)
 	local finish
 	function finish(ok, text)
 		if not open then
@@ -190,84 +183,20 @@ local function dialog(title, body, confirm, field, done)
 		if answer_open == finish then
 			answer_open = nil
 		end
-		gui:Destroy()
+		w.gui:Destroy()
 		done(ok, text)
 	end
 	answer_open = finish
-	local shade = make("Frame", gui, {
-		Name = "Shade",
-		Size = UDim2.fromScale(1, 1),
-		BackgroundColor3 = Color3.new(0, 0, 0),
-		BackgroundTransparency = 0.5,
-		Active = true,
-	})
-	local height = if field then 248 else 204
-	local box = make("Frame", shade, {
-		Name = "Dialog",
-		AnchorPoint = Vector2.new(0.5, 0.5),
-		Position = UDim2.fromScale(0.5, 0.5),
-		Size = UDim2.new(1, -24, 0, height),
-		BackgroundColor3 = THEME.surface,
-	})
-	make("UISizeConstraint", box, { MaxSize = Vector2.new(400, height) })
-	round(box, 12)
-	label(box, {
-		Name = "Title",
-		Position = UDim2.fromOffset(20, 16),
-		Size = UDim2.new(1, -40, 0, 28),
-		FontFace = THEME.bold,
-		TextSize = 20,
-		Text = title,
-	})
-	label(box, {
-		Name = "Body",
-		Position = UDim2.fromOffset(20, 52),
-		Size = UDim2.new(1, -40, 0, 72),
-		TextColor3 = THEME.muted,
-		TextWrapped = true,
-		TextYAlignment = Enum.TextYAlignment.Top,
-		Text = body,
-	})
-	local input = field and make("TextBox", box, {
-		Name = "Name",
-		Position = UDim2.fromOffset(20, 132),
-		Size = UDim2.new(1, -40, 0, 36),
-		BackgroundColor3 = THEME.hover,
-		BackgroundTransparency = 0.88,
-		TextColor3 = THEME.text,
-		PlaceholderColor3 = THEME.muted,
-		PlaceholderText = field,
-		Text = "",
-		FontFace = THEME.regular,
-		TextSize = 16,
-	})
-	if input then
-		round(input, 8)
-	end
-	local function button(name, text, x, primary, on_click)
-		local item = make("TextButton", box, {
-			Name = name,
-			AnchorPoint = Vector2.new(x, 1),
-			Position = UDim2.new(x, if x == 0 then 20 else -20, 1, -20),
-			Size = UDim2.new(0.5, -26, 0, 40),
-			BackgroundColor3 = if primary then Color3.fromRGB(51, 95, 255) else THEME.hover,
-			BackgroundTransparency = if primary then 0 else 0.88,
-			TextColor3 = THEME.text,
-			FontFace = THEME.bold,
-			TextSize = 16,
-			Text = text,
-			Modal = true,
-		})
-		round(item, 8)
-		item.Activated:Connect(on_click)
-	end
-	button("Cancel", "Cancel", 0, false, function()
+	w.title(title)
+	w.text("Body", body, 52, 72)
+	local input = field and w.field("Name", field, 132, 36)
+	w.button("Cancel", "Cancel", 0, false, function()
 		finish(false)
 	end)
-	button("Confirm", confirm, 1, true, function()
+	w.button("Confirm", confirm, 1, true, function()
 		finish(true, input and input.Text or nil)
 	end)
-	gui.Parent = game:GetService("CoreGui")
+	w.show()
 end
 
 function __rs_avatar_prompt_answer(ok, text)

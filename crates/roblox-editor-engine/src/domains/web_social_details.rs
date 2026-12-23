@@ -3,7 +3,7 @@
 //! Native verification opens metadata dialogs and dismisses X only.
 use super::*;
 pub fn install(lua:&Lua)->mlua::Result<()> {
-    let ctx=lua.create_table()?;
+    let ctx = super::window_context(lua)?;
     ctx.set("client",lua.create_function(|lua,()|Ok(world(lua)?.side==Side::Client))?)?;
     ctx.set("begin",lua.create_function(|lua,(kind,id):(String,i64)| {
         http::background(lua,move|session,scope| {
@@ -17,7 +17,7 @@ pub fn install(lua:&Lua)->mlua::Result<()> {
     lua.globals().get::<Table>("__rs_lua_methods")?.set("PromptExperienceDetailsAsync",module.get::<mlua::Function>("prompt")?)?;
     lua.set_named_registry_value("web_social.details",module)
 }
-const SOURCE:&str=r#"
+pub const SOURCE:&str=r#"
 local ctx=...;local module={};local pending={};local active;local cache={}
 local function clock()return ctx.clock and ctx.clock()or os.clock()end
 local function spawn(f)if ctx.spawn then return ctx.spawn(f)end;task.spawn(f)end
@@ -74,15 +74,11 @@ local function update(r)
     if active~=r then return end
     if ctx.present then return ctx.present(r,module.close,module.join)end
     if not r.gui then
-        local gui=Instance.new('ScreenGui');gui.Name='InExperienceDetailsPromptApp';gui.DisplayOrder=1000;gui.ResetOnSpawn=false;r.gui=gui
-        local f=Instance.new('Frame');f.Name='Sheet';f.Size=UDim2.fromOffset(540,400);f.Position=UDim2.new(.5,-270,.5,-200);f.BackgroundColor3=Color3.fromRGB(35,37,39);f.Parent=gui
-        local function label(name,y,h,size)
-            local l=Instance.new('TextLabel');l.Name=name;l.Size=UDim2.new(1,-40,0,h);l.Position=UDim2.fromOffset(20,y);l.Text='';l.TextSize=size;l.TextWrapped=true;l.TextColor3=Color3.new(1,1,1);l.BackgroundTransparency=1;l.Parent=f;return l
-        end
-        r.title=label('Title',18,48,24);r.creator=label('CreatorName',68,28,18);r.age=label('AgeRecommendation',104,28,16);r.votes=label('Rating',140,24,16);r.description=label('Description',175,105,18);r.status=label('UnplayableError',292,40,16)
-        local x=Instance.new('TextButton');x.Name='CloseAffordance';x.Text='×';x.Size=UDim2.fromOffset(32,32);x.Position=UDim2.new(1,-40,0,4);x.Activated:Connect(function()module.close(r)end);x.Parent=f
-        local b=Instance.new('TextButton');b.Name='PlayButton';b.TextSize=18;b.Modal=true;b.Size=UDim2.new(1,-40,0,40);b.Position=UDim2.fromOffset(20,344);b.Activated:Connect(function()if r.playability and r.playability.isPlayable then module.join(r)end end);b.Parent=f;r.button=b
-        gui.Parent=game:GetService('CoreGui')
+        local w=ctx.window('InExperienceDetailsPromptApp',480,360);r.gui=w.gui
+        r.title=w.title('');r.creator=w.text('CreatorName','',50,22);r.age=w.text('AgeRecommendation','',76,20,{TextSize=14});r.votes=w.text('Rating','',98,20,{TextSize=14});r.description=w.text('Description','',126,112);r.status=w.text('UnplayableError','',242,44)
+        w.corner('CloseAffordance',function()module.close(r)end)
+        r.button=w.button('PlayButton','',nil,true,function()if r.playability and r.playability.isPlayable then module.join(r)end end)
+        w.show()
     end
     local info=r.info
     local error_text=r.info_error and'No internet connection'or(info and info.isUnavailable and'This experience cannot be visited at this time.'or nil)

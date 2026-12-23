@@ -3,7 +3,7 @@
 //! only; confirmations and their transport are tested against localhost mocks.
 use super::*;
 pub fn install(lua: &Lua) -> mlua::Result<()> {
-    let ctx = lua.create_table()?;
+    let ctx = super::window_context(lua)?;
     ctx.set(
         "begin",
         lua.create_function(|lua, (kind, id, going): (String, String, Option<bool>)| {
@@ -29,7 +29,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     )?;
     lua.set_named_registry_value("web_social.rsvp", module)
 }
-const SOURCE: &str = r#"
+pub const SOURCE: &str = r#"
 local ctx=...;local module={};local pending={};local active
 local function client()return ctx.client and ctx.client()or(not ctx.client and game:GetService('RunService'):IsClient())end
 local function wait()if ctx.wait then return ctx.wait()end;return task.wait()end
@@ -67,22 +67,18 @@ function module.confirm()
         finish(r,going and'Going'or'NotGoing')
         if going then
             local text='Reminder for '..(r.data.displayTitle or'')..' is set for '..(ctx.date_text and ctx.date_text(r.start)or date_text(r.start))..'.'
-            if ctx.toast then ctx.toast(text)else game:GetService('StarterGui'):SetCore('SendNotification',{Title=text})end
+            if ctx.notify then ctx.notify(text)else game:GetService('StarterGui'):SetCore('SendNotification',{Title=text})end
         end
     end)
 end
 local function render(r)
     if active then destroy(active)end;active=r;r.ready=clock()+3
     if ctx.present then ctx.present(r,module.close,module.confirm);return end
-    local gui=Instance.new('ScreenGui');gui.Name='EventRsvpPrompt';gui.ResetOnSpawn=false;gui.DisplayOrder=1000;r.gui=gui
-    local frame=Instance.new('Frame');frame.Name='Dialog';frame.Size=UDim2.fromOffset(500,350);frame.Position=UDim2.new(.5,-250,.5,-175);frame.BackgroundColor3=Color3.fromRGB(35,37,39);frame.Parent=gui
-    local function label(name,text,y,height,size)
-        local l=Instance.new('TextLabel');l.Name=name;l.Text=text;l.TextSize=size;l.TextColor3=Color3.new(1,1,1);l.TextWrapped=true;l.BackgroundTransparency=1;l.Size=UDim2.new(1,-40,0,height);l.Position=UDim2.fromOffset(20,y);l.Parent=frame
-    end
-    label('Title',r.data.displayTitle or'',20,60,24);label('Time',date_text(r.start),86,30,18);label('Description',r.data.displayDescription or'',126,140,18)
-    local close=Instance.new('TextButton');close.Name='CloseAffordance';close.Text='×';close.Size=UDim2.fromOffset(32,32);close.Position=UDim2.new(1,-40,0,6);close.Activated:Connect(module.close);close.Parent=frame
-    local button=Instance.new('TextButton');button.Name='Confirm';button.Text=r.data.userRsvpStatus=='going'and'Unfollow Event'or'Notify Me';button.Modal=true;button.TextSize=18;button.Size=UDim2.new(1,-40,0,42);button.Position=UDim2.fromOffset(20,286);button.Activated:Connect(module.confirm);button.Parent=frame
-    gui.Parent=game:GetService('CoreGui')
+    local w=ctx.window('EventRsvpPrompt',480,340);r.gui=w.gui
+    w.title(r.data.displayTitle or'',52);w.text('Time',date_text(r.start),76,24);w.text('Description',r.data.displayDescription or'',108,160)
+    w.corner('CloseAffordance',module.close)
+    w.button('Confirm',r.data.userRsvpStatus=='going'and'Unfollow Event'or'Notify Me',nil,true,module.confirm)
+    w.show()
 end
 local function id_arg(id)
     if id==nil then error('Argument 1 missing or nil',0)end
@@ -131,7 +127,7 @@ local current=DateTime.now().UnixTimestampMillis
 local first={universeId=7,userRsvpStatus='none',eventTime={startUtc='2099-01-01T00:00:00Z',endUtc='2099-01-02T00:00:00Z'}}
 local details={universeId=7,userRsvpStatus='none',displayTitle='Mock event',displayDescription='Body',eventTime=first.eventTime}
 local failure_kind;local module
-local ctx={client=function()return client end,universe=function()return 7 end,now=function()return current end,clock=function()return clock end,enum=function(n)return n end,wait=coroutine.yield,spawn=function(f)table.insert(queue,f)end,present=function(r)table.insert(shown,r)end,warn=function(prefix,error)table.insert(warnings,{prefix,error})end,toast=function(text)table.insert(toasts,text)end,date_text=function()return'MOCK_TIME'end}
+local ctx={client=function()return client end,universe=function()return 7 end,now=function()return current end,clock=function()return clock end,enum=function(n)return n end,wait=coroutine.yield,spawn=function(f)table.insert(queue,f)end,present=function(r)table.insert(shown,r)end,warn=function(prefix,error)table.insert(warnings,{prefix,error})end,notify=function(text)table.insert(toasts,text)end,date_text=function()return'MOCK_TIME'end}
 ctx.request=function(kind,id,going)
  assert(id=='7');table.insert(calls,{kind,going});if failure_kind==kind then error('HTTP 503 (Service Unavailable)',0)end
  if kind=='status'then return first elseif kind=='details'then return details else return{}end

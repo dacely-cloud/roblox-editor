@@ -4,9 +4,8 @@
 use super::*;
 
 pub fn install(lua: &Lua) -> mlua::Result<()> {
-    let ctx=lua.create_table()?;
+    let ctx = super::window_context(lua)?;
     // Measured in the signed-in Studio client (CoreScript flag).
-    ctx.set("disable_background_dismiss", true)?;
     ctx.set("client",lua.create_function(|lua,()|Ok(world(lua)?.side==Side::Client))?)?;
     ctx.set("emit",lua.create_function(|lua,(value,name):(Value,String)| {
         let r=opt_inst(&value).ok_or_else(||rt_err("Service expected"))?;
@@ -74,10 +73,8 @@ function module.close(token)
     ctx.emit(prompt.service,'OptInPromptClosed')
 end
 local function toast(text)
-    if ctx.toast then return ctx.toast(text) end
-    local gui=Instance.new('ScreenGui');gui.Name='ExperienceNotificationToast';gui.ResetOnSpawn=false;gui.DisplayOrder=1001
-    local label=Instance.new('TextLabel');label.Size=UDim2.fromOffset(440,64);label.Position=UDim2.new(.5,-220,1,-100);label.BackgroundColor3=Color3.fromRGB(35,37,39);label.TextColor3=Color3.new(1,1,1);label.TextSize=18;label.TextWrapped=true;label.Text=text;label.Parent=gui
-    gui.Parent=game:GetService('CoreGui')
+    if ctx.present_toast then return ctx.present_toast(text) end
+    local gui=ctx.toast('ExperienceNotificationToast',text)
     task.delay(4,function()gui:Destroy()end)
 end
 function module.confirm(token)
@@ -99,24 +96,17 @@ function module.confirm(token)
 end
 local function render(prompt)
     if ctx.present then return ctx.present(prompt,function()module.close(prompt.token)end,function()module.confirm(prompt.token)end) end
-    local gui=Instance.new('ScreenGui');gui.Name='ExperienceNotificationPrompt';gui.ResetOnSpawn=false;gui.DisplayOrder=1000
-    local background=Instance.new('TextButton');background.Name='Background';background.Size=UDim2.fromScale(1,1);background.Text='';background.BackgroundColor3=Color3.new(0,0,0);background.BackgroundTransparency=.4;background.Parent=gui
-    local frame=Instance.new('Frame');frame.Name='ConfirmationPrompt';frame.Active=true;frame.Size=UDim2.fromOffset(440,240);frame.Position=UDim2.new(.5,-220,.5,-120);frame.BackgroundColor3=Color3.fromRGB(35,37,39);frame.ZIndex=2;frame.Parent=gui
-    local title=Instance.new('TextLabel');title.Name='Title';title.BackgroundTransparency=1;title.Position=UDim2.fromOffset(16,16);title.Size=UDim2.new(1,-32,0,36);title.Text='Turn on Notifications';title.TextSize=22;title.TextColor3=Color3.new(1,1,1);title.ZIndex=3;title.Parent=frame
-    local message=Instance.new('TextLabel');message.Name='Message';message.BackgroundTransparency=1;message.Position=UDim2.fromOffset(16,60);message.Size=UDim2.new(1,-32,0,92);message.TextSize=18;message.TextColor3=Color3.new(1,1,1);message.TextWrapped=true;message.RichText=true;message.ZIndex=3
+    local w=ctx.window('ExperienceNotificationPrompt',400,204);prompt.gui=w.gui
+    w.title('Turn on Notifications')
+    local message="Receive updates on activity while you're away"
     if prompt.name then
         local name=prompt.name:gsub('&','&amp;'):gsub('<','&lt;'):gsub('>','&gt;'):gsub('"','&quot;'):gsub("'",'&apos;')
-        message.Text="Receive notifications from \n<b>"..name.."</b> while you're away?"
-    else message.Text="Receive updates on activity while you're away" end
-    message.Parent=frame
-    for index,text in {'Cancel','Yes'} do
-        local button=Instance.new('TextButton');button.Name=text;button.Text=text;button.TextSize=18;button.Modal=true;button.Size=UDim2.fromOffset(192,40);button.Position=UDim2.fromOffset(index==1 and 16 or 232,180);button.ZIndex=3;button.Parent=frame
-        button.Activated:Connect(function()if index==1 then module.close(prompt.token)else module.confirm(prompt.token)end end)
+        message="Receive notifications from \n<b>"..name.."</b> while you're away?"
     end
-    background.Activated:Connect(function()
-        if not ctx.disable_background_dismiss then module.close(prompt.token) end
-    end)
-    gui.Parent=game:GetService('CoreGui');prompt.gui=gui
+    w.text('Message',message,56,72,{RichText=true})
+    w.button('Cancel','Cancel',0,false,function()module.close(prompt.token)end)
+    w.button('Yes','Yes',1,true,function()module.confirm(prompt.token)end)
+    w.show()
 end
 local function show(service,id)
     ctx.emit(service,'PromptOptInRequested')
@@ -174,7 +164,7 @@ game={GetService=function()return {JSONDecode=function(_,body)return requests[to
 local ctx={client=function()return client end,universe=function()return id end,player=function()return player end,
  emit=function(_,name)table.insert(log,{'event',name})end,log=function(message)table.insert(log,{'error',message})end,
  present=function(prompt,close,confirm)table.insert(shown,{prompt=prompt,close=close,confirm=confirm})end,
- destroy=function()destroyed+=1 end,toast=function(message)table.insert(log,{'toast',message})end,
+ destroy=function()destroyed+=1 end,present_toast=function(message)table.insert(log,{'toast',message})end,
  defer=function(fn)table.insert(tasks,fn)end,
  begin=function(kind,user,universe)
   next_request+=1;local result={}

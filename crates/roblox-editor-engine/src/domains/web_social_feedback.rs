@@ -4,8 +4,9 @@
 use super::*;
 use mlua::ObjectLike;
 pub fn install(lua:&Lua)->mlua::Result<()> {
-    let ctx=lua.create_table()?;
+    let ctx = super::window_context(lua)?;
     ctx.set("client",lua.create_function(|lua,()|Ok(world(lua)?.side==Side::Client))?)?;
+    ctx.set("offline",lua.create_function(|_,()|Ok(roblox_editor_core::assets::offline()))?)?;
     ctx.set("under13",lua.create_function(|lua,()| {
         // Native Player's private field defaults false. Preserve an engine
         // supplied value; account age must not be inferred from AccountAge.
@@ -91,32 +92,26 @@ function module.submit(r,text)
     spawn(function()pcall(request,'submit',original.asset,text);if pending then complete(pending)end end)
 end
 local unavailable={
+    -- The website's player has no web: no limit was asked for or reached.
+    Offline={"Feedback can't be sent from here.",'It needs a connection to Roblox.'},
     RateLimited={"You've reached the feedback limit for now.",'Thanks for sharing your thoughts. Please try again later.'},
     Under13={"Feedback isn't available for this account.","To protect younger players, accounts under 13 can't send feedback."},
 }
 present=function(r)
     if ctx.present then return ctx.present(r,module.close,module.submit)end
-    local gui=Instance.new('ScreenGui');gui.Name='PlayerFeedbackPrompt';gui.DisplayOrder=1000;gui.ResetOnSpawn=false;r.gui=gui
-    local f=Instance.new('Frame');f.Name='Dialog';f.Size=UDim2.fromOffset(460,340);f.Position=UDim2.new(.5,-230,.5,-170);f.BackgroundColor3=Color3.fromRGB(35,37,39);f.Parent=gui
-    local function label(name,text,y,h,size)
-        local l=Instance.new('TextLabel');l.Name=name;l.Text=text;l.Size=UDim2.new(1,-40,0,h);l.Position=UDim2.fromOffset(20,y);l.TextWrapped=true;l.TextSize=size;l.TextColor3=Color3.new(1,1,1);l.BackgroundTransparency=1;l.Parent=f;return l
-    end
-    label('Title',r.reason and'Feedback Unavailable'or'Share Your Feedback',18,48,24)
-    local function button(name,text,x,y,width,fn)
-        local b=Instance.new('TextButton');b.Name=name;b.Text=text;b.TextSize=18;b.Size=UDim2.fromOffset(width,36);b.Position=UDim2.fromOffset(x,y);b.Activated:Connect(fn);b.Parent=f;return b
-    end
-    button('CloseAffordance','×',422,4,32,function()module.close(r)end)
+    local w=ctx.window('PlayerFeedbackPrompt',440,r.reason and 232 or 340);r.gui=w.gui
+    w.title(r.reason and'Feedback Unavailable'or'Share Your Feedback');w.corner('CloseAffordance',function()module.close(r)end)
     if r.reason then
-        local messages=unavailable[r.reason]or{'Feedback is unavailable right now.','Please try again later.'}
-        label('Header',messages[1],90,62,20);label('Hint',messages[2],160,62,18)
-        button('OkayButton','OK',20,278,420,function()if clock()-r.opened>=2 then module.close(r)end end).Modal=true
+        local messages=unavailable[r.reason]
+        w.text('Header',messages[1],60,44,{TextColor3=Color3.new(1,1,1)});w.text('Hint',messages[2],108,48)
+        w.button('OkayButton','OK',nil,true,function()if clock()-r.opened>=2 then module.close(r)end end)
     else
-        label('Intro','Tell us about your experience.',72,30,18)
-        local text=Instance.new('TextBox');text.Name='FeedbackTextBox';text.Position=UDim2.fromOffset(20,112);text.Size=UDim2.fromOffset(420,95);text.Text='';text.PlaceholderText='Tell us what you think...';text.TextSize=18;text.TextWrapped=true;text.MultiLine=true;text.ClearTextOnFocus=false;text.Parent=f
-        label('Footer','Responses are shared anonymously and constitute feedback per the Roblox Terms of Use.',216,48,14)
-        local submit=button('Submit','Submit',20,278,420,function()module.submit(r,text.Text)end);submit.Modal=true
+        w.text('Intro','Tell us about your experience.',60,24)
+        local text=w.field('FeedbackTextBox','Tell us what you think...',92,96);text.TextWrapped=true;text.MultiLine=true;text.TextXAlignment=Enum.TextXAlignment.Left;text.TextYAlignment=Enum.TextYAlignment.Top
+        w.text('Footer','Responses are shared anonymously and constitute feedback per the Roblox Terms of Use.',200,40,{TextSize=14})
+        w.button('Submit','Submit',nil,true,function()module.submit(r,text.Text)end)
     end
-    gui.Parent=game:GetService('CoreGui')
+    w.show()
 end
 local function show(r)
     if not client()then return end
@@ -147,7 +142,7 @@ function module.prompt(service,options)
         local ok,value=pcall(request,'eligibility',asset)
         if not ok and tostring(value):find('Unable to convert response to JSON',1,true)then ok=true;value=nil end
         if pending~=r then return end
-        if ok then r.reason=module.classify(value,ctx.under13 and ctx.under13()or false)else r.reason='RateLimited'end
+        if ctx.offline and ctx.offline()then r.reason='Offline'elseif ok then r.reason=module.classify(value,ctx.under13 and ctx.under13()or false)else r.reason='RateLimited'end
         show(r)
         if r.reason then complete(r)end
     end)
