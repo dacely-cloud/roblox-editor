@@ -139,7 +139,7 @@ impl ClientPhysics {
                     | "AssemblyAngularVelocity"
                     | "LocalTransparencyModifier"
                     | "Transparency" => false,
-                    "Name" | "C0" | "C1" | "Part0" | "Part1" | "Attachment0" | "Attachment1" | "HipHeight"
+                    "Name" | "C0" | "C1" | "IsKinematic" | "Part0" | "Part1" | "Attachment0" | "Attachment1" | "HipHeight"
                     | "RigType" | "Scale" => true,
                     "Enabled" => doc.class_of(r).is_some_and(|cl| {
                         matches!(cl.as_str(), "Motor6D" | "Weld" | "ManualWeld" | "AnimationConstraint")
@@ -194,6 +194,7 @@ impl ClientPhysics {
                 );
                 c.own.clear();
                 c.own.extend(c.parts.iter().copied());
+                c.parts.retain(|r| !c.rig.loose.contains(r));
             }
             skip.extend(c.parts.iter().copied());
         }

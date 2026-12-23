@@ -1294,11 +1294,12 @@ impl Game {
             if let Some(s) = self.play.as_mut() {
                 let recoupled = s.physics.set_humanoid_articulated(&mut self.doc, model, root, false, false);
                 if let Some((rxf, v_avg)) = recoupled {
+                    let loose = s.character.as_ref().map(|c| c.rig.loose.clone()).unwrap_or_default();
                     let parts: Vec<(Ref, Xform)> = self
                         .doc
                         .dom
                         .descendants_of(model)
-                        .filter(|i| doc::is_a(&i.class, "BasePart"))
+                        .filter(|i| doc::is_a(&i.class, "BasePart") && !loose.contains(&i.referent()))
                         .filter_map(|i| {
                             let r = i.referent();
                             roblox_editor_render::scene::xform_of(&self.doc, r).map(|x| (r, x))
@@ -1307,6 +1308,7 @@ impl Game {
                     s.physics.add_humanoid(&self.doc, model, root, &parts);
                     s.physics.teleport_humanoid(model, &rxf);
                     s.physics.set_velocity(root, v_avg);
+                    s.physics.release_limbs(model, loose);
                 }
             }
         }
@@ -1905,6 +1907,21 @@ impl Game {
             ch.rig = Rig::read(&self.doc, model);
             ch.accessories_seen = seen;
             rig_rebuilt = true;
+        }
+        // A ragdoll's parts are the general physics' until its state ends:
+        // claiming them here would build the one body again and take the
+        // limbs' own motion from them every frame.
+        if s.physics.is_humanoid_articulated(model) {
+            if let Some(ch) = s.character.as_mut().filter(|_| rig_rebuilt) {
+                ch.accessories_seen = usize::MAX;
+            }
+            return;
+        }
+        // Limbs whose joints the physics holds simulate on their own.
+        if let Some(ch) = s.character.as_mut().filter(|c| !c.dead && !c.rig.loose.is_empty()) {
+            parts.retain(|(r, _)| !ch.rig.loose.contains(r));
+            ch.carried.retain(|r| !ch.rig.loose.contains(r));
+            s.physics.release_limbs(model, ch.rig.loose.iter().copied());
         }
         // Claim late descendants before the physics sync. Otherwise the
         // character body can collide with a duplicate in the loose world: an
@@ -3592,6 +3609,73 @@ mod script_moves_player_character_tests {
                 assert(hrp.Position.Y > 103.7 and hrp.Position.Y < 104.4,
                     string.format("expected HRP supported by client welded sphere near Y=104.05, got y=%.3f vy=%.2f st=%s anchored=%s sph_y=%.3f",
                         hrp.Position.Y, hrp.AssemblyLinearVelocity.Y, hum:GetState().Name, tostring(hrp.Anchored), sph.Position.Y))
+            "#),
+            None
+        );
+    }
+
+    /// A ragdolled player's limbs keep their own motion from frame to frame:
+    /// the character's one body was built again each frame, which gave every
+    /// limb the root's velocity.
+    #[test]
+    fn a_players_ragdoll_keeps_its_limbs_moving() {
+        let mut game = Game::new(None);
+        game.start_play_joined();
+        let ctx = egui::Context::default();
+        tick(&mut game, &ctx, 40);
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local ch = game.Players:GetPlayers()[1].Character
+                for _, j in ch:GetDescendants() do
+                    if j:IsA("AnimationConstraint") and j.Name ~= "Root" and j.Name ~= "Waist" then
+                        j.IsKinematic = false
+                        j.MaxForce, j.MaxTorque = 0, 0
+                    end
+                end
+                ch:PivotTo(CFrame.new(500, 400, 0))
+            "#),
+            None
+        );
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                local ch = game.Players.LocalPlayer.Character
+                ch.Humanoid:SetStateEnabled(Enum.HumanoidStateType.GettingUp, false)
+                ch.Humanoid:ChangeState(Enum.HumanoidStateType.Ragdoll)
+            "#),
+            None
+        );
+        tick(&mut game, &ctx, 3);
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                local ch = game.Players.LocalPlayer.Character
+                assert(ch.Humanoid:GetState() == Enum.HumanoidStateType.Ragdoll, ch.Humanoid:GetState().Name)
+                ch.RightHand:ApplyImpulse(Vector3.new(0, 0, 8))
+            "#),
+            None
+        );
+        let model = game.play.as_ref().and_then(|s| s.character.as_ref()).expect("character").model;
+        for _ in 0..4 {
+            tick(&mut game, &ctx, 1);
+            assert!(game.play.as_ref().is_some_and(|s| s.physics.is_humanoid_articulated(model)));
+        }
+        // (It falls freely: only the push parts the two hands' velocities.)
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local ch = game.Players:GetPlayers()[1].Character
+                local v = (ch.RightHand.AssemblyLinearVelocity - ch.UpperTorso.AssemblyLinearVelocity).Magnitude
+                assert(v > 2, `the arm still swings after the push: {v} studs/s`)
+            "#),
+            None
+        );
+        tick(&mut game, &ctx, 8);
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local ch = game.Players:GetPlayers()[1].Character
+                local hand, torso = ch.RightHand, ch.UpperTorso
+                local rel = torso.CFrame:ToObjectSpace(hand.CFrame).Position
+                local other = torso.CFrame:ToObjectSpace(ch.LeftHand.CFrame).Position
+                assert(math.abs(rel.Z - other.Z) > 0.3, `the pushed arm swings: {rel} against {other}`)
+                assert(rel.Magnitude < 4, `it stays on: {rel}`)
             "#),
             None
         );

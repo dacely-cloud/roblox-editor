@@ -1648,6 +1648,28 @@ impl Physics {
         root_xf.map(|xf| (xf, v_avg))
     }
 
+    /// Lets those of `parts` that are in a character's body go: they simulate
+    /// as assemblies of their own from now on (limbs held by joints that are
+    /// no longer kinematic), with the motion they had in it. The caller
+    /// builds the body again without them.
+    pub fn release_limbs(&mut self, model: Ref, parts: impl IntoIterator<Item = Ref>) {
+        let gone: Vec<Ref> = parts.into_iter().filter(|r| self.skip.remove(r)).collect();
+        if gone.is_empty() {
+            return;
+        }
+        let motion = self.humanoid_root(model).map(|(at, v, w)| {
+            let each: Vec<Vec3> = gone
+                .iter()
+                .map(|&r| self.live_part_xform(r).map_or(v, |x| v + w.cross(x.pos - at.pos)))
+                .collect();
+            each
+        });
+        self.refresh(gone.iter().copied());
+        for (&r, v) in gone.iter().zip(motion.into_iter().flatten()) {
+            self.pending_vel.insert(r, (v, 30));
+        }
+    }
+
     /// Takes a character's body out of the world (death splits it; Play stops).
     pub fn remove_humanoid(&mut self, model: Ref) {
         if let Some(art) = self.hums.articulated.remove(&model) {

@@ -1390,6 +1390,13 @@ pub struct Rig {
     pub root: Ref,
     pub joints: Vec<Joint>,
     pub attached: Vec<Attached>,
+    /// The parts of the model that hang from the body by a joint the physics
+    /// holds (an AnimationConstraint whose IsKinematic is false: a ragdoll's
+    /// limbs) with all they carry. They are assemblies of their own, so the
+    /// rig doesn't pose them and the character's body is without them.
+    pub loose: std::collections::HashSet<Ref>,
+    /// The parts of each such joint.
+    soft: Vec<[Ref; 2]>,
 }
 
 fn cf_prop(doc: &Document, r: Ref, name: &str) -> Xform {
@@ -1422,7 +1429,7 @@ pub fn joints_key(doc: &Document, model: Ref) -> u64 {
             continue;
         }
         let Some((p0, p1, c0, c1)) = joint_frames(doc, i.referent()) else { continue };
-        (i.referent(), p0, p1).hash(&mut h);
+        (i.referent(), p0, p1, roblox_editor_core::body::is_rigid_joint_inst(doc, i.referent())).hash(&mut h);
         for x in [c0, c1] {
             for f in x.pos.to_array().into_iter().chain(x.rot.to_cols_array()) {
                 f.to_bits().hash(&mut h);
@@ -1536,6 +1543,7 @@ impl Rig {
     /// and attaches accessories by matching attachment names.
     pub fn read(doc: &Document, model: Ref) -> Rig {
         let root = rig_root(doc, model).unwrap_or_else(Ref::none);
+        let mut soft = Vec::new();
         let mut motors: Vec<(Joint, bool)> = doc
             .dom
             .descendants_of(model)
@@ -1546,6 +1554,10 @@ impl Rig {
                     return None;
                 }
                 let (part0, part1, c0, c1) = joint_frames(doc, r)?;
+                if !roblox_editor_core::body::is_rigid_joint_inst(doc, r) {
+                    soft.push([part0, part1]);
+                    return None;
+                }
                 let is_weld = matches!(i.class.as_str(), "Weld" | "ManualWeld");
                 Some((Joint { motor: r, name: i.name.clone(), part0, part1, c0, c1 }, is_weld))
             })
@@ -1597,6 +1609,8 @@ impl Rig {
             root,
             joints: ordered,
             attached: Vec::new(),
+            loose: Default::default(),
+            soft,
         };
         rig.refresh_attached(doc, model);
         rig
@@ -1607,6 +1621,28 @@ impl Rig {
     pub fn refresh_accessories(&mut self, doc: &Document, model: Ref) {
         self.attached.clear();
         self.attach_accessories(doc, model);
+        self.find_loose(doc, model);
+        self.attached.retain(|a| !self.loose.contains(&a.handle) && !self.loose.contains(&a.part));
+    }
+
+    /// Reads `loose` from the assemblies past the joints the physics holds.
+    fn find_loose(&mut self, doc: &Document, model: Ref) {
+        self.loose.clear();
+        if self.soft.is_empty() {
+            return;
+        }
+        let (root, soft) = (self.root, &self.soft);
+        self.loose = crate::runtime::domains::world::part::with_graph(doc, |g| {
+            let home = g.root(doc, root);
+            let off: std::collections::HashSet<Ref> =
+                soft.iter().flatten().map(|&p| g.root(doc, p)).filter(|&r| r != home).collect();
+            doc.dom
+                .descendants_of(model)
+                .filter(|i| doc::is_a(&i.class, "BasePart"))
+                .map(|i| i.referent())
+                .filter(|&p| off.contains(&g.root(doc, p)))
+                .collect()
+        });
     }
 
     /// Accessories, then every other part in the model (or external unanchored
