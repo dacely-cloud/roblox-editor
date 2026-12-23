@@ -418,7 +418,10 @@ pub unsafe fn luaL_loadbufferenv(
         let allow_binary = modeb.contains(&b'b');
         let allow_text = modeb.contains(&b't');
         if is_bytecode && !allow_binary {
-            lua_pushfstring(L, cstr!("attempt to load a binary chunk (mode is '%s')"), mode);
+            // Roblox editor: with the script's name, as luau_load's errors have it.
+            let named = !name.is_null() && matches!(*name as u8, b'=' | b'@');
+            let (at, gap) = if named { (name.add(1), cstr!(": ")) } else { (cstr!(""), cstr!("")) };
+            lua_pushfstring(L, cstr!("%s%sattempt to load a binary chunk (mode is '%s')"), at, gap, mode);
             return LUA_ERRSYNTAX;
         } else if !is_bytecode && !allow_text {
             lua_pushfstring(L, cstr!("attempt to load a text chunk (mode is '%s')"), mode);

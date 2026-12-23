@@ -11066,7 +11066,7 @@ mod client_start_order_tests {
             _G.out = tostring(_G.fine) .. " " .. tostring(_G.damaged) .. " " .. tostring(char and char:FindFirstChild("Humanoid") ~= nil)
         "#);
         assert_eq!(out, "true nil true");
-        assert!(game.log.iter().any(|l| l.text.contains("Damaged: malformed bytecode")), "{:?}", game.log.iter().map(|l| &l.text).collect::<Vec<_>>());
+        assert!(game.log.iter().any(|l| l.text.contains("Damaged: attempt to load a binary chunk")), "{:?}", game.log.iter().map(|l| &l.text).collect::<Vec<_>>());
     }
 
     #[test]
