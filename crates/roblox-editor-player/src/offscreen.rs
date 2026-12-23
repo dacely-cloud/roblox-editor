@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 
 use egui_wgpu::wgpu;
 
+pub mod film;
 pub(crate) mod video;
 
 pub struct Options {
@@ -153,10 +154,29 @@ fn screenshot(rs: &egui_wgpu::RenderState, [w, h]: [u32; 2], data: &[u8], row: u
     egui::ColorImage::new([w as usize, h as usize], pixels)
 }
 
+/// What a film needs of the app it films.
+pub struct FilmApp<A> {
+    pub game: fn(&mut A) -> &mut crate::game::Game,
+    /// Whether Play has taken its first tick.
+    pub playing: fn(&A) -> bool,
+    pub finish: fn(&mut A, &egui::Context),
+}
+
+/// FFmpeg's name for the offscreen frame's bytes.
+fn pixel_format(rs: &egui_wgpu::RenderState) -> Result<&'static str, String> {
+    match rs.target_format {
+        wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Rgba8UnormSrgb => Ok("rgba"),
+        wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb => Ok("bgra"),
+        other => Err(format!("unsupported offscreen texture format {other:?}")),
+    }
+}
+
 /// Runs the app until it asks to close; returns the exit code.
 /// For MP4 export, 'video_frame' reports whether this pass rendered Play
 /// and finishes the harness when the last requested frame is ready.
 /// 'between_frames' tells the app before each pass whether the video skips it.
+/// A film (film.rs) decides itself what each pass moves and draws, on the
+/// app's game that 'film_app' hands it.
 pub fn run<A: eframe::App>(
     config: egui_wgpu::WgpuConfiguration,
     opts: Options,
@@ -164,6 +184,8 @@ pub fn run<A: eframe::App>(
     mut draw: impl FnMut(&mut A, &mut egui::Ui),
     between_frames: impl Fn(&mut A, bool),
     video_frame: impl Fn(&mut A, &egui::Context, bool) -> bool,
+    mut film: Option<film::Film>,
+    film_app: FilmApp<A>,
 ) -> i32 {
     let ctx = egui::Context::default();
     let rs = if opts.render {
@@ -182,18 +204,20 @@ pub fn run<A: eframe::App>(
     let full_scale = if opts.scale.is_finite() && opts.scale > 0.0 { opts.scale } else { 1.0 };
     let mut scale = full_scale;
     let mut size = device_size(opts.size, scale);
+    if let Some(film) = &mut film {
+        let opened = match rs.as_ref() {
+            Some(rs) => pixel_format(rs).and_then(|format| film.open(format)),
+            None => Err("a film needs --headless rendering".into()),
+        };
+        if let Err(e) = opened {
+            eprintln!("film: {e}");
+            return 1;
+        }
+    }
     let mut video = match video::Request::from_env(size, opts.render, roblox_editor_core::sim_clock::dt()) {
         Ok(Some(request)) => {
             let Some(rs) = rs.as_ref() else { return 1 };
-            let format = match rs.target_format {
-                wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Rgba8UnormSrgb => "rgba",
-                wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb => "bgra",
-                other => {
-                    eprintln!("video: unsupported offscreen texture format {other:?}");
-                    return 1;
-                }
-            };
-            match request.start(format) {
+            match pixel_format(rs).and_then(|format| request.start(format)) {
                 Ok(encoder) => Some(encoder),
                 Err(e) => {
                     eprintln!("video: {e}");
@@ -211,7 +235,8 @@ pub fn run<A: eframe::App>(
     let points = egui::vec2(size[0] as f32 / scale, size[1] as f32 / scale);
     let mut frame = rs.as_ref().map(|rs| target(rs, size));
     let mut app = make(&ctx, rs.clone());
-    if video.is_some() {
+    let recording = video.is_some() || film.is_some();
+    if recording {
         // Each draw advances the game. A second layout pass would drop a tick.
         ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::MIN);
     }
@@ -227,7 +252,7 @@ pub fn run<A: eframe::App>(
     let mut events: Vec<egui::Event> = vec![egui::Event::WindowFocused(true)];
     loop {
         let fraction = f32::from_bits(REQUESTED_SCALE.swap(0, Ordering::Relaxed));
-        if fraction > 0.0 && video.is_none() {
+        if fraction > 0.0 && !recording {
             scale = full_scale * fraction;
             size = device_size(opts.size, scale);
             // Free the larger frame before allocating the smaller one.
@@ -237,7 +262,8 @@ pub fn run<A: eframe::App>(
         }
         let mut raw = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, points)),
-            time: Some(start.elapsed().as_secs_f64()),
+            // (a film's reflections and GUI follow its own clock)
+            time: Some(film.as_ref().and_then(|_| roblox_editor_core::sim_clock::seconds()).unwrap_or_else(|| start.elapsed().as_secs_f64())),
             predicted_dt: period.as_secs_f32(),
             max_texture_side: font_limit,
             focused: true,
@@ -256,6 +282,9 @@ pub fn run<A: eframe::App>(
         if let Some(encoder) = &video {
             between_frames(&mut app, encoder.between_frames());
         }
+        if let Some(film) = &film {
+            film.before((film_app.game)(&mut app));
+        }
         let mut playing = false;
         let mut capture = false;
         let mut out = ctx.run_ui(raw, |ui| {
@@ -263,6 +292,14 @@ pub fn run<A: eframe::App>(
             if let Some(encoder) = &mut video {
                 playing = video_frame(&mut app, &ctx, encoder.last_tick());
                 capture = playing && encoder.advance();
+            }
+            if let Some(film) = &mut film {
+                playing = (film_app.playing)(&app);
+                let taken = film.after((film_app.game)(&mut app), playing);
+                capture = taken.picture;
+                if taken.last {
+                    (film_app.finish)(&mut app, &ctx);
+                }
             }
             // RawInput defaults to a 2048 atlas offscreen. Keep its packing
             // for small scenes, but grow to the device limit when epaint
@@ -293,7 +330,7 @@ pub fn run<A: eframe::App>(
             }
         }
         let ppp = out.pixels_per_point;
-        let mut video_error = None;
+        let mut video_error = film.as_ref().and_then(film::Film::failure);
         if let (Some(rs), Some(t)) = (rs.as_ref(), frame.as_ref()) {
             // (egui shows the viewport texture the frame drew: its commands
             // are submitted first)
@@ -347,6 +384,9 @@ pub fn run<A: eframe::App>(
                     if let Some(encoder) = video.as_mut().filter(|_| capture) {
                         encoder.write(data, row)?;
                     }
+                    if let Some(film) = film.as_mut().filter(|_| capture) {
+                        film.write(data, row)?;
+                    }
                     Ok((!shots.is_empty()).then(|| Arc::new(screenshot(rs, size, data, row))))
                 });
                 if let Err(e) = &result {
@@ -364,7 +404,7 @@ pub fn run<A: eframe::App>(
                         });
                     }
                 }
-                if video.is_none() {
+                if !recording {
                     staging = None;
                 }
             } else {
@@ -399,6 +439,14 @@ pub fn run<A: eframe::App>(
             if let Some(e) = video_error {
                 eprintln!("video: {e}");
                 return 1;
+            }
+            // (its report lists the place's script errors)
+            if let Some(film) = film {
+                if let Err(e) = film.finish() {
+                    eprintln!("video: {e}");
+                    return 1;
+                }
+                return 0;
             }
             if let Some(encoder) = video {
                 // A script error of the game fails the run, but what was filmed is still true.

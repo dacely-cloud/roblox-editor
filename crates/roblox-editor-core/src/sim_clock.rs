@@ -33,6 +33,7 @@ static FIXED: OnceLock<Fixed> = OnceLock::new();
 /// 2026-01-01 00:00:00 UTC.
 const FIXED_EPOCH: f64 = 1_767_225_600.0;
 static FRAMES: AtomicU64 = AtomicU64::new(0);
+static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 /// Turns simulated time on (once, at startup, before any clock is read).
@@ -58,9 +59,19 @@ pub fn on() -> bool {
 pub fn dt() -> Option<f32> {
     on().then(|| FIXED.get().unwrap().dt as f32)
 }
+/// While held, frames pass without simulated time: a film redraws the same
+/// moment until everything in it has loaded.
+pub fn hold(on: bool) {
+    HELD.store(on, Ordering::Relaxed);
+}
+
+pub fn held() -> bool {
+    HELD.load(Ordering::Relaxed)
+}
+
 /// One frame's step of simulated time (no-op on the wall clock).
 pub fn advance() {
-    if on() {
+    if on() && !held() {
         FRAMES.fetch_add(1, Ordering::Relaxed);
     }
 }

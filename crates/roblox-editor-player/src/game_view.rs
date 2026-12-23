@@ -3408,7 +3408,8 @@ impl Game {
     ) -> bool {
         // Accumulate even across cached server frames. Effects must be ready
         // before the scene transparency pass, including its water snapshot.
-        self.effects_accum_dt = (self.effects_accum_dt + self.fixed_dt.unwrap_or(dt)).min(mech::FX_DT_MAX);
+        let fx_step = if self.film.is_some_and(|pass| !pass.clock) { 0.0 } else { self.fixed_dt.unwrap_or(dt) };
+        self.effects_accum_dt = (self.effects_accum_dt + fx_step).min(mech::FX_DT_MAX);
         let playing = self.is_playing();
         // In multi-window Server & Clients mode, while a Client window has OS
         // focus the Main Server viewport renders at lightweight preview quality
@@ -3480,7 +3481,7 @@ impl Game {
             (rect.height() * ppp).round().max(1.0) as u32,
         ];
         // (a fixed render size: the camera takes its aspect)
-        let rrect = match self.view_render_size {
+        let rrect = match self.film.and_then(|pass| pass.size).or(self.view_render_size) {
             Some(s) => {
                 size = s;
                 Rect::from_min_size(rect.min, egui::vec2(s[0] as f32, s[1] as f32) / ppp)
@@ -3513,8 +3514,18 @@ impl Game {
             let dt = ctx.input(|i| i.unstable_dt);
             let (doc, scene) = (&self.doc, &self.scene);
             let ray = |o: Vec3, d: Vec3, len: f32| roblox_editor_engine::env_probe::world_ray(doc, scene, o, d, len, &|_| false);
-            self.env_probe.update(self.cam.pos, self.cam.forward(), dt, now, revision, &ray)
+            let film = self.film;
+            if film.is_some_and(|pass| pass.size.is_some()) {
+                self.env_probe.cut();
+            }
+            if film.is_some_and(|pass| !pass.clock) {
+                return self.env_probe.hold();
+            }
+            let gpu = film.map_or(!self.between_frames, |pass| pass.probe);
+            self.env_probe.update(self.cam.pos, self.cam.forward(), dt, now, revision, gpu, &ray)
         });
+        self.film_probe = probe.is_some();
+        self.film_drawn = false;
         if !bg_server {
             self.maybe_begin_pixel_inspect(rect, rrect, size, &lights, &[]);
         }
@@ -3551,7 +3562,7 @@ impl Game {
         // A timed still needs every simulation, lighting, asset and effect
         // update, but no color target until its warm-up window. A video needs
         // none between two of its frames.
-        let only_waits = self.only_waits && probe.as_ref().is_none_or(|p| p.tasks.is_empty() && !p.swap);
+        let only_waits = (self.only_waits || self.film.is_some_and(|pass| !pass.draw)) && probe.as_ref().is_none_or(|p| p.tasks.is_empty() && !p.swap);
         if !rasterize || self.between_frames || only_waits {
             roblox_editor_engine::gui::share().blur_detail = quality.map(|p| p.detail() as u8);
             if let Some(r) = self.renderer.as_mut() {
@@ -3633,7 +3644,21 @@ impl Game {
                 painter.text(at, egui::Align2::LEFT_BOTTOM, text, egui::FontId::monospace(size), col);
             }
         }
+        self.film_drawn = tex.is_some();
         true
+    }
+
+    /// Turns the camera by the film pass's fraction of a pixel and returns
+    /// the game's own view, for the GUIs and the next tick.
+    pub fn turn_film_camera(&mut self, rect: Rect) -> Option<roblox_editor_render::camera::Camera> {
+        let [x, y] = self.film.map(|pass| pass.jitter).filter(|j| *j != [0.0; 2])?;
+        let own = self.cam.clone();
+        let pixel = 2.0 * (self.cam.fov_deg.to_radians() * 0.5).tan() / rect.height().max(1.0);
+        let (right, up) = (self.cam.right(), self.cam.up());
+        let look = (self.cam.forward() + right * x * pixel + up * y * pixel).normalize();
+        let across = look.cross(up).normalize();
+        self.cam.set_rotation(glam::Mat3::from_cols(across, across.cross(look), -look));
+        Some(own)
     }
 
     pub fn draw_view_gui(
@@ -3703,7 +3728,7 @@ impl Game {
             let (topbar_chat, topbar_inset) = self.play_topbar();
             let hide_touch_cursor =
                 direct_touch || (self.touch_mode() && !vm_active && self.input_flip != crate::game::InputFlip::Mouse);
-            let Game { doc, cam, assets, play, gui, game_grab, fixed_dt, show_core_gui, scene, terrain_drawn, .. } = self;
+            let Game { doc, cam, assets, play, gui, game_grab, fixed_dt, show_core_gui, scene, terrain_drawn, film, .. } = self;
             let show_core_gui = *show_core_gui;
             gui.hide_core_gui = !show_core_gui;
             // (ROBLOX_EDITOR_NO_GUI hides every GUI, to tell GUI from 3D in tests.)
@@ -3759,7 +3784,7 @@ impl Game {
                 let menu = show_core_gui
                     && (play.as_ref().is_some_and(|s| s.game.menu_open)
                         || roblox_editor_engine::gui::share().core_menu_open);
-                let locked_center = gui.pointer_override.is_some();
+                let locked_center = gui.pointer_override.is_some() && film.is_none();
                 let (image, at) = if locked_center {
                     (
                         play.as_ref().and_then(|s| {
@@ -3774,7 +3799,7 @@ impl Game {
                 } else {
                     (
                         play.as_ref()
-                            .filter(|s| s.mouse_icon && game_grab.is_none() && !menu)
+                            .filter(|s| film.is_none() && s.mouse_icon && game_grab.is_none() && !menu)
                             .and_then(|s| s.cursor_image.clone()),
                         ctx.input(|i| i.pointer.latest_pos()).filter(|p| rect.contains(*p)),
                     )

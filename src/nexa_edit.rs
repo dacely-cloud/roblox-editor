@@ -13,9 +13,10 @@ use rbx_dom_weak::types::Ref;
 use roblox_editor_core::doc::{is_model_deserializable, is_service, DocKind, Document};
 use roblox_editor_core::log::Level;
 use roblox_editor_engine::runtime::{describe_error, security, RunMode, Runtime, World};
-use roblox_editor_player::luau_eval;
+use roblox_editor_player::{luau_eval, preview::packed_place};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use sha2::Digest;
 
 use crate::mcp::{clip_text, tree};
 
@@ -123,6 +124,24 @@ struct Request {
     #[serde(default)]
     imports: Vec<Import>,
     depth: Option<usize>,
+    /// Report the digest of the opened place without these instances: what
+    /// tells whether anything but them changed since an earlier call.
+    without: Option<Vec<String>>,
+}
+
+/// SHA-256 of a place as it would be saved without the instances at `paths`
+/// (one that is not there changes nothing).
+fn digest_without(bytes: &[u8], paths: &[String]) -> Result<String, String> {
+    let mut doc = Document::from_place_bytes_owned(bytes.to_vec(), "place.rbxl".into())?;
+    for path in paths {
+        if let Ok(root) = unique_path(&doc, path) {
+            if root == doc.dom.root_ref() || doc.class_of(root).is_some_and(|c| is_service(c.as_str())) {
+                return Err("Leave out an instance below a service".into());
+            }
+            doc.dom.destroy(root);
+        }
+    }
+    Ok(format!("{:x}", sha2::Sha256::digest(doc.encode_all(false)?)))
 }
 
 fn bounded_read(reader: impl Read, remaining: &mut usize) -> Result<Vec<u8>, String> {
@@ -329,8 +348,16 @@ fn execute(mut req: Request) -> Result<Value, String> {
     }
     let mut remaining = FILE_BYTES;
     let collect_materials = req.input.is_some() && req.output.is_none();
+    let mut digest = None;
     let mut doc = if let Some(path) = req.input {
-        let bytes = read(&path, DocKind::Place, &mut remaining)?;
+        let mut bytes = read(&path, DocKind::Place, &mut remaining)?;
+        if let Some(paths) = req.without.as_deref() {
+            // A prepared place carries copies of its assets behind it. Which of them
+            // could be fetched differs between two preparations of the same place.
+            let place = packed_place(&bytes).unwrap_or(&bytes);
+            digest = Some(digest_without(place, paths)?);
+            bytes = place.to_vec();
+        }
         Document::from_place_bytes_owned(
             bytes,
             path.file_name()
@@ -431,6 +458,9 @@ fn execute(mut req: Request) -> Result<Value, String> {
     }
     let mut report = json!({"ok": true, "instances": instances, "tree": tree,
         "output": output, "truncated": truncated, "saved": req.output.is_some()});
+    if let Some(digest) = digest {
+        report["digest"] = json!(digest);
+    }
     if configured > 0 {
         report["configured"] = json!(configured);
         if !missing.is_empty() {

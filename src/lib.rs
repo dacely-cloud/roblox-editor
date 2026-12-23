@@ -181,6 +181,8 @@ usage: Roblox editor [FILE] [--demo] [--play] [--screenshot OUT.png] [--self-tes
                        own file, time and camera (see docs/DEVELOPING.md)
   --quality N          draw at graphics quality N (1 lowest .. 21 highest);
                        scripts read it as UserGameSettings.SavedQualityLevel
+  --nexa-film JSON     film one shot of a --headless Play, frame by frame: Play
+                       waits for everything to load (docs/DEVELOPING.md)
   --frame-time N       with --nexa-views: time N frames (after a warm-up)
                        before each picture; its [render] line gives the
                        median and 95th percentile GPU and frame times in ms
@@ -866,6 +868,7 @@ pub fn run() -> eframe::Result<()> {
     let mut shot_after: Option<f32> = None;
     let mut shots: Vec<f32> = Vec::new();
     let mut views: Option<nexa_views::Views> = None;
+    let mut film: Option<String> = None;
     let mut frame_time: Option<u32> = None;
     let mut from_play = false;
     let mut bench_vsync = false;
@@ -917,6 +920,8 @@ pub fn run() -> eframe::Result<()> {
                     std::process::exit(2);
                 }
             },
+            #[cfg(not(target_arch = "wasm32"))]
+            "--nexa-film" => film = args.next(),
             #[cfg(not(target_arch = "wasm32"))]
             "--frame-time" => {
                 let v = args.next().unwrap_or_default();
@@ -1423,6 +1428,10 @@ pub fn run() -> eframe::Result<()> {
         }
         screenshot = Some(views.first_output());
     }
+    if film.is_some() && (!headless || no_render || !start_play || !from_play || views.is_some() || screenshot.is_some()) {
+        eprintln!("--nexa-film: only with --play-only, --headless and --from-play, without --nexa-views or --screenshot");
+        std::process::exit(2);
+    }
     // The screenshot shows the editor with something in it to look at.
     if screenshot.is_some() && open.is_none() {
         demo = true;
@@ -1478,6 +1487,7 @@ pub fn run() -> eframe::Result<()> {
             profile: profile_capture.map(|out| roblox_editor_core::profiler::cli::CliCapture::new(out, seconds, start_play, profile_instr)),
         },
         views,
+        film_shot: None,
         selftest: selftest.map(selftest::SelfTest::new),
         ui_shots: ui_shots.map(ui_shots::UiShots::new),
         open_roblox: open_roblox.map(|p| (p, local_copy)),
@@ -1572,6 +1582,15 @@ pub fn run() -> eframe::Result<()> {
         if let Some(views) = &mut harness.views {
             views.set_size(px, device_scale.unwrap_or(1.0));
         }
+        let film = match film.map(|json| offscreen::film::Film::parse(&json, px, fixed_dt)).transpose() {
+            Ok(film) => film,
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(2);
+            }
+        };
+        harness.film_shot = film.as_ref().and_then(offscreen::film::Film::shot);
+        let film_gui = film.as_ref().map(offscreen::film::Film::gui);
         // Play's CoreScripts decode while the GPU device is made and the place opens.
         if harness.run.start_play {
             roblox_editor_player::play::prefetch_for_play();
@@ -1585,7 +1604,14 @@ pub fn run() -> eframe::Result<()> {
                 paced: !bench_mode || std::env::var_os("ROBLOX_EDITOR_HEADLESS_HZ").is_some(),
                 scale: device_scale.unwrap_or(1.0),
             },
-            move |ctx, rs| app::RobloxEditorApp::new_in(ctx, rs, None, open, harness, demo),
+            move |ctx, rs| {
+                let mut app = app::RobloxEditorApp::new_in(ctx, rs, None, open, harness, demo);
+                if let Some(gui) = film_gui {
+                    app.ed.ui.show_gui = gui;
+                    app.ed.ui.show_core_gui = false;
+                }
+                app
+            },
             app::RobloxEditorApp::frame,
             |app, skipped| app.ed.game.between_video_frames(skipped),
             |app, ctx, last| {
@@ -1594,6 +1620,12 @@ pub fn run() -> eframe::Result<()> {
                     app.ed.finish_run(ctx, "video");
                 }
                 playing
+            },
+            film,
+            offscreen::FilmApp {
+                game: |app| &mut app.ed.game,
+                playing: |app| app.ed.game.is_playing() && app.ed.harness.run.play_game_time.is_some(),
+                finish: |app, ctx| app.ed.finish_run(ctx, "film"),
             },
         );
         roblox_editor_core::telemetry::flush();

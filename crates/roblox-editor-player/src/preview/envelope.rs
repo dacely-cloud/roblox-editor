@@ -53,6 +53,14 @@ pub(super) fn decode(bytes: Vec<u8>) -> Result<Payload, Error> {
     })
 }
 
+/// The place of a package. `None` when `bytes` is no package.
+pub fn packed_place(bytes: &[u8]) -> Option<&[u8]> {
+    let mut source = bytes.strip_prefix(PACKAGE_MAGIC)?;
+    let size = length(&mut source).ok()?;
+    length(&mut source).ok()?;
+    source.get(..size)
+}
+
 /// An update consists solely of new entry records. Validate the whole batch
 /// against the original snapshot before changing the player's asset store.
 pub(super) fn additions(

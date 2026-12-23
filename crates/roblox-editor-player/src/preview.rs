@@ -7,7 +7,7 @@ mod envelope;
 mod opening;
 pub use crate::play_worker::preview::*;
 pub use opening::frame_unposed_place;
-pub use envelope::PACKAGE_MAGIC;
+pub use envelope::{packed_place, PACKAGE_MAGIC};
 pub(crate) mod sprites;
 pub(crate) mod surfaces;
 pub(crate) use sprites::Sprites;

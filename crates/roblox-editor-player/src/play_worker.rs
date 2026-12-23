@@ -2241,7 +2241,8 @@ impl Game {
         let wait_for_publication =
             (!threaded.worker_overrunning && std::mem::take(&mut threaded.follow_local_input))
                 || textbox_edit
-                || has_editor_edits;
+                || has_editor_edits
+                || self.film.is_some();
         let edits = threaded.queued_edits.take().expect("edits scanned at this boundary");
         let input = Input::take(self, keyboard, edits);
         let mut source = threaded.source.take().expect("last snapshot was applied");

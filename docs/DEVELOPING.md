@@ -208,6 +208,42 @@ file permissions, system-level isolation and resource limits.
 
 Run `cargo test -p roblox-editor --test nexa_offline` to exercise the policy.
 
+## Nexa film
+
+`--nexa-film` records one shot of a film: exactly `frames` pictures, each one
+complete, however slow the machine is. Everything of the shot loads first and
+Play's clock stands still meanwhile, before the shot and whenever a later
+frame shows something new, so nothing pops in and no frame is dropped or
+doubled. The same place and shot give the same bytes.
+
+```sh
+ROBLOX_EDITOR_NEXA_OFFLINE=1 roblox-editor place.rbxl --headless --play-only --from-play \
+  --fixed-dt 60hz --window 1080x1920 --quality 21 --result play.json --nexa-film \
+  '{"output":"/tmp/s3.mp4","sound":"/tmp/s3.wav","report":"/tmp/s3.json","fps":30,"frames":72,
+    "shot":"s3","start":8.2,"lead":0.2,"actors":{"mia":"Workspace.Cast.Mia"}}'
+```
+
+| Field | Meaning |
+| --- | --- |
+| `output`, `sound`, `report` | New files: silent MP4, WAV (48 kHz stereo, same first and last frame, left out without `sound`), JSON |
+| `fps`, `frames` | Rate (a divisor of the `--fixed-dt` rate) and number of pictures |
+| `shot` | Sets the Workspace attribute `ShortShot` before Play |
+| `after` | Seconds of Play before the first picture, for a take of ordinary gameplay. `--key` and the other scripted input count from Play start as usual. Without it the film starts when the place sets the Workspace attribute `ShortReady`, at most 60 s of Play later |
+| `start`, `lead` | Film second at which the shot starts, less `lead`, is the first picture's. Only for the report and for `drift` |
+| `samples` | Play ticks averaged in one picture: motion blur. 4 at 240hz and 30 fps is a shutter of 180 degrees |
+| `smooth` | Pictures of each tick, the camera turned by parts of a pixel, averaged: finer edges |
+| `gui` | Keeps the game's own ScreenGuis. Roblox's top bar, chat, player list, touch controls and the cursor are never in a film |
+| `actors` | Models the report follows, name to path |
+| `things` | The same for objects and effects. The path is looked up for each picture. What has only invisible parts, such as the space of an effect, is measured by them |
+
+The report has `count`, `size`, `sound` (whether any was heard), `drift` (the
+farthest the attribute `ShortTime` was from the picture's own second, if the
+place writes it), `unloaded`, script `errors`, `seconds` spent, and `frames`,
+ten a second: `t`, the `camera`, and for each actor in the picture the boxes
+of `head` and `body` as shares of the picture, `hidden` and `covered`,
+`facing` (1 looks into the camera, -1 away) and `at`. `hidden` follows what is
+drawn: the back of a single-sided mesh hides nothing.
+
 ## Nexa captures
 
 `--nexa-views` takes up to eight pictures in one Play. Each has an absolute

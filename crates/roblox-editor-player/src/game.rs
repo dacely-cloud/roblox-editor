@@ -19,6 +19,24 @@ pub enum InputFlip {
     Key,
 }
 
+/// One pass of a film: the same moment may be drawn several times, and Play
+/// goes on only when its picture is complete.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FilmPass {
+    /// Play takes its next step.
+    pub play: bool,
+    /// Simulated time goes on (light, water, effects).
+    pub clock: bool,
+    /// The world is drawn. Otherwise it is only brought up to date.
+    pub draw: bool,
+    /// The environment probe goes on, drawing what it needs.
+    pub probe: bool,
+    /// Where in the pixel the camera looks, in pixels from its middle.
+    pub jitter: [f32; 2],
+    /// Another size of the picture, while only the probe is made.
+    pub size: Option<[u32; 2]>,
+}
+
 /// State shared by Studio and the player.
 pub struct Game {
     pub phys: crate::keys::PhysicalKeys,
@@ -75,6 +93,12 @@ pub struct Game {
     /// A video between two of its frames: this tick updates everything but
     /// draws no picture of the world.
     pub(crate) between_frames: bool,
+    /// A film (offscreen/film.rs): what this pass may move and draw.
+    pub film: Option<FilmPass>,
+    /// Whether this pass drew the world, and whether the set has a
+    /// reflection probe to wait for.
+    pub(crate) film_drawn: bool,
+    pub(crate) film_probe: bool,
     /// The rig picker: Some(R15 / R6) is an explicit choice that wins over
     /// the place's setting and the avatar; None (Auto) lets them decide.
     pub play_rig: Option<roblox_editor_engine::rig::RigType>,
@@ -496,6 +520,9 @@ impl Game {
             still: false,
             only_waits: false,
             between_frames: false,
+            film: None,
+            film_drawn: false,
+            film_probe: false,
             play_rig: None,
             play_shows_client: true,
             allow_multi_window: true,
@@ -868,6 +895,11 @@ impl Game {
         for (level, text) in self.account.poll() {
             self.push_log(level, text);
         }
+    }
+
+    /// Whether Play stands still in this pass (a film waiting for its picture).
+    pub fn film_holds(&self) -> bool {
+        self.film.is_some_and(|pass| !pass.play)
     }
 
     pub fn play_step(&self, dt: f32) -> f32 {

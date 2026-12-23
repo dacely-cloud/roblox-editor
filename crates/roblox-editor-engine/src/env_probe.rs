@@ -138,6 +138,23 @@ impl EnvProbe {
         self.min.x <= self.max.x
     }
 
+    /// Whether the set around the camera is captured and shown.
+    pub fn settled(&self) -> bool {
+        self.has_box() && self.tasks.is_empty() && self.blending.is_none() && self.region.ready.is_none()
+    }
+
+    /// Shows a finished capture at once instead of blending over to it.
+    pub fn cut(&mut self) {
+        if self.blending.is_some() {
+            self.blending = Some(1.0);
+        }
+    }
+
+    /// The probe as it is, for another picture of the same moment.
+    pub fn hold(&self) -> ProbeFrame {
+        ProbeFrame { centre: self.centre(), blend: self.blending.unwrap_or(0.0), ..Default::default() }
+    }
+
     /// One frame. `ray(origin, dir, len)` is the world ray (Studio's raycast
     /// at Studio): the distance to the first part hit. `revision` is
     /// the scene's content generation (Studio's world revision).
@@ -148,6 +165,7 @@ impl EnvProbe {
         dt: f32,
         now: f64,
         revision: u64,
+        gpu: bool,
         ray: &dyn Fn(Vec3, Vec3, f32) -> Option<f32>,
     ) -> ProbeFrame {
         self.frame += 1;
@@ -165,6 +183,11 @@ impl EnvProbe {
             if start {
                 self.region_step(cam, now, ray);
             }
+        }
+        // (nothing is drawn: a capture started now would lose its faces)
+        if !gpu {
+            out.blend = self.blending.unwrap_or(0.0);
+            return out;
         }
         // Studio: a new box starts a capture.
         if let Some((min, max)) = self.region.ready {
@@ -422,7 +445,7 @@ mod tests {
         let mut p = EnvProbe::default();
         let mut frame = ProbeFrame::default();
         for i in 0..40 {
-            frame = p.update(Vec3::new(1.0, 2.0, 3.0), Vec3::NEG_Z, 1.0 / 60.0, i as f64 / 60.0, 0, &ray);
+            frame = p.update(Vec3::new(1.0, 2.0, 3.0), Vec3::NEG_Z, 1.0 / 60.0, i as f64 / 60.0, 0, true, &ray);
             if !frame.tasks.is_empty() { break; }
         }
         assert_eq!(frame.tasks, vec![Task::Face(0)]);
@@ -437,7 +460,7 @@ mod tests {
         let mut tasks = Vec::new();
         let mut swapped = false;
         for i in 0..2000 {
-            let f = p.update(Vec3::ZERO, Vec3::NEG_Z, 1.0 / 60.0, i as f64 / 60.0, 0, &ray);
+            let f = p.update(Vec3::ZERO, Vec3::NEG_Z, 1.0 / 60.0, i as f64 / 60.0, 0, true, &ray);
             tasks.extend(f.tasks);
             if f.swap { swapped = true; break; }
         }
