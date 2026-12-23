@@ -2681,7 +2681,7 @@ mod tests {
         rt.enter(World::new(doc, RunMode::Play));
         rt.bind_globals().expect("globals");
         // Step server setup once to create configs, default channels & commands
-        step(&rt.lua, 1.0 / 60.0).expect("step");
+        step(&rt.lua).expect("step");
         let res: String = rt
             .lua
             .load(
@@ -2770,7 +2770,7 @@ mod tests {
         let rt = Runtime::new().expect("runtime");
         rt.enter(World::new(doc, RunMode::Play));
         rt.bind_globals().expect("globals");
-        step(&rt.lua, 1.0 / 60.0).expect("step");
+        step(&rt.lua).expect("step");
         let res: String = rt
             .lua
             .load(

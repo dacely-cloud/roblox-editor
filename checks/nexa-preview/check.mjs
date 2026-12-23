@@ -563,6 +563,8 @@ async function verify(browser, host, origin, layout, size) {
       await press('F6', 117, 'F6', 2);
       await expectOverlays({stats: true, profiler: true});
       await press('F6', 117, 'F6', 2);
+      // (the open profiler has the keyboard)
+      await expectOverlays({stats: true, profiler: false});
       await press('F7', 118, 'F7', 10);
       await expectOverlays({stats: false, profiler: false});
       console.log('Performance Stats and the MicroProfiler opened and closed.');
@@ -588,7 +590,8 @@ async function verify(browser, host, origin, layout, size) {
           });
           await pause(90);
         }
-        await pause(500);
+        // Another tap only when this one has had its frame.
+        for (let i = 0; i < 80 && (await renderQuality()).level === '20'; i++) await pause(100);
       }
       await expectQuality('11', 'edge-filter');
       await press('Home', 36);
