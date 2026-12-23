@@ -396,8 +396,7 @@ impl Compiler {
     ///
     /// Returns [`Error::SyntaxError`] if the source code is invalid.
     pub fn compile(&self, source: impl AsRef<[u8]>) -> Result<Vec<u8>> {
-        #[cfg(feature = "luau-jit")]
-        crate::luau::init_jit_flags();
+        Lua::init_flags();
 
         use std::cell::RefCell;
         use std::ffi::CStr;

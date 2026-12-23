@@ -210,7 +210,7 @@ pub fn compile_dump(
     source: &str,
     opts: &BytecodeDumpOptions,
 ) -> Result<BytecodeDumpOutput, BytecodeCompileError> {
-    crate::runtime::luau_flags();
+    mlua::Lua::init_flags();
 
     let vec_lib = c"Vector3";
     let vec_ctor = c"new";
@@ -349,7 +349,6 @@ fn compile_native_disasm_inner(
     if bytecode.is_empty() {
         return Ok(String::new());
     }
-    crate::runtime::luau_flags();
     let lua = mlua::Lua::new();
     let cname = CString::new(format!("={}", chunk_name.replace('\0', "")))
         .unwrap_or_else(|_| CString::new("=script").unwrap());
@@ -441,7 +440,7 @@ pub fn compile_native_disasm_annotated(
     include_asm: bool,
     include_ir_types: bool,
 ) -> Result<(BytecodeDumpOutput, Result<String, String>), BytecodeCompileError> {
-    crate::runtime::luau_flags();
+    mlua::Lua::init_flags();
 
     let vec_lib = c"Vector3";
     let vec_ctor = c"new";

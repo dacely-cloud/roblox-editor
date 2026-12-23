@@ -552,7 +552,6 @@ pub fn run() -> eframe::Result<()> {
     roblox_editor_core::load_trace::init();
     roblox_editor_core::crash::install();
     let _ = roblox_editor_engine::runtime::process_start();
-    roblox_editor_engine::runtime::luau_flags();
     roblox_editor_render::matpack::init_from_env();
     roblox_editor_core::roblox_editor_settings::init(std::env::var_os("ROBLOX_EDITOR_LAYOUT").is_some());
     if profile_capture.is_none() {

@@ -13007,34 +13007,6 @@ fn thread_arg(lua: &Lua, v: Option<Value>, func: &str, pos: usize) -> mlua::Resu
     }
 }
 
-/// Luau feature flags Roblox ships on.
-pub fn luau_flags() {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
-        for f in [
-            "LuauCompileReuseLocalRegs",
-            "LuauCompileReuseLowersLimit",
-            "LuauTableFindImprovement",
-            // (`if local` / `while local`: conditional bindings, released
-            // 2026-12-02, devforum.roblox.com/t/4918297)
-            "LuauExperimentalIfLocalSyntax",
-            "DebugLuauWhileLocalSyntax",
-            "LuauCompileTableBuiltinsCreateClear",
-            "LuauCompileTableFoldFix",
-            "LuauPcallErrorContinuationReentry",
-            "LuauSandboxFreezesVectorMetatable",
-            "LuauSkipDebugLocked",
-            // (coroutine.finally: REE require_alias_configs "coroutine keys:
-            // ... close,create,finally,isyieldable,...")
-            "LuauCoroutineFinally",
-        ] {
-            if Lua::set_fflag(f, true).is_err() {
-                eprintln!("Roblox editor: Luau flag {f} missing");
-            }
-        }
-    });
-}
-
 /// The server's Player whose device finished loading: Presence becomes
 /// Connected (Enum.PlayerPresence 1), once.
 pub fn set_player_connected(rt: &Runtime, player: Ref) {
@@ -13055,7 +13027,6 @@ impl Runtime {
     /// side's SharedTable registry and class access index.
     fn new_vm(shared: Option<actor_vm::Resources>) -> Result<Self, String> {
         domains::plugin_api::freeze();
-        luau_flags();
         let lua = Lua::new();
         let actor = shared.is_some();
         let (realm, access) = shared.unwrap_or_default();
@@ -20047,7 +20018,7 @@ fn collect_static_warnings(source: &str, out: &mut Vec<ScriptDiag>) {
 /// Luau's recovering parser, compiler-only errors (when parsing succeeds),
 /// and static deprecation warnings.
 pub fn check_diagnostics(source: &str, name: &str) -> Vec<ScriptDiag> {
-    luau_flags();
+    Lua::init_flags();
     let mut diags = Vec::new();
     unsafe {
         luau_parse_errors(

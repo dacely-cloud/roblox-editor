@@ -19,30 +19,43 @@ use crate::types::MaybeSend;
 pub use heap_dump::HeapDump;
 pub use require::{FsRequirer, NavigateError, Require};
 
-#[cfg(feature = "luau-jit")]
-pub(crate) fn init_jit_flags() {
-    // Roblox editor: scripts compile and run exactly as without the code
-    // generator (Roblox's flags, runtime::luau_flags): these experimental
-    // call-feedback / inliner flags would change every script's bytecode.
-    // Native code is generated for --!native modules only (state/raw.rs).
-    #[allow(unreachable_code)]
-    if true {
-        return;
-    }
-    static INIT: std::sync::Once = std::sync::Once::new();
-    INIT.call_once(|| {
-        // These process-global flags must be set before any VM or compiler uses them.
-        let _ = Lua::set_fflag("LuauCallFeedback", true);
-        let _ = Lua::set_fflag("LuauEmitCallFeedback", true);
-        let _ = Lua::set_fflag("LuauCIProto", true);
-        let _ = Lua::set_fflag("LuauPromoteProto", true);
-        let _ = Lua::set_fflag("LuauVirtualBcBuilder", true);
-    });
-}
-
 // Since Luau has some missing standard functions, we re-implement them here
 
 impl Lua {
+    /// Roblox editor: turns on the Luau feature flags Roblox ships on, once.
+    ///
+    /// The flags belong to the whole process and must not change while a script compiles, so every
+    /// VM and every compiler comes through here first. Only code that calls Luau without either
+    /// has to ask for it. The code generator's own experimental flags stay off, since they would
+    /// change every script's bytecode.
+    #[doc(hidden)]
+    pub fn init_flags() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            for f in [
+                "LuauCompileReuseLocalRegs",
+                "LuauCompileReuseLowersLimit",
+                "LuauTableFindImprovement",
+                // (`if local` / `while local`: conditional bindings, released
+                // 2026-12-02, devforum.roblox.com/t/4918297)
+                "LuauExperimentalIfLocalSyntax",
+                "DebugLuauWhileLocalSyntax",
+                "LuauCompileTableBuiltinsCreateClear",
+                "LuauCompileTableFoldFix",
+                "LuauPcallErrorContinuationReentry",
+                "LuauSandboxFreezesVectorMetatable",
+                "LuauSkipDebugLocked",
+                // (coroutine.finally: REE require_alias_configs "coroutine keys:
+                // ... close,create,finally,isyieldable,...")
+                "LuauCoroutineFinally",
+            ] {
+                if Lua::set_fflag(f, true).is_err() {
+                    eprintln!("Roblox editor: Luau flag {f} missing");
+                }
+            }
+        });
+    }
+
     /// Create a custom Luau `require` function using provided [`Require`] implementation to find
     /// and load modules.
     #[cfg(any(feature = "luau", doc))]
