@@ -95,6 +95,8 @@ local function mount_backpack(R, svc, core)
 	})
 	local bar = make("Frame", gui, {
 		Name = "Hotbar",
+		-- (its tooltips lie over the open inventory)
+		ZIndex = 2,
 		AnchorPoint = Vector2.new(0.5, 1),
 		Position = UDim2.new(0.5, 0, 1, -GAP),
 		BackgroundTransparency = 1,
