@@ -806,6 +806,7 @@ impl Game {
         let done = self.assets.poll();
         // (finished decodes, composites and mesh parses from the workers:
         // the parts waiting on them are redone)
+        self.textures.turns_waited(self.draw_cache.waits_since().into_iter().chain(self.vf_draw_cache.waits_since()).min());
         if self.textures.poll_decoded() | self.meshes.poll() {
             self.asset_gen += 1;
         }

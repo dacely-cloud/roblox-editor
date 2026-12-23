@@ -1019,6 +1019,7 @@ impl Game {
             return;
         };
         let (device, queue) = (rs.device.clone(), rs.queue.clone());
+        let skin_on_cpu = skins_on_cpu(renderer);
         let dir = doc_dir.as_deref();
         let use2022 = scene::use_2022_materials(&self.doc);
         if changes.full {
@@ -1170,8 +1171,8 @@ impl Game {
         // on `waiting` only); runs on the simulated clock (--fixed-dt
         // captures) resolve all.
         let budget = (!roblox_editor_core::sim_clock::on() && (!changes.full || playing))
-            .then(|| std::time::Duration::from_secs_f32(roblox_editor_core::mech::DRAW_SYNC_BUDGET_MS / 1000.0));
-        let (queued, waiting_turn) = draw_cache.queue(fresh, scene, cam_pos, budget.is_some());
+            .then(|| draw_cache.budget(roblox_editor_core::time::Instant::now()));
+        let (mut queued, waiting_turn) = draw_cache.queue(fresh, scene, cam_pos, budget.is_some(), textures.frame());
         draw_cache.follow(&waiting_turn, scene, renderer);
         redo("count: sd_queued", queued.len());
         drop(queue_scope);
@@ -1179,7 +1180,7 @@ impl Game {
         let started = roblox_editor_core::time::Instant::now();
         if roblox_editor_core::texture::frame_threads() > 1 {
             let doc = &self.doc;
-            textures.expect(queued.iter().filter_map(|(_, r)| scene.get(*r)).flat_map(|sp| {
+            textures.expect(queued.iter().filter_map(|t| scene.get(t.r)).flat_map(|sp| {
                 let maps = roblox_editor_render::scene::surface_maps(doc, sp.r).into_iter().flatten().flatten();
                 sp.texture_id
                     .clone()
@@ -1189,13 +1190,7 @@ impl Game {
                     .chain(roblox_editor_render::scene::surface_occlusion_map(doc, sp.r))
             }));
         }
-        let mut todo = queued.into_iter();
-        while let Some((pos, r)) = todo.next() {
-            if budget.is_some_and(|b| started.elapsed() >= b) {
-                let put_off: Vec<Ref> = std::iter::once((pos, r)).chain(todo).map(|(pos, r)| draw_cache.put_off(pos, r)).collect();
-                draw_cache.follow(&put_off, scene, renderer);
-                break;
-            }
+        while let Some(Turn { r, .. }) = queued.next(started.elapsed(), budget) {
             draw_cache.deferred_set.remove(&r);
             let Some(sp) = scene.get(r) else { continue };
             renderer.set_layer(r, sp.layer);
@@ -1321,19 +1316,10 @@ impl Game {
                                 }
                                 skin_base = Some((mesh_id.to_string(), base.clone()));
                                 recipe.base = Some(base.clone());
-                                if roblox_editor_render::skin::cpu_skinning() || !renderer.can_skin_gpu() {
-                                    if let Some((palette, scale, origin)) = roblox_editor_render::skin::pose(&self.doc, sp.r, &base) {
-                                        skin_pose = Some(Some((palette.clone(), scale, origin)));
-                                        let (p, n) = roblox_editor_render::skin::deform(&base, &palette, scale, origin);
-                                        let have = roblox_editor_render::skin::slot_of(sp.r, p.len());
-                                        let idx = renderer.set_mesh(&device, &queue, have, &p, &n, &base.uvs, &base.colors);
-                                        roblox_editor_render::skin::set_slot(sp.r, idx, p.len());
-                                        recipe.job((sp.r, 0), &base, mesh_id, true, idx);
-                                        d.custom_mesh = Some(idx);
-                                    }
-                                } else if let Some((palette, scale, origin)) = roblox_editor_render::skin::pose(&self.doc, sp.r, &base) {
+                                if let Some((palette, scale, origin)) = roblox_editor_render::skin::pose(&self.doc, sp.r, &base) {
                                     skin_pose = Some(Some((palette.clone(), scale, origin)));
-                                    // GPU skinning (skin_gpu.rs): only the palette goes up.
+                                    // (skin_gpu.rs: only the palette goes up, where the
+                                    // device can skin)
                                     let corners = base.positions.len();
                                     let have = roblox_editor_render::skin::slot_of(sp.r, corners);
                                     // Redone with the pose its slot already holds
@@ -1345,8 +1331,13 @@ impl Game {
                                             if have.is_none() {
                                                 roblox_editor_render::skin::same_pose(sp.r, 0, &base, &palette, scale, origin);
                                             }
-                                            let req = roblox_editor_render::skin_gpu::Request { key: mesh_id, base: &base, palette: &palette, scale, origin };
-                                            renderer.skin_mesh(&device, &queue, have, &req)
+                                            if skin_on_cpu {
+                                                let (p, n) = roblox_editor_render::skin::deform(&base, &palette, scale, origin);
+                                                renderer.set_mesh(&device, &queue, have, &p, &n, &base.uvs, &base.colors)
+                                            } else {
+                                                let req = roblox_editor_render::skin_gpu::Request { key: mesh_id, base: &base, palette: &palette, scale, origin };
+                                                renderer.skin_mesh(&device, &queue, have, &req)
+                                            }
                                         }
                                     };
                                     roblox_editor_render::skin::set_slot(sp.r, idx, corners);
@@ -1814,16 +1805,16 @@ impl Game {
                                 let tag = roblox_editor_render::skin::R15_CLOTHING_TAG;
                                 let corners = cb.positions.len();
                                 let have = roblox_editor_render::skin::slot_of_tag(sp.r, tag, corners);
-                                let idx = if roblox_editor_render::skin::cpu_skinning() {
-                                    let (p, n) = roblox_editor_render::skin::deform(&cb, palette, *scale, *origin);
-                                    renderer.set_mesh(&device, &queue, have, &p, &n, &cb.uvs, &cb.colors)
-                                } else {
-                                    match have {
-                                        Some(i) if roblox_editor_render::skin::same_pose(sp.r, tag, &cb, palette, *scale, *origin) => i,
-                                        _ => {
-                                            if have.is_none() {
-                                                roblox_editor_render::skin::same_pose(sp.r, tag, &cb, palette, *scale, *origin);
-                                            }
+                                let idx = match have {
+                                    Some(i) if roblox_editor_render::skin::same_pose(sp.r, tag, &cb, palette, *scale, *origin) => i,
+                                    _ => {
+                                        if have.is_none() {
+                                            roblox_editor_render::skin::same_pose(sp.r, tag, &cb, palette, *scale, *origin);
+                                        }
+                                        if skin_on_cpu {
+                                            let (p, n) = roblox_editor_render::skin::deform(&cb, palette, *scale, *origin);
+                                            renderer.set_mesh(&device, &queue, have, &p, &n, &cb.uvs, &cb.colors)
+                                        } else {
                                             let ckey = format!("r15cloth|{name}|{sid}");
                                             let req = roblox_editor_render::skin_gpu::Request { key: &ckey, base: &cb, palette, scale: *scale, origin: *origin };
                                             renderer.skin_mesh(&device, &queue, have, &req)
@@ -2016,7 +2007,7 @@ impl Game {
                     let index = match pose {
                         Some((palette, scale, origin)) => {
                             let have = roblox_editor_render::skin::slot_of_tag(sp.r, tag, corners);
-                            let idx = if roblox_editor_render::skin::cpu_skinning() {
+                            let idx = if skin_on_cpu {
                                 let (p, n) = roblox_editor_render::skin::deform(&db, palette, *scale, *origin);
                                 renderer.set_mesh(&device, &queue, have, &p, &n, &db.uvs, &[])
                             } else {
@@ -2295,7 +2286,7 @@ impl Game {
                             let corners = gm.base.positions.len();
                             let slot_key = gm.handle;
                             let have = roblox_editor_render::skin::slot_of(slot_key, corners);
-                            let mesh = if roblox_editor_render::skin::cpu_skinning() {
+                            let mesh = if skin_on_cpu {
                                 let (p, n) = roblox_editor_render::skin::deform(&gm.base, &palette, Vec3::ONE, Vec3::ZERO);
                                 renderer.set_mesh(&device, &queue, have, &p, &n, &gm.base.uvs, &[])
                             } else {
@@ -2752,6 +2743,8 @@ impl Game {
             all.extend(extra);
             renderer.set_item(r, all);
         }
+        let put_off: Vec<Ref> = queued.rest().map(|turn| draw_cache.put_off(turn)).collect();
+        draw_cache.follow(&put_off, scene, renderer);
         for r in refresh_skin_deps {
             scene.refresh_skin_deps(&self.doc, r);
         }
@@ -5397,6 +5390,92 @@ impl Game {
     }
 }
 
+/// A part waiting to be resolved: where it was, since which frame
+/// (`TextureCache::frame`), and whether it is not drawn yet, or not with
+/// all its mesh and textures.
+#[derive(Clone, Copy)]
+struct Turn {
+    pos: Vec3,
+    r: Ref,
+    since: u64,
+    unfinished: bool,
+}
+
+/// The order a frame's parts are resolved in: a third of the time each goes
+/// to the nearest, to the nearest unfinished ones, and to those that wait
+/// longest, and each of the three gets one part however long it takes. By
+/// distance alone, parts near the camera that change every frame (an
+/// animated creature) took the whole budget every frame, and what was still
+/// loading behind them never got its turn.
+struct Turns {
+    /// Nearest first.
+    list: Vec<Option<Turn>>,
+    /// Indices into `list`: all of it, the unfinished, and the longest
+    /// waiting first; each then nearest first.
+    orders: [Vec<u32>; 3],
+    /// How far each order has got.
+    at: [usize; 3],
+    spent: [std::time::Duration; 3],
+    /// The order whose part is being resolved, and since when.
+    now: Option<(usize, std::time::Duration)>,
+    given: usize,
+}
+
+impl Turns {
+    fn new(list: Vec<Turn>) -> Self {
+        let nearest: Vec<u32> = (0..list.len() as u32).collect();
+        let unfinished = nearest.iter().copied().filter(|&i| list[i as usize].unfinished).collect();
+        let mut oldest = nearest.clone();
+        oldest.sort_by_key(|&i| list[i as usize].since);
+        Self {
+            list: list.into_iter().map(Some).collect(),
+            orders: [nearest, unfinished, oldest],
+            at: [0; 3],
+            spent: Default::default(),
+            now: None,
+            given: 0,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.list.len()
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &Turn> {
+        self.list.iter().flatten()
+    }
+
+    /// The next part to resolve, `elapsed` into this frame's `budget`. None:
+    /// the budget is used up, or nothing is left.
+    fn next(&mut self, elapsed: std::time::Duration, budget: Option<std::time::Duration>) -> Option<Turn> {
+        if let Some((order, from)) = self.now.take() {
+            self.spent[order] += elapsed.saturating_sub(from);
+        }
+        if self.given >= self.orders.len() && budget.is_some_and(|b| elapsed >= b) {
+            return None;
+        }
+        // (the first three: one of each)
+        let mut turn_of = [0, 1, 2];
+        turn_of.sort_by_key(|&o| (self.given < 3 && o != self.given, self.spent[o]));
+        for order in turn_of {
+            while let Some(&i) = self.orders[order].get(self.at[order]) {
+                self.at[order] += 1;
+                if let Some(turn) = self.list[i as usize].take() {
+                    self.now = Some((order, elapsed));
+                    self.given += 1;
+                    return Some(turn);
+                }
+            }
+        }
+        None
+    }
+
+    /// What this frame did not get to.
+    fn rest(self) -> impl Iterator<Item = Turn> {
+        self.list.into_iter().flatten()
+    }
+}
+
 /// What the viewport last handed the renderer for each part.
 #[derive(Default)]
 pub struct DrawCache {
@@ -5406,10 +5485,13 @@ pub struct DrawCache {
     pub waiting: std::collections::HashSet<Ref>,
     /// Parts to resolve that earlier frames' budgets (`DRAW_SYNC_BUDGET_MS`)
     /// left, each with where it was when put off (what orders them nearest
-    /// the camera first). Entries not in `deferred_set` are stale (resolved
-    /// or removed since) and dropped as they come up.
-    deferred: Vec<(Vec3, Ref)>,
+    /// the camera first) and since when it waits. Entries not in
+    /// `deferred_set` are stale (resolved or removed since) and dropped as
+    /// they come up.
+    deferred: Vec<Turn>,
     deferred_set: std::collections::HashSet<Ref>,
+    /// When the last frame with a budget began to resolve parts.
+    budgeted_at: Option<roblox_editor_core::time::Instant>,
     /// Per part: (loaded mesh, textured, decals, clothed) for the self-test.
     flags: std::collections::HashMap<Ref, [u32; 4]>,
     /// Parts drawn as one instance a restyle can patch: the factor from the
@@ -5468,31 +5550,52 @@ impl DrawCache {
         self.skin.clear();
     }
 
-    /// This frame's parts to resolve, nearest the camera first: `fresh`
-    /// (changed, ready …) with, when `budgeted`, the nearest
-    /// `DRAW_SYNC_WINDOW` put off by earlier frames (all of them otherwise).
-    /// Choosing that window is linear in what is put off, so a streamed
-    /// map's ten thousand far parts waiting their turn no longer cost a
-    /// sort, a dedup and a layered-garment check each every frame. Also
-    /// the fresh parts that keep their place among those put off (to
-    /// `follow`).
-    fn queue(&mut self, fresh: Vec<Ref>, scene: &roblox_editor_render::scene::Scene, cam: Vec3, budgeted: bool) -> (Vec<(Vec3, Ref)>, Vec<Ref>) {
+    /// How long this frame may resolve parts: `DRAW_SYNC_BUDGET_MS`, more
+    /// where frames take long anyway.
+    fn budget(&mut self, now: roblox_editor_core::time::Instant) -> std::time::Duration {
+        use roblox_editor_core::mech::{DRAW_SYNC_BUDGET_MAX_MS, DRAW_SYNC_BUDGET_MS, DRAW_SYNC_BUDGET_SHARE};
+        let frame_ms = self.budgeted_at.replace(now).map_or(0.0, |last| now.duration_since(last).as_secs_f32() * 1000.0);
+        std::time::Duration::from_secs_f32((frame_ms * DRAW_SYNC_BUDGET_SHARE).clamp(DRAW_SYNC_BUDGET_MS, DRAW_SYNC_BUDGET_MAX_MS) / 1000.0)
+    }
+
+    /// Whether a part is not drawn yet, or waits for its mesh or textures.
+    fn unfinished(&self, r: Ref) -> bool {
+        !self.xf.contains_key(&r) || self.wait_ids.contains_key(&r)
+    }
+
+    /// Since which frame the part that waits longest for its turn waits.
+    pub(crate) fn waits_since(&self) -> Option<u64> {
+        self.deferred.iter().filter(|t| self.deferred_set.contains(&t.r)).map(|t| t.since).min()
+    }
+
+    /// The parts to resolve in `frame`: `fresh` (changed, ready …) with, when
+    /// `budgeted`, of those put off by earlier frames the nearest
+    /// `DRAW_SYNC_WINDOW`, and the `DRAW_SYNC_OLDEST` nearest unfinished and
+    /// longest waiting of the others (all of them otherwise). Choosing those
+    /// is linear in what is put off, so a streamed map's ten thousand far
+    /// parts waiting their turn no longer cost a sort, a dedup and a
+    /// layered-garment check each every frame. Also the fresh parts that keep
+    /// their place among those put off (to `follow`).
+    fn queue(&mut self, fresh: Vec<Ref>, scene: &roblox_editor_render::scene::Scene, cam: Vec3, budgeted: bool, frame: u64) -> (Turns, Vec<Ref>) {
+        use roblox_editor_core::mech::{DRAW_SYNC_OLDEST, DRAW_SYNC_WINDOW};
         // (stale entries go as they come up; all at once only when they
         // outnumber the live ones)
         if self.deferred.len() > 2 * self.deferred_set.len() + 1024 {
             let deferred_set = &self.deferred_set;
-            self.deferred.retain(|(_, r)| deferred_set.contains(r));
+            self.deferred.retain(|t| deferred_set.contains(&t.r));
         }
         let d2 = |p: &Vec3| if cam.is_finite() { p.distance_squared(cam) } else { 0.0 };
-        let window = roblox_editor_core::mech::DRAW_SYNC_WINDOW;
-        let take = if budgeted && self.deferred.len() > window {
-            self.deferred.select_nth_unstable_by(window, |a, b| d2(&a.0).total_cmp(&d2(&b.0)));
-            window
+        let taken = DRAW_SYNC_WINDOW + 2 * DRAW_SYNC_OLDEST;
+        let mut list = if budgeted && self.deferred.len() > taken {
+            self.deferred.select_nth_unstable_by(DRAW_SYNC_WINDOW, |a, b| d2(&a.pos).total_cmp(&d2(&b.pos)));
+            let others = &mut self.deferred[DRAW_SYNC_WINDOW..];
+            others.select_nth_unstable_by(DRAW_SYNC_OLDEST, |a, b| b.unfinished.cmp(&a.unfinished).then(d2(&a.pos).total_cmp(&d2(&b.pos))));
+            others[DRAW_SYNC_OLDEST..].select_nth_unstable_by_key(DRAW_SYNC_OLDEST, |t| t.since);
+            self.deferred.drain(..taken).collect()
         } else {
-            self.deferred.len()
+            std::mem::take(&mut self.deferred)
         };
-        let deferred_set = &self.deferred_set;
-        let mut queue: Vec<(Vec3, Ref)> = self.deferred.drain(..take).filter(|(_, r)| deferred_set.contains(r)).collect();
+        list.retain(|t| self.deferred_set.contains(&t.r));
         let mut seen = std::collections::HashSet::with_capacity(fresh.len());
         let mut waiting_turn = Vec::new();
         for r in fresh {
@@ -5505,17 +5608,17 @@ impl DrawCache {
                 continue;
             }
             let pos = scene.get(r).map_or(Vec3::splat(f32::INFINITY), |sp| sp.xf.pos);
-            queue.push((pos, r));
+            list.push(Turn { pos, r, since: frame, unfinished: self.unfinished(r) });
         }
-        queue.sort_by(|a, b| d2(&a.0).total_cmp(&d2(&b.0)));
-        (queue, waiting_turn)
+        list.sort_by(|a, b| d2(&a.pos).total_cmp(&d2(&b.pos)));
+        (Turns::new(list), waiting_turn)
     }
 
-    /// Puts `r` off to a later frame (where it is now: `pos`).
-    fn put_off(&mut self, pos: Vec3, r: Ref) -> Ref {
-        self.deferred_set.insert(r);
-        self.deferred.push((pos, r));
-        r
+    /// Puts a part off to a later frame.
+    fn put_off(&mut self, turn: Turn) -> Ref {
+        self.deferred_set.insert(turn.r);
+        self.deferred.push(turn);
+        turn.r
     }
 
     /// Remaps all cached part entries from `old_ref` to `new_ref` using
@@ -5561,9 +5664,9 @@ impl DrawCache {
         }
         let old_def = std::mem::take(&mut self.deferred);
         self.deferred.reserve(old_def.len());
-        for (pos, k) in old_def {
-            if let Some(&nk) = surviving.get(&k) {
-                self.deferred.push((pos, nk));
+        for turn in old_def {
+            if let Some(&r) = surviving.get(&turn.r) {
+                self.deferred.push(Turn { r, ..turn });
             }
         }
 
@@ -5646,6 +5749,12 @@ impl SkinRecipe {
     }
 }
 
+/// Whether skinned meshes are deformed here rather than by the GPU: asked
+/// for, or a device without compute shaders (WebGL2).
+fn skins_on_cpu(renderer: &roblox_editor_render::render::Renderer) -> bool {
+    roblox_editor_render::skin::cpu_skinning() || !renderer.can_skin_gpu()
+}
+
 /// Poses a part's skinned copies again (`recipe`, as its last resolve made
 /// them) in the mesh slots its draws use. False when the part has to be
 /// resolved again instead: no record, its pose appeared or went, a garment
@@ -5660,11 +5769,7 @@ fn repose(
 ) -> bool {
     use roblox_editor_render::skin;
     let Some(recipe) = recipe else { return false };
-    // (a device without compute skinning draws the mesh skinned on the CPU
-    // and its other copies as `sync_draws_of` picks: resolved again there)
-    if !skin::cpu_skinning() && !renderer.can_skin_gpu() {
-        return false;
-    }
+    let on_cpu = skins_on_cpu(renderer);
     let pose = recipe.base.as_ref().and_then(|b| skin::pose(doc, r, b));
     // (drawn at rest, or skinned, last time: the other now is a new draw)
     let skinned_main = recipe.jobs.iter().any(|j| j.slot == (r, 0) && j.garment.is_none());
@@ -5693,12 +5798,12 @@ fn repose(
             return false;
         }
         // (the slots whose resolve records the pose it skinned with: the
-        // mesh and its R15 clothing, GPU skinned)
-        let recorded = !skin::cpu_skinning() && job.garment.is_none() && (tag == 0 || tag == skin::R15_CLOTHING_TAG);
+        // mesh and its R15 clothing)
+        let recorded = job.garment.is_none() && (tag == 0 || tag == skin::R15_CLOTHING_TAG);
         if recorded && skin::same_pose(part, tag, &job.base, palette, scale, origin) {
             continue;
         }
-        let idx = if skin::cpu_skinning() {
+        let idx = if on_cpu {
             let (p, n) = skin::deform(&job.base, palette, scale, origin);
             let colors: &[glam::Vec4] = if job.colors { &job.base.colors } else { &[] };
             renderer.set_mesh(device, queue, have, &p, &n, &job.base.uvs, colors)
@@ -6863,6 +6968,66 @@ fn surface_occlusion_rides_in_the_mask_green() {
     assert_eq!(surface_inputs(None, None, None).len(), 4);
     let ids = surface_inputs(Some([Some("n".into()), None, None]), None, Some("o".into()));
     assert_eq!(ids, vec![Some("n".into()), None, None, None, Some("o".into())]);
+}
+
+#[cfg(test)]
+mod draw_turn_tests {
+    use super::*;
+    use roblox_editor_core::mech::DRAW_SYNC_WINDOW;
+    use std::time::Duration;
+
+    /// Parts near the camera that change every frame and need more than the
+    /// whole budget must not keep the others from being resolved, however
+    /// many wait: every one gets its turn within as many frames.
+    #[test]
+    fn parts_that_never_rest_do_not_starve_the_rest() {
+        let scene = roblox_editor_render::scene::Scene::default();
+        let part = Duration::from_millis(5);
+        for (loading, loads) in [(40, true), (40, false), (3 * DRAW_SYNC_WINDOW, true), (3 * DRAW_SYNC_WINDOW, false)] {
+            let mut cache = DrawCache::default();
+            let busy: Vec<Ref> = (0..DRAW_SYNC_WINDOW + 8).map(|_| Ref::new()).collect();
+            let mut left: std::collections::HashSet<Ref> = (0..loading).map(|_| Ref::new()).collect();
+            for (i, &r) in left.iter().enumerate() {
+                cache.put_off(Turn { pos: Vec3::X * (100.0 + i as f32), r, since: 0, unfinished: loads });
+            }
+            let mut frames = 0;
+            while !left.is_empty() {
+                frames += 1;
+                assert!(frames <= loading, "{} of {loading} still wait after {frames} frames", left.len());
+                for &r in &busy {
+                    if !cache.deferred_set.contains(&r) {
+                        cache.put_off(Turn { pos: Vec3::X, r, since: frames as u64, unfinished: false });
+                    }
+                }
+                let (mut turns, _) = cache.queue(Vec::new(), &scene, Vec3::ZERO, true, frames as u64);
+                let (mut elapsed, mut near) = (Duration::ZERO, 0);
+                while let Some(turn) = turns.next(elapsed, Some(Duration::from_millis(4))) {
+                    elapsed += part;
+                    cache.deferred_set.remove(&turn.r);
+                    left.remove(&turn.r);
+                    near += usize::from(turn.pos == Vec3::X);
+                }
+                assert!(near >= 1, "the nearest go on too");
+                for turn in turns.rest() {
+                    cache.put_off(turn);
+                }
+            }
+        }
+    }
+
+    /// Without a budget everything is resolved in the frame, each part once.
+    #[test]
+    fn every_part_has_one_turn() {
+        let list: Vec<Turn> = (0..50u64).map(|i| Turn { pos: Vec3::X * i as f32, r: Ref::new(), since: i * 7 % 50, unfinished: i % 3 == 0 }).collect();
+        let all: std::collections::HashSet<Ref> = list.iter().map(|t| t.r).collect();
+        let (mut turns, mut elapsed, mut got) = (Turns::new(list), Duration::ZERO, Vec::new());
+        while let Some(turn) = turns.next(elapsed, None) {
+            elapsed += Duration::from_millis(1);
+            got.push(turn.r);
+        }
+        assert_eq!(got.len(), all.len());
+        assert_eq!(got.into_iter().collect::<std::collections::HashSet<_>>(), all);
+    }
 }
 
 #[cfg(test)]
