@@ -586,7 +586,7 @@ mod tests {
         layout.cells.list[c].building = true;
         let snapshot = build(item.cell, layout.cells.list[c].gen, vec![r], vec![]);
         // Same bounds, different key/visibility while the worker is busy.
-        super::super::update_item_slots(r, &mut item, &mut layout, &mut pending, false, true, true);
+        super::super::update_item_slots(r, &mut item, &mut layout, &mut pending, false, true, true, std::time::Instant::now());
         assert_ne!(snapshot.gen, layout.cells.list[c].gen);
         assert_eq!(layout.cells.list[c].pending, 1);
         assert!(pending.contains(&r));

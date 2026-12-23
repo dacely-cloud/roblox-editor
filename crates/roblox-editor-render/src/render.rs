@@ -5714,6 +5714,9 @@ pub struct Renderer {
     occlusion: crate::occlusion::OcclusionBuffer,
     /// Last quiet-part scan (rate-limited).
     last_quiet_scan: Instant,
+    /// When the items of this frame moved: read once, not for every one (in a
+    /// browser the clock is a call out of the player).
+    moved_at: Option<Instant>,
     pub stats: RenderStats,
     line_buf: wgpu::Buffer,
     line_cap: usize,
@@ -6776,6 +6779,7 @@ impl Renderer {
             st: StaticLayout::default(),
             occlusion: crate::occlusion::OcclusionBuffer::new(),
             last_quiet_scan: Instant::now(),
+            moved_at: None,
             stats: RenderStats::default(),
             water_clock: Default::default(),
             line_buf: Self::make_buf(
@@ -13358,8 +13362,10 @@ impl Renderer {
             per_frame,
             dyn_occluders,
             dynamic_caster_dirty,
+            moved_at,
             ..
         } = self;
+        let now = *moved_at.get_or_insert_with(roblox_editor_core::sim_clock::scenery_now);
         let push_caster_spheres = |dst: &mut Vec<(Vec3, f32)>, list: &[PartDraw]| {
             for d in list {
                 if d.cast_shadow && shows(d) && pass_of(d).is_some() {
@@ -13382,7 +13388,7 @@ impl Renderer {
                 draws,
                 bias,
                 state: ItemState::Pending,
-                moved: roblox_editor_core::sim_clock::scenery_now(),
+                moved: now,
                 cell: NO_CELL,
             });
             // (its cell settles from its first waiting part: a game that
@@ -13405,7 +13411,7 @@ impl Renderer {
             push_caster_spheres(dynamic_caster_dirty, &draws);
         }
         item.draws = draws;
-        update_item_slots(r, item, st, per_frame, same_place, same_bounds, static_ok);
+        update_item_slots(r, item, st, per_frame, same_place, same_bounds, static_ok, now);
         if matches!(item.state, ItemState::Static(_)) || !has_dyn_occ {
             dyn_occluders.remove(&r);
         } else {
@@ -13449,7 +13455,8 @@ impl Renderer {
             same_place &= !moved_draw;
             draw.xf = xf;
         }
-        update_item_slots(r, item, &mut self.st, &mut self.per_frame, same_place, same_place, true);
+        let now = *self.moved_at.get_or_insert_with(roblox_editor_core::sim_clock::scenery_now);
+        update_item_slots(r, item, &mut self.st, &mut self.per_frame, same_place, same_place, true, now);
         if !matches!(item.state, ItemState::Static(_))
             && item.draws.iter().any(|d| {
                 shows(d)
@@ -13468,6 +13475,7 @@ impl Renderer {
     /// cell's next build batches them again (a part moved once by a script,
     /// or whose mesh finished loading, is not per-frame for the session).
     fn requeue_quiet(&mut self) {
+        self.moved_at = None;
         if self.last_quiet_scan.elapsed().as_secs_f32() < 1.0 {
             return;
         }
@@ -13830,6 +13838,7 @@ fn update_item_slots(
     same_place: bool,
     same_bounds: bool,
     static_ok: bool,
+    now: Instant,
 ) {
     match &item.state {
         ItemState::Static(slots) if same_place && static_ok => {
@@ -13869,7 +13878,7 @@ fn update_item_slots(
         _ => {}
     }
     if !same_bounds {
-        item.moved = roblox_editor_core::sim_clock::scenery_now();
+        item.moved = now;
     }
 }
 
