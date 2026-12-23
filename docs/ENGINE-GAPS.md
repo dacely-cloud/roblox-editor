@@ -699,4 +699,10 @@ Offline data stores (`data_local.rs`, `data_journal.rs`): the preview and the
 Nexa player keep them for the life of the process, shared by every Actor's VM
 and by a new Play after Stop. They have the live stores' request budgets, one
 version for each key and UTC hour, `AllScopes`, and `UpdateAsync` callbacks that
-must not yield. `MemoryStoreService` is separate for each Actor's VM.
+must not yield. `MemoryStoreService` and its request
+budget are shared and kept the same way.
+
+`Workspace.NextGenerationPhysicsSolver`: Roblox's next generation solver is not
+here. A place that sets Enabled keeps the setting, plays with the existing
+solver and says so once in Output. `ROBLOX_EDITOR_SOLVER=studio-nextgen` starts
+an unfinished one without contacts and joints: parts fall through the floor.
