@@ -748,7 +748,7 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
         }
         {
             let _s = roblox_editor_core::bench::scope("dstep_players_chat");
-            players_chat::step(lua, dt)?;
+            players_chat::step(lua)?;
         }
         {
             let _s = roblox_editor_core::bench::scope("dstep_assets_cloud");

@@ -406,14 +406,10 @@ mod tests {
             .expect("PlayView publishes initial UserGameSettings");
         assert!(!initial.inverted);
 
-        // Open the menu directly onto the Settings page with the open tween
-        // complete so the controls are on-screen and interactive.
+        // The menu slides in by real time, though no game step runs meanwhile.
         game.toggle_game_menu();
-        {
-            let m = &mut game.play.as_mut().unwrap().game.menu;
-            m.page = MenuPage::Settings;
-            m.changed_at = None;
-        }
+        game.play.as_mut().unwrap().game.menu.page = MenuPage::Settings;
+        std::thread::sleep(std::time::Duration::from_millis(600));
         draw_menu(&mut game, &ctx, time, None);
 
         let view = game.play.as_ref().unwrap().game.menu.rects["page"];

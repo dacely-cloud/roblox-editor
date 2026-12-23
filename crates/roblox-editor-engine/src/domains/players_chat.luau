@@ -1742,9 +1742,9 @@ local client_ready = false
 local expchat_target_synced = false
 local last_tabs_enabled = false
 local last_local_team = nil
-local function client_setup(dt)
+local function client_setup()
 	local ui = ensure_ui()
-	if ui then ui.step(dt) end
+	if ui then ui.step() end
 	if not tcs_enabled() then
 		return ui ~= nil or svc.Players.LocalPlayer == nil
 	end
@@ -1959,7 +1959,7 @@ function __rs_character_appearance_loaded(player, character)
 	end
 end
 
-function __rs_pc_step(dt)
+function __rs_pc_step()
 	local s = side()
 	if s ~= "Client" then
 		server_setup()
@@ -1967,7 +1967,7 @@ function __rs_pc_step(dt)
 		return false
 	end
 	if s == "Client" then
-		return client_setup(dt)
+		return client_setup()
 	end
 	return false
 end

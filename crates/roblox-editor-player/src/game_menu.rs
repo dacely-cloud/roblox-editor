@@ -274,7 +274,7 @@ hub:ToggleVisibility()"#,
                 return;
             }
         }
-        let now = self.menu_clock();
+        let now = Self::menu_clock();
         if let Some(s) = self.play.as_mut().filter(|s| s.mode == RunMode::Play && !s.game.chat_open) {
             let g = &mut s.game;
             if g.menu_open {
@@ -450,14 +450,17 @@ hub:ToggleVisibility()"#,
         }
     }
 
-    fn menu_clock(&self) -> f64 {
-        self.play.as_ref().map(|s| s.time).unwrap_or(0.0)
+    /// Real seconds. The game's own time advances by `mech::MAX_FRAME_DT` a
+    /// frame at most, so at a frame a second the menu would slide in, and
+    /// refuse clicks, for many seconds.
+    fn menu_clock() -> f64 {
+        roblox_editor_core::sim_clock::epoch_secs()
     }
 
     /// The menu over the game view, sliding in and out.
     pub(crate) fn game_menu(&mut self, ui: &mut egui::Ui, rect: Rect) {
         self.inspect_menu(ui, rect);
-        let now = self.menu_clock();
+        let now = Self::menu_clock();
         let Some((open, changed)) = self
             .play
             .as_ref()
@@ -547,7 +550,7 @@ hub:ToggleVisibility()"#,
     }
 
     fn menu_apply(&mut self, ctx: &egui::Context, asked: Asked, rects: HashMap<&'static str, Rect>) {
-        let now = self.menu_clock();
+        let now = Self::menu_clock();
         if let Some(on) = asked.fullscreen {
             if on != self.fullscreen {
                 self.fullscreen = on;

@@ -2399,7 +2399,7 @@ fn is_chat_relevant_ref(d: &Document, r: Ref) -> bool {
     true
 }
 
-pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
+pub fn step(lua: &Lua) -> mlua::Result<()> {
     // No chat session in the edit DataModel (the plugin host's VM): the
     // channels, commands and TextSources are made by Play.
     if world(lua).map_or(true, |w| w.mode == RunMode::Edit) {
@@ -2490,7 +2490,7 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
         }
     };
     if let Some(f) = f {
-        match f.call::<Value>(dt) {
+        match f.call::<Value>(()) {
             Ok(v) => {
                 let wants_tick = matches!(v, Value::Boolean(true));
                 if let Some(mut st) = lua.app_data_mut::<PlayersChatStep>() {
@@ -3180,14 +3180,16 @@ mod removed_player_tests {
         w.input.view_size = [1024.0, 768.0];
         rt.enter(w);
         rt.bind_globals().unwrap();
-        // Activate chat via SetCore("ChatActive", true) and step until fully faded in.
+        // Activate chat via SetCore("ChatActive", true). The 0.1 s fade runs on
+        // real time: one slow frame completes it, though the game steps by less.
+        rt.step(1.0 / 30.0);
         rt.lua
             .load(r#"__rs_pc_set_core("ChatActive", true)"#)
             .exec()
             .unwrap();
-        for _ in 0..20 {
-            rt.step(1.0 / 30.0);
-        }
+        rt.step(1.0 / 30.0);
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        rt.step(1.0 / 30.0);
         let read_bg_t = |rt: &Runtime| -> f64 {
             crate::runtime::security::with_main_identity(&rt.lua, crate::runtime::security::CORE, || {
                 rt.lua
