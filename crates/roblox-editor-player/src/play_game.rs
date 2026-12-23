@@ -11,6 +11,7 @@ use egui::{Color32, Rect};
 use super::guest_character::{ClickEvent, Request, Transport};
 use super::*;
 use roblox_editor_engine::audio::Audio;
+use roblox_editor_engine::gui::CoreRequest;
 use roblox_editor_engine::runtime::ext::SoundCmd;
 use roblox_editor_render::scene::vec3_of;
 
@@ -4496,27 +4497,22 @@ impl Game {
                 }
             }
         }
-        // Handle fallback TopBar Pause Menu / Emotes requests from players_chat_ui.luau
-        let (want_pause_menu, want_emotes) = {
-            let mut sh = roblox_editor_engine::gui::share();
-            (
-                std::mem::take(&mut sh.toggle_pause_menu_req),
-                std::mem::take(&mut sh.toggle_emotes_req),
-            )
-        };
-        if want_pause_menu {
-            if self.gui.focus.is_some() {
-                self.gui.focus = None;
-                let mut sh = roblox_editor_engine::gui::share();
-                sh.focus = None;
+        // What the player asked for in the fallback top bar (players_chat_ui.luau).
+        let requests = std::mem::take(&mut roblox_editor_engine::gui::share().core_requests);
+        for request in requests {
+            match request {
+                CoreRequest::Menu => {
+                    if self.gui.focus.take().is_some() {
+                        roblox_editor_engine::gui::share().focus = None;
+                    }
+                    if let Some(s) = self.play.as_mut() {
+                        s.game.chat_open = false;
+                    }
+                    self.android_back();
+                }
+                CoreRequest::Emotes if self.show_core_gui => crate::emote_wheel::toggle(),
+                CoreRequest::Emotes => {}
             }
-            if let Some(s) = self.play.as_mut() {
-                s.game.chat_open = false;
-            }
-            self.android_back();
-        }
-        if want_emotes && self.show_core_gui {
-            crate::emote_wheel::toggle();
         }
         if !core_scripts && self.show_core_gui {
             self.performance_stats(ui, rect);

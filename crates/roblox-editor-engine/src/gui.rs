@@ -54,6 +54,8 @@ mod canvas_gpu;
 mod adorn;
 #[path = "gui_textbox.rs"]
 pub mod textbox;
+#[path = "gui_link.rs"]
+pub mod link;
 
 /// Where a GuiObject ended up (the values scripts read as AbsolutePosition /
 /// AbsoluteSize / AbsoluteRotation), plus its text's size (TextBounds).
@@ -162,12 +164,23 @@ pub(crate) fn fallback_topbar_inset(width: f32, chat: bool) -> crate::ltypes::LR
 }
 
 /// Control point published from Luau `Path2D:SetControlPoints` for GUI rendering.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Path2DPointData {
     /// `[x_scale, x_offset, y_scale, y_offset]`
     pub pos: [f32; 4],
     pub left: [f32; 4],
     pub right: [f32; 4],
+}
+
+/// A TextBox gained or lost the keyboard: (box, gained, enter pressed, the
+/// mouse button and GUI position that caused it).
+pub type FocusEvent = (Ref, bool, bool, Option<(u8, f32, f32)>);
+
+/// A part of the core UI the player draws itself, asked for from the top bar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum CoreRequest {
+    Menu,
+    Emotes,
 }
 
 #[derive(Default)]
@@ -179,7 +192,7 @@ pub struct GuiShare {
     /// The player's clicks / Enter / Esc changing focus, for the scripts to
     /// fire Focused / FocusLost in Studio's order: (box, gained, enter
     /// pressed, the mouse button and GUI position that caused it).
-    pub focus_events: Vec<(Ref, bool, bool, Option<(u8, f32, f32)>)>,
+    pub focus_events: Vec<FocusEvent>,
     /// Live 1-based CursorPosition / SelectionStart mirrored between UI and Luau.
     pub tb_cursor: HashMap<Ref, i32>,
     pub tb_sel: HashMap<Ref, i32>,
@@ -234,6 +247,9 @@ pub struct GuiShare {
     pub styled_doc_alias: rustc_hash::FxHashMap<u64, u64>,
     /// Bumped whenever `styled_by_doc` or `styled_doc_alias` changes so cached ScreenGuis re-walk.
     pub styled_rev: u64,
+    /// The nodes of `styled_by_doc` written since `link` last sent them;
+    /// None where the viewport reads this very share.
+    pub styled_changes: Option<HashSet<(u64, Ref)>>,
     pub adorn_hot: bool,
     /// ... and it is a Handles / ArcHandles: the press is processed
     /// (UserInputService gameProcessed, no PluginMouse Button1Down: Studio,
@@ -252,10 +268,8 @@ pub struct GuiShare {
     pub microprofiler_req: Option<bool>,
     /// Client `UserGameSettings.SavedQualityLevel` (0 = Automatic, 1..=10 = Manual).
     pub saved_quality: Option<u8>,
-    /// Fallback TopBar Roblox logo clicked: toggle the in-game pause menu.
-    pub toggle_pause_menu_req: bool,
-    /// Fallback TopBar Emotes item clicked: toggle the emote wheel.
-    pub toggle_emotes_req: bool,
+    /// What the player asked for in the fallback top bar and the player draws.
+    pub core_requests: Vec<CoreRequest>,
     /// Emote error toast message (e.g. "You can't use Emotes right now.").
     pub emote_notice: Option<String>,
 }
@@ -263,7 +277,7 @@ pub struct GuiShare {
 /// What the inspect menu shows: "<name>'s Avatar", the Robux total of
 /// what's for sale, and the worn items (name, price or None off sale);
 /// `loading` until the lookups come back.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct InspectView {
     pub title: String,
     pub robux: i64,
@@ -307,6 +321,7 @@ impl Drop for ShareChannel {
 pub type StyledPropMap = rustc_hash::FxHashMap<Ref, StyledNode>;
 
 #[derive(Clone, Default)]
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 pub struct StyledNode {
     values: rustc_hash::FxHashMap<rbx_dom_weak::Ustr, Variant>,
     // Detached UI components participate in layout and paint, not in the
@@ -475,14 +490,23 @@ pub(crate) fn update_styled_props(
     dels: &[(Ref, Option<rbx_dom_weak::Ustr>)],
     modifiers: Vec<(Ref, Vec<(Ref, rbx_dom_weak::Instance)>)>,
 ) {
-    use std::sync::atomic::Ordering;
     if sets.is_empty() && dels.is_empty() && modifiers.is_empty() {
         return;
     }
-    let ch = (SHARE_CHANNEL.with(|c| c.get()) as usize).min(2);
     let mut sh = share();
-    let entry = sh.styled_by_doc.entry(doc_id).or_default();
-    let map = Arc::make_mut(entry);
+    if let Some(mut changed) = sh.styled_changes.take() {
+        changed.extend(dels.iter().map(|d| (doc_id, d.0)));
+        changed.extend(sets.iter().map(|s| (doc_id, s.0)));
+        for (host, components) in &modifiers {
+            changed.insert((doc_id, *host));
+            changed.extend(components.iter().map(|c| (doc_id, c.0)));
+            // (those it had until now, too)
+            let had = sh.styled_by_doc.get(&doc_id).and_then(|m| m.get(host)).map_or(&[][..], |n| &n.modifiers);
+            changed.extend(had.iter().map(|c| (doc_id, *c)));
+        }
+        sh.styled_changes = Some(changed);
+    }
+    let map = Arc::make_mut(sh.styled_by_doc.entry(doc_id).or_default());
     for &(r, key) in dels {
         if let Some(m) = map.get_mut(&r) {
             // (all its values, or one; its components stay with their host)
@@ -523,13 +547,17 @@ pub(crate) fn update_styled_props(
             map.entry(host).or_default().modifiers = refs;
         }
     }
-    let doc_has = !map.is_empty();
-    let doc_snap = if doc_has {
-        sh.styled_by_doc.get(&doc_id).cloned()
-    } else {
+    styled_changed(sh, doc_id);
+}
+
+/// `doc_id`'s styled nodes were just written: a new revision for the readers.
+fn styled_changed(mut sh: std::sync::MutexGuard<'_, GuiShare>, doc_id: u64) {
+    use std::sync::atomic::Ordering;
+    let ch = (SHARE_CHANNEL.with(|c| c.get()) as usize).min(2);
+    let doc_snap = sh.styled_by_doc.get(&doc_id).filter(|m| !m.is_empty()).cloned();
+    if doc_snap.is_none() {
         sh.styled_by_doc.remove(&doc_id);
-        None
-    };
+    }
     sh.styled_rev = sh.styled_rev.wrapping_add(1).max(1);
     let has = !sh.styled_by_doc.is_empty();
     let rev = sh.styled_rev;
@@ -543,6 +571,51 @@ pub(crate) fn update_styled_props(
             *slot = next;
         }
     });
+}
+
+/// The styled nodes written since the last call (`GuiShare::styled_changes`).
+fn take_styled() -> Vec<(u64, Ref, Option<StyledNode>)> {
+    let mut sh = share();
+    let changed = match &mut sh.styled_changes {
+        Some(changed) if !changed.is_empty() => std::mem::take(changed),
+        _ => return Vec::new(),
+    };
+    changed.into_iter().map(|(doc, r)| (doc, r, sh.styled_by_doc.get(&doc).and_then(|m| m.get(&r)).cloned())).collect()
+}
+
+/// Nodes another memory's `take_styled` gave.
+fn put_styled(mut nodes: Vec<(u64, Ref, Option<StyledNode>)>) {
+    nodes.sort_unstable_by_key(|n| n.0);
+    for of_doc in nodes.chunk_by_mut(|a, b| a.0 == b.0) {
+        let doc_id = of_doc[0].0;
+        let mut sh = share();
+        let map = Arc::make_mut(sh.styled_by_doc.entry(doc_id).or_default());
+        for (_, r, node) in of_doc {
+            match node.take() {
+                Some(node) => map.insert(*r, node),
+                None => map.remove(r),
+            };
+        }
+        styled_changed(sh, doc_id);
+    }
+}
+
+/// Before a playtest: what scripts published for the last one's objects.
+fn forget_published() {
+    let docs: Vec<u64> = share().styled_by_doc.keys().copied().collect();
+    for doc in docs {
+        clear_styled_doc(doc);
+    }
+    let mut sh = share();
+    sh.pages.clear();
+    sh.pages_rev = sh.pages_rev.wrapping_add(1);
+    sh.path2d.clear();
+    sh.path2d_rev = sh.path2d_rev.wrapping_add(1);
+    sh.custom_sorts.clear();
+    sh.custom_sorts_rev = sh.custom_sorts_rev.wrapping_add(1);
+    sh.hovered.clear();
+    (sh.pressed, sh.inspect, sh.core_menu_open, sh.selection_visible) = (None, None, false, false);
+    (sh.ui_nav_toggle_disabled, sh.saved_quality) = (false, None);
 }
 
 fn variant_matches_default(own: &Variant, def: &Variant) -> bool {

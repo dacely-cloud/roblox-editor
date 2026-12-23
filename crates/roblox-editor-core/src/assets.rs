@@ -271,11 +271,36 @@ fn path_map(cache: &PathMap, file: &Path) -> Option<Arc<HashMap<u64, PathBuf>>> 
 /// FBX models), under `rbxtemp://roblox-editor/...` ids.
 static GENERATED: Mutex<Option<HashMap<String, Arc<Vec<u8>>>>> = Mutex::new(None);
 
-pub fn register_generated(id: &str, bytes: Vec<u8>) {
+/// Ids registered since the last `take_published`; None: nobody asked.
+static PUBLISHED: Mutex<Option<Vec<String>>> = Mutex::new(None);
+
+pub fn register_generated(id: &str, bytes: impl Into<Arc<Vec<u8>>>) {
     if let Ok(mut g) = GENERATED.lock() {
-        g.get_or_insert_with(HashMap::new)
-            .insert(id.to_string(), Arc::new(bytes));
+        g.get_or_insert_with(HashMap::new).insert(id.to_string(), bytes.into());
     }
+    // A solid model's mesh comes from its own properties on either side.
+    if !id.starts_with("rbxtemp://roblox-editor/union/") {
+        if let Some(ids) = PUBLISHED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            ids.push(id.to_string());
+        }
+    }
+}
+
+/// From now on `take_published` tells what this memory generates, for a
+/// renderer that has a memory of its own.
+pub fn publish_generated() {
+    *PUBLISHED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Vec::new());
+}
+
+/// The content generated since the last call, each id once.
+pub fn take_published() -> Vec<(String, Arc<Vec<u8>>)> {
+    let mut ids = match PUBLISHED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        Some(ids) if !ids.is_empty() => std::mem::take(ids),
+        _ => return Vec::new(),
+    };
+    ids.sort_unstable();
+    ids.dedup();
+    ids.into_iter().filter_map(|id| generated(&id).map(|bytes| (id, bytes))).collect()
 }
 
 /// Release content whose owning Play DataModel has ended.
