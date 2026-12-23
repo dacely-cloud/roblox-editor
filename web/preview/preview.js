@@ -401,6 +401,19 @@ function graphicsBlocked() {
   return blocked;
 }
 
+// Until somebody looks at the page.
+function inSight() {
+  return new Promise(resolve => {
+    const look = () => {
+      if (document.hidden) return;
+      document.removeEventListener('visibilitychange', look);
+      resolve();
+    };
+    document.addEventListener('visibilitychange', look);
+    look();
+  });
+}
+
 // Runs `open` again for as long as a browser takes to bring its GPU process back.
 // Until then it refuses every new canvas.
 async function afterGpuRestart(open) {
@@ -577,6 +590,9 @@ async function boot(origin, isolated) {
       const focused = document.hasFocus() && document.activeElement !== document.body;
       const turn = ++tries;
       giveBack();
+      // A phone takes the GPU from a page nobody sees, and would take the next one too.
+      await inSight();
+      if (turn !== tries) return player;
       try {
         const next = await afterGpuRestart(inPage);
         if (turn !== tries) {
@@ -605,8 +621,9 @@ async function boot(origin, isolated) {
       // A game that ends again within STEADY_MS of each start gets the message
       // instead of a fourth try. The start itself does not count: a slow phone
       // may need a minute for it, and would go on for ever.
+      // Nor does an end while nobody looked: that was the phone, not the game.
       const now = performance.now();
-      given.losses = given.since && now - given.since >= STEADY_MS ? 1 : given.losses + 1;
+      if (!document.hidden) given.losses = given.since && now - given.since >= STEADY_MS ? 1 : given.losses + 1;
       given.since = 0;
       if (failed || !player) return giveUp();
       if (given.losses > 3) {
@@ -619,8 +636,11 @@ async function boot(origin, isolated) {
       const attempt = reopen();
       player = attempt;
       // The host takes 12 s without a frame for a dead player, and loading again may take longer.
-      const until = now + REOPENING_MS;
-      const alive = setInterval(() => { if (performance.now() < until) options.on.frame(); }, 2000);
+      let until = now + REOPENING_MS;
+      const alive = setInterval(() => {
+        if (document.hidden) until = performance.now() + REOPENING_MS;
+        if (performance.now() < until) options.on.frame();
+      }, 2000);
       try {
         const next = await attempt;
         if (failed) giveBack();
@@ -720,7 +740,9 @@ async function boot(origin, isolated) {
     status.textContent = 'Waiting for a place or model…';
     if (!failed) post({channel, type: 'ready', renderer: desktop ? player.renderer : undefined, frames: true, assetUpdates: true, assetReplies: true, output: true, mute: true, quality: true, control: true, packageBytes: PACKAGE_BYTES});
   } catch {
-    fail('Could not start the preview. Check WebGPU or WebGL2 support.');
+    fail(graphicsBlocked()
+      ? 'Your browser still pauses 3D graphics after the GPU crashed. Wait two minutes, then retry.'
+      : 'Could not start the preview. Check WebGPU or WebGL2 support.');
   }
 }
 // A page that supplies the runtime itself names its key (isolated.js).

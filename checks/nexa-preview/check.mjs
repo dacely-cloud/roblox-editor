@@ -245,7 +245,7 @@ async function verify(browser, host, origin, layout, size) {
     return;
   }
   const renderer = await expect('ready');
-  const player = workers.find(({targetInfo}) => targetInfo.title === 'preview-player');
+  let player = workers.find(({targetInfo}) => targetInfo.title === 'preview-player');
   assert.equal(!player, inFrame, 'The player runs on the wrong thread');
   console.log('Player thread:', player ? 'worker' : 'page');
   if (hardware) {
@@ -356,6 +356,24 @@ async function verify(browser, host, origin, layout, size) {
     await command('play', 'playing');
     for (let i = 0; i < 40 && !await evaluate('window.framesRendered'); i++) await pause(250);
     assert.ok(await evaluate('window.framesRendered'), 'Expected a viewport report before losing the device');
+    // Taken while nobody looks, as phones do: the place waits for the user, and that is no fault of the game.
+    if (lossBackend !== 'process') {
+      const look = hidden => beside()(`Object.defineProperty(document, 'hidden', {configurable: true, value: ${hidden}});
+        document.dispatchEvent(new Event('visibilitychange'))`);
+      for (let turn = 0; turn < 2; turn++) {
+        await look(true);
+        await loseGpu(player && !turn);
+        await pause(4000);
+        assert.equal(await evaluate("window.messages.filter(({type}) => type === 'playing').length"), 0, 'Nothing may start again unseen');
+        await look(false);
+        await expect('playing');
+      }
+      assert.equal(await evaluate('window.reopenings'), 2, 'The page must say that it reopens the place');
+      await evaluate('window.reopenings = 0');
+      await watchReopened();
+      console.log('Lost twice while hidden: the place ran again as soon as it was seen.');
+      player = undefined;
+    }
     // The page takes over and plays on, three times over. Nobody has to press Retry.
     for (let loss = 1; loss <= 3; loss++) {
       await loseGpu(player && loss === 1);
@@ -367,6 +385,12 @@ async function verify(browser, host, origin, layout, size) {
         if (told) {
           assert.equal(told.message, 'Your browser paused 3D graphics after the GPU crashed twice. Retry to reopen the place.');
           await evaluate("window.messages = []; document.querySelector('iframe').src += ''");
+          if (inFrame) {
+            // The block covers the page, where this player has to draw, for two minutes.
+            await assert.rejects(expect('ready'), /still pauses 3D graphics/);
+            await pause(125_000);
+            await evaluate("window.messages = []; document.querySelector('iframe').src += ''");
+          }
           await expect('ready');
           await command('load', 'loaded');
           await command('play', 'playing');

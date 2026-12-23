@@ -160,7 +160,8 @@ PREVIEW_GPU=hardware PREVIEW_THREAD=frame node checks/nexa-preview/check.mjs che
 
 Set `PREVIEW_GPU_LOSS=webgl2` or `webgpu` to take the GPU away during Play, or
 `process` to end the test browser's own GPU process. Each repeats it. For the
-first two, add `PREVIEW_GPU_LOSS_AT=load` to do it while the place opens.
+first two, add `PREVIEW_GPU_LOSS_AT=load` to do it while the place opens. During
+Play they also take it while the page is hidden, as a phone does.
 
 Headless Chrome on Linux leaves a WebGPU canvas out of screenshots, so with
 WebGPU the check reads each frame back from the player's own device.
