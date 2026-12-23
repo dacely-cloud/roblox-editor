@@ -25,7 +25,8 @@
 //! player within its simulation region (`NetworkOwners`).
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet, VecDeque};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
+use std::collections::VecDeque;
 
 use glam::{Mat3, Vec3};
 use mlua::{Lua, MultiValue, Value};
@@ -445,7 +446,7 @@ fn build(d: &Document) -> Graph {
     }
     // single-part assemblies: the lookups' fallback, so they get no entry.
     let mut parts: Vec<Ref> = Vec::new();
-    let mut idx: HashMap<Ref, usize> = HashMap::new();
+    let mut idx: HashMap<Ref, usize> = HashMap::default();
     let mut id_of = |r: Ref, parts: &mut Vec<Ref>| {
         *idx.entry(r).or_insert_with(|| {
             parts.push(r);
@@ -467,7 +468,7 @@ fn build(d: &Document) -> Graph {
             up[ra] = rb;
         }
     }
-    let mut slot: HashMap<usize, usize> = HashMap::new();
+    let mut slot: HashMap<usize, usize> = HashMap::default();
     for (i, r) in parts.iter().enumerate() {
         let root = find(&mut up, i);
         let gi = *slot.entry(root).or_insert_with(|| {
@@ -669,7 +670,7 @@ impl Graph {
             }
             at
         }
-        let mut seen_j: HashSet<Ref> = HashSet::new();
+        let mut seen_j: HashSet<Ref> = HashSet::default();
         let mut order: Vec<(u8, std::cmp::Reverse<u64>, usize, usize)> = Vec::new();
         for &p in members {
             for &j in self.joints.get(&p).into_iter().flatten() {
@@ -730,13 +731,13 @@ impl Graph {
     /// Brings the graph up to date with journal marks: only the joints they
     /// touch are read again, only the assemblies those change are redone.
     fn update(&mut self, d: &Document, marks: &[doc::Mark]) {
-        let mut dj: HashSet<Ref> = HashSet::new();
+        let mut dj: HashSet<Ref> = HashSet::default();
         // The same joints in the order the marks reached them: they link, and
         // join their parts' GetJoints lists, in that order on every run (REE
         // tools/parity/expected/assembly_roots.txt "many-js": the last of several
         // welds made before their part entered claims it).
         let mut dj_order: Vec<Ref> = Vec::new();
-        let mut dp: HashSet<Ref> = HashSet::new();
+        let mut dp: HashSet<Ref> = HashSet::default();
         // Parts that left their world: their joints leave their lists and
         // come back, where a joint that moved alone keeps its places
         // (part_joint_lists "weld7-js", "a-out-in"); the stretches of
@@ -890,8 +891,8 @@ impl Graph {
     /// Redoes the assemblies of `dp`'s parts (and any its joints now reach).
     fn regroup(&mut self, d: &Document, dp: HashSet<Ref>, dj: &HashSet<Ref>) {
         let mut todo: Vec<Ref> = Vec::new();
-        let mut queued: HashSet<Ref> = HashSet::new();
-        let mut was: HashMap<Ref, (usize, usize)> = HashMap::new();
+        let mut queued: HashSet<Ref> = HashSet::default();
+        let mut was: HashMap<Ref, (usize, usize)> = HashMap::default();
         let mut olds = 0;
         for &p in &dp {
             self.dissolve(p, &mut todo, &mut queued, &mut was, &mut olds);
@@ -900,7 +901,7 @@ impl Graph {
             }
         }
         let mut keys = MemberKeys::default();
-        let mut done: HashSet<Ref> = HashSet::new();
+        let mut done: HashSet<Ref> = HashSet::default();
         let mut i = 0;
         while i < todo.len() {
             let start = todo[i];
@@ -1071,7 +1072,7 @@ impl Graph {
             up.insert(u, r);
             r
         }
-        let mut up: HashMap<Unit, Unit> = HashMap::new();
+        let mut up: HashMap<Unit, Unit> = HashMap::default();
         for &(a, b) in added {
             let (ra, rb) = (find(&mut up, unit(self, a)), find(&mut up, unit(self, b)));
             if ra != rb {
@@ -1083,7 +1084,7 @@ impl Graph {
                 find(&mut up, unit(self, p));
             }
         }
-        let mut comps: HashMap<Unit, Vec<Unit>> = HashMap::new();
+        let mut comps: HashMap<Unit, Vec<Unit>> = HashMap::default();
         for u in up.keys().copied().collect::<Vec<_>>() {
             let root = find(&mut up, u);
             comps.entry(root).or_default().push(u);
@@ -1113,7 +1114,7 @@ impl Graph {
             // `dp`'s parts in it: out, when their place may have changed.
             let mut keyed: Vec<(Option<(MemberKey, Ref)>, Ref)> = Vec::new();
             if big.is_some() {
-                let mut out: HashSet<Ref> = HashSet::new();
+                let mut out: HashSet<Ref> = HashSet::default();
                 for &p in &dp {
                     if big.is_some_and(|gi| self.group.get(&p) == Some(&gi)) {
                         let (k, moved) = keys.updated(self, d, p, dj);
@@ -1356,7 +1357,7 @@ impl Graph {
             (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)).then_with(|| a.3.total_cmp(&b.3))
         };
         let mut edges: Vec<(Ref, u8, u64, usize, usize, usize)> = Vec::new();
-        let mut taken: HashSet<Ref> = HashSet::new();
+        let mut taken: HashSet<Ref> = HashSet::default();
         for (&p, entries) in lists {
             let here = place[&p];
             for &(j, other, rank, stamp) in entries {
@@ -1380,8 +1381,8 @@ impl Graph {
             }
             at
         }
-        let mut adj: HashMap<Ref, Vec<(u64, Ref)>> = HashMap::new();
-        let mut tree_edges: HashSet<Ref> = HashSet::new();
+        let mut adj: HashMap<Ref, Vec<(u64, Ref)>> = HashMap::default();
+        let mut tree_edges: HashSet<Ref> = HashSet::default();
         for (j, _, stamp, a, b, _) in edges {
             let (ra, rb) = (find(&mut parent, a), find(&mut parent, b));
             if ra == rb {
@@ -1392,8 +1393,8 @@ impl Graph {
             adj.entry(parts[a]).or_default().push((stamp, parts[b]));
             adj.entry(parts[b]).or_default().push((stamp, parts[a]));
         }
-        let mut children: HashMap<Ref, Vec<(u64, Ref)>> = HashMap::new();
-        let mut seen: HashSet<Ref> = HashSet::new();
+        let mut children: HashMap<Ref, Vec<(u64, Ref)>> = HashMap::default();
+        let mut seen: HashSet<Ref> = HashSet::default();
         seen.insert(root);
         let mut queue = vec![root];
         while let Some(at) = queue.pop() {
@@ -1424,7 +1425,7 @@ impl Graph {
             found.extend(self.linking_entries(part).into_iter().map(|(_, other, _, _)| other));
             return found;
         }
-        let mut lists: HashMap<Ref, Vec<(Ref, Ref, u8, u64)>> = HashMap::new();
+        let mut lists: HashMap<Ref, Vec<(Ref, Ref, u8, u64)>> = HashMap::default();
         let mut order = vec![part];
         let mut idx = 0;
         while idx < order.len() {
@@ -1440,7 +1441,7 @@ impl Graph {
         }
         if order.iter().any(|&p| anchored(d, p)) {
             let mut found = vec![part];
-            let mut seen: HashSet<Ref> = HashSet::new();
+            let mut seen: HashSet<Ref> = HashSet::default();
             seen.insert(part);
             let mut stack = vec![part];
             while let Some(at) = stack.pop() {
@@ -1480,7 +1481,7 @@ impl Graph {
         }
         let members = self.assembly(a);
         let inside: HashSet<Ref> = members.iter().copied().filter(|&p| self.root(d, p) == root || p == root).collect();
-        let mut lists: HashMap<Ref, Vec<(Ref, Ref, u8, u64)>> = HashMap::new();
+        let mut lists: HashMap<Ref, Vec<(Ref, Ref, u8, u64)>> = HashMap::default();
         for &p in &inside {
             let entries = self
                 .linking_entries(p)
@@ -1594,7 +1595,7 @@ fn joint_pose_moves(
     edits: &HashMap<Ref, JointPoseEdit>,
     arrived: Option<&HashSet<Ref>>,
 ) -> Vec<(Ref, Xform)> {
-    let mut posed = HashSet::new();
+    let mut posed = HashSet::default();
     let mut writes = Vec::new();
     for joint in edits.keys() {
         let Some((a, b)) = g.recs.get(joint).and_then(|rec| rec.edge) else { continue };
@@ -1875,9 +1876,9 @@ pub(crate) fn joint_property_moves_opts(
                 ("C1", Some(Variant::CFrame(old))) => JointPoseEdit::C1(Xform::from_cframe(old)),
                 _ => JointPoseEdit::Activate,
             };
-            HashMap::from([(r, edit)])
+            HashMap::from_iter([(r, edit)])
         };
-        let arrived: Option<HashSet<Ref>> = arrived_part.map(|p| HashSet::from([p]));
+        let arrived: Option<HashSet<Ref>> = arrived_part.map(|p| HashSet::from_iter([p]));
         joint_pose_moves(d, g, &edits, arrived.as_ref())
     })
 }
@@ -1965,7 +1966,7 @@ pub(crate) fn entering_joint_moves(d: &Document, tree: &[Ref], how: EnterPose) -
         return Vec::new();
     }
     with_graph(d, |g| {
-        let mut joints = HashSet::new();
+        let mut joints = HashSet::default();
         for &r in tree {
             if g.recs.contains_key(&r) {
                 joints.insert(r);
@@ -2127,7 +2128,7 @@ pub use ownership::NetworkOwners;
 
 thread_local! {
     /// (document id, model) → SetIdentityOrientation's rotation.
-    static IDENTITY: RefCell<HashMap<(u64, Ref), Mat3>> = RefCell::new(HashMap::new());
+    static IDENTITY: RefCell<HashMap<(u64, Ref), Mat3>> = RefCell::new(HashMap::default());
 }
 
 const NO_WS: &str = "Can only call Network Ownership API on a part that is descendent of Workspace";
@@ -3440,7 +3441,7 @@ pub fn make_explicit_surface_joints_in_doc(d: &mut Document) {
     let Some(ws) = d.workspace() else { return };
     let is_joinable = |s: u32| !matches!(s, 0 | 10);
     let mut all_parts: Vec<(Ref, (Xform, Vec3), Vec3, Vec3, [u32; 6], bool)> = Vec::new();
-    let mut existing: HashSet<(Ref, Ref)> = HashSet::new();
+    let mut existing: HashSet<(Ref, Ref)> = HashSet::default();
     for inst in d.dom.descendants_of(ws) {
         let r = inst.referent();
         if doc::is_a(&inst.class, "BasePart") && inst.class != "Terrain" {
@@ -4028,7 +4029,7 @@ fn join_outsiders(lua: &Lua, args: &MultiValue) -> mlua::Result<MultiValue> {
 thread_local! {
     /// Parts a script gave a motion, and those a read kept one in: until a
     /// script writes one, no read has a motion to keep.
-    static BODIES: RefCell<HashSet<Ref>> = RefCell::new(HashSet::new());
+    static BODIES: RefCell<HashSet<Ref>> = RefCell::new(HashSet::default());
 }
 
 /// Whether a read may keep a motion ([`keep_motion`]): one TLS read.
@@ -4065,7 +4066,7 @@ pub(crate) fn keep_motion(w: &mut World, r: Ref) {
                 if root == r {
                     return None;
                 }
-                let mut prev: HashMap<Ref, Ref> = HashMap::from([(root, root)]);
+                let mut prev: HashMap<Ref, Ref> = HashMap::from_iter([(root, root)]);
                 let mut queue = VecDeque::from([root]);
                 while let Some(x) = queue.pop_front() {
                     if x == r {
@@ -4277,7 +4278,7 @@ fn unjoin_outsiders(lua: &Lua, args: &MultiValue) -> mlua::Result<MultiValue> {
         let Some(ws) = d.workspace() else { return none() };
         // (the listed parts in the order the list first reaches them, each
         // entry walked depth first; every instance looked at once)
-        let mut seen: HashSet<Ref> = HashSet::new();
+        let mut seen: HashSet<Ref> = HashSet::default();
         let mut parts: Vec<Ref> = Vec::new();
         for &o in &objs {
             if d.dom.get_by_ref(o).is_none() || !seen.insert(o) {
@@ -4402,10 +4403,10 @@ mod tests {
         assert_eq!(graph.assembly(b), vec![a, b, c]);
         // Latest-connected weld (c->b) claims b under Roblox's multi-anchor rule.
         assert_eq!(graph.root(&d, b), c);
-        let edits = HashMap::from([(ab, JointPoseEdit::Activate)]);
+        let edits = HashMap::from_iter([(ab, JointPoseEdit::Activate)]);
         // Welded to two boundaries: a streamed piece joining the map, whose
         // sender pose is used as is (no seed, no assembly walk).
-        let seeds = arrival_seeds(&d, &graph, &edits, &HashSet::from([b]), b);
+        let seeds = arrival_seeds(&d, &graph, &edits, &HashSet::from_iter([b]), b);
         assert!(seeds.is_some_and(|s| s.is_empty()));
         d.dom.transfer_within(ab, a);
         graph.update(&d, &[doc::Mark::Tree(ab)]);

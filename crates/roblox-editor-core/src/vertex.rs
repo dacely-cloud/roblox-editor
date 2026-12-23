@@ -63,7 +63,7 @@ pub fn tangents(positions: &[glam::Vec3], normals: &[glam::Vec3], uvs: &[glam::V
         let b = [p.x, p.y, p.z, q.x, q.y, q.z, u.x, u.y].map(f32::to_bits);
         [b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], u32::from(orient)]
     };
-    let mut groups: std::collections::HashMap<[u32; 9], usize> = std::collections::HashMap::with_capacity(n);
+    let mut groups: rustc_hash::FxHashMap<[u32; 9], usize> = rustc_hash::FxHashMap::with_capacity_and_hasher(n, Default::default());
     let mut sums: Vec<Vec3> = Vec::new();
     let mut corner_group = vec![usize::MAX; n];
     let mut corner_sign = vec![0i8; n];
@@ -108,7 +108,7 @@ pub fn tangents(positions: &[glam::Vec3], normals: &[glam::Vec3], uvs: &[glam::V
 pub fn indexed(verts: &[Vertex], max_unique: usize) -> Option<(Vec<Vertex>, Vec<u32>)> {
     use std::collections::hash_map::Entry;
 
-    let mut seen = std::collections::HashMap::<&[u8], u32>::with_capacity(verts.len().min(max_unique));
+    let mut seen = rustc_hash::FxHashMap::<&[u8], u32>::with_capacity_and_hasher(verts.len().min(max_unique), Default::default());
     let mut unique: Vec<Vertex> = Vec::new();
     let mut index = Vec::with_capacity(verts.len());
     for v in verts {

@@ -5454,33 +5454,33 @@ impl Turns {
 #[derive(Default)]
 pub struct DrawCache {
     /// The part's CFrame when its draws were made (moves are applied relative to it).
-    pub xf: std::collections::HashMap<Ref, Xform>,
+    pub xf: rustc_hash::FxHashMap<Ref, Xform>,
     /// Parts with a mesh or texture still loading.
-    pub waiting: std::collections::HashSet<Ref>,
+    pub waiting: rustc_hash::FxHashSet<Ref>,
     /// Parts to resolve that earlier frames' budgets (`DRAW_SYNC_BUDGET_MS`)
     /// left, each with where it was when put off (what orders them nearest
     /// the camera first) and since when it waits. Entries not in
     /// `deferred_set` are stale (resolved or removed since) and dropped as
     /// they come up.
     deferred: Vec<Turn>,
-    deferred_set: std::collections::HashSet<Ref>,
+    deferred_set: rustc_hash::FxHashSet<Ref>,
     /// How many frames have resolved parts (`Turns::new`).
     round: usize,
     /// When the last frame with a budget began to resolve parts.
     budgeted_at: Option<roblox_editor_core::time::Instant>,
     /// Per part: (loaded mesh, textured, decals, clothed) for the self-test.
-    flags: std::collections::HashMap<Ref, [u32; 4]>,
+    flags: rustc_hash::FxHashMap<Ref, [u32; 4]>,
     /// Parts drawn as one instance a restyle can patch: the factor from the
     /// part's colour to the drawn one, and whether the drawn opacity is
     /// forced (0 while a mesh is missing) rather than the part's.
-    style: std::collections::HashMap<Ref, ([f32; 3], bool)>,
+    style: rustc_hash::FxHashMap<Ref, ([f32; 3], bool)>,
     /// Waiting parts held up only by these assets.
-    wait_ids: std::collections::HashMap<Ref, WaitIds>,
+    wait_ids: rustc_hash::FxHashMap<Ref, WaitIds>,
     /// Host misses do not consume the regular draw budget while offline.
-    preview_misses: std::collections::HashMap<Ref, Vec<roblox_editor_core::studio_vfs::PreviewWait>>,
+    preview_misses: rustc_hash::FxHashMap<Ref, Vec<roblox_editor_core::studio_vfs::PreviewWait>>,
     /// How each skinned part's skinned copies were made: what a re-pose
     /// (`SceneChanges::reposed`) does again.
-    skin: std::collections::HashMap<Ref, SkinRecipe>,
+    skin: rustc_hash::FxHashMap<Ref, SkinRecipe>,
     totals: [usize; 4],
 }
 
@@ -5572,7 +5572,7 @@ impl DrawCache {
             std::mem::take(&mut self.deferred)
         };
         list.retain(|t| self.deferred_set.contains(&t.r));
-        let mut seen = std::collections::HashSet::with_capacity(fresh.len());
+        let mut seen = rustc_hash::FxHashSet::with_capacity_and_hasher(fresh.len(), Default::default());
         let mut waiting_turn = Vec::new();
         for r in fresh {
             if !seen.insert(r) {
@@ -5608,7 +5608,7 @@ impl DrawCache {
         mut renderer: Option<&mut roblox_editor_render::render::Renderer>,
     ) {
         fn remap_map<V>(
-            m: &mut std::collections::HashMap<Ref, V>,
+            m: &mut rustc_hash::FxHashMap<Ref, V>,
             surviving: &rustc_hash::FxHashMap<Ref, Ref>,
         ) {
             let old = std::mem::take(m);

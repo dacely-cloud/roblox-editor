@@ -732,8 +732,8 @@ fn inert_prop(name: &str) -> bool {
 /// model found rigged or not.
 #[derive(Default)]
 struct RiggedModels {
-    skinned: Option<HashSet<Ref>>,
-    verdicts: HashMap<Ref, bool>,
+    skinned: Option<rustc_hash::FxHashSet<Ref>>,
+    verdicts: rustc_hash::FxHashMap<Ref, bool>,
 }
 const BVH_LEAF_MAX: usize = 8;
 const BVH_SAH_BINS: usize = 8;
@@ -2365,7 +2365,7 @@ fn affects_parent_draw(class: &str) -> bool {
         retinted.clear();
         // Parts skinned to (or wearing garments fitted over) something that
         // moved: only their skinned copies are posed again (`reposed`).
-        let mut reposed: std::collections::HashSet<Ref> = Default::default();
+        let mut reposed: rustc_hash::FxHashSet<Ref> = Default::default();
         static CFRAME_KEY: std::sync::OnceLock<rbx_dom_weak::Ustr> = std::sync::OnceLock::new();
         let cframe = *CFRAME_KEY.get_or_init(|| rbx_dom_weak::ustr("CFrame"));
         // A Bone / joint / FaceControls added, removed, renamed or re-pointed
@@ -2375,7 +2375,7 @@ fn affects_parent_draw(class: &str) -> bool {
         // Models whose joints' C0 / C1 changed: their skinned parts' rest
         // poses (skin.rs `assembly_rest_poses`) are worked out again and
         // they are posed again, not re-read.
-        let mut rig_posed: std::collections::HashSet<Ref> = Default::default();
+        let mut rig_posed: rustc_hash::FxHashSet<Ref> = Default::default();
         // Re-reads by cause (bench): the part's own property, an instance
         // it depends on, an added / removed subtree, a new rig.
         let mut why = [0u64; 4];

@@ -846,7 +846,7 @@ pub struct LightCache {
     /// the document's journal: rescanning Place B's 116k instances on every
     /// tree change was most of the lighting time.
     lights: Vec<Ref>,
-    set: std::collections::HashSet<Ref>,
+    set: rustc_hash::FxHashSet<Ref>,
     records: rustc_hash::FxHashMap<Ref, Option<CachedLight>>,
     dependents: rustc_hash::FxHashMap<Ref, Vec<Ref>>,
     soft: Option<bool>,
