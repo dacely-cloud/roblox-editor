@@ -100,6 +100,10 @@ function relayedAudio(post) {
       const known = voices.delete(key);
       if (levels.delete(key) || known) send('stop', key);
     },
+    cut(key) {
+      const known = voices.delete(key);
+      if (levels.delete(key) || known) send('cut', key);
+    },
     stopAll() {
       voices.clear();
       levels.clear();

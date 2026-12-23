@@ -6,9 +6,14 @@ pub struct Effect {
     pub id: u64,
     pub kind: String,
     pub p: Vec<f32>,
+    /// The Sound or SoundGroup whose level a compressor follows in place of
+    /// its own (CompressorSoundEffect.SideChain); 0 for none.
+    pub side: u64,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
+    /// Whose settings these are, as `Effect::side` names it.
+    pub own: u64,
     pub gain: f32,
     pub pan: Option<f32>,
     pub effects: Vec<Effect>,
@@ -20,12 +25,28 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            own: 0,
             gain: 1.,
             pan: None,
             effects: vec![],
             bands: [1.; 3],
             send: 0.,
         }
+    }
+}
+/// How long an effect sounds on after its input ends, in seconds: an echo
+/// until 60 dB below (a minute at most, an estimate), a reverb its decay.
+pub fn ring_seconds(e: &Effect) -> f32 {
+    let p = |i: usize, d: f32| e.p.get(i).copied().unwrap_or(d);
+    match e.kind.as_str() {
+        "EchoSoundEffect" => {
+            let feedback = p(1, 0.5).clamp(0., 0.99);
+            let repeats = if feedback > 0.001 { (0.001f32.ln() / feedback.ln()).ceil() } else { 0. };
+            (p(0, 1.).clamp(0.001, 5.) * (1. + repeats)).min(60.)
+        }
+        "ReverbSoundEffect" => p(0, 1.).clamp(0.1, 60.),
+        "ChorusSoundEffect" | "FlangeSoundEffect" | "PitchShiftSoundEffect" => 0.1,
+        _ => 0.,
     }
 }
 pub fn db(v: f32) -> f32 {

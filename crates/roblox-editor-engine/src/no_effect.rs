@@ -14,7 +14,6 @@ use crate::runtime::{security, world, Level};
 use roblox_editor_core::doc;
 
 const PROPERTIES: &[(&str, &[&str])] = &[
-    ("CompressorSoundEffect", &["SideChain"]),
     ("ColorCorrectionEffect", &["ColorLutContent", "ColorLutIntensity"]),
     ("HandleAdornment", &["AdornCullingMode"]),
     ("FloorWire", &["CycleOffset", "StudsBetweenTextures", "Texture", "TextureSize", "Velocity"]),
