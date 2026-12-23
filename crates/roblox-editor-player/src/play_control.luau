@@ -927,20 +927,49 @@ local function onTop(thing)
 	end
 end
 
--- Where one stands on top of a thing: of a model, its highest part that has room for a character.
-local function summit(thing)
-	if not thing:IsA("Model") then return thing end
-	local best, height, room
+-- Where one can stand on top of a thing, the highest first: the parts of a model with room for a character.
+local function summits(thing)
+	if not thing:IsA("Model") then return { { part = thing } } end
+	local tops = {}
 	for _, part in thing:GetDescendants() do
 		if part:IsA("BasePart") and part.CanCollide then
 			local span = extent(part.CFrame, part.Size)
-			local top, wide = part.Position.Y + span.Y / 2, math.min(span.X, span.Z)
-			if wide >= 1.5 and (not best or top > height + 0.5 or (top > height - 0.5 and wide > room)) then
-				best, height, room = part, top, wide
-			end
+			local wide = math.min(span.X, span.Z)
+			if wide >= 1.5 then table.insert(tops, { part = part, height = part.Position.Y + span.Y / 2, wide = wide }) end
 		end
 	end
-	return best or thing
+	table.sort(tops, function(a, b) return if a.height == b.height then a.wide > b.wide else a.height > b.height end)
+	-- Of parts at about the height of the highest one, the widest.
+	local best = 1
+	for index, top in tops do
+		if top.height > tops[1].height - 0.5 and top.wide > tops[best].wide then best = index end
+	end
+	if tops[best] then table.insert(tops, 1, table.remove(tops, best)) end
+	return if tops[1] then tops else { { part = thing } }
+end
+
+local function above(part)
+	local frame, size = bounds(part)
+	return frame.Position + Vector3.new(0, extent(frame, size).Y / 2 + 1, 0)
+end
+
+-- A lookout has a roof or a tank over its deck and a basket hangs below its balloon: the highest floor of this
+-- width that a way leads to is where one stands on such a thing.
+local DECK, DECKS = 4, 6
+
+-- The part of a thing to climb: the highest one, or the highest floor that a way leads to.
+local function summit(thing)
+	local tops = summits(thing)
+	local highest, from = tops[1], alive().Position
+	if not highest.height or highest.height < from.Y + 5 or route(from, above(highest.part)) then return highest.part end
+	local tried = 0
+	for index, top in tops do
+		if index > 1 and top.wide >= DECK and top.height < highest.height - 0.5 and tried < DECKS then
+			tried += 1
+			if route(from, above(top.part)) then return top.part, highest.height - top.height end
+		end
+	end
+	return highest.part
 end
 
 -- Steps in from the edge it landed on, and tells whether the character stays up there.
@@ -1469,17 +1498,15 @@ acts.jump = function(action)
 	end
 	local thing = needThing(action)
 	reachable(thing)
-	local top = summit(thing)
+	local top, short = summit(thing)
 	local there = onTop(top)
-	if there(root, humanoid) then return `{up}{if seat then "Now" else "Already"} standing on {nameOf(thing)}.` end
-	local function goal()
-		local frame, size = bounds(top)
-		return frame.Position + Vector3.new(0, extent(frame, size).Y / 2 + 1, 0)
-	end
-	if travel(goal, there) and stays(top) then return `{up}Standing on {nameOf(thing)}.` end
+	-- It is told when that is not the highest part of it.
+	local standing = if short then `standing on {titleOf(top)} of {nameOf(thing)}, {math.round(short)} studs below its highest part, to which it found no way.` else `standing on {nameOf(thing)}.`
+	if there(root, humanoid) then return `{up}{if seat then "Now" else "Already"} {standing}` end
+	if travel(function() return above(top) end, there) and stays(top) then return `{up}Now {standing}` end
 	if distanceTo(thing, alive()) > 10 then goNear(thing, 8) end
 	for _ = 1, 3 do
-		if leapOnto(top) and stays(top) then return `{up}Standing on {nameOf(thing)}.` end
+		if leapOnto(top) and stays(top) then return `{up}Now {standing}` end
 		-- Step back for a run-up.
 		local away = alive().Position - bounds(top).Position
 		local memory, left = {}, 0.5
