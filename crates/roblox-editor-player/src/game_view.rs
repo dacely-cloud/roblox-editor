@@ -2051,7 +2051,11 @@ impl Game {
                 if let Some((source, tris)) = tris {
                     let is_ball = is_shape && sp.draw.mesh == roblox_editor_render::render::MeshKind::Ball;
                     let is_cyl = is_shape && sp.draw.mesh == roblox_editor_render::render::MeshKind::Cylinder;
-                    let key = format!("decal-projection3|{}|{}", source, dec.face);
+                    // A cylinder that stands is the lying one turned (draw_rot): its side
+                    // of the shape, with the picture still upright on the part.
+                    let stands = is_cyl && sp.draw_rot != glam::Mat3::IDENTITY;
+                    let face = if stands { turned_face(sp.draw_rot, axis, sign) } else { dec.face };
+                    let key = format!("decal-projection3|{}|{}{}", source, dec.face, if stands { "|stands" } else { "" });
                     let index = *clothing_meshes.entry(key).or_insert_with(|| {
                         let mut positions = Vec::new();
                         let mut normals = Vec::new();
@@ -2059,14 +2063,7 @@ impl Game {
                         if is_ball {
                             // Cube-projected spherical patch covering the face's full [0, 1]^2 UV domain.
                             const N: usize = 12;
-                            let cube_pt = |u: f32, v: f32| match dec.face {
-                                0 => Vec3::new(0.5, 0.5 - v, 0.5 - u),
-                                1 => Vec3::new(0.5 - u, 0.5, 0.5 - v),
-                                2 => Vec3::new(u - 0.5, 0.5 - v, 0.5),
-                                3 => Vec3::new(-0.5, 0.5 - v, u - 0.5),
-                                4 => Vec3::new(u - 0.5, -0.5, 0.5 - v),
-                                _ => Vec3::new(0.5 - u, 0.5 - v, -0.5),
-                            };
+                            let cube_pt = |u: f32, v: f32| face_point(dec.face, u, v);
                             let sample = |iu: usize, iv: usize| {
                                 let u = iu as f32 / N as f32;
                                 let v = iv as f32 / N as f32;
@@ -2087,13 +2084,13 @@ impl Game {
                                 }
                             }
                         } else if is_cyl {
-                            if dec.face == 0 || dec.face == 3 {
+                            if face == 0 || face == 3 {
                                 // Circular end cap at x = ±0.501.
                                 const SEGS: usize = 32;
-                                let sx = if dec.face == 0 { 1.0_f32 } else { -1.0_f32 };
+                                let sx = if face == 0 { 1.0_f32 } else { -1.0_f32 };
                                 let n = Vec3::new(sx, 0.0, 0.0);
                                 let center = Vec3::new(sx * 0.501, 0.0, 0.0);
-                                let c_uv = roblox_editor_render::scene::decal_face_uv(dec.face, center);
+                                let c_uv = roblox_editor_render::scene::decal_face_uv(face, center);
                                 for i in 0..SEGS {
                                     let a0 = (i as f32 / SEGS as f32) * std::f32::consts::TAU;
                                     let a1 = ((i + 1) as f32 / SEGS as f32) * std::f32::consts::TAU;
@@ -2104,18 +2101,13 @@ impl Game {
                                     for p in tri {
                                         positions.push(p);
                                         normals.push(n);
-                                        uvs.push(if p == center { c_uv } else { roblox_editor_render::scene::decal_face_uv(dec.face, p) });
+                                        uvs.push(if p == center { c_uv } else { roblox_editor_render::scene::decal_face_uv(face, p) });
                                     }
                                 }
                             } else {
                                 // 90-degree curved cylindrical barrel quadrant covering full [0, 1]^2 UVs.
                                 const N: usize = 12;
-                                let cube_pt = |u: f32, v: f32| match dec.face {
-                                    1 => Vec3::new(0.5 - u, 0.5, 0.5 - v),
-                                    2 => Vec3::new(u - 0.5, 0.5 - v, 0.5),
-                                    4 => Vec3::new(u - 0.5, -0.5, 0.5 - v),
-                                    _ => Vec3::new(0.5 - u, 0.5 - v, -0.5),
-                                };
+                                let cube_pt = |u: f32, v: f32| face_point(face, u, v);
                                 let sample = |iu: usize, iv: usize| {
                                     let u = iu as f32 / N as f32;
                                     let v = iv as f32 / N as f32;
@@ -2137,6 +2129,12 @@ impl Game {
                                             uvs.push(uv);
                                         }
                                     }
+                                }
+                            }
+                            if stands {
+                                for uv in &mut uvs {
+                                    let at = sp.draw_rot * face_point(face, uv.x, uv.y);
+                                    *uv = roblox_editor_render::scene::decal_face_uv(dec.face, at);
                                 }
                             }
                         } else {
@@ -7308,5 +7306,47 @@ mod decal_tests {
         assert!(!touch_targets_game_viewport(vp_rect, vp_layer, false, Some(floating_win), in_vp_pos));
         assert!(!touch_targets_game_viewport(vp_rect, vp_layer, false, Some(sibling_bg), in_vp_pos));
         assert!(!touch_targets_game_viewport(vp_rect, vp_layer, true, Some(vp_layer), in_vp_pos));
+    }
+}
+
+/// The point of a unit box's face at an image's (u, v), which runs from the
+/// top left. The inverse of `decal_face_uv`.
+fn face_point(face: u32, u: f32, v: f32) -> Vec3 {
+    match face {
+        0 => Vec3::new(0.5, 0.5 - v, 0.5 - u),
+        1 => Vec3::new(0.5 - u, 0.5, 0.5 - v),
+        2 => Vec3::new(u - 0.5, 0.5 - v, 0.5),
+        3 => Vec3::new(-0.5, 0.5 - v, u - 0.5),
+        4 => Vec3::new(u - 0.5, -0.5, 0.5 - v),
+        _ => Vec3::new(0.5 - u, 0.5 - v, -0.5),
+    }
+}
+
+/// Which face of a shape shows on the side `axis`, `sign` of a part that draws
+/// the shape turned by `rot`.
+fn turned_face(rot: glam::Mat3, axis: usize, sign: f32) -> u32 {
+    let mut side = Vec3::ZERO;
+    side[axis] = sign;
+    let own = rot.transpose() * side;
+    let axis = own.abs().max_position();
+    axis as u32 + if own[axis] > 0.0 { 0 } else { 3 }
+}
+
+#[cfg(test)]
+mod face_tests {
+    use super::*;
+
+    #[test]
+    fn a_picture_on_a_standing_cylinder_is_upright() {
+        let rot = glam::Mat3::from_rotation_z(std::f32::consts::FRAC_PI_2);
+        assert_eq!(turned_face(rot, 2, -1.0), 5);
+        // The top of the cylinder is an end of the lying one.
+        assert_eq!(turned_face(rot, 1, 1.0), 0);
+        for (axis, sign, face) in [(0, 1.0, 0), (1, 1.0, 1), (2, 1.0, 2), (0, -1.0, 3), (1, -1.0, 4), (2, -1.0, 5)] {
+            let own = turned_face(rot, axis, sign);
+            let at = rot * face_point(own, 0.25, 0.75);
+            let uv = roblox_editor_render::scene::decal_face_uv(face, at);
+            assert!((face_point(face, uv.x, uv.y) - at).length() < 1e-5, "face {face}");
+        }
     }
 }
