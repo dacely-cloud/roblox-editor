@@ -104,6 +104,10 @@ const EVSM_V_OFFSETS: [[f32; 4]; 24] = [
     [1.46938777, 3.42857146, 5.38775492, 7.34693861],
 ];
 
+/// Texels the widest kernel reads to each side, with the bilinear tap's
+/// neighbour (`EVSM_H_WEIGHTS`: 8, `EVSM_V_OFFSETS`: 7.35).
+const KERNEL_REACH: u32 = 9;
+
 /// One cascade: an orthographic box around a sphere, looking down the light.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Cascade {
@@ -358,6 +362,74 @@ struct Drawn {
     scene: u64,
 }
 
+/// Texels of a cascade's tile, `[from, to)` across and down.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TexelRect {
+    pub min: [u32; 2],
+    pub max: [u32; 2],
+}
+
+impl TexelRect {
+    pub fn all(side: u32) -> Self {
+        TexelRect { min: [0; 2], max: [side; 2] }
+    }
+
+    fn union(self, other: Self) -> Self {
+        TexelRect {
+            min: std::array::from_fn(|k| self.min[k].min(other.min[k])),
+            max: std::array::from_fn(|k| self.max[k].max(other.max[k])),
+        }
+    }
+
+    /// Larger by `x` and `y` texels on each side, inside the tile.
+    fn grown(self, [x, y]: [u32; 2], side: u32) -> Self {
+        TexelRect {
+            min: [self.min[0].saturating_sub(x), self.min[1].saturating_sub(y)],
+            max: [(self.max[0] + x).min(side), (self.max[1] + y).min(side)],
+        }
+    }
+
+    fn size(self) -> [u32; 2] {
+        std::array::from_fn(|k| self.max[k] - self.min[k])
+    }
+}
+
+/// The texels that casters inside these spheres (world space) can cover in a
+/// tile `side` texels across, two more on each side for rounding. None: no
+/// texel of the tile. A sphere that is not finite covers the whole tile.
+pub fn covered(c: &Cascade, side: u32, spheres: impl Iterator<Item = (Vec3, f32)>) -> Option<TexelRect> {
+    let k = 0.5 * side as f32 / c.radius;
+    let half = 0.5 * side as f32;
+    let mut out: Option<TexelRect> = None;
+    for (centre, radius) in spheres {
+        let rel = centre - c.centre;
+        let at = [half + rel.dot(c.right) * k, half - rel.dot(c.up) * k];
+        let reach = radius * k + 2.0;
+        if !(at[0].is_finite() && at[1].is_finite() && reach.is_finite()) {
+            return Some(TexelRect::all(side));
+        }
+        let rect = TexelRect {
+            min: at.map(|a| (a - reach).floor().clamp(0.0, side as f32) as u32),
+            max: at.map(|a| (a + reach).ceil().clamp(0.0, side as f32) as u32),
+        };
+        if rect.size().contains(&0) {
+            continue;
+        }
+        out = Some(out.map_or(rect, |o| o.union(rect)));
+    }
+    out
+}
+
+/// What a tile's blurred moments were last made from: the cached depth of the
+/// still casters (its `SunCacheEntry::drawing`), and the texels the moving
+/// ones could cover on top of it.
+#[derive(Clone, Copy, PartialEq)]
+struct Blurred {
+    cascade: Cascade,
+    still: u64,
+    moving: Option<TexelRect>,
+}
+
 /// The part of the atlas that holds the local lights' faces (render.rs
 /// LightShadows): every column from row `top`.
 #[derive(Clone, Copy, Debug)]
@@ -389,6 +461,7 @@ pub struct SunShadows {
     h_pipe: wgpu::RenderPipeline,
     v_pipe: wgpu::RenderPipeline,
     drawn: [Option<Drawn>; CASCADES],
+    blurred: [Option<Blurred>; CASCADES],
     last_tiles: Option<[u32; CASCADES]>,
     had_moving: bool,
     needs_clear: bool,
@@ -434,7 +507,10 @@ impl SunShadows {
                     sample_count: 1,
                     dimension: wgpu::TextureDimension::D2,
                     format: ATLAS_FORMAT,
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                    // (the tests read the atlas back)
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                        | wgpu::TextureUsages::TEXTURE_BINDING
+                        | if cfg!(test) { wgpu::TextureUsages::COPY_SRC } else { wgpu::TextureUsages::empty() },
                     view_formats: &[],
                 })
                 .create_view(&Default::default())
@@ -593,6 +669,7 @@ impl SunShadows {
             h_pipe,
             v_pipe,
             drawn: [None; CASCADES],
+            blurred: [None; CASCADES],
             last_tiles: None,
             had_moving: false,
             needs_clear: true,
@@ -674,6 +751,7 @@ impl SunShadows {
             return false;
         }
         self.needs_clear = false;
+        self.blurred = [None; CASCADES];
         let far_p = mech::EVSM_POS_EXP.exp() as f64;
         let far_n = -(-mech::EVSM_NEG_EXP).exp() as f64;
         drop(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -733,6 +811,12 @@ impl SunShadows {
         queue.write_buffer(&self.pass_buf, 0, &data);
     }
 
+    /// Whether cascade `i`'s next blur can leave out what did not change.
+    #[cfg(test)]
+    pub fn keeps_blur(&self, i: usize) -> bool {
+        self.blurred[i].is_some()
+    }
+
     /// Binds cascade `i`'s constants as group 1 of a depth pass.
     pub fn bind(&self, pass: &mut wgpu::RenderPass, i: usize) {
         pass.set_bind_group(1, &self.pass_bg, &[(i as u64 * PASS_STRIDE) as u32]);
@@ -761,23 +845,39 @@ impl SunShadows {
         })
     }
 
-    /// Cascade `i`'s depth (in the depth map's corner) to blurred moments
-    /// in its atlas tile.
-    pub fn blur(&self, encoder: &mut wgpu::CommandEncoder, c: &Cascade, i: usize) {
-        self.blur_from(encoder, c, i, None);
-    }
-
-    /// Like [`Self::blur`], reading `depth_bg` (from [`Self::bind_depth`]) when
-    /// provided instead of the shared depth map.
+    /// Cascade `i`'s depth to blurred moments in its atlas tile. The depth is
+    /// `depth_bg` (from [`Self::bind_depth`]) or the shared depth map's corner.
+    ///
+    /// `still` names the cached depth of the still casters under this frame's
+    /// moving ones, and `moving` the texels those can cover. While the still
+    /// casters stay the same, only texels that a moving caster covers now or
+    /// covered at the last blur can differ, so only those and the kernel's
+    /// reach around them are blurred again. None: the whole tile.
     pub fn blur_from(
-        &self,
+        &mut self,
         encoder: &mut wgpu::CommandEncoder,
         c: &Cascade,
         i: usize,
         depth_bg: Option<&wgpu::BindGroup>,
+        still: Option<(u64, Option<TexelRect>)>,
     ) {
         let offset = [(i as u64 * PASS_STRIDE) as u32];
         let tile = self.tile_side(c.tile);
+        let now = still.map(|(still, moving)| Blurred { cascade: *c, still, moving });
+        let last = std::mem::replace(&mut self.blurred[i], now);
+        let changed = match (last, now) {
+            (Some(last), Some(now)) if last.still == now.still && last.cascade == now.cascade => {
+                match (last.moving, now.moving) {
+                    (Some(a), Some(b)) => a.union(b),
+                    (Some(a), None) | (None, Some(a)) => a,
+                    (None, None) => return,
+                }
+            }
+            _ => TexelRect::all(tile),
+        };
+        let down = changed.grown([KERNEL_REACH; 2], tile);
+        // (the pass down reads this many rows above and below its own)
+        let across = down.grown([1, KERNEL_REACH], tile);
         let ox = c.origin[0] / self.scale;
         let oy = c.origin[1] / self.scale;
         let t = tile as f32;
@@ -799,14 +899,14 @@ impl SunShadows {
         {
             let mut pass = begin(encoder, &self.temp_view);
             pass.set_viewport(0.0, 0.0, t, t, 0.0, 1.0);
-            pass.set_scissor_rect(0, 0, tile, tile);
+            pass.set_scissor_rect(across.min[0], across.min[1], across.size()[0], across.size()[1]);
             pass.set_pipeline(&self.h_pipe);
             pass.set_bind_group(0, depth_bg.unwrap_or(&self.h_bg), &offset);
             pass.draw(0..3, 0..1);
         }
         let mut pass = begin(encoder, &self.atlas_view);
         pass.set_viewport(ox as f32, oy as f32, t, t, 0.0, 1.0);
-        pass.set_scissor_rect(ox, oy, tile, tile);
+        pass.set_scissor_rect(ox + down.min[0], oy + down.min[1], down.size()[0], down.size()[1]);
         pass.set_pipeline(&self.v_pipe);
         pass.set_bind_group(0, &self.pass_bg, &offset);
         pass.set_bind_group(1, &self.v_bg, &[]);
@@ -864,6 +964,32 @@ mod tests {
             let v = EVSM_V_WEIGHTS[k][0] + 2.0 * EVSM_V_WEIGHTS[k][1..].iter().sum::<f32>();
             assert!((h - 1.0).abs() < 1e-5 && (v - 1.0).abs() < 1e-5, "level {}", k + 1);
         }
+    }
+
+    #[test]
+    fn kernels_stay_inside_their_reach() {
+        for o in EVSM_V_OFFSETS.iter().flatten() {
+            assert!(o.ceil() < KERNEL_REACH as f32, "{o}");
+        }
+        assert!(EVSM_H_WEIGHTS[0].len() as u32 <= KERNEL_REACH);
+    }
+
+    #[test]
+    fn moving_casters_cover_the_texels_their_points_reach() {
+        let sun = Vec3::new(-0.474_896, 0.822_544, 0.312_882);
+        let c = cascades(Vec3::new(40.0, 15.0, 300.0), Vec3::new(0.9, -0.3, 0.1).normalize(), [0.9, 0.5], sun, 0.2)[2];
+        let at = c.centre + c.right * 12.0 - c.up * 30.0;
+        let rect = covered(&c, c.tile, [(at, 3.0)].into_iter()).expect("inside the tile");
+        for k in 0..64 {
+            let a = k as f32 * 0.7;
+            let dir = Vec3::new(a.sin(), (a * 1.7).cos(), (a * 0.3).sin()).normalize();
+            let uv = c.local_rel().project_point3(at + dir * 3.0 - c.centre) * c.tile as f32;
+            assert!(uv.x > rect.min[0] as f32 && uv.x < rect.max[0] as f32, "{uv} {rect:?}");
+            assert!(uv.y > rect.min[1] as f32 && uv.y < rect.max[1] as f32, "{uv} {rect:?}");
+        }
+        assert!(rect.size()[0] < 40, "{rect:?}");
+        assert_eq!(covered(&c, c.tile, [(c.centre + c.right * c.radius * 3.0, 1.0)].into_iter()), None);
+        assert_eq!(covered(&c, c.tile, [(Vec3::NAN, 1.0)].into_iter()), Some(TexelRect::all(c.tile)));
     }
 
     #[test]
