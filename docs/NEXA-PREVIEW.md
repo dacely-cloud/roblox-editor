@@ -93,7 +93,8 @@ Use one frame per file revision and discard the frame on error or close.
 The player runs in a Web Worker and draws to an OffscreenCanvas, so opening a
 large place or starting Play never holds the page or an embedding page that
 shares its process. The worker unpacks and compiles the runtime, reads the
-place, runs the game and starts the texture and mesh decode workers. The page
+place, runs the game and starts the texture and mesh decode workers, each only
+when there is something to decode (it holds the runtime's memory again). The page
 (`web/preview/page.js`) forwards input and the canvas size, polls gamepads,
 holds the pointer lock and the hidden text field for game text boxes, and
 plays sound, which workers cannot do. `web/preview/worker.js` is the other

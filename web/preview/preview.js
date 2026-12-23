@@ -190,34 +190,40 @@ function decodeWorkers(module, script, count) {
     pending.clear();
     URL.revokeObjectURL(source);
   }
-  try {
-    for (let i = 0; i < count; ++i) {
-      const entry = {worker: new Worker(source, {name: 'preview-decode'}), load: 0};
-      entry.worker.onmessage = ({data}) => {
-        const job = pending.get(data?.id);
-        if (!job) return;
-        pending.delete(data.id);
-        entry.load--;
-        if (data.result instanceof Uint8Array) job.resolve(data.result);
-        else if (typeof data.error === 'string') job.resolve(data.error.slice(0, 500));
-        else job.reject(new Error('Decode worker failed'));
-      };
-      // A worker's uncaught error would also reach its creator, where it ends the
-      // playtest. Cancel it: the engine decodes in its own thread from here on.
-      entry.worker.onerror = event => {
-        event.preventDefault();
-        stop();
-      };
-      entry.worker.onmessageerror = stop;
-      entry.worker.postMessage({module});
-      workers.push(entry);
-    }
-  } catch {
-    stop();
-    return null;
+  // Each worker holds the engine's memory a second time, so none starts before
+  // there is something to decode, and the next only when the others are busy.
+  function startWorker() {
+    const entry = {worker: new Worker(source, {name: 'preview-decode'}), load: 0};
+    entry.worker.onmessage = ({data}) => {
+      const job = pending.get(data?.id);
+      if (!job) return;
+      pending.delete(data.id);
+      entry.load--;
+      if (data.result instanceof Uint8Array) job.resolve(data.result);
+      else if (typeof data.error === 'string') job.resolve(data.error.slice(0, 500));
+      else job.reject(new Error('Decode worker failed'));
+    };
+    // A worker's uncaught error would also reach its creator, where it ends the
+    // playtest. Cancel it: the engine decodes in its own thread from here on.
+    entry.worker.onerror = event => {
+      event.preventDefault();
+      stop();
+    };
+    entry.worker.onmessageerror = stop;
+    entry.worker.postMessage({module});
+    workers.push(entry);
+    return entry;
   }
-  function offload(kind, bytes, args) {
-    const entry = workers.reduce((best, each) => (each.load < best.load ? each : best));
+  async function offload(kind, bytes, args) {
+    let entry = workers.reduce((best, each) => (best && best.load <= each.load ? best : each), null);
+    if (!entry || (entry.load && workers.length < count)) {
+      try {
+        entry = startWorker();
+      } catch (error) {
+        stop();
+        throw error;
+      }
+    }
     const id = ++next;
     const owned = bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength ? bytes : bytes.slice();
     return new Promise((resolve, reject) => {
