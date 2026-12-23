@@ -878,6 +878,7 @@ M.GetUserSubscriptionStatusAsync=function(self,player,id)
     subscription_id(id)
     local override=__ws_subscription_override and __ws_subscription_override('status',player.UserId,id)
     if override then task.wait();return override end
+    if __ws_test_subscription and __ws_test_subscription(player.UserId,id) then task.wait();return {IsSubscribed=true,IsRenewing=true} end
     local v=fetch('GetUserSubscriptionStatusAsync',player.UserId,id)
     return {IsSubscribed=v.isSubscribed==true,IsRenewing=v.isRenewing==true}
 end

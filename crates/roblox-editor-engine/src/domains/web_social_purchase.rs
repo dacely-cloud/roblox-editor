@@ -223,6 +223,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         let (k, v) = entry?;
         target.set(k, v)?
     }
+    lua.globals().set("__ws_test_subscription", module.get::<mlua::Function>("subscribed")?)?;
     lua.set_named_registry_value("web_social.purchase", module)
 }
 
@@ -236,6 +237,8 @@ local function service_of(kind) return game:GetService(kind=='Commerce' and 'Com
 -- With no web there are no product details. The prompt then sells a test item
 -- in its place, so a game's receipts and finished events can still be tried.
 local noted=false
+local subscribed={} -- test subscriptions, by player and id
+function module.subscribed(user,id) return subscribed[user..':'..id]==true end
 local ownable={Asset=true,GamePass=true,Bundle=true} -- (a product can be bought again)
 local function test_item(request)
     if not (ctx.offline and ctx.offline()) then return end
@@ -262,6 +265,10 @@ local function fire(request,purchased)
         ctx.fire(request.service,'PromptBulkPurchaseFinished',request.player,status,ctx.bulk.results(request.id,statuses));return
     end
     if purchased and ctx.owned and ownable[request.kind] then ctx.owned(request.kind,request.player.UserId,request.id) end
+    if purchased and request.kind=='Subscription' and request.test then
+        subscribed[request.player.UserId..':'..request.id]=true
+        if ctx.server() then ctx.fire(game:GetService('Players'),'UserSubscriptionStatusChanged',request.player,request.id) end
+    end
     local who=request.kind=='Product' and request.player.UserId or request.player
     ctx.fire(request.service,events[request.kind],who,request.id,purchased)
 end
@@ -337,7 +344,7 @@ function module.confirm(token)
     local request=client[token]
     if not request or request.closed or request.purchased or request.error then return end
     request.purchased=true
-    if ctx.peer() and not ctx.server() then ctx.send(request.service,'purchase',token,request.price)
+    if ctx.peer() and not ctx.server() then ctx.send(request.service,'purchase',token,request.price,request.test)
     else
         local server=pending[token];if server then server.purchased=true;receipt(server) end
         if request.kind=='RobloxSubscription' and ctx.mock_subscription then ctx.mock_subscription(request.player) end
@@ -456,7 +463,7 @@ function module.pump()
         if request.closed then return end
         if not ok then
             local test=test_item(request)
-            if test then ok,info=true,test end
+            if test then ok,info,request.test=true,test,true end
         end
         request.error=not ok
         if ok and request.kind=='RobloxSubscription' then
@@ -484,7 +491,7 @@ function module.pump()
             request.price=info.PriceInRobux or info.priceInRobux or info.price or (info.product and info.product.priceInRobux) or 0
             if info.__owned then request.error=true;request.message='You already own this item. Your account has not been charged.'
             elseif info.IsForSale==false or info.isForSale==false or (info.product and info.product.isForSale==false) then request.error=true;request.message='This item is not currently for sale. Your account has not been charged.' end
-            if pending[request.token] then pending[request.token].price=request.price end
+            if pending[request.token] then pending[request.token].price=request.price;pending[request.token].test=request.test end
         end
         render(request)
     end)
@@ -520,7 +527,7 @@ function module.receive(service,sender,verb,token,a,b,c)
     local request=pending[token]
     if not request or request.player~=sender then return end
     if verb=='purchase' and not request.purchased then
-        request.purchased=true;request.price=tonumber(a) or 0;receipt(request)
+        request.purchased=true;request.price=tonumber(a) or 0;request.test=b==true and ctx.offline and ctx.offline() or nil;receipt(request)
         if request.kind=='RobloxSubscription' and ctx.mock_subscription then ctx.mock_subscription(request.player) end
     elseif verb=='complete' then complete_server(token,sender,a) end
 end
@@ -809,7 +816,8 @@ m.methods.BindReceiptHandler(market,'RobuxTransferSender',function(r) table.inse
 local got;coroutine.wrap(function() got=m.methods.PromptRobuxTransferAsync(market,player,55,20) end)();token=tostring(seq);m.confirm(token);m.close(token)
 assert(log[6][1]=='transfer' and log[6][2].CurrencySpent==20 and log[6][2].TransferRequestId==got and log[7]==nil)
 m.methods.PromptSubscriptionPurchase(market,player,'EXP-1');token=tostring(seq);m.confirm(token);m.close(token)
-assert(log[7][1]=='PromptSubscriptionPurchaseFinished' and log[7][3]=='EXP-1' and log[7][4]==true)
+assert(log[7][1]=='UserSubscriptionStatusChanged' and log[7][2]==player and log[7][3]=='EXP-1' and m.subscribed(123,'EXP-1'))
+assert(log[8][1]=='PromptSubscriptionPurchaseFinished' and log[8][3]=='EXP-1' and log[8][4]==true)
 assert(warned==1)
 for _,bad in {{},{{Type=asset,Id='x'}},{{Id='1'}},{{Type=asset,Id='1',PurchaseOptions={{Type='Timed'}}}}} do assert(not pcall(m.methods.PromptBulkPurchase,market,player,bad,{})) end
 "#).exec()
