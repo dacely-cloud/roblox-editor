@@ -55,6 +55,11 @@ const place = standalone ? (await import('./playback-snapshot.mjs')).clip : disc
   : await readFile(fixture);
 if (snapshot) assert.equal(place.subarray(0, 8).toString(), 'NEXAPAK1', 'Supply the prepared asset snapshot');
 assert.ok(place.length < 64 * 1024, 'Use the test place or its binary conversion');
+const mobile = String(fixture).endsWith('mobile.rbxlx');
+// The record the website plays with: Roblox's own scripts and character (docs/NEXA-PREVIEW.md).
+const record = mobile && process.env.STUDIO_PLAY_RECORD ? await readFile(process.env.STUDIO_PLAY_RECORD) : undefined;
+if (record) assert.equal(record.subarray(0, 8).toString(), 'NEXAAVT1', 'STUDIO_PLAY_RECORD is no play record');
+const sizes = record ? [{width: 390, height: 664}, {width: 750, height: 340}] : [{width: 600, height: 400}];
 const servers = [];
 async function listen(handler) {
   const server = createServer(handler).listen(0, '127.0.0.1');
@@ -98,7 +103,7 @@ function browserSession(browser, onRequest, onWorker, onContext) {
   });
 }
 
-async function verify(browser, host, origin, layout) {
+async function verify(browser, host, origin, layout, size) {
   const requests = [];
   const workers = [];
   const contexts = [];
@@ -138,10 +143,10 @@ async function verify(browser, host, origin, layout) {
       source: 'delete HTMLCanvasElement.prototype.transferControlToOffscreen;',
     });
   }
-  const mobile = String(fixture).endsWith('mobile.rbxlx');
   if (mobile) {
     await call('Emulation.setTouchEmulationEnabled', {enabled: true, maxTouchPoints: 5});
   }
+  if (record) await call('Emulation.setDeviceMetricsOverride', {...size, deviceScaleFactor: 0, mobile: true});
   await call('Page.navigate', {url: host + '/'});
   async function expect(type) {
     for (let i = 0; i < 180; i++) {
@@ -160,7 +165,7 @@ async function verify(browser, host, origin, layout) {
   }
   // Evaluates where the player draws. Set once it draws with WebGPU.
   let inPlayer;
-  async function screenshot(delay = 1500, clip = {x: 0, y: 0, width: 600, height: 400}) {
+  async function screenshot(delay = 1500, clip = {x: 0, y: 0, ...size}) {
     await pause(delay);
     if (inPlayer) return inPlayer(readFrame(clip));
     return (await call('Page.captureScreenshot', {format: 'png', clip: {...clip, scale: 1}})).data;
@@ -394,12 +399,17 @@ async function verify(browser, host, origin, layout) {
     const {checkAvatar} = await import('./avatar.mjs');
     return checkAvatar({command, evaluate, expect, origin, screenshot});
   }
+  if (record) {
+    await evaluate(`fetch('/record').then(response => response.arrayBuffer()).then(bytes =>
+      frames[0].postMessage({channel, type: 'addAssets', bytes, count: 1}, '${origin}', [bytes]))`);
+    await expect('assetsAdded');
+  }
   await command('play', 'playing');
   const apart = workers.some(({targetInfo}) => targetInfo.title === 'preview-simulation');
   assert.equal(apart, layout === 'apart' && !model, 'The scripts run on the wrong side');
   if (mobile) {
     const {checkMobile} = await import('./mobile.mjs');
-    return checkMobile(call, evaluate, command, screenshot);
+    return checkMobile(call, evaluate, command, screenshot, size, !!record);
   }
   if (String(fixture).endsWith('typing.rbxlx')) {
     const {checkTyping} = await import('./typing.mjs');
@@ -608,7 +618,7 @@ async function verify(browser, host, origin, layout) {
   console.log(extension, 'cross-origin load, animation, restart, restore and offline checks passed.');
 }
 
-async function checkLayout(layout) {
+async function checkLayout(layout, size) {
   const profile = await mkdtemp(join(tmpdir(), 'nexa-preview-'));
   let browser;
   let watchdog;
@@ -630,7 +640,8 @@ async function checkLayout(layout) {
       if (name === 'preview.js') return response.end(player);
       createReadStream(new URL(name, base)).pipe(response);
     });
-    const host = await listen((_, response) => {
+    const host = await listen((request, response) => {
+      if (record && request.url === '/record') return response.end(record);
       response.setHeader('Content-Type', 'text/html');
       response.end(`<!doctype html><link rel="icon" href="data:,"><body style="margin:0"><script>
         window.messages = [];
@@ -662,7 +673,7 @@ async function checkLayout(layout) {
           }
           frames[0].postMessage(command, '${origin}', command.bytes ? [command.bytes] : []);
         };
-      </script><iframe width="600" height="400" style="border:0" referrerpolicy="origin"
+      </script><iframe width="${size.width}" height="${size.height}" style="border:0" referrerpolicy="origin"
         sandbox="allow-same-origin allow-scripts allow-pointer-lock" src="${origin}/preview/index.html${desktop ? '#desktop' : lossBackend === 'webgpu' ? '?webgpu=1' : ''}"></iframe>`);
     });
     // A forced vendor ICD can override --use-angle=swiftshader on Linux.
@@ -682,8 +693,8 @@ async function checkLayout(layout) {
       ...(hardware ? ['--use-gl=angle', '--use-angle=vulkan'] : ['--enable-unsafe-swiftshader', '--use-angle=swiftshader']),
       '--remote-debugging-pipe', '--user-data-dir=' + profile, 'about:blank'
     ], {env, stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe']});
-    watchdog = setTimeout(() => browser.kill(), 120_000);
-    await verify(browser, host, origin, layout);
+    watchdog = setTimeout(() => browser.kill(), record ? 400_000 : 120_000);
+    await verify(browser, host, origin, layout, size);
   } finally {
     clearTimeout(watchdog);
     for (const server of servers.splice(0)) server.close();
@@ -694,5 +705,5 @@ async function checkLayout(layout) {
 
 for (const layout of layouts) {
   console.log(layout === 'apart' ? 'Scripts in a worker of their own:' : 'Scripts and drawing together:');
-  await checkLayout(layout);
+  for (const size of sizes) await checkLayout(layout, size);
 }

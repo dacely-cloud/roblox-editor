@@ -33,6 +33,16 @@ Run `node checks/nexa-preview/check.mjs checks/nexa-preview/occlusion.rbxlx`
 to check depth on a SurfaceGui. A blue pillar should hide the center of the
 red panel until H turns on AlwaysOnTop. A second press restores occlusion.
 
+Before a release, play as a phone does: with Roblox's own scripts (the record
+from [Pictures of the stock controls](#pictures-of-the-stock-controls)), drawn in
+the page, upright and sideways. The check looks for the thumbstick and the jump
+button, walks, turns the camera, jumps and restarts:
+
+```sh
+STUDIO_PLAY_RECORD=/tmp/record.bin PREVIEW_THREAD=frame PREVIEW_SIMULATION=apart \
+  node checks/nexa-preview/check.mjs checks/nexa-preview/mobile.rbxlx
+```
+
 ## Build and serve
 
 Install the Rust WASM target and WASI SDK as described in [WEB.md](WEB.md).

@@ -41,7 +41,7 @@
             local signals = {}
             for i = 1, 5 do
                 local f = Instance.new("Frame")
-                f.Position = UDim2.fromOffset(140 + (i-1)*64, 80)
+                f.Position = UDim2.fromOffset(24 + (i-1)*64, 80)
                 f.Size = UDim2.fromOffset(48, 40)
                 f.BackgroundColor3 = Color3.new(1,0,0)
                 f.Parent = gui
@@ -58,7 +58,9 @@
             local hum = char:WaitForChild("Humanoid")
             task.wait(0.35)
             if not game:GetService("UserInputService").TouchEnabled then return end
-            if not pg:FindFirstChild("JumpButton", true) or not pg:FindFirstChild("ThumbstickKnob", true) then return end
+            -- The built-in thumbstick, or the one of Roblox's own PlayerModule.
+            local stick = pg:FindFirstChild("ThumbstickKnob", true) or pg:FindFirstChild("ThumbstickEnd", true)
+            if not pg:FindFirstChild("JumpButton", true) or not stick then return end
             local start = root.Position
             local look
             mark(1)
