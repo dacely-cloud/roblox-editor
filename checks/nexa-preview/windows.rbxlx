@@ -29,5 +29,6 @@ service("UserInputService").InputBegan:Connect(function(input)
   local at = table.find(KEYS, input.KeyCode.Name)
   if at then task.spawn(ASK[at]) end
 end)
+service("MarketplaceService").PromptGamePassPurchaseFinished:Connect(function(_, _, bought) print("bought: " .. tostring(bought)) end)
 print("windows ready")
 ]]></ProtectedString></Properties></Item></Item></Item></roblox>

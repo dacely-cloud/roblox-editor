@@ -62,7 +62,8 @@ const place = standalone ? (await import('./playback-snapshot.mjs')).clip : disc
 if (snapshot) assert.equal(place.subarray(0, 8).toString(), 'NEXAPAK1', 'Supply the prepared asset snapshot');
 assert.ok(place.length < 64 * 1024, 'Use the test place or its binary conversion');
 const fingers = String(fixture).endsWith('fingers.rbxlx');
-const mobile = fingers || String(fixture).endsWith('mobile.rbxlx');
+const windows = String(fixture).endsWith('windows.rbxlx');
+const mobile = fingers || String(fixture).endsWith('mobile.rbxlx') || windows && process.env.PREVIEW_TOUCH === '1';
 // The record the website plays with: Roblox's own scripts and character (docs/NEXA-PREVIEW.md).
 const record = mobile && process.env.STUDIO_PLAY_RECORD ? await readFile(process.env.STUDIO_PLAY_RECORD) : undefined;
 if (record) assert.equal(record.subarray(0, 8).toString(), 'NEXAAVT1', 'STUDIO_PLAY_RECORD is no play record');
@@ -466,13 +467,13 @@ async function verify(browser, host, origin, layout, size) {
     const {checkFingers} = await import('./fingers.mjs');
     return checkFingers({call, evaluate, command, contexts, origin, size});
   }
+  if (windows) {
+    const {checkWindows} = await import('./windows.mjs');
+    return checkWindows(call, evaluate, command, origin, mobile);
+  }
   if (mobile) {
     const {checkMobile} = await import('./mobile.mjs');
     return checkMobile(call, evaluate, command, screenshot, size, !!record);
-  }
-  if (String(fixture).endsWith('windows.rbxlx')) {
-    const {checkWindows} = await import('./windows.mjs');
-    return checkWindows(call, evaluate, command, origin);
   }
   if (String(fixture).endsWith('typing.rbxlx')) {
     const {checkTyping} = await import('./typing.mjs');
