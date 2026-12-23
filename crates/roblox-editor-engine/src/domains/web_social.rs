@@ -380,6 +380,31 @@ mod tests {
         rt.leave();Ok(())
     }
     #[test]
+    fn an_arriving_client_hears_of_its_teleport_once() -> mlua::Result<()> {
+        use crate::play_teleport::{set_arrival, Arrival, TEST_LOCK};
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let data = Some(r#"{"from":"hub"}"#.to_string());
+        set_arrival(Some(Arrival { source_place_id: 1, source_universe_id: 9, data_json: data, members: None }));
+        let run = || -> mlua::Result<()> {
+            let mut world = World::new(roblox_editor_core::doc::Document::new_place(), RunMode::Run);
+            world.side = Side::Client;
+            let rt = Runtime::new().map_err(rt_err)?;
+            rt.enter(world);
+            rt.bind_globals()?;
+            rt.lua.load("heard={};game:GetService('TeleportService').LocalPlayerArrivedFromTeleport:Connect(function(gui,data) table.insert(heard,{gui=gui,from=data.from}) end)").exec()?;
+            for _ in 0..6 {
+                announce_arrival(&rt.lua)?;
+                rt.dispatch();
+            }
+            rt.lua.load("assert(#heard==1 and heard[1].gui==nil and heard[1].from=='hub',#heard)").exec()?;
+            rt.leave();
+            Ok(())
+        };
+        let result = run();
+        set_arrival(None);
+        result
+    }
+    #[test]
     fn studio_points_and_matchmaking_state() -> mlua::Result<()> {
         let lua = Lua::new();
         let r = Ref::new();
