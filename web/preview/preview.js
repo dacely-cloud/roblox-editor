@@ -424,6 +424,9 @@ function gameAct(value) {
 
 // How long a place may take to open again after a fault.
 const REOPENING_MS = 90_000;
+// How long a game has to run before its earlier faults are forgotten.
+const STEADY_MS = 300_000;
+const TOO_OFTEN = 'The game stopped four times in a row. This device may be short of memory: close other tabs and apps, then retry.';
 
 // A website can also supply the pinned runtime over a private port in an
 // opaque frame. Only the ordinary dedicated host uses window messaging.
@@ -495,7 +498,7 @@ async function boot(origin, isolated) {
     const touch = touchPrimary(navigator, coarse);
     if (touch) document.body.classList.add('touch');
     // What the game was given, to open the place again if it loses the GPU.
-    const given = {place: null, assets: [], playing: false, quality: null, losses: 0, lostAt: 0};
+    const given = {place: null, assets: [], playing: false, quality: null, losses: 0, since: 0};
     const options = {
       bindings, wasm, desktop, touch, audio, crew,
       simulation: glue && simulationWorkerScript(glue),
@@ -546,43 +549,71 @@ async function boot(origin, isolated) {
       canvas = fresh;
       return framePlayer(canvas, options);
     };
-    async function reopen(lost) {
-      const focused = document.hasFocus() && document.activeElement !== document.body;
+    // The player that runs or loads now. `player` promises it once it is ready.
+    let current;
+    // Ends it at once: what it still owed settles, and its memory is free for the next.
+    function giveBack() {
       try {
-        (await lost)?.destroy();
+        current?.destroy();
       } catch {
         // A player without its GPU may not shut down cleanly.
       }
-      const next = await afterGpuRestart(inPage);
-      if (given.place) {
-        const {name, bytes, assetReplies} = given.place;
-        await next.load(name, await bytes.arrayBuffer(), assetReplies);
+      current = undefined;
+    }
+    let tries = 0;
+    async function reopen() {
+      const focused = document.hasFocus() && document.activeElement !== document.body;
+      const turn = ++tries;
+      giveBack();
+      try {
+        const next = await afterGpuRestart(inPage);
+        if (turn !== tries) {
+          next.destroy();
+          return player;
+        }
+        current = next;
+        if (given.place) {
+          const {name, bytes, assetReplies} = given.place;
+          await next.load(name, await bytes.arrayBuffer(), assetReplies);
+        }
+        for (const {count, bytes} of given.assets) await next.addAssets(count, await bytes.arrayBuffer());
+        if (given.quality !== null) await next.quality(given.quality);
+        if (given.playing) await next.play(false);
+        // This one may have ended meanwhile too. Then the one after it counts.
+        if (turn !== tries) return player;
+        if (focused) canvas.focus({preventScroll: true});
+        return next;
+      } catch (error) {
+        if (turn !== tries) return player;
+        throw error;
       }
-      for (const {count, bytes} of given.assets) await next.addAssets(count, await bytes.arrayBuffer());
-      if (given.quality !== null) await next.quality(given.quality);
-      if (given.playing) await next.play(false);
-      if (focused) canvas.focus({preventScroll: true});
-      return next;
     }
     // Starts the place again. `why` goes to the Output the new game has cleared.
     async function recover(why, giveUp = lostGpu) {
-      // A machine that keeps losing its GPU gets the message instead of another try.
+      // A game that ends again within STEADY_MS of each start gets the message
+      // instead of a fourth try. The start itself does not count: a slow phone
+      // may need a minute for it, and would go on for ever.
       const now = performance.now();
-      given.losses = now - given.lostAt < 60_000 ? given.losses + 1 : 1;
-      given.lostAt = now;
-      if (failed || !player || given.losses > 3) return giveUp();
+      given.losses = given.since && now - given.since >= STEADY_MS ? 1 : given.losses + 1;
+      given.since = 0;
+      if (failed || !player) return giveUp();
+      if (given.losses > 3) {
+        fail(TOO_OFTEN);
+        return giveBack();
+      }
       audio.stopAll();
       status.textContent = 'Reopening the place…';
       reply('reopening');
-      const attempt = reopen(player);
+      const attempt = reopen();
       player = attempt;
       // The host takes 12 s without a frame for a dead player, and loading again may take longer.
       const until = now + REOPENING_MS;
       const alive = setInterval(() => { if (performance.now() < until) options.on.frame(); }, 2000);
       try {
         const next = await attempt;
-        if (failed) next.destroy();
+        if (failed) giveBack();
         else if (player === attempt) {
+          given.since = performance.now();
           status.textContent = '';
           if (given.playing) reply('playing');
           post({channel, type: 'output', lines: [['error', why]], cleared: false});
@@ -597,13 +628,14 @@ async function boot(origin, isolated) {
     player = await backgroundPlayer(canvas, options);
     if (failed) return player?.destroy();
     player ??= await inPage();
+    current = player;
     if (desktop && !player.renderer) {
       player.destroy();
       return fail('Could not verify GPU acceleration. Download the place to open it in Studio.');
     }
-    window.addEventListener('pagehide', async () => {
+    window.addEventListener('pagehide', () => {
       port?.close();
-      (await player).destroy();
+      giveBack();
     }, {once: true});
     let opened = false;
     (port ?? window).addEventListener('message', async event => {

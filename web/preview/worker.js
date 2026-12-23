@@ -297,19 +297,20 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
   // end: a minute, or two for a place that loads. All of this counts while the
   // page itself runs, not by the clock.
   let silent = 0;
-  const watch = setInterval(() => {
+  let watch, pulse;
+  function look() {
     if (stopped !== undefined && visible && ++stopped === 8) return broke('Their worker ended.');
     if (!visible || !loading && (!running || ready && !pending)) return heard();
     silent++;
     if (silent % 2 === 0) post({type: 'frame'});
     if (silent === 8 && running && shown) post({type: 'waiting', on: true});
     if (silent === (loading && began ? 120 : 60) && stopped === undefined) broke('They did not answer.');
-  }, 1000);
+  }
   function heard() {
     if (silent >= 8 && running) post({type: 'waiting', on: false});
     silent = 0;
   }
-  // Settles once a crew has answered. Assets that arrive before it wait.
+  // Settles once the scripts' worker was sent the place. Assets that arrive before it wait.
   let opening;
   // One act at a time, and the questions the simulation has not answered yet.
   let act, asked = 0;
@@ -391,26 +392,26 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
     const parallel = player.load(data.name, new Uint8Array(data.bytes), data.assetReplies);
     if (data.shared || !simulationScript || typeof Worker !== 'function' || !/\.rbxlx?$/i.test(data.name)) return;
     loaded = Promise.withResolvers();
+    const sent = Promise.withResolvers();
+    opening = sent.promise;
+    loading = true;
+    watch = setInterval(look, 1000);
+    // Whatever the scripts' worker owes, a player that is given up does not wait for it.
+    const answer = owed => Promise.race([owed, loaded.promise]);
     let forget;
-    if (parallel && crew) {
-      const {promise, resolve} = Promise.withResolvers();
-      opening = promise;
-      const port = await crew();
-      if (port) {
-        port.onmessage = receive;
-        simulation = port;
-      }
-      resolve();
+    const port = parallel && crew ? await answer(crew()) : null;
+    if (gone) return sent.resolve();
+    if (port) {
+      port.onmessage = receive;
+      simulation = port;
     }
     // (A crew has its own module, and this one could not reach it from a data
     // worker, whose origin is another.)
     const code = simulation ? undefined : module;
     if (code) forget = startSimulation();
-    loading = true;
-    // (or until this player is given up)
-    await Promise.race([listen(), loaded.promise]);
-    if (gone) return forget?.();
-    simulation.postMessage({...data, type: 'load', module: code, touch: mobile}, [data.bytes]);
+    await answer(listen());
+    if (!gone) simulation.postMessage({...data, type: 'load', module: code, touch: mobile}, [data.bytes]);
+    sent.resolve();
     try {
       await loaded.promise;
     } finally {
@@ -418,6 +419,7 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
       loading = false;
       heard();
     }
+    if (gone) return;
     ready = true;
     if (quality) simulation.postMessage({type: 'quality', level: quality});
     simulation.postMessage({type: 'visible', on: visible});
@@ -437,6 +439,7 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
   function listen() {
     const {promise, resolve} = Promise.withResolvers();
     const {port1, port2} = new MessageChannel();
+    pulse = port1;
     port1.onmessage = ({data}) => {
       began = true;
       if (data === 'began') return setTimeout(resolve, 2000);
@@ -551,6 +554,7 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
     destroy() {
       gone = true;
       clearInterval(watch);
+      pulse?.close();
       loaded?.resolve();
       simulation?.terminate?.();
       actions.stopped();
