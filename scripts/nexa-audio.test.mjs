@@ -17,13 +17,13 @@ function player() {
     state = 'running';
     currentTime = 0;
     createGain() {
-      const gain = {setValueAtTime(value) { this.value = value; }};
+      const gain = {value: 1, cancelScheduledValues() {}, setValueAtTime(value) { this.value = value; }, linearRampToValueAtTime(value) { this.value = value; }};
       gains.push(gain);
-      return {gain, connect() {}, disconnect() {}};
+      return {gain, connect: node => node, disconnect() {}};
     }
     createBufferSource() {
       const source = {
-        playbackRate: {}, connect() {}, disconnect() {},
+        playbackRate: {}, connect: node => node, disconnect() {},
         start(_, offset) { this.offset = offset; },
         stop() { this.stopped = true; },
       };
@@ -39,7 +39,7 @@ function player() {
     async close() { this.state = 'closed'; }
   }
   const window = {AudioContext: Context, addEventListener() {}, removeEventListener() {}};
-  runInNewContext(code, {window});
+  runInNewContext(code, {window, setTimeout});
   const audio = window.__rswAudio;
   const play = (key, hash) => audio.play(key, bytes, hash, 0.5, 1, true, 0, 0, 0, 0, 0);
   return {audio, play, pending, sources, gains};
@@ -75,7 +75,8 @@ test('Decode parallelism is bounded and closing the frame discards queued sounds
   for (let i = 0; i < 40; ++i) play(String(i), String(i));
   await tick();
   assert.equal(pending.length, 2);
-  assert.equal(audio.playingCount(), 34);
+  // Every sound waits its turn: a place may start more at once than are decoded together.
+  assert.equal(audio.playingCount(), 40);
   audio.close();
   for (const finish of pending.splice(0)) finish();
   await tick();

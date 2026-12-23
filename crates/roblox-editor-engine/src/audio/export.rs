@@ -67,16 +67,24 @@ impl Speaker {
         Ok(Self { sounds, samples })
     }
 
-    /// Append one Play tick of interleaved signed 16-bit PCM. Defer allocating
-    /// silent prefixes until a real sample arrives. Never gate quiet effects.
-    pub fn tick(&mut self, previous_ticks: u32, pcm: &mut Vec<u8>) {
-        let graph = {
+    /// One Play tick of interleaved stereo, not clipped.
+    pub fn block(&mut self) -> Vec<f32> {
+        let mut block = {
             let mut bus = BUS.lock().unwrap();
             std::mem::replace(&mut bus.as_mut().unwrap().graph, vec![0.0; self.samples])
         };
+        for sample in &mut block {
+            *sample += self.sounds.next().unwrap_or(0.0);
+        }
+        block
+    }
+
+    /// Append one Play tick of interleaved signed 16-bit PCM. Defer allocating
+    /// silent prefixes until a real sample arrives. Never gate quiet effects.
+    pub fn tick(&mut self, previous_ticks: u32, pcm: &mut Vec<u8>) {
+        let mixed = self.block();
         let mut block = vec![0u8; self.samples * 2];
-        for (sample, dest) in graph.iter().zip(block.chunks_exact_mut(2)) {
-            let value = sample + self.sounds.next().unwrap_or(0.0);
+        for (value, dest) in mixed.iter().zip(block.chunks_exact_mut(2)) {
             let quantized = (value * 32768.0).round() as i16;
             dest.copy_from_slice(&quantized.to_le_bytes());
         }

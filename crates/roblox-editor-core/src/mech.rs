@@ -1470,6 +1470,33 @@ pub const ASSET_WORK_THREADS: usize = 4; // most asset worker threads (half the 
 pub const MESH_UPLOAD_BUDGET_BYTES: usize = 8 << 20; // parsed mesh bytes uploaded per frame before the rest wait a frame (estimated: an R15 body part is ~0.1 MB; Roblox's render thread allows 128 MiB / 500 ms per call, DFInt::RenderMeshBulkUpload*, but there it doesn't stall the frame's gameplay)
 pub const MESH_UPLOAD_BUDGET_MS: f32 = 3.0; // mesh upload time per frame before the rest wait a frame (estimated; textures keep their 6 ms, Roblox's FInt::RenderTextureProcessingBudgetMilliseconds is 4)
 pub const AUDIO_SYNC_DECODE_BYTES: usize = 64 << 10; // compressed audio decoded on the game thread per frame, so a cached AudioPlayer asset is ready in the frame it's parented; the rest decode on the workers (estimated: mp3s decoded here at 5-14 MB/s, so at most ~12 ms a frame; Roblox hands every AudioPlayer load off)
+
+// ------------------------------------------------- acoustic simulation
+//
+// SoundService.AcousticSimulationEnabled. Roblox documents what acts on a
+// sound (AudioCanCollide, thickness and Density, AcousticAbsorption, corners)
+// but no numbers, so every value here is an estimate.
+
+pub const ACOUSTIC_METRES: f32 = 0.28; // metres in a stud (estimated: Roblox's 9.81 m/s² ≈ 35 studs/s²)
+pub const ACOUSTIC_SOUND_SPEED: f32 = 343.0; // m/s (air at 20 °C)
+pub const ACOUSTIC_WALL_MASS: f32 = 8.0; // loss through walls = ACOUSTIC_WALL_DB × log10(1 + this × thickness in studs × Density) (estimated, softened mass law)
+pub const ACOUSTIC_WALL_DB: [f32; 3] = [10.0, 20.0, 30.0]; // … below 400 Hz, up to 4 kHz, above: one stud of Plastic takes 8 / 16 / 25 dB (estimated)
+pub const ACOUSTIC_WALLS: usize = 8; // walls followed on the direct line (estimated)
+pub const ACOUSTIC_BEND_DB: [f32; 3] = [3.0, 7.0, 14.0]; // loss for each quarter turn around corners, per band (estimated)
+pub const ACOUSTIC_BOX: f32 = 3.0; // studs, the smallest box a way around is searched on (estimated: passes a 4-stud doorway)
+pub const ACOUSTIC_BOX_SIZES: u8 = 4; // box sizes, each twice the last (estimated; staff: the size depends on the distance)
+pub const ACOUSTIC_BOXES_ACROSS: f32 = 20.0; // boxes between listener and emitter before the next size (estimated)
+pub const ACOUSTIC_BOXES_MAX: usize = 3000; // boxes opened before a search gives up (estimated)
+pub const ACOUSTIC_BOX_STEPS: u32 = 30; // steps until a box or a found way is asked again (estimated)
+pub const ACOUSTIC_DETOUR: f32 = 4.0; // longest way around, as a multiple of the direct distance (estimated)
+pub const ACOUSTIC_REACH: f32 = 600.0; // studs, longest way around (estimated)
+pub const ACOUSTIC_RAYS: usize = 200; // rays a step; the rest waits for the next (estimated)
+pub const ACOUSTIC_ROOM_RAYS: usize = 64; // directions kept of a listener's surroundings, an eighth renewed each step (estimated)
+pub const ACOUSTIC_ROOM_REACH: f32 = 400.0; // studs a scattered ray flies before it counts as escaped (estimated)
+pub const ACOUSTIC_BOUNCES: usize = 3; // reflections followed (estimated)
+pub const ACOUSTIC_ROOM_GAIN: f32 = 0.5; // level of the reverberation against the diffuse-field formula (estimated)
+pub const ACOUSTIC_GLIDE: f32 = 0.06; // seconds, how fast a loss follows the world (estimated)
+pub const ACOUSTIC_ROOM_GLIDE: f32 = 0.3; // seconds, how fast the room follows (estimated)
 pub const GUI_UNDRAWN_READS_PER_PASS: usize = 100; // listened, undrawn GUI objects whose box (and TextBounds) a layout-change pass works out; the rest wait for the next passes, their Changed that many frames late (estimated: a first read is ~50 µs, plus ~45 µs for its TextBounds; a game's ~2,200 at its start took 75-135 ms in one pass)
 pub const GPU_WORKER_EXIT_WAIT_S: f32 = 2.0; // most time an exit waits for worker threads still using the GPU device (light grid, pipelines, GUI mips) before going on anyway (estimated: a full light-grid build is ~0.1–0.5 s)
 pub const APP_THROTTLE_FPS: f32 = 30.0; // frame rate while RunService:setThrottleFramerateEnabled(true) (a CoreScript page out of focus) (estimated: the RobloxPlayer 0.747 binary names an "Is30FpsThrottleEnabled" setting)

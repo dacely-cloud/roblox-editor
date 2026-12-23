@@ -51,6 +51,8 @@ const OWN_FNS: &[(&str, &str)] = &[
     ("SetDistanceAttenuation", "AudioListener"),
     ("GetAudibilityFor", "AudioListener"),
     ("GetInteractingEmitters", "AudioListener"),
+    ("GetWorldCFrame", "AudioEmitter"),
+    ("GetWorldCFrame", "AudioListener"),
     ("GetSpectrum", "AudioAnalyzer"),
     ("GetGainAt", "AudioFilter"),
     ("Write", "AudioStreamWriter"),
@@ -98,6 +100,7 @@ pub fn call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> Option<mlua:
         "GetAudibilityFor" if matches!(class.as_str(), "AudioEmitter" | "AudioListener") => {
             audibility_call(lua, this, &class, args)
         }
+        "GetWorldCFrame" if matches!(class.as_str(), "AudioEmitter" | "AudioListener") => world_cframe(lua, this),
         "GetInteractingListeners" if class == "AudioEmitter" => interacting(lua, this, true),
         "GetInteractingEmitters" if class == "AudioListener" => interacting(lua, this, false),
         "GetSpectrum" if class == "AudioAnalyzer" => get_spectrum(lua, this),

@@ -6074,6 +6074,10 @@ impl Game {
             }
         }
 
+        if !custom_starter {
+            rig::let_sound_pass(&mut self.doc.dom, m);
+        }
+
         let (base, start_yaw, spawn_ff_duration) = self.character_spawn_point();
         let root_lift =
             rig::root_height(&self.doc, m)

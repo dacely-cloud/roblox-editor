@@ -198,7 +198,6 @@ pub struct Inputs {
     pub tool_mouse: Option<Ref>,
     /// Sound playback position / length by Sound.
     pub sound_pos: HashMap<Ref, f64>,
-    pub sound_listener: Option<(u32, Option<Xform>, Option<Ref>)>,
     pub sound_len: HashMap<Ref, f64>,
     pub sound_playing: HashSet<Ref>,
     /// Sounds paused (Pause, or Playing = false) and not stopped since.
@@ -3105,6 +3104,8 @@ struct Filter {
     ignore_water: bool,
     /// RaycastParams `Margin` and `SizeGradient`.
     skin: roblox_editor_physics::query_skin::Skin,
+    /// Sound: parts without AudioCanCollide are passed (`sound_wall`).
+    audio: bool,
 }
 
 impl Filter {
@@ -3121,6 +3122,7 @@ impl Filter {
             skip_groups: None,
             ignore_water: false,
             skin: Default::default(),
+            audio: false,
         }
     }
 
@@ -3143,6 +3145,13 @@ impl Filter {
 
     #[inline]
     fn passes(&self, d: &Document, r: Ref) -> bool {
+        if self.audio {
+            thread_local!(static K_AUDIO: rbx_dom_weak::Ustr = rbx_dom_weak::ustr("AudioCanCollide"));
+            let key = K_AUDIO.with(|k| *k);
+            if d.dom.get_by_ref(r).is_some_and(|i| matches!(i.properties.get(&key), Some(Variant::Bool(false)))) {
+                return false;
+            }
+        }
         if let Some(skip) = &self.skip_groups {
             if !skip.is_empty() {
                 thread_local!(static K_CG: rbx_dom_weak::Ustr = rbx_dom_weak::ustr("CollisionGroup"));
@@ -3252,6 +3261,7 @@ fn params_filter_from_table(data: &Table) -> (Filter, Option<String>) {
             skip_groups: None,
             ignore_water,
             skin: params_skin(raw),
+            audio: false,
         },
         group_owned,
     )
@@ -3362,6 +3372,7 @@ fn params_filter_of(q: &crate::ltypes::QueryParams) -> Filter {
         skip_groups: None,
         ignore_water: q.ignore_water,
         skin: Default::default(),
+        audio: false,
     }
 }
 
@@ -3445,6 +3456,7 @@ fn params_filter_with(v: &Value, list: FilterRefs) -> Filter {
         skip_groups: None,
         ignore_water,
         skin: params_skin(|k| ud_value(v, k)),
+        audio: false,
     }
 }
 
@@ -3509,6 +3521,65 @@ struct Probe {
     size: Vec3,
     rot: glam::Mat3,
     skin: roblox_editor_physics::query_skin::Skin,
+}
+
+/// The first solid a sound meets along `dir` (unit) within `len`: any part
+/// with AudioCanCollide, whatever its CanCollide and CanQuery, and terrain
+/// with its water. `through` also measures how far the ray runs inside it (0
+/// when it ends inside), to its next way out: a hollow mesh is its walls.
+pub(crate) fn sound_wall(
+    lua: &Lua,
+    origin: Vec3,
+    dir: Vec3,
+    len: f32,
+    through: bool,
+) -> mlua::Result<Option<crate::acoustics::Wall>> {
+    let Some(ws) = world(lua)?.d().workspace() else { return Ok(None) };
+    let mut filter = Filter { audio: true, brute_force: true, ..Filter::none() };
+    let Some((r, _, normal, at)) = cast_in(lua, ws, origin, dir * len, &filter)? else { return Ok(None) };
+    let terrain = lua.app_data_ref::<QueryCache>().and_then(|c| c.terrain_material);
+    let props = match terrain {
+        Some(m) => mech::PhysicalProperties::for_material(roblox_editor_core::terrain::material_name(m)),
+        None => roblox_editor_physics::physics::phys_props(world(lua)?.d(), r),
+    };
+    let mut thickness = 0.0;
+    // A plain block's far side is worked out, not cast for.
+    let block = through && terrain.is_none() && {
+        let w = world(lua)?;
+        let d = w.d();
+        d.class_of(r).is_some_and(|c| matches!(c.as_str(), "Part" | "SpawnLocation" | "Seat" | "VehicleSeat"))
+            && roblox_editor_render::scene::enum_u32(d.prop(r, "Shape").or_else(|| d.prop(r, "shape"))).unwrap_or(1) == 1
+    };
+    if block {
+        let x = part_xform(lua, r)?;
+        let half = super::part_size(lua, r)? * 0.5;
+        let (o, v) = (x.rot.transpose() * (origin + dir * at - x.pos), x.rot.transpose() * dir);
+        let out = (0..3)
+            .filter(|i| v[*i].abs() > 1e-6)
+            .map(|i| (half[i] * v[i].signum() - o[i]) / v[i])
+            .fold(f32::INFINITY, f32::min);
+        thickness = if at + out > len { 0.0 } else { out.max(0.001) };
+    } else if through {
+        // Back from where the ray next enters the same solid, or its end.
+        filter.list = {
+            let mut only = FilterRefs::empty();
+            only.insert(r);
+            only
+        };
+        filter.include = true;
+        let inside = at + 0.001;
+        let next = cast_in(lua, ws, origin + dir * inside, dir * (len - inside), &filter)?.map_or(len, |h| inside + h.3 - 0.001);
+        if let Some(out) = cast_in(lua, ws, origin + dir * next, -dir * (next - at), &filter)? {
+            thickness = (next - out.3 - at).max(0.001);
+        }
+    }
+    Ok(Some(crate::acoustics::Wall {
+        at,
+        normal,
+        thickness,
+        density: props.density,
+        absorption: props.acoustic_absorption,
+    }))
 }
 
 /// A ray, or with `grow` > 0 a swept shape: each part's box grown by the
@@ -11857,11 +11928,11 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             if mode >= 2 && part.is_none() {
                 return Err(rt_err("SoundService:SetListener called with an incorrect argument."));
             }
-            world(lua)?.input.sound_listener = Some((mode, cf, part));
+            super::domains::media::set_sound_listener(lua, mode, cf, part)?;
             none()
         }
         "GetListener" => {
-            let (mode, cf, part) = world(lua)?.input.sound_listener.unwrap_or((0, None, None));
+            let (mode, cf, part) = crate::audio_scene::listener(world(lua)?.d()).unwrap_or((0, None, None));
             let ty = LEnumItem::from_value("ListenerType", mode)
                 .ok_or_else(|| rt_err("ListenerType unavailable"))?;
             let listener = if let Some(cf) = cf {
@@ -12560,6 +12631,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                 // placed before Body Colors.
                 let bc = doc.find_named(r, "Body Colors");
                 roblox_editor_core::default_scripts::insert_animate(doc, r, rig);
+                crate::rig::let_sound_pass(&mut doc.dom, r);
                 if let Some(bc) = bc {
                     doc.dom.transfer_within(bc, r);
                 }

@@ -10,6 +10,9 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
     }
     begin_frame_decodes();
     let edit = world(lua)?.mode == RunMode::Edit;
+    if !edit {
+        listener::step(lua)?;
+    }
     if edit {
         // Edit mode does not play place audio or eagerly decode every Sound
         // in the place; only step explicit plugin-created audio objects.
@@ -473,7 +476,11 @@ fn render(lua: &Lua, nodes: &[(Ref, String)], lists: &NodeLists, n: usize, drop:
         // Forget pans of emitters / listeners that are gone.
         let w = world(lua)?;
         let d = w.d();
-        media(lua)?.pans.retain(|(e, l), _| d.exists(*e) && d.exists(*l));
+        let mut m = media(lua)?;
+        m.pans.retain(|(e, l), _| d.exists(*e) && d.exists(*l));
+        if let Some(a) = m.acoustics.as_mut() {
+            acoustics::retain(a, d);
+        }
     }
     let mut ctx = Ctx {
         lua,
@@ -755,16 +762,26 @@ fn render_listener(ctx: &mut Ctx, li: Ref) -> mlua::Result<Option<Buf>> {
     let lua = ctx.lua;
     let Some(fl) = frame_cached(ctx, li)? else { return Ok(None) };
     let mut out: Option<Buf> = None;
-    let emitters = ctx.emitters;
-    for &em in emitters {
-        let a = audibility(lua, em, li)?;
-        let target = match frame_cached(ctx, em)? {
-            Some(fe) if a > 0.0 => {
-                let local = fl.inverse().apply(fe.pos);
-                let (pl, pr) = dsp::pan(local.x, local.length());
-                (a * pl, a * pr)
-            }
-            _ => (0.0, 0.0),
+    let mut pairs = Vec::with_capacity(ctx.emitters.len());
+    for &emitter in ctx.emitters {
+        let audibility = audibility(lua, emitter, li)?;
+        let Some(fe) = frame_cached(ctx, emitter)? else { continue };
+        let at = mix::source_pos(world(lua)?.d(), emitter, &fe, fl.pos);
+        pairs.push(acoustics::Pair { emitter, at, audibility });
+    }
+    let simulated = acoustics::step_listener(lua, li, fl.pos, &pairs, ctx.n as f32 / dsp::RATE)?;
+    let mut send = if simulated { vec![0.0; ctx.n] } else { Vec::new() };
+    for p in pairs {
+        let (em, a) = (p.emitter, p.audibility);
+        let heard = if simulated { acoustics::heard(lua, em, li)? } else { None };
+        let target = if a > 0.0 {
+            let to = p.at - fl.pos;
+            // (the way in: around a corner the sound comes from the corner)
+            let to = heard.map_or(to, |h| h.toward * to.length());
+            let (pl, pr) = dsp::pan((fl.rot.transpose() * to).x, to.length());
+            (a * pl, a * pr)
+        } else {
+            (0.0, 0.0)
         };
         let from = media(lua)?.pans.get(&(em, li)).copied();
         if target == (0.0, 0.0) && from.is_none_or(|f| f == (0.0, 0.0)) {
@@ -778,14 +795,25 @@ fn render_listener(ctx: &mut Ctx, li: Ref) -> mlua::Result<Option<Buf>> {
         // A source that just started begins at its gain; one already heard glides.
         let from = from.unwrap_or(target);
         media(lua)?.pans.insert((em, li), target);
-        let mono = dsp::convert(&x, 1);
+        let mut mono = dsp::convert(&x, 1).swap_remove(0);
+        if let Some(h) = heard {
+            if h.send > 0.0 {
+                for (o, s) in send.iter_mut().zip(&mono) {
+                    *o += s * h.send;
+                }
+            }
+            acoustics::filter(lua, em, li, h.bands, &mut mono)?;
+        }
         let o = out.get_or_insert_with(|| dsp::silence(2, ctx.n));
-        let n = mono[0].len().max(1) as f32;
-        for (i, s) in mono[0].iter().enumerate() {
+        let n = mono.len().max(1) as f32;
+        for (i, s) in mono.iter().enumerate() {
             let k = (i + 1) as f32 / n;
             o[0][i] += s * (from.0 + (target.0 - from.0) * k);
             o[1][i] += s * (from.1 + (target.1 - from.1) * k);
         }
+    }
+    if simulated {
+        acoustics::reverberate(lua, li, &send, &mut out)?;
     }
     Ok(out)
 }

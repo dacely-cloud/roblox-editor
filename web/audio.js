@@ -1,6 +1,7 @@
 // Web Audio API backend for Roblox Sound playback (OGG/MP3/WAV/FLAC decoded
 // natively by the browser off the main thread, with 3D spatial gain/pan,
-// looping/regions, pause/resume/seek, and SoundGroup mixing).
+// looping/regions, pause/resume/seek, SoundEffects and SoundGroup buses), and
+// the output of the Audio* graph, which the engine renders in blocks.
 (() => {
   const AudioCtx = window.AudioContext || window.webkitAudioContext;
   let ctx = null;
@@ -11,11 +12,20 @@
   let closed = false;
   let pending = 0;
   const waiting = [];
+  // The engine's and Studio's rate. The browser resamples the whole output once.
+  const RATE = 48000;
+  // Files decoded for the engine's own use, until it takes them.
+  let decoded = [];
+  let decoding = 0;
+  // The end of the graph's last block in frames of the context's clock.
+  let graphEnd = 0;
+  let graphFrames = 0;
+  let graphOpen = false;
   // Bound concurrent browser decoders independently of the compressed file limit.
   const pump = () => {
     while (!closed && pending < 2 && waiting.length) {
       const job = waiting.shift();
-      if (!Array.from(voices.values()).some(v => v.hash === job.hash)) {
+      if (job.hash && !Array.from(voices.values()).some(v => v.hash === job.hash)) {
         job.done(null);
         continue;
       }
@@ -37,7 +47,8 @@
   const evictAudioCache = (keepKey) => {
     const limit = maxAudioCacheBytes();
     while ((bufferCacheBytes > limit || bufferCache.size > 192) && bufferCache.size > 0) {
-      const firstKey = bufferCache.keys().next().value;
+      // (one still decoding holds nothing yet, and a sound waits for it)
+      const firstKey = bufferCache.keys().find(key => !bufferCache.get(key).promise);
       if (!firstKey || firstKey === keepKey) break;
       const old = bufferCache.get(firstKey);
       if (old && old.bytes) bufferCacheBytes = Math.max(0, bufferCacheBytes - old.bytes);
@@ -46,25 +57,333 @@
   };
   // Active/paused voices by String(key)
   const voices = new Map();
-  // Pre-configured spatial/group settings by String(key) -> { gain, pan }
+  // How each sound is heard, by String(key): {g gain, p pan or null, b bands,
+  // s share of the room, e effects, groups root first [{id, g, e}]}
   const configs = new Map();
+  const plain = {g: 1, p: null, b: null, s: 0, e: [], groups: []};
+  const buses = new Map();
+  let room = null;
   const finishedKeys = [];
   const loopCounts = new Map();
 
   const updateMaster = () => {
     if (!masterGain || !ctx) return;
     const g = muted ? 0.0 : Math.max(0.0, Math.min(4.0, masterVol * studioMain));
-    masterGain.gain.setValueAtTime(g, ctx.currentTime);
+    glide(masterGain.gain, g);
   };
 
+  // A gain that jumps clicks. The first value a node gets is where it starts.
+  // (Ramps end: a param with an open one is computed for every sample.)
+  const glides = new WeakMap();
+  const glide = (param, value, seconds = 0.01) => {
+    const now = ctx.currentTime, last = glides.get(param);
+    if (last?.value === value) return;
+    if (last) {
+      const at = last.value + (last.from - last.value) * within((last.end - now) / last.seconds, 0, 1);
+      param.cancelScheduledValues(now);
+      param.setValueAtTime(at, now);
+      param.linearRampToValueAtTime(value, now + seconds);
+      glides.set(param, {value, from: at, end: now + seconds, seconds});
+    } else {
+      param.setValueAtTime(value, now);
+      glides.set(param, {value, from: value, end: now, seconds});
+    }
+  };
+  const level = value => {
+    const node = ctx.createGain();
+    glide(node.gain, value);
+    return node;
+  };
+  const db = value => 10 ** (value / 20);
+  const within = (value, low, high) => Math.max(low, Math.min(high, value));
+
+  // Three bands split at 400 Hz and 4 kHz with a gain each. Transparent at [1, 1, 1].
+  const bandSplit = () => {
+    const [mid, high] = [400, 4000].map(hz => {
+      const shelf = ctx.createBiquadFilter();
+      shelf.type = 'highshelf';
+      shelf.frequency.value = hz;
+      shelf.gain.automationRate = 'k-rate';
+      return shelf;
+    });
+    const output = level(1);
+    mid.connect(high).connect(output);
+    const part = (a, b) => within(20 * Math.log10(Math.max(a, 1e-4) / Math.max(b, 1e-4)), -80, 80);
+    return {
+      input: mid, output,
+      set([a, b, c]) {
+        glide(output.gain, a);
+        glide(mid.gain, part(b, a));
+        glide(high.gain, part(c, b));
+      },
+    };
+  };
+
+  // A stereo impulse response of `decay` seconds to -60 dB, high tones first.
+  const tail = (decay, energy) => {
+    const seconds = within(decay, 0.1, 8);
+    const length = Math.ceil(seconds * ctx.sampleRate);
+    const buffer = ctx.createBuffer(2, length, ctx.sampleRate);
+    for (let c = 0; c < 2; c++) {
+      const data = buffer.getChannelData(c);
+      let smooth = 0, sum = 0;
+      for (let i = 0; i < length; i++) {
+        const t = i / length;
+        smooth += (0.9 - 0.75 * t) * (Math.random() * 2 - 1 - smooth);
+        data[i] = smooth * 10 ** (-3 * t);
+        sum += data[i] * data[i];
+      }
+      const scale = Math.sqrt(energy / sum);
+      for (let i = 0; i < length; i++) data[i] *= scale;
+    }
+    return buffer;
+  };
+  const convolver = (decay, energy) => {
+    const node = ctx.createConvolver();
+    node.normalize = false;
+    node.buffer = tail(decay, energy);
+    return node;
+  };
+
+  const oscillator = (hz, cosine) => {
+    const node = ctx.createOscillator();
+    if (cosine) node.setPeriodicWave(ctx.createPeriodicWave(new Float32Array([0, 1]), new Float32Array(2), {disableNormalization: true}));
+    glide(node.frequency, hz);
+    node.start();
+    return node;
+  };
+
+  // A looped control signal for the two reading heads of a pitch shift.
+  const sweep = (shape, offset) => {
+    const length = Math.round(ctx.sampleRate / 10);
+    const buffer = ctx.createBuffer(1, length, ctx.sampleRate);
+    const data = buffer.getChannelData(0);
+    for (let i = 0; i < length; i++) data[i] = shape((i / length + offset) % 1);
+    const node = ctx.createBufferSource();
+    node.buffer = buffer;
+    node.loop = true;
+    node.start();
+    return node;
+  };
+
+  // One node chain per SoundEffect, with the arithmetic of the native mixer's
+  // (audio_dsp.rs). Each returns {input, output, set(parameters), sources}.
+  const effects = {
+    EqualizerSoundEffect() {
+      const bands = bandSplit();
+      return {...bands, set: p => bands.set(p.map(gain => db(within(gain, -80, 10))))};
+    },
+    EchoSoundEffect() {
+      const input = level(1), output = level(1), delay = ctx.createDelay(5);
+      const back = level(0), wet = level(0), dry = level(1);
+      input.connect(dry).connect(output);
+      input.connect(delay).connect(wet).connect(output);
+      delay.connect(back).connect(delay);
+      return {
+        input, output,
+        set([time, feedback, wetLevel, dryLevel]) {
+          glide(delay.delayTime, within(time, 0.003, 5));
+          glide(back.gain, within(feedback, 0, 0.99));
+          glide(wet.gain, db(wetLevel));
+          glide(dry.gain, db(dryLevel));
+        },
+      };
+    },
+    ReverbSoundEffect() {
+      const input = level(1), output = level(1), wet = level(0), dry = level(1);
+      input.connect(dry).connect(output);
+      wet.connect(output);
+      let shape, convolve;
+      return {
+        input, output,
+        set([decay, density, diffusion, wetLevel, dryLevel]) {
+          glide(wet.gain, db(wetLevel));
+          glide(dry.gain, db(dryLevel));
+          const next = `${decay} ${diffusion}`;
+          if (next === shape) return;
+          shape = next;
+          if (convolve) { input.disconnect(convolve); convolve.disconnect(); }
+          // The steady level of the native mixer's four combs.
+          const kept = 10 ** (-3 * 0.0379 / Math.max(0.1, decay)) * (1 - 0.15 * diffusion);
+          convolve = convolver(decay, 0.25 / (1 - kept * kept));
+          input.connect(convolve).connect(wet);
+        },
+      };
+    },
+    CompressorSoundEffect() {
+      const input = ctx.createDynamicsCompressor(), output = level(1);
+      input.connect(output);
+      input.knee.value = 0;
+      return {
+        input, output,
+        set([threshold, ratio, attack, release, makeup]) {
+          const low = within(threshold, -100, 0), r = within(ratio, 1, 20);
+          glide(input.threshold, low);
+          glide(input.ratio, r);
+          glide(input.attack, within(attack, 0, 1));
+          glide(input.release, within(release, 0, 1));
+          // Web Audio adds its own make-up gain, 0.6 of the reduction at 0 dB.
+          glide(output.gain, db(makeup + 0.6 * low * (1 - 1 / r)));
+        },
+      };
+    },
+    ChorusSoundEffect: () => modulated(0.02, 0),
+    // (a delay inside a loop is at least one block of 128 frames)
+    FlangeSoundEffect: () => modulated(0.002, 0.5),
+    DistortionSoundEffect() {
+      const input = ctx.createWaveShaper();
+      return {
+        input, output: input,
+        set([amount]) {
+          const part = within(amount, 0, 0.9999), k = 2 * part / (1 - part);
+          input.curve = Float32Array.from({length: 4097}, (_, i) => {
+            const x = i / 2048 - 1;
+            return (1 + k) * x / (1 + k * Math.abs(x));
+          });
+        },
+      };
+    },
+    TremoloSoundEffect() {
+      const input = level(1), depth = level(0), wave = oscillator(5);
+      wave.connect(depth).connect(input.gain);
+      return {
+        input, output: input, sources: [wave],
+        set([hz, amount]) {
+          const d = within(amount, 0, 1) / 2;
+          glide(wave.frequency, hz);
+          glide(input.gain, 1 - d);
+          glide(depth.gain, -d);
+        },
+      };
+    },
+    PitchShiftSoundEffect() {
+      const input = level(1), output = level(1), dry = level(1), wet = level(0);
+      input.connect(dry).connect(output);
+      wet.connect(output);
+      const sources = [], ramps = [];
+      for (const offset of [0, 0.5]) {
+        const delay = ctx.createDelay(0.1), head = level(0);
+        const up = sweep(t => t, offset), down = sweep(t => 1 - t, offset), fade = sweep(t => 1 - Math.abs(2 * t - 1), offset);
+        const rise = level(0), fall = level(0);
+        up.connect(rise).connect(delay.delayTime);
+        down.connect(fall).connect(delay.delayTime);
+        fade.connect(head.gain);
+        input.connect(delay).connect(head).connect(wet);
+        sources.push(up, down, fade);
+        ramps.push([rise, fall]);
+      }
+      return {
+        input, output, sources,
+        set([octave]) {
+          const pitch = within(octave, 0.5, 2), on = Math.abs(pitch - 1) > 1e-6;
+          glide(dry.gain, on ? 0 : 1);
+          glide(wet.gain, on ? 1 : 0);
+          for (const source of sources) glide(source.playbackRate, 2 * Math.abs(1 - pitch));
+          for (const [rise, fall] of ramps) {
+            glide(rise.gain, pitch < 1 ? 0.05 : 0);
+            glide(fall.gain, pitch > 1 ? 0.05 : 0);
+          }
+        },
+      };
+    },
+  };
+
+  function modulated(base, feedback) {
+    const input = level(1), output = level(1), dry = level(1), wet = level(0);
+    input.channelCount = 2;
+    input.channelCountMode = 'explicit';
+    const split = ctx.createChannelSplitter(2), merge = ctx.createChannelMerger(2);
+    input.connect(dry).connect(output);
+    input.connect(split);
+    merge.connect(wet).connect(output);
+    const sources = [oscillator(0.5), oscillator(0.5, true)];
+    const swings = sources.map((wave, c) => {
+      const delay = ctx.createDelay(0.1), swing = level(0);
+      delay.delayTime.value = base;
+      wave.connect(swing).connect(delay.delayTime);
+      split.connect(delay, c);
+      delay.connect(merge, 0, c);
+      if (feedback) delay.connect(level(feedback)).connect(delay);
+      return swing;
+    });
+    return {
+      input, output, sources,
+      set([rate, depth, mix]) {
+        const m = within(mix, 0, 1);
+        for (const wave of sources) glide(wave.frequency, within(rate, 0, 20));
+        for (const swing of swings) glide(swing.gain, base * within(depth, 0, 1));
+        glide(dry.gain, 1 - m);
+        glide(wet.gain, m);
+      },
+    };
+  }
+
+  // `strip` leads its input through its effects to its output, whichever they are now.
+  const newStrip = () => ({input: level(1), output: ctx.createGain(), chain: [], shape: null, bands: null});
+  const release = nodes => {
+    for (const {output, sources = []} of nodes) {
+      output.disconnect();
+      for (const source of sources) source.stop();
+    }
+  };
+  const wire = (strip, list, bands) => {
+    const known = list.filter(([, kind]) => Object.hasOwn(effects, kind));
+    if (bands && !strip.bands) {
+      strip.bands = bandSplit();
+      // A sound already heard glides into it.
+      if (strip.shape !== null) strip.bands.set([1, 1, 1]);
+    }
+    const shape = known.map(([id, kind]) => id + kind).join() + !!strip.bands;
+    if (shape !== strip.shape) {
+      strip.shape = shape;
+      const old = new Map(strip.chain.map(effect => [effect.key, effect]));
+      strip.input.disconnect();
+      for (const effect of strip.chain) effect.output.disconnect();
+      strip.chain = known.map(([id, kind]) => {
+        const kept = old.get(id + kind);
+        old.delete(id + kind);
+        return kept ?? {...effects[kind](), key: id + kind};
+      });
+      release(old.values());
+      let last = strip.input;
+      for (const effect of strip.chain) { last.connect(effect.input); last = effect.output; }
+      // The room takes the sound here, before what the way does to it.
+      strip.tap = last;
+      strip.send = null;
+      if (strip.bands) { last.connect(strip.bands.input); last = strip.bands.output; }
+      last.connect(strip.output);
+    }
+    known.forEach(([, , values], i) => {
+      const effect = strip.chain[i], text = values.join();
+      if (effect.text !== text) effect.set(values);
+      effect.text = text;
+    });
+    strip.bands?.set(bands ?? [1, 1, 1]);
+  };
+  const busFor = groups => {
+    let parent = masterGain;
+    for (const {id, g, e} of groups) {
+      let bus = buses.get(id);
+      if (!bus) {
+        buses.set(id, bus = newStrip());
+        bus.output.connect(parent);
+      }
+      glide(bus.output.gain, g);
+      wire(bus, e);
+      parent = bus.input;
+    }
+    return parent;
+  };
+
+  const sounding = () => voices.size + (graphOpen ? 1 : 0);
   const ensureCtx = () => {
     if (!AudioCtx || closed) return null;
     if (!ctx) {
       try {
-        ctx = new AudioCtx();
+        try { ctx = new AudioCtx({sampleRate: RATE}); } catch { ctx = new AudioCtx(); }
         masterGain = ctx.createGain();
         masterGain.connect(ctx.destination);
-        ctx.onstatechange = () => window.__rswAudioState?.(ctx.state, voices.size);
+        ctx.onstatechange = () => window.__rswAudioState?.(ctx.state, sounding());
         updateMaster();
       } catch {
         return null;
@@ -92,7 +411,6 @@
     // Slice to an independent ArrayBuffer because decodeAudioData detaches it.
     const ab = bytesU8.buffer.slice(bytesU8.byteOffset, bytesU8.byteOffset + bytesU8.byteLength);
     const entry = { buf: null, duration: hit ? hit.duration : -1, bytes: 0, promise: null };
-    if (waiting.length >= 32) return Promise.resolve(null);
     const decoded = new Promise(done => waiting.push({ctx: c, hash: hashStr, bytes: ab, done}));
     pump();
     entry.promise = decoded.then(
@@ -128,27 +446,52 @@
     return entry.promise;
   };
 
-  const applyVoiceGainPan = (v) => {
-    if (!ctx) return;
-    const cfg = configs.get(v.key);
-    const sg = cfg ? cfg.gain : 1.0;
-    const pan = cfg ? cfg.pan : 0.0;
-    const total = Math.max(0.0, Math.min(4.0, v.volume * sg));
-    if (v.gainNode) v.gainNode.gain.setValueAtTime(total, ctx.currentTime);
-    if (v.panNode && typeof v.panNode.pan !== "undefined") {
-      const p = Number.isFinite(pan) ? Math.max(-1.0, Math.min(1.0, pan)) : 0.0;
-      v.panNode.pan.setValueAtTime(p, ctx.currentTime);
+  const applyVoice = (v) => {
+    if (!ctx || !v.strip) return;
+    const how = configs.get(v.key) ?? plain;
+    const {strip} = v;
+    wire(strip, how.e, how.b);
+    glide(strip.output.gain, Math.max(0, v.volume * how.g));
+    // In the world a sound is one point. Elsewhere it keeps its channels.
+    const placed = how.p !== null && !!v.pan;
+    strip.output.channelCountMode = placed ? 'explicit' : 'max';
+    strip.output.channelCount = placed ? 1 : 2;
+    if (placed) glide(v.pan.pan, within(how.p, -1, 1));
+    const bus = busFor(how.groups);
+    if (v.bus !== bus || v.placed !== placed) {
+      strip.output.disconnect();
+      v.pan?.disconnect();
+      if (placed) strip.output.connect(v.pan).connect(bus);
+      else strip.output.connect(bus);
+      v.bus = bus;
+      v.placed = placed;
     }
+    if (how.s > 0 && !strip.send && room) {
+      strip.send = level(0);
+      strip.tap.connect(strip.send).connect(room.input);
+    }
+    if (strip.send) glide(strip.send.gain, room ? v.volume * how.s : 0);
   };
 
+  // Fades the recording out within a hundredth of a second, then ends it.
   const stopNode = (v) => {
-    if (v.src) {
-      const s = v.src;
-      v.src = null;
-      s.onended = null;
-      try { s.stop(); } catch {}
-      try { s.disconnect(); } catch {}
-    }
+    if (!v.src) return;
+    const {src, cut} = v;
+    v.src = v.cut = null;
+    src.onended = () => cut.disconnect();
+    glide(cut.gain, 0);
+    try { src.stop(ctx.currentTime + 0.015); } catch {}
+  };
+  const dropVoice = (v) => {
+    stopNode(v);
+    const {strip, pan} = v;
+    if (!strip) return;
+    v.strip = null;
+    setTimeout(() => {
+      release([...strip.chain, strip]);
+      strip.send?.disconnect();
+      pan?.disconnect();
+    }, 40);
   };
 
   const computePosition = (v) => {
@@ -199,29 +542,29 @@
         src.loopEnd = lEnd;
       }
     }
-    if (!v.gainNode) {
-      v.gainNode = c.createGain();
-      if (typeof c.createStereoPanner === "function") {
-        v.panNode = c.createStereoPanner();
-        v.gainNode.connect(v.panNode);
-        v.panNode.connect(masterGain);
-      } else {
-        v.gainNode.connect(masterGain);
-      }
+    if (!v.strip) {
+      v.strip = newStrip();
+      v.pan = c.createStereoPanner?.() ?? null;
     }
-    src.connect(v.gainNode);
-    applyVoiceGainPan(v);
+    // A recording entered midway fades in, or it clicks.
+    const cut = level(off > 0 ? 0 : 1);
+    glide(cut.gain, 1);
+    src.connect(cut).connect(v.strip.input);
+    v.cut = cut;
+    applyVoice(v);
 
     const myGen = v.gen;
     src.onended = () => {
       if (v.src !== src || v.gen !== myGen) return;
-      v.src = null;
+      v.src = v.cut = null;
+      cut.disconnect();
       if (!v.paused && !v.looped) {
         v.playing = false;
         v.offset = pEnd;
+        dropVoice(v);
         voices.delete(v.key);
         configs.delete(v.key);
-        if (!voices.size) window.__rswAudioState?.(ctx?.state, 0);
+        if (!voices.size) window.__rswAudioState?.(ctx?.state, sounding());
         finishedKeys.push(v.key);
       }
     };
@@ -268,16 +611,84 @@
       const hit = bufferCache.get(hashStr);
       return hit && hit.duration > 0 ? hit.duration : -1;
     },
-    configure(keyStr, gain, pan) {
-      configs.set(keyStr, { gain: Number.isFinite(gain) ? gain : 1.0, pan: Number.isFinite(pan) ? pan : 0.0 });
+    configure(keyStr, text) {
+      configs.set(keyStr, JSON.parse(text));
       const v = voices.get(keyStr);
-      if (v) applyVoiceGainPan(v);
+      if (v) applyVoice(v);
     },
+    // The simulated surroundings of the listener, or nothing.
+    setRoom(decay, wet, delay) {
+      if (!decay) {
+        if (room) glide(room.wet.gain, 0);
+        return;
+      }
+      if (!ensureCtx()) return;
+      if (!room) {
+        room = {input: ctx.createGain(), wait: ctx.createDelay(0.2), wet: level(0), decay: 0, tail: null};
+        room.input.connect(room.wait);
+        room.wet.connect(masterGain);
+      }
+      glide(room.wet.gain, wet);
+      glide(room.wait.delayTime, delay);
+      if (Math.abs(Math.log(decay / (room.decay || 1e-6))) < 0.15) return;
+      room.decay = decay;
+      const old = room.tail, next = level(0);
+      const node = convolver(decay, 1);
+      room.wait.connect(node).connect(next).connect(room.wet);
+      glide(next.gain, 1, 0.2);
+      room.tail = {node, fade: next};
+      if (old) {
+        glide(old.fade.gain, 0, 0.2);
+        setTimeout(() => { room.wait.disconnect(old.node); old.fade.disconnect(); }, 400);
+      }
+    },
+    // How many frames of the graph wait to be heard, fewer than none after a
+    // gap, or null while the browser holds sound back.
+    graphQueued() {
+      graphOpen = true;
+      const c = ensureCtx();
+      if (c?.state !== 'running') return null;
+      return graphFrames ? graphEnd - c.currentTime * RATE : 0;
+    },
+    // Interleaved stereo at 48 kHz, heard right after the last block.
+    graph(samples) {
+      graphOpen = true;
+      const c = ensureCtx();
+      if (c?.state !== 'running' || samples.length < 2) return;
+      const frames = samples.length >> 1;
+      const now = Math.ceil(c.currentTime * RATE);
+      if (graphEnd < now + 128) graphEnd = now + 256;
+      graphFrames += frames;
+      if (graphEnd > now + RATE / 2) return;
+      const block = c.createBuffer(2, frames, RATE);
+      for (let side = 0; side < 2; side++) {
+        const data = block.getChannelData(side);
+        for (let i = 0; i < frames; i++) data[i] = samples[2 * i + side];
+      }
+      const src = c.createBufferSource();
+      src.buffer = block;
+      src.connect(masterGain);
+      src.start(graphEnd / RATE);
+      graphEnd += frames;
+    },
+    // Decodes a file for the engine (AudioPlayer, waveforms). See takeDecoded.
+    decode(id, bytes) {
+      const c = ensureCtx();
+      if (!c) return void decoded.push([id, 0, []]);
+      decoding++;
+      const file = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+      new Promise(done => { waiting.push({ctx: c, hash: null, bytes: file, done}); pump(); }).then(buf => {
+        decoding--;
+        decoded.push(buf
+          ? [id, buf.sampleRate, Array.from({length: buf.numberOfChannels}, (_, i) => buf.getChannelData(i).slice())]
+          : [id, 0, []]);
+      });
+    },
+    takeDecoded: () => decoded.splice(0),
     play(keyStr, bytesU8, hashStr, volume, speed, looped, startSec, playStart, playEnd, loopStart, loopEnd) {
       const c = ensureCtx();
       if (!c) return;
       const prev = voices.get(keyStr);
-      if (!prev && voices.size >= 128) return;
       const gen = prev ? prev.gen + 1 : 1;
       if (prev) stopNode(prev);
       const v = {
@@ -285,8 +696,11 @@
         gen,
         buf: null,
         src: null,
-        gainNode: prev ? prev.gainNode : null,
-        panNode: prev ? prev.panNode : null,
+        cut: null,
+        strip: prev ? prev.strip : null,
+        pan: prev ? prev.pan : null,
+        bus: prev ? prev.bus : null,
+        placed: prev?.placed,
         volume: Math.max(0, Number(volume) || 0),
         speed: Math.max(0.01, Number(speed) || 1.0),
         looped: !!looped,
@@ -301,15 +715,16 @@
         reportedLoops: 0,
       };
       voices.set(keyStr, v);
-      window.__rswAudioState?.(c.state, voices.size);
+      window.__rswAudioState?.(c.state, sounding());
       getBuffer(c, bytesU8, hashStr).then((buf) => {
         const cur = voices.get(keyStr);
         // A replacement after Stop or Restart can reuse both key and generation.
         if (cur !== v || cur.gen !== gen) return;
         if (!buf) {
+          dropVoice(cur);
           voices.delete(keyStr);
           configs.delete(keyStr);
-          if (!voices.size) window.__rswAudioState?.(ctx?.state, 0);
+          if (!voices.size) window.__rswAudioState?.(ctx?.state, sounding());
           finishedKeys.push(keyStr);
           return;
         }
@@ -349,13 +764,11 @@
       if (v) {
         v.gen += 1;
         v.playing = false;
-        stopNode(v);
-        if (v.gainNode) { try { v.gainNode.disconnect(); } catch {} }
-        if (v.panNode) { try { v.panNode.disconnect(); } catch {} }
+        dropVoice(v);
         voices.delete(keyStr);
       }
       configs.delete(keyStr);
-      if (!voices.size) window.__rswAudioState?.(ctx?.state, 0);
+      if (!voices.size) window.__rswAudioState?.(ctx?.state, sounding());
     },
     stopAll() {
       for (const keyStr of Array.from(voices.keys())) {
@@ -363,6 +776,13 @@
       }
       for (const job of waiting.splice(0)) job.done(null);
       configs.clear();
+      release(Array.from(buses.values(), bus => bus.chain).flat());
+      for (const bus of buses.values()) release([bus]);
+      buses.clear();
+      if (room) { room.wet.disconnect(); room = null; }
+      graphOpen = false;
+      graphFrames = 0;
+      decoded = [];
       window.__rswAudioState?.(ctx?.state, 0);
       finishedKeys.length = 0;
       loopCounts.clear();
@@ -375,7 +795,7 @@
       const v = voices.get(keyStr);
       if (!v) return;
       v.volume = Math.max(0, Number(vol) || 0);
-      applyVoiceGainPan(v);
+      applyVoice(v);
     },
     setSpeed(keyStr, sp) {
       const v = voices.get(keyStr);
@@ -430,6 +850,9 @@
         running: ctx?.state === "running",
         loops: this.pollLooped(),
         finished: this.pollFinished(),
+        decoded: this.takeDecoded(),
+        busy: voices.size + decoding > 0 || graphOpen,
+        graph: graphOpen ? [graphFrames, this.graphQueued()] : null,
         voices: Array.from(voices, ([key, v]) => [key, v.playing && !v.paused, computePosition(v)]),
       };
     },

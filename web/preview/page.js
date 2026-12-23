@@ -282,7 +282,7 @@ function forwardGamepads(post, signal) {
 // Makes the worker's sound calls and reports back while anything plays.
 function playRelayed(audio, post) {
   const allowed = new Set(['play', 'configure', 'seek', 'pause', 'resume', 'stop', 'stopAll', 'setVolume',
-    'setSpeed', 'setLooped', 'setMaster', 'setStudioMain', 'setMuted']);
+    'setSpeed', 'setLooped', 'setMaster', 'setStudioMain', 'setMuted', 'setRoom', 'graph', 'graphQueued', 'decode']);
   // Sounds whose length the worker has not heard, by content hash.
   const unmeasured = new Set();
   let seq = 0;
@@ -291,8 +291,9 @@ function playRelayed(audio, post) {
     const sounds = audio.snapshot();
     const durations = Array.from(unmeasured, hash => [hash, audio.durationForHash(hash)]).filter(([, seconds]) => seconds > 0);
     for (const [hash] of durations) unmeasured.delete(hash);
-    post({type: 'audio', report: {...sounds, seq, durations, at: performance.timeOrigin + performance.now()}});
-    if (sounds.voices.length) return;
+    const samples = sounds.decoded.flatMap(([, , channels]) => channels.map(channel => channel.buffer));
+    post({type: 'audio', report: {...sounds, seq, durations, at: performance.timeOrigin + performance.now()}}, samples);
+    if (sounds.busy) return;
     unmeasured.clear();
     clearInterval(timer);
     timer = null;

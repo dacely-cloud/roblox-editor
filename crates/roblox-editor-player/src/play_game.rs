@@ -226,6 +226,8 @@ pub struct GameState {
     pub states_off: HashSet<String>,
     audio: Option<Audio>,
     tracks: HashMap<u64, Track>,
+    /// When the acoustic simulation last ran.
+    acoustics_at: Option<f64>,
     last_listener: Option<(Vec3, f64)>,
     removed_sounds: Vec<roblox_editor_engine::audio_scene::RemovedSound>,
     /// What the server did with its Sounds since the last publication to
@@ -3236,13 +3238,10 @@ impl Game {
         None
     }
 
-    fn audio_listener(&self) -> Option<(u32, Option<roblox_editor_core::math::Xform>, Option<Ref>)> {
-        let s = self.play.as_ref()?;
-        s.client
-            .as_ref()
-            .and_then(|c| c.world.as_ref())
-            .or(s.server.as_ref().and_then(|server| server.world.as_ref()))
-            .and_then(|w| w.input.sound_listener)
+    fn audio_listener(&self) -> roblox_editor_engine::audio_scene::Listener {
+        // (each client's own; without one, the only DataModel's)
+        let client = self.play.as_ref().filter(|s| s.client.is_some()).and_then(|s| s.other_doc.as_ref());
+        roblox_editor_engine::audio_scene::listener(client.unwrap_or(&self.doc))
     }
     fn start_sound(&mut self, key: u64) {
         let Some((server, client, resume)) = self
@@ -3342,6 +3341,10 @@ impl Game {
                         self.audio_listener(),
                     )
                 });
+                let simulated = self.sound_doc(server, client).is_some_and(|(d, r)| {
+                    roblox_editor_engine::runtime::domains::media::simulates(d, r)
+                        && roblox_editor_engine::audio_scene::emitter_pos_and_part(d, r).is_some()
+                });
                 let audible = self.active_client_audible();
                 let Some(s) = self.play.as_mut() else { return };
                 let audio = s.game.audio.get_or_insert_with(Audio::new);
@@ -3366,6 +3369,11 @@ impl Game {
                     }
                     None => false,
                 };
+                if simulated && !detached {
+                    if let Some(a) = self.play.as_mut().and_then(|s| s.game.audio.as_mut()) {
+                        a.wait_for_world(key);
+                    }
+                }
                 self.log_audio_start(key, &id);
                 if let Some(len) = len {
                     self.set_sound_info(server, client, |inp, r| {
@@ -3748,6 +3756,44 @@ impl Game {
         }
     }
 
+    /// What the world does to the playing 3D sounds of this client's
+    /// listener; nothing unless SoundService simulates acoustics.
+    fn simulate_acoustics(
+        &mut self,
+        tracks: &[(u64, Option<Ref>, Option<Ref>, bool)],
+        ear: Vec3,
+        now: f64,
+    ) -> (HashMap<u64, roblox_editor_engine::acoustics::Heard>, Option<roblox_editor_engine::acoustics::Room>) {
+        use roblox_editor_engine::{audio_scene, runtime::domains::media};
+        let Some(s) = self.play.as_ref() else { return Default::default() };
+        let side = if s.client.is_some() && s.other_doc.is_some() { Side::Client } else { Side::Server };
+        let Some(audio) = s.game.audio.as_ref() else { return Default::default() };
+        let own = s.other_doc.as_ref().filter(|_| side == Side::Client).unwrap_or(&self.doc);
+        if !media::simulating(own) {
+            return Default::default();
+        }
+        let sounds: Vec<media::SoundAt> = tracks
+            .iter()
+            .filter(|(k, ..)| audio.is_playing(*k))
+            .filter_map(|&(key, server, client, _)| {
+                let (d, sound) = self.sound_doc(server, client)?;
+                // (a sound only the server knows is in the other DataModel)
+                if !std::ptr::eq(d, own) {
+                    return None;
+                }
+                let at = audio_scene::source_pos(d, sound, ear)?;
+                Some(media::SoundAt { key, sound, at, gain: audio_scene::rolloff_at(d, sound, at.distance(ear)) })
+            })
+            .collect();
+        let dt = self.play.as_mut().map_or(0.0, |s| now - s.game.acoustics_at.replace(now).unwrap_or(now));
+        self.with_side(side, |rt, _, _| {
+            media::step_sounds(&rt.lua, dt.clamp(0.0, 0.25) as f32, ear, &sounds, &audio_scene::rolloff_at)
+        })
+        .and_then(Result::ok)
+        .flatten()
+        .map_or_else(Default::default, |(heard, room)| (heard, Some(room)))
+    }
+
     fn game_tick_end_client(&mut self, now: f64, update_server: bool) {
         let audible = self.active_client_audible();
         if let Some(a) = self.play.as_mut().and_then(|s| s.game.audio.as_mut()) {
@@ -3870,6 +3916,10 @@ impl Game {
             let listener_vel = self.play.as_mut().map_or(Vec3::ZERO, |s| {
                 listener_velocity(s.game.last_listener.replace((ear, now)), ear, now)
             });
+            let (heard, room) = self.simulate_acoustics(&tracks, ear, now);
+            if let Some(a) = self.play.as_mut().and_then(|s| s.game.audio.as_mut()) {
+                a.set_room(room);
+            }
             for (k, server, client, detached) in tracks {
                 let playing = self
                     .play
@@ -3903,10 +3953,13 @@ impl Game {
                         s_cfg,
                     )
                 });
-                if let (Some((vol, speed, looped, groups, settings)), Some(ps)) = (
+                if let (Some((vol, speed, looped, groups, mut settings)), Some(ps)) = (
                     settings,
                     self.play.as_mut(),
                 ) {
+                    if let Some(h) = heard.get(&k) {
+                        roblox_editor_engine::audio_scene::apply_heard(&mut settings, h, right);
+                    }
                     if let Some(a) = ps.game.audio.as_mut() {
                         a.configure(k, groups, settings);
                         a.set_volume(k, vol);

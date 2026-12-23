@@ -1,5 +1,5 @@
 //! Resolve Roblox Sound/SoundGroup properties without coupling the mixer to the DOM.
-use crate::audio_dsp::{rolloff, Effect, Settings};
+use crate::audio_settings::{rolloff, Effect, Settings};
 use roblox_editor_core::{
     doc::{self, Document},
     math::Xform,
@@ -121,7 +121,7 @@ pub struct RemovedSound {
 pub fn on_remove(
     d: &Document,
     r: Ref,
-    listener: Option<(u32, Option<Xform>, Option<Ref>)>,
+    listener: Listener,
 ) -> Option<RemovedSound> {
     if d.class_of(r).as_deref() != Some("Sound")
         || !matches!(d.prop(r, "PlayOnRemove"), Some(Variant::Bool(true)))
@@ -163,11 +163,58 @@ pub fn on_remove(
     })
 }
 
+/// Enum.ListenerType with its CFrame or its object.
+pub type Listener = Option<(u32, Option<Xform>, Option<Ref>)>;
+
+/// Where SoundService hears `Sound`s from (ListenerType, ListenerCFrame,
+/// ListenerObject, which SetListener writes); None: the camera.
+pub fn listener(d: &Document) -> Listener {
+    let s = d.find_child(d.dom.root_ref(), "SoundService")?;
+    match scene::enum_u32(d.prop(s, "ListenerType")).unwrap_or(0) {
+        0 => None,
+        1 => Some((1, Some(match d.prop(s, "ListenerCFrame") {
+            Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf),
+            _ => Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY },
+        }), None)),
+        mode => Some((mode, None, match d.prop(s, "ListenerObject") {
+            Some(Variant::Ref(r)) if d.exists(r) => Some(r),
+            _ => None,
+        })),
+    }
+}
+
+/// Whether sounds come from the whole of the part they are in
+/// (SoundService.VolumetricAudio = Enabled; Automatic is Disabled, as documented).
+pub fn volumetric(d: &Document) -> bool {
+    d.find_child(d.dom.root_ref(), "SoundService")
+        .is_some_and(|s| scene::enum_u32(d.prop(s, "VolumetricAudio")) == Some(2))
+}
+
+/// The point of a part's box nearest to `ear` (`ear` itself inside it).
+pub fn nearest_in(d: &Document, part: Ref, at: &Xform, ear: Vec3) -> Vec3 {
+    let half = match d.prop(part, "Size").or_else(|| d.prop(part, "size")) {
+        Some(Variant::Vector3(v)) => Vec3::new(v.x, v.y, v.z) * 0.5,
+        _ => Vec3::ZERO,
+    };
+    at.pos + at.rot * (at.rot.transpose() * (ear - at.pos)).clamp(-half, half)
+}
+
+/// Where a `Sound` is heard from at `ear`; None outside the world.
+pub fn source_pos(d: &Document, r: Ref, ear: Vec3) -> Option<Vec3> {
+    let (pos, part) = emitter_pos_and_part(d, r)?;
+    if d.dom.get_by_ref(r)?.parent() == part && volumetric(d) {
+        if let Some(at) = world(d, part, 0) {
+            return Some(nearest_in(d, part, &at, ear));
+        }
+    }
+    Some(pos)
+}
+
 pub fn listener_frame(
     d: &Document,
     cam: Vec3,
     right: Vec3,
-    listener: Option<(u32, Option<Xform>, Option<Ref>)>,
+    listener: Listener,
 ) -> (Vec3, Vec3) {
     match listener {
         Some((1, Some(cf), _)) => (cf.pos, cf.rot.x_axis),
@@ -183,7 +230,7 @@ pub fn settings(
     r: Ref,
     cam: Vec3,
     right: Vec3,
-    listener: Option<(u32, Option<Xform>, Option<Ref>)>,
+    listener: Listener,
 ) -> (Vec<(u64, Settings)>, Settings) {
     let (cam, right) = listener_frame(d, cam, right, listener);
     let mut groups = vec![];
@@ -202,8 +249,8 @@ pub fn settings(
             key(group),
             Settings {
                 gain: number(d, group, "Volume", 1.).clamp(0., 10.),
-                pan: None,
                 effects: effects(d, group),
+                ..Settings::default()
             },
         ));
         group = d
@@ -224,9 +271,8 @@ pub fn settings(
             (
                 AMBIENT_REVERB_BUS_ID,
                 Settings {
-                    gain: 1.0,
-                    pan: None,
                     effects: vec![reverb],
+                    ..Settings::default()
                 },
             ),
         );
@@ -242,21 +288,28 @@ pub fn settings(
         .unwrap_or_else(Ref::none);
     let c = d.class_of(parent).unwrap_or_default();
     if doc::is_a(&c, "Attachment") || doc::is_a(&c, "BasePart") {
-        if let Some(at) = world(d, parent, 0) {
-            let delta = at.pos - cam;
+        if let Some(at) = source_pos(d, r, cam) {
+            let delta = at - cam;
             let distance = delta.length();
-            let scale = number(d, service, "RolloffScale", 1.);
-            s.gain = rolloff(
-                scene::enum_u32(d.prop(r, "RollOffMode")).unwrap_or(0),
-                distance,
-                number(d, r, "RollOffMinDistance", 10.),
-                number(d, r, "RollOffMaxDistance", 10000.),
-                scale,
-            );
+            // (a ListenerObject that is not there hears nothing in the world)
+            let deaf = matches!(listener, Some((mode, _, None)) if mode >= 2);
+            s.gain = if deaf { 0. } else { rolloff_at(d, r, distance) };
             s.pan = Some(delta.normalize_or_zero().dot(right));
         }
     }
     (groups, s)
+}
+
+/// A `Sound`'s roll-off at `distance`.
+pub fn rolloff_at(d: &Document, r: Ref, distance: f32) -> f32 {
+    let service = d.find_child(d.dom.root_ref(), "SoundService").unwrap_or_else(Ref::none);
+    rolloff(
+        scene::enum_u32(d.prop(r, "RollOffMode")).unwrap_or(0),
+        distance,
+        number(d, r, "RollOffMinDistance", 10.),
+        number(d, r, "RollOffMaxDistance", 10000.),
+        number(d, service, "RolloffScale", 1.),
+    )
 }
 
 const AMBIENT_REVERB_BUS_ID: u64 = 0xA1B1_E27B_0000_0001;
@@ -360,6 +413,14 @@ pub fn doppler_factor(d: &Document, r: Ref, listener_pos: Vec3, listener_vel: Ve
     let num = (speed_of_sound + vl).max(speed_of_sound * 0.25);
     let den = (speed_of_sound + vs).max(speed_of_sound * 0.25);
     (num / den).clamp(0.25, 4.0)
+}
+
+/// Puts what the acoustic simulation found on a sound: its loss, the
+/// direction it arrives from and its share of the room.
+pub fn apply_heard(settings: &mut Settings, heard: &crate::acoustics::Heard, right: Vec3) {
+    settings.bands = heard.bands;
+    settings.send = heard.send;
+    settings.pan = Some(heard.toward.dot(right));
 }
 
 fn key(r: Ref) -> u64 {

@@ -6419,8 +6419,9 @@ fn set_parent_opts(
         if replicate && w.mode != RunMode::Edit && (w.side == Side::Client || !w.has_peer)
             && w.d().is_ancestor(root, r) && new_parent != root && !w.d().is_ancestor(root, new_parent)
         {
+            let listener = crate::audio_scene::listener(w.d());
             let removed: Vec<_> = w.d().dom.descendants_of(r)
-                .filter_map(|instance| crate::audio_scene::on_remove(w.d(), instance.referent(), w.input.sound_listener))
+                .filter_map(|instance| crate::audio_scene::on_remove(w.d(), instance.referent(), listener))
                 .collect();
             w.requests.removed_sounds.extend(removed);
         }
