@@ -2795,6 +2795,10 @@ mod tests {
                 command("exact", "Bye", M.Exact, true)
                 command("word", "Wave", M.WholeWord, true)
                 command("short", "x", M.Exact, true)
+                local other = Instance.new("TextChannel")
+                other.Parent = T.TextChannels
+                command("other", "/other", M.StartsWith, false).Parent = other
+                command("own", "/own", M.StartsWith, false).Parent = general
                 local function says(text, kind, want, reaches)
                     table.clear(heard)
                     local to = __rs_pc_server_receive(game.Players.P, general, kind, text, text, "", "id")
@@ -2805,6 +2809,8 @@ mod tests {
                 end
                 task.spawn(function()
                     says("/wave hi", "cmd", "start:/wave hi", false)
+                    says("/other", "cmd", "", false)
+                    says("/own", "cmd", "own:/own", false)
                     says("/waves", "msg", "", true)
                     says("Hello wave!", "msg", "word:Wave", true)
                     says("waves", "msg", "", true)

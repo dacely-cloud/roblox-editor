@@ -1057,13 +1057,15 @@ local function alias_called(text, alias, mode)
 	end
 end
 
--- The commands a message calls, each with what its Triggered hears, and
+-- The commands a message in `channel` calls (a TextChannel's own commands hear
+-- that channel alone), each with what its Triggered hears, and
 -- whether the message ends there: commands without DeliverMessage take it
 -- alone, else it goes on as a message.
-local function commands_called(text)
+local function commands_called(text, channel)
 	local lower, sinking, delivering = text:lower(), {}, {}
 	for _, cmd in svc.TextChatService:GetDescendants() do
-		if cmd:IsA("TextChatCommand") and cmd.Enabled then
+		local own = cmd:IsA("TextChatCommand") and cmd:FindFirstAncestorOfClass("TextChannel")
+		if cmd:IsA("TextChatCommand") and cmd.Enabled and (own == nil or own == channel) then
 			for _, alias in { cmd.PrimaryAlias, cmd.SecondaryAlias } do
 				if alias_called(lower, alias, cmd.MatchMode) then
 					if cmd.DeliverMessage then
@@ -1278,7 +1280,7 @@ M.SendAsync = function(self, text, metadata)
 	})
 
 	-- TextChatCommands first: their Triggered fires on this client and the server.
-	local called, sunk = commands_called(raw)
+	local called, sunk = commands_called(raw, self)
 	trigger(called, src)
 	if sunk then
 		for _, c in called do run_builtin_command(c[1].Name, raw) end
@@ -1523,7 +1525,7 @@ function __rs_pc_server_receive(player, channel, kind, text, raw_text, metadata,
 
 	if kind == "cmd" then
 		R.fire(player, "Chatted", raw_text, nil)
-		trigger(commands_called(raw_text), src)
+		trigger(commands_called(raw_text, channel), src)
 		return {}
 	end
 
@@ -1537,7 +1539,7 @@ function __rs_pc_server_receive(player, channel, kind, text, raw_text, metadata,
 		end
 	end
 	R.fire(player, "Chatted", raw_text, recipient)
-	trigger(commands_called(raw_text), src)
+	trigger(commands_called(raw_text, channel), src)
 
 	if src == nil or not src.CanSend or utf8_count(raw_text) > 200 then return {} end
 	if floods(player) then return { player.UserId }, "flood" end
