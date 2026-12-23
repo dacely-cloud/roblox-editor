@@ -1680,7 +1680,8 @@ local function step_ui()
 	local active = box_focused or hover_window or hover_bar or hover_tabs
 	if active then last_activity_t = now end
 	local want_bg = (active or (now - last_activity_t) < idle_fade_s) and 1 or 0
-	local want_text = (active or (now - last_message_t) < 30.0) and 1 or 0
+	-- (never an empty window: the text stays at least as long as its background)
+	local want_text = (want_bg == 1 or (now - last_message_t) < 30.0) and 1 or 0
 	local fade_speed = dt * 5.0
 	if want_bg > bg_alpha then bg_alpha = math.min(1, bg_alpha + fade_speed * 2)
 	elseif want_bg < bg_alpha then bg_alpha = math.max(0, bg_alpha - fade_speed) end
