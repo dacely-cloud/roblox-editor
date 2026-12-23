@@ -208,11 +208,24 @@ fn pieces_bytes(hulls: &[Vec<Vec3>]) -> Vec<u8> {
     b
 }
 
+/// Whether `id` names the same mesh in every run. What a run makes itself is counted from one
+/// (`geometry/mesh/1`): under such an id the file of another run holds another shape's pieces.
+/// A union is named by its own data.
+fn lasts(id: &str) -> bool {
+    !id.starts_with("rbxtemp://") || id.starts_with("rbxtemp://roblox-editor/union/")
+}
+
 fn load_cached(id: &str, fidelity: u32) -> Option<Vec<Vec<Vec3>>> {
+    if !lasts(id) {
+        return None;
+    }
     read_pieces(&std::fs::read(cache_file(id, fidelity)).ok()?)
 }
 
 fn save_cached(id: &str, fidelity: u32, hulls: &[Vec<Vec3>]) {
+    if !lasts(id) {
+        return;
+    }
     let path = cache_file(id, fidelity);
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
@@ -762,6 +775,16 @@ mod tests {
 
     /// A cache file is read back as it was written, and one that is cut short,
     /// too long or claims more than it holds is refused.
+    #[test]
+    fn pieces_of_a_mesh_made_in_this_run_are_not_kept_under_its_id() {
+        let hulls = vec![vec![Vec3::ZERO, Vec3::splat(0.5)]];
+        for (id, kept) in [("rbxtemp://roblox-editor/geometry/mesh/test", false), ("rbxtemp://roblox-editor/union/test", true)] {
+            save_cached(id, FIDELITY_HULL, &hulls);
+            assert_eq!(load_cached(id, FIDELITY_HULL), kept.then(|| hulls.clone()), "{id}");
+            let _ = std::fs::remove_file(cache_file(id, FIDELITY_HULL));
+        }
+    }
+
     #[test]
     fn cache_files_hold_exactly_their_pieces() {
         let hulls = vec![vec![Vec3::new(-0.5, 0.25, 0.1); 4], vec![Vec3::ZERO, Vec3::splat(0.5)]];
