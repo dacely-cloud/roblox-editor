@@ -539,6 +539,12 @@ impl Game {
                 ctx.send_viewport_cmd(V::Fullscreen(on));
             }
         }
+        // Roblox's buttons fire on release however long the press was. egui
+        // drops a press over 0.8 s, which one slow frame already makes of a tap.
+        let hold = if self.any_menu_open() { f64::INFINITY } else { egui::InputOptions::default().max_click_duration };
+        if ctx.options(|o| o.input_options.max_click_duration) != hold {
+            ctx.options_mut(|o| o.input_options.max_click_duration = hold);
+        }
         let Some((behavior, icon, menu, kicked)) = self
             .play
             .as_ref()
