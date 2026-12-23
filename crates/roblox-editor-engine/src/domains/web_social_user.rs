@@ -306,7 +306,6 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     lua.globals().set("User", table)
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 pub fn install_service(lua: &Lua) -> mlua::Result<()> {
     let ctx = lua.create_table()?;
     ctx.set(
@@ -331,7 +330,6 @@ pub fn install_service(lua: &Lua) -> mlua::Result<()> {
 
 /// The User for a private user id: the account layer's decimal string of
 /// any u64, kept bit for bit in the int64 Id (as before #147).
-#[cfg(not(target_arch = "wasm32"))]
 fn private_user(lua: &Lua, (id, domain): (String, u64)) -> mlua::Result<mlua::AnyUserData> {
     let id = id
         .parse::<u64>()
@@ -344,7 +342,6 @@ fn private_user(lua: &Lua, (id, domain): (String, u64)) -> mlua::Result<mlua::An
     })
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 const SERVICE: &str = r#"
 local ctx=...;local cache={};local window=0;local count=0
 local function server()return ctx.server and ctx.server()or(not ctx.server and game:GetService('RunService'):IsServer())end
@@ -381,7 +378,6 @@ mod tests {
     /// server-only, rejects a userId outside 1..2^63 and an unpublished place
     /// before any request, caches per id and throttles at 100 a minute
     /// (error texts as before #147).
-    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn private_user_guards_cache_and_window_match_native() -> mlua::Result<()> {
         let lua = Lua::new();
@@ -409,7 +405,6 @@ ctx.now=function()return 60.001 end;assert(resolve({},101).Id==201 and ctx.calls
     /// call waits for it with the place's universe, ignores extra arguments,
     /// and decodes `privateUserId` (all 64 bits, as the account layer sends
     /// it) from the body or raises the job's error.
-    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn private_user_request_waits_for_the_web_job() -> mlua::Result<()> {
         let lua = Lua::new();

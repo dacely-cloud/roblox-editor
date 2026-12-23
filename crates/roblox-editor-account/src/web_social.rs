@@ -10,6 +10,19 @@ use std::{
     sync::{Arc, Condvar, LazyLock, Mutex, atomic::{AtomicU64, Ordering}},
     time::{Duration, Instant},
 };
+/// The reason phrase of an HTTP status.
+#[cfg(not(target_arch = "wasm32"))]
+fn reason_of(status: u16) -> &'static str {
+    ureq::http::StatusCode::from_u16(status).ok().and_then(|s|s.canonical_reason()).unwrap_or("Error")
+}
+#[cfg(target_arch = "wasm32")]
+fn reason_of(_: u16) -> &'static str {
+    "Error"
+}
+
+/// What a request says when the web cannot be reached (a Roblox 0.747 server
+/// with every request sent to a closed port).
+pub const UNREACHABLE: &str = "HTTP unknown error (HttpError: ConnectFail)";
 type CacheKey = (String, String);
 type Cache = HashMap<CacheKey, (Instant, Duration, Value)>;
 static PRODUCT_CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -155,7 +168,7 @@ impl NotificationAction {
         let url=format!("{}{}",origin(request.host),request.path);
         let (status,body)=session.post_csrf(&url,"application/json",&serde_json::to_vec(&request.body.unwrap())?)?;
         if !(200..300).contains(&status) {
-            let reason=ureq::http::StatusCode::from_u16(status).ok().and_then(|s|s.canonical_reason()).unwrap_or("Error");
+            let reason=reason_of(status);
             return Err(Error::new(format!("HTTP {status} ({reason})")));
         }
         if matches!(self,Self::Follow {..}) { return Ok(Value::Null); }
@@ -188,7 +201,7 @@ impl RecommendationMutation {
     fn execute_at(self,session:&Session,body:Value,origin:&str)->Result<Value> {
         let reply=session.post_csrf(&format!("{origin}{}",self.path()),"application/json",&serde_json::to_vec(&body)?);
         let (status,body)=reply.map_err(|e|Error::new(self.failure(&e.to_string())))?;
-        if !(200..300).contains(&status) {return Err(Error::new(self.failure(&format!("HTTP {status} ({})",ureq::http::StatusCode::from_u16(status).ok().and_then(|s|s.canonical_reason()).unwrap_or("Error")))));}
+        if !(200..300).contains(&status) {return Err(Error::new(self.failure(&format!("HTTP {status} ({})",reason_of(status)))));}
         if matches!(self,Self::Register) {
             let value:Value=serde_json::from_str(&body).map_err(|_|Error::new("Failed to register recommendation item."))?;
             let results=value["results"].as_array().ok_or_else(||Error::new("Failed to register recommendation items."))?;
@@ -239,6 +252,9 @@ fn join_community_at(session:&Session,group:u64,origin:&str)->Result<Value> {
 pub fn resolve_private_user(session:&Session,global:u64,universe:u64)->Result<Value> {
     resolve_private_user_at(session,global,universe,"https://apis.roblox.com")
 }
+#[cfg(target_arch = "wasm32")]
+fn resolve_private_user_at(_: &Session, _: u64, _: u64, _: &str) -> Result<Value> { Err(Error::new(UNREACHABLE)) }
+#[cfg(not(target_arch = "wasm32"))]
 fn resolve_private_user_at(session:&Session,global:u64,universe:u64,origin:&str)->Result<Value> {
     let agent=crate::session::session_agent();
     let url=format!("{origin}/private-users-service/v1beta1/getOrCreatePrivateUserId");
@@ -256,7 +272,7 @@ fn resolve_private_user_at(session:&Session,global:u64,universe:u64,origin:&str)
         if status==403 && fresh.as_ref().is_some_and(|t|!t.is_empty()&&Some(t)!=token.as_ref()) {token=fresh;continue;}
         let value=serde_json::from_str::<Value>(&text).unwrap_or(Value::Null);
         if !(200..300).contains(&status) {
-            let message=value["message"].as_str().or_else(||value.pointer("/errors/0/message").and_then(Value::as_str)).map(str::to_owned).unwrap_or_else(||format!("HTTP {status} ({})",ureq::http::StatusCode::from_u16(status).ok().and_then(|s|s.canonical_reason()).unwrap_or("Error")));
+            let message=value["message"].as_str().or_else(||value.pointer("/errors/0/message").and_then(Value::as_str)).map(str::to_owned).unwrap_or_else(||format!("HTTP {status} ({})",reason_of(status)));
             return Err(Error::new(format!("UserService: Request failed because {message}")));
         }
         let private=value["privateUserId"].as_u64().filter(|id|*id>0).ok_or_else(||Error::new("UserService: User not found"))?;
@@ -273,7 +289,7 @@ pub fn create_expiring_share_link(session:&Session,body:Value)->Result<Value> {
 fn create_expiring_share_link_at(session:&Session,body:Value,origin:&str)->Result<Value> {
     let (status,body)=session.post_csrf(&format!("{origin}/deeplinks/v2/rcc/expiring"),"application/json",&serde_json::to_vec(&body)?)?;
     if !(200..300).contains(&status) {
-        let reason=ureq::http::StatusCode::from_u16(status).ok().and_then(|s|s.canonical_reason()).unwrap_or("Error");
+        let reason=reason_of(status);
         return Err(Error::new(format!("HTTP {status} ({reason})")));
     }
     let failure=||Error::new("SocialService:PromptLinkSharing failed to create a share link due to network error");
@@ -301,7 +317,7 @@ fn send_experience_invite_at(session: &Session, request: Value, origin: &str) ->
     let url=format!("{origin}/notifications/v1/send-experience-invite");
     let (status,body)=session.post_csrf(&url,"application/json",&serde_json::to_vec(&request)?)?;
     if !(200..300).contains(&status) {
-        let reason=ureq::http::StatusCode::from_u16(status).ok().and_then(|s|s.canonical_reason()).unwrap_or("Error");
+        let reason=reason_of(status);
         return Err(Error::new(format!("HTTP {status} ({reason})")));
     }
     serde_json::from_str(&body).map_err(|_|Error::new("Unable to convert response to JSON"))
@@ -317,7 +333,7 @@ fn prepare_studio_bulk_at(session: &Session, request: Value, origin: &str) -> Re
     let url=format!("{origin}/marketplace-ua/game-engine/v1/prepare-studio-bulk-purchase-prompt");
     let (status,body)=session.post_csrf(&url,"application/json",&serde_json::to_vec(&request)?)?;
     if !(200..300).contains(&status) {
-        let reason=ureq::http::StatusCode::from_u16(status).ok().and_then(|s|s.canonical_reason()).unwrap_or("Error");
+        let reason=reason_of(status);
         return Err(Error::new(format!("HTTP {status} ({reason})")));
     }
     let parse_error=||Error::new("an error occurred while parsing the prepare bulk purchase response");
@@ -340,7 +356,7 @@ fn fulfill_studio_bulk_at(session:&Session,order:Value,key:&str,origin:&str)->Re
     let url=format!("{origin}/cloud/v2/avatar-marketplace-orders?idempotencyKey.key={}",component(key));
     let(status,body)=session.post_csrf(&url,"application/json",&serde_json::to_vec(&order)?)?;
     if !(200..300).contains(&status) {
-        let reason=ureq::http::StatusCode::from_u16(status).ok().and_then(|s|s.canonical_reason()).unwrap_or("Error");
+        let reason=reason_of(status);
         return Err(Error::new(format!("HTTP {status} ({reason})")));
     }
     serde_json::from_str(&body).map_err(|_|Error::new("Unable to convert response to JSON"))
@@ -356,7 +372,7 @@ fn reserve_server_at(session: &Session, place: i64, origin: &str) -> Result<Valu
     let url=format!("{origin}/reserved-servers-service/create?placeId={place}");
     let (status,body)=session.post_csrf(&url,"application/x-www-form-urlencoded",b"")?;
     if !(200..300).contains(&status) {
-        let reason=ureq::http::StatusCode::from_u16(status).ok().and_then(|s|s.canonical_reason()).unwrap_or("Error");
+        let reason=reason_of(status);
         return Err(Error::new(format!("HTTP {status} ({reason})")));
     }
     if body.is_empty() {return Err(Error::new("ReserveServer error: Response is empty"));}
@@ -449,7 +465,7 @@ fn send_read(session: &Session, origin: &str, request: &Request) -> Result<Value
         session.get(&url)?
     };
     if !(200..300).contains(&status) {
-        let reason=ureq::http::StatusCode::from_u16(status).ok().and_then(|s|s.canonical_reason()).unwrap_or("Error");
+        let reason=reason_of(status);
         return Err(Error::new(format!("HTTP {status} ({reason})")));
     }
     // BadgeService::UserHasBadgeAsync in Studio: HTTP 204 No Content
@@ -464,7 +480,7 @@ fn send_read(session: &Session, origin: &str, request: &Request) -> Result<Value
     serde_json::from_str(&body).map_err(|_|Error::new("Unable to convert response to JSON"))
 }
 fn batched_read(session: &Session, scope: u64, origin: &str, kind: BatchKind, read: Read) -> Result<Value> {
-    let key=(session.cookie().cache_key(),format!("scope:{scope}\n{origin}\n{kind:?}"));
+    let key=(session.cache_key(),format!("scope:{scope}\n{origin}\n{kind:?}"));
     let batcher={
         let mut batches=BATCHES.lock().map_err(|_|Error::new("Request cache unavailable"))?;
         batches.entry(key).or_insert_with(||Arc::new(Batcher::default())).clone()
@@ -731,7 +747,7 @@ impl Read {
             _ => 0,
         };
         let key = (
-            session.cookie().cache_key(),
+            session.cache_key(),
             format!(
                 "scope:{scope}\n{url}\n{}",
                 r.body.as_ref().map(Value::to_string).unwrap_or_default()

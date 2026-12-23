@@ -609,3 +609,28 @@ DomainType EXPERIENCE / OAUTH and nine ModerationResultLabel items are gone;
 WrapLayer.TargetShaping is writable; HttpService.RequestAccessTokenScopesAsync
 and InstanceRegistryService.GetIdentity need PluginOrOpenCloud;
 InputActionType gains CFrame and KeyCode nine items.
+
+## Services that need Roblox's servers (2026-12-23)
+
+Many games call these, and a call that never ends stops the script behind it.
+Each call, prompt and event now ends. Output says why once for each function
+(`web_social_cloud.rs`, `web_social_purchase.rs`).
+
+| Members | Without Roblox's servers |
+|---|---|
+| `GenerationService` Generate, Start, Get, List | throw, as documented for a service error. `GetModelGenerationStatus` and `LoadModelGenerationResultAsync` throw for a job that does not exist |
+| `MarketplaceService` product, pass, asset, bundle, subscription, bulk and Robux transfer prompts, `CommerceService:PromptCommerceProductPurchase` | offline, a prompt sells a test item for 0 Robux ("Test product 123"). Receipts, ownership and finished events follow as for a real purchase. Cancel gives the cancelled result |
+| `WebSocketService` | `GetService` gives nil to every script, as in Studio. Scripts use `HttpService:CreateWebStreamClient`: a real connection in the native programs, its `Error` event where there is none |
+| `CaptureService` permission and upload | false, and `NeedPermission`. `CaptureBegan` and `CaptureEnded` fire around a screenshot. The website's preview has no picture to give: `OtherError` |
+| `SocialService:PromptRateExperienceAsync`, `AuthService` account links | `NotAllowed`, `DeviceIneligible` |
+| `AssetService` CreatePlace, SavePlace and platform content, `ModerationService:CreateReviewableContentAsync` | throw. The prompt returns `UploadFailed` |
+
+The words of errors Roblox does not publish are ours. The browser build used to
+leave out the purchase, social, teleport and subscription modules, so their
+prompts had no finished events there. It now has the same ones as the native programs.
+
+Offline data stores (`data_local.rs`, `data_journal.rs`): the preview and the
+Nexa player keep them for the life of the process, shared by every Actor's VM
+and by a new Play after Stop. They have the live stores' request budgets, one
+version for each key and UTC hour, `AllScopes`, and `UpdateAsync` callbacks that
+must not yield. `MemoryStoreService` is separate for each Actor's VM.

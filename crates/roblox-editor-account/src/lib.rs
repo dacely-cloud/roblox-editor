@@ -43,7 +43,6 @@ pub mod quick_login;
 pub mod session;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod store;
-#[cfg(not(target_arch = "wasm32"))]
 pub mod web_social;
 
 #[cfg(target_arch = "wasm32")]
