@@ -415,32 +415,55 @@ test('busy draws coalesce page callbacks and measure elapsed time at dispatch', 
   assert.equal(sent.length, 2);
 });
 
+/** What a bridge finds in its thread. `clock.tick()` is one second of it. */
+function bridgeScope(Worker) {
+  const clock = {tick() {}};
+  class MessageChannel {
+    port1 = {close() {}};
+    port2 = {postMessage: data => this.port1.onmessage({data})};
+  }
+  const context = {
+    Worker, Blob, URL, MessageChannel, self: {location: {protocol: 'blob:'}}, setTimeout,
+    setInterval(f) { clock.tick = f; },
+    clearInterval() { clock.tick = () => {}; },
+  };
+  workerScript.runInNewContext(context);
+  return {context, clock};
+}
+/** The scripts' worker answers its first message, unless it is dead. */
+const beat = message => { if (message.type === 'pulse') message.port.postMessage(0); };
+
 test('preview ignores late poses after restart and draws once for each completed client frame', async () => {
   let worker;
   const sent = [], shown = [];
   class Worker {
     constructor() { worker = this; }
-    postMessage(message) { sent.push(message); }
+    postMessage(message) {
+      beat(message);
+      sent.push(message);
+    }
     deliver(data) { this.onmessage({data}); }
   }
-  const context = {Worker, Blob, URL, self: {location: {protocol: 'blob:'}}};
-  workerScript.runInNewContext(context);
+  const {context} = bridgeScope(Worker);
   const player = {
     load() {}, stop() {}, controls: () => new Uint8Array(1),
     present(bytes) { shown.push(bytes[0]); return true; },
   };
-  const bridge = context.simulationBridge(player, {}, false, 'worker', {stopAll() {}}, assert.fail);
+  const bridge = context.simulationBridge(player, {}, false, 'worker', {stopAll() {}}, ({type}) => assert.equal(type, 'frame'));
   const load = bridge.load({bytes: new ArrayBuffer(1), name: 'city.rbxl'});
-  assert.equal(sent[0].type, 'load');
+  await settled();
+  assert.deepEqual(sent.map(m => m.type), ['pulse', 'load']);
   worker.deliver({type: 'loaded'});
   await load;
   const pose = (epoch, id, initial = false) => worker.deliver({type: 'pose', epoch, initial, bytes: Uint8Array.of(id)});
   const first = bridge.play({});
   pose(1, 1, true);
+  bridge.drawn();
   await first;
   const next = bridge.play({restart: true});
   pose(1, 2);
   pose(2, 3, true);
+  bridge.drawn();
   await next;
   assert.equal(bridge.frame(100), false);
   const draw = bridge.frame(104);
@@ -456,18 +479,21 @@ test('preview ignores late poses after restart and draws once for each completed
 });
 
 // A bridge for a place with parallel Actors, and what its simulations were sent.
-function parallelBridge(crew) {
+function parallelBridge(crew, alive = true, post = assert.fail) {
   const workers = [];
   class Worker {
     sent = [];
     constructor() { workers.push(this); }
-    postMessage(message) { this.sent.push(message); }
+    postMessage(message) {
+      if (alive) beat(message);
+      this.sent.push(message);
+    }
+    terminate() {}
   }
-  const context = {Worker, Blob, URL, self: {location: {protocol: 'blob:'}}};
-  workerScript.runInNewContext(context);
+  const {context, clock} = bridgeScope(Worker);
   const player = {load: () => true, add_assets() {}};
-  const bridge = context.simulationBridge(player, 'module', false, 'worker', {stopAll() {}}, assert.fail, undefined, crew);
-  return {bridge, workers};
+  const bridge = context.simulationBridge(player, 'module', false, 'worker', {stopAll() {}}, post, undefined, crew);
+  return {bridge, workers, clock};
 }
 const place = () => ({bytes: new ArrayBuffer(1), name: 'city.rbxl'});
 const settled = () => new Promise(resolve => setImmediate(resolve));
@@ -478,12 +504,15 @@ test('a place with parallel Actors runs in the crew, with assets that came while
   const load = bridge.load(place());
   const added = bridge.addAssets({count: 1, bytes: new ArrayBuffer(1)});
   await settled();
-  const port = {sent: [], postMessage(message) { this.sent.push(message); }};
+  const port = {sent: [], postMessage(message) {
+    beat(message);
+    this.sent.push(message);
+  }};
   answer.resolve(port);
   await added;
-  assert.deepEqual(port.sent.map(m => m.type), ['load', 'addAssets']);
+  assert.deepEqual(port.sent.map(m => m.type), ['pulse', 'load', 'addAssets']);
   // The crew has a module of its own.
-  assert.equal(port.sent[0].module, undefined);
+  assert.equal(port.sent[1].module, undefined);
   port.onmessage({data: {type: 'loaded'}});
   await load;
   assert.equal(workers.length, 0);
@@ -495,8 +524,25 @@ test('without a crew the same place runs in the one simulation worker', async ()
     const load = bridge.load(place());
     await settled();
     assert.equal(workers.length, 1);
-    assert.equal(workers[0].sent[0].module, 'module');
+    assert.equal(workers[0].sent[1].module, 'module');
     workers[0].onmessage({data: {type: 'loaded'}});
+    await load;
+  }
+});
+
+test("a scripts' worker that ends while the place loads is noticed, and its player can be given up", async () => {
+  const silent = new Promise(() => {});
+  for (const [crew, alive, seconds] of [[null, true, 8], [null, false, 60], [() => silent, true, 60]]) {
+    const said = [];
+    const {bridge, clock} = parallelBridge(crew, alive, data => said.push(data));
+    const load = bridge.load(place());
+    await settled();
+    for (let second = 1; second < seconds; second++) clock.tick();
+    assert.ok(said.every(({type}) => type === 'frame'));
+    assert.ok(said.length >= Math.floor((seconds - 1) / 2), 'the page hears that the place still loads');
+    clock.tick();
+    assert.equal(said.at(-1).type, 'fault');
+    bridge.destroy();
     await load;
   }
 });
@@ -531,8 +577,11 @@ test('the shared player reuses the document on initial play and restart', async 
     };
     const bridge = context.simulationBridge(player, {}, false, script, {stopAll() {}}, assert.fail);
     await bridge.load({bytes: new ArrayBuffer(1), name: 'harbor.rbxl', shared});
-    await bridge.play({restart: false});
-    await bridge.play({restart: true});
+    for (const restart of [false, true]) {
+      const playing = bridge.play({restart});
+      bridge.drawn();
+      await playing;
+    }
     bridge.stop();
     assert.deepEqual(calls, ['harbor.rbxl', false, true, 'stop']);
   }
