@@ -3223,6 +3223,7 @@ impl Game {
                 // the decoration grass blade base (matpack::mean_albedo).
                 let mut blade_base = None;
                 let is_override = ovr.is_some();
+                let glow = ovr.as_ref().map(|t| t.glow);
                 let tex = ovr.or_else(|| t.faces[face as usize].clone()).unwrap_or_default();
                 if self.terrain_present[m as usize] && tex.pack != 0 {
                     match roblox_editor_render::matpack::terrain_pack_maps(tex.pack, 0xff80_8080) {
@@ -3255,7 +3256,7 @@ impl Game {
                     // their base instead of the built-in 2022 Grass base.
                     params[i + 3] = [b[0], b[1], b[2], 1.0];
                 }
-                roblox_editor_core::terrain_mat::set_emissive(&mut params, i, m);
+                roblox_editor_core::terrain_mat::set_emissive(&mut params, i, m, glow);
                 roblox_editor_core::terrain_mat::set_override_tint(&mut params, i, m, use2022, is_override, rgb);
             }
         }

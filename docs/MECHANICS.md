@@ -3254,8 +3254,10 @@ only against MaterialVariants with that BaseMaterial; a TerrainDetail in the
 variant replaces its textures and StudsPerTile on one Face (documented; that a
 detail without a ColorMap changes nothing is an estimate). Authored ColorMap,
 NormalMap, RoughnessMap and MetalnessMap use the asynchronous material-pack
-loader; StudsPerTile controls projection density and variant faces have no
-random rotation or offset. These paths still require Studio image parity
+loader; StudsPerTile controls projection density. MaterialPattern Organic gives
+a face the random offset of the built-in 2022 Sand (1 / 3.793, an estimate),
+Regular none. EmissiveMask x EmissiveTint x EmissiveStrength is added to the light
+before the albedo multiplies it (documented for TerrainDetail). These paths still require Studio image parity
 verification; the 25 original flat-reference MAEs are invalid as texture scores.
 
 ## Freeform drag parity (2026-11-10)

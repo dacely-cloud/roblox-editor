@@ -514,8 +514,6 @@ Early Access). Still open:
   properties found; not added.
 - **SDF terrain, Virtual Texturing**: need a public serialization format
   for the new terrain data and API documentation; nothing to build against.
-- **Terrain overrides** (MaterialVariant, TerrainDetail) do not follow
-  MaterialPattern Organic, EmissiveStrength or EmissiveTint on terrain.
 - **MaterialVariant textures** pack at 1024² (`matpack` LAYER_SIZE) where
   4K ColorMaps load at 4096 on desktop (devforum 4316229).
 - **Release notes 749 to 751, renderer side, not done**:
