@@ -629,6 +629,8 @@ pub const LUA_METHODS: &[(&str, &str)] = &[
     ("GetPlayerSegmentsAsync", "AnalyticsService"),
     ("SerializeInstancesAsync", "SerializationService"),
     ("DeserializeInstancesAsync", "SerializationService"),
+    ("SerializeValue", "SerializationService"),
+    ("DeserializeValue", "SerializationService"),
     ("GetAsync", "HttpService"),
     ("PostAsync", "HttpService"),
     ("RequestAsync", "HttpService"),
@@ -4391,8 +4393,6 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             Ok(())
         })?,
     )?;
-    rs.set(
-        "mark_collections",
     rs.set("in_actor", lua.create_function(|lua, ()| Ok(world(lua)?.vm.is_some()))?)?;
     rs.set(
         "sim_scope",
@@ -4401,6 +4401,8 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             f.call::<()>(args)
         })?,
     )?;
+    rs.set(
+        "mark_collections",
         lua.create_function(|lua, on: bool| {
             state(lua)?.has_collections = on;
             Ok(())
@@ -4544,7 +4546,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         .call::<()>((start, poll, internal_start))?;
     let ser = lua.create_function(serialize)?;
     let deser = lua.create_function(deserialize)?;
-    lua.load(SER_LUA).set_name("=roblox_editor.services.serialization").call::<()>((ser, deser))?;
+    lua.load(SER_LUA).set_name("=roblox_editor.services.serialization").call::<()>((ser, deser, lua.create_function(serialize_value)?, lua.create_function(deserialize_value)?))?;
     hydrate_persisted_ugs(lua)?;
     Ok(())
 }
@@ -4983,8 +4985,6 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
     // before this frame's PostSimulation. (Under fixed simulation Play runs
     // them per simulation frame instead: Runtime::sim_binds.)
     let fixed = world(lua).is_ok_and(|w| w.sim.fixed);
-    if hooked && !fixed {
-        let mut w = world(lua)?;
     if !fixed && world(lua).is_ok_and(|w| w.has_actors) {
         let mut w = world(lua)?;
         let post_sim = roblox_editor_core::ukey!("PostSimulation");
@@ -4993,6 +4993,8 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
             crate::runtime::actor_scheduler::run_binds(&mut w, &[dt]);
         }
     }
+    if hooked && !fixed {
+        let mut w = world(lua)?;
         let rs = w.doc.as_ref().and_then(|d| d.find_child(d.dom.root_ref(), "RunService"));
         if let Some(rs) = rs {
             // The fire sits in `now` (Immediate places) or `events` (Deferred).
@@ -5321,8 +5323,33 @@ fn deserialize(lua: &Lua, v: Value) -> mlua::Result<Table> {
     Ok(t)
 }
 
+/// Only the binary format can be asked for (the other names are Studio's).
+fn binary_format(format: &Value) -> mlua::Result<()> {
+    let binary = match format {
+        Value::Nil => true,
+        Value::Integer(n) => *n == 0,
+        Value::Number(n) => *n == 0.0,
+        Value::String(s) => s.as_bytes() == b"Binary",
+        v => match opt_ud::<LEnumItem>(v) {
+            Some(e) if e.enum_type == "SerializationFormat" => e.name == "Binary",
+            _ => return Err(rt_err("Unable to cast value to Enum.SerializationFormat")),
+        },
+    };
+    if binary { Ok(()) } else { Err(rt_err("Only Enum.SerializationFormat.Binary is supported")) }
+}
+
+fn serialize_value(lua: &Lua, (value, format): (Value, Value)) -> mlua::Result<mlua::Buffer> {
+    binary_format(&format)?;
+    lua.create_buffer(crate::runtime::value_codec::encode(lua, &value)?)
+}
+
+fn deserialize_value(lua: &Lua, (buffer, format): (mlua::Buffer, Value)) -> mlua::Result<Value> {
+    binary_format(&format)?;
+    crate::runtime::value_codec::decode(lua, &buffer.to_vec())
+}
+
 const SER_LUA: &str = r#"
-local ser, deser = ...
+local ser, deser, ser_value, deser_value = ...
 local M = __rs_lua_methods
 local function clean(e) return (string.gsub(string.gsub(tostring(e), "^runtime error: ", ""), "\n.*$", "")) end
 local function call(f, ...)
@@ -5341,6 +5368,11 @@ M.DeserializeInstancesAsync = function(self, b)
 	local r = call(deser, b)
 	task.wait()
 	return r
+end
+M.SerializeValue = function(self, value, format) return call(ser_value, value, format) end
+M.DeserializeValue = function(self, b, format)
+	if typeof(b) ~= "buffer" then error("Argument 1 missing or nil", 0) end
+	return call(deser_value, b, format)
 end
 "#;
 

@@ -429,7 +429,7 @@ impl ActiveTables {
 
 /// Converts a `ValueTable` key to bytes matching Roblox Studio's table key rules
 /// (adapted from roblox-engine-emulator).
-fn key_to_bytes(lua: &Lua, k: &Value) -> mlua::Result<Box<[u8]>> {
+pub fn key_to_bytes(lua: &Lua, k: &Value) -> mlua::Result<Box<[u8]>> {
     match k {
         Value::String(s) => Ok(Box::from(&*s.as_bytes())),
         Value::Integer(i) => Ok(format_i64_bytes(i64::from(*i))),

@@ -72,6 +72,8 @@ pub mod sim_access;
 pub mod instance_handle;
 #[path = "remote_xfer.rs"]
 pub mod remote_xfer;
+#[path = "value_codec.rs"]
+pub mod value_codec;
 pub use remote_xfer::{
     Xfer, XferContent, export, export_args, import, wire_tuple_bytes, wire_xfer_bytes,
 };
