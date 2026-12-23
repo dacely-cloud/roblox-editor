@@ -8005,13 +8005,13 @@ impl Game {
         // Roblox steps the game by at most 1/15 s a frame: slower frames slow
         // time(), physics and animations, while waits keep wall time (World::realtime).
         let realtime = self.fixed_dt.is_none();
-        let elapsed = dt.clamp(0.0, roblox_editor_core::mech::MAX_FRAME_DT);
-        if realtime && dt > elapsed {
-            roblox_editor_core::bench::add("physics_elapsed_clipped", f64::from(dt - elapsed) * 1000.0, 1);
+        let elapsed = dt;
+        let dt = elapsed.clamp(0.0, roblox_editor_core::mech::MAX_FRAME_DT);
+        if realtime && elapsed > dt {
+            roblox_editor_core::bench::add("physics_elapsed_clipped", f64::from(elapsed - dt) * 1000.0, 1);
         }
         let client = self.preview_side() != Some(Side::Server);
         let server = self.preview_side() != Some(Side::Client);
-        let dt = if server { elapsed } else { dt };
         let fixed = self.play.as_mut().and_then(|s| {
             let f = s.fixed.as_mut()?;
             let first = f.frame();
@@ -8338,7 +8338,7 @@ impl Game {
         if !server {
             // Apply client-only simulation and owner velocity requests before
             // the shared world's owner solve and this frame's PostSimulation.
-            self.step_client_physics(elapsed);
+            self.step_client_physics(dt);
         }
         let input = PlayFrameInput {
             mode, dt, realtime, humanoids: hum_outs, local_input_edge: self.play_input_pose_due,
@@ -8381,7 +8381,7 @@ impl Game {
                 let result = if !server && physics.studio.is_none() {
                     StepResult::default()
                 } else {
-                    physics.step(&mut self.doc, elapsed)
+                    physics.step(&mut self.doc, dt)
                 };
                 s.physics.0 = Some(physics);
                 drop(sc);
