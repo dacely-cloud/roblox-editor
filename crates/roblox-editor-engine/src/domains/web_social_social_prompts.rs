@@ -81,7 +81,7 @@ local function render(prompt)
     local close=Instance.new('TextButton');close.Name='CloseButton';close.Text='X';close.Size=UDim2.fromOffset(40,40);close.Position=UDim2.fromOffset(8,8);close.Parent=frame;close.Activated:Connect(function()module.close(prompt.token)end)
     local search=Instance.new('TextBox');search.Name='SearchBox';search.PlaceholderText='Search Friends';search.Text='';search.Size=UDim2.new(1,-32,0,40);search.Position=UDim2.fromOffset(16,60);search.Parent=frame
     local list=Instance.new('ScrollingFrame');list.Name='Friends';list.Size=UDim2.new(1,-32,1,-120);list.Position=UDim2.fromOffset(16,108);list.BackgroundTransparency=1;list.Parent=frame
-    gui.Parent=player():FindFirstChild('PlayerGui')or game:GetService('CoreGui')
+    gui.Parent=game:GetService('CoreGui')
     defer(function()
         local ok,rows=pcall(roster);if active~=prompt then return end
         if not ok then rows={}end

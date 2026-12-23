@@ -88,7 +88,7 @@ render=function(prompt)
     end
     -- UIBlox Toast has no duration supplied by this CoreScript. Do not invent
     -- a timed dismissal/status signal. Its onDismissed hook calls module.close.
-    gui.Parent=prompt.player:FindFirstChild('PlayerGui')or game:GetService('CoreGui')
+    gui.Parent=game:GetService('CoreGui')
 end
 local function details(p,id)
     local cached=module.cached('details',p.UserId,id);if cached then return cached end

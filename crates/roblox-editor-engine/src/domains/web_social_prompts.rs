@@ -77,7 +77,7 @@ local function toast(text)
     if ctx.toast then return ctx.toast(text) end
     local gui=Instance.new('ScreenGui');gui.Name='ExperienceNotificationToast';gui.ResetOnSpawn=false;gui.DisplayOrder=1001
     local label=Instance.new('TextLabel');label.Size=UDim2.fromOffset(440,64);label.Position=UDim2.new(.5,-220,1,-100);label.BackgroundColor3=Color3.fromRGB(35,37,39);label.TextColor3=Color3.new(1,1,1);label.TextSize=18;label.TextWrapped=true;label.Text=text;label.Parent=gui
-    local p=player();gui.Parent=p and p:FindFirstChild('PlayerGui') or game:GetService('CoreGui')
+    gui.Parent=game:GetService('CoreGui')
     task.delay(4,function()gui:Destroy()end)
 end
 function module.confirm(token)
@@ -116,7 +116,7 @@ local function render(prompt)
     background.Activated:Connect(function()
         if not ctx.disable_background_dismiss then module.close(prompt.token) end
     end)
-    local p=player();gui.Parent=p and p:FindFirstChild('PlayerGui') or game:GetService('CoreGui');prompt.gui=gui
+    gui.Parent=game:GetService('CoreGui');prompt.gui=gui
 end
 local function show(service,id)
     ctx.emit(service,'PromptOptInRequested')

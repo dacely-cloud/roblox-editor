@@ -389,3 +389,41 @@ fn a_game_cannot_reach_the_interface() {
         .unwrap();
     assert!(!found);
 }
+
+/// A window that asks the player something is the player's to answer: the
+/// game's scripts find neither it nor its buttons.
+#[test]
+fn a_game_cannot_reach_a_question_to_the_player() {
+    let rt = client([390.0, 844.0]);
+    rt.lua
+        .load(
+            r#"
+            local avatar = game:GetService("AvatarEditorService")
+            avatar.PromptAllowInventoryReadAccessCompleted:Connect(function(result) _G.answer = result.Name end)
+            avatar:PromptAllowInventoryReadAccess()
+            game:GetService("MarketplaceService"):PromptGamePassPurchase(game:GetService("Players").LocalPlayer, 1)
+            "#,
+        )
+        .exec()
+        .unwrap();
+    settle(&rt);
+    let found: bool = rt
+        .lua
+        .load(
+            r#"
+            for _, item in game:GetDescendants() do
+                if item:IsA("TextButton") and (item.Name == "Confirm" or item.Name == "Buy") then return true end
+            end
+            return #game:GetService("Players").LocalPlayer.PlayerGui:GetChildren() > 0
+            "#,
+        )
+        .eval()
+        .unwrap();
+    assert!(!found);
+    let dialog = r#"return core.AvatarEditorPrompts.Shade.Dialog.AbsoluteSize.X, core:FindFirstChild("PurchasePrompt") ~= nil"#;
+    assert_eq!(core::<(f32, bool)>(&rt, dialog), (366.0, true));
+    press(&rt, "return core.AvatarEditorPrompts.Shade.Dialog.Confirm");
+    settle(&rt);
+    assert_eq!(rt.lua.load("return _G.answer").eval::<String>().unwrap(), "Success");
+    assert!(!core::<bool>(&rt, r#"return core:FindFirstChild("AvatarEditorPrompts") ~= nil"#));
+}

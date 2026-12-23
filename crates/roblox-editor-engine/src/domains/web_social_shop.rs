@@ -92,7 +92,7 @@ render=function()
         end)
         local tabs=Instance.new('ScrollingFrame');tabs.Name='Categories';tabs.Position=UDim2.fromOffset(20,60);tabs.Size=UDim2.fromOffset(290,30);tabs.BackgroundTransparency=1;tabs.Parent=f;r.tabs=tabs
         local list=Instance.new('ScrollingFrame');list.Name='Items';list.Position=UDim2.fromOffset(20,106);list.Size=UDim2.fromOffset(520,304);list.BackgroundTransparency=1;list.Parent=f;r.list=list
-        gui.Parent=r.player:FindFirstChild('PlayerGui')or game:GetService('CoreGui')
+        gui.Parent=game:GetService('CoreGui')
     end
     for _,v in r.tabs:GetChildren()do v:Destroy()end
     local all={{id='home',name='Home'}};for _,category in categories do table.insert(all,category)end

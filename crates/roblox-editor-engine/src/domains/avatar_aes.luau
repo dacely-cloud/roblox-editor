@@ -8,8 +8,8 @@
 -- Prompts: Studio fires an internal event that its AvatarEditorPrompts
 -- CoreScript turns into a dialog; the dialog's buttons call back into the
 -- engine, which does the account write and fires Prompt…Completed. Roblox editor
--- has no CoreScripts, so the dialog is built here (in the LocalPlayer's
--- PlayerGui, the GUI Roblox editor draws). Its confirm button never writes to the
+-- has no CoreScripts, so the dialog is built here, in CoreGui, from
+-- core_ui_kit.luau's pieces. Its confirm button never writes to the
 -- account: the result is reported, nothing is saved, favourited, renamed or
 -- deleted on Roblox. PromptAllowInventoryReadAccess's Allow grants read
 -- access for this session, which GetInventory / GetOutfits require.
@@ -171,93 +171,103 @@ end
 ------------------------------------------------------------- the dialog
 local answer_open -- the open dialog's answer function (tests answer through __rs_avatar_prompt_answer)
 
+-- In CoreGui, where no game script can reach, restyle or answer it. At most
+-- 400 pixels wide, or as wide as a phone allows.
 local function dialog(title, body, confirm, field, done)
-	local players = game:GetService("Players")
-	local lp = players.LocalPlayer
-	local pg = lp and lp:FindFirstChildOfClass("PlayerGui")
-	local gui
-	local function finish(ok, text)
-		if gui then
-			gui:Destroy()
-			gui = nil
+	local open = true
+	local gui = make("ScreenGui", nil, {
+		Name = "AvatarEditorPrompts",
+		DisplayOrder = 1000,
+		ResetOnSpawn = false,
+		IgnoreGuiInset = true,
+	})
+	local finish
+	function finish(ok, text)
+		if not open then
+			return
 		end
-		answer_open = nil
+		open = false
+		if answer_open == finish then
+			answer_open = nil
+		end
+		gui:Destroy()
 		done(ok, text)
 	end
 	answer_open = finish
-	if pg == nil then
-		return
+	local shade = make("Frame", gui, {
+		Name = "Shade",
+		Size = UDim2.fromScale(1, 1),
+		BackgroundColor3 = Color3.new(0, 0, 0),
+		BackgroundTransparency = 0.5,
+		Active = true,
+	})
+	local height = if field then 248 else 204
+	local box = make("Frame", shade, {
+		Name = "Dialog",
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.fromScale(0.5, 0.5),
+		Size = UDim2.new(1, -24, 0, height),
+		BackgroundColor3 = THEME.surface,
+	})
+	make("UISizeConstraint", box, { MaxSize = Vector2.new(400, height) })
+	round(box, 12)
+	label(box, {
+		Name = "Title",
+		Position = UDim2.fromOffset(20, 16),
+		Size = UDim2.new(1, -40, 0, 28),
+		FontFace = THEME.bold,
+		TextSize = 20,
+		Text = title,
+	})
+	label(box, {
+		Name = "Body",
+		Position = UDim2.fromOffset(20, 52),
+		Size = UDim2.new(1, -40, 0, 72),
+		TextColor3 = THEME.muted,
+		TextWrapped = true,
+		TextYAlignment = Enum.TextYAlignment.Top,
+		Text = body,
+	})
+	local input = field and make("TextBox", box, {
+		Name = "Name",
+		Position = UDim2.fromOffset(20, 132),
+		Size = UDim2.new(1, -40, 0, 36),
+		BackgroundColor3 = THEME.hover,
+		BackgroundTransparency = 0.88,
+		TextColor3 = THEME.text,
+		PlaceholderColor3 = THEME.muted,
+		PlaceholderText = field,
+		Text = "",
+		FontFace = THEME.regular,
+		TextSize = 16,
+	})
+	if input then
+		round(input, 8)
 	end
-	gui = Instance.new("ScreenGui")
-	gui.Name = "AvatarEditorPrompts"
-	gui.DisplayOrder = 1000
-	gui.ResetOnSpawn = false
-	gui.IgnoreGuiInset = true
-	local shade = Instance.new("Frame")
-	shade.Size = UDim2.fromScale(1, 1)
-	shade.BackgroundColor3 = Color3.new(0, 0, 0)
-	shade.BackgroundTransparency = 0.5
-	shade.BorderSizePixel = 0
-	shade.Parent = gui
-	local box = Instance.new("Frame")
-	box.AnchorPoint = Vector2.new(0.5, 0.5)
-	box.Position = UDim2.fromScale(0.5, 0.5)
-	box.Size = UDim2.fromOffset(400, field and 240 or 200)
-	box.BackgroundColor3 = Color3.fromRGB(57, 59, 61)
-	box.BorderSizePixel = 0
-	box.Parent = shade
-	local function label(text, y, h, size, bold)
-		local l = Instance.new("TextLabel")
-		l.BackgroundTransparency = 1
-		l.Position = UDim2.fromOffset(20, y)
-		l.Size = UDim2.new(1, -40, 0, h)
-		l.Font = bold and Enum.Font.GothamBold or Enum.Font.Gotham
-		l.TextSize = size
-		l.TextWrapped = true
-		l.TextColor3 = Color3.new(1, 1, 1)
-		l.Text = text
-		l.Parent = box
-		return l
+	local function button(name, text, x, primary, on_click)
+		local item = make("TextButton", box, {
+			Name = name,
+			AnchorPoint = Vector2.new(x, 1),
+			Position = UDim2.new(x, if x == 0 then 20 else -20, 1, -20),
+			Size = UDim2.new(0.5, -26, 0, 40),
+			BackgroundColor3 = if primary then Color3.fromRGB(51, 95, 255) else THEME.hover,
+			BackgroundTransparency = if primary then 0 else 0.88,
+			TextColor3 = THEME.text,
+			FontFace = THEME.bold,
+			TextSize = 16,
+			Text = text,
+			Modal = true,
+		})
+		round(item, 8)
+		item.Activated:Connect(on_click)
 	end
-	label(title, 16, 28, 20, true)
-	label(body, 52, 70, 15, false)
-	local input
-	if field then
-		input = Instance.new("TextBox")
-		input.Name = "Name"
-		input.Position = UDim2.fromOffset(20, 128)
-		input.Size = UDim2.new(1, -40, 0, 32)
-		input.BackgroundColor3 = Color3.fromRGB(35, 37, 39)
-		input.BorderSizePixel = 0
-		input.TextColor3 = Color3.new(1, 1, 1)
-		input.PlaceholderText = field
-		input.Text = ""
-		input.Font = Enum.Font.Gotham
-		input.TextSize = 15
-		input.Parent = box
-	end
-	local function button(name, text, x, primary)
-		local b = Instance.new("TextButton")
-		b.Name = name
-		b.AnchorPoint = Vector2.new(0, 1)
-		b.Position = UDim2.new(x, x == 0 and 20 or 10, 1, -16)
-		b.Size = UDim2.new(0.5, -30, 0, 40)
-		b.BackgroundColor3 = primary and Color3.fromRGB(0, 162, 255) or Color3.fromRGB(85, 87, 89)
-		b.BorderSizePixel = 0
-		b.TextColor3 = Color3.new(1, 1, 1)
-		b.Font = Enum.Font.GothamBold
-		b.TextSize = 16
-		b.Text = text
-		b.Parent = box
-		return b
-	end
-	button("Cancel", "Cancel", 0, false).Activated:Connect(function()
+	button("Cancel", "Cancel", 0, false, function()
 		finish(false)
 	end)
-	button("Confirm", confirm, 0.5, true).Activated:Connect(function()
+	button("Confirm", confirm, 1, true, function()
 		finish(true, input and input.Text or nil)
 	end)
-	gui.Parent = pg
+	gui.Parent = game:GetService("CoreGui")
 end
 
 function __rs_avatar_prompt_answer(ok, text)

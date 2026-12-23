@@ -106,7 +106,7 @@ local function update(r)
         end
         r.close=button('NotNow',230,278,190,module.close);r.close.Modal=true;r.buy=button('JoinCommunity',30,278,190,module.join)
         local x=button('CloseAffordance',410,4,32,module.close);x.Text='×'
-        local p=game:GetService('Players').LocalPlayer;gui.Parent=p:FindFirstChild('PlayerGui')or game:GetService('CoreGui')
+        gui.Parent=game:GetService('CoreGui')
     end
     if not r.header then r.title.Text='';r.buy.Visible=false;r.close.Visible=false;return end
     local m=r.membership;local h=r.header;local social=h.hasSocialModules~=false

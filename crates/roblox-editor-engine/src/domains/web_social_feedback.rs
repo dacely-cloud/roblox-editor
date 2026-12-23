@@ -116,7 +116,7 @@ present=function(r)
         label('Footer','Responses are shared anonymously and constitute feedback per the Roblox Terms of Use.',216,48,14)
         local submit=button('Submit','Submit',20,278,420,function()module.submit(r,text.Text)end);submit.Modal=true
     end
-    local player=game:GetService('Players').LocalPlayer;gui.Parent=player and player:FindFirstChild('PlayerGui')or game:GetService('CoreGui')
+    gui.Parent=game:GetService('CoreGui')
 end
 local function show(r)
     if not client()then return end

@@ -388,9 +388,16 @@ local function subscription_info()
         task.wait()
     end
 end
+local function rounded(item,radius) local corner=Instance.new('UICorner');corner.CornerRadius=UDim.new(0,radius);corner.Parent=item end
+local function font(item,bold) item.Font=bold and Enum.Font.BuilderSansBold or Enum.Font.BuilderSansMedium end
+-- `main` is the blue button; the others are a light veil on the surface.
+local function button_look(item,main)
+    item.BackgroundColor3=main and Color3.fromRGB(51,95,255) or Color3.fromRGB(208,217,251);item.BackgroundTransparency=main and 0 or .88
+    item.TextColor3=Color3.fromRGB(247,247,248);item.BorderSizePixel=0;font(item,true);rounded(item,8)
+end
 -- Centred, 440 px wide or as wide as a phone allows.
 local function sheet(gui,name,height)
-    local frame=Instance.new('Frame');frame.Name=name;frame.AnchorPoint=Vector2.new(.5,.5);frame.Position=UDim2.fromScale(.5,.5);frame.Size=UDim2.new(1,-24,0,height);frame.BackgroundColor3=Color3.fromRGB(35,37,39)
+    local frame=Instance.new('Frame');frame.Name=name;frame.AnchorPoint=Vector2.new(.5,.5);frame.Position=UDim2.fromScale(.5,.5);frame.Size=UDim2.new(1,-24,0,height);frame.BackgroundColor3=Color3.fromRGB(18,18,21);rounded(frame,12)
     local limit=Instance.new('UISizeConstraint');limit.MaxSize=Vector2.new(440,height);limit.Parent=frame
     frame.Parent=gui;return frame
 end
@@ -398,7 +405,7 @@ local function render_subscription(request)
     local gui=Instance.new('ScreenGui');gui.Name='RobloxSubscriptionPurchaseOverlay';gui.ResetOnSpawn=false;gui.DisplayOrder=1000
     local frame=sheet(gui,'Sheet',420)
     local function label(name,text,y,h,size)
-        local l=Instance.new('TextLabel');l.Name=name;l.BackgroundTransparency=1;l.Position=UDim2.fromOffset(20,y);l.Size=UDim2.new(1,-40,0,h);l.Text=text;l.TextSize=size or 18;l.TextWrapped=true;l.TextColor3=Color3.new(1,1,1);l.Parent=frame;return l
+        local l=Instance.new('TextLabel');l.Name=name;l.BackgroundTransparency=1;l.Position=UDim2.fromOffset(20,y);l.Size=UDim2.new(1,-40,0,h);l.Text=text;l.TextSize=size or 18;l.TextWrapped=true;l.TextColor3=Color3.new(1,1,1);font(l,name=='Title');l.Parent=frame;return l
     end
     label('Title',request.error and (request.already and 'Good news' or 'Something went wrong') or 'Get Roblox Plus',16,44,24)
     if request.error then
@@ -408,29 +415,27 @@ local function render_subscription(request)
         label('Price',request.display_price or '',228,40,22)
         label('LegalDisclosure',request.trial and ('By clicking “Try it for free,” you agree to the Roblox Subscription Terms. Your free trial will end in '..request.trial..' and you will be charged automatically each month and can cancel at any time.') or 'By subscribing, you agree to the Roblox Subscription Terms. You will be charged automatically each month and can cancel at any time.',276,66,14)
     end
-    local close=Instance.new('TextButton');close.Name='CloseAffordance';close.Text='×';close.Size=UDim2.fromOffset(32,32);close.Position=UDim2.new(1,-40,0,8);close.Parent=frame
+    local close=Instance.new('TextButton');close.Name='CloseAffordance';close.Text='×';close.Size=UDim2.fromOffset(32,32);close.Position=UDim2.new(1,-40,0,8);button_look(close);close.Parent=frame
     close.Activated:Connect(function()module.close(request.token)end)
-    local buy=Instance.new('TextButton');buy.Name=request.error and 'OK' or 'Subscribe';buy.Modal=true;buy.Size=UDim2.new(1,-40,0,42);buy.Position=UDim2.fromOffset(20,358);buy.Text=request.error and 'OK' or request.trial and 'Try it for free' or 'Subscribe';buy.TextSize=18;buy.Parent=frame
+    local buy=Instance.new('TextButton');buy.Name=request.error and 'OK' or 'Subscribe';buy.Modal=true;buy.Size=UDim2.new(1,-40,0,42);buy.Position=UDim2.fromOffset(20,358);buy.Text=request.error and 'OK' or request.trial and 'Try it for free' or 'Subscribe';buy.TextSize=18;button_look(buy,true);buy.Parent=frame
     buy.Activated:Connect(function()if request.error then module.close(request.token)else module.confirm(request.token)end end)
-    gui.Parent=request.player:FindFirstChild('PlayerGui') or game:GetService('CoreGui');request.gui=gui
+    gui.Parent=game:GetService('CoreGui');request.gui=gui
 end
 local function render(request)
     if ctx.present then return ctx.present(request,'prompt',function()module.close(request.token)end,function()module.confirm(request.token)end) end
     if request.kind=='RobloxSubscription' then return render_subscription(request) end
     local gui=Instance.new('ScreenGui');gui.Name='PurchasePrompt';gui.ResetOnSpawn=false;gui.DisplayOrder=1000
     local frame=sheet(gui,'ProductPurchasePrompt',280)
-    local title=Instance.new('TextLabel');title.Name='Title';title.Size=UDim2.new(1,-32,0,40);title.Position=UDim2.fromOffset(16,12);title.BackgroundTransparency=1;title.TextColor3=Color3.new(1,1,1);title.TextSize=22;title.Text=request.error and 'Error' or 'Buy item';title.Parent=frame
-    local label=Instance.new('TextLabel');label.Name='Message';label.Size=UDim2.new(1,-32,0,92);label.Position=UDim2.fromOffset(16,58);label.BackgroundTransparency=1;label.TextColor3=Color3.new(1,1,1);label.TextSize=18;label.TextWrapped=true;label.Text=request.error and (request.message or 'Your purchase failed because something went wrong. Your account has not been charged. Please try again later.') or request.question or ('Would you like to buy "'..request.name..'"?');label.Parent=frame
-    local disclaimer=Instance.new('TextLabel');disclaimer.Name='TestPurchaseText';disclaimer.Size=UDim2.new(1,-32,0,42);disclaimer.Position=UDim2.fromOffset(16,152);disclaimer.BackgroundTransparency=1;disclaimer.TextColor3=Color3.fromRGB(190,190,190);disclaimer.TextSize=14;disclaimer.TextWrapped=true;disclaimer.Text='This is a test purchase. Your account will not be charged.';disclaimer.Visible=not request.error;disclaimer.Parent=frame
-    local cancel=Instance.new('TextButton');cancel.Name='Cancel';cancel.Modal=true;cancel.Size=UDim2.new(.5,-28,0,40);cancel.Position=UDim2.fromOffset(16,220);cancel.Text=request.error and 'OK' or 'Cancel';cancel.TextSize=18;cancel.Parent=frame
-    local buy=Instance.new('TextButton');buy.Name='Buy';buy.Modal=true;buy.Size=UDim2.new(.5,-28,0,40);buy.Position=UDim2.new(.5,12,0,220);buy.Text='Buy';buy.TextSize=18;buy.Visible=not request.error;buy.Parent=frame
-    local close=Instance.new('TextButton');close.Name='CloseAffordance';close.Text='×';close.Size=UDim2.fromOffset(32,32);close.Position=UDim2.new(1,-40,0,8);close.Parent=frame
+    local title=Instance.new('TextLabel');title.Name='Title';title.Size=UDim2.new(1,-32,0,40);title.Position=UDim2.fromOffset(16,12);title.BackgroundTransparency=1;title.TextColor3=Color3.new(1,1,1);title.TextSize=22;title.Text=request.error and 'Error' or 'Buy item';font(title,true);title.Parent=frame
+    local label=Instance.new('TextLabel');label.Name='Message';label.Size=UDim2.new(1,-32,0,92);label.Position=UDim2.fromOffset(16,58);label.BackgroundTransparency=1;label.TextColor3=Color3.new(1,1,1);label.TextSize=18;label.TextWrapped=true;label.Text=request.error and (request.message or 'Your purchase failed because something went wrong. Your account has not been charged. Please try again later.') or request.question or ('Would you like to buy "'..request.name..'"?');font(label);label.Parent=frame
+    local disclaimer=Instance.new('TextLabel');disclaimer.Name='TestPurchaseText';disclaimer.Size=UDim2.new(1,-32,0,42);disclaimer.Position=UDim2.fromOffset(16,152);disclaimer.BackgroundTransparency=1;disclaimer.TextColor3=Color3.fromRGB(190,190,190);disclaimer.TextSize=14;disclaimer.TextWrapped=true;disclaimer.Text='This is a test purchase. Your account will not be charged.';disclaimer.Visible=not request.error;font(disclaimer);disclaimer.Parent=frame
+    local cancel=Instance.new('TextButton');cancel.Name='Cancel';cancel.Modal=true;cancel.Size=UDim2.new(.5,-28,0,40);cancel.Position=UDim2.fromOffset(16,220);cancel.Text=request.error and 'OK' or 'Cancel';cancel.TextSize=18;button_look(cancel);cancel.Parent=frame
+    local buy=Instance.new('TextButton');buy.Name='Buy';buy.Modal=true;buy.Size=UDim2.new(.5,-28,0,40);buy.Position=UDim2.new(.5,12,0,220);buy.Text='Buy';buy.TextSize=18;buy.Visible=not request.error;button_look(buy,true);buy.Parent=frame
+    local close=Instance.new('TextButton');close.Name='CloseAffordance';close.Text='×';close.Size=UDim2.fromOffset(32,32);close.Position=UDim2.new(1,-40,0,8);button_look(close);close.Parent=frame
     close.Activated:Connect(function()module.close(request.token)end)
     cancel.Activated:Connect(function()module.close(request.token)end)
     buy.Activated:Connect(function()module.confirm(request.token)end)
-    -- Roblox editor's renderer currently draws PlayerGui. The modal is engine-owned
-    -- and ResetOnSpawn=false, matching the CoreGui prompt lifetime.
-    gui.Parent=request.player:FindFirstChild('PlayerGui') or game:GetService('CoreGui')
+    gui.Parent=game:GetService('CoreGui')
     request.gui=gui;request.label=label;request.buy=buy;request.cancel=cancel
 end
 function module.pump()
@@ -787,7 +792,7 @@ assert(ctx.log[3][1]=='PromptProductPurchaseFinished' and ctx.log[3][4]==true)
         let lua = Lua::new();
         lua.globals().set("source", SOURCE)?;
         lua.load(r#"
-local kinds={MarketplaceProductType={AvatarAsset={Name='AvatarAsset'}},MarketplaceItemPurchaseStatus={Success='Success'},InfoType={Product='Product'},
+local kinds={Font={},MarketplaceProductType={AvatarAsset={Name='AvatarAsset'}},MarketplaceItemPurchaseStatus={Success='Success'},InfoType={Product='Product'},
  ReceiptType={RobuxTransferSender='RobuxTransferSender',RobuxTransferReceiver='RobuxTransferReceiver'}}
 kinds.MarketplaceProductType.AvatarAsset.EnumType=kinds.MarketplaceProductType
 local player={UserId=123,FindFirstChild=function() end}
@@ -797,7 +802,7 @@ local market={GetProductInfoAsync=function() error('no web',0) end}
 local commerce={GetCommerceProductInfoAsync=function() error('no web',0) end}
 game={PlaceId=5,GetService=function(_,n) return n=='CommerceService' and commerce or n=='Players' and {GetPlayerByUserId=function(_,id) return id==123 and player or nil end} or market end}
 Instance={new=function() return {Activated={Connect=function() end},Destroy=function() end} end}
-UDim2={fromOffset=function() end,fromScale=function() end,new=function() end};Vector2={new=function() end};Color3={fromRGB=function() end,new=function() end}
+UDim2={fromOffset=function() end,fromScale=function() end,new=function() end};UDim={new=function() end};Vector2={new=function() end};Color3={fromRGB=function() end,new=function() end}
 task.delay=function(_,f) f() end
 local log,warned,seq={},0,0
 local ctx={offline=function() return true end,warn=function() warned+=1 end,server=function() return true end,peer=function() return false end,

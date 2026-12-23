@@ -82,7 +82,7 @@ local function update(r)
         r.title=label('Title',18,48,24);r.creator=label('CreatorName',68,28,18);r.age=label('AgeRecommendation',104,28,16);r.votes=label('Rating',140,24,16);r.description=label('Description',175,105,18);r.status=label('UnplayableError',292,40,16)
         local x=Instance.new('TextButton');x.Name='CloseAffordance';x.Text='×';x.Size=UDim2.fromOffset(32,32);x.Position=UDim2.new(1,-40,0,4);x.Activated:Connect(function()module.close(r)end);x.Parent=f
         local b=Instance.new('TextButton');b.Name='PlayButton';b.TextSize=18;b.Modal=true;b.Size=UDim2.new(1,-40,0,40);b.Position=UDim2.fromOffset(20,344);b.Activated:Connect(function()if r.playability and r.playability.isPlayable then module.join(r)end end);b.Parent=f;r.button=b
-        gui.Parent=r.player:FindFirstChild('PlayerGui')or game:GetService('CoreGui')
+        gui.Parent=game:GetService('CoreGui')
     end
     local info=r.info
     local error_text=r.info_error and'No internet connection'or(info and info.isUnavailable and'This experience cannot be visited at this time.'or nil)

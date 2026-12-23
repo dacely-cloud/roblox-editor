@@ -82,7 +82,7 @@ local function render(r)
     label('Title',r.data.displayTitle or'',20,60,24);label('Time',date_text(r.start),86,30,18);label('Description',r.data.displayDescription or'',126,140,18)
     local close=Instance.new('TextButton');close.Name='CloseAffordance';close.Text='×';close.Size=UDim2.fromOffset(32,32);close.Position=UDim2.new(1,-40,0,6);close.Activated:Connect(module.close);close.Parent=frame
     local button=Instance.new('TextButton');button.Name='Confirm';button.Text=r.data.userRsvpStatus=='going'and'Unfollow Event'or'Notify Me';button.Modal=true;button.TextSize=18;button.Size=UDim2.new(1,-40,0,42);button.Position=UDim2.fromOffset(20,286);button.Activated:Connect(module.confirm);button.Parent=frame
-    local p=game:GetService('Players').LocalPlayer;gui.Parent=p:FindFirstChild('PlayerGui')or game:GetService('CoreGui')
+    gui.Parent=game:GetService('CoreGui')
 end
 local function id_arg(id)
     if id==nil then error('Argument 1 missing or nil',0)end
