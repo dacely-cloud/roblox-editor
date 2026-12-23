@@ -297,10 +297,13 @@ fn a_guest_hears_its_servers_sounds_and_the_host_does_not() {
     let dir = roblox_editor_core::assets::content_dir().join("sounds");
     std::fs::create_dir_all(&dir).unwrap();
     let file = dir.join(format!("guest-audio-{}.wav", std::process::id()));
-    // One second of 8 kHz 16-bit mono silence.
-    let mut wav = b"RIFF\x00\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x40\x1f\x00\x00\x80\x3e\x00\x00\x02\x00\x10\x00data\x80\x3e\x00\x00".to_vec();
-    wav.resize(44 + 16_000, 0);
-    wav[4..8].copy_from_slice(&(36 + 16_000u32).to_le_bytes());
+    // Thirty seconds of 8 kHz 16-bit mono silence: it plays in real time, and
+    // must not begin again while a slow machine ticks.
+    const BYTES: u32 = 30 * 16_000;
+    let mut wav = b"RIFF\x00\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x40\x1f\x00\x00\x80\x3e\x00\x00\x02\x00\x10\x00data\x00\x00\x00\x00".to_vec();
+    wav.resize(44 + BYTES as usize, 0);
+    wav[4..8].copy_from_slice(&(36 + BYTES).to_le_bytes());
+    wav[40..44].copy_from_slice(&BYTES.to_le_bytes());
     std::fs::write(&file, &wav).unwrap();
     let id = format!("rbxasset://sounds/{}", file.file_name().unwrap().to_str().unwrap());
     Pair::each(|p| {

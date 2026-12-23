@@ -608,6 +608,9 @@ side {
     /// Characters with the avatar rules' single collider are watched
     /// (avatar_place_rules.luau's step and its look before Died).
     pub avatar_colliders: bool,
+    /// Humanoids whose scale values changed since the last step: the value's
+    /// name and what it was ("" for AutomaticScalingEnabled itself).
+    pub scale_changes: Vec<(Ref, String, f64)>,
     /// Instances with at least one connection or waiter (fires on others are dropped early).
     pub listening: rustc_hash::FxHashSet<Ref>,
     /// Signals with a `Once` connection (zero cost for others); a key goes
@@ -2381,6 +2384,7 @@ impl World {
             desc_rig: Default::default(),
             server_humanoids: Default::default(),
             avatar_colliders: false,
+            scale_changes: Vec::new(),
             listening: Default::default(),
             has_once: Default::default(),
             once_fired: Default::default(),
@@ -5503,6 +5507,7 @@ fn store_in_place(w: &mut World, r: Ref, key: rbx_dom_weak::Ustr, value: &Varian
     let Some(slot) = d.dom.get_by_ref_mut(r).and_then(|i| i.properties.get_mut(&key)) else {
         return false;
     };
+    let before = if let Variant::Float64(v) = slot { Some(*v) } else { None };
     match (slot, value) {
         (Variant::String(dst), Variant::String(src)) => {
             dst.clear();
@@ -5511,6 +5516,7 @@ fn store_in_place(w: &mut World, r: Ref, key: rbx_dom_weak::Ustr, value: &Varian
         (slot, value) => *slot = value.clone(),
     }
     d.mark_prop(r, key);
+    domains::avatar::note_scale(w, r, key, before);
     if let Some(writes) = &mut w.guest_writes {
         if let Variant::CFrame(cf) = value {
             if key == "CFrame" { writes.poses.insert(r, Xform::from_cframe(cf)); }
@@ -7588,6 +7594,7 @@ fn store_prop_in_world(
         }
     }
     let mut ref_key = key;
+    let mut scale_before = None;
     let changed = {
         let Some(inst) = w.dm().dom.get_by_ref_mut(r) else {
             return Err(rt_err("the Instance no longer exists"));
@@ -7595,6 +7602,9 @@ fn store_prop_in_world(
         let twin = doc::screen_insets_twin(inst.class.as_str(), Some(inst), name, &v);
         let old = inst.properties.insert(key, v.clone());
         let unset = old.is_none();
+        if let Some(Variant::Float64(v)) = old {
+            scale_before = Some(v);
+        }
         if let Some((twin, tv)) = twin {
             inst.properties.insert(ustr(twin), tv);
         }
@@ -7652,6 +7662,7 @@ fn store_prop_in_world(
     }
     if changed {
         w.dm().mark_prop(r, key);
+        domains::avatar::note_scale(&mut w, r, key, scale_before);
         mirror_vf_camera(&mut w, r, name);
         // (The record only when a peer takes it: no name copied per write
         // on a client or in Edit.)

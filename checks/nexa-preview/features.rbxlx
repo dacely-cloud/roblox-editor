@@ -96,6 +96,36 @@
           assert(seen, "BindToCollisionSummaries")
           assert(workspace:GetAttribute("Parallel"), "BindToSimulationParallel")
           assert(client == true, "client: " .. tostring(client))
+
+          local assets = game:GetService("AssetService")
+          local image = assets:CreateEditableImage({ Size = Vector2.new(8, 8) })
+          image:DrawRectangle(Vector2.zero, image.Size, Color3.new(1, 0, 0), 0, Enum.ImageCombineType.Overwrite)
+          local made, content = assets:CreateDataModelContentAsync(Content.fromObject(image))
+          assert(made == Enum.CreateContentResult.Success, "CreateDataModelContentAsync")
+          local decal = Instance.new("Decal")
+          decal.Parent = wall
+          assets:ComposeDecalAsync(decal, { { ColorMap = content }, { ColorMap = content } })
+          assert(decal.TextureContent.SourceType ~= Enum.ContentSourceType.None, "ComposeDecalAsync")
+
+          local player = game.Players:GetPlayers()[1]
+          local body = player.Character
+          local human = body:WaitForChild("Humanoid")
+          if human.RigType == Enum.HumanoidRigType.R15 then
+              local height = body.UpperTorso.Size.Y
+              human.BodyHeightScale.Value *= 1.5
+              task.wait(0.5)
+              assert(math.abs(body.UpperTorso.Size.Y / height - 1.5) < 0.01, "BodyHeightScale")
+              game.StarterPlayer.CharacterBreakJointsOnDeath = false
+              game.StarterPlayer.ClassicDeath = false
+              player:LoadCharacterAsync()
+              body = player.Character
+              human = body:WaitForChild("Humanoid")
+              assert(human.BreakJointsOnDeath == false, "CharacterBreakJointsOnDeath")
+              task.wait(1)
+              human.Health = 0
+              task.wait(2)
+              assert(body.Head.Position.Y < body.UpperTorso.Size.Y * 2 + 1, "ClassicDeath: a ragdoll lies down")
+          end
           print("features-pass")
 
           local part = Instance.new("Part")

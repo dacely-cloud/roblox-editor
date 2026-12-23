@@ -1686,9 +1686,17 @@ fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: 
         // ---------------------------------------------------- the rest
         ("ScriptService", "ResolveModulePath") => Err(rt_err("ScriptService:ResolveModulePath is not enabled")),
         ("UniqueIdLookupService", _) => Err(capability("call", name, "RemoteCommand")),
-        // Roblox editor has no MicroProfiler: no captured data to hand out.
-        ("MicroProfilerService", "GetDataSize") => ok(Value::Integer(0)),
-        ("MicroProfilerService", _) => ok(Value::Integer(0)),
+        // No capture in Roblox's MicroProfiler format, which LibMP reads.
+        ("MicroProfilerService", _) => {
+            thread_local!(static SAID: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+            if !SAID.replace(true) {
+                world(lua)?.output.push((
+                    Level::Warn,
+                    "MicroProfilerService has no capture here, so LibMP reads no data. In Roblox it does.".into(),
+                ));
+            }
+            ok(Value::Integer(0))
+        }
         ("RomarkService", _) => nothing(),
         ("GeneratedFolder", "SetPrimaryPart") => {
             let p = arg(args, 1);

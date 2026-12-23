@@ -885,9 +885,9 @@ fn squash_axes(s: f32) -> (f32, f32) {
     if s <= 0.0 { (1.0 - s, 1.0 / (1.0 - s)) } else { (1.0 / (1.0 + s), 1.0 + s) }
 }
 
-/// A ParticleEmitter's AlphaErosion, Detail and Warp.
+/// A ParticleEmitter's or ParticleEmitter2D's AlphaErosion, Detail and Warp.
 #[derive(Clone)]
-struct Layers {
+pub struct Layers {
     erosion: Seq,
     /// The detail, then the warp.
     maps: [Option<LayerCfg>; 2],
@@ -897,7 +897,7 @@ struct Layers {
 
 impl Layers {
     /// None for an emitter that uses none of them.
-    fn read(d: &Document, r: Ref) -> Option<Box<Layers>> {
+    pub fn read(d: &Document, r: Ref) -> Option<Box<Layers>> {
         let erosion = Seq::read(d.prop(r, "AlphaErosion"), 0.0);
         let maps = [
             LayerCfg::read(d, r, "Detail", "rbxassetid://122825750317644"),
@@ -910,11 +910,18 @@ impl Layers {
         Some(Box::new(Layers { erosion, maps, strength }))
     }
 
-    /// Particle `p`'s, with the textures that are there (`has`).
-    fn of(&self, p: &Particle, t: f32, has: [bool; 2]) -> FxLayer {
-        let draw = |k: u32| particle_rank(p.seed ^ (k + 1).wrapping_mul(0x9E37_79B9));
+    /// The Detail's and the Warp's texture, of those that are on.
+    pub fn textures(&self) -> [Option<&str>; 2] {
+        self.maps.each_ref().map(|m| m.as_ref().map(|l| l.texture.as_str()))
+    }
+
+    /// One particle's, by its seed, `age` seconds into its `life`, with the
+    /// textures that are there (`has`).
+    pub fn of(&self, seed: u32, age: f32, life: f32, has: [bool; 2]) -> FxLayer {
+        let t = (age / life).clamp(0.0, 1.0);
+        let draw = |k: u32| particle_rank(seed ^ (k + 1).wrapping_mul(0x9E37_79B9));
         let map = |i: usize| match &self.maps[i] {
-            Some(l) if has[i] => l.map(p.age, p.life, t, |k| draw(8 * i as u32 + k)),
+            Some(l) if has[i] => l.map(age, life, t, |k| draw(8 * i as u32 + k)),
             _ => Default::default(),
         };
         let ((detail, d), (warp, w)) = (map(0), map(1));
@@ -2761,7 +2768,7 @@ fn particles_build(
             glass,
         });
         if let Some(l) = &c.layers {
-            layers.push(l.of(p, t, maps.map(|m| m.is_some())));
+            layers.push(l.of(p.seed, p.age, p.life, maps.map(|m| m.is_some())));
         }
         *budget -= 1;
     }

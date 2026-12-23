@@ -44,6 +44,7 @@ struct Particle {
     env: f32,
     frame0: f32,
     fps: f32,
+    seed: u32,
 }
 
 impl Emitter {
@@ -379,6 +380,7 @@ impl Walk<'_, '_> {
                 env: e.rand() * 2.0 - 1.0,
                 frame0: if start_random { (e.rand() * frames).floor() } else { 0.0 },
                 fps: fps_r.0 + e.rand() * (fps_r.1 - fps_r.0),
+                seed: e.rand().to_bits(),
             };
             e.parts.push(part);
         }
@@ -407,6 +409,16 @@ impl Walk<'_, '_> {
             .gui
             .texture(self.ctx, self.input.store, self.input.doc_dir, &tex_id)
             .map(|t| t.0);
+        // (a canvas of its own is drawn for a ScreenGui's emitters only)
+        let layers = if self.screen.is_some() && self.input.render_state.is_some() {
+            roblox_editor_render::effects::Layers::read(d, em)
+        } else {
+            None
+        };
+        let maps = layers.as_ref().map(|l| {
+            l.textures().map(|t| self.gui.texture(self.ctx, self.input.store, self.input.doc_dir, t?).map(|t| t.0))
+        });
+        let mut corners: Vec<super::canvas_gpu::LayeredVertex> = Vec::new();
         let e = self.gui.p2d.get(&em).expect("emitter");
         let mut mesh = egui::epaint::Mesh::with_texture(tex.unwrap_or_default());
         for p in &e.parts {
@@ -449,6 +461,32 @@ impl Walk<'_, '_> {
             let centre = if locked { p.pos + origin } else { p.pos };
             let (sn, cs) = p.rot.to_radians().sin_cos();
             let corner = |x: f32, y: f32| egui::pos2(centre.x + x * cs - y * sn, centre.y + x * sn + y * cs);
+            if let (Some(l), Some(maps)) = (&layers, &maps) {
+                let layer = l.of(p.seed, p.age, p.life, maps.map(|m| m.is_some()));
+                let place = |m: [f32; 4], x: f32, y: f32| [m[0] * x + m[1] * y, m[2] * x + m[3] * y];
+                let cell = if tex.is_some() {
+                    [uv0.x, uv0.y, uv1.x - uv0.x, uv1.y - uv0.y]
+                } else {
+                    [egui::epaint::WHITE_UV.x, egui::epaint::WHITE_UV.y, 0.0, 0.0]
+                };
+                for (x, y) in [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)] {
+                    let (detail, warp) = (place(layer.detail, x, y), place(layer.warp, x, y));
+                    corners.push(super::canvas_gpu::LayeredVertex {
+                        pos: corner((x * 2.0 - 1.0) * w, (y * 2.0 - 1.0) * h).into(),
+                        at: [x, y],
+                        color: col,
+                        cell,
+                        layers: [
+                            detail[0] + layer.offset[0],
+                            detail[1] + layer.offset[1],
+                            warp[0] + layer.offset[2],
+                            warp[1] + layer.offset[3],
+                        ],
+                        amount: layer.amount,
+                    });
+                }
+                continue;
+            }
             let base = mesh.vertices.len() as u32;
             for (pos, uv) in [
                 (corner(-w, -h), uv0),
@@ -460,6 +498,13 @@ impl Walk<'_, '_> {
             }
             mesh.indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
         }
+        if !corners.is_empty() {
+            let image = tex.unwrap_or_default();
+            let textures = [image, maps.and_then(|m| m[0]).unwrap_or(image), maps.and_then(|m| m[1]).unwrap_or(image)];
+            if let Some(m) = self.layered_canvas(em, super::canvas_gpu::LayeredQuads { corners, textures }, me) {
+                mesh = m;
+            }
+        }
         if !mesh.indices.is_empty() {
             let mut at = *me;
             if self.global_z {
@@ -467,6 +512,51 @@ impl Walk<'_, '_> {
             }
             self.push_item(Shape::Mesh(mesh.into()), &at);
         }
+    }
+
+    /// Puts an emitter's layered particles on a canvas of their own and
+    /// returns the quad that shows it.
+    fn layered_canvas(&mut self, em: Ref, quads: super::canvas_gpu::LayeredQuads, me: &Down) -> Option<Mesh> {
+        let rs = self.input.render_state?;
+        let mut bounds = Rect::NOTHING;
+        for c in &quads.corners {
+            bounds.extend_with(c.pos.into());
+        }
+        if me.aff.is_id() {
+            bounds = bounds.intersect(me.clip);
+        }
+        if !bounds.is_positive() {
+            return None;
+        }
+        let ppp = self.ctx.pixels_per_point().max(1.0);
+        // (pixel on pixel)
+        bounds.min = Pos2::new((bounds.min.x * ppp).floor() / ppp, (bounds.min.y * ppp).floor() / ppp);
+        let most = rs.device.limits().max_texture_dimension_2d.min(4096);
+        let need = [bounds.width(), bounds.height()].map(|v| ((v * ppp).ceil().max(1.0) as u32).min(most));
+        // The canvas keeps its size while the particles fit and fill a
+        // quarter of it, so that it is not made anew every frame.
+        let kept = self.gui.gpu_canvas_groups.get(&em).map(|t| t.size).filter(|size| {
+            size.iter().zip(need).all(|(s, n)| *s >= n && *s <= (n * 4).max(256))
+        });
+        let size = kept.unwrap_or_else(|| need.map(|n| (n + n / 4).next_multiple_of(64).min(most)));
+        // (a canvas at the largest size is stretched over what it shows)
+        let side = |pixels: u32, points: f32| (pixels as f32 / ppp).max(points);
+        let rect = Rect::from_min_size(
+            bounds.min,
+            egui::vec2(side(size[0], bounds.width()), side(size[1], bounds.height())),
+        );
+        if kept.is_none() {
+            if let Some(old) = self.gui.gpu_canvas_groups.remove(&em) {
+                self.gui.gpu_canvas_by_tex.remove(&old.tex_id);
+            }
+            let target = super::canvas_gpu::GpuCanvasTarget::new(rs, size, rect, [0.0; 4], Vec::new(), true);
+            self.gui.gpu_canvas_by_tex.insert(target.tex_id, em);
+            self.gui.gpu_canvas_groups.insert(em, target);
+        }
+        let target = self.gui.gpu_canvas_groups.get_mut(&em)?;
+        target.show_layered(rect, quads);
+        let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+        Some(quad_mesh(rect, uv, target.tex_id, &|_| Color32::WHITE, 1))
     }
 
     /// Outer drop shadows (`UIShadow`, Enabled, Mode Shape, Inset false), drawn

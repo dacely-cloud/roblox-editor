@@ -52,6 +52,13 @@ static TABLE: LazyLock<Table> = LazyLock::new(|| {
     table
 });
 
+/// Whether text in this Roblox family file is drawn with an open font instead.
+pub fn stands_in(family: &str) -> bool {
+    let drawn = crate::font_enum::drawn_family(family);
+    let name = drawn.strip_prefix(FAMILIES).and_then(|file| file.strip_suffix(".json"));
+    name.is_some_and(|name| TABLE.families.contains_key(name))
+}
+
 /// The nearest open face that is here for a Roblox family file, as an ID for
 /// [`bytes`]. The nearest of all is asked of the host when it isn't here yet.
 pub(crate) fn face(family: &str, weight: u32, italic: bool) -> Option<String> {
@@ -160,7 +167,9 @@ mod tests {
             let family = crate::font_enum::drawn_family(&font.family);
             let name = family.strip_prefix(FAMILIES).unwrap().strip_suffix(".json").unwrap();
             assert!(TABLE.families.contains_key(name), "Enum.Font {value}: {name}");
+            assert!(stands_in(&font.family), "{}", font.family);
         }
+        assert!(!stands_in("rbxasset://fonts/families/NoSuchFont.json"));
         assert_eq!(TABLE.faces.len(), rows(include_str!("../../../assets/fonts/faces.tsv")).count());
     }
 
