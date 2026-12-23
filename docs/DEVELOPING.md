@@ -295,6 +295,10 @@ To see only a later part, add `ROBLOX_EDITOR_NEXA_SKIP=N`. The first N frames ar
 simulated but neither drawn nor written, so the file has FRAMES − N frames and its
 sound starts with the first of them. TICKS and FRAMES still count from Play start.
 
+The mix follows the simulation, not the clock on the wall, so a slow machine films
+the same sound. A game that plays nothing gives an MP4 without a soundtrack, and
+`sound` in the `--result` file is false. ROBLOX_EDITOR_NEXA_REQUIRE_AUDIO=1 makes that an error.
+
 The worker streams mapped GPU rows to FFmpeg and decodes the finished MP4
 with FFprobe to verify frame count. It rejects output over 128 MiB, removes
 incomplete output on error and never overwrites a file. Check the process

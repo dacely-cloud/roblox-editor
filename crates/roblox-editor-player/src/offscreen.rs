@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 
 use egui_wgpu::wgpu;
 
-mod video;
+pub(crate) mod video;
 
 pub struct Options {
     /// The window in logical points (`--window WxH`).

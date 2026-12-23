@@ -121,7 +121,7 @@ impl RunHarness {
             .as_deref()
             .map(|v| serde_json::from_str(v).unwrap_or(serde_json::Value::Null));
         let (cpu_s, peak_rss_mb) = process_usage();
-        serde_json::json!({
+        let mut report = serde_json::json!({
             "ended": reason,
             "exit_code": code,
             "state": if self.play_started.is_some() { "play" } else { "edit" },
@@ -143,7 +143,11 @@ impl RunHarness {
             "shots": shots,
             "process": {"cpu_s": cpu_s, "peak_rss_mb": peak_rss_mb, "rss_mb": current_rss_mb()},
             "output": output,
-        })
+        });
+        if reason == "video" {
+            report["sound"] = crate::offscreen::video::heard().into();
+        }
+        report
     }
 }
 
