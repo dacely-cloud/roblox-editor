@@ -7712,10 +7712,19 @@ pub(crate) fn mesh_geometry(id: &str) -> Option<MeshGeometry> {
     tris
 }
 
-/// Normalized mesh triangles along with optional per-triangle sRGB color (from
-/// CSG vertex colors when `UsePartColor` is false). Used by CSG operations so
-/// nested unions preserve each source face's color.
-pub fn mesh_colored_triangles(id: &str) -> Option<Vec<([Vec3; 3], Option<[f32; 3]>)>> {
+/// One triangle of a mesh for solid modelling: corners in the unit box,
+/// texture coordinates (None in a mesh without any) and its face colour.
+#[derive(Clone, Copy, Debug)]
+pub struct MeshFace {
+    pub at: [Vec3; 3],
+    pub uv: Option<[Vec2; 3]>,
+    pub color: [f32; 3],
+}
+
+/// The triangles of a mesh whose part has the colour `color` (sRGB). A
+/// union's child colours replace it and a file's vertex colours tint it, as
+/// when the mesh is drawn, so nested operations keep each face's colour.
+pub fn mesh_faces(id: &str, color: [f32; 3]) -> Option<Vec<MeshFace>> {
     if !place_content_ok(id) {
         return None;
     }
@@ -7732,26 +7741,23 @@ pub fn mesh_colored_triangles(id: &str) -> Option<Vec<([Vec3; 3], Option<[f32; 3
     let m = mesh::parse(&bytes).ok()?;
     let ext = (m.max - m.min).max(Vec3::splat(1e-4));
     let c = (m.max + m.min) * 0.5;
-    let use_vcol = !id.contains("#partcolor") && m.colors.len() == m.positions.len();
-    let mut out = Vec::with_capacity(m.positions.len() / 3);
-    for (ti, t) in m.positions.chunks_exact(3).enumerate() {
-        let tri = [(t[0] - c) / ext, (t[1] - c) / ext, (t[2] - c) / ext];
-        let col = if use_vcol {
-            let v0 = m.colors[ti * 3];
-            let v1 = m.colors[ti * 3 + 1];
-            let v2 = m.colors[ti * 3 + 2];
-            if v0.w > 0.0 || v1.w > 0.0 || v2.w > 0.0 {
-                let avg = (v0 + v1 + v2) / 3.0;
-                Some([avg.x.clamp(0.0, 1.0), avg.y.clamp(0.0, 1.0), avg.z.clamp(0.0, 1.0)])
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        out.push((tri, col));
-    }
-    Some(out)
+    let colored = !id.contains("#partcolor") && m.colors.len() == m.positions.len();
+    let textured = m.uvs.len() == m.positions.len() && m.uvs.iter().any(|uv| *uv != Vec2::ZERO);
+    let faces = m.positions.chunks_exact(3).enumerate().map(|(i, t)| {
+        let corners = i * 3..i * 3 + 3;
+        let own = colored.then(|| &m.colors[corners.clone()]).filter(|c| m.colors_tint || c.iter().any(|c| c.w > 0.0));
+        let color = own.map_or(color, |c| {
+            let mean = (c[0] + c[1] + c[2]) / 3.0;
+            let tint = if m.colors_tint { Vec3::from(color) } else { Vec3::ONE };
+            (mean.truncate() * tint).clamp(Vec3::ZERO, Vec3::ONE).to_array()
+        });
+        MeshFace {
+            at: [(t[0] - c) / ext, (t[1] - c) / ext, (t[2] - c) / ext],
+            uv: textured.then(|| [m.uvs[corners.start], m.uvs[corners.start + 1], m.uvs[corners.start + 2]]),
+            color,
+        }
+    });
+    Some(faces.collect())
 }
 
 /// Nearest hit of a ray (origin, dir; dir's length is the unit) with

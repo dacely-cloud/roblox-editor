@@ -626,9 +626,16 @@ Closed with it:
   the same simulation frame. The error for a script outside an Actor has
   ConnectParallel's words (an estimate).
 - **GeometryService:SplitApartAsync** for unions, intersections and
-  MeshParts. A MeshPart's pieces lose its texture coordinates, as those of
-  FragmentAsync do, and the pieces carry no history for Separate. The error
-  for other classes is an estimate.
+  MeshParts. The pieces carry no history for Separate. The error for other
+  classes is an estimate.
+- **GeometryService:FragmentAsync** gives MeshParts with a white Color, their
+  face colours and the main mesh's texture coordinates ("Colors and UVs" in
+  Roblox's solid-modeling page). The faces of the cut take the part's Color
+  and, on a textured mesh, the texture coordinates (0, 0): Roblox documents
+  that for faces of other parts, for a cut it is an estimate. Roblox asks for
+  watertight meshes and publishes no result for others; here such a mesh is
+  cut too, its pieces stay open where it was open, and none is larger than
+  the mesh.
 - **InstanceHandle:Wait**, and handles that name an instance the other side
   does not have yet, in remotes and attributes. A copy that streaming took
   out but that a script still holds is still found by Get.

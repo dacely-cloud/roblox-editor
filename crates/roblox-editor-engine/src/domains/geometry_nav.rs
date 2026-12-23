@@ -1956,11 +1956,14 @@ fn jobs<R>(lua: &Lua, f: impl FnOnce(&mut Jobs) -> R) -> R {
 fn finish_job(lua: &Lua, id: u64) -> bool {
     let Some(job) = jobs(lua, |j| j.live.remove(&id)) else { return true };
     // (The engine's own tests step back to back: they wait too.)
-    let got = if cfg!(test) {
-        job.rx.recv().map_err(|_| std::sync::mpsc::TryRecvError::Disconnected)
-    } else {
-        roblox_editor_core::sim_clock::job_recv(&job.rx)
-    };
+    // Neither is the script's own time.
+    let got = crate::runtime::outside_budget(lua, || {
+        if cfg!(test) {
+            job.rx.recv().map_err(|_| std::sync::mpsc::TryRecvError::Disconnected)
+        } else {
+            roblox_editor_core::sim_clock::job_recv(&job.rx)
+        }
+    });
     let solved = match got {
         Ok(s) => s,
         Err(std::sync::mpsc::TryRecvError::Empty) => {
