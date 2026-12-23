@@ -819,22 +819,21 @@ impl PluginHost {
         }
     }
 
-    /// Drains `PlayLocalSound` / listener requests queued by Edit Lua (Command
-    /// Bar, plugins, MCP `run_luau`).
+    /// Drains the `PlayLocalSound` and seek requests queued by Edit Lua (Command
+    /// Bar, plugins, MCP `run_luau`). The edit VM has no document here, between
+    /// its calls: what depends on one (the listener) the caller reads itself.
     pub fn take_edit_audio_requests(
         &mut self,
     ) -> (
         Vec<(Ref, roblox_editor_engine::runtime::ext::SoundCmd)>,
         Vec<(Ref, f64)>,
-        Option<(u32, Option<roblox_editor_core::math::Xform>, Option<Ref>)>,
     ) {
         let Some(w) = self.edit.as_mut().and_then(|e| e.world.as_mut()) else {
-            return (Vec::new(), Vec::new(), None);
+            return (Vec::new(), Vec::new());
         };
         (
             std::mem::take(&mut w.requests.sounds),
             std::mem::take(&mut w.requests.sound_seeks),
-            roblox_editor_engine::audio_scene::listener(w.d()),
         )
     }
 

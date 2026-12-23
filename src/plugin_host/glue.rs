@@ -930,7 +930,8 @@ impl Editor {
         if self.game.play.is_some() || self.place_loading() {
             return;
         }
-        let (mut cmds, seeks, listener) = self.plugins.take_edit_audio_requests();
+        let (mut cmds, seeks) = self.plugins.take_edit_audio_requests();
+        let listener = roblox_editor_engine::audio_scene::listener(&self.game.doc);
         cmds.extend(sounds.into_iter().map(|r| (r, roblox_editor_engine::runtime::ext::SoundCmd::PlayLocal)));
         let events = self.game.edit_audio_tick(cmds, seeks, listener);
         self.plugins.sync_edit_audio_to_vm(&self.game.edit_audio.lengths);

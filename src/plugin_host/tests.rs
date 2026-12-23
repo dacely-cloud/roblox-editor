@@ -1470,7 +1470,8 @@ fn edit_sound_preview_syncs_dom_properties_and_edit_vm() {
     let _ = host.with_edit_vm(&mut game.doc, |_| ());
 
     let tick = |game: &mut roblox_editor_player::game::Game, host: &mut PluginHost| {
-        let (cmds, seeks, listener) = host.take_edit_audio_requests();
+        let (cmds, seeks) = host.take_edit_audio_requests();
+        let listener = roblox_editor_engine::audio_scene::listener(&game.doc);
         let ev = game.edit_audio_tick(cmds, seeks, listener);
         host.deliver_edit_audio_events(&mut game.doc, &ev);
         host.sync_edit_audio_to_vm(&game.edit_audio.lengths);
