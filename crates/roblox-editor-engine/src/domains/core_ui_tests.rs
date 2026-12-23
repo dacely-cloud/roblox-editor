@@ -98,6 +98,11 @@ fn press(rt: &Runtime, find: &str) {
     settle(rt);
 }
 
+/// A press on this panel never reaches the game's own button behind it.
+fn keeps_presses(rt: &Runtime, find: &str) {
+    assert!(core::<bool>(rt, &format!("return {find}.InputSink == Enum.InputSink.All")), "{find} lets presses through");
+}
+
 const LIST: &str = r#"return texts(core:FindFirstChild("PlayerList", true))"#;
 
 #[test]
@@ -186,6 +191,9 @@ fn tools_keep_their_slots_and_the_rest_waits_in_the_inventory() {
     press(&rt, r#"return core:FindFirstChild("Controls", true).More.MoreHitArea"#);
     press(&rt, r#"return core:FindFirstChild("ControlsMenu", true).Inventory.Button"#);
     assert_eq!(core::<String>(&rt, r#"return texts(core.Backpack.Inventory)"#), "T11|T12|T13");
+    for panel in ["core.Backpack.Inventory", r#"core:FindFirstChild("ControlsMenu", true)"#, r#"core:FindFirstChild("PlayerList", true)"#] {
+        keeps_presses(&rt, panel);
+    }
     core::<()>(&rt, r#"core.Backpack.Inventory.Search.Text = "t1""#);
     settle(&rt);
     assert_eq!(core::<String>(&rt, r#"return texts(core.Backpack.Inventory.Tools)"#), "T1|1|T10|0|T11|T12|T13");
@@ -220,32 +228,10 @@ fn a_notification_shows_its_buttons_and_tells_which_was_pressed() {
         return table.concat(names, "|")
     "#;
     assert_eq!(core::<String>(&rt, stack), "N1|N2|N3");
+    keeps_presses(&rt, r#"core.Notifications.Stack:FindFirstChild("Notification", true)"#);
     press(&rt, r#"return core.Notifications.Stack:FindFirstChild("Button2", true)"#);
     assert_eq!(core::<String>(&rt, stack), "N2|N3|N4");
     assert_eq!(core::<String>(&rt, r#"return table.concat(_G.answers, "|")"#), "No");
-}
-
-/// A press on a panel of the interface never reaches the game's own button behind it.
-#[test]
-fn a_panel_keeps_its_presses_from_the_game() {
-    let rt = client([1280.0, 720.0]);
-    rt.lua
-        .load(r#"game:GetService("StarterGui"):SetCore("SendNotification", { Title = "Hello", Text = "Welcome back", Duration = 5 })"#)
-        .exec()
-        .unwrap();
-    settle(&rt);
-    let open: String = core(
-        &rt,
-        r#"
-        local open = {}
-        for _, name in { "PlayerList", "Inventory", "ControlsMenu", "Choices", "Notification" } do
-            local panel = core:FindFirstChild(name, true)
-            if not panel or panel.InputSink ~= Enum.InputSink.All then table.insert(open, name) end
-        end
-        return table.concat(open, ", ")
-        "#,
-    );
-    assert_eq!(open, "", "let presses through");
 }
 
 #[test]
@@ -333,6 +319,7 @@ fn a_dialog_talks_until_the_player_walks_away() {
     press(&rt, "return core.DialogBubbles.Mark.Talk");
     assert_eq!(core::<String>(&rt, choices), "A quest?|Later|Bye");
     assert!(core::<bool>(&rt, "return workspace.Npc.Dialog.InUse and not core.DialogBubbles.Mark.Enabled"));
+    keeps_presses(&rt, "core.DialogBubbles.Choices");
     press(&rt, "return core.DialogBubbles.Choices.Choice1");
     settle(&rt);
     assert_eq!(core::<String>(&rt, r#"return table.concat(_G.chosen, "|")"#), "Tester:A quest?");
