@@ -4264,6 +4264,15 @@ function prompt_ui_state.start_fallback()
         [Enum.KeyCode.F4] = "F4", [Enum.KeyCode.F5] = "F5", [Enum.KeyCode.F6] = "F6",
         [Enum.KeyCode.F7] = "F7", [Enum.KeyCode.F8] = "F8", [Enum.KeyCode.F9] = "F9",
         [Enum.KeyCode.F10] = "F10", [Enum.KeyCode.F11] = "F11", [Enum.KeyCode.F12] = "F12",
+        -- (a controller's, as its caps are marked)
+        [Enum.KeyCode.ButtonA] = "A", [Enum.KeyCode.ButtonB] = "B",
+        [Enum.KeyCode.ButtonX] = "X", [Enum.KeyCode.ButtonY] = "Y",
+        [Enum.KeyCode.ButtonL1] = "LB", [Enum.KeyCode.ButtonR1] = "RB",
+        [Enum.KeyCode.ButtonL2] = "LT", [Enum.KeyCode.ButtonR2] = "RT",
+        [Enum.KeyCode.ButtonL3] = "LS", [Enum.KeyCode.ButtonR3] = "RS",
+        [Enum.KeyCode.ButtonSelect] = "Select", [Enum.KeyCode.ButtonStart] = "Menu",
+        [Enum.KeyCode.DPadUp] = "↑", [Enum.KeyCode.DPadDown] = "↓",
+        [Enum.KeyCode.DPadLeft] = "←", [Enum.KeyCode.DPadRight] = "→",
     }
     local key_font_size = {
         [Enum.KeyCode.LeftControl] = 12, [Enum.KeyCode.RightControl] = 12,
@@ -4275,6 +4284,7 @@ function prompt_ui_state.start_fallback()
         [Enum.KeyCode.PageUp] = 8, [Enum.KeyCode.PageDown] = 8,
         [Enum.KeyCode.Home] = 8, [Enum.KeyCode.End] = 10,
         [Enum.KeyCode.Insert] = 10, [Enum.KeyCode.Delete] = 10,
+        [Enum.KeyCode.ButtonSelect] = 8, [Enum.KeyCode.ButtonStart] = 8,
     }
 
     local entries = {} -- [prompt] = { cleanup }
