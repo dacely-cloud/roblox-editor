@@ -10,6 +10,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {setTimeout as pause} from 'node:timers/promises';
 import {keepFrames, readFrame} from './webgpu-canvas.mjs';
+import {traceStart} from './start-trace.mjs';
 
 const base = new URL('../../dist/preview/', import.meta.url);
 const assets = new Map([
@@ -77,7 +78,7 @@ async function listen(handler) {
 const watchWorkers = {autoAttach: true, waitForDebuggerOnStart: true, flatten: true};
 
 // Chromium's test pipe carries NUL-delimited JSON and needs no listening port.
-function browserSession(browser, onRequest, onWorker, onContext) {
+function browserSession(browser, onEvent, onWorker, onContext) {
   const pending = new Map();
   let id = 0;
   let input = '';
@@ -93,7 +94,7 @@ function browserSession(browser, onRequest, onWorker, onContext) {
     while ((end = input.indexOf('\0')) !== -1) {
       const message = JSON.parse(input.slice(0, end));
       input = input.slice(end + 1);
-      if (message.method === 'Network.requestWillBeSent') onRequest(message.params.request.url);
+      if (message.method) onEvent(message);
       if (message.method === 'Runtime.executionContextCreated') onContext(message.params.context);
       if (message.method === 'Target.attachedToTarget' && message.params.targetInfo.type === 'worker') onWorker(message.params);
       const callback = pending.get(message.id);
@@ -113,8 +114,12 @@ async function verify(browser, host, origin, layout, size) {
   const requests = [];
   const workers = [];
   const contexts = [];
-  const send = browserSession(browser, url => {
+  const events = [];
+  const send = browserSession(browser, event => {
+    events.push(event);
+    if (event.method !== 'Network.requestWillBeSent') return;
     // The player's workers start from blobs it wrote itself, not from the network.
+    const {url} = event.params.request;
     if (!url.startsWith('blob:' + origin + '/')) requests.push(url.slice(0, 180));
   }, worker => {
     workers.push(worker);
@@ -167,6 +172,8 @@ async function verify(browser, host, origin, layout, size) {
         return type === 'ready' ? message.renderer : message.message;
       }
     }
+    // A start that never answers leaves nothing else behind to tell why.
+    if (type === 'ready') await traceStart(send, events, sessionId, evaluate);
     throw new Error('Timed out waiting for ' + type);
   }
   async function command(type, reply) {
@@ -247,6 +254,8 @@ async function verify(browser, host, origin, layout, size) {
     return;
   }
   const renderer = await expect('ready');
+  // A long game would pile its events up; only the start is ever traced.
+  events.length = 0;
   let player = workers.find(({targetInfo}) => targetInfo.title === 'preview-player');
   assert.equal(!player, inFrame, 'The player runs on the wrong thread');
   console.log('Player thread:', player ? 'worker' : 'page');
@@ -456,6 +465,10 @@ async function verify(browser, host, origin, layout, size) {
   if (mobile) {
     const {checkMobile} = await import('./mobile.mjs');
     return checkMobile(call, evaluate, command, screenshot, size, !!record);
+  }
+  if (String(fixture).endsWith('windows.rbxlx')) {
+    const {checkWindows} = await import('./windows.mjs');
+    return checkWindows(call, evaluate, command, origin);
   }
   if (String(fixture).endsWith('typing.rbxlx')) {
     const {checkTyping} = await import('./typing.mjs');
@@ -761,7 +774,13 @@ async function checkLayout(layout, size) {
       ...(hardware ? ['--use-gl=angle', '--use-angle=vulkan'] : ['--enable-unsafe-swiftshader', '--use-angle=swiftshader']),
       '--remote-debugging-pipe', '--user-data-dir=' + profile, 'about:blank'
     ], {env, stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe']});
-    watchdog = setTimeout(() => browser.kill(), 400_000);
+    // A slow machine takes long over a check and still says something all the time. Every
+    // wait in a check has its own limit; this one is for a browser that fell silent.
+    watchdog = setTimeout(() => {
+      console.error('The browser said nothing for two minutes.');
+      browser.kill();
+    }, 120_000);
+    browser.stdio[4].on('data', () => watchdog.refresh());
     await verify(browser, host, origin, layout, size);
   } finally {
     clearTimeout(watchdog);
