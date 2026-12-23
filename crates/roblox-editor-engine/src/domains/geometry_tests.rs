@@ -1129,6 +1129,8 @@ fn run_until(src: &str, last: &str) -> String {
     rt.leave().output.into_iter().map(|(_, t)| t).collect::<Vec<_>>().join("\n")
 }
 
+const LOADER: &str = include_str!("../../../roblox-editor-core/src/embedded_assets/loader/Server.luau");
+
 /// The loader that a packed place runs in Roblox Studio. Its three scripts
 /// carry the same Codec, and a skinned mesh keeps its bones and weights.
 #[test]
@@ -1137,7 +1139,7 @@ fn packed_place_loader_rebuilds_a_skinned_mesh() {
         let start = source.find("local Codec = {}").expect("codec");
         &source[start..source.find("-- End of Codec.").expect("codec end")]
     };
-    let server = codec(include_str!("../../../roblox-editor-core/src/embedded_assets/loader/Server.luau"));
+    let server = codec(LOADER);
     assert_eq!(server, codec(include_str!("../../../roblox-editor-core/src/embedded_assets/loader/Client.luau")));
     assert_eq!(server, codec(include_str!("../../../roblox-editor-core/src/embedded_assets/loader/Plugin.luau")));
     let bytes: String = two_bone_mesh().iter().map(|b| format!("\\x{b:02x}")).collect();
@@ -1174,4 +1176,60 @@ assert(not pcall(em.SetVertexBones, em, em:GetVertices()[1], {base, base, base, 
 print("skin rebuilt")
 "#), "skin rebuilt");
     assert!(out.contains("skin rebuilt"), "{out}");
+}
+
+/// A head keeps its face poses: a base pose, a corrective of two units, and
+/// the short control names of Roblox's own heads.
+#[test]
+fn packed_place_loader_rebuilds_face_poses() {
+    use roblox_editor_core::mesh::{encode_facs_block, Facs};
+    // Columns: jaw drop, pucker, both. Rows: Tip, Base.
+    let mut mats: [Vec<f32>; 6] = std::array::from_fn(|_| vec![0.0; 6]);
+    mats[1][..3].copy_from_slice(&[-0.4, 0.0, 0.1]);
+    mats[3][0] = 20.0;
+    mats[4][0] = 10.0;
+    mats[5][0] = -30.0;
+    mats[2][4] = 0.25;
+    let face = encode_facs_block(&Facs {
+        bones: vec!["Tip".into(), "Base".into()],
+        controls: vec!["c_JD".into(), "Pucker".into()],
+        mats,
+        cols: 3,
+        two: vec![[0, 1]],
+        three: Vec::new(),
+    });
+    let old = two_bone_mesh();
+    let body = &old[b"version 4.00\n".len()..];
+    let mut bytes = b"version 5.00\n".to_vec();
+    bytes.extend_from_slice(&32u16.to_le_bytes());
+    bytes.extend_from_slice(&body[2..24]);
+    bytes.extend_from_slice(&1u32.to_le_bytes());
+    bytes.extend_from_slice(&(face.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(&body[24..]);
+    bytes.extend_from_slice(&face);
+    assert!(roblox_editor_core::mesh::parse_mesh_facs(&bytes).is_some());
+    let end = LOADER.find("-- End of Codec.").expect("codec end");
+    let codec = &LOADER[LOADER.find("local Codec = {}").expect("codec")..end];
+    let bytes: String = bytes.iter().map(|b| format!("\\x{b:02x}")).collect();
+    let out = run_until(&format!("{codec}\nlocal payload = buffer.fromstring(\"{bytes}\")\n{}", r#"
+local AS = game:GetService("AssetService")
+local content, err, note = Codec.meshContent(AS, payload, true)
+assert(content, err)
+assert(note == nil or not string.find(note, "face"), note)
+local em = AS:CreateEditableMeshAsync(AS:CreateMeshPartAsync(content).MeshContent)
+local tip, base = em:GetBoneByName("Tip"), em:GetBoneByName("Base")
+assert(em:GetBoneIsVirtual(tip) and em:GetBoneIsVirtual(base))
+local unit = Enum.FacsActionUnit
+assert(#em:GetFacsPoses() == 2, #em:GetFacsPoses())
+local ids, poses = em:GetFacsPose(unit.JawDrop)
+local want = CFrame.new(0, -0.4, 0) * CFrame.Angles(math.rad(20), math.rad(10), math.rad(-30))
+assert(#ids == 1 and ids[1] == tip and poses[1]:FuzzyEq(want, 1e-4), tostring(poses[1]))
+ids, poses = em:GetFacsPose(unit.Pucker)
+assert(#ids == 1 and ids[1] == base and math.abs(poses[1].Z - 0.25) < 1e-4)
+assert(#em:GetFacsCorrectivePoses() == 1)
+ids, poses = em:GetFacsCorrectivePose({ unit.JawDrop, unit.Pucker })
+assert(#ids == 1 and ids[1] == tip and math.abs(poses[1].Y - 0.1) < 1e-4)
+print("face rebuilt")
+"#), "face rebuilt");
+    assert!(out.contains("face rebuilt"), "{out}");
 }

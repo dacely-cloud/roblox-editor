@@ -1075,9 +1075,124 @@ function Codec.readSkin(buf, d)
 	return { bones = bones, influences = influences }
 end
 
--- Whether a FileMesh v5 carries FACS poses, which this loader does not rebuild.
-function Codec.hasFacePoses(buf, d)
-	return d.version == "version 5.00" and buffer.readu32(buf, d.vertexOffset - d.headerSize + 28) > 0
+-- Roblox's own head files shorten the names of the face controls; other files write them out.
+local FACE_SIDES = { l_ = "Left", r_ = "Right", c_ = "" }
+local FACE_CONTROLS = {
+	COR = "Corrugator", CR = "ChinRaiser", CRUL = "ChinRaiserUpperLip", ELD = "EyesLookDown", ELL = "EyesLookLeft",
+	ELR = "EyesLookRight", ELU = "EyesLookUp", FN = "Funneler", FP = "FlatPucker", JD = "JawDrop", JL = "JawLeft",
+	JR = "JawRight", LLS = "LowerLipSuck", LP = "LipPresser", LPT = "LipsTogether", ML = "MouthLeft", MR = "MouthRight",
+	PK = "Pucker", TD = "TongueDown", TO = "TongueOut", TU = "TongueUp", ULS = "UpperLipSuck", BL = "BrowLowerer",
+	CHP = "CheekPuff", CHR = "CheekRaiser", DM = "Dimpler", EC = "EyeClosed", EULR = "EyeUpperLidRaiser",
+	IBR = "InnerBrowRaiser", LCD = "LipCornerDown", LCP = "LipCornerPuller", LLD = "LowerLipDepressor",
+	LS = "LipStretcher", NW = "NoseWrinkler", OBR = "OuterBrowRaiser", ULR = "UpperLipRaiser",
+}
+
+-- The face poses of a FileMesh v5 (layout as in our own reader, mesh.rs `parse_facs_block`), nil without any.
+-- Each pose has 1 to 3 FacsActionUnits, the indices of the bones it moves and their CFrames.
+function Codec.readFace(buf, d, skin)
+	local h = d.vertexOffset - d.headerSize
+	if d.version ~= "version 5.00" or buffer.readu32(buf, h + 28) == 0 then
+		return nil
+	end
+	local at = d.lodOffset + d.lodCount * d.lodSize + d.boneCount * 60 + buffer.readu32(buf, h + 16) + buffer.readu16(buf, h + 20) * 72
+	need(buf, at + buffer.readu32(buf, h + 28), "face poses")
+	local boneBytes, controlBytes, matrixBytes = buffer.readu32(buf, at), buffer.readu32(buf, at + 4), buffer.readu32(buf, at + 8)
+	local pairBytes, tripleBytes = buffer.readu32(buf, at + 16), buffer.readu32(buf, at + 20)
+	at += 24
+	local function names(length)
+		local list = string.split(buffer.readstring(buf, at, length), "\0")
+		if list[#list] == "" then
+			table.remove(list)
+		end
+		at += length
+		return list
+	end
+	local bones, controls = names(boneBytes), names(controlBytes)
+	local slot = {}
+	for b, bone in skin.bones do
+		slot[bone.name] = b
+	end
+	for row, name in bones do
+		bones[row] = slot[name] or 0
+	end
+	local units = {}
+	for i, name in controls do
+		local side, short = FACE_SIDES[string.sub(name, 1, 2)], FACE_CONTROLS[string.sub(name, 3)]
+		local ok, unit = pcall(function()
+			return Enum.FacsActionUnit[if side and short then side .. short else name]
+		end)
+		units[i] = if ok then unit else false
+	end
+	-- Six matrices, a row per bone and a column per pose: position, then rotation about X, Y, Z in degrees.
+	local cells, cols, m = {}, 0, at
+	for k = 1, 6 do
+		local version, rows = buffer.readu16(buf, m), buffer.readu32(buf, m + 2)
+		cols = buffer.readu32(buf, m + 6)
+		m += 10
+		if rows ~= #bones or (version ~= 1 and version ~= 2) then
+			error("unknown face pose layout", 0)
+		end
+		local first = m
+		if version == 1 then
+			cells[k] = function(i)
+				return buffer.readf32(buf, first + i * 4)
+			end
+			m += rows * cols * 4
+		else
+			local low, high = buffer.readf32(buf, m), buffer.readf32(buf, m + 4)
+			cells[k] = function(i)
+				return low + buffer.readu16(buf, first + 8 + i * 2) * (high - low) / 65535
+			end
+			m += 8 + rows * cols * 2
+		end
+	end
+	at += matrixBytes
+	local columns = {}
+	for i in controls do
+		columns[i] = { i }
+	end
+	for size, length in { [2] = pairBytes, [3] = tripleBytes } do
+		local base = if size == 2 then #controls else #controls + pairBytes // 4
+		local start = if size == 2 then at else at + pairBytes
+		for i = 0, length // (size * 2) - 1 do
+			local list = table.create(size)
+			for k = 1, size do
+				list[k] = buffer.readu16(buf, start + i * size * 2 + (k - 1) * 2) + 1
+			end
+			columns[base + i + 1] = list
+		end
+	end
+	local poses = {}
+	for col, list in columns do
+		local pose = { units = {}, bones = {}, cframes = {} }
+		for k, control in list do
+			pose.units[k] = units[control] or nil
+		end
+		if #pose.units == #list and col <= cols then
+			for row, b in bones do
+				local v = table.create(6)
+				for k = 1, 6 do
+					v[k] = finite(cells[k]((row - 1) * cols + col - 1))
+				end
+				local moves = math.max(math.abs(v[1]), math.abs(v[2]), math.abs(v[3])) >= 1e-7
+				local turns = math.max(math.abs(v[4]), math.abs(v[5]), math.abs(v[6])) >= 1e-5
+				if b > 0 and (moves or turns) then
+					table.insert(pose.bones, b)
+					table.insert(pose.cframes, CFrame.new(v[1], v[2], v[3]) * CFrame.Angles(math.rad(v[4]), math.rad(v[5]), math.rad(v[6])))
+				end
+			end
+		end
+		if #pose.bones > 0 then
+			table.insert(poses, pose)
+		end
+	end
+	-- Only virtual bones, which FaceControls moves, take part in face poses.
+	for _, b in bones do
+		if b > 0 then
+			skin.bones[b].virtual = true
+		end
+	end
+	return poses
 end
 
 -- Names a part whose mesh has bones but came out of Roblox without them.
@@ -1094,7 +1209,7 @@ end
 function Codec.addSkin(em, skin, prep, vIds, pace)
 	local ids = table.create(#skin.bones)
 	for b, bone in skin.bones do
-		ids[b] = em:AddBone({ Name = bone.name, CFrame = bone.cframe, Virtual = false })
+		ids[b] = em:AddBone({ Name = bone.name, CFrame = bone.cframe, Virtual = bone.virtual == true })
 	end
 	for b, bone in skin.bones do
 		if bone.parent then
@@ -1112,6 +1227,22 @@ function Codec.addSkin(em, skin, prep, vIds, pace)
 		end
 		if pace and i % 1024 == 0 then
 			pace()
+		end
+	end
+	return ids
+end
+
+-- Gives an EditableMesh the face poses of `poses`; ids[b] is the bone made from skin.bones[b].
+function Codec.addFace(em, poses, ids)
+	for _, pose in poses do
+		local bones = table.create(#pose.bones)
+		for k, b in pose.bones do
+			bones[k] = ids[b]
+		end
+		if #pose.units == 1 then
+			em:SetFacsPose(pose.units[1], bones, pose.cframes)
+		else
+			em:SetFacsCorrectivePose(pose.units, bones, pose.cframes)
 		end
 	end
 end
@@ -1196,9 +1327,19 @@ function Codec.buildEditableMesh(assetService, payload, d, prep, pace)
 		table.insert(notes, "bones are unreadable, so the mesh does not bend: " .. tostring(skin))
 		skin = nil
 	end
+	local okFace, poses = true, nil
+	if skin then
+		okFace, poses = pcall(Codec.readFace, payload, d, skin)
+	end
 	local function finish(em, vIds)
 		if skin then
 			local ok, err = pcall(Codec.addSkin, em, skin, prep, vIds, pace)
+			if ok and okFace and poses then
+				okFace, poses = pcall(Codec.addFace, em, poses, err)
+			end
+			if not okFace then
+				table.insert(notes, "face poses could not be rebuilt, so the face does not move: " .. tostring(poses))
+			end
 			if not ok then
 				for _, bone in em:GetBones() do
 					em:RemoveBone(bone)
@@ -1282,9 +1423,6 @@ function Codec.meshContent(assetService, payload, allowObjectContent, pace)
 		return nil, "mesh has no usable triangles"
 	end
 	local notes = {}
-	if Codec.hasFacePoses(payload, d) then
-		table.insert(notes, "the face poses of a mesh are left out")
-	end
 	local em, err, note = Codec.buildEditableMesh(assetService, payload, d, prep, pace)
 	if not em then
 		return nil, err
