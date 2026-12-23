@@ -3068,7 +3068,8 @@ pub(crate) fn fallback_fonts() -> &'static [&'static [u8]] {
     }
 
     let mut out: Vec<&'static [u8]> = Vec::new();
-    let vfs = roblox_editor_core::studio_vfs::is_loaded();
+    // A snapshot of the player scripts alone brings no fonts: those stay on disk.
+    let vfs = roblox_editor_core::studio_vfs::has_studio_dir("content/fonts");
     let content = roblox_editor_core::assets::content_dir().join("fonts");
     let mut scripts: Vec<String> = if vfs {
         roblox_editor_core::studio_vfs::list_dir("content/fonts")

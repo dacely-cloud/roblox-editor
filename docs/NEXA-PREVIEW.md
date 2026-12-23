@@ -399,9 +399,11 @@ to pan and pinch. Model previews retain these controls during Play unless
 a script takes over the camera. The preview leaves the original file untouched.
 
 During place Play the game owns the controls. An installed Studio can supply
-its PlayerModule to the native player. The isolated browser has no Studio
-installation. It uses the place's own module when supplied or the built-in
-controller otherwise. The built-in Custom camera pulls in when a solid wall
+its PlayerModule to the native player. Without one, Nexa's
+host hands the browser and the native player the same pinned download of Roblox's
+own player scripts, `RbxCharacterSounds` among them (native: `nexa-scripts.bin`
+in `ROBLOX_EDITOR_CACHE_DIR`). A place's own scripts win, and without the
+download the built-in controller steps in and the character makes no sound. The built-in Custom camera pulls in when a solid wall
 blocks the view, then returns to the requested zoom as the view clears.
 A Scriptable camera stays under the game's control.
 
