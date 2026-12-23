@@ -1005,6 +1005,117 @@ local function finite(x)
 	return if x ~= x or x == math.huge or x == -math.huge then 0 else x
 end
 
+-- Bones and vertex weights of a skinned FileMesh v4-v5 (layout as in our own reader, mesh.rs `read_skin`).
+-- Weights are 0-1 and add up to 1. Returns nil for a mesh without bones.
+function Codec.readSkin(buf, d)
+	if d.boneCount == 0 then
+		return nil
+	end
+	local h = d.vertexOffset - d.headerSize
+	local namesLength, subsetCount = buffer.readu32(buf, h + 16), buffer.readu16(buf, h + 20)
+	local boneOffset = d.lodOffset + d.lodCount * d.lodSize
+	local nameOffset = boneOffset + d.boneCount * 60
+	local subsetOffset = nameOffset + namesLength
+	need(buf, subsetOffset + subsetCount * 72, "mesh skeleton")
+	local bones = table.create(d.boneCount)
+	for b = 1, d.boneCount do
+		local o = boneOffset + (b - 1) * 60
+		local at = nameOffset + buffer.readu32(buf, o)
+		local stop = at
+		while stop < subsetOffset and buffer.readu8(buf, stop) ~= 0 do
+			stop += 1
+		end
+		local m = table.create(9)
+		for k = 1, 9 do
+			m[k] = buffer.readf32(buf, o + 8 + k * 4)
+		end
+		local parent = buffer.readu16(buf, o + 4)
+		bones[b] = {
+			name = if at < stop then buffer.readstring(buf, at, stop - at) else "Bone" .. b,
+			parent = if parent < d.boneCount then parent + 1 else nil,
+			cframe = CFrame.new(
+				buffer.readf32(buf, o + 48),
+				buffer.readf32(buf, o + 52),
+				buffer.readf32(buf, o + 56),
+				m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9]
+			),
+		}
+	end
+	-- An envelope counts within the bone list of the subset that holds its vertex.
+	local subsetOf = buffer.create(math.max(1, d.vertexCount) * 2)
+	for s = 1, subsetCount do
+		local o = subsetOffset + (s - 1) * 72
+		local first = buffer.readu32(buf, o + 8)
+		for v = first, math.min(d.vertexCount, first + buffer.readu32(buf, o + 12)) - 1 do
+			buffer.writeu16(subsetOf, v * 2, s)
+		end
+	end
+	local envelopes = d.vertexOffset + d.vertexCount * d.vertexSize
+	local function influences(v)
+		local s = buffer.readu16(subsetOf, v * 2)
+		local list = subsetOffset + (s - 1) * 72 + 16
+		local ids, weights, sum = {}, {}, 0
+		for k = 0, 3 do
+			local weight = buffer.readu8(buf, envelopes + v * 8 + 4 + k)
+			local bone = buffer.readu8(buf, envelopes + v * 8 + k)
+			if s > 0 then
+				bone = if bone < math.min(26, buffer.readu32(buf, list)) then buffer.readu16(buf, list + 4 + bone * 2) else d.boneCount
+			end
+			if weight > 0 and bone < d.boneCount then
+				table.insert(ids, bone + 1)
+				table.insert(weights, weight)
+				sum += weight
+			end
+		end
+		for k, weight in weights do
+			weights[k] = weight / sum
+		end
+		return ids, weights
+	end
+	return { bones = bones, influences = influences }
+end
+
+-- Whether a FileMesh v5 carries FACS poses, which this loader does not rebuild.
+function Codec.hasFacePoses(buf, d)
+	return d.version == "version 5.00" and buffer.readu32(buf, d.vertexOffset - d.headerSize + 28) > 0
+end
+
+-- Names a part whose mesh has bones but came out of Roblox without them.
+-- CreateDataModelContentAsync did that at release; Roblox staff report it fixed on 26 May 2026
+-- (DevForum topic 4541898, posts 125 and 127).
+function Codec.warnStiff(part, id, skinned)
+	if skinned and not part.HasSkinnedMesh then
+		Codec.warnOnce("stiff:" .. id, part:GetFullName() .. " does not bend: mesh " .. id .. " has bones, but Roblox built it without them")
+	end
+end
+
+-- Gives an EditableMesh the skeleton and weights of `skin`; vIds[i] is the vertex made from prep.order[i].
+-- Roblox joins these bones to Bone instances by name, as it does for an uploaded skinned mesh.
+function Codec.addSkin(em, skin, prep, vIds, pace)
+	local ids = table.create(#skin.bones)
+	for b, bone in skin.bones do
+		ids[b] = em:AddBone({ Name = bone.name, CFrame = bone.cframe, Virtual = false })
+	end
+	for b, bone in skin.bones do
+		if bone.parent then
+			em:SetBoneParent(ids[b], ids[bone.parent])
+		end
+	end
+	for i, vertex in vIds do
+		local bones, weights = skin.influences(buffer.readu32(prep.order, (i - 1) * 4))
+		if #bones > 0 then
+			for k, b in bones do
+				bones[k] = ids[b]
+			end
+			em:SetVertexBones(vertex, bones)
+			em:SetVertexBoneWeights(vertex, weights)
+		end
+		if pace and i % 1024 == 0 then
+			pace()
+		end
+	end
+end
+
 local function batchFill(em, prep, positions, normals, uvs, colors, alphas)
 	local A = Enum.MeshAttribute
 	local vIds = em:BatchAdd(A.Vertex, positions)
@@ -1040,6 +1151,7 @@ local function batchFill(em, prep, positions, normals, uvs, colors, alphas)
 		em:BatchSetFaceAttributes(fIds, fc)
 	end
 	em:RemoveUnused()
+	return vIds
 end
 
 local function singleFill(em, prep, positions, normals, uvs, colors, alphas, pace)
@@ -1073,10 +1185,29 @@ local function singleFill(em, prep, positions, normals, uvs, colors, alphas, pac
 		end
 	end
 	em:RemoveUnused()
+	return vIds
 end
 
 -- Builds an EditableMesh from FileMesh bytes. Returns em or nil, err; a third value notes a fallback.
 function Codec.buildEditableMesh(assetService, payload, d, prep, pace)
+	local notes = {}
+	local okSkin, skin = pcall(Codec.readSkin, payload, d)
+	if not okSkin then
+		table.insert(notes, "bones are unreadable, so the mesh does not bend: " .. tostring(skin))
+		skin = nil
+	end
+	local function finish(em, vIds)
+		if skin then
+			local ok, err = pcall(Codec.addSkin, em, skin, prep, vIds, pace)
+			if not ok then
+				for _, bone in em:GetBones() do
+					em:RemoveBone(bone)
+				end
+				table.insert(notes, "bones could not be rebuilt, so the mesh does not bend: " .. tostring(err))
+			end
+		end
+		return em, nil, if #notes > 0 then table.concat(notes, "; ") else nil
+	end
 	local n = prep.vertexCount
 	local positions, normals, uvs = table.create(n), table.create(n), table.create(n)
 	local colors = if prep.anyColor then table.create(n) else nil
@@ -1099,21 +1230,22 @@ function Codec.buildEditableMesh(assetService, payload, d, prep, pace)
 	if not okCreate or not em then
 		return nil, "CreateEditableMesh failed (editable memory budget): " .. tostring(em)
 	end
-	local okBatch, batchError = pcall(batchFill, em, prep, positions, normals, uvs, colors, alphas)
+	local okBatch, filled = pcall(batchFill, em, prep, positions, normals, uvs, colors, alphas)
 	if okBatch then
-		return em
+		return finish(em, filled)
 	end
+	table.insert(notes, "EditableMesh batch API failed (" .. tostring(filled) .. "); used the per-element API")
 	em:Destroy()
 	okCreate, em = pcall(assetService.CreateEditableMesh, assetService)
 	if not okCreate or not em then
 		return nil, "CreateEditableMesh failed (editable memory budget): " .. tostring(em)
 	end
-	local okSingle, singleError = pcall(singleFill, em, prep, positions, normals, uvs, colors, alphas, pace)
-	if not okSingle then
+	okBatch, filled = pcall(singleFill, em, prep, positions, normals, uvs, colors, alphas, pace)
+	if not okBatch then
 		em:Destroy()
-		return nil, "EditableMesh build failed: " .. tostring(singleError)
+		return nil, "EditableMesh build failed: " .. tostring(filled)
 	end
-	return em, nil, "EditableMesh batch API failed (" .. tostring(batchError) .. "); used the per-element API"
+	return finish(em, filled)
 end
 
 -- Opaque DataModel content for an EditableMesh/EditableImage. Returns content or nil, err.
@@ -1150,8 +1282,8 @@ function Codec.meshContent(assetService, payload, allowObjectContent, pace)
 		return nil, "mesh has no usable triangles"
 	end
 	local notes = {}
-	if d.boneCount > 0 then
-		table.insert(notes, "skinned meshes are built static; bones are ignored")
+	if Codec.hasFacePoses(payload, d) then
+		table.insert(notes, "the face poses of a mesh are left out")
 	end
 	local em, err, note = Codec.buildEditableMesh(assetService, payload, d, prep, pace)
 	if not em then
@@ -1512,7 +1644,9 @@ local function meshContentFor(id)
 	return Codec.singleFlight(meshCache, id, function()
 		local entry = assets[id]
 		local ok, content, err, note = pcall(function()
-			return Codec.meshContent(AssetService, decodeModule(entry.module, entry.bytes), false, pace)
+			local payload = decodeModule(entry.module, entry.bytes)
+			entry.skinned = Codec.parseMesh(payload).boneCount > 0
+			return Codec.meshContent(AssetService, payload, false, pace)
 		end)
 		if not ok then
 			content, err = nil, content
@@ -1613,6 +1747,7 @@ local function applyMesh(part, id)
 			part.TextureContent = texture
 		end)
 	end
+	Codec.warnStiff(part, id, assets[id].skinned)
 	part:SetAttribute("NexaMeshId", id)
 	stats.meshParts += 1
 end

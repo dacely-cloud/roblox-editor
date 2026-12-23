@@ -3174,6 +3174,11 @@ pub fn call(lua: &Lua, m: &mut Mesh, name: &str, args: &MultiValue) -> mlua::Res
             for b in ids_of(&a2) {
                 ok.push(m.check(b, K_BONE)?);
             }
+            // Documented: "A vertex can be influenced by up to 4 bones". That
+            // more is an error, and its wording, are estimates.
+            if ok.len() > 4 {
+                return Err(rt_err("A vertex can be influenced by up to 4 bones"));
+            }
             let x = m.verts.get_mut(v).expect("checked");
             x.weights.resize(ok.len(), 0);
             x.bones = ok;

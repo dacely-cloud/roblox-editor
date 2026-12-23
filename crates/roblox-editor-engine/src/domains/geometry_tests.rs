@@ -1071,3 +1071,107 @@ print("csg-parity-pass")
     };
     assert!((vol - 48.0).abs() < 0.5, "Carved 4^3 - 2*4*2 exact volume should be ~48, got {vol}");
 }
+
+/// A skinned FileMesh 4.00 of two separate triangles, each its own subset.
+/// The bones are listed child first and the second subset names only the
+/// child, so file order, parents and subset lists all have to be followed.
+fn two_bone_mesh() -> Vec<u8> {
+    let mut out = b"version 4.00\n".to_vec();
+    let words = |out: &mut Vec<u8>, list: &[u32]| list.iter().for_each(|w| out.extend_from_slice(&w.to_le_bytes()));
+    let shorts = |out: &mut Vec<u8>, list: &[u16]| list.iter().for_each(|w| out.extend_from_slice(&w.to_le_bytes()));
+    let floats = |out: &mut Vec<u8>, list: &[f32]| list.iter().for_each(|w| out.extend_from_slice(&w.to_le_bytes()));
+    let names = b"Tip\0Base\0";
+    shorts(&mut out, &[24, 0]);
+    words(&mut out, &[6, 2]);
+    shorts(&mut out, &[2, 2]);
+    words(&mut out, &[names.len() as u32]);
+    shorts(&mut out, &[2, 0]);
+    for (x, y) in [(-1.0, -1.0), (1.0, -1.0), (0.0, 0.0), (-1.0, 0.5), (1.0, 0.5), (0.0, 1.0)] {
+        floats(&mut out, &[x, y, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+        out.extend_from_slice(&[127, 127, 255, 127, 255, 255, 255, 255]);
+    }
+    for _ in 0..3 {
+        out.extend_from_slice(&[0, 1, 0, 0, 204, 51, 0, 0]);
+    }
+    for _ in 0..3 {
+        out.extend_from_slice(&[0, 0, 0, 0, 255, 0, 0, 0]);
+    }
+    words(&mut out, &[0, 1, 2, 3, 4, 5, 0, 2]);
+    for (name, parent, y) in [(0u32, 1u16, 0.5f32), (4, 0xFFFF, -1.0)] {
+        words(&mut out, &[name]);
+        shorts(&mut out, &[parent, parent]);
+        // Culling radius, a quarter turn about Z row by row, position.
+        floats(&mut out, &[1.0, 0.0, -1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, y, 0.0]);
+    }
+    out.extend_from_slice(names);
+    for (first, bones) in [(0u32, vec![1u16, 0]), (1, vec![0])] {
+        words(&mut out, &[first, 1, first * 3, 3, bones.len() as u32]);
+        shorts(&mut out, &(0..26).map(|i| bones.get(i).copied().unwrap_or(0xFFFF)).collect::<Vec<u16>>());
+    }
+    out
+}
+
+/// Runs a script whose calls finish on worker threads, until it prints `last`
+/// or half a minute has passed.
+fn run_until(src: &str, last: &str) -> String {
+    let mut d = Document::new_place();
+    let sss = d.find_child(d.dom.root_ref(), "ServerScriptService").unwrap();
+    let s = d.dom.insert(sss, InstanceBuilder::new("Script").with_name("T").with_property("Source", src.to_string()));
+    let rt = Runtime::new().unwrap();
+    rt.enter(World::new(d, RunMode::Run));
+    rt.bind_globals().unwrap();
+    rt.run_script(s);
+    let start = std::time::Instant::now();
+    while start.elapsed().as_secs() < 30 && !rt.world_mut().unwrap().output.iter().any(|(_, t)| t.contains(last)) {
+        rt.step(1.0 / 60.0);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    rt.leave().output.into_iter().map(|(_, t)| t).collect::<Vec<_>>().join("\n")
+}
+
+/// The loader that a packed place runs in Roblox Studio. Its three scripts
+/// carry the same Codec, and a skinned mesh keeps its bones and weights.
+#[test]
+fn packed_place_loader_rebuilds_a_skinned_mesh() {
+    let codec = |source: &'static str| {
+        let start = source.find("local Codec = {}").expect("codec");
+        &source[start..source.find("-- End of Codec.").expect("codec end")]
+    };
+    let server = codec(include_str!("../../../roblox-editor-core/src/embedded_assets/loader/Server.luau"));
+    assert_eq!(server, codec(include_str!("../../../roblox-editor-core/src/embedded_assets/loader/Client.luau")));
+    assert_eq!(server, codec(include_str!("../../../roblox-editor-core/src/embedded_assets/loader/Plugin.luau")));
+    let bytes: String = two_bone_mesh().iter().map(|b| format!("\\x{b:02x}")).collect();
+    let out = run_until(&format!("{server}\nlocal payload = buffer.fromstring(\"{bytes}\")\n{}", r#"
+local AS = game:GetService("AssetService")
+local content, err, note = Codec.meshContent(AS, payload, true)
+assert(content, err)
+assert(note == nil or not string.find(note, "bones"), note)
+local part = AS:CreateMeshPartAsync(content)
+assert(part.HasSkinnedMesh, "not skinned")
+local em = AS:CreateEditableMeshAsync(part.MeshContent)
+local tip, base = em:GetBoneByName("Tip"), em:GetBoneByName("Base")
+assert(#em:GetBones() == 2 and em:GetBoneParent(tip) == base)
+assert((em:GetBoneCFrame(base).RightVector - Vector3.yAxis).Magnitude < 1e-4, tostring(em:GetBoneCFrame(base)))
+assert(math.abs(em:GetBoneCFrame(tip).Y - em:GetBoneCFrame(base).Y - 1.5) < 1e-4)
+local low, high = 0, 0
+for _, v in em:GetVertices() do
+    local w = {}
+    -- A loaded vertex lists four slots; the empty ones name a bone with weight 0.
+    for i, b in em:GetVertexBones(v) do
+        local weight = em:GetVertexBoneWeights(v)[i]
+        if weight > 0 then w[em:GetBoneName(b)] = weight end
+    end
+    if em:GetPosition(v).Y < 0.25 then
+        assert(math.abs(w.Base - 0.8) < 0.01 and math.abs(w.Tip - 0.2) < 0.01, `{em:GetPosition(v)}: Base {w.Base}, Tip {w.Tip}`)
+        low += 1
+    else
+        assert(w.Base == nil and math.abs(w.Tip - 1) < 0.01, `{em:GetPosition(v)}: Base {w.Base}, Tip {w.Tip}`)
+        high += 1
+    end
+end
+assert(low == 3 and high == 3, low .. " " .. high)
+assert(not pcall(em.SetVertexBones, em, em:GetVertices()[1], {base, base, base, base, base}), "five bones")
+print("skin rebuilt")
+"#), "skin rebuilt");
+    assert!(out.contains("skin rebuilt"), "{out}");
+}
