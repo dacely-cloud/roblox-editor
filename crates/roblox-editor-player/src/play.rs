@@ -11726,6 +11726,50 @@ mod client_start_order_tests {
         assert!(!s.game.pad_pointer && s.cursor_image.as_ref().is_none_or(|c| !c.centred));
     }
 
+    /// The player's own controller walks and jumps by the default control
+    /// scripts, which follow PreferredInput; the keyboard takes it back.
+    #[test]
+    fn a_real_controller_is_the_preferred_input_while_it_is_used() {
+        let mut game = pad_game(None);
+        let run = |game: &mut Game, code: &str| assert_eq!(game.run_luau(Side::Client, code), None);
+        game.play.as_mut().unwrap().gamepads.plugged = true;
+        ptick(&mut game, 5);
+        run(&mut game, r#"
+            U, hum = game:GetService("UserInputService"), game.Players.LocalPlayer.Character.Humanoid
+            _G.U, _G.hum = U, hum
+            assert(U.GamepadEnabled and #U:GetConnectedGamepads() == 1, "connected")
+            assert(U.PreferredInput == Enum.PreferredInput.KeyboardAndMouse, "not used yet")
+            _G.jumps = 0
+            hum.Jumping:Connect(function(on) if on then _G.jumps += 1 end end)
+        "#);
+        let stick = |game: &mut Game, y: f32| {
+            game.play.as_mut().unwrap().pad_inputs.push(crate::gamepad::Input {
+                slot: 0,
+                state: "Change",
+                key: "Thumbstick1",
+                position: glam::Vec3::new(0.0, y, 0.0),
+                delta: glam::Vec2::new(0.0, y),
+            });
+        };
+        stick(&mut game, 1.0);
+        ptick(&mut game, 10);
+        stick(&mut game, 0.9);
+        ptick(&mut game, 20);
+        run(&mut game, r#"
+            assert(_G.U.PreferredInput == Enum.PreferredInput.Gamepad, "used")
+            assert(_G.hum.MoveDirection.Magnitude > 0.5, "walks " .. tostring(_G.hum.MoveDirection))
+        "#);
+        stick(&mut game, 0.0);
+        pad_key(&mut game, "ButtonA", true);
+        ptick(&mut game, 10);
+        pad_key(&mut game, "ButtonA", false);
+        run(&mut game, "assert(_G.jumps == 1, _G.jumps) assert(_G.hum.MoveDirection.Magnitude < 0.1, 'stands')");
+        run(&mut game, "game:GetService('UserInputService').LastInputTypeChanged:Connect(function(t) _G.last = t.Name end)");
+        game.play.as_mut().unwrap().game.uis_mouse.push((1, true, false));
+        ptick(&mut game, 3);
+        run(&mut game, "assert(_G.U.PreferredInput == Enum.PreferredInput.KeyboardAndMouse, tostring(_G.last))");
+    }
+
     /// Opening the Controller Emulator on a phone (measured in Studio):
     /// GamepadEnabled and Gamepad1 at once, PreferredInput still Touch.
     #[test]
