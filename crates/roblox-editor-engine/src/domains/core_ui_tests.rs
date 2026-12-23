@@ -225,6 +225,29 @@ fn a_notification_shows_its_buttons_and_tells_which_was_pressed() {
     assert_eq!(core::<String>(&rt, r#"return table.concat(_G.answers, "|")"#), "No");
 }
 
+/// A press on a panel of the interface never reaches the game's own button behind it.
+#[test]
+fn a_panel_keeps_its_presses_from_the_game() {
+    let rt = client([1280.0, 720.0]);
+    rt.lua
+        .load(r#"game:GetService("StarterGui"):SetCore("SendNotification", { Title = "Hello", Text = "Welcome back", Duration = 5 })"#)
+        .exec()
+        .unwrap();
+    settle(&rt);
+    let open: String = core(
+        &rt,
+        r#"
+        local open = {}
+        for _, name in { "PlayerList", "Inventory", "ControlsMenu", "Choices", "Notification" } do
+            local panel = core:FindFirstChild(name, true)
+            if not panel or panel.InputSink ~= Enum.InputSink.All then table.insert(open, name) end
+        end
+        return table.concat(open, ", ")
+        "#,
+    );
+    assert_eq!(open, "", "let presses through");
+}
+
 #[test]
 fn the_controls_menu_leaves_out_what_the_game_switched_off() {
     let rt = client([1280.0, 720.0]);
