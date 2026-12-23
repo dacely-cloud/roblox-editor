@@ -61,7 +61,10 @@
           late.Name, late.Anchored, late.Position = "Late", true, Vector3.new(0, 60, 0)
           workspace:SetAttribute("Handle", late)
           local client
-          result.OnServerEvent:Connect(function(_, ok, message) client = ok or message end)
+          -- The part comes once the client holds the handle to nothing.
+          result.OnServerEvent:Connect(function(_, ok, message)
+              if ok == "waiting" then late.Parent = workspace else client = ok or message end
+          end)
 
           local function value(n: number?)
               if local x = n then return x elseif const y = 2 then return -y end
@@ -91,7 +94,6 @@
           local deadline = os.clock() + 20
           while not (seen and client and workspace:GetAttribute("Parallel")) and os.clock() < deadline do
               task.wait(0.1)
-              if os.clock() > deadline - 18 then late.Parent = workspace end
           end
           assert(seen, "BindToCollisionSummaries")
           assert(workspace:GetAttribute("Parallel"), "BindToSimulationParallel")
@@ -108,11 +110,11 @@
           assert(decal.TextureContent.SourceType ~= Enum.ContentSourceType.None, "ComposeDecalAsync")
 
           local player = game.Players:GetPlayers()[1]
-          local body = player.Character
+          local body = player.Character or player.CharacterAdded:Wait()
           local human = body:WaitForChild("Humanoid")
           if human.RigType == Enum.HumanoidRigType.R15 then
               local height = body.UpperTorso.Size.Y
-              human.BodyHeightScale.Value *= 1.5
+              human:WaitForChild("BodyHeightScale").Value *= 1.5
               task.wait(0.5)
               assert(math.abs(body.UpperTorso.Size.Y / height - 1.5) < 0.01, "BodyHeightScale")
               game.StarterPlayer.CharacterBreakJointsOnDeath = false
@@ -151,6 +153,7 @@
                 local handle = workspace:GetAttribute("Handle")
                 while not handle do task.wait() handle = workspace:GetAttribute("Handle") end
                 assert(handle:Get() == nil, "the part is not here yet")
+                game.ReplicatedStorage.Result:FireServer("waiting")
                 local found = handle:Wait(15)
                 assert(found and found == workspace:FindFirstChild("Late"), "InstanceHandle:Wait")
                 local limit = os.clock() + 10
