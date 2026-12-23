@@ -75,6 +75,8 @@ pub(super) enum ToHost {
     Request(super::character::Request),
     /// The guest's first copy is in and its `game.Loaded` has fired.
     Loaded,
+    /// The camera, while the player streams by it (Player.FrustumStreaming).
+    View(Option<roblox_editor_engine::stream_sight::View>),
 }
 
 #[derive(Serialize, Deserialize)]

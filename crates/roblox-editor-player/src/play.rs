@@ -69,6 +69,9 @@ mod rollback_tests;
 #[cfg(test)]
 #[path = "play_multi_client_tests.rs"]
 mod multi_client_tests;
+#[cfg(test)]
+#[path = "play_stream_tests.rs"]
+mod stream_tests;
 
 /// Resolves simulated `(s2c_lag_s, c2s_lag_s)` one-way latency in seconds.
 /// `--rtt MS` / `ROBLOX_EDITOR_RTT_MS` takes precedence (symmetric `RTT / 2`);
@@ -4929,6 +4932,9 @@ impl Game {
         if client_count == 0 {
             return;
         }
+        let range = roblox_editor_engine::stream_sight::draw_range(
+            self.quality_profile().map_or(f32::INFINITY, |q| q.distance()),
+        );
         let own_moves = self.play.as_mut().map(|p| std::mem::take(&mut p.own_tool_moves)).unwrap_or_default();
         // (the ops of a client's own tool moves, which that client skips)
         let skips = |idx: usize, ops: &[RepOp], doc: Option<&Document>| -> Vec<usize> {
@@ -4982,6 +4988,9 @@ impl Game {
                     let immediate_len = ops.len();
                     if streaming {
                         let _sc = roblox_editor_core::bench::scope("rep_stream_update");
+                        if let Some(mut w) = rt.world_mut() {
+                            w.draw_range = range;
+                        }
                         replicate::update_streaming(server, rt, map, player, physics, &mut ops, requests);
                     }
                     if budgeted {
@@ -5052,6 +5061,9 @@ impl Game {
                     let immediate_len = c_ops.len();
                     if streaming {
                         let _sc = roblox_editor_core::bench::scope("rep_stream_update");
+                        if let Some(mut w) = rt.world_mut() {
+                            w.draw_range = range;
+                        }
                         replicate::update_streaming(server, rt, map, player, physics, &mut c_ops, c_reqs);
                     }
                     if budgeted {

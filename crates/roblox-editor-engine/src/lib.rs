@@ -41,6 +41,7 @@ pub mod mouse_lock;
 pub mod ltypes;
 pub mod replicate;
 mod replicate_streaming;
+pub mod stream_sight;
 pub mod anim_replicate;
 pub mod input_stream;
 pub mod prediction;

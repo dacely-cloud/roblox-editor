@@ -1711,3 +1711,55 @@ pub const UI_BLUR_AREA: f32 = 1.5;
 pub const UI_BLUR_SIGMA: [f32; 3] = [5., 10., 20.];
 pub const UI_BLUR_DOWN: f32 = 0.25;
 pub const UI_BLUR_UP: [[f32; 3]; 2] = [[0.15, 0.10, 0.10], [0.20; 3]];
+
+// Player.FrustumStreaming and Workspace.PredictiveStreamingMode (creator docs,
+// "Frustum Streaming", "Predictive streaming"). Published: the view's reach
+// (100,000 studs, DevForum 4904553) and STREAM_VIEW_LINGER; the others are estimates.
+/// The view streams no farther than this, in studs.
+pub const STREAM_VIEW_RANGE: f32 = 100_000.0;
+/// Seconds an instance stays after it left the view (Opportunistic).
+pub const STREAM_VIEW_LINGER: f64 = 1.5;
+/// The camera's move (studs) and turn (degrees) that select anew.
+pub const STREAM_VIEW_STEP: f32 = 16.0;
+pub const STREAM_VIEW_TURN: f32 = 2.0;
+/// Degrees off the view's middle that stream in together.
+pub const STREAM_VIEW_RING: f32 = 4.0;
+/// Automatic: a field of view below this (degrees), a speed above this
+/// (studs/s) within this cosine of the look, or a camera this far (studs)
+/// from the focus, for this long (s).
+pub const STREAM_VIEW_FOV: f32 = 40.0;
+pub const STREAM_VIEW_SPEED: f32 = 60.0;
+pub const STREAM_VIEW_AHEAD: f32 = 0.85;
+pub const STREAM_VIEW_AWAY: f32 = 256.0;
+pub const STREAM_VIEW_DELAY: f64 = 0.5;
+/// A predicted focus's radius (studs) and life (s).
+pub const STREAM_GUESS_RADIUS: f32 = 64.0;
+pub const STREAM_GUESS_TIME: f64 = 10.0;
+/// A focus that went this far (studs), faster than this (studs/s), was
+/// moved there by a CFrame.
+pub const STREAM_JUMP: f32 = 128.0;
+pub const STREAM_JUMP_SPEED: f32 = 1000.0;
+
+#[cfg(test)]
+mod turbulence_tests {
+    use super::*;
+    use glam::Vec3;
+
+    #[test]
+    fn averages_out_grows_with_the_wind_and_exponentially_without() {
+        let rms = |a: f32, wind: Vec3| {
+            let v: Vec<Vec3> = (0..20_000).map(|i| turbulence_at(a, wind, Vec3::new(3.0, 5.0, 7.0), i as f64 * 0.05)).collect();
+            let mean = v.iter().sum::<Vec3>() / v.len() as f32;
+            let rms = (v.iter().map(|v| v.length_squared()).sum::<f32>() / v.len() as f32 / 3.0).sqrt();
+            assert!(mean.length() <= rms * 0.05, "{mean} of {rms}");
+            rms
+        };
+        let near = |a: f32, b: f32| assert!((a / b - 1.0).abs() < 0.05, "{a} {b}");
+        near(rms(1.0, Vec3::X * 50.0), 50.0 * TURBULENCE_SHARE);
+        near(rms(0.5, Vec3::X * 100.0), 50.0 * TURBULENCE_SHARE);
+        assert_eq!(rms(0.0, Vec3::X * 50.0), 0.0);
+        let [low, mid, high] = [0.25, 0.5, 1.0].map(|a| rms(a, Vec3::ZERO));
+        near(high, TURBULENCE_CALM);
+        assert!(high / mid > mid / low && mid / low > 2.0, "{low} {mid} {high}");
+    }
+}

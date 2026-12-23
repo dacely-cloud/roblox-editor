@@ -11,11 +11,12 @@ use rbx_dom_weak::types::{Ref, Variant};
 use rustc_hash::{FxHashMap, FxHashSet};
 use roblox_editor_core::{
     doc::{self, Document},
+    mech,
     terrain::Voxels,
     terrain_store,
 };
 
-use crate::runtime::RepOp;
+use crate::{runtime::RepOp, stream_sight::{Foresight, Sight, View}};
 use roblox_editor_physics::physics::{Physics, streaming_part_extent};
 
 const CELL: f32 = 64.0;
@@ -105,6 +106,12 @@ pub struct Streaming {
     low_memory: bool,
     guest_low_memory: bool,
     guest_pressure_pending: bool,
+    sight: Sight,
+    sight_dirty: bool,
+    foresight: Foresight,
+    /// Parts and terrain chunks selected for the camera's view alone.
+    in_view: FxHashSet<Ref>,
+    terrain_in_view: FxHashSet<CellKey>,
     requests: Vec<ActiveRequest>,
     request_holds: FxHashMap<CellKey, RequestHold>,
     terrain: Option<Voxels>,
@@ -356,6 +363,11 @@ impl Streaming {
             low_memory: false,
             guest_low_memory: false,
             guest_pressure_pending: false,
+            sight: Sight::default(),
+            sight_dirty: false,
+            foresight: Foresight::default(),
+            in_view: FxHashSet::default(),
+            terrain_in_view: FxHashSet::default(),
             requests: Vec::new(),
             request_holds: FxHashMap::default(),
             terrain: None,
@@ -841,6 +853,46 @@ impl Streaming {
         }));
     }
 
+    pub fn set_view(&mut self, view: Option<View>) {
+        self.sight.view = view.filter(View::valid);
+    }
+
+    /// Takes the view of a client in this process, when its player streams by it.
+    pub fn look_through(&mut self, server: &Document, client: &Document, size: [f32; 2], range: f32) {
+        let on = matches!(enum_property(server, self.player, "FrustumStreaming"), 1 | 3);
+        self.set_view(on.then(|| View::of(client, size, range)).flatten());
+    }
+
+    /// What the camera sees beyond `next`. A client low on memory keeps what
+    /// it has in view and takes nothing new (estimate).
+    fn look(&mut self, target: f32, next: &mut FxHashMap<Ref, f32>) {
+        self.in_view.clear();
+        let Some(view) = self.sight.active() else { return };
+        let mut take = |r: Ref, order: f32, in_view: &mut FxHashSet<Ref>| {
+            let known = next.contains_key(&r) && !in_view.contains(&r);
+            if known || (self.low_memory && !self.selected.contains_key(&r)) {
+                return;
+            }
+            in_view.insert(r);
+            let after = target + CELL * (1.0 + order);
+            insert_nearer(next, r, after * after);
+        };
+        for (key, bucket) in &self.cells {
+            let center = Vec3::from_array(key.map(|v| v as f32 * CELL + CELL * 0.5));
+            if let Some(order) = view.order(center, Vec3::splat(CELL * 0.5)) {
+                for &r in bucket {
+                    take(r, order, &mut self.in_view);
+                }
+            }
+        }
+        for &r in &self.large {
+            let b = self.parts[&r];
+            if let Some(order) = view.order(b.center, b.half) {
+                take(r, order, &mut self.in_view);
+            }
+        }
+    }
+
     pub fn set_guest_pressure(&mut self, low: bool) {
         self.guest_low_memory = low;
         // A warning and its recovery can arrive in the same receive batch.
@@ -953,6 +1005,24 @@ impl Streaming {
         self.focus = position;
         let changed_character = self.character != character;
         self.character = character;
+        if changed_character {
+            self.foresight.restart();
+        }
+        let left = self.foresight.follow(position, time);
+        let reach = radius(d, self.workspace, "StreamingTargetRadius", 1024.0)
+            .max(radius(d, self.workspace, "StreamingMinRadius", 64.0));
+        let mode = enum_property(d, self.player, "FrustumStreaming");
+        let looked = self.sight.update(mode, time, position, self.foresight.velocity, reach);
+        let ahead = enum_property(d, self.workspace, "PredictiveStreamingMode") == 1 && !self.low_memory;
+        let guessed = {
+            let (extra, holds) = (&self.extra_foci, &self.request_holds);
+            let taken = |p: Vec3| {
+                let at = cell(p);
+                region == Some(at) || holds.contains_key(&at) || extra.values().flatten().any(|&c| c == at)
+            };
+            self.foresight.update(d, ahead, self.player, character, left, position, reach, time, taken)
+        };
+        self.sight_dirty |= looked;
         let joining = !self.joined && self.player.is_some() && time > 0.0;
         self.joined |= joining;
         if (position.is_some() || !self.extra_foci.is_empty()) && self.target_at.is_none() {
@@ -993,12 +1063,13 @@ impl Streaming {
             || joining
             || new_phase
             || self.terrain_dirty
+            || guessed
             || request_changed;
         if !invalidated && !(moved && jumped) {
             if time < self.next_step {
                 return false;
             }
-            if !moved && !self.focus_dirty {
+            if !moved && !self.focus_dirty && !self.sight_dirty {
                 if self.outside_until.is_empty() && self.terrain_outside_until.is_empty() {
                     return false;
                 }
@@ -1019,6 +1090,7 @@ impl Streaming {
         self.next_step = time + INTERVAL;
         self.evaluated_cell = region;
         self.focus_dirty = false;
+        self.sight_dirty = false;
         let min = radius(d, self.workspace, "StreamingMinRadius", 64.0);
         let target = if target_started && !self.low_memory {
             radius(d, self.workspace, "StreamingTargetRadius", 1024.0).max(min)
@@ -1037,6 +1109,11 @@ impl Streaming {
         for &center in self.request_holds.keys() {
             self.nearby(center, min, &mut next);
         }
+        for guess in &self.foresight.guesses {
+            self.nearby(cell(guess.at), mech::STREAM_GUESS_RADIUS, &mut next);
+        }
+        let was_in_view = self.in_view.clone();
+        self.look(target, &mut next);
         for members in &self.assemblies {
             let nearest = members
                 .iter()
@@ -1066,6 +1143,8 @@ impl Streaming {
                 });
             let grace = if from_removed_focus {
                 FOCUS_REMOVAL_GRACE
+            } else if was_in_view.contains(&r) {
+                mech::STREAM_VIEW_LINGER
             } else {
                 STREAM_OUT_GRACE
             };
@@ -1112,6 +1191,7 @@ impl Streaming {
             return;
         };
         let old = &self.terrain_loaded;
+        let mut in_view = FxHashSet::default();
         let mut next: FxHashSet<_> = terrain
             .chunk_keys()
             .filter(|&key| {
@@ -1128,6 +1208,14 @@ impl Streaming {
                         .request_holds
                         .keys()
                         .any(|&center| bounds.region_distance(center) <= min)
+                    || self
+                        .foresight
+                        .guesses
+                        .iter()
+                        .any(|g| bounds.region_distance(cell(g.at)) <= mech::STREAM_GUESS_RADIUS)
+                    || (self.sight.active().is_some_and(|v| v.order(bounds.center, bounds.half).is_some())
+                        && (!self.low_memory || old.contains(&key))
+                        && in_view.insert(key))
             })
             .collect();
         self.terrain_outside_until
@@ -1147,6 +1235,8 @@ impl Streaming {
             };
             let grace = if from_removed_focus {
                 FOCUS_REMOVAL_GRACE
+            } else if self.terrain_in_view.contains(&key) {
+                mech::STREAM_VIEW_LINGER
             } else {
                 STREAM_OUT_GRACE
             };
@@ -1157,6 +1247,7 @@ impl Streaming {
                 self.terrain_outside_until.remove(&key);
             }
         }
+        self.terrain_in_view = in_view;
         if dirty || *old != next {
             let _scope = roblox_editor_core::bench::scope("rep_stream_terrain");
             // Only the chunks streaming in or out change, unless the
@@ -1631,6 +1722,180 @@ mod tests {
         state.focus_dirty = true;
         state.step(&doc, 2.0, Vec::new(), &Default::default(), None, None);
         assert!(state.allowed(target));
+    }
+
+    /// A place with parts at these points, streaming at radii 64 and 256,
+    /// and a player whose character stands at the origin.
+    fn sight_place(points: &[Vec3], stream_out: u32) -> (Document, Streaming, Vec<Ref>, Ref, Ref) {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let part = |p: Vec3| {
+            let at = CFrame::new(Vector3::new(p.x, p.y, p.z), CFrame::identity().orientation);
+            InstanceBuilder::new("Part").with_property("CFrame", at).with_property("Size", Vector3::new(4.0, 4.0, 4.0))
+        };
+        let parts = points.iter().map(|&p| doc.dom.insert(ws, part(p))).collect();
+        let character = doc.dom.insert(ws, InstanceBuilder::new("Model"));
+        let root = doc.dom.insert(character, part(Vec3::ZERO).with_name("HumanoidRootPart"));
+        let human = doc.dom.insert(character, InstanceBuilder::new("Humanoid").with_property("Health", 100.0f32));
+        let players = doc.dom.root_ref();
+        let player = doc.dom.insert(players, InstanceBuilder::new("Player").with_property("Character", character));
+        let props = &mut doc.dom.get_by_ref_mut(ws).unwrap().properties;
+        props.insert(ustr("StreamingMinRadius"), Variant::Int32(64));
+        props.insert(ustr("StreamingTargetRadius"), Variant::Int32(256));
+        props.insert(ustr("StreamOutBehavior"), Variant::Enum(Enum::from_u32(stream_out)));
+        let mut state = Streaming::new(&doc);
+        state.player = player;
+        state.memory_check_at = f64::INFINITY;
+        (doc, state, parts, root, human)
+    }
+
+    fn put(doc: &mut Document, state: &mut Streaming, r: Ref, name: &str, value: impl Into<Variant>) {
+        doc.dom.get_by_ref_mut(r).unwrap().properties.insert(ustr(name), value.into());
+        state.focus_dirty = true;
+    }
+
+    fn go(doc: &Document, state: &mut Streaming, time: f64) {
+        state.step(doc, time, Vec::new(), &Default::default(), None, None);
+    }
+
+    fn facing(look: Vec3) -> View {
+        View { eye: [0.0; 3], look: look.to_array(), up: [0.0, 1.0, 0.0], tan: [1.2, 0.7], range: 100_000.0 }
+    }
+
+    #[test]
+    fn a_player_streams_the_view_of_their_camera() {
+        let points = [Vec3::X * 5000.0, Vec3::X * -5000.0, Vec3::X * 100.0, Vec3::X * 101_000.0];
+        for (mode, seen) in [(0, false), (1, true), (2, false), (3, false)] {
+            let (mut doc, mut state, parts, _, _) = sight_place(&points, 2);
+            let player = state.player;
+            put(&mut doc, &mut state, player, "FrustumStreaming", Enum::from_u32(mode));
+            state.set_view(Some(facing(Vec3::X)));
+            for i in 0..20 {
+                go(&doc, &mut state, 1.0 + i as f64 * 0.25);
+            }
+            assert_eq!(parts.iter().map(|&r| state.allowed(r)).collect::<Vec<_>>(), [seen, false, true, false], "mode {mode}");
+            if mode != 1 {
+                continue;
+            }
+            // Turned round: the old view lingers for 1.5 seconds.
+            state.set_view(Some(facing(-Vec3::X)));
+            go(&doc, &mut state, 10.0);
+            assert!(state.allowed(parts[0]) && state.allowed(parts[1]));
+            go(&doc, &mut state, 11.4);
+            assert!(state.allowed(parts[0]));
+            go(&doc, &mut state, 11.6);
+            assert!(!state.allowed(parts[0]) && state.allowed(parts[1]) && state.allowed(parts[2]));
+            // A draw distance within the target radius turns it off.
+            state.set_view(Some(View { range: 200.0, ..facing(-Vec3::X) }));
+            go(&doc, &mut state, 12.0);
+            go(&doc, &mut state, 13.6);
+            assert!(!state.allowed(parts[1]));
+        }
+    }
+
+    #[test]
+    fn a_view_left_behind_stays_until_memory_runs_low() {
+        let (mut doc, mut state, parts, _, _) = sight_place(&[Vec3::X * 5000.0, Vec3::X * -5000.0], 0);
+        let player = state.player;
+        put(&mut doc, &mut state, player, "FrustumStreaming", Enum::from_u32(1));
+        state.set_view(Some(facing(Vec3::X)));
+        go(&doc, &mut state, 1.0);
+        go(&doc, &mut state, 2.0);
+        state.set_view(Some(facing(-Vec3::X)));
+        go(&doc, &mut state, 3.0);
+        go(&doc, &mut state, 30.0);
+        assert!(state.allowed(parts[0]) && state.allowed(parts[1]));
+        state.set_guest_pressure(true);
+        go(&doc, &mut state, 31.0);
+        go(&doc, &mut state, 32.0);
+        assert!(!state.allowed(parts[0]) && state.allowed(parts[1]));
+    }
+
+    #[test]
+    fn automatic_view_streaming_starts_for_a_zoom_a_far_camera_and_a_fast_drive() {
+        let zoom = View { tan: [0.2, 0.1], ..facing(Vec3::X) };
+        let away = View { eye: [0.0, 600.0, 0.0], ..facing(Vec3::X) };
+        for (view, speed) in [(zoom, 0.0), (away, 0.0), (facing(Vec3::X), 120.0)] {
+            let (mut doc, mut state, parts, root, _) = sight_place(&[Vec3::X * 5000.0], 2);
+            let player = state.player;
+            put(&mut doc, &mut state, player, "FrustumStreaming", Enum::from_u32(3));
+            state.set_view(Some(view));
+            for i in 0..=8 {
+                let t = i as f64 * 0.25;
+                let at = CFrame::new(Vector3::new(speed * t as f32, 0.0, 0.0), CFrame::identity().orientation);
+                put(&mut doc, &mut state, root, "CFrame", at);
+                go(&doc, &mut state, 1.0 + t);
+                assert!(i > 1 || !state.allowed(parts[0]), "starts after a delay");
+            }
+            assert!(state.allowed(parts[0]), "{view:?} at {speed}");
+        }
+    }
+
+    #[test]
+    fn the_middle_of_a_view_comes_first_at_its_whole_depth() {
+        let view = facing(Vec3::X);
+        let at = |p| view.order(p, Vec3::splat(32.0));
+        let (near, far, side) = (at(Vec3::X * 500.0), at(Vec3::X * 90_000.0), at(Vec3::new(500.0, 0.0, 400.0)));
+        assert!(near < far && far < side && near.is_some(), "{near:?} {far:?} {side:?}");
+        assert_eq!(at(Vec3::new(500.0, 0.0, 900.0)), None);
+        assert_eq!(at(Vec3::X * -100.0), None);
+        assert!(!View { look: [f32::NAN, 0.0, 0.0], ..view }.valid() && view.valid());
+    }
+
+    #[test]
+    fn predictions_hold_spawns_after_a_death_and_a_place_just_left() {
+        for on in [false, true] {
+            let (home, spawn) = (Vec3::X * 20.0, Vec3::Z * 5000.0);
+            let (mut doc, mut state, parts, root, human) = sight_place(&[home, spawn], 2);
+            let ws = doc.workspace().unwrap();
+            put(&mut doc, &mut state, ws, "PredictiveStreamingMode", Enum::from_u32(on as u32));
+            let cf = CFrame::new(Vector3::new(0.0, 0.0, 5000.0), CFrame::identity().orientation);
+            doc.dom.insert(ws, InstanceBuilder::new("SpawnLocation").with_property("CFrame", cf));
+            go(&doc, &mut state, 1.0);
+            go(&doc, &mut state, 2.0);
+            assert!(state.allowed(parts[0]) && !state.allowed(parts[1]));
+            put(&mut doc, &mut state, human, "Health", 0.0f32);
+            go(&doc, &mut state, 3.0);
+            assert_eq!(state.allowed(parts[1]), on);
+            // The guess ends after 10 seconds, its content 5 later.
+            for i in 0..18 {
+                go(&doc, &mut state, 4.0 + i as f64);
+            }
+            assert!(!state.allowed(parts[1]));
+            let away = CFrame::new(Vector3::new(-9000.0, 0.0, 0.0), CFrame::identity().orientation);
+            put(&mut doc, &mut state, root, "CFrame", away);
+            go(&doc, &mut state, 22.0);
+            go(&doc, &mut state, 28.0);
+            assert_eq!(state.allowed(parts[0]), on, "the place left stays past the usual 5 seconds");
+            for i in 0..12 {
+                go(&doc, &mut state, 29.0 + i as f64);
+            }
+            assert!(!state.allowed(parts[0]));
+        }
+    }
+
+    #[test]
+    fn predictions_leave_places_with_a_focus_of_their_own_and_low_memory_alone() {
+        let (mut doc, mut state, _, _, human) = sight_place(&[Vec3::ZERO], 2);
+        let ws = doc.workspace().unwrap();
+        put(&mut doc, &mut state, ws, "PredictiveStreamingMode", Enum::from_u32(1));
+        let cf = CFrame::new(Vector3::new(0.0, 0.0, 5000.0), CFrame::identity().orientation);
+        let spawn = doc.dom.insert(ws, InstanceBuilder::new("SpawnLocation").with_property("CFrame", cf));
+        go(&doc, &mut state, 1.0);
+        state.topology_dirty = true;
+        state.extra_foci.insert(spawn, None);
+        go(&doc, &mut state, 1.5);
+        put(&mut doc, &mut state, human, "Health", 0.0f32);
+        go(&doc, &mut state, 2.0);
+        assert!(state.foresight.guesses.is_empty());
+        state.extra_foci.clear();
+        put(&mut doc, &mut state, human, "Health", 100.0f32);
+        go(&doc, &mut state, 3.0);
+        state.set_guest_pressure(true);
+        put(&mut doc, &mut state, human, "Health", 0.0f32);
+        go(&doc, &mut state, 4.0);
+        go(&doc, &mut state, 5.0);
+        assert!(state.foresight.guesses.is_empty());
     }
 
     #[test]

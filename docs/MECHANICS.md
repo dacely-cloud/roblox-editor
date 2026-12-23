@@ -13,6 +13,8 @@ The fork requests 120 Hz at twice default gravity and 240 Hz at four times defau
 | Player network ping | Sample transport statistics every 0.5 seconds on the periodic path. | Studio 0.750 |
 | Streaming radii | Clamp the effective minimum to 64 through 2,097,088 studs. Clamp the target between the effective minimum and the same upper bound. | Studio 0.750 Workspace validators |
 | Streaming focus | PauseOutsideLoadedArea uses the rigid assembly's transformed local box center and half diagonal on all three axes. Studio clamps each occupied coordinate to ±1,000,000 studs before converting to 64-stud regions. | Studio 0.750 |
+| Frustum streaming | Player.FrustumStreaming adds the camera's view to the primary cube and the replication foci, up to the client's draw distance or 100,000 studs; off when that is within the target radius; what leaves the view stays 1.5 s (Opportunistic) or until memory runs low, and in low memory only what is in view already stays. Estimates: a new selection after the camera moved 16 studs or turned 2°, at most every 0.1 s; the middle of the view first in rings of 4° at their whole depth; Automatic below a 40° field of view, above 60 studs/s within 32° of the look, or with the camera 256 studs from the focus, each for 0.5 s | [Frustum Streaming](https://create.roblox.com/docs/workspace/streaming/frustum); `stream_sight.rs` |
+| Predictive streaming | Workspace.PredictiveStreamingMode Enabled adds temporary foci at the spawns a player who died may get, at the place a CFrame took them away from, and ahead of a fast one; none in low memory or where a focus or a request is. Estimates: radius 64 studs, 10 s; moved by a CFrame = 128 studs or more at over 1,000 studs/s; ahead = one radius past the target radius, above 60 studs/s | [Predictive streaming](https://create.roblox.com/docs/workspace/streaming#predictive-streaming); `stream_sight.rs` |
 | Editable assets | Blank image sides can reach 1024 pixels in an experience and 2048 in Edit. Clients reserve four bytes per pixel, 10 MiB per resizable mesh and 1024 bytes per fixed triangle. The revised cost switch uses 10,480,000 bytes and 524 bytes. The compiled budget is 25 MiB through 3072 MiB of RAM and 50 MiB above. | Studio 0.750 AssetService and EditableService |
 | WrapTextureTransfer UV matching | Match cage UVs at squared distance below 2⁻²⁰. | Studio 0.750 |
 | WrapTextureTransfer UV bounds | Snap UV tile edges within 10⁻⁶ of an integer before rescaling. | Studio 0.750 |
@@ -111,6 +113,24 @@ The fork requests 120 Hz at twice default gravity and 240 Hz at four times defau
 | A guest's character against what its host steps | the host moves its copy as the guest drives it for one step, at most `PUSH_REACH` 0.5 studs, then puts it where the guest said; blocked, the drive turns towards the loose bodies it touches (`Physics::push_humanoid`) | estimate: matches the pushes of the one-process loop, not measured in Studio |
 | Replication apply budget | each frame applies replicated changes for an allowance, the rest waits for the next frame in order (a remote call waits for the changes sent before it): healthy, max(15 % of the frame-time average, 1.6 ms) with frames counted up to 48 ms and each new frame weighted 0.05; catch-up, min(min(waiting, 5) × max(steps, 1), 10) × 1/120 s (at most 83 ms), steps accruing at 60 a second, at most 5 a frame and 15 kept. A step is unhealthy when data is left waiting or it ran 0.5 ms over; after one, healthy turns to catch-up when the oldest waiting data is over 100 ms old or unhealthy steps have taken more than 300 ms a second (a 0.3 s bucket draining over 2 s); after a healthy step, catch-up ends once healthy steps fill a 0.75 s bucket draining over 2 s. A budget starts in catch-up; a frame with nothing waiting is no step and its time joins the next (`roblox_editor_core::apply_budget`, `mech::APPLY_*`, used by Play's replication) | matches Roblox's client packet budget [verified: matches Roblox], with its DFInt defaults: ClientPacketHealthyAllocationPercent 15, ClientPacketMinMicroseconds 1600, ClientPacketMaxFrameMicroseconds 48000, ClientPacketExcessMicroseconds 500, ClientPacketMaxDelayMs 100, ClientPacketHealthyMsPerSecondLimit 300, ClientPacketUnhealthyContEscMsPerSecond 750, MaxProcessPacketsStepsPerCyclic 5, MaxProcessPacketsStepsAccumulated 15, MaxProcessPacketsJobScaling 10 |
 
+### Input actions, haptics, prompts and drags
+
+| Mechanic | Value | Basis |
+|---|---|---|
+| InputContexts of one Priority, actions of one context | in the order they were made | estimated |
+| Bool action on a whole stick | how far it is pushed, against PressedThreshold | estimated |
+| Modifiers | a binding without its modifiers held takes nothing, and letting one go ends it | estimated |
+| UIButton binding under a context that sinks | sinks as a key does | estimated |
+| Built-in haptic effects | how long each plays is Studio's (35 ms to 0.8 s); its intensities are estimated from the enum's descriptions | Studio 0.746; estimated |
+| HapticEffect Position and Radius | full at Position, 1 − (distance / Radius)² | estimated |
+| Analog trigger rest (native) | 0.05 | estimated (the browser player's) |
+| ProximityPrompt indicators | the nearest MaxIndicatorsVisible within IndicatorShown's distance, as a dot | order and look estimated |
+| UIDragDetector with a selection | ButtonA or Return holds; the left stick (rest 0.2), D-pad or arrows move | estimated; speeds are the properties' |
+| DragDetector RotateTrackball past the ball's rim | the turn about the view × TrackballRollFactor, and rolling out by (distance past the rim / radius) × TrackballRadialPullFactor | parts from the reference page, amounts estimated |
+| A detector somebody drags | takes no second player | estimated |
+| ToolPunchThroughDistance | from the character's root to the nearest point of the canvas | estimated |
+| AirTurbulenceIntensity | three waves an axis, a root mean square of 0.3 × intensity × wind speed; without wind up to 20 studs/s, growing as e^(4 × intensity). AtmosphereSensor reads the steady wind alone | shape from the property's page (linear in the wind; exponential without), numbers estimated |
+
 ## Server Authority
 
 Workspace.AuthorityMode Server (crates/roblox-editor-core/src/authority.rs). Studio
@@ -187,6 +207,23 @@ by sweeping the near plane out from the character, ignoring water and
 noncollidable parts, trusses and parts with at least 25% local transparency.
 The 32 cast limit per frame is an estimated work bound. Zoom beyond the
 shapecast limit uses a centre ray. The fallback does not predict movement.
+
+### Avatar rules
+
+Humanoid:ApplyAvatarRulesAsync, Player:LoadCharacterWithAvatarRulesAsync,
+HumanoidDescription.UseAvatarSettings and the place's Avatar Settings at a
+spawn (`avatar_place_rules.luau`). From Roblox's reference pages of the rule
+classes and DevForum 5022403.
+
+| Rule | What Play does | Basis |
+|---|---|---|
+| Order | asset overrides, the build's ranges, then one scale for the whole body to CustomWorldHeight; accessories and clothing; collision | reference pages; 5.5 studs = height scale 1.0078301 (Studio 0.746) |
+| Single collider | CollisionPart, with its top at the body's; one taller than the body stands on the floor. Body parts carry no mass and never collide, whatever a script sets, while EvaluateStateMachine is true. Taking its weld away kills | DevForum 5022403 |
+| HumanoidRootPart under a single collider | X, 2/3 of Y and Z of SingleColliderSize; HipHeight moves so that the character stands where it stood | estimated |
+| HitboxPart | stands on the floor; goes before the handlers of Died | place estimated |
+| Accessory beyond LimitBounds | measured as its box against the body's, in percent of the body's size on each axis; Scale shrinks it about its attachment, or removes it below 5 % | estimated |
+| Clothing beyond LimitBounds | hidden (Transparency 1) | estimated |
+| Overrides of a place saved with 0 in every one | not overridden | estimated |
 
 ## Player controller (Roblox's default scripts, Play)
 

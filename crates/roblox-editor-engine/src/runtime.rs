@@ -390,6 +390,8 @@ side {
     pub outbox: Vec<RemoteMsg>,
     pub play_peer: Option<Box<PlayPeer>>,
     pub guest_writes: Option<Box<GuestWrites>>,
+    /// How far this client draws at its graphics quality (stream_sight.rs).
+    pub draw_range: f32,
     /// Solver subscriptions also work in Server Authority, where body
     /// writes from a guest must stay disabled.
     pub guest_touch_interest: Option<Vec<Ref>>,
@@ -2277,6 +2279,7 @@ impl World {
             outbox: Vec::new(),
             play_peer: None,
             guest_writes: None,
+            draw_range: roblox_editor_core::mech::STREAM_VIEW_RANGE,
             guest_touch_interest: None,
             unreliable_rate: remote_xfer::UnreliableRateTracker::default(),
             time: 0.0,
