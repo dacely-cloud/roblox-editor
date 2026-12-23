@@ -598,7 +598,6 @@ pub const THROTTLED_MAX_PHYSICS_STEPS: usize = 4;
 pub const PHYSICS_CARRY_MAX_STEPS: f32 = 3.99999;
 pub const PHYSICS_LENGTH_UNIT: f32 = 5.0; // rapier length scale in studs (sleep thresholds, contact tolerances) (estimated)
 pub const MAX_FRAME_DT: f32 = 1.0 / 15.0; // Play's game step per frame at most (Studio 0.746: PreAnimation dt and DistributedGameTime stop at 0.0667 s however long the frame; waits keep wall time)
-pub const PLAY_STEP_WAIT_MS: f32 = 1000.0 / 15.0; // each display frame waits at most this long for the gameplay step in flight before it shows the last frame again: a Roblox frame draws the state its own DataModel step left; the bound is one MAX_FRAME_DT (estimated: a step this slow is a hitch either way)
 // Wayland frame pacing (src/present_pacing.rs, native_loop.rs): with the
 // compositor's presentation clock, a frame may begin before the one before it
 // is shown, and each refresh starts one frame timed to be ready this far into

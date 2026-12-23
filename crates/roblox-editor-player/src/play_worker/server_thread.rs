@@ -227,15 +227,21 @@ mod tests {
         game.phys.ingest_events(&[key]);
         let from = root(&game).unwrap();
         let (mut last, mut moved, mut still) = (from, Instant::now(), Duration::ZERO);
+        // The character steps with the frames drawn, however few a loaded computer
+        // draws; held by the server, it would get about one a second.
         let walk = Instant::now();
-        while walk.elapsed() < Duration::from_secs(3) {
+        let mut frames = 0;
+        while walk.elapsed() < Duration::from_secs(3) || frames < 60 {
+            assert!(walk.elapsed() < Duration::from_secs(20), "drew {frames} frames");
             let at = frame(&mut game).unwrap();
+            frames += 1;
             if at.distance(last) > 0.01 {
                 still = still.max(moved.elapsed());
                 (last, moved) = (at, Instant::now());
             }
         }
-        assert!(last.distance(from) > 15.0, "walked {}", last.distance(from));
+        let due = frames as f32 * STEP as f32 * 16.0;
+        assert!(last.distance(from) > 0.8 * due, "walked {} of {due}", last.distance(from));
         assert!(still < Duration::from_millis(700), "stood still for {still:?}");
         // A window that draws nothing: the server's publications do not pile up.
         let time = game.play.as_ref().unwrap().time;

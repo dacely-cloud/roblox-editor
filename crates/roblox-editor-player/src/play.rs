@@ -8035,6 +8035,8 @@ impl Game {
         // Roblox steps the game by at most 1/15 s a frame: slower frames slow
         // time(), physics and animations, while waits keep wall time (World::realtime).
         let realtime = self.fixed_dt.is_none();
+        // Studio 0.746: a long frame steps the game by 1/15 s, on client and server;
+        // only waits keep the wall time (see MAX_FRAME_DT).
         let elapsed = dt;
         let dt = elapsed.clamp(0.0, roblox_editor_core::mech::MAX_FRAME_DT);
         if realtime && elapsed > dt {
