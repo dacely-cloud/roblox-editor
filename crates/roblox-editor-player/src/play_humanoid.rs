@@ -1794,21 +1794,19 @@ impl Game {
         let mut joints: Vec<(Ref, bool)> = Vec::new();
         for i in cd.dom.descendants_of(cm) {
             let r = i.referent();
-            if doc::is_a(&i.class, "BasePart") {
-                if !s.map.c2s.contains_key(&r) && client_parts.insert(r) {
-                    client_parts_order.push(r);
-                }
-            } else if matches!(i.class.as_str(), "Weld" | "Snap" | "ManualWeld" | "Motor6D") {
-                if !matches!(cd.prop(r, "Enabled"), Some(Variant::Bool(false))) {
-                    joints.push((r, false));
-                }
-            } else if i.class.as_str() == "WeldConstraint" {
-                if !matches!(cd.prop(r, "Enabled"), Some(Variant::Bool(false))) {
-                    joints.push((r, true));
-                }
+            match i.class.as_str() {
+                "Weld" | "Snap" | "ManualWeld" | "Motor6D" => joints.push((r, false)),
+                "WeldConstraint" => joints.push((r, true)),
+                // (its class last: nearly every part is the server's too)
+                class if !s.map.c2s.contains_key(&r) && doc::is_a(class, "BasePart") && client_parts.insert(r) => client_parts_order.push(r),
+                _ => {}
             }
         }
-        if client_parts.is_empty() || joints.is_empty() {
+        if client_parts.is_empty() {
+            return Vec::new();
+        }
+        joints.retain(|&(r, _)| !matches!(cd.prop(r, "Enabled"), Some(Variant::Bool(false))));
+        if joints.is_empty() {
             return Vec::new();
         }
         let ident = Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY };
