@@ -252,11 +252,15 @@ pub fn content_value(lua: &Lua, c: &Content) -> mlua::Result<Value> {
     Ok(Value::UserData(ud))
 }
 
-/// Puts the `Content` global in place (over library.luau's string version)
-/// and tells core where the store is (the document and the caches read it
-/// through `editable_source`).
-pub fn install(lua: &Lua) -> mlua::Result<()> {
+/// Tells core where the store is: the document and the caches read it
+/// through `editable_source`.
+pub fn serve() {
     roblox_editor_core::editable_source::install(&INSTALLED);
+}
+
+/// Puts the `Content` global in place (over library.luau's string version).
+pub fn install(lua: &Lua) -> mlua::Result<()> {
+    serve();
     let t = lua.create_table()?;
     t.set("none", LContent(Content::none()))?;
     t.set(
@@ -1671,6 +1675,8 @@ struct LiveSet {
     released: Vec<String>,
     /// Part → the live id it is drawn with.
     user_of: HashMap<Ref, String>,
+    /// Ids whose new bytes came from another memory (`put_mesh`).
+    replaced: Vec<String>,
 }
 
 static LIVE: Mutex<Option<LiveSet>> = Mutex::new(None);
@@ -1963,6 +1969,12 @@ pub fn sync_live() -> Vec<(String, LivePatch)> {
         live(|l| (l.changed.drain().collect(), std::mem::take(&mut l.dying), std::mem::take(&mut l.released)));
     let mut out: Vec<(String, LivePatch)> =
         released.into_iter().map(|id| (id, LivePatch::Rebuild { users: Vec::new(), skinned: false })).collect();
+    live(|l| {
+        for id in std::mem::take(&mut l.replaced) {
+            let users = l.by_id.get(&id).map(|x| x.users.iter().copied().collect()).unwrap_or_default();
+            out.push((id, LivePatch::Rebuild { users, skinned: true }));
+        }
+    });
     for em in changed {
         let Some(m) = with(|s| s.meshes.get(&em).cloned()).or_else(|| dying.get(&em).cloned()) else { continue };
         let mut g = lock(&m);
@@ -2048,6 +2060,111 @@ pub fn sync_live() -> Vec<(String, LivePatch)> {
         drop_live(em, &lock(&m));
     }
     out
+}
+
+/// `sync_live` for a side whose renderer has a memory of its own: each edited
+/// mesh's bytes are registered again under its live ids, and `link` sends them.
+pub fn publish_meshes() {
+    let (changed, dying): (Vec<Ref>, HashMap<Ref, SharedMesh>) =
+        live(|l| (l.changed.drain().collect(), std::mem::take(&mut l.dying)));
+    for em in changed {
+        let Some(m) = with(|s| s.meshes.get(&em).cloned()) else { continue };
+        let mut m = lock(&m);
+        if std::mem::take(&mut m.journal).is_empty() {
+            continue;
+        }
+        let ids: Vec<(String, Vec3)> = live(|l| {
+            *l.edits.entry(em).or_default() += 1;
+            let ids = l.of_em.get(&em).cloned().unwrap_or_default();
+            ids.into_iter()
+                .filter_map(|id| {
+                    let x = l.by_id.get_mut(&id)?;
+                    x.skinned = m.skinned();
+                    Some((id, (x.lo + x.hi) * 0.5))
+                })
+                .collect()
+        });
+        for (id, centre) in ids {
+            let (b, _, _) = m.to_mesh_bytes_about(Some(centre));
+            roblox_editor_core::assets::register_generated(&id, b);
+        }
+    }
+    for (em, m) in dying {
+        drop_live(em, &lock(&m));
+    }
+}
+
+/// A generated mesh from the scripts' memory, new or edited. Parts already
+/// drawn with it are redone (`sync_live`).
+pub fn put_mesh(id: &str, bytes: Arc<Vec<u8>>) {
+    roblox_editor_core::assets::register_generated(id, bytes);
+    if !id.starts_with(MESH_PREFIX) {
+        return;
+    }
+    live(|l| {
+        if l.by_id.contains_key(id) {
+            l.replaced.push(id.to_string());
+        } else {
+            // (drawn from its bytes, as a skinned one is: the mesh itself is not here)
+            l.by_id.insert(id.to_string(), Live {
+                em: Ref::none(), lo: Vec3::ZERO, hi: Vec3::ZERO, edits_at: 0, skinned: true,
+                copy: None, users: HashSet::new(), skin_ids: None, bytes_stale: false,
+            });
+        }
+    });
+}
+
+/// An EditableImage as another memory needs it; no pixels: it is gone.
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
+pub struct ImageUpdate {
+    object: Ref,
+    n: u64,
+    gen: u64,
+    size: [u32; 2],
+    pixels: Option<crate::gui::link::Blob>,
+}
+
+/// The images written since `sent` (object → generation) last saw them.
+pub fn take_images(sent: &mut HashMap<Ref, u64>) -> Vec<ImageUpdate> {
+    with(|s| {
+        let mut out = Vec::new();
+        sent.retain(|&object, _| {
+            let kept = s.images.contains_key(&object);
+            if !kept {
+                out.push(ImageUpdate { object, n: 0, gen: 0, size: [0; 2], pixels: None });
+            }
+            kept
+        });
+        for (&object, img) in &s.images {
+            if sent.insert(object, img.gen) != Some(img.gen) {
+                let pixels = Some(crate::gui::link::Blob(img.px.clone()));
+                out.push(ImageUpdate { object, n: img.n, gen: img.gen, size: [img.w, img.h], pixels });
+            }
+        }
+        out
+    })
+}
+
+/// Another memory's `take_images`. Returns the properties that show one that
+/// was here before: they draw again once marked.
+pub fn put_images(updates: Vec<ImageUpdate>) -> Vec<(Ref, rbx_dom_weak::Ustr)> {
+    if updates.is_empty() {
+        return Vec::new();
+    }
+    with(|s| {
+        let mut shown = Vec::new();
+        for ImageUpdate { object, n, gen, size: [w, h], pixels } in updates {
+            let old = s.images.remove(&object);
+            if let Some(old) = &old {
+                s.image_by_n.remove(&old.n);
+                shown.extend(old.users.iter().copied());
+            }
+            let Some(px) = pixels else { continue };
+            s.image_by_n.insert(n, object);
+            s.images.insert(object, Image { n, w, h, px: px.0, gen, users: old.map(|o| o.users).unwrap_or_default() });
+        }
+        shown
+    })
 }
 
 /// A destroyed EditableMesh: its parts keep drawing its last state

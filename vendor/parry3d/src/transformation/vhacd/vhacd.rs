@@ -17,6 +17,8 @@
 // > THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 use crate::math::{Int, Real, Vector, VectorExt, DIM};
+#[cfg(feature = "dim3")]
+use crate::transformation::convex_hull3::HullWorkspace;
 use crate::transformation::vhacd::VHACDParameters;
 use crate::transformation::voxelization::{VoxelSet, VoxelizedVolume};
 use alloc::sync::Arc;
@@ -529,6 +531,8 @@ impl VHACD {
         let mut i_best = -1;
         let mut min_total = Real::MAX;
 
+        #[cfg(feature = "dim3")]
+        let mut hull_workspace = HullWorkspace::default();
         let mut left_ch;
         let mut right_ch;
         let mut left_ch_pts = Vec::new();
@@ -561,8 +565,16 @@ impl VHACD {
                     &mut right_ch_pts,
                     &mut left_ch_pts,
                 );
-                right_ch = convex_hull(&right_ch_pts);
-                left_ch = convex_hull(&left_ch_pts);
+                right_ch = convex_hull(
+                    &right_ch_pts,
+                    #[cfg(feature = "dim3")]
+                    &mut hull_workspace,
+                );
+                left_ch = convex_hull(
+                    &left_ch_pts,
+                    #[cfg(feature = "dim3")]
+                    &mut hull_workspace,
+                );
             } else {
                 on_surface_voxels.clip(plane, &mut right_voxels, &mut left_voxels);
                 right_ch = right_voxels.compute_convex_hull(convex_hull_downsampling);
@@ -1191,9 +1203,12 @@ fn convex_hull(vertices: &[Vector]) -> Vec<Vector> {
 }
 
 #[cfg(feature = "dim3")]
-fn convex_hull(vertices: &[Vector]) -> (Vec<Vector>, Vec<[u32; DIM]>) {
+fn convex_hull(
+    vertices: &[Vector],
+    workspace: &mut HullWorkspace,
+) -> (Vec<Vector>, Vec<[u32; DIM]>) {
     if vertices.len() > 2 {
-        crate::transformation::convex_hull(vertices)
+        crate::transformation::convex_hull3::try_convex_hull_with(vertices, workspace).unwrap()
     } else {
         (Vec::new(), Vec::new())
     }

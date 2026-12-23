@@ -641,16 +641,18 @@ impl HarnessAction {
     /// stick early, then keeps the contact at its destination for the remaining time.
     pub fn parse_touch(s: &str, id: u64) -> Option<Vec<(f32, HarnessAction)>> {
         use egui::TouchPhase::{Start, Move, End};
-        let number = |s: &str| s.trim().parse::<f32>().ok().filter(|x| x.is_finite() && *x >= 0.0);
+        let number = |s: &str| s.trim().parse::<f32>().ok().filter(|x| x.is_finite());
+        let seconds = |s: &str| number(s).filter(|x| *x >= 0.0);
+        // The top bar lies above the GUI origin, at a negative Y.
         let xy = |s: &str| {
             let (x, y) = s.split_once(',')?;
             Some((number(x)?, number(y)?))
         };
         let (path, time) = s.split_once('@')?;
         let (at, hold) = if let Some((at, hold)) = time.split_once(':') {
-            (number(at)?, Some(number(hold)?))
+            (seconds(at)?, Some(seconds(hold)?))
         } else {
-            (number(time)?, None)
+            (seconds(time)?, None)
         };
         let (start, end) = match path.split_once('>') {
             Some((a, b)) => (xy(a)?, Some(xy(b)?)),

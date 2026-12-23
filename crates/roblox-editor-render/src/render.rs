@@ -2327,6 +2327,65 @@ mod cull_tests {
         assert_eq!((out[1].uv, out[2].uv), (verts[1].uv, verts[2].uv));
     }
 
+    /// A creature that stands still while its bones move casts its new shape:
+    /// its part is a static instance, so the pose alone must reach the shadow
+    /// maps.
+    #[test]
+    fn bones_moving_under_a_still_part_repose_its_shadow() {
+        let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((mut r, rs, block)) = setup() else {
+            eprintln!("no GPU adapter here: skipped");
+            return;
+        };
+        if !r.can_skin_gpu() {
+            eprintln!("no compute skinning here: skipped");
+            return;
+        }
+        let positions = vec![Vec3::ZERO, Vec3::new(0.5, 0.0, 0.0), Vec3::new(0.0, 0.5, 0.0)];
+        let base = crate::skin::Base {
+            normals: vec![Vec3::Z; 3],
+            uvs: positions.iter().map(|p| p.truncate()).collect(),
+            positions,
+            colors: Vec::new(),
+            extent: Vec3::ONE,
+            center: Vec3::ZERO,
+            skin: roblox_editor_core::mesh::Skin {
+                bones: Vec::new(),
+                corner_bones: vec![[0; 4]; 3],
+                corner_weights: vec![[1.0, 0.0, 0.0, 0.0]; 3],
+                corner_vertex: vec![0, 1, 2],
+                vertex_bones: Vec::new(),
+                vertex_weights: Vec::new(),
+            },
+            firsts: vec![0, 1, 2],
+            corner_unique: vec![0, 1, 2],
+            facs: None,
+            whole: true,
+        };
+        let pose = |r: &mut Renderer, slot: Option<u32>, y: f32| {
+            let palette = [Xform { pos: Vec3::new(0.0, y, 0.0), rot: glam::Mat3::IDENTITY }];
+            let req = crate::skin_gpu::Request { key: "still part", base: &base, palette: &palette, scale: Vec3::ONE, origin: Vec3::ZERO };
+            r.skin_mesh(&rs.device, &rs.queue, slot, &req)
+        };
+        let slot = pose(&mut r, None, 0.0);
+        let at = Vec3::new(0.0, 0.0, -20.0);
+        r.set_item(Ref::new(), vec![PartDraw { custom_mesh: Some(slot), ..part(block, MeshKind::Block, at, Vec3::splat(4.0)) }]);
+        draw(&mut r, &rs, Vec3::ZERO, -Vec3::Z);
+        let t0 = std::time::Instant::now();
+        while !r.statics_settled() {
+            assert!(t0.elapsed().as_secs() < 20, "cells never settled");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            draw(&mut r, &rs, Vec3::ZERO, -Vec3::Z);
+        }
+        assert!(r.reposed_still_casters().is_empty(), "nothing moved");
+        assert_eq!(pose(&mut r, Some(slot), 1.0), slot);
+        let moved = r.reposed_still_casters();
+        assert_eq!(moved.len(), 1);
+        assert!((moved[0].0 - at).length() < 1.0, "{moved:?}");
+        draw(&mut r, &rs, Vec3::ZERO, -Vec3::Z);
+        assert!(r.reposed_still_casters().is_empty(), "drawn");
+    }
+
     /// A shot's statistics count the still parts drawn into the sun's
     /// cascades as shadow casters, on the frame that redraws the cascades
     /// and on the next, which reuses them.
@@ -7989,6 +8048,12 @@ impl Renderer {
         layer as i32
     }
 
+    /// A frame that draws no picture passed: the next one's share of material
+    /// uploads (MATERIAL_LAYERS_PER_FRAME) begins, as it does with a drawn one.
+    pub fn pass_frame(&mut self) {
+        self.material_uploads = 0;
+    }
+
     /// Preview paint scheduling must observe, never consume, an upload retry.
     pub fn material_deferred(&self) -> bool {
         self.material_deferred
@@ -9517,8 +9582,11 @@ impl Renderer {
             stats.rebuilds += self.update_static(device, queue, cam);
         }
         self.flush_static_writes(queue);
-        let dirty = std::mem::take(&mut self.st.caster_dirty);
+        let mut dirty = std::mem::take(&mut self.st.caster_dirty);
         self.sun_cache.invalidate(&dirty);
+        // (the sun cache leaves skinned meshes out; the lights' does not)
+        let reposed = self.reposed_still_casters();
+        dirty.extend_from_slice(&reposed);
 
         let blend_axis = transparent_axis(frame.cull_view_proj);
         let vp_rel = self.last_view_proj;
@@ -10128,7 +10196,8 @@ impl Renderer {
                     || !shadow_opaque.is_empty()
                     || !shadow_cutout.is_empty()
                     || !blend_cast_runs.is_empty()
-                    || !blend_cast_cutout_runs.is_empty(),
+                    || !blend_cast_cutout_runs.is_empty()
+                    || !reposed.is_empty(),
             )
         } else {
             if !preserve_shadow_cache {
@@ -10155,6 +10224,15 @@ impl Renderer {
                         sun_due[ci] = true;
                         self.sun.mark_drawn(ci, &frame.sun_cascades[ci], scene_gen);
                     }
+                }
+            }
+        }
+
+        if frame.shadows && frame.immediate_shadows && !reposed.is_empty() {
+            for ci in 1..crate::sun_shadow::CASCADES {
+                if !sun_due[ci] {
+                    sun_due[ci] = true;
+                    self.sun.mark_drawn(ci, &frame.sun_cascades[ci], scene_gen);
                 }
             }
         }
@@ -12854,6 +12932,29 @@ impl Renderer {
             self.skin.again(index);
         }
         true
+    }
+
+    /// The shadow casters that Bones reposed this frame while their part
+    /// stood still, as spheres. The part is a static instance, so nothing
+    /// else tells the shadow maps that its vertices moved. A bone can carry
+    /// vertices out of the part's box, hence the doubled radius.
+    fn reposed_still_casters(&self) -> Vec<(Vec3, f32)> {
+        let slots = self.skin.reposed();
+        if slots.is_empty() {
+            return Vec::new();
+        }
+        let slots: std::collections::HashSet<usize> = slots.iter().map(|s| *s as usize + BUILTIN_MESHES).collect();
+        self.st
+            .batches
+            .iter()
+            .filter(|b| matches!(b.pass, Pass::Opaque | Pass::Cutout) && slots.contains(&b.key.0))
+            .flat_map(|b| b.start as usize..(b.start + b.count) as usize)
+            .filter(|&i| self.st.raw[i].extra[1] as u32 & NO_SHADOW_BIT == 0)
+            .map(|i| {
+                let (centre, radius) = raw_sphere(&self.st.raw[i], self.st.radii[i]);
+                (centre, radius * 2.0)
+            })
+            .collect()
     }
 
     /// Whether GPU compute skinning is supported on this device.

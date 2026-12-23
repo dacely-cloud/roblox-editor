@@ -648,7 +648,8 @@ local function bind(self, kind, fname, fn, freq, priority)
 	if type(fn) ~= "function" then
 		fail(string.format("Unable to cast %s to Function", if fn == nil then "nil" elseif type(fn) == "number" then "double" else type(fn)))
 	end
-	local hz, fv = 30, 1
+	-- (Hz60 unless asked: the API dump of Studio 0.751; it was Hz30 in 0.749.)
+	local hz, fv = 60, 0
 	if freq ~= nil then
 		local v
 		if typeof(freq) == "EnumItem" then

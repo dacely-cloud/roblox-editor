@@ -3,6 +3,8 @@
 use super::*;
 use glam::{Mat3, Quat};
 use roblox_editor_core::{math::Xform, mech::SIM_HZ, time::Instant};
+#[cfg(target_arch = "wasm32")]
+use roblox_editor_engine::gui::link::{ScriptLink, ScriptNotes, ViewLink, ViewNotes};
 
 const STEP: f64 = 1.0 / SIM_HZ;
 
@@ -13,6 +15,8 @@ pub struct Simulation {
     /// The last input taken, and the last one the scripts have run with.
     taken: u32,
     applied: u32,
+    #[cfg(target_arch = "wasm32")]
+    link: ScriptLink,
 }
 
 impl Simulation {
@@ -25,6 +29,8 @@ impl Simulation {
             source: SnapshotSources::default(),
             taken: 0,
             applied: 0,
+            #[cfg(target_arch = "wasm32")]
+            link: ScriptLink::default(),
         }
     }
 
@@ -120,25 +126,23 @@ fn blend(a: Xform, b: Xform, alpha: f32) -> Xform {
     }
 }
 
-/// The two instances of a web playtest each have their own `gui::share()`, so
-/// what it holds about the focused TextBox travels with the frames.
+/// The two instances of a web playtest have a memory each: what the viewport
+/// and the scripts tell each other besides the document (`gui::link`) travels
+/// with the inputs and the frames.
 #[cfg(target_arch = "wasm32")]
 #[derive(serde::Serialize, serde::Deserialize)]
-struct Typing {
+struct Asked {
     input: Input,
     number: u32,
-    /// `GuiShare::focus_events`, for the scripts' Focused and FocusLost.
-    focus: Vec<(Ref, bool, bool, Option<(u8, f32, f32)>)>,
-    click: Option<(Ref, usize)>,
+    notes: ViewNotes,
 }
 
-/// The scripts' side: CaptureFocus, ReleaseFocus and the caret they set.
+/// The scripts' side.
 #[cfg(target_arch = "wasm32")]
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Answer {
     frame: Frame,
-    focus: Vec<Option<Ref>>,
-    caret: Vec<(Ref, Option<i32>, Option<i32>)>,
+    notes: ScriptNotes,
 }
 
 /// Text the player typed that the scripts have not published yet. The next
@@ -175,6 +179,9 @@ pub struct Playback {
     sent: u32,
     /// A teleport's new session keeps the Output, as Studio's does.
     teleported: bool,
+    /// None until the simulation's first frame.
+    #[cfg(target_arch = "wasm32")]
+    link: Option<ViewLink>,
 }
 
 impl Playback {
@@ -439,6 +446,7 @@ impl Simulation {
         self.keyboard = PlayKeyboard::unfocused();
         // The next playtest numbers its inputs from the start.
         (self.taken, self.applied) = (0, 0);
+        self.link = ScriptLink::start();
         crate::preview::start(&mut self.game, roblox_editor_core::doc::DocKind::Place);
         if !self.game.is_playing() {
             return Err("Could not start the simulation".into());
@@ -448,17 +456,8 @@ impl Simulation {
     }
 
     pub fn accept(&mut self, bytes: &[u8]) -> Result<(), String> {
-        let Typing { input, number, focus, click } = rmp_serde::from_slice(bytes).map_err(|e| e.to_string())?;
-        {
-            let mut share = roblox_editor_engine::gui::share();
-            for event in &focus {
-                share.focus = event.1.then_some(event.0);
-            }
-            share.focus_events.extend(focus);
-            if click.is_some() {
-                share.tb_focus_click = click;
-            }
-        }
+        let Asked { input, number, notes } = rmp_serde::from_slice(bytes).map_err(|e| e.to_string())?;
+        self.link.apply(notes);
         self.controls(input, number);
         Ok(())
     }
@@ -479,13 +478,7 @@ impl Simulation {
     fn publish(&mut self) -> Result<Vec<u8>, String> {
         let _scope = roblox_editor_core::bench::scope("encode");
         let frame = self.capture();
-        let mut share = roblox_editor_engine::gui::share();
-        let answer = Answer {
-            frame,
-            focus: std::mem::take(&mut share.focus_req),
-            caret: std::mem::take(&mut share.tb_script_sel),
-        };
-        drop(share);
+        let answer = Answer { frame, notes: self.link.take() };
         rmp_serde::to_vec(&answer).map_err(|e| e.to_string())
     }
 }
@@ -493,30 +486,22 @@ impl Simulation {
 #[cfg(target_arch = "wasm32")]
 impl Playback {
     pub fn apply(&mut self, game: &mut Game, bytes: &[u8]) -> Result<(), String> {
-        let Answer { frame, focus, caret } = rmp_serde::from_slice(bytes).map_err(|e| e.to_string())?;
-        {
-            let mut share = roblox_editor_engine::gui::share();
-            if let Some(last) = focus.last() {
-                share.focus = *last;
-            }
-            share.focus_req.extend(focus);
-            share.tb_script_sel.extend(caret);
-        }
+        let Answer { frame, notes } = rmp_serde::from_slice(bytes).map_err(|e| e.to_string())?;
+        // (before the frame: it can show content the notes bring)
+        let shown = self.link.get_or_insert_with(ViewLink::start).apply(notes);
         self.receive(game, frame, Instant::now());
+        for (r, key) in shown {
+            if game.doc.exists(r) {
+                game.doc.mark_prop(r, key);
+            }
+        }
         Ok(())
     }
 
     pub fn controls(&mut self, game: &mut Game) -> Result<Vec<u8>, String> {
         let input = self.input(game);
-        let mut share = roblox_editor_engine::gui::share();
-        let typing = Typing {
-            input,
-            number: self.sent,
-            focus: std::mem::take(&mut share.focus_events),
-            click: share.tb_focus_click.take(),
-        };
-        drop(share);
-        rmp_serde::to_vec(&typing).map_err(|e| e.to_string())
+        let notes = self.link.get_or_insert_with(ViewLink::start).take();
+        rmp_serde::to_vec(&Asked { input, number: self.sent, notes }).map_err(|e| e.to_string())
     }
 }
 

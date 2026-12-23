@@ -13,6 +13,7 @@ roblox-editor-core = { path = "../roblox-editor-core" }
 glam = { version = "0.30", features = ["bytemuck"] }
 rbx_dom_weak = "4"
 rustc-hash = "2"
+sha2 = "0.10"
 # The Studio solver port steps rapier's collision detection and its own
 # solver; `parallel` gives the rayon pool the world step and the joints fan
 # out on, `profiler` the per-stage timing the bench reads.

@@ -3205,6 +3205,10 @@ impl Game {
                 self.with_side(Side::Client, |rt, _, _| rt.warm_queries());
                 roblox_editor_core::load_trace::mark("play: client queries warmed");
                 self.setup_client_player(core_scripts);
+                // (a networked client says itself when it has loaded)
+                if self.client_world().is_some_and(|w| w.play_peer.is_none()) {
+                    self.player_connected();
+                }
                 if auto_loads {
                     let player = self.play.as_ref().map_or_else(Ref::none, |s| s.player);
                     let frames = if self.wait_for_unreachable_avatar(player) { mech::NO_WEB_JOIN_APPEARANCE_FRAMES } else { 6 };
@@ -3235,6 +3239,17 @@ impl Game {
             self.trim_play_memory();
             roblox_editor_core::heap::trim();
         }
+    }
+
+    /// The active client finished loading: the server sets its Player's
+    /// Presence to Connected (create.roblox.com, Player.Presence: Loading
+    /// when it joins, Connected once its device has loaded the place).
+    pub(super) fn player_connected(&mut self) {
+        let Some(player) = self.play.as_ref().map(|s| s.player).filter(|p| p.is_some()) else { return };
+        self.with_side(Side::Server, |rt, _, _| {
+            roblox_editor_engine::runtime::set_player_connected(rt, player);
+            rt.dispatch();
+        });
     }
 
     /// Late-joins a new client (`Player{K}`, `UserId -K`) into a running
@@ -10611,6 +10626,35 @@ mod client_start_order_tests {
             let world = side.as_ref().unwrap().world.as_ref().unwrap();
             assert_eq!(world.signal_mode, SignalMode::Deferred);
         }
+    }
+
+    /// Player.Presence: Loading when PlayerAdded fires, Connected once the
+    /// client has loaded, changed once, seen by the client too.
+    #[test]
+    fn a_player_becomes_connected_once_its_client_has_loaded() {
+        let mut game = Game::new(None);
+        game.fixed_dt = Some(1.0 / 60.0);
+        let service = game.doc.find_child(game.doc.dom.root_ref(), "ServerScriptService").unwrap();
+        game.doc.dom.insert(service, InstanceBuilder::new("Script").with_name("S").with_property("Source", r#"
+            _G.seen = {}
+            game:GetService("Players").PlayerAdded:Connect(function(p)
+                table.insert(_G.seen, p.Presence.Name)
+                p:GetPropertyChangedSignal("Presence"):Connect(function() table.insert(_G.seen, p.Presence.Name) end)
+            end)
+        "#));
+        game.start_play_joined();
+        let ctx = egui::Context::default();
+        for _ in 0..30 {
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        }
+        assert_eq!(
+            game.run_luau(Side::Server, "assert(table.concat(_G.seen, ',') == 'Loading,Connected', table.concat(_G.seen, ','))"),
+            None
+        );
+        assert_eq!(
+            game.run_luau(Side::Client, "local p = game:GetService('Players').LocalPlayer.Presence assert(p == Enum.PlayerPresence.Connected, tostring(p))"),
+            None
+        );
     }
 
     /// Studio's client connects once the server is running

@@ -4,8 +4,10 @@
 //! [`Spill`] every module's text goes to a file at once, so memory stays
 //! bounded whatever the game's size.
 
+mod encoded;
 mod spill;
 
+use encoded::{Encoded, Part};
 pub use spill::{write_place, Spill};
 use super::{base64_encode, block, number, stores, text, Block, LOADER_ATTRIBUTE, SCHEMA, SOUND_STORE, STORE};
 use rbx_dom_weak::{
@@ -246,10 +248,9 @@ fn child(dom: &mut WeakDom, parent: Ref, class: &str) -> Ref {
     found.unwrap_or_else(|| dom.insert(parent, InstanceBuilder::new(class).with_name(class)))
 }
 
-fn source_text(payload: &[u8]) -> Result<String, String> {
-    let level = if payload.len() > 16 * 1024 * 1024 { 15 } else { 19 };
-    let compressed = zstd::bulk::compress(payload, level).map_err(|e| e.to_string())?;
-    let encoded = base64_encode(&compressed);
+/// The Source of a module that holds a compressed payload.
+fn source_text(compressed: &[u8]) -> Result<String, String> {
+    let encoded = base64_encode(compressed);
     let mut source = String::with_capacity(encoded.len() + encoded.len() / PIECE * 4 + 16);
     source.push_str("return {");
     for (i, piece) in encoded.as_bytes().chunks(PIECE).enumerate() {
@@ -272,15 +273,15 @@ fn attributes(pairs: &[(&str, Variant)]) -> Attributes {
     a
 }
 
-fn module(name: &str, pairs: &[(&str, Variant)], payload: &[u8], spill: Option<&Spill>) -> Result<(InstanceBuilder, usize), String> {
-    let source = source_text(payload)?;
+fn module(name: &str, pairs: &[(&str, Variant)], part: &Part, spill: Option<&Spill>) -> Result<(InstanceBuilder, usize), String> {
+    let source = source_text(&part.compressed)?;
     let stored = source.len();
     let source = match spill {
         Some(spill) => spill.put(&source)?,
         None => source,
     };
     let mut pairs = pairs.to_vec();
-    pairs.push(("Bytes", Variant::Float64(payload.len() as f64)));
+    pairs.push(("Bytes", Variant::Float64(part.bytes as f64)));
     let builder = InstanceBuilder::new("ModuleScript")
         .with_name(name)
         .with_property("Source", Variant::String(source))
@@ -348,63 +349,29 @@ struct Loaded<'a> {
     sha256: String,
 }
 
-fn build_image(source: &Source, data: &Loaded, uses: Option<&Vec<Role>>, spill: Option<&Spill>) -> Result<Built, String> {
-    let decoded = image::load_from_memory(&data.bytes).map_err(|e| format!("image {}: {e}", source.id))?.to_rgba8();
-    let role = uses
-        .and_then(|roles| roles.iter().copied().max())
-        .unwrap_or(if source.kind == SourceKind::Sprite { Role::Ui } else { Role::Color });
-    let image = fit(decoded, source.max_size.unwrap_or(MAX_TEXTURE).clamp(1, MAX_TEXTURE));
-    let format = image_format(role, &image);
-    let (w, h) = image.dimensions();
-    let mut pairs = vec![
-        ("Kind", Variant::String("image".into())),
-        ("Format", Variant::String(format.into())),
-        ("Role", Variant::String(role.name().into())),
-        ("Width", Variant::Float64(w as f64)),
-        ("Height", Variant::Float64(h as f64)),
-        ("Priority", Variant::Float64(source.priority as f64)),
-        ("Sha256", Variant::String(data.sha256.clone())),
-    ];
-    if let Some(max) = source.max_size {
-        pairs.push(("MaxSize", Variant::Float64(max as f64)));
+/// The use that decides how an image is stored.
+fn image_role(source: &Source, uses: Option<&Vec<Role>>) -> Role {
+    uses.and_then(|roles| roles.iter().copied().max())
+        .unwrap_or(if source.kind == SourceKind::Sprite { Role::Ui } else { Role::Color })
+}
+
+/// The largest side an image is stored at.
+fn image_cap(source: &Source) -> u32 {
+    source.max_size.unwrap_or(MAX_TEXTURE).clamp(1, MAX_TEXTURE)
+}
+
+fn encode_picture(source: &Source, bytes: &[u8], role: Role) -> Result<Encoded, String> {
+    let decoded = image::load_from_memory(bytes).map_err(|e| format!("image {}: {e}", source.id))?.to_rgba8();
+    let mut level = fit(decoded, image_cap(source));
+    let format = image_format(role, &level);
+    let part = |level: &image::RgbaImage| Part::new(Some(level.dimensions()), &encode_image(format, level));
+    let mut parts = vec![part(&level)?];
+    while role != Role::Ui && level.width().max(level.height()) > MIN_LEVEL {
+        let (lw, lh) = ((level.width() / 2).max(1), (level.height() / 2).max(1));
+        level = image::imageops::resize(&level, lw, lh, image::imageops::FilterType::Triangle);
+        parts.push(part(&level)?);
     }
-    let (mut top, mut stored) = module(&source.id.to_string(), &pairs, &encode_image(format, &image), spill)?;
-    let mut copies = 0;
-    if role != Role::Ui {
-        let mut level = image;
-        while level.width().max(level.height()) > MIN_LEVEL {
-            let (lw, lh) = ((level.width() / 2).max(1), (level.height() / 2).max(1));
-            level = image::imageops::resize(&level, lw, lh, image::imageops::FilterType::Triangle);
-            copies += 1;
-            let (copy, size) = module(
-                &copies.to_string(),
-                &[
-                    ("Format", Variant::String(format.into())),
-                    ("Width", Variant::Float64(lw as f64)),
-                    ("Height", Variant::Float64(lh as f64)),
-                ],
-                &encode_image(format, &level),
-                spill,
-            )?;
-            stored += size;
-            top = top.with_child(copy);
-        }
-    }
-    Ok(Built {
-        module: top,
-        packed: Packed {
-            id: source.id.to_string(),
-            kind: "image",
-            format: format.into(),
-            role: Some(role.name().into()),
-            width: Some(w),
-            height: Some(h),
-            triangles: None,
-            copies,
-            stored,
-            reused: false,
-        },
-    })
+    Ok(Encoded { format: format.into(), triangles: None, parts })
 }
 
 /// Whether the Studio loader reads these mesh bytes as they are: binary
@@ -449,45 +416,70 @@ fn file_mesh(mesh: &crate::mesh::MeshData) -> Vec<u8> {
     out
 }
 
-fn build(source: &Source, data: &Loaded, uses: Option<&Vec<Role>>, spill: Option<&Spill>) -> Result<Built, String> {
+fn encode(source: &Source, bytes: &[u8], role: Option<Role>) -> Result<Encoded, String> {
+    if let Some(role) = role {
+        return encode_picture(source, bytes, role);
+    }
     let mut triangles = None;
     let mut converted: Option<Vec<u8>> = None;
-    let format = match source.kind {
-        SourceKind::Texture | SourceKind::Sprite => return build_image(source, data, uses, spill),
-        SourceKind::Mesh => {
-            let mesh = crate::mesh::parse(&data.bytes).map_err(|e| format!("mesh {}: {e}", source.id))?;
-            triangles = Some((mesh.positions.len() / 3) as u32);
-            if !loader_reads(&data.bytes) && mesh.skin.is_none() {
-                converted = Some(file_mesh(&mesh));
-            }
-            "mesh"
+    let format = if source.kind == SourceKind::Mesh {
+        let mesh = crate::mesh::parse(bytes).map_err(|e| format!("mesh {}: {e}", source.id))?;
+        triangles = Some((mesh.positions.len() / 3) as u32);
+        if !loader_reads(bytes) && mesh.skin.is_none() {
+            converted = Some(file_mesh(&mesh));
         }
-        SourceKind::Sound => sound_format(&data.bytes).map_err(|e| format!("sound {}: {e}", source.id))?,
+        "mesh"
+    } else {
+        sound_format(bytes).map_err(|e| format!("sound {}: {e}", source.id))?
     };
-    let payload = converted.as_deref().unwrap_or(&data.bytes);
+    let part = Part::new(None, converted.as_deref().unwrap_or(bytes))?;
+    Ok(Encoded { format: format.into(), triangles, parts: vec![part] })
+}
+
+fn build(source: &Source, data: &Loaded, uses: Option<&Vec<Role>>, spill: Option<&Spill>) -> Result<Built, String> {
+    let role = matches!(source.kind, SourceKind::Texture | SourceKind::Sprite).then(|| image_role(source, uses));
+    let settings = role.map(|role| (role.name(), image_cap(source)));
+    let encoded = encoded::kept(&data.sha256, source.kind.name(), settings, || encode(source, &data.bytes, role))?;
+    let (main, copies) = encoded.parts.split_first().ok_or("an encoder wrote nothing")?;
     let kind = source.kind.name();
-    let mut attrs = vec![
+    let sides = |(w, h): (u32, u32)| [("Width", Variant::Float64(w as f64)), ("Height", Variant::Float64(h as f64))];
+    let mut pairs = vec![
         ("Kind", Variant::String(kind.into())),
-        ("Format", Variant::String(format.into())),
+        ("Format", Variant::String(encoded.format.clone())),
         ("Sha256", Variant::String(data.sha256.clone())),
     ];
-    if let Some(t) = triangles {
-        attrs.push(("Triangles", Variant::Float64(t as f64)));
+    if let Some(role) = role {
+        pairs.push(("Role", Variant::String(role.name().into())));
+        pairs.push(("Priority", Variant::Float64(source.priority as f64)));
+        pairs.extend(main.size.into_iter().flat_map(sides));
+        if let Some(max) = source.max_size {
+            pairs.push(("MaxSize", Variant::Float64(max as f64)));
+        }
     }
-    let (module, stored) = module(&source.id.to_string(), &attrs, payload, spill)?;
+    if let Some(t) = encoded.triangles {
+        pairs.push(("Triangles", Variant::Float64(t as f64)));
+    }
+    let (mut top, mut stored) = module(&source.id.to_string(), &pairs, main, spill)?;
+    for (i, part) in copies.iter().enumerate() {
+        let mut pairs = vec![("Format", Variant::String(encoded.format.clone()))];
+        pairs.extend(part.size.into_iter().flat_map(sides));
+        let (copy, size) = module(&(i + 1).to_string(), &pairs, part, spill)?;
+        stored += size;
+        top = top.with_child(copy);
+    }
     Ok(Built {
-        module,
+        module: top,
         packed: Packed {
             id: source.id.to_string(),
             kind,
-            format: format.into(),
-            role: None,
-            width: None,
-            height: None,
-            triangles,
-            copies: 0,
+            role: role.map(|role| role.name().into()),
+            width: main.size.map(|s| s.0),
+            height: main.size.map(|s| s.1),
+            triangles: encoded.triangles,
+            copies: copies.len(),
             stored,
             reused: false,
+            format: encoded.format,
         },
     })
 }
@@ -541,6 +533,7 @@ fn build_all(
             });
         }
     });
+    encoded::prune();
     let all = results.into_inner().unwrap_or_default();
     all.into_iter().map(|r| r.unwrap_or_else(|| Err("an encoder stopped".into()))).collect()
 }

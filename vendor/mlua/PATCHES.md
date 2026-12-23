@@ -14,4 +14,16 @@ Why: roblox-editor's direct Instance bridge (`src/runtime_routes.rs`) answers
 `__index` / `__newindex` / `__namecall` from raw C functions instead of
 mlua callbacks. The Rust code it calls must see the Lua thread that made
 the call (`current_thread`, `inspect_stack`, and any API call it makes),
-which only mlua can set. Nothing else in the crate changed.
+which only mlua can set.
+
+Change, in `src/chunk.rs` and `src/state/raw.rs`:
+
+- A chunk is text unless `set_mode(ChunkMode::Binary)` says otherwise.
+  Upstream detects bytecode by its first bytes and loads it as such.
+
+Why: script sources come from places, models, network peers and other
+scripts, and Luau's loader trusts the instructions in a chunk: hand-made
+bytecode in a `Source` corrupts the process's memory. It now fails to load
+as a syntax error does. Bytecode the engine made or ships itself is loaded
+with `ChunkMode::Binary`. Keep this when updating mlua
+(`runtime::tests::a_source_holding_bytecode_does_not_load`).

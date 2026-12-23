@@ -37,6 +37,7 @@ pub fn try_get_initial_mesh(
     original_points: &[Vector3],
     normalized_points: &mut [Vector3],
     undecidable: &mut Vec<usize>,
+    lists: &mut Vec<Vec<usize>>,
 ) -> Result<InitialMesh, ConvexHullError> {
     /*
      * Compute the eigenvectors to see if the input data live on a subspace.
@@ -176,6 +177,10 @@ pub fn try_get_initial_mesh(
                 // Build two facets with opposite normals
                 let mut f1 = TriangleFacet::new(p1, p2, p3, normalized_points);
                 let mut f2 = TriangleFacet::new(p2, p1, p3, normalized_points);
+
+                // (roblox-editor: lists an earlier hull left, see HullWorkspace)
+                f1.visible_points = lists.pop().unwrap_or_default();
+                f2.visible_points = lists.pop().unwrap_or_default();
 
                 // Link the facets together
                 f1.set_facets_adjascency(1, 1, 1, 0, 2, 1);

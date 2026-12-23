@@ -96,6 +96,15 @@ impl Pair {
     }
 }
 
+/// A networked client's own word makes its Player.Presence Connected.
+#[test]
+fn a_guest_that_has_loaded_is_connected() {
+    Pair::each(|p| {
+        p.on_server("assert(plr.Presence == Enum.PlayerPresence.Connected, tostring(plr.Presence))");
+        p.on_client("assert(plr.Presence == Enum.PlayerPresence.Connected, tostring(plr.Presence))");
+    });
+}
+
 #[test]
 fn a_guests_own_writes_move_its_character_at_once() {
     Pair::each(|p| {

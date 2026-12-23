@@ -32,6 +32,14 @@ if (lossBackend !== undefined) {
 }
 const desktop = !loseContext && (hardware || gpu === 'reject-software');
 const script = await readFile(new URL('preview.js', base), 'utf8');
+// With a GPU the game's scripts run in a worker of their own, apart from the
+// player that draws. Software rendering keeps the two together, so a check
+// without a GPU sees what visitors get only if it asks for the other way too.
+const decision = "return backend === 'webgl2' && softwareAdapter(name, cpu);";
+assert.ok(script.includes(decision), 'sharedSimulation() changed: update this check');
+const scriptApart = script.replace(decision, 'return false;');
+const layouts = hardware || desktop ? ['apart'] : process.env.PREVIEW_SIMULATION ? [process.env.PREVIEW_SIMULATION] : ['together', 'apart'];
+assert.ok(layouts.every(layout => ['together', 'apart'].includes(layout)), 'PREVIEW_SIMULATION is together or apart');
 // "frame" takes away worker canvases, so the player has to run in its page.
 const inFrame = process.env.PREVIEW_THREAD === 'frame';
 const kind = process.env.PREVIEW_ASSETS;
@@ -47,7 +55,6 @@ const place = standalone ? (await import('./playback-snapshot.mjs')).clip : disc
   : await readFile(fixture);
 if (snapshot) assert.equal(place.subarray(0, 8).toString(), 'NEXAPAK1', 'Supply the prepared asset snapshot');
 assert.ok(place.length < 64 * 1024, 'Use the test place or its binary conversion');
-const profile = await mkdtemp(join(tmpdir(), 'nexa-preview-'));
 const servers = [];
 async function listen(handler) {
   const server = createServer(handler).listen(0, '127.0.0.1');
@@ -91,7 +98,7 @@ function browserSession(browser, onRequest, onWorker, onContext) {
   });
 }
 
-async function verify(browser, host, origin) {
+async function verify(browser, host, origin, layout) {
   const requests = [];
   const workers = [];
   const contexts = [];
@@ -382,6 +389,8 @@ async function verify(browser, host, origin) {
     return checkAvatar({command, evaluate, expect, origin, screenshot});
   }
   await command('play', 'playing');
+  const apart = workers.some(({targetInfo}) => targetInfo.title === 'preview-simulation');
+  assert.equal(apart, layout === 'apart' && !model, 'The scripts run on the wrong side');
   if (mobile) {
     const {checkMobile} = await import('./mobile.mjs');
     return checkMobile(call, evaluate, command, screenshot);
@@ -443,7 +452,8 @@ async function verify(browser, host, origin) {
     return;
   }
   const occlusion = /(?:^|[/\\])occlusion\.rbxlx$/i.test(String(fixture));
-  if (occlusion || /(?:^|[/\\])hud\.rbxlx$/i.test(String(fixture))) {
+  const sides = String(fixture).endsWith('sides.rbxlx');
+  if (sides || occlusion || /(?:^|[/\\])hud\.rbxlx$/i.test(String(fixture))) {
     async function press(key, windowsVirtualKeyCode, code = key, modifiers = 0) {
       for (const type of ['keyDown', 'keyUp']) {
         await call('Input.dispatchKeyEvent', {type, key, code, windowsVirtualKeyCode, modifiers});
@@ -470,6 +480,10 @@ async function verify(browser, host, origin) {
         }
         ${body}
       })()`);
+    }
+    if (sides) {
+      const {checkSides} = await import('./sides.mjs');
+      return checkSides(call, evaluate, measure, press);
     }
     async function renderedControls(delay) {
       return measure(delay, `
@@ -588,81 +602,91 @@ async function verify(browser, host, origin) {
   console.log(extension, 'cross-origin load, animation, restart, restore and offline checks passed.');
 }
 
-let browser;
-let watchdog;
-try {
-  const origin = await listen((request, response) => {
-    const name = request.url.slice('/preview/'.length).split('?')[0];
-    if (!assets.has(name)) return response.writeHead(404).end();
-    response.setHeader('Content-Type', assets.get(name));
-    // Substitute just the test chat origin. Keep the real desktop GPU check,
-    // WASM and message protocol running inside the cross-origin sandbox.
-    // Headless Chrome can return null on the first adapter request while Dawn starts.
-    if (name === 'preview.js' && lossBackend === 'webgpu') {
-      return response.end('await navigator.gpu?.requestAdapter();\n' + script);
+async function checkLayout(layout) {
+  const profile = await mkdtemp(join(tmpdir(), 'nexa-preview-'));
+  let browser;
+  let watchdog;
+  try {
+    const player = layout === 'apart' ? scriptApart : script;
+    const origin = await listen((request, response) => {
+      const name = request.url.slice('/preview/'.length).split('?')[0];
+      if (!assets.has(name)) return response.writeHead(404).end();
+      response.setHeader('Content-Type', assets.get(name));
+      // Substitute just the test chat origin. Keep the real desktop GPU check,
+      // WASM and message protocol running inside the cross-origin sandbox.
+      // Headless Chrome can return null on the first adapter request while Dawn starts.
+      if (name === 'preview.js' && lossBackend === 'webgpu') {
+        return response.end('await navigator.gpu?.requestAdapter();\n' + player);
+      }
+      if (name === 'preview.js' && desktop) {
+        return response.end(player.replace('nervachat://localhost', host));
+      }
+      if (name === 'preview.js') return response.end(player);
+      createReadStream(new URL(name, base)).pipe(response);
+    });
+    const host = await listen((_, response) => {
+      response.setHeader('Content-Type', 'text/html');
+      response.end(`<!doctype html><link rel="icon" href="data:,"><body style="margin:0"><script>
+        window.messages = [];
+        window.output = [];
+        window.framesRendered = 0;
+        window.misses = [];
+        const channel = 'nexa.roblox.preview.v1';
+        window.addEventListener('message', event => {
+          if (event.source === frames[0] && event.origin === '${origin}' && event.data?.channel === channel) {
+            // Output lines arrive at any point in Play; the checks wait only for replies.
+            if (event.data.type === 'frame') framesRendered++;
+            // The player asks for its own open fonts by reserved IDs. They are no files of the game.
+            else if (event.data.type === 'missingAsset') { if (!/^87\\d{14}$/.test(event.data.id)) misses.push(event.data.id); }
+            else if (event.data.type === 'output') output.push(...event.data.lines);
+            // control.mjs matches these to its own questions.
+            else if (!['observation', 'acted', 'pointing', 'takeover'].includes(event.data.type)) messages.push(event.data);
+          }
+        });
+        window.sendCommand = type => {
+          const command = {channel, type};
+          if (type === 'load') {
+            command.frames = ${loseContext};
+            command.name = 'play.${extension}';
+            command.bytes = Uint8Array.from(atob('${place.toString('base64')}'), c => c.charCodeAt(0)).buffer;
+          }
+          if (type === 'addAssets') {
+            command.count = 1;
+            command.bytes = Uint8Array.from(atob('${fixtureAssets.assetSnapshot.subarray(16 + fixtureAssets.dynamicDocument.length).toString('base64')}'), c => c.charCodeAt(0)).buffer;
+          }
+          frames[0].postMessage(command, '${origin}', command.bytes ? [command.bytes] : []);
+        };
+      </script><iframe width="600" height="400" style="border:0" referrerpolicy="origin"
+        sandbox="allow-same-origin allow-scripts allow-pointer-lock" src="${origin}/preview/index.html${desktop ? '#desktop' : lossBackend === 'webgpu' ? '?webgpu=1' : ''}"></iframe>`);
+    });
+    // A forced vendor ICD can override --use-angle=swiftshader on Linux.
+    // Leave the hardware test and the calling process's environment intact.
+    const env = {...process.env};
+    // A forwarded X display can cause EGL_NOT_INITIALIZED before WebGL starts.
+    // The headless software tests need no connection to an existing desktop.
+    if (!hardware && process.platform === 'linux') delete env.DISPLAY;
+    const flags = lossBackend === 'webgl2' ? ['--disable-webgpu'] : [];
+    if (gpu === 'reject-software') {
+      delete env.VK_DRIVER_FILES;
+      delete env.VK_ICD_FILENAMES;
+      flags.push('--use-gl=angle', '--disable-features=Vulkan,WebGPU', '--disable-webgpu');
     }
-    if (name === 'preview.js' && desktop) {
-      return response.end(script.replace('nervachat://localhost', host));
-    }
-    createReadStream(new URL(name, base)).pipe(response);
-  });
-  const host = await listen((_, response) => {
-    response.setHeader('Content-Type', 'text/html');
-    response.end(`<!doctype html><link rel="icon" href="data:,"><body style="margin:0"><script>
-      window.messages = [];
-      window.output = [];
-      window.framesRendered = 0;
-      window.misses = [];
-      const channel = 'nexa.roblox.preview.v1';
-      window.addEventListener('message', event => {
-        if (event.source === frames[0] && event.origin === '${origin}' && event.data?.channel === channel) {
-          // Output lines arrive at any point in Play; the checks wait only for replies.
-          if (event.data.type === 'frame') framesRendered++;
-          // The player asks for its own open fonts by reserved IDs. They are no files of the game.
-          else if (event.data.type === 'missingAsset') { if (!/^87\\d{14}$/.test(event.data.id)) misses.push(event.data.id); }
-          else if (event.data.type === 'output') output.push(...event.data.lines);
-          // control.mjs matches these to its own questions.
-          else if (!['observation', 'acted', 'pointing', 'takeover'].includes(event.data.type)) messages.push(event.data);
-        }
-      });
-      window.sendCommand = type => {
-        const command = {channel, type};
-        if (type === 'load') {
-          command.frames = ${loseContext};
-          command.name = 'play.${extension}';
-          command.bytes = Uint8Array.from(atob('${place.toString('base64')}'), c => c.charCodeAt(0)).buffer;
-        }
-        if (type === 'addAssets') {
-          command.count = 1;
-          command.bytes = Uint8Array.from(atob('${fixtureAssets.assetSnapshot.subarray(16 + fixtureAssets.dynamicDocument.length).toString('base64')}'), c => c.charCodeAt(0)).buffer;
-        }
-        frames[0].postMessage(command, '${origin}', command.bytes ? [command.bytes] : []);
-      };
-    </script><iframe width="600" height="400" style="border:0" referrerpolicy="origin"
-      sandbox="allow-same-origin allow-scripts allow-pointer-lock" src="${origin}/preview/index.html${desktop ? '#desktop' : lossBackend === 'webgpu' ? '?webgpu=1' : ''}"></iframe>`);
-  });
-  // A forced vendor ICD can override --use-angle=swiftshader on Linux.
-  // Leave the hardware test and the calling process's environment intact.
-  const env = {...process.env};
-  // A forwarded X display can cause EGL_NOT_INITIALIZED before WebGL starts.
-  // The headless software tests need no connection to an existing desktop.
-  if (!hardware && process.platform === 'linux') delete env.DISPLAY;
-  const flags = lossBackend === 'webgl2' ? ['--disable-webgpu'] : [];
-  if (gpu === 'reject-software') {
-    delete env.VK_DRIVER_FILES;
-    delete env.VK_ICD_FILENAMES;
-    flags.push('--use-gl=angle', '--disable-features=Vulkan,WebGPU', '--disable-webgpu');
+    browser = spawn(process.env.CHROME ?? 'google-chrome', [
+      '--headless', '--disable-background-networking', ...flags,
+      ...(hardware ? ['--use-gl=angle', '--use-angle=vulkan'] : ['--enable-unsafe-swiftshader', '--use-angle=swiftshader']),
+      '--remote-debugging-pipe', '--user-data-dir=' + profile, 'about:blank'
+    ], {env, stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe']});
+    watchdog = setTimeout(() => browser.kill(), 120_000);
+    await verify(browser, host, origin, layout);
+  } finally {
+    clearTimeout(watchdog);
+    for (const server of servers.splice(0)) server.close();
+    if (browser?.kill()) await once(browser, 'close');
+    await rm(profile, {recursive: true, force: true, maxRetries: 5});
   }
-  browser = spawn(process.env.CHROME ?? 'google-chrome', [
-    '--headless', '--disable-background-networking', ...flags,
-    ...(hardware ? ['--use-gl=angle', '--use-angle=vulkan'] : ['--enable-unsafe-swiftshader', '--use-angle=swiftshader']),
-    '--remote-debugging-pipe', '--user-data-dir=' + profile, 'about:blank'
-  ], {env, stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe']});
-  watchdog = setTimeout(() => browser.kill(), 120_000);
-  await verify(browser, host, origin);
-} finally {
-  clearTimeout(watchdog);
-  for (const server of servers) server.close();
-  if (browser?.kill()) await once(browser, 'close');
-  await rm(profile, {recursive: true, force: true, maxRetries: 5});
+}
+
+for (const layout of layouts) {
+  console.log(layout === 'apart' ? 'Scripts in a worker of their own:' : 'Scripts and drawing together:');
+  await checkLayout(layout);
 }

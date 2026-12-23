@@ -14,7 +14,8 @@
 //! mesh: each part stretches the hull points to its Size (a stretched convex
 //! set stays convex). Decompositions run on background threads; results are
 //! kept in memory and in ~/.cache/roblox-editor/collision (asset ids never change,
-//! so a second run doesn't decompose again).
+//! so a second run doesn't decompose again). A run whose cache folder doesn't
+//! outlive it can name one that does for them (`mod kept`).
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -164,31 +165,36 @@ fn cache_file(id: &str, fidelity: u32) -> PathBuf {
         .join(format!("{:016x}.bin", h.finish()))
 }
 
-fn load_cached(id: &str, fidelity: u32) -> Option<Vec<Vec<Vec3>>> {
-    let b = std::fs::read(cache_file(id, fidelity)).ok()?;
-    let mut at = 0usize;
-    let mut u32_at = |b: &[u8]| -> Option<u32> {
-        let v = u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?);
-        at += 4;
-        Some(v)
-    };
-    let n = u32_at(&b)? as usize;
+/// Pieces as a cache file holds them: their count, then each one's point count
+/// and points, all little-endian. None for a file that isn't exactly that.
+fn read_pieces(b: &[u8]) -> Option<Vec<Vec<Vec3>>> {
+    let (words, []) = b.as_chunks::<4>() else { return None };
+    let mut words = words.iter().map(|w| u32::from_le_bytes(*w));
+    let n = words.next()? as usize;
+    // (a piece takes a word at least: a broken count asks for no memory)
+    if n > words.len() {
+        return None;
+    }
     let mut out = Vec::with_capacity(n);
     for _ in 0..n {
-        let m = u32_at(&b)? as usize;
+        let m = words.next()? as usize;
+        if m.checked_mul(3)? > words.len() {
+            return None;
+        }
         let mut pts = Vec::with_capacity(m);
         for _ in 0..m {
-            let x = f32::from_bits(u32_at(&b)?);
-            let y = f32::from_bits(u32_at(&b)?);
-            let z = f32::from_bits(u32_at(&b)?);
-            pts.push(Vec3::new(x, y, z));
+            let p = Vec3::new(f32::from_bits(words.next()?), f32::from_bits(words.next()?), f32::from_bits(words.next()?));
+            if !p.is_finite() {
+                return None;
+            }
+            pts.push(p);
         }
         out.push(pts);
     }
-    Some(out)
+    words.next().is_none().then_some(out)
 }
 
-fn save_cached(id: &str, fidelity: u32, hulls: &[Vec<Vec3>]) {
+fn pieces_bytes(hulls: &[Vec<Vec3>]) -> Vec<u8> {
     let mut b = Vec::new();
     b.extend_from_slice(&(hulls.len() as u32).to_le_bytes());
     for h in hulls {
@@ -199,11 +205,65 @@ fn save_cached(id: &str, fidelity: u32, hulls: &[Vec<Vec3>]) {
             }
         }
     }
+    b
+}
+
+fn load_cached(id: &str, fidelity: u32) -> Option<Vec<Vec<Vec3>>> {
+    read_pieces(&std::fs::read(cache_file(id, fidelity)).ok()?)
+}
+
+fn save_cached(id: &str, fidelity: u32, hulls: &[Vec<Vec3>]) {
     let path = cache_file(id, fidelity);
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    let _ = std::fs::write(path, b);
+    let _ = std::fs::write(path, pieces_bytes(hulls));
+}
+
+/// Decompositions that outlive this process, in the folder named by
+/// `ROBLOX_EDITOR_COLLISION_CACHE`. Off unless that is set.
+///
+/// A Nexa run starts with an empty cache folder of its own, so without it
+/// every picture of a place decomposes the place's meshes again. A file is
+/// named by the shape itself, not by its asset id: the ids of such a run are
+/// its own, and a changed mesh is another shape.
+#[cfg(target_os = "linux")]
+mod kept {
+    use super::*;
+    use roblox_editor_core::kept as files;
+
+    /// Above this many bytes the files unused for longest go, down to 3/4 of it
+    /// (a decomposition takes about 20 KB).
+    const LIMIT: u64 = 64 << 20;
+
+    pub fn file(verts: &[rp::Vector], faces: &[[u32; 3]], fidelity: u32) -> Option<PathBuf> {
+        Some(files::folder("ROBLOX_EDITOR_COLLISION_CACHE")?.join(name(verts, faces, fidelity)))
+    }
+
+    pub fn name(verts: &[rp::Vector], faces: &[[u32; 3]], fidelity: u32) -> String {
+        use sha2::{Digest, Sha256};
+        let mut shape = Vec::with_capacity(8 + verts.len() * 12 + faces.len() * 12);
+        shape.extend_from_slice(&fidelity.to_le_bytes());
+        shape.extend_from_slice(&(verts.len() as u32).to_le_bytes());
+        for c in verts.iter().flat_map(|v| [v.x, v.y, v.z]) {
+            shape.extend_from_slice(&c.to_bits().to_le_bytes());
+        }
+        for i in faces.iter().flatten() {
+            shape.extend_from_slice(&i.to_le_bytes());
+        }
+        let hash = Sha256::new().chain_update(CACHE_VERSION).chain_update(&shape).finalize();
+        format!("{hash:x}.bin")
+    }
+
+    pub fn load(path: &std::path::Path) -> Option<Vec<Vec<Vec3>>> {
+        files::load(path, |bytes| read_pieces(&bytes).filter(|h| !h.is_empty()))
+    }
+
+    pub fn save(path: &std::path::Path, hulls: &[Vec<Vec3>]) {
+        static PRUNED: std::sync::Once = std::sync::Once::new();
+        PRUNED.call_once(|| path.parent().into_iter().for_each(|dir| files::prune(dir, LIMIT)));
+        files::save(path, &pieces_bytes(hulls));
+    }
 }
 
 /// Welds unit-box triangles into indexed vertices + faces.
@@ -356,6 +416,16 @@ fn compute(id: &str, fidelity: u32) -> Option<Vec<Vec<Vec3>>> {
     if let Some((verts, faces)) = &geometry {
         if is_convex(verts, faces) {
             return Some(vec![verts.iter().map(|v| Vec3::new(v.x, v.y, v.z)).collect()]);
+        }
+    }
+    #[cfg(target_os = "linux")]
+    if let Some((verts, faces)) = &geometry {
+        if let Some(path) = kept::file(verts, faces, fidelity) {
+            return kept::load(&path).or_else(|| {
+                let hulls = decompose_geometry(verts, faces, fidelity, id)?;
+                kept::save(&path, &hulls);
+                Some(hulls)
+            });
         }
     }
     if let Some(h) = load_cached(id, fidelity) {
@@ -689,6 +759,59 @@ pub fn l_prism_obj() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A cache file is read back as it was written, and one that is cut short,
+    /// too long or claims more than it holds is refused.
+    #[test]
+    fn cache_files_hold_exactly_their_pieces() {
+        let hulls = vec![vec![Vec3::new(-0.5, 0.25, 0.1); 4], vec![Vec3::ZERO, Vec3::splat(0.5)]];
+        let bytes = pieces_bytes(&hulls);
+        assert_eq!(read_pieces(&bytes), Some(hulls));
+        assert_eq!(read_pieces(&bytes[..bytes.len() - 4]), None);
+        assert_eq!(read_pieces(&bytes[..bytes.len() - 1]), None);
+        assert_eq!(read_pieces(&[&bytes[..], &[0; 4]].concat()), None);
+        assert_eq!(read_pieces(&u32::MAX.to_le_bytes()), None);
+        assert_eq!(read_pieces(&[1u32.to_le_bytes(), u32::MAX.to_le_bytes()].concat()), None);
+    }
+
+    /// Kept shapes are named by the shape and fidelity, a broken file is
+    /// dropped, and the ones unused for longest go first.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn kept_shapes_follow_the_shape_and_stay_bounded() {
+        let dir = std::env::temp_dir().join(format!("roblox-editor-kept-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let verts: Vec<rp::Vector> = (0..4).map(|i| rp::Vector::new(i as f32 * 0.1, (i * i) as f32 * 0.02, 0.3)).collect();
+        let mut moved = verts.clone();
+        moved[3].x += 0.01;
+        let faces = [[0, 1, 2], [1, 2, 3]];
+        let names = [
+            kept::name(&verts, &faces, FIDELITY_DEFAULT),
+            kept::name(&moved, &faces, FIDELITY_DEFAULT),
+            kept::name(&verts, &faces[..1], FIDELITY_DEFAULT),
+            kept::name(&verts, &faces, FIDELITY_PRECISE),
+        ];
+        assert_eq!(names.iter().collect::<std::collections::HashSet<_>>().len(), 4);
+        assert_eq!(names[0], kept::name(&verts, &faces, FIDELITY_DEFAULT));
+
+        let hulls = vec![vec![Vec3::splat(0.25); 8]];
+        let paths = names.map(|n| dir.join(n));
+        for (i, path) in paths.iter().enumerate() {
+            kept::save(path, &hulls);
+            let age = std::time::Duration::from_secs(1000 - i as u64);
+            std::fs::File::open(path).unwrap().set_modified(std::time::SystemTime::now() - age).unwrap();
+        }
+        assert_eq!(kept::load(&paths[0]), Some(hulls.clone()));
+        let len = std::fs::metadata(&paths[0]).unwrap().len();
+        roblox_editor_core::kept::prune(&dir, len * 4);
+        assert!(paths.iter().all(|p| p.exists()));
+        roblox_editor_core::kept::prune(&dir, len * 3);
+        assert_eq!(paths.each_ref().map(|p| p.exists()), [true, false, false, true]);
+        std::fs::write(&paths[0], b"broken").unwrap();
+        assert_eq!(kept::load(&paths[0]), None);
+        assert!(!paths[0].exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// A part's shape from the pieces made once at unit size and stretched
     /// (`shape_from_hulls`, `trimesh`) is the shape made from the stretched

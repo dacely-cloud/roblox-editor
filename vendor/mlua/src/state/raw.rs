@@ -379,7 +379,7 @@ impl RawLua {
         &self,
         name: Option<&CStr>,
         env: Option<&Table>,
-        mode: Option<ChunkMode>,
+        mode: ChunkMode,
         source: &[u8],
     ) -> Result<Function> {
         let state = self.state();
@@ -389,9 +389,8 @@ impl RawLua {
 
             let name = name.map(CStr::as_ptr).unwrap_or(ptr::null());
             let mode = match mode {
-                Some(ChunkMode::Binary) => cstr!("b"),
-                Some(ChunkMode::Text) => cstr!("t"),
-                None => cstr!("bt"),
+                ChunkMode::Binary => cstr!("b"),
+                ChunkMode::Text => cstr!("t"),
             };
             // Luau and Lua 5.2 can trigger an exception during chunk loading.
             let status = protect_lua_mem!(self, 0, 1, |state| {

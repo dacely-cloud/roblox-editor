@@ -73,6 +73,8 @@ pub(super) enum ToHost {
     Collected(Vec<(Ref, u64)>),
     Character(super::character::Frame),
     Request(super::character::Request),
+    /// The guest's first copy is in and its `game.Loaded` has fired.
+    Loaded,
 }
 
 #[derive(Serialize, Deserialize)]

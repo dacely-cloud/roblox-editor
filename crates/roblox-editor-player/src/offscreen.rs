@@ -401,11 +401,12 @@ pub fn run<A: eframe::App>(
                 return 1;
             }
             if let Some(encoder) = video {
-                if crate::run_harness::EXIT_CODE.load(std::sync::atomic::Ordering::Relaxed) != 0 {
-                    return 1;
-                }
+                // A script error of the game fails the run, but what was filmed is still true.
                 if let Err(e) = encoder.finish() {
                     eprintln!("video: {e}");
+                    return 1;
+                }
+                if crate::run_harness::EXIT_CODE.load(std::sync::atomic::Ordering::Relaxed) != 0 {
                     return 1;
                 }
             }

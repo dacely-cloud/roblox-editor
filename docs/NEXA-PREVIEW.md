@@ -51,6 +51,18 @@ PREVIEW_GPU=hardware PREVIEW_GPU_LOSS=webgl2 node checks/nexa-preview/check.mjs
 PREVIEW_GPU=hardware PREVIEW_GPU_LOSS=webgpu node checks/nexa-preview/check.mjs
 ```
 
+With a GPU the scripts run in a worker of their own, `preview-simulation`, with a
+memory of its own. The player that draws knows only what the frames carry: the
+tree, and in `gui_link.rs` what the two sides otherwise share in `GuiShare`,
+editable images and meshes. A new field there has to be added to the notes, or
+it works only where both sides run together, as they do with software rendering.
+The check therefore plays each fixture twice, `together` and `apart`;
+`PREVIEW_SIMULATION=apart` (or `together`) runs one of them. With
+`PREVIEW_GPU=hardware` they are always apart.
+
+`checks/nexa-preview/sides.rbxlx` covers what crosses: hover, drags, style
+sheets, pages, paths, custom order, editable content and the top bar's menu.
+
 The browser check runs Chromium headless with SwiftShader on two ephemeral
 loopback origins. It checks for a red part created in Luau after preloading an
 unavailable asset, animation, restart, pixel-identical restoration on Stop,

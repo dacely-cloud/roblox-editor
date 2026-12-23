@@ -543,7 +543,7 @@ impl Chunk<'_> {
         self
     }
 
-    /// Returns the mode (auto-detected by default) of this chunk.
+    /// Returns the mode (text by default) of this chunk.
     pub fn mode(&self) -> ChunkMode {
         self.detect_mode()
     }
@@ -659,7 +659,7 @@ impl Chunk<'_> {
         let name = Self::convert_name(self.name)?;
         self.lua
             .lock()
-            .load_chunk(Some(&name), self.env?.as_ref(), self.mode, self.source?.as_ref())
+            .load_chunk(Some(&name), self.env?.as_ref(), self.mode.unwrap_or(ChunkMode::Text), self.source?.as_ref())
     }
 
     /// Compiles the chunk and changes mode to binary.
@@ -676,7 +676,7 @@ impl Chunk<'_> {
             }
             #[cfg(not(feature = "luau"))]
             if let Ok(name) = Self::convert_name(self.name.clone())
-                && let Ok(func) = (self.lua.lock()).load_chunk(Some(&name), None, None, source.as_ref())
+                && let Ok(func) = (self.lua.lock()).load_chunk(Some(&name), None, ChunkMode::Text, source.as_ref())
                 && let Ok(data) = func.try_dump(false)
             {
                 self.source = Ok(Cow::Owned(data));
@@ -734,33 +734,24 @@ impl Chunk<'_> {
         let source = Self::expression_source(source);
         // We don't need to compile source if no compiler options set
         #[cfg(feature = "luau")]
-        let source = self
-            .compiler
-            .as_ref()
-            .map(|c| c.compile(&source))
-            .transpose()?
-            .unwrap_or(source);
+        let (source, mode) = match self.compiler.as_ref() {
+            Some(c) => (c.compile(&source)?, ChunkMode::Binary),
+            None => (source, ChunkMode::Text),
+        };
+        #[cfg(not(feature = "luau"))]
+        let mode = ChunkMode::Text;
 
         let name = Self::convert_name(self.name.clone())?;
         let env = self.env.as_ref().map_err(Error::clone)?.as_ref();
-        self.lua.lock().load_chunk(Some(&name), env, None, &source)
+        self.lua.lock().load_chunk(Some(&name), env, mode, &source)
     }
 
+    /// Roblox editor: upstream takes a chunk that looks like bytecode for
+    /// bytecode. Sources here come from places, models, network peers and
+    /// scripts, and Luau's loader trusts a chunk's instructions, so bytecode
+    /// loads only where the caller sets [`ChunkMode::Binary`].
     fn detect_mode(&self) -> ChunkMode {
-        if let Some(mode) = self.mode {
-            return mode;
-        }
-        if let Ok(source) = &self.source {
-            #[cfg(not(feature = "luau"))]
-            if source.starts_with(ffi::LUA_SIGNATURE) {
-                return ChunkMode::Binary;
-            }
-            #[cfg(feature = "luau")]
-            if unsafe { ffi::luaL_isbytecode(source.as_ptr().cast(), source.len()) } {
-                return ChunkMode::Binary;
-            }
-        }
-        ChunkMode::Text
+        self.mode.unwrap_or(ChunkMode::Text)
     }
 
     fn convert_name(name: String) -> Result<CString> {

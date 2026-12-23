@@ -1,0 +1,369 @@
+//! What the viewport's side and the scripts' side of a playtest know only
+//! through this process's memory (`share`, the editable images and meshes,
+//! generated meshes), as messages for a host where the two sides have a
+//! memory each: the browser player with its simulation in a worker of its
+//! own. Every field of `GuiShare` that one side writes and the other reads
+//! has to travel here, or it works only where both sides run together.
+
+use std::collections::{HashMap, HashSet};
+use std::hash::Hash;
+use std::sync::Arc;
+
+use rbx_dom_weak::types::Ref;
+use rbx_dom_weak::Ustr;
+
+use super::{share, CoreRequest, FocusEvent, InspectView, Path2DPointData, StyledNode};
+use crate::runtime::editable::{self, ImageUpdate};
+
+/// Bytes that travel as one run, not one element at a time.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Blob(pub Arc<Vec<u8>>);
+
+impl serde::Serialize for Blob {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_bytes(&self.0)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for Blob {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Bytes;
+        impl serde::de::Visitor<'_> for Bytes {
+            type Value = Vec<u8>;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("bytes")
+            }
+            fn visit_bytes<E>(self, v: &[u8]) -> Result<Vec<u8>, E> {
+                Ok(v.to_vec())
+            }
+            fn visit_byte_buf<E>(self, v: Vec<u8>) -> Result<Vec<u8>, E> {
+                Ok(v)
+            }
+        }
+        d.deserialize_byte_buf(Bytes).map(|v| Self(Arc::new(v)))
+    }
+}
+
+/// Entries of a map that are new, changed (`Some`) or gone (`None`).
+type Changes<K, V> = Vec<(K, Option<V>)>;
+
+fn changes<K: Copy + Eq + Hash, V: Clone + PartialEq>(sent: &mut HashMap<K, V>, now: &HashMap<K, V>) -> Changes<K, V> {
+    let gone: Vec<K> = sent.keys().filter(|k| !now.contains_key(k)).copied().collect();
+    let mut out: Changes<K, V> = Vec::new();
+    for k in gone {
+        sent.remove(&k);
+        out.push((k, None));
+    }
+    for (k, v) in now {
+        if sent.get(k) != Some(v) {
+            sent.insert(*k, v.clone());
+            out.push((*k, Some(v.clone())));
+        }
+    }
+    out
+}
+
+fn merge<K: Eq + Hash, V>(map: &mut HashMap<K, V>, rev: &mut u64, changes: Changes<K, V>) {
+    if changes.is_empty() {
+        return;
+    }
+    for (k, v) in changes {
+        match v {
+            Some(v) => map.insert(k, v),
+            None => map.remove(&k),
+        };
+    }
+    *rev = rev.wrapping_add(1);
+}
+
+/// `now` when it differs from what the other side has.
+fn news<T: Clone + PartialEq>(sent: &mut T, now: &T) -> Option<T> {
+    (sent != now).then(|| {
+        *sent = now.clone();
+        now.clone()
+    })
+}
+
+/// From the viewport to the scripts.
+#[derive(Default)]
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
+pub struct ViewNotes {
+    focus: Vec<FocusEvent>,
+    click: Option<(Ref, usize)>,
+    hovered: Option<HashSet<Ref>>,
+    pressed: Option<Option<Ref>>,
+    loaded: Vec<String>,
+    mouse_edges: Vec<(u8, bool, bool)>,
+    buttons: [bool; 3],
+    touch_dragging: bool,
+    drags: Vec<(Ref, u8, f32, f32)>,
+    page_scrolls: Vec<(Ref, i8, bool)>,
+    selection_visible: Option<bool>,
+    inspect_closed: bool,
+}
+
+/// From the scripts to the viewport.
+#[derive(Default)]
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
+pub struct ScriptNotes {
+    focus: Vec<Option<Ref>>,
+    caret: Vec<(Ref, Option<i32>, Option<i32>)>,
+    requests: Vec<CoreRequest>,
+    emote_notice: Option<String>,
+    inspect: Option<Option<InspectView>>,
+    core_menu_open: Option<bool>,
+    ui_nav_toggle_disabled: Option<bool>,
+    selection_visible: Option<bool>,
+    fullscreen: Option<bool>,
+    microprofiler: Option<bool>,
+    quality: Option<Option<u8>>,
+    p2d: Vec<(Ref, u32)>,
+    pages: Changes<Ref, (Ref, Ref, f32, i8)>,
+    path2d: Changes<Ref, Vec<Path2DPointData>>,
+    sorts: Changes<Ref, Vec<Ref>>,
+    styled: Vec<(u64, Ref, Option<StyledNode>)>,
+    images: Vec<ImageUpdate>,
+    /// Meshes made or edited while the game runs, by content id.
+    meshes: Vec<(String, Blob)>,
+}
+
+/// The viewport's end.
+#[derive(Default)]
+pub struct ViewLink {
+    hovered: HashSet<Ref>,
+    pressed: Option<Ref>,
+    loaded: HashSet<String>,
+    selection_visible: bool,
+}
+
+/// The scripts' end.
+#[derive(Default)]
+pub struct ScriptLink {
+    inspect: Option<InspectView>,
+    core_menu_open: bool,
+    ui_nav_toggle_disabled: bool,
+    selection_visible: bool,
+    quality: Option<u8>,
+    revs: [u64; 3],
+    pages: HashMap<Ref, (Ref, Ref, f32, i8)>,
+    path2d: HashMap<Ref, Vec<Path2DPointData>>,
+    sorts: HashMap<Ref, Vec<Ref>>,
+    images: HashMap<Ref, u64>,
+}
+
+impl ViewLink {
+    /// A new playtest: nothing of the last one is left on this side.
+    pub fn start() -> Self {
+        super::forget_published();
+        // (no script runtime starts in this memory to do it)
+        editable::serve();
+        Self::default()
+    }
+
+    pub fn take(&mut self) -> ViewNotes {
+        let mut sh = share();
+        let loaded: Vec<String> = if sh.loaded.len() == self.loaded.len() {
+            Vec::new()
+        } else {
+            sh.loaded.difference(&self.loaded).cloned().collect()
+        };
+        self.loaded.extend(loaded.iter().cloned());
+        ViewNotes {
+            focus: std::mem::take(&mut sh.focus_events),
+            click: sh.tb_focus_click.take(),
+            hovered: news(&mut self.hovered, &sh.hovered),
+            pressed: news(&mut self.pressed, &sh.pressed),
+            loaded,
+            mouse_edges: std::mem::take(&mut sh.mouse_edges),
+            buttons: sh.buttons,
+            touch_dragging: sh.touch_dragging,
+            drags: std::mem::take(&mut sh.drags),
+            page_scrolls: std::mem::take(&mut sh.page_scrolls),
+            selection_visible: news(&mut self.selection_visible, &sh.selection_visible),
+            inspect_closed: std::mem::take(&mut sh.inspect_closed),
+        }
+    }
+
+    /// Returns the properties that show an image whose pixels changed: the
+    /// caller marks them in the document it draws.
+    pub fn apply(&mut self, notes: ScriptNotes) -> Vec<(Ref, Ustr)> {
+        let mut guard = share();
+        let sh = &mut *guard;
+        if let Some(last) = notes.focus.last() {
+            sh.focus = *last;
+        }
+        sh.focus_req.extend(notes.focus);
+        sh.tb_script_sel.extend(notes.caret);
+        sh.core_requests.extend(notes.requests);
+        sh.emote_notice = notes.emote_notice.or(sh.emote_notice.take());
+        if let Some(inspect) = notes.inspect {
+            // (how far the player scrolled is this side's)
+            let scroll = sh.inspect.as_ref().map_or(0.0, |i| i.scroll);
+            sh.inspect = inspect.map(|i| InspectView { scroll, ..i });
+        }
+        if let Some(open) = notes.core_menu_open {
+            sh.core_menu_open = open;
+        }
+        if let Some(off) = notes.ui_nav_toggle_disabled {
+            sh.ui_nav_toggle_disabled = off;
+        }
+        if let Some(on) = notes.selection_visible {
+            (sh.selection_visible, self.selection_visible) = (on, on);
+        }
+        sh.fullscreen_req = notes.fullscreen.or(sh.fullscreen_req);
+        sh.microprofiler_req = notes.microprofiler.or(sh.microprofiler_req);
+        if let Some(level) = notes.quality {
+            sh.saved_quality = level;
+        }
+        sh.p2d.extend(notes.p2d);
+        merge(&mut sh.pages, &mut sh.pages_rev, notes.pages);
+        merge(&mut sh.path2d, &mut sh.path2d_rev, notes.path2d);
+        merge(&mut sh.custom_sorts, &mut sh.custom_sorts_rev, notes.sorts);
+        drop(guard);
+        super::put_styled(notes.styled);
+        for (id, bytes) in notes.meshes {
+            editable::put_mesh(&id, bytes.0);
+        }
+        editable::put_images(notes.images)
+    }
+}
+
+impl ScriptLink {
+    /// Before the playtest's scripts start: this side publishes from now on.
+    pub fn start() -> Self {
+        super::forget_published();
+        share().styled_changes = Some(Default::default());
+        roblox_editor_core::assets::publish_generated();
+        Self::default()
+    }
+
+    pub fn apply(&mut self, notes: ViewNotes) {
+        let mut sh = share();
+        for event in &notes.focus {
+            sh.focus = event.1.then_some(event.0);
+        }
+        sh.focus_events.extend(notes.focus);
+        if notes.click.is_some() {
+            sh.tb_focus_click = notes.click;
+        }
+        if let Some(hovered) = notes.hovered {
+            sh.hovered = hovered;
+        }
+        if let Some(pressed) = notes.pressed {
+            sh.pressed = pressed;
+        }
+        sh.loaded.extend(notes.loaded);
+        sh.mouse_edges.extend(notes.mouse_edges);
+        sh.buttons = notes.buttons;
+        sh.touch_dragging = notes.touch_dragging;
+        sh.drags.extend(notes.drags);
+        sh.page_scrolls.extend(notes.page_scrolls);
+        if let Some(on) = notes.selection_visible {
+            (sh.selection_visible, self.selection_visible) = (on, on);
+        }
+        if notes.inspect_closed {
+            (sh.inspect, self.inspect) = (None, None);
+            sh.inspect_closed = true;
+        }
+    }
+
+    pub fn take(&mut self) -> ScriptNotes {
+        editable::publish_meshes();
+        let meshes = roblox_editor_core::assets::take_published().into_iter().map(|(id, bytes)| (id, Blob(bytes))).collect();
+        let images = editable::take_images(&mut self.images);
+        let styled = super::take_styled();
+        let mut sh = share();
+        let revs = [sh.pages_rev, sh.path2d_rev, sh.custom_sorts_rev];
+        let old = std::mem::replace(&mut self.revs, revs);
+        ScriptNotes {
+            focus: std::mem::take(&mut sh.focus_req),
+            caret: std::mem::take(&mut sh.tb_script_sel),
+            requests: std::mem::take(&mut sh.core_requests),
+            emote_notice: sh.emote_notice.take(),
+            inspect: news(&mut self.inspect, &sh.inspect),
+            core_menu_open: news(&mut self.core_menu_open, &sh.core_menu_open),
+            ui_nav_toggle_disabled: news(&mut self.ui_nav_toggle_disabled, &sh.ui_nav_toggle_disabled),
+            selection_visible: news(&mut self.selection_visible, &sh.selection_visible),
+            fullscreen: sh.fullscreen_req.take(),
+            microprofiler: sh.microprofiler_req.take(),
+            quality: news(&mut self.quality, &sh.saved_quality),
+            p2d: std::mem::take(&mut sh.p2d),
+            pages: if old[0] == revs[0] { Vec::new() } else { changes(&mut self.pages, &sh.pages) },
+            path2d: if old[1] == revs[1] { Vec::new() } else { changes(&mut self.path2d, &sh.path2d) },
+            sorts: if old[2] == revs[2] { Vec::new() } else { changes(&mut self.sorts, &sh.custom_sorts) },
+            styled,
+            images,
+            meshes,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gui::share_channel;
+    use rbx_dom_weak::{types::Variant, ustr};
+
+    /// The two sides have a share each, as two workers do.
+    #[test]
+    fn notes_cross_between_two_memories_once() {
+        const VIEW: u8 = 1;
+        const SCRIPTS: u8 = 2;
+        let (a, b) = (Ref::new(), Ref::new());
+        let mut view = { let _c = share_channel(VIEW); ViewLink::start() };
+        let mut scripts = { let _c = share_channel(SCRIPTS); ScriptLink::start() };
+        {
+            let _c = share_channel(VIEW);
+            let mut sh = share();
+            sh.hovered.insert(a);
+            sh.drags.push((a, 1, 3.0, 4.0));
+            sh.loaded.insert("rbxassetid://1".into());
+            sh.selection_visible = true;
+        }
+        let notes = { let _c = share_channel(VIEW); view.take() };
+        {
+            let _c = share_channel(SCRIPTS);
+            scripts.apply(notes);
+            let mut sh = share();
+            assert!(sh.hovered.contains(&a) && sh.loaded.contains("rbxassetid://1") && sh.selection_visible);
+            assert_eq!(std::mem::take(&mut sh.drags), [(a, 1, 3.0, 4.0)]);
+            sh.core_requests.push(CoreRequest::Menu);
+            sh.pages.insert(a, (a, b, 0.5, 1));
+            sh.pages_rev += 1;
+            sh.path2d.insert(b, vec![Path2DPointData::default()]);
+            sh.path2d_rev += 1;
+            sh.core_menu_open = true;
+            drop(sh);
+            super::super::update_styled_props(7, &[(a, ustr("Visible"), Variant::Bool(false))], &[], Vec::new());
+        }
+        let notes = { let _c = share_channel(SCRIPTS); scripts.take() };
+        assert_eq!(notes.selection_visible, None, "the view's own change is no news to it");
+        {
+            let _c = share_channel(VIEW);
+            view.apply(notes);
+            let mut sh = share();
+            assert_eq!(std::mem::take(&mut sh.core_requests), [CoreRequest::Menu]);
+            assert_eq!(sh.pages.get(&a), Some(&(a, b, 0.5, 1)));
+            assert!(sh.path2d.contains_key(&b) && sh.core_menu_open);
+            assert_eq!(sh.styled_by_doc[&7][&a].values[&ustr("Visible")], Variant::Bool(false));
+        }
+        // Nothing changed since: nothing travels. Then an entry goes.
+        {
+            let _c = share_channel(SCRIPTS);
+            let quiet = scripts.take();
+            assert!(quiet.pages.is_empty() && quiet.path2d.is_empty() && quiet.styled.is_empty() && quiet.requests.is_empty());
+            assert_eq!(quiet.core_menu_open, None);
+            let mut sh = share();
+            sh.pages.remove(&a);
+            sh.pages_rev += 1;
+            drop(sh);
+            super::super::update_styled_props(7, &[], &[(a, None)], Vec::new());
+        }
+        let notes = { let _c = share_channel(SCRIPTS); scripts.take() };
+        let _c = share_channel(VIEW);
+        let quiet = view.take();
+        assert!(quiet.hovered.is_none() && quiet.loaded.is_empty() && quiet.selection_visible.is_none());
+        view.apply(notes);
+        assert!(share().pages.is_empty() && !share().styled_by_doc.contains_key(&7));
+    }
+}

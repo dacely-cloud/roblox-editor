@@ -68,6 +68,10 @@ pub struct Game {
     /// Every drawn frame may be a picture: it redraws all shadows its lights
     /// need instead of a few lights per frame.
     pub still: bool,
+    /// This frame only waits for the rest of the scene to load (src/nexa_views.rs):
+    /// it updates everything, but draws the world only when a later frame
+    /// needs what that leaves behind (a face of the environment probe).
+    pub only_waits: bool,
     /// A video between two of its frames: this tick updates everything but
     /// draws no picture of the world.
     pub(crate) between_frames: bool,
@@ -490,6 +494,7 @@ impl Game {
             play_input_pose_due: false,
             fixed_dt: None,
             still: false,
+            only_waits: false,
             between_frames: false,
             play_rig: None,
             play_shows_client: true,
