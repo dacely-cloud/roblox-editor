@@ -51,6 +51,28 @@ const EVENTS: &[(&str, &[&str])] = &[
     ("VideoFrame", &["SubtitlesChanged"]),
 ];
 
+/// What does the same here, for members that have such a thing.
+const INSTEAD: &[(&str, &str)] = &[
+    ("FloorWire.", "a Beam"),
+    ("HopperBin.", "a Tool"),
+    ("Lighting.LightAttenuationMode", "each light's Range and Brightness"),
+    ("NavigationGenerator.", "PathfindingService"),
+    ("NavigationLink.", "a PathfindingLink"),
+    ("NavigationMeshConfiguration.", "the agent settings of PathfindingService:CreatePath"),
+    ("NavigationModifier.", "a PathfindingModifier"),
+    ("RocketPropulsion.", "MaxThrust and MaxSpeed"),
+    ("StarterGui.VirtualCursorMode", "GamepadService:EnableGamepadCursor"),
+    ("Workspace.StreamingAdaptiveRadius", "StreamingTargetRadius"),
+];
+
+/// "; use ... instead" for `name` ("Class.Member"), or nothing.
+fn instead(name: &str) -> String {
+    INSTEAD
+        .iter()
+        .find(|(start, _)| name.starts_with(start))
+        .map_or_else(String::new, |(_, other)| format!("; use {other} instead"))
+}
+
 /// What a member that does nothing says of itself.
 #[derive(Clone, Copy)]
 pub enum Silent {
@@ -119,7 +141,7 @@ pub fn of_place(lua: &Lua) {
             continue;
         }
         let more = if more > 0 { format!(" and {more} more") } else { String::new() };
-        lines.push(format!("{name} ({}{more})", w.full_name(first)));
+        lines.push(format!("{name} ({}{more}{})", w.full_name(first), instead(&name)));
     }
     if !lines.is_empty() {
         w.output.push((Level::Warn, format!("Roblox editor: set in this place but without effect here: {}", lines.join(", "))));
@@ -159,7 +181,7 @@ pub fn tell(lua: &Lua, class: &str, member: &str, kind: Silent) {
         Silent::Event => "never fires here",
         Silent::Callback => "is never called here",
     };
-    w.output.push((Level::Warn, format!("Roblox editor: {name} {what}")));
+    w.output.push((Level::Warn, format!("Roblox editor: {name} {what}{}", instead(&name))));
     TOLD.with(|t| t.borrow_mut().insert(name));
 }
 
@@ -311,14 +333,14 @@ mod tests {
         let mut d = Document::new_place();
         let sss = d.find_child(d.dom.root_ref(), "ServerScriptService").unwrap();
         let s = d.dom.insert(sss, InstanceBuilder::new("Script").with_name("T").with_property("Source", r#"
-            local a, b = Instance.new("ColorCorrectionEffect"), Instance.new("ColorCorrectionEffect")
-            a.ColorLutIntensity = a.ColorLutIntensity
+            local a, b = Instance.new("RocketPropulsion"), Instance.new("RocketPropulsion")
+            a.ThrustP = a.ThrustP
             print("same")
-            a.ColorLutIntensity = 0.5
-            b.ColorLutIntensity = 0.25
+            a.ThrustP = 0.5
+            b.ThrustP = 0.25
             game:GetService("SocialService").ShareSheetClosed:Connect(print)
-            a.Enabled = false
-            print(a.ColorLutIntensity, b.ColorLutIntensity)
+            a.MaxSpeed = 1
+            print(a.ThrustP, b.ThrustP)
         "#.to_string()));
         let rt = Runtime::new().unwrap();
         rt.enter(World::new(d, RunMode::Run));
@@ -326,7 +348,7 @@ mod tests {
         rt.run_script(s);
         let out: Vec<String> = rt.leave().output.into_iter().map(|(_, t)| t).collect();
         assert!(out[0].starts_with("same"), "{out:?}");
-        assert_eq!(out[1], "Roblox editor: ColorCorrectionEffect.ColorLutIntensity is kept but has no effect here", "{out:?}");
+        assert_eq!(out[1], "Roblox editor: RocketPropulsion.ThrustP is kept but has no effect here; use MaxThrust and MaxSpeed instead", "{out:?}");
         assert_eq!(out[2], "Roblox editor: SocialService.ShareSheetClosed never fires here", "{out:?}");
         assert!(out[3].starts_with("0.5 0.25"), "{out:?}");
         assert_eq!(out.len(), 4, "{out:?}");
