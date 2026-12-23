@@ -245,8 +245,8 @@ pub fn recolor(default: [f32; 3], color: [f32; 3]) -> [f32; 3] {
 /// always, not only once recoloured (Studio uploads it whenever the
 /// texture manager isn't in its built-in mode): albedo × mix(1, colour,
 /// tint mask) (the shader reads row 2 .w as the flag).
-pub fn set_override_tint(params: &mut [[f32; 4]], entry: usize, doc: &crate::doc::Document, m: u8, use2022: bool, rgb: [u8; 3]) {
-    if (use2022 && m >= 2) || terrain_override(doc, m, use2022).is_some() {
+pub fn set_override_tint(params: &mut [[f32; 4]], entry: usize, m: u8, use2022: bool, overridden: bool, rgb: [u8; 3]) {
+    if (use2022 && m >= 2) || overridden {
         params[entry + 2] = [rgb[0] as f32 / 255.0, rgb[1] as f32 / 255.0, rgb[2] as f32 / 255.0, 1.0];
     }
 }
@@ -359,8 +359,10 @@ pub fn palette_generation(doc: &crate::doc::Document, packs: u64) -> u64 {
         }
     }
     for m in 2..crate::terrain::MATERIAL_SLOTS as u8 {
-        if let Some(tex) = terrain_override(doc, m, crate::doc::use_2022_materials(doc)) {
-            m.hash(&mut h); tex.pack.hash(&mut h); tex.tiling.to_bits().hash(&mut h);
+        for (face, tex) in terrain_overrides(doc, m, crate::doc::use_2022_materials(doc)).iter().enumerate() {
+            if let Some(tex) = tex {
+                (m, face).hash(&mut h); tex.pack.hash(&mut h); tex.tiling.to_bits().hash(&mut h);
+            }
         }
     }
     h.finish()
@@ -419,9 +421,33 @@ mod live_palette_tests {
     }
 }
 
-/// Resolve MaterialService's terrain override with the same base-material guard
-/// used for parts. An invalid name leaves the built-in terrain material active.
-pub fn terrain_override(doc: &crate::doc::Document, m: u8, use2022: bool) -> Option<Tex> {
+/// MaterialService's override of a terrain material for its top, side and
+/// bottom faces: the MaterialVariant of that name and base material, and for a
+/// face the variant's TerrainDetail of that Face, if it has one. An invalid
+/// name leaves the built-in terrain material active.
+pub fn terrain_overrides(doc: &crate::doc::Document, m: u8, use2022: bool) -> [Option<Tex>; 3] {
+    let Some(v) = terrain_variant(doc, m, use2022) else { return Default::default() };
+    let whole = override_tex(doc, v);
+    // (Two for one Face, which the reference rules out: the first.)
+    let mut details = [None; 3];
+    for &c in doc.dom.get_by_ref(v).map_or(&[][..], |i| i.children()) {
+        if doc.class_of(c).is_some_and(|c| c == "TerrainDetail") {
+            // TerrainFace: Top 0, Side 1, Bottom 2, as the palette's faces.
+            let face = match doc.prop(c, "Face") {
+                Some(rbx_dom_weak::types::Variant::Enum(e)) => e.to_u32() as usize,
+                _ => 0,
+            };
+            if let Some(slot) = details.get_mut(face) {
+                slot.get_or_insert(c);
+            }
+        }
+    }
+    // (A detail without a ColorMap leaves the variant's look: an estimate.)
+    details.map(|d| d.and_then(|d| override_tex(doc, d)).or_else(|| whole.clone()))
+}
+
+/// Resolved with the same base-material guard used for parts.
+fn terrain_variant(doc: &crate::doc::Document, m: u8, use2022: bool) -> Option<rbx_dom_weak::types::Ref> {
     use rbx_dom_weak::types::Variant;
     material(m, use2022)?;
     // The slot's own name: a newer slot's table entry is a stand-in's.
@@ -430,8 +456,13 @@ pub fn terrain_override(doc: &crate::doc::Document, m: u8, use2022: bool) -> Opt
     let Variant::String(name) = doc.prop(ms, &format!("{base}Name"))? else { return None };
     if name.is_empty() { return None; }
     let expected = crate::doc::enum_item_value("Material", base)?;
-    let v = doc.dom.descendants_of(ms).find(|v| v.class == "MaterialVariant" && v.name == name
-        && matches!(doc.prop(v.referent(), "BaseMaterial"), Some(Variant::Enum(e)) if e.to_u32() == expected))?.referent();
+    Some(doc.dom.descendants_of(ms).find(|v| v.class == "MaterialVariant" && v.name == name
+        && matches!(doc.prop(v.referent(), "BaseMaterial"), Some(Variant::Enum(e)) if e.to_u32() == expected))?.referent())
+}
+
+/// The textures of a MaterialVariant or a TerrainDetail.
+fn override_tex(doc: &crate::doc::Document, v: rbx_dom_weak::types::Ref) -> Option<Tex> {
+    use rbx_dom_weak::types::Variant;
     let id = |key: &str| {
         let uri = crate::doc::content_string(doc.prop(v, key))
             .or_else(|| crate::doc::content_string(doc.prop(v, &format!("{key}Content"))))?;
@@ -717,22 +748,53 @@ mod override_tests {
             .with_property("BaseMaterial", Variant::Enum(Enum::from_u32(816)))
             .with_property("ColorMap", "rbxassetid://7547307376")
             .with_property("StudsPerTile", 8.0_f32));
-        let tex = terrain_override(&doc, 4, false).unwrap();
+        let tex = terrain_overrides(&doc, 4, false)[0].clone().unwrap();
         assert_eq!(tex.tiling, 0.125);
         assert_eq!(tex.detiling, 0.0);
         let initial = palette_generation(&doc, 0);
         doc.set_prop_live(v, rbx_dom_weak::ustr("StudsPerTile"), Variant::Float32(4.0));
         assert_ne!(initial, palette_generation(&doc, 0));
-        assert_eq!(terrain_override(&doc, 4, false).unwrap().tiling, 0.25);
+        assert_eq!(terrain_overrides(&doc, 4, false)[0].clone().unwrap().tiling, 0.25);
         // The override layer takes CB4's tint form: albedo × MaterialColor.
         let mut params = vec![[0.0f32; 4]; 4];
-        set_override_tint(&mut params, 0, &doc, 4, false, [127, 102, 63]);
+        set_override_tint(&mut params, 0, 4, false, terrain_overrides(&doc, 4, false)[0].is_some(), [127, 102, 63]);
         assert_eq!(params[2], [127.0 / 255.0, 102.0 / 255.0, 63.0 / 255.0, 1.0]);
         doc.set_prop_live(v, rbx_dom_weak::ustr("BaseMaterial"), Variant::Enum(Enum::from_u32(800)));
-        assert!(terrain_override(&doc, 4, false).is_none());
+        assert!(terrain_overrides(&doc, 4, false).iter().all(Option::is_none));
         let mut params = vec![[0.0f32; 4]; 4];
-        set_override_tint(&mut params, 0, &doc, 4, false, [127, 102, 63]);
+        set_override_tint(&mut params, 0, 4, false, terrain_overrides(&doc, 4, false)[0].is_some(), [127, 102, 63]);
         assert_eq!(params[2][3], 0.0);
+    }
+
+    /// TerrainDetail reference: it "overrides the terrain appearance of a
+    /// certain face"; the other faces "are rendered as MaterialVariant
+    /// specified".
+    #[test]
+    fn a_terrain_detail_replaces_one_face() {
+        let mut doc = crate::doc::Document::empty();
+        let ms = doc.dom.insert(doc.dom.root_ref(), InstanceBuilder::new("MaterialService")
+            .with_property("ConcreteName", "Mine"));
+        let v = doc.dom.insert(ms, InstanceBuilder::new("MaterialVariant").with_name("Mine")
+            .with_property("BaseMaterial", Variant::Enum(Enum::from_u32(816)))
+            .with_property("ColorMap", "rbxassetid://11")
+            .with_property("StudsPerTile", 8.0_f32));
+        let faces = |doc: &crate::doc::Document| terrain_overrides(doc, 4, false).map(|t| t.unwrap());
+        let plain = faces(&doc);
+        assert!(plain.iter().all(|t| t.pack == plain[0].pack && t.tiling == 0.125));
+        let before = palette_generation(&doc, 0);
+        let side = doc.dom.insert(v, InstanceBuilder::new("TerrainDetail")
+            .with_property("Face", Variant::Enum(Enum::from_u32(1)))
+            .with_property("ColorMap", "rbxassetid://22")
+            .with_property("StudsPerTile", 4.0_f32));
+        let detailed = faces(&doc);
+        assert_eq!([detailed[0].pack, detailed[2].pack], [plain[0].pack; 2]);
+        assert_ne!(detailed[1].pack, plain[1].pack);
+        assert_eq!(detailed.each_ref().map(|t| t.tiling), [0.125, 0.25, 0.125]);
+        let added = palette_generation(&doc, 0);
+        assert_ne!(before, added);
+        doc.set_prop_live(side, rbx_dom_weak::ustr("Face"), Variant::Enum(Enum::from_u32(2)));
+        assert_eq!(faces(&doc)[2].pack, detailed[1].pack);
+        assert_ne!(added, palette_generation(&doc, 0));
     }
 
     #[test]

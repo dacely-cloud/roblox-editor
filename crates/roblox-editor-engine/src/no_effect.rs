@@ -24,6 +24,7 @@ const PROPERTIES: &[(&str, &[&str])] = &[
     ("GroundController", &["AccelerationLean"]),
     ("RocketPropulsion", &["ThrustD", "ThrustP"]),
     ("InputBinding", &["PointerIndex"]),
+    ("NavigationMeshConfiguration", &["AgentHeight", "AgentMaxSlopeAngle", "AgentMaxStepHeight", "AgentRadius", "SupportedMaterials"]),
     ("TextChannelWindow", &["ShowAvatars"]),
     ("Tool", &["ToolTip"]),
 ];

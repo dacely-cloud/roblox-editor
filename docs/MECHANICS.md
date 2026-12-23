@@ -3239,8 +3239,10 @@ its terrain_ui module declaration; the real checkout was not restored.
 `terrain_mat::palette_generation` fingerprints the current MaterialColors bytes,
 material table selection and resolved terrain variants on each upload check.
 A runtime palette write therefore invalidates GPU parameters independently of
-mesh reconstruction. `terrain_override` resolves MaterialService.<Material>Name
-only against MaterialVariants with that BaseMaterial. Authored ColorMap,
+mesh reconstruction. `terrain_overrides` resolves MaterialService.<Material>Name
+only against MaterialVariants with that BaseMaterial; a TerrainDetail in the
+variant replaces its textures and StudsPerTile on one Face (documented; that a
+detail without a ColorMap changes nothing is an estimate). Authored ColorMap,
 NormalMap, RoughnessMap and MetalnessMap use the asynchronous material-pack
 loader; StudsPerTile controls projection density and variant faces have no
 random rotation or offset. These paths still require Studio image parity

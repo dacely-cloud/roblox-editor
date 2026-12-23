@@ -141,6 +141,7 @@ non-Linux quota selection need further comparison.
 | Frustum streaming, predictive streaming | **done**: Player.FrustumStreaming (all four modes) and Workspace.PredictiveStreamingMode, for local, several and networked players. Open: Roblox's numbers for Automatic and for a prediction's size and life are not published (docs/MECHANICS.md). |
 | [Physics replay](../checks/parity/rollback-physics.md) | Replay steps predicted physics, Humanoids and supported animation clocks with historical inputs, including speed and fade edits during fixed callbacks. Reconciliation includes implicit defaults on predicted keys. Conveyor and turntable motion survives replay. Nonpredicted colliders use current poses and solver caches are not rewound. |
 | Avatar rules | **done**: body, clothing, accessory, collision and animation rules, from the place, a table, an AvatarRules tree or a description. Open: AnimationPacksMode StandardR6 plays the standard R15 clips, because its clip ids are not published; a character spawned under StandardR15 has the standard clips as its own when a script changes it to PlayerChoice; an accessory limit sees the Handle's box, not its mesh; a held Tool keeps its own touch and query settings under a hitbox. |
+| NavigationMeshConfiguration | Stored; no public page says how paths take it. Output says so once. |
 | InputBinding.PointerIndex | It is stored (no public page says what it selects). InputActionLabel is drawn in Play, not while editing. |
 | [ProximityPrompt](../checks/parity/proximity-prompt.md) | Server checks the sending player and activation distance. Enabled and hold timing follow rollout flags. Line of sight stays client-side as in the inspected Studio build. |
 
@@ -480,11 +481,12 @@ Early Access). Still open:
   properties found; not added.
 - **SDF terrain, Virtual Texturing**: need a public serialization format
   for the new terrain data and API documentation; nothing to build against.
+- **Terrain overrides** (MaterialVariant, TerrainDetail) do not follow
+  MaterialPattern Organic, EmissiveStrength or EmissiveTint on terrain.
 - **MaterialVariant textures** pack at 1024² (`matpack` LAYER_SIZE) where
   4K ColorMaps load at 4096 on desktop (devforum 4316229).
-- **Release notes 749 to 751, renderer side, not done**: ParticleEmitter's
-  secondary texture with scrolling, rotation and warp (749);
-  ColorCorrectionEffect.ColorLutContent from an EditableImage, automatic
+- **Release notes 749 to 751, renderer side, not done**:
+  ColorCorrectionEffect.ColorLutContent (its layout is not public), automatic
   resolution scaling by device memory, fewer ambient-occlusion creases near
   the camera, narrow spot and surface light banding at half precision (750);
   MaterialService:SetUse2022Materials (in the current API dump).

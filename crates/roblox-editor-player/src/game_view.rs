@@ -3213,13 +3213,13 @@ impl Game {
             // grey Concrete and Slate pads); another colour turns its luma and
             // chroma from the default's to it.
             let [k, cs, sn] = roblox_editor_core::terrain_mat::recolor(unit(t.default_color), unit(rgb));
-            for face in 0..3u8 {
+            let overrides = roblox_editor_core::terrain_mat::terrain_overrides(&self.doc, m, use2022);
+            for (face, ovr) in (0..3u8).zip(overrides) {
                 let i = roblox_editor_core::terrain::palette(m, face) as usize * 4;
                 let mut layer = -1.0f32;
                 // A MaterialService override's loaded ColorMap: its mean is
                 // the decoration grass blade base (matpack::mean_albedo).
                 let mut blade_base = None;
-                let ovr = roblox_editor_core::terrain_mat::terrain_override(&self.doc, m, use2022);
                 let is_override = ovr.is_some();
                 let tex = ovr.or_else(|| t.faces[face as usize].clone()).unwrap_or_default();
                 if self.terrain_present[m as usize] && tex.pack != 0 {
@@ -3254,7 +3254,7 @@ impl Game {
                     params[i + 3] = [b[0], b[1], b[2], 1.0];
                 }
                 roblox_editor_core::terrain_mat::set_emissive(&mut params, i, m);
-                roblox_editor_core::terrain_mat::set_override_tint(&mut params, i, &self.doc, m, use2022, rgb);
+                roblox_editor_core::terrain_mat::set_override_tint(&mut params, i, m, use2022, is_override, rgb);
             }
         }
         if std::env::var_os("ROBLOX_EDITOR_PALETTE_DEBUG").is_some() {
