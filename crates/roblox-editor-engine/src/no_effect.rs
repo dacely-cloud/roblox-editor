@@ -21,24 +21,16 @@ const PROPERTIES: &[(&str, &[&str])] = &[
     ("CompressorSoundEffect", &["SideChain"]),
     ("ColorCorrectionEffect", &["ColorLutContent", "ColorLutIntensity"]),
     ("ParticleEmitter2D", PARTICLE_LAYERS),
-    ("AvatarCollisionRules", &["HitboxSize", "TouchAndQueryDetectionMode"]),
     ("Dialog", &["BehaviorType", "ConversationDistance", "GoodbyeChoiceActive", "GoodbyeDialog", "InitialPrompt", "Purpose", "TriggerDistance", "TriggerOffset"]),
     ("DialogChoice", &["GoodbyeChoiceActive", "GoodbyeDialog", "ResponseDialog", "UserDialog"]),
-    ("DragDetector", &["ActivatedCursorIcon", "GamepadModeSwitchKeyCode", "RunLocally", "TrackballRadialPullFactor", "TrackballRollFactor"]),
-    ("UIDragDetector", &["ActivatedCursorIcon", "SelectionModeDragSpeed", "SelectionModeRotateSpeed", "UIDragSpeedAxisMapping"]),
-    ("GuiButton", &["HoverHapticEffect", "PressHapticEffect"]),
-    ("GuiService", &["AutoSelectGuiEnabled", "GuiNavigationEnabled"]),
+    ("GuiService", &["GuiNavigationEnabled"]),
     ("HandleAdornment", &["AdornCullingMode"]),
     ("Humanoid", &["AutomaticScalingEnabled"]),
     ("GroundController", &["AccelerationLean"]),
-    ("InputBinding", &["PointerIndex", "PressedThreshold", "ReleasedThreshold"]),
-    ("ProximityPrompt", &["MaxIndicatorDistance"]),
-    ("ProximityPromptService", &["MaxIndicatorsVisible", "MaxPromptsVisible"]),
+    ("InputBinding", &["PointerIndex"]),
     ("StarterPlayer", &["CharacterBreakJointsOnDeath", "ClassicDeath", "UserEmotesEnabled"]),
-    ("SurfaceGui", &["ToolPunchThroughDistance"]),
     ("TextChannelWindow", &["ShowAvatars"]),
     ("Tool", &["ToolTip"]),
-    ("Workspace", &["AirTurbulenceIntensity"]),
 ];
 
 const PARTICLE_LAYERS: &[&str] = &[
@@ -49,10 +41,8 @@ const PARTICLE_LAYERS: &[&str] = &[
 
 const EVENTS: &[(&str, &[&str])] = &[
     ("AvatarCreationService", &["AvatarAssetModerationCompleted", "AvatarModerationCompleted", "AvatarOutfitModerationCompleted"]),
-    ("CaptureService", &["CaptureBegan", "CaptureEnded", "CaptureSaved", "UserCaptureSaved"]),
-    ("CommerceService", &["PromptCommerceProductPurchaseFinished"]),
+    ("CaptureService", &["CaptureSaved", "UserCaptureSaved"]),
     ("HopperBin", &["Deselected", "Selected"]),
-    ("MarketplaceService", &["PromptBulkPurchaseFinished"]),
     ("SocialService", &["ShareSheetClosed"]),
     ("VideoFrame", &["SubtitlesChanged"]),
 ];
@@ -134,14 +124,14 @@ mod tests {
         let mut d = Document::new_place();
         let sss = d.find_child(d.dom.root_ref(), "ServerScriptService").unwrap();
         let s = d.dom.insert(sss, InstanceBuilder::new("Script").with_name("T").with_property("Source", r#"
-            local a, b = Instance.new("ProximityPrompt"), Instance.new("ProximityPrompt")
-            a.MaxIndicatorDistance = a.MaxIndicatorDistance
+            local a, b = Instance.new("Tool"), Instance.new("Tool")
+            a.ToolTip = a.ToolTip
             print("same")
-            a.MaxIndicatorDistance = 5
-            b.MaxIndicatorDistance = 7
-            game:GetService("MarketplaceService").PromptBulkPurchaseFinished:Connect(print)
-            a.HoldDuration = 1
-            print(a.MaxIndicatorDistance, b.MaxIndicatorDistance)
+            a.ToolTip = "5"
+            b.ToolTip = "7"
+            game:GetService("SocialService").ShareSheetClosed:Connect(print)
+            a.CanBeDropped = false
+            print(a.ToolTip, b.ToolTip)
         "#.to_string()));
         let rt = Runtime::new().unwrap();
         rt.enter(World::new(d, RunMode::Run));
@@ -149,8 +139,8 @@ mod tests {
         rt.run_script(s);
         let out: Vec<String> = rt.leave().output.into_iter().map(|(_, t)| t).collect();
         assert!(out[0].starts_with("same"), "{out:?}");
-        assert_eq!(out[1], "Roblox editor: ProximityPrompt.MaxIndicatorDistance is kept but has no effect here", "{out:?}");
-        assert_eq!(out[2], "Roblox editor: MarketplaceService.PromptBulkPurchaseFinished never fires here", "{out:?}");
+        assert_eq!(out[1], "Roblox editor: Tool.ToolTip is kept but has no effect here", "{out:?}");
+        assert_eq!(out[2], "Roblox editor: SocialService.ShareSheetClosed never fires here", "{out:?}");
         assert!(out[3].starts_with("5 7"), "{out:?}");
         assert_eq!(out.len(), 4, "{out:?}");
     }
