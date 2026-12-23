@@ -235,21 +235,12 @@ local function labelOf(object)
 	return if #texts > 0 then clean(table.concat(texts, ", "), 80) else clean(object.Name, 80)
 end
 
--- The windows Roblox itself opens over a game. Their buttons spend Robux or change the
--- person's account, so only the person presses them. They are never listed, and no input
--- leaves this script while one is open.
-local ROBLOX_WINDOWS = { PurchasePrompt = "purchase", InExperienceShop = "purchase", RobloxSubscriptionPurchaseOverlay = "subscription",
-	CancelSubscriptionApp = "subscription", GroupJoinPrompt = "group", EventRsvpPrompt = "event", GameInvite = "invite",
-	ExperienceNotificationPrompt = "notification" }
-
-local function robloxWindow()
-	local gui = player:FindFirstChildOfClass("PlayerGui")
-	for _, screen in if gui then gui:GetChildren() else {} do
-		local kind = ROBLOX_WINDOWS[screen.Name]
-		if kind and screen:IsA("ScreenGui") and screen.Enabled then return kind, screen end
-	end
-	return nil
-end
+-- The words of the window in which Roblox itself asks the person something, or nil. Its
+-- buttons spend Robux or change the person's account, so only the person presses them. The
+-- player says so with every call (play_control.rs), because a game script cannot see it.
+local question
+-- Whether the player that runs this holds the input back while a question is open.
+local guarded = false
 
 -- What a button belongs to when its own words do not tell, such as the "+" of a line that says
 -- "Volume: 5". It is the text in the same row that is closest to it.
@@ -303,7 +294,7 @@ local function interface()
 		for _, child in object:GetChildren() do visit(child, inside) end
 	end
 	for _, screen in gui:GetChildren() do
-		if screen:IsA("ScreenGui") and screen.Enabled and screen.Name ~= "ProximityPrompts" and screen.Name ~= "TouchGui" and not ROBLOX_WINDOWS[screen.Name] then visit(screen, false) end
+		if screen:IsA("ScreenGui") and screen.Enabled and screen.Name ~= "ProximityPrompts" and screen.Name ~= "TouchGui" then visit(screen, false) end
 	end
 	nameRows(buttons, texts)
 	table.sort(texts, function(a, b) return a.size > b.size end)
@@ -588,13 +579,8 @@ local function describe()
 	else
 		table.insert(parts, if Players.CharacterAutoLoads then "the character has not entered yet" else "no character")
 	end
-	local window, screen = robloxWindow()
-	if window then
-		local words = {}
-		for _, label in screen:GetDescendants() do
-			if label:IsA("TextLabel") and label.Visible and #words < 3 then table.insert(words, clean(label.Text, 120)) end
-		end
-		table.insert(parts, 1, `Roblox's own {window} window is open and waits for the person: "{table.concat(words, " ")}"`)
+	if question then
+		table.insert(parts, 1, `Roblox's own window is open and waits for the person: "{clean(question, 360)}"`)
 	end
 	local list, held = tools()
 	if held then table.insert(parts, "holding " .. clean(held.Name, 40)) end
@@ -650,7 +636,7 @@ local function observe()
 	-- An act waits for a character that is about to enter.
 	if root or Players.CharacterAutoLoads then for _, act in { "move-to", "jump", "look", "use", "equip" } do table.insert(acts, act) end end
 	if cut then state ..= ", more things further away are not listed" end
-	return { state = state, items = items, acts = acts }
+	return { state = state, items = items, acts = acts, guarded = guarded }
 end
 
 ---------------------------------------------------------------- acts
@@ -667,7 +653,7 @@ local STANDSTILL = 5
 -- clock would be let go before a prompt has seen it long enough.
 local function frame(input)
 	input = input or {}
-	if (pressing or input.button or input.keys or input.wheel or input.text) and robloxWindow() then
+	if (pressing or input.button or input.keys or input.wheel or input.text) and question then
 		-- Let go away from the window, so that a button held down cannot press what just opened.
 		if pressing then coroutine.yield({ point = { -50, -50 }, button = true }) end
 		pressing = false
@@ -1290,8 +1276,7 @@ end
 
 local function changes(before)
 	local after, words = snapshot(), {}
-	local window = robloxWindow()
-	if window then table.insert(words, `Roblox's own {window} window is open; only the person can answer it`) end
+	if question then table.insert(words, `Roblox's own window is open; only the person can answer it: "{clean(question, 160)}"`) end
 	if after.seat ~= before.seat then
 		table.insert(words, if after.seat then `the character is now sitting on {seatName(after.seat)}` else "the character is no longer sitting")
 	end
@@ -1808,7 +1793,8 @@ local function step(dt)
 	return out
 end
 
-return function(name, text)
+return function(name, text, asked, guard)
+	question, guarded = asked, guard == true
 	local value = HttpService:JSONDecode(text)
 	local result
 	if name == "observe" then result = observe()

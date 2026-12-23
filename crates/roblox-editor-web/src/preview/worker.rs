@@ -354,11 +354,12 @@ impl WorkerPreview {
         self.player.control(call, value)
     }
 
-    /// Holds an act's keys and pointer for the next frame.
-    pub fn steer(&mut self, hold: &str) -> Result<(), JsValue> {
-        self.player.steer(hold)?;
+    /// Holds an act's keys and pointer for the next frame. False ends the act:
+    /// Roblox's own interface was in the way of the last one.
+    pub fn steer(&mut self, hold: &str) -> Result<bool, JsValue> {
+        let taken = self.player.steer(hold)?;
         self.repaint.asap();
-        Ok(())
+        Ok(taken)
     }
 
     /// Lets go of everything an act holds.

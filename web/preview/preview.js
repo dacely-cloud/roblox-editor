@@ -738,7 +738,7 @@ async function boot(origin, isolated) {
       }
     });
     status.textContent = 'Waiting for a place or model…';
-    if (!failed) post({channel, type: 'ready', renderer: desktop ? player.renderer : undefined, frames: true, assetUpdates: true, assetReplies: true, output: true, mute: true, quality: true, control: true, packageBytes: PACKAGE_BYTES});
+    if (!failed) post({channel, type: 'ready', renderer: desktop ? player.renderer : undefined, frames: true, assetUpdates: true, assetReplies: true, output: true, mute: true, quality: true, control: true, guarded: true, packageBytes: PACKAGE_BYTES});
   } catch {
     fail(graphicsBlocked()
       ? 'Your browser still pauses 3D graphics after the GPU crashed. Wait two minutes, then retry.'
