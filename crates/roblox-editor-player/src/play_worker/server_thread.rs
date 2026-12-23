@@ -196,19 +196,47 @@ mod tests {
         Some(pose(&game.doc, game.doc.find_named(model, "HumanoidRootPart")?)?.pos)
     }
 
-    /// Every server step takes a second: the player keeps walking.
+    /// A number attribute of the Workspace the player sees.
+    fn count(game: &Game, name: &str) -> f64 {
+        let Some(Variant::Attributes(all)) = game.doc.workspace().and_then(|ws| game.doc.prop(ws, "Attributes")) else { return 0.0 };
+        match all.get(name) {
+            Some(Variant::Float64(v)) => *v,
+            _ => 0.0,
+        }
+    }
+
+    /// One server step takes seconds: the player walks on during it. The
+    /// client's steps are counted between the ends of two server steps, each
+    /// longer than the last: however slowly a loaded computer steps the
+    /// client, some server step is long enough to hold many of its steps,
+    /// while a client held by its server gets one or two in any of them.
     #[test]
     fn a_busy_server_does_not_hold_the_players_character() {
+        const STEPS: f64 = 30.0;
         let mut game = Game::new(None);
         game.doc = Document::new_place();
-        let scripts = game.doc.find_child(game.doc.dom.root_ref(), "ServerScriptService").unwrap();
-        game.doc.dom.insert(
-            scripts,
-            rbx_dom_weak::InstanceBuilder::new("Script").with_name("Busy").with_property(
-                "Source",
-                "game.Players.PlayerAdded:Wait().CharacterAdded:Wait() task.wait(3)
-                 while true do local t = os.clock() while os.clock() - t < 1 do end task.wait() end",
-            ),
+        let mut script = |service: &str, folder: Option<&str>, class: &str, source: &str| {
+            let service = game.doc.find_child(game.doc.dom.root_ref(), service).unwrap();
+            let parent = folder.map_or(service, |f| game.doc.find_child(service, f).unwrap());
+            game.doc.dom.insert(parent, rbx_dom_weak::InstanceBuilder::new(class).with_name("Counts").with_property("Source", source));
+        };
+        script(
+            "ServerScriptService",
+            None,
+            "Script",
+            "game.Players.PlayerAdded:Wait().CharacterAdded:Wait() task.wait(1)
+             local n = 0
+             while true do
+                 n += 1
+                 local t = os.clock() while os.clock() - t < math.min(n, 8) do end
+                 workspace:SetAttribute('Busy', n) task.wait()
+             end",
+        );
+        script(
+            "StarterPlayer",
+            Some("StarterPlayerScripts"),
+            "LocalScript",
+            "local n = 0 game:GetService('RunService').Heartbeat:Connect(function() n += 1 workspace:SetAttribute('Steps', n) end)",
         );
         let mut player = start(&mut game).unwrap();
         let ctx = egui::Context::default();
@@ -219,30 +247,49 @@ mod tests {
             root(game)
         };
         let begin = Instant::now();
-        while begin.elapsed() < Duration::from_secs(5) || root(&game).is_none() {
-            assert!(begin.elapsed() < Duration::from_secs(60));
-            frame(&mut game);
+        let mut standing = 0.0;
+        while count(&game, "Busy") < 1.0 || root(&game).is_none() || count(&game, "Steps") < standing + STEPS {
+            assert!(begin.elapsed() < Duration::from_secs(120), "no busy server");
+            let was = root(&game);
+            let at = frame(&mut game);
+            // (until it has landed)
+            if was.zip(at).is_none_or(|(a, b)| (a.y - b.y).abs() > 1e-3) {
+                standing = count(&game, "Steps");
+            }
         }
         let key = egui::Event::Key { key: egui::Key::W, physical_key: Some(egui::Key::W), pressed: true, repeat: false, modifiers: Default::default() };
         game.phys.ingest_events(&[key]);
-        let from = root(&game).unwrap();
-        let (mut last, mut moved, mut still) = (from, Instant::now(), Duration::ZERO);
-        // The character steps with the frames drawn, however few a loaded computer
-        // draws; held by the server, it would get about one a second.
         let walk = Instant::now();
-        let mut frames = 0;
-        while walk.elapsed() < Duration::from_secs(3) || frames < 60 {
-            assert!(walk.elapsed() < Duration::from_secs(20), "drew {frames} frames");
+        // Where the server step that runs now began: the client's steps, the
+        // place, the time, and the longest it stood still since.
+        let mut from: Option<(f64, glam::Vec3, Instant, glam::Vec3, Instant, Duration)> = None;
+        let mut why = String::new();
+        loop {
+            assert!(walk.elapsed() < Duration::from_secs(120), "held by its server: {why}");
+            let busy = count(&game, "Busy");
             let at = frame(&mut game).unwrap();
-            frames += 1;
-            if at.distance(last) > 0.01 {
-                still = still.max(moved.elapsed());
-                (last, moved) = (at, Instant::now());
+            let steps = count(&game, "Steps");
+            let now = Instant::now();
+            if count(&game, "Busy") == busy {
+                if let Some((_, _, _, last, moved, still)) = from.as_mut() {
+                    if at.distance(*last) > 0.01 {
+                        *still = (*still).max(moved.elapsed());
+                        (*last, *moved) = (at, now);
+                    }
+                }
+                continue;
             }
+            if let Some((steps0, at0, began, _, moved, still)) = from {
+                let (steps, walked, took) = (steps - steps0, at.distance(at0), now - began);
+                let still: Duration = still.max(now - moved);
+                let due = 0.8 * steps as f32 * STEP as f32 * 16.0;
+                if steps >= STEPS && walked > due && still < took / 2 {
+                    break;
+                }
+                why = format!("{steps} steps, {walked} of {due} studs, still for {still:?} in a server step of {took:?}");
+            }
+            from = Some((steps, at, now, at, now, Duration::ZERO));
         }
-        let due = frames as f32 * STEP as f32 * 16.0;
-        assert!(last.distance(from) > 0.8 * due, "walked {} of {due}", last.distance(from));
-        assert!(still < Duration::from_millis(700), "stood still for {still:?}");
         // A window that draws nothing: the server's publications do not pile up.
         let time = game.play.as_ref().unwrap().time;
         thread::sleep(Duration::from_millis(500));

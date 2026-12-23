@@ -309,6 +309,12 @@ impl GameState {
         self.audio = Some(Audio::silent());
     }
 
+    /// Whether a Sound (by the ref its voice goes by) has a voice that plays.
+    #[cfg(test)]
+    pub(crate) fn plays_sound(&self, r: Ref) -> bool {
+        self.audio.as_ref().is_some_and(|a| a.is_playing(sound_key(r)))
+    }
+
     #[cfg(test)]
     pub(crate) fn is_audio_local_muted(&self) -> Option<bool> {
         self.audio.as_ref().map(|a| a.is_local_muted())

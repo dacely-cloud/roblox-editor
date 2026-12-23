@@ -5356,6 +5356,7 @@ impl Game {
         }
         let viewed = self.play.as_ref().map_or(0, |s| s.viewed_client);
         if server {
+            self.npc_keep_dead();
             self.replicate_with(true, false);
             self.deliver_to_clients();
         }
@@ -8795,6 +8796,7 @@ impl Game {
         // auto-equip on character touch) and SpawnLocation team checkpoints.
         self.process_workspace_tool_pickups(&phase.part_touches);
         self.process_spawn_location_touches(&phase.part_touches);
+        self.npc_keep_dead();
         if client_count > 1 {
             self.swap_client(0);
         }
@@ -12804,6 +12806,18 @@ mod character_weld_and_fall_tests {
             _G.old.Humanoid.Health = 0
             task.delay(0.5, function() _G.old.Humanoid.Health = 25 end)
         "#), None);
+        // (every frame's Health at the client, not only the last one's)
+        assert_eq!(game.run_luau(Side::Client, r#"
+            local humanoid = game:GetService("Players").LocalPlayer.Character.Humanoid
+            _G.seen, _G.dead = {}, false
+            game:GetService("RunService").Heartbeat:Connect(function()
+                _G.dead = _G.dead or humanoid.Health == 0
+                if _G.dead and humanoid.Health ~= 0 then table.insert(_G.seen, humanoid.Health) end
+            end)
+            humanoid.HealthChanged:Connect(function(health)
+                if _G.dead and health ~= 0 then table.insert(_G.seen, health) end
+            end)
+        "#), None);
         tick(&mut game, 20);
         assert_eq!(game.run_luau(Side::Server, "assert(_G.died == 1, 'died ' .. _G.died)"), None);
         tick(&mut game, 150);
@@ -12814,7 +12828,8 @@ mod character_weld_and_fall_tests {
         "#), None);
         assert_eq!(game.run_luau(Side::Client, r#"
             local health = game:GetService("Players").LocalPlayer.Character.Humanoid.Health
-            assert(health == 0, "client health " .. health)
+            assert(_G.dead and health == 0, "client health " .. health)
+            assert(#_G.seen == 0, "client saw " .. table.concat(_G.seen, ", "))
         "#), None);
     }
 
