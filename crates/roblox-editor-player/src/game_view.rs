@@ -1341,7 +1341,7 @@ impl Game {
                                                 renderer.pose_mesh(&device, &queue, have, &base, &palette, scale, origin, true)
                                             } else {
                                                 let req = roblox_editor_render::skin_gpu::Request { key: mesh_id, base: &base, palette: &palette, scale, origin };
-                                                renderer.skin_mesh(&device, &queue, have, &req)
+                                                renderer.skin_mesh(&device, have, &req)
                                             }
                                         }
                                     };
@@ -1821,7 +1821,7 @@ impl Game {
                                         } else {
                                             let ckey = format!("r15cloth|{name}|{sid}");
                                             let req = roblox_editor_render::skin_gpu::Request { key: &ckey, base: &cb, palette, scale: *scale, origin: *origin };
-                                            renderer.skin_mesh(&device, &queue, have, &req)
+                                            renderer.skin_mesh(&device, have, &req)
                                         }
                                     }
                                 };
@@ -2016,7 +2016,7 @@ impl Game {
                             } else {
                                 let dkey = format!("{}|decal{}", skin_base.as_ref().map(|s| s.0.as_str()).unwrap_or(""), dec.face);
                                 let req = roblox_editor_render::skin_gpu::Request { key: &dkey, base: &db, palette, scale: *scale, origin: *origin };
-                                renderer.skin_mesh(&device, &queue, have, &req)
+                                renderer.skin_mesh(&device, have, &req)
                             };
                             roblox_editor_render::skin::set_slot_tag(sp.r, tag, idx, corners);
                             let dkey = format!("{}|decal{}", skin_base.as_ref().map(|s| s.0.as_str()).unwrap_or(""), dec.face);
@@ -2291,7 +2291,7 @@ impl Game {
                                 renderer.pose_mesh(&device, &queue, have, &gm.base, &palette, Vec3::ONE, Vec3::ZERO, false)
                             } else {
                                 let req = roblox_editor_render::skin_gpu::Request { key: &gm.key, base: &gm.base, palette: &palette, scale: Vec3::ONE, origin: Vec3::ZERO };
-                                renderer.skin_mesh(&device, &queue, have, &req)
+                                renderer.skin_mesh(&device, have, &req)
                             };
                             roblox_editor_render::skin::set_slot(slot_key, mesh, corners);
                             recipe.jobs.push(SkinJob {
@@ -5784,7 +5784,7 @@ fn repose(
             renderer.pose_mesh(device, queue, have, &job.base, palette, scale, origin, job.colors)
         } else {
             let req = roblox_editor_render::skin_gpu::Request { key: &job.key, base: &job.base, palette, scale, origin };
-            renderer.skin_mesh(device, queue, have, &req)
+            renderer.skin_mesh(device, have, &req)
         };
         skin::set_slot_tag(part, tag, idx, corners);
         if idx != job.mesh {

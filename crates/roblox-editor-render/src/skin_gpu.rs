@@ -9,7 +9,10 @@
 //!   usage, uvs and vertex colours written once), a palette buffer (3 × vec4
 //!   per bone: rows of current × bind⁻¹ in part space) and its parameters.
 //! - Per frame the CPU only computes the palette (skin.rs `matrices`) and
-//!   writes it (48 bytes a bone); the dispatch rewrites words 0..6 and 16
+//!   writes it (48 bytes a bone). The palettes and parameters of all parts
+//!   lie in one buffer (`Arena`), written once a frame: two small writes a
+//!   part were 38% of the drawing thread's instructions in a city with some
+//!   thirty skinned parts. The dispatch rewrites words 0..6 and 16
 //!   of each 68-byte vertex (shader `Vertex`: pos, normal, tangent) and
 //!   leaves uv, projection and colour alone.
 //!
@@ -132,24 +135,85 @@ impl Source {
 
 /// One skinned part's GPU state.
 struct Job {
-    palette: wgpu::Buffer,
-    params: wgpu::Buffer,
-    bind: wgpu::BindGroup,
+    src: Arc<Source>,
+    /// The mesh slot's vertex buffer, which the pass writes.
+    vbuf: wgpu::Buffer,
+    /// Made by `encode`, and again when the arena got a new buffer.
+    bind: Option<wgpu::BindGroup>,
     bones: u32,
-    corners: u32,
-    /// The mesh slot (Renderer::meshes index without built-ins) it writes.
-    slot: u32,
-    /// The vertex buffer the bind group writes into (to notice a reslot).
-    vbuf_id: usize,
+    /// Its bytes in the arena: the parameters, then the palette.
+    at: Region,
+    due: bool,
+    /// Its bytes changed since the arena was last uploaded.
+    written: bool,
     /// `Source::posed_half` of the pose it holds.
     half: Option<Vec3>,
 }
 
+/// `len` bytes of the arena from `start`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Region {
+    start: usize,
+    len: usize,
+}
+
+const PARAMS_BYTES: usize = 80;
+/// Changed regions no further apart than this go up in one write: the bytes
+/// between them cost less than another write.
+const UPLOAD_GAP: usize = 4096;
+
+/// The parameters and palettes of every skinned part, in one GPU buffer.
+struct Arena {
+    buf: Option<wgpu::Buffer>,
+    /// What `buf` holds, or will after the next upload.
+    data: Vec<u8>,
+    /// Regions of parts that went away.
+    free: Vec<Region>,
+    /// What a binding's offset has to be a multiple of.
+    align: usize,
+}
+
+impl Arena {
+    fn new(align: usize) -> Self {
+        Arena { buf: None, data: Vec::new(), free: Vec::new(), align }
+    }
+
+    /// Room for the parameters and `bones` matrices.
+    fn take(&mut self, bones: u32) -> Region {
+        let len = (self.palette_at() + bones as usize * 48).next_multiple_of(self.align);
+        if let Some(i) = self.free.iter().position(|f| f.len == len) {
+            return self.free.swap_remove(i);
+        }
+        let start = self.data.len();
+        self.data.resize(start + len, 0);
+        Region { start, len }
+    }
+
+    /// Where a region's palette starts within it.
+    fn palette_at(&self) -> usize {
+        PARAMS_BYTES.next_multiple_of(self.align)
+    }
+
+    /// Joins `regions` (sorted here) into the spans to write.
+    fn spans(mut regions: Vec<Region>) -> Vec<Region> {
+        regions.sort_unstable_by_key(|r| r.start);
+        let mut out: Vec<Region> = Vec::new();
+        for r in regions {
+            match out.last_mut() {
+                Some(l) if r.start <= l.start + l.len + UPLOAD_GAP => l.len = r.start + r.len - l.start,
+                _ => out.push(r),
+            }
+        }
+        out
+    }
+}
+
 #[cfg(target_arch = "wasm32")]
-impl Drop for Job {
+impl Drop for Arena {
     fn drop(&mut self) {
-        self.palette.destroy();
-        self.params.destroy();
+        if let Some(b) = &self.buf {
+            b.destroy();
+        }
     }
 }
 
@@ -160,6 +224,7 @@ pub struct SkinGpu {
     sources: HashMap<String, Arc<Source>>,
     jobs: HashMap<u32, Job>,
     due: Vec<u32>,
+    arena: Arena,
     /// Bytes written to the GPU for skinning since the last `take_bytes`.
     pub bytes: u64,
 }
@@ -181,8 +246,10 @@ impl SkinGpu {
     }
 
     pub fn new(device: &wgpu::Device, compute: bool) -> Self {
+        let limits = device.limits();
+        let arena = Arena::new(limits.min_uniform_buffer_offset_alignment.max(limits.min_storage_buffer_offset_alignment).max(16) as usize);
         if !compute {
-            return SkinGpu { pipeline: None, sources: HashMap::new(), jobs: HashMap::new(), due: Vec::new(), bytes: 0 };
+            return SkinGpu { pipeline: None, sources: HashMap::new(), jobs: HashMap::new(), due: Vec::new(), arena, bytes: 0 };
         }
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("skinning"),
@@ -196,7 +263,7 @@ impl SkinGpu {
             compilation_options: Default::default(),
             cache: crate::pipeline_cache::current(),
         });
-        SkinGpu { pipeline: Some(pipeline), sources: HashMap::new(), jobs: HashMap::new(), due: Vec::new(), bytes: 0 }
+        SkinGpu { pipeline: Some(pipeline), sources: HashMap::new(), jobs: HashMap::new(), due: Vec::new(), arena, bytes: 0 }
     }
 
     fn source(&mut self, device: &wgpu::Device, key: &str, base: &crate::skin::Base) -> Arc<Source> {
@@ -241,64 +308,32 @@ impl SkinGpu {
     pub fn queue(
         &mut self,
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
         slot: u32,
         vbuf: &wgpu::Buffer,
         req: &Request,
     ) {
-        let Some(pipeline) = self.pipeline.clone() else { return };
+        if self.pipeline.is_none() {
+            return;
+        }
         let src = self.source(device, req.key, req.base);
         let bones = req.palette.len().max(1) as u32;
-        let vbuf_id = vbuf as *const wgpu::Buffer as usize;
-        let stale = self
-            .jobs
-            .get(&slot)
-            .is_none_or(|j| j.bones != bones || j.corners != src.corners || j.vbuf_id != vbuf_id || j.slot != slot);
-        if stale {
-            let palette = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("skin palette"),
-                size: bones as u64 * 48,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            let params = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("skin params"),
-                size: 80,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("skinning"),
-                layout: &pipeline.get_bind_group_layout(0),
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: params.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: src.buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 2, resource: palette.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 3, resource: vbuf.as_entire_binding() },
-                ],
-            });
-            self.jobs.insert(slot, Job { palette, params, bind, bones, corners: src.corners, slot, vbuf_id, half: None });
+        let half = src.posed_half(req);
+        match self.jobs.get_mut(&slot) {
+            Some(j) if j.bones == bones => {
+                if j.vbuf != *vbuf || !Arc::ptr_eq(&j.src, &src) {
+                    j.bind = None;
+                    j.vbuf = vbuf.clone();
+                    j.src = src;
+                }
+            }
+            _ => {
+                self.forget(slot);
+                let at = self.arena.take(bones);
+                self.jobs.insert(slot, Job { src, vbuf: vbuf.clone(), bind: None, bones, at, due: false, written: false, half: None });
+            }
         }
-        if let Some(job) = self.jobs.get_mut(&slot) {
-            job.half = src.posed_half(req);
-        }
-        let job = &self.jobs[&slot];
-        let rows: Vec<[f32; 4]> = req
-            .palette
-            .iter()
-            .flat_map(|x| {
-                let r = x.rot.transpose(); // columns of the transpose = rows
-                [
-                    [r.x_axis.x, r.x_axis.y, r.x_axis.z, x.pos.x],
-                    [r.y_axis.x, r.y_axis.y, r.y_axis.z, x.pos.y],
-                    [r.z_axis.x, r.z_axis.y, r.z_axis.z, x.pos.z],
-                ]
-            })
-            .collect();
-        if !rows.is_empty() {
-            queue.write_buffer(&job.palette, 0, bytemuck::cast_slice(&rows));
-            self.bytes += (rows.len() * 16) as u64;
-        }
+        let Some(job) = self.jobs.get_mut(&slot) else { return };
+        job.half = half;
         let to_part = req.base.extent * req.scale;
         let from_part = Vec3::ONE / to_part.max(Vec3::splat(1e-6));
         let e = req.base.extent;
@@ -307,13 +342,24 @@ impl SkinGpu {
             [to_part.x, to_part.y, to_part.z, 0.0],
             [from_part.x, from_part.y, from_part.z, 0.0],
             [e.x, e.y, e.z, 0.0],
-            [f32::from_bits(src.corners), f32::from_bits(req.palette.len() as u32), 0.0, 0.0],
+            [f32::from_bits(job.src.corners), f32::from_bits(req.palette.len() as u32), 0.0, 0.0],
             [o.x, o.y, o.z, 0.0],
         ];
-        queue.write_buffer(&job.params, 0, bytemuck::cast_slice(&params));
-        self.bytes += 80;
-        roblox_editor_core::bench::add("skin_upload_bytes", 0.0, rows.len() as u64 * 16 + 80);
-        if !self.due.contains(&slot) {
+        let palette_at = self.arena.palette_at();
+        let bytes = &mut self.arena.data[job.at.start..job.at.start + job.at.len];
+        bytes[..PARAMS_BYTES].copy_from_slice(bytemuck::cast_slice(&params));
+        for (x, to) in req.palette.iter().zip(bytes[palette_at..].chunks_exact_mut(48)) {
+            let r = x.rot.transpose(); // columns of the transpose = rows
+            let rows: [[f32; 4]; 3] = [
+                [r.x_axis.x, r.x_axis.y, r.x_axis.z, x.pos.x],
+                [r.y_axis.x, r.y_axis.y, r.y_axis.z, x.pos.y],
+                [r.z_axis.x, r.z_axis.y, r.z_axis.z, x.pos.z],
+            ];
+            to.copy_from_slice(bytemuck::cast_slice(&rows));
+        }
+        job.written = true;
+        if !job.due {
+            job.due = true;
             self.due.push(slot);
         }
     }
@@ -321,7 +367,8 @@ impl SkinGpu {
     /// Queues `slot` again with the palette and parameters it already
     /// holds (its vertex buffer was rewritten with the rest pose).
     pub fn again(&mut self, slot: u32) {
-        if self.jobs.contains_key(&slot) && !self.due.contains(&slot) {
+        if let Some(j) = self.jobs.get_mut(&slot).filter(|j| !j.due) {
+            j.due = true;
             self.due.push(slot);
         }
     }
@@ -339,8 +386,15 @@ impl SkinGpu {
 
     /// Forgets a part's job (its slot went back to the shared mesh or away).
     pub fn drop_slot(&mut self, slot: u32) {
-        self.jobs.remove(&slot);
-        self.due.retain(|s| *s != slot);
+        self.forget(slot);
+    }
+
+    fn forget(&mut self, slot: u32) {
+        let Some(j) = self.jobs.remove(&slot) else { return };
+        self.arena.free.push(j.at);
+        if j.due {
+            self.due.retain(|s| *s != slot);
+        }
     }
 
     /// Drops all cached source buffers and per-slot skinning jobs (keeping the
@@ -349,25 +403,89 @@ impl SkinGpu {
         self.sources.clear();
         self.jobs.clear();
         self.due.clear();
+        self.arena = Arena::new(self.arena.align);
     }
 
-    /// Records this frame's dispatches.
-    pub fn encode(&mut self, encoder: &mut wgpu::CommandEncoder) {
+    /// Uploads this frame's palettes and records this frame's dispatches.
+    pub fn encode(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder) {
         let Some(pipeline) = self.pipeline.as_ref().filter(|_| !self.due.is_empty()) else {
             self.due.clear();
             return;
         };
+        let need = self.arena.data.len();
+        let mut spans = if self.arena.buf.as_ref().is_none_or(|b| (b.size() as usize) < need) {
+            // (a bind group keeps the old buffer alive until its last use)
+            self.arena.buf = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("skin palettes"),
+                size: need.next_power_of_two() as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+            for j in self.jobs.values_mut() {
+                j.bind = None;
+            }
+            vec![Region { start: 0, len: need }]
+        } else {
+            Arena::spans(self.due.iter().filter_map(|s| self.jobs.get(s)).filter(|j| j.written).map(|j| j.at).collect())
+        };
+        let Some(buf) = &self.arena.buf else { return };
+        for s in spans.drain(..) {
+            queue.write_buffer(buf, s.start as u64, &self.arena.data[s.start..s.start + s.len]);
+            self.bytes += s.len as u64;
+            roblox_editor_core::bench::add("skin_upload_bytes", 0.0, s.len as u64);
+        }
+        let palette_at = self.arena.palette_at();
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("skinning"), timestamp_writes: None });
         pass.set_pipeline(pipeline);
         for slot in self.due.drain(..) {
-            if let Some(j) = self.jobs.get(&slot) {
-                pass.set_bind_group(0, &j.bind, &[]);
-                pass.dispatch_workgroups(j.corners.div_ceil(64), 1, 1);
-            }
+            let Some(j) = self.jobs.get_mut(&slot) else { continue };
+            (j.due, j.written) = (false, false);
+            let part = |start: usize, len: usize| {
+                wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: buf,
+                    offset: (j.at.start + start) as u64,
+                    size: std::num::NonZeroU64::new(len as u64),
+                })
+            };
+            let bind = j.bind.get_or_insert_with(|| {
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("skinning"),
+                    layout: &pipeline.get_bind_group_layout(0),
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: part(0, PARAMS_BYTES) },
+                        wgpu::BindGroupEntry { binding: 1, resource: j.src.buf.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 2, resource: part(palette_at, j.bones as usize * 48) },
+                        wgpu::BindGroupEntry { binding: 3, resource: j.vbuf.as_entire_binding() },
+                    ],
+                })
+            });
+            pass.set_bind_group(0, &*bind, &[]);
+            pass.dispatch_workgroups(j.src.corners.div_ceil(64), 1, 1);
         }
     }
 
     pub fn take_bytes(&mut self) -> u64 {
         std::mem::take(&mut self.bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Regions never overlap, come back when their part goes, and changed
+    /// ones close together go up in one write.
+    #[test]
+    fn arena_regions_are_apart_reused_and_joined() {
+        let mut a = Arena::new(256);
+        let (x, y, z) = (a.take(1), a.take(20), a.take(1));
+        assert_eq!((x, y.start, z.start), (Region { start: 0, len: 512 }, 512, 512 + y.len));
+        assert_eq!(y.len, (256 + 20 * 48usize).next_multiple_of(256));
+        a.free.push(x);
+        assert_eq!(a.take(2), x, "the same room");
+        assert_eq!(a.take(2).start, z.start + z.len, "none free");
+        assert_eq!(Arena::spans(vec![z, x]), [Region { start: 0, len: z.start + z.len }]);
+        let far = Region { start: z.start + z.len + UPLOAD_GAP + 1, len: 512 };
+        assert_eq!(Arena::spans(vec![far, z]), [z, far]);
     }
 }

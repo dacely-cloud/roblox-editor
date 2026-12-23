@@ -2057,7 +2057,7 @@ mod cull_tests {
                     Xform { pos: Vec3::new(0.0, 0.0, -k * 2.0), rot: glam::Mat3::IDENTITY },
                 ];
                 let req = crate::skin_gpu::Request { key: "blur rig", base: &base, palette: &palette, scale: Vec3::ONE, origin: Vec3::ZERO };
-                slot = Some(r.skin_mesh(&rs.device, &rs.queue, slot, &req));
+                slot = Some(r.skin_mesh(&rs.device, slot, &req));
                 let at = Vec3::new(-8.0, 5.0 + k * 0.1, 4.0);
                 r.set_item(rig, vec![PartDraw { custom_mesh: slot, ..part(block, MeshKind::Block, at, Vec3::splat(3.0)) }]);
             }
@@ -2391,7 +2391,7 @@ mod cull_tests {
         let mut skin = crate::skin_gpu::SkinGpu::new(device, true);
         let turn = [Xform { pos: Vec3::ZERO, rot: glam::Mat3::from_rotation_y(std::f32::consts::FRAC_PI_2) }];
         let req = crate::skin_gpu::Request { key: "skin test", base: &base, palette: &turn, scale: Vec3::ONE, origin: Vec3::ZERO };
-        skin.queue(device, queue, 0, &vbuf, &req);
+        skin.queue(device, 0, &vbuf, &req);
         let size = (verts.len() * std::mem::size_of::<Vertex>()) as u64;
         let read = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("skin test read"),
@@ -2400,7 +2400,7 @@ mod cull_tests {
             mapped_at_creation: false,
         });
         let mut encoder = device.create_command_encoder(&Default::default());
-        skin.encode(&mut encoder);
+        skin.encode(device, queue, &mut encoder);
         encoder.copy_buffer_to_buffer(&vbuf, 0, &read, 0, size);
         queue.submit([encoder.finish()]);
         read.slice(..).map_async(wgpu::MapMode::Read, |_| {});
@@ -2452,7 +2452,7 @@ mod cull_tests {
         let pose = |r: &mut Renderer, slot: Option<u32>, y: f32| {
             let palette = [Xform { pos: Vec3::new(0.0, y, 0.0), rot: glam::Mat3::IDENTITY }];
             let req = crate::skin_gpu::Request { key: "still part", base: &base, palette: &palette, scale: Vec3::ONE, origin: Vec3::ZERO };
-            r.skin_mesh(&rs.device, &rs.queue, slot, &req)
+            r.skin_mesh(&rs.device, slot, &req)
         };
         let slot = pose(&mut r, None, 0.0);
         let at = Vec3::new(0.0, 0.0, -20.0);
@@ -10517,7 +10517,7 @@ impl Renderer {
             up.encode(queue, &mut encoder, &self.lightgrid_tex, &self.localgrid_tex);
         }
         // Skinned parts' vertices for this frame, before anything draws them.
-        self.skin.encode(&mut encoder);
+        self.skin.encode(device, queue, &mut encoder);
         crate::gpu_timing::mark(&mut encoder, "gpu: skinning");
         match frame.clouds.as_ref().filter(|_| frame.sky) {
             Some(look) => {
@@ -13142,7 +13142,7 @@ impl Renderer {
     /// this frame's palette is queued for the compute pass. Returns the
     /// index to draw with.
     pub fn skin_mesh(
-        &mut self, device: &wgpu::Device, queue: &wgpu::Queue, index: Option<u32>,
+        &mut self, device: &wgpu::Device, index: Option<u32>,
         req: &crate::skin_gpu::Request,
     ) -> u32 {
         let base = req.base;
@@ -13163,7 +13163,7 @@ impl Renderer {
             }
         };
         let m = &self.meshes[idx as usize + BUILTIN_MESHES];
-        self.skin.queue(device, queue, idx, &m.vbuf, req);
+        self.skin.queue(device, idx, &m.vbuf, req);
         idx
     }
 
