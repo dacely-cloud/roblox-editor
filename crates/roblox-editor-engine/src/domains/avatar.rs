@@ -265,7 +265,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         world(lua)?.output.push((roblox_editor_core::log::Level::Warn, msg));
         Ok(())
     })?;
-    lua.load(concat!(include_str!("core_ui_kit.luau"), include_str!("avatar_aes.luau")))
+    lua.load(concat!(include_str!("core_ui_kit.luau"), include_str!("core_window.luau"), include_str!("avatar_aes.luau")))
         .set_name("=roblox_editor.avatar")
         .call::<()>((web_fn, poll_fn, httperr, uid, is_client, fire, create, rules_fn, warnf))?;
     let fire = lua.create_function(|lua, args: MultiValue| {

@@ -294,6 +294,15 @@ pub fn write_acts(class: &str, key: &str) -> bool {
     false
 }
 pub fn install(lua: &Lua) -> mlua::Result<()> {
+    let windows: mlua::Table = lua
+        .load(concat!(
+            include_str!("core_ui_kit.luau"),
+            include_str!("core_window.luau"),
+            "return { window = window, toast = toast }"
+        ))
+        .set_name("=roblox_editor.core_window")
+        .call(())?;
+    lua.set_named_registry_value(WINDOWS, windows)?;
     user::install(lua)?;
     http::install(lua)?;
     user::install_service(lua)?;
@@ -319,6 +328,32 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     }
     Ok(())
 }
+const WINDOWS: &str = "web_social.windows";
+
+/// What a prompt's module is loaded with: `window` and `toast` of
+/// core_window.luau, to which each adds its own functions.
+fn window_context(lua: &Lua) -> mlua::Result<mlua::Table> {
+    let windows: mlua::Table = lua.named_registry_value(WINDOWS)?;
+    let ctx = lua.create_table()?;
+    for name in ["window", "toast"] {
+        ctx.raw_set(name, windows.raw_get::<mlua::Function>(name)?)?;
+    }
+    Ok(ctx)
+}
+
+/// The windows that need an answer of Roblox's servers, for tests that give
+/// the answer themselves: the module's source and its context.
+#[cfg(test)]
+pub(crate) fn answered_prompts(lua: &Lua) -> mlua::Result<[(&'static str, &'static str, mlua::Table); 5]> {
+    Ok([
+        ("GroupJoinPrompt", group::SOURCE, window_context(lua)?),
+        ("EventRsvpPrompt", rsvp::SOURCE, window_context(lua)?),
+        ("InExperienceDetailsPromptApp", details::SOURCE, window_context(lua)?),
+        ("RobloxSubscriptionPurchaseOverlay", purchase::SOURCE, window_context(lua)?),
+        ("InExperienceShop", shop::SOURCE, window_context(lua)?),
+    ])
+}
+
 /// Steps left until LocalPlayerArrivedFromTeleport (0: done).
 struct Arriving(u8);
 /// LocalPlayerArrivedFromTeleport(loadingGui, dataTable) on the client whose

@@ -4,7 +4,7 @@
 //! existing Studio test-purchase controller. Development never accepts a prompt.
 use super::*;
 pub fn install(lua:&Lua)->mlua::Result<()> {
-    let ctx=lua.create_table()?;
+    let ctx = super::window_context(lua)?;
     ctx.set("server",lua.create_function(|lua,()|Ok(world(lua)?.side==Side::Server))?)?;
     ctx.set("peer",lua.create_function(|lua,()|Ok(world(lua)?.has_peer))?)?;
     ctx.set("log",lua.create_function(|lua,text:String|{world(lua)?.output.push((Level::Warn,text));Ok(())})?)?;
@@ -21,7 +21,7 @@ pub fn step(lua:&Lua)->mlua::Result<()> {
     let module:Table=lua.named_registry_value("web_social.shop")?;
     module.get::<mlua::Function>("boot")?.call(())
 }
-const SOURCE:&str=r#"
+pub const SOURCE:&str=r#"
 local ctx=...;local module={};local active;local loaded=false;local loading=false;local booted=false
 local data={categories={}};local categories={};local items={};local selected='home';local query='';local search_serial=0
 local function spawn(f)if ctx.spawn then return ctx.spawn(f)end;task.spawn(f)end
@@ -81,41 +81,46 @@ render=function()
     local r=active;if not r then return end
     if ctx.present then return ctx.present(r,categories,module.visible_items(),module.close,module.buy)end
     if not r.gui then
-        local gui=Instance.new('ScreenGui');gui.Name='InExperienceShop';gui.ResetOnSpawn=false;gui.DisplayOrder=1000;r.gui=gui
-        local f=Instance.new('Frame');f.Name='Window';f.Size=UDim2.fromOffset(560,430);f.Position=UDim2.new(.5,-280,.5,-215);f.BackgroundColor3=Color3.fromRGB(35,37,39);f.Parent=gui
-        local title=Instance.new('TextLabel');title.Name='Title';title.Text='Shop';title.TextSize=24;title.TextColor3=Color3.new(1,1,1);title.BackgroundTransparency=1;title.Size=UDim2.fromOffset(260,44);title.Position=UDim2.fromOffset(20,10);title.Parent=f
-        local close=Instance.new('TextButton');close.Name='CloseAffordance';close.Text='×';close.Size=UDim2.fromOffset(32,32);close.Position=UDim2.new(1,-40,0,8);close.Activated:Connect(module.close);close.Parent=f
-        local search=Instance.new('TextBox');search.Name='Search';search.PlaceholderText='Search';search.Text='';search.ClearTextOnFocus=false;search.TextSize=18;search.Size=UDim2.fromOffset(190,30);search.Position=UDim2.fromOffset(318,60);search.Parent=f
+        local w=ctx.window('InExperienceShop',560,430);r.gui=w.gui;r.window=w
+        w.title('Shop');w.corner('CloseAffordance',module.close)
+        local search=w.field('Search','Search',56,36)
         search:GetPropertyChangedSignal('Text'):Connect(function()
             search_serial+=1;local serial=search_serial
             task.delay(.25,function()if serial==search_serial then module.search(search.Text)end end)
         end)
-        local tabs=Instance.new('ScrollingFrame');tabs.Name='Categories';tabs.Position=UDim2.fromOffset(20,60);tabs.Size=UDim2.fromOffset(290,30);tabs.BackgroundTransparency=1;tabs.Parent=f;r.tabs=tabs
-        local list=Instance.new('ScrollingFrame');list.Name='Items';list.Position=UDim2.fromOffset(20,106);list.Size=UDim2.fromOffset(520,304);list.BackgroundTransparency=1;list.Parent=f;r.list=list
-        gui.Parent=game:GetService('CoreGui')
+        r.tabs=w.list('Categories',100,0);r.tabs.Size=UDim2.new(1,-40,0,32);r.list=w.list('Items',140,16)
+        r.empty=w.text('Empty','',152,48)
+        w.show()
     end
     for _,v in r.tabs:GetChildren()do v:Destroy()end
     local all={{id='home',name='Home'}};for _,category in categories do table.insert(all,category)end
     if #categories>0 then for i,category in all do
-        local b=Instance.new('TextButton');b.Name='Category'..i;b.Text=category.name;b.TextSize=16;b.Size=UDim2.fromOffset(100,28);b.Position=UDim2.fromOffset((i-1)*105,0);b.Activated:Connect(function()module.select(category.id)end);b.Parent=r.tabs
+        r.window.key(r.tabs,'Category'..i,category.name,selected==category.id,function()module.select(category.id)end,{Size=UDim2.fromOffset(100,32),Position=UDim2.fromOffset((i-1)*108,0)})
     end end
-    r.tabs.CanvasSize=UDim2.fromOffset(#all*105,28)
+    r.tabs.CanvasSize=UDim2.fromOffset(#all*108,0)
     for _,v in r.list:GetChildren()do v:Destroy()end
     local visible=module.visible_items()
     for i,item in visible do
-        local b=Instance.new('TextButton');b.Name='Item'..i;b.Text=item.name..'\n'..(item.owned and'Owned'or tostring(item.price or''));b.TextSize=18;b.TextWrapped=true;b.Size=UDim2.fromOffset(500,68);b.Position=UDim2.fromOffset(0,(i-1)*74);b.Activated:Connect(function()module.buy(item)end);b.Parent=r.list
+        r.window.key(r.list,'Item'..i,item.name..'\n'..(item.owned and'Owned'or tostring(item.price or'')),false,function()module.buy(item)end,{Size=UDim2.new(1,-8,0,68),Position=UDim2.fromOffset(0,(i-1)*76),TextWrapped=true})
     end
-    r.list.CanvasSize=UDim2.fromOffset(500,#visible*74)
+    r.list.CanvasSize=UDim2.fromOffset(0,#visible*76)
+    r.empty.Text=#visible>0 and''or loading and'Loading...'or loaded and'Nothing found.'or"The shop can't be loaded here."
+end
+-- The categories the server answered with, or nil when it gave no good answer.
+local function fetch()
+    local ok,value=pcall(request)
+    if not ok or type(value)~='table'or type(value.categories)~='table'then return nil end
+    for _,category in value.categories do
+        if type(category)~='table'or type(category.name)~='string'or type(category.items)~='table'then return nil end
+        for _,record in category.items do if type(record)~='table'then return nil end end
+    end
+    return value
 end
 local function load()
     if loaded or loading then return end;loading=true
     spawn(function()
-        local ok,value=pcall(request)
-        if not ok or type(value)~='table'or type(value.categories)~='table'then loading=false;return end
-        for _,category in value.categories do
-            if type(category)~='table'or type(category.name)~='string'or type(category.items)~='table'then loading=false;return end
-            for _,record in category.items do if type(record)~='table'then loading=false;return end end
-        end
+        local value=fetch()
+        if not value then loading=false;render();return end
         data=value;categories={};items={}
         local pending=0;local sequence=0
         for _,category in value.categories do
