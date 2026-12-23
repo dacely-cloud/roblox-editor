@@ -259,6 +259,8 @@ pub struct Tracks {
     order: Vec<Ref>,
     activation_count: u64,
     all: rustc_hash::FxHashMap<Ref, Track>,
+    /// The joint last found in each stepped rig (`joint_of`).
+    joint_in: rustc_hash::FxHashMap<Ref, Ref>,
     seqs: rustc_hash::FxHashMap<String, Rc<Seq>>,
     /// Shared per numeric ID by all active, idle and graph tracks awaiting a host response.
     preview_waits: rustc_hash::FxHashMap<u64, roblox_editor_core::studio_vfs::PreviewWait>,
@@ -2534,12 +2536,17 @@ fn under_world_root(d: &roblox_editor_core::doc::Document, r: Ref) -> bool {
     false
 }
 
-/// Whether `rig` holds a joint an Animator poses (a Motor6D or another
-/// JointInstance, a Bone, an AnimationConstraint).
-fn has_joint(d: &roblox_editor_core::doc::Document, rig: Ref) -> bool {
-    d.dom.descendants_of(rig).any(|i| {
-        matches!(i.class.as_str(), "Bone" | "AnimationConstraint") || roblox_editor_core::doc::is_a(i.class.as_str(), "JointInstance")
-    })
+fn is_joint(class: &str) -> bool {
+    matches!(class, "Bone" | "AnimationConstraint") || roblox_editor_core::doc::is_a(class, "JointInstance")
+}
+
+/// A joint of `rig` that an Animator poses (a Motor6D or another
+/// JointInstance, a Bone, an AnimationConstraint): `known`, the one found
+/// before, while the rig still holds it.
+fn joint_of(d: &roblox_editor_core::doc::Document, rig: Ref, known: Option<Ref>) -> Option<Ref> {
+    known
+        .filter(|&j| d.dom.get_by_ref(j).is_some() && d.is_ancestor(rig, j))
+        .or_else(|| d.dom.descendants_of(rig).find(|i| is_joint(i.class.as_str())).map(|i| i.referent()))
 }
 
 /// A client's Animator throttling: "animations on remotely-simulated Model
@@ -2637,6 +2644,7 @@ fn step_filtered(lua: &Lua, only_owner: Option<Ref>, dt: f64) -> mlua::Result<()
                 };
                 t.all.retain(|r, _| alive.contains(r));
                 t.order = alive;
+                t.joint_in.clear();
             }
         }
         if dt > 0.0 {
@@ -2697,9 +2705,16 @@ fn step_filtered(lua: &Lua, only_owner: Option<Ref>, dt: f64) -> mlua::Result<()
                     // stay at 0 with no weight, REE animation_stepping
                     // "workspace no joints ... moved false ... weight 0")
                     let on = owner.is_none() || {
+                        let known = tracks(lua).joint_in.get(&rig).copied();
                         let w = world(lua)?;
                         let d = w.d();
-                        under_world_root(d, owner) && (rig.is_none() || has_joint(d, rig))
+                        under_world_root(d, owner) && (rig.is_none() || {
+                            let joint = joint_of(d, rig, known);
+                            if let Some(j) = joint.filter(|_| joint != known) {
+                                tracks(lua).joint_in.insert(rig, j);
+                            }
+                            joint.is_some()
+                        })
                     };
                     in_world.insert(owner, on);
                     on
