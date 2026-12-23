@@ -12947,6 +12947,9 @@ pub fn luau_flags() {
             "LuauCompileReuseLocalRegs",
             "LuauCompileReuseLowersLimit",
             "LuauTableFindImprovement",
+            // (`if local` / `while local`: conditional bindings, released
+            // 2026-12-02, devforum.roblox.com/t/4918297)
+            "LuauExperimentalIfLocalSyntax",
             "DebugLuauWhileLocalSyntax",
             "LuauCompileTableBuiltinsCreateClear",
             "LuauCompileTableFoldFix",

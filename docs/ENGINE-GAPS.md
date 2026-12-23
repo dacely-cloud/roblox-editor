@@ -594,6 +594,10 @@ Closed with it:
   LoadUnownedAsset, Avatar AvatarAppearance) and print order; Add / Remove
   answer a new set; only SecurityCapability items are taken.
 
+- **Conditional bindings** (`if local` / `if const` / `while local`,
+  released 2026-12-02) compile, in expressions too. **BindToSimulation** runs
+  at Hz60 unless asked (Hz30 up to 0.749).
+
 What 0.750 changes against the 0.747 REE captures (not gaps: the dump is
 what users run): WrapLayer.RotateScaleDeformationMap /
 ScaleOnlyDeformationMap, HttpRbxApiService.GetDocumentationUrl, three
