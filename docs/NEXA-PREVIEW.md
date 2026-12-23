@@ -39,7 +39,7 @@ Install the Rust WASM target and WASI SDK as described in [WEB.md](WEB.md).
 Use the wasm-bindgen CLI version matching Cargo.lock (currently 0.2.130).
 
 ```sh
-scripts/build-nexa-preview.sh
+STUDIO_PLAY_RECORD=/tmp/record.bin scripts/build-nexa-preview.sh
 node --test scripts/nexa-preview.test.mjs
 CHROME=google-chrome node checks/nexa-preview/check.mjs
 PREVIEW_GPU=reject-software node checks/nexa-preview/check.mjs
@@ -279,14 +279,16 @@ so `control_pictures.rs` draws originals with the same sprite rectangles.
 Studio's files take priority where they exist. A built-in file the player
 neither has nor draws gets one warning in Output with its path.
 
-After changing the pinned stock scripts, check that every built-in file they
-name is answered. `record.bin` is the host's `NEXAAVT1` record, and the three
-folders are empty so that an installed Studio cannot hide a gap:
+`build-nexa-preview.sh` first checks that every built-in file the stock scripts
+name is answered on a computer without Studio, and builds nothing if one is not.
+(A path put together at run time shows only as the warning in Output.) It needs
+the record the website plays with. In a nerva-ui checkout, write it with:
 
 ```sh
-cargo test -p roblox-editor-core --test preview_player --no-run
-HOME=$EMPTY ROBLOX_EDITOR_CONTENT_DIR=$EMPTY ROBLOX_EDITOR_STUDIO_DOWNLOAD_DIR=$EMPTY \
-  STUDIO_PLAY_RECORD=record.bin target/debug/deps/preview_player-<hash> --ignored
+node --input-type=module -e "
+  import {writeFileSync} from 'node:fs';
+  import {playRecord} from './client/lib/roblox/AvatarTemplates.ts';
+  writeFileSync('/tmp/record.bin', new Uint8Array(await playRecord(true, new AbortController().signal)));"
 ```
 
 ## Authorized asset previews
