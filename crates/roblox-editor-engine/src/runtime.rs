@@ -21,7 +21,7 @@ use rbx_dom_weak::types::{
     Attributes, Color3, Color3uint8, Content, ContentId, Enum, Ref, UDim, UDim2, Variant,
     VariantType, Vector2, Vector3,
 };
-use rbx_dom_weak::{ustr, InstanceBuilder};
+use rbx_dom_weak::{ustr, InstanceBuilder, Ustr};
 use rbx_reflection::{DataType, PropertyKind, PropertyTag, Scriptability};
 
 use roblox_editor_core::log::Level;
@@ -111,7 +111,7 @@ impl Side {
 /// A server-side change the client copy must receive.
 #[derive(Debug, Clone, PartialEq)]
 pub enum RepOp {
-    Prop(Ref, String),
+    Prop(Ref, Ustr),
     /// One attribute changed or cleared on the server: replicated by name so
     /// client-local attributes survive server attribute changes.
     Attr(Ref, String),
@@ -5532,7 +5532,7 @@ fn store_in_place(w: &mut World, r: Ref, key: rbx_dom_weak::Ustr, value: &Varian
         mirror_vf_camera(w, r, key.as_str());
     }
     if w.side == Side::Server && w.has_peer {
-        w.record(RepOp::Prop(r, key.as_str().to_string()));
+        w.record(RepOp::Prop(r, key));
     }
     true
 }
@@ -7667,7 +7667,7 @@ fn store_prop_in_world(
         // (The record only when a peer takes it: no name copied per write
         // on a client or in Edit.)
         if w.side == Side::Server && w.has_peer {
-            w.record(RepOp::Prop(r, name.to_string()));
+            w.record(RepOp::Prop(r, key));
         }
         // Updating Tool.Grip (or GripPos / GripForward / GripRight / GripUp)
         // while a Tool is equipped updates its live RightGrip Weld's C1 so
@@ -7951,7 +7951,7 @@ fn store_attachment_cframe_flags(
     }
     w.dm().mark_prop(r, cf_key);
     if w.side == Side::Server && w.has_peer {
-        w.record(RepOp::Prop(r, "CFrame".to_string()));
+        w.record(RepOp::Prop(r, roblox_editor_core::ukey!("CFrame")));
     }
     let rigid_moves = domains::world::part::attachment_rigid_moves(w.d(), r);
     apply_assembly_pose(&mut w, rigid_moves);
@@ -8130,7 +8130,7 @@ fn adjust_joints_after_part_move(lua: &Lua, r: Ref) -> mlua::Result<()> {
         }
         w.dm().mark_prop(j, key);
         if w.side == Side::Server && w.has_peer {
-            w.record(RepOp::Prop(j, prop.to_string()));
+            w.record(RepOp::Prop(j, key));
         }
     }
     if let Some(snap) = rigid_snap {
@@ -8193,7 +8193,7 @@ fn apply_assembly_pose(w: &mut World, moves: Vec<(Ref, Xform)>) {
             }
             w.dm().mark_prop(q, *CFRAME);
             if w.side == Side::Server && w.has_peer {
-                w.record(RepOp::Prop(q, "CFrame".to_string()));
+                w.record(RepOp::Prop(q, roblox_editor_core::ukey!("CFrame")));
             }
         }
     }

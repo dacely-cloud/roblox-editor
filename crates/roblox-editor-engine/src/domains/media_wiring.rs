@@ -58,7 +58,7 @@ pub(super) fn set_wire_prop(lua: &Lua, r: Ref, key: &str, value: &Value) -> mlua
             i.properties.insert(rbx_dom_weak::ustr(key), v);
         }
         w.dm().mark_prop(r, rbx_dom_weak::ustr(key));
-        w.record(RepOp::Prop(r, key.to_string()));
+        w.record(RepOp::Prop(r, rbx_dom_weak::ustr(key)));
     }
     if !same {
         // Adapted from `roblox-engine-emulator` (`src/services/audio.rs::rewired`):

@@ -524,7 +524,7 @@ fn set(
                 );
             }
             _ if v.is_none() => cleared.push((id, key)),
-            _ => ops.push(RepOp::Prop(id, key)),
+            _ => ops.push(RepOp::Prop(id, prop)),
         }
         if let Some(v) = v {
             i.properties.insert(prop, v);

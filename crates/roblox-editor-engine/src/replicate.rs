@@ -436,6 +436,9 @@ pub struct RepMap {
     frame_allowance: Option<Duration>,
     frame_used: Duration,
     frame_items: u32,
+    /// Property bytes crossed since `drain` last told the net statistics
+    /// (once a drain: each telling takes a lock and reads the clock).
+    prop_bytes: u64,
     /// A separate preview worker has its own clock and no drawing deadline.
     pub dedicated_simulation: bool,
     /// Actual physics deliveries. A local write after delivery supersedes the sample.
@@ -834,7 +837,7 @@ impl RepMap {
         let cframe = ustr("CFrame");
         for op in ops {
             let key = match &op {
-                RepOp::Prop(r, n) => Some((*r, RepKey::Prop(ustr(n)))),
+                RepOp::Prop(r, n) => Some((*r, RepKey::Prop(*n))),
                 RepOp::Attr(r, n) => Some((*r, RepKey::Attr(ustr(n)))),
                 RepOp::Tag(r, t) => Some((*r, RepKey::Tag(ustr(t)))),
                 RepOp::Moved(r) => Some((*r, RepKey::Prop(cframe))),
@@ -1820,7 +1823,7 @@ fn drain(server: &Document, client: &Runtime, map: &mut RepMap, budgeted: bool, 
             PendingKind::Op(op) => {
                 match &op {
                     RepOp::Prop(r, n) => {
-                        map.queued_props.remove(&(*r, RepKey::Prop(ustr(n))));
+                        map.queued_props.remove(&(*r, RepKey::Prop(*n)));
                     }
                     RepOp::Attr(r, n) => {
                         map.queued_props.remove(&(*r, RepKey::Attr(ustr(n))));
@@ -1851,6 +1854,7 @@ fn drain(server: &Document, client: &Runtime, map: &mut RepMap, budgeted: bool, 
         }
         flush_refs(client, map);
     }
+    crate::runtime::domains::services::perf::net(true, false, std::mem::take(&mut map.prop_bytes));
     let elapsed = start.elapsed();
     map.frame_used += elapsed;
     crate::anim_replicate::sync(&client.lua, std::mem::take(&mut map.anim_dirty));
@@ -2289,7 +2293,7 @@ fn apply_op(
             if name == "SmoothGrid" && map.streaming() && server.class_of(r).is_some_and(|c| c == "Terrain") {
                 return;
             }
-            if !seen_props.insert((r, RepKey::Prop(ustr(&name)))) {
+            if !seen_props.insert((r, RepKey::Prop(name))) {
                 return;
             }
             // A server Camera's move reaches the client only as the
@@ -2321,18 +2325,18 @@ fn apply_op(
             let Some(v) = server
                 .dom
                 .get_by_ref(r)
-                .and_then(|i| i.properties.get(&rbx_dom_weak::ustr(&name)).cloned())
+                .and_then(|i| i.properties.get(&name).cloned())
             else {
                 return;
             };
             let v = wire_prop_variant(&class_str, &name, v);
-            crate::runtime::domains::services::perf::net(true, false, crate::runtime::domains::services::perf::prop_bytes(&v));
+            map.prop_bytes += crate::runtime::domains::services::perf::prop_bytes(&v);
             // A rule's tables (style_wire.rs): stored without Changed, then
             // the client's style tables follow them.
             if class_str == "StyleRule" && crate::runtime::domains::style_wire::is_table(&name) {
                 if let Some(mut w) = client.world_mut() {
                     if let Some(i) = w.dm().dom.get_by_ref_mut(c) {
-                        i.properties.insert(ustr(&name), v);
+                        i.properties.insert(name, v);
                     }
                 }
                 crate::runtime::domains::gui_input::style_rule_arrived(&client.lua, c);
@@ -2375,7 +2379,7 @@ fn apply_op(
                     }
                     if let Some(mut w) = client.world_mut() {
                         if let Some(i) = w.dm().dom.get_by_ref_mut(c) {
-                            let key = ustr(&name);
+                            let key = name;
                             i.properties.insert(key, v);
                             // The host's filtered replica feeds a change journal.
                             // Hidden slots bypass apply_prop and its usual marks.

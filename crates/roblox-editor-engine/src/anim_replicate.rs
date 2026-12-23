@@ -348,7 +348,7 @@ pub fn publish(lua: &Lua) {
         let Some(i) = d.dom.get_by_ref_mut(owner) else { continue };
         i.properties.insert(ustr(&name), v);
         d.mark_prop(owner, ustr(&name));
-        w.record(RepOp::Prop(owner, name));
+        w.record(RepOp::Prop(owner, ustr(&name)));
     }
 }
 

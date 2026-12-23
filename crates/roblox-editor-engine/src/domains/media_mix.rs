@@ -110,7 +110,7 @@ pub(super) fn set_curve(lua: &Lua, r: Ref, class: &str, name: &str, args: &Multi
         i.properties.insert(ustr(name), Variant::BinaryString(encode_curve(&pts).into()));
     }
     w.dm().mark_prop(r, ustr(name));
-    w.record(RepOp::Prop(r, name.to_string()));
+    w.record(RepOp::Prop(r, ustr(name)));
     Ok(MultiValue::new())
 }
 

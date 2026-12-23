@@ -178,7 +178,7 @@ pub(super) fn set_playing(lua: &Lua, r: Ref, on: bool) -> mlua::Result<()> {
         i.properties.insert(ustr("IsPlaying"), Variant::Bool(on));
     }
     w.dm().mark_prop(r, ustr("IsPlaying"));
-    w.record(RepOp::Prop(r, "IsPlaying".to_string()));
+    w.record(RepOp::Prop(r, "IsPlaying".into()));
     let name = Value::String(lua.create_string("IsPlaying")?);
     w.fire(r, "Changed", vec![name]);
     w.fire(r, "Changed:IsPlaying", vec![]);

@@ -263,7 +263,7 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
                     );
                 }
                 w.dm().mark_prop(r, ustr(canon));
-                w.record(RepOp::Prop(r, canon.to_string()));
+                w.record(RepOp::Prop(r, ustr(canon)));
             }
             {
                 let mut m = media(lua)?;

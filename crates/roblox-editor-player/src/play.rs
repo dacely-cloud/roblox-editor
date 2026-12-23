@@ -2322,7 +2322,7 @@ impl Game {
                 if key == "Name" {
                     self.record(RepOp::Name(r));
                 } else {
-                    self.record(RepOp::Prop(r, key.to_string()));
+                    self.record(RepOp::Prop(r, key));
                 }
             }
             for &(r, exists) in &tree_changes {
@@ -6031,7 +6031,7 @@ impl Game {
         let ready = ustr("InternalCharacterAppearanceLoaded");
         if matches!(self.doc.prop(player, ready.as_str()), Some(Variant::Bool(true))) {
             self.doc.set_prop_live(player, ready, Variant::Bool(false));
-            self.record(RepOp::Prop(player, ready.to_string()));
+            self.record(RepOp::Prop(player, ready));
         }
         if let Some(inst) = self.doc.dom.get_by_ref_mut(player) {
             inst.properties.insert(ustr("Character"), Variant::Ref(m));

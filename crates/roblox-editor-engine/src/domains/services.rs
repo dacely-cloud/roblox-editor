@@ -3919,7 +3919,7 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
                                 inst.properties.insert(rbx_dom_weak::ustr(key), Variant::Int64(next));
                             }
                             w.dm().mark_prop(r, rbx_dom_weak::ustr(key));
-                            w.record(RepOp::Prop(r, key.to_string()));
+                            w.record(RepOp::Prop(r, rbx_dom_weak::ustr(key)));
                         }
                         world(lua)?.fire(r, &format!("Changed:{key}"), vec![]);
                     }
@@ -3933,7 +3933,7 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
                                 inst.properties.insert(rbx_dom_weak::ustr(key), Variant::Float64(raw_f64));
                             }
                             w.dm().mark_prop(r, rbx_dom_weak::ustr(key));
-                            w.record(RepOp::Prop(r, key.to_string()));
+                            w.record(RepOp::Prop(r, rbx_dom_weak::ustr(key)));
                         }
                         world(lua)?.fire(r, &format!("Changed:{key}"), vec![]);
                     }
