@@ -792,11 +792,19 @@ pub trait GameHost {
 
 impl GameHost for () {}
 
+/// Whether the player draws something of its own for this file of Studio's: a
+/// particle picture, an open font or the gradient sky.
+fn has_stand_in(path: &str) -> bool {
+    crate::preview::sprites::drawn(path)
+        || roblox_editor_engine::open_fonts::stands_in(path)
+        || path.starts_with(roblox_editor_render::lighting::DEFAULT_SKY)
+}
+
 impl Game {
     pub fn poll_assets(&mut self) {
         for id in roblox_editor_core::assets::preview_delivery::expired() { self.preview_asset_unavailable(id); }
         while let Some(path) = roblox_editor_core::studio_vfs::next_missing_studio_file() {
-            if crate::preview::sprites::drawn(&path) { continue; }
+            if has_stand_in(&path) { continue; }
             self.warn(format!("{path} is a file of Roblox Studio that this player does not have; it is left out"));
         }
         for (err, m) in roblox_editor_core::studio_content::take_messages() {
@@ -1242,6 +1250,19 @@ pub fn build_demo_parts(doc: &mut Document) -> Ref {
             );
         }
         last
+}
+
+#[cfg(test)]
+mod stand_in_tests {
+    #[test]
+    fn output_names_only_studio_files_nothing_is_drawn_for() {
+        let place = roblox_editor_core::doc::Document::empty();
+        for face in roblox_editor_render::lighting::sky_faces(&place) {
+            assert!(super::has_stand_in(&face), "{face}");
+        }
+        assert!(super::has_stand_in("rbxasset://fonts/families/LuckiestGuy.json"));
+        assert!(!super::has_stand_in("rbxasset://textures/no_such_picture.png"));
+    }
 }
 
 #[cfg(test)]
