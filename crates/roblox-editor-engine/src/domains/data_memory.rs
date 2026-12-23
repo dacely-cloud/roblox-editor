@@ -24,10 +24,32 @@ pub const LUA_METHODS: &[(&str, &str)] = &[
     ("IncrementAsync", "MemoryStoreDistributedCounter"),
 ];
 pub const SOURCE: &str = r###"
-local localMode, create, registerPages, now, encode = ...
+-- `io` is the journal that every Actor's VM and every play of an offline test
+-- copy shares (data_journal.rs `memory`). Without it the data is this VM's.
+local localMode, create, registerPages, now, encode, decode, io = ...
+if io then now=io.now end
 local M=__rs_lua_methods
 local handles, namespaces, by_key={}, {}, {}
-local serial=0
+local serial,seen=0,0
+local function nextSerial()
+    if io then return io.serial() end
+    serial+=1;return serial
+end
+local function rows(namespace)
+    local d=namespaces[namespace] or {};namespaces[namespace]=d;return d
+end
+-- Takes over what other VMs changed. A row that changed is a new table.
+local function sync()
+    if not io then return end
+    local changes;changes,seen=io.since(seen)
+    for _,text in changes do local c=decode(text);rows(c.ns)[c.k]=c.row end
+end
+-- Tells the other VMs of a row that this one just set or, with `gone`, removed.
+local function publish(namespace,k,gone)
+    if not io then return end
+    local row=namespaces[namespace][k]
+    seen=io.append(encode({ns=namespace,k=k,row=row}),namespace..'\0'..k,(row or gone).expires,now())
+end
 local function copy(v, seen)
     if type(v)~='table' then
         if type(v)=='number' and (v~=v or math.abs(v)==math.huge) then error('InvalidRequest: Unable to convert value to json.',0) end
@@ -77,13 +99,13 @@ local function open(self,class,name,invisibility)
         if handles[obj] and invisibility~=nil then handles[obj].invisibility=invisibility end
         return obj
     end
-    local data=namespaces[namespace] or {};namespaces[namespace]=data
+    local data=rows(namespace)
     local obj=create(class)
     if typeof(self)=='Instance' then
         obj.Name='Instance'
         pcall(function() obj.Parent=self end)
     end
-    handles[obj]={data=data,invisibility=invisibility or 30,class=class,name=name}
+    handles[obj]={data=data,namespace=namespace,invisibility=invisibility or 30,class=class,name=name}
     by_key[namespace]=obj
     return obj
 end
@@ -119,7 +141,12 @@ local function players()
     local ok,n=pcall(function()return #game:GetService('Players'):GetPlayers()end);return ok and n or 0
 end
 local function consume(n)
-    local t=now();local limit=1000+120*players();tokens=math.min(limit,tokens+math.max(0,t-lastBudget)*limit/60);lastBudget=t
+    local t=now();local limit=1000+120*players()
+    if io then
+        if not io.consume(n,limit,t) then error('RequestThrottled: Recent MemoryStores requests hit one or more limits.',0)end
+        return
+    end
+    tokens=math.min(limit,tokens+math.max(0,t-lastBudget)*limit/60);lastBudget=t
     if tokens<n then error('RequestThrottled: Recent MemoryStores requests hit one or more limits.',0)end;tokens-=n
 end
 local function storageLimit()
@@ -131,13 +158,18 @@ local function data(self)
     local h=handles[self];if not h then error('MemoryStore handle is unavailable',0)end
     if #h.name==0 then error('InvalidParameter: The name field is required.',0)end
     if #h.name>128 or not utf8.len(h.name)then error('InvalidParameter: The provided '..(h.class=='MemoryStoreHashMap'and'hash map'or h.class=='MemoryStoreSortedMap'and'sorted map'or'queue')..' name is not valid.',0)end
-    purge(h.data);return h.data,h
+    sync();purge(h.data);return h.data,h
 end
 local function valueBytes(v)
     local ok,serialized=pcall(encode,v)
     if not ok then error('InvalidRequest: Unable to convert value to json.',0)end
     if #serialized>32768 then error('ItemValueSizeTooLarge: The item value size is too large.',0)end
-    return #serialized
+    return #serialized,serialized
+end
+-- The value as a later read returns it: with a journal, as every VM reads it.
+local function stored(value,serialized)
+    if io then return decode(serialized) end
+    return copy(value)
 end
 local function reserve(d,k,size,class)
     local total,count,structure=0,0,0
@@ -154,24 +186,25 @@ local function sortKey(v)
     if v~=nil and type(v)~='string' and (type(v)~='number' or v~=v or math.abs(v)==math.huge) then error('InvalidRequest: Unable to convert sortKey to a valid number or string.',0) end
     return v
 end
-local function put(d,k,value,ttl,sk,class)
-    local bytes=valueBytes(value);reserve(d,k,bytes,class)
-    local previous=d[k];d[k]={value=copy(value),sortKey=sortKey(sk),expires=now()+expiration(ttl),bytes=bytes,revision=(previous and previous.revision or 0)+1}
+local function put(d,h,k,value,ttl,sk)
+    local class=h.class;local bytes,serialized=valueBytes(value);reserve(d,k,bytes,class)
+    local previous=d[k];d[k]={value=stored(value,serialized),sortKey=sortKey(sk),expires=now()+expiration(ttl),bytes=bytes,revision=(previous and previous.revision or 0)+1}
+    publish(h.namespace,k)
 end
 for _,class in {'MemoryStoreHashMap','MemoryStoreSortedMap'} do
     local sorted=class=='MemoryStoreSortedMap'
     wrap(class,'GetAsync',function(self,k) key(k);consume(1);task.wait();local d=data(self);local r=d[k];if not r then return nil end;if sorted then return copy(r.value),r.sortKey end;return copy(r.value) end)
     -- (the nesting check first: remote_xfer::check_nesting, REE table_depth
     -- "sortedmap-set deepest 300", "sortedmap-update deepest 295")
-    wrap(class,'SetAsync',function(self,k,v,ttl,sk) key(k);expiration(ttl);__rs_nesting(v,1);local value=copy(v);sortKey(sk);consume(1);task.wait();local d=data(self);local existed=d[k]~=nil;put(d,k,value,ttl,sorted and sk or nil,class);return existed end)
-    wrap(class,'RemoveAsync',function(self,k) key(k);consume(1);task.wait();local d=data(self);d[k]=nil end)
+    wrap(class,'SetAsync',function(self,k,v,ttl,sk) key(k);expiration(ttl);__rs_nesting(v,1);local value=copy(v);sortKey(sk);consume(1);task.wait();local d,h=data(self);local existed=d[k]~=nil;put(d,h,k,value,ttl,sorted and sk or nil);return existed end)
+    wrap(class,'RemoveAsync',function(self,k) key(k);consume(1);task.wait();local d,h=data(self);local gone=d[k];if gone then d[k]=nil;publish(h.namespace,k,gone) end end)
     wrap(class,'UpdateAsync',function(self,k,fn,ttl)
         key(k);expiration(ttl);if type(fn)~='function' then error('Unable to cast value to Function',0) end;consume(1);task.wait()
         while true do
-            local d=data(self);local before=d[k];local ok,v,sk=pcall(fn,before and copy(before.value),before and before.sortKey);if not ok then error('TransformCallbackFailed: Failed to invoke transformation function.',0)end
+            local d,h=data(self);local before=d[k];local ok,v,sk=pcall(fn,before and copy(before.value),before and before.sortKey);if not ok then error('TransformCallbackFailed: Failed to invoke transformation function.',0)end
             if v==nil then return nil end
             __rs_nesting(v,6)
-            consume(1);if d[k]==before then put(d,k,v,ttl,sorted and sk or nil,class);if sorted then return copy(v),sk end;return copy(v) end
+            consume(1);sync();if d[k]==before then put(d,h,k,v,ttl,sorted and sk or nil);if sorted then return copy(v),sk end;return copy(v) end
         end
     end)
 end
@@ -210,7 +243,7 @@ wrap('MemoryStoreHashMap','ListItemsAsync',function(self,n)
 end)
 wrap('MemoryStoreQueue','AddAsync',function(self,v,ttl,priority)
     expiration(ttl);priority=priority or 0;if type(priority)~='number' or priority~=priority or math.abs(priority)==math.huge then error('InvalidRequest: Invalid priority.',0) end
-    __rs_nesting(v,1);local value=copy(v);consume(1);task.wait();local d=data(self);serial+=1;local bytes=valueBytes(value);reserve(d,serial,bytes,'MemoryStoreQueue');d[serial]={value=value,bytes=bytes,priority=priority,sequence=serial,expires=now()+expiration(ttl),invisibleUntil=0}
+    __rs_nesting(v,1);local value=copy(v);consume(1);task.wait();local d,h=data(self);local id=nextSerial();local bytes,serialized=valueBytes(value);reserve(d,id,bytes,'MemoryStoreQueue');d[id]={value=stored(value,serialized),bytes=bytes,priority=priority,sequence=id,expires=now()+expiration(ttl),invisibleUntil=0};publish(h.namespace,id)
 end)
 wrap('MemoryStoreQueue','ReadAsync',function(self,n,allOrNothing,timeout)
     count(n,100);timeout=timeout or -1;if type(timeout)~='number' or timeout~=timeout or timeout< -1 then error('InvalidRequest: Invalid wait timeout.',0) end
@@ -219,8 +252,8 @@ wrap('MemoryStoreQueue','ReadAsync',function(self,n,allOrNothing,timeout)
         local d,h=data(self);local rows={};for _,r in pairs(d) do if r.invisibleUntil<=now() then table.insert(rows,r) end end
         table.sort(rows,function(a,b)if a.priority==b.priority then return a.sequence<b.sequence end;return a.priority>b.priority end)
         if #rows>0 and (not allOrNothing or #rows>=n) then
-            consume(math.max(0,math.min(n,#rows)-1));serial+=1;local receipt=tostring(serial);local values={}
-            for i=1,math.min(n,#rows) do local r=rows[i];r.invisibleUntil=now()+h.invisibility;r.receipt=receipt;table.insert(values,copy(r.value)) end
+            consume(math.max(0,math.min(n,#rows)-1));local receipt=tostring(nextSerial());local values={}
+            for i=1,math.min(n,#rows) do local r=rows[i];r.invisibleUntil=now()+h.invisibility;r.receipt=receipt;publish(h.namespace,r.sequence);table.insert(values,copy(r.value)) end
             return values,receipt
         end
         if now()>=deadline then return {},nil end;task.wait();if now()-lastPoll>=2 then consume(1);lastPoll=now()end
@@ -228,12 +261,12 @@ wrap('MemoryStoreQueue','ReadAsync',function(self,n,allOrNothing,timeout)
 end)
 wrap('MemoryStoreQueue','RemoveAsync',function(self,receipt)
     if type(receipt)~='string' then error('Unable to cast value to string',0) end
-    consume(1);task.wait();local d=data(self);for k,r in pairs(d) do if r.receipt==receipt and r.invisibleUntil>now() then d[k]=nil end end
+    consume(1);task.wait();local d,h=data(self);for k,r in pairs(d) do if r.receipt==receipt and r.invisibleUntil>now() then d[k]=nil;publish(h.namespace,k,r) end end
 end)
 wrap('MemoryStoreDistributedCounter','GetAsync',function(self)consume(1);task.wait();local d=data(self);return d.counter and d.counter.value or 0 end)
 wrap('MemoryStoreDistributedCounter','IncrementAsync',function(self,delta,ttl)
     expiration(ttl);if type(delta)~='number' or delta%1~=0 then error('Unable to cast value to int64',0) end
-    consume(1);task.wait();local d=data(self);local v=(d.counter and d.counter.value or 0)+delta;reserve(d,'counter',8,'MemoryStoreDistributedCounter');d.counter={value=v,bytes=8,expires=now()+expiration(ttl)};return v
+    consume(1);task.wait();local d,h=data(self);local v=(d.counter and d.counter.value or 0)+delta;reserve(d,'counter',8,'MemoryStoreDistributedCounter');d.counter={value=v,bytes=8,expires=now()+expiration(ttl)};publish(h.namespace,'counter');return v
 end)
 "###;
 
