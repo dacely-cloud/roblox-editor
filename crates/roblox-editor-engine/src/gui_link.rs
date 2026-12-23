@@ -340,6 +340,7 @@ mod tests {
         const VIEW: u8 = 1;
         const SCRIPTS: u8 = 2;
         let (a, b) = (Ref::new(), Ref::new());
+        let _alone = crate::gui::alone_on_channels();
         let mut view = { let _c = share_channel(VIEW); ViewLink::start() };
         let mut scripts = { let _c = share_channel(SCRIPTS); ScriptLink::start() };
         {

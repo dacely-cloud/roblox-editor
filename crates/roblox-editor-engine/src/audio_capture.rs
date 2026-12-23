@@ -61,3 +61,39 @@ pub fn run(
     }
     header(&mut f, frames)
 }
+
+/// ROBLOX_EDITOR_AUDIO_RENDER=path.wav (offscreen, --fixed-dt at 60 Hz): what
+/// Play mixes, a tick of it for each frame, however long the frame took. For
+/// measurements on a busy machine, where a capture in real time has gaps.
+pub struct Render {
+    file: BufWriter<File>,
+    speaker: crate::audio::export::Speaker,
+    frames: u32,
+}
+
+impl Render {
+    pub fn from_env() -> Option<Result<Render, String>> {
+        let path = std::env::var_os("ROBLOX_EDITOR_AUDIO_RENDER").filter(|p| !p.is_empty())?;
+        let open = || {
+            let speaker = crate::audio::export::Speaker::start(crate::audio::export::PLAY_HZ)?;
+            let mut file = BufWriter::new(File::create(path).map_err(|e| e.to_string())?);
+            file.write_all(&[0; 44]).map_err(|e| e.to_string())?;
+            Ok(Render { file, speaker, frames: 0 })
+        };
+        Some(open())
+    }
+
+    pub fn tick(&mut self) {
+        let block = self.speaker.block();
+        self.frames += block.len() as u32 / 2;
+        for x in block {
+            let _ = self.file.write_all(&x.to_le_bytes());
+        }
+    }
+}
+
+impl Drop for Render {
+    fn drop(&mut self) {
+        let _ = header(&mut self.file, self.frames);
+    }
+}

@@ -319,6 +319,14 @@ pub fn share_channel(ch: u8) -> ShareChannel {
 
 pub struct ShareChannel(u8);
 
+/// Keeps the channels beside the game's to one test at a time: they belong to
+/// the whole process, and tests run on several threads.
+#[cfg(test)]
+pub(crate) fn alone_on_channels() -> std::sync::MutexGuard<'static, ()> {
+    static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    ALONE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 impl Drop for ShareChannel {
     fn drop(&mut self) {
         let was = self.0;
@@ -3075,7 +3083,8 @@ pub(crate) fn fallback_fonts() -> &'static [&'static [u8]] {
     }
 
     let mut out: Vec<&'static [u8]> = Vec::new();
-    let vfs = roblox_editor_core::studio_vfs::is_loaded();
+    // A snapshot of the player scripts alone brings no fonts: those stay on disk.
+    let vfs = roblox_editor_core::studio_vfs::has_studio_dir("content/fonts");
     let content = roblox_editor_core::assets::content_dir().join("fonts");
     let mut scripts: Vec<String> = if vfs {
         roblox_editor_core::studio_vfs::list_dir("content/fonts")
@@ -3276,7 +3285,7 @@ impl Gui {
                 continue;
             }
             for inst in d.dom.descendants_of(top) {
-                if matches!(inst.class.as_str(), "TextLabel" | "TextButton" | "TextBox") {
+                if walk::draws_text(&inst.class) {
                     let font = font_of(d, inst.referent());
                     if seen.insert(font.clone()) {
                         self.family(ctx, store, &font);
@@ -6148,7 +6157,7 @@ pub fn text_bounds_now(d: &Document, r: Ref, size: [f32; 2], ui_scale: f32) -> O
     let _styled = enter_styled(d.id);
     let ppp = TEXT_CTX.get().map_or(1.0, |c| c.pixels_per_point());
     let font = font_of(d, r);
-    let text = text_prop(d, r, "Text");
+    let text = text_prop(d, r, walk::text_name(d.class_of(r).as_deref().unwrap_or_default()));
     let rich = boolp(d, r, "RichText", false);
     let wrapped = boolp(d, r, "TextWrapped", false);
     let scaled = boolp(d, r, "TextScaled", false);
@@ -6262,8 +6271,9 @@ impl walk::AutoText for FaceText {
         if TEXT_UNMEASURED.with(|c| c.get()) {
             return egui::Vec2::ZERO;
         }
-        let mut text = text_prop(d, r, "Text");
-        if text.is_empty() && d.class_of(r).is_some_and(|c| c == "TextBox") {
+        let class = d.class_of(r);
+        let mut text = text_prop(d, r, walk::text_name(class.as_deref().unwrap_or_default()));
+        if text.is_empty() && class.as_deref() == Some("TextBox") {
             text = text_prop(d, r, "PlaceholderText");
         }
         let rich = boolp(d, r, "RichText", false);

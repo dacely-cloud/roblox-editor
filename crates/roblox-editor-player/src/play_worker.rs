@@ -759,7 +759,7 @@ struct ClientWindowFrame {
     snapshot: Option<RenderSnapshot>,
     mouse_behavior: u32,
     mouse_icon: bool,
-    cursor_image: Option<String>,
+    cursor_image: Option<roblox_editor_engine::mouse_lock::CursorImage>,
     clickable: bool,
     kicked: Option<String>,
     core_scripts_active: bool,
@@ -798,7 +798,7 @@ struct Presentation {
     mouse_behavior: u32,
     mouse_icon: bool,
     camera_scriptable: bool,
-    cursor_image: Option<String>,
+    cursor_image: Option<roblox_editor_engine::mouse_lock::CursorImage>,
     clickable: bool,
     kicked: Option<String>,
     /// The session's close (Stop) finished.
@@ -1162,9 +1162,9 @@ impl Input {
             game.server_front();
             let prev = game.play.as_ref().map_or(0, |s| s.active_client);
             game.swap_client(idx);
-            let pointer = self.events.pointer.map(|pointer| game.resolve_play_pointer(pointer));
+            let pointer = self.events.pointer.map(|pointer| game.pointer_hits(pointer));
             let ray_clicks = self.events.ray_clicks.into_iter()
-                .filter_map(|(pointer, button)| game.resolve_play_pointer(pointer).click.map(|(r, at)| (r, at, button)))
+                .filter_map(|(pointer, button)| game.pointer_hits(pointer).click.map(|(r, at)| (r, at, button)))
                 .collect::<Vec<_>>();
             if let Some(s) = game.play.as_mut() {
                 let p = &mut s.game;

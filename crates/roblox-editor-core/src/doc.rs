@@ -465,6 +465,14 @@ pub fn constructor_default(class: &str, name: &str) -> Option<Variant> {
         ("AdGui", "Active" | "AutoLocalize" | "EnableVideoAds" | "Enabled" | "ResetOnSpawn") => Some(Variant::Bool(true)),
         ("AdGui", "Face") => Some(Variant::Enum(Enum::from_u32(5))), // Front
         ("AdGui", "FallbackImageContent") => Some(Variant::Content(Content::none())),
+        // Creator docs: on by default, except in the default character model
+        // (where the property is written).
+        (_, "AudioCanCollide") => Some(Variant::Bool(true)),
+        // DevForum 4307121: on for each instance, off for the place.
+        ("AudioEmitter" | "AudioListener" | "Sound", "AcousticSimulationEnabled") => Some(Variant::Bool(true)),
+        ("SoundService", "AcousticSimulationEnabled") => Some(Variant::Bool(false)),
+        // (estimated: the docs name all three as what the switch turns on)
+        ("SoundService", "OcclusionEnabled" | "DiffractionEnabled" | "ReverbEnabled") => Some(Variant::Bool(true)),
         ("AudioDeviceInput", "Active") => Some(Variant::Bool(false)),
         ("AudioSearchParams", "MaxDuration") => Some(Variant::Int32(i32::MAX)),
         ("AvatarAccessoryRules", n) if n.ends_with("AccessoryOverride") => Some(Variant::Int64(-1)),

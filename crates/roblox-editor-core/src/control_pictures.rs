@@ -20,7 +20,7 @@ const fn picture(uri: &'static str, draw: fn() -> Canvas) -> Picture {
     Picture { uri, draw, bytes: OnceLock::new() }
 }
 
-static PICTURES: [Picture; 11] = [
+static PICTURES: [Picture; 14] = [
     picture("rbxasset://textures/ui/Input/TouchControlsSheetV2.png", touch_sheet),
     picture("rbxasset://textures/ui/TouchControlsSheet.png", classic_sheet),
     picture("rbxasset://textures/ui/Input/JumpButtonRegular.png", || jump_picture(false)),
@@ -29,6 +29,9 @@ static PICTURES: [Picture; 11] = [
     picture("rbxasset://textures/ui/waypoint.png", waypoint),
     picture("rbxasset://textures/Cursors/CrossMouseIcon.png", cross),
     picture("rbxasset://textures/Cursors/Gamepad/Pointer.png", pointer),
+    picture("rbxasset://textures/Cursors/Gamepad/PointerOver.png", pointer_over),
+    picture("rbxasset://textures/Cursors/DragDetector/HoverCursor.png", || drag_cursor(11.0)),
+    picture("rbxasset://textures/Cursors/DragDetector/ActivatedCursor.png", || drag_cursor(8.5)),
     picture("rbxasset://textures/MouseLockedCursor.png", lock_cursor),
     picture("rbxasset://textures/ui/VR/edgeBlur.png", edge_blur),
     picture("rbxasset://textures/face.png", face),
@@ -194,6 +197,31 @@ fn pointer() -> Canvas {
     let mut canvas = Canvas::new(14, 14);
     canvas.fill(0.0, 0.5, disc(7.0, 7.0, 7.0));
     canvas.fill(WHITE, 1.0, disc(7.0, 7.0, 5.0));
+    canvas
+}
+
+/// The pad's dot over something it can click: the dot in a ring.
+fn pointer_over() -> Canvas {
+    let mut canvas = Canvas::new(24, 24);
+    canvas.fill(0.0, 0.5, disc(12.0, 12.0, 12.0));
+    canvas.fill(WHITE, 1.0, ring(12.0, 12.0, 9.5, 2.0));
+    canvas.fill(WHITE, 1.0, disc(12.0, 12.0, 5.0));
+    canvas
+}
+
+/// Arrows to the four sides, white with a dark edge; `reach` pixels from the
+/// middle to each tip.
+fn drag_cursor(reach: f32) -> Canvas {
+    let mut canvas = Canvas::new(25, 25);
+    let arrows = |x: f32, y: f32| {
+        let (dx, dy) = ((x - 12.5).abs(), (y - 12.5).abs());
+        let (along, across) = (dx.max(dy), dx.min(dy));
+        let head = ((along + across - reach) * std::f32::consts::FRAC_1_SQRT_2).max(reach - 4.0 - along);
+        let stem = (across - 1.0).max(along - reach + 3.0);
+        head.min(stem)
+    };
+    canvas.fill(DARK, 1.0, |x, y| arrows(x, y) - 1.2);
+    canvas.fill(WHITE, 1.0, arrows);
     canvas
 }
 

@@ -381,6 +381,9 @@ enum Load {
     NextFrame(Arc<Pcm>),
     #[cfg(target_arch = "wasm32")]
     Vfs(bool),
+    /// The page decodes it (audio::take_decoded).
+    #[cfg(target_arch = "wasm32")]
+    Page(u32),
 }
 
 enum SoundLoad {
@@ -467,6 +470,9 @@ pub struct Media {
     readers: HashMap<Ref, Ring>,
     /// (emitter, listener) → the L/R gains the last block ended on.
     pans: HashMap<(Ref, Ref), (f32, f32)>,
+    listener: Option<listener::DefaultListener>,
+    /// The acoustic simulation, while SoundService has it on.
+    acoustics: Option<Box<acoustics::State>>,
     access: HashMap<Ref, Vec<i64>>,
     carry: f64,
     actions: Vec<Action>,
@@ -505,6 +511,8 @@ impl Default for Media {
             writers: HashMap::new(),
             readers: HashMap::new(),
             pans: HashMap::new(),
+            acoustics: None,
+            listener: None,
             access: HashMap::new(),
             carry: 0.0,
             actions: Vec::new(),
@@ -708,11 +716,19 @@ use playback::{
 #[path = "media_mix.rs"]
 mod mix;
 use mix::{
-    audibility, audibility_call, curve, gain_at, get_access, get_curve, get_spectrum, interacting,
+    audibility, audibility_call, world_cframe, curve, gain_at, get_access, get_curve, get_spectrum, interacting,
     node_frame, set_access, set_curve, stream_capacity, stream_chans, stream_read, stream_space,
     stream_write, take_writer_blocks,
 };
 pub use mix::{audio_new_step, decode_curve, encode_curve};
+
+#[path = "media_acoustics.rs"]
+mod acoustics;
+pub use acoustics::{simulates, simulating, step_sounds, SoundAt};
+
+#[path = "media_listener.rs"]
+mod listener;
+pub use listener::set_sound_listener;
 
 #[path = "media_timeline.rs"]
 mod timeline;

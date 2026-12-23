@@ -81,6 +81,29 @@ impl Pair {
         }
     }
 
+    /// Ticks until `cond` holds at the client.
+    #[track_caller]
+    fn until_client(&mut self, cond: &str) {
+        self.until_luau(Side::Client, &format!("local plr = game.Players.LocalPlayer assert({cond})"));
+    }
+
+    /// Ticks until `cond` holds at the server.
+    #[track_caller]
+    fn until_server(&mut self, cond: &str) {
+        self.until_luau(Side::Server, &format!("local plr = game.Players:GetPlayers()[1] assert({cond})"));
+    }
+
+    #[track_caller]
+    fn until_luau(&mut self, side: Side, code: &str) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let game = if side == Side::Client { &mut self.client } else { &mut self.server };
+            let Some(why) = game.run_luau(side, code) else { return };
+            assert!(Instant::now() < deadline, "waiting for {code}: {why}");
+            self.tick(1);
+        }
+    }
+
     #[track_caller]
     fn on_server(&mut self, code: &str) {
         let code = format!("local plr = game.Players:GetPlayers()[1] local ch = plr and plr.Character {code}");
@@ -261,6 +284,29 @@ fn a_guest_that_falls_out_of_the_world_dies_there_and_comes_back() {
     });
 }
 
+/// The server's Health script goes on after a death: no healed Health of the
+/// dead character ever leaves for its player.
+#[test]
+fn a_guest_never_sees_its_dead_character_healed() {
+    Pair::each(|p| {
+        p.on_server("game.Players.RespawnTime = 1000 _G.hum = ch.Humanoid _G.healed = 0 _G.hum.HealthChanged:Connect(function(h) if _G.dead and h ~= 0 then _G.healed += 1 end end)");
+        p.on_client("_G.seen = {} hum.HealthChanged:Connect(function(h) _G.dead = _G.dead or h == 0 if _G.dead and h ~= 0 then table.insert(_G.seen, h) end end)");
+        p.on_server("_G.hum.Health = 0 _G.dead = true");
+        p.until_client("_G.dead");
+        // (healed at every point of a server's frame that runs scripts)
+        p.on_server(
+            "local rs = game:GetService('RunService')
+             for _, at in {'Heartbeat', 'Stepped', 'PreAnimation', 'PostSimulation'} do
+                 rs[at]:Connect(function() if _G.hum.Health == 0 then _G.hum.Health = 7 end end)
+             end
+             spawn(function() while wait() do _G.hum.Health = 9 end end)",
+        );
+        p.tick(120);
+        p.on_server("assert(_G.healed > 60, 'healed ' .. _G.healed)");
+        p.on_client("assert(hum.Health == 0, 'health ' .. hum.Health) assert(#_G.seen == 0, #_G.seen .. ' times, ' .. tostring(_G.seen[1]))");
+    });
+}
+
 #[test]
 fn a_guest_equips_its_tool_and_its_server_poses_its_animation() {
     Pair::each(|p| {
@@ -297,9 +343,9 @@ fn a_guest_hears_its_servers_sounds_and_the_host_does_not() {
     let dir = roblox_editor_core::assets::content_dir().join("sounds");
     std::fs::create_dir_all(&dir).unwrap();
     let file = dir.join(format!("guest-audio-{}.wav", std::process::id()));
-    // Thirty seconds of 8 kHz 16-bit mono silence: it plays in real time, and
+    // A minute of 8 kHz 16-bit mono silence: it plays in real time, and
     // must not begin again while a slow machine ticks.
-    const BYTES: u32 = 30 * 16_000;
+    const BYTES: u32 = 60 * 16_000;
     let mut wav = b"RIFF\x00\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x40\x1f\x00\x00\x80\x3e\x00\x00\x02\x00\x10\x00data\x00\x00\x00\x00".to_vec();
     wav.resize(44 + BYTES as usize, 0);
     wav[4..8].copy_from_slice(&(36 + BYTES).to_le_bytes());
@@ -310,17 +356,23 @@ fn a_guest_hears_its_servers_sounds_and_the_host_does_not() {
         p.client.play.as_mut().unwrap().game.init_silent_audio();
         p.server.play.as_mut().unwrap().game.init_silent_audio();
         p.on_server(&format!("local s = Instance.new('Sound') s.Name = 'Song' s.SoundId = '{id}' s.Looped = true s.Parent = workspace s:Play()"));
-        p.tick(20);
-        p.on_client("local s = workspace.Song assert(s.IsPlaying, table.concat({tostring(s.Playing), s.SoundId, tostring(s.TimePosition), tostring(s.IsLoaded)}, ' '))");
+        p.until_client("workspace:FindFirstChild('Song') and workspace.Song.IsPlaying");
         p.on_server("assert(workspace.Song.IsPlaying)");
-        assert_eq!(p.client.play.as_ref().unwrap().game.audio_voices(), 1);
+        // (its character's own sounds may play too)
+        let song = {
+            let d = p.client.play_side_doc_mut(Side::Client).unwrap();
+            d.find_named(d.workspace().unwrap(), "Song").unwrap()
+        };
+        let s = p.client.play.as_ref().unwrap();
+        assert!(s.game.plays_sound(song) || s.map.c2s.get(&song).is_some_and(|&r| s.game.plays_sound(r)), "the guest has no voice for it");
         // Its client's Stop reaches the server's Sound, its only client's.
         p.on_client("workspace.Song:Stop() assert(not workspace.Song.IsPlaying)");
-        p.tick(20);
-        p.on_server("assert(not workspace.Song.IsPlaying, 'still plays there')");
-        p.on_server("workspace.Song.TimePosition = 0.4 workspace.Song:Play()");
-        p.tick(20);
-        p.on_client("local s = workspace.Song assert(s.IsPlaying and s.TimePosition > 0.4, tostring(s.TimePosition))");
+        p.until_server("not workspace.Song.IsPlaying");
+        // (Halfway: a client that began at 0 would need 30 seconds to it.)
+        p.on_server("workspace.Song.TimePosition = 30 workspace.Song:Play()");
+        p.until_client("workspace.Song.IsPlaying");
+        p.on_client("local at = workspace.Song.TimePosition assert(at >= 30, 'began at ' .. at) _G.at = at");
+        p.until_client("workspace.Song.TimePosition > _G.at");
         let s = p.server.play.as_ref().unwrap();
         assert!(s.game.audio_voices() == 0 || s.game.is_audio_local_muted() == Some(true), "the host plays it too");
     });

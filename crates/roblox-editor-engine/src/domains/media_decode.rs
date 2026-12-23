@@ -117,7 +117,7 @@ pub(super) fn decode(id: &str, bytes: Arc<Vec<u8>>, eager: bool) -> Got {
                 pcm_store(id, pcm.clone());
                 Got::Ready(pcm)
             }
-            Err(e) => Got::Failed(e),
+            Err(_) => Got::Pending(Load::Page(crate::audio::request_decode(&bytes))),
         };
     }
     #[cfg(not(target_arch = "wasm32"))]
@@ -263,6 +263,16 @@ pub(super) fn poll_load(id: &str, l: Load) -> Got {
             Ok(Err(e)) => Got::Failed(e),
             Err(std::sync::mpsc::TryRecvError::Empty) => Got::Pending(Load::Decode(rx)),
             Err(_) => Got::Failed("decoder stopped".into()),
+        },
+        #[cfg(target_arch = "wasm32")]
+        Load::Page(ticket) => match crate::audio::take_decoded(ticket) {
+            Some(Ok(p)) => {
+                let p = Arc::new(p);
+                pcm_store(id, p.clone());
+                Got::Ready(p)
+            }
+            Some(Err(e)) => Got::Failed(e),
+            None => Got::Pending(Load::Page(ticket)),
         },
         #[cfg(target_arch = "wasm32")]
         Load::Vfs(eager) => {

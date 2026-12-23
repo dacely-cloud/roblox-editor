@@ -2084,6 +2084,22 @@ function __rs_input_object(state, uit, key, x, y, z, dx, dy)
     end
     return io
 end
+-- A key or button of BindActivate (the default control scripts bind a pad's
+-- ButtonR2) that no bound action took presses the pointer's button on Tools,
+-- ClickDetectors and DragDetectors. Its release goes with its press.
+local activating = {}
+local function activate(io, state, taken)
+    if state == "Begin" and not taken then
+        local keys = cas_activators[io.UserInputType]
+        if keys and table.find(keys, io.KeyCode) then
+            activating[io] = true
+            __rs_activate(true)
+        end
+    elseif state == "End" and activating[io] then
+        activating[io] = nil
+        __rs_activate(false)
+    end
+end
 -- Called by the engine (in its own thread) for every input on the client:
 -- the bound actions first, then UserInputService's events.
 function __rs_input_event(state, uit, key, x, y, z, dx, dy, gpe, pointer)
@@ -2101,11 +2117,13 @@ function __rs_input_event(state, uit, key, x, y, z, dx, dy, gpe, pointer)
     local uis = game:GetService("UserInputService")
     local sunk = false
     if not gpe then sunk = run_actions(io, io.UserInputState) end
+    activate(io, state, sunk or gpe)
     local ev = state == "Begin" and "InputBegan" or state == "End" and "InputEnded" or "InputChanged"
     -- UserInputService.LastInputTypeChanged: the kind of input the player
     -- last used changed (Roblox: keyboard / mouse movement / a button…).
     if uit ~= last_input() then
         last_input_type = uit
+        __rs_centre_dot(string.sub(uit, 1, 7) == "Gamepad")
         fire(uis, "LastInputTypeChanged", Enum.UserInputType[uit])
     end
     fire(uis, ev, io, gpe or false)
@@ -2148,6 +2166,7 @@ function __rs_touch_event(kind, id, x, y, dx, dy, gpe, a, b, c, d)
         local io = __rs_touch_object(id, state, x, y, dx, dy)
         if last_input() ~= "Touch" then
             last_input_type = "Touch"
+            __rs_centre_dot(false)
             fire(uis, "LastInputTypeChanged", Enum.UserInputType.Touch)
         end
         if not gpe then run_actions(io, io.UserInputState) end

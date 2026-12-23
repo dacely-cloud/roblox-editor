@@ -281,8 +281,7 @@ recordings and needs no CDN access. Do not add a generated tone here: a sound
 without a good recording stays silent.
 The browser plays the files through Web Audio. After a user gesture enables
 playback, Luau can read [PlaybackLoudness](https://create.roblox.com/docs/reference/engine/classes/Sound#PlaybackLoudness)
-from the same 16-bit PCM WAV data. This sample reader does not decode
-compressed audio formats.
+from the samples, which the browser decodes from any of these formats.
 
 ## Pictures of the stock controls
 
@@ -355,6 +354,12 @@ script that calls Play once before receiving the corresponding media. The
 test checks shoulder movement or the sound playback clock. IDs above 2⁵³
 must reach the host exactly once with every digit intact. These checks use
 a generated clip and PCM tone. They do not need an account.
+`PREVIEW_ASSETS=hearing` records what the page sends to the speakers while a
+place plays a WAV and an MP3 as Sounds, an Ogg through AudioPlayer, AudioEmitter
+and AudioListener, and one tone behind concrete with the acoustic simulation on.
+It checks their levels and sides, that nothing plays before the first click, and
+that Stop is silent. `node checks/nexa-audio/check.mjs` measures `web/audio.js`
+alone: effects, groups, muffling, ramps and the cost of 200 voices.
 
 On Linux, run `node checks/nexa-preview/native-playback.mjs` on a GPU display
 with xdotool, ImageMagick and a dedicated audio sink. It runs the sound, animation and crowded fixtures,
@@ -394,9 +399,11 @@ to pan and pinch. Model previews retain these controls during Play unless
 a script takes over the camera. The preview leaves the original file untouched.
 
 During place Play the game owns the controls. An installed Studio can supply
-its PlayerModule to the native player. The isolated browser has no Studio
-installation. It uses the place's own module when supplied or the built-in
-controller otherwise. The built-in Custom camera pulls in when a solid wall
+its PlayerModule to the native player. Without one, Nexa's
+host hands the browser and the native player the same pinned download of Roblox's
+own player scripts, `RbxCharacterSounds` among them (native: `nexa-scripts.bin`
+in `ROBLOX_EDITOR_CACHE_DIR`). A place's own scripts win, and without the
+download the built-in controller steps in and the character makes no sound. The built-in Custom camera pulls in when a solid wall
 blocks the view, then returns to the requested zoom as the view clears.
 A Scriptable camera stays under the game's control.
 

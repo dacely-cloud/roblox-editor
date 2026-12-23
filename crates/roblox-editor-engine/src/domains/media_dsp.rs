@@ -353,6 +353,32 @@ impl Chain {
     }
 }
 
+/// Three bands (split at 400 Hz and 4 kHz) with a gain each; all at 1 pass
+/// the signal unchanged.
+#[derive(Default, Clone, Copy)]
+pub struct Split {
+    low: f32,
+    high: f32,
+}
+
+impl Split {
+    #[inline]
+    pub fn tick(&mut self, x: f32, g: [f32; 3]) -> f32 {
+        // 1 - exp(-τ·f / 48 kHz) for 400 Hz and 4 kHz
+        self.low += 0.051_01 * (x - self.low);
+        self.high += 0.407_61 * (x - self.high);
+        self.low * g[0] + (self.high - self.low) * g[1] + (x - self.high) * g[2]
+    }
+    /// A block, its gains gliding from `a` to `b`.
+    pub fn run(&mut self, x: &mut [f32], a: [f32; 3], b: [f32; 3]) {
+        let n = x.len().max(1) as f32;
+        for (i, s) in x.iter_mut().enumerate() {
+            let k = (i + 1) as f32 / n;
+            *s = self.tick(*s, [a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k, a[2] + (b[2] - a[2]) * k]);
+        }
+    }
+}
+
 /// Enum.AudioFilterType (value) → its stages.
 pub fn filter_stages(kind: u32, freq: f32, q: f32, gain_db: f32) -> Vec<Biquad> {
     let n = |stages: usize, k: &str| -> Vec<Biquad> {
@@ -846,6 +872,10 @@ impl Reverb {
         // High frequencies decay in rt60·ratio: a one-pole damping per line.
         let ref_f = p.f("ReferenceFrequency").clamp(20.0, 20000.0);
         let damp_a = (1.0 - ratio) * (1.0 - (-TAU * ref_f / RATE).exp()).min(1.0);
+        // (per block, not per sample: neither depends on the signal)
+        let length: [f32; FDN.len()] = std::array::from_fn(|j| (self.lines[j].len() - 1) as f32 * (0.55 + 0.45 * density));
+        let taps = length.map(|l| l as usize);
+        let gains = length.map(|l| 10f32.powf(-3.0 * l / RATE / rt60));
         let mut out = silence(2, n);
         for i in 0..n {
             let mono = x.iter().map(|c| c[i]).sum::<f32>() / ch as f32;
@@ -864,17 +894,13 @@ impl Reverb {
                 s = y;
             }
             let k = FDN.len();
-            let outs: Vec<f32> = (0..k)
-                .map(|j| {
-                    let len = ((self.lines[j].len() - 1) as f32 * (0.55 + 0.45 * density)) as usize;
-                    let r = (self.pos[j] + self.lines[j].len() - len.max(1)) % self.lines[j].len();
-                    self.lines[j][r]
-                })
-                .collect();
+            let outs: [f32; FDN.len()] = std::array::from_fn(|j| {
+                let r = (self.pos[j] + self.lines[j].len() - taps[j].max(1)) % self.lines[j].len();
+                self.lines[j][r]
+            });
             let sum: f32 = outs.iter().sum::<f32>() * (2.0 / k as f32);
             for j in 0..k {
-                let len = (self.lines[j].len() - 1) as f32 * (0.55 + 0.45 * density);
-                let g = 10f32.powf(-3.0 * len / RATE / rt60);
+                let g = gains[j];
                 // Householder feedback.
                 let fbk = (outs[j] - sum) * g;
                 self.damp[j] += damp_a * (fbk - self.damp[j]);
@@ -897,6 +923,101 @@ impl Reverb {
         }
     }
 }
+
+/// The reverberation of a simulated room (acoustics::Room): what is sent to
+/// it comes back after its delay, decaying, from everywhere.
+pub struct RoomVerb {
+    tail: Box<Reverb>,
+    pre: Delay,
+    /// Level and delay (in samples) the last block ended on.
+    level: f32,
+    delay: f32,
+    /// Samples since something was sent.
+    silent: usize,
+    wet: Buf,
+}
+
+impl Default for RoomVerb {
+    fn default() -> Self {
+        RoomVerb {
+            tail: Box::new(Reverb::new()),
+            pre: Delay::new((RATE * 0.12) as usize),
+            level: 0.0,
+            delay: -1.0,
+            silent: usize::MAX,
+            wet: silence(2, 0),
+        }
+    }
+}
+
+/// `Reverb`'s settings for a room of this decay.
+struct RoomParams(f32);
+
+impl Params for RoomParams {
+    fn f(&self, k: &str) -> f32 {
+        match k {
+            "DecayTime" => self.0,
+            "DecayRatio" => 0.6, // (estimated: air and walls take high tones first)
+            "Density" | "Diffusion" => 1.0,
+            "ReferenceFrequency" => 5000.0,
+            "HighCutFrequency" => 12000.0,
+            "LowShelfFrequency" => 250.0,
+            "DryLevel" => -200.0,
+            _ => 0.0,
+        }
+    }
+    fn b(&self, _: &str) -> bool {
+        false
+    }
+    fn range(&self, _: &str) -> (f32, f32) {
+        (0.0, 0.0)
+    }
+    fn e(&self, _: &str) -> u32 {
+        0
+    }
+}
+
+impl RoomVerb {
+    /// Nothing sent, and the last tail has died away.
+    pub fn idle(&self, room: &crate::acoustics::Room, send: &[f32]) -> bool {
+        self.silent > ((room.decay * 1.5 + 0.2) * RATE) as usize && send.iter().all(|s| *s == 0.0)
+    }
+
+    pub fn process(&mut self, send: &[f32], room: &crate::acoustics::Room, left: &mut [f32], right: &mut [f32]) {
+        let n = send.len();
+        self.silent = if send.iter().any(|s| *s != 0.0) { 0 } else { self.silent.saturating_add(n) };
+        let delay = (room.delay * RATE).max(1.0);
+        if self.delay < 0.0 {
+            self.delay = delay;
+            self.level = room.level;
+        }
+        self.wet[0].resize(n, 0.0);
+        self.wet[1].resize(n, 0.0);
+        let step = (delay - self.delay) / n.max(1) as f32;
+        for (i, s) in send.iter().enumerate() {
+            self.pre.write(0, *s);
+            let x = self.pre.read(0, self.delay + step * (i + 1) as f32);
+            self.pre.advance();
+            self.wet[0][i] = x;
+            self.wet[1][i] = x;
+        }
+        self.delay = delay;
+        let decay = room.decay.max(0.1);
+        self.tail.process(&RoomParams(decay), &mut self.wet);
+        let (from, to) = (self.level, room.level);
+        self.level = to;
+        let k = ROOM_TAIL_GAIN;
+        for i in 0..n {
+            let g = (from + (to - from) * (i + 1) as f32 / n as f32) * k;
+            left[i] += self.wet[0][i] * g;
+            right[i] += self.wet[1][i] * g;
+        }
+    }
+}
+
+/// Brings `Reverb`'s steady output for noise to the level of its input, within
+/// 1.4 dB for decays of 0.2 to 5 seconds (measured: tests::a_room_returns_its_level).
+const ROOM_TAIL_GAIN: f32 = 2.6;
 
 // --------------------------------------------------------------- generators
 
@@ -1004,6 +1125,39 @@ pub fn distance_gain(mode: u32, curve: &[(f32, f32)], bounds: (f32, f32), d: f32
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `ROOM_TAIL_GAIN`: noise sent into a room at level 1 comes back as loud
+    /// as it went in, whatever the room's decay.
+    #[test]
+    fn a_room_returns_its_level() {
+        let mut far = 0f64;
+        for decay in [0.2f32, 0.4, 0.7, 1.0, 1.7, 2.5, 5.0] {
+            let room = crate::acoustics::Room { decay, level: 1.0, delay: 0.01 };
+            let mut verb = RoomVerb::default();
+            let mut seed = 1u32;
+            let (mut sent, mut back, mut n) = (0f64, 0f64, 0);
+            let blocks = ((decay * 1.5 + 1.0) * RATE) as usize / 512;
+            for b in 0..2 * blocks {
+                let x: Vec<f32> = (0..512)
+                    .map(|_| {
+                        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                        (seed as f32 / u32::MAX as f32 - 0.5) * 0.4
+                    })
+                    .collect();
+                let (mut l, mut r) = (vec![0.0; 512], vec![0.0; 512]);
+                verb.process(&x, &room, &mut l, &mut r);
+                if b >= blocks {
+                    sent += x.iter().map(|v| (*v as f64).powi(2)).sum::<f64>();
+                    back += l.iter().chain(&r).map(|v| (*v as f64).powi(2)).sum::<f64>() * 0.5;
+                    n += 1;
+                }
+            }
+            let db = 10.0 * (back / sent).log10();
+            println!("decay {decay}: {db:.2} dB over {n} blocks");
+            far = far.max(db.abs());
+        }
+        assert!(far < 1.5, "{far} dB");
+    }
 
     fn sine(f: f32, a: f32, n: usize) -> Vec<f32> {
         (0..n).map(|i| a * (TAU * f * i as f32 / RATE).sin()).collect()

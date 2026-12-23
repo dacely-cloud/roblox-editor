@@ -834,7 +834,7 @@ impl PluginHost {
         (
             std::mem::take(&mut w.requests.sounds),
             std::mem::take(&mut w.requests.sound_seeks),
-            w.input.sound_listener,
+            roblox_editor_engine::audio_scene::listener(w.d()),
         )
     }
 

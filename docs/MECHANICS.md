@@ -569,6 +569,9 @@ now sit where Place A puts them (Attachment.WorldCFrame was missing).
 | Unset object properties | game.Workspace, workspace.Terrain and other unset object properties give the child of that name | estimated |
 | Serialised twins | Humanoid.Health reads Health_XML when the file stores it that way | rbx-dom reflection database |
 | ClickDetector | MouseClick / RightMouseClick (player), MouseHoverEnter / MouseHoverLeave; the detector can sit in the part or any Model above it; within MaxActivationDistance (default 32) of the character; hand cursor over clickable parts | Roblox docs |
+| BindActivate | A key bound with ContextActionService:BindActivate (the default control scripts bind Gamepad1's ButtonR2) that no action took presses the pointer's button: Tools, ClickDetectors (press and release over the same one) and DragDetectors. Without a mouse the pointer is the centre dot (Cursors/Gamepad/Pointer.png, PointerOver.png over something to click), drawn in the middle of the view after a gamepad was used last and the game set no icon | Roblox docs (BindActivate, "tool activation, ClickDetectors and DragDetectors"); the dot's look, and that a GUI over it does not stop the press: estimated |
+| DragDetector cursors | CursorIcon over it, ActivatedCursorIcon while it drags; without one Cursors/DragDetector/HoverCursor.png and ActivatedCursor.png of the content folder, or four arrows of our own where there is no such folder (the website's player) | Roblox docs; which picture is the default: from the files' names, estimated |
+| InputActionLabel | Draws ResolvedText as a TextLabel's text, or ResolvedImageContent, of the preferred binding, and follows the last input device and rebinding; without either a blank key; TextSize 1 to 200 | Roblox docs; the blank key's look and the image keeping its proportions estimated. Not resolved while editing |
 | Mouse | Player:GetMouse(): Hit, Target, Origin, UnitRay, X, Y, ViewSizeX/Y; Button1/2 Down/Up | Roblox docs |
 | Chat | "/" opens a chat box over the viewport; Enter fires Player.Chatted(message) on both sides and shows the line for 30 s; ServerScriptService.ChatServiceRunner with a ChatService stand-in module is added when missing | Roblox docs; the stand-in is roblox-editor's own |
 | Chat flood check | the server refuses a player's message after 7 in 15 s: nobody else gets it, and the sender's MessageReceived has Status Floodchecked and the message's MessageId; refused messages do not count | the status: Roblox docs (TextChatMessageStatus); the rate, that refused messages do not count and that Player.Chatted still fires: estimated, Roblox publishes none of them |
@@ -652,6 +655,7 @@ rest was measured in Studio's Play with the simulator.
 | Viewport points | the camera projects over the whole screen (FieldOfView spans its full height) and viewport points start at the safe area's corner | measured (iPhone 14 portrait) |
 | Input flags | phones and tablets Touch; Xbox / PlayStation Gamepad and ten-foot; the TV Touch with a gamepad; headsets Mouse + Gamepad; the generic handhelds all four, preferring Gamepad; desktops keyboard and mouse | measured, every preset |
 | Device gamepad | consoles, handhelds, headsets and the TV have Gamepad1 connected while simulated; one for another drops and reconnects it (PreferredInput Changed, GamepadDisconnected, PreferredInput Changed, GamepadConnected); a real pad already in Gamepad1 moves to the next free slot | measured (Xbox One to PS4); the real pad's move is an estimate |
+| The player's own controller | GamepadEnabled (with Changed) while one is connected; PreferredInput is Gamepad while it was the last input used, and KeyboardAndMouse after the next key or mouse input; beside touch alone it is Gamepad as long as it is connected. The default control scripts follow it: the stick walks, ButtonA jumps, ButtonR2 is bound with BindActivate | creator docs, UserInputService.PreferredInput |
 | Orientation | PlayerGui.CurrentScreenOrientation is Portrait or LandscapeRight on a device (LandscapeLeft with none), and changes one frame after the view | measured |
 | ViewportDisplaySize | each preset's own (consoles and the TV Large, headsets Medium, the rest Small under a 10.35 in diagonal, else Medium); for a custom device the diagonal rule | measured; the rule fitted to the presets |
 | Switch order | flags' Changed (Mouse, Keyboard, Touch, Gamepad), PreferredInput, GamepadDisconnected / Connected, Camera.ViewportSize, GuiService.TopbarInset, then GUI boxes; LastInputTypeChanged does not fire; nothing restarts | measured mid-Play |
@@ -721,6 +725,39 @@ rest was measured in Studio's Play with the simulator.
 | `IsPaused` | `not Playing` | `not` the playing set |
 | Autoplay at Play start | sounds saved with Playing = true start once | the scripts' first-run `Play()` had already queued them: autoplay skips those (each started twice) |
 | An unavailable SoundId | a warning; the game goes on | one warning; the id isn't fetched again this session |
+
+### Acoustic simulation
+
+`SoundService.AcousticSimulationEnabled` (off by default), with the switches of
+each AudioEmitter, AudioListener and Sound (DevForum 4307121 and 5003368). Roblox
+publishes what it does but no numbers: every `ACOUSTIC_*` constant of `mech.rs`
+is an estimate, marked there. Code: `acoustics.rs` (the solver, no engine types),
+`domains/media_acoustics.rs` (who hears whom), `runtime_ext::sound_wall` (rays).
+
+| What | Documented | Here |
+|---|---|---|
+| Occlusion | thicker and denser parts muffle more; CanCollide and CanQuery don't matter, AudioCanCollide does | loss = dB(band) × log10(1 + 8 × studs × Density), bands below 400 Hz, to 4 kHz, above |
+| The part a sound is in | | does not muffle it |
+| Diffraction | a way around, searched on boxes whose size grows with distance | shortest way over free boxes, tightened; its length sets the distance loss, its turns the muffling, its last corner the side it is heard from |
+| Reverberation | rays scattered from listener and emitters; AcousticAbsorption takes it away | decay by Eyring's formula from the rays' free path, absorption and escapes; one room for each listener |
+| Characters | the default model does not block sound | its parts have AudioCanCollide = false |
+| Budget | | `ACOUSTIC_RAYS` rays a step for all sounds of a listener; the rest waits for the next |
+| GetAudibilityFor | leaves the simulation out | same; AudioAnalyzer hears it |
+| PlayLocalSound, PlayOnRemove | | not simulated |
+
+Without the simulation nothing muffles a Sound: distance and direction only.
+
+### The default AudioListener
+
+`SoundService.DefaultListenerLocation` makes the instances its Enum documents
+(listener, wire, AudioDeviceOutput; for Character an Attachment turned with the
+camera). `VolumetricAudio = Enabled`: a Sound or AudioEmitter in a part is heard
+from the part's nearest point (estimated; Roblox says "from the surface").
+ListenerType, ListenerCFrame and ListenerObject are what SetListener writes.
+
+`ROBLOX_EDITOR_AUDIO_RENDER=out.wav` with `--headless --audio --fixed-dt 60hz`
+writes what Play mixes, a tick of sound for each frame, for measurements on a
+busy machine.
 
 ### From Studio (Studio, round 12)
 

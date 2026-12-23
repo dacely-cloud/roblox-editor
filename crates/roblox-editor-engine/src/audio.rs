@@ -17,6 +17,8 @@
 #![allow(dead_code)] // parts of the API are not wired into the app yet
 
 use crate::audio_dsp::{self as dsp, Control, Process, Resample, Settings};
+use crate::audio_settings::{graph_fill, graph_peak, GRAPH_LATENCY_MAX};
+pub use crate::audio_settings::GRAPH_LATENCY;
 use std::collections::HashMap;
 use std::io::Cursor;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -311,6 +313,20 @@ struct Sound {
     player: Option<Player>,
     ctl: Option<Arc<Ctl>>,
     speed_ctl: Option<Arc<AtomicU32>>,
+    voice: Arc<dsp::Voice>,
+    /// Silent until the world's effect on it is known (`wait_for_world`).
+    waiting: bool,
+}
+
+/// A stopped, replaced or destroyed sound fades within a hundredth of a
+/// second; cut off between two samples it clicks.
+impl Drop for Sound {
+    fn drop(&mut self) {
+        self.voice.stop();
+        if let Some(p) = self.player.take() {
+            p.detach();
+        }
+    }
 }
 
 impl Sound {
@@ -396,14 +412,8 @@ impl Sound {
         if let Some(sc) = &self.speed_ctl {
             sc.store(self.speed.max(0.01).to_bits(), Ordering::Relaxed);
         }
-        if let Some(p) = &self.player {
-            p.set_volume(volume_gain(self.volume) * gain);
-            if self.paused || self.speed <= 0.0 {
-                p.pause();
-            } else {
-                p.play();
-            }
-        }
+        self.voice.set_volume(volume_gain(self.volume) * gain);
+        self.voice.hold(self.paused || self.waiting || self.speed <= 0.0);
     }
 }
 
@@ -459,6 +469,9 @@ pub struct Audio {
     capture_thread: Option<std::thread::JoinHandle<()>>,
     routes: HashMap<u64, (u64, Control)>,
     buses: HashMap<u64, (Mixer, Control)>,
+    /// The simulated room every sound here shares, and whether it is mixed.
+    room: Arc<dsp::RoomBus>,
+    room_mixed: bool,
     /// Per-instance mute (multi-client: non-viewed clients keep exact timing
     /// and playback state without outputting audible audio).
     local_muted: bool,
@@ -515,6 +528,8 @@ impl Audio {
             capture_thread: None,
             routes: HashMap::new(),
             buses: HashMap::new(),
+            room: Default::default(),
+            room_mixed: false,
             local_muted: false,
         }
     }
@@ -769,6 +784,7 @@ impl Audio {
             ));
         }
 
+        let voice = dsp::Voice::new(volume_gain(volume) * self.effective_gain(), speed <= 0.0);
         let (player, ctl, speed_ctl) = match self.mixer() {
             None => {
                 if len.secs.get().is_none() {
@@ -802,16 +818,16 @@ impl Audio {
                 let target = self.buses.get(&bus).map(|b| &b.0).unwrap_or(&mixer);
                 let (player, output) = Player::new();
                 let speed_ctl = Arc::new(AtomicU32::new(speed.max(0.01).to_bits()));
-                player.set_volume(volume_gain(volume) * self.effective_gain());
-                if speed <= 0.0 {
-                    player.pause();
-                }
                 let source = Primed {
                     first,
                     inner: source,
                 };
                 let resampled = Resample::new(source, speed_ctl.clone());
-                player.append(Process::new(resampled, control, false).tagged(key));
+                player.append(
+                    Process::new(resampled, control, false)
+                        .tagged(key)
+                        .voice(voice.clone(), self.room.clone(), start > 0.0),
+                );
                 target.add(output);
                 (Some(player), Some(ctl), Some(speed_ctl))
             }
@@ -832,14 +848,45 @@ impl Audio {
             player,
             ctl,
             speed_ctl,
+            voice,
+            waiting: false,
         };
         sound.apply(self.effective_gain());
         self.sounds.insert(key, sound);
         Ok(())
     }
 
+    /// Keeps a sound that just started silent until the next [`Self::configure`]:
+    /// behind a wall its first moment would sound as if there were none.
+    pub fn wait_for_world(&mut self, key: u64) {
+        let gain = self.effective_gain();
+        if let Some(s) = self.sounds.get_mut(&key) {
+            s.waiting = true;
+            s.apply(gain);
+        }
+    }
+
+    /// The reverberation around the listener (acoustic simulation); None
+    /// when nothing is simulated.
+    pub fn set_room(&mut self, room: Option<crate::acoustics::Room>) {
+        if room.is_some() && !self.room_mixed {
+            if let Some(mixer) = self.mixer() {
+                mixer.add(dsp::RoomSource::new(self.room.clone()));
+                self.room_mixed = true;
+            }
+        }
+        *self.room.room.lock().unwrap() = room.unwrap_or_default();
+    }
+
     /// Configure buses root-first, then the sound; shared buses process the sum once.
-    pub fn configure(&mut self, key: u64, groups: Vec<(u64, Settings)>, settings: Settings) {
+    pub fn configure(&mut self, key: u64, groups: Vec<(u64, Settings)>, mut settings: Settings) {
+        // (the room is heard past the groups: their volumes go with the send)
+        settings.send *= groups.iter().map(|(_, g)| g.gain).product::<f32>();
+        let gain = self.effective_gain();
+        if let Some(s) = self.sounds.get_mut(&key).filter(|s| s.waiting) {
+            s.waiting = false;
+            s.apply(gain);
+        }
         if !self.routes.contains_key(&key) {
             if let Some(path) = std::env::var_os("ROBLOX_EDITOR_AUDIO_RMS") {
                 use std::io::Write;
@@ -1166,7 +1213,7 @@ pub(crate) mod tests {
         assert_eq!(dry_outside_stall, 0, "device ran dry between frames");
         // Graph time = device time + what's queued (≤ the latency cap).
         let ahead = rendered as f64 - played as f64;
-        assert!(ahead >= 0.0 && ahead <= GRAPH_LATENCY_CAP * rate as f64, "graph {ahead} frames ahead of the device");
+        assert!(ahead >= 0.0 && ahead <= crate::audio_settings::GRAPH_LATENCY_CAP * rate as f64, "graph {ahead} frames ahead of the device");
     }
 
     #[test]
@@ -1342,7 +1389,8 @@ pub(crate) mod tests {
                 ..Default::default()
             },
         );
-        for _ in 0..1000 {
+        // (the move takes about a hundredth of a second, or it clicks)
+        for _ in 0..2000 {
             out.next();
         }
         let mut left = 0f32;
@@ -1351,6 +1399,59 @@ pub(crate) mod tests {
             assert!(out.next().unwrap().abs() < 1e-6);
         }
         assert!(left > 0.001);
+    }
+
+    /// A 200 Hz sine at half of full scale.
+    fn sine(secs: f64) -> Arc<Vec<u8>> {
+        let mut b = wav(secs, 48000).to_vec();
+        for (i, s) in b[44..].chunks_exact_mut(2).enumerate() {
+            let v = (std::f64::consts::TAU * 200. * i as f64 / 48000.).sin() * 0.5 * 32767.;
+            s.copy_from_slice(&(v as i16).to_le_bytes());
+        }
+        Arc::new(b)
+    }
+
+    /// Play, pause, resume, seek, volume, mute and stop leave no corner in the
+    /// wave: a corner is the second difference, which for the sine itself is
+    /// 0.5 * (2 pi 200 / 48000)^2 = 0.00034 and for a cut at its crest 0.5.
+    #[test]
+    fn nothing_a_script_does_to_a_sound_clicks() {
+        type Change = (&'static str, fn(&mut Audio));
+        let changes: [Change; 6] = [
+            ("volume", |a| a.set_volume(1, 0.2)),
+            ("pause", |a| a.pause(1)),
+            ("stop", |a| a.stop(1)),
+            ("seek", |a| assert!(a.seek(1, 0.40125))),
+            ("mute", |a| a.set_local_muted(true)),
+            ("bands", |a| a.configure(1, vec![], Settings { bands: [0.5, 0.1, 0.02], ..Default::default() })),
+        ];
+        // (crest and crossing of the wave)
+        for at in [4860usize, 4800] {
+            for (name, change) in &changes {
+                let (mixer, mut out) = rodio::mixer::mixer(ChannelCount::new(1).unwrap(), SampleRate::new(48000).unwrap());
+                let mut a = Audio::with_mixer(mixer);
+                a.play(1, sine(1.), 1., 1., false, 0., Region::default()).unwrap();
+                let mut x: Vec<f32> = (0..at).map(|_| out.next().unwrap_or(0.)).collect();
+                let level = x[2400..].iter().fold(0f32, |m, v| m.max(v.abs()));
+                assert!(level > 0.1, "{name}: {level}");
+                change(&mut a);
+                x.extend((0..9600).map(|_| out.next().unwrap_or(0.)));
+                let corner = x[2400..].windows(3).map(|w| (w[2] - 2. * w[1] + w[0]).abs()).fold(0f32, f32::max);
+                let last = x[x.len() - 480..].iter().fold(0f32, |m, v| m.max(v.abs()));
+                println!("{name} at {at}: corner {:.5} of {level:.3}, then {last:.3}", corner / level);
+                assert!(corner / level < 0.02, "{name}: {corner} of {level}");
+                if matches!(*name, "pause" | "stop" | "mute") {
+                    assert!(last < 1e-4, "{name}: {last}");
+                }
+                if *name == "pause" {
+                    a.resume(1);
+                    let y: Vec<f32> = (0..9600).map(|_| out.next().unwrap_or(0.)).collect();
+                    let corner = y.windows(3).map(|w| (w[2] - 2. * w[1] + w[0]).abs()).fold(0f32, f32::max);
+                    assert!(corner / level < 0.02, "resume: {corner}");
+                    assert!(y[4800..].iter().fold(0f32, |m, v| m.max(v.abs())) > 0.9 * level);
+                }
+            }
+        }
     }
 
     #[test]
@@ -1617,19 +1718,6 @@ struct GraphDevice {
     last: Mutex<(Option<Instant>, f64)>,
 }
 
-/// How far ahead of the device the graph renders: at least FMOD's default
-/// mixer buffer (4 × 1024 frames at 48 kHz, 85 ms; Roblox's mixer is FMOD),
-/// so an ordinary hitch (equipping spawns a viewmodel: ~90 ms frames) plays
-/// through, and 1.5× the longest recent game frame when frames are slower,
-/// up to 200 ms (a longer stall is rendered and dropped instead). The recent
-/// peak decays over about a second, so the render-ahead (and with it when
-/// Ended fires) stays steady through ordinary jitter.
-pub const GRAPH_LATENCY: f64 = 4.0 * 1024.0 / 48000.0;
-const GRAPH_LATENCY_CAP: f64 = 0.2;
-/// The longest stall made up for by rendering and dropping (and the queue's
-/// bound when the device stalls).
-const GRAPH_LATENCY_MAX: f64 = 0.25;
-
 fn graph_device() -> Option<&'static Arc<GraphDevice>> {
     static DEV: OnceLock<Option<Arc<GraphDevice>>> = OnceLock::new();
     DEV.get_or_init(|| {
@@ -1709,26 +1797,6 @@ pub fn graph_demand() -> Option<(usize, usize)> {
         );
     }
     Some(fill)
-}
-
-/// The recent peak frame time: jumps to a longer frame, decays ~2 %/frame.
-fn graph_peak(peak: f64, frame: f64) -> f64 {
-    (peak * 0.98).max(frame.min(1.0))
-}
-
-/// [`graph_demand`]'s arithmetic: `queued` frames waiting, `starved` frames
-/// the device played from an empty queue, `frame` seconds since the last
-/// call, `peak` the recent peak frame time ([`graph_peak`]).
-fn graph_fill(queued: usize, starved: usize, fed: bool, frame: f64, peak: f64) -> (usize, usize) {
-    let target = (1.5 * peak).clamp(GRAPH_LATENCY, GRAPH_LATENCY_CAP);
-    let target = (target * dsp::RATE as f64) as usize;
-    // A gap over a second is a new session (or a paused one), not a stall.
-    let drop = if fed && frame <= 1.0 {
-        starved.min((GRAPH_LATENCY_MAX * dsp::RATE as f64) as usize)
-    } else {
-        0
-    };
-    (drop, target.saturating_sub(queued))
 }
 
 /// Queues interleaved stereo for the device (see [`graph_demand`]).

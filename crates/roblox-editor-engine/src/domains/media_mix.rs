@@ -153,6 +153,15 @@ pub(super) fn node_frame(lua: &Lua, r: Ref, by_parent: bool) -> mlua::Result<Opt
     })
 }
 
+/// AudioEmitter / AudioListener:GetWorldCFrame() -> CFrame?: where it is
+/// heard from or hears (PositionType's frame), nil without a place.
+pub(super) fn world_cframe(lua: &Lua, this: Ref) -> mlua::Result<MultiValue> {
+    Ok(one(match node_frame(lua, this, false)? {
+        Some(x) => mlua::IntoLua::into_lua(crate::ltypes::LCFrame(x), lua)?,
+        None => Value::Nil,
+    }))
+}
+
 fn look(x: &Xform) -> glam::Vec3 {
     -x.rot.z_axis
 }
@@ -198,6 +207,28 @@ fn step_frame(lua: &Lua, r: Ref) -> mlua::Result<Option<Xform>> {
     Ok(f)
 }
 
+/// Where an emitter with this frame is heard from at `ear`: with
+/// SoundService.VolumetricAudio, the nearest point of the part it is on.
+pub(super) fn source_pos(d: &Document, em: Ref, frame: &Xform, ear: glam::Vec3) -> glam::Vec3 {
+    if !crate::audio_scene::volumetric(d) {
+        return frame.pos;
+    }
+    let on = if pe(d, em, "PositionType", 0) == 1 { pref(d, em, "PositionInstance") } else { d.dom.get_by_ref(em).map(|i| i.parent()) };
+    match on {
+        Some(p) if roblox_editor_core::doc::is_a(&class_of(d, p), "BasePart") => crate::audio_scene::nearest_in(d, p, frame, ear),
+        _ => frame.pos,
+    }
+}
+
+/// The gain of both distance curves at `dist`.
+pub(super) fn range_gain(d: &Document, em: Ref, li: Ref, dist: f32) -> f32 {
+    let mode = pe(d, em, "DistanceAttenuationMode", 0);
+    let bounds = prange(d, em, "DistanceAttenuationBounds", (4.0, 10000.0));
+    let heard = curve(d, li, false);
+    let ear = if heard.is_empty() { 1.0 } else { dsp::interp(&heard, dist) };
+    dsp::distance_gain(mode, &curve(d, em, false), bounds, dist) * ear
+}
+
 /// GetAudibilityFor: emitter distance·angle curves × listener distance·angle
 /// curves (empty listener curves are 1), 0 across interaction groups or
 /// when either has no position.
@@ -212,19 +243,14 @@ pub(super) fn audibility(lua: &Lua, em: Ref, li: Ref) -> mlua::Result<f32> {
     let (Some(fe), Some(fl)) = (step_frame(lua, em)?, step_frame(lua, li)?) else {
         return Ok(0.0);
     };
-    let delta = fl.pos - fe.pos;
-    let dist = delta.length();
-    let (mode, bounds) = {
-        let w = world(lua)?;
-        (pe(w.d(), em, "DistanceAttenuationMode", 0), prange(w.d(), em, "DistanceAttenuationBounds", (4.0, 10000.0)))
-    };
     let w = world(lua)?;
+    let delta = fl.pos - source_pos(w.d(), em, &fe, fl.pos);
+    let dist = delta.length();
     let curve = |r: Ref, a: bool| curve(w.d(), r, a);
-    let ed = dsp::distance_gain(mode, &curve(em, false), bounds, dist);
+    let range = range_gain(w.d(), em, li, dist);
     let ea = { let c = curve(em, true); if c.is_empty() { 1.0 } else { dsp::interp(&c, angle_between(look(&fe), delta)) } };
-    let ld = { let c = curve(li, false); if c.is_empty() { 1.0 } else { dsp::interp(&c, dist) } };
     let la = { let c = curve(li, true); if c.is_empty() { 1.0 } else { dsp::interp(&c, angle_between(look(&fl), -delta)) } };
-    Ok(ed * ea * ld * la)
+    Ok(range * ea * la)
 }
 
 pub(super) fn audibility_call(lua: &Lua, this: Ref, class: &str, args: &MultiValue) -> mlua::Result<MultiValue> {

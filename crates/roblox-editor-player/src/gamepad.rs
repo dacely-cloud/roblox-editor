@@ -57,6 +57,9 @@ pub struct Gamepads {
     /// A host pad moved out of Gamepad1 for the simulated pad: (from, to),
     /// reported by the next poll as a disconnect and a connect.
     moved: Option<(usize, usize)>,
+    /// Gamepad1 is connected, without a controller.
+    #[cfg(test)]
+    pub plugged: bool,
 }
 
 #[cfg(any(target_os = "ios", target_os = "android"))]
@@ -170,15 +173,18 @@ impl Gamepads {
             self.slots[i]
                 .as_ref()
                 .map(|s| s.state.device(&s.keys))
-                .or_else(|| (self.reserved == Some(i)).then(GamepadDevice::standard))
+                .or_else(|| (frame.connected & (1 << i) != 0).then(GamepadDevice::standard))
         });
         frame
     }
 
     fn connected(&self) -> u8 {
-        self.slots.iter().enumerate().fold(0, |mask, (slot, entry)| {
+        let connected = self.slots.iter().enumerate().fold(0, |mask, (slot, entry)| {
             mask | (u8::from(entry.is_some() || self.reserved == Some(slot)) << slot)
-        })
+        });
+        #[cfg(test)]
+        let connected = connected | u8::from(self.plugged);
+        connected
     }
 
     fn sample(

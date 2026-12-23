@@ -224,7 +224,7 @@ async function relayed() {
   const audio = context.relayedAudio(message => sent.push(message));
   const flushed = () => new Promise(resolve => setImmediate(resolve));
   const play = key => audio.play(key, new Uint8Array(4), 'song', 1, 1, false, 0, -1, -1, -1, -1);
-  const report = changes => audio.update({seq: 0, at: clock.now, running: true, durations: [], loops: [], finished: [], voices: [], ...changes});
+  const report = changes => audio.update({seq: 0, at: clock.now, running: true, durations: [], loops: [], finished: [], voices: [], decoded: [], graph: null, ...changes});
   return {audio, sent, clock, flushed, play, report};
 }
 
@@ -552,7 +552,7 @@ test('the renderer accepts audio reports while its canvas is still opening', asy
   const context = {self, navigator: {}, performance};
   workerScript.runInNewContext(context);
   context.playerWorker('');
-  const report = {seq: 0, at: 0, running: true, durations: [], loops: [], finished: [], voices: []};
+  const report = {seq: 0, at: 0, running: true, durations: [], loops: [], finished: [], voices: [], decoded: [], graph: null};
   await self.onmessage({data: {type: 'audio', report}});
 });
 

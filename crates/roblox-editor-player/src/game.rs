@@ -403,6 +403,16 @@ impl Game {
         if roblox_editor_engine::mouse_lock::virtual_mouse_active() {
             d.flags.mouse = true;
         }
+        // The player's own controller: PreferredInput is Gamepad while it was
+        // used last, and from the start where there is only touch beside it
+        // (creator docs, UserInputService.PreferredInput).
+        let input = self.play.as_ref().and_then(|s| s.client.as_ref()?.world.as_ref()).map(|w| &w.input);
+        if let Some(input) = input.filter(|i| self.device.is_none() && !self.controller_on && i.gamepad_mask() != 0) {
+            d.flags.gamepad = true;
+            if input.centre_dot || !(d.flags.keyboard || d.flags.mouse) {
+                d.flags.preferred = Preferred::Gamepad;
+            }
+        }
         // The virtual controller connects a gamepad at once; PreferredInput
         // turns Gamepad with its first key, or at once on a device that
         // already has one (the TV) (measured).

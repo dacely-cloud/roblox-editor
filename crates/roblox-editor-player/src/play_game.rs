@@ -200,6 +200,13 @@ pub struct GameState {
     pub(super) hover_detector: Option<(Ref, bool)>,
     /// Whether the cursor is over something clickable (hand cursor).
     pub clickable: bool,
+    /// Presses and releases of ContextActionService:BindActivate's keys since
+    /// the last frame.
+    activations: Vec<bool>,
+    /// The detector an activation key went down on.
+    activated_detector: Option<(Ref, bool)>,
+    /// The pointer is a gamepad's dot in the middle of the view.
+    pub(crate) pad_pointer: bool,
     /// The cursor image of the click or drag detector under the cursor.
     pub(crate) detector_icon: Option<String>,
     equipped: Option<Equipped>,
@@ -226,6 +233,8 @@ pub struct GameState {
     pub states_off: HashSet<String>,
     audio: Option<Audio>,
     tracks: HashMap<u64, Track>,
+    /// When the acoustic simulation last ran.
+    acoustics_at: Option<f64>,
     last_listener: Option<(Vec3, f64)>,
     removed_sounds: Vec<roblox_editor_engine::audio_scene::RemovedSound>,
     /// What the server did with its Sounds since the last publication to
@@ -305,6 +314,12 @@ impl GameState {
     #[cfg(test)]
     pub(crate) fn init_silent_audio(&mut self) {
         self.audio = Some(Audio::silent());
+    }
+
+    /// Whether a Sound (by the ref its voice goes by) has a voice that plays.
+    #[cfg(test)]
+    pub(crate) fn plays_sound(&self, r: Ref) -> bool {
+        self.audio.as_ref().is_some_and(|a| a.is_playing(sound_key(r)))
     }
 
     #[cfg(test)]
@@ -1232,12 +1247,20 @@ impl Game {
     /// The input the viewport queued, before the server's scripts run.
     pub(super) fn game_inputs(&mut self) {
         let Some(s) = self.play.as_mut() else { return };
-        let input = std::mem::take(&mut s.game.input);
+        let mut input = std::mem::take(&mut s.game.input);
+        let activations = std::mem::take(&mut s.game.activations);
         if input.pointer.is_some() {
             s.game.last_pointer = input.pointer;
         }
         let player = s.player;
         let now = s.time;
+        let dot = self.centre_dot();
+        if let Some(s) = self.play.as_mut() {
+            s.game.pad_pointer = dot.is_some();
+            if dot.is_some() {
+                s.game.last_pointer = dot;
+            }
+        }
         let me = self.player_name();
         // Sync current frame's pointer hit/ray into the client Mouse BEFORE
         // Tool.Activated and Mouse.Button1Down fire so click handlers read
@@ -1303,6 +1326,22 @@ impl Game {
             s.game.clickable = hovered.is_some();
         }
         self.detector_cursor(pointer.filter(|p| p.click.is_some()));
+
+        // BindActivate's keys press the pointer's button. A ClickDetector is
+        // clicked when the press and the release both find it.
+        for down in activations {
+            input.buttons.push((1, down));
+            let Some(s) = self.play.as_mut() else { return };
+            if down {
+                s.game.activated_detector = hovered;
+            } else if s.game.activated_detector.take().is_some_and(|d| Some(d) == hovered) {
+                match hovered {
+                    Some((det, false)) => self.fire_with_player(det, "MouseClick"),
+                    Some((det, true)) => self.fire_client_with_player(det, "MouseClick"),
+                    None => {}
+                }
+            }
+        }
 
         // Clicks on ClickDetectors (fired on both sides with the player).
         let side = pointer.map(|p| p.side).unwrap_or(Side::Server);
@@ -1607,6 +1646,9 @@ impl Game {
                 None => return,
             }
         };
+        if let Some(s) = self.play.as_mut().filter(|_| side == Side::Client) {
+            s.game.activations.extend(reqs.activate);
+        }
         let prev_active = self.play.as_ref().map_or(0, |s| s.active_client);
         let target_client_for = |h: Ref, ed: &Game| -> Option<usize> {
             let s = ed.play.as_ref()?;
@@ -3236,13 +3278,10 @@ impl Game {
         None
     }
 
-    fn audio_listener(&self) -> Option<(u32, Option<roblox_editor_core::math::Xform>, Option<Ref>)> {
-        let s = self.play.as_ref()?;
-        s.client
-            .as_ref()
-            .and_then(|c| c.world.as_ref())
-            .or(s.server.as_ref().and_then(|server| server.world.as_ref()))
-            .and_then(|w| w.input.sound_listener)
+    fn audio_listener(&self) -> roblox_editor_engine::audio_scene::Listener {
+        // (each client's own; without one, the only DataModel's)
+        let client = self.play.as_ref().filter(|s| s.client.is_some()).and_then(|s| s.other_doc.as_ref());
+        roblox_editor_engine::audio_scene::listener(client.unwrap_or(&self.doc))
     }
     fn start_sound(&mut self, key: u64) {
         let Some((server, client, resume)) = self
@@ -3342,6 +3381,10 @@ impl Game {
                         self.audio_listener(),
                     )
                 });
+                let simulated = self.sound_doc(server, client).is_some_and(|(d, r)| {
+                    roblox_editor_engine::runtime::domains::media::simulates(d, r)
+                        && roblox_editor_engine::audio_scene::emitter_pos_and_part(d, r).is_some()
+                });
                 let audible = self.active_client_audible();
                 let Some(s) = self.play.as_mut() else { return };
                 let audio = s.game.audio.get_or_insert_with(Audio::new);
@@ -3366,6 +3409,11 @@ impl Game {
                     }
                     None => false,
                 };
+                if simulated && !detached {
+                    if let Some(a) = self.play.as_mut().and_then(|s| s.game.audio.as_mut()) {
+                        a.wait_for_world(key);
+                    }
+                }
                 self.log_audio_start(key, &id);
                 if let Some(len) = len {
                     self.set_sound_info(server, client, |inp, r| {
@@ -3748,6 +3796,44 @@ impl Game {
         }
     }
 
+    /// What the world does to the playing 3D sounds of this client's
+    /// listener; nothing unless SoundService simulates acoustics.
+    fn simulate_acoustics(
+        &mut self,
+        tracks: &[(u64, Option<Ref>, Option<Ref>, bool)],
+        ear: Vec3,
+        now: f64,
+    ) -> (HashMap<u64, roblox_editor_engine::acoustics::Heard>, Option<roblox_editor_engine::acoustics::Room>) {
+        use roblox_editor_engine::{audio_scene, runtime::domains::media};
+        let Some(s) = self.play.as_ref() else { return Default::default() };
+        let side = if s.client.is_some() && s.other_doc.is_some() { Side::Client } else { Side::Server };
+        let Some(audio) = s.game.audio.as_ref() else { return Default::default() };
+        let own = s.other_doc.as_ref().filter(|_| side == Side::Client).unwrap_or(&self.doc);
+        if !media::simulating(own) {
+            return Default::default();
+        }
+        let sounds: Vec<media::SoundAt> = tracks
+            .iter()
+            .filter(|(k, ..)| audio.is_playing(*k))
+            .filter_map(|&(key, server, client, _)| {
+                let (d, sound) = self.sound_doc(server, client)?;
+                // (a sound only the server knows is in the other DataModel)
+                if !std::ptr::eq(d, own) {
+                    return None;
+                }
+                let at = audio_scene::source_pos(d, sound, ear)?;
+                Some(media::SoundAt { key, sound, at, gain: audio_scene::rolloff_at(d, sound, at.distance(ear)) })
+            })
+            .collect();
+        let dt = self.play.as_mut().map_or(0.0, |s| now - s.game.acoustics_at.replace(now).unwrap_or(now));
+        self.with_side(side, |rt, _, _| {
+            media::step_sounds(&rt.lua, dt.clamp(0.0, 0.25) as f32, ear, &sounds, &audio_scene::rolloff_at)
+        })
+        .and_then(Result::ok)
+        .flatten()
+        .map_or_else(Default::default, |(heard, room)| (heard, Some(room)))
+    }
+
     fn game_tick_end_client(&mut self, now: f64, update_server: bool) {
         let audible = self.active_client_audible();
         if let Some(a) = self.play.as_mut().and_then(|s| s.game.audio.as_mut()) {
@@ -3870,6 +3956,10 @@ impl Game {
             let listener_vel = self.play.as_mut().map_or(Vec3::ZERO, |s| {
                 listener_velocity(s.game.last_listener.replace((ear, now)), ear, now)
             });
+            let (heard, room) = self.simulate_acoustics(&tracks, ear, now);
+            if let Some(a) = self.play.as_mut().and_then(|s| s.game.audio.as_mut()) {
+                a.set_room(room);
+            }
             for (k, server, client, detached) in tracks {
                 let playing = self
                     .play
@@ -3903,10 +3993,13 @@ impl Game {
                         s_cfg,
                     )
                 });
-                if let (Some((vol, speed, looped, groups, settings)), Some(ps)) = (
+                if let (Some((vol, speed, looped, groups, mut settings)), Some(ps)) = (
                     settings,
                     self.play.as_mut(),
                 ) {
+                    if let Some(h) = heard.get(&k) {
+                        roblox_editor_engine::audio_scene::apply_heard(&mut settings, h, right);
+                    }
                     if let Some(a) = ps.game.audio.as_mut() {
                         a.configure(k, groups, settings);
                         a.set_volume(k, vol);
@@ -4638,7 +4731,8 @@ impl Game {
                 }
                 // Safety valve: if no fingers are active (or menu opened), release any latched
                 // tool activation so a dropped touchcancel never locks swords/tools after 1 click.
-                if (menu || (!self.multi_touch.has_active() && !vm_holding_lmb))
+                let pad = self.play.as_ref().is_some_and(|s| s.game.pad_pointer);
+                if (menu || (!pad && !self.multi_touch.has_active() && !vm_holding_lmb))
                     && self.play.as_ref().is_some_and(|s| {
                         s.game.active_server_tool.is_some() || s.game.active_client_tool.is_some()
                     })
@@ -4825,10 +4919,54 @@ impl Game {
         }
     }
 
-    pub(crate) fn resolve_play_pointer(&mut self, mut pointer: Pointer) -> Pointer {
+    pub(crate) fn resolve_play_pointer(&mut self, pointer: Pointer) -> Pointer {
+        self.server_front();
+        let mut resolved = self.pointer_hits(pointer);
+        self.shown_front();
+        // (the drawn boxes only when that side has no runtime)
+        let running = self.play.as_ref().is_some_and(|s| match pointer.side {
+            Side::Server => s.server.is_some(),
+            Side::Client => s.client.is_some(),
+        });
+        if !running && resolved.hit.is_none() {
+            let ray = roblox_editor_core::math::Ray { origin: pointer.origin, dir: pointer.dir };
+            resolved.hit = self.pick_any(&ray).map(|(r, t)| (r, ray.at(t)));
+            resolved.click = resolved.hit;
+        }
+        resolved
+    }
+
+    /// What `pointer` meets in its side's world, as workspace:Raycast does.
+    /// The server's DataModel is in front, and the client is the active one.
+    pub(crate) fn pointer_hits(&mut self, mut pointer: Pointer) -> Pointer {
         let ray = roblox_editor_core::math::Ray { origin: pointer.origin, dir: pointer.dir };
-        pointer.hit = self.mouse_pick(pointer.side, &ray).map(|(r, t)| (r, ray.at(t)));
-        let terrain = self.with_play_side(pointer.side, |rt, _, _| {
+        let mut skip = self.own_parts(pointer.side);
+        let mut part = |game: &mut Self, skip: &rustc_hash::FxHashSet<Ref>| {
+            game.with_side(pointer.side, |rt, _, _| {
+                roblox_editor_engine::runtime::ext::mouse_part_hit(
+                    &rt.lua, ray.origin, ray.dir, roblox_editor_core::mech::MOUSE_RAY_LENGTH, skip.clone(),
+                )
+            }).flatten().map(|(r, t)| (r, ray.at(t)))
+        };
+        pointer.hit = part(self, &skip);
+        // A ClickDetector's click goes past parts with Transparency above 0.95
+        // and no ClickDetector (Studio: a 0.95 part in front blocks the click,
+        // a 0.96 one doesn't; a Transparency 1 part with its own
+        // ClickDetector is still clicked).
+        pointer.click = pointer.hit;
+        for _ in 0..32 {
+            let Some((r, _)) = pointer.click else { break };
+            let passes = match pointer.side {
+                Side::Server => click_see_through(&self.doc, r),
+                Side::Client => self.play.as_ref().and_then(|s| s.other_doc.as_ref()).is_some_and(|d| click_see_through(d, r)),
+            };
+            if !passes {
+                break;
+            }
+            skip.insert(r);
+            pointer.click = part(self, &skip);
+        }
+        let terrain = self.with_side(pointer.side, |rt, _, _| {
             roblox_editor_engine::runtime::ext::mouse_terrain_hit(
                 &rt.lua, ray.origin, ray.dir, roblox_editor_core::mech::MOUSE_RAY_LENGTH,
             )
@@ -4837,73 +4975,41 @@ impl Game {
             Some((r, t)) if hit.is_none_or(|(_, at)| (at - ray.origin).length() > t) => Some((r, ray.at(t))),
             _ => hit,
         };
-        pointer.click = near(self.click_pick(pointer.side, &ray, pointer.hit));
+        pointer.click = near(pointer.click);
         pointer.hit = near(pointer.hit);
         pointer
     }
 
-    /// The part a ClickDetector click meets: the mouse's hit, past parts with
-    /// Transparency above 0.95 and no ClickDetector (Studio: a 0.95 part in
-    /// front blocks the click, a 0.96 one doesn't; a Transparency 1 part
-    /// with its own ClickDetector is still clicked).
-    fn click_pick(&mut self, side: Side, ray: &roblox_editor_core::math::Ray, first: Option<(Ref, Vec3)>) -> Option<(Ref, Vec3)> {
-        let mut hit = first;
-        let mut skip = self.own_parts();
-        for _ in 0..32 {
-            let (r, _) = hit?;
-            if !self.click_passes(side, r) {
-                return hit;
-            }
-            skip.insert(r);
-            let (o, d) = (ray.origin, ray.dir);
-            self.server_front();
-            let next = self.with_side(side, |rt, _, _| {
-                roblox_editor_engine::runtime::ext::mouse_part_hit(&rt.lua, o, d, roblox_editor_core::mech::MOUSE_RAY_LENGTH, skip.clone())
-            });
-            self.shown_front();
-            hit = next.flatten().map(|(r, t)| (r, ray.at(t)));
+    /// A gamepad's pointer: the dot in the middle of the client's view. None
+    /// while the player's last input came from something else.
+    fn centre_dot(&mut self) -> Option<Pointer> {
+        let s = self.play.as_ref()?;
+        let input = &s.client.as_ref()?.world.as_ref()?.input;
+        if !input.centre_dot || s.mouse_moved {
+            return None;
         }
-        hit
+        let view = input.view_size;
+        let camera = self.client_view((Vec3::ZERO, Vec3::NEG_Z));
+        Some(self.pointer_hits(Pointer {
+            origin: camera.pos,
+            dir: -camera.rot.z_axis,
+            hit: None,
+            click: None,
+            xy: [view[0] / 2.0, view[1] / 2.0],
+            view,
+            side: Side::Client,
+        }))
     }
 
-    /// Whether the click ray goes through `part` (a `side` ref).
-    fn click_passes(&self, side: Side, part: Ref) -> bool {
-        // (the shown side's DataModel is in front here)
-        let shown = self.play.as_ref().map(|s| s.showing);
-        let d = match (shown, self.play.as_ref().and_then(|s| s.other_doc.as_ref())) {
-            (Some(sh), Some(other)) if sh != side => other,
-            _ => &self.doc,
-        };
-        click_see_through(d, part)
-    }
-
-    /// The part under the game's mouse: the shown side's world query, as
-    /// workspace:Raycast meets it; the drawn boxes only when that side has no
-    /// runtime.
-    fn mouse_pick(&mut self, side: Side, ray: &roblox_editor_core::math::Ray) -> Option<(Ref, f32)> {
-        let skip = self.own_parts();
-        let (o, d) = (ray.origin, ray.dir);
-        // (with_side wants the server in front; the viewport has the shown side there)
-        self.server_front();
-        let hit = self.with_side(side, |rt, _, _| {
-            roblox_editor_engine::runtime::ext::mouse_part_hit(&rt.lua, o, d, roblox_editor_core::mech::MOUSE_RAY_LENGTH, skip)
-        });
-        self.shown_front();
-        match hit {
-            Some(hit) => hit,
-            None => self.pick_any(ray),
-        }
-    }
-
-    /// The player's own character and tool on the shown side (they don't
+    /// The player's own character and tool on `side` (they don't
     /// block the mouse). (Fx-hashed and copied whole on the server side:
     /// the set holds every simulated character part, and rebuilding it as a
     /// SipHash set twice per frame was ~2% of the gameplay worker.)
-    fn own_parts(&self) -> rustc_hash::FxHashSet<Ref> {
+    fn own_parts(&self, side: Side) -> rustc_hash::FxHashSet<Ref> {
         self
             .play
             .as_ref()
-            .map(|s| match s.showing {
+            .map(|s| match side {
                 Side::Server => s.physics_skip().clone(),
                 Side::Client => {
                     // (Mapped again only when the set or the map changed:
@@ -4933,7 +5039,7 @@ impl Game {
 
     /// The nearest drawn part box along a ray (any part, locked or not).
     fn pick_any(&self, ray: &roblox_editor_core::math::Ray) -> Option<(Ref, f32)> {
-        let own = self.own_parts();
+        let own = self.own_parts(self.play.as_ref().map_or(Side::Server, |s| s.showing));
         let mut best: Option<(f32, Ref)> = None;
         for (sp, b) in self.scene.parts.iter().zip(&self.scene.bounds) {
             let oc = b.truncate() - ray.origin;

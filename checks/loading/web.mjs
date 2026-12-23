@@ -214,7 +214,12 @@ try {
   // (a place that is gone, as a decoding worker's, answers with an error)
   const keep = `globalThis.GPUCanvasContext && !self.keptFrame && ${keepFrames}`;
   function heard({method, params, sessionId}) {
-    if (method === 'Target.detachedFromTarget') painters.delete(params.sessionId);
+    if (method === 'Target.detachedFromTarget') {
+      painters.delete(params.sessionId);
+      // (a worker that is gone answers nothing any more)
+      for (let i = drawing.length; i--;) if (drawing[i].sessionId === params.sessionId) drawing.splice(i, 1);
+      for (const [id, {reject, sessionId}] of pending) if (sessionId === params.sessionId && pending.delete(id)) reject(new Error('Ended'));
+    }
     if (method === 'Target.attachedToTarget' && params.targetInfo.title === 'preview-player') painters.add(params.sessionId);
     if (!webgpu && fault !== 'again') return;
     if (method === 'Runtime.executionContextCreated') drawing.push({contextId: params.context.id, sessionId});
@@ -245,7 +250,7 @@ try {
   }
   let id = 0, input = '';
   const send = (method, params = {}, sessionId) => new Promise((resolve, reject) => {
-    pending.set(++id, {resolve, reject});
+    pending.set(++id, {resolve, reject, sessionId});
     browser.stdio[3].write(JSON.stringify({id, method, params, sessionId}) + '\0');
   });
   browser.on('exit', () => { for (const {reject} of pending.values()) reject(new Error('Browser exited')); });
@@ -283,7 +288,7 @@ try {
   }
   console.log(`${fault === 'again' ? 'given up' : 'playing'} after ${((Date.now() - begun) / 1000).toFixed(1)} s, drawn in ${painters.size ? 'a worker' : 'the page'}`);
   const played = Date.now();
-  for (const {contextId, sessionId} of drawing) await send('Runtime.evaluate', {expression: keep, contextId}, sessionId).catch(() => {});
+  for (const {contextId, sessionId} of [...drawing]) await send('Runtime.evaluate', {expression: keep, contextId}, sessionId).catch(() => {});
   let shot;
   for (const at of times.split(',')) {
     await pause(Math.max(0, played + at * 1000 - Date.now()));
@@ -293,12 +298,13 @@ try {
   }
   if (fault === 'again') {
     const times = await run('reopened'), sizes = [];
-    for (const {contextId, sessionId} of drawing) {
+    for (const {contextId, sessionId} of [...drawing]) {
       const {result} = await send('Runtime.evaluate', {expression: 'self.grown', contextId, returnByValue: true}, sessionId).catch(() => ({}));
       if (result?.value) sizes.push(...result.value.map(bytes => bytes / 2 ** 20));
     }
     console.log(`started again ${times} times, the page's memory at each start in MiB: ${sizes.join(', ')}`);
-    if (times !== 3 || sizes.length !== 4 || sizes[3] > sizes[1] * 1.1) process.exitCode = 1;
+    // (what the first worker held can't be read once it ended)
+    if (times !== 3 || sizes.length < 3 || sizes.at(-1) > sizes[0] * 1.1) process.exitCode = 1;
   } else if (fixture) {
     const wall = await run(`(${share})('${shot}')`);
     console.log(`${(wall * 100).toFixed(2)} % of the wall is there`);

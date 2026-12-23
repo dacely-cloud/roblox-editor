@@ -19,47 +19,6 @@ pub fn luau_smoke_test() -> Result<String, String> {
     Ok(format!("sum={sum}, pcall_ok={ok}, err={msg:?}, clock={clk:.4}"))
 }
 
-pub mod audio_dsp {
-    #[derive(Clone, Debug, PartialEq)]
-    pub struct Settings {
-        pub volume: f32,
-        pub gain: f32,
-        pub pan: f32,
-        pub speed: f32,
-    }
-
-    impl Default for Settings {
-        fn default() -> Self {
-            Self {
-                volume: 1.0,
-                gain: 1.0,
-                pan: 0.0,
-                speed: 1.0,
-            }
-        }
-    }
-
-    /// Matches Roblox Sound RollOffMode attenuation (`audio_dsp.rs`).
-    pub fn rolloff(mode: u32, distance: f32, min: f32, max: f32, scale: f32) -> f32 {
-        let min = min.max(0.001);
-        let max = max.max(min);
-        if distance >= max {
-            return 0.0;
-        }
-        if distance <= min {
-            return 1.0;
-        }
-        let linear = ((max - distance) / (max - min)).clamp(0.0, 1.0);
-        let inverse = min / (min + (distance - min) * scale.max(0.0));
-        match mode {
-            1 => linear,
-            2 => linear * linear,
-            3 => inverse.min(linear * linear),
-            _ => inverse,
-        }
-    }
-}
-
 pub mod audio {
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
     use std::sync::Arc;
@@ -72,7 +31,8 @@ pub mod audio {
     static MUTED: AtomicBool = AtomicBool::new(false);
     static MASTER: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
 
-    pub const GRAPH_LATENCY: f64 = 4.0 * 1024.0 / 48000.0;
+    pub use crate::audio_settings::GRAPH_LATENCY;
+    use crate::audio_settings::{graph_fill, graph_peak, Effect, Settings};
 
     #[derive(Clone, Copy, Debug, Default, PartialEq)]
     pub struct Region {
@@ -161,12 +121,6 @@ pub mod audio {
         }
     }
 
-    fn wav_duration(bytes: &[u8]) -> Option<f64> {
-        let (format, data) = wav_chunks(bytes)?;
-        let byte_rate = u32::from_le_bytes(format[8..12].try_into().ok()?);
-        (byte_rate > 0).then(|| data.len() as f64 / byte_rate as f64)
-    }
-
     pub fn volume_gain(volume: f32) -> f32 {
         volume.max(0.0)
     }
@@ -215,21 +169,88 @@ pub mod audio {
     }
 
     pub fn probe_duration_secs(bytes: &Arc<Vec<u8>>) -> Result<f64, String> {
-        wav_duration(bytes).ok_or_else(|| "audio duration probing not enabled on wasm32".into())
+        crate::audio_length::seconds(bytes).ok_or_else(|| "unknown audio format".into())
     }
 
+    std::thread_local! {
+        /// Files the page has decoded and nobody has taken yet.
+        static DECODED: std::cell::RefCell<std::collections::HashMap<u32, Result<Pcm, String>>> = Default::default();
+        /// (last graph_demand, recent peak frame time).
+        static GRAPH: std::cell::Cell<(Option<f64>, f64)> = const { std::cell::Cell::new((None, 0.0)) };
+    }
+
+    /// Has the browser decode a compressed file; [`take_decoded`] has the samples.
+    pub fn request_decode(bytes: &[u8]) -> u32 {
+        static NEXT: AtomicU32 = AtomicU32::new(1);
+        let id = NEXT.fetch_add(1, Relaxed);
+        let file = js_sys::Uint8Array::from(bytes);
+        if call("decode", &[JsValue::from_f64(id as f64), file.into()]).is_none() {
+            DECODED.with_borrow_mut(|d| d.insert(id, Err("no audio decoder".into())));
+        }
+        id
+    }
+
+    pub fn take_decoded(id: u32) -> Option<Result<Pcm, String>> {
+        if let Some(files) = call("takeDecoded", &[]).and_then(|v| v.dyn_into::<js_sys::Array>().ok()) {
+            for file in files.iter().filter_map(|v| v.dyn_into::<js_sys::Array>().ok()) {
+                let id = file.get(0).as_f64().unwrap_or(0.0) as u32;
+                let rate = file.get(1).as_f64().unwrap_or(0.0) as u32;
+                let chans: Vec<Vec<f32>> = js_sys::Array::from(&file.get(2))
+                    .iter()
+                    .filter_map(|c| c.dyn_into::<js_sys::Float32Array>().ok())
+                    .map(|c| c.to_vec())
+                    .collect();
+                let pcm = if rate == 0 || chans.is_empty() { Err("unknown audio format".into()) } else { Ok(Pcm { rate, chans }) };
+                DECODED.with_borrow_mut(|d| d.insert(id, pcm));
+            }
+        }
+        DECODED.with_borrow_mut(|d| d.remove(&id))
+    }
+
+    fn clock() -> f64 {
+        js_sys::Date::now() / 1000.0
+    }
+
+    /// As the native mixer's: how many frames to render and drop, and to
+    /// render and queue. None while the browser holds sound back (no click
+    /// yet): the graph runs by game time then.
     pub fn graph_demand() -> Option<(usize, usize)> {
-        None
+        let queued = call("graphQueued", &[])?.as_f64()?;
+        let now = clock();
+        let (last, peak) = GRAPH.get();
+        let frame = last.map_or(0.0, |l| (now - l).max(0.0));
+        let peak = graph_peak(peak, frame);
+        GRAPH.set((Some(now), peak));
+        Some(graph_fill(queued.max(0.0) as usize, (-queued).max(0.0) as usize, last.is_some(), frame, peak))
     }
 
-    pub fn graph_output(_stereo: &[f32]) {}
+    pub fn graph_output(stereo: &[f32]) {
+        if !stereo.is_empty() {
+            let _ = call("graph", &[js_sys::Float32Array::from(stereo).into()]);
+        }
+    }
+
+    /// A number as JSON; the page compares these texts, so noise is rounded off.
+    fn number(v: f32) -> String {
+        if v.is_finite() { format!("{}", (v * 1e4).round() / 1e4) } else { "0".into() }
+    }
+
+    fn effects(list: &[Effect]) -> String {
+        let one = |e: &Effect| {
+            let p: Vec<String> = e.p.iter().map(|v| number(*v)).collect();
+            format!("[\"{}\",\"{}\",[{}]]", e.id, e.kind, p.join(","))
+        };
+        format!("[{}]", list.iter().map(one).collect::<Vec<_>>().join(","))
+    }
 
     #[derive(Default)]
-    pub struct Audio;
+    pub struct Audio {
+        room: [f32; 3],
+    }
 
     impl Audio {
         pub fn new() -> Self {
-            Self
+            Self::default()
         }
 
         pub fn play(
@@ -265,23 +286,37 @@ pub mod audio {
             Ok(())
         }
 
-        pub fn configure(
-            &mut self,
-            key: u64,
-            groups: Vec<(u64, super::audio_dsp::Settings)>,
-            settings: super::audio_dsp::Settings,
-        ) {
-            let group_gain: f32 = groups.iter().map(|(_, g)| g.gain.max(0.0)).product();
-            let total_gain = (settings.gain.max(0.0) * group_gain).clamp(0.0, 10.0);
-            let _ = call(
-                "configure",
-                &[
-                    JsValue::from_str(&key.to_string()),
-                    JsValue::from_f64(total_gain as f64),
-                    JsValue::from_f64(settings.pan.clamp(-1.0, 1.0) as f64),
-                ],
+        /// Sends the page how a sound is heard, as audio.js's `configure` reads it.
+        pub fn configure(&mut self, key: u64, groups: Vec<(u64, Settings)>, settings: Settings) {
+            let send = settings.send * groups.iter().map(|(_, g)| g.gain).product::<f32>();
+            let groups: Vec<String> = groups
+                .iter()
+                .map(|(id, g)| format!("{{\"id\":\"{id}\",\"g\":{},\"e\":{}}}", number(g.gain.max(0.0)), effects(&g.effects)))
+                .collect();
+            let bands = if settings.bands == [1.0; 3] { "null".into() } else { format!("[{}]", settings.bands.map(number).join(",")) };
+            let how = format!(
+                "{{\"g\":{},\"p\":{},\"b\":{bands},\"s\":{},\"e\":{},\"groups\":[{}]}}",
+                number(settings.gain.max(0.0)),
+                settings.pan.map_or("null".into(), number),
+                number(send),
+                effects(&settings.effects),
+                groups.join(","),
             );
+            let _ = call("configure", &[JsValue::from_str(&key.to_string()), JsValue::from_str(&how)]);
         }
+
+        /// The simulated surroundings; the page hears of changes only.
+        pub fn set_room(&mut self, room: Option<crate::acoustics::Room>) {
+            let now = room.map_or([0.0; 3], |r| [r.decay, r.level, r.delay].map(|v| (v * 1e3).round() / 1e3));
+            if now != self.room {
+                self.room = now;
+                let _ = call("setRoom", &now.map(|v| JsValue::from_f64(v as f64)));
+            }
+        }
+
+        /// The browser schedules a sound after the frame's calls, so none
+        /// starts before it is configured.
+        pub fn wait_for_world(&mut self, _key: u64) {}
 
         pub fn seek(&mut self, key: u64, t: f64) -> bool {
             call("seek", &[JsValue::from_str(&key.to_string()), JsValue::from_f64(t.max(0.0))])
@@ -354,7 +389,7 @@ pub mod audio {
                     return Some(d);
                 }
             }
-            wav_duration(bytes)
+            crate::audio_length::seconds(bytes)
         }
 
         /// The native mixer's cached `length`; the browser keeps durations
@@ -403,230 +438,6 @@ pub mod audio {
         pub fn playback_loudness(&self, _key: u64) -> f32 {
             0.0
         }
-    }
-}
-
-pub mod audio_scene {
-    use glam::{Mat3, Vec3};
-    use rbx_dom_weak::types::{Ref, Variant};
-    use roblox_editor_core::doc::{self, Document};
-    use roblox_editor_core::math::Xform;
-    use roblox_editor_render::scene::{self, xform_of};
-
-    use super::audio_dsp::{rolloff, Settings};
-
-    #[derive(Clone)]
-    pub struct RemovedSound {
-        pub source: Ref,
-        pub id: String,
-        pub volume: f32,
-        pub speed: f32,
-        pub position: f64,
-        pub region: super::audio::Region,
-        pub groups: Vec<(u64, Settings)>,
-        pub settings: Settings,
-    }
-
-    fn number(d: &Document, r: Ref, k: &str, default: f32) -> f32 {
-        match d.prop(r, k) {
-            Some(Variant::Float32(x)) => x,
-            Some(Variant::Float64(x)) => x as f32,
-            Some(Variant::Int32(x)) => x as f32,
-            _ => default,
-        }
-    }
-
-    fn key(r: Ref) -> u64 {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        r.hash(&mut h);
-        h.finish()
-    }
-
-    fn world(d: &Document, r: Ref, depth: u8) -> Option<Xform> {
-        if depth > 32 {
-            return None;
-        }
-        let c = d.class_of(r)?;
-        if c == "Terrain" {
-            return Some(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY });
-        }
-        if doc::is_a(&c, "Attachment") {
-            let local = match d.prop(r, "CFrame") {
-                Some(Variant::CFrame(c)) => Xform::from_cframe(&c),
-                _ => Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY },
-            };
-            let parent = d.dom.get_by_ref(r)?.parent();
-            let p = world(d, parent, depth + 1).unwrap_or(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY });
-            Some(Xform { pos: p.pos + p.rot * local.pos, rot: p.rot * local.rot })
-        } else {
-            xform_of(d, r)
-        }
-    }
-
-    pub fn on_remove(
-        d: &Document,
-        r: Ref,
-        listener: Option<(u32, Option<Xform>, Option<Ref>)>,
-    ) -> Option<RemovedSound> {
-        if d.class_of(r).as_deref() != Some("Sound")
-            || !matches!(d.prop(r, "PlayOnRemove"), Some(Variant::Bool(true)))
-        {
-            return None;
-        }
-        let id = match d.prop(r, "SoundId") {
-            Some(Variant::ContentId(c)) => c.as_str().to_owned(),
-            Some(Variant::Content(c)) => c.as_uri()?.to_owned(),
-            Some(Variant::String(s)) => s,
-            _ => return None,
-        };
-        if id.trim().is_empty() {
-            return None;
-        }
-        let camera = d.workspace().and_then(|ws| match d.prop(ws, "CurrentCamera") {
-            Some(Variant::Ref(camera)) if camera.is_some() => xform_of(d, camera),
-            _ => d.find_child(ws, "Camera").and_then(|camera| xform_of(d, camera)),
-        });
-        let (cam, right) = camera.map_or((Vec3::ZERO, Vec3::X), |c| (c.pos, c.rot.x_axis));
-        let (groups, settings) = settings(d, r, cam, right, listener);
-        let region = if matches!(d.prop(r, "PlaybackRegionsEnabled"), Some(Variant::Bool(true))) {
-            match d.prop(r, "PlaybackRegion") {
-                Some(Variant::NumberRange(n)) => Some((n.min as f64, n.max as f64)),
-                _ => None,
-            }
-        } else {
-            None
-        };
-        Some(RemovedSound {
-            source: r,
-            id,
-            volume: number(d, r, "Volume", 0.5),
-            speed: number(d, r, "PlaybackSpeed", 1.0),
-            position: number(d, r, "TimePosition", 0.0) as f64,
-            region: super::audio::Region { play: region, looped: None },
-            groups,
-            settings,
-        })
-    }
-
-    pub fn listener_frame(
-        d: &Document,
-        cam: Vec3,
-        right: Vec3,
-        listener: Option<(u32, Option<Xform>, Option<Ref>)>,
-    ) -> (Vec3, Vec3) {
-        match listener {
-            Some((1, Some(cf), _)) => (cf.pos, cf.rot.x_axis),
-            Some((mode, _, Some(part))) if mode == 2 || mode == 3 => world(d, part, 0)
-                .map(|x| (x.pos, if mode == 3 { x.rot.x_axis } else { right }))
-                .unwrap_or((cam, right)),
-            _ => (cam, right),
-        }
-    }
-
-    pub fn settings(
-        d: &Document,
-        r: Ref,
-        cam: Vec3,
-        right: Vec3,
-        listener: Option<(u32, Option<Xform>, Option<Ref>)>,
-    ) -> (Vec<(u64, Settings)>, Settings) {
-        let (cam, right) = listener_frame(d, cam, right, listener);
-        let mut groups = Vec::new();
-        let mut group = match d.prop(r, "SoundGroup") {
-            Some(Variant::Ref(g)) => g,
-            _ => Ref::none(),
-        };
-        for _ in 0..32 {
-            if d.class_of(group).as_deref() != Some("SoundGroup") {
-                break;
-            }
-            if groups.iter().any(|(id, _)| *id == key(group)) {
-                break;
-            }
-            groups.push((
-                key(group),
-                Settings {
-                    gain: number(d, group, "Volume", 1.0).clamp(0.0, 10.0),
-                    ..Settings::default()
-                },
-            ));
-            group = d.dom.get_by_ref(group).map(|i| i.parent()).unwrap_or_else(Ref::none);
-        }
-        groups.reverse();
-        let mut s = Settings::default();
-        let parent = d.dom.get_by_ref(r).map(|i| i.parent()).unwrap_or_else(Ref::none);
-        let c = d.class_of(parent).unwrap_or_default();
-        if doc::is_a(&c, "Attachment") || doc::is_a(&c, "BasePart") {
-            if let Some(at) = world(d, parent, 0) {
-                let delta = at.pos - cam;
-                let distance = delta.length();
-                let service = d.find_child(d.dom.root_ref(), "SoundService").unwrap_or_else(Ref::none);
-                let scale = number(d, service, "RolloffScale", 1.0);
-                s.gain = rolloff(
-                    scene::enum_u32(d.prop(r, "RollOffMode")).unwrap_or(0),
-                    distance,
-                    number(d, r, "RollOffMinDistance", 10.0),
-                    number(d, r, "RollOffMaxDistance", 10000.0),
-                    scale,
-                );
-                s.pan = delta.normalize_or_zero().dot(right).clamp(-1.0, 1.0);
-            }
-        }
-        (groups, s)
-    }
-
-    pub fn emitter_pos_and_part(d: &Document, r: Ref) -> Option<(Vec3, Ref)> {
-        let parent = d.dom.get_by_ref(r)?.parent();
-        let c = d.class_of(parent)?;
-        if doc::is_a(&c, "BasePart") {
-            let xf = world(d, parent, 0)?;
-            Some((xf.pos, parent))
-        } else if doc::is_a(&c, "Attachment") {
-            let xf = world(d, parent, 0)?;
-            let mut cur = d.dom.get_by_ref(parent)?.parent();
-            for _ in 0..8 {
-                if d.class_of(cur).is_some_and(|k| doc::is_a(&k, "BasePart")) {
-                    return Some((xf.pos, cur));
-                }
-                cur = d.dom.get_by_ref(cur)?.parent();
-            }
-            Some((xf.pos, parent))
-        } else {
-            None
-        }
-    }
-
-    pub fn doppler_factor(d: &Document, r: Ref, listener_pos: Vec3, listener_vel: Vec3) -> f32 {
-        let Some((emitter_pos, host_part)) = emitter_pos_and_part(d, r) else {
-            return 1.0;
-        };
-        let service = d.find_child(d.dom.root_ref(), "SoundService").unwrap_or_else(Ref::none);
-        let doppler_scale = number(d, service, "DopplerScale", 1.0).max(0.0);
-        if doppler_scale <= 1e-4 {
-            return 1.0;
-        }
-        let emitter_vel = match d
-            .prop(host_part, "AssemblyLinearVelocity")
-            .or_else(|| d.prop(host_part, "Velocity"))
-        {
-            Some(Variant::Vector3(v)) if v.x.is_finite() && v.y.is_finite() && v.z.is_finite() => {
-                Vec3::new(v.x, v.y, v.z)
-            }
-            _ => Vec3::ZERO,
-        };
-        if listener_vel.length_squared() < 1e-4 && emitter_vel.length_squared() < 1e-4 {
-            return 1.0;
-        }
-        let dir = (emitter_pos - listener_pos).normalize_or_zero();
-        if dir == Vec3::ZERO {
-            return 1.0;
-        }
-        let dist_factor = number(d, service, "DistanceFactor", 3.33).max(0.1);
-        let c = 340.0 * dist_factor;
-        let vl = listener_vel.dot(dir) * doppler_scale;
-        let vs = emitter_vel.dot(dir) * doppler_scale;
-        (((c + vl).max(c * 0.25)) / ((c + vs).max(c * 0.25))).clamp(0.25, 4.0)
     }
 }
 

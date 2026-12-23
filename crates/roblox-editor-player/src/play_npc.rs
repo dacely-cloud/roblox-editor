@@ -502,6 +502,44 @@ impl Game {
         up
     }
 
+    /// A dead one healed or hurt below 0 and not asked another state goes
+    /// back to no Health (REE server/humanoid_death "dead, healed": Changed
+    /// Health 0, no Died again; "dead, hurt": -10 to 0). A player's character
+    /// too: Roblox's own Health script goes on healing it until it respawns.
+    ///
+    /// Runs after the server's scripts and before their changes leave for the
+    /// clients, so that no client sees a dead one with Health. What hears the
+    /// change runs with the next events, whose own healing is taken back too.
+    pub(super) fn npc_keep_dead(&mut self) {
+        let asked: Vec<Ref> = self.server_world().map_or_else(Vec::new, |w| w.requests.change_state.iter().map(|(h, _)| *h).collect());
+        let Some(s) = self.play.as_ref() else { return };
+        let characters = s.character.iter().chain(s.client_slots.iter().flatten().filter_map(|slot| slot.character.as_ref()));
+        let healed: Vec<Ref> = s
+            .npcs
+            .dead
+            .iter()
+            .copied()
+            .filter(|h| !s.npcs.forced.contains_key(h) && !asked.contains(h))
+            .chain(characters.filter(|c| c.dead).map(|c| c.humanoid))
+            .filter(|&h| match self.doc.prop_key(h, roblox_editor_core::ukey!("Health")) {
+                Some(Variant::Float32(v)) => v != 0.0,
+                Some(Variant::Float64(v)) => v != 0.0,
+                _ => false,
+            })
+            .collect();
+        if healed.is_empty() {
+            return;
+        }
+        self.with_side(Side::Server, |rt, _, _| {
+            for &h in &healed {
+                rt.keep_dead(h);
+            }
+        });
+        for h in healed {
+            self.record(RepOp::Prop(h, "Health".into()));
+        }
+    }
+
     /// stepHumanoid for every other Humanoid (the player's: `hum_pre`).
     pub(super) fn npc_pre(&mut self, dt: f32) {
         let mut gone_npcs: Vec<Ref> = Vec::new();
@@ -567,36 +605,6 @@ impl Game {
                 }
             }
             s.physics.prune_humanoids(&self.doc);
-        }
-        // A dead one healed or hurt below 0 and not asked another state goes
-        // back to no Health (REE server/humanoid_death "dead, healed":
-        // Changed Health 0, no Died again; "dead, hurt": -10 to 0). A player's
-        // character too: Roblox's own Health script goes on healing it until it
-        // respawns.
-        let healed: Vec<Ref> = self.play.as_ref().map_or_else(Vec::new, |s| {
-            let characters = s.character.iter().chain(s.client_slots.iter().flatten().filter_map(|slot| slot.character.as_ref()));
-            s.npcs
-                .dead
-                .iter()
-                .copied()
-                .chain(characters.filter(|c| c.dead).map(|c| c.humanoid))
-                .filter(|&h| match self.doc.prop_key(h, roblox_editor_core::ukey!("Health")) {
-                    Some(Variant::Float32(v)) => v != 0.0,
-                    Some(Variant::Float64(v)) => v != 0.0,
-                    _ => false,
-                })
-                .collect()
-        });
-        if !healed.is_empty() {
-            self.with_side(Side::Server, |rt, _, _| {
-                for &h in &healed {
-                    rt.keep_dead(h);
-                }
-                rt.dispatch();
-            });
-            for h in healed {
-                self.record(RepOp::Prop(h, "Health".into()));
-            }
         }
         for model in gone_npcs {
             self.npc_remove(model);

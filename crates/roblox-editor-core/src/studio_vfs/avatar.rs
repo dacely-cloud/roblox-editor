@@ -157,29 +157,36 @@ pub fn install_avatar(bytes: &[u8]) -> bool {
     installed
 }
 
-/// Only a VM host with an explicit isolated cache may supply a local snapshot.
+/// Only a VM host with an explicit isolated cache may supply local snapshots:
+/// the rig, and the scripts a website visitor's player gets. The scripts stay
+/// out where a Studio folder has its own.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn load_cached_avatar() {
     let Some(dir) = std::env::var_os("ROBLOX_EDITOR_CACHE_DIR").filter(|d| !d.is_empty()) else {
         return;
     };
-    let path = std::path::PathBuf::from(dir).join("nexa-avatar.bin");
-    if !crate::offline::enabled()
-        || !path.symlink_metadata().is_ok_and(|m| {
-            m.is_file() && [RIG_BYTES, WITH_FACE, RIG_AND_LIMBS, FACE_AND_LIMBS].contains(&(m.len() as usize))
-        })
-    {
+    if !crate::offline::enabled() {
         return;
     }
-    if let Ok(file) = std::fs::File::open(path) {
-        let mut bytes = Vec::with_capacity(FACE_AND_LIMBS);
-        if file
-            .take(FACE_AND_LIMBS as u64 + 1)
-            .read_to_end(&mut bytes)
-            .is_ok()
-        {
-            install_avatar(&bytes);
+    let dir = std::path::PathBuf::from(dir);
+    let snapshot = |name: &str, sizes: &[usize]| {
+        let path = dir.join(name);
+        let size = path.symlink_metadata().ok().filter(|m| m.is_file())?.len() as usize;
+        if !sizes.contains(&size) {
+            return None;
         }
+        let mut bytes = Vec::with_capacity(size);
+        let file = std::fs::File::open(path).ok()?;
+        file.take(size as u64 + 1).read_to_end(&mut bytes).ok()?;
+        Some(bytes)
+    };
+    if crate::default_scripts::studio_dir().is_none() {
+        if let Some(scripts) = snapshot("nexa-scripts.bin", &[SCRIPT_BYTES]) {
+            mount_scripts(&scripts);
+        }
+    }
+    if let Some(rig) = snapshot("nexa-avatar.bin", &[RIG_BYTES, WITH_FACE, RIG_AND_LIMBS, FACE_AND_LIMBS]) {
+        install_avatar(&rig);
     }
 }
 

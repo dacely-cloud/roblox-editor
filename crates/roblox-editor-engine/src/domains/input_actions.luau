@@ -786,6 +786,22 @@ local function resolved(label)
 end
 get["InputActionLabel.ResolvedText"] = function(l) return (resolved(l)) end
 get["InputActionLabel.ResolvedImageContent"] = function(l) return (select(2, resolved(l))) end
+-- The interface draws a label from the values stored here; scripts read them
+-- worked out afresh.
+local shown_label = {}
+local function step_labels()
+    for l in tracked.InputActionLabel do
+        local text, image = resolved(l)
+        local uri = image.Uri or ""
+        local old = shown_label[l]
+        if not old or old.text ~= text or old.uri ~= uri then
+            shown_label[l] = { text = text, uri = uri }
+            -- (storing it tells of the change)
+            if not old or old.text ~= text then __rs_set_raw(l, "ResolvedText", text) end
+            if not old or old.uri ~= uri then __rs_set_raw(l, "ResolvedImageContent", image) end
+        end
+    end
+end
 local shown_preferred = {}
 local last_preferred_input
 for _, p in { "KeyCode", "Up", "Down", "Left", "Right", "Forward", "Backward", "UIButton" } do
@@ -811,6 +827,7 @@ end
 -- Each frame: a held action whose context or itself was disabled, moved or
 -- taken out of the game by something other than a script's write lets go.
 function IAS.step()
+    if next(tracked.InputActionLabel) ~= nil then step_labels() end
     if next(tracked.InputAction) == nil and next(action_state) == nil then return end
     contexts()
     local out
@@ -837,7 +854,7 @@ end
 -- IAS.step has fired their Released.
 function IAS.prune()
     IAS.step()
-    G.drop_gone(action_state, action_press, bindings, shown_preferred, moving, ui_finger)
+    G.drop_gone(action_state, action_press, bindings, shown_preferred, shown_label, moving, ui_finger)
 end
 
 return IAS

@@ -76,7 +76,7 @@ end
 -------------------------------------------------------- descendant tracking
 -- Instances this domain keeps up with (StyleLinks, input contexts, prompts,
 -- haptic effects), found once and then through DescendantAdded.
-local tracked = { StyleLink = {}, StyleQuery = {}, StyleRule = {}, InputContext = {}, InputAction = {}, ProximityPrompt = {}, HapticEffect = {}, Adorn = {} }
+local tracked = { StyleLink = {}, StyleQuery = {}, StyleRule = {}, InputContext = {}, InputAction = {}, InputActionLabel = {}, ProximityPrompt = {}, HapticEffect = {}, Adorn = {} }
 local tracking = false
 local styles_dirty = true
 local sheets_dirty = true
@@ -136,7 +136,7 @@ local function start_tracking()
     tracking = true
     local classes = G.is_edit()
         and { "StyleLink", "StyleQuery", "StyleRule", "HandleAdornment", "HandlesBase" }
-        or { "StyleLink", "StyleQuery", "StyleRule", "InputContext", "InputAction", "ProximityPrompt", "HapticEffect", "HandleAdornment", "HandlesBase" }
+        or { "StyleLink", "StyleQuery", "StyleRule", "InputContext", "InputAction", "InputActionLabel", "ProximityPrompt", "HapticEffect", "HandleAdornment", "HandlesBase" }
     for _, d in G.find_classes(classes) do track(d) end
     -- Natively filtered DescendantAdded / Removing: no Lua call per instance.
     local added, removing

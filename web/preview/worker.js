@@ -15,6 +15,10 @@ function relayedAudio(post) {
   let moved = [];
   let sent = 0;
   let running = false;
+  let decoded = [];
+  // The Audio* graph's queue at the page: when it was reported and the frames sent since.
+  let graph = null;
+  let graphSent = 0;
   const clock = () => performance.timeOrigin + performance.now();
   function flush() {
     post({type: 'audio', seq: sent, calls}, moved);
@@ -38,20 +42,37 @@ function relayedAudio(post) {
   }
   return {
     play(key, bytes, hash, volume, speed, looped, start, ...region) {
-      if (!voices.has(key) && voices.size >= 128) return;
       // The page forgets a sound's level when it ends, perhaps before this hears of it.
       const level = levels.get(key);
-      if (level) send('configure', key, ...level);
+      if (level) send('configure', key, level);
       moved.push(bytes.buffer);
       const seq = send('play', key, bytes, hash, volume, speed, looped, start, ...region);
       voices.set(key, {born: seq, seq, hash, volume, speed, looped, playing: true, paused: false, position: start, at: clock()});
     },
-    configure(key, gain, pan) {
-      const level = levels.get(key);
-      if (level && level[0] === gain && level[1] === pan) return;
-      levels.set(key, [gain, pan]);
-      send('configure', key, gain, pan);
+    configure(key, level) {
+      if (levels.get(key) === level) return;
+      levels.set(key, level);
+      send('configure', key, level);
     },
+    setRoom(...room) { send('setRoom', ...room); },
+    graphQueued() {
+      if (!graph) {
+        graph = {queued: null};
+        send('graphQueued');
+      }
+      if (graph.queued === null) return null;
+      return graph.queued - (clock() - graph.at) * 48 + graphSent - graph.frames;
+    },
+    graph(samples) {
+      graphSent += samples.length >> 1;
+      moved.push(samples.buffer);
+      send('graph', samples);
+    },
+    decode(id, bytes) {
+      moved.push(bytes.buffer);
+      send('decode', id, bytes);
+    },
+    takeDecoded: () => decoded.splice(0),
     seek(key, at) {
       const voice = voices.get(key);
       if (!voice) return false;
@@ -84,6 +105,9 @@ function relayedAudio(post) {
       levels.clear();
       loops.clear();
       finished = [];
+      decoded = [];
+      graph = null;
+      graphSent = 0;
       send('stopAll');
     },
     setVolume(key, volume) {
@@ -121,6 +145,12 @@ function relayedAudio(post) {
     // The page's report. It cannot speak for changes it had not received yet.
     update(report) {
       running = report.running;
+      decoded.push(...report.decoded);
+      if (graph && report.graph) {
+        const [frames, queued] = report.graph;
+        // A report from before the last Stop counts another game's frames.
+        if (frames <= graphSent) graph = {frames, queued, at: report.at};
+      }
       for (const [hash, seconds] of report.durations) durations.set(hash, seconds);
       const known = key => voices.get(key)?.born <= report.seq;
       finished.push(...report.finished.filter(known));

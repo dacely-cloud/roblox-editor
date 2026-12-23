@@ -6419,8 +6419,9 @@ fn set_parent_opts(
         if replicate && w.mode != RunMode::Edit && (w.side == Side::Client || !w.has_peer)
             && w.d().is_ancestor(root, r) && new_parent != root && !w.d().is_ancestor(root, new_parent)
         {
+            let listener = crate::audio_scene::listener(w.d());
             let removed: Vec<_> = w.d().dom.descendants_of(r)
-                .filter_map(|instance| crate::audio_scene::on_remove(w.d(), instance.referent(), w.input.sound_listener))
+                .filter_map(|instance| crate::audio_scene::on_remove(w.d(), instance.referent(), listener))
                 .collect();
             w.requests.removed_sounds.extend(removed);
         }
@@ -15467,6 +15468,16 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
                 },
             )?,
         )?;
+        // BindActivate's keys, and whether the player's last input came from
+        // a gamepad, whose pointer is the dot in the middle of the view.
+        g.set("__rs_activate", lua.create_function(|lua, down: bool| {
+            world(lua)?.requests.activate.push(down);
+            Ok(())
+        })?)?;
+        g.set("__rs_centre_dot", lua.create_function(|lua, on: bool| {
+            world(lua)?.input.centre_dot = on;
+            Ok(())
+        })?)?;
         // Engine-owned values that scripts may only read (Humanoid.MoveDirection
         // from Humanoid:Move): set from the library, read-only or not.
         g.set(

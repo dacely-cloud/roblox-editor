@@ -231,12 +231,20 @@ pub fn run<A: eframe::App>(
             return 2;
         }
     };
+    let mut heard = match roblox_editor_engine::audio_capture::Render::from_env() {
+        Some(Ok(render)) => Some(render),
+        Some(Err(e)) => {
+            eprintln!("audio render: {e}");
+            return 1;
+        }
+        None => None,
+    };
     let mut staging = None;
     let points = egui::vec2(size[0] as f32 / scale, size[1] as f32 / scale);
     let mut frame = rs.as_ref().map(|rs| target(rs, size));
     let mut app = make(&ctx, rs.clone());
     let recording = video.is_some() || film.is_some();
-    if recording {
+    if recording || heard.is_some() {
         // Each draw advances the game. A second layout pass would drop a tick.
         ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::MIN);
     }
@@ -289,6 +297,9 @@ pub fn run<A: eframe::App>(
         let mut capture = false;
         let mut out = ctx.run_ui(raw, |ui| {
             draw(&mut app, ui);
+            if let Some(render) = &mut heard {
+                render.tick();
+            }
             if let Some(encoder) = &mut video {
                 playing = video_frame(&mut app, &ctx, encoder.last_tick());
                 capture = playing && encoder.advance();
@@ -430,6 +441,7 @@ pub fn run<A: eframe::App>(
         }
         if close || video_error.is_some() {
             app.on_exit();
+            drop(heard);
             // The caller ends the process now. A Nexa worker's files are in a
             // private folder its host removes, so nothing is left for the
             // place, scripts and pictures to clean up one by one.

@@ -29,6 +29,18 @@ pub fn studio_collides(name: &str, rig: RigType) -> bool {
     }
 }
 
+/// The parts of Roblox's own character model let sound pass
+/// (BasePart.AudioCanCollide's documentation: true by default "except for
+/// parts in the default character model").
+pub fn let_sound_pass(dom: &mut rbx_dom_weak::WeakDom, model: Ref) {
+    let parts: Vec<Ref> = dom.descendants_of(model).filter(|i| doc::is_a(&i.class, "BasePart")).map(|i| i.referent()).collect();
+    for r in parts {
+        if let Some(i) = dom.get_by_ref_mut(r) {
+            i.properties.insert(ustr("AudioCanCollide"), Variant::Bool(false));
+        }
+    }
+}
+
 /// Body colours (Roblox BodyColors), as RGB.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BodyColors {

@@ -3783,26 +3783,18 @@ impl Game {
                     && (play.as_ref().is_some_and(|s| s.game.menu_open)
                         || roblox_editor_engine::gui::share().core_menu_open);
                 let locked_center = gui.pointer_override.is_some() && film.is_none();
-                let (image, at) = if locked_center {
-                    (
-                        play.as_ref().and_then(|s| {
-                            roblox_editor_engine::mouse_lock::locked_icon(s.mouse_icon, s.cursor_image.as_deref())
-                        }),
-                        Some(rect.center()),
-                    )
-                } else if hide_touch_cursor {
+                // A gamepad's dot stays in the middle too.
+                let cursor = play.as_ref().filter(|_| film.is_none() && (locked_center || !menu)).and_then(|s| {
                     // Touch-only devices have no mouse pointer; don't paint a PC
                     // `Mouse.Icon` (e.g. classic Dragger gear) at the last tap.
-                    (None, None)
-                } else {
-                    (
-                        play.as_ref()
-                            .filter(|s| film.is_none() && s.mouse_icon && game_grab.is_none() && !menu)
-                            .and_then(|s| s.cursor_image.clone()),
-                        ctx.input(|i| i.pointer.latest_pos()).filter(|p| rect.contains(*p)),
+                    let mouse = ctx
+                        .input(|i| i.pointer.latest_pos())
+                        .filter(|p| rect.contains(*p) && game_grab.is_none() && !hide_touch_cursor);
+                    roblox_editor_engine::mouse_lock::drawn_cursor(
+                        s.mouse_icon, s.cursor_image.as_ref(), locked_center, rect, mouse,
                     )
-                };
-                if let (Some(id), Some(at)) = (image, at) {
+                });
+                if let Some((id, at)) = cursor {
                     if gui.draw_cursor(&ctx, &painter, assets, doc_dir.as_deref(), &id, at)
                         && !locked_center
                     {
@@ -6725,20 +6717,13 @@ impl Game {
                             roots: roblox_editor_engine::gui::Roots::View,
                         },
                     );
-                    let (image, at) = if lock_center_held {
-                        (
-                            roblox_editor_engine::mouse_lock::locked_icon(win.mouse_icon, win.cursor_image.as_deref()),
-                            Some(rect.center()),
-                        )
-                    } else {
-                        (
-                            (win.mouse_icon && win.game_grab.is_none())
-                                .then(|| win.cursor_image.clone())
-                                .flatten(),
-                            ctx.input(|i| i.pointer.latest_pos()).filter(|p| rect.contains(*p)),
-                        )
-                    };
-                    if let (Some(id), Some(at)) = (image, at) {
+                    let mouse = ctx
+                        .input(|i| i.pointer.latest_pos())
+                        .filter(|p| rect.contains(*p) && win.game_grab.is_none());
+                    let cursor = roblox_editor_engine::mouse_lock::drawn_cursor(
+                        win.mouse_icon, win.cursor_image.as_ref(), lock_center_held, rect, mouse,
+                    );
+                    if let Some((id, at)) = cursor {
                         if win.gui.draw_cursor(&ctx, &painter, assets, doc_dir.as_deref(), &id, at)
                             && !lock_center_held
                         {

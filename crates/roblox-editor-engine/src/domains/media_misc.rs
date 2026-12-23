@@ -668,7 +668,7 @@ fn frame_gains(w: &World, r: Ref) -> (f32, f32) {
         let camera = d.workspace().and_then(|ws| pref(d, ws, "CurrentCamera").or_else(|| d.find_child(ws, "Camera")))
             .and_then(|camera| xform_of(d, camera));
         let (mut pos, mut right) = camera.map_or((glam::Vec3::ZERO, glam::Vec3::X), |c| (c.pos, c.rot.x_axis));
-        if let Some((mode, cf, target)) = w.input.sound_listener {
+        if let Some((mode, cf, target)) = crate::audio_scene::listener(d) {
             if let Some(listener) = cf.or_else(|| target.and_then(|t| xform_of(d, t))) {
                 pos = listener.pos;
                 if mode != 2 {
@@ -679,7 +679,7 @@ fn frame_gains(w: &World, r: Ref) -> (f32, f32) {
         let delta = part.pos - pos;
         let distance = delta.length();
         let scale = d.find_child(d.dom.root_ref(), "SoundService").map_or(1.0, |s| pf(d, s, "RolloffScale", 1.0));
-        let gain = vol * crate::audio_dsp::rolloff(
+        let gain = vol * crate::audio_settings::rolloff(
             pe(d, r, "RollOffMode", 0), distance, pf(d, r, "RollOffMinDistance", 1.0),
             pf(d, r, "RollOffMaxDistance", 10000.0), scale,
         );

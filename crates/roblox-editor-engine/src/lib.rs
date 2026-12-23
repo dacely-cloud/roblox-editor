@@ -25,8 +25,10 @@ pub mod dtmeta;
 pub mod audio;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod audio_dsp;
-#[cfg(not(target_arch = "wasm32"))]
+pub mod acoustics;
 pub mod audio_scene;
+pub mod audio_length;
+pub mod audio_settings;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod audio_capture;
 pub mod avatar;
@@ -62,7 +64,7 @@ mod luau_bench;
 #[cfg(target_arch = "wasm32")]
 mod wasm_stubs;
 #[cfg(target_arch = "wasm32")]
-pub use wasm_stubs::{audio, audio_dsp, audio_scene, luau_smoke_test};
+pub use wasm_stubs::{audio, luau_smoke_test};
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "selftest/attachment_runtime.rs"]

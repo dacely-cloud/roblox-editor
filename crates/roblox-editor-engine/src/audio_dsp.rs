@@ -5,49 +5,126 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub const RATE: u32 = 48000;
-#[derive(Clone, Debug, PartialEq)]
-pub struct Effect {
-    pub id: u64,
-    pub kind: String,
-    pub p: Vec<f32>,
+pub use crate::audio_settings::{db, rolloff, Effect, Settings};
+pub type Control = Arc<Mutex<Settings>>;
+
+/// Frames over which a changed volume, position or loss is reached: a jump
+/// within one sample is a click.
+const RAMP: u32 = 512;
+
+/// A playing voice's own volume and whether it runs, set by the game and read
+/// by the mixer.
+pub struct Voice {
+    volume: AtomicU32,
+    state: AtomicU32,
 }
-#[derive(Clone, Debug, PartialEq)]
-pub struct Settings {
-    pub gain: f32,
-    pub pan: Option<f32>,
-    pub effects: Vec<Effect>,
+const RUN: u32 = 0;
+const HOLD: u32 = 1;
+const STOP: u32 = 2;
+impl Voice {
+    pub fn new(volume: f32, held: bool) -> Arc<Voice> {
+        Arc::new(Voice {
+            volume: AtomicU32::new(volume.to_bits()),
+            state: AtomicU32::new(if held { HOLD } else { RUN }),
+        })
+    }
+    pub fn set_volume(&self, v: f32) {
+        self.volume.store(v.to_bits(), Ordering::Relaxed);
+    }
+    /// Held: silent, and its position stays.
+    pub fn hold(&self, on: bool) {
+        // (only the game's thread writes it)
+        if self.state.load(Ordering::Relaxed) != STOP {
+            self.state.store(if on { HOLD } else { RUN }, Ordering::Relaxed);
+        }
+    }
+    /// Fades out and ends.
+    pub fn stop(&self) {
+        self.state.store(STOP, Ordering::Relaxed);
+    }
 }
-impl Default for Settings {
-    fn default() -> Self {
+
+/// The simulated room all voices of one output share. Voices add to `send`
+/// for the frame being mixed and `RoomSource`, in the same mixer, takes it
+/// (one thread pulls them all, so plain loads and stores do).
+#[derive(Default)]
+pub struct RoomBus {
+    send: AtomicU32,
+    pub room: Mutex<crate::acoustics::Room>,
+}
+pub struct RoomSource {
+    bus: Arc<RoomBus>,
+    verb: crate::runtime::domains::media::dsp::RoomVerb,
+    send: Vec<f32>,
+    out: [Vec<f32>; 2],
+    at: usize,
+    right: Option<f32>,
+}
+const ROOM_BLOCK: usize = 128;
+impl RoomSource {
+    pub fn new(bus: Arc<RoomBus>) -> Self {
         Self {
-            gain: 1.,
-            pan: None,
-            effects: vec![],
+            bus,
+            verb: Default::default(),
+            send: vec![0.; ROOM_BLOCK],
+            out: [vec![0.; ROOM_BLOCK], vec![0.; ROOM_BLOCK]],
+            at: 0,
+            right: None,
         }
     }
 }
-pub type Control = Arc<Mutex<Settings>>;
-pub fn db(v: f32) -> f32 {
-    10f32.powf(v / 20.)
+impl Iterator for RoomSource {
+    type Item = f32;
+    fn next(&mut self) -> Option<f32> {
+        if let Some(r) = self.right.take() {
+            return Some(r);
+        }
+        let i = self.at;
+        let (l, r) = (self.out[0][i], self.out[1][i]);
+        self.send[i] = f32::from_bits(self.bus.send.swap(0, Ordering::Relaxed));
+        self.at = (i + 1) % ROOM_BLOCK;
+        if self.at == 0 {
+            let room = *self.bus.room.lock().unwrap();
+            let [left, right] = &mut self.out;
+            left.fill(0.);
+            right.fill(0.);
+            if !self.verb.idle(&room, &self.send) {
+                self.verb.process(&self.send, &room, left, right);
+            }
+        }
+        self.right = Some(r);
+        Some(l)
+    }
 }
-/// Roblox enum: Inverse=0, Linear=1, LinearSquare=2, InverseTapered=3.
-pub fn rolloff(mode: u32, distance: f32, min: f32, max: f32, scale: f32) -> f32 {
-    let min = min.max(0.001);
-    let max = max.max(min);
-    if distance >= max {
-        return 0.;
+impl Source for RoomSource {
+    fn current_span_len(&self) -> Option<usize> {
+        None
     }
-    if distance <= min {
-        return 1.;
+    fn channels(&self) -> ChannelCount {
+        ChannelCount::new(2).unwrap()
     }
-    let linear = ((max - distance) / (max - min)).clamp(0., 1.);
-    let inverse = min / (min + (distance - min) * scale.max(0.));
-    match mode {
-        1 => linear,
-        2 => linear * linear,
-        3 => inverse.min(linear * linear),
-        _ => inverse,
+    fn sample_rate(&self) -> SampleRate {
+        SampleRate::new(RATE).unwrap()
     }
+    fn total_duration(&self) -> Option<std::time::Duration> {
+        None
+    }
+}
+
+/// Everything a voice multiplies by, so one ramp serves all: the 2x2 matrix
+/// from input to output channels, the bands, the room's share.
+type Mix = [f32; 8];
+fn mix_of(s: &Settings, volume: f32) -> Mix {
+    let g = s.gain * volume;
+    let m = match s.pan {
+        Some(pan) => {
+            let angle = (pan.clamp(-1., 1.) + 1.) * std::f32::consts::FRAC_PI_4;
+            let (l, r) = (angle.cos() * 0.5 * g, angle.sin() * 0.5 * g);
+            [l, l, r, r]
+        }
+        None => [g, 0., 0., g],
+    };
+    [m[0], m[1], m[2], m[3], s.bands[0], s.bands[1], s.bands[2], s.send * volume]
 }
 struct State {
     spec: Effect,
@@ -310,11 +387,27 @@ pub struct Process<S> {
     right: Option<f32>,
     frames: u32,
     continuous: bool,
+    voice: Option<Arc<Voice>>,
+    room: Option<Arc<RoomBus>>,
+    split: [crate::runtime::domains::media::dsp::Split; 2],
+    now: Mix,
+    goal: Mix,
+    left: u32,
+    started: bool,
+    midway: bool,
     key: Option<u64>,
     energy: f64,
     peak: f32,
 }
 impl<S> Process<S> {
+    /// A Sound's own stream: its volume and state, and the room it adds to.
+    /// `midway`: it starts inside the recording, where a sudden start clicks.
+    pub fn voice(mut self, voice: Arc<Voice>, room: Arc<RoomBus>, midway: bool) -> Self {
+        self.midway = midway;
+        self.voice = Some(voice);
+        self.room = Some(room);
+        self
+    }
     pub fn new(inner: S, control: Control, continuous: bool) -> Self {
         Self {
             inner,
@@ -324,6 +417,14 @@ impl<S> Process<S> {
             right: None,
             frames: 0,
             continuous,
+            voice: None,
+            room: None,
+            split: Default::default(),
+            now: [0.; 8],
+            goal: [0.; 8],
+            left: 0,
+            started: false,
+            midway: false,
             key: None,
             energy: 0.,
             peak: 0.,
@@ -363,6 +464,41 @@ impl<S: Source> Iterator for Process<S> {
             }
             self.settings = settings;
         }
+        let state = self.voice.as_ref().map_or(RUN, |v| v.state.load(Ordering::Relaxed));
+        if self.frames % 128 == 0 || state != RUN {
+            let volume = match &self.voice {
+                Some(_) if state != RUN => 0.,
+                Some(v) => f32::from_bits(v.volume.load(Ordering::Relaxed)),
+                None => 1.,
+            };
+            let goal = mix_of(&self.settings, volume);
+            if !self.started {
+                self.started = state == RUN;
+                (self.now, self.goal) = (goal, goal);
+                if self.started && self.midway {
+                    self.now = [0., 0., 0., 0., goal[4], goal[5], goal[6], 0.];
+                    self.left = RAMP;
+                }
+            } else if goal != self.goal {
+                self.goal = goal;
+                self.left = RAMP;
+            }
+        }
+        if state != RUN && self.left == 0 {
+            if state == STOP {
+                return None;
+            }
+            self.frames = self.frames.wrapping_add(1);
+            self.right = Some(0.);
+            return Some(0.);
+        }
+        if self.left > 0 {
+            let k = 1. / self.left as f32;
+            for (now, goal) in self.now.iter_mut().zip(self.goal) {
+                *now += (goal - *now) * k;
+            }
+            self.left -= 1;
+        }
         let left = match self.inner.next() {
             Some(s) => s,
             None if self.continuous => 0.,
@@ -372,12 +508,19 @@ impl<S: Source> Iterator for Process<S> {
         for s in &mut self.states {
             x = s.process(x);
         }
-        if let Some(pan) = self.settings.pan {
-            let mono = (x[0] + x[1]) * 0.5;
-            let angle = (pan.clamp(-1., 1.) + 1.) * std::f32::consts::FRAC_PI_4;
-            x = [mono * angle.cos(), mono * angle.sin()];
+        let m = &self.now;
+        if m[7] > 0. {
+            if let Some(bus) = &self.room {
+                let sum = f32::from_bits(bus.send.load(Ordering::Relaxed));
+                let add = (x[0] + x[1]) * 0.5 * m[7];
+                bus.send.store((sum + add).to_bits(), Ordering::Relaxed);
+            }
         }
-        x = x.map(|s| s * self.settings.gain);
+        let bands = [m[4], m[5], m[6]];
+        if bands != [1.; 3] {
+            x = [self.split[0].tick(x[0], bands), self.split[1].tick(x[1], bands)];
+        }
+        x = [m[0] * x[0] + m[1] * x[1], m[2] * x[0] + m[3] * x[1]];
         self.energy += x.iter().map(|s| (*s as f64).powi(2)).sum::<f64>();
         self.peak = self.peak.max(x[0].abs()).max(x[1].abs());
         if self.frames % RATE == RATE - 1 {

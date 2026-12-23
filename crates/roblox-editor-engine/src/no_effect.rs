@@ -14,10 +14,6 @@ use crate::runtime::{security, world, Level};
 use roblox_editor_core::doc;
 
 const PROPERTIES: &[(&str, &[&str])] = &[
-    ("AudioEmitter", &["AcousticSimulationEnabled", "DiffractionEnabled", "OcclusionEnabled", "ReverbEnabled"]),
-    ("AudioListener", &["AcousticSimulationEnabled", "DiffractionEnabled", "OcclusionEnabled", "ReverbEnabled"]),
-    ("SoundService", &["AcousticSimulationEnabled", "DiffractionEnabled", "OcclusionEnabled", "ReverbEnabled"]),
-    ("Sound", &["AcousticSimulationEnabled"]),
     ("CompressorSoundEffect", &["SideChain"]),
     ("ColorCorrectionEffect", &["ColorLutContent", "ColorLutIntensity"]),
     ("Dialog", &["BehaviorType", "ConversationDistance", "GoodbyeChoiceActive", "GoodbyeDialog", "InitialPrompt", "Purpose", "TriggerDistance", "TriggerOffset"]),
