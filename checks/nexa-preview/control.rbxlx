@@ -77,16 +77,16 @@ local words = Instance.new("TextLabel")
 words.Text = "Pie: 5 Shells"
 words.Size = UDim2.fromScale(1, 1)
 words.Parent = sign
-local toll = Instance.new("Model")
-toll.Name = "Toll Post"
+local menu = Instance.new("Model")
+menu.Name = "Menu Post"
 local panel = part("Panel", Vector3.new(6, 4, 0.5), Vector3.new(70, 6, 60))
 panel.BrickColor = BrickColor.new("Bright yellow")
 panel.Material = Enum.Material.WoodPlanks
-panel.Parent = toll
+panel.Parent = menu
 local far = sign:Clone()
-far.TextLabel.Text = "Crossing: 9 Shells"
+far.TextLabel.Text = "Soup: 9 Shells"
 far.Parent = panel
-toll.Parent = workspace
+menu.Parent = workspace
 local lift = part("Lift", Vector3.new(4, 1, 4), Vector3.new(12, 6, -24))
 task.spawn(function()
   while true do lift.Position = Vector3.new(12, 6 + 3 * math.sin(3 * time()), -24) task.wait() end
@@ -123,6 +123,20 @@ offer.MouseButton1Down:Connect(function()
   buy.Parent = window
   buy.Activated:Connect(function() print("bought") end)
   window.Parent = gui.Parent
+end)
+-- Under the middle of the bubble of whatever prompt is in reach: a careless press sets that off.
+local under = field("TextButton", "Under", 0, "Under bubble")
+under.Size, under.Visible = UDim2.fromOffset(40, 20), false
+under.Activated:Connect(function() print("under pressed") end)
+game:GetService("RunService").RenderStepped:Connect(function()
+  local prompts = gui.Parent:FindFirstChild("ProximityPrompts")
+  local bubble = prompts and prompts:FindFirstChildOfClass("BillboardGui")
+  local on = bubble and bubble.Adornee
+  under.Visible = on ~= nil and on:IsA("BasePart")
+  if under.Visible then
+    local at = workspace.CurrentCamera:WorldToScreenPoint(on.Position)
+    under.Position = UDim2.fromOffset(at.X - 20, at.Y - 10)
+  end
 end)
 print("control ready")
 ]]></ProtectedString></Properties></Item></Item>

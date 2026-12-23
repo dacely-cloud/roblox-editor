@@ -55,6 +55,9 @@ export async function checkControl(call, evaluate, command, origin) {
   assert.match(opened.say, /the health of Guard went from 100 to 60/i, 'Hurting somebody must be told');
   assert.doesNotMatch(opened.say, /Paw/, 'The limbs of others are not told one by one');
   await done({act: 'move-to', ref: chest, to: [0, 0, 0]}, 'Already next to Chest');
+  // What lies wholly under the bubble of a prompt cannot be pressed, and that is not told as done.
+  const under = await act({act: 'press', ref: await find('Under bubble')});
+  assert.ok(!under.ok && /is in front of it/.test(under.say), JSON.stringify(under));
   // Next to a hut is not inside of it, and standing under a tree is not being in it.
   const hut = await find('Hut');
   assert.match((await act({act: 'move-to', ref: hut})).say, /^Now next to Hut\. It has room inside/);
@@ -70,9 +73,9 @@ export async function checkControl(call, evaluate, command, origin) {
   assert.match((await near('Swing')).state, /to sit in/);
   assert.match((await near('Cart')).state, /to drive or ride/);
   assert.match((await near('Pie')).near, /beside it reads "Pie: 5 Shells"/);
-  const toll = await near('Toll Post');
-  assert.equal(toll.value, 'Crossing: 9 Shells', 'A sign is listed with its words, however far away it stands');
-  assert.match(toll.state, /^\d+ studs [a-z]+, bright yellow, wood planks$/, 'A thing is told with how it looks');
+  const menu = await near('Menu Post');
+  assert.equal(menu.value, 'Soup: 9 Shells', 'A sign is listed with its words, however far away it stands');
+  assert.match(menu.state, /^\d+ studs [a-z]+, bright yellow, wood planks$/, 'A thing is told with how it looks');
   await done({act: 'use', ref: await find('Swing')}, 'Now sitting on Swing');
   assert.match((await observe()).state, /sitting on the Seat of Swing/, 'A seat is told by what it belongs to');
   assert.match((await near('Swing')).state, /they sit in it now/);

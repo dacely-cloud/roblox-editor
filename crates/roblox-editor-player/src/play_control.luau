@@ -1095,8 +1095,9 @@ local function covering(object, x, y)
 	return nil
 end
 
--- Where the bubbles of the prompts in reach float. They take a press before the screen
--- behind them does, and their own positions are not on the screen but in the bubble.
+-- The parts of the screen under the bubbles of the prompts in reach. A bubble is a wide plate that
+-- takes a press before the screen behind it does, and sets off its prompt. Its own position is told
+-- within the bubble and not on the screen, so it comes from what it hangs on.
 local function bubbles()
 	local found = {}
 	local gui = player:FindFirstChildOfClass("PlayerGui"):FindFirstChild("ProximityPrompts")
@@ -1105,27 +1106,31 @@ local function bubbles()
 		local frame = on and bounds(on)
 		if frame then
 			local at, visible = workspace.CurrentCamera:WorldToScreenPoint(frame.Position)
-			if visible then table.insert(found, Vector2.new(at.X, at.Y)) end
+			local size, aside = bubble.AbsoluteSize, bubble.SizeOffset
+			if visible then
+				table.insert(found, { on = on, at = Vector2.new(at.X, at.Y), half = Vector2.new(size.X * (0.5 + math.abs(aside.X)), size.Y * (0.5 + math.abs(aside.Y))) })
+			end
 		end
 	end
 	return found
 end
 
-local BUBBLE = 170
+-- As far from a bubble as this, the character's breathing cannot move it under the press.
+local CLEAR = 24
 
--- The first of these places that nothing covers, or the one farthest from a bubble.
+-- The first of these places that nothing covers, or the one farthest from every bubble. Without one
+-- it returns nil and what is in the way.
 local function clearest(places, coveredAt)
 	local around = bubbles()
-	local cover, best, clear
+	local cover, best, most
 	for _, at in places do
-		local above = coveredAt(at)
-		if above then
-			cover = above
-		else
-			local room = BUBBLE
-			for _, bubble in around do room = math.min(room, (at - bubble).Magnitude) end
-			if not best or room > clear then best, clear = at, room end
+		local above, room = coveredAt(at), CLEAR
+		for _, bubble in around do
+			local away = math.max(math.abs(at.X - bubble.at.X) - bubble.half.X, math.abs(at.Y - bubble.at.Y) - bubble.half.Y)
+			if away <= 2 then above = above or bubble.on end
+			room = math.min(room, away)
 		end
+		if above then cover = above elseif not best or room > most then best, most = at, room end
 	end
 	return best, cover
 end
@@ -1187,12 +1192,30 @@ local function pressOn(object)
 	local low, high = visibleBox(object)
 	local inset = GuiService:GetGuiInset()
 	local places = {}
-	for _, spot in { { 0.5, 0.5 }, { 0.1, 0.5 }, { 0.9, 0.5 }, { 0.5, 0.1 }, { 0.5, 0.9 } } do
+	for _, spot in { { 0.5, 0.5 }, { 0.25, 0.5 }, { 0.75, 0.5 }, { 0.05, 0.5 }, { 0.95, 0.5 }, { 0.5, 0.1 }, { 0.5, 0.9 }, { 0.05, 0.1 }, { 0.95, 0.1 }, { 0.05, 0.9 }, { 0.95, 0.9 } } do
 		table.insert(places, Vector2.new(low.X + (high.X - low.X) * spot[1], low.Y + (high.Y - low.Y) * spot[2]))
 	end
 	local best, cover = clearest(places, function(at) return covering(object, at.X, at.Y) end)
-	if not best then fail(`{labelOf(cover)} is in front of it.`) end
-	click(best.X + inset.X, best.Y + inset.Y)
+	if not best then fail(`{if cover:IsA("GuiObject") then labelOf(cover) else nameOf(cover)} is in front of it.`) end
+	-- A press that something else took must not be told as done.
+	local reached, listening = false, {}
+	local function listen(part)
+		if not part:IsA("GuiObject") then return end
+		table.insert(listening, part.InputBegan:Connect(function(input)
+			if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then reached = true end
+		end))
+		if part:IsA("GuiButton") then table.insert(listening, part.Activated:Connect(function() reached = true end)) end
+	end
+	listen(object)
+	for _, part in object:GetDescendants() do listen(part) end
+	local ok, problem = pcall(function()
+		click(best.X + inset.X, best.Y + inset.Y)
+		local left = 0.3
+		while not reached and left > 0 do left -= frame() end
+	end)
+	for _, connection in listening do connection:Disconnect() end
+	if not ok then error(problem, 0) end
+	if not reached then fail(`{labelOf(object)} did not take the press.`) end
 end
 
 ---------------------------------------------------------------- what an act changed
@@ -1543,10 +1566,13 @@ local function screenPoint(thing)
 	local at, visible = workspace.CurrentCamera:WorldToViewportPoint(bounds(thing).Position)
 	if not visible then return nil end
 	local inset = GuiService:GetGuiInset()
-	for _, above in player:FindFirstChildOfClass("PlayerGui"):GetGuiObjectsAtPosition(at.X - inset.X, at.Y - inset.Y) do
-		if above:IsA("GuiButton") or above.Active then return nil end
-	end
-	return at
+	local free = clearest({ Vector2.new(at.X - inset.X, at.Y - inset.Y) }, function(spot)
+		for _, above in player:FindFirstChildOfClass("PlayerGui"):GetGuiObjectsAtPosition(spot.X, spot.Y) do
+			if above:IsA("GuiButton") or above.Active then return above end
+		end
+		return nil
+	end)
+	return if free then at else nil
 end
 
 local function useDetector(detector)
@@ -1611,7 +1637,8 @@ acts.use = function(action)
 				if above:IsA("GuiButton") or above.Active then return above end
 			end
 			return nil
-		end) or places[1]
+		end)
+		if not at then fail(`There is no free place on the screen to use {thing.Name}.`) end
 		click(at.X + inset.X, at.Y + inset.Y)
 		connection:Disconnect()
 		if fired then return if target then `Used {thing.Name} on {nameOf(target)}.` else `Used {thing.Name}.`, target == nil end
