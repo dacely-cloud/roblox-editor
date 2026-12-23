@@ -380,3 +380,41 @@ pub(super) fn poll_sound_len(id: &str, l: SoundLoad) -> GotLen {
         }
     }
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod character_sound_tests {
+    use super::*;
+    use sha2::{Digest, Sha256};
+
+    /// The movement sounds are licensed recordings, never generated tones: each
+    /// shipped file is listed with its source page and checksum, and decodes to
+    /// the length the built-in sound has.
+    #[test]
+    fn character_sounds_are_listed_recordings_of_the_right_length() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/sounds");
+        let list = std::fs::read_to_string(dir.join("files.tsv")).unwrap();
+        let mut listed = Vec::new();
+        for row in list.lines().skip(1) {
+            let c: Vec<&str> = row.split('\t').collect();
+            let [file, uri, source, author, licence, edits, sum] = c[..] else { panic!("bad row: {row}") };
+            assert_eq!(licence, "CC0-1.0", "{file}");
+            assert!(source.starts_with("https://") && !author.is_empty() && !edits.is_empty(), "{file}");
+            let bytes = std::fs::read(dir.join(file)).unwrap();
+            assert_eq!(format!("{:x}", Sha256::digest(&bytes)), sum, "{file} is not the listed file");
+            let pcm = crate::audio::decode_pcm(&Arc::new(bytes)).unwrap();
+            let built_in = builtin_sound_pcm(uri).unwrap_or_else(|| panic!("{uri} is no built-in sound"));
+            let seconds = |p: &Pcm| p.chans[0].len() as f64 / p.rate as f64;
+            assert!((seconds(&pcm) - seconds(&built_in)).abs() < 1e-4, "{file} {}", seconds(&pcm));
+            listed.push(file.to_owned());
+        }
+        let mut shipped: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|n| n != "files.tsv")
+            .collect();
+        shipped.sort();
+        listed.sort();
+        assert_eq!(shipped, listed);
+        assert_eq!(listed.len(), 8);
+    }
+}

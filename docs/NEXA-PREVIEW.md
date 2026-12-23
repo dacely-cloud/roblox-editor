@@ -273,10 +273,12 @@ and controls state transitions. Both offline players resolve its eight
 [local asset IDs](https://create.roblox.com/docs/projects/assets) through
 the usual [Sound](https://create.roblox.com/docs/reference/engine/classes/Sound)
 path. Running and climbing share the same loop. Bundled files and native
-Studio content take priority. For a missing cue the player synthesizes and
-caches an original mono PCM waveform locally. Its duration follows the
-built-in timeline, but its timbre differs from the Studio recording.
-The player includes no copies of those recordings and needs no CDN access.
+Studio content take priority. Otherwise the player uses its own files in
+`assets/sounds`: real recordings under CC0, listed with source and checksum in
+[files.tsv](../assets/sounds/files.tsv). They have the length of the Studio
+sounds, but sound different. The player includes no copies of Studio's
+recordings and needs no CDN access. Do not add a generated tone here: a sound
+without a good recording stays silent.
 The browser plays the files through Web Audio. After a user gesture enables
 playback, Luau can read [PlaybackLoudness](https://create.roblox.com/docs/reference/engine/classes/Sound#PlaybackLoudness)
 from the same 16-bit PCM WAV data. This sample reader does not decode

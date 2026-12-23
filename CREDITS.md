@@ -123,3 +123,13 @@ Builder Sans, Builder Extended, Builder Mono, Highway Gothic, Roman Antique
 and Zekton have no open licence. [faces.tsv](assets/fonts/faces.tsv) names
 what is drawn instead: Figtree, Montserrat, Roboto Mono, Overpass, IM Fell
 English and Electrolize, with the line height of the original.
+
+## Movement sounds for the offline players
+
+`assets/sounds` holds the character's steps, jump, landing, get-up, fall, swim,
+splash and death sounds for players without Studio's content. All are cut from
+real recordings published under
+[CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) by Fantozzi,
+Kenney, Tsorthan Grove, transitking and Peludo on OpenGameArt.
+[files.tsv](assets/sounds/files.tsv) gives each file's source page, author,
+edits and checksum. None comes from Roblox.
