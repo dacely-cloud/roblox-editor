@@ -1,7 +1,7 @@
 //! Roblox's API dump (app/api-dump.json: the Roblox Client Tracker's
-//! API-Dump.json for 0.750.0.7502041, MaximumADHD/Roblox-Client-Tracker
-//! commit 4cb17f21dbb5: 970 classes, 3909 properties, 3725 functions, 871
-//! events, 670 enums), indexed for the gap telemetry and the coverage table:
+//! API-Dump.json for 0.751.0.7511598, MaximumADHD/Roblox-Client-Tracker
+//! commit b044d34a6e6a: 978 classes, 3947 properties, 3646 functions, 877
+//! events, 682 enums), indexed for the gap telemetry and the coverage table:
 //! which members exist, where they are declared, and what a game script may
 //! touch (Security None).
 
@@ -237,16 +237,16 @@ mod tests {
     fn dump_counts_match_studio() {
         let Some(api) = super::get() else { return };
         use super::Kind::*;
-        // The Client Tracker's API-Dump.json for 0.750.0.7502041 (commit 4cb17f21dbb5).
-        assert_eq!(api.classes.len(), 970);
-        assert_eq!(api.count(Property, false), 3909);
-        assert_eq!(api.count(Function, false), 3725);
-        assert_eq!(api.count(Event, false), 871);
+        // The Client Tracker's API-Dump.json for 0.751.0.7511598 (commit b044d34a6e6a).
+        assert_eq!(api.classes.len(), 978);
+        assert_eq!(api.count(Property, false), 3947);
+        assert_eq!(api.count(Function, false), 3646);
+        assert_eq!(api.count(Event, false), 877);
         let (decl, m) = api.lookup("Part", "Anchored").unwrap();
         assert_eq!(decl, "BasePart");
         assert_eq!(m.kind, Property);
         assert!(api.lookup("Part", "Destroy").is_some());
-        assert_eq!(api.enums.len(), 670);
+        assert_eq!(api.enums.len(), 682);
         assert!(api.lookup("UserInputService", "IsWindowFocused").is_none());
     }
 
