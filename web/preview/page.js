@@ -499,6 +499,10 @@ function workerPlayer(canvas, {script, inline, wasm, decoder, decoders, desktop,
         // Whatever the worker still owed, the player that takes over has done.
         on.gpuLost().then(() => { for (const {done} of calls.values()) done(); });
         break;
+      case 'fault':
+        close();
+        on.fault(data).then(() => { for (const {done} of calls.values()) done(); });
+        break;
       case 'audio': relay(data); break;
       case 'crew': void startCrew(); break;
       case 'lock': window.__rswSetPointerLock?.(data.on); break;

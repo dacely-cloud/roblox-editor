@@ -268,7 +268,7 @@ function playerWorkerScript(glue) {
 
 // Runs the player in this page, where loading a place holds it and any page that
 // shares its thread. Only for browsers that cannot draw from a worker.
-async function framePlayer(canvas, {bindings, wasm, simulation, decoder, decoders, desktop, touch, audio, crew, on}) {
+async function framePlayer(canvas, {bindings, wasm, simulation, decoder, decoders, desktop, touch, audio, crew, webgl, on}) {
   installDepthFilters();
   const {default: init, Preview, SimulationWorker} = await bindings();
   const module = await compilePlayer(wasm);
@@ -296,8 +296,15 @@ async function framePlayer(canvas, {bindings, wasm, simulation, decoder, decoder
   canvas.addEventListener('webglcontextlost', lost);
   const player = new Preview();
   const relay = playRelayed(audio, data => bridge.audio(data));
+  // (from inside the player's own frame, as `takeover`)
+  const fault = data => queueMicrotask(() => {
+    if (ended.signal.aborted) return;
+    ended.abort();
+    void on.fault(data);
+  });
   const bridge = simulationBridge(player, module, touch, simulation, audio, data => {
     if (data.type === 'audio') relay(data);
+    else if (data.type === 'fault') fault(data);
     else on[data.type]?.(data);
   }, SimulationWorker.request, crew ? startCrew : null);
   let stopCrew;
@@ -339,10 +346,14 @@ async function framePlayer(canvas, {bindings, wasm, simulation, decoder, decoder
       renderer = backend;
       return true;
     },
+    webgl,
     stopped() {
+      bridge.stopped();
       audio.stopAll();
       on.stopped();
     },
+    drawn: () => bridge.drawn(),
+    fault: detail => fault({cause: 'drawing', detail}),
     missing: id => on.missing({id}),
     output: (lines, cleared) => on.output({lines, cleared}),
     framePresent: on.frame,
@@ -410,6 +421,9 @@ function gameAct(value) {
     amount: Number.isFinite(amount) ? Math.max(-360, Math.min(360, amount)) : undefined,
   };
 }
+
+// How long a place may take to open again after a fault.
+const REOPENING_MS = 90_000;
 
 // A website can also supply the pinned runtime over a private port in an
 // opaque frame. Only the ordinary dedicated host uses window messaging.
@@ -491,7 +505,13 @@ async function boot(origin, isolated) {
       script: glue && playerWorkerScript(glue),
       on: {
         crash,
-        gpuLost: () => recover(),
+        gpuLost: () => recover('The graphics device was lost, so the place started again.'),
+        fault({cause, detail}) {
+          if (cause === 'scripts') return recover(`The scripts stopped unexpectedly, so the place started again. ${detail}`, crash);
+          // WebGPU here cannot draw this game. WebGL2 is other code in the browser.
+          options.webgl = true;
+          return recover(`The graphics device refused the picture, so the place started again with WebGL2. ${detail}`);
+        },
         refused: () => fail('Desktop playtests require a hardware GPU. Enable acceleration or download the place.'),
         stopped() {
           given.playing = false;
@@ -507,6 +527,7 @@ async function boot(origin, isolated) {
         frame() {
           if (reportFrames) reply('frame');
         },
+        waiting({on}) { status.textContent = on ? 'The scripts are not answering…' : ''; },
         quality({level, smoothing}) {
           canvas.dataset.renderQuality = level;
           canvas.dataset.antiAliasing = smoothing;
@@ -543,22 +564,33 @@ async function boot(origin, isolated) {
       if (focused) canvas.focus({preventScroll: true});
       return next;
     }
-    async function recover() {
+    // Starts the place again. `why` goes to the Output the new game has cleared.
+    async function recover(why, giveUp = lostGpu) {
       // A machine that keeps losing its GPU gets the message instead of another try.
       const now = performance.now();
       given.losses = now - given.lostAt < 60_000 ? given.losses + 1 : 1;
       given.lostAt = now;
-      if (failed || !player || given.losses > 3) return lostGpu();
+      if (failed || !player || given.losses > 3) return giveUp();
       audio.stopAll();
       status.textContent = 'Reopening the place…';
+      reply('reopening');
       const attempt = reopen(player);
       player = attempt;
+      // The host takes 12 s without a frame for a dead player, and loading again may take longer.
+      const until = now + REOPENING_MS;
+      const alive = setInterval(() => { if (performance.now() < until) options.on.frame(); }, 2000);
       try {
         const next = await attempt;
         if (failed) next.destroy();
-        else if (player === attempt) status.textContent = '';
+        else if (player === attempt) {
+          status.textContent = '';
+          if (given.playing) reply('playing');
+          post({channel, type: 'output', lines: [['error', why]], cleared: false});
+        }
       } catch {
-        if (player === attempt) lostGpu();
+        if (player === attempt) giveUp();
+      } finally {
+        clearInterval(alive);
       }
     }
     let player;
@@ -586,6 +618,8 @@ async function boot(origin, isolated) {
           const assetReplies = data.assetReplies === true;
           given.place = {name: data.name, bytes: new Blob([data.bytes]), assetReplies};
           await (await player).load(data.name, data.bytes, assetReplies);
+          // A player that went away meanwhile has another one load the place.
+          for (let next; next !== player;) await (next = player);
           loaded = true;
           if (!failed) status.textContent = '';
           reply('loaded');
@@ -607,7 +641,11 @@ async function boot(origin, isolated) {
         } else if (opened && (data.type === 'play' || data.type === 'restart')) {
           canvas.focus();
           given.playing = true;
-          await (await player).play(data.type === 'restart');
+          // A player that lost its GPU has another one play instead.
+          for (let playing, restart = data.type === 'restart'; playing !== player; restart = false) {
+            playing = player;
+            await (await playing).play(restart);
+          }
           reply('playing');
         } else if (data.type === 'mute') {
           pageMuted = data.muted === true;

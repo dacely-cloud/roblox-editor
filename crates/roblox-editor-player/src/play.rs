@@ -2193,6 +2193,11 @@ impl Game {
         })
     }
 
+    /// The player's character is there, or the place spawns none by itself.
+    pub fn play_scene_is_complete(&self) -> bool {
+        self.play_has_character() || !self.character_auto_loads()
+    }
+
     /// Puts the server DataModel in `self.doc` (the active/viewed client one in `other_doc`).
     pub(super) fn server_front(&mut self) {
         if let Some(s) = self.play.as_mut() {
