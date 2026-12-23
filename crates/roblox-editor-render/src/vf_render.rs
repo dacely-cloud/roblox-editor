@@ -297,7 +297,7 @@ impl Renderer {
         slice.map_async(wgpu::MapMode::Read, move |r| {
             let _ = tx.send(r);
         });
-        rs.device.poll(wgpu::PollType::wait_indefinitely()).ok()?;
+        crate::gpu_health::wait(&rs.device).ok()?;
         rx.recv().ok()?.ok()?;
         let data = slice.get_mapped_range().ok()?;
         let mut rgba = Vec::with_capacity((w * h * 4) as usize);

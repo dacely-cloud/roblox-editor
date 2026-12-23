@@ -130,7 +130,7 @@ fn read_back<T>(
     slice.map_async(wgpu::MapMode::Read, move |r| {
         let _ = tx.send(r);
     });
-    rs.device.poll(wgpu::PollType::wait_indefinitely()).map_err(|e| e.to_string())?;
+    roblox_editor_render::gpu_health::wait(&rs.device)?;
     rx.recv().map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
     let data = slice.get_mapped_range().map_err(|e| e.to_string())?;
     let result = read(&data, row as usize);
@@ -435,7 +435,7 @@ pub fn run<A: eframe::App>(
                 // callbacks and queue contention. GPU timestamps measure a
                 // different interval and must not be added to this one.
                 let _wait = roblox_editor_core::bench::scope("offscreen_gpu_wait");
-                let _ = rs.device.poll(wgpu::PollType::wait_indefinitely());
+                let _ = roblox_editor_render::gpu_health::wait(&rs.device);
             }
         } else {
             // No GPU: the harness gets an empty picture (it writes none).

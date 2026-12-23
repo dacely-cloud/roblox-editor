@@ -229,6 +229,48 @@ pub fn lost() -> Option<&'static str> {
     LOST.get().map(String::as_str)
 }
 
+/// How often a wait for the GPU looks whether the device is gone.
+const WAIT_STEP: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Waits until the GPU has done all submitted work. There is no time limit:
+/// slow work is let finish. But a loss that another thread hears of ends the
+/// wait with its reason (a driver that resets may leave this wait unanswered
+/// for good), and a wait that goes on is written to the log, not silent.
+/// A browser finishes GPU work only between its tasks, so there this asks once.
+pub fn wait(device: &wgpu::Device) -> Result<(), String> {
+    if cfg!(target_arch = "wasm32") {
+        return device.poll(wgpu::PollType::wait_indefinitely()).map(|_| ()).map_err(|e| e.to_string());
+    }
+    wait_until(
+        || match device.poll(wgpu::PollType::Wait { submission_index: None, timeout: Some(WAIT_STEP) }) {
+            Ok(_) => Some(Ok(())),
+            Err(wgpu::PollError::Timeout) => None,
+            Err(e) => Some(Err(e.to_string())),
+        },
+        lost,
+    )
+    .inspect_err(|e| log::error!(target: "roblox_editor::gpu", "Waiting for the GPU ended without its answer: {e}"))
+}
+
+fn wait_until(mut step: impl FnMut() -> Option<Result<(), String>>, lost: impl Fn() -> Option<&'static str>) -> Result<(), String> {
+    let mut steps = 0u32;
+    loop {
+        let done = step();
+        // (after the step: it is often what hears of the loss)
+        if let Some(why) = lost() {
+            return Err(why.to_owned());
+        }
+        if let Some(done) = done {
+            return done;
+        }
+        steps += 1;
+        // 8 s, 16 s, 32 s...
+        if steps >= 8 && steps.is_power_of_two() {
+            log::warn!(target: "roblox_editor::gpu", "The GPU has not finished its work for {steps} s; still waiting");
+        }
+    }
+}
+
 /// Call at the top of a frame: once the device is lost nothing more can be
 /// drawn, so stop with the reason in the crash report (shown on the next
 /// start) instead of a frozen window.
@@ -246,6 +288,28 @@ mod tests {
     use super::*;
 
     static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn a_wait_ends_with_the_work_or_with_the_loss_but_never_by_the_clock() {
+        // Slow work is let finish, however many steps it takes.
+        let mut left = 1000;
+        let slow = || {
+            left -= 1;
+            (left == 0).then_some(Ok(()))
+        };
+        assert_eq!(wait_until(slow, || None), Ok(()));
+        // The loss heard of elsewhere ends a wait the driver never answers.
+        let asked = std::cell::Cell::new(0);
+        let gone = || (asked.get() >= 3).then_some("GPU device lost on X: reset");
+        let never = || {
+            asked.set(asked.get() + 1);
+            None
+        };
+        assert_eq!(wait_until(never, gone), Err("GPU device lost on X: reset".to_owned()));
+        assert_eq!(asked.get(), 3);
+        // The driver's own answer comes back as it is.
+        assert_eq!(wait_until(|| Some(Err("no device".to_owned())), || None), Err("no device".to_owned()));
+    }
 
     #[test]
     fn transient_memory_pressure_recovers_without_latching_hardware_oom() {

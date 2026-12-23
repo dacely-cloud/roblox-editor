@@ -6891,7 +6891,7 @@ impl Renderer {
         slice.map_async(wgpu::MapMode::Read, move |r| {
             let _ = tx.send(r);
         });
-        rs.device.poll(wgpu::PollType::wait_indefinitely()).ok()?;
+        crate::gpu_health::wait(&rs.device).ok()?;
         rx.recv().ok()?.ok()?;
         let data = slice.get_mapped_range().ok()?;
         let mut out = Vec::with_capacity((w * h * 4) as usize);
@@ -7055,7 +7055,7 @@ impl Renderer {
         slice.map_async(wgpu::MapMode::Read, move |r| {
             let _ = tx.send(r);
         });
-        rs.device.poll(wgpu::PollType::wait_indefinitely()).ok()?;
+        crate::gpu_health::wait(&rs.device).ok()?;
         rx.recv().ok()?.ok()?;
         let data = slice.get_mapped_range().ok()?;
         let mut out = Vec::with_capacity((w * h * 8) as usize);
@@ -7313,7 +7313,7 @@ impl Renderer {
             // on a lobby whose textures stream in (measured at 2560x1440).
             queue.submit(std::iter::empty());
             if cfg!(any(target_os = "ios", target_os = "android")) || self.caps.is_low_vram() || crate::gpu_health::oom_seen() {
-                let _ = device.poll(wgpu::PollType::wait_indefinitely());
+                let _ = crate::gpu_health::wait(device);
             }
             self.pending_upload_bytes = 0;
         }
@@ -8151,7 +8151,7 @@ impl Renderer {
             #[cfg(any(target_os = "ios", target_os = "android"))]
             {
                 // Wait for copy_layers to finish and release the old array textures immediately.
-                let _ = device.poll(wgpu::PollType::wait_indefinitely());
+                let _ = crate::gpu_health::wait(device);
                 old.albedo.destroy();
                 old.surface.destroy();
                 old.emission.destroy();

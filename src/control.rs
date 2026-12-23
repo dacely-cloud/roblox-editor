@@ -266,6 +266,9 @@ impl crate::app::Editor {
                             eprintln!("[control] shot saved {:.0} ms after it was read, reply sent at {:.3}", t_read.elapsed().as_secs_f64() * 1000.0, epoch.as_secs_f64());
                         }
                         let _ = s.reply.send(reply);
+                    } else if let Some(why) = roblox_editor_render::gpu_health::lost() {
+                        // (the window's own screenshot would never come either)
+                        let _ = c.shot.take().expect("pending shot").reply.send(format!("error {why}"));
                     } else {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
                     }

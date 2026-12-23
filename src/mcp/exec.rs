@@ -1946,6 +1946,10 @@ impl Editor {
             if let Some((w, h, rgba)) = direct {
                 return Some(shot_result(w, h, rgba, save.as_deref(), *settled));
             }
+            // (the window's own screenshot would never come either)
+            if let Some(why) = roblox_editor_render::gpu_health::lost() {
+                return Some(ToolResult::error(why));
+            }
             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
             return None;
         }
