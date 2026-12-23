@@ -10,21 +10,30 @@ pub(crate) struct Sprites {
     textures: HashMap<String, TextureHandle>,
 }
 
+fn mask(id: &str) -> Option<Mask> {
+    Some(match id.strip_prefix("rbxasset://textures/")? {
+        "particles/fire_main.dds" => Mask::Flame,
+        "particles/fire_sparks_main.dds" => Mask::Ember,
+        "particles/smoke_main.dds" => Mask::Smoke,
+        "sparkle.png" | "particles/sparkles_main.dds" => Mask::Star,
+        "particles/forcefield_glow_main.dds" | "particles/explosion01_core_main.dds" => {
+            Mask::Glow
+        }
+        "particles/forcefield_vortex_main.dds"
+        | "particles/explosion01_shockwave_main.dds"
+        | "particles/explosion01_implosion_main.dds" => Mask::Ring,
+        _ => return None,
+    })
+}
+
+/// Whether the preview draws this built-in itself when Studio's file is absent.
+pub(crate) fn drawn(id: &str) -> bool {
+    mask(id).is_some()
+}
+
 impl Sprites {
     pub(crate) fn missing(&mut self, ctx: &Context, id: &str) -> Option<TextureId> {
-        let mask = match id.strip_prefix("rbxasset://textures/")? {
-            "particles/fire_main.dds" => Mask::Flame,
-            "particles/fire_sparks_main.dds" => Mask::Ember,
-            "particles/smoke_main.dds" => Mask::Smoke,
-            "sparkle.png" | "particles/sparkles_main.dds" => Mask::Star,
-            "particles/forcefield_glow_main.dds" | "particles/explosion01_core_main.dds" => {
-                Mask::Glow
-            }
-            "particles/forcefield_vortex_main.dds"
-            | "particles/explosion01_shockwave_main.dds"
-            | "particles/explosion01_implosion_main.dds" => Mask::Ring,
-            _ => return None,
-        };
+        let mask = mask(id)?;
         if let Some(texture) = self.textures.get(id) {
             return Some(texture.id());
         }

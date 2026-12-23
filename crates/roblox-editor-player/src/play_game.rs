@@ -2967,6 +2967,7 @@ impl Game {
             if id.starts_with("rbxasset://sounds/") && roblox_editor_core::studio_vfs::ensure_sounds_loading() {
                 return Fetch::Pending;
             }
+            roblox_editor_core::studio_vfs::missing_studio_file(id);
             return Fetch::Unavailable(format!("{id}: not in loaded web Studio bundle"));
         }
         if let Some(path) = roblox_editor_core::assets::resolve(id, dir.as_deref()) {
@@ -2975,6 +2976,7 @@ impl Game {
                 Err(e) => Fetch::Unavailable(format!("{}: {e}", path.display())),
             };
         }
+        roblox_editor_core::studio_vfs::missing_studio_file(id);
         Fetch::Unavailable("no SoundId".into())
     }
 

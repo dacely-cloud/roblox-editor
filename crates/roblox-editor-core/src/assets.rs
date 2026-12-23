@@ -4347,6 +4347,7 @@ impl AssetStore {
             {
                 return Fetch::Pending;
             }
+            crate::studio_vfs::missing_studio_file(id);
             return Fetch::Unavailable(format!("{id}: not in loaded web Studio bundle"));
         }
         match resolve(id, doc_dir) {
@@ -4354,7 +4355,10 @@ impl AssetStore {
                 Ok(b) => Fetch::Ready(Arc::new(b)),
                 Err(e) => Fetch::Unavailable(format!("{}: {e}", p.display())),
             },
-            None => Fetch::Unavailable(format!("{id} is not a local or cloud asset id")),
+            None => {
+                crate::studio_vfs::missing_studio_file(id);
+                Fetch::Unavailable(format!("{id} is not a local or cloud asset id"))
+            }
         }
     }
 }

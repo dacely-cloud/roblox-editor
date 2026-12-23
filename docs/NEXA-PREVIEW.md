@@ -271,6 +271,24 @@ playback, Luau can read [PlaybackLoudness](https://create.roblox.com/docs/refere
 from the same 16-bit PCM WAV data. This sample reader does not decode
 compressed audio formats.
 
+## Pictures of the stock controls
+
+Roblox's own PlayerModule takes its thumbstick, jump button and cursors from
+`rbxasset://` pictures in Studio's content. The isolated browser has no Studio,
+so `control_pictures.rs` draws originals with the same sprite rectangles.
+Studio's files take priority where they exist. A built-in file the player
+neither has nor draws gets one warning in Output with its path.
+
+After changing the pinned stock scripts, check that every built-in file they
+name is answered. `record.bin` is the host's `NEXAAVT1` record, and the three
+folders are empty so that an installed Studio cannot hide a gap:
+
+```sh
+cargo test -p roblox-editor-core --test preview_player --no-run
+HOME=$EMPTY ROBLOX_EDITOR_CONTENT_DIR=$EMPTY ROBLOX_EDITOR_STUDIO_DOWNLOAD_DIR=$EMPTY \
+  STUDIO_PLAY_RECORD=record.bin target/debug/deps/preview_player-<hash> --ignored
+```
+
 ## Authorized asset previews
 
 An authorized host can preload the asset bytes available to the user. The
