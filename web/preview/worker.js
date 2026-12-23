@@ -361,7 +361,7 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
     if (!running || data.epoch !== epoch) return;
     if (!data.initial && !pending) return;
     heard();
-    if (!player.present(data.bytes)) {
+    if (!player.present(data.bytes, data.initial === true)) {
       actions.stop();
       post({type: 'stopped'});
       return;

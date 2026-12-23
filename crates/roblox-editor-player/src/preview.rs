@@ -532,6 +532,9 @@ impl Game {
         self.multi_touch_frame_events.clear();
         self.multi_touch_active_frame = false;
         self.touch_gpe.clear();
+        if let Some(session) = &mut self.play {
+            session.game.touch_input.clear();
+        }
     }
 }
 
