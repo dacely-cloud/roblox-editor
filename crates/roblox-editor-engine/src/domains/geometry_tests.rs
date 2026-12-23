@@ -271,6 +271,51 @@ print(pcall(function() img:DrawImageProjected(em,{Direction=Vector3.new(0,0,-1),
     }
 }
 
+/// The seven modes of 2026-12-03 as the ImageCombineType reference words
+/// them, alpha too, and ImageAlphaType in every drawing call.
+#[test]
+fn editable_image_blend_modes_and_locks() {
+    let out = run(r#"
+local AS=game:GetService("AssetService")
+local C,A=Enum.ImageCombineType,Enum.ImageAlphaType
+local back,front=Color3.fromRGB(51,153,255),Color3.fromRGB(204,51,102)
+local src=AS:CreateEditableImage({Size=Vector2.new(4,4)}) src:DrawRectangle(Vector2.zero,Vector2.new(4,4),front,0,C.Overwrite)
+local function canvas() local i=AS:CreateEditableImage({Size=Vector2.new(4,4)}) i:DrawRectangle(Vector2.zero,Vector2.new(4,4),back,0,C.Overwrite) return i end
+local function px(i) local b=i:ReadPixelsBuffer(Vector2.new(2,2),Vector2.one) return table.concat({buffer.readu8(b,0),buffer.readu8(b,1),buffer.readu8(b,2),buffer.readu8(b,3)},",") end
+for _,name in {"Darken","Lighten","Screen","Overlay","SoftLight","HardLight","Difference"} do
+    local a,b,c=canvas(),canvas(),canvas()
+    a:DrawRectangle(Vector2.zero,Vector2.new(4,4),front,0,C[name])
+    b:DrawImage(Vector2.zero,src,C[name])
+    c:DrawImageTransformed(Vector2.new(2,2),Vector2.one,0,src,{CombineType=C[name]})
+    print(name,px(a),px(a)==px(b) and px(a)==px(c))
+end
+local o=Vector2.zero
+local calls={
+    function(i,l) i:DrawRectangle(o,Vector2.new(4,4),front,1,C.Overwrite,l) end,
+    function(i,l) i:DrawCircle(Vector2.new(2,2),2,front,1,C.Overwrite,Enum.AntiAliasing.Disabled,l) end,
+    function(i,l) i:DrawLine(o,Vector2.new(3,3),front,1,C.Overwrite,Enum.AntiAliasing.Disabled,l) end,
+    function(i,l) i:DrawImage(o,AS:CreateEditableImage({Size=Vector2.new(4,4)}),C.Overwrite,l) end,
+    function(i,l) i:DrawImageTransformed(Vector2.new(2,2),Vector2.one,0,AS:CreateEditableImage({Size=Vector2.new(4,4)}),{CombineType=C.Overwrite,AlphaBlendType=l}) end,
+}
+for n,f in calls do
+    local a,b=canvas(),canvas() f(a,A.LockCanvasAlpha) f(b,A.LockCanvasColor)
+    print("lock",n,px(a)~="51,153,255,255" and px(a):match(",255$")~=nil,px(b)=="51,153,255,0")
+end
+"#);
+    for want in [
+        "Darken 51,51,102,255 true",
+        "Lighten 204,153,255,255 true",
+        "Screen 214,173,255,255 true",
+        "Overlay 82,92,255,255 true",
+        "SoftLight 89,116,255,255 true",
+        "HardLight 173,61,204,255 true",
+        "Difference 153,102,153,0 true",
+        "lock 1 true true", "lock 2 true true", "lock 3 true true", "lock 4 true true", "lock 5 true true",
+    ] {
+        assert!(out.contains(want), "missing {want:?} in\n{out}");
+    }
+}
+
 /// DrawImageTransformed with an infinite or huge position or scale
 /// completes: its pixel bounds are clamped to the image before the cast,
 /// which overflowed (an integer-overflow panic in debug and test builds),
@@ -1232,4 +1277,38 @@ assert(#ids == 1 and ids[1] == tip and math.abs(poses[1].Y - 0.1) < 1e-4)
 print("face rebuilt")
 "#), "face rebuilt");
     assert!(out.contains("face rebuilt"), "{out}");
+}
+
+/// Roblox's docs of GeometryService:SplitApartAsync.
+#[test]
+fn split_apart_returns_each_solid_with_its_input() {
+    let out = run_with(r#"
+local GS=game:GetService("GeometryService")
+local function part(x, size) local p=Instance.new("Part") p.Anchored=true p.Size=Vector3.one*size p.Position=Vector3.new(x,10,0) p.Parent=workspace return p end
+local two=GS:UnionAsync(part(0,4),{part(10,2)},{SplitApart=false})[1] two.Color=Color3.new(1,0,0) two.Name="Two" two.Parent=workspace
+local hollow=GS:SubtractAsync(part(50,6),{part(50,2)},{SplitApart=false})[1]
+local mesh=GS:FragmentAsync(two,{Vector3.new(0,10,0)})[1].Instance
+local r=GS:SplitApartAsync({hollow,two,mesh})
+print("n",#r,#GS:SplitApartAsync({hollow}),#GS:SplitApartAsync({}))
+for _,e in r do print(e.Index,e.Instance.ClassName,tostring(e.Instance.Position)==tostring(two.Position),e.Instance.Color==Color3.new(1,0,0) or e.Index==3,e.Instance.Parent) end
+local c=GS:SplitApartAsync({two},{UseOffCenterCoordinates=false,CollisionFidelity=Enum.CollisionFidelity.Box})
+table.sort(c,function(a,b) return a.Instance.Position.X<b.Instance.Position.X end)
+local function near(v) return string.format("%.3f %.3f %.3f",math.abs(v.X),v.Y,math.abs(v.Z)) end
+for _,e in c do print("centred",near(e.Instance.Position),near(e.Instance.Size),e.Instance.CollisionFidelity.Name) end
+print("kept",two.Parent==workspace,two.Name)
+print(pcall(function() return GS:SplitApartAsync({workspace.Part}) end))
+print(pcall(function() return GS:SplitApartAsync({two},{SplitApart=true}) end))
+"#, |_| {}, 30);
+    for want in [
+        "n 4 0 0",
+        "2 UnionOperation true true nil",
+        "3 MeshPart true true nil",
+        "centred 0.000 10.000 0.000 4.000 4.000 4.000 Box",
+        "centred 10.000 10.000 0.000 2.000 2.000 2.000 Box",
+        "kept true Two",
+        "Part is not supported",
+        "Key 'SplitApart' is not a valid option.",
+    ] {
+        assert!(out.contains(want), "missing {want:?} in\n{out}");
+    }
 }

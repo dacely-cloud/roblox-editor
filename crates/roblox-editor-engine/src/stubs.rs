@@ -74,27 +74,6 @@ static EXTRA_STUBS: &[Stub] = &[
         default: "nil",
         read_only: false,
     },
-    Stub {
-        class: "GeometryService",
-        member: "SplitApartAsync",
-        kind: Kind::Function,
-        default: "{}",
-        read_only: false,
-    },
-    Stub {
-        class: "RunService",
-        member: "BindToAnimationParallel",
-        kind: Kind::Function,
-        default: "nil",
-        read_only: false,
-    },
-    Stub {
-        class: "RunService",
-        member: "BindToSimulationParallel",
-        kind: Kind::Function,
-        default: "nil",
-        read_only: false,
-    },
     Stub { class: "SocialService", member: "PromptRateExperienceAsync", kind: Kind::Function, default: "nil", read_only: false },
     Stub { class: "Terrain", member: "Decoration", kind: Kind::Property, default: "false", read_only: false },
     Stub { class: "Terrain", member: "GrassLength", kind: Kind::Property, default: "0.7", read_only: false },
@@ -385,15 +364,6 @@ pub fn assign(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlua:
         return Err(rt_err(format!(
             "Unable to assign property {key}. Property is read only"
         )));
-    match s.kind {
-        Kind::Callback if !value.is_nil() && !REAL_CALLBACKS.contains(&s.member) => {
-            no_effect::tell(lua, class, s.member, no_effect::Silent::Callback);
-        }
-        Kind::Property if !old.equals(value).unwrap_or(false) => {
-            no_effect::tell(lua, class, s.member, no_effect::Silent::Property);
-        }
-        _ => {}
-    }
     }
     let is_bool = s.kind == Kind::Property && matches!(s.default, "false" | "true");
     let cast;
@@ -415,6 +385,15 @@ pub fn assign(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlua:
     };
     let old: Value = t.get(key)?;
     t.set(key, value.clone())?;
+    match s.kind {
+        Kind::Callback if !value.is_nil() && !REAL_CALLBACKS.contains(&s.member) => {
+            no_effect::tell(lua, class, s.member, no_effect::Silent::Callback);
+        }
+        Kind::Property if !old.equals(value).unwrap_or(false) => {
+            no_effect::tell(lua, class, s.member, no_effect::Silent::Property);
+        }
+        _ => {}
+    }
     if s.kind == Kind::Property && !old.equals(value).unwrap_or(false) {
         let mut w = world(lua)?;
         w.fire(r, "Changed", vec![Value::String(lua.create_string(key)?)]);
@@ -1003,47 +982,6 @@ pub fn validate_method_args(
                 return Err(rt_err("Argument 1 is invalid: expected 'Instance' instance type"));
             }
             Some(_) => return Err(rt_err("Unable to cast value to Object")),
-        }
-    }
-    if class == "GeometryService" && member == "SplitApartAsync" {
-        if let Some(v2) = args.get(2).filter(|v| !v.is_nil()) {
-            if !matches!(v2, Value::Table(t) if t.raw_len() == 0) {
-                return Err(rt_err(format!("Unable to cast {} to Dictionary", cast_value_name(lua, v2))));
-            }
-        }
-        match args.get(1) {
-            None | Some(Value::Nil) => return Err(rt_err("Argument 1 missing or nil")),
-            Some(Value::Table(t)) if t.raw_len() > 0 || t.is_empty() => return Ok(None),
-            Some(other) => {
-                return Err(rt_err(format!("Unable to cast {} to Array", cast_value_name(lua, other))));
-            }
-        }
-    }
-    if class == "RunService" && matches!(member, "BindToAnimationParallel" | "BindToSimulationParallel") {
-        if let Some(v3) = args.get(3).filter(|v| !v.is_nil()) {
-            if !number_cast_ok(v3, true) {
-                return Err(rt_err(format!("Unable to cast {} to int", cast_value_name(lua, v3))));
-            }
-        }
-        if let Some(v2) = args.get(2).filter(|v| !v.is_nil()) {
-            let ok = match v2 {
-                Value::UserData(u) => u.borrow::<LEnumItem>().is_ok_and(|e| e.enum_type == "StepFrequency"),
-                Value::String(s) => LEnumItem::from_name("StepFrequency", &s.to_string_lossy()).is_some(),
-                Value::Integer(n) => *n >= 0 && i64::from(*n) <= u32::MAX as i64 && LEnumItem::from_value("StepFrequency", *n as u32).is_some(),
-                Value::Number(n) => n.is_finite() && *n >= 0.0 && *n <= u32::MAX as f64 && LEnumItem::from_value("StepFrequency", n.trunc() as u32).is_some(),
-                _ => false,
-            };
-            if !ok {
-                return Err(rt_err(format!("Unable to cast {} to StepFrequency", cast_value_name(lua, v2))));
-            }
-        }
-        match args.get(1) {
-            None | Some(Value::Nil) => return Err(rt_err("Argument 1 missing or nil")),
-            Some(Value::Function(_)) => return Ok(None),
-            Some(other) if is_null_cast(lua, other) => return Ok(None),
-            Some(other) => {
-                return Err(rt_err(format!("Unable to cast {} to Function", cast_value_name(lua, other))));
-            }
         }
     }
     let Some(api) = roblox_editor_core::api::get() else {
