@@ -223,9 +223,10 @@ async function verify(browser, host, origin, layout, size) {
     }
     let png = await screenshot();
     // On slow adapters Play can begin well before character replication.
-    // Wait for the fixture's spawn signal before sending camera input.
+    // Wait for the fixture's spawn signal before sending camera input. (The
+    // features place waits for its own answers first, each with a limit.)
     if (!kind) {
-      const deadline = Date.now() + 30000;
+      const deadline = Date.now() + 90000;
       while (!await hasPart(png) && Date.now() < deadline) png = await screenshot(350);
     }
     // The first GUI draw can precede the GPU upload of its image.
@@ -715,7 +716,7 @@ async function checkLayout(layout, size) {
       ...(hardware ? ['--use-gl=angle', '--use-angle=vulkan'] : ['--enable-unsafe-swiftshader', '--use-angle=swiftshader']),
       '--remote-debugging-pipe', '--user-data-dir=' + profile, 'about:blank'
     ], {env, stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe']});
-    watchdog = setTimeout(() => browser.kill(), record ? 400_000 : 120_000);
+    watchdog = setTimeout(() => browser.kill(), 400_000);
     await verify(browser, host, origin, layout, size);
   } finally {
     clearTimeout(watchdog);

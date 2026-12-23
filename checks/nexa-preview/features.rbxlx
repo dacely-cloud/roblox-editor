@@ -125,8 +125,10 @@
               assert(human.BreakJointsOnDeath == false, "CharacterBreakJointsOnDeath")
               task.wait(1)
               human.Health = 0
-              task.wait(2)
-              assert(body.Head.Position.Y < body.UpperTorso.Size.Y * 2 + 1, "ClassicDeath: a ragdoll lies down")
+              -- (below 15 frames a second a fall takes longer than its seconds)
+              local down, limit = body.UpperTorso.Size.Y * 2 + 1, os.clock() + 30
+              while body.Head.Position.Y >= down and os.clock() < limit do task.wait(0.1) end
+              assert(body.Head.Position.Y < down, "ClassicDeath: a ragdoll lies down")
           end
           print("features-pass")
 
