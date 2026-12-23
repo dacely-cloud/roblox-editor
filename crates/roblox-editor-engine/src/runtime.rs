@@ -292,10 +292,6 @@ thread_local! {
 /// callback (the full member write and call paths ask it every time).
 static SIM_RUNNING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// Whether a BindToSimulation / BindToAnimation callback is running on this
-/// thread (set around `Runtime::sim_binds`).
-#[inline]
-pub fn in_simulation() -> bool {
 /// Simulation callbacks of `lua` run on this thread while it lives. Every
 /// member write and call takes the full path meanwhile, where sim_access.rs
 /// checks it.
@@ -323,6 +319,10 @@ impl Drop for SimScope<'_> {
     }
 }
 
+/// Whether a BindToSimulation / BindToAnimation callback is running on this
+/// thread (set around `Runtime::sim_binds`).
+#[inline]
+pub fn in_simulation() -> bool {
     SIM_RUNNING.load(std::sync::atomic::Ordering::Relaxed) != 0 && IN_SIMULATION.with(|c| c.get())
 }
 
@@ -3574,6 +3574,7 @@ fn dump_prop_desc<'a>(class: &str, name: &'a str) -> Option<(&'a str, DataType<'
         _ => None,
     }
 }
+
 fn validate_prop_changed_signal(lua: &Lua, r: Ref, class: &str, p: &str) -> mlua::Result<String> {
     if security::rule(class, p).is_some_and(|rule| !rule.not_scriptable) {
         security::index_hook(lua, r, p)?;
@@ -3612,7 +3613,6 @@ fn prop_signal_canon<'a>(class: &str, p: &'a str, canon: Option<&'a str>) -> &'a
 
 /// Reflected property metadata for `TweenService:Create` validation.
 pub(crate) fn tween_prop_info<'a>(
-
     class: &str,
     key: &'a str,
 ) -> Option<(&'a str, VariantType, bool)> {
@@ -5196,6 +5196,7 @@ pub(crate) fn typed_write(lua: &Lua, r: Ref, key: &str, atom: i32, val: FastVal<
     if key == "FontSize" || canon == "Disabled" || canon == "Source" || (canon == "Health" && class == "Humanoid")
         || (class == "ScreenGui" && matches!(canon, "IgnoreGuiInset" | "ScreenInsets"))
         || camera_zoom_opposite(class, canon).is_some()
+        || info.no_effect
     {
         return None;
     }
@@ -5206,7 +5207,6 @@ pub(crate) fn typed_write(lua: &Lua, r: Ref, key: &str, atom: i32, val: FastVal<
         if matches!(instance.properties.get(&info.canon), Some(Variant::String(s)) if s.as_bytes() == b) {
             roblox_editor_core::telemetry::touch(class, key);
             if !info.acts {
-        || info.no_effect
                 crate::lua_bridge::plain_write(lua, class, canon);
             }
             return Some(Ok(w.now.is_empty()));
@@ -8877,6 +8877,9 @@ fn newindex_routed(
     if !info.acts {
         crate::lua_bridge::plain_write(lua, class, canon);
     }
+    if info.no_effect && world(lua)?.d().prop_key(r, info.canon).as_ref() != Some(&v) {
+        no_effect::tell(lua, class, canon, no_effect::Silent::Property);
+    }
     // Studio's own setters clamp these (mech::setter_clamp, with addresses).
     if let Variant::Float32(f) = v {
         if let Some(c) = mech::setter_clamp(class, canon, f) {
@@ -8887,9 +8890,6 @@ fn newindex_routed(
     if let (Some(opposite), Variant::Float32(distance)) = (camera_zoom_opposite(class, canon), &v) {
         let w = world(lua)?;
         if let Some(bound) = roblox_editor_render::scene::f32_of(w.d().prop(r, opposite)) {
-    if info.no_effect && world(lua)?.d().prop_key(r, info.canon).as_ref() != Some(&v) {
-        no_effect::tell(lua, class, canon, no_effect::Silent::Property);
-    }
             v = Variant::Float32(if canon == "CameraMinZoomDistance" {
                 distance.min(bound)
             } else {
@@ -14061,6 +14061,10 @@ impl Runtime {
                     security::sandbox_check_event(lua, inst.0, &name, "wait")?;
                 }
                 check_remote_listener(lua, inst.0, &name)?;
+                let class = world(lua)?.d().class_of(inst.0);
+                if let Some(class) = class {
+                    no_effect::connected(lua, class.as_str(), &name);
+                }
                 if name == "RenderStepped" {
                     let is_server_rs = world(lua).is_ok_and(|w| {
                         w.side == Side::Server
@@ -14071,10 +14075,6 @@ impl Runtime {
                     if is_server_rs && !security::plugin_caller(lua) {
                         return Err(rt_err("RenderStepped event can only be used from local scripts"));
                     }
-                let class = world(lua)?.d().class_of(inst.0);
-                if let Some(class) = class {
-                    no_effect::connected(lua, class.as_str(), &name);
-                }
                 }
                 let uname = sig_key_name(lua, &name);
                 if replay_equipped(lua, (inst.0, uname), None, Some(&th)) {
@@ -14223,6 +14223,10 @@ impl Runtime {
                     security::sandbox_check_event(lua, inst.0, &name, "connect")?;
                 }
                 check_remote_listener(lua, inst.0, &name)?;
+                let class = world(lua)?.d().class_of(inst.0);
+                if let Some(class) = class {
+                    no_effect::connected(lua, class.as_str(), &name);
+                }
                 if name == "RenderStepped" {
                     let is_server_rs = world(lua).is_ok_and(|w| {
                         w.side == Side::Server
@@ -14232,10 +14236,6 @@ impl Runtime {
                     if is_server_rs && !security::plugin_caller(lua) {
                         return Err(rt_err("RenderStepped event can only be used from local scripts"));
                     }
-                }
-                let class = world(lua)?.d().class_of(inst.0);
-                if let Some(class) = class {
-                    no_effect::connected(lua, class.as_str(), &name);
                 }
                 let dead = dead.unwrap_or(false);
                 let uname = sig_key_name(lua, &name);
@@ -15413,6 +15413,11 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
                         }
                         None => lua.create_thread(f)?,
                     };
+                    // (A pooled thread's last call may have been in the
+                    // Actor's other phase.)
+                    if in_actor_vm(lua) {
+                        actor_vm::set_parallel(lua, &th, actor_vm::parallel(lua))?;
+                    }
                     security::set_thread(&th, ident.unwrap_or(security::GAME));
                     security::set_thread_script_slot(lua, &th, owner.unwrap_or(0));
                     let ptr = th.to_pointer() as usize;
@@ -15439,11 +15444,6 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
                         // base frame: lua_resetthread empties it as new.
                         unsafe { mlua::ffi::lua_resetthread(th.state()) };
                         if lua.app_data_ref::<BoundThreads>().is_none() {
-                    // (A pooled thread's last call may have been in the
-                    // Actor's other phase.)
-                    if in_actor_vm(lua) {
-                        actor_vm::set_parallel(lua, &th, actor_vm::parallel(lua))?;
-                    }
                             lua.set_app_data(BoundThreads::default());
                         }
                         if let Some(mut p) = lua.app_data_mut::<BoundThreads>() {
@@ -15595,6 +15595,7 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
         domains::install(lua)?;
         instance_handle::install(lua, &g)?;
         crate::dtmeta::install_all(lua)?;
+        instance_handle::install_wait(lua)?;
         security::seal(lua)?;
 
         // Script environments read the public globals through `shared`
@@ -15979,6 +15980,11 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
                 w.output.push((Level::Error, describe_error(&e)));
             }
         }
+        // (The Actors' own after the side's: serial ones, then parallel.)
+        if let Some(mut w) = self.world_mut() {
+            let kind = self.lua.create_string(name).map_or(Value::Nil, Value::String);
+            actor_scheduler::run_binds(&mut w, &[kind, Value::Number(frame as f64)]);
+        }
         self.dispatch();
     }
 
@@ -16006,11 +16012,6 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
         };
         let Some(rs) = rs else { return };
         let lua = &self.lua;
-        // (The Actors' own after the side's: serial ones, then parallel.)
-        if let Some(mut w) = self.world_mut() {
-            let kind = self.lua.create_string(name).map_or(Value::Nil, Value::String);
-            actor_scheduler::run_binds(&mut w, &[kind, Value::Number(frame as f64)]);
-        }
         let Ok(list) = lua.create_table_with_capacity(reports.len(), 0) else {
             return;
         };
@@ -16100,7 +16101,6 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
         }
     }
 
-    pub fn inst(&self, r: Ref) -> Value {
     /// A frame's contact summaries, each part's to its subscriptions in one
     /// call. A part nobody is subscribed to any more is no longer recorded.
     pub fn fire_collision_summaries(&self, all: &[roblox_editor_physics::solver::summary::ContactSummary]) {
@@ -16138,6 +16138,7 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
         Ok(t)
     }
 
+    pub fn inst(&self, r: Ref) -> Value {
         inst_value(&self.lua, r).unwrap_or(Value::Nil)
     }
 

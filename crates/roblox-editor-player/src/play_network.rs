@@ -799,6 +799,9 @@ impl Guest {
             }
             input::import(rt, map, frame.schemas);
             notify(map, false);
+            for call in &mut frame.calls {
+                map.cross_to_client(&mut call.args);
+            }
             let remap = |r: Ref| map.s2c.get(&r).copied();
             for r in frame.scripts {
                 if let Some(script) = remap(r) {
@@ -941,10 +944,10 @@ impl Guest {
             state_names: Default::default(),
             npc_events: vec![],
             hum_events: vec![],
+            summaries: vec![],
             server_out: Default::default(),
             sim_frames,
         };
-            summaries: vec![],
         self.simulation.prepare(&mut phase);
         game.finish_one_client(
             host,
@@ -981,10 +984,10 @@ impl Guest {
             state_names: Default::default(),
             npc_events: vec![],
             hum_events: vec![],
+            summaries: vec![],
             server_out: Default::default(),
             sim_frames: None,
         };
-            summaries: vec![],
         self.simulation.prepare(&mut arrived);
         if let Some(s) = game.play.as_mut() {
             self.simulation.move_bodies(s);
@@ -1098,7 +1101,10 @@ impl Guest {
         let mut calls = w
             .outbox
             .drain(..)
-            .filter_map(|m| Call::from_vm(m, &s.map.c2s))
+            .filter_map(|mut m| {
+                s.map.cross_to_server(&mut m.args);
+                Call::from_vm(m, &s.map.c2s)
+            })
             .collect::<Vec<_>>();
         for call in calls.extract_if(.., |c| matches!(c.kind, CallKind::Unreliable)) {
             self.link.send(encode(&ToHost::Calls(vec![call]))?, true)?;

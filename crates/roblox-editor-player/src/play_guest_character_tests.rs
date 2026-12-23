@@ -439,3 +439,37 @@ fn a_guest_walks_where_a_destroyed_npc_stood() {
         p.on_client("assert(root.Position.X > _G.from.X + 24, 'walked ' .. root.Position.X - _G.from.X)");
     });
 }
+
+/// Roblox's InstanceHandle docs: a handle names its target before the client
+/// has it, Wait yields until it arrives, and one sent back is equal.
+#[test]
+fn a_handle_resolves_when_its_instance_arrives() {
+    Pair::each(|p| {
+        p.on_server(r#"
+            local r = Instance.new("RemoteEvent") r.Name = "R" r.Parent = game.ReplicatedStorage
+            local late = Instance.new("Part") late.Name = "Late" late.Anchored = true late.Parent = game.ServerStorage
+            _G.late = late
+            r.OnServerEvent:Connect(function(_, back, own) _G.same, _G.own = back == InstanceHandle.new(late), own end)
+            workspace:SetAttribute("Target", late)"#);
+        p.tick(30);
+        p.on_client(r#"
+            local r = game.ReplicatedStorage.R
+            r.OnClientEvent:Connect(function(h)
+                _G.handle = h
+                r:FireServer(h, InstanceHandle.new(Instance.new("Folder")))
+                _G.short = h:Wait(0.1)
+                _G.found = h:Wait(60)
+            end)
+            local at = workspace:GetAttribute("Target")
+            assert(at ~= nil and at:Get() == nil and at ~= InstanceHandle.new(), "attribute")
+            task.spawn(function() _G.attribute = at:Wait() end)
+            assert(InstanceHandle.new():Wait() == nil, "empty")
+            for _, bad in {0, -1, "x"} do assert(not pcall(at.Wait, at, bad), "timeout") end"#);
+        p.on_server("game.ReplicatedStorage.R:FireAllClients(InstanceHandle.new(_G.late))");
+        p.tick(40);
+        p.on_client("assert(_G.handle and _G.handle:Get() == nil and _G.short == nil and _G.found == nil and _G.handle == workspace:GetAttribute('Target'))");
+        p.on_server("assert(_G.same == true and _G.own:Get() == nil and _G.own ~= InstanceHandle.new(), 'back') _G.late.Parent = workspace");
+        p.tick(40);
+        p.on_client("assert(_G.found and _G.found == workspace.Late and _G.attribute == _G.found and _G.handle:Get() == _G.found, 'arrived')");
+    });
+}

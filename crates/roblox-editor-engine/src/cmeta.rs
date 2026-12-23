@@ -449,7 +449,7 @@ pub fn cached(
 
 /// Results of a call that went into Lua: everything on the stack (the
 /// called function sat at 1); a failure is raised on.
-unsafe extern "C-unwind" fn call_cont(l: *mut ffi::lua_State, status: c_int) -> c_int {
+pub(crate) unsafe extern "C-unwind" fn call_cont(l: *mut ffi::lua_State, status: c_int) -> c_int {
     unsafe {
         if status != ffi::LUA_OK {
             // If a Lua-written engine method threw an mlua::Error userdata
@@ -500,7 +500,7 @@ unsafe extern "C-unwind" fn call_cont(l: *mut ffi::lua_State, status: c_int) -> 
 /// Luau's fast-pcall error handling: a script `pcall` that caught an error
 /// inside, e.g. in an OnInvoke, crashed the resume), and `call_cont`
 /// finishes it, raising a failure on as if the call were unprotected.
-unsafe fn call_lua(l: *mut ffi::lua_State, n: c_int) -> c_int {
+pub(crate) unsafe fn call_lua(l: *mut ffi::lua_State, n: c_int) -> c_int {
     unsafe { ffi::lua_pcallyieldable(l, n, ffi::LUA_MULTRET, 0) }
 }
 

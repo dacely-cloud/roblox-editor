@@ -1,7 +1,9 @@
 //! Roblox `InstanceHandle` datatype (adapted from roblox-engine-emulator):
-//! a reference to an Instance (or none) with frozen global `InstanceHandle.new`,
-//! single method `:Get()`, locked metatable, value equality, and `tostring`
-//! showing the instance's current Name (or `"nil"` for none).
+//! a weak reference to an Instance (or none) with frozen global
+//! `InstanceHandle.new`, methods `:Get()` and `:Wait(timeout?)`, locked
+//! metatable, equality by target, and `tostring` showing the instance's
+//! current Name (or `"nil"` for none). The target may be on its way to this
+//! side, or gone: the handle still names it (`RepMap::client_handle`).
 
 use mlua::{AnyUserData, Lua, MetaMethod, MultiValue, Table, UserData, UserDataFields, UserDataMethods, Value};
 use rbx_dom_weak::types::Ref;
@@ -15,26 +17,14 @@ pub struct LInstanceHandle(pub Option<Ref>);
 const HANDLE_NEW_EXPECTS: &str = "InstanceHandle.new expects an Instance argument";
 
 /// Creates a new `InstanceHandle` userdata holding `target` (or none).
-/// Stores the target instance userdata as user value so it stays alive while
-/// the handle is reachable.
 pub fn make_handle(lua: &Lua, target: Option<Ref>) -> mlua::Result<Value> {
-    let alive = target.filter(|r| world(lua).ok().is_some_and(|w| w.d().dom.get_by_ref(*r).is_some()));
-    let ud = lua.create_userdata(LInstanceHandle(alive))?;
-    if let Some(r) = alive {
-        ud.set_user_value(inst_value(lua, r)?)?;
-    }
-    Ok(Value::UserData(ud))
+    Ok(Value::UserData(lua.create_userdata(LInstanceHandle(target))?))
 }
 
 /// Copies an existing `InstanceHandle` into a fresh handle userdata (same target).
 pub fn copy_handle(lua: &Lua, ud: &AnyUserData) -> mlua::Result<Value> {
     let target = ud.borrow::<LInstanceHandle>()?.0;
-    let copy = lua.create_userdata(LInstanceHandle(target))?;
-    if target.is_some() {
-        let uv: Value = ud.user_value()?;
-        copy.set_user_value(uv)?;
-    }
-    Ok(Value::UserData(copy))
+    make_handle(lua, target)
 }
 
 /// Extracts `Some(Option<Ref>)` if `v` is an `InstanceHandle`, else `None`.
@@ -83,6 +73,31 @@ impl UserData for LInstanceHandle {
             Ok(matches!((handle_of(&a), handle_of(&b)), (Some(x), Some(y)) if x == y))
         });
     }
+}
+
+/// `InstanceHandle:Wait(timeout?)`. The error's text is an estimate.
+const WAIT: &str = r#"
+local empty = InstanceHandle.new()
+local wait = task.wait
+return function(handle, timeout)
+    if timeout ~= nil and not (type(timeout) == "number" and timeout > 0) then
+        error("InstanceHandle:Wait expects a timeout greater than zero", 3)
+    end
+    local found = handle:Get()
+    if handle == empty then return nil end
+    local waited = 0
+    while not found and not (timeout and waited >= timeout) do
+        waited += wait()
+        found = handle:Get()
+    end
+    return found
+end
+"#;
+
+/// Adds the method that yields, once the datatype's metatable is sealed.
+pub fn install_wait(lua: &Lua) -> mlua::Result<()> {
+    let wait: mlua::Function = lua.load(WAIT).set_name("=InstanceHandle").eval()?;
+    crate::dtmeta::add_lua_method(lua, &lua.create_userdata(LInstanceHandle(None))?, "Wait", wait)
 }
 
 /// Installs the frozen `InstanceHandle` global table (`InstanceHandle.new`).
