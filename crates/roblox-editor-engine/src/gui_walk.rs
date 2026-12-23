@@ -626,6 +626,11 @@ pub(super) fn text_name(class: &str) -> &'static str {
     if class == "InputActionLabel" { "ResolvedText" } else { "Text" }
 }
 
+/// The image an InputActionLabel draws, or "".
+fn label_image(d: &Document, r: Ref) -> String {
+    if label_resolved(d, r) { text_prop(d, r, "ResolvedImageContent") } else { crate::key_label::image(d, r) }
+}
+
 /// A frame a measure looks through to what it holds (`Sizer::held_extent`):
 /// a plain GuiObject, not text, a canvas, automatic, constrained, scaled or
 /// laying its children out.
@@ -2427,7 +2432,7 @@ impl Walk<'_, '_> {
     fn measure_text(&mut self, r: Ref, wrap: f32, scale: f32, clip: f32) -> egui::Vec2 {
         let d = self.input.doc;
         let class = d.class_of(r);
-        let mut text = text_prop(d, r, text_name(class.as_deref().unwrap_or_default()));
+        let mut text = drawn_text(d, r, class.as_deref().unwrap_or_default());
         let is_tb = class.as_deref() == Some("TextBox");
         let is_placeholder = text.is_empty() && is_tb;
         if is_placeholder {
@@ -4848,12 +4853,16 @@ impl Walk<'_, '_> {
     /// has neither an image nor a text. The text draws as a TextLabel's.
     fn key_label(&mut self, r: Ref, rect: Rect, me: &Down, gradient: Option<Ref>, corner: Option<[f32; 4]>) {
         let d = self.input.doc;
-        if !text_prop(d, r, "ResolvedImageContent").is_empty() {
+        if !label_resolved(d, r) {
+            // (it follows an action elsewhere in the place)
+            self.gui.no_cache = Some("key label");
+        }
+        if !label_image(d, r).is_empty() {
             self.image(r, rect, me, gradient, corner, false, false);
             return;
         }
         let shown = 1.0 - num(d, r, "ImageTransparency", 0.0);
-        if shown <= 0.0 || !text_prop(d, r, "ResolvedText").is_empty() {
+        if shown <= 0.0 || !drawn_text(d, r, "InputActionLabel").is_empty() {
             return;
         }
         let side = rect.width().min(rect.height());
@@ -4905,7 +4914,7 @@ impl Walk<'_, '_> {
                 }
             }
             if img_id.is_empty() {
-                img_id = text_prop(d, r, if key_label { "ResolvedImageContent" } else { "Image" });
+                img_id = if key_label { label_image(d, r) } else { text_prop(d, r, "Image") };
             }
             img_id
         };
@@ -5142,7 +5151,7 @@ impl Walk<'_, '_> {
     ) -> (Option<[f32; 2]>, bool) {
         let d = self.input.doc;
         let _text = roblox_editor_core::bench::scope("gui_text");
-        let raw_text = text_prop(d, r, text_name(class));
+        let raw_text = drawn_text(d, r, class);
         let text_col = color(d, r, "TextColor3", [0.0, 0.0, 0.0]);
         let mut col = text_col;
         let tt = num(d, r, "TextTransparency", 0.0);
@@ -6556,6 +6565,20 @@ mod layout_tests {
             doc.dom.insert(page, label(text));
             page
         });
+        // While editing it works the text out from the action's bindings.
+        let action = doc.dom.insert(root, InstanceBuilder::new("InputAction"));
+        for (key, modifier) in [(1000u32, 0u32), (102, 306)] {
+            doc.dom.insert(action, InstanceBuilder::new("InputBinding")
+                .with_property("KeyCode", Enum::from_u32(key))
+                .with_property("PrimaryModifier", Enum::from_u32(modifier)));
+        }
+        let editing = doc.dom.insert(root, InstanceBuilder::new("InputActionLabel").with_property("InputAction", action));
+        assert_eq!(drawn_text(&doc, editing, "InputActionLabel"), "LeftControl + F", "the keyboard's binding");
+        let named = doc.dom.get_by_ref(action).unwrap().children()[1];
+        doc.dom.get_by_ref_mut(named).unwrap().properties.insert("DisplayName".into(), Variant::String("Fire".into()));
+        assert_eq!(drawn_text(&doc, editing, "InputActionLabel"), "Fire");
+        doc.dom.get_by_ref_mut(named).unwrap().properties.insert("DisplayImage".into(), Variant::Content("rbxassetid://5".into()));
+        assert_eq!((drawn_text(&doc, editing, "InputActionLabel").as_str(), label_image(&doc, editing).as_str()), ("", "rbxassetid://5"));
         let ctx = egui::Context::default();
         let mut gui = Gui::default();
         let cam = Camera::default();

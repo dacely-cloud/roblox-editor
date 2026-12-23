@@ -38,6 +38,7 @@ pub mod gui;
 pub mod font_enum;
 pub mod open_fonts;
 pub mod gui_modal;
+mod key_label;
 pub mod gui_sight;
 pub mod mouse_lock;
 pub mod ltypes;

@@ -1578,6 +1578,20 @@ fn text_prop(d: &Document, r: Ref, name: &str) -> String {
     }
 }
 
+/// The text a class draws. An InputActionLabel's is worked out here where no
+/// Play session stored it (editing).
+fn drawn_text(d: &Document, r: Ref, class: &str) -> String {
+    if class == "InputActionLabel" && !label_resolved(d, r) {
+        return crate::key_label::text(d, r);
+    }
+    text_prop(d, r, walk::text_name(class))
+}
+
+/// Whether Play keeps this InputActionLabel's ResolvedText.
+fn label_resolved(d: &Document, r: Ref) -> bool {
+    d.dom.get_by_ref(r).is_some_and(|i| i.properties.contains_key(&rbx_dom_weak::ustr("ResolvedText")))
+}
+
 fn rgba(c: [f32; 3], alpha: f32) -> Color32 {
     let to = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
     Color32::from_rgba_unmultiplied(to(c[0]), to(c[1]), to(c[2]), to(alpha))
@@ -6087,7 +6101,7 @@ pub fn text_bounds_now(d: &Document, r: Ref, size: [f32; 2], ui_scale: f32) -> O
     let _styled = enter_styled(d.id);
     let ppp = TEXT_CTX.get().map_or(1.0, |c| c.pixels_per_point());
     let font = font_of(d, r);
-    let text = text_prop(d, r, walk::text_name(d.class_of(r).as_deref().unwrap_or_default()));
+    let text = drawn_text(d, r, d.class_of(r).as_deref().unwrap_or_default());
     let rich = boolp(d, r, "RichText", false);
     let wrapped = boolp(d, r, "TextWrapped", false);
     let scaled = boolp(d, r, "TextScaled", false);
@@ -6202,7 +6216,7 @@ impl walk::AutoText for FaceText {
             return egui::Vec2::ZERO;
         }
         let class = d.class_of(r);
-        let mut text = text_prop(d, r, walk::text_name(class.as_deref().unwrap_or_default()));
+        let mut text = drawn_text(d, r, class.as_deref().unwrap_or_default());
         if text.is_empty() && class.as_deref() == Some("TextBox") {
             text = text_prop(d, r, "PlaceholderText");
         }
