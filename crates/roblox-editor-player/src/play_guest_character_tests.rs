@@ -355,7 +355,7 @@ fn a_guest_hears_its_servers_sounds_and_the_host_does_not() {
     Pair::each(|p| {
         p.client.play.as_mut().unwrap().game.init_silent_audio();
         p.server.play.as_mut().unwrap().game.init_silent_audio();
-        p.on_server(&format!("local s = Instance.new('Sound') s.Name = 'Song' s.SoundId = '{id}' s.Looped = true s.Parent = workspace s:Play()"));
+        p.on_server(&format!("game:GetService('SoundService').RespectFilteringEnabled = false local s = Instance.new('Sound') s.Name = 'Song' s.SoundId = '{id}' s.Looped = true s.Parent = workspace s:Play()"));
         p.until_client("workspace:FindFirstChild('Song') and workspace.Song.IsPlaying");
         p.on_server("assert(workspace.Song.IsPlaying)");
         // (its character's own sounds may play too)
@@ -365,7 +365,7 @@ fn a_guest_hears_its_servers_sounds_and_the_host_does_not() {
         };
         let s = p.client.play.as_ref().unwrap();
         assert!(s.game.plays_sound(song) || s.map.c2s.get(&song).is_some_and(|&r| s.game.plays_sound(r)), "the guest has no voice for it");
-        // Its client's Stop reaches the server's Sound, its only client's.
+        // Its client's Stop reaches the server's Sound, as the place lets it.
         p.on_client("workspace.Song:Stop() assert(not workspace.Song.IsPlaying)");
         p.until_server("not workspace.Song.IsPlaying");
         // (Halfway: a client that began at 0 would need 30 seconds to it.)
@@ -373,6 +373,13 @@ fn a_guest_hears_its_servers_sounds_and_the_host_does_not() {
         p.until_client("workspace.Song.IsPlaying");
         p.on_client("local at = workspace.Song.TimePosition assert(at >= 30, 'began at ' .. at) _G.at = at");
         p.until_client("workspace.Song.TimePosition > _G.at");
+        // (With filtering on, the client's Stop is its own.)
+        p.on_server("game:GetService('SoundService').RespectFilteringEnabled = true");
+        p.until_client("game:GetService('SoundService').RespectFilteringEnabled");
+        p.on_client("workspace.Song:Stop()");
+        p.tick(20);
+        p.on_client("assert(not workspace.Song.IsPlaying)");
+        p.on_server("assert(workspace.Song.IsPlaying)");
         let s = p.server.play.as_ref().unwrap();
         assert!(s.game.audio_voices() == 0 || s.game.is_audio_local_muted() == Some(true), "the host plays it too");
     });

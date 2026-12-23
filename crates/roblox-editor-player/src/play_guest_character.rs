@@ -551,11 +551,11 @@ impl Host {
                 };
                 game.server_drag(player, step);
             }
-            // (As local Play's `game_requests`: the server's Sound follows
-            // its only client's.)
-            Request::Sound(sound, order) if order.valid() && s.client_count <= 1 => {
+            // (As local Play's `game_requests`: the server's Sound and the
+            // other clients' follow where the place lets a client's.)
+            Request::Sound(sound, order) if order.valid() && !game.client_sounds_stay() => {
                 if let Some(sound) = server(sound).filter(|r| game.doc.class_of(*r).is_some_and(|c| c == "Sound")) {
-                    game.transport_sound(sound, order);
+                    game.guest_sound(sound, order);
                 }
             }
             Request::Sound(..) => {}
