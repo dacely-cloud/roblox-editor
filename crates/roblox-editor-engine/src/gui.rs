@@ -5703,6 +5703,11 @@ struct StandaloneFonts {
     fonts: egui::epaint::text::Fonts,
     fallback_keys: Vec<String>,
     faces: HashMap<std::path::PathBuf, FontFamily>,
+    /// What `ensure_face` answered while the content it reads stays the same:
+    /// a layout asks for its face several times a frame, and each answer read
+    /// the family file and every face file in it again.
+    answers: HashMap<FaceKey, Option<FontFamily>>,
+    answers_at: (u64, u64),
 }
 
 static STANDALONE_FONTS: std::sync::Mutex<Option<StandaloneFonts>> = std::sync::Mutex::new(None);
@@ -5748,10 +5753,25 @@ impl StandaloneFonts {
         }
         let mut fonts = egui::epaint::text::Fonts::new(egui::epaint::text::TextOptions::default(), defs.clone());
         fonts.set_measure_only(true);
-        Self { defs, fonts, fallback_keys, faces: HashMap::new() }
+        Self { defs, fonts, fallback_keys, faces: HashMap::new(), answers: HashMap::new(), answers_at: (0, 0) }
     }
 
     fn ensure_face(&mut self, font: &FaceKey) -> Option<FontFamily> {
+        use roblox_editor_core::studio_vfs;
+        let at = (studio_vfs::generation(), studio_vfs::rbx_asset_inserts());
+        if self.answers_at != at {
+            self.answers.clear();
+            self.answers_at = at;
+        }
+        if let Some(fam) = self.answers.get(font) {
+            return fam.clone();
+        }
+        let fam = self.load_face(font);
+        self.answers.insert(font.clone(), fam.clone());
+        fam
+    }
+
+    fn load_face(&mut self, font: &FaceKey) -> Option<FontFamily> {
         let (id, bytes) = local_face_bytes(&font.0, font.1, font.2)
             .or_else(|| local_face_bytes("rbxasset://fonts/families/SourceSansPro.json", 400, false))?;
         let key = std::path::PathBuf::from(&id);
