@@ -1147,6 +1147,7 @@ fn studio_default(lua: &Lua, class: &str, key: &str) -> mlua::Result<Option<Valu
         ("ChannelTabsConfiguration", "TextStrokeTransparency") => n(1.0),
         // TextChatCommand / TextSource / TextChannel / TextChatService
         ("TextChatCommand", "Enabled" | "AutocompleteVisible") => b(true),
+        ("TextChatCommand", "DeliverMessage") => b(false),
         ("TextChatCommand", "PrimaryAlias" | "SecondaryAlias") => s(""),
         ("TextSource", "CanSend") => b(true),
         ("TextSource", "UserId") => n(0.0),
@@ -2755,6 +2756,72 @@ mod tests {
             .eval()
             .expect("luau chat unit test");
         assert_eq!(res, "ok");
+    }
+
+    /// TextChatCommand.MatchMode and DeliverMessage on the server (Creator
+    /// docs, TextChatCommand and Enum.TextChatCommandMatchMode).
+    #[test]
+    fn commands_match_by_their_mode_and_may_deliver_the_message() {
+        let mut doc = Document::new_place();
+        doc.ensure_services();
+        let root = doc.dom.root_ref();
+        let players = doc.find_child(root, "Players").unwrap();
+        doc.dom.insert(
+            players,
+            rbx_dom_weak::InstanceBuilder::new("Player").with_name("P").with_property("UserId", Variant::Int64(9)),
+        );
+        let rt = Runtime::new().expect("runtime");
+        rt.enter(World::new(doc, RunMode::Play));
+        rt.bind_globals().expect("globals");
+        step(&rt.lua).expect("step");
+        rt.lua
+            .load(
+                r#"
+                task.spawn(function()
+                local T = game:GetService("TextChatService")
+                local general = T.TextChannels.RBXGeneral
+                local heard = {}
+                general:AddUserAsync(9)
+                local function command(name, alias, mode, deliver)
+                    local c = Instance.new("TextChatCommand")
+                    assert(c.MatchMode == Enum.TextChatCommandMatchMode.StartsWith and c.DeliverMessage == false, "defaults")
+                    c.Name, c.PrimaryAlias, c.MatchMode, c.DeliverMessage = name, alias, mode, deliver
+                    c.Triggered:Connect(function(_, text) table.insert(heard, name .. ":" .. text) end)
+                    c.Parent = T
+                    return c
+                end
+                local M = Enum.TextChatCommandMatchMode
+                command("start", "/wave", M.StartsWith, false)
+                command("exact", "Bye", M.Exact, true)
+                command("word", "Wave", M.WholeWord, true)
+                command("short", "x", M.Exact, true)
+                local function says(text, kind, want, reaches)
+                    table.clear(heard)
+                    local to = __rs_pc_server_receive(game.Players.P, general, kind, text, text, "", "id")
+                    task.wait()
+                    local got = table.concat(heard, " | ")
+                    assert(got == want, `{text}: {got}, not {want}`)
+                    assert((#to > 0) == reaches, `{text}: reaches {#to}`)
+                end
+                task.spawn(function()
+                    says("/wave hi", "cmd", "start:/wave hi", false)
+                    says("/waves", "msg", "", true)
+                    says("Hello wave!", "msg", "word:Wave", true)
+                    says("waves", "msg", "", true)
+                    says("bye", "msg", "exact:Bye", true)
+                    says("bye all", "msg", "", true)
+                    says("x", "msg", "", true)
+                    done = true
+                end)
+                end)
+                "#,
+            )
+            .exec()
+            .expect("commands");
+        for _ in 0..12 {
+            rt.step(1.0 / 60.0);
+        }
+        rt.lua.load("assert(done, 'every message was tried')").exec().unwrap_or_else(|e| panic!("{e} {:?}", rt.world_mut().unwrap().output));
     }
 
     /// A player's message comes with the default PrefixText the Roblox

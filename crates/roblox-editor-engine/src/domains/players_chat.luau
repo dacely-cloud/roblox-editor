@@ -1038,20 +1038,50 @@ local function bubble_adornee(player)
 	return char:FindFirstChild(name) or char:FindFirstChild("Head") or char.PrimaryPart
 end
 
-local function find_matching_commands(text)
-	local word = text:match("^(%S+)")
-	if not word then return {} end
-	local lw = word:lower()
-	local matched = {}
+-- Whether `text` (lower case) calls `alias` (Enum.TextChatCommandMatchMode's
+-- pages; without regard to case).
+local function alias_called(text, alias, mode)
+	alias = alias:lower()
+	if alias == "" then return false end
+	if mode == Enum.TextChatCommandMatchMode.StartsWith then
+		return text:sub(1, #alias) == alias and text:sub(#alias + 1, #alias + 1):find("^%S") == nil
+	end
+	if #alias < 2 then return false end
+	if mode == Enum.TextChatCommandMatchMode.Exact then return text == alias end
+	local from = 1
+	while true do
+		local a, b = text:find(alias, from, true)
+		if not a then return false end
+		if (a == 1 or text:find("^%s", a - 1)) and (b == #text or text:find("^[%s%p]", b + 1)) then return true end
+		from = a + 1
+	end
+end
+
+-- The commands a message calls, each with what its Triggered hears, and
+-- whether the message ends there: commands without DeliverMessage take it
+-- alone, else it goes on as a message.
+local function commands_called(text)
+	local lower, sinking, delivering = text:lower(), {}, {}
 	for _, cmd in svc.TextChatService:GetDescendants() do
 		if cmd:IsA("TextChatCommand") and cmd.Enabled then
-			local a, b = cmd.PrimaryAlias, cmd.SecondaryAlias
-			if (a ~= "" and lw == a:lower()) or (b ~= "" and lw == b:lower()) then
-				table.insert(matched, cmd)
+			for _, alias in { cmd.PrimaryAlias, cmd.SecondaryAlias } do
+				if alias_called(lower, alias, cmd.MatchMode) then
+					if cmd.DeliverMessage then
+						table.insert(delivering, { cmd, alias })
+					else
+						table.insert(sinking, { cmd, text })
+					end
+					break
+				end
 			end
 		end
 	end
-	return matched
+	if #sinking > 0 then return sinking, true end
+	return delivering, false
+end
+
+local function trigger(called, src)
+	for _, c in called do R.fire(c[1], "Triggered", src, c[2]) end
 end
 
 local function sys_notice(msg)
@@ -1247,13 +1277,11 @@ M.SendAsync = function(self, text, metadata)
 		PrefixText = prefix_for(self, lp),
 	})
 
-	-- Check TextChatCommands first (commands fire Triggered on client & server, don't broadcast as chat)
-	local cmds = find_matching_commands(raw)
-	if #cmds > 0 then
-		for _, cmd in cmds do
-			R.fire(cmd, "Triggered", src, raw)
-			run_builtin_command(cmd.Name, raw)
-		end
+	-- TextChatCommands first: their Triggered fires on this client and the server.
+	local called, sunk = commands_called(raw)
+	trigger(called, src)
+	if sunk then
+		for _, c in called do run_builtin_command(c[1].Name, raw) end
 		table.insert(__rs_pc_outbox, {
 			kind = "cmd",
 			channel = self,
@@ -1495,9 +1523,7 @@ function __rs_pc_server_receive(player, channel, kind, text, raw_text, metadata,
 
 	if kind == "cmd" then
 		R.fire(player, "Chatted", raw_text, nil)
-		for _, cmd in find_matching_commands(raw_text) do
-			R.fire(cmd, "Triggered", src, raw_text)
-		end
+		trigger(commands_called(raw_text), src)
 		return {}
 	end
 
@@ -1511,6 +1537,7 @@ function __rs_pc_server_receive(player, channel, kind, text, raw_text, metadata,
 		end
 	end
 	R.fire(player, "Chatted", raw_text, recipient)
+	trigger(commands_called(raw_text), src)
 
 	if src == nil or not src.CanSend or utf8_count(raw_text) > 200 then return {} end
 	if floods(player) then return { player.UserId }, "flood" end
