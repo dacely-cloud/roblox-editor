@@ -605,6 +605,9 @@ Closed with it:
   game; for a networked client when it says so).
 - **Color3:GetLuminance / GetContrastRatio / GetContrastingColor** answer
   always (released 2026-11-03).
+- **RaycastParams.Margin / SizeGradient** in every cast, against parts,
+  collision pieces and terrain. The text of the size error of a ray's margin
+  is an estimate (the Shapecast one).
 
 What 0.750 changes against the 0.747 REE captures (not gaps: the dump is
 what users run): WrapLayer.RotateScaleDeformationMap /

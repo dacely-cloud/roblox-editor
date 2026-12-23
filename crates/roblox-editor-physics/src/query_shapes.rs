@@ -49,7 +49,7 @@ pub fn kind_of(d: &Document, r: rbx_dom_weak::types::Ref, class: &str) -> u8 {
 }
 
 #[inline]
-fn clean_zero_v3(v: Vec3) -> Vec3 {
+pub(crate) fn clean_zero_v3(v: Vec3) -> Vec3 {
     Vec3::new(
         if v.x.abs() < 1e-6 { 0.0 } else { v.x },
         if v.y.abs() < 1e-6 { 0.0 } else { v.y },
@@ -454,17 +454,17 @@ pub fn ray_part(xf: &Xform, size: Vec3, kind: u8, o: Vec3, dir: Vec3) -> Option<
     Some((t, clean_zero_v3(xf.rot * n)))
 }
 
-fn rv(v: Vec3) -> rp::Vector {
+pub(crate) fn rv(v: Vec3) -> rp::Vector {
     rp::Vector::new(v.x, v.y, v.z)
 }
 
-fn gv(v: rp::Vector) -> Vec3 {
+pub(crate) fn gv(v: rp::Vector) -> Vec3 {
     Vec3::new(v.x, v.y, v.z)
 }
 
 /// The parry shape of a part and its turn inside the part (cylinders: parry's
 /// run along Y, Roblox's along X).
-fn parry_shape(kind: u8, size: Vec3) -> (rp::SharedShape, Mat3) {
+pub(crate) fn parry_shape(kind: u8, size: Vec3) -> (rp::SharedShape, Mat3) {
     let h = (size * 0.5).max(Vec3::splat(1e-4));
     let hull = |kind: u8| -> Option<rp::SharedShape> {
         let c: &[[f32; 3]] = if kind == WEDGE {
@@ -502,7 +502,7 @@ fn parry_shape(kind: u8, size: Vec3) -> (rp::SharedShape, Mat3) {
     }
 }
 
-fn parry_pose(xf: &Xform, off: Mat3) -> rp::Pose {
+pub(crate) fn parry_pose(xf: &Xform, off: Mat3) -> rp::Pose {
     let q = Quat::from_mat3(&(xf.rot * off)).normalize();
     rp::Pose::from_parts(rv(xf.pos), rp::Rotation::from_xyzw(q.x, q.y, q.z, q.w))
 }
@@ -1081,6 +1081,47 @@ pub fn sweep_triangles(
             // its centre), as Studio reports it.
             let cn = gv(hit.normal1).normalize_or_zero();
             best = Some((*i, hit.time_of_impact, gv(hit.witness1), if cn == Vec3::ZERO { n } else { cn }));
+        }
+    }
+    Ok(best)
+}
+
+/// `sweep_part` for a cast with a margin or a size gradient.
+pub fn sweep_part_skin(sweep: &crate::query_skin::Sweep, part: &Xform, size: Vec3, kind: u8, within: f32) -> Option<(f32, Vec3, Vec3)> {
+    let (shape, turn) = parry_shape(if kind == TRUSS { BOX } else { kind }, size);
+    sweep.hit(part, turn, shape.as_support_map()?, within).ok().flatten()
+}
+
+/// `sweep_pieces` for a cast with a margin or a size gradient.
+pub fn sweep_pieces_skin(sweep: &crate::query_skin::Sweep, part: &Xform, pieces: &[rp::SharedShape], within: f32) -> Option<(f32, Vec3, Vec3)> {
+    let mut best: Option<(f32, Vec3, Vec3)> = None;
+    for s in pieces {
+        let Some(map) = s.as_support_map() else { continue };
+        if let Ok(Some(hit)) = sweep.hit(part, Mat3::IDENTITY, map, best.map_or(within, |b| b.0)) {
+            best = Some(hit);
+        }
+    }
+    best
+}
+
+/// `sweep_triangles` for a cast with a margin or a size gradient.
+#[allow(clippy::result_unit_err, clippy::type_complexity)]
+pub fn sweep_triangles_skin(
+    sweep: &crate::query_skin::Sweep,
+    dir: Vec3,
+    len: f32,
+    tris: &[(usize, [Vec3; 3])],
+) -> Result<Option<(usize, f32, Vec3, Vec3)>, ()> {
+    let mut best: Option<(usize, f32, Vec3, Vec3)> = None;
+    for (i, t) in tris {
+        let n = (t[1] - t[0]).cross(t[2] - t[0]).normalize_or_zero();
+        if n == Vec3::ZERO || n.dot(dir) > 1e-6 {
+            continue;
+        }
+        let tri = parry::shape::Triangle::new(rv(Vec3::ZERO), rv(t[1] - t[0]), rv(t[2] - t[0]));
+        let at = Xform { pos: t[0], rot: Mat3::IDENTITY };
+        if let Some((d, p, cn)) = sweep.hit(&at, Mat3::IDENTITY, &tri, best.map_or(len, |b| b.1))? {
+            best = Some((*i, d, p, cn));
         }
     }
     Ok(best)

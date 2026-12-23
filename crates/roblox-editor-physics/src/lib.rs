@@ -16,6 +16,7 @@ pub mod ik;
 pub mod physics;
 pub mod physics_mesh;
 pub mod query_shapes;
+pub mod query_skin;
 pub mod solver;
 pub mod solver_ticks;
 pub mod throttle;

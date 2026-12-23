@@ -3103,6 +3103,8 @@ struct Filter {
     /// RaycastParams.IgnoreWater (and the legacy ignoreWater argument):
     /// rays and shapecasts pass through water terrain.
     ignore_water: bool,
+    /// RaycastParams `Margin` and `SizeGradient`.
+    skin: roblox_editor_physics::query_skin::Skin,
 }
 
 impl Filter {
@@ -3118,6 +3120,7 @@ impl Filter {
             max_parts: usize::MAX,
             skip_groups: None,
             ignore_water: false,
+            skin: Default::default(),
         }
     }
 
@@ -3248,6 +3251,7 @@ fn params_filter_from_table(data: &Table) -> (Filter, Option<String>) {
             max_parts,
             skip_groups: None,
             ignore_water,
+            skin: params_skin(raw),
         },
         group_owned,
     )
@@ -3357,7 +3361,14 @@ fn params_filter_of(q: &crate::ltypes::QueryParams) -> Filter {
         max_parts: if q.max_parts > 0 { q.max_parts as usize } else { usize::MAX },
         skip_groups: None,
         ignore_water: q.ignore_water,
+        skin: Default::default(),
     }
+}
+
+/// RaycastParams `Margin` and `SizeGradient`, as `field` reads them.
+fn params_skin(field: impl Fn(&str) -> Value) -> roblox_editor_physics::query_skin::Skin {
+    let read = |k: &str| num(&field(k)).unwrap_or(0.0) as f32;
+    roblox_editor_physics::query_skin::Skin { margin: read("Margin"), gradient: read("SizeGradient") }
 }
 
 fn params_filter(v: &Value) -> Filter {
@@ -3433,6 +3444,7 @@ fn params_filter_with(v: &Value, list: FilterRefs) -> Filter {
         max_parts,
         skip_groups: None,
         ignore_water,
+        skin: params_skin(|k| ud_value(v, k)),
     }
 }
 
@@ -3459,6 +3471,46 @@ fn cast_in(
     cast_swept_in(lua, root, origin, dir, filter, Vec3::ZERO, None)
 }
 
+/// A Raycast with a `Margin`: a sphere cast of that radius (Roblox docs).
+fn margin_ray(lua: &Lua, root: Ref, origin: Vec3, dir: Vec3, filter: &Filter) -> mlua::Result<Option<(Ref, Vec3, Vec3, f32)>> {
+    if dir.length() > mech::SHAPECAST_MAX_DISTANCE {
+        return Err(rt_err(format!(
+            "Attempt to shapecast with distance {:.6}. The maximum distance is {}.",
+            dir.length(),
+            mech::SHAPECAST_MAX_DISTANCE as i32
+        )));
+    }
+    let kind = roblox_editor_physics::query_shapes::BALL;
+    let grow = skin_grow(kind, Vec3::ZERO, Vec3::ZERO, filter.skin)?;
+    let probe = Probe { kind, size: Vec3::ZERO, rot: glam::Mat3::IDENTITY, skin: filter.skin };
+    cast_swept_in(lua, root, origin, dir, filter, grow, Some(probe))
+}
+
+/// The half extents that hold a swept shape with a margin or a size
+/// gradient all along its cast. The size limit counts the margin in.
+fn skin_grow(kind: u8, size: Vec3, grow: Vec3, skin: roblox_editor_physics::query_skin::Skin) -> mlua::Result<Vec3> {
+    let side = size.max_element() + skin.margin * 2.0;
+    if side > mech::SHAPECAST_MAX_SIZE {
+        return Err(rt_err(format!(
+            "Attempt to shapecast with side length {side:.6}. The maximum side length is {:.6}.",
+            mech::SHAPECAST_MAX_SIZE
+        )));
+    }
+    let most = 1.0 + skin.gradient.max(0.0);
+    let margin = Vec3::splat(skin.margin);
+    Ok(if kind == roblox_editor_physics::query_shapes::BALL { (grow + margin) * most } else { grow * most + margin })
+}
+
+/// A swept shape: its query_shapes kind, size and turn, and the margin and
+/// size gradient of the cast (`RaycastParams`).
+#[derive(Clone, Copy)]
+struct Probe {
+    kind: u8,
+    size: Vec3,
+    rot: glam::Mat3,
+    skin: roblox_editor_physics::query_skin::Skin,
+}
+
 /// A ray, or with `grow` > 0 a swept shape: each part's box grown by the
 /// shape's half extents (a sphere's radius, a block's world half extents),
 /// so the centre's ray against it is the sweep (Spherecast / Blockcast /
@@ -3473,7 +3525,7 @@ fn cast_swept_in(
     dir: Vec3,
     filter: &Filter,
     grow: Vec3,
-    probe: Option<(u8, Vec3, glam::Mat3)>,
+    probe: Option<Probe>,
 ) -> mlua::Result<Option<(Ref, Vec3, Vec3, f32)>> {
     let hit = cast_swept_once(lua, root, origin, dir, filter, grow, probe)?;
     match hit {
@@ -3539,7 +3591,7 @@ fn cast_swept_once(
     dir: Vec3,
     filter: &Filter,
     grow: Vec3,
-    probe: Option<(u8, Vec3, glam::Mat3)>,
+    probe: Option<Probe>,
 ) -> mlua::Result<Option<(Ref, Vec3, Vec3, f32)>> {
     if !(origin.is_finite() && dir.is_finite() && grow.is_finite()) {
         return Ok(None);
@@ -3561,6 +3613,10 @@ fn cast_swept_once(
     // (distance, part, the hit's world normal when not a box face, the
     // touching point when not on the ray)
     type Best = Option<(f32, QPart, Option<Vec3>, Option<Vec3>)>;
+    let sweep = probe.filter(|p| !p.skin.is_none()).map(|p| {
+        let start = roblox_editor_core::math::Xform { pos: origin, rot: p.rot };
+        roblox_editor_physics::query_skin::Sweep::new(&start, p.size, p.kind, ray.dir, len, p.skin)
+    });
     let mut best: Best = None;
     let test = |p: &QPart, d: &Document, best: &mut Best| {
         if !filter.can_hit_part(p) {
@@ -3587,11 +3643,15 @@ fn cast_swept_once(
             }
             let scale = roblox_editor_physics::physics_mesh::scale(p.initial, p.size);
             if swept {
-                let Some((kind, size, rot)) = probe else { return };
+                let Some(Probe { kind, size, rot, .. }) = probe else { return };
                 let Some(shapes) = roblox_editor_physics::physics_mesh::shapes(p.cvx, scale, p.size) else { return };
                 let start = roblox_editor_core::math::Xform { pos: ray.origin, rot };
-                let Some((t, at, n)) =
-                    roblox_editor_physics::query_shapes::sweep_pieces(
+                let hit = match &sweep {
+                    Some(sweep) => {
+                        let within = best.as_ref().map_or(f32::MAX, |b| b.0);
+                        roblox_editor_physics::query_shapes::sweep_pieces_skin(sweep, &p.xf, &shapes, within)
+                    }
+                    None => roblox_editor_physics::query_shapes::sweep_pieces(
                         &start,
                         size,
                         kind,
@@ -3599,8 +3659,9 @@ fn cast_swept_once(
                         len,
                         &p.xf,
                         &shapes,
-                    )
-                else {
+                    ),
+                };
+                let Some((t, at, n)) = hit else {
                     return;
                 };
                 normal = Some(n);
@@ -3621,17 +3682,25 @@ fn cast_swept_once(
                 return;
             };
             match probe {
-                Some((kind, size, rot)) => {
+                Some(Probe { kind, size, rot, .. }) => {
                     if best.is_some_and(|(bt, ..)| t >= bt) || filtered(p.r) {
                         return;
                     }
                     let start = roblox_editor_core::math::Xform { pos: ray.origin, rot };
-                    let Some((t, mut at, n)) = roblox_editor_physics::query_shapes::sweep_part(
-                        &start, size, kind, ray.dir, len, &p.xf, p.size, p.shape,
-                    ) else {
+                    let hit = match &sweep {
+                        Some(sweep) => {
+                            let within = best.as_ref().map_or(f32::MAX, |b| b.0);
+                            roblox_editor_physics::query_shapes::sweep_part_skin(sweep, &p.xf, p.size, p.shape, within)
+                        }
+                        None => roblox_editor_physics::query_shapes::sweep_part(
+                            &start, size, kind, ray.dir, len, &p.xf, p.size, p.shape,
+                        ),
+                    };
+                    let Some((t, mut at, n)) = hit else {
                         return;
                     };
-                    if kind == roblox_editor_physics::query_shapes::BOX
+                    if sweep.is_none()
+                        && kind == roblox_editor_physics::query_shapes::BOX
                         && matches!(p.shape, roblox_editor_physics::query_shapes::BOX | roblox_editor_physics::query_shapes::TRUSS)
                         && !p.mesh
                     {
@@ -4742,14 +4811,14 @@ fn raycast_cached_terrain(
 }
 
 /// Terrain against a swept shape (Spherecast / Blockcast / Shapecast):
-/// `probe` is the query_shapes kind, size and turn, starting at `origin`,
+/// `probe` starts at `origin`,
 /// with world half extents `ext`, moving along unit `dir` for `len`. The
 /// same surfaces as `terrain_hit`; a shape that starts touching terrain
 /// doesn't hit it (Studio). Returns (terrain, touching point, normal,
 /// distance, material).
 fn terrain_sweep(
     lua: &Lua,
-    probe: (u8, Vec3, glam::Mat3),
+    probe: Probe,
     origin: Vec3,
     ext: Vec3,
     dir: Vec3,
@@ -4766,7 +4835,9 @@ fn terrain_sweep(
     if plo.cmpgt(hi).any() || phi.cmplt(lo).any() {
         return Ok(None);
     }
-    let start = roblox_editor_core::math::Xform { pos: origin, rot: probe.2 };
+    let start = roblox_editor_core::math::Xform { pos: origin, rot: probe.rot };
+    let sweep = (!probe.skin.is_none())
+        .then(|| roblox_editor_physics::query_skin::Sweep::new(&start, probe.size, probe.kind, dir, len, probe.skin));
     let chunk = VOXEL * 32.0;
     let step = chunk * 0.5;
     let mut seen: HashSet<[i32; 3]> = HashSet::new();
@@ -4812,7 +4883,10 @@ fn terrain_sweep(
                 }
             }
         }
-        let hit = roblox_editor_physics::query_shapes::sweep_triangles(&start, probe.1, probe.0, dir, len, &cand);
+        let hit = match &sweep {
+            Some(sweep) => roblox_editor_physics::query_shapes::sweep_triangles_skin(sweep, dir, len, &cand),
+            None => roblox_editor_physics::query_shapes::sweep_triangles(&start, probe.size, probe.kind, dir, len, &cand),
+        };
         match hit {
             Err(()) => return Ok(None),
             Ok(Some((i, d, at, n))) if best.is_none_or(|(bt, ..)| d < bt) => {
@@ -10705,7 +10779,12 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                 Some(ref p) => params_filter_groups(lua, p),
                 None => default_params_filter(lua),
             };
-            match cast_in(lua, this, origin, dir, &filter)? {
+            let hit = if filter.skin.margin > 0.0 {
+                margin_ray(lua, this, origin, dir, &filter)?
+            } else {
+                cast_in(lua, this, origin, dir, &filter)?
+            };
+            match hit {
                 Some(hit) => one(raycast_result(lua, hit)?),
                 None => one(Value::Nil),
             }
@@ -10810,7 +10889,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                 // NaN direction is not an error in Roblox; it returns nil.
                 Ok(!dir.is_nan())
             };
-            let probe: Option<(u8, Vec3, glam::Mat3)>;
+            let probe: (u8, Vec3, glam::Mat3);
             let (origin, grow, dir, params, skip_cast, self_part) = match name {
                 "Spherecast" => {
                     let params = cast_opt_raycast_params(lua, &arg(args, 4))?;
@@ -10835,7 +10914,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                     if !o.is_finite() {
                         return Err(rt_err("Invalid position. Must contain finite values."));
                     }
-                    probe = Some((roblox_editor_physics::query_shapes::BALL, Vec3::splat(r + r), glam::Mat3::IDENTITY));
+                    probe = (roblox_editor_physics::query_shapes::BALL, Vec3::splat(r + r), glam::Mat3::IDENTITY);
                     (o, Vec3::splat(r), dir, params, !dir_ok, None)
                 }
                 "Blockcast" => {
@@ -10870,7 +10949,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                     let pos_side = side.max(Vec3::ZERO);
                     let h = pos_side * 0.5;
                     let ext = r.x_axis.abs() * h.x + r.y_axis.abs() * h.y + r.z_axis.abs() * h.z;
-                    probe = Some((roblox_editor_physics::query_shapes::BOX, pos_side, r));
+                    probe = (roblox_editor_physics::query_shapes::BOX, pos_side, r);
                     (pos, ext, dir, params, !dir_ok, None)
                 }
                 _ => {
@@ -10927,7 +11006,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                         let w = world(lua)?;
                         roblox_editor_physics::query_shapes::kind_of(w.d(), p, &class)
                     };
-                    probe = Some((kind, size, xf.rot));
+                    probe = (kind, size, xf.rot);
                     let ball = kind == roblox_editor_physics::query_shapes::BALL;
                     let ext = if ball {
                         Vec3::splat(size.min_element() * 0.5)
@@ -10951,7 +11030,11 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                     filter.list.insert(p);
                 }
             }
-            match cast_swept_in(lua, this, origin, dir, &filter, grow, probe)? {
+            let (kind, size, rot) = probe;
+            let skin = filter.skin;
+            let grow = if skin.is_none() { grow } else { skin_grow(kind, size, grow, skin)? };
+            let probe = Probe { kind, size, rot, skin };
+            match cast_swept_in(lua, this, origin, dir, &filter, grow, Some(probe))? {
                 Some(hit) => one(raycast_result(lua, hit)?),
                 None => one(Value::Nil),
             }
@@ -14066,6 +14149,57 @@ mod tests {
             print(table.concat(s, " "))
         "#);
         assert!(out.iter().any(|l| l.starts_with("Floor Floor Floor Floor Block Block Block Block  ")), "{out:?}");
+    }
+
+    /// RaycastParams.Margin widens every cast (a ray becomes a sphere) and
+    /// SizeGradient scales the shape on its way, a sphere's margin with it
+    /// (Roblox docs); parts, collision pieces and terrain alike.
+    #[test]
+    fn casts_keep_their_margin_and_size_gradient() {
+        let (out, _) = run(r#"
+            local floor = Instance.new("Part") floor.Anchored = true floor.Size = Vector3.new(6, 2, 6)
+            floor.Position = Vector3.new(800, 0, 0) floor.Parent = workspace
+            workspace.Terrain:FillBlock(CFrame.new(0, -10, 0), Vector3.new(64, 20, 64), Enum.Material.Brick)
+            task.wait() task.wait()
+            local ball = Instance.new("Part") ball.Shape = Enum.PartType.Ball ball.Size = Vector3.one ball.Anchored = true
+            local down = Vector3.new(0, -30, 0)
+            local function row(name, at, margin, gradient)
+                local p = RaycastParams.new() p.Margin = margin p.SizeGradient = gradient
+                local cells = {}
+                for _, hit in {
+                    workspace:Raycast(at, down, p) or false,
+                    workspace:Spherecast(at, 0.5, down, p) or false,
+                    workspace:Blockcast(CFrame.new(at), Vector3.one, down, p) or false,
+                    workspace:Shapecast(ball, down, p, CFrame.new(at)) or false,
+                } do
+                    table.insert(cells, if hit then string.format("%.2f", hit.Distance) else "-")
+                end
+                print(name, table.concat(cells, " "), "end")
+            end
+            local over, ground = Vector3.new(800, 20, 0), Vector3.new(0.3, 20, 0.7)
+            for _, at in { over, ground } do
+                row("plain", at, 0, 0)
+                row("margin", at, 0.5, 0)
+                row("grow", at, 0, 1)
+                row("both", at, 0.5, 1)
+            end
+            row("beside", Vector3.new(803.8, 20, 0), 0, 0)
+            row("beside+1", Vector3.new(803.8, 20, 0), 1, 0)
+            local p = RaycastParams.new() p.Margin = 300
+            print("limit", pcall(workspace.Raycast, workspace, over, down, p))
+        "#);
+        for (row, want) in [
+            ("plain", "19.00 18.50 18.50 18.50"),
+            ("margin", "18.50 18.00 18.00 18.00"),
+            ("grow", "19.00 18.20 18.20 18.20"),
+            ("both", "18.20 17.42 17.70 17.42"),
+        ] {
+            let line = format!("{row} {want} end");
+            assert_eq!(out.iter().filter(|l| l.starts_with(&line)).count(), 2, "{line}: {out:?}");
+        }
+        assert!(out.iter().any(|l| l.starts_with("beside - - - - end")), "{out:?}");
+        assert!(out.iter().any(|l| l.starts_with("beside+1 18.40 ") && !l.contains(" - ")), "{out:?}");
+        assert!(out.iter().any(|l| l.starts_with("limit false Attempt to shapecast with side length 600")), "{out:?}");
     }
 
     /// A part far out saturates its cell indices; the width must not wrap
