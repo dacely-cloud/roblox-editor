@@ -187,42 +187,52 @@ function forwardInput(canvas, typing, send, signal) {
   });
 
   // The first finger also acts as the mouse for as long as it stays down.
-  function mainTouch(event) {
-    const all = [...event.touches, ...event.changedTouches];
-    if (!all.some(touch => touch.identifier === primary)) primary = all[0]?.identifier ?? null;
-    return all.find(touch => touch.identifier === primary);
-  }
+  const mainTouch = list => Array.from(list).find(touch => touch.identifier === primary);
   function sendTouches(event, phase) {
-    for (const touch of event.changedTouches) send('touch', touch.identifier, phase, ...place(touch), touch.force);
+    for (const touch of event.changedTouches) {
+      if (touches.has(touch.identifier)) send('touch', touch.identifier, phase, ...place(touch), touch.force);
+    }
+  }
+  function lift(event, phase) {
+    const main = mainTouch(event.changedTouches);
+    if (main) {
+      const [x, y] = place(main);
+      // A cancelled touch is no click: move farther than a click may, then let go.
+      if (phase === 3) send('pointer_moved', x, y - 20, modifiers);
+      send('pointer_button', x, phase === 3 ? y - 20 : y, 0, false, modifiers);
+      send('pointer_gone');
+      primary = null;
+    }
+    sendTouches(event, phase);
+    for (const touch of event.changedTouches) touches.delete(touch.identifier);
   }
   listen(canvas, 'touchstart', event => {
     for (const touch of event.changedTouches) touches.add(touch.identifier);
-    const main = mainTouch(event);
-    if (main) send('pointer_button', ...place(main), 0, true, modifiers);
+    // (a browser can lose the end of a touch, so look which fingers are down)
+    if (!mainTouch(event.touches) || mainTouch(event.changedTouches)) {
+      const [first] = event.changedTouches;
+      primary = first.identifier;
+      send('pointer_button', ...place(first), 0, true, modifiers);
+    }
     sendTouches(event, 0);
     take(event);
   });
   listen(document, 'touchmove', event => {
-    const main = mainTouch(event);
-    if (!main || !wanted(main)) return;
-    send('pointer_moved', ...place(main), modifiers);
+    if (!touches.size) return;
+    const main = mainTouch(event.changedTouches);
+    if (main) send('pointer_moved', ...place(main), modifiers);
     sendTouches(event, 1);
     take(event);
   });
   listen(document, 'touchend', event => {
-    const main = mainTouch(event);
-    if (main && wanted(main)) {
-      send('pointer_button', ...place(main), 0, false, modifiers);
-      send('pointer_gone');
-      sendTouches(event, 2);
-      typing.tapped();
-      take(event);
-    }
-    for (const touch of event.changedTouches) touches.delete(touch.identifier);
+    if (!touches.size) return;
+    lift(event, 2);
+    typing.tapped();
+    take(event);
   });
-  listen(canvas, 'touchcancel', event => {
-    sendTouches(event, 3);
-    for (const touch of event.changedTouches) touches.delete(touch.identifier);
+  listen(document, 'touchcancel', event => {
+    if (!touches.size) return;
+    lift(event, 3);
     take(event);
   });
   canvas.focus({preventScroll: true});
