@@ -11037,6 +11037,29 @@ mod client_start_order_tests {
         );
     }
 
+    /// `@rbx/PlayerModule` is the player's own PlayerModule in a place that
+    /// uses the Input Action System player scripts (release notes 735).
+    #[test]
+    fn the_rbx_library_player_module_is_the_players_own() {
+        let mut game = Game::new(None);
+        let ws = game.doc.workspace().unwrap();
+        game.doc.dom.get_by_ref_mut(ws).unwrap().properties.insert(
+            rbx_dom_weak::ustr("PlayerScriptsUseInputActionSystem"),
+            rbx_dom_weak::types::Variant::Enum(rbx_dom_weak::types::Enum::from_u32(2)),
+        );
+        game.start_play_joined();
+        tick(&mut game, 60);
+        let out = client_string(&mut game, r#"
+            task.spawn(function()
+                local ok, module = pcall(function() return require("@rbx/PlayerModule") end)
+                local own = game.Players.LocalPlayer.PlayerScripts:FindFirstChild("PlayerModule")
+                    or game:GetService("StarterPlayer").PlayerModule
+                _G.out = tostring(ok) .. " " .. type(module) .. " " .. tostring(module == require(own))
+            end)
+        "#);
+        assert_eq!(out, "true table true");
+    }
+
     /// A place whose client script holds damaged bytecode as its Source (a
     /// game's compiled LocalScript stored as text through a lossy UTF-8
     /// conversion) plays on: that script fails to load with an error in

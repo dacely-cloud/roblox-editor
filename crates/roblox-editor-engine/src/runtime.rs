@@ -12064,8 +12064,15 @@ local function require_path(path, ctx)
             local first = rest:match("^([^/\\]+)") or rest
             local pl = game:FindFirstChild("PlatformLibraries") or game:FindService("PlatformLibraries")
             local rbx = pl and pl:FindFirstChild("rbx")
+            local me = game:GetService("Players").LocalPlayer
+            local scripts = me and me:FindFirstChildOfClass("PlayerScripts")
+            if scripts and not scripts:FindFirstChild(first) then scripts = game:GetService("StarterPlayer") end
             if rbx and rbx:FindFirstChild(first) then
                 node = rbx
+            -- (release notes 735: with PlayerScriptsUseInputActionSystem)
+            elseif first == "PlayerModule" and scripts and scripts:FindFirstChild(first)
+                and __rs_input_action_scripts() then
+                node = scripts
             else
                 error("Unsupported rbx library '" .. first .. "'", 0)
             end
@@ -14373,6 +14380,8 @@ impl Runtime {
             }
         })?;
         lua.globals().set("__rs_resolve_alias", rs_resolve_alias)?;
+        let input_action_scripts = lua.create_function(|lua, ()| Ok(roblox_editor_core::default_scripts::input_action_system_on(world(lua)?.d())))?;
+        lua.globals().set("__rs_input_action_scripts", input_action_scripts)?;
         // print and warn convert their arguments through a C function
         // carrying their own name, so a __tostring sees them one level up
         // (REE engine_functions "levels print @ 390 __tostring / [C] -1 print").
