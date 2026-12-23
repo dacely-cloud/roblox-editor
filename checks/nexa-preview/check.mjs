@@ -46,9 +46,11 @@ const inFrame = process.env.PREVIEW_THREAD === 'frame';
 const kind = process.env.PREVIEW_ASSETS;
 const playback = ['sound', 'animation'].includes(kind);
 const discover = kind === 'discover' || kind === 'crowded' || playback;
-const snapshot = kind === '1';
+const hearing = kind === 'hearing';
+const snapshot = kind === '1' || hearing;
 const fixtureAssets = playback
   ? (await import('./playback-snapshot.mjs')).playback(kind)
+  : hearing ? await import('./hearing.mjs')
   : kind === 'crowded' ? (await import('./asset-snapshot.mjs')).crowdedScene()
   : await import('./asset-snapshot.mjs');
 const place = standalone ? (await import('./playback-snapshot.mjs')).clip : discover ? fixtureAssets.dynamicDocument : snapshot && !process.argv[2]
@@ -143,6 +145,10 @@ async function verify(browser, host, origin, layout, size) {
     await call('Page.addScriptToEvaluateOnNewDocument', {
       source: 'delete HTMLCanvasElement.prototype.transferControlToOffscreen;',
     });
+  }
+  if (hearing) {
+    await call('Page.enable');
+    await call('Page.addScriptToEvaluateOnNewDocument', {source: fixtureAssets.microphone});
   }
   if (mobile) {
     await call('Emulation.setTouchEmulationEnabled', {enabled: true, maxTouchPoints: 5});
@@ -408,6 +414,7 @@ async function verify(browser, host, origin, layout, size) {
   await command('play', 'playing');
   const apart = workers.some(({targetInfo}) => targetInfo.title === 'preview-simulation');
   assert.equal(apart, layout === 'apart' && !model, 'The scripts run on the wrong side');
+  if (hearing) return fixtureAssets.checkHearing({call, command, page: beside(), layout});
   if (mobile) {
     const {checkMobile} = await import('./mobile.mjs');
     return checkMobile(call, evaluate, command, screenshot, size, !!record);
@@ -697,6 +704,7 @@ async function checkLayout(layout, size) {
     // The headless software tests need no connection to an existing desktop.
     if (!hardware && process.platform === 'linux') delete env.DISPLAY;
     const flags = lossBackend === 'webgl2' ? ['--disable-webgpu'] : [];
+    if (hearing) flags.push('--autoplay-policy=document-user-activation-required');
     if (gpu === 'reject-software') {
       delete env.VK_DRIVER_FILES;
       delete env.VK_ICD_FILENAMES;

@@ -67,7 +67,7 @@ ordinary icon. The separate Studio ExplorerIconContent override remains open.
 
 [Standalone playback](../checks/parity/video-frame-audio.md) mixes decoded
 Opus audio with live volume, seek, pause and loop handling. Spatial gains
-are estimates. Windows and browser decoding and browser audio output remain open.
+are estimates. Windows and browser video decoding remain open.
 
 ## InputBinding.UIButton (buttons bound to input actions)
 

@@ -722,6 +722,39 @@ rest was measured in Studio's Play with the simulator.
 | Autoplay at Play start | sounds saved with Playing = true start once | the scripts' first-run `Play()` had already queued them: autoplay skips those (each started twice) |
 | An unavailable SoundId | a warning; the game goes on | one warning; the id isn't fetched again this session |
 
+### Acoustic simulation
+
+`SoundService.AcousticSimulationEnabled` (off by default), with the switches of
+each AudioEmitter, AudioListener and Sound (DevForum 4307121 and 5003368). Roblox
+publishes what it does but no numbers: every `ACOUSTIC_*` constant of `mech.rs`
+is an estimate, marked there. Code: `acoustics.rs` (the solver, no engine types),
+`domains/media_acoustics.rs` (who hears whom), `runtime_ext::sound_wall` (rays).
+
+| What | Documented | Here |
+|---|---|---|
+| Occlusion | thicker and denser parts muffle more; CanCollide and CanQuery don't matter, AudioCanCollide does | loss = dB(band) × log10(1 + 8 × studs × Density), bands below 400 Hz, to 4 kHz, above |
+| The part a sound is in | | does not muffle it |
+| Diffraction | a way around, searched on boxes whose size grows with distance | shortest way over free boxes, tightened; its length sets the distance loss, its turns the muffling, its last corner the side it is heard from |
+| Reverberation | rays scattered from listener and emitters; AcousticAbsorption takes it away | decay by Eyring's formula from the rays' free path, absorption and escapes; one room for each listener |
+| Characters | the default model does not block sound | its parts have AudioCanCollide = false |
+| Budget | | `ACOUSTIC_RAYS` rays a step for all sounds of a listener; the rest waits for the next |
+| GetAudibilityFor | leaves the simulation out | same; AudioAnalyzer hears it |
+| PlayLocalSound, PlayOnRemove | | not simulated |
+
+Without the simulation nothing muffles a Sound: distance and direction only.
+
+### The default AudioListener
+
+`SoundService.DefaultListenerLocation` makes the instances its Enum documents
+(listener, wire, AudioDeviceOutput; for Character an Attachment turned with the
+camera). `VolumetricAudio = Enabled`: a Sound or AudioEmitter in a part is heard
+from the part's nearest point (estimated; Roblox says "from the surface").
+ListenerType, ListenerCFrame and ListenerObject are what SetListener writes.
+
+`ROBLOX_EDITOR_AUDIO_RENDER=out.wav` with `--headless --audio --fixed-dt 60hz`
+writes what Play mixes, a tick of sound for each frame, for measurements on a
+busy machine.
+
 ### From Studio (Studio, round 12)
 
 | Member | Studio's code | Rule | roblox-editor |

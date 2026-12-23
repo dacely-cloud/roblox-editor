@@ -281,8 +281,7 @@ recordings and needs no CDN access. Do not add a generated tone here: a sound
 without a good recording stays silent.
 The browser plays the files through Web Audio. After a user gesture enables
 playback, Luau can read [PlaybackLoudness](https://create.roblox.com/docs/reference/engine/classes/Sound#PlaybackLoudness)
-from the same 16-bit PCM WAV data. This sample reader does not decode
-compressed audio formats.
+from the samples, which the browser decodes from any of these formats.
 
 ## Pictures of the stock controls
 
@@ -355,6 +354,12 @@ script that calls Play once before receiving the corresponding media. The
 test checks shoulder movement or the sound playback clock. IDs above 2⁵³
 must reach the host exactly once with every digit intact. These checks use
 a generated clip and PCM tone. They do not need an account.
+`PREVIEW_ASSETS=hearing` records what the page sends to the speakers while a
+place plays a WAV and an MP3 as Sounds, an Ogg through AudioPlayer, AudioEmitter
+and AudioListener, and one tone behind concrete with the acoustic simulation on.
+It checks their levels and sides, that nothing plays before the first click, and
+that Stop is silent. `node checks/nexa-audio/check.mjs` measures `web/audio.js`
+alone: effects, groups, muffling, ramps and the cost of 200 voices.
 
 On Linux, run `node checks/nexa-preview/native-playback.mjs` on a GPU display
 with xdotool, ImageMagick and a dedicated audio sink. It runs the sound, animation and crowded fixtures,
