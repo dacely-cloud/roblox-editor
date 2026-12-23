@@ -788,6 +788,7 @@ impl RobloxEditorApp {
         crate::addons::init(roblox_editor_addons::DiscoveryConfig::web());
         let harness = Harness {
             run: RunHarness::default(),
+            film_shot: None,
             selftest: None,
             ui_shots: None,
             open_roblox: None,
