@@ -1592,6 +1592,44 @@ pub fn wind_scale_at(y: f32) -> f32 {
     (y.max(7.68e-5) / 5.0).powf(0.20735).min(3.0)
 }
 
+/// Workspace.AirTurbulenceIntensity 1: how far the wind strays from GlobalWind
+/// on each axis (root mean square), as a share of its speed. The property's
+/// page gives the shape alone (linear in the wind's speed); an estimate, high
+/// turbulence near the ground as meteorology has it.
+pub const TURBULENCE_SHARE: f32 = 0.3;
+/// The same without any GlobalWind, in studs/s (an estimate), and how sharply
+/// it grows with the intensity ("exponentially"; an estimate).
+pub const TURBULENCE_CALM: f32 = 20.0;
+pub const TURBULENCE_CALM_GROWTH: f32 = 4.0;
+
+/// What turbulence adds to the wind at `pos` after `t` seconds: gusts that
+/// average out to nothing, alike for near points, the same on every run.
+pub fn turbulence_at(intensity: f32, wind: glam::Vec3, pos: glam::Vec3, t: f64) -> glam::Vec3 {
+    let a = if intensity.is_finite() { intensity.clamp(0.0, 1.0) } else { 0.0 };
+    if a == 0.0 {
+        return glam::Vec3::ZERO;
+    }
+    let speed = wind.length();
+    let strength = if speed > 1e-4 {
+        TURBULENCE_SHARE * a * speed
+    } else {
+        TURBULENCE_CALM * (TURBULENCE_CALM_GROWTH * a).exp_m1() / TURBULENCE_CALM_GROWTH.exp_m1()
+    };
+    // Per axis three waves: turns a second, turns a stud along x, y, z, phase.
+    const WAVES: [[[f64; 5]; 3]; 3] = [
+        [[0.31, 0.011, 0.007, 0.004, 0.13], [0.83, 0.005, 0.019, 0.023, 0.57], [1.97, 0.041, 0.013, 0.031, 0.91]],
+        [[0.37, 0.006, 0.012, 0.009, 0.71], [0.97, 0.021, 0.004, 0.017, 0.29], [2.23, 0.027, 0.037, 0.011, 0.43]],
+        [[0.29, 0.008, 0.005, 0.013, 0.37], [0.89, 0.018, 0.022, 0.006, 0.83], [2.09, 0.012, 0.033, 0.039, 0.07]],
+    ];
+    let p = pos.as_dvec3();
+    // (three sines of amplitude √(2/3): a root mean square of 1)
+    let axis = |waves: &[[f64; 5]; 3]| {
+        let sum: f64 = waves.iter().map(|w| ((w[0] * t + w[1] * p.x + w[2] * p.y + w[3] * p.z + w[4]) * std::f64::consts::TAU).sin()).sum();
+        (sum * (2.0f64 / 3.0).sqrt()) as f32
+    };
+    glam::Vec3::from_array(WAVES.each_ref().map(axis)) * strength
+}
+
 /// Altitude-dependent air density fitted to Studio's AtmosphereSensor.
 #[inline]
 pub fn air_density_at(base: f32, y: f32) -> f32 {
