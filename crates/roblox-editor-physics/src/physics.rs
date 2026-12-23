@@ -14150,26 +14150,9 @@ fn with_inline_pool<R>(f: impl FnOnce(Option<&rapier3d::rayon::ThreadPool>) -> R
 /// The pool for physics work worth spreading over the machine's threads.
 fn par_pool() -> Option<&'static rapier3d::rayon::ThreadPool> {
     #[cfg(target_arch = "wasm32")]
-    {
-        return None;
-    }
+    return None;
     #[cfg(not(target_arch = "wasm32"))]
-    {
-    static POOL: std::sync::OnceLock<Option<rapier3d::rayon::ThreadPool>> = std::sync::OnceLock::new();
-    POOL.get_or_init(|| {
-        let available = std::thread::available_parallelism().map_or(1, |n| n.get());
-        let threads = std::env::var("ROBLOX_EDITOR_PHYSICS_THREADS").ok()
-            .and_then(|value| value.parse::<usize>().ok())
-            .filter(|&count| count > 0)
-            .unwrap_or(4)
-            .min(available);
-        rapier3d::rayon::ThreadPoolBuilder::new()
-            .num_threads(threads)
-            .thread_name(|i| format!("physics-par-{i}"))
-            .build()
-            .ok()
-    }).as_ref()
-    }
+    roblox_editor_core::pool::shared()
 }
 
 /// One thread a world's frame steps on beside the gameplay thread when the

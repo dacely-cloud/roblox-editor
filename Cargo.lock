@@ -4578,6 +4578,7 @@ dependencies = [
  "log",
  "lz4_flex",
  "objc2-foundation 0.3.2",
+ "rayon",
  "rbx_binary",
  "rbx_dom_weak",
  "rbx_reflection",

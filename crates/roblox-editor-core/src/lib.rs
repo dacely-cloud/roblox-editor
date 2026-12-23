@@ -97,6 +97,7 @@ pub mod api;
 pub mod api_stubs;
 pub mod telemetry;
 pub mod math;
+pub mod pool;
 pub mod crt32;
 pub mod mech;
 pub mod mesh;

@@ -107,24 +107,13 @@ fn pose_rig(cd: &Document, st: &RigStatic, root: Ref, at: Xform, bufs: &mut Pose
 /// `mech::POSE_PARALLEL_MIN_RIGS` (fewer stay on the calling thread: waking
 /// workers costs more than a few rigs' poses). None on wasm32.
 fn pose_pool(rigs: usize) -> Option<&'static rapier3d::rayon::ThreadPool> {
-    if cfg!(target_arch = "wasm32") || rigs < roblox_editor_core::mech::POSE_PARALLEL_MIN_RIGS {
-        return None;
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = rigs;
+        None
     }
-    static POOL: std::sync::LazyLock<Option<rapier3d::rayon::ThreadPool>> = std::sync::LazyLock::new(|| {
-        // (ROBLOX_EDITOR_POSE_THREADS=1 poses on the calling thread, for comparison.)
-        let want = std::env::var("ROBLOX_EDITOR_POSE_THREADS").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&n| n > 0);
-        let threads = std::thread::available_parallelism()
-            .map_or(1, |n| n.get().min(want.unwrap_or(roblox_editor_core::mech::POSE_THREADS)));
-        if threads == 1 {
-            return None;
-        }
-        rapier3d::rayon::ThreadPoolBuilder::new()
-            .num_threads(threads)
-            .thread_name(|i| format!("roblox-editor-poses-{i}"))
-            .build()
-            .ok()
-    });
-    POOL.as_ref()
+    #[cfg(not(target_arch = "wasm32"))]
+    roblox_editor_core::pool::several().filter(|_| rigs >= roblox_editor_core::mech::POSE_PARALLEL_MIN_RIGS)
 }
 
 /// A rig's offset in the LOD's frame count (`lod_skips`), from its model,
@@ -2176,7 +2165,7 @@ mod tests {
     }
 
     /// Timing of 200 characters' poses with every limb's Transform changing
-    /// each frame (run with --ignored --nocapture; ROBLOX_EDITOR_POSE_THREADS=1
+    /// each frame (run with --ignored --nocapture; ROBLOX_EDITOR_PHYSICS_THREADS=1
     /// for the calling thread alone).
     #[test]
     #[ignore]

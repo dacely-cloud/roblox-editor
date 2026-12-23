@@ -2004,21 +2004,13 @@ impl Rig {
 /// Shared by native keyframe evaluation, NPC pose solving and its queries.
 /// Small groups stay on the caller to avoid waking workers for one avatar.
 pub fn character_pool(rigs: usize) -> Option<&'static rapier3d::rayon::ThreadPool> {
-    if cfg!(target_arch = "wasm32") || rigs < 32 {
-        return None;
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = rigs;
+        None
     }
-    static POOL: std::sync::OnceLock<Option<rapier3d::rayon::ThreadPool>> = std::sync::OnceLock::new();
-    POOL.get_or_init(|| {
-        let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
-        if threads == 1 {
-            return None;
-        }
-        rapier3d::rayon::ThreadPoolBuilder::new()
-            .num_threads(threads)
-            .thread_name(|i| format!("roblox-editor-character-{i}"))
-            .build()
-            .ok()
-    }).as_ref()
+    #[cfg(not(target_arch = "wasm32"))]
+    roblox_editor_core::pool::several().filter(|_| rigs >= 32)
 }
 
 /// Writes solved part CFrames into a document.
