@@ -1296,7 +1296,9 @@ local function sitOn(seat, name)
 	local touched = walkInto(seat)
 	if touched and sits() then return `Now sitting on {name}.` end
 	-- One that hangs or stands higher is touched from above.
-	if leapOnto(seat) and sits() then return `Now sitting on {name}.` end
+	-- It can take the character late, in the middle of that jump, so how it ends is what counts.
+	local over = leapOnto(seat)
+	if (over or touched) and sits() then return `Now sitting on {name}.` end
 	fail(if touched then `Touched {name}, but the character did not sit down.` else `Could not reach {name}.`)
 end
 
