@@ -482,6 +482,14 @@ pub const PLAYER_SCRIPTS_DEFAULT_IAS: bool = false; // Workspace.PlayerScriptsUs
 // Server Authority (crates/roblox-editor-core/src/authority.rs)
 pub const USE_FIXED_SIMULATION_DEFAULT: bool = false; // Workspace.UseFixedSimulation Default: off. RolloutState Default tracks the engine's rollout phase and fixed simulation is opt-in today (Roblox's RolloutState docs; the Server Authority "Full Release" post). Flip when Roblox does
 pub const NEXT_GEN_REPLICATION_DEFAULT: bool = false; // Workspace.NextGenerationReplication Default: off, for the same reason (opt-in today)
+// IKControl (domains/anim_ik.rs); the solver's own numbers, all estimates
+pub const IK_CHAIN_MAX: usize = 64; // most joints of one chain walked before it counts as broken (estimate: a guard against loops)
+pub const IK_CONSTRAINT_TOLERANCE: f32 = 0.05; // studs between a constraint's attachments and the joint's C0 / C1 that still count as the same place (estimate; Roblox only says the positions must match, devforum 2227050)
+pub const IK_BEND_START: f32 = 0.01; // how far a straight limb is taken to be bent already, as a share of its length (estimate)
+pub const IK_STRAIGHT: f32 = 0.001; // a chain whose joints are nearer its line than this share of its length is straight (estimate)
+pub const IK_FABRIK_PASSES: usize = 24; // FABRIK rounds for chains of three segments and more (estimate; two segments are exact)
+pub const IK_LIMIT_PASSES: usize = 24; // correction rounds for a chain with joint limits (estimate)
+pub const IK_SETTLED: f32 = 1e-4; // studs a correction round has to bring the end nearer for another one to follow (estimate)
 pub const SIM_HZ: f64 = 60.0; // fixed simulation (UseFixedSimulation, AuthorityMode Server): simulation frames per second. Roblox's docs, Enum.StepFrequency: "the Roblox simulation pipeline runs at 60 Hz"; Studio 0.749: 1/60 s frames, time() = frame / 60
 pub const SIM_MAX_FRAMES_PER_TICK: u32 = 4; // fixed simulation: most simulation frames one rendered frame runs; the time past them is dropped, not owed (measured, Studio 0.749: frames of 0.9-1.0 s ran 4 on the server; equals MAX_FRAME_DT of 1/15 s)
 pub const SIM_STEP_FRAMES: [u32; 6] = [1, 2, 4, 6, 12, 60]; // Enum.StepFrequency Hz60, Hz30, Hz15, Hz10, Hz5, Hz1: simulation frames between BindToSimulation / BindToAnimation calls, due when the frame number is a multiple (Roblox's docs: each "divides that base rate"; Studio 0.749: deltaTime = this / 60, Hz30 at frames 0, 2, 4…)
@@ -585,6 +593,7 @@ pub const DRAW_SYNC_BUDGET_SHARE: f32 = 0.1; // where frames take longer than 40
 pub const DRAW_SYNC_OLDEST: usize = 256; // ...and of the others the this many nearest that are not fully drawn yet and the this many put off longest ago; each of the three groups gets a third of the budget, so that all get their turn however much changes near the camera (estimated: more than a third of a budget resolves)
 pub const DRAW_SYNC_WINDOW: usize = 2048; // parts put off by the draw budget considered each frame: the nearest this many (a linear selection), not a sort of all of them (estimated: about 4 frames' worth at the budget)
 pub const MATERIAL_LAYERS_PER_FRAME: usize = 1; // material packs uploaded into the material texture arrays (14 MB of maps each, and any growth of the arrays) per frame; parts waiting on another try next frame (estimated; measured: a streamed area's packs all uploaded in one frame of 13 s growing + 4.6 s uploading on a busy laptop)
+pub const ANIM_THROTTLE: [(f32, u64); 2] = [(220.0, 6), (100.0, 3)]; // (studs from the camera, steps per evaluation) of a throttled client Animator, farthest first (estimates; Roblox names visibility, frame rate and the number of animations, no figures)
 pub const ANIM_LOAD_BUDGET_MS: f64 = 4.0; // an Animator step loads (parses) new clips until this much is spent; tracks of the rest load next step, Length 0 meanwhile, as Roblox's clips load asynchronously (estimated)
 pub const ANIM_LOD_DISTANCE: [f32; 2] = [100.0, 200.0]; // animation LOD distances (studs): a rig simulated elsewhere is at LOD proportion 1 at the first, 2 at the second, from its squared distance to the camera [verified: matches Roblox, its AnimationLodDistanceMaxLod0/1 fast flags]
 pub const ANIM_LOD_INVERSE_VISIBILITY: [f32; 2] = [1000.0, 10000.0]; // the same ramp for a rig in view over 1/coverage − 1 of its bounding sphere; the smaller proportion wins [verified: matches Roblox, AnimationLodInverseVisibilityMinLod0/1]

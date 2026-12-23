@@ -15953,7 +15953,9 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
             let hook = if name == "PreRender" && w.tweens_stepped_in_render {
                 None
             } else {
-                domains::anim::hook_after(w.side, name).map(|h| (h, args.first().cloned()))
+                // (Stepped's first argument is the time, its second the step)
+                let dt = if name == "Stepped" { args.get(1) } else { args.first() };
+                domains::anim::hook_after(w.side, name).map(|h| (h, dt.cloned()))
             };
             let seq = if name == "Heartbeat" { w.heartbeat_seq.take() } else { None };
             match seq {
@@ -15970,6 +15972,9 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
     /// stepHumanoid between PreAnimation and the Animator (gameStep
     /// Studio), so Play queues the Animator itself (`queue_frame_hook`).
     pub fn fire_bare(&self, r: Ref, name: &str, args: Vec<Value>) {
+        if name == "Stepped" {
+            domains::media::audio_new_step(&self.lua);
+        }
         if let Some(mut w) = self.lua.app_data_mut::<World>() {
             w.fire(r, name, args);
         }
@@ -16158,6 +16163,16 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
         t.raw_set("RelativeVelocity", LVector3(c.velocity).into_value())?;
         t.raw_set("Area", c.area as f64)?;
         Ok(t)
+    }
+
+    /// The IKControls of one fixed simulation frame: after its
+    /// BindToSimulation callbacks, before physics.
+    pub fn step_ik(&self, dt: f32) {
+        if let Err(e) = domains::anim::step_ik(&self.lua, dt) {
+            if let Some(mut w) = self.world_mut() {
+                w.output.push((Level::Error, describe_error(&e)));
+            }
+        }
     }
 
     pub fn inst(&self, r: Ref) -> Value {

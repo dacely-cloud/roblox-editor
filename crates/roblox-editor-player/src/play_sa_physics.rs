@@ -304,6 +304,7 @@ impl ClientPhysics {
             }
         }
         roblox_editor_engine::runtime::domains::anim::anim_tracks::capture_clocks(&rt.lua, &mut snap);
+        roblox_editor_engine::runtime::domains::anim::capture_ik(&rt.lua, &mut snap);
         w.predicted.push_snapshot(snap);
     }
 

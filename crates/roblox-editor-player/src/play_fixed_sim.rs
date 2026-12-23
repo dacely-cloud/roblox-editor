@@ -649,6 +649,7 @@ impl Game {
                         if resim_frames > 0 {
                             if let Some(snap) = w.predicted.snapshot_at(client_frame - resim_frames) {
                                 anim_tracks::rewind_clocks(&rt.lua, snap);
+                                roblox_editor_engine::runtime::domains::anim::rewind_ik(&rt.lua, snap);
                             }
                         }
                         for (&r, inst) in &auth.instances {
@@ -753,6 +754,7 @@ impl Game {
                             ClientPhysics::begin(&mut sim, &mut w, inp, None);
                         }
                         rt.sim_binds(BindKind::Simulation, rf);
+                        rt.step_ik(step as f32);
                         if let Some(mut w) = rt.world_mut() {
                             ClientPhysics::finish(&mut sim, rt, &mut w, rf);
                         }
@@ -966,14 +968,22 @@ impl Game {
     }
 
     /// One kind of simulation callbacks at `frame`: the server's, then each
-    /// client's (Studio 0.749's order on each side).
+    /// client's (Studio 0.749's order on each side). IKControls are solved
+    /// after the BindToSimulation callbacks (Roblox's procedural animation
+    /// page: Animator, those callbacks, IK, physics).
     fn sim_binds_both(&mut self, mode: RunMode, kind: BindKind, frame: u64) {
-        self.with_side(Side::Server, |rt, _, _| rt.sim_binds(kind, frame));
+        let run = |rt: &Runtime| {
+            rt.sim_binds(kind, frame);
+            if kind == BindKind::Simulation {
+                rt.step_ik((1.0 / mech::SIM_HZ) as f32);
+            }
+        };
+        self.with_side(Side::Server, |rt, _, _| run(rt));
         if mode == RunMode::Play {
             let count = self.play.as_ref().map_or(0, |s| s.client_count);
             for idx in 0..count {
                 self.swap_client(idx);
-                self.with_side(Side::Client, |rt, _, _| rt.sim_binds(kind, frame));
+                self.with_side(Side::Client, |rt, _, _| run(rt));
             }
         }
     }

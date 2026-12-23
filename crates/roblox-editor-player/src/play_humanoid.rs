@@ -327,6 +327,17 @@ pub(super) fn is_limb(name: &str) -> bool {
         && roblox_editor_core::body::is_body_part_name(name)
 }
 
+/// Stepped, with the IKControls after its handlers; under fixed simulation
+/// they are solved per simulation frame instead (play_fixed_sim.rs).
+fn fire_stepped(rt: &Runtime, rs: Ref, time: f64, dt: f32, fixed: bool) {
+    let args = vec![Value::Number(time), Value::Number(f64::from(dt))];
+    if fixed {
+        rt.fire_bare(rs, "Stepped", args);
+    } else {
+        rt.fire(rs, "Stepped", args);
+    }
+}
+
 impl Game {
     /// The Lua side of the frame before the world steps (Studio's order):
     /// PreAnimation, then (after stepHumanoid, `hum_pre`) the Animator,
@@ -359,7 +370,7 @@ impl Game {
                     // deferred in Stepped runs after PreSimulation's handlers
                     // (Studio 0.747: REE frame_phases "simulation-step",
                     // deferred_points "from-Stepped").
-                    rt.fire(rs, "Stepped", vec![Value::Number(time), d.clone()]);
+                    fire_stepped(rt, rs, time, dt, fixed);
                     rt.fire(rs, "PreSimulation", vec![d.clone()]);
                 }
                 rt.dispatch();
@@ -402,7 +413,7 @@ impl Game {
                         rt.queue_frame_hook(rs, "PreAnimation", dt as f64);
                         rt.dispatch();
                     }
-                    rt.fire(rs, "Stepped", vec![Value::Number(time), d.clone()]);
+                    fire_stepped(rt, rs, time, dt, fixed);
                     rt.fire(rs, "PreSimulation", vec![d.clone()]);
                 }
                 rt.dispatch();

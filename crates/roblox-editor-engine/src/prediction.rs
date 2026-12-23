@@ -87,6 +87,8 @@ pub struct FrameSnapshot {
     pub frame: u64,
     pub instances: FxHashMap<Ref, InstanceSnapshot>,
     pub(crate) animation: Vec<crate::runtime::domains::anim::anim_tracks::TrackClock>,
+    /// IKControls' smoothed targets.
+    pub(crate) ik: Vec<(Ref, crate::runtime::domains::anim::IkState)>,
 }
 
 /// Predicted vs Authoritative value for a single property or attribute.
@@ -648,7 +650,7 @@ pub fn capture_snapshot(w: &World, frame: u64) -> FrameSnapshot {
         });
         instances.insert(r, InstanceSnapshot { class: inst.class, props, attrs, physics });
     }
-    FrameSnapshot { frame, instances, animation: Vec::new() }
+    FrameSnapshot { frame, instances, animation: Vec::new(), ik: Vec::new() }
 }
 
 /// Process-global cached map: `class -> set of SimulationAccess property Ustrs`

@@ -49,6 +49,10 @@ pub(super) fn stash_decoded_dom(id: u64, dom: rbx_dom_weak::WeakDom) {
 
 #[path = "anim_ik.rs"]
 mod anim_ik;
+pub use anim_ik::IkState;
+#[cfg(test)]
+#[path = "anim_ik_tests.rs"]
+mod anim_ik_tests;
 #[path = "anim_types.rs"]
 pub mod anim_types;
 #[path = "anim_tween.rs"]
@@ -66,11 +70,15 @@ pub const HOOK_TWEEN: &str = "\0tween";
 pub const HOOK_ANIMATE: &str = "\0animate";
 /// The avatar rules at a character's death, ahead of Died's handlers.
 pub const HOOK_DIED: &str = "\0died";
+/// The IKControls, after Stepped's handlers and before PreSimulation's
+/// (Roblox staff, devforum 1999010 #69 and #112, 3987013).
+pub const HOOK_IK: &str = "\0ik";
 
 /// The frame hook that follows a RunService event on this side, if any.
 pub fn hook_after(side: Side, event: &str) -> Option<&'static str> {
     match event {
         "PreAnimation" => Some(HOOK_ANIMATE),
+        "Stepped" => Some(HOOK_IK),
         "PreRender" if side == Side::Client => Some(HOOK_TWEEN),
         _ => None,
     }
@@ -103,6 +111,7 @@ pub fn run_hook(lua: &Lua, r: Ref, name: &str, args: &[Value]) {
             animate(lua, dt)
         }
         HOOK_DIED => super::avatar::died(lua, r),
+        HOOK_IK => step_ik(lua, dt as f32),
         _ => Ok(()),
     };
     if let Err(e) = ran {
@@ -119,11 +128,10 @@ pub fn step_tweens_now(lua: &Lua, dt: f64) -> mlua::Result<()> {
     anim_tween::step(lua, dt)
 }
 
-/// The Animator's step: humanoids, tracks (anim_tracks.rs), then IKControls.
+/// The Animator's step: humanoids, then tracks (anim_tracks.rs).
 fn animate(lua: &Lua, dt: f64) -> mlua::Result<()> {
     step_humanoids(lua, dt)?;
-    anim_tracks::step(lua, dt)?;
-    after(lua, dt as f32)
+    anim_tracks::step(lua, dt)
 }
 
 pub const METHODS: &[(&str, &str)] = &[
@@ -270,6 +278,7 @@ struct AnimState {
     motors: Vec<Ref>,
     iks: Vec<Ref>,
     ik: HashMap<Ref, anim_ik::IkState>,
+    rigs: anim_ik::Rigs,
     /// Motors and IKControls, kept from the document's change journal.
     index: Option<roblox_editor_core::doc::ClassIndex>,
     /// Humanoids an AvatarCollisionRules was applied to (ApplyAvatarRulesAsync,
@@ -1583,7 +1592,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) 
 
 pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Option<Value>> {
     match (class, key) {
-        ("Animator", "EvaluationThrottled") => return Ok(Some(Value::Boolean(false))),
+        ("Animator", "EvaluationThrottled") => return Ok(Some(Value::Boolean(anim_tracks::throttled(lua, r)))),
         ("Animator", "RootMotionWeight") => {
             return Ok(Some(Value::Number(anim_tracks::root_motion(lua, r).1 as f64)));
         }
@@ -1697,7 +1706,7 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
             }
             Ok(true)
         }
-        ("IKControl" | "Motor" | "Motor6D", _) => {
+        ("IKControl", "Priority") | ("Motor" | "Motor6D", _) => {
             state(lua).dirty = true;
             Ok(false)
         }
@@ -1713,7 +1722,7 @@ pub fn write_acts(class: &str, key: &str) -> bool {
     matches!(
         (class, key),
         ("Motor" | "Motor6D", "DesiredAngle" | "MaxVelocity")
-            | ("IKControl", _)
+            | ("IKControl", "Priority")
             | ("Motor6D", "Transform")
     )
 }
@@ -2145,24 +2154,60 @@ fn apply_joint_velocities(lua: &Lua, arg: &Value) -> mlua::Result<()> {
     Ok(())
 }
 
-/// After the Animator's tracks: every IKControl, lowest Priority first.
-fn after(lua: &Lua, dt: f32) -> mlua::Result<()> {
-    let iks = state(lua).iks.clone();
+/// Every IKControl, lowest Priority first: a later one works on the pose the
+/// earlier ones left.
+pub fn step_ik(lua: &Lua, dt: f32) -> mlua::Result<()> {
+    if state(lua).iks.is_empty() {
+        return Ok(());
+    }
+    let _s = roblox_editor_core::bench::scope("ik_step");
+    if state(lua).dirty {
+        rescan(lua)?;
+    }
+    let (iks, mut rigs) = {
+        let mut s = state(lua);
+        (s.iks.clone(), std::mem::take(&mut s.rigs))
+    };
+    rigs.begin(world(lua)?.d());
     for ik in iks {
-        let mut st = state(lua).ik.get(&ik).cloned().unwrap_or_default();
+        let mut st = state(lua).ik.remove(&ik).unwrap_or_default();
         let out = {
             let w = world(lua)?;
             if !w.d().exists(ik) {
                 continue;
             }
-            anim_ik::solve(w.d(), ik, &mut st, dt)
+            // A throttled Animator left the last solved pose in place:
+            // solving again would add to it (estimate, as the reference says
+            // of a script's own offsets).
+            if anim_ik::animator_of(w.d(), ik).is_some_and(|a| anim_tracks::throttled(lua, a)) {
+                state(lua).ik.insert(ik, st);
+                continue;
+            }
+            anim_ik::solve(w.d(), &mut rigs, ik, &mut st, dt)
         };
         state(lua).ik.insert(ik, st);
         for (m, t) in out.into_iter().flatten() {
             store_prop(lua, m, "Transform", anim_ik::to_variant(&t))?;
         }
     }
+    state(lua).rigs = rigs;
     Ok(())
+}
+
+/// The IKControls' smoothing after a predicted frame, for a rollback.
+pub fn capture_ik(lua: &Lua, snap: &mut crate::prediction::FrameSnapshot) {
+    if let Some(s) = lua.app_data_ref::<AnimState>() {
+        snap.ik = s.ik.iter().map(|(r, st)| (*r, st.clone())).collect();
+    }
+}
+
+pub fn rewind_ik(lua: &Lua, snap: &crate::prediction::FrameSnapshot) {
+    let mut s = state(lua);
+    for (r, st) in &snap.ik {
+        if let Some(now) = s.ik.get_mut(r) {
+            *now = st.clone();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2197,6 +2242,8 @@ mod tests {
         };
         for _ in 0..frames {
             rt.fire(rs, "PreAnimation", vec![mlua::Value::Number(1.0 / 60.0)]);
+            rt.fire(rs, "Stepped", vec![mlua::Value::Number(0.0), mlua::Value::Number(1.0 / 60.0)]);
+            rt.fire(rs, "PreSimulation", vec![mlua::Value::Number(1.0 / 60.0)]);
             rt.step(1.0 / 60.0);
         }
         let output = rt.leave().output;
@@ -2968,7 +3015,8 @@ local sh = joint("Shoulder", base, upper, CFrame.new(), CFrame.new(0, 0.5, 0))
 local el = joint("Elbow", upper, lower, CFrame.new(0, -0.5, 0), CFrame.new(0, 0.5, 0))
 local wr = joint("Wrist", lower, hand, CFrame.new(0, -0.5, 0), CFrame.new())
 local tgt = Instance.new("Part", workspace); tgt.Anchored = true; tgt.CFrame = CFrame.new(1, -1, 0.5)
-local ik = Instance.new("IKControl", model)
+local control = Instance.new("AnimationController", model); Instance.new("Animator", control)
+local ik = Instance.new("IKControl", control)
 ik.ChainRoot = upper; ik.EndEffector = hand; ik.Target = tgt; ik.Type = Enum.IKControlType.Position; ik.SmoothTime = 0
 assert(ik:GetChainCount() == 2, ik:GetChainCount())
 near(ik:GetChainLength(), 2, 1e-4)
@@ -3153,7 +3201,8 @@ local tgt = Instance.new("Part", workspace)
 tgt.Anchored = true
 tgt.CFrame = CFrame.new(1.5, 5, 0) * CFrame.Angles(0, math.rad(45), 0)
 
-local ik = Instance.new("IKControl", model)
+local control = Instance.new("AnimationController", model); Instance.new("Animator", control)
+local ik = Instance.new("IKControl", control)
 ik.ChainRoot = upper
 ik.EndEffector = tip
 ik.Target = tgt
@@ -3177,7 +3226,7 @@ head.CFrame = CFrame.new(0, 2, 0)
 local lookTgt = Instance.new("Part", workspace)
 lookTgt.Anchored = true
 lookTgt.CFrame = CFrame.new(5, 7, 0)
-local lookIk = Instance.new("IKControl", model)
+local lookIk = Instance.new("IKControl", control)
 lookIk.ChainRoot = head
 lookIk.EndEffector = head
 lookIk.Target = lookTgt
@@ -3198,7 +3247,8 @@ local m6d = Instance.new("Motor6D", torso); m6d.Part0 = torso; m6d.Part1 = armPa
 local b1 = Instance.new("Bone", armPart); b1.Name = "Wrist"; b1.CFrame = CFrame.new(0, -1, 0)
 local b2 = Instance.new("Bone", b1); b2.Name = "Finger"; b2.CFrame = CFrame.new(0, -1, 0)
 local tgt2 = Instance.new("Part", workspace); tgt2.Anchored = true; tgt2.CFrame = CFrame.new(11.5, 4, 0)
-local ik2 = Instance.new("IKControl", m2)
+local c2 = Instance.new("AnimationController", m2); Instance.new("Animator", c2)
+local ik2 = Instance.new("IKControl", c2)
 ik2.ChainRoot = armPart
 ik2.EndEffector = b2
 ik2.Target = tgt2
