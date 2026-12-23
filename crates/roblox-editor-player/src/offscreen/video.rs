@@ -16,6 +16,8 @@ pub(super) struct Request {
     size: [u32; 2],
     ticks: u32,
     frames: u32,
+    /// Leading frames that are simulated, but neither drawn nor written.
+    skipped: u32,
     fps: u32,
 }
 
@@ -38,6 +40,10 @@ impl Request {
             size,
             ticks: number("ROBLOX_EDITOR_NEXA_TICKS")?,
             frames: number("ROBLOX_EDITOR_NEXA_FRAMES")?,
+            skipped: match env::var_os("ROBLOX_EDITOR_NEXA_SKIP") {
+                Some(_) => number("ROBLOX_EDITOR_NEXA_SKIP")?,
+                None => 0,
+            },
             fps: number("ROBLOX_EDITOR_NEXA_FPS")?,
         };
         request.validate(dt)?;
@@ -57,6 +63,9 @@ impl Request {
         }
         if !(1..=1800).contains(&self.frames) || self.frames > self.fps * 60 {
             return Err("video requires 1–1800 frames and at most 60 seconds".into());
+        }
+        if self.skipped >= self.frames {
+            return Err("ROBLOX_EDITOR_NEXA_SKIP must leave at least one frame".into());
         }
         // Both counts round the requested duration up. Their intervals
         // must overlap, including a possible partial last video frame.
@@ -80,9 +89,14 @@ impl Request {
         }
     }
 
-    /// Whether the tick after 'elapsed' ones is not video frame 'written' + 1.
+    /// The tick of the frame that follows 'written' ones in the file.
+    fn next_tick(&self, written: u32) -> u32 {
+        self.sample_tick(self.skipped + written + 1)
+    }
+
+    /// Whether the tick after 'elapsed' ones is not the frame that follows 'written' ones.
     fn skips(&self, elapsed: u32, written: u32) -> bool {
-        elapsed > 0 && elapsed + 1 != self.sample_tick(written + 1)
+        elapsed > 0 && elapsed + 1 != self.next_tick(written)
     }
 
     pub(super) fn start(self, format: &str) -> Result<Encoder, String> {
@@ -164,9 +178,13 @@ impl Encoder {
     /// Count only Play ticks. Loading passes and layout passes do not
     /// consume simulation time or force a GPU readback.
     pub(super) fn advance(&mut self) -> bool {
-        self.speaker.tick(self.elapsed, &mut self.pcm);
+        // Sounds keep running before the first written frame. The file starts with that frame.
+        match self.elapsed.checked_sub(self.request.sample_tick(self.request.skipped)) {
+            Some(heard) => self.speaker.tick(heard, &mut self.pcm),
+            None => self.speaker.tick(0, &mut Vec::new()),
+        }
         self.elapsed += 1;
-        self.elapsed == self.request.sample_tick(self.written + 1)
+        self.elapsed == self.request.next_tick(self.written)
     }
 
     /// Strip wgpu's row padding without allocating an intermediate image.
@@ -174,7 +192,7 @@ impl Encoder {
     pub(super) fn write(&mut self, bytes: &[u8], stride: usize) -> Result<(), String> {
         let [w, h] = self.request.size;
         let row = w as usize * 4;
-        if self.written >= self.request.frames || stride < row || stride.checked_mul(h as usize) != Some(bytes.len()) {
+        if self.written >= self.request.frames - self.request.skipped || stride < row || stride.checked_mul(h as usize) != Some(bytes.len()) {
             return Err("unexpected video frame or GPU readback size".into());
         }
         let pipe = self
@@ -195,11 +213,9 @@ impl Encoder {
     }
 
     pub(super) fn finish(mut self) -> Result<(), String> {
-        if self.written != self.request.frames {
-            return Err(format!(
-                "Play ended after {} of {} frames",
-                self.written, self.request.frames
-            ));
+        let expected = self.request.frames - self.request.skipped;
+        if self.written != expected {
+            return Err(format!("Play ended after {} of {expected} frames", self.written));
         }
         // wait() closes stdin first, flushing delayed frames and MP4 metadata.
         let status = self
@@ -284,6 +300,7 @@ mod tests {
             size: [18, 16],
             ticks: 6,
             frames: 3,
+            skipped: 0,
             fps: 30,
         }
     }
@@ -310,6 +327,19 @@ mod tests {
         assert!(request.validate(dt).is_err());
         request.frames = 0;
         assert!(request.validate(dt).is_err());
+    }
+
+    #[test]
+    fn a_skipped_start_is_simulated_and_not_drawn() {
+        let mut request = sample("skipped");
+        request.skipped = 3;
+        assert!(request.validate(Some(1.0 / 60.0)).is_err());
+        request.skipped = 2;
+        assert!(request.validate(Some(1.0 / 60.0)).is_ok());
+        assert_eq!(request.next_tick(0), 6);
+        // The first pass is always drawn. It warms the renderer up.
+        let drawn: Vec<u32> = (0..6).filter(|&elapsed| !request.skips(elapsed, 0)).collect();
+        assert_eq!(drawn, [0, 5]);
     }
 
     #[test]

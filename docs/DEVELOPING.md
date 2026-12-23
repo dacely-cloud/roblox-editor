@@ -291,6 +291,10 @@ frames to ceil(D × FPS). Request 1–1800 frames up to
 60 seconds. Each device dimension must be even and within 16–1920 pixels,
 with at most 2,073,600 pixels per frame.
 
+To see only a later part, add `ROBLOX_EDITOR_NEXA_SKIP=N`. The first N frames are
+simulated but neither drawn nor written, so the file has FRAMES − N frames and its
+sound starts with the first of them. TICKS and FRAMES still count from Play start.
+
 The worker streams mapped GPU rows to FFmpeg and decodes the finished MP4
 with FFprobe to verify frame count. It rejects output over 128 MiB, removes
 incomplete output on error and never overwrites a file. Check the process
