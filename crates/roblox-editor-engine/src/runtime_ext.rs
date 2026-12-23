@@ -10486,6 +10486,8 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             match ks.as_str() {
                 "TopbarEnabled" => match val {
                     Value::Boolean(on) => {
+                        // (the band as it was, for a change before the first frame)
+                        crate::runtime::domains::gui_input::step_topbar(lua);
                         world(lua)?.topbar_off = !on;
                         if let Ok(f) = lua.globals().get::<Function>("__rs_pc_set_core") {
                             let _ = f.call::<()>((ks, Value::Boolean(on)));
@@ -11835,6 +11837,10 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                 return if name == "GetCoreGuiEnabled" { one(Value::Boolean(false)) } else { none() };
             }
             let label = |v: u32| LEnumItem::from_value("CoreGuiType", v).map(|e| e.name.to_string());
+            if name == "SetCoreGuiEnabled" {
+                // (the band as it was, for a change before the first frame)
+                crate::runtime::domains::gui_input::step_topbar(lua);
+            }
             let mut w = world(lua)?;
             let ty_name = ty.name.to_string();
             if name == "GetCoreGuiEnabled" {

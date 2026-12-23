@@ -797,7 +797,7 @@ local market={GetProductInfoAsync=function() error('no web',0) end}
 local commerce={GetCommerceProductInfoAsync=function() error('no web',0) end}
 game={PlaceId=5,GetService=function(_,n) return n=='CommerceService' and commerce or n=='Players' and {GetPlayerByUserId=function(_,id) return id==123 and player or nil end} or market end}
 Instance={new=function() return {Activated={Connect=function() end},Destroy=function() end} end}
-UDim2={fromOffset=function() end,new=function() end};Color3={fromRGB=function() end,new=function() end}
+UDim2={fromOffset=function() end,fromScale=function() end,new=function() end};Vector2={new=function() end};Color3={fromRGB=function() end,new=function() end}
 task.delay=function(_,f) f() end
 local log,warned,seq={},0,0
 local ctx={offline=function() return true end,warn=function() warned+=1 end,server=function() return true end,peer=function() return false end,
