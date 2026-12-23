@@ -1067,6 +1067,17 @@ impl Editor {
 
     // ---------------------------------------------------------------- places
 
+    /// The place being edited, which Play puts aside.
+    pub(crate) fn mcp_edited_doc(&self) -> &roblox_editor_core::doc::Document {
+        self.game.play_saved_doc().unwrap_or(&self.game.doc)
+    }
+
+    /// Whether it has edits that Team Create hasn't taken up yet: they are
+    /// sent with the next frame, or after Play.
+    pub(crate) fn mcp_unsent_edits(&self) -> bool {
+        self.mcp_edited_doc().has_marks_for(roblox_editor_core::doc::Reader::TeamCreate)
+    }
+
     /// The refusal when opening something else would lose work. While Play
     /// runs, the place being edited lies aside and `game.doc` is Play's copy,
     /// which says nothing about it.
@@ -1077,7 +1088,7 @@ impl Editor {
         self.mcp_flush_live_edits();
         let live = self.mcp_live_holds_edits();
         let play = if self.game.play.is_some() { " Play is running and has to stop first (stop)." } else { "" };
-        if live.is_none() && self.game.play_saved_doc().unwrap_or(&self.game.doc).dirty() {
+        if live.is_none() && self.mcp_edited_doc().dirty() {
             return Some(ToolResult::unsaved(format!("The open place has unsaved changes.{play} Save them (save_place with copy: false, or ui_action \"save\"; a copy leaves them unsaved) or pass discard_changes: true.")));
         }
         if live == Some(true) || self.leave_check() != crate::cloud_ui::live_status::Leave::Free {
@@ -2207,21 +2218,24 @@ mod tests {
         (app, part)
     }
 
-    /// Edits that wait for Stop count as not yet sent, and asking sends nothing.
+    /// An edit of this very frame counts as not yet sent, during Play too, and
+    /// asking sends nothing.
     #[test]
     fn asking_for_unsent_edits_leaves_them_unsent() {
         use roblox_editor_core::doc::Reader;
         let ctx = egui::Context::default();
         let mut app = crate::app::RobloxEditorApp::new_in(&ctx, None, None, None, crate::app::Harness::test_empty(), false);
         app.ed.new_place();
-        let doc = &mut app.ed.game.doc;
-        doc.marks_for(Reader::TeamCreate);
-        assert!(!doc.has_marks_for(Reader::TeamCreate));
-        let ws = doc.workspace().unwrap();
-        doc.insert(ws, InstanceBuilder::new("Part"));
-        assert!(doc.has_marks_for(Reader::TeamCreate) && doc.has_marks_for(Reader::TeamCreate));
-        doc.marks_for(Reader::TeamCreate);
-        assert!(!doc.has_marks_for(Reader::TeamCreate));
+        app.ed.game.doc.marks_for(Reader::TeamCreate);
+        assert!(!app.ed.mcp_unsent_edits());
+        let ws = app.ed.game.doc.workspace().unwrap();
+        app.ed.game.doc.insert(ws, InstanceBuilder::new("Part"));
+        assert!(app.ed.mcp_unsent_edits() && app.ed.mcp_unsent_edits());
+        app.ed.game.doc.marks_for(Reader::TeamCreate);
+        assert!(!app.ed.mcp_unsent_edits());
+
+        let (app, _) = playing_with_an_edit(&ctx);
+        assert!(app.ed.mcp_unsent_edits(), "edits put aside by Play wait to be sent");
     }
 
     /// Nothing an assistant opens may cost the edits of a place that is being

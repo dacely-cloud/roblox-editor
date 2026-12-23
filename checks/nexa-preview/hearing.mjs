@@ -26,11 +26,23 @@ const source = `
     s.AcousticSimulationEnabled = simulated == true s.Parent = parent s:Play()
     return s
   end
-  sound("${wav}", 1, part(-20, 0))
+  local left = sound("${wav}", 1, part(-20, 0))
   sound("${mp3}", 1.6, game:GetService("SoundService"))
   part(0, -15, Vector3.new(200, 200, 2)).Material = Enum.Material.Concrete
   sound("${wav}", 3, part(0, -30))
   sound("${wav}", 2.5, part(0, -30.5), true)
+  local ambient = game:GetService("SoundService")
+  sound("${wav}", 4, ambient)
+  local duck = Instance.new("CompressorSoundEffect")
+  duck.SideChain = left duck.Threshold = -50 duck.Ratio = 10 duck.Attack = 0.01 duck.GainMakeup = 0 duck.Parent = sound("${wav}", 4.5, ambient)
+  local echoed, dry = sound("${wav}", 1.3, ambient), sound("${wav}", 1.15, ambient)
+  local echo = Instance.new("EchoSoundEffect") echo.Delay = 0.3 echo.Feedback = 0.95 echo.DryLevel = 0 echo.WetLevel = 0 echo.Parent = echoed
+  task.spawn(function()
+    while task.wait(4) do
+      local stop = dry.IsPlaying
+      for _, s in {echoed, dry} do if stop then s:Stop() else s:Play() end end
+    end
+  end)
   local function wire(a, b) local w = Instance.new("Wire") w.SourceInstance = a w.TargetInstance = b w.Parent = a end
   local player, emitter = Instance.new("AudioPlayer"), Instance.new("AudioEmitter")
   local listener, output = Instance.new("AudioListener"), Instance.new("AudioDeviceOutput")
@@ -106,7 +118,7 @@ export async function checkHearing({call, command, page, layout}) {
   for (const type of ['mousePressed', 'mouseReleased']) {
     await call('Input.dispatchMouseEvent', {type, x: 528, y: 370, button: 'left', clickCount: 1});
   }
-  const pitches = {left: 512, mp3: 704, open: 1536, walled: 1280, graph: 880};
+  const pitches = {left: 512, mp3: 704, open: 1536, walled: 1280, graph: 880, alone: 2048, ducked: 2304, echoed: 665.6, dry: 588.8};
   // The Audio* graph is rendered with the frames. Software drawing on a busy
   // machine can take over a second for one, which leaves gaps between blocks,
   // so its level is the loudest block's. Everything else plays by itself.
@@ -115,17 +127,25 @@ export async function checkHearing({call, command, page, layout}) {
     return [name, sides.map(([middle, loudest]) => name === 'graph' ? loudest : middle)];
   }));
   let heard;
-  for (let i = 0; i < 40; i++) {
+  // Two sounds that a script plays and stops together: the one with an echo has to go on.
+  let played = false;
+  let rung;
+  const steady = ({echoed, dry, ...others}) => Object.entries(others);
+  for (let i = 0; i < 60; i++) {
     await pause(1000);
     if (await page('self.heardIn?.state') !== 'running' || await page('self.heard.length') < 30) continue;
     heard = await hear();
-    if (Object.entries(heard).every(([name, sides]) => name === 'walled' || Math.max(...sides) > -40)) break;
+    played ||= heard.dry[0] > -40;
+    if (played && heard.dry[0] < -60) rung = Math.max(rung ?? -120, heard.echoed[0]);
+    if (rung > -50 && steady(heard).every(([name, sides]) => name === 'walled' || name === 'ducked' || Math.max(...sides) > -40)) break;
   }
   console.log('Heard, dB left and right:', JSON.stringify(heard));
   assert.ok(heard.left[0] > -30 && heard.left[1] < heard.left[0] - 20, 'A sound at the left must come from the left');
   assert.ok(Math.abs(heard.mp3[0] - heard.mp3[1]) < 1 && heard.mp3[0] > -30, 'An MP3 must play on both sides');
   assert.ok(heard.open[0] > -35 && heard.walled[0] < heard.open[0] - 12, 'Concrete must muffle the sound that is simulated');
   assert.ok(heard.graph[1] > -45 && heard.graph[0] < heard.graph[1] - 20, 'An AudioPlayer must be heard through emitter, listener and output');
+  assert.ok(heard.ducked[0] > -90 && heard.ducked[0] < heard.alone[0] - 12, 'A side chain must duck the sound that has the compressor');
+  assert.ok(rung > -50, `An echo must ring on after its sound stops, heard ${rung} dB`);
   await command('stop', 'stopped');
   await pause(1500);
   await pause(2500);

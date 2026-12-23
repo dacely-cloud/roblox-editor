@@ -5307,21 +5307,20 @@ impl Editor {
     /// The live session of the place this window edits, which Play puts
     /// aside: (universe, place).
     pub(crate) fn mcp_live_place(&self) -> Option<(u64, u64)> {
-        let doc = self.game.play_saved_doc().unwrap_or(&self.game.doc);
+        let doc = self.mcp_edited_doc();
         self.cloud.live.as_ref().filter(|l| l.document_id == Some(doc.id)).map(|l| (l.universe, l.place))
     }
 
     /// Whether that session holds edits its server lacks; None without one.
-    /// During Play, edits made to the place put aside wait for Stop.
+    /// An edit waits for the next frame to be sent, and during Play for Stop.
     pub(crate) fn mcp_live_holds_edits(&self) -> Option<bool> {
-        let aside = self.game.play_saved_doc();
-        let doc = aside.unwrap_or(&self.game.doc);
+        let doc = self.mcp_edited_doc();
         let live = self.cloud.live.as_ref().filter(|l| l.document_id == Some(doc.id))?;
         Some(
             live.sync_failed
                 || !live.unsynced.is_empty()
                 || !live.script_commits.is_empty()
-                || aside.is_some_and(|d| d.has_marks_for(roblox_editor_core::doc::Reader::TeamCreate))
+                || self.mcp_unsent_edits()
                 || !live_drafts(doc, live).is_empty(),
         )
     }
