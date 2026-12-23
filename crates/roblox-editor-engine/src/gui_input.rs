@@ -6939,6 +6939,7 @@ mod edit_screen_gui_tests {
 
     #[test]
     fn focused_plugin_textbox_reuses_widget_mesh_until_the_edit_changes() {
+        let _alone = crate::gui::alone_on_channels();
         let _channel = share_channel(1);
         let mut d = Document::new_place();
         let widget = d.insert(d.dom.root_ref(), InstanceBuilder::new("DockWidgetPluginGui"));

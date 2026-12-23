@@ -508,8 +508,9 @@ mod prompts {
 mod ui_drags {
     use super::*;
 
-    fn layout(setup: &str) -> (crate::gui::ShareChannel, Runtime) {
-        let channel = crate::gui::share_channel(2);
+    fn layout(setup: &str) -> ((crate::gui::ShareChannel, std::sync::MutexGuard<'static, ()>), Runtime) {
+        let alone = crate::gui::alone_on_channels();
+        let channel = (crate::gui::share_channel(2), alone);
         let rt = client(&format!(
             r#"
             screen = Instance.new("ScreenGui", workspace)
