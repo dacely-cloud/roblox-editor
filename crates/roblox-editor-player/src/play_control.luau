@@ -383,6 +383,8 @@ local function seating(thing, from)
 	local free, count = seatIn(thing, "Seat", from)
 	local wheel, wheels = seatIn(thing, "VehicleSeat", from)
 	if count + wheels == 0 then return nil end
+	local _, humanoid = body()
+	if humanoid and humanoid.SeatPart and humanoid.SeatPart:IsDescendantOf(thing) then return "they sit in it now" end
 	return if wheel then "to drive or ride" elseif free then "to sit in" else "its seats are taken"
 end
 
@@ -467,6 +469,15 @@ local function tools()
 	return list, held
 end
 
+-- A seat with a name of its own is told with what it belongs to: one sits on a swing, not only on its board.
+local function seatName(seat)
+	local home = seat:FindFirstAncestorWhichIsA("Model")
+	while home and home ~= workspace and generic[home.Name] do home = home:FindFirstAncestorWhichIsA("Model") end
+	local title = titleOf(seat)
+	if not home or home == workspace or nameOf(home) == title then return title end
+	return `the {title} of {nameOf(home)}`
+end
+
 local function describe()
 	local root, humanoid = body()
 	local parts = {}
@@ -475,7 +486,7 @@ local function describe()
 		table.insert(parts, `health {math.round(humanoid.Health)}/{math.round(humanoid.MaxHealth)}`)
 		table.insert(parts, `at {math.round(p.X)} {math.round(p.Y)} {math.round(p.Z)}`)
 		table.insert(parts, `facing {heading()} degrees`)
-		if humanoid.Sit then table.insert(parts, `sitting{if humanoid.SeatPart then " on " .. titleOf(humanoid.SeatPart) else ""}; moving away or jumping gets up`)
+		if humanoid.Sit then table.insert(parts, `sitting{if humanoid.SeatPart then " on " .. seatName(humanoid.SeatPart) else ""}; moving away or jumping gets up`)
 		elseif humanoid.FloorMaterial == Enum.Material.Air then table.insert(parts, "in the air")
 		else
 			local floor = floorUnder(root)
@@ -1165,7 +1176,7 @@ local function changes(before)
 	local window = robloxWindow()
 	if window then table.insert(words, `Roblox's own {window} window is open; only the person can answer it`) end
 	if after.seat ~= before.seat then
-		table.insert(words, if after.seat then `the character is now sitting on {titleOf(after.seat)}` else "the character is no longer sitting")
+		table.insert(words, if after.seat then `the character is now sitting on {seatName(after.seat)}` else "the character is no longer sitting")
 	end
 	for name, value in after.values do
 		if before.values[name] ~= value then table.insert(words, `{name} went from {before.values[name] or "nothing"} to {value}`) end

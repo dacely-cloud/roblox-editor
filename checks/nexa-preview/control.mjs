@@ -71,6 +71,8 @@ export async function checkControl(call, evaluate, command, origin) {
   assert.match((await near('Cart')).state, /to drive or ride/);
   assert.match((await near('Pie')).near, /beside it reads "Pie: 5 Shells"/);
   await done({act: 'use', ref: await find('Swing')}, 'Now sitting on Swing');
+  assert.match((await observe()).state, /sitting on the Seat of Swing/, 'A seat is told by what it belongs to');
+  assert.match((await near('Swing')).state, /they sit in it now/);
   await done({act: 'use', ref: await find('Cart')}, 'Now sitting on Cart');
   await done({act: 'press', ref: await find('Pie')}, 'Pie');
   await printed('pie taken');
