@@ -96,6 +96,62 @@ fn reduce(ax: f64) -> (i32, f64) {
     (n & 3, head - nd * PIBY2_1TAIL)
 }
 
+/// Whether this target fuses in one instruction. WebAssembly and plain x86-64
+/// call a function, for more than all the rest of a sine takes.
+const FUSED: bool = cfg!(any(target_feature = "fma", target_arch = "aarch64"));
+
+/// `v` as an `f32`, unless the fused steps might round to another one. The
+/// plain steps below end within 6 double steps of the fused ones (each of the
+/// last two adds at most half a step for its rounding, and the terms past x or
+/// `1 - x^2/2` weigh less than half of the result), so 16 are far enough.
+#[inline]
+fn settled(v: f64) -> Option<f32> {
+    const NEAR: f64 = 16.0 * f64::EPSILON;
+    let (low, high) = ((v * (1.0 - NEAR)) as f32, (v * (1.0 + NEAR)) as f32);
+    (low == high).then_some(low)
+}
+
+/// `sin_piby4` rounded to an `f32`, with plain steps where they settle it.
+#[inline]
+fn sin_reduced(x: f64) -> f32 {
+    if !FUSED {
+        let x2 = x * x;
+        let p = ((SIN_S[3] * x2 + SIN_S[2]) * x2 + SIN_S[1]) * x2 + SIN_S[0];
+        if let Some(v) = settled(p * (x * x2) + x) {
+            return v;
+        }
+    }
+    sin_piby4(x) as f32
+}
+
+/// `cos_piby4` rounded to an `f32`, with plain steps where they settle it.
+#[inline]
+fn cos_reduced(x: f64) -> f32 {
+    if !FUSED {
+        let x2 = x * x;
+        let p = ((COS_C[3] * x2 + COS_C[2]) * x2 + COS_C[1]) * x2 + COS_C[0];
+        if let Some(v) = settled(p * (x2 * x2) + (1.0 - x2 * 0.5)) {
+            return v;
+        }
+    }
+    cos_piby4(x) as f32
+}
+
+/// `reduce`, with plain steps where they are exact: up to 2^20 quarter turns
+/// `n PIBY2_1` fits a double, and `n` is sure away from the next one.
+#[inline]
+fn reduce_plain(ax: f64) -> (i32, f64) {
+    let scaled = ax * TWO_BY_PI + 0.5;
+    if !FUSED && scaled < 1_048_576.0 {
+        let n = scaled as i32;
+        let nd = f64::from(n);
+        if (scaled - nd - 0.5).abs() < 0.499_999 {
+            return (n & 3, (ax - nd * PIBY2_1) - nd * PIBY2_1TAIL);
+        }
+    }
+    reduce(ax)
+}
+
 /// Not-a-number in, the same not-a-number made quiet; an infinity, the indefinite one.
 #[inline]
 fn special(x: f32) -> f32 {
@@ -111,7 +167,7 @@ pub fn sin(x: f32) -> f32 {
     let ax = xd.abs();
     if ax <= PIBY4 {
         if ax >= TWO_TO_NEG_7 {
-            return sin_piby4(xd) as f32;
+            return sin_reduced(xd);
         }
         if ax >= TWO_TO_NEG_13 {
             return (-(xd * xd * xd)).mul_add(ONE_SIXTH, xd) as f32;
@@ -121,9 +177,9 @@ pub fn sin(x: f32) -> f32 {
     if ax >= SIN_LARGE {
         return xd.sin() as f32;
     }
-    let (region, r) = reduce(ax);
-    let v = if region & 1 == 1 { cos_piby4(r) } else { sin_piby4(r) };
-    (if (region >= 2) != x.is_sign_negative() { -v } else { v }) as f32
+    let (region, r) = reduce_plain(ax);
+    let v = if region & 1 == 1 { cos_reduced(r) } else { sin_reduced(r) };
+    if (region >= 2) != x.is_sign_negative() { -v } else { v }
 }
 
 /// `cosf`
@@ -134,7 +190,7 @@ pub fn cos(x: f32) -> f32 {
     let ax = f64::from(x).abs();
     if ax <= PIBY4 {
         if ax >= TWO_TO_NEG_7 {
-            return cos_piby4(ax) as f32;
+            return cos_reduced(ax);
         }
         if ax >= TWO_TO_NEG_13 {
             return (-(ax * 0.5)).mul_add(ax, 1.0) as f32;
@@ -144,9 +200,9 @@ pub fn cos(x: f32) -> f32 {
     if ax >= COS_LARGE {
         return ax.cos() as f32;
     }
-    let (region, r) = reduce(ax);
-    let v = if region & 1 == 1 { sin_piby4(r) } else { cos_piby4(r) };
-    (if region == 1 || region == 2 { -v } else { v }) as f32
+    let (region, r) = reduce_plain(ax);
+    let v = if region & 1 == 1 { sin_reduced(r) } else { cos_reduced(r) };
+    if region == 1 || region == 2 { -v } else { v }
 }
 
 /// `(asin(x) - x) / x^3` on [0, 0.5] (in `r = x^2`): `r` times a rational minimax
@@ -372,6 +428,39 @@ mod tests {
         // cframe_order.txt `many 79` and `many 131`: ToAxisAngle's angle.
         assert_eq!(acos(-0.581592262), 2.19148088);
         assert_eq!(acos(0.84314394), 0.567692518);
+    }
+
+    /// Every fused step, as the Windows C runtime takes them.
+    fn all_fused(x: f32) -> [f32; 2] {
+        let (xd, ax) = (f64::from(x), f64::from(x).abs());
+        if ax <= PIBY4 {
+            return [sin_piby4(xd) as f32, cos_piby4(ax) as f32];
+        }
+        let (region, r) = reduce(ax);
+        let (s, c) = (sin_piby4(r), cos_piby4(r));
+        let (s, c) = if region & 1 == 1 { (c, s) } else { (s, c) };
+        [(if (region >= 2) != x.is_sign_negative() { -s } else { s }) as f32, (if region == 1 || region == 2 { -c } else { c }) as f32]
+    }
+
+    fn plain_steps_keep_every_bit(step: usize) {
+        let (first, last) = ((TWO_TO_NEG_7 as f32).to_bits(), (SIN_LARGE as f32).to_bits());
+        for bits in (first..last).step_by(step) {
+            for x in [f32::from_bits(bits), -f32::from_bits(bits)] {
+                assert_eq!([sin(x), cos(x)].map(f32::to_bits), all_fused(x).map(f32::to_bits), "{x}");
+            }
+        }
+    }
+
+    #[test]
+    fn plain_steps_give_the_fused_results() {
+        plain_steps_keep_every_bit(1009);
+    }
+
+    /// All 260 million arguments: `cargo test --release -- --ignored every_argument`.
+    #[test]
+    #[ignore = "takes a minute"]
+    fn plain_steps_give_the_fused_results_for_every_argument() {
+        plain_steps_keep_every_bit(1);
     }
 
     #[test]
