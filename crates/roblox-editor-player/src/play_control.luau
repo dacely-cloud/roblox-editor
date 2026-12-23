@@ -242,6 +242,25 @@ local function robloxWindow()
 	return nil
 end
 
+-- What a button belongs to when its own words do not tell, such as the "+" of a line that says
+-- "Volume: 5". It is the text in the same row that is closest to it.
+local function nameRows(buttons, texts)
+	local named = {}
+	for _, button in buttons do named[button.name] = (named[button.name] or 0) + 1 end
+	for _, button in buttons do
+		if button.role == "button" and (named[button.name] > 1 or not string.find(button.name, "[%w\128-\255]")) then
+			local object = byRef[button.ref]
+			local middle, closest = object.AbsolutePosition + object.AbsoluteSize / 2, math.huge
+			for _, text in texts do
+				local label = byRef[text.ref]
+				local low, high = label.AbsolutePosition, label.AbsolutePosition + label.AbsoluteSize
+				local away = math.max(low.X - middle.X, middle.X - high.X, 0)
+				if middle.Y >= low.Y and middle.Y <= high.Y and away < closest then button.near, closest = "in the row of " .. text.name, away end
+			end
+		end
+	end
+end
+
 local function interface()
 	local buttons, texts, visited = {}, {}, 0
 	local gui = player:FindFirstChildOfClass("PlayerGui")
@@ -277,6 +296,7 @@ local function interface()
 	for _, screen in gui:GetChildren() do
 		if screen:IsA("ScreenGui") and screen.Enabled and screen.Name ~= "ProximityPrompts" and screen.Name ~= "TouchGui" and not ROBLOX_WINDOWS[screen.Name] then visit(screen, false) end
 	end
+	nameRows(buttons, texts)
 	table.sort(texts, function(a, b) return a.size > b.size end)
 	for _, text in texts do text.size = nil end
 	return buttons, texts
