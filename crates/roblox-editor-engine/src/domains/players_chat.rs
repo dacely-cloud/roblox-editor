@@ -1202,6 +1202,7 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
         }),
         ("Player", "AgeChecked" | "ageChecked") => stored_or(lua, r, "AgeChecked", Some("AgeCheckStatus"), || enum_val(lua, "AgeCheckStatus", "Unchecked")),
         ("Player", "FrustumStreaming" | "frustumStreaming") => stored_or(lua, r, "FrustumStreaming", Some("FrustumStreamingMode"), || enum_val(lua, "FrustumStreamingMode", "Default")),
+        ("Player", "Presence") => stored_or(lua, r, key, Some("PlayerPresence"), || enum_val(lua, "PlayerPresence", "Loading")),
         ("Player", "DeviceTrustLevel" | "deviceTrustLevel") => Ok(Some(enum_val(lua, "PlayerDeviceTrustLevel", "Pending")?)),
         ("Player", "HasRobloxSubscription" | "hasRobloxSubscription") => stored_or(lua, r, "HasRobloxSubscription", None, || Ok(Value::Boolean(false))),
         ("Player", "User" | "user") => {
@@ -1580,6 +1581,10 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
         | ("ChatWindowConfiguration", "AbsolutePosition" | "AbsoluteSize")
         | ("ChannelTabsConfiguration", "AbsolutePosition" | "AbsoluteSize") => {
             Err(rt_err(format!("Unable to assign property {key}. Property is read only")))
+        }
+        ("Player", "Presence") => {
+            let _ = lua_to_variant("Presence", value, rbx_dom_weak::types::VariantType::Enum, Some("PlayerPresence"), None)?;
+            Err(rt_err("Unable to assign property Presence. Property is read only"))
         }
         ("Player", "DeviceTrustLevel") => {
             let _ = lua_to_variant("DeviceTrustLevel", value, rbx_dom_weak::types::VariantType::Enum, Some("PlayerDeviceTrustLevel"), None)?;

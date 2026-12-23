@@ -12967,6 +12967,17 @@ pub fn luau_flags() {
     });
 }
 
+/// The server's Player whose device finished loading: Presence becomes
+/// Connected (Enum.PlayerPresence 1), once.
+pub fn set_player_connected(rt: &Runtime, player: Ref) {
+    let v = Variant::Enum(rbx_dom_weak::types::Enum::from_u32(1));
+    if rt.world_mut().is_some_and(|w| w.d().dom.get_by_ref(player).is_some()) {
+        if let Err(e) = store_prop(&rt.lua, player, "Presence", v) {
+            eprintln!("[play] Player.Presence: {e}");
+        }
+    }
+}
+
 impl Runtime {
     pub fn new() -> Result<Self, String> {
         Self::new_vm(None)
