@@ -1,6 +1,6 @@
 //! Local offline DataStores with lazy JSON disk persistence and full
 //! v2 API parity (AllScopes, version history, listing, ordered min/max).
-pub const SOURCE: &str = r###"local local_mode, create, set_props, io_load, io_save, encode, decode = ...
+pub const SOURCE: &str = r###"local local_mode, create, set_props, io, encode, decode, wire = ...
 local M = __rs_lua_methods
 ---------------------------------------------------------- DataStoreService
 -- Explicit local/offline mode; never used as a successful live cloud backend.
@@ -16,11 +16,27 @@ local function copy(v, depth)
     return t
 end
 
+-- Every VM of the game (one for each Actor) has this table for itself. What
+-- they have in common is either the file on disk (`io.load`/`io.save`, whose
+-- `io.generation` tells when another VM wrote it) or, in an offline test copy,
+-- the process's journal of writes (`io.since`/`io.append`, data_journal.rs).
+local function fresh() return { version_n = 0, standard = {}, ordered = {} } end
+local seen = 0
+local apply
+
 local function ensure_db()
-    if db_loaded then return db end
+    if io.since then
+        db = db or fresh()
+        local entries
+        entries, seen = io.since(seen)
+        for _, text in entries do apply(decode(text)) end
+        return db
+    end
+    if db_loaded and not (io.generation and io.generation() ~= seen) then return db end
     db_loaded = true
-    if io_load and decode then
-        local raw = io_load()
+    if io.load and decode then
+        seen = io.generation()
+        local raw = io.load()
         if type(raw) == "string" and #raw > 0 then
             local ok, parsed = pcall(decode, raw)
             if ok and type(parsed) == "table" then
@@ -32,16 +48,84 @@ local function ensure_db()
             end
         end
     end
-    db = { version_n = 0, standard = {}, ordered = {} }
+    db = fresh()
     return db
 end
 
-local function persist()
-    if not io_save or not encode or not db then return end
-    local ok, text = pcall(encode, db)
-    if ok and type(text) == "string" then
-        pcall(io_save, text)
+local function key_entry(d, store, key)
+    local s = d.standard[store]
+    return s and s.keys[key], s
+end
+
+-- One write: `w` a new version of a key (over `over`, when it replaces that
+-- one), `x` a version removed, `o` an ordered store's value.
+function apply(delta)
+    local d = db
+    if delta.k == "o" then
+        local by_name = d.ordered[delta.store]
+        if not by_name then by_name = {}; d.ordered[delta.store] = by_name end
+        local by_scope = by_name[delta.scope]
+        if not by_scope then by_scope = {}; by_name[delta.scope] = by_scope end
+        by_scope[delta.key] = delta.value
+        return
     end
+    local entry, s = key_entry(d, delta.store, delta.key)
+    if delta.k == "x" then
+        for i, v in ipairs(entry and entry.versions or {}) do
+            if v.version == delta.version then
+                table.remove(entry.versions, i)
+                if entry.current == i then entry.current = nil
+                elseif entry.current and entry.current > i then entry.current -= 1 end
+                break
+            end
+        end
+        return
+    end
+    local rec = delta.rec
+    d.version_n = math.max(tonumber(d.version_n) or 0, delta.n)
+    if not s then
+        s = { name = delta.store, created = rec.updated, updated = rec.updated, keys = {} }
+        d.standard[delta.store] = s
+    end
+    s.updated = rec.updated
+    if not entry then
+        entry = { created = rec.created, current = nil, versions = {} }
+        s.keys[delta.key] = entry
+    end
+    local last = entry.versions[#entry.versions]
+    if delta.over and last and last.version == delta.over then table.remove(entry.versions) end
+    table.insert(entry.versions, rec)
+    entry.current = not rec.deleted and #entry.versions or nil
+end
+
+-- `id` names what the write stores; a later write `over` it takes its place.
+local function commit(delta, id, over)
+    if io.append then
+        local text = encode(delta)
+        seen = io.append(text, id, over)
+        apply(decode(text)) -- (what a later session reads back)
+        return
+    end
+    apply(delta)
+    if io.save then
+        local ok, text = pcall(encode, db)
+        if ok and type(text) == "string" then
+            pcall(io.save, text)
+            seen = io.generation()
+        end
+    end
+end
+
+-- The request budgets of the live backend (data_budget.rs), so a game that
+-- asks too often is throttled in a test as well.
+local function request(method, path, operation, units)
+    if not wire then return end
+    local queued = false
+    while not wire.consume(method, path, units) do
+        if not queued then wire.queue(method, path, 1, operation); queued = true end
+        task.wait()
+    end
+    if queued then wire.queue(method, path, -1, operation) end
 end
 
 local DataStore = {}
@@ -132,80 +216,60 @@ end
 local function make_full_key(self, key)
     if key == nil then error("Argument 1 missing or nil", 0) end
     local k = tostring(key)
-    if #k == 0 then error("Key name can't be empty", 0) end
+    local name = k
     if self.all then
-        if not string.find(k, "/", 1, true) then
-            error("Key name must contain a '/' when AllScopes is enabled", 0)
-        end
-        return k
+        local slash = string.find(k, "/", 1, true)
+        if not slash or slash == 1 then error("Invalid key format with allScopes = true.", 0) end
+        if slash > 51 then error("DataStore scope is too long", 0) end
+        name = string.sub(k, slash + 1)
     end
-    if #k > 50 then error("Key name can't be longer than 50 characters", 0) end
+    if #name == 0 then error("101: Key name can't be empty.", 0) end
+    if #name > 50 then error("102: Key name exceeds the 50 character limit.", 0) end
+    if self.all or self.ordered then return k end
     return self.scope .. "/" .. k
 end
 
-local function std_store(self, create_if_missing)
-    local d = ensure_db()
-    local s = d.standard[self.store_key]
-    if not s and create_if_missing then
-        local t = now_ms()
-        s = { name = self.raw_name, created = t, updated = t, keys = {} }
-        d.standard[self.store_key] = s
-    end
-    return s
+local function std_store(self)
+    return ensure_db().standard[self.store_key]
 end
 
-local function ord_store(self, create_if_missing)
-    local d = ensure_db()
-    local by_name = d.ordered[self.store_key]
-    if not by_name then
-        if not create_if_missing then return nil end
-        by_name = {}
-        d.ordered[self.store_key] = by_name
-    end
-    local by_scope = by_name[self.scope]
-    if not by_scope and create_if_missing then
-        by_scope = {}
-        by_name[self.scope] = by_scope
-    end
-    return by_scope
+local function ord_store(self)
+    local by_name = ensure_db().ordered[self.store_key]
+    return by_name and by_name[self.scope]
+end
+
+local function set_ordered(self, key, value)
+    local id = "o\0" .. self.store_key .. "\0" .. self.scope .. "\0" .. key
+    commit({ k = "o", store = self.store_key, scope = self.scope, key = key, value = value }, id, id)
 end
 
 local function current_record(self, full_key)
-    local s = std_store(self, false)
+    local s = std_store(self)
     if not s then return nil, nil end
     local entry = s.keys[full_key]
     if not entry or not entry.current then return nil, entry end
     return entry.versions[entry.current], entry
 end
 
-local function next_version(t)
-    local d = ensure_db()
-    d.version_n = (tonumber(d.version_n) or 0) + 1
-    return string.format("%016X.%010d.%016X.01", t, d.version_n, t)
-end
-
-local function write_std(self, full_key, value, ids, metadata)
-    local s = std_store(self, true)
+-- A key keeps one version for each UTC hour it is written in: a write over a
+-- version of the same hour replaces it (creator docs, "Versioning, listing,
+-- and caching"). A removal is a version of its own.
+local HOUR = 3600000
+local function write_std(self, full_key, value, ids, metadata, deleted)
+    local last, entry = current_record(self, full_key)
     local t = now_ms()
-    s.updated = t
-    local entry = s.keys[full_key]
-    if not entry then
-        entry = { created = t, current = nil, versions = {} }
-        s.keys[full_key] = entry
-    end
-    local first_created = entry.created or t
+    local n = (tonumber(db.version_n) or 0) + 1
+    local over = last and not deleted and last.updated // HOUR == t // HOUR and last.version or nil
     local rec = {
-        version = next_version(t),
+        version = string.format("%016X.%010d.%016X.01", t, n, t),
         value = copy(value),
-        created = first_created,
+        created = entry and entry.created or t,
         updated = t,
         ids = copy(ids or {}),
         metadata = copy(metadata or {}),
-        deleted = false,
+        deleted = deleted == true,
     }
-    table.insert(entry.versions, rec)
-    entry.current = #entry.versions
-    persist()
+    commit({ k = "w", store = self.store_key, key = full_key, n = n, rec = rec, over = over }, rec.version, over)
     return rec
 end
 
@@ -226,12 +290,25 @@ local function notify(self, key, value)
     if event then event:Fire(copy(value)) end
 end
 
-function DataStore:GetAsync(key)
-    if self.ordered then
-        local os_tbl = ord_store(self, false)
-        return os_tbl and copy(os_tbl[tostring(key)]) or nil
+-- (a value read or written less than four seconds ago comes from the cache,
+-- which costs no request)
+local function read(self, fk, uncached)
+    local at = self.cached[fk]
+    if uncached or not at or time() - at >= 4 then
+        request("GET", self.ordered and "/v1/" or "/v2/", "GetAsync")
+        self.cached[fk] = time()
     end
+end
+
+local function write_path(self) return self.ordered and "/v1/" or "/v2/" end
+
+function DataStore:GetAsync(key, options)
     local fk = make_full_key(self, key)
+    read(self, fk, options ~= nil and options.UseCache == false)
+    if self.ordered then
+        local os_tbl = ord_store(self)
+        return os_tbl and copy(os_tbl[fk]) or nil
+    end
     local rec = current_record(self, fk)
     if not rec then return nil end
     return copy(rec.value), key_info(rec)
@@ -239,14 +316,14 @@ end
 
 function DataStore:SetAsync(key, value, ids, options)
     validate_value(value, self.ordered, 1)
+    local fk = make_full_key(self, key)
+    request("POST", write_path(self), "SetAsync")
+    self.cached[fk] = time()
     if self.ordered then
-        local os_tbl = ord_store(self, true)
-        os_tbl[tostring(key)] = value
-        persist()
+        set_ordered(self, fk, value)
         notify(self, key, value)
         return nil
     end
-    local fk = make_full_key(self, key)
     local rec = write_std(self, fk, value, ids, options_metadata(options))
     notify(self, key, value)
     return rec.version
@@ -274,10 +351,14 @@ function DataStore:BatchGetAsync(keys)
     if type(keys) ~= "table" then error("Unable to cast value to Array", 0) end
     if #keys == 0 then error("OrderedDataStore BatchGetAsync keys array cannot be empty.", 0) end
     if #keys > 100 then error("OrderedDataStore BatchGetAsync exceeded the 100 key limit.", 0) end
-    local os_tbl = ord_store(self, false) or {}
-    local out = {}
     for _, key in ipairs(keys) do
         if type(key) ~= "string" then error("513: Attribute keys format is invalid", 0) end
+        make_full_key(self, key)
+    end
+    request("POST", "/v1/multi-get", "BatchGetAsync", #keys)
+    local os_tbl = ord_store(self) or {}
+    local out = {}
+    for _, key in ipairs(keys) do
         if os_tbl[key] ~= nil then out[key] = { value = copy(os_tbl[key]) } end
     end
     return out
@@ -285,26 +366,27 @@ end
 
 function DataStore:UpdateAsync(key, fn)
     if type(fn) ~= "function" then error("Unable to cast value to Function", 0) end
+    local fk = make_full_key(self, key)
+    read(self, fk)
     if self.ordered then
-        local k = tostring(key)
-        local os_tbl = ord_store(self, false)
-        local current = os_tbl and copy(os_tbl[k]) or nil
-        local new = fn(current)
-        if new ~= nil then
-            validate_value(new, true, 6)
-            ord_store(self, true)[k] = new
-            persist()
-            notify(self, key, new)
-        end
+        local os_tbl = ord_store(self)
+        local new = __rs_transform(fn, os_tbl and os_tbl[fk])
+        if new == nil then return nil end
+        validate_value(new, true, 6)
+        request("POST", "/v1/", "UpdateAsync")
+        set_ordered(self, fk, new)
+        notify(self, key, new)
         return new
     end
-    local fk = make_full_key(self, key)
-    local rec = current_record(self, fk)
-    local current = rec and copy(rec.value) or nil
-    local old_info = rec and key_info(rec) or nil
-    local new, ids, metadata = fn(current, old_info)
-    if new == nil then return nil end
-    validate_value(new, false, 6)
+    local rec, new, ids, metadata
+    repeat
+        rec = current_record(self, fk)
+        new, ids, metadata = __rs_transform(fn, rec and copy(rec.value), rec and key_info(rec))
+        if new == nil then return nil end
+        validate_value(new, false, 6)
+        request("POST", "/v2/", "UpdateAsync")
+        -- (written meanwhile by another script: the callback runs again)
+    until (current_record(self, fk) or {}).version == (rec or {}).version
     if rec then
         if ids == nil then ids = rec.ids end
         if metadata == nil then metadata = rec.metadata end
@@ -319,20 +401,16 @@ function DataStore:IncrementAsync(key, delta, ids, options)
     if type(delta) ~= "number" or delta % 1 ~= 0 or math.abs(delta) == math.huge then
         error("Unable to cast value to int64", 0)
     end
+    local fk = make_full_key(self, key)
+    request("POST", write_path(self), "IncrementAsync")
+    self.cached[fk] = time()
     if self.ordered then
-        local k = tostring(key)
-        local os_tbl = ord_store(self, true)
-        local cur = os_tbl[k]
-        if cur ~= nil and type(cur) ~= "number" then
-            error("104: Cannot increment non-numeric value", 0)
-        end
-        local v = (cur or 0) + delta
-        os_tbl[k] = v
-        persist()
+        local os_tbl = ord_store(self)
+        local v = (os_tbl and os_tbl[fk] or 0) + delta
+        set_ordered(self, fk, v)
         notify(self, key, v)
         return v
     end
-    local fk = make_full_key(self, key)
     local rec = current_record(self, fk)
     local cur = rec and rec.value or nil
     if cur ~= nil and type(cur) ~= "number" then
@@ -350,47 +428,28 @@ function DataStore:IncrementAsync(key, delta, ids, options)
 end
 
 function DataStore:RemoveAsync(key)
+    local fk = make_full_key(self, key)
+    request(self.ordered and "POST" or "DELETE", self.ordered and "/v1/remove?" or "/v2/", "RemoveAsync")
+    self.cached[fk] = nil
     if self.ordered then
-        local k = tostring(key)
-        local os_tbl = ord_store(self, false)
-        local old = os_tbl and os_tbl[k] or nil
-        if os_tbl and old ~= nil then
-            os_tbl[k] = nil
-            persist()
-        end
+        local os_tbl = ord_store(self)
+        local old = os_tbl and os_tbl[fk]
+        if old ~= nil then set_ordered(self, fk, nil) end
         notify(self, key, nil)
         return old
     end
-    local fk = make_full_key(self, key)
-    local rec, entry = current_record(self, fk)
-    if not rec or not entry then
-        notify(self, key, nil)
-        return nil
-    end
-    local old_val = copy(rec.value)
-    local old_info = key_info(rec)
-    local t = now_ms()
-    local s = std_store(self, true)
-    s.updated = t
-    table.insert(entry.versions, {
-        version = next_version(t),
-        value = nil,
-        created = entry.created or t,
-        updated = t,
-        ids = {},
-        metadata = {},
-        deleted = true,
-    })
-    entry.current = nil
-    persist()
+    local rec = current_record(self, fk)
+    if rec then write_std(self, fk, nil, nil, nil, true) end
     notify(self, key, nil)
-    return old_val, old_info
+    if rec then return copy(rec.value), key_info(rec) end
+    return nil
 end
 
 function DataStore:GetVersionAsync(key, version)
     if self.ordered then error("GetVersionAsync is not supported on OrderedDataStore", 0) end
     if version == nil then error("Argument 2 missing or nil", 0) end
     local fk = make_full_key(self, key)
+    request("GET", "/v2/&version=", "GetAsync")
     local _, entry = current_record(self, fk)
     if not entry then return nil, nil end
     local want = tostring(version)
@@ -407,6 +466,7 @@ function DataStore:GetVersionAtTimeAsync(key, timestamp)
     if self.ordered then error("GetVersionAtTimeAsync is not supported on OrderedDataStore", 0) end
     if type(timestamp) ~= "number" then error("Unable to cast value to int64", 0) end
     local fk = make_full_key(self, key)
+    request("GET", "/v2/&version=", "GetAsync")
     local _, entry = current_record(self, fk)
     if not entry then return nil, nil end
     local best = nil
@@ -424,23 +484,8 @@ function DataStore:RemoveVersionAsync(key, version)
     if self.ordered then error("RemoveVersionAsync is not supported on OrderedDataStore", 0) end
     if version == nil then error("Argument 2 missing or nil", 0) end
     local fk = make_full_key(self, key)
-    local _, entry = current_record(self, fk)
-    if not entry then return end
-    local want = tostring(version)
-    for i, v in ipairs(entry.versions) do
-        if v.version == want then
-            table.remove(entry.versions, i)
-            if entry.current ~= nil then
-                if entry.current == i then
-                    entry.current = nil
-                elseif entry.current > i then
-                    entry.current = entry.current - 1
-                end
-            end
-            persist()
-            return
-        end
-    end
+    request("DELETE", "/v2/&version=", "RemoveAsync")
+    commit({ k = "x", store = self.store_key, key = fk, version = tostring(version) })
 end
 
 local function make_cursor_pages(class, items, cursors)
@@ -462,7 +507,8 @@ function DataStore:ListKeysAsync(prefix, n, cursor, excludeDeleted)
     local limit = page_size(n, 0, 100)
     if limit == 0 then limit = 50 end
     cursor = cursor or ""
-    local s = std_store(self, false)
+    request("GET", "/v2/objects?", "GetAsync")
+    local s = std_store(self)
     local matched = {}
     if s then
         local scope_prefix = self.all and prefix or (self.scope .. "/" .. prefix)
@@ -495,6 +541,7 @@ function DataStore:ListVersionsAsync(key, sortDirection, minDate, maxDate, n)
     if limit == 0 then limit = 50 end
     local desc = sortDirection ~= nil and sortDirection.Name == "Descending"
     local fk = make_full_key(self, key)
+    request("GET", "/v2/versions?", "GetAsync")
     local _, entry = current_record(self, fk)
     local matched = {}
     if entry then
@@ -535,7 +582,8 @@ end
 
 function DataStore:GetSortedAsync(ascending, page_size_arg, min_value, max_value)
     local size = page_size(page_size_arg, 50, 100)
-    local os_tbl = ord_store(self, false) or {}
+    request("GET", "/v1/list?", "GetSorted")
+    local os_tbl = ord_store(self) or {}
     local rows = {}
     for k, v in pairs(os_tbl) do
         local num = tonumber(v)
@@ -597,6 +645,7 @@ local function check_server()
 end
 
 local function get_store(self, name, scope, ordered, options, is_global)
+    local all = not ordered and typeof(options) == "Instance" and options:IsA("DataStoreOptions") and options.AllScopes
     if not is_global then
         if name == nil then error("Argument 1 missing or nil", 0) end
         name = coerce_store_str(name)
@@ -606,8 +655,10 @@ local function get_store(self, name, scope, ordered, options, is_global)
             scope = "global"
         else
             scope = coerce_store_str(scope)
-            if #scope == 0 then error("DataStore scope can't be empty string", 0) end
+            -- (every scope is asked for with the empty one: DataStoreOptions.AllScopes)
+            if #scope == 0 and not all then error("DataStore scope can't be empty string", 0) end
             if #scope > 50 then error("DataStore scope is too long", 0) end
+            if #scope > 0 and all then error("DataStore scope must be an empty string when AllScopes is true", 0) end
         end
         if options ~= nil then
             if typeof(options) ~= "Instance" then error("Unable to cast value to Object", 0) end
@@ -620,13 +671,17 @@ local function get_store(self, name, scope, ordered, options, is_global)
     check_server()
     if not warned_store then
         warned_store = true
-        if io_save then
+        if io.since then
+            -- (one line for the game, not one for each Actor's VM)
+            if io.announce() then
+                warn("DataStoreService: this is an offline test copy. Data is kept while this preview stays open and is never sent to Roblox.")
+            end
+        elseif io.save then
             warn("DataStores in Roblox editor are persisted locally for offline testing")
         else
             warn("DataStores in Roblox editor keep data in memory for this play session only")
         end
     end
-    local all = (not ordered) and ((options and options.AllScopes) == true)
     local store_key = is_global and "__global" or name
     local cache_key = (ordered and "ordered:" or "standard:") .. store_key .. "\0" .. scope .. "\0" .. tostring(all)
     if stores[cache_key] then return stores[cache_key] end
@@ -637,6 +692,7 @@ local function get_store(self, name, scope, ordered, options, is_global)
         scope = scope,
         ordered = ordered,
         all = all,
+        cached = {},
     }, DataStore)
     if create then
         local obj = create(ordered and "OrderedDataStore" or "DataStore")
@@ -671,6 +727,7 @@ function M.ListDataStoresAsync(self, prefix, n, cursor)
     local limit = page_size(n, 0, 100)
     if limit == 0 then limit = 50 end
     cursor = cursor or ""
+    request("GET", "/v2/datastores?", "GetAsync")
     local d = ensure_db()
     local matched = {}
     for skey, s in pairs(d.standard) do

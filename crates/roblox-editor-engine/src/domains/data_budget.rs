@@ -248,6 +248,17 @@ pub fn queue(lua: &Lua, method: &str, path: &str, delta: i32, operation: &str) -
     }
     Ok(())
 }
+/// The two calls the backends pay for a request with.
+pub fn wire(lua: &Lua) -> mlua::Result<mlua::Table> {
+    let t = lua.create_table()?;
+    t.set("consume", lua.create_function(|lua, (method, path, units): (String, String, Option<usize>)| {
+        consume(lua, &method, &path, units.unwrap_or(1))
+    })?)?;
+    t.set("queue", lua.create_function(|lua, (method, path, delta, op): (String, String, i32, String)| {
+        queue(lua, &method, &path, delta, &op)
+    })?)?;
+    Ok(t)
+}
 #[cfg(test)]
 mod tests {
     use super::*;
