@@ -6136,7 +6136,10 @@ mod world_mouse_tests {
         }
 
         // Hold the tool and click once -> both tool mouse and player mouse fire.
+        // (between ticks the shown client's DataModel is in front)
+        game.server_front();
         game.equip_first_tool();
+        game.shown_front();
         game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
         game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
         if let Some(s) = game.play.as_mut() {
@@ -6145,7 +6148,9 @@ mod world_mouse_tests {
         game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
 
         // Put it away and click again -> tool mouse must NOT fire; PlayerMouse still fires.
+        game.server_front();
         game.unequip_tool();
+        game.shown_front();
         game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
         if let Some(s) = game.play.as_mut() {
             s.game.input.buttons.push((1, true));
