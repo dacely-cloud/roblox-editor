@@ -3482,7 +3482,12 @@ fn part_draw_with_ctx(
         } else {
             None
         },
-        decal_size: if head_mesh || legacy_shape { draw_size } else { size },
+        decal_size: if head_mesh || legacy_shape {
+            // The side a picture lies on is the part's, not the turned shape's.
+            if draw_rot == Mat3::IDENTITY { draw_size } else { Vec3::new(draw_size.y, draw_size.x, draw_size.z) }
+        } else {
+            size
+        },
         decal_offset: if legacy_shape { draw_offset } else { Vec3::ZERO },
         // A skinned MeshPart redraws when a Bone or its FaceControls changes (skin.rs).
         skinned,

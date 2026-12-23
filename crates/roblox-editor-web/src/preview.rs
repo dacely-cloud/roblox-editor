@@ -545,6 +545,7 @@ impl Player {
             playback.show_typed(game);
         }
         self.profiler.frame(&self.context, game, false);
+        roblox_editor_engine::runtime::domains::assets_cloud::capture::frame_tick(&self.context, game.viewport_rect);
         roblox_editor_player::profiler_counters::sample(game);
         // Diagnostics stay on this canvas. Never expose adapter identifiers to the parent.
         let samples = game.renderer.as_ref().and_then(|renderer| renderer.viewport_samples());

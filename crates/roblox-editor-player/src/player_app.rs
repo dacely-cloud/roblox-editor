@@ -636,6 +636,12 @@ pub fn run() -> eframe::Result<()> {
                 }
                 playing
             },
+            None,
+            offscreen::FilmApp {
+                game: |app| &mut app.game,
+                playing: |app| app.game.is_playing() && app.run.play_game_time.is_some(),
+                finish: |app, ctx| app.run.finish_run(&app.game, ctx, "film", []),
+            },
         );
         drain_render_thread();
         std::process::exit(code.max(EXIT_CODE.load(std::sync::atomic::Ordering::Relaxed)));

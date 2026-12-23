@@ -7,7 +7,8 @@ local M, R = ...
 --   fire(inst, event, ...), create(class), side() -> "Server"|"Client"|"Run",
 --   web(kind, a, b) -> 0, value | 1, error | 2 (pending), guid(),
 --   load_character(player), kick(player, message), pages(inst, rows, size),
---   text_source_of(channel, user_id), text_channels(root)
+--   text_source_of(channel, user_id), text_channels(root),
+--   flood_limit() -> messages, seconds
 
 -- Services are looked up when used (this loads before `game` exists).
 local svc = setmetatable({}, { __index = function(_, k) return game:GetService(k) end })
@@ -1435,7 +1436,24 @@ local function make_text_source(ch, player, can_send)
 	return s
 end
 
--- Server: a client's message/command/whisper/legacy chat arrived.
+-- When each player's last messages arrived, for the server's flood check.
+local said_at = setmetatable({}, { __mode = "k" })
+
+-- Whether `player` sends too often. A message that is refused does not count.
+local function floods(player)
+	local most, period = R.flood_limit()
+	local now, kept = time(), {}
+	for _, at in said_at[player] or {} do
+		if now - at < period then table.insert(kept, at) end
+	end
+	said_at[player] = kept
+	if #kept >= most then return true end
+	table.insert(kept, now)
+	return false
+end
+
+-- Server: a client's message/command/whisper/legacy chat arrived. Returns who
+-- hears it, and "flood" for a message only its sender hears of, as refused.
 function __rs_pc_server_receive(player, channel, kind, text, raw_text, metadata, id, target_uid)
 	if kind == "legacy" then
 		local cb_res = M.InvokeChatCallback(svc.Chat, Enum.ChatCallbackType.OnServerReceivingMessage, {
@@ -1495,6 +1513,7 @@ function __rs_pc_server_receive(player, channel, kind, text, raw_text, metadata,
 	R.fire(player, "Chatted", raw_text, recipient)
 
 	if src == nil or not src.CanSend or utf8_count(raw_text) > 200 then return {} end
+	if floods(player) then return { player.UserId }, "flood" end
 
 	local deliver = {}
 	local cb = __rs_get_callback(channel, "ShouldDeliverCallback")
@@ -1543,6 +1562,22 @@ function __rs_pc_client_receive(channel, sender_id, kind, text, raw_text, metada
 
 	if not channel then return end
 	local src = source_of(channel, sender_id)
+	if kind == "flood" then
+		-- (the same MessageId: the sender's chat window marks the line it shows)
+		local refused = new_message({
+			Text = text,
+			TextChannel = channel,
+			TextSource = src,
+			Status = STATUS.Floodchecked,
+			MessageId = id,
+			Metadata = metadata,
+			PrefixText = prefix_for(channel, sender),
+		})
+		run_incoming(refused)
+		R.fire(svc.TextChatService, "MessageReceived", refused)
+		R.fire(channel, "MessageReceived", refused)
+		return
+	end
 	local m = new_message({
 		Text = text,
 		TextChannel = channel,
@@ -1742,9 +1777,9 @@ local client_ready = false
 local expchat_target_synced = false
 local last_tabs_enabled = false
 local last_local_team = nil
-local function client_setup(dt)
+local function client_setup()
 	local ui = ensure_ui()
-	if ui then ui.step(dt) end
+	if ui then ui.step() end
 	if not tcs_enabled() then
 		return ui ~= nil or svc.Players.LocalPlayer == nil
 	end
@@ -1959,7 +1994,7 @@ function __rs_character_appearance_loaded(player, character)
 	end
 end
 
-function __rs_pc_step(dt)
+function __rs_pc_step()
 	local s = side()
 	if s ~= "Client" then
 		server_setup()
@@ -1967,7 +2002,7 @@ function __rs_pc_step(dt)
 		return false
 	end
 	if s == "Client" then
-		return client_setup(dt)
+		return client_setup()
 	end
 	return false
 end

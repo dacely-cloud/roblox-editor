@@ -1,5 +1,6 @@
 // Run from the checkout after scripts/build-nexa-preview.sh. No npm install needed.
 import assert from 'node:assert/strict';
+import {isDeepStrictEqual} from 'node:util';
 import {spawn} from 'node:child_process';
 import {once} from 'node:events';
 import {createReadStream} from 'node:fs';
@@ -549,17 +550,27 @@ async function verify(browser, host, origin, layout, size) {
           stats: count(250, 18, 180, 32, dark) > 3000 && count(250, 18, 180, 32, (r, g, b) => Math.min(r, g, b) > 200) > 30,
           profiler: count(40, 160, 520, 200, dark) > 60000,
         };`);
-      assert.deepEqual(await overlays(0), {stats: false, profiler: false});
+      // Waits for a frame that shows it: a software renderer can need seconds for one.
+      const expectOverlays = async expected => {
+        const deadline = Date.now() + 45000;
+        let actual = await overlays(0);
+        while (!isDeepStrictEqual(actual, expected) && Date.now() < deadline) actual = await overlays(300);
+        assert.deepEqual(actual, expected);
+      };
+      await expectOverlays({stats: false, profiler: false});
       await press('F7', 118, 'F7', 10);
-      assert.deepEqual(await overlays(900), {stats: true, profiler: false});
+      await expectOverlays({stats: true, profiler: false});
       await press('F6', 117, 'F6', 2);
-      assert.deepEqual(await overlays(900), {stats: true, profiler: true});
+      await expectOverlays({stats: true, profiler: true});
       await press('F6', 117, 'F6', 2);
+      // (the open profiler has the keyboard)
+      await expectOverlays({stats: true, profiler: false});
       await press('F7', 118, 'F7', 10);
-      assert.deepEqual(await overlays(900), {stats: false, profiler: false});
+      await expectOverlays({stats: false, profiler: false});
       console.log('Performance Stats and the MicroProfiler opened and closed.');
       async function expectQuality(level, aa) {
-        for (let attempt = 0; attempt < 30; ++attempt) {
+        const deadline = Date.now() + 45000;
+        while (Date.now() < deadline) {
           const actual = await renderQuality();
           if (actual.level === level && actual.aa === aa) return;
           await pause(100);
@@ -570,19 +581,22 @@ async function verify(browser, host, origin, layout, size) {
       await press('Tab', 9);
       await press('ArrowLeft', 37);
       await expectQuality('20', aa);
-      // Tap the middle of the Settings slider on the 600 × 400 fixture.
-      await pause(900);
-      for (const type of ['mouseMoved', 'mousePressed', 'mouseReleased']) {
-        await call('Input.dispatchMouseEvent', {
-          type, x: 409, y: 114, button: 'left', buttons: type === 'mousePressed' ? 1 : 0, clickCount: 1
-        });
-        await pause(90);
+      // Tap the middle of the Settings slider on the 600 × 400 fixture. The menu takes
+      // no tap before it has slid in, so tap until one is taken.
+      for (const deadline = Date.now() + 45000; (await renderQuality()).level === '20' && Date.now() < deadline;) {
+        for (const type of ['mouseMoved', 'mousePressed', 'mouseReleased']) {
+          await call('Input.dispatchMouseEvent', {
+            type, x: 409, y: 114, button: 'left', buttons: type === 'mousePressed' ? 1 : 0, clickCount: 1
+          });
+          await pause(90);
+        }
+        // Another tap only when this one has had its frame.
+        for (let i = 0; i < 80 && (await renderQuality()).level === '20'; i++) await pause(100);
       }
       await expectQuality('11', 'edge-filter');
       await press('Home', 36);
       await expectQuality('1', 'edge-filter');
       await command('restart', 'playing');
-      await pause(900);
       await expectQuality('1', 'edge-filter');
       await press('Escape', 27);
       await press('Tab', 9);

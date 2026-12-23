@@ -1369,6 +1369,9 @@ pub fn sky_orientation(d: &Document) -> Vec3 {
         .unwrap_or(Vec3::ZERO)
 }
 
+/// The faces of Studio's default sky. The gradient sky is drawn where they are absent.
+pub const DEFAULT_SKY: &str = "rbxasset://textures/sky/sky512_";
+
 /// The six skybox images (Bk, Dn, Ft, Lf, Rt, Up order as Sky names them):
 /// the Sky's own, else Studio's default sky.
 pub fn sky_faces(d: &Document) -> [String; 6] {
@@ -1390,7 +1393,7 @@ pub fn sky_faces(d: &Document) -> [String; 6] {
             _ => None,
         });
         out[i] =
-            own.unwrap_or_else(|| format!("rbxasset://textures/sky/sky512_{}.tex", defaults[i]));
+            own.unwrap_or_else(|| format!("{DEFAULT_SKY}{}.tex", defaults[i]));
     }
     out
 }

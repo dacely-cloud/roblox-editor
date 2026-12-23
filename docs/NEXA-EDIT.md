@@ -25,6 +25,7 @@ All fields are optional. Extra fields cause errors.
 | `output` | Absolute path to a `.rbxl` or `.rbxlx` destination in an existing directory, or `.rbxm` or `.rbxmx` when using `selection`. After a successful edit, a same-directory rename replaces the destination. Omit to inspect or dry-run edits in memory. |
 | `selection` | Export one instance and its descendants after the edit, such as `Workspace.Lamp` or `ReplicatedStorage["Wave.01"]`. Requires a model output. Missing names, ambiguous sibling names and services are rejected. |
 | `depth` | Tree depth from the DataModel, 0–16, default 3. Set 0 to omit rows. |
+| `without` | Paths of instances to leave out of `digest`, the SHA-256 that the reply then gives of the opened place. It stays the same while only those instances change, whatever the file's own bytes are. Of a prepared place only the place counts, not the assets packed with it. |
 
 When a saved place has visible parts and its current camera has no stored
 `CFrame`, the VM fits an opening view to the level before encoding it. An

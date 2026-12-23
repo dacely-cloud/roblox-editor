@@ -2,6 +2,10 @@
 
 Our fixed-step, non-rendering Play harness measures client pose changes per simulated second. It traces Luau assignments, PivotTo, tween creation and constraint targets to their writers. We ignore one-off placements, require four intervals between changes and exclude pauses over 0.5 seconds so a parked vehicle does not dilute a drive. These are diagnostic heuristics for finding sustained stepping. Each line reports a representative moving object. Test deliberate steps separately. Missing, stationary or unexercised motion gives no evidence of smoothness. The rate does not measure GPU throughput or live network delivery.
 
+## Sweep of fast parts
+
+A part that moves more than 0.2 studs, and half its smallest half-extent, in one solve is swept along its way, so that it does not pass through a thin wall. The engine adds this sweep, Roblox documents none. A sweep that ends no deeper in what it met than half that half-extent is left to the contacts, as a shorter step is: a part that rolls or slides fast over floor parts meets them that way on every solve.
+
 ## Adaptive solver estimates
 
 The fork requests 120 Hz at twice default gravity and 240 Hz at four times default gravity or three island joints. These cutoffs are estimates. [Adaptive timestepping](https://create.roblox.com/docs/physics/adaptive-timestepping) lists speed, acceleration and mechanism complexity without thresholds.
@@ -567,6 +571,7 @@ now sit where Place A puts them (Attachment.WorldCFrame was missing).
 | ClickDetector | MouseClick / RightMouseClick (player), MouseHoverEnter / MouseHoverLeave; the detector can sit in the part or any Model above it; within MaxActivationDistance (default 32) of the character; hand cursor over clickable parts | Roblox docs |
 | Mouse | Player:GetMouse(): Hit, Target, Origin, UnitRay, X, Y, ViewSizeX/Y; Button1/2 Down/Up | Roblox docs |
 | Chat | "/" opens a chat box over the viewport; Enter fires Player.Chatted(message) on both sides and shows the line for 30 s; ServerScriptService.ChatServiceRunner with a ChatService stand-in module is added when missing | Roblox docs; the stand-in is roblox-editor's own |
+| Chat flood check | the server refuses a player's message after 7 in 15 s: nobody else gets it, and the sender's MessageReceived has Status Floodchecked and the message's MessageId; refused messages do not count | the status: Roblox docs (TextChatMessageStatus); the rate, that refused messages do not count and that Player.Chatted still fires: estimated, Roblox publishes none of them |
 | Sound | Play, Stop, Pause, Resume, Playing, Looped, Volume, PlaybackSpeed, TimePosition, TimeLength, IsPlaying; Played / Stopped / Paused / Resumed / Ended / DidLoop; real audio (Ogg, MP3, WAV, FLAC) from the content folder, files or asset ids; sounds saved Playing start with the game; sounds in parts fade as min(1, RollOffMinDistance / distance), silent past RollOffMaxDistance | Roblox docs; Volume above 1 grows as 1 + 0.5·ln(v) (estimated) |
 | Humanoid | Health / MaxHealth / Died / TakeDamage; MoveTo and WalkToPoint walk the player or an NPC at WalkSpeed (reached within 1 stud, gives up after 8 s, MoveToFinished); Jump; Sit and PlatformStand stop walking; LoadAnimation returns an AnimationTrack (Play / Stop / Stopped / Ended, no keyframes yet); EquipTool / UnequipTools; ChangeState(Jumping); accessories | Roblox docs; reach distance estimated |
 | Tools | StarterPack tools in the Backpack (their Scripts run there); hotbar over the viewport (keys 1–9 or click); equipping welds the Handle to the right hand (RightGripAttachment × Tool.Grip⁻¹), Equipped / Unequipped; left click fires Activated / Deactivated | Roblox docs |

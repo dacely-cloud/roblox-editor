@@ -24,7 +24,7 @@ use mlua::{Lua, MultiValue, Value};
 use rbx_dom_weak::types::{Enum, Ref, SharedString, Variant};
 use rbx_dom_weak::{ustr, InstanceBuilder};
 
-use super::csg::{self, Poly, Shape};
+use super::csg::{self, LocalTri, Poly, Shape, Tri};
 use roblox_editor_core::doc::{self, Document};
 use crate::ltypes::*;
 use roblox_editor_core::math::Xform;
@@ -121,8 +121,8 @@ fn shape_of_str(doc: &Document, r: Ref) -> Result<Shape, String> {
             return Ok(Shape::Block);
         };
         let off = roblox_editor_core::mesh_bvh::union_offset(&id);
-        return match roblox_editor_core::assets::mesh_colored_triangles(&id) {
-            Some(t) => Ok(Shape::ColoredMesh(t, off)),
+        return match roblox_editor_core::assets::mesh_faces(&id, color_of(doc, r)) {
+            Some(t) => Ok(Shape::Mesh(t, off)),
             None => Err("CSG: Improperly formed or stored Union. Missing child data. (error -6)".into()),
         };
     }
@@ -137,7 +137,7 @@ fn shape_of_str(doc: &Document, r: Ref) -> Result<Shape, String> {
         return Ok(Shape::Block);
     };
     let off = roblox_editor_core::mesh_bvh::union_offset(&id);
-    match roblox_editor_core::assets::mesh_triangles(&id) {
+    match roblox_editor_core::assets::mesh_faces(&id, color_of(doc, r)) {
         Some(t) => Ok(Shape::Mesh(t, off)),
         None => Err("CSG: Improperly formed or stored Union. Missing child data. (error -6)".into()),
     }
@@ -169,21 +169,23 @@ const COPIED: &[&str] = &[
 pub struct Piece {
     pub xf: Xform,
     pub size: Vec3,
+    /// Its mesh: CSGMDL for a PartOperation, a file mesh for a MeshPart.
     pub blob: Vec<u8>,
     pub tris: usize,
     pub phys: PhysicalConfig,
 }
 
 fn piece_in_str(
-    tris: &[([DVec3; 3], [f32; 3])],
+    tris: &[Tri],
     frame: Xform,
     centred: bool,
     collision_fidelity: u32,
+    mesh_part: bool,
 ) -> Result<Piece, String> {
     let rot = frame.rot;
     let inv = rot.transpose().as_dmat3();
     let origin = if centred { DVec3::ZERO } else { frame.pos.as_dvec3() };
-    let local: Vec<([DVec3; 3], [f32; 3])> = tris.iter().map(|(t, c)| (t.map(|p| inv * (p - origin)), *c)).collect();
+    let local: Vec<Tri> = tris.iter().map(|(t, c)| (t.map(|p| inv * (p - origin)), *c)).collect();
     let mut lo = DVec3::splat(f64::MAX);
     let mut hi = DVec3::splat(f64::MIN);
     for (t, _) in &local {
@@ -193,11 +195,15 @@ fn piece_in_str(
         }
     }
     let center = if centred { (lo + hi) * 0.5 } else { DVec3::ZERO };
-    let out: Vec<([Vec3; 3], [f32; 3])> = local.iter().map(|(t, c)| (t.map(|p| (p - center).as_vec3()), *c)).collect();
+    let out: Vec<LocalTri> = local.iter().map(|(t, c)| (t.map(|p| (p - center).as_vec3()), *c)).collect();
     if out.len() > MAX_TRIS {
         return Err("CSG: Resulting mesh after simplification has triangle count above the supported 20k limit! (error -14)".into());
     }
-    let blob = csg::csgmdl(&out).map_err(|_| "CSG: Resulting mesh after simplification has triangle count above the supported 20k limit! (error -14)".to_string())?;
+    let blob = if mesh_part {
+        csg::file_mesh(&out)
+    } else {
+        csg::csgmdl(&out).map_err(|_| "CSG: Resulting mesh after simplification has triangle count above the supported 20k limit! (error -14)".to_string())?
+    };
     let size = (hi - lo).as_vec3().max(Vec3::splat(0.001));
     let mut positions = Vec::with_capacity(out.len() * 3);
     for (tri, _) in &out {
@@ -217,12 +223,12 @@ fn piece_in_str(
 /// size and CSGMDL blob.
 /// With `centred` false the result keeps `frame` (its CFrame) and the
 /// geometry stays where it is in it (GeometryService).
-pub fn piece_in(tris: &[([DVec3; 3], [f32; 3])], frame: Xform, centred: bool) -> mlua::Result<Piece> {
-    piece_in_str(tris, frame, centred, physics_mesh::FIDELITY_DEFAULT).map_err(rt_err)
+pub fn piece_in(tris: &[Tri], frame: Xform, centred: bool) -> mlua::Result<Piece> {
+    piece_in_str(tris, frame, centred, physics_mesh::FIDELITY_DEFAULT, false).map_err(rt_err)
 }
 
 /// A result centred on its geometry, with rotation `rot`.
-pub fn piece(tris: &[([DVec3; 3], [f32; 3])], rot: Mat3) -> mlua::Result<Piece> {
+pub fn piece(tris: &[Tri], rot: Mat3) -> mlua::Result<Piece> {
     piece_in(tris, Xform { pos: Vec3::ZERO, rot }, true)
 }
 
@@ -313,7 +319,7 @@ fn build_result(
 /// Runs `op` of `main` with `others`: the result's world triangles, or
 /// empty when nothing remains. Positive parts are combined first so
 /// `NegateOperation`s always carve out regardless of selection order.
-fn run_op_str(doc: &Document, op: Op, main: Ref, others: &[Ref]) -> Result<(Vec<([DVec3; 3], [f32; 3])>, Xform), String> {
+fn run_op_str(doc: &Document, op: Op, main: Ref, others: &[Ref]) -> Result<(Vec<Tri>, Xform), String> {
     let (mut acc, xf) = polys_of_str(doc, main)?;
     let mut negatives = Vec::new();
     for &r in others {
@@ -344,7 +350,7 @@ fn run_op_snapshots(
     mut acc: Vec<Poly>,
     positives: Vec<Vec<Poly>>,
     negatives: Vec<Vec<Poly>>,
-) -> Vec<([DVec3; 3], [f32; 3])> {
+) -> Vec<Tri> {
     for p in positives {
         acc = match op {
             Op::Union => csg::union(acc, p),
@@ -487,8 +493,9 @@ enum CsgOutput {
         name: &'static str,
         pieces: Vec<Piece>,
     },
+    /// Pieces with the index of their sites and their CollisionFidelity.
     Fragments {
-        rows: Vec<(usize, Piece)>,
+        rows: Vec<(usize, u32, Piece)>,
     },
     /// Pieces by the index of the input each came from.
     Split {
@@ -584,7 +591,7 @@ fn begin_part_op(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::R
             }
             return Err("CSG: Result is empty (error -3)".into());
         }
-        let p = piece_in_str(&tris, Xform { pos: Vec3::ZERO, rot: xf.rot }, true, col_fid)?;
+        let p = piece_in_str(&tris, Xform { pos: Vec3::ZERO, rot: xf.rot }, true, col_fid, false)?;
         Ok(CsgOutput::PartOp { class, name: res_name, piece: Some(p) })
     }))
 }
@@ -610,7 +617,7 @@ fn begin_service_op(lua: &Lua, name: &str, args: &MultiValue) -> mlua::Result<u6
         let groups = if split { csg::split_apart(tris) } else { vec![tris] };
         let mut pieces = Vec::with_capacity(groups.len());
         for g in &groups {
-            pieces.push(piece_in_str(g, xf, false, col_fid)?);
+            pieces.push(piece_in_str(g, xf, false, col_fid, false)?);
         }
         Ok(CsgOutput::ServiceOp { class, name: res_name, pieces })
     }))
@@ -737,10 +744,15 @@ fn fragment_sites(lua: &Lua, args: &MultiValue) -> mlua::Result<MultiValue> {
 /// of `sites` (an array of sites makes one fragment of their cells). As
 /// Studio: an array of {Index = the site entry, Instance = MeshPart}, each
 /// MeshPart unparented with the part's CFrame and properties, its geometry
-/// off-centre in it, Size its extents.
+/// off-centre in it, Size its extents. With SplitApart (the default) a
+/// fragment that falls into several solids gives one part for each. In a
+/// call with arrays of sites, a fragment of a single site collides as its
+/// Hull. That the cut's faces take the part's colour is an estimate.
 fn begin_fragment(lua: &Lua, args: &MultiValue) -> mlua::Result<u64> {
     let part = opt_inst(&arg(args, 0)).ok_or_else(|| rt_err(UNKNOWN))?;
     let bad = || rt_err("GeometryService:FragmentAsync: `sites` must be an array where each element is either a Vector3 or an array of Vector3");
+    // Whether some fragment is given as an array of sites.
+    let mut nested = false;
     let groups: Vec<Vec<Vec3>> = match arg(args, 1) {
         Value::Table(t) => {
             let mut g = Vec::new();
@@ -749,6 +761,7 @@ fn begin_fragment(lua: &Lua, args: &MultiValue) -> mlua::Result<u64> {
                 if let Some(p) = v3(&v) {
                     g.push(vec![p]);
                 } else if let Value::Table(inner) = v {
+                    nested = true;
                     let mut ps = Vec::new();
                     for x in inner.sequence_values::<Value>() {
                         ps.push(v3(&x?).ok_or_else(bad)?);
@@ -762,69 +775,35 @@ fn begin_fragment(lua: &Lua, args: &MultiValue) -> mlua::Result<u64> {
         }
         _ => return Err(bad()),
     };
-    let all: Vec<Vec3> = groups.iter().flatten().copied().collect();
-    if all.len() > 10000 {
+    if groups.iter().map(Vec::len).sum::<usize>() > 10000 {
         return Err(rt_err("GeometryService:FragmentAsync: `sites` exceeds the maximum of 10000 elements."));
     }
-    option_keys(&arg(args, 2), &["CollisionFidelity", "RenderFidelity", "FluidFidelity"])?;
+    option_keys(&arg(args, 2), &["CollisionFidelity", "RenderFidelity", "FluidFidelity", "SplitApart"])?;
     let o = csg_options(lua, &arg(args, 2))?;
-    let (base, xf, snap) = {
+    let (base, xf, snap, color) = {
         let w = world(lua)?;
         let (base, xf) = polys_of(w.d(), part)?;
         let snap = snapshot_main_props(w.d(), Some(part));
-        (base, xf, snap)
+        (base, xf, snap, color_of(w.d(), part))
     };
     let col_fid = o.fid.collision;
+    let split = o.split;
     Ok(enqueue_csg_job(lua, snap, o.fid, move || {
-        // A cell: the part's polygons less every bisector's far half-space.
-        let (lo, hi) = base.iter().flat_map(|p| p.v.iter()).fold(
-            (DVec3::splat(f64::MAX), DVec3::splat(f64::MIN)),
-            |(a, b), v| (a.min(*v), b.max(*v)),
-        );
-        let big = (hi - lo).length() * 2.0 + 10.0;
+        let sites: Vec<Vec<DVec3>> = groups.iter().map(|g| g.iter().map(|s| s.as_dvec3()).collect()).collect();
         let mut rows = Vec::new();
-        for (gi, g) in groups.iter().enumerate() {
-            let mut acc: Vec<Poly> = Vec::new();
-            for s in g {
-                let s = s.as_dvec3();
-                let mut cell = base.clone();
-                for o2 in &all {
-                    let o2 = o2.as_dvec3();
-                    if g.iter().any(|x| x.as_dvec3() == o2) || o2 == s {
-                        continue;
-                    }
-                    let n = (o2 - s).normalize_or_zero();
-                    if n == DVec3::ZERO {
-                        continue;
-                    }
-                    let mid = (s + o2) * 0.5;
-                    let box_center = mid + n * big * 0.5;
-                    let half = Xform { pos: box_center.as_vec3(), rot: basis(n).as_mat3() };
-                    let cutter = csg::part_polys(&Shape::Block, &half, Vec3::splat(big as f32), [1.0; 3]);
-                    cell = csg::subtract(cell, cutter);
-                    if cell.is_empty() {
-                        break;
-                    }
-                }
-                acc = csg::union(acc, cell);
-            }
-            let tris = csg::triangles(&acc);
+        for (gi, polys) in super::fragment::fragments(&base, &xf, &sites, color).iter().enumerate() {
+            let tris = csg::triangles(polys);
             if tris.is_empty() {
                 continue;
             }
-            let p = piece_in_str(&tris, xf, false, col_fid)?;
-            rows.push((gi + 1, p));
+            let collision = if nested && groups[gi].len() == 1 { physics_mesh::FIDELITY_HULL } else { col_fid };
+            let solids = if split { csg::split_apart(tris) } else { vec![tris] };
+            for solid in &solids {
+                rows.push((gi + 1, collision, piece_in_str(solid, xf, false, collision, true)?));
+            }
         }
         Ok(CsgOutput::Fragments { rows })
     }))
-}
-
-/// An orthonormal basis whose Z axis is `n`.
-fn basis(n: DVec3) -> glam::DMat3 {
-    let up = if n.y.abs() < 0.9 { DVec3::Y } else { DVec3::X };
-    let x = up.cross(n).normalize();
-    let y = n.cross(x);
-    glam::DMat3::from_cols(x, y, n)
 }
 
 /// SplitApartAsync(parts, options): each PartOperation or MeshPart as one
@@ -871,7 +850,7 @@ fn begin_split_apart(lua: &Lua, args: &MultiValue) -> mlua::Result<u64> {
                 continue;
             }
             for g in &groups {
-                rows.push((i, piece_in_str(g, xf, !off_center, fid.collision)?));
+                rows.push((i, piece_in_str(g, xf, !off_center, fid.collision, inputs[i].mesh_part)?));
             }
         }
         Ok(CsgOutput::Split { inputs, rows })
@@ -891,8 +870,12 @@ fn mesh_part_from_snapshot(lua: &Lua, snap: &MainPropsSnapshot, fid: &Fid, p: Pi
     roblox_editor_core::assets::register_generated(&id, p.blob.clone());
     let mut w = world(lua)?;
     let d = w.dm();
-    let mut b = InstanceBuilder::new("MeshPart").with_name("MeshPart");
-    for (k, v) in &snap.copied {
+    // Its Color is white and tints the face colours (solid-modeling,
+    // "Colors and UVs").
+    let mut b = InstanceBuilder::new("MeshPart")
+        .with_name("MeshPart")
+        .with_property("Color", Variant::Color3uint8(rbx_dom_weak::types::Color3uint8::new(255, 255, 255)));
+    for (k, v) in snap.copied.iter().filter(|(k, _)| !matches!(*k, "Color" | "BrickColor")) {
         b = b.with_property(*k, v.clone());
     }
     let s = p.size;
@@ -976,7 +959,7 @@ fn begin_sweep(lua: &Lua, args: &MultiValue) -> mlua::Result<u64> {
         if tris.is_empty() {
             return Err("CSG: Result is empty (error -3)".into());
         }
-        let p = piece_in_str(&tris, part_xf, false, col_fid)?;
+        let p = piece_in_str(&tris, part_xf, false, col_fid, true)?;
         Ok(CsgOutput::Sweep { piece: p })
     }))
 }
@@ -1324,17 +1307,19 @@ fn ops_poll(lua: &Lua, id: u64) -> mlua::Result<MultiValue> {
                 Value::String(lua.create_string("CSG job not found")?),
             ]));
         };
-        let polled = if cfg!(test) {
-            match job.rx.recv() {
-                Ok(v) => Some(v),
-                Err(_) => Some(Err("CSG worker exited unexpectedly".into())),
+        // (Under --fixed-dt, and in the engine's tests, it waits here for the
+        // worker: not the script's own time.)
+        let polled = crate::runtime::outside_budget(lua, || {
+            if cfg!(test) {
+                job.rx.recv().map_err(|_| mpsc::TryRecvError::Disconnected)
+            } else {
+                roblox_editor_core::sim_clock::job_recv(&job.rx)
             }
-        } else {
-            match roblox_editor_core::sim_clock::job_recv(&job.rx) {
-                Ok(v) => Some(v),
-                Err(mpsc::TryRecvError::Empty) => None,
-                Err(mpsc::TryRecvError::Disconnected) => Some(Err("CSG worker exited unexpectedly".into())),
-            }
+        });
+        let polled = match polled {
+            Ok(v) => Some(v),
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => Some(Err("CSG worker exited unexpectedly".into())),
         };
         let Some(res) = polled else {
             return Ok(MultiValue::from_iter([Value::Boolean(false)]));
@@ -1381,8 +1366,8 @@ fn ops_poll(lua: &Lua, id: u64) -> mlua::Result<MultiValue> {
         }
         CsgOutput::Fragments { rows } => {
             let t = lua.create_table()?;
-            for (i, (index, p)) in rows.into_iter().enumerate() {
-                let r = mesh_part_from_snapshot(lua, &snap, &fid, p)?;
+            for (i, (index, collision, p)) in rows.into_iter().enumerate() {
+                let r = mesh_part_from_snapshot(lua, &snap, &Fid { collision, ..fid }, p)?;
                 let row = lua.create_table()?;
                 row.set("Index", index as f64)?;
                 row.set("Instance", inst_value(lua, r)?)?;
@@ -1695,7 +1680,7 @@ fn build_editor_csg(doc: &Document, op: &str, raw_parts: &[Ref]) -> Result<(Ref,
         return Err(format!("{op} failed: the result is empty"));
     }
     let col_fid = if all_neg { physics_mesh::FIDELITY_BOX } else { physics_mesh::FIDELITY_DEFAULT };
-    let p = piece_in_str(&tris, Xform { pos: Vec3::ZERO, rot: xf.rot }, true, col_fid)?;
+    let p = piece_in_str(&tris, Xform { pos: Vec3::ZERO, rot: xf.rot }, true, col_fid, false)?;
     let child = encode_child_data(doc, &parts, p.xf);
     let (class, name) = if all_neg {
         ("NegateOperation", "NegativePart")
@@ -1717,7 +1702,7 @@ fn build_editor_negate(doc: &Document, part: Ref) -> Result<InstanceBuilder, Str
     if tris.is_empty() {
         return Err("Negate failed: the result is empty".into());
     }
-    let p = piece_in_str(&tris, Xform { pos: Vec3::ZERO, rot: xf.rot }, true, physics_mesh::FIDELITY_BOX)?;
+    let p = piece_in_str(&tris, Xform { pos: Vec3::ZERO, rot: xf.rot }, true, physics_mesh::FIDELITY_BOX, false)?;
     let child = encode_child_data(doc, &[part], p.xf);
     Ok(build_result(
         doc,

@@ -2625,6 +2625,30 @@ pub fn joint_upgrade(doc: &Document) -> bool {
     true
 }
 
+fn starter_player_off(doc: &Document, key: &str) -> bool {
+    doc.find_child(doc.dom.root_ref(), "StarterPlayer")
+        .is_some_and(|sp| matches!(doc.prop(sp, key), Some(Variant::Bool(false))))
+}
+
+/// StarterPlayer.ClassicDeath: off, a dead character ragdolls.
+pub fn classic_death(doc: &Document) -> bool {
+    !starter_player_off(doc, "ClassicDeath")
+}
+
+/// Whether a player's character starts with Humanoid.BreakJointsOnDeath:
+/// StarterPlayer.ClassicDeath, and with the avatar joint upgrade also
+/// CharacterBreakJointsOnDeath.
+pub fn breaks_on_death(doc: &Document) -> bool {
+    classic_death(doc)
+        && !(joint_upgrade(doc) && starter_player_off(doc, "CharacterBreakJointsOnDeath"))
+}
+
+/// StarterPlayer.UserEmotesEnabled: a character comes with the emotes its
+/// player owns.
+pub fn user_emotes(doc: &Document) -> bool {
+    !starter_player_off(doc, "UserEmotesEnabled")
+}
+
 /// One upgraded joint as Studio 0.746 builds it (measured on a spawned
 /// R15 character): the BallSocketConstraint's UpperAngle, TwistLowerAngle,
 /// TwistUpperAngle, MaxFrictionTorque, and for the shoulders the rotation
@@ -2855,6 +2879,22 @@ fn add_r15_no_collisions(dom: &mut rbx_dom_weak::WeakDom, model: Ref) {
 /// Joint classes posed by an Animator through Transform.
 pub fn is_animated_joint(class: &str) -> bool {
     class == "Motor6D" || class == "AnimationConstraint"
+}
+
+/// The AnimationConstraints beside a ball socket of an upgraded rig: with
+/// them off the body is limp (the root's joint has no socket and stays).
+pub fn socketed_joints(doc: &Document, model: Ref) -> Vec<Ref> {
+    let ends = |r: Ref| ["Attachment0", "Attachment1"].map(|k| match doc.prop(r, k) {
+        Some(Variant::Ref(a)) if a.is_some() => Some(a),
+        _ => None,
+    });
+    let sockets: Vec<_> = ball_sockets(doc, model).into_iter().map(ends).collect();
+    doc.dom
+        .descendants_of(model)
+        .filter(|i| i.class == "AnimationConstraint")
+        .map(|i| i.referent())
+        .filter(|r| sockets.contains(&ends(*r)))
+        .collect()
 }
 
 /// The BallSocketConstraints of an upgraded rig.

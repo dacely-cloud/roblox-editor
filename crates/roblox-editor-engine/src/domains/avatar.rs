@@ -337,7 +337,12 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     let spawn_effects_enabled = lua.create_function(|lua, ()| {
         Ok(world(lua)?.d().spawn_effects_enabled())
     })?;
-    let refresh: mlua::Function = lua
+    let scales_done = lua.create_function(|lua, h: Value| {
+        let r = opt_inst(&h);
+        world(lua)?.scale_changes.retain(|c| Some(c.0) != r);
+        Ok(())
+    })?;
+    let (refresh, rescale): (mlua::Function, mlua::Function) = lua
         .load(include_str!("avatar_apply.luau"))
         .set_name("=roblox_editor.avatar.apply")
         .call((
@@ -355,8 +360,10 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             wrap_cage,
             wrap_target,
             roblox_editor_core::offline::enabled(),
+            scales_done,
         ))?;
     lua.set_named_registry_value("rs_wrap_deformer_refresh", refresh)?;
+    lua.set_named_registry_value("rs_avatar_rescale", rescale)?;
     let place_tree = lua.create_function(|lua, ()| {
         let tree = world(lua)?.d().avatar_rules();
         tree.map_or(Ok(Value::Nil), |r| inst_value(lua, r))
@@ -385,8 +392,68 @@ pub(super) fn died(lua: &Lua, humanoid: Ref) -> mlua::Result<()> {
     lua.named_registry_value::<mlua::Function>("rs_avatar_rules_died")?.call(inst_value(lua, humanoid)?)
 }
 
+/// Notes a write that resizes a character: one of the Humanoid's scale
+/// values, or AutomaticScalingEnabled. The next step resizes it once for all
+/// of them (when within the frame Roblox does so is not published).
+pub(crate) fn note_scale(w: &mut World, r: Ref, key: rbx_dom_weak::Ustr, before: Option<f64>) {
+    static VALUE: std::sync::LazyLock<rbx_dom_weak::Ustr> = std::sync::LazyLock::new(|| rbx_dom_weak::ustr("Value"));
+    static AUTOMATIC: std::sync::LazyLock<rbx_dom_weak::Ustr> =
+        std::sync::LazyLock::new(|| rbx_dom_weak::ustr("AutomaticScalingEnabled"));
+    if key != *VALUE && key != *AUTOMATIC || w.mode == RunMode::Edit {
+        return;
+    }
+    let dom = &w.d().dom;
+    let Some(inst) = dom.get_by_ref(r) else { return };
+    let (humanoid, name) = if key == *AUTOMATIC {
+        (r, "")
+    } else if inst.class == "NumberValue"
+        && matches!(
+            inst.name.as_str(),
+            "BodyTypeScale" | "BodyProportionScale" | "BodyWidthScale" | "BodyHeightScale" | "BodyDepthScale" | "HeadScale"
+        )
+    {
+        (inst.parent(), inst.name.as_str())
+    } else {
+        return;
+    };
+    if dom.get_by_ref(humanoid).is_none_or(|h| h.class != "Humanoid") {
+        return;
+    }
+    // The server resizes the characters it made; their parts replicate.
+    if w.side == Side::Client && w.server_humanoids.contains(&humanoid) {
+        return;
+    }
+    let entry = (humanoid, name.to_string(), before.unwrap_or(0.0));
+    if !w.scale_changes.iter().any(|(h, n, _)| (h, n) == (&entry.0, &entry.1)) {
+        w.scale_changes.push(entry);
+    }
+}
+
+fn step_scales(lua: &Lua) -> mlua::Result<()> {
+    if world(lua)?.scale_changes.is_empty() {
+        return Ok(());
+    }
+    let mut changes = std::mem::take(&mut world(lua)?.scale_changes);
+    let rescale: mlua::Function = lua.named_registry_value("rs_avatar_rescale")?;
+    while let Some(humanoid) = changes.first().map(|c| c.0) {
+        let old = lua.create_table()?;
+        for (h, name, before) in &changes {
+            if *h == humanoid {
+                old.set(name.as_str(), *before)?;
+            }
+        }
+        changes.retain(|c| c.0 != humanoid);
+        let there = world(lua)?.d().exists(humanoid);
+        if there {
+            rescale.call::<()>((inst_value(lua, humanoid)?, old))?;
+        }
+    }
+    Ok(())
+}
+
 pub fn step(lua: &Lua, _dt: f64) -> mlua::Result<()> {
     face::step(lua)?;
+    step_scales(lua)?;
     if world(lua).is_ok_and(|w| w.avatar_colliders) {
         let left: bool = lua.named_registry_value::<mlua::Function>("rs_avatar_rules_step")?.call(())?;
         world(lua)?.avatar_colliders = left;
@@ -465,6 +532,94 @@ print("face-pass")
         }
         let out = rt.leave().output;
         assert!(out.iter().any(|(_, t)| t.contains("face-pass")), "{out:?}");
+    }
+
+    /// Scale values set at runtime resize the body, its accessories and its
+    /// height, unless AutomaticScalingEnabled is off.
+    #[test]
+    fn scale_values_resize_an_r15_body() {
+        let mut d = Document::new_place();
+        let sss = d.find_child(d.dom.root_ref(), "ServerScriptService").unwrap();
+        let script = d.dom.insert(
+            sss,
+            InstanceBuilder::new("Script").with_property(
+                "Source",
+                r#"
+local char = Instance.new("Model")
+local function part(name, size)
+    local p = Instance.new("Part")
+    p.Name, p.Size, p.Anchored, p.Parent = name, size, true, char
+    return p
+end
+local function near(a, b, what)
+    assert((a - b).Magnitude < 1e-3, `{what}: {a}, not {b}`)
+end
+part("HumanoidRootPart", Vector3.new(2, 2, 1))
+local torso, head = part("UpperTorso", Vector3.new(2, 1.6, 1)), part("Head", Vector3.new(1.2, 1.2, 1.2))
+for i, p in { torso, head } do
+    local a = Instance.new("Attachment")
+    a.Name, a.Position, a.Parent = "NeckRigAttachment", Vector3.new(0, if i == 1 then 0.8 else -0.6, 0), p
+end
+local neck = Instance.new("Motor6D")
+neck.Name, neck.Part0, neck.Part1, neck.Parent = "Neck", torso, head, head
+local hat = Instance.new("Accessory")
+local handle = Instance.new("Part")
+handle.Name, handle.Size, handle.Parent = "Handle", Vector3.one, hat
+local weld = Instance.new("Weld")
+weld.Name, weld.Part0, weld.Part1, weld.C1, weld.Parent = "AccessoryWeld", handle, head, CFrame.new(0, 0.6, 0), handle
+hat.Parent = char
+local h = Instance.new("Humanoid")
+h.RigType = Enum.HumanoidRigType.R15
+local values = {}
+for _, n in { "BodyHeightScale", "BodyWidthScale", "BodyDepthScale", "HeadScale", "BodyTypeScale", "BodyProportionScale" } do
+    local v = Instance.new("NumberValue")
+    v.Name, v.Value, v.Parent = n, if n:find("Type") or n:find("Proportion") then 0 else 1, h
+    values[n] = v
+end
+h.Parent = char
+char.Parent = workspace
+task.wait()
+near(torso.Size, Vector3.new(2, 1.6, 1), "untouched")
+values.BodyHeightScale.Value = 1.5
+values.BodyHeightScale.Value = 2
+values.HeadScale.Value = 3
+task.wait() task.wait()
+near(torso.Size, Vector3.new(2, 3.2, 1), "torso")
+near(head.Size, Vector3.one * 3.6, "head")
+near(neck.C0.Position, Vector3.new(0, 1.6, 0), "neck")
+near(neck.C1.Position, Vector3.new(0, -1.8, 0), "neck on the head")
+near(handle.Size, Vector3.one * 3, "hat")
+near(weld.C1.Position, Vector3.new(0, 1.8, 0), "hat's place")
+values.BodyHeightScale.Value = 1
+values.HeadScale.Value = 1
+task.wait() task.wait()
+near(torso.Size, Vector3.new(2, 1.6, 1), "torso back")
+near(handle.Size, Vector3.one, "hat back")
+h.AutomaticScalingEnabled = false
+values.BodyWidthScale.Value = 2
+task.wait() task.wait()
+near(torso.Size, Vector3.new(2, 1.6, 1), "scaling off")
+h.AutomaticScalingEnabled = true
+task.wait() task.wait()
+near(torso.Size, Vector3.new(4, 1.6, 1), "scaling on again")
+h.RigType = Enum.HumanoidRigType.R6
+values.BodyWidthScale.Value = 1
+task.wait() task.wait()
+near(torso.Size, Vector3.new(4, 1.6, 1), "R6 has no scales")
+print("scale-pass")
+"#
+                .to_string(),
+            ),
+        );
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.run_script(script);
+        for _ in 0..30 {
+            rt.step(1.0 / 60.0);
+        }
+        let out = rt.leave().output;
+        assert!(out.iter().any(|(_, t)| t.contains("scale-pass")), "{out:?}");
     }
 
     /// OutfitChanged fires once per apply on each body part a removed Shirt /

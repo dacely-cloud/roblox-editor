@@ -313,12 +313,15 @@ fn install_mode(lua: &Lua, local_mode: bool) -> mlua::Result<()> {
         .load("return function(s) return game:GetService('HttpService'):JSONDecode(s) end")
         .eval::<mlua::Function>()?;
     let io = lua.create_table()?;
+    let play_time = |lua: &Lua| lua.app_data_ref::<World>().map_or(0.0, |w| w.time);
+    let mut memory_io = None;
     #[cfg(test)]
     let journal_wanted = TEST_JOURNAL.with(|c| c.get());
     #[cfg(not(test))]
     let journal_wanted = roblox_editor_core::offline::enabled();
     if local_mode && journal_wanted {
         journal::install(lua, &io)?;
+        memory_io = Some(journal::memory(lua, play_time)?);
     } else if let Some(path) = local_mode.then(|| local_datastore_file(lua)).flatten() {
         install_file(lua, &io, path)?;
     }
@@ -330,7 +333,7 @@ fn install_mode(lua: &Lua, local_mode: bool) -> mlua::Result<()> {
     lua.load(TRANSFORM).exec()?;
     lua.load(local::SOURCE)
         .set_name("=roblox_editor.data.local")
-        .call::<()>((local_mode, create.clone(), key_props, io, encode.clone(), decode, budget::wire(lua)?))?;
+        .call::<()>((local_mode, create.clone(), key_props, io, encode.clone(), decode.clone(), budget::wire(lua)?))?;
     let register =
         lua.create_function(
             |lua,
@@ -342,12 +345,10 @@ fn install_mode(lua: &Lua, local_mode: bool) -> mlua::Result<()> {
                 super::pages::register_list(lua, obj.0, pages, on_advance)
             },
         )?;
-    let now = lua.create_function(|lua, ()| {
-        Ok(lua.app_data_ref::<World>().map(|w| w.time).unwrap_or(0.0))
-    })?;
+    let now = lua.create_function(move |lua, ()| Ok(play_time(lua)))?;
     lua.load(memory::SOURCE)
         .set_name("=roblox_editor.data.memory")
-        .call::<()>((local_mode, create.clone(), register, now, encode.clone()))?;
+        .call::<()>((local_mode, create.clone(), register, now, encode.clone(), decode, memory_io))?;
     let server = lua.load("return function() local r=game:GetService('RunService'); return r:IsServer() and r:IsRunning() end").eval::<mlua::Function>()?;
     let remote = lua.create_table()?;
     lua.set_named_registry_value("roblox_editor_messaging_remote", remote.clone())?;
@@ -654,6 +655,88 @@ shared.__snapshot_done=true
             shared.ok = true
         "#);
         finish(&c);
+        TEST_JOURNAL.with(|c| c.set(false));
+    }
+
+    /// An Actor's VM, and the next play, see the memory stores of the others.
+    #[test]
+    fn memory_stores_are_shared_between_vms_and_sessions() {
+        use rbx_dom_weak::InstanceBuilder;
+        use roblox_editor_core::doc::Document;
+        use crate::runtime::{RunMode, Runtime};
+        TEST_JOURNAL.with(|c| c.set(true));
+        let start = || {
+            let rt = Runtime::new().unwrap();
+            rt.enter(World::new(Document::new_place(), RunMode::Run));
+            rt.bind_globals().unwrap();
+            install_mode(&rt.lua, true).unwrap();
+            rt
+        };
+        let run = |rt: &Runtime, src: &str| {
+            let mut w = rt.world_mut().unwrap();
+            let doc = w.doc.as_mut().unwrap();
+            let parent = doc.find_child(doc.dom.root_ref(), "ServerScriptService").unwrap();
+            let src = format!("shared.ok = false {src} shared.ok = true");
+            let script = doc.dom.insert(parent, InstanceBuilder::new("Script").with_property("Source", src));
+            drop(w);
+            rt.run_script(script);
+            let ok = || rt.lua.load("return shared.ok == true").eval::<bool>().unwrap();
+            for _ in 0..20 {
+                if ok() {
+                    return;
+                }
+                rt.step(0.02);
+            }
+            panic!("{:?}", rt.world_mut().unwrap().output);
+        };
+        const STORES: &str = r#"
+            local ms = game:GetService("MemoryStoreService")
+            local hash, sorted, queue = ms:GetHashMap("Shared"), ms:GetSortedMap("Shared"), ms:GetQueue("Shared", 2)
+        "#;
+        let (a, b) = (start(), start());
+        run(&a, &format!(r#"{STORES}
+            hash:SetAsync("k", {{ n = 1, list = {{ 1, 2 }} }}, 600)
+            hash:SetAsync("short", 1, 1)
+            hash:SetAsync("gone", 1, 600)
+            sorted:SetAsync("low", "a", 600, 1) sorted:SetAsync("high", "b", 600, 2)
+            queue:AddAsync("second", 600, 0) queue:AddAsync("first", 600, 5)
+        "#));
+        run(&b, &format!(r#"{STORES}
+            assert(hash:GetAsync("k").n == 1 and #hash:GetAsync("k").list == 2 and hash:GetAsync("short") == 1)
+            hash:RemoveAsync("gone")
+            local top = sorted:GetRangeAsync(Enum.SortDirection.Descending, 1)
+            assert(#top == 1 and top[1].key == "high" and top[1].sortKey == 2)
+            local items, id = queue:ReadAsync(1, false, 0)
+            assert(#items == 1 and items[1] == "first")
+            shared.id = id
+        "#));
+        // What one VM reads is out of the others' sight until its time is over.
+        run(&a, &format!(r#"{STORES}
+            assert(hash:GetAsync("gone") == nil)
+            assert(queue:GetSizeAsync() == 2 and queue:GetSizeAsync(true) == 1)
+            local items, id = queue:ReadAsync(5, false, 0)
+            assert(#items == 1 and items[1] == "second")
+            queue:RemoveAsync(id)
+            assert(queue:GetSizeAsync() == 1)
+        "#));
+        run(&a, &format!(r#"{STORES}
+            assert(hash:UpdateAsync("k", function(old) return {{ n = old.n + 1 }} end, 600).n == 2)
+        "#));
+        run(&b, &format!(r#"{STORES}
+            assert(hash:UpdateAsync("k", function(old) return {{ n = old.n + 10 }} end, 600).n == 12)
+        "#));
+        for _ in 0..60 {
+            (a.step(0.05), b.step(0.05));
+        }
+        run(&a, &format!(r#"{STORES}
+            assert(hash:GetAsync("k").n == 12 and hash:GetAsync("short") == nil, "expiry")
+            local items = queue:ReadAsync(1, false, 0)
+            assert(items[1] == "first", "an item that nobody removed is visible again")
+        "#));
+        let next = start();
+        run(&next, &format!(r#"{STORES}
+            assert(hash:GetAsync("k").n == 12 and sorted:GetSizeAsync() == 2 and queue:GetSizeAsync() == 1)
+        "#));
         TEST_JOURNAL.with(|c| c.set(false));
     }
 

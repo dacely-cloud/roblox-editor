@@ -626,9 +626,16 @@ Closed with it:
   the same simulation frame. The error for a script outside an Actor has
   ConnectParallel's words (an estimate).
 - **GeometryService:SplitApartAsync** for unions, intersections and
-  MeshParts. A MeshPart's pieces lose its texture coordinates, as those of
-  FragmentAsync do, and the pieces carry no history for Separate. The error
-  for other classes is an estimate.
+  MeshParts. The pieces carry no history for Separate. The error for other
+  classes is an estimate.
+- **GeometryService:FragmentAsync** gives MeshParts with a white Color, their
+  face colours and the main mesh's texture coordinates ("Colors and UVs" in
+  Roblox's solid-modeling page). The faces of the cut take the part's Color
+  and, on a textured mesh, the texture coordinates (0, 0): Roblox documents
+  that for faces of other parts, for a cut it is an estimate. Roblox asks for
+  watertight meshes and publishes no result for others; here such a mesh is
+  cut too, its pieces stay open where it was open, and none is larger than
+  the mesh.
 - **InstanceHandle:Wait**, and handles that name an instance the other side
   does not have yet, in remotes and attributes. A copy that streaming took
   out but that a script still holds is still found by Get.
@@ -637,7 +644,18 @@ Closed with it:
 - **ParticleEmitter's Detail, Warp and AlphaErosion** (a Studio beta). Roblox
   publishes no shader: the erosion curve, the detail lying over the image by
   its own alpha, and scrolling along the particle's own axes are estimates.
-  ParticleEmitter2D keeps them without effect.
+  ParticleEmitter2D draws them in a ScreenGui; under a SurfaceGui or
+  BillboardGui its particles show without them.
+- **AssetService:ComposeDecalAsync** flattens up to eight layers on the CPU
+  (`domains/assets_cloud_compose.rs`). The blending on stored values, the
+  result's size and the error texts are estimates.
+- **A Humanoid's scale values** (BodyHeightScale and the others) resize an R15
+  body when they change, unless AutomaticScalingEnabled is off. Accessories
+  that are not on the head, and layered clothing, keep their size.
+- **StarterPlayer.ClassicDeath, CharacterBreakJointsOnDeath and
+  UserEmotesEnabled** act at spawn and, for the ragdoll, on death. That the
+  AnimationConstraints are disabled for the ragdoll is an estimate; a body
+  with Motor6Ds stays stiff.
 - **Members newer than the bundled reflection database** are properties of
   their instance like any other: saved in both file formats, cloned,
   replicated, with their published defaults (`newer_api.rs`,
@@ -669,7 +687,7 @@ Each call, prompt and event now ends. Output says why once for each function
 | `GenerationService` Generate, Start, Get, List | throw, as documented for a service error. `GetModelGenerationStatus` and `LoadModelGenerationResultAsync` throw for a job that does not exist |
 | `MarketplaceService` product, pass, asset, bundle, subscription, bulk and Robux transfer prompts, `CommerceService:PromptCommerceProductPurchase` | offline, a prompt sells a test item for 0 Robux ("Test product 123"). Receipts, ownership and finished events follow as for a real purchase. Cancel gives the cancelled result |
 | `WebSocketService` | `GetService` gives nil to every script, as in Studio. Scripts use `HttpService:CreateWebStreamClient`: a real connection in the native programs, its `Error` event where there is none |
-| `CaptureService` permission and upload | false, and `NeedPermission`. `CaptureBegan` and `CaptureEnded` fire around a screenshot. The website's preview has no picture to give: `OtherError` |
+| `CaptureService` permission and upload | false, and `NeedPermission`. `CaptureBegan` and `CaptureEnded` fire around a screenshot. The website's preview takes the picture from its own canvas |
 | `SocialService:PromptRateExperienceAsync`, `AuthService` account links | `NotAllowed`, `DeviceIneligible` |
 | `AssetService` CreatePlace, SavePlace and platform content, `ModerationService:CreateReviewableContentAsync` | throw. The prompt returns `UploadFailed` |
 
@@ -681,4 +699,10 @@ Offline data stores (`data_local.rs`, `data_journal.rs`): the preview and the
 Nexa player keep them for the life of the process, shared by every Actor's VM
 and by a new Play after Stop. They have the live stores' request budgets, one
 version for each key and UTC hour, `AllScopes`, and `UpdateAsync` callbacks that
-must not yield. `MemoryStoreService` is separate for each Actor's VM.
+must not yield. `MemoryStoreService` and its request
+budget are shared and kept the same way.
+
+`Workspace.NextGenerationPhysicsSolver`: Roblox's next generation solver is not
+here. A place that sets Enabled keeps the setting, plays with the existing
+solver and says so once in Output. `ROBLOX_EDITOR_SOLVER=studio-nextgen` starts
+an unfinished one without contacts and joints: parts fall through the floor.

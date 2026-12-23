@@ -63,8 +63,9 @@ export async function checkMobile(call, evaluate, command, screenshot, {width, h
   await touch('touchMove', forward);
   await expectHud('11000');
   if (stock) {
-    const knob = await contrast(stick.x, stick.y - 20, 60);
-    assert.ok(knob > 15, `The thumbstick must be drawn under the finger (it stands out by ${knob.toFixed()})`);
+    // The dark knob follows the finger; the dots behind it fade.
+    const knob = await contrast(stick.x, forward.y, 45);
+    assert.ok(knob < -30, `The thumbstick must be drawn under the finger (it stands out by ${knob.toFixed()})`);
   }
   await touch('touchStart', forward, look);
   await touch('touchMove', forward, turned);

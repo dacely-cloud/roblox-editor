@@ -13,6 +13,7 @@
 //   ended    the browser ends the scripts' worker
 //   loading  the same while the place loads
 //   unborn   the same before that worker has run at all (takes a minute)
+//   again    the same at each start: the fourth time ends with a message
 //   silent   the same without the worker's pulse (takes a minute)
 //   thrown   the scripts' worker throws
 //   device   the GPU device is lost (BACKEND=webgpu)
@@ -76,23 +77,34 @@ for (let at = packed.indexOf('\x1f\x8b\x08', 3, 'latin1'); at > 0 && !wasm; at =
 if (!wasm) throw new Error('This is not a packed player');
 const page = process.env.PAGE === '1', fault = process.env.FAULT;
 /** What the Output says after each fault. */
-const reasons = {ended: 'The scripts stopped unexpectedly', loading: 'The scripts stopped unexpectedly', unborn: 'They did not answer', silent: 'They did not answer', thrown: 'provoked', device: 'The graphics device was lost', refused: 'The graphics device refused'};
+const reasons = {ended: 'The scripts stopped unexpectedly', loading: 'The scripts stopped unexpectedly', again: 'The game stopped four times', unborn: 'They did not answer', silent: 'They did not answer', thrown: 'provoked', device: 'The graphics device was lost', refused: 'The graphics device refused'};
 {
   const change = (own, added) => {
     if (html.split(own).length !== 2) throw new Error('The player no longer has: ' + own);
     html = html.replace(own, () => added);
   };
-  if (process.env.WORKERS === '2' || ['ended', 'loading', 'unborn', 'silent', 'thrown', 'slow', 'busy'].includes(fault)) {
+  if (process.env.WORKERS === '2' || ['ended', 'loading', 'again', 'unborn', 'silent', 'thrown', 'slow', 'busy'].includes(fault)) {
     const own = 'function sharedSimulation(backend, name, cpu) {';
     change(own, own + ' return false;');
   }
   if (page) change('canDraw(), gpu:', 'false, gpu:');
+  // (a busy machine needs longer than the player waits before it draws in the page)
+  else change('setTimeout(giveUp, 10_000)', 'setTimeout(giveUp, 60_000)');
   // The first player only. The one after it runs in the page.
   const once = `${page ? '' : "typeof document === 'undefined' && "}!self.provoked && (self.provoked = true)`;
   const playing = "simulation.postMessage({type: 'play', epoch: ++epoch});";
   if (fault === 'ended' || fault === 'silent') change(playing, `${playing} if (${once}) { const {terminate} = simulation; setTimeout(() => terminate.call(simulation), 4000); }`);
   const loading = "simulation.postMessage({...data, type: 'load', module: code, touch: mobile}, [data.bytes]);";
   if (fault === 'loading') change(loading, `${loading} if (${once}) simulation.terminate();`);
+  if (fault === 'again') {
+    change(loading, `${loading} simulation.terminate(); (self.grown ??= []).push(memories.at(-1).buffer.byteLength);`);
+    change('<script type="module">', `<script type="module">const {instantiate} = WebAssembly; self.memories = [];
+      WebAssembly.instantiate = async (...given) => {
+        const made = await instantiate(...given);
+        memories.push((made.instance ?? made).exports.memory);
+        return made;
+      };\n`);
+  }
   const start = 'simulation.onmessage = receive;';
   if (fault === 'unborn') change(start, `${start} if (${once}) simulation.terminate();`);
   if (fault === 'silent') change('      stopped = 0;\n      resolve();', '      resolve();');
@@ -144,7 +156,10 @@ async function open(channel, name) {
   port.onmessage = ({data}) => {
     // The website gives up after 12 s without a frame while the game plays. It
     // allows a place that opens again as long as the first time.
-    if (data.type === 'reopening') window.opening = true;
+    if (data.type === 'reopening') {
+      window.opening = true;
+      window.reopened = (window.reopened ?? 0) + 1;
+    }
     if (data.type === 'frame' || data.type === 'playing') {
       const gap = performance.now() - beat;
       if (beat && !window.opening && gap > longest) {
@@ -185,7 +200,7 @@ await once(server, 'listening');
 const profile = await mkdtemp(join(tmpdir(), 'loading-'));
 const browser = spawn(process.env.CHROME ?? 'google-chrome', ['--headless', '--no-sandbox', '--window-size=1280,720',
   '--disable-background-networking', '--enable-unsafe-swiftshader',
-  ...(webgpu ? ['--enable-unsafe-webgpu', '--use-webgpu-adapter=swiftshader', '--enable-features=Vulkan', '--use-vulkan=swiftshader'] : ['--disable-webgpu']),
+  ...(webgpu ? ['--enable-unsafe-webgpu', '--use-webgpu-adapter=swiftshader', '--enable-features=Vulkan', '--use-vulkan=swiftshader'] : ['--disable-features=WebGPU', '--disable-webgpu']),
   '--use-angle=swiftshader',
   '--autoplay-policy=no-user-gesture-required', '--remote-debugging-pipe', '--user-data-dir=' + profile, 'about:blank'],
 {stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe']});
@@ -194,10 +209,14 @@ try {
   // Where the player may draw: the frame's page and its workers. A WebGPU canvas
   // is missing from headless screenshots, so its frames are read back there.
   const drawing = [];
+  // The workers that draw. The page tries one first, and ends it if it cannot.
+  const painters = new Set();
   // (a place that is gone, as a decoding worker's, answers with an error)
   const keep = `globalThis.GPUCanvasContext && !self.keptFrame && ${keepFrames}`;
   function heard({method, params, sessionId}) {
-    if (!webgpu) return;
+    if (method === 'Target.detachedFromTarget') painters.delete(params.sessionId);
+    if (method === 'Target.attachedToTarget' && params.targetInfo.title === 'preview-player') painters.add(params.sessionId);
+    if (!webgpu && fault !== 'again') return;
     if (method === 'Runtime.executionContextCreated') drawing.push({contextId: params.context.id, sessionId});
     if (method !== 'Target.attachedToTarget') return;
     const own = params.sessionId;
@@ -207,7 +226,8 @@ try {
   // A first frame waits for its shaders, for minutes on a busy machine that
   // draws in software. So this waits for the frame, and tells what it sees.
   async function picture(sessionId) {
-    if (!webgpu) return (await send('Page.captureScreenshot', {format: 'png'}, sessionId)).data;
+    // (refused frames end in WebGL2, which screenshots show)
+    if (!webgpu || fault === 'refused') return (await send('Page.captureScreenshot', {format: 'png'}, sessionId)).data;
     for (let begun = Date.now(), told = 0;; await pause(500)) {
       const seen = [];
       for (const {contextId, sessionId} of drawing.toReversed()) {
@@ -246,8 +266,8 @@ try {
     if (exceptionDetails) throw new Error(exceptionDetails.exception?.description ?? exceptionDetails.text);
     return result.value;
   };
-  if (webgpu) {
-    await send('Runtime.enable', {}, sessionId);
+  if (webgpu || fault === 'again') await send('Runtime.enable', {}, sessionId);
+  {
     await send('Target.setAutoAttach', {autoAttach: true, waitForDebuggerOnStart: false, flatten: true}, sessionId);
   }
   await send('Emulation.setDeviceMetricsOverride', {width: 1280, height: 720, deviceScaleFactor: 1, mobile: false}, sessionId);
@@ -257,10 +277,11 @@ try {
   await run(`(${open})('nexa.roblox.preview.v1', '${bytes.subarray(0, 8).toString() === '<roblox!' ? 'place.rbxl' : 'place.rbxlx'}')`);
   for (let state; state !== 'playing'; await pause(200)) {
     state = await run('state');
+    if (fault === 'again' && state.includes(reasons.again)) break;
     if (state.startsWith('error')) throw new Error(state);
-    if (Date.now() - begun > 300_000) throw new Error('The place did not start: ' + state);
+    if (Date.now() - begun > 600_000) throw new Error('The place did not start: ' + state);
   }
-  console.log(`playing after ${((Date.now() - begun) / 1000).toFixed(1)} s`);
+  console.log(`${fault === 'again' ? 'given up' : 'playing'} after ${((Date.now() - begun) / 1000).toFixed(1)} s, drawn in ${painters.size ? 'a worker' : 'the page'}`);
   const played = Date.now();
   for (const {contextId, sessionId} of drawing) await send('Runtime.evaluate', {expression: keep, contextId}, sessionId).catch(() => {});
   let shot;
@@ -270,7 +291,15 @@ try {
     writeFileSync(`${output}-${at}s.png`, Buffer.from(shot, 'base64'));
     console.log(`${at} s: ${await run('state')}`);
   }
-  if (fixture) {
+  if (fault === 'again') {
+    const times = await run('reopened'), sizes = [];
+    for (const {contextId, sessionId} of drawing) {
+      const {result} = await send('Runtime.evaluate', {expression: 'self.grown', contextId, returnByValue: true}, sessionId).catch(() => ({}));
+      if (result?.value) sizes.push(...result.value.map(bytes => bytes / 2 ** 20));
+    }
+    console.log(`started again ${times} times, the page's memory at each start in MiB: ${sizes.join(', ')}`);
+    if (times !== 3 || sizes.length !== 4 || sizes[3] > sizes[1] * 1.1) process.exitCode = 1;
+  } else if (fixture) {
     const wall = await run(`(${share})('${shot}')`);
     console.log(`${(wall * 100).toFixed(2)} % of the wall is there`);
     // (one missing part of the wall is 0.08 %)
@@ -278,7 +307,7 @@ try {
   }
   const lines = await run('lines'), [quiet, last] = await run('[longest, performance.now() - beat]'), when = await run('window.gapEnd');
   for (const line of lines.slice(0, 12)) console.log(line.slice(0, 300));
-  if (fault) {
+  if (fault && fault !== 'again') {
     const told = lines.filter(line => Object.values(reasons).some(reason => line.includes(reason)));
     console.log(`the longest time without a sign of life: ${(quiet / 1000).toFixed(1)} s (${when}), the last sign ${(last / 1000).toFixed(1)} s ago`, told);
     if (fault === 'slow' || fault === 'busy' ? told.length : !told.some(line => line.includes(reasons[fault]))) process.exitCode = 1;

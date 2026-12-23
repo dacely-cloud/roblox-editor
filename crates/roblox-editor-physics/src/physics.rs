@@ -13444,6 +13444,36 @@ mod tests {
         assert!(y_after > y_before + 1.5, "expected jump lift, before={y_before} after={y_after}");
     }
 
+    /// The sweep against tunneling took the floor a fast part rolls or slides on, and
+    /// the side of the next floor part, for a hit: the part stood still at full speed.
+    #[test]
+    fn a_fast_part_rolls_and_slides_over_floor_parts() {
+        for (shape, size) in [(0u32, 2.0f32), (1, 2.0)] {
+            let mut doc = Document::new_place();
+            let ws = doc.workspace().unwrap();
+            for i in 0..12 {
+                doc.dom.insert(ws, part("Floor", Vec3::new(i as f32 * 20.0, 49.0, 0.0), true)
+                    .with_property("Size", Vector3::new(20.0, 2.0, 20.0)));
+            }
+            let ice = Variant::PhysicalProperties(rbx_dom_weak::types::PhysicalProperties::Custom(
+                rbx_dom_weak::types::CustomPhysicalProperties::new(1.0, 0.0, 0.0, 100.0, 1.0, 1.0),
+            ));
+            let moving = doc.dom.insert(ws, part("Moving", Vec3::new(0.0, 50.0 + size * 0.5, 0.0), false)
+                .with_property("Size", Vector3::new(size, size, size))
+                .with_property("Shape", Variant::Enum(rbx_dom_weak::types::Enum::from_u32(shape)))
+                .with_property("CustomPhysicalProperties", ice));
+            doc.mark_all();
+            let mut phys = Physics::new(&mut doc);
+            phys.set_velocity(moving, Vec3::X * 100.0);
+            for _ in 0..90 {
+                phys.sync(&mut doc);
+                phys.step(&mut doc, 1.0 / 60.0);
+            }
+            let pos = xform_of(&doc, moving).unwrap().pos;
+            assert!((pos.x - 150.0).abs() < 2.0 && (pos.y - 51.0).abs() < 0.1, "shape {shape}: {pos:?}");
+        }
+    }
+
     #[test]
     fn ccd_prevents_fast_part_tunneling_through_thin_wall() {
         let mut doc = Document::new_place();

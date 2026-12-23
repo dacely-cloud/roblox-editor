@@ -106,3 +106,84 @@ fn the_preview_player_teleports_to_the_open_place() {
     game.stop_play(&mut ());
     assert_eq!(game.doc.id, edit_id);
 }
+
+/// Two places in one session, there and back: each plays its own DataModel
+/// with its own ids, and the player brings the data of the place they left.
+/// (The other place's file comes from Roblox; here it is given as loaded.)
+#[test]
+fn a_teleport_goes_to_another_place_and_back() {
+    use roblox_editor_engine::play_teleport::{self, Arrival, Request};
+    use roblox_editor_player::play_teleport::Teleport;
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let place = |id: u64, name: &str| {
+        let mut doc = roblox_editor_core::doc::Document::new_place();
+        doc.cloud = Some(origin(id, 9));
+        let ws = doc.workspace().unwrap();
+        doc.dom.insert(ws, rbx_dom_weak::InstanceBuilder::new("Part").with_name(name).with_property("Anchored", true));
+        let root = doc.dom.root_ref();
+        let first = doc.find_child(root, "ReplicatedFirst").unwrap();
+        doc.dom.insert(first, rbx_dom_weak::InstanceBuilder::new("LocalScript").with_property("Source", r#"
+            _G.arrivals = {}
+            game:GetService("TeleportService").LocalPlayerArrivedFromTeleport:Connect(function(gui, data)
+                table.insert(_G.arrivals, data)
+            end)
+        "#));
+        doc
+    };
+    let mut game = Game::new(None);
+    game.doc = place(5, "Hub");
+    let edit_id = game.doc.id;
+    game.start_play_joined();
+    let ctx = egui::Context::default();
+    let there = Request {
+        place_id: 6,
+        universe_id: 9,
+        source_place_id: 5,
+        source_universe_id: 9,
+        data_json: Some(r#"{"coins":3}"#.into()),
+        reserved: true,
+        user_ids: vec![1],
+    };
+    game.teleport_to = Some(Teleport { doc: place(6, "Arena"), place_id: 6, universe_id: 9, arrival: Arrival::of(&there) });
+    game.stop_play(&mut ());
+    game.start_play_joined();
+    let frames = |game: &mut Game| {
+        for _ in 0..30 {
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        }
+    };
+    frames(&mut game);
+    assert_eq!(game.run_luau(Side::Server, r#"
+        assert(game.PlaceId == 6 and game.GameId == 9 and workspace:FindFirstChild("Arena") and not workspace:FindFirstChild("Hub"))
+        local j = game.Players:GetPlayers()[1]:GetJoinData()
+        assert(j.SourcePlaceId == 5 and j.TeleportData.coins == 3 and #j.Members == 1)
+    "#), None);
+    assert_eq!(game.run_luau(Side::Client, r#"
+        assert(game.PlaceId == 6 and workspace:FindFirstChild("Arena"))
+        assert(#_G.arrivals == 1 and _G.arrivals[1].coins == 3, #_G.arrivals)
+    "#), None);
+    // Back to the open place, as TeleportAsync asks for it there.
+    assert!(play_teleport::request(Request {
+        place_id: 5,
+        source_place_id: 6,
+        data_json: Some(r#"{"coins":8}"#.into()),
+        reserved: false,
+        ..there
+    }));
+    let t = Instant::now();
+    while !game.poll_teleport() {
+        assert!(t.elapsed() < Duration::from_secs(60), "{:?}", game.log.iter().map(|l| &l.text).collect::<Vec<_>>());
+        game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+    }
+    game.stop_play(&mut ());
+    game.start_play_joined();
+    frames(&mut game);
+    assert_eq!(game.run_luau(Side::Server, r#"
+        assert(game.PlaceId == 5 and workspace:FindFirstChild("Hub") and not workspace:FindFirstChild("Arena"))
+        local j = game.Players:GetPlayers()[1]:GetJoinData()
+        assert(j.SourcePlaceId == 6 and j.TeleportData.coins == 8 and j.Members == nil)
+    "#), None);
+    assert_eq!(game.run_luau(Side::Client, "assert(#_G.arrivals == 1 and _G.arrivals[1].coins == 8)"), None);
+    game.stop_play(&mut ());
+    assert_eq!(game.doc.id, edit_id);
+}

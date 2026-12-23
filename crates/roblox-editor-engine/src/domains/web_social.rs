@@ -324,6 +324,10 @@ struct Arriving(u8);
 /// LocalPlayerArrivedFromTeleport(loadingGui, dataTable) on the client whose
 /// player came by a teleport, once the scripts of the first frame are connected.
 fn announce_arrival(lua: &Lua) -> mlua::Result<()> {
+    // While the player joins, ReplicatedFirst's scripts have not run yet.
+    if world(lua)?.loading_scripts.is_some() {
+        return Ok(());
+    }
     match lua.app_data_mut::<Arriving>() {
         Some(a) if a.0 == 0 => return Ok(()),
         Some(mut a) => {

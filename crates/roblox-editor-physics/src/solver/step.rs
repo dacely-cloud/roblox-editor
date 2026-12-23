@@ -568,7 +568,10 @@ impl StudioSolver {
     /// half-extent) are skipped in one comparison. Fast-moving dynamic bodies sweep their
     /// solid colliders along the substep displacement to prevent tunneling through thin
     /// walls/floors, clamping the pose, applying bounce/friction impulse, waking dynamic
-    /// targets, and firing `Started` touch events.
+    /// targets, and firing `Started` touch events. A sweep that ends no deeper in
+    /// what it met than a step too short to sweep could is left to the contacts: a part
+    /// that rolls or slides on a floor sinks a little into it, so its sweep meets that
+    /// floor, or the side of the next floor part, at full speed.
     fn ccd_clamp(&mut self, world: &rp::PhysicsWorld, hooks: &dyn rp::PhysicsHooks, events: &dyn rp::EventHandler) {
         let n = self.bodies.len();
         for s in 0..n {
@@ -612,19 +615,31 @@ impl StudioSolver {
                 compute_impact_geometry_on_penetration: true,
             };
             let mut best: Option<(f32, Vec3, rp::ColliderHandle, rp::ColliderHandle)> = None;
-            let no_collide = &self.contacts.no_collide;
+            let contacts = &self.contacts;
+            let no_collide = &contacts.no_collide;
             for &ch in colliders {
                 let Some(col) = world.colliders.get(ch) else { continue };
                 if col.is_sensor() {
                     continue;
                 }
                 let ci = ch.into_raw_parts().0;
+                let end = rp::Pose::from_parts(col.position().translation + super::body::rv(delta), col.position().rotation);
+                let shallow = |col2: &rp::Collider, normal: Vec3| {
+                    rapier3d::parry::query::contact(col2.position(), col2.shape(), &end, col.shape(), thresh)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|c| c.dist > -thresh && super::body::v(c.normal1).dot(normal) > -0.5)
+                };
+                let passed = std::cell::RefCell::new(Vec::<rp::ColliderHandle>::new());
                 let pred = |h: rp::ColliderHandle, col2: &rp::Collider| {
                     let hi = h.into_raw_parts().0;
                     if no_collide.contains(&(ci.min(hi), ci.max(hi))) {
                         return false;
                     }
-                    if world.narrow_phase.contact_pair(ch, h).is_some_and(|p| p.has_any_active_contact()) {
+                    if world.narrow_phase.contact_pair(ch, h).is_some_and(|p| p.has_any_active_contact())
+                        || contacts.external_touch(ch, h)
+                        || passed.borrow().contains(&h)
+                    {
                         return false;
                     }
                     let ctx = rp::PairFilterContext {
@@ -645,11 +660,16 @@ impl StudioSolver {
                     .groups(col.collision_groups())
                     .predicate(&pred);
                 let qp = world.query_pipeline_with_filter(filter);
-                if let Some((hit_h, hit)) = qp.cast_shape(col.position(), super::body::rv(delta), col.shape(), opts) {
+                while let Some((hit_h, hit)) = qp.cast_shape(col.position(), super::body::rv(delta), col.shape(), opts) {
                     let normal = super::body::v(hit.normal1);
+                    if world.colliders.get(hit_h).is_some_and(|other| shallow(other, normal)) {
+                        passed.borrow_mut().push(hit_h);
+                        continue;
+                    }
                     if normal.dot(delta) < -1e-4 && hit.time_of_impact < best.map_or(1.0, |b| b.0) {
                         best = Some((hit.time_of_impact, normal, ch, hit_h));
                     }
+                    break;
                 }
             }
 

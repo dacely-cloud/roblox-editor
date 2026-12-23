@@ -849,7 +849,7 @@ impl Game {
             Some(Variant::Int64(u)) => u,
             _ => 0,
         };
-        for m in out {
+        for mut m in out {
             let server_ch = match m.channel {
                 Some(c) => match self.server_of(c) {
                     Some(sc) => Some(sc),
@@ -864,7 +864,7 @@ impl Game {
             }
             let to = self
                 .with_side(Side::Server, |rt, _, _| {
-                    let ids = pc::server_receive(&rt.lua, player, server_ch, &m);
+                    let ids = pc::server_receive(&rt.lua, player, server_ch, &mut m);
                     rt.dispatch();
                     ids
                 })

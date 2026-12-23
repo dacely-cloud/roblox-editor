@@ -13,6 +13,8 @@ pub mod scene;
 mod content;
 #[path = "assets_cloud_decal.rs"]
 mod decal;
+#[path = "assets_cloud_compose.rs"]
+mod compose;
 #[path = "assets_cloud_gates.rs"]
 mod gates;
 #[path = "assets_cloud_create.rs"]
@@ -40,7 +42,7 @@ pub const LUA_METHODS: &[(&str, &str)] = &[
     ("CaptureScreenshot","CaptureService"),("TakeScreenshotCaptureAsync","CaptureService"),("StartVideoCaptureAsync","CaptureService"),("StopVideoCapture","CaptureService"),("ReadCapturesFromGalleryAsync","CaptureService"),("PromptSaveCapturesToGallery","CaptureService"),("PromptShareCapture","CaptureService"),
 
     ("CreateDataModelContentAsync","AssetService"),
-    ("CreateDecalAsync","AssetService"),("CreateTextureAsync","AssetService"),
+    ("ComposeDecalAsync","AssetService"),("CreateDecalAsync","AssetService"),("CreateTextureAsync","AssetService"),
     ("CreateAssetAsync","AssetService"),("CreateAssetVersionAsync","AssetService"),("PromptImportAnimationClipFromVideoAsync","AssetService"),
     ("CreateSessionAsync","MLService"),("LoadPostProcessModelAsync","MLService"),
     ("SetPostProcessEnabled","MLService"),("IsPostProcessReady","MLService"),("ForwardAsync","MLSession"),
@@ -388,6 +390,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     create::install(lua)?;
     scene::install(lua)?;
     decal::install(lua)?;
+    compose::install(lua)?;
     content::install(lua)?;
     lua.set_app_data(State {failure_seq:roblox_editor_core::assets::content_failures_since(u64::MAX).0,..State::default()});
     lua.globals().set(

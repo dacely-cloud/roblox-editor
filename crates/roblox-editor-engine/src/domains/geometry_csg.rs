@@ -6,8 +6,9 @@
 //! collide (by its CollisionFidelity) and ray-test through the ordinary
 //! union path.
 
-use glam::{DVec3, Vec3};
+use glam::{DVec2, DVec3, Vec2, Vec3};
 
+pub use roblox_editor_core::assets::MeshFace;
 use roblox_editor_core::math::Xform;
 
 const EPS: f64 = 1e-5;
@@ -19,18 +20,47 @@ pub struct Plane {
 }
 
 impl Plane {
-    fn from_points(a: DVec3, b: DVec3, c: DVec3) -> Option<Plane> {
-        let n = (b - a).cross(c - a);
-        let l = n.length();
-        if l < 1e-12 {
-            return None;
-        }
-        let n = n / l;
-        Some(Plane { n, w: n.dot(a) })
+    /// The points `p` with `n · p = w`; `n` is a unit vector.
+    pub fn new(n: DVec3, w: f64) -> Plane {
+        Plane { n, w }
+    }
+    pub fn normal(&self) -> DVec3 {
+        self.n
+    }
+    pub fn distance(&self, p: DVec3) -> f64 {
+        self.n.dot(p) - self.w
     }
     fn flip(&mut self) {
         self.n = -self.n;
         self.w = -self.w;
+    }
+}
+
+/// A face's texture coordinates as a linear map of its points, so every
+/// polygon cut from the face keeps them.
+#[derive(Clone, Copy, Debug)]
+struct UvMap {
+    origin: DVec3,
+    at_origin: DVec2,
+    u: DVec3,
+    v: DVec3,
+}
+
+impl UvMap {
+    fn of(p: &[DVec3], uv: [Vec2; 3]) -> Option<UvMap> {
+        let (e1, e2) = (p[1] - p[0], p[2] - p[0]);
+        let n = e1.cross(e2);
+        let l2 = n.length_squared();
+        if l2 < 1e-24 {
+            return None;
+        }
+        let (a, b) = (e2.cross(n) / l2, n.cross(e1) / l2);
+        let (d1, d2) = ((uv[1] - uv[0]).as_dvec2(), (uv[2] - uv[0]).as_dvec2());
+        Some(UvMap { origin: p[0], at_origin: uv[0].as_dvec2(), u: a * d1.x + b * d2.x, v: a * d1.y + b * d2.y })
+    }
+    fn at(&self, p: DVec3) -> Vec2 {
+        let d = p - self.origin;
+        (self.at_origin + DVec2::new(self.u.dot(d), self.v.dot(d))).as_vec2()
     }
 }
 
@@ -40,7 +70,20 @@ pub struct Poly {
     plane: Plane,
     /// The source part's colour (sRGB 0..1).
     pub color: [f32; 3],
+    uv: Option<UvMap>,
 }
+
+/// How a result's triangle looks: its face colour (sRGB 0..1) and, on faces
+/// of a textured mesh, its corners' texture coordinates.
+#[derive(Clone, Copy, Debug)]
+pub struct Paint {
+    pub color: [f32; 3],
+    pub uv: Option<[Vec2; 3]>,
+}
+
+/// A result's triangle, in world space and in the result's frame.
+pub type Tri = ([DVec3; 3], Paint);
+pub type LocalTri = ([Vec3; 3], Paint);
 
 impl Poly {
     pub fn new(v: Vec<DVec3>, color: [f32; 3]) -> Option<Poly> {
@@ -60,8 +103,31 @@ impl Poly {
         }
         let n = n / l;
         let plane = Plane { n, w: n.dot(v[0]) };
-        let _ = Plane::from_points;
-        Some(Poly { v, plane, color })
+        Some(Poly { v, plane, color, uv: None })
+    }
+    pub fn plane(&self) -> &Plane {
+        &self.plane
+    }
+    pub fn with_color(self, color: [f32; 3]) -> Poly {
+        Poly { color, ..self }
+    }
+    pub fn area(&self) -> f64 {
+        (1..self.v.len() - 1).map(|i| (self.v[i] - self.v[0]).cross(self.v[i + 1] - self.v[0])).sum::<DVec3>().length() * 0.5
+    }
+    /// Whether some of it lies in front of `plane`.
+    pub fn crosses(&self, plane: &Plane) -> bool {
+        self.v.iter().any(|v| plane.distance(*v) > EPS)
+    }
+    /// The part behind `plane`. A polygon in the plane belongs to the side
+    /// it is the surface of.
+    pub fn behind(self, plane: &Plane) -> Option<Poly> {
+        if !self.crosses(plane) {
+            let within = self.v.iter().all(|v| plane.distance(*v) >= -EPS);
+            return (!within || plane.n.dot(self.plane.n) > 0.0).then_some(self);
+        }
+        let mut back = Vec::new();
+        split(plane, &self, &mut Vec::new(), &mut Vec::new(), &mut Vec::new(), &mut back);
+        back.pop()
     }
     fn flip(&mut self) {
         self.v.reverse();
@@ -131,10 +197,10 @@ fn split(
                 }
             }
             if f.len() >= 3 {
-                front.push(Poly { v: f, plane: p.plane, color: p.color });
+                front.push(Poly { v: f, ..*p });
             }
             if b.len() >= 3 {
-                back.push(Poly { v: b, plane: p.plane, color: p.color });
+                back.push(Poly { v: b, ..*p });
             }
         }
     }
@@ -236,6 +302,21 @@ impl Node {
     }
 }
 
+/// A solid to cut other polygons with, any number of times.
+pub struct Solid(Node);
+
+impl Solid {
+    pub fn new(polys: Vec<Poly>) -> Solid {
+        let mut outside = Node::new(polys);
+        outside.invert();
+        Solid(outside)
+    }
+    /// What of `polys` lies inside the solid.
+    pub fn inside(&self, polys: Vec<Poly>) -> Vec<Poly> {
+        self.0.clip_polygons(polys)
+    }
+}
+
 fn polys_of(n: &Node) -> Vec<Poly> {
     let mut v = Vec::new();
     n.all(&mut v);
@@ -305,10 +386,7 @@ pub enum Shape {
     Cylinder,
     /// Triangles in the unit box (-0.5..0.5 per axis), stretched to Size,
     /// then shifted by the offset × Size (an off-centre union).
-    Mesh(std::sync::Arc<Vec<[Vec3; 3]>>, Vec3),
-    /// Same as `Mesh`, with optional per-triangle sRGB colour so nested unions
-    /// with `UsePartColor = false` retain each source face's colour.
-    ColoredMesh(Vec<([Vec3; 3], Option<[f32; 3]>)>, Vec3),
+    Mesh(Vec<MeshFace>, Vec3),
 }
 
 fn faces_from_hull(pts: &[DVec3], faces: &[&[usize]], color: [f32; 3]) -> Vec<Poly> {
@@ -424,18 +502,12 @@ pub fn part_polys(shape: &Shape, xf: &Xform, size: Vec3, color: [f32; 3]) -> Vec
             }
             out
         }
-        Shape::Mesh(tris, off) => tris
+        Shape::Mesh(faces, off) => faces
             .iter()
-            .filter_map(|t| {
-                let v = t.iter().map(|p| w((*p + *off).as_dvec3() * size.as_dvec3())).collect();
-                Poly::new(v, color)
-            })
-            .collect(),
-        Shape::ColoredMesh(tris, off) => tris
-            .iter()
-            .filter_map(|(t, c)| {
-                let v = t.iter().map(|p| w((*p + *off).as_dvec3() * size.as_dvec3())).collect();
-                Poly::new(v, c.unwrap_or(color))
+            .filter_map(|f| {
+                let v: Vec<DVec3> = f.at.iter().map(|p| w((*p + *off).as_dvec3() * size.as_dvec3())).collect();
+                let uv = f.uv.and_then(|uv| UvMap::of(&v, uv));
+                Some(Poly { uv, ..Poly::new(v, f.color)? })
             })
             .collect(),
     }
@@ -443,12 +515,13 @@ pub fn part_polys(shape: &Shape, xf: &Xform, size: Vec3, color: [f32; 3]) -> Vec
 
 // ------------------------------------------------------------ output
 
-/// Triangles (world space) with their colour.
-pub fn triangles(polys: &[Poly]) -> Vec<([DVec3; 3], [f32; 3])> {
+/// Triangles (world space) with their look.
+pub fn triangles(polys: &[Poly]) -> Vec<Tri> {
     let polys = close_t_junctions(polys);
     let mut out = Vec::new();
     for p in &polys {
         let n = p.v.len();
+        let paint = |t: &[DVec3; 3]| Paint { color: p.color, uv: p.uv.map(|m| t.map(|v| m.at(v))) };
         // Collinear corners (T-junction vertices): a fan from the centroid
         // keeps every edge in a real triangle; else a plain fan.
         let collinear = (0..n).any(|i| {
@@ -460,14 +533,14 @@ pub fn triangles(polys: &[Poly]) -> Vec<([DVec3; 3], [f32; 3])> {
             for i in 0..n {
                 let t = [c, p.v[i], p.v[(i + 1) % n]];
                 if (t[1] - t[0]).cross(t[2] - t[0]).length() > 1e-12 {
-                    out.push((t, p.color));
+                    out.push((t, paint(&t)));
                 }
             }
         } else {
             for i in 1..n - 1 {
                 let t = [p.v[0], p.v[i], p.v[i + 1]];
                 if (t[1] - t[0]).cross(t[2] - t[0]).length() > 1e-9 {
-                    out.push((t, p.color));
+                    out.push((t, paint(&t)));
                 }
             }
         }
@@ -541,7 +614,7 @@ fn close_t_junctions(polys: &[Poly]) -> Vec<Poly> {
 /// Connected pieces (triangles sharing a vertex position) of a result. A
 /// hollow's walls face inwards and touch no others: they stay with the
 /// solid around them.
-pub fn split_apart(tris: Vec<([DVec3; 3], [f32; 3])>) -> Vec<Vec<([DVec3; 3], [f32; 3])>> {
+pub fn split_apart(tris: Vec<Tri>) -> Vec<Vec<Tri>> {
     let key = |p: DVec3| ((p.x * 1e4).round() as i64, (p.y * 1e4).round() as i64, (p.z * 1e4).round() as i64);
     let mut parent: Vec<usize> = (0..tris.len()).collect();
     fn find(p: &mut [usize], i: usize) -> usize {
@@ -573,7 +646,7 @@ pub fn split_apart(tris: Vec<([DVec3; 3], [f32; 3])>) -> Vec<Vec<([DVec3; 3], [f
             }
         }
     }
-    let mut groups: Vec<(usize, Vec<([DVec3; 3], [f32; 3])>)> = Vec::new();
+    let mut groups: Vec<(usize, Vec<Tri>)> = Vec::new();
     for (i, t) in tris.into_iter().enumerate() {
         let r = find(&mut parent, i);
         match groups.iter_mut().find(|g| g.0 == r) {
@@ -581,8 +654,8 @@ pub fn split_apart(tris: Vec<([DVec3; 3], [f32; 3])>) -> Vec<Vec<([DVec3; 3], [f
             None => groups.push((r, vec![t])),
         }
     }
-    let volume = |g: &[([DVec3; 3], [f32; 3])]| g.iter().map(|(t, _)| t[0].dot(t[1].cross(t[2]))).sum::<f64>();
-    let bounds = |g: &[([DVec3; 3], [f32; 3])]| {
+    let volume = |g: &[Tri]| g.iter().map(|(t, _)| t[0].dot(t[1].cross(t[2]))).sum::<f64>();
+    let bounds = |g: &[Tri]| {
         g.iter().flat_map(|(t, _)| t).fold((DVec3::MAX, DVec3::MIN), |(lo, hi), p| (lo.min(*p), hi.max(*p)))
     };
     let (mut solids, hollows): (Vec<_>, Vec<_>) = groups.into_iter().map(|g| g.1).partition(|g| volume(g) >= 0.0);
@@ -646,12 +719,69 @@ fn delta(out: &mut Vec<u8>, d: i32) {
     }
 }
 
+fn rgba8(c: [f32; 3]) -> [u8; 4] {
+    let b = |c: f32| (c.clamp(0.0, 1.0) * 255.0).round() as u8;
+    [b(c[0]), b(c[1]), b(c[2]), 255]
+}
+
+/// Texture coordinates by a projection plane's tag.
+fn planar_uv(p: Vec3, tag: u8) -> Vec2 {
+    match tag {
+        1 => Vec2::new(-p.z, -p.y),
+        2 => Vec2::new(-p.x, -p.z),
+        3 => Vec2::new(p.x, -p.y),
+        4 => Vec2::new(p.z, -p.y),
+        5 => Vec2::new(p.x, -p.z),
+        _ => Vec2::new(-p.x, -p.y),
+    }
+}
+
+/// Local triangles as a MeshPart's mesh (file version 2.00). Its vertex
+/// colours multiply the MeshPart's Color. With a textured main part its
+/// faces keep their texture coordinates and all others get (0, 0)
+/// (solid-modeling, "Colors and UVs"); else they are planar, as a union's.
+pub fn file_mesh(tris: &[LocalTri]) -> Vec<u8> {
+    let textured = tris.iter().any(|(_, p)| p.uv.is_some());
+    let mut vertices: Vec<([f32; 8], [u8; 4])> = Vec::new();
+    let mut index: std::collections::HashMap<([u32; 8], [u8; 4]), u32> = std::collections::HashMap::new();
+    let mut faces: Vec<u32> = Vec::with_capacity(tris.len() * 3);
+    for (t, paint) in tris {
+        let n = (t[1] - t[0]).cross(t[2] - t[0]).normalize_or_zero();
+        let tag = projection_plane(t[0], t[1], t[2]);
+        let color = rgba8(paint.color);
+        for (i, p) in t.iter().enumerate() {
+            let uv = match paint.uv {
+                Some(uv) => uv[i],
+                None if textured => Vec2::ZERO,
+                None => planar_uv(*p, tag),
+            };
+            let v = [p.x, p.y, p.z, n.x, n.y, n.z, uv.x, uv.y];
+            faces.push(*index.entry((v.map(f32::to_bits), color)).or_insert_with(|| {
+                vertices.push((v, color));
+                vertices.len() as u32 - 1
+            }));
+        }
+    }
+    let mut out = b"version 2.00\n".to_vec();
+    out.extend_from_slice(&12u16.to_le_bytes());
+    out.extend_from_slice(&[40, 12]);
+    out.extend_from_slice(&(vertices.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(tris.len() as u32).to_le_bytes());
+    for (v, color) in &vertices {
+        v.iter().for_each(|f| out.extend_from_slice(&f.to_le_bytes()));
+        out.extend_from_slice(&[0; 4]); // no tangent
+        out.extend_from_slice(color);
+    }
+    faces.iter().for_each(|f| out.extend_from_slice(&f.to_le_bytes()));
+    out
+}
+
 /// Max vertices one CSGMDL blob holds (its counts are u16, ≤ 60000).
 pub const MAX_VERTS: usize = 60000;
 
 /// Local triangles (relative to the result's CFrame) as a CSGMDL v5 blob;
 /// vertices are shared per (position, normal, colour, plane).
-pub fn csgmdl(tris: &[([Vec3; 3], [f32; 3])]) -> Result<Vec<u8>, String> {
+pub fn csgmdl(tris: &[LocalTri]) -> Result<Vec<u8>, String> {
     let mut pos: Vec<Vec3> = Vec::new();
     let mut nrm: Vec<Vec3> = Vec::new();
     let mut col: Vec<[u8; 4]> = Vec::new();
@@ -666,12 +796,7 @@ pub fn csgmdl(tris: &[([Vec3; 3], [f32; 3])]) -> Result<Vec<u8>, String> {
             (n.z * 1000.0).round() as i32,
         ];
         let plane = projection_plane(t[0], t[1], t[2]);
-        let c8 = [
-            (c[0].clamp(0.0, 1.0) * 255.0).round() as u8,
-            (c[1].clamp(0.0, 1.0) * 255.0).round() as u8,
-            (c[2].clamp(0.0, 1.0) * 255.0).round() as u8,
-            255,
-        ];
+        let c8 = rgba8(c.color);
         for p in t {
             let k = (p.to_array().map(f32::to_bits), nq, c8, plane);
             let i = *map.entry(k).or_insert_with(|| {
@@ -716,15 +841,7 @@ pub fn csgmdl(tris: &[([Vec3; 3], [f32; 3])]) -> Result<Vec<u8>, String> {
     // UVs: Studio's signed planar projection matching shader.wgsl's tags 1..=6.
     out.extend_from_slice(&n.to_le_bytes());
     for (p, &t) in pos.iter().zip(&tag) {
-        let uv = match t {
-            1 => [-p.z, -p.y],
-            2 => [-p.x, -p.z],
-            3 => [p.x, -p.y],
-            4 => [p.z, -p.y],
-            5 => [p.x, -p.z],
-            _ => [-p.x, -p.y],
-        };
-        for c in uv {
+        for c in planar_uv(*p, t).to_array() {
             out.extend_from_slice(&c.to_le_bytes());
         }
     }
@@ -787,7 +904,7 @@ mod tests {
     #[test]
     fn csgmdl_round_trip() {
         let a = cube(Vec3::ZERO, 4.0);
-        let tris: Vec<([Vec3; 3], [f32; 3])> = triangles(&a)
+        let tris: Vec<LocalTri> = triangles(&a)
             .into_iter()
             .map(|(t, c)| (t.map(|p| p.as_vec3()), c))
             .collect();
@@ -802,7 +919,7 @@ mod tests {
 
         // Wedge sloped face must keep its distinct normal (not share flat face's normal).
         let w = part_polys(&Shape::Wedge, &Xform { pos: Vec3::ZERO, rot: glam::Mat3::IDENTITY }, Vec3::splat(4.0), [0.5, 0.5, 0.5]);
-        let wtris: Vec<([Vec3; 3], [f32; 3])> = triangles(&w)
+        let wtris: Vec<LocalTri> = triangles(&w)
             .into_iter()
             .map(|(t, c)| (t.map(|p| p.as_vec3()), c))
             .collect();

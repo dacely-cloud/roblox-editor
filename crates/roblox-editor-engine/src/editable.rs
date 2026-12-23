@@ -73,6 +73,8 @@ struct Store {
     next: u64,
     /// Image number → its object (renderer lookups by id).
     image_by_n: HashMap<u64, Ref>,
+    /// A CaptureService capture → the id of its picture.
+    captures: HashMap<Ref, String>,
 }
 
 static STORE: Mutex<Option<Store>> = Mutex::new(None);
@@ -107,6 +109,11 @@ const MESH_PREFIX: &str = "rbxtemp://roblox-editor/editable/";
 /// Content ids of engine-made images Roblox shows as ContentSourceType.Opaque.
 pub const OPAQUE_PREFIX: &str = "rbxtemp://roblox-editor/opaque/";
 
+/// A Content pointing at the capture `obj` shows the picture `id`.
+pub fn show_capture(obj: Ref, id: String) {
+    with(|s| s.captures.insert(obj, id));
+}
+
 /// The id a Content pointing at `obj` shows as (an EditableImage's current
 /// pixels, an EditableMesh's last MeshPart snapshot); `user` (instance,
 /// property) is remembered so a later write redraws it.
@@ -117,6 +124,9 @@ pub fn content_uri(obj: Ref, user: Option<(Ref, &str)>) -> Option<String> {
                 img.users.insert((r, rbx_dom_weak::ustr(p)));
             }
             return Some(format!("{}{}@{}", roblox_editor_core::editable_source::IMG_PREFIX, img.n, img.gen));
+        }
+        if let Some(id) = s.captures.get(&obj) {
+            return Some(id.clone());
         }
         let m = lock(s.meshes.get(&obj)?);
         (m.gen > 0).then(|| format!("{MESH_PREFIX}mesh/{}@{}", m.n, m.gen))
@@ -2176,6 +2186,17 @@ pub fn take_images(sent: &mut HashMap<Ref, u64>) -> Vec<ImageUpdate> {
             }
         }
         out
+    })
+}
+
+/// The captures `sent` does not name yet, for another memory. Their pictures
+/// are generated content, which travels on its own.
+pub fn take_captures(sent: &mut HashSet<Ref>) -> Vec<(Ref, String)> {
+    with(|s| {
+        if s.captures.len() == sent.len() {
+            return Vec::new();
+        }
+        s.captures.iter().filter(|(r, _)| sent.insert(**r)).map(|(r, id)| (*r, id.clone())).collect()
     })
 }
 

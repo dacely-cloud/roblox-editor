@@ -14,8 +14,28 @@ fn signal(lua:&Lua,service:Ref,event:&str)->mlua::Result<()> {
     let kind=crate::ltypes::enum_value_of(lua,"CaptureType",1)?.unwrap_or(Value::Nil);
     world(lua)?.fire(service,event,vec![kind]);Ok(())
 }
-/// The website's preview draws in another worker, which sends no picture back.
-fn no_viewport()->bool {cfg!(target_arch="wasm32")&&roblox_editor_core::assets::offline()}
+/// The viewport can have a memory of its own (gui_link.rs): there the scripts'
+/// side asks it once for all captures that wait, and hands them its answer.
+pub fn ask()->bool {
+    let mut queue=FRAMES.lock().unwrap_or_else(|e|e.into_inner());
+    let ask=!queue.pending.is_empty()&&!queue.waiting;
+    queue.waiting|=ask;ask
+}
+pub fn answer(picture:Result<Vec<u8>,String>) {
+    let mut queue=FRAMES.lock().unwrap_or_else(|e|e.into_inner());
+    queue.waiting=false;
+    for tx in queue.pending.drain(..){let _=tx.send(picture.clone());}
+}
+/// The viewport's side: the next frame's picture.
+pub fn picture()->Receiver<Result<Vec<u8>,String>> {
+    let(tx,rx)=mpsc::channel();
+    FRAMES.lock().unwrap_or_else(|e|e.into_inner()).pending.push(tx);rx
+}
+/// The queue is the process's: tests that use it take turns.
+#[cfg(test)]
+pub static TESTS:Mutex<()>=Mutex::new(());
+/// A new playtest on either side: the last one's captures are nobody's.
+pub fn forget() {*FRAMES.lock().unwrap_or_else(|e|e.into_inner())=FrameQueue::default();}
 /// Called by the editor after drawing the viewport; captures only its own GPU frame.
 pub fn frame_tick(ctx:&egui::Context, rect:egui::Rect) {
     let mut queue=FRAMES.lock().unwrap_or_else(|e|e.into_inner());
@@ -67,11 +87,8 @@ pub fn install(lua:&Lua)->mlua::Result<()> {
         let r=opt_inst(&provider).ok_or_else(||rt_err("Instance expected"))?;
         let token=NEXT.fetch_add(1,Ordering::Relaxed);
         let(tx,rx)=mpsc::channel();
-        if no_viewport() {let _=tx.send(Err("Captures are not available in the website's preview. This one fails with OtherError.".into()));}
-        else {
-            signal(lua,r,"CaptureBegan")?;
-            FRAMES.lock().unwrap_or_else(|e|e.into_inner()).pending.push(tx);
-        }
+        signal(lua,r,"CaptureBegan")?;
+        FRAMES.lock().unwrap_or_else(|e|e.into_inner()).pending.push(tx);
         lua.app_data_mut::<Captures>().unwrap().pending.insert(token,(r,rx));
         Ok(token)
     })?)?;
@@ -81,7 +98,7 @@ pub fn install(lua:&Lua)->mlua::Result<()> {
         let provider=*provider;
         let result=match rx.try_recv(){Err(TryRecvError::Empty)=>return Ok((false,Value::Nil,Value::Nil,None)),Err(_)=>Err("Capture renderer disconnected".into()),Ok(v)=>v};
         captures.pending.remove(&token);drop(captures);
-        if !no_viewport() {signal(lua,provider,"CaptureEnded")?;}
+        signal(lua,provider,"CaptureEnded")?;
         match result {
             Ok(bytes)=>{
                 let id=format!("rbxtemp://roblox-editor/capture/{token}.png");
@@ -89,6 +106,7 @@ pub fn install(lua:&Lua)->mlua::Result<()> {
                 let r=crate::runtime::ext::create_any(lua,"ScreenshotCapture")?;
                 let (place,universe)={let w=world(lua)?;let d=w.d();let root=d.dom.root_ref();let get=|key|match d.prop(root,key){Some(Variant::Int64(n))=>n,_=>0};(get("PlaceId"),get("GameId"))};
                 lua.app_data_mut::<Captures>().unwrap().objects.insert(r,Info{time:LDateTime::now().millis,id:id.clone()});
+                crate::runtime::editable::show_capture(r,id.clone());
                 // The capture's own members, typed as api-dump.json declares
                 // them (CaptureType enum, SourcePlaceId / SourceUniverseId
                 // int64), set once here: the place it was taken in.
@@ -226,6 +244,7 @@ mod tests {
     /// generic property path with the place the capture was taken in.
     #[test]
     fn capture_members_are_typed_instance_properties() {
+        let _turn = TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let mut d = Document::new_place();
         let root = d.dom.root_ref();
         let r = d.dom.get_by_ref_mut(root).unwrap();
@@ -240,6 +259,8 @@ mod tests {
 game:GetService('CaptureService'):TakeScreenshotCaptureAsync(function(result, capture)
     assert(result == Enum.ScreenshotCaptureResult.Success, tostring(result))
     shared.__capture = capture
+    shared.__label = Instance.new('ImageLabel')
+    shared.__label.ImageContent = Content.fromObject(capture)
     assert(capture.CaptureType == Enum.CaptureType.Screenshot)
     assert(capture.SourcePlaceId == 1234 and capture.SourceUniverseId == 5678)
     shared.__capture_done = true
@@ -274,5 +295,9 @@ end)
         assert_eq!(stored("CaptureType"), Some(Variant::EnumItem(EnumItem { ty: "CaptureType".into(), value: 1 })));
         assert_eq!(stored("SourcePlaceId"), Some(Variant::Int64(1234)));
         assert_eq!(stored("SourceUniverseId"), Some(Variant::Int64(5678)));
+        // An ImageLabel shows it, as the documentation's example does.
+        let label = shared.get::<crate::runtime::LInst>("__label").unwrap().0;
+        let shown = roblox_editor_core::doc::content_string(d.prop(label, "ImageContent"));
+        assert!(shown.is_some_and(|id| id.starts_with("rbxtemp://roblox-editor/capture/")));
     }
 }

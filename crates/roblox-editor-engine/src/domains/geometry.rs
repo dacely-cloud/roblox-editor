@@ -14,6 +14,8 @@ use crate::runtime::*;
 pub mod nav;
 #[path = "geometry_csg.rs"]
 pub mod csg;
+#[path = "geometry_fragment.rs"]
+mod fragment;
 #[path = "geometry_ops.rs"]
 pub mod ops;
 

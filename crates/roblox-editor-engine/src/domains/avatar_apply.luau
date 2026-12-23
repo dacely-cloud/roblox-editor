@@ -14,7 +14,7 @@
 -- on: R15 swaps the rig's MeshParts, R6 its CharacterMeshes and head mesh.
 -- See checks/parity/avatar.md.
 
-local server_made, fire, load_start, load_poll, wrap_deform, wrap_bind, set_spawn_effect_played, spawn_effects_enabled, SPAWN_EFFECT_LIFETIME_S, SPAWN_EFFECT_DESTROY_DELAY_S, wrap_prepare, wrap_cage, wrap_target, delivers_late = ...
+local server_made, fire, load_start, load_poll, wrap_deform, wrap_bind, set_spawn_effect_played, spawn_effects_enabled, SPAWN_EFFECT_LIFETIME_S, SPAWN_EFFECT_DESTROY_DELAY_S, wrap_prepare, wrap_cage, wrap_target, delivers_late, scales_done = ...
 local M = __rs_lua_methods
 
 local applied = setmetatable({}, { __mode = "k" }) -- AccessoryDescription / MakeupDescription → instance
@@ -215,6 +215,115 @@ local function hip_from_rig(char)
 	return -y - root.Size.Y / 2
 end
 
+-- What a body part's unscaled size is multiplied by.
+local function body_factor(part, sv)
+	if part.Name == "HumanoidRootPart" then
+		return Vector3.new(sv.w, sv.h, sv.d)
+	end
+	return KIND[part.Name] and part_factor(part, sv)
+end
+
+-- A rigid accessory on the head grows with it (avatar.rs
+-- scale_rigid_accessory, the same rule for a spawned character).
+local function scale_accessory(acc, head, ratio)
+	local handle = acc:FindFirstChild("Handle")
+	local weld = handle and handle:FindFirstChild("AccessoryWeld")
+	if weld == nil or weld.Part1 ~= head or handle:FindFirstChildOfClass("WrapLayer") then
+		return
+	end
+	original(handle, "OriginalSize", handle.Size, Vector3.one)
+	handle.Size *= ratio
+	for _, c in handle:GetChildren() do
+		if c:IsA("Attachment") then
+			original(c, "OriginalPosition", c.Position, Vector3.one)
+			c.Position *= ratio
+		elseif c:IsA("DataModelMesh") then
+			c.Scale *= ratio
+			c.Offset *= ratio
+		end
+	end
+	weld.C0 = weld.C0.Rotation + weld.C0.Position * ratio
+	weld.C1 = weld.C1.Rotation + weld.C1.Position * ratio
+end
+
+-- Resizes an R15 body from scale values `old` to `new`, or only keeps its
+-- unscaled sizes when `new` is nil. `fresh` parts are at their asset's size.
+local function resize(char, h, old, new, fresh, height)
+	local head = char:FindFirstChild("Head")
+	local head_before = head and head:IsA("BasePart") and not fresh[head] and head.Size
+	for _, p in char:GetChildren() do
+		local f_old = p:IsA("BasePart") and body_factor(p, old)
+		if f_old then
+			if fresh[p] then
+				f_old = Vector3.one
+			end
+			local before = p.Size
+			local f_new = new and body_factor(p, new)
+			local unscaled = original(p, "OriginalSize", before, f_old)
+			if f_new then
+				p.Size = unscaled * f_new
+			end
+			local grown = p.Size / before
+			for _, a in p:GetChildren() do
+				if a:IsA("Attachment") then
+					local at = original(a, "OriginalPosition", a.Position, f_old)
+					if f_new then
+						a.Position = at * f_new
+					end
+				elseif a:IsA("BallSocketConstraint") then
+					a.MaxFrictionTorque *= grown.X * grown.Y * grown.Z
+				end
+			end
+		end
+	end
+	if new == nil then
+		return
+	end
+	if head_before and head.Size ~= head_before then
+		for _, acc in char:GetChildren() do
+			if acc:IsA("Accoutrement") then
+				scale_accessory(acc, head, head.Size / head_before)
+			end
+		end
+	end
+	-- Joints sit on the rig attachments again (BuildRigFromAttachments).
+	for _, j in char:GetDescendants() do
+		if j:IsA("Motor6D") and j.Name ~= "" then
+			local a0, a1 = rig_att(j.Part0, j.Name), rig_att(j.Part1, j.Name)
+			if a0 and a1 then
+				j.C0 = a0.CFrame
+				j.C1 = a1.CFrame
+			end
+		end
+	end
+	local hip = height and hip_from_rig(char)
+	if hip and hip > 0 then
+		h.HipHeight = hip
+	end
+end
+
+-- A script or a tween changed the Humanoid's scale values: `before` has what
+-- each of them was, under "" when AutomaticScalingEnabled changed.
+local VALUE_KEY = {
+	BodyHeightScale = "h", BodyWidthScale = "w", BodyDepthScale = "d", HeadScale = "head",
+	BodyProportionScale = "p", BodyTypeScale = "b",
+}
+local function rescale(h, before)
+	local char = h.Parent
+	if char == nil or h.RigType ~= Enum.HumanoidRigType.R15 then
+		return
+	end
+	local new = values_of(h)
+	local old = table.clone(new)
+	for name, v in before do
+		if name ~= "" then
+			old[VALUE_KEY[name]] = v
+		end
+	end
+	local height = before[""] ~= nil or old.h ~= new.h or old.b ~= new.b or old.p ~= new.p
+	resize(char, h, old, if h.AutomaticScalingEnabled then new else nil, {}, height)
+end
+
 local function apply_scales(char, h, d, fresh)
 	local old = values_of(h)
 	for _, s in SCALES do
@@ -226,36 +335,9 @@ local function apply_scales(char, h, d, fresh)
 		end
 		v.Value = d[s[1]]
 	end
-	if h.RigType ~= Enum.HumanoidRigType.R15 then
-		return
-	end
-	local new = values_of(h)
-	for _, p in char:GetChildren() do
-		if p:IsA("BasePart") and KIND[p.Name] then
-			-- A part just swapped in is at its asset's own size.
-			local f_old = fresh[p] and Vector3.one or part_factor(p, old)
-			local f_new = part_factor(p, new)
-			p.Size = original(p, "OriginalSize", p.Size, f_old) * f_new
-			for _, a in p:GetChildren() do
-				if a:IsA("Attachment") then
-					a.Position = original(a, "OriginalPosition", a.Position, f_old) * f_new
-				end
-			end
-		end
-	end
-	-- Joints sit on the rig attachments again (BuildRigFromAttachments).
-	for _, j in char:GetDescendants() do
-		if (j:IsA("Motor6D") or j:IsA("AnimationConstraint")) and j.Name ~= "" then
-			local a0, a1 = rig_att(j.Part0, j.Name), rig_att(j.Part1, j.Name)
-			if a0 and a1 and j:IsA("Motor6D") then
-				j.C0 = a0.CFrame
-				j.C1 = a1.CFrame
-			end
-		end
-	end
-	local hip1 = hip_from_rig(char)
-	if hip1 and hip1 > 0 then
-		h.HipHeight = hip1
+	scales_done(h)
+	if h.RigType == Enum.HumanoidRigType.R15 then
+		resize(char, h, old, if h.AutomaticScalingEnabled then values_of(h) else nil, fresh, true)
 	end
 end
 
@@ -1165,5 +1247,5 @@ M.PrepareProjectionMeshDataAsync = function(self)
 	end
 end
 
-return show_deformed
+return show_deformed, rescale
 

@@ -359,7 +359,11 @@ fn fs_dof_cheap(in: PostOut) -> @location(0) vec4<f32> {
     let scale = vec2<f32>(dims.y / dims.x, 1.0) * 0.014;
     var sum = center * coc2;
     var weight = coc2;
-    for (var i = 0; i < 27; i++) {
+    // (what is in focus keeps its own colour: `blend` is 0. A loop that ends
+    // at once, not a branch, because a CPU rasterizer runs both sides of one)
+    let blend = select(0.0, coc2, u.extra.x > 0.0 && c > 0.0);
+    let taps = select(27, 0, blend == 0.0);
+    for (var i = 0; i < taps; i++) {
         let uv = in.uv + (DOF_CHEAP_DISK[i] * radius) * scale;
         if (all(uv >= vec2<f32>(0.0)) && all(uv <= vec2<f32>(1.0))) {
             let tap = textureSampleLevel(tex0, samp_lin, uv_clamp(uv, dims), 0.0);
@@ -368,7 +372,6 @@ fn fs_dof_cheap(in: PostOut) -> @location(0) vec4<f32> {
         }
     }
     let blurred = sum * clamp(1.0 / (weight + 0.001), 0.0, 1.0);
-    let blend = select(0.0, coc2, u.extra.x > 0.0 && c > 0.0);
     return vec4<f32>(mix(center.rgb, blurred.rgb, blend), 1.0);
 }
 
@@ -473,7 +476,13 @@ fn fs_dof_bokeh_far(in: PostOut) -> @location(0) vec4<f32> {
     let scale = vec2<f32>(dims.y / dims.x, 1.0) * 0.014;
     var sum = center * coc2;
     var weight = coc2;
-    for (var i = 0; i < 45; i++) {
+    // In focus the disk has no size: each of the 45 taps is this texel.
+    let taps = select(45, 0, radius == 0.0);
+    if (taps == 0) {
+        weight += 45.0 * (0.5 * (textureSampleLevel(tex1, samp_lin, uv_clamp(in.uv, dims), 0.0).r + center.a));
+        sum = center * weight;
+    }
+    for (var i = 0; i < taps; i++) {
         let off = DOF_DISK[i] * radius;
         let uv = in.uv + off * scale;
         if (all(uv >= vec2<f32>(0.0)) && all(uv <= vec2<f32>(1.0))) {
@@ -502,7 +511,13 @@ fn fs_dof_bokeh_near(in: PostOut) -> @location(0) vec4<f32> {
     let scale = vec2<f32>(dims.y / dims.x, 1.0) * 0.014;
     var sum = center;
     var weight = mask2;
-    for (var i = 0; i < 45; i++) {
+    // In focus the disk has no size: each of the 45 taps is this texel.
+    let taps = select(45, 0, radius == 0.0);
+    if (taps == 0) {
+        weight += 45.0 * center.a;
+        sum += center * (45.0 * center.a);
+    }
+    for (var i = 0; i < taps; i++) {
         let uv = in.uv + (DOF_DISK[i] * radius) * scale;
         if (all(uv >= vec2<f32>(0.0)) && all(uv <= vec2<f32>(1.0))) {
             let tap = textureSampleLevel(tex0, samp_lin, uv_clamp(uv, dims), 0.0);

@@ -8,12 +8,10 @@ use std::sync::Mutex;
 
 pub const RATE: u32 = dsp::RATE;
 pub const PLAY_HZ: u32 = 60;
-const FRAMES: usize = (RATE / PLAY_HZ) as usize;
-const SAMPLES: usize = FRAMES * 2;
 
 struct Bus {
     mixer: Mixer,
-    graph: [f32; SAMPLES],
+    graph: Vec<f32>,
 }
 
 static BUS: Mutex<Option<Bus>> = Mutex::new(None);
@@ -42,10 +40,17 @@ pub(super) fn add_graph(samples: &[f32]) {
 /// Held by the offscreen encoder from before app creation until teardown.
 pub struct Speaker {
     sounds: MixerSource,
+    /// Samples of both channels in one tick.
+    samples: usize,
 }
 
 impl Speaker {
-    pub fn start() -> Result<Self, String> {
+    /// `hz`: Play ticks a second, a whole number of samples each.
+    pub fn start(hz: u32) -> Result<Self, String> {
+        if hz == 0 || RATE % hz != 0 {
+            return Err(format!("no whole number of samples in a tick at {hz} Hz"));
+        }
+        let samples = (RATE / hz) as usize * 2;
         let mut bus = BUS.lock().unwrap();
         if bus.is_some() {
             return Err("an offscreen audio mix is already active".into());
@@ -56,10 +61,10 @@ impl Speaker {
         );
         *bus = Some(Bus {
             mixer,
-            graph: [0.0; SAMPLES],
+            graph: vec![0.0; samples],
         });
         ACTIVE.store(true, Ordering::Release);
-        Ok(Self { sounds })
+        Ok(Self { sounds, samples })
     }
 
     /// Append one Play tick of interleaved signed 16-bit PCM. Defer allocating
@@ -67,9 +72,9 @@ impl Speaker {
     pub fn tick(&mut self, previous_ticks: u32, pcm: &mut Vec<u8>) {
         let graph = {
             let mut bus = BUS.lock().unwrap();
-            std::mem::replace(&mut bus.as_mut().unwrap().graph, [0.0; SAMPLES])
+            std::mem::replace(&mut bus.as_mut().unwrap().graph, vec![0.0; self.samples])
         };
-        let mut block = [0u8; SAMPLES * 2];
+        let mut block = vec![0u8; self.samples * 2];
         for (sample, dest) in graph.iter().zip(block.chunks_exact_mut(2)) {
             let value = sample + self.sounds.next().unwrap_or(0.0);
             let quantized = (value * 32768.0).round() as i16;

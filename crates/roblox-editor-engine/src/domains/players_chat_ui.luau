@@ -1802,13 +1802,10 @@ local function add_bubble_ui(adornee, text, bp, user_id, chat_color)
 	refresh_bubble_carets(rec)
 end
 
--- Studio does NOT show a typing indicator bubble over the local player's own head
--- while focused/typing (verified via studio_focused_typing_check.txt).
-local function update_typing_indicator(_dt)
-end
-
 -- Step bubbles: expiration, smooth fade-out, distance minimize, and config sync.
-local function step_bubbles(dt)
+-- Studio shows no typing bubble over the local player's own head
+-- (studio_focused_typing_check.txt).
+local function step_bubbles()
 	local bcc = get_bcc()
 	local dur = (bcc and bcc.BubbleDuration) or 15
 	local min_dist = (bcc and bcc.MinimizeDistance) or 40
@@ -1820,8 +1817,6 @@ local function step_bubbles(dt)
 	local cam = workspace.CurrentCamera
 	local cam_pos = cam and cam.CFrame.Position or nil
 	local now = os.clock()
-
-	update_typing_indicator(dt)
 
 	for adornee, rec in pairs(bubble_boards) do
 		local alive = pcall(function() return adornee:IsDescendantOf(workspace) end) and adornee:IsDescendantOf(workspace)
@@ -1903,10 +1898,14 @@ local function show_translation_notice()
 end
 
 -- Per-frame UI sync: layout, configuration styling, fade timing, CoreGuiType.Chat.
-local function step_ui(dt)
+-- Fades run on real time: a slow frame steps the game by 1/15 s at most.
+local last_step_t = os.clock()
+local function step_ui()
+	local now = os.clock()
+	local dt = now - last_step_t
+	last_step_t = now
 	build_ui()
 	if not root_gui then return end
-	dt = math.clamp(dt or (1 / 60), 0, 0.25)
 
 	local tcs = is_tcs_mode()
 	local chat_on = core_chat_enabled()
@@ -1934,7 +1933,7 @@ local function step_ui(dt)
 		app_layout.Visible = tcs and chat_on and chat_visible
 	end
 
-	step_bubbles(dt)
+	step_bubbles()
 	if not tcs then return end
 
 	sync_custom_textbox()
@@ -1991,7 +1990,6 @@ local function step_ui(dt)
 	end
 
 	-- Fade timing (Studio ExperienceChat: bg fades out after 3.5s idle on desktop, 10s on touch)
-	local now = os.clock()
 	local is_touch = svc.UserInputService and svc.UserInputService.TouchEnabled
 	local idle_fade_s = is_touch and 10.0 or 3.5
 	local active = box_focused or hover_window or hover_bar or hover_tabs

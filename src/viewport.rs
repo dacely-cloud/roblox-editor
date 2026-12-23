@@ -2786,7 +2786,11 @@ impl Editor {
         // Render at the real viewport's physical size (respecting user
         // Performance resolution, bypassing any device/test size override).
         let previous = immersive.then(|| self.game.view_render_size.take());
+        let film_camera = self.game.turn_film_camera(rect);
         let rasterized = self.game.draw_world(&ctx, &painter, rect, lines, self.harness.run.started, dt, draws);
+        if let Some(camera) = film_camera {
+            self.game.cam = camera;
+        }
         if let Some(previous) = previous {
             self.game.view_render_size = previous;
         }

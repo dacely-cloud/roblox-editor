@@ -763,6 +763,14 @@ fn add_props(db: &mut rbx_reflection::ReflectionDatabase<'static>, class: &str, 
     }
 }
 
+/// Properties newer than the reflection database are kept, as `rbx_binary`
+/// keeps them: opening and saving an XML file must not strip them.
+fn xml_options() -> rbx_xml::DecodeOptions<'static> {
+    rbx_xml::DecodeOptions::new()
+        .reflection_database(db())
+        .property_behavior(rbx_xml::DecodePropertyBehavior::ReadUnknown)
+}
+
 /// Reflection database sanitized for `rbx_binary` serialization.
 ///
 /// Upstream `rbx_reflection_database 3.0.1+roblox-741` has at least one broken
@@ -1143,7 +1151,9 @@ pub fn xml_to_writer<W: std::io::Write>(
     refs: &[Ref],
     out: W,
 ) -> Result<(), String> {
-    let options = rbx_xml::EncodeOptions::new().reflection_database(serialize_db());
+    let options = rbx_xml::EncodeOptions::new()
+        .reflection_database(serialize_db())
+        .property_behavior(rbx_xml::EncodePropertyBehavior::WriteUnknown);
     if let Some((clean, roots)) = serialization_snapshot(dom, refs, true) {
         return rbx_xml::to_writer(out, &clean, &roots, options).map_err(|e| e.to_string());
     }
@@ -3336,11 +3346,11 @@ impl Document {
             || head.starts_with(b"<?xml");
         let mut dom = if xml {
             let clean = strip_invalid_xml_char_refs(head);
-            match rbx_xml::from_reader(Cursor::new(clean.as_ref()), rbx_xml::DecodeOptions::new().reflection_database(db())) {
+            match rbx_xml::from_reader(Cursor::new(clean.as_ref()), xml_options()) {
                 Ok(dom) => dom,
                 Err(first_err) => {
                     if let Some(fixed) = normalize_xml_struct_properties(clean.as_ref()) {
-                        match rbx_xml::from_reader(Cursor::new(&fixed), rbx_xml::DecodeOptions::new().reflection_database(db())) {
+                        match rbx_xml::from_reader(Cursor::new(&fixed), xml_options()) {
                             Ok(dom) => dom,
                             Err(retry_err) => {
                                 return Err(format!("{retry_err} (original: {first_err})"));
@@ -6845,6 +6855,20 @@ mod authority_twin_tests {
     fn saved(d: &Document, ws: Ref) -> Vec<Option<Variant>> {
         let inst = d.dom.get_by_ref(ws).unwrap();
         SIX.iter().map(|n| inst.properties.get(&ustr(n)).cloned()).collect()
+    }
+
+    /// The reflection database predates this property; XML files lost it.
+    #[test]
+    fn a_property_the_database_does_not_know_survives_both_formats() {
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let on = Variant::Enum(Enum::from_u32(2));
+        d.set_prop_live(ws, ustr("NextGenerationPhysicsSolver"), on.clone());
+        for xml in [false, true] {
+            let dom = Document::decode(&d.encode_all(xml).unwrap()).unwrap();
+            let ws = dom.descendants().find(|i| i.class == "Workspace").unwrap();
+            assert_eq!(ws.properties.get(&ustr("NextGenerationPhysicsSolver")), Some(&on), "xml={xml}");
+        }
     }
 
     #[test]

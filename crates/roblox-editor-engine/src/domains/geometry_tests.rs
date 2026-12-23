@@ -843,10 +843,10 @@ fn editor_solid_modeling_union_negate_intersect_separate_and_undo() {
     let c = make_part(&mut doc, ws, "GreenBox", Vec3::new(-2.0, 2.0, 0.0), Vec3::new(4.0, 4.0, 4.0), [0, 255, 0]);
     let u2 = ops::doc_union(&mut doc, &[u, c]).expect("nested union");
     let mesh_id = roblox_editor_core::mesh::union_mesh(&doc, u2).unwrap().id;
-    let tris = roblox_editor_core::assets::mesh_colored_triangles(&mesh_id).unwrap();
-    let has_red = tris.iter().any(|(_, col)| col.is_some_and(|x| x[0] > 0.9 && x[1] < 0.1 && x[2] < 0.1));
-    let has_blue = tris.iter().any(|(_, col)| col.is_some_and(|x| x[2] > 0.9 && x[0] < 0.1 && x[1] < 0.1));
-    let has_green = tris.iter().any(|(_, col)| col.is_some_and(|x| x[1] > 0.9 && x[0] < 0.1 && x[2] < 0.1));
+    let tris = roblox_editor_core::assets::mesh_faces(&mesh_id, [1.0; 3]).unwrap();
+    let has_red = tris.iter().any(|f| f.color[0] > 0.9 && f.color[1] < 0.1 && f.color[2] < 0.1);
+    let has_blue = tris.iter().any(|f| f.color[2] > 0.9 && f.color[0] < 0.1 && f.color[1] < 0.1);
+    let has_green = tris.iter().any(|f| f.color[1] > 0.9 && f.color[0] < 0.1 && f.color[2] < 0.1);
     assert!(has_red && has_blue && has_green, "nested union lost colors: r={has_red} b={has_blue} g={has_green}");
 
     // Undo nested union back to u + c, then remove c.
@@ -1304,7 +1304,7 @@ local GS=game:GetService("GeometryService")
 local function part(x, size) local p=Instance.new("Part") p.Anchored=true p.Size=Vector3.one*size p.Position=Vector3.new(x,10,0) p.Parent=workspace return p end
 local two=GS:UnionAsync(part(0,4),{part(10,2)},{SplitApart=false})[1] two.Color=Color3.new(1,0,0) two.Name="Two" two.Parent=workspace
 local hollow=GS:SubtractAsync(part(50,6),{part(50,2)},{SplitApart=false})[1]
-local mesh=GS:FragmentAsync(two,{Vector3.new(0,10,0)})[1].Instance
+local mesh=GS:FragmentAsync(two,{Vector3.new(0,10,0)},{SplitApart=false})[1].Instance
 local r=GS:SplitApartAsync({hollow,two,mesh})
 print("n",#r,#GS:SplitApartAsync({hollow}),#GS:SplitApartAsync({}))
 for _,e in r do print(e.Index,e.Instance.ClassName,tostring(e.Instance.Position)==tostring(two.Position),e.Instance.Color==Color3.new(1,0,0) or e.Index==3,e.Instance.Parent) end
@@ -1325,6 +1325,41 @@ print(pcall(function() return GS:SplitApartAsync({two},{SplitApart=true}) end))
         "kept true Two",
         "Part is not supported",
         "Key 'SplitApart' is not a valid option.",
+    ] {
+        assert!(out.contains(want), "missing {want:?} in\n{out}");
+    }
+}
+
+/// Roblox's docs: solid-modeling "Colors and UVs", and FragmentAsync's
+/// options.
+#[test]
+fn fragments_keep_their_look_and_come_apart() {
+    let out = run_with(r#"
+local GS=game:GetService("GeometryService")
+local function part(x, size) local p=Instance.new("Part") p.Anchored=true p.Size=Vector3.one*size p.Position=Vector3.new(x,10,0) p.Color=Color3.new(1,0,0) p.Parent=workspace return p end
+local a,b=Vector3.new(-1,10,0),Vector3.new(1,10,0)
+local red=GS:FragmentAsync(part(0,4),{a,b})
+local piece=red[1].Instance
+print("white",piece.Color==Color3.new(1,1,1))
+local em=game:GetService("AssetService"):CreateEditableMeshAsync(piece.MeshContent)
+local all=true
+for _,id in em:GetColors() do local c=em:GetColor(id) all=all and c.R>0.99 and c.G<0.01 end
+print("red faces",#em:GetColors()>0 and all)
+local two=GS:UnionAsync(part(20,4),{part(30,2)},{SplitApart=false})[1]
+local function row(t) local o={} for _,e in t do table.insert(o,e.Index..e.Instance.CollisionFidelity.Name) end return table.concat(o," ") end
+print("apart",row(GS:FragmentAsync(two,{Vector3.new(20,10,0)})))
+print("together",row(GS:FragmentAsync(two,{Vector3.new(20,10,0)},{SplitApart=false})))
+local fid={CollisionFidelity=Enum.CollisionFidelity.PreciseConvexDecomposition}
+print("nested",row(GS:FragmentAsync(part(0,4),{{a,Vector3.new(-1,11,0)},b},fid)))
+print("flat",row(GS:FragmentAsync(part(0,4),{a,b},fid)))
+"#, |_| {}, 60);
+    for want in [
+        "white true",
+        "red faces true",
+        "apart 1Default 1Default",
+        "together 1Default",
+        "nested 1PreciseConvexDecomposition 2Hull",
+        "flat 1PreciseConvexDecomposition 2PreciseConvexDecomposition",
     ] {
         assert!(out.contains(want), "missing {want:?} in\n{out}");
     }

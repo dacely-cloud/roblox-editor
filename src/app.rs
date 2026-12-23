@@ -144,6 +144,8 @@ pub struct Harness {
     /// `--nexa-views JSON`: several pictures from one Play (src/nexa_views.rs).
     #[cfg(not(target_arch = "wasm32"))]
     pub views: Option<crate::nexa_views::Views>,
+    /// The shot of a film the place is told before Play (offscreen/film.rs).
+    pub film_shot: Option<String>,
     pub selftest: Option<SelfTest>,
     /// `--ui-shots DIR`: pictures of the chrome (src/ui_shots.rs).
     pub ui_shots: Option<crate::ui_shots::UiShots>,
@@ -222,6 +224,7 @@ impl Harness {
             },
             #[cfg(not(target_arch = "wasm32"))]
             views: None,
+            film_shot: None,
             selftest: None,
             ui_shots: None,
             open_roblox: None,
@@ -6203,7 +6206,7 @@ impl RobloxEditorApp {
         if play_starting {
             ctx.request_repaint();
         }
-        if ed.game.play.is_some() && !roblox_editor_core::profiler::pixel_inspect::freeze_frame() {
+        if ed.game.play.is_some() && !ed.game.film_holds() && !roblox_editor_core::profiler::pixel_inspect::freeze_frame() {
             let step = ed.game.play_step(dt);
             if ed.game.fixed_dt.is_some() && ed.harness.run.play_started.is_some() {
                 *ed.harness.run.play_game_time.get_or_insert(0.0) += step;
@@ -7403,6 +7406,9 @@ impl Editor {
             self.harness.run.start_play = false;
             if self.harness.run.no_render && self.harness.run.result.is_some() && self.game.fixed_dt.is_some() {
                 roblox_editor_engine::runtime::motion::begin();
+            }
+            if let Some(shot) = self.harness.film_shot.take() {
+                crate::offscreen::film::announce(&shot, &mut self.game.doc);
             }
             self.start_harness_play(ctx);
             self.harness.run.play_started = Some(roblox_editor_core::sim_clock::now());

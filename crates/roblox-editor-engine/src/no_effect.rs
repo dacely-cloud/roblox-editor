@@ -20,23 +20,16 @@ const PROPERTIES: &[(&str, &[&str])] = &[
     ("Sound", &["AcousticSimulationEnabled"]),
     ("CompressorSoundEffect", &["SideChain"]),
     ("ColorCorrectionEffect", &["ColorLutContent", "ColorLutIntensity"]),
-    ("ParticleEmitter2D", PARTICLE_LAYERS),
     ("Dialog", &["BehaviorType", "ConversationDistance", "GoodbyeChoiceActive", "GoodbyeDialog", "InitialPrompt", "Purpose", "TriggerDistance", "TriggerOffset"]),
     ("DialogChoice", &["GoodbyeChoiceActive", "GoodbyeDialog", "ResponseDialog", "UserDialog"]),
     ("GuiService", &["GuiNavigationEnabled"]),
     ("HandleAdornment", &["AdornCullingMode"]),
-    ("Humanoid", &["AutomaticScalingEnabled"]),
+    ("FloorWire", &["CycleOffset", "StudsBetweenTextures", "Texture", "TextureSize", "Velocity"]),
     ("GroundController", &["AccelerationLean"]),
+    ("RocketPropulsion", &["ThrustD", "ThrustP"]),
     ("InputBinding", &["PointerIndex"]),
-    ("StarterPlayer", &["CharacterBreakJointsOnDeath", "ClassicDeath", "UserEmotesEnabled"]),
     ("TextChannelWindow", &["ShowAvatars"]),
     ("Tool", &["ToolTip"]),
-];
-
-const PARTICLE_LAYERS: &[&str] = &[
-    "AlphaErosion", "BaseWarpStrength", "DetailContent", "DetailEnabled", "DetailRotSpeed", "DetailRotation",
-    "DetailScrollSpeedX", "DetailScrollSpeedY", "DetailSize", "DetailSquash", "DetailWarpStrength", "WarpContent",
-    "WarpEnabled", "WarpRotSpeed", "WarpRotation", "WarpScrollSpeedX", "WarpScrollSpeedY", "WarpSize", "WarpSquash",
 ];
 
 const EVENTS: &[(&str, &[&str])] = &[

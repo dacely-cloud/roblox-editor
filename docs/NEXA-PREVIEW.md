@@ -290,7 +290,9 @@ Roblox's own PlayerModule takes its thumbstick, jump button and cursors from
 `rbxasset://` pictures in Studio's content. The isolated browser has no Studio,
 so `control_pictures.rs` draws originals with the same sprite rectangles.
 Studio's files take priority where they exist. A built-in file the player
-neither has nor draws gets one warning in Output with its path.
+neither has nor draws in its own way (`has_stand_in` in the player's `game.rs`:
+particle pictures, open fonts, the gradient sky) gets one warning in Output with
+its path.
 
 `build-nexa-preview.sh` first checks that every built-in file the stock scripts
 name is answered on a computer without Studio, and builds nothing if one is not.

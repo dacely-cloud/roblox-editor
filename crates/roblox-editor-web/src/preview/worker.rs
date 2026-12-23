@@ -180,6 +180,13 @@ impl WorkerPreview {
         if self.screen.paint(background, &shapes, frame.pixels_per_point, &mut self.textures) {
             self.repaint.asap();
         }
+        let mut shown = None;
+        for command in frame.viewport_output.into_values().flat_map(|viewport| viewport.commands) {
+            if let egui::ViewportCommand::Screenshot(user_data) = command {
+                let image = Arc::clone(shown.get_or_insert_with(|| Arc::new(self.screen.shown().unwrap_or_default())));
+                self.push(egui::Event::Screenshot { viewport_id: egui::ViewportId::ROOT, user_data, image });
+            }
+        }
     }
 
     /// The canvas's size in device pixels, and how many of them make a CSS pixel.

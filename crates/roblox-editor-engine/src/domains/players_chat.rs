@@ -1835,6 +1835,10 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         })?,
     )?;
     r.set("side", lua.create_function(|lua, ()| side_name(lua))?)?;
+    r.set(
+        "flood_limit",
+        lua.create_function(|_, ()| Ok((roblox_editor_core::mech::CHAT_FLOOD_MESSAGES, roblox_editor_core::mech::CHAT_FLOOD_PERIOD_S)))?,
+    )?;
     // The web unreachable (ROBLOX_EDITOR_OFFLINE=1): how long a web read takes to
     // fail and how many frames a LoadCharacter waits for the appearance (mech.rs).
     r.set(
@@ -2399,7 +2403,7 @@ fn is_chat_relevant_ref(d: &Document, r: Ref) -> bool {
     true
 }
 
-pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
+pub fn step(lua: &Lua) -> mlua::Result<()> {
     // No chat session in the edit DataModel (the plugin host's VM): the
     // channels, commands and TextSources are made by Play.
     if world(lua).map_or(true, |w| w.mode == RunMode::Edit) {
@@ -2490,7 +2494,7 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
         }
     };
     if let Some(f) = f {
-        match f.call::<Value>(dt) {
+        match f.call::<Value>(()) {
             Ok(v) => {
                 let wants_tick = matches!(v, Value::Boolean(true));
                 if let Some(mut st) = lua.app_data_mut::<PlayersChatStep>() {
@@ -2597,8 +2601,9 @@ pub fn take_outgoing(lua: &Lua) -> Vec<Outgoing> {
 }
 
 /// The server runtime receives a message: Player.Chatted, commands,
-/// ShouldDeliverCallback. Returns the user ids it's delivered to.
-pub fn server_receive(lua: &Lua, player: Ref, channel: Option<Ref>, m: &Outgoing) -> Vec<i64> {
+/// ShouldDeliverCallback. Returns the user ids it's delivered to. A message the
+/// flood check refuses goes back to its sender alone, as kind "flood".
+pub fn server_receive(lua: &Lua, player: Ref, channel: Option<Ref>, m: &mut Outgoing) -> Vec<i64> {
     let f: Function = match lua.globals().get("__rs_pc_server_receive") {
         Ok(f) => f,
         Err(_) => return Vec::new(),
@@ -2608,7 +2613,7 @@ pub fn server_receive(lua: &Lua, player: Ref, channel: Option<Ref>, m: &Outgoing
             Some(c) => inst_value(lua, c)?,
             None => Value::Nil,
         };
-        let ids: Table = f.call((
+        let (ids, kind): (Table, Option<String>) = f.call((
             inst_value(lua, player)?,
             ch_val,
             m.kind.as_str(),
@@ -2618,6 +2623,9 @@ pub fn server_receive(lua: &Lua, player: Ref, channel: Option<Ref>, m: &Outgoing
             m.id.as_str(),
             m.target_uid,
         ))?;
+        if let Some(kind) = kind {
+            m.kind = kind;
+        }
         Ok(ids.sequence_values::<i64>().flatten().collect())
     })();
     match res {
@@ -2681,7 +2689,7 @@ mod tests {
         rt.enter(World::new(doc, RunMode::Play));
         rt.bind_globals().expect("globals");
         // Step server setup once to create configs, default channels & commands
-        step(&rt.lua, 1.0 / 60.0).expect("step");
+        step(&rt.lua).expect("step");
         let res: String = rt
             .lua
             .load(
@@ -2770,7 +2778,7 @@ mod tests {
         let rt = Runtime::new().expect("runtime");
         rt.enter(World::new(doc, RunMode::Play));
         rt.bind_globals().expect("globals");
-        step(&rt.lua, 1.0 / 60.0).expect("step");
+        step(&rt.lua).expect("step");
         let res: String = rt
             .lua
             .load(
@@ -2787,6 +2795,63 @@ mod tests {
             .eval()
             .expect("messages");
         assert_eq!(res, r##"<font color="#6b327c">Builder:</font>|<font color="#ff0000">OnRed:</font>"##);
+    }
+
+    /// Too many messages in a short time: the server refuses the rest, tells
+    /// only the sender, and takes messages again later.
+    #[test]
+    fn the_server_refuses_a_flood_of_messages_and_tells_the_sender() {
+        use roblox_editor_core::mech::{CHAT_FLOOD_MESSAGES, CHAT_FLOOD_PERIOD_S};
+        let mut doc = Document::new_place();
+        doc.ensure_services();
+        let players = doc.find_child(doc.dom.root_ref(), "Players").unwrap();
+        let mut player = |name: &str, id: i64| {
+            let b = rbx_dom_weak::InstanceBuilder::new("Player").with_name(name).with_property("UserId", Variant::Int64(id));
+            doc.dom.insert(players, b)
+        };
+        let (a, b) = (player("A", 1), player("B", 2));
+        let rt = Runtime::new().expect("runtime");
+        rt.enter(World::new(doc, RunMode::Play));
+        rt.bind_globals().expect("globals");
+        step(&rt.lua).expect("step");
+        let general: Value = rt
+            .lua
+            .load(r#"
+                local T = game:GetService("TextChatService")
+                got = {}
+                T.MessageReceived:Connect(function(m) table.insert(got, m.Status.Name .. " " .. m.MessageId) end)
+                return T.TextChannels.RBXGeneral
+            "#)
+            .eval()
+            .unwrap();
+        let general = opt_inst(&general);
+        let say = |player: Ref, n: usize| {
+            let mut m = Outgoing {
+                kind: "msg".into(),
+                channel: general,
+                text: "hi".into(),
+                raw_text: "hi".into(),
+                metadata: String::new(),
+                id: n.to_string(),
+                target_uid: 0,
+            };
+            let mut to = server_receive(&rt.lua, player, general, &mut m);
+            to.sort();
+            (to, m)
+        };
+        for n in 0..CHAT_FLOOD_MESSAGES {
+            assert_eq!(say(a, n).0, [1, 2]);
+        }
+        let (to, refused) = say(a, 99);
+        assert_eq!((to.as_slice(), refused.kind.as_str()), ([1].as_slice(), "flood"));
+        client_receive(&rt.lua, general, 1, &refused);
+        rt.dispatch();
+        assert_eq!(rt.lua.load("return table.concat(got, ',')").eval::<String>().unwrap(), "Floodchecked 99");
+        assert_eq!(say(b, 100).0, [1, 2], "another player still speaks");
+        for _ in 0..(CHAT_FLOOD_PERIOD_S * 10.0) as usize + 1 {
+            rt.step(0.1);
+        }
+        assert_eq!(say(a, 101).0, [1, 2]);
     }
 
     #[test]
@@ -3180,14 +3245,16 @@ mod removed_player_tests {
         w.input.view_size = [1024.0, 768.0];
         rt.enter(w);
         rt.bind_globals().unwrap();
-        // Activate chat via SetCore("ChatActive", true) and step until fully faded in.
+        // Activate chat via SetCore("ChatActive", true). The 0.1 s fade runs on
+        // real time: one slow frame completes it, though the game steps by less.
+        rt.step(1.0 / 30.0);
         rt.lua
             .load(r#"__rs_pc_set_core("ChatActive", true)"#)
             .exec()
             .unwrap();
-        for _ in 0..20 {
-            rt.step(1.0 / 30.0);
-        }
+        rt.step(1.0 / 30.0);
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        rt.step(1.0 / 30.0);
         let read_bg_t = |rt: &Runtime| -> f64 {
             crate::runtime::security::with_main_identity(&rt.lua, crate::runtime::security::CORE, || {
                 rt.lua

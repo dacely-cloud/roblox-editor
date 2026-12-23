@@ -187,6 +187,25 @@ impl MeshBvh {
         out
     }
 
+    /// Distance to the nearest triangle whose front the ray meets: what a
+    /// single-sided mesh draws.
+    pub fn ray_front(&self, origin: Vec3, dir: Vec3) -> Option<f32> {
+        let inv = Vec3::ONE / dir;
+        let best = std::cell::Cell::new(f32::INFINITY);
+        self.walk(
+            |lo, hi| slab(origin, inv, lo, hi).is_some_and(|(t0, _)| t0 <= best.get()),
+            |t| {
+                if let Some((tt, n)) = ray_tri(origin, dir, t) {
+                    if tt > 0.0 && tt < best.get() && n.dot(dir) < 0.0 {
+                        best.set(tt);
+                    }
+                }
+                false
+            },
+        );
+        best.get().is_finite().then_some(best.get())
+    }
+
     /// Whether any triangle's bounds meet the box [lo, hi] and `test` says the
     /// triangle really touches the query.
     pub fn any_in_box(&self, lo: Vec3, hi: Vec3, mut test: impl FnMut(&[Vec3; 3]) -> bool) -> bool {
@@ -312,6 +331,20 @@ mod tests {
                 [c, c + Vec3::new(r(), r(), r()) * 0.2, c + Vec3::new(r(), r(), r()) * 0.2]
             })
             .collect()
+    }
+
+    #[test]
+    fn a_front_ray_passes_the_back_of_a_wall() {
+        // Two walls one behind the other: the nearer one shows its back.
+        let wall = |z: f32, flip: bool| {
+            let (a, b, c) = (Vec3::new(-1.0, -1.0, z), Vec3::new(1.0, -1.0, z), Vec3::new(0.0, 1.0, z));
+            if flip { [a, c, b] } else { [a, b, c] }
+        };
+        let bvh = MeshBvh::build(Arc::new(vec![wall(2.0, true), wall(1.0, false)]));
+        let (eye, dir) = (Vec3::new(0.0, 0.0, 5.0), Vec3::NEG_Z);
+        assert_eq!(bvh.ray_normal(eye, dir).map(|hit| hit.0), Some(3.0));
+        assert_eq!(bvh.ray_front(eye, dir), Some(4.0));
+        assert_eq!(bvh.ray_front(Vec3::ZERO, Vec3::Z), Some(2.0));
     }
 
     #[test]

@@ -2051,7 +2051,11 @@ impl Game {
                 if let Some((source, tris)) = tris {
                     let is_ball = is_shape && sp.draw.mesh == roblox_editor_render::render::MeshKind::Ball;
                     let is_cyl = is_shape && sp.draw.mesh == roblox_editor_render::render::MeshKind::Cylinder;
-                    let key = format!("decal-projection3|{}|{}", source, dec.face);
+                    // A cylinder that stands is the lying one turned (draw_rot): its side
+                    // of the shape, with the picture still upright on the part.
+                    let stands = is_cyl && sp.draw_rot != glam::Mat3::IDENTITY;
+                    let face = if stands { turned_face(sp.draw_rot, axis, sign) } else { dec.face };
+                    let key = format!("decal-projection3|{}|{}{}", source, dec.face, if stands { "|stands" } else { "" });
                     let index = *clothing_meshes.entry(key).or_insert_with(|| {
                         let mut positions = Vec::new();
                         let mut normals = Vec::new();
@@ -2059,14 +2063,7 @@ impl Game {
                         if is_ball {
                             // Cube-projected spherical patch covering the face's full [0, 1]^2 UV domain.
                             const N: usize = 12;
-                            let cube_pt = |u: f32, v: f32| match dec.face {
-                                0 => Vec3::new(0.5, 0.5 - v, 0.5 - u),
-                                1 => Vec3::new(0.5 - u, 0.5, 0.5 - v),
-                                2 => Vec3::new(u - 0.5, 0.5 - v, 0.5),
-                                3 => Vec3::new(-0.5, 0.5 - v, u - 0.5),
-                                4 => Vec3::new(u - 0.5, -0.5, 0.5 - v),
-                                _ => Vec3::new(0.5 - u, 0.5 - v, -0.5),
-                            };
+                            let cube_pt = |u: f32, v: f32| face_point(dec.face, u, v);
                             let sample = |iu: usize, iv: usize| {
                                 let u = iu as f32 / N as f32;
                                 let v = iv as f32 / N as f32;
@@ -2087,13 +2084,13 @@ impl Game {
                                 }
                             }
                         } else if is_cyl {
-                            if dec.face == 0 || dec.face == 3 {
+                            if face == 0 || face == 3 {
                                 // Circular end cap at x = ±0.501.
                                 const SEGS: usize = 32;
-                                let sx = if dec.face == 0 { 1.0_f32 } else { -1.0_f32 };
+                                let sx = if face == 0 { 1.0_f32 } else { -1.0_f32 };
                                 let n = Vec3::new(sx, 0.0, 0.0);
                                 let center = Vec3::new(sx * 0.501, 0.0, 0.0);
-                                let c_uv = roblox_editor_render::scene::decal_face_uv(dec.face, center);
+                                let c_uv = roblox_editor_render::scene::decal_face_uv(face, center);
                                 for i in 0..SEGS {
                                     let a0 = (i as f32 / SEGS as f32) * std::f32::consts::TAU;
                                     let a1 = ((i + 1) as f32 / SEGS as f32) * std::f32::consts::TAU;
@@ -2104,18 +2101,13 @@ impl Game {
                                     for p in tri {
                                         positions.push(p);
                                         normals.push(n);
-                                        uvs.push(if p == center { c_uv } else { roblox_editor_render::scene::decal_face_uv(dec.face, p) });
+                                        uvs.push(if p == center { c_uv } else { roblox_editor_render::scene::decal_face_uv(face, p) });
                                     }
                                 }
                             } else {
                                 // 90-degree curved cylindrical barrel quadrant covering full [0, 1]^2 UVs.
                                 const N: usize = 12;
-                                let cube_pt = |u: f32, v: f32| match dec.face {
-                                    1 => Vec3::new(0.5 - u, 0.5, 0.5 - v),
-                                    2 => Vec3::new(u - 0.5, 0.5 - v, 0.5),
-                                    4 => Vec3::new(u - 0.5, -0.5, 0.5 - v),
-                                    _ => Vec3::new(0.5 - u, 0.5 - v, -0.5),
-                                };
+                                let cube_pt = |u: f32, v: f32| face_point(face, u, v);
                                 let sample = |iu: usize, iv: usize| {
                                     let u = iu as f32 / N as f32;
                                     let v = iv as f32 / N as f32;
@@ -2137,6 +2129,12 @@ impl Game {
                                             uvs.push(uv);
                                         }
                                     }
+                                }
+                            }
+                            if stands {
+                                for uv in &mut uvs {
+                                    let at = sp.draw_rot * face_point(face, uv.x, uv.y);
+                                    *uv = roblox_editor_render::scene::decal_face_uv(dec.face, at);
                                 }
                             }
                         } else {
@@ -3408,7 +3406,8 @@ impl Game {
     ) -> bool {
         // Accumulate even across cached server frames. Effects must be ready
         // before the scene transparency pass, including its water snapshot.
-        self.effects_accum_dt = (self.effects_accum_dt + self.fixed_dt.unwrap_or(dt)).min(mech::FX_DT_MAX);
+        let fx_step = if self.film.is_some_and(|pass| !pass.clock) { 0.0 } else { self.fixed_dt.unwrap_or(dt) };
+        self.effects_accum_dt = (self.effects_accum_dt + fx_step).min(mech::FX_DT_MAX);
         let playing = self.is_playing();
         // In multi-window Server & Clients mode, while a Client window has OS
         // focus the Main Server viewport renders at lightweight preview quality
@@ -3480,7 +3479,7 @@ impl Game {
             (rect.height() * ppp).round().max(1.0) as u32,
         ];
         // (a fixed render size: the camera takes its aspect)
-        let rrect = match self.view_render_size {
+        let rrect = match self.film.and_then(|pass| pass.size).or(self.view_render_size) {
             Some(s) => {
                 size = s;
                 Rect::from_min_size(rect.min, egui::vec2(s[0] as f32, s[1] as f32) / ppp)
@@ -3513,8 +3512,18 @@ impl Game {
             let dt = ctx.input(|i| i.unstable_dt);
             let (doc, scene) = (&self.doc, &self.scene);
             let ray = |o: Vec3, d: Vec3, len: f32| roblox_editor_engine::env_probe::world_ray(doc, scene, o, d, len, &|_| false);
-            self.env_probe.update(self.cam.pos, self.cam.forward(), dt, now, revision, &ray)
+            let film = self.film;
+            if film.is_some_and(|pass| pass.size.is_some()) {
+                self.env_probe.cut();
+            }
+            if film.is_some_and(|pass| !pass.clock) {
+                return self.env_probe.hold();
+            }
+            let gpu = film.map_or(!self.between_frames, |pass| pass.probe);
+            self.env_probe.update(self.cam.pos, self.cam.forward(), dt, now, revision, gpu, &ray)
         });
+        self.film_probe = probe.is_some();
+        self.film_drawn = false;
         if !bg_server {
             self.maybe_begin_pixel_inspect(rect, rrect, size, &lights, &[]);
         }
@@ -3551,7 +3560,7 @@ impl Game {
         // A timed still needs every simulation, lighting, asset and effect
         // update, but no color target until its warm-up window. A video needs
         // none between two of its frames.
-        let only_waits = self.only_waits && probe.as_ref().is_none_or(|p| p.tasks.is_empty() && !p.swap);
+        let only_waits = (self.only_waits || self.film.is_some_and(|pass| !pass.draw)) && probe.as_ref().is_none_or(|p| p.tasks.is_empty() && !p.swap);
         if !rasterize || self.between_frames || only_waits {
             roblox_editor_engine::gui::share().blur_detail = quality.map(|p| p.detail() as u8);
             if let Some(r) = self.renderer.as_mut() {
@@ -3633,7 +3642,21 @@ impl Game {
                 painter.text(at, egui::Align2::LEFT_BOTTOM, text, egui::FontId::monospace(size), col);
             }
         }
+        self.film_drawn = tex.is_some();
         true
+    }
+
+    /// Turns the camera by the film pass's fraction of a pixel and returns
+    /// the game's own view, for the GUIs and the next tick.
+    pub fn turn_film_camera(&mut self, rect: Rect) -> Option<roblox_editor_render::camera::Camera> {
+        let [x, y] = self.film.map(|pass| pass.jitter).filter(|j| *j != [0.0; 2])?;
+        let own = self.cam.clone();
+        let pixel = 2.0 * (self.cam.fov_deg.to_radians() * 0.5).tan() / rect.height().max(1.0);
+        let (right, up) = (self.cam.right(), self.cam.up());
+        let look = (self.cam.forward() + right * x * pixel + up * y * pixel).normalize();
+        let across = look.cross(up).normalize();
+        self.cam.set_rotation(glam::Mat3::from_cols(across, across.cross(look), -look));
+        Some(own)
     }
 
     pub fn draw_view_gui(
@@ -3703,7 +3726,7 @@ impl Game {
             let (topbar_chat, topbar_inset) = self.play_topbar();
             let hide_touch_cursor =
                 direct_touch || (self.touch_mode() && !vm_active && self.input_flip != crate::game::InputFlip::Mouse);
-            let Game { doc, cam, assets, play, gui, game_grab, fixed_dt, show_core_gui, scene, terrain_drawn, .. } = self;
+            let Game { doc, cam, assets, play, gui, game_grab, fixed_dt, show_core_gui, scene, terrain_drawn, film, .. } = self;
             let show_core_gui = *show_core_gui;
             gui.hide_core_gui = !show_core_gui;
             // (ROBLOX_EDITOR_NO_GUI hides every GUI, to tell GUI from 3D in tests.)
@@ -3759,7 +3782,7 @@ impl Game {
                 let menu = show_core_gui
                     && (play.as_ref().is_some_and(|s| s.game.menu_open)
                         || roblox_editor_engine::gui::share().core_menu_open);
-                let locked_center = gui.pointer_override.is_some();
+                let locked_center = gui.pointer_override.is_some() && film.is_none();
                 let (image, at) = if locked_center {
                     (
                         play.as_ref().and_then(|s| {
@@ -3774,7 +3797,7 @@ impl Game {
                 } else {
                     (
                         play.as_ref()
-                            .filter(|s| s.mouse_icon && game_grab.is_none() && !menu)
+                            .filter(|s| film.is_none() && s.mouse_icon && game_grab.is_none() && !menu)
                             .and_then(|s| s.cursor_image.clone()),
                         ctx.input(|i| i.pointer.latest_pos()).filter(|p| rect.contains(*p)),
                     )
@@ -7283,5 +7306,47 @@ mod decal_tests {
         assert!(!touch_targets_game_viewport(vp_rect, vp_layer, false, Some(floating_win), in_vp_pos));
         assert!(!touch_targets_game_viewport(vp_rect, vp_layer, false, Some(sibling_bg), in_vp_pos));
         assert!(!touch_targets_game_viewport(vp_rect, vp_layer, true, Some(vp_layer), in_vp_pos));
+    }
+}
+
+/// The point of a unit box's face at an image's (u, v), which runs from the
+/// top left. The inverse of `decal_face_uv`.
+fn face_point(face: u32, u: f32, v: f32) -> Vec3 {
+    match face {
+        0 => Vec3::new(0.5, 0.5 - v, 0.5 - u),
+        1 => Vec3::new(0.5 - u, 0.5, 0.5 - v),
+        2 => Vec3::new(u - 0.5, 0.5 - v, 0.5),
+        3 => Vec3::new(-0.5, 0.5 - v, u - 0.5),
+        4 => Vec3::new(u - 0.5, -0.5, 0.5 - v),
+        _ => Vec3::new(0.5 - u, 0.5 - v, -0.5),
+    }
+}
+
+/// Which face of a shape shows on the side `axis`, `sign` of a part that draws
+/// the shape turned by `rot`.
+fn turned_face(rot: glam::Mat3, axis: usize, sign: f32) -> u32 {
+    let mut side = Vec3::ZERO;
+    side[axis] = sign;
+    let own = rot.transpose() * side;
+    let axis = own.abs().max_position();
+    axis as u32 + if own[axis] > 0.0 { 0 } else { 3 }
+}
+
+#[cfg(test)]
+mod face_tests {
+    use super::*;
+
+    #[test]
+    fn a_picture_on_a_standing_cylinder_is_upright() {
+        let rot = glam::Mat3::from_rotation_z(std::f32::consts::FRAC_PI_2);
+        assert_eq!(turned_face(rot, 2, -1.0), 5);
+        // The top of the cylinder is an end of the lying one.
+        assert_eq!(turned_face(rot, 1, 1.0), 0);
+        for (axis, sign, face) in [(0, 1.0, 0), (1, 1.0, 1), (2, 1.0, 2), (0, -1.0, 3), (1, -1.0, 4), (2, -1.0, 5)] {
+            let own = turned_face(rot, axis, sign);
+            let at = rot * face_point(own, 0.25, 0.75);
+            let uv = roblox_editor_render::scene::decal_face_uv(face, at);
+            assert!((face_point(face, uv.x, uv.y) - at).length() < 1e-5, "face {face}");
+        }
     }
 }

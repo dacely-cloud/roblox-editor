@@ -102,7 +102,7 @@ impl Request {
 
     pub(super) fn start(self, format: &str) -> Result<Encoder, String> {
         // Give FFmpeg an exclusively created output in the private staging directory.
-        let speaker = Speaker::start()?;
+        let speaker = Speaker::start(PLAY_HZ)?;
         let file = File::create_new(&self.path).map_err(|e| format!("creating new video: {e}"))?;
         let [w, h] = self.size;
         let mut encoder = Encoder {
