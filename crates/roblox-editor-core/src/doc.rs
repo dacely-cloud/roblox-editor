@@ -965,6 +965,9 @@ fn serialization_snapshot(dom: &WeakDom, refs: &[Ref], xml: bool) -> Option<(Wea
     let keys = *KEYS.get_or_init(|| DECAL_VIEWS.map(ustr));
     let decal = crate::ukey!("Decal");
     let texture = crate::ukey!("Texture");
+    // (rbx_xml writes what the database says is not saved, rbx_binary does not)
+    let sink = crate::ukey!("InputSink");
+    let mut sinks = Vec::new();
     let mut decals = Vec::new();
     let mut colors = false;
     for &root in refs {
@@ -979,15 +982,21 @@ fn serialization_snapshot(dom: &WeakDom, refs: &[Ref], xml: bool) -> Option<(Wea
                 }
             }
             colors = colors || has_legacy_color(inst);
+            if xml && inst.properties.contains_key(&sink) {
+                sinks.push(inst.referent());
+            }
         }
     }
-    if !colors && decals.is_empty() {
+    if !colors && decals.is_empty() && sinks.is_empty() {
         return None;
     }
     let mut clean = WeakDom::new(InstanceBuilder::new("DataModel"));
     let (roots, map) = dom.clone_multiple_into_external_mapped(refs, &mut clean);
     if colors {
         normalize_color3_types_for_refs(&mut clean, &roots);
+    }
+    for r in sinks {
+        clean.get_by_ref_mut(map[&r]).unwrap().properties.remove(&sink);
     }
     for r in decals {
         let inst = clean.get_by_ref_mut(map[&r]).unwrap();

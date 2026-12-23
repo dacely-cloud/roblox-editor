@@ -9,7 +9,9 @@ use rbx_dom_weak::types::{
     CFrame, Color3, ColorSequence, ColorSequenceKeypoint, Content, Enum, Matrix3, NumberRange, NumberSequence,
     NumberSequenceKeypoint, Ref, Variant, Vector2, Vector3,
 };
-use rbx_reflection::{ClassDescriptor, DataType, PropertyDescriptor, ReflectionDatabase, Scriptability};
+use rbx_reflection::{
+    ClassDescriptor, DataType, PropertyDescriptor, PropertyKind, PropertySerialization, ReflectionDatabase, Scriptability,
+};
 
 use crate::api::{self, Api, Kind};
 use crate::api_stubs::STUBS;
@@ -51,6 +53,40 @@ pub fn extend(db: &mut ReflectionDatabase<'static>) {
             c.properties.insert(prop, p);
             c.default_properties.insert(prop, default);
         }
+    }
+    input_sink(db);
+}
+
+/// GuiObject.InputSink: scripts read and write it like any property, but no
+/// file holds it (API dump: neither loaded nor saved).
+fn input_sink(db: &mut ReflectionDatabase<'static>) {
+    const NAME: &str = "InputSink";
+    if let Some(c) = db.classes.get_mut("GuiObject") {
+        let mut p = PropertyDescriptor::new(NAME, DataType::Enum(NAME));
+        p.scriptability = Scriptability::ReadWrite;
+        p.kind = PropertyKind::Canonical { serialization: PropertySerialization::DoesNotSerialize };
+        c.properties.insert(NAME, p);
+    }
+    for (class, sink) in [("GuiObject", InputSink::None), ("GuiButton", InputSink::Activate)] {
+        if let Some(c) = db.classes.get_mut(class) {
+            c.default_properties.insert(NAME, Variant::Enum(Enum::from_u32(sink as u32)));
+        }
+    }
+}
+
+/// Enum.InputSink: what a GuiObject keeps from what is beneath it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum InputSink {
+    None = 0,
+    /// Presses and taps.
+    Activate = 1,
+    /// Every input, the pointer's hover too.
+    All = 100,
+}
+
+impl InputSink {
+    pub fn from_value(value: u32) -> Option<Self> {
+        [Self::None, Self::Activate, Self::All].into_iter().find(|s| *s as u32 == value)
     }
 }
 
@@ -134,6 +170,24 @@ mod tests {
         assert_eq!(default("AvatarCollisionRules", "HitboxSize"), Variant::Vector3(Vector3::new(2.0, 5.5, 1.0)));
         assert_eq!(default("FollowTwistBoneBehavior", "Weight"), Variant::Float32(0.5));
         assert_eq!(default("NavigationLink", "Label"), Variant::String("Jump".into()));
+    }
+
+    #[test]
+    fn input_sink_has_its_defaults_and_stays_out_of_files() {
+        for (class, sink) in [("Frame", 0), ("TextBox", 0), ("TextButton", 1), ("ImageButton", 1)] {
+            assert_eq!(default(class, "InputSink"), Variant::Enum(Enum::from_u32(sink)), "{class}");
+        }
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        d.dom.insert(ws, InstanceBuilder::new("Frame").with_property("InputSink", Variant::Enum(Enum::from_u32(100))));
+        for xml in [false, true] {
+            let mut out = Vec::new();
+            doc::local_to_writer(&d.dom, d.dom.root().children(), xml, &mut out).unwrap();
+            assert!(!out.windows(9).any(|w| w == b"InputSink"), "xml {xml}");
+            let back = Document::from_place_bytes(&out, "back".into()).unwrap();
+            let frame = back.dom.descendants().find(|i| i.class == "Frame").unwrap();
+            assert!(!frame.properties.contains_key(&rbx_dom_weak::ustr("InputSink")), "xml {xml}");
+        }
     }
 
     /// Both file formats keep newer properties and classes, and one that is

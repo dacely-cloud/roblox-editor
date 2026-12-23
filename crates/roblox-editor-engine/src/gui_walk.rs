@@ -1127,6 +1127,8 @@ pub(super) struct LocalHit {
     /// Drew something of its own (background, image, text, stroke…); an
     /// empty transparent container isn't picked by edit-mode clicks.
     pub painted: bool,
+    /// InputSink where something set it.
+    pub input_sink: Option<InputSink>,
     /// Its ZIndex under a Global ZIndexBehavior root (0 otherwise): a
     /// Global root's hits are ordered by it as its drawing is.
     pub z: i32,
@@ -4302,7 +4304,17 @@ impl Walk<'_, '_> {
         } else {
             0.0
         };
-        if !self.input.playing || interactable || active {
+        // Unset, a GuiButton takes presses (its default, Activate) and
+        // anything else goes by Active, the property's predecessor.
+        let input_sink = super::has_eff_prop(d, r, "InputSink")
+            .then(|| enum_u32(eff_prop(d, r, "InputSink")).and_then(InputSink::from_value))
+            .flatten();
+        let sink = match input_sink {
+            Some(InputSink::Activate | InputSink::All) => true,
+            Some(InputSink::None) if is_button => false,
+            _ => (interactable && (is_button || textbox)) || active,
+        };
+        if !self.input.playing || interactable || active || sink {
             self.hits.push(LocalHit {
                 z: me.z,
                 r,
@@ -4312,7 +4324,8 @@ impl Walk<'_, '_> {
                 corner: clamp_corner_radii(rect, corner_arr),
                 button: interactable && is_button,
                 textbox,
-                sink: (interactable && (is_button || textbox)) || active,
+                sink,
+                input_sink,
                 scrolling: scrolling_enabled,
                 scroll_left: scroll_vpos == 1,
                 scroll_thickness: scroll_th,

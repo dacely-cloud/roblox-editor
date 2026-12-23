@@ -102,7 +102,36 @@ function forwardTouches(canvas, touch, signal) {
       if (event.cancelable) event.preventDefault();
     }, {capture: true, passive: false, signal});
   }
+  // Where a pen touches like a finger (Apple Pencil, a phone's stylus), its
+  // pointerdown is followed at once by a touchstart, and the touch is what counts.
+  // Elsewhere it has pointer events alone and is a mouse. So its events wait for
+  // that moment. A pen's list is null once it is a touch.
+  const pens = new Map();
+  const replayed = new WeakSet();
+  function drawWithPen(event) {
+    if (replayed.has(event)) return;
+    const {type, pointerId} = event;
+    if (type === 'pointerdown' && !pens.has(pointerId)) {
+      pens.set(pointerId, []);
+      setTimeout(() => {
+        const waiting = pens.get(pointerId);
+        if (!waiting) return;
+        pens.delete(pointerId);
+        for (const each of waiting) {
+          const again = new PointerEvent(each.type, each);
+          replayed.add(again);
+          canvas.dispatchEvent(again);
+        }
+      });
+    }
+    if (!pens.has(pointerId)) return;
+    event.stopPropagation();
+    const waiting = pens.get(pointerId);
+    if (waiting) waiting.push(event);
+    else if (type === 'pointerup' || type === 'pointercancel') pens.delete(pointerId);
+  }
   listen('touchstart', (landed, event) => {
+    for (const id of pens.keys()) pens.set(id, null);
     // A browser can lose the end of a touch and use its identifier again.
     const known = new Set(Array.from(event.touches, finger => finger.identifier));
     for (const {identifier} of landed) known.delete(identifier);
@@ -135,7 +164,9 @@ function forwardTouches(canvas, touch, signal) {
   });
   for (const type of ['pointerdown', 'pointermove', 'pointerup', 'pointercancel']) {
     window.addEventListener(type, event => {
-      if (event.pointerType === 'touch' && event.target === canvas) event.stopPropagation();
+      if (event.target !== canvas) return;
+      if (event.pointerType === 'touch') event.stopPropagation();
+      else if (event.pointerType === 'pen') drawWithPen(event);
     }, {capture: true, signal});
   }
   for (const type of ['blur', 'pagehide', 'orientationchange']) window.addEventListener(type, letGoOfAll, {signal});

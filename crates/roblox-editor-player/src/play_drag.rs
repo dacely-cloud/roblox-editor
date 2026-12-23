@@ -4,6 +4,7 @@
 //! same arguments (Studio 0.705: the client's events come before the
 //! server's). DragContinue goes out once per cursor move.
 
+use super::game::{FingerPhase, WorldFinger};
 use std::cell::RefCell;
 
 use super::*;
@@ -58,6 +59,11 @@ impl Cursor {
 
 thread_local! {
     static ACTIVE: RefCell<Option<Active>> = const { RefCell::new(None) };
+}
+
+/// Whether a detector is being dragged.
+fn dragging() -> bool {
+    ACTIVE.with(|a| a.borrow().is_some())
 }
 
 /// The face normal of `part`'s box nearest the point `p`.
@@ -198,13 +204,20 @@ impl Game {
         self.with_side(Side::Client, |rt, _, _| run_drag(rt, player, step)).unwrap_or(false)
     }
 
-    /// Mouse button 1 presses, moves and releases for DragDetectors.
-    pub(super) fn drag_detectors(&mut self, buttons: &[(u8, bool)]) {
+    /// Mouse button 1 presses, moves and releases for DragDetectors, and the
+    /// fingers on the world: one put down on a detector grabs it at once.
+    pub(super) fn drag_detectors(&mut self, buttons: &[(u8, bool)], fingers: &[WorldFinger]) {
         let Some((player, pointer)) = self.play.as_ref().map(|s| (s.player, s.game.last_pointer)) else {
             ACTIVE.with(|a| *a.borrow_mut() = None);
             return;
         };
-        let mut edges = buttons.iter().filter_map(|(b, down)| (*b == 1).then_some(*down)).peekable();
+        if self.drag_with_fingers(player, fingers) {
+            return;
+        }
+        // A finger's tap and long press are button 1 as well. They grab nothing:
+        // the finger did when it landed, or it landed elsewhere.
+        let mut edges =
+            buttons.iter().filter_map(|(b, down)| (*b == 1 && !(*down && !fingers.is_empty())).then_some(*down)).peekable();
         if edges.peek().is_none() {
             self.drag_detector_step(player, pointer, false, false);
         } else {
@@ -212,6 +225,38 @@ impl Game {
                 self.drag_detector_step(player, pointer, down, !down);
             }
         }
+    }
+
+    /// The drag of a finger, and whether there is one. That finger's touch
+    /// events are the detector's (gameProcessedEvent), so the camera stays
+    /// where it is; other fingers go on as they do.
+    fn drag_with_fingers(&mut self, player: Ref, fingers: &[WorldFinger]) -> bool {
+        let mut dragged = false;
+        for finger in fingers {
+            let held = self.play.as_ref().and_then(|s| s.game.drag_finger);
+            let ended = finger.phase == FingerPhase::Ended;
+            if held == Some(finger.id) {
+                self.drag_detector_step(player, Some(finger.pointer), false, ended);
+            } else if finger.phase == FingerPhase::Began && held.is_none() && !dragging() {
+                let pointer = self.pointer_hits(finger.pointer);
+                self.drag_detector_step(player, Some(pointer), true, false);
+                if !dragging() {
+                    continue;
+                }
+            } else {
+                continue;
+            }
+            dragged = true;
+            if let Some(s) = self.play.as_mut() {
+                s.game.drag_finger = (!ended).then_some(finger.id);
+                // (a tap, pan or swipe names no finger: it is this one's while it is alone)
+                let alone = fingers.iter().all(|f| f.id == finger.id);
+                for (event, processed) in &mut s.game.touch_input {
+                    *processed |= event.finger().map_or(alone, |id| id == finger.id);
+                }
+            }
+        }
+        dragged || self.play.as_ref().is_some_and(|s| s.game.drag_finger.is_some())
     }
 
     fn drag_detector_step(&mut self, player: Ref, pointer: Option<super::game::Pointer>, pressed: bool, released: bool) {

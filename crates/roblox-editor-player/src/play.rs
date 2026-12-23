@@ -7777,6 +7777,7 @@ impl Game {
                 p.input.pointer = pointer;
                 p.input.clicks.extend(events.clicks);
                 p.input.clicks.extend(ray_clicks);
+                p.input.fingers.extend(events.fingers);
                 p.input.buttons.extend(events.buttons);
                 p.input.chat.extend(events.chat);
                 p.input.drop_tool |= events.drop_tool;

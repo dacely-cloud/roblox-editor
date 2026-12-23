@@ -53,6 +53,16 @@ pub enum TouchEvent {
     Rotate { positions: Vec<Pos2>, rotation: f32, velocity: f32, state: GestureState },
 }
 
+impl TouchEvent {
+    /// The finger it tells of. None for a gesture that names none.
+    pub fn finger(&self) -> Option<u32> {
+        match self {
+            Self::Began { id, .. } | Self::Moved { id, .. } | Self::Ended { id, .. } | Self::LongPress { id, .. } => Some(*id),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 enum Mode {
     Idle,
@@ -102,6 +112,15 @@ impl TouchEmu {
             Mode::Idle => if alt { self.next_id.wrapping_add(1).max(1) } else { self.next_id },
             Mode::One { id, .. } => *id,
             Mode::Pinch { ids, .. } | Mode::TwoPan { ids, .. } => ids[1],
+        }
+    }
+
+    /// Whether the finger with this id is down.
+    pub fn holds(&self, id: u32) -> bool {
+        match &self.mode {
+            Mode::Idle => false,
+            Mode::One { id: one, .. } => *one == id,
+            Mode::Pinch { ids, .. } | Mode::TwoPan { ids, .. } => ids.contains(&id),
         }
     }
 

@@ -924,23 +924,6 @@ set["GuiObject.Interactable"] = function(o, _, v)
     end
     return true
 end
-local sinks = setmetatable({}, { __mode = "k" })
-get["GuiObject.InputSink"] = function(o) return sinks[o] or Enum.InputSink.None end
-set["GuiObject.InputSink"] = function(o, _, v)
-    if typeof(v) == "number" or typeof(v) == "string" then
-        for _, e in Enum.InputSink:GetEnumItems() do
-            if e.Value == v or e.Name == v then v = e end
-        end
-    end
-    if not is_enum(v, "InputSink") then
-        error("Unable to assign property InputSink. EnumItem expected, got " .. typeof(v), 0)
-    end
-    if (sinks[o] or Enum.InputSink.None) ~= v then
-        sinks[o] = v
-        changed(o, "InputSink")
-    end
-    return true
-end
 
 ------------------------------------------------- GetGuiObjectsAtPosition
 -- Every GuiObject drawn at (x, y) in GUI coordinates (AbsolutePosition's),

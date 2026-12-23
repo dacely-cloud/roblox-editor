@@ -26,7 +26,7 @@ use rbx_dom_weak::types::{Ref, Variant};
 use roblox_editor_core::assets::{AssetStore, Fetch};
 use roblox_editor_render::camera::Camera;
 use roblox_editor_core::doc::{self, Document};
-use roblox_editor_core::mech;
+use roblox_editor_core::{mech, InputSink};
 use roblox_editor_render::scene::{enum_u32, f32_of};
 
 /// GUI image decodes running or waiting to upload at once; a further image
@@ -902,6 +902,8 @@ struct Hit {
     page_layout: Option<(Ref, bool, bool, bool)>,
     drag: bool,
     painted: bool,
+    /// InputSink where something set it (`sink` follows it).
+    input_sink: Option<InputSink>,
 }
 
 enum Img {
@@ -1140,6 +1142,9 @@ pub struct Gui {
     pub touch_id: Option<u32>,
     /// Per-finger pressed GUI target `(ref, is_button)` for real multi-touch input (`Gui::input_touches`).
     pub(crate) touch_pressed: HashMap<u32, (Ref, bool)>,
+    /// Buttons pressed through ones above them that sink nothing
+    /// (InputSink None), by finger; the mouse is `MOUSE_PRESS`.
+    pub(crate) passed_presses: HashMap<u32, Vec<Ref>>,
     /// Per-finger active touch-scroll state on a `ScrollingFrame` (`Gui::input_touches`).
     pub(crate) touch_scroll: HashMap<u32, TouchScroll>,
     /// Per-finger active touch-drag state `(object_ref, start_pos, moved_past_slop)`

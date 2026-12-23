@@ -34,6 +34,7 @@ pub mod beta;
 pub mod grass_stream;
 pub mod motion_trace;
 mod newer_api;
+pub use newer_api::InputSink;
 pub mod sim_clock;
 pub mod heap;
 pub mod load_trace;

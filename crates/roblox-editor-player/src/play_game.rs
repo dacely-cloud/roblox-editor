@@ -51,6 +51,26 @@ pub struct PlayInput {
     pub(crate) dot_sunk: Option<bool>,
     /// Clicks whose world hit will be resolved by the gameplay worker.
     pub(crate) ray_clicks: Vec<(Pointer, u8)>,
+    /// The fingers on the 3D world, for the DragDetectors under them.
+    pub(crate) fingers: Vec<WorldFinger>,
+}
+
+/// A finger that began on the 3D world, where it points in this frame.
+#[derive(Clone, Copy, Debug)]
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
+pub(crate) struct WorldFinger {
+    pub id: u32,
+    pub phase: FingerPhase,
+    /// Its ray; what that meets is for the side that plays to find.
+    pub pointer: Pointer,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
+pub(crate) enum FingerPhase {
+    Began,
+    Held,
+    Ended,
 }
 
 /// Mouse presses accepted by the 3D world. Their matching releases belong
@@ -279,6 +299,8 @@ pub struct GameState {
     pub(crate) input_active: bool,
     /// Mouse buttons for UserInputService: (button, down, gameProcessedEvent).
     pub uis_mouse: Vec<(u8, bool, bool)>,
+    /// The finger that grabbed a DragDetector, until it is lifted.
+    pub(super) drag_finger: Option<u32>,
     /// Mouse-as-touch events (Device Simulator) and their gameProcessedEvent.
     pub touch_input: Vec<(crate::touch::TouchEvent, bool)>,
     /// The in-game menu (Esc) is open: the game gets no keys.
@@ -1369,7 +1391,7 @@ impl Game {
         }
 
         // DragDetector drags (play_drag.rs).
-        self.drag_detectors(&input.buttons);
+        self.drag_detectors(&input.buttons, &input.fingers);
 
         if input.drop_tool {
             let held = self.play.as_ref().and_then(|s| s.game.equipped_tool());
@@ -4767,6 +4789,7 @@ impl Game {
             self.multi_touch.clear();
             self.touch_gpe.clear();
         }
+        let fingers = self.world_finger_steps(rect, side, &touch_events, menu);
         // A click on a console gives it a keyboard and mouse (measured; a
         // key on a phone: game_keys).
         if let Some(f) = self.device.as_ref().map(|v| v.device.flags()) {
@@ -4793,6 +4816,7 @@ impl Game {
             }
             s.game.input.clicks.extend(clicks);
             s.game.input.ray_clicks.extend(ray_clicks);
+            s.game.input.fingers.extend(fingers);
             s.game.input.buttons.extend(buttons);
             s.game.uis_mouse.extend(uis);
             s.game.input.drop_tool |= drop_tool;
@@ -4802,6 +4826,55 @@ impl Game {
             }
         }
         true
+    }
+
+    /// The fingers on the 3D world in this frame, and the ends of those that
+    /// left it. The camera can turn under one that rests, so each is told of
+    /// in every frame.
+    fn world_finger_steps(
+        &mut self,
+        rect: Rect,
+        side: Side,
+        events: &[(crate::touch::TouchEvent, bool)],
+        menu: bool,
+    ) -> Vec<WorldFinger> {
+        use crate::touch::TouchEvent as T;
+        let mut steps = Vec::new();
+        for (event, processed) in events {
+            match event {
+                T::Began { id, pos } if !processed && !menu => {
+                    self.world_fingers.insert(*id, *pos);
+                    steps.push((*id, FingerPhase::Began, *pos));
+                }
+                T::Moved { id, pos, .. } => {
+                    if let Some(at) = self.world_fingers.get_mut(id) {
+                        *at = *pos;
+                    }
+                }
+                T::Ended { id, pos } => {
+                    if self.world_fingers.remove(id).is_some() {
+                        steps.push((*id, FingerPhase::Ended, *pos));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let (touch, multi_touch) = (&self.touch, &self.multi_touch);
+        self.world_fingers.retain(|id, at| {
+            let down = !menu && (multi_touch.holds(*id) || touch.holds(*id));
+            steps.push((*id, if down { FingerPhase::Held } else { FingerPhase::Ended }, *at));
+            down
+        });
+        steps
+            .into_iter()
+            .map(|(id, phase, at)| {
+                let at = self.gui_pos_to_window(at);
+                let ray = self.cam.ray(rect, at);
+                let (xy, view) = (self.view_xy(at), self.script_view_size());
+                let pointer = Pointer { origin: ray.origin, dir: ray.dir, hit: None, click: None, xy, view, side };
+                WorldFinger { id, phase, pointer }
+            })
+            .collect()
     }
 
     /// Convert a Roblox GUI point to the current window, including device and top bar insets.
@@ -6101,6 +6174,103 @@ mod world_mouse_tests {
         assert_eq!(frame(1.5, &[(1, Cancel, 340.0)]).0, [(1, false)]);
         frame(1.6, &[(3, Start, 600.0)]);
         assert_eq!(frame(1.7, &[(3, End, 600.0)]), (vec![(1, true), (1, false)], Some(600.0)), "a tap alone");
+    }
+
+    /// A finger put down on a DragDetector grabs it at once and keeps its touch
+    /// from the camera. One that lands beside it turns the camera, also when it
+    /// rests or moves over the detector.
+    #[test]
+    fn a_finger_grabs_a_drag_detector_at_once_and_not_the_camera() {
+        use rbx_dom_weak::types::{CFrame, Matrix3, Vector3};
+        let _touch_guard = crate::game::TOUCH_VM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut game = Game::new(None);
+        game.fixed_dt = Some(1.0 / 60.0);
+        game.keep_game_settings = false;
+        game.force_native_touch = true;
+        game.play_shows_client = true;
+        let ws = game.doc.workspace().unwrap();
+        let block = game.doc.dom.insert(ws, InstanceBuilder::new("Part").with_name("Block").with_properties([
+            ("Anchored", Variant::Bool(true)),
+            ("Size", Vector3::new(6.0, 6.0, 1.0).into()),
+            ("CFrame", CFrame::new(Vector3::new(0.0, 40.0, -20.0), Matrix3::identity()).into()),
+        ]));
+        game.doc.dom.insert(block, InstanceBuilder::new("DragDetector").with_property("MaxActivationDistance", 500.0f32));
+        let scripts = game.doc.find_child(game.doc.dom.root_ref(), "ReplicatedFirst").unwrap();
+        game.doc.dom.insert(scripts, InstanceBuilder::new("LocalScript").with_property("Source", r#"
+            local d = workspace:WaitForChild("Block"):WaitForChild("DragDetector")
+            d.DragStart:Connect(function() print("grab") end)
+            d.DragEnd:Connect(function() print("drop") end)
+            local UIS = game:GetService("UserInputService")
+            UIS.TouchStarted:Connect(function(_, sunk) print("down " .. tostring(sunk)) end)
+            UIS.TouchMoved:Connect(function(_, sunk) print("move " .. tostring(sunk)) end)
+            UIS.TouchEnded:Connect(function(_, sunk) print("up " .. tostring(sunk)) end)
+            local cam = workspace.CurrentCamera
+            game:GetService("RunService"):BindToRenderStep("Still", Enum.RenderPriority.Last.Value, function()
+                cam.CameraType = Enum.CameraType.Scriptable
+                cam.CFrame = CFrame.new(0, 40, 0)
+            end)
+        "#));
+        game.start_play_joined();
+        let ctx = egui::Context::default();
+        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+        game.viewport_rect = rect;
+        let mut time = 0.0;
+        let mut frame_of = |game: &mut Game, wait: f64, touches: &[(u64, egui::TouchPhase, f32)]| -> Vec<String> {
+            time += wait;
+            let raw = egui::RawInput {
+                screen_rect: Some(rect),
+                time: Some(time),
+                events: touches.iter().map(|&(id, phase, x)| egui::Event::Touch {
+                    device_id: egui::TouchDeviceId(0),
+                    id: egui::TouchId(id),
+                    phase,
+                    pos: egui::pos2(x, 300.0),
+                    force: None,
+                }).collect(),
+                ..Default::default()
+            };
+            ctx.run_ui(raw, |ui| {
+                let resp = ui.allocate_rect(rect, egui::Sense::click_and_drag());
+                let painter = ui.painter_at(rect);
+                let gui_took = game.draw_view_gui(ui.ctx(), &painter, rect, &resp, true);
+                game.game_viewport(ui, rect, &resp, gui_took);
+            }).textures_delta.clear();
+            let before = game.log.len();
+            for _ in 0..3 {
+                game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+            }
+            let said = ["grab", "drop", "down ", "move ", "up "];
+            game.log[before..].iter().filter_map(|l| l.text.strip_prefix("[Client] "))
+                .filter(|l| said.iter().any(|s| l.starts_with(s)))
+                .map(|l| l.split("  ").next().unwrap().to_string()).collect()
+        };
+        use egui::TouchPhase::{End, Move, Start};
+        macro_rules! frame { ($($a:expr),*) => { frame_of(&mut game, $($a),*) } }
+        for _ in 0..10 {
+            frame!(0.05, &[]);
+        }
+        let has = |said: &[String], what: &str| said.iter().any(|s| s == what);
+        let said = frame!(0.05, &[(1, Start, 400.0)]);
+        assert!(has(&said, "grab") && has(&said, "down true"), "{said:?}");
+        let said = frame!(0.05, &[(1, Move, 430.0)]);
+        assert!(has(&said, "move true") && !has(&said, "drop"), "{said:?}");
+        assert_eq!(frame!(0.6, &[]), Vec::<String>::new(), "it rests");
+        let said = frame!(0.05, &[(2, Start, 700.0)]);
+        assert_eq!(said, ["down false"], "another one is the camera's");
+        assert_eq!(frame!(0.05, &[(2, End, 700.0)]), ["up false"]);
+        let said = frame!(0.05, &[(1, End, 430.0)]);
+        assert!(has(&said, "drop") && has(&said, "up true") && !has(&said, "grab"), "{said:?}");
+
+        assert_eq!(frame!(0.3, &[(3, Start, 700.0)]), ["down false"]);
+        assert_eq!(frame!(0.05, &[(3, Move, 430.0)]), ["move false"]);
+        assert_eq!(frame!(0.6, &[]), Vec::<String>::new());
+        assert_eq!(frame!(0.05, &[(3, End, 430.0)]), ["up false"]);
+        assert_eq!(frame!(0.3, &[(4, Start, 700.0)]), ["down false"]);
+        assert_eq!(frame!(0.6, &[]), Vec::<String>::new(), "a long press beside it");
+        assert_eq!(frame!(0.05, &[(4, End, 700.0)]), ["up false"]);
+
+        let said = frame!(0.3, &[(5, Start, 430.0), (5, End, 430.0)]);
+        assert_eq!(said.iter().filter(|s| *s == "grab" || *s == "drop").collect::<Vec<_>>(), ["grab", "drop"], "a tap");
     }
 
     #[test]

@@ -1170,6 +1170,7 @@ impl Input {
                 p.input.pointer = pointer;
                 p.input.clicks.extend(self.events.clicks);
                 p.input.clicks.extend(ray_clicks);
+                p.input.fingers.extend(self.events.fingers);
                 p.input.buttons.extend(self.events.buttons);
                 p.input.chat.extend(self.events.chat);
                 p.input.drop_tool |= self.events.drop_tool;
@@ -1205,6 +1206,7 @@ impl Input {
             p.input.pointer = pointer;
             p.input.clicks.extend(self.events.clicks);
             p.input.clicks.extend(ray_clicks);
+            p.input.fingers.extend(self.events.fingers);
             p.input.buttons.extend(self.events.buttons);
             p.input.chat.extend(self.events.chat);
             p.input.drop_tool |= self.events.drop_tool;

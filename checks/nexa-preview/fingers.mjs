@@ -57,6 +57,31 @@ export async function checkFingers({call, evaluate, command, contexts, origin, s
     console.log(`  ${step}: ${news.join(', ') || 'nothing'}`);
     for (const line of wanted) assert.ok(news.includes(line), `${step}: ${line} is missing`);
     for (const line of never) assert.ok(!news.includes(line), `${step}: ${line} must not happen`);
+    return news;
+  }
+  // A pen's events are synthetic: Chromium's emulation has none that touches.
+  // `kinds` are the events one browser sends for a touch, in its order. Returns
+  // those the player's own mouse listeners on the canvas get to see.
+  async function pen(kinds, x, y) {
+    const {exceptionDetails, result} = await call('Runtime.evaluate', {contextId: player.id, awaitPromise: true, returnByValue: true, expression: `(async () => {
+      const target = document.querySelector('canvas');
+      const at = {clientX: ${x}, clientY: ${y}};
+      const seen = [];
+      const see = event => seen.push([event.type, event.pointerType, event.buttons, event.clientX, event.clientY].join(' '));
+      for (const type of ['pointerdown', 'pointerup']) target.addEventListener(type, see);
+      for (const type of ${JSON.stringify(kinds)}) {
+        const down = /down|start/.test(type);
+        const finger = new Touch({identifier: 77, target, ...at});
+        target.dispatchEvent(type.startsWith('pointer')
+          ? new PointerEvent(type, {bubbles: true, cancelable: true, pointerType: 'pen', pointerId: 77, isPrimary: true, button: 0, buttons: down ? 1 : 0, ...at})
+          : new TouchEvent(type, {bubbles: true, cancelable: true, touches: down ? [finger] : [], changedTouches: [finger]}));
+      }
+      await new Promise(done => setTimeout(done, 200));
+      for (const type of ['pointerdown', 'pointerup']) target.removeEventListener(type, see);
+      return seen;
+    })()`});
+    assert.equal(exceptionDetails, undefined);
+    return result.value;
   }
   const stick = async id => {
     await touch(id, 84, height - 84);
@@ -67,7 +92,13 @@ export async function checkFingers({call, evaluate, command, contexts, origin, s
   const jump = [width - 60, height - 70];
   // Down and up at once: between two of a slow machine's frames a tap would be a long press.
   const tap = (id, x, y) => Promise.all([touch(id, x, y), lift(id)]);
-  await feels('start', ['ready']);
+  const block = (await feels('start', ['ready'])).find(line => line.startsWith('block')).split(' ').slice(1).map(Number);
+  await touch(20, ...block);
+  await feels('a finger on a DragDetector grabs it', ['grab'], ['turn', 'tap']);
+  await drag(20, 110);
+  await feels('and drags it, not the camera', [], ['turn', 'drop']);
+  await lift(20);
+  await feels('until it is lifted', ['drop'], ['turn', 'grab', 'tap']);
   await stick(1);
   await feels('the left thumb walks', ['walk'], ['stand']);
   await touch(2, ...side);
@@ -122,6 +153,26 @@ export async function checkFingers({call, evaluate, command, contexts, origin, s
   await feels('the phone turns', ['stand']);
   down.clear();
   await dispatch('touchCancel', []);
+
+  let shown = false;
+  const restarted = command('restart', 'playing').then(() => { shown = true; });
+  await pause(400);
+  await stick(13);
+  assert.ok(!shown, 'The finger must land while the game still loads');
+  await restarted;
+  await feels('a finger put down on the loading screen', ['ready'], ['walk']);
+  await touch(13, 84, height - 130);
+  await feels('it moves', [], ['walk', 'turn', 'tap']);
+  await lift(13);
+  await stick(14);
+  await feels('it lands again', ['walk'], ['stand']);
+  await lift(14);
+  await feels('and is lifted', ['stand']);
+  assert.deepEqual(await pen(['pointerdown', 'touchstart', 'pointerup', 'touchend'], 240, 60), []);
+  const news = await feels('a pen that touches', ['press open', 'click open'], ['tap']);
+  assert.equal(news.filter(line => /open$/.test(line)).length, 2, 'It presses once');
+  // This page is a phone, whose game takes no mouse: look at what arrives.
+  assert.deepEqual(await pen(['pointerdown', 'pointerup'], 240, 60), ['pointerdown pen 1 240 60', 'pointerup pen 0 240 60']);
   await command('stop', 'stopped');
   console.log('Every finger kept to itself.');
 }

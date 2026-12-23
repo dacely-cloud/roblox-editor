@@ -536,6 +536,7 @@ impl Game {
             session.game.touch_input.clear();
         }
         self.touch_hold = None;
+        self.world_fingers.clear();
     }
 }
 

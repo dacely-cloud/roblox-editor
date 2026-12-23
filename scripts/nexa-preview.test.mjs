@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {test} from 'node:test';
+import {setTimeout as pause} from 'node:timers/promises';
 import vm from 'node:vm';
 
 // The host is a module. Its import.meta.url only locates the files beside it at
@@ -638,8 +639,20 @@ function touchInput() {
   const page = new EventTarget();
   const document = Object.assign(new EventTarget(), {hidden: false, activeElement: null});
   const window = Object.assign(page, {screen: {orientation: new EventTarget()}});
-  const canvas = {focus() {}, getBoundingClientRect: () => ({left: 10, top: 20})};
-  const context = {ArrayBuffer, URL, TextDecoder, window, self: window, document, navigator: {}};
+  // What passes the page's own listeners reaches the player as the mouse.
+  const mouse = [];
+  function point(event) {
+    Object.defineProperty(event, 'target', {value: canvas});
+    event.stopPropagation = () => { event.stopped = true; };
+    window.dispatchEvent(event);
+    if (!event.stopped) mouse.push(event.type);
+  }
+  const canvas = {focus() {}, getBoundingClientRect: () => ({left: 10, top: 20}), dispatchEvent: point};
+  class PointerEvent extends Event {
+    constructor(type, {pointerType, pointerId}) { super(type); Object.assign(this, {pointerType, pointerId}); }
+  }
+  const pen = (type, pointerId = 9) => point(new PointerEvent(type, {pointerType: 'pen', pointerId}));
+  const context = {ArrayBuffer, URL, TextDecoder, PointerEvent, setTimeout, window, self: window, document, navigator: {}};
   pageScript.runInNewContext(context);
   const sent = [];
   context.forwardTouches(canvas, (...finger) => sent.push(finger), new AbortController().signal);
@@ -656,7 +669,7 @@ function touchInput() {
     window.dispatchEvent(event);
     return take();
   }
-  return {act, take, down, window, document};
+  return {act, take, down, window, document, pen, mouse};
 }
 
 test('each finger keeps to itself, and only the first is the mouse as well', () => {
@@ -710,6 +723,34 @@ test('a finger whose end the browser lost is let go when the next one lands', ()
   down.delete(1);
   assert.deepEqual(act('touchstart', 2, 8, 9), [[1, 3, 5, 60, 0, true], [2, 0, 8, 9, 0, true]]);
   assert.deepEqual(act('touchstart', 2, 1, 2), [[2, 3, 8, 9, 0, true], [2, 0, 1, 2, 0, true]], 'a used identifier');
+});
+
+test('a pen that touches like a finger is a finger alone', async () => {
+  const {act, pen, mouse} = touchInput();
+  pen('pointermove');
+  for (const id of [1, 2]) {
+    pen('pointerdown');
+    assert.deepEqual(act('touchstart', id, 5, 6), [[id, 0, 5, 6, 0, true]]);
+    await pause(5);
+    pen('pointermove');
+    assert.deepEqual(act('touchmove', id, 7, 6), [[id, 1, 7, 6, 0, true]]);
+    pen('pointerup');
+    assert.deepEqual(act('touchend', id, 7, 6), [[id, 2, 7, 6, 0, true]]);
+  }
+  assert.deepEqual(mouse, ['pointermove'], 'only its hover is the mouse');
+});
+
+test('a pen without touch events is the mouse', async () => {
+  const {take, pen, mouse} = touchInput();
+  pen('pointerdown');
+  pen('pointerup');
+  await pause(5);
+  pen('pointerdown');
+  await pause(5);
+  pen('pointermove');
+  pen('pointerup');
+  assert.deepEqual(mouse, ['pointerdown', 'pointerup', 'pointerdown', 'pointermove', 'pointerup']);
+  assert.deepEqual(take(), []);
 });
 
 test('every worker script brings along the functions it calls', () => {

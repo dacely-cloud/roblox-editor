@@ -328,6 +328,39 @@ impl GuiTessellator {
     }
 }
 
+/// `Gui::passed_presses`' key for the mouse (a finger's id is never 0).
+const MOUSE_PRESS: u32 = 0;
+
+/// Of the hits under a point, bottom to top, those input still reaches: none
+/// beneath the topmost with InputSink All.
+fn reached(mut under: Vec<Hit>) -> Vec<Hit> {
+    if let Some(i) = under.iter().rposition(|h| h.input_sink == Some(InputSink::All)) {
+        under.drain(..i);
+    }
+    under
+}
+
+/// The topmost button or text box that a press reaches: an InputSink above it
+/// keeps the press, while `Active` alone keeps it from the world only.
+fn interactive_at(under: &[Hit]) -> Option<usize> {
+    let keeps = |h: &Hit| h.input_sink.is_some_and(|s| s != InputSink::None);
+    let i = under.iter().rposition(|h| h.button || h.textbox || keeps(h))?;
+    (under[i].button || under[i].textbox).then_some(i)
+}
+
+/// The buttons a press reaches beneath the topmost one, which only one with
+/// InputSink None lets through.
+fn passed_buttons(under: &[Hit]) -> Vec<Ref> {
+    let mut out = Vec::new();
+    let Some(mut top) = interactive_at(under) else { return out };
+    while under[top].button && !under[top].sink {
+        let Some(next) = interactive_at(&under[..top]).filter(|i| under[*i].button) else { break };
+        out.push(under[next].r);
+        top = next;
+    }
+    out
+}
+
 impl Gui {
     /// Drops TextBox keyboard focus without firing FocusLost (the session
     /// it belonged to has ended: Play stopping with the chat bar focused
@@ -928,8 +961,8 @@ impl Gui {
             (Shape::Mesh(a), Shape::Mesh(b)) => same_mesh(a, b),
             _ => false,
         };
-        let same_hit = |a: &Hit, b: &Hit| a.r == b.r && a.quad == b.quad && a.clip == b.clip && a.sink == b.sink;
-        let same_lhit = |a: &walk::LocalHit, b: &walk::LocalHit| a.r == b.r && a.rect == b.rect && a.clip == b.clip && a.sink == b.sink;
+        let same_hit = |a: &Hit, b: &Hit| a.r == b.r && a.quad == b.quad && a.clip == b.clip && a.sink == b.sink && a.input_sink == b.input_sink;
+        let same_lhit = |a: &walk::LocalHit, b: &walk::LocalHit| a.r == b.r && a.rect == b.rect && a.clip == b.clip && a.sink == b.sink && a.input_sink == b.input_sink;
         let (n_shape, n_hit) = if screen {
             (
                 (k.shapes.len() != shapes.len()).then_some(usize::MAX).or_else(|| k.shapes.iter().zip(shapes).position(|(a, b)| !same_shape(a, b))),
@@ -2458,7 +2491,7 @@ impl Gui {
                                 }
                             }
                         }
-                        let same_hit = |a: &walk::LocalHit, b: &walk::LocalHit| a.r == b.r && a.rect == b.rect && a.clip == b.clip && a.sink == b.sink && a.button == b.button && a.painted == b.painted && a.z == b.z && a.aff.same(&b.aff);
+                        let same_hit = |a: &walk::LocalHit, b: &walk::LocalHit| a.r == b.r && a.rect == b.rect && a.clip == b.clip && a.sink == b.sink && a.input_sink == b.input_sink && a.button == b.button && a.painted == b.painted && a.z == b.z && a.aff.same(&b.aff);
                         if bad.is_none() && (hits.len() != hits2.len() || !hits.iter().zip(&hits2).all(|(a, b)| same_hit(a, b))) {
                             bad = Some(format!("hits {} / {}", hits.len(), hits2.len()));
                         }
@@ -2748,6 +2781,7 @@ impl Gui {
                         page_layout: h.page_layout,
                         drag: h.drag && !punched,
                         painted: h.painted,
+                        input_sink: h.input_sink.filter(|_| !punched),
                     });
                 }
             }
@@ -3067,14 +3101,44 @@ impl Gui {
             })
     }
 
-    /// Whether screen point `p` lands on a GUI object that sinks pointer clicks
-    /// (`Active`, GuiButton, or TextBox).
+    /// Whether the object's hit box keeps presses from the world (a gone one did).
+    fn sinks(&self, r: Ref) -> bool {
+        self.hits.iter().rfind(|h| h.r == r).is_none_or(|h| h.sink)
+    }
+
+    fn press_passed(&mut self, by: u32, buttons: Vec<Ref>, button: u8, x: f32, y: f32) {
+        for &r in &buttons {
+            let name = if button == 1 { "MouseButton1Down" } else { "MouseButton2Down" };
+            self.events.push(GuiEvent::Fire(r, name, vec![GuiArg::Num(x as f64), GuiArg::Num(y as f64)]));
+        }
+        self.passed_presses.insert(by, buttons);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn release_passed(&mut self, by: u32, under: &[Hit], button: u8, input: &GuiArg, click: bool, x: f32, y: f32) {
+        let (up, clicked, activated) = match button {
+            1 => ("MouseButton1Up", "MouseButton1Click", "Activated"),
+            _ => ("MouseButton2Up", "MouseButton2Click", "SecondaryActivated"),
+        };
+        for r in self.passed_presses.remove(&by).unwrap_or_default() {
+            self.events.push(GuiEvent::Fire(r, up, vec![GuiArg::Num(x as f64), GuiArg::Num(y as f64)]));
+            if click && under.iter().any(|h| h.r == r) {
+                self.events.push(GuiEvent::Fire(r, clicked, vec![]));
+                let mut args = vec![input.clone()];
+                args.extend((button == 1).then_some(GuiArg::Num(1.0)));
+                self.events.push(GuiEvent::Fire(r, activated, args));
+            }
+        }
+    }
+
+    /// Whether screen point `p` lands on a GUI object that sinks presses
+    /// (`Active`, a TextBox, or a GuiButton whose InputSink is not None).
     pub fn sinks_pointer_at(&self, p: Pos2) -> bool {
         let p = self.pointer_map.map_or(p, |m| m * p);
         self.hits
             .iter()
             .rev()
-            .any(|h| (h.sink || h.button || h.textbox) && point_in_hit(h, p))
+            .any(|h| h.sink && point_in_hit(h, p))
     }
 
     /// A drag from elsewhere (Explorer instances) let go at `p` over this
@@ -3119,22 +3183,18 @@ impl Gui {
             let p = map.map_or(raw_pos, |m| m * raw_pos);
             let in_bounds = bounds.contains(p);
             let under: Vec<Hit> = if in_bounds {
-                self.hits
-                    .iter()
-                    .filter(|h| point_in_hit(h, p))
-                    .cloned()
-                    .collect()
+                reached(self.hits.iter().filter(|h| point_in_hit(h, p)).cloned().collect())
             } else {
                 Vec::new()
             };
-            let top_sink = under.iter().rev().find(|h| h.sink).cloned();
-            let top_interactive_idx = under.iter().rposition(|h| h.button || h.textbox);
+            let top_sink = under.iter().rfind(|h| h.sink).cloned();
+            let top_interactive_idx = interactive_at(&under);
             // `GuiObject.Active` on a non-interactive object (e.g. a hover Frame
             // inside an ImageButton or TouchGui's DynamicThumbstickFrame) sinks
             // world input without blocking GuiButton or TextBox clicks underneath it.
             let top = top_interactive_idx
                 .map(|idx| under[idx].clone())
-                .or(top_sink);
+                .or_else(|| top_sink.clone());
             let top_scroll = under
                 .iter()
                 .rev()
@@ -3246,7 +3306,7 @@ impl Gui {
                             );
                         }
                     }
-                    let hit_sink = top.is_some() || top_scroll.is_some() || drag_target.is_some();
+                    let hit_sink = top_sink.is_some() || top_scroll.is_some() || drag_target.is_some();
                     any_sink |= hit_sink;
                     if let Some(f) = self
                         .focus
@@ -3277,6 +3337,7 @@ impl Gui {
                         }
                         if let Some(t) = &top {
                             self.touch_pressed.insert(id, (t.r, t.button));
+                            self.press_passed(id, passed_buttons(&under), 1, x, y);
                             super::share().pressed = Some(t.r);
                             self.events.push(GuiEvent::GuiStateChanged(t.r));
                             if t.button {
@@ -3366,6 +3427,7 @@ impl Gui {
                         ts.last = p;
                     }
                     if cancel_press {
+                        self.passed_presses.remove(&id);
                         if let Some((pr, _)) = self.touch_pressed.remove(&id) {
                             if self.touch_pressed.is_empty() {
                                 super::share().pressed = None;
@@ -3382,7 +3444,8 @@ impl Gui {
                         self.events.push(GuiEvent::TouchScroll(sf, d));
                     }
                     let pressed_r = self.touch_pressed.get(&id).map(|&(r, _)| r);
-                    let hit_sink = pressed_r.is_some() || top.is_some() || scrolling_now || dragging_now;
+                    let hit_sink =
+                        pressed_r.is_some_and(|r| self.sinks(r)) || top_sink.is_some() || scrolling_now || dragging_now;
                     any_sink |= hit_sink;
                     let mut fired_pressed = false;
                     for h in visible_under {
@@ -3425,11 +3488,15 @@ impl Gui {
                         }
                     }
                     let was_scrolling = scroll_entry.is_some_and(|s| s.dragging);
+                    let click = !cancelled && !was_scrolling && !was_dragging;
+                    self.release_passed(id, &under, 1, &input, click, x, y);
                     let pressed_entry = self.touch_pressed.remove(&id);
                     let pressed_r = pressed_entry.map(|(r, _)| r);
                     let pressed_is_button = pressed_entry.is_some_and(|(_, b)| b);
-                    let hit_sink =
-                        pressed_r.is_some() || top.is_some() || scroll_entry.is_some() || drag_entry.is_some();
+                    let hit_sink = pressed_r.is_some_and(|r| self.sinks(r))
+                        || top_sink.is_some()
+                        || scroll_entry.is_some()
+                        || drag_entry.is_some();
                     any_sink |= hit_sink;
                     let mut fired_pressed = false;
                     for h in visible_under {
@@ -3493,11 +3560,12 @@ impl Gui {
                 self.touch_pressed.clear();
                 super::share().pressed = None;
             }
+            self.passed_presses.retain(|id, _| *id == MOUSE_PRESS);
             self.touch_scroll.clear();
             self.touch_dragging.clear();
         }
         self.last_over_sink = any_sink
-            || !self.touch_pressed.is_empty()
+            || self.touch_pressed.values().any(|(r, _)| self.sinks(*r))
             || !self.touch_scroll.is_empty()
             || !self.touch_dragging.is_empty();
         results
@@ -3620,24 +3688,14 @@ impl Gui {
             .map(|p| map.map_or(p, |m| m * p))
             .filter(|p| bounds.contains(*p) && touching);
         let under: Vec<Hit> = match pointer {
-            Some(p) => self
-                .hits
-                .iter()
-                .filter(|h| point_in_hit(h, p))
-                .cloned()
-                .collect(),
+            Some(p) => reached(self.hits.iter().filter(|h| point_in_hit(h, p)).cloned().collect()),
             None => Vec::new(),
         };
         let top_sink = under.iter().rev().find(|h| h.sink).cloned();
         // `GuiObject.Active` on a non-interactive object (e.g. a hover Frame
         // inside an ImageButton) sinks world input without blocking GuiButton
         // or TextBox clicks underneath it.
-        let top = under
-            .iter()
-            .rev()
-            .find(|h| h.button || h.textbox)
-            .cloned()
-            .or_else(|| top_sink.clone());
+        let top = interactive_at(&under).map(|i| under[i].clone()).or_else(|| top_sink.clone());
         self.last_over_sink = top_sink.is_some();
         self.last_wheel_sunk = false;
         // GUI coordinates: from the view's top-left, below the top bar inset (as InputObject.Position).
@@ -3761,7 +3819,7 @@ impl Gui {
             });
         }
 
-        let mut took = top.is_some() && (resp.clicked() || resp.secondary_clicked());
+        let mut took = top_sink.is_some() && (resp.clicked() || resp.secondary_clicked());
         let presses: Vec<(egui::PointerButton, bool)> = ctx.input(|i| {
             i.events
                 .iter()
@@ -3783,7 +3841,7 @@ impl Gui {
             let Some(p) = pointer else { continue };
             {
                 let mut sh = super::share();
-                sh.mouse_edges.push((b, pressed, top.is_some()));
+                sh.mouse_edges.push((b, pressed, top_sink.is_some()));
                 if sh.mouse_edges.len() > 64 {
                     sh.mouse_edges.remove(0);
                 }
@@ -3862,7 +3920,8 @@ impl Gui {
                     }
                 }
                 if let Some(t) = &top {
-                    took = true;
+                    took |= top_sink.is_some();
+                    self.press_passed(MOUSE_PRESS, passed_buttons(&under), b, x, y);
                     self.pressed = Some((t.r, b));
                     super::share().pressed = Some(t.r);
                     self.events.push(GuiEvent::GuiStateChanged(t.r));
@@ -3965,7 +4024,9 @@ impl Gui {
                     if pb != b {
                         continue;
                     }
-                    took = true;
+                    took |= self.sinks(pr);
+                    let click = b == 1 && !was_mouse_dragging || b == 2;
+                    self.release_passed(MOUSE_PRESS, &under, b, &input, click, x, y);
                     if self.hits.iter().any(|h| h.r == pr && h.button) {
                         let up_at = self.events.len();
                         self.events.push(GuiEvent::Fire(
@@ -8401,6 +8462,7 @@ mod image_waiter_tests {
                 page_layout: None,
                 drag: false,
                 painted: true,
+                input_sink: None,
             };
             gui.hits = vec![hit(list, list_rect, false), hit(row, row_rect, true)];
             gui.layout.insert(
@@ -8450,6 +8512,7 @@ mod image_waiter_tests {
                 page_layout: None,
                 drag: false,
                 painted: true,
+                input_sink: None,
             },
             Hit {
                 r: slot,
@@ -8467,6 +8530,7 @@ mod image_waiter_tests {
                 page_layout: None,
                 drag: true,
                 painted: true,
+                input_sink: None,
             },
         ];
 
@@ -8745,7 +8809,7 @@ mod image_waiter_tests {
             gui.hits.extend(buttons.map(|r| Hit {
                 r, quad: [Pos2::ZERO; 4], clip: None, corner: [0.0; 4], local_rect: Rect::NOTHING, inv_aff: None,
                 button: true, textbox: false, sink: true, scrolling: false, scroll_left: false, scroll_thickness: 0.0,
-                page_layout: None, drag: false, painted: true,
+                page_layout: None, drag: false, painted: true, input_sink: None,
             }));
             gui.navigate_step(d, None, false, false, true);
             gui.events.iter().find_map(|e| match e {
@@ -8878,6 +8942,7 @@ mod image_waiter_tests {
             page_layout: None,
             drag: false,
             painted: true,
+            input_sink: None,
         });
         gui.hits.push(Hit {
             r: thumb_frame,
@@ -8895,6 +8960,7 @@ mod image_waiter_tests {
             page_layout: None,
             drag: false,
             painted: true,
+            input_sink: None,
         });
         let ctx = egui::Context::default();
         let res = gui.input_touches(&ctx, rect, &[(1, 0, Pos2::new(150.0, 150.0))]);
@@ -8912,6 +8978,85 @@ mod image_waiter_tests {
             !began_targets.contains(&thumb_frame),
             "Active-only Frame above button must not steal InputBegan: {began_targets:?}"
         );
+    }
+
+    /// GuiObject.InputSink (creator docs, Enum.InputSink): unset it changes
+    /// nothing; None lets a button's press through to what is beneath, Activate
+    /// keeps presses, All the hover too.
+    #[test]
+    fn input_sink_decides_what_reaches_what_is_beneath() {
+        use rbx_dom_weak::types::{Enum, UDim, UDim2};
+        let mut d = Document::new_place();
+        let root = d.dom.root_ref();
+        let core = d.find_child(root, "CoreGui").unwrap_or_else(|| d.insert(root, InstanceBuilder::new("CoreGui")));
+        let screen = d.insert(core, InstanceBuilder::new("ScreenGui"));
+        let fill = || UDim2::new(UDim::new(1.0, 0), UDim::new(1.0, 0));
+        let mut add = |class: &str, name: &str| {
+            d.insert(screen, InstanceBuilder::new(class).with_name(name).with_property("Size", fill()))
+        };
+        let below = add("TextButton", "Below");
+        let frame = add("Frame", "Frame");
+        let above = add("TextButton", "Above");
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let ctx = egui::Context::default();
+        let mut store = AssetStore::default();
+        let cam = Camera::default();
+        // Whether the world is kept from a tap, who is clicked, and whom the mouse enters.
+        let mut feel = |shown: &[Ref], sinks: &[(Ref, u32)]| {
+            for r in [below, frame, above] {
+                let i = d.dom.get_by_ref_mut(r).unwrap();
+                i.properties.insert(rbx_dom_weak::ustr("Visible"), Variant::Bool(shown.contains(&r)));
+                match sinks.iter().find(|s| s.0 == r) {
+                    Some((_, v)) => i.properties.insert(rbx_dom_weak::ustr("InputSink"), Variant::Enum(Enum::from_u32(*v))),
+                    None => i.properties.remove(&rbx_dom_weak::ustr("InputSink")),
+                };
+            }
+            d.revision += 1;
+            let mut gui = Gui::default();
+            gui.sync_plugin(&d, &doc::Marks::All);
+            ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
+                let input = DrawIn {
+                    render_state: None, doc: &d, cam: &cam, rect, store: &mut store, doc_dir: None, sight: None,
+                    playing: false, fixed_step: false, roots: Roots::CoreGui,
+                };
+                gui.draw(&ctx, ui.painter(), input);
+            }).textures_delta.clear();
+            let at = rect.center();
+            let kept = gui.sinks_pointer_at(at);
+            assert_eq!(gui.input_touches(&ctx, rect, &[(1, 0, at)]), [(1, kept)]);
+            gui.input_touches(&ctx, rect, &[(1, 2, at)]);
+            let named = |gui: &Gui, event: &str| -> Vec<&str> {
+                let name = |r: Ref| if r == below { "below" } else if r == frame { "frame" } else { "above" };
+                gui.events.iter().filter_map(|e| match e {
+                    GuiEvent::Fire(r, n, _) if *n == event => Some(name(*r)),
+                    _ => None,
+                }).collect()
+            };
+            let clicked = named(&gui, "Activated");
+            assert_eq!(named(&gui, "MouseButton1Down").len(), named(&gui, "MouseButton1Up").len());
+            gui.events.clear();
+            gui.pointer_override = Some(at);
+            ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
+                let resp = ui.allocate_rect(rect, egui::Sense::click_and_drag());
+                gui.input(&ctx, &resp, rect);
+            }).textures_delta.clear();
+            let mut entered = named(&gui, "MouseEnter");
+            entered.sort_unstable();
+            (kept, clicked.join(" "), entered.join(" "))
+        };
+        let is = |kept: bool, clicked: &str, entered: &str| (kept, clicked.to_string(), entered.to_string());
+        const NONE: u32 = 0;
+        const ACTIVATE: u32 = 1;
+        const ALL: u32 = 100;
+        assert_eq!(feel(&[below, above], &[]), is(true, "above", "above below"));
+        assert_eq!(feel(&[below, frame], &[]), is(true, "below", "below frame"));
+        assert_eq!(feel(&[frame], &[]), is(false, "", "frame"));
+        assert_eq!(feel(&[above], &[(above, NONE)]), is(false, "above", "above"), "a button over the world");
+        assert_eq!(feel(&[below, above], &[(above, NONE)]), is(true, "below above", "above below"));
+        assert_eq!(feel(&[frame], &[(frame, ACTIVATE)]), is(true, "", "frame"));
+        assert_eq!(feel(&[below, frame], &[(frame, ACTIVATE)]), is(true, "", "below frame"));
+        assert_eq!(feel(&[below, frame], &[(frame, ALL)]), is(true, "", "frame"));
+        assert_eq!(feel(&[below, above], &[(above, ALL)]), is(true, "above", "above"));
     }
 
     #[test]

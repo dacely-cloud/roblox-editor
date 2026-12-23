@@ -221,6 +221,14 @@ fn finger(id: i32, phase: u8, pos: egui::Pos2, force: f32, main: bool) -> Vec<eg
     events
 }
 
+/// Whether a finger or its mouse button goes down with `event`.
+fn puts_down(event: &egui::Event) -> bool {
+    matches!(
+        event,
+        egui::Event::Touch { phase: egui::TouchPhase::Start, .. } | egui::Event::PointerButton { pressed: true, .. }
+    )
+}
+
 impl Preview {
     fn player(&self) -> Result<std::cell::RefMut<'_, Player>, JsValue> {
         self.runner
@@ -538,6 +546,11 @@ impl eframe::App for Player {
     }
 
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        // One put down on the loading screen touches nothing: the game it could
+        // walk in shows itself only later. It counts once it lands again.
+        if self.game.is_playing() && !matches!(self.opening, Opening::Done) {
+            self.fingers.retain(|event| !puts_down(event));
+        }
         raw.events.append(&mut self.fingers);
         self.raw_input(ctx, raw);
     }
