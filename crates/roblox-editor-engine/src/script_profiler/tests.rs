@@ -32,6 +32,12 @@ impl Drop for Watchdog {
 
 /// Runs `src` as a server Script named `name` for `frames` steps.
 fn run(name: &str, src: &str, frames: usize) -> Vec<(Level, String)> {
+    run_until(name, src, frames, || true)
+}
+
+/// `run`, then up to 600 steps more until `done`: a busy machine can keep the
+/// sampler thread from running for longer than any one piece of work lasts.
+fn run_until(name: &str, src: &str, frames: usize, done: impl Fn() -> bool) -> Vec<(Level, String)> {
     let _watchdog = Watchdog::arm(name);
     let mut d = Document::new_place();
     let root = d.dom.root_ref();
@@ -41,7 +47,10 @@ fn run(name: &str, src: &str, frames: usize) -> Vec<(Level, String)> {
     rt.enter(World::new(d, RunMode::Run));
     rt.bind_globals().unwrap();
     rt.run_script(s);
-    for _ in 0..frames {
+    for i in 0..frames + 600 {
+        if i >= frames && done() {
+            break;
+        }
         rt.step(1.0 / 60.0);
     }
     rt.leave().output
@@ -67,33 +76,32 @@ b.Event:Connect(function(n)
     debug.profileend()
 end)
 
--- (bounded by count too: never spin if the clock stalls)
-local t0, n = os.clock(), 0
-while os.clock() - t0 < 0.06 and n < 400 do
+-- Fixed work, not time: a busy machine can stop the whole process for longer
+-- than a loop's time, and `hot` would then hardly run.
+for _ = 1, 80 do
     middle(20000)
-    n += 1
-end
--- A C function calling back into Lua: sampled with the name its call
--- site used (table.sort, through GETIMPORT).
-t0, n = os.clock(), 0
-while os.clock() - t0 < 0.03 and n < 400 do
-    n += 1
-    local t = {}
-    for i = 1, 300 do t[i] = (i * 7919) % 301 end
-    table.sort(t, function(a, b) return math.sin(a) < math.sin(b) end)
 end
 for _ = 1, 3 do
     task.wait()
     b:Fire(50000)
 end
 print("DONE")
+-- A C function calling back into Lua: sampled with the name its call
+-- site used (table.sort, through GETIMPORT).
+while true do
+    task.wait()
+    local t = {}
+    for i = 1, 300 do t[i] = (i * 7919) % 301 end
+    table.sort(t, function(a, b) return math.sin(a) < math.sin(b) end)
+end
 "#;
 
 #[test]
 fn records_scripts_functions_entries_markers_and_heap() {
     start_recording(false);
     set_sample_hz(4000);
-    let out = run("ProfHot", HOT, 12);
+    let sorting = |f: &FunctionRow| f.c && &*f.name == "table.sort" && f.total_samples > 0;
+    let out = run_until("ProfHot", HOT, 12, || snapshot().functions.iter().any(sorting));
     assert!(out.iter().any(|(_, s)| s.contains("DONE")), "{out:?}");
     let snap = snapshot();
     let row = snap
@@ -147,7 +155,7 @@ fn records_scripts_functions_entries_markers_and_heap() {
 
     // A sampled C frame keeps the name its call site used.
     assert!(
-        snap.functions.iter().any(|f| f.c && &*f.name == "table.sort" && f.total_samples > 0),
+        snap.functions.iter().any(sorting),
         "{:#?}",
         snap.functions.iter().filter(|f| f.c).collect::<Vec<_>>()
     );
