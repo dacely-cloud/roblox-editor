@@ -70,8 +70,7 @@ fn projection(t: &Value, who: &str) -> mlua::Result<Box3> {
 }
 
 struct Brush {
-    color_mode: u32,
-    alpha_mode: u32,
+    paint: Paint,
     intensity: f32,
     cos_fade: f32,
 }
@@ -90,19 +89,7 @@ fn brush(t: &Value, who: &str, decal: bool) -> mlua::Result<(Brush, Option<Ref>)
     if decal && color == 7 {
         return Err(rt_err("EditableImage:DrawImageProjected: Enum.ImageCombineType.Subtract is not yet supported"));
     }
-    Ok((Brush { color_mode: color, alpha_mode: alpha, intensity: intensity.clamp(0.0, 1.0), cos_fade: fade.clamp(0.0, 180.0).to_radians().cos() }, d))
-}
-
-/// One texel blended with the alpha mode (LockCanvasAlpha keeps the
-/// canvas alpha, LockCanvasColor keeps its colour).
-fn put(dst: &mut [u8], src: [f32; 4], b: &Brush) {
-    let before = [dst[0], dst[1], dst[2], dst[3]];
-    blend(dst, src, b.color_mode);
-    match b.alpha_mode {
-        2 => dst[3] = before[3],
-        3 => dst[..3].copy_from_slice(&before[..3]),
-        _ => {}
-    }
+    Ok((Brush { paint: Paint { mode: color, lock: alpha }, intensity: intensity.clamp(0.0, 1.0), cos_fade: fade.clamp(0.0, 180.0).to_radians().cos() }, d))
 }
 
 fn sample(px: &[u8], w: u32, h: u32, u: f32, v: f32) -> [f32; 4] {
@@ -183,7 +170,7 @@ pub fn draw_projected(lua: &Lua, this: Ref, args: &MultiValue) -> mlua::Result<M
                     let mut s = sample(&dpx, dw, dh, u, v);
                     s[3] *= b.intensity;
                     let o = ((y * w as i64 + x) * 4) as usize;
-                    put(&mut px[o..o + 4], s, &b);
+                    b.paint.put(&mut px[o..o + 4], s, false, 1.0);
                 }
             }
         }
@@ -236,7 +223,7 @@ pub fn sample_projected(lua: &Lua, this: Ref, args: &MultiValue) -> mlua::Result
                 if let Some((_, uv)) = best {
                     let s = sample(&spx, sw, sh, uv.x, uv.y);
                     let i = ((y * w as i64 + x) * 4) as usize;
-                    put(&mut px[i..i + 4], s, &b);
+                    b.paint.put(&mut px[i..i + 4], s, false, 1.0);
                 }
             }
         }
