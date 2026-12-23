@@ -8784,7 +8784,7 @@ mod image_waiter_tests {
             let (ctx, mut gui, mut store) = (egui::Context::default(), Gui::default(), AssetStore::default());
             gui.sync_roots(d);
             let d = &*d;
-            let _ = ctx.run_ui(Default::default(), |ui| {
+            let mut out = ctx.run_ui(Default::default(), |ui| {
                 let painter = ui.painter().clone();
                 let inp = DrawIn {
                     render_state: None, doc: d, cam: &cam, rect, store: &mut store, doc_dir: None, sight: None,
@@ -8792,6 +8792,7 @@ mod image_waiter_tests {
                 };
                 gui.draw(ui.ctx(), &painter, inp);
             });
+            out.textures_delta.clear();
             assert!(!gui.hits.is_empty(), "the wall is in view");
             gui.sinks_pointer_at(rect.center())
         };
