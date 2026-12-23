@@ -479,6 +479,7 @@ fn fits(rt: &Runtime, name: &str, view: [f32; 2]) {
             for _, item in box:GetChildren() do
                 if item:IsA("TextButton") and item.Visible and item.AnchorPoint.Y == 1 then buttons = math.min(buttons, item.AbsolutePosition.Y) end
             end
+            if box.Parent.InputSink ~= Enum.InputSink.All then table.insert(faults, "lets presses through to the game") end
             for _, item in box:GetChildren() do
                 if item:IsA("TextLabel") and item.Text ~= "" then
                     if item.TextBounds.Y > item.AbsoluteSize.Y then table.insert(faults, item.Name .. " is cut") end
