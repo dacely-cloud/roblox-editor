@@ -2061,14 +2061,14 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     r.set(
         "toggle_pause_menu",
         lua.create_function(|_, ()| {
-            crate::gui::share().toggle_pause_menu_req = true;
+            crate::gui::share().core_requests.push(crate::gui::CoreRequest::Menu);
             Ok(())
         })?,
     )?;
     r.set(
         "toggle_emotes",
         lua.create_function(|_, ()| {
-            crate::gui::share().toggle_emotes_req = true;
+            crate::gui::share().core_requests.push(crate::gui::CoreRequest::Emotes);
             Ok(())
         })?,
     )?;

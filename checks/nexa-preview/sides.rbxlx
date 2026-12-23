@@ -1,0 +1,149 @@
+<roblox version="4">
+  <Item class="Workspace" referent="ws">
+    <Properties><string name="Name">Workspace</string></Properties>
+    <Item class="Part" referent="floor">
+      <Properties>
+        <string name="Name">Baseplate</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame">
+          <X>0</X><Y>-2</Y><Z>0</Z>
+          <R00>1</R00><R01>0</R01><R02>0</R02>
+          <R10>0</R10><R11>1</R11><R12>0</R12>
+          <R20>0</R20><R21>0</R21><R22>1</R22>
+        </CoordinateFrame>
+        <Vector3 name="size"><X>100</X><Y>4</Y><Z>100</Z></Vector3>
+      </Properties>
+    </Item>
+    <Item class="SpawnLocation" referent="spawn">
+      <Properties>
+        <string name="Name">Spawn</string>
+        <bool name="Anchored">true</bool>
+        <Vector3 name="size"><X>8</X><Y>1</Y><Z>8</Z></Vector3>
+      </Properties>
+    </Item>
+  </Item>
+  <Item class="StarterPlayer" referent="sp">
+    <Properties><string name="Name">StarterPlayer</string></Properties>
+    <Item class="StarterPlayerScripts" referent="scripts2">
+      <Properties><string name="Name">StarterPlayerScripts</string></Properties>
+      <Item class="LocalScript" referent="ctl">
+        <Properties>
+          <string name="Name">Client</string>
+          <ProtectedString name="Source">-- Everything a script and the viewport tell each other outside the tree (sides.mjs).
+local player = game:GetService("Players").LocalPlayer
+local assets = game:GetService("AssetService")
+local gui = Instance.new("ScreenGui")
+gui.ResetOnSpawn = false
+gui.Parent = player:WaitForChild("PlayerGui")
+local function box(class, x, y, color)
+	local b = Instance.new(class)
+	b.Position = UDim2.fromOffset(x, y)
+	b.Size = UDim2.fromOffset(60, 40)
+	b.BorderSizePixel = 0
+	b.BackgroundColor3 = color or Color3.new()
+	b.Parent = gui
+	return b
+end
+local hover = box("TextButton", 20, 80, Color3.new(0.5, 0.5, 0.5))
+hover.Text = ""
+hover.AutoButtonColor = false
+hover:GetPropertyChangedSignal("GuiState"):Connect(function() print("state " .. hover.GuiState.Name) end)
+local dragged = box("Frame", 100, 80, Color3.new(1, 0.5, 0))
+local detector = Instance.new("UIDragDetector")
+detector.Parent = dragged
+detector.DragStart:Connect(function() print("drag start") end)
+detector.DragEnd:Connect(function() print("drag end " .. tostring(dragged.AbsolutePosition.Y &gt; 120)) end)
+local wheel = game:GetService("GuiService")
+wheel.MenuOpened:Connect(function() print("menu opened") end)
+wheel.MenuClosed:Connect(function() print("menu closed") end)
+
+-- Six panels in a row. Each turns green only when the viewport hears of what the script did.
+local green, red = Color3.new(0, 1, 0), Color3.new(1, 0, 0)
+local function half(parent, color, order)
+	local f = Instance.new("Frame")
+	f.Name = tostring(order)
+	f.LayoutOrder = order
+	f.BorderSizePixel = 0
+	f.Size = UDim2.fromScale(1, 1)
+	f.BackgroundColor3 = color
+	f.Parent = parent
+	return f
+end
+local image = assets:CreateEditableImage({ Size = Vector2.new(4, 4) })
+local function paint(color)
+	local pixels = buffer.create(64)
+	for i = 0, 15 do buffer.writeu32(pixels, i * 4, color) end
+	image:WritePixelsBuffer(Vector2.zero, Vector2.new(4, 4), pixels)
+end
+paint(0xFF0000FF)
+box("ImageLabel", 20, 140).ImageContent = Content.fromObject(image)
+box("Frame", 90, 140, red):AddTag("Styled")
+local sheet, rule = Instance.new("StyleSheet"), Instance.new("StyleRule")
+rule.Selector = ".Styled"
+rule:SetProperty("Size", UDim2.fromOffset(60, 40))
+rule.Parent = sheet
+sheet.Parent = game:GetService("ReplicatedStorage")
+local styled = Instance.new("Frame")
+styled.Position = UDim2.fromOffset(90, 140)
+styled.BorderSizePixel = 0
+styled.BackgroundColor3 = green
+styled.ZIndex = 2
+styled:AddTag("Styled")
+styled.Parent = gui
+local link = Instance.new("StyleLink")
+link.StyleSheet = sheet
+link.Parent = gui
+local pages = box("Frame", 160, 140)
+pages.ClipsDescendants = true
+local layout = Instance.new("UIPageLayout")
+layout.TweenTime = 0.1
+layout.Parent = pages
+half(pages, red, 1)
+local second = half(pages, green, 2)
+local path = Instance.new("Path2D")
+path.Color3 = green
+path.Thickness = 40
+path.Parent = box("Frame", 230, 140, red)
+path:SetControlPoints({ Path2DControlPoint.new(UDim2.fromOffset(0, 20)), Path2DControlPoint.new(UDim2.fromOffset(60, 20)) })
+local sorted = box("Frame", 300, 140)
+sorted.ClipsDescendants = true
+local list = Instance.new("UIListLayout")
+list.SortOrder = Enum.SortOrder.Custom
+list.Parent = sorted
+half(sorted, red, 1)
+half(sorted, green, 2)
+list:SetCustomSortFunction(function(a, b) return a.Name &gt; b.Name end)
+
+-- A quad right in front of the camera, made and then edited while the game runs.
+local mesh = assets:CreateEditableMesh()
+local v = {}
+for i, at in { Vector3.new(-1, -1, 0), Vector3.new(1, -1, 0), Vector3.new(1, 1, 0), Vector3.new(-1, 1, 0) } do v[i] = mesh:AddVertex(at) end
+mesh:AddTriangle(v[1], v[2], v[3])
+mesh:AddTriangle(v[1], v[3], v[4])
+local part = assets:CreateMeshPartAsync(Content.fromObject(mesh))
+part.Anchored = true
+part.CanCollide = false
+part.Material = Enum.Material.Neon
+part.Color = green
+part.Parent = workspace
+game:GetService("RunService"):BindToRenderStep("quad", Enum.RenderPriority.Last.Value, function()
+	local camera = workspace.CurrentCamera
+	part.CFrame = camera.CFrame * CFrame.new(4, 0, -8)
+end)
+task.wait(1)
+layout:JumpTo(second)
+paint(0xFF00FF00)
+print("ready")
+player:WaitForChild("Backpack")
+game:GetService("UserInputService").InputBegan:Connect(function(input)
+	if input.KeyCode == Enum.KeyCode.K then
+		for _, id in v do mesh:SetPosition(id, mesh:GetPosition(id) * 0.1) end
+		print("edited")
+	end
+end)
+</ProtectedString>
+        </Properties>
+      </Item>
+    </Item>
+  </Item>
+</roblox>

@@ -571,13 +571,12 @@ Studio reflection and script captures expose `PhysicsService.CollisionGroupColli
 even though it is absent from the public API dump. Scripts can connect, but changing
 a collision pair does not deliver a notification to game scripts.
 
-## API dump 0.750.0.7502041
+## API dump 0.751.0.7511598
 
-`app/api-dump.json` is the Roblox Client Tracker's `API-Dump.json` for
-0.750.0.7502041 (MaximumADHD/Roblox-Client-Tracker, commit 4cb17f21dbb5),
-the Studio users run; it was 0.744's with hand-added members. 970 classes,
-3909 properties, 3725 functions, 871 events, 670 enums.
-`tools/gen_stubs.py` regenerated `api_stubs.rs` (7458 members); its
+`api-dump.json` is the Roblox Client Tracker's public `API-Dump.json` for
+0.751.0.7511598 (MaximumADHD/Roblox-Client-Tracker, commit b044d34a6e6a,
+2026-12-18). 978 classes, 3947 properties, 3646 functions, 877 events, 682
+enums. `tools/gen_stubs.py` regenerated `api_stubs.rs` (7401 members); its
 `KNOWN_DEFAULTS` keeps the defaults that differ from the typed empty value
 (the tracker's Full-API-Dump "Default"), and a `Content` stub reads
 `Content.none`. ReflectionService's hidden classes are Studio 0.750's
