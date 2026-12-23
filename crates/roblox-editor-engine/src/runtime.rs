@@ -72,6 +72,10 @@ pub mod sim_access;
 pub mod instance_handle;
 #[path = "remote_xfer.rs"]
 pub mod remote_xfer;
+#[path = "value_codec.rs"]
+pub mod value_codec;
+#[path = "no_effect.rs"]
+mod no_effect;
 pub use remote_xfer::{
     Xfer, XferContent, export, export_args, import, wire_tuple_bytes, wire_xfer_bytes,
 };
@@ -287,6 +291,33 @@ thread_local! {
 /// atomic first, and the thread-local only when some thread is inside a
 /// callback (the full member write and call paths ask it every time).
 static SIM_RUNNING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Simulation callbacks of `lua` run on this thread while it lives. Every
+/// member write and call takes the full path meanwhile, where sim_access.rs
+/// checks it.
+pub(crate) struct SimScope<'a> {
+    lua: &'a Lua,
+    fast: Option<routes::FastPaths>,
+}
+
+impl<'a> SimScope<'a> {
+    pub fn enter(lua: &'a Lua) -> Self {
+        let fast = routes::FastPaths::off(lua);
+        SIM_RUNNING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        IN_SIMULATION.with(|c| c.set(true));
+        Self { lua, fast }
+    }
+}
+
+impl Drop for SimScope<'_> {
+    fn drop(&mut self) {
+        IN_SIMULATION.with(|c| c.set(false));
+        SIM_RUNNING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        if let Some(fast) = self.fast.take() {
+            fast.on(self.lua);
+        }
+    }
+}
 
 /// Whether a BindToSimulation / BindToAnimation callback is running on this
 /// thread (set around `Runtime::sim_binds`).
@@ -594,6 +625,9 @@ side {
     pub touch_refs: rustc_hash::FxHashSet<Ref>,
     /// Bumped when `touch_refs` grows.
     pub touch_rev: u64,
+    /// Parts with a BindToCollisionSummaries subscription (a change bumps
+    /// `touch_rev` too).
+    pub summary_refs: rustc_hash::FxHashSet<Ref>,
     /// Something connected to (or waits on) game.ItemChanged: every
     /// property change then becomes a Changed fire and an ItemChanged
     /// (services' `on_fire`). Set on connect, recomputed once a frame
@@ -2353,6 +2387,7 @@ impl World {
             dyn_sigs: Default::default(),
             touch_refs: Default::default(),
             touch_rev: 0,
+            summary_refs: Default::default(),
             item_changed: false,
             class_watches: Vec::new(),
             abs_seen: HashMap::new(),
@@ -2553,6 +2588,9 @@ impl World {
             if let Some(ids) = &mut self.guest_touch_interest {
                 ids.push(r);
             }
+        }
+        if name == SUMMARY_SIGNAL && self.summary_refs.insert(r) {
+            self.touch_rev += 1;
         }
     }
 
@@ -3505,9 +3543,9 @@ fn lower_prop_alias(class: &str, name: &str) -> Option<&'static str> {
 }
 
 /// A property the bundled reflection database does not know yet, resolved from
-/// `api-dump.json` (`roblox_editor_core::api::get()`). Only enums and plain
-/// primitive values are taken from the dump; complex `DataType` / `Class`
-/// properties require a reflection descriptor.
+/// `api-dump.json` (`roblox_editor_core::api::get()`): one that is not saved
+/// (core's newer_api.rs adds the saved ones to the database). Only enums and
+/// plain primitive values are taken from the dump.
 fn dump_prop_desc<'a>(class: &str, name: &'a str) -> Option<(&'a str, DataType<'static>, bool)> {
     let api = roblox_editor_core::api::get()?;
     let (_, member) = api.lookup(class, name)?;
@@ -3536,6 +3574,7 @@ fn dump_prop_desc<'a>(class: &str, name: &'a str) -> Option<(&'a str, DataType<'
         _ => None,
     }
 }
+
 fn validate_prop_changed_signal(lua: &Lua, r: Ref, class: &str, p: &str) -> mlua::Result<String> {
     if security::rule(class, p).is_some_and(|rule| !rule.not_scriptable) {
         security::index_hook(lua, r, p)?;
@@ -4450,6 +4489,9 @@ pub fn take_class_events(lua: &Lua, id: usize) -> mlua::Result<Vec<(bool, Value)
     Ok(out)
 }
 
+/// The signal BasePart:BindToCollisionSummaries connects to.
+pub(crate) const SUMMARY_SIGNAL: &str = "__CollisionSummaries";
+
 /// Whether `r` has a connection or a waiter on `event` (true when the
 /// signal tables are busy: then the fire is made and sorted out later).
 /// The events a part's touches fire (play.rs `fire_touches`, rig.rs
@@ -5154,6 +5196,7 @@ pub(crate) fn typed_write(lua: &Lua, r: Ref, key: &str, atom: i32, val: FastVal<
     if key == "FontSize" || canon == "Disabled" || canon == "Source" || (canon == "Health" && class == "Humanoid")
         || (class == "ScreenGui" && matches!(canon, "IgnoreGuiInset" | "ScreenInsets"))
         || camera_zoom_opposite(class, canon).is_some()
+        || info.no_effect
     {
         return None;
     }
@@ -8833,6 +8876,9 @@ fn newindex_routed(
     }
     if !info.acts {
         crate::lua_bridge::plain_write(lua, class, canon);
+    }
+    if info.no_effect && world(lua)?.d().prop_key(r, info.canon).as_ref() != Some(&v) {
+        no_effect::tell(lua, class, canon, no_effect::Silent::Property);
     }
     // Studio's own setters clamp these (mech::setter_clamp, with addresses).
     if let Variant::Float32(f) = v {
@@ -14015,6 +14061,10 @@ impl Runtime {
                     security::sandbox_check_event(lua, inst.0, &name, "wait")?;
                 }
                 check_remote_listener(lua, inst.0, &name)?;
+                let class = world(lua)?.d().class_of(inst.0);
+                if let Some(class) = class {
+                    no_effect::connected(lua, class.as_str(), &name);
+                }
                 if name == "RenderStepped" {
                     let is_server_rs = world(lua).is_ok_and(|w| {
                         w.side == Side::Server
@@ -14173,6 +14223,10 @@ impl Runtime {
                     security::sandbox_check_event(lua, inst.0, &name, "connect")?;
                 }
                 check_remote_listener(lua, inst.0, &name)?;
+                let class = world(lua)?.d().class_of(inst.0);
+                if let Some(class) = class {
+                    no_effect::connected(lua, class.as_str(), &name);
+                }
                 if name == "RenderStepped" {
                     let is_server_rs = world(lua).is_ok_and(|w| {
                         w.side == Side::Server
@@ -15359,6 +15413,11 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
                         }
                         None => lua.create_thread(f)?,
                     };
+                    // (A pooled thread's last call may have been in the
+                    // Actor's other phase.)
+                    if in_actor_vm(lua) {
+                        actor_vm::set_parallel(lua, &th, actor_vm::parallel(lua))?;
+                    }
                     security::set_thread(&th, ident.unwrap_or(security::GAME));
                     security::set_thread_script_slot(lua, &th, owner.unwrap_or(0));
                     let ptr = th.to_pointer() as usize;
@@ -15536,6 +15595,7 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
         domains::install(lua)?;
         instance_handle::install(lua, &g)?;
         crate::dtmeta::install_all(lua)?;
+        instance_handle::install_wait(lua)?;
         security::seal(lua)?;
 
         // Script environments read the public globals through `shared`
@@ -15905,19 +15965,6 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
     /// cleared. Uses an RAII `Drop` guard so `IN_SIMULATION`, `SIM_RUNNING`,
     /// and `FastPaths` are always restored even on panic/unwind.
     pub fn sim_binds(&self, kind: BindKind, frame: u64) {
-        struct SimBindGuard<'a> {
-            lua: &'a Lua,
-            fast: Option<routes::FastPaths>,
-        }
-        impl Drop for SimBindGuard<'_> {
-            fn drop(&mut self) {
-                IN_SIMULATION.with(|c| c.set(false));
-                SIM_RUNNING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-                if let Some(fast) = self.fast.take() {
-                    fast.on(self.lua);
-                }
-            }
-        }
         if let Some(mut w) = self.world_mut() {
             w.sim.frame = frame;
         }
@@ -15925,18 +15972,18 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
             BindKind::Animation => "anim",
             BindKind::Simulation => "sim",
         };
-        // (Every member write and call takes the full path meanwhile, where
-        // sim_access.rs checks it.)
-        let fast = routes::FastPaths::off(&self.lua);
-        SIM_RUNNING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        IN_SIMULATION.with(|c| c.set(true));
-        let _guard = SimBindGuard { lua: &self.lua, fast };
+        let scope = SimScope::enter(&self.lua);
         let r = domains::services::run_sim_binds(&self.lua, name, frame);
-        drop(_guard);
+        drop(scope);
         if let Err(e) = r {
             if let Some(mut w) = self.world_mut() {
                 w.output.push((Level::Error, describe_error(&e)));
             }
+        }
+        // (The Actors' own after the side's: serial ones, then parallel.)
+        if let Some(mut w) = self.world_mut() {
+            let kind = self.lua.create_string(name).map_or(Value::Nil, Value::String);
+            actor_scheduler::run_binds(&mut w, &[kind, Value::Number(frame as f64)]);
         }
         self.dispatch();
     }
@@ -16052,6 +16099,43 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
                 w.queue_hook(r, after, h, Value::Number(dt));
             }
         }
+    }
+
+    /// A frame's contact summaries, each part's to its subscriptions in one
+    /// call. A part nobody is subscribed to any more is no longer recorded.
+    pub fn fire_collision_summaries(&self, all: &[roblox_editor_physics::solver::summary::ContactSummary]) {
+        let mut parts: Vec<Ref> = Vec::new();
+        for c in all {
+            if !parts.contains(&c.part) {
+                parts.push(c.part);
+            }
+        }
+        for part in parts {
+            let heard = signals(&self.lua).is_ok_and(|s| s.conns.contains_key(&(part, ustr(SUMMARY_SIGNAL))));
+            if !heard {
+                if let Some(mut w) = self.world_mut() {
+                    w.summary_refs.remove(&part);
+                    w.touch_rev += 1;
+                }
+                continue;
+            }
+            let list = all.iter().filter(|c| c.part == part).map(|c| self.collision_summary(c)).collect::<mlua::Result<Vec<_>>>();
+            if let Ok(list) = list.and_then(|l| self.lua.create_sequence_from(l)) {
+                self.fire(part, SUMMARY_SIGNAL, vec![Value::Table(list)]);
+            }
+        }
+    }
+
+    fn collision_summary(&self, c: &roblox_editor_physics::solver::summary::ContactSummary) -> mlua::Result<Table> {
+        let t = self.lua.create_table_with_capacity(0, 7)?;
+        t.raw_set("Time", c.time)?;
+        t.raw_set("Part0", self.inst(c.part))?;
+        t.raw_set("Part1", self.inst(c.other))?;
+        t.raw_set("Point", LVector3(c.point).into_value())?;
+        t.raw_set("Normal", LVector3(c.normal).into_value())?;
+        t.raw_set("RelativeVelocity", LVector3(c.velocity).into_value())?;
+        t.raw_set("Area", c.area as f64)?;
+        Ok(t)
     }
 
     pub fn inst(&self, r: Ref) -> Value {
@@ -18051,7 +18135,7 @@ pub(crate) unsafe fn connect_signal_fast(
             | "AncestryChanged"
             | "DescendantAdded"
             | "DescendantRemoving"
-    ) && (security::is_restricted_event(name) || is_remote_event_signal(name))
+    ) && (security::is_restricted_event(name) || is_remote_event_signal(name) || no_effect::event(name))
     {
         return false;
     }
@@ -20403,94 +20487,36 @@ mod tests {
         assert!(!out.iter().any(|(_, t)| t.contains("BYTECODE RAN")), "{out:?}");
     }
 
-    /// Properties newer than the bundled reflection database resolve their enum
-    /// or primitive type from `api-dump.json` via `dump_prop_desc`, allowing
-    /// typed reads/writes and rejecting wrong-type assignments.
+    /// Members newer than the bundled reflection database (core's
+    /// newer_api.rs) are typed properties of the instance: their published
+    /// defaults, their casts, and kept by Clone.
     #[test]
-    fn dump_only_enum_and_primitive_properties_resolve_from_api_dump() {
-        let api = roblox_editor_core::api::get().expect("bundled api-dump.json");
-        let db = doc::db();
-        let in_db = |class: &str, prop: &str| {
-            db.classes
-                .get(class)
-                .is_some_and(|c| db.superclasses_iter(c).any(|cls| cls.properties.contains_key(prop)))
-        };
-
-        // Find a writable, creatable dump-only Enum property with >= 2 enum items.
-        let mut enum_case: Option<(String, String, String, String)> = None;
-        // Find a writable, creatable dump-only Primitive (bool or float) property.
-        let mut prim_case: Option<(String, String, String)> = None;
-
-        for class_name in &api.class_order {
-            let class = &api.classes[class_name];
-            // (a class a game script cannot make: AnimationPlayer, whose
-            // members 0.750 opened while Instance.new stays RobloxScript)
-            if !class.creatable || security::has_create_restriction(class_name) {
-                continue;
-            }
-            for prop_name in &class.order {
-                let m = &class.members[prop_name];
-                if m.kind != roblox_editor_core::api::Kind::Property || m.read_only || m.security != "None" {
-                    continue;
-                }
-                if in_db(class_name, prop_name) {
-                    continue;
-                }
-                if let Some((cat, ty)) = m.value_type.as_ref() {
-                    if enum_case.is_none() && cat == "Enum" {
-                        if let Some(items) = api.enums.get(ty) {
-                            if let Some((item_name, _)) = items.iter().find(|(_, v)| *v != 0).or_else(|| items.first()) {
-                                enum_case = Some((class_name.clone(), prop_name.clone(), ty.clone(), item_name.clone()));
-                            }
-                        }
-                    }
-                    if prim_case.is_none()
-                        && cat == "Primitive"
-                        && matches!(ty.as_str(), "float" | "double" | "int" | "int64")
-                    {
-                        prim_case = Some((class_name.clone(), prop_name.clone(), ty.clone()));
-                    }
-                }
-                if enum_case.is_some() && prim_case.is_some() {
-                    break;
-                }
-            }
-            if enum_case.is_some() && prim_case.is_some() {
-                break;
-            }
-        }
-
-        let (e_cls, e_prop, e_ty, e_item) = enum_case.expect("expected at least one dump-only enum property");
-        assert!(matches!(prop_desc(&e_cls, &e_prop), Some((_, DataType::Enum(t), false)) if t == e_ty));
-        let out = run(&format!(
-            r#"
-            local inst = Instance.new("{e_cls}")
-            inst.{e_prop} = Enum.{e_ty}.{e_item}
-            assert(typeof(inst.{e_prop}) == "EnumItem", typeof(inst.{e_prop}))
-            assert(inst.{e_prop} == Enum.{e_ty}.{e_item}, tostring(inst.{e_prop}))
-            local ok = pcall(function() inst.{e_prop} = Enum.Material.Grass end)
-            print("enum-ok:" .. tostring(not ok))
-            "#
-        ));
+    fn properties_newer_than_the_database_are_typed_and_cloned() {
+        let out = run(r#"
+            local e = Instance.new("ParticleEmitter2D")
+            assert(e.Rate == 20 and e.EmissionMode == Enum.ParticleEmitter2DEmissionMode.BoundingBox)
+            assert(e.Lifetime == NumberRange.new(5, 10) and e.Color.Keypoints[1].Value == Color3.new(1, 1, 1))
+            local heard = 0
+            e:GetPropertyChangedSignal("AlphaErosion"):Connect(function() heard += 1 end)
+            e.AlphaErosion = NumberSequence.new(0, 1)
+            e.WarpRotation = NumberRange.new(-5, 5)
+            e.DetailContent = Content.fromUri("rbxassetid://1")
+            e.EmissionMode = Enum.ParticleEmitter2DEmissionMode.Point
+            e.EmissionOffset = Vector2.new(3, 4)
+            assert(not pcall(function() e.EmissionMode = Enum.Material.Grass end))
+            assert(not pcall(function() e.AlphaErosion = "text" end))
+            -- (text that is no number writes 0, as in Roblox: REE
+            -- tools/parity/expected/coercion.txt "five" -> 0)
+            e.Rate = "not a number"
+            local c = e:Clone()
+            assert(c.Rate == 0 and c.AlphaErosion == NumberSequence.new(0, 1) and c.WarpRotation == NumberRange.new(-5, 5))
+            assert(c.DetailContent.Uri == "rbxassetid://1" and c.EmissionOffset == Vector2.new(3, 4))
+            assert(c.EmissionMode == Enum.ParticleEmitter2DEmissionMode.Point)
+            task.wait()
+            print("newer-ok:" .. heard)
+        "#);
         let text = out.iter().map(|(_, s)| s.as_str()).collect::<Vec<_>>().join("\n");
-        assert!(text.contains("enum-ok:true"), "{e_cls}.{e_prop}: {text}");
-
-        let (p_cls, p_prop, p_ty) = prim_case.expect("expected at least one dump-only primitive property");
-        assert!(matches!(prop_desc(&p_cls, &p_prop), Some((_, DataType::Value(_), false))));
-        let good_val = if matches!(p_ty.as_str(), "int" | "int64") { "7" } else { "0.5" };
-        // (text that is no number writes 0, as in Roblox: REE
-        // tools/parity/expected/coercion.txt "five" -> 0)
-        let out = run(&format!(
-            r#"
-            local inst = Instance.new("{p_cls}")
-            inst.{p_prop} = {good_val}
-            assert(inst.{p_prop} == {good_val}, tostring(inst.{p_prop}))
-            local ok = pcall(function() inst.{p_prop} = "not a number" end)
-            print("prim-ok:" .. tostring(ok and inst.{p_prop} == 0))
-            "#
-        ));
-        let text = out.iter().map(|(_, s)| s.as_str()).collect::<Vec<_>>().join("\n");
-        assert!(text.contains("prim-ok:true"), "{p_cls}.{p_prop}: {text}");
+        assert!(text.contains("newer-ok:1"), "{text}");
     }
 
     #[test]

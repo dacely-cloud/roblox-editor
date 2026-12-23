@@ -21,8 +21,9 @@
 //!   (y ≥ 0), RelativeWindVelocity = GlobalWind·min((y/5)^0.20735, 3) − the
 //!   part's velocity (world space; zero below y = 0), fitted to Studio's
 //!   readings at 0…2000 studs.
-//! - FluidForceSensor: Force / Torque / CenterOfPressure are zero while
-//!   Workspace.FluidForces isn't Experimental (Studio's default);
+//! - FluidForceSensor: Force / Torque / CenterOfPressure are the whole
+//!   assembly's (Roblox docs), zero while Workspace.FluidForces isn't
+//!   Experimental (Studio's default);
 //!   EvaluateAsync applies the pressure model fitted to Studio (each face
 //!   moving into the air pushed back by 1.2·ρ·(v·n)²·area).
 //!   BuoyancyForce / BuoyancyTorque aren't members in this Studio build.
@@ -324,15 +325,8 @@ fn read_sensor(lua: &Lua, r: Ref, class: &str) -> mlua::Result<Vec<(String, Sens
         }
         "FluidForceSensor" => {
             let on = d.workspace().and_then(|ws| roblox_editor_render::scene::enum_u32(d.prop(ws, "FluidForces"))) == Some(1);
-            let (f, t, c) = match (on, part) {
-                (true, Some(p)) => {
-                    let x = xf(d, p, "CFrame").unwrap_or(Xform { pos, rot: Mat3::IDENTITY });
-                    let wv = roblox_editor_physics::physics::live::with_stats(d.id, |s| s.spin.get(&p).map(|s| s.0))
-                        .flatten()
-                        .unwrap_or(Vec3::ZERO);
-                    let wind = d.workspace().and_then(|ws| v3p(d, ws, "GlobalWind")).unwrap_or(Vec3::ZERO);
-                    fluid(d, p, &x, vel - wind * wind_scale(x.pos.y), wv)
-                }
+            let (f, t, c) = match part {
+                Some(p) if on => assembly_fluid(&w, d, p),
                 _ => (Vec3::ZERO, Vec3::ZERO, Vec3::ZERO),
             };
             vec![
@@ -383,6 +377,29 @@ fn read_sensor(lua: &Lua, r: Ref, class: &str) -> mlua::Result<Vec<(String, Sens
         }
         _ => Vec::new(),
     })
+}
+
+/// The force and the torque about its centre of mass that the air puts on
+/// `part`'s assembly now, and the centre of pressure from that centre
+/// (physics.rs `apply_aerodynamics`, before its stability clamp).
+fn assembly_fluid(w: &World, d: &Document, part: Ref) -> (Vec3, Vec3, Vec3) {
+    let wind = d.workspace().and_then(|ws| v3p(d, ws, "GlobalWind")).unwrap_or(Vec3::ZERO);
+    let (_, com, _) = super::part::assembly_mass(d, part);
+    let spin = roblox_editor_physics::physics::live::with_stats(d.id, |s| s.spin.get(&part).map(|s| s.0)).flatten().unwrap_or(Vec3::ZERO);
+    let moving = w.velocities.get(&part).copied().unwrap_or(Vec3::ZERO);
+    let (mut force, mut torque) = (Vec3::ZERO, Vec3::ZERO);
+    for p in super::part::with_graph(d, |g| g.assembly(part)) {
+        let Some(x) = xf(d, p, "CFrame") else { continue };
+        if matches!(d.prop(p, "EnableFluidForces"), Some(Variant::Bool(false))) {
+            continue;
+        }
+        let v = moving + spin.cross(x.pos - com);
+        let (f, t, _) = fluid(d, p, &x, v - wind * wind_scale(x.pos.y), spin);
+        force += f;
+        torque += t + (x.pos - com).cross(f);
+    }
+    let len = force.length_squared();
+    (force, torque, if len > 1e-12 { force.cross(torque) / len } else { Vec3::ZERO })
 }
 
 /// The pressure model fitted to Studio's FluidForceSensor:EvaluateAsync.
@@ -746,5 +763,61 @@ print("ladder-pass")
         rt.step(1.0 / 60.0);
         let out = rt.leave().output;
         assert!(out.iter().any(|(l, t)| *l != Level::Error && t.contains("ladder-pass")), "{out:?}");
+    }
+
+    /// FluidForceSensor reads its whole assembly: what the air does to every
+    /// part of it, turned about the assembly's centre of mass.
+    #[test]
+    fn a_fluid_sensor_reads_its_whole_assembly() {
+        use crate::runtime::{RunMode, Runtime, World};
+        // (FluidForces is NotScriptable: the place sets it)
+        for on in [false, true] {
+            let mut d = Document::new_place();
+            let ws = d.workspace().unwrap();
+            d.set_prop_live(ws, "FluidForces".into(), rbx_dom_weak::types::Variant::Enum(rbx_dom_weak::types::Enum::from_u32(u32::from(on))));
+            let sss = d.find_child(d.dom.root_ref(), "ServerScriptService").unwrap();
+            let s = d.dom.insert(
+                sss,
+                InstanceBuilder::new("Script").with_property(
+                    "Source",
+                    r#"
+workspace.GlobalWind = Vector3.new(50, 0, 0)
+local function part(x, z)
+    local p = Instance.new("Part")
+    p.Size, p.Position = Vector3.one * 4, Vector3.new(x, 50, z)
+    p.Parent = workspace
+    return p
+end
+local function sensor(p)
+    local s = Instance.new("FluidForceSensor")
+    s.Parent = p
+    return s
+end
+local alone, a, b = part(100, 0), part(0, 0), part(0, 20)
+local w = Instance.new("WeldConstraint")
+w.Part0, w.Part1, w.Parent = a, b, a
+local one, both = sensor(alone), sensor(a)
+local f = one.Force
+if f == Vector3.zero then assert(both.Force == f and both.Torque == f, "off") print("fluid-off") return end
+assert(f.X > 1, "wind")
+assert(both.Force:FuzzyEq(f * 2, 1e-3), "force")
+assert(both.Torque.Magnitude < f.X * 1e-2 and both.CenterOfPressure.Magnitude < 1e-2, "even")
+b.EnableFluidForces = false
+assert(both.Force:FuzzyEq(f, 1e-3), "one part")
+assert(both.Torque:FuzzyEq(Vector3.new(0, -10 * f.X, 0), 1e-3), "torque")
+assert(both.CenterOfPressure:FuzzyEq(Vector3.new(0, 0, -10), 1e-3), "centre")
+print("fluid-pass")
+"#
+                    .to_string(),
+                ),
+            );
+            let rt = Runtime::new().unwrap();
+            rt.enter(World::new(d, RunMode::Run));
+            rt.bind_globals().unwrap();
+            rt.run_script(s);
+            rt.step(1.0 / 60.0);
+            let out = rt.leave().output;
+            assert!(out.iter().any(|(l, t)| *l != Level::Error && t.contains(if on { "fluid-pass" } else { "fluid-off" })), "{out:?}");
+        }
     }
 }

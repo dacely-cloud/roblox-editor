@@ -15,12 +15,18 @@ itself reach (names containing Plugin or Studio, and the editor services
 below).
 
     python3 tools/gen_stubs.py            # rewrites crates/roblox-editor-core/src/api_stubs.rs
+    python3 tools/gen_stubs.py Full-API-Dump.json
+        # first rewrites tools/api-defaults.json from the "Default" values
+        # of the Client Tracker's dump (its branch "roblox")
 """
 import json
 import os
+import re
+import sys
 
 APP = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DUMP = os.path.join(APP, "api-dump.json")
+DEFAULTS = os.path.join(APP, "tools", "api-defaults.json")
 OUT = os.path.join(APP, "crates", "roblox-editor-core", "src", "api_stubs.rs")
 
 EDITOR_ONLY = {
@@ -87,35 +93,79 @@ def reachable_class(name):
 # What game scripts (None) and CoreScripts (LocalUser, RobloxScript) reach.
 SCRIPT_SECURITY = {"None", "LocalUserSecurity", "RobloxScriptSecurity"}
 
-# Stubbed properties whose default is not the typed empty value: the Client
-# Tracker's Full-API-Dump.json 0.750.0.7502041 "Default" (true, true, "1, 1,
-# 1", true, "Heavy"; "0 1 0 1 1 0" for the ParticleEmitter sequences), and
-# the Detail & Warp textures a new ParticleEmitter reads (REE
-# particle_detail_warp, Studio 0.749 with its beta; the dump has no value).
+# The defaults the Client Tracker's dump cannot say or does not have: the
+# Detail & Warp textures a new ParticleEmitter reads (REE
+# particle_detail_warp, Studio 0.749 with its beta; the 2D emitter's: the same
+# is an estimate).
+DETAIL = 'Content.fromUri("rbxassetid://122825750317644")'
+WARP = 'Content.fromUri("rbxassetid://109051681185542")'
 KNOWN_DEFAULTS = {
-    # Roblox's class reference (ControllerPartSensor)
-    ("ControllerPartSensor", "LadderSearchHeight"): "6",
-    ("ControllerPartSensor", "LadderSearchOffset"): "5",
-    ("AvatarAccessoryRules", "EnableSpawnEffects"): "true",
-    ("ForceField", "Visible"): "true",
-    ("UIBlur", "Color"): "Color3.new(1, 1, 1)",
-    ("UIBlur", "Enabled"): "true",
-    ("UIBlur", "Strength"): "Enum.UIBlurStrength.Heavy",
-    ("ParticleEmitter", "BaseWarpStrength"): "NumberSequence.new(1)",
-    ("ParticleEmitter", "DetailSize"): "NumberSequence.new(1)",
-    ("ParticleEmitter", "DetailWarpStrength"): "NumberSequence.new(1)",
-    ("ParticleEmitter", "WarpSize"): "NumberSequence.new(1)",
-    ("ParticleEmitter", "DetailContent"): 'Content.fromUri("rbxassetid://122825750317644")',
-    ("ParticleEmitter", "WarpContent"): 'Content.fromUri("rbxassetid://109051681185542")',
-    # Full-API-Dump.json 0.751.0.7511587 "Default": a white ColorSequence,
-    # true and 1 (Type and TileMode default to their first items already).
-    ("UIGradient", "Color"): "ColorSequence.new(Color3.new(1, 1, 1))",
-    ("UIGradient", "Enabled"): "true",
-    ("UIGradient", "Scale"): "1",
+    "ParticleEmitter.DetailContent": DETAIL,
+    "ParticleEmitter.WarpContent": WARP,
+    "ParticleEmitter2D.DetailContent": DETAIL,
+    "ParticleEmitter2D.WarpContent": WARP,
 }
 
 
+def sequence(name, numbers, size, value):
+    """NumberSequence / ColorSequence of keypoints of `size` numbers, the
+    time first and the envelope last."""
+    keys = [numbers[i:i + size] for i in range(0, len(numbers), size)]
+    if all(k[1:] == keys[0][1:] and k[-1] == "0" for k in keys):
+        return f"{name}.new({value(keys[0][1:-1])})"
+    tail = (lambda k: f", {k[-1]}") if name == "NumberSequence" else (lambda k: "")
+    points = ", ".join(f"{name}Keypoint.new({k[0]}, {value(k[1:-1])}{tail(k)})" for k in keys)
+    return f"{name}.new({{ {points} }})"
+
+
+def published(value_type, text):
+    """The Luau expression of a "Default" of the Client Tracker's dump; None
+    for the types it is not needed for and what it could not read."""
+    cat, name = value_type["Category"], value_type["Name"]
+    if text.startswith("__api_dump"):
+        return None
+    if cat == "Enum":
+        return f"Enum.{name}.{text}"
+    if name == "string":
+        return json.dumps(text, ensure_ascii=False) if text.isprintable() else None
+    if name == "bool":
+        return text
+    if name == "CFrame" and text == "0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1":
+        return None
+    n = [{"inf": "math.huge", "-inf": "-math.huge"}.get(x.lower(), x) for x in re.split(r"[\s,{}]+", text) if x]
+    if name in ("int", "int64", "float", "double"):
+        return n[0]
+    if name == "NumberSequence":
+        return sequence(name, n, 3, lambda k: k[0])
+    if name == "ColorSequence":
+        return sequence(name, n, 5, lambda k: f"Color3.new({', '.join(k)})")
+    if name in ("NumberRange", "Vector2", "Vector3", "Color3", "CFrame", "UDim", "UDim2"):
+        return f"{name}.new({', '.join(n)})"
+    return None
+
+
+def read_defaults(path):
+    """Rewrites DEFAULTS: every writable property whose published default is
+    not its type's empty value."""
+    dump = json.load(open(path))
+    enums = first_items(dump)
+    out = {}
+    for c in dump["Classes"]:
+        for m in c["Members"]:
+            if m["MemberType"] != "Property" or "Default" not in m or "ReadOnly" in (m.get("Tags") or []):
+                continue
+            d = published(m["ValueType"], m["Default"])
+            if d is None or re.fullmatch(r"\w+\.new\((-?0(, )?)*\)", d) or d == default(m["ValueType"], enums):
+                continue
+            out[f"{c['Name']}.{m['Name']}"] = d
+    json.dump(out, open(DEFAULTS, "w"), indent=0, sort_keys=True, ensure_ascii=False)
+    print(f"wrote {DEFAULTS}: {len(out)} defaults")
+
+
 def main():
+    if len(sys.argv) > 1:
+        read_defaults(sys.argv[1])
+    known = {**json.load(open(DEFAULTS)), **KNOWN_DEFAULTS}
     dump = json.load(open(DUMP))
     enums = first_items(dump)
     rows = []
@@ -132,7 +182,7 @@ def main():
                 if sec["Read"] not in SCRIPT_SECURITY:
                     continue
                 read_only = "ReadOnly" in tags or sec["Write"] not in SCRIPT_SECURITY
-                d = KNOWN_DEFAULTS.get((c["Name"], m["Name"])) or default(m["ValueType"], enums)
+                d = known.get(f"{c['Name']}.{m['Name']}") or default(m["ValueType"], enums)
             elif kind in ("Function", "Event", "Callback"):
                 if sec not in SCRIPT_SECURITY:
                     continue

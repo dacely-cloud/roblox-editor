@@ -499,6 +499,8 @@ pub const METHODS: &[(&str, &str)] = &[
     ("DetectDlic", "LinkingService"),
     ("BindToSimulation", "RunService"),
     ("BindToAnimation", "RunService"),
+    ("BindToSimulationParallel", "RunService"),
+    ("BindToAnimationParallel", "RunService"),
     ("GetPredictionStatus", "RunService"),
     ("IsResimulating", "RunService"),
     ("SetPredictionMode", "RunService"),
@@ -627,6 +629,8 @@ pub const LUA_METHODS: &[(&str, &str)] = &[
     ("GetPlayerSegmentsAsync", "AnalyticsService"),
     ("SerializeInstancesAsync", "SerializationService"),
     ("DeserializeInstancesAsync", "SerializationService"),
+    ("SerializeValue", "SerializationService"),
+    ("DeserializeValue", "SerializationService"),
     ("GetAsync", "HttpService"),
     ("PostAsync", "HttpService"),
     ("RequestAsync", "HttpService"),
@@ -1251,7 +1255,7 @@ fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: 
         }
 
         // ---------------------------------------------------- RunService
-        ("RunService", "BindToSimulation" | "BindToAnimation") => lcall(lua, name, args.clone()),
+        ("RunService", "BindToSimulation" | "BindToAnimation" | "BindToSimulationParallel" | "BindToAnimationParallel") => lcall(lua, name, args.clone()),
         ("RunService", "GetPredictionStatus") => {
             // The server is authoritative over all of its instances; a
             // client predicts under Server Authority only (prediction.rs).
@@ -2732,7 +2736,7 @@ const HIDDEN_SERVICES: &[&str] = &[
     "RobloxServerStorage", "RolloutValidationService", "RomarkRbxAnalyticsService", "RomarkService", "RtMessagingService",
     "RuntimeContentService", "RuntimeScriptService", "SafetyService", "ScriptChangeService", "ScriptCloneWatcher",
     "ScriptCloneWatcherHelper", "ScriptCommitService", "ScriptDebuggerService", "ScriptEditorService", "ScriptRegistrationService",
-    "ScriptScannerService", "SerializationService", "SessionService", "SlimAnimationReplicationService", "SlimDebugSettings",
+    "ScriptScannerService", "SessionService", "SlimAnimationReplicationService", "SlimDebugSettings",
     "SlimReplicationService", "SlimService", "SmoothVoxelsUpgraderService", "SolidModelContentProvider", "SoundShimService",
     "SpawnerService", "StartPageService", "StopWatchReporter", "StudioAssetService", "StudioCameraService", "StudioCaptureService",
     "StudioData", "StudioDeviceEmulatorService", "StudioDeviceSimulatorService", "StudioPublishService",
@@ -4389,6 +4393,14 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             Ok(())
         })?,
     )?;
+    rs.set("in_actor", lua.create_function(|lua, ()| Ok(world(lua)?.vm.is_some()))?)?;
+    rs.set(
+        "sim_scope",
+        lua.create_function(|lua, (f, args): (mlua::Function, MultiValue)| {
+            let _scope = crate::runtime::SimScope::enter(lua);
+            f.call::<()>(args)
+        })?,
+    )?;
     rs.set(
         "mark_collections",
         lua.create_function(|lua, on: bool| {
@@ -4534,7 +4546,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         .call::<()>((start, poll, internal_start))?;
     let ser = lua.create_function(serialize)?;
     let deser = lua.create_function(deserialize)?;
-    lua.load(SER_LUA).set_name("=roblox_editor.services.serialization").call::<()>((ser, deser))?;
+    lua.load(SER_LUA).set_name("=roblox_editor.services.serialization").call::<()>((ser, deser, lua.create_function(serialize_value)?, lua.create_function(deserialize_value)?))?;
     hydrate_persisted_ugs(lua)?;
     Ok(())
 }
@@ -4973,6 +4985,14 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
     // before this frame's PostSimulation. (Under fixed simulation Play runs
     // them per simulation frame instead: Runtime::sim_binds.)
     let fixed = world(lua).is_ok_and(|w| w.sim.fixed);
+    if !fixed && world(lua).is_ok_and(|w| w.has_actors) {
+        let mut w = world(lua)?;
+        let post_sim = roblox_editor_core::ukey!("PostSimulation");
+        let step = w.now.iter().map(|e| (e.1, &e.2)).chain(w.events.iter().map(|e| (e.1, &e.2))).find(|e| e.0 == post_sim).and_then(|e| e.1.first().cloned());
+        if let Some(dt) = step {
+            crate::runtime::actor_scheduler::run_binds(&mut w, &[dt]);
+        }
+    }
     if hooked && !fixed {
         let mut w = world(lua)?;
         let rs = w.doc.as_ref().and_then(|d| d.find_child(d.dom.root_ref(), "RunService"));
@@ -5303,8 +5323,33 @@ fn deserialize(lua: &Lua, v: Value) -> mlua::Result<Table> {
     Ok(t)
 }
 
+/// Only the binary format can be asked for (the other names are Studio's).
+fn binary_format(format: &Value) -> mlua::Result<()> {
+    let binary = match format {
+        Value::Nil => true,
+        Value::Integer(n) => *n == 0,
+        Value::Number(n) => *n == 0.0,
+        Value::String(s) => s.as_bytes() == b"Binary",
+        v => match opt_ud::<LEnumItem>(v) {
+            Some(e) if e.enum_type == "SerializationFormat" => e.name == "Binary",
+            _ => return Err(rt_err("Unable to cast value to Enum.SerializationFormat")),
+        },
+    };
+    if binary { Ok(()) } else { Err(rt_err("Only Enum.SerializationFormat.Binary is supported")) }
+}
+
+fn serialize_value(lua: &Lua, (value, format): (Value, Value)) -> mlua::Result<mlua::Buffer> {
+    binary_format(&format)?;
+    lua.create_buffer(crate::runtime::value_codec::encode(lua, &value)?)
+}
+
+fn deserialize_value(lua: &Lua, (buffer, format): (mlua::Buffer, Value)) -> mlua::Result<Value> {
+    binary_format(&format)?;
+    crate::runtime::value_codec::decode(lua, &buffer.to_vec())
+}
+
 const SER_LUA: &str = r#"
-local ser, deser = ...
+local ser, deser, ser_value, deser_value = ...
 local M = __rs_lua_methods
 local function clean(e) return (string.gsub(string.gsub(tostring(e), "^runtime error: ", ""), "\n.*$", "")) end
 local function call(f, ...)
@@ -5323,6 +5368,11 @@ M.DeserializeInstancesAsync = function(self, b)
 	local r = call(deser, b)
 	task.wait()
 	return r
+end
+M.SerializeValue = function(self, value, format) return call(ser_value, value, format) end
+M.DeserializeValue = function(self, b, format)
+	if typeof(b) ~= "buffer" then error("Argument 1 missing or nil", 0) end
+	return call(deser_value, b, format)
 end
 "#;
 

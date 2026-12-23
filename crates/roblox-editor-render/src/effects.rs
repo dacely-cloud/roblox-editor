@@ -27,7 +27,7 @@ use roblox_editor_core::doc::{self, Document};
 use roblox_editor_core::math::Xform;
 use roblox_editor_core::mech;
 use crate::scene::{content_string, enum_u32, f32_of, vec3_of, xform_of};
-use crate::world_gui::{FxFrame, FxLook, FxParticle, FxVertex};
+use crate::world_gui::{FxFrame, FxLayer, FxLook, FxParticle, FxVertex};
 
 #[path = "effects_constraints.rs"]
 mod constraints;
@@ -465,6 +465,22 @@ impl Seq {
         }
         v(k.len() - 1)
     }
+
+    /// The area under `at` from 0 to `t`.
+    fn area(&self, t: f32, r: f32) -> f32 {
+        let (mut from, mut value, mut sum) = (0.0f32, self.at(0.0, r), 0.0f32);
+        for k in &self.0 {
+            let to = k.0.clamp(from, t.max(from));
+            let next = self.at(to, r);
+            sum += (to - from) * (value + next) * 0.5;
+            (from, value) = (to, next);
+        }
+        sum + (t - from).max(0.0) * value
+    }
+
+    fn is_zero(&self) -> bool {
+        self.0.iter().all(|k| k.1 == 0.0 && k.2 == 0.0)
+    }
 }
 
 /// A ColorSequence (time, rgb 0..1).
@@ -810,6 +826,111 @@ struct EmitterCfg {
     spawn_box: Option<Vec3>,
     /// Local position offset relative to the host transform.
     local_offset: Vec3,
+    layers: Option<Box<Layers>>,
+}
+
+/// A ParticleEmitter's Detail or Warp texture (t/5016333, a Studio beta).
+/// It turns as the particle's Rotation and RotSpeed do; that its Size is
+/// measured in particles and that it scrolls along the particle's own axes
+/// are estimates.
+#[derive(Clone)]
+struct LayerCfg {
+    texture: String,
+    size: Seq,
+    squash: Seq,
+    scroll: [Seq; 2],
+    rotation: (f32, f32),
+    rot_speed: (f32, f32),
+}
+
+impl LayerCfg {
+    /// None when it is off or has no texture. `default` is what a new
+    /// emitter's Content reads.
+    fn read(d: &Document, r: Ref, name: &str, default: &str) -> Option<LayerCfg> {
+        let prop = |k: &str| d.prop(r, &format!("{name}{k}"));
+        if !flag(d, r, &format!("{name}Enabled"), false) {
+            return None;
+        }
+        let content = prop("Content");
+        Some(LayerCfg {
+            texture: if content.is_none() { default.to_owned() } else { content_string(content)? },
+            size: Seq::read(prop("Size"), 1.0),
+            squash: Seq::read(prop("Squash"), 0.0),
+            scroll: [Seq::read(prop("ScrollSpeedX"), 0.0), Seq::read(prop("ScrollSpeedY"), 0.0)],
+            rotation: range(prop("Rotation"), 0.0),
+            rot_speed: range(prop("RotSpeed"), 0.0),
+        })
+    }
+
+    /// From a place on the particle's quad to one in the texture: two rows
+    /// and an offset. `draw` gives the particle's own numbers (0..1).
+    fn map(&self, age: f32, life: f32, t: f32, draw: impl Fn(u32) -> f32) -> ([f32; 4], [f32; 2]) {
+        let sym = |k: u32| draw(k) * 2.0 - 1.0;
+        let between = |(a, b): (f32, f32), k: u32| a + (b - a) * draw(k);
+        let (sin, cos) = (between(self.rotation, 0) - between(self.rot_speed, 1) * age).to_radians().sin_cos();
+        let size = self.size.at(t, sym(2));
+        let (sa, sb) = squash_axes(self.squash.at(t, sym(3)));
+        let (w, h) = ((size * sa).max(1e-3), (size * sb).max(1e-3));
+        let m = [cos / w, -sin / w, sin / h, cos / h];
+        let x = 0.5 + self.scroll[0].area(t, sym(4)) * life;
+        let y = 0.5 + self.scroll[1].area(t, sym(5)) * life;
+        // (the texture repeats)
+        let offset = [0.5 - m[0] * x - m[1] * y, 0.5 - m[2] * x - m[3] * y].map(|v| v - v.floor());
+        (m, offset)
+    }
+}
+
+/// How far a particle is stretched along x and y by Squash.
+fn squash_axes(s: f32) -> (f32, f32) {
+    if s <= 0.0 { (1.0 - s, 1.0 / (1.0 - s)) } else { (1.0 / (1.0 + s), 1.0 + s) }
+}
+
+/// A ParticleEmitter's AlphaErosion, Detail and Warp.
+#[derive(Clone)]
+struct Layers {
+    erosion: Seq,
+    /// The detail, then the warp.
+    maps: [Option<LayerCfg>; 2],
+    /// BaseWarpStrength and DetailWarpStrength.
+    strength: [Seq; 2],
+}
+
+impl Layers {
+    /// None for an emitter that uses none of them.
+    fn read(d: &Document, r: Ref) -> Option<Box<Layers>> {
+        let erosion = Seq::read(d.prop(r, "AlphaErosion"), 0.0);
+        let maps = [
+            LayerCfg::read(d, r, "Detail", "rbxassetid://122825750317644"),
+            LayerCfg::read(d, r, "Warp", "rbxassetid://109051681185542"),
+        ];
+        if erosion.is_zero() && maps.iter().all(Option::is_none) {
+            return None;
+        }
+        let strength = ["BaseWarpStrength", "DetailWarpStrength"].map(|k| Seq::read(d.prop(r, k), 1.0));
+        Some(Box::new(Layers { erosion, maps, strength }))
+    }
+
+    /// Particle `p`'s, with the textures that are there (`has`).
+    fn of(&self, p: &Particle, t: f32, has: [bool; 2]) -> FxLayer {
+        let draw = |k: u32| particle_rank(p.seed ^ (k + 1).wrapping_mul(0x9E37_79B9));
+        let map = |i: usize| match &self.maps[i] {
+            Some(l) if has[i] => l.map(p.age, p.life, t, |k| draw(8 * i as u32 + k)),
+            _ => Default::default(),
+        };
+        let ((detail, d), (warp, w)) = (map(0), map(1));
+        let strength = |i: usize| if has[1] { self.strength[i].at(t, draw(16 + i as u32) * 2.0 - 1.0) } else { 0.0 };
+        FxLayer {
+            detail,
+            warp,
+            offset: [d[0], d[1], w[0], w[1]],
+            amount: [
+                strength(0),
+                strength(1),
+                self.erosion.at(t, draw(18) * 2.0 - 1.0).clamp(0.0, 1.0),
+                f32::from(u8::from(has[0])),
+            ],
+        }
+    }
 }
 
 fn emitter_cfg(d: &Document, r: Ref) -> EmitterCfg {
@@ -871,6 +992,7 @@ fn emitter_cfg(d: &Document, r: Ref) -> EmitterCfg {
         soft: true,
         spawn_box: None,
         local_offset: Vec3::ZERO,
+        layers: Layers::read(d, r),
     }
 }
 
@@ -1431,6 +1553,7 @@ fn forcefield_cfgs(d: &Document, r: Ref) -> [EmitterCfg; 3] {
         soft: false,
         spawn_box: Some(Vec3::ZERO),
         local_offset: Vec3::ZERO,
+        layers: None,
     };
 
     // Layer 0: Swirling horizontal vortex discs rising from the lower body.
@@ -2115,6 +2238,7 @@ fn xorshift32(mut v: u32) -> u32 {
 enum Geom {
     Strip(Vec<FxVertex>, Vec<u32>),
     Particles(Vec<FxParticle>),
+    Layered(Vec<FxParticle>, Vec<FxLayer>, [Option<TextureId>; 2]),
     Sparkles(Vec<FxParticle>),
     CurveAdd(Vec<FxParticle>),
     CurveCrazy(Vec<FxParticle>),
@@ -2304,7 +2428,7 @@ fn particles_prepare(
             continue;
         }
         let s = c.squash.at(t, p.env[2]);
-        let (sa, sb) = if s <= 0.0 { (1.0 - s, 1.0 / (1.0 - s)) } else { (1.0 / (1.0 + s), 1.0 + s) };
+        let (sa, sb) = squash_axes(s);
         let (sin, cos) = p.rot.to_radians().sin_cos();
 
         // Frustum cull + exact clamped screen-area estimation in NDC [-1, 1]^2.
@@ -2395,6 +2519,7 @@ fn particles_build(
     xf: &Xform,
     view: &View,
     tex: (TextureId, bool),
+    maps: [Option<TextureId>; 2],
     cands: &mut [ParticleCand],
     lo: Vec3,
     hi: Vec3,
@@ -2465,6 +2590,7 @@ fn particles_build(
     };
     let glass = view.glass_ids(xf.pos, radius + (xf.pos - centre).length(), host);
     let mut out = Vec::with_capacity(slice.len().min(*budget));
+    let mut layers = Vec::with_capacity(if c.layers.is_some() { out.capacity() } else { 0 });
     for cand in slice.iter() {
         if *budget == 0 {
             break;
@@ -2634,6 +2760,9 @@ fn particles_build(
             check,
             glass,
         });
+        if let Some(l) = &c.layers {
+            layers.push(l.of(p, t, maps.map(|m| m.is_some())));
+        }
         *budget -= 1;
     }
     if out.is_empty() {
@@ -2644,6 +2773,7 @@ fn particles_build(
         ParticleShader::CurveAdd | ParticleShader::CurveAddOne => Geom::CurveAdd(out),
         ParticleShader::CurveGlow => Geom::CurveCrazy(out),
         ParticleShader::CurveModulate => Geom::CurveModulate(out),
+        ParticleShader::Custom if !layers.is_empty() => Geom::Layered(out, layers, maps),
         ParticleShader::Custom => Geom::Particles(out),
     };
     // Studio 0.750: sort the emitter by its world origin,
@@ -2663,7 +2793,7 @@ fn particles_draw(
 ) -> Option<Draw> {
     let mut cands = Vec::new();
     let prep = particles_prepare(c, st, xf, view, &mut cands)?;
-    particles_build(c, st, xf, view, tex, &mut cands[prep.start..prep.end], prep.lo, prep.hi, f32::INFINITY, budget)
+    particles_build(c, st, xf, view, tex, [None; 2], &mut cands[prep.start..prep.end], prep.lo, prep.hi, f32::INFINITY, budget)
 }
 
 /// A strip of (point, side half-vector, t along, u) rows as triangles;
@@ -3769,6 +3899,7 @@ impl Effects {
             order: usize,
             xf: Xform,
             tex: (TextureId, bool),
+            maps: [Option<TextureId>; 2],
             prep: PreparedEmitter,
         }
 
@@ -3789,7 +3920,11 @@ impl Effects {
                     let Some(tex) = texture_id(&c.texture, &mut texture) else { continue };
                     if let Some(prep) = particles_prepare(c, st, &xf, &view, &mut self.cands) {
                         total_area += prep.area_sum;
+                        let maps = c.layers.as_ref().map_or([None; 2], |l| {
+                            [0, 1].map(|i| l.maps[i].as_ref().and_then(|m| texture(&m.texture)))
+                        });
                         batches.push(PreparedBatch {
+                            maps,
                             kind: BatchKind::Emitter(r),
                             source: r,
                             order: index * 4,
@@ -3816,6 +3951,7 @@ impl Effects {
                         if let Some(prep) = particles_prepare(c, st, &xf, &view, &mut self.cands) {
                             total_area += prep.area_sum;
                             batches.push(PreparedBatch {
+                                maps: [None; 2],
                                 kind: BatchKind::Pair(r, sub),
                                 source: r,
                                 order: index * 4 + sub,
@@ -3838,6 +3974,7 @@ impl Effects {
                         if let Some(prep) = particles_prepare(c, st, &layer_xf, &view, &mut self.cands) {
                             total_area += prep.area_sum;
                             batches.push(PreparedBatch {
+                                maps: [None; 2],
                                 kind: BatchKind::ForceField(r, sub),
                                 source: r,
                                 order: index * 4 + sub,
@@ -3865,6 +4002,7 @@ impl Effects {
                     if let Some(prep) = particles_prepare(c, st, xf, &view, &mut self.cands) {
                         total_area += prep.area_sum;
                         batches.push(PreparedBatch {
+                            maps: [None; 2],
                             kind: BatchKind::Explosion(r, sub),
                             source: r,
                             order: base_order + b_idx * 5 + sub,
@@ -3916,6 +4054,7 @@ impl Effects {
                 &batch.xf,
                 &view,
                 batch.tex,
+                batch.maps,
                 slice,
                 batch.prep.lo,
                 batch.prep.hi,
@@ -3967,6 +4106,7 @@ impl Effects {
             match dr.geom {
                 Geom::Strip(v, i) => out.push_strip(dr.texture, dr.wrap, &v, &i),
                 Geom::Particles(p) => out.push_particles(dr.texture, &p),
+                Geom::Layered(p, layers, maps) => out.push_layered(dr.texture, maps, &p, &layers),
                 Geom::Sparkles(p) => out.push_sparkles(dr.texture, &p),
                 Geom::CurveAdd(p) => out.push_curve_add(dr.texture, &p),
                 Geom::CurveCrazy(p) => out.push_curve_crazy(dr.texture, &p),
@@ -3998,6 +4138,55 @@ impl Effects {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn particle_layers_scroll_by_the_area_under_their_speed() {
+        // 0 to 2 over the first half, then 2: 0.5 + 1 at the end.
+        let s = Seq(vec![(0.0, 0.0, 0.0), (0.5, 2.0, 0.0), (1.0, 2.0, 0.0)]);
+        assert!((s.area(0.25, 0.0) - 0.125).abs() < 1e-5, "{}", s.area(0.25, 0.0));
+        assert!((s.area(1.0, 0.0) - 1.5).abs() < 1e-5, "{}", s.area(1.0, 0.0));
+        let layer = |scroll: f32| LayerCfg {
+            texture: String::new(),
+            size: Seq(vec![(0.0, 2.0, 0.0)]),
+            squash: Seq(vec![(0.0, 0.0, 0.0)]),
+            scroll: [Seq(vec![(0.0, 0.0, 0.0)]), Seq(vec![(0.0, scroll, 0.0)])],
+            rotation: (0.0, 0.0),
+            rot_speed: (0.0, 0.0),
+        };
+        let at = |(m, o): ([f32; 4], [f32; 2]), x: f32, y: f32| [m[0] * x + m[1] * y + o[0], m[2] * x + m[3] * y + o[1]];
+        // Twice the particle's size: the middle half of the texture.
+        let still = layer(0.0).map(1.0, 4.0, 0.25, |_| 0.5);
+        assert_eq!([at(still, 0.0, 0.0), at(still, 1.0, 1.0)], [[0.25; 2], [0.75; 2]]);
+        // A negative Y speed moves the texture up: a place shows what was
+        // below it (t/5016333).
+        let up = layer(-0.5).map(1.0, 4.0, 0.25, |_| 0.5);
+        let moved = at(up, 0.5, 0.5);
+        assert!((moved[1] - 0.75).abs() < 1e-5 && moved[0] == 0.5, "{moved:?}");
+    }
+
+    #[test]
+    fn only_a_layer_that_is_on_with_a_texture_counts() {
+        use rbx_dom_weak::types::Content;
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let mut layers = |props: Vec<(&str, Variant)>| {
+            let r = d.dom.insert(ws, rbx_dom_weak::InstanceBuilder::new("ParticleEmitter").with_properties(props));
+            Layers::read(&d, r).map(|l| [l.maps[0].is_some(), l.maps[1].is_some()])
+        };
+        let on = |k| (k, Variant::Bool(true));
+        assert_eq!(layers(vec![]), None);
+        assert_eq!(layers(vec![("DetailContent", Variant::Content(Content::from_uri("rbxassetid://1")))]), None);
+        assert_eq!(layers(vec![on("DetailEnabled"), ("DetailContent", Variant::Content(Content::none()))]), None);
+        // (its Content unset: what a new emitter's reads)
+        assert_eq!(layers(vec![on("WarpEnabled")]), Some([false, true]));
+        let erosion = rbx_dom_weak::types::NumberSequence {
+            keypoints: vec![
+                rbx_dom_weak::types::NumberSequenceKeypoint::new(0.0, 0.0, 0.0),
+                rbx_dom_weak::types::NumberSequenceKeypoint::new(1.0, 1.0, 0.0),
+            ],
+        };
+        assert_eq!(layers(vec![("AlphaErosion", Variant::NumberSequence(erosion))]), Some([false; 2]));
+    }
 
     #[test]
     fn snapshot_effect_requests_keep_order_and_remap_server_refs() {
@@ -4635,6 +4824,7 @@ mod tests {
             modulate: Vec3::ONE,
             spawn_box: None,
             local_offset: Vec3::ZERO,
+            layers: None,
             soft: false,
             look: Look { influence: 0.0, brightness: 1.0, emission: 0.0, alpha: 1.0 },
         }

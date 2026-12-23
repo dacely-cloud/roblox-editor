@@ -217,6 +217,8 @@ fn curve_add_shader_validates() {
     assert!(module.entry_points.iter().any(|e| e.name == "fs_fx_curve_modulate"));
     assert!(module.entry_points.iter().any(|e| e.name == "fs_hdr_curve_modulate"));
     assert!(module.entry_points.iter().any(|e| e.name == "vs_surface"));
+    assert!(module.entry_points.iter().any(|e| e.name == "vs_layered"));
+    assert!(module.entry_points.iter().any(|e| e.name == "fs_fx_layered"));
     assert!(module.entry_points.iter().any(|e| e.name == "fs_fx_gui"));
     assert!(module.entry_points.iter().any(|e| e.name == "fs_hdr_gui"));
 }

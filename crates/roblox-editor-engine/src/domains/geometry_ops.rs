@@ -1,6 +1,6 @@
 //! BasePart:UnionAsync / SubtractAsync / IntersectAsync, GeometryService's
 //! CSG calls (UnionAsync, SubtractAsync, IntersectAsync, FragmentAsync,
-//! GenerateFragmentSites, SweepPartAsync, BakeToMeshAsync,
+//! GenerateFragmentSites, SplitApartAsync, SweepPartAsync, BakeToMeshAsync,
 //! CalculateConstraintsToPreserve, CreateBasicMeshPart),
 //! PartOperation:SubstituteGeometry and MeshPart:ApplyMesh.
 //!
@@ -48,6 +48,7 @@ pub const LUA_METHODS: &[(&str, &str)] = &[
     ("SubtractAsync", "GeometryService"),
     ("IntersectAsync", "GeometryService"),
     ("FragmentAsync", "GeometryService"),
+    ("SplitApartAsync", "GeometryService"),
     ("SweepPartAsync", "GeometryService"),
     ("BakeToMeshAsync", "GeometryService"),
     ("GetSurfaceSlotsAsync", "MeshPart"),
@@ -489,9 +490,20 @@ enum CsgOutput {
     Fragments {
         rows: Vec<(usize, Piece)>,
     },
+    /// Pieces by the index of the input each came from.
+    Split {
+        inputs: Vec<SplitInput>,
+        rows: Vec<(usize, Piece)>,
+    },
     Sweep {
         piece: Piece,
     },
+}
+
+/// One part SplitApartAsync takes apart: what its pieces keep of it.
+struct SplitInput {
+    mesh_part: bool,
+    snap: MainPropsSnapshot,
 }
 
 struct CsgJob {
@@ -813,6 +825,57 @@ fn basis(n: DVec3) -> glam::DMat3 {
     let x = up.cross(n).normalize();
     let y = n.cross(x);
     glam::DMat3::from_cols(x, y, n)
+}
+
+/// SplitApartAsync(parts, options): each PartOperation or MeshPart as one
+/// part per disconnected solid, {Instance, Index = its input's place in
+/// `parts`}; an input that is one solid gives none (Roblox's docs). The
+/// error for other classes is an estimate.
+fn begin_split_apart(lua: &Lua, args: &MultiValue) -> mlua::Result<u64> {
+    let parts = instances(&arg(args, 0))?;
+    let given = arg(args, 1);
+    option_keys(&given, &["CollisionFidelity", "RenderFidelity", "FluidFidelity", "UseOffCenterCoordinates"])?;
+    let mut off_center = true;
+    let mut fid = Fid::default();
+    if let Value::Table(t) = &given {
+        fid.collision = enum_arg(&t.raw_get("CollisionFidelity")?, "CollisionFidelity", 0)?;
+        fid.render = enum_arg(&t.raw_get("RenderFidelity")?, "RenderFidelity", 0)?;
+        fid.fluid = enum_arg(&t.raw_get("FluidFidelity")?, "FluidFidelity", 0)?;
+        off_center = match t.raw_get("UseOffCenterCoordinates")? {
+            Value::Nil => true,
+            Value::Boolean(b) => b,
+            _ => return Err(rt_err("argument for Key 'UseOffCenterCoordinates' needs to be a bool")),
+        };
+    }
+    let mut inputs = Vec::with_capacity(parts.len());
+    let mut solids = Vec::with_capacity(parts.len());
+    {
+        let w = world(lua)?;
+        let d = w.d();
+        for &r in &parts {
+            let class = d.class_of(r).ok_or_else(|| rt_err(UNKNOWN))?;
+            let mesh_part = class == "MeshPart";
+            if !mesh_part && (!is_part_operation(d, r) || class == "NegateOperation") {
+                return Err(rt_err(format!("GeometryService:SplitApartAsync: {class} is not supported, only PartOperation and MeshPart are.")));
+            }
+            solids.push(polys_of(d, r)?);
+            inputs.push(SplitInput { mesh_part, snap: snapshot_main_props(d, Some(r)) });
+        }
+    }
+    let none = MainPropsSnapshot { copied: Vec::new(), smoothing_angle: 0.0 };
+    Ok(enqueue_csg_job(lua, none, fid, move || {
+        let mut rows = Vec::new();
+        for (i, (polys, xf)) in solids.into_iter().enumerate() {
+            let groups = csg::split_apart(csg::triangles(&polys));
+            if groups.len() < 2 {
+                continue;
+            }
+            for g in &groups {
+                rows.push((i, piece_in_str(g, xf, !off_center, fid.collision)?));
+            }
+        }
+        Ok(CsgOutput::Split { inputs, rows })
+    }))
 }
 
 // ------------------------------------------------------------ meshes
@@ -1236,6 +1299,7 @@ fn ops_begin(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Resul
     match (class.as_str(), name) {
         ("GeometryService", "UnionAsync" | "SubtractAsync" | "IntersectAsync") => begin_service_op(lua, name, args),
         ("GeometryService", "FragmentAsync") => begin_fragment(lua, args),
+        ("GeometryService", "SplitApartAsync") => begin_split_apart(lua, args),
         ("GeometryService", "SweepPartAsync") => begin_sweep(lua, args),
         // Studio (this build) hasn't the member switched on.
         ("GeometryService", "BakeToMeshAsync") => {
@@ -1326,6 +1390,24 @@ fn ops_poll(lua: &Lua, id: u64) -> mlua::Result<MultiValue> {
             }
             Value::Table(t)
         }
+        CsgOutput::Split { inputs, rows } => {
+            let t = lua.create_table()?;
+            for (n, (i, p)) in rows.into_iter().enumerate() {
+                let input = &inputs[i];
+                let r = if input.mesh_part {
+                    mesh_part_from_snapshot(lua, &input.snap, &fid, p)?
+                } else {
+                    let (class, name) = result_class(Op::Union);
+                    let b = build_result_from_snapshot(&input.snap, class, name, &p, &fid, None);
+                    world(lua)?.dm().dom.insert(Ref::none(), b)
+                };
+                let row = lua.create_table()?;
+                row.set("Index", (i + 1) as f64)?;
+                row.set("Instance", inst_value(lua, r)?)?;
+                t.raw_set(n + 1, row)?;
+            }
+            Value::Table(t)
+        }
         CsgOutput::Sweep { piece } => {
             let r = mesh_part_from_snapshot(lua, &snap, &fid, piece)?;
             inst_value(lua, r)?
@@ -1374,7 +1456,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
 local M = __rs_lua_methods
 local begin_op = __geo_ops_begin
 local poll_op = __geo_ops_poll
-for _, name in {"UnionAsync", "SubtractAsync", "IntersectAsync", "FragmentAsync", "SweepPartAsync", "BakeToMeshAsync", "GetSurfaceSlotsAsync"} do
+for _, name in {"UnionAsync", "SubtractAsync", "IntersectAsync", "FragmentAsync", "SplitApartAsync", "SweepPartAsync", "BakeToMeshAsync", "GetSurfaceSlotsAsync"} do
     M[name] = function(self, ...)
         local ok, id_or_err = begin_op(name, self, ...)
         if not ok then

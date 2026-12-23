@@ -538,7 +538,9 @@ fn close_t_junctions(polys: &[Poly]) -> Vec<Poly> {
         .collect()
 }
 
-/// Connected pieces (triangles sharing a vertex position) of a result.
+/// Connected pieces (triangles sharing a vertex position) of a result. A
+/// hollow's walls face inwards and touch no others: they stay with the
+/// solid around them.
 pub fn split_apart(tris: Vec<([DVec3; 3], [f32; 3])>) -> Vec<Vec<([DVec3; 3], [f32; 3])>> {
     let key = |p: DVec3| ((p.x * 1e4).round() as i64, (p.y * 1e4).round() as i64, (p.z * 1e4).round() as i64);
     let mut parent: Vec<usize> = (0..tris.len()).collect();
@@ -579,7 +581,26 @@ pub fn split_apart(tris: Vec<([DVec3; 3], [f32; 3])>) -> Vec<Vec<([DVec3; 3], [f
             None => groups.push((r, vec![t])),
         }
     }
-    groups.into_iter().map(|g| g.1).collect()
+    let volume = |g: &[([DVec3; 3], [f32; 3])]| g.iter().map(|(t, _)| t[0].dot(t[1].cross(t[2]))).sum::<f64>();
+    let bounds = |g: &[([DVec3; 3], [f32; 3])]| {
+        g.iter().flat_map(|(t, _)| t).fold((DVec3::MAX, DVec3::MIN), |(lo, hi), p| (lo.min(*p), hi.max(*p)))
+    };
+    let (mut solids, hollows): (Vec<_>, Vec<_>) = groups.into_iter().map(|g| g.1).partition(|g| volume(g) >= 0.0);
+    for hollow in hollows {
+        let (lo, hi) = bounds(&hollow);
+        let around = solids
+            .iter_mut()
+            .filter(|s| {
+                let (a, b) = bounds(s);
+                a.cmple(lo).all() && b.cmpge(hi).all()
+            })
+            .min_by(|a, b| volume(a).total_cmp(&volume(b)));
+        match around {
+            Some(s) => s.extend(hollow),
+            None => solids.push(hollow),
+        }
+    }
+    solids
 }
 
 fn csgmdl_key() -> [u8; 31] {

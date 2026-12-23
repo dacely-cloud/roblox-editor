@@ -175,8 +175,9 @@ GOOD TO KNOW
 - ServerStorage.NexaAssets and ReplicatedStorage.NexaSounds hold the data. Keep
   them, and keep ServerScriptService.NexaAssetLoader and
   StarterPlayerScripts.NexaAssetClient; deleting them removes the models.
-- Animations made by Nexa are stored in the file and played by the game's own
-  scripts by setting Motor6D.Transform [8], so they work without uploading.
+- Animations stored in the file play on Roblox's Animator in Studio Test. The
+  temporary IDs for that work only in Studio [8]. For a published game upload
+  each clip and put its ID in the Animation's AnimationId.
 
 SOURCES (Roblox)
 [1] create.roblox.com/docs/reference/engine/classes/AudioStreamWriter
@@ -186,7 +187,7 @@ SOURCES (Roblox)
 [5] create.roblox.com/docs/reference/engine/classes/Sound (SoundId)
 [6] create.roblox.com/docs/art/modeling/texture-specifications
 [7] create.roblox.com/docs/reference/engine/classes/EditableImage (Size)
-[8] create.roblox.com/docs/reference/engine/classes/Motor6D (Transform)
+[8] create.roblox.com/docs/reference/engine/classes/AnimationClipProvider (RegisterAnimationClip)
 "#;
 
 /// What the user reads before opening the place in Roblox Studio.

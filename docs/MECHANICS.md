@@ -1693,6 +1693,7 @@ name, not by sampler.
 | Size | TEXCOORD5 is the half-extent | Size is the quad's half-width: a Size 4 SquareParticle is 71 px wide in Studio and in roblox-editor (35 px with Size as the full width). `FX_PARTICLE_HALF_SIZE` |
 | Orientation | FacingCamera: ViewRight / ViewUp. FacingCameraWorldUp: ViewRight / world Y. VelocityParallel: (v̂, normalize(v̂ × ViewDir)). VelocityPerpendicular: from the emitter's rotation (CB1[4] quaternion): B = normalize(Rx × v̂), or Ry with its v̂ part removed when that is short; A = v̂ × B | same |
 | UV / flipbook | uv = (c01.x, 1 − c01.y) / layout + (frame mod cols, floor(frame / cols)) / layout, row-major from the top left | same; Grid2x2 / 4x4 / 8x8, Custom = FlipbookSizeX × Y. Modes: Loop, OneShot (over the lifetime), PingPong, Random (a new frame each tick) |
+| Detail / Warp / AlphaErosion | not published (a Studio beta, t/5016333) | a warp of full red or green at strength 1 moves the image 0.1 UV, 0.5 none (documented). Scroll = the area under the speed over the lifetime. Estimates: erosion a′ = (a − e) / (1 − e); the detail's colour over the image's by the detail's alpha; Size in particles; scroll along the particle's axes. `FX_WARP_UV` |
 | ZOffset | particles: only the depth moves (clip z of the point ZOffset studs toward the camera, × its own w). Beams: the whole position moves (POSITION + view dir × ZOffset) | same |
 
 ### Simulation (no shader: Roblox's documented behaviour, partly estimated)

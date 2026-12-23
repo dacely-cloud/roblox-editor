@@ -762,7 +762,7 @@ unsafe fn push_method(l: *mut ffi::lua_State, _unused: c_int, key: c_int, meta: 
         ffi::lua_pushvalue(l, ffi::lua_upvalueindex(mt));
         ffi::lua_pushboolean(l, matches!(style, SelfErr::Reflect) as c_int);
         ffi::lua_pushvalue(l, key);
-        ffi::lua_pushcclosurek(l, method_fn, name, 6, None);
+        ffi::lua_pushcclosurek(l, method_fn, name, 6, Some(crate::cmeta::call_cont));
     }
 }
 
@@ -812,6 +812,9 @@ unsafe extern "C-unwind" fn method_fn(l: *mut ffi::lua_State) -> c_int {
         let n = ffi::lua_gettop(l);
         ffi::lua_pushvalue(l, ffi::lua_upvalueindex(1));
         ffi::lua_insert(l, 1);
+        if ffi::lua_iscfunction(l, 1) == 0 {
+            return crate::cmeta::call_lua(l, n);
+        }
         if ffi::lua_pcall(l, n, ffi::LUA_MULTRET, 0) != 0 {
             let name = str_at(l, ffi::lua_upvalueindex(6));
             reraise_named_argc(l, ffi::lua_upvalueindex(3), name, Some(n as usize), false);
@@ -930,6 +933,10 @@ unsafe extern "C-unwind" fn namecall_fn(l: *mut ffi::lua_State) -> c_int {
         }
         ffi::lua_remove(l, n + 1);
         ffi::lua_insert(l, 1);
+        // (one written in Lua may yield: `add_lua_method`)
+        if ffi::lua_iscfunction(l, 1) == 0 {
+            return crate::cmeta::call_lua(l, n);
+        }
         if ffi::lua_pcall(l, n, ffi::LUA_MULTRET, 0) != 0 {
             reraise_named_argc(l, ffi::lua_upvalueindex(3), "", Some(n as usize), true);
         }
@@ -2184,7 +2191,7 @@ fn install_parts(
         let namecall = unsafe {
             lua.exec_raw::<Function>(
                 (parts.methods.clone(), meta_ptr, errtext.clone(), self_mt.clone()),
-                |l| ffi::lua_pushcclosurek(l, nc_fn, std::ptr::null(), 4, None),
+                |l| ffi::lua_pushcclosurek(l, nc_fn, std::ptr::null(), 4, Some(crate::cmeta::call_cont)),
             )?
         };
         mt.raw_set("__namecall", namecall)?;
@@ -2633,6 +2640,21 @@ try(function() return InstanceHandle.new() end)
 try(function() return User.fromId(0) end)
 return out
 "#;
+
+/// Gives the (rebuilt) type of `sample` a method written in Lua, which may
+/// yield.
+pub fn add_lua_method(lua: &Lua, sample: &AnyUserData, name: &str, method: Function) -> mlua::Result<()> {
+    let namecall: Function = unsafe {
+        lua.exec_raw(sample, |l| {
+            ffi::luaL_getmetafield(l, -1, c"__namecall".as_ptr());
+            ffi::lua_remove(l, -2);
+        })?
+    };
+    match upvalues(lua, &namecall)?.first() {
+        Some(Value::Table(methods)) => methods.raw_set(name, method),
+        _ => Err(mlua::Error::runtime("dtmeta: the type has no methods")),
+    }
+}
 
 /// Rebuilds every datatype metatable (`install`) and constructor table
 /// (`install_constructors`), once per VM.

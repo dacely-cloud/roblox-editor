@@ -295,16 +295,16 @@ impl WorldGuiPass {
         });
         // Effects share the scene's read-only depth attachment, sample count
         // and color target. World GUIs still draw into the resolved scene.
-        let fx_into = |label: &str, format: wgpu::TextureFormat, vs_entry: &str, fs_entry: &str, stride: usize, step: wgpu::VertexStepMode, attributes: &[wgpu::VertexAttribute]| {
+        let fx_with = |label: &str, format: wgpu::TextureFormat, vs_entry: &str, fs_entry: &str, layout: &wgpu::PipelineLayout, buffers: &[Option<wgpu::VertexBufferLayout<'_>>]| {
             let scene = fs_entry != "fs_fx_gui";
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
-                layout: Some(&layout),
+                layout: Some(layout),
                 vertex: wgpu::VertexState {
                     module: &module,
                     entry_point: Some(vs_entry),
                     compilation_options: Default::default(),
-                    buffers: &[Some(wgpu::VertexBufferLayout { array_stride: stride as u64, step_mode: step, attributes })],
+                    buffers,
                 },
                 fragment: Some(wgpu::FragmentState {
                     module: &module,
@@ -340,6 +340,9 @@ impl WorldGuiPass {
                 cache: crate::pipeline_cache::current(),
             })
         };
+        let fx_into = |label: &str, format: wgpu::TextureFormat, vs_entry: &str, fs_entry: &str, stride: usize, step: wgpu::VertexStepMode, attributes: &[wgpu::VertexAttribute]| {
+            fx_with(label, format, vs_entry, fs_entry, &layout, &[Some(wgpu::VertexBufferLayout { array_stride: stride as u64, step_mode: step, attributes })])
+        };
         let fx_pipeline = fx_into("world gui effects", FX_BUF_FORMAT, "vs", "fs_fx_gui", std::mem::size_of::<GuiVertex>(), wgpu::VertexStepMode::Vertex, &attrs);
         let strip_pipeline = fx_into("effects strips", FX_BUF_FORMAT, "vs_strip", "fs_fx_strip", std::mem::size_of::<FxVertex>(), wgpu::VertexStepMode::Vertex, &strip_attrs);
         let particle_pipeline = fx_into("effects particles", FX_BUF_FORMAT, "vs_particle", "fs_fx_particle", std::mem::size_of::<FxParticle>(), wgpu::VertexStepMode::Instance, &particle_attrs);
@@ -347,6 +350,18 @@ impl WorldGuiPass {
         let curve_add_pipeline = fx_into("effects curve add", FX_BUF_FORMAT, "vs_sparkles", "fs_fx_curve_add", std::mem::size_of::<FxParticle>(), wgpu::VertexStepMode::Instance, &particle_attrs);
         let curve_crazy_pipeline = fx_into("effects curve crazy", FX_BUF_FORMAT, "vs_sparkles", "fs_fx_curve_crazy", std::mem::size_of::<FxParticle>(), wgpu::VertexStepMode::Instance, &particle_attrs);
         let curve_modulate_pipeline = fx_into("effects curve modulate", FX_BUF_FORMAT, "vs_particle", "fs_fx_curve_modulate", std::mem::size_of::<FxParticle>(), wgpu::VertexStepMode::Instance, &particle_attrs);
+        let layered_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("world gui layered particles"),
+            bind_group_layouts: &[Some(&depth_bgl), Some(&tex_bgl), Some(&tex_bgl), Some(&tex_bgl)],
+            immediate_size: 0,
+        });
+        let layered_attrs = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4, 4 => Float32x2, 5 => Unorm8x4, 6 => Float32x4, 7 => Float32x3, 8 => Uint32x2];
+        let layer_attrs = wgpu::vertex_attr_array![9 => Float32x4, 10 => Float32x4, 11 => Float32x4, 12 => Float32x4];
+        let per_particle = |stride: usize, attributes| Some(wgpu::VertexBufferLayout { array_stride: stride as u64, step_mode: wgpu::VertexStepMode::Instance, attributes });
+        let layered_pipeline = fx_with("effects layered particles", FX_BUF_FORMAT, "vs_layered", "fs_fx_layered", &layered_layout, &[
+            per_particle(std::mem::size_of::<FxParticle>(), &layered_attrs),
+            per_particle(std::mem::size_of::<FxLayer>(), &layer_attrs),
+        ]);
         let surface_pipelines = [
             surface_pipeline,
             fx_into("world gui surfaces effects", FX_BUF_FORMAT, "vs_surface", "fs_fx_gui", std::mem::size_of::<SurfaceVertex>(), wgpu::VertexStepMode::Vertex, &surface_attrs),
@@ -398,6 +413,7 @@ impl WorldGuiPass {
             strip_pipeline,
             particle_pipeline,
             sparkles_pipeline,
+            layered_pipeline,
             curve_add_pipeline,
             curve_crazy_pipeline,
             curve_modulate_pipeline,
@@ -429,6 +445,7 @@ impl WorldGuiPass {
             scratch_vertices: Vec::new(),
             scratch_indices: Vec::new(),
             scratch_draws: Vec::new(),
+            scratch_maps: Vec::new(),
             sun_atlas: device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("unshadowed GUI fallback"), size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
                 mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,

@@ -1636,6 +1636,8 @@ pub struct StepResult {
     pub touches: Vec<(Ref, Ref, bool)>,
     /// Parts that fell below FallenPartsDestroyHeight.
     pub fallen: Vec<Ref>,
+    /// The contacts of the parts `set_summary_parts` named.
+    pub summaries: Vec<crate::solver::summary::ContactSummary>,
 }
 
 /// The world-tick budget prepared from one frame's script and document changes.
@@ -1777,6 +1779,8 @@ pub struct Physics {
     /// The parts whose overlaps something hears (play.rs `sync_touch_interest`); None:
     /// every part's (no runtime tells). See `apply_touch_quiet`.
     touch_parts: Option<rustc_hash::FxHashSet<Ref>>,
+    /// The parts whose contacts something reads (BindToCollisionSummaries).
+    summary_parts: rustc_hash::FxHashSet<Ref>,
     touch_refresh: bool,
     /// Newly registered colliders awaiting touch filtering.
     touch_pending: Vec<rp::ColliderHandle>,
@@ -2254,6 +2258,7 @@ impl Physics {
             by_collider: Default::default(),
             query_live: true,
             touch_parts: None,
+            summary_parts: Default::default(),
             touch_refresh: false,
             touch_pending: Vec::new(),
             joints: HashMap::default(),
@@ -2614,6 +2619,7 @@ impl Physics {
             by_collider: Default::default(),
             query_live: true,
             touch_parts: None,
+            summary_parts: Default::default(),
             touch_refresh: false,
             touch_pending: Vec::new(),
             joints: HashMap::default(),
@@ -2767,6 +2773,7 @@ impl Physics {
             combined.moved.extend(res.moved);
             combined.touches.extend(res.touches);
             combined.fallen.extend(res.fallen);
+            combined.summaries.extend(res.summaries);
         }
         combined
     }
@@ -6370,6 +6377,11 @@ impl Physics {
         }
     }
 
+    /// The parts whose contacts each step reports (`StepResult::summaries`).
+    pub fn set_summary_parts(&mut self, parts: rustc_hash::FxHashSet<Ref>) {
+        self.summary_parts = parts;
+    }
+
     /// One more part whose overlaps are heard (a seat that arrived in Play).
     pub fn hear_touches(&mut self, part: Ref) {
         if self.touch_parts.as_mut().is_some_and(|set| set.insert(part)) {
@@ -6678,6 +6690,9 @@ impl Physics {
             if let (Some(ra), Some(rb)) = (self.by_collider.get(&a), self.by_collider.get(&b)) {
                 out.touches.push((*ra, *rb, started));
             }
+        }
+        if let Some(sv) = self.studio.as_mut() {
+            out.summaries = std::mem::take(&mut sv.summaries);
         }
         let cframe = ustr("CFrame");
         // UI and plugin edits can arrive while a step is running. Keep them
@@ -7093,7 +7108,12 @@ impl Physics {
                 sv.joint_instances.insert(l.handle(), *r);
             }
             let g = gv(world.gravity);
-            let ((), work) = roblox_editor_core::bench::measure(|| sv.step(world, g, hooks, collector));
+            let watch = (!self.summary_parts.is_empty()).then(|| crate::solver::summary::Watch {
+                parts: &self.summary_parts,
+                by_collider: &self.by_collider,
+                terrain: self.terrain,
+            });
+            let ((), work) = roblox_editor_core::bench::measure(|| sv.step(world, g, hooks, collector, watch));
             if let Some(c) = self.census.as_ref() {
                 roblox_editor_core::bench::add(c.section(), work, 1);
             }

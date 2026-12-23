@@ -40,6 +40,10 @@ impl Guest {
         Some(client)
     }
 
+    pub(super) fn client(&self, wire: Ref) -> Option<Ref> {
+        self.parked.get(&wire).copied()
+    }
+
     pub(super) fn wire(&self, client: Ref) -> Option<Ref> {
         self.reverse.get(&client).map(|pair| pair.0)
     }

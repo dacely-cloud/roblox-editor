@@ -2464,16 +2464,22 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
             };
             r
         }
-        // A connection that Studio never calls back in a Run session
-        // (collision summaries come from replicated client contacts).
+        // (Delivered by Play: play_summaries.rs, solver/summary.rs.)
         "BindToCollisionSummaries" if part => (|| {
             let f = match arg(args, 1) {
                 Value::Function(f) => f,
                 Value::Nil => return Err(missing(1)),
                 _ => return Err(rt_err("Unable to cast value to function")),
             };
+            let placed = {
+                let w = world(lua)?;
+                w.d().workspace().is_some_and(|ws| w.d().is_ancestor(ws, this))
+            };
+            if !placed {
+                return Err(rt_err("BindToCollisionSummaries can only be called on a part in Workspace"));
+            }
             let sig: mlua::Function = lua.globals().get("__rs_new_signal")?;
-            let s: mlua::AnyUserData = sig.call((inst_value(lua, this)?, "__CollisionSummaries"))?;
+            let s: mlua::AnyUserData = sig.call((inst_value(lua, this)?, crate::runtime::SUMMARY_SIGNAL))?;
             let connect: mlua::Function = lua.load("return function(s, f) return s:Connect(f) end").eval()?;
             let conn: Value = connect.call((s, f))?;
             one(conn)

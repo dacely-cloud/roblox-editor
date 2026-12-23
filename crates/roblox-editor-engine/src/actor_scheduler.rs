@@ -514,6 +514,24 @@ pub(super) fn multicast(w: &mut World, r: Ref, name: &str, args: &[Value]) {
     Fired::pack(r, name, args).send(w, from);
 }
 
+/// What an Actor's VM hears its RunService bindings' turn from
+/// (services.luau `bind`): (kind, simulation frame), or the step's time
+/// alone in a classic place.
+pub(super) const BINDS_SIGNAL: &str = "__svc_binds";
+
+/// The Actors' BindToSimulation / BindToAnimation turn, before the frame's
+/// PostSimulation if that waits for them already.
+pub(super) fn run_binds(w: &mut World, args: &[Value]) {
+    if !w.has_actors {
+        return;
+    }
+    let Some(rs) = w.doc.as_ref().and_then(|d| d.find_child(d.dom.root_ref(), "RunService")) else { return };
+    let waiting = w.actor_events.len();
+    multicast(w, rs, BINDS_SIGNAL, args);
+    let at = w.actor_events[..waiting].iter().position(|e| e.r == rs && e.name == "PostSimulation").unwrap_or(waiting);
+    w.actor_events[at..].rotate_left(waiting - at);
+}
+
 /// A fire and its arguments, packed to cross VMs.
 pub(super) struct Fired {
     r: Ref,

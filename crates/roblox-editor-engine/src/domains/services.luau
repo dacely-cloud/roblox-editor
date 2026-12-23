@@ -573,7 +573,7 @@ end
 -- Fixed simulation (UseFixedSimulation, AuthorityMode Server): Play calls
 -- run_binds once per 60 Hz simulation frame and kind (Runtime::sim_binds).
 local HZ = { [0] = 60, [1] = 30, [2] = 15, [3] = 10, [4] = 5, [5] = 1 }
-local binds = { anim = {}, sim = {} }
+local binds = { anim = {}, sim = {}, anim_parallel = {}, sim_parallel = {} }
 local bind_seq = 0
 local bind_hooked = false
 -- The last simulation frame run_binds ran (a binding made during or after
@@ -644,6 +644,23 @@ function M.run_binds(kind, frame)
 	end
 end
 
+-- An Actor's VM has its own bindings, run after the side's: the serial ones
+-- in the Actors' turn, then the parallel ones in their parallel phase.
+local function hook_actor(self)
+	local turn = __rs_new_signal(self, "__svc_binds")
+	-- (A classic place's turn is the step's time alone.)
+	local function run(suffix, turn_of, frame)
+		if frame then
+			rs.sim_scope(M.run_binds, turn_of .. suffix, frame)
+		else
+			run_binds_classic(binds["anim" .. suffix], turn_of)
+			run_binds_classic(binds["sim" .. suffix], turn_of)
+		end
+	end
+	turn:Connect(function(...) run("", ...) end)
+	turn:ConnectParallel(function(...) run("_parallel", ...) end)
+end
+
 local function bind(self, kind, fname, fn, freq, priority)
 	if type(fn) ~= "function" then
 		fail(string.format("Unable to cast %s to Function", if fn == nil then "nil" elseif type(fn) == "number" then "double" else type(fn)))
@@ -672,10 +689,17 @@ local function bind(self, kind, fname, fn, freq, priority)
 		p = tonumber(priority) or fail("Unable to cast " .. typeof(priority) .. " to int")
 		p = math.floor(p)
 	end
+	if string.find(kind, "_parallel") and not rs.in_actor() then
+		fail("Scripts that bind in parallel must be rooted under an Actor.")
+	end
 	if not bind_hooked then
 		bind_hooked = true
-		__rs_new_signal(self, "__svc_sim"):Connect(M.on_sim_step)
-		rs.hook_sim()
+		if rs.in_actor() then
+			hook_actor(self)
+		else
+			__rs_new_signal(self, "__svc_sim"):Connect(M.on_sim_step)
+			rs.hook_sim()
+		end
 	end
 	bind_seq += 1
 	-- The returned connection is a real one (on a private signal): its
@@ -694,6 +718,8 @@ local function bind(self, kind, fname, fn, freq, priority)
 	return conn
 end
 function M.BindToSimulation(self, fn, freq, priority) return bind(self, "sim", "BindToSimulation", fn, freq, priority) end
+function M.BindToSimulationParallel(self, fn, freq, priority) return bind(self, "sim_parallel", "BindToSimulationParallel", fn, freq, priority) end
+function M.BindToAnimationParallel(self, fn, freq, priority) return bind(self, "anim_parallel", "BindToAnimationParallel", fn, freq, priority) end
 function M.BindToAnimation(self, fn, freq, priority) return bind(self, "anim", "BindToAnimation", fn, freq, priority) end
 
 ----------------------------------------------------------- TweenService.SmoothDamp

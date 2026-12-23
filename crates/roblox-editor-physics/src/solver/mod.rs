@@ -59,6 +59,7 @@ pub mod pose;
 pub mod rows;
 pub mod sleep;
 pub mod step;
+pub mod summary;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;

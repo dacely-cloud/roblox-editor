@@ -123,11 +123,12 @@ const _: () = assert!(std::mem::size_of::<Xfer>() <= 32);
 
 impl Xfer {
     /// Recursively remaps instance `Ref`s in place across `Inst`,
-    /// `InstanceHandle`, `Content(XferContent::Object)`, `Array`, and `Dict`.
+    /// `Content(XferContent::Object)`, `Array`, and `Dict`.
     ///
     /// Unmapped refs (`f(r) == None` or `Ref::none()`) become `Xfer::Nil` for
-    /// `Inst`, `Ref::none()` for `InstanceHandle`, and `XferContent::None` for
-    /// `Content(Object)`.
+    /// `Inst` and `XferContent::None` for `Content(Object)`. An
+    /// `InstanceHandle` is the receiving side's already: its instance need not
+    /// have a copy there (`RepMap::cross_to_client`).
     pub fn remap_refs(&mut self, f: &impl Fn(Ref) -> Option<Ref>) {
         let mut stack: Vec<&mut Xfer> = Vec::new();
         let mut cur = self;
@@ -137,14 +138,6 @@ impl Xfer {
                     Some(mapped) => *r = mapped,
                     None => *cur = Xfer::Nil,
                 },
-                Xfer::InstanceHandle(r) => {
-                    *r = r
-                        .is_some()
-                        .then(|| f(*r))
-                        .flatten()
-                        .filter(Ref::is_some)
-                        .unwrap_or_else(Ref::none);
-                }
                 Xfer::Content(c) => {
                     if let XferContent::Object(r) = c.as_mut() {
                         match r.is_some().then(|| f(*r)).flatten().filter(Ref::is_some) {
@@ -165,6 +158,19 @@ impl Xfer {
                 break;
             };
             cur = next;
+        }
+    }
+
+    /// Renames the target of every `InstanceHandle` in it.
+    pub fn rename_handles(&mut self, f: &mut impl FnMut(Ref) -> Ref) {
+        let mut stack = vec![self];
+        while let Some(x) = stack.pop() {
+            match x {
+                Xfer::InstanceHandle(r) if r.is_some() => *r = f(*r),
+                Xfer::Array(items) => stack.extend(items.iter_mut()),
+                Xfer::Dict(entries) => stack.extend(entries.iter_mut().map(|(_, v)| v)),
+                _ => {}
+            }
         }
     }
 }
@@ -429,7 +435,7 @@ impl ActiveTables {
 
 /// Converts a `ValueTable` key to bytes matching Roblox Studio's table key rules
 /// (adapted from roblox-engine-emulator).
-fn key_to_bytes(lua: &Lua, k: &Value) -> mlua::Result<Box<[u8]>> {
+pub fn key_to_bytes(lua: &Lua, k: &Value) -> mlua::Result<Box<[u8]>> {
     match k {
         Value::String(s) => Ok(Box::from(&*s.as_bytes())),
         Value::Integer(i) => Ok(format_i64_bytes(i64::from(*i))),
@@ -832,10 +838,7 @@ pub fn import(lua: &Lua, x: &Xfer, map: &dyn Fn(Ref) -> Option<Ref>) -> mlua::Re
             Some(m) => inst_value(lua, m)?,
             None => Value::Nil,
         },
-        Xfer::InstanceHandle(r) => {
-            let target = if r.is_some() { map(*r) } else { None };
-            crate::runtime::instance_handle::make_handle(lua, target)?
-        }
+        Xfer::InstanceHandle(r) => crate::runtime::instance_handle::make_handle(lua, r.is_some().then_some(*r))?,
         Xfer::V3(v) => LVector3(*v).into_value(),
         Xfer::V2(v) => ud(lua.create_userdata(LVector2(*v))?),
         Xfer::V3i(v) => ud(lua.create_userdata(LVector3int16(*v))?),
@@ -1702,8 +1705,8 @@ mod tests {
         let Xfer::Array(ref arr) = entries[4].1 else {
             panic!("expected Array");
         };
-        assert!(matches!(arr[0], Xfer::InstanceHandle(r) if r == b2));
-        assert!(matches!(arr[1], Xfer::InstanceHandle(r) if r.is_none()));
+        assert!(matches!(arr[0], Xfer::InstanceHandle(r) if r == b));
+        assert!(matches!(arr[1], Xfer::InstanceHandle(r) if r == unmapped));
         assert!(matches!(arr[2], Xfer::InstanceHandle(r) if r.is_none()));
         assert!(matches!(
             &arr[3],

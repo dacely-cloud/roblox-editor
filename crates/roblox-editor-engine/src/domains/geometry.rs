@@ -41,6 +41,7 @@ pub static LUA_METHODS: &[(&str, &str)] = &[
     ("SubtractAsync", "GeometryService"),
     ("IntersectAsync", "GeometryService"),
     ("FragmentAsync", "GeometryService"),
+    ("SplitApartAsync", "GeometryService"),
     ("SweepPartAsync", "GeometryService"),
     ("BakeToMeshAsync", "GeometryService"),
     ("GetSurfaceSlotsAsync", "MeshPart"),

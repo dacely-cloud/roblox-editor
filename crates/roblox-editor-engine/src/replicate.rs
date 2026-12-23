@@ -364,6 +364,12 @@ pub struct RepMap {
     /// These ids are not in the active maps that pin instances during GC.
     retired: roblox_editor_core::RefMap,
     retired_client: roblox_editor_core::RefMap,
+    /// The client's name for each server instance an InstanceHandle carried
+    /// over; a copy made later takes it (`arriving`).
+    handles: rustc_hash::FxHashMap<Ref, Ref>,
+    /// The server's name for each client instance one carried back, and
+    /// whether the server has no such instance.
+    handles_client: rustc_hash::FxHashMap<Ref, (Ref, bool)>,
     /// Reliable calls already in flight may target a newly detached remote.
     detached_events: roblox_editor_core::RefMap,
     /// The server remotes with calls sent this frame, not yet delivered
@@ -521,6 +527,9 @@ impl RepMap {
 
     pub fn forget_collected_client(&mut self, freed: &[Ref]) {
         for c in freed {
+            if self.handles_client.get(c).is_some_and(|(_, only_here)| *only_here) {
+                self.handles_client.remove(c);
+            }
             if let Some(s) = self.retired_client.remove(c) {
                 self.retired.remove(&s);
                 self.detached_events.remove(&s);
@@ -544,10 +553,59 @@ impl RepMap {
 
     pub fn forget_collected_server(&mut self, freed: &[Ref]) {
         for s in freed {
+            if let Some(c) = self.handles.remove(s) {
+                self.handles_client.remove(&c);
+            }
             if let Some(c) = self.retired.remove(s) {
                 self.retired_client.remove(&c);
                 self.detached_events.remove(s);
             }
+        }
+    }
+
+    /// The client's name for the target of an InstanceHandle: its copy, now
+    /// or once it arrives.
+    pub fn client_handle(&mut self, s: Ref) -> Ref {
+        let known = self.s2c.get(&s).or_else(|| self.handles.get(&s)).or_else(|| self.hidden.get(&s)).or_else(|| self.retired.get(&s)).copied();
+        let c = known
+            .or_else(|| self.streaming.as_ref()?.parked.get(&s).copied())
+            .or_else(|| self.guest_stream.as_ref()?.client(s))
+            .unwrap_or_else(Ref::new);
+        self.handles.insert(s, c);
+        self.handles_client.insert(c, (s, false));
+        c
+    }
+
+    /// The server's name for the target of a client's InstanceHandle.
+    fn server_handle(&mut self, c: Ref) -> Ref {
+        let known = self.c2s.get(&c).or_else(|| self.handles_client.get(&c).map(|(s, _)| s)).or_else(|| self.hidden_client.get(&c));
+        if let Some(&s) = known.or_else(|| self.retired_client.get(&c)) {
+            return s;
+        }
+        let s = Ref::new();
+        self.handles_client.insert(c, (s, true));
+        s
+    }
+
+    /// Names the handles in a server's call as the client does.
+    pub fn cross_to_client(&mut self, args: &mut [crate::runtime::Xfer]) {
+        for a in args {
+            a.rename_handles(&mut |s| self.client_handle(s));
+        }
+    }
+
+    /// Names the handles in a client's call as the server does.
+    pub fn cross_to_server(&mut self, args: &mut [crate::runtime::Xfer]) {
+        for a in args {
+            a.rename_handles(&mut |c| self.server_handle(c));
+        }
+    }
+
+    /// `copy`, the client's new one of `s`, under the name handles gave it.
+    fn arriving(&self, client: &WeakDom, s: Ref, copy: InstanceBuilder) -> InstanceBuilder {
+        match self.handles.get(&s) {
+            Some(&c) if client.get_by_ref(c).is_none() => copy.with_referent(c),
+            _ => copy,
         }
     }
 
@@ -799,6 +857,9 @@ impl RepMap {
     /// The client → server remote calls that may cross now (delayed by
     /// `c2s_lag_s` when simulated network latency is enabled).
     pub fn gate_client_remotes(&mut self, mut msgs: Vec<RemoteMsg>) -> Vec<RemoteMsg> {
+        for m in &mut msgs {
+            self.cross_to_server(&mut m.args);
+        }
         order_remote_batch(&mut msgs);
         if self.c2s_lag_s <= 0.0 && self.c2s_held.is_empty() {
             return msgs;
@@ -822,6 +883,9 @@ impl RepMap {
     /// simulated `s2c_lag_s`); `UnreliableRemoteEvent` calls obey `s2c_lag_s`
     /// without stalling behind reliable replication backlog.
     pub fn gate_remotes(&mut self, mut msgs: Vec<RemoteMsg>) -> Vec<RemoteMsg> {
+        for m in &mut msgs {
+            self.cross_to_client(&mut m.args);
+        }
         if self.s2c_lag_s <= 0.0
             && self.queue.is_empty()
             && self.held.is_empty()
@@ -1044,7 +1108,8 @@ fn copy_one(
         dst.transfer_within(c, parent);
         c
     } else {
-        dst.insert(parent, builder_of(src, r, map.streaming())?)
+        let copy = map.arriving(dst, r, builder_of(src, r, map.streaming())?);
+        dst.insert(parent, copy)
     };
     map.link(r, c);
     if i.class == "ViewportFrame" {
@@ -1177,14 +1242,11 @@ fn remap_refs(server: Option<&Document>, dst: &mut WeakDom, created: &[Ref], map
     }
 }
 
-/// An attribute holding an instance (read as an InstanceHandle) arrives as
-/// the client's copy of it, else as none: one the client lacks (server-only,
-/// parentless, made after) is never filled in later (REE
-/// tools/parity/expected/loopback/remote_instance_handles.txt "attribute
-/// JoinedHolder Shared InstanceHandle(Shared in Workspace)", "Loose
-/// InstanceHandle(nil)").
-fn attribute_ref(map: &RepMap, t: Ref) -> Variant {
-    Variant::Ref(map.s2c.get(&t).copied().unwrap_or_else(Ref::none))
+/// An attribute holding an instance (read as an InstanceHandle) names the
+/// client's copy of it, which may arrive later (Roblox's InstanceHandle docs;
+/// before InstanceHandle:Wait, Studio 0.747 left it empty for good).
+fn attribute_ref(map: &mut RepMap, t: Ref) -> Variant {
+    Variant::Ref(if t.is_some() { map.client_handle(t) } else { t })
 }
 
 fn remap_value(server: &Document, c: Ref, name: &str, v: Variant, map: &mut RepMap) -> Variant {
@@ -1405,6 +1467,7 @@ fn initial_copy(server: &Document, title: String, for_player: Option<Ref>, strea
             .unwrap_or_default();
         if SERVER_ONLY.contains(&class.as_str()) || !REPLICATED_SERVICES.contains(&class.as_str()) {
             if let Some(b) = builder_of(&server.dom, child, false) {
+                let b = map.arriving(&dom, child, b);
                 let c = dom.insert(croot, b);
                 map.link(child, c);
             }
@@ -1957,6 +2020,7 @@ fn arrive(
             let _sc = roblox_editor_core::bench::scope("rep_arr_copy");
             if big {
                 builder_of(&server.dom, r, map.streaming()).map(|b| {
+                    let b = map.arriving(&w.d().dom, r, b);
                     let c = w.dm().dom.insert(Ref::none(), b);
                     map.link(r, c);
                     created.push(c);
@@ -2575,7 +2639,7 @@ fn apply_parent_op(
                 && server.class_of(r).is_some_and(|k| !REPLICATED_SERVICES.contains(&k.as_str()))
             {
                 let copy = client.world_mut().and_then(|mut w| {
-                    let b = builder_of(&server.dom, r, false)?;
+                    let b = map.arriving(&w.d().dom, r, builder_of(&server.dom, r, false)?);
                     let c = w.dm().dom.insert(Ref::none(), b);
                     w.structure_changed = true;
                     Some(c)

@@ -1,0 +1,136 @@
+<roblox version="4">
+  <Item class="Workspace" referent="ws">
+    <Properties><string name="Name">Workspace</string></Properties>
+    <Item class="Part" referent="floor">
+      <Properties>
+        <string name="Name">Baseplate</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame">
+          <X>0</X><Y>-2</Y><Z>0</Z>
+          <R00>1</R00><R01>0</R01><R02>0</R02>
+          <R10>0</R10><R11>1</R11><R12>0</R12>
+          <R20>0</R20><R21>0</R21><R22>1</R22>
+        </CoordinateFrame>
+        <Vector3 name="size"><X>100</X><Y>4</Y><Z>100</Z></Vector3>
+      </Properties>
+    </Item>
+    <Item class="SpawnLocation" referent="spawn">
+      <Properties>
+        <string name="Name">Spawn</string>
+        <bool name="Anchored">true</bool>
+        <Vector3 name="size"><X>8</X><Y>1</Y><Z>8</Z></Vector3>
+        <int name="Duration">0</int>
+      </Properties>
+    </Item>
+  </Item>
+  <Item class="ReplicatedStorage" referent="rs">
+    <Properties><string name="Name">ReplicatedStorage</string></Properties>
+    <Item class="RemoteEvent" referent="remote">
+      <Properties><string name="Name">Result</string></Properties>
+    </Item>
+  </Item>
+  <Item class="ServerScriptService" referent="scripts">
+    <Properties><string name="Name">ServerScriptService</string></Properties>
+    <Item class="Actor" referent="actor">
+      <Properties><string name="Name">Actor</string></Properties>
+      <Item class="Script" referent="parallel">
+        <Properties>
+          <string name="Name">Parallel</string>
+          <ProtectedString name="Source"><![CDATA[
+            local runs = 0
+            local bind
+            bind = game:GetService("RunService"):BindToSimulationParallel(function()
+                runs += 1
+                if runs == 5 then
+                    task.synchronize()
+                    workspace:SetAttribute("Parallel", true)
+                end
+            end)
+          ]]></ProtectedString>
+        </Properties>
+      </Item>
+    </Item>
+    <Item class="Script" referent="test">
+      <Properties>
+        <string name="Name">Features</string>
+        <ProtectedString name="Source"><![CDATA[
+          -- A red part appears only when every feature answered as documented,
+          -- on the server and on the client. The checker looks for it.
+          local result = game.ReplicatedStorage.Result
+          local late = Instance.new("Part")
+          late.Name, late.Anchored, late.Position = "Late", true, Vector3.new(0, 60, 0)
+          workspace:SetAttribute("Handle", late)
+          local client
+          result.OnServerEvent:Connect(function(_, ok, message) client = ok or message end)
+
+          local function value(n: number?)
+              if local x = n then return x elseif const y = 2 then return -y end
+          end
+          assert(value(3) == 3 and value(nil) == -2, "if local")
+
+          local service = game:GetService("SerializationService")
+          local back = service:DeserializeValue(service:SerializeValue({ at = Vector3.new(1, 2, 3), list = { 1, "b", true } }))
+          assert(back.at == Vector3.new(1, 2, 3) and back.list[2] == "b", "SerializeValue")
+          assert(Color3.new(1, 1, 1):GetLuminance() > 0.99, "GetLuminance")
+
+          local wall = Instance.new("Part")
+          wall.Anchored, wall.Size, wall.Position = true, Vector3.new(1, 20, 20), Vector3.new(40, 60, 0)
+          wall.Parent = workspace
+          local near, wide = RaycastParams.new(), RaycastParams.new()
+          wide.Margin = 1
+          task.wait(0.2)
+          local a = workspace:Spherecast(Vector3.new(20, 60, 0), 1, Vector3.new(40, 0, 0), near)
+          local b = workspace:Spherecast(Vector3.new(20, 60, 0), 1, Vector3.new(40, 0, 0), wide)
+          assert(a and b and a.Distance > b.Distance, "Margin")
+
+          local seen
+          local ball = Instance.new("Part")
+          ball.Position = Vector3.new(20, 6, 20)
+          ball.Parent = workspace
+          ball:BindToCollisionSummaries(function(...) seen = seen or { ... } end)
+          local deadline = os.clock() + 20
+          while not (seen and client and workspace:GetAttribute("Parallel")) and os.clock() < deadline do
+              task.wait(0.1)
+              if os.clock() > deadline - 18 then late.Parent = workspace end
+          end
+          assert(seen, "BindToCollisionSummaries")
+          assert(workspace:GetAttribute("Parallel"), "BindToSimulationParallel")
+          assert(client == true, "client: " .. tostring(client))
+          print("features-pass")
+
+          local part = Instance.new("Part")
+          part.Anchored = true
+          part.Size = Vector3.new(6, 6, 6)
+          part.Position = Vector3.new(0, 5, -10)
+          part.Color = Color3.new(1, 0.1, 0.2)
+          part.Parent = workspace
+        ]]></ProtectedString>
+      </Properties>
+    </Item>
+  </Item>
+  <Item class="StarterPlayer" referent="sp">
+    <Properties><string name="Name">StarterPlayer</string></Properties>
+    <Item class="StarterPlayerScripts" referent="sps">
+      <Properties><string name="Name">StarterPlayerScripts</string></Properties>
+      <Item class="LocalScript" referent="local">
+        <Properties>
+          <string name="Name">Client</string>
+          <ProtectedString name="Source"><![CDATA[
+            local player = game:GetService("Players").LocalPlayer
+            local ok, message = pcall(function()
+                local handle = workspace:GetAttribute("Handle")
+                while not handle do task.wait() handle = workspace:GetAttribute("Handle") end
+                assert(handle:Get() == nil, "the part is not here yet")
+                local found = handle:Wait(15)
+                assert(found and found == workspace:FindFirstChild("Late"), "InstanceHandle:Wait")
+                local limit = os.clock() + 10
+                while player.Presence ~= Enum.PlayerPresence.Connected and os.clock() < limit do task.wait() end
+                assert(player.Presence == Enum.PlayerPresence.Connected, "Presence")
+            end)
+            game.ReplicatedStorage.Result:FireServer(ok, message)
+          ]]></ProtectedString>
+        </Properties>
+      </Item>
+    </Item>
+  </Item>
+</roblox>

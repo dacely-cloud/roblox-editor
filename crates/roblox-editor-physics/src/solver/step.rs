@@ -145,6 +145,8 @@ pub struct StudioSolver {
     /// instructions under ROBLOX_EDITOR_BENCH_INSTR), taken by `take_costs` on the
     /// calling thread (bench sections are per thread). Order: STAGES.
     pub costs: [f64; 5],
+    /// The watched parts' contacts since they were last taken.
+    pub summaries: Vec<super::summary::ContactSummary>,
 }
 
 impl StudioSolver {
@@ -184,6 +186,7 @@ impl StudioSolver {
             prim_id: Default::default(),
             shape_class: Vec::new(),
             costs: [0.0; 5],
+            summaries: Vec::new(),
         }
     }
 }
@@ -353,7 +356,7 @@ pub const STAGES: [&str; 5] = ["sv_collide", "sv_gather", "sv_islands", "sv_solv
 
 impl StudioSolver {
     /// One 240 Hz tick: collision detection by rapier, everything else here.
-    pub fn step(&mut self, world: &mut rp::PhysicsWorld, gravity: Vec3, hooks: &dyn rp::PhysicsHooks, events: &dyn rp::EventHandler) {
+    pub fn step(&mut self, world: &mut rp::PhysicsWorld, gravity: Vec3, hooks: &dyn rp::PhysicsHooks, events: &dyn rp::EventHandler, watch: Option<super::summary::Watch>) {
         let h = world.integration_parameters.dt;
         // Harness: ROBLOX_EDITOR_SOLVER_SKIP lists calls (1-based) on which the world does
         // not step at all (Studio's lab runs show such 4-tick holes), and
@@ -435,6 +438,9 @@ impl StudioSolver {
                 }
             }
             drop(_post);
+            if let Some(watch) = &watch {
+                super::summary::read(watch, self.ticks as f64 * h as f64, &self.contacts, &world.colliders, &self.bodies, &self.anchored_vel, &mut self.summaries);
+            }
         });
         let ((), c2) = roblox_editor_core::bench::measure(|| {
             self.islands.build(&mut self.bodies, &self.contacts.list, &self.joints);

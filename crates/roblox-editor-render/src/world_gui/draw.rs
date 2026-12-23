@@ -270,6 +270,7 @@ impl WorldGuiPass {
         vertices.clear();
         indices.clear();
         draws.clear();
+        self.scratch_maps.clear();
         // (the texture of the last draw when it is a SurfaceGui's: runs of
         // several GUIs with one texture are one draw)
         let mut surface_texture = None;
@@ -321,6 +322,11 @@ impl WorldGuiPass {
                 FxKind::CurveAdd => Kind::CurveAdd,
                 FxKind::CurveCrazy => Kind::CurveCrazy,
                 FxKind::CurveModulate => Kind::CurveModulate,
+                FxKind::Layered(first, maps) => {
+                    let maps = maps.map(|m| m.and_then(|m| group(self, m, true)).unwrap_or_else(|| self.white.clone()));
+                    self.scratch_maps.push(maps);
+                    Kind::Layered(first, self.scratch_maps.len() as u32 - 1)
+                }
             };
             draws.push((kind, bg, d.start, d.end, at));
         }
@@ -358,9 +364,9 @@ impl WorldGuiPass {
             )
         };
         let prev = &mut self.previous_fx;
-        let (g0_cap, g1_cap, b0_cap, b1_cap, b2_cap, b3_cap, b4_cap) = {
+        let (g0_cap, g1_cap, b0_cap, b1_cap, b2_cap, b3_cap, b4_cap, b5_cap) = {
             let [g0, g1] = &mut self.glass;
-            let [b0, b1, b2, b3, b4] = &mut self.bufs;
+            let [b0, b1, b2, b3, b4, b5] = &mut self.bufs;
             let (g0_cap, g1_cap) = if self.storage_buffers {
                 (
                     ensure_fx_buf(device, g0, &mut prev.glass, st, raw_glass.len()),
@@ -383,7 +389,8 @@ impl WorldGuiPass {
             let b2_cap = ensure_fx_buf(device, b2, &mut prev.vertices, v, std::mem::size_of_val(f.strips.as_slice()));
             let b3_cap = ensure_fx_buf(device, b3, &mut prev.indices, i, std::mem::size_of_val(f.indices.as_slice()));
             let b4_cap = ensure_fx_buf(device, b4, &mut prev.particles, v, std::mem::size_of_val(f.particles.as_slice()));
-            (g0_cap, g1_cap, b0_cap, b1_cap, b2_cap, b3_cap, b4_cap)
+            let b5_cap = ensure_fx_buf(device, b5, &mut prev.layers, v, std::mem::size_of_val(f.layers.as_slice()));
+            (g0_cap, g1_cap, b0_cap, b1_cap, b2_cap, b3_cap, b4_cap, b5_cap)
         };
         let min_g0 = if self.storage_buffers { std::mem::size_of::<FxGlass>() } else { raw_glass.len() };
         let min_g1 = if self.storage_buffers { std::mem::size_of::<u32>() } else { raw_glass_idx.len() };
@@ -415,6 +422,7 @@ impl WorldGuiPass {
         let strip_v_count = (b2_cap / std::mem::size_of::<FxVertex>()).min(f.strips.len());
         let strip_i_count = (b3_cap / std::mem::size_of::<u32>()).min(f.indices.len());
         let part_count = (b4_cap / std::mem::size_of::<FxParticle>()).min(f.particles.len());
+        let layer_count = (b5_cap / std::mem::size_of::<FxLayer>()).min(f.layers.len());
 
         // Clamp/filter draw ranges to uploaded buffer bounds so out-of-bounds
         // GPU draws can never happen even under severe VRAM pressure.
@@ -446,6 +454,10 @@ impl WorldGuiPass {
                 *end = (*end).min(part_count as u32);
                 *start < *end
             }
+            Kind::Layered(first, _) => {
+                *end = (*end).min(part_count as u32).min(*start + (layer_count as u32).saturating_sub(*first));
+                *start < *end
+            }
         });
         if self.scratch_draws.is_empty() {
             return None;
@@ -466,6 +478,7 @@ impl WorldGuiPass {
         let strip_bytes: &[u8] = bytemuck::cast_slice(&f.strips[..strip_v_count]);
         let strip_idx_bytes: &[u8] = bytemuck::cast_slice(&f.indices[..strip_i_count]);
         let part_bytes: &[u8] = bytemuck::cast_slice(&f.particles[..part_count]);
+        let layer_bytes: &[u8] = bytemuck::cast_slice(&f.layers[..layer_count]);
         let slot = usize::from(fx_any);
         {
             let _scope = roblox_editor_core::bench::scope("fx_tone_write");
@@ -520,7 +533,7 @@ impl WorldGuiPass {
             self.depth_binding[slot].as_ref().expect("depth bindings initialized").group.clone()
         };
         let _buffers = roblox_editor_core::bench::scope("fx_draw_buffer_upload");
-        let [b0, b1, b2, b3, b4] = &self.bufs;
+        let [b0, b1, b2, b3, b4, b5] = &self.bufs;
         if !self.scratch_indices.is_empty() {
             let _upload = roblox_editor_core::bench::scope("gui_world_mesh_upload");
             fill_existing(&mut self.staging, queue, direct_queue, encoder, b0, vert_bytes);
@@ -534,6 +547,9 @@ impl WorldGuiPass {
         }
         if changed(&mut prev.particles, part_bytes, 32 << 10) {
             fill_existing(&mut self.staging, queue, direct_queue, encoder, b4, part_bytes);
+        }
+        if changed(&mut prev.layers, layer_bytes, 32 << 10) {
+            fill_existing(&mut self.staging, queue, direct_queue, encoder, b5, layer_bytes);
         }
         if !self.surface.pending.is_empty() {
             let _upload = roblox_editor_core::bench::scope("gui_surface_upload");
@@ -562,6 +578,7 @@ impl WorldGuiPass {
         const MAX_VERTS_CAP: usize = 131_072;
         const MAX_INDICES_CAP: usize = 262_144;
         const MAX_DRAWS_CAP: usize = 4_096;
+        self.scratch_maps.clear();
         self.scratch_draws.clear();
         if self.scratch_draws.capacity() > MAX_DRAWS_CAP {
             self.scratch_draws.shrink_to(MAX_DRAWS_CAP);
@@ -576,12 +593,12 @@ impl WorldGuiPass {
         }
     }
 
-    fn record(&self, pass: &mut wgpu::RenderPass<'_>, pipes: [&wgpu::RenderPipeline; 8], up: &Upload, range: std::ops::Range<usize>) {
+    fn record(&self, pass: &mut wgpu::RenderPass<'_>, pipes: [&wgpu::RenderPipeline; 9], up: &Upload, range: std::ops::Range<usize>) {
         pass.set_bind_group(0, &up.depth_bg, &[]);
         let mut bound = None;
         for (kind, bg, start, end, _) in &self.scratch_draws[range] {
             if bound != Some(*kind) {
-                let [b0, b1, b2, b3, b4] = &self.bufs;
+                let [b0, b1, b2, b3, b4, b5] = &self.bufs;
                 match kind {
                     Kind::Gui => {
                         let (Some(vb), Some(ib)) = (b0, b1) else { continue };
@@ -605,6 +622,15 @@ impl WorldGuiPass {
                         let Some(vb) = b4 else { continue };
                         pass.set_pipeline(pipes[2]);
                         pass.set_vertex_buffer(0, vb.slice(..));
+                    }
+                    Kind::Layered(first, maps) => {
+                        let (Some(vb), Some(layers)) = (b4, b5) else { continue };
+                        pass.set_pipeline(pipes[8]);
+                        pass.set_vertex_buffer(0, vb.slice(u64::from(*start) * std::mem::size_of::<FxParticle>() as u64..));
+                        pass.set_vertex_buffer(1, layers.slice(u64::from(*first) * std::mem::size_of::<FxLayer>() as u64..));
+                        let [detail, warp] = &self.scratch_maps[*maps as usize];
+                        pass.set_bind_group(2, detail, &[]);
+                        pass.set_bind_group(3, warp, &[]);
                     }
                     Kind::Sparkles => {
                         let Some(vb) = b4 else { continue };
@@ -631,7 +657,7 @@ impl WorldGuiPass {
             }
             pass.set_bind_group(1, bg, &[]);
             let tris = match kind {
-                Kind::Particles | Kind::Sparkles | Kind::CurveAdd | Kind::CurveCrazy | Kind::CurveModulate => {
+                Kind::Particles | Kind::Sparkles | Kind::CurveAdd | Kind::CurveCrazy | Kind::CurveModulate | Kind::Layered(..) => {
                     2 * (end - start)
                 }
                 _ => (end - start) / 3,
@@ -641,6 +667,7 @@ impl WorldGuiPass {
                 Kind::Particles | Kind::Sparkles | Kind::CurveAdd | Kind::CurveCrazy | Kind::CurveModulate => {
                     pass.draw(0..6, *start..*end)
                 }
+                Kind::Layered(..) => pass.draw(0..6, 0..*end - *start),
                 _ => pass.draw_indexed(*start..*end, 0, 0..1),
             }
         }
@@ -677,7 +704,7 @@ impl WorldGuiPass {
         self.record(pass, [
             &self.fx_pipeline, &self.strip_pipeline, &self.particle_pipeline,
             &self.sparkles_pipeline, &self.surface_pipelines[1], &self.curve_add_pipeline,
-            &self.curve_crazy_pipeline, &self.curve_modulate_pipeline,
+            &self.curve_crazy_pipeline, &self.curve_modulate_pipeline, &self.layered_pipeline,
         ], effects, range);
     }
 
@@ -721,6 +748,7 @@ impl WorldGuiPass {
                     &self.curve_add_pipeline,
                     &self.curve_crazy_pipeline,
                     &self.curve_modulate_pipeline,
+                    &self.layered_pipeline,
                 ],
                 &up,
                 0..self.scratch_draws.len(),
@@ -785,6 +813,7 @@ impl WorldGuiPass {
                     &self.curve_add_pipeline,
                     &self.curve_crazy_pipeline,
                     &self.curve_modulate_pipeline,
+                    &self.layered_pipeline,
                 ],
                 &up,
                 0..self.scratch_draws.len(),

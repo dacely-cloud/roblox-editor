@@ -21,7 +21,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use glam::Vec2;
+use glam::{Vec2, Vec3};
 use rbx_dom_weak::types::ContentType;
 
 use super::*;
@@ -754,19 +754,66 @@ fn rgba_of(color: &Value, transparency: &Value) -> [f32; 4] {
     ]
 }
 
-/// ImageCombineType: BlendSourceOver 1 (default), Overwrite 2, Add 3,
-/// Multiply 4, AlphaBlend 5, Subtract 7.
-/// Adapted from `roblox-engine-emulator` `src/images.rs::combine`.
-fn blend(dst: &mut [u8], src: [f32; 4], mode: u32) {
-    blend_ex(dst, src, mode, false, 1.0);
+/// How a drawing call combines its pixels with the canvas: an
+/// ImageCombineType and an ImageAlphaType (LockCanvasAlpha 2 keeps the
+/// canvas alpha, LockCanvasColor 3 its colour).
+#[derive(Clone, Copy)]
+struct Paint {
+    mode: u32,
+    lock: u32,
 }
 
+impl Paint {
+    fn of(combine: &Value, alpha: &Value) -> Self {
+        Self { mode: enum_arg("ImageCombineType", combine), lock: enum_arg("ImageAlphaType", alpha) }
+    }
+
+    fn put(self, dst: &mut [u8], src: [f32; 4], solid: bool, coverage: f32) {
+        let before = [dst[0], dst[1], dst[2], dst[3]];
+        blend_ex(dst, src, self.mode, solid, coverage);
+        match self.lock {
+            2 => dst[3] = before[3],
+            3 => dst[..3].copy_from_slice(&before[..3]),
+            _ => {}
+        }
+    }
+}
+
+/// One channel of the modes from Darken (8) to Difference (14), as the
+/// ImageCombineType reference words them. SoftLight's curve is the W3C
+/// compositing one (an estimate: Roblox names no formula).
+fn combine_channel(mode: u32, s: f32, d: f32) -> f32 {
+    let screen = |a: f32, b: f32| 1.0 - (1.0 - a) * (1.0 - b);
+    let hard = |by: f32, a: f32, b: f32| if by < 0.5 { 2.0 * a * b } else { screen(a, 2.0 * b - 1.0) };
+    match mode {
+        8 => s.min(d),
+        9 => s.max(d),
+        10 => screen(s, d),
+        11 => hard(d, s, d),
+        12 if s < 0.5 => d - (1.0 - 2.0 * s) * d * (1.0 - d),
+        12 => {
+            let curve = if d <= 0.25 { ((16.0 * d - 12.0) * d + 4.0) * d } else { d.sqrt() };
+            d + (2.0 * s - 1.0) * (curve - d)
+        }
+        13 => hard(s, d, s),
+        _ => (s - d).abs(),
+    }
+}
+
+/// ImageCombineType: BlendSourceOver 1 (default), Overwrite 2, Add 3,
+/// Multiply 4, AlphaBlend 5, NormalMapBlend 6, Subtract 7, Darken 8 to
+/// Difference 14 (`combine_channel`).
+/// Adapted from `roblox-engine-emulator` `src/images.rs::combine`.
 fn blend_ex(dst: &mut [u8], src: [f32; 4], mode: u32, solid: bool, coverage: f32) {
     let byte = |x: f32| (x * 255.0).clamp(0.0, 255.0) as u8;
     let unit = |b: u8| f32::from(b) / 255.0;
     if coverage < 1.0 {
-        if mode == 2 {
-            let out = [0, 1, 2, 3].map(|i| byte(unit(dst[i]) + (src[i] - unit(dst[i])) * coverage));
+        if mode == 2 || mode >= 8 {
+            // (A soft edge fades to the canvas, alpha too.)
+            let mut full = [dst[0], dst[1], dst[2], dst[3]];
+            blend_ex(&mut full, src, mode, solid, 1.0);
+            let full = if mode == 2 { src } else { full.map(unit) };
+            let out = [0, 1, 2, 3].map(|i| byte(unit(dst[i]) + (full[i] - unit(dst[i])) * coverage));
             dst[0..4].copy_from_slice(&out);
             return;
         }
@@ -786,6 +833,16 @@ fn blend_ex(dst: &mut [u8], src: [f32; 4], mode: u32, solid: bool, coverage: f32
         5 => {
             let inv = 1.0 - sa;
             [0, 1, 2, 3].map(|i| byte(d[i].mul_add(inv, src[i] * sa)))
+        }
+        6 => {
+            let inv = 1.0 - sa;
+            let n = Vec3::from_array([0, 1, 2].map(|i| d[i].mul_add(inv, src[i] * sa) * 2.0 - 1.0)).normalize_or_zero();
+            let c = |x: f32| ((x * 0.5 + 0.5) * 255.0).round() as u8;
+            [c(n.x), c(n.y), c(n.z), byte(d[3].mul_add(inv, src[3] * sa))]
+        }
+        8..=14 => {
+            let c = |i: usize| ((d[i] + (combine_channel(mode, src[i], d[i]) - d[i]) * sa) * 255.0).round() as u8;
+            [c(0), c(1), c(2), (combine_channel(mode, sa, da) * 255.0).round() as u8]
         }
         3 | 7 => {
             let s = src_bytes();
@@ -820,21 +877,18 @@ fn edit_pixels<R>(r: Ref, f: impl FnOnce(u32, u32, &mut Vec<u8>) -> R) -> mlua::
     })
 }
 
-fn combine_arg(v: &Value) -> u32 {
+/// An enum argument's value: an item, its name or its number; 1 (the
+/// default of both enums) otherwise.
+fn enum_arg(enum_type: &str, v: &Value) -> u32 {
     if let Some(val) = enum_val(v) {
         return val;
     }
     if let Value::String(s) = v {
-        if let Ok(name) = s.to_str() {
-            if let Some(e) = LEnumItem::from_name("ImageCombineType", &name) {
-                return e.value;
-            }
+        if let Some(e) = s.to_str().ok().and_then(|name| LEnumItem::from_name(enum_type, &name)) {
+            return e.value;
         }
     }
-    if let Some(n) = num(v) {
-        return n as u32;
-    }
-    1
+    num(v).map_or(1, |n| n as u32)
 }
 
 fn enum_item_name(enum_type: &str, v: &Value) -> Option<String> {
@@ -852,20 +906,6 @@ fn enum_item_name(enum_type: &str, v: &Value) -> Option<String> {
         }
     }
     None
-}
-
-fn check_blend(method: &str, combine_v: &Value, alpha_v: &Value) -> mlua::Result<()> {
-    if let Some(c) = enum_item_name("ImageCombineType", combine_v) {
-        if matches!(c.as_str(), "Darken" | "Lighten" | "Screen" | "Overlay" | "SoftLight" | "HardLight" | "Difference") {
-            return Err(rt_err(format!("EditableImage:{method}: the requested Enum.ImageCombineType is not yet supported")));
-        }
-    }
-    if let Some(a) = enum_item_name("ImageAlphaType", alpha_v) {
-        if matches!(a.as_str(), "LockCanvasAlpha" | "LockCanvasColor") {
-            return Err(rt_err(format!("EditableImage:{method}: Enum.ImageAlphaType other than Default is not yet supported")));
-        }
-    }
-    Ok(())
 }
 
 fn is_aa_soft(v: &Value) -> bool {
@@ -961,9 +1001,8 @@ fn image_call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Resu
             if a5.is_nil() {
                 return Err(rt_err("Argument 5 missing or nil"));
             }
-            check_blend("DrawRectangle", &a5, &arg(args, 6))?;
             let src = rgba_of(&arg(args, 3), &arg(args, 4));
-            let mode = combine_arg(&a5);
+            let paint = Paint::of(&a5, &arg(args, 6));
             edit_pixels(this, |w, h, px| {
                 let rx = pos.x.floor() as i64;
                 let ry = pos.y.floor() as i64;
@@ -976,7 +1015,7 @@ fn image_call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Resu
                 for y in y0..y1 {
                     for x in x0..x1 {
                         let o = ((y * w as i64 + x) * 4) as usize;
-                        blend_ex(&mut px[o..o + 4], src, mode, true, 1.0);
+                        paint.put(&mut px[o..o + 4], src, true, 1.0);
                     }
                 }
             })?;
@@ -995,9 +1034,8 @@ fn image_call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Resu
             if radius <= 0 {
                 return Err(rt_err("EditableImage:DrawCircle expects radius must be > 0"));
             }
-            check_blend("DrawCircle", &a5, &arg(args, 7))?;
             let src = rgba_of(&arg(args, 3), &arg(args, 4));
-            let mode = combine_arg(&a5);
+            let paint = Paint::of(&a5, &arg(args, 7));
             let soft = is_aa_soft(&arg(args, 6));
             edit_pixels(this, |w, h, px| {
                 let cx = c.x.floor() as i64;
@@ -1025,7 +1063,7 @@ fn image_call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Resu
                         };
                         if cov > 0.0 {
                             let o = ((y * w as i64 + x) * 4) as usize;
-                            blend_ex(&mut px[o..o + 4], src, mode, true, cov);
+                            paint.put(&mut px[o..o + 4], src, true, cov);
                         }
                     }
                 }
@@ -1041,7 +1079,6 @@ fn image_call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Resu
             if a5.is_nil() {
                 return Err(rt_err("Argument 5 missing or nil"));
             }
-            check_blend("DrawLine", &a5, &arg(args, 7))?;
             if p1.x < 0.0 || p1.y < 0.0 {
                 return Err(rt_err("EditableImage:DrawLine expects p1 to be greater than or equal to 0, 0"));
             }
@@ -1049,7 +1086,7 @@ fn image_call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Resu
                 return Err(rt_err("EditableImage:DrawLine expects p2 to be greater than or equal to 0, 0"));
             }
             let src = rgba_of(&arg(args, 3), &arg(args, 4));
-            let mode = combine_arg(&a5);
+            let paint = Paint::of(&a5, &arg(args, 7));
             let soft = is_aa_soft(&arg(args, 6));
             edit_pixels(this, |w, h, px| {
                 let mut x0 = p1.x.floor() as i64;
@@ -1074,7 +1111,7 @@ fn image_call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Resu
                     let (px_x, px_y) = if steep { (y, x) } else { (x, y) };
                     if cov > 0.0 && px_x >= 0 && px_y >= 0 && px_x < w as i64 && px_y < h as i64 {
                         let o = ((px_y * w as i64 + px_x) * 4) as usize;
-                        blend_ex(&mut px[o..o + 4], src, mode, true, cov);
+                        paint.put(&mut px[o..o + 4], src, true, cov);
                     }
                 };
                 if !soft {
@@ -1103,7 +1140,7 @@ fn image_call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Resu
             let b = v2(&arg(args, 2)).unwrap_or(Vec2::ZERO);
             let c = v2(&arg(args, 3)).unwrap_or(Vec2::ZERO);
             let src = rgba_of(&arg(args, 4), &arg(args, 5));
-            let mode = combine_arg(&arg(args, 6));
+            let paint = Paint::of(&arg(args, 6), &Value::Nil);
             edit_pixels(this, |w, h, px| {
                 let lo = a.min(b).min(c).floor().max(Vec2::ZERO);
                 let hi = a.max(b).max(c).ceil().min(Vec2::new(w as f32, h as f32));
@@ -1118,7 +1155,7 @@ fn image_call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Resu
                         let (e0, e1, e2) = (edge(a, b, p), edge(b, c, p), edge(c, a, p));
                         if (e0 >= 0.0 && e1 >= 0.0 && e2 >= 0.0) || (e0 <= 0.0 && e1 <= 0.0 && e2 <= 0.0) {
                             let o = ((y * w as i64 + x) * 4) as usize;
-                            blend(&mut px[o..o + 4], src, mode);
+                            paint.put(&mut px[o..o + 4], src, false, 1.0);
                         }
                     }
                 }
@@ -1131,7 +1168,7 @@ fn image_call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Resu
         "DrawImage" | "DrawImageTransformed" => {
             // DrawImage(position, image, combineType, alphaBlendType);
             // DrawImageTransformed(position, scale, rotation, image, options).
-            let (pos, scale, rot, img_v, mode, pivot, pixelated) = if name == "DrawImage" {
+            let (pos, scale, rot, img_v, paint, pivot, pixelated) = if name == "DrawImage" {
                 let a3 = arg(args, 3);
                 if a3.is_nil() {
                     return Err(rt_err("Argument 3 missing or nil"));
@@ -1140,13 +1177,12 @@ fn image_call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Resu
                 if opt_inst(&img_arg).is_none() {
                     return Err(rt_err("EditableImage:DrawImage expects non nil srcImage"));
                 }
-                check_blend("DrawImage", &a3, &arg(args, 4))?;
                 (
                     v2(&arg(args, 1)).ok_or_else(|| rt_err("Argument 1 missing or nil"))?,
                     Vec2::ONE,
                     0.0f32,
                     img_arg,
-                    combine_arg(&a3),
+                    Paint::of(&a3, &arg(args, 4)),
                     None,
                     true,
                 )
@@ -1158,12 +1194,10 @@ fn image_call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Resu
                 if opt_inst(&img_arg).is_none() {
                     return Err(rt_err("EditableImage:DrawImageTransformed expects non-nil srcImage"));
                 }
-                check_blend("DrawImageTransformed", &combine_v, &alpha_v)?;
-                let mode = if combine_v.is_nil() {
-                    5 // Enum.ImageCombineType.AlphaBlend
-                } else {
-                    combine_arg(&combine_v)
-                };
+                let mut paint = Paint::of(&combine_v, &alpha_v);
+                if combine_v.is_nil() {
+                    paint.mode = 5; // Enum.ImageCombineType.AlphaBlend
+                }
                 let samp_v = field(&opts, "SamplingMode");
                 let pixelated = opt_ud::<LEnumItem>(&samp_v)
                     .is_some_and(|e| e.enum_type == "ResamplerMode" && e.name == "Pixelated");
@@ -1172,7 +1206,7 @@ fn image_call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Resu
                     v2(&arg(args, 2)).ok_or_else(|| rt_err("Argument 2 missing or nil"))?,
                     num(&arg(args, 3)).unwrap_or(0.0) as f32,
                     img_arg,
-                    mode,
+                    paint,
                     Some(v2(&field(&opts, "PivotPoint"))),
                     pixelated,
                 )
@@ -1214,7 +1248,7 @@ fn image_call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Resu
                                     continue;
                                 }
                                 let o = ((dy * w as i64 + dx) * 4) as usize;
-                                blend_ex(&mut px[o..o + 4], src_px(x, y), mode, false, 1.0);
+                                paint.put(&mut px[o..o + 4], src_px(x, y), false, 1.0);
                             }
                         }
                     }
@@ -1273,7 +1307,7 @@ fn image_call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Resu
                                     [mix(0), mix(1), mix(2), mix(3)]
                                 };
                                 let o = ((y * w as i64 + x) * 4) as usize;
-                                blend(&mut px[o..o + 4], sample, mode);
+                                paint.put(&mut px[o..o + 4], sample, false, 1.0);
                             }
                         }
                     }
