@@ -103,6 +103,8 @@ struct NpcView {
     verified: Option<u64>,
     /// The journal says something it was read from changed.
     stale: bool,
+    /// The rig's joints whose C0, C1 or attachments moved since it was read.
+    reframed: Vec<Ref>,
     /// Collider settings already applied to this body.
     applied_collide: Option<rapier3d::prelude::RigidBodyHandle>,
     applied_freefall: Option<(rapier3d::prelude::RigidBodyHandle, bool)>,
@@ -726,6 +728,18 @@ impl Game {
                 self.npc_remove(model);
                 continue;
             }
+            // A script moving a joint (its C0 each frame, as procedural
+            // animation does) needs only that joint's frames read again.
+            if let Some(n) = self.play.as_mut().and_then(|s| s.npcs.by_model.get_mut(&model)) {
+                if let Some(v) = n.view.as_mut().filter(|v| !v.reframed.is_empty()) {
+                    let joints = std::mem::take(&mut v.reframed);
+                    if !v.stale {
+                        v.stale = !joints.into_iter().all(|j| n.rig.reframe(&self.doc, j));
+                        n.rest = None;
+                        n.posed_on = None;
+                    }
+                }
+            }
             if self.play.as_ref().and_then(|s| s.npcs.by_model.get(&model)).is_some_and(|n| n.view.as_ref().is_none_or(|v| v.stale)) {
                 let rig_key = rig::joints_key(&self.doc, model);
                 if let Some(s) = self.play.as_mut() {
@@ -1293,6 +1307,7 @@ impl Game {
                 }
             }
             let mut dirty: Vec<Ref> = Vec::new();
+            let mut reframed: Vec<(Ref, Ref)> = Vec::new();
             match marks {
                 doc::Marks::All => dirty.extend(npcs.by_model.keys().copied()),
                 doc::Marks::Some(list) => {
@@ -1328,12 +1343,46 @@ impl Game {
                             }
                         }
                     };
+                    // A rigid joint's C0, C1 or attachment moved: the rigs it
+                    // holds a part of are behind.
+                    let mut reframe = |j: Ref, dirty_players: &mut HashSet<Ref>| {
+                        let Some((a, b)) = roblox_editor_core::body::joint_parts(&self.doc, j) else { return };
+                        for ep in [a, b] {
+                            if let Some(&(model, _)) = npcs.member_of.get(&ep) {
+                                if !reframed.contains(&(model, j)) {
+                                    reframed.push((model, j));
+                                }
+                            }
+                            // (`ensure_hum_body` watches the joints of a
+                            // player's own rig every frame.)
+                            let mut cur = ep;
+                            while let Some(i) = self.doc.dom.get_by_ref(cur) {
+                                if mines.contains(&cur) {
+                                    if !rig::in_joints_key(&self.doc, cur, j) {
+                                        dirty_players.insert(cur);
+                                    }
+                                    break;
+                                }
+                                cur = i.parent();
+                            }
+                        }
+                    };
                     MOTION.with(|motion| {
                         for m in list {
                             match m {
                                 doc::Mark::Prop(r, name) => {
                                     // 98%+ of per-frame marks are pose/velocity writes; skip before hashing member_of.
-                                    if name == cf_key || name == tr_key || name == alv_key || name == aav_key {
+                                    if name == cf_key {
+                                        for &j in s.physics.rigid_joints_at(r) {
+                                            reframe(j, &mut dirty_players);
+                                        }
+                                        continue;
+                                    }
+                                    if name == tr_key || name == alv_key || name == aav_key {
+                                        continue;
+                                    }
+                                    if matches!(name.as_str(), "C0" | "C1") {
+                                        reframe(r, &mut dirty_players);
                                         continue;
                                     }
                                     let is_joint_prop = matches!(
@@ -1391,6 +1440,11 @@ impl Game {
                             }
                         }
                     });
+                }
+            }
+            for (m, j) in reframed {
+                if let Some(v) = npcs.by_model.get_mut(&m).and_then(|n| n.view.as_mut()) {
+                    v.reframed.push(j);
                 }
             }
             for m in dirty {
@@ -1633,7 +1687,7 @@ fn npc_view(doc: &Document, npcs: &mut Npcs, model: Ref) {
     let own: std::collections::HashSet<Ref, rustc_hash::FxBuildHasher> = parts.iter().chain(&n.rig.loose).copied().collect();
     let collide: HashMap<Ref, bool> = parts.iter().map(|r| (*r, !matches!(doc.prop(*r, "CanCollide"), Some(Variant::Bool(false))))).collect();
     let head = doc.find_named(model, "Head");
-    n.view = Some(NpcView { parts, own, collide, legs, head, members, verified: None, stale: false, applied_collide: None, applied_freefall: None });
+    n.view = Some(NpcView { parts, own, collide, legs, head, members, verified: None, stale: false, reframed: Vec::new(), applied_collide: None, applied_freefall: None });
 }
 
 
@@ -1924,6 +1978,90 @@ mod tests {
             for _, p in _G.pairs do
                 if p[1] == "post" then assert(p[6].Y - p[3].Position.Y > 2, "let go, it falls") end
             end
+        "#);
+    }
+
+    /// A script moving a joint of a standing NPC (C0, C1, or the attachment
+    /// that is one) moves the limb and what is held on it, with no other
+    /// change to the character; so does moving the joint every frame.
+    #[test]
+    fn moving_a_joint_of_a_standing_npc_moves_what_it_holds() {
+        let mut game = Game::new(None);
+        game.start_play(RunMode::Run, &mut (), false, None);
+        let ctx = egui::Context::default();
+        let mut run = |frames: usize, src: &str| {
+            for _ in 0..frames {
+                game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+            }
+            assert_eq!(game.run_luau(Side::Server, src), None);
+        };
+        run(0, r#"
+            local floor = Instance.new("Part")
+            floor.Anchored, floor.Size, floor.CFrame, floor.Parent = true, Vector3.new(80, 1, 40), CFrame.new(5000, 500, 5000), workspace
+            local function npc(x, kind)
+                local m = game:GetService("Players"):CreateHumanoidModelFromDescription(Instance.new("HumanoidDescription"), kind)
+                m.Parent = workspace
+                m:PivotTo(CFrame.new(x, 504, 5000))
+                return m
+            end
+            local function prop(m, limb, class, outside)
+                local p = Instance.new("Part")
+                p.Size, p.CanCollide, p.Massless, p.CFrame, p.Parent = Vector3.one, false, true, limb.CFrame, outside and workspace or m
+                local j = Instance.new(class)
+                if class == "Weld" then
+                    j.Part0, j.Part1 = limb, p
+                else
+                    local a, b = Instance.new("Attachment"), Instance.new("Attachment")
+                    a.Parent, b.Parent = limb, p
+                    j.Attachment0, j.Attachment1 = a, b
+                end
+                j.Parent = p
+                return p, j
+            end
+            local r6, r15 = npc(4990, Enum.HumanoidRigType.R6), npc(5010, Enum.HumanoidRigType.R15)
+            _G.t = { r6 = r6, r15 = r15 }
+            _G.t.welded, _G.t.weld = prop(r6, r6.Head, "Weld", true)
+            _G.t.fixed, _G.t.rigid = prop(r15, r15.Head, "RigidConstraint")
+            function _G.at(limb, part) return limb.CFrame:PointToObjectSpace(part.Position) end
+        "#);
+        run(120, r#"
+            local t = _G.t
+            local shoulder = t.r6.Torso["Right Shoulder"]
+            assert(shoulder:IsA("Motor6D"), shoulder.ClassName)
+            local arm = t.r15:FindFirstChild("RightShoulder", true)
+            t.a, t.b = _G.at(t.r6.Torso, t.r6["Right Arm"]), _G.at(t.r15.UpperTorso, t.r15.RightUpperArm)
+            t.c, t.d = _G.at(t.r6.Head, t.welded), _G.at(t.r15.Head, t.fixed)
+            shoulder.C0 = CFrame.new(0, 2, 0) * shoulder.C0
+            if arm:IsA("AnimationConstraint") then
+                arm.Attachment0.CFrame = CFrame.new(0, 2, 0) * arm.Attachment0.CFrame
+            else
+                arm.C0 = CFrame.new(0, 2, 0) * arm.C0
+            end
+            t.weld.C0 = CFrame.new(0, 2, 0)
+            t.rigid.Attachment0.CFrame = CFrame.new(0, 2, 0)
+        "#);
+        run(10, r#"
+            local t = _G.t
+            local function up(what, now, before)
+                local d = now - before
+                assert(d.Y > 1.8 and d.Y < 2.2, what .. " moved " .. tostring(d))
+            end
+            up("Motor6D.C0", _G.at(t.r6.Torso, t.r6["Right Arm"]), t.a)
+            up("shoulder attachment", _G.at(t.r15.UpperTorso, t.r15.RightUpperArm), t.b)
+            up("Weld.C0", _G.at(t.r6.Head, t.welded), t.c)
+            up("RigidConstraint attachment", _G.at(t.r15.Head, t.fixed), t.d)
+            t.n = 0
+            t.step = game:GetService("RunService").Stepped:Connect(function()
+                t.n += 1
+                t.r6.Torso["Right Shoulder"].C1 *= CFrame.new(0, 0.01, 0)
+            end)
+            t.a = _G.at(t.r6.Torso, t.r6["Right Arm"])
+        "#);
+        run(60, r#"
+            local t = _G.t
+            t.step:Disconnect()
+            local d = (_G.at(t.r6.Torso, t.r6["Right Arm"]) - t.a).Magnitude
+            assert(t.n >= 50 and math.abs(d - t.n * 0.01) < 0.03, "each frame: " .. d .. " after " .. t.n)
         "#);
     }
 

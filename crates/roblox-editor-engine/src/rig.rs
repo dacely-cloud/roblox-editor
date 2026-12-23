@@ -1530,7 +1530,26 @@ fn push_rigid_edge(
     }
 }
 
+/// Whether `joints_key` of `model` sees `joint`'s frames.
+pub fn in_joints_key(doc: &Document, model: Ref, joint: Ref) -> bool {
+    doc.class_of(joint).is_some_and(|c| is_rig_joint(&c)) && doc.is_ancestor(model, joint)
+}
+
 impl Rig {
+    /// Reads one joint's C0 and C1 (or attachments) again, after a script
+    /// moved them. False when the rig has to be read again: `joint` isn't one
+    /// of its own joints, or holds other parts now.
+    pub fn reframe(&mut self, doc: &Document, joint: Ref) -> bool {
+        let Some(j) = self.joints.iter_mut().find(|j| j.motor == joint) else { return false };
+        match joint_frames(doc, joint) {
+            Some((p0, p1, c0, c1)) if (p0, p1) == (j.part0, j.part1) => (j.c0, j.c1) = (c0, c1),
+            // (a Weld read from its Part1's side: `read`)
+            Some((p0, p1, c0, c1)) if (p1, p0) == (j.part0, j.part1) => (j.c0, j.c1) = (c1, c0),
+            _ => return false,
+        }
+        true
+    }
+
     /// Every non-root part posed by this rig (`joints` and `attached`).
     pub fn posed_parts(&self) -> impl Iterator<Item = Ref> + '_ {
         self.joints

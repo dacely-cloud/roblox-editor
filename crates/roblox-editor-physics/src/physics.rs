@@ -1787,6 +1787,12 @@ pub struct Physics {
     /// Rigid joints: joint → (Part0, Part1), and part → its joints.
     joints: HashMap<Ref, (Ref, Ref)>,
     adj: HashMap<Ref, Vec<Ref>>,
+    /// The attachments of `joints` that hold their parts by attachments
+    /// (RigidConstraint, AnimationConstraint) → those joints: an attachment
+    /// that moves is their C0 or C1 changing.
+    joints_at: HashMap<Ref, Vec<Ref>>,
+    /// Those joints → the attachments they are listed under in `joints_at`.
+    joint_atts: HashMap<Ref, [Option<Ref>; 2]>,
     collector: Collector,
     preview_clock_enabled: bool,
     preview_clock: (f32, u64, u64),
@@ -2263,6 +2269,8 @@ impl Physics {
             touch_pending: Vec::new(),
             joints: HashMap::default(),
             adj: HashMap::default(),
+            joints_at: HashMap::default(),
+            joint_atts: HashMap::default(),
             collector: Collector::default(),
             preview_clock_enabled: false,
             preview_clock: Default::default(),
@@ -2624,6 +2632,8 @@ impl Physics {
             touch_pending: Vec::new(),
             joints: HashMap::default(),
             adj: HashMap::default(),
+            joints_at: HashMap::default(),
+            joint_atts: HashMap::default(),
             collector: Collector::default(),
             preview_clock_enabled: false,
             preview_clock: Default::default(),
@@ -2826,6 +2836,8 @@ impl Physics {
         self.by_collider.clear();
         self.joints.clear();
         self.adj.clear();
+        self.joints_at.clear();
+        self.joint_atts.clear();
         self.movers.clear();
         self.ropes.clear();
         self.joint_cons.clear();
@@ -2942,6 +2954,14 @@ impl Physics {
                 }
                 touched.push(p);
             }
+            for att in self.joint_atts.remove(&j).into_iter().flatten().flatten() {
+                if let Some(list) = self.joints_at.get_mut(&att) {
+                    list.retain(|x| *x != j);
+                    if list.is_empty() {
+                        self.joints_at.remove(&att);
+                    }
+                }
+            }
         }
         let class = doc.class_of(j);
         // Only a kinematic AnimationConstraint (IsKinematic == true; Studio default is false)
@@ -2969,11 +2989,23 @@ impl Physics {
                     self.joints.insert(j, (a, b));
                     self.adj.entry(a).or_default().push(j);
                     self.adj.entry(b).or_default().push(j);
+                    if class.is_some_and(|c| matches!(c.as_str(), "RigidConstraint" | "AnimationConstraint")) {
+                        let atts = [ref_prop(doc, j, "Attachment0"), ref_prop(doc, j, "Attachment1")];
+                        for att in atts.into_iter().flatten() {
+                            self.joints_at.entry(att).or_default().push(j);
+                        }
+                        self.joint_atts.insert(j, atts);
+                    }
                     touched.extend([a, b]);
                 }
             }
         }
         touched
+    }
+
+    /// The rigid joints that hold their parts by the attachment `att`.
+    pub fn rigid_joints_at(&self, att: Ref) -> &[Ref] {
+        self.joints_at.get(&att).map_or(&[], Vec::as_slice)
     }
 
     fn neighbours(&self, r: Ref) -> impl Iterator<Item = Ref> + '_ {
@@ -3831,6 +3863,8 @@ impl Physics {
                     if name == cframe {
                         if self.parts.contains_key(&r) {
                             moved.push(r);
+                        } else {
+                            joint_moved.extend(self.rigid_joints_at(r));
                         }
                         continue;
                     }
@@ -4085,6 +4119,11 @@ impl Physics {
         if let Some(b) = self.world.bodies.get_mut(body) {
             b.recompute_mass_properties_from_colliders(&self.world.colliders);
             b.wake_up(true);
+        }
+        // (the solver's own sleep: rapier's wake alone is undone, and an
+        // assembly asleep publishes no poses)
+        if let Some(sv) = &mut self.studio {
+            sv.property_wake(body);
         }
         {
             let (mut lo, mut hi) = (
@@ -12337,6 +12376,98 @@ mod tests {
                 assert!((moved - drop).abs() < 0.2, "{class} {prop}: dropped {moved}");
             } else {
                 assert!(moved < drop, "{class} {prop}: raised {}", -moved);
+            }
+        }
+    }
+
+    /// So does a moved attachment: it is the constraint's own frame.
+    #[test]
+    fn a_moved_attachment_wakes_the_sleeping_assembly_it_holds() {
+        if crate::solver::kind() == crate::solver::SolverKind::Rapier {
+            return;
+        }
+        for class in ["RopeConstraint", "RodConstraint", "SpringConstraint", "BallSocketConstraint", "HingeConstraint", "PrismaticConstraint", "AlignPosition"] {
+            for (end, by) in [("Attachment0", -3.0f32), ("Attachment1", 3.0)] {
+                let mut doc = Document::new_place();
+                let ws = doc.workspace().unwrap();
+                let top = doc.dom.insert(ws, part("Top", Vec3::Y * 40.0, true));
+                let load = doc.dom.insert(ws, part("Load", Vec3::Y * 34.0, false));
+                // (those without a length hold the load clear of Top)
+                let at0 = if matches!(class, "RopeConstraint" | "RodConstraint" | "SpringConstraint") { 0.0f32 } else { -6.0 };
+                let frame = |y: f32| Variant::CFrame(CFrame::new(Vector3::new(0.0, y, 0.0), CFrame::identity().orientation));
+                let a0 = doc.dom.insert(top, InstanceBuilder::new("Attachment").with_property("CFrame", frame(at0)));
+                let a1 = doc.dom.insert(load, InstanceBuilder::new("Attachment"));
+                let mut b = InstanceBuilder::new(class).with_property("Attachment0", a0).with_property("Attachment1", a1);
+                b = match class {
+                    "RopeConstraint" | "RodConstraint" => b.with_property("Length", 6.0f32),
+                    "SpringConstraint" => {
+                        b.with_property("FreeLength", 6.0f32).with_property("Stiffness", 5000.0f32).with_property("Damping", 200.0f32)
+                    }
+                    // (its slide limited to nothing: held where Attachment0 is)
+                    "PrismaticConstraint" => b
+                        .with_property("LimitsEnabled", true)
+                        .with_property("LowerLimit", 0.0f32)
+                        .with_property("UpperLimit", 0.0f32),
+                    // (Attachment0 is the end it pulls to Attachment1)
+                    "AlignPosition" => b
+                        .with_property("Attachment0", a1)
+                        .with_property("Attachment1", a0)
+                        .with_property("RigidityEnabled", true),
+                    _ => b,
+                };
+                doc.dom.insert(top, b);
+                let mut p = Physics::new(&mut doc);
+                assert!(run_to_sleep(&mut p, &mut doc, load), "{class}: the load settles");
+                let y0 = pos_of(&doc, load).y;
+                let (att, y) = if end == "Attachment0" { (a0, at0 + by) } else { (a1, by) };
+                doc.set_prop_live(att, ustr("CFrame"), frame(y));
+                run(&mut p, &mut doc, 240);
+                let moved = pos_of(&doc, load).y - y0;
+                assert!((moved + 3.0).abs() < 0.3, "{class} {end}: moved {moved}");
+            }
+        }
+    }
+
+    /// A joint's C0 or C1, or the attachment that is one (RigidConstraint,
+    /// kinematic AnimationConstraint), moves: the parts of a sleeping assembly
+    /// take their new places in it and its root stays.
+    #[test]
+    fn a_moved_joint_reposes_a_sleeping_rigid_assembly() {
+        for class in ["RigidConstraint", "AnimationConstraint", "Weld", "Motor6D"] {
+            for (on_root, by) in [(true, 3.0f32), (false, -3.0)] {
+                let mut doc = Document::new_place();
+                let ws = doc.workspace().unwrap();
+                doc.dom.insert(ws, part("Floor", Vec3::Y * 10.0, true));
+                let base = doc.dom.insert(ws, part("Base", Vec3::Y * 12.0, false));
+                doc.set_prop_live(base, ustr("RootPriority"), Variant::Int32(5));
+                let arm = doc.dom.insert(ws, part("Arm", Vec3::Y * 12.0, false));
+                let a0 = doc.dom.insert(base, InstanceBuilder::new("Attachment"));
+                let a1 = doc.dom.insert(arm, InstanceBuilder::new("Attachment"));
+                let legacy = matches!(class, "Weld" | "Motor6D");
+                let mut b = InstanceBuilder::new(class);
+                b = if legacy {
+                    b.with_property("Part0", base).with_property("Part1", arm)
+                } else {
+                    b.with_property("Attachment0", a0).with_property("Attachment1", a1)
+                };
+                if class == "AnimationConstraint" {
+                    b = b.with_property("IsKinematic", true);
+                }
+                let joint = doc.dom.insert(base, b);
+                let mut p = Physics::new(&mut doc);
+                assert!(run_to_sleep(&mut p, &mut doc, base), "{class}: settles");
+                let at = pos_of(&doc, base);
+                let (target, key) = match (legacy, on_root) {
+                    (true, true) => (joint, "C0"),
+                    (true, false) => (joint, "C1"),
+                    (false, true) => (a0, "CFrame"),
+                    (false, false) => (a1, "CFrame"),
+                };
+                doc.set_prop_live(target, ustr(key), Variant::CFrame(CFrame::new(Vector3::new(0.0, by, 0.0), CFrame::identity().orientation)));
+                run(&mut p, &mut doc, 10);
+                let (base, arm) = (pos_of(&doc, base), pos_of(&doc, arm));
+                assert!((arm - base - Vec3::Y * 3.0).length() < 0.05, "{class} root {on_root}: {arm} on {base}");
+                assert!((base - at).length() < 0.2, "{class} root {on_root}: the root went from {at} to {base}");
             }
         }
     }
