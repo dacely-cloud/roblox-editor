@@ -4,7 +4,8 @@
 //! and gone after `IDLE` without any. The caller works on its own batch from
 //! the start and each thread that joins wakes the next, so a batch of tiny
 //! jobs is over before it costs more than one wake, while one of long jobs
-//! soon has every core.
+//! soon has every core. A batch like the last one of which was over within
+//! `ALONE` wakes nobody: the caller asks for help once it has worked that long.
 //!
 //! On wasm32 the embeddings have no threads (docs/WEB.md): the caller runs
 //! every job in turn. The build with atomics (docs/NEXA-PREVIEW.md, "Actors
@@ -12,6 +13,10 @@
 //! on the same memory, and each stays in `serve`.
 #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
 use std::collections::VecDeque;
+#[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
+use roblox_editor_core::time::Instant;
+#[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
+use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
 use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard};
 
@@ -72,22 +77,43 @@ pub(super) fn map<T: Send + 'static, R: Send + 'static>(items: Vec<T>, f: fn(T) 
     }
     let (tx, rx) = mpsc::channel();
     let batch = Arc::new(Batch { items: Mutex::new(items.into_iter().enumerate()), f, done: tx });
-    CREW.offer(batch.clone());
+    let mut alone = if LAST.load(Ordering::Relaxed) < ALONE { 0 } else { ALONE };
+    while alone < ALONE {
+        let Some(ns) = batch.step() else { break };
+        alone += ns;
+    }
+    if batch.left() > 0 {
+        CREW.offer(batch.clone());
+    }
     batch.work();
     drop(batch);
     let mut out: Vec<Option<R>> = (0..n).map(|_| None).collect();
+    let mut spent = 0;
     for _ in 0..n {
-        let (i, r) = rx.recv().expect("a crew job ends with its result");
+        let (i, r, ns) = rx.recv().expect("a crew job ends with its result");
         out[i] = Some(r);
+        spent += ns;
     }
+    LAST.store(spent, Ordering::Relaxed);
     out.into_iter().flatten().collect()
 }
+
+/// The work, in ns, that costs less than handing part of it to another
+/// thread: a wake, the caches it moves and the messages back.
+#[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
+const ALONE: u64 = 100_000;
+
+/// All threads' work on the last batch, in ns: a side's phases resemble the
+/// ones before, so it says whether to wake the crew at once.
+#[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
+static LAST: AtomicU64 = AtomicU64::new(u64::MAX);
 
 #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
 struct Batch<T, R> {
     items: Mutex<std::iter::Enumerate<std::vec::IntoIter<T>>>,
     f: fn(T) -> R,
-    done: mpsc::Sender<(usize, R)>,
+    /// Each item's place, result and time in ns.
+    done: mpsc::Sender<(usize, R, u64)>,
 }
 
 #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
@@ -98,13 +124,24 @@ trait Work: Send + Sync {
 }
 
 #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
+impl<T, R> Batch<T, R> {
+    /// Runs the next item and says how many ns it took; None when none is
+    /// left to take.
+    fn step(&self) -> Option<u64> {
+        let next = lock(&self.items).next();
+        let (i, item) = next?;
+        let start = Instant::now();
+        let result = (self.f)(item);
+        let ns = start.elapsed().as_nanos() as u64;
+        let _ = self.done.send((i, result, ns));
+        Some(ns)
+    }
+}
+
+#[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
 impl<T: Send, R: Send> Work for Batch<T, R> {
     fn work(&self) {
-        loop {
-            let next = lock(&self.items).next();
-            let Some((i, item)) = next else { return };
-            let _ = self.done.send((i, (self.f)(item)));
-        }
+        while self.step().is_some() {}
     }
 
     fn left(&self) -> usize {
