@@ -357,11 +357,40 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             roblox_editor_core::offline::enabled(),
         ))?;
     lua.set_named_registry_value("rs_wrap_deformer_refresh", refresh)?;
+    let place_tree = lua.create_function(|lua, ()| {
+        let tree = world(lua)?.d().avatar_rules();
+        tree.map_or(Ok(Value::Nil), |r| inst_value(lua, r))
+    })?;
+    let made = lua.create_function(|lua, h: Value| {
+        let w = world(lua)?;
+        Ok(opt_inst(&h).is_some_and(|r| w.side == Side::Client && w.server_humanoids.contains(&r)))
+    })?;
+    let set_collision = lua.create_function(|lua, (h, single, collidable): (Value, bool, bool)| {
+        let Some(h) = opt_inst(&h) else { return Ok(()) };
+        super::anim::set_collision_rules(lua, h, single, collidable);
+        world(lua)?.avatar_colliders |= single;
+        Ok(())
+    })?;
+    let rules: mlua::Table = lua
+        .load(include_str!("avatar_place_rules.luau"))
+        .set_name("=roblox_editor.avatar.rules")
+        .call((place_tree, made, set_collision))?;
+    lua.set_named_registry_value("rs_avatar_rules_step", rules.get::<mlua::Function>("step")?)?;
+    lua.set_named_registry_value("rs_avatar_rules_died", rules.get::<mlua::Function>("died")?)?;
     Ok(())
+}
+
+/// The avatar rules at a Humanoid's death, before Died's handlers.
+pub(super) fn died(lua: &Lua, humanoid: Ref) -> mlua::Result<()> {
+    lua.named_registry_value::<mlua::Function>("rs_avatar_rules_died")?.call(inst_value(lua, humanoid)?)
 }
 
 pub fn step(lua: &Lua, _dt: f64) -> mlua::Result<()> {
     face::step(lua)?;
+    if world(lua).is_ok_and(|w| w.avatar_colliders) {
+        let left: bool = lua.named_registry_value::<mlua::Function>("rs_avatar_rules_step")?.call(())?;
+        world(lua)?.avatar_colliders = left;
+    }
     let doc_id = match world(lua) {
         Ok(w) => w.d().id,
         Err(_) => return Ok(()),
@@ -383,6 +412,10 @@ pub fn step(lua: &Lua, _dt: f64) -> mlua::Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "avatar_place_rules_tests.rs"]
+mod place_rules_tests;
 
 #[cfg(test)]
 mod tests {

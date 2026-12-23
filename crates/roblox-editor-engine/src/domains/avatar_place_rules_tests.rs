@@ -1,0 +1,213 @@
+//! AvatarRules on a character (avatar_place_rules.luau).
+use crate::runtime::{RunMode, Runtime, World};
+use rbx_dom_weak::InstanceBuilder;
+use roblox_editor_core::doc::Document;
+
+/// A standard R15 body `m`, its Humanoid `h` and root, and a script's checks.
+const RIG: &str = r#"
+local m = game.Players:CreateHumanoidModelFromDescription(Instance.new("HumanoidDescription"), Enum.HumanoidRigType.R15)
+m.Parent = workspace
+local h, root = m.Humanoid, m.HumanoidRootPart
+local E = Enum
+local function near(a, b, what) assert(math.abs(a - b) < 1e-3, `{what}: {a}, not {b}`) end
+local function refused(rules, ...)
+    local ok, err = pcall(h.ApplyAvatarRulesAsync, h, rules)
+    assert(not ok, "accepted")
+    for _, part in { ... } do assert(string.find(err, part, 1, true), `{part} in {err}`) end
+end
+local function collision(t) h:ApplyAvatarRulesAsync({ AvatarRules = { AvatarCollisionRules = t } }) end
+"#;
+
+fn check(source: &str, frames: usize) {
+    let mut d = Document::new_place();
+    let services = d.find_child(d.dom.root_ref(), "ServerScriptService").unwrap();
+    let script = InstanceBuilder::new("Script").with_property("Source", format!("{RIG}{source}\nprint('rules-pass')"));
+    let script = d.dom.insert(services, script);
+    let rt = Runtime::new().unwrap();
+    rt.enter(World::new(d, RunMode::Run));
+    rt.bind_globals().unwrap();
+    rt.run_script(script);
+    let mut dead = false;
+    for _ in 0..frames {
+        rt.step(1.0 / 60.0);
+        // (Died at no health is the game's Humanoid step's to fire)
+        let dying = rt.world_mut().and_then(|w| {
+            let d = w.d();
+            let ws = d.workspace()?;
+            d.dom.descendants_of(ws).map(|i| i.referent()).find(|&r| {
+                d.class_of(r).is_some_and(|c| c == "Humanoid")
+                    && matches!(d.prop(r, "Health"), Some(rbx_dom_weak::types::Variant::Float32(h)) if h <= 0.0)
+            })
+        });
+        if let Some(h) = dying.filter(|_| !dead) {
+            dead = true;
+            rt.fire(h, "Died", vec![]);
+        }
+    }
+    let output = rt.leave().output;
+    assert!(output.iter().any(|(_, s)| s.starts_with("rules-pass")), "{output:#?}");
+}
+
+#[test]
+fn trees_and_tables_are_checked_whole() {
+    check(
+        r#"
+local r = Instance.new("AvatarRules")
+local body = Instance.new("AvatarBodyRules", r)
+assert(body.HeadOverride == -1 and body.AvatarType == E.GameAvatarType.R15)
+local c = Instance.new("AvatarCollisionRules", r)
+assert(c.HitboxSize == Vector3.new(2, 5.5, 1) and c.SingleColliderSize == Vector3.new(2, 3, 1))
+assert(c.BodyPartsCollidableOnDeath and c.TouchAndQueryDetectionMode.Name == "UseParts")
+h:ApplyAvatarRulesAsync(r)
+Instance.new("AvatarBodyRules", r)
+refused(r, "more than one AvatarBodyRules")
+refused(Instance.new("AvatarRules"), "no sub-rules children")
+refused({ AvatarRules = { AvatarCollisionRules = { Nope = 1, HitboxSize = 4 }, Other = {} } },
+    "'Nope' is not a property of AvatarCollisionRules", "HitboxSize: Vector3 expected, got number", "'Other' is not a category")
+refused(5, "Unable to cast value to Object")
+h:ApplyAvatarRulesAsync()
+"#,
+        5,
+    );
+}
+
+#[test]
+fn a_single_collider_stands_for_the_body() {
+    check(
+        r#"
+local stood = h.HipHeight + root.Size.Y / 2
+collision({ CollisionMode = "SingleCollider", TouchAndQueryDetectionMode = "UseHitbox" })
+local box, hit = m.CollisionPart, m.HitboxPart
+assert(box.CanCollide and not box.CanTouch and not box.CanQuery and box.Transparency == 1)
+assert(box.Size == Vector3.new(2, 3, 1))
+local top = m.Head.Position.Y + m.Head.Size.Y / 2
+near(box.Position.Y + 1.5, top, "the collider's top")
+assert(not hit.CanCollide and hit.Massless and hit.CanTouch and hit.CanQuery and hit.Size == Vector3.new(2, 5.5, 1))
+near(h.HipHeight + root.Size.Y / 2, stood, "stands where it stood")
+for _, p in m:GetChildren() do
+    if p:IsA("BasePart") and p ~= box and p ~= hit then
+        assert(not p.CanCollide and not p.CanTouch and not p.CanQuery, p.Name)
+        assert(p.Massless == (p ~= root), p.Name)
+    end
+end
+m.Head.CanCollide = true
+task.wait(0.1)
+assert(not m.Head.CanCollide, "kept so each step")
+h.EvaluateStateMachine = false
+m.Head.CanCollide = true
+task.wait(0.1)
+assert(m.Head.CanCollide, "unless the states don't run")
+h.EvaluateStateMachine = true
+-- Taller than the body: it stands on the floor.
+collision({ CollisionMode = E.AvatarSettingsCollisionMode.SingleCollider, SingleColliderSize = Vector3.new(2, 9, 1) })
+near(m.CollisionPart.Position.Y - 4.5, root.Position.Y - stood, "the collider's foot")
+assert(m:FindFirstChild("HitboxPart") == nil and m.Head.CanTouch and not root.CanTouch)
+collision({})
+assert(m:FindFirstChild("CollisionPart") == nil and m.UpperTorso.CanCollide and root.CanTouch and not m.UpperTorso.Massless)
+near(h.HipHeight + root.Size.Y / 2, stood, "as before")
+"#,
+        30,
+    );
+}
+
+#[test]
+fn death_takes_the_hitbox_first_and_a_broken_weld_kills() {
+    check(
+        r#"
+local seen
+h.Died:Connect(function() seen = m:FindFirstChild("HitboxPart") == nil and not root.CanCollide end)
+collision({ CollisionMode = "SingleCollider", TouchAndQueryDetectionMode = "UseHitbox", BodyPartsCollidableOnDeath = false })
+local weld = m.CollisionPart:FindFirstChildOfClass("Weld")
+weld.Enabled = false
+task.wait(0.1)
+assert(h.Health > 0, "a disabled weld kills nobody")
+weld:Destroy()
+task.wait(0.1)
+assert(h.Health == 0 and seen, `dead, without its hitbox: {h.Health} {seen}`)
+m.Head.CanCollide = true
+task.wait(0.1)
+assert(not m.Head.CanCollide)
+"#,
+        40,
+    );
+}
+
+#[test]
+fn a_model_made_from_a_description_follows_its_rules() {
+    check(
+        r#"
+local d = Instance.new("HumanoidDescription")
+local rules = Instance.new("AvatarRules", d)
+local c = Instance.new("AvatarCollisionRules", rules)
+c.CollisionMode = E.AvatarSettingsCollisionMode.SingleCollider
+local b = Instance.new("AvatarBodyRules", rules)
+b.ScaleMode, b.CustomWorldHeight = E.AvatarSettingsScaleMode.CustomScale, NumberRange.new(7, 7)
+local make = function() return game.Players:CreateHumanoidModelFromDescriptionAsync(d, E.HumanoidRigType.R15) end
+local plain = make()
+assert(not plain:FindFirstChild("CollisionPart"), "only with UseAvatarSettings")
+d.UseAvatarSettings = true
+local made = make()
+assert(made:FindFirstChild("CollisionPart"))
+near(made.Humanoid:GetAppliedDescription().HeightScale, 1.2826929, "height")
+task.wait(0.1)
+made.Parent = workspace
+made.Head.CanCollide = true
+task.wait(0.1)
+assert(not made.Head.CanCollide, "its rules still hold")
+"#,
+        40,
+    );
+}
+
+#[test]
+fn body_rules_limit_the_build_and_then_the_height() {
+    check(
+        r#"
+local d = h:GetAppliedDescription()
+d.WidthScale, d.HeightScale = 0.8, 1.05
+h:ApplyDescription(d)
+h:ApplyAvatarRulesAsync({ AvatarRules = { AvatarBodyRules = {
+    BuildMode = "CustomBuild", CustomBuildWidth = NumberRange.new(0.9, 1), CustomBuildHeight = NumberRange.new(1, 1),
+    ScaleMode = "CustomScale", CustomWorldHeight = NumberRange.new(7, 8),
+} } })
+local got = h:GetAppliedDescription()
+near(got.HeightScale, 1.2826929, "height")
+near(got.WidthScale, 0.9 * 1.2826929, "its proportions stay")
+"#,
+        10,
+    );
+}
+
+#[test]
+fn accessory_rules_limit_what_sticks_out() {
+    check(
+        r#"
+local function hat(size)
+    local a = Instance.new("Accessory")
+    local handle = Instance.new("Part", a)
+    handle.Name, handle.Size = "Handle", size
+    local at = Instance.new("Attachment", handle)
+    at.Name, at.Position = "HatAttachment", Vector3.new(0, -size.Y / 2, 0)
+    Instance.new("ParticleEmitter", handle)
+    Instance.new("Beam", handle)
+    Instance.new("Sound", handle)
+    Instance.new("ModuleScript", a)
+    h:AddAccessory(a)
+    return a, handle
+end
+local function rules(t) h:ApplyAvatarRulesAsync({ AvatarRules = { AvatarAccessoryRules = t } }) end
+local a, handle = hat(Vector3.new(1, 4, 1))
+local tall = handle.Size.Y
+rules({ EnableVFX = false, EnableSound = false })
+assert(not handle:FindFirstChildOfClass("ParticleEmitter") and not handle:FindFirstChildOfClass("Sound"))
+assert(handle:FindFirstChildOfClass("Beam") and a:FindFirstChildOfClass("ModuleScript"))
+rules({ AccessoryMode = "CustomLimit", LimitBounds = Vector3.new(100, 200, 100) })
+assert(a.Parent == m and handle.Size.Y == tall, `within: {handle.Position} {handle.Size} {a.Parent} {m.Head.Position}`)
+rules({ AccessoryMode = "CustomLimit", LimitBounds = Vector3.new(100, 25, 100), LimitMethod = "Scale" })
+assert(a.Parent == m and handle.Size.Y < tall and handle.Size.Y > 0.5, "shrunk: " .. handle.Size.Y)
+rules({ AccessoryMode = "CustomLimit" })
+assert(a.Parent == nil, "removed")
+"#,
+        10,
+    );
+}

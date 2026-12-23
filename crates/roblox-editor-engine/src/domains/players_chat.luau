@@ -372,6 +372,11 @@ M.GetFriendsWhoPlayedAsync = function(self) return {} end
 -- Whether a load of `player`'s character takes the avatar's appearance: no
 -- StarterCharacter, and a description given or the player's and
 -- StarterPlayer's appearance on (REE server.luau Load).
+-- (no StarterCharacter stands in for the players' own)
+local function has_own_avatar()
+	local sp = svc.StarterPlayer
+	return not (sp and sp:FindFirstChild("StarterCharacter"))
+end
 local function takes_appearance(player, desc)
 	local sp = svc.StarterPlayer
 	local template = sp and sp:FindFirstChild("StarterCharacter")
@@ -381,6 +386,10 @@ local function takes_appearance(player, desc)
 end
 
 -- LoadCharacter: server only; yields until the new character is added.
+-- The AvatarRules a player's next character comes with
+-- (LoadCharacterWithAvatarRulesAsync), and the ones whose description is put
+-- on after the spawn: their rules follow it.
+local spawn_rules, described = {}, {}
 local function load_character(self, desc)
 	if not on_server() then fail("LoadCharacter can only be called by the backend server") end
 	if not is_a(self, "Player") then fail("Expected ':' not '.' calling member function LoadCharacter") end
@@ -398,13 +407,24 @@ local function load_character(self, desc)
 	end
 	local done = false
 	local conn
+	local rules_ok, rules = true, nil
+	if desc then
+		rules_ok, rules = pcall(__rs_avatar_rules.of_description, "Player:LoadCharacterWithHumanoidDescriptionAsync()", desc)
+		if not rules_ok then fail(rules) end
+	end
+	described[self] = desc ~= nil or nil
 	conn = self.CharacterAdded:Connect(function(char)
 		done = true
 		conn:Disconnect()
 		if desc then
 			local hum = char:FindFirstChildOfClass("Humanoid")
 			if hum then
+				__rs_avatar_rules.busy[hum] = true
 				pcall(hum.ApplyDescription, hum, desc)
+				__rs_avatar_rules.busy[hum] = nil
+				if has_own_avatar() then
+					__rs_avatar_rules.spawned(hum, rules)
+				end
 				if __rs_play_spawn_effect then
 					pcall(__rs_play_spawn_effect, self, char)
 				end
@@ -437,9 +457,19 @@ local function load_with_desc(self, desc)
 end
 M.LoadCharacterWithHumanoidDescription = load_with_desc
 M.LoadCharacterWithHumanoidDescriptionAsync = load_with_desc
--- Avatar rules come from the experience's settings; a Studio Play test
--- uses the place's (StarterPlayer) ones, which the loader applies.
-M.LoadCharacterWithAvatarRulesAsync = function(self) load_character(self) end
+M.LoadCharacterWithAvatarRulesAsync = function(self, rules)
+	if not on_server() then fail("LoadCharacterWithAvatarRulesAsync can only be called by the backend server") end
+	if rules == nil then fail("Argument 1 missing or nil") end
+	local spec, has = __rs_avatar_rules.read("Player:LoadCharacterWithAvatarRulesAsync()", rules)
+	spawn_rules[self] = spec
+	R.spawn_rig(self, if has.AvatarBodyRules then spec.AvatarBodyRules.AvatarType.Value else nil)
+	local ok, err = pcall(load_character, self)
+	R.spawn_rig(self, nil)
+	if not ok then
+		spawn_rules[self] = nil
+		fail(err)
+	end
+end
 
 M.RequestStreamAroundAsync = function(self, pos, timeout)
 	if typeof(pos) ~= "Vector3" then fail("Unable to cast value to Vector3") end
@@ -665,8 +695,15 @@ M.GetHumanoidDescriptionFromOutfitId = function(self, oid)
 end
 M.GetHumanoidDescriptionFromOutfitIdAsync = M.GetHumanoidDescriptionFromOutfitId
 M.CreateHumanoidModelFromDescription = function(self, desc, rig, ...)
+	local rules = if typeof(desc) == "Instance" and desc:IsA("HumanoidDescription")
+		then __rs_avatar_rules.of_description("Players:CreateHumanoidModelFromDescriptionAsync()", desc) else nil
 	await_prefetch(R.prefetch_desc_assets(desc, rig))
-	return R.call_players(self, "CreateHumanoidModelFromDescription", desc, rig, ...)
+	local model = R.call_players(self, "CreateHumanoidModelFromDescription", desc, rig, ...)
+	local humanoid = rules and model and model:FindFirstChildOfClass("Humanoid")
+	if humanoid then
+		__rs_avatar_rules.carry_out(humanoid, rules)
+	end
+	return model
 end
 M.CreateHumanoidModelFromDescriptionAsync = M.CreateHumanoidModelFromDescription
 M.CreateHumanoidModelFromUserId = function(self, uid)
@@ -1910,6 +1947,12 @@ function __rs_character_appearance_loaded(player, character)
 			description.Name = "HumanoidDescription"
 			description.Parent = humanoid
 		end
+	end
+	local rules, own = spawn_rules[player], described[player]
+	spawn_rules[player], described[player] = nil, nil
+	if humanoid and not own and player.Character == character and takes_appearance(player, nil) and has_own_avatar() then
+		local ok, err = pcall(__rs_avatar_rules.spawned, humanoid, rules)
+		if not ok then warn(err) end
 	end
 	if player.Character == character then
 		R.fire(player, "CharacterAppearanceLoaded", character)

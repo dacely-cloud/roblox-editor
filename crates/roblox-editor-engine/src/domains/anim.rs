@@ -64,6 +64,8 @@ pub mod anim_retarget;
 /// after the PreAnimation handlers.
 pub const HOOK_TWEEN: &str = "\0tween";
 pub const HOOK_ANIMATE: &str = "\0animate";
+/// The avatar rules at a character's death, ahead of Died's handlers.
+pub const HOOK_DIED: &str = "\0died";
 
 /// The frame hook that follows a RunService event on this side, if any.
 pub fn hook_after(side: Side, event: &str) -> Option<&'static str> {
@@ -86,12 +88,12 @@ pub fn hook_before(side: Side, event: &str) -> Option<&'static str> {
 }
 
 /// Runs a queued frame hook (from the signal flush / dispatch).
-pub fn run_hook(lua: &Lua, name: &str, args: &[Value]) {
+pub fn run_hook(lua: &Lua, r: Ref, name: &str, args: &[Value]) {
     let dt = match args.first() {
         Some(Value::Number(n)) => *n,
         _ => 0.0,
     };
-    let r = match name {
+    let ran = match name {
         HOOK_TWEEN => {
             let _s = roblox_editor_core::bench::scope("tween_step");
             anim_tween::step(lua, dt)
@@ -100,9 +102,10 @@ pub fn run_hook(lua: &Lua, name: &str, args: &[Value]) {
             let _s = roblox_editor_core::bench::scope("animate_step");
             animate(lua, dt)
         }
+        HOOK_DIED => super::avatar::died(lua, r),
         _ => Ok(()),
     };
-    if let Err(e) = r {
+    if let Err(e) = ran {
         if let Ok(mut w) = world(lua) {
             w.output.push((roblox_editor_core::log::Level::Error, format!("{name}: {e}")));
         }
@@ -310,6 +313,20 @@ fn can_collide_on_death(
         return decided.map(|_| false);
     }
     decided
+}
+
+/// The collision rules a Humanoid has now, for UsesAvatarCollider and
+/// GetCanCollideOnDeath: whether they made the single collider, and
+/// BodyPartsCollidableOnDeath (avatar_place_rules.luau).
+pub(super) fn set_collision_rules(lua: &Lua, humanoid: Ref, single: bool, collidable: bool) {
+    state(lua).collision_rules.insert(humanoid, (single, collidable));
+}
+
+/// Whether a dead character's part collides, `fallback` where no avatar
+/// rules decide it.
+pub fn collides_on_death(lua: &Lua, humanoid: Ref, part: Ref, fallback: bool) -> bool {
+    let rules = state(lua).collision_rules.get(&humanoid).copied();
+    world(lua).ok().and_then(|w| can_collide_on_death(w.d(), humanoid, part, rules)).unwrap_or(fallback)
 }
 
 fn state(lua: &Lua) -> mlua::AppDataRefMut<'_, AnimState> {
@@ -1490,10 +1507,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) 
             let part = opt_inst(&arg_at(args, 1))
                 .ok_or_else(|| rt_err("GetCanCollideOnDeath must be passed a non-nil part."))?;
             let fallback = !matches!(arg_at(args, 2), Value::Nil | Value::Boolean(false));
-            let rules = state(lua).collision_rules.get(&this).copied();
-            let w = world(lua)?;
-            let v = can_collide_on_death(w.d(), this, part, rules).unwrap_or(fallback);
-            Ok(MultiValue::from_iter([Value::Boolean(v)]))
+            Ok(MultiValue::from_iter([Value::Boolean(collides_on_death(lua, this, part, fallback))]))
         }
         "SetDesiredAngle" => {
             let v = match arg_at(args, 1) {
@@ -1794,16 +1808,6 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     lua.globals().set(
         "__rs_anim_joint_upgrade",
         lua.create_function(|lua, ()| Ok(crate::rig::joint_upgrade(world(lua)?.d())))?,
-    )?;
-    // ApplyAvatarRulesAsync's collision rules, for UsesAvatarCollider and
-    // GetCanCollideOnDeath: (humanoid, made the single collider, BodyPartsCollidableOnDeath).
-    lua.globals().set(
-        "__rs_anim_collision_rules",
-        lua.create_function(|lua, (h, single, collidable): (Value, bool, bool)| {
-            let h = opt_inst(&h).ok_or_else(|| rt_err("Humanoid expected"))?;
-            state(lua).collision_rules.insert(h, (single, collidable));
-            Ok(())
-        })?,
     )?;
     lua.globals().set(
         "__rs_anim_joint_spec",
@@ -2821,7 +2825,7 @@ nd:AddInputPin("A"); nd:AddInputPin("B"); nd:AddInputPin("A"); nd:RemoveInputPin
 task.wait()
 assert(pins == 4 and table.concat(nd:GetOrderedInputPinNames(), "") == "ABA")
 assert(select(2, pcall(h.PlayEmote, h, "wave")) == "No emote exists with name wave")
-assert(select(2, pcall(h.ApplyAvatarRulesAsync, h, nil)) == "Argument 1 missing or nil")
+assert(select(2, pcall(h.ApplyAvatarRulesAsync, h, nil)) == "AvatarSettings service not found")
 assert(select(2, pcall(h.ApplyAvatarRulesAsync, h, Instance.new("AvatarRules"))) == "AvatarSettings service not found")
 local motor = Instance.new("Motor"); motor:SetDesiredAngle(1); assert(motor.DesiredAngle == 1)
 assert(motor.Active == false)

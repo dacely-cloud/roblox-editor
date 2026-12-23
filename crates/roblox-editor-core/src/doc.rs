@@ -1755,6 +1755,10 @@ pub fn new_part(
     b
 }
 
+/// On a Player while its character loads with avatar rules of its own: the
+/// rig they ask for (Enum.GameAvatarType).
+pub const SPAWN_RIG: &str = "InternalSpawnRig";
+
 impl Document {
     fn from_dom(mut dom: WeakDom, kind: DocKind, path: Option<PathBuf>, title: String) -> Self {
         // Instances of a class share their common property values from here
@@ -3948,6 +3952,17 @@ impl Document {
             }
         }
         out
+    }
+
+    /// The place's own `AvatarRules` tree: `StarterPlayer`'s, else
+    /// `AvatarSettings`'s.
+    pub fn avatar_rules(&self) -> Option<Ref> {
+        let root = self.dom.root_ref();
+        ["StarterPlayer", "AvatarSettings"].iter().find_map(|n| {
+            let service = self.find_child(root, n)?;
+            let children = self.dom.get_by_ref(service)?.children();
+            children.iter().copied().find(|c| self.class_of(*c).is_some_and(|k| k == "AvatarRules"))
+        })
     }
 
     /// Explicit `Enum.GameAvatarType` stored in the place (`0` = R6, `1` = R15,

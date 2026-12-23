@@ -5769,7 +5769,11 @@ impl Game {
         // StarterPlayer.StarterCharacter: a Model with a Humanoid is cloned
         // as every player's character, without their avatar (as on Roblox).
         let starter = self.starter_character();
-        let (chosen, source) = self.rig_choice();
+        let (chosen, source) = match doc::enum_u32(self.doc.prop(player, doc::SPAWN_RIG)) {
+            Some(0) => (RigType::R6, RigSource::Place),
+            Some(1) => (RigType::R15, RigSource::Place),
+            _ => self.rig_choice(),
+        };
         let rig_type = starter.map_or(chosen, |(_, rig)| rig);
         let rig_name = |r: RigType| if r == RigType::R15 { "R15" } else { "R6" };
         let mut why = format!(
@@ -6643,10 +6647,10 @@ impl Game {
                 self.record(RepOp::Prop(b, "Enabled".into()));
             }
         }
-        for r in &parts {
+        let collides = self.death_collisions(humanoid, &parts);
+        for (r, on) in parts.iter().zip(collides) {
             if let Some(inst) = self.doc.dom.get_by_ref_mut(*r) {
-                inst.properties
-                    .insert(ustr("CanCollide"), Variant::Bool(true));
+                inst.properties.insert(ustr("CanCollide"), Variant::Bool(on));
             }
             self.doc.mark_prop(*r, ustr("CanCollide"));
             // (The client reads it too: Studio's probe T14 sees every limb
@@ -6692,6 +6696,18 @@ impl Game {
                 self.player_name()
             ));
         }
+    }
+
+    /// Which of a dead character's parts collide from now on: all of them,
+    /// unless its avatar rules say otherwise.
+    fn death_collisions(&mut self, humanoid: Ref, parts: &[Ref]) -> Vec<bool> {
+        let mut out = vec![true; parts.len()];
+        self.with_side(Side::Server, |rt, _, _| {
+            for (on, r) in out.iter_mut().zip(parts) {
+                *on = roblox_editor_engine::runtime::domains::anim::collides_on_death(&rt.lua, humanoid, *r, true);
+            }
+        });
+        out
     }
 
     /// The order a death breaks `joints` (the model's, in its tree order):
@@ -6844,9 +6860,10 @@ impl Game {
             self.doc.mark_prop(b, ustr("Enabled"));
             self.record(RepOp::Prop(b, "Enabled".into()));
         }
-        for r in &parts {
+        let collides = self.death_collisions(humanoid, &parts);
+        for (r, on) in parts.iter().zip(collides) {
             if let Some(inst) = self.doc.dom.get_by_ref_mut(*r) {
-                inst.properties.insert(ustr("CanCollide"), Variant::Bool(true));
+                inst.properties.insert(ustr("CanCollide"), Variant::Bool(on));
             }
             self.doc.mark_prop(*r, ustr("CanCollide"));
             self.record(RepOp::Prop(*r, "CanCollide".into()));

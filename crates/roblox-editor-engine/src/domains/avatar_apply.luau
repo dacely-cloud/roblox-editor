@@ -811,12 +811,22 @@ local function apply(self, d, reset, name)
 	fire(self, "ApplyDescriptionFinished", desc)
 end
 
+-- With UseAvatarSettings the avatar rules follow the description.
+local function apply_with_rules(self, d, reset, name)
+	local R = __rs_avatar_rules
+	local spec = if typeof(d) == "Instance" and d:IsA("HumanoidDescription") and not R.busy[self]
+		then R.of_description("Humanoid::" .. name .. "()", d) else nil
+	apply(self, d, reset, name)
+	if spec then
+		R.carry_out(self, spec)
+	end
+end
 M.ApplyDescription = function(self, d, verification)
-	apply(self, d, false, "ApplyDescription")
+	apply_with_rules(self, d, false, "ApplyDescription")
 end
 M.ApplyDescriptionAsync = M.ApplyDescription
 M.ApplyDescriptionReset = function(self, d, verification)
-	apply(self, d, true, "ApplyDescriptionReset")
+	apply_with_rules(self, d, true, "ApplyDescriptionReset")
 end
 M.ApplyDescriptionResetAsync = M.ApplyDescriptionReset
 
