@@ -208,7 +208,7 @@ impl StaticLayout {
         cell.members.insert(r);
         cell.pending += 1;
         cell.gen += 1;
-        cell.dirty_at.get_or_insert_with(sim_clock::now);
+        cell.dirty_at.get_or_insert_with(sim_clock::scenery_now);
     }
 
     /// A stationary pending mesh can become visible or change draw keys
@@ -283,7 +283,7 @@ impl StaticLayout {
             }
             if cell.building {
                 cell.gen += 1;
-                cell.dirty_at.get_or_insert_with(sim_clock::now);
+                cell.dirty_at.get_or_insert_with(sim_clock::scenery_now);
             }
         }
     }
@@ -361,7 +361,7 @@ impl Renderer {
                     && ((c.pending > 0
                         && (first
                             || c.pending >= mech::PENDING_MAX
-                            || c.dirty_at.is_some_and(|t| sim_clock::since(t).as_secs_f32() >= settle)))
+                            || c.dirty_at.is_some_and(|t| sim_clock::scenery_since(t).as_secs_f32() >= settle)))
                         || (c.hidden as usize >= mech::STATIC_COMPACT_MIN && c.hidden * 4 > c.used))
             })
             .map(|(i, c)| {
@@ -577,7 +577,7 @@ mod tests {
             draws: Vec::new(),
             bias: 0.0,
             state: ItemState::Pending,
-            moved: sim_clock::now(),
+            moved: sim_clock::scenery_now(),
             cell: NO_CELL,
         };
         layout.join(r, &mut item);

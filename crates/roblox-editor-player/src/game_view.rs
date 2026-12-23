@@ -3510,7 +3510,7 @@ impl Game {
         .then(|| {
             let _p = roblox_editor_core::bench::scope("env_probe");
             let revision = self.renderer.as_ref().map_or(0, |r| r.static_gen());
-            let now = roblox_editor_core::sim_clock::since(started).as_secs_f64();
+            let now = roblox_editor_core::sim_clock::scenery_since(started).as_secs_f64();
             let dt = ctx.input(|i| i.unstable_dt);
             let (doc, scene) = (&self.doc, &self.scene);
             let ray = |o: Vec3, d: Vec3, len: f32| roblox_editor_engine::env_probe::world_ray(doc, scene, o, d, len, &|_| false);
@@ -3592,7 +3592,7 @@ impl Game {
                         lines: &lines,
                         sky: self.cam.ortho.is_none(),
                         water: roblox_editor_render::water::WaterLook {
-                            time: std::env::var("ROBLOX_EDITOR_CAPTURE_WATER_TIME").ok().and_then(|s| s.parse().ok()).unwrap_or_else(|| roblox_editor_core::sim_clock::since(started).as_secs_f32()),
+                            time: std::env::var("ROBLOX_EDITOR_CAPTURE_WATER_TIME").ok().and_then(|s| s.parse().ok()).unwrap_or_else(|| roblox_editor_core::sim_clock::scenery_since(started).as_secs_f32()),
                             ..self.water_waves
                         },
                         clouds: quality.is_none_or(|p| p.clouds())
@@ -4066,7 +4066,7 @@ impl LightingState {
         }
         let since = self
             .lightgrid_at
-            .map(|t| roblox_editor_core::sim_clock::since(t).as_secs_f32())
+            .map(|t| roblox_editor_core::sim_clock::scenery_since(t).as_secs_f32())
             .unwrap_or(f32::INFINITY);
         let mut wait_s: Option<f32> = None;
         let mut want = |rem: f32| {
@@ -4092,7 +4092,7 @@ impl LightingState {
         if self.lightgrid_local_dirty {
             let local_since = self
                 .lightgrid_local_at
-                .map(|t| roblox_editor_core::sim_clock::since(t).as_secs_f32())
+                .map(|t| roblox_editor_core::sim_clock::scenery_since(t).as_secs_f32())
                 .unwrap_or(f32::INFINITY);
             let cadence = if cfg!(target_arch = "wasm32") { 0.25 } else { 0.0 };
             want(cadence - local_since);
@@ -4100,7 +4100,7 @@ impl LightingState {
         if self.lightocc_dirty {
             let occ_since = self
                 .lightocc_at
-                .map(|t| roblox_editor_core::sim_clock::since(t).as_secs_f32())
+                .map(|t| roblox_editor_core::sim_clock::scenery_since(t).as_secs_f32())
                 .unwrap_or(f32::INFINITY);
             let cadence = if cfg!(target_arch = "wasm32") {
                 4.0
@@ -4447,9 +4447,9 @@ impl Game {
             // The same faces turned: turn the prepared ones again.
             let st = &mut self.lighting;
             if let Some(base) = st.sky_base.clone().filter(|_| {
-                sky_turn_due(st.sky_orient, orient, st.sky_job.is_some(), st.sky_turned_at.map(roblox_editor_core::sim_clock::since))
+                sky_turn_due(st.sky_orient, orient, st.sky_job.is_some(), st.sky_turned_at.map(roblox_editor_core::sim_clock::scenery_since))
             }) {
-                st.sky_turned_at = Some(roblox_editor_core::sim_clock::now());
+                st.sky_turned_at = Some(roblox_editor_core::sim_clock::scenery_now());
                 let (tx, rx) = std::sync::mpsc::channel();
                 let _ = roblox_editor_core::task::spawn_named("sky-turn", move || {
                     let sky = turn_sky(&base, orient);
@@ -4497,7 +4497,7 @@ impl Game {
             return;
         }
         self.lighting.sky_base = None;
-        self.lighting.sky_turned_at = Some(roblox_editor_core::sim_clock::now());
+        self.lighting.sky_turned_at = Some(roblox_editor_core::sim_clock::scenery_now());
         if bytes.len() != 6 {
             self.lighting.sky_job = None;
             self.apply_sky(None);
@@ -4690,7 +4690,7 @@ impl Game {
         let sun = if shadows { (Vec3::from_array(sun_key.map(|v| v as f32)) / 512.0).normalize_or(sun) } else { sun };
         let key = (origin, self.doc.id);
         let moved = st.lightgrid_key != Some(key);
-        let since = st.lightgrid_at.map(|t| roblox_editor_core::sim_clock::since(t).as_secs_f32());
+        let since = st.lightgrid_at.map(|t| roblox_editor_core::sim_clock::scenery_since(t).as_secs_f32());
         // On single-threaded wasm32, lightgrid rebuilds run synchronously on
         // the main thread (~200ms); throttle ALL subsequent rebuilds (including
         // camera chunk moves) once a grid is shown, and skip move-only rebuilds
@@ -4844,7 +4844,7 @@ impl Game {
             if unresolved.is_empty() && same_terrain && st.lightgrid_inputs.as_ref().is_some_and(|(k, _)| *k == inputs_sig) && st.lightgrid_shown == Some(origin) {
                 roblox_editor_core::bench::add("lightgrid_unchanged", 0.0, 1);
                 st.lightgrid_key = Some(key);
-                st.lightgrid_at = Some(roblox_editor_core::sim_clock::now());
+                st.lightgrid_at = Some(roblox_editor_core::sim_clock::scenery_now());
                 st.lightgrid_dirty = pending_meshes;
                 st.lightgrid_moves = false;
                 break 'build;
@@ -4917,7 +4917,7 @@ impl Game {
             });
             st.lightgrid_job = Some(rx);
             st.lightgrid_key = Some(key);
-            st.lightgrid_at = Some(roblox_editor_core::sim_clock::now());
+            st.lightgrid_at = Some(roblox_editor_core::sim_clock::scenery_now());
             st.lightgrid_dirty = pending_meshes;
             st.lightgrid_moves = false;
             }
@@ -4929,7 +4929,7 @@ impl Game {
         // thread, so throttle repeated local light updates to avoid per-frame
         // hitches from moving/animated lights.
         let local_ready = if cfg!(target_arch = "wasm32") {
-            st.lightgrid_local_at.is_none_or(|t| roblox_editor_core::sim_clock::since(t).as_secs_f32() >= 0.25)
+            st.lightgrid_local_at.is_none_or(|t| roblox_editor_core::sim_clock::scenery_since(t).as_secs_f32() >= 0.25)
         } else {
             true
         };
@@ -4937,7 +4937,7 @@ impl Game {
             if let (Some(occ), Some(locals)) = (st.lightgrid_occ.clone(), st.lightgrid_locals.as_mut()) {
                 if Some(locals.origin) == st.lightgrid_shown {
                     let _b = roblox_editor_core::bench::scope("lightgrid_local");
-                    st.lightgrid_local_at = Some(roblox_editor_core::sim_clock::now());
+                    st.lightgrid_local_at = Some(roblox_editor_core::sim_clock::scenery_now());
                     match locals.update(&occ, &st.lightgrid_lights, mech::LIGHTGRID_LOCAL_PATCH_MAX) {
                         Ok(patches) => {
                             if let (Some(renderer), Some(rs)) = (self.renderer.as_mut(), self.render_state.as_ref()) {
@@ -5017,7 +5017,7 @@ impl Game {
         };
         let occ_ready = st
             .lightocc_at
-            .is_none_or(|t| roblox_editor_core::sim_clock::since(t).as_secs_f32() >= occ_refresh_s);
+            .is_none_or(|t| roblox_editor_core::sim_clock::scenery_since(t).as_secs_f32() >= occ_refresh_s);
         let stale = st.lightocc_dirty && occ_ready;
         let run_occ = if cfg!(target_arch = "wasm32") {
             st.lightocc_shown.is_none() || ((moved || stale) && occ_ready)
@@ -5092,7 +5092,7 @@ impl Game {
             });
             st.lightocc_job = Some(rx);
             st.lightocc_origin = Some(key);
-            st.lightocc_at = Some(roblox_editor_core::sim_clock::now());
+            st.lightocc_at = Some(roblox_editor_core::sim_clock::scenery_now());
             st.lightocc_dirty = false;
         }
         match st.lightocc_shown {
@@ -6579,7 +6579,7 @@ impl Game {
                             lines: &lines,
                             sky: self.cam.ortho.is_none(),
                             water: roblox_editor_render::water::WaterLook {
-                                time: roblox_editor_core::sim_clock::since(started).as_secs_f32(),
+                                time: roblox_editor_core::sim_clock::scenery_since(started).as_secs_f32(),
                                 ..self.water_waves
                             },
                             clouds,

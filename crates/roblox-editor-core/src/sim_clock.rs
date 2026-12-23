@@ -33,6 +33,8 @@ static FIXED: OnceLock<Fixed> = OnceLock::new();
 /// 2026-01-01 00:00:00 UTC.
 const FIXED_EPOCH: f64 = 1_767_225_600.0;
 static FRAMES: AtomicU64 = AtomicU64::new(0);
+/// Frames the scenery is ahead of the game.
+static AHEAD: AtomicU64 = AtomicU64::new(0);
 static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
@@ -102,6 +104,36 @@ pub fn seconds() -> Option<f64> {
 /// Time since `t` (an instant from `now`).
 pub fn since(t: Instant) -> Duration {
     now().saturating_duration_since(t)
+}
+
+/// `now` for what is only drawn: light, shadows, reflections, clouds and
+/// water. They can run ahead of a game that stands still, so that they settle
+/// before a film rolls while scripts, timers and sounds lose no time.
+pub fn scenery_now() -> Instant {
+    let ahead = FIXED.get().filter(|_| on()).map_or(0.0, |f| AHEAD.load(Ordering::Relaxed) as f64 * f.dt);
+    now() + Duration::from_secs_f64(ahead)
+}
+
+/// Time of the scenery since `t` (an instant from `scenery_now`).
+pub fn scenery_since(t: Instant) -> Duration {
+    scenery_now().saturating_duration_since(t)
+}
+
+/// Runs the scenery ahead by a frame (no-op on the wall clock).
+pub fn advance_scenery() {
+    if on() {
+        AHEAD.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Runs the scenery ahead to its next multiple of `seconds`, so that its time
+/// does not tell how long the game has run (no-op on the wall clock).
+pub fn round_up_scenery(seconds: f64) {
+    if let Some(f) = FIXED.get().filter(|_| on()) {
+        let unit = ((seconds / f.dt).round() as u64).max(1);
+        let frames = FRAMES.load(Ordering::Relaxed) + AHEAD.load(Ordering::Relaxed);
+        AHEAD.fetch_add(frames.next_multiple_of(unit) - frames, Ordering::Relaxed);
+    }
 }
 
 /// Seconds since the Unix epoch (wall, or epoch + simulated time).

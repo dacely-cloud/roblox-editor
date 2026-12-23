@@ -241,7 +241,10 @@ impl Film {
                 }
             }
         };
-        sim_clock::hold(!pass.clock);
+        sim_clock::hold(!pass.play);
+        if pass.clock && !pass.play {
+            sim_clock::advance_scenery();
+        }
         game.still = true;
         game.film = Some(pass);
     }
@@ -267,6 +270,9 @@ impl Film {
             Phase::Loading { quiet } => {
                 let given_up = self.gives_up(loading);
                 self.phase = if given_up || !loading && quiet + 1 >= QUIET_PASSES {
+                    // (the place joins and gets ready a tick sooner or later
+                    // each time, which must not show in the light)
+                    sim_clock::round_up_scenery(READY_SECONDS + 1.0);
                     Phase::Lighting { passes: 0 }
                 } else {
                     Phase::Loading { quiet: if loading { 0 } else { quiet + 1 } }

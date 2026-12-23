@@ -13341,7 +13341,7 @@ impl Renderer {
             let bias = bias_of(&draws);
             self.vf.touch(layer);
             self.vf.prepare(layer, r, &draws, bias);
-            self.items.insert(r, Item { draws, bias, state: ItemState::Dynamic, moved: roblox_editor_core::sim_clock::now(), cell: NO_CELL });
+            self.items.insert(r, Item { draws, bias, state: ItemState::Dynamic, moved: roblox_editor_core::sim_clock::scenery_now(), cell: NO_CELL });
             return;
         }
         let Renderer {
@@ -13374,7 +13374,7 @@ impl Renderer {
                 draws,
                 bias,
                 state: ItemState::Pending,
-                moved: roblox_editor_core::sim_clock::now(),
+                moved: roblox_editor_core::sim_clock::scenery_now(),
                 cell: NO_CELL,
             });
             // (its cell settles from its first waiting part: a game that
@@ -13473,7 +13473,7 @@ impl Renderer {
                     ItemState::Pending => pending += 1,
                     _ => {}
                 }
-                if roblox_editor_core::sim_clock::since(item.moved).as_secs_f32() < roblox_editor_core::mech::DYNAMIC_SETTLE_S {
+                if roblox_editor_core::sim_clock::scenery_since(item.moved).as_secs_f32() < roblox_editor_core::mech::DYNAMIC_SETTLE_S {
                     recent += 1;
                 }
                 if !item.draws.iter().all(|d| !shows(d) || pass_of(d).is_some()) {
@@ -13486,7 +13486,7 @@ impl Renderer {
         for r in &self.per_frame {
             let Some(item) = self.items.get_mut(r) else { continue };
             if item.state == ItemState::Dynamic
-                && roblox_editor_core::sim_clock::since(item.moved).as_secs_f32() >= roblox_editor_core::mech::DYNAMIC_SETTLE_S
+                && roblox_editor_core::sim_clock::scenery_since(item.moved).as_secs_f32() >= roblox_editor_core::mech::DYNAMIC_SETTLE_S
                 && item.draws.iter().all(|d| !shows(d) || pass_of(d).is_some())
             {
                 item.state = ItemState::Pending;
@@ -13861,7 +13861,7 @@ fn update_item_slots(
         _ => {}
     }
     if !same_bounds {
-        item.moved = roblox_editor_core::sim_clock::now();
+        item.moved = roblox_editor_core::sim_clock::scenery_now();
     }
 }
 
