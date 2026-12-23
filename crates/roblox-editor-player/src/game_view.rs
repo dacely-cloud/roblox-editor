@@ -5409,8 +5409,8 @@ struct Turn {
 
 /// The order a frame's parts are resolved in: a third of the time each goes
 /// to the nearest, to the nearest unfinished ones, and to those that wait
-/// longest, and each of the three gets one part however long it takes. By
-/// distance alone, parts near the camera that change every frame (an
+/// longest. The three take turns at beginning a frame, and what begins it gets
+/// one part however long that takes. By distance alone, parts near the camera that change every frame (an
 /// animated creature) took the whole budget every frame, and what was still
 /// loading behind them never got its turn.
 struct Turns {
@@ -5424,11 +5424,13 @@ struct Turns {
     spent: [std::time::Duration; 3],
     /// The order whose part is being resolved, and since when.
     now: Option<(usize, std::time::Duration)>,
-    given: usize,
+    /// The order that begins this frame, until it has.
+    first: Option<usize>,
 }
 
 impl Turns {
-    fn new(list: Vec<Turn>) -> Self {
+    /// `round` counts the frames that resolve parts.
+    fn new(list: Vec<Turn>, round: usize) -> Self {
         let nearest: Vec<u32> = (0..list.len() as u32).collect();
         let unfinished = nearest.iter().copied().filter(|&i| list[i as usize].unfinished).collect();
         let mut oldest = nearest.clone();
@@ -5439,7 +5441,7 @@ impl Turns {
             at: [0; 3],
             spent: Default::default(),
             now: None,
-            given: 0,
+            first: Some(round % 3),
         }
     }
 
@@ -5457,18 +5459,17 @@ impl Turns {
         if let Some((order, from)) = self.now.take() {
             self.spent[order] += elapsed.saturating_sub(from);
         }
-        if self.given >= self.orders.len() && budget.is_some_and(|b| elapsed >= b) {
+        let first = self.first.take();
+        if first.is_none() && budget.is_some_and(|b| elapsed >= b) {
             return None;
         }
-        // (the first three: one of each)
         let mut turn_of = [0, 1, 2];
-        turn_of.sort_by_key(|&o| (self.given < 3 && o != self.given, self.spent[o]));
+        turn_of.sort_by_key(|&o| (first.is_some_and(|f| f != o), self.spent[o]));
         for order in turn_of {
             while let Some(&i) = self.orders[order].get(self.at[order]) {
                 self.at[order] += 1;
                 if let Some(turn) = self.list[i as usize].take() {
                     self.now = Some((order, elapsed));
-                    self.given += 1;
                     return Some(turn);
                 }
             }
@@ -5496,6 +5497,8 @@ pub struct DrawCache {
     /// they come up.
     deferred: Vec<Turn>,
     deferred_set: std::collections::HashSet<Ref>,
+    /// How many frames have resolved parts (`Turns::new`).
+    round: usize,
     /// When the last frame with a budget began to resolve parts.
     budgeted_at: Option<roblox_editor_core::time::Instant>,
     /// Per part: (loaded mesh, textured, decals, clothed) for the self-test.
@@ -5617,7 +5620,8 @@ impl DrawCache {
             list.push(Turn { pos, r, since: frame, unfinished: self.unfinished(r) });
         }
         list.sort_by(|a, b| d2(&a.pos).total_cmp(&d2(&b.pos)));
-        (Turns::new(list), waiting_turn)
+        self.round = self.round.wrapping_add(1);
+        (Turns::new(list, self.round), waiting_turn)
     }
 
     /// Puts a part off to a later frame.
@@ -6984,7 +6988,8 @@ mod draw_turn_tests {
 
     /// Parts near the camera that change every frame and need more than the
     /// whole budget must not keep the others from being resolved, however
-    /// many wait: every one gets its turn within as many frames.
+    /// many wait: a frame resolves one part when each needs more than the
+    /// budget, and every one gets its turn within three times as many frames.
     #[test]
     fn parts_that_never_rest_do_not_starve_the_rest() {
         let scene = roblox_editor_render::scene::Scene::default();
@@ -6996,24 +7001,25 @@ mod draw_turn_tests {
             for (i, &r) in left.iter().enumerate() {
                 cache.put_off(Turn { pos: Vec3::X * (100.0 + i as f32), r, since: 0, unfinished: loads });
             }
-            let mut frames = 0;
+            let (mut frames, mut near) = (0, 0);
             while !left.is_empty() {
                 frames += 1;
-                assert!(frames <= loading, "{} of {loading} still wait after {frames} frames", left.len());
+                assert!(frames <= 3 * loading, "{} of {loading} still wait after {frames} frames", left.len());
                 for &r in &busy {
                     if !cache.deferred_set.contains(&r) {
                         cache.put_off(Turn { pos: Vec3::X, r, since: frames as u64, unfinished: false });
                     }
                 }
                 let (mut turns, _) = cache.queue(Vec::new(), &scene, Vec3::ZERO, true, frames as u64);
-                let (mut elapsed, mut near) = (Duration::ZERO, 0);
+                let mut elapsed = Duration::ZERO;
                 while let Some(turn) = turns.next(elapsed, Some(Duration::from_millis(4))) {
                     elapsed += part;
                     cache.deferred_set.remove(&turn.r);
                     left.remove(&turn.r);
                     near += usize::from(turn.pos == Vec3::X);
                 }
-                assert!(near >= 1, "the nearest go on too");
+                assert_eq!(elapsed, part, "one part that takes the whole budget");
+                assert!(near >= frames / 3, "the nearest go on too");
                 for turn in turns.rest() {
                     cache.put_off(turn);
                 }
@@ -7026,7 +7032,7 @@ mod draw_turn_tests {
     fn every_part_has_one_turn() {
         let list: Vec<Turn> = (0..50u64).map(|i| Turn { pos: Vec3::X * i as f32, r: Ref::new(), since: i * 7 % 50, unfinished: i % 3 == 0 }).collect();
         let all: std::collections::HashSet<Ref> = list.iter().map(|t| t.r).collect();
-        let (mut turns, mut elapsed, mut got) = (Turns::new(list), Duration::ZERO, Vec::new());
+        let (mut turns, mut elapsed, mut got) = (Turns::new(list, 0), Duration::ZERO, Vec::new());
         while let Some(turn) = turns.next(elapsed, None) {
             elapsed += Duration::from_millis(1);
             got.push(turn.r);

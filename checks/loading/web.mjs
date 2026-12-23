@@ -5,8 +5,9 @@
 // when a part of the wall is missing in the last picture, so loading waited for
 // the parts to rest. Only the wall above the near parts counts.
 // PLAYER.bin is what package-nexa-offline.mjs writes. CHROME names the browser.
-// Drawing is always SwiftShader's WebGL2. WORKERS=2 keeps the simulation in its
-// own worker, as hardware graphics do; without it software drawing shares one.
+// Drawing is SwiftShader's WebGL2, or its WebGPU with BACKEND=webgpu. WORKERS=2
+// keeps the simulation in its own worker, as hardware graphics do; without it
+// software WebGL2 shares one.
 import {spawn} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {once} from 'node:events';
@@ -17,10 +18,12 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {setTimeout as pause} from 'node:timers/promises';
 import {gunzipSync} from 'node:zlib';
+import {keepFrames, readFrame} from '../nexa-preview/webgpu-canvas.mjs';
 
 const [file, place, output, times = '20,60'] = process.argv.slice(2);
 const packed = readFileSync(file);
 const fixture = place === 'never-rests';
+const webgpu = process.env.BACKEND === 'webgpu';
 
 /** The place never-rests, as Studio's XML. */
 function neverRests() {
@@ -112,11 +115,36 @@ const server = createServer((request, response) => {
 await once(server, 'listening');
 const profile = await mkdtemp(join(tmpdir(), 'loading-'));
 const browser = spawn(process.env.CHROME ?? 'google-chrome', ['--headless', '--no-sandbox', '--window-size=1280,720',
-  '--disable-background-networking', '--disable-webgpu', '--enable-unsafe-swiftshader', '--use-angle=swiftshader',
+  '--disable-background-networking', '--enable-unsafe-swiftshader',
+  ...(webgpu ? ['--enable-unsafe-webgpu', '--use-webgpu-adapter=swiftshader', '--enable-features=Vulkan', '--use-vulkan=swiftshader'] : ['--disable-webgpu']),
+  '--use-angle=swiftshader',
   '--autoplay-policy=no-user-gesture-required', '--remote-debugging-pipe', '--user-data-dir=' + profile, 'about:blank'],
 {stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe']});
 try {
   const pending = new Map();
+  // Where the player may draw: the frame's page and its workers. A WebGPU canvas
+  // is missing from headless screenshots, so its frames are read back there.
+  const drawing = [];
+  // (a place that is gone, as a decoding worker's, answers with an error)
+  const keep = `globalThis.GPUCanvasContext && !self.keptFrame && ${keepFrames}`;
+  function heard({method, params, sessionId}) {
+    if (!webgpu) return;
+    if (method === 'Runtime.executionContextCreated') drawing.push({contextId: params.context.id, sessionId});
+    if (method !== 'Target.attachedToTarget') return;
+    const own = params.sessionId;
+    if (params.targetInfo.type === 'worker') drawing.push({sessionId: own});
+    send('Target.setAutoAttach', {autoAttach: true, waitForDebuggerOnStart: false, flatten: true}, own).catch(() => {});
+  }
+  async function picture(sessionId) {
+    if (!webgpu) return (await send('Page.captureScreenshot', {format: 'png'}, sessionId)).data;
+    for (const {contextId, sessionId} of drawing.toReversed()) {
+      const evaluate = expression => send('Runtime.evaluate', {expression, contextId, returnByValue: true, awaitPromise: true}, sessionId)
+        .then(({result, exceptionDetails}) => exceptionDetails ? undefined : result.value, () => undefined);
+      const size = await evaluate('self.keptFrame?.texture && [keptFrame.texture.width, keptFrame.texture.height]');
+      if (size) return evaluate(readFrame({x: 0, y: 0, width: size[0], height: size[1]}));
+    }
+    throw new Error('The player has drawn nothing with WebGPU');
+  }
   let id = 0, input = '';
   const send = (method, params = {}, sessionId) => new Promise((resolve, reject) => {
     pending.set(++id, {resolve, reject});
@@ -127,6 +155,7 @@ try {
     input += chunk;
     for (let end; (end = input.indexOf('\0')) !== -1; input = input.slice(end + 1)) {
       const message = JSON.parse(input.slice(0, end)), waiting = pending.get(message.id);
+      if (message.method) heard(message);
       pending.delete(message.id);
       if (message.error) waiting?.reject(new Error(message.error.message));
       else waiting?.resolve(message.result);
@@ -139,6 +168,10 @@ try {
     if (exceptionDetails) throw new Error(exceptionDetails.exception?.description ?? exceptionDetails.text);
     return result.value;
   };
+  if (webgpu) {
+    await send('Runtime.enable', {}, sessionId);
+    await send('Target.setAutoAttach', {autoAttach: true, waitForDebuggerOnStart: false, flatten: true}, sessionId);
+  }
   await send('Emulation.setDeviceMetricsOverride', {width: 1280, height: 720, deviceScaleFactor: 1, mobile: false}, sessionId);
   await send('Page.navigate', {url: `http://127.0.0.1:${server.address().port}/`}, sessionId);
   await pause(500);
@@ -151,10 +184,11 @@ try {
   }
   console.log(`playing after ${((Date.now() - begun) / 1000).toFixed(1)} s`);
   const played = Date.now();
+  for (const {contextId, sessionId} of drawing) await send('Runtime.evaluate', {expression: keep, contextId}, sessionId).catch(() => {});
   let shot;
   for (const at of times.split(',')) {
     await pause(Math.max(0, played + at * 1000 - Date.now()));
-    shot = (await send('Page.captureScreenshot', {format: 'png'}, sessionId)).data;
+    shot = await picture(sessionId);
     writeFileSync(`${output}-${at}s.png`, Buffer.from(shot, 'base64'));
     console.log(`${at} s: ${await run('state')}`);
   }
