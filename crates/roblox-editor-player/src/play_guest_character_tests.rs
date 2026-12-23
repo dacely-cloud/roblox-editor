@@ -105,6 +105,46 @@ fn a_guest_that_has_loaded_is_connected() {
     });
 }
 
+/// The guest looks where its own camera does; the host streams that to it.
+#[test]
+fn a_guests_camera_streams_what_it_sees() {
+    let [_, (host, guest)] = Pair::links();
+    let new = || {
+        let mut game = Game::new(None);
+        game.fixed_dt = Some(1.0 / 60.0);
+        game
+    };
+    let mut p = Pair { host, guest, server: new(), client: new(), ctx: egui::Context::default() };
+    let ws = p.server.doc.workspace().unwrap();
+    let props = &mut p.server.doc.dom.get_by_ref_mut(ws).unwrap().properties;
+    props.insert("StreamingEnabled".into(), Variant::Bool(true));
+    props.insert("StreamingTargetRadius".into(), Variant::Int32(256));
+    p.server.start_play_multi(0, &mut (), false, None);
+    p.on_server(
+        "for _, x in {-1500, 1500} do
+            local far = Instance.new('Part') far.Name = 'At' .. x far.Anchored = true
+            far.Position = Vector3.new(x, 10, 0) far.Parent = workspace
+        end",
+    );
+    p.until("the guest's character", |p| {
+        p.client.play.as_ref().is_some_and(|s| s.guest.as_ref().is_some_and(|g| g.owns()))
+    });
+    p.tick(60);
+    p.on_client(
+        "local cam = workspace.CurrentCamera cam.CameraType = Enum.CameraType.Scriptable
+        cam.CFrame = CFrame.lookAt(Vector3.new(0, 10, 0), Vector3.new(1500, 10, 0))
+        assert(not workspace:FindFirstChild('At1500'), 'out of the radius')",
+    );
+    p.on_server("plr.FrustumStreaming = Enum.FrustumStreamingMode.Enabled");
+    p.tick(120);
+    p.on_client("assert(workspace:FindFirstChild('At1500') and not workspace:FindFirstChild('At-1500'), 'the view')
+        workspace.CurrentCamera.CFrame = CFrame.lookAt(Vector3.new(0, 10, 0), Vector3.new(-1500, 10, 0))");
+    p.tick(60);
+    p.on_client("assert(workspace:FindFirstChild('At-1500') and workspace:FindFirstChild('At1500'), 'the other way, the first still there')");
+    p.tick(150);
+    p.on_client("assert(workspace:FindFirstChild('At-1500'), 'kept while seen')");
+}
+
 #[test]
 fn a_guests_own_writes_move_its_character_at_once() {
     Pair::each(|p| {
@@ -309,6 +349,7 @@ fn a_guests_drags_and_idle_time_reach_its_server() {
             dir: Vec3::NEG_Y,
             view: Xform { pos: Vec3::new(x, 20.0, -12.0), rot: Mat3::IDENTITY },
             mode: false,
+            touch: false,
         };
         assert!(p.client.server_drag(player, DragStep::Start { part: handle, hit: Vec3::new(0.0, 4.0, -12.0), normal: Vec3::Y, at: at(0.0) }));
         p.tick(10);

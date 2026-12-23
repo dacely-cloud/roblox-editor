@@ -549,15 +549,7 @@ impl Host {
                     DragStep::Move(at) if !valid_cursor(&at) => return,
                     step => step,
                 };
-                // (One drag runs in a world at a time: another player's goes on.)
-                let dragger = game.with_side(Side::Server, |rt, _, _| world::drag::dragger(&rt.lua)).flatten();
-                let own = match step {
-                    DragStep::Start { .. } => dragger.is_none_or(|r| r == player),
-                    _ => dragger == Some(player),
-                };
-                if own {
-                    game.server_drag(player, step);
-                }
+                game.server_drag(player, step);
             }
             // (As local Play's `game_requests`: the server's Sound follows
             // its only client's.)

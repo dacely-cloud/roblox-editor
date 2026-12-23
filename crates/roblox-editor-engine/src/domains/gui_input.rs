@@ -179,6 +179,7 @@ pub const METHODS: &[(&str, &str)] = &[
     ("Fire", "InputAction"),
     ("GetState", "InputAction"),
     ("Fire", "InputBinding"),
+    ("Recalibrate", "InputBinding"),
     // Gamepad / haptics / VR
     ("DisableGamepadCursor", "GamepadService"),
     ("EnableGamepadCursor", "GamepadService"),
@@ -186,6 +187,7 @@ pub const METHODS: &[(&str, &str)] = &[
     ("IsMotorSupported", "HapticService"),
     ("IsVibrationSupported", "HapticService"),
     ("SetMotor", "HapticService"),
+    ("GetWaveformKeys", "HapticEffect"),
     ("Play", "HapticEffect"),
     ("SetWaveformKeys", "HapticEffect"),
     ("Stop", "HapticEffect"),
@@ -442,6 +444,22 @@ const LUA_WRITES: &[(&str, &str)] = &[
     ("InputAction", "Type"),
     ("InputAction", "Enabled"),
     ("InputContext", "Enabled"),
+    ("ProximityPromptService", "MaxIndicatorsVisible"),
+    ("UIDragDetector", "DragUDim2"),
+    ("UIDragDetector", "DragRotation"),
+    ("UIDragDetector", "SelectionModeDragSpeed"),
+    ("UIDragDetector", "SelectionModeRotateSpeed"),
+    ("InputBinding", "PressedThreshold"),
+    ("InputBinding", "ReleasedThreshold"),
+    ("InputBinding", "ResponseCurve"),
+    ("InputBinding", "KeyCode"),
+    ("InputBinding", "Up"),
+    ("InputBinding", "Down"),
+    ("InputBinding", "Left"),
+    ("InputBinding", "Right"),
+    ("InputBinding", "Forward"),
+    ("InputBinding", "Backward"),
+    ("InputBinding", "UIButton"),
 ];
 
 fn lua_write(class: &str, key: &str) -> Option<&'static str> {
@@ -917,9 +935,10 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     )?;
     // prompts_in_reach(prompts, workspace, origin): step_prompts' first
     // test of each tracked ProximityPrompt, in the table's order, as a flat
-    // list (prompt, order, position): Enabled, under `workspace`, and its
-    // position (its BasePart's Position, Attachment's WorldPosition or
-    // Model's pivot) within MaxActivationDistance of `origin`. Each member
+    // list (prompt, order, position, active, distance): Enabled, under
+    // `workspace`, and its position (its BasePart's Position, Attachment's
+    // WorldPosition or Model's pivot) within MaxActivationDistance of
+    // `origin` (active) or MaxIndicatorDistance (else distance is -1). Each member
     // is read through the instance __index path, as the Lua test it
     // replaces read them, without a Lua call per member (a lobby's prompts
     // were most of the GUI input step).
@@ -957,15 +976,21 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                     _ => None,
                 };
                 let Some(pos) = pos else { continue };
-                let reach = match index_entry(lua, p, "MaxActivationDistance", -1)? {
-                    Value::Number(n) => n,
-                    Value::Integer(n) => n as f64,
-                    v => return Err(rt_err(format!("attempt to compare number <= {}", crate::cmeta::type_name(&v)))),
+                let reach = |name: &str| match index_entry(lua, p, name, -1)? {
+                    Value::Number(n) => Ok(n),
+                    Value::Integer(n) => Ok(n as f64),
+                    v => Err(rt_err(format!("attempt to compare number <= {}", crate::cmeta::type_name(&v)))),
                 };
-                if ((pos - origin.0).length() as f64) <= reach {
+                let distance = (pos - origin.0).length() as f64;
+                let active = distance <= reach("MaxActivationDistance")?;
+                let indicated = reach("MaxIndicatorDistance")?;
+                let indicated = indicated > 0.0 && distance <= indicated;
+                if active || indicated {
                     out.raw_push(k)?;
                     out.raw_push(order)?;
                     out.raw_push(LVector3(pos).into_value())?;
+                    out.raw_push(active)?;
+                    out.raw_push(indicated.then_some(distance).unwrap_or(-1.0))?;
                 }
             }
             Ok(out)
@@ -1110,9 +1135,9 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     // An input event for gamepad slot i moves that slot's device with it.
     g.set(
         "gamepad_event",
-        lua.create_function(|lua, (i, key, state, x, y): (i64, String, String, f32, f32)| {
+        lua.create_function(|lua, (i, key, state, x, y, z): (i64, String, String, f32, f32, f32)| {
             if let Some(Some(pad)) = world(lua)?.input.gamepads.get_mut((i - 1) as usize) {
-                pad.apply(&key, &state, [x, y]);
+                pad.apply(&key, &state, [x, y, z]);
             }
             Ok(())
         })?,
@@ -2769,6 +2794,21 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             Ok(())
         })?,
     )?;
+    let actions = lua.load(include_str!("input_actions.luau")).set_name("=roblox_editor.input_actions").into_function()?;
+    g.set("input_actions", actions)?;
+    let ui_drag = lua.load(include_str!("ui_drag.luau")).set_name("=roblox_editor.ui_drag").into_function()?;
+    g.set("ui_drag", ui_drag)?;
+    // A controller or the arrow keys hold the selected object's
+    // UIDragDetector: the selection doesn't move meanwhile.
+    g.set(
+        "selection_drag",
+        lua.create_function(|_, on: bool| {
+            crate::gui::share().selection_drag = on;
+            Ok(())
+        })?,
+    )?;
+    let haptics = lua.load(include_str!("haptics.luau")).set_name("=roblox_editor.haptics").into_function()?;
+    g.set("haptics", haptics)?;
     let m: Table = lua
         .load(include_str!("gui_input.luau"))
         .set_name("=roblox_editor.gui_input")
@@ -2957,6 +2997,27 @@ pub fn ui_button(lua: &Lua, button: Value, down: bool) {
     if let Ok(f) = module(lua).and_then(|m| m.get::<Function>("ui_button")) {
         let _ = f.call::<()>((button, down));
     }
+}
+
+/// How hard one controller's motors turn, 0 to 1 each.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Haptics {
+    /// Gamepad1 is 1, up to 8; 0 is the device's own motor (a phone's),
+    /// whose level is `large`.
+    pub pad: u8,
+    pub large: f32,
+    pub small: f32,
+    pub left_trigger: f32,
+    pub right_trigger: f32,
+}
+
+/// The motors whose level changed since the last call (HapticService:SetMotor
+/// and the HapticEffects playing): what a host turns them to, until the next.
+/// UserGameSettings.HapticStrength is the host's to apply.
+pub fn take_haptics(lua: &Lua) -> Vec<Haptics> {
+    let levels = module(lua).and_then(|m| m.get::<Function>("take_haptics")?.call::<Option<Vec<f32>>>(()));
+    let pad = |v: &[f32]| Haptics { pad: v[0] as u8, large: v[1], small: v[2], left_trigger: v[3], right_trigger: v[4] };
+    levels.ok().flatten().unwrap_or_default().chunks_exact(5).map(pad).collect()
 }
 
 pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
@@ -3442,6 +3503,10 @@ fn style_format_g6(v: f64) -> String {
         s.to_string()
     }
 }
+
+#[cfg(test)]
+#[path = "input_tests.rs"]
+mod input_tests;
 
 #[cfg(test)]
 mod prompt_ui_tests {

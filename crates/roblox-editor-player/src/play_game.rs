@@ -197,9 +197,11 @@ pub struct GameState {
     /// samples so the compatibility pointer can't pull it back to a button.
     pub(crate) world_touch: Option<egui::Pos2>,
     pub(crate) last_pointer: Option<Pointer>,
-    hover_detector: Option<(Ref, bool)>,
+    pub(super) hover_detector: Option<(Ref, bool)>,
     /// Whether the cursor is over something clickable (hand cursor).
     pub clickable: bool,
+    /// The cursor image of the click or drag detector under the cursor.
+    pub(crate) detector_icon: Option<String>,
     equipped: Option<Equipped>,
     active_server_tool: Option<Ref>,
     active_client_tool: Option<Ref>,
@@ -1301,6 +1303,7 @@ impl Game {
             s.game.hover_detector = hovered;
             s.game.clickable = hovered.is_some();
         }
+        self.detector_cursor(pointer.filter(|p| p.click.is_some()));
 
         // Clicks on ClickDetectors (fired on both sides with the player).
         let side = pointer.map(|p| p.side).unwrap_or(Side::Server);

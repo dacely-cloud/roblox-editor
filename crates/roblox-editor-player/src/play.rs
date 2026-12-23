@@ -7034,7 +7034,8 @@ impl Game {
                 .and_then(|c| c.world.as_ref())
                 .map(|w| (w.input.mouse, w.input.tool_mouse))
                 .unwrap_or((None, None));
-            s.cursor_image = uis_icon
+            s.cursor_image = s.game.detector_icon.clone()
+                .or(uis_icon)
                 .or_else(|| tool_mouse.and_then(|m| content(m, "Icon")))
                 .or_else(|| mouse.and_then(|m| content(m, "Icon")));
         }
