@@ -7,12 +7,18 @@ plugins, Studio account restoration, MCP, proxy and CDN boot sequence.
 
 ## Play controls
 
-Places use Roblox editor's in-game UI in both players. Use Escape or the top-left
-menu to resume, reset the character or leave Play. Tab toggles the player
-list. It opens by default in wide panels. The topbar chat starts collapsed,
-and chat stays in the offline simulation. Damage shows the health bar until
-the character recovers. The hotbar shows tools supplied by the place.
-Scripts can hide these elements using `StarterGui:SetCoreGuiEnabled`.
+Places use Roblox editor's in-game UI in both players. Use Escape, a
+controller's Start button or the top-left button to open the menu: People,
+Settings, Captures, Report and Help, with Leave (L), Respawn (R) and Resume.
+Tab toggles the player list, which opens by default in wide panels and has a
+column for each leaderstat. Chat opens by default on wide screens without
+touch and stays in the offline simulation; the button beside the controls menu
+folds it. Damage shows the health bar until the character recovers. The
+backpack has ten slots (keys 1 to 0), and the ` key opens the tools that do not
+fit, with a search box; slots can be dragged onto each other.
+What needs Roblox's servers (reports, captures, friends) says so in its place.
+Scripts can hide these elements using `StarterGui:SetCoreGuiEnabled`, and turn
+Respawn off or take it over using `SetCore("ResetButtonCallback")`.
 Game-authored UI is independent. Model previews omit the player HUD.
 
 To follow performance, open the menu's Settings page. Performance Stats
@@ -22,7 +28,7 @@ profiler over the lower part of the frame. Both stay on until turned off.
 
 To check these controls, play `checks/nexa-preview/hud.rbxlx`. The server
 sets health to 47 and changes Score from 111 to 222. Press 1 to equip Ball.
-Press H to hide the list, health, chat and hotbar, keeping the place's own
+Press H to hide the list, health, chat and backpack, keeping the place's own
 label visible. Press H again to restore them. Run
 `node checks/nexa-preview/check.mjs checks/nexa-preview/hud.rbxlx` to check
 the chat control, health bar, hotbar slot and game label across both toggles,

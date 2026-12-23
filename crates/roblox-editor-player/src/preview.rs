@@ -526,15 +526,12 @@ fn frame_model(game: &mut Game) {
 
 impl Game {
     /// A restart can replace the play session before the next touchend.
-    /// Never carry gesture ownership or pending hotbar actions into it.
+    /// Never carry gesture ownership into it.
     pub fn reset_preview_touches(&mut self) {
         self.multi_touch.clear();
         self.multi_touch_frame_events.clear();
         self.multi_touch_active_frame = false;
         self.touch_gpe.clear();
-        self.hotbar_touch_slot.clear();
-        self.pending_hotbar_touch_slots.clear();
-        self.pending_hotbar_slot_moves.clear();
     }
 }
 

@@ -17,7 +17,6 @@ local channel_bar = nil
 local channel_tabs_container = nil
 local chat_window = nil
 local scroll_view = nil
-local dot_menu = nil
 local input_row = nil
 local input_group = nil
 local input_stroke = nil
@@ -26,19 +25,10 @@ local input_box = nil
 local send_btn = nil
 local ac_frame = nil
 local ac_list = nil
-local topbar_btn = nil
-local topbar_chat_slot = nil
-local topbar_unibar = nil
-local topbar_icon_body = nil
-local topbar_icon_tail = nil
-local topbar_badge = nil
 local top_padding = nil
-local unibar_menu = nil
-local unibar_menu_open = false
+-- The interface around the chat (core_*.luau): top_bar, player_list,
+-- backpack, notifications, step_health.
 local hud = nil
-local last_topbar_toggle_t = -10
-local last_logo_toggle_t = -10
-local last_menu_toggle_t = -10
 
 -- Legacy chat UI
 local legacy_gui = nil
@@ -48,7 +38,8 @@ local legacy_bar = nil
 local legacy_box = nil
 
 -- Interactive state
-local chat_visible = true
+local chat_visible = false
+local chat_chosen = false  -- the player or the game has opened or closed it
 local unread_count = 0
 local last_activity_t = -100
 local last_message_t = -100
@@ -70,7 +61,6 @@ local bubble_boards = {}   -- adornee -> { board = BillboardGui, list = Frame, e
 local tab_buttons = {}
 local last_channels_sig = ""
 local last_vp_w, last_vp_h = 0, 0
-local typing_dots_phase = 0
 local chat_bar_disabled = false
 local welcome_shown = false
 
@@ -430,9 +420,13 @@ local function submit_text(raw)
 	end
 end
 
-local function update_topbar_badge()
-	if not topbar_badge then return end
-	topbar_badge.Visible = (not chat_visible) and unread_count > 0
+local function show_chat(on)
+	chat_chosen = true
+	chat_visible = on
+	if on then
+		unread_count = 0
+		last_activity_t = os.clock()
+	end
 end
 
 local function refresh_line_visibility()
@@ -569,315 +563,22 @@ local function build_ui()
 	if not core then return end
 	ui_ready = true
 
-	-- 1. CoreGui.TopBarApp (matches Studio's Chrome/Unibar top-left layout:
-	--    44x44 Roblox logo circle at (16, 12) + 96x44 pill at (68, 12) holding hamburger + chat toggle)
-	topbar_gui = Instance.new("ScreenGui")
-	topbar_gui.Name = "TopBarApp"
-	topbar_gui.ResetOnSpawn = false
-	topbar_gui.DisplayOrder = 6
-	topbar_gui.IgnoreGuiInset = true
-	topbar_gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-	topbar_gui.Parent = core
-
-	local pill_bg = Color3.fromRGB(18, 18, 21)
-	local icon_fg = Color3.fromRGB(247, 247, 248)
-	local hover_col = Color3.fromRGB(208, 217, 251)
-
-	-- 1a. Left circular Roblox logo button (absPos 16, 12, size 44x44)
-	local menu_holder = Instance.new("Frame")
-	menu_holder.Name = "MenuIconHolder"
-	menu_holder.Position = UDim2.fromOffset(16, 10)
-	menu_holder.Size = UDim2.new(1, 0, 0, 48)
-	menu_holder.BackgroundTransparency = 1
-	menu_holder.Parent = topbar_gui
-
-	local logo_btn = Instance.new("TextButton")
-	logo_btn.Name = "IconHitArea"
-	logo_btn.Position = UDim2.fromOffset(0, 2)
-	logo_btn.Size = UDim2.fromOffset(44, 44)
-	logo_btn.BackgroundColor3 = pill_bg
-	logo_btn.BackgroundTransparency = 0.08
-	logo_btn.BorderSizePixel = 0
-	logo_btn.Text = ""
-	logo_btn.AutoButtonColor = false
-	logo_btn.Parent = menu_holder
-	local logo_corner = Instance.new("UICorner")
-	logo_corner.CornerRadius = UDim.new(1, 0)
-	logo_corner.Parent = logo_btn
-
-	local logo_hover = Instance.new("Frame")
-	logo_hover.Name = "StateOverlayRound"
-	logo_hover.Size = UDim2.fromScale(1, 1)
-	logo_hover.BackgroundColor3 = hover_col
-	logo_hover.BackgroundTransparency = 1
-	logo_hover.BorderSizePixel = 0
-	logo_hover.ZIndex = 2
-	logo_hover.Parent = logo_btn
-	local lh_c = Instance.new("UICorner")
-	lh_c.CornerRadius = UDim.new(1, 0)
-	lh_c.Parent = logo_hover
-	logo_btn.MouseEnter:Connect(function() logo_hover.BackgroundTransparency = 0.92 end)
-	logo_btn.MouseLeave:Connect(function() logo_hover.BackgroundTransparency = 1 end)
-	logo_btn.Activated:Connect(function()
-		local now = os.clock()
-		if now - last_logo_toggle_t < 0.15 then return end
-		last_logo_toggle_t = now
-		unibar_menu_open = false
-		if unibar_menu then unibar_menu.Visible = false end
-		if R.toggle_pause_menu then R.toggle_pause_menu() end
-	end)
-
-	-- Tilted Roblox square-with-hole logo
-	local logo_outer = Instance.new("Frame")
-	logo_outer.Name = "RobloxTiltOuter"
-	logo_outer.AnchorPoint = Vector2.new(0.5, 0.5)
-	logo_outer.Position = UDim2.fromScale(0.5, 0.5)
-	logo_outer.Size = UDim2.fromOffset(18, 18)
-	logo_outer.Rotation = 15
-	logo_outer.BackgroundColor3 = icon_fg
-	logo_outer.BorderSizePixel = 0
-	logo_outer.Parent = logo_btn
-	local lo_c = Instance.new("UICorner")
-	lo_c.CornerRadius = UDim.new(0, 2)
-	lo_c.Parent = logo_outer
-	local logo_inner = Instance.new("Frame")
-	logo_inner.Name = "RobloxTiltHole"
-	logo_inner.AnchorPoint = Vector2.new(0.5, 0.5)
-	logo_inner.Position = UDim2.fromScale(0.5, 0.5)
-	logo_inner.Size = UDim2.fromOffset(6, 6)
-	logo_inner.BackgroundColor3 = pill_bg
-	logo_inner.BorderSizePixel = 0
-	logo_inner.Parent = logo_outer
-
-	-- 1b. Right Unibar pill group (absPos 68, 12, size 96x44): hamburger + chat toggle
-	topbar_unibar = Instance.new("Frame")
-	topbar_unibar.Name = "Unibar"
-	topbar_unibar.Position = UDim2.fromOffset(68, 12)
-	topbar_unibar.Size = UDim2.fromOffset(96, 44)
-	topbar_unibar.BackgroundColor3 = pill_bg
-	topbar_unibar.BackgroundTransparency = 0.08
-	topbar_unibar.BorderSizePixel = 0
-	topbar_unibar.Parent = topbar_gui
-	local ub_corner = Instance.new("UICorner")
-	ub_corner.CornerRadius = UDim.new(1, 0)
-	ub_corner.Parent = topbar_unibar
-
-	-- Hamburger menu button (nine_dot at x=4, size 44x44)
-	local menu_slot = Instance.new("Frame")
-	menu_slot.Name = "nine_dot"
-	menu_slot.Position = UDim2.fromOffset(4, 0)
-	menu_slot.Size = UDim2.fromOffset(44, 44)
-	menu_slot.BackgroundTransparency = 1
-	menu_slot.Parent = topbar_unibar
-	local menu_hl = Instance.new("Frame")
-	menu_hl.Name = "Highlighter"
-	menu_hl.AnchorPoint = Vector2.new(0.5, 0.5)
-	menu_hl.Position = UDim2.fromScale(0.5, 0.5)
-	menu_hl.Size = UDim2.fromOffset(36, 36)
-	menu_hl.BackgroundColor3 = hover_col
-	menu_hl.BackgroundTransparency = 0.92
-	menu_hl.BorderSizePixel = 0
-	menu_hl.Visible = false
-	menu_hl.Parent = menu_slot
-	local mhl_c = Instance.new("UICorner")
-	mhl_c.CornerRadius = UDim.new(1, 0)
-	mhl_c.Parent = menu_hl
-	for b = 1, 3 do
-		local bar = Instance.new("Frame")
-		bar.Name = "Bar" .. b
-		bar.Size = UDim2.fromOffset(16, 2)
-		bar.Position = UDim2.fromOffset(14, 15 + (b - 1) * 6)
-		bar.BackgroundColor3 = icon_fg
-		bar.BorderSizePixel = 0
-		bar.ZIndex = 2
-		bar.Parent = menu_slot
-		local bc = Instance.new("UICorner")
-		bc.CornerRadius = UDim.new(1, 0)
-		bc.Parent = bar
-	end
-	local menu_hit = Instance.new("TextButton")
-	menu_hit.Name = "IconHitArea_nine_dot"
-	menu_hit.Size = UDim2.fromScale(1, 1)
-	menu_hit.BackgroundTransparency = 1
-	menu_hit.Text = ""
-	menu_hit.ZIndex = 3
-	menu_hit.Parent = menu_slot
-	menu_hit.MouseEnter:Connect(function() menu_hl.Visible = true end)
-	menu_hit.MouseLeave:Connect(function() menu_hl.Visible = false end)
-
-	-- Unibar dropdown menu (opened by 3-bars button)
-	unibar_menu = Instance.new("Frame")
-	unibar_menu.Name = "UnibarMenu"
-	unibar_menu.Position = UDim2.fromOffset(68, 62)
-	unibar_menu.Size = UDim2.fromOffset(172, 128)
-	unibar_menu.BackgroundColor3 = pill_bg
-	unibar_menu.BackgroundTransparency = 0.06
-	unibar_menu.BorderSizePixel = 0
-	unibar_menu.Visible = false
-	unibar_menu.ZIndex = 10
-	unibar_menu.Parent = topbar_gui
-	local um_c = Instance.new("UICorner")
-	um_c.CornerRadius = UDim.new(0, 12)
-	um_c.Parent = unibar_menu
-	local um_s = Instance.new("UIStroke")
-	um_s.Color = Color3.fromRGB(255, 255, 255)
-	um_s.Transparency = 0.86
-	um_s.Thickness = 1
-	um_s.Parent = unibar_menu
-
-	local function add_unibar_row(idx, label, on_click)
-		local row = Instance.new("TextButton")
-		row.Name = "MenuRow_" .. idx
-		row.Position = UDim2.fromOffset(6, 6 + (idx - 1) * 39)
-		row.Size = UDim2.new(1, -12, 0, 36)
-		row.BackgroundColor3 = hover_col
-		row.BackgroundTransparency = 1
-		row.BorderSizePixel = 0
-		row.Text = "   " .. label
-		row.TextColor3 = icon_fg
-		row.TextSize = 15
-		row.TextXAlignment = Enum.TextXAlignment.Left
-		row.Font = Enum.Font.BuilderSansMedium
-		row.AutoButtonColor = false
-		row.ZIndex = 11
-		row.Parent = unibar_menu
-		local rc = Instance.new("UICorner")
-		rc.CornerRadius = UDim.new(0, 8)
-		rc.Parent = row
-		row.MouseEnter:Connect(function() row.BackgroundTransparency = 0.88 end)
-		row.MouseLeave:Connect(function() row.BackgroundTransparency = 1 end)
-		row.Activated:Connect(function()
-			unibar_menu_open = false
-			unibar_menu.Visible = false
-			on_click()
-		end)
-		return row
-	end
-
-	hud = mount_hud(R, svc, topbar_gui, pill_bg)
-	add_unibar_row(1, "Leaderboard", hud.toggle)
-	add_unibar_row(2, "Emotes", function()
-		if R.toggle_emotes then R.toggle_emotes() end
-	end)
-	add_unibar_row(3, "Menu / Settings", function()
-		if R.toggle_pause_menu then R.toggle_pause_menu() end
-	end)
-
-	menu_hit.Activated:Connect(function()
-		local now = os.clock()
-		if now - last_menu_toggle_t < 0.15 then return end
-		last_menu_toggle_t = now
-		unibar_menu_open = not unibar_menu_open
-		unibar_menu.Visible = unibar_menu_open
-	end)
-
-	-- Chat toggle button inside Unibar (chat at x=48, size 44x44)
-	topbar_chat_slot = Instance.new("Frame")
-	topbar_chat_slot.Name = "chat"
-	topbar_chat_slot.Position = UDim2.fromOffset(48, 0)
-	topbar_chat_slot.Size = UDim2.fromOffset(44, 44)
-	topbar_chat_slot.BackgroundTransparency = 1
-	topbar_chat_slot.Parent = topbar_unibar
-
-	local chat_hl = Instance.new("Frame")
-	chat_hl.Name = "Highlighter"
-	chat_hl.AnchorPoint = Vector2.new(0.5, 0.5)
-	chat_hl.Position = UDim2.fromScale(0.5, 0.5)
-	chat_hl.Size = UDim2.fromOffset(36, 36)
-	chat_hl.BackgroundColor3 = hover_col
-	chat_hl.BackgroundTransparency = 0.92
-	chat_hl.BorderSizePixel = 0
-	chat_hl.Visible = false
-	chat_hl.Parent = topbar_chat_slot
-	local chl_c = Instance.new("UICorner")
-	chl_c.CornerRadius = UDim.new(1, 0)
-	chl_c.Parent = chat_hl
-
-	topbar_icon_body = Instance.new("Frame")
-	topbar_icon_body.Name = "IconBody"
-	topbar_icon_body.Size = UDim2.fromOffset(20, 14)
-	topbar_icon_body.Position = UDim2.fromOffset(12, 13)
-	topbar_icon_body.BackgroundColor3 = icon_fg
-	topbar_icon_body.BorderSizePixel = 0
-	topbar_icon_body.ZIndex = 2
-	topbar_icon_body.Parent = topbar_chat_slot
-	local ib_corner = Instance.new("UICorner")
-	ib_corner.CornerRadius = UDim.new(0, 3)
-	ib_corner.Parent = topbar_icon_body
-	topbar_icon_tail = Instance.new("Frame")
-	topbar_icon_tail.Name = "IconTail"
-	topbar_icon_tail.Size = UDim2.fromOffset(5, 5)
-	topbar_icon_tail.Position = UDim2.fromOffset(18, 24)
-	topbar_icon_tail.Rotation = 45
-	topbar_icon_tail.BackgroundColor3 = icon_fg
-	topbar_icon_tail.BorderSizePixel = 0
-	topbar_icon_tail.ZIndex = 2
-	topbar_icon_tail.Parent = topbar_chat_slot
-	for idx = 1, 2 do
-		local line = Instance.new("Frame")
-		line.Size = UDim2.fromOffset(idx == 1 and 10 or 7, 2)
-		line.Position = UDim2.fromOffset(5, idx == 1 and 4 or 8)
-		line.BackgroundColor3 = pill_bg
-		line.BorderSizePixel = 0
-		line.ZIndex = 3
-		line.Parent = topbar_icon_body
-	end
-
-	topbar_badge = Instance.new("Frame")
-	topbar_badge.Name = "UnreadBadge"
-	topbar_badge.Size = UDim2.fromOffset(9, 9)
-	topbar_badge.Position = UDim2.new(1, -11, 0, 7)
-	topbar_badge.BackgroundColor3 = Color3.fromRGB(255, 72, 72)
-	topbar_badge.BorderSizePixel = 0
-	topbar_badge.Visible = false
-	topbar_badge.ZIndex = 4
-	topbar_badge.Parent = topbar_chat_slot
-	local badge_c = Instance.new("UICorner")
-	badge_c.CornerRadius = UDim.new(1, 0)
-	badge_c.Parent = topbar_badge
-
-	topbar_btn = Instance.new("TextButton")
-	topbar_btn.Name = "IconHitArea_chat"
-	topbar_btn.Size = UDim2.fromScale(1, 1)
-	topbar_btn.BackgroundTransparency = 1
-	topbar_btn.BorderSizePixel = 0
-	topbar_btn.Text = ""
-	topbar_btn.AutoButtonColor = false
-	topbar_btn.ZIndex = 5
-	topbar_btn.Parent = topbar_chat_slot
-	-- Start chat collapsed on touch screens and in compact offline previews.
-	if R.offline_preview or (svc.UserInputService and svc.UserInputService.TouchEnabled) then
-		chat_visible = false
-	end
-	if topbar_icon_body then
-		topbar_icon_body.BackgroundTransparency = chat_visible and 0 or 0.45
-	end
-	if topbar_icon_tail then
-		topbar_icon_tail.BackgroundTransparency = chat_visible and 0 or 0.45
-	end
-	topbar_btn.MouseEnter:Connect(function() chat_hl.Visible = true end)
-	topbar_btn.MouseLeave:Connect(function() chat_hl.Visible = false end)
-	topbar_btn.Activated:Connect(function()
-		local now = os.clock()
-		if now - last_topbar_toggle_t < 0.15 then return end
-		last_topbar_toggle_t = now
-		unibar_menu_open = false
-		if unibar_menu then unibar_menu.Visible = false end
-		chat_visible = not chat_visible
-		if chat_visible then
-			unread_count = 0
-			last_activity_t = now
-			bg_alpha = 1
-		end
-		if topbar_icon_body then
-			topbar_icon_body.BackgroundTransparency = chat_visible and 0 or 0.45
-		end
-		if topbar_icon_tail then
-			topbar_icon_tail.BackgroundTransparency = chat_visible and 0 or 0.45
-		end
-		update_topbar_badge()
-	end)
-
+	-- 1. The top bar and what opens from it, above the game's own GUI.
+	topbar_gui = make("ScreenGui", core, {
+		Name = "TopBarApp",
+		ResetOnSpawn = false,
+		DisplayOrder = 6,
+		IgnoreGuiInset = true,
+		ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+	})
+	local player_list = mount_player_list(R, svc, topbar_gui)
+	local backpack = mount_backpack(R, svc, core)
+	hud = {
+		player_list = player_list,
+		backpack = backpack,
+		step_health = mount_health(R, svc, topbar_gui),
+		top_bar = mount_top_bar(R, svc, topbar_gui, player_list, backpack, function() show_chat(not chat_visible) end),
+	}
 	-- 2. CoreGui.ExperienceChat (matches Studio's CoreGui hierarchy)
 	root_gui = Instance.new("ScreenGui")
 	root_gui.Name = "ExperienceChat"
@@ -990,19 +691,6 @@ local function build_ui()
 
 	chat_window.MouseEnter:Connect(function() hover_window = true; last_activity_t = os.clock() end)
 	chat_window.MouseLeave:Connect(function() hover_window = false end)
-
-	dot_menu = Instance.new("TextButton")
-	dot_menu.Name = "DotMenu"
-	dot_menu.Size = UDim2.fromOffset(28, 22)
-	dot_menu.Position = UDim2.new(1, -34, 0, 4)
-	dot_menu.BackgroundTransparency = 1
-	dot_menu.Text = "•••"
-	dot_menu.TextSize = 14
-	dot_menu.TextColor3 = Color3.fromRGB(210, 214, 220)
-	dot_menu.FontFace = Font.new("rbxasset://fonts/families/BuilderSans.json", Enum.FontWeight.Bold)
-	dot_menu.Visible = false
-	dot_menu.ZIndex = 5
-	dot_menu.Parent = chat_window
 
 	scroll_view = Instance.new("ScrollingFrame")
 	scroll_view.Name = "scrollView"
@@ -1257,7 +945,7 @@ local function build_ui()
 		local active_box = tcs and ((cib and cib.TextBox) or input_box) or legacy_box
 
 		if kc == Enum.KeyCode.Tab and not gpe and not box_focused then
-			hud.toggle()
+			hud.player_list.toggle()
 			return
 		end
 
@@ -1267,10 +955,7 @@ local function build_ui()
 			if hotkey ~= Enum.KeyCode.Unknown and kc == hotkey then
 				if tcs and cib and not cib.Enabled then return end
 				if not tcs and not svc.Chat.LoadDefaultChat then return end
-				chat_visible = true
-				unread_count = 0
-				update_topbar_badge()
-				last_activity_t = os.clock()
+				show_chat(true)
 				if active_box then
 					active_box:CaptureFocus()
 				end
@@ -1348,10 +1033,7 @@ local function add_window_line(info)
 	local cwc = get_cwc()
 	next_line_order += 1
 	last_message_t = os.clock()
-	if not chat_visible then
-		unread_count += 1
-		update_topbar_badge()
-	end
+	if not chat_visible and not info.system then unread_count += 1 end
 
 	local wp = info.window_props
 	local prefix_props = wp and wp.PrefixTextProperties or nil
@@ -1913,16 +1595,15 @@ local function step_ui()
 	local cib = get_cib()
 	local ctc = get_ctc()
 
-	-- Toggle top-bar chat slot visibility (TopBarApp logo + hamburger stay visible as in Studio)
-	if topbar_gui then
-		topbar_gui.Enabled = topbar_enabled
-		hud.step(dt)
-		local show_chat_btn = chat_on and (tcs or svc.Chat.LoadDefaultChat)
-		if topbar_chat_slot then topbar_chat_slot.Visible = show_chat_btn end
-		if topbar_unibar then
-			topbar_unibar.Size = UDim2.fromOffset(show_chat_btn and 96 or 52, 44)
-		end
+	if not chat_chosen then
+		-- Open from the start where it leaves the game room, as on a desktop.
+		chat_visible = R.viewport_size() >= 800 and not svc.UserInputService.TouchEnabled
 	end
+	if topbar_gui.Enabled ~= topbar_enabled then topbar_gui.Enabled = topbar_enabled end
+	hud.step_health()
+	hud.player_list.step(dt)
+	hud.backpack.step(dt)
+	hud.top_bar.show_chat(chat_on and (tcs or svc.Chat.LoadDefaultChat), chat_visible, unread_count > 0)
 
 	-- Legacy vs TextChatService visibility
 	if legacy_gui then
@@ -1975,7 +1656,9 @@ local function step_ui()
 	-- Sync TextBox & styling with ChatInputBarConfiguration / ChatWindowConfiguration
 	if cib and input_box then
 		local hk = key_label(cib.KeyboardKeyCode)
-		input_box.PlaceholderText = string.format("To chat click here or press %s key", hk)
+		input_box.PlaceholderText = if svc.UserInputService.TouchEnabled
+			then "Tap here to chat"
+			else string.format("To chat click here or press %s key", hk)
 		input_box.PlaceholderColor3 = cib.PlaceholderColor3
 		input_box.TextColor3 = cib.TextColor3
 		input_box.TextSize = cib.TextSize
@@ -2011,7 +1694,6 @@ local function step_ui()
 	chat_window.BackgroundTransparency = 1
 	input_group.BackgroundTransparency = 1 - (1 - cib_bg_t) * bg_alpha
 	input_stroke.Transparency = 1 - 0.22 * bg_alpha
-	if dot_menu then dot_menu.Visible = bg_alpha > 0.15 end
 	if channel_bar and tabs_on then
 		local ct = 1 - (1 - ctc_bg_t) * bg_alpha
 		channel_bar.BackgroundTransparency = ct
@@ -2030,8 +1712,11 @@ local function step_ui()
 	-- Fade chat window message text smoothly
 	for _, entry in line_instances do
 		if entry.frame and entry.frame.Parent then
-			entry.frame.TextTransparency = 1 - text_alpha
-			entry.frame.TextStrokeTransparency = 1 - (1 - entry.base_stroke) * text_alpha
+			if entry.alpha ~= text_alpha then
+				entry.alpha = text_alpha
+				entry.frame.TextTransparency = 1 - text_alpha
+				entry.frame.TextStrokeTransparency = 1 - (1 - entry.base_stroke) * text_alpha
+			end
 		end
 	end
 end
@@ -2084,6 +1769,7 @@ local function layout_query(class, key)
 end
 
 local chat_bar_disabled_core = nil
+local notifications = nil
 local chat_window_pos_core = nil
 local chat_window_size_core = nil
 local function set_core(key, val)
@@ -2091,9 +1777,7 @@ local function set_core(key, val)
 		topbar_enabled = not not val
 		if topbar_gui then topbar_gui.Enabled = topbar_enabled end
 	elseif key == "ChatActive" then
-		chat_visible = not not val
-		if chat_visible then unread_count = 0; last_activity_t = os.clock() end
-		update_topbar_badge()
+		show_chat(not not val)
 	elseif key == "ChatBarDisabled" then
 		chat_bar_disabled = not not val
 		chat_bar_disabled_core = chat_bar_disabled
@@ -2113,6 +1797,10 @@ local function set_core(key, val)
 		else
 			add_legacy_line(txt, col, sz)
 		end
+	elseif key == "SendNotification" then
+		local core = R.core_gui()
+		notifications = notifications or (core and mount_notifications(core))
+		if notifications then notifications.send(val) end
 	elseif key == "ChatWindowPosition" and typeof(val) == "UDim2" then
 		chat_window_pos_core = val
 		if legacy_window then legacy_window.Position = val end
@@ -2140,6 +1828,14 @@ local function destroy_ui()
 	end
 	custom_textbox_conns = {}
 	custom_textbox_bound = nil
+	if hud then
+		hud.top_bar.destroy()
+		hud.backpack.destroy()
+	end
+	if notifications then
+		notifications.destroy()
+		notifications = nil
+	end
 	if root_gui then pcall(function() root_gui:Destroy() end) root_gui = nil end
 	if topbar_gui then pcall(function() topbar_gui:Destroy() end) topbar_gui = nil end
 	if legacy_gui then pcall(function() legacy_gui:Destroy() end) legacy_gui = nil end

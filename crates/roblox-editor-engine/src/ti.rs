@@ -228,6 +228,20 @@ pub fn has(name: &str) -> bool {
     }
 }
 
+/// Family file that text in the player's own interface uses for icons.
+pub(crate) const CORE_ICONS: &str = "rbxasset://fonts/families/CoreIcons.json";
+
+/// The bundled outline font, for text on the GUI path.
+pub(crate) fn outline_font() -> Arc<Vec<u8>> {
+    static BYTES: OnceLock<Arc<Vec<u8>>> = OnceLock::new();
+    BYTES.get_or_init(|| Arc::new(OUTLINE.to_vec())).clone()
+}
+
+/// A bundled outline icon's character in that font.
+pub(crate) fn outline_char(name: &str) -> Option<char> {
+    outline().get(name).copied()
+}
+
 /// The glyph and font family for an icon name ("cube", "player-play-filled").
 /// Checks any active Icon Pack custom font codepoints first, then falls back to Tabler.
 pub fn glyph(name: &str) -> Option<(char, FontFamily)> {

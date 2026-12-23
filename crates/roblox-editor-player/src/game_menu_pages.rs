@@ -1,4 +1,4 @@
-//! Player list, settings, reports and control help for the in-game menu.
+//! Player list, settings and control help for the in-game menu.
 use super::*;
 
 impl Game {
@@ -6,7 +6,7 @@ impl Game {
     /// headshot 36 at 12,12, display name over @name from x = 60, plus an
     /// Examine button on the right to open the Avatar Inspect menu.
     pub(super) fn menu_people(
-        &self,
+        &mut self,
         ui: &mut egui::Ui,
         p: &egui::Painter,
         top: Pos2,
@@ -79,15 +79,10 @@ impl Game {
                     Pos2::new(r.max.x - 108.0, r.center().y - 16.0),
                     Vec2::new(96.0, 32.0),
                 );
-                let resp = if interactive {
-                    Some(ui.interact(btn, egui::Id::new(("menu_people_inspect", n)), egui::Sense::click()))
-                } else {
-                    None
-                };
-                let hovered = resp.as_ref().is_some_and(|r| r.hovered());
+                let (hovered, clicked) = self.menu_hit(ui, p, btn, ("inspect", n), interactive);
                 p.rect_filled(btn, CornerRadius::same(6), if hovered { white(0.22) } else { white(0.12) });
                 p.text(btn.center(), egui::Align2::CENTER_CENTER, "Examine", btn_f.clone(), Color32::WHITE);
-                if resp.is_some_and(|r| r.clicked()) {
+                if clicked {
                     inspect_uid = Some(*uid);
                 }
             }
@@ -118,6 +113,7 @@ impl Game {
         top: Pos2,
         interactive: bool,
         asked: &mut Asked,
+        rects: &mut HashMap<&'static str, Rect>,
     ) -> f32 {
         let ctx = ui.ctx().clone();
         // A change just asked for shows at once.
@@ -137,103 +133,89 @@ impl Game {
         let MenuSettings { sensitivity: sens, volume: vol, inverted, stats, profiler } = settings;
         let full = self.fullscreen;
         let label_f = font(&ctx, 16.0 * NOMINAL, Weight::Medium);
+        let head_f = font(&ctx, 18.0 * NOMINAL, Weight::Bold);
         let w = view.width();
-        let row = |n: usize| Rect::from_min_size(top + Vec2::new(0.0, 50.0 * n as f32), Vec2::new(w, 50.0));
-        let mut n = 0;
-        let label = |p: &egui::Painter, n: usize, text: &str| {
-            let r = row(n);
-            p.text(
-                Pos2::new(r.min.x + 10.0, r.center().y),
-                egui::Align2::LEFT_CENTER,
-                text,
-                label_f.clone(),
-                Color32::WHITE,
-            );
+        // Where the next row goes, below `top`.
+        let mut y = 0.0;
+        let mut head = |y: &mut f32, text: &str| {
+            p.text(top + Vec2::new(10.0, *y + 18.0), egui::Align2::LEFT_CENTER, text, head_f.clone(), Color32::WHITE);
+            *y += 32.0;
+        };
+        // A 50 px row: its label, then its control on the right 60%.
+        let label = |y: &mut f32, text: &str| {
+            let r = Rect::from_min_size(top + Vec2::new(0.0, *y), Vec2::new(w, 50.0));
+            let room = Rect::from_min_max(r.min, Pos2::new(r.max.x - 0.6 * w - 4.0, r.max.y));
+            let text = p.layout(text.to_string(), label_f.clone(), white(0.9), room.width() - 10.0);
+            p.galley(Pos2::new(r.min.x + 10.0, r.center().y - text.size().y / 2.0), text, white(0.9));
+            *y += 50.0;
             r
         };
+        head(&mut y, "Display & Graphics");
         if let Some(profile) = self.preview_quality {
             // Keep the full track and both touch targets reachable without
             // scrolling, even in short landscape and narrow portrait views.
-            let compact = w < 440.0;
-            let r = row(n);
-            let slider = if compact {
-                row(n + 1)
+            let level = u32::from(profile.level());
+            let kind = MenuSlider::Graphics;
+            let r = label(&mut y, "Graphics Quality");
+            let slider = if w < 440.0 {
+                y += 50.0;
+                r.translate(Vec2::new(0.0, 50.0))
             } else {
                 Rect::from_min_max(Pos2::new(r.max.x - 0.6 * w, r.min.y), r.max)
             };
-            let level = u32::from(profile.level());
-            let kind = MenuSlider::Graphics;
+            rects.insert("graphics", slider);
             let selected = self.menu_slider(ui, p, slider, kind, level, interactive).unwrap_or(level);
             if selected != level {
                 self.preview_quality = Some(QualityProfile::at(selected as u8));
                 ctx.request_repaint();
             }
-            label(p, n, "Graphics Quality");
-            let right = if compact { r.right() } else { slider.left() };
             p.text(
-                Pos2::new(right - 10.0, r.center().y),
+                Pos2::new(if w < 440.0 { r.right() } else { slider.left() } - 10.0, r.center().y),
                 egui::Align2::RIGHT_CENTER,
                 format!("{selected} / {}", kind.bounds().1),
                 label_f.clone(),
                 SELECTED,
             );
-            n += if compact { 2 } else { 1 };
         }
-        // Camera Sensitivity: 10 steps and the value box (60 wide, 20 apart).
-        let r = label(p, n, "Camera Sensitivity");
-        let step = sensitivity_to_step(sens);
+        // GameSettings.lua's createPerformanceStatsOptions and
+        // createMicroProfilerOptions set PerformanceStatsVisible and
+        // OnScreenProfilerEnabled.
+        for (id, text, on) in [("full", "Fullscreen", full), ("stats", "Performance Stats", stats), ("micro", "Micro Profiler", profiler)] {
+            let r = label(&mut y, text);
+            if let Some(on) = self.menu_switch(ui, p, r, w, id, on, interactive, rects) {
+                match id {
+                    "full" => asked.fullscreen = Some(on),
+                    "stats" => asked.stats = Some(on),
+                    _ => asked.profiler = Some(on),
+                }
+            }
+        }
+        head(&mut y, "Audio");
+        // MasterVolume × 10 on 10 steps.
+        let r = label(&mut y, "Volume");
+        let level = (vol * 10.0 + 0.5).floor().clamp(0.0, 10.0) as u32;
+        let slider = Rect::from_min_max(Pos2::new(r.max.x - 0.6 * w, r.min.y), r.max);
+        rects.insert("volume", slider);
+        asked.volume = self.menu_slider(ui, p, slider, MenuSlider::Volume, level, interactive);
+        head(&mut y, "Camera");
+        // 10 steps and the value beside them (60 wide).
+        let r = label(&mut y, "Camera Sensitivity");
         let slider = Rect::from_min_max(
             Pos2::new(r.max.x - 0.6 * w, r.min.y + 3.0),
-            Pos2::new(r.max.x - 80.0, r.max.y - 3.0),
+            Pos2::new(r.max.x - 60.0, r.max.y - 3.0),
         );
-        if let Some(x) = self.menu_slider(ui, p, slider, MenuSlider::Sensitivity, step, interactive) {
-            asked.sensitivity = Some(x);
-        }
-        let tb = Rect::from_min_size(
-            Pos2::new(slider.max.x + 10.0, r.center().y - 0.4 * 50.0),
-            Vec2::new(60.0, 0.8 * 50.0),
-        );
-        p.rect_filled(tb, CornerRadius::same(RADIUS as u8), Color32::from_gray(51));
+        rects.insert("sensitivity", slider);
+        asked.sensitivity = self.menu_slider(ui, p, slider, MenuSlider::Sensitivity, sensitivity_to_step(sens), interactive);
         p.text(
-            tb.center(),
+            Pos2::new(r.max.x - 28.0, r.center().y),
             egui::Align2::CENTER_CENTER,
-            format!("{:.2}", sens),
+            format!("{sens:.2}"),
             font(&ctx, 18.0 * NOMINAL, Weight::Regular),
             Color32::WHITE,
         );
-        n += 1;
-        // Volume: MasterVolume × 10 on 10 steps.
-        let r = label(p, n, "Volume");
-        let level = (vol * 10.0 + 0.5).floor().clamp(0.0, 10.0) as u32;
-        let slider = Rect::from_min_max(Pos2::new(r.max.x - 0.6 * w, r.min.y), r.max);
-        if let Some(x) = self.menu_slider(ui, p, slider, MenuSlider::Volume, level, interactive) {
-            asked.volume = Some(x);
-        }
-        n += 1;
-        let r = label(p, n, "Camera Inverted");
-        if let Some(i) = self.menu_selector(ui, p, r, w, "inv", &["Off", "On"], inverted as usize, interactive) {
-            asked.inverted = Some(i == 1);
-        }
-        n += 1;
-        let r = label(p, n, "Fullscreen");
-        if let Some(i) = self.menu_selector(ui, p, r, w, "full", &["On", "Off"], if full { 0 } else { 1 }, interactive) {
-            asked.fullscreen = Some(i == 0);
-        }
-        n += 1;
-        // GameSettings.lua's createPerformanceStatsOptions and
-        // createMicroProfilerOptions: On / Off selectors after the graphics
-        // rows, for PerformanceStatsVisible and OnScreenProfilerEnabled.
-        let r = label(p, n, "Performance Stats");
-        if let Some(i) = self.menu_selector(ui, p, r, w, "stats", &["On", "Off"], if stats { 0 } else { 1 }, interactive) {
-            asked.stats = Some(i == 0);
-        }
-        n += 1;
-        let r = label(p, n, "Micro Profiler");
-        if let Some(i) = self.menu_selector(ui, p, r, w, "micro", &["On", "Off"], if profiler { 0 } else { 1 }, interactive) {
-            asked.profiler = Some(i == 0);
-        }
-        n += 1;
-        50.0 * n as f32
+        let r = label(&mut y, "Camera Inverted");
+        asked.inverted = self.menu_switch(ui, p, r, w, "inv", inverted, interactive, rects);
+        y
     }
 
     /// The client's UserGameSettings: from its Lua state when it runs on
@@ -258,7 +240,6 @@ impl Game {
         interactive: bool,
     ) -> Option<u32> {
         let (_, count) = id.bounds();
-        let ctx = ui.ctx().clone();
         let arrow_w = if id == MenuSlider::Graphics { 44.0 } else { 32.0 };
         let arrow_w = (r.width() * 0.35).min(arrow_w).max(0.0);
         let less = Rect::from_min_size(Pos2::new(r.min.x, r.min.y), Vec2::new(arrow_w, r.height()));
@@ -266,27 +247,11 @@ impl Game {
         let track_width = (r.width() - (r.width() * 0.7).min(100.0)).max(1.0);
         let steps = Rect::from_center_size(r.center(), Vec2::new(track_width, r.height()));
         let mut out = None;
-        for (ar, img, dir) in [(less, LESS, -1i32), (more, MORE, 1)] {
-            let resp = ui.interact(ar, ui.id().with(("game_menu_slider", id, dir)), Sense::click());
-            let c = if interactive && resp.hovered() { Color32::WHITE } else { ARROW };
-            if let Some((tex, _)) = self.gui.texture(&ctx, &mut self.assets, None, img) {
-                p.image(
-                    tex,
-                    Rect::from_center_size(ar.center(), Vec2::splat(30.0)),
-                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                    c,
-                );
-            } else {
-                // Standalone offline players may not have Studio's arrow textures.
-                let center = ar.center();
-                let half = Vec2::new(7.0, 0.0);
-                p.line_segment([center - half, center + half], Stroke::new(2.0, c));
-                if dir > 0 {
-                    let half = Vec2::new(0.0, 7.0);
-                    p.line_segment([center - half, center + half], Stroke::new(2.0, c));
-                }
-            }
-            if interactive && resp.clicked() {
+        for (ar, icon, dir) in [(less, "minus", -1i32), (more, "plus", 1)] {
+            let (hovered, clicked) = self.menu_hit(ui, p, ar, ("slider", id, dir), interactive);
+            let c = if hovered { Color32::WHITE } else { ARROW };
+            roblox_editor_engine::ti::paint(p, Rect::from_center_size(ar.center(), Vec2::splat(20.0)), icon, c);
+            if clicked {
                 out = Some(id.step(value, dir));
             }
         }
@@ -316,207 +281,126 @@ impl Game {
         out
     }
 
-    /// Utility CreateSelector: the value between Left / Right arrows (18 × 30,
-    /// in 32-wide buttons); clicking cycles it.
+    /// A setting that is on or off; clicking anywhere on it turns it.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn menu_selector(
+    fn menu_switch(
         &mut self,
         ui: &mut egui::Ui,
         p: &egui::Painter,
         row: Rect,
         w: f32,
         id: &'static str,
-        values: &[&str],
-        index: usize,
+        on: bool,
         interactive: bool,
-    ) -> Option<usize> {
+        rects: &mut HashMap<&'static str, Rect>,
+    ) -> Option<bool> {
         let ctx = ui.ctx().clone();
-        let r = Rect::from_min_max(Pos2::new(row.max.x - 0.6 * w, row.min.y), row.max);
-        let n = values.len();
-        let mut out = None;
-        let body = ui.interact(r, ui.id().with(("game_menu_sel", id)), Sense::click());
-        for (dx, img, dir) in [(0.0, LEFT, n - 1), (r.width() - 32.0, RIGHT, 1)] {
-            let ar = Rect::from_min_size(Pos2::new(r.min.x + dx, r.min.y), Vec2::new(32.0, r.height()));
-            let resp = ui.interact(ar, ui.id().with(("game_menu_sel_arrow", id, dir)), Sense::click());
-            let c = if interactive && resp.hovered() { Color32::WHITE } else { ARROW };
-            if let Some((tex, _)) = self.gui.texture(&ctx, &mut self.assets, None, img) {
-                p.image(
-                    tex,
-                    Rect::from_center_size(ar.center(), Vec2::new(18.0, 30.0)),
-                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                    c,
-                );
-            }
-            if interactive && resp.clicked() {
-                out = Some((index + dir) % n);
-            }
+        let r = Rect::from_min_max(Pos2::new(row.max.x - 0.6 * w, row.min.y + 2.0), Pos2::new(row.max.x, row.max.y - 2.0));
+        rects.insert(id, r);
+        let (hovered, clicked) = self.menu_hit(ui, p, r, ("switch", id), interactive);
+        let c = if hovered { Color32::WHITE } else { ARROW };
+        for (x, icon) in [(r.min.x + 16.0, "chevron-left"), (r.max.x - 16.0, "chevron-right")] {
+            roblox_editor_engine::ti::paint(p, Rect::from_center_size(Pos2::new(x, r.center().y), Vec2::splat(22.0)), icon, c);
         }
-        if out.is_none() && interactive && body.clicked() {
-            out = Some((index + 1) % n);
-        }
+        let shown = on != clicked;
         p.text(
             r.center(),
             egui::Align2::CENTER_CENTER,
-            values[out.unwrap_or(index).min(n - 1)],
+            if shown { "On" } else { "Off" },
             font(&ctx, 22.0 * NOMINAL, Weight::Regular),
             Color32::WHITE,
         );
-        out
+        clicked.then_some(shown)
     }
 
-    /// ReportAbuseMenuContainerPage: what to report, then Submit (a test
-    /// session sends nothing).
-    pub(super) fn menu_report(
-        &mut self,
-        ui: &mut egui::Ui,
-        p: &egui::Painter,
-        view: Rect,
-        top: Pos2,
-        interactive: bool,
-        rects: &mut HashMap<&'static str, Rect>,
-    ) -> f32 {
-        let ctx = ui.ctx().clone();
-        let w = view.width();
-        let label_f = font(&ctx, 16.0 * NOMINAL, Weight::Medium);
-        let rows = [
-            ("Game or Player?", "Experience"),
-            ("Which Player?", "Choose One"),
-            ("Type Of Abuse", "Choose One"),
-            ("Short Description (Optional)", ""),
-        ];
-        for (n, (name, value)) in rows.iter().enumerate() {
-            let r = Rect::from_min_size(top + Vec2::new(0.0, 50.0 * n as f32), Vec2::new(w, 50.0));
-            p.text(
-                Pos2::new(r.min.x + 10.0, r.center().y),
-                egui::Align2::LEFT_CENTER,
-                *name,
-                label_f.clone(),
-                Color32::WHITE,
-            );
-            // DropDownFrame: ControlInputBackground (Slate), Divider stroke.
-            let d = Rect::from_min_size(
-                Pos2::new(r.max.x - 0.6 * w, r.center().y - 20.0),
-                Vec2::new(0.6 * w, 40.0),
-            );
-            p.rect_filled(d, CornerRadius::same(RADIUS as u8), SLATE);
-            p.rect_stroke(
-                d,
-                CornerRadius::same(RADIUS as u8),
-                Stroke::new(1.0, white(DIVIDER_A)),
-                egui::StrokeKind::Inside,
-            );
-            let dim = n == 1;
-            p.text(
-                Pos2::new(d.min.x + 12.0, d.center().y),
-                egui::Align2::LEFT_CENTER,
-                *value,
-                font(&ctx, 22.0 * NOMINAL, Weight::Regular),
-                white(if dim { 0.5 } else { 1.0 }),
-            );
-            if n < 3 {
-                roblox_editor_engine::ti::paint(
-                    p,
-                    Rect::from_center_size(Pos2::new(d.max.x - 20.0, d.center().y), Vec2::splat(18.0)),
-                    "chevron-down",
-                    white(0.7),
-                );
-            }
-        }
-        let y = top.y + 50.0 * rows.len() as f32 + 20.0;
-        let r = Rect::from_min_size(Pos2::new(view.center().x - 100.0, y), Vec2::new(200.0, 48.0));
-        self.menu_button(ui, p, r, "submit", "Submit", None, 22.0 * NOMINAL, interactive, rects);
-        y + 48.0 - top.y
-    }
-
-    /// Help.lua (keyboard): groups of action / key rows, 42 tall, 2 apart,
-    /// on BackgroundUIDefault with 3 px corners, three columns.
+    /// What the keys, the controller or the fingers do, in groups side by
+    /// side as far as the width allows: only what this player answers to.
     pub(super) fn menu_help(&self, ctx: &egui::Context, p: &egui::Painter, top: Pos2, w: f32) -> f32 {
-        let groups: [(&str, &[(&str, &str)]); 5] = [
+        type Group = (&'static str, &'static [(&'static str, &'static str)]);
+        const KEYS: &[Group] = &[
             (
                 "Character Movement",
                 &[
-                    ("Move Forward", "W/Up Arrow"),
-                    ("Move Backward", "S/Down Arrow"),
-                    ("Move Left", "A/Left Arrow"),
-                    ("Move Right", "D/Right Arrow"),
+                    ("Move Forward", "W / Up"),
+                    ("Move Backward", "S / Down"),
+                    ("Move Left", "A / Left"),
+                    ("Move Right", "D / Right"),
                     ("Jump", "Space"),
                 ],
             ),
             (
-                "Accessories",
+                "Tools",
                 &[
-                    ("Equip Tools", "1,2,3..."),
-                    ("Unequip Tools", "1,2,3..."),
-                    ("Drop Tool", "Backspace"),
+                    ("Equip or Unequip", "1 to 9, 0"),
                     ("Use Tool", "Left Mouse Button"),
+                    ("Drop Tool", "Backspace"),
+                    ("Inventory", "`"),
                 ],
             ),
             (
-                "Misc",
+                "Menus",
                 &[
-                    ("UI Selection Toggle", "\\"),
-                    ("Screenshot", "Alt + 1"),
-                    ("Record Video", "F12"),
-                    ("Dev Console", "F9"),
-                    ("Mouselock", "Shift"),
-                    ("Graphics Level", "F10"),
-                    ("Fullscreen", "F11"),
-                    ("Perf. Stats", "Ctrl + Shift + F7"),
+                    ("This Menu", "Esc"),
+                    ("Leaderboard", "Tab"),
+                    ("Chat", "/"),
+                    ("Emotes", "."),
+                    ("Performance Stats", "Ctrl + Shift + F7"),
+                    ("Micro Profiler", "Ctrl + F6"),
                 ],
             ),
             (
                 "Camera Movement",
                 &[
                     ("Rotate", "Right Mouse Button"),
-                    ("Zoom In/Out", "Mouse Wheel"),
+                    ("Zoom", "Mouse Wheel"),
                     ("Zoom In", "I"),
                     ("Zoom Out", "O"),
+                    ("Mouse Lock, if on", "Shift"),
                 ],
             ),
-            ("Menu Items", &[("Roblox Menu", "Esc"), ("Backpack", "~"), ("Playerlist", "Tab"), ("Chat", "/")]),
         ];
+        const FINGERS: &[Group] = &[
+            ("Character Movement", &[("Move", "Thumbstick, lower left"), ("Jump", "Button, lower right")]),
+            ("Camera Movement", &[("Rotate", "Drag on the right"), ("Zoom", "Pinch")]),
+            ("Tools", &[("Equip or Unequip", "Tap its slot"), ("Use Tool", "Tap the world")]),
+        ];
+        const PAD: &[Group] = &[
+            ("Character Movement", &[("Move", "Left Stick"), ("Jump", "A")]),
+            ("Camera Movement", &[("Rotate", "Right Stick"), ("Zoom", "Press Right Stick")]),
+            ("Tools", &[("Next or Previous Tool", "RB / LB"), ("Use Tool", "RT")]),
+            ("Menus", &[("This Menu", "Start"), ("Select on the Screen", "Select"), ("Back", "B")]),
+        ];
+        let flags = self.device_input().flags;
+        let pad = self.play.as_ref().is_some_and(|s| s.game.menu.pad);
+        let groups = if pad {
+            PAD
+        } else if flags.touch && !flags.keyboard {
+            FINGERS
+        } else {
+            KEYS
+        };
         let gap = 10.0; // PC_TABLE_SPACING
-        let col_w = (w - 2.0 * gap) / 3.0;
+        let columns = ((w + gap) / 250.0).floor().clamp(1.0, 3.0) as usize;
+        let col_w = (w - (columns - 1) as f32 * gap) / columns as f32;
         let title_f = font(ctx, 14.0, Weight::Medium);
         let text_f = font(ctx, 14.0, Weight::Regular);
-        let mut bottom: f32 = 0.0;
-        let mut col_y = [0.0f32; 3];
-        for (n, (title, rows)) in groups.iter().enumerate() {
-            // Character Movement, Accessories, Misc across; Camera Movement
-            // under the first, Menu Items under the second (rowOffset 50).
-            let col = n % 3;
-            let y = if n < 3 { 0.0 } else { col_y[col] + 50.0 };
+        let mut ends = [0.0f32; 3];
+        for (title, rows) in groups {
+            // Each group goes under the shortest column so far.
+            let col = (0..columns).min_by(|a, b| ends[*a].total_cmp(&ends[*b])).unwrap_or(0);
             let x = top.x + col as f32 * (col_w + gap);
-            p.text(
-                Pos2::new(x + 10.0, top.y + y + 15.0),
-                egui::Align2::LEFT_CENTER,
-                *title,
-                title_f.clone(),
-                Color32::WHITE,
-            );
-            let mut ry = top.y + y + 30.0;
-            for (action, keys) in rows.iter() {
-                let r = Rect::from_min_size(Pos2::new(x, ry), Vec2::new(col_w, 42.0));
+            let mut y = top.y + ends[col];
+            p.text(Pos2::new(x + 10.0, y + 15.0), egui::Align2::LEFT_CENTER, *title, title_f.clone(), Color32::WHITE);
+            y += 30.0;
+            for (action, keys) in *rows {
+                let r = Rect::from_min_size(Pos2::new(x, y), Vec2::new(col_w, 36.0));
                 p.rect_filled(r, CornerRadius::same(3), FLINT);
-                p.text(
-                    Pos2::new(r.min.x + 10.0, r.center().y),
-                    egui::Align2::LEFT_CENTER,
-                    *action,
-                    title_f.clone(),
-                    Color32::WHITE,
-                );
-                p.text(
-                    Pos2::new(r.min.x + col_w * 0.5 - 4.0, r.center().y),
-                    egui::Align2::LEFT_CENTER,
-                    *keys,
-                    text_f.clone(),
-                    Color32::WHITE,
-                );
-                ry += 44.0;
+                p.text(Pos2::new(r.min.x + 10.0, r.center().y), egui::Align2::LEFT_CENTER, *action, title_f.clone(), Color32::WHITE);
+                p.text(Pos2::new(r.max.x - 10.0, r.center().y), egui::Align2::RIGHT_CENTER, *keys, text_f.clone(), white(0.8));
+                y += 38.0;
             }
-            col_y[col] = ry - top.y;
-            bottom = bottom.max(ry - top.y);
+            ends[col] = y - top.y + 12.0;
         }
-        bottom
+        ends.into_iter().fold(0.0, f32::max)
     }
 }

@@ -1124,6 +1124,7 @@ pub struct PlaySession {
     /// The Device Simulator's virtual controller (keys as a gamepad) and
     /// the gamepad input it made since the last gamepad poll.
     pub(crate) virtual_pad: crate::virtual_pad::VirtualPad,
+    pub(crate) pad_menu: crate::pad_menu::PadMenu,
     pad_inputs: Vec<crate::gamepad::Input>,
     /// When the instance collector last ran (`collect_garbage`), and parts the
     /// engine itself took out of the tree (fallen) for it to free.
@@ -1335,6 +1336,7 @@ impl PlaySession {
             window_focused: true,
             gamepads: Default::default(),
             virtual_pad: Default::default(),
+            pad_menu: Default::default(),
             pad_inputs: Vec::new(),
             gc_at: 0.0,
             gc_more: false,
@@ -7777,8 +7779,6 @@ impl Game {
                 p.input.clicks.extend(ray_clicks);
                 p.input.buttons.extend(events.buttons);
                 p.input.chat.extend(events.chat);
-                p.input.slots.extend(events.slots);
-                p.input.slot_moves.extend(events.slot_moves);
                 p.input.drop_tool |= events.drop_tool;
                 p.gui_events.extend(gui_events);
                 s.mouse_delta += mouse_delta;
@@ -7859,7 +7859,7 @@ impl Game {
                     .client
                     .as_ref()
                     .and_then(|c| c.world.as_ref())
-                    .map_or((true, None), |w| (!w.core_gui_off.contains("Chat"), w.topbar_inset));
+                    .map_or((true, None), |w| (w.core_gui_on("Chat"), w.topbar_inset));
                 let fl = s.game.flashes.clone();
                 let map_ref = &s.map.s2c;
                 let lookup = |r: Ref| map_ref.get(&r).copied();
@@ -8191,6 +8191,16 @@ impl Game {
         let client_count = self.play.as_ref().map_or(0, |s| s.client_count);
         for idx in 0..client_count {
             self.swap_client(idx);
+            // (a ResetButtonCallback event has the player's reset instead)
+            if self.play.as_ref().is_some_and(|s| s.game.reset_request)
+                && self
+                    .with_side(Side::Client, |rt, _, _| roblox_editor_engine::runtime::ext::reset_confirmed(&rt.lua))
+                    .is_some_and(|taken| taken.unwrap_or(false))
+            {
+                if let Some(s) = self.play.as_mut() {
+                    s.game.reset_request = false;
+                }
+            }
             if self.play.as_mut().is_some_and(|s| {
                 s.guest.is_some()
                     && std::mem::take(&mut s.game.reset_request)
@@ -9406,7 +9416,9 @@ impl Game {
         } else {
             None
         };
-        let accepts_gamepad = is_focused && focused_now && (self.is_multi_window() || self.play_game_input()) && !menu_open;
+        let accepts_gamepad = is_focused && focused_now && (self.is_multi_window() || self.play_game_input());
+        // (Roblox's own menu, where it runs, hears the pad as a script.)
+        let pad_menu = !self.play.as_ref().is_some_and(|s| s.game.core_scripts_active) && self.show_core_gui;
         let device_pad = self.device.as_ref().is_some_and(|v| v.device.native_gamepad()) || self.controller_on;
         let virtual_pad = if is_focused {
             self.play.as_mut().and_then(|s| {
@@ -9429,7 +9441,10 @@ impl Game {
                         frame.inputs.extend(pad.into_iter().filter(|i| i.state == "End" || (i.state == "Change" && i.position == glam::Vec3::ZERO)));
                         frame.inputs.extend(s.virtual_pad.release_all());
                     }
-                    s.virtual_pad.heard = accepts_gamepad;
+                    s.virtual_pad.heard = accepts_gamepad && !menu_open;
+                    if pad_menu || menu_open {
+                        s.pad_menu.route(&mut frame.inputs, menu_open);
+                    }
                     if let Some(slot) = s.virtual_pad.slot {
                         frame.devices[slot] = Some(s.virtual_pad.device());
                     }
@@ -10261,7 +10276,7 @@ impl Game {
         s.client
             .as_ref()
             .and_then(|c| c.world.as_ref())
-            .map_or((true, None), |w| (!w.core_gui_off.contains("Chat"), w.topbar_inset))
+            .map_or((true, None), |w| (w.core_gui_on("Chat"), w.topbar_inset))
     }
 
     #[cfg(target_arch = "wasm32")]

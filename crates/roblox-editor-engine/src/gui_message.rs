@@ -11,14 +11,14 @@
 //! PlayerGui; anywhere else they are inert. Both go under the game's GUIs
 //! (a Roblox client draws its top bar and hotbar over a Message).
 
-use egui::{Color32, Pos2, Rect};
+use egui::{Color32, FontFamily, Pos2, Rect};
 use rbx_dom_weak::types::{Ref, Variant};
 
 use roblox_editor_core::assets::AssetStore;
 use roblox_editor_core::doc::{self, Document};
 use roblox_editor_core::mech;
 
-use super::Gui;
+use super::{legacy_font, Gui};
 
 /// The Messages / Hints that can show, kept from the document's journal (a
 /// scan of a big place's Workspace every frame would cost milliseconds).
@@ -73,6 +73,32 @@ impl LegacyMessages {
 }
 
 impl Gui {
+    /// An egui font for a legacy Font enum name at a Roblox TextSize (the
+    /// em mapping of gui_walk.rs `em_per_size`), for text the engine draws
+    /// itself.
+    fn core_font(
+        &mut self,
+        ctx: &egui::Context,
+        store: &mut AssetStore,
+        legacy: &str,
+        text_size: f32,
+    ) -> egui::FontId {
+        let family = self.family(ctx, store, &legacy_font(legacy));
+        let key = format!("{family:?}");
+        let k = match self.em_ratio.get(&key) {
+            Some(k) => *k,
+            None => {
+                let line = ctx.fonts_mut(|f| f.row_height(&egui::FontId::new(100.0, family.clone()))) / 100.0;
+                let k = roblox_editor_core::mech::GUI_FONT_EM_PER_TEXT_SIZE / line.max(0.5);
+                if matches!(family, FontFamily::Name(_)) {
+                    self.em_ratio.insert(key, k);
+                }
+                k
+            }
+        };
+        egui::FontId::new(text_size * k, family)
+    }
+
     /// Draws the shown Messages and Hints over `rect` (the 3D view), before
     /// the game's GUIs. Call once a frame while the view's GUIs show.
     pub(super) fn draw_messages(&mut self, ctx: &egui::Context, painter: &egui::Painter, store: &mut AssetStore, d: &Document, rect: Rect) {

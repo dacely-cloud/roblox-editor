@@ -181,6 +181,18 @@ pub type FocusEvent = (Ref, bool, bool, Option<(u8, f32, f32)>);
 pub enum CoreRequest {
     Menu,
     Emotes,
+    /// The menu's Report page.
+    Report,
+    /// The menu's question before a respawn.
+    Respawn,
+    /// A controller's Start button: the menu opens or closes.
+    MenuPad,
+    /// A controller moves (right, down) in the open menu.
+    MenuMove(i8, i8),
+    /// It chooses what it is on.
+    MenuPress,
+    /// It goes this many tabs on.
+    MenuTab(i8),
 }
 
 #[derive(Default)]
@@ -3401,122 +3413,6 @@ impl Gui {
         self.no_cache = Some("font added");
         self.face_pending = true;
         FontFamily::Proportional
-    }
-
-    /// An egui font for a legacy Font enum name at a Roblox TextSize (the
-    /// em mapping of gui_walk.rs `em_per_size`), for text the engine draws
-    /// itself (the Backpack hotbar).
-    fn core_font(
-        &mut self,
-        ctx: &egui::Context,
-        store: &mut AssetStore,
-        legacy: &str,
-        text_size: f32,
-    ) -> egui::FontId {
-        let family = self.family(ctx, store, &legacy_font(legacy));
-        let key = format!("{family:?}");
-        let k = match self.em_ratio.get(&key) {
-            Some(k) => *k,
-            None => {
-                let line = ctx.fonts_mut(|f| f.row_height(&egui::FontId::new(100.0, family.clone()))) / 100.0;
-                let k = roblox_editor_core::mech::GUI_FONT_EM_PER_TEXT_SIZE / line.max(0.5);
-                if matches!(family, FontFamily::Name(_)) {
-                    self.em_ratio.insert(key, k);
-                }
-                k
-            }
-        };
-        egui::FontId::new(text_size * k, family)
-    }
-
-    /// The Backpack hotbar as Roblox's CoreScript draws it (Studio 0.744
-    /// ExtraContent/scripts/CoreScripts/Modules/BackpackScript.lua): ICON_SIZE
-    /// 60 slots ICON_BUFFER 5 apart, centred in a 70 px bar on the bottom
-    /// edge; slot BACKGROUND_COLOR 31,31,31 at slotFadeLocked 0.5; the
-    /// Layout rectangles for `count` native hotbar slots inside `view`.
-    /// Pure geometry shared by `draw_hotbar` and pre-touch hit-testing.
-    pub fn hotbar_rects(view: Rect, count: usize) -> Vec<Rect> {
-        if count == 0 {
-            return Vec::new();
-        }
-        const ICON: f32 = 60.0;
-        const BUFFER: f32 = 5.0;
-        let n = count as f32;
-        let bar_w = BUFFER + n * (ICON + BUFFER);
-        let bar = Rect::from_min_size(
-            Pos2::new(view.center().x - bar_w / 2.0, view.max.y - (ICON + 2.0 * BUFFER)),
-            egui::vec2(bar_w, ICON + 2.0 * BUFFER),
-        );
-        let mut rects = Vec::with_capacity(count);
-        for i in 0..count {
-            // slot:Readjust: centered - ICON/2 + (ICON+BUFFER) * (index - (total/2 + 0.5))
-            let factor = (i + 1) as f32 - (n / 2.0 + 0.5);
-            let x = bar.min.x + bar_w / 2.0 - ICON / 2.0 + (ICON + BUFFER) * factor;
-            rects.push(Rect::from_min_size(
-                Pos2::new(x, bar.min.y + BUFFER),
-                egui::vec2(ICON, ICON),
-            ));
-        }
-        rects
-    }
-
-    /// TextureId image at 80 % (10 % in); the tool's name (SourceSans 14,
-    /// wrapped) only when TextureId is empty; the slot number (SourceSans 14
-    /// in a 15 % box at the top left); the equipped slot's four edge frames,
-    /// SLOT_EQUIP_THICKNESS 0.1 of the slot, SLOT_EQUIP_COLOR 90,142,233, over
-    /// the number. Slots are (name, TextureId, equipped); returns their rects.
-    pub fn draw_hotbar(
-        &mut self,
-        ctx: &egui::Context,
-        painter: &egui::Painter,
-        store: &mut AssetStore,
-        doc_dir: Option<&std::path::Path>,
-        view: Rect,
-        slots: &[(String, String, bool)],
-    ) -> Vec<Rect> {
-        const ICON: f32 = 60.0;
-        let rects = Self::hotbar_rects(view, slots.len());
-        for (i, ((name, texture, equipped), &r)) in slots.iter().zip(&rects).enumerate() {
-            painter.rect_filled(r, 0.0, Color32::from_rgba_unmultiplied(31, 31, 31, 128));
-            let icon = (!texture.is_empty())
-                .then(|| self.texture(ctx, store, doc_dir, texture))
-                .flatten();
-            if let Some((tex, [tw, th])) = icon {
-                let minify = (tw as f32 / (ICON * 0.8)).min(th as f32 / (ICON * 0.8)) * ctx.pixels_per_point().recip();
-                painter.image(
-                    self.mip(texture, tex, minify),
-                    Rect::from_min_size(r.min + egui::vec2(ICON * 0.1, ICON * 0.1), egui::vec2(ICON * 0.8, ICON * 0.8)),
-                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                    Color32::WHITE,
-                );
-            } else {
-                // Fall back to the tool name whenever TextureId is empty, still loading,
-                // or failed to decode so hotbar slots never render completely blank.
-                let font = self.core_font(ctx, store, "SourceSans", 14.0);
-                let inner = r.shrink(1.0);
-                let galley = ctx.fonts_mut(|f| f.layout(name.clone(), font, Color32::WHITE, inner.width()));
-                let at = inner.center() - galley.size() / 2.0;
-                painter.galley(at, galley, Color32::WHITE);
-            }
-            if i < 9 {
-                let font = self.core_font(ctx, store, "SourceSans", 14.0);
-                let b = Rect::from_min_size(r.min, egui::vec2(ICON * 0.15, ICON * 0.15));
-                painter.text(b.center(), egui::Align2::CENTER_CENTER, format!("{}", i + 1), font, Color32::WHITE);
-            }
-            if *equipped {
-                let t = ICON * 0.1;
-                let c = Color32::from_rgb(90, 142, 233);
-                for e in [
-                    Rect::from_min_size(r.min, egui::vec2(t, ICON)),
-                    Rect::from_min_size(r.min + egui::vec2(t, 0.0), egui::vec2(ICON - 2.0 * t, t)),
-                    Rect::from_min_size(r.min + egui::vec2(ICON - t, 0.0), egui::vec2(t, ICON)),
-                    Rect::from_min_size(r.min + egui::vec2(t, ICON - t), egui::vec2(ICON - 2.0 * t, t)),
-                ] {
-                    painter.rect_filled(e, 0.0, c);
-                }
-            }
-        }
-        rects
     }
 
     /// A game's mouse cursor image (UserInputService.MouseIcon / Mouse.Icon)

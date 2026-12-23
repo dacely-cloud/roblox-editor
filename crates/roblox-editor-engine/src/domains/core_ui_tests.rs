@@ -1,0 +1,258 @@
+//! The player's own interface (players_chat.rs `LUAU_UI`) on a client:
+//! player list, tool slots, notifications, controls menu.
+
+use rbx_dom_weak::types::{Ref, Variant};
+use rbx_dom_weak::InstanceBuilder;
+
+use super::super::*;
+use crate::runtime::security::{with_main_identity, CORE};
+use roblox_editor_core::doc::Document;
+
+/// A desktop client with a LocalPlayer "Tester" who has a character, an empty
+/// Backpack and no leaderstats.
+fn client(view: [f32; 2]) -> Runtime {
+    let mut d = Document::new_place();
+    let root = d.dom.root_ref();
+    d.dom.insert(root, InstanceBuilder::new("CoreGui").with_name("CoreGui"));
+    let mut service = |class: &str| {
+        d.find_child(root, class)
+            .unwrap_or_else(|| d.dom.insert(root, InstanceBuilder::new(class).with_name(class)))
+    };
+    service("Teams");
+    service("StarterGui");
+    let (players, workspace) = (service("Players"), service("Workspace"));
+    let character = d.dom.insert(
+        workspace,
+        InstanceBuilder::new("Model").with_name("Tester").with_child(
+            InstanceBuilder::new("Humanoid")
+                .with_property("Health", Variant::Float32(100.0))
+                .with_property("MaxHealth", Variant::Float32(100.0)),
+        ),
+    );
+    let player = d.dom.insert(
+        players,
+        InstanceBuilder::new("Player")
+            .with_name("Tester")
+            .with_property("UserId", Variant::Int64(1))
+            .with_property("Character", Variant::Ref(character))
+            .with_child(InstanceBuilder::new("Backpack").with_name("Backpack")),
+    );
+    if let Some(i) = d.dom.get_by_ref_mut(players) {
+        i.properties.insert("LocalPlayer".into(), Variant::Ref(player));
+    }
+    let rt = Runtime::new().unwrap();
+    let mut w = World::new(d, RunMode::Play);
+    w.side = Side::Client;
+    w.input.view_size = view;
+    rt.enter(w);
+    rt.bind_globals().unwrap();
+    rt.step(1.0 / 30.0);
+    rt
+}
+
+/// Runs `code` as Roblox's own scripts do, with `core` = CoreGui, `player`,
+/// and `texts(root)`: the texts of the shown labels, top to bottom as made.
+fn core<T: mlua::FromLuaMulti>(rt: &Runtime, code: &str) -> T {
+    let setup = r#"
+        local core, player = game:GetService("CoreGui"), game:GetService("Players").LocalPlayer
+        local function shown(item)
+            while item and item:IsA("GuiObject") do
+                if not item.Visible then return false end
+                item = item.Parent
+            end
+            return item ~= nil and item.Enabled
+        end
+        local function texts(root)
+            local out = {}
+            for _, item in root:GetDescendants() do
+                if item:IsA("TextLabel") and item.Name ~= "Icon" and item.Text ~= "" and shown(item) then
+                    table.insert(out, item.Text)
+                end
+            end
+            return table.concat(out, "|")
+        end
+    "#;
+    with_main_identity(&rt.lua, CORE, || rt.lua.load(format!("{setup}\n{code}")).eval().unwrap())
+}
+
+/// A quarter of a second of real time passes, then one frame.
+fn settle(rt: &Runtime) {
+    std::thread::sleep(std::time::Duration::from_millis(550));
+    rt.step(1.0 / 30.0);
+    rt.step(1.0 / 30.0);
+}
+
+fn press(rt: &Runtime, find: &str) {
+    let button: mlua::Value = core(rt, find);
+    let button: Ref = opt_inst(&button).unwrap_or_else(|| panic!("no button: {find}"));
+    rt.fire(button, "Activated", vec![]);
+    rt.dispatch();
+    settle(rt);
+}
+
+const LIST: &str = r#"return texts(core:FindFirstChild("PlayerList", true))"#;
+
+#[test]
+fn the_player_list_has_every_stat_in_its_documented_order() {
+    let rt = client([1280.0, 720.0]);
+    core::<()>(
+        &rt,
+        r#"
+        local stats = Instance.new("Folder")
+        stats.Name = "leaderstats"
+        local function stat(class, name, value, mark, setting)
+            local item = Instance.new(class)
+            item.Name, item.Value = name, value
+            if mark then
+                local child = Instance.new(if mark == "Priority" then "NumberValue" else "BoolValue")
+                child.Name, child.Value, child.Parent = mark, setting, item
+            end
+            item.Parent = stats
+        end
+        stat("IntValue", "Coins", 1234567)
+        stat("StringValue", "Rank", "Pro", "Priority", 5)
+        stat("IntValue", "Wins", 1234, "IsPrimary", true)
+        stats.Parent = player
+        "#,
+    );
+    settle(&rt);
+    assert_eq!(core::<String>(&rt, LIST), "People|Wins|Rank|Coins|Tester|1,234|Pro|1.2M");
+    // Teams make sections, with the sum of the numbers.
+    core::<()>(
+        &rt,
+        r#"
+        local team = Instance.new("Team")
+        team.Name, team.Parent = "Reds", game:GetService("Teams")
+        player.Team = team
+        "#,
+    );
+    settle(&rt);
+    assert_eq!(core::<String>(&rt, LIST), "People|Wins|Rank|Coins|Reds|1,234|1.2M|Tester|1,234|Pro|1.2M");
+    core::<()>(&rt, r#"game:GetService("StarterGui"):SetCoreGuiEnabled(Enum.CoreGuiType.PlayerList, false)"#);
+    settle(&rt);
+    assert_eq!(core::<String>(&rt, LIST), "");
+}
+
+#[test]
+fn a_phone_starts_with_the_player_list_closed() {
+    let rt = client([390.0, 700.0]);
+    settle(&rt);
+    assert_eq!(core::<String>(&rt, LIST), "");
+}
+
+#[test]
+fn tools_keep_their_slots_and_the_rest_waits_in_the_inventory() {
+    let rt = client([1280.0, 720.0]);
+    core::<()>(
+        &rt,
+        r#"
+        for index = 1, 13 do
+            local tool = Instance.new("Tool")
+            tool.Name, tool.RequiresHandle, tool.Parent = "T" .. index, false, player.Backpack
+        end
+        "#,
+    );
+    settle(&rt);
+    let bar = r#"
+        local names = {}
+        for _, slot in core.Backpack.Hotbar:GetChildren() do
+            if slot.Visible and slot.ToolName.Text ~= "" then table.insert(names, slot.Number.Text .. slot.ToolName.Text) end
+        end
+        return table.concat(names, " ")
+    "#;
+    assert_eq!(core::<String>(&rt, bar), "1T1 2T2 3T3 4T4 5T5 6T6 7T7 8T8 9T9 0T10");
+    // The first free slot goes to the next tool; the others stay.
+    core::<()>(&rt, r#"player.Backpack.T3:Destroy()"#);
+    settle(&rt);
+    assert_eq!(core::<String>(&rt, bar), "1T1 2T2 4T4 5T5 6T6 7T7 8T8 9T9 0T10");
+    core::<()>(
+        &rt,
+        r#"
+        local tool = Instance.new("Tool")
+        tool.Name, tool.RequiresHandle, tool.Parent = "New", false, player.Backpack
+        "#,
+    );
+    settle(&rt);
+    assert_eq!(core::<String>(&rt, bar), "1T1 2T2 3New 4T4 5T5 6T6 7T7 8T8 9T9 0T10");
+    // Inventory in the controls menu opens the panel with the tools over ten.
+    press(&rt, r#"return core:FindFirstChild("Controls", true).More.MoreHitArea"#);
+    press(&rt, r#"return core:FindFirstChild("ControlsMenu", true).Inventory.Button"#);
+    assert_eq!(core::<String>(&rt, r#"return texts(core.Backpack.Inventory)"#), "T11|T12|T13");
+    core::<()>(&rt, r#"core.Backpack.Inventory.Search.Text = "t1""#);
+    settle(&rt);
+    assert_eq!(core::<String>(&rt, r#"return texts(core.Backpack.Inventory.Tools)"#), "T1|1|T10|0|T11|T12|T13");
+    core::<()>(&rt, r#"game:GetService("StarterGui"):SetCoreGuiEnabled(Enum.CoreGuiType.Backpack, false)"#);
+    settle(&rt);
+    assert!(!core::<bool>(&rt, "return core.Backpack.Enabled or core.Backpack.Inventory.Visible"));
+}
+
+#[test]
+fn a_notification_shows_its_buttons_and_tells_which_was_pressed() {
+    let rt = client([1280.0, 720.0]);
+    core::<()>(
+        &rt,
+        r#"
+        _G.answers = {}
+        local callback = Instance.new("BindableFunction")
+        callback.OnInvoke = function(text) table.insert(_G.answers, text) end
+        local starter = game:GetService("StarterGui")
+        for index = 1, 4 do
+            starter:SetCore("SendNotification", {
+                Title = "N" .. index, Text = "Text", Button1 = "Yes", Button2 = "No", Callback = callback, Duration = 60,
+            })
+        end
+        "#,
+    );
+    settle(&rt);
+    let stack = r#"
+        local names = {}
+        for _, item in core.Notifications.Stack:GetDescendants() do
+            if item.Name == "Title" then table.insert(names, item.Text) end
+        end
+        return table.concat(names, "|")
+    "#;
+    assert_eq!(core::<String>(&rt, stack), "N1|N2|N3");
+    press(&rt, r#"return core.Notifications.Stack:FindFirstChild("Button2", true)"#);
+    assert_eq!(core::<String>(&rt, stack), "N2|N3|N4");
+    assert_eq!(core::<String>(&rt, r#"return table.concat(_G.answers, "|")"#), "No");
+}
+
+#[test]
+fn the_controls_menu_leaves_out_what_the_game_switched_off() {
+    let rt = client([1280.0, 720.0]);
+    core::<()>(
+        &rt,
+        r#"
+        local starter = game:GetService("StarterGui")
+        starter:SetCoreGuiEnabled(Enum.CoreGuiType.EmotesMenu, false)
+        starter:SetCoreGuiEnabled(Enum.CoreGuiType.Backpack, false)
+        "#,
+    );
+    settle(&rt);
+    press(&rt, r#"return core:FindFirstChild("Controls", true).More.MoreHitArea"#);
+    assert_eq!(
+        core::<String>(&rt, r#"return texts(core:FindFirstChild("ControlsMenu", true))"#),
+        "Report|Leaderboard|Respawn"
+    );
+    crate::gui::share().core_requests.clear();
+    press(&rt, r#"return core:FindFirstChild("ControlsMenu", true).Respawn.Button"#);
+    assert_eq!(std::mem::take(&mut crate::gui::share().core_requests), [crate::gui::CoreRequest::Respawn]);
+}
+
+#[test]
+fn a_game_cannot_reach_the_interface() {
+    let rt = client([1280.0, 720.0]);
+    let found: bool = rt
+        .lua
+        .load(
+            r#"
+            for _, item in game:GetDescendants() do
+                if item.Name == "ExperienceChat" or item.Name == "Hotbar" then return true end
+            end
+            return false
+            "#,
+        )
+        .eval()
+        .unwrap();
+    assert!(!found);
+}

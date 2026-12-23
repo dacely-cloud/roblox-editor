@@ -97,9 +97,7 @@ if player then
 			end
 			moveVector = Vector3.new(mx, 0, -my)
 			hum:Move(moveVector, true)
-			if jump then
-				hum.Jump = true
-			end
+			hum.Jump = jump
 		end
 	end)
 end

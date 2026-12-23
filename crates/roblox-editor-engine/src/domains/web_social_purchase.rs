@@ -388,9 +388,15 @@ local function subscription_info()
         task.wait()
     end
 end
+-- Centred, 440 px wide or as wide as a phone allows.
+local function sheet(gui,name,height)
+    local frame=Instance.new('Frame');frame.Name=name;frame.AnchorPoint=Vector2.new(.5,.5);frame.Position=UDim2.fromScale(.5,.5);frame.Size=UDim2.new(1,-24,0,height);frame.BackgroundColor3=Color3.fromRGB(35,37,39)
+    local limit=Instance.new('UISizeConstraint');limit.MaxSize=Vector2.new(440,height);limit.Parent=frame
+    frame.Parent=gui;return frame
+end
 local function render_subscription(request)
     local gui=Instance.new('ScreenGui');gui.Name='RobloxSubscriptionPurchaseOverlay';gui.ResetOnSpawn=false;gui.DisplayOrder=1000
-    local frame=Instance.new('Frame');frame.Name='Sheet';frame.Size=UDim2.fromOffset(440,420);frame.Position=UDim2.new(.5,-220,.5,-210);frame.BackgroundColor3=Color3.fromRGB(35,37,39);frame.Parent=gui
+    local frame=sheet(gui,'Sheet',420)
     local function label(name,text,y,h,size)
         local l=Instance.new('TextLabel');l.Name=name;l.BackgroundTransparency=1;l.Position=UDim2.fromOffset(20,y);l.Size=UDim2.new(1,-40,0,h);l.Text=text;l.TextSize=size or 18;l.TextWrapped=true;l.TextColor3=Color3.new(1,1,1);l.Parent=frame;return l
     end
@@ -412,12 +418,12 @@ local function render(request)
     if ctx.present then return ctx.present(request,'prompt',function()module.close(request.token)end,function()module.confirm(request.token)end) end
     if request.kind=='RobloxSubscription' then return render_subscription(request) end
     local gui=Instance.new('ScreenGui');gui.Name='PurchasePrompt';gui.ResetOnSpawn=false;gui.DisplayOrder=1000
-    local frame=Instance.new('Frame');frame.Name='ProductPurchasePrompt';frame.Size=UDim2.fromOffset(440,280);frame.Position=UDim2.new(.5,-220,.5,-140);frame.BackgroundColor3=Color3.fromRGB(35,37,39);frame.Parent=gui
+    local frame=sheet(gui,'ProductPurchasePrompt',280)
     local title=Instance.new('TextLabel');title.Name='Title';title.Size=UDim2.new(1,-32,0,40);title.Position=UDim2.fromOffset(16,12);title.BackgroundTransparency=1;title.TextColor3=Color3.new(1,1,1);title.TextSize=22;title.Text=request.error and 'Error' or 'Buy item';title.Parent=frame
     local label=Instance.new('TextLabel');label.Name='Message';label.Size=UDim2.new(1,-32,0,92);label.Position=UDim2.fromOffset(16,58);label.BackgroundTransparency=1;label.TextColor3=Color3.new(1,1,1);label.TextSize=18;label.TextWrapped=true;label.Text=request.error and (request.message or 'Your purchase failed because something went wrong. Your account has not been charged. Please try again later.') or request.question or ('Would you like to buy "'..request.name..'"?');label.Parent=frame
     local disclaimer=Instance.new('TextLabel');disclaimer.Name='TestPurchaseText';disclaimer.Size=UDim2.new(1,-32,0,42);disclaimer.Position=UDim2.fromOffset(16,152);disclaimer.BackgroundTransparency=1;disclaimer.TextColor3=Color3.fromRGB(190,190,190);disclaimer.TextSize=14;disclaimer.TextWrapped=true;disclaimer.Text='This is a test purchase. Your account will not be charged.';disclaimer.Visible=not request.error;disclaimer.Parent=frame
-    local cancel=Instance.new('TextButton');cancel.Name='Cancel';cancel.Modal=true;cancel.Size=UDim2.fromOffset(192,40);cancel.Position=UDim2.fromOffset(16,220);cancel.Text=request.error and 'OK' or 'Cancel';cancel.TextSize=18;cancel.Parent=frame
-    local buy=Instance.new('TextButton');buy.Name='Buy';buy.Modal=true;buy.Size=UDim2.fromOffset(192,40);buy.Position=UDim2.fromOffset(232,220);buy.Text='Buy';buy.TextSize=18;buy.Visible=not request.error;buy.Parent=frame
+    local cancel=Instance.new('TextButton');cancel.Name='Cancel';cancel.Modal=true;cancel.Size=UDim2.new(.5,-28,0,40);cancel.Position=UDim2.fromOffset(16,220);cancel.Text=request.error and 'OK' or 'Cancel';cancel.TextSize=18;cancel.Parent=frame
+    local buy=Instance.new('TextButton');buy.Name='Buy';buy.Modal=true;buy.Size=UDim2.new(.5,-28,0,40);buy.Position=UDim2.new(.5,12,0,220);buy.Text='Buy';buy.TextSize=18;buy.Visible=not request.error;buy.Parent=frame
     local close=Instance.new('TextButton');close.Name='CloseAffordance';close.Text='×';close.Size=UDim2.fromOffset(32,32);close.Position=UDim2.new(1,-40,0,8);close.Parent=frame
     close.Activated:Connect(function()module.close(request.token)end)
     cancel.Activated:Connect(function()module.close(request.token)end)

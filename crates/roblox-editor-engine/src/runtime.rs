@@ -2518,7 +2518,7 @@ impl World {
                     max: glam::Vec2::new(width, mech::GUI_TOP_INSET),
                 };
             }
-            let chat = self.side != Side::Client || !self.core_gui_off.contains("Chat");
+            let chat = self.side != Side::Client || self.core_gui_on("Chat");
             crate::gui::fallback_topbar_inset(width, chat)
         })
     }
@@ -2699,6 +2699,12 @@ impl World {
 
     pub fn conn_seq(&self) -> u64 {
         self.conn_seq
+    }
+
+    /// Whether a CoreGuiType shows: on, and the top bar with it, since
+    /// SetCore("TopbarEnabled", false) takes them all away.
+    pub fn core_gui_on(&self, name: &str) -> bool {
+        !self.topbar_off && !self.core_gui_off.contains(name)
     }
 
     pub fn fire(&mut self, r: Ref, name: &str, args: Vec<Value>) {

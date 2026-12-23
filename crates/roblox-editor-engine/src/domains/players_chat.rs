@@ -31,7 +31,12 @@ pub mod loc;
 
 const LUAU: &str = include_str!("players_chat.luau");
 const LUAU_UI: &str = concat!(
+    include_str!("core_ui_kit.luau"),
     include_str!("players_hud.luau"),
+    include_str!("core_player_list.luau"),
+    include_str!("core_notifications.luau"),
+    include_str!("core_backpack.luau"),
+    include_str!("core_top_bar.luau"),
     include_str!("players_chat_ui.luau"),
 );
 
@@ -2044,7 +2049,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     r.set(
         "core_gui_enabled",
         lua.create_function(|lua, name: String| {
-            Ok(!world(lua)?.core_gui_off.contains(&name))
+            Ok(world(lua)?.core_gui_on(&name))
         })?,
     )?;
     r.set(
@@ -2084,18 +2089,27 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             Ok(())
         })?,
     )?;
+    // The parts of the interface that the player draws itself.
     r.set(
-        "toggle_pause_menu",
-        lua.create_function(|_, ()| {
-            crate::gui::share().core_requests.push(crate::gui::CoreRequest::Menu);
+        "core_request",
+        lua.create_function(|_, name: String| {
+            use crate::gui::CoreRequest;
+            let request = match name.as_str() {
+                "Menu" => CoreRequest::Menu,
+                "Emotes" => CoreRequest::Emotes,
+                "Report" => CoreRequest::Report,
+                "Respawn" => CoreRequest::Respawn,
+                _ => return Err(rt_err(format!("unknown request {name}"))),
+            };
+            crate::gui::share().core_requests.push(request);
             Ok(())
         })?,
     )?;
+    r.set("reset_enabled", lua.create_function(|lua, ()| crate::runtime::ext::reset_enabled(lua))?)?;
     r.set(
-        "toggle_emotes",
-        lua.create_function(|_, ()| {
-            crate::gui::share().core_requests.push(crate::gui::CoreRequest::Emotes);
-            Ok(())
+        "icon",
+        lua.create_function(|_, name: String| {
+            crate::ti::outline_char(&name).map(String::from).ok_or_else(|| rt_err(format!("no icon {name}")))
         })?,
     )?;
     r.set(
@@ -2248,7 +2262,6 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             }
         })?,
     )?;
-    r.set("offline_preview", roblox_editor_core::offline::enabled())?;
     let r_ui = r.clone();
     r.set(
         "load_ui",

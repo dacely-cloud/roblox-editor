@@ -10035,6 +10035,8 @@ struct CoreGuiState {
     /// DevConsoleVisible, AvatarContextMenuEnabled
     switches: [Option<bool>; 5],
     events: std::collections::HashMap<String, Ref>,
+    /// ResetButtonCallback's BindableEvent: it fires instead of the reset.
+    reset: Option<Ref>,
 }
 
 const CORE_SWITCHES: [(&str, bool); 5] = [
@@ -10044,6 +10046,9 @@ const CORE_SWITCHES: [(&str, bool); 5] = [
     ("DevConsoleVisible", false),
     ("AvatarContextMenuEnabled", false),
 ];
+
+/// ResetButtonCallback's place in `CORE_SWITCHES`.
+const RESET_SWITCH: usize = 2;
 
 const SET_CORE_NAMES: &[&str] = &[
     "ChatActive", "PointsNotificationsActive", "BadgesNotificationsActive", "ResetButtonCallback",
@@ -10272,6 +10277,25 @@ pub(crate) fn cast_int64_arg(value: &Value, arg_idx: usize) -> mlua::Result<i64>
     let rounded = number.round();
     let least = i64::MIN as f64;
     Ok(if (least..-least).contains(&rounded) { rounded as i64 } else { i64::MIN })
+}
+
+/// ResetButtonCallback: false takes the player's way to reset away.
+pub fn reset_enabled(lua: &Lua) -> mlua::Result<bool> {
+    with_core_gui(lua, |st| st.switches[RESET_SWITCH].unwrap_or(true))
+}
+
+/// The player confirmed a reset. True when that is the game's to handle:
+/// its ResetButtonCallback event fires, or the reset is off.
+pub fn reset_confirmed(lua: &Lua) -> mlua::Result<bool> {
+    if !reset_enabled(lua)? {
+        return Ok(true);
+    }
+    let Some(event) = with_core_gui(lua, |st| st.reset)? else { return Ok(false) };
+    if !world(lua)?.d().exists(event) {
+        return Ok(false);
+    }
+    world(lua)?.fire(event, "Event", Vec::new());
+    Ok(true)
 }
 
 fn set_core_refuse(lua: &Lua, text: &str) -> mlua::Result<()> {
@@ -10563,7 +10587,18 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                         let _ = f.call::<()>((ks, val));
                     }
                 }
-                "SendNotification" | "VREnableControllerModels" | "VRLaserPointerMode" => {}
+                "SendNotification" => {
+                    let given = |key: &str| match &val {
+                        Value::Table(t) => matches!(t.raw_get::<Value>(key), Ok(Value::String(_))),
+                        _ => false,
+                    };
+                    if !given("Title") || !given("Text") {
+                        set_core_refuse(lua, "SendNotification needs a Title and a Text")?;
+                    } else if let Ok(f) = lua.globals().get::<Function>("__rs_pc_set_core") {
+                        f.call::<()>((ks, val))?;
+                    }
+                }
+                "VREnableControllerModels" | "VRLaserPointerMode" => {}
                 other => {
                     if let Some(idx) = CORE_SWITCHES.iter().position(|(n, _)| *n == other) {
                         let on = match (other, &val) {
@@ -10584,7 +10619,13 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                             _ => None,
                         };
                         if let Some(on) = on {
-                            with_core_gui(lua, |st| st.switches[idx] = Some(on))?;
+                            let event = (idx == RESET_SWITCH).then(|| opt_inst(&val)).flatten();
+                            with_core_gui(lua, |st| {
+                                st.switches[idx] = Some(on);
+                                if idx == RESET_SWITCH {
+                                    st.reset = event;
+                                }
+                            })?;
                         }
                     }
                 }

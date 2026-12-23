@@ -44,10 +44,6 @@ pub struct PlayInput {
     /// (mouse button, pressed).
     pub buttons: Vec<(u8, bool)>,
     pub chat: Vec<String>,
-    /// Hotbar slots toggled (0-based).
-    pub slots: Vec<usize>,
-    /// Hotbar slot reorder moves `(from, to)` (0-based).
-    pub slot_moves: Vec<(usize, usize)>,
     /// Backspace pressed to drop the currently equipped Tool (when `CanBeDropped` is true).
     pub drop_tool: bool,
     /// Clicks whose world hit will be resolved by the gameplay worker.
@@ -216,8 +212,6 @@ pub struct GameState {
     /// client welds it to its own character's hand and the server never hears of it
     /// (a game's script hands out its tools that way).
     client_tool: Option<Equipped>,
-    /// Tools on the hotbar (server refs), in slot order.
-    pub slots: Vec<Ref>,
     /// Recently `Backspace`-dropped tools (`tool_ref -> drop_time`) to debounce
     /// immediate touch-pickup re-equip on the next frame.
     dropped_tools: HashMap<Ref, f64>,
@@ -292,10 +286,10 @@ pub struct GameState {
     /// Keys pressed since the last tick (a same-frame tap included), and
     /// whether a focused TextBox had the keys then (gameProcessedEvent).
     pub key_taps: Vec<(egui::Key, bool)>,
-    /// The same presses for the viewport's hotbar and chat keys: app.rs
+    /// The same presses for the viewport's emote and drop keys: app.rs
     /// strips unmodified key events from egui's input while playing, so
     /// `key_pressed` never sees them there (only presses no TextBox took).
-    pub hotbar_taps: Vec<egui::Key>,
+    pub view_taps: Vec<egui::Key>,
 }
 
 impl GameState {
@@ -1357,37 +1351,6 @@ impl Game {
         // DragDetector drags (play_drag.rs).
         self.drag_detectors(&input.buttons);
 
-        for (from, to) in input.slot_moves {
-            if let Some(s) = self.play.as_mut() {
-                if from < s.game.slots.len() && to < s.game.slots.len() && from != to {
-                    let moved = s.game.slots.remove(from);
-                    s.game.slots.insert(to, moved);
-                }
-            }
-        }
-
-        for slot in input.slots {
-            let tool = self
-                .play
-                .as_ref()
-                .and_then(|s| s.game.slots.get(slot).copied());
-            let equipped = self
-                .play
-                .as_ref()
-                .and_then(|s| s.game.equipped.as_ref().map(|e| e.tool));
-            // (A networked guest's server moves its tools.)
-            if let Some(s) = self.play.as_mut().filter(|s| s.guest.is_some()) {
-                if tool.is_some() {
-                    s.ask_host(Request::Equip(tool.filter(|_| tool != equipped), false));
-                }
-                continue;
-            }
-            match tool {
-                Some(t) if Some(t) == equipped => self.unequip_tool(),
-                Some(t) => self.equip_tool(t),
-                None => {}
-            }
-        }
         if input.drop_tool {
             let held = self.play.as_ref().and_then(|s| s.game.equipped_tool());
             if !self.play.as_mut().is_some_and(|s| s.ask_host(Request::Equip(held, true))) {
@@ -2671,32 +2634,6 @@ impl Game {
             .iter()
             .map(|(r, off)| (*r, cf_mul(&handle_xf, off)))
             .collect()
-    }
-
-    /// Keeps the hotbar list in step with the Backpack and the equipped tool.
-    fn update_slots(&mut self) {
-        let mut present: Vec<Ref> = Vec::new();
-        if let Some(bp) = self.backpack() {
-            if let Some(i) = self.doc.dom.get_by_ref(bp) {
-                present.extend(i.children().iter().copied().filter(|c| {
-                    self.doc
-                        .class_of(*c)
-                        .is_some_and(|k| doc::is_a(&k, "BackpackItem"))
-                }));
-            }
-        }
-        if let Some(e) = self.play.as_ref().and_then(|s| s.game.equipped.as_ref()) {
-            if self.doc.exists(e.tool) {
-                present.push(e.tool);
-            }
-        }
-        let Some(s) = self.play.as_mut() else { return };
-        s.game.slots.retain(|t| present.contains(t));
-        for t in present {
-            if !s.game.slots.contains(&t) {
-                s.game.slots.push(t);
-            }
-        }
     }
 
     // --------------------------------------------------------- explosions
@@ -4043,7 +3980,6 @@ impl Game {
                 self.with_side(side, |rt, _, _| rt.apply_parent(e, Ref::none()));
             }
         }
-        self.update_slots();
     }
 
     /// Sounds saved with Playing = true start when the game does. Not the ones
@@ -4406,17 +4342,17 @@ impl Game {
             }
         }
         let core_scripts = self.play.as_ref().is_some_and(|s| s.game.core_scripts_active);
-        // Number keys pick hotbar slots (only when CoreScripts aren't running
-        // Roblox's own Backpack script, to avoid double-toggling tools); "."
-        // toggles the emote wheel.
+        // "." toggles the emote wheel, number keys pick from it while it is
+        // open, Backspace drops the held tool. (The hotbar and its keys are
+        // core_backpack.luau's, or Roblox's own Backpack script's.)
         // (Chat focus hotkey is handled natively on the CoreGui TextBox path
         // by players_chat_ui.luau via UserInputService + KeyboardKeyCode.)
-        let mut slots = Vec::new();
+        let mut picks = Vec::new();
         let mut drop_tool = false;
         let taps = self
             .play
             .as_mut()
-            .map(|s| std::mem::take(&mut s.game.hotbar_taps))
+            .map(|s| std::mem::take(&mut s.game.view_taps))
             .unwrap_or_default();
         if !ctx.egui_wants_keyboard_input() && self.gui.focus.is_none() {
             use egui::Key::*;
@@ -4426,7 +4362,7 @@ impl Game {
                     .enumerate()
                 {
                     if taps.contains(k) {
-                        slots.push(n);
+                        picks.push(n);
                     }
                 }
                 if taps.contains(&Backspace) {
@@ -4442,18 +4378,16 @@ impl Game {
         let core_gui_on = |name: &str| self.play.as_ref()
             .and_then(|s| s.client.as_ref())
             .and_then(|c| c.world.as_ref())
-            .is_none_or(|w| !w.core_gui_off.contains(name));
+            .is_none_or(|w| w.core_gui_on(name));
         let presentation = self.play.as_ref().and_then(|s| s.presentation.as_ref());
         let chat_on = presentation.map_or_else(|| core_gui_on("Chat"), |view| view.chat_on);
         let backpack_on = presentation.map_or_else(|| core_gui_on("Backpack"), |view| view.backpack_on);
         if !backpack_on {
-            slots.clear();
             drop_tool = false;
         }
         // The open menu has the mouse and keys: none of it reaches the game
         // (SettingsHub's Modal shield and RbxSettingsHubStopCharacter).
         if self.show_core_gui && core_menu {
-            slots.clear();
             drop_tool = false;
         }
         if menu || core_menu {
@@ -4470,7 +4404,6 @@ impl Game {
             clicks.clear();
             ray_clicks.clear();
             buttons.retain(|(_, down)| !*down);
-            slots.clear();
             drop_tool = false;
             // Preserve physical releases for GUI-origin presses as well as
             // releases synthesized for captured world presses.
@@ -4493,79 +4426,6 @@ impl Game {
         let painter = ui.painter_at(rect);
         let _now = self.play.as_ref().map(|s| s.time).unwrap_or(0.0);
 
-        // Hotbar (native fallback only when CoreScripts aren't running).
-        let touch_hotbar_slots = std::mem::take(&mut self.pending_hotbar_touch_slots);
-        let mut slot_moves = std::mem::take(&mut self.pending_hotbar_slot_moves);
-        let native_touch_hotbar =
-            self.multi_touch_active_frame || (self.native_touch_mode() && !vm_active);
-        let info = self.play_hotbar();
-        if !core_scripts && self.show_core_gui && backpack_on && !menu && !core_menu && !info.is_empty() {
-            slots.extend(touch_hotbar_slots.into_iter().filter(|&n| n < info.len()));
-            slot_moves.retain(|&(from, to)| from < info.len() && to < info.len() && from != to);
-            let doc_dir = self.doc.path.as_ref().and_then(|p| p.parent()).map(|p| p.to_path_buf());
-            let hotbar_rect = if self.device.is_none() { self.native_safe_rect(rect) } else { rect };
-            let rects = self.gui.draw_hotbar(&ctx, &painter, &mut self.assets, doc_dir.as_deref(), hotbar_rect, &info);
-            let drag_preview: Option<(usize, egui::Pos2)> = self
-                .hotbar_touch_slot
-                .values()
-                .next()
-                .copied()
-                .or_else(|| {
-                    self.hotbar_mouse_drag.and_then(|from| {
-                        ctx.input(|i| i.pointer.interact_pos()).map(|pos| (from, pos))
-                    })
-                });
-            if let Some((from, cur_pos)) = drag_preview {
-                if let Some(&src_r) = rects.get(from) {
-                    painter.rect_stroke(
-                        src_r,
-                        2.0,
-                        egui::Stroke::new(2.0, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 160)),
-                        egui::StrokeKind::Inside,
-                    );
-                }
-                if let Some(target) = rects.iter().position(|r| r.contains(cur_pos)) {
-                    if target != from {
-                        painter.rect_stroke(
-                            rects[target],
-                            2.0,
-                            egui::Stroke::new(2.5, egui::Color32::from_rgb(90, 180, 255)),
-                            egui::StrokeKind::Inside,
-                        );
-                    }
-                }
-            }
-            for (n, &r) in rects.iter().enumerate() {
-                let interact = ui.interact(r, ui.id().with(("slot", n)), egui::Sense::click_and_drag());
-                if !native_touch_hotbar {
-                    if interact.drag_started() {
-                        self.hotbar_mouse_drag = Some(n);
-                    }
-                    if interact.clicked() && self.hotbar_mouse_drag.is_none() {
-                        slots.push(n);
-                    }
-                }
-            }
-            if !native_touch_hotbar {
-                if let Some(from) = self.hotbar_mouse_drag {
-                    let released = ctx.input(|i| !i.pointer.primary_down());
-                    if released {
-                        self.hotbar_mouse_drag = None;
-                        if let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) {
-                            if let Some(to) = rects.iter().position(|r| r.contains(pos)) {
-                                if to != from {
-                                    slot_moves.push((from, to));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        } else {
-            slot_moves.clear();
-            self.hotbar_mouse_drag = None;
-        }
-
         // Chat UI (ExperienceChat, ChannelTabs, BubbleChat, TopBar toggle, and
         // LegacyChat) is drawn on the engine GUI path via CoreGui (either real
         // Roblox CoreScripts or the native players_chat_ui.luau fallback).
@@ -4576,28 +4436,17 @@ impl Game {
                 }
             }
         }
-        // What the player asked for in the fallback top bar (players_chat_ui.luau).
+        // What the player asked for in the fallback top bar (core_top_bar.luau) or
+        // on a controller.
         let requests = std::mem::take(&mut roblox_editor_engine::gui::share().core_requests);
         for request in requests {
-            match request {
-                CoreRequest::Menu => {
-                    if self.gui.focus.take().is_some() {
-                        roblox_editor_engine::gui::share().focus = None;
-                    }
-                    if let Some(s) = self.play.as_mut() {
-                        s.game.chat_open = false;
-                    }
-                    self.android_back();
-                }
-                CoreRequest::Emotes if self.show_core_gui => crate::emote_wheel::toggle(),
-                CoreRequest::Emotes => {}
-            }
+            self.core_request(request);
         }
         if !core_scripts && self.show_core_gui {
             self.performance_stats(ui, rect);
             self.game_menu(ui, rect);
             if !menu {
-                self.emote_wheel(ui, rect, &mut slots);
+                self.emote_wheel(ui, rect, &picks);
             }
         } else if self.show_core_gui && roblox_editor_engine::gui::share().inspect.is_some() {
             self.inspect_menu(ui, rect);
@@ -4838,72 +4687,12 @@ impl Game {
             s.game.input.ray_clicks.extend(ray_clicks);
             s.game.input.buttons.extend(buttons);
             s.game.uis_mouse.extend(uis);
-            s.game.input.slots.extend(slots);
-            s.game.input.slot_moves.extend(slot_moves);
             s.game.input.drop_tool |= drop_tool;
             if s.game.clickable && !menu && !over_gui {
                 ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
             }
         }
         true
-    }
-
-    /// Screen-space slot rects of Roblox editor's native fallback hotbar when visible
-    /// in the viewport `rect`, or empty if CoreScripts / menu / Backpack-off hides it.
-    pub(crate) fn native_hotbar_rects(&self, rect: egui::Rect) -> Vec<egui::Rect> {
-        let Some(s) = self.play.as_ref() else {
-            return Vec::new();
-        };
-        if !self.show_core_gui || s.showing != Side::Client {
-            return Vec::new();
-        }
-        let presentation = s.presentation.as_ref();
-        if s.game.core_scripts_active {
-            return Vec::new();
-        }
-        let menu = s.game.menu_open;
-        let core_menu = roblox_editor_engine::gui::share().core_menu_open;
-        if menu || core_menu {
-            return Vec::new();
-        }
-        let backpack_on = presentation.map_or_else(
-            || {
-                s.client
-                    .as_ref()
-                    .and_then(|c| c.world.as_ref())
-                    .is_none_or(|w| !w.core_gui_off.contains("Backpack"))
-            },
-            |v| v.backpack_on,
-        );
-        if !backpack_on {
-            return Vec::new();
-        }
-        let count = self.play_hotbar().len();
-        if count == 0 {
-            return Vec::new();
-        }
-        let hotbar_rect = if self.device.is_none() {
-            self.native_safe_rect(rect)
-        } else {
-            rect
-        };
-        roblox_editor_engine::gui::Gui::hotbar_rects(hotbar_rect, count)
-    }
-
-    pub(crate) fn play_hotbar(&self) -> Vec<(String, String, bool)> {
-        let Some(s) = self.play.as_ref() else { return Vec::new() };
-        if let Some(view) = s.presentation.as_ref() {
-            return view.hotbar.clone();
-        }
-        let equipped = s.game.equipped.as_ref().map(|e| e.tool);
-        s.game.slots.iter().map(|&tool| {
-            // Slots hold server refs even when the client is shown.
-            let d = if self.doc.exists(tool) { Some(&self.doc) } else { self.play_other_doc() };
-            let name = d.and_then(|d| d.dom.get_by_ref(tool)).map(|i| i.name.clone()).unwrap_or_default();
-            let texture = roblox_editor_render::scene::content_string(d.and_then(|d| d.prop(tool, "TextureId")))
-                .unwrap_or_default();
-            (name, texture, Some(tool) == equipped)
-        }).collect()
     }
 
     /// Convert a Roblox GUI point to the current window, including device and top bar insets.
@@ -5301,6 +5090,25 @@ impl GameState {
 #[cfg(test)]
 mod tool_tests {
     use super::*;
+
+    impl Game {
+        /// Holds the first tool in the Backpack, as the hotbar's key 1 does.
+        pub(super) fn equip_first_tool(&mut self) {
+            let pack = self.backpack().expect("Backpack");
+            let first = self
+                .doc
+                .dom
+                .get_by_ref(pack)
+                .and_then(|p| {
+                    p.children()
+                        .iter()
+                        .copied()
+                        .find(|c| self.doc.class_of(*c).is_some_and(|k| doc::is_a(&k, "BackpackItem")))
+                })
+                .expect("a tool in the Backpack");
+            self.equip_tool(first);
+        }
+    }
 
     #[test]
     fn tool_handle_accepts_named_base_part_children() {
@@ -5986,7 +5794,7 @@ mod world_mouse_tests {
             game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
         }
 
-        game.play.as_mut().unwrap().game.input.slots.push(0);
+        game.equip_first_tool();
         game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
         let ws = game.doc.workspace().unwrap();
         let loose = game.doc.find_named(ws, "FloorSword").unwrap();
@@ -6096,7 +5904,7 @@ mod world_mouse_tests {
             game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
         }
 
-        game.play.as_mut().unwrap().game.input.slots.push(0);
+        game.equip_first_tool();
         game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
         let dropped_ref = game.play.as_ref().unwrap().game.equipped.as_ref().unwrap().tool;
         let ws = game.doc.workspace().unwrap();
@@ -6115,7 +5923,7 @@ mod world_mouse_tests {
             .unwrap();
         assert!(game.doc.find_named(hand, "RightGrip").is_none(), "RightGrip should be destroyed on drop");
 
-        game.play.as_mut().unwrap().game.input.slots.push(0);
+        game.equip_first_tool();
         game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
         let locked_ref = game.play.as_ref().unwrap().game.equipped.as_ref().unwrap().tool;
         game.play.as_mut().unwrap().game.input.drop_tool = true;
@@ -6126,69 +5934,6 @@ mod world_mouse_tests {
             "CanBeDropped = false tool must stay equipped"
         );
         assert_eq!(game.doc.dom.get_by_ref(locked_ref).unwrap().parent(), model);
-    }
-
-    #[test]
-    fn mobile_hotbar_touch_claims_gpe_and_does_not_activate_world_tap() {
-        let _touch_guard = crate::game::TOUCH_VM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let mut game = Game::new(None);
-        // Not this machine's saved settings: a performance readout needs fonts this test does not load.
-        game.keep_game_settings = false;
-        game.force_native_touch = true;
-        game.show_core_gui = true;
-        game.play_shows_client = true;
-        let pack = game.doc.find_child(game.doc.dom.root_ref(), "StarterPack").unwrap();
-        let tool = game.doc.dom.insert(pack, InstanceBuilder::new("Tool").with_name("TapTool"));
-        game.doc.dom.insert(tool, InstanceBuilder::new("Part").with_name("Handle"));
-        game.start_play_joined();
-
-        let ctx = egui::Context::default();
-        for _ in 0..15 {
-            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
-        }
-        // Test the native fallback hotbar path (mobile / environments without Roblox CoreScripts).
-        game.play.as_mut().unwrap().game.core_scripts_active = false;
-
-        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
-        game.viewport_rect = rect;
-        let slot_rects = game.native_hotbar_rects(rect);
-        assert_eq!(slot_rects.len(), 1);
-        let tap_pos = slot_rects[0].center();
-
-        for phase in [egui::TouchPhase::Start, egui::TouchPhase::End] {
-            let mut raw = egui::RawInput {
-                screen_rect: Some(rect),
-                ..Default::default()
-            };
-            raw.events.push(egui::Event::Touch {
-                device_id: egui::TouchDeviceId(1),
-                id: egui::TouchId(42),
-                phase,
-                pos: tap_pos,
-                force: None,
-            });
-            let mut out = ctx.run_ui(raw, |ui| {
-                let resp = ui.allocate_rect(rect, egui::Sense::click_and_drag());
-                let painter = ui.painter_at(rect);
-                let gui_took = game.draw_view_gui(ui.ctx(), &painter, rect, &resp, true);
-                assert!(gui_took, "hotbar touch phase {phase:?} must be claimed as GUI");
-                assert!(
-                    game.multi_touch_frame_events.iter().all(|(_, gpe)| *gpe),
-                    "hotbar touch must mark all multi_touch_frame_events with gpe=true: {:?}",
-                    game.multi_touch_frame_events
-                );
-                game.game_viewport(ui, rect, &resp, gui_took);
-            });
-            out.textures_delta.clear();
-        }
-
-        let s = game.play.as_ref().unwrap();
-        assert_eq!(s.game.input.slots, vec![0], "tapping slot 0 must queue hotbar slot 0");
-        assert!(
-            s.game.input.buttons.is_empty(),
-            "tapping hotbar slot must NOT inject world mouse/Tool.Activated button press: {:?}",
-            s.game.input.buttons
-        );
     }
 
     #[test]
@@ -6223,10 +5968,8 @@ mod world_mouse_tests {
             game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
         }
 
-        // Equip slot 0 and click once -> both tool mouse and player mouse fire.
-        if let Some(s) = game.play.as_mut() {
-            s.game.input.slots.push(0);
-        }
+        // Hold the tool and click once -> both tool mouse and player mouse fire.
+        game.equip_first_tool();
         game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
         game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
         if let Some(s) = game.play.as_mut() {
@@ -6234,10 +5977,8 @@ mod world_mouse_tests {
         }
         game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
 
-        // Unequip slot 0 and click again -> tool mouse must NOT fire; PlayerMouse still fires.
-        if let Some(s) = game.play.as_mut() {
-            s.game.input.slots.push(0);
-        }
+        // Put it away and click again -> tool mouse must NOT fire; PlayerMouse still fires.
+        game.unequip_tool();
         game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
         if let Some(s) = game.play.as_mut() {
             s.game.input.buttons.push((1, true));
