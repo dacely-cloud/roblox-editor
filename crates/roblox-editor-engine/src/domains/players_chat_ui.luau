@@ -1601,8 +1601,10 @@ local function step_ui()
 	end
 	if topbar_gui.Enabled ~= topbar_enabled then topbar_gui.Enabled = topbar_enabled end
 	hud.step_health()
-	hud.player_list.step(dt)
-	hud.backpack.step(dt)
+	-- The in-game menu takes the player list and the tools away, not the chat.
+	local menu_open = svc.GuiService.MenuIsOpen
+	hud.player_list.step(dt, menu_open)
+	hud.backpack.step(dt, menu_open)
 	hud.top_bar.show_chat(chat_on and (tcs or svc.Chat.LoadDefaultChat), chat_visible, unread_count > 0)
 
 	-- Legacy vs TextChatService visibility

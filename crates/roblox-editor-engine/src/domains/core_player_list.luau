@@ -245,10 +245,10 @@ local function mount_player_list(R, svc, topbar)
 	end
 	return {
 		toggle = function()
-			if R.core_gui_enabled("PlayerList") then requested = not card.Visible end
+			if R.core_gui_enabled("PlayerList") then requested = not wanted() end
 		end,
-		step = function(dt)
-			local visible = wanted()
+		step = function(dt, menu_open)
+			local visible = wanted() and not menu_open
 			elapsed += dt
 			if visible and (not card.Visible or elapsed >= 0.25) then
 				elapsed = 0

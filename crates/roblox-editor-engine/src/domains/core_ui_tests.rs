@@ -242,8 +242,24 @@ fn the_controls_menu_leaves_out_what_the_game_switched_off() {
         core::<String>(&rt, r#"return texts(core:FindFirstChild("ControlsMenu", true))"#),
         "Report|Leaderboard|Respawn"
     );
+    // ResetButtonCallback = false greys Respawn, which then asks for nothing.
+    // A BindableEvent gives it back.
+    let more = r#"return core:FindFirstChild("Controls", true).More.MoreHitArea"#;
+    let respawn = r#"return core:FindFirstChild("ControlsMenu", true).Respawn.Button"#;
+    let faded = r#"return core:FindFirstChild("ControlsMenu", true).Respawn.Label.TextTransparency > 0"#;
+    let callback = |to: &str| core::<()>(&rt, &format!(r#"game:GetService("StarterGui"):SetCore("ResetButtonCallback", {to})"#));
+    press(&rt, more);
+    callback("false");
+    press(&rt, more);
+    assert!(core::<bool>(&rt, faded));
     crate::gui::share().core_requests.clear();
-    press(&rt, r#"return core:FindFirstChild("ControlsMenu", true).Respawn.Button"#);
+    press(&rt, respawn);
+    assert!(crate::gui::share().core_requests.is_empty());
+    press(&rt, more);
+    callback(r#"Instance.new("BindableEvent")"#);
+    press(&rt, more);
+    assert!(!core::<bool>(&rt, faded));
+    press(&rt, respawn);
     assert_eq!(std::mem::take(&mut crate::gui::share().core_requests), [crate::gui::CoreRequest::Respawn]);
 }
 
@@ -329,6 +345,31 @@ fn the_open_menu_hides_tools_and_player_list() {
     core::<()>(&rt, r#"game:GetService("GuiService"):SetMenuIsOpen(false, "SettingsMenu")"#);
     settle(&rt);
     assert_eq!(core::<(bool, bool)>(&rt, seen), (true, true));
+}
+
+/// StarterGui: TopbarEnabled = false hides all of the interface, not only
+/// the top bar.
+#[test]
+fn a_game_without_top_bar_has_none_of_the_interface() {
+    let rt = client([1280.0, 720.0]);
+    core::<()>(&rt, r#"Instance.new("Tool", player.Backpack)"#);
+    settle(&rt);
+    let seen = r#"
+        local n = 0
+        for _, name in { "Controls", "PlayerList", "Hotbar" } do
+            local item = core:FindFirstChild(name, true)
+            while item and item:IsA("GuiObject") and item.Visible do item = item.Parent end
+            if item and item:IsA("LayerCollector") and item.Enabled then n += 1 end
+        end
+        return n
+    "#;
+    assert_eq!(core::<i32>(&rt, seen), 3);
+    core::<()>(&rt, r#"game:GetService("StarterGui"):SetCore("TopbarEnabled", false)"#);
+    settle(&rt);
+    assert_eq!(core::<i32>(&rt, seen), 0);
+    core::<()>(&rt, r#"game:GetService("StarterGui"):SetCore("TopbarEnabled", true)"#);
+    settle(&rt);
+    assert_eq!(core::<i32>(&rt, seen), 3);
 }
 
 #[test]

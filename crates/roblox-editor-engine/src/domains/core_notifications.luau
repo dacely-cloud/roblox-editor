@@ -1,4 +1,4 @@
--- SetCore("SendNotification"): cards at the bottom right, the newest lowest.
+-- SetCore("SendNotification"): cards at the bottom right, the newest on top.
 -- Title and Text are required, Duration is 5 seconds unless given, Callback is
 -- invoked with the text of the button that was pressed
 -- (create.roblox.com/docs/reference/engine/classes/StarterGui#SetCore).
@@ -61,7 +61,7 @@ local function mount_notifications(core)
 		gui.Enabled = true
 		local card = make("Frame", stack, {
 			Name = "Notification",
-			LayoutOrder = order,
+			LayoutOrder = -order,
 			Size = UDim2.new(1, 0, 0, 0),
 			AutomaticSize = Enum.AutomaticSize.Y,
 			BackgroundColor3 = THEME.surface,

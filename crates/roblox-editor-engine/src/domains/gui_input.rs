@@ -3035,7 +3035,7 @@ pub struct Haptics {
 
 /// The motors whose level changed since the last call (HapticService:SetMotor
 /// and the HapticEffects playing): what a host turns them to, until the next.
-/// UserGameSettings.HapticStrength is the host's to apply.
+/// The player's own strength (UserGameSettings.HapticStrength) isn't applied.
 pub fn take_haptics(lua: &Lua) -> Vec<Haptics> {
     let levels = module(lua).and_then(|m| m.get::<Function>("take_haptics")?.call::<Option<Vec<f32>>>(()));
     let pad = |v: &[f32]| Haptics { pad: v[0] as u8, large: v[1], small: v[2], left_trigger: v[3], right_trigger: v[4] };

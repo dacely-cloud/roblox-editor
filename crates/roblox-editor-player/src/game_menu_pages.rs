@@ -1,10 +1,13 @@
 //! Player list, settings and control help for the in-game menu.
 use super::*;
 
+/// The People page: its heading, and from one player's row to the next.
+const HEADING: f32 = 58.0;
+const ROW: f32 = 70.0;
+
 impl Game {
-    /// Players.lua: a 62 px row per player, 80 apart (Slate, 8 px corners),
-    /// headshot 36 at 12,12, display name over @name from x = 60, plus an
-    /// Examine button on the right to open the Avatar Inspect menu.
+    /// The players in this server, a row each, with a button to look at the
+    /// avatar.
     pub(super) fn menu_people(
         &mut self,
         ui: &mut egui::Ui,
@@ -48,8 +51,16 @@ impl Game {
         let user_f = font(&ctx, 14.0, Weight::Regular);
         let btn_f = font(&ctx, 14.0, Weight::Medium);
         let mut inspect_uid: Option<i64> = None;
+        p.text(
+            top + Vec2::new(12.0, HEADING / 2.0),
+            egui::Align2::LEFT_CENTER,
+            "In this server",
+            font(&ctx, 20.0, Weight::Bold),
+            Color32::WHITE,
+        );
+        let top = top + Vec2::new(0.0, HEADING);
         for (n, (uid, display, user)) in players.iter().enumerate() {
-            let r = Rect::from_min_size(top + Vec2::new(0.0, 80.0 * n as f32), Vec2::new(w, 62.0));
+            let r = Rect::from_min_size(top + Vec2::new(0.0, ROW * n as f32), Vec2::new(w, 62.0));
             p.rect_filled(r, CornerRadius::same(RADIUS as u8), SLATE);
             let head = Rect::from_min_size(r.min + Vec2::new(12.0, 12.0), Vec2::splat(36.0));
             p.circle_filled(head.center(), 18.0, FLINT);
@@ -98,9 +109,9 @@ impl Game {
                 name_f,
                 white(0.7),
             );
-            return 80.0;
+            return HEADING + ROW;
         }
-        80.0 * players.len() as f32
+        HEADING + ROW * players.len() as f32
     }
 
     /// GameSettings.lua rows (Utility AddNewRow, 50 tall): the label on the
@@ -132,14 +143,20 @@ impl Game {
         asked.settings = Some(settings);
         let MenuSettings { sensitivity: sens, volume: vol, inverted, stats, profiler } = settings;
         let full = self.fullscreen;
-        let label_f = font(&ctx, 16.0 * NOMINAL, Weight::Medium);
-        let head_f = font(&ctx, 18.0 * NOMINAL, Weight::Bold);
+        let label_f = font(&ctx, 16.0, Weight::Medium);
+        let head_f = font(&ctx, 20.0, Weight::Bold);
         let w = view.width();
         // Where the next row goes, below `top`.
         let mut y = 0.0;
+        // Sections as Roblox's menu has them, a line between two.
         let mut head = |y: &mut f32, text: &str| {
-            p.text(top + Vec2::new(10.0, *y + 18.0), egui::Align2::LEFT_CENTER, text, head_f.clone(), Color32::WHITE);
-            *y += 32.0;
+            if *y > 0.0 {
+                let line = top.y + *y + 4.0;
+                p.hline(top.x + 10.0..=top.x + w - 10.0, line, Stroke::new(1.0, white(0.15)));
+                *y += 8.0;
+            }
+            p.text(top + Vec2::new(10.0, *y + 22.0), egui::Align2::LEFT_CENTER, text, head_f.clone(), Color32::WHITE);
+            *y += 40.0;
         };
         // A 50 px row: its label, then its control on the right 60%.
         let label = |y: &mut f32, text: &str| {
@@ -150,6 +167,13 @@ impl Game {
             *y += 50.0;
             r
         };
+        head(&mut y, "Audio");
+        // MasterVolume × 10 on 10 steps.
+        let r = label(&mut y, "Volume");
+        let level = (vol * 10.0 + 0.5).floor().clamp(0.0, 10.0) as u32;
+        let slider = Rect::from_min_max(Pos2::new(r.max.x - 0.6 * w, r.min.y), r.max);
+        rects.insert("volume", slider);
+        asked.volume = self.menu_slider(ui, p, slider, MenuSlider::Volume, level, interactive);
         head(&mut y, "Display & Graphics");
         if let Some(profile) = self.preview_quality {
             // Keep the full track and both touch targets reachable without
@@ -190,13 +214,6 @@ impl Game {
                 }
             }
         }
-        head(&mut y, "Audio");
-        // MasterVolume × 10 on 10 steps.
-        let r = label(&mut y, "Volume");
-        let level = (vol * 10.0 + 0.5).floor().clamp(0.0, 10.0) as u32;
-        let slider = Rect::from_min_max(Pos2::new(r.max.x - 0.6 * w, r.min.y), r.max);
-        rects.insert("volume", slider);
-        asked.volume = self.menu_slider(ui, p, slider, MenuSlider::Volume, level, interactive);
         head(&mut y, "Camera");
         // 10 steps and the value beside them (60 wide).
         let r = label(&mut y, "Camera Sensitivity");
@@ -250,7 +267,8 @@ impl Game {
         for (ar, icon, dir) in [(less, "minus", -1i32), (more, "plus", 1)] {
             let (hovered, clicked) = self.menu_hit(ui, p, ar, ("slider", id, dir), interactive);
             let c = if hovered { Color32::WHITE } else { ARROW };
-            roblox_editor_engine::ti::paint(p, Rect::from_center_size(ar.center(), Vec2::splat(20.0)), icon, c);
+            p.circle_stroke(ar.center(), 10.0, Stroke::new(1.5, c));
+            roblox_editor_engine::ti::paint(p, Rect::from_center_size(ar.center(), Vec2::splat(15.0)), icon, c);
             if clicked {
                 out = Some(id.step(value, dir));
             }

@@ -19,7 +19,7 @@ pub enum MenuPage {
     #[default]
     People,
     Settings,
-    Captures,
+    Gallery,
     Report,
     Help,
     ConfirmReset,
@@ -29,7 +29,7 @@ pub enum MenuPage {
 const TABS: [(MenuPage, &str, &str); 5] = [
     (MenuPage::People, "People", "users"),
     (MenuPage::Settings, "Settings", "settings"),
-    (MenuPage::Captures, "Captures", "camera"),
+    (MenuPage::Gallery, "Gallery", "photo"),
     (MenuPage::Report, "Report", "flag"),
     (MenuPage::Help, "Help", "help-circle"),
 ];
@@ -685,26 +685,31 @@ hub:ToggleVisibility()"#,
 
         let page = self.play.as_ref().map(|s| s.game.menu.page).unwrap_or_default();
         let confirm = matches!(page, MenuPage::ConfirmReset | MenuPage::ConfirmLeave);
-        // SettingsHub's sizes: the page view is as tall as the screen allows
-        // (5% margins, the bars), at most 600.
+        // The page view is as tall as the screen allows, at most 600.
         let safe = self.menu_safe_rect(rect);
         let measure = Measure::of(safe);
         let pad_x = measure.pad_x;
         let hub_w = HUB_W.min((safe.width() - 2.0 * pad_x - if measure.compact { 0.0 } else { 16.0 }).max(160.0));
         let bars = measure.bar + measure.bottom + measure.pad_bottom;
-        let margin = if measure.compact { 4.0 } else { 0.05 * safe.height() };
-        let page_h = (safe.height() - 2.0 * margin - bars).clamp(60.0, 600.0);
+        // It leaves the top bar free, and as much of the bottom as Roblox's does.
+        let room = if measure.compact {
+            safe.shrink2(Vec2::new(0.0, 4.0))
+        } else {
+            Rect::from_min_max(safe.min + Vec2::new(0.0, 66.0), safe.max - Vec2::new(0.0, 46.0))
+        };
+        let page_h = (room.height() - bars).clamp(60.0, 600.0);
         let size = if confirm {
             // The confirmation page: its question and two buttons.
             Vec2::new(hub_w + 2.0 * pad_x, 270.0_f32.min(safe.height() - 8.0))
         } else {
             Vec2::new(hub_w + 2.0 * pad_x, page_h + bars)
         };
-        let container = Rect::from_center_size(safe.center() + Vec2::new(0.0, dy), size);
+        let container = Rect::from_center_size(if confirm { safe } else { room }.center() + Vec2::new(0.0, dy), size);
         painter.rect_filled(
             container,
             CornerRadius::same(CONTAINER_RADIUS as u8),
-            Color32::from_black_alpha((CONTAINER_ALPHA * 255.0) as u8),
+            // (over the top bar on a small screen: its buttons must not shine through)
+            Color32::from_black_alpha((if measure.compact { 0.94 } else { CONTAINER_ALPHA } * 255.0) as u8),
         );
         // The menu takes the mouse over the whole view (its Modal shield):
         // nothing under it is hovered or clicked.
@@ -890,16 +895,21 @@ hub:ToggleVisibility()"#,
         let text = painter.layout_no_wrap(label.to_string(), font(&ctx, 22.0 * NOMINAL, Weight::Medium), white(alpha));
         let hint = hint
             .map(|key| painter.layout_no_wrap(key.to_string(), font(&ctx, 13.0, Weight::Bold), white(alpha)))
-            .filter(|key| text.size().x + key.size().x + 50.0 < r.width());
+            // (the bar's three buttons alike: all with their key or none)
+            .filter(|_| r.width() >= 150.0);
+        // The key and the label, centred together.
+        let mut middle = r.center().x;
         if let Some(key) = hint {
+            let side = (key.size().x + 6.0).max(26.0);
+            middle += (side + 14.0) / 2.0;
             let cap = Rect::from_center_size(
-                Pos2::new(r.min.x + 12.0 + key.size().x / 2.0 + 6.0, r.center().y),
-                Vec2::new(key.size().x + 12.0, 22.0),
+                Pos2::new(middle - text.size().x / 2.0 - 14.0 - side / 2.0, r.center().y),
+                Vec2::new(side, 26.0),
             );
-            painter.rect_stroke(cap, CornerRadius::same(4), Stroke::new(1.0, white(0.6 * alpha)), egui::StrokeKind::Inside);
+            painter.rect_stroke(cap, CornerRadius::same(4), Stroke::new(1.5, white(0.7 * alpha)), egui::StrokeKind::Inside);
             painter.galley(cap.center() - key.size() / 2.0, key, white(alpha));
         }
-        painter.galley(r.center() - text.size() / 2.0, text, white(alpha));
+        painter.galley(Pos2::new(middle, r.center().y) - text.size() / 2.0, text, white(alpha));
         clicked
     }
 
@@ -1068,7 +1078,7 @@ hub:ToggleVisibility()"#,
         let height = match page {
             MenuPage::People => self.menu_people(ui, &p, top, view.width(), interactive, asked),
             MenuPage::Settings => self.menu_settings(ui, &p, view, top, interactive, asked, rects),
-            MenuPage::Captures => menu_absent(
+            MenuPage::Gallery => menu_absent(
                 &ctx,
                 &p,
                 view,

@@ -347,8 +347,8 @@ local function mount_backpack(R, svc, core)
 	local view_was = nil
 	return {
 		toggle = function() set_open(not open) end,
-		step = function(dt)
-			local on = R.core_gui_enabled("Backpack")
+		step = function(dt, menu_open)
+			local on = R.core_gui_enabled("Backpack") and not menu_open
 			if gui.Enabled ~= on then
 				gui.Enabled = on
 				if not on then set_open(false) end
