@@ -64,6 +64,16 @@ export async function checkControl(call, evaluate, command, origin) {
   assert.equal((await act({act: 'move-to', ref: await find('Oak')})).say, 'Now next to Oak.');
   assert.doesNotMatch((await observe()).state, /inside/);
   await printed('chest opened');
+  // One sits down in what has a seat, and what a sign beside a thing says is known before it is used.
+  const near = async name => (await observe()).items.find(item => item.name.includes(name));
+  await find('Swing');
+  assert.match((await near('Swing')).state, /to sit in/);
+  assert.match((await near('Cart')).state, /to drive or ride/);
+  assert.match((await near('Pie')).near, /beside it reads "Pie: 5 Shells"/);
+  await done({act: 'use', ref: await find('Swing')}, 'Now sitting on Swing');
+  await done({act: 'use', ref: await find('Cart')}, 'Now sitting on Cart');
+  await done({act: 'press', ref: await find('Pie')}, 'Pie');
+  await printed('pie taken');
   await done({act: 'press', ref: await find('Start round')}, 'Round started');
   await done({act: 'type', ref: await find('Hero'), text: 'Bob'}, 'Bob');
   await printed('hero=Bob enter=true');
