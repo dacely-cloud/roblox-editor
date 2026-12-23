@@ -97,10 +97,9 @@ struct NpcView {
     /// character a change journal entry is about.
     members: Vec<Ref>,
     /// The body's signature as `refresh_humanoid` last found it matching
-    /// the document, when everything it hashes is final (no mesh still
-    /// loading or being decomposed): the check can be skipped while the
-    /// body still carries it and nothing changed.
-    verified: Option<u64>,
+    /// the document, and the meshes it was without: the check can be
+    /// skipped while the body still carries it and none of them changed.
+    verified: Option<(u64, roblox_editor_physics::physics::hum_body::MeshWaits)>,
     /// The journal says something it was read from changed.
     stale: bool,
     /// The rig's joints whose C0, C1 or attachments moved since it was read.
@@ -814,12 +813,11 @@ impl Game {
                     n.last_root = doc_root;
                 } else {
                     let sig = s.physics.humanoid_sig_of(model);
-                    if view.verified.is_none() || view.verified != sig {
+                    if !view.verified.as_ref().is_some_and(|(at, waits)| Some(*at) == sig && waits.unchanged()) {
+                        let waits = roblox_editor_physics::physics::Physics::humanoid_waits(&self.doc, &view.parts);
                         let parts = posed(&self.doc, &view.parts);
                         s.physics.refresh_humanoid(&self.doc, model, root, &parts);
-                        view.verified = roblox_editor_physics::physics::Physics::humanoid_parts_settled(&self.doc, &view.parts)
-                            .then(|| s.physics.humanoid_sig_of(model))
-                            .flatten();
+                        view.verified = s.physics.humanoid_sig_of(model).map(|sig| (sig, waits));
                     }
                     // A script moved the root: the whole assembly goes there.
                     let last = n.last_root;
