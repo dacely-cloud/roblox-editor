@@ -500,3 +500,115 @@ end
 "#,
     );
 }
+
+#[test]
+fn an_observer_takes_the_servers_state_but_not_its_jitter() {
+    nodes(
+        r#"
+graph:SetAttribute("Go", false)
+local sm = set(node(kind.StateMachineNode), {})
+local other = clip(8)
+wire(sm, "Idle", base)
+wire(sm, "Run", other)
+wire(sm, "EntryState", base)
+local tr = Instance.new("StateMachineTransitionDefinition", sm)
+tr.From, tr.To = base, other
+tr:SetAttribute("WaitFor", Enum.AnimationNodeWaitFor.Trigger)
+tr:SetAttribute("Expression", "Go")
+tr:SetAttribute("Duration", 0.5)
+local server = load()
+server:SetParameter("Go", true)
+server:Play(0)
+step(0.25, 5) -- halfway: 1 and 9
+server:Stop(0)
+local observer = load()
+observer:Play(0)
+step(0.25, 1)
+assert(sync(server, observer, 1) > 0)
+step(0, 1) -- a state that is cut short changes nothing
+local bytes = sync(server, observer)
+assert(bytes <= 64, "a small graph has a small state, not " .. bytes)
+step(0, 5)
+step(0.25, 10) -- the blend goes on here
+observer:Stop(0)
+-- A clock that is a little ahead stays where it is.
+local a, b = load(), load()
+a:Play(0)
+step(0.25, 1)
+a:Stop(0)
+b:Play(0)
+step(0.35, 1.4)
+sync(a, b)
+step(0, 1.4)
+step(0.2, 2.2)
+sync(a, b)
+step(0, 1)
+"#,
+    );
+}
+
+#[test]
+fn a_graph_moves_bones_and_animation_constraints_like_motors() {
+    nodes(
+        r#"
+local rig = Instance.new("MeshPart", model)
+rig.Name = "Skin"
+local first = Instance.new("Bone", rig)
+first.Name = "Shared"
+local second = Instance.new("Bone", first)
+second.Name = "Left"
+local n = set(node(kind.Blend1DNode), {Position = 0.5})
+pin(n, "Near", base, {Position = 0})
+pin(n, "Far", clip(8), {Position = 1})
+local t = load()
+t:Play(0)
+step(0.25, 5)
+near(first.Transform.X, 5)
+near(second.Transform.X, 1.5) -- the near clip alone moves it, at half weight
+"#,
+    );
+}
+
+#[test]
+fn a_vector_parameter_drives_an_expression() {
+    nodes(
+        r#"
+graph:SetAttribute("Velocity", Vector3.zero)
+local function value(code)
+    local n = Instance.new("AnimationValueNodeDefinition", graph)
+    n.NodeType = Enum.AnimationValueNodeType.Expression
+    n:SetAttribute("Expression", code)
+    return n
+end
+local n = set(node(kind.Blend1DNode), {})
+pin(n, "Near", base, {Position = 0})
+pin(n, "Far", clip(8), {Position = 1})
+local speed = value("math.clamp(Velocity.Magnitude / 10, 0, 1)")
+wire(n, "Position", Instance.new("AnimationValueOutputDefinition", speed))
+local t = load()
+t:Play(0)
+step(0.25, 1)
+t:SetParameter("Velocity", Vector3.new(3, 0, 4))
+step(0, 5)
+assert(t:GetParameter("Velocity") == Vector3.new(3, 0, 4))
+"#,
+    );
+}
+
+#[test]
+fn scripts_name_nodes_and_transitions() {
+    nodes(
+        r#"
+for class, key in {
+    AnimationNodeDefinition = "NodeId",
+    AnimationValueNodeDefinition = "NodeId",
+    StateMachineTransitionDefinition = "TransitionId",
+} do
+    local n = Instance.new(class)
+    assert(n[key] == "")
+    n[key] = "{0C7F6A3E-0000-4000-8000-000000000001}"
+    assert(n:Clone()[key] == "{0C7F6A3E-0000-4000-8000-000000000001}")
+end
+"#,
+    );
+}

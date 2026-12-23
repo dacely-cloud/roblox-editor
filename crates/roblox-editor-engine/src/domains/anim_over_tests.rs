@@ -26,7 +26,7 @@ fn run_probe(code: &str, immediate: bool) {
     rt.enter(world);
     rt.bind_globals().unwrap();
     let setup = r#"
-local snapshot, defer, ready = ...
+local snapshot, defer, ready, sync = ...
 local model = Instance.new("Model", workspace)
 local animator = Instance.new("Animator", Instance.new("AnimationController", model))
 local root = Instance.new("Part", model)
@@ -126,7 +126,20 @@ end
             Ok(t.pending.is_none() && t.graph.as_ref().is_none_or(|g| g.pending_inputs().is_none()))
         })
         .unwrap();
-    let result = thread.resume::<()>((save, defer, ready));
+    // The server's state of one track, whole or cut short, reaches another.
+    let sync = rt
+        .lua
+        .create_function(|lua, (from, to, cut): (Value, Value, Option<usize>)| {
+            let mut tracks = super::tracks(lua);
+            let source = tracks.all[&super::me_ref(&from).unwrap()].graph.as_ref().unwrap();
+            let mut state = source.encode_state();
+            state.truncate(state.len() - cut.unwrap_or(0));
+            let target = tracks.all.get_mut(&super::me_ref(&to).unwrap()).unwrap();
+            target.graph.as_mut().unwrap().reconcile(&state);
+            Ok(state.len())
+        })
+        .unwrap();
+    let result = thread.resume::<()>((save, defer, ready, sync));
     let output = rt.leave().output;
     assert!(result.is_ok(), "{result:?}\n{output:?}");
 }

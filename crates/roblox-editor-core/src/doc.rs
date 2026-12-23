@@ -703,6 +703,17 @@ pub fn db() -> &'static rbx_reflection::ReflectionDatabase<'static> {
             });
             folder.default_properties.entry("IconTint").or_insert(black);
         }
+        // Closed to scripts in the bundled database, open since Animation
+        // Graphs were released (API dump of Studio 0.751).
+        for (class, name) in [
+            ("AnimationNodeDefinition", "NodeId"),
+            ("AnimationValueNodeDefinition", "NodeId"),
+            ("StateMachineTransitionDefinition", "TransitionId"),
+        ] {
+            if let Some(p) = db.classes.get_mut(class).and_then(|c| c.properties.get_mut(name)) {
+                p.scriptability = Scriptability::ReadWrite;
+            }
+        }
         // Newer than the bundled database (Roblox release 749, docs
         // Atmosphere.StartDistance): a float, 0 by default.
         add_props(&mut db, "Atmosphere", &[("StartDistance", Variant::Float32(0.0))]);
