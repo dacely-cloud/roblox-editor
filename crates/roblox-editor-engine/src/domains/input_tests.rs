@@ -679,4 +679,12 @@ fn an_input_action_label_follows_its_binding() {
     run(&rt, "is(#told, 1, table.concat(told, ' ')) table.clear(told) space.DisplayImage = Content.fromUri('rbxassetid://5')");
     assert_eq!((stored("ResolvedText"), stored("ResolvedImageContent")), (String::new(), "rbxassetid://5".into()));
     run(&rt, "is(#told, 2, table.concat(told, ' ')) label.TextSize = 500 is(label.TextSize, 200, 'the largest text') label.InputAction = nil is(label.ResolvedText, '', 'none')");
+    // An image made by the game, and the key whose own string is a blank.
+    run(&rt, r#"
+        made = game:GetService("AssetService"):CreateEditableImage({ Size = Vector2.new(4, 4) })
+        space.DisplayImage = Content.fromObject(made) label.InputAction = jump
+    "#);
+    assert!(stored("ResolvedImageContent").starts_with("rbxtemp://"), "{}", stored("ResolvedImageContent"));
+    run(&rt, "is(label.ResolvedImageContent.Object, made, 'object') space.DisplayImage = Content.none space.KeyCode = K.Space");
+    assert!(stored("ResolvedText").ends_with(" + Space"), "{}", stored("ResolvedText"));
 }

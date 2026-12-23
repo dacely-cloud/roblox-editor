@@ -1028,6 +1028,20 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         // does its view: src/plugin_host/widgets_ui.rs feeds its input)
         lua.create_function(|lua, ()| Ok(world(lua).is_ok_and(|w| w.side == Side::Client || w.mode == RunMode::Edit)))?,
     )?;
+    // drawn_uri(instance, property, content): the id the interface draws a
+    // Content by; an EditableImage's is its own, and its writes redraw the
+    // instance.
+    g.set(
+        "drawn_uri",
+        lua.create_function(|_, (user, property, content): (LInst, String, Value)| {
+            use crate::runtime::editable;
+            let uri = editable::content_of(&content).and_then(|c| match c.as_object() {
+                Some(image) => editable::content_uri(image, Some((user.0, &property))),
+                None => c.as_uri().map(str::to_owned),
+            });
+            Ok(uri.unwrap_or_default())
+        })?,
+    )?;
     g.set(
         "is_edit",
         lua.create_function(|lua, ()| Ok(world(lua).is_ok_and(|w| w.mode == RunMode::Edit)))?,
