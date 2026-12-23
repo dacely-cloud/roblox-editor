@@ -49,6 +49,9 @@ export async function checkWindows(call, evaluate, command, origin) {
       }
       // Some windows take no answer before they were on screen long enough to be read.
       await pause(2500);
+      // A click of the person beside the window reaches nothing of the game either.
+      await click([20, 390]);
+      await until(true, name);
       await click(close);
       await until(false, name);
     } catch (fault) {

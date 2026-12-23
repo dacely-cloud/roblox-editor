@@ -162,10 +162,16 @@ export async function checkFingers({call, evaluate, command, contexts, origin, s
   await dispatch('touchCancel', []);
 
   let shown = false;
+  const loading = call('Runtime.evaluate', {contextId: player.id, awaitPromise: true, expression: `new Promise(done => {
+    const heard = ({data}) => { if (data?.type === 'restart') { removeEventListener('message', heard); setTimeout(done); } };
+    addEventListener('message', heard);
+  })`});
   const restarted = command('restart', 'playing').then(() => { shown = true; });
-  await pause(400);
-  await stick(13);
+  // The player has the order, and the game has not begun: however slow the machine is.
+  await loading;
+  await touch(13, 84, height - 84);
   assert.ok(!shown, 'The finger must land while the game still loads');
+  await touch(13, 84, height - 140);
   await restarted;
   await feels('a finger put down on the loading screen', ['ready'], ['walk']);
   await touch(13, 84, height - 130);

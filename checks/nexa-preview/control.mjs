@@ -130,7 +130,7 @@ export async function checkControl(call, evaluate, command, origin) {
   await act({act: 'press', ref: offer});
   await pause(300);
   const waiting = await observe();
-  assert.match(waiting.state, /purchase window is open/);
+  assert.match(waiting.state, /window is open and waits for the person: "[^"]*(Would you like to buy|Your purchase failed)/, 'The host must be told what the window asks');
   assert.ok(!waiting.items.some(item => item.name === 'Buy'), 'The purchase button must not be offered');
   for (const action of [{act: 'press', ref: offer}, {act: 'jump'}, {act: 'use', ref: chest}])
     assert.equal((await act(action)).ok, false);
