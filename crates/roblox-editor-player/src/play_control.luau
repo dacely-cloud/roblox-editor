@@ -490,7 +490,9 @@ local function world(from)
 				-- A named model inside another one, such as a chest in a house, comes after what stands alone.
 				local _, size = thing:GetBoundingBox()
 				if math.max(size.X, size.Z) <= 120 then
-					add(thing, "object", if listed then 3 elseif generic[thing.Name] then 2.5 else 1, seating(thing, from))
+					local weight = if listed then 3 elseif generic[thing.Name] then 2.5 else 1
+					-- What is large is seen from further away, and may be a place to go to.
+					add(thing, "object", weight / math.clamp(size.Magnitude / 12, 1, 3), seating(thing, from))
 					listed = true
 				end
 			end
@@ -521,6 +523,11 @@ local function world(from)
 			listed[sign.part] = true
 			add(sign.part, "sign", 0.5)
 		end
+	end
+	-- What only repeats its own prompt is told after everything that is not told yet.
+	for _, entry in found do
+		local control = entry.role == "object" and not reads[entry.thing] and not entry.extra and setsOff(entry.thing)
+		if control and string.sub(nameOf(control), -#nameOf(entry.thing)) == nameOf(entry.thing) then entry.score += 1000 end
 	end
 	table.sort(found, function(a, b) return a.score < b.score end)
 	return found, visited > MAX_VISITED, signs, reads
