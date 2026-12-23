@@ -11384,7 +11384,10 @@ mod client_start_order_tests {
     /// A Play on a phone (or Current device) with a client logger of
     /// gamepad events and flags in `_G.log`.
     fn pad_game(device: Option<&str>) -> Game {
-        let mut game = Game::new(None);
+        pad_game_in(Game::new(None), device)
+    }
+
+    fn pad_game_in(mut game: Game, device: Option<&str>) -> Game {
         let root = game.doc.dom.root_ref();
         let rf = game.doc.find_child(root, "ReplicatedFirst")
             .unwrap_or_else(|| game.doc.dom.insert(root, InstanceBuilder::new("ReplicatedFirst").with_name("ReplicatedFirst")));
@@ -11732,6 +11735,8 @@ mod client_start_order_tests {
     fn a_real_controller_is_the_preferred_input_while_it_is_used() {
         let mut game = pad_game(None);
         let run = |game: &mut Game, code: &str| assert_eq!(game.run_luau(Side::Client, code), None);
+        game.play.as_mut().unwrap().game.uis_mouse.extend([(1, true, false), (1, false, false)]);
+        ptick(&mut game, 5);
         game.play.as_mut().unwrap().gamepads.plugged = true;
         ptick(&mut game, 5);
         run(&mut game, r#"
@@ -11751,9 +11756,10 @@ mod client_start_order_tests {
                 delta: glam::Vec2::new(0.0, y),
             });
         };
-        stick(&mut game, 1.0);
+        // (the first motion is what tells that it is used)
+        stick(&mut game, 0.5);
         ptick(&mut game, 10);
-        stick(&mut game, 0.9);
+        stick(&mut game, 1.0);
         ptick(&mut game, 20);
         run(&mut game, r#"
             assert(_G.U.PreferredInput == Enum.PreferredInput.Gamepad, "used")
@@ -11768,6 +11774,77 @@ mod client_start_order_tests {
         game.play.as_mut().unwrap().game.uis_mouse.push((1, true, false));
         ptick(&mut game, 3);
         run(&mut game, "assert(_G.U.PreferredInput == Enum.PreferredInput.KeyboardAndMouse, tostring(_G.last))");
+    }
+
+    /// Without Roblox's own scripts the built-in controllers, classic and
+    /// Server Authority, walk, jump and look around by a gamepad too.
+    #[test]
+    fn the_built_in_controllers_follow_a_gamepad() {
+        use roblox_editor_core::default_scripts::{insert_fallback_player_scripts, insert_server_authority_fallback};
+        for server in [false, true] {
+            let mut game = Game::new(None);
+            if server {
+                roblox_editor_core::authority::set_server(&mut game.doc);
+                insert_server_authority_fallback(&mut game.doc);
+            } else {
+                insert_fallback_player_scripts(&mut game.doc);
+            }
+            let mut game = pad_game_in(game, None);
+            game.play.as_mut().unwrap().gamepads.plugged = true;
+            ptick(&mut game, 60);
+            let run = |game: &mut Game, code: &str| assert_eq!(game.run_luau(Side::Client, code), None, "server authority {server}");
+            let stick = |game: &mut Game, key: &'static str, x: f32, y: f32| {
+                game.play.as_mut().unwrap().pad_inputs.push(crate::gamepad::Input {
+                    slot: 0,
+                    state: "Change",
+                    key,
+                    position: glam::Vec3::new(x, y, 0.0),
+                    delta: glam::Vec2::new(x, y),
+                });
+            };
+            run(&mut game, r#"
+                _G.root = game.Players.LocalPlayer.Character.HumanoidRootPart
+                _G.from, _G.look = _G.root.Position, workspace.CurrentCamera.CFrame.LookVector
+            "#);
+            stick(&mut game, "Thumbstick1", 0.0, 1.0);
+            ptick(&mut game, 40);
+            stick(&mut game, "Thumbstick1", 0.0, 0.0);
+            ptick(&mut game, 30);
+            run(&mut game, r#"
+                local flat = Vector3.new(1, 0, 1)
+                local way = (_G.root.Position - _G.from) * flat
+                assert(way.Magnitude > 3 and way.Unit:Dot((_G.look * flat).Unit) > 0.9, "walks ahead " .. tostring(way))
+                _G.from, _G.top = _G.root.Position, _G.root.Position.Y
+                game:GetService("RunService").Heartbeat:Connect(function() _G.top = math.max(_G.top, _G.root.Position.Y) end)
+            "#);
+            pad_key(&mut game, "ButtonA", true);
+            pad_key(&mut game, "ButtonA", false);
+            ptick(&mut game, 60);
+            run(&mut game, "assert(_G.top - _G.from.Y > 2, 'jumps ' .. _G.top - _G.from.Y) assert((_G.root.Position - _G.from).Magnitude < 1, 'stands')");
+            stick(&mut game, "Thumbstick2", 1.0, 0.0);
+            ptick(&mut game, 20);
+            stick(&mut game, "Thumbstick2", 0.0, 0.0);
+            ptick(&mut game, 5);
+            run(&mut game, r#"
+                local now = workspace.CurrentCamera.CFrame.LookVector
+                assert(_G.look:Cross(now).Y < -0.3, "looks right " .. tostring(now))
+                _G.look = now
+            "#);
+            ptick(&mut game, 10);
+            run(&mut game, "assert((workspace.CurrentCamera.CFrame.LookVector - _G.look).Magnitude < 0.05, 'stops turning')");
+            assert_eq!(game.run_luau(Side::Server, r#"
+                local t = Instance.new("Tool")
+                t.RequiresHandle = false
+                t.Activated:Connect(function() workspace:SetAttribute("Used", true) end)
+                local plr = game.Players:GetPlayers()[1]
+                t.Parent = plr.Backpack
+                plr.Character.Humanoid:EquipTool(t)
+            "#), None);
+            ptick(&mut game, 10);
+            pad_key(&mut game, "ButtonR2", true);
+            pad_key(&mut game, "ButtonR2", false);
+            assert_eq!(game.run_luau(Side::Server, "assert(workspace:GetAttribute('Used'), 'ButtonR2 uses the tool')"), None, "server authority {server}");
+        }
     }
 
     /// Opening the Controller Emulator on a phone (measured in Studio):

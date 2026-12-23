@@ -60,6 +60,8 @@ pub struct Gamepads {
     /// Gamepad1 is connected, without a controller.
     #[cfg(test)]
     pub plugged: bool,
+    #[cfg(test)]
+    told: bool,
 }
 
 #[cfg(any(target_os = "ios", target_os = "android"))]
@@ -167,6 +169,11 @@ impl Gamepads {
             while host.next_event().is_some() {
                 Self::sample(host, &mut self.slots, reserved, active, &mut frame);
             }
+        }
+        #[cfg(test)]
+        if self.plugged && !self.told {
+            self.told = true;
+            frame.added |= 1;
         }
         frame.connected = self.connected();
         frame.devices = std::array::from_fn(|i| {

@@ -128,6 +128,9 @@ pub const PLAY_CAMERA_SPRING_HZ: f32 = 4.5;
 pub const PLAY_CAMERA_TRANSPARENCY: f32 = 0.25;
 pub const PLAY_CAMERA_LOOK_DEG: f32 = 0.5;
 pub const PLAY_CAMERA_VERTICAL_SCALE: f32 = 0.77;
+/// Gamepad sticks in the offline PlayerModule (estimates).
+pub const PLAY_STICK_DEADZONE: f32 = 0.2;
+pub const PLAY_CAMERA_STICK_DEG_S: f32 = 180.0;
 pub const PLAY_CAMERA_FIRST_PERSON: f32 = 0.5;
 pub const PLAY_CAMERA_FIRST_PERSON_THRESHOLD: f32 = 1.0;
 // Studio's fly rule, read from Studio: each camera tick moves

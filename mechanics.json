@@ -91,6 +91,8 @@
   {"group":"camera","name":"Play occluder transparency limit","value":0.25,"source":"Studio Popper"},
   {"group":"camera","name":"Play mouse look","value":0.5,"unit":"deg/px","source":"Studio CameraInput"},
   {"group":"camera","name":"Play vertical mouse scale","value":0.77,"source":"Studio CameraInput"},
+  {"group":"camera","name":"Play gamepad stick dead zone (built-in controller)","value":0.2,"estimated":true},
+  {"group":"camera","name":"Play gamepad look (built-in controller)","value":180,"unit":"deg/s","estimated":true},
   {"group":"camera","name":"First person zoom and threshold","value":[0.5,1],"unit":"studs","source":"Studio BaseCamera"},
   {"group":"camera","name":"Play occlusion cast budget","value":32,"unit":"casts/frame","estimated":true},
   {

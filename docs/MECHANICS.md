@@ -217,6 +217,9 @@ by sweeping the near plane out from the character, ignoring water and
 noncollidable parts, trusses and parts with at least 25% local transparency.
 The 32 cast limit per frame is an estimated work bound. Zoom beyond the
 shapecast limit uses a centre ray. The fallback does not predict movement.
+A gamepad drives it as well: the left stick walks, ButtonA jumps, the right
+stick turns the camera and ButtonR2 is bound with BindActivate. The sticks' 0.2 dead zone and the camera's 180° per
+second at full tilt (vertical × 0.77) are estimates. ButtonR3 does not zoom.
 
 ### Avatar rules
 
