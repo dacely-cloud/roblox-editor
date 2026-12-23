@@ -265,65 +265,43 @@ pub mod cf32 {
         out
     }
 
-    #[derive(Clone, Copy)]
-    enum Term {
-        Zero,
-        One,
-        Value(f32),
-    }
-
-    fn elementary(axis: u8, s: f32, c: f32) -> [[Term; 3]; 3] {
-        use Term::{One, Value as V, Zero};
-        match axis {
-            b'X' => [[One, Zero, Zero], [Zero, V(c), V(-s)], [Zero, V(s), V(c)]],
-            b'Y' => [[V(c), Zero, V(s)], [Zero, One, Zero], [V(-s), Zero, V(c)]],
-            _ => [[V(c), V(-s), Zero], [V(s), V(c), Zero], [Zero, Zero, One]],
-        }
-    }
-
-    fn term_value(t: Term) -> f32 {
-        match t {
-            Term::Zero => 0.0,
-            Term::One => 1.0,
-            Term::Value(v) => v,
-        }
-    }
-
-    fn sparse_mul(a: &[[Term; 3]; 3], b: &[[Term; 3]; 3]) -> [[Term; 3]; 3] {
-        let mut out = [[Term::Zero; 3]; 3];
-        for i in 0..3 {
-            for j in 0..3 {
-                let mut total: Option<Term> = None;
-                for k in 0..3 {
-                    let term = match (a[i][k], b[k][j]) {
-                        (Term::Zero, _) | (_, Term::Zero) => continue,
-                        (p, Term::One) => p,
-                        (Term::One, q) => q,
-                        (Term::Value(p), Term::Value(q)) => Term::Value(p * q),
-                    };
-                    total = Some(match total {
-                        None => term,
-                        Some(sum) => Term::Value(term_value(sum) + term_value(term)),
-                    });
-                }
-                out[i][j] = total.unwrap_or(Term::Zero);
-            }
-        }
-        out
-    }
-
+    /// The product of the three turns in `order`, first factor first. Each entry keeps the
+    /// order of operations of that product without its zeros and ones, so the bits are Roblox's.
     pub fn from_euler(order: &str, x: f32, y: f32, z: f32) -> Rot {
-        let factor = |axis: u8| {
-            let angle = match axis {
-                b'X' => x,
-                b'Y' => y,
-                _ => z,
-            };
-            elementary(axis, crate::crt32::sin(angle), crate::crt32::cos(angle))
-        };
-        let axes = order.as_bytes();
-        let product = sparse_mul(&sparse_mul(&factor(axes[0]), &factor(axes[1])), &factor(axes[2]));
-        product.map(|row| row.map(term_value))
+        use crate::crt32::{cos, sin};
+        let (sx, cx, sy, cy, sz, cz) = (sin(x), cos(x), sin(y), cos(y), sin(z), cos(z));
+        match order {
+            "XYZ" => [
+                [cy * cz, cy * -sz, sy],
+                [-sx * -sy * cz + cx * sz, -sx * -sy * -sz + cx * cz, -sx * cy],
+                [cx * -sy * cz + sx * sz, cx * -sy * -sz + sx * cz, cx * cy],
+            ],
+            "XZY" => [
+                [cz * cy, -sz, cz * sy],
+                [cx * sz * cy + -sx * -sy, cx * cz, cx * sz * sy + -sx * cy],
+                [sx * sz * cy + cx * -sy, sx * cz, sx * sz * sy + cx * cy],
+            ],
+            "YZX" => [
+                [cy * cz, cy * -sz * cx + sy * sx, cy * -sz * -sx + sy * cx],
+                [sz, cz * cx, cz * -sx],
+                [-sy * cz, -sy * -sz * cx + cy * sx, -sy * -sz * -sx + cy * cx],
+            ],
+            "YXZ" => [
+                [cy * cz + sy * sx * sz, cy * -sz + sy * sx * cz, sy * cx],
+                [cx * sz, cx * cz, -sx],
+                [-sy * cz + cy * sx * sz, -sy * -sz + cy * sx * cz, cy * cx],
+            ],
+            "ZXY" => [
+                [cz * cy + -sz * -sx * -sy, -sz * cx, cz * sy + -sz * -sx * cy],
+                [sz * cy + cz * -sx * -sy, cz * cx, sz * sy + cz * -sx * cy],
+                [cx * -sy, sx, cx * cy],
+            ],
+            _ => [
+                [cz * cy, -sz * cx + cz * sy * sx, -sz * -sx + cz * sy * cx],
+                [sz * cy, cz * cx + sz * sy * sx, cz * -sx + sz * sy * cx],
+                [-sy, cy * sx, cy * cx],
+            ],
+        }
     }
 
     pub fn to_euler(order: &str, r: &Rot) -> (f32, f32, f32) {
@@ -878,6 +856,95 @@ pub fn snap(v: f32, inc: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Clone, Copy)]
+    enum Term {
+        Zero,
+        One,
+        Value(f32),
+    }
+
+    fn elementary(axis: u8, s: f32, c: f32) -> [[Term; 3]; 3] {
+        use Term::{One, Value as V, Zero};
+        match axis {
+            b'X' => [[One, Zero, Zero], [Zero, V(c), V(-s)], [Zero, V(s), V(c)]],
+            b'Y' => [[V(c), Zero, V(s)], [Zero, One, Zero], [V(-s), Zero, V(c)]],
+            _ => [[V(c), V(-s), Zero], [V(s), V(c), Zero], [Zero, Zero, One]],
+        }
+    }
+
+    fn term_value(t: Term) -> f32 {
+        match t {
+            Term::Zero => 0.0,
+            Term::One => 1.0,
+            Term::Value(v) => v,
+        }
+    }
+
+    fn sparse_mul(a: &[[Term; 3]; 3], b: &[[Term; 3]; 3]) -> [[Term; 3]; 3] {
+        let mut out = [[Term::Zero; 3]; 3];
+        for i in 0..3 {
+            for j in 0..3 {
+                let mut total: Option<Term> = None;
+                for k in 0..3 {
+                    let term = match (a[i][k], b[k][j]) {
+                        (Term::Zero, _) | (_, Term::Zero) => continue,
+                        (p, Term::One) => p,
+                        (Term::One, q) => q,
+                        (Term::Value(p), Term::Value(q)) => Term::Value(p * q),
+                    };
+                    total = Some(match total {
+                        None => term,
+                        Some(sum) => Term::Value(term_value(sum) + term_value(term)),
+                    });
+                }
+                out[i][j] = total.unwrap_or(Term::Zero);
+            }
+        }
+        out
+    }
+
+    fn euler_product(order: &str, x: f32, y: f32, z: f32) -> [[f32; 3]; 3] {
+        let factor = |axis: u8| {
+            let angle = match axis {
+                b'X' => x,
+                b'Y' => y,
+                _ => z,
+            };
+            elementary(axis, crate::crt32::sin(angle), crate::crt32::cos(angle))
+        };
+        let axes = order.as_bytes();
+        let product = sparse_mul(&sparse_mul(&factor(axes[0]), &factor(axes[1])), &factor(axes[2]));
+        product.map(|row| row.map(term_value))
+    }
+
+    #[test]
+    fn written_out_euler_products_keep_every_bit_of_the_sparse_product() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut angle = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            ((seed >> 40) as f32 / (1 << 24) as f32 - 0.5) * 14.0
+        };
+        let special = [0.0, -0.0, 1e-30, std::f32::consts::FRAC_PI_2, -std::f32::consts::PI, 1e9];
+        let mut angles: Vec<[f32; 3]> = (0..20_000).map(|_| [angle(), angle(), angle()]).collect();
+        for x in special {
+            for y in special {
+                angles.extend(special.map(|z| [x, y, z]));
+            }
+        }
+        for order in ["XYZ", "XZY", "YXZ", "YZX", "ZXY", "ZYX"] {
+            for &[x, y, z] in &angles {
+                let bits = |r: [[f32; 3]; 3]| r.map(|row| row.map(f32::to_bits));
+                assert_eq!(
+                    bits(cf32::from_euler(order, x, y, z)),
+                    bits(euler_product(order, x, y, z)),
+                    "{order} {x} {y} {z}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn cframe_roundtrip() {
