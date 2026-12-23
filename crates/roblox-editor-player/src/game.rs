@@ -128,6 +128,8 @@ pub struct Game {
     /// finger began over a GUI that took it (gameProcessedEvent).
     pub touch: crate::touch::TouchEmu,
     pub(crate) touch_gpe: HashMap<u32, bool>,
+    /// The finger that rests on the 3D world and holds the mouse button there.
+    pub(crate) touch_hold: Option<u32>,
     /// Native multi-touch tracker for real touchscreens (mobile web / Android).
     pub multi_touch: crate::touch::MultiTouchTracker,
     pub(crate) multi_touch_active_frame: bool,
@@ -539,6 +541,7 @@ impl Game {
             view_panel: egui::Rect::NOTHING,
             touch: Default::default(),
             touch_gpe: HashMap::new(),
+            touch_hold: None,
             multi_touch: Default::default(),
             multi_touch_active_frame: false,
             multi_touch_frame_events: Vec::new(),

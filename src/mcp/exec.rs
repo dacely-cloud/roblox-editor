@@ -61,6 +61,14 @@ fn class_exists(class: &str) -> bool {
     roblox_editor_core::doc::db().classes.contains_key(class)
 }
 
+#[cfg(test)]
+fn answer(step: Step) -> ToolResult {
+    match step {
+        Step::Done(r) => r,
+        Step::Wait(..) => panic!("answers at once"),
+    }
+}
+
 impl Editor {
     pub(crate) fn mcp_call(&mut self, tool: &str, a: &J) -> Step {
         let r: R<Step> = match tool {
@@ -177,7 +185,7 @@ impl Editor {
         #[cfg(target_arch = "wasm32")]
         let others: Vec<J> = Vec::new();
         let groups: Vec<&str> = super::settings::Group::ALL.iter().filter(|g| self.mcp.settings.groups.allows(**g)).map(|g| g.key()).collect();
-        let live = self.mcp_live_activity().map(|l| if l.joined { "connected" } else { "joining" });
+        let live = self.mcp_live_activity().map(|_| if self.mcp_live_place().is_some() { "connected" } else { "joining" });
         #[cfg(not(target_arch = "wasm32"))]
         let project = self.project.as_ref().map(|p| p.file.display().to_string());
         #[cfg(target_arch = "wasm32")]
@@ -210,7 +218,9 @@ impl Editor {
             "mode": self.mcp_mode(),
             "datamodel": self.mcp_datamodel(),
             "loading": self.place_loading(),
-            "unsaved_changes": doc.dirty(),
+            "unsaved_changes": self.game.play_saved_doc().unwrap_or(doc).dirty(),
+            // Opening another place refuses with these codes instead of losing work.
+            "refusal_codes": [super::server::UNSAVED_CHANGES],
             "can_undo": doc.can_undo(),
             "instances": doc.dom.descendants().count(),
             "game_name": doc.dom.get_by_ref(doc.dom.root_ref()).map(|i| i.name.clone()),
@@ -1057,20 +1067,23 @@ impl Editor {
 
     // ---------------------------------------------------------------- places
 
-    fn mcp_may_replace(&mut self, a: &J) -> R<()> {
+    /// The refusal when opening something else would lose work. While Play
+    /// runs, the place being edited lies aside and `game.doc` is Play's copy,
+    /// which says nothing about it.
+    fn mcp_may_replace(&mut self, a: &J) -> Option<ToolResult> {
         if flag(a, "discard_changes", false) {
-            return Ok(());
-        }
-        if self.game.doc.dirty() && self.live_team_create_ids().is_none() {
-            return Err("The open place has unsaved changes. Save them (save_place with copy: false, or ui_action \"save\"; a copy leaves them unsaved) or pass discard_changes: true.".into());
+            return None;
         }
         self.mcp_flush_live_edits();
-        if let Some(l) = self.mcp_live_activity() {
-            if l.pending_commits > 0 || !self.mcp_live_drafts().is_empty() || l.unsynced > 0 || l.sync_failed {
-                return Err("The live Team Create session has drafts, commits in flight or edits that didn't reach the server (team_create_status). Commit or discard them, or pass discard_changes: true.".into());
-            }
+        let live = self.mcp_live_holds_edits();
+        let play = if self.game.play.is_some() { " Play is running and has to stop first (stop)." } else { "" };
+        if live.is_none() && self.game.play_saved_doc().unwrap_or(&self.game.doc).dirty() {
+            return Some(ToolResult::unsaved(format!("The open place has unsaved changes.{play} Save them (save_place with copy: false, or ui_action \"save\"; a copy leaves them unsaved) or pass discard_changes: true.")));
         }
-        Ok(())
+        if live == Some(true) || self.leave_check() != crate::cloud_ui::live_status::Leave::Free {
+            return Some(ToolResult::unsaved(format!("The live Team Create session has drafts, commits in flight or edits that didn't reach the server (team_create_status).{play} Commit or discard them, or pass discard_changes: true.")));
+        }
+        None
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1079,7 +1092,9 @@ impl Editor {
         if !file.exists() {
             return Err(format!("{} doesn't exist", file.display()));
         }
-        self.mcp_may_replace(a)?;
+        if let Some(refusal) = self.mcp_may_replace(a) {
+            return Ok(Step::Done(refusal));
+        }
         if self.game.play.is_some() {
             self.stop_play();
         }
@@ -1093,7 +1108,9 @@ impl Editor {
 
     fn mcp_open_roblox(&mut self, a: &J) -> R<Step> {
         let place = a.get("place_id").and_then(|p| p.as_u64()).ok_or("place_id: a number")?;
-        self.mcp_may_replace(a)?;
+        if let Some(refusal) = self.mcp_may_replace(a) {
+            return Ok(Step::Done(refusal));
+        }
         if self.game.play.is_some() {
             self.stop_play();
         }
@@ -1106,10 +1123,12 @@ impl Editor {
     fn mcp_join(&mut self, a: &J) -> R<Step> {
         let universe = a.get("universe_id").and_then(|p| p.as_u64()).ok_or("universe_id: a number")?;
         let place = a.get("place_id").and_then(|p| p.as_u64()).ok_or("place_id: a number")?;
-        if self.live_team_create_ids() == Some((universe, place)) {
+        if self.mcp_live_place() == Some((universe, place)) {
             return Ok(Step::Done(ToolResult::text("Already in that Team Create session")));
         }
-        self.mcp_may_replace(a)?;
+        if let Some(refusal) = self.mcp_may_replace(a) {
+            return Ok(Step::Done(refusal));
+        }
         if self.game.play.is_some() {
             self.stop_play();
         }
@@ -2038,6 +2057,7 @@ fn shot_result(w: u32, h: u32, mut rgba: Vec<u8>, save: Option<&Path>, settled: 
     ToolResult {
         content: vec![json!({ "type": "image", "data": base64(png.get_ref()), "mimeType": "image/png" }), json!({ "type": "text", "text": note })],
         is_error: false,
+        code: None,
     }
 }
 
@@ -2162,7 +2182,86 @@ fn parse_asset_type(s: &str) -> R<(&'static str, crate::asset_manager::AssetKind
 
 #[cfg(test)]
 mod tests {
+    use rbx_dom_weak::InstanceBuilder;
+    use roblox_editor_engine::runtime::RunMode;
     use serde_json::json;
+
+    /// An editor window with one edit that is saved nowhere, playing that place.
+    fn playing_with_an_edit(ctx: &egui::Context) -> (crate::app::RobloxEditorApp, rbx_types::Ref) {
+        let mut app = crate::app::RobloxEditorApp::new_in(ctx, None, None, None, crate::app::Harness::test_empty(), false);
+        let ed = &mut app.ed;
+        ed.new_place();
+        let ws = ed.game.doc.workspace().unwrap();
+        let part = ed.game.doc.insert(ws, InstanceBuilder::new("Part").with_name("OnlyHere"));
+        assert!(ed.game.doc.dirty());
+        ed.start_play(RunMode::Run);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        while ed.game.play.is_none() && std::time::Instant::now() < until {
+            ed.play_tick(ctx, 1.0 / 60.0);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(ed.game.play.is_some(), "Play must have started");
+        // What a playing place does with its own copy says nothing about the
+        // place being edited.
+        ed.game.doc.mark_saved_at(ed.game.doc.place_revision);
+        (app, part)
+    }
+
+    /// Edits that wait for Stop count as not yet sent, and asking sends nothing.
+    #[test]
+    fn asking_for_unsent_edits_leaves_them_unsent() {
+        use roblox_editor_core::doc::Reader;
+        let ctx = egui::Context::default();
+        let mut app = crate::app::RobloxEditorApp::new_in(&ctx, None, None, None, crate::app::Harness::test_empty(), false);
+        app.ed.new_place();
+        let doc = &mut app.ed.game.doc;
+        doc.marks_for(Reader::TeamCreate);
+        assert!(!doc.has_marks_for(Reader::TeamCreate));
+        let ws = doc.workspace().unwrap();
+        doc.insert(ws, InstanceBuilder::new("Part"));
+        assert!(doc.has_marks_for(Reader::TeamCreate) && doc.has_marks_for(Reader::TeamCreate));
+        doc.marks_for(Reader::TeamCreate);
+        assert!(!doc.has_marks_for(Reader::TeamCreate));
+    }
+
+    /// Nothing an assistant opens may cost the edits of a place that is being
+    /// played: they lie in the document that Play put aside.
+    #[test]
+    fn opening_another_place_during_play_keeps_unsaved_edits() {
+        let dir = std::env::temp_dir().join(format!("roblox-editor-mcp-replace-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let other = dir.join("Other.rbxlx");
+        std::fs::write(&other, "<roblox version=\"4\"></roblox>").unwrap();
+        // (Zero ids: nothing is asked of Roblox even if a call went through.)
+        let calls = [
+            ("open_place", json!({ "file": other.display().to_string() })),
+            ("open_roblox_place", json!({ "place_id": 0 })),
+            ("join_team_create", json!({ "universe_id": 0, "place_id": 0 })),
+        ];
+        let mut lost = Vec::new();
+        for (tool, args) in &calls {
+            let ctx = egui::Context::default();
+            let (mut app, part) = playing_with_an_edit(&ctx);
+            let ed = &mut app.ed;
+            let info = super::answer(ed.mcp_call("session_info", &json!({})));
+            let told = info.summary().contains("\"unsaved_changes\":true") || info.summary().contains("\"unsaved_changes\": true");
+            let code = match ed.mcp_call(tool, args) {
+                super::Step::Done(r) if r.is_error => r.code,
+                _ => None,
+            };
+            let kept = ed.game.play_saved_doc().is_some_and(|d| d.dirty() && d.dom.get_by_ref(part).is_some());
+            if code != Some(crate::mcp::server::UNSAVED_CHANGES) || !kept || !told {
+                lost.push(format!("{tool}: code {code:?}, still playing with the edit: {kept}, session_info says unsaved: {told}"));
+            }
+            // Asked for in so many words, it goes on.
+            let mut chosen = args.clone();
+            chosen["discard_changes"] = json!(true);
+            ed.mcp_call(tool, &chosen);
+            assert!(ed.game.play.is_none(), "{tool} with discard_changes goes on");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+        assert!(lost.is_empty(), "{lost:#?}");
+    }
 
     #[test]
     fn base64_matches_the_standard() {

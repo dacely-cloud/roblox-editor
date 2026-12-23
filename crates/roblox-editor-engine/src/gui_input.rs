@@ -3401,7 +3401,9 @@ impl Gui {
                     results.push((id, hit_sink));
                 }
                 _ => {
-                    // Ended / Cancelled
+                    // Ended, or 3 when the system took the finger away: that
+                    // lets go of everything as well, but clicks and turns nothing.
+                    let cancelled = phase == 3;
                     let drag_entry = self.touch_dragging.remove(&id);
                     let was_dragging = drag_entry
                         .is_some_and(|(_, start, moved)| moved || (p - start).length() > 8.0);
@@ -3418,7 +3420,7 @@ impl Gui {
                     }) = scroll_entry
                     {
                         let delta = if vertical { p.y - start.y } else { p.x - start.x };
-                        if delta.abs() >= 24.0 {
+                        if delta.abs() >= 24.0 && !cancelled {
                             super::share().page_scrolls.push((pl, if delta < 0.0 { 1 } else { -1 }, true));
                         }
                     }
@@ -3446,13 +3448,14 @@ impl Gui {
                             super::share().pressed = None;
                         }
                         self.events.push(GuiEvent::GuiStateChanged(pr));
-                        let release_on_pressed = top.as_ref().is_some_and(|t| t.r == pr)
-                            || (top.as_ref().is_none_or(|t| !t.button && !t.textbox)
-                                && self.hits.iter().any(|h| {
-                                    h.r == pr
-                                        && Rect::from_points(&h.quad).expand(8.0).contains(p)
-                                        && h.clip.is_none_or(|c| Rect::from_points(&c).expand(8.0).contains(p))
-                                }));
+                        let release_on_pressed = !cancelled
+                            && (top.as_ref().is_some_and(|t| t.r == pr)
+                                || (top.as_ref().is_none_or(|t| !t.button && !t.textbox)
+                                    && self.hits.iter().any(|h| {
+                                        h.r == pr
+                                            && Rect::from_points(&h.quad).expand(8.0).contains(p)
+                                            && h.clip.is_none_or(|c| Rect::from_points(&c).expand(8.0).contains(p))
+                                    })));
                         if !was_scrolling && !was_dragging {
                             if pressed_is_button || self.hits.iter().any(|h| h.r == pr && h.button) {
                                 self.events.push(GuiEvent::Fire(
@@ -8511,6 +8514,15 @@ mod image_waiter_tests {
                 .any(|e| matches!(e, GuiEvent::Fire(_, "MouseButton1Click" | "Activated", _))),
             "dragging past slop must not fire MouseButton1Click / Activated on release"
         );
+
+        // The system takes the finger away on the button: it lets go without a click.
+        gui.events.clear();
+        let _ = gui.input_touches(&ctx, view, &[(9, 0, Pos2::new(150.0, 150.0))]);
+        let _ = gui.input_touches(&ctx, view, &[(9, 3, Pos2::new(150.0, 150.0))]);
+        super::share().drags.clear();
+        let fired = |name: &str| gui.events.iter().any(|e| matches!(e, GuiEvent::Fire(r, n, _) if *r == slot && *n == name));
+        assert!(fired("MouseButton1Down") && fired("MouseButton1Up") && fired("InputEnded"));
+        assert!(!fired("MouseButton1Click") && !fired("Activated") && !fired("TouchTap"));
 
         // Zero-movement tap on a Draggable = true slot (e.g. tapping an expanded
         // Backpack inventory slot to equip it, or double-tapping to move to hotbar)

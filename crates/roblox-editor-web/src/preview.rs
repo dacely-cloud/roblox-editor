@@ -170,12 +170,55 @@ impl Preview {
         Ok(())
     }
 
+    /// One finger, as `finger` takes it. The page sends fingers itself:
+    /// eframe lets a second finger's tap release what the first one holds.
+    pub fn touch(&self, id: i32, phase: u8, x: f32, y: f32, force: f32, main: bool) {
+        // Fingers of a player that has ended have nothing left to hold.
+        let Ok(mut player) = self.player() else { return };
+        let at = egui::pos2(x, y) / player.context.zoom_factor();
+        player.fingers.extend(finger(id, phase, at, force, main));
+        player.context.request_repaint();
+    }
+
     pub fn destroy(&self) {
         if let Ok(mut app) = self.player() {
             app.stop();
         }
         self.runner.destroy();
     }
+}
+
+/// What one finger's news from the page is to egui. `phase` is 0 to 3 for
+/// start, move, end and cancel. The `main` finger acts as the mouse as well.
+fn finger(id: i32, phase: u8, pos: egui::Pos2, force: f32, main: bool) -> Vec<egui::Event> {
+    use egui::{Event, TouchPhase};
+    let button = |pos, pressed| Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::default(),
+    };
+    let (phase, mut events) = match phase {
+        0 => (TouchPhase::Start, vec![button(pos, true)]),
+        1 => (TouchPhase::Move, vec![Event::PointerMoved(pos)]),
+        2 => (TouchPhase::End, vec![button(pos, false), Event::PointerGone]),
+        _ => {
+            // No click: move farther than a click may, then let go.
+            let aside = pos - egui::vec2(0.0, 20.0);
+            (TouchPhase::Cancel, vec![Event::PointerMoved(aside), button(aside, false), Event::PointerGone])
+        }
+    };
+    if !main {
+        events.clear();
+    }
+    events.push(Event::Touch {
+        device_id: egui::TouchDeviceId(0),
+        id: egui::TouchId::from(id),
+        phase,
+        pos,
+        force: Some(force),
+    });
+    events
 }
 
 impl Preview {
@@ -223,6 +266,8 @@ struct Player {
     touch: bool,
     /// The next frame's touches were made on the game before this one.
     old_touches: bool,
+    /// Fingers' events for the next frame (`Preview::touch`).
+    fingers: Vec<egui::Event>,
     /// Output lines already sent, counted from the first line ever logged.
     sent: usize,
     context: egui::Context,
@@ -296,6 +341,7 @@ impl Player {
             pilot: Pilot::default(),
             touch,
             old_touches: false,
+            fingers: Vec::new(),
             sent: 0,
             context: context.clone(),
             loaded: None,
@@ -492,6 +538,7 @@ impl eframe::App for Player {
     }
 
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        raw.events.append(&mut self.fingers);
         self.raw_input(ctx, raw);
     }
 

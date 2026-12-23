@@ -46,6 +46,9 @@ pub struct PlayInput {
     pub chat: Vec<String>,
     /// Backspace pressed to drop the currently equipped Tool (when `CanBeDropped` is true).
     pub drop_tool: bool,
+    /// Whether a GUI sinks a press in the middle of the view, where a
+    /// gamepad's dot is.
+    pub(crate) dot_sunk: Option<bool>,
     /// Clicks whose world hit will be resolved by the gameplay worker.
     pub(crate) ray_clicks: Vec<(Pointer, u8)>,
 }
@@ -206,6 +209,8 @@ pub struct GameState {
     activated_detector: Option<(Ref, bool)>,
     /// The pointer is a gamepad's dot in the middle of the view.
     pub(crate) pad_pointer: bool,
+    /// The last `PlayInput::dot_sunk`.
+    dot_sunk: bool,
     /// The cursor image of the click or drag detector under the cursor.
     pub(crate) detector_icon: Option<String>,
     equipped: Option<Equipped>,
@@ -1264,6 +1269,7 @@ impl Game {
         let dot = self.centre_dot();
         if let Some(s) = self.play.as_mut() {
             s.game.pad_pointer = dot.is_some();
+            s.game.dot_sunk = input.dot_sunk.unwrap_or(s.game.dot_sunk);
             if dot.is_some() {
                 s.game.last_pointer = dot;
             }
@@ -1314,7 +1320,8 @@ impl Game {
 
         // Hovering a ClickDetector.
         let pointer = self.play.as_ref().and_then(|s| s.game.last_pointer);
-        let hovered = pointer.and_then(|p| p.click.and_then(|(r, at)| self.detector_under(p.side, r, at)));
+        let sunk = self.dot_on_gui();
+        let hovered = pointer.filter(|_| !sunk).and_then(|p| p.click.and_then(|(r, at)| self.detector_under(p.side, r, at)));
         let before = self.play.as_ref().and_then(|s| s.game.hover_detector);
         if hovered != before {
             match before {
@@ -1332,7 +1339,7 @@ impl Game {
             s.game.hover_detector = hovered;
             s.game.clickable = hovered.is_some();
         }
-        self.detector_cursor(pointer.filter(|p| p.click.is_some()));
+        self.detector_cursor(pointer.filter(|p| p.click.is_some() && !sunk));
 
         // BindActivate's keys press the pointer's button. A ClickDetector is
         // clicked when the press and the release both find it.
@@ -4266,9 +4273,12 @@ impl Game {
                     if *processed {
                         continue;
                     }
-                    if let T::Began { pos, .. } | T::Moved { pos, .. } | T::Ended { pos, .. } = event {
-                        *last = Some(*pos);
-                        break;
+                    if let T::Began { id, pos } | T::Moved { id, pos, .. } | T::Ended { id, pos } = event {
+                        // What a finger holds follows no other one.
+                        if self.touch_hold.is_none_or(|held| held == *id) {
+                            *last = Some(*pos);
+                            break;
+                        }
                     }
                 }
             }
@@ -4609,9 +4619,7 @@ impl Game {
                 let vm_holding_lmb =
                     self.play.as_ref().is_some_and(|s| s.game.world_mouse.is_held(1));
                 if !menu {
-                    let tool_latched = self.play.as_ref().is_some_and(|s| {
-                        s.game.active_server_tool.is_some() || s.game.active_client_tool.is_some()
-                    });
+                    let mut hold = self.touch_hold;
                     let mut make_touch_ptr = |gpos: egui::Pos2, click: bool| -> Pointer {
                         let win_pos = self.gui_pos_to_window(gpos);
                         let ray = self.cam.ray(rect, win_pos);
@@ -4638,45 +4646,42 @@ impl Game {
                     };
                     for (ev, gpe) in &touch_events {
                         if *gpe {
-                            // Even if an End arrives over GUI, release a latched touch tool hold
-                            // (without injecting spurious Button1Up on ordinary GUI/hotbar taps).
-                            if (tool_latched || buttons.iter().any(|(b, down)| *b == 1 && *down))
-                                && !vm_holding_lmb
-                                && matches!(
-                                    ev,
-                                    crate::touch::TouchEvent::LongPress { state: crate::touch::GestureState::End, .. }
-                                        | crate::touch::TouchEvent::Ended { .. }
-                                )
-                            {
-                                buttons.push((1, false));
-                            }
                             continue;
                         }
                         match ev {
                             crate::touch::TouchEvent::Tap { positions } => {
-                                if let Some(&gpos) = positions.first() {
-                                    pointer = Some(make_touch_ptr(gpos, true));
-                                    touch_pointer_override = true;
-                                }
-                                buttons.push((1, true));
-                                buttons.push((1, false));
-                            }
-                            crate::touch::TouchEvent::LongPress { positions, state } => match state {
-                                crate::touch::GestureState::Begin => {
-                                    if let Some(&gpos) = positions.first() {
-                                        pointer = Some(make_touch_ptr(gpos, false));
+                                let tapped = positions.first().map(|&gpos| make_touch_ptr(gpos, true));
+                                // The tap clicks, and what another finger holds stays with it.
+                                if hold.is_none() {
+                                    if tapped.is_some() {
+                                        pointer = tapped;
                                         touch_pointer_override = true;
                                     }
                                     buttons.push((1, true));
-                                }
-                                crate::touch::GestureState::End => {
                                     buttons.push((1, false));
                                 }
-                                crate::touch::GestureState::Change => {}
-                            },
+                            }
+                            crate::touch::TouchEvent::LongPress {
+                                id,
+                                positions,
+                                state: crate::touch::GestureState::Begin,
+                            } if hold.is_none() => {
+                                if let Some(&gpos) = positions.first() {
+                                    pointer = Some(make_touch_ptr(gpos, false));
+                                    touch_pointer_override = true;
+                                }
+                                buttons.push((1, true));
+                                hold = Some(*id);
+                            }
                             _ => {}
                         }
                     }
+                    self.touch_hold = hold;
+                }
+                // Only the finger that holds the button lets go of it.
+                if self.touch_hold.is_some_and(|id| menu || !self.multi_touch.holds(id)) {
+                    self.touch_hold = None;
+                    buttons.push((1, false));
                 }
                 // Safety valve: if no fingers are active (or menu opened), release any latched
                 // tool activation so a dropped touchcancel never locks swords/tools after 1 click.
@@ -4755,6 +4760,9 @@ impl Game {
                 buttons.retain(|(b, down)| *b == 1 || !*down);
             }
         } else if !self.touch.fingers().is_empty() || self.multi_touch.has_active() {
+            if self.touch_hold.take().is_some() {
+                buttons.push((1, false));
+            }
             self.touch = Default::default();
             self.multi_touch.clear();
             self.touch_gpe.clear();
@@ -4788,6 +4796,7 @@ impl Game {
             s.game.input.buttons.extend(buttons);
             s.game.uis_mouse.extend(uis);
             s.game.input.drop_tool |= drop_tool;
+            s.game.input.dot_sunk = Some(self.gui.sinks_pointer_at(rect.center()));
             if s.game.clickable && !menu && !over_gui {
                 ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
             }
@@ -4888,6 +4897,12 @@ impl Game {
             view,
             side: Side::Client,
         }))
+    }
+
+    /// Whether the gamepad's dot is on a GUI that keeps a press from the 3D
+    /// world, as one under the mouse does (creator docs, GuiObject.Active).
+    pub(super) fn dot_on_gui(&self) -> bool {
+        self.play.as_ref().is_some_and(|s| s.game.pad_pointer && s.game.dot_sunk)
     }
 
     /// The player's own character and tool on `side` (they don't
@@ -6034,6 +6049,58 @@ mod world_mouse_tests {
             "CanBeDropped = false tool must stay equipped"
         );
         assert_eq!(game.doc.dom.get_by_ref(locked_ref).unwrap().parent(), model);
+    }
+
+    /// A finger that rests on the world holds the mouse button there. Another
+    /// one's tap clicks without taking the pointer or the button from it, and
+    /// only its own end, a cancelled one too, lets go.
+    #[test]
+    fn a_resting_finger_keeps_the_button_while_another_taps() {
+        let _touch_guard = crate::game::TOUCH_VM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut game = Game::new(None);
+        game.keep_game_settings = false;
+        game.force_native_touch = true;
+        game.play_shows_client = true;
+        game.start_play_joined();
+        let ctx = egui::Context::default();
+        for _ in 0..15 {
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        }
+        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+        game.viewport_rect = rect;
+        let mut frame = |time: f64, touches: &[(u64, egui::TouchPhase, f32)]| {
+            let raw = egui::RawInput {
+                screen_rect: Some(rect),
+                time: Some(time),
+                events: touches.iter().map(|&(id, phase, x)| egui::Event::Touch {
+                    device_id: egui::TouchDeviceId(0),
+                    id: egui::TouchId(id),
+                    phase,
+                    pos: egui::pos2(x, 300.0),
+                    force: None,
+                }).collect(),
+                ..Default::default()
+            };
+            ctx.run_ui(raw, |ui| {
+                let resp = ui.allocate_rect(rect, egui::Sense::click_and_drag());
+                let painter = ui.painter_at(rect);
+                let gui_took = game.draw_view_gui(ui.ctx(), &painter, rect, &resp, true);
+                game.game_viewport(ui, rect, &resp, gui_took);
+            }).textures_delta.clear();
+            let input = std::mem::take(&mut game.play.as_mut().unwrap().game.input);
+            (input.buttons, input.pointer.map(|p| p.xy[0]))
+        };
+        use egui::TouchPhase::{Cancel, End, Move, Start};
+        assert_eq!(frame(0.0, &[(1, Start, 300.0)]).0, []);
+        assert_eq!(frame(1.0, &[]), (vec![(1, true)], Some(300.0)), "the finger rests");
+        assert_eq!(frame(1.1, &[(2, Start, 600.0)]), (vec![], Some(300.0)));
+        assert_eq!(frame(1.15, &[(2, End, 600.0)]), (vec![], Some(300.0)), "a tap beside it");
+        assert_eq!(frame(1.2, &[(1, Move, 340.0)]), (vec![], Some(340.0)), "its drag goes on");
+        assert_eq!(frame(1.3, &[(2, Start, 600.0)]).0, []);
+        assert_eq!(frame(1.4, &[(2, Cancel, 600.0)]), (vec![], Some(340.0)));
+        assert_eq!(frame(1.5, &[(1, Cancel, 340.0)]).0, [(1, false)]);
+        frame(1.6, &[(3, Start, 600.0)]);
+        assert_eq!(frame(1.7, &[(3, End, 600.0)]), (vec![(1, true), (1, false)], Some(600.0)), "a tap alone");
     }
 
     #[test]

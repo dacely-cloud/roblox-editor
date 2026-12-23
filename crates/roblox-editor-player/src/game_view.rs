@@ -3874,7 +3874,8 @@ impl Game {
                         let phase_u8 = match phase {
                             egui::TouchPhase::Start => 0u8,
                             egui::TouchPhase::Move => 1u8,
-                            egui::TouchPhase::End | egui::TouchPhase::Cancel => 2u8,
+                            egui::TouchPhase::End => 2u8,
+                            egui::TouchPhase::Cancel => 3u8,
                         };
                         gui_touches.push((id, phase_u8, *pos));
                         resolved.push((*tid, *phase, *pos, id));
@@ -6807,6 +6808,7 @@ impl Game {
                         win.pending_input.drop_tool = true;
                     }
                 }
+                win.pending_input.dot_sunk = Some(win.gui.sinks_pointer_at(rect.center()));
                 if win.clickable && !over_gui && !lock_center_held {
                     ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                 }

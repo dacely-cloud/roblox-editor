@@ -226,7 +226,7 @@ impl Game {
             *a
         });
         match (active, pointer) {
-            (None, Some(p)) if pressed => {
+            (None, Some(p)) if pressed && !self.dot_on_gui() => {
                 let Some((hit_ref, hit)) = p.hit else { return };
                 let Some((det, part)) = self.drag_detector_under(p.side, hit_ref) else { return };
                 let Some(cd) = self.play.as_ref().and_then(|s| s.other_doc.as_ref()) else { return };

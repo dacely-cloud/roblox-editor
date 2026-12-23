@@ -252,17 +252,17 @@ async function compilePlayer(source) {
 
 // The script of the worker that runs the player (worker.js).
 function simulationWorkerScript(glue) {
-  return [glue, relayedAudio, simulationWorker, 'simulationWorker(self);'].join('\n');
+  return [glue, relayedAudio, gamepadStates, simulationWorker, 'simulationWorker(self);'].join('\n');
 }
 
 // The script of a crew's workers, from the glue of the build that shares memory.
 function crewWorkerScript(glue) {
-  return [glue, relayedAudio, compilePlayer, simulationWorker, crewWorker, 'crewWorker();'].join('\n');
+  return [glue, relayedAudio, gamepadStates, compilePlayer, simulationWorker, crewWorker, 'crewWorker();'].join('\n');
 }
 
 function playerWorkerScript(glue) {
   const simulation = simulationWorkerScript(glue);
-  return [glue, relayedAudio, softwareAdapter, sharedSimulation, hardwareAdapter, compilePlayer, decodeWorkers, simulationBridge, installDepthFilters, playerWorker,
+  return [glue, relayedAudio, gamepadStates, softwareAdapter, sharedSimulation, hardwareAdapter, compilePlayer, decodeWorkers, simulationBridge, installDepthFilters, playerWorker,
     `playerWorker(${JSON.stringify(simulation)});`].join('\n');
 }
 
@@ -368,6 +368,7 @@ async function framePlayer(canvas, {bindings, wasm, simulation, decoder, decoder
   try {
     await player.start(canvas, hooks, touch);
     if (ended.signal.aborted) throw new Error('The GPU went away while the player started');
+    forwardTouches(canvas, (...finger) => player.touch(...finger), ended.signal);
     started = true;
   } catch (error) {
     destroy();
@@ -452,6 +453,10 @@ async function boot(origin, isolated) {
   // A page that focuses this frame again reaches its body. The next key belongs to the game.
   window.addEventListener('focus', () => {
     if (document.activeElement === document.body) canvas.focus({preventScroll: true});
+  });
+  // Keys let go while another window or frame has the keyboard are never reported.
+  window.addEventListener('blur', () => {
+    if (document.activeElement === canvas) canvas.blur();
   });
   window.__rswAudioState = (state, voices) => {
     enable.hidden = !voices || state !== 'suspended';
