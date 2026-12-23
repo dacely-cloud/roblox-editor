@@ -1224,6 +1224,17 @@ impl ContactStore {
         true
     }
 
+    /// Whether narrow.rs alone found this pair touching this tick (rapier holds no
+    /// manifold for it).
+    pub fn external_touch(&self, c1: rp::ColliderHandle, c2: rp::ColliderHandle) -> bool {
+        [(c1, c2), (c2, c1)].into_iter().any(|(a, b)| {
+            self.map
+                .get(&ManifoldKey { c1: cidx(a), c2: cidx(b), sub1: 0, sub2: 0 })
+                .map(|&i| &self.slots[i as usize])
+                .is_some_and(|m| m.external && m.col1 == Some(a) && m.touching && m.list_tick == self.tick)
+        })
+    }
+
     /// Pairs narrow.rs made alone that touch (Stats.ContactsCount's share).
     pub fn external_touching(&self) -> usize {
         self.slots.iter().filter(|m| m.stamp != 0 && m.external && m.touching).count()
