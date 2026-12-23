@@ -282,6 +282,56 @@ pub struct SleepStage {
     /// (StudioSolver::support_changed), and terrain regions that changed (`regions`).
     pub support: rustc_hash::FxHashSet<rapier3d::prelude::ColliderHandle>,
     pub regions: Vec<(Vec3, Vec3)>,
+    edges: Edges,
+}
+
+/// The constraint Instances in the world on each body, in the list's order: a body's neighbours
+/// without a walk through every joint of the place (100 ragdolls: 1,400 bodies, 3,900 joints).
+#[derive(Default)]
+struct Edges {
+    /// Slot `s` has `list[first[s]..first[s + 1]]`.
+    first: Vec<u32>,
+    list: Vec<u32>,
+    of: Vec<[u32; 2]>,
+}
+
+impl Edges {
+    fn build(&mut self, b: &BodySet, joints: &super::joints::JointList) {
+        let slot = |h: Option<rapier3d::prelude::RigidBodyHandle>| h.map(|h| b.slot(h)).unwrap_or(NONE);
+        self.of_slots(b.len(), joints.insts.iter().map(|i| match i {
+            Some(i) if i.in_world => [slot(i.a.body), slot(i.b.body)],
+            _ => [NONE; 2],
+        }));
+    }
+
+    /// From each joint's two slots (NONE: the world).
+    fn of_slots(&mut self, bodies: usize, joints: impl Iterator<Item = [u32; 2]>) {
+        self.of.clear();
+        self.of.extend(joints.map(|[a, b]| [a, if a == b { NONE } else { b }]));
+        self.first.clear();
+        self.first.resize(bodies + 1, 0);
+        for &x in self.of.iter().flatten().filter(|x| **x != NONE) {
+            self.first[x as usize] += 1;
+        }
+        // Each slot's end, which the fill from behind moves to its start.
+        let mut end = 0;
+        for n in &mut self.first {
+            end += *n;
+            *n = end;
+        }
+        self.list.clear();
+        self.list.resize(end as usize, 0);
+        for (i, xs) in self.of.iter().enumerate().rev() {
+            for &x in xs.iter().filter(|x| **x != NONE) {
+                self.first[x as usize] -= 1;
+                self.list[self.first[x as usize] as usize] = i as u32;
+            }
+        }
+    }
+
+    fn on(&self, s: u32) -> &[u32] {
+        &self.list[self.first[s as usize] as usize..self.first[s as usize + 1] as usize]
+    }
 }
 
 /// What the stage reads about the world besides the bodies.
@@ -430,11 +480,15 @@ impl SleepStage {
                 self.bfs.push((s, 0));
             }
         }
+        if self.bfs.is_empty() {
+            return;
+        }
+        self.edges.build(b, w.joints);
         let mut k = 0;
         while let Some(&(s, _)) = self.bfs.get(k) {
             k += 1;
             let h = b.handle[s as usize];
-            for inst in w.joints.insts.iter().flatten().filter(|i| i.in_world) {
+            for inst in self.edges.on(s).iter().filter_map(|&i| w.joints.insts[i as usize].as_ref()) {
                 let other = match (inst.a.body, inst.b.body) {
                     (Some(x), Some(y)) if x == h => y,
                     (Some(x), Some(y)) if y == h => x,
@@ -626,6 +680,7 @@ impl SleepStage {
         self.to4.clear();
         self.to5.clear();
         self.wake.clear();
+        self.edges.build(b, w.joints);
         for s in 0..b.len() as u32 {
             if !dynamic(b, s) {
                 continue;
@@ -640,7 +695,7 @@ impl SleepStage {
             if b.persist[pidx(b, s as usize)].requests[3] != 0 {
                 continue;
             }
-            match neighbour_test(b, w, s) {
+            match neighbour_test(b, w, &self.edges, s) {
                 4 => self.to4.push(s),
                 5 => self.to5.push(s),
                 _ => {}
@@ -664,7 +719,7 @@ impl SleepStage {
                 if x > WAKE_NC * c2 || (x > c2 && active_contact(b, w, s)) {
                     self.wake.push(s);
                 } else {
-                    match neighbour_test(b, w, s) {
+                    match neighbour_test(b, w, &self.edges, s) {
                         3 => self.wake.push(s),
                         5 => self.to5.push(s),
                         _ => {}
@@ -723,7 +778,7 @@ fn active_contact(b: &BodySet, w: &World, s: u32) -> bool {
 
 /// Studio(C, a) → 3 / 4 / 5 (SLEEP §2.1). Edges: the broad-phase contact pairs of
 /// the assembly's parts (Contact objects) and its constraint connectors.
-fn neighbour_test(b: &BodySet, w: &World, s: u32) -> u8 {
+fn neighbour_test(b: &BodySet, w: &World, edges: &Edges, s: u32) -> u8 {
     let d2 = DIVIDER * DIVIDER;
     let quiet_self = {
         let h = &st(b, s as usize).hist;
@@ -794,12 +849,9 @@ fn neighbour_test(b: &BodySet, w: &World, s: u32) -> u8 {
         })
     };
     let sl = |h: Option<rapier3d::prelude::RigidBodyHandle>| h.map(|h| b.slot(h)).unwrap_or(NONE);
-    for inst in j.insts.iter().flatten() {
-        if !inst.in_world {
-            continue;
-        }
+    for inst in edges.on(s).iter().filter_map(|&i| j.insts[i as usize].as_ref()) {
         let (sa, sb) = (sl(inst.a.body), sl(inst.b.body));
-        if (sa != s && sb != s) || sa == sb {
+        if sa == sb {
             continue;
         }
         let o = if sa == s { sb } else { sa };
@@ -1005,6 +1057,8 @@ mod tests {
 
         let contacts = super::super::contact::ContactStore::default();
         let joints = super::super::joints::JointList::default();
+        let mut edges = Edges::default();
+        edges.build(&b, &joints);
         let w = World {
             contacts: &contacts,
             joints: &joints,
@@ -1012,7 +1066,7 @@ mod tests {
             colliders: &pw.colliders,
             np: &pw.narrow_phase,
         };
-        assert_eq!(neighbour_test(&b, &w, sa), ASLEEP_OUT, "AABB overlap without active contact must not block sleep");
+        assert_eq!(neighbour_test(&b, &w, &edges, sa), ASLEEP_OUT, "AABB overlap without active contact must not block sleep");
 
         // Now move B to actually touch A (distance 1.5 < 2.0): solid contact MUST block sleep.
         pw.bodies.get_mut(body_b).unwrap().set_translation(Vector::new(1.5, 0.0, 0.0), true);
@@ -1024,7 +1078,7 @@ mod tests {
             colliders: &pw.colliders,
             np: &pw.narrow_phase,
         };
-        assert_eq!(neighbour_test(&b, &w, sa), AWAKE, "real active contact with moving neighbour must block sleep");
+        assert_eq!(neighbour_test(&b, &w, &edges, sa), AWAKE, "real active contact with moving neighbour must block sleep");
 
         // Make A a sensor (CanCollide = false): overlapping sensor must NOT block sleep.
         pw.colliders.get_mut(col_a).unwrap().set_sensor(true);
@@ -1036,6 +1090,18 @@ mod tests {
             colliders: &pw.colliders,
             np: &pw.narrow_phase,
         };
-        assert_eq!(neighbour_test(&b, &w, sa), ASLEEP_OUT, "sensor overlap must not block sleep");
+        assert_eq!(neighbour_test(&b, &w, &edges, sa), ASLEEP_OUT, "sensor overlap must not block sleep");
+    }
+
+    /// A body's joints in the list's order (the first that keeps it awake decides), each once.
+    #[test]
+    fn a_bodys_edges_are_its_joints_in_the_lists_order() {
+        let mut e = Edges::default();
+        for _ in 0..2 {
+            e.of_slots(4, [[0, 1], [NONE; 2], [2, 1], [1, NONE], [1, 1], [NONE, 0]].into_iter());
+            assert_eq!([0, 1, 2, 3].map(|b| e.on(b)), [&[0, 5][..], &[0, 2, 3, 4], &[2], &[]]);
+        }
+        e.of_slots(1, [].into_iter());
+        assert!(e.on(0).is_empty());
     }
 }
