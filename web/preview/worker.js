@@ -212,8 +212,7 @@ function playerWorker(simulationScript) {
     turned = [0, 0];
     return delta;
   };
-  let pads = [];
-  Object.defineProperty(navigator, 'getGamepads', {value: () => pads});
+  const pads = gamepadStates();
   self.addEventListener('unhandledrejection', () => post({type: 'crash'}));
 
   let bridge;
@@ -278,7 +277,7 @@ function playerWorker(simulationScript) {
     turn({x, y}) { turned = [turned[0] + x, turned[1] + y]; },
     unlocked() { turned = [0, 0]; },
     audio(data) { if (bridge) bridge.audio(data); else audio.update(data.report); },
-    gamepads(data) { pads = data.list; bridge.gamepads(data); },
+    gamepads(data) { pads(data.list); bridge.gamepads(data); },
     visible(data) {
       visible = data.on;
       bridge.visible(data);
@@ -595,6 +594,20 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
   return actions;
 }
 
+// Answers navigator.getGamepads() from what the page sends. The player asks until
+// nothing is new, so every state waits its turn: a button pressed and let go between
+// two frames is heard. Of states with the same buttons down only the last is kept.
+function gamepadStates() {
+  const waiting = [];
+  let now = [];
+  const down = list => list.map(pad => pad?.buttons.map(button => Number(button.pressed)).join('')).join();
+  Object.defineProperty(navigator, 'getGamepads', {value: () => now = waiting.shift() ?? now});
+  return list => {
+    if (waiting.length && down(waiting.at(-1)) === down(list)) waiting.pop();
+    waiting.push(list);
+  };
+}
+
 // Lives in a separate Wasm instance. No canvas or requestAnimationFrame. The
 // timer services only the server deadline. `host` is what the bridge posts to:
 // the worker itself, or a port from the page to one of a crew.
@@ -606,8 +619,7 @@ function simulationWorker(host) {
   const audio = relayedAudio(postMessage);
   self.__rswAudio = audio;
   self.__rswHaptics = (pad, levels) => postMessage({type: 'haptics', pad, levels});
-  let pads = [];
-  Object.defineProperty(navigator, 'getGamepads', {value: () => pads});
+  const pads = gamepadStates();
   let simulation, pulse, timer, epoch, visible = true, playing = false;
   const wake = new MessageChannel();
   wake.port1.onmessage = () => { if (visible && playing) step(); };
@@ -678,7 +690,7 @@ function simulationWorker(host) {
       case 'quality': simulation.quality(data.level); break;
       case 'addAssets': simulation.assets(data.count, new Uint8Array(data.bytes)); break;
       case 'audio': audio.update(data.report); break;
-      case 'gamepads': pads = data.list; break;
+      case 'gamepads': pads(data.list); break;
       case 'visible':
         visible = data.on;
         if (visible && playing) simulation.resume();
