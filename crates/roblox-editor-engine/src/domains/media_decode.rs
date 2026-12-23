@@ -1,4 +1,5 @@
 use super::*;
+use roblox_editor_core::character_audio::recorded_sound;
 
 pub(super) enum Got {
     Ready(Arc<Pcm>),
@@ -194,9 +195,8 @@ pub(super) fn start_load(id: &str, eager: bool) -> Got {
         if id.starts_with("rbxasset://sounds/") && roblox_editor_core::studio_vfs::ensure_sounds_loading() {
             return Got::Pending(Load::Vfs(eager));
         }
-        if let Some(pcm) = builtin_sound_pcm(id) {
-            pcm_store(id, pcm.clone());
-            return Got::Ready(pcm);
+        if let Some(b) = recorded_sound(id) {
+            return decode(id, b, eager);
         }
         return Got::Failed(format!("{id}: not in loaded web Studio bundle"));
     }
@@ -208,36 +208,10 @@ pub(super) fn start_load(id: &str, eager: bool) -> Got {
             }
         }
     }
-    if let Some(pcm) = builtin_sound_pcm(id) {
-        pcm_store(id, pcm.clone());
-        return Got::Ready(pcm);
+    if let Some(b) = recorded_sound(id) {
+        return decode(id, b, eager);
     }
     Got::Failed("Invalid Asset identifier or not found".into())
-}
-
-/// Exact Roblox builtin `rbxasset://sounds/*` fallback lengths when Studio's
-/// content sound files are absent on disk (adapted from roblox-engine-emulator).
-fn builtin_sound_pcm(id: &str) -> Option<Arc<Pcm>> {
-    const BUILTINS: &[(&str, u32, usize)] = &[
-        ("rbxasset://sounds/action_footsteps_plastic.mp3", 44100, 109440),
-        ("rbxasset://sounds/uuhhh.mp3", 44100, 14654),
-        ("rbxasset://sounds/action_get_up.mp3", 44100, 25344),
-        ("rbxasset://sounds/action_swim.mp3", 44100, 215424),
-        ("rbxasset://sounds/action_jump.mp3", 44100, 14976),
-        ("rbxasset://sounds/action_jump_land.mp3", 44100, 11520),
-        ("rbxasset://sounds/impact_water.mp3", 44100, 104832),
-        ("rbxasset://sounds/action_falling.ogg", 100, 1000),
-    ];
-    let t = id.trim();
-    BUILTINS
-        .iter()
-        .find(|(uri, _, _)| uri.eq_ignore_ascii_case(t))
-        .map(|&(_, rate, samples)| {
-            Arc::new(Pcm {
-                rate,
-                chans: vec![vec![0.0; samples]],
-            })
-        })
 }
 
 fn poll_fetch(id: &str, asset: u64, eager: bool) -> Got {
@@ -280,6 +254,8 @@ pub(super) fn poll_load(id: &str, l: Load) -> Got {
                 decode(id, b, eager)
             } else if roblox_editor_core::studio_vfs::awaiting_bundle() {
                 Got::Pending(Load::Vfs(eager))
+            } else if let Some(b) = recorded_sound(id) {
+                decode(id, b, eager)
             } else {
                 Got::Failed(format!("{id}: not in loaded web Studio bundle"))
             }
@@ -340,15 +316,20 @@ pub(super) fn start_sound_len(id: &str, eager: bool) -> GotLen {
         if id.starts_with("rbxasset://sounds/") && roblox_editor_core::studio_vfs::ensure_sounds_loading() {
             return GotLen::Pending(SoundLoad::Vfs(eager));
         }
+        if let Some(b) = recorded_sound(id) {
+            return probe_len(id, b, eager);
+        }
         return GotLen::Failed;
     }
     if let Some(path) = roblox_editor_core::assets::resolve(id, None) {
-        return match std::fs::read(&path) {
-            Ok(b) => probe_len(id, Arc::new(b), eager),
-            Err(_) => GotLen::Failed,
-        };
+        if let Ok(b) = std::fs::read(&path) {
+            return probe_len(id, Arc::new(b), eager);
+        }
     }
-    GotLen::Failed
+    match recorded_sound(id) {
+        Some(b) => probe_len(id, b, eager),
+        None => GotLen::Failed,
+    }
 }
 
 fn poll_sound_fetch(id: &str, asset: u64, eager: bool) -> GotLen {
@@ -384,6 +365,8 @@ pub(super) fn poll_sound_len(id: &str, l: SoundLoad) -> GotLen {
                 probe_len(id, b, eager)
             } else if roblox_editor_core::studio_vfs::awaiting_bundle() {
                 GotLen::Pending(SoundLoad::Vfs(eager))
+            } else if let Some(b) = recorded_sound(id) {
+                probe_len(id, b, eager)
             } else {
                 GotLen::Failed
             }
@@ -396,11 +379,24 @@ mod character_sound_tests {
     use super::*;
     use sha2::{Digest, Sha256};
 
+    /// Studio's movement sounds: name, sample rate, samples (measured in its content).
+    const BUILT_IN: [(&str, u32, usize); 8] = [
+        ("action_footsteps_plastic.mp3", 44100, 109440),
+        ("uuhhh.mp3", 44100, 14654),
+        ("action_get_up.mp3", 44100, 25344),
+        ("action_swim.mp3", 44100, 215424),
+        ("action_jump.mp3", 44100, 14976),
+        ("action_jump_land.mp3", 44100, 11520),
+        ("impact_water.mp3", 44100, 104832),
+        ("action_falling.ogg", 44100, 441000),
+    ];
+
     /// The movement sounds are licensed recordings, never generated tones: each
-    /// shipped file is listed with its source page and checksum, and decodes to
-    /// the length the built-in sound has.
+    /// shipped file is listed with its source pages and checksum, is no thin
+    /// low-rate copy, does not clip, and lasts one to five times the built-in
+    /// sound, so that a loop holds many different steps.
     #[test]
-    fn character_sounds_are_listed_recordings_of_the_right_length() {
+    fn character_sounds_are_listed_recordings() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/sounds");
         let list = std::fs::read_to_string(dir.join("files.tsv")).unwrap();
         let mut listed = Vec::new();
@@ -408,13 +404,17 @@ mod character_sound_tests {
             let c: Vec<&str> = row.split('\t').collect();
             let [file, uri, source, author, licence, edits, sum] = c[..] else { panic!("bad row: {row}") };
             assert_eq!(licence, "CC0-1.0", "{file}");
-            assert!(source.starts_with("https://") && !author.is_empty() && !edits.is_empty(), "{file}");
+            assert!(source.split(' ').all(|s| s.starts_with("https://")) && !edits.is_empty(), "{file}");
+            assert_eq!(source.split(' ').count(), author.split(", ").count(), "{file}");
             let bytes = std::fs::read(dir.join(file)).unwrap();
             assert_eq!(format!("{:x}", Sha256::digest(&bytes)), sum, "{file} is not the listed file");
+            assert_eq!(*recorded_sound(uri).unwrap(), bytes, "{uri} plays another file");
             let pcm = crate::audio::decode_pcm(&Arc::new(bytes)).unwrap();
-            let built_in = builtin_sound_pcm(uri).unwrap_or_else(|| panic!("{uri} is no built-in sound"));
-            let seconds = |p: &Pcm| p.chans[0].len() as f64 / p.rate as f64;
-            assert!((seconds(&pcm) - seconds(&built_in)).abs() < 1e-4, "{file} {}", seconds(&pcm));
+            assert!(pcm.rate >= 44100, "{file}");
+            assert!(pcm.chans[0].iter().all(|v| v.abs() < 0.9), "{file} is close to clipping");
+            let (_, rate, samples) = BUILT_IN.iter().find(|b| uri.ends_with(b.0)).unwrap();
+            let times = pcm.chans[0].len() as f64 / pcm.rate as f64 / (*samples as f64 / *rate as f64);
+            assert!((times - times.round()).abs() < 1e-4 && (1.0..5.5).contains(&times), "{file} {times}");
             listed.push(file.to_owned());
         }
         let mut shipped: Vec<String> = std::fs::read_dir(&dir)
@@ -425,6 +425,28 @@ mod character_sound_tests {
         shipped.sort();
         listed.sort();
         assert_eq!(shipped, listed);
-        assert_eq!(listed.len(), 8);
+        assert_eq!(listed.len(), BUILT_IN.len());
+    }
+
+    /// RbxCharacterSounds loops the fall from 2 to 9 s, a bare Sound from end to
+    /// start: neither jump may be larger than the wind's own steps, or it clicks.
+    #[test]
+    fn loops_have_no_click() {
+        for (name, regions) in [
+            ("action_falling.ogg", &[(2.0, 9.0), (0.0, 10.0)][..]),
+            ("action_swim.mp3", &[(0.0, f64::MAX)]),
+            ("action_footsteps_plastic.mp3", &[(0.0, f64::MAX)]),
+        ] {
+            let pcm = crate::audio::decode_pcm(&recorded_sound(&format!("rbxasset://sounds/{name}")).unwrap()).unwrap();
+            let x = &pcm.chans[0];
+            let mut steps: Vec<f32> = x.windows(2).map(|w| (w[1] - w[0]).abs()).collect();
+            steps.sort_by(f32::total_cmp);
+            let usual = steps[steps.len() * 99 / 100];
+            for (from, to) in regions {
+                let end = ((to * pcm.rate as f64) as usize).min(x.len());
+                let jump = (x[(from * pcm.rate as f64) as usize] - x[end - 1]).abs();
+                assert!(jump <= usual, "{name} {from}: {jump} > {usual}");
+            }
+        }
     }
 }

@@ -41,7 +41,7 @@ pub mod load_trace;
 pub mod log;
 pub mod studio_content;
 pub mod studio_vfs;
-mod character_audio;
+pub mod character_audio;
 mod control_pictures;
 pub mod old_names;
 pub mod paths;

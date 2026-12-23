@@ -1,9 +1,9 @@
-//! The character's movement sounds for isolated players without Studio audio.
-//! RbxCharacterSounds owns playback, including pitch, volume, loops and transitions.
-//! Every file is a real recording under CC0; `assets/sounds/files.tsv` names its
-//! source. No Roblox recording is embedded, and nothing here is synthesized: a
-//! sound without a good recording stays silent instead. The lengths are those of
-//! the built-in sounds in roblox-editor-engine/src/domains/media_decode.rs.
+//! The character's movement sounds where Studio's own audio is not at hand: always
+//! in an isolated player (website, Nexa's VM), elsewhere when Studio's content is
+//! missing. RbxCharacterSounds owns playback, including pitch, volume, loops and
+//! transitions. Every file is a real recording under CC0, cut by
+//! scripts/character-sounds.py; `assets/sounds/files.tsv` names its sources. No
+//! Roblox recording is embedded, and nothing here is synthesized.
 use std::sync::{Arc, OnceLock};
 
 struct Sound {
@@ -23,7 +23,7 @@ macro_rules! sound {
 }
 
 // Exact content identifiers from the Studio PlayerScripts character sound table.
-static SOUNDS: [Sound; 8] = [
+static SOUNDS: [Sound; 11] = [
     sound!("action_footsteps_plastic.mp3", "footsteps.flac"),
     sound!("action_jump.mp3", "jump.flac"),
     sound!("action_jump_land.mp3", "land.flac"),
@@ -32,14 +32,27 @@ static SOUNDS: [Sound; 8] = [
     sound!("action_swim.mp3", "swim.flac"),
     sound!("impact_water.mp3", "splash.flac"),
     sound!("uuhhh.mp3", "death.flac"),
+    // The death sound's other names in Studio's content, and the one in old places.
+    sound!("uuhhh.wav", "death.flac"),
+    sound!("oof.ogg", "death.flac"),
+    sound!("ouch.ogg", "death.flac"),
 ];
 
+fn find(uri: &str) -> Option<&'static Sound> {
+    SOUNDS.iter().find(|s| uri.trim().eq_ignore_ascii_case(s.uri))
+}
+
+/// The recording for a built-in movement sound, whatever Studio has on disk.
+pub fn recorded_sound(uri: &str) -> Option<Arc<Vec<u8>>> {
+    let sound = find(uri)?;
+    Some(sound.bytes.get_or_init(|| Arc::new(sound.file.to_vec())).clone())
+}
+
 pub(super) fn offline_sound(uri: &str) -> Option<Arc<Vec<u8>>> {
-    let sound = SOUNDS.iter().find(|s| uri.eq_ignore_ascii_case(s.uri))?;
     // Let native Studio content and its legacy aliases resolve as usual.
     #[cfg(not(target_arch = "wasm32"))]
-    if crate::assets::resolve(sound.uri, None).is_some_and(|p| p.is_file()) {
+    if crate::assets::resolve(find(uri)?.uri, None).is_some_and(|p| p.is_file()) {
         return None;
     }
-    Some(sound.bytes.get_or_init(|| Arc::new(sound.file.to_vec())).clone())
+    recorded_sound(uri)
 }

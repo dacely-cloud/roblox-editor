@@ -296,12 +296,27 @@ and controls state transitions. Both offline players resolve its eight
 [local asset IDs](https://create.roblox.com/docs/projects/assets) through
 the usual [Sound](https://create.roblox.com/docs/reference/engine/classes/Sound)
 path. Running and climbing share the same loop. Bundled files and native
-Studio content take priority. Otherwise the player uses its own files in
-`assets/sounds`: real recordings under CC0, listed with source and checksum in
-[files.tsv](../assets/sounds/files.tsv). They have the length of the Studio
-sounds, but sound different. The player includes no copies of Studio's
-recordings and needs no CDN access. Do not add a generated tone here: a sound
-without a good recording stays silent.
+Studio content take priority. Otherwise every player, the editor included, uses
+the files in `assets/sounds`: real recordings under CC0, listed with sources and
+checksum in [files.tsv](../assets/sounds/files.tsv). The player includes no copies
+of Studio's recordings and needs no CDN access. Do not add a generated tone here.
+
+`scripts/character-sounds.py` cuts the files, 44.1 kHz FLAC, which every browser
+decodes. What its numbers are based on:
+
+- The script plays the steps at 1.85 times the speed and the strokes at 1.6, so
+  both are stored slower (1.5 and 1.35 times) and sound close to the recording.
+- The step loop holds 26 different steps in five times the built-in length:
+  3.88 a second, the pace of the default R15 run at `WalkSpeed` 16 (3.87). Roblox
+  has one step loop for every material, and so have we.
+- `TimeLength` of the steps is five times Studio's, of the strokes and the
+  landing twice, of the death sound three times. The others are as long.
+- The script loops the fall from 2 to 9 s, so the wind runs on from 9 s at 2 s.
+- Levels, as the loudest 400 ms at the script's speed, in LUFS (Studio's own
+  file in brackets): steps -36.7 (-38.7), jump -35 (-39), landing -29 (-35),
+  get-up -36 (-44), fall -40 (-44), strokes -33 (-37), splash -17 (-14), death
+  -23 (-11). None peaks above -4 dBFS.
+
 The browser plays the files through Web Audio. After a user gesture enables
 playback, Luau can read [PlaybackLoudness](https://create.roblox.com/docs/reference/engine/classes/Sound#PlaybackLoudness)
 from the samples, which the browser decodes from any of these formats.
