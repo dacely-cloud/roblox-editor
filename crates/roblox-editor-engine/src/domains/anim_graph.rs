@@ -132,6 +132,28 @@ struct ClipClock {
     looped: bool,
 }
 
+impl ClipClock {
+    fn root_move(&self, vals: &anim_nodes::Vals, length: f32) -> RootMove {
+        let (from, to) = (self.previous as f64, self.time as f64);
+        let backward = self.reversed ^ self.returning;
+        // Against its direction a looping clip only moves by starting anew.
+        let anew = vals.play_mode == 0 && if backward { to > from } else { to < from };
+        let (start, end) = vals.range(length);
+        let (start, end) = (start as f64, end as f64);
+        let wrap = anew.then_some(if backward { (start, end) } else { (end, start) });
+        RootMove { from, to, wrap }
+    }
+}
+
+/// The stretch of a clip that one update played. `wrap` holds the time where
+/// it left the clip and the time where it came in again.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct RootMove {
+    pub from: f64,
+    pub to: f64,
+    pub wrap: Option<(f64, f64)>,
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct GraphClock(Box<[NodeState]>);
 
@@ -401,21 +423,6 @@ impl GraphPlayback {
         self.samples = samples;
     }
 
-    /// The clip that stands for the graph's root motion: the base of a layered
-    /// node, the active input of a switch, the heaviest input of a blend.
-    pub fn primary(&self) -> Option<(&Rc<Seq>, f64, f64)> {
-        let mut index = 0;
-        loop {
-            let node = &self.nodes[index];
-            if let Kind::Clip(clip) = node.kind {
-                let clock = &self.states[index].clock;
-                let source = self.clips[clip].source.as_ref()?;
-                return Some((source, clock.previous as f64, clock.time as f64));
-            }
-            index = self.leading(index)?;
-        }
-    }
-
     /// The child that decides duration, elapsed time and the finished state.
     fn leading(&self, index: usize) -> Option<usize> {
         let node = &self.nodes[index];
@@ -537,15 +544,30 @@ impl GraphPlayback {
         mut push: impl FnMut(&Rc<Seq>, f64, Option<Composition>),
     ) {
         for sample in &self.samples {
-            let playing = sample.clip.and_then(|node| {
-                let Kind::Clip(clip) = self.nodes[node].kind else { return None };
-                Some((self.clips[clip].source.as_ref()?, self.states[node].clock.time as f64))
-            });
             // A missing clip or an operator has no channels of its own.
             // Reuse the enclosing graph's empty channel maps.
-            let (seq, time) = playing.unwrap_or((empty, 0.0));
+            let (seq, time) = self.visible(sample).map_or((empty, 0.0), |(seq, node)| {
+                (seq, self.states[node].clock.time as f64)
+            });
             push(seq, time, sample.op.clone());
         }
+    }
+
+    /// The way that each visible clip went in the last update, in the order
+    /// of `samples`.
+    pub fn moves(&self, mut push: impl FnMut(Option<(&Rc<Seq>, RootMove)>, Option<Composition>)) {
+        for sample in &self.samples {
+            let step = self.visible(sample).map(|(seq, node)| {
+                (seq, self.states[node].clock.root_move(&self.nodes[node].vals, seq.length as f32))
+            });
+            push(step, sample.op.clone());
+        }
+    }
+
+    fn visible(&self, sample: &Sample) -> Option<(&Rc<Seq>, usize)> {
+        let node = sample.clip?;
+        let Kind::Clip(clip) = self.nodes[node].kind else { return None };
+        Some((self.clips[clip].source.as_ref()?, node))
     }
 
     fn set_parameter(&mut self, name: &str, value: &Value) {
@@ -950,8 +972,15 @@ impl GraphPlayback {
                 total += weight;
             }
         }
-        // An input that just became the heaviest takes over the phase.
-        dirty |= self.align(index, lead, self.states[index].phase, dt);
+        // An input that just joined, or became the heaviest, takes over the
+        // phase first, so that catching up is no movement of the clip.
+        for i in 0..self.nodes[index].weights.len() {
+            let input = self.nodes[index].weights[i].0 as usize;
+            let phase = self.states[index].phase;
+            if self.gap(index, input, phase) > 1e-4 {
+                dirty |= self.align(index, input, phase, dt);
+            }
+        }
         let own = self.child_timing(index, lead).duration;
         let rate = if sum > 0.0 && own > 0.0 { own * total / sum } else { 1.0 };
         dirty |= self.step_input(index, lead, dt * rate, markers, heard);
@@ -968,21 +997,22 @@ impl GraphPlayback {
         dirty
     }
 
+    /// The part of a cycle that an input lacks to a phase.
+    fn gap(&self, index: usize, input: usize, phase: f32) -> f32 {
+        let timing = self.child_timing(index, input);
+        if timing.duration <= 0.0 {
+            return 0.0;
+        }
+        let gap = phase - timing.elapsed / timing.duration;
+        let gap = if gap < 0.0 { gap + 1.0 } else { gap };
+        // Rounding must not turn a tiny lead into a whole cycle.
+        if gap > 1.0 - 1e-4 && phase < 1.0 { 0.0 } else { gap }
+    }
+
     /// Moves an input silently to a phase of its cycle, in the direction of `dt`.
     fn align(&mut self, index: usize, input: usize, phase: f32, dt: f32) -> bool {
-        let timing = self.child_timing(index, input);
-        let mut gap = 0.0;
-        if timing.duration > 0.0 {
-            gap = phase - timing.elapsed / timing.duration;
-            if gap < 0.0 {
-                gap += 1.0;
-            }
-            // Rounding must not turn a tiny lead into a whole cycle.
-            if gap > 1.0 - 1e-4 && phase < 1.0 {
-                gap = 0.0;
-            }
-        }
-        self.step_input(index, input, (gap * timing.duration).copysign(dt), &mut None, 0.0)
+        let gap = self.gap(index, input, phase) * self.child_timing(index, input).duration;
+        self.step_input(index, input, gap.copysign(dt), &mut None, 0.0)
     }
 
     fn emit(&self, index: usize, out: &mut Vec<Sample>) {
@@ -1096,12 +1126,7 @@ impl GraphPlayback {
             clock.elapsed = clock.duration - clock.elapsed;
         }
         clock.reversed = reversed;
-        let (start, end) = if vals.trim {
-            let end = vals.trim_end.min(clip.length as f32).max(0.0);
-            (vals.trim_start.clamp(0.0, end), end)
-        } else {
-            (0.0, clip.length as f32)
-        };
+        let (start, end) = vals.range(clip.length as f32);
         let duration = end - start;
         clock.duration = duration;
         if duration <= 0.0 {

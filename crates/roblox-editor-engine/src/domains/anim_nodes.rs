@@ -119,6 +119,17 @@ pub(super) struct Vals {
     y: f32,
 }
 
+impl Vals {
+    /// The part of a clip of this length that its trim lets through.
+    pub fn range(&self, length: f32) -> (f32, f32) {
+        if !self.trim {
+            return (0.0, length);
+        }
+        let end = self.trim_end.min(length).max(0.0);
+        (self.trim_start.clamp(0.0, end), end)
+    }
+}
+
 /// Properties of one input, read from the attributes of its ObjectValue.
 #[derive(Clone, Debug)]
 pub(super) struct SlotVals {

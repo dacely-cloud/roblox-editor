@@ -116,8 +116,8 @@ follow parameters or the server's state on other clients. Numbers that Roblox
 leaves open are marked as estimates in MECHANICS.md. Open until Studio is
 compared: how a saved Trigger parameter is stored, where a state machine's
 transitions sit in an asset of the graph editor, InertialBlend and DeadBlend,
-the canvas positions of nodes, and root motion of a blend, which follows its
-heaviest input. [Retargeting](../checks/retargeting/robust.md)
+the canvas positions of nodes, and root motion, which we blend like the pose.
+[Retargeting](../checks/retargeting/robust.md)
 handles described joints and merges selected source rotations. The
 separate limb IK pass and precise per-channel weights are still open.
 The [legacy blending option](../checks/parity/animation-blending.md) has

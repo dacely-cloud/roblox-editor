@@ -616,3 +616,82 @@ end
 "#,
     );
 }
+
+/// A clip that carries its root `studs` to the front in one cycle.
+const TRAVEL: &str = r#"
+local function travel(studs, seconds)
+    local seq = Instance.new("KeyframeSequence")
+    seq.Loop = true
+    for i = 0, 1 do
+        local k = Instance.new("Keyframe", seq)
+        k.Time = i * (seconds or 1)
+        local p = Instance.new("Pose", k)
+        p.Name, p.CFrame = "HumanoidRootPart", CFrame.new(0, 0, -studs * i)
+    end
+    return provider:RegisterAnimationClip(seq)
+end
+local function moves(dt, z, weight)
+    animator:StepAnimations(dt)
+    near(-animator.RootMotion.Position.Z, z)
+    near(animator.RootMotionWeight, weight or 1)
+end
+"#;
+
+#[test]
+fn a_blend_moves_the_root_by_its_weights_and_across_the_loop() {
+    nodes(&format!(
+        "{TRAVEL}{}",
+        r#"
+graph:SetAttribute("Speed", 0.25)
+local n = set(node(kind.Blend1DNode), {Position = "param::Speed"})
+pin(n, "Walk", node(kind.ClipNode, travel(4)), {Position = 0})
+pin(n, "Run", node(kind.ClipNode, travel(12)), {Position = 1})
+local t = load()
+t:Play(0)
+for _ = 1, 9 do moves(0.125, 0.125 * 6) end -- also in the update that starts anew
+t:SetParameter("Speed", 1)
+moves(0.125, 0.125 * 12)
+t:AdjustSpeed(0)
+moves(0.125, 0)
+t:AdjustSpeed(-1)
+moves(0.125, -0.125 * 12)
+"#
+    ));
+}
+
+#[test]
+fn catching_up_with_a_blend_does_not_move_the_root() {
+    nodes(&format!(
+        "{TRAVEL}{}",
+        r#"
+graph:SetAttribute("Speed", 0)
+local n = set(node(kind.Blend1DNode), {Position = "param::Speed"})
+pin(n, "Walk", node(kind.ClipNode, travel(4)), {Position = 0})
+pin(n, "Run", node(kind.ClipNode, travel(12)), {Position = 1})
+local t = load()
+t:Play(0)
+for _ = 1, 4 do moves(0.125, 0.5) end
+-- The run was silent for half a cycle and joins in the middle of its own.
+t:SetParameter("Speed", 0.5)
+moves(0.125, 1)
+"#
+    ));
+}
+
+#[test]
+fn trims_layers_and_masks_shape_the_way_of_the_root() {
+    nodes(&format!(
+        "{TRAVEL}{}",
+        r#"
+local walk = node(kind.ClipNode, travel(8))
+set(walk, {Trim = true, TrimStart = 0.25, TrimEnd = 0.75})
+local wave = clip(8) -- has no root of its own
+local n = set(node(kind.OverNode), {})
+pin(n, "Base", walk)
+pin(n, "Over", wave)
+local t = load()
+t:Play(0)
+for _ = 1, 9 do moves(0.125, 1) end
+"#
+    ));
+}
