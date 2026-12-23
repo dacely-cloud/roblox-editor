@@ -834,7 +834,7 @@ pub(super) struct ClientSlot {
     wheel_processed: bool,
     mouse_behavior: u32,
     mouse_icon: bool,
-    cursor_image: Option<String>,
+    cursor_image: Option<roblox_editor_engine::mouse_lock::CursorImage>,
     camera_relative: bool,
     camera_scriptable: bool,
     vehicle_keys: Option<(Ref, f32, f32)>,
@@ -896,7 +896,7 @@ pub struct ClientWindowState {
     pub phys: crate::keys::PhysicalKeys,
     pub mouse_behavior: u32,
     pub mouse_icon: bool,
-    pub cursor_image: Option<String>,
+    pub cursor_image: Option<roblox_editor_engine::mouse_lock::CursorImage>,
     pub clickable: bool,
     pub kicked: Option<String>,
     pub core_scripts_active: bool,
@@ -1174,7 +1174,7 @@ pub struct PlaySession {
     pub camera_scriptable: bool,
     /// The game's cursor image: UserInputService.MouseIcon, else the
     /// PlayerMouse's Icon (None = the system arrow).
-    pub cursor_image: Option<String>,
+    pub cursor_image: Option<roblox_editor_engine::mouse_lock::CursorImage>,
     /// UserGameSettings.RotationType is CameraRelative (shift-lock, first person).
     pub camera_relative: bool,
     /// The other Humanoids in Workspace (NPCs), driven like the player's
@@ -7102,6 +7102,7 @@ impl Game {
     /// After the client's scripts ran: UserInputService.MouseBehavior /
     /// MouseIconEnabled (the view grabs the cursor) and UserGameSettings.RotationType.
     fn read_client_input_state(&mut self) {
+        use roblox_editor_engine::mouse_lock;
         let Some(s) = self.play.as_mut() else { return };
         if let Some(cd) = s.other_doc.as_ref() {
             s.camera_scriptable = cd
@@ -7141,10 +7142,15 @@ impl Game {
                 .and_then(|c| c.world.as_ref())
                 .map(|w| (w.input.mouse, w.input.tool_mouse))
                 .unwrap_or((None, None));
-            s.cursor_image = s.game.detector_icon.clone()
+            let uri = s.game.detector_icon.clone()
                 .or(uis_icon)
                 .or_else(|| tool_mouse.and_then(|m| content(m, "Icon")))
                 .or_else(|| mouse.and_then(|m| content(m, "Icon")));
+            let centred = s.game.pad_pointer;
+            let dot = if s.game.clickable { mouse_lock::PAD_DOT_OVER } else { mouse_lock::PAD_DOT };
+            s.cursor_image = uri
+                .or_else(|| centred.then(|| dot.to_string()))
+                .map(|uri| mouse_lock::CursorImage { uri, centred });
         }
         if let Some(c) = s.client.as_ref() {
             let rot: Option<String> = c
@@ -7754,12 +7760,12 @@ impl Game {
             }
             self.phys = phys;
             self.swap_client(idx);
-            let pointer = events.pointer.map(|pointer| self.resolve_play_pointer(pointer));
+            let pointer = events.pointer.map(|pointer| self.pointer_hits(pointer));
             let ray_clicks = events
                 .ray_clicks
                 .into_iter()
                 .filter_map(|(pointer, button)| {
-                    self.resolve_play_pointer(pointer)
+                    self.pointer_hits(pointer)
                         .click
                         .map(|(r, at)| (r, at, button))
                 })
@@ -11592,6 +11598,132 @@ mod client_start_order_tests {
             game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
             ctx.end_pass().textures_delta.clear();
         }
+    }
+
+    /// A press or release of a key of Gamepad1.
+    fn pad_key(game: &mut Game, key: &'static str, down: bool) {
+        let input = crate::gamepad::Input {
+            slot: 0,
+            state: if down { "Begin" } else { "End" },
+            key,
+            position: glam::Vec3::new(0.0, 0.0, if down { 1.0 } else { 0.0 }),
+            delta: glam::Vec2::ZERO,
+        };
+        game.play.as_mut().unwrap().pad_inputs.push(input);
+        ptick(game, 3);
+    }
+
+    /// BindActivate's key on the dot in the middle of the view clicks a
+    /// ClickDetector, drags a DragDetector and activates a Tool, as the mouse
+    /// does; a key a bound action took does none of it, and the mouse takes
+    /// the pointer back as it moves (creator docs: ClickDetector,
+    /// ContextActionService.BindActivate, input/gamepad).
+    #[test]
+    fn the_centre_dot_of_a_gamepad_clicks_drags_and_activates() {
+        let mut game = pad_game(None);
+        let run = |game: &mut Game, side: Side, code: &str| {
+            if let Some(e) = game.run_luau(side, code) {
+                panic!("{e}");
+            }
+        };
+        run(&mut game, Side::Server, r#"
+            _G.seen = {}
+            local function part(name, x)
+                local p = Instance.new("Part")
+                p.Name, p.Anchored, p.Size, p.Position = name, true, Vector3.new(4, 4, 4), Vector3.new(x, 40, -20)
+                p.Parent = workspace
+                return p
+            end
+            local plr = game.Players:GetPlayers()[1]
+            plr.Character:PivotTo(CFrame.new(0, 40, -10))
+            plr.Character.HumanoidRootPart.Anchored = true
+            local function hear(o, name, ev) o[ev]:Connect(function(who) table.insert(_G.seen, name .. ev .. (if who == plr then "" else "?")) end) end
+            local c = Instance.new("ClickDetector", part("Click", 0))
+            for _, e in { "MouseHoverEnter", "MouseHoverLeave", "MouseClick" } do hear(c, "", e) end
+            local d = Instance.new("DragDetector", part("Drag", 12))
+            d.DragStyle = Enum.DragDetectorDragStyle.TranslateViewPlane
+            for _, e in { "DragStart", "DragEnd" } do hear(d, "", e) end
+        "#);
+        tick(&mut game, 20);
+        run(&mut game, Side::Client, r#"
+            _G.look = function(x)
+                local cam = workspace.CurrentCamera
+                cam.CameraType = Enum.CameraType.Scriptable
+                cam.CFrame = CFrame.lookAt(Vector3.new(x, 40, 5), Vector3.new(x, 40, -20))
+            end
+            _G.look(0)
+            game:GetService("ContextActionService"):BindActivate(Enum.UserInputType.Gamepad1, Enum.KeyCode.ButtonR2)
+        "#);
+        let seen = |game: &mut Game| {
+            let e = game.run_luau(Side::Server, "error('OUT[' .. table.concat(_G.seen, ' ') .. ']', 0)").unwrap();
+            let _ = game.run_luau(Side::Server, "table.clear(_G.seen)");
+            e[e.find("OUT[").unwrap() + 4..e.rfind(']').unwrap()].to_string()
+        };
+        ptick(&mut game, 5);
+        assert_eq!(seen(&mut game), "", "no pad yet");
+        pad_key(&mut game, "ButtonX", true);
+        pad_key(&mut game, "ButtonX", false);
+        assert_eq!(seen(&mut game), "MouseHoverEnter");
+        assert!(game.play.as_ref().unwrap().cursor_image.as_ref().is_some_and(|c| c.centred), "the dot shows");
+        pad_key(&mut game, "ButtonR2", true);
+        assert_eq!(seen(&mut game), "", "a click is a press and a release");
+        pad_key(&mut game, "ButtonR2", false);
+        assert_eq!(seen(&mut game), "MouseClick");
+
+        // Released elsewhere: no click.
+        pad_key(&mut game, "ButtonR2", true);
+        run(&mut game, Side::Client, "_G.look(-30)");
+        ptick(&mut game, 3);
+        pad_key(&mut game, "ButtonR2", false);
+        assert_eq!(seen(&mut game), "MouseHoverLeave");
+
+        // A drag follows the camera.
+        run(&mut game, Side::Client, "_G.look(12)");
+        ptick(&mut game, 3);
+        assert_eq!(game.play.as_ref().unwrap().cursor_image.as_ref().map(|c| c.uri.as_str()), Some(roblox_editor_engine::mouse_lock::DRAG_HOVER));
+        pad_key(&mut game, "ButtonR2", true);
+        let cursor = |game: &Game| game.play.as_ref().unwrap().cursor_image.clone().map(|c| c.uri);
+        assert_eq!(cursor(&game).as_deref(), Some(roblox_editor_engine::mouse_lock::DRAG_HELD));
+        run(&mut game, Side::Client, "_G.look(16)");
+        ptick(&mut game, 10);
+        pad_key(&mut game, "ButtonR2", false);
+        assert_eq!(seen(&mut game), "DragStart DragEnd");
+        run(&mut game, Side::Server, "assert(math.abs(workspace.Drag.Position.X - 16) < 0.5, tostring(workspace.Drag.Position))");
+
+        // A bound action that takes the key keeps it from the world.
+        run(&mut game, Side::Client, r#"
+            _G.look(0)
+            _G.cas = game:GetService("ContextActionService")
+            _G.cas:BindAction("mine", function() return Enum.ContextActionResult.Sink end, false, Enum.KeyCode.ButtonR2)
+        "#);
+        ptick(&mut game, 3);
+        pad_key(&mut game, "ButtonR2", true);
+        pad_key(&mut game, "ButtonR2", false);
+        assert_eq!(seen(&mut game), "MouseHoverEnter");
+        run(&mut game, Side::Client, "_G.cas:UnbindAction('mine')");
+
+        // A held Tool.
+        run(&mut game, Side::Server, r#"
+            local plr = game.Players:GetPlayers()[1]
+            local t = Instance.new("Tool")
+            t.Name, t.RequiresHandle = "T", false
+            for _, e in { "Activated", "Deactivated" } do t[e]:Connect(function() table.insert(_G.seen, e) end) end
+            t.Parent = plr.Backpack
+            plr.Character.Humanoid:EquipTool(t)
+        "#);
+        run(&mut game, Side::Client, "_G.look(-30)");
+        ptick(&mut game, 10);
+        seen(&mut game);
+        pad_key(&mut game, "ButtonR2", true);
+        assert_eq!(seen(&mut game), "Activated");
+        pad_key(&mut game, "ButtonR2", false);
+        assert_eq!(seen(&mut game), "Deactivated");
+
+        // The mouse moves: the pointer is its own again.
+        game.play.as_mut().unwrap().mouse_moved = true;
+        ptick(&mut game, 3);
+        let s = game.play.as_ref().unwrap();
+        assert!(!s.game.pad_pointer && s.cursor_image.as_ref().is_none_or(|c| !c.centred));
     }
 
     /// Opening the Controller Emulator on a phone (measured in Studio):

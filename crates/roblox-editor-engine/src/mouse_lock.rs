@@ -187,6 +187,38 @@ pub fn locked_icon(icon_enabled: bool, image: Option<&str>) -> Option<String> {
     icon_enabled.then(|| image.unwrap_or(LOCKED_ARROW).to_string())
 }
 
+/// A gamepad's pointer, and over something it can click.
+pub const PAD_DOT: &str = "rbxasset://textures/Cursors/Gamepad/Pointer.png";
+pub const PAD_DOT_OVER: &str = "rbxasset://textures/Cursors/Gamepad/PointerOver.png";
+
+/// The cursors of a DragDetector that names none: over it, and while it drags.
+pub const DRAG_HOVER: &str = "rbxasset://textures/Cursors/DragDetector/HoverCursor.png";
+pub const DRAG_HELD: &str = "rbxasset://textures/Cursors/DragDetector/ActivatedCursor.png";
+
+/// The picture a game's pointer has.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct CursorImage {
+    pub uri: String,
+    /// Drawn in the middle of the view (a gamepad's dot), not at the mouse.
+    pub centred: bool,
+}
+
+/// The picture to draw over a view, and where. `mouse` is the mouse over the
+/// view, None where a grab or a menu takes it. `icon_enabled` is
+/// UserInputService.MouseIconEnabled.
+pub fn drawn_cursor(
+    icon_enabled: bool,
+    image: Option<&CursorImage>,
+    lock_center: bool,
+    view: Rect,
+    mouse: Option<Pos2>,
+) -> Option<(String, Pos2)> {
+    if image.is_some_and(|i| i.centred) || lock_center {
+        return Some((locked_icon(icon_enabled, image.map(|i| i.uri.as_str()))?, view.center()));
+    }
+    Some((image.filter(|_| icon_enabled)?.uri.clone(), mouse?))
+}
+
 /// Shift taps that came and went inside one frame, from egui's
 /// ModifiersChanged events: the frame's end state (`shift_now`) never shows
 /// them, yet shift lock (LeftShift through ContextActionService) must hear

@@ -46,6 +46,8 @@ pub struct Requests {
     pub sits: Vec<(Ref, Ref)>,
     /// Humanoid:SetStateEnabled: (humanoid, state name, enabled).
     pub state_enabled: Vec<(Ref, String, bool)>,
+    /// Presses and releases of the keys of ContextActionService:BindActivate.
+    pub activate: Vec<bool>,
 }
 
 /// The simulated device the client is on (the Device Simulator), or the
@@ -187,6 +189,9 @@ pub struct Inputs {
     pub mouse_target: Option<Ref>,
     pub mouse_ray: (Vec3, Vec3),
     pub mouse_xy: [f32; 2],
+    /// The player's last input came from a gamepad: the pointer is the dot in
+    /// the middle of the view.
+    pub centre_dot: bool,
     /// Held mouse buttons: `[MouseButton1, MouseButton2, MouseButton3]`.
     pub mouse_buttons: [bool; 3],
     pub view_size: [f32; 2],
@@ -9866,7 +9871,7 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
             Ok(false)
         }
         // GUI property clamps (matching Roblox studio style_clamps parity).
-        ("ImageLabel" | "ImageButton" | "ViewportFrame", "ImageTransparency")
+        ("ImageLabel" | "ImageButton" | "ViewportFrame" | "InputActionLabel", "ImageTransparency")
         | ("ScrollingFrame", "ScrollBarImageTransparency")
         | ("CanvasGroup", "GroupTransparency")
         | ("UIShadow" | "UIBlur", "Transparency") => {
@@ -9902,6 +9907,12 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
         ("TextLabel" | "TextButton" | "TextBox", "TextSize") => {
             let size = crate::runtime::roblox_i32(crate::runtime::prop_number(value)).clamp(1, 100);
             store_prop(lua, r, key, Variant::Float32(size as f32))?;
+            Ok(true)
+        }
+        // "Value is clamped between 1 and 200", a float (InputActionLabel page).
+        ("InputActionLabel", "TextSize") => {
+            let Some(size) = num(value) else { return Ok(false) };
+            store_prop(lua, r, key, Variant::Float32((size as f32).clamp(1.0, 200.0)))?;
             Ok(true)
         }
         ("ScrollingFrame", "ScrollBarThickness") => {

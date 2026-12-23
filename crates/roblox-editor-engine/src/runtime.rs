@@ -15468,6 +15468,16 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
                 },
             )?,
         )?;
+        // BindActivate's keys, and whether the player's last input came from
+        // a gamepad, whose pointer is the dot in the middle of the view.
+        g.set("__rs_activate", lua.create_function(|lua, down: bool| {
+            world(lua)?.requests.activate.push(down);
+            Ok(())
+        })?)?;
+        g.set("__rs_centre_dot", lua.create_function(|lua, on: bool| {
+            world(lua)?.input.centre_dot = on;
+            Ok(())
+        })?)?;
         // Engine-owned values that scripts may only read (Humanoid.MoveDirection
         // from Humanoid:Move): set from the library, read-only or not.
         g.set(

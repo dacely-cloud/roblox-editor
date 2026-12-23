@@ -616,11 +616,21 @@ pub(super) fn read_content_basis(d: &Document, r: Ref) -> Option<egui::Vec2> {
     own(d, r, 0).and_then(|o| content_local(d, r, o)).map(|(_, size)| size)
 }
 
+/// The classes drawn with a text.
+pub(super) fn draws_text(class: &str) -> bool {
+    matches!(class, "TextLabel" | "TextButton" | "TextBox" | "InputActionLabel")
+}
+
+/// The property that holds the text a class draws.
+pub(super) fn text_name(class: &str) -> &'static str {
+    if class == "InputActionLabel" { "ResolvedText" } else { "Text" }
+}
+
 /// A frame a measure looks through to what it holds (`Sizer::held_extent`):
 /// a plain GuiObject, not text, a canvas, automatic, constrained, scaled or
 /// laying its children out.
 fn plain_holder(d: &Document, k: Ref) -> bool {
-    d.class_of(k).is_some_and(|c| doc::is_a(&c, "GuiObject") && !matches!(c.as_str(), "ScrollingFrame" | "TextLabel" | "TextButton" | "TextBox"))
+    d.class_of(k).is_some_and(|c| doc::is_a(&c, "GuiObject") && !matches!(c.as_str(), "ScrollingFrame" | "TextLabel" | "TextButton" | "TextBox" | "InputActionLabel"))
         && enum_u32(eff_prop(d, k, "AutomaticSize")).unwrap_or(0) == 0
         && ["UIListLayout", "UIGridLayout", "UITableLayout", "UIPageLayout", "UISizeConstraint", "UIAspectRatioConstraint", "UIScale"]
             .iter()
@@ -2414,8 +2424,9 @@ impl Walk<'_, '_> {
     /// its height the rows that fit in `clip` (`shown_rows`).
     fn measure_text(&mut self, r: Ref, wrap: f32, scale: f32, clip: f32) -> egui::Vec2 {
         let d = self.input.doc;
-        let mut text = text_prop(d, r, "Text");
-        let is_tb = d.class_of(r).is_some_and(|c| c == "TextBox");
+        let class = d.class_of(r);
+        let mut text = text_prop(d, r, text_name(class.as_deref().unwrap_or_default()));
+        let is_tb = class.as_deref() == Some("TextBox");
         let is_placeholder = text.is_empty() && is_tb;
         if is_placeholder {
             text = text_prop(d, r, "PlaceholderText");
@@ -2667,7 +2678,7 @@ impl<M: AutoText> Sizer<'_, M> {
         );
         let mut ext = egui::Vec2::ZERO;
         if d.class_of(r)
-            .is_some_and(|c| matches!(c.as_str(), "TextLabel" | "TextButton" | "TextBox"))
+            .is_some_and(|c| draws_text(&c))
         {
             // A wrapped text growing on X is laid out in the room its parent
             // leaves (at least its own box), then takes the text's width
@@ -3041,7 +3052,7 @@ impl<M: AutoText> Sizer<'_, M> {
         let Some(c) = child_of_class(d, k, "UISizeConstraint") else {
             return s;
         };
-        let text = d.class_of(k).is_some_and(|x| matches!(x.as_str(), "TextLabel" | "TextButton" | "TextBox"));
+        let text = d.class_of(k).is_some_and(|x| draws_text(&x));
         if !text && !children(d, k).into_iter().any(|g| d.class_of(g).is_some_and(|x| doc::is_a(&x, "GuiObject")) && boolp(d, g, "Visible", true)) {
             return s;
         }
@@ -3116,7 +3127,7 @@ impl<M: AutoText> Sizer<'_, M> {
             if auto & 2 != 0 && room.y.is_finite() { room.y } else { inner.height() },
         );
         let mut s = self.own_size_in_auto(k, Rect::from_min_size(Pos2::ZERO, basis), scale, depth, 0, basis).max(egui::Vec2::ZERO);
-        if auto & 1 == 0 || !room.x.is_finite() || !d.class_of(k).is_some_and(|c| matches!(c.as_str(), "TextLabel" | "TextButton" | "TextBox")) {
+        if auto & 1 == 0 || !room.x.is_finite() || !d.class_of(k).is_some_and(|c| draws_text(&c)) {
             // (measured again on Y alone, it keeps what the measure on X gave it)
             return with_carry(s, self.m.carried(k));
         }
@@ -3162,7 +3173,7 @@ impl<M: AutoText> Sizer<'_, M> {
     /// carried heights).
     fn text_child_extent(&mut self, k: Ref, inner: Rect, room: egui::Vec2, scale: f32, auto: u32) -> Option<(f32, f32, Option<f32>)> {
         let d = self.d;
-        if auto & 1 == 0 || !room.x.is_finite() || !d.class_of(k).is_some_and(|c| matches!(c.as_str(), "TextLabel" | "TextButton" | "TextBox")) {
+        if auto & 1 == 0 || !room.x.is_finite() || !d.class_of(k).is_some_and(|c| draws_text(&c)) {
             return None;
         }
         let sz = udim2(d, k, "Size");
@@ -4058,7 +4069,7 @@ impl Walk<'_, '_> {
         if class == "ViewportFrame" {
             bg_t = 1.0;
         }
-        let text_class = matches!(class.as_str(), "TextLabel" | "TextButton" | "TextBox");
+        let text_class = draws_text(&class);
         // UIStrokes: a text object's first Contextual stroke outlines its text;
         // every other stroke borders the box (ZIndex ascending).
         let mut text_stroke = None;
@@ -4223,6 +4234,9 @@ impl Walk<'_, '_> {
         }
         if !culled && matches!(class.as_str(), "ImageLabel" | "ImageButton") {
             self.image(r, rect, &draw_me, gradient, corner, btn_hovered, btn_pressed);
+        }
+        if !culled && class == "InputActionLabel" {
+            self.key_label(r, rect, &draw_me, gradient, corner);
         }
         // VideoFrame / VideoDisplay: the video's current frame (media domain).
         if !culled && matches!(class.as_str(), "VideoFrame" | "VideoDisplay") {
@@ -4814,6 +4828,30 @@ impl Walk<'_, '_> {
         );
     }
 
+    /// An InputActionLabel's image, or its placeholder (a blank key) where it
+    /// has neither an image nor a text. The text draws as a TextLabel's.
+    fn key_label(&mut self, r: Ref, rect: Rect, me: &Down, gradient: Option<Ref>, corner: Option<[f32; 4]>) {
+        let d = self.input.doc;
+        if !text_prop(d, r, "ResolvedImageContent").is_empty() {
+            self.image(r, rect, me, gradient, corner, false, false);
+            return;
+        }
+        let shown = 1.0 - num(d, r, "ImageTransparency", 0.0);
+        if shown <= 0.0 || !text_prop(d, r, "ResolvedText").is_empty() {
+            return;
+        }
+        let side = rect.width().min(rect.height());
+        let key = Rect::from_center_size(rect.center(), egui::Vec2::splat(side * 0.8));
+        let [cr, cg, cb] = color(d, r, "ImageColor3", [1.0; 3]);
+        let ink = rgba([cr * me.tint[0], cg * me.tint[1], cb * me.tint[2]], me.alpha * shown);
+        let feather = 1.0 / self.ctx.pixels_per_point();
+        for (shrink, thickness) in [(0.0, 0.06), (0.16, 0.03)] {
+            let edge = key.shrink(side * shrink);
+            let mesh = stroke_rounded_aa_mesh_radii(edge, Some([edge.width() * 0.2; 4]), side * thickness, feather, &|_| ink);
+            self.push(Shape::Mesh(mesh.into()), me);
+        }
+    }
+
     /// ImageLabel / ImageButton with HoverImage/PressedImage, ImageRect* (including
     /// negative flip), ResampleMode, ScaleType, UICorner, and UIGradient.
     #[allow(clippy::too_many_arguments)]
@@ -4830,6 +4868,7 @@ impl Walk<'_, '_> {
         let d = self.input.doc;
         let cls = d.class_of(r);
         let video = matches!(cls.as_deref(), Some("VideoFrame" | "VideoDisplay"));
+        let key_label = cls.as_deref() == Some("InputActionLabel");
         let id = if video {
             self.gui.no_cache = Some("video");
             crate::runtime::domains::media::video::surface_uri(r).unwrap_or_default()
@@ -4844,7 +4883,7 @@ impl Walk<'_, '_> {
                 }
             }
             if img_id.is_empty() {
-                img_id = text_prop(d, r, "Image");
+                img_id = text_prop(d, r, if key_label { "ResolvedImageContent" } else { "Image" });
             }
             img_id
         };
@@ -4905,7 +4944,8 @@ impl Walk<'_, '_> {
         let col = |_: Pos2| flat;
         let mut meshes: Vec<Mesh> = Vec::new();
         // ScaleType: Stretch 0, Slice 1, Tile 2, Fit 3, Crop 4.
-        let scale_type = enum_u32(eff_prop(d, r, "ScaleType")).unwrap_or(0);
+        // (An InputActionLabel has none: its icon keeps its shape, an estimate.)
+        let scale_type = if key_label { 3 } else { enum_u32(eff_prop(d, r, "ScaleType")).unwrap_or(0) };
         // Minified Stretch / Fit / Crop images sample a mip copy (skipped for Pixelated).
         let tex = if !pixelated && matches!(scale_type, 0 | 3 | 4) && rect.width() > 0.0 && rect.height() > 0.0 {
             let ppp = self.ctx.pixels_per_point();
@@ -5079,7 +5119,7 @@ impl Walk<'_, '_> {
     ) -> (Option<[f32; 2]>, bool) {
         let d = self.input.doc;
         let _text = roblox_editor_core::bench::scope("gui_text");
-        let raw_text = text_prop(d, r, "Text");
+        let raw_text = text_prop(d, r, text_name(class));
         let text_col = color(d, r, "TextColor3", [0.0, 0.0, 0.0]);
         let mut col = text_col;
         let tt = num(d, r, "TextTransparency", 0.0);
@@ -6472,6 +6512,44 @@ mod layout_tests {
                 let got = grey(x, y);
                 assert!((got - want).abs() <= 3.0, "at ({x}, {y}): {got}, want {want}");
             }
+        });
+        out.textures_delta.clear();
+    }
+
+    /// An InputActionLabel draws the text it resolved to, and a blank key in
+    /// the middle of its box where it has neither a text nor an image.
+    #[test]
+    fn an_input_action_label_draws_its_text_or_a_blank_key() {
+        let mut doc = Document::new_place();
+        let root = doc.dom.root_ref();
+        let label = |text: &str| InstanceBuilder::new("InputActionLabel")
+            .with_property("ResolvedText", text)
+            .with_property("TextSize", 30.0f32)
+            .with_property("BackgroundTransparency", 1.0f32)
+            .with_property("Position", UDim2::new(UDim::new(0.0, 50), UDim::new(0.0, 50)))
+            .with_property("Size", UDim2::new(UDim::new(0.0, 100), UDim::new(0.0, 60)));
+        let pages = ["", "F"].map(|text| {
+            let page = doc.dom.insert(root, InstanceBuilder::new("Frame"));
+            doc.dom.insert(page, label(text));
+            page
+        });
+        let ctx = egui::Context::default();
+        let mut gui = Gui::default();
+        let cam = Camera::default();
+        let mut store = AssetStore::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(200.0, 200.0));
+        let mut input = DrawIn { render_state: None, doc: &doc, cam: &cam, rect, store: &mut store, doc_dir: None, sight: None, playing: false, fixed_step: true, roots: Default::default() };
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let ctx = ui.ctx();
+            let mut drawn = |page| {
+                let mut walk = Walk { gui: &mut gui, ctx, input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
+                walk.children(page, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0 });
+                walk.items.iter().map(|it| it.shape.visual_bounding_rect()).filter(|b| b.is_positive()).fold(Rect::NOTHING, |all, b| all.union(b))
+            };
+            let [key, letter] = pages.map(&mut drawn);
+            // The key: 0.8 of the box's height, square, in its middle.
+            assert!((key.center() - Pos2::new(100.0, 80.0)).length() < 1.0 && (key.width() - 48.0).abs() < 10.0 && (key.width() - key.height()).abs() < 1.0, "{key:?}");
+            assert!((letter.center() - Pos2::new(100.0, 80.0)).length() < 8.0 && letter.width() < 30.0 && letter.height() > 12.0, "{letter:?}");
         });
         out.textures_delta.clear();
     }

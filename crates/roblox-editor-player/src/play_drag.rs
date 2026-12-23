@@ -100,7 +100,7 @@ impl Game {
 
     /// The client camera's CFrame (the server is in front, the client's
     /// DataModel is `other_doc`).
-    fn client_view(&self, fallback: (Vec3, Vec3)) -> Xform {
+    pub(super) fn client_view(&self, fallback: (Vec3, Vec3)) -> Xform {
         let cam = self.play.as_ref().and_then(|s| s.other_doc.as_ref()).and_then(|d| {
             let ws = d.workspace()?;
             let c = match d.prop(ws, "CurrentCamera")? {
@@ -141,7 +141,8 @@ impl Game {
 
     /// The cursor over a detector, or while it drags: CursorIcon and
     /// ActivatedCursorIcon of UIDragDetectors, DragDetectors and
-    /// ClickDetectors, the hand where a world one names no image.
+    /// ClickDetectors. Without one a DragDetector has its own cursors and a
+    /// ClickDetector the hand.
     pub(super) fn detector_cursor(&mut self, pointer: Option<super::game::Pointer>) {
         let Some(s) = self.play.as_ref() else { return };
         let Some(cd) = s.other_doc.as_ref() else { return };
@@ -168,8 +169,10 @@ impl Game {
         let under = pointer.and_then(|p| p.hit.map(|(r, _)| (p.side, r))).and_then(|(side, r)| self.drag_detector_under(side, r));
         let click = s.game.hover_detector.and_then(|(det, client)| if client { Some(det) } else { self.drag_c(det) });
         let image = match dragged {
-            Some(det) => icon(det, true),
-            None => on_gui().or_else(|| under.map(|(det, _)| det).or(click).and_then(|det| icon(det, false))),
+            Some(det) => icon(det, true).or(Some(roblox_editor_engine::mouse_lock::DRAG_HELD.into())),
+            None => on_gui()
+                .or_else(|| under.map(|(det, _)| icon(det, false).unwrap_or_else(|| roblox_editor_engine::mouse_lock::DRAG_HOVER.into())))
+                .or_else(|| click.and_then(|det| icon(det, false))),
         };
         let clickable = dragged.is_some() || under.is_some();
         if let Some(s) = self.play.as_mut() {
@@ -212,7 +215,7 @@ impl Game {
     }
 
     fn drag_detector_step(&mut self, player: Ref, pointer: Option<super::game::Pointer>, pressed: bool, released: bool) {
-        let touch = self.touch_mode();
+        let touch = self.touch_mode() && !self.play.as_ref().is_some_and(|s| s.game.pad_pointer);
         // A drag whose detector went away with the session or was destroyed.
         let gone = |a: &Active| !self.play.as_ref().and_then(|s| s.other_doc.as_ref()).is_some_and(|d| d.exists(a.det));
         let active = ACTIVE.with(|a| {

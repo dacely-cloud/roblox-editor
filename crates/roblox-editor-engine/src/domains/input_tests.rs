@@ -643,3 +643,40 @@ mod ui_drags {
         clean(rt);
     }
 }
+
+/// An InputActionLabel shows the preferred binding: its text and image are
+/// stored for the interface to draw, follow the device and a rebinding, and
+/// each change is told once.
+#[test]
+fn an_input_action_label_follows_its_binding() {
+    let rt = client(
+        r#"
+        jump = act(ctx("C"), "Jump")
+        space = bind(jump, { KeyCode = K.Space, PrimaryModifier = K.LeftControl })
+        pad = bind(jump, { KeyCode = K.ButtonA, DisplayName = "Leap" })
+        label = Instance.new("InputActionLabel", workspace)
+        empty = Instance.new("InputActionLabel", workspace)
+        label.InputAction = jump
+        told = {}
+        for _, p in { "ResolvedText", "ResolvedImageContent" } do
+            label:GetPropertyChangedSignal(p):Connect(function() table.insert(told, p) end)
+        end
+    "#,
+    );
+    let stored = |name: &str| {
+        let w = rt.world_mut().unwrap();
+        let label = w.d().dom.descendants().find(|i| i.class == "InputActionLabel" && i.properties.get(&rbx_dom_weak::ustr("InputAction")).is_some_and(|v| matches!(v, Variant::Ref(r) if r.is_some()))).unwrap();
+        match w.d().prop(label.referent(), name) {
+            Some(Variant::String(s)) => s,
+            Some(Variant::Content(c)) => c.as_uri().unwrap_or("").to_string(),
+            _ => String::new(),
+        }
+    };
+    run(&rt, "table.clear(told) first = label.ResolvedText assert(first ~= '' and empty.ResolvedText == '', first)");
+    assert!(stored("ResolvedText").contains(" + "), "{}", stored("ResolvedText"));
+    run(&rt, "space.KeyCode = K.F");
+    assert!(stored("ResolvedText").ends_with(" + F"), "{}", stored("ResolvedText"));
+    run(&rt, "is(#told, 1, table.concat(told, ' ')) table.clear(told) space.DisplayImage = Content.fromUri('rbxassetid://5')");
+    assert_eq!((stored("ResolvedText"), stored("ResolvedImageContent")), (String::new(), "rbxassetid://5".into()));
+    run(&rt, "is(#told, 2, table.concat(told, ' ')) label.TextSize = 500 is(label.TextSize, 200, 'the largest text') label.InputAction = nil is(label.ResolvedText, '', 'none')");
+}
