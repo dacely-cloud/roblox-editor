@@ -288,7 +288,7 @@ impl Physics {
     pub fn unit_roots(&self, doc: &Document, part: Ref) -> Vec<Ref> {
         let unit = self.ownership_unit(doc, &HashSet::from_iter([part]));
         let mut roots: Vec<Ref> = unit.iter().filter_map(|r| Some(self.asms.get(&self.parts.get(r)?.asm?)?.root)).collect();
-        roots.sort_unstable_by_key(|r| rbx_dom_weak::ref_order(*r));
+        roots.sort_by_cached_key(|r| self.part_order(*r));
         roots.dedup();
         roots
     }

@@ -3032,6 +3032,12 @@ impl Physics {
         doc.class_of(r).is_some_and(|c| c == "Terrain") && doc.is_ancestor(ws, r)
     }
 
+    /// Where a part stands among the others: its serial (the document's order at
+    /// load, then the order parts came in), the same on every run of a place.
+    pub(super) fn part_order(&self, r: Ref) -> (u64, u128) {
+        (self.studio.as_ref().and_then(|sv| sv.part_serial(r)).unwrap_or(u64::MAX), rbx_dom_weak::ref_order(r))
+    }
+
     /// Rebuilds the assemblies around `seeds`: everything welded to them and
     /// everything that shared an assembly with them. `ends`: the seeds that
     /// are only there as ends of a joint that changed.
@@ -3039,11 +3045,7 @@ impl Physics {
         // 1. Close over welds and old assemblies.
         let b1 = roblox_editor_core::bench::scope("pb_close");
         let mut all: HashSet<Ref> = HashSet::default();
-        // (Sets are walked in ref order: with ROBLOX_EDITOR_DETERMINISTIC refs follow
-        // creation order, and rapier's arena indices — the solver's body and contact
-        // order — come out the same on every run.)
         let mut stack: Vec<Ref> = seeds.iter().copied().collect();
-        stack.sort_unstable_by_key(|r| rbx_dom_weak::ref_order(*r));
         // Each old assembly's parts go on the stack once, not once per part
         // reached (a 300-part welded model pushed 90 000 refs).
         let mut asms_seen: HashSet<u32> = HashSet::default();
@@ -3088,8 +3090,11 @@ impl Physics {
         let b2 = roblox_editor_core::bench::scope("pb_drop");
         // 2. Drop what's there now (remembering dynamic bodies' velocity so
         //    rebuilding an assembly, e.g. adding a Weld, preserves motion).
+        // Parts are taken in their serials' order: rapier's arena indices, the
+        // solver's body and contact order, follow it. In the order of the
+        // random refs the same place went another way on every run.
         let mut all: Vec<Ref> = all.into_iter().filter(|r| !support.contains(r)).collect();
-        all.sort_unstable_by_key(|r| rbx_dom_weak::ref_order(*r));
+        all.sort_by_cached_key(|r| self.part_order(*r));
         let mut prev_vel: HashMap<Ref, (Vec3, Vec3)> = HashMap::default();
         for r in &all {
             if let Some(b) = self.body_of(*r).and_then(|h| self.world.bodies.get(h)) {
@@ -3186,8 +3191,7 @@ impl Physics {
         if info.len() >= 128 {
             done.reserve(info.len());
         }
-        let mut keys: Vec<Ref> = info.keys().copied().collect();
-        keys.sort_unstable_by_key(|r| rbx_dom_weak::ref_order(*r));
+        let keys: Vec<Ref> = all.iter().filter(|r| info.contains_key(r)).copied().collect();
         let mut group = Vec::new();
         let mut stack = Vec::new();
         for start in keys {
@@ -3217,7 +3221,7 @@ impl Physics {
                 group.push(r);
                 stack.extend(self.neighbours(r));
             }
-            group.sort_unstable_by_key(|r| rbx_dom_weak::ref_order(*r));
+            group.sort_by_cached_key(|r| self.part_order(*r));
             // Held by a kept fixed part, or welded to Terrain: fixed. (A
             // neighbour being rebuilt is no Terrain.)
             let held = held
@@ -3776,6 +3780,8 @@ impl Physics {
         }
         let mut seeds: HashSet<Ref> = std::mem::take(&mut self.queued);
         let mut ends: HashSet<Ref> = HashSet::default();
+        // The seeds in the journal's order, for the serials of new parts.
+        let mut came: Vec<Ref> = Vec::new();
         let mut moved: Vec<Ref> = Vec::new();
         let cframe = ustr("CFrame");
         let structural = |n: &str| {
@@ -3877,8 +3883,8 @@ impl Physics {
                             || doc.class_of(d).is_some_and(|c| is_rigid_joint(&c))
                         {
                             ends.extend(self.read_joint(doc, ws, d));
-                        } else {
-                            seeds.insert(d);
+                        } else if seeds.insert(d) {
+                            came.push(d);
                         }
                     }
                 }
@@ -3932,6 +3938,9 @@ impl Physics {
             self.parts.contains_key(r)
                 || doc.class_of(*r).is_some_and(|c| doc::is_a(&c, "BasePart"))
         });
+        if let Some(sv) = self.studio.as_mut() {
+            sv.number_parts(came.into_iter().filter(|r| seeds.contains(r)));
+        }
         if !seeds.is_empty() {
             let _p = roblox_editor_core::bench::scope("ps_build");
             roblox_editor_core::bench::add("ps_seeds", 0.0, seeds.len() as u64);
@@ -10520,33 +10529,109 @@ mod tests {
         }
     }
 
+    /// A server's plank on a hinge at `at`, 10 studs off its axle. Its part.
+    fn hinged_plank(doc: &mut Document, at: Vec3) -> Ref {
+        let ws = doc.workspace().unwrap();
+        let sized = |n: &str, at: Vec3, s: Vector3, anchored| part(n, at, anchored).with_property("Size", s);
+        let plank = doc.dom.insert(ws, sized("Plank", at, Vector3::new(24.0, 1.0, 6.0), false));
+        let axle = doc.dom.insert(ws, sized("Axle", at + Vec3::Z * 10.0, Vector3::new(1.0, 1.0, 1.0), true));
+        let turn = |z: f32| CFrame::new(Vector3::new(0.0, 0.0, z), rbx_dom_weak::types::Matrix3::new(Vector3::new(0.0, 0.0, 1.0), Vector3::new(0.0, 1.0, 0.0), Vector3::new(-1.0, 0.0, 0.0)));
+        let a = doc.dom.insert(axle, InstanceBuilder::new("Attachment").with_property("CFrame", turn(0.0)));
+        let b = doc.dom.insert(plank, InstanceBuilder::new("Attachment").with_property("CFrame", turn(10.0)));
+        doc.dom.insert(axle, InstanceBuilder::new("HingeConstraint").with_property("Attachment0", a).with_property("Attachment1", b));
+        doc.mark_tree(plank);
+        doc.mark_tree(axle);
+        plank
+    }
+
+    /// The most speed `mine`'s body gets over 4 s of local Play beyond what
+    /// falling from the highest point it was at gives (a post pushed free of
+    /// the plank falls over, at up to 26 studs/s; that is no throw).
+    fn thrown(p: &mut Physics, doc: &mut Document, mine: Ref, own: &[Ref]) -> f32 {
+        let (mut high, mut most) = (f32::MIN, 0.0f32);
+        for _ in 0..240 {
+            preview_frame(p, doc, |r| own.contains(&r));
+            let b = &p.world.bodies[p.body_of(mine).unwrap()];
+            let y = b.center_of_mass().y;
+            high = high.max(y);
+            most = most.max(2.0 * b.kinetic_energy() / b.mass() - 2.0 * 196.2 * (high - y));
+        }
+        most.sqrt()
+    }
+
+    /// A player's post of two welded parts, and a server's hinged plank made
+    /// around it at load, before or after it in the document.
+    fn post_in_plank(x: f32, plank_first: bool) -> (Document, Ref, Ref) {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let sized = |n: &str, at: Vec3, s: Vector3, anchored| part(n, at, anchored).with_property("Size", s);
+        doc.dom.insert(ws, sized("Ground", Vec3::new(0.0, 19.5, 0.0), Vector3::new(200.0, 1.0, 200.0), true));
+        if plank_first {
+            hinged_plank(&mut doc, Vec3::Y * 24.0);
+        }
+        let mine = doc.dom.insert(ws, sized("Legs", Vec3::new(x, 21.95, 0.0), Vector3::new(2.0, 3.9, 1.0), false));
+        let torso = doc.dom.insert(ws, sized("Torso", Vec3::new(x, 24.9, 0.0), Vector3::new(2.0, 2.0, 1.0), false));
+        doc.dom.insert(mine, InstanceBuilder::new("WeldConstraint").with_property("Part0", mine).with_property("Part1", torso));
+        if !plank_first {
+            hinged_plank(&mut doc, Vec3::Y * 24.0);
+        }
+        (doc, mine, torso)
+    }
+
     /// A server's hinged plank made around a player's part lets it go gently.
     /// Before, each half met the other's part at the velocity it had itself
-    /// given it, and the part left at hundreds of studs/s.
+    /// given it, and the part left at hundreds of studs/s; and the sweep of
+    /// fast parts met the plank the part was already in and struck it away.
     #[test]
     fn a_plank_made_around_a_players_part_does_not_throw_it() {
-        for k in 0..12 {
+        for k in 0..72 {
+            let (mut doc, mine, torso) = post_in_plank(0.7 / 3.0 * (k / 2) as f32, k % 2 == 1);
+            let mut p = Physics::new(&mut doc);
+            let speed = thrown(&mut p, &mut doc, mine, &[mine, torso]);
+            assert!(speed < 5.0, "offset {k}: thrown at {speed} studs/s");
+        }
+        // Around a block that stands there already. The plank turns on its hinge
+        // as it comes free and shoves the block at up to 6.4 studs/s.
+        for k in 0..20 {
             let mut doc = Document::new_place();
             let ws = doc.workspace().unwrap();
             let sized = |n: &str, at: Vec3, s: Vector3, anchored| part(n, at, anchored).with_property("Size", s);
             doc.dom.insert(ws, sized("Ground", Vec3::new(0.0, 19.5, 0.0), Vector3::new(200.0, 1.0, 200.0), true));
-            let x = 0.7 * k as f32;
-            let mine = doc.dom.insert(ws, sized("Legs", Vec3::new(x, 21.95, 0.0), Vector3::new(2.0, 3.9, 1.0), false));
-            let torso = doc.dom.insert(ws, sized("Torso", Vec3::new(x, 24.9, 0.0), Vector3::new(2.0, 2.0, 1.0), false));
-            doc.dom.insert(mine, InstanceBuilder::new("WeldConstraint").with_property("Part0", mine).with_property("Part1", torso));
-            let plank = doc.dom.insert(ws, sized("Plank", Vec3::new(0.0, 24.0, 0.0), Vector3::new(24.0, 1.0, 6.0), false));
-            let axle = doc.dom.insert(ws, sized("Axle", Vec3::new(0.0, 24.0, 10.0), Vector3::new(1.0, 1.0, 1.0), true));
-            let turn = |z: f32| CFrame::new(Vector3::new(0.0, 0.0, z), rbx_dom_weak::types::Matrix3::new(Vector3::new(0.0, 0.0, 1.0), Vector3::new(0.0, 1.0, 0.0), Vector3::new(-1.0, 0.0, 0.0)));
-            let a = doc.dom.insert(axle, InstanceBuilder::new("Attachment").with_property("CFrame", turn(0.0)));
-            let b = doc.dom.insert(plank, InstanceBuilder::new("Attachment").with_property("CFrame", turn(10.0)));
-            doc.dom.insert(axle, InstanceBuilder::new("HingeConstraint").with_property("Attachment0", a).with_property("Attachment1", b));
+            let mine = doc.dom.insert(ws, sized("Block", Vec3::new(0.0, 22.0, 0.0), Vector3::new(4.0, 4.0, 4.0), false));
             let mut p = Physics::new(&mut doc);
-            let mut top = 0.0f32;
-            for _ in 0..240 {
-                preview_frame(&mut p, &mut doc, |r| r == mine || r == torso);
-                top = top.max(p.world.bodies[p.body_of(mine).unwrap()].linvel().length());
+            for _ in 0..30 {
+                preview_frame(&mut p, &mut doc, |r| r == mine);
             }
-            assert!(top < 5.0, "offset {k}: thrown at {top} studs/s");
+            hinged_plank(&mut doc, Vec3::new(0.13 * k as f32, 23.0, 0.07 * k as f32));
+            let speed = thrown(&mut p, &mut doc, mine, &[mine]);
+            assert!(speed < 10.0, "block, offset {k}: thrown at {speed} studs/s");
+        }
+    }
+
+    /// The same place goes the same way every time. Before, bodies were made in
+    /// the order of their random refs, and which way a part was pushed out of
+    /// another changed from one run to the next.
+    #[test]
+    fn a_place_goes_the_same_way_every_time() {
+        let run_once = || {
+            let (mut doc, mine, torso) = post_in_plank(0.0, false);
+            let ws = doc.workspace().unwrap();
+            let mut p = Physics::new(&mut doc);
+            for _ in 0..20 {
+                preview_frame(&mut p, &mut doc, |r| r == mine || r == torso);
+            }
+            // Six made at once while it runs, into each other.
+            let model = doc.dom.insert(ws, InstanceBuilder::new("Model"));
+            let more: Vec<Ref> = (0..6).map(|i| doc.dom.insert(model, part("New", Vec3::new(30.0 + 0.5 * i as f32, 21.0 + 0.7 * i as f32, 0.3 * i as f32), false))).collect();
+            doc.mark_tree(model);
+            for _ in 0..120 {
+                preview_frame(&mut p, &mut doc, |r| r == mine || r == torso);
+            }
+            [mine, torso].iter().chain(&more).map(|r| pos_of(&doc, *r).to_array().map(f32::to_bits)).collect::<Vec<_>>()
+        };
+        let first = run_once();
+        for k in 0..8 {
+            assert_eq!(run_once(), first, "run {k}");
         }
     }
 

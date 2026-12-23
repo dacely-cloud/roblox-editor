@@ -435,7 +435,7 @@ impl Physics {
                     found.push((*r, ch));
                 }
             }
-            found.sort_unstable_by_key(|(r, _)| rbx_dom_weak::ref_order(*r));
+            found.sort_unstable_by_key(|(_, ch)| ch.into_raw_parts());
             for (r, ch) in found {
                 match self.link.statics.get_mut(&r) {
                     Some(sc) if sc.client == ch => sc.seen = frame,

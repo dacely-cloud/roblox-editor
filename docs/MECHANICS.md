@@ -4,7 +4,11 @@ Our fixed-step, non-rendering Play harness measures client pose changes per simu
 
 ## Sweep of fast parts
 
-A part that moves more than 0.2 studs, and half its smallest half-extent, in one solve is swept along its way, so that it does not pass through a thin wall. The engine adds this sweep, Roblox documents none. A sweep that ends no deeper in what it met than half that half-extent is left to the contacts, as a shorter step is: a part that rolls or slides fast over floor parts meets them that way on every solve.
+A part that moves more than 0.2 studs, and half its smallest half-extent, in one solve is swept along its way, so that it does not pass through a thin wall. The engine adds this sweep, Roblox documents none. A sweep that ends no deeper in what it met than half that half-extent is left to the contacts, as a shorter step is: a part that rolls or slides fast over floor parts meets them that way on every solve. Parts already in contact are not swept against each other at all: a part made around another is pushed out by the contacts, and a sweep that met the part it was in struck it away at up to 68 studs/s.
+
+## Order of parts
+
+The solver takes bodies and contacts in the order of the parts: the document's order when a place starts, then the order in which parts come in. It is the same on every run, so the same place with the same input goes the same way. (Before, the order came from the parts' random references, and a part made around another went up on one run and down on the next.) The order itself is an estimate: Roblox documents none.
 
 ## Adaptive solver estimates
 

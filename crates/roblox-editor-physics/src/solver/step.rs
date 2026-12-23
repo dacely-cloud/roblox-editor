@@ -905,6 +905,10 @@ impl StudioSolver {
         }
     }
 
+    pub fn part_serial(&self, r: Ref) -> Option<u64> {
+        self.part_serial.get(&r).copied()
+    }
+
     /// A body's Studio mass record (one-part bodies, STEP §5 [L2]); None: rapier's sum.
     pub fn note_mass(&mut self, b: rp::RigidBodyHandle, m: Option<super::mass::PartMass>) {
         self.bodies.mark_for_refresh(b);
