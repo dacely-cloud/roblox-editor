@@ -6260,6 +6260,11 @@ mod world_mouse_tests {
             "CanBeDropped = false tool must stay equipped"
         );
         assert_eq!(game.doc.dom.get_by_ref(locked_ref).unwrap().parent(), model);
+        // (a script may take any tool out of the hand; it falls to the floor too)
+        let handle = tool_handle(&game.doc, locked_ref).unwrap();
+        assert_eq!(game.doc.prop(handle, "CanCollide"), Some(Variant::Bool(false)));
+        game.with_side(Side::Server, |rt, _, _| rt.apply_parent(locked_ref, ws));
+        assert_eq!(game.doc.prop(handle, "CanCollide"), Some(Variant::Bool(true)));
     }
 
     /// A finger that rests on the world holds the mouse button there. Another
