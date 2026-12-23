@@ -1391,6 +1391,20 @@ pub mod session {
             let r = web_http::send_csrf_with_headers(method, url, content_type, body, Some(&cookie), &[]).await?;
             Ok((r.status, r.text()))
         }
+        /// The blocking requests of `web_social`. A browser has none, so each
+        /// fails as a request that cannot connect.
+        pub fn get(&self, _url: &str) -> Result<(u16, String)> {
+            Err(Error::new(super::super::web_social::UNREACHABLE))
+        }
+        pub fn get_with_headers(&self, url: &str, _headers: &[(&str, &str)]) -> Result<(u16, String)> {
+            self.get(url)
+        }
+        pub fn post_csrf(&self, url: &str, _content_type: &str, _body: &[u8]) -> Result<(u16, String)> {
+            self.get(url)
+        }
+        pub fn cache_key(&self) -> String {
+            self.cookie_value()
+        }
         pub async fn validate_async(cookie: String) -> Result<Self> {
             let r = web_http::rbx_fetch(
                 "GET",

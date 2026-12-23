@@ -6,6 +6,7 @@ use super::*;
 use crate::play_link::{Link, Listener};
 use roblox_editor_engine::anim_replicate::{collect_client_tracks, ClientTrackSnap, SLOTS};
 use roblox_editor_engine::runtime::RemoteMsg;
+use roblox_editor_engine::stream_sight::{self, View};
 use std::net::SocketAddr;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -79,6 +80,9 @@ pub(crate) struct Guest {
     streams: streams::Requests,
     memory_check_at: f64,
     low_memory: bool,
+    /// The camera last told to the host, and when the next may go.
+    view: Option<View>,
+    view_at: f64,
 }
 
 impl Network {
@@ -408,6 +412,7 @@ impl Peer {
                 }
                 ToHost::MemoryPressure(low) => s.map.set_guest_pressure(low),
                 ToHost::Loaded => self.loaded = true,
+                ToHost::View(view) => s.map.set_view(view),
                 ToHost::Tracks(animator, tracks) => {
                     if s.authority.server {
                         continue;
@@ -559,6 +564,8 @@ impl Guest {
             camera_subject: None,
             memory_check_at: 0.0,
             low_memory: false,
+            view: None,
+            view_at: 0.0,
             streams: streams::Requests::default(),
         }
     }
@@ -875,10 +882,27 @@ impl Guest {
             }
             self.deliver(game, frame)?;
         }
+        let range = game.quality_profile().map_or(f32::INFINITY, |q| q.distance());
         let Some(s) = game.play.as_mut() else { return Ok(()) };
         self.simulation.publish_motion(game.doc.id);
         self.bodies.prepare(s, &mut game.doc);
         s.time += dt as f64;
+        if s.authority.streaming && s.time >= self.view_at {
+            self.view_at = s.time + 0.1;
+            let view = s.client.as_ref().and_then(|c| c.world.as_ref()).zip(s.other_doc.as_ref()).and_then(|(w, d)| {
+                let me = *s.map.s2c.get(&s.player)?;
+                let on = matches!(d.prop(me, "FrustumStreaming"), Some(Variant::Enum(m)) if matches!(m.to_u32(), 1 | 3));
+                on.then(|| View::of(d, w.input.view_size, stream_sight::draw_range(range))).flatten()
+            });
+            let changed = match (&view, &self.view) {
+                (Some(a), Some(b)) => a.moved(b),
+                (a, b) => a.is_some() != b.is_some(),
+            };
+            if changed {
+                self.link.send(encode(&ToHost::View(view))?, false)?;
+                self.view = view;
+            }
+        }
         // The guest mirror is already filtered. Only the host owns an
         // interest map. Send transitions reliably, including recovery.
         if s.authority.streaming {
@@ -1172,6 +1196,67 @@ mod pressure_tests {
         wait_views(&[true]);
         let _replacement = Link::connect(addr, &invite).unwrap();
         wait_views(&[true, true]);
+    }
+
+    /// A guest's camera, sent to its host, streams what it sees; the bytes
+    /// the host sends for it are printed (`--nocapture`).
+    #[test]
+    fn a_guests_camera_streams_its_view_from_the_host() {
+        let mut bytes = Vec::new();
+        for on in [false, true] {
+            let mut game = Game::new(None);
+            game.fixed_dt = Some(1.0 / 60.0);
+            let ws = game.doc.workspace().unwrap();
+            let props = &mut game.doc.dom.get_by_ref_mut(ws).unwrap().properties;
+            props.insert(ustr("StreamingEnabled"), Variant::Bool(true));
+            props.insert(ustr("StreamingTargetRadius"), Variant::Int32(256));
+            for i in 0..2000 {
+                let (x, z) = ((i % 50 - 25) as f32 * 64.0, (i / 50 - 20) as f32 * 64.0);
+                game.doc.dom.insert(
+                    ws,
+                    InstanceBuilder::new("Part")
+                        .with_name(format!("P{i}"))
+                        .with_property("Anchored", true)
+                        .with_property("CFrame", CFrame::new(Vector3::new(x, 0.0, z), Matrix3::identity())),
+                );
+            }
+            let listener = Listener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+            let (addr, invite) = (listener.addr(), listener.invite());
+            let mut server = Network::Host(Accept::Quic(listener), Vec::new());
+            let ctx = egui::Context::default();
+            let guest = Link::connect(addr, &invite).unwrap();
+            let (mut got, mut sent, mut frames) = (0, false, 0);
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while frames < 240 {
+                assert!(Instant::now() < deadline, "the guest joins");
+                server.tick(&mut game, &mut (), &ctx, 1.0 / 60.0, false).unwrap();
+                while let Some(b) = guest.recv().unwrap() {
+                    got += b.len();
+                }
+                let Network::Host(_, peers) = &server else { unreachable!() };
+                if peers.len() != 1 || !peers[0].joined {
+                    std::thread::yield_now();
+                    continue;
+                }
+                frames += 1;
+                if on && !sent {
+                    sent = true;
+                    let err = game.run_luau(Side::Server, "game.Players:GetPlayers()[1].FrustumStreaming = Enum.FrustumStreamingMode.Enabled");
+                    assert_eq!(err, None);
+                    let view = View { eye: [0.0, 5.0, 0.0], look: [1.0, 0.0, 0.0], up: [0.0, 1.0, 0.0], tan: [1.0, 0.6], range: 100_000.0 };
+                    guest.send(encode(&ToHost::View(Some(view))).unwrap(), false).unwrap();
+                }
+            }
+            let s = game.play.as_ref().unwrap();
+            let doc = s.client_doc(0, &game.doc).unwrap();
+            let ws = doc.workspace().unwrap();
+            // (x 1216 on the camera's line, and as far behind it)
+            assert_eq!(doc.find_named(ws, "P1044").is_some(), on);
+            assert!(doc.find_named(ws, "P1006").is_none());
+            bytes.push(got);
+        }
+        eprintln!("bytes to the guest: {} without its view, {} with it", bytes[0], bytes[1]);
+        assert!(bytes[1] > bytes[0]);
     }
 }
 

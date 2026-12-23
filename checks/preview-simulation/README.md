@@ -27,7 +27,7 @@ Use the Nexa-built Riot Coast place, SHA-256 `69b78d3d4405e3407eaa58edcdc504f63a
 ```sh
 git apply checks/preview-simulation/counters.patch
 cargo build --release --locked -p roblox-editor-player --bin nexa-player
-scripts/build-nexa-preview.sh
+STUDIO_PLAY_RECORD=/tmp/record.bin scripts/build-nexa-preview.sh
 git apply -R checks/preview-simulation/counters.patch
 ```
 

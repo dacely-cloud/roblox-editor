@@ -10,6 +10,8 @@ use std::collections::HashMap;
 mod budget;
 #[path = "data_config.rs"]
 mod config;
+#[path = "data_journal.rs"]
+pub mod journal;
 #[path = "data_local.rs"]
 mod local;
 #[path = "data_memory.rs"]
@@ -173,7 +175,13 @@ pub fn scratch_universe() -> u64 {
 /// If Experience Settings explicitly disabled `studio_access_to_apis_allowed`
 /// for this universe, live cloud calls stay disabled even if `live_data()` is on.
 /// `ROBLOX_EDITOR_LOCAL_DATASTORE=1` (a test aid) always keeps everything in memory.
+///
+/// An offline test copy (the website's preview, the Nexa player) has no Roblox
+/// account to ask, published or not: its data is its own (data_journal.rs).
 pub fn local_mode_for(universe: u64) -> bool {
+    if roblox_editor_core::offline::enabled() {
+        return true;
+    }
     if std::env::var("ROBLOX_EDITOR_LOCAL_DATASTORE").as_deref() == Ok("1") {
         return true;
     }
@@ -190,6 +198,7 @@ pub fn local_mode_for(universe: u64) -> bool {
 #[cfg(test)]
 thread_local! {
     static TEST_DATASTORE_DIR: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
+    static TEST_JOURNAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -245,6 +254,47 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     let universe = PLAY_UNIVERSE.load(std::sync::atomic::Ordering::Relaxed);
     install_mode(lua, local_mode_for(universe))
 }
+
+/// UpdateAsync's callback must not yield (creator docs, "Update data"). The
+/// words are Roblox's: devforum.roblox.com/t/1832335.
+const TRANSFORM: &str = r#"
+function __rs_transform(fn, ...)
+    local thread = coroutine.create(fn)
+    local result = table.pack(coroutine.resume(thread, ...))
+    if coroutine.status(thread) ~= 'dead' then
+        task.cancel(thread)
+        error('Transform function error Callbacks cannot yield', 0)
+    end
+    if not result[1] then error('Transform function error ' .. tostring(result[2]), 0) end
+    return table.unpack(result, 2, result.n)
+end
+"#;
+
+/// The local stores' file on disk. `generation` counts this process's writes:
+/// a VM whose count is behind reads the file again.
+#[cfg(not(target_arch = "wasm32"))]
+fn install_file(lua: &Lua, io: &Table, path: std::path::PathBuf) -> mlua::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static GENERATION: AtomicU64 = AtomicU64::new(0);
+    let load_path = path.clone();
+    io.set("load", lua.create_function(move |_, ()| Ok(std::fs::read_to_string(&load_path).ok()))?)?;
+    io.set("save", lua.create_function(move |_, text: String| {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+        if std::fs::write(&tmp, text.as_bytes()).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+        GENERATION.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    })?)?;
+    io.set("generation", lua.create_function(|_, ()| Ok(GENERATION.load(Ordering::Relaxed)))?)
+}
+#[cfg(target_arch = "wasm32")]
+fn install_file(_: &Lua, _: &Table, _: std::path::PathBuf) -> mlua::Result<()> {
+    Ok(())
+}
 fn install_mode(lua: &Lua, local_mode: bool) -> mlua::Result<()> {
     lua.set_app_data(State::default());
     lua.set_app_data(budget::Budget::default());
@@ -262,44 +312,25 @@ fn install_mode(lua: &Lua, local_mode: bool) -> mlua::Result<()> {
     let decode = lua
         .load("return function(s) return game:GetService('HttpService'):JSONDecode(s) end")
         .eval::<mlua::Function>()?;
-    let persist_path = local_mode.then(|| local_datastore_file(lua)).flatten();
-    let (io_load, io_save): (Value, Value) = if let Some(path) = persist_path {
-        let load_path = path.clone();
-        let save_path = path;
-        let load_fn = lua.create_function(move |lua, ()| {
-            #[cfg(not(target_arch = "wasm32"))]
-            if let Ok(text) = std::fs::read_to_string(&load_path) {
-                return Ok(Value::String(lua.create_string(&text)?));
-            }
-            let _ = (&lua, &load_path);
-            Ok(Value::Nil)
-        })?;
-        let save_fn = lua.create_function(move |_, text: String| {
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                if let Some(parent) = save_path.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                let tmp = save_path.with_extension(format!("json.tmp.{}", std::process::id()));
-                if std::fs::write(&tmp, text.as_bytes()).is_ok() {
-                    let _ = std::fs::rename(&tmp, &save_path);
-                }
-            }
-            let _ = (&save_path, text);
-            Ok(())
-        })?;
-        (Value::Function(load_fn), Value::Function(save_fn))
-    } else {
-        (Value::Nil, Value::Nil)
-    };
+    let io = lua.create_table()?;
+    #[cfg(test)]
+    let journal_wanted = TEST_JOURNAL.with(|c| c.get());
+    #[cfg(not(test))]
+    let journal_wanted = roblox_editor_core::offline::enabled();
+    if local_mode && journal_wanted {
+        journal::install(lua, &io)?;
+    } else if let Some(path) = local_mode.then(|| local_datastore_file(lua)).flatten() {
+        install_file(lua, &io, path)?;
+    }
     // The stores' and MessagingService's nesting check (remote_xfer::check_nesting).
     lua.globals().set(
         "__rs_nesting",
         lua.create_function(|_, (v, height): (Value, usize)| crate::runtime::remote_xfer::check_nesting(&v, height))?,
     )?;
+    lua.load(TRANSFORM).exec()?;
     lua.load(local::SOURCE)
         .set_name("=roblox_editor.data.local")
-        .call::<()>((local_mode, create.clone(), key_props, io_load, io_save, encode.clone(), decode))?;
+        .call::<()>((local_mode, create.clone(), key_props, io, encode.clone(), decode, budget::wire(lua)?))?;
     let register =
         lua.create_function(
             |lua,
@@ -519,10 +550,10 @@ shared.__snapshot_done=true
     #[test]
     fn local_writes_and_unpublished_errors() {
         let lua = Lua::new();
-        lua.load("__rs_lua_methods={}; game={PlaceId=0}; function warn(...) end; function __rs_nesting() end")
+        lua.load("__rs_lua_methods={}; game={PlaceId=0}; function warn(...) end; function __rs_nesting() end; function time() return 0 end")
             .exec()
             .unwrap();
-        lua.load(local::SOURCE).call::<()>(false).unwrap();
+        lua.load(local::SOURCE).call::<()>((false, Value::Nil, Value::Nil, lua.create_table().unwrap())).unwrap();
         let e = lua
             .load("return __rs_lua_methods.GetDataStore(game,'x')")
             .eval::<Value>()
@@ -530,10 +561,10 @@ shared.__snapshot_done=true
         assert!(e
             .to_string()
             .contains("You must publish this place to the web to access DataStore."));
-        lua.load(local::SOURCE).call::<()>(true).unwrap();
+        lua.load(local::SOURCE).call::<()>((true, Value::Nil, Value::Nil, lua.create_table().unwrap())).unwrap();
         lua.load("local d=__rs_lua_methods.GetDataStore(game,'x'); d:SetAsync('k',{n=2}); local v=d:GetAsync('k');v.n=3;assert(d:GetAsync('k').n==2); assert(d:RemoveAsync('k').n==2);assert(d:GetAsync('k')==nil)").exec().unwrap();
         lua.load("game.PlaceId=123").exec().unwrap();
-        lua.load(local::SOURCE).call::<()>(false).unwrap();
+        lua.load(local::SOURCE).call::<()>((false, Value::Nil, Value::Nil, lua.create_table().unwrap())).unwrap();
         let e = lua
             .load("return __rs_lua_methods.GetDataStore(game,'x')")
             .eval::<Value>()
@@ -567,6 +598,65 @@ shared.__snapshot_done=true
         experience_security::clear_security();
     }
 
+    /// Two play sessions of one preview (or two Actors) share the stores.
+    #[test]
+    fn journal_is_shared_between_vms_and_sessions() {
+        use rbx_dom_weak::InstanceBuilder;
+        use roblox_editor_core::doc::Document;
+        use crate::runtime::{RunMode, Runtime};
+        TEST_JOURNAL.with(|c| c.set(true));
+        let start = |src: &str| {
+            let mut d = Document::new_place();
+            let parent = d.find_child(d.dom.root_ref(), "ServerScriptService").unwrap();
+            let script = d.dom.insert(parent, InstanceBuilder::new("Script").with_property("Source", src.to_string()));
+            let rt = Runtime::new().unwrap();
+            rt.enter(World::new(d, RunMode::Run));
+            rt.bind_globals().unwrap();
+            install_mode(&rt.lua, true).unwrap();
+            rt.run_script(script);
+            rt
+        };
+        let finish = |rt: &Runtime| {
+            for _ in 0..40 {
+                rt.step(0.05);
+            }
+            let out = rt.world_mut().unwrap().output.clone();
+            assert!(rt.lua.load("return shared.ok == true").eval::<bool>().unwrap(), "{out:?}");
+        };
+        let a = start(r#"
+            local ds = game:GetService("DataStoreService"):GetDataStore("Shared")
+            ds:SetAsync("k", { n = 1 })
+            game:GetService("DataStoreService"):GetOrderedDataStore("Top"):SetAsync("me", 7)
+            task.wait(1)
+            assert(ds:UpdateAsync("k", function(old) return { n = old.n + 1 } end).n == 11)
+            ds:SetAsync("gone", 1) ds:RemoveAsync("gone")
+            local ok, err = pcall(ds.UpdateAsync, ds, "k", function() task.wait() return 1 end)
+            assert(not ok and string.find(err, "Callbacks cannot yield", 1, true), err)
+            ok, err = pcall(ds.UpdateAsync, ds, "k", function() error("boom", 0) end)
+            assert(not ok and string.find(err, "Transform function error boom", 1, true), err)
+            shared.ok = true
+        "#);
+        for _ in 0..4 {
+            a.step(0.05);
+        }
+        let b = start(r#"
+            local ds = game:GetService("DataStoreService"):GetDataStore("Shared")
+            assert(ds:GetAsync("k").n == 1)
+            ds:UpdateAsync("k", function(old) return { n = old.n + 9 } end)
+            shared.ok = true
+        "#);
+        finish(&b);
+        finish(&a);
+        let c = start(r#"
+            local ds = game:GetService("DataStoreService"):GetDataStore("Shared")
+            assert(ds:GetAsync("k").n == 11 and ds:GetAsync("gone") == nil)
+            assert(game:GetService("DataStoreService"):GetOrderedDataStore("Top"):GetAsync("me") == 7)
+            shared.ok = true
+        "#);
+        finish(&c);
+        TEST_JOURNAL.with(|c| c.set(false));
+    }
+
     #[test]
     fn offline_datastore_disk_persistence_versions_listing_and_all_scopes() {
         use rbx_dom_weak::InstanceBuilder;
@@ -598,6 +688,10 @@ shared.__snapshot_done=true
             rt.enter(World::new(d, RunMode::Run));
             rt.bind_globals().unwrap();
             install_mode(&rt.lua, true).unwrap();
+            rt.lua
+                .load("shared.clock = 0; local real = DateTime; DateTime = setmetatable({ now = function() return { UnixTimestampMillis = real.now().UnixTimestampMillis + shared.clock } end }, { __index = real })")
+                .exec()
+                .unwrap();
             rt.run_script(script);
             for _ in 0..30 {
                 rt.step(0.05);
@@ -622,8 +716,11 @@ shared.__snapshot_done=true
 
             local setOpts = Instance.new("DataStoreSetOptions")
             setOpts:SetMetadata({ tag = "v1" })
+            -- A key keeps one version for each UTC hour: v0 is written over.
+            local v0 = ds:SetAsync("p1", { gold = 5 })
             local v1 = ds:SetAsync("p1", { gold = 10 }, { 101 }, setOpts)
-            assert(type(v1) == "string")
+            assert(type(v1) == "string" and v1 ~= v0 and ds:GetVersionAsync("p1", v0) == nil)
+            shared.clock += 3600000
             local v2 = ds:SetAsync("p1", { gold = 25 }, { 101, 202 })
             assert(type(v2) == "string" and v2 ~= v1)
             ds:SetAsync("p2", { gold = 50 })
@@ -717,7 +814,7 @@ shared.__snapshot_done=true
             local v2 = ds_other:GetAsync("v2_id")
             local old_val, old_info = ds:GetVersionAsync("p1", v1)
             assert(old_val and old_val.gold == 10 and old_info:GetMetadata().tag == "v1")
-            local at_val = ds:GetVersionAtTimeAsync("p1", old_info.UpdatedTime + 100000)
+            local at_val = ds:GetVersionAtTimeAsync("p1", old_info.UpdatedTime + 3660000)
             assert(at_val and at_val.gold == 25)
 
             local vp = ds:ListVersionsAsync("p1", Enum.SortDirection.Descending, 0, 0, 10)

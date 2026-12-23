@@ -209,6 +209,8 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         })
     })?)?;
     ctx.set("poll",lua.globals().get::<mlua::Function>("__ws_poll")?)?;
+    ctx.set("offline",lua.create_function(|_,()| Ok(roblox_editor_core::assets::offline()))?)?;
+    ctx.set("bulk",lua.load(bulk::SOURCE).set_name("=roblox_editor.web_social.bulk").call::<Table>(lua.create_table()?)?)?;
     lua.globals()
         .set("__ws_send", ctx.get::<mlua::Function>("send")?)?;
     let module: Table = lua
@@ -221,6 +223,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         let (k, v) = entry?;
         target.set(k, v)?
     }
+    lua.globals().set("__ws_test_subscription", module.get::<mlua::Function>("subscribed")?)?;
     lua.set_named_registry_value("web_social.purchase", module)
 }
 
@@ -229,6 +232,23 @@ local ctx=...
 local pending={};local client={};local queue={};local active;local waiting={}
 local module={methods={}};local bound_handlers={}
 local names={PromptPurchase='Asset',PromptGamePassPurchase='GamePass',PromptProductPurchase='Product',PromptBundlePurchase='Bundle',PromptSubscriptionPurchase='Subscription',PromptPremiumPurchase='RobloxSubscription',PromptRobloxSubscriptionPurchase='RobloxSubscription'}
+-- Prompts of other shapes: several items, a Robux transfer, a commerce product.
+local function service_of(kind) return game:GetService(kind=='Commerce' and 'CommerceService' or 'MarketplaceService') end
+-- With no web there are no product details. The prompt then sells a test item
+-- in its place, so a game's receipts and finished events can still be tried.
+local noted=false
+local subscribed={} -- test subscriptions, by player and id
+function module.subscribed(user,id) return subscribed[user..':'..id]==true end
+local ownable={Asset=true,GamePass=true,Bundle=true} -- (a product can be bought again)
+local function test_item(request)
+    if not (ctx.offline and ctx.offline()) then return end
+    if not noted then
+        noted=true;(ctx.warn or warn)('MarketplaceService: Roblox cannot be reached, so purchase prompts offer test items. Test purchases spend no Robux and give nothing on Roblox.')
+    end
+    if request.kind=='RobloxSubscription' then return {products={{periodType='Month',localizedPriceDisplayString='Test',productKey={id='test'}}}} end
+    return {Name='Test '..(({GamePass='pass',Product='product'})[request.kind] or string.lower(request.kind))..' '..tostring(request.id),PriceInRobux=0,
+        __owned=__ws_owned and ownable[request.kind] and __ws_owned(request.kind,request.player.UserId,request.id) or nil}
+end
 local events={Asset='PromptPurchaseFinished',GamePass='PromptGamePassPurchaseFinished',Product='PromptProductPurchaseFinished',Bundle='PromptBundlePurchaseFinished',Subscription='PromptSubscriptionPurchaseFinished'}
 local function guid() return ctx.guid and ctx.guid() or game:GetService('HttpService'):GenerateGUID(false) end
 local function schedule(f) if ctx.schedule then ctx.schedule(f) else task.spawn(f) end end
@@ -236,29 +256,57 @@ local function fire(request,purchased)
     if request.kind=='RobloxSubscription' then
         ctx.fire(request.service,'PromptRobloxSubscriptionPurchaseFinished',request.player,purchased);return
     end
-    if purchased and ctx.owned then ctx.owned(request.kind,request.player.UserId,request.id) end
+    if request.kind=='RobuxTransfer' then return end
+    if request.kind=='Commerce' then ctx.fire(request.service,'PromptCommerceProductPurchaseFinished',request.player,request.id);return end
+    if request.kind=='Bulk' then
+        local success=Enum.MarketplaceItemPurchaseStatus.Success;local statuses={}
+        for _,item in request.id do if purchased then statuses[item.id]=success end end
+        local status=ctx.bulk.dismiss_status(purchased and 'Success' or request.error and 'Error' or 'Request')
+        ctx.fire(request.service,'PromptBulkPurchaseFinished',request.player,status,ctx.bulk.results(request.id,statuses));return
+    end
+    if purchased and ctx.owned and ownable[request.kind] then ctx.owned(request.kind,request.player.UserId,request.id) end
+    if purchased and request.kind=='Subscription' and request.test then
+        subscribed[request.player.UserId..':'..request.id]=true
+        if ctx.server() then ctx.fire(game:GetService('Players'),'UserSubscriptionStatusChanged',request.player,request.id) end
+    end
     local who=request.kind=='Product' and request.player.UserId or request.player
     ctx.fire(request.service,events[request.kind],who,request.id,purchased)
 end
+local deliver
 local function receipt(request)
-    if request.kind~='Product' or request.receipt then return end
-    request.receipt={PurchaseId=guid(),PlayerId=request.player.UserId,ProductId=request.id,
-        PlaceIdWherePurchased=ctx.place and ctx.place() or game.PlaceId,
-        CurrencySpent=request.price or 0,CurrencyType=ctx.robux or Enum.CurrencyType.Robux,
-        ReceiptType=ctx.receipt_type or Enum.ReceiptType.DeveloperProduct}
-    waiting[request.receipt.PurchaseId]={request=request,running=false}
+    if request.receipt or request.kind~='Product' and request.kind~='RobuxTransfer' then return end
+    local base={PlaceIdWherePurchased=ctx.place and ctx.place() or game.PlaceId}
+    if request.kind=='Product' then
+        request.receipt=base
+        base.PurchaseId=guid();base.PlayerId=request.player.UserId;base.ProductId=request.id
+        base.CurrencySpent=request.price or 0;base.CurrencyType=ctx.robux or Enum.CurrencyType.Robux
+        base.ReceiptType=ctx.receipt_type or Enum.ReceiptType.DeveloperProduct
+        deliver(request,base,'DeveloperProduct')
+    elseif request.kind=='RobuxTransfer' then
+        request.receipt=base
+        -- (a receiver who is not in this server has the receipt at the next join)
+        for kind,user in {RobuxTransferSender=request.player.UserId,RobuxTransferReceiver=request.id.receiver} do
+            if game:GetService('Players'):GetPlayerByUserId(user) then
+                deliver(request,{PurchaseId=guid(),PlayerId=user,PlaceIdWherePurchased=base.PlaceIdWherePurchased,CurrencySpent=request.id.amount,ReceiptType=Enum.ReceiptType[kind],TransferRequestId=request.id.transfer},kind)
+            end
+        end
+    end
+end
+function deliver(request,new,kind)
+    waiting[new.PurchaseId]={request=request,receipt=new,kind=kind,running=false}
     for id,entry in waiting do
-        local bindings=bound_handlers.DeveloperProduct
-        local bound=bindings and (bindings.products[entry.request.id] or bindings.catchall)
+        local bindings=bound_handlers[entry.kind]
+        local bound=bindings and (bindings.products[entry.receipt.ProductId] or bindings.catchall)
         local callback
         if bound then callback=bound.callback
+        elseif entry.kind~='DeveloperProduct' then callback=nil
         elseif ctx.callback then callback=ctx.callback(entry.request.service)
         else callback=__rs_get_callback(entry.request.service,'ProcessReceipt') end
         if callback then
-            if entry.request.player.UserId==request.player.UserId and not entry.running then
+            if entry.receipt.PlayerId==new.PlayerId and not entry.running then
                 entry.running=true
                 schedule(function()
-                    local results=table.pack(pcall(callback,entry.request.receipt));entry.running=false
+                    local results=table.pack(pcall(callback,entry.receipt));entry.running=false
                     if not results[1] then error(results[2],0) end
                     local decision=results[2]
                     if bound then
@@ -296,7 +344,7 @@ function module.confirm(token)
     local request=client[token]
     if not request or request.closed or request.purchased or request.error then return end
     request.purchased=true
-    if ctx.peer() and not ctx.server() then ctx.send(request.service,'purchase',token,request.price)
+    if ctx.peer() and not ctx.server() then ctx.send(request.service,'purchase',token,request.price,request.test)
     else
         local server=pending[token];if server then server.purchased=true;receipt(server) end
         if request.kind=='RobloxSubscription' and ctx.mock_subscription then ctx.mock_subscription(request.player) end
@@ -321,7 +369,7 @@ function module.confirm(token)
     if request.cancel then request.cancel.Visible=false end
     task.delay(math.max(0,1-(os.clock()-started)),function()
         if request.closed then return end
-        request.label.Text='Your purchase of '..(request.name or tostring(request.id))..' succeeded!'
+        request.label.Text=request.done or 'Your purchase of '..(request.name or tostring(request.id))..' succeeded!'
         request.cancel.Text='OK';request.cancel.Visible=true
     end)
 end
@@ -366,7 +414,7 @@ local function render(request)
     local gui=Instance.new('ScreenGui');gui.Name='PurchasePrompt';gui.ResetOnSpawn=false;gui.DisplayOrder=1000
     local frame=Instance.new('Frame');frame.Name='ProductPurchasePrompt';frame.Size=UDim2.fromOffset(440,280);frame.Position=UDim2.new(.5,-220,.5,-140);frame.BackgroundColor3=Color3.fromRGB(35,37,39);frame.Parent=gui
     local title=Instance.new('TextLabel');title.Name='Title';title.Size=UDim2.new(1,-32,0,40);title.Position=UDim2.fromOffset(16,12);title.BackgroundTransparency=1;title.TextColor3=Color3.new(1,1,1);title.TextSize=22;title.Text=request.error and 'Error' or 'Buy item';title.Parent=frame
-    local label=Instance.new('TextLabel');label.Name='Message';label.Size=UDim2.new(1,-32,0,92);label.Position=UDim2.fromOffset(16,58);label.BackgroundTransparency=1;label.TextColor3=Color3.new(1,1,1);label.TextSize=18;label.TextWrapped=true;label.Text=request.error and (request.message or 'Your purchase failed because something went wrong. Your account has not been charged. Please try again later.') or ('Would you like to buy "'..request.name..'"?');label.Parent=frame
+    local label=Instance.new('TextLabel');label.Name='Message';label.Size=UDim2.new(1,-32,0,92);label.Position=UDim2.fromOffset(16,58);label.BackgroundTransparency=1;label.TextColor3=Color3.new(1,1,1);label.TextSize=18;label.TextWrapped=true;label.Text=request.error and (request.message or 'Your purchase failed because something went wrong. Your account has not been charged. Please try again later.') or request.question or ('Would you like to buy "'..request.name..'"?');label.Parent=frame
     local disclaimer=Instance.new('TextLabel');disclaimer.Name='TestPurchaseText';disclaimer.Size=UDim2.new(1,-32,0,42);disclaimer.Position=UDim2.fromOffset(16,152);disclaimer.BackgroundTransparency=1;disclaimer.TextColor3=Color3.fromRGB(190,190,190);disclaimer.TextSize=14;disclaimer.TextWrapped=true;disclaimer.Text='This is a test purchase. Your account will not be charged.';disclaimer.Visible=not request.error;disclaimer.Parent=frame
     local cancel=Instance.new('TextButton');cancel.Name='Cancel';cancel.Modal=true;cancel.Size=UDim2.fromOffset(192,40);cancel.Position=UDim2.fromOffset(16,220);cancel.Text=request.error and 'OK' or 'Cancel';cancel.TextSize=18;cancel.Parent=frame
     local buy=Instance.new('TextButton');buy.Name='Buy';buy.Modal=true;buy.Size=UDim2.fromOffset(192,40);buy.Position=UDim2.fromOffset(232,220);buy.Text='Buy';buy.TextSize=18;buy.Visible=not request.error;buy.Parent=frame
@@ -386,6 +434,24 @@ function module.pump()
         local ok,info=pcall(function()
             if request.kind=='RobloxSubscription' then return subscription_info() end
             if ctx.metadata then return ctx.metadata(request.kind,request.id) end
+            if request.kind=='RobuxTransfer' then
+                request.question=string.format('Send %d Robux to user %d?',request.id.amount,request.id.receiver);request.done='Test transfer sent. No Robux were moved.'
+                return {Name='Robux transfer',PriceInRobux=request.id.amount}
+            elseif request.kind=='Bulk' then
+                local total=0
+                for _,item in request.id do
+                    local ok,info=pcall(function()
+                        if item.type=='AvatarBundle' then return __ws_bundle_details(tonumber(item.id)) end
+                        return game:GetService('MarketplaceService'):GetProductInfoAsync(tonumber(item.id),Enum.InfoType.Asset)
+                    end)
+                    item.priceRobux=ok and (info.PriceInRobux or info.priceInRobux or info.price) or 0;total+=item.priceRobux
+                    if not ok and not test_item(request) then error(info,0) end
+                end
+                request.question=string.format('Would you like to buy %d item%s?',#request.id,#request.id==1 and '' or 's');request.done='Your purchase succeeded!'
+                return {Name='Avatar items',PriceInRobux=total}
+            elseif request.kind=='Commerce' then
+                return game:GetService('CommerceService'):GetCommerceProductInfoAsync(request.id)
+            end
             local m=game:GetService('MarketplaceService')
             if request.kind=='Subscription' then return m:GetSubscriptionProductInfoAsync(request.id) end
             local info=request.kind=='Bundle' and __ws_bundle_details(request.id) or m:GetProductInfoAsync(request.id,Enum.InfoType[request.kind])
@@ -395,6 +461,10 @@ function module.pump()
             return info
         end)
         if request.closed then return end
+        if not ok then
+            local test=test_item(request)
+            if test then ok,info,request.test=true,test,true end
+        end
         request.error=not ok
         if ok and request.kind=='RobloxSubscription' then
             if type(info)~='table' then request.error=true;info={} end
@@ -421,7 +491,7 @@ function module.pump()
             request.price=info.PriceInRobux or info.priceInRobux or info.price or (info.product and info.product.priceInRobux) or 0
             if info.__owned then request.error=true;request.message='You already own this item. Your account has not been charged.'
             elseif info.IsForSale==false or info.isForSale==false or (info.product and info.product.isForSale==false) then request.error=true;request.message='This item is not currently for sale. Your account has not been charged.' end
-            if pending[request.token] then pending[request.token].price=request.price end
+            if pending[request.token] then pending[request.token].price=request.price;pending[request.token].test=request.test end
         end
         render(request)
     end)
@@ -452,15 +522,22 @@ local function local_prompt(service,token,player,kind,id)
     module.pump()
 end
 function module.receive(service,sender,verb,token,a,b,c)
-    service=ctx.service and ctx.service() or game:GetService('MarketplaceService')
-    if verb=='prompt' and not ctx.server() then return local_prompt(service,token,a,b,c) end
+    if verb=='prompt' and not ctx.server() then return local_prompt(ctx.service and ctx.service() or service_of(b),token,a,b,c) end
     if not ctx.server() then return end
     local request=pending[token]
     if not request or request.player~=sender then return end
     if verb=='purchase' and not request.purchased then
-        request.purchased=true;request.price=tonumber(a) or 0;receipt(request)
+        request.purchased=true;request.price=tonumber(a) or 0;request.test=b==true and ctx.offline and ctx.offline() or nil;receipt(request)
         if request.kind=='RobloxSubscription' and ctx.mock_subscription then ctx.mock_subscription(request.player) end
     elseif verb=='complete' then complete_server(token,sender,a) end
+end
+local function prompt(service,player,kind,id)
+    local token=guid()
+    if ctx.server() then
+        pending[token]={service=service,player=player,kind=kind,id=id}
+        if ctx.peer() then ctx.send(service,'prompt',token,player,kind,id);return end
+    end
+    local_prompt(service,token,player,kind,id)
 end
 function module.methods.BindReceiptHandler(service,kind,callback,filter)
     if kind==nil then error('Argument 1 missing or nil',2) end
@@ -527,13 +604,49 @@ for method,kind in names do
                 else error('MarketplaceService:PromptPurchase() second argument is not a valid '..(kind=='Product' and 'productId' or 'assetId')..' (supplied '..(kind=='Product' and 'productId' or 'assetId')..' was less than 0)',0) end
             end
         end
-        local token=guid()
-        if ctx.server() then
-            pending[token]={service=service,player=player,kind=kind,id=id}
-            if ctx.peer() then ctx.send(service,'prompt',token,player,kind,id);return end
-        end
-        local_prompt(service,token,player,kind,id)
+        prompt(service,player,kind,id)
     end
+end
+-- (Roblox publishes that these calls throw, not the words: the texts are ours)
+function module.methods.PromptBulkPurchase(service,player,items,options)
+    if player==nil then error('Argument 1 missing or nil',0) end
+    if not ctx.isplayer(player) then error('MarketplaceService:PromptBulkPurchase() first argument must be a Player',0) end
+    if items==nil then error('Argument 2 missing or nil',0) end
+    if type(items)~='table' then error('Unable to cast value to Array',0) end
+    if not ctx.server() then error('PromptBulkPurchase can only be called from the server',0) end
+    if #items==0 then error('MarketplaceService:PromptBulkPurchase() needs at least one line item',0) end
+    if #items>20 then error('MarketplaceService:PromptBulkPurchase() accepts at most 20 line items',0) end
+    local list={}
+    for i,item in ipairs(items) do
+        local kind=type(item)=='table' and item.Type
+        if typeof(kind)~='EnumItem' or kind.EnumType~=Enum.MarketplaceProductType then error(string.format('MarketplaceService:PromptBulkPurchase() line item %d has no Enum.MarketplaceProductType as Type',i),0) end
+        local id=tonumber(item.Id)
+        if not id or id<=0 then error(string.format('MarketplaceService:PromptBulkPurchase() line item %d has no valid Id',i),0) end
+        local choices=item.PurchaseOptions
+        if choices~=nil then
+            if type(choices)~='table' or #choices>1 then error('MarketplaceService:PromptBulkPurchase() supports only one purchase option for each line item',0) end
+            if choices[1] and choices[1].Type~=Enum.PurchaseOption.Permanent then error('MarketplaceService:PromptBulkPurchase() no longer accepts timed options',0) end
+        end
+        table.insert(list,{id=tostring(item.Id),type=kind.Name,priceRobux=0,purchasableState='Purchasable'})
+    end
+    prompt(service,player,'Bulk',list)
+end
+function module.methods.PromptRobuxTransferAsync(service,sender,receiver,amount)
+    if not ctx.isplayer(sender) then error('PromptRobuxTransferAsync: sender must be a valid Player',0) end
+    receiver,amount=tonumber(receiver),tonumber(amount)
+    if not receiver or receiver<=0 or receiver%1~=0 then error('PromptRobuxTransferAsync: receiverUserId must be a positive integer',0) end
+    if not amount or amount<=0 or amount%1~=0 then error('PromptRobuxTransferAsync: amount must be a positive integer',0) end
+    if not ctx.server() then error('Can only call PromptRobuxTransferAsync from Script with RunContext = Server',0) end
+    if not coroutine.isyieldable() then error('thread is not yieldable',0) end
+    local id=guid()
+    prompt(service,sender,'RobuxTransfer',{receiver=receiver,amount=amount,transfer=id})
+    task.wait()
+    return id
+end
+function module.methods.PromptCommerceProductPurchase(service,player,id)
+    if not ctx.isplayer(player) then error('Argument 1 missing or nil',0) end
+    if id==nil then error('Argument 2 missing or nil',0) end
+    prompt(service,player,'Commerce',tostring(id))
 end
 return module
 "#;
@@ -659,6 +772,54 @@ assert(ctx.log[2][1]=='receipt')
 local r=ctx.log[2][2];assert(r.CurrencySpent==7 and r.ReceiptType=='DeveloperProduct');assert(r.ProductId==7 and r.PlayerId==123 and r.PlaceIdWherePurchased==10000000000008 and r.CurrencyType=='Robux')
 probe.close('2')
 assert(ctx.log[3][1]=='PromptProductPurchaseFinished' and ctx.log[3][4]==true)
+"#).exec()
+    }
+    /// Without a connection a prompt sells a test item: the receipt and the
+    /// finished event come as for a real purchase, and Output says so once.
+    #[test]
+    fn offline_prompts_sell_test_items_and_every_kind_finishes() -> mlua::Result<()> {
+        let lua = Lua::new();
+        lua.globals().set("source", SOURCE)?;
+        lua.load(r#"
+local kinds={MarketplaceProductType={AvatarAsset={Name='AvatarAsset'}},MarketplaceItemPurchaseStatus={Success='Success'},InfoType={Product='Product'},
+ ReceiptType={RobuxTransferSender='RobuxTransferSender',RobuxTransferReceiver='RobuxTransferReceiver'}}
+kinds.MarketplaceProductType.AvatarAsset.EnumType=kinds.MarketplaceProductType
+local player={UserId=123,FindFirstChild=function() end}
+Enum=kinds;typeof=function(v) return v==player and 'Instance' or v==kinds.MarketplaceProductType.AvatarAsset and 'EnumItem' or type(v) end
+task={wait=function() end}
+local market={GetProductInfoAsync=function() error('no web',0) end}
+local commerce={GetCommerceProductInfoAsync=function() error('no web',0) end}
+game={PlaceId=5,GetService=function(_,n) return n=='CommerceService' and commerce or n=='Players' and {GetPlayerByUserId=function(_,id) return id==123 and player or nil end} or market end}
+Instance={new=function() return {Activated={Connect=function() end},Destroy=function() end} end}
+UDim2={fromOffset=function() end,new=function() end};Color3={fromRGB=function() end,new=function() end}
+task.delay=function(_,f) f() end
+local log,warned,seq={},0,0
+local ctx={offline=function() return true end,warn=function() warned+=1 end,server=function() return true end,peer=function() return false end,
+ isplayer=function(p) return p==player end,guid=function() seq+=1;return tostring(seq) end,schedule=function(f) f() end,
+ robux='Robux',receipt_type='DeveloperProduct',granted='PurchaseGranted',processed='Processed',not_processed='NotProcessedYet',
+ receipt_name=function(x) return x end,connection=function() end,callback=function() return function(r) table.insert(log,{'receipt',r});return 'PurchaseGranted' end end,
+ owned=function(kind,user,id) assert(type(id)=='number' and kind~='Product') end,
+ bulk={dismiss_status=function(s) return s end,results=function(items,statuses) return {n=#items,status=statuses['11']} end},
+ fire=function(_,name,...) table.insert(log,{name,...}) end}
+local m=assert(loadstring(source))(ctx)
+m.methods.PromptProductPurchase(market,player,7);m.confirm('1');m.close('1')
+assert(log[1][1]=='receipt' and log[1][2].ProductId==7 and log[1][2].CurrencySpent==0)
+assert(log[2][1]=='PromptProductPurchaseFinished' and log[2][2]==123 and log[2][4]==true)
+m.methods.PromptCommerceProductPurchase(commerce,player,'abc');local token=tostring(seq);m.close(token)
+assert(log[3][1]=='PromptCommerceProductPurchaseFinished' and log[3][3]=='abc')
+local asset=kinds.MarketplaceProductType.AvatarAsset
+m.methods.PromptBulkPurchase(market,player,{{Type=asset,Id='11'}},{});token=tostring(seq);m.confirm(token);m.close(token)
+assert(log[4][1]=='PromptBulkPurchaseFinished' and log[4][3]=='Success' and log[4][4].status=='Success')
+m.methods.PromptBulkPurchase(market,player,{{Type=asset,Id='11'}},{});m.close(tostring(seq))
+assert(log[5][3]=='Request' and log[5][4].status==nil)
+m.methods.BindReceiptHandler(market,'RobuxTransferSender',function(r) table.insert(log,{'transfer',r});return 'Processed' end)
+local got;coroutine.wrap(function() got=m.methods.PromptRobuxTransferAsync(market,player,55,20) end)();token=tostring(seq);m.confirm(token);m.close(token)
+assert(log[6][1]=='transfer' and log[6][2].CurrencySpent==20 and log[6][2].TransferRequestId==got and log[7]==nil)
+m.methods.PromptSubscriptionPurchase(market,player,'EXP-1');token=tostring(seq);m.confirm(token);m.close(token)
+assert(log[7][1]=='UserSubscriptionStatusChanged' and log[7][2]==player and log[7][3]=='EXP-1' and m.subscribed(123,'EXP-1'))
+assert(log[8][1]=='PromptSubscriptionPurchaseFinished' and log[8][3]=='EXP-1' and log[8][4]==true)
+assert(warned==1)
+for _,bad in {{},{{Type=asset,Id='x'}},{{Id='1'}},{{Type=asset,Id='1',PurchaseOptions={{Type='Timed'}}}}} do assert(not pcall(m.methods.PromptBulkPurchase,market,player,bad,{})) end
 "#).exec()
     }
 }

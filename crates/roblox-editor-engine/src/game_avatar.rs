@@ -220,4 +220,19 @@ mod tests {
         assert!(r.player_packs);
         assert_eq!(r.clips, vec![("walk", vec![21])]);
     }
+
+    #[test]
+    fn the_rules_decide_over_the_property_they_write() {
+        let starter = |d: &mut Document| {
+            let root = d.dom.root_ref();
+            let sp = InstanceBuilder::new("StarterPlayer").with_property("AllowCustomAnimations", false);
+            d.dom.insert(root, sp);
+        };
+        let mut d = place(InstanceBuilder::new("AvatarAnimationRules"));
+        starter(&mut d);
+        assert!(rules(&d).player_packs);
+        let mut d = place(InstanceBuilder::new("AvatarBodyRules"));
+        starter(&mut d);
+        assert!(!rules(&d).player_packs);
+    }
 }

@@ -39,7 +39,7 @@ use roblox_editor_core::doc::{Mark, Marks, Reader};
 mod offline_motion;
 #[path = "anim_graph.rs"]
 mod anim_graph;
-use anim_graph::{Composition, GraphPlayback};
+use anim_graph::{Composition, GraphPlayback, RootMove};
 use crate::anim_replicate::GraphParams;
 
 static EMPTY_USTR: OnceLock<Ustr> = OnceLock::new();
@@ -202,14 +202,6 @@ pub struct Seq {
     has_root_motion: bool,
 }
 
-#[derive(Clone, Copy, Debug)]
-struct RootMotionCache {
-    start: Xform,
-    end: Xform,
-    last_time: f64,
-    last_cf: Xform,
-}
-
 struct Track {
     me: Value,
     anim: Value,
@@ -235,7 +227,6 @@ struct Track {
     fade_elapsed: f64,
     time: f64,
     prev_time: f64,
-    rm_cache: Option<RootMotionCache>,
     looped: bool,
     looped_set: bool,
     priority: Value,
@@ -260,15 +251,6 @@ struct Track {
     /// the originating server Player ref so publish() forwards the slot to
     /// all OTHER clients without echoing back to the originator.
     origin_player: Option<Ref>,
-}
-
-impl Track {
-    fn pose_source(&self) -> Option<(&Rc<Seq>, f64, f64)> {
-        match &self.graph {
-            Some(node) => node.primary(),
-            None => Some((self.seq.as_ref()?, self.prev_time, self.time)),
-        }
-    }
 }
 
 #[derive(Default)]
@@ -1388,7 +1370,6 @@ fn take_arrival(lua: &Lua, r: Ref) -> mlua::Result<()> {
             if let Some(seq) = &seq {
                 st.seq = Some(seq.clone());
                 st.graph = GraphPlayback::new(seq, &id);
-                st.rm_cache = None;
                 if !st.looped_set {
                     st.looped = seq.looped;
                 }
@@ -2125,11 +2106,11 @@ fn write_facs(lua: &Lua, face_controls: &[Ref], tracks_list: &[PoseTrack]) -> ml
     for key in keys {
         samples.clear();
         let sample = |t: &PoseTrack| {
-            Ok::<_, std::convert::Infallible>(t.seq.facs.get(&key).map(|keys| sample_float_keys(keys, t.time)))
+            Ok::<_, std::convert::Infallible>(t.seq.facs.get(&key).map(|keys| (sample_float_keys(keys, t.time), 1.0f32)))
         };
-        for (tr, value) in composed(tracks_list, |t| t.composition, sample, Composition::scalar) {
-            if let Ok(Some(v)) = value {
-                samples.push((tr.rank, v, tr.weight));
+        for (tr, value) in composed(tracks_list, |t| t.composition.as_ref(), sample, Composition::scalar) {
+            if let Ok(Some((v, share))) = value {
+                samples.push((tr.rank, v, tr.weight * share as f64));
             }
         }
         if let Some(v) = blend_scalar(&mut samples) {
@@ -2185,7 +2166,7 @@ struct NativePoseTrack<'a> {
     rank: i64,
     time: f64,
     retargeter: Option<&'a Retargeter>,
-    composition: Option<Composition>,
+    composition: Option<&'a Composition>,
 }
 
 // Each ordinary track occupies one slot. Binary graph operations consume
@@ -2194,18 +2175,22 @@ struct NativePoseTrack<'a> {
 #[inline]
 fn composed<'a, T, V, E>(
     tracks: &'a [T],
-    op: impl Fn(&T) -> Option<Composition>,
+    op: impl Fn(&'a T) -> Option<&'a Composition>,
     sample: impl Fn(&T) -> Result<Option<V>, E>,
-    mix: impl Fn(Composition, Option<V>, Option<V>) -> Option<V>,
+    mix: impl Fn(&Composition, Option<V>, Option<V>) -> Option<V>,
 ) -> impl Iterator<Item = (&'a T, Result<Option<V>, E>)> {
     fn branch<'a, T, V, E>(
         tracks: &mut std::slice::Iter<'a, T>,
-        op: &impl Fn(&T) -> Option<Composition>,
+        op: &impl Fn(&'a T) -> Option<&'a Composition>,
         sample: &impl Fn(&T) -> Result<Option<V>, E>,
-        mix: &impl Fn(Composition, Option<V>, Option<V>) -> Option<V>,
+        mix: &impl Fn(&Composition, Option<V>, Option<V>) -> Option<V>,
     ) -> Result<Option<V>, E> {
         let track = tracks.next().expect("compiled graph operand");
         match op(track) {
+            Some(c) if c.unary() => {
+                let input = branch(tracks, op, sample, mix)?;
+                Ok(mix(c, input, None))
+            }
             Some(c) if c.nested => {
                 let first = branch(tracks, op, sample, mix)?;
                 let second = branch(tracks, op, sample, mix)?;
@@ -2325,62 +2310,72 @@ fn sample_root_channel(lua: &Lua, seq: &Seq, t: f64) -> mlua::Result<Option<Xfor
     Ok(seq.keys.get(&rk).and_then(|keys| sample_keys(keys, t)))
 }
 
+/// One operand of a track's root motion.
+struct RootOperand {
+    step: Option<(Rc<Seq>, RootMove)>,
+    composition: Option<Composition>,
+}
+
+/// How far a clip moved its root in one update, seen from where it was.
+fn root_delta(lua: &Lua, seq: &Seq, step: RootMove) -> mlua::Result<Xform> {
+    let at = |time| Ok::<_, mlua::Error>(sample_root_channel(lua, seq, time)?.unwrap_or_else(super::anim_ik::ident));
+    let turn = |cf: &Xform| Quat::from_mat3(&cf.rot).normalize();
+    let (from, to) = (at(step.from)?, at(step.to)?);
+    let (mut position, mut rotation) = (from.pos, turn(&from));
+    if let Some((left, entered)) = step.wrap {
+        let (left, entered) = (at(left)?, at(entered)?);
+        position += entered.pos - left.pos;
+        rotation = (turn(&entered) * turn(&left).conjugate() * rotation).normalize();
+    }
+    let back = rotation.conjugate();
+    let rot = Mat3::from_quat((back * turn(&to)).normalize());
+    Ok(Xform { pos: back * (to.pos - position), rot })
+}
+
 /// Evaluates and blends `Animator.RootMotion` and `Animator.RootMotionWeight`
 /// for one rig's active tracks when at least one track carries a root-level
-/// `HumanoidRootPart` channel.
+/// `HumanoidRootPart` channel. Inside a graph each clip's movement passes the
+/// same masks, layers and weights as its pose.
 fn update_rig_root_motion(lua: &Lua, list: &[Ref], scale: f32) -> mlua::Result<()> {
+    let joint = root_motion_key().1;
     let mut by_owner: Vec<(Ref, Vec<(i64, Xform, f64)>)> = Vec::new();
+    let mut operands = Vec::new();
     for &r in list {
-        let (owner, seq, rank_v, weight, prev_time, curr_time, cached) = {
+        operands.clear();
+        let (owner, rank_v, weight) = {
             let t = tracks(lua);
             let Some(st) = t.all.get(&r) else { continue };
-            let Some((seq, prev, now)) = st.pose_source().filter(|(s, _, _)| s.has_root_motion) else { continue };
             if st.weight < MIN_BLEND_WEIGHT {
                 continue;
             }
-            (st.owner, seq.clone(), rank(&st.priority), st.weight, prev, now, st.rm_cache)
-        };
-        let mut cache = match cached {
-            Some(c) => c,
-            None => {
-                let start = sample_root_channel(lua, &seq, 0.0)?.unwrap_or_else(super::anim_ik::ident);
-                let end = sample_root_channel(lua, &seq, seq.length)?.unwrap_or(start);
-                RootMotionCache { start, end, last_time: 0.0, last_cf: start }
+            let Some(seq) = &st.seq else { continue };
+            if let Some(graph) = &st.graph {
+                graph.moves(|step, composition| {
+                    let step = step.filter(|(seq, _)| seq.has_root_motion).map(|(seq, step)| (seq.clone(), step));
+                    operands.push(RootOperand { step, composition });
+                });
+            } else if seq.has_root_motion {
+                let (from, to) = (st.prev_time, st.time);
+                let anew = seq.length > 0.0 && (to - from).abs() > seq.length * 0.5;
+                let wrap = anew.then_some(if from > to { (seq.length, 0.0) } else { (0.0, seq.length) });
+                operands.push(RootOperand { step: Some((seq.clone(), RootMove { from, to, wrap })), composition: None });
             }
+            (st.owner, rank(&st.priority), st.weight)
         };
-        let prev_cf = if (prev_time - cache.last_time).abs() <= 1e-5 {
-            cache.last_cf
-        } else {
-            sample_root_channel(lua, &seq, prev_time)?.unwrap_or_else(super::anim_ik::ident)
+        let sample = |o: &RootOperand| {
+            let Some((seq, step)) = &o.step else { return Ok(None) };
+            root_delta(lua, seq, *step).map(|delta| Some((delta, 1.0f32)))
         };
-        let mut p_prev = prev_cf.pos;
-        let mut q_prev = Quat::from_mat3(&prev_cf.rot).normalize();
-        if seq.length > 0.0 && (curr_time - prev_time).abs() > seq.length * 0.5 {
-            let q_start = Quat::from_mat3(&cache.start.rot).normalize();
-            let q_end = Quat::from_mat3(&cache.end.rot).normalize();
-            if prev_time > curr_time {
-                p_prev += cache.start.pos - cache.end.pos;
-                q_prev = (q_start * q_end.conjugate() * q_prev).normalize();
+        let mix = |op: &Composition, a, b| op.pose(joint, a, b);
+        for (_, value) in composed(&operands, |o| o.composition.as_ref(), sample, mix) {
+            let value: mlua::Result<Option<(Xform, f32)>> = value;
+            let Some((delta, share)) = value? else { continue };
+            let sample = (rank_v, delta, weight * share as f64);
+            if let Some((_, samples)) = by_owner.iter_mut().find(|(o, _)| *o == owner) {
+                samples.push(sample);
             } else {
-                p_prev += cache.end.pos - cache.start.pos;
-                q_prev = (q_end * q_start.conjugate() * q_prev).normalize();
+                by_owner.push((owner, vec![sample]));
             }
-        }
-        let curr_cf = sample_root_channel(lua, &seq, curr_time)?.unwrap_or_else(super::anim_ik::ident);
-        cache.last_time = curr_time;
-        cache.last_cf = curr_cf;
-        if let Some(st) = tracks(lua).all.get_mut(&r) {
-            st.rm_cache = Some(cache);
-        }
-        let q_curr = Quat::from_mat3(&curr_cf.rot).normalize();
-        let q_inv = q_prev.conjugate();
-        let delta_pos = q_inv * (curr_cf.pos - p_prev);
-        let delta_rot = (q_inv * q_curr).normalize();
-        let delta = Xform { pos: delta_pos, rot: Mat3::from_quat(delta_rot) };
-        if let Some((_, samples)) = by_owner.iter_mut().find(|(o, _)| *o == owner) {
-            samples.push((rank_v, delta, weight));
-        } else {
-            by_owner.push((owner, vec![(rank_v, delta, weight)]));
         }
     }
     if by_owner.is_empty() {
@@ -2413,10 +2408,12 @@ fn evaluate_native_with(
                 let cf = binding.sample(name, track.keys).and_then(|k| sample_keys(k, track.time));
                 Ok::<_, std::convert::Infallible>(cf)
             })
+            .map(|cf| cf.map(|cf| (cf, 1.0)))
         };
-        for (track, value) in composed(tracks, |t| t.composition, sample, Composition::pose) {
-            if let Ok(Some(cf)) = value {
-                contributions.push((track.rank, cf, track.weight));
+        let mix = |op: &Composition, a, b| op.pose(joint.name.1, a, b);
+        for (track, value) in composed(tracks, |t| t.composition, sample, mix) {
+            if let Ok(Some((cf, share))) = value {
+                contributions.push((track.rank, cf, track.weight * share as f64));
             }
         }
         if let Some(cf) = blend(contributions, legacy) {
@@ -2442,7 +2439,6 @@ pub(crate) struct TrackClock {
     fade_elapsed: f64,
     zero_weight_steps: u8,
     playing: bool,
-    root_motion: Option<Box<RootMotionCache>>,
     graph: Option<anim_graph::GraphClock>,
 }
 
@@ -2468,7 +2464,6 @@ pub fn capture_clocks(lua: &Lua, snap: &mut crate::prediction::FrameSnapshot) {
             fade_elapsed: s.fade_elapsed,
             zero_weight_steps: s.zero_weight_steps,
             playing: s.playing,
-            root_motion: s.rm_cache.map(Box::new),
             graph: s.graph.as_ref().map(|n| n.clock()),
         });
     }
@@ -2488,8 +2483,8 @@ pub fn rewind_clocks(lua: &Lua, snap: &crate::prediction::FrameSnapshot) {
             continue;
         }
         s.time = clock.time;
-        // step_track sets prev_time from time before sampling root motion.
-        // Its prior value is never needed across a replay boundary.
+        // step_track sets prev_time from time, so its prior value is never
+        // needed across a replay boundary.
         s.speed = clock.speed;
         s.weight = clock.weight;
         s.target = clock.target;
@@ -2497,7 +2492,6 @@ pub fn rewind_clocks(lua: &Lua, snap: &crate::prediction::FrameSnapshot) {
         s.fade_start = clock.fade_start;
         s.fade_elapsed = clock.fade_elapsed;
         s.zero_weight_steps = clock.zero_weight_steps;
-        s.rm_cache = clock.root_motion.as_deref().copied();
         if let (Some(node), Some(saved)) = (&mut s.graph, &clock.graph) {
             node.rewind(saved);
         }
@@ -2821,7 +2815,7 @@ fn step_filtered(lua: &Lua, only_owner: Option<Ref>, dt: f64) -> mlua::Result<()
                 rank: t.rank,
                 time: t.time,
                 retargeter: t.retargeter.as_deref(),
-                composition: t.composition,
+                composition: t.composition.as_ref(),
             }));
             inputs.push((joints.as_slice(), start..native_tracks.len()));
         }
@@ -2880,7 +2874,7 @@ fn step_filtered(lua: &Lua, only_owner: Option<Ref>, dt: f64) -> mlua::Result<()
             }
             for joint in joints.iter() {
                 contributions.clear();
-                let sample = |track: &PoseTrack| -> mlua::Result<Option<Xform>> {
+                let sample = |track: &PoseTrack| -> mlua::Result<Option<(Xform, f32)>> {
                     let binding = joint.binding(track.retargeter.as_deref());
                     binding.evaluate(|name| {
                         if let Some(curves) = binding.sample(name, &track.seq.curves) {
@@ -2890,10 +2884,12 @@ fn step_filtered(lua: &Lua, only_owner: Option<Ref>, dt: f64) -> mlua::Result<()
                             Ok(binding.sample(name, &track.seq.keys).and_then(|keys| sample_keys(keys, track.time)))
                         }
                     })
+                    .map(|cf: Option<Xform>| cf.map(|cf| (cf, 1.0)))
                 };
-                for (track, value) in composed(track_slice, |t| t.composition, sample, Composition::pose) {
-                    if let Some(cf) = value? {
-                        contributions.push((track.rank, cf, track.weight));
+                let mix = |op: &Composition, a, b| op.pose(joint.name.1, a, b);
+                for (track, value) in composed(track_slice, |t| t.composition.as_ref(), sample, mix) {
+                    if let Some((cf, share)) = value? {
+                        contributions.push((track.rank, cf, track.weight * share as f64));
                     }
                 }
                 if let Some(cf) = blend(&mut contributions, legacy) {
@@ -3086,6 +3082,24 @@ pub(crate) fn graph_snapshot(lua: &Lua, r: Ref, id: &str, now: f64) -> GraphPara
         .unwrap_or_default()
 }
 
+/// The node states of a graph whose clips are all here, for its observers.
+pub(crate) fn graph_state(lua: &Lua, r: Ref) -> Option<Vec<u8>> {
+    let state = tracks(lua);
+    let graph = state.all.get(&r)?.graph.as_ref()?;
+    graph.pending_inputs().is_none().then(|| graph.encode_state())
+}
+
+/// The server's node states, for a mirrored copy whose clips are all here.
+/// One that is still loading takes the next packet.
+pub(crate) fn receive_graph_state(lua: &Lua, me: &Value, bytes: &[u8]) {
+    let Some(r) = me_ref(me) else { return };
+    let mut state = tracks(lua);
+    let Some(st) = state.all.get_mut(&r).filter(|st| st.mirrored) else { return };
+    if let Some(graph) = st.graph.as_mut().filter(|g| g.pending_inputs().is_none()) {
+        graph.reconcile(bytes);
+    }
+}
+
 /// Only mirrored tracks of the matching graph can consume these overrides.
 /// Defer the latest snapshot until the asset's authored keys are available.
 pub(crate) fn receive_graph(
@@ -3107,10 +3121,10 @@ pub(crate) fn receive_graph(
     };
     let Value::UserData(track) = me else { return Ok(()) };
     for (name, value) in snapshot.entries() {
-        if previous.and_then(|p| p.get(name)) == Some(*value) {
+        if previous.and_then(|p| p.get(name)).as_ref() == Some(value) {
             continue;
         }
-        if let Some(v) = value.with_default(&defaults.raw_get(name.as_str())?) {
+        if let Some(v) = value.with_default(lua, &defaults.raw_get(name.as_str())?) {
             mlua::ObjectLike::call_method::<()>(track, "SetParameter", (name.as_str(), v))?;
         }
     }
@@ -3168,7 +3182,6 @@ fn new_track(lua: &Lua, (me, anim, owner, rig, id): (Value, Value, Value, Value,
         fade_elapsed: 0.0,
         time: 0.0,
         prev_time: 0.0,
-        rm_cache: None,
         looped_set: false,
         priority_set: false,
         cut: false,
@@ -3447,6 +3460,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     let g = lua.globals();
     g.set("__rs_track_new", lua.create_function(new_track)?)?;
     g.set("__rs_anim_graph", lua.create_function(anim_graph::parameters)?)?;
+    g.set("__rs_anim_expression", lua.create_function(anim_graph::expression_parses)?)?;
     g.set("__rs_track_play", lua.create_function(play)?)?;
     g.set("__rs_track_stop", lua.create_function(stop)?)?;
     g.set("__rs_track_speed", lua.create_function(adjust_speed)?)?;
@@ -3613,7 +3627,6 @@ mod tests {
                     fade_elapsed: 0.0,
                     time: 0.0,
                     prev_time: 0.0,
-                    rm_cache: None,
                     looped: false,
                     looped_set: false,
                     priority,

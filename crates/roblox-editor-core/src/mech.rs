@@ -580,6 +580,9 @@ pub const DECAL_DEPTH_BIAS: i32 = 16; // Decals / Textures sit on their face's p
 pub const DEPTH_BIAS_SLOPE_PER_UNIT: f32 = 1.0 / 32.0; // a depth bias's slope scale per unit of bias: Studio's Metal setDepthBias slopeScale and GL glPolygonOffset factor (depthBias × 0.03125)
 pub const DEPTH_BIAS_CLAMP_PER_UNIT: f32 = 1.0 / 524_288.0; // a depth bias's clamp per unit of bias: Studio's Metal setDepthBias clamp (depthBias × 2^-19)
 pub const DRAW_SYNC_BUDGET_MS: f32 = 4.0; // the viewport resolves changed parts' draws (meshes, textures, clothing, decals, uploads) for at most this long a frame, nearest the camera first; the rest wait for later frames, in Play a whole new scene too [verified: matches Roblox, its FIntGfxPartInvalidationBudgetMs = 4]; the editor still resolves a whole new scene at once
+pub const DRAW_SYNC_BUDGET_MAX_MS: f32 = 50.0; // ...and at most this (estimated)
+pub const DRAW_SYNC_BUDGET_SHARE: f32 = 0.1; // where frames take longer than 40 ms, this share of the last one instead: 4 ms of a 500 ms frame load a place for minutes (estimated)
+pub const DRAW_SYNC_OLDEST: usize = 256; // ...and of the others the this many nearest that are not fully drawn yet and the this many put off longest ago; each of the three groups gets a third of the budget, so that all get their turn however much changes near the camera (estimated: more than a third of a budget resolves)
 pub const DRAW_SYNC_WINDOW: usize = 2048; // parts put off by the draw budget considered each frame: the nearest this many (a linear selection), not a sort of all of them (estimated: about 4 frames' worth at the budget)
 pub const MATERIAL_LAYERS_PER_FRAME: usize = 1; // material packs uploaded into the material texture arrays (14 MB of maps each, and any growth of the arrays) per frame; parts waiting on another try next frame (estimated; measured: a streamed area's packs all uploaded in one frame of 13 s growing + 4.6 s uploading on a busy laptop)
 pub const ANIM_LOAD_BUDGET_MS: f64 = 4.0; // an Animator step loads (parses) new clips until this much is spent; tracks of the rest load next step, Length 0 meanwhile, as Roblox's clips load asynchronously (estimated)
@@ -595,7 +598,6 @@ pub const THROTTLED_MAX_PHYSICS_STEPS: usize = 4;
 pub const PHYSICS_CARRY_MAX_STEPS: f32 = 3.99999;
 pub const PHYSICS_LENGTH_UNIT: f32 = 5.0; // rapier length scale in studs (sleep thresholds, contact tolerances) (estimated)
 pub const MAX_FRAME_DT: f32 = 1.0 / 15.0; // Play's game step per frame at most (Studio 0.746: PreAnimation dt and DistributedGameTime stop at 0.0667 s however long the frame; waits keep wall time)
-pub const PLAY_STEP_WAIT_MS: f32 = 1000.0 / 15.0; // each display frame waits at most this long for the gameplay step in flight before it shows the last frame again: a Roblox frame draws the state its own DataModel step left; the bound is one MAX_FRAME_DT (estimated: a step this slow is a hitch either way)
 // Wayland frame pacing (src/present_pacing.rs, native_loop.rs): with the
 // compositor's presentation clock, a frame may begin before the one before it
 // is shown, and each refresh starts one frame timed to be ready this far into
@@ -1589,6 +1591,44 @@ pub fn wind_scale_at(y: f32) -> f32 {
     (y.max(7.68e-5) / 5.0).powf(0.20735).min(3.0)
 }
 
+/// Workspace.AirTurbulenceIntensity 1: how far the wind strays from GlobalWind
+/// on each axis (root mean square), as a share of its speed. The property's
+/// page gives the shape alone (linear in the wind's speed); an estimate, high
+/// turbulence near the ground as meteorology has it.
+pub const TURBULENCE_SHARE: f32 = 0.3;
+/// The same without any GlobalWind, in studs/s (an estimate), and how sharply
+/// it grows with the intensity ("exponentially"; an estimate).
+pub const TURBULENCE_CALM: f32 = 20.0;
+pub const TURBULENCE_CALM_GROWTH: f32 = 4.0;
+
+/// What turbulence adds to the wind at `pos` after `t` seconds: gusts that
+/// average out to nothing, alike for near points, the same on every run.
+pub fn turbulence_at(intensity: f32, wind: glam::Vec3, pos: glam::Vec3, t: f64) -> glam::Vec3 {
+    let a = if intensity.is_finite() { intensity.clamp(0.0, 1.0) } else { 0.0 };
+    if a == 0.0 {
+        return glam::Vec3::ZERO;
+    }
+    let speed = wind.length();
+    let strength = if speed > 1e-4 {
+        TURBULENCE_SHARE * a * speed
+    } else {
+        TURBULENCE_CALM * (TURBULENCE_CALM_GROWTH * a).exp_m1() / TURBULENCE_CALM_GROWTH.exp_m1()
+    };
+    // Per axis three waves: turns a second, turns a stud along x, y, z, phase.
+    const WAVES: [[[f64; 5]; 3]; 3] = [
+        [[0.31, 0.011, 0.007, 0.004, 0.13], [0.83, 0.005, 0.019, 0.023, 0.57], [1.97, 0.041, 0.013, 0.031, 0.91]],
+        [[0.37, 0.006, 0.012, 0.009, 0.71], [0.97, 0.021, 0.004, 0.017, 0.29], [2.23, 0.027, 0.037, 0.011, 0.43]],
+        [[0.29, 0.008, 0.005, 0.013, 0.37], [0.89, 0.018, 0.022, 0.006, 0.83], [2.09, 0.012, 0.033, 0.039, 0.07]],
+    ];
+    let p = pos.as_dvec3();
+    // (three sines of amplitude √(2/3): a root mean square of 1)
+    let axis = |waves: &[[f64; 5]; 3]| {
+        let sum: f64 = waves.iter().map(|w| ((w[0] * t + w[1] * p.x + w[2] * p.y + w[3] * p.z + w[4]) * std::f64::consts::TAU).sin()).sum();
+        (sum * (2.0f64 / 3.0).sqrt()) as f32
+    };
+    glam::Vec3::from_array(WAVES.each_ref().map(axis)) * strength
+}
+
 /// Altitude-dependent air density fitted to Studio's AtmosphereSensor.
 #[inline]
 pub fn air_density_at(base: f32, y: f32) -> f32 {
@@ -1670,3 +1710,55 @@ pub const UI_BLUR_AREA: f32 = 1.5;
 pub const UI_BLUR_SIGMA: [f32; 3] = [5., 10., 20.];
 pub const UI_BLUR_DOWN: f32 = 0.25;
 pub const UI_BLUR_UP: [[f32; 3]; 2] = [[0.15, 0.10, 0.10], [0.20; 3]];
+
+// Player.FrustumStreaming and Workspace.PredictiveStreamingMode (creator docs,
+// "Frustum Streaming", "Predictive streaming"). Published: the view's reach
+// (100,000 studs, DevForum 4904553) and STREAM_VIEW_LINGER; the others are estimates.
+/// The view streams no farther than this, in studs.
+pub const STREAM_VIEW_RANGE: f32 = 100_000.0;
+/// Seconds an instance stays after it left the view (Opportunistic).
+pub const STREAM_VIEW_LINGER: f64 = 1.5;
+/// The camera's move (studs) and turn (degrees) that select anew.
+pub const STREAM_VIEW_STEP: f32 = 16.0;
+pub const STREAM_VIEW_TURN: f32 = 2.0;
+/// Degrees off the view's middle that stream in together.
+pub const STREAM_VIEW_RING: f32 = 4.0;
+/// Automatic: a field of view below this (degrees), a speed above this
+/// (studs/s) within this cosine of the look, or a camera this far (studs)
+/// from the focus, for this long (s).
+pub const STREAM_VIEW_FOV: f32 = 40.0;
+pub const STREAM_VIEW_SPEED: f32 = 60.0;
+pub const STREAM_VIEW_AHEAD: f32 = 0.85;
+pub const STREAM_VIEW_AWAY: f32 = 256.0;
+pub const STREAM_VIEW_DELAY: f64 = 0.5;
+/// A predicted focus's radius (studs) and life (s).
+pub const STREAM_GUESS_RADIUS: f32 = 64.0;
+pub const STREAM_GUESS_TIME: f64 = 10.0;
+/// A focus that went this far (studs), faster than this (studs/s), was
+/// moved there by a CFrame.
+pub const STREAM_JUMP: f32 = 128.0;
+pub const STREAM_JUMP_SPEED: f32 = 1000.0;
+
+#[cfg(test)]
+mod turbulence_tests {
+    use super::*;
+    use glam::Vec3;
+
+    #[test]
+    fn averages_out_grows_with_the_wind_and_exponentially_without() {
+        let rms = |a: f32, wind: Vec3| {
+            let v: Vec<Vec3> = (0..20_000).map(|i| turbulence_at(a, wind, Vec3::new(3.0, 5.0, 7.0), i as f64 * 0.05)).collect();
+            let mean = v.iter().sum::<Vec3>() / v.len() as f32;
+            let rms = (v.iter().map(|v| v.length_squared()).sum::<f32>() / v.len() as f32 / 3.0).sqrt();
+            assert!(mean.length() <= rms * 0.05, "{mean} of {rms}");
+            rms
+        };
+        let near = |a: f32, b: f32| assert!((a / b - 1.0).abs() < 0.05, "{a} {b}");
+        near(rms(1.0, Vec3::X * 50.0), 50.0 * TURBULENCE_SHARE);
+        near(rms(0.5, Vec3::X * 100.0), 50.0 * TURBULENCE_SHARE);
+        assert_eq!(rms(0.0, Vec3::X * 50.0), 0.0);
+        let [low, mid, high] = [0.25, 0.5, 1.0].map(|a| rms(a, Vec3::ZERO));
+        near(high, TURBULENCE_CALM);
+        assert!(high / mid > mid / low && mid / low > 2.0, "{low} {mid} {high}");
+    }
+}

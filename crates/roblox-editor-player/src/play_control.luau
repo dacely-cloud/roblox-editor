@@ -325,8 +325,42 @@ local function setsOff(thing)
 	return thing:FindFirstChildWhichIsA("ClickDetector", true)
 end
 
+-- The words on a sign in the world and the part it hangs on. The game's own prompts are no signs.
+local function signOf(gui)
+	local part = gui.Adornee or gui.Parent
+	if not gui.Enabled or not part or not (part:IsA("BasePart") or part:IsA("Attachment") or part:IsA("Model")) or not part:IsDescendantOf(workspace) then return nil end
+	local texts = {}
+	for _, label in gui:GetDescendants() do
+		if (label:IsA("TextLabel") or label:IsA("TextButton")) and label.Visible and label.TextTransparency < 0.95 then
+			local text = clean(label.Text, 80)
+			if text ~= "" and #texts < 3 then table.insert(texts, text) end
+		end
+	end
+	return if #texts > 0 then { part = part, text = clean(table.concat(texts, ", "), 100) } else nil
+end
+
+local SIGN_REACH = 6
+
+-- What signs say on a thing or right beside it: a price often stands there and not in its prompt.
+local function signsBy(thing, signs)
+	local home = thing:FindFirstAncestorWhichIsA("Model")
+	local whole = if thing:IsA("Model") then thing elseif home ~= workspace then home else nil
+	local middle = bounds(thing)
+	if not middle then return nil end
+	local beside = {}
+	for _, sign in signs do
+		local at = nearest(sign.part, middle.Position)
+		local point = at and nearest(thing, at)
+		local away = if whole and sign.part:IsDescendantOf(whole) then 0 elseif point then (at - point).Magnitude else math.huge
+		if away <= SIGN_REACH then table.insert(beside, { text = sign.text, away = away }) end
+	end
+	table.sort(beside, function(a, b) return a.away < b.away end)
+	if #beside == 0 then return nil end
+	return `beside it reads "{beside[1].text}{if beside[2] then `; {beside[2].text}` else ""}"`
+end
+
 local function world(from)
-	local found, visited = {}, 0
+	local found, visited, signs = {}, 0, {}
 	local function add(thing, role, weight, extra)
 		local point = nearest(thing, from)
 		if not point then return end
@@ -337,6 +371,10 @@ local function world(from)
 		visited += 1
 		if visited > MAX_VISITED or thing == player.Character then return end
 		if thing:IsA("Terrain") or thing:IsA("Camera") then return end
+		if thing:IsA("SurfaceGui") or thing:IsA("BillboardGui") then
+			table.insert(signs, signOf(thing))
+			return
+		end
 		if thing:IsA("ProximityPrompt") then
 			if thing.Enabled then add(thing, "interact", 0.3) end
 		elseif thing:IsA("ClickDetector") then
@@ -369,7 +407,12 @@ local function world(from)
 	end
 	for _, child in workspace:GetChildren() do visit(child, false) end
 	table.sort(found, function(a, b) return a.score < b.score end)
-	return found, visited > MAX_VISITED
+	-- Signs may also be kept in the player's interface and only point at the world.
+	local gui = player:FindFirstChildOfClass("PlayerGui")
+	for _, sign in if gui then gui:GetDescendants() else {} do
+		if (sign:IsA("SurfaceGui") or sign:IsA("BillboardGui")) and sign.Parent.Name ~= "ProximityPrompts" then table.insert(signs, signOf(sign)) end
+	end
+	return found, visited > MAX_VISITED, signs
 end
 
 local function stats()
@@ -451,7 +494,7 @@ local function observe()
 	local camera = workspace.CurrentCamera
 	local from = root and root.Position or camera.CFrame.Position
 	local seen = {}
-	local found, cut = world(from)
+	local found, cut, signs = world(from)
 	for _, entry in found do
 		if #items >= MAX_ITEMS then
 			cut = true
@@ -463,7 +506,11 @@ local function observe()
 		if seen[key] <= 3 and name ~= "" then
 			local words = whereIs(entry.point, from)
 			local control = setsOff(entry.thing)
-			table.insert(items, { ref = refOf(entry.thing), role = entry.role, name = name, near = control and nameOf(control),
+			local usable = control or entry.role == "interact" or entry.role == "click" or entry.role == "pickup" or entry.role == "seat"
+			local near = {}
+			table.insert(near, control and nameOf(control))
+			table.insert(near, usable and signsBy(entry.thing, signs) or nil)
+			table.insert(items, { ref = refOf(entry.thing), role = entry.role, name = name, near = if #near > 0 then table.concat(near, ", ") else nil,
 				state = if entry.extra then words .. ", " .. entry.extra else words })
 		end
 	end
@@ -1191,6 +1238,49 @@ local function walkInto(thing)
 	return steer(function() return bounds(thing) and bounds(thing).Position or alive().Position end, there, false)
 end
 
+-- Sits down on one seat. A seat only takes someone who comes to it.
+local function sitOn(seat, name)
+	if onTop(seat)(alive()) then
+		local off, start, left = flat(workspace.CurrentCamera.CFrame.LookVector) * 20, alive().Position, 2
+		steer(function() return start + off end, function(root)
+			left -= 1 / 60
+			return left <= 0 or flat(root.Position - start).Magnitude > 7
+		end, false)
+	end
+	local function sits()
+		-- The server seats the character a moment after the touch.
+		for _ = 1, 60 do
+			if select(2, alive()).Sit then return true end
+			frame()
+		end
+		return false
+	end
+	local touched = walkInto(seat)
+	if touched and sits() then return `Now sitting on {name}.` end
+	-- One that hangs or stands higher is touched from above.
+	if leapOnto(seat) and sits() then return `Now sitting on {name}.` end
+	fail(if touched then `Touched {name}, but the character did not sit down.` else `Could not reach {name}.`)
+end
+
+-- Whether a seat is of the thing itself, and not of another named one in it, such as a car in a garage.
+local function ownSeat(seat, thing)
+	local home = seat:FindFirstAncestorWhichIsA("Model")
+	while home and home ~= thing and generic[home.Name] do home = home:FindFirstAncestorWhichIsA("Model") end
+	return home == thing
+end
+
+-- The free seat of a kind in a thing that is closest, and how many it has.
+local function seatIn(thing, kind)
+	local best, count, from = nil, 0, alive().Position
+	for _, seat in thing:GetDescendants() do
+		if seat:IsA(kind) and not seat.Disabled then
+			count += 1
+			if not seat.Occupant and (not best or (seat.Position - from).Magnitude < (best.Position - from).Magnitude) then best = seat end
+		end
+	end
+	return best, count
+end
+
 acts["move-to"] = function(action)
 	getUp()
 	if action.to and not action.ref then
@@ -1374,7 +1464,7 @@ end
 
 acts.press = function(action)
 	local object = needThing(action)
-	if not object:IsA("GuiObject") then fail("That is in the world, not on the screen.") end
+	if not object:IsA("GuiObject") then return acts.use(action) end
 	local name = labelOf(object)
 	pressOn(object)
 	return `Pressed {name}.`
@@ -1431,32 +1521,27 @@ acts.use = function(action)
 		if thing.Parent == player.Character or thing:IsDescendantOf(player) then return `Picked up {thing.Name}.`, true end
 		fail(`Could not pick up {thing.Name}.`)
 	end
+	local control = setsOff(thing)
+	local whole = thing:IsA("Model") and not thing:FindFirstChildOfClass("Humanoid")
+	-- What one steers is got into at its wheel, not by standing in it.
+	local wheel = whole and not control and seatIn(thing, "VehicleSeat")
+	if wheel and ownSeat(wheel, thing) then return sitOn(wheel, nameOf(thing)), true end
 	local inside = goInside(thing)
 	if inside then return inside, true end
-	local control = setsOff(thing)
 	if control and control:IsA("ProximityPrompt") then return usePrompt(control) end
 	if control then return useDetector(control) end
+	if thing:IsA("Seat") or thing:IsA("VehicleSeat") then return sitOn(thing, titleOf(thing)), true end
+	local seat, seats
+	if whole then
+		seat, seats = seatIn(thing, "Seat")
+		if not seat and seats == 0 then seat, seats = seatIn(thing, "VehicleSeat") end
+	end
+	if seat then return sitOn(seat, nameOf(thing)), true end
+	if seats and seats > 0 then fail(`Every seat of {nameOf(thing)} is taken.`) end
 	-- Doors, coins and pads react to being touched.
 	local name = nameOf(thing)
-	if (thing:IsA("Seat") or thing:IsA("VehicleSeat")) and onTop(thing)(alive()) then
-		-- A seat only takes someone who comes to it. Step off first.
-		local off, start, left = flat(workspace.CurrentCamera.CFrame.LookVector) * 20, alive().Position, 2
-		steer(function() return start + off end, function(root)
-			left -= 1 / 60
-			return left <= 0 or flat(root.Position - start).Magnitude > 7
-		end, false)
-	end
 	if not walkInto(thing) then fail(`Could not reach {name}.`) end
 	local _, humanoid = body()
-	if thing:IsA("Seat") or thing:IsA("VehicleSeat") then
-		-- The server seats the character a moment after the touch.
-		for _ = 1, 60 do
-			if humanoid and humanoid.Sit then break end
-			frame()
-			_, humanoid = alive()
-		end
-		if not (humanoid and humanoid.Sit) then fail(`Touched {name}, but the character did not sit down.`) end
-	end
 	if humanoid and humanoid.Sit then return `Now sitting on {name}.`, true end
 	return `Walked into {name}.`, not thing:IsDescendantOf(workspace)
 end

@@ -795,6 +795,10 @@ impl GameHost for () {}
 impl Game {
     pub fn poll_assets(&mut self) {
         for id in roblox_editor_core::assets::preview_delivery::expired() { self.preview_asset_unavailable(id); }
+        while let Some(path) = roblox_editor_core::studio_vfs::next_missing_studio_file() {
+            if crate::preview::sprites::drawn(&path) { continue; }
+            self.warn(format!("{path} is a file of Roblox Studio that this player does not have; it is left out"));
+        }
         for (err, m) in roblox_editor_core::studio_content::take_messages() {
             if err { self.error(m) } else { self.info(m) }
         }
@@ -806,6 +810,7 @@ impl Game {
         let done = self.assets.poll();
         // (finished decodes, composites and mesh parses from the workers:
         // the parts waiting on them are redone)
+        self.textures.turns_waited(self.draw_cache.waits_since().into_iter().chain(self.vf_draw_cache.waits_since()).min());
         if self.textures.poll_decoded() | self.meshes.poll() {
             self.asset_gen += 1;
         }

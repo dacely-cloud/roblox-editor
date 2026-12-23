@@ -4,6 +4,12 @@ use roblox_editor_account::web_social::Read;
 use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
+/// The page has no blocking requests: every one fails as an unreachable web.
+#[cfg(target_arch = "wasm32")]
+fn login_session() -> Result<Arc<roblox_editor_account::Session>, String> {
+    Err(roblox_editor_account::web_social::UNREACHABLE.into())
+}
+#[cfg(not(target_arch = "wasm32"))]
 fn login_session() -> Result<Arc<roblox_editor_account::Session>, String> {
     static CACHE: Mutex<Option<(String, Arc<roblox_editor_account::Session>)>> = Mutex::new(None);
     // (the web unreachable: a request fails to connect, as a Roblox 0.747
@@ -11,7 +17,7 @@ fn login_session() -> Result<Arc<roblox_editor_account::Session>, String> {
     // loopback/character_appearance_offline "GroupService:GetGroupInfoAsync()
     // failed because HTTP unknown error (HttpError: ConnectFail)")
     if roblox_editor_core::assets::offline() {
-        return Err("HTTP unknown error (HttpError: ConnectFail)".into());
+        return Err(roblox_editor_account::web_social::UNREACHABLE.into());
     }
     let config = roblox_editor_account::AccountConfig::load().map_err(|e| e.to_string())?;
     let (cookie, _) = roblox_editor_account::session::load_cookie(!config.signed_out)
@@ -84,6 +90,9 @@ pub const LUA_METHODS: &[(&str, &str)] = &[
     ),
     ("GetUserBadgesAsync", "BadgeService"),
     ("BindReceiptHandler", "MarketplaceService"),
+    ("PromptBulkPurchase", "MarketplaceService"),
+    ("PromptRobuxTransferAsync", "MarketplaceService"),
+    ("PromptCommerceProductPurchase", "CommerceService"),
     ("PromptPremiumPurchase", "MarketplaceService"),
     ("PromptRobloxSubscriptionPurchase", "MarketplaceService"),
     ("GetUpcomingExperienceEventsAsync", "SocialService"),
@@ -239,6 +248,13 @@ fn read(lua: &Lua, name: &str, a: &mlua::Table) -> mlua::Result<Read> {
         _ => return Err(rt_err("Unsupported web read")),
     })
 }
+#[cfg(not(target_arch = "wasm32"))]
+use crate::runtime::domains::spawn_io as background_io;
+/// (nothing here waits for the web in a browser: see `login_session`)
+#[cfg(target_arch = "wasm32")]
+fn background_io(job: impl FnOnce() + Send + 'static) {
+    job();
+}
 /// Runs `work` away from the Lua thread; `__ws_poll` returns its answer.
 fn job(
     lua: &Lua,
@@ -248,7 +264,7 @@ fn job(
     let mut jobs=lua.app_data_mut::<Jobs>().ok_or_else(||rt_err("Web requests unavailable"))?;
     jobs.next+=1;let id=jobs.next;jobs.pending.insert(id,rx);
     let scope=jobs.scope.clone();drop(jobs);
-    crate::runtime::domains::spawn_io(move || {
+    background_io(move || {
         let _=tx.send(work(scope));
     });
     Ok(id)
@@ -274,6 +290,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         "__ws_begin",
         lua.create_function(|lua, (name, a): (String, mlua::Table)| {
             let request = read(lua, &name, &a)?;
+            #[cfg(not(target_arch = "wasm32"))]
             if let Read::Users(ref ids) = request {
                 let ids = ids.clone();
                 let (tx, rx) = mpsc::channel();
@@ -861,6 +878,7 @@ M.GetUserSubscriptionStatusAsync=function(self,player,id)
     subscription_id(id)
     local override=__ws_subscription_override and __ws_subscription_override('status',player.UserId,id)
     if override then task.wait();return override end
+    if __ws_test_subscription and __ws_test_subscription(player.UserId,id) then task.wait();return {IsSubscribed=true,IsRenewing=true} end
     local v=fetch('GetUserSubscriptionStatusAsync',player.UserId,id)
     return {IsSubscribed=v.isSubscribed==true,IsRenewing=v.isRenewing==true}
 end

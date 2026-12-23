@@ -8,116 +8,58 @@ use rbx_dom_weak::types::Ref;
 /// Roblox's own core scripts take the strictest region and draw its notices
 /// over the game.
 const DEFAULT_POLICY_JSON: &str = r#"{"areAdsAllowed":true,"arePaidRandomItemsRestricted":false,"allowedExternalLinkReferences":[],"isEligibleToPurchaseSubscription":false,"isPaidItemTradingAllowed":true,"isSubjectToChinaPolicies":false,"isContentSharingAllowed":true}"#;
-#[cfg(not(target_arch = "wasm32"))]
 #[path = "web_social_bulk.rs"]
 mod bulk;
-#[cfg(not(target_arch = "wasm32"))]
+#[path = "web_social_cloud.rs"]
+pub mod cloud;
 #[path = "web_social_shop.rs"]
 mod shop;
-#[cfg(not(target_arch = "wasm32"))]
 #[path = "web_social_details.rs"]
 mod details;
-#[cfg(not(target_arch = "wasm32"))]
 #[path = "web_social_feedback.rs"]
 mod feedback;
-#[cfg(not(target_arch = "wasm32"))]
 #[path = "web_social_rsvp.rs"]
 mod rsvp;
-#[cfg(not(target_arch = "wasm32"))]
 #[path = "web_social_recommendation_logs.rs"]
 mod recommendation_logs;
-#[cfg(not(target_arch = "wasm32"))]
 #[path = "web_social_moderation.rs"]
 mod moderation;
-#[cfg(not(target_arch = "wasm32"))]
 #[path = "web_social_group.rs"]
 mod group;
 #[path = "web_social_user.rs"]
 pub(crate) mod user;
-#[cfg(not(target_arch = "wasm32"))]
 #[path = "web_social_cancel_subscription.rs"]
 mod cancel_subscription;
-#[cfg(not(target_arch = "wasm32"))]
 #[path = "web_social_ads.rs"]
 mod ads;
-#[cfg(not(target_arch = "wasm32"))]
 #[path = "web_social_http.rs"]
 mod http;
 #[cfg(target_arch = "wasm32")]
 #[path = "web_social_web.rs"]
 mod web_http;
-#[cfg(not(target_arch = "wasm32"))]
 #[path = "web_social_purchase.rs"]
 pub(crate) mod purchase;
-#[cfg(not(target_arch = "wasm32"))]
 pub use purchase::{engine_message, is_engine_msg};
-#[cfg(target_arch = "wasm32")]
-pub(crate) mod purchase {
-    use mlua::{AnyUserData, Function, Lua};
-    use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
-    #[derive(Clone)]
-    pub(crate) struct HandlerConnection(Arc<AtomicBool>);
-    #[derive(Default)]
-    struct Disconnects(Vec<(Arc<AtomicBool>, Function)>);
-    pub(crate) fn drain_disconnects(lua: &Lua) -> mlua::Result<()> {
-        let callbacks: Vec<_> = match lua.app_data_mut::<Disconnects>() {
-            Some(mut d) => {
-                let mut callbacks = Vec::new();
-                d.0.retain(|(live, f)| {
-                    if !live.load(Ordering::Acquire) { callbacks.push(f.clone()); false }
-                    else { Arc::strong_count(live) > 1 }
-                });
-                callbacks
-            }
-            None => return Ok(()),
-        };
-        for f in callbacks { f.call::<()>(())?; }
-        Ok(())
-    }
-    impl mlua::UserData for HandlerConnection {
-        fn add_fields<F: mlua::UserDataFields<Self>>(fields: &mut F) {
-            fields.add_meta_field("__type", "RBXScriptConnection");
-            fields.add_field_method_get("Connected", |_, this| Ok(this.0.load(Ordering::Acquire)));
-        }
-        fn add_methods<M: mlua::UserDataMethods<Self>>(methods: &mut M) {
-            methods.add_meta_method(mlua::MetaMethod::ToString, |_, _, ()| Ok("Connection"));
-            for name in ["Disconnect", "disconnect"] {
-                methods.add_method(name, |lua, this, ()| {
-                    this.0.store(false, Ordering::Release);
-                    drain_disconnects(lua)
-                });
-            }
-        }
-    }
-    pub(super) fn connection(lua: &Lua, disconnect: Function) -> mlua::Result<AnyUserData> {
-        if lua.app_data_ref::<Disconnects>().is_none() { lua.set_app_data(Disconnects::default()); }
-        let live = Arc::new(AtomicBool::new(true));
-        lua.app_data_mut::<Disconnects>().expect("disconnect queue installed").0.push((live.clone(), disconnect));
-        lua.create_userdata(HandlerConnection(live))
-    }
-}
-#[cfg(target_arch = "wasm32")]
-pub fn is_engine_msg(_args: &[Xfer]) -> bool { false }
-#[cfg(target_arch = "wasm32")]
-pub fn engine_message(_rt: &Runtime, _inst: Ref, _player: Ref, _args: &[Xfer], _map: &dyn Fn(Ref) -> Option<Ref>) {}
 #[path = "web_social_studio.rs"]
 pub(crate) mod studio;
-#[cfg(not(target_arch = "wasm32"))]
 #[path = "web_social_prompts.rs"]
 mod prompts;
-#[cfg(not(target_arch = "wasm32"))]
 #[path = "web_social_recommendations.rs"]
 mod recommendations;
-#[cfg(not(target_arch = "wasm32"))]
 #[path = "web_social_social_prompts.rs"]
 mod social_prompts;
-#[cfg(not(target_arch = "wasm32"))]
 #[path = "web_social_teleport.rs"]
 mod teleport;
-#[cfg(not(target_arch = "wasm32"))]
-pub const LUA_METHODS: &[(&str, &str)] = http::LUA_METHODS;
-#[cfg(target_arch = "wasm32")]
-pub const LUA_METHODS: &[(&str, &str)] = web_http::LUA_METHODS;
+pub const LUA_METHODS: &[(&str, &str)] = &{
+    let mut all = [("", ""); http::LUA_METHODS.len() + cloud::LUA_METHODS.len()];
+    let mut i = 0;
+    while i < all.len() {
+        let n = http::LUA_METHODS.len();
+        all[i] = if i < n { http::LUA_METHODS[i] } else { cloud::LUA_METHODS[i - n] };
+        i += 1;
+    }
+    all
+};
 
 pub const METHODS: &[(&str, &str)] = &[
     ("HideSelfView", "SocialService"),
@@ -181,7 +123,10 @@ pub const EVENTS: &[(&str, &str)] = &[
     // Current online CoreScripts route Premium through the Roblox Plus flow.
     ("PromptPremiumPurchaseFinished", "MarketplaceService"),
     ("PromptRobloxSubscriptionPurchaseFinished", "MarketplaceService"),
+    ("PromptBulkPurchaseFinished", "MarketplaceService"),
+    ("PromptCommerceProductPurchaseFinished", "CommerceService"),
     ("TeleportInitFailed", "TeleportService"),
+    ("LocalPlayerArrivedFromTeleport", "TeleportService"),
 ];
 
 // Roblox variants copy containers across the engine boundary, retaining instance
@@ -350,12 +295,6 @@ pub fn write_acts(class: &str, key: &str) -> bool {
 }
 pub fn install(lua: &Lua) -> mlua::Result<()> {
     user::install(lua)?;
-    #[cfg(target_arch = "wasm32")]
-    {
-        return web_http::install(lua);
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
     http::install(lua)?;
     user::install_service(lua)?;
     group::install(lua)?;
@@ -371,11 +310,51 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     recommendations::install(lua)?;
     recommendation_logs::install(lua)?;
     cancel_subscription::install(lua)?;
-    teleport::install(lua)
+    teleport::install(lua)?;
+    cloud::install(lua)?;
+    // The web editor's own requests, over its relay. The preview has no web.
+    #[cfg(target_arch = "wasm32")]
+    if !roblox_editor_core::assets::offline() {
+        web_http::install(lua)?;
     }
+    Ok(())
+}
+/// Steps left until LocalPlayerArrivedFromTeleport (0: done).
+struct Arriving(u8);
+/// LocalPlayerArrivedFromTeleport(loadingGui, dataTable) on the client whose
+/// player came by a teleport, once the scripts of the first frame are connected.
+fn announce_arrival(lua: &Lua) -> mlua::Result<()> {
+    match lua.app_data_mut::<Arriving>() {
+        Some(a) if a.0 == 0 => return Ok(()),
+        Some(mut a) => {
+            a.0 -= 1;
+            if a.0 > 0 {
+                return Ok(());
+            }
+        }
+        None => {
+            lua.set_app_data(Arriving(2));
+            return Ok(());
+        }
+    }
+    let Some(arrival) = crate::play_teleport::arrival() else { return Ok(()) };
+    let (client, service) = {
+        let w = world(lua)?;
+        let d = w.d();
+        let services = d.dom.root().children();
+        let service = services.iter().copied().find(|r| d.class_of(*r).is_some_and(|c| c == "TeleportService"));
+        (w.side == Side::Client, service)
+    };
+    let Some(service) = service.filter(|_| client) else { return Ok(()) };
+    let data = match arrival.data() {
+        Some(d) => crate::runtime::ext::from_json(lua, &d)?,
+        None => Value::Nil,
+    };
+    world(lua)?.fire(service, "LocalPlayerArrivedFromTeleport", vec![Value::Nil, data]);
+    Ok(())
 }
 pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
-    #[cfg(not(target_arch = "wasm32"))]
+    announce_arrival(lua)?;
     shop::step(lua)?;
     studio::observe_captures(lua)
 }
@@ -399,6 +378,31 @@ mod tests {
         rt.lua.globals().set("result",inst_value(&rt.lua,result)?)?;
         rt.lua.load("local ok,e=pcall(function()result.PrivateServerId='write'end);assert(not ok and string.find(tostring(e),'read only',1,true),tostring(e))").exec()?;
         rt.leave();Ok(())
+    }
+    #[test]
+    fn an_arriving_client_hears_of_its_teleport_once() -> mlua::Result<()> {
+        use crate::play_teleport::{set_arrival, Arrival, TEST_LOCK};
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let data = Some(r#"{"from":"hub"}"#.to_string());
+        set_arrival(Some(Arrival { source_place_id: 1, source_universe_id: 9, data_json: data, members: None }));
+        let run = || -> mlua::Result<()> {
+            let mut world = World::new(roblox_editor_core::doc::Document::new_place(), RunMode::Run);
+            world.side = Side::Client;
+            let rt = Runtime::new().map_err(rt_err)?;
+            rt.enter(world);
+            rt.bind_globals()?;
+            rt.lua.load("heard={};game:GetService('TeleportService').LocalPlayerArrivedFromTeleport:Connect(function(gui,data) table.insert(heard,{gui=gui,from=data.from}) end)").exec()?;
+            for _ in 0..6 {
+                announce_arrival(&rt.lua)?;
+                rt.dispatch();
+            }
+            rt.lua.load("assert(#heard==1 and heard[1].gui==nil and heard[1].from=='hub',#heard)").exec()?;
+            rt.leave();
+            Ok(())
+        };
+        let result = run();
+        set_arrival(None);
+        result
     }
     #[test]
     fn studio_points_and_matchmaking_state() -> mlua::Result<()> {

@@ -16,17 +16,21 @@
 //!   normal Axis; TranslateLine: the closest point on the Axis line through
 //!   the hit; TranslateViewPlane: the plane through the hit facing the
 //!   camera; Plane/Line OrLine/OrPlane switch while KeyboardModeSwitchKeyCode
-//!   (LeftControl) is held; BestForDevice is TranslatePlaneOrLine for a
-//!   mouse. RotateAxis: the signed angle about the Axis line through the
+//!   (LeftControl) or a controller's GamepadModeSwitchKeyCode (ButtonR1) is
+//!   held; BestForDevice is TranslatePlaneOrLine for a mouse or a controller
+//!   and TranslatePlane for a finger. RotateAxis: the signed angle about the Axis line through the
 //!   pivot from the hit to the ray's point on the plane through the hit;
 //!   RotateTrackball: the shortest arc on the sphere about the pivot
-//!   through the hit (where the ray misses the sphere Roblox editor uses the
-//!   hyperbolic sheet — Studio's own rule there isn't known; within ~15°).
+//!   through the hit. Where the ray misses the sphere, the arc to its rim
+//!   goes on by TrackballRadialPullFactor of the way the cursor went out past
+//!   it and TrackballRollFactor of the turn about the view: the parts are the
+//!   reference page's, their amounts estimates.
 //!   Scriptable: SetDragStyleFunction's function (cursor ray → world pivot
 //!   or nil); without one Studio's server fires no DragContinue.
 //! - Constraint functions (AddConstraintFunction) see the proposed
 //!   DragFrame in priority order (higher last, so it wins).
-//!   Min/MaxDragTranslation and Min/MaxDragAngle clamp when they differ.
+//!   Min/MaxDragTranslation and Min/MaxDragAngle clamp where the maximum is
+//!   the greater.
 //! - ResponseStyle Geometric moves the pivot (PivotTo); an unanchored part
 //!   is anchored for the drag (before DragStart) and restored (before
 //!   DragEnd). Physical pulls an unanchored part's grab point toward its
@@ -36,6 +40,10 @@
 //! - PermissionPolicy Nobody refuses, Scriptable asks the function
 //!   (player, part). MaxActivationDistance (32) from the character, as a
 //!   ClickDetector.
+//! - RunLocally: all of it runs on the client instead, for that player alone,
+//!   and nothing goes to the server (ui/3D-drag-detectors "Replication").
+//! - Each player has a drag of its own; a detector somebody drags takes no
+//!   second one (an estimate).
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -50,7 +58,7 @@ use crate::ltypes::*;
 use roblox_editor_core::math::Xform;
 use crate::runtime::*;
 
-/// One drag in progress (per document: the server's).
+/// One player's drag in progress.
 #[derive(Clone)]
 struct Drag {
     det: Ref,
@@ -65,11 +73,28 @@ struct Drag {
     /// Anchored before a Geometric drag of an unanchored part.
     restore_anchor: Option<bool>,
     physical: bool,
+    touch: bool,
     frame: Xform,
+    /// RotateTrackball: where the last ray met the ball, and the turn so far.
+    ball: Vec3,
+    past: f32,
+    turn: Quat,
+    /// It has been off the ball: it goes on from how that left it.
+    rolled: bool,
+}
+
+/// The cursor of a drag: its ray, the camera, and the device's part in it.
+pub struct Pointing<'a> {
+    pub ray: &'a LRay,
+    pub view: Xform,
+    /// The detector's mode switch key is held.
+    pub mode: bool,
+    pub touch: bool,
 }
 
 thread_local! {
-    static DRAGS: RefCell<HashMap<u64, Drag>> = RefCell::new(HashMap::new());
+    /// By document and player.
+    static DRAGS: RefCell<HashMap<(u64, Ref), Drag>> = RefCell::new(HashMap::new());
 }
 
 const IDENT: Xform = Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY };
@@ -149,13 +174,28 @@ fn axes(d: &doc::Document, det: Ref) -> (Vec3, Vec3) {
     (r * Vec3::X, r * Vec3::Y)
 }
 
-/// Server: a press on `part` (hit at `hit`, surface `normal`) starts a drag
+/// The keys that switch `det`'s mode of motion: a keyboard's and a controller's.
+pub fn mode_keys(d: &doc::Document, det: Ref) -> [String; 2] {
+    let name = |k: &str, default: &str| {
+        roblox_editor_render::scene::enum_u32(d.prop(det, k))
+            .and_then(|v| doc::enum_item_name("KeyCode", v))
+            .unwrap_or_else(|| default.to_string())
+    };
+    [name("KeyboardModeSwitchKeyCode", "LeftControl"), name("GamepadModeSwitchKeyCode", "ButtonR1")]
+}
+
+/// A press on `part` (hit at `hit`, surface `normal`) starts a drag
 /// if a DragDetector takes it. Returns the detector.
-pub fn start(lua: &Lua, part: Ref, player: Ref, ray: &LRay, view: Xform, hit: Vec3, normal: Vec3, mode: bool) -> mlua::Result<Option<Ref>> {
+pub fn start(lua: &Lua, part: Ref, player: Ref, at: &Pointing, hit: Vec3, normal: Vec3) -> mlua::Result<Option<Ref>> {
+    end(lua, player)?;
     let (det, policy) = {
         let w = world(lua)?;
         let d = w.d();
         let Some(det) = detector_for(d, part) else { return Ok(None) };
+        let taken = DRAGS.with(|m| m.borrow().iter().any(|((id, who), drag)| *id == d.id && drag.det == det && d.exists(*who)));
+        if taken {
+            return Ok(None);
+        }
         (det, enum_or(d, det, "PermissionPolicy", 1))
     };
     match policy {
@@ -195,7 +235,12 @@ pub fn start(lua: &Lua, part: Ref, player: Ref, ray: &LRay, view: Xform, hit: Ve
                 reference: reference_frame(&w, det),
                 restore_anchor: unanchored_geo.then_some(false),
                 physical,
+                touch: at.touch,
                 frame: IDENT,
+                ball: hit - start_pivot.pos,
+                past: 0.0,
+                turn: Quat::IDENTITY,
+                rolled: false,
             },
             unanchored_geo,
         )
@@ -205,11 +250,11 @@ pub fn start(lua: &Lua, part: Ref, player: Ref, ray: &LRay, view: Xform, hit: Ve
     }
     store_prop(lua, det, "DragFrame", Variant::CFrame(IDENT.to_cframe()))?;
     let id = world(lua)?.d().id;
-    DRAGS.with(|m| m.borrow_mut().insert(id, drag));
+    DRAGS.with(|m| m.borrow_mut().insert((id, player), drag));
     // Studio runs the motion (style function, constraint functions) for the
     // press itself: DragFrame is set when DragStart fires.
-    apply_motion(lua, ray, view, mode)?;
-    let args = event_args(lua, "DragStart", player, ray, view, Some((hit_frame(hit, normal), part)), mode)?;
+    apply_motion(lua, player, at)?;
+    let args = event_args(lua, "DragStart", player, at.ray, at.view, Some((hit_frame(hit, normal), part)), at.mode)?;
     world(lua)?.fire(det, "DragStart", args);
     Ok(Some(det))
 }
@@ -235,38 +280,53 @@ fn line_point(o: Vec3, d: Vec3, p: Vec3, a: Vec3) -> f32 {
     (b * e - dd) / den
 }
 
-/// Trackball point for a ray: on the sphere about `c` of radius `r`, else
-/// on the hyperbolic sheet in the plane facing the eye.
-fn trackball(o: Vec3, d: Vec3, c: Vec3, r: f32) -> Vec3 {
+/// Where a ray meets the ball of radius `r` about `c`, from `c`; past its
+/// rim, the rim's point towards the cursor and how far past it is in radii.
+fn trackball(o: Vec3, d: Vec3, c: Vec3, r: f32) -> (Vec3, f32) {
     let oc = o - c;
     let b = oc.dot(d);
     let disc = b * b - (oc.dot(oc) - r * r);
     if disc >= 0.0 {
-        return o + d * (-b - disc.sqrt()) - c;
+        return (o + d * (-b - disc.sqrt()) - c, 0.0);
     }
-    let n = (c - o).normalize_or(Vec3::NEG_Z);
-    let q = plane_hit(o, d, c, n).unwrap_or(c) - c;
-    let q2 = q.length_squared().max(1e-8);
-    q - n * (r * r / (2.0 * q2.sqrt()))
+    let out = oc - d * b;
+    (out.normalize_or(Vec3::Y) * r, out.length() / r - 1.0)
 }
 
-/// Server: the cursor moved. Computes the new DragFrame, moves, fires.
-pub fn motion(lua: &Lua, ray: &LRay, view: Xform, mode: bool) -> mlua::Result<()> {
+/// The turn of a ball whose grabbed point goes from `from` to `to`, `past` its
+/// rim (0 on the ball) as the cursor leaves it: on the ball the shortest arc;
+/// past it `roll` of the turn about the line of sight, and `pull` of rolling
+/// out after the cursor.
+fn ball_turn(from: (Vec3, f32), to: (Vec3, f32), sight: Vec3, pull: f32, roll: f32) -> Quat {
+    let arc = |a: Vec3, b: Vec3| Quat::from_rotation_arc(a.normalize_or(Vec3::Y), b.normalize_or(Vec3::Y));
+    let off = from.1 > 0.0 && to.1 > 0.0;
+    let about = if off { Quat::IDENTITY.slerp(arc(from.0, to.0), roll.clamp(0.0, 1.0)) } else { arc(from.0, to.0) };
+    // (rolling out as it leaves the ball, and back as it returns)
+    let out = (-sight).cross(if to.1 > 0.0 { to.0 } else { from.0 }).normalize_or_zero();
+    if out == Vec3::ZERO {
+        return about;
+    }
+    Quat::from_axis_angle(out, (to.1 - from.1) * pull.clamp(0.0, 1.0)) * about
+}
+
+/// The cursor moved. Computes the new DragFrame, moves, fires.
+pub fn motion(lua: &Lua, player: Ref, at: &Pointing) -> mlua::Result<()> {
     let id = world(lua)?.d().id;
-    let Some(dr) = DRAGS.with(|m| m.borrow().get(&id).cloned()) else { return Ok(()) };
-    if !apply_motion(lua, ray, view, mode)? {
+    let Some(dr) = DRAGS.with(|m| m.borrow().get(&(id, player)).cloned()) else { return Ok(()) };
+    if !apply_motion(lua, player, at)? {
         return Ok(());
     }
-    let args = event_args(lua, "DragContinue", dr.player, ray, view, None, mode)?;
+    let args = event_args(lua, "DragContinue", dr.player, at.ray, at.view, None, at.mode)?;
     world(lua)?.fire(dr.det, "DragContinue", args);
     Ok(())
 }
 
 /// The new DragFrame for a cursor ray, applied (moves / goals). False when
 /// a Scriptable detector has no style function (no motion, no event).
-fn apply_motion(lua: &Lua, ray: &LRay, view: Xform, mode: bool) -> mlua::Result<bool> {
+fn apply_motion(lua: &Lua, player: Ref, at: &Pointing) -> mlua::Result<bool> {
+    let &Pointing { ray, view, mode, .. } = at;
     let id = world(lua)?.d().id;
-    let Some(dr) = DRAGS.with(|m| m.borrow().get(&id).cloned()) else { return Ok(false) };
+    let Some(dr) = DRAGS.with(|m| m.borrow().get(&(id, player)).cloned()) else { return Ok(false) };
     let o = ray.origin;
     let dir = ray.direction.normalize_or(Vec3::NEG_Z);
     let (style, s) = {
@@ -274,14 +334,14 @@ fn apply_motion(lua: &Lua, ray: &LRay, view: Xform, mode: bool) -> mlua::Result<
         let d = w.d();
         if !d.exists(dr.det) {
             drop(w);
-            end(lua)?;
+            end(lua, player)?;
             return Ok(false);
         }
         let (a, _) = axes(d, dr.det);
         let axis = (dr.reference.rot * a).normalize_or(Vec3::Y);
         let mut style = enum_or(d, dr.det, "DragStyle", 1);
         if style == 8 {
-            style = 2;
+            style = if dr.touch { 1 } else { 2 };
         }
         let style = match (style, mode) {
             (2, false) | (3, true) => 1,
@@ -310,9 +370,26 @@ fn apply_motion(lua: &Lua, ray: &LRay, view: Xform, mode: bool) -> mlua::Result<
         6 => {
             let c = dr.start_pivot.pos;
             let r = (dr.hit - c).length().max(1e-3);
-            let a = trackball(o, dir, c, r);
-            let q = Quat::from_rotation_arc((dr.hit - c).normalize_or(Vec3::Y), a.normalize_or(Vec3::Y));
-            Some(Xform { pos: Vec3::ZERO, rot: Mat3::from_quat(q) })
+            let to = trackball(o, dir, c, r);
+            let turn = if to.1 <= 0.0 && !dr.rolled {
+                // (on the ball the grabbed point stays under the cursor)
+                Quat::from_rotation_arc((dr.hit - c).normalize_or(Vec3::Y), to.0.normalize_or(Vec3::Y))
+            } else {
+                let (pull, roll) = {
+                    let w = world(lua)?;
+                    let d = w.d();
+                    (f32p(d, dr.det, "TrackballRadialPullFactor", 1.0), f32p(d, dr.det, "TrackballRollFactor", 1.0))
+                };
+                let from = (dr.ball, dr.past);
+                (ball_turn(from, to, dir, pull, roll) * dr.turn).normalize()
+            };
+            DRAGS.with(|m| {
+                if let Some(e) = m.borrow_mut().get_mut(&(id, player)) {
+                    (e.ball, e.past, e.turn) = (to.0, to.1, turn);
+                    e.rolled |= to.1 > 0.0;
+                }
+            });
+            Some(Xform { pos: Vec3::ZERO, rot: Mat3::from_quat(turn) })
         }
         7 => {
             let f = super::misc::drag_fn(id, dr.det, "SetDragStyleFunction");
@@ -329,7 +406,7 @@ fn apply_motion(lua: &Lua, ray: &LRay, view: Xform, mode: bool) -> mlua::Result<
         _ => None,
     };
     let mut frame = proposed.unwrap_or(dr.frame);
-    // Limits (only when Min and Max differ), then the constraint functions.
+    // Limits (only where Max is the greater), then the constraint functions.
     {
         let w = world(lua)?;
         let d = w.d();
@@ -338,16 +415,16 @@ fn apply_motion(lua: &Lua, ray: &LRay, view: Xform, mode: bool) -> mlua::Result<
         let local = dr.reference.rot.transpose() * frame.pos;
         let mut c = local;
         for i in 0..3 {
-            if lo[i] != hi[i] {
-                c[i] = c[i].clamp(lo[i].min(hi[i]), lo[i].max(hi[i]));
+            if lo[i] < hi[i] {
+                c[i] = c[i].clamp(lo[i], hi[i]);
             }
         }
         frame.pos = dr.reference.rot * c;
         let (amin, amax) = (f32p(d, dr.det, "MinDragAngle", 0.0), f32p(d, dr.det, "MaxDragAngle", 0.0));
-        if amin != amax {
+        if style == 5 && amin < amax {
             let (ax, ang) = Quat::from_mat3(&frame.rot).to_axis_angle();
             let sign = if ax.dot(axis) < 0.0 { -1.0 } else { 1.0 };
-            let deg = (ang.to_degrees() * sign).clamp(amin.min(amax), amin.max(amax));
+            let deg = (ang.to_degrees() * sign).clamp(amin, amax);
             frame.rot = Mat3::from_axis_angle(axis, deg.to_radians());
         }
     }
@@ -359,7 +436,7 @@ fn apply_motion(lua: &Lua, ray: &LRay, view: Xform, mode: bool) -> mlua::Result<
         }
     }
     DRAGS.with(|m| {
-        if let Some(e) = m.borrow_mut().get_mut(&id) {
+        if let Some(e) = m.borrow_mut().get_mut(&(id, player)) {
             e.frame = frame;
         }
     });
@@ -401,10 +478,10 @@ fn apply_motion(lua: &Lua, ray: &LRay, view: Xform, mode: bool) -> mlua::Result<
     Ok(true)
 }
 
-/// Server: the button was released (or the detector went away).
-pub fn end(lua: &Lua) -> mlua::Result<()> {
+/// `player` let go (or the detector went away).
+pub fn end(lua: &Lua, player: Ref) -> mlua::Result<()> {
     let id = world(lua)?.d().id;
-    let Some(dr) = DRAGS.with(|m| m.borrow_mut().remove(&id)) else { return Ok(()) };
+    let Some(dr) = DRAGS.with(|m| m.borrow_mut().remove(&(id, player))) else { return Ok(()) };
     roblox_editor_physics::physics::live::set_drag(id, dr.part, None);
     let exists = world(lua)?.d().exists(dr.part);
     if let (Some(was), true) = (dr.restore_anchor, exists) {
@@ -417,26 +494,12 @@ pub fn end(lua: &Lua) -> mlua::Result<()> {
     Ok(())
 }
 
-/// The detector being dragged on this document, if any.
-pub fn active(lua: &Lua) -> Option<Ref> {
-    let id = world(lua).ok()?.d().id;
-    DRAGS.with(|m| m.borrow().get(&id).map(|d| d.det))
-}
-
-/// The player whose drag runs on this document, if any.
-pub fn dragger(lua: &Lua) -> Option<Ref> {
-    let id = world(lua).ok()?.d().id;
-    DRAGS.with(|m| m.borrow().get(&id).map(|d| d.player))
-}
-
 /// Script: DragDetector:RestartDrag() — the drag starts again from where
 /// the pivot is now (new start pivot and reference, DragFrame identity).
 pub fn restart(lua: &Lua, det: Ref) -> mlua::Result<()> {
     let id = world(lua)?.d().id;
-    let Some(mut dr) = DRAGS.with(|m| m.borrow().get(&id).cloned()) else { return Ok(()) };
-    if dr.det != det {
-        return Ok(());
-    }
+    let running = DRAGS.with(|m| m.borrow().iter().find(|((doc, _), dr)| *doc == id && dr.det == det).map(|(_, dr)| dr.clone()));
+    let Some(mut dr) = running else { return Ok(()) };
     {
         let w = world(lua)?;
         let d = w.d();
@@ -445,9 +508,11 @@ pub fn restart(lua: &Lua, det: Ref) -> mlua::Result<()> {
         dr.start_pivot = now;
         dr.reference = reference_frame(&w, det);
         dr.frame = IDENT;
+        (dr.ball, dr.past, dr.turn) = (dr.hit - now.pos, 0.0, Quat::IDENTITY);
+        dr.rolled = false;
     }
     store_prop(lua, det, "DragFrame", Variant::CFrame(IDENT.to_cframe()))?;
-    DRAGS.with(|m| m.borrow_mut().insert(id, dr));
+    DRAGS.with(|m| m.borrow_mut().insert((id, dr.player), dr));
     Ok(())
 }
 
@@ -512,23 +577,23 @@ det.DragEnd:Connect(function() print("end2") end)
         let ray = |to: Vec3| cursor_ray(eye, to - eye);
         let view = crate::ltypes::look_at(eye, Vec3::new(0.0, 5.0, 0.0), Vec3::Y);
         let hit = Vec3::new(0.0, 5.6, 0.0);
-        motion(lua, &ray(hit), view, false).unwrap();
-        end(lua).unwrap();
-        assert_eq!(start(lua, other, player, &ray(hit), view, hit, Vec3::Y, false).unwrap(), None);
+        motion(lua, player, &Pointing { ray: &ray(hit), view, mode: false, touch: false }).unwrap();
+        end(lua, player).unwrap();
+        assert_eq!(start(lua, other, player, &Pointing { ray: &ray(hit), view, mode: false, touch: false }, hit, Vec3::Y).unwrap(), None);
         rt.step(1.0 / 60.0);
-        assert_eq!(start(lua, part, player, &ray(hit), view, hit, Vec3::Y, false).unwrap(), Some(det));
+        assert_eq!(start(lua, part, player, &Pointing { ray: &ray(hit), view, mode: false, touch: false }, hit, Vec3::Y).unwrap(), Some(det));
         rt.step(1.0 / 60.0);
-        motion(lua, &ray(hit + Vec3::X), view, false).unwrap();
+        motion(lua, player, &Pointing { ray: &ray(hit + Vec3::X), view, mode: false, touch: false }).unwrap();
         rt.step(1.0 / 60.0);
         // A frame with no cursor move: no DragContinue.
         rt.step(1.0 / 60.0);
-        motion(lua, &ray(hit + Vec3::X * 2.0), view, false).unwrap();
+        motion(lua, player, &Pointing { ray: &ray(hit + Vec3::X * 2.0), view, mode: false, touch: false }).unwrap();
         rt.step(1.0 / 60.0);
-        end(lua).unwrap();
+        end(lua, player).unwrap();
         rt.step(1.0 / 60.0);
         // After the release nothing is being dragged.
-        motion(lua, &ray(hit), view, false).unwrap();
-        end(lua).unwrap();
+        motion(lua, player, &Pointing { ray: &ray(hit), view, mode: false, touch: false }).unwrap();
+        end(lua, player).unwrap();
         rt.step(1.0 / 60.0);
         let out: Vec<String> = rt
             .leave()
@@ -548,5 +613,65 @@ det.DragEnd:Connect(function() print("end2") end)
             8,
             "{out:?}"
         );
+    }
+
+    /// Two players drag two parts at once; a part somebody drags takes no
+    /// second player; BestForDevice, the limits and the trackball's factors.
+    #[test]
+    fn players_drag_side_by_side() {
+        let mut d = doc::Document::new_place();
+        let root = d.dom.root_ref();
+        let ws = d.workspace().unwrap();
+        let players = d.find_child(root, "Players").unwrap();
+        let [p1, p2] = ["P1", "P2"].map(|n| d.dom.insert(players, InstanceBuilder::new("Player").with_name(n)));
+        let mut part = |x: f32, style: u32| {
+            let at = Xform { pos: Vec3::new(x, 0.0, 0.0), rot: Mat3::IDENTITY };
+            let part = d.dom.insert(ws, InstanceBuilder::new("Part").with_property("Anchored", true).with_property("CFrame", at.to_cframe()));
+            let style = Variant::Enum(rbx_dom_weak::types::Enum::from_u32(style));
+            (part, d.dom.insert(part, InstanceBuilder::new("DragDetector").with_property("DragStyle", style)))
+        };
+        let (a, best) = part(0.0, 8);
+        let (b, ball) = part(10.0, 6);
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Run));
+        rt.bind_globals().unwrap();
+        let lua = &rt.lua;
+        let view = crate::ltypes::look_at(Vec3::Y * 20.0, Vec3::ZERO, Vec3::Z);
+        // Straight down on (x, z), so that a level plane moves by as much.
+        let down = |x: f32, z: f32| cursor_ray(Vec3::new(x, 20.0, z), Vec3::NEG_Y);
+        let step = |who: Ref, x: f32, z: f32, mode: bool| {
+            motion(lua, who, &Pointing { ray: &down(x, z), view, mode, touch: true }).unwrap();
+        };
+        let begin = |part: Ref, who: Ref, at: Vec3| {
+            start(lua, part, who, &Pointing { ray: &down(at.x, at.z), view, mode: false, touch: true }, at, Vec3::Y).unwrap()
+        };
+        let frame = |r: Ref| xf(world(lua).unwrap().d(), r, "CFrame").unwrap();
+        assert_eq!(begin(a, p1, Vec3::Y), Some(best));
+        assert_eq!(begin(a, p2, Vec3::Y), None, "somebody has it");
+        assert_eq!(begin(b, p2, Vec3::new(10.0, 1.0, 0.0)), Some(ball));
+        // (a finger has no second mode)
+        step(p1, 3.0, 2.0, true);
+        assert!((frame(a).pos - Vec3::new(3.0, 0.0, 2.0)).length() < 1e-3, "{:?}", frame(a).pos);
+        step(p2, 11.0, 0.0, false);
+        let rim = frame(b).rot;
+        assert!((rim * Vec3::Y - Vec3::X).length() < 0.05, "{:?}", rim * Vec3::Y);
+        store_prop(lua, ball, "TrackballRollFactor", Variant::Float32(1.0)).unwrap();
+        // Half a radius out and back round a quarter: rolled out, and turned.
+        step(p2, 11.5, 0.0, false);
+        let out = frame(b).rot * rim.transpose();
+        assert!((Quat::from_mat3(&out).to_axis_angle().1 - 0.5).abs() < 0.05, "{out:?}");
+        let before = frame(b).rot;
+        step(p2, 10.0, 1.5, false);
+        let turned = frame(b).rot * before.transpose();
+        assert!((turned * Vec3::X - Vec3::Z).length() < 0.05 && (turned * Vec3::Y - Vec3::Y).length() < 0.05, "{turned:?}");
+        for (name, v) in [("MinDragTranslation", Vec3::splat(1.0)), ("MaxDragTranslation", Vec3::new(2.0, 0.0, 0.0))] {
+            let v = rbx_dom_weak::types::Vector3::new(v.x, v.y, v.z);
+            store_prop(lua, best, name, Variant::Vector3(v)).unwrap();
+        }
+        step(p1, 9.0, 0.5, false);
+        assert!((frame(a).pos - Vec3::new(2.0, 0.0, 0.5)).length() < 1e-3, "only where Max > Min: {:?}", frame(a).pos);
+        end(lua, p1).unwrap();
+        assert_eq!(begin(a, p2, Vec3::Y), Some(best), "free again");
+        rt.leave();
     }
 }

@@ -1918,6 +1918,23 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             Ok(())
         })?,
     )?;
+    // The rig the player's next character spawns with, Enum.GameAvatarType's
+    // value (AvatarBodyRules.AvatarType), or nil: the place's.
+    r.set(
+        "spawn_rig",
+        lua.create_function(|lua, (p, rig): (Value, Option<u32>)| {
+            let Some(p) = opt_inst(&p) else { return Ok(()) };
+            let mut w = world(lua)?;
+            if let Some(i) = w.dm().dom.get_by_ref_mut(p) {
+                let key = ustr(roblox_editor_core::doc::SPAWN_RIG);
+                match rig {
+                    Some(v) => i.properties.insert(key, Variant::Enum(rbx_dom_weak::types::Enum::from_u32(v))),
+                    None => i.properties.remove(&key),
+                };
+            }
+            Ok(())
+        })?,
+    )?;
     r.set(
         "kick",
         lua.create_function(|lua, (p, msg): (Value, String)| {

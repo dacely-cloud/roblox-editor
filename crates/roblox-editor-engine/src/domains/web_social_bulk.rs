@@ -1,9 +1,8 @@
-//! BulkPurchaseApp result boundary. Kept private until the complete prompt,
-//! browser upsell and native completion transport are implemented together.
+//! BulkPurchaseApp result boundary. The prompt itself is a kind of
+//! web_social_purchase.rs, whose purchases are test purchases.
 //! Source: useBulkPurchaseRequestListenerEffect, getItemResultsFromResponse,
 //! lineItemToStatus, getCommonItemStatus, selectResultItems/selectRobuxSpent.
-#[allow(dead_code)]
-const SOURCE: &str = r#"
+pub(super) const SOURCE: &str = r#"
 local ctx=...;local module={}
 local function enum(t,n)return ctx.enum and ctx.enum(t,n)or Enum[t][n]end
 local reasons={INSUFFICIENT_ROBUX='InsufficientRobux',QUOTA_EXCEEDED='QuotaExceeded',NOT_FOR_SALE='NotForSale',NOT_AVAILABLE_FOR_PURCHASER='NotAvailableForPurchaser',PRICE_MISMATCH='PriceMismatch',SOLD_OUT='SoldOut',PURCHASER_IS_SELLER='PurchaserIsSeller',QUANTITY_LIMIT_EXCEEDED='QuantityLimitExceeded',ALREADY_OWNED='AlreadyOwned',INSUFFICIENT_MEMBERSHIP='InsufficientMembership',PURCHASE_PLACE_INVALID='PlaceInvalid'}

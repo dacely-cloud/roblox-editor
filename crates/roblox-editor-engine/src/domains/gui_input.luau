@@ -76,7 +76,7 @@ end
 -------------------------------------------------------- descendant tracking
 -- Instances this domain keeps up with (StyleLinks, input contexts, prompts,
 -- haptic effects), found once and then through DescendantAdded.
-local tracked = { StyleLink = {}, StyleQuery = {}, StyleRule = {}, InputContext = {}, ProximityPrompt = {}, HapticEffect = {}, Adorn = {} }
+local tracked = { StyleLink = {}, StyleQuery = {}, StyleRule = {}, InputContext = {}, InputAction = {}, ProximityPrompt = {}, HapticEffect = {}, Adorn = {} }
 local tracking = false
 local styles_dirty = true
 local sheets_dirty = true
@@ -93,11 +93,12 @@ local prompt_order = 0
 local function track(i)
     local class = i.ClassName
     local set_ = tracked[class]
-    if class == "ProximityPrompt" then
+    if class == "ProximityPrompt" or class == "InputContext" or class == "InputAction" then
         if not set_[i] then
             prompt_order += 1
             set_[i] = prompt_order
         end
+        if class ~= "ProximityPrompt" then rule_state.input_actions.dirty = true end
     elseif set_ then
         set_[i] = true
         if class == "StyleLink" or class == "StyleQuery" or class == "StyleRule" then
@@ -124,6 +125,8 @@ function rule_state.untrack(i)
             if cn == "StyleRule" then
                 rule_state.selector_dirty[i] = nil
             end
+        elseif cn == "InputContext" or cn == "InputAction" then
+            rule_state.input_actions.dirty = true
         end
     end
     tracked.Adorn[i] = nil
@@ -133,7 +136,7 @@ local function start_tracking()
     tracking = true
     local classes = G.is_edit()
         and { "StyleLink", "StyleQuery", "StyleRule", "HandleAdornment", "HandlesBase" }
-        or { "StyleLink", "StyleQuery", "StyleRule", "InputContext", "ProximityPrompt", "HapticEffect", "HandleAdornment", "HandlesBase" }
+        or { "StyleLink", "StyleQuery", "StyleRule", "InputContext", "InputAction", "ProximityPrompt", "HapticEffect", "HandleAdornment", "HandlesBase" }
     for _, d in G.find_classes(classes) do track(d) end
     -- Natively filtered DescendantAdded / Removing: no Lua call per instance.
     local added, removing
@@ -883,6 +886,7 @@ local last_gui_state = setmetatable({}, { __mode = "k" })
 local function check_gui_state(o)
     if not o or not pcall(function() return o.Parent end) then return end
     local now = compute_gui_state(o, o.Interactable)
+    rule_state.gui_state(o, now)
     if last_gui_state[o] ~= now then
         last_gui_state[o] = now
         changed(o, "GuiState")
@@ -1473,239 +1477,7 @@ end
 methods["UIPageLayout.Next"] = function(pl) shift(pl, 1) end
 methods["UIPageLayout.Previous"] = function(pl) shift(pl, -1) end
 
------------------------------------------------------------- UIDragDetector
-local dd_constraints = setmetatable({}, { __mode = "k" })
-local dd_style = setmetatable({}, { __mode = "k" })
-methods["UIDragDetector.AddConstraintFunction"] = function(self, priority, fn)
-    if tonumber(priority) == nil then error("Unable to cast value to int", 0) end
-    if type(fn) ~= "function" then error("Unable to cast value to function", 0) end
-    -- A real RBXScriptConnection, its Disconnect removing the function.
-    local holder = Instance.new("BindableEvent")
-    local conn = holder.Event:Connect(fn)
-    local list = dd_constraints[self] or {}
-    dd_constraints[self] = list
-    table.insert(list, { priority = tonumber(priority), fn = fn, conn = conn })
-    table.sort(list, function(a, b) return a.priority > b.priority end)
-    return conn
-end
-methods["UIDragDetector.SetDragStyleFunction"] = function(self, fn)
-    if fn ~= nil and type(fn) ~= "function" then error("Unable to cast value to function", 0) end
-    dd_style[self] = fn
-end
-methods["UIDragDetector.GetReferencePosition"] = function(self)
-    local ref = self.ReferenceUIInstance
-    if isa(ref, "GuiObject") then return ref.Position end
-    local p = self.Parent
-    if isa(p, "GuiObject") then return p.Position end
-    return UDim2.new()
-end
-methods["UIDragDetector.GetReferenceRotation"] = function(self)
-    local ref = self.ReferenceUIInstance
-    if isa(ref, "GuiObject") then return ref.Rotation end
-    local p = self.Parent
-    if isa(p, "GuiObject") then return p.Rotation end
-    return 0
-end
-
--- Dragging (the viewport reports presses / moves / releases on objects
--- that are Draggable or hold an enabled UIDragDetector). Draggable:
--- DragBegin(Position at the start), the object follows the mouse,
--- DragStopped(x, y). UIDragDetector: DragStart / DragContinue / DragEnd
--- (input position), DragUDim2 / DragRotation, its DragStyle (TranslatePlane,
--- TranslateLine along DragAxis, Rotate, Scriptable through the style
--- function), constraint functions by priority, ResponseStyle (Offset /
--- Scale move the object; Custom* leave it to scripts) and BoundingUI.
-local drag = nil
-local function detector_of(o)
-    for _, c in o:GetChildren() do
-        if c:IsA("UIDragDetector") and c.Enabled then return c end
-    end
-    return nil
-end
-local function run_constraints(dd, v)
-    for _, e in dd_constraints[dd] or {} do
-        if e.conn.Connected then
-            local ok, r = pcall(e.fn, v)
-            if ok and r ~= nil then v = r end
-        end
-    end
-    return v
-end
-local function drag_step(kind, x, y)
-    if kind == 0 then
-        local o = drag.obj
-        drag.start_pos = o.Position
-        drag.start_rot = o.Rotation
-        drag.start_abs = o.AbsolutePosition
-        drag.x0, drag.y0 = x, y
-        drag.last_x, drag.last_y = x, y
-        drag.rem_x, drag.rem_y = 0, 0
-        local dd = detector_of(o)
-        drag.dd = dd
-        if dd then
-            drag.prev_udim2 = dd.DragUDim2
-            drag.prev_rot = dd.DragRotation
-            fire(dd, "DragStart", Vector2.new(x, y))
-        elseif o.Draggable then
-            fire(o, "DragBegin", o.Position)
-        end
-        return
-    end
-    local o, dd = drag.obj, drag.dd
-    if not o.Parent then return end
-    local dx, dy = x - drag.x0, y - drag.y0
-    if dd then
-        local style = dd.DragStyle
-        local rs = dd.ResponseStyle
-        local use_scale = rs == Enum.UIDragDetectorResponseStyle.Scale or rs == Enum.UIDragDetectorResponseStyle.CustomScale
-        local is_relative = dd.DragRelativity == Enum.UIDragDetectorDragRelativity.Relative
-        local ps = o.Parent:IsA("GuiBase2d") and o.Parent.AbsoluteSize or Vector2.one
-        local ref = dd.ReferenceUIInstance
-        local has_ref = ref and ref:IsA("GuiObject")
-        -- Resolve drag space rotation (Parent / LayerCollector / Reference).
-        local space_rot = 0
-        local space = dd.DragSpace
-        if space == Enum.UIDragDetectorDragSpace.Reference and has_ref then
-            space_rot = ref.AbsoluteRotation
-        elseif space == Enum.UIDragDetectorDragSpace.Parent and o.Parent:IsA("GuiObject") then
-            space_rot = o.Parent.AbsoluteRotation
-        end
-        local ldx, ldy = dx, dy
-        if space_rot ~= 0 then
-            local rad = math.rad(-space_rot)
-            local cs, sn = math.cos(rad), math.sin(rad)
-            ldx, ldy = dx * cs - dy * sn, dx * sn + dy * cs
-        end
-        local du, rot = UDim2.fromOffset(ldx, ldy), 0
-        if style == Enum.UIDragDetectorDragStyle.TranslateLine then
-            local axis = dd.DragAxis
-            local m = axis.Magnitude > 0 and axis.Unit or Vector2.xAxis
-            local along = ldx * m.X + ldy * m.Y
-            du = UDim2.fromOffset(m.X * along, m.Y * along)
-        elseif style == Enum.UIDragDetectorDragStyle.Rotate then
-            local pivot_obj = has_ref and ref or o
-            local c = pivot_obj.AbsolutePosition + pivot_obj.AbsoluteSize / 2
-            local a0 = math.atan2(drag.y0 - c.Y, drag.x0 - c.X)
-            local a1 = math.atan2(y - c.Y, x - c.X)
-            rot = math.deg(a1 - a0)
-            du = UDim2.new()
-        elseif style == Enum.UIDragDetectorDragStyle.Scriptable then
-            local fn = dd_style[dd]
-            local ok, r = pcall(function() return fn and fn(Vector2.new(x, y)) end)
-            if ok and typeof(r) == "UDim2" then du = r - drag.start_pos
-            elseif ok and type(r) == "number" then rot = r - drag.start_rot du = UDim2.new() end
-        end
-        if style == Enum.UIDragDetectorDragStyle.Rotate or (style == Enum.UIDragDetectorDragStyle.Scriptable and rot ~= 0) then
-            local base_rot = is_relative and 0 or (drag.prev_rot or 0)
-            local total_rot = base_rot + rot
-            local min_a, max_a = dd.MinDragAngle, dd.MaxDragAngle
-            if min_a < max_a then
-                total_rot = math.clamp(total_rot, min_a, max_a)
-            end
-            total_rot = run_constraints(dd, total_rot)
-            pcall(function() dd.DragRotation = total_rot end)
-            rot = total_rot - base_rot
-        else
-            if use_scale then
-                du = UDim2.fromScale(du.X.Offset / math.max(ps.X, 1), du.Y.Offset / math.max(ps.Y, 1))
-            end
-            local base_u = is_relative and UDim2.new() or (drag.prev_udim2 or UDim2.new())
-            local total_u = base_u + du
-            -- Clamp against MinDragTranslation / MaxDragTranslation when min < max on an axis.
-            local lo_u, hi_u = dd.MinDragTranslation, dd.MaxDragTranslation
-            local cur_px_x = total_u.X.Scale * ps.X + total_u.X.Offset
-            local cur_px_y = total_u.Y.Scale * ps.Y + total_u.Y.Offset
-            local lo_px_x = lo_u.X.Scale * ps.X + lo_u.X.Offset
-            local hi_px_x = hi_u.X.Scale * ps.X + hi_u.X.Offset
-            local lo_px_y = lo_u.Y.Scale * ps.Y + lo_u.Y.Offset
-            local hi_px_y = hi_u.Y.Scale * ps.Y + hi_u.Y.Offset
-            local clamped_x = lo_px_x < hi_px_x and math.clamp(cur_px_x, lo_px_x, hi_px_x) or cur_px_x
-            local clamped_y = lo_px_y < hi_px_y and math.clamp(cur_px_y, lo_px_y, hi_px_y) or cur_px_y
-            if clamped_x ~= cur_px_x or clamped_y ~= cur_px_y then
-                local fx, fy = clamped_x - cur_px_x, clamped_y - cur_px_y
-                total_u = total_u + (use_scale and UDim2.fromScale(fx / math.max(ps.X, 1), fy / math.max(ps.Y, 1)) or UDim2.fromOffset(fx, fy))
-            end
-            total_u = run_constraints(dd, total_u)
-            pcall(function() dd.DragUDim2 = total_u end)
-            du = total_u - base_u
-        end
-        if rs == Enum.UIDragDetectorResponseStyle.Offset or rs == Enum.UIDragDetectorResponseStyle.Scale then
-            if style == Enum.UIDragDetectorDragStyle.Rotate then
-                o.Rotation = drag.start_rot + rot
-            else
-                local np = drag.start_pos + du
-                local b = dd.BoundingUI
-                if b and b:IsA("GuiObject") then
-                    local bp, bs = b.AbsolutePosition, b.AbsoluteSize
-                    local du_px_x = du.X.Scale * ps.X + du.X.Offset
-                    local du_px_y = du.Y.Scale * ps.Y + du.Y.Offset
-                    local cx, cy = 0, 0
-                    if dd.BoundingBehavior == Enum.UIDragDetectorBoundingBehavior.HitPoint then
-                        local want_x = drag.x0 + du_px_x
-                        local want_y = drag.y0 + du_px_y
-                        cx = math.clamp(want_x, bp.X, bp.X + bs.X) - want_x
-                        cy = math.clamp(want_y, bp.Y, bp.Y + bs.Y) - want_y
-                    else
-                        -- EntireObject / Automatic: account for rotated object AABB.
-                        local os = o.AbsoluteSize
-                        local rot_rad = math.rad(o.AbsoluteRotation)
-                        local ac, as = math.abs(math.cos(rot_rad)), math.abs(math.sin(rot_rad))
-                        local bw = os.X * ac + os.Y * as
-                        local bh = os.X * as + os.Y * ac
-                        local pad_x = (bw - os.X) * 0.5
-                        local pad_y = (bh - os.Y) * 0.5
-                        local want_x = drag.start_abs.X + du_px_x - pad_x
-                        local want_y = drag.start_abs.Y + du_px_y - pad_y
-                        local max_x = math.max(bp.X, bp.X + bs.X - bw)
-                        local max_y = math.max(bp.Y, bp.Y + bs.Y - bh)
-                        cx = math.clamp(want_x, bp.X, max_x) - want_x
-                        cy = math.clamp(want_y, bp.Y, max_y) - want_y
-                    end
-                    if cx ~= 0 or cy ~= 0 then
-                        np = np + (use_scale and UDim2.fromScale(cx / math.max(ps.X, 1), cy / math.max(ps.Y, 1)) or UDim2.fromOffset(cx, cy))
-                    end
-                end
-                o.Position = np
-            end
-        end
-        fire(dd, kind == 2 and "DragEnd" or "DragContinue", Vector2.new(x, y))
-    elseif o.Draggable then
-        if kind == 1 then
-            -- Match Studio's `GuiObject::handleDrag`: incremental integer-offset delta
-            -- on the current `o.Position` with fractional remainder accumulator.
-            if x ~= drag.last_x or y ~= drag.last_y then
-                local ax = (drag.rem_x or 0) + (x - drag.last_x)
-                local ay = (drag.rem_y or 0) + (y - drag.last_y)
-                local ix = math.modf(ax)
-                local iy = math.modf(ay)
-                drag.rem_x = ax - ix
-                drag.rem_y = ay - iy
-                local cur = o.Position
-                o.Position = UDim2.new(cur.X.Scale, cur.X.Offset + ix, cur.Y.Scale, cur.Y.Offset + iy)
-                drag.last_x, drag.last_y = x, y
-            end
-        else
-            local ix = math.modf(x)
-            local iy = math.modf(y)
-            fire(o, "DragStopped", ix, iy)
-        end
-    end
-end
-local function step_drags()
-    for _, e in G.drags() do
-        if e.kind == 0 then drag = { obj = e.obj } end
-        if drag and drag.obj == e.obj then
-            local ok, err = pcall(drag_step, e.kind, e.x, e.y)
-            if not ok then log("error", tostring(err)) end
-            if e.kind == 2 then drag = nil end
-        end
-    end
-    if drag and not G.drag_held() then
-        local _, _, mx, my = G.view()
-        pcall(drag_step, 2, mx, my - 58)
-        drag = nil
-    end
-end
+local ui_drag = G.ui_drag(G, { svc = svc, isa = isa, methods = methods, set = set })
 
 ------------------------------------------------------- 3D handle adornments
 -- The mouse ray against HandleAdornments (their shape at Adornee * CFrame,
@@ -3870,399 +3642,13 @@ methods["ParticleEmitter2D.Emit"] = function(self, n)
 end
 methods["ParticleEmitter2D.Clear"] = function(self) G.p2d(self, 0) end
 
--------------------------------------------------------- Input action system
--- InputContext (Enabled, Priority, Sink) > InputAction (Type, Enabled) >
--- InputBinding (KeyCode or Up/Down/Left/Right/Forward/Backward, modifiers,
--- Scale, or a GuiButton held down: UIButton, UIModifier). An action's state
--- starts at its type's zero; Bool actions fire Pressed / Released, every
--- change fires StateChanged(state).
--- Strong (pruned in prune() when an action is destroyed): inst_value interns
--- userdata in a weak-value table, so with __mode = "k" an action no script
--- held a reference to lost its state at the next collection. A held key
--- read back as nothing (a car game looks its actions up by name each step:
--- the throttle cut out while W was still down).
-local action_state = {}
--- The context and GUI membership a held press was fired under.
-local action_press = {}
-local action_type = setmetatable({}, { __mode = "k" })
-local function zero_of(t)
-    if t == Enum.InputActionType.Bool then return false end
-    if t == Enum.InputActionType.Direction1D then return 0 end
-    if t == Enum.InputActionType.Direction2D then return Vector2.zero end
-    if t == Enum.InputActionType.Direction3D then return Vector3.zero end
-    if t == Enum.InputActionType.ViewportPosition then return Vector2.new(-1, -1) end
-    return false
-end
-local function state_of(a)
-    local s = action_state[a]
-    if s == nil then return zero_of(a.Type) end
-    return s
-end
-local function action_live(a)
-    if not a.Enabled then return false end
-    local p = a.Parent
-    while p ~= nil do
-        if isa(p, "InputContext") then
-            return p.Enabled and not G.is_destroyed(p)
-        end
-        p = p.Parent
-    end
-    return a:IsDescendantOf(game)
-end
-local function under_gui(a)
-    local p = a.Parent
-    while p ~= nil do
-        if isa(p, "InputContext") then
-            return p:FindFirstAncestorWhichIsA("BasePlayerGui") ~= nil
-        end
-        p = p.Parent
-    end
-    return false
-end
-
-local function set_state(a, v)
-    local old = state_of(a)
-    if old == v then return end
-    action_state[a] = v
-    if a.Type == Enum.InputActionType.Bool then
-        fire(a, v and "Pressed" or "Released")
-    end
-    fire(a, "StateChanged", v)
-end
--- A held action under `root` (or `root` itself) releases now: its context or
--- itself is being destroyed (runtime.rs Destroy), while its connections still hear it.
-__rs_ias_release_under = function(root)
-    local held = {}
-    for a, s in action_state do
-        if s ~= zero_of(a.Type) and (a == root or a:IsDescendantOf(root)) then held[#held + 1] = a end
-    end
-    for _, a in held do
-        action_press[a] = nil
-        set_state(a, zero_of(a.Type))
-    end
-end
--- A replay reads the recorded state without firing another input edge.
--- An action first pressed after this frame has no entry yet.
-local replay_actions
-__rs_ias_replay = function(states) replay_actions = states end
-methods["InputAction.GetState"] = function(a)
-    if replay_actions then
-        local state = replay_actions[a]
-        if state ~= nil then return state end
-        local player = local_player()
-        if player and a:IsDescendantOf(player) then return zero_of(a.Type) end
-    end
-    local r = action_press[a]
-    local c = a.Parent
-    while c ~= nil and not isa(c, "InputContext") do c = c.Parent end
-    if not action_live(a) or (r and (c ~= r.ctx or under_gui(a) ~= r.gui)) then return zero_of(a.Type) end
-    return state_of(a)
-end
--- Server Authority (input_stream.rs): "input actions that are under a
--- player node are replicated from the client to the server" (Roblox's
--- docs). The client's actions under its Player with a state of their own,
--- out; the server's copy of one takes the client's state, in (firing its
--- Pressed / Released / StateChanged on a change: estimate).
-__rs_ias_owned_states = function()
-    if game == nil then refresh_game() end
-    local lp = game:GetService("Players").LocalPlayer
-    local out = {}
-    if lp == nil then return out end
-    for a in action_state do
-        if a.Parent ~= nil and a:IsDescendantOf(lp) then
-            table.insert(out, { a, methods["InputAction.GetState"](a) })
-        end
-    end
-    return out
-end
-__rs_ias_set_remote_state = function(a, v)
-    if game == nil then refresh_game() end
-    if a.Parent == nil or not a:IsDescendantOf(game:GetService("Players")) then return end
-    set_state(a, v)
-end
-local function fire_action(a, v, who)
-    if v == nil then error("Argument 1 missing or nil", 0) end
-    local t = a.Type
-    local want, ok
-    if t == Enum.InputActionType.Bool then
-        want, ok = "bool", type(v) == "boolean"
-    elseif t == Enum.InputActionType.Direction1D then
-        want, ok = "number", type(v) == "number"
-        if ok then v = f32(v) end
-    elseif t == Enum.InputActionType.Direction2D or t == Enum.InputActionType.ViewportPosition then
-        want, ok = "Vector2", typeof(v) == "Vector2"
-    else
-        want, ok = "Vector3", typeof(v) == "Vector3"
-    end
-    if not ok then
-        error(who .. ":Fire() on InputActionType." .. t.Name .. " should be called with a " .. want .. " state", 0)
-    end
-    if not action_live(a) then return end
-    local c = a.Parent
-    while c ~= nil and not isa(c, "InputContext") do c = c.Parent end
-    action_press[a] = v ~= zero_of(a.Type) and { ctx = c, gui = under_gui(a) } or nil
-    set_state(a, v)
-end
-methods["InputAction.Fire"] = function(a, v) fire_action(a, v, "Action") end
-methods["InputBinding.Fire"] = function(b, v)
-    if b.Type ~= Enum.InputBindingType.Scriptable then
-        error("InputBinding:Fire() can only be called when Type is Scriptable", 0)
-    end
-    local a = b.Parent
-    while a ~= nil and not isa(a, "InputAction") do a = a.Parent end
-    if a ~= nil then fire_action(a, v, "InputBinding") end
-end
--- Type changes reset the state to the new type's zero (Released first when
--- a Bool action takes over from a non-zero state).
-set["InputAction.Type"] = function(a, _, v)
-    local before_t = a.Type
-    local before = state_of(a)
-    if typeof(v) ~= "EnumItem" then return false end
-    if v == before_t then return false end
-    __rs_set_raw(a, "Type", v)
-    action_state[a] = nil
-    local z = zero_of(v)
-    if before ~= z then
-        if v == Enum.InputActionType.Bool and before ~= zero_of(before_t) then fire(a, "Released") end
-        fire(a, "StateChanged", z)
-    end
-    return true
-end
-local function reset(a)
-    local z = zero_of(a.Type)
-    if state_of(a) ~= z then set_state(a, z) end
-end
-set["InputAction.Enabled"] = function(a, _, v)
-    if v == false then reset(a) end
-    return false
-end
-set["InputContext.Enabled"] = function(ctx, _, v)
-    if v == false then
-        for _, a in ctx:GetChildren() do
-            if a:IsA("InputAction") then reset(a) end
-        end
-    end
-    return false
-end
-local last_device = "Keyboard"
-local function binding_device(b)
-    local k = b.KeyCode
-    if k ~= KEY_NONE and k.Name:find("^Button") or k.Name:find("^Thumbstick") or k.Name:find("^DPad") then return "Gamepad" end
-    return "Keyboard"
-end
-get["InputAction.PreferredBinding"] = function(a)
-    local first
-    for _, b in a:GetChildren() do
-        if b:IsA("InputBinding") then
-            first = first or b
-            if binding_device(b) == last_device then return b end
-        end
-    end
-    return first
-end
-get["InputActionLabel.ResolvedText"] = function() return "" end
-get["InputActionLabel.ResolvedImageContent"] = function() return Content.none end
--- Held keys / buttons per binding, for the action's value (GuiButtons
--- held down by the pointer are keyed by the instance).
-local held = {}
-local pad_values = {}
-local sticks = {}
-local function mods_ok(b)
-    local uis = svc("UserInputService")
-    for _, m in { b.PrimaryModifier, b.SecondaryModifier } do
-        if m ~= KEY_NONE and not uis:IsKeyDown(m) then return false end
-    end
-    return true
-end
-local function binding_value(a, b)
-    local t = a.Type
-    local s = b.Scale
-    local function h(k) return k ~= KEY_NONE and held[k] == true end
-    if t == Enum.InputActionType.Bool then
-        -- UIButton: "a GuiButton press/release" (create.roblox.com/docs/input/
-        -- input-action-system). UIModifier as a second button held with it,
-        -- like PrimaryModifier for keys, is an estimate (the docs don't say).
-        return (h(b.KeyCode) and mods_ok(b)) or (h(b.UIButton) and (b.UIModifier == nil or h(b.UIModifier)))
-    elseif t == Enum.InputActionType.Direction1D then
-        local v = 0
-        if h(b.KeyCode) then v = 1 end
-        if h(b.Up) then v += 1 end
-        if h(b.Down) then v -= 1 end
-        return v * s
-    elseif t == Enum.InputActionType.Direction2D then
-        local v = Vector2.new((h(b.Right) and 1 or 0) - (h(b.Left) and 1 or 0), (h(b.Up) and 1 or 0) - (h(b.Down) and 1 or 0))
-        local stick = sticks[b.KeyCode]
-        if stick and stick.Magnitude > b.Deadzone.Min then
-            local range = b.Deadzone.Max - b.Deadzone.Min
-            local magnitude = if range > 0 then math.min(1, (stick.Magnitude - b.Deadzone.Min) / range) else 1
-            v += stick.Unit * magnitude ^ b.ResponseCurve
-        end
-        if b.ClampMagnitudeToOne and v.Magnitude > 1 then v = v.Unit end
-        return v * b.Vector2Scale * s
-    elseif t == Enum.InputActionType.Direction3D then
-        local v = Vector3.new((h(b.Right) and 1 or 0) - (h(b.Left) and 1 or 0), (h(b.Up) and 1 or 0) - (h(b.Down) and 1 or 0),
-            (h(b.Backward) and 1 or 0) - (h(b.Forward) and 1 or 0))
-        if b.ClampMagnitudeToOne and v.Magnitude > 1 then v = v.Unit end
-        return v * b.Vector3Scale * s
-    end
-    return nil
-end
-local function binding_uses(b, key)
-    if b.Type == Enum.InputBindingType.Scriptable then return false end
-    if typeof(key) == "Instance" then return b.UIButton == key or b.UIModifier == key end
-    for _, k in { b.KeyCode, b.Up, b.Down, b.Left, b.Right, b.Forward, b.Backward } do
-        if k == key then return true end
-    end
-    return false
-end
--- This frame's mouse motion and wheel input, added to held keys and sticks.
-local analog = setmetatable({}, { __mode = "k" })
-local function keys_value(a)
-    local t = a.Type
-    local value = zero_of(t)
-    if t == Enum.InputActionType.ViewportPosition then return value end
-    for _, b in a:GetChildren() do
-        if b:IsA("InputBinding") and b.Type ~= Enum.InputBindingType.Scriptable then
-            local v = binding_value(a, b)
-            if t == Enum.InputActionType.Bool then
-                value = value or v
-            elseif v ~= nil then
-                value += v
-            end
-        end
-    end
-    return value
-end
--- Re-evaluate an action on a relevant input change, keeping other held bindings.
-local function actions_input(key, down)
-    held[key] = down or nil
-    local ctxs = {}
-    for c in tracked.InputContext do
-        if c.Enabled and c:IsDescendantOf(game) then table.insert(ctxs, c) end
-    end
-    table.sort(ctxs, function(a, b) return a.Priority > b.Priority end)
-    for _, ctx in ctxs do
-        local took = false
-        for _, a in ctx:GetChildren() do
-            if a:IsA("InputAction") and a.Enabled and a.Type ~= Enum.InputActionType.ViewportPosition then
-                for _, b in a:GetChildren() do
-                    if b:IsA("InputBinding") and binding_uses(b, key) then
-                        local value = keys_value(a)
-                        if analog[a] ~= nil then value += analog[a] end
-                        set_state(a, value)
-                        took = true
-                        break
-                    end
-                end
-            end
-        end
-        if took and ctx.Sink then return true end
-    end
-    return false
-end
-
-local function gamepad_input(state, pad, key, x, y)
-    local kc = Enum.KeyCode[key]
-    if not kc then return end
-    local values = pad_values[pad]
-    if not values then
-        values = {}
-        pad_values[pad] = values
-    end
-    if key == "Thumbstick1" or key == "Thumbstick2" then
-        local stick = Vector2.new(x, y)
-        values[kc] = if stick == Vector2.zero then nil else stick
-        local strongest = Vector2.zero
-        for _, other in pad_values do
-            if other[kc] and other[kc].Magnitude > strongest.Magnitude then strongest = other[kc] end
-        end
-        sticks[kc] = strongest
-        actions_input(kc, false)
-    elseif state == "Begin" or state == "End" then
-        values[kc] = state == "Begin" or nil
-        local down = false
-        for _, other in pad_values do
-            if other[kc] then down = true; break end
-        end
-        actions_input(kc, down)
-    end
-end
--- The analog key codes (measured in Studio 0.747 with a real mouse,
--- checks/humanoid-physics/feel/traces/studio-ias.log): a binding on
--- MouseDelta gives its action, for the frame the mouse moved in, the raw
--- motion in pixels × Scale × Vector2Scale ÷ that frame's dt (a rate: the
--- PlayerModule multiplies by dt again), and only while the mouse is locked
--- (the motion UserInputService:GetMouseDelta reports); MouseWheel gives
--- 0.5 a notch × Scale ÷ dt; the next frame the action is back at what its
--- keys hold. MousePosition gives a ViewportPosition action the pointer.
-local frame_dt = 1 / 60
--- A ViewportPosition action's value is in viewport coordinates (the top
--- of the window is y = 0): the PlayerModule's DynamicThumbstick adds
--- GuiService:GetInsetArea(Enum.ScreenInsets.None).Min to it to get the
--- GUI-coordinate position it compares with AbsolutePositions, and that
--- Min is (0, -58) in Studio's Play (GetInsetArea above).
-local function viewport_pos(x, y)
-    local inset = (G.is_client() and not G.is_edit()) and 58 or 0
-    -- (a simulated device: from its whole screen's corner, notch included)
-    local _, _, _, _, l, t = G.device()
-    return Vector2.new(x + l, y + inset + t)
-end
-local function analog_input(kind, x, y)
-    local key = Enum.KeyCode[kind]
-    for c in tracked.InputContext do
-        if c.Enabled and c:IsDescendantOf(game) then
-            for _, a in c:GetChildren() do
-                if a:IsA("InputAction") and a.Enabled then
-                    for _, b in a:GetChildren() do
-                        if b:IsA("InputBinding") and b.Type ~= Enum.InputBindingType.Scriptable and b.KeyCode == key then
-                            local t = a.Type
-                            if kind == "MousePosition" then
-                                if t == Enum.InputActionType.ViewportPosition then set_state(a, viewport_pos(x, y)) end
-                            elseif t == Enum.InputActionType.Direction2D then
-                                analog[a] = (analog[a] or Vector2.zero) + Vector2.new(x, y) * b.Vector2Scale * b.Scale / frame_dt
-                                set_state(a, keys_value(a) + analog[a])
-                            elseif t == Enum.InputActionType.Direction1D then
-                                analog[a] = (analog[a] or 0) + x * b.Scale / frame_dt
-                                set_state(a, keys_value(a) + analog[a])
-                            end
-                        end
-                    end
-                end
-            end
-        end
-    end
-end
--- A new frame of input: last frame's analog input is over.
-local function analog_frame(dt)
-    if type(dt) == "number" and dt > 0 then frame_dt = dt end
-    for a in analog do
-        analog[a] = nil
-        if a.Parent ~= nil then set_state(a, keys_value(a)) end
-    end
-end
+-- The Input Action System: input_actions.luau.
+local IAS = G.input_actions(G, {
+    svc = svc, isa = isa, f32 = f32, tracked = tracked, changed = changed, refresh = refresh_game,
+    KEY_NONE = KEY_NONE, local_player = local_player, methods = methods, get = get, set = set,
+})
+rule_state.input_actions = IAS
 local mouse_keys = { MouseButton1 = "MouseLeftButton", MouseButton2 = "MouseRightButton", MouseButton3 = "MouseMiddleButton" }
--- A GuiButton pressed (MouseButton1Down) or let go (MouseButton1Up) drives
--- the actions bound to it through UIButton / UIModifier, with the same
--- context Priority and Sink as keys (an estimate: the docs give Sink for
--- KeyCodes only). A press whose button is hidden, destroyed or moved out of
--- the game before it's let go gets no MouseButton1Up: it ends when the left
--- mouse button comes up, or when the button leaves the game (estimates).
-local function ui_button_input(btn, down)
-    if typeof(btn) ~= "Instance" or (held[btn] == true) == down then return end
-    actions_input(btn, down)
-end
-local function release_ui_buttons(gone_only)
-    for k in held do
-        if typeof(k) == "Instance" then
-            local ok, inside = true, false
-            if gone_only then ok, inside = pcall(function() return k:IsDescendantOf(game) end) end
-            if not (ok and inside) then actions_input(k, false) end
-        end
-    end
-end
-local function step_ui_buttons()
-    if next(held) ~= nil then release_ui_buttons(true) end
-end
 
 ------------------------------------------------------- Mouse / UIS extras
 -- The legacy Mouse's KeyDown / KeyUp (lower-case character), Move,
@@ -4282,10 +3668,10 @@ local function on_input(state, uit, key, x, y, z, gpe, dx, dy, pointer)
             local down = state == "Begin"
             -- Never swallow a release of a key we already tracked as held,
             -- even if focus/hover shifted onto GUI before the key came up.
-            if not gpe or (not down and held[kc]) then
-                actions_input(kc, down)
-                if prompt_key then prompt_key(kc, down) end
-            end
+            local was = IAS.held(kc)
+            IAS.key(kc, down, not gpe)
+            ui_drag.key(key, down)
+            if (not gpe or (not down and was)) and prompt_key then prompt_key(kc, down) end
         end
         if (mouse or tool_mouse) and not gpe and (state == "Begin" or state == "End") then
             local kc2 = Enum.KeyCode[key]
@@ -4295,37 +3681,35 @@ local function on_input(state, uit, key, x, y, z, gpe, dx, dy, pointer)
         if key == "Space" and state == "Begin" and not gpe then
             fire(svc("UserInputService"), "JumpRequest")
         end
-        last_device = "Keyboard"
     elseif mouse_keys[uit] then
         if state == "Begin" or state == "End" then
-            local kc = Enum.KeyCode[mouse_keys[uit]]
-            local down = state == "Begin"
-            if not gpe or (not down and held[kc]) then
-                actions_input(kc, down)
-            end
+            IAS.key(Enum.KeyCode[mouse_keys[uit]], state == "Begin", not gpe)
         end
-        if uit == "MouseButton1" and state == "End" then release_ui_buttons(false) end
-        last_device = "Keyboard"
+        if uit == "MouseButton1" and state == "End" then IAS.release_ui_buttons() end
     elseif uit == "MouseMovement" then
         mouse_moved = true
         fire_mice("Move")
         if not gpe then
-            analog_input("MousePosition", x, y)
-            if (dx or 0) ~= 0 or (dy or 0) ~= 0 then analog_input("MouseDelta", dx, dy) end
+            IAS.mouse_position(x, y)
+            if (dx or 0) ~= 0 or (dy or 0) ~= 0 then IAS.motion("MouseDelta", Vector2.new(dx, dy)) end
         end
     elseif uit == "MouseWheel" then
         fire_mice((z or 0) > 0 and "WheelForward" or "WheelBackward")
         -- (InputActions get the wheel as PointerAction does, half of Position.Z
         -- a notch: an estimate kept from before the two were told apart.)
-        if not gpe and (z or 0) ~= 0 then analog_input("MouseWheel", pointer or z, 0) end
+        if not gpe and (z or 0) ~= 0 then IAS.motion("MouseWheel", pointer or z) end
     elseif uit:find("^Gamepad") then
         -- The device table moves with each event, so a press and release in
         -- one frame are each seen by the scripts their events run (held
         -- whether or not the GUI took the press: IsGamepadButtonDown).
         local slot = tonumber(uit:match("^Gamepad(%d)$"))
-        if slot then G.gamepad_event(slot, key, state, x or 0, y or 0) end
-        if not gpe then gamepad_input(state, uit, key, x, y) end
-        last_device = "Gamepad"
+        if slot then G.gamepad_event(slot, key, state, x or 0, y or 0, z or 0) end
+        IAS.gamepad(state, uit, key, x or 0, y or 0, z or 0, not gpe)
+        if key == "Thumbstick1" then
+            ui_drag.stick(x or 0, y or 0)
+        elseif state ~= "Change" then
+            ui_drag.key(key, state == "Begin")
+        end
     end
 end
 do
@@ -4339,120 +3723,12 @@ do
     end
     local frame_end = __rs_input_frame_end
     __rs_input_frame_end = function(dt)
-        local ok, err = pcall(analog_frame, dt)
+        local ok, err = pcall(IAS.frame, dt)
         if not ok then log("error", "gui_input: " .. tostring(err)) end
         if frame_end then return frame_end(dt) end
     end
 end
--- Fingers (mouse-as-touch on a simulated phone or tablet) for the input
--- action system's touch KeyCodes, as Roblox's Input Action System player
--- scripts use them (InputContexts.rbxp): TouchPosition with a UIModifier
--- follows a finger that began on that GuiObject (the DynamicThumbstick's
--- ThumbstickAction, a ViewportPosition, (-1, -1) once it lifts; its
--- context's Sink keeps that finger from lower contexts); TouchPosition with
--- none follows any free finger (Bool: held); TouchDelta is a free finger's
--- motion, as MouseDelta's rate (the touch camera); TouchPinch the change of
--- two free fingers' distance (zoom). Which fingers count as free (not over
--- a GUI that took them, not sunk by a UIModifier binding) and the pinch's
--- units are estimates: the docs don't give them.
-do -- (its own scope: the chunk is near Luau's 200 locals)
-local fingers = {}
-local finger_order = {}
-local INACTIVE = Vector2.new(-1, -1)
-local function each_touch_binding(fn)
-    for c in tracked.InputContext do
-        if c.Enabled and c:IsDescendantOf(game) then
-            for _, a in c:GetChildren() do
-                if a:IsA("InputAction") and a.Enabled then
-                    for _, b in a:GetChildren() do
-                        if b:IsA("InputBinding") and b.Type ~= Enum.InputBindingType.Scriptable then
-                            local k = b.KeyCode
-                            if k == Enum.KeyCode.TouchPosition or k == Enum.KeyCode.TouchDelta or k == Enum.KeyCode.TouchPinch then
-                                fn(c, a, b, k)
-                            end
-                        end
-                    end
-                end
-            end
-        end
-    end
-end
-local function free_fingers()
-    local out = {}
-    for _, io in finger_order do
-        local f = fingers[io]
-        if f and not f.gpe and not f.sunk then table.insert(out, io) end
-    end
-    return out
-end
-local function position_value(a, f)
-    if a.Type == Enum.InputActionType.ViewportPosition then return viewport_pos(f.pos.X, f.pos.Y) end
-    if a.Type == Enum.InputActionType.Bool then return true end
-    return nil
-end
-local function touch_actions(kind, io, gpe)
-    if kind == "Began" then
-        fingers[io] = { pos = Vector2.new(io.Position.X, io.Position.Y), gpe = gpe, owns = {} }
-        table.insert(finger_order, io)
-        local f = fingers[io]
-        if not gpe then
-            each_touch_binding(function(_, a, b, k)
-                if k == Enum.KeyCode.TouchPosition and b.UIModifier == nil and not next(f.owns) then
-                    local v = position_value(a, f)
-                    if v ~= nil then f.owns[a] = true; set_state(a, v) end
-                end
-            end)
-        end
-        return
-    end
-    local f = fingers[io]
-    if not f then return end
-    local old = f.pos
-    f.pos = Vector2.new(io.Position.X, io.Position.Y)
-    if kind == "Moved" then
-        for a in f.owns do
-            local v = position_value(a, f)
-            if v ~= nil and a.Type ~= Enum.InputActionType.Bool then set_state(a, v) end
-        end
-        local free = free_fingers()
-        local d = f.pos - old
-        each_touch_binding(function(_, a, b, k)
-            if k == Enum.KeyCode.TouchDelta and #free == 1 and free[1] == io and a.Type == Enum.InputActionType.Direction2D then
-                analog[a] = (analog[a] or Vector2.zero) + d * b.Vector2Scale * b.Scale / frame_dt
-                set_state(a, keys_value(a) + analog[a])
-            elseif k == Enum.KeyCode.TouchPinch and #free == 2 and (free[1] == io or free[2] == io) and a.Type == Enum.InputActionType.Direction1D then
-                local other = fingers[free[1] == io and free[2] or free[1]]
-                local change = (f.pos - other.pos).Magnitude - (old - other.pos).Magnitude
-                analog[a] = (analog[a] or 0) + change * b.Scale / frame_dt
-                set_state(a, keys_value(a) + analog[a])
-            end
-        end)
-    elseif kind == "Ended" then
-        for a in f.owns do
-            if a.Parent ~= nil then set_state(a, a.Type == Enum.InputActionType.ViewportPosition and INACTIVE or zero_of(a.Type)) end
-        end
-        fingers[io] = nil
-        for i, o in finger_order do
-            if o == io then table.remove(finger_order, i) break end
-        end
-    end
-end
--- A finger's InputBegan on a GuiObject (the GUI's own Touch event): the
--- TouchPosition bindings whose UIModifier it is take that finger.
-local function touch_ui(obj, io)
-    local f = fingers[io]
-    if not f then return end
-    each_touch_binding(function(c, a, b, k)
-        if k == Enum.KeyCode.TouchPosition and b.UIModifier == obj and not f.owns[a] then
-            local v = position_value(a, f)
-            if v ~= nil then
-                f.owns[a] = true
-                if c.Sink then f.sunk = true end
-                set_state(a, v)
-            end
-        end
-    end)
-end
+-- Fingers (mouse-as-touch on a simulated phone or tablet).
 do
     local inner = __rs_touch_event
     if inner then
@@ -4460,17 +3736,16 @@ do
             local r = inner(kind, id, x, y, dx, dy, gpe, ...)
             if kind == "Began" or kind == "Moved" or kind == "Ended" then
                 local io = __rs_touch_object(id)
-                local ok, err = pcall(touch_actions, kind, io, gpe or false)
+                local ok, err = pcall(IAS.touch, kind, io, gpe or false)
                 if not ok then log("error", "gui_input touch: " .. tostring(err)) end
             end
             return r
         end
     end
     __rs_touch_ui = function(obj, io)
-        local ok, err = pcall(touch_ui, obj, io)
+        local ok, err = pcall(IAS.touch_ui, obj, io)
         if not ok then log("error", "gui_input touch: " .. tostring(err)) end
     end
-end
 end
 
 local function step_mouse()
@@ -4556,7 +3831,10 @@ do
             local name = GAMEPAD_STATE_KEYS[k]
             local state, pos = Enum.UserInputState.End, Vector3.zero
             local xy = d and d.axes[name]
-            if xy then
+            if xy and name:find("^Button") then
+                pos = Vector3.new(0, 0, xy[1])
+                if d.held[name] then state = Enum.UserInputState.Begin end
+            elseif xy then
                 pos = Vector3.new(xy[1], xy[2], 0)
                 if pos ~= Vector3.zero then state = Enum.UserInputState.Change end
             elseif d and d.held[name] then
@@ -4569,58 +3847,9 @@ do
         return out
     end
 end
-methods["HapticService.IsVibrationSupported"] = function(_, t)
-    if typeof(t) ~= "EnumItem" then error("Unable to cast value to token", 0) end
-    return pad_connected(t)
-end
-methods["HapticService.IsMotorSupported"] = function(_, t, motor)
-    if typeof(t) ~= "EnumItem" or typeof(motor) ~= "EnumItem" then error("Unable to cast value to token", 0) end
-    return pad_connected(t) and (motor == Enum.VibrationMotor.Large or motor == Enum.VibrationMotor.Small)
-end
-local motors = {}
-methods["HapticService.SetMotor"] = function(_, t, motor, ...)
-    if typeof(t) ~= "EnumItem" or typeof(motor) ~= "EnumItem" then error("Unable to cast value to token", 0) end
-    if select("#", ...) == 0 then
-        log("error", "Error in HapticService:SetMotor no values found for vibration.")
-        return
-    end
-    motors[t.Name .. "/" .. motor.Name] = table.pack(...)
-end
-methods["HapticService.GetMotor"] = function(_, t, motor)
-    if typeof(t) ~= "EnumItem" or typeof(motor) ~= "EnumItem" then error("Unable to cast value to token", 0) end
-    local v = motors[t.Name .. "/" .. motor.Name]
-    if not v then return end
-    return table.unpack(v, 1, v.n)
-end
--- HapticEffect: in the DataModel, a play ends after its type's length
--- (Studio: UIHover 35 ms, UIClick 55, UINotification 0.4 s, collision 0.3,
--- explosion 0.8, Custom at once); Looped plays until Stop.
-local effect_len = { UIHover = 0.035, UIClick = 0.055, UINotification = 0.4, GameplayCollision = 0.3, GameplayExplosion = 0.8, Custom = 0 }
-local playing_fx = {}
-local fx_keys = setmetatable({}, { __mode = "k" })
-methods["HapticEffect.Play"] = function(fx)
-    if not fx:IsDescendantOf(game) then return end
-    if fx.Looped then playing_fx[fx] = math.huge return end
-    playing_fx[fx] = G.time() + (effect_len[fx.Type.Name] or 0)
-end
-methods["HapticEffect.Stop"] = function(fx) playing_fx[fx] = nil end
-methods["HapticEffect.SetWaveformKeys"] = function(fx, keys)
-    if fx.Type ~= Enum.HapticEffectType.Custom then error("Cannot modify non-custom haptic effect!", 0) end
-    if type(keys) ~= "table" then error("Variant cast failed", 0) end
-    for _, k in keys do
-        if typeof(k) ~= "FloatCurveKey" then error("Variant cast failed", 0) end
-    end
-    fx_keys[fx] = copy(keys)
-end
-local function step_fx()
-    local now = G.time()
-    for fx, at in playing_fx do
-        if now >= at then
-            playing_fx[fx] = nil
-            if fx.Parent then fire(fx, "Ended") end
-        end
-    end
-end
+local haptics = G.haptics(G, { methods = methods, pad_connected = pad_connected })
+M.take_haptics = haptics.levels
+rule_state.gui_state = haptics.gui_state
 
 ------------------------------------------------------------------- VRService
 local touchpad = {}
@@ -4910,7 +4139,91 @@ local function start_dialog_ui()
     end
 end
 
-local prompt_ui_state = { started = false, fallback = false }
+local prompt_ui_state = { started = false, fallback = false, indicators = {} }
+set["ProximityPromptService.MaxIndicatorsVisible"] = function(pps, k, v)
+    if type(v) ~= "number" or (v >= 0 and v <= 64) then return false end
+    __rs_set_raw(pps, k, math.clamp(v, 0, 64))
+    return true
+end
+-- Indicators: every enabled prompt within its MaxIndicatorDistance that isn't
+-- shown as a prompt (too far, hidden behind something, or left out by
+-- Exclusivity or MaxPromptsVisible), the nearest MaxIndicatorsVisible of
+-- them (nearest first is an estimate). Drawn for the Default style as a dot
+-- over the prompt's parent, whose look is an estimate too.
+function prompt_ui_state.step_indicators(near, active, pps)
+    local shown, want = prompt_ui_state.indicators, {}
+    table.sort(near, function(a, b)
+        if a.far ~= b.far then return a.far < b.far end
+        return a.order < b.order
+    end)
+    local left = pps and pps.MaxIndicatorsVisible or 16
+    for _, c in near do
+        if left <= 0 then break end
+        if not active[c.p] then
+            want[c.p] = true
+            left -= 1
+        end
+    end
+    for p, dot in shown do
+        if not want[p] then
+            shown[p] = nil
+            if dot then dot:Destroy() end
+            if pps then fire(pps, "IndicatorHidden", p) end
+            fire(p, "IndicatorHidden")
+        end
+    end
+    for p in want do
+        if shown[p] == nil then
+            shown[p] = p.Style == Enum.ProximityPromptStyle.Default and prompt_ui_state.indicator_dot(p) or false
+            if pps then fire(pps, "IndicatorShown", p) end
+            fire(p, "IndicatorShown")
+        end
+    end
+end
+function prompt_ui_state.indicator_dot(p)
+    local gui = prompt_ui_state.screen_gui()
+    if not gui then return false end
+    local dot = Instance.new("BillboardGui")
+    dot.Name = "Indicator"
+    dot.AlwaysOnTop = true
+    dot.Size = UDim2.fromOffset(16, 16)
+    dot.SizeOffset = p.UIOffset / 16
+    dot.Adornee = p.Parent
+    local face = Instance.new("Frame")
+    face.Size = UDim2.fromScale(1, 1)
+    face.BackgroundColor3 = Color3.new(0.07, 0.07, 0.07)
+    face.BackgroundTransparency = 0.2
+    face.BorderSizePixel = 0
+    face.Parent = dot
+    local core = Instance.new("Frame")
+    core.AnchorPoint = Vector2.new(0.5, 0.5)
+    core.Position = UDim2.fromScale(0.5, 0.5)
+    core.Size = UDim2.fromOffset(6, 6)
+    core.BorderSizePixel = 0
+    core.BackgroundColor3 = Color3.new(1, 1, 1)
+    core.Parent = face
+    for _, frame in { face, core } do
+        local round = Instance.new("UICorner")
+        round.CornerRadius = UDim.new(0.5, 0)
+        round.Parent = frame
+    end
+    dot.Parent = gui
+    return dot
+end
+-- PlayerGui.ProximityPrompts, where Studio's prompt script puts its prompts.
+function prompt_ui_state.screen_gui()
+    local player = local_player()
+    local pg = player and player:FindFirstChildOfClass("PlayerGui")
+    if not pg then return nil end
+    local sg = pg:FindFirstChild("ProximityPrompts")
+    if sg and sg:IsA("ScreenGui") then return sg end
+    sg = Instance.new("ScreenGui")
+    sg.Name = "ProximityPrompts"
+    sg.ResetOnSpawn = false
+    sg.IgnoreGuiInset = true
+    sg.Parent = pg
+    return sg
+end
 function prompt_ui_state.start_fallback()
     if prompt_ui_state.fallback then return end
     prompt_ui_state.fallback = true
@@ -4964,23 +4277,6 @@ function prompt_ui_state.start_fallback()
     }
 
     local entries = {} -- [prompt] = { cleanup }
-
-    local function get_screen_gui()
-        local player = local_player()
-        if not player then return nil end
-        local pg = player:FindFirstChildOfClass("PlayerGui")
-        if not pg then return nil end
-        local sg = pg:FindFirstChild("ProximityPrompts")
-        if sg and sg:IsA("ScreenGui") then
-            return sg
-        end
-        sg = Instance.new("ScreenGui")
-        sg.Name = "ProximityPrompts"
-        sg.ResetOnSpawn = false
-        sg.IgnoreGuiInset = true
-        sg.Parent = pg
-        return sg
-    end
 
     local function key_label_for(kc)
         if not kc then return "", 14 end
@@ -5077,7 +4373,7 @@ function prompt_ui_state.start_fallback()
         if not isa(prompt, "ProximityPrompt") then return end
         if prompt.Style ~= Enum.ProximityPromptStyle.Default then return end
         if not prompt.Parent then return end
-        local sg = get_screen_gui()
+        local sg = prompt_ui_state.screen_gui()
         if not sg then return end
         if entries[prompt] then
             remove_prompt(prompt)
@@ -5535,14 +4831,20 @@ local function step_prompts()
     local char = player and player.Character
     local root = char and (char:FindFirstChild("HumanoidRootPart") or char.PrimaryPart)
     local want = {}
+    local near = {} -- the prompts within MaxIndicatorDistance, with how far
+    local pps = svc("ProximityPromptService")
+    local input_type = prompt_ui_state.input_type()
     local camera = workspace.CurrentCamera
     if root and camera then
         local origin = root.Position
         local view = camera.CFrame
-        local best_key, best_all = {}, nil
+        local best_key, best_all, chosen = {}, nil, {}
+        local key_of = input_type == Enum.ProximityPromptInputType.Gamepad and "GamepadKeyCode" or "KeyboardKeyCode"
         local cands = G.prompts_in_reach(tracked.ProximityPrompt, workspace, origin)
-        for i = 1, #cands, 3 do
+        for i = 1, #cands, 5 do
             local p, order, pos = cands[i], cands[i + 1], cands[i + 2]
+            if cands[i + 4] >= 0 then table.insert(near, { p = p, order = order, far = cands[i + 4] }) end
+            if not cands[i + 3] then continue end
             -- UIOffset only positions the drawn widget. Eligibility
             -- and priority use the projected world attachment.
             local _, on_screen = camera:WorldToViewportPoint(pos)
@@ -5551,21 +4853,27 @@ local function step_prompts()
                 local ex = p.Exclusivity
                 local c = { p = p, order = order, alignment = view.LookVector:Dot(sightline.Unit) }
                 if ex == Enum.ProximityPromptExclusivity.AlwaysShow then
-                    want[p] = true
+                    table.insert(chosen, c)
                 elseif ex == Enum.ProximityPromptExclusivity.OneGlobally then
                     if preferred_prompt(c, best_all) then best_all = c end
                 else
-                    local k = p.KeyboardKeyCode
+                    local k = p[key_of]
                     if preferred_prompt(c, best_key[k]) then best_key[k] = c end
                 end
             end
         end
-        for _, c in best_key do want[c.p] = true end
-        if best_all then want[best_all.p] = true end
+        for _, c in best_key do table.insert(chosen, c) end
+        if best_all then table.insert(chosen, best_all) end
+        -- Past MaxPromptsVisible the ones the camera looks at most stay
+        -- (which ones is an estimate: the order exclusivity picks by).
+        local most = pps and pps.MaxPromptsVisible or #chosen
+        if #chosen > most then table.sort(chosen, preferred_prompt) end
+        for i = 1, math.min(#chosen, most) do want[chosen[i].p] = true end
     end
-    local pps = svc("ProximityPromptService")
-    if pps and not pps.Enabled then want = {} end
-    local input_type = prompt_ui_state.input_type()
+    if pps and not pps.Enabled then
+        want = {}
+        table.clear(near)
+    end
     for p in shown_prompts do
         if not want[p] or shown_prompts[p] ~= input_type then
             shown_prompts[p] = nil
@@ -5581,6 +4889,7 @@ local function step_prompts()
             fire(p, "PromptShown", input_type)
         end
     end
+    if #near > 0 or next(prompt_ui_state.indicators) then prompt_ui_state.step_indicators(near, want, pps) end
 end
 -- The server uses the character's primary part, or the part with the largest
 -- horizontal world bounds. A Model holding a prompt needs an explicit primary
@@ -5673,7 +4982,7 @@ end
 local drop_gone = G.drop_gone
 local function prune()
     for _, set_ in tracked do drop_gone(set_) end
-    drop_gone(shown_prompts, holds, dialog_set, playing_fx, tweening)
+    drop_gone(shown_prompts, prompt_ui_state.indicators, holds, dialog_set, haptics.playing, tweening)
     if next(M.server_holds) then
         drop_gone(M.server_holds)
         for _, deadlines in M.server_holds do drop_gone(deadlines) end
@@ -5683,25 +4992,7 @@ local function prune()
     if focused and not pcall(function() return focused.Parent end) then focused = nil G.set_focus(nil) end
     if equipped_tool and not pcall(function() return equipped_tool.Parent end) then equipped_tool = nil end
     drop_gone(styled, style_targets, rule_props, rule_trans, sheet_derives, query_conds, pseudo_kids)
-    -- A pressed action that is no longer live, or whose context changed or
-    -- moved into or out of a BasePlayerGui, releases here, firing Released
-    -- and StateChanged.
-    local held = {}
-    for a, s in action_state do
-        local r = action_press[a]
-        local c = a.Parent
-        while c ~= nil and not isa(c, "InputContext") do c = c.Parent end
-        if s ~= zero_of(a.Type) and (not action_live(a) or (r and (c ~= r.ctx or under_gui(a) ~= r.gui))) then held[#held + 1] = a end
-    end
-    -- Its press record goes with it: a key pressed later is a new press,
-    -- not one tied to the context it was fired under.
-    for _, a in held do
-        action_press[a] = nil
-        set_state(a, zero_of(a.Type))
-    end
-    -- Entries of actions that left the DOM (destroyed with their context)
-    -- drop only after the release above has fired their Released.
-    drop_gone(action_state, action_press)
+    IAS.prune()
     prune_styles()
 end
 
@@ -5713,7 +5004,7 @@ local function step_all(dt)
         last_prune_rev = tree_rev
         G.profile_step(1, prune)
     end
-    G.profile_step(12, step_fx)
+    G.profile_step(12, haptics.step)
     if not G.is_client() then
         G.profile_step(14, start_tracking)
         -- Play resolves server styles after due waits, before their defers.
@@ -5728,7 +5019,7 @@ local function step_all(dt)
     if not edit then G.profile_step(15, step_topbar) end
     G.profile_step(16, step_focus)
     G.profile_step(18, step_pages, dt)
-    G.profile_step(19, step_drags)
+    G.profile_step(19, ui_drag.step, dt)
     G.profile_step(20, step_adorns)
     G.profile_step(21, step_mouse)
     if not edit then G.profile_step(22, step_prompts) end
@@ -5739,10 +5030,10 @@ local function step_all(dt)
         has_tr = M._step_style_transitions(dt)
         G.profile_step(2, step_styles, style_rev, vw, vh, hover_sig)
     end
-    G.profile_step(23, step_ui_buttons)
+    G.profile_step(23, IAS.step)
     return styles_dirty
         or has_tr
-        or next(playing_fx) ~= nil
+        or next(haptics.playing) ~= nil
         or next(tweening) ~= nil
         or active_drag ~= nil
         or hover_a ~= nil
@@ -5783,7 +5074,7 @@ end
 -- GUI events (crates/roblox-editor-player/src/play_game.rs): its UIButton bindings.
 function M.ui_button(btn, down)
     if not G.is_client() then return end
-    local ok, err = pcall(ui_button_input, btn, down)
+    local ok, err = pcall(IAS.ui_button, btn, down)
     if not ok then log("error", "gui_input: " .. tostring(err)) end
 end
 

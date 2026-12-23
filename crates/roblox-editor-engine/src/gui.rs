@@ -218,6 +218,8 @@ pub struct GuiShare {
     pub buttons: [bool; 3],
     /// True while a touch finger is actively dragging a `Draggable` / `UIDragDetector` GUI object.
     pub touch_dragging: bool,
+    /// A controller or the arrow keys drag the selected object (ui_drag.luau).
+    pub selection_drag: bool,
     /// Mouse/touch drags of Draggable objects / UIDragDetectors for the scripts:
     /// (object, 0 begin / 1 move / 2 end, GUI x, y).
     pub drags: Vec<(Ref, u8, f32, f32)>,

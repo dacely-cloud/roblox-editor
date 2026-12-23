@@ -104,6 +104,30 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 struct Source {
     buf: wgpu::Buffer,
     corners: u32,
+    /// The highest bone index a corner has weight on, when every corner's
+    /// weights sum to 1. None: missing weight pulls corners elsewhere.
+    whole_to: Option<u32>,
+    /// Half the box around the origin that holds the rest corners (unit box).
+    half: Vec3,
+}
+
+impl Source {
+    /// Half the box around the part's origin (unit box) that holds every
+    /// corner in this pose: a corner is a weighted mean of what single bones
+    /// make of it, so it stays inside the box around all of those.
+    fn posed_half(&self, req: &Request) -> Option<Vec3> {
+        if self.whole_to? as usize >= req.palette.len() {
+            return None;
+        }
+        let to_part = req.base.extent * req.scale;
+        let reach = self.half * to_part;
+        let half = req.palette.iter().fold(Vec3::ZERO, |half, x| {
+            let turned = x.rot.x_axis.abs() * reach.x + x.rot.y_axis.abs() * reach.y + x.rot.z_axis.abs() * reach.z;
+            half.max(x.pos.abs() + turned)
+        });
+        let half = half * 1.001 / to_part.max(Vec3::splat(1e-6));
+        half.is_finite().then_some(half)
+    }
 }
 
 /// One skinned part's GPU state.
@@ -117,6 +141,8 @@ struct Job {
     slot: u32,
     /// The vertex buffer the bind group writes into (to notice a reslot).
     vbuf_id: usize,
+    /// `Source::posed_half` of the pose it holds.
+    half: Option<Vec3>,
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -200,7 +226,12 @@ impl SkinGpu {
         });
         self.bytes += (data.len() * 16) as u64;
         roblox_editor_core::bench::add("skin_upload_bytes", 0.0, (data.len() * 16) as u64);
-        let s = Arc::new(Source { buf, corners: n as u32 });
+        let weights = &base.skin.corner_weights;
+        let whole = weights.len() >= n && weights.iter().all(|w| (w.iter().sum::<f32>() - 1.0).abs() <= 1e-4);
+        let used = weights.iter().zip(&base.skin.corner_bones).flat_map(|(w, b)| w.iter().zip(b));
+        let last = used.filter(|(w, _)| **w > 0.0).map(|(_, b)| *b as u32).max();
+        let half = base.positions.iter().fold(Vec3::ZERO, |half, p| half.max(p.abs()));
+        let s = Arc::new(Source { buf, corners: n as u32, whole_to: last.filter(|_| whole), half });
         self.sources.insert(key.to_string(), s.clone());
         s
     }
@@ -246,7 +277,10 @@ impl SkinGpu {
                     wgpu::BindGroupEntry { binding: 3, resource: vbuf.as_entire_binding() },
                 ],
             });
-            self.jobs.insert(slot, Job { palette, params, bind, bones, corners: src.corners, slot, vbuf_id });
+            self.jobs.insert(slot, Job { palette, params, bind, bones, corners: src.corners, slot, vbuf_id, half: None });
+        }
+        if let Some(job) = self.jobs.get_mut(&slot) {
+            job.half = src.posed_half(req);
         }
         let job = &self.jobs[&slot];
         let rows: Vec<[f32; 4]> = req
@@ -295,6 +329,12 @@ impl SkinGpu {
     /// The mesh slots whose pose changed since the last `encode`.
     pub fn reposed(&self) -> &[u32] {
         &self.due
+    }
+
+    /// Half the box around the part's origin (unit box) that holds the
+    /// corners of `slot`'s pose. None: not known.
+    pub fn posed_half(&self, slot: u32) -> Option<Vec3> {
+        self.jobs.get(&slot)?.half
     }
 
     /// Forgets a part's job (its slot went back to the shared mesh or away).

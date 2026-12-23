@@ -39,7 +39,7 @@ Install the Rust WASM target and WASI SDK as described in [WEB.md](WEB.md).
 Use the wasm-bindgen CLI version matching Cargo.lock (currently 0.2.130).
 
 ```sh
-scripts/build-nexa-preview.sh
+STUDIO_PLAY_RECORD=/tmp/record.bin scripts/build-nexa-preview.sh
 node --test scripts/nexa-preview.test.mjs
 CHROME=google-chrome node checks/nexa-preview/check.mjs
 PREVIEW_GPU=reject-software node checks/nexa-preview/check.mjs
@@ -270,6 +270,26 @@ The browser plays the files through Web Audio. After a user gesture enables
 playback, Luau can read [PlaybackLoudness](https://create.roblox.com/docs/reference/engine/classes/Sound#PlaybackLoudness)
 from the same 16-bit PCM WAV data. This sample reader does not decode
 compressed audio formats.
+
+## Pictures of the stock controls
+
+Roblox's own PlayerModule takes its thumbstick, jump button and cursors from
+`rbxasset://` pictures in Studio's content. The isolated browser has no Studio,
+so `control_pictures.rs` draws originals with the same sprite rectangles.
+Studio's files take priority where they exist. A built-in file the player
+neither has nor draws gets one warning in Output with its path.
+
+`build-nexa-preview.sh` first checks that every built-in file the stock scripts
+name is answered on a computer without Studio, and builds nothing if one is not.
+(A path put together at run time shows only as the warning in Output.) It needs
+the record the website plays with. In a nerva-ui checkout, write it with:
+
+```sh
+node --input-type=module -e "
+  import {writeFileSync} from 'node:fs';
+  import {playRecord} from './client/lib/roblox/AvatarTemplates.ts';
+  writeFileSync('/tmp/record.bin', new Uint8Array(await playRecord(true, new AbortController().signal)));"
+```
 
 ## Authorized asset previews
 

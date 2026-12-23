@@ -52,6 +52,24 @@ pub(super) fn local_player_gui(d: &Document) -> Option<Ref> {
     })
 }
 
+/// Where the LocalPlayer's character stands while it holds a Tool.
+fn tool_holder(d: &Document) -> Option<Vec3> {
+    let of = |r: Ref, name: &str| match d.prop(r, name) {
+        Some(Variant::Ref(r)) if d.exists(r) => Some(r),
+        _ => None,
+    };
+    let character = of(of(d.find_child(d.dom.root_ref(), "Players")?, "LocalPlayer")?, "Character")?;
+    d.dom.get_by_ref(character)?.children().iter().find(|&&c| d.class_of(c).is_some_and(|k| k == "Tool"))?;
+    let root = d.find_named(character, "HumanoidRootPart").or_else(|| of(character, "PrimaryPart"))?;
+    xform_of(d, root).map(|x| x.pos)
+}
+
+/// How far `p` is from the flat canvas with these corners.
+fn canvas_distance(p: Vec3, tl: Vec3, tr: Vec3, bl: Vec3) -> f32 {
+    let along = |edge: Vec3| edge * ((p - tl).dot(edge) / edge.length_squared().max(1e-8)).clamp(0.0, 1.0);
+    (tl + along(tr - tl) + along(bl - tl)).distance(p)
+}
+
 /// A ScreenGui's output from the frame it was last walked: its triangles
 /// on the screen, what can be clicked, and its Stats counts. Drawn again as
 /// it is until a journal mark touches its tree or something it was drawn
@@ -1948,6 +1966,7 @@ impl Gui {
         // or a SurfaceGui reprojection job run after the loop (on several
         // threads when there are many vertices), appended in this order.
         let mut world_parts: Vec<WorldPart> = Vec::new();
+        let mut tool_at: Option<Option<Vec3>> = None;
         let mut surface_jobs: Vec<SurfaceJob> = Vec::new();
         let mut projected: Vec<Pos2> = Vec::new();
         let surface_view = SurfaceView {
@@ -2659,6 +2678,14 @@ impl Gui {
                         || boolp(d, g, "Active", true)
                 }
             };
+            // With a Tool held, clicks on a SurfaceGui farther away than its
+            // ToolPunchThroughDistance are the Tool's.
+            let punched = match target {
+                Target::Surface { tl, tr, bl, .. } if inp.playing && interactive_root && !lhits.is_empty() => tool_at
+                    .get_or_insert_with(|| tool_holder(d))
+                    .is_some_and(|at| canvas_distance(at, tl, tr, bl) > num(d, g, "ToolPunchThroughDistance", 0.0)),
+                _ => false,
+            };
             if interactive_root {
                 for h in &lhits {
                     let corners = [
@@ -2689,14 +2716,14 @@ impl Gui {
                         corner: h.corner,
                         local_rect: h.rect,
                         inv_aff,
-                        button: h.button,
-                        textbox: h.textbox,
-                        sink: h.sink,
-                        scrolling: h.scrolling,
+                        button: h.button && !punched,
+                        textbox: h.textbox && !punched,
+                        sink: h.sink && !punched,
+                        scrolling: h.scrolling && !punched,
                         scroll_left: h.scroll_left,
                         scroll_thickness: h.scroll_thickness,
                         page_layout: h.page_layout,
-                        drag: h.drag,
+                        drag: h.drag && !punched,
                         painted: h.painted,
                     });
                 }
@@ -4703,6 +4730,10 @@ impl Gui {
         back: bool,
         toggle_nav: bool,
     ) {
+        // (A UIDragDetector held in selection mode moves instead.)
+        if super::share().selection_drag {
+            return;
+        }
         let Some(gs) = doc.find_child(doc.dom.root_ref(), "GuiService") else {
             return;
         };
@@ -4740,7 +4771,13 @@ impl Gui {
                     sh.selection_visible = false;
                     drop(sh);
                     self.events.push(GuiEvent::Select(None));
-                } else if let Some(h) = self.hits.iter().find(|h| is_selectable(h)) {
+                } else if let Some(h) = boolp(doc, gs, "AutoSelectGuiEnabled", true)
+                    .then(|| self.hits.iter().filter(|h| is_selectable(h)))
+                    .and_then(|hits| {
+                        // "The element with the highest Z-index", the first of equals.
+                        hits.rev().max_by_key(|h| num(doc, h.r, "ZIndex", 1.0) as i32)
+                    })
+                {
                     sh.selection_visible = true;
                     drop(sh);
                     self.events.push(GuiEvent::Select(Some(h.r)));
@@ -8649,6 +8686,52 @@ mod image_waiter_tests {
         // Farther than MaxDistance from the entire face: hidden.
         cam.pos = Vec3::new(9.5, 0.0, -8.0);
         assert!(spec.place(&d, &cam).is_none());
+    }
+
+    /// With a Tool held a SurfaceGui takes clicks only within its
+    /// ToolPunchThroughDistance of the character; without one always.
+    #[test]
+    fn surface_gui_clicks_go_to_a_held_tool_past_its_distance() {
+        use rbx_dom_weak::types::{UDim, UDim2};
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let players = d.find_child(d.dom.root_ref(), "Players").unwrap();
+        let player = d.insert(players, InstanceBuilder::new("Player"));
+        d.set_prop_live(players, "LocalPlayer".into(), Variant::Ref(player));
+        let character = d.insert(ws, InstanceBuilder::new("Model"));
+        let stand = rbx_dom_weak::types::CFrame::new(rbx_dom_weak::types::Vector3::new(0.0, 0.0, 0.0), rbx_dom_weak::types::Matrix3::identity());
+        d.insert(character, InstanceBuilder::new("Part").with_name("HumanoidRootPart").with_property("CFrame", stand));
+        d.set_prop_live(player, "Character".into(), Variant::Ref(character));
+        let v3 = |x, y, z| rbx_dom_weak::types::Vector3::new(x, y, z);
+        let at = rbx_dom_weak::types::CFrame::new(v3(0.0, 0.0, 10.5), rbx_dom_weak::types::Matrix3::identity());
+        let wall = d.insert(ws, InstanceBuilder::new("Part").with_property("Size", v3(8.0, 8.0, 1.0)).with_property("CFrame", at));
+        let sg = d.insert(wall, InstanceBuilder::new("SurfaceGui"));
+        let size = UDim2::new(UDim::new(1.0, 0), UDim::new(1.0, 0));
+        d.insert(sg, InstanceBuilder::new("TextButton").with_property("Size", size));
+        let cam = Camera { pos: Vec3::ZERO, yaw: std::f32::consts::PI, pitch: 0.0, ..Default::default() };
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let takes = |d: &mut Document| {
+            let (ctx, mut gui, mut store) = (egui::Context::default(), Gui::default(), AssetStore::default());
+            gui.sync_roots(d);
+            let d = &*d;
+            let _ = ctx.run_ui(Default::default(), |ui| {
+                let painter = ui.painter().clone();
+                let inp = DrawIn {
+                    render_state: None, doc: d, cam: &cam, rect, store: &mut store, doc_dir: None, sight: None,
+                    playing: true, fixed_step: true, roots: Roots::View,
+                };
+                gui.draw(ui.ctx(), &painter, inp);
+            });
+            assert!(!gui.hits.is_empty(), "the wall is in view");
+            gui.sinks_pointer_at(rect.center())
+        };
+        assert!(takes(&mut d), "no Tool held");
+        d.insert(character, InstanceBuilder::new("Tool"));
+        assert!(!takes(&mut d), "the Tool's");
+        d.set_prop_live(sg, "ToolPunchThroughDistance".into(), Variant::Float32(9.0));
+        assert!(!takes(&mut d), "10 studs away");
+        d.set_prop_live(sg, "ToolPunchThroughDistance".into(), Variant::Float32(11.0));
+        assert!(takes(&mut d), "within the distance");
     }
 
     #[test]

@@ -26,7 +26,7 @@ fn run_probe(code: &str, immediate: bool) {
     rt.enter(world);
     rt.bind_globals().unwrap();
     let setup = r#"
-local snapshot, defer, ready = ...
+local snapshot, defer, ready, sync = ...
 local model = Instance.new("Model", workspace)
 local animator = Instance.new("Animator", Instance.new("AnimationController", model))
 local root = Instance.new("Part", model)
@@ -126,7 +126,20 @@ end
             Ok(t.pending.is_none() && t.graph.as_ref().is_none_or(|g| g.pending_inputs().is_none()))
         })
         .unwrap();
-    let result = thread.resume::<()>((save, defer, ready));
+    // The server's state of one track, whole or cut short, reaches another.
+    let sync = rt
+        .lua
+        .create_function(|lua, (from, to, cut): (Value, Value, Option<usize>)| {
+            let mut tracks = super::tracks(lua);
+            let source = tracks.all[&super::me_ref(&from).unwrap()].graph.as_ref().unwrap();
+            let mut state = source.encode_state();
+            state.truncate(state.len() - cut.unwrap_or(0));
+            let target = tracks.all.get_mut(&super::me_ref(&to).unwrap()).unwrap();
+            target.graph.as_mut().unwrap().reconcile(&state);
+            Ok(state.len())
+        })
+        .unwrap();
+    let result = thread.resume::<()>((save, defer, ready, sync));
     let output = rt.leave().output;
     assert!(result.is_ok(), "{result:?}\n{output:?}");
 }
@@ -252,6 +265,8 @@ check()
 ow.Value = node(kind.OverNode)
 check(1) -- empty nested pose leaves the first input intact
 ow.Value = node(kind.MaskNode)
+check(1) -- a mask without a pose is empty as well
+ow.Value = node(kind.InvalidNode)
 check()
 ow.Value = root
 check()
@@ -512,11 +527,8 @@ for _, op in {kind.OverNode, kind.AddNode, kind.SubtractNode} do
     local t = load()
     local advance = watch(t)
     t:Play(0)
-    -- Unordered pins update lexically, so Additive precedes Base.
-    local function both(i)
-        if op == kind.AddNode then return "b"..i..",a"..i end
-        return "a"..i..",b"..i
-    end
+    -- Each type lists its pins with the base first.
+    local function both(i) return "a"..i..",b"..i end
     advance(0.25, if isOver then "a1" else both(1))
     t:SetParameter("Alpha", -0.5)
     advance(0.5, if isOver then "a2" else both(2))
@@ -848,8 +860,8 @@ local function check()
     t:Stop(0)
 end
 for _, text in {
-    "", "math", "return", "Flag", "Missing", "1; error('bad')", "0x1",
-    "return 1", "1e0", string.rep("9", 40), string.rep("1", 256)
+    "", "math", "return", "Flag", "Missing", "1; error('bad')", "Flag and", "x = 1",
+    "return", "math.noise(1)", "clamp(1, 0, 1)", "1 && 1", "1 / 0", string.rep("9", 40), string.rep("1", 256)
 } do
     src:SetAttribute("Expression", text)
     check()
@@ -909,6 +921,9 @@ near(fc.JawDrop, 0.25)
 
 #[path = "anim_nested_tests.rs"]
 mod nested;
+
+#[path = "anim_node_tests.rs"]
+mod node_kinds;
 
 #[path = "anim_state_machine_tests.rs"]
 mod state_machine;

@@ -18,7 +18,7 @@ local function transition(sm, fromState, toState, priority, duration, cond)
     tr.To = toState
     if priority ~= nil then tr.Priority = priority end
     if duration ~= nil then tr:SetAttribute("Duration", duration) end
-    if cond ~= nil then tr:SetAttribute("Condition", cond) end
+    if cond ~= nil then tr:SetAttribute("WaitFor", Enum.AnimationNodeWaitFor.Trigger) tr:SetAttribute("Expression", cond) end
     return tr
 end
 "#;
@@ -37,9 +37,9 @@ top.Value = over
 -- (A + B * 2) / 4 = (2 + 6) / 4 = 2 -> base moves at speed 2 -> at 0.25s, X = 2
 expression(base, "Speed", "(A + B * 2) / 4")
 -- clamp(abs(C) - 3.75, 0, 1) = clamp(0.25, 0, 1) = 0.25
-expression(over, "Weight", "clamp(abs(C) - 3.75, 0, 1)")
+expression(over, "Weight", "math.clamp(math.abs(C) - 3.75, 0, 1)")
 -- math.min(max(D, 1), 2) = 1 -> overlay moves at speed 1 -> at 0.25s, X = 9
-expression(overlay, "Speed", "math.min(max(D, 1), 2)")
+expression(overlay, "Speed", "math.min(math.max(D, 1), 2)")
 local t = load()
 t:Play(0)
 -- 0.75 * 2 + 0.25 * 9 = 1.5 + 2.25 = 3.75
@@ -69,8 +69,8 @@ graph:SetAttribute("UseTrim", true)
 top.Value = base
 -- Reverse = (SpeedVal >= Limit) or (Invert and not (SpeedVal == 0))
 expression(base, "Reverse", "(SpeedVal >= Limit) or (Invert and not (SpeedVal == 0))")
--- Trim = UseTrim && (SpeedVal ~= 0) && !(SpeedVal < 0)
-expression(base, "Trim", "UseTrim && (SpeedVal ~= 0) && !(SpeedVal < 0)")
+-- Trim = UseTrim and SpeedVal ~= 0 and not (SpeedVal < 0)
+expression(base, "Trim", "UseTrim and SpeedVal ~= 0 and not (SpeedVal < 0)")
 expression(base, "TrimStart", "0.25")
 expression(base, "TrimEnd", "0.75")
 local t = load()
@@ -83,10 +83,10 @@ step(0.125, 1.5)
 t:SetParameter("Invert", true)
 step(0.0625, 1.25)
 step(0.0625, 3.0)
--- Test != and || operators too
+-- The value form of if too
 local tr2 = Instance.new("AnimationValueNodeDefinition", graph)
 tr2.NodeType = Enum.AnimationValueNodeType.Expression
-tr2:SetAttribute("Expression", "(SpeedVal != 1) || (Limit > 1)")
+tr2:SetAttribute("Expression", "if SpeedVal ~= 1 then false else Limit > 1")
 local out2 = Instance.new("AnimationValueOutputDefinition", tr2)
 wire(base, "Reverse", out2)
 t:Stop(0)
@@ -115,7 +115,7 @@ t:SetParameter("Denom", 0)
 step(0.125, 2)
 t:Stop(0)
 -- clamp(1, 0, 0.5) = 0.5 initially; when Lo becomes 2 (> 0.5), bad clamp preserves speed = 0.5
-expression(base, "Speed", "clamp(1, Lo, 0.5)")
+expression(base, "Speed", "math.clamp(1, Lo, 0.5)")
 local t2 = load()
 t2:Play(0)
 step(0.25, 0.5)
@@ -131,11 +131,11 @@ fn state_machine_entry_state_and_crossfade_transition() {
         r#"
 graph:SetAttribute("Run", false)
 local sm = node(kind.StateMachineNode)
-sm:SetAttribute("DefaultState", "Idle")
 top.Value = sm
 -- Idle: X = 0..4 over 1s; Run: X = 8..12 over 1s
 wire(sm, "Run", overlay)
 wire(sm, "Idle", base)
+wire(sm, "EntryState", base)
 transition(sm, base, overlay, 1, 0.4, "Run")
 transition(sm, overlay, base, 1, 0, "not Run")
 
@@ -169,10 +169,10 @@ local walk = node(kind.ClipNode, sequence(4, nil, 0, nil))   -- X = 4..8
 local run = node(kind.ClipNode, sequence(8, nil, 0, nil))    -- X = 8..12
 local death = node(kind.ClipNode, sequence(20, nil, 0, nil)) -- X = 20..24
 wire(sm, "Idle", base)
+wire(sm, "EntryState", base)
 wire(sm, "Walk", walk)
 wire(sm, "Run", run)
 wire(sm, "Death", death)
-wire(sm, "Entry", base)
 
 -- Lower priority Idle -> Walk when Speed > 0.5
 transition(sm, base, walk, 1, 0, "Speed > 0.5")
@@ -203,12 +203,12 @@ fn state_machine_wired_value_node_condition_and_dynamic_duration() {
 graph:SetAttribute("Velocity", 0)
 graph:SetAttribute("Fade", 0.5)
 local sm = node(kind.StateMachineNode)
-sm:SetAttribute("DefaultState", "Idle")
 top.Value = sm
 wire(sm, "Idle", base)
+wire(sm, "EntryState", base)
 wire(sm, "Run", overlay)
 local tr = transition(sm, base, overlay, 1, 0)
-expression(tr, "Condition", "Velocity >= 5 and Fade > 0")
+tr:SetAttribute("Expression", "Velocity >= 5 and Fade > 0")
 expression(tr, "Duration", "Fade")
 
 local t = load()
@@ -226,42 +226,34 @@ step(0.1, 8.8)
 }
 
 #[test]
-fn state_machine_transition_when_finished_and_non_interruptible() {
+fn state_machine_waits_for_the_end_or_starts_one_blend_before_it() {
     sm_probe(
         r#"
-graph:SetAttribute("Cancel", false)
 local sm = node(kind.StateMachineNode)
-sm:SetAttribute("DefaultState", "Attack")
 top.Value = sm
 local attack = node(kind.ClipNode, sequence(0, nil, 0, nil))
 attack:SetAttribute("PlayMode", Enum.AnimationNodePlayMode.OnceAndHold)
 local recover = node(kind.ClipNode, sequence(8, nil, 0, nil))
-local dodge = node(kind.ClipNode, sequence(20, nil, 0, nil))
 wire(sm, "Attack", attack)
 wire(sm, "Recover", recover)
-wire(sm, "Dodge", dodge)
-
--- Auto-transition Attack -> Recover when Attack finishes, 0.5s crossfade, non-interruptible
-local tr1 = transition(sm, attack, recover, 1, 0.5)
-tr1:SetAttribute("TransitionWhen", Enum.AnimationNodeTransitionWhen.Finished)
-tr1:SetAttribute("Interruptible", Enum.AnimationNodeInterruptible.Finished)
--- Recover -> Dodge on Cancel
-transition(sm, recover, dodge, 5, 0, "Cancel")
-
+wire(sm, "EntryState", attack)
+local tr = transition(sm, attack, recover, 1, 0.5)
+tr:SetAttribute("WaitFor", Enum.AnimationNodeWaitFor.Finished)
 local t = load()
 t:Play(0)
--- At 0.5s Attack is still playing (X = 2)
-step(0.5, 2)
--- Advance 0.5s -> Attack reaches 1.0s (finished), triggers post-step transition to Recover (alpha = 0)
-step(0.5, 4)
--- Set Cancel=true during non-interruptible transition: must NOT interrupt!
-t:SetParameter("Cancel", true)
--- Advance 0.25s -> alpha = 0.5: Attack held at 4, Recover at 0.25s (X = 9) -> blend = 6.5
-step(0.25, 6.5)
--- Advance 0.25s -> transition finishes -> Recover at 0.5s (X = 10)
+step(0.75, 3)
+step(0.25, 4)
+step(0.01, 4) -- passes its end, and the blend starts
+step(0.25, 6.5) -- half of Attack held at 4, half of Recover at 9
 step(0.25, 10)
--- Now transition is finished, so Cancel=true immediately transitions Recover -> Dodge!
-step(0.25, 21)
+t:Stop(0)
+tr:SetAttribute("When", Enum.AnimationNodeTransitionWhen.BeforeFinished)
+local early = load()
+early:Play(0)
+step(0.25, 1)
+step(0.25, 2) -- half a second is left, one blend
+step(0.25, 6) -- half of 3, half of 9
+step(0.25, 10)
 "#,
     );
 }
@@ -275,8 +267,8 @@ graph:SetAttribute("Rate", 2)
 graph:SetAttribute("AddWeight", 0.5)
 
 local sm = node(kind.StateMachineNode)
-sm:SetAttribute("DefaultState", "Idle")
-wire(sm, "Idle", base)      -- X = 0..4
+wire(sm, "Idle", base)
+wire(sm, "EntryState", base)      -- X = 0..4
 wire(sm, "Fast", overlay)   -- X = 8..12
 transition(sm, base, overlay, 1, 0.2, "Fast")
 
@@ -302,10 +294,10 @@ step(0.125, 3.25)
 -- Save rollback snapshot before transitioning
 local saved = snapshot(animator)
 t1:SetParameter("Fast", true)
--- Step 0.1s: sm crossfade alpha = 0.5 (duration 0.2s, elapsed 0.1s).
--- Idle advances +0.2s -> 0.45s (X = 1.8), Fast advances +0.2s -> 0.2s (X = 8.8) -> sm = 5.3
--- Additive at 0.225s (X = 4.9 * 0.5 = 2.45) -> total = 7.75
-step(0.1, 7.75)
+-- The SpeedNode scales the time of everything below it, also the blend:
+-- half of its 0.2 s after 0.05 s. Idle at 0.35 s (1.4), Fast at 0.1 s (8.4) -> 4.9
+-- Additive at 0.175 s (4.7 * 0.5 = 2.35) -> 7.25
+step(0.05, 7.25)
 
 -- Rollback restores pre-transition state (Idle, no transition)
 saved()
@@ -347,8 +339,8 @@ graph:SetAttribute("GoB", false)
 local clipA = node(kind.ClipNode, marked_sequence(0, "Tick"))
 local clipB = node(kind.ClipNode, marked_sequence(8, "Tick"))
 local sm = node(kind.StateMachineNode)
-sm:SetAttribute("DefaultState", "A")
 wire(sm, "A", clipA)
+wire(sm, "EntryState", clipA)
 wire(sm, "B", clipB)
 transition(sm, clipA, clipB, 1, 0, "GoB")
 top.Value = sm

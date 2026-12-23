@@ -1989,6 +1989,105 @@ mod cull_tests {
         assert!(near.abs() <= 2 && far > 30, "{near}, {far}");
     }
 
+    fn sun_atlas(r: &Renderer, rs: &egui_wgpu::RenderState) -> Vec<u8> {
+        let texture = r.sun.atlas_view.texture();
+        let row = texture.width() * 8;
+        let buf = rs.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sun atlas read"),
+            size: (row * texture.height()) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut enc = rs.device.create_command_encoder(&Default::default());
+        enc.copy_texture_to_buffer(
+            texture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buf,
+                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: None },
+            },
+            texture.size(),
+        );
+        rs.queue.submit([enc.finish()]);
+        buf.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+        let _ = rs.device.poll(wgpu::PollType::wait_indefinitely());
+        let data = buf.slice(..).get_mapped_range().expect("sun atlas mapped");
+        data.to_vec()
+    }
+
+    /// Blurring only the texels a moving caster covers leaves the same atlas,
+    /// bit for bit, as blurring every tile again: for a rigid part, for one
+    /// that bones carry far out of its box, and once it has left.
+    #[test]
+    fn a_moving_caster_leaves_the_sun_atlas_of_a_full_blur() {
+        let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((mut r, rs, block)) = setup() else {
+            eprintln!("no GPU adapter here: skipped");
+            return;
+        };
+        let positions = vec![Vec3::new(-0.5, -0.5, 0.0), Vec3::new(0.5, -0.5, 0.0), Vec3::new(0.0, 0.5, 0.2)];
+        let base = crate::skin::Base {
+            normals: vec![Vec3::Z; 3],
+            uvs: positions.iter().map(|p| p.truncate()).collect(),
+            positions,
+            colors: Vec::new(),
+            extent: Vec3::ONE,
+            center: Vec3::ZERO,
+            skin: roblox_editor_core::mesh::Skin {
+                bones: Vec::new(),
+                corner_bones: vec![[0, 1, 0, 0]; 3],
+                corner_weights: vec![[0.5, 0.5, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]],
+                corner_vertex: vec![0, 1, 2],
+                vertex_bones: Vec::new(),
+                vertex_weights: Vec::new(),
+            },
+            firsts: vec![0, 1, 2],
+            corner_unique: vec![0, 1, 2],
+            facs: None,
+            whole: true,
+        };
+        let cam = Vec3::new(0.0, 12.0, 30.0);
+        let dir = (Vec3::ZERO - cam).normalize();
+        r.set_item(Ref::new(), vec![part(block, MeshKind::Block, Vec3::new(0.0, -0.5, 0.0), Vec3::new(200.0, 1.0, 200.0))]);
+        r.set_item(Ref::new(), vec![part(block, MeshKind::Block, Vec3::new(4.0, 6.0, -8.0), Vec3::new(10.0, 2.0, 10.0))]);
+        draw(&mut r, &rs, cam, dir);
+        let t0 = std::time::Instant::now();
+        while !r.statics_settled() {
+            assert!(t0.elapsed().as_secs() < 20, "cells never settled");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            draw(&mut r, &rs, cam, dir);
+        }
+        let (mover, rig) = (Ref::new(), Ref::new());
+        let mut slot = None;
+        let mut before = sun_atlas(&r, &rs);
+        for step in 0..6 {
+            let k = step as f32;
+            let ball = part(block, MeshKind::Ball, Vec3::new(k * 2.5 - 6.0, 3.0 + k, -k * 3.0), Vec3::splat(2.0));
+            r.set_item(mover, vec![ball]);
+            if r.can_skin_gpu() {
+                let palette = [
+                    Xform { pos: Vec3::new(k * 1.5, 0.0, k), rot: glam::Mat3::from_rotation_y(k) },
+                    Xform { pos: Vec3::new(0.0, 0.0, -k * 2.0), rot: glam::Mat3::IDENTITY },
+                ];
+                let req = crate::skin_gpu::Request { key: "blur rig", base: &base, palette: &palette, scale: Vec3::ONE, origin: Vec3::ZERO };
+                slot = Some(r.skin_mesh(&rs.device, &rs.queue, slot, &req));
+                let at = Vec3::new(-8.0, 5.0 + k * 0.1, 4.0);
+                r.set_item(rig, vec![PartDraw { custom_mesh: slot, ..part(block, MeshKind::Block, at, Vec3::splat(3.0)) }]);
+            }
+            if step == 5 {
+                r.remove_item(mover);
+            }
+            draw(&mut r, &rs, cam, dir);
+            assert!(r.sun.keeps_blur(1), "step {step}: cascade 1 was blurred whole");
+            let kept = sun_atlas(&r, &rs);
+            assert!(kept != before, "step {step}: no shadow moved");
+            r.sun.forget();
+            draw(&mut r, &rs, cam, dir);
+            let whole = sun_atlas(&r, &rs);
+            assert!(kept == whole, "step {step}: {} bytes differ", kept.iter().zip(&whole).filter(|(a, b)| a != b).count());
+            before = whole;
+        }
+    }
+
     #[test]
     fn sun_refreshes_once_after_last_dynamic_caster_leaves() {
         let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -2757,6 +2856,13 @@ fn sort_stable_by<T: Copy>(v: &mut Vec<T>, cmp: impl Fn(&T, &T) -> std::cmp::Ord
 /// An instance's bounding sphere (centre from its transform).
 fn raw_sphere(raw: &InstanceRaw, radius: f32) -> (Vec3, f32) {
     (Vec3::new(raw.r0[3], raw.r1[3], raw.r2[3]), radius.max(Vec3::from_slice(&raw.size[..3]).length() * 0.5))
+}
+
+/// The world sphere around an instance's origin that holds its mesh's
+/// corners, which stay within `half` of the origin in the unit box.
+fn corner_sphere(raw: &InstanceRaw, half: Vec3) -> (Vec3, f32) {
+    let origin = Vec3::new(raw.r0[3], raw.r1[3], raw.r2[3]);
+    (origin, (Vec3::from_slice(&raw.size[..3]) * half).length())
 }
 
 /// A hasher for Refs (random 128-bit ids, so a multiply-xor mix spreads
@@ -10713,10 +10819,13 @@ impl Renderer {
                     Some(idx) => Some(idx),
                     None => {
                         if let Some(idx) = self.sun_cache.acquire(device, &self.sun, ci, side) {
+                            self.sun_cache.drawings += 1;
+                            let drawing = self.sun_cache.drawings;
                             let sk_opaque: Vec<_> = shadow_ranges.iter().copied().filter(|r| skinned(r.0)).collect();
                             let sk_cutout: Vec<_> = shadow_cutout_ranges.iter().copied().filter(|r| skinned(r.0)).collect();
                             if let Some(entry) = self.sun_cache.entry_mut(ci, idx) {
                                 entry.key = Some(key);
+                                entry.drawing = drawing;
                                 entry.centre = c_origin;
                                 entry.planes = [sp[0], sp[1], sp[2], sp[3]];
                                 entry.skinned_ranges = sk_opaque;
@@ -10777,6 +10886,33 @@ impl Renderer {
                 draw_moving(&mut pass, None);
             }
             crate::gpu_timing::mark(&mut encoder, if ci == 0 { "gpu: sun cascade 0 draw" } else { "gpu: sun cascade 1-3 draw" });
+            // What the blur can keep of this cascade's last one: the texels
+            // that no moving caster covers, over the same still casters.
+            let still = used_cache_entry.and_then(|idx| {
+                let entry = &self.sun_cache.slots[ci].as_ref()?.entries[idx];
+                if grass_shadows && ci <= 1 && !self.terrain_grass.is_empty() {
+                    return None;
+                }
+                let dynamic = moving_ranges
+                    .iter()
+                    .chain(&moving_cutout_ranges)
+                    .chain(&blend_cast_runs)
+                    .chain(&blend_cast_cutout_runs)
+                    .map(|r| (raw.as_slice(), r));
+                let skinned = entry
+                    .skinned_ranges
+                    .iter()
+                    .chain(&entry.skinned_cutout_ranges)
+                    .map(|r| (self.st.raw.as_slice(), r));
+                let mut spheres = Vec::new();
+                for (instances, (key, from, to)) in dynamic.chain(skinned) {
+                    let half = self.posed_half(key.0)?;
+                    for i in instances.get(*from as usize..*to as usize)? {
+                        spheres.push(corner_sphere(i, half));
+                    }
+                }
+                Some((entry.drawing, crate::sun_shadow::covered(cascade, side, spheres.into_iter())))
+            });
             let blur_bg = used_cache_entry.and_then(|idx| {
                 self.sun_cache.slots[ci].as_ref().map(|slot| {
                     if blur_with_work {
@@ -10786,7 +10922,7 @@ impl Renderer {
                     }
                 })
             });
-            self.sun.blur_from(&mut encoder, cascade, ci, blur_bg);
+            self.sun.blur_from(&mut encoder, cascade, ci, blur_bg, still);
             crate::gpu_timing::mark(&mut encoder, "gpu: sun blur");
         }
         self.sun_casters = sun_casters;
@@ -12434,6 +12570,7 @@ struct SunCache {
     enabled: bool,
     max_entries: usize,
     tick: u64,
+    drawings: u64,
     slots: [Option<SunCacheSlot>; crate::sun_shadow::CASCADES],
 }
 
@@ -12446,6 +12583,8 @@ struct SunCacheEntry {
     view: wgpu::TextureView,
     static_h_bg: wgpu::BindGroup,
     key: Option<u64>,
+    /// Counts the drawings of all entries: the same number, the same depth.
+    drawing: u64,
     last_used: u64,
     skinned_ranges: Vec<((usize, usize), u32, u32)>,
     skinned_cutout_ranges: Vec<((usize, usize), u32, u32)>,
@@ -12507,6 +12646,7 @@ impl SunCache {
             enabled,
             max_entries,
             tick: 0,
+            drawings: 0,
             slots: std::array::from_fn(|_| None),
         }
     }
@@ -12586,6 +12726,7 @@ impl SunCache {
             view,
             static_h_bg,
             key: None,
+            drawing: 0,
             last_used: tick,
             skinned_ranges: Vec::new(),
             skinned_cutout_ranges: Vec::new(),
@@ -12957,6 +13098,16 @@ impl Renderer {
             .collect()
     }
 
+    /// Half the box around its origin (unit box) that holds the corners a mesh
+    /// is drawn with, in its current pose if it is skinned. None: not known.
+    fn posed_half(&self, mesh: usize) -> Option<Vec3> {
+        let m = self.meshes.get(mesh)?;
+        if m.storage {
+            return self.skin.posed_half(mesh.checked_sub(BUILTIN_MESHES)? as u32);
+        }
+        m.screen_bounds().map(|(lo, hi)| lo.abs().max(hi.abs()))
+    }
+
     /// Whether GPU compute skinning is supported on this device.
     pub fn can_skin_gpu(&self) -> bool {
         self.skin.is_available()
@@ -13062,8 +13213,10 @@ impl Renderer {
                     }
                     return i;
                 }
+                let bounds = roblox_editor_core::vertex::bounds_of(verts.iter().map(|v| v.pos));
                 match m.contents(&verts) {
                     Some(verts) => {
+                        m.bounds = bounds;
                         queue.write_buffer(&m.vbuf, m.base_vertex as u64 * std::mem::size_of::<Vertex>() as u64, bytemuck::cast_slice(&verts));
                         i
                     }

@@ -137,26 +137,10 @@ pub const LUA_METHODS: &[(&str, &str)] = &[
 ];
 pub fn install(lua: &Lua, local_mode: bool) -> mlua::Result<()> {
     lua.set_app_data(Jobs::default());
-    let wire = lua.create_table()?;
-    wire.set(
-        "consume",
-        lua.create_function(
-            |lua, (method, path, units): (String, String, Option<usize>)| {
-                super::budget::consume(lua, &method, &path, units.unwrap_or(1))
-            },
-        )?,
-    )?;
+    let wire = super::budget::wire(lua)?;
     wire.set(
         "watch_key",
         lua.create_function(|lua, ()| super::budget::watch_key(lua))?,
-    )?;
-    wire.set(
-        "queue",
-        lua.create_function(
-            |lua, (method, path, delta, op): (String, String, i32, String)| {
-                super::budget::queue(lua, &method, &path, delta, &op)
-            },
-        )?,
     )?;
     wire.set(
         "create",
@@ -345,6 +329,7 @@ local function label(v,what)
  return v
 end
 local function getStore(name,scope,ordered,options,isGlobal)
+ local all=typeof(options)=='Instance' and options:IsA('DataStoreOptions') and options.AllScopes or false
  if not isGlobal then
   if name==nil then error('Argument 1 missing or nil',0)end
   name=castStr(name)
@@ -354,8 +339,9 @@ local function getStore(name,scope,ordered,options,isGlobal)
    scope='global'
   else
    scope=castStr(scope)
-   if #scope==0 then error("DataStore scope can't be empty string",0)end
+   if #scope==0 and not all then error("DataStore scope can't be empty string",0)end
    if #scope>50 then error('DataStore scope is too long',0)end
+   if #scope>0 and all then error('DataStore scope must be an empty string when AllScopes is true',0)end
   end
   if options~=nil then
    if typeof(options)~='Instance' then error('Unable to cast value to Object',0)end
@@ -363,7 +349,6 @@ local function getStore(name,scope,ordered,options,isGlobal)
   end
  end
  if not game:GetService('RunService'):IsServer()then error("DataStore can't be accessed from client",0)end
- local all=options and options.AllScopes or false
  local id=(isGlobal and 'global' or ((ordered and 'ordered:'or'standard:')..name..'\0'..scope..'\0'..tostring(all)))
  if not handles[id]then
   local obj=wire.create(ordered and 'OrderedDataStore'or'DataStore')
@@ -460,7 +445,7 @@ wrap('GlobalDataStore','UpdateAsync',function(self,key,fn)
  local s=state(self);if type(fn)~='function'then error('Unable to cast value to Function',0)end
  local force=false
  while true do
-  local value,i=get(s,key,force);local v,ids,metadata=fn(copy(value),i);if v==nil then return nil end
+  local value,i=get(s,key,force);local v,ids,metadata=__rs_transform(fn,copy(value),i);if v==nil then return nil end
   if i then ids=ids or i:GetUserIds();metadata=metadata or i:GetMetadata()end
   local condition;if s.ordered then condition={usn=value==nil and''or(s.cache[key]and s.cache[key].usn or tostring(value))} elseif i then condition={['If-Match']='\"'..i.Version..'\"'}else condition={['If-None-Match']='*'}end
   local ok,_,newInfo=set(s,key,v,ids,metadata,condition);if ok then return copy(v),newInfo end;force=true
@@ -613,7 +598,7 @@ local function decode(v)return assert(encoded[v],v)end
 local H={JSONEncode=function(_,v)return encode(v)end,JSONDecode=function(_,v)return decode(v)end,UrlEncode=function(_,v)return tostring(v)end}
 game={PlaceId=10000000000008,GameId=10000000007}
 function game:GetService(n)if n=='HttpService'then return H elseif n=='Players'then return{GetPlayers=function()return{}end}elseif n=='RunService'then return{IsServer=function()return true end}else return{AutomaticRetry=true}end end
-task={wait=function()end};function time()return 0 end
+task={wait=function()end,cancel=function()end};function time()return 0 end
 DateTime={fromIsoDate=function()return{UnixTimestampMillis=123}end}
 wire={consume=function()return true end,queue=function()error('unexpected queue')end}
 function wire.create(class)local o={ClassName=class};function o:IsA(c)return c==class or(c=='GlobalDataStore'and class=='DataStore')end;return setmetatable(o,{__index=function(t,k)local p=rawget(t,'props');return p and p[k]or __rs_lua_methods[k]end})end
@@ -632,6 +617,7 @@ function wire.begin(s)
 end
 function wire.poll()return true,pending,nil end
 "#).exec().unwrap();
+        lua.load(super::super::TRANSFORM).exec().unwrap();
         lua.load(SOURCE)
             .call::<()>((false, lua.globals().get::<Table>("wire").unwrap()))
             .unwrap();
@@ -666,6 +652,7 @@ function wire.begin(s)
 end
 function wire.poll()return true,pending,nil end
 "#).exec().unwrap();
+        lua.load(super::super::TRANSFORM).exec().unwrap();
         lua.load(SOURCE)
             .call::<()>((false, lua.globals().get::<Table>("wire").unwrap()))
             .unwrap();

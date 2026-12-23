@@ -567,6 +567,7 @@ pub fn read_uri(id: &str) -> Option<Arc<Vec<u8>>> {
     bundled_uri(id).or_else(|| {
         if crate::offline::enabled() {
             crate::character_audio::offline_sound(id.trim())
+                .or_else(|| crate::control_pictures::offline_picture(id.trim()))
         } else {
             None
         }
@@ -660,7 +661,7 @@ pub fn trace_preview_preload(content: &str) {
     }
 }
 
-pub use preview::{next_preview_miss, preview_wait, resolved_preview_asset, trace_preview_misses, PreviewWait, PREVIEW_ASSET_LIMIT};
+pub use preview::{missing_studio_file, next_missing_studio_file, next_preview_miss, preview_wait, resolved_preview_asset, trace_preview_misses, PreviewWait, PREVIEW_ASSET_LIMIT};
 
 static RBX_INSERTS: AtomicU64 = AtomicU64::new(0);
 

@@ -459,6 +459,9 @@ pub fn constructor_default(class: &str, name: &str) -> Option<Variant> {
         // The constructor's (and the reflection database's) false; Studio's
         // new-place template turns it on (Document::new_place does too).
         ("Lighting", "GlobalShadows") => Some(Variant::Bool(false)),
+        // (its page has no default; Studio's Properties show it on, and
+        // Select has always started navigation)
+        ("GuiService", "AutoSelectGuiEnabled") => Some(Variant::Bool(true)),
         ("AdGui", "Active" | "AutoLocalize" | "EnableVideoAds" | "Enabled" | "ResetOnSpawn") => Some(Variant::Bool(true)),
         ("AdGui", "Face") => Some(Variant::Enum(Enum::from_u32(5))), // Front
         ("AdGui", "FallbackImageContent") => Some(Variant::Content(Content::none())),
@@ -702,6 +705,17 @@ pub fn db() -> &'static rbx_reflection::ReflectionDatabase<'static> {
                 tint
             });
             folder.default_properties.entry("IconTint").or_insert(black);
+        }
+        // Closed to scripts in the bundled database, open since Animation
+        // Graphs were released (API dump of Studio 0.751).
+        for (class, name) in [
+            ("AnimationNodeDefinition", "NodeId"),
+            ("AnimationValueNodeDefinition", "NodeId"),
+            ("StateMachineTransitionDefinition", "TransitionId"),
+        ] {
+            if let Some(p) = db.classes.get_mut(class).and_then(|c| c.properties.get_mut(name)) {
+                p.scriptability = Scriptability::ReadWrite;
+            }
         }
         // Newer than the bundled database (Roblox release 749, docs
         // Atmosphere.StartDistance): a float, 0 by default.
@@ -1740,6 +1754,10 @@ pub fn new_part(
     }
     b
 }
+
+/// On a Player while its character loads with avatar rules of its own: the
+/// rig they ask for (Enum.GameAvatarType).
+pub const SPAWN_RIG: &str = "InternalSpawnRig";
 
 impl Document {
     fn from_dom(mut dom: WeakDom, kind: DocKind, path: Option<PathBuf>, title: String) -> Self {
@@ -3934,6 +3952,17 @@ impl Document {
             }
         }
         out
+    }
+
+    /// The place's own `AvatarRules` tree: `StarterPlayer`'s, else
+    /// `AvatarSettings`'s.
+    pub fn avatar_rules(&self) -> Option<Ref> {
+        let root = self.dom.root_ref();
+        ["StarterPlayer", "AvatarSettings"].iter().find_map(|n| {
+            let service = self.find_child(root, n)?;
+            let children = self.dom.get_by_ref(service)?.children();
+            children.iter().copied().find(|c| self.class_of(*c).is_some_and(|k| k == "AvatarRules"))
+        })
     }
 
     /// Explicit `Enum.GameAvatarType` stored in the place (`0` = R6, `1` = R15,

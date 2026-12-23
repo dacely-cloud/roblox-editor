@@ -31,6 +31,14 @@ const STICKS: [(&str, Axis, Axis); 2] = [
 ];
 
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
+/// Controllers with analog triggers pull these from 0 to 1.
+const TRIGGERS: [(Button, &str); 2] = [(Button::LeftTrigger2, "ButtonL2"), (Button::RightTrigger2, "ButtonR2")];
+/// The pull at which a trigger begins (its InputBegan), and the rest below
+/// it reads 0: the browser's value (`wasm_stubs::gamepad`), an estimate.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+const TRIGGER_DEADZONE: f32 = 0.05;
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 struct Slot {
     id: GamepadId,
     state: State,
@@ -83,6 +91,7 @@ impl Gamepads {
 struct State {
     buttons: u32,
     sticks: [Vec2; 2],
+    triggers: [f32; 2],
 }
 
 pub struct Input {
@@ -90,7 +99,8 @@ pub struct Input {
     pub key: &'static str,
     pub state: &'static str,
     /// InputObject.Position: a stick's (x, y, 0); a button's Z is 1 while
-    /// it is down on the virtual controller (measured), 0 from host pads.
+    /// it is down on the virtual controller (measured), 0 from host pads; a
+    /// trigger's Z is how far it is pulled.
     pub position: Vec3,
     pub delta: Vec2,
 }
@@ -279,6 +289,7 @@ impl State {
             .zip(self.sticks)
             .filter(|((key, _, _), _)| keys.contains(key))
             .map(|((key, _, _), v)| (key, [v.x, v.y]))
+            .chain(TRIGGERS.into_iter().zip(self.triggers).map(|((_, key), pull)| (key, [pull, 0.0])).filter(|(key, _)| keys.contains(key)))
             .collect();
         GamepadDevice {
             keys: keys.to_vec(),
@@ -290,7 +301,15 @@ impl State {
     fn read(pad: Gamepad<'_>) -> Self {
         let mut result = Self::default();
         for (index, (button, _)) in BUTTONS.into_iter().enumerate() {
-            result.buttons |= u32::from(pad.is_pressed(button)) << index;
+            let down = match TRIGGERS.iter().position(|(b, _)| *b == button) {
+                Some(i) => {
+                    let value = pad.button_data(button).map_or(0.0, |d| d.value());
+                    result.triggers[i] = trigger_pull(value, pad.is_pressed(button));
+                    result.triggers[i] > 0.0
+                }
+                None => pad.is_pressed(button),
+            };
+            result.buttons |= u32::from(down) << index;
         }
         result.sticks = STICKS.map(|(_, x, y)| Vec2::new(pad.value(x), pad.value(y)));
         result
@@ -299,13 +318,19 @@ impl State {
     fn update(&mut self, next: Self, slot: usize, inputs: &mut Vec<Input>) {
         for (index, (_, key)) in BUTTONS.into_iter().enumerate() {
             let bit = 1 << index;
+            let trigger = TRIGGERS.iter().position(|(_, k)| *k == key);
+            let position = trigger.map_or(Vec3::ZERO, |i| Vec3::Z * next.triggers[i]);
+            // (the pull before the press or release it makes, as in the browser)
+            if trigger.is_some_and(|i| self.triggers[i] != next.triggers[i]) {
+                inputs.push(Input { slot, key, state: "Change", position, delta: Vec2::ZERO });
+            }
             if (self.buttons ^ next.buttons) & bit != 0 {
                 let pressed = next.buttons & bit != 0;
                 inputs.push(Input {
                     slot,
                     key,
                     state: if pressed { "Begin" } else { "End" },
-                    position: Vec3::ZERO,
+                    position,
                     delta: Vec2::ZERO,
                 });
             }
@@ -324,6 +349,17 @@ impl State {
             }
         }
         *self = next;
+    }
+}
+
+/// A trigger's pull past the dead zone, 0..1; a digital one is all or nothing.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+fn trigger_pull(value: f32, pressed: bool) -> f32 {
+    let value = if value.is_finite() { value.clamp(0.0, 1.0) } else { 0.0 };
+    if value > TRIGGER_DEADZONE {
+        (value - TRIGGER_DEADZONE) / (1.0 - TRIGGER_DEADZONE)
+    } else {
+        f32::from(u8::from(pressed))
     }
 }
 
@@ -356,6 +392,7 @@ mod tests {
             // ButtonA (bit 0) and ButtonY (bit 3) held.
             buttons: 0b1001,
             sticks: [Vec2::new(0.5, 0.0), Vec2::new(0.25, 0.25)],
+            triggers: [0.0; 2],
         };
         let device = state.device(&["ButtonA", "ButtonB", "Thumbstick1"]);
         assert_eq!(device.keys, vec!["ButtonA", "ButtonB", "Thumbstick1"]);
@@ -370,5 +407,21 @@ mod tests {
         assert_eq!(free_slot(&pads.slots, pads.reserved), Some(1)); // Gamepad2
         pads.reserve(false);
         assert_eq!(free_slot(&pads.slots, pads.reserved), Some(0));
+    }
+
+    #[test]
+    fn a_trigger_reports_its_pull_and_one_press() {
+        assert_eq!((trigger_pull(0.04, false), trigger_pull(0.0, true), trigger_pull(1.0, true)), (0.0, 1.0, 1.0));
+        let mut state = State::default();
+        let mut step = |pull: f32| {
+            let mut inputs = Vec::new();
+            let next = State { buttons: u32::from(pull > 0.0) << 5, triggers: [pull, 0.0], ..State::default() };
+            state.update(next, 0, &mut inputs);
+            inputs.iter().map(|i| (i.key, i.state, i.position.z)).collect::<Vec<_>>()
+        };
+        assert_eq!(step(0.3), [("ButtonL2", "Change", 0.3), ("ButtonL2", "Begin", 0.3)]);
+        assert_eq!(step(0.8), [("ButtonL2", "Change", 0.8)]);
+        assert_eq!(step(0.8), []);
+        assert_eq!(step(0.0), [("ButtonL2", "Change", 0.0), ("ButtonL2", "End", 0.0)]);
     }
 }

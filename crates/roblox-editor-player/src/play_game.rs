@@ -197,9 +197,11 @@ pub struct GameState {
     /// samples so the compatibility pointer can't pull it back to a button.
     pub(crate) world_touch: Option<egui::Pos2>,
     pub(crate) last_pointer: Option<Pointer>,
-    hover_detector: Option<(Ref, bool)>,
+    pub(super) hover_detector: Option<(Ref, bool)>,
     /// Whether the cursor is over something clickable (hand cursor).
     pub clickable: bool,
+    /// The cursor image of the click or drag detector under the cursor.
+    pub(crate) detector_icon: Option<String>,
     equipped: Option<Equipped>,
     active_server_tool: Option<Ref>,
     active_client_tool: Option<Ref>,
@@ -225,7 +227,6 @@ pub struct GameState {
     audio: Option<Audio>,
     tracks: HashMap<u64, Track>,
     last_listener: Option<(Vec3, f64)>,
-    occlusion_ema: HashMap<u64, f32>,
     removed_sounds: Vec<roblox_editor_engine::audio_scene::RemovedSound>,
     /// What the server did with its Sounds since the last publication to
     /// this networked guest (play_network_sounds.rs).
@@ -1301,6 +1302,7 @@ impl Game {
             s.game.hover_detector = hovered;
             s.game.clickable = hovered.is_some();
         }
+        self.detector_cursor(pointer.filter(|p| p.click.is_some()));
 
         // Clicks on ClickDetectors (fired on both sides with the player).
         let side = pointer.map(|p| p.side).unwrap_or(Side::Server);
@@ -2965,6 +2967,7 @@ impl Game {
             if id.starts_with("rbxasset://sounds/") && roblox_editor_core::studio_vfs::ensure_sounds_loading() {
                 return Fetch::Pending;
             }
+            roblox_editor_core::studio_vfs::missing_studio_file(id);
             return Fetch::Unavailable(format!("{id}: not in loaded web Studio bundle"));
         }
         if let Some(path) = roblox_editor_core::assets::resolve(id, dir.as_deref()) {
@@ -2973,6 +2976,7 @@ impl Game {
                 Err(e) => Fetch::Unavailable(format!("{}: {e}", path.display())),
             };
         }
+        roblox_editor_core::studio_vfs::missing_studio_file(id);
         Fetch::Unavailable("no SoundId".into())
     }
 
@@ -3891,36 +3895,18 @@ impl Game {
                     let doppler = roblox_editor_engine::audio_scene::doppler_factor(d, r, ear, listener_vel);
                     let (groups, s_cfg) =
                         roblox_editor_engine::audio_scene::settings(d, r, ear, right, None);
-                    let occ_raw = if let Some((emit_pos, emit_part)) =
-                        roblox_editor_engine::audio_scene::emitter_pos_and_part(d, r)
-                    {
-                        self.play
-                            .as_ref()
-                            .map(|ps| ps.physics.acoustic_occlusion(d, ear, emit_pos, emit_part))
-                            .unwrap_or(0.0)
-                    } else {
-                        0.0
-                    };
                     (
                         f32_prop(d, r, "Volume", 0.5).clamp(0., 10.),
                         base_speed * doppler,
                         matches!(d.prop(r, "Looped"), Some(Variant::Bool(true))),
-                        occ_raw,
                         groups,
                         s_cfg,
                     )
                 });
-                if let (Some((vol, speed, looped, occ_raw, groups, mut settings)), Some(ps)) = (
+                if let (Some((vol, speed, looped, groups, settings)), Some(ps)) = (
                     settings,
                     self.play.as_mut(),
                 ) {
-                    let smoothed = ps
-                        .game
-                        .occlusion_ema
-                        .entry(k)
-                        .and_modify(|e| *e += (occ_raw - *e) * 0.25)
-                        .or_insert(occ_raw);
-                    roblox_editor_engine::audio_scene::apply_occlusion(&mut settings, *smoothed);
                     if let Some(a) = ps.game.audio.as_mut() {
                         a.configure(k, groups, settings);
                         a.set_volume(k, vol);

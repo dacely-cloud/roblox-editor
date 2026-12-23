@@ -1876,6 +1876,8 @@ pub struct Physics {
     pub air_density: f32,
     /// Workspace.GlobalWind (studs/s).
     pub global_wind: Vec3,
+    /// Workspace.AirTurbulenceIntensity (0..1).
+    pub air_turbulence: f32,
     /// Workspace.FallenPartsDestroyHeight (default -500): a moved part below it is reported in
     /// `StepResult::fallen` (both solvers).
     pub fallen_height: f32,
@@ -2285,6 +2287,7 @@ impl Physics {
             fluid_forces: false,
             air_density: mech::AIR_DENSITY_DEFAULT,
             global_wind: Vec3::ZERO,
+            air_turbulence: 0.0,
             fallen_height: mech::FALLEN_PARTS_HEIGHT,
             steps: 0,
             rebuilt: 0,
@@ -2644,6 +2647,7 @@ impl Physics {
             fluid_forces: false,
             air_density: mech::AIR_DENSITY_DEFAULT,
             global_wind: Vec3::ZERO,
+            air_turbulence: 0.0,
             fallen_height: mech::FALLEN_PARTS_HEIGHT,
             steps: 0,
             rebuilt: 0,
@@ -5446,7 +5450,8 @@ impl Physics {
     }
 
     /// Aerodynamic drag & wind pressure forces (`Workspace.FluidForces == Enabled`,
-    /// `Workspace.AirDensity`, `Workspace.GlobalWind`, `BasePart.EnableFluidForces`).
+    /// `Workspace.AirDensity`, `Workspace.GlobalWind`,
+    /// `Workspace.AirTurbulenceIntensity`, `BasePart.EnableFluidForces`).
     /// Single-branch no-op when `FluidForces` is off.
     fn apply_aerodynamics(&mut self, h: f32) {
         if !self.fluid_forces || self.air_density <= 0.0 || self.asms.is_empty() {
@@ -5454,7 +5459,9 @@ impl Physics {
         }
         let base_rho = self.air_density;
         let wind = self.global_wind;
-        let has_wind = wind.length_squared() > 1e-8;
+        let gusts = self.air_turbulence;
+        let time = self.steps as f64 * h as f64;
+        let has_wind = wind.length_squared() > 1e-8 || gusts > 0.0;
         let dt_max = (if self.studio.is_some() { 4.0 * h } else { h }).max(1.0 / 60.0);
 
         let mut pushes: Vec<(rp::RigidBodyHandle, Vec3, Vec3, bool)> = Vec::new();
@@ -5486,7 +5493,11 @@ impl Physics {
                 }
                 let r = p_xf.pos - st.com;
                 let v_part = st.v + st.w.cross(r);
-                let v_wind = if has_wind { wind * mech::wind_scale_at(p_xf.pos.y) } else { Vec3::ZERO };
+                let v_wind = if has_wind {
+                    (wind + mech::turbulence_at(gusts, wind, p_xf.pos, time)) * mech::wind_scale_at(p_xf.pos.y)
+                } else {
+                    Vec3::ZERO
+                };
                 let v_rel = v_part - v_wind;
                 let vr2 = v_rel.length_squared();
                 if vr2 < 1e-8 && st.w.length_squared() < 1e-8 {
@@ -6335,6 +6346,9 @@ impl Physics {
             .and_then(|w| f32_of(doc.prop(w, "AirDensity")))
             .unwrap_or(mech::AIR_DENSITY_DEFAULT);
         self.air_density = if rho.is_finite() { rho.max(0.0) } else { mech::AIR_DENSITY_DEFAULT };
+        self.air_turbulence = ws
+            .and_then(|w| f32_of(doc.prop(w, "AirTurbulenceIntensity")))
+            .map_or(0.0, |v| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 });
         self.global_wind = ws
             .and_then(|w| match doc.prop(w, "GlobalWind") {
                 Some(Variant::Vector3(v)) if v.x.is_finite() && v.y.is_finite() && v.z.is_finite() => {
@@ -8529,35 +8543,6 @@ impl Physics {
         let s = size * 0.4;
         hit(Vec3::new(0.0, -s.y, 0.0))
             || [(-1.0, -1.0), (-1.0, 1.0), (1.0, -1.0), (1.0, 1.0)].iter().any(|(i, j)| hit(Vec3::new(i * s.x, -s.y, j * s.z)))
-    }
-
-    /// Casts a fast BVH ray from `from` (audio listener) to `to` (3D sound emitter)
-    /// ignoring `ignore_part` and sensors, returning acoustic occlusion in `0.0..=1.0`
-    /// weighted by the obstructing part's `PhysicalProperties.AcousticAbsorption`.
-    pub fn acoustic_occlusion(&self, doc: &Document, from: Vec3, to: Vec3, ignore_part: Ref) -> f32 {
-        let delta = to - from;
-        let len = delta.length();
-        if len <= 1.5 {
-            return 0.0;
-        }
-        let dir = delta / len;
-        let by_collider = &self.by_collider;
-        let keep = |h: rp::ColliderHandle, _: &rp::Collider| {
-            by_collider.get(&h).is_none_or(|&r| r != ignore_part)
-        };
-        let qp = self.world.query_pipeline_with_filter(
-            rp::QueryFilter::default().exclude_sensors().predicate(&keep),
-        );
-        // Stop 0.25 studs short of emitter center so we don't hit the emitter's own surface.
-        let ray = rp::Ray::new(rv(from + dir * 0.25), rv(dir));
-        let Some((hit_h, _toi)) = qp.cast_ray(&ray, (len - 0.5).max(0.0), true) else {
-            return 0.0;
-        };
-        let Some(&hit_part) = self.by_collider.get(&hit_h) else {
-            return 0.5;
-        };
-        let absorption = phys_props(doc, hit_part).acoustic_absorption;
-        (0.35 + 0.65 * absorption.clamp(0.0, 1.0)).clamp(0.25, 1.0)
     }
 
     pub fn find_floor<S: std::hash::BuildHasher>(&self, root: Vec3, rot: Quat, sh: &HumShape, had_floor: bool, own: &std::collections::HashSet<Ref, S>) -> Option<HumFloor> {
@@ -13499,6 +13484,38 @@ mod tests {
         let x_exempt = xform_of(&doc, exempt).unwrap().pos.x;
         assert!(x_sail > 5.0, "expected GlobalWind to push Sail +X, got x={x_sail}");
         assert!(x_exempt.abs() < 1e-3, "expected EnableFluidForces=false part to stay put, got x={x_exempt}");
+    }
+
+    /// Workspace.AirTurbulenceIntensity shakes a part in still air and in a
+    /// wind, and 0 leaves both alone.
+    #[test]
+    fn air_turbulence_shakes_parts() {
+        // How far the sail's speed strays from its course's mean, sideways.
+        let stray = |wind: f32, intensity: f32| {
+            let mut doc = Document::new_place();
+            let ws = doc.workspace().unwrap();
+            doc.set_prop_live(ws, "Gravity".into(), Variant::Float32(0.0));
+            doc.set_prop_live(ws, "FluidForces".into(), Variant::Enum(rbx_dom_weak::types::Enum::from_u32(1)));
+            doc.set_prop_live(ws, "GlobalWind".into(), Variant::Vector3(Vector3::new(wind, 0.0, 0.0)));
+            doc.set_prop_live(ws, "AirTurbulenceIntensity".into(), Variant::Float32(intensity));
+            let sail = doc.dom.insert(
+                ws,
+                part("Sail", Vec3::new(0.0, 20.0, 0.0), false)
+                    .with_property("EnableFluidForces", true)
+                    .with_property("Size", Vector3::new(8.0, 8.0, 1.0)),
+            );
+            doc.mark_all();
+            let mut phys = Physics::new(&mut doc);
+            let mut z = vec![0.0f32];
+            for _ in 0..240 {
+                phys.sync(&mut doc);
+                phys.step(&mut doc, 1.0 / 60.0);
+                z.push(xform_of(&doc, sail).unwrap().pos.z);
+            }
+            z.windows(2).map(|w| (w[1] - w[0]).abs() * 60.0).fold(0.0, f32::max)
+        };
+        let (none, calm, windy) = (stray(0.0, 0.0), stray(0.0, 1.0), stray(80.0, 1.0));
+        assert!(none == 0.0 && calm > 0.05 && windy > 0.05, "{none} {calm} {windy}");
     }
 
     #[test]

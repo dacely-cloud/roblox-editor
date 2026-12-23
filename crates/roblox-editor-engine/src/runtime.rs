@@ -390,6 +390,8 @@ side {
     pub outbox: Vec<RemoteMsg>,
     pub play_peer: Option<Box<PlayPeer>>,
     pub guest_writes: Option<Box<GuestWrites>>,
+    /// How far this client draws at its graphics quality (stream_sight.rs).
+    pub draw_range: f32,
     /// Solver subscriptions also work in Server Authority, where body
     /// writes from a guest must stay disabled.
     pub guest_touch_interest: Option<Vec<Ref>>,
@@ -572,6 +574,9 @@ side {
     /// (replicate::note_server_humanoids): their ApplyDescription is the
     /// server's (Studio's `Humanoid::setupApplyDescription`).
     pub server_humanoids: rustc_hash::FxHashSet<Ref>,
+    /// Characters with the avatar rules' single collider are watched
+    /// (avatar_place_rules.luau's step and its look before Died).
+    pub avatar_colliders: bool,
     /// Instances with at least one connection or waiter (fires on others are dropped early).
     pub listening: rustc_hash::FxHashSet<Ref>,
     /// Signals with a `Once` connection (zero cost for others); a key goes
@@ -2274,6 +2279,7 @@ impl World {
             outbox: Vec::new(),
             play_peer: None,
             guest_writes: None,
+            draw_range: roblox_editor_core::mech::STREAM_VIEW_RANGE,
             guest_touch_interest: None,
             unreliable_rate: remote_xfer::UnreliableRateTracker::default(),
             time: 0.0,
@@ -2340,6 +2346,7 @@ impl World {
             avatar: None,
             desc_rig: Default::default(),
             server_humanoids: Default::default(),
+            avatar_colliders: false,
             listening: Default::default(),
             has_once: Default::default(),
             once_fired: Default::default(),
@@ -2681,6 +2688,9 @@ impl World {
             }
             "Unequipped" => {
                 self.tools_equipped.remove(&r);
+            }
+            "Died" if self.avatar_colliders => {
+                self.queue_hook(r, name, domains::anim::HOOK_DIED, Value::Nil);
             }
             _ => {}
         }
@@ -17191,7 +17201,7 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
                     } else if name.as_str() == "\0col" {
                         signal_timing::deliver_collection(lua, &args, depth);
                     } else if name.as_str().starts_with('\0') {
-                        domains::anim::run_hook(lua, name.as_str(), &args);
+                        domains::anim::run_hook(lua, r, name.as_str(), &args);
                     } else {
                         signal_timing::deliver_deferred(lua, r, name, args, seq, depth);
                     }
@@ -17366,7 +17376,7 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
                 continue;
             }
             if ename.as_str().starts_with('\0') {
-                domains::anim::run_hook(&self.lua, ename.as_str(), &eargs);
+                domains::anim::run_hook(&self.lua, er, ename.as_str(), &eargs);
                 continue;
             }
             signal_timing::deliver_deferred(&self.lua, er, ename, eargs, seq, depth);

@@ -173,7 +173,7 @@ pub fn flush_immediate(lua: &Lua) {
         while let Some((r, name, args, seq)) = it.next() {
             // A native frame step (domains::anim::hook_after) at its place.
             if name.as_str().starts_with('\0') {
-                domains::anim::run_hook(lua, name.as_str(), &args);
+                domains::anim::run_hook(lua, r, name.as_str(), &args);
                 continue;
             }
             if !deliver_immediate(lua, r, name, args, seq) {

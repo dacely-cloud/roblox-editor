@@ -4,6 +4,20 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.local/bin:$PATH"
 export CARGO_INCREMENTAL=0
+
+# First the stock scripts: without Studio on disk, as in a browser, the player must
+# answer every built-in file they name (docs/NEXA-PREVIEW.md, "Pictures of the stock
+# controls"). HOME is empty so that an installed Studio cannot hide a gap.
+record="$(realpath "${STUDIO_PLAY_RECORD:?set it to the NEXAAVT1 record the website plays with}")"
+empty="$(mktemp -d)"
+trap 'rm -rf "$empty"' EXIT
+CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" HOME="$empty" \
+  ROBLOX_EDITOR_CONTENT_DIR="$empty" ROBLOX_EDITOR_STUDIO_DOWNLOAD_DIR="$empty" STUDIO_PLAY_RECORD="$record" \
+  cargo test --locked --profile agent -p roblox-editor-core --test preview_player -j "${CARGO_BUILD_JOBS:-6}" -- --ignored \
+  | tee /dev/stderr | grep "1 passed" > /dev/null
+rm -rf "$empty"
+trap - EXIT
+
 target=wasm32-unknown-unknown
 profile=release-web
 target_dir="${CARGO_TARGET_DIR:-target}/$target/$profile"

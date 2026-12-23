@@ -95,7 +95,6 @@ static EXTRA_STUBS: &[Stub] = &[
         default: "nil",
         read_only: false,
     },
-    Stub { class: "HapticEffect", member: "GetWaveformKeys", kind: Kind::Function, default: "{}", read_only: false },
     Stub { class: "SocialService", member: "PromptRateExperienceAsync", kind: Kind::Function, default: "nil", read_only: false },
     Stub { class: "Terrain", member: "Decoration", kind: Kind::Property, default: "false", read_only: false },
     Stub { class: "Terrain", member: "GrassLength", kind: Kind::Property, default: "0.7", read_only: false },

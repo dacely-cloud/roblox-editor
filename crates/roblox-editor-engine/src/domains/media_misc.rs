@@ -158,7 +158,14 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
             world(lua)?.output.push((Level::Error, "Failed to load text to speech".into()));
             Ok(one(enum_item(lua, "AssetFetchStatus", "Failure")?))
         })(),
-        ("AudioTextToSpeech", "Play") => set_bool(lua, this, "IsPlaying", true).and_then(|_| none()),
+        ("AudioTextToSpeech", "Play") => (|| {
+            struct Said;
+            if lua.set_app_data(Said).is_none() {
+                const LINE: &str = "AudioTextToSpeech: Roblox's servers make the speech. In this test nothing plays and Ended does not fire.";
+                world(lua)?.output.push((Level::Warn, LINE.into()));
+            }
+            set_bool(lua, this, "IsPlaying", true).and_then(|_| none())
+        })(),
         ("AudioTextToSpeech", "Pause") => set_bool(lua, this, "IsPlaying", false).and_then(|_| none()),
         ("AudioTextToSpeech", "Unload") => none(),
         ("AudioTextToSpeech", "GetWaveformAsync") => lua.create_table().map(|t| one(Value::Table(t))),

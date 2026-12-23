@@ -1,6 +1,6 @@
 //! One bounded set of host requests per player. A script can never initiate a download.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, LazyLock, Mutex,
@@ -66,6 +66,32 @@ static TRACE_MISSES: AtomicBool = AtomicBool::new(false);
 /// and the host's queue without end (about 1 MiB of IDs). Recording a miss
 /// never grants permission to retrieve the corresponding file.
 pub const PREVIEW_ASSET_LIMIT: usize = 1 << 17;
+static STUDIO_MISSES: LazyLock<Mutex<StudioMisses>> = LazyLock::new(Mutex::default);
+
+/// Built-in files (`rbxasset://`) a game asked an isolated player for in vain:
+/// those already reported, and those still to report.
+#[derive(Default)]
+struct StudioMisses(HashSet<String>, VecDeque<String>);
+
+/// A built-in file this player neither has nor draws itself was wanted for the
+/// game. Each path is kept once, for a line in Output.
+pub fn missing_studio_file(id: &str) {
+    let id = id.trim();
+    let builtin = id.get(..11).is_some_and(|s| s.eq_ignore_ascii_case("rbxasset://"));
+    if !builtin || !crate::offline::enabled() {
+        return;
+    }
+    if let Ok(mut misses) = STUDIO_MISSES.lock() {
+        if misses.0.len() < PREVIEW_ASSET_LIMIT && misses.0.insert(id.to_ascii_lowercase()) {
+            misses.1.push_back(id.to_owned());
+        }
+    }
+}
+
+pub fn next_missing_studio_file() -> Option<String> {
+    STUDIO_MISSES.lock().ok()?.1.pop_front()
+}
+
 static PREVIEW_MISSES: LazyLock<Mutex<PreviewMisses>> = LazyLock::new(Mutex::default);
 
 #[derive(Default)]

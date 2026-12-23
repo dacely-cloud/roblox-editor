@@ -174,16 +174,23 @@ mod tests {
         );
         game.start_play_threaded(RunMode::Run, &mut (), false, None);
         let ctx = egui::Context::default();
-        for _ in 0..3 {
-            game.play_tick(&ctx, 1.0 / 144.0, &mut (), true, false);
-        }
-        let mut shown = game.play.as_ref().unwrap().time;
-        for frame in 0..12 {
+        // The display polls while a step overruns its 33 ms, as the first ones
+        // of a session do: let such a step end, and judge the others.
+        let mut shown = 0.0;
+        let mut judged = 0;
+        for frame in 0..60 {
             game.play_tick(&ctx, 1.0 / 144.0, &mut (), true, false);
             let now = game.play.as_ref().unwrap().time;
-            assert!(now > shown, "display {frame} showed the last state again ({now} after {shown})");
+            let thread = game.play_thread.as_ref().unwrap();
+            if thread.worker_overrunning {
+                thread.worker.submit(|_, _| ()).unwrap().recv().unwrap();
+            } else if frame > 0 {
+                assert!(now > shown, "display {frame} showed the last state again ({now} after {shown})");
+                judged += 1;
+            }
             shown = now;
         }
+        assert!(judged >= 12, "only {judged} steps ended within the wait");
         game.stop_play(&mut ());
     }
 
@@ -327,6 +334,7 @@ mod tests {
             }
         };
 
+        // Each tap is let go a slow frame later: 1.5 s.
         let draw_menu = |game: &mut Game, ctx: &egui::Context, t: f64, click: Option<egui::Pos2>| {
             let mut run_frame = |events: Vec<egui::Event>, ft: f64| {
                 let raw = egui::RawInput {
@@ -336,6 +344,8 @@ mod tests {
                     ..Default::default()
                 };
                 let mut out = ctx.run_ui(raw, |ui| {
+                    let view = ui.interact(rect, ui.id().with("view"), egui::Sense::hover());
+                    game.update_game_mouse(ui.ctx(), &view, egui::Vec2::ZERO, &[]);
                     game.game_menu(ui, rect);
                 });
                 out.textures_delta.clear();
@@ -363,7 +373,7 @@ mod tests {
                             modifiers: egui::Modifiers::NONE,
                         },
                     ],
-                    t + 0.02,
+                    t + 1.5,
                 );
             } else {
                 run_frame(Vec::new(), t);

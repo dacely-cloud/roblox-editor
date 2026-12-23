@@ -1,17 +1,22 @@
 //! Classic Animator graph overrides. A snapshot is shared between frames,
 //! cloned on a write, and encoded only when a slot changes. Keeping the
 //! latest values lets a new observer start from the current graph state.
-use mlua::Value;
+use mlua::{Lua, Value};
 use roblox_editor_core::mech::{
     ATTRIBUTE_NAME_MAX, GRAPH_PARAM_ASSERT, GRAPH_PARAM_LIMIT, GRAPH_PARAM_MAX, GRAPH_PARAM_SEND_HZ,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+/// The documented limit of a string parameter's value, in characters.
+const TEXT_MAX: usize = 50;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) enum Parameter {
     Number(f64),
     Bool(bool),
+    Text(Arc<str>),
+    Vector([f32; 3]),
 }
 
 impl Parameter {
@@ -20,14 +25,31 @@ impl Parameter {
             Value::Boolean(b) => Some(Self::Bool(*b)),
             Value::Integer(n) => Some(Self::Number(*n as f64)),
             Value::Number(n) if (*n as f32).is_finite() => Some(Self::Number(*n)),
-            _ => None,
+            Value::String(s) => {
+                let text = s.to_str().ok()?;
+                (text.chars().count() <= TEXT_MAX).then(|| Self::Text(Arc::from(&*text)))
+            }
+            _ => crate::ltypes::v3_opt(value).filter(|v| v.0.is_finite()).map(|v| Self::Vector(v.0.to_array())),
         }
     }
 
-    pub(crate) fn with_default(self, default: &Value) -> Option<Value> {
+    fn valid(&self) -> bool {
+        match self {
+            Self::Number(n) => (*n as f32).is_finite(),
+            Self::Bool(_) => true,
+            Self::Vector(v) => v.iter().all(|n| n.is_finite()),
+            Self::Text(text) => text.chars().count() <= TEXT_MAX,
+        }
+    }
+
+    pub(crate) fn with_default(&self, lua: &Lua, default: &Value) -> Option<Value> {
         match (self, default) {
-            (Self::Bool(b), Value::Boolean(_)) => Some(Value::Boolean(b)),
-            (Self::Number(n), Value::Number(_) | Value::Integer(_)) => Some(Value::Number(n)),
+            (Self::Bool(b), Value::Boolean(_)) => Some(Value::Boolean(*b)),
+            (Self::Number(n), Value::Number(_) | Value::Integer(_)) => Some(Value::Number(*n)),
+            (Self::Text(text), Value::String(_)) => lua.create_string(&**text).ok().map(Value::String),
+            (Self::Vector(v), _) if crate::ltypes::v3_opt(default).is_some() => {
+                Some(crate::ltypes::LVector3(glam::Vec3::from_array(*v)).into_value())
+            }
             _ => None,
         }
     }
@@ -61,7 +83,7 @@ impl<'de> Deserialize<'de> for Overrides {
                         || key.is_empty()
                         || key.len() > ATTRIBUTE_NAME_MAX
                         || entries.last().is_some_and(|(prev, _)| prev >= &key)
-                        || matches!(value, Parameter::Number(n) if !(n as f32).is_finite())
+                        || !value.valid()
                     {
                         return Err(A::Error::custom("invalid animation graph parameters"));
                     }
@@ -101,7 +123,7 @@ impl GraphParams {
         let idx = entries
             .binary_search_by(|(key, _)| key.as_str().cmp(name))
             .ok()?;
-        Some(entries[idx].1)
+        Some(entries[idx].1.clone())
     }
 
     pub(crate) fn set(&mut self, name: &str, value: Parameter) {

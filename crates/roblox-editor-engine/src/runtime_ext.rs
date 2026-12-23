@@ -134,7 +134,7 @@ pub struct GamepadDevice {
     pub keys: Vec<&'static str>,
     /// The buttons held now (`IsGamepadButtonDown`).
     pub held: Vec<&'static str>,
-    /// Thumbsticks' current (x, y); a stick missing here is centred.
+    /// Thumbsticks' current (x, y) and triggers' (pull, 0); one missing here is at rest.
     pub axes: Vec<(&'static str, [f32; 2])>,
 }
 
@@ -152,14 +152,20 @@ impl GamepadDevice {
     /// moves the table with it, so a press and release in one frame are
     /// both seen by the scripts the events run. Inputs the pad doesn't
     /// have are ignored.
-    pub fn apply(&mut self, key: &str, state: &str, xy: [f32; 2]) {
+    pub fn apply(&mut self, key: &str, state: &str, [x, y, z]: [f32; 3]) {
         let Some(&key) = self.keys.iter().find(|k| **k == key) else { return };
-        if key.starts_with("Thumbstick") {
+        let axis = if key.starts_with("Thumbstick") {
+            Some([x, y])
+        } else {
+            matches!(key, "ButtonL2" | "ButtonR2").then_some([z, 0.0])
+        };
+        if let Some(xy) = axis {
             match self.axes.iter_mut().find(|(k, _)| *k == key) {
                 Some((_, v)) => *v = xy,
                 None => self.axes.push((key, xy)),
             }
-        } else if state == "Begin" {
+        }
+        if state == "Begin" {
             if !self.held.contains(&key) {
                 self.held.push(key);
             }

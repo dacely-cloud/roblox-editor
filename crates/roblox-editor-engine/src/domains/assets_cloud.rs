@@ -111,7 +111,11 @@ pub const METHODS: &[(&str, &str)] = &[
     ("GetAssetFetchStatusChangedSignal", "ContentProvider"),
     ("GetLatestVersionUriAsync", "AssetService"),
 ];
-pub const EVENTS: &[(&str, &str)] = &[("AssetFetchFailed", "ContentProvider")];
+pub const EVENTS: &[(&str, &str)] = &[
+    ("AssetFetchFailed", "ContentProvider"),
+    ("CaptureBegan", "CaptureService"),
+    ("CaptureEnded", "CaptureService"),
+];
 fn status(lua: &Lua, id: &str) -> mlua::Result<Value> {
     let n = if id.is_empty() { 0 } else { roblox_editor_core::assets::content_fetch_status(id) };
     let s=match n {1=>"Loading",2=>"Success",3=>"Failure",_=>"None"};

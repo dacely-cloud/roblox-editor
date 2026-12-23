@@ -27,6 +27,7 @@ mod tests;
 #[derive(Clone, Copy)]
 pub enum Kind {
     I64,
+    Override,
     Range(f32, f32),
     En(&'static str, u32),
     Bool(bool),
@@ -40,14 +41,14 @@ pub enum Kind {
 pub fn stored(class: &str, key: &str) -> Option<Kind> {
     use Kind::*;
     let k = match (class, key) {
-        ("AvatarAccessoryRules", k) if k.ends_with("AccessoryOverride") => I64,
+        ("AvatarAccessoryRules", k) if k.ends_with("AccessoryOverride") => Override,
         ("AvatarAccessoryRules", "AccessoryMode") => En("AvatarSettingsAccessoryMode", 0),
         ("AvatarAccessoryRules", "EnableEmissives" | "EnableSound" | "EnableSpawnEffects" | "EnableVFX") => Bool(true),
         ("AvatarAccessoryRules", "LimitBounds") => V3(0.0, 0.0, 0.0),
         ("AvatarAccessoryRules", "LimitMethod") => En("AvatarSettingsAccessoryLimitMethod", 0),
         ("AvatarEffectDescription", "AssetId") => I64,
         ("AvatarEffectDescription", "EffectType") => En("AvatarEffectType", 0),
-        ("AvatarAnimationRules", k) if k.ends_with("AnimationOverride") => I64,
+        ("AvatarAnimationRules", k) if k.ends_with("AnimationOverride") => Override,
         ("AvatarAnimationRules", "AnimationPacksMode") => En("AvatarSettingsAnimationPacksMode", 0),
         ("AvatarBodyRules", "AvatarType") => En("GameAvatarType", 1),
         ("AvatarBodyRules", "BuildMode") => En("AvatarSettingsBuildMode", 0),
@@ -58,13 +59,15 @@ pub fn stored(class: &str, key: &str) -> Option<Kind> {
         ("AvatarBodyRules", "CustomBuildProportions") => Range(0.0, 1.0),
         ("AvatarBodyRules", "CustomBuildWidth") => Range(0.7, 1.0),
         ("AvatarBodyRules", "CustomWorldHeight") => Range(5.5, 5.5),
-        ("AvatarBodyRules", k) if k.ends_with("Override") => I64,
-        ("AvatarClothingRules", k) if k.ends_with("Override") => I64,
+        ("AvatarBodyRules", k) if k.ends_with("Override") => Override,
+        ("AvatarClothingRules", k) if k.ends_with("Override") => Override,
         ("AvatarClothingRules", "ClothingMode") => En("AvatarSettingsClothingMode", 0),
         ("AvatarClothingRules", "LimitBounds") => V3(0.0, 0.0, 0.0),
-        ("AvatarCollisionRules", "BodyPartsCollidableOnDeath") => return Some(Bool(false)),
+        ("AvatarCollisionRules", "BodyPartsCollidableOnDeath") => return Some(Bool(true)),
         ("AvatarCollisionRules", "CollisionMode") => En("AvatarSettingsCollisionMode", 0),
         ("AvatarCollisionRules", "HitAndTouchDetectionMode") => En("AvatarSettingsHitAndTouchDetectionMode", 0),
+        ("AvatarCollisionRules", "TouchAndQueryDetectionMode") => En("AvatarSettingsTouchAndQueryDetectionMode", 0),
+        ("AvatarCollisionRules", "HitboxSize") => V3(2.0, 5.5, 1.0),
         ("AvatarCollisionRules", "SingleColliderSize") => V3(2.0, 3.0, 1.0),
         ("WrapLayer", "TargetShaping") => F32(0.0),
         ("WrapLayer", "RotateScaleDeformationMap" | "ScaleOnlyDeformationMap") => Content,
@@ -86,6 +89,8 @@ pub fn stored(class: &str, key: &str) -> Option<Kind> {
 fn default_variant(k: Kind) -> Variant {
     match k {
         Kind::I64 => Variant::Int64(0),
+        // (not overridden; 0 is "nothing in that slot")
+        Kind::Override => Variant::Int64(-1),
         Kind::Range(a, b) => Variant::NumberRange(NumberRange::new(a, b)),
         Kind::En(_, v) => Variant::Enum(Enum::from_u32(v)),
         Kind::Bool(b) => Variant::Bool(b),
@@ -104,7 +109,7 @@ fn enum_name(k: Kind) -> Option<&'static str> {
 
 fn type_name(k: Kind) -> &'static str {
     match k {
-        Kind::I64 => "int64",
+        Kind::I64 | Kind::Override => "int64",
         Kind::Range(..) => "NumberRange",
         Kind::En(n, _) => n,
         Kind::Bool(_) => "bool",
@@ -126,7 +131,7 @@ fn bad(class: &str, key: &str, want: &str, v: &Value) -> mlua::Error {
 fn to_variant(class: &str, key: &str, k: Kind, v: &Value) -> mlua::Result<Variant> {
     let want = type_name(k);
     Ok(match k {
-        Kind::I64 => Variant::Int64(num(v).ok_or_else(|| bad(class, key, "int64", v))? as i64),
+        Kind::I64 | Kind::Override => Variant::Int64(num(v).ok_or_else(|| bad(class, key, "int64", v))? as i64),
         Kind::F32(_) => Variant::Float32(num(v).ok_or_else(|| bad(class, key, "float", v))? as f32),
         Kind::Bool(_) => match v {
             Value::Boolean(b) => Variant::Bool(*b),

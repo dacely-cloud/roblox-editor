@@ -110,13 +110,14 @@ Device Simulator):
 
 ## Animation and editable assets
 
-[Animation graphs](../checks/parity/animation-graph.md) support direct
-ClipNode playback and nested Speed, Over, Add and Subtract operations.
-The first incoming connection to a shared pose node wins in saved pin
-order. Classic Play forwards track parameter changes to observers.
-Numeric inputs accept simple decimal constants and individual parameter
-references. State machines, general expressions and full graph state
-synchronization remain open. [Retargeting](../checks/retargeting/robust.md)
+Animation graphs play every node of
+`Enum.AnimationNodeType`, parameters, expressions and state machines, and
+follow parameters or the server's state on other clients. Numbers that Roblox
+leaves open are marked as estimates in MECHANICS.md. Open until Studio is
+compared: how a saved Trigger parameter is stored, where a state machine's
+transitions sit in an asset of the graph editor, InertialBlend and DeadBlend,
+the canvas positions of nodes, and root motion, which we blend like the pose.
+[Retargeting](../checks/retargeting/robust.md)
 handles described joints and merges selected source rotations. The
 separate limb IK pass and precise per-channel weights are still open.
 The [legacy blending option](../checks/parity/animation-blending.md) has
@@ -137,7 +138,10 @@ non-Linux quota selection need further comparison.
 |---|---|
 | [Networked Play](../checks/parity/network-play.md) | Native Roblox editor hosts and guests support separate-process joins, ReplicatedFirst startup, DataModel.Loaded, avatar readiness through respawn, remotes, live replication, input, scripted teleports, streaming and physics. A guest steps its own character (Humanoid states, seats, movers, the parts it drives) and the host follows it, as Roblox's network ownership does; what the host steps gives way to that character. Under Server Authority the host steps it. The private QUIC protocol does not connect to Roblox game servers. |
 | [Streaming](../checks/parity/streaming-focus.md) | Additional foci, [queued requests, timeouts and low-memory cancellation](../checks/parity/streaming-requests.md), delivered-region pauses, effective radius limits, connected focus bounds, terrain updates, [held references through eviction and return](../checks/parity/streaming-parked.md), and wasm32 streaming. Velocity and latency buffers, adaptive quotas and Safari pressure remain unverified. |
+| Frustum streaming, predictive streaming | **done**: Player.FrustumStreaming (all four modes) and Workspace.PredictiveStreamingMode, for local, several and networked players. Open: Roblox's numbers for Automatic and for a prediction's size and life are not published (docs/MECHANICS.md). |
 | [Physics replay](../checks/parity/rollback-physics.md) | Replay steps predicted physics, Humanoids and supported animation clocks with historical inputs, including speed and fade edits during fixed callbacks. Reconciliation includes implicit defaults on predicted keys. Conveyor and turntable motion survives replay. Nonpredicted colliders use current poses and solver caches are not rewound. |
+| Avatar rules | **done**: body, clothing, accessory, collision and animation rules, from the place, a table, an AvatarRules tree or a description. Open: AnimationPacksMode StandardR6 plays the standard R15 clips, because its clip ids are not published; a character spawned under StandardR15 has the standard clips as its own when a script changes it to PlayerChoice; an accessory limit sees the Handle's box, not its mesh; a held Tool keeps its own touch and query settings under a hitbox. |
+| InputBinding.PointerIndex, InputActionLabel | PointerIndex is stored (no public page says what it selects); InputActionLabel gives its text and image but is not drawn. |
 | [ProximityPrompt](../checks/parity/proximity-prompt.md) | Server checks the sending player and activation distance. Enabled and hold timing follow rollout flags. Line of sight stays client-side as in the inspected Studio build. |
 
 ## Server Authority
@@ -608,3 +612,28 @@ DomainType EXPERIENCE / OAUTH and nine ModerationResultLabel items are gone;
 WrapLayer.TargetShaping is writable; HttpService.RequestAccessTokenScopesAsync
 and InstanceRegistryService.GetIdentity need PluginOrOpenCloud;
 InputActionType gains CFrame and KeyCode nine items.
+
+## Services that need Roblox's servers (2026-12-23)
+
+Many games call these, and a call that never ends stops the script behind it.
+Each call, prompt and event now ends. Output says why once for each function
+(`web_social_cloud.rs`, `web_social_purchase.rs`).
+
+| Members | Without Roblox's servers |
+|---|---|
+| `GenerationService` Generate, Start, Get, List | throw, as documented for a service error. `GetModelGenerationStatus` and `LoadModelGenerationResultAsync` throw for a job that does not exist |
+| `MarketplaceService` product, pass, asset, bundle, subscription, bulk and Robux transfer prompts, `CommerceService:PromptCommerceProductPurchase` | offline, a prompt sells a test item for 0 Robux ("Test product 123"). Receipts, ownership and finished events follow as for a real purchase. Cancel gives the cancelled result |
+| `WebSocketService` | `GetService` gives nil to every script, as in Studio. Scripts use `HttpService:CreateWebStreamClient`: a real connection in the native programs, its `Error` event where there is none |
+| `CaptureService` permission and upload | false, and `NeedPermission`. `CaptureBegan` and `CaptureEnded` fire around a screenshot. The website's preview has no picture to give: `OtherError` |
+| `SocialService:PromptRateExperienceAsync`, `AuthService` account links | `NotAllowed`, `DeviceIneligible` |
+| `AssetService` CreatePlace, SavePlace and platform content, `ModerationService:CreateReviewableContentAsync` | throw. The prompt returns `UploadFailed` |
+
+The words of errors Roblox does not publish are ours. The browser build used to
+leave out the purchase, social, teleport and subscription modules, so their
+prompts had no finished events there. It now has the same ones as the native programs.
+
+Offline data stores (`data_local.rs`, `data_journal.rs`): the preview and the
+Nexa player keep them for the life of the process, shared by every Actor's VM
+and by a new Play after Stop. They have the live stores' request budgets, one
+version for each key and UTC hour, `AllScopes`, and `UpdateAsync` callbacks that
+must not yield. `MemoryStoreService` is separate for each Actor's VM.

@@ -69,6 +69,9 @@ mod rollback_tests;
 #[cfg(test)]
 #[path = "play_multi_client_tests.rs"]
 mod multi_client_tests;
+#[cfg(test)]
+#[path = "play_stream_tests.rs"]
+mod stream_tests;
 
 /// Resolves simulated `(s2c_lag_s, c2s_lag_s)` one-way latency in seconds.
 /// `--rtt MS` / `ROBLOX_EDITOR_RTT_MS` takes precedence (symmetric `RTT / 2`);
@@ -4929,6 +4932,9 @@ impl Game {
         if client_count == 0 {
             return;
         }
+        let range = roblox_editor_engine::stream_sight::draw_range(
+            self.quality_profile().map_or(f32::INFINITY, |q| q.distance()),
+        );
         let own_moves = self.play.as_mut().map(|p| std::mem::take(&mut p.own_tool_moves)).unwrap_or_default();
         // (the ops of a client's own tool moves, which that client skips)
         let skips = |idx: usize, ops: &[RepOp], doc: Option<&Document>| -> Vec<usize> {
@@ -4982,6 +4988,9 @@ impl Game {
                     let immediate_len = ops.len();
                     if streaming {
                         let _sc = roblox_editor_core::bench::scope("rep_stream_update");
+                        if let Some(mut w) = rt.world_mut() {
+                            w.draw_range = range;
+                        }
                         replicate::update_streaming(server, rt, map, player, physics, &mut ops, requests);
                     }
                     if budgeted {
@@ -5052,6 +5061,9 @@ impl Game {
                     let immediate_len = c_ops.len();
                     if streaming {
                         let _sc = roblox_editor_core::bench::scope("rep_stream_update");
+                        if let Some(mut w) = rt.world_mut() {
+                            w.draw_range = range;
+                        }
                         replicate::update_streaming(server, rt, map, player, physics, &mut c_ops, c_reqs);
                     }
                     if budgeted {
@@ -5769,7 +5781,11 @@ impl Game {
         // StarterPlayer.StarterCharacter: a Model with a Humanoid is cloned
         // as every player's character, without their avatar (as on Roblox).
         let starter = self.starter_character();
-        let (chosen, source) = self.rig_choice();
+        let (chosen, source) = match doc::enum_u32(self.doc.prop(player, doc::SPAWN_RIG)) {
+            Some(0) => (RigType::R6, RigSource::Place),
+            Some(1) => (RigType::R15, RigSource::Place),
+            _ => self.rig_choice(),
+        };
         let rig_type = starter.map_or(chosen, |(_, rig)| rig);
         let rig_name = |r: RigType| if r == RigType::R15 { "R15" } else { "R6" };
         let mut why = format!(
@@ -6643,10 +6659,10 @@ impl Game {
                 self.record(RepOp::Prop(b, "Enabled".into()));
             }
         }
-        for r in &parts {
+        let collides = self.death_collisions(humanoid, &parts);
+        for (r, on) in parts.iter().zip(collides) {
             if let Some(inst) = self.doc.dom.get_by_ref_mut(*r) {
-                inst.properties
-                    .insert(ustr("CanCollide"), Variant::Bool(true));
+                inst.properties.insert(ustr("CanCollide"), Variant::Bool(on));
             }
             self.doc.mark_prop(*r, ustr("CanCollide"));
             // (The client reads it too: Studio's probe T14 sees every limb
@@ -6692,6 +6708,18 @@ impl Game {
                 self.player_name()
             ));
         }
+    }
+
+    /// Which of a dead character's parts collide from now on: all of them,
+    /// unless its avatar rules say otherwise.
+    fn death_collisions(&mut self, humanoid: Ref, parts: &[Ref]) -> Vec<bool> {
+        let mut out = vec![true; parts.len()];
+        self.with_side(Side::Server, |rt, _, _| {
+            for (on, r) in out.iter_mut().zip(parts) {
+                *on = roblox_editor_engine::runtime::domains::anim::collides_on_death(&rt.lua, humanoid, *r, true);
+            }
+        });
+        out
     }
 
     /// The order a death breaks `joints` (the model's, in its tree order):
@@ -6844,9 +6872,10 @@ impl Game {
             self.doc.mark_prop(b, ustr("Enabled"));
             self.record(RepOp::Prop(b, "Enabled".into()));
         }
-        for r in &parts {
+        let collides = self.death_collisions(humanoid, &parts);
+        for (r, on) in parts.iter().zip(collides) {
             if let Some(inst) = self.doc.dom.get_by_ref_mut(*r) {
-                inst.properties.insert(ustr("CanCollide"), Variant::Bool(true));
+                inst.properties.insert(ustr("CanCollide"), Variant::Bool(on));
             }
             self.doc.mark_prop(*r, ustr("CanCollide"));
             self.record(RepOp::Prop(*r, "CanCollide".into()));
@@ -7034,7 +7063,8 @@ impl Game {
                 .and_then(|c| c.world.as_ref())
                 .map(|w| (w.input.mouse, w.input.tool_mouse))
                 .unwrap_or((None, None));
-            s.cursor_image = uis_icon
+            s.cursor_image = s.game.detector_icon.clone()
+                .or(uis_icon)
                 .or_else(|| tool_mouse.and_then(|m| content(m, "Icon")))
                 .or_else(|| mouse.and_then(|m| content(m, "Icon")));
         }
@@ -8005,13 +8035,15 @@ impl Game {
         // Roblox steps the game by at most 1/15 s a frame: slower frames slow
         // time(), physics and animations, while waits keep wall time (World::realtime).
         let realtime = self.fixed_dt.is_none();
-        let elapsed = dt.clamp(0.0, roblox_editor_core::mech::MAX_FRAME_DT);
-        if realtime && dt > elapsed {
-            roblox_editor_core::bench::add("physics_elapsed_clipped", f64::from(dt - elapsed) * 1000.0, 1);
+        // Studio 0.746: a long frame steps the game by 1/15 s, on client and server;
+        // only waits keep the wall time (see MAX_FRAME_DT).
+        let elapsed = dt;
+        let dt = elapsed.clamp(0.0, roblox_editor_core::mech::MAX_FRAME_DT);
+        if realtime && elapsed > dt {
+            roblox_editor_core::bench::add("physics_elapsed_clipped", f64::from(elapsed - dt) * 1000.0, 1);
         }
         let client = self.preview_side() != Some(Side::Server);
         let server = self.preview_side() != Some(Side::Client);
-        let dt = if server { elapsed } else { dt };
         let fixed = self.play.as_mut().and_then(|s| {
             let f = s.fixed.as_mut()?;
             let first = f.frame();
@@ -8338,7 +8370,7 @@ impl Game {
         if !server {
             // Apply client-only simulation and owner velocity requests before
             // the shared world's owner solve and this frame's PostSimulation.
-            self.step_client_physics(elapsed);
+            self.step_client_physics(dt);
         }
         let input = PlayFrameInput {
             mode, dt, realtime, humanoids: hum_outs, local_input_edge: self.play_input_pose_due,
@@ -8381,7 +8413,7 @@ impl Game {
                 let result = if !server && physics.studio.is_none() {
                     StepResult::default()
                 } else {
-                    physics.step(&mut self.doc, elapsed)
+                    physics.step(&mut self.doc, dt)
                 };
                 s.physics.0 = Some(physics);
                 drop(sc);

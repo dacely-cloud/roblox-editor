@@ -491,6 +491,14 @@ impl RepMap {
         }
     }
 
+    /// A remote player's camera. A client in this process is read in
+    /// `update_streaming`.
+    pub fn set_view(&mut self, view: Option<crate::stream_sight::View>) {
+        if let Some(state) = &mut self.streaming {
+            state.set_view(view);
+        }
+    }
+
     /// A remote player's memory warning applies only to this filtered view.
     pub fn set_guest_pressure(&mut self, low: bool) {
         if let Some(state) = &mut self.streaming {
@@ -1478,6 +1486,10 @@ pub fn update_streaming(
     }));
     let time = world.time;
     state.player = player;
+    // (a remote player sends its own, `set_view`)
+    if world.play_peer.is_none() {
+        state.look_through(server, world.d(), world.input.view_size, world.draw_range);
+    }
     {
         let _sc = roblox_editor_core::bench::scope("rep_str_chg");
         state.changed(server, ops);

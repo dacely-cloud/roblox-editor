@@ -550,6 +550,11 @@ mod tests {
         sim.game.stop_play_now(&mut ());
     }
 
+    fn on_client(sim: &mut Simulation, code: &str) {
+        let code = format!("local root = game.Players.LocalPlayer.Character.HumanoidRootPart {code}");
+        assert_eq!(sim.game.run_luau(Side::Client, &code), None);
+    }
+
     /// A loose part only the client has is stepped by the client half before
     /// its character: the character's push must reach it there.
     #[test]
@@ -574,10 +579,6 @@ mod tests {
             step(&mut sim, 1);
             thread::sleep(std::time::Duration::from_millis(1));
         }
-        let on_client = |sim: &mut Simulation, code: &str| {
-            let code = format!("local root = game.Players.LocalPlayer.Character.HumanoidRootPart {code}");
-            assert_eq!(sim.game.run_luau(Side::Client, &code), None);
-        };
         on_client(&mut sim, r#"
             local box = Instance.new("Part")
             box.Name, box.Size, box.Position = "Box", Vector3.new(4, 4, 4), root.Position + Vector3.new(8, 0, 0)
@@ -592,6 +593,46 @@ mod tests {
             assert(pushed > 5 and walked > 10, "walked " .. walked .. ", pushed it " .. pushed)
         "#);
         sim.game.stop_play_now(&mut ());
+    }
+
+    /// A slow screen (a phone, a busy computer) gives the client half long
+    /// frames. The character stands on its feet through them and jumps.
+    #[test]
+    fn a_character_stands_and_jumps_through_long_client_frames() {
+        for frame in [1.0f32 / 60.0, 1.0 / 15.0, 1.0 / 5.0, 1.0] {
+            let mut game = Game::new(None);
+            game.doc = Document::new_place();
+            game.start_play_joined();
+            game.play.as_mut().unwrap().map.dedicated_simulation = true;
+            let mut sim = Simulation::new(game);
+            let run = |sim: &mut Simulation, frames: usize, dt: f32| {
+                for _ in 0..frames {
+                    sim.step(Side::Server, STEP as f32);
+                    sim.render(dt);
+                    sim.step(Side::Client, dt);
+                }
+            };
+            run(&mut sim, 240, STEP as f32);
+            on_client(&mut sim, r#"
+                local human = game.Players.LocalPlayer.Character.Humanoid
+                _G.states, _G.rest, _G.top = {}, human.RootPart.Position.Y, 0
+                human.StateChanged:Connect(function(_, new) table.insert(_G.states, new.Name) end)
+                game:GetService("RunService").Heartbeat:Connect(function()
+                    _G.top = math.max(_G.top, human.RootPart.Position.Y - _G.rest)
+                end)
+            "#);
+            run(&mut sim, 30, frame);
+            on_client(&mut sim, r#"
+                local human = game.Players.LocalPlayer.Character.Humanoid
+                local off = human.RootPart.Position.Y - _G.rest
+                assert(#_G.states == 0 and human:GetState() == Enum.HumanoidStateType.Running and math.abs(off) < 0.05,
+                    `standing: {human:GetState()}, {table.concat(_G.states, " ")}, {off} studs off`)
+                human.Jump = true
+            "#);
+            run(&mut sim, 30, frame);
+            on_client(&mut sim, r#"assert(_G.top > 5, `jumped {_G.top}: {table.concat(_G.states, " ")}`)"#);
+            sim.game.stop_play_now(&mut ());
+        }
     }
 
     #[test]

@@ -765,6 +765,11 @@ impl Session {
         self.held()
     }
 
+    /// What caches of this account's answers are kept under.
+    pub fn cache_key(&self) -> String {
+        self.held().cache_key()
+    }
+
     /// The value the next request carries.
     fn held(&self) -> Cookie {
         self.cookie
