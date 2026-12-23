@@ -593,7 +593,7 @@ async function verify(browser, host, origin, layout, size) {
       for (const deadline = Date.now() + 45000; (await renderQuality()).level === '20' && Date.now() < deadline;) {
         for (const type of ['mouseMoved', 'mousePressed', 'mouseReleased']) {
           await call('Input.dispatchMouseEvent', {
-            type, x: 409, y: 212, button: 'left', buttons: type === 'mousePressed' ? 1 : 0, clickCount: 1
+            type, x: 416, y: 212, button: 'left', buttons: type === 'mousePressed' ? 1 : 0, clickCount: 1
           });
           await pause(90);
         }
