@@ -69,6 +69,13 @@ fn rollout(doc: &Document, name: &str, default: bool) -> bool {
     }
 }
 
+/// The place asks for Roblox's next generation solver
+/// (Workspace.NextGenerationPhysicsSolver). Default is Disabled at this stage of
+/// the rollout (the announcement of its Studio beta, DevForum 5012672).
+pub fn next_gen_solver(doc: &Document) -> bool {
+    rollout(doc, "NextGenerationPhysicsSolver", false)
+}
+
 /// Workspace.SignalBehavior as runtime_signals.rs reads it: the saved
 /// `SignalBehavior`, else `SignalBehavior2` (the name files keep it under).
 fn signal_behavior(doc: &Document) -> u32 {

@@ -2792,6 +2792,9 @@ impl Game {
         physics.set_terrain_focus(Some(self.play_here.unwrap_or(self.cam.pos)));
         roblox_editor_core::load_trace::mark("play: physics built");
         self.info(format!("Physics solver: {}", solver.name()));
+        if roblox_editor_core::authority::next_gen_solver(&self.doc) {
+            self.warn("Workspace.NextGenerationPhysicsSolver is Enabled, but the next generation solver is not available here: the place plays with the existing one.");
+        }
         // One collision-group table for the session: the server's scripts
         // set it, the client's queries and the physics read it. It starts
         // as the place's (a client's: as its server replicated them).
