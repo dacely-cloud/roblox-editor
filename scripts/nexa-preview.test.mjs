@@ -635,41 +635,79 @@ test('the shared player reuses the document on initial play and restart', async 
 
 // Plays touches into the page's input and lists what the player is sent.
 function touchInput() {
-  const context = {ArrayBuffer, URL, TextDecoder, queueMicrotask, window: new EventTarget(), navigator: {}};
-  const document = Object.assign(new EventTarget(), {hidden: false, activeElement: null, elementFromPoint: () => null});
-  const canvas = Object.assign(new EventTarget(), {focus() {}, getBoundingClientRect: () => ({left: 10, top: 20})});
-  Object.assign(context, {document, self: context.window});
+  const page = new EventTarget();
+  const document = Object.assign(new EventTarget(), {hidden: false, activeElement: null});
+  const window = Object.assign(page, {screen: {orientation: new EventTarget()}});
+  const canvas = {focus() {}, getBoundingClientRect: () => ({left: 10, top: 20})};
+  const context = {ArrayBuffer, URL, TextDecoder, window, self: window, document, navigator: {}};
   pageScript.runInNewContext(context);
   const sent = [];
-  const typing = {active: () => false, tapped() {}, field: new EventTarget()};
-  context.forwardInput(canvas, typing, (...call) => sent.push(call), new AbortController().signal);
+  context.forwardTouches(canvas, (...finger) => sent.push(finger), new AbortController().signal);
   const down = new Map();
-  return (type, id, x = 0, y = 0) => {
-    const finger = {identifier: id, clientX: x + 10, clientY: y + 20, force: 0};
+  function take() {
+    return JSON.parse(JSON.stringify(sent.splice(0)));
+  }
+  function act(type, id, x = 0, y = 0, target = canvas) {
+    const finger = {identifier: id, clientX: x + 10, clientY: y + 20, force: 0, target};
     if (type === 'touchend' || type === 'touchcancel') down.delete(id);
     else down.set(id, finger);
-    sent.length = 0;
     const event = Object.assign(new Event(type), {touches: [...down.values()], changedTouches: [finger]});
-    (type === 'touchstart' ? canvas : document).dispatchEvent(event);
-    return JSON.parse(JSON.stringify(sent));
-  };
+    Object.defineProperty(event, 'target', {value: target});
+    window.dispatchEvent(event);
+    return take();
+  }
+  return {act, take, down, window, document};
 }
 
-test('a second finger leaves what the first one holds alone', () => {
-  const act = touchInput();
-  assert.deepEqual(act('touchstart', 1, 5, 6), [['pointer_button', 5, 6, 0, true, 0], ['touch', 1, 0, 5, 6, 0]]);
-  assert.deepEqual(act('touchstart', 2, 50, 60), [['touch', 2, 0, 50, 60, 0]]);
-  assert.deepEqual(act('touchmove', 2, 51, 60), [['touch', 2, 1, 51, 60, 0]]);
-  assert.deepEqual(act('touchend', 2, 51, 60), [['touch', 2, 2, 51, 60, 0]]);
-  assert.deepEqual(act('touchend', 1, 5, 6),
-    [['pointer_button', 5, 6, 0, false, 0], ['pointer_gone'], ['touch', 1, 2, 5, 6, 0]]);
+test('each finger keeps to itself, and only the first is the mouse as well', () => {
+  const {act} = touchInput();
+  assert.deepEqual(act('touchstart', 1, 5, 6), [[1, 0, 5, 6, 0, true]]);
+  assert.deepEqual(act('touchstart', 2, 50, 60), [[2, 0, 50, 60, 0, false]]);
+  assert.deepEqual(act('touchmove', 2, 51, 60), [[2, 1, 51, 60, 0, false]]);
+  assert.deepEqual(act('touchend', 2, 51, 60), [[2, 2, 51, 60, 0, false]]);
+  assert.deepEqual(act('touchmove', 1, 5, 9), [[1, 1, 5, 9, 0, true]]);
+  assert.deepEqual(act('touchend', 1, 5, 9), [[1, 2, 5, 9, 0, true]]);
   assert.deepEqual(act('touchend', 7, 1, 1), [], 'a finger that never touched the game');
+  assert.deepEqual(act('touchstart', 8, 1, 1, {}), [], 'a finger on something else');
 });
 
-test('a touch the system takes over lets go of the pointer without a click', () => {
-  const act = touchInput();
+test('a touch the system takes over ends that finger alone, where it was', () => {
+  const {act} = touchInput();
   act('touchstart', 1, 5, 60);
-  assert.deepEqual(act('touchcancel', 1, 5, 60),
-    [['pointer_moved', 5, 40, 0], ['pointer_button', 5, 40, 0, false, 0], ['pointer_gone'], ['touch', 1, 3, 5, 60, 0]]);
-  assert.deepEqual(act('touchstart', 2, 5, 6), [['pointer_button', 5, 6, 0, true, 0], ['touch', 2, 0, 5, 6, 0]]);
+  act('touchstart', 2, 70, 60);
+  assert.deepEqual(act('touchcancel', 1, 0, 0), [[1, 3, 5, 60, 0, true]]);
+  assert.deepEqual(act('touchmove', 2, 71, 60), [[2, 1, 71, 60, 0, false]]);
+  assert.deepEqual(act('touchstart', 3, 5, 6), [[3, 0, 5, 6, 0, true]]);
+});
+
+test('every finger is let go when the page loses the screen, until it lands again', () => {
+  const ways = {
+    'another window or a call': ({window}) => window.dispatchEvent(new Event('blur')),
+    'a page that goes away': ({window}) => window.dispatchEvent(new Event('pagehide')),
+    'a turned phone': ({window}) => window.dispatchEvent(new Event('orientationchange')),
+    'a turned screen': ({window}) => window.screen.orientation.dispatchEvent(new Event('change')),
+    'a hidden page': ({document}) => {
+      document.hidden = true;
+      document.dispatchEvent(new Event('visibilitychange'));
+    },
+  };
+  for (const [name, happen] of Object.entries(ways)) {
+    const page = touchInput();
+    page.act('touchstart', 1, 5, 60);
+    page.act('touchstart', 2, 70, 60);
+    page.take();
+    happen(page);
+    assert.deepEqual(page.take(), [[1, 3, 5, 60, 0, true], [2, 3, 70, 60, 0, false]], name);
+    assert.deepEqual(page.act('touchmove', 1, 6, 60), [], name);
+    assert.deepEqual(page.act('touchend', 1, 6, 60), [], name);
+    assert.deepEqual(page.act('touchstart', 1, 7, 60), [[1, 0, 7, 60, 0, true]], name);
+  }
+});
+
+test('a finger whose end the browser lost is let go when the next one lands', () => {
+  const {act, down} = touchInput();
+  act('touchstart', 1, 5, 60);
+  down.delete(1);
+  assert.deepEqual(act('touchstart', 2, 8, 9), [[1, 3, 5, 60, 0, true], [2, 0, 8, 9, 0, true]]);
+  assert.deepEqual(act('touchstart', 2, 1, 2), [[2, 3, 8, 9, 0, true], [2, 0, 1, 2, 0, true]], 'a used identifier');
 });

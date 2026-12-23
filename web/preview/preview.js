@@ -368,6 +368,7 @@ async function framePlayer(canvas, {bindings, wasm, simulation, decoder, decoder
   try {
     await player.start(canvas, hooks, touch);
     if (ended.signal.aborted) throw new Error('The GPU went away while the player started');
+    forwardTouches(canvas, (...finger) => player.touch(...finger), ended.signal);
     started = true;
   } catch (error) {
     destroy();
@@ -452,6 +453,10 @@ async function boot(origin, isolated) {
   // A page that focuses this frame again reaches its body. The next key belongs to the game.
   window.addEventListener('focus', () => {
     if (document.activeElement === document.body) canvas.focus({preventScroll: true});
+  });
+  // Keys let go while another window or frame has the keyboard are never reported.
+  window.addEventListener('blur', () => {
+    if (document.activeElement === canvas) canvas.blur();
   });
   window.__rswAudioState = (state, voices) => {
     enable.hidden = !voices || state !== 'suspended';

@@ -58,7 +58,8 @@ const place = standalone ? (await import('./playback-snapshot.mjs')).clip : disc
   : await readFile(fixture);
 if (snapshot) assert.equal(place.subarray(0, 8).toString(), 'NEXAPAK1', 'Supply the prepared asset snapshot');
 assert.ok(place.length < 64 * 1024, 'Use the test place or its binary conversion');
-const mobile = String(fixture).endsWith('mobile.rbxlx');
+const fingers = String(fixture).endsWith('fingers.rbxlx');
+const mobile = fingers || String(fixture).endsWith('mobile.rbxlx');
 // The record the website plays with: Roblox's own scripts and character (docs/NEXA-PREVIEW.md).
 const record = mobile && process.env.STUDIO_PLAY_RECORD ? await readFile(process.env.STUDIO_PLAY_RECORD) : undefined;
 if (record) assert.equal(record.subarray(0, 8).toString(), 'NEXAAVT1', 'STUDIO_PLAY_RECORD is no play record');
@@ -416,6 +417,10 @@ async function verify(browser, host, origin, layout, size) {
   const apart = workers.some(({targetInfo}) => targetInfo.title === 'preview-simulation');
   assert.equal(apart, layout === 'apart' && !model, 'The scripts run on the wrong side');
   if (hearing) return fixtureAssets.checkHearing({call, command, page: beside(), layout});
+  if (fingers) {
+    const {checkFingers} = await import('./fingers.mjs');
+    return checkFingers({call, evaluate, command, contexts, origin, size});
+  }
   if (mobile) {
     const {checkMobile} = await import('./mobile.mjs');
     return checkMobile(call, evaluate, command, screenshot, size, !!record);

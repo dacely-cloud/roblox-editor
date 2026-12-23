@@ -1,0 +1,91 @@
+<roblox version="4">
+  <Item class="Workspace" referent="ws">
+    <Properties><string name="Name">Workspace</string></Properties>
+    <Item class="Part" referent="floor">
+      <Properties>
+        <string name="Name">Baseplate</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame">
+          <X>0</X><Y>-2</Y><Z>0</Z>
+          <R00>1</R00><R01>0</R01><R02>0</R02>
+          <R10>0</R10><R11>1</R11><R12>0</R12>
+          <R20>0</R20><R21>0</R21><R22>1</R22>
+        </CoordinateFrame>
+        <Vector3 name="size"><X>512</X><Y>4</Y><Z>512</Z></Vector3>
+      </Properties>
+    </Item>
+    <Item class="SpawnLocation" referent="spawn">
+      <Properties>
+        <string name="Name">Spawn</string>
+        <bool name="Anchored">true</bool>
+        <Vector3 name="size"><X>8</X><Y>1</Y><Z>8</Z></Vector3>
+      </Properties>
+    </Item>
+  </Item>
+  <Item class="StarterPlayer" referent="players">
+    <Properties>
+      <string name="Name">StarterPlayer</string>
+      <token name="GameSettingsAvatar">0</token>
+      <bool name="LoadCharacterAppearance">false</bool>
+    </Properties>
+    <Item class="StarterPlayerScripts" referent="scripts">
+      <Item class="LocalScript" referent="mobile">
+        <Properties>
+          <string name="Name">Fingers</string>
+          <ProtectedString name="Source"><![CDATA[
+            local player = game.Players.LocalPlayer
+            local pg = player:WaitForChild("PlayerGui")
+            local UIS = game:GetService("UserInputService")
+            local function say(what) print("fingers: " .. what) end
+            local gui = Instance.new("ScreenGui")
+            gui.DisplayOrder, gui.IgnoreGuiInset, gui.ResetOnSpawn = 100, true, false
+            gui.Parent = pg
+            local function button(name, x, parent)
+                local b = Instance.new("TextButton")
+                b.Text, b.Size, b.Position = name, UDim2.fromOffset(80, 60), UDim2.fromOffset(x, 30)
+                b.BackgroundColor3 = Color3.new(0.2, 0.4, 0.9)
+                b.Parent = parent
+                b.Activated:Connect(function() say("click " .. name) end)
+                b.MouseButton1Down:Connect(function() say("press " .. name) end)
+                return b
+            end
+            button("open", 200, gui)
+            -- Covers the right half, where a finger turns the camera.
+            local panel = Instance.new("Frame")
+            panel.Active, panel.Visible = true, false
+            panel.Position, panel.Size = UDim2.fromScale(0.5, 0), UDim2.fromScale(0.5, 0.65)
+            panel.BackgroundTransparency = 0.5
+            panel.Parent = gui
+            button("inside", 100, panel)
+            say("started")
+            gui:FindFirstChildOfClass("TextButton").Activated:Connect(function()
+                panel.Visible = true
+                say("covered")
+            end)
+            UIS.TouchTapInWorld:Connect(function(_, processed) if not processed then say("tap") end end)
+            local char = player.Character or player.CharacterAdded:Wait()
+            local hum = char:WaitForChild("Humanoid")
+            repeat task.wait() until pg:FindFirstChild("JumpButton", true)
+            hum.StateChanged:Connect(function(_, new)
+                if new == Enum.HumanoidStateType.Jumping then say("jump") end
+            end)
+            local walking, look = false, workspace.CurrentCamera.CFrame.LookVector
+            say("ready")
+            game:GetService("RunService").Heartbeat:Connect(function()
+                local now = hum.MoveDirection.Magnitude > 0.1
+                if now ~= walking then
+                    walking = now
+                    say(if now then "walk" else "stand")
+                end
+                local at = workspace.CurrentCamera.CFrame.LookVector
+                if look:Dot(at) < 0.97 then
+                    look = at
+                    say("turn")
+                end
+            end)
+          ]]></ProtectedString>
+        </Properties>
+      </Item>
+    </Item>
+  </Item>
+</roblox>

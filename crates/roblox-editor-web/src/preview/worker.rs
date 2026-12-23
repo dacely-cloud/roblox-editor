@@ -257,20 +257,11 @@ impl WorkerPreview {
         self.push(egui::Event::Zoom(factor));
     }
 
-    /// `phase` is 0 to 3 for start, move, end and cancel.
-    pub fn touch(&mut self, id: i32, phase: u8, x: f32, y: f32, force: f32) {
-        self.push(egui::Event::Touch {
-            device_id: egui::TouchDeviceId(0),
-            id: egui::TouchId::from(id),
-            phase: match phase {
-                0 => egui::TouchPhase::Start,
-                1 => egui::TouchPhase::Move,
-                2 => egui::TouchPhase::End,
-                _ => egui::TouchPhase::Cancel,
-            },
-            pos: self.point(x, y),
-            force: Some(force),
-        });
+    /// One finger, as `super::finger` takes it.
+    pub fn touch(&mut self, id: i32, phase: u8, x: f32, y: f32, force: f32, main: bool) {
+        for event in super::finger(id, phase, self.point(x, y), force, main) {
+            self.push(event);
+        }
     }
 
     /// `key` is what the key types in this layout, `code` its place on the keyboard.

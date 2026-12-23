@@ -7780,6 +7780,7 @@ impl Game {
                 p.input.buttons.extend(events.buttons);
                 p.input.chat.extend(events.chat);
                 p.input.drop_tool |= events.drop_tool;
+                p.input.dot_sunk = events.dot_sunk.or(p.input.dot_sunk);
                 p.gui_events.extend(gui_events);
                 s.mouse_delta += mouse_delta;
                 s.mouse_moved |= mouse_moved;
@@ -10748,7 +10749,7 @@ fn fire_touch_event(rt: &Runtime, e: &crate::touch::TouchEvent, gpe: bool) {
         T::Moved { id, pos, delta } => vec![s("Moved"), roblox_editor_engine::lua_int(*id as i64), n(pos.x), n(pos.y), n(delta.x), n(delta.y), Value::Boolean(gpe)],
         T::Ended { id, pos } => vec![s("Ended"), roblox_editor_engine::lua_int(*id as i64), n(pos.x), n(pos.y), n(0.0), n(0.0), Value::Boolean(gpe)],
         T::Tap { positions } => vec![s("Tap"), nil.clone(), nil.clone(), nil.clone(), nil.clone(), nil.clone(), Value::Boolean(gpe), list(positions)],
-        T::LongPress { positions, state } => vec![s("LongPress"), nil.clone(), nil.clone(), nil.clone(), nil.clone(), nil.clone(), Value::Boolean(gpe), list(positions), st(state)],
+        T::LongPress { positions, state, .. } => vec![s("LongPress"), nil.clone(), nil.clone(), nil.clone(), nil.clone(), nil.clone(), Value::Boolean(gpe), list(positions), st(state)],
         T::Pan { positions, translation, velocity, state } => vec![s("Pan"), nil.clone(), nil.clone(), nil.clone(), nil.clone(), nil.clone(), Value::Boolean(gpe), list(positions), pair(*translation), pair(*velocity), st(state)],
         T::Swipe { direction, touches } => vec![s("Swipe"), nil.clone(), nil.clone(), nil.clone(), nil.clone(), nil.clone(), Value::Boolean(gpe), s(&format!("{direction:?}")), roblox_editor_engine::lua_int(*touches as i64)],
         T::Pinch { positions, scale, velocity, state } => vec![s("Pinch"), nil.clone(), nil.clone(), nil.clone(), nil.clone(), nil.clone(), Value::Boolean(gpe), list(positions), n(*scale), n(*velocity), st(state)],
@@ -11735,6 +11736,29 @@ mod client_start_order_tests {
         pad_key(&mut game, "ButtonR2", false);
         assert_eq!(seen(&mut game), "DragStart DragEnd");
         run(&mut game, Side::Server, "assert(math.abs(workspace.Drag.Position.X - 16) < 0.5, tostring(workspace.Drag.Position))");
+
+        // A GUI that sinks the press over the dot keeps it from the world, and
+        // the game lets go of nothing it did not take.
+        for x in [0, 16] {
+            run(&mut game, Side::Client, &format!("_G.look({x})"));
+            game.play.as_mut().unwrap().game.input.dot_sunk = Some(true);
+            ptick(&mut game, 3);
+            seen(&mut game);
+            assert_eq!(cursor(&game).as_deref(), Some(roblox_editor_engine::mouse_lock::PAD_DOT));
+            pad_key(&mut game, "ButtonR2", true);
+            pad_key(&mut game, "ButtonR2", false);
+            assert_eq!(seen(&mut game), "", "at {x}");
+        }
+        // One that comes up during a drag does not end it.
+        game.play.as_mut().unwrap().game.input.dot_sunk = Some(false);
+        ptick(&mut game, 3);
+        pad_key(&mut game, "ButtonR2", true);
+        game.play.as_mut().unwrap().game.input.dot_sunk = Some(true);
+        ptick(&mut game, 3);
+        assert_eq!(seen(&mut game), "DragStart");
+        pad_key(&mut game, "ButtonR2", false);
+        assert_eq!(seen(&mut game), "DragEnd");
+        game.play.as_mut().unwrap().game.input.dot_sunk = Some(false);
 
         // A bound action that takes the key keeps it from the world.
         run(&mut game, Side::Client, r#"

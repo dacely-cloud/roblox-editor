@@ -45,7 +45,8 @@ pub enum TouchEvent {
     Moved { id: u32, pos: Pos2, delta: Vec2 },
     Ended { id: u32, pos: Pos2 },
     Tap { positions: Vec<Pos2> },
-    LongPress { positions: Vec<Pos2>, state: GestureState },
+    /// `id` is the finger that rests.
+    LongPress { id: u32, positions: Vec<Pos2>, state: GestureState },
     Pan { positions: Vec<Pos2>, translation: Vec2, velocity: Vec2, state: GestureState },
     Swipe { direction: SwipeDirection, touches: u32 },
     Pinch { positions: Vec<Pos2>, scale: f32, velocity: f32, state: GestureState },
@@ -144,7 +145,7 @@ impl TouchEmu {
                 if p != at {
                     out.push(TouchEvent::Moved { id, pos: p, delta: p - at });
                     if long_press {
-                        out.push(TouchEvent::LongPress { positions: vec![p], state: GestureState::Change });
+                        out.push(TouchEvent::LongPress { id, positions: vec![p], state: GestureState::Change });
                     }
                     if !moved && (p - start).length() >= mech::TOUCH_TAP_SLOP {
                         moved = true;
@@ -157,7 +158,7 @@ impl TouchEmu {
                 }
                 if !moved && !long_press && s.t - t0 >= mech::TOUCH_LONG_PRESS_S - 1e-9 {
                     long_press = true;
-                    out.push(TouchEvent::LongPress { positions: vec![p], state: GestureState::Begin });
+                    out.push(TouchEvent::LongPress { id, positions: vec![p], state: GestureState::Begin });
                 }
                 Mode::One { id, start, at: p, t0, last_t: if p != at { s.t } else { last_t }, moved, panning, long_press }
             }
@@ -180,7 +181,7 @@ impl TouchEmu {
                     }
                 }
                 if long_press {
-                    out.push(TouchEvent::LongPress { positions: vec![p], state: GestureState::End });
+                    out.push(TouchEvent::LongPress { id, positions: vec![p], state: GestureState::End });
                 } else if !moved {
                     out.push(TouchEvent::Tap { positions: vec![p] });
                 }
@@ -194,7 +195,7 @@ impl TouchEmu {
                 let begin_long_press = |long_press: &mut bool, first: Pos2, out: &mut Vec<TouchEvent>| {
                     if !*long_press && s.t - t0 >= mech::TOUCH_LONG_PRESS_S - 1e-9 {
                         *long_press = true;
-                        out.push(TouchEvent::LongPress { positions: vec![first], state: GestureState::Begin });
+                        out.push(TouchEvent::LongPress { id: ids[0], positions: vec![first], state: GestureState::Begin });
                     }
                 };
                 if p == at[1] {
@@ -218,7 +219,7 @@ impl TouchEmu {
                         out.push(TouchEvent::Rotate { positions, rotation, velocity: (rotation - last_rot) / dt, state });
                     }
                     if long_press {
-                        out.push(TouchEvent::LongPress { positions: vec![m], state: GestureState::Change });
+                        out.push(TouchEvent::LongPress { id: ids[0], positions: vec![m], state: GestureState::Change });
                     }
                     begin_long_press(&mut long_press, m, &mut out);
                     Mode::Pinch { ids, at: [m, p], start_dist, start_angle, t0, last_t: s.t, last_scale: scale, last_rot: rotation, pinching, rotating, long_press }
@@ -234,7 +235,7 @@ impl TouchEmu {
                     out.push(TouchEvent::Rotate { positions: at.to_vec(), rotation: last_rot, velocity: 0.0, state: GestureState::End });
                 }
                 if long_press {
-                    out.push(TouchEvent::LongPress { positions: vec![at[0]], state: GestureState::End });
+                    out.push(TouchEvent::LongPress { id: ids[0], positions: vec![at[0]], state: GestureState::End });
                 }
                 Mode::Idle
             }
@@ -314,6 +315,11 @@ impl Default for MultiTouchTracker {
 impl MultiTouchTracker {
     pub fn has_active(&self) -> bool {
         !self.map.is_empty()
+    }
+
+    /// Whether the finger with this engine id is down.
+    pub fn holds(&self, id: u32) -> bool {
+        self.map.values().any(|f| f.id == id)
     }
 
     pub fn clear(&mut self) {
@@ -424,6 +430,7 @@ impl MultiTouchTracker {
                     out.push(TouchEvent::Moved { id, pos, delta });
                     if f.long_press {
                         out.push(TouchEvent::LongPress {
+                            id,
                             positions: vec![pos],
                             state: GestureState::Change,
                         });
@@ -499,7 +506,9 @@ impl MultiTouchTracker {
                         state: GestureState::End,
                     });
                     let secs = (t - f.t0).max(1e-3) as f32;
-                    if translation.length() / secs >= mech::TOUCH_SWIPE_MIN_SPEED {
+                    if matches!(phase, egui::TouchPhase::End)
+                        && translation.length() / secs >= mech::TOUCH_SWIPE_MIN_SPEED
+                    {
                         let direction = if translation.x.abs() >= translation.y.abs() {
                             if translation.x >= 0.0 {
                                 SwipeDirection::Right
@@ -518,6 +527,7 @@ impl MultiTouchTracker {
                     }
                 } else if f.long_press {
                     out.push(TouchEvent::LongPress {
+                        id: f.id,
                         positions: vec![pos],
                         state: GestureState::End,
                     });
@@ -540,6 +550,7 @@ impl MultiTouchTracker {
                 out.push((
                     f.id,
                     TouchEvent::LongPress {
+                        id: f.id,
                         positions: vec![f.at],
                         state: GestureState::Begin,
                     },
@@ -618,7 +629,7 @@ mod tests {
         t.step(sample(0.0, Some((100.0, 100.0)), true, false, false));
         assert!(t.step(sample(0.49, Some((100.0, 100.0)), true, false, false)).is_empty());
         let e = t.step(sample(0.5, Some((100.0, 100.0)), true, false, false));
-        assert_eq!(e, [TouchEvent::LongPress { positions: vec![pos2(100.0, 100.0)], state: GestureState::Begin }]);
+        assert_eq!(e, [TouchEvent::LongPress { id: 1, positions: vec![pos2(100.0, 100.0)], state: GestureState::Begin }]);
         let e = t.step(sample(0.6, Some((101.0, 100.0)), true, false, false));
         assert_eq!(kinds(&e), ["Moved", "LongPress"]);
         assert_eq!(kinds(&t.step(sample(0.7, Some((101.0, 100.0)), false, false, false))), ["Ended", "LongPress"]);
@@ -665,9 +676,9 @@ mod tests {
         t.step(sample(0.0, Some((470.0, 79.0)), true, true, false));
         assert!(!kinds(&t.step(sample(0.3, Some((470.0, 79.0)), true, true, false))).contains(&"LongPress"));
         let e = t.step(sample(0.5, Some((470.0, 79.0)), true, true, false));
-        assert_eq!(e, [TouchEvent::LongPress { positions: vec![pos2(279.0, 194.0)], state: GestureState::Begin }]);
+        assert_eq!(e, [TouchEvent::LongPress { id: 1, positions: vec![pos2(279.0, 194.0)], state: GestureState::Begin }]);
         let e = t.step(sample(0.6, Some((480.0, 79.0)), true, true, false));
-        let lp: Vec<_> = e.iter().filter_map(|e| match e { TouchEvent::LongPress { positions, state } => Some((positions.len(), *state)), _ => None }).collect();
+        let lp: Vec<_> = e.iter().filter_map(|e| match e { TouchEvent::LongPress { positions, state, .. } => Some((positions.len(), *state)), _ => None }).collect();
         assert_eq!(lp, [(1, GestureState::Change)]);
         assert_eq!(kinds(&t.step(sample(0.7, Some((480.0, 79.0)), false, true, false))).last(), Some(&"LongPress"));
     }
@@ -696,5 +707,22 @@ mod tests {
         let e = t.step(s);
         let TouchEvent::Began { pos, .. } = e[0] else { panic!() };
         assert!((pos - pos2(328.0, 171.0)).length() < 0.5, "{pos:?}");
+    }
+
+    /// The system takes a finger away: it ends, with no tap and no swipe, and
+    /// the other one stays.
+    #[test]
+    fn a_cancelled_finger_ends_alone_and_is_no_gesture() {
+        use egui::TouchPhase::{Cancel, End, Move, Start};
+        let mut t = MultiTouchTracker::default();
+        let mut feed = |finger, phase, x, at| t.feed(egui::TouchId(finger), phase, pos2(x, 100.0), at);
+        feed(1, Start, 100.0, 0.0);
+        feed(2, Start, 500.0, 0.0);
+        assert_eq!(kinds(&feed(2, Cancel, 500.0, 0.1)), ["Ended"], "no tap");
+        assert_eq!(kinds(&feed(1, Move, 180.0, 0.12)), ["Moved", "Pan"], "the other finger goes on");
+        assert_eq!(kinds(&feed(1, Cancel, 180.0, 0.13)), ["Ended", "Pan"], "no swipe");
+        feed(3, Start, 100.0, 1.0);
+        feed(3, Move, 180.0, 1.05);
+        assert_eq!(kinds(&feed(3, End, 180.0, 1.06)), ["Ended", "Pan", "Swipe"]);
     }
 }

@@ -535,6 +535,7 @@ impl Game {
         if let Some(session) = &mut self.play {
             session.game.touch_input.clear();
         }
+        self.touch_hold = None;
     }
 }
 

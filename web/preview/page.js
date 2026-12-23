@@ -65,30 +65,99 @@ function textField(canvas, send) {
       field.style.top = `${canvas.offsetTop + Math.max(0, Math.min(y, canvas.clientHeight))}px`;
       if (document.activeElement === canvas) field.focus({preventScroll: true});
     },
-    // Safari opens its keyboard only for a focus made during a tap.
-    tapped() {
-      if (document.activeElement !== field) return;
-      field.blur();
-      field.focus({preventScroll: true});
-    },
   };
 }
 
-// Sends DOM input to the worker as calls on its WorkerPreview.
+// Sends each finger on the canvas to the game by itself, from where it lands
+// until it lifts or something takes it away. `touch` is the player's.
+// Listens before anything on the page does: a browser reports a finger as a
+// pointer too, and there a second finger's tap presses and releases the first's.
+function forwardTouches(canvas, touch, signal) {
+  // Where each finger is, by its identifier.
+  const fingers = new Map();
+  // The finger that also acts as the mouse for as long as it stays down.
+  let main = null;
+  function place({clientX, clientY, force}) {
+    const box = canvas.getBoundingClientRect();
+    return [clientX - box.left, clientY - box.top, force];
+  }
+  // `phase` is as WorkerPreview.touch takes it.
+  const tell = (id, phase) => touch(id, phase, ...fingers.get(id), id === main);
+  function letGo(id, phase) {
+    tell(id, phase);
+    fingers.delete(id);
+    if (id === main) main = null;
+  }
+  // Safari can take a finger without a word when a call comes in, the phone
+  // turns or the page goes away. What still touches the glass counts again
+  // once it is lifted and put down.
+  function letGoOfAll() {
+    for (const id of [...fingers.keys()]) letGo(id, 3);
+  }
+  function listen(type, handler) {
+    window.addEventListener(type, event => {
+      if (event.target !== canvas) return;
+      handler(Array.from(event.changedTouches).filter(finger => finger.target === canvas), event);
+      event.stopPropagation();
+      if (event.cancelable) event.preventDefault();
+    }, {capture: true, passive: false, signal});
+  }
+  listen('touchstart', (landed, event) => {
+    // A browser can lose the end of a touch and use its identifier again.
+    const known = new Set(Array.from(event.touches, finger => finger.identifier));
+    for (const {identifier} of landed) known.delete(identifier);
+    for (const id of [...fingers.keys()]) if (!known.has(id)) letGo(id, 3);
+    for (const finger of landed) {
+      main ??= finger.identifier;
+      fingers.set(finger.identifier, place(finger));
+      tell(finger.identifier, 0);
+    }
+  });
+  const held = finger => fingers.has(finger.identifier);
+  listen('touchmove', moved => {
+    for (const finger of moved.filter(held)) {
+      fingers.set(finger.identifier, place(finger));
+      tell(finger.identifier, 1);
+    }
+  });
+  listen('touchend', lifted => {
+    for (const finger of lifted.filter(held)) {
+      fingers.set(finger.identifier, place(finger));
+      letGo(finger.identifier, 2);
+    }
+    // Safari opens its keyboard only for a focus made during a tap.
+    const field = document.activeElement;
+    if (field?.localName === 'input') field.blur();
+    (field?.localName === 'input' ? field : canvas).focus({preventScroll: true});
+  });
+  listen('touchcancel', taken => {
+    for (const finger of taken.filter(held)) letGo(finger.identifier, 3);
+  });
+  for (const type of ['pointerdown', 'pointermove', 'pointerup', 'pointercancel']) {
+    window.addEventListener(type, event => {
+      if (event.pointerType === 'touch' && event.target === canvas) event.stopPropagation();
+    }, {capture: true, signal});
+  }
+  for (const type of ['blur', 'pagehide', 'orientationchange']) window.addEventListener(type, letGoOfAll, {signal});
+  window.screen?.orientation?.addEventListener('change', letGoOfAll, {signal});
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) letGoOfAll();
+  }, {signal});
+}
+
+// Sends the DOM's other input to the worker as calls on its WorkerPreview.
 function forwardInput(canvas, typing, send, signal) {
   // The same bits as `modifiers` in the web crate's src/preview/worker.rs.
   const held = event => (event.altKey ? 1 : 0) | (event.ctrlKey ? 2 : 0) | (event.shiftKey ? 4 : 0) | (event.metaKey ? 8 : 0);
   const pressed = new Set();
-  const touches = new Set();
   let modifiers = 0;
   let focused = false;
-  let primary = null;
   function place({clientX, clientY}) {
     const box = canvas.getBoundingClientRect();
     return [clientX - box.left, clientY - box.top];
   }
   // A drag keeps reporting outside the canvas until it ends.
-  const wanted = ({clientX, clientY}) => pressed.size > 0 || touches.size > 0 ||
+  const wanted = ({clientX, clientY}) => pressed.size > 0 ||
     document.elementFromPoint(clientX, clientY) === canvas;
   function take(event) {
     event.stopPropagation();
@@ -102,6 +171,7 @@ function forwardInput(canvas, typing, send, signal) {
     if (now === focused) return;
     focused = now;
     modifiers = 0;
+    pressed.clear();
     send('focus', now);
   }
   // Moving between the canvas and the text field blurs one before it focuses the other.
@@ -158,7 +228,14 @@ function forwardInput(canvas, typing, send, signal) {
     }
     pressed.delete(event.button);
   });
-  listen(document, 'pointercancel', () => pressed.clear());
+  listen(document, 'pointercancel', event => {
+    if (!pressed.size) return;
+    // No click: move farther than a click may, then let go.
+    const [x, y] = place(event);
+    send('pointer_moved', x, y - 20, modifiers);
+    for (const button of pressed) send('pointer_button', x, y - 20, button, false, modifiers);
+    pressed.clear();
+  });
   listen(document, 'mousemove', event => {
     modifiers = held(event);
     if (!wanted(event)) return;
@@ -183,56 +260,6 @@ function forwardInput(canvas, typing, send, signal) {
   listen(canvas, 'gesturechange', event => {
     send('zoom', event.scale / scale);
     scale = event.scale;
-    take(event);
-  });
-
-  // The first finger also acts as the mouse for as long as it stays down.
-  const mainTouch = list => Array.from(list).find(touch => touch.identifier === primary);
-  function sendTouches(event, phase) {
-    for (const touch of event.changedTouches) {
-      if (touches.has(touch.identifier)) send('touch', touch.identifier, phase, ...place(touch), touch.force);
-    }
-  }
-  function lift(event, phase) {
-    const main = mainTouch(event.changedTouches);
-    if (main) {
-      const [x, y] = place(main);
-      // A cancelled touch is no click: move farther than a click may, then let go.
-      if (phase === 3) send('pointer_moved', x, y - 20, modifiers);
-      send('pointer_button', x, phase === 3 ? y - 20 : y, 0, false, modifiers);
-      send('pointer_gone');
-      primary = null;
-    }
-    sendTouches(event, phase);
-    for (const touch of event.changedTouches) touches.delete(touch.identifier);
-  }
-  listen(canvas, 'touchstart', event => {
-    for (const touch of event.changedTouches) touches.add(touch.identifier);
-    // (a browser can lose the end of a touch, so look which fingers are down)
-    if (!mainTouch(event.touches) || mainTouch(event.changedTouches)) {
-      const [first] = event.changedTouches;
-      primary = first.identifier;
-      send('pointer_button', ...place(first), 0, true, modifiers);
-    }
-    sendTouches(event, 0);
-    take(event);
-  });
-  listen(document, 'touchmove', event => {
-    if (!touches.size) return;
-    const main = mainTouch(event.changedTouches);
-    if (main) send('pointer_moved', ...place(main), modifiers);
-    sendTouches(event, 1);
-    take(event);
-  });
-  listen(document, 'touchend', event => {
-    if (!touches.size) return;
-    lift(event, 2);
-    typing.tapped();
-    take(event);
-  });
-  listen(document, 'touchcancel', event => {
-    if (!touches.size) return;
-    lift(event, 3);
     take(event);
   });
   canvas.focus({preventScroll: true});
@@ -514,6 +541,7 @@ function workerPlayer(canvas, {script, inline, wasm, decoder, decoders, desktop,
     installPointerLock(canvas, (x, y) => post({type: 'turn', x, y}), () => post({type: 'unlocked'}), ended.signal);
     watchSize(canvas, send, ended.signal);
     typing = textField(canvas, send);
+    forwardTouches(canvas, (...finger) => send('touch', ...finger), ended.signal);
     forwardInput(canvas, typing, send, ended.signal);
     forwardGamepads(post, ended.signal);
     haptics = playHaptics(ended.signal);

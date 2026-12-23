@@ -49,6 +49,11 @@ STUDIO_PLAY_RECORD=/tmp/record.bin PREVIEW_THREAD=frame PREVIEW_SIMULATION=apart
   node checks/nexa-preview/check.mjs checks/nexa-preview/mobile.rbxlx
 ```
 
+`checks/nexa-preview/fingers.rbxlx` checks several fingers at once: one walks while
+others look round, jump and press buttons, and each is taken away by itself, by
+another window and by turning the phone. Run it with `PREVIEW_THREAD=frame`, as
+an iPhone plays, and without.
+
 ## Build and serve
 
 Install the Rust WASM target and WASI SDK as described in [WEB.md](WEB.md).
