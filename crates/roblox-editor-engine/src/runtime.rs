@@ -8887,7 +8887,7 @@ fn newindex_routed(
     if !info.acts {
         crate::lua_bridge::plain_write(lua, class, canon);
     }
-    if info.no_effect && world(lua)?.d().prop_key(r, info.canon).as_ref() != Some(&v) {
+    if info.no_effect && !no_effect::is_default(class, canon, &v) {
         no_effect::tell(lua, class, canon, no_effect::Silent::Property);
     }
     // Studio's own setters clamp these (mech::setter_clamp, with addresses).

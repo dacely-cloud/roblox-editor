@@ -8,27 +8,46 @@
 use std::cell::RefCell;
 
 use mlua::Lua;
+use rbx_dom_weak::types::{Ref, Variant};
+use rbx_dom_weak::{ustr, Ustr};
 use rustc_hash::FxHashSet;
 
 use crate::runtime::{security, world, Level};
 use roblox_editor_core::doc;
 
 const PROPERTIES: &[(&str, &[&str])] = &[
+    ("AudioDeviceInput", &["AccessType"]),
+    ("AudioTextToSpeech", &["VoiceId"]),
+    ("BodyPartDescription", &["HeadShape"]),
+    ("Camera", &["VRTiltAndRollEnabled"]),
     ("ColorCorrectionEffect", &["ColorLutContent", "ColorLutIntensity"]),
-    ("HandleAdornment", &["AdornCullingMode"]),
+    ("DragDetector", &["VRSwitchKeyCode"]),
     ("FloorWire", &["CycleOffset", "StudsBetweenTextures", "Texture", "TextureSize", "Velocity"]),
     ("GroundController", &["AccelerationLean"]),
-    ("RocketPropulsion", &["ThrustD", "ThrustP"]),
+    ("HopperBin", &["BinType"]),
     ("InputBinding", &["PointerIndex"]),
+    ("Lighting", &["LightAttenuationMode"]),
+    ("MakeupDescription", &["MakeupType"]),
+    ("Model", &["LevelOfDetail"]),
+    ("NavigationGenerator", &["GenerationScope"]),
+    ("NavigationLink", &["Bidirectional", "EndAttachment", "StartAttachment", "TraversalType"]),
     ("NavigationMeshConfiguration", &["AgentHeight", "AgentMaxSlopeAngle", "AgentMaxStepHeight", "AgentRadius", "SupportedMaterials"]),
-    ("TextChannelWindow", &["ShowAvatars"]),
+    ("NavigationModifier", &["ClearanceScale"]),
+    ("RocketPropulsion", &["ThrustD", "ThrustP"]),
+    ("StarterGui", &["InteractionMode", "VirtualCursorMode"]),
+    ("TeleportOptions", &["ForcePublicServer"]),
+    ("TextChannelWindow", &["ShowAvatars", "UseDefaultFont"]),
+    ("VRService", &["ControllerModels"]),
+    ("VideoDeviceInput", &["CameraId", "CaptureQuality"]),
+    ("Workspace", &["StreamingAdaptiveRadius"]),
 ];
 
 const EVENTS: &[(&str, &[&str])] = &[
     ("AvatarCreationService", &["AvatarAssetModerationCompleted", "AvatarModerationCompleted", "AvatarOutfitModerationCompleted"]),
     ("CaptureService", &["CaptureSaved", "UserCaptureSaved"]),
+    ("DataModel", &["ClientMemoryPressureChanged", "GraphicsQualityChangeRequest"]),
     ("HopperBin", &["Deselected", "Selected"]),
-    ("SocialService", &["ShareSheetClosed"]),
+    ("SocialService", &["CallInviteStateChanged", "ShareSheetClosed"]),
     ("VideoFrame", &["SubtitlesChanged"]),
 ];
 
@@ -61,12 +80,72 @@ pub fn connected(lua: &Lua, class: &str, name: &str) {
     }
 }
 
+thread_local! {
+    /// The members told of on this thread.
+    static TOLD: RefCell<FxHashSet<String>> = RefCell::default();
+}
+
+/// A new Play tells again.
+pub fn forget() {
+    TOLD.with(|t| t.borrow_mut().clear());
+}
+
+/// Says in one message what a place's own instances set, other than the class
+/// default, that nothing here acts on, each with one that sets it. One look
+/// at each instance.
+pub fn of_place(lua: &Lua) {
+    let Ok(mut w) = world(lua) else { return };
+    let mut classes: rustc_hash::FxHashMap<Ustr, Vec<&'static str>> = Default::default();
+    let mut found: Vec<(String, Ref, usize)> = Vec::new();
+    for inst in w.d().dom.descendants() {
+        let members = classes.entry(inst.class).or_insert_with(|| {
+            PROPERTIES.iter().filter(|(c, _)| doc::is_a(&inst.class, c)).flat_map(|(_, m)| m.iter().copied()).collect()
+        });
+        for m in members.iter() {
+            let Some(v) = inst.properties.get(&ustr(m)) else { continue };
+            if is_default(&inst.class, m, v) {
+                continue;
+            }
+            let name = format!("{}.{m}", inst.class);
+            match found.iter_mut().find(|(n, _, _)| *n == name) {
+                Some((_, _, more)) => *more += 1,
+                None => found.push((name, inst.referent(), 0)),
+            }
+        }
+    }
+    let mut lines = Vec::new();
+    for (name, first, more) in found {
+        if !TOLD.with(|t| t.borrow_mut().insert(name.clone())) {
+            continue;
+        }
+        let more = if more > 0 { format!(" and {more} more") } else { String::new() };
+        lines.push(format!("{name} ({}{more})", w.full_name(first)));
+    }
+    if !lines.is_empty() {
+        w.output.push((Level::Warn, format!("Roblox editor: set in this place but without effect here: {}", lines.join(", "))));
+    }
+}
+
+/// Whether `v` is what a new `class` has, so that a write of it asks nothing.
+pub fn is_default(class: &str, member: &str, v: &Variant) -> bool {
+    match doc::class_default(class, member) {
+        Some(d) => d == *v,
+        None => match v {
+            Variant::Bool(b) => !b,
+            Variant::String(s) => s.is_empty(),
+            Variant::Ref(r) => r.is_none(),
+            Variant::Enum(e) => e.to_u32() == 0,
+            Variant::Float32(f) => *f == 0.0,
+            Variant::Int32(i) => *i == 0,
+            Variant::Content(c) => c.as_uri().is_none_or(str::is_empty) && c.as_object().is_none(),
+            _ => true,
+        },
+    }
+}
+
 /// Says once per member and thread that the game script running now uses
 /// something without effect.
 pub fn tell(lua: &Lua, class: &str, member: &str, kind: Silent) {
-    thread_local! {
-        static TOLD: RefCell<FxHashSet<String>> = RefCell::default();
-    }
     if security::current(lua) > security::GAME || security::internal(lua) {
         return;
     }
@@ -102,6 +181,129 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Members no source names that need no word: why they are left out.
+    const QUIET: &[(&str, &str)] = &[
+        ("AdGui.AdShape", "no advertisement is ever shown here"),
+        ("AdPlacement.", "no advertisement is ever shown here"),
+        ("AssetDeliveryProxy.", "Studio's own servers"),
+        ("AudioRecorder.IsRecording", "scripts lack the capability to make one"),
+        ("AvatarAccessoryRules.", "read by built names (avatar_place_rules.luau)"),
+        ("AvatarAnimationRules.", "read by built names"),
+        ("AvatarBodyRules.", "read by built names"),
+        ("AvatarClothingRules.", "read by built names"),
+        ("BaseImportData.", "Studio's importer"),
+        ("CoreGuiConfiguration.", "Roblox's own scripts"),
+        ("DebuggerManager.", "Studio's debugger"),
+        ("DigitsRigDescription.", "read by built names (anim_retarget_robust.rs)"),
+        ("DraggerService.", "Studio's drag tools"),
+        ("ExperienceInviteOptions.", "the invite prompt says that it needs Roblox"),
+        ("Follow", "scripts lack the capability to make one"),
+        ("HumanoidRigDescription.", "read by built names"),
+        ("ImportSession.", "Studio's importer"),
+        ("IncrementalPatchBuilder.", "Studio's publishing"),
+        ("Lighting.ExtendLightRangeTo120", "unused in Roblox too: the most is always 120"),
+        ("LinkedInstanceService.", "Studio's packages"),
+        ("LiveSyncService.", "Studio's Team Create"),
+        ("NetworkClient.ConnectionAccepted", "Roblox's own scripts"),
+        ("ParticleEmitter", "read by built names (Detail, Warp)"),
+        ("RealtimeMedia.", "scripts lack the capability to make one"),
+        ("ReflectionMetadata", "Studio's Explorer"),
+        ("RenderingTest.", "Roblox's own tests"),
+        ("RuntimeContentService.", "Roblox's own scripts"),
+        ("Skin.SkinColor", "deprecated; BodyColors carries the colours"),
+        ("SoundService.CharacterSoundsUseNewApi", "the default character sounds are Sounds either way"),
+        ("StarterGui.ClipsDescendantsSupportsRotation", "always on"),
+        ("StarterGui.RtlTextSupport", "always on"),
+        ("StarterPlayer.EnableDynamicHeads", "always on"),
+        ("StarterPlayer.LoadCharacterLayeredClothing", "always on"),
+        ("Studio.", "Studio itself"),
+        ("StudioAttachment.", "Studio's windows"),
+        ("StudioService.", "Studio itself"),
+        ("TestService.", "Studio's test runner"),
+        ("TextGenerator.TopP", "text generation says that it needs Roblox"),
+        ("UserGameSettings.", "Roblox's own servers"),
+        ("VelocityMotor.Hole", "deprecated; no effect documented"),
+        ("VideoPlayer.AutoLoadInStudio", "Studio's edit mode"),
+        ("VideoPlayer.AutoPlayInStudio", "Studio's edit mode"),
+        ("Workspace.AllowThirdPartySales", "sales are never real here"),
+        ("Workspace.AvatarUnificationMode", "a rollout switch"),
+        ("Workspace.EnableSLIMAvatars", "always in full detail here"),
+        ("Workspace.ExpandedTerrain", "a rollout switch"),
+        ("Workspace.ImprovedPhysicsReplication", "a rollout switch"),
+        ("Workspace.LayeredClothingCacheOptimizations", "a rollout switch"),
+        ("Workspace.LuauTypeCheckMode", "Studio's script editor"),
+        ("Workspace.MapTVRemoteToGamepadKeycodes", "no TV remote is ever connected"),
+        ("Workspace.MeshPartHeadsAndAccessories", "always on"),
+        ("Workspace.MeshStreamingAndImprovedLods", "a rollout switch"),
+        ("Workspace.ParticlesUseDynamicWind", "a rollout switch"),
+        ("Workspace.PathfindingUseImprovedSearch", "a rollout switch"),
+        ("Workspace.RejectCharacterDeletions", "a rollout switch"),
+        ("Workspace.RenderingCacheOptimizations", "a rollout switch"),
+        ("Workspace.SandboxedInstanceMode", "script capabilities always work"),
+        ("Workspace.UseNewLuauTypeSolver", "Studio's script editor"),
+    ];
+
+    /// A property a game can set or an event it can connect that no source of
+    /// the engine names is a silent gap: it works, it is listed above, or
+    /// QUIET says why it needs no word.
+    #[test]
+    fn no_member_is_silent() {
+        let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let mut words: FxHashSet<String> = FxHashSet::default();
+        let mut dirs = vec![crates.to_path_buf()];
+        while let Some(dir) = dirs.pop() {
+            for e in std::fs::read_dir(&dir).unwrap().flatten() {
+                let (path, name) = (e.path(), e.file_name().to_string_lossy().into_owned());
+                if path.is_dir() {
+                    if !matches!(name.as_str(), "target" | "tests" | "node_modules") {
+                        dirs.push(path);
+                    }
+                } else if (name.ends_with(".rs") || name.ends_with(".luau"))
+                    && !name.contains("test") && !matches!(name.as_str(), "api_stubs.rs" | "newer_api.rs" | "no_effect.rs")
+                {
+                    let text = std::fs::read_to_string(&path).unwrap_or_default();
+                    words.extend(text.split(|c: char| !c.is_alphanumeric() && c != '_').filter(|w| w.starts_with(char::is_uppercase)).map(str::to_owned));
+                }
+            }
+        }
+        let api = roblox_editor_core::api::get().unwrap();
+        let mut silent = Vec::new();
+        for (class, c) in &api.classes {
+            if !c.creatable && !c.service && class != "DataModel" {
+                continue;
+            }
+            for (name, m) in &c.members {
+                let (list, used) = match m.kind {
+                    Kind::Property => (PROPERTIES, !m.read_only),
+                    Kind::Event => (EVENTS, true),
+                    _ => continue,
+                };
+                let full = format!("{class}.{name}");
+                if used && !m.deprecated && !m.hidden && m.security == "None" && !words.contains(name)
+                    && !listed(list, class, name) && !QUIET.iter().any(|(q, _)| full.starts_with(q))
+                {
+                    silent.push(full);
+                }
+            }
+        }
+        silent.sort();
+        assert!(silent.is_empty(), "neither working nor listed: {silent:#?}");
+    }
+
+    #[test]
+    fn what_a_place_sets_is_told_with_where() {
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        for (name, lod) in [("A", 1), ("B", 1), ("C", 0)] {
+            d.dom.insert(ws, InstanceBuilder::new("Model").with_name(name).with_property("LevelOfDetail", Variant::Enum(rbx_dom_weak::types::Enum::from_u32(lod))));
+        }
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Run));
+        of_place(&rt.lua);
+        let out: Vec<String> = rt.leave().output.into_iter().map(|(_, t)| t).collect();
+        assert_eq!(out, ["Roblox editor: set in this place but without effect here: Model.LevelOfDetail (Workspace.A and 1 more)"]);
     }
 
     #[test]

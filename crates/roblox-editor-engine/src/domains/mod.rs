@@ -687,6 +687,7 @@ pub fn write_acts(class: &str, key: &str) -> bool {
 }
 
 pub fn install(lua: &Lua) -> mlua::Result<()> {
+    crate::runtime::no_effect::forget();
     pages::install(lua)?;
     web_social::install(lua)?;
     avatar::install(lua)?;
@@ -707,9 +708,25 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     Ok(())
 }
 
+/// The server's first step of a Play names what the place sets without
+/// effect (no_effect.rs).
+fn tell_of_place(lua: &Lua) -> mlua::Result<()> {
+    struct Told;
+    if lua.app_data_ref::<Told>().is_some() {
+        return Ok(());
+    }
+    lua.set_app_data(Told);
+    let main_server = crate::runtime::world(lua).is_ok_and(|w| w.side == crate::runtime::Side::Server && w.vm.is_none());
+    if main_server {
+        crate::runtime::no_effect::of_place(lua);
+    }
+    Ok(())
+}
+
 pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
     let edit = crate::runtime::world(lua).is_ok_and(|w| w.mode == crate::runtime::RunMode::Edit);
     if !edit {
+        tell_of_place(lua)?;
         {
             let _s = roblox_editor_core::bench::scope("dstep_pages");
             pages::step(lua, dt)?;
