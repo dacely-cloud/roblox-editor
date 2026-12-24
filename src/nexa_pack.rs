@@ -10,7 +10,9 @@
 //!
 //! `kit` is the download for Roblox Studio: a ZIP with a copy of the place that
 //! refers to files, those files, and an opener that puts them where Studio
-//! finds them (`kit.rs`). Both places come out of the same pack.
+//! finds them (`kit.rs`). Without `output` only the kit is written, from an
+//! `input` that this packer wrote: the place can go out first and the kit can
+//! follow. The files must still be the ones that the place carries.
 
 mod kit;
 
@@ -47,7 +49,7 @@ struct Asset {
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct Request {
     input: PathBuf,
-    output: PathBuf,
+    output: Option<PathBuf>,
     #[serde(default)]
     assets: Vec<Asset>,
     #[serde(default = "yes")]
@@ -162,7 +164,10 @@ fn sources(assets: Vec<Asset>) -> Result<Vec<Source>, String> {
 fn execute(req: Request) -> Result<Value, String> {
     let started = Instant::now();
     place_path(&req.input)?;
-    let xml = place_path(&req.output)?;
+    let xml = req.output.as_deref().map(place_path).transpose()?;
+    if req.output.is_none() && req.kit.is_none() {
+        return Err("Name an output, a kit or both".into());
+    }
     let tier = req.texture_tier.unwrap_or(1024);
     if ![512, 1024, 2048].contains(&tier) {
         return Err("textureTier is 512, 1024 or 2048".into());
@@ -177,12 +182,21 @@ fn execute(req: Request) -> Result<Value, String> {
     let sources = sources(req.assets)?;
     let title = req.input.file_name().unwrap_or_default().to_string_lossy().into_owned();
     let mut doc = Document::from_place_bytes_owned(input, title)?;
-    let folder = req.output.parent().ok_or("output has no folder")?;
-    let spill = Spill::create(folder)?;
-    let report = pack::pack(&mut doc.dom, sources.clone(), &Options { loader: req.loader, texture_tier: tier }, Some(&spill))?;
-    let encoded = doc.encode_all(xml)?;
-    let output_bytes = write_out(&req.output, &encoded, xml, &spill, PLACE_BYTES)?;
-    drop((encoded, spill));
+    let options = Options { loader: req.loader, texture_tier: tier };
+    let mut output_bytes = None;
+    let report = if let (Some(output), Some(xml)) = (&req.output, xml) {
+        let spill = Spill::create(output.parent().ok_or("output has no folder")?)?;
+        let report = pack::pack(&mut doc.dom, sources.clone(), &options, Some(&spill))?;
+        output_bytes = Some(write_out(output, &doc.encode_all(xml)?, xml, &spill, PLACE_BYTES)?);
+        report
+    } else {
+        let carried = pack::source_hashes(&doc.dom);
+        let report = pack::pack(&mut doc.dom, sources.clone(), &options, None)?;
+        if let Some((id, _)) = pack::source_hashes(&doc.dom).iter().find(|(id, sha)| carried.get(id) != Some(sha)) {
+            return Err(format!("asset {id} is not the file that the place carries"));
+        }
+        report
+    };
     let mut kit = None;
     if let Some(path) = &req.kit {
         commit(path, |f| {
