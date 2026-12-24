@@ -9489,7 +9489,9 @@ impl Renderer {
                         continue;
                     }
                     if all_have_bounds {
-                        if let Some((blo, bhi)) = m.screen_bounds() {
+                        // (a skinned mesh by the pose it is drawn in)
+                        let posed = m.storage.then(|| self.skin.posed_half(ms.checked_sub(BUILTIN_MESHES)? as u32)).flatten();
+                        if let Some((blo, bhi)) = posed.map(|half| (-half, half)).or_else(|| m.screen_bounds()) {
                             let mid = (blo + bhi) * 0.5 * d.size;
                             let half = ((bhi - blo) * 0.5 * d.size).abs();
                             let rot = d.xf.rot;
