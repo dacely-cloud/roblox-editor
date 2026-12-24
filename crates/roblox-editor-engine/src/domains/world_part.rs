@@ -2422,7 +2422,7 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
                     w.velocity_requests.push((this, v + lin / m));
                 }
                 if ang != Vec3::ZERO && inertia.determinant().abs() > 1e-12 {
-                    roblox_editor_physics::physics::live::queue_spin(doc_id, this, inertia.inverse() * ang);
+                    roblox_editor_physics::physics::live::queue_spin(doc_id, this, inertia.inverse() * ang, true);
                 }
                 none()
             })()
@@ -3024,7 +3024,7 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
                 w.velocity_requests.push((root, v_com));
                 (id, root, at_root, v_com, root_pos)
             };
-            roblox_editor_physics::physics::live::queue_spin_set(id, root, v.0);
+            roblox_editor_physics::physics::live::queue_spin(id, root, v.0, false);
             let dv_spin = Variant::Vector3(rbx_dom_weak::types::Vector3::new(v.0.x, v.0.y, v.0.z));
             let dv_com = Variant::Vector3(rbx_dom_weak::types::Vector3::new(v_com.x, v_com.y, v_com.z));
             // (the root's body and the written part's, as for a linear write)

@@ -10137,8 +10137,7 @@ impl Game {
                             let owned = s.physics.owned();
                             let mapped = |r| s.map.c2s.get(&r).is_some_and(|sr| !owned.contains(sr)) && !s.client_sim.delegated(r);
                             writes.linear.extend(w.velocity_requests.extract_if(.., |(r, _)| mapped(*r)));
-                            writes.angular.extend(live::take_spin_sets_of(cd.id, mapped).into_iter().map(|(r, v)| (r, v, false)));
-                            writes.angular.extend(live::take_spins_of(cd.id, mapped).into_iter().map(|(r, v)| (r, v, true)));
+                            writes.angular.extend(live::take_spins_of(cd.id, mapped));
                         }
                     }
                     let (keep, take) = std::mem::take(&mut w.velocity_requests)
@@ -10168,9 +10167,7 @@ impl Game {
                     // Consume every replicated loose body's spin request now.
                     // A non-owner's impulse must not survive a later handoff.
                     let pick = |r: Ref| s.map.c2s.get(&r).is_some_and(|sr| shared(sr) && s.physics.loose_members(*sr).is_some());
-                    let sets = roblox_editor_physics::physics::live::take_spin_sets_of(cid, pick);
-                    let adds = roblox_editor_physics::physics::live::take_spins_of(cid, pick);
-                    for (r, w, add) in sets.into_iter().map(|(r, w)| (r, w, false)).chain(adds.into_iter().map(|(r, w)| (r, w, true))) {
+                    for (r, w, add) in roblox_editor_physics::physics::live::take_spins_of(cid, pick) {
                         let sr = s.map.c2s[&r];
                         if s.physics.loose_members(sr).is_some_and(|parts| parts.iter().any(owns)) {
                             s.physics.set_spin(sr, w, add);
