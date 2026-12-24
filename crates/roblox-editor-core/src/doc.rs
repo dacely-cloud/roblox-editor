@@ -3570,8 +3570,9 @@ impl Document {
         Ok(Self::decode_model_counted(bytes)?.0)
     }
 
-    /// `decode_model`, with how many joints that were.
-    fn decode_model_counted(bytes: &[u8]) -> Result<(WeakDom, usize), String> {
+    /// `decode_model`, with how many joints that were. Whoever puts the model
+    /// into a document adds them to its `surface_joints`.
+    pub fn decode_model_counted(bytes: &[u8]) -> Result<(WeakDom, usize), String> {
         let (dom, explicit) = Self::decode_marked(bytes)?;
         Ok(if explicit { (dom, 0) } else { crate::surface_joints::convert_model(dom) })
     }

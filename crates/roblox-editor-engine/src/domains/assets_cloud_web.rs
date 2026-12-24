@@ -258,10 +258,11 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                     let r=crate::runtime::ext::load_fbx(lua,id,&bytes)?;
                     return Ok((true,inst_value(lua,r)?,None));
                 }
-                let mut tmp=roblox_editor_core::doc::Document::decode_model(load::model_bytes(&bytes)).map_err(|e|rt_err(format!("Asset {id} could not be decoded: {e}")))?;
+                let (mut tmp,joined)=roblox_editor_core::doc::Document::decode_model_counted(load::model_bytes(&bytes)).map_err(|e|rt_err(format!("Asset {id} could not be decoded: {e}")))?;
                 let roots = roblox_editor_core::doc::prune_model_dom(&mut tmp, false);
                 let r=crate::runtime::ext::create_any(lua,"Model")?;
                 let mut w=world(lua)?;
+                w.dm().surface_joints+=joined;
                 for child in roots{tmp.transfer(child,&mut w.dm().dom,r);}
                 drop(w);
                 super::scene::scan_access(lua,r)?;
