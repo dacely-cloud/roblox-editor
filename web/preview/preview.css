@@ -32,20 +32,6 @@ output {
   font-size: 16px;
 }
 
-button {
-  position: absolute;
-  right: 12px;
-  bottom: 12px;
-  color: white;
-  background: #151719eb;
-  border: 1px solid #ffffff35;
-  border-radius: 16px;
-  padding: 7px 13px;
-  font: 600 13px system-ui, sans-serif;
-  cursor: pointer;
-}
-button:hover { background: #32353c; }
-
 /* Fit the actual canvas to the safe area so egui hit tests and game HUD
    coordinates use the same origin after rotation, including in fullscreen. */
 body.touch {
@@ -54,10 +40,4 @@ body.touch {
            env(safe-area-inset-bottom) env(safe-area-inset-left);
   overscroll-behavior: none;
   -webkit-touch-callout: none;
-}
-/* Leave both lower corners free for the thumbstick and jump. */
-body.touch button {
-  top: calc(env(safe-area-inset-top) + 12px);
-  right: calc(env(safe-area-inset-right) + 12px);
-  bottom: auto;
 }

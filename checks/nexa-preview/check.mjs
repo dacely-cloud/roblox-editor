@@ -234,7 +234,7 @@ async function verify(browser, host, origin, layout, size) {
   }
   async function playingFrame() {
     if (kind === 'sound') {
-      // Click the frame's Enable sound button if Chrome suspended its AudioContext.
+      // Chrome holds the sound back until the first click in the frame.
       await pause(900);
       for (const type of ['mousePressed', 'mouseReleased']) {
         await call('Input.dispatchMouseEvent', {type, x: 528, y: 370, button: 'left', clickCount: 1});
