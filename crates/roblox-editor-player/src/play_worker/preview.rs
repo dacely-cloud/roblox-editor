@@ -664,10 +664,13 @@ mod tests {
 
     /// Ragdolls at rest fall asleep, though each has a Humanoid (PlatformStanding applies
     /// nothing), and wake at once when a script, a blow or the floor moves them.
+    /// (On the simulated clock: by the wall's, a slow computer holds parts without a
+    /// Humanoid back for some frames, `Physics::set_realtime`.)
     #[test]
     fn ragdolls_at_rest_sleep_and_wake() {
         let mut game = Game::new(None);
         game.doc = Document::from_place_bytes(include_bytes!("../../../../checks/nexa-preview/ragdolls.rbxl"), "ragdolls.rbxl".into()).unwrap();
+        game.fixed_dt = Some(STEP as f32);
         game.start_play_joined();
         game.play.as_mut().unwrap().map.dedicated_simulation = true;
         let mut sim = Simulation::new(game);
@@ -690,9 +693,18 @@ mod tests {
                 end
                 return n
             end"#), None);
-        step(&mut sim, 300);
+        // (How a limb came to lie decides how long it creeps on, some for ten seconds.)
+        let rest = "for i = 0, 9 do assert(_G.moving(i) == 0, `rig {i}: {_G.moving(i)} parts awake`) end";
+        let mut awake = None;
+        for _ in 0..20 {
+            step(&mut sim, 60);
+            awake = sim.game.run_luau(Side::Server, rest);
+            if awake.is_none() {
+                break;
+            }
+        }
+        assert_eq!(awake, None);
         assert_eq!(sim.game.run_luau(Side::Server, r#"
-            for i = 0, 9 do assert(_G.moving(i) == 0, `rig {i}: {_G.moving(i)} parts awake`) end
             workspace.Rag1.UpperTorso:ApplyImpulse(Vector3.yAxis * 200)
             workspace.Rag2.LeftHand:ApplyImpulse(Vector3.yAxis * 20)
             workspace.Rag3.Humanoid.PlatformStand = false
