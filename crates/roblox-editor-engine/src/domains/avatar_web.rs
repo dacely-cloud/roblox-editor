@@ -121,7 +121,16 @@ pub fn poll(id: u64) -> Option<Reply> {
 
 type Bytes = Result<Vec<u8>, String>;
 
-static ASSETS: std::sync::LazyLock<Mutex<(u64, HashMap<u64, Option<Bytes>>)>> =
+/// A model on its way.
+enum Load {
+    #[cfg(not(target_arch = "wasm32"))]
+    Running,
+    /// The preview's host was asked for this asset.
+    Host(u64),
+    Done(Bytes),
+}
+
+static ASSETS: std::sync::LazyLock<Mutex<(u64, HashMap<u64, Load>)>> =
     std::sync::LazyLock::new(|| Mutex::new((1, HashMap::new())));
 
 /// Fetches an asset's bytes the way Studio's avatar loader does: the
@@ -130,7 +139,10 @@ static ASSETS: std::sync::LazyLock<Mutex<(u64, HashMap<u64, Option<Bytes>>)>> =
 /// `avatar_meshpart_head` for heads, which turns a DynamicHead into its
 /// MeshPart head), then the content URL it answers with. Disk-cached per
 /// (id, format). Poll with [`poll_asset`].
-pub fn start_asset(id: u64, format: Option<String>) -> u64 {
+///
+/// A Nexa preview downloads nothing: its host delivers the file after a miss,
+/// a head already in its MeshPart form. `wait` keeps the job open until then.
+pub fn start_asset(id: u64, format: Option<String>, wait: bool) -> u64 {
     let job = {
         let mut g = ASSETS.lock().unwrap_or_else(|e| e.into_inner());
         let j = g.0;
@@ -140,9 +152,13 @@ pub fn start_asset(id: u64, format: Option<String>) -> u64 {
         // The caller decodes it as a model and requires a BasePart named Head.
         if roblox_editor_core::offline::enabled() && format.as_deref() == Some("avatar_meshpart_head") {
             if let Some(bytes) = roblox_editor_core::studio_vfs::read_rbx_asset(id) {
-                g.1.insert(j, Some(Ok((*bytes).clone())));
+                g.1.insert(j, Load::Done(Ok((*bytes).clone())));
                 return j;
             }
+        }
+        if wait && host_may_answer(id) {
+            g.1.insert(j, Load::Host(id));
+            return j;
         }
         #[cfg(target_arch = "wasm32")]
         {
@@ -151,16 +167,16 @@ pub fn start_asset(id: u64, format: Option<String>) -> u64 {
             } else {
                 Err(http_error(401))
             };
-            g.1.insert(j, Some(r));
+            g.1.insert(j, Load::Done(r));
             return j;
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
             if let Some(cached) = prefetch::cached_asset(id, format.as_deref()) {
-                g.1.insert(j, Some(Ok((*cached).clone())));
+                g.1.insert(j, Load::Done(Ok((*cached).clone())));
                 return j;
             }
-            g.1.insert(j, None);
+            g.1.insert(j, Load::Running);
             j
         }
     };
@@ -207,18 +223,52 @@ pub fn start_asset(id: u64, format: Option<String>) -> u64 {
             })(),
         };
         if let Ok(mut g) = ASSETS.lock() {
-            g.1.insert(job, Some(r));
+            g.1.insert(job, Load::Done(r));
         }
     });
     job
     }
 }
 
+/// Whether the host can still deliver a model that is not here.
+fn host_may_answer(id: u64) -> bool {
+    use roblox_editor_core::{assets::preview_delivery, studio_vfs};
+    preview_delivery::enabled()
+        && studio_vfs::read_rbx_asset(id).is_none()
+        && studio_vfs::preview_wait(id).is_some()
+        && !preview_delivery::refused(id)
+}
+
+/// Whether a script has waited long enough for this job's file, which may still come.
+pub fn overdue(job: u64) -> bool {
+    let g = ASSETS.lock().unwrap_or_else(|e| e.into_inner());
+    match g.1.get(&job) {
+        Some(Load::Host(id)) => {
+            !roblox_editor_core::assets::preview_delivery::waiting(&format!("rbxassetid://{id}"), false)
+        }
+        _ => false,
+    }
+}
+
 pub fn poll_asset(job: u64) -> Option<Bytes> {
     let mut g = ASSETS.lock().unwrap_or_else(|e| e.into_inner());
     match g.1.get(&job) {
-        Some(Some(_)) => g.1.remove(&job).flatten(),
-        Some(None) => None,
+        #[cfg(not(target_arch = "wasm32"))]
+        Some(Load::Running) => None,
+        Some(&Load::Host(id)) => {
+            if host_may_answer(id) {
+                return None;
+            }
+            g.1.remove(&job);
+            Some(match roblox_editor_core::studio_vfs::read_rbx_asset(id) {
+                Some(bytes) => Ok((*bytes).clone()),
+                None => Err("Roblox does not hand out this file".into()),
+            })
+        }
+        Some(Load::Done(_)) => match g.1.remove(&job) {
+            Some(Load::Done(r)) => Some(r),
+            _ => None,
+        },
         None => Some(Err("request not found".into())),
     }
 }

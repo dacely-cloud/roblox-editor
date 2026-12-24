@@ -1,0 +1,1 @@
+<roblox version="4"><Item class="Accessory" referent="A"><Properties><string name="Name">Hat</string></Properties><Item class="Part" referent="B"><Properties><string name="Name">Handle</string></Properties><Item class="Weld" referent="C"><Properties><string name="Name">Hold</string><Ref name="Part0">B</Ref><Ref name="Part1">D</Ref></Properties></Item></Item></Item></roblox>

@@ -30,6 +30,11 @@ pub fn enable() {
     }
 }
 
+/// Whether the host of this preview delivers files after a miss.
+pub fn enabled() -> bool {
+    ENABLED.load(Ordering::Acquire)
+}
+
 fn apply(id: u64, action: impl FnOnce(&mut Request)) -> bool {
     let mut requests = REQUESTS.lock().unwrap_or_else(|e| e.into_inner());
     if studio_vfs::preview_wait(id).is_none() {

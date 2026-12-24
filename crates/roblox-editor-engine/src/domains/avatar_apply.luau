@@ -14,37 +14,70 @@
 -- on: R15 swaps the rig's MeshParts, R6 its CharacterMeshes and head mesh.
 -- See checks/parity/avatar.md.
 
-local server_made, fire, load_start, load_poll, wrap_deform, wrap_bind, set_spawn_effect_played, spawn_effects_enabled, SPAWN_EFFECT_LIFETIME_S, SPAWN_EFFECT_DESTROY_DELAY_S, wrap_prepare, wrap_cage, wrap_target, delivers_late, scales_done = ...
+local server_made, fire, load_start, load_poll, wrap_deform, wrap_bind, set_spawn_effect_played, spawn_effects_enabled, SPAWN_EFFECT_LIFETIME_S, SPAWN_EFFECT_DESTROY_DELAY_S, wrap_prepare, wrap_cage, wrap_target, delivers_late, scales_done, host_delivers = ...
 local M = __rs_lua_methods
 
 local applied = setmetatable({}, { __mode = "k" }) -- AccessoryDescription / MakeupDescription → instance
 local loaded = {} -- asset id → Model (a template, cloned per use)
 
 -- Downloads yield (the worker fetches, this polls each frame), as Studio's
--- ApplyDescription yields while it loads the character's assets.
-local function fetch(id, format)
-	local job = load_start(id, format)
+-- ApplyDescription yields while it loads the character's assets. `now`: what
+-- a Nexa preview's host has not delivered yet counts as missing.
+local function fetch(id, format, now)
+	local job = load_start(id, format, not now)
 	while true do
 		local m, err = load_poll(job)
 		if m then
 			return m
 		elseif m == nil then
 			return nil, err
+		elseif err then
+			return nil, "the file has not come"
 		end
 		task.wait()
 	end
 end
 __rs_avatar_load = fetch
 
+local coming = {} -- asset id → its download, asked of a Nexa preview's host
+local overdue = {} -- the ones that no script waits for any longer
+
+-- Whether a model is still on its way from a Nexa preview's host. The
+-- character is dressed with what is here, and the rest joins it (`join`).
+local function awaited(id, format)
+	if not host_delivers() or id == nil or id <= 0 then
+		return false
+	end
+	local key = tostring(id) .. "|" .. (format or "")
+	if loaded[key] ~= nil then
+		return false
+	end
+	coming[key] = coming[key] or load_start(id, format, true)
+	local m, err = load_poll(coming[key])
+	if m == false then
+		if err and not overdue[key] then
+			overdue[key] = true
+			warn(string.format("Humanoid::ApplyDescription() asset %d has not come yet", id))
+		end
+		return true
+	end
+	coming[key], overdue[key] = nil, nil
+	loaded[key] = m or false
+	if not m then
+		warn(string.format("Humanoid::ApplyDescription() could not load asset %d: %s", id, tostring(err)))
+	end
+	return false
+end
+
 -- `quiet` when the caller shows the asset without its model.
 local function load(id, format, quiet)
-	if id == nil or id <= 0 then
+	if id == nil or id <= 0 or (not quiet and awaited(id, format)) then
 		return nil
 	end
 	local key = tostring(id) .. "|" .. (format or "")
 	local m = loaded[key]
 	if m == nil then
-		local r, err = fetch(id, format)
+		local r, err = fetch(id, format, quiet)
 		m = r or false
 		loaded[key] = m
 		if not r and not quiet then
@@ -381,6 +414,13 @@ local function apply_body_parts_r6(char, d, base, reset)
 				if prop == "Head" then
 					local head = char:FindFirstChild("Head")
 					local sm = m:FindFirstChildOfClass("SpecialMesh")
+					local part = m:FindFirstChildOfClass("MeshPart")
+					if sm == nil and part then
+						-- A Nexa preview's host delivers every head as a MeshPart.
+						sm = Instance.new("SpecialMesh")
+						sm.MeshId = part.MeshId
+						sm.TextureId = part.TextureID
+					end
 					if head and sm then
 						for _, c in head:GetChildren() do
 							if c:IsA("DataModelMesh") then
@@ -414,7 +454,8 @@ local function apply_body_parts_r6(char, d, base, reset)
 	end
 end
 
-local function apply_body_parts(h, d, base, reset, fresh)
+-- `joins`: a part that comes after the colours were put on takes them over.
+local function apply_body_parts(h, d, base, reset, fresh, joins)
 	if h.RigType ~= Enum.HumanoidRigType.R15 then
 		apply_body_parts_r6(h.Parent, d, base, reset)
 		return
@@ -430,6 +471,10 @@ local function apply_body_parts(h, d, base, reset, fresh)
 					local src = folder:FindFirstChild(name, true)
 					if src and src:IsA("BasePart") then
 						src.Parent = nil
+						local worn = joins and h.Parent:FindFirstChild(name)
+						if worn and worn:IsA("BasePart") then
+							src.Color = worn.Color
+						end
 						local ok, done = pcall(function()
 							return h:ReplaceBodyPartR15(Enum.BodyPartR15[name], src)
 						end)
@@ -607,46 +652,9 @@ local function key(a)
 	return tostring(a.AssetId) .. (a.IsLayered and "L" or "R")
 end
 
-local function apply(self, d, reset, name)
-	if d == nil then
-		error("Humanoid::ApplyDescription() got nil humanoidDescription", 0)
-	end
-	if typeof(d) ~= "Instance" or not d:IsA("HumanoidDescription") then
-		error("Unable to cast value to Object", 0)
-	end
-	-- A client applies descriptions to Humanoids it made; one the server
-	-- made is the server's (Studio's Humanoid::setupApplyDescription; its
-	-- message under FFlagHumanoidApplyDescriptionErrorMessage, which the
-	-- player ships off).
-	local refused = server_made(self)
-	if refused then
-		error(refused, 0)
-	end
-	local ok, desc = pcall(function()
-		return d:Clone()
-	end)
-	if not ok or desc == nil then
-		error("Humanoid:ApplyDescription: HumanoidDescription could not be cloned. Is Archivable set to false?", 0)
-	end
-	local char = self.Parent
-	if char == nil or char:FindFirstChild("HumanoidRootPart") == nil then
-		error("Humanoid::ApplyDescription() Humanoid has no HumanoidRootPart", 0)
-	end
-	-- Same asset twice is refused, as Studio does.
-	local seen = {}
-	for _, a in desc:GetAccessories(true) do
-		if seen[a.AssetId] then
-			error("Humanoid::ApplyDescription() HumanoidDescription has the same asset used more than once: " .. a.AssetId, 0)
-		end
-		seen[a.AssetId] = true
-	end
-	local prev = self:FindFirstChildOfClass("HumanoidDescription")
-	local base = prev or Instance.new("HumanoidDescription")
-
-	local fresh = {}
-	apply_body_parts(self, desc, base, reset, fresh)
+-- Accessories welded to a part that was swapped out attach again.
+local function attach_again(char, fresh)
 	if next(fresh) then
-		-- Accessories welded to a part that was swapped out attach again.
 		for _, acc in char:GetChildren() do
 			local handle = acc:IsA("Accoutrement") and acc:FindFirstChild("Handle")
 			local w = handle and handle:FindFirstChild("AccessoryWeld")
@@ -656,24 +664,10 @@ local function apply(self, d, reset, name)
 			end
 		end
 	end
-	apply_colors(char, desc)
-	apply_scales(char, self, desc, fresh)
-	local outfit = {}
-	for _, c in CLOTHES do
-		if set_clothing(char, c[1], c[2], c[3], c[4], desc[c[1]], base[c[1]], reset) and OUTFIT_PARTS[c[2]] then
-			for _, n in OUTFIT_PARTS[c[2]] do
-				outfit[n] = true
-			end
-		end
-	end
-	for _, p in char:GetChildren() do
-		if outfit[p.Name] and p:IsA("BasePart") then
-			outfit[p.Name] = nil
-			fire(p, "OutfitChanged")
-		end
-	end
-	set_face(char, desc.Face, base.Face, reset, fresh)
+end
 
+-- `made` gets the accessory of each asset id. `only`: the asset ids to add.
+local function wear(char, desc, base, reset, made, only)
 	-- Accessories: drop the ones the old description had (all of them on a
 	-- reset) that the new one doesn't, add the new ones.
 	local want = {}
@@ -696,9 +690,11 @@ local function apply(self, d, reset, name)
 			end
 		end
 	end
-	local made = {}
 	for k, a in want do
 		local acc = present[k]
+		if acc == nil and only and not only[a.AssetId] then
+			continue
+		end
 		if acc == nil then
 			local m = load(a.AssetId)
 			acc = first(m, "Accoutrement")
@@ -749,7 +745,9 @@ local function apply(self, d, reset, name)
 		end
 		made[a.AssetId] = acc
 	end
+end
 
+local function animate(char, desc, base, reset)
 	-- Animations: the Animate script's StringValue / Animation ids.
 	local animate = char:FindFirstChild("Animate")
 	if animate then
@@ -783,6 +781,167 @@ local function apply(self, d, reset, name)
 			end
 		end
 	end
+end
+
+local ANIMATIONS = { "RunAnimation", "WalkAnimation", "JumpAnimation", "FallAnimation", "IdleAnimation", "ClimbAnimation", "SwimAnimation", "MoodAnimation" }
+local dressing = setmetatable({}, { __mode = "k" }) -- Humanoid → the description it is being dressed in
+
+-- Puts what a Nexa preview's host delivers later on the character as it
+-- comes. A file that never comes leaves the rest on. `bare`: nothing of the
+-- description's models is on yet. `state` tells ApplyDescription when to go on.
+local function join(h, desc, made, bare, state)
+	local r15 = h.RigType == Enum.HumanoidRigType.R15
+	local waiting = {}
+	local function want(id, format)
+		-- (one still open from the description before this was not put on, even
+		-- when it is here by now)
+		local open = coming[tostring(id) .. "|" .. (format or "")] ~= nil
+		if awaited(id, format) or open or (bare and id > 0) then
+			table.insert(waiting, { id, format })
+		end
+	end
+	for _, b in BODY do
+		want(body_part_id(desc, b[1]), r15 and b[1] == "Head" and "avatar_meshpart_head" or nil)
+	end
+	for _, a in desc:GetAccessories(true) do
+		want(a.AssetId)
+	end
+	for _, prop in ANIMATIONS do
+		want(desc[prop])
+	end
+	while #waiting > 0 do
+		if not bare then
+			task.wait()
+		end
+		bare = false
+		local char = h.Parent
+		if char == nil or dressing[h] ~= desc then
+			return
+		end
+		local rest, here = {}, {}
+		for _, w in waiting do
+			if awaited(w[1], w[2]) then
+				table.insert(rest, w)
+			else
+				here[w[1]] = true
+			end
+		end
+		waiting = rest
+		if next(here) then
+			-- What came now is all that differs from what is on already.
+			local base = desc:Clone()
+			for _, b in BODY do
+				if here[body_part_id(desc, b[1])] then
+					base[b[1]] = 0
+					for _, c in base:GetChildren() do
+						if c:IsA("BodyPartDescription") and c.BodyPart == Enum.BodyPart[b[1]] then
+							c.AssetId = 0
+						end
+					end
+				end
+			end
+			for _, prop in ANIMATIONS do
+				if here[desc[prop]] then
+					base[prop] = 0
+				end
+			end
+			local fresh = {}
+			apply_body_parts(h, desc, base, false, fresh, true)
+			if next(fresh) then
+				attach_again(char, fresh)
+				apply_scales(char, h, desc, fresh)
+				set_face(char, desc.Face, desc.Face, false, fresh)
+			end
+			wear(char, desc, base, false, made, here)
+			animate(char, desc, base, false)
+		end
+		state.late = true
+		for _, w in waiting do
+			if not overdue[tostring(w[1]) .. "|" .. (w[2] or "")] then
+				state.late = false
+			end
+		end
+	end
+	state.late = true
+end
+-- For a character made from a description (players_chat.luau).
+__rs_avatar_join = function(h)
+	local desc = host_delivers() and h:FindFirstChildOfClass("HumanoidDescription")
+	if desc then
+		dressing[h] = desc
+		task.spawn(join, h, desc, {}, true, {})
+	end
+end
+
+local function apply(self, d, reset, name)
+	if d == nil then
+		error("Humanoid::ApplyDescription() got nil humanoidDescription", 0)
+	end
+	if typeof(d) ~= "Instance" or not d:IsA("HumanoidDescription") then
+		error("Unable to cast value to Object", 0)
+	end
+	-- A client applies descriptions to Humanoids it made; one the server
+	-- made is the server's (Studio's Humanoid::setupApplyDescription; its
+	-- message under FFlagHumanoidApplyDescriptionErrorMessage, which the
+	-- player ships off).
+	local refused = server_made(self)
+	if refused then
+		error(refused, 0)
+	end
+	local ok, desc = pcall(function()
+		return d:Clone()
+	end)
+	if not ok or desc == nil then
+		error("Humanoid:ApplyDescription: HumanoidDescription could not be cloned. Is Archivable set to false?", 0)
+	end
+	local char = self.Parent
+	if char == nil or char:FindFirstChild("HumanoidRootPart") == nil then
+		error("Humanoid::ApplyDescription() Humanoid has no HumanoidRootPart", 0)
+	end
+	-- Same asset twice is refused, as Studio does.
+	local seen = {}
+	for _, a in desc:GetAccessories(true) do
+		if seen[a.AssetId] then
+			error("Humanoid::ApplyDescription() HumanoidDescription has the same asset used more than once: " .. a.AssetId, 0)
+		end
+		seen[a.AssetId] = true
+	end
+	dressing[self] = desc
+	if host_delivers() then
+		-- What did not come before may be here now.
+		for key, m in loaded do
+			if m == false then
+				loaded[key] = nil
+			end
+		end
+	end
+	local prev = self:FindFirstChildOfClass("HumanoidDescription")
+	local base = prev or Instance.new("HumanoidDescription")
+
+	local fresh = {}
+	apply_body_parts(self, desc, base, reset, fresh)
+	attach_again(char, fresh)
+	apply_colors(char, desc)
+	apply_scales(char, self, desc, fresh)
+	local outfit = {}
+	for _, c in CLOTHES do
+		if set_clothing(char, c[1], c[2], c[3], c[4], desc[c[1]], base[c[1]], reset) and OUTFIT_PARTS[c[2]] then
+			for _, n in OUTFIT_PARTS[c[2]] do
+				outfit[n] = true
+			end
+		end
+	end
+	for _, p in char:GetChildren() do
+		if outfit[p.Name] and p:IsA("BasePart") then
+			outfit[p.Name] = nil
+			fire(p, "OutfitChanged")
+		end
+	end
+	set_face(char, desc.Face, base.Face, reset, fresh)
+
+	local made = {}
+	wear(char, desc, base, reset, made)
+	animate(char, desc, base, reset)
 
 	-- Spawn effects (AvatarEffectDescription children):
 	-- validated and attached to HumanoidRootPart with RBX_spawnEffect = true and Enabled = false.
@@ -885,6 +1044,17 @@ local function apply(self, d, reset, name)
 	end
 	desc.Name = "HumanoidDescription"
 	desc.Parent = self
+	if host_delivers() then
+		-- It returns with everything on, or once the rest is overdue.
+		local state = { late = false }
+		task.spawn(join, self, desc, made, false, state)
+		while not state.late and dressing[self] == desc and self.Parent do
+			task.wait()
+		end
+		if dressing[self] ~= desc then
+			return
+		end
+	end
 	for _, c in desc:GetChildren() do
 		if c:IsA("AccessoryDescription") then
 			applied[c] = made[c.AssetId]

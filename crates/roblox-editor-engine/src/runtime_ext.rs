@@ -6431,7 +6431,8 @@ fn dress_body_from_description(lua: &Lua, model: Ref, desc: Ref, fit: &crate::av
             .collect();
         (ids, d.find_named(model, "UpperTorso").is_some())
     };
-    if ids.is_empty() {
+    // (what a preview's host delivers joins the character: avatar_apply.luau, `join`)
+    if ids.is_empty() || roblox_editor_core::assets::preview_delivery::enabled() {
         return Ok(());
     }
     let packages: Vec<Vec<u8>> = crate::runtime::outside_budget(lua, || {
@@ -6487,8 +6488,9 @@ pub fn dress_from_description(lua: &Lua, model: Ref, desc: Ref) -> mlua::Result<
     ];
     let r15 = world(lua)?.d().find_named(model, "UpperTorso").is_some();
     let list = crate::runtime::domains::avatar::desc::accessories(lua, desc)?;
+    let joins = roblox_editor_core::assets::preview_delivery::enabled();
     for a in list {
-        if a.asset_id <= 0 {
+        if a.asset_id <= 0 || joins {
             continue;
         }
         // Studio's loader asks for the MeshPart form of the accessory (R15).
