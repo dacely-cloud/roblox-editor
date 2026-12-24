@@ -83,6 +83,25 @@ test('a mouse lock that the browser grants too late ends at once, and a wanted o
   assert.equal(document.pointerLockElement, canvas);
   window.__rswSetPointerLock(false);
   assert.equal(document.pointerLockElement, null);
+  // The right button's own lock: granted after the button came up, while the
+  // engine has not heard of that yet, it ends. One that lasts does not.
+  const buttons = held => { for (const act of heard.get(held ? 'pointerdown' : 'pointerup')) act({buttons: held ? 2 : 0}); };
+  for (const [byButton, letGo, kept] of [[true, true, null], [true, false, canvas], [false, true, canvas]]) {
+    buttons(true);
+    window.__rswSetPointerLock(true, byButton);
+    if (letGo) buttons(false);
+    await grantAll();
+    assert.equal(document.pointerLockElement, kept);
+    // It turned out to last: asked again without a click.
+    window.__rswSetPointerLock(true, false);
+    await grantAll();
+    assert.equal(document.pointerLockElement, canvas);
+    window.__rswSetPointerLock(false, false);
+    buttons(false);
+  }
+  // Asked for only once the button is up again: the browser is not troubled.
+  window.__rswSetPointerLock(true, true);
+  assert.equal(grants.length, 0);
 });
 
 test('messages need the matching parent window, origin and channel together', () => {

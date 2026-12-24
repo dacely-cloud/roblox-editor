@@ -243,9 +243,10 @@ pub struct LookGrab {
     moving: u32,
 }
 
+/// The lock the page was last asked for: none, one that lasts, or one held by
+/// the right button.
 #[cfg(target_arch = "wasm32")]
-static WEB_POINTER_LOCK_WANT: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+static WEB_POINTER_LOCK_WANT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 /// Which viewport owns HTML5 Pointer Lock on web: `0` for the main viewport
 /// (or unlocked), or `win.client_id` for a `PlayClient` tab/window. Prevents
 /// an unfocused client tab from cancelling the focused client's active lock.
@@ -254,20 +255,20 @@ static WEB_POINTER_LOCK_OWNER: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
 #[cfg(target_arch = "wasm32")]
-fn web_set_pointer_lock(owner: u64, on: bool) {
+fn web_set_pointer_lock(owner: u64, on: bool, held: bool) {
     use std::sync::atomic::Ordering::Relaxed;
     if on {
         WEB_POINTER_LOCK_OWNER.store(owner, Relaxed);
-        let prev = WEB_POINTER_LOCK_WANT.swap(true, Relaxed);
-        if !prev {
-            roblox_editor_core::studio_vfs::set_pointer_lock(true);
+        let want = 1 + u8::from(held);
+        if WEB_POINTER_LOCK_WANT.swap(want, Relaxed) != want {
+            roblox_editor_core::studio_vfs::set_pointer_lock(true, held);
         }
     } else {
         let cur = WEB_POINTER_LOCK_OWNER.load(Relaxed);
         if cur == owner || cur == 0 {
             WEB_POINTER_LOCK_OWNER.store(0, Relaxed);
-            if WEB_POINTER_LOCK_WANT.swap(false, Relaxed) {
-                roblox_editor_core::studio_vfs::set_pointer_lock(false);
+            if WEB_POINTER_LOCK_WANT.swap(0, Relaxed) != 0 {
+                roblox_editor_core::studio_vfs::set_pointer_lock(false, false);
             }
         }
     }
@@ -277,8 +278,8 @@ fn web_set_pointer_lock(owner: u64, on: bool) {
 pub(crate) fn web_release_any_pointer_lock() {
     use std::sync::atomic::Ordering::Relaxed;
     WEB_POINTER_LOCK_OWNER.store(0, Relaxed);
-    WEB_POINTER_LOCK_WANT.store(false, Relaxed);
-    roblox_editor_core::studio_vfs::set_pointer_lock(false);
+    WEB_POINTER_LOCK_WANT.store(0, Relaxed);
+    roblox_editor_core::studio_vfs::set_pointer_lock(false, false);
     roblox_editor_core::studio_vfs::set_cursor_visible(true);
 }
 
@@ -363,11 +364,13 @@ impl Game {
             let _ = ctx;
             match cmd {
                 egui::ViewportCommand::CursorGrab(egui::viewport::CursorGrab::None) => {
-                    web_set_pointer_lock(0, false);
+                    web_set_pointer_lock(0, false, false);
                 }
+                // (`update_game_mouse` asks for the game's own, and says for how long)
+                egui::ViewportCommand::CursorGrab(_) if label == "game-grab" => {}
                 egui::ViewportCommand::CursorGrab(_) => {
                     let want = roblox_editor_core::roblox_editor_settings::pointer_lock();
-                    web_set_pointer_lock(0, want);
+                    web_set_pointer_lock(0, want, false);
                 }
                 egui::ViewportCommand::CursorVisible(vis) => {
                     roblox_editor_engine::mouse_lock::set_cursor_visible(vis);
@@ -654,7 +657,7 @@ impl Game {
         #[cfg(target_arch = "wasm32")]
         {
             let want_lock = grabbed && roblox_editor_core::roblox_editor_settings::pointer_lock();
-            web_set_pointer_lock(0, want_lock);
+            web_set_pointer_lock(0, want_lock, behavior == 2 && rmb_down);
         }
         let mut fallback = false;
         if let Some(g) = self.game_grab.as_mut() {
@@ -6298,7 +6301,7 @@ impl Game {
                     #[cfg(target_arch = "wasm32")]
                     {
                         let _ = g;
-                        web_set_pointer_lock(win.client_id, false);
+                        web_set_pointer_lock(win.client_id, false, false);
                     }
                 }
                 if std::mem::take(&mut win.cursor_hidden) {
@@ -6345,7 +6348,7 @@ impl Game {
                         #[cfg(target_arch = "wasm32")]
                         {
                             let _ = g;
-                            web_set_pointer_lock(win.client_id, false);
+                            web_set_pointer_lock(win.client_id, false, false);
                         }
                     }
                 }
@@ -6353,7 +6356,7 @@ impl Game {
                 #[cfg(target_arch = "wasm32")]
                 {
                     let want_lock = grabbed && roblox_editor_core::roblox_editor_settings::pointer_lock();
-                    web_set_pointer_lock(win.client_id, want_lock);
+                    web_set_pointer_lock(win.client_id, want_lock, false);
                 }
                 let mut fallback = false;
                 if let Some(g) = win.game_grab.as_mut() {
