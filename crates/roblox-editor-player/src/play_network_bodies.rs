@@ -335,6 +335,15 @@ pub(super) struct Grant {
     joints: Vec<JointSpec>,
 }
 
+impl Grant {
+    /// The bodies it gives to the guest. (It has their speed and not their
+    /// place: that is where the guest's copy has them.)
+    pub(super) fn given(&self) -> impl Iterator<Item = Ref> + '_ {
+        let bodies = std::iter::once(self.id).chain(self.extra_bodies.iter().map(|b| b.id));
+        bodies.filter(|_| self.motion.is_some())
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 struct BodySample {
     id: Ref,

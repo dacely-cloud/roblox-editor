@@ -11,6 +11,8 @@ use serde::{Deserialize, Serialize};
 #[path = "play_wire_motion.rs"]
 mod motion;
 pub(super) use motion::{decode_update, encode_update};
+#[cfg(test)]
+pub(super) use motion::tests::update as bare_update;
 
 #[derive(Serialize, Deserialize)]
 pub(super) enum CallKind {

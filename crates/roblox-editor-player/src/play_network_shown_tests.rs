@@ -1,6 +1,7 @@
 //! What one player sees of another over a slow, uneven line: a host and two
 //! guests, each with its own game, over the QUIC link.
 use super::super::*;
+use super::Change;
 use crate::play::Side;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -145,6 +146,102 @@ fn another_player_moved_elsewhere_is_there_at_once() {
              assert(jumps == 1, 'got there in ' .. jumps .. ' steps ' .. table.concat(said, ', '))",
         );
     }
+}
+
+/// A crate with a lid slides on the host, and the looking guest shows it on
+/// its way.
+fn sliding() -> Three {
+    let mut p = Three::new();
+    let make = "local function part(name, x) local b = Instance.new('Part') b.Name, b.Size, b.Position = name, Vector3.new(4, 4, 4), Vector3.new(x, 2, 60)
+             b.CustomPhysicalProperties = PhysicalProperties.new(1, 0, 0) b.Parent = workspace return b end
+         local crate, lid, post = part('Crate', 0), part('Lid', 4), part('Post', 60) post.Anchored = true
+         crate:SetNetworkOwner(nil)
+         local w = Instance.new('WeldConstraint') w.Name, w.Part0, w.Part1, w.Parent = 'Hinge', crate, lid, crate
+         crate:SetNetworkOwner(nil)
+         crate.AssemblyLinearVelocity = Vector3.new(40, 0, 0)";
+    assert_eq!(p.server.run_luau(Side::Server, make), None);
+    p.run(30);
+    p
+}
+
+/// Runs `code` on the host while the crate slides there, and compares a second
+/// later where the host and the looking guest have its parts.
+#[track_caller]
+fn left_behind(code: &str) {
+    let mut p = sliding();
+    let code = format!("local crate, lid, post = workspace.Crate, workspace.Lid, workspace.Post assert(crate.Position.X > 8, 'slides') {code}");
+    assert_eq!(p.server.run_luau(Side::Server, &code), None);
+    p.run(60);
+    for name in ["Crate", "Lid"] {
+        let place = |game: &Game| {
+            let doc = &game.doc;
+            let id = doc.dom.descendants().find(|i| i.name == name).unwrap().referent();
+            roblox_editor_render::scene::xform_of(doc, id).unwrap().pos
+        };
+        let (host, seen) = (place(&p.server), place(&p.guests[1].1));
+        assert!((host - seen).length() < 0.01, "{name} is at {host} and seen at {seen}");
+    }
+}
+
+/// What is shown on the way to its newest place gets there also when its
+/// assembly ends on the way: the host tells a body at rest nothing more.
+#[test]
+fn a_sliding_body_that_is_made_fast_is_seen_where_it_stopped() {
+    left_behind("local w = Instance.new('WeldConstraint') w.Part0, w.Part1, w.Parent = post, crate, post");
+}
+
+#[test]
+fn a_part_that_comes_off_and_stops_is_seen_where_it_stopped() {
+    left_behind("crate.Hinge:Destroy() lid.Anchored = true crate.Anchored = true");
+}
+
+#[test]
+fn a_sliding_body_that_is_anchored_is_seen_where_it_stopped() {
+    left_behind("crate.Anchored = true");
+}
+
+/// What the guest shows of the crate after `change`, which gets the guest's
+/// receiver, the crate and the newest place that the guest knows.
+#[track_caller]
+fn shown_after(change: impl FnOnce(&mut super::Shown, &PlaySession, &Document, Ref, Xform) -> Xform) {
+    let mut p = sliding();
+    let (guest, game, _) = &mut p.guests[1];
+    let s = game.play.as_ref().unwrap();
+    // (Between two pictures the game holds the player's own document.)
+    let mirror = s.other_doc.as_ref().unwrap();
+    let id = mirror.dom.descendants().find(|i| i.name == "Crate").unwrap().referent();
+    let crate_ = &guest.shown.assemblies[&super::assembly_root(mirror, id)];
+    assert!((crate_.newest.pos - crate_.at.pos).length() > 0.5, "is on its way");
+    let (root, newest) = (crate_.root, crate_.newest);
+    let wanted = change(&mut guest.shown, s, mirror, root, newest);
+    let moves = guest.shown.show(s, mirror);
+    let at = moves.iter().find_map(|c| match c {
+        Change::Moved(r, cf) if *r == root => Some(Xform::from_cframe(cf).pos),
+        _ => None,
+    });
+    assert!(at.is_some_and(|at| (at - wanted.pos).length() < 1e-3), "{at:?}, not {}", wanted.pos);
+}
+
+/// A grant has no place in it: the guest starts from where its copy is.
+#[test]
+fn a_body_that_the_guest_gets_starts_at_its_newest_place() {
+    shown_after(|shown, _, mirror, root, newest| {
+        shown.hand_over(mirror, std::iter::once(root));
+        newest
+    });
+}
+
+/// After a resync no older place is written over the one it brought.
+#[test]
+fn a_refreshed_body_is_where_the_refresh_has_it() {
+    shown_after(|shown, s, mirror, root, newest| {
+        let place = Xform { pos: newest.pos + Vec3::Z * 9.0, ..newest };
+        let props = vec![("CFrame".to_string(), Variant::CFrame(place.to_cframe()))];
+        let mut update = super::super::wire::bare_update(vec![Change::Refresh(root, "Crate".into(), props)], None);
+        shown.arrived(s, mirror, &mut update, &Default::default());
+        assert_eq!(update.changes.len(), 1);
+        place
+    });
 }
 
 fn body() -> super::Assembly {

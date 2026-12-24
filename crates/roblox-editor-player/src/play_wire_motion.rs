@@ -229,10 +229,10 @@ pub(in super::super) fn decode_update(data: &[u8]) -> Result<Update, String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(in super::super) mod tests {
     use super::*;
 
-    fn update(changes: Vec<Change>, simulation: Option<Box<simulation::Frame>>) -> Update {
+    pub(in super::super::super) fn update(changes: Vec<Change>, simulation: Option<Box<simulation::Frame>>) -> Update {
         Update {
             simulation,
             lifecycle: vec![],

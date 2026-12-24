@@ -739,6 +739,7 @@ impl Guest {
         if let Some(g) = game.play.as_mut().and_then(|s| s.guest.as_mut()) {
             frame.character.into_iter().for_each(|grant| g.receive(grant));
         }
+        self.shown.hand_over(&game.doc, frame.bodies.iter().flat_map(bodies::Grant::given));
         self.bodies.deliver_with_mirror(game.play.as_mut().unwrap(), &game.doc, frame.bodies);
         sounds::announce(game.play.as_mut().unwrap(), &frame.sounds);
         let player = game.play.as_ref().unwrap().player;

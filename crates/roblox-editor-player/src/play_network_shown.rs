@@ -18,6 +18,9 @@ const JUMP_SPEED: f32 = 150.0;
 #[derive(Default)]
 pub(super) struct Shown {
     assemblies: FxHashMap<Ref, Assembly>,
+    /// The assembly that has the newest place of a part other than a root:
+    /// what another one still says of it is older.
+    of: FxHashMap<Ref, Ref>,
     /// When what is gone was last forgotten.
     swept: f64,
 }
@@ -45,6 +48,11 @@ fn assembly_root(mirror: &Document, r: Ref) -> Ref {
     roblox_editor_engine::runtime::domains::world::part::with_graph(mirror, |g| g.root(mirror, r))
 }
 
+/// Where a part is that has `x` relative to its root at `root`.
+fn placed(root: &Xform, x: &Xform) -> Xform {
+    Xform { pos: root.apply(x.pos), rot: root.rot * x.rot }
+}
+
 impl Shown {
     /// Keeps the places `frame` brings for `show`, but for bodies this guest
     /// steps itself and whatever a script of the host put somewhere.
@@ -61,14 +69,10 @@ impl Shown {
                 Change::Moved(id, cf) if mirror.exists(*id) && !own(id) => {
                     moved.entry(root(*id)).or_default().push((*id, Xform::from_cframe(cf)));
                 }
-                Change::Set(id, key, value) if key == "CFrame" => {
-                    if let Some(a) = self.assemblies.get_mut(&root(*id)) {
-                        a.parts.remove(id);
-                        a.repl.clear();
-                        if let (Some(Variant::CFrame(cf)), true) = (value, a.root == *id) {
-                            a.at = Xform::from_cframe(cf);
-                            a.newest = a.at;
-                        }
+                Change::Set(id, key, Some(Variant::CFrame(cf))) if key == "CFrame" => self.put(*id, cf),
+                Change::Refresh(id, _, props) => {
+                    if let Some((_, Variant::CFrame(cf))) = props.iter().find(|(key, _)| key == "CFrame") {
+                        self.put(*id, cf);
                     }
                 }
                 _ => {}
@@ -79,10 +83,13 @@ impl Shown {
             let place = parts.iter().find(|(r, _)| *r == root).map(|(_, x)| *x);
             let known = self.assemblies.contains_key(&root);
             if own(&root) || !known && place.is_none() {
+                parts.iter().for_each(|(r, x)| self.put(*r, &x.to_cframe()));
                 continue;
             }
             let Some(at) = roblox_editor_render::scene::xform_of(mirror, root) else { continue };
             taken.extend(parts.iter().map(|(r, _)| *r));
+            self.of.remove(&root);
+            self.of.extend(parts.iter().filter(|(r, _)| *r != root).map(|(r, _)| (*r, root)));
             let a = self.assemblies.entry(root).or_insert_with(|| Assembly {
                 root,
                 repl: Repl::default(),
@@ -108,6 +115,29 @@ impl Shown {
         frame.changes.retain(|c| !matches!(c, Change::Moved(id, _) if taken.contains(id)));
     }
 
+    /// The host put a part somewhere, and the guest's copy has it there: its
+    /// assembly is shown at its newest place, not on the way there.
+    fn put(&mut self, id: Ref, cf: &rbx_dom_weak::types::CFrame) {
+        let holder = self.of.remove(&id);
+        if let Some(a) = self.assemblies.get_mut(&id) {
+            a.newest = Xform::from_cframe(cf);
+            a.arrive();
+        }
+        if let Some(a) = holder.and_then(|r| self.assemblies.get_mut(&r)) {
+            a.parts.remove(&id);
+            a.arrive();
+        }
+    }
+
+    /// The guest steps these bodies from now on, from where its copy has them.
+    pub(super) fn hand_over(&mut self, mirror: &Document, bodies: impl Iterator<Item = Ref>) {
+        for id in bodies {
+            if let Some(a) = self.assemblies.get_mut(&assembly_root(mirror, id)) {
+                a.arrive();
+            }
+        }
+    }
+
     /// Where everything is in this frame.
     pub(super) fn show(&mut self, s: &PlaySession, mirror: &Document) -> Vec<Change> {
         let now = s.time;
@@ -117,17 +147,29 @@ impl Shown {
                 a.parts.retain(|r, _| mirror.exists(*r));
                 mirror.exists(*r)
             });
+            self.of.retain(|r, root| self.assemblies.get(root).is_some_and(|a| a.parts.contains_key(r)));
         }
         let mut out = Vec::new();
+        // The newest places of what leaves its assembly: a body at rest is
+        // told no more, and would stay where it was shown last.
+        let mut left: Vec<(Ref, Xform)> = Vec::new();
         self.assemblies.retain(|root, a| {
             if a.repl.settled() && !a.posed {
                 return true;
             }
             // (Taken over by this guest, or welded to something else.)
             if steps(s, *root) || assembly_root(mirror, *root) != *root {
+                left.push((*root, a.newest));
+                left.extend(a.parts.iter().filter(|(r, _)| self.of.get(*r) == Some(root)).map(|(r, x)| (*r, placed(&a.newest, x))));
                 return false;
             }
-            a.parts.retain(|r, _| assembly_root(mirror, *r) == *root);
+            a.parts.retain(|r, x| {
+                let stays = assembly_root(mirror, *r) == *root;
+                if !stays && self.of.get(r) == Some(root) {
+                    left.push((*r, placed(&a.newest, x)));
+                }
+                stays && self.of.get(r) == Some(root)
+            });
             if let Some(x) = a.repl.shown(now) {
                 a.at = x;
             }
@@ -135,6 +177,16 @@ impl Shown {
             a.write(&mut out);
             true
         });
+        for (r, x) in left {
+            // (Another assembly has a newer place, or this guest its own.)
+            let newer = self.assemblies.contains_key(&r) || self.of.get(&r).is_some_and(|root| self.assemblies.get(root).is_some_and(|a| a.parts.contains_key(&r)));
+            if !newer && !steps(s, r) && mirror.exists(r) {
+                out.push(Change::Moved(r, x.to_cframe()));
+            }
+            if !newer {
+                self.of.remove(&r);
+            }
+        }
         out
     }
 }
@@ -143,9 +195,15 @@ impl Assembly {
     fn write(&self, out: &mut Vec<Change>) {
         out.push(Change::Moved(self.root, self.at.to_cframe()));
         out.extend(self.parts.iter().map(|(r, x)| {
-            let at = Xform { pos: self.at.apply(x.pos), rot: self.at.rot * x.rot };
-            Change::Moved(*r, at.to_cframe())
+            Change::Moved(*r, placed(&self.at, x).to_cframe())
         }));
+    }
+
+    /// Shown at its newest place from the next picture on.
+    fn arrive(&mut self) {
+        self.repl.clear();
+        self.at = self.newest;
+        self.posed = true;
     }
 
     fn sample(&mut self, now: f64, owner: Option<[f64; 2]>, host: [f64; 2], place: Xform, v: Vec3, w: Vec3) {
