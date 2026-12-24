@@ -1612,7 +1612,7 @@ impl Rig {
             attached: Vec::new(),
             loose: Default::default(),
         };
-        rig.refresh_attached(doc, model);
+        rig.attach(doc, model, &carried);
         rig
     }
 
@@ -1658,6 +1658,11 @@ impl Rig {
     /// posed only its Motor6D parts, so those stayed where the rig was spawned,
     /// below the standing body.
     pub fn refresh_attached(&mut self, doc: &Document, model: Ref) -> Vec<Ref> {
+        self.attach(doc, model, &carried_outside(doc, model, self.root))
+    }
+
+    /// `refresh_attached`, with the parts it carries outside `model`.
+    fn attach(&mut self, doc: &Document, model: Ref, carried: &std::collections::HashSet<Ref>) -> Vec<Ref> {
         self.refresh_accessories(doc, model);
         let mut placed: std::collections::HashSet<Ref> = self
             .joints
@@ -1687,7 +1692,6 @@ impl Rig {
         for j in ext_body_joints {
             push_rigid_edge(doc, j, &motors, &mut seen_joints, &mut edges);
         }
-        let carried = carried_outside(doc, model, self.root);
         // An equipped Tool's parts follow its grip (play_game::tool_pose).
         let in_tool = |r: Ref| {
             let mut cur = doc.dom.get_by_ref(r).map(|i| i.parent());
