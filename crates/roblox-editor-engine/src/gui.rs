@@ -1216,6 +1216,10 @@ pub struct Gui {
     /// Last `FONT_RESET_GEN` observed by `self.fonts` (cleared when `set_fonts` wipes dynamic families).
     fonts_reset_gen: u64,
     fonts_failed: HashSet<String>,
+    /// Faces a web page or Nexa was asked for, by the file's ID. Their text
+    /// stays in the default face until they come. The nearest other weight is
+    /// asked for only once the answer is no.
+    font_waits: HashMap<String, (u64, roblox_editor_core::studio_vfs::PreviewWait)>,
     /// Font files a game names by asset ID, on their way through `font_check`.
     font_checks: roblox_editor_core::asset_work::Jobs<Option<crate::font_check::Ligatures>>,
     /// The frame `draw` last began, and the last one with text that stood in
@@ -1579,6 +1583,12 @@ fn drawn_text(d: &Document, r: Ref, class: &str) -> String {
         return crate::key_label::text(d, r);
     }
     text_prop(d, r, walk::text_name(class))
+}
+
+/// Whether a text object shows no text now.
+pub(crate) fn text_empty(d: &Document, r: Ref) -> bool {
+    let text = drawn_text(d, r, d.class_of(r).as_deref().unwrap_or_default());
+    text.is_empty() || (boolp(d, r, "RichText", false) && content_text(&text).is_empty())
 }
 
 /// Whether Play keeps this InputActionLabel's ResolvedText.
@@ -3041,6 +3051,12 @@ fn family_faces(file: &[u8]) -> Vec<(u32, bool, String)> {
         .collect()
 }
 
+/// The request to the web page or Nexa for a file, while it isn't answered with the file.
+fn preview_wait(uri: &str) -> Option<(u64, roblox_editor_core::studio_vfs::PreviewWait)> {
+    let id = roblox_editor_core::assets::asset_ref(uri)?.id;
+    Some((id, roblox_editor_core::studio_vfs::preview_wait(id)?))
+}
+
 /// The face file for a family/weight/style: the nearest weight (same style
 /// first) whose file is here or is a cloud asset still to download (Laser
 /// Tag's Builder Mono, rbxassetid://16658246179, has only cloud faces: they
@@ -3284,7 +3300,19 @@ impl Gui {
             .filter(|(k, (p, at))| p.is_none() && at.elapsed().as_secs_f32() >= 1.0 && store.allows(&k.0))
             .map(|(k, _)| k.clone())
             .collect();
-        let mut found = false;
+        let (waits, mut refused) = (self.font_waits.len(), false);
+        self.font_waits.retain(|path, (id, wait)| {
+            if wait.ready() {
+                self.fonts_failed.remove(path);
+            } else if roblox_editor_core::assets::preview_delivery::refused(*id) {
+                refused |= self.fonts_failed.insert(path.clone());
+            }
+            !wait.ready()
+        });
+        let mut found = refused || self.font_waits.len() != waits;
+        if found {
+            self.faces.clear();
+        }
         for key in due {
             let p = face_file(store, &key.0, key.1, key.2, &self.fonts_failed);
             found |= p.is_some();
@@ -3393,7 +3421,7 @@ impl Gui {
             }
             return if ready { fam } else { FontFamily::Proportional };
         }
-        if self.fonts_failed.contains(&path) {
+        if self.fonts_failed.contains(&path) || self.font_waits.contains_key(&path) {
             return FontFamily::Proportional;
         }
         let fetched = if open {
@@ -3418,7 +3446,12 @@ impl Gui {
             }
             Fetch::Pending => None,
             Fetch::Unavailable(_) => {
-                self.give_up_font(path);
+                match preview_wait(&path) {
+                    Some(wait) => {
+                        self.font_waits.insert(path, wait);
+                    }
+                    None => self.give_up_font(path),
+                }
                 return FontFamily::Proportional;
             }
         };

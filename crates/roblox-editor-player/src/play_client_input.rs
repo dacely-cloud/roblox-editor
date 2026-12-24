@@ -260,9 +260,8 @@ impl ClientInput {
         if let Some(mut w) = rt.world_mut() {
             *w.keys_down = self.keys.clone();
             if !self.gui_layout.is_empty() {
-                let old = std::mem::replace(&mut w.input.gui_layout, std::mem::take(&mut self.gui_layout));
+                let old = w.input.take_gui_layout(std::mem::take(&mut self.gui_layout));
                 host.keep_play_layout(&old, &mut w.input.gui_layout);
-                w.input.gui_layout_gen = w.input.gui_layout_gen.wrapping_add(1).max(1);
             }
             w.input.menu_open = self.menu_open;
             w.input.virtual_pad = self.virtual_pad;

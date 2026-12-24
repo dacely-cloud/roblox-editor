@@ -285,6 +285,7 @@ pub fn add_assets(game: &mut Game, count: usize, bytes: &[u8]) -> Result<(), Err
             return Err(Error::Invalid);
         }
         game.preview_asset_unavailable(id);
+        roblox_editor_core::assets::preview_delivery::refuse(id);
         return Ok(());
     }
     // The host supplies a pinned Studio rig before Play. Validate the entire
