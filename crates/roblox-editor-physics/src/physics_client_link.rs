@@ -398,15 +398,22 @@ impl Physics {
         if let (Some((pbb, pspeed)), Some(cp)) = (region, cs.physics()) {
             let mut asms: Vec<&Assembly> = cp.asms.values().collect();
             asms.sort_unstable_by_key(|a| a.body.into_raw_parts());
-            for a in asms {
-                let Some(b) = cp.world.bodies.get(a.body) else { continue };
-                let shared = |r: &Ref| c2s.contains_key(r) && !cs.delegated(*r);
-                if !b.is_dynamic() || a.parts.iter().any(|r| cp.external.contains(r) || shared(r) || self.hums.of_part.contains_key(r)) {
+            let shared = |r: &Ref| c2s.contains_key(r) && !cs.delegated(*r);
+            let loose = asms
+                .into_iter()
+                .filter(|a| !a.parts.iter().any(|r| cp.external.contains(r) || shared(r) || self.hums.of_part.contains_key(r)))
+                .map(|a| a.body);
+            // (and the characters that only this client has)
+            let mut own: Vec<rp::RigidBodyHandle> = cp.hums.by_model.values().map(|h| h.body).collect();
+            own.sort_unstable_by_key(|b| b.into_raw_parts());
+            for body in loose.chain(own) {
+                let Some(b) = cp.world.bodies.get(body) else { continue };
+                if !b.is_dynamic() {
                     continue;
                 }
                 let mut bb: Option<rp::Aabb> = None;
-                for r in &a.parts {
-                    let Some(c) = cp.parts.get(r).and_then(|pb| cp.world.colliders.get(pb.collider)) else { continue };
+                for ch in b.colliders() {
+                    let Some(c) = cp.world.colliders.get(*ch) else { continue };
                     if c.is_sensor() {
                         continue;
                     }
@@ -425,7 +432,7 @@ impl Physics {
                     continue;
                 }
                 if pbb.loosened(NEAR_MARGIN + lead).intersects(&bb) {
-                    want.push(a.body);
+                    want.push(body);
                 }
             }
         }
@@ -623,7 +630,12 @@ impl Physics {
 
     fn make_proxy(&mut self, cp: &Physics, cb: rp::RigidBodyHandle, c2s: &roblox_editor_core::RefMap) {
         let Some(b) = cp.world.bodies.get(cb) else { return };
-        let Some(a) = cp.asms.values().find(|a| a.body == cb) else { return };
+        let of_asm = |a: &Assembly| a.parts.iter().filter_map(|r| Some((*r, cp.parts.get(r)?.collider))).collect();
+        let shapes: Option<Vec<(Ref, rp::ColliderHandle)>> = cp.asms.values().find(|a| a.body == cb).map(of_asm).or_else(|| {
+            let h = cp.hums.by_model.values().find(|h| h.body == cb)?;
+            Some(h.parts.iter().map(|p| (p.part, p.collider)).collect())
+        });
+        let Some(shapes) = shapes else { return };
         let mprops = b.mass_properties().local_mprops;
         let rb = rp::RigidBodyBuilder::dynamic()
             .pose(*b.position())
@@ -633,8 +645,8 @@ impl Physics {
         let body = self.world.insert_body(rb.build());
         let mut colliders = Vec::new();
         let mut parts = Vec::new();
-        for r in &a.parts {
-            let Some(c) = cp.parts.get(r).and_then(|pb| cp.world.colliders.get(pb.collider)) else { continue };
+        for (r, ch) in &shapes {
+            let Some(c) = cp.world.colliders.get(*ch) else { continue };
             // (A part the client owns answers to the ref of its server copy too.)
             for known in [Some(*r), c2s.get(r).copied()].into_iter().flatten() {
                 self.link.part_body.insert(known, body);

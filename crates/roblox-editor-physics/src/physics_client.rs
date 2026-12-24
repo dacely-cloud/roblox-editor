@@ -318,7 +318,9 @@ impl Physics {
 pub struct ClientSim {
     /// Its parts whose contacts a script reads (`Physics::set_summary_parts`).
     summary_parts: rustc_hash::FxHashSet<Ref>,
-    pub(super) physics: Option<Physics>,
+    pub(super) physics: Option<Box<Physics>>,
+    /// `Physics::loose_revision` and the answer `has_character` last found at it.
+    character_at: Option<((u64, u64), bool)>,
     /// Replicated parts in the client world now (as fixed followers), with
     /// the frame each was last inside a client body's neighbourhood.
     near: HashMap<Ref, u64>,
@@ -406,11 +408,32 @@ impl ClientSim {
     }
 
     pub fn physics(&self) -> Option<&Physics> {
-        self.physics.as_ref()
+        self.physics.as_deref()
     }
 
     pub(super) fn physics_mut(&mut self) -> Option<&mut Physics> {
-        self.physics.as_mut()
+        self.physics.as_deref_mut()
+    }
+
+    /// Changes this world with `other`: the Humanoid simulation of the player crate
+    /// then works on it as on the server's.
+    pub fn swap_world(&mut self, other: &mut Option<Box<Physics>>) {
+        std::mem::swap(&mut self.physics, other);
+    }
+
+    /// Whether a loose HumanoidRootPart of this client's own is among its bodies: a
+    /// character that a LocalScript made or cloned (`c2s`: what the server has too).
+    pub fn has_character(&mut self, cd: &Document, c2s: &roblox_editor_core::RefMap) -> bool {
+        let Some(p) = self.physics.as_ref() else { return false };
+        let at = p.loose_revision();
+        if let Some((_, known)) = self.character_at.filter(|(was, _)| *was == at && self.frame % 30 != 0) {
+            return known;
+        }
+        let found = p.asms.values().flat_map(|a| &a.parts).any(|r| {
+            !c2s.contains_key(r) && cd.dom.get_by_ref(*r).is_some_and(|i| i.name == "HumanoidRootPart")
+        });
+        self.character_at = Some((at, found));
+        found
     }
 
     /// Whether this world has bodies of its own to step.
@@ -434,7 +457,7 @@ impl ClientSim {
     }
 
     pub fn has_bodies(&self) -> bool {
-        self.physics.as_ref().is_some_and(|p| !p.asms.is_empty())
+        self.physics.as_ref().is_some_and(|p| !p.asms.is_empty() || !p.hums.by_model.is_empty())
     }
 
     /// The motion of the parts this world simulates (the client's own:
@@ -456,6 +479,12 @@ impl ClientSim {
                     out.insert(*r, m);
                 }
             }
+        }
+        for (model, h) in &p.hums.by_model {
+            let Some(b) = p.world.bodies.get(h.body) else { continue };
+            let Some((_, v, w)) = p.humanoid_root(*model) else { continue };
+            let m = (v, w, gv(b.center_of_mass()));
+            out.extend(h.parts.iter().map(|part| (part.part, m)));
         }
         out
     }
@@ -566,7 +595,7 @@ impl ClientSim {
                 }
             }
             }
-            let mut p = Physics::new_skipping_with_terrain(cd, skip, Some(server));
+            let mut p = Box::new(Physics::new_skipping_with_terrain(cd, skip, Some(server)));
             p.groups = server.groups.clone();
             p.fresh = Some(Vec::new());
             p.anchored_marks = Some(Vec::new());
@@ -789,6 +818,13 @@ impl ClientSim {
                     regions.push(bb.loosened(NEAR_MARGIN + lead));
                 }
             }
+            for h in p.hums.by_model.values() {
+                let Some(b) = p.world.bodies.get(h.body) else { continue };
+                let boxes = b.colliders().iter().filter_map(|c| p.world.colliders.get(*c)).map(|c| c.compute_aabb());
+                if let Some(bb) = boxes.reduce(|a, b| a.merged(&b)) {
+                    regions.push(bb.loosened(NEAR_MARGIN + gv(b.linvel()).length() * NEAR_LEAD_S));
+                }
+            }
             let mut now: HashSet<Ref> = HashSet::default();
             // ROBLOX_EDITOR_SOLVER=studio: the player's character meets the client's bodies
             // in the server's world, through their stand-ins (physics_client_link.rs);
@@ -870,7 +906,7 @@ impl ClientSim {
         // Nothing of its own to move: skip the solver (the usual case). Its broad
         // phase still takes the parts that came or moved: the player's character
         // finds the client's own anchored parts near it there (physics_client_link.rs).
-        if p.asms.is_empty() {
+        if p.asms.is_empty() && p.hums.by_model.is_empty() {
             if !p.parts.is_empty() {
                 let _b = roblox_editor_core::bench::scope("pc_broad");
                 p.world.detect_collisions(&(), &());

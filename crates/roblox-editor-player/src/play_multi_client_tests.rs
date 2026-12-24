@@ -3284,3 +3284,68 @@ fn a_freed_conveyor_reads_its_turn_before_the_next_step() {
     }
     game.stop_play(&mut ());
 }
+
+/// A character that a LocalScript clones (an afterimage, a select screen, a film's double) is
+/// one with a Humanoid on that client: it stands at its hip height, walks, jumps, says its
+/// states, is in the way of the player's own character and dies, and the server has none of it.
+/// (An Anchored one reads FallingDown, as every Humanoid that is not free to move.)
+#[test]
+fn a_character_cloned_by_a_client_stands_walks_and_dies_there() {
+    let mut game = Game::new(None);
+    game.fixed_dt = Some(1.0 / 60.0);
+    game.start_play_multi_joined(2);
+    tick(&mut game, 90);
+    assert_eq!(game.run_luau_client(0, r#"
+        local char = game.Players.LocalPlayer.Character
+        char.Archivable = true
+        -- (the player stands on the spawn, one stud above the ground its clones stand on)
+        _G.start = char.HumanoidRootPart.Position - Vector3.yAxis
+        _G.states, _G.died, _G.walked = {}, 0, nil
+        for index, name in { "Stands", "Walks", "Jumps", "Dies", "Still" } do
+            local m = char:Clone()
+            m.Name = name
+            if name == "Still" then m.HumanoidRootPart.Anchored = true end
+            m:PivotTo(CFrame.new(_G.start + Vector3.new(0, 0, 12 * index)))
+            m.Parent = workspace
+        end
+        workspace.Jumps.Humanoid.StateChanged:Connect(function(_, now) table.insert(_G.states, now.Name) end)
+        workspace.Dies.Humanoid.Died:Connect(function() _G.died += 1 end)
+        workspace.Walks.Humanoid.MoveToFinished:Connect(function(there) _G.walked = there end)"#), None);
+    tick(&mut game, 60);
+    let heights = r#"(function()
+        local out = {}
+        for _, name in { "Stands", "Walks", "Jumps", "Dies", "Still" } do
+            local m = workspace[name]
+            local off = m.HumanoidRootPart.Position.Y - _G.start.Y
+            table.insert(out, string.format("%s %s %s", name, math.abs(off) < 0.1 and "stands" or string.format("%.3f", off), m.Humanoid:GetState().Name))
+        end
+        return table.concat(out, ", ")
+    end)()"#;
+    assert_eq!(
+        eval_client(&mut game, 0, heights),
+        "Stands stands Running, Walks stands Running, Jumps stands Running, Dies stands Running, Still stands FallingDown",
+    );
+    assert_eq!(eval_client(&mut game, 0, "workspace.Stands.Humanoid.FloorMaterial.Name ~= 'Air'"), "true");
+    assert_eq!(game.run_luau_client(0, r#"
+        workspace.Walks.Humanoid:MoveTo(_G.start + Vector3.new(20, 0, 24))
+        workspace.Jumps.Humanoid.Jump = true
+        workspace.Dies.Humanoid.Health = 0
+        _G.top = 0
+        game:GetService("RunService").Heartbeat:Connect(function()
+            _G.top = math.max(_G.top, workspace.Jumps.HumanoidRootPart.Position.Y - _G.start.Y)
+        end)
+        game.Players.LocalPlayer.Character.Humanoid:MoveTo(_G.start + Vector3.new(0, 0, 20))"#), None);
+    tick(&mut game, 150);
+    let after = eval_client(&mut game, 0, r#"(function()
+        local walks, own, stands = workspace.Walks, game.Players.LocalPlayer.Character, workspace.Stands
+        return string.format("walked %s to %.0f, jumped %s %s, died %d %s, stands %s, pushed %s",
+            tostring(_G.walked), walks.HumanoidRootPart.Position.X - _G.start.X,
+            tostring(_G.top > 5), table.concat(_G.states, ">"), _G.died, workspace.Dies.Humanoid:GetState().Name,
+            tostring(math.abs(stands.HumanoidRootPart.Position.Y - _G.start.Y) < 0.3),
+            tostring((stands.HumanoidRootPart.Position - own.HumanoidRootPart.Position).Magnitude > 1.5 and stands.HumanoidRootPart.Position.Z - _G.start.Z > 13))
+    end)()"#);
+    assert_eq!(after, "walked true to 19, jumped true Running>Jumping>Freefall>Landed>Running, died 1 Dead, stands true, pushed true");
+    let missing = "workspace:FindFirstChild('Stands') == nil";
+    assert_eq!((eval_server(&mut game, missing), eval_client(&mut game, 1, missing)), ("true".into(), "true".into()));
+    game.stop_play(&mut ());
+}

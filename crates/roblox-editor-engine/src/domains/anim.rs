@@ -1035,10 +1035,12 @@ fn step_humanoids(lua: &Lua, _dt: f64) -> mlua::Result<()> {
         // "birth, sitting")
         // (one born at 0 Health is the NPC simulation's too; a dead one is
         // stepped here)
-        let npc = side == Side::Server && free_now && (health > 0.0 || cur_state != "Dead") && {
+        // (a client's own, that a LocalScript made or cloned, is its simulation's as well)
+        let npc = free_now && (health > 0.0 || cur_state != "Dead") && {
             let w = world(lua)?;
             let d = w.d();
-            root.is_some_and(|r| d.dom.get_by_ref(r).is_some_and(|i| i.name == "HumanoidRootPart"))
+            (side == Side::Server || !w.server_humanoids.contains(&h))
+                && root.is_some_and(|r| d.dom.get_by_ref(r).is_some_and(|i| i.name == "HumanoidRootPart"))
                 && d.dom.get_by_ref(h).and_then(|i| d.class_of(i.parent())).is_some_and(|c| c == "Model")
         };
         let (fresh, owned, was_healthy, lived, lost_neck, asked, kept_state, server_dead) = with_hums(lua, |st| {

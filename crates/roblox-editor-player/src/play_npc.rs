@@ -123,6 +123,9 @@ pub(super) enum NpcEvent {
 
 #[derive(Default)]
 pub(crate) struct Npcs {
+    /// These are the characters that only a client has: its LocalScripts made or cloned
+    /// them, and its own world steps them (`Game::swap_client_world`).
+    pub(super) client_made: bool,
     // (FxHash: NPCs step in this map's order; see physics.rs)
     pub(super) by_model: rustc_hash::FxHashMap<Ref, Npc>,
     /// NPC Humanoids whose Health reached 0 (so `GetState()` reports `Dead`
@@ -159,6 +162,16 @@ pub(crate) struct Npcs {
 }
 
 impl Npcs {
+    /// Those of a client.
+    pub(super) fn of_client() -> Self {
+        Self { client_made: true, ..Default::default() }
+    }
+
+    /// Whether there is one to step or to keep dead.
+    pub(super) fn any(&self) -> bool {
+        !self.by_model.is_empty() || !self.dead.is_empty()
+    }
+
     /// The Humanoid is one this module drives.
     pub fn has_humanoid(&self, h: Ref) -> bool {
         self.by_model.values().any(|n| n.humanoid == h)
@@ -218,9 +231,14 @@ impl Game {
         // (and one the engine's own step killed before the NPC simulation
         // took it up: born at 0 and seen alive)
         let engine_states = self.play.as_ref().and_then(|s| s.server.as_ref()?.world.as_ref()).map(|w| &w.humanoid_states);
+        let replicated = self.play.as_ref().filter(|s| s.npcs.client_made).map(|s| &s.map.c2s);
         let drivable = |h: Ref| -> Option<(Ref, Ref, Ref)> {
             // (a dead one stays Dead, healed too, until asked another state)
             if dead.is_some_and(|d| d.contains(&h)) || engine_states.is_some_and(|st| st.get(&h) == Some(&"Dead")) {
+                return None;
+            }
+            // (a client steps what only it has: the server's are copies there)
+            if replicated.is_some_and(|c2s| c2s.contains_key(&h)) {
                 return None;
             }
             let model = doc.dom.get_by_ref(h)?.parent();
@@ -449,6 +467,10 @@ impl Game {
         let mut up = rustc_hash::FxHashSet::default();
         let Some(ws) = self.doc.workspace() else { return up };
         if let Some(s) = self.play.as_mut() {
+            // (A seat takes who sits in it on the server.)
+            if s.npcs.client_made {
+                return up;
+            }
             let doc = &self.doc;
             s.npcs.sit_on.retain(|&h, seat| doc.exists(h) && doc.is_ancestor(ws, h) && seat_part(doc, *seat));
         }
@@ -628,8 +650,8 @@ impl Game {
         let models: Vec<Ref> = self.play.as_ref().map(|s| s.npcs.by_model.keys().copied().collect()).unwrap_or_default();
         let gravity = self.play.as_ref().map(|s| s.physics.gravity).unwrap_or(mech::GRAVITY);
         // (SetNetworkOwner(nil) on their root) against client-owned characters.
-        {
-            let s = self.play.as_mut().expect("playing");
+        // (In a client's own world every body is that client's.)
+        if let Some(s) = self.play.as_mut().filter(|s| !s.npcs.client_made) {
             let mut server: Vec<Ref> = s
                 .npcs
                 .by_model
@@ -1655,7 +1677,9 @@ impl Game {
                 n.transforms_dirty = false;
                 n.last_posed_root = Some(root_xf);
                 let asm_root = roblox_editor_engine::runtime::domains::world::part::with_graph(&self.doc, |g| g.root(&self.doc, root));
-                s.write_pose_to_all_clients(&pose, asm_root);
+                if !s.npcs.client_made {
+                    s.write_pose_to_all_clients(&pose, asm_root);
+                }
                 rig::write_pose(&mut self.doc, &pose, None);
             }
             if let Some(m) = floor_changed {
