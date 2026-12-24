@@ -1,6 +1,7 @@
 use crate::runtime::{RunMode, Runtime, Side, World};
 use roblox_editor_core::doc::Document;
 use rbx_dom_weak::types::Variant;
+use rbx_dom_weak::InstanceBuilder;
 
 fn run(source: &str) {
     let rt = Runtime::new().unwrap();
@@ -334,6 +335,25 @@ assert(__rs_anim_registered(third) ~= clips[3] and __rs_anim_registered(third).K
     super::ahead(&rt.lua).unwrap();
     let mut w = crate::runtime::world(&rt.lua).unwrap();
     assert!(!w.dm().clip_ids.busy());
+}
+
+/// The first clip that a game registers is ready too when a script of it does so later.
+#[test]
+fn the_scripts_of_a_game_tell_that_it_registers_clips() {
+    for (source, ready) in [("provider:RegisterAnimationClip(clip)", true), ("print('RegisterOther')", false)] {
+        let rt = Runtime::new().unwrap();
+        let mut place = Document::new_place();
+        let root = place.dom.root_ref();
+        let clip = place.dom.insert(root, InstanceBuilder::new("KeyframeSequence"));
+        place.dom.insert(root, InstanceBuilder::new("ModuleScript").with_property("Source", source));
+        rt.enter(World::new(place, RunMode::Run));
+        rt.bind_globals().unwrap();
+        for _ in 0..50 {
+            super::ahead(&rt.lua).unwrap();
+        }
+        let mut w = crate::runtime::world(&rt.lua).unwrap();
+        assert_eq!(w.dm().clip_ids.get(clip).is_some(), ready, "{source}");
+    }
 }
 
 /// Other players can say any number of IDs. Only the first missing clips are
