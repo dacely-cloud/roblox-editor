@@ -175,7 +175,20 @@ pub fn cascades(cam: Vec3, forward: Vec3, tan_half: [f32; 2], sun: Vec3, softnes
     })
 }
 
+/// Blur level `level` on a map with `divisor` times fewer texels across: the
+/// kernel reaches as many studs over fewer texels (one at least).
+fn coarser_level(level: u32, divisor: u32) -> u32 {
+    ((level + divisor / 2) / divisor).max(1)
+}
+
 impl Cascade {
+    /// The cascade on a tile `divisor` times smaller (the lower quality
+    /// levels), blurred over the same studs: fewer texels reach as far.
+    pub fn on_smaller_tile(self, divisor: u32) -> Cascade {
+        let divisor = divisor.max(1);
+        Cascade { tile: (self.tile / divisor).max(1), level: coarser_level(self.level, divisor), ..self }
+    }
+
     /// Keep stationary receivers on the same shadow texels as the camera
     /// moves. Only the near cascade follows the camera continuously.
     pub fn stabilize_xy(&mut self, atlas_scale: u32) {
@@ -789,8 +802,7 @@ impl SunShadows {
     pub fn upload(&self, queue: &wgpu::Queue, cascades: &[Cascade; CASCADES]) {
         let mut data = vec![0u8; (CASCADES as u64 * PASS_STRIDE) as usize];
         for (i, c) in cascades.iter().enumerate() {
-            let scaled_level = ((c.level + self.scale / 2) / self.scale).max(1);
-            let k = (scaled_level as usize).clamp(1, EVSM_H_WEIGHTS.len()) - 1;
+            let k = (coarser_level(c.level, self.scale) as usize).clamp(1, EVSM_H_WEIGHTS.len()) - 1;
             let tile = self.tile_side(c.tile);
             let ox = c.origin[0] / self.scale;
             let oy = c.origin[1] / self.scale;
@@ -953,6 +965,24 @@ mod tests {
             for axis in [c.right, c.up, c.travel] {
                 let k = c.centre.dot(axis) / step;
                 assert!((k - k.round()).abs() < 2e-3, "snap {k}");
+            }
+        }
+    }
+
+    /// ShadowSoftness is in studs: a lower quality level's coarser map must
+    /// not smear a shadow over more of the ground, or thin things lose theirs.
+    #[test]
+    fn a_smaller_tile_blurs_the_same_studs() {
+        for softness in [0.0, 0.2, 0.5, 1.0] {
+            for c in cascades(Vec3::ZERO, -Vec3::Z, [1.05, 0.7], Vec3::new(-0.47, 0.82, 0.31), softness) {
+                assert_eq!(c.on_smaller_tile(1), c);
+                for divisor in [2, 4] {
+                    let small = c.on_smaller_tile(divisor);
+                    let studs = |c: &Cascade| c.level as f32 * 2.0 * c.radius / c.tile as f32;
+                    let texel = 2.0 * small.radius / small.tile as f32;
+                    // (one texel is the least that a blur reaches)
+                    assert!((studs(&small) - studs(&c)).abs() <= texel, "{softness} / {divisor}: {} {}", studs(&small), studs(&c));
+                }
             }
         }
     }
