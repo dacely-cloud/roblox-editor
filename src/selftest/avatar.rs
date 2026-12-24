@@ -330,15 +330,15 @@ impl SelfTest {
                     let outer = coat * (1.0 + 0.5 * (expansion - 1.0));
                     ok &= fit.matched.len() == 3 && fit.matched.iter().all(|(h, n)| *n > 0 && h == n);
                     notes.push(format!("inner cage points paired by UV {:?}", fit.matched));
+                    if !fit.failed.is_empty() {
+                        ok = false;
+                        notes.push(format!("layered clothing failed: {}", fit.failed.join(", ")));
+                    }
                     for (name, expected) in [("Shirt", surface), ("Coat", coat), ("Outer", outer)] {
                         let actual = ratio(name).unwrap_or_default();
                         ok &= (actual - expected).abs() < 0.03;
                         notes.push(format!("{name} radius {actual:.3} × body cage (want {expected:.3})"));
                     }
-                }
-                Some(roblox_editor_render::wrap::Lookup::Failed(e)) => {
-                    ok = false;
-                    notes.push(format!("layered clothing failed: {e}"));
                 }
                 _ => {
                     ok = false;
