@@ -22,9 +22,10 @@ use glam::Vec3;
 use std::collections::HashMap;
 use std::ops::Range;
 
-/// The most centres a field is solved for: their matrix takes 134 MB. Roblox's
-/// template cage, which every garment's cages keep, has 1,709 vertices.
-pub const MOST_CENTRES: usize = 4096;
+/// The most centres a field is solved for: a decode worker is held for a
+/// second or two. Centres are vertices of the cage, and Roblox's template cage,
+/// which every garment's cages keep, has 1,709.
+pub const MOST_CENTRES: usize = 2048;
 
 /// How many nearest cage points each mesh vertex adds to the centres.
 pub const NEAREST: usize = 6;
