@@ -926,6 +926,8 @@ pub struct AssetStore {
     /// Asked for while the session check was running, or failed before a
     /// sign-in: handed back from `poll` for the caches to retry.
     deferred: Vec<AssetRef>,
+    /// Downloads that finished or failed so far.
+    landed: usize,
     /// Results `wait_pending` took off the channel, for the next `poll`.
     early: Vec<(AssetRef, Result<(), String>)>,
     /// Incremented whenever previously failed downloads become retryable
@@ -941,6 +943,7 @@ impl Default for AssetStore {
             client: None,
             scripts_running: false,
             pending: HashSet::new(),
+            landed: 0,
             failed: HashMap::new(),
             memory: HashMap::new(),
             memory_bytes: 0,
@@ -2083,6 +2086,36 @@ pub fn remote_cached(id: u64) -> Result<Arc<Vec<u8>>, String> {
     result
 }
 
+thread_local! {
+    /// Where this thread's waits for the network are counted, if anywhere.
+    static NETWORK_WAITS: std::cell::Cell<Option<&'static std::sync::atomic::AtomicUsize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Does `work`, with `waits` one higher while it waits for the network in a
+/// blocking read ([`network_wait`]): for work that both downloads and decodes,
+/// so that others can tell which it is at.
+pub fn count_network_waits<T>(waits: &'static std::sync::atomic::AtomicUsize, work: impl FnOnce() -> T) -> T {
+    let before = NETWORK_WAITS.replace(Some(waits));
+    let result = work();
+    NETWORK_WAITS.set(before);
+    result
+}
+
+/// Runs a download, or the wait for another thread's.
+pub fn network_wait<T>(download: impl FnOnce() -> T) -> T {
+    use std::sync::atomic::Ordering::Relaxed;
+    let waits = NETWORK_WAITS.get();
+    if let Some(waits) = waits {
+        waits.fetch_add(1, Relaxed);
+    }
+    let result = download();
+    if let Some(waits) = waits {
+        waits.fetch_sub(1, Relaxed);
+    }
+    result
+}
+
 fn fetch_cached(id: u64, local: bool) -> Result<Arc<Vec<u8>>, String> {
     if let Some(b) = crate::studio_vfs::read_rbx_asset(id) {
         return Ok(b);
@@ -2108,13 +2141,15 @@ fn fetch_cached(id: u64, local: bool) -> Result<Arc<Vec<u8>>, String> {
     }
     let fetched = match refused(id) {
         Some(why) => Err(why),
-        None => download_shared(a, || {
-            if let Some(b) = read_cache_file(&cache_path(a)) {
-                return Ok(b);
-            }
-            let b = download_asset_bytes(id)?;
-            write_cache(a, &b);
-            Ok(b)
+        None => network_wait(|| {
+            download_shared(a, || {
+                if let Some(b) = read_cache_file(&cache_path(a)) {
+                    return Ok(b);
+                }
+                let b = download_asset_bytes(id)?;
+                write_cache(a, &b);
+                Ok(b)
+            })
         }),
     };
     match fetched {
@@ -4203,6 +4238,7 @@ impl AssetStore {
         got.extend(self.rx.try_iter());
         let mut changed: HashSet<AssetRef> = done.iter().copied().collect();
         changed.extend(got.iter().map(|(a, _)| *a));
+        self.landed += got.len();
         for (a, r) in got {
             self.pending.retain(|p| *p != a);
             match r {
@@ -4254,6 +4290,11 @@ impl AssetStore {
     /// Downloads asked for and not finished.
     pub fn pending_count(&self) -> usize {
         self.pending.len()
+    }
+
+    /// Downloads that finished or failed so far.
+    pub fn landed(&self) -> usize {
+        self.landed
     }
 
     /// The ids of the assets still on their way, in order.
@@ -6350,6 +6391,16 @@ pub fn composite_over(under: Option<&Rgba>, over: Option<&Rgba>) -> Option<Rgba>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn network_waits_are_counted_for_the_work_that_asks_for_it() {
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        static WAITS: AtomicUsize = AtomicUsize::new(0);
+        let during = || network_wait(|| WAITS.load(Relaxed));
+        assert_eq!(during(), 0);
+        assert_eq!(count_network_waits(&WAITS, || (WAITS.load(Relaxed), during(), WAITS.load(Relaxed))), (0, 1, 0));
+        assert_eq!(during(), 0, "no longer after that work");
+    }
 
     #[test]
     fn a_worker_mesh_parse_matches_the_main_thread_parse() {

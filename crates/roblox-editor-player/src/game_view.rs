@@ -7,7 +7,10 @@ use roblox_editor_core::{math::Xform, mech};
 use roblox_editor_engine::theme;
 use roblox_editor_render::{render::{Frame, LineVertex, PartDraw, vf::Request}, scene};
 
-use crate::{game::Game, sky_work};
+use crate::{
+    game::{Game, Loading},
+    sky_work,
+};
 
 // Glass has a dedicated render kind, but GlassTransparentFS still needs
 // its built-in colour alpha, normal and roughness maps. ForceField shares
@@ -950,24 +953,38 @@ impl Game {
         self.renderer.as_ref().is_some_and(|r| r.material_deferred()) || self.loading_elsewhere()
     }
 
-    /// What is still on its way into the picture, None when nothing is. Two
-    /// answers differ when something arrived, or was asked for, in between.
-    pub fn loading_left(&self) -> Option<[usize; 9]> {
+    /// What is still on its way into the picture, None when nothing is.
+    pub fn loading_left(&self) -> Option<Loading> {
         if !self.scene_loading() && !self.sky_pending() && !self.gui.decoding() {
             return None;
         }
-        let ((textures, asked), (meshes, meshes_asked)) = (self.textures.counts(), self.meshes.counts());
-        Some([
-            self.draw_cache.deferred_set.len() + self.vf_draw_cache.deferred_set.len(),
-            self.renderer.as_ref().map_or(0, |r| r.material_layers()),
-            roblox_editor_render::matpack::generation() as usize,
-            self.assets.pending_count(),
-            textures,
-            asked,
-            meshes,
-            meshes_asked,
-            self.gui.decoding() as usize,
-        ])
+        let ((textures, textures_done), (meshes, meshes_done)) = (self.textures.counts(), self.meshes.counts());
+        let materials = roblox_editor_render::matpack::generation();
+        Some(Loading {
+            parts: self.draw_cache.deferred_set.len() + self.vf_draw_cache.deferred_set.len(),
+            coming: [
+                self.assets.pending_count(),
+                roblox_editor_render::matpack::pending_count(),
+                self.lighting.sky_failed as usize,
+            ],
+            here: [
+                textures,
+                meshes,
+                roblox_editor_render::matpack::decoding_count(),
+                // (one that arrived since this frame began is not drawn yet)
+                (materials != self.material_gen) as usize,
+                self.renderer.as_ref().is_some_and(|r| r.material_deferred()) as usize,
+                self.sky_loading() as usize,
+                self.gui.decoding() as usize,
+            ],
+            arrived: [
+                self.assets.landed(),
+                textures_done,
+                meshes_done,
+                materials as usize,
+                self.renderer.as_ref().map_or(0, |r| r.material_layers()),
+            ],
+        })
     }
 
     /// The same in words, for the result of a picture that was taken without it.
