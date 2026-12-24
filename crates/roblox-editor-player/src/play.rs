@@ -8769,7 +8769,7 @@ impl Game {
                     phase.npc_events.append(&mut s.preview.npcs);
                     phase.part_touches.append(&mut s.preview.to_client);
                     if let Some(g) = s.guest.as_mut() {
-                        let own = s.character.as_ref().map(|c| (c.humanoid, &s.physics.hums.of_part));
+                        let own = s.character.as_ref().map(|c| (c.humanoid, &*s.physics));
                         g.merge(&mut phase, own, s.physics.owned());
                     }
                     // Present the solved owner pose to PostSimulation in this frame.

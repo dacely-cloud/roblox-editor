@@ -42,8 +42,10 @@ impl Motion {
     }
 
     fn read(physics: &Physics, model: Ref) -> Option<Self> {
-        let (pose, _, angular) = physics.humanoid_root(model)?;
-        Some(Self { pose, linear: physics.humanoid_com_velocity(model)?, angular })
+        // (In the Physics and Ragdoll states the parts are bodies of their own:
+        // the place is the root part's, and so is the velocity.)
+        let (pose, root, angular) = physics.humanoid_root(model)?;
+        Some(Self { pose, linear: physics.humanoid_com_velocity(model).unwrap_or(root), angular })
     }
 
     fn of_part(physics: &Physics, part: Ref) -> Option<Self> {
@@ -377,12 +379,11 @@ impl Host {
         self.epoch = remote.epoch;
         let write = remote.write.take();
         if self.granted == Some(model) {
-            let parts = &s.physics.hums.of_part;
             let c2s = &s.map.c2s;
             let ride: HashSet<Ref> = remote.ride.iter().flat_map(|r| &r.bodies)
                 .flat_map(|(r, _)| s.physics.loose_members(*r).unwrap_or_default().iter().copied())
                 .collect();
-            let own = |id: &Ref| c2s.get(id).is_some_and(|r| parts.get(r) == Some(&model) || ride.contains(r));
+            let own = |id: &Ref| c2s.get(id).is_some_and(|r| s.physics.character_of(*r) == Some(model) || ride.contains(r));
             changes.retain(|c| match c {
                 network::wire::Change::Moved(id, _) => !own(id),
                 network::wire::Change::Set(id, key, _) if key == "CFrame" => !own(id),
@@ -929,9 +930,9 @@ impl Guest {
     }
 
     /// The host's part of the frame beside the character stepped here.
-    pub(super) fn merge(&mut self, phase: &mut ServerPhase, own: Option<(Ref, &rustc_hash::FxHashMap<Ref, Ref>)>, ride: &rustc_hash::FxHashSet<Ref>) {
+    pub(super) fn merge(&mut self, phase: &mut ServerPhase, own: Option<(Ref, &Physics)>, ride: &rustc_hash::FxHashSet<Ref>) {
         let Some(host) = self.arrived.as_mut() else { return };
-        let mine = |r: &Ref| ride.contains(r) || own.is_some_and(|(_, parts)| parts.contains_key(r));
+        let mine = |r: &Ref| ride.contains(r) || own.is_some_and(|(_, physics)| physics.character_of(*r).is_some());
         let humanoid = own.map(|(h, _)| h);
         phase.velocities.retain(|r, _| mine(r));
         phase.velocities.extend(host.velocities.iter().filter(|(r, _)| !mine(r)).map(|(r, v)| (*r, *v)));

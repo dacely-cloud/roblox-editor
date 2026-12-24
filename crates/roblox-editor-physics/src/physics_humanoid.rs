@@ -384,6 +384,8 @@ pub struct ArticulatedHum {
     pub synth_studio_descs: Vec<(Ref, crate::solver::joints::instance::Desc)>,
     pub synth_no_collide: Vec<(u32, u32)>,
     pub ragdoll_synth: bool,
+    /// Held by `anchor_humanoid`.
+    pub anchored: bool,
 }
 
 /// The seat owner's client-side endpoints. Assembly membership and motor
@@ -1478,6 +1480,14 @@ impl Physics {
         self.hums.by_model.contains_key(&model)
     }
 
+    /// The character a part belongs to, in every state: `of_part` has only
+    /// those that are one body, not the Physics and Ragdoll states' limbs.
+    pub fn character_of(&self, part: Ref) -> Option<Ref> {
+        self.hums.of_part.get(&part).copied().or_else(|| {
+            self.hums.articulated.iter().find(|(_, a)| a.parts.contains(&part)).map(|(model, _)| *model)
+        })
+    }
+
     /// Whether `model` is currently articulated as separate dynamic limb bodies
     /// (`State::Ragdoll` / `State::Physics`).
     pub fn is_humanoid_articulated(&self, model: Ref) -> bool {
@@ -1646,6 +1656,7 @@ impl Physics {
                     synth_studio_descs,
                     synth_no_collide,
                     ragdoll_synth,
+                    anchored: false,
                 },
             );
             return snap.map(|(xf, v, _)| (xf, v));
@@ -2241,6 +2252,10 @@ impl Physics {
     /// A script moved the root (PivotTo, CFrame): the body goes there,
     /// keeping its velocity (Roblox moves the assembly).
     pub fn teleport_humanoid(&mut self, model: Ref, root: &Xform) {
+        // (In the Physics and Ragdoll states: the root part's assembly.)
+        if let Some(part) = self.hums.articulated.get(&model).map(|a| a.root) {
+            return self.teleport(part, root);
+        }
         let Some(h) = self.hums.by_model.get_mut(&model) else { return };
         h.shown = None;
         if let Some(b) = self.world.bodies.get_mut(h.body) {
@@ -2250,6 +2265,15 @@ impl Physics {
 
     /// AssemblyLinearVelocity / AssemblyAngularVelocity written by a script.
     pub fn set_humanoid_velocity(&mut self, model: Ref, v: Option<Vec3>, w: Option<Vec3>) {
+        if let Some(part) = self.hums.articulated.get(&model).map(|a| a.root) {
+            if let Some(v) = v {
+                self.set_velocity(part, v);
+            }
+            if let Some(w) = w {
+                self.set_spin(part, w, false);
+            }
+            return;
+        }
         let Some(h) = self.hums.by_model.get_mut(&model) else { return };
         let body = h.body;
         let seat_part = h.seat.and_then(|(part, j)| j.map(|_| part));
@@ -2754,6 +2778,25 @@ impl Physics {
     /// anchored); the controller's forces and gravity move nothing. None lets
     /// it go again. A seated character is the seat's.
     pub fn anchor_humanoid(&mut self, model: Ref, at: Option<Xform>) {
+        // (In the Physics and Ragdoll states: the root part's assembly.)
+        if let Some(art) = self.hums.articulated.get(&model).filter(|a| at.is_some() || a.anchored) {
+            let root = art.root;
+            if let Some(b) = self.body_of(root).and_then(|h| self.world.bodies.get_mut(h)) {
+                let held = if at.is_some() { rp::RigidBodyType::KinematicPositionBased } else { rp::RigidBodyType::Dynamic };
+                if b.body_type() != held {
+                    b.set_linvel(rp::Vector::ZERO, true);
+                    b.set_angvel(rp::Vector::ZERO, true);
+                    b.set_body_type(held, true);
+                }
+            }
+            if let Some(at) = &at {
+                self.teleport(root, at);
+            }
+            if let Some(art) = self.hums.articulated.get_mut(&model) {
+                art.anchored = at.is_some();
+            }
+            return;
+        }
         let Some(hb) = self.hums.by_model.get(&model) else { return };
         if hb.seat.is_some() {
             return;

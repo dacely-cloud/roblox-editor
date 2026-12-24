@@ -495,10 +495,10 @@ impl Game {
                 let mine: Vec<(Ref, Vec3)> = w
                     .velocity_requests
                     .iter()
-                    .filter(|(r, _)| s.map.c2s.get(r).is_some_and(|sr| s.physics.hums.of_part.get(sr) == Some(&model)))
+                    .filter(|(r, _)| s.map.c2s.get(r).is_some_and(|sr| s.physics.character_of(*sr) == Some(model)))
                     .copied()
                     .collect();
-                w.velocity_requests.retain(|(r, _)| !s.map.c2s.get(r).is_some_and(|sr| s.physics.hums.of_part.get(sr) == Some(&model)));
+                w.velocity_requests.retain(|(r, _)| !s.map.c2s.get(r).is_some_and(|sr| s.physics.character_of(*sr) == Some(model)));
                 mine
             }
             None => Vec::new(),
@@ -511,7 +511,7 @@ impl Game {
         // … and AssemblyAngularVelocity (T16: a Ragdoll given a spin).
         if let Some(cid) = s.other_doc.as_ref().map(|d| d.id) {
             let spins = roblox_editor_physics::physics::live::take_spin_sets_of(cid, |r| {
-                s.map.c2s.get(&r).is_some_and(|sr| s.physics.hums.of_part.get(sr) == Some(&model))
+                s.map.c2s.get(&r).is_some_and(|sr| s.physics.character_of(*sr) == Some(model))
             });
             if !char_server_owned {
                 if let Some((_, w)) = spins.last() {

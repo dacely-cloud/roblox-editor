@@ -104,7 +104,7 @@ impl Guest {
     /// carried by it. (Not the character stepped here, nor what this client
     /// steps.)
     pub(super) fn move_bodies(&mut self, s: &mut PlaySession) {
-        let own = |r: &Ref| s.physics.hums.of_part.contains_key(r) || s.physics.link_owns(*r) || s.physics.owned().contains(r);
+        let own = |r: &Ref| s.physics.character_of(*r).is_some() || s.physics.link_owns(*r) || s.physics.owned().contains(r);
         let mine: Vec<bool> = self.moved.iter().chain(&self.turned).map(|(r, _)| own(r)).collect();
         let (moved, turned) = mine.split_at(self.moved.len());
         for ((r, v), _) in self.moved.drain(..).zip(moved).filter(|(_, own)| !**own) {

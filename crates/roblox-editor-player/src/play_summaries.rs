@@ -26,7 +26,7 @@ impl PlaySession {
 
     /// The player whose client simulates `part`; none for the server's.
     fn simulating_player(&self, doc: &Document, part: Ref) -> Ref {
-        if let Some(&model) = self.physics.hums.of_part.get(&part) {
+        if let Some(model) = self.physics.character_of(part) {
             let has = |c: &Option<Character>| c.as_ref().is_some_and(|c| c.model == model);
             if has(&self.character) {
                 return if self.character_server_owned(doc) { Ref::none() } else { self.player };
