@@ -12,8 +12,9 @@ const WORLD: Pos2 = pos2(600.0, 400.0);
 
 struct Screen {
     game: Game,
-    /// Shows what is typed until the scripts have it.
-    view: Playback,
+    /// Shows what is typed until the scripts have it. None: they do not see this,
+    /// as on the website, where the picture has a copy of its own.
+    view: Option<Playback>,
     ctx: egui::Context,
     time: f64,
 }
@@ -36,7 +37,7 @@ impl Screen {
         game.viewport_rect = SCREEN;
         game.force_native_touch = touch;
         game.start_play_joined();
-        let mut screen = Self { game, view: Playback::default(), ctx: egui::Context::default(), time: 0.0 };
+        let mut screen = Self { game, view: Some(Playback::default()), ctx: egui::Context::default(), time: 0.0 };
         for _ in 0..10 {
             screen.drawn(vec![]);
             screen.game.play_tick(&screen.ctx.clone(), 1.0 / 60.0, &mut (), true, false);
@@ -54,8 +55,8 @@ impl Screen {
         self.time += 0.02;
         let raw = egui::RawInput { focused: true, time: Some(self.time), screen_rect: Some(SCREEN), events, ..Default::default() };
         self.game.phys.ingest(&raw);
-        if ticks {
-            self.view.typed = None;
+        if let Some(view) = self.view.as_mut().filter(|_| ticks) {
+            view.typed = None;
         }
         let game = &mut self.game;
         let mut out = self.ctx.run_ui(raw, |ui| {
@@ -76,7 +77,9 @@ impl Screen {
             });
         });
         out.textures_delta.clear();
-        self.view.show_typed(&mut self.game);
+        if let Some(view) = &mut self.view {
+            view.show_typed(&mut self.game);
+        }
     }
 
     fn drawn(&mut self, events: Vec<Event>) {
@@ -585,10 +588,16 @@ fn enter_right_behind_a_word_ends_with_the_word() {
         }
         let keyboard = PlayKeyboard::read(&screen.ctx, false, true, false);
         screen.game.preview_input(1.0 / 60.0, &keyboard);
+        screen.view = None;
         let word = [vec![Event::Text("hey".into())], key(Key::Enter, true), key(Key::Enter, false)].concat();
         screen.pass(word, true);
-        for _ in 0..4 {
-            screen.frame(vec![], true, true);
+        for _ in 0..3 {
+            screen.game.preview_render(1.0 / 60.0);
+            for side in [Side::Client, Side::Server] {
+                screen.game.play.as_mut().unwrap().preview.side = Some(side);
+                screen.game.step_play(1.0 / 60.0, &mut (), &keyboard, true);
+            }
+            screen.game.preview_input(1.0 / 60.0, &keyboard);
         }
         let told = screen.game.run_luau(Side::Client, "error(table.concat(_G.log, ' ') .. ' ' .. _G.box.Text, 0)");
         assert_eq!(told.as_deref(), Some("+box -boxhey hey"), "SignalBehavior {signals}");
