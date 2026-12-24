@@ -4446,9 +4446,12 @@ impl Gui {
             let mut mine_focus = Vec::new();
             let mut keep_focus = Vec::new();
             let mut clear_self = false;
+            // (a request may release the box that the one before it focused)
+            let mut focused = self.focus.is_some();
             for req in std::mem::take(&mut sh.focus_req) {
                 match req.target {
                     Some(r) if owns_ref(r) || !doc.exists(r) || in_hidden_core(r) => {
+                        focused = true;
                         mine_focus.push(req);
                     }
                     Some(_) => {
@@ -4458,7 +4461,7 @@ impl Gui {
                         keep_focus.push(req);
                     }
                     None => {
-                        if self.focus.is_some() || sh.focus.is_none() {
+                        if std::mem::take(&mut focused) || sh.focus.is_none() {
                             mine_focus.push(req);
                         } else {
                             keep_focus.push(req);
@@ -4494,7 +4497,12 @@ impl Gui {
                 continue;
             }
             if req.is_some() && req != self.focus {
-                let (held, events) = typed_after(&self.typed_ahead, pass, ctx.input(|i| i.raw.events.clone()), after.as_ref());
+                let (mut held, events) = typed_after(&self.typed_ahead, pass, ctx.input(|i| i.raw.events.clone()), after.as_ref());
+                if let Some(before) = self.held_before.take() {
+                    // (handed over from another box)
+                    held.keys.extend(before.keys);
+                    held.awaits_character |= before.awaits_character;
+                }
                 self.held_before = Some(held);
                 typed = Some(events);
                 self.tb_blink = now_s;
