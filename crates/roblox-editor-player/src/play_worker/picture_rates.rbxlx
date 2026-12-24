@@ -1,0 +1,61 @@
+<roblox version="4">
+<Item class="Workspace"><Properties><string name="Name">Workspace</string></Properties>
+<Item class="Part"><Properties><string name="Name">Floor</string><bool name="Anchored">true</bool><Vector3 name="size"><X>2000</X><Y>4</Y><Z>2000</Z></Vector3><CoordinateFrame name="CFrame"><X>0</X><Y>-2</Y><Z>0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame></Properties></Item>
+<Item class="SpawnLocation"><Properties><string name="Name">Spawn</string><bool name="Anchored">true</bool><Vector3 name="size"><X>6</X><Y>1</Y><Z>6</Z></Vector3><CoordinateFrame name="CFrame"><X>0</X><Y>-0.5</Y><Z>0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame></Properties></Item>
+<Item class="Part"><Properties><string name="Name">Belt</string><bool name="Anchored">true</bool><Vector3 name="size"><X>20</X><Y>1</Y><Z>400</Z></Vector3><CoordinateFrame name="CFrame"><X>200</X><Y>0.5</Y><Z>0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame></Properties></Item>
+</Item>
+<Item class="ServerScriptService"><Properties><string name="Name">ServerScriptService</string></Properties><Item class="Script"><Properties><string name="Name">Belt</string><ProtectedString name="Source">workspace.Belt.AssemblyLinearVelocity = Vector3.zAxis * 20</ProtectedString></Properties></Item></Item>
+<Item class="StarterPlayer"><Properties><string name="Name">StarterPlayer</string></Properties><Item class="StarterPlayerScripts"><Properties><string name="Name">StarterPlayerScripts</string></Properties><Item class="LocalScript"><Properties><string name="Name">Measure</string><ProtectedString name="Source">local RS = game:GetService(&quot;RunService&quot;)
+local plr = game.Players.LocalPlayer
+local ch = plr.Character or plr.CharacterAdded:Wait()
+local root, hum = ch:WaitForChild(&quot;HumanoidRootPart&quot;), ch:WaitForChild(&quot;Humanoid&quot;)
+local G = workspace.Gravity
+local function say(name, value) print(&quot;RESULT &quot; .. name .. &quot; &quot; .. value) end
+local function stand()
+	for _ = 1, 600 do
+		RS.Heartbeat:Wait()
+		if root.AssemblyLinearVelocity.Magnitude &lt; 0.05 and hum:GetState() == Enum.HumanoidStateType.Running then return end
+	end
+	error(&quot;does not stand&quot;)
+end
+stand()
+local home = root.CFrame
+local function back() root.CFrame = home; root.AssemblyLinearVelocity = Vector3.zero; stand() end
+local function push(name, speed)
+	local from = root.Position.Z
+	root:ApplyImpulse(Vector3.zAxis * speed * root.AssemblyMass)
+	repeat RS.Heartbeat:Wait() until math.abs(root.AssemblyLinearVelocity.Z) &lt; 0.05
+	say(name, math.abs(root.Position.Z - from))
+end
+-- The highest point, from height and rise of each picture.
+local function top(name)
+	local from, best = root.Position.Y, 0
+	repeat
+		RS.Heartbeat:Wait()
+		local rise = root.AssemblyLinearVelocity.Y
+		best = math.max(best, root.Position.Y - from + math.max(rise, 0) ^ 2 / (2 * G))
+	until rise &lt; -5
+	say(name, best)
+end
+for _, speed in {30, 100} do
+	back(); push(&quot;stand&quot; .. speed, speed)
+	back()
+	RS:BindToRenderStep(&quot;Walk&quot;, 2000, function() hum:Move(Vector3.xAxis) end)
+	repeat RS.Heartbeat:Wait() until root.AssemblyLinearVelocity.X &gt; 15
+	push(&quot;walk&quot; .. speed, speed)
+	RS:UnbindFromRenderStep(&quot;Walk&quot;)
+	back()
+	root.CFrame = home + Vector3.yAxis * 300
+	root.AssemblyLinearVelocity = Vector3.yAxis * 100
+	repeat RS.Heartbeat:Wait() until hum:GetState() == Enum.HumanoidStateType.Freefall
+	push(&quot;air&quot; .. speed, speed)
+end
+back(); hum:ChangeState(Enum.HumanoidStateType.Jumping); top(&quot;jump&quot;)
+back(); root:ApplyImpulse(Vector3.yAxis * 60 * root.AssemblyMass); top(&quot;up&quot;)
+root.CFrame = CFrame.new(workspace.Belt.Position + Vector3.new(0, 4, -150))
+root.AssemblyLinearVelocity = Vector3.zero
+for _ = 1, 30 do RS.Heartbeat:Wait() end
+say(&quot;belt&quot;, root.AssemblyLinearVelocity.Z)
+say(&quot;end&quot;, 0)
+</ProtectedString></Properties></Item></Item></Item>
+</roblox>

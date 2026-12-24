@@ -4,8 +4,8 @@ use roblox_editor_engine::runtime::Side;
 
 use crate::game::Game;
 
-/// Frame lengths in turn: 60 and 30 frames a second, and a computer that stutters.
-const FRAMES: [&[f32]; 3] = [&[1.0 / 60.0], &[1.0 / 30.0], &[1.0 / 60.0, 1.0 / 25.0, 1.0 / 144.0, 1.0 / 50.0, 1.0 / 20.0]];
+/// Frame lengths in turn: 60, 30, 15 and 144 frames a second, and a computer that stutters.
+const FRAMES: [&[f32]; 5] = [&[1.0 / 60.0], &[1.0 / 30.0], &[1.0 / 15.0], &[1.0 / 144.0], &[1.0 / 60.0, 1.0 / 25.0, 1.0 / 144.0, 1.0 / 50.0, 1.0 / 20.0]];
 
 fn play(frames: &[f32]) -> Game {
     let mut game = Game::new(None);
@@ -28,7 +28,8 @@ fn run(game: &mut Game, frames: &[f32], seconds: f32) {
 /// NPCs of both rigs fall from 10 to 500 studs on a flat floor, on a slope, on the edge of a
 /// part and one after the other on the same spot. None is thrown up or far aside. (From about
 /// 300 studs on the legs are too short for the speed: the body strikes the floor, and may hop.
-/// Two that strike there one on the other are left to their bounce.)
+/// Two that strike there one on the other are left to their bounce. At 15 frames a second a body
+/// may slide up to 2.5 studs along the slope, and stand up to half a stud higher.)
 #[test]
 fn npcs_land_on_their_legs_from_any_height() {
     let mut bad = Vec::new();
@@ -80,6 +81,8 @@ fn npcs_land_on_their_legs_from_any_height() {
             None
         );
         run(&mut game, frames, 4.0);
+        let slow = frames[0] > 0.05;
+        assert_eq!(game.run_luau(Side::Server, &format!("_G.slow = {slow}")), None);
         let told = game.run_luau(
             Side::Server,
             r#"
@@ -87,8 +90,8 @@ fn npcs_land_on_their_legs_from_any_height() {
             for _, f in _G.falls do
                 local second = f.name:find("second") ~= nil
                 local great = f.height > 250
-                local up = if second then (if great then math.huge else 11) elseif great then 6 else 4
-                local side = if second then 5 elseif great and f.name:find("slope") then 2.5 elseif great then 1 else 0.5
+                local up = (if second then (if great then math.huge else 11) elseif great then 6 else 4) + (if _G.slow then 0.5 else 0)
+                local side = if second then 5 elseif (great or _G.slow) and f.name:find("slope") then 2.5 elseif great then 1 else 0.5
                 if not f.landed or f.up > up or f.side > side then
                     table.insert(bad, string.format("%s, %.1f studs: up to %.1f, %.2f aside, down to %.2f, landed %s", f.name, f.height, f.up, f.side, f.low, tostring(f.landed)))
                 end
@@ -108,7 +111,7 @@ fn a_player_lands_on_its_legs_from_any_height() {
     let mut bad = Vec::new();
     for frames in FRAMES {
         let mut game = play(frames);
-        for i in 0..24 {
+        for (i, slope) in (0..24).flat_map(|i| [(i, 0), (i, 20)]) {
             let height = 10.0 * 50f32.powf(i as f32 / 23.0);
             let told = game.run_luau(
                 Side::Client,
@@ -116,8 +119,8 @@ fn a_player_lands_on_its_legs_from_any_height() {
                     r#"
                     local root = game.Players.LocalPlayer.Character.HumanoidRootPart
                     if not _G.fall then
-                        local floor = Instance.new("Part")
-                        floor.Anchored, floor.Size, floor.Position, floor.Parent = true, Vector3.new(60, 2, 60), Vector3.new(3000, -1, 0), workspace
+                        _G.floor = Instance.new("Part")
+                        _G.floor.Anchored, _G.floor.Size, _G.floor.Parent = true, Vector3.new(60, 2, 60), workspace
                         game:GetService("RunService").Heartbeat:Connect(function()
                             local f, p = _G.fall, root.Position - Vector3.new(3000, 0, 0)
                             f.landed = f.landed or p.Y < 6 and root.AssemblyLinearVelocity.Y > -1
@@ -126,19 +129,65 @@ fn a_player_lands_on_its_legs_from_any_height() {
                             f.low = math.min(f.low, p.Y)
                         end)
                     end
+                    _G.floor.CFrame = CFrame.new(3000, 0, 0) * CFrame.Angles(0, 0, math.rad({slope})) * CFrame.new(0, -1, 0)
                     _G.fall = {{ side = 0, up = 0, low = 99 }}
                     root.CFrame, root.AssemblyLinearVelocity, root.AssemblyAngularVelocity = CFrame.new(3000, 3 + {height}, 0), Vector3.zero, Vector3.zero
                     "#
                 ),
             );
             assert_eq!(told, None);
-            run(&mut game, frames, (2.0 * height / 196.2).sqrt() + 0.6);
-            let (up, side) = if height > 250.0 { (6, 1.0) } else { (4, 0.5) };
+            // (At 15 frames a second only 12 of a frame's 16 world steps run: a third more time.)
+            run(&mut game, frames, ((2.0 * height / 196.2).sqrt() + 0.6) * 4.0 / 3.0);
+            let (up, side) = match (height > 250.0, slope) {
+                (true, 0) => (6, 1.0),
+                (true, _) => (6, 2.5),
+                (false, _) => (4, 0.5),
+            };
             let told = game.run_luau(
                 Side::Client,
                 &format!("local f = _G.fall assert(f.landed and f.up < {up} and f.side < {side}, string.format('up to %.1f, %.2f aside, down to %.2f, landed %s', f.up, f.side, f.low, tostring(f.landed)))"),
             );
-            bad.extend(told.map(|t| format!("{height:.1} studs, frames of {frames:?}: {t}")));
+            bad.extend(told.map(|t| format!("{height:.1} studs on a slope of {slope}, frames of {frames:?}: {t}")));
+        }
+        game.stop_play(&mut ());
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+/// A player and NPCs that come down at 100 to 450 studs a second stay above a floor 0.2 studs thick.
+#[test]
+fn a_fast_fall_does_not_go_through_a_thin_floor() {
+    let mut bad = Vec::new();
+    for frames in FRAMES {
+        let mut game = play(frames);
+        for (side, z, body) in [
+            (Side::Server, 0, "game.Players:CreateHumanoidModelFromDescription(Instance.new('HumanoidDescription'), Enum.HumanoidRigType.R15)"),
+            (Side::Client, 200, "game.Players.LocalPlayer.Character"),
+        ] {
+            for speed in [100, 200, 300, 450] {
+                let told = game.run_luau(
+                    side,
+                    &format!(
+                        r#"
+                        if not _G.thin then
+                            _G.thin = Instance.new("Part")
+                            _G.thin.Anchored, _G.thin.Size, _G.thin.Position, _G.thin.Parent = true, Vector3.new(60, 0.2, 60), Vector3.new(5000, 50, {z}), workspace
+                            _G.body = {body}
+                            _G.body.Parent = workspace
+                            game:GetService("RunService").Heartbeat:Connect(function() _G.low = math.min(_G.low, _G.body.HumanoidRootPart.Position.Y - 50) end)
+                        end
+                        local root = _G.body.HumanoidRootPart
+                        _G.low = 99
+                        root.CFrame = CFrame.new(5000, 50 + 3 + {speed} * 0.21, {z})
+                        root.AssemblyLinearVelocity, root.AssemblyAngularVelocity = Vector3.new(0, -{speed}, 0), Vector3.zero
+                        "#
+                    ),
+                );
+                assert_eq!(told, None);
+                run(&mut game, frames, 1.0);
+                let told = game.run_luau(side, "assert(_G.low > 0 and _G.low < 6, 'down to ' .. _G.low)");
+                bad.extend(told.map(|t| format!("{side:?} at {speed} studs/s, frames of {frames:?}: {t}")));
+            }
         }
         game.stop_play(&mut ());
     }
