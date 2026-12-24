@@ -94,6 +94,18 @@ impl Profile {
             _ => 1,
         }
     }
+    /// Side of the website player's 3D picture as a share of the screen's, with
+    /// `ratio` pixels to a point: half on the lowest levels, but never less
+    /// than one and a half pixels to a point (one on level 1), so that small
+    /// text on signs stays readable. Our own rule, not Studio's: the picture's
+    /// memory and its filling are what a phone has least of.
+    pub fn page_picture(self, ratio: f32) -> f32 {
+        if self.0 > HALF_PICTURE_LEVEL {
+            return 1.0;
+        }
+        let least = if self.0 == 1 { 1.0 } else { 1.5 };
+        (least / ratio.max(1.0)).clamp(0.5, 1.0)
+    }
     pub fn grass(self) -> usize {
         // (weak-GPU mode: off below level 4, where sun shadows start)
         if self.0 <= 3 && roblox_editor_core::roblox_editor_settings::weak_gpu() {
@@ -290,6 +302,30 @@ struct Page {
     /// The levels just left (from, to) and what the drawing took before, until
     /// enough frames are there to compare.
     comparing: Option<(u8, u8, f32)>,
+    /// The screen's pixels to a point.
+    ratio: f32,
+    /// How much of the drawing goes with the picture's pixels: more than at
+    /// first thought once a smaller picture has shown it.
+    pixels: f32,
+}
+
+impl Page {
+    /// What a level's drawing takes, as a share of the highest level's.
+    fn share(&self, level: u8) -> f32 {
+        let picture = Profile(level).page_picture(self.ratio).powi(2);
+        (1.0 - self.pixels + self.pixels * picture) * drawing_share(level)
+    }
+
+    /// Learns from a step between two sizes of the picture that made the
+    /// drawing `quicker` times as long.
+    fn learn_pixels(&mut self, from: u8, to: u8, quicker: f32) {
+        let picture = |level: u8| Profile(level).page_picture(self.ratio).powi(2);
+        let smaller = picture(to) / picture(from);
+        if smaller < 1.0 {
+            let alone = quicker * drawing_share(from) / drawing_share(to);
+            self.pixels = ((1.0 - alone) / (1.0 - smaller)).clamp(self.pixels, 1.0);
+        }
+    }
 }
 
 /// A page's first moments count for nothing: files and shaders still arrive (an estimate).
@@ -313,7 +349,13 @@ const PHONE_PAGE_LEVEL: u8 = 3;
 /// four samples below it. Under the lower one there is a single sample.
 const COSTLY: [u8; 2] = [17, 20];
 
-/// What a level's drawing takes, as a share of the highest level's (an
+/// The highest level whose picture the website draws at half the screen's size
+/// (`Profile::page_picture`).
+const HALF_PICTURE_LEVEL: u8 = 3;
+/// How much of the drawing goes with the picture's pixels, until the page has seen it (an estimate).
+const PIXEL_SHARE: f32 = 0.7;
+
+/// The same without the picture's size (an
 /// estimate: a quarter for each costly level, a twentieth for the others). It
 /// only picks where a slow page lands; what is measured there decides the rest.
 fn drawing_share(level: u8) -> f32 {
@@ -384,7 +426,15 @@ impl Automatic {
     /// The website player's automatic quality.
     pub fn for_page(phone: bool) -> Self {
         let max = if phone { PHONE_PAGE_LEVEL } else { MAX_LEVEL };
-        Self { level: max, page: Some(Page { max, age_ms: 0.0, late_ms: 0.0, calm_ms: 0.0, slowest: [0.0; 2], lasting: [f32::INFINITY, 0.0], memory_ms: PAGE_MEMORY_MS[0], climbed_ms: f32::INFINITY, failed: [0; 22], dearer: [1.0; 22], comparing: None }), ..Self::default() }
+        Self { level: max, page: Some(Page { max, age_ms: 0.0, late_ms: 0.0, calm_ms: 0.0, slowest: [0.0; 2], lasting: [f32::INFINITY, 0.0], memory_ms: PAGE_MEMORY_MS[0], climbed_ms: f32::INFINITY, failed: [0; 22], dearer: [1.0; 22], comparing: None, ratio: 1.0, pixels: PIXEL_SHARE }), ..Self::default() }
+    }
+
+    /// The screen's pixels to a point, which decide how large the lowest
+    /// levels' picture is.
+    pub fn set_page_ratio(&mut self, ratio: f32) {
+        if let Some(page) = &mut self.page {
+            page.ratio = ratio;
+        }
     }
 
     /// The last change of level, once.
@@ -402,25 +452,26 @@ impl Automatic {
             let below = COSTLY.iter().rev().find(|&&at| self.level >= at).map_or(self.level, |at| *at) - 1;
             // Straight to the highest level that should fit: a picture that is
             // ten times too slow is not looked at on every level in between.
-            let now = self.times.newest() / drawing_share(self.level);
-            return (1..=below).rev().find(|&level| level == 1 || now * drawing_share(level) <= TARGET_MS[usize::from(level - 1)]);
+            let now = self.times.newest() / page.share(self.level);
+            return (1..=below).rev().find(|&level| level == 1 || now * page.share(level) <= TARGET_MS[usize::from(level - 1)]);
         }
         let next = self.level + 1;
         if next > page.max || page.calm_ms < page.memory_ms {
             return None;
         }
         let slowest = page.slowest[0];
-        let now = slowest / drawing_share(self.level);
+        let now = slowest / page.share(self.level);
         // Straight to the highest level that should fit, without one that did
         // not last twice.
         let costly = |level: u8| COSTLY.into_iter().filter(move |&at| self.level < at && level >= at);
         let highest = (next..=page.max).rev().find(|&level| {
             let above = costly(level).map(|at| page.dearer[usize::from(at)]).fold(1.0, f32::max) * slowest;
             costly(level).all(|at| page.failed[usize::from(at)] < 2)
-                && above.max(now * drawing_share(level)) < TARGET_MS[usize::from(level - 1)] * 0.8
+                && above.max(now * page.share(level)) < TARGET_MS[usize::from(level - 1)] * 0.8
         });
-        // (one level costs a little more, whatever the estimate says)
-        highest.or_else(|| (!COSTLY.contains(&next)).then_some(next))
+        // (one level costs a little more, whatever the estimate says, unless its picture is larger)
+        let picture = |level: u8| Profile(level).page_picture(page.ratio);
+        highest.or_else(|| (!COSTLY.contains(&next) && picture(next) == picture(self.level)).then_some(next))
     }
 
     pub fn profile(&self) -> Profile {
@@ -487,6 +538,7 @@ impl Automatic {
             if let Some((from, to, above)) = page.comparing.filter(|_| self.times.count == HISTORY) {
                 let dearer = (above / render_average.max(0.1)).clamp(1.0, DEARER_MAX);
                 COSTLY.into_iter().filter(|at| from >= *at && to < *at).for_each(|at| page.dearer[usize::from(at)] = dearer);
+                page.learn_pixels(from, to, render_average / above.max(0.1));
                 page.comparing = None;
             }
         }
@@ -542,7 +594,7 @@ impl Automatic {
             page.lasting = [f32::INFINITY, 0.0];
             let failed = !up && page.climbed_ms < PAGE_TRIED_MS;
             if up {
-                page.slowest[0] *= drawing_share(next) / drawing_share(previous);
+                page.slowest[0] *= page.share(next) / page.share(previous);
                 page.climbed_ms = 0.0;
             } else {
                 page.slowest = [0.0; 2];
@@ -551,6 +603,8 @@ impl Automatic {
             }
             for at in COSTLY.into_iter().filter(|at| previous >= *at && next < *at) {
                 page.failed[usize::from(at)] = if failed { page.failed[usize::from(at)] + 1 } else { 0 };
+            }
+            if !up {
                 page.comparing = Some((previous, next, self.render_times.mean()));
             }
         }
@@ -726,6 +780,58 @@ mod tests {
         let levels = page(false, 3600.0, 4.0, |level, at| if level > 16 && at > 8.0 { 40.0 } else { 6.0 });
         assert!(levels.iter().filter(|l| l.1 > 16).count() <= 4, "{levels:?}");
         assert_eq!(levels.last().unwrap().1, 16, "{levels:?}");
+    }
+
+    #[test]
+    fn the_lowest_levels_draw_half_a_dense_screen_and_keep_text_readable() {
+        for (ratio, share, least) in [(3.0, 0.5, 0.5), (2.0, 0.75, 0.5), (1.5, 1.0, 1.0 / 1.5), (1.0, 1.0, 1.0), (0.8, 1.0, 1.0)] {
+            assert_eq!(Profile::at(3).page_picture(ratio), share);
+            assert_eq!(Profile::at(2).page_picture(ratio), share);
+            assert_eq!(Profile::at(1).page_picture(ratio), least);
+            assert_eq!(Profile::at(4).page_picture(ratio), 1.0);
+        }
+    }
+
+    /// A dense screen on a chip that has room at half the size, but not at the
+    /// whole: the picture does not change its size again and again.
+    #[test]
+    fn a_page_on_a_dense_screen_does_not_change_its_size_in_turns() {
+        for (full, ratio) in [60.0, 100.0, 160.0, 300.0].into_iter().flat_map(|full| [(full, 2.0), (full, 3.0)]) {
+            for pixels in [0.5, 0.7, 0.9] {
+                let mut automatic = Automatic::for_page(false);
+                automatic.set_page_ratio(ratio);
+                let (mut at, mut sizes) = (0.0, 0);
+                while at < 1_800_000.0 {
+                    let level = automatic.level;
+                    let steps = COSTLY.iter().filter(|&&costly| level < costly).fold(0.95f32.powi(i32::from(21 - level)), |share, _| share * 0.75);
+                    let drawing = full * steps * (1.0 - pixels + pixels * Profile(level).page_picture(ratio).powi(2));
+                    let ms = drawing.max(16.7);
+                    at += ms;
+                    automatic.observe(ms, Some(drawing.into()));
+                    if let Some(step) = automatic.take_step() {
+                        sizes += usize::from(Profile(step.from).page_picture(ratio) != Profile(step.to).page_picture(ratio));
+                    }
+                }
+                assert!(sizes <= 3, "{full} ms, {ratio}, {pixels}: {sizes} changes of size in half an hour");
+            }
+        }
+    }
+
+    /// What a heavy minute seemed to say about the pixels does not hold a quick
+    /// device with a dense screen down afterwards.
+    #[test]
+    fn a_page_on_a_dense_screen_gets_its_whole_picture_back() {
+        let mut automatic = Automatic::for_page(false);
+        automatic.set_page_ratio(3.0);
+        let (mut at, mut lowest) = (0.0, MAX_LEVEL);
+        while at < 900_000.0 {
+            let drawing: f32 = if (60_000.0..120_000.0).contains(&at) { 305.0 } else { 6.0 };
+            let ms = drawing.max(16.7);
+            at += ms;
+            automatic.observe(ms, Some(drawing.into()));
+            lowest = lowest.min(automatic.level);
+        }
+        assert_eq!((lowest, automatic.level), (1, MAX_LEVEL));
     }
 
     #[test]

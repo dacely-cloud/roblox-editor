@@ -197,6 +197,8 @@ pub struct Game {
     pub(crate) preview_quality: Option<roblox_editor_render::quality::Profile>,
     /// The website player's automatic quality, until the page or the player chooses a level.
     pub(crate) page_quality: Option<crate::page_quality::PageQuality>,
+    /// This is the website's player, whose 3D picture is smaller on the lowest levels.
+    pub(crate) page_picture: bool,
     pub(crate) quality_frame_at: Option<(roblox_editor_core::time::Instant, bool)>,
     pub(crate) quality_cpu_ms: f32,
     /// The document's Highlights, kept from its change journal (viewport.rs).
@@ -600,6 +602,7 @@ impl Game {
             automatic_quality,
             preview_quality: None,
             page_quality: None,
+            page_picture: false,
             quality_frame_at: None,
             quality_cpu_ms: 0.0,
             highlight_index: None,

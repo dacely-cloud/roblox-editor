@@ -3632,7 +3632,8 @@ impl Game {
             .parse::<f32>()
             .unwrap_or(100.0)
             / 100.0;
-        let res_scale = if bg_server { (scale * 0.75).clamp(0.5, 0.75) } else { scale };
+        let ratio = ctx.native_pixels_per_point().unwrap_or_else(|| ctx.pixels_per_point());
+        let res_scale = if bg_server { (scale * 0.75).clamp(0.5, 0.75) } else { scale * self.picture_share(ratio, quality) };
         size = size.map(|n| (n as f32 * res_scale).round().max(1.0) as u32);
         let (globals, postfx, lights, shadows, sun_cascades) = {
             let _l = roblox_editor_core::bench::scope("lighting");
