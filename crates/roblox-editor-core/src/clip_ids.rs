@@ -26,6 +26,8 @@ pub struct ClipIds {
     room: usize,
     /// Clips that nobody registered yet, in a game that registers clips.
     ahead: Option<VecDeque<Ref>>,
+    /// Whether the scripts of the game were read for calls that register clips.
+    read: bool,
     /// The IDs that a copy was made ahead for.
     made: FxHashSet<Box<str>>,
     /// Copies of clips that changed since.
@@ -48,15 +50,20 @@ impl ClipIds {
         }
     }
 
-    /// The first clip was registered: more will be. `clips` are those that
-    /// the game holds.
+    /// Whether nobody asked this before, and no clip was registered yet.
+    pub fn read_scripts(&mut self) -> bool {
+        !std::mem::replace(&mut self.read, true) && self.ahead.is_none()
+    }
+
+    /// Clips will be registered. `clips` are those that the game holds.
     pub fn expect(&mut self, clips: impl FnOnce() -> VecDeque<Ref>) {
         self.ahead.get_or_insert_with(clips);
     }
 
-    /// Whether there is work for `next` or `take_stale`.
+    /// Whether there is work for `read_scripts`, `next` or `take_stale`.
     pub fn busy(&self) -> bool {
-        !self.stale.is_empty() || self.ahead.as_ref().is_some_and(|clips| !clips.is_empty())
+        !self.read
+            || !self.stale.is_empty() || self.ahead.as_ref().is_some_and(|clips| !clips.is_empty())
     }
 
     /// The next clip to look at before it is registered.
