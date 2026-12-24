@@ -247,6 +247,8 @@ mod tests {
             rtt: None,
             persistent_loaded: false,
             changes,
+            clock: [0.0; 2],
+            clocks: vec![],
             scripts: vec![],
             calls: vec![],
             streamed: vec![],
@@ -273,7 +275,7 @@ mod tests {
         let velocities: Vec<_> = parts.iter().enumerate().map(|(i, r)| (*r, Some(speed(i)))).chain([(still, None)]).collect();
         let spins: Vec<_> = parts.iter().enumerate().skip(7).map(|(i, r)| (*r, (i % 9 != 0).then(|| (speed(i), speed(i + 40))))).collect();
         frame.put_motion(velocities, spins);
-        let sent = || update(vec![], None);
+        let sent = || Update { clock: [1.5, 2.5], clocks: vec![(still, [0.1, f64::MIN_POSITIVE])], ..update(vec![], None) };
         for (changes, frame) in [
             (changes, Some(Box::new(frame))),
             (vec![], None),
@@ -291,6 +293,37 @@ mod tests {
                     assert!(decode_update(&packed[..cut]).is_err());
                 }
             }
+        }
+    }
+
+    /// `cargo test … -- --ignored --nocapture`: what 20 walking players of 16
+    /// parts are on the line, with and without their clocks.
+    #[test]
+    #[ignore = "a measurement"]
+    fn size_of_twenty_players() {
+        let players: Vec<Vec<Ref>> = (0..20).map(|_| (0..16).map(|_| Ref::new()).collect()).collect();
+        for told in [false, true] {
+            let mut spent = Vec::new();
+            let mut size = 0;
+            for step in 0..2000 {
+                let changes = players.iter().flatten().map(|r| Change::Moved(*r, place(step as f32))).collect();
+                let mut frame = simulation::Frame::default();
+                let speed = |i: usize| Vec3::new(i as f32, step as f32, 0.0);
+                let each = || players.iter().enumerate().flat_map(|(i, p)| p.iter().map(move |r| (i, *r)));
+                frame.put_motion(
+                    each().map(|(i, r)| (r, Some(speed(i)))).collect(),
+                    each().map(|(i, r)| (r, Some((speed(i), speed(i + 40))))).collect(),
+                );
+                let at = f64::from(step) / 60.0;
+                let clocks = players.iter().filter(|_| told).map(|p| (p[0], [at - 1.0 / 60.0, at])).collect();
+                let whole = Update { clock: [at, at], clocks, ..update(changes, Some(Box::new(frame))) };
+                let from = std::time::Instant::now();
+                let sent = encode_update(whole).unwrap();
+                spent.push(from.elapsed().as_secs_f64() * 1e6);
+                size = std::hint::black_box(sent).len();
+            }
+            spent.sort_by(f64::total_cmp);
+            println!("clocks {told}: {size} bytes a step, {:.1} us at the median, {:.1} at the 99th percentile", spent[1000], spent[1980]);
         }
     }
 
