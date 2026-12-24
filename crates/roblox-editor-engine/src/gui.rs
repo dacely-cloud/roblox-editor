@@ -4633,7 +4633,6 @@ mod tests {
         assert!(matches!(clip_mesh_front(&m, |_| 5.0, mech::NEAR), std::borrow::Cow::Borrowed(_)));
     }
 
-    /// GUI images get halved copies with premultiplied means (odd edges kept).
     /// Pictures asked for together keep to the memory limits as they arrive:
     /// one too large by then is dropped for a smaller decode, not kept.
     #[test]
@@ -4657,6 +4656,7 @@ mod tests {
         assert!(gui.images.contains_key("small") && !gui.mips.contains_key("small"));
     }
 
+    /// GUI images get halved copies with premultiplied means (odd edges kept).
     #[test]
     fn half_image_box_filter() {
         let px = |a: u8| Color32::from_rgba_premultiplied(a, a, a, a);
