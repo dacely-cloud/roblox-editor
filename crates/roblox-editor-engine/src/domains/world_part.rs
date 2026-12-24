@@ -104,6 +104,8 @@ pub struct Graph {
     /// Active articulated joints, kept apart from rigid assemblies.
     mechanical: HashMap<Ref, (u8, Ref, Ref)>,
     mechanisms: std::cell::OnceCell<std::sync::Arc<mechanism::Mechanisms>>,
+    /// Mechanical joints read for single owners since `mechanisms` was dropped.
+    owner_walk: std::cell::Cell<usize>,
     /// Attachment → the constraints naming it (moving one moves the constraint).
     att: HashMap<Ref, Vec<Ref>>,
     /// Part → the joint its place in its assembly's member order came from
@@ -803,6 +805,7 @@ impl Graph {
             return;
         }
         self.mechanisms.take();
+        self.owner_walk.set(0);
         let _b = roblox_editor_core::bench::scope("joint_graph_update");
         roblox_editor_core::bench::add("count: jg_marks", marks.len() as f64, 1);
         roblox_editor_core::bench::add("count: jg_joints", dj.len() as f64, 1);
