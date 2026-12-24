@@ -2869,7 +2869,13 @@ function M.__rs_install_params()
         RaycastParams = setmetatable({}, { __mode = "k" }),
         OverlapParams = setmetatable({}, { __mode = "k" }),
         CatalogSearchParams = setmetatable({}, { __mode = "k" }),
+        -- Raised by every RaycastParams / OverlapParams made or written: the
+        -- engine keeps what it read of them until then (runtime_ext.rs params_filter).
+        version = 0,
     }
+    local function params_written()
+        params_data.version += 1
+    end
     local filter_lists = {
         FilterDescendantsInstances = true,
         ExcludeInstances = true,
@@ -3048,8 +3054,10 @@ function M.__rs_install_params()
             local kind = typeof(added)
             if kind == "Instance" then
                 list[#list + 1] = added
+                params_written()
             elseif kind == "table" then
                 local why = params_list_read(list, added, 298)
+                params_written()
                 if why then error(why, 0) end
             else
                 error("Expected a table or Instance", 0)
@@ -3086,19 +3094,23 @@ function M.__rs_install_params()
                     if filter_lists[key] then
                         if val == nil and key ~= "FilterDescendantsInstances" then
                             data[key] = nil
+                            params_written()
                             return
                         end
                         local list = {}
                         data[key] = list
+                        params_written()
                         if type(val) ~= "table" then
                             error("Invalid value type; expected a table", 0)
                         end
                         local why = params_list_read(list, val, 297)
+                        params_written()
                         if why then error(why, 0) end
                         return
                     end
                     local cast = params_casts[key]
                     data[key] = if cast then cast(val) else val
+                    params_written()
                 end
                 local mt = {}
                 local obj = rs_params_object(mt)
@@ -3109,6 +3121,7 @@ function M.__rs_install_params()
                 mt.__tostring = text_fn(data)
                 mt.__eq = eq_fn
                 stored[obj] = data
+                params_written()
                 return obj
             end,
         }
