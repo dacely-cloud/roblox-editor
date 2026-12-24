@@ -1734,6 +1734,68 @@ fn pose_close(a: Xform, b: Xform) -> bool {
     (0..3).all(|i| (a.rot.col(i) - b.rot.col(i)).length_squared() <= EPS2)
 }
 
+/// Where the edited `joint` puts its child: the part it is reached from went
+/// from `before` to `after`, the child is at `child_before`, and `forward`
+/// says that the child is Part1.
+fn edited_pose(
+    d: &Document,
+    joint: Ref,
+    edit: &JointPoseEdit,
+    forward: bool,
+    (before, after): (Xform, Xform),
+    child_before: Xform,
+) -> Option<Xform> {
+    let (_, _, c0, c1) = roblox_editor_core::body::joint_frames(d, joint)?;
+    let (a, b) = if forward { (before, child_before) } else { (child_before, before) };
+    let relative = |a: Xform, b: Xform| Xform {
+        pos: a.rot.transpose() * (b.pos - a.pos),
+        rot: a.rot.transpose() * b.rot,
+    };
+    // Only Motor / Motor6D carry a stepped Transform / CurrentAngle between
+    // C0 and C1; rigid Weld / Snap / Glue joints always satisfy Part1 = Part0 * C0 * C1^-1.
+    let is_motor = d.class_of(joint).is_some_and(|c| matches!(c.as_str(), "Motor" | "Motor6D"));
+    // (a kinematic AnimationConstraint places its parts through
+    // its Transform: REE animation_constraints "enabled now true")
+    let posed = d.class_of(joint).is_some_and(|c| c == "AnimationConstraint");
+    let offset = match edit {
+        JointPoseEdit::Activate if posed => {
+            let t = xf(d, joint, "Transform").unwrap_or(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY });
+            cf_mul(&cf_mul(&c0, &t), &cf_inv(&c1))
+        }
+        JointPoseEdit::Activate => cf_mul(&c0, &cf_inv(&c1)),
+        JointPoseEdit::C0(old) if is_motor => cf_mul(&cf_mul(&c0, &cf_inv(old)), &relative(a, b)),
+        JointPoseEdit::C1(old) if is_motor => cf_mul(&relative(a, b), &cf_mul(old, &cf_inv(&c1))),
+        JointPoseEdit::C0(_) | JointPoseEdit::C1(_) => cf_mul(&c0, &cf_inv(&c1)),
+    };
+    Some(cf_mul(&after, &if forward { offset } else { cf_inv(&offset) }))
+}
+
+/// The moves of one edited joint that holds a part nothing else is joined to
+/// (a wheel, a door, a lid): that part's own, without walking the assembly.
+/// Every other part is reached from the root without passing it, so it stays.
+/// None: the joint is not that kind, or the part is a root the others follow.
+fn end_part_moves(d: &Document, g: &Graph, joint: Ref, edit: &JointPoseEdit) -> Option<Vec<(Ref, Xform)>> {
+    let (p0, p1) = g.recs.get(&joint).and_then(|rec| rec.edge)?;
+    let only = |p: Ref| g.joints.get(&p).is_some_and(|joints| joints[..] == [joint]) && !anchored(d, p);
+    let forward = only(p1);
+    if p0 == p1 || !forward && !only(p0) {
+        return None;
+    }
+    let (parent, child) = if forward { (p0, p1) } else { (p1, p0) };
+    // (a pair of parts: both are ends, and the one that is no root moves)
+    let root = g.root(d, child);
+    let (parent, child, forward) = if root != child {
+        (parent, child, forward)
+    } else if only(parent) {
+        (child, parent, !forward)
+    } else {
+        return None;
+    };
+    let (at, child_before) = (xf(d, parent, "CFrame")?, xf(d, child, "CFrame")?);
+    let child_after = edited_pose(d, joint, edit, forward, (at, at), child_before)?;
+    Some(if child_after == child_before { Vec::new() } else { vec![(child, child_after.orthonormalized())] })
+}
+
 /// Breadth-first from `starts` (held where they are) along the rigid
 /// joints, posing each part from the one it was reached by; with `only`,
 /// into those parts alone (the rest keep their poses).
@@ -1746,7 +1808,6 @@ fn pose_walk(
     posed: &mut HashSet<Ref>,
     writes: &mut Vec<(Ref, Xform)>,
 ) {
-    use roblox_editor_core::body::joint_frames;
     let mut queue = VecDeque::new();
     for root in starts {
         posed.insert(root);
@@ -1782,29 +1843,8 @@ fn pose_walk(
             posed.insert(child);
             let Some(child_before) = xf(d, child, "CFrame") else { continue };
             let mut child_after = child_before;
-            if let Some((edit, (_, _, c0, c1))) = edits.get(j).zip(joint_frames(d, *j)) {
-                let (a, b) = if forward { (before, child_before) } else { (child_before, before) };
-                let relative = |a: Xform, b: Xform| Xform {
-                    pos: a.rot.transpose() * (b.pos - a.pos),
-                    rot: a.rot.transpose() * b.rot,
-                };
-                // Only Motor / Motor6D carry a stepped Transform / CurrentAngle between
-                // C0 and C1; rigid Weld / Snap / Glue joints always satisfy Part1 = Part0 * C0 * C1^-1.
-                let is_motor = d.class_of(*j).is_some_and(|c| matches!(c.as_str(), "Motor" | "Motor6D"));
-                // (a kinematic AnimationConstraint places its parts through
-                // its Transform: REE animation_constraints "enabled now true")
-                let posed = d.class_of(*j).is_some_and(|c| c == "AnimationConstraint");
-                let offset = match edit {
-                    JointPoseEdit::Activate if posed => {
-                        let t = xf(d, *j, "Transform").unwrap_or(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY });
-                        cf_mul(&cf_mul(&c0, &t), &cf_inv(&c1))
-                    }
-                    JointPoseEdit::Activate => cf_mul(&c0, &cf_inv(&c1)),
-                    JointPoseEdit::C0(old) if is_motor => cf_mul(&cf_mul(&c0, &cf_inv(old)), &relative(a, b)),
-                    JointPoseEdit::C1(old) if is_motor => cf_mul(&relative(a, b), &cf_mul(old, &cf_inv(&c1))),
-                    JointPoseEdit::C0(_) | JointPoseEdit::C1(_) => cf_mul(&c0, &cf_inv(&c1)),
-                };
-                child_after = cf_mul(&after, &if forward { offset } else { cf_inv(&offset) });
+            if let Some(edited) = edits.get(j).and_then(|edit| edited_pose(d, *j, edit, forward, (before, after), child_before)) {
+                child_after = edited;
             } else if before != after {
                 child_after = Xform {
                     pos: after.apply(before.rot.transpose() * (child_before.pos - before.pos)),
@@ -1876,6 +1916,15 @@ pub(crate) fn joint_property_moves_opts(
                 ("C1", Some(Variant::CFrame(old))) => JointPoseEdit::C1(Xform::from_cframe(old)),
                 _ => JointPoseEdit::Activate,
             };
+            if arrived_part.is_none() {
+                if let Some(moves) = end_part_moves(d, g, r, &edit) {
+                    if graph_check() {
+                        let walked = joint_pose_moves(d, g, &HashMap::from_iter([(r, edit)]), None);
+                        assert!(moves == walked, "one joint moves {moves:?}, the walk {walked:?}");
+                    }
+                    return moves;
+                }
+            }
             HashMap::from_iter([(r, edit)])
         };
         let arrived: Option<HashSet<Ref>> = arrived_part.map(|p| HashSet::from_iter([p]));
@@ -4814,5 +4863,74 @@ mod tests {
             child.Parent = m
             assert(m.Origin == child, "Model.Origin should resolve child named Origin")
         "#).exec().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod end_part_tests {
+    use super::*;
+    use rbx_dom_weak::{types::CFrame, InstanceBuilder as I};
+
+    fn frame(k: f32) -> Variant {
+        let turn = Mat3::from_euler(glam::EulerRot::XYZ, k * 0.7, k * -0.3, k * 0.2);
+        let frame: CFrame = Xform { pos: Vec3::new(k, 2.0 - k, k * 0.5), rot: turn }.to_cframe();
+        Variant::CFrame(frame)
+    }
+
+    /// One edited joint of an end part gives what the walk over the whole
+    /// assembly gives: whichever side the end is on, whoever is the root.
+    #[test]
+    fn an_end_part_moves_as_the_whole_walk_moves_it() {
+        let mut taken = 0;
+        for class in ["Weld", "Motor6D"] {
+            for anchors in [&[][..], &[0], &[3], &[0, 3], &[0, 1, 2, 3, 4]] {
+                for heavy in 0..5usize {
+                    // 0 - 1 - 2, 1 - 3 (Part0 the far side) and 5 - 4 apart
+                    let mut d = Document::new_place();
+                    let ws = d.workspace().unwrap();
+                    let parts: Vec<Ref> = (0..6usize)
+                        .map(|i| {
+                            let part = I::new("Part")
+                                .with_property("CFrame", frame(i as f32))
+                                .with_property("RootPriority", if i == heavy { 5 } else { 0 })
+                                .with_property("Anchored", anchors.contains(&i));
+                            d.dom.insert(ws, part)
+                        })
+                        .collect();
+                    let joints: Vec<Ref> = [(0, 1), (1, 2), (3, 1), (5, 4)]
+                        .iter()
+                        .map(|&(a, b)| {
+                            let joint = I::new(class)
+                                .with_property("Part0", parts[a])
+                                .with_property("Part1", parts[b])
+                                .with_property("C0", frame(0.3))
+                                .with_property("C1", frame(-0.4));
+                            d.dom.insert(ws, joint)
+                        })
+                        .collect();
+                    d.mark_tree(ws);
+                    let old = Xform::from_cframe(match &frame(0.9) {
+                        Variant::CFrame(c) => c,
+                        _ => unreachable!(),
+                    });
+                    with_graph(&d, |g| {
+                        for &joint in &joints {
+                            let (a, b) = g.recs[&joint].edge.unwrap();
+                            if anchored(&d, a) && anchored(&d, b) {
+                                continue;
+                            }
+                            for edit in [JointPoseEdit::Activate, JointPoseEdit::C0(old), JointPoseEdit::C1(old)] {
+                                let Some(moves) = end_part_moves(&d, g, joint, &edit) else { continue };
+                                let walked = joint_pose_moves(&d, g, &HashMap::from_iter([(joint, edit)]), None);
+                                assert_eq!(moves, walked, "{class}, anchored {anchors:?}, root {heavy}");
+                                assert_eq!(moves.len(), 1);
+                                taken += 1;
+                            }
+                        }
+                    });
+                }
+            }
+        }
+        assert!(taken > 200, "{taken}");
     }
 }
