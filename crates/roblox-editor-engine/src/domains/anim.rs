@@ -3734,7 +3734,8 @@ assert(math.abs(poses[1].CFrame.Position.Y - 3.0) < 1e-4, "pose Y=" .. tostring(
 -- Registered clip round-trip
 local regId = KSP:RegisterKeyframeSequence(clip)
 local regClip = KSP:GetKeyframeSequenceAsync(regId)
-assert(regClip == clip, "registered clip must be returned as-is")
+assert(regClip ~= clip and #regClip:GetKeyframes() == #clip:GetKeyframes(), "a copy of the registered clip")
+assert(KSP:RegisterKeyframeSequence(regClip) == regId, "the copy holds the same")
 
 -- Invalid id errors rather than returning an empty KeyframeSequence
 local okBad = pcall(function() return KSP:GetKeyframeSequenceAsync("not-a-valid-id") end)
