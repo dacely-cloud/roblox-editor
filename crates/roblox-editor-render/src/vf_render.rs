@@ -22,7 +22,7 @@ use glam::{Mat4, Vec3};
 use rbx_dom_weak::types::Ref;
 
 use super::{
-    draw_key, pass_of, radius_of, shows, sphere_visible, frustum, to_raw, transparent_order, Globals,
+    corner_sphere, corners_box, draw_key, leaves_box, pass_of, radius_of, shows, sphere_visible, frustum, to_raw, transparent_order, Globals,
     InstanceRaw, Pass, Renderer, TexMode, DEPTH_FORMAT, HDR_FORMAT,
 };
 use roblox_editor_core::math::Xform;
@@ -550,7 +550,9 @@ impl Renderer {
         let gather = roblox_editor_core::bench::scope("vf_gather");
         for preps in self.vf.items.get(&vf).into_iter().flat_map(|m| m.values()) {
             for p in preps {
-                if !sphere_visible(&planes, p.pos - cam, p.radius) {
+                let posed = corners_box(&self.meshes, &self.skin, p.key.0).filter(|corners| leaves_box(*corners));
+                let (centre, radius) = posed.map_or((p.pos, p.radius), |corners| corner_sphere(&p.raw, corners));
+                if !sphere_visible(&planes, centre - cam, radius) {
                     continue;
                 }
                 match p.class {

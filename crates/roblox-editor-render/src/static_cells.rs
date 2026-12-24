@@ -221,6 +221,11 @@ impl StaticLayout {
         }
     }
 
+    /// The items in cell `cell`.
+    pub(super) fn members(&self, cell: u32) -> impl Iterator<Item = Ref> + '_ {
+        self.cells.list[cell as usize].members.iter().copied()
+    }
+
     /// `item` leaves its cell (before its state changes): its slots, if
     /// any, must be hidden first (`hide`).
     pub(super) fn leave(&mut self, r: Ref, item: &mut Item) {
