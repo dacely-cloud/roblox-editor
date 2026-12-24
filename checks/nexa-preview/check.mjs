@@ -290,6 +290,10 @@ async function verify(browser, host, origin, layout, size) {
     inPlayer = beside(player);
     await inPlayer(keepFrames);
   }
+  // A pipeline made the usual way holds the page until it is compiled (render/src/ahead.rs).
+  async function neverHeldThePage() {
+    if (inPlayer) assert.deepEqual(await inPlayer('self.__rswAhead.blocking()'), [], 'Every pipeline must compile beside the picture');
+  }
   // A player that lost its GPU draws in the page from then on, with what the browser still has.
   async function watchReopened() {
     const page = beside();
@@ -695,6 +699,7 @@ async function verify(browser, host, origin, layout, size) {
       console.log('HUD quality controls, anti-aliasing and Restart checked.');
     }
     await command('stop', 'stopped');
+    await neverHeldThePage();
     console.log(occlusion ? 'The pillar occluded only the panel center when AlwaysOnTop was off.'
       : 'Game HUD persisted while H hid and restored chat, health and tool controls.');
     return;
@@ -718,6 +723,7 @@ async function verify(browser, host, origin, layout, size) {
   assert.ok(await screenshot() === original, 'Stop must restore the original scene');
   await turnCamera();
   assert.ok(await screenshot() !== original, 'The stopped scene must orbit with the mouse');
+  await neverHeldThePage();
   assert.deepEqual(new Set(requests), new Set([host + '/', ...Array.from(assets.keys(), name => origin + '/preview/' + name)]));
   console.log(extension, 'cross-origin load, animation, restart, restore and offline checks passed.');
 }

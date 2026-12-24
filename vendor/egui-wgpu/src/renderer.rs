@@ -245,6 +245,9 @@ pub struct RendererOptions {
     ///
     /// See also <https://github.com/emilk/egui/issues/5295>.
     pub predictable_texture_filtering: bool,
+
+    /// roblox-editor: runs what makes the pipeline. Defaults to just that.
+    pub make_pipeline: fn(&mut dyn FnMut()),
 }
 
 impl RendererOptions {
@@ -256,6 +259,7 @@ impl RendererOptions {
         depth_stencil_format: None,
         dithering: false,
         predictable_texture_filtering: true,
+        make_pipeline: |make| make(),
     };
 }
 
@@ -266,6 +270,7 @@ impl Default for RendererOptions {
             depth_stencil_format: None,
             dithering: true,
             predictable_texture_filtering: false,
+            make_pipeline: |make| make(),
         }
     }
 }
@@ -334,6 +339,11 @@ pub struct Renderer {
 }
 
 impl Renderer {
+    /// roblox-editor: the bind group layout of the textures it draws with.
+    pub fn texture_layout(&self) -> &wgpu::BindGroupLayout {
+        &self.texture_bind_group_layout
+    }
+
     /// Creates a renderer for a egui UI.
     ///
     /// `output_color_format` should preferably be [`wgpu::TextureFormat::Rgba8Unorm`] or
@@ -446,9 +456,10 @@ impl Renderer {
                 bias: wgpu::DepthBiasState::default(),
             });
 
-        let pipeline = {
+        let mut pipeline = None;
+        (options.make_pipeline)(&mut || {
             profiling::scope!("create_render_pipeline");
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            pipeline = Some(device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("egui_pipeline"),
                 layout: Some(&pipeline_layout),
                 vertex: wgpu::VertexState {
@@ -473,7 +484,7 @@ impl Renderer {
                     polygon_mode: wgpu::PolygonMode::default(),
                     strip_index_format: None,
                 },
-                depth_stencil,
+                depth_stencil: depth_stencil.clone(),
                 multisample: wgpu::MultisampleState {
                     alpha_to_coverage_enabled: false,
                     count: options.msaa_samples.max(1),
@@ -509,8 +520,9 @@ impl Renderer {
                 multiview_mask: None,
                 cache: None,
             }
-        )
-        };
+        ));
+        });
+        let pipeline = pipeline.expect("make_pipeline runs what it is given");
 
         const VERTEX_BUFFER_START_CAPACITY: wgpu::BufferAddress =
             (core::mem::size_of::<Vertex>() * 1024) as _;

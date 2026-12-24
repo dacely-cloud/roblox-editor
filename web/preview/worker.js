@@ -212,6 +212,8 @@ function pipelinesAhead() {
   let asked = 0;
   let skipped = 0;
   let fault = '';
+  // The WebGPU pipelines that the browser had to stop for.
+  let blocking = [];
   // Number to what still compiles, oldest first.
   const open = new Map();
   const done = [];
@@ -231,8 +233,10 @@ function pipelinesAhead() {
     skipped: () => skipped,
     leaveOut: () => { skipped++; },
     fault: () => fault,
+    blocking: () => blocking,
     forget() {
       fault = '';
+      blocking = [];
       open.clear();
     },
     ready(number) {
@@ -245,27 +249,43 @@ function pipelinesAhead() {
 
   const gpu = self.GPUDevice?.prototype;
   if (gpu?.createRenderPipelineAsync) {
-    const {createRenderPipeline, createRenderPipelineAsync} = gpu;
+    const {createRenderPipelineAsync, createComputePipelineAsync} = gpu;
+    const stops = create => function (descriptor) {
+      blocking.push(descriptor.label);
+      return create.call(this, descriptor);
+    };
+    const createRenderPipeline = stops(gpu.createRenderPipeline);
+    const createComputePipeline = stops(gpu.createComputePipeline);
     class Pipeline {
-      constructor(device, descriptor) {
+      constructor(device, descriptor, create, createBeside) {
         this.device = device;
         this.descriptor = descriptor;
+        this.create = create;
         this.soft = soft;
         const number = ++asked;
         open.set(number, this);
-        createRenderPipelineAsync.call(device, descriptor)
+        createBeside.call(device, descriptor)
           .then(real => { this.real ??= real; }, nothing)
           .finally(() => { this.tried = true; open.delete(number); });
       }
       // Made the usual way if it is needed at once, or to report what is wrong with it.
       get now() {
-        this.real ??= createRenderPipeline.call(this.device, this.descriptor);
+        this.real ??= this.create.call(this.device, this.descriptor);
         return this.real;
       }
       getBindGroupLayout(index) { return this.now.getBindGroupLayout(index); }
     }
     gpu.createRenderPipeline = function (descriptor) {
-      return making ? new Pipeline(this, descriptor) : createRenderPipeline.call(this, descriptor);
+      return making ? new Pipeline(this, descriptor, createRenderPipeline, createRenderPipelineAsync) : createRenderPipeline.call(this, descriptor);
+    };
+    gpu.createComputePipeline = function (descriptor) {
+      return making ? new Pipeline(this, descriptor, createComputePipeline, createComputePipelineAsync) : createComputePipeline.call(this, descriptor);
+    };
+    // What is computed is kept, so it is never left out.
+    const compute = GPUComputePassEncoder.prototype;
+    const setComputePipeline = compute.setPipeline;
+    compute.setPipeline = function (pipeline) {
+      setComputePipeline.call(this, pipeline instanceof Pipeline ? pipeline.now : pipeline);
     };
     const pass = GPURenderPassEncoder.prototype;
     const {setPipeline} = pass;

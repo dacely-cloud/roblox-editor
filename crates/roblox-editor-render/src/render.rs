@@ -4220,7 +4220,7 @@ struct ViewportPipelines {
     plain_spec: std::sync::Arc<std::sync::Mutex<HashMap<u32, Option<[wgpu::RenderPipeline; 2]>>>>,
     /// The same in a browser (`browser_spec`), by mask, textured and two-sided.
     #[cfg(target_arch = "wasm32")]
-    plain_spec: std::cell::RefCell<HashMap<(u32, bool, bool), BrowserSpec>>,
+    plain_spec: std::cell::RefCell<HashMap<(u32, bool, bool), (wgpu::RenderPipeline, crate::ahead::Ticket)>>,
     plain_src: (std::sync::Arc<String>, wgpu::PipelineLayout, wgpu::MultisampleState),
     transparent_culled: std::sync::OnceLock<wgpu::RenderPipeline>,
     glass: std::sync::OnceLock<wgpu::RenderPipeline>,
@@ -5297,14 +5297,10 @@ fn spec_pipelines_for(device: &wgpu::Device) -> bool {
     !is_intel_anv && !(info.backend == wgpu::Backend::Vulkan && crate::gpu_caps::is_low_vram_global())
 }
 
-/// A specialised pipeline a browser compiles beside the picture.
-#[cfg(target_arch = "wasm32")]
-struct BrowserSpec {
-    pipeline: wgpu::RenderPipeline,
-    ticket: crate::ahead::Ticket,
-    /// Drawn with from the start, its draws left out until it is ready (`ahead::soft`).
-    /// Otherwise the general pipeline draws until then.
-    alone: bool,
+fn highlight_pass(device: &wgpu::Device, samples: u32) -> crate::highlight::HighlightPass {
+    crate::with_shader_stack(|| {
+        crate::ahead::soft(|| crate::highlight::HighlightPass::new(device, DISPLAY_FORMAT, DEPTH_FORMAT, samples, std::mem::size_of::<Vertex>() as u64))
+    })
 }
 
 /// The frame-wide conditions fs_part branches on (shader.wgsl SPEC_MASK).
@@ -5395,28 +5391,17 @@ fn opaque_part_pipeline_inner(
 
 impl ViewportPipelines {
     /// The pipeline of an opaque run without special kinds, specialised to `mask`. None while
-    /// the general one has to draw it.
-    ///
-    /// The loading screen waits for every pipeline the first picture asks for, so that one
-    /// asks for no general pipeline as well. The general one follows once the specialised one
-    /// is ready: it draws while a later mask compiles.
+    /// it compiles beside the pictures, which the general one draws until then.
     #[cfg(target_arch = "wasm32")]
     fn browser_spec(&self, device: &wgpu::Device, mask: u32, textured: bool, two_sided: bool) -> Option<wgpu::RenderPipeline> {
-        let general = if two_sided { &self.opaque_two_sided } else { &self.opaque };
         let mut made = self.plain_spec.borrow_mut();
-        let spec = made.entry((mask, textured, two_sided)).or_insert_with(|| {
+        let (pipeline, ticket) = made.entry((mask, textured, two_sided)).or_insert_with(|| {
             let (base, layout, ms) = &self.plain_src;
             let src = (std::sync::Arc::new(spec_source(base, textured, false, Some(mask))), layout.clone(), *ms);
-            let make = || opaque_part_pipeline(device, &src, (!two_sided).then_some(wgpu::Face::Back));
-            let alone = general.get().is_none();
-            let pipeline = if alone { crate::ahead::soft(make) } else { crate::ahead::make(make) };
-            BrowserSpec { pipeline, ticket: crate::ahead::asked(), alone }
+            let pipeline = crate::ahead::make(|| opaque_part_pipeline(device, &src, (!two_sided).then_some(wgpu::Face::Back)));
+            (pipeline, crate::ahead::asked())
         });
-        let ready = spec.ticket.ready();
-        if ready && general.get().is_none() {
-            let _ = if two_sided { self.opaque_two_sided(device) } else { self.opaque(device) };
-        }
-        (ready || spec.alone).then(|| spec.pipeline.clone())
+        ticket.ready().then(|| pipeline.clone())
     }
 
     /// The plain pipelines specialised to `mask`, once made; asks a worker
@@ -9475,11 +9460,7 @@ impl Renderer {
                 }
             }
         }
-        let pass = self.highlight[slot].get_or_insert_with(|| {
-            crate::with_shader_stack(|| {
-                crate::ahead::soft(|| crate::highlight::HighlightPass::new(&rs.device, DISPLAY_FORMAT, DEPTH_FORMAT, t.samples, std::mem::size_of::<Vertex>() as u64))
-            })
-        });
+        let pass = self.highlight[slot].get_or_insert_with(|| highlight_pass(&rs.device, t.samples));
         let planes = frustum_rel(self.last_view_proj);
         pass.scratch_insts.clear();
         pass.scratch_runs.clear();
@@ -9688,40 +9669,41 @@ impl Renderer {
         let device = &rs.device;
         let samples = self.samples(rs, quality);
         let tier = (samples, quality.map(|profile| profile.level()));
-        let ticket = match self.prepared {
-            Some((ticket, before)) if before == tier => ticket,
-            _ => {
-                self.ensure_pipelines(rs, samples);
-                crate::ahead::make(|| self.postfx.ensure_depth_pipes(device, samples));
-                let viewport = self.pipelines(samples);
-                let low = quality.filter(|profile| profile.detail() < 2.0);
-                let low = low.and_then(|profile| viewport.opaque_low(device, usize::from(profile.shadow_tile_divisor() != 0), 0));
+        let kept = self.prepared.filter(|(_, before)| *before == tier);
+        if kept.is_none() {
+            self.ensure_pipelines(rs, samples);
+            crate::ahead::make(|| self.postfx.ensure_depth_pipes(device, samples));
+            let viewport = self.pipelines(samples);
+            if quality.is_none_or(|profile| profile.ssao()) {
+                viewport.ssao_down(device);
+                viewport.ssao_main(device);
+                viewport.ssao_blur_x(device);
+                viewport.ssao_blur_y(device);
+                viewport.ssao_apply(device);
+            }
+        }
+        let new = kept.is_none() || self.kinds != kinds;
+        if new {
+            self.kinds = kinds;
+            let viewport = self.pipelines(samples);
+            let low = quality.filter(|profile| profile.detail() < 2.0);
+            for two_sided in 0..=usize::from(kinds.two_sided) {
+                let low = low.and_then(|profile| viewport.opaque_low(device, usize::from(profile.shadow_tile_divisor() != 0), two_sided));
                 if low.is_none() {
-                    viewport.opaque(device);
+                    if two_sided == 0 { viewport.opaque(device) } else { viewport.opaque_two_sided(device) };
                     if self.caps.use_depth_prepass() {
-                        viewport.depth_prepass(device, 0);
+                        viewport.depth_prepass(device, two_sided);
                     }
                 }
-                if quality.is_none_or(|profile| profile.ssao()) {
-                    viewport.ssao_down(device);
-                    viewport.ssao_main(device);
-                    viewport.ssao_blur_x(device);
-                    viewport.ssao_blur_y(device);
-                    viewport.ssao_apply(device);
-                }
-                let ticket = crate::ahead::asked();
-                self.prepared = Some((ticket, tier));
-                // (the pass now in use belongs to the pictures that go on meanwhile)
-                if self.target.is_none() {
-                    self.configure_world_gui(rs, samples);
-                }
-                ticket
             }
-        };
-        if self.kinds != kinds {
-            self.kinds = kinds;
-            if self.target.is_none() {
-                self.configure_world_gui(rs, samples);
+        }
+        let ticket = kept.map_or_else(crate::ahead::asked, |(ticket, _)| ticket);
+        self.prepared = Some((ticket, tier));
+        // (the passes now in use belong to the pictures that go on meanwhile)
+        if new && self.target.is_none() {
+            self.configure_world_gui(rs, samples);
+            if kinds.highlight {
+                self.highlight[sample_slot(samples)].get_or_insert_with(|| highlight_pass(device, samples));
             }
         }
         let ready = ticket.ready();

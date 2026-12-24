@@ -23,17 +23,25 @@ const ALL: [Pipe; 11] = [
     Pipe::Sparkles, Pipe::CurveAdd, Pipe::CurveCrazy, Pipe::CurveModulate, Pipe::Layered,
 ];
 
-/// The pipelines a place's world interfaces and effects are drawn with.
+/// What of a place is drawn with pipelines of its own.
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
-pub struct Kinds(u16);
+pub struct Kinds {
+    /// Of its world interfaces and effects, by [`Pipe`].
+    pipes: u16,
+    pub highlight: bool,
+    /// Parts whose back faces show.
+    pub two_sided: bool,
+    /// Interfaces drawn into a texture of their own first.
+    pub canvas: bool,
+}
 
 impl Kinds {
     fn with(self, pipes: &[Pipe]) -> Kinds {
-        Kinds(pipes.iter().fold(self.0, |all, pipe| all | 1 << *pipe as u16))
+        Kinds { pipes: pipes.iter().fold(self.pipes, |all, pipe| all | 1 << *pipe as u16), ..self }
     }
 
     fn has(self, pipe: Pipe) -> bool {
-        self.0 & 1 << pipe as u16 != 0
+        self.pipes & 1 << pipe as u16 != 0
     }
 
     /// Those of the instances now in `doc`, wherever they are: a script may only have to parent one.
@@ -41,7 +49,7 @@ impl Kinds {
         doc.dom.descendants().fold(Kinds::default(), |kinds, instance| match instance.class.as_str() {
             "BillboardGui" => kinds.with(&[Pipe::SceneGui]),
             "SurfaceGui" => kinds.with(&[Pipe::SceneSurface]),
-            "ParticleEmitter" if crate::effects::Layers::read(doc, instance.referent()).is_some() => kinds.with(&[Pipe::Layered]),
+            "ParticleEmitter" if crate::effects::Layers::read(doc, instance.referent()).is_some() => Kinds { canvas: true, ..kinds.with(&[Pipe::Layered]) },
             "ParticleEmitter" => kinds.with(&[Pipe::Particles]),
             "Fire" => kinds.with(&[Pipe::CurveCrazy, Pipe::CurveAdd]),
             "Smoke" => kinds.with(&[Pipe::CurveModulate]),
@@ -49,6 +57,13 @@ impl Kinds {
             "ForceField" => kinds.with(&[Pipe::CurveAdd, Pipe::CurveCrazy]),
             "Explosion" => kinds.with(&[Pipe::CurveAdd, Pipe::CurveCrazy, Pipe::CurveModulate]),
             "Beam" | "Trail" | "RopeConstraint" | "RodConstraint" | "SpringConstraint" | "TorsionSpringConstraint" => kinds.with(&[Pipe::Strip]),
+            "Highlight" => Kinds { highlight: true, ..kinds },
+            "CanvasGroup" => Kinds { canvas: true, ..kinds },
+            // (solid models: nothing says which side of their faces is the outer one)
+            "PartOperation" | "UnionOperation" | "IntersectOperation" | "NegateOperation" => Kinds { two_sided: true, ..kinds },
+            "MeshPart" if matches!(instance.properties.get(&rbx_dom_weak::ustr("DoubleSided")), Some(rbx_dom_weak::types::Variant::Bool(true))) => {
+                Kinds { two_sided: true, ..kinds }
+            }
             _ => kinds,
         })
     }
