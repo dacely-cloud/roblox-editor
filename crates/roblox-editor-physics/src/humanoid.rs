@@ -798,6 +798,12 @@ impl Humanoid {
 
     // ------------------------------------------------------------ per step
 
+    /// Whether the state applies nothing (`force`'s null states). Seated is not among
+    /// them: a seated character keeps its seat awake (create.roblox.com, "Sleep system").
+    pub fn idle(&self) -> bool {
+        matches!(self.state, State::FallingDown | State::Physics | State::Ragdoll | State::PlatformStanding | State::Dead)
+    }
+
     /// The state's force function (vtable slot 5) for one solve of the root
     /// assembly: `n` substeps of `hs` seconds (Studio: k = the
     /// assembly's 240 Hz ticks per solve, N = k > 1 ? k × FInt
