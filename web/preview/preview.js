@@ -254,9 +254,14 @@ async function compilePlayer(source) {
   return WebAssembly.compile(await response.arrayBuffer());
 }
 
-// The script of the worker that runs the player (worker.js).
+// Names a worker's script. An opaque frame starts its workers from data: URLs that
+// hold the whole script, and every stack frame repeats the script's address: a
+// Performance recording wrote 3.7 MB for one setTimeout and held the worker for it.
+const named = name => `\n//# sourceURL=${name}.js`;
+
+// The script of the worker that runs the scripts (worker.js).
 function simulationWorkerScript(glue) {
-  return [glue, relayedAudio, gamepadStates, simulationWorker, 'simulationWorker(self);'].join('\n');
+  return [glue, relayedAudio, gamepadStates, simulationWorker, 'simulationWorker(self);'].join('\n') + named('preview-simulation');
 }
 
 // The script of a crew's workers, from the glue of the build that shares memory.
@@ -267,7 +272,7 @@ function crewWorkerScript(glue) {
 function playerWorkerScript(glue) {
   const simulation = simulationWorkerScript(glue);
   return [glue, relayedAudio, gamepadStates, softwareAdapter, sharedSimulation, hardwareAdapter, compilePlayer, decodeWorkers, simulationBridge, installDepthFilters, playerWorker,
-    `playerWorker(${JSON.stringify(simulation)});`].join('\n');
+    `playerWorker(${JSON.stringify(simulation)});`].join('\n') + named('preview-player');
 }
 
 // Runs the player in this page, where loading a place holds it and any page that
