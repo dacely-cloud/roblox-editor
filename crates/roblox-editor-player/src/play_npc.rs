@@ -1204,6 +1204,10 @@ impl Game {
                     s.physics.teleport_humanoid(model, &rxf);
                     s.physics.set_velocity(root, v_avg);
                     s.physics.release_limbs(model, loose);
+                    // (what it holds outside the model is claimed again too)
+                    if let Some(view) = n.view.as_mut() {
+                        view.stale = true;
+                    }
                 }
             }
         }
@@ -1726,7 +1730,7 @@ fn npc_view(doc: &Document, npcs: &mut Npcs, model: Ref) {
 
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use crate::game::Game;
     use roblox_editor_engine::runtime::{RunMode, Side};
 
@@ -2297,6 +2301,87 @@ mod tests {
             end
         "#;
         assert_eq!(game.run_luau(Side::Server, stands), None);
+    }
+
+    /// Puts a hat on or takes an arm off each body of `_G.loose`.
+    pub(crate) const CHANGE_LOOSE_BODIES: &str = r#"
+        for _, one in _G.loose do
+            local npc = one.npc
+            if one.change == "hat" then
+                local hat = Instance.new("Part")
+                hat.Name, hat.Size, hat.CFrame = "Hat", Vector3.new(2, 1, 2), npc.Head.CFrame * CFrame.new(0, 1, 0)
+                local weld = Instance.new("WeldConstraint")
+                weld.Part0, weld.Part1, weld.Parent = npc.Head, hat, hat
+                hat.Parent = npc
+                one.hat, one.at = hat, npc.Head.CFrame:ToObjectSpace(hat.CFrame)
+            elseif one.change == "arm" then
+                for _, joint in npc:GetDescendants() do
+                    -- (its ball socket would let it hang)
+                    if string.find(joint.Name, "^RightShoulder") then joint:Destroy() end
+                end
+                one.arm = npc.RightUpperArm
+                for _, name in { "RightUpperArm", "RightLowerArm", "RightHand" } do npc[name].Parent = workspace end
+            end
+        end
+    "#;
+
+    /// They stand, the hat sits on the head, the arm lies on the floor.
+    pub(crate) const CHECK_LOOSE_BODIES: &str = r#"
+        for _, one in _G.loose do
+            local root = one.npc.HumanoidRootPart
+            local state = one.npc.Humanoid:GetState()
+            assert(state == Enum.HumanoidStateType.Running, one.name .. " is " .. state.Name)
+            local off = root.Position - one.floor.Position
+            assert(off.Y > 2 and off.Y < 5 and math.abs(off.X) < 3 and math.abs(off.Z) < 3, one.name .. " stands at " .. tostring(off))
+            if one.hat then
+                local slip = (one.npc.Head.CFrame:ToObjectSpace(one.hat.CFrame).Position - one.at.Position).Magnitude
+                assert(slip < 0.1, one.name .. " slipped " .. slip)
+                assert(one.hat.AssemblyRootPart == root, one.name .. " is a body of its own")
+            elseif one.arm then
+                local over = one.arm.Position.Y - one.floor.Position.Y
+                assert(over < 2, one.name .. " hangs at " .. over)
+            end
+        end
+    "#;
+
+    /// What a body has at the end of the loose state belongs to it again: a
+    /// hat put on meanwhile, and not an arm that was taken off.
+    #[test]
+    fn a_loose_npc_gets_up_with_the_parts_it_has_then() {
+        let mut game = Game::new(None);
+        game.start_play(RunMode::Run, &mut (), false, None);
+        let setup = r#"
+            _G.loose = {}
+            for i, state in { "Physics", "Ragdoll" } do
+                for j, change in { "none", "hat", "arm" } do
+                    local at = Vector3.new(5000 + i * 40, 500, 5000 + j * 40)
+                    local floor = Instance.new("Part")
+                    floor.Anchored, floor.Size, floor.Position, floor.Parent = true, Vector3.new(30, 1, 30), at, workspace
+                    local npc = game.Players:CreateHumanoidModelFromDescription(Instance.new("HumanoidDescription"), Enum.HumanoidRigType.R15)
+                    npc:PivotTo(CFrame.new(at + Vector3.new(0, 60, 0)))
+                    npc.Parent = workspace
+                    npc.Humanoid:SetStateEnabled(Enum.HumanoidStateType.GettingUp, false)
+                    npc.Humanoid:ChangeState(Enum.HumanoidStateType[state])
+                    table.insert(_G.loose, { npc = npc, floor = floor, change = change, name = state .. " " .. change })
+                end
+            end
+        "#;
+        assert_eq!(game.run_luau(Side::Server, setup), None);
+        let ctx = egui::Context::default();
+        let tick = |game: &mut Game, n: usize| {
+            for _ in 0..n {
+                game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+            }
+        };
+        tick(&mut game, 6);
+        assert_eq!(game.run_luau(Side::Server, CHANGE_LOOSE_BODIES), None);
+        tick(&mut game, 6);
+        let up = r#"
+            for _, one in _G.loose do one.npc.Humanoid:ChangeState(Enum.HumanoidStateType.Freefall) end
+        "#;
+        assert_eq!(game.run_luau(Side::Server, up), None);
+        tick(&mut game, 150);
+        assert_eq!(game.run_luau(Side::Server, CHECK_LOOSE_BODIES), None);
     }
 
     #[test]

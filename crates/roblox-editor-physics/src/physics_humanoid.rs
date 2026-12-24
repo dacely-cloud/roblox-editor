@@ -1268,7 +1268,7 @@ impl Physics {
     ///   `Motor6D`/`Motor` joints as synthetic spherical joints (without mutating
     ///   the DOM) with parent-child self-collision disabled.
     /// - When `articulate == false`: removes synthetic joints, restores rigid
-    ///   assembly merging, re-adds parts to `skip`, and returns the composite
+    ///   assembly merging, adds the parts the model has now to `skip`, and returns the composite
     ///   `(root_xf, mass_weighted_vel)` so the caller can re-couple cleanly.
     pub fn set_humanoid_articulated(
         &mut self,
@@ -1430,10 +1430,18 @@ impl Physics {
         // De-articulate: compute composite momentum, remove synthetic joints, restore `skip`.
         let Some(art) = self.hums.articulated.remove(&model) else { return None };
         let root_xf = self.live_part_xform(art.root);
+        // The parts it has now: a hat put on meanwhile joins the body again,
+        // a limb taken out of the model stays a body of its own.
+        let parts: Vec<Ref> = doc
+            .dom
+            .descendants_of(model)
+            .filter(|i| doc::is_a(&i.class, "BasePart"))
+            .map(|i| i.referent())
+            .collect();
         let mut total_m = 0.0f32;
         let mut mom = Vec3::ZERO;
         let mut seen_bodies: HashSet<rp::RigidBodyHandle> = HashSet::default();
-        for &p in &art.parts {
+        for &p in &parts {
             if let Some(bh) = self.body_of(p) {
                 if seen_bodies.insert(bh) {
                     if let Some(b) = self.world.bodies.get(bh) {
@@ -1460,8 +1468,8 @@ impl Physics {
                 }
             }
         }
-        self.skip.extend(art.parts.iter().copied());
-        self.refresh(art.parts.iter().copied());
+        self.skip.extend(parts.iter().copied());
+        self.refresh(parts);
         self.sync(doc);
         root_xf.map(|xf| (xf, v_avg))
     }

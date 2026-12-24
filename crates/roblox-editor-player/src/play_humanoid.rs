@@ -3823,6 +3823,49 @@ mod script_moves_player_character_tests {
         );
     }
 
+    /// The player's own body too gets up with the parts it has then
+    /// (`a_loose_npc_gets_up_with_the_parts_it_has_then`).
+    #[test]
+    fn a_ragdolled_player_gets_up_with_the_parts_it_has_then() {
+        use crate::play::npc::tests::{CHANGE_LOOSE_BODIES, CHECK_LOOSE_BODIES};
+        for change in ["hat", "arm"] {
+            let mut game = Game::new(None);
+            game.start_play_joined();
+            let ctx = egui::Context::default();
+            tick(&mut game, &ctx, 40);
+            let setup = r#"
+                local npc = game.Players:GetPlayers()[1].Character
+                local floor = Instance.new("Part")
+                floor.Anchored, floor.Size, floor.Position, floor.Parent = true, Vector3.new(30, 1, 30), Vector3.new(500, 340, 0), workspace
+                npc:PivotTo(CFrame.new(500, 400, 0))
+                _G.loose = { { npc = npc, floor = floor, change = "CHANGE", name = "player CHANGE" } }
+            "#;
+            assert_eq!(game.run_luau(Side::Server, &setup.replace("CHANGE", change)), None);
+            tick(&mut game, &ctx, 3);
+            assert_eq!(
+                game.run_luau(Side::Client, r#"
+                    local humanoid = game.Players.LocalPlayer.Character.Humanoid
+                    humanoid:SetStateEnabled(Enum.HumanoidStateType.GettingUp, false)
+                    humanoid:ChangeState(Enum.HumanoidStateType.Ragdoll)
+                "#),
+                None
+            );
+            tick(&mut game, &ctx, 3);
+            let model = game.play.as_ref().and_then(|s| s.character.as_ref()).expect("character").model;
+            let loose = |game: &Game| game.play.as_ref().is_some_and(|s| s.physics.is_humanoid_articulated(model));
+            assert!(loose(&game), "{change}: it is loose");
+            assert_eq!(game.run_luau(Side::Server, CHANGE_LOOSE_BODIES), None);
+            tick(&mut game, &ctx, 6);
+            assert_eq!(
+                game.run_luau(Side::Client, "game.Players.LocalPlayer.Character.Humanoid:ChangeState(Enum.HumanoidStateType.Freefall)"),
+                None
+            );
+            tick(&mut game, &ctx, 150);
+            assert!(!loose(&game), "{change}: it is up again");
+            assert_eq!(game.run_luau(Side::Server, CHECK_LOOSE_BODIES), None);
+        }
+    }
+
     /// A ragdolled player's limbs keep their own motion from frame to frame:
     /// the character's one body was built again each frame, which gave every
     /// limb the root's velocity.
