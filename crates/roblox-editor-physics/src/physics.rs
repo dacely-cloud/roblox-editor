@@ -7470,12 +7470,15 @@ impl Physics {
         let lo = Vec3::new(centre.x - r, root.y - max_drop, centre.z - r);
         let hi = Vec3::new(centre.x + r, root.y + top, centre.z + r);
         let qp = self.world.query_pipeline_with_filter(filter);
+        let mut has_truss = false;
         let candidates = rays::Near::of(
             &qp,
-            qp.intersect_aabb_conservative(rp::Aabb::new(rv(lo), rv(hi))).filter(|(_, co)| {
+            qp.intersect_aabb_conservative(rp::Aabb::new(rv(lo), rv(hi))).filter(|(h, co)| {
                 let b = co.compute_aabb();
-                b.mins.x < hi.x && b.maxs.x > lo.x && b.mins.y < hi.y && b.maxs.y > lo.y
-                    && b.mins.z < hi.z && b.maxs.z > lo.z
+                let near = b.mins.x < hi.x && b.maxs.x > lo.x && b.mins.y < hi.y && b.maxs.y > lo.y
+                    && b.mins.z < hi.z && b.maxs.z > lo.z;
+                has_truss |= near && by_collider.get(h).is_some_and(|r| truss(*r));
+                near
             }),
         );
         if candidates.is_empty() { return None; }
@@ -7498,6 +7501,9 @@ impl Physics {
             + ((top - mech::CLIMB_QUERY_TOP) / step).ceil() as i32).max(2);
         for sample in 1..samples {
             let y = sample as f32 * step;
+            // Without a truss only rungs count: the first below `limit`, and the gap over it
+            // smaller than `limit`. Once one is missed the samples further up change nothing.
+            if !has_truss && gap.is_none() && y - first.unwrap_or(0.0) >= limit { return None; }
             let orig = root + Vec3::Y * (y - drop);
             let ray = rp::Ray::new(rv(orig), rv(look));
             let contact = candidates.cast(&ray, reach * 2.0 * mech::CLIMB_QUERY_DEPTH_FACTOR, &[]);
@@ -9198,6 +9204,154 @@ mod tests {
         let own = HashSet::default();
         assert!(!p.ladder_ahead_scaled(&doc, Vec3::Y * 10.0, -Vec3::Z, 3.0, 0.7, &own));
         assert!(p.ladder_ahead_scaled(&doc, Vec3::Y * 10.0, -Vec3::Z, 6.0, 0.7, &own));
+    }
+
+    /// The ladder search as Studio does it: every ray, against everything in the region.
+    #[allow(clippy::too_many_arguments)]
+    fn ladder_by_every_ray(p: &Physics, root: Vec3, dir: Vec3, height: f32, top: f32, reach: f32, filter: rp::QueryFilter, truss: &dyn Fn(Ref) -> bool) -> Option<LadderHit> {
+        let max_drop = height - mech::CLIMB_BOTTOM_MARGIN;
+        if max_drop <= 0.0 || reach <= 0.0 || top <= -max_drop { return None; }
+        let by_collider = &p.by_collider;
+        let look = dir.normalize_or_zero();
+        let r = reach * mech::CLIMB_QUERY_DEPTH_FACTOR;
+        let centre = root + look * r;
+        let lo = Vec3::new(centre.x - r, root.y - max_drop, centre.z - r);
+        let hi = Vec3::new(centre.x + r, root.y + top, centre.z + r);
+        let qp = p.world.query_pipeline_with_filter(filter);
+        let candidates = rays::Near::of(
+            &qp,
+            qp.intersect_aabb_conservative(rp::Aabb::new(rv(lo), rv(hi))).filter(|(_, co)| {
+                let b = co.compute_aabb();
+                b.mins.x < hi.x && b.maxs.x > lo.x && b.mins.y < hi.y && b.maxs.y > lo.y
+                    && b.mins.z < hi.z && b.maxs.z > lo.z
+            }),
+        );
+        if candidates.is_empty() { return None; }
+        // Studio: clamp the downward offset to the floor hit distance.
+        let drop = candidates.distance(&rp::Ray::new(rv(root), rv(-Vec3::Y)), max_drop).unwrap_or(max_drop);
+
+        let step = height / mech::CLIMB_SCAN_DIVISOR * mech::CLIMB_SCAN_STEP_FACTOR;
+        let limit = height / mech::CLIMB_SCAN_DIVISOR * mech::CLIMB_GAP_FACTOR;
+        let mut first = None;
+        let mut normal = -dir.normalize_or_zero();
+        let mut hit_part: Option<Ref> = None;
+        let mut hit_point = root;
+        let mut hit_collider = None;
+        let mut gap = None;
+        let mut gap_size = 0.0;
+        let mut second = false;
+        // Studio's samples for the Humanoid's own top; a sensor's other top
+        // moves the last one by as much.
+        let samples = ((max_drop / step) as i32 + mech::CLIMB_SCAN_EXTRA_SAMPLES as i32
+            + ((top - mech::CLIMB_QUERY_TOP) / step).ceil() as i32).max(2);
+        for sample in 1..samples {
+            let y = sample as f32 * step;
+            let orig = root + Vec3::Y * (y - drop);
+            let ray = rp::Ray::new(rv(orig), rv(look));
+            let contact = candidates.cast(&ray, reach * 2.0 * mech::CLIMB_QUERY_DEPTH_FACTOR, &[]);
+            let hit = contact.and_then(|(h, _)| p.by_collider.get(&h).copied());
+            if let Some((collider, h)) = contact {
+                normal = gv(h.normal);
+                if let Some(pr) = hit {
+                    hit_part = Some(pr);
+                    hit_collider = Some(collider);
+                    hit_point = orig + look * h.time_of_impact;
+                }
+            }
+            if let Some(part) = hit.filter(|r| truss(*r)) {
+                return hit_collider.map(|collider| LadderHit { part, collider, point: hit_point, normal });
+            }
+            if hit.is_some() {
+                if first.is_none() { first = Some(y); }
+                if gap.is_some() { second = true; }
+            } else if first.is_some() && gap.is_none() {
+                gap = Some(y);
+                gap_size = y - first.unwrap();
+            }
+        }
+        first.filter(|f| *f < limit && gap_size > 0.0 && gap_size < limit
+            && (second || *f > limit / mech::CLIMB_SINGLE_RUNG_DIVISOR))
+            .and_then(|_| hit_part.zip(hit_collider))
+            .map(|(part, collider)| LadderHit { part, collider, point: hit_point, normal })
+    }
+
+    /// Ending the search early finds the same part at the same point with the same normal: among rungs, walls, ledges, wedges, trusses in one
+    /// place and terrain; for characters of any size and lean, beside a face, at its very edge or
+    /// inside a part; looking along an axis, anywhere, or straight up and down.
+    #[test]
+    fn a_ladder_search_that_ends_early_finds_the_same() {
+        let mut seed = 7u32;
+        let mut n = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as f32 / (1u32 << 24) as f32
+        };
+        let edges = [0.0, 0.004, -0.004, 0.01, -0.01, 0.0101, -0.0101, 0.02];
+        // [rungs, trusses, none] of each kind of start and each kind of look.
+        let mut seen = [[0u32; 3]; 7];
+        let mut terrain = 0;
+        for scene in 0..60 {
+            let (upright, ground) = (scene % 4 == 1, scene % 5 == 2);
+            let mut parts = Vec::new();
+            for i in 0..90 {
+                let class = match i % 6 { 0 if scene % 3 == 0 => "TrussPart", 1 | 2 => "WedgePart", 3 => "CornerWedgePart", _ => "Part" };
+                let rung = i % 2 == 0;
+                let size = if rung { Vec3::new(1.0 + n() * 4.0, 0.2 + n() * 0.3, 0.3 + n()) } else { Vec3::new(0.5 + n() * 6.0, 0.5 + n() * 6.0, 0.5 + n() * 6.0) };
+                let rot = if upright { glam::Mat3::IDENTITY } else { glam::Mat3::from_rotation_y(n() * 6.3) * glam::Mat3::from_rotation_x(if rung { 0.0 } else { n() * 6.3 }) };
+                let at = Vec3::new(20.0 + (n() - 0.5) * 14.0, n() * 12.0, 20.0 + (n() - 0.5) * 14.0);
+                let row = |k: usize| Vector3::new(rot.x_axis[k], rot.y_axis[k], rot.z_axis[k]);
+                let build = || InstanceBuilder::new(class)
+                    .with_property("Anchored", true)
+                    .with_property("CanCollide", i % 11 != 4)
+                    .with_property("CanQuery", i % 13 != 5)
+                    .with_property("CollisionGroup", if i % 7 == 6 { "Gates" } else { "Default" })
+                    .with_property("Size", Vector3::new(size.x, size.y, size.z))
+                    .with_property("CFrame", CFrame::new(Vector3::new(at.x, at.y, at.z), rbx_dom_weak::types::Matrix3::new(row(0), row(1), row(2))));
+                parts.push((build(), at, size));
+                if class == "TrussPart" {
+                    parts.push((build(), at, size));
+                }
+            }
+            let places: Vec<(Vec3, Vec3)> = parts.iter().map(|x| (x.1, x.2)).collect();
+            let (mut doc, _) = hum_world(parts.into_iter().map(|x| x.0).collect());
+            if ground {
+                set_smooth_grid(&mut doc, rbx_dom_weak::types::BinaryString::from(slab_grid(1)));
+            }
+            let p = Physics::new(&mut doc);
+            terrain += p.terrain_triangles();
+            if let Ok(mut g) = p.groups.lock() {
+                g.register("Gates").unwrap();
+                g.set_collidable("Gates", "Default", false);
+            }
+            let truss = |r: Ref| doc.class_of(r).is_some_and(|c| c == "TrussPart");
+            for k in 0..400 {
+                let (at, size) = places[(n() * places.len() as f32) as usize % places.len()];
+                let (start, root) = match k % 4 {
+                    0 => (0, at),
+                    1 => (1, Vec3::new(at.x + size.x * 0.5 + edges[k / 4 % 8], at.y + (n() - 0.3) * 3.0, at.z + (n() - 0.5) * 3.0)),
+                    _ => (2, Vec3::new(20.0 + (n() - 0.5) * 14.0, 1.0 + n() * 11.0, 20.0 + (n() - 0.5) * 14.0)),
+                };
+                let turn = n() * 6.3;
+                let (way, look) = match k % 10 {
+                    0 => (3, if k % 20 == 0 { Vec3::Y } else { -Vec3::Y }),
+                    1 | 2 | 5 => (4, [Vec3::X, -Vec3::X, Vec3::Z, -Vec3::Z][k / 10 % 4]),
+                    3 | 4 => (5, Vec3::new(turn.sin(), (n() - 0.5) * 2.0, turn.cos())),
+                    _ => (6, Vec3::new(turn.sin(), 0.0, turn.cos())),
+                };
+                let height = 1.0 + n() * if k % 3 == 0 { 14.0 } else { 5.0 };
+                let (top, reach) = (if k % 5 == 0 { n() * 6.0 } else { mech::CLIMB_QUERY_TOP }, 0.3 + n() * 1.5);
+                let mine = p.by_collider.values().nth(k % 50).copied();
+                let not_own = |h: rp::ColliderHandle, _: &rp::Collider| p.by_collider.get(&h).copied() != mine;
+                let filter = || rp::QueryFilter::default().exclude_sensors().predicate(&not_own);
+                let key = |h: Option<LadderHit>| h.map(|h| (h.part, h.collider, h.point.to_array().map(f32::to_bits), h.normal.to_array().map(f32::to_bits)));
+                let every = ladder_by_every_ray(&p, root, look, height, top, reach, filter(), &truss);
+                let what = match every { Some(h) if truss(h.part) => 1, Some(_) => 0, None => 2 };
+                assert_eq!(key(p.ladder_scan(root, look, height, top, reach, filter(), &truss)), key(every), "scene {scene}, {root} to {look}, {height} high, {top} over, {reach} ahead");
+                seen[start][what] += 1;
+                seen[way][what] += 1;
+            }
+        }
+        println!("ladders {seen:?}, {terrain} triangles of terrain");
+        assert!(terrain > 0 && seen.iter().enumerate().all(|(i, s)| s[1] > 20 && s[2] > 100 && (i == 3 || s[0] > 20)), "{seen:?}");
     }
 
     fn truss_box(centre: Vec3, size: Vec3, tilt_deg: f32) -> InstanceBuilder {
