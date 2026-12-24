@@ -447,6 +447,46 @@ test('named keys are left to the game and empty the field', () => {
   assert.equal(field.value, '');
 });
 
+test('a key that reaches the body before the page hears of its focus belongs to the game', () => {
+  const sent = [];
+  const part = localName => {
+    const heard = new Map();
+    return {
+      localName, heard, style: {}, value: '',
+      addEventListener: (type, act) => heard.set(type, [...heard.get(type) ?? [], act]),
+      focus() { document.activeElement = this; },
+      blur() { document.activeElement = document.body; },
+    };
+  };
+  const body = part('body');
+  const button = part('button');
+  const canvas = Object.assign(part('canvas'), {after() {}});
+  const document = Object.assign(part('document'), {body, hidden: false, activeElement: body, createElement: part});
+  // From the element that has the keyboard up to the document.
+  const press = (type, target = document.activeElement) => {
+    let going = true;
+    const event = {type, target, key: 'w', code: 'KeyW', preventDefault() {}, stopPropagation() { going = false; }};
+    for (const at of [target, document]) if (going) for (const act of at.heard.get(type) ?? []) act(event);
+    return sent.splice(0).map(call => call.slice(0, 4));
+  };
+  const context = {document, queueMicrotask: act => act()};
+  pageScript.runInNewContext(context);
+  const send = (...call) => sent.push(call);
+  context.forwardInput(canvas, context.textField(canvas, send), send, new AbortController().signal);
+  sent.length = 0;
+  assert.deepEqual(press('keydown'), [['key', 'w', 'KeyW', true]]);
+  assert.deepEqual(press('keyup'), [['key', 'w', 'KeyW', false]]);
+  canvas.blur();
+  document.activeElement = body;
+  const down = press('keydown');
+  assert.deepEqual(down.at(-1), ['key', 'w', 'KeyW', true]);
+  assert.equal(document.activeElement, canvas);
+  assert.deepEqual(press('keyup'), [['key', 'w', 'KeyW', false]]);
+  // The page's own button keeps its keys.
+  document.activeElement = button;
+  assert.deepEqual(press('keydown').filter(([name]) => name === 'key'), []);
+});
+
 test('motors hold their level until the next call and rest while the page is hidden or the game has stopped', () => {
   const calls = [];
   let repeat;

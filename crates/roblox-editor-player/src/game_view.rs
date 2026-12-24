@@ -3713,7 +3713,7 @@ impl Game {
         // A locked virtual mouse may coexist with direct touch. Don't draw
         // a second, centred cursor while PlayerMouse follows a finger.
         let direct_touch = self.play.as_ref().is_some_and(|s| s.game.world_touch.is_some());
-        self.gui.pointer_override = (self.lock_center_held() && !direct_touch).then(|| rect.center());
+        self.aim_view_gui(ctx, rect);
         // A simulated device: its GUI is laid out in its own points over its
         // safe area and the shapes are moved into place on screen after.
         // On a real mobile device (iOS/Android) during Play, lay out GUIs over
@@ -3732,12 +3732,8 @@ impl Game {
             (None, None) => None,
         };
         self.gui.pointer_map = device.as_ref().map(|v| v.pointer_transform());
-        // (mouse-as-touch: the GUI hears the pointer's finger unless the
-        // unified virtual mouse cursor is active, which delivers real mouse
-        // hover/buttons/wheel to game GUIs alongside direct touch.)
         let vm_active = roblox_editor_engine::mouse_lock::virtual_mouse_active();
         let alt = ctx.input(|i| i.modifiers.alt);
-        self.gui.touch_id = (self.touch_mode() && !vm_active).then(|| self.touch.pointer_id(alt));
         let fingers = if self.touch.two_fingers() && alt { self.touch.fingers() } else { Vec::new() };
         let (gui_rect, gui_painter) = match (&device, native_safe) {
             (Some(v), _) => {
@@ -3845,6 +3841,25 @@ impl Game {
                 }
             }
         }
+        self.hear_view_gui(ctx, rect, gui_rect, resp)
+    }
+
+    /// Where the pointer is for the GUIs, and whether it is a finger.
+    fn aim_view_gui(&mut self, ctx: &egui::Context, rect: Rect) {
+        let direct_touch = self.play.as_ref().is_some_and(|s| s.game.world_touch.is_some());
+        self.gui.pointer_override = (self.lock_center_held() && !direct_touch).then(|| rect.center());
+        // (mouse-as-touch: the GUI hears the pointer's finger unless the
+        // unified virtual mouse cursor is active, which delivers real mouse
+        // hover/buttons/wheel to game GUIs alongside direct touch.)
+        let vm_active = roblox_editor_engine::mouse_lock::virtual_mouse_active();
+        let alt = ctx.input(|i| i.modifiers.alt);
+        self.gui.touch_id = (self.touch_mode() && !vm_active).then(|| self.touch.pointer_id(alt));
+    }
+
+    /// Gives this pass's input to the GUIs as they were last drawn. True when one took the pointer.
+    fn hear_view_gui(&mut self, ctx: &egui::Context, rect: Rect, gui_rect: Rect, resp: &egui::Response) -> bool {
+        let playing = self.play.is_some();
+        let vm_active = roblox_editor_engine::mouse_lock::virtual_mouse_active();
         let touch_mode = self.touch_mode();
         let mut real_touches: Vec<(egui::TouchId, egui::TouchPhase, Pos2)> = if touch_mode {
             coalesce_touch_moves(ctx.input(|i| {
@@ -4052,6 +4067,11 @@ impl Game {
             // (they move on in a frame that isn't drawn, as everything does)
             self.forcefield_clock += step_dt.clamp(0.0, 0.1);
         }
+        self.hand_over_gui_events();
+    }
+
+    /// What the GUIs made of the player's input, for the scripts.
+    fn hand_over_gui_events(&mut self) {
         if let Some(s) = self
             .play
             .as_mut()
@@ -4066,7 +4086,6 @@ impl Game {
         } else {
             self.gui.events.clear();
         }
-
     }
 }
 
@@ -6139,6 +6158,49 @@ pub fn wheel_events(ctx: &egui::Context) -> Vec<f32> {
 impl Game {
     pub fn player_viewport(&mut self, ui: &mut egui::Ui, started: roblox_editor_core::time::Instant) {
         self.draw_player_viewport(ui, started, false);
+    }
+
+    /// Reads what the player did since the last picture, without drawing one:
+    /// the scripts' next frame then has it, and answers it in the next picture.
+    /// The pointer meets what that last picture showed.
+    pub fn read_player_viewport(&mut self, ui: &mut egui::Ui) {
+        let rect = ui.available_rect_before_wrap();
+        self.viewport_rect = rect;
+        let ctx = ui.ctx().clone();
+        let resp = ui.allocate_rect(rect, egui::Sense::click_and_drag());
+        let delta = ctx.input(|i| i.pointer.delta());
+        self.update_game_mouse(&ctx, &resp, delta, &wheel_events(&ctx));
+        self.aim_view_gui(&ctx, rect);
+        let gui_rect = match (self.device.as_ref().map(|v| v.safe_rect_dev()), self.gui.device) {
+            (Some(safe), _) => safe,
+            (None, Some(_)) => self.native_safe_rect(rect),
+            (None, None) => rect,
+        };
+        let gui_took = self.hear_view_gui(&ctx, rect, gui_rect, &resp);
+        self.hand_over_gui_events();
+        self.game_viewport(ui, rect, &resp, gui_took);
+    }
+
+    /// Takes from `events` what one pass may hear: up to a mouse button or a
+    /// finger going down or up. So each press meets what lies where it was
+    /// made, and several in one long frame all count, for egui's widgets too.
+    pub fn next_press(events: &mut Vec<egui::Event>) -> Vec<egui::Event> {
+        use egui::Event::{PointerButton, PointerGone, Touch};
+        let press = events.iter().position(|event| matches!(event, PointerButton { .. }));
+        let end = press.map_or(events.len(), |at| {
+            // (a finger's own report follows the button it stands for)
+            at + 1 + events[at + 1..].iter().take_while(|event| matches!(event, PointerGone | Touch { .. })).count()
+        });
+        events.drain(..end).collect()
+    }
+
+    /// Whether `read_player_viewport` can hear the player now. While a TextBox
+    /// has the keys, or the view is not the game's, the drawn frame does.
+    pub fn reads_ahead(&self) -> bool {
+        self.play_game_input()
+            && self.gui.focus.is_none()
+            && !roblox_editor_core::profiler::pixel_inspect::armed()
+            && !roblox_editor_engine::mouse_lock::virtual_mouse_active()
     }
 
     pub(crate) fn draw_player_viewport(&mut self, ui: &mut egui::Ui, started: roblox_editor_core::time::Instant, orbit: bool) {

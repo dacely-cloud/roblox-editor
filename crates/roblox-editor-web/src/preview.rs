@@ -15,6 +15,7 @@ use wasm_bindgen::{JsCast as _, prelude::*};
 
 mod screen;
 mod simulation;
+mod unfinished;
 mod worker;
 
 pub fn initialize() {
@@ -140,7 +141,7 @@ impl Preview {
 
     pub fn controls(&self) -> Result<Vec<u8>, JsValue> {
         let mut player = self.player()?;
-        if player.awaiting_draw {
+        if player.awaiting_draw || player.gpu_behind() {
             return Ok(Vec::new());
         }
         player.controls()
@@ -268,6 +269,7 @@ struct Player {
     opening: Opening,
     /// None with WebGL2, which draws at once.
     queue: Option<egui_wgpu::wgpu::Queue>,
+    unfinished: Option<unfinished::Unfinished>,
     /// Refusals up to the last frame, and frames in a row that added some.
     refusals: usize,
     refused_frames: u32,
@@ -353,6 +355,7 @@ impl Player {
         game.keep_game_settings = false;
         Ok(Player {
             opening: Opening::Waiting(0),
+            unfinished: queue.clone().map(unfinished::Unfinished::new),
             queue,
             // (a player that follows another in this page shares its count)
             refusals: roblox_editor_render::gpu_health::refused_count(),
@@ -417,6 +420,12 @@ impl Player {
             .map_err(|_| JsValue::from_str("Invalid player asset update."))?;
         self.context.request_repaint();
         Ok(())
+    }
+
+    /// Whether the GPU still has frames to draw that are late already. A step
+    /// the scripts have made is drawn all the same.
+    fn gpu_behind(&mut self) -> bool {
+        !self.awaiting_draw && self.unfinished.as_mut().is_some_and(unfinished::Unfinished::behind)
     }
 
     fn controls(&mut self) -> Result<Vec<u8>, JsValue> {
@@ -623,6 +632,28 @@ impl Player {
         self.game.phys.ingest(raw);
     }
 
+    /// Whether input that waits can go with the scripts' next frame (`read`).
+    fn reads_ahead(&self) -> bool {
+        self.playback.is_some()
+            && !self.awaiting_draw
+            && matches!(self.opening, Opening::Done)
+            && self.loaded == Some(DocKind::Place)
+            && self.pilot.idle()
+            && !self.profiler.is_open()
+            && self.context.memory(|memory| memory.focused().is_none())
+            && self.game.reads_ahead()
+    }
+
+    /// A pass over the input alone. The next `controls` takes what it finds.
+    fn read(&mut self, ui: &mut egui::Ui) {
+        let _scope = roblox_editor_core::bench::scope("read_input");
+        if let Some(playback) = self.playback.as_mut() {
+            playback.sample_keys(&self.game, &self.context);
+        }
+        self.game.game_keys(&self.context, true);
+        egui::CentralPanel::default().frame(egui::Frame::new()).show(ui, |ui| self.game.read_player_viewport(ui));
+    }
+
     /// Advances the game by one frame and lays out its viewport.
     fn frame(&mut self, ui: &mut egui::Ui) {
         self.game.prepare_viewport(self.kinds);
@@ -632,6 +663,10 @@ impl Player {
         };
         roblox_editor_core::profiler::frame(roblox_editor_core::profiler::FrameKind::Render);
         let _frame_scope = roblox_editor_core::bench::scope("frame");
+        // (the frame before this one: its painting came after its layout)
+        if let Some(unfinished) = &mut self.unfinished {
+            unfinished.submitted();
+        }
         let now = Instant::now();
         let dt = now.duration_since(self.last_frame).as_secs_f32();
         self.last_frame = now;
