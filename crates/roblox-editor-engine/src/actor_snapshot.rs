@@ -35,6 +35,7 @@ snapshot_inputs! {
     terrain_edit: Option<(Ref, Arc<roblox_editor_core::terrain::Voxels>)>,
     input: Lent<ext::Inputs>, core_scripts: Lent<roblox_editor_core::core_scripts::Installed>,
     velocities: Lent<rustc_hash::FxHashMap<Ref, Vec3>>,
+    moved: Lent<rustc_hash::FxHashSet<Ref>>,
     network_owners: Lent<domains::world::part::NetworkOwners>,
     destroyed: Lent<HashSet<Ref>>, started: Lent<HashSet<Ref>>,
     raw_names: Lent<rustc_hash::FxHashMap<Ref, Vec<u8>>>,

@@ -562,6 +562,8 @@ side {
     pub output: Vec<(Level, String)>,
     /// Velocities read from physics (AssemblyLinearVelocity).
     pub velocities: crate::lent::Lent<rustc_hash::FxHashMap<Ref, Vec3>>,
+    /// Parts that physics has moved: one of them that `velocities` does not name is at rest.
+    pub moved: crate::lent::Lent<rustc_hash::FxHashSet<Ref>>,
     /// Velocities scripts asked for.
     pub velocity_requests: Vec<(Ref, Vec3)>,
     /// Humanoids that died this frame.
@@ -782,6 +784,30 @@ side {
 }
 
 impl World {
+    /// Takes over the velocities of the parts that a physics step left moving.
+    pub fn take_velocities(&mut self, stepped: rustc_hash::FxHashMap<Ref, Vec3>) {
+        let moved = &mut *self.moved;
+        let room = moved.capacity();
+        moved.extend(stepped.keys().copied());
+        if moved.capacity() > room {
+            // (it only grows, so destroyed parts leave here)
+            if let Some(d) = self.doc.as_ref() {
+                moved.retain(|r| d.exists(*r));
+            }
+        }
+        *self.velocities = stepped;
+    }
+
+    /// A script gave `part` this velocity. A part outside the world keeps it for the body it
+    /// gets there, whatever its last body did.
+    pub(crate) fn velocity_written(&mut self, part: Ref, v: Vec3) {
+        self.velocities.insert(part, v);
+        let d = self.d();
+        if self.moved.contains(&part) && !d.workspace().is_some_and(|ws| d.is_ancestor(ws, part)) {
+            self.moved.remove(&part);
+        }
+    }
+
     /// Whether a script at its current place runs on this side, as Roblox
     /// decides: Scripts (Legacy / Server) under Workspace or
     /// ServerScriptService on the server; LocalScripts under the player's
@@ -2368,6 +2394,7 @@ impl World {
             message_out_depth: 0,
             errored_script: None,
             velocities: Default::default(),
+            moved: Default::default(),
             velocity_requests: Vec::new(),
             died: Vec::new(),
             walking: Default::default(),

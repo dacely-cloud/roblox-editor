@@ -1762,6 +1762,16 @@ impl JournalSource {
     }
 }
 
+/// A spin for a part that has no body yet.
+#[derive(Clone, Copy)]
+struct PendingSpin {
+    w: Vec3,
+    /// Steps it has waited.
+    steps: u8,
+    /// A written AssemblyAngularVelocity, which replaces the spin; else an impulse's change.
+    replaces: bool,
+}
+
 pub struct Physics {
     world: rp::PhysicsWorld,
     /// Root `WorldRoot` container (`None` = `doc.workspace()`, `Some(r)` = a `WorldModel`).
@@ -1869,7 +1879,7 @@ pub struct Physics {
     /// this frame): applied once their body exists (frames left to wait).
     pending_vel: HashMap<Ref, (Vec3, u8)>,
     /// The same for angular impulses (accumulated spin, frames waited).
-    pending_spin: HashMap<Ref, (Vec3, u8)>,
+    pending_spin: HashMap<Ref, PendingSpin>,
     /// Explosion linear + angular impulses queued after BreakJoints so they
     /// apply once `sync` / `apply_joints` have split broken assemblies into
     /// dynamic bodies (part, linear_impulse, at_world_pos, angular_impulse, frames_left).
@@ -7576,21 +7586,24 @@ impl Physics {
         } else {
             live::take_spins(doc_id)
         };
-        let mut items: Vec<(Ref, Vec3, u8)> = raw_spins.into_iter().map(|(r, dw)| (r, dw, 0)).collect();
-        items.extend(std::mem::take(&mut self.pending_spin).into_iter().map(|(r, (dw, n))| (r, dw, n)));
-        for (r, dw, n) in items {
+        // What waited comes first: an impulse adds to a spin written before it.
+        let mut items: Vec<(Ref, PendingSpin)> = std::mem::take(&mut self.pending_spin).into_iter().collect();
+        items.extend(raw_spins.into_iter().map(|(r, w)| (r, PendingSpin { w, steps: 0, replaces: false })));
+        for (r, spin) in items {
             // A part made this frame has no body yet: keep it a while.
             if !self.parts.contains_key(&r) {
-                if n < 30 {
-                    let e = self.pending_spin.entry(r).or_insert((Vec3::ZERO, n + 1));
-                    e.0 += dw;
+                if spin.steps < 30 {
+                    self.pending_spin
+                        .entry(r)
+                        .and_modify(|kept| kept.w += spin.w)
+                        .or_insert(PendingSpin { steps: spin.steps + 1, ..spin });
                 }
                 continue;
             }
-            self.set_spin(r, dw, true);
+            self.set_spin(r, spin.w, !spin.replaces);
         }
-        // AssemblyAngularVelocity writes replace the spin (a part made
-        // this frame starts still, so the whole value waits as a delta).
+        // AssemblyAngularVelocity writes replace the spin, also of a part that has no body yet:
+        // the body starts with the spin its part's property holds.
         let raw_sets = if self.root.is_some() {
             let parts = &self.parts;
             live::take_spin_sets_of(doc_id, |r| parts.contains_key(&r))
@@ -7602,7 +7615,7 @@ impl Physics {
                 continue;
             }
             if !self.parts.contains_key(&r) {
-                self.pending_spin.insert(r, (w, 1));
+                self.pending_spin.insert(r, PendingSpin { w, steps: 1, replaces: true });
                 continue;
             }
             self.set_spin(r, w, false);

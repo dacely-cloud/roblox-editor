@@ -177,22 +177,27 @@ struct LiveMotion {
     com: Option<Vec3>,
 }
 
-/// How the assembly of `root` moves, once physics has stepped this document. A body it says
-/// nothing about is at rest: the document only holds what a script last wrote, which a body
-/// that has slowed down, fallen or gone to sleep since then no longer has. None where no
-/// physics runs (Edit, a WorldModel, before the first step) and for an anchored root, which
-/// keeps what was written.
+/// How the assembly of `root` moves, once physics has stepped this document. A body physics has
+/// moved before and now says nothing about is at rest: the document only holds what a script
+/// last wrote, which a body that has slowed down, fallen or gone to sleep since then no longer
+/// has. A body physics has not heard of yet moves as the document says. None where no physics
+/// runs (Edit, a WorldModel, before the first step) and for an anchored root, which keeps what
+/// was written.
 fn live_motion(w: &World, root: Ref) -> Option<LiveMotion> {
     let d = w.d();
     let spin = roblox_editor_physics::physics::live::with_stats(d.id, |s| s.spin.get(&root).copied())?;
     if anchored(d, root) || world_root_of(d, root) != d.workspace() {
         return None;
     }
-    let turning = spin.filter(|(w, _)| *w != Vec3::ZERO);
+    let written = |keys: [&str; 2]| match w.moved.contains(&root) {
+        true => Vec3::ZERO,
+        false => keys.into_iter().find_map(|key| v3p(d, root, key)).unwrap_or(Vec3::ZERO),
+    };
+    let angular = spin.map_or_else(|| written(["AssemblyAngularVelocity", "RotVelocity"]), |x| x.0);
     Some(LiveMotion {
-        linear: w.velocities.get(&root).copied().unwrap_or(Vec3::ZERO),
-        angular: turning.map_or(Vec3::ZERO, |x| x.0),
-        com: turning.map(|x| x.1),
+        linear: w.velocities.get(&root).copied().unwrap_or_else(|| written(["AssemblyLinearVelocity", "Velocity"])),
+        angular,
+        com: (angular != Vec3::ZERO).then(|| spin.map_or_else(|| assembly_mass(d, root).1, |x| x.1)),
     })
 }
 
@@ -2880,9 +2885,9 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
                     let root_pos = xf(d, root, "CFrame").map_or(Vec3::ZERO, |x| x.pos);
                     (root, at_root, spin, v_com, root_pos)
                 };
-                w.velocities.insert(root, v_com);
+                w.velocity_written(root, v_com);
                 if root != r {
-                    w.velocities.insert(r, v_com);
+                    w.velocity_written(r, v_com);
                 }
                 w.velocity_requests.push((root, v_com));
                 (root, at_root, spin, v_com, root_pos)
@@ -2947,7 +2952,7 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
                     }
                     (d.id, root, at_root, v_com, root_pos)
                 };
-                w.velocities.insert(root, v_com);
+                w.velocity_written(root, v_com);
                 w.velocity_requests.push((root, v_com));
                 (id, root, at_root, v_com, root_pos)
             };

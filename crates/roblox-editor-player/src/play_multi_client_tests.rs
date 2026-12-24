@@ -2660,3 +2660,69 @@ fn turning_a_falling_body_keeps_its_fall() {
     assert_eq!(eval_server(&mut game, "workspace.Falls.AssemblyAngularVelocity.Y > 4.9"), "true");
     game.stop_play(&mut ());
 }
+
+/// A client reads how the body of another player moves and turns, in every frame and from the
+/// first frame after it joined.
+#[test]
+fn a_client_reads_how_another_players_character_moves() {
+    let mut game = Game::new(None);
+    game.fixed_dt = Some(1.0 / 60.0);
+    game.start_play_multi_joined(2);
+    tick(&mut game, 30);
+    assert_eq!(game.run_luau_client(1, r#"
+        local hum = game.Players.LocalPlayer.Character.Humanoid
+        local turn = 0
+        game:GetService("RunService").RenderStepped:Connect(function()
+            turn += 0.05
+            hum:Move(Vector3.new(math.cos(turn), 0, math.sin(turn)))
+        end)
+    "#), None);
+    tick(&mut game, 60);
+    let read = "(function() local r = workspace.Player2.HumanoidRootPart return `{r.AssemblyLinearVelocity.Magnitude} {math.abs(r.AssemblyAngularVelocity.Y)}` end)()";
+    let numbers = |text: String| -> (f32, f32) {
+        let mut n = text.split(' ').map(|x| x.parse().unwrap_or(f32::NAN));
+        (n.next().unwrap_or(f32::NAN), n.next().unwrap_or(f32::NAN))
+    };
+    for frame in 0..30 {
+        tick(&mut game, 1);
+        let server = numbers(eval_server(&mut game, read));
+        let other = numbers(eval_client(&mut game, 0, read));
+        assert!(server.0 > 8.0 && server.1 > 1.0, "frame {frame}: the server reads {server:?}");
+        assert!((other.0 - server.0).abs() < 3.0 && (other.1 - server.1).abs() < 1.5, "frame {frame}: the other client reads {other:?}, the server {server:?}");
+    }
+    game.stop_play(&mut ());
+}
+
+/// What a script pays that reads many velocities in a frame.
+/// Run with: cargo test --release -p roblox-editor-player --lib velocity_reads_perf -- --ignored --nocapture
+#[test]
+#[ignore]
+fn velocity_reads_perf() {
+    let mut game = Game::new(None);
+    game.fixed_dt = Some(1.0 / 60.0);
+    game.start_play_multi_joined(1);
+    tick(&mut game, 12);
+    assert_eq!(game.run_luau(Side::Server, r#"
+        for i = 1, 1000 do
+            local part = Instance.new("Part")
+            part.Name, part.Size, part.Position = "Read" .. i, Vector3.new(2, 2, 2), Vector3.new(i % 40 * 6, 5 + i % 3 * 300, i // 40 * 6 + 100)
+            part.Parent = workspace
+            part.AssemblyLinearVelocity = Vector3.new(0, 1, 0)
+        end
+    "#), None);
+    tick(&mut game, 60);
+    let time = |key: &str| format!(r#"(function()
+        local parts, best = {{}}, math.huge
+        for i = 1, 1000 do parts[i] = workspace["Read" .. i] end
+        for _ = 1, 40 do
+            local t = os.clock()
+            for i = 1, 1000 do local _ = parts[i].{key} end
+            best = math.min(best, os.clock() - t)
+        end
+        return math.round(best * 1e6)
+    end)()"#);
+    for key in ["AssemblyLinearVelocity", "AssemblyAngularVelocity", "Velocity", "Position"] {
+        println!("1,000 x {key}: server {} us, client {} us", eval_server(&mut game, &time(key)), eval_client(&mut game, 0, &time(key)));
+    }
+    game.stop_play(&mut ());
+}

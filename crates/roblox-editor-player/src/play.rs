@@ -8791,9 +8791,7 @@ impl Game {
         phase.server_out = self
             .with_side(Side::Server, |rt, _, _| {
                 if let Some(mut w) = rt.world_mut() {
-                    w.velocities.clear();
-                    w.velocities.reserve(phase.velocities.len());
-                    w.velocities.extend(phase.velocities.iter().map(|(k, v)| (*k, *v)));
+                    w.take_velocities(phase.velocities.clone());
                     (*w.humanoid_states).clone_from(&phase.state_names);
                 }
                 roblox_editor_engine::runtime::domains::anim::set_physics_humanoids(
@@ -9676,7 +9674,7 @@ impl Game {
                 }
             }
             if let Some(mut w) = rt.world_mut() {
-                *w.velocities = client_velocities;
+                w.take_velocities(client_velocities);
                 let _s = roblox_editor_core::bench::scope("p6b_mirror");
                 // The event map above contains only contact and character
                 // refs. A spinning loose body need not have either event.
