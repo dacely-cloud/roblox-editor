@@ -4216,7 +4216,12 @@ struct ViewportPipelines {
     /// opaque_plain further specialised to a frame's globals (shader.wgsl
     /// SPEC_GLOBALS, render.rs spec_mask), made on a worker the first time a
     /// mask is seen (None while it compiles: opaque_plain draws meanwhile).
+    #[cfg(not(target_arch = "wasm32"))]
     plain_spec: std::sync::Arc<std::sync::Mutex<HashMap<u32, Option<[wgpu::RenderPipeline; 2]>>>>,
+    /// The same in a browser, which compiles them beside the picture. Textured runs have
+    /// their own (the key's second half); each is drawn with once its ticket is ready.
+    #[cfg(target_arch = "wasm32")]
+    plain_spec: std::cell::RefCell<HashMap<(u32, bool), ([wgpu::RenderPipeline; 2], crate::ahead::Ticket)>>,
     plain_src: (std::sync::Arc<String>, wgpu::PipelineLayout, wgpu::MultisampleState),
     transparent_culled: std::sync::OnceLock<wgpu::RenderPipeline>,
     glass: std::sync::OnceLock<wgpu::RenderPipeline>,
@@ -5267,7 +5272,8 @@ fn spec_pipelines_forced() -> bool {
 
 /// Whether plain opaque runs should use specialised fs_part pipelines
 /// (shader.wgsl SPEC_*). On by default on desktop non-GL backends except
-/// Intel Mesa ANV (where FMA fusion rounds one test-place pixel by 1/255).
+/// Intel Mesa ANV (where FMA fusion rounds one test-place pixel by 1/255),
+/// and in browsers except on phones.
 /// ROBLOX_EDITOR_NO_SPEC_PIPELINE disables; ROBLOX_EDITOR_SPEC_PIPELINE forces on.
 fn spec_pipelines_for(device: &wgpu::Device) -> bool {
     static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -5277,12 +5283,14 @@ fn spec_pipelines_for(device: &wgpu::Device) -> bool {
     if spec_pipelines_forced() {
         return true;
     }
-    if cfg!(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))
-        || crate::gpu_caps::single_context_backend(device)
-    {
+    let info = device.adapter_info();
+    // (a browser compiles beside the picture, on OpenGL too: ahead.rs)
+    if cfg!(target_arch = "wasm32") {
+        return !crate::gpu_caps::is_mobile_gpu_renderer(&info.name, "") && !crate::gpu_caps::is_low_vram_global();
+    }
+    if cfg!(any(target_os = "ios", target_os = "android")) || crate::gpu_caps::single_context_backend(device) {
         return false;
     }
-    let info = device.adapter_info();
     let is_intel_anv = info.backend == wgpu::Backend::Vulkan
         && (info.vendor == 0x8086 || info.driver.contains("Intel"));
     // Compiling extra SPEC_MASK variants can exhaust the remaining GPU
@@ -5379,14 +5387,31 @@ fn opaque_part_pipeline_inner(
 impl ViewportPipelines {
     /// The plain pipelines specialised to `mask`, once made; asks a worker
     /// to make them the first time (opaque_plain draws until then).
-    fn plain_for(&self, device: &wgpu::Device, mask: u32) -> Option<[wgpu::RenderPipeline; 2]> {
-        #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
+    /// `textured` ones, for runs with textures, exist in browsers only.
+    fn plain_for(&self, device: &wgpu::Device, mask: u32, textured: bool) -> Option<[wgpu::RenderPipeline; 2]> {
+        #[cfg(target_arch = "wasm32")]
         {
-            let _ = (device, mask);
+            let mut made = self.plain_spec.borrow_mut();
+            let (pipes, ticket) = made.entry((mask, textured)).or_insert_with(|| {
+                let (base, layout, ms) = &self.plain_src;
+                let src = (std::sync::Arc::new(spec_source(base, textured, false, Some(mask))), layout.clone(), *ms);
+                let pipes = crate::ahead::make(|| {
+                    [Some(wgpu::Face::Back), None].map(|cull| opaque_part_pipeline(device, &src, cull))
+                });
+                (pipes, crate::ahead::asked())
+            });
+            ticket.ready().then(|| pipes.clone())
+        }
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        {
+            let _ = (device, mask, textured);
             return None;
         }
         #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
         {
+            if textured {
+                return None;
+            }
             // Compiling GLSL pipelines on a worker holds the shared GL context
             // lock, which times out and panics after 1 s on Windows WGL.
             if crate::gpu_caps::single_context_backend(device) {
@@ -12199,7 +12224,8 @@ impl Renderer {
             let low_opaque = frame.quality.filter(|profile| profile.detail() < 2.0 && viewport.has_opaque_low());
             static NO_PLAIN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             let no_debug_view = (viewport.plain_spec_enabled || viewport.opaque_plain.is_some()) && frame.globals.sky_rot[2] <= 0.5 && !*NO_PLAIN.get_or_init(|| std::env::var_os("ROBLOX_EDITOR_NO_PLAIN_PIPELINE").is_some());
-            let plain_spec = if no_debug_view { viewport.plain_for(device, spec_mask(&globals)) } else { None };
+            // [untextured, textured], asked for with the first run that can use them.
+            let plain_spec: [std::cell::OnceCell<Option<[wgpu::RenderPipeline; 2]>>; 2] = Default::default();
             let opaque_pipe = |key: (usize, usize), instances: &[InstanceRaw]| {
                 let culls_back = self.culls_back(key.0);
                 if let Some(profile) = low_opaque.filter(|_| {
@@ -12210,16 +12236,16 @@ impl Renderer {
                         return p;
                     }
                 }
-                // (texture mode 0 and no glass, water or ForceField kind:
-                // the paths opaque_plain leaves out)
-                if no_debug_view && instances.iter().all(|part| {
-                    let kind = part.extra[0] as u32 & 7;
-                    part.extra[3] == 0.0 && kind != 3 && kind != 5 && kind != 6
-                }) {
-                    if let Some(p) = &plain_spec {
+                // (no glass, water or ForceField kind, and texture mode 0 for
+                // the untextured ones: the paths they leave out)
+                if no_debug_view && instances.iter().all(|part| !matches!(part.extra[0] as u32 & 7, 3 | 5 | 6)) {
+                    let textured = instances.iter().any(|part| part.extra[3] != 0.0);
+                    let spec = plain_spec[usize::from(textured)]
+                        .get_or_init(|| viewport.plain_for(device, spec_mask(&globals), textured));
+                    if let Some(p) = spec {
                         return &p[usize::from(!culls_back)];
                     }
-                    if let Some(p) = &viewport.opaque_plain {
+                    if let Some(p) = viewport.opaque_plain.as_ref().filter(|_| !textured) {
                         return &p[usize::from(!culls_back)];
                     }
                 }
