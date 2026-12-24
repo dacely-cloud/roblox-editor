@@ -505,6 +505,10 @@ impl Playback {
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+#[path = "sim_steps.rs"]
+mod sim_steps;
+
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
