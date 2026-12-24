@@ -3648,6 +3648,7 @@ impl Physics {
             if all {
                 self.link.nocollide.clear();
             }
+            self.link_note_pairs(client, c2s, &trees, all);
             for c in collide {
                 if let Some(&s) = c2s.get(&c) {
                     self.link_note_collide(server, client, c, s);

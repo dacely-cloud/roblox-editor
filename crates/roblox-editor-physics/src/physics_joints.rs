@@ -213,7 +213,7 @@ impl Physics {
     }
 
     /// A part's collider: its own, or its collider on a Humanoid's body.
-    fn collider_of_part(&self, r: Ref) -> Option<rp::ColliderHandle> {
+    pub(super) fn collider_of_part(&self, r: Ref) -> Option<rp::ColliderHandle> {
         if let Some(pb) = self.parts.get(&r) {
             return Some(pb.collider);
         }
@@ -224,7 +224,7 @@ impl Physics {
     /// Creates, updates or drops the joints for the joint constraints.
     pub(super) fn apply_joints(&mut self, doc: &Document) {
         let has_no_collide = self.studio.as_ref().is_some_and(|sv| !sv.contacts.no_collide.is_empty());
-        if self.joint_cons.is_empty() && self.live_joints.is_empty() && !has_no_collide {
+        if self.joint_cons.is_empty() && self.live_joints.is_empty() && !has_no_collide && self.link.apart.is_empty() {
             return;
         }
         let Some(ws) = self.root_of(doc) else { return };
@@ -337,6 +337,7 @@ impl Physics {
                 }
             }
         }
+        no_collide.extend(self.link_pairs());
         if let Some(sv) = self.studio.as_mut() {
             sv.contacts.no_collide = no_collide;
             for r in std::mem::take(&mut self.joint_reads.changed) {
