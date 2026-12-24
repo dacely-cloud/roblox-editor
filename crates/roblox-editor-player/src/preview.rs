@@ -253,10 +253,13 @@ impl PreviewDocument {
         game.show_core_gui = self.kind == DocKind::Place;
         game.preview_sprites = roblox_editor_core::offline::enabled().then(Box::default);
         // The host's level (graphics_quality.rs) if it chose one, else the highest.
-        game.preview_quality = roblox_editor_core::offline::enabled().then(|| {
-            roblox_editor_core::graphics_quality::get()
-                .map_or_else(roblox_editor_render::quality::Profile::highest, roblox_editor_render::quality::Profile::at)
-        });
+        // The website's player follows its device already (page_quality.rs).
+        if game.page_quality.is_none() {
+            game.preview_quality = roblox_editor_core::offline::enabled().then(|| {
+                roblox_editor_core::graphics_quality::get()
+                    .map_or_else(roblox_editor_render::quality::Profile::highest, roblox_editor_render::quality::Profile::at)
+            });
+        }
         match self.kind {
             DocKind::Place => opening::open(game),
             DocKind::Model => {
@@ -370,6 +373,7 @@ impl Game {
     /// scripts read it as SavedQualityLevel.
     pub fn set_preview_quality(&mut self, level: u8) {
         roblox_editor_core::graphics_quality::set(Some(level));
+        self.page_quality = None;
         if self.preview_quality.is_some() {
             self.preview_quality = roblox_editor_core::graphics_quality::get().map(roblox_editor_render::quality::Profile::at);
         }

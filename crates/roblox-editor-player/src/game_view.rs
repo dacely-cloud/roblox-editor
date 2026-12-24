@@ -3507,7 +3507,7 @@ impl Game {
         } else if let Some(s) = self.play.as_mut() {
             s.bg_server_accum_s = 0.0;
         }
-        let quality_start = (!bg_server && !roblox_editor_core::offline::enabled())
+        let quality_start = (!bg_server && (self.page_quality.is_some() || !roblox_editor_core::offline::enabled()))
             .then(|| self.quality_profile().map(|_| roblox_editor_core::time::Instant::now()))
             .flatten();
         if let Some(now) = quality_start {
@@ -3515,8 +3515,13 @@ impl Game {
             if let Some((last, was_playing)) = self.quality_frame_at.replace((now, playing)) {
                 if playing == was_playing {
                     let ms = now.duration_since(last).as_secs_f32() * 1_000.0;
-                    let render_ms = gpu_ms.map(|gpu| gpu.max(self.quality_cpu_ms));
-                    self.automatic_quality.observe(if playing { ms.min(500.0) } else { ms }, render_ms);
+                    let ms = if playing { ms.min(500.0) } else { ms };
+                    if self.page_quality.is_some() {
+                        self.observe_page(ms);
+                    } else {
+                        let render_ms = gpu_ms.map(|gpu| gpu.max(self.quality_cpu_ms).into());
+                        self.automatic_quality.observe(ms, render_ms);
+                    }
                 }
             }
         } else if !bg_server {
@@ -5281,7 +5286,8 @@ impl Game {
         let quality = self.quality_profile();
         // Scripts read the preview's level (the host's or the in-game
         // menu's) as UserGameSettings.SavedQualityLevel.
-        if let Some(profile) = self.preview_quality {
+        // Automatic while neither of them chose one.
+        if let Some(profile) = self.preview_quality.filter(|_| self.page_quality.is_none()) {
             roblox_editor_core::graphics_quality::set(Some(profile.level()));
         }
         self.frame_lighting_opts(rect, true, quality)
