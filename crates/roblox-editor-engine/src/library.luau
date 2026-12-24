@@ -670,10 +670,11 @@ end
 local registered = {} -- temporary ID → its clip
 local sequences = {} -- AnimationId → parsed sequence, or false
 
--- Studio's ID is a hash of the clip (anim_clip_id.rs).
+-- Studio's ID is a hash of the clip (anim_clip_id.rs). A copy is kept: what
+-- a script does to its clip afterwards is another content with another ID.
 local function register(kind, clip)
     local id = "rbxtemp://" .. kind .. "/" .. __rs_anim_content(clip)
-    if registered[id] ~= clip then __rs_anim_register(id, clip) end
+    if not registered[id] then __rs_anim_register(id, clip:Clone() or clip) end
     return id
 end
 function M.RegisterKeyframeSequence(self, kfs)
