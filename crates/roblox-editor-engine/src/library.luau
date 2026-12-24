@@ -1441,7 +1441,6 @@ local actions = {} -- name -> binding (quick lookup)
 local action_list = {} -- ordered list: lowest priority first, newest last among ties
 local core_actions = {}
 local action_seq = 0
-local action_buttons = {}
 local cas_activators = {} -- UserInputType -> { KeyCode, ... }
 local CAS_NOT_BOUND = "ContextActionService could not find the function passed in, doing nothing."
 local CAS_INVALID_HOTKEY = "ContextActionService:BindAction called with an invalid hotkey (should be either Enum.KeyCode, Enum.UserInputType or string)"
@@ -1746,11 +1745,12 @@ local function cas_cover(input)
         end
     end
 end
+local function bound_in_order() return action_list end
 local function cas_unbind(self, name)
     local old = actions[name]
     if not old then return false end
     actions[name] = nil
-    action_buttons[name] = nil
+    M.__rs_touch_actions.remove(old)
     local old_rank = 0
     for i = 1, #action_list do
         if action_list[i] == old then
@@ -1825,7 +1825,7 @@ local function cas_bind(self, at_priority, name_arg, fn_arg, touch_arg, ...)
     end
     table.insert(action_list, insert_at, entry)
     actions[name] = entry
-    action_buttons[name] = nil
+    if touch then M.__rs_touch_actions.add(entry, bound_in_order) end
     fire_cas(self, "BoundActionAdded", name, touch, action_info_table(entry, insert_at))
 end
 local function bind_core_in(name, fn, touch, priority, ...)
@@ -1848,10 +1848,10 @@ function M.UnbindAllActions(self)
     local prev = action_list
     action_list = {}
     actions = {}
-    table.clear(action_buttons)
     table.clear(cas_activators)
     for i = 1, #prev do
         local old = prev[i]
+        M.__rs_touch_actions.remove(old)
         fire_cas(self, "BoundActionRemoved", old.name, action_info_table(old, i))
     end
 end
@@ -1884,10 +1884,13 @@ function M.GetAllBoundActionInfo(self)
     end
     return out
 end
+-- For touch_actions.luau: one state of the finger on an action's button.
+function M.__rs_call_action(a, state, input)
+    if actions[a.name] == a then cas_run_callback(a, a.name, state, input) end
+end
 function M.FireActionButtonFoundSignal(self, name, button)
-    if name ~= nil then
-        action_buttons[name] = button
-    end
+    local a = actions[name]
+    if a then a.button = button end
 end
 function M.GetButton(self, name)
     local key = cas_string_arg(name, 1, true)
@@ -1896,10 +1899,10 @@ function M.GetButton(self, name)
         warn(CAS_NOT_BOUND)
         return nil
     end
-    if action_buttons[key] == nil and a.touch then
+    if a.button == nil and a.touch then
         fire_cas(self, "GetActionButtonEvent", key)
     end
-    return action_buttons[key]
+    return a.button
 end
 local function set_action_text(self, name_arg, val_arg, key)
     local val = cas_string_arg(val_arg, 2, false)
@@ -1910,6 +1913,7 @@ local function set_action_text(self, name_arg, val_arg, key)
         return
     end
     a[key] = (val ~= "") and val or nil
+    M.__rs_touch_actions.change(a, key)
     fire_cas(self, "BoundActionChanged", name, key, action_info_table(a))
 end
 function M.SetTitle(self, name, title) set_action_text(self, name, title, "title") end
@@ -1924,6 +1928,7 @@ function M.SetPosition(self, name, pos)
         return
     end
     a.position = udim2
+    M.__rs_touch_actions.change(a, "position")
     fire_cas(self, "BoundActionChanged", key, "position", action_info_table(a))
 end
 function M.BindActivate(self, uit_arg, ...)
