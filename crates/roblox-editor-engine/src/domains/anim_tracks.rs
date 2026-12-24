@@ -267,6 +267,9 @@ pub struct Tracks {
     seqs: rustc_hash::FxHashMap<String, Rc<Seq>>,
     /// Shared per numeric ID by all active, idle and graph tracks awaiting a host response.
     preview_waits: rustc_hash::FxHashMap<u64, roblox_editor_core::studio_vfs::PreviewWait>,
+    /// Registered clips that no script of this side registered (yet) → the
+    /// Animator step a track first asked in, None once that was said.
+    unregistered: rustc_hash::FxHashMap<String, Option<u64>>,
     /// Clip id → the Animator step it was first asked for in (`load`).
     first_asked: rustc_hash::FxHashMap<String, u64>,
     /// Rig → cached animation bindings, refreshed when its topology changes.
@@ -1368,12 +1371,53 @@ const END_FADE: f64 = 0.3;
 
 // ----------------------------------------------------------------- step
 
+/// How long a clip may take to be registered on this side before it is said.
+const UNREGISTERED_STEPS: u64 = 180;
+
+/// The clip of a track by its ID, as `load`. One that no script of this side
+/// has registered is on its way too: the track starts once a script does. Another
+/// side registers by itself, so a clip that never comes here is said once.
+fn load_clip(lua: &Lua, id: &str) -> mlua::Result<(Option<Rc<Seq>>, bool)> {
+    if !id.starts_with("rbxtemp://clip/") && !id.starts_with("rbxtemp://kfs/") {
+        return load(lua, id);
+    }
+    let asked = tracks(lua).unregistered.get(id).copied();
+    let Some(asked) = asked else {
+        if tracks(lua).seqs.contains_key(id) || !lua.globals().get::<Function>("__rs_anim_registered")?.call::<Value>(id)?.is_nil() {
+            return load(lua, id);
+        }
+        let mut t = tracks(lua);
+        let now = t.steps;
+        t.unregistered.insert(id.to_owned(), Some(now));
+        return Ok((None, true));
+    };
+    if asked.is_some_and(|at| tracks(lua).steps >= at + UNREGISTERED_STEPS) {
+        tracks(lua).unregistered.insert(id.to_owned(), None);
+        let w = &mut *world(lua)?;
+        let named = w.d().dom.descendants().find_map(|i| {
+            let same = match i.properties.get(&ustr("AnimationId")) {
+                Some(Variant::ContentId(c)) => c.as_str() == id,
+                Some(Variant::String(s)) => s == id,
+                _ => false,
+            };
+            (same && i.name != "Animation").then(|| format!("\"{}\" ({id})", i.name))
+        });
+        let side = if w.side == crate::runtime::Side::Client { "client" } else { "server" };
+        let text = format!(
+            "The animation {} is not registered on this {side}, so its tracks move nothing here. Register the same clip there too, or publish it.",
+            named.unwrap_or_else(|| id.to_owned())
+        );
+        w.output.push((roblox_editor_core::log::Level::Warn, text));
+    }
+    Ok((None, true))
+}
+
 /// One track's time / weight / events; returns whether it poses its rig.
-/// Track `r`'s clip, if it is still on its way: in, once `load` has it.
+/// Track `r`'s clip, if it is still on its way: in, once `load_clip` has it.
 fn take_arrival(lua: &Lua, r: Ref) -> mlua::Result<()> {
     let pending = tracks(lua).all.get(&r).and_then(|st| st.pending.clone());
     if let Some(id) = pending {
-        let (seq, still) = load(lua, &id)?;
+        let (seq, still) = load_clip(lua, &id)?;
         let mut resolve = None;
         let mut overrides = GraphParams::default();
         if let Some(st) = tracks(lua).all.get_mut(&r) {
@@ -3297,7 +3341,7 @@ fn me_ref(v: &Value) -> Option<Ref> {
 
 fn new_track(lua: &Lua, (me, anim, owner, rig, id): (Value, Value, Value, Value, String)) -> mlua::Result<()> {
     let Some(r) = me_ref(&me) else { return Ok(()) };
-    let (seq, pending) = load(lua, &id)?;
+    let (seq, pending) = load_clip(lua, &id)?;
     let core = LEnumItem::from_name("AnimationPriority", "Core")
         .map(|e| crate::ltypes::enum_value(lua, e))
         .transpose()?
@@ -3620,7 +3664,9 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "__rs_anim_forget",
         lua.create_function(|lua, id: String| {
-            tracks(lua).seqs.remove(&id);
+            let mut t = tracks(lua);
+            t.seqs.remove(&id);
+            t.unregistered.remove(&id);
             Ok(())
         })?,
     )?;

@@ -170,3 +170,54 @@ different("attribute", function(seq) seq:SetAttribute("GroundSpeed", 16) end)
 assert(count == 16)
 "#);
 }
+
+/// A track that asks for a clip before a script of its side registered it
+/// starts once one does. A clip that nobody registers is said once, by name.
+#[test]
+fn a_track_waits_for_its_clip_and_a_missing_one_is_said_once() {
+    let rt = Runtime::new().unwrap();
+    rt.enter(World::new(Document::new_place(), RunMode::Run));
+    rt.bind_globals().unwrap();
+    let f = rt.lua.load(r#"
+local provider = game:GetService("AnimationClipProvider")
+local model = Instance.new("Model", workspace)
+local animator = Instance.new("Animator", Instance.new("AnimationController", model))
+local function clip()
+    local seq = Instance.new("KeyframeSequence")
+    for n = 0, 1 do
+        local key = Instance.new("Keyframe", seq)
+        key.Time = n
+        Instance.new("Pose", key).Name = "Root"
+    end
+    return seq
+end
+local function track(id)
+    local a = Instance.new("Animation", model)
+    a.Name, a.AnimationId = "Wave", id
+    local t = animator:LoadAnimation(a)
+    t:Play(0)
+    return t
+end
+local known = Instance.new("KeyframeSequence")
+local id = string.gsub(provider:RegisterAnimationClip(known), "%l+$", "")
+local early = track(id .. string.rep("a", 32))
+local again = track(id .. string.rep("a", 32))
+for _ = 1, 10 do animator:StepAnimations(1 / 60) end
+assert(early.Length == 0)
+__rs_anim_register(id .. string.rep("a", 32), clip())
+animator:StepAnimations(1 / 60)
+assert(early.Length == 1 and again.Length == 1)
+track(id .. string.rep("b", 32))
+track(id .. string.rep("b", 32))
+"#).into_function().unwrap();
+    let thread = rt.lua.create_thread(f).unwrap();
+    crate::runtime::security::set(&thread, crate::runtime::security::PLUGIN_IDENT);
+    thread.resume::<()>(()).unwrap();
+    for _ in 0..400 {
+        super::super::anim_tracks::step(&rt.lua, 1.0 / 60.0).unwrap();
+    }
+    let w = rt.world_mut().unwrap();
+    let said: Vec<&String> = w.output.iter().filter(|(_, text)| text.contains("not registered")).map(|(_, text)| text).collect();
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("\"Wave\""), "{said:?}");
+}
