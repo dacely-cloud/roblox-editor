@@ -22,6 +22,36 @@ use roblox_editor_core::ukey;
 use roblox_editor_core::doc::{self, Document};
 use roblox_editor_core::math::Xform;
 
+/// What hangs from a rig outside its model (`Assemblies::outside`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Outside {
+    /// The root of the rig's assembly.
+    pub root: Ref,
+    /// The parts the rig carries, and the rigid joints that hold them.
+    pub carried: HashSet<Ref>,
+    pub joints: Vec<Ref>,
+    /// The parts that hold the rig (the way to its assembly's root or to an
+    /// Anchored part, as far as it was followed): its joints don't move
+    /// them. In a rig's listing also the joints between the two.
+    pub holding: Vec<Ref>,
+}
+
+impl Outside {
+    /// Nothing outside, for a rig whose assembly's root is `root`.
+    pub fn none(root: Ref) -> Outside {
+        Outside { root, carried: HashSet::default(), joints: Vec::new(), holding: Vec::new() }
+    }
+}
+
+/// The rigid joints between a document's parts, whichever instances they
+/// lie in (the engine's joint graph).
+pub trait Assemblies {
+    /// What the rigid joints leaving `model` (its root part `root`) reach.
+    fn outside(&self, d: &Document, model: Ref, root: Ref) -> Outside;
+    /// The root of `part`'s assembly.
+    fn root(&self, d: &Document, part: Ref) -> Ref;
+}
+
 /// Joint classes that hold two parts by C0 / C1.
 const JOINTS: [&str; 8] = ["Motor6D", "Weld", "Motor", "ManualWeld", "Snap", "Glue", "ManualGlue", "AnimationConstraint"];
 /// Rigid constraints without C0 / C1 (see the module note).
@@ -153,6 +183,14 @@ pub struct ClientJoints {
     /// instructions on the NPC test place.)
     rig_joints: rustc_hash::FxHashMap<Ref, Vec<Ref>>,
     joint_rig: rustc_hash::FxHashMap<Ref, Ref>,
+    /// Each listed rig's `Outside`, when rigid joints leave its model; and
+    /// each part and joint of those → the models (a part between two
+    /// characters is in both).
+    outside: rustc_hash::FxHashMap<Ref, Outside>,
+    outside_of: rustc_hash::FxHashMap<Ref, Vec<Ref>>,
+    /// Rigs whose root another rig carries (a player on someone's hand):
+    /// posed with that one, from the limb that holds them.
+    ridden: rustc_hash::FxHashSet<Ref>,
     pose_scratch: RigPoseScratch,
     /// Rigs whose parts hold the pose `pose_rigs` last computed for them
     /// (model → root it was posed from, …): nothing it read has changed
@@ -475,6 +513,24 @@ fn is_identity(xf: &Xform) -> bool {
     xf.pos.length_squared() < 1e-12 && xf.rot.abs_diff_eq(glam::Mat3::IDENTITY, 1e-6)
 }
 
+/// Whether a write to `key` can change which parts are joined, or which of
+/// them the others follow.
+fn joins(key: Ustr) -> bool {
+    static KEYS: std::sync::OnceLock<[Ustr; 10]> = std::sync::OnceLock::new();
+    // (Asked for each written property, most of them these two.)
+    key != ukey!("CFrame")
+        && key != ukey!("Transform")
+        && KEYS
+            .get_or_init(|| {
+                [
+                    "Part0", "Part1", "Part0Internal", "Part1Internal", "Attachment0", "Attachment1", "Enabled", "State",
+                    "IsKinematic", "Anchored",
+                ]
+                .map(rbx_dom_weak::ustr)
+            })
+            .contains(&key)
+}
+
 /// Joint's Transform, falling back to `CurrentAngle` (rotation around local Z)
 /// for `Motor` / `Motor6D` when `Transform` is identity.
 fn joint_transform(joint: &Instance, ident: Xform) -> Xform {
@@ -504,9 +560,13 @@ fn is_rig_or_joint_mark(m: &doc::Mark) -> bool {
                 | "C1"
                 | "Part0"
                 | "Part1"
+                | "Part0Internal"
+                | "Part1Internal"
+                | "CFrame0"
                 | "Attachment0"
                 | "Attachment1"
                 | "Enabled"
+                | "State"
                 | "IsKinematic"
                 | "Anchored"
                 | "PrimaryPart"
@@ -560,8 +620,9 @@ impl ClientJoints {
     }
 
     /// Places the client-only parts of `cd` (the client's DataModel) from
-    /// their joints. `c2s` maps client instances the server also has.
-    pub fn solve(&mut self, cd: &mut Document, c2s: &roblox_editor_core::RefMap) {
+    /// their joints. `c2s` maps client instances the server also has;
+    /// `joined` knows `cd`'s assemblies.
+    pub fn solve(&mut self, cd: &mut Document, c2s: &roblox_editor_core::RefMap, joined: &impl Assemblies) {
         // (Read first: pose_rigs keeps its rigs' joint lists by it. Its own
         // writes are CFrames, which only matter here as tree changes.)
         let marks = cd.marks_for(doc::Reader::ClientJoints);
@@ -585,7 +646,7 @@ impl ClientJoints {
         }
         {
             let _s = roblox_editor_core::bench::scope("cj_pose_rigs");
-            self.pose_rigs_with(cd, |root, _model| c2s.contains_key(&root));
+            self.pose_rigs_with(cd, joined, |root, _model| c2s.contains_key(&root));
         }
         {
             let _s = roblox_editor_core::bench::scope("cj_solve_rest");
@@ -605,11 +666,12 @@ impl ClientJoints {
         &mut self,
         doc: &mut Document,
         skip_models: &rustc_hash::FxHashSet<Ref>,
+        joined: &impl Assemblies,
     ) {
         let marks = doc.marks_for(doc::Reader::ServerJoints);
         self.note_rig_trees(doc, &marks);
         self.rig_marks(doc, &marks);
-        self.pose_rigs_with(doc, |_root, model| !skip_models.contains(&model));
+        self.pose_rigs_with(doc, joined, |_root, model| !skip_models.contains(&model));
         self.doc_id = doc.id;
         doc.discard_marks_for(doc::Reader::ServerJoints);
     }
@@ -1035,6 +1097,11 @@ impl ClientJoints {
             return Some((p0, p1, c0, c1));
         }
         let (p0, p1) = roblox_editor_core::body::joint_parts(cd, j)?;
+        // The offset the weld keeps; where its parts are now only for one
+        // that was never active (a rig mid-swing holds them elsewhere).
+        if let Some(rel) = roblox_editor_core::body::weld_offset(cd, j) {
+            return Some((p0, p1, rel, ident));
+        }
         match self.welds.get(&j) {
             Some(&(a, b, rel)) if a == p0 && b == p1 => Some((p0, p1, rel, ident)),
             _ => {
@@ -1055,6 +1122,9 @@ impl ClientJoints {
             _ => {
                 self.rig_joints.clear();
                 self.joint_rig.clear();
+                self.outside.clear();
+                self.outside_of.clear();
+                self.ridden.clear();
                 self.posed.clear();
                 self.posed_once.clear();
                 self.read_by.clear();
@@ -1082,15 +1152,6 @@ impl ClientJoints {
             }
             self.pose_scratch.hit = hit;
         }
-        let drop_rig = |me: &mut Self, model: Ref| {
-            me.unpose(model);
-            me.drop_static(model);
-            if let Some(js) = me.rig_joints.remove(&model) {
-                for j in js {
-                    me.joint_rig.remove(&j);
-                }
-            }
-        };
         let mut stale = std::mem::take(&mut self.pose_scratch.hit);
         for m in list {
             match *m {
@@ -1102,22 +1163,26 @@ impl ClientJoints {
                             StaticRead::Part => false,
                         }).map(|e| e.0));
                     }
+                    if joins(key) {
+                        self.drop_rigs_at(cd, r);
+                    }
                 }
                 doc::Mark::Tree(t) => {
                     let mut cur = t;
                     while let Some(i) = cd.dom.get_by_ref(cur) {
                         if self.rig_joints.contains_key(&cur) {
-                            drop_rig(self, cur);
+                            self.drop_rig(cur);
                         }
                         cur = i.parent();
                     }
                     for r in cd.subtree(t) {
                         if let Some(model) = self.joint_rig.get(&r).copied() {
-                            drop_rig(self, model);
+                            self.drop_rig(model);
                         }
                         if let Some(entries) = self.static_by.get(&r) {
                             stale.extend(entries.iter().map(|e| e.0));
                         }
+                        self.drop_rigs_at(cd, r);
                     }
                 }
             }
@@ -1130,9 +1195,102 @@ impl ClientJoints {
             let live: HashSet<Ref> = self.rigs.iter().filter_map(|r| cd.dom.get_by_ref(*r).map(|i| i.parent())).collect();
             let gone: Vec<Ref> = self.rig_joints.keys().copied().filter(|m| !live.contains(m)).collect();
             for m in gone {
-                drop_rig(self, m);
+                self.drop_rig(m);
             }
         }
+    }
+
+    /// Forgets a rig's joints, and its pose with them.
+    fn drop_rig(&mut self, model: Ref) {
+        self.unpose(model);
+        self.drop_static(model);
+        for j in self.rig_joints.remove(&model).unwrap_or_default() {
+            // (A rig's list also has joints of rigs it carries: those name
+            // their own rig.)
+            if self.joint_rig.get(&j) == Some(&model) {
+                self.joint_rig.remove(&j);
+            }
+        }
+        let Some(out) = self.outside.remove(&model) else { return };
+        for r in out.carried.iter().chain(&out.joints).chain(&out.holding) {
+            if let Some(models) = self.outside_of.get_mut(r) {
+                models.retain(|m| *m != model);
+                if models.is_empty() {
+                    self.outside_of.remove(r);
+                }
+            }
+        }
+    }
+
+    /// Drops the rigs whose assemblies a change to `r` can reach: `r` is a
+    /// joint now or was one of theirs, or a part they carry or hang from.
+    fn drop_rigs_at(&mut self, cd: &Document, r: Ref) {
+        let mut hit: Vec<Ref> = self.outside_of.get(&r).cloned().unwrap_or_default();
+        hit.extend(self.joint_rig.get(&r));
+        if is_joint(cd, r) {
+            if let Some((a, b)) = roblox_editor_core::body::joint_parts(cd, r) {
+                for part in [a, b] {
+                    hit.extend(self.outside_of.get(&part).into_iter().flatten());
+                    let mut cur = part;
+                    while let Some(i) = cd.dom.get_by_ref(cur) {
+                        if self.rig_joints.contains_key(&cur) {
+                            hit.push(cur);
+                        }
+                        cur = i.parent();
+                    }
+                }
+            }
+        }
+        for model in hit {
+            self.drop_rig(model);
+        }
+    }
+
+    /// Lists the joints of a rig: those in its model, but for the ones that
+    /// lead to what holds it, and those of the parts it carries outside.
+    /// (`apart`: the roots and models of the rigs that aren't posed here,
+    /// which move by themselves.)
+    fn list_rig(&mut self, cd: &Document, joined: &impl Assemblies, model: Ref, root: Ref, apart: &[(Ref, Ref)]) {
+        let _s = roblox_editor_core::bench::scope("cj_list_rig");
+        let mut out = {
+            let _s = roblox_editor_core::bench::scope("cj_outside");
+            joined.outside(cd, model, root)
+        };
+        for &(_, other) in apart.iter().filter(|(r, m)| *m != model && out.carried.contains(r)).collect::<Vec<_>>() {
+            let theirs: Vec<Ref> = out.carried.iter().copied().filter(|&p| cd.is_ancestor(other, p)).collect();
+            for p in &theirs {
+                out.carried.remove(p);
+            }
+            out.holding.extend(theirs);
+        }
+        let mut list: Vec<Ref> = cd
+            .dom
+            .descendants_of(model)
+            .filter(|i| joint_class(i.class.as_str()))
+            .map(|i| i.referent())
+            .collect();
+        if !out.holding.is_empty() {
+            let held: HashSet<Ref> = out.holding.iter().copied().collect();
+            let leads = |j: &Ref| roblox_editor_core::body::joint_parts(cd, *j).is_some_and(|(a, b)| held.contains(&a) || held.contains(&b));
+            out.joints.retain(|j| !leads(j));
+            let (away, mine): (Vec<Ref>, Vec<Ref>) = list.into_iter().partition(leads);
+            list = mine;
+            out.holding.extend(away);
+        }
+        for &j in &list {
+            self.joint_rig.insert(j, model);
+        }
+        if !(out.carried.is_empty() && out.holding.is_empty()) {
+            let mine: HashSet<Ref> = list.iter().copied().collect();
+            list.extend(out.joints.iter().copied().filter(|j| {
+                !mine.contains(j) && cd.dom.get_by_ref(*j).is_some_and(|i| joint_class(i.class.as_str()))
+            }));
+            for &r in out.carried.iter().chain(&out.joints).chain(&out.holding) {
+                self.outside_of.entry(r).or_default().push(model);
+            }
+            self.outside.insert(model, out);
+        }
+        self.rig_joints.insert(model, list);
     }
 
     /// Forgets a rig's `RigStatic` and what it was read from.
@@ -1243,12 +1401,54 @@ fn same_structure(a: &RigStatic, b: &RigStatic) -> bool {
 }
 
 impl ClientJoints {
+    /// Lists the joints of the rigs that have none listed, or whose
+    /// assembly has another root now, and which rigs others carry.
+    fn list_rigs(&mut self, cd: &Document, joined: &impl Assemblies, rigs: &[Ref], include_rig: &impl Fn(Ref, Ref) -> bool) {
+        let model_of = |root: Ref| cd.dom.get_by_ref(root).map(|i| i.parent()).filter(|&m| cd.dom.get_by_ref(m).is_some());
+        let mut listed = false;
+        let mut apart: Option<Vec<(Ref, Ref)>> = None;
+        for &root in rigs {
+            let Some(model) = model_of(root).filter(|&m| include_rig(root, m)) else { continue };
+            if self.outside.get(&model).is_some_and(|o| o.root != joined.root(cd, root)) {
+                self.drop_rig(model);
+            }
+            if !self.rig_joints.contains_key(&model) {
+                let apart = apart.get_or_insert_with(|| {
+                    rigs.iter().filter_map(|&r| model_of(r).filter(|&m| !include_rig(r, m)).map(|m| (r, m))).collect()
+                });
+                self.list_rig(cd, joined, model, root, apart);
+                listed = true;
+            }
+        }
+        if !listed {
+            return;
+        }
+        let before = std::mem::take(&mut self.ridden);
+        if self.outside.is_empty() && before.is_empty() {
+            return;
+        }
+        for &root in rigs {
+            let Some(model) = model_of(root) else { continue };
+            // (who has no root of its own in the assembly: two rigs never
+            // carry each other)
+            let carried = self.outside_of.get(&root).is_some_and(|by| {
+                by.iter().any(|m| *m != model && self.outside[m].carried.contains(&root))
+            });
+            if carried && !cd.is_ancestor(model, joined.root(cd, root)) {
+                self.ridden.insert(model);
+            }
+        }
+        for model in before.difference(&self.ridden).copied().collect::<Vec<_>>() {
+            self.unpose(model);
+        }
+    }
+
     /// Server-owned rigs as the client sees them: each frame its own
     /// simulation poses them from their Motor6D.Transform (what the
     /// Animator wrote, replicated), outward from the root part the server
     /// moves. Studio animates NPCs on every peer; without this a server
     /// NPC's limbs stayed in the rest pose on the client.
-    fn pose_rigs_with(&mut self, cd: &mut Document, include_rig: impl Fn(Ref, Ref) -> bool) {
+    fn pose_rigs_with(&mut self, cd: &mut Document, joined: &impl Assemblies, include_rig: impl Fn(Ref, Ref) -> bool) {
         let lists = roblox_editor_core::bench::scope("cj_rig_lists");
         if self.controllers_dirty || self.roots_dirty || self.frame % 60 == 0 || cd.id != self.doc_id {
             // The controllers are kept from the tree changes that have one in
@@ -1281,13 +1481,14 @@ impl ClientJoints {
         self.frame += 1;
         let mut scratch = std::mem::take(&mut self.pose_scratch);
         let rigs = std::mem::take(&mut self.rigs);
+        self.list_rigs(cd, joined, &rigs, &include_rig);
         let (mut kept_count, mut joint_count) = (0u64, 0u64);
         let check = check_kept();
         for (rig_idx, &root) in rigs.iter().enumerate() {
             let Some(model) = cd.dom.get_by_ref(root).map(|i| i.parent()) else {
                 continue;
             };
-            if !include_rig(root, model) {
+            if !include_rig(root, model) || self.ridden.contains(&model) {
                 continue;
             }
             // (A root left unparented when its character was destroyed:
@@ -1335,18 +1536,6 @@ impl ClientJoints {
                     }
                 }
             };
-            if !self.rig_joints.contains_key(&model) {
-                let list: Vec<Ref> = cd
-                    .dom
-                    .descendants_of(model)
-                    .filter(|i| joint_class(i.class.as_str()))
-                    .map(|i| i.referent())
-                    .collect();
-                for &j in &list {
-                    self.joint_rig.insert(j, model);
-                }
-                self.rig_joints.insert(model, list);
-            }
             // Its joints without their Transforms, as kept (`RigStatic`)
             // or read now; then the Transforms. A kept joint gone without a
             // tree change reaching here reads them all again.
@@ -1539,6 +1728,18 @@ fn rig_roots(cd: &Document, controllers: &[Ref]) -> Vec<Ref> {
 mod tests {
     use super::*;
     use glam::Vec3;
+
+    /// Rigs whose joints all lie between parts of their own model.
+    struct Alone;
+
+    impl Assemblies for Alone {
+        fn outside(&self, _: &Document, _: Ref, root: Ref) -> Outside {
+            Outside::none(root)
+        }
+        fn root(&self, _: &Document, part: Ref) -> Ref {
+            part
+        }
+    }
     use rbx_dom_weak::types::{CFrame, Matrix3, Vector3};
     use rbx_dom_weak::{ustr, InstanceBuilder};
 
@@ -1587,7 +1788,7 @@ mod tests {
         );
         d.mark_all();
         let mut cj = ClientJoints::default();
-        cj.solve(&mut d, &Default::default());
+        cj.solve(&mut d, &Default::default(), &Alone);
         let pos = |p| cframe(&d, p, ukey!("CFrame")).unwrap().pos;
         assert!((pos(body) - Vec3::new(0.0, 10.0, -1.0)).length() < 1e-4, "{:?}", pos(body));
         // Body's local +Y is world +Z after the quarter turn.
@@ -1618,13 +1819,64 @@ mod tests {
         let replicated = [root, limb, joint].into_iter().map(|r| (r, r)).collect();
         d.mark_all();
         let mut joints = ClientJoints::default();
-        joints.solve(&mut d, &replicated);
+        joints.solve(&mut d, &replicated, &Alone);
         assert_eq!(cframe(&d, limb, ukey!("CFrame")).unwrap().pos, Vec3::new(1.0, 5.0, 0.0));
 
         d.dom.get_by_ref_mut(joint).unwrap().properties.insert(ustr("Transform"), Variant::CFrame(at(-2.0, 0.0, 0.0)));
         d.mark_prop(joint, ustr("Transform"));
-        joints.solve(&mut d, &replicated);
+        joints.solve(&mut d, &replicated, &Alone);
         assert_eq!(cframe(&d, limb, ukey!("CFrame")).unwrap().pos, Vec3::new(2.0, 5.0, 0.0));
+    }
+
+    /// A rig that carries another lists the other's joints too. Listing it
+    /// again (its arm was handed something) leaves them the other's: a
+    /// change to one of them still reaches both.
+    #[test]
+    fn a_rig_listed_again_leaves_the_joints_of_the_rig_it_carries() {
+        struct Riding {
+            carrier: Ref,
+            rider: [Ref; 2],
+            joints: [Ref; 2],
+            root: Ref,
+        }
+        impl Assemblies for Riding {
+            fn outside(&self, _: &Document, model: Ref, _: Ref) -> Outside {
+                let mut out = Outside::none(self.root);
+                if model == self.carrier {
+                    out.carried.extend(self.rider);
+                    out.joints.extend(self.joints);
+                } else {
+                    out.holding.push(self.root);
+                }
+                out
+            }
+            fn root(&self, _: &Document, _: Ref) -> Ref {
+                self.root
+            }
+        }
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let mut rig = |x: f32| {
+            let model = d.dom.insert(ws, InstanceBuilder::new("Model").with_child(InstanceBuilder::new("Humanoid")));
+            let part = |name: &str| InstanceBuilder::new("Part").with_name(name).with_property("CFrame", at(x, 5.0, 0.0));
+            let root = d.dom.insert(model, part("HumanoidRootPart"));
+            let limb = d.dom.insert(model, part("Limb"));
+            let motor = InstanceBuilder::new("Motor6D").with_property("Part0", root).with_property("Part1", limb);
+            (model, root, limb, d.dom.insert(root, motor))
+        };
+        let (carrier, root, arm, _) = rig(0.0);
+        let (rider, seat, leg, knee) = rig(4.0);
+        let weld = d.dom.insert(ws, InstanceBuilder::new("Weld").with_property("Part0", arm).with_property("Part1", seat));
+        d.mark_all();
+        let riding = Riding { carrier, rider: [seat, leg], joints: [weld, knee], root };
+        let all = d.dom.descendants().map(|i| (i.referent(), i.referent())).collect();
+        let mut joints = ClientJoints::default();
+        joints.solve(&mut d, &all, &riding);
+        assert_eq!(joints.joint_rig.get(&knee), Some(&rider));
+        let glove = d.dom.insert(carrier, InstanceBuilder::new("Part"));
+        d.mark_tree(glove);
+        joints.solve(&mut d, &all, &riding);
+        assert_eq!(joints.joint_rig.get(&knee), Some(&rider));
     }
 
     /// A rig posed again with the same reads (a Transform changed) takes its
@@ -1651,7 +1903,7 @@ mod tests {
         let replicated = [root, limb, joint].into_iter().map(|r| (r, r)).collect();
         d.mark_all();
         let mut joints = ClientJoints::default();
-        joints.solve(&mut d, &replicated);
+        joints.solve(&mut d, &replicated, &Alone);
         let entries = joints.read_entries;
         assert!(entries > 0);
         // (Four dirty poses in a row pose a rig untracked for a while: three
@@ -1659,7 +1911,7 @@ mod tests {
         for x in [2.0, 3.0, 4.0] {
             d.dom.get_by_ref_mut(joint).unwrap().properties.insert(ustr("Transform"), Variant::CFrame(at(-x, 0.0, 0.0)));
             d.mark_prop(joint, ustr("Transform"));
-            joints.solve(&mut d, &replicated);
+            joints.solve(&mut d, &replicated, &Alone);
             assert_eq!(cframe(&d, limb, ukey!("CFrame")).unwrap().pos, Vec3::new(x, 5.0, 0.0));
             assert_eq!(joints.read_entries, entries, "no new entries for the same reads");
             assert_eq!(joints.read_live, entries);
@@ -1689,14 +1941,14 @@ mod tests {
         let replicated: roblox_editor_core::RefMap = [(character, character), (limb, limb)].into_iter().collect();
         d.mark_all();
         let mut cj = ClientJoints::default();
-        cj.solve(&mut d, &replicated);
+        cj.solve(&mut d, &replicated, &Alone);
         let pos = |d: &Document, p| cframe(d, p, ukey!("CFrame")).unwrap().pos;
         assert!((pos(&d, aura) - Vec3::new(5.0, 5.0, 0.0)).length() < 1e-4, "{:?}", pos(&d, aura));
         assert_eq!(pos(&d, limb), Vec3::new(5.0, 3.0, 0.0));
         // The server moved the limb (replication wrote its CFrame).
         d.dom.get_by_ref_mut(limb).unwrap().properties.insert(ustr("CFrame"), Variant::CFrame(at(25.0, 3.0, -4.0)));
         d.mark_prop(limb, ustr("CFrame"));
-        cj.solve(&mut d, &replicated);
+        cj.solve(&mut d, &replicated, &Alone);
         assert!((pos(&d, aura) - Vec3::new(25.0, 5.0, -4.0)).length() < 1e-4, "{:?}", pos(&d, aura));
     }
 
@@ -1726,7 +1978,7 @@ mod tests {
         d.mark_all();
         let mut cj = ClientJoints::default();
         let none = roblox_editor_core::RefMap::default();
-        cj.solve(&mut d, &none);
+        cj.solve(&mut d, &none, &Alone);
         let pos = |d: &Document, p| cframe(d, p, ukey!("CFrame")).unwrap().pos;
         assert!((pos(&d, a_body) - Vec3::new(0.0, 2.0, 0.0)).length() < 1e-4);
         assert!((pos(&d, b_body) - Vec3::new(100.0, 2.0, 0.0)).length() < 1e-4);
@@ -1734,12 +1986,12 @@ mod tests {
         d.dom.get_by_ref_mut(b_body).unwrap().properties.insert(ustr("CFrame"), Variant::CFrame(at(-1.0, -1.0, -1.0)));
         d.dom.get_by_ref_mut(a_root).unwrap().properties.insert(ustr("CFrame"), Variant::CFrame(at(10.0, 0.0, 0.0)));
         d.mark_prop(a_root, ustr("CFrame"));
-        cj.solve(&mut d, &none);
+        cj.solve(&mut d, &none, &Alone);
         assert!((pos(&d, a_body) - Vec3::new(10.0, 2.0, 0.0)).length() < 1e-4);
         assert!((pos(&d, b_body) - Vec3::new(-1.0, -1.0, -1.0)).length() < 1e-4, "B was placed again");
         d.dom.get_by_ref_mut(b_weld).unwrap().properties.insert(ustr("C0"), Variant::CFrame(at(0.0, 3.0, 0.0)));
         d.mark_prop(b_weld, ustr("C0"));
-        cj.solve(&mut d, &none);
+        cj.solve(&mut d, &none, &Alone);
         assert!((pos(&d, b_body) - Vec3::new(100.0, 3.0, 0.0)).length() < 1e-4);
         // A part welded on to B's body joins B's piece: B's next change
         // carries it too.
@@ -1754,11 +2006,11 @@ mod tests {
         );
         d.mark_tree(c);
         d.mark_tree(c_weld);
-        cj.solve(&mut d, &none);
+        cj.solve(&mut d, &none, &Alone);
         assert!((pos(&d, c) - Vec3::new(101.0, 3.0, 0.0)).length() < 1e-4, "{:?}", pos(&d, c));
         d.dom.get_by_ref_mut(b_weld).unwrap().properties.insert(ustr("C0"), Variant::CFrame(at(0.0, 4.0, 0.0)));
         d.mark_prop(b_weld, ustr("C0"));
-        cj.solve(&mut d, &none);
+        cj.solve(&mut d, &none, &Alone);
         assert!((pos(&d, c) - Vec3::new(101.0, 4.0, 0.0)).length() < 1e-4, "{:?}", pos(&d, c));
         assert!((pos(&d, a_body) - Vec3::new(10.0, 2.0, 0.0)).length() < 1e-4);
     }
@@ -1803,7 +2055,7 @@ mod tests {
         );
         d.mark_all();
         let mut cj = ClientJoints::default();
-        cj.solve(&mut d, &Default::default());
+        cj.solve(&mut d, &Default::default(), &Alone);
         let pos = |p| cframe(&d, p, ukey!("CFrame")).unwrap().pos;
         assert!((pos(torso) - Vec3::new(10.0, 4.0, 9000.0)).length() < 1e-4);
         assert!((pos(arm) - Vec3::new(11.5, 3.5, 9000.0)).length() < 1e-4);
@@ -1824,8 +2076,8 @@ mod tests {
         d.mark_all();
         let mut cj = ClientJoints::default();
         let mut replicated: roblox_editor_core::RefMap = [(humanoid, humanoid)].into_iter().collect();
-        cj.solve(&mut d, &replicated);
-        cj.solve(&mut d, &replicated);
+        cj.solve(&mut d, &replicated, &Alone);
+        cj.solve(&mut d, &replicated, &Alone);
         let root = d.dom.insert(
             model,
             InstanceBuilder::new("Part").with_name("HumanoidRootPart").with_property("CFrame", at(0.0, 5.0, 100.0)),
@@ -1844,7 +2096,7 @@ mod tests {
         }
         d.mark_tree(root);
         d.mark_tree(torso);
-        cj.solve(&mut d, &replicated);
+        cj.solve(&mut d, &replicated, &Alone);
         let pos = |d: &Document, p| cframe(d, p, ukey!("CFrame")).unwrap().pos;
         assert!((pos(&d, torso) - Vec3::new(0.5, 4.0, 100.0)).length() < 1e-4, "torso at {:?}", pos(&d, torso));
 
@@ -1859,7 +2111,7 @@ mod tests {
         replicated.insert(root, root);
         d.mark_tree(root);
         d.mark_prop(joint, ustr("Part0"));
-        cj.solve(&mut d, &replicated);
+        cj.solve(&mut d, &replicated, &Alone);
         assert!((pos(&d, torso) - Vec3::new(0.5, 4.0, -50.0)).length() < 1e-4, "torso at {:?}", pos(&d, torso));
     }
 
@@ -1902,18 +2154,18 @@ mod tests {
             d.dom.get_by_ref_mut(r).unwrap().properties.insert(ustr(k), Variant::CFrame(v));
             d.mark_prop(r, ustr(k));
         };
-        cj.solve(&mut d, &replicated);
+        cj.solve(&mut d, &replicated, &Alone);
         assert_eq!(pos(&d, limb), Vec3::new(1.0, 5.0, 0.0));
         assert_eq!(pos(&d, hand), Vec3::new(0.0, 6.0, 0.0));
         set(&mut d, joint, "Transform", at(-2.0, 0.0, 0.0));
-        cj.solve(&mut d, &replicated);
+        cj.solve(&mut d, &replicated, &Alone);
         assert_eq!(pos(&d, limb), Vec3::new(2.0, 5.0, 0.0));
         // Part0 = Part1 · C1 · (C0 · Transform)⁻¹ from the root.
         set(&mut d, joint, "C1", at(0.0, 0.0, 1.0));
-        cj.solve(&mut d, &replicated);
+        cj.solve(&mut d, &replicated, &Alone);
         assert_eq!(pos(&d, limb), Vec3::new(2.0, 5.0, 1.0));
         set(&mut d, a0, "CFrame", at(0.0, 2.0, 0.0));
-        cj.solve(&mut d, &replicated);
+        cj.solve(&mut d, &replicated, &Alone);
         assert_eq!(pos(&d, hand), Vec3::new(0.0, 7.0, 0.0));
         let joints = cj.rig_joints[&model].clone();
         let fresh = cj.rig_structure(&d, root, &joints);
@@ -1956,23 +2208,23 @@ mod tests {
             d.mark_prop(r, ustr(k));
         };
         let none = Default::default();
-        cj.solve(&mut d, &none);
+        cj.solve(&mut d, &none, &Alone);
         assert_eq!(pos(&d, body), Vec3::new(0.0, 10.0, -1.0));
         assert_eq!(pos(&d, sight), Vec3::new(0.0, 12.0, -1.0));
         set(&mut d, joint, "Transform", at(1.0, 0.0, 0.0));
-        cj.solve(&mut d, &none);
+        cj.solve(&mut d, &none, &Alone);
         assert_eq!(pos(&d, body), Vec3::new(1.0, 10.0, -1.0));
         assert_eq!(pos(&d, sight), Vec3::new(1.0, 12.0, -1.0));
         set(&mut d, joint, "C0", at(0.0, 0.0, -3.0));
-        cj.solve(&mut d, &none);
+        cj.solve(&mut d, &none, &Alone);
         assert_eq!(pos(&d, body), Vec3::new(1.0, 10.0, -3.0));
         assert_eq!(pos(&d, sight), Vec3::new(1.0, 12.0, -3.0));
         // (an attachment isn't one of the reads that place them again)
         set(&mut d, a0, "CFrame", at(0.0, 4.0, 0.0));
-        cj.solve(&mut d, &none);
+        cj.solve(&mut d, &none, &Alone);
         assert_eq!(pos(&d, sight), Vec3::new(1.0, 12.0, -3.0));
         set(&mut d, root, "CFrame", at(0.0, 20.0, 0.0));
-        cj.solve(&mut d, &none);
+        cj.solve(&mut d, &none, &Alone);
         assert_eq!(pos(&d, body), Vec3::new(1.0, 20.0, -3.0));
         assert_eq!(pos(&d, sight), Vec3::new(1.0, 24.0, -3.0));
     }
@@ -2073,13 +2325,13 @@ mod tests {
                     d.mark_prop(j, ustr("Transform"));
                 }
             }
-            cj.solve(&mut all, &all_map);
+            cj.solve(&mut all, &all_map, &Alone);
             for (i, (d, (_, _, parts))) in alone.iter_mut().enumerate() {
                 if frame == 0 {
                     d.mark_all();
                 }
                 let map = replicated(d);
-                alone_cj[i].solve(d, &map);
+                alone_cj[i].solve(d, &map, &Alone);
                 for (k, &p) in parts.iter().enumerate() {
                     let got = all.dom.get_by_ref(rigs[i].2[k]).unwrap().properties.get(&ustr("CFrame"));
                     let want = d.dom.get_by_ref(p).unwrap().properties.get(&ustr("CFrame"));
@@ -2143,7 +2395,7 @@ mod tests {
             cj.set_lod(Lod::Roblox);
             cj.set_view(Some(view()));
             cj.set_own_root(own.then_some(root));
-            cj.solve(&mut d, &map);
+            cj.solve(&mut d, &map, &Alone);
             let limb = |d: &Document| cframe(d, parts[1], ukey!("CFrame")).unwrap();
             let mut last = limb(&d);
             let mut posed = 0;
@@ -2151,7 +2403,7 @@ mod tests {
                 let t = turned(0.0, 0.0, 0.0, 0.0, 0.05 * frame as f32);
                 d.dom.get_by_ref_mut(joints[1]).unwrap().properties.insert(ustr("Transform"), Variant::CFrame(t));
                 d.mark_prop(joints[1], ustr("Transform"));
-                cj.solve(&mut d, &map);
+                cj.solve(&mut d, &map, &Alone);
                 let now = limb(&d);
                 if now.pos != last.pos || now.rot != last.rot {
                     posed += 1;
@@ -2175,7 +2427,7 @@ mod tests {
         let map = replicated(&d);
         d.mark_all();
         let mut cj = ClientJoints::default();
-        cj.solve(&mut d, &map);
+        cj.solve(&mut d, &map, &Alone);
         let mut times = Vec::new();
         for frame in 0..120 {
             let t = turned(0.0, 0.0, 0.0, 0.01 * frame as f32, 0.02 * frame as f32);
@@ -2186,7 +2438,7 @@ mod tests {
                 }
             }
             let start = std::time::Instant::now();
-            cj.solve(&mut d, &map);
+            cj.solve(&mut d, &map, &Alone);
             times.push(start.elapsed().as_secs_f64() * 1000.0);
         }
         times.sort_by(f64::total_cmp);

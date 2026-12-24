@@ -174,6 +174,27 @@ pub fn joint_frames_for(doc: &Document, i: &rbx_dom_weak::Instance) -> Option<(R
     Some((refp(crate::ukey!("Part0"))?, refp(crate::ukey!("Part1"))?, cf_of(i, crate::ukey!("C0")), cf_of(i, crate::ukey!("C1"))))
 }
 
+/// A WeldConstraint's offset (Part0⁻¹ · Part1) if it has one: once a weld
+/// has been active Studio keeps the offset in CFrame0 and sets State bit 2
+/// (saved: 3 enabled, 0 disabled; a weld that was never in the Workspace
+/// saves State 1 and an identity CFrame0, which holds nothing). A stored
+/// CFrame0 that isn't identity counts too (the live wire carries State 1).
+pub fn weld_offset(doc: &Document, j: Ref) -> Option<Xform> {
+    let i = doc.dom.get_by_ref(j)?;
+    let stored = match i.properties.get(&crate::ukey!("CFrame0")) {
+        Some(Variant::CFrame(c)) => Some(Xform::from_cframe(c)),
+        _ => None,
+    };
+    let active = matches!(i.properties.get(&crate::ukey!("State")), Some(Variant::Int32(s)) if s & 2 != 0);
+    let ident = Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY };
+    match stored {
+        Some(x) if active => Some(x),
+        None if active => Some(ident),
+        Some(x) if !(x.pos.length() < 1e-6 && x.rot.abs_diff_eq(ident.rot, 1e-6)) => Some(x),
+        _ => None,
+    }
+}
+
 /// Humanoid states this simulation produces (Enum.HumanoidStateType names).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum State {

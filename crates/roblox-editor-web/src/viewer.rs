@@ -267,7 +267,7 @@ impl PlaceViewer {
         let lower = name.to_ascii_lowercase();
         let is_model = lower.ends_with(".rbxm") || lower.ends_with(".rbxmx");
         let loaded = if is_model {
-            Document::decode(bytes).map(|model_dom| {
+            Document::decode_model(bytes).map(|model_dom| {
                 let mut doc = Document::new_place();
                 doc.title = name.to_owned();
                 let ws = doc.default_parent();

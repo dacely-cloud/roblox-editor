@@ -208,6 +208,8 @@ and `studio` (read from Roblox's files, or Roblox editor's own stand-ins).
 It is null when Play adds none. Inside a `--luau` chunk
 `default_script(instance)` says whether that script, with every script under
 it, is still one Play added. It is nil where nothing records that.
+`touch(id, "Begin" | "Change" | "End", x, y)` puts a finger on the glass in
+the next frame, at GuiObject.AbsolutePosition coordinates like `--touch`.
 
 Bundled assets, the local asset store and previously cached files remain
 available. Missing cloud assets produce explicit failures. Supply approved
@@ -253,7 +255,9 @@ texture: the `count` of parts, how many for each reason in `why`, and the ten
 largest in `parts`), script `errors`, `seconds` spent, and `frames`,
 ten a second: `t`, the `camera`, and for each actor in the picture the boxes
 of `head` and `body` as shares of the picture, `hidden` and `covered`,
-`facing` (1 looks into the camera, -1 away) and `at`. `parts` has the limbs
+`facing` (1 looks into the camera, -1 away), `mouth` (the share of the mouth behind
+something, null from beside and behind) and `at`. A person's own arms, and what they
+hold, cover a face and a mouth; hair and a hat do not. `parts` has the limbs
 (`head`, `torso`, `left arm`, `left hand` and so on, the same for R6 and R15)
 as `[share, x0, y0, x1, y1]`: how much of the limb is in the picture (1 whole,
 0 outside or behind something, between is cut by an edge) and its box. `hidden` follows what is

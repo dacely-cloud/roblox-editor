@@ -182,6 +182,7 @@ fn execute(req: Request) -> Result<Value, String> {
     let sources = sources(req.assets)?;
     let title = req.input.file_name().unwrap_or_default().to_string_lossy().into_owned();
     let mut doc = Document::from_place_bytes_owned(input, title)?;
+    let joints = doc.surface_joints_note();
     let options = Options { loader: req.loader, texture_tier: tier };
     let mut output_bytes = None;
     let report = if let (Some(output), Some(xml)) = (&req.output, xml) {
@@ -215,6 +216,7 @@ fn execute(req: Request) -> Result<Value, String> {
         "heavy": report.heavy,
         "kitBytes": kit.as_ref().map(|k| k.bytes),
         "loose": kit.map(|k| k.loose).unwrap_or_default(),
+        "joints": joints,
     }))
 }
 

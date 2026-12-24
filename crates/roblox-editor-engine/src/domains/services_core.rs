@@ -641,6 +641,10 @@ pub(super) fn call(lua: &Lua, owner: &str, name: &str, args: &MultiValue) -> mlu
         "GetMaxQualityLevel" => Ok(MultiValue::from_iter([Value::Integer(22)])),
         "AddCoreScriptLocal" => {
             let script = name_arg(args, name)?;
+            // touch_actions.luau draws these buttons in every player.
+            if script == "CoreScripts/ContextActionTouch" {
+                return Ok(MultiValue::new());
+            }
             let parent = opt_inst(&arg(args, 2)).unwrap_or(Ref::none());
             if start_core_script(lua, &script, parent)?.is_none() {
                 return Err(rt_err(format!("AddCoreScriptLocal: no CoreScript named '{script}'")));
@@ -663,7 +667,7 @@ pub(super) fn call(lua: &Lua, owner: &str, name: &str, args: &MultiValue) -> mlu
                     std::fs::read(&path).map_err(|e| rt_err(format!("LoadLocalAsset {uri}: {e}")))?
                 }
             };
-            let mut dom = roblox_editor_core::doc::Document::decode(&bytes)
+            let (mut dom, joined) = roblox_editor_core::doc::Document::decode_model_counted(&bytes)
                 .map_err(|e| rt_err(format!("LoadLocalAsset {uri}: {e}")))?;
             let first = dom
                 .root()
@@ -673,6 +677,7 @@ pub(super) fn call(lua: &Lua, owner: &str, name: &str, args: &MultiValue) -> mlu
                 .ok_or_else(|| rt_err(format!("LoadLocalAsset {uri}: empty model")))?;
             let (r, holder) = {
                 let mut w = world(lua)?;
+                w.dm().surface_joints += joined;
                 let holder = w.dm().dom.insert(Ref::none(), InstanceBuilder::new("Folder").with_name("_tmp_local_asset"));
                 dom.transfer(first, &mut w.dm().dom, holder);
                 w.orphans.insert(first);

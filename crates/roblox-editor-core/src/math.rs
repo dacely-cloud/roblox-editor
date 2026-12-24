@@ -853,6 +853,48 @@ pub fn snap(v: f32, inc: f32) -> f32 {
     }
 }
 
+/// Zero-allocation Gottschalk 15-axis separating-axis test between two oriented boxes.
+#[inline]
+pub fn obb_obb(a: &Xform, a_size: Vec3, b: &Xform, b_size: Vec3) -> bool {
+    let ha = (a_size * 0.5).max(Vec3::ZERO);
+    let hb = (b_size * 0.5).max(Vec3::ZERO);
+    // Express B in A's local orthonormal frame: r = A^T * B, t = A^T * (b.pos - a.pos).
+    let r = a.rot.transpose() * b.rot;
+    let t = a.rot.transpose() * (b.pos - a.pos);
+    let ar = Mat3::from_cols(
+        r.x_axis.abs() + Vec3::splat(1e-6),
+        r.y_axis.abs() + Vec3::splat(1e-6),
+        r.z_axis.abs() + Vec3::splat(1e-6),
+    );
+    // Columns of r are B's axes in A's frame; rows are A's axes in B's frame.
+    let (r00, r01, r02) = (r.x_axis.x, r.y_axis.x, r.z_axis.x);
+    let (r10, r11, r12) = (r.x_axis.y, r.y_axis.y, r.z_axis.y);
+    let (r20, r21, r22) = (r.x_axis.z, r.y_axis.z, r.z_axis.z);
+    let (a00, a01, a02) = (ar.x_axis.x, ar.y_axis.x, ar.z_axis.x);
+    let (a10, a11, a12) = (ar.x_axis.y, ar.y_axis.y, ar.z_axis.y);
+    let (a20, a21, a22) = (ar.x_axis.z, ar.y_axis.z, ar.z_axis.z);
+
+    // 3 axes of A.
+    if t.x.abs() > ha.x + hb.x * a00 + hb.y * a01 + hb.z * a02 { return false; }
+    if t.y.abs() > ha.y + hb.x * a10 + hb.y * a11 + hb.z * a12 { return false; }
+    if t.z.abs() > ha.z + hb.x * a20 + hb.y * a21 + hb.z * a22 { return false; }
+    // 3 axes of B.
+    if (t.x * r00 + t.y * r10 + t.z * r20).abs() > ha.x * a00 + ha.y * a10 + ha.z * a20 + hb.x { return false; }
+    if (t.x * r01 + t.y * r11 + t.z * r21).abs() > ha.x * a01 + ha.y * a11 + ha.z * a21 + hb.y { return false; }
+    if (t.x * r02 + t.y * r12 + t.z * r22).abs() > ha.x * a02 + ha.y * a12 + ha.z * a22 + hb.z { return false; }
+    // 9 cross-product axes A_i × B_j.
+    if (t.z * r10 - t.y * r20).abs() > ha.y * a20 + ha.z * a10 + hb.y * a02 + hb.z * a01 { return false; }
+    if (t.z * r11 - t.y * r21).abs() > ha.y * a21 + ha.z * a11 + hb.x * a02 + hb.z * a00 { return false; }
+    if (t.z * r12 - t.y * r22).abs() > ha.y * a22 + ha.z * a12 + hb.x * a01 + hb.y * a00 { return false; }
+    if (t.x * r20 - t.z * r00).abs() > ha.x * a20 + ha.z * a00 + hb.y * a12 + hb.z * a11 { return false; }
+    if (t.x * r21 - t.z * r01).abs() > ha.x * a21 + ha.z * a01 + hb.x * a12 + hb.z * a10 { return false; }
+    if (t.x * r22 - t.z * r02).abs() > ha.x * a22 + ha.z * a02 + hb.x * a11 + hb.y * a10 { return false; }
+    if (t.y * r00 - t.x * r10).abs() > ha.x * a10 + ha.y * a00 + hb.y * a22 + hb.z * a21 { return false; }
+    if (t.y * r01 - t.x * r11).abs() > ha.x * a11 + ha.y * a01 + hb.x * a22 + hb.z * a20 { return false; }
+    if (t.y * r02 - t.x * r12).abs() > ha.x * a12 + ha.y * a02 + hb.x * a21 + hb.y * a20 { return false; }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -17,8 +17,12 @@ impl Scratch {
     }
 
     fn run(&self, request: Value, success: bool) -> Value {
+        self.worker("--nexa-edit", request, success)
+    }
+
+    fn worker(&self, mode: &str, request: Value, success: bool) -> Value {
         let mut child = Command::new(env!("CARGO_BIN_EXE_roblox-editor"))
-            .arg("--nexa-edit")
+            .arg(mode)
             .env_remove("DISPLAY")
             .env_remove("WAYLAND_DISPLAY")
             .env_remove("ROBLOX_EDITOR_NEXA_OFFLINE")
@@ -489,4 +493,35 @@ fn a_script_gets_the_union_and_the_cut_it_waits_for() {
     );
     let said = reply["output"][0].as_str().unwrap();
     assert!(said.contains("UnionOperation UnionOperation"), "{said}");
+}
+
+/// Files from before places carried their joints: whichever way the worker
+/// reads and writes them, their parts stay joined, and it says so.
+#[test]
+fn an_older_file_keeps_its_surface_joints_through_an_edit_an_import_and_a_pack() {
+    let tmp = Scratch::new("joints");
+    let part = |y: f32| {
+        format!(
+            r#"<Item class="Part"><Properties><Vector3 name="size"><X>4</X><Y>2</Y><Z>4</Z></Vector3><CoordinateFrame name="CFrame"><X>0</X><Y>{y}</Y><Z>0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame></Properties></Item>"#
+        )
+    };
+    let parts = part(501.0) + &part(503.0);
+    let (place, model) = (tmp.0.join("old.rbxlx"), tmp.0.join("old.rbxmx"));
+    fs::write(&place, format!(r#"<roblox version="4"><Item class="Workspace"><Properties></Properties>{parts}</Item></roblox>"#)).unwrap();
+    fs::write(&model, format!(r#"<roblox version="4">{parts}</roblox>"#)).unwrap();
+    let count = "local n = 0 for _, i in workspace:GetDescendants() do if i:IsA('Snap') then n += 1 end end print('snaps', n)";
+    let (edited, imported, packed) = (tmp.0.join("edited.rbxl"), tmp.0.join("imported.rbxl"), tmp.0.join("packed.rbxl"));
+    for request in [
+        json!({"input": place, "output": edited}),
+        json!({"imports": [{"path": model}], "output": imported}),
+    ] {
+        let said = tmp.run(request, true)["output"][0].as_str().unwrap().to_owned();
+        assert!(said.starts_with("Warn: Joints made") && said.contains(": 1. The file"), "{said}");
+    }
+    let reply = tmp.worker("--nexa-pack", json!({"input": place, "output": packed, "loader": false}), true);
+    assert!(reply["joints"].as_str().unwrap().contains(": 1. The file"), "{reply}");
+    for file in [edited, imported, packed] {
+        let reply = tmp.run(json!({"input": file, "script": count}), true);
+        assert_eq!(reply["output"], json!(["Info: snaps 1  \u{2014}  nexa:1"]), "{}", file.display());
+    }
 }
