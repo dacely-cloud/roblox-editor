@@ -50,6 +50,19 @@ Use windows 7–9, approximately 12–18 seconds into Play. As in the previous p
 
 The latency probe times frame input capture through scene preparation for that draw, including worker wait and transport. It excludes waiting for the next input sample, GPU presentation and scanout. It is not a physical input-to-photon measurement. At 3abdb7b the extra local interpolation interval was approximately 16.7 ms. The new local path adds zero interpolation intervals. We did not have a comparable request timer in the old asynchronous renderer.
 
+## Work per step
+
+`play_worker::preview::sim_steps::work_per_step` plays a place without a browser: the calls the preview's simulation worker makes, in its order, on simulated time and one thread. It prints the work of the frame, the client step and the server step at p50, p99 and worst, in counted instructions and CPU time, the mean of each bench section, and the slowest steps. Counted instructions (`ROBLOX_EDITOR_BENCH_INSTR=1`, Linux perf events) hold on a busy computer where times do not.
+
+```sh
+cargo test --locked --release -p roblox-editor-player --lib --no-run
+ROBLOX_EDITOR_NEXA_OFFLINE=1 ROBLOX_EDITOR_DETERMINISTIC=1 ROBLOX_EDITOR_PHYSICS_THREADS=1 RAYON_NUM_THREADS=1 ROBLOX_EDITOR_BENCH_INSTR=1 \
+SIM_PLACE=/abs/place.rbxl SIM_STEPS=900 SIM_SKIP=300 SIM_STATES=/abs/states \
+target/release/deps/roblox_editor_player-<hash> --ignored --exact play_worker::preview::sim_steps::work_per_step --nocapture
+```
+
+`SIM_STATES` writes a hash of every plain value of both documents after each step. Compare the files of two builds with `cmp`; run the old build twice first, since a place that uses real time or random numbers differs from itself. `SIM_DRIVE` and `SIM_DRIVE_CLIENT` add a Luau file to the server or the client, `SIM_LUA=1` adds the scripts' own sections, `SIM_TOP` sets how many sections are listed and `SIM_LOG=1` prints the output of the place.
+
 ## Dense traffic investigation
 
 The recorded baseline at `3abdb7b` was 323.6 draws/s from 58.5 combined game steps/s in Chrome, and 57.7 draws/s from 60.0 steps/s on desktop. The average rig changed 195.5 and 29.2 times/s respectively. That represented roughly 60% and 51% of drawn frames. Chrome tracked 22–23 chassis and 23–36 rigs, native 24 chassis and 39–40 rigs. Most of the headline difference was the number of opportunities to display an interpolated pose. A counter run on the old Chrome path here also exceeded 300 draws/s. The comparison target for the new Chrome path is **58.5 complete client frames/s**, with a corresponding render signal and client Heartbeat per draw.
