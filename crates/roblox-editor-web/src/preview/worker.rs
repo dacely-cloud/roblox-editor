@@ -85,7 +85,11 @@ impl WorkerPreview {
     }
 
     /// The scripts' next frame hears everything the player did until now.
+    /// Empty while the GPU is behind: that frame would only wait there.
     pub fn controls(&mut self) -> Result<Vec<u8>, JsValue> {
+        if self.player.gpu_behind() {
+            return Ok(Vec::new());
+        }
         self.read();
         self.player.controls()
     }
@@ -139,7 +143,7 @@ impl WorkerPreview {
     /// Draws a frame if one is due. The worker calls this on every animation frame.
     pub fn tick(&mut self) {
         let now = now();
-        if !self.repaint.due(now) {
+        if self.player.gpu_behind() || !self.repaint.due(now) {
             return;
         }
         let raw = self.take_raw(now);
