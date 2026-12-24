@@ -103,9 +103,9 @@ assert(provider:RegisterAnimationClip(clip()) == id)
 fn turns_as_the_wire_rounds_them_keep_the_id() {
     use rbx_dom_weak::types::{CFrame, Matrix3, Vector3};
     let bytes = |c: &CFrame| {
-        let mut h = blake3::Hasher::new();
-        super::value(&mut h, &Variant::CFrame(*c));
-        h.finalize()
+        let mut out = Vec::new();
+        super::value(&mut out, &Variant::CFrame(*c));
+        out
     };
     let mut changed = 0;
     for n in 0..200_000u32 {
@@ -171,6 +171,85 @@ assert(count == 16)
 "#);
 }
 
+/// The ID of a clip is kept while nothing in it changes. After each kind of
+/// change the same instance has the ID that a new copy of it has.
+#[test]
+fn a_kept_id_goes_with_any_change_in_the_clip() {
+    run(r#"
+local provider = game:GetService("AnimationClipProvider")
+local function follow(clip, changes)
+    local last = provider:RegisterAnimationClip(clip)
+    for n, change in changes do
+        assert(provider:RegisterAnimationClip(clip) == last, "kept before " .. n)
+        change()
+        local now = provider:RegisterAnimationClip(clip)
+        assert(now ~= last, "change " .. n .. " was not seen")
+        assert(now == provider:RegisterAnimationClip(clip:Clone()), "change " .. n .. " gave another ID than a copy")
+        last = now
+    end
+end
+for _, home in {false, game:GetService("ReplicatedStorage")} do
+    local seq = Instance.new("KeyframeSequence")
+    if home then seq.Parent = home end
+    local key = Instance.new("Keyframe", seq)
+    local pose = Instance.new("Pose", key)
+    local more, below, late = Instance.new("Keyframe"), Instance.new("Pose"), Instance.new("KeyframeMarker")
+    follow(seq, {
+        function() key.Time = 1 end,
+        function() pose.CFrame = CFrame.new(1, 0, 0) end,
+        function() pose.Name = "Head" end,
+        function() seq.Loop = not seq.Loop end,
+        function() seq:SetAttribute("Speed", 3) end,
+        function() seq:SetAttribute("Speed", nil) end,
+        function() more.Time = 2 seq:AddKeyframe(more) end,
+        function() more.Time = 3 end,
+        function() pose:AddSubPose(below) end,
+        function() below.Weight = 0.5 end,
+        function() pose:RemoveSubPose(below) end,
+        function() late.Parent = key end,
+        function() late.Value = "left" end,
+        function() late:Destroy() end,
+        function() seq:RemoveKeyframe(more) end,
+        function() pose.Parent = nil end,
+        function() key:ClearAllChildren() key.Name = "End" end,
+    })
+    local curve = Instance.new("CurveAnimation")
+    if home then curve.Parent = home end
+    local folder = Instance.new("Folder", curve)
+    local float, turn, mark = Instance.new("FloatCurve", folder), Instance.new("RotationCurve", folder), Instance.new("MarkerCurve", curve)
+    follow(curve, {
+        function() float:SetKeys({FloatCurveKey.new(0, 1), FloatCurveKey.new(1, 2)}) end,
+        function() float:InsertKey(FloatCurveKey.new(2, 5)) end,
+        function() float:RemoveKeyAtIndex(1) end,
+        function() turn:InsertKey(RotationCurveKey.new(0, CFrame.Angles(0, 1, 0), Enum.KeyInterpolationMode.Linear)) end,
+        function() mark:InsertMarkerAtTime(1, "Foot") end,
+        function() mark:RemoveMarkerAtIndex(1) end,
+        function() folder.Name = "Arm" end,
+    })
+end
+"#);
+}
+
+/// Other players can say any number of IDs. Only the first missing clips are
+/// followed and named, one more line stands for all others, and a clip that
+/// comes late starts whether it was followed or not.
+#[test]
+fn many_missing_clips_are_said_in_a_bounded_number_of_lines() {
+    let said = missing_after(Side::Client, r#"
+local tracks = {}
+for n = 1, 500 do
+    local letters = string.gsub(string.format("%032d", n), "%d", function(d) return string.char(97 + tonumber(d)) end)
+    tracks[n] = track(id .. letters)
+end
+_G.last = tracks[500]
+_G.come = function()
+    __rs_anim_register(id .. string.gsub(string.format("%032d", 500), "%d", function(d) return string.char(97 + tonumber(d)) end), clip())
+end
+"#, "_G.come()", "assert(_G.last.Length == 1, _G.last.Length)");
+    assert_eq!(said.len(), 21, "{said:?}");
+    assert!(said[20].contains("More than 20"), "{said:?}");
+}
+
 /// A track that asks for a clip before a script of its side registered it
 /// starts once one does. A clip that nobody registers is said once, by name.
 #[test]
@@ -182,12 +261,43 @@ fn a_track_waits_for_its_clip_and_a_client_says_a_missing_one_once() {
 }
 
 fn missing(side: Side) -> Vec<String> {
+    missing_after(
+        side,
+        r#"
+local early = track(id .. string.rep("a", 32))
+local again = track(id .. string.rep("a", 32))
+for _ = 1, 10 do animator:StepAnimations(1 / 60) end
+assert(early.Length == 0)
+__rs_anim_register(id .. string.rep("a", 32), clip())
+animator:StepAnimations(1 / 60)
+assert(early.Length == 1 and again.Length == 1)
+track(id .. string.rep("b", 32))
+track(id .. string.rep("b", 32))
+"#,
+        "",
+        "",
+    )
+}
+
+/// Runs `source`, 400 steps, `then`, 400 more and `last`; gives the warnings.
+fn missing_after(side: Side, source: &str, then: &str, last: &str) -> Vec<String> {
     let rt = Runtime::new().unwrap();
     let mut world = World::new(Document::new_place(), RunMode::Run);
     world.side = side;
     rt.enter(world);
     rt.bind_globals().unwrap();
-    let f = rt.lua.load(r#"
+    let run = |source: &str| {
+        let f = rt.lua.load(source).into_function().unwrap();
+        let thread = rt.lua.create_thread(f).unwrap();
+        crate::runtime::security::set(&thread, crate::runtime::security::PLUGIN_IDENT);
+        thread.resume::<()>(()).unwrap();
+    };
+    let steps = || {
+        for _ in 0..400 {
+            super::super::anim_tracks::step(&rt.lua, 1.0 / 60.0).unwrap();
+        }
+    };
+    let setup = r#"
 local provider = game:GetService("AnimationClipProvider")
 local model = Instance.new("Model", workspace)
 local animator = Instance.new("Animator", Instance.new("AnimationController", model))
@@ -209,22 +319,12 @@ local function track(id)
 end
 local known = Instance.new("KeyframeSequence")
 local id = string.gsub(provider:RegisterAnimationClip(known), "%l+$", "")
-local early = track(id .. string.rep("a", 32))
-local again = track(id .. string.rep("a", 32))
-for _ = 1, 10 do animator:StepAnimations(1 / 60) end
-assert(early.Length == 0)
-__rs_anim_register(id .. string.rep("a", 32), clip())
-animator:StepAnimations(1 / 60)
-assert(early.Length == 1 and again.Length == 1)
-track(id .. string.rep("b", 32))
-track(id .. string.rep("b", 32))
-"#).into_function().unwrap();
-    let thread = rt.lua.create_thread(f).unwrap();
-    crate::runtime::security::set(&thread, crate::runtime::security::PLUGIN_IDENT);
-    thread.resume::<()>(()).unwrap();
-    for _ in 0..400 {
-        super::super::anim_tracks::step(&rt.lua, 1.0 / 60.0).unwrap();
-    }
+"#;
+    run(&format!("{setup}{source}"));
+    steps();
+    run(then);
+    steps();
+    run(last);
     let w = rt.world_mut().unwrap();
     w.output.iter().filter(|(_, text)| text.contains("not registered")).map(|(_, text)| text.clone()).collect()
 }
