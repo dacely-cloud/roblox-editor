@@ -498,13 +498,16 @@ fn a_kick_reaches_the_guest_and_its_own_reaches_the_server() {
 }
 
 /// What the host steps and the guest only sees gives way to its character, as
-/// in one process.
+/// in one process. Two round bodies head on slide off each other sooner or later,
+/// so walls beside the path keep them in line.
 #[test]
 fn a_guests_character_pushes_an_npc_its_server_steps() {
     Pair::each(|p| {
         p.on_server(
             "ch.Archivable = true local npc = ch:Clone() for _, d in npc:GetDescendants() do if d:IsA('LuaSourceContainer') then d:Destroy() end end
-             npc.Name = 'Npc' npc.Parent = workspace npc:PivotTo(ch.HumanoidRootPart.CFrame + Vector3.new(8, 0, 0)) npc.HumanoidRootPart:SetNetworkOwner(nil)",
+             npc.Name = 'Npc' npc.Parent = workspace npc:PivotTo(ch.HumanoidRootPart.CFrame + Vector3.new(8, 0, 0)) npc.HumanoidRootPart:SetNetworkOwner(nil)
+             for _, side in {-1, 1} do local wall = Instance.new('Part') wall.Anchored = true wall.Size = Vector3.new(80, 12, 1)
+             wall.CFrame = CFrame.new(ch.HumanoidRootPart.Position + Vector3.new(20, 0, side * 2.6)) wall.Parent = workspace end",
         );
         p.tick(90);
         p.on_client("_G.from = root.Position _G.npc = workspace.Npc.HumanoidRootPart.Position hum:MoveTo(root.Position + Vector3.new(40, 0, 0))");
