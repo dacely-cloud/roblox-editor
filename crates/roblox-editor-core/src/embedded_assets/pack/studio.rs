@@ -7,6 +7,10 @@
 //! id, with the attributes `Kind`, `File` (the name in the folder), `Sha256`
 //! (of the source file) and `UploadedId` (empty, or the Roblox id of an
 //! upload, which a repack keeps for as long as the file is the same).
+//!
+//! Scripts that put a reference together (`"rbxassetid://" .. id`) get
+//! `ReplicatedStorage.NexaFiles` in place of the text, a value that gives the
+//! address when an id is joined to it.
 
 use super::super::{address, is_loader, stores, text, STORE};
 use super::{attributes, file_mesh, fit, image_cap, loader_reads, service, sound_format, Source, SourceKind, LOCAL_ID};
@@ -135,8 +139,101 @@ fn rewrite(value: &str, to: &dyn Fn(u64) -> Option<String>, loose: &mut dyn FnMu
     (copied > 0).then(|| out + &value[copied..])
 }
 
+/// Name of the module that joins ids to addresses, under ReplicatedStorage.
+const JOINER: &str = "NexaFiles";
+/// What a script has in place of `"rbxassetid://"` before `..`.
+const JOIN: &str = r#"require(game:GetService("ReplicatedStorage"):WaitForChild("NexaFiles"))"#;
+const PLAIN: &str = r#""rbxassetid://""#;
+
+/// The joiner's source up to its rows. An id that is not local, or is an
+/// address already, keeps its meaning; digits taken out of an address start
+/// with the id.
+const JOINER_CODE: &str = r#"-- Joins an asset ID to the address of its file in Roblox Studio's content folder.
+local files = {}
+local function address(_, id)
+	id = tostring(id)
+	if string.find(id, "^rbxasset") then
+		return id
+	end
+	for length = 16, math.min(#id, 19) do
+		local name = files[string.sub(id, 1, length)]
+		if name then
+			return "rbxasset://nexa/" .. name
+		end
+	end
+	return "rbxassetid://" .. id
+end
+"#;
+
+fn joiner(files: &[StudioFile]) -> String {
+    let mut code = JOINER_CODE.to_string();
+    for file in files {
+        code.push_str(&format!("files[\"{}\"] = \"{}\"\n", file.id, file.name));
+    }
+    code + "return setmetatable({}, { __concat = address })\n"
+}
+
+/// Whether an expression may start after `before`: a name or a closing
+/// bracket there would make the text an argument.
+fn starts_expression(before: &str) -> bool {
+    const WORDS: [&str; 8] = ["and", "do", "else", "in", "not", "or", "return", "then"];
+    let before = before.trim_end();
+    let word = before.rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).map_or(before, |at| &before[at + 1..]);
+    match before.chars().last() {
+        Some(')' | ']' | '}' | '"' | '\'' | '`' | '\\') => false,
+        _ => word.is_empty() || WORDS.contains(&word),
+    }
+}
+
+/// Puts [`JOIN`] where a script joins an id to the text of a reference.
+fn join_ids(source: &str) -> Option<String> {
+    const TEXT: &str = "rbxassetid://";
+    let mut out = String::new();
+    let mut copied = 0;
+    for (at, _) in source.match_indices(TEXT) {
+        if at == 0 || at <= copied {
+            continue;
+        }
+        let (quote, rest) = (source.as_bytes()[at - 1], &source[at + TEXT.len()..]);
+        let end = source.len() - rest.len();
+        let found = match quote {
+            b'"' | b'\'' if rest.as_bytes().first() == Some(&quote) => {
+                let after = rest[1..].trim_start();
+                (after.starts_with("..") && !after.starts_with("...")).then(|| (JOIN.to_string(), end + 1))
+            }
+            b'`' => rest.strip_prefix('{').and_then(|r| r.split_once("}`")).and_then(|(id, _)| {
+                let simple = !id.contains(['{', '}', '`', '\n']);
+                simple.then(|| (format!("{JOIN} .. ({id})"), end + 1 + id.len() + 2))
+            }),
+            _ => None,
+        };
+        if let Some((new, to)) = found.filter(|_| starts_expression(&source[..at - 1])) {
+            out.push_str(&source[copied..at - 1]);
+            out.push_str(&new);
+            copied = to;
+        }
+    }
+    (copied > 0).then(|| out + &source[copied..])
+}
+
+/// Changes the text of every script, and returns whether any was changed.
+fn edit_scripts(dom: &mut WeakDom, edit: &dyn Fn(&str) -> Option<String>) -> bool {
+    let all: Vec<Ref> = dom.descendants().map(|i| i.referent()).collect();
+    let mut changed = false;
+    for r in all {
+        let source = dom.get_by_ref_mut(r).and_then(|i| i.properties.get_mut(&"Source".into()));
+        if let Some(Variant::String(source)) = source {
+            if let Some(new) = edit(source) {
+                *source = new;
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
 /// Rewrites every reference in properties, attributes and scripts. Returns the
-/// ids a script builds a reference from by itself, which stay as they are.
+/// ids that stand in a script without a reference.
 fn rewrite_all(dom: &mut WeakDom, to: &dyn Fn(u64) -> Option<String>) -> Vec<String> {
     let mut loose = BTreeSet::new();
     let all: Vec<Ref> = dom.descendants().map(|i| i.referent()).collect();
@@ -212,10 +309,11 @@ pub fn source_hashes(dom: &WeakDom) -> HashMap<u64, String> {
         .collect()
 }
 
+/// The table and the joiner of a Studio copy.
 fn tables(dom: &WeakDom) -> Vec<Ref> {
     let tops = dom.root().children().iter().filter_map(|&r| dom.get_by_ref(r));
     tops.flat_map(|top| top.children().iter().copied())
-        .filter(|&r| dom.get_by_ref(r).is_some_and(|i| i.class == "Folder" && text(i, "Schema") == Some(TABLE_SCHEMA)))
+        .filter(|&r| dom.get_by_ref(r).is_some_and(|i| text(i, "Schema") == Some(TABLE_SCHEMA)))
         .collect()
 }
 
@@ -225,12 +323,14 @@ pub(super) fn from_studio(dom: &mut WeakDom) {
     for table in tables(dom) {
         dom.destroy(table);
     }
+    edit_scripts(dom, &|source| source.contains(JOIN).then(|| source.replace(JOIN, PLAIN)));
     rewrite_all(dom, &|id| (id >= LOCAL_ID).then(|| format!("rbxassetid://{id}")));
 }
 
 /// Turns a packed place into the copy for Studio. `files` are the written
-/// files; their bytes are not read. Returns the ids that scripts put together
-/// themselves, which Studio cannot find.
+/// files; their bytes are not read. Returns the ids that stand in a script of a
+/// place where nothing joins them to a reference in a form known here; Studio
+/// may not find those.
 pub fn studio_copy(dom: &mut WeakDom, files: &[StudioFile]) -> Vec<String> {
     let uploads = uploads(dom);
     let old: Vec<Ref> = stores(dom)
@@ -241,7 +341,8 @@ pub fn studio_copy(dom: &mut WeakDom, files: &[StudioFile]) -> Vec<String> {
         dom.destroy(r);
     }
     let names: HashMap<u64, &str> = files.iter().map(|f| (f.id, f.name.as_str())).collect();
-    let loose = rewrite_all(dom, &|id| Some(format!("rbxasset://{}/{}", address::FOLDER, names.get(&id)?)));
+    let joined = edit_scripts(dom, &join_ids);
+    let mut loose = rewrite_all(dom, &|id| Some(format!("rbxasset://{}/{}", address::FOLDER, names.get(&id)?)));
     let row = |file: &StudioFile| -> Attributes {
         let uploaded = uploads.get(&(file.id, file.source_sha256.clone())).cloned().unwrap_or_default();
         attributes(&[
@@ -259,6 +360,15 @@ pub fn studio_copy(dom: &mut WeakDom, files: &[StudioFile]) -> Vec<String> {
     }
     let parent = service(dom, "ServerStorage");
     dom.insert(parent, table);
+    if joined {
+        loose.clear();
+        let parent = service(dom, "ReplicatedStorage");
+        let module = InstanceBuilder::new("ModuleScript")
+            .with_name(JOINER)
+            .with_property("Source", Variant::String(joiner(files)))
+            .with_property("Attributes", attributes(&[("Schema", Variant::String(TABLE_SCHEMA.into()))]));
+        dom.insert(parent, module);
+    }
     loose
 }
 
@@ -288,5 +398,20 @@ mod tests {
         assert_eq!(run("rbxasset://nexa/8812345678901234-x/../y"), None);
         assert_eq!(run("local id = 8812345678901234"), None);
         assert_eq!(loose, vec![ID]);
+    }
+
+    #[test]
+    fn scripts_that_join_ids_ask_the_joiner() {
+        let same = |s: &str| assert_eq!(join_ids(s), None, "{s}");
+        let joins = |s: &str, want: &str| assert_eq!(join_ids(s).unwrap().replace(JOIN, "J"), want);
+        joins("s.SoundId = \"rbxassetid://\" .. id", "s.SoundId = J .. id");
+        joins("return 'rbxassetid://'..id", "return J..id");
+        joins("x = if a then \"rbxassetid://\" .. a else \"rbxassetid://\" .. b", "x = if a then J .. a else J .. b");
+        joins("f(a, `rbxassetid://{t.id}`, 1)", "f(a, J .. (t.id), 1)");
+        same("s.SoundId = \"rbxassetid://123\"");
+        same("id = string.gsub(id, \"rbxassetid://\", \"\")");
+        same("f\"rbxassetid://\" .. id");
+        same("code = \"a = \\\"rbxassetid://\\\" .. id\"");
+        same("`rbxassetid://{a}{b}`");
     }
 }

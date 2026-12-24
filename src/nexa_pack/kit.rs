@@ -145,7 +145,7 @@ fn readme(name: &str, files: usize, report: &Report, loose: &[String]) -> Vec<u8
         notes.push_str(&format!("- {} files that the place uses were not there when it was packed. They stay empty.\n", report.missing.len()));
     }
     if !loose.is_empty() {
-        notes.push_str(&format!("- Scripts build the address of {} files by themselves. Those files stay empty in Studio.\n", loose.len()));
+        notes.push_str(&format!("- Scripts build the address of {} files by themselves. Those files may stay empty in Studio.\n", loose.len()));
     }
     crlf(&README.replace("{name}", name).replace("{files}", &files.to_string()).replace("{notes}", &notes))
 }
