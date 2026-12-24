@@ -46,6 +46,15 @@ pub fn parse_device_scale(v: &str) -> Option<f32> {
 /// A smaller frame asked for while the app runs (f32 bits, 0 = none asked).
 static REQUESTED_SCALE: AtomicU32 = AtomicU32::new(0);
 
+/// Whether the frame being made is painted even if nobody looks at it.
+static PAINT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Paints the frame being made, so a picture asked for in the next one is
+/// taken from that one and not from the frame after it.
+pub fn paint() {
+    PAINT.store(true, Ordering::Relaxed);
+}
+
 /// Draws the following frames at this fraction of their size. The GUI keeps
 /// its layout: only the device px per logical point change.
 pub fn set_scale(fraction: f32) {
@@ -366,7 +375,7 @@ pub fn run<A: eframe::App>(
             }
             // Keep the game, VFX and texture updates running at Play speed.
             // Only compose the final UI texture when a consumer needs it.
-            painted = (video.is_none() && !roblox_editor_core::offline::enabled()) || capture || !shots.is_empty() || !waiting.is_empty();
+            painted = (video.is_none() && !roblox_editor_core::offline::enabled()) || capture || !shots.is_empty() || !waiting.is_empty() || PAINT.swap(false, Ordering::Relaxed);
             if painted {
                 let jobs = ctx.tessellate(out.shapes, ppp);
                 let screen = egui_wgpu::ScreenDescriptor { size_in_pixels: size, pixels_per_point: ppp };
