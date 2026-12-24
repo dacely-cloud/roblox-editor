@@ -11523,11 +11523,17 @@ fn call_method_routed(
                 // Gather their references during the existing Archivable walk.
                 let has_assets = w.editable_budget.has_assets();
                 let mut objects = Vec::new();
+                let mut clips = Vec::new();
+                let mut at = 0;
                 let skip: Vec<Ref> = w
                     .d()
                     .dom
                     .descendants_of(r)
                     .inspect(|i| {
+                        if domains::anim::anim_clip_id::is_clip(&i.class) {
+                            clips.push((at, i.referent()));
+                        }
+                        at += 1;
                         if has_assets {
                             for (&key, v) in &i.properties {
                                 if let Variant::Content(c) = v {
@@ -11548,6 +11554,16 @@ fn call_method_routed(
                 for x in skip {
                     if w.d().dom.get_by_ref(x).is_some() {
                         w.dm().dom.destroy(x);
+                    }
+                }
+                if !clips.is_empty() {
+                    let mut clips = clips.into_iter().peekable();
+                    let d = w.dm();
+                    for (at, i) in d.dom.descendants_of(this).enumerate() {
+                        let Some((_, copy)) = clips.next_if(|(there, _)| *there == at) else { continue };
+                        if d.dom.get_by_ref(copy).is_some() {
+                            d.clip_ids.copied(&d.dom, i.referent(), copy);
+                        }
                     }
                 }
                 for (owner, key, target) in objects {
