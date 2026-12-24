@@ -4945,10 +4945,6 @@ mod end_part_tests {
                     });
                     with_graph(&d, |g| {
                         for &joint in &joints {
-                            let (a, b) = g.recs[&joint].edge.unwrap();
-                            if anchored(&d, a) && anchored(&d, b) {
-                                continue;
-                            }
                             for edit in [JointPoseEdit::Activate, JointPoseEdit::C0(old), JointPoseEdit::C1(old)] {
                                 let Some(moves) = end_part_moves(&d, g, joint, &edit) else { continue };
                                 let walked = joint_pose_moves(&d, g, &HashMap::from_iter([(joint, edit)]), None);
