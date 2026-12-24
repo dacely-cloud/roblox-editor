@@ -91,6 +91,8 @@ fn value(out: &mut Vec<u8>, v: &Variant) {
                 value(out, v);
             }
         }
+        // (an attribute that names an instance: each side and each copy has its own)
+        Variant::Ref(_) => out.push(b'r'),
         other => {
             out.push(b'o');
             text(out, format!("{other:?}").as_bytes());
@@ -170,6 +172,11 @@ fn letters(dom: &WeakDom, clip: Ref) -> Option<(String, Vec<Ref>)> {
     Some((id, hasher.plain.into_keys().collect()))
 }
 
+/// Whether instances of a class are clips.
+pub(crate) fn is_clip(class: &str) -> bool {
+    matches!(class, "KeyframeSequence" | "CurveAnimation" | "AnimationGraphDefinition")
+}
+
 pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     lua.globals().set(
         "__rs_anim_content",
@@ -181,7 +188,8 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                 return Ok(id.to_owned());
             }
             let (id, parts) = letters(&w.d().dom, clip).ok_or_else(|| mlua::Error::runtime("the clip was destroyed"))?;
-            w.dm().clip_ids.keep(clip, &id, parts);
+            let d = w.dm();
+            d.clip_ids.keep(&d.dom, clip, &id, parts);
             Ok(id)
         })?,
     )

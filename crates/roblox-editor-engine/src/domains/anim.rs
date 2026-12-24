@@ -48,7 +48,7 @@ pub(super) fn stash_decoded_dom(id: u64, dom: rbx_dom_weak::WeakDom) {
 }
 
 #[path = "anim_clip_id.rs"]
-mod anim_clip_id;
+pub(crate) mod anim_clip_id;
 #[path = "anim_images.rs"]
 pub mod anim_images;
 #[path = "anim_mood.rs"]
