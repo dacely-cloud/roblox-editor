@@ -1193,3 +1193,40 @@ test('without a word on progress, WebGL2 programs are made as ever', () => {
   assert.deepEqual(calls, ['link', 'ask', ['use', program], 'draw']);
   assert.ok(page.ready(page.asked()));
 });
+
+test('a decode worker that a job broke is replaced, and a pool where none works ends', async () => {
+  const page = preview();
+  const started = [];
+  page.WebAssembly = {Module: class {}};
+  page.Blob = Blob;
+  page.URL = {createObjectURL: () => 'blob:x', revokeObjectURL() {}};
+  page.Worker = class {
+    jobs = [];
+    constructor() { started.push(this); }
+    postMessage(data) { if (data.id) this.jobs.push(data.id); }
+    terminate() { this.ended = true; }
+    answer(reply) { this.onmessage({data: {id: this.jobs.shift(), ...reply}}); }
+  };
+  const open = () => page.decodeWorkers(new page.WebAssembly.Module(), 'glue', 1);
+  const ask = () => page.window.__rswOffload(1, new page.Uint8Array(4), 0);
+  page.Uint8Array = vm.runInContext('Uint8Array', page);
+  open();
+  const good = ask();
+  started[0].answer({result: new page.Uint8Array(2)});
+  assert.equal((await good).length, 2);
+  const [deadly, behind] = [ask(), ask()];
+  started[0].answer({error: null});
+  await assert.rejects(deadly, /Decode worker failed/);
+  await assert.rejects(behind, /Decode worker stopped/);
+  assert.equal(started[0].ended, true);
+  const next = ask();
+  assert.equal(started.length, 2);
+  started[1].answer({error: 'no picture'});
+  assert.equal(await next, 'no picture');
+
+  open();
+  const first = ask();
+  started[2].answer({error: null});
+  await assert.rejects(first, /Decode worker failed/);
+  assert.equal(page.window.__rswOffload, undefined);
+});

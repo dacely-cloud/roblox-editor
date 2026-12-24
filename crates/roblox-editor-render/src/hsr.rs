@@ -668,7 +668,6 @@ mod outfit {
             match crate::wrap::fitted(doc, body) {
                 crate::wrap::Lookup::Pending | crate::wrap::Lookup::Refitting(_) => std::thread::sleep(Duration::from_millis(1)),
                 crate::wrap::Lookup::Ready(fit) => break fit,
-                crate::wrap::Lookup::Failed(e) => panic!("{e}"),
                 crate::wrap::Lookup::None => panic!("no clothing"),
             }
         };

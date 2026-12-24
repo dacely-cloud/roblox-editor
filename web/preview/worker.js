@@ -607,7 +607,7 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
     try {
       result = await window.__rswOffload(kind, bytes, args);
     } catch {
-      // No answer: it decodes in its own thread from here on.
+      // No answer: it decodes this one in its own thread.
     }
     if (!gone) simulation.postMessage({type: 'decoded', id, result}, result instanceof Uint8Array ? [result.buffer] : []);
   }

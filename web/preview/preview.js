@@ -220,18 +220,36 @@ function decodeWorkers(module, script, count) {
     pending.clear();
     URL.revokeObjectURL(source);
   }
+  // A job broke this worker, and its engine with it. The next job starts another;
+  // those that waited behind it are done by the engine itself.
+  function retire(entry) {
+    workers.splice(workers.indexOf(entry), 1);
+    entry.worker.terminate();
+    for (const [id, job] of pending) {
+      if (job.entry !== entry) continue;
+      pending.delete(id);
+      job.reject(new Error('Decode worker stopped'));
+    }
+  }
   // Each worker holds the engine's memory a second time, so none starts before
   // there is something to decode, and the next only when the others are busy.
   function startWorker() {
-    const entry = {worker: new Worker(source, {name: 'preview-decode'}), load: 0};
+    const entry = {worker: new Worker(source, {name: 'preview-decode'}), load: 0, answered: false};
     entry.worker.onmessage = ({data}) => {
       const job = pending.get(data?.id);
       if (!job) return;
       pending.delete(data.id);
       entry.load--;
-      if (data.result instanceof Uint8Array) job.resolve(data.result);
-      else if (typeof data.error === 'string') job.resolve(data.error.slice(0, 500));
-      else job.reject(new Error('Decode worker failed'));
+      const answer = data.result instanceof Uint8Array ? data.result : data.error?.slice(0, 500);
+      if (answer !== undefined) {
+        entry.answered = true;
+        job.resolve(answer);
+        return;
+      }
+      job.reject(new Error('Decode worker failed'));
+      // One that never decoded anything would be followed by others like it.
+      if (entry.answered) retire(entry);
+      else stop();
     };
     // A worker's uncaught error would also reach its creator, where it ends the
     // playtest. Cancel it: the engine decodes in its own thread from here on.
@@ -257,7 +275,7 @@ function decodeWorkers(module, script, count) {
     const id = ++next;
     const owned = bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength ? bytes : bytes.slice();
     return new Promise((resolve, reject) => {
-      pending.set(id, {resolve, reject});
+      pending.set(id, {resolve, reject, entry});
       entry.load++;
       entry.worker.postMessage({id, kind, bytes: owned, args}, [owned.buffer]);
     });
