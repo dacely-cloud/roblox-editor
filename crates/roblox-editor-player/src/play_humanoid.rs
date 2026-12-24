@@ -490,6 +490,8 @@ impl Game {
         let s = self.play.as_mut().expect("playing");
         let char_server_owned = s.character_server_owned(&self.doc);
         let model_c = s.map.s2c.get(&model).copied();
+        // (In the Physics and Ragdoll states every limb is a body of its own and takes its own.)
+        let limbs = s.physics.is_humanoid_articulated(model);
         let reqs: Vec<(Ref, Vec3)> = match s.client.as_mut().and_then(|c| c.world.as_mut()) {
             Some(w) => {
                 let mine: Vec<(Ref, Vec3)> = w
@@ -504,7 +506,11 @@ impl Game {
             None => Vec::new(),
         };
         if !char_server_owned {
-            if let Some((_, v)) = reqs.last() {
+            if limbs {
+                for (r, v) in &reqs {
+                    s.physics.set_velocity(s.map.c2s[r], *v);
+                }
+            } else if let Some((_, v)) = reqs.last() {
                 s.physics.set_humanoid_velocity(model, Some(*v), None);
             }
         }
@@ -515,8 +521,8 @@ impl Game {
             });
             if !char_server_owned {
                 for (r, w, add) in spins {
-                    if add {
-                        s.physics.set_spin(s.map.c2s[&r], w, true);
+                    if add || limbs {
+                        s.physics.set_spin(s.map.c2s[&r], w, add);
                     } else {
                         s.physics.set_humanoid_velocity(model, None, Some(w));
                     }
