@@ -302,10 +302,17 @@ fn compute(class: rbx_dom_weak::Ustr, key: &str) -> Route {
             | "Active"
     ) || (matches!(c, "TextLabel" | "TextButton")
         && matches!(key, "Text" | "TextColor3" | "TextTransparency" | "TextSize" | "TextScaled" | "TextWrapped")));
-    if plain_basepart_read || plain_gui_read {
+    // What a joint or constraint holds together. (An AnimationConstraint's
+    // parts come from its attachments: anim.rs.)
+    let plain_joint_read = match key {
+        "Attachment0" | "Attachment1" => doc::is_a(c, "Constraint"),
+        "Part0" | "Part1" => doc::is_a(c, "JointInstance") || matches!(c, "WeldConstraint" | "NoCollisionConstraint"),
+        _ => false,
+    };
+    if plain_basepart_read || plain_gui_read || plain_joint_read {
         domains_bits = 0;
     }
-    let ext_claims = domains::ext_claims(c, key) && !plain_basepart_read && !plain_gui_read;
+    let ext_claims = domains::ext_claims(c, key) && !plain_basepart_read && !plain_gui_read && !plain_joint_read;
     let d = disp(class, key);
     let plain = match special {
         Special::Name | Special::ClassName | Special::Parent => true,
@@ -2631,6 +2638,99 @@ mod fast_traversal_tests {
         rt.step(1.0 / 60.0);
         let out = rt.leave().output;
         assert!(out.iter().any(|(_, s)| s.starts_with("snapshot complete")), "{out:?}");
+    }
+
+    /// The route asks no domain for what a joint holds: none answers it, for
+    /// any class of the API.
+    #[test]
+    fn no_domain_answers_a_joints_ends() {
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let mut made = Vec::new();
+        for class in roblox_editor_core::api::get().unwrap().classes.keys() {
+            for key in ["Part0", "Part1", "Attachment0", "Attachment1"] {
+                let left_out = if key.starts_with("Attachment") {
+                    doc::is_a(class, "Constraint")
+                } else {
+                    doc::is_a(class, "JointInstance") || matches!(class.as_str(), "WeldConstraint" | "NoCollisionConstraint")
+                };
+                if left_out {
+                    made.push((d.insert(ws, InstanceBuilder::new(class.as_str())), class.clone(), key));
+                }
+            }
+        }
+        assert!(made.len() > 60, "{}", made.len());
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Run));
+        rt.bind_globals().unwrap();
+        for (joint, class, key) in made {
+            let answer = domains::prop_get_masked(&rt.lua, joint, &class, key, u16::MAX).unwrap();
+            assert!(answer.is_none(), "a domain answers {class}.{key}");
+            assert!(ext::prop_get(&rt.lua, joint, &class, key).unwrap().is_none(), "{class}.{key}");
+        }
+        rt.leave();
+    }
+
+    /// What a joint holds is read as it is stored, a protected part too, and
+    /// that part stays closed to the script.
+    #[test]
+    fn a_joints_ends_are_read_as_stored() {
+        const JOINTS: [(&str, &str, &str, &str); 12] = [
+            ("Motor6D", "Part0", "Part1", "Part"),
+            ("Weld", "Part0", "Part1", "Part"),
+            ("WeldConstraint", "Part0", "Part1", "Part"),
+            ("NoCollisionConstraint", "Part0", "Part1", "Part"),
+            ("BallSocketConstraint", "Attachment0", "Attachment1", "Attachment"),
+            ("HingeConstraint", "Attachment0", "Attachment1", "Attachment"),
+            ("AnimationConstraint", "Attachment0", "Attachment1", "Attachment"),
+            ("RigidConstraint", "Attachment0", "Attachment1", "Attachment"),
+            ("CylindricalConstraint", "Attachment0", "Attachment1", "Attachment"),
+            ("AlignOrientation", "Attachment0", "Attachment1", "Attachment"),
+            ("RopeConstraint", "Attachment0", "Attachment1", "Attachment"),
+            ("VectorForce", "Attachment0", "Attachment1", "Attachment"),
+        ];
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let folder = d.insert(ws, InstanceBuilder::new("Folder").with_name("Joints"));
+        let mut made = Vec::new();
+        for (class, first, second, end) in JOINTS {
+            let host = d.insert(folder, InstanceBuilder::new("Part").with_name(class).with_property("Anchored", true));
+            let free = d.insert(host, InstanceBuilder::new(end).with_name("Free"));
+            let locked = d.insert(host, InstanceBuilder::new(end).with_name("Locked").with_property("RobloxLocked", true));
+            let joint = InstanceBuilder::new(class).with_name("Joint");
+            d.insert(host, joint.with_property(first, free).with_property(second, locked));
+            made.push((host, class, first, second));
+        }
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Run));
+        rt.bind_globals().unwrap();
+        for (host, class, first, second) in made {
+            for key in [first, second] {
+                assert!(route(ustr(class), key, -1).plain, "{class}.{key}");
+            }
+            let host = inst_value(&rt.lua, host).unwrap();
+            security::with_main_identity(&rt.lua, security::GAME, || {
+                rt.lua
+                    .load(
+                        r#"
+                        local host, first, second = ...
+                        local joint, free = host.Joint, host.Free
+                        for _ = 1, 2 do
+                            assert(rawequal(joint[first], free) and joint[first].Name == "Free")
+                            local locked = joint[second]
+                            assert(locked ~= nil and locked ~= free)
+                            assert(not pcall(function() return locked.Name end), "a protected end was opened")
+                            joint[first] = nil
+                            assert(joint[first] == nil)
+                            joint[first] = free
+                        end
+                        "#,
+                    )
+                    .call::<()>((host, first, second))
+            })
+            .unwrap_or_else(|e| panic!("{class}: {e}"));
+        }
+        rt.leave();
     }
 
     #[test]
