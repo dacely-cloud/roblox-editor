@@ -21,6 +21,20 @@ pub(super) struct Frame {
     contacts: Vec<PlayTouch>,
 }
 
+/// A value of parts, None once it came to rest.
+type Told<T> = Vec<(Ref, Option<T>)>;
+
+impl Frame {
+    /// The lists that cross the line packed (play_wire_motion.rs).
+    pub(super) fn take_motion(&mut self) -> (Told<Vec3>, Told<Spin>) {
+        (std::mem::take(&mut self.velocities), std::mem::take(&mut self.spins))
+    }
+
+    pub(super) fn put_motion(&mut self, velocities: Told<Vec3>, spins: Told<Spin>) {
+        (self.velocities, self.spins) = (velocities, spins);
+    }
+}
+
 // Diff the already-filtered client mirror. Roots, limbs and loose parts
 // share the same lookup in AssemblyLinearVelocity. Sleeping parts leave
 // the map entirely, so a removal must also clear the last moving value.

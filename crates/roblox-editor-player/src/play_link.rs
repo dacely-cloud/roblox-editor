@@ -70,13 +70,15 @@ const RUNTIME_FLUSH_TIMEOUT: Duration = Duration::from_millis(250);
 /// Brief window after `endpoint.close()` so `CONNECTION_CLOSE` frames leave the UDP socket.
 const ENDPOINT_CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_millis(30);
 
-/// ALPN identifier isolating Roblox editor playtest QUIC connections.
-const ALPN_PROTO: &[u8] = b"roblox-editor-play-v2";
+/// ALPN identifier isolating Roblox editor playtest QUIC connections. Its number
+/// rises with every change of what is sent (play_wire.rs), so two versions that
+/// would misread each other never connect.
+const ALPN_PROTO: &[u8] = b"roblox-editor-play-v3";
 /// Fixed synthetic SNI used for the ephemeral self-signed certificate (RFC 2606 `.invalid`).
 const SERVER_SNI: &str = "roblox-editor-play.invalid";
 
 /// Wire magic + protocol version sent by the client before its 128-bit bearer key.
-const AUTH_MAGIC: [u8; 4] = *b"RPL2";
+const AUTH_MAGIC: [u8; 4] = *b"RPL3";
 /// Wire acknowledgement sent by the server after bearer admission succeeds.
 const AUTH_OK: [u8; 4] = *b"OKAY";
 /// Length of the 128-bit bearer admission key in bytes.
