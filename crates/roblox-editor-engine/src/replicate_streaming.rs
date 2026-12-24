@@ -89,6 +89,11 @@ pub struct Streaming {
     target_at: Option<f64>,
     target_started: bool,
     topology_dirty: bool,
+    /// Instances that came into the Workspace since the last step.
+    entered: Vec<Ref>,
+    /// Those one was taken from, or put under again: a child list of more than
+    /// 20 closes a gap with its last, so the others may stand elsewhere too.
+    disturbed: FxHashSet<Ref>,
     has_assembly_joints: bool,
     has_mechanical_joints: bool,
     assemblies_dirty: bool,
@@ -175,11 +180,15 @@ impl FocusGeometry {
     }
 }
 
+#[derive(Clone, Copy)]
 struct Node {
     id: Ref,
     parent: Option<usize>,
     depth: usize,
     part: bool,
+    /// Joins parts into an assembly / a mechanism.
+    joint: bool,
+    mechanical: bool,
     // None for classes outside the Model streaming rules.
     mode: Option<u32>,
 }
@@ -348,6 +357,8 @@ impl Streaming {
             target_at: None,
             target_started: false,
             topology_dirty: false,
+            entered: Vec::new(),
+            disturbed: FxHashSet::default(),
             has_assembly_joints: false,
             has_mechanical_joints: false,
             assemblies_dirty: false,
@@ -401,11 +412,30 @@ impl Streaming {
         self.parts.clear();
         self.cells.clear();
         self.large.clear();
-        self.has_assembly_joints = false;
-        self.has_mechanical_joints = false;
-        let mut classes = FxHashMap::default();
         self.topology_dirty = false;
-        let mut stack = vec![(self.workspace, None, 0)];
+        self.entered.clear();
+        self.disturbed.clear();
+        let mut nodes = std::mem::take(&mut self.nodes);
+        self.walk(d, self.workspace, None, 0, &mut nodes);
+        self.nodes = nodes;
+        for index in 0..self.nodes.len() {
+            let Node { id, part, .. } = self.nodes[index];
+            self.indices.insert(id, index);
+            if part {
+                self.update_part(d, id);
+            }
+        }
+        self.note_joints();
+        self.index_assemblies(d);
+        self.focus_dirty = true;
+        previous
+    }
+
+    /// Appends the tree under `root` in pre-order, `root` as a child of the
+    /// node at `parent`.
+    fn walk(&self, d: &Document, root: Ref, parent: Option<usize>, depth: usize, nodes: &mut Vec<Node>) {
+        let mut classes = FxHashMap::default();
+        let mut stack = vec![(root, parent, depth)];
         while let Some((id, parent, depth)) = stack.pop() {
             let Some(i) = d.dom.get_by_ref(id) else {
                 continue;
@@ -420,26 +450,129 @@ impl Streaming {
                         || (class != "RigidConstraint" && doc::is_a(class, "Constraint")),
                 )
             });
-            self.has_assembly_joints |= joint;
-            self.has_mechanical_joints |= mechanical;
-            let index = self.nodes.len();
-            self.indices.insert(id, index);
+            let index = nodes.len();
             let mode = (id != self.workspace && model).then(|| enum_property(d, id, "ModelStreamingMode"));
-            self.nodes.push(Node {
-                id,
-                parent,
-                depth,
-                part,
-                mode,
-            });
+            nodes.push(Node { id, parent, depth, part, joint, mechanical, mode });
             stack.extend(i.children().iter().rev().map(|&child| (child, Some(index), depth + 1)));
-            if part {
+        }
+    }
+
+    fn note_joints(&mut self) {
+        let living = || self.nodes.iter().filter(|n| n.id.is_some());
+        let (assembly, mechanical) = (living().any(|n| n.joint), living().any(|n| n.mechanical));
+        self.has_assembly_joints = assembly;
+        self.has_mechanical_joints = mechanical;
+    }
+
+    /// The node after the last one under `start`.
+    fn tree_end(&self, start: usize) -> usize {
+        let depth = self.nodes[start].depth;
+        self.nodes[start + 1..].iter().position(|n| n.depth <= depth).map_or(self.nodes.len(), |n| start + 1 + n)
+    }
+
+    /// Puts what came into the Workspace where a walk of all of it would find
+    /// it: scripts see arrivals and departures in that order. Only the children
+    /// of parents that lost or got one are read, the trees below the others stay
+    /// as they are. False when only a walk of everything can tell.
+    fn enter(&mut self, d: &Document) -> bool {
+        let mut parents = std::mem::take(&mut self.disturbed);
+        for mut r in std::mem::take(&mut self.entered) {
+            if self.indices.contains_key(&r) || !self.in_workspace(d, r) {
+                return false;
+            }
+            while let Some(i) = d.dom.get_by_ref(r) {
+                r = i.parent();
+                if self.indices.contains_key(&r) {
+                    parents.insert(r);
+                    break;
+                }
+            }
+        }
+        let mut changed: Vec<usize> = parents.iter().filter_map(|r| self.indices.get(r).copied()).collect();
+        changed.sort_unstable();
+        enum Tree {
+            Known(usize),
+            New(Ref),
+        }
+        let mut nodes: Vec<Node> = Vec::with_capacity(self.nodes.len());
+        let mut seen = Vec::with_capacity(self.nodes.len());
+        let mut added = Vec::new();
+        let mut stack = vec![(Tree::Known(0), None::<usize>)];
+        while let Some((tree, parent)) = stack.pop() {
+            let start = nodes.len();
+            let at = match tree {
+                Tree::Known(at) => at,
+                Tree::New(r) => {
+                    let depth = parent.map_or(0, |p: usize| nodes[p].depth + 1);
+                    self.walk(d, r, parent, depth, &mut nodes);
+                    seen.resize(nodes.len(), false);
+                    added.extend(start..nodes.len());
+                    continue;
+                }
+            };
+            let end = self.tree_end(at);
+            let next = changed.get(changed.partition_point(|&i| i < at)).copied().filter(|&i| i < end);
+            // (all of it, or its top alone)
+            let upto = if next.is_some() { at + 1 } else { end };
+            seen.extend_from_slice(&self.visible[at..upto]);
+            for index in at..upto {
+                let mut node = self.nodes[index];
+                node.parent = if index == at { parent } else { node.parent.map(|p| p - at + start) };
+                if node.id.is_some() && nodes.len() != index {
+                    self.indices.insert(node.id, nodes.len());
+                }
+                nodes.push(node);
+            }
+            let Some(next) = next else { continue };
+            let below = stack.len();
+            if next == at {
+                let children = d.dom.get_by_ref(self.nodes[at].id).map_or(&[][..], |i| i.children());
+                let known: FxHashMap<Ref, usize> = {
+                    let mut child = at + 1;
+                    let ends = std::iter::from_fn(|| {
+                        let this = Some(child).filter(|&c| c < end)?;
+                        child = self.tree_end(this);
+                        Some((self.nodes[this].id, this))
+                    });
+                    ends.collect()
+                };
+                stack.extend(children.iter().map(|c| (known.get(c).map_or(Tree::New(*c), |&k| Tree::Known(k)), Some(start))));
+            } else {
+                let mut child = at + 1;
+                while child < end {
+                    stack.push((Tree::Known(child), Some(start)));
+                    child = self.tree_end(child);
+                }
+            }
+            stack[below..].reverse();
+        }
+        self.nodes = nodes;
+        self.visible = seen;
+        for index in added {
+            if self.indices.insert(self.nodes[index].id, index).is_some() {
+                // (it was here before, at another place)
+                return false;
+            }
+        }
+        // All parts, not the new ones alone: no message tells of a rig's limbs
+        // that an animation or its Humanoid moves.
+        for index in 0..self.nodes.len() {
+            let Node { id, part, .. } = self.nodes[index];
+            if part && id.is_some() {
                 self.update_part(d, id);
             }
         }
+        let living = self.nodes.iter().filter(|n| n.id.is_some()).count();
+        if living != self.indices.len() {
+            // (one left without a word)
+            return false;
+        }
+        self.dead_nodes = self.nodes.len() - living;
+        self.collider_revision += 1;
+        self.note_joints();
         self.index_assemblies(d);
         self.focus_dirty = true;
-        previous
+        true
     }
 
     fn index_assemblies(&mut self, d: &Document) {
@@ -455,11 +588,8 @@ impl Streaming {
 
     fn remove_tree(&mut self, r: Ref) {
         let Some(&start) = self.indices.get(&r) else { return };
-        let depth = self.nodes[start].depth;
-        let mut end = start + 1;
-        while end < self.nodes.len() && self.nodes[end].depth > depth {
-            end += 1;
-        }
+        let end = self.tree_end(start);
+        self.disturbed.extend(self.nodes[start].parent.map(|p| self.nodes[p].id));
         // Keep the surviving nodes in preorder and their parent indices
         // stable. Compact on the next full rebuild or when holes accumulate.
         for index in start..end {
@@ -673,16 +803,16 @@ impl Streaming {
                     if let Some(&index) = self.indices.get(r) {
                         if let Some(parent) = self.nodes[index].parent {
                             let new_parent = d.dom.get_by_ref(*r).map_or(Ref::none(), |i| i.parent());
-                            if self.nodes[parent].id != new_parent {
-                                if self.in_workspace(d, *r) {
-                                    self.topology_dirty = true;
-                                } else {
-                                    self.remove_tree(*r);
-                                }
+                            if self.nodes[parent].id == new_parent {
+                                self.disturbed.insert(new_parent);
+                            } else if self.in_workspace(d, *r) {
+                                self.topology_dirty = true;
+                            } else {
+                                self.remove_tree(*r);
                             }
                         }
-                    } else {
-                        self.topology_dirty |= self.in_workspace(d, *r);
+                    } else if self.in_workspace(d, *r) {
+                        self.entered.push(*r);
                     }
                 }
                 RepOp::Destroy(r) => self.remove_tree(*r),
@@ -966,6 +1096,10 @@ impl Streaming {
         &mut self, d: &Document, time: f64, requests: Vec<StreamRequest>, mapped: &roblox_editor_core::RefMap,
         physics: Option<&Physics>, client: Option<(&Document, &roblox_editor_core::RefMap)>,
     ) -> bool {
+        let entered = !self.topology_dirty && !self.entered.is_empty();
+        if entered {
+            self.topology_dirty = !self.enter(d);
+        }
         let rebuilt = self.topology_dirty;
         let assemblies_changed = self.assemblies_dirty;
         let selection_changed = std::mem::take(&mut self.selection_dirty);
@@ -1055,6 +1189,7 @@ impl Streaming {
         let memory_changed = self.update_pressure(host_sample);
         let request_changed = self.update_requests(time, requests);
         let invalidated = rebuilt
+            || entered
             || assemblies_changed
             || selection_changed
             || memory_changed
@@ -1156,6 +1291,7 @@ impl Streaming {
             }
         }
         let dirty = rebuilt
+            || entered
             || selection_changed
             || changed_character
             || joining
@@ -1651,6 +1787,166 @@ mod tests {
                 state.step(&doc, 1.25, Vec::new(), &Default::default(), None, None);
                 assert!(state.parts.contains_key(&part));
             }
+        }
+    }
+
+    /// Instances put in and taken out where they stand leave what a walk of
+    /// the whole Workspace after every change does, and stream the same ones in
+    /// the same order.
+    #[test]
+    fn the_index_kept_through_edits_equals_one_made_anew() {
+        for (behavior, stream_out) in [(0, 2), (2, 2), (2, 1)] {
+            let points: Vec<Vec3> = (0..12).map(|i| Vec3::X * (i as f32 * 90.0)).collect();
+            let (mut doc, mut kept, parts, root, _) = sight_place(&points, stream_out);
+            let ws = doc.workspace().unwrap();
+            put(&mut doc, &mut kept, ws, "ModelStreamingBehavior", Enum::from_u32(behavior));
+            let away = doc.find_child(doc.dom.root_ref(), "ReplicatedStorage").unwrap();
+            let start = |doc: &Document, player: Ref| {
+                let mut state = Streaming::new(doc);
+                state.player = player;
+                state.memory_check_at = f64::INFINITY;
+                state
+            };
+            let player = kept.player;
+            let (mut kept, mut anew) = (start(&doc, player), start(&doc, player));
+            let mut seed = 5u32;
+            let mut next = |n: usize| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 16) as usize % n
+            };
+            let at = |x: usize| CFrame::new(Vector3::new(x as f32 * 40.0, 0.0, 0.0), CFrame::identity().orientation);
+            let part = |x: usize| {
+                InstanceBuilder::new("Part").with_property("CFrame", at(x)).with_property("Size", Vector3::new(4.0, 4.0, 4.0))
+            };
+            let mut models: Vec<Ref> = (0..5)
+                .map(|m| doc.dom.insert(ws, InstanceBuilder::new("Model").with_property("ModelStreamingMode", Enum::from_u32(m))))
+                .collect();
+            let mut all = parts;
+            let mut mapped = roblox_editor_core::RefMap::default();
+            let (mut whole, mut steps_in) = (0, 0);
+            for step in 0..900 {
+                let mut ops = Vec::new();
+                for _ in 0..1 + next(3) {
+                    let r = all[next(all.len())];
+                    let m = models[next(models.len())];
+                    let out = !doc.is_ancestor(ws, r);
+                    match next(16) {
+                        // A tree arrives: in the Workspace, in a model, in a part.
+                        0..=4 => {
+                            let to = [ws, m, m, r][next(4)];
+                            let (a, b) = (part(next(30)), part(next(30)));
+                            let (a_ref, b_ref) = (a.referent(), b.referent());
+                            let weld = InstanceBuilder::new("WeldConstraint").with_property("Part0", a_ref).with_property("Part1", b_ref);
+                            let mode = Enum::from_u32(next(5) as u32);
+                            let model = InstanceBuilder::new("Model").with_property("ModelStreamingMode", mode);
+                            let model = if next(3) == 0 { model.with_child(weld) } else { model };
+                            let top = doc.dom.insert(to, model.with_child(a).with_child(b));
+                            ops.push(RepOp::Parent(top));
+                            // (each of its instances may be told of too)
+                            if next(2) == 0 {
+                                ops.push(RepOp::Parent(b_ref));
+                            }
+                            models.push(top);
+                            all.extend([a_ref, b_ref]);
+                        }
+                        5 | 6 if models.len() > 6 => {
+                            let gone = models[next(models.len())];
+                            ops.push(RepOp::Destroy(gone));
+                            doc.dom.destroy(gone);
+                            models.retain(|&x| doc.exists(x));
+                            all.retain(|&x| doc.exists(x));
+                            mapped.retain(|&x, _| doc.exists(x));
+                        }
+                        7 => {
+                            doc.dom.transfer_within(r, if out { ws } else { away });
+                            ops.push(RepOp::Parent(r));
+                        }
+                        // Between models, and out and in again.
+                        8 if r != m && !doc.is_ancestor(r, m) => {
+                            doc.dom.transfer_within(r, m);
+                            ops.push(RepOp::Parent(r));
+                        }
+                        9 if !out => {
+                            let home = doc.dom.get_by_ref(r).unwrap().parent();
+                            doc.dom.transfer_within(r, away);
+                            doc.dom.transfer_within(r, home);
+                            ops.extend([RepOp::Parent(r), RepOp::Parent(r)]);
+                        }
+                        10 | 11 => {
+                            doc.dom.get_by_ref_mut(r).unwrap().properties.insert(ustr("CFrame"), at(next(30)).into());
+                            ops.push(RepOp::Moved(r));
+                        }
+                        12 => {
+                            let size = Vector3::new(4.0, 4.0, [4.0, 200.0, 2000.0][next(3)]);
+                            doc.dom.get_by_ref_mut(r).unwrap().properties.insert(ustr("Size"), size.into());
+                            ops.push(RepOp::Prop(r, ustr("Size")));
+                        }
+                        13 => {
+                            let on = next(2) == 0;
+                            doc.dom.get_by_ref_mut(r).unwrap().properties.insert(ustr("Anchored"), on.into());
+                            ops.push(RepOp::Prop(r, ustr("Anchored")));
+                        }
+                        14 => {
+                            let mode = Enum::from_u32(next(5) as u32);
+                            doc.dom.get_by_ref_mut(m).unwrap().properties.insert(ustr("ModelStreamingMode"), mode.into());
+                            ops.push(RepOp::Prop(m, ustr("ModelStreamingMode")));
+                        }
+                        15 => {
+                            doc.dom.get_by_ref_mut(m).unwrap().properties.insert(ustr("PrimaryPart"), Variant::Ref(r));
+                            ops.push(RepOp::Prop(m, ustr("PrimaryPart")));
+                        }
+                        _ => {}
+                    }
+                }
+                if step % 40 == 0 {
+                    doc.dom.get_by_ref_mut(root).unwrap().properties.insert(ustr("CFrame"), at(next(30)).into());
+                    ops.push(RepOp::Moved(root));
+                }
+                doc.mark_tree(ws);
+                kept.changed(&doc, &ops);
+                anew.changed(&doc, &ops);
+                if !kept.topology_dirty && !kept.entered.is_empty() {
+                    steps_in += 1;
+                }
+                // (one that lets go of its emptied places walks everything too)
+                anew.topology_dirty |= !anew.entered.is_empty() || kept.topology_dirty;
+                whole += usize::from(anew.topology_dirty);
+                let time = 1.0 + step as f64 * 0.3;
+                let changed = [&mut kept, &mut anew].map(|s| s.step(&doc, time, Vec::new(), &mapped, None, None));
+                assert_eq!(changed[0], changed[1], "step {step}");
+                let look = |s: &Streaming| {
+                    let nodes: Vec<_> = (0..s.nodes.len())
+                        .filter(|&i| s.nodes[i].id.is_some())
+                        .map(|i| {
+                            let n = &s.nodes[i];
+                            assert_eq!(s.indices[&n.id], i);
+                            let parent = n.parent.map(|p| s.nodes[p].id);
+                            (n.id, parent, n.depth, n.part, n.mode, s.visible[i], s.priority[i].to_bits())
+                        })
+                        .collect();
+                    assert_eq!(nodes.len(), s.indices.len());
+                    let mut places: Vec<_> = s.cells.iter().flat_map(|(k, c)| c.iter().map(move |r| (*r, *k))).collect();
+                    places.extend(s.large.iter().map(|r| (*r, [i32::MAX; 3])));
+                    places.sort_by_key(|(r, cell)| (r.to_string(), *cell));
+                    let mut bounds: Vec<_> = s.parts.iter().map(|(r, b)| (*r, format!("{:?} {:?}", b.center, b.half))).collect();
+                    bounds.sort_by_key(|(r, _)| r.to_string());
+                    let mut assemblies = s.assemblies.clone();
+                    assemblies.iter_mut().for_each(|a| a.sort_by_key(Ref::to_string));
+                    assemblies.sort_by_key(|a| a.first().map(Ref::to_string));
+                    (nodes, places, bounds, assemblies, s.has_assembly_joints, s.has_mechanical_joints)
+                };
+                assert_eq!(look(&kept), look(&anew), "step {step}");
+                assert_eq!(kept.departures, anew.departures, "step {step}");
+                let arrivals = kept.arrivals(&mapped);
+                assert_eq!(arrivals, anew.arrivals(&mapped), "step {step}");
+                for r in std::mem::take(&mut kept.departures) {
+                    mapped.remove(&r);
+                }
+                anew.departures.clear();
+                mapped.insert(ws, ws);
+                mapped.extend(arrivals.into_iter().take(6).map(|r| (r, r)));
+            }
+            assert!(steps_in > 100 && whole > steps_in, "{steps_in} of {whole} without a walk of everything");
         }
     }
 
