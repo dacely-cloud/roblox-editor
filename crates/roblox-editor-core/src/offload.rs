@@ -33,6 +33,13 @@ pub mod kind {
     /// One frame of our own water normals (render/src/water.rs), from nothing but
     /// `args`: the side in pixels, shifted left by 8, and the frame.
     pub const WATER: u32 = 9;
+    /// A sky from its six files, and prepared faces turned (player/src/sky_work.rs).
+    /// `args`: the longest side of a face; the side of the faces.
+    pub const SKY: u32 = 10;
+    pub const SKY_TURN: u32 = 11;
+    /// The sky's blurred reflections in the light of an Atmosphere
+    /// (render/src/sky_env_work.rs). `args`: 0.
+    pub const SKY_REFLECTIONS: u32 = 12;
 }
 
 /// Decodes `bytes` into the layout [`texture_result`] or the mesh cache reads back.

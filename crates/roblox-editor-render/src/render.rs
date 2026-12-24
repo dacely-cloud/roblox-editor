@@ -7,6 +7,8 @@
 pub mod env_probe_gpu;
 #[path = "sky_env_filter.rs"]
 mod sky_env_filter;
+#[path = "sky_env_work.rs"]
+pub(crate) mod sky_env_work;
 #[path = "vf_render.rs"]
 pub mod vf;
 #[path = "static_cells.rs"]
@@ -8562,6 +8564,12 @@ impl Renderer {
         }
     }
 
+    /// The first reflections of a sky under an Atmosphere are still being made: until
+    /// then rough parts reflect the sky without its haze.
+    pub fn sky_reflections_pending(&self) -> bool {
+        self.sky_env_key.is_none() && matches!(self.sky_env_job, Some((Some(_), _)))
+    }
+
     fn update_sky_env(&mut self, queue: &wgpu::Queue, globals: &mut Globals) {
         // Collect any finished background prefilter first.
         if let Some((_, rx)) = &self.sky_env_job {
@@ -8593,25 +8601,23 @@ impl Renderer {
         if self.sky_env_key != desired_key {
             if let Some(base_raw) = self.sky_base_raw.clone() {
                 let base = reflection_base_mip(self.sky_size);
-                let sync = cfg!(target_arch = "wasm32") || roblox_editor_core::assets::sync_decode() || rbx_dom_weak::deterministic();
-                if sync {
-                    let mips = prefilter_env_mips(&base_raw, pre, active.then_some(globals));
+                #[cfg(target_arch = "wasm32")]
+                let elsewhere = roblox_editor_core::offload::available();
+                #[cfg(not(target_arch = "wasm32"))]
+                let elsewhere = !roblox_editor_core::assets::sync_decode() && !rbx_dom_weak::deterministic();
+                let atmos = active.then_some(*globals);
+                if !elsewhere {
+                    let mips = prefilter_env_mips(&base_raw, pre, atmos.as_ref());
                     self.upload_sky_env_mips(queue, base, mips);
                     self.sky_env_key = desired_key;
                 } else if self.sky_env_job.is_none() {
-                    // Run GGX cubemap prefiltering off the main thread (one job
-                    // at a time so continuous clock changes coalesce cleanly).
+                    // One job at a time, so continuous clock changes coalesce cleanly.
                     let sky_gen = self.sky_gen;
-                    let atmos = active.then_some(*globals);
                     let (tx, rx) = std::sync::mpsc::channel();
-                    let job_raw = base_raw.clone();
-                    let spawned = std::thread::Builder::new()
-                        .name("roblox-editor-sky-env".into())
-                        .spawn(move || {
-                            let mips = prefilter_env_mips(&job_raw, pre, atmos.as_ref());
-                            let _ = tx.send((sky_gen, base, desired_key, mips));
-                        });
-                    if spawned.is_ok() {
+                    let started = sky_env_work::start(base_raw.clone(), pre, atmos, move |mips| {
+                        let _ = tx.send((sky_gen, base, desired_key, mips));
+                    });
+                    if started {
                         self.sky_env_job = Some((desired_key, rx));
                     } else {
                         let mips = prefilter_env_mips(&base_raw, pre, atmos.as_ref());
