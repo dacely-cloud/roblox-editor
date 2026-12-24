@@ -1365,6 +1365,14 @@ impl Game {
                             }
                         }
                     };
+                    // The models that carry a part from outside themselves, found when
+                    // the first removed instance asks: a character that goes is a
+                    // hundred of them, and nothing moves while the marks are read.
+                    let carriers = std::cell::OnceCell::new();
+                    let find_carriers = || -> Vec<Ref> {
+                        let outside = |model: Ref, n: &Npc| n.parts.iter().any(|p| !self.doc.is_ancestor(model, *p));
+                        npcs.by_model.iter().filter(|(model, n)| outside(**model, n)).map(|(model, _)| *model).collect()
+                    };
                     MOTION.with(|motion| {
                         for m in list {
                             match m {
@@ -1416,10 +1424,8 @@ impl Game {
                                         mark_joint_endpoints(r, &mut dirty, &mut dirty_players);
                                     } else if !self.doc.exists(r) {
                                         // A removed external joint could detach a carried external part.
-                                        for (&model, n) in &npcs.by_model {
-                                            if n.parts.iter().any(|p| !self.doc.is_ancestor(model, *p)) {
-                                                dirty.push(model);
-                                            }
+                                        if carriers.get().is_none() {
+                                            dirty.extend(carriers.get_or_init(find_carriers));
                                         }
                                         dirty_players.extend(mines.iter().copied());
                                     }
@@ -1977,6 +1983,78 @@ mod tests {
                 if p[1] == "post" then assert(p[6].Y - p[3].Position.Y > 2, "let go, it falls") end
             end
         "#);
+    }
+
+    /// Removals and moves between characters in one step leave each NPC as reading
+    /// everything again would: the journal missed none it concerns.
+    #[test]
+    fn characters_removed_and_traded_limbs_in_one_step_are_read_again() {
+        let mut game = Game::new(None);
+        game.start_play(RunMode::Run, &mut (), false, None);
+        let ctx = egui::Context::default();
+        let tick = |game: &mut Game, frames: usize| {
+            for _ in 0..frames {
+                game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+            }
+        };
+        assert_eq!(game.run_luau(Side::Server, r#"
+            local floor = Instance.new("Part")
+            floor.Anchored, floor.Size, floor.CFrame, floor.Parent = true, Vector3.new(400, 1, 40), CFrame.new(5000, 500, 5000), workspace
+            function _G.npc(name, i)
+                local m = game:GetService("Players"):CreateHumanoidModelFromDescription(Instance.new("HumanoidDescription"), Enum.HumanoidRigType.R6)
+                m.Name, m.Parent = name, workspace
+                m:PivotTo(CFrame.new(4900 + i * 12, 503.5, 5000))
+                -- a part from outside, carried by a weld that is outside as well
+                local held, w = Instance.new("Part"), Instance.new("Weld")
+                held.Size, held.CanCollide, held.Massless, held.Name = Vector3.one, false, true, name .. "Held"
+                held.CFrame = m.Head.CFrame
+                w.Name, w.Part0, w.Part1 = name .. "Weld", m.Head, held
+                held.Parent, w.Parent = workspace, workspace
+                return m
+            end
+            for i, name in { "A", "B", "C", "D", "E", "F" } do _G.npc(name, i) end
+        "#), None);
+        tick(&mut game, 30);
+        type Seen = Vec<(String, Vec<rbx_dom_weak::types::Ref>, Vec<rbx_dom_weak::types::Ref>, usize)>;
+        let seen = |game: &Game| -> Seen {
+            let npcs = &game.play.as_ref().unwrap().npcs;
+            let mut out: Seen = npcs.by_model.iter().map(|(&model, n)| {
+                let sorted = |parts: &[rbx_dom_weak::types::Ref]| {
+                    let mut parts = parts.to_vec();
+                    parts.sort_unstable_by_key(|r| rbx_dom_weak::ref_order(*r));
+                    parts
+                };
+                let view = n.view.as_ref().map(|v| sorted(&v.parts)).unwrap_or_default();
+                (game.doc.dom.get_by_ref(model).unwrap().name.to_string(), sorted(&n.parts), view, n.rig.joints.len())
+            }).collect();
+            out.sort_by(|a, b| a.0.cmp(&b.0));
+            out
+        };
+        let names = |seen: &Seen| seen.iter().map(|x| x.0.clone()).collect::<Vec<_>>().join("");
+        assert_eq!(names(&seen(&game)), "ABCDEF");
+        let edits = [
+            ("an NPC and another's limb removed", "ABCDE", "workspace.F:Destroy() workspace.E.Torso['Left Shoulder']:Destroy() workspace.E['Left Arm']:Destroy()"),
+            ("a limb given to another", "ABCDE", "workspace.A['Right Arm'].Parent = workspace.B"),
+            ("outside welds removed with a character's", "ABCD", "workspace.E:Destroy() workspace.AWeld:Destroy() workspace.BWeld:Destroy()"),
+            ("a Humanoid removed, its model stays", "ABD", "workspace.C.Humanoid:Destroy() workspace.D.Torso['Left Hip']:Destroy() workspace.D['Left Leg']:Destroy()"),
+            ("a model taken out and put back", "ABD", "local m = workspace.D m.Parent = nil workspace.A.Torso['Left Shoulder']:Destroy() workspace.A['Left Arm']:Destroy() m.Parent = workspace"),
+        ];
+        let mut before = seen(&game);
+        for (what, left, edit) in edits {
+            assert_eq!(game.run_luau(Side::Server, edit), None, "{what}");
+            tick(&mut game, 3);
+            let found = seen(&game);
+            assert_eq!(names(&found), left, "{what}");
+            assert_ne!(found, before, "{what}: nothing changed");
+            for n in game.play.as_mut().unwrap().npcs.by_model.values_mut() {
+                n.view.as_mut().unwrap().stale = true;
+            }
+            tick(&mut game, 1);
+            let read = |n: &super::Npc| n.view.as_ref().is_some_and(|v| !v.stale);
+            assert!(game.play.as_ref().unwrap().npcs.by_model.values().all(read), "{what}: not read again");
+            assert_eq!(found, seen(&game), "{what}: reading everything again differs");
+            before = found;
+        }
     }
 
     /// A script moving a joint of a standing NPC (C0, C1, or the attachment
