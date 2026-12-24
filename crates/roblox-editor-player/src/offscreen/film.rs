@@ -84,7 +84,8 @@ struct Request {
     start: f64,
     #[serde(default)]
     lead: f64,
-    /// Whether the game's own ScreenGuis are in the picture.
+    /// Whether the game's own ScreenGuis and names are in the picture. What
+    /// stands in the world, such as a sign's SurfaceGui, always is.
     #[serde(default)]
     gui: bool,
     /// Who the report follows: name to the path of the Model.
@@ -207,10 +208,6 @@ impl Film {
         })
     }
 
-    pub fn gui(&self) -> bool {
-        self.request.gui
-    }
-
     /// The shot the place has to be told (`announce`), if any.
     pub fn shot(&self) -> Option<String> {
         self.request.shot.clone()
@@ -252,6 +249,7 @@ impl Film {
             sim_clock::advance_scenery();
         }
         game.still = true;
+        game.gui.world_only = !self.request.gui;
         game.film = Some(pass);
     }
 

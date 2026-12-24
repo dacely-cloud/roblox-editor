@@ -144,3 +144,57 @@ fn a_view_names_the_parts_it_lacks() {
     assert_eq!(named, [("Workspace.Monster", "rbxassetid://123456789012")]);
     assert!(lacks[0]["why"].as_str().unwrap().contains("not"), "{lacks:?}");
 }
+
+/// The signs of a world belong to its shots; what lies over the view does
+/// not, unless the film asks for the interface.
+#[test]
+fn a_film_keeps_signs_and_leaves_the_interface_out() {
+    if Command::new("ffmpeg").arg("-version").output().is_err() {
+        return;
+    }
+    let tmp = Scratch(std::env::temp_dir().join(format!("roblox-editor-signs-{}", std::process::id())));
+    std::fs::create_dir(&tmp.0).unwrap();
+    let place = tmp.0.join("place.rbxl");
+    let script = r#"
+        local function fill(class, color, parent)
+            local shape = Instance.new(class, parent)
+            shape.Size, shape.BackgroundColor3, shape.BorderSizePixel = UDim2.fromScale(1, 1), color, 0
+            return shape
+        end
+        for name, x in {Frame = -5, CanvasGroup = 5} do
+            local board = Instance.new("Part")
+            board.Anchored, board.Size, board.Position = true, Vector3.new(6, 6, 1), Vector3.new(x, 5, 0)
+            board.Color, board.Parent = Color3.new(), workspace
+            local sign = Instance.new("SurfaceGui", board)
+            sign.Face, sign.LightInfluence = Enum.NormalId.Back, 0
+            fill(name, if x < 0 then Color3.new(0, 1, 0) else Color3.new(1, 0, 0), sign)
+        end
+        local screen = Instance.new("ScreenGui", game:GetService("StarterGui"))
+        fill("Frame", Color3.new(0, 0, 1), screen).Size = UDim2.fromScale(1, 0.1)
+        local look = Instance.new("LocalScript", game:GetService("StarterPlayer").StarterPlayerScripts)
+        look.Source = [[
+            game:GetService("RunService"):BindToRenderStep("Look", 3000, function()
+                local camera = workspace.CurrentCamera
+                camera.CameraType = Enum.CameraType.Scriptable
+                camera.CFrame = CFrame.lookAt(Vector3.new(0, 5, 14), Vector3.new(0, 5, 0))
+            end)
+        ]]
+    "#;
+    build(&tmp.0, &place, script);
+    for gui in [false, true] {
+        let [movie, report, picture] = ["mp4", "json", "png"].map(|kind| tmp.0.join(format!("{gui}.{kind}")));
+        let film = json!({"output": movie, "report": report, "fps": 20, "frames": 2, "after": 0.3, "gui": gui});
+        let run = worker(&tmp.0)
+            .arg(&place)
+            .args(["--play-only", "--headless", "--from-play", "--fixed-dt", "60hz", "--window", "320x200"])
+            .args(["--nexa-film", &film.to_string()])
+            .output()
+            .unwrap();
+        assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+        let still = Command::new("ffmpeg").args(["-v", "error", "-i"]).arg(&movie).args(["-frames:v", "1"]).arg(&picture).status().unwrap();
+        assert!(still.success());
+        let [group, frame, interface] = tints(&picture);
+        assert!(group > 500 && frame > 500, "gui {gui}: {group} pixels of the CanvasGroup, {frame} of the Frame");
+        assert_eq!(interface > 500, gui, "gui {gui}: {interface} pixels of the ScreenGui");
+    }
+}
