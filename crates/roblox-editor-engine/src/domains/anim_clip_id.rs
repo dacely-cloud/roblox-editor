@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::fmt::Write;
 
 use mlua::{FromLua, Lua, Value};
-use rbx_dom_weak::types::{Ref, Variant};
+use rbx_dom_weak::types::{CFrame, Ref, Variant};
 use rbx_dom_weak::{Ustr, WeakDom};
 
 use crate::runtime::LInst;
@@ -31,6 +31,30 @@ fn text(h: &mut blake3::Hasher, s: &str) {
     h.update(s.as_bytes());
 }
 
+/// A turn as the wire rounds it: the other side holds it so when the clip came
+/// over the network. Rounding it again may move it once more, and where two
+/// parts of the turn are equally large it swings between two values for ever.
+/// Both sides then take the same one of the two.
+fn settled(c: &CFrame) -> CFrame {
+    let round = |c: &CFrame| crate::replicate::replicated_cframe(c, false);
+    let parts = |c: &CFrame| {
+        let o = &c.orientation;
+        [o.x, o.y, o.z].map(|r| [r.x, r.y, r.z])
+    };
+    let mut c = round(c);
+    for _ in 0..8 {
+        let next = round(&c);
+        if next == c {
+            break;
+        }
+        if round(&next) == c {
+            return if parts(&next) < parts(&c) { next } else { c };
+        }
+        c = next;
+    }
+    c
+}
+
 /// A value by its bytes. The same number has the same bytes, whichever type
 /// it was stored in.
 fn value(h: &mut blake3::Hasher, v: &Variant) {
@@ -43,6 +67,7 @@ fn value(h: &mut blake3::Hasher, v: &Variant) {
     };
     match v {
         Variant::CFrame(c) => {
+            let c = settled(c);
             let (p, o) = (c.position, c.orientation);
             numbers(b"c", &[p.x, p.y, p.z, o.x.x, o.x.y, o.x.z, o.y.x, o.y.y, o.y.z, o.z.x, o.z.y, o.z.z]);
         }
