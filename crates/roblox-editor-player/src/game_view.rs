@@ -4618,6 +4618,15 @@ impl Game {
         self.lighting.sky_job = Some((key, rx));
     }
 
+    /// A preview's host delivered `ids`. A sky that had stopped waiting for its
+    /// files is asked for again once the last of them is here.
+    pub(crate) fn retry_sky(&mut self, ids: &[u64]) {
+        let here = |id| roblox_editor_core::studio_vfs::cached_rbx_asset(id).is_some();
+        if sky_completed_by(&roblox_editor_render::lighting::sky_faces(&self.doc), ids, here) {
+            self.lighting.sky_failed = true;
+        }
+    }
+
     /// Puts a prepared sky (or, with None, the gradient sky) on the GPU.
     fn apply_sky(&mut self, sky: Option<(u32, Vec<u8>, [Vec3; 6])>) {
         let (Some(renderer), Some(rs)) = (self.renderer.as_mut(), self.render_state.as_ref())
@@ -5981,6 +5990,12 @@ fn sky_turn_due(shown: Vec3, want: Vec3, job_running: bool, since_last: Option<s
         && since_last.is_none_or(|t| t.as_secs_f32() >= SKY_TURN_EVERY_S)
 }
 
+/// Whether the files `ids` were the last that a sky of these faces lacked.
+fn sky_completed_by(faces: &[String], ids: &[u64], here: impl Fn(u64) -> bool) -> bool {
+    let files = || faces.iter().filter_map(|f| roblox_editor_core::assets::asset_ref(f)).map(|a| a.id);
+    files().any(|id| ids.contains(&id)) && files().all(here)
+}
+
 /// The prepared faces turned by `orient`, mipped, with their irradiance.
 pub(crate) fn turn_sky(base: &SkyFaces, orient: Vec3) -> SkyCube {
     let cube = orient_sky(base.cube.clone(), base.size, orient);
@@ -7169,6 +7184,16 @@ mod sky_turn_tests {
             .into_iter()
             .map(png)
             .collect()
+    }
+
+    #[test]
+    fn a_sky_is_asked_for_again_with_the_last_of_its_late_files() {
+        let faces: Vec<String> = [1, 2, 3, 4, 5, 6].map(|n| format!("rbxassetid://{n}")).into();
+        assert!(!sky_completed_by(&faces, &[5], |id| id <= 5), "the sixth is still missing");
+        assert!(sky_completed_by(&faces, &[6], |_| true));
+        assert!(!sky_completed_by(&faces, &[7], |_| true), "not a file of this sky");
+        assert!(!sky_completed_by(&faces, &[], |_| false), "refused files bring nothing to ask for");
+        assert!(!sky_completed_by(&["rbxasset://sky/up.jpg".to_owned()], &[6], |_| true));
     }
 
     /// A sky re-turned from the kept faces is the sky prepared from the
