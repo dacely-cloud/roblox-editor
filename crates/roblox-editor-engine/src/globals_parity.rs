@@ -891,7 +891,7 @@ pub fn sync(lua: &Lua) -> mlua::Result<()> {
     let since = crate::runtime::process_start();
     // (--fixed-dt: both on the simulated clock, crates/roblox-editor-core/src/sim_clock.rs)
     let elapsed = lua.create_function(move |_, ()| {
-        Ok(roblox_editor_core::sim_clock::seconds().unwrap_or_else(|| since.elapsed().as_secs_f64()))
+        Ok(roblox_editor_core::sim_clock::seconds().unwrap_or_else(|| crate::runtime::script_clock(since)))
     })?;
     name_function(lua, &elapsed, "elapsedTime");
     public.raw_set("ElapsedTime", forwarder(lua, "ElapsedTime", elapsed.clone())?)?;
