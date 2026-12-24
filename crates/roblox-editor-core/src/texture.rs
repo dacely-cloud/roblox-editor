@@ -101,6 +101,22 @@ pub fn is_supported_image(bytes: &[u8]) -> bool {
         || is_tga(bytes)
 }
 
+/// Taken for an image whose size is not known yet: 1024x1024 (an estimate).
+pub const UNKNOWN_BYTES: usize = 4 << 20;
+
+/// How many bytes `file`'s pixels take once decoded, from its header.
+pub fn decoded_bytes(file: &[u8]) -> usize {
+    let word = |at: usize| file.get(at..at + 4).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes);
+    let size = if file.starts_with(b"DDS ") {
+        word(16).zip(word(12))
+    } else if is_tga(file) {
+        word(12).map(|size| (size & 0xffff, size >> 16))
+    } else {
+        image::ImageReader::new(std::io::Cursor::new(file)).with_guessed_format().ok().and_then(|image| image.into_dimensions().ok())
+    };
+    size.map_or(UNKNOWN_BYTES, |(w, h)| (w as usize).saturating_mul(h as usize).saturating_mul(4))
+}
+
 /// Decodes PNG, JPEG, DDS, BMP or TGA bytes, detected by header, returning both
 /// the decoded RGBA pixels (possibly downsampled on mobile browsers to
 /// `mobile_max_dim`) and the original `[width, height]` of the source image

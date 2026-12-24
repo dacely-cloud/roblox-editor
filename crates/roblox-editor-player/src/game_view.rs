@@ -1128,6 +1128,10 @@ impl Game {
         self.draws_asset_gen = self.asset_gen;
         let cam_pos = self.cam.pos;
         let playing = self.is_playing();
+        let own = self.play.as_ref().and_then(|play| match self.doc.prop(play.player, "Character") {
+            Some(Variant::Ref(model)) if model.is_some() => Some(model),
+            _ => None,
+        });
         let doc_dir = self
             .doc
             .path
@@ -1327,9 +1331,11 @@ impl Game {
                     .chain(roblox_editor_render::scene::surface_occlusion_map(doc, sp.r))
             }));
         }
+        textures.look_from(cam_pos);
         while let Some(Turn { r, .. }) = queued.next(started.elapsed(), budget) {
             draw_cache.deferred_set.remove(&r);
             let Some(sp) = scene.get(r) else { continue };
+            textures.show(sp.xf.pos, sp.size.length() * 0.5, own.is_some_and(|own| self.doc.is_ancestor(own, r)));
             renderer.set_layer(r, sp.layer);
             // Layered garments are drawn with the body parts they fit.
             if roblox_editor_render::wrap::is_layered_handle(&self.doc, r) {
@@ -1528,6 +1534,8 @@ impl Game {
                         }
                         Lookup::Ready(maps) => {
                             let (base, color_pending) = match color {
+                                // (a turn only once the pack is here)
+                                Some(color) if maps.pixels().is_none() || !textures.gather(&key, &[color], 0, dir, assets, &mut tex_wait) => (None, true),
                                 Some(color) => {
                                     textures.want_pixels(color);
                                     let base = textures.fetch_pixels(color, dir, assets);
@@ -1537,6 +1545,9 @@ impl Game {
                                 None => (None, false),
                             };
                             if color_pending {
+                                if maps.pixels().is_none() {
+                                    roblox_editor_render::matpack::request_pixels(&maps);
+                                }
                                 waiting = true;
                                 pack_pending = true;
                             } else if let Some(pixels) = maps.pixels() {
@@ -1623,7 +1634,7 @@ impl Game {
                         d.texture = Some(index);
                         d.tex_mode = sp.tex_kind;
                         if let Some((_, strength)) = &sp.emissive { d.emissive = *strength; }
-                    } else {
+                    } else if textures.gather(&key, &std::iter::once(tid.as_str()).chain(ids.iter().flatten().map(String::as_str)).collect::<Vec<_>>(), 1, dir, assets, &mut tex_wait) {
                         textures.want_pixels(tid);
                         for id in ids.iter().flatten() {
                             textures.want_pixels(id);
@@ -1683,7 +1694,7 @@ impl Game {
                         d.texture = Some(index);
                         d.tex_mode = sp.tex_kind;
                         d.emissive = *strength;
-                    } else {
+                    } else if textures.gather(&key, &[tid.as_str(), mask_id.as_str()], 2, dir, assets, &mut tex_wait) {
                         textures.want_pixels(tid);
                         textures.want_pixels(mask_id);
                         let base = textures.fetch_pixels(tid, dir, assets);
@@ -1759,7 +1770,7 @@ impl Game {
                     d.tex_mode = TexMode::Over;
                     d.surface_tint = Some([1.0, 1.0, 1.0]);
                     if let Some((_, strength)) = &sp.emissive { d.emissive = *strength; }
-                } else {
+                } else if textures.gather(&key, &ids.iter().flatten().map(String::as_str).collect::<Vec<_>>(), 0, dir, assets, &mut tex_wait) {
                     for id in ids.iter().flatten() {
                         textures.want_pixels(id);
                     }
@@ -2037,6 +2048,9 @@ impl Game {
                     } else {
                         let inputs: Vec<&str> = std::iter::once(dec.id.as_str())
                             .chain(ids.iter().flatten().map(String::as_str)).collect();
+                        if !textures.gather(&key, &inputs, 1, dir, assets, &mut tex_wait) {
+                            continue;
+                        }
                         for id in &inputs { textures.want_pixels(id); }
                         let base = textures.fetch_pixels(&dec.id, dir, assets);
                         let mut pending = false;
@@ -2471,7 +2485,7 @@ impl Game {
                                         g.texture = Some(index);
                                         g.tex_mode = hsp.tex_kind;
                                         if let Some((_, strength)) = &hsp.emissive { g.emissive = *strength; }
-                                    } else {
+                                    } else if textures.gather(&key, &std::iter::once(tid.as_str()).chain(ids.iter().flatten().map(String::as_str)).collect::<Vec<_>>(), 1, dir, assets, &mut tex_wait) {
                                         textures.want_pixels(tid);
                                         for id in ids.iter().flatten() { textures.want_pixels(id); }
                                         let base = textures.fetch_pixels(tid, dir, assets);
@@ -2520,7 +2534,7 @@ impl Game {
                                         g.texture = Some(index);
                                         g.tex_mode = hsp.tex_kind;
                                         g.emissive = *strength;
-                                    } else {
+                                    } else if textures.gather(&key, &[tid.as_str(), mask_id.as_str()], 2, dir, assets, &mut tex_wait) {
                                         textures.want_pixels(tid);
                                         textures.want_pixels(mask_id);
                                         let base = textures.fetch_pixels(tid, dir, assets);
@@ -2583,7 +2597,7 @@ impl Game {
                                     g.tex_mode = TexMode::Over;
                                     g.surface_tint = Some([1.0, 1.0, 1.0]);
                                     if let Some((_, strength)) = &hsp.emissive { g.emissive = *strength; }
-                                } else {
+                                } else if textures.gather(&key, &ids.iter().flatten().map(String::as_str).collect::<Vec<_>>(), 0, dir, assets, &mut tex_wait) {
                                     for id in ids.iter().flatten() { textures.want_pixels(id); }
                                     let mut px: Vec<Option<std::sync::Arc<roblox_editor_core::texture::Rgba>>> = Vec::with_capacity(ids.len());
                                     let mut maps_waiting = false;
