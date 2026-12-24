@@ -630,7 +630,7 @@ test('a recording is told once a second how many server steps were left out, and
   const tell = data => host.onmessage({data});
   tell({type: 'load', bytes: new ArrayBuffer(1), name: 'city.rbxl'});
   await settled();
-  tell({type: 'play', epoch: 1});
+  tell({type: 'play', epoch: 1, view: [600, 400]});
   const run = (steps, ms) => { for (let i = 0; i < steps; i++) { now += ms; step(); } };
   run(100, 20);
   assert.deepEqual(measures, []);
@@ -644,7 +644,7 @@ test('a recording is told once a second how many server steps were left out, and
   tell({type: 'stop'});
   leftOut += 5;
   now += 60_000;
-  tell({type: 'play', epoch: 2});
+  tell({type: 'play', epoch: 2, view: [600, 400]});
   run(60, 20);
   assert.equal(measures.length, 2);
   assert.equal(cleared, 2);
@@ -659,7 +659,7 @@ function bridgeScope(Worker) {
     port2 = {postMessage: data => this.port1.onmessage({data})};
   }
   const context = {
-    Worker, Blob, URL, MessageChannel, self: {location: {protocol: 'blob:'}}, setTimeout,
+    Worker, Blob, URL, MessageChannel, self: {location: {protocol: 'blob:'}}, window: {}, setTimeout,
     setInterval(f) { clock.tick = f; },
     clearInterval() { clock.tick = () => {}; },
   };
@@ -682,7 +682,7 @@ test('preview ignores late poses after restart and draws once for each completed
   }
   const {context} = bridgeScope(Worker);
   const player = {
-    load() {}, stop() {}, controls: () => new Uint8Array(1),
+    load() {}, stop() {}, controls: () => new Uint8Array(1), view: () => [600, 400],
     present(bytes) { shown.push(bytes[0]); return true; },
   };
   const bridge = context.simulationBridge(player, {}, false, 'worker', {stopAll() {}}, ({type}) => assert.equal(type, 'frame'));
@@ -712,6 +712,7 @@ test('preview ignores late poses after restart and draws once for each completed
   assert.deepEqual(shown, [1, 3, 4]);
   assert.equal(await interrupted, false);
   assert.deepEqual(sent.filter(m => m.type === 'frame').map(m => m.dt), [0.004, 0.005]);
+  assert.deepEqual(sent.filter(m => m.type === 'play').map(m => m.view), [[600, 400], [600, 400]]);
 });
 
 // A bridge for a place with parallel Actors, and what its simulations were sent.
@@ -727,7 +728,7 @@ function parallelBridge(crew, alive = true, post = assert.fail) {
     terminate() {}
   }
   const {context, clock} = bridgeScope(Worker);
-  const player = {load: () => true, add_assets() {}};
+  const player = {load: () => true, add_assets() {}, view: () => [600, 400]};
   const bridge = context.simulationBridge(player, 'module', false, 'worker', {stopAll() {}}, post, undefined, crew);
   return {bridge, workers, clock};
 }
