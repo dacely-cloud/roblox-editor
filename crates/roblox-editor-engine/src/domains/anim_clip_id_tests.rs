@@ -65,10 +65,10 @@ assert(provider:RegisterAnimationClip(graph("Walk"):Clone()) == walk)
 "#);
 }
 
-/// The clip that was registered last under an ID plays, not what an earlier
-/// one with the same content became since.
+/// An ID keeps the clip that was registered under it, whatever a script does
+/// to its own afterwards. The changed clip has an ID of its own.
 #[test]
-fn a_changed_clip_does_not_answer_for_an_equal_new_one() {
+fn an_id_keeps_its_clip_when_a_script_changes_its_own() {
     run(r#"
 local provider = game:GetService("AnimationClipProvider")
 local model = Instance.new("Model", workspace)
@@ -86,9 +86,15 @@ end
 local first = clip()
 local id = provider:RegisterAnimationClip(first)
 for _, key in first:GetChildren() do key.Time *= 5 end
-assert(length(id) == 5)
-assert(provider:RegisterAnimationClip(clip()) == id)
+local changed = provider:RegisterAnimationClip(first)
+assert(changed ~= id)
+assert(length(changed) == 5)
 assert(length(id) == 1)
+provider:GetAnimationClipAsync(id):ClearAllChildren()
+first:Destroy()
+assert(length(changed) == 5)
+assert(#provider:GetAnimationClipAsync(id):GetChildren() == 2)
+assert(provider:RegisterAnimationClip(clip()) == id)
 "#);
 }
 
@@ -116,4 +122,51 @@ fn turns_as_the_wire_rounds_them_keep_the_id() {
         assert_eq!(bytes(&sent), bytes(&got), "{sent:?}");
     }
     assert!(changed > 100_000);
+}
+
+/// Two clips that differ in one thing alone have different IDs, whichever
+/// thing it is.
+#[test]
+fn every_single_difference_gives_another_id() {
+    run(r#"
+local provider = game:GetService("AnimationClipProvider")
+local function clip()
+    local seq = Instance.new("KeyframeSequence")
+    for n = 0, 1 do
+        local key = Instance.new("Keyframe", seq)
+        key.Time = n
+        local pose = Instance.new("Pose", key)
+        pose.Name = "Root"
+        Instance.new("KeyframeMarker", key).Name = "Step"
+    end
+    return seq
+end
+local seen, count = {}, 0
+local function different(what, change)
+    local seq = clip()
+    local key = seq:GetChildren()[2]
+    change(seq, key, key:FindFirstChildOfClass("Pose"), key:FindFirstChildOfClass("KeyframeMarker"))
+    local id = provider:RegisterAnimationClip(seq)
+    assert(not seen[id], what .. " is the same as " .. tostring(seen[id]))
+    seen[id] = what
+    count += 1
+end
+different("nothing", function() end)
+different("loop", function(seq) seq.Loop = not seq.Loop end)
+different("priority", function(seq) seq.Priority = Enum.AnimationPriority.Movement end)
+different("clip name", function(seq) seq.Name = "Other" end)
+different("time", function(_, key) key.Time = 1.001 end)
+different("keyframe name", function(_, key) key.Name = "Hit" end)
+different("joint", function(_, _, pose) pose.Name = "Head" end)
+different("place", function(_, _, pose) pose.CFrame = CFrame.new(0, 0.001, 0) end)
+different("turn", function(_, _, pose) pose.CFrame = CFrame.Angles(0, 0.001, 0) end)
+different("weight", function(_, _, pose) pose.Weight = 0.5 end)
+different("easing style", function(_, _, pose) pose.EasingStyle = Enum.PoseEasingStyle.Cubic end)
+different("easing direction", function(_, _, pose) pose.EasingDirection = Enum.PoseEasingDirection.Out end)
+different("marker name", function(_, _, _, marker) marker.Name = "Land" end)
+different("marker value", function(_, _, _, marker) marker.Value = "left" end)
+different("no marker", function(_, _, _, marker) marker:Destroy() end)
+different("attribute", function(seq) seq:SetAttribute("GroundSpeed", 16) end)
+assert(count == 16)
+"#);
 }
