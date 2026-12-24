@@ -34,8 +34,19 @@ export const slowLinks = `if (self.WebGL2RenderingContext) {
 let ordinary;
 
 /** @param compare counts the pixels that differ between two pictures */
-export async function checkLinks({command, evaluate, beside, screenshot, compare}) {
-  await command('play', 'playing');
+export async function checkLinks({expect, evaluate, beside, screenshot, compare}) {
+  // Each program answers once per picture, and a busy machine may draw one a second.
+  await evaluate("window.sendCommand('play')");
+  for (let tries = 0; ; tries++) {
+    try {
+      await expect('playing');
+      break;
+    } catch (error) {
+      const seen = JSON.stringify(await beside('self.slowLinks ?? null'));
+      if (tries === 5) throw new Error('The game must begin. Programs: ' + seen, {cause: error});
+      console.log('Not playing yet. Programs:', seen);
+    }
+  }
   for (const until = Date.now() + 60_000; !await evaluate("window.output.some(([, text]) => text.includes('BUILT'))"); await pause(200)) {
     assert.ok(Date.now() < until, 'The place must build its scene: ' + JSON.stringify(await evaluate('window.output')));
   }

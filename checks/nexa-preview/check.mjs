@@ -364,7 +364,7 @@ async function verify(browser, host, origin, layout, size) {
       }));
       return a.reduce((count, pixel, i) => count + (pixel !== b[i]), 0);
     })()`);
-    return links.checkLinks({command, evaluate, beside: beside(player), screenshot, compare});
+    return links.checkLinks({expect, evaluate, beside: beside(player), screenshot, compare});
   }
   // Read the actual render target, including the single-sample GL fallback.
   // (The place is loaded before its first frame is drawn: a frame that would
@@ -622,11 +622,13 @@ async function verify(browser, host, origin, layout, size) {
           controls = await renderedControls(800);
         }
       }
-      if (occlusion) {
-        assert.deepEqual(controls, {left: true, right: true, pillar: visible, overlay: !visible});
-        continue;
+      const expected = occlusion ? {left: true, right: true, pillar: visible, overlay: !visible}
+        : {label: true, chat: visible, health: visible, tool: visible};
+      // A software renderer can show the key's effect many seconds later.
+      for (const deadline = Date.now() + 45000; !isDeepStrictEqual(controls, expected) && Date.now() < deadline;) {
+        controls = await renderedControls(300);
       }
-      assert.deepEqual(controls, {label: true, chat: visible, health: visible, tool: visible});
+      assert.deepEqual(controls, expected);
     }
     if (!occlusion) {
       // Ctrl+Shift+F7 (Performance Stats) draws the FPS pill in the top bar,
