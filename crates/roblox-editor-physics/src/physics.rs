@@ -3629,11 +3629,14 @@ impl Physics {
         let can_collide = ustr("CanCollide");
         let mut trees: Vec<Ref> = Vec::new();
         let mut collide: Vec<Ref> = Vec::new();
+        let paired_by = [ustr("Part0"), ustr("Part1"), ustr("Enabled")];
+        let mut paired: Vec<Ref> = Vec::new();
         let mut all = false;
         let mut changed: Vec<Ref> = Vec::new();
         if !client.visit_marks_for(doc::Reader::ClientPhysics, |m| match *m {
             doc::Mark::Prop(c, name) if name == cframe || name == size => changed.push(c),
             doc::Mark::Prop(c, name) if name == can_collide => collide.push(c),
+            doc::Mark::Prop(c, name) if paired_by.contains(&name) => paired.push(c),
             doc::Mark::Tree(c) => trees.push(c),
             _ => {}
         }) {
@@ -3652,6 +3655,7 @@ impl Physics {
             if all {
                 self.link.nocollide.clear();
             }
+            self.link_note_pairs(client, c2s, &trees, &paired, all);
             for c in collide {
                 if let Some(&s) = c2s.get(&c) {
                     self.link_note_collide(server, client, c, s);

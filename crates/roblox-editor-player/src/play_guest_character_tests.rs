@@ -815,3 +815,25 @@ fn a_new_bodys_velocity_reads_at_once_on_both_sides() {
         "#));
     });
 }
+
+/// A guest's own NoCollisionConstraint between its character and a wall of the server's.
+#[test]
+fn a_guests_no_collision_pair_lets_its_character_through() {
+    Pair::each(|p| {
+        p.on_server("local w = Instance.new('Part') w.Name, w.Anchored, w.Size, w.Position, w.Parent = 'Wall', true, Vector3.new(1, 20, 30), Vector3.new(100, 10, 0), workspace");
+        p.until_client("workspace:FindFirstChild('Wall')");
+        let walk = "root.CFrame = CFrame.new(88, root.Position.Y, 0) hum:MoveTo(Vector3.new(115, 0, 0))";
+        p.on_client(walk);
+        p.tick(150);
+        p.on_client("assert(root.Position.X < 100, 'the wall stops it, not at ' .. root.Position.X)");
+        p.on_client(&format!(
+            "for _, x in ch:GetDescendants() do if x:IsA('BasePart') then
+                local pair = Instance.new('NoCollisionConstraint')
+                pair.Part0, pair.Part1, pair.Parent = x, workspace.Wall, x
+            end end {walk}"
+        ));
+        p.tick(150);
+        p.on_client("assert(root.Position.X > 101, 'through the wall, not at ' .. root.Position.X)");
+        p.on_server("assert(ch.HumanoidRootPart.Position.X > 101, 'the server sees ' .. ch.HumanoidRootPart.Position.X)");
+    });
+}

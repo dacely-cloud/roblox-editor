@@ -3483,6 +3483,75 @@ mod script_moves_player_character_tests {
         assert_eq!(game.run_luau(Side::Server, "assert(workspace.Door.CanCollide)"), None);
     }
 
+    /// A NoCollisionConstraint a LocalScript makes between its character and a part, the
+    /// server's or the client's own: through it while the pair stands, and only the character.
+    #[test]
+    fn a_clients_no_collision_pair_lets_its_character_through() {
+        for side in [Side::Server, Side::Client] {
+            let (mut game, ctx) = playing();
+            tick(&mut game, &ctx, 30);
+            assert_eq!(
+                game.run_luau(Side::Server, r#"
+                    local plr = game:GetService("Players"):GetPlayers()[1]
+                    if not plr.Character then plr:LoadCharacter() end
+                "#),
+                None
+            );
+            tick(&mut game, &ctx, 120);
+            let wall = r#"
+                local root = game:GetService("Players"):GetPlayers()[1].Character.HumanoidRootPart
+                local wall = Instance.new("Part")
+                wall.Name = "Wall"
+                wall.Anchored = true
+                wall.Size = Vector3.new(1, 20, 30)
+                wall.CFrame = CFrame.new(root.Position + Vector3.new(12, 5, 0))
+                wall.Parent = workspace
+            "#;
+            assert_eq!(game.run_luau(side, wall), None);
+            tick(&mut game, &ctx, 10);
+            // From 12 studs before the wall towards 15 behind it.
+            let mut stands_behind = |game: &mut Game, set: &str| {
+                let walk = format!(
+                    r#"
+                    local ch, wall = game:GetService("Players").LocalPlayer.Character, workspace.Wall
+                    {set}
+                    local y = ch.HumanoidRootPart.Position.Y
+                    ch:PivotTo(CFrame.new(wall.Position.X - 12, y, wall.Position.Z))
+                    ch.Humanoid:MoveTo(Vector3.new(wall.Position.X + 15, y, wall.Position.Z))
+                "#
+                );
+                assert_eq!(game.run_luau(Side::Client, &walk), None);
+                tick(game, &ctx, 150);
+                game.run_luau(Side::Client, r#"
+                    assert(game:GetService("Players").LocalPlayer.Character.HumanoidRootPart.Position.X > workspace.Wall.Position.X + 1)
+                "#).is_none()
+            };
+            assert!(!stands_behind(&mut game, ""), "{side:?}'s wall stops it");
+            let pair = r#"
+                for _, p in ch:GetDescendants() do
+                    if p:IsA("BasePart") then
+                        local pair = Instance.new("NoCollisionConstraint")
+                        pair.Name, pair.Part0, pair.Part1, pair.Parent = "Mine", p, wall, p
+                    end
+                end
+            "#;
+            assert!(stands_behind(&mut game, pair), "through {side:?}'s wall with the pair");
+            let switch = |on: bool| format!("for _, c in ch:GetDescendants() do if c.Name == 'Mine' then c.Enabled = {on} end end");
+            assert!(!stands_behind(&mut game, &switch(false)), "{side:?}'s wall stops it with the pair off");
+            assert!(stands_behind(&mut game, &switch(true)), "through {side:?}'s wall with the pair on again");
+            let moved = r#"
+                local folder = Instance.new("Folder")
+                folder.Name, folder.Parent = "Pairs", workspace
+                for _, c in ch:GetDescendants() do if c.Name == "Mine" then c.Parent = folder end end
+            "#;
+            assert!(stands_behind(&mut game, moved), "through {side:?}'s wall with the pair in a folder");
+            assert!(
+                !stands_behind(&mut game, "workspace.Pairs:Destroy()"),
+                "{side:?}'s wall stops it once the pair is gone"
+            );
+        }
+    }
+
     #[test]
     fn swimming_enter_3d_move_surface_jump_and_exit() {
         let (mut game, ctx) = playing();
