@@ -9,6 +9,7 @@ import {createServer} from 'node:http';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {setTimeout as pause} from 'node:timers/promises';
+import {graphicsEnvironment, graphicsFlags, hardware} from '../browser.mjs';
 import {keepFrames, readFrame} from './webgpu-canvas.mjs';
 import {traceStart} from './start-trace.mjs';
 
@@ -26,7 +27,6 @@ const extension = /\.(rbx[lm]x?)$/i.exec(String(fixture))?.[1];
 assert.ok(extension, 'Expected a Roblox place or model fixture');
 const model = /^rbxm/i.test(extension);
 const gpu = process.env.PREVIEW_GPU;
-const hardware = gpu === 'hardware';
 // Chrome's own software adapter for WebGPU, on a computer without a GPU.
 const softwareWebGpu = gpu === 'webgpu';
 const lossBackend = process.env.PREVIEW_GPU_LOSS;
@@ -789,25 +789,12 @@ async function checkLayout(layout, size) {
       </script><iframe width="${size.width}" height="${size.height}" style="border:0" referrerpolicy="origin"
         sandbox="allow-same-origin allow-scripts allow-pointer-lock" src="${origin}/preview/index.html${desktop ? '#desktop' : lossBackend === 'webgpu' ? '?webgpu=1' : ''}"></iframe>`);
     });
-    // A forced vendor ICD can override --use-angle=swiftshader on Linux.
-    // Leave the hardware test and the calling process's environment intact.
-    const env = {...process.env};
-    // A forwarded X display can cause EGL_NOT_INITIALIZED before WebGL starts.
-    // The headless software tests need no connection to an existing desktop.
-    if (!hardware && process.platform === 'linux') delete env.DISPLAY;
-    const flags = lossBackend === 'webgl2' ? ['--disable-webgpu'] : [];
-    if (softwareWebGpu) flags.push('--enable-unsafe-webgpu', '--enable-features=Vulkan,WebGPU', '--use-webgpu-adapter=swiftshader');
+    const flags = graphicsFlags(softwareWebGpu || lossBackend === 'webgpu' || hardware && lossBackend !== 'webgl2');
     if (hearing) flags.push('--autoplay-policy=document-user-activation-required');
-    if (gpu === 'reject-software') {
-      delete env.VK_DRIVER_FILES;
-      delete env.VK_ICD_FILENAMES;
-      flags.push('--use-gl=angle', '--disable-features=Vulkan,WebGPU', '--disable-webgpu');
-    }
     browser = spawn(process.env.CHROME ?? 'google-chrome', [
       '--headless', '--disable-background-networking', ...flags,
-      ...(hardware ? ['--use-gl=angle', '--use-angle=vulkan'] : ['--enable-unsafe-swiftshader', '--use-angle=swiftshader']),
       '--remote-debugging-pipe', '--user-data-dir=' + profile, 'about:blank'
-    ], {env, stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe']});
+    ], {env: graphicsEnvironment(), stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe']});
     // However long a slow machine takes over a check, its browser answers. Every wait in a
     // check has its own limit; this one is for a browser that fell silent.
     watchdog = setTimeout(() => {

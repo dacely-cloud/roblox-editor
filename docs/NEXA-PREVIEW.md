@@ -79,6 +79,12 @@ PREVIEW_GPU=hardware PREVIEW_GPU_LOSS=webgl2 node checks/nexa-preview/check.mjs
 PREVIEW_GPU=hardware PREVIEW_GPU_LOSS=webgpu node checks/nexa-preview/check.mjs
 ```
 
+Every browser check starts Chrome through `checks/browser.mjs`: it draws with SwiftShader,
+WebGL2 and WebGPU alike, and never opens a graphics card. Only `PREVIEW_GPU=hardware`
+draws on the real one. Chrome's flags alone are not enough: with WebGPU it loads every
+installed Vulkan driver to list the adapters, and the driver opens the cards.
+`VK_LOADER_DRIVERS_SELECT` leaves them out.
+
 Before every push that touches `web/preview`, `web/audio.js` or the player, open a
 packed player: a page that parses and passes its tests can still fail to load.
 
