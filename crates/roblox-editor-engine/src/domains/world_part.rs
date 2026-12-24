@@ -168,6 +168,34 @@ fn world_root_of(d: &Document, r: Ref) -> Option<Ref> {
     None
 }
 
+/// The motion of an assembly that physics simulates.
+struct LiveMotion {
+    /// Velocity of the centre of mass.
+    linear: Vec3,
+    angular: Vec3,
+    /// Centre of mass; None while the assembly does not turn.
+    com: Option<Vec3>,
+}
+
+/// How the assembly of `root` moves, once physics has stepped this document. A body it says
+/// nothing about is at rest: the document only holds what a script last wrote, which a body
+/// that has slowed down, fallen or gone to sleep since then no longer has. None where no
+/// physics runs (Edit, a WorldModel, before the first step) and for an anchored root, which
+/// keeps what was written.
+fn live_motion(w: &World, root: Ref) -> Option<LiveMotion> {
+    let d = w.d();
+    let spin = roblox_editor_physics::physics::live::with_stats(d.id, |s| s.spin.get(&root).copied())?;
+    if anchored(d, root) || world_root_of(d, root) != d.workspace() {
+        return None;
+    }
+    let turning = spin.filter(|(w, _)| *w != Vec3::ZERO);
+    Some(LiveMotion {
+        linear: w.velocities.get(&root).copied().unwrap_or(Vec3::ZERO),
+        angular: turning.map_or(Vec3::ZERO, |x| x.0),
+        com: turning.map(|x| x.1),
+    })
+}
+
 /// WorldRoot that a joint/constraint belongs to: its enclosing WorldRoot, or
 /// `Workspace` when a JointInstance is parented inside `JointsService`.
 fn joint_world_root(d: &Document, r: Ref) -> Option<Ref> {
@@ -2342,6 +2370,9 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
                 let d = w.d();
                 let in_world = world_root_of(d, this).is_some();
                 let root = if in_world { with_graph(d, |g| g.root(d, this)) } else { this };
+                if let Some(m) = live_motion(&w, root) {
+                    return one(vec3(lua, m.linear + m.com.map_or(Vec3::ZERO, |com| m.angular.cross(p - com)))?);
+                }
                 let v = w
                     .velocities
                     .get(&root)
@@ -2625,6 +2656,9 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
                 let d = w.d();
                 let in_world = world_root_of(d, r).is_some();
                 let root = if in_world { with_graph(d, |g| g.root(d, r)) } else { r };
+                if let Some(m) = live_motion(&w, root) {
+                    return Ok(Some(vec3(lua, m.linear)?));
+                }
                 // If physics updated `w.velocities` past the DOM snapshot, read that live velocity.
                 let dom_com = v3p(d, root, "AssemblyLinearVelocity");
                 let live_v = w.velocities.get(&root).copied();
@@ -2662,6 +2696,10 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
                 let d = w.d();
                 let in_world = world_root_of(d, r).is_some();
                 let root = if in_world { with_graph(d, |g| g.root(d, r)) } else { r };
+                if let Some(m) = live_motion(&w, root) {
+                    let pos = xf(d, r, "CFrame").map_or(Vec3::ZERO, |x| x.pos);
+                    return Ok(Some(vec3(lua, m.linear + m.com.map_or(Vec3::ZERO, |com| m.angular.cross(pos - com)))?));
+                }
                 let live_spin = roblox_editor_physics::physics::live::with_stats(d.id, |s| {
                     s.spin.get(&root).or_else(|| s.spin.get(&r)).copied()
                 })
@@ -2712,6 +2750,9 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
                 } else {
                     r
                 };
+                if let Some(m) = live_motion(&w, root) {
+                    return Ok(Some(vec3(lua, m.angular)?));
+                }
                 let s = roblox_editor_physics::physics::live::with_stats(d.id, |st| {
                     st.spin.get(&root).or_else(|| st.spin.get(&r)).map(|x| x.0)
                 })

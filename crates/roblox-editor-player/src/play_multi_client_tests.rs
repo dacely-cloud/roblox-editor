@@ -2597,3 +2597,38 @@ fn a_clients_sound_reaches_the_others_only_without_filtering() {
     assert_eq!(playing(&mut game), "true true true");
     game.stop_play(&mut ());
 }
+
+/// Scripts read how a body moves, not what one of them once wrote: a body that has come to
+/// rest and sleeps reads 0 on both sides. An anchored part keeps what was written (a conveyor).
+#[test]
+fn a_sleeping_body_reads_as_still_whatever_was_written_to_it() {
+    let mut game = Game::new(None);
+    game.fixed_dt = Some(1.0 / 60.0);
+    game.start_play_multi_joined(1);
+    tick(&mut game, 12);
+    assert_eq!(game.run_luau(Side::Server, r#"
+        local function part(name, size, at, anchored)
+            local p = Instance.new("Part")
+            p.Name, p.Size, p.Position, p.Anchored, p.Parent = name, size, at, anchored, workspace
+            return p
+        end
+        part("Ground", Vector3.new(40, 1, 40), Vector3.new(60, 0, 0), true)
+        part("Belt", Vector3.new(4, 1, 4), Vector3.new(60, 0, 60), true).AssemblyLinearVelocity = Vector3.new(7, 0, 0)
+        part("Rests", Vector3.new(4, 2, 4), Vector3.new(60, 1.5, 0), false)
+    "#), None);
+    tick(&mut game, 30);
+    assert_eq!(game.run_luau(Side::Server, r#"
+        local rests = workspace.Rests
+        rests.AssemblyLinearVelocity = Vector3.new(0, 3, 0)
+        assert(rests.AssemblyLinearVelocity.Y == 3, "written")
+        rests.AssemblyAngularVelocity = Vector3.new(0, 0.5, 0)
+    "#), None);
+    tick(&mut game, 360);
+    let read = "table.concat({tostring(workspace.Rests.AssemblyLinearVelocity), tostring(workspace.Rests.Velocity), \
+        tostring(workspace.Rests.AssemblyAngularVelocity), tostring(workspace.Rests.RotVelocity), \
+        tostring(workspace.Rests:GetVelocityAtPosition(workspace.Rests.Position)), tostring(workspace.Belt.AssemblyLinearVelocity.X)}, ' | ')";
+    let still = "0, 0, 0 | 0, 0, 0 | 0, 0, 0 | 0, 0, 0 | 0, 0, 0 | 7";
+    assert_eq!(eval_server(&mut game, read), still);
+    assert_eq!(eval_client(&mut game, 0, read), still);
+    game.stop_play(&mut ());
+}
