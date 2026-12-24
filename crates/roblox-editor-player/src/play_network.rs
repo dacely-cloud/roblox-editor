@@ -670,6 +670,8 @@ impl Guest {
         w.realtime = game.fixed_dt.is_none();
         w.groups = roblox_editor_core::collision_groups::shared_from_place(&mirror);
         w.authority = authority;
+        // The host sends each script only once this player has joined there.
+        w.client_joined = true;
         w.guest_touch_interest = Some(Vec::new());
         if !authority.server {
             w.guest_writes = Some(Default::default());

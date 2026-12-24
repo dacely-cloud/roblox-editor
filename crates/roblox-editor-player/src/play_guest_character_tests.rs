@@ -1,7 +1,8 @@
 //! A player's process steps its own character: a host and a guest over the
 //! QUIC link, and over the in-process one.
 use super::*;
-use crate::play::network::Network;
+use crate::play::network::{Accept, Network};
+use crate::play_link::Listener;
 use std::time::{Duration, Instant};
 
 struct Pair {
@@ -131,6 +132,80 @@ fn a_guest_that_has_loaded_is_connected() {
         p.on_server("assert(plr.Presence == Enum.PlayerPresence.Connected, tostring(plr.Presence))");
         p.on_client("assert(plr.Presence == Enum.PlayerPresence.Connected, tostring(plr.Presence))");
     });
+}
+
+/// A Script with RunContext Client runs once on a networked client, wherever
+/// it lies and whether it was there at the join, comes with the character or
+/// later, and again for a client that leaves and joins anew. A disabled one
+/// does not, nor do the server's Scripts, and the host runs none for it.
+/// LocalScripts run beside them as before.
+#[test]
+fn a_guest_runs_each_client_context_script_once() {
+    let new = || {
+        let mut game = Game::new(None);
+        game.fixed_dt = Some(1.0 / 60.0);
+        game
+    };
+    let listener = Listener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let (addr, invite) = (listener.addr(), listener.invite());
+    let host = Network::Host(Accept::Quic(listener), Vec::new());
+    let guest = Network::connect(addr, &invite).unwrap();
+    let mut p = Pair { host, guest, server: new(), client: new(), ctx: egui::Context::default() };
+    let root = p.server.doc.dom.root_ref();
+    let script = |class: &str, name: &str| {
+        InstanceBuilder::new(class).with_name(name).with_property(
+            "Source",
+            "_G.starts = _G.starts or {} _G.starts[script] = (_G.starts[script] or 0) + 1".to_string(),
+        )
+    };
+    let client = |name: &str| script("Script", name).with_property("RunContext", rbx_dom_weak::types::Enum::from_u32(2));
+    for (service, folder) in [
+        ("ReplicatedStorage", None),
+        ("ReplicatedFirst", None),
+        ("Workspace", None),
+        ("StarterPlayer", Some("StarterCharacterScripts")),
+    ] {
+        let service = p.server.doc.find_child(root, service).unwrap();
+        let at = folder.map_or(service, |f| p.server.doc.find_child(service, f).unwrap());
+        p.server.doc.dom.insert(at, client("Client"));
+        p.server.doc.dom.insert(at, client("Off").with_property("Disabled", true));
+        p.server.doc.dom.insert(at, script("LocalScript", "Local"));
+        p.server.doc.dom.insert(at, script("Script", "Legacy"));
+        p.server.doc.dom.insert(at, script("Script", "Server").with_property("RunContext", rbx_dom_weak::types::Enum::from_u32(1)));
+    }
+    p.server.start_play_multi(0, &mut (), false, None);
+    for turn in ["Late", "Later"] {
+        p.until("the guest's character", |p| {
+            p.client.play.as_ref().is_some_and(|s| s.guest.as_ref().is_some_and(|g| g.owns()))
+        });
+        p.on_server(&format!(
+            "local late = game.ReplicatedStorage.Client:Clone() late.Name = '{turn}' late.Parent = workspace"
+        ));
+        p.tick(30);
+        // The same script comes once more, from another place.
+        p.on_server(&format!("workspace.{turn}.Parent = game.ReplicatedStorage"));
+        p.tick(10);
+        p.on_server(&format!("game.ReplicatedStorage.{turn}.Parent = workspace"));
+        p.tick(10);
+        p.on_client(&format!(
+            "local starts = _G.starts or {{}}
+            local function ran(script, times) assert((starts[script] or 0) == times, script:GetFullName() .. ' ' .. tostring(starts[script])) end
+            for _, at in {{game.ReplicatedStorage, game.ReplicatedFirst, workspace, ch}} do
+                ran(at.Client, 1)
+                ran(at.Off, 0)
+                ran(at.Legacy, 0)
+                ran(at.Server, 0)
+                ran(at.Local, if at == ch or at == game.ReplicatedFirst then 1 else 0)
+            end
+            ran(workspace.{turn}, 1)"
+        ));
+        p.on_server(
+            "for script in _G.starts do assert(script.Name == 'Legacy' or script.Name == 'Server', script:GetFullName()) end",
+        );
+        assert_eq!(p.server.run_luau_client(0, "assert(not _G.starts, 'the host ran it for the guest')"), None);
+        p.guest = Network::connect(addr, &invite).unwrap();
+        p.client = new();
+    }
 }
 
 /// The guest looks where its own camera does; the host streams that to it.
