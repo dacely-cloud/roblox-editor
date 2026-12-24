@@ -977,10 +977,23 @@ unsafe fn fast_index(l: *mut mlua::ffi::lua_State, atom: std::ffi::c_int) -> std
             }
         };
         let check_routes = domains::route_check_on();
-        // (a read that keeps a part's motion in its body takes the full
-        // path: world_part.rs keep_motion)
+        // (a read that keeps a part's motion in its body: world_part.rs
+        // keep_motion. A protected instance, and a read in an Actor's
+        // parallel phase, are checked first: the full path, index_entry)
         if matches!(key, "CFrame" | "Position" | "Orientation" | "Rotation") && domains::world::part::bodies_kept() {
-            return -1;
+            if class.is_empty() || super::actor_vm::parallel(Lua::get_or_init_from_ptr(l)) {
+                return -1;
+            }
+            if Lua::rs_fast_app_mut::<SLOT_WORLD, World, _>(l, |w| {
+                let alive = w.d().dom.get_by_ref(r).is_some();
+                if alive {
+                    domains::world::part::keep_motion(w, r);
+                }
+                alive
+            }) != Some(true)
+            {
+                return -1;
+            }
         }
         if key == "ClassName"
             && !class.is_empty()
@@ -2730,6 +2743,45 @@ mod fast_traversal_tests {
             })
             .unwrap_or_else(|e| panic!("{class}: {e}"));
         }
+        rt.leave();
+    }
+
+    /// A read of where a part is keeps its assembly's motion in it, so that it
+    /// moves on when it comes off (world_part.rs keep_motion); without a read
+    /// it does not.
+    #[test]
+    fn a_pose_read_keeps_the_motion_of_a_part_that_comes_off() {
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(Document::new_place(), RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.lua
+            .load(
+                r#"
+                local moving = Vector3.new(1, 0, -4)
+                for i, key in { "CFrame", "Position", "Orientation", "Rotation", "none" } do
+                    local root = Instance.new("Part")
+                    root.Size = Vector3.one * 8
+                    root.Position = Vector3.new(i * 40, 50, 0)
+                    local limb = Instance.new("Part")
+                    limb.Size = Vector3.one
+                    limb.Position = root.Position + Vector3.new(0, 4.5, 0)
+                    local weld = Instance.new("WeldConstraint")
+                    weld.Part0, weld.Part1, weld.Parent = root, limb, root
+                    root.Parent, limb.Parent = workspace, workspace
+                    root.AssemblyLinearVelocity = moving
+                    assert(limb.AssemblyRootPart == root)
+                    if key ~= "none" then
+                        local read = limb[key]
+                        assert(key ~= "Position" or read == Vector3.new(i * 40, 54.5, 0))
+                    end
+                    weld:Destroy()
+                    local expected = if key == "none" then Vector3.zero else moving
+                    assert(limb.AssemblyLinearVelocity == expected, key .. ": " .. tostring(limb.AssemblyLinearVelocity))
+                end
+                "#,
+            )
+            .exec()
+            .unwrap();
         rt.leave();
     }
 

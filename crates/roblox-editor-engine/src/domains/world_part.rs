@@ -4001,11 +4001,11 @@ pub(crate) fn keep_motion(w: &mut World, r: Ref) {
             let b = b.borrow();
             with_graph(d, |g| {
                 let members = &g.groups[*g.group.get(&r)?];
-                if members.len() < 2 || !members.iter().any(|m| b.contains(m)) {
+                if members.len() < 2 {
                     return None;
                 }
                 let root = g.root(d, r);
-                if root == r {
+                if root == r || !members.iter().any(|m| b.contains(m)) {
                     return None;
                 }
                 let mut prev: HashMap<Ref, Ref> = HashMap::from_iter([(root, root)]);
