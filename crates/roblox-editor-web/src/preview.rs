@@ -26,7 +26,7 @@ pub fn initialize() {
 /// `decodeWorkers`). They load this same module and never start a player.
 #[wasm_bindgen]
 pub fn decode_asset(kind: u32, bytes: &[u8], args: u32) -> Result<Vec<u8>, JsValue> {
-    roblox_editor_core::offload::work(kind, bytes, args).map_err(|error| JsValue::from_str(&error))
+    roblox_editor_render::offloaded(kind, bytes, args).map_err(|error| JsValue::from_str(&error))
 }
 
 /// What the page wants to hear from the player. Each is a function on the

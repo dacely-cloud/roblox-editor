@@ -5,6 +5,8 @@
 //! Only the top mip level / first array slice of a DDS is decoded. All reads
 //! are bounds-checked; malformed input yields `Err(String)`, never a panic.
 
+use crate::asset_work::{finish, Pace};
+
 /// A decoded image: RGBA8 pixels, row-major, top row first.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rgba {
@@ -605,7 +607,7 @@ mod tests {
             }
             let average = |t: [[u8; 4]; 4]| std::array::from_fn(|c| ((t.iter().map(|t| u16::from(t[c])).sum::<u16>() + 2) / 4) as u8);
             assert_eq!(data_mip_chain(w as u32, h as u32, &rgba), want);
-            assert_eq!(halved_chain(w as u32, h as u32, &rgba, 7, average), want);
+            assert_eq!(finish(halved_chain(w as u32, h as u32, &rgba, 7, average, &Pace::unbroken())), want);
         }
     }
 
@@ -1086,17 +1088,32 @@ pub fn mip_chain_for(img: &Rgba) -> Option<Vec<u8>> {
 /// An RGBA8 data image (normal / roughness / metalness: no sRGB) followed
 /// by its mip levels, 2×2 texels averaged as stored.
 pub fn data_mip_chain(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
-    halved_chain(w, h, rgba, frame_threads(), |texels| {
+    finish(data_mip_chain_paced(w, h, rgba, &Pace::unbroken()))
+}
+
+/// [`data_mip_chain`] for a thread that has more to do.
+pub async fn data_mip_chain_paced(w: u32, h: u32, rgba: &[u8], pace: &Pace) -> Vec<u8> {
+    let average = |texels: [[u8; 4]; 4]| {
         std::array::from_fn(|c| {
             let sum: u16 = texels.iter().map(|t| u16::from(t[c])).sum();
             ((sum + 2) / 4) as u8
         })
-    })
+    };
+    halved_chain(w, h, rgba, frame_threads(), average, pace).await
 }
 
 /// `rgba` followed by its mip levels, each texel made by `average` from the
 /// 2×2 it covers in the level above (the last row and column repeat).
-fn halved_chain(w: u32, h: u32, rgba: &[u8], threads: usize, average: impl Fn([[u8; 4]; 4]) -> [u8; 4] + Sync) -> Vec<u8> {
+async fn halved_chain(
+    w: u32,
+    h: u32,
+    rgba: &[u8],
+    threads: usize,
+    average: impl Fn([[u8; 4]; 4]) -> [u8; 4] + Sync,
+    pace: &Pace,
+) -> Vec<u8> {
+    // Rows made before the work may give way.
+    const ROWS: usize = 8;
     let (mut cw, mut ch) = (w as usize, h as usize);
     // (exactly the chain's size: growing a Vec of level 0 by doubling held
     // half as much again as the chain needs)
@@ -1129,7 +1146,10 @@ fn halved_chain(w: u32, h: u32, rgba: &[u8], threads: usize, average: impl Fn([[
             }
         };
         if band >= nh {
-            fill(0, next);
+            for (i, rows) in next.chunks_mut(ROWS * nw * 4).enumerate() {
+                fill(i * ROWS, rows);
+                pace.breathe().await;
+            }
         } else {
             std::thread::scope(|scope| {
                 for (i, rows) in next.chunks_mut(band * nw * 4).enumerate() {
@@ -1268,6 +1288,11 @@ pub fn ready_mips(rgba: &[u8]) -> Option<Vec<u8>> {
 /// An RGBA8 sRGB image followed by its mip levels, 2×2 texels averaged in
 /// linear light (see `add_texture`).
 pub fn mip_chain(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
+    finish(mip_chain_paced(w, h, rgba, &Pace::unbroken()))
+}
+
+/// [`mip_chain`] for a thread that has more to do.
+pub async fn mip_chain_paced(w: u32, h: u32, rgba: &[u8], pace: &Pace) -> Vec<u8> {
     use std::sync::OnceLock;
     static TO_LIN: OnceLock<[f32; 256]> = OnceLock::new();
     let to_lin = TO_LIN.get_or_init(|| std::array::from_fn(|i| (i as f32 / 255.0).powf(2.2)));
@@ -1277,7 +1302,7 @@ pub fn mip_chain(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
     static TH: OnceLock<[f32; 255]> = OnceLock::new();
     let th = TH.get_or_init(|| std::array::from_fn(|i| ((i as f32 + 0.5) / 255.0).powf(2.2)));
     let to_srgb = |v: f32| th.partition_point(|&t| t <= v) as u8;
-    halved_chain(w, h, rgba, frame_threads(), |texels| {
+    let average = |texels: [[u8; 4]; 4]| {
         let mut acc = [0f32; 4];
         for t in texels {
             for c in 0..3 {
@@ -1286,5 +1311,6 @@ pub fn mip_chain(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
             acc[3] += t[3] as f32;
         }
         [to_srgb(acc[0] * 0.25), to_srgb(acc[1] * 0.25), to_srgb(acc[2] * 0.25), (acc[3] * 0.25 + 0.5) as u8]
-    })
+    };
+    halved_chain(w, h, rgba, frame_threads(), average, pace).await
 }

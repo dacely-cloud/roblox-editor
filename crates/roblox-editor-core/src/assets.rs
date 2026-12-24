@@ -4964,7 +4964,41 @@ pub struct Composite {
 impl Composite {
     /// A plain composite image, its mip chain made here (on the worker).
     pub fn new(image: Rgba) -> Self {
-        Composite { mips: texture::mip_chain_for(&image), image, mask: None, packed: None }
+        // (a browser's decode workers make it: `with_chains`)
+        let mips = if cfg!(target_arch = "wasm32") { None } else { texture::mip_chain_for(&image) };
+        Composite { mips, image, mask: None, packed: None }
+    }
+
+    /// A packed normal / roughness / metalness map for `packed`, given without
+    /// its mips (made like [`Composite::new`]'s).
+    pub fn packed_chain(w: u32, h: u32, top: Vec<u8>) -> Vec<u8> {
+        if cfg!(target_arch = "wasm32") { top } else { texture::data_mip_chain(w, h, &top) }
+    }
+
+    /// Makes the mip chains still missing: those of maps of just their own size.
+    #[cfg(target_arch = "wasm32")]
+    async fn with_chains(mut self) -> Self {
+        let alone = |w: u32, h: u32, pixels: &[u8]| pixels.len() as u64 == u64::from(w.max(1)) * u64::from(h.max(1)) * 4;
+        let (w, h) = (self.image.width.max(1), self.image.height.max(1));
+        if self.mips.is_none() && alone(w, h, &self.image.pixels) {
+            self.mips = Some(crate::offload::chain(w, h, &self.image.pixels, false).await);
+        }
+        if let Some((w, h, map)) = &mut self.packed {
+            if alone(*w, *h, map) {
+                *map = crate::offload::chain(*w, *h, map, true).await;
+            }
+        }
+        self
+    }
+
+    /// [`Composite::with_chains`] for one that is uploaded at once.
+    fn with_chains_now(mut self) -> Self {
+        if let Some((w, h, map)) = &mut self.packed {
+            if map.len() as u64 == u64::from(*w) * u64::from(*h) * 4 {
+                *map = texture::data_mip_chain(*w, *h, map);
+            }
+        }
+        self
     }
 }
 
@@ -5549,7 +5583,7 @@ impl TextureCache {
                     reuse = Some(*i);
                 }
             }
-            let Some(c) = build() else { return Composed::Failed };
+            let Some(c) = build().map(Composite::with_chains_now) else { return Composed::Failed };
             let i = self.upload_composite(c, reuse, upload);
             match stripped {
                 Some(base) => {
@@ -5584,7 +5618,15 @@ impl TextureCache {
             None => {
                 if !self.composing.running(key) {
                     self.composite_inputs.insert(key.to_string(), inputs.iter().filter_map(|id| asset_ref(id)).collect());
+                    #[cfg(not(target_arch = "wasm32"))]
                     self.composing.start(key, build);
+                    #[cfg(target_arch = "wasm32")]
+                    self.composing.start_then(key, build, |made| async move {
+                        match made {
+                            Some(c) => Some(c.with_chains().await),
+                            None => None,
+                        }
+                    });
                 }
                 Composed::Pending(stale)
             }

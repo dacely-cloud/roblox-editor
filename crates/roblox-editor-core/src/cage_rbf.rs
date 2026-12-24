@@ -17,8 +17,10 @@
 //! `Rbf::new` solves once for a reference cage and the mesh it moves;
 //! `deform` then takes any displaced cage.
 
+use crate::asset_work::{finish, Pace};
 use glam::Vec3;
 use std::collections::HashMap;
+use std::ops::Range;
 
 /// How many nearest cage points each mesh vertex adds to the centres.
 pub const NEAREST: usize = 6;
@@ -76,6 +78,13 @@ fn nearest(points: &[(Vec3, usize)], p: Vec3, k: usize, best: &mut Vec<(f32, usi
 /// of 2000 centres is a 32 MB matrix).
 const PANEL: usize = 32;
 
+/// Rows worked on before work that shares its thread may give way (a quarter
+/// of a millisecond with 2000 centres).
+const ROWS: usize = 8;
+
+/// Mesh vertices worked on before it may give way.
+const POINTS: usize = 32;
+
 /// Solves A x = b in place by LU with partial pivoting (f64, dense).
 ///
 /// Blocked: a panel of columns is eliminated within itself first, keeping
@@ -85,7 +94,7 @@ const PANEL: usize = 32;
 /// elimination, so the answer is the same to the bit (test
 /// `solve_matches_the_plain_elimination_to_the_bit`); the rows are slices,
 /// so the updates compile to vector code without bound checks.
-fn solve(a: &mut [f64], n: usize, rhs: &mut [f64], m: usize) -> bool {
+async fn solve(a: &mut [f64], n: usize, rhs: &mut [f64], m: usize, pace: &Pace) -> bool {
     // f[r * PANEL + j]: row r's multiplier for the panel's column j (0: none).
     let mut f = vec![0f64; n * PANEL];
     let mut c0 = 0;
@@ -93,6 +102,7 @@ fn solve(a: &mut [f64], n: usize, rhs: &mut [f64], m: usize) -> bool {
         let c1 = (c0 + PANEL).min(n);
         f.fill(0.0);
         for c in c0..c1 {
+            pace.breathe().await;
             let mut piv = c;
             let mut best = a[c * n + c].abs();
             for r in c + 1..n {
@@ -133,29 +143,19 @@ fn solve(a: &mut [f64], n: usize, rhs: &mut [f64], m: usize) -> bool {
                 }
             }
         }
-        // The panel's updates right of it, rows in order (a pivot row is
-        // final before the rows below read it).
-        for r in c0 + 1..n {
-            let (top, rest) = a.split_at_mut(r * n);
-            let row = &mut rest[c1..n];
-            let (rtop, rrest) = rhs.split_at_mut(r * m);
-            let rrow = &mut rrest[..m];
-            for c in c0..c1.min(r) {
-                let fr = f[r * PANEL + c - c0];
-                if fr == 0.0 {
-                    continue;
-                }
-                for (x, y) in row.iter_mut().zip(&top[c * n + c1..(c + 1) * n]) {
-                    *x -= fr * *y;
-                }
-                for (x, y) in rrow.iter_mut().zip(&rtop[c * m..(c + 1) * m]) {
-                    *x -= fr * *y;
-                }
-            }
+        let mut row = c0 + 1;
+        while row < n {
+            let end = (row + ROWS).min(n);
+            update_rows(a, n, rhs, m, &f, c0..c1, row..end);
+            row = end;
+            pace.breathe().await;
         }
         c0 = c1;
     }
     for c in (0..n).rev() {
+        if c % ROWS == 0 {
+            pace.breathe().await;
+        }
         let d = a[c * n + c];
         for k in 0..m {
             let mut s = rhs[c * m + k];
@@ -166,6 +166,49 @@ fn solve(a: &mut [f64], n: usize, rhs: &mut [f64], m: usize) -> bool {
         }
     }
     true
+}
+
+/// Applies the eliminated columns `panel` to `rows`, right of the panel, in
+/// order (a pivot row is final before the rows below read it).
+fn update_rows(a: &mut [f64], n: usize, rhs: &mut [f64], m: usize, f: &[f64], panel: Range<usize>, rows: Range<usize>) {
+    let (c0, c1) = (panel.start, panel.end);
+    for r in rows {
+        let (top, rest) = a.split_at_mut(r * n);
+        let row = &mut rest[c1..n];
+        let (rtop, rrest) = rhs.split_at_mut(r * m);
+        let rrow = &mut rrest[..m];
+        let end = c1.min(r);
+        let mut c = c0;
+        while c < end {
+            // Four columns in one pass over the row: the same subtractions in
+            // the same order, with a quarter of the loads and stores.
+            if let Some(&[f0, f1, f2, f3]) = f[r * PANEL + c - c0..r * PANEL + end - c0].first_chunk::<4>() {
+                if f0 != 0.0 && f1 != 0.0 && f2 != 0.0 && f3 != 0.0 {
+                    let pivot = |k: usize| top[(c + k) * n + c1..].iter();
+                    let pivots = pivot(0).zip(pivot(1)).zip(pivot(2).zip(pivot(3)));
+                    for (x, ((y0, y1), (y2, y3))) in row.iter_mut().zip(pivots) {
+                        *x = *x - f0 * *y0 - f1 * *y1 - f2 * *y2 - f3 * *y3;
+                    }
+                    let pivot = |k: usize| &rtop[(c + k) * m..(c + k + 1) * m];
+                    for (i, x) in rrow.iter_mut().enumerate() {
+                        *x = *x - f0 * pivot(0)[i] - f1 * pivot(1)[i] - f2 * pivot(2)[i] - f3 * pivot(3)[i];
+                    }
+                    c += 4;
+                    continue;
+                }
+            }
+            let fr = f[r * PANEL + c - c0];
+            if fr != 0.0 {
+                for (x, y) in row.iter_mut().zip(&top[c * n + c1..(c + 1) * n]) {
+                    *x -= fr * *y;
+                }
+                for (x, y) in rrow.iter_mut().zip(&rtop[c * m..(c + 1) * m]) {
+                    *x -= fr * *y;
+                }
+            }
+            c += 1;
+        }
+    }
 }
 
 impl Rbf {
@@ -213,7 +256,7 @@ impl Rbf {
                 rhs[(n + k) * m + x] = v;
             }
         }
-        if !solve(&mut a, dim, &mut rhs, m) {
+        if !finish(solve(&mut a, dim, &mut rhs, m, &Pace::unbroken())) {
             return None;
         }
         let weights = (0..m).map(|x| (0..n).map(|j| rhs[j * m + x] as f32).collect()).collect();
@@ -257,13 +300,21 @@ pub fn fit_points(rest: &[Vec3], goal: &[Vec3], points: &[Vec3]) -> Option<Vec<V
 /// vertices) while `points` may be anywhere (WrapDeformer's
 /// GetDeformedCFrameAsync evaluates the part mesh's field at one point).
 pub fn fit_points_near(rest: &[Vec3], goal: &[Vec3], mesh: &[Vec3], points: &[Vec3]) -> Option<Vec<Vec3>> {
+    finish(fit_points_paced(rest, goal, mesh, points, &Pace::unbroken()))
+}
+
+/// [`fit_points_near`] for a thread that has more to do.
+pub async fn fit_points_paced(rest: &[Vec3], goal: &[Vec3], mesh: &[Vec3], points: &[Vec3], pace: &Pace) -> Option<Vec<Vec3>> {
     let welded = weld(rest);
     if welded.len() < 4 || goal.len() < rest.len() {
         return None;
     }
     let mut used = vec![false; welded.len()];
     let mut best = Vec::with_capacity(NEAREST + 1);
-    for p in mesh {
+    for (k, p) in mesh.iter().enumerate() {
+        if k % POINTS == 0 {
+            pace.breathe().await;
+        }
         nearest(&welded, *p, NEAREST, &mut best);
         for (_, i) in &best {
             used[*i] = true;
@@ -277,6 +328,9 @@ pub fn fit_points_near(rest: &[Vec3], goal: &[Vec3], mesh: &[Vec3], points: &[Ve
     let mut a = vec![0f64; dim * dim];
     let mut rhs = vec![0f64; dim * 3];
     for i in 0..n {
+        if i % ROWS == 0 {
+            pace.breathe().await;
+        }
         for j in 0..n {
             a[i * dim + j] = c[i].distance(c[j]) as f64;
         }
@@ -288,22 +342,22 @@ pub fn fit_points_near(rest: &[Vec3], goal: &[Vec3], mesh: &[Vec3], points: &[Ve
         rhs[i * 3 + 1] = d[i].y as f64;
         rhs[i * 3 + 2] = d[i].z as f64;
     }
-    if !solve(&mut a, dim, &mut rhs, 3) {
+    if !solve(&mut a, dim, &mut rhs, 3, pace).await {
         return None;
     }
     let co = |k: usize| glam::DVec3::new(rhs[k * 3], rhs[k * 3 + 1], rhs[k * 3 + 2]);
-    Some(
-        points
-            .iter()
-            .map(|p| {
-                let mut s = co(n) + co(n + 1) * p.x as f64 + co(n + 2) * p.y as f64 + co(n + 3) * p.z as f64;
-                for j in 0..n {
-                    s += co(j) * p.distance(c[j]) as f64;
-                }
-                *p + s.as_vec3()
-            })
-            .collect(),
-    )
+    let mut out = Vec::with_capacity(points.len());
+    for some in points.chunks(POINTS) {
+        out.extend(some.iter().map(|p| {
+            let mut s = co(n) + co(n + 1) * p.x as f64 + co(n + 2) * p.y as f64 + co(n + 3) * p.z as f64;
+            for j in 0..n {
+                s += co(j) * p.distance(c[j]) as f64;
+            }
+            *p + s.as_vec3()
+        }));
+        pace.breathe().await;
+    }
+    Some(out)
 }
 
 #[cfg(test)]
@@ -446,7 +500,11 @@ mod tests {
             }
         }
         let (mut a2, mut rhs2) = (a.clone(), rhs.clone());
-        assert!(solve(&mut a, dim, &mut rhs, 3));
+        let (mut a3, mut rhs3) = (a.clone(), rhs.clone());
+        assert!(finish(solve(&mut a, dim, &mut rhs, 3, &Pace::unbroken())));
+        // (giving way wherever it can)
+        assert!(finish(solve(&mut a3, dim, &mut rhs3, 3, &Pace::in_slices(std::time::Duration::ZERO))));
+        assert!(rhs3 == rhs && a3 == a);
         assert!(solve_plain(&mut a2, dim, &mut rhs2, 3));
         assert!(rhs.iter().zip(&rhs2).all(|(x, y)| x.to_bits() == y.to_bits()));
         assert!(a.iter().zip(&a2).all(|(x, y)| x.to_bits() == y.to_bits()));

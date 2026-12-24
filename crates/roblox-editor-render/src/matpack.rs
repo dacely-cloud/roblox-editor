@@ -30,6 +30,9 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
+use roblox_editor_core::asset_work::{finish, Pace};
+use roblox_editor_core::offload::{Reader, Writer};
+
 /// One material's row of a Studio material table. `detail` is the detail
 /// normal pack (drawn with `consts`); `word` is kept as read, not drawn.
 #[derive(Debug, Clone, Copy)]
@@ -606,7 +609,7 @@ async fn build_web_async(pack_id: u64, color: u32) -> Result<Maps, String> {
         for &id in &sub_ids {
             let _ = roblox_editor_core::assets::prefetch_content_async(&format!("rbxassetid://{id}")).await;
         }
-        let built = build_surface_appearance_loose(&source);
+        let built = loose_on_workers(&source).await;
         if !roblox_editor_core::offline::enabled() && roblox_editor_core::roblox_editor_settings::mobile_ui() {
             roblox_editor_core::studio_vfs::remove_rbx_asset(base);
             for id in sub_ids {
@@ -1818,46 +1821,148 @@ fn acr_level_2d(levels: &[(u32, u32, Vec<u8>)], w: u32, h: u32) -> Vec<u8> {
 /// aren't available (e.g. freshly uploaded asset, missing rep, or unsupported
 /// KTX2 format): load the loose maps named inside the TexturePack XML.
 fn build_surface_appearance_loose(source: &roblox_editor_core::texture_pack::Pack) -> Result<([bool; 5], Pixels), String> {
-    let fetch = |id: Option<u64>| -> Option<roblox_editor_core::texture::Rgba> {
-        let id = id?;
-        let bytes = roblox_editor_core::assets::public_cached(id).ok()?;
-        roblox_editor_core::texture::decode(&bytes).ok()
-    };
-    let color = fetch(source.color);
-    let normal = fetch(source.normal);
-    let rough = fetch(source.roughness);
-    let metal = fetch(source.metalness);
+    let side = if cfg!(target_arch = "wasm32") { web_side() } else { LAYER_SIZE };
+    finish(loose_maps(&loose_files(source), side, &Pace::unbroken())).map(|maps| maps.pixels(source))
+}
+
+/// The longest side of a pack's maps in a browser.
+fn web_side() -> u32 {
+    if roblox_editor_core::roblox_editor_settings::mobile_ui() { 256 } else { 512 }
+}
+
+/// A pack's colour, normal, roughness and metalness files. None: it names no
+/// such map; empty: it does, and the file isn't there.
+type LooseFiles = [Option<Arc<Vec<u8>>>; 4];
+
+fn loose_files(source: &roblox_editor_core::texture_pack::Pack) -> LooseFiles {
+    [source.color, source.normal, source.roughness, source.metalness]
+        .map(|id| id.map(|id| roblox_editor_core::assets::public_cached(id).unwrap_or_default()))
+}
+
+/// Loose maps at one size: which were found, and their two packed chains.
+#[derive(Debug, PartialEq)]
+struct LooseMaps {
+    found: [bool; 4],
+    w: u32,
+    h: u32,
+    albedo: Vec<u8>,
+    surface: Vec<u8>,
+}
+
+impl LooseMaps {
+    fn pixels(self, source: &roblox_editor_core::texture_pack::Pack) -> ([bool; 5], Pixels) {
+        let [color, normal, rough, metal] = self.found;
+        let pixels = Pixels {
+            size: self.w,
+            size_y: self.h,
+            source_maps: Some([source.color, source.normal, source.roughness, source.metalness]),
+            albedo: self.albedo,
+            surface: self.surface,
+            height: Vec::new(),
+            emission_tint: Vec::new(),
+            _held: Held::new(),
+        };
+        ([color, normal, rough, metal, false], pixels)
+    }
+
+    fn write(&self) -> Vec<u8> {
+        let mut out = Writer(Vec::with_capacity(self.albedo.len() + self.surface.len() + 64));
+        out.list(&self.found.map(u32::from));
+        out.list(&[self.w, self.h]);
+        out.bytes(&self.albedo);
+        out.bytes(&self.surface);
+        out.0
+    }
+
+    #[cfg(any(test, target_arch = "wasm32"))]
+    fn read(bytes: &[u8]) -> Result<Self, String> {
+        let mut from = Reader::new(bytes);
+        let damaged = |_| "SurfaceAppearance pack: damaged answer".to_string();
+        let found: [u32; 4] = from.list()?.try_into().map_err(damaged)?;
+        let [w, h]: [u32; 2] = from.list()?.try_into().map_err(damaged)?;
+        Ok(LooseMaps { found: found.map(|found| found != 0), w, h, albedo: from.bytes()?.to_vec(), surface: from.bytes()?.to_vec() })
+    }
+}
+
+/// What a decode worker needs of `files`.
+#[cfg(any(test, target_arch = "wasm32"))]
+fn loose_request(files: &LooseFiles) -> Vec<u8> {
+    let mut out = Writer::default();
+    for file in files {
+        out.u32(file.is_some() as u32);
+        out.bytes(file.as_ref().map_or(&[], |file| file.as_slice()));
+    }
+    out.0
+}
+
+/// Answers [`loose_request`]: the decode worker's side.
+pub(crate) fn offloaded(request: &[u8], side: u32) -> Result<Vec<u8>, String> {
+    let mut from = Reader::new(request);
+    let mut files = LooseFiles::default();
+    for file in &mut files {
+        let named = from.u32()? != 0;
+        let bytes = from.bytes()?;
+        *file = named.then(|| Arc::new(bytes.to_vec()));
+    }
+    finish(loose_maps(&files, side, &Pace::unbroken())).map(|maps| maps.write())
+}
+
+/// The loose maps on the page's decode workers; here, step by step, without them.
+#[cfg(target_arch = "wasm32")]
+async fn loose_on_workers(source: &roblox_editor_core::texture_pack::Pack) -> Result<([bool; 5], Pixels), String> {
+    use roblox_editor_core::offload::{available, kind, run, Outcome, Slot};
+    let files = loose_files(source);
+    if available() {
+        let slot = Slot::acquire().await;
+        let outcome = run(kind::SURFACE, &loose_request(&files), web_side()).await;
+        drop(slot);
+        match outcome {
+            Outcome::Done(answer) => return LooseMaps::read(&answer).map(|maps| maps.pixels(source)),
+            Outcome::Failed(error) => return Err(error),
+            Outcome::Unavailable => {}
+        }
+    }
+    let pace = Pace::in_slices(roblox_editor_core::asset_work::SLICE);
+    loose_maps(&files, web_side(), &pace).await.map(|maps| maps.pixels(source))
+}
+
+/// Decodes a pack's loose maps, brings them to one size of at most `max_dim`
+/// and packs them with their mips.
+async fn loose_maps(files: &LooseFiles, max_dim: u32, pace: &Pace) -> Result<LooseMaps, String> {
+    let mut maps = [None, None, None, None];
+    for (map, file) in maps.iter_mut().zip(files) {
+        *map = file.as_ref().and_then(|bytes| roblox_editor_core::texture::decode(bytes).ok());
+        pace.breathe().await;
+    }
+    let [color, normal, rough, metal] = &maps;
     // If the pack explicitly declares a ColorMap and it failed to download or
     // decode (e.g. still moderating right after mesh upload), fail the pack so
     // it isn't permanently cached as Ready with an all-zero transparent albedo.
-    if source.color.is_some() && color.is_none() {
+    if files[0].is_some() && color.is_none() {
         return Err("SurfaceAppearance pack color map unavailable".into());
     }
     if color.is_none() && normal.is_none() && rough.is_none() && metal.is_none() {
         return Err("SurfaceAppearance pack has no decodable loose maps".into());
     }
-    let (mut w, mut h) = if let Some(c) = &color {
+    let (mut w, mut h) = if let Some(c) = color {
         (c.width.max(1), c.height.max(1))
     } else {
-        [&normal, &rough, &metal]
+        [normal, rough, metal]
             .into_iter()
             .flatten()
             .fold((1u32, 1u32), |(mw, mh), im| (mw.max(im.width), mh.max(im.height)))
     };
-    #[cfg(target_arch = "wasm32")]
-    let max_dim = if roblox_editor_core::roblox_editor_settings::mobile_ui() { 256 } else { 512 };
-    #[cfg(not(target_arch = "wasm32"))]
-    let max_dim = LAYER_SIZE;
     let max_side = w.max(h);
     if max_side > max_dim {
         let scale = max_dim as f32 / max_side as f32;
         w = ((w as f32 * scale).round() as u32).max(1);
         h = ((h as f32 * scale).round() as u32).max(1);
     }
-    let color = color.map(|im| resized_2d(im, w, h));
-    let normal = normal.map(|im| resized_2d(im, w, h));
-    let rough = rough.map(|im| resized_2d(im, w, h));
-    let metal = metal.map(|im| resized_2d(im, w, h));
+    for map in &mut maps {
+        *map = map.take().map(|im| resized_2d(im, w, h));
+        pace.breathe().await;
+    }
+    let [color, normal, rough, metal] = maps;
     let n = (w as usize) * (h as usize);
     let mut albedo_top = vec![0u8; n * 4];
     let mut surface_top = vec![0u8; n * 4];
@@ -1874,22 +1979,11 @@ fn build_surface_appearance_loose(source: &roblox_editor_core::texture_pack::Pac
         surface_top[i * 4 + 2] = px(&rough, 0, 255);
         surface_top[i * 4 + 3] = px(&metal, 0, 0);
     }
-    let found = [color.is_some(), normal.is_some(), rough.is_some(), metal.is_some(), false];
-    let albedo = roblox_editor_core::texture::mip_chain(w, h, &albedo_top);
-    let surface = roblox_editor_core::texture::data_mip_chain(w, h, &surface_top);
-    Ok((
-        found,
-        Pixels {
-            size: w,
-            size_y: h,
-            source_maps: Some([source.color, source.normal, source.roughness, source.metalness]),
-            albedo,
-            surface,
-            height: Vec::new(),
-            emission_tint: Vec::new(),
-            _held: Held::new(),
-        },
-    ))
+    let found = [color.is_some(), normal.is_some(), rough.is_some(), metal.is_some()];
+    pace.breathe().await;
+    let albedo = roblox_editor_core::texture::mip_chain_paced(w, h, &albedo_top, pace).await;
+    let surface = roblox_editor_core::texture::data_mip_chain_paced(w, h, &surface_top, pace).await;
+    Ok(LooseMaps { found, w, h, albedo, surface })
 }
 
 /// The three high-fidelity representations in a Studio SurfaceAppearance
@@ -2101,5 +2195,33 @@ mod ktx2_tests {
         assert_eq!(retry_surface_appearance_packs(&[color_id]), vec![pack_id]);
         assert!(!is_surface_appearance_pack_failed(pack_id));
         roblox_editor_core::studio_vfs::remove_rbx_asset(pack_id);
+    }
+}
+
+#[cfg(test)]
+mod loose_tests {
+    use super::*;
+
+    fn png(width: u32, height: u32, tint: u8) -> Option<Arc<Vec<u8>>> {
+        let image = image::RgbaImage::from_fn(width, height, |x, y| image::Rgba([(x * 3) as u8, (y * 5) as u8, tint, 255 - tint]));
+        let mut out = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(image).write_to(&mut out, image::ImageFormat::Png).unwrap();
+        Some(Arc::new(out.into_inner()))
+    }
+
+    #[test]
+    fn loose_maps_are_the_same_wherever_they_are_made() {
+        let files: LooseFiles = [png(90, 40, 7), png(32, 32, 99), None, png(90, 40, 200)];
+        let here = finish(loose_maps(&files, 64, &Pace::unbroken())).unwrap();
+        assert_eq!((here.w, here.h, here.found), (64, 28, [true, true, false, true]));
+        let slices = Pace::in_slices(std::time::Duration::ZERO);
+        assert_eq!(here, finish(loose_maps(&files, 64, &slices)).unwrap());
+        let kind = roblox_editor_core::offload::kind::SURFACE;
+        assert_eq!(here, LooseMaps::read(&crate::offloaded(kind, &loose_request(&files), 64).unwrap()).unwrap());
+
+        // A colour map that is named and isn't there fails the pack.
+        let files: LooseFiles = [Some(Arc::default()), png(8, 8, 1), None, None];
+        assert!(crate::offloaded(kind, &loose_request(&files), 64).is_err());
+        assert!(crate::offloaded(kind, &loose_request(&LooseFiles::default()), 64).is_err());
     }
 }
