@@ -104,6 +104,8 @@ pub struct Graph {
     /// Active articulated joints, kept apart from rigid assemblies.
     mechanical: HashMap<Ref, (u8, Ref, Ref)>,
     mechanisms: std::cell::OnceCell<std::sync::Arc<mechanism::Mechanisms>>,
+    /// Steps taken to find single owners since `mechanisms` was dropped.
+    owner_walk: std::cell::Cell<usize>,
     /// Attachment → the constraints naming it (moving one moves the constraint).
     att: HashMap<Ref, Vec<Ref>>,
     /// Part → the joint its place in its assembly's member order came from
@@ -136,8 +138,25 @@ fn rigid_joint(class: &str) -> bool {
             && !matches!(class, "Rotate" | "RotateP" | "RotateV" | "VelocityMotor")
 }
 
+/// A part's flag that is off by default. The value it holds is read in place;
+/// `prop_key` answers for one that holds none.
+fn part_flag(d: &Document, r: Ref, key: rbx_dom_weak::Ustr) -> bool {
+    match d.dom.get_by_ref(r).and_then(|i| i.properties.get(&key)) {
+        Some(Variant::Bool(on)) => *on,
+        _ => matches!(d.prop_key(r, key), Some(Variant::Bool(true))),
+    }
+}
+
+/// A part's CFrame, read in place as `part_flag`.
+fn part_frame(d: &Document, r: Ref) -> Option<Xform> {
+    match d.dom.get_by_ref(r)?.properties.get(&roblox_editor_core::ukey!("CFrame")) {
+        Some(Variant::CFrame(frame)) => Some(Xform::from_cframe(frame)),
+        _ => xf(d, r, "CFrame"),
+    }
+}
+
 fn anchored(d: &Document, r: Ref) -> bool {
-    boolp(d, r, "Anchored", false) || d.class_of(r).is_some_and(|c| c == "Terrain")
+    part_flag(d, r, roblox_editor_core::ukey!("Anchored")) || d.class_of(r).is_some_and(|c| c == "Terrain")
 }
 
 /// 0 other, 1 part, 2 Part0/Part1 joint, 3 Attachment0/Attachment1 constraint.
@@ -803,6 +822,7 @@ impl Graph {
             return;
         }
         self.mechanisms.take();
+        self.owner_walk.set(0);
         let _b = roblox_editor_core::bench::scope("joint_graph_update");
         roblox_editor_core::bench::add("count: jg_marks", marks.len() as f64, 1);
         roblox_editor_core::bench::add("count: jg_joints", dj.len() as f64, 1);
@@ -1314,10 +1334,20 @@ impl Graph {
         if anchored(d, r) {
             return r;
         }
+        self.root_of_free(r)
+    }
+
+    /// `root` of a part that is not anchored.
+    fn root_of_free(&self, r: Ref) -> Ref {
         if let Some(&claimed) = self.claimed_roots.get(&r) {
             return claimed;
         }
         self.group.get(&r).map(|gi| self.roots[*gi].0).unwrap_or(r)
+    }
+
+    /// Massless counts: on a part that is not its assembly's root.
+    fn weightless(&self, d: &Document, r: Ref) -> bool {
+        part_flag(d, r, roblox_editor_core::ukey!("Massless")) && self.root_of_free(r) != r && !anchored(d, r)
     }
 
     /// Active linking joints touching `part` as `(joint, other, rank, stamp)`.
@@ -1734,6 +1764,68 @@ fn pose_close(a: Xform, b: Xform) -> bool {
     (0..3).all(|i| (a.rot.col(i) - b.rot.col(i)).length_squared() <= EPS2)
 }
 
+/// Where the edited `joint` puts its child: the part it is reached from went
+/// from `before` to `after`, the child is at `child_before`, and `forward`
+/// says that the child is Part1.
+fn edited_pose(
+    d: &Document,
+    joint: Ref,
+    edit: &JointPoseEdit,
+    forward: bool,
+    (before, after): (Xform, Xform),
+    child_before: Xform,
+) -> Option<Xform> {
+    let (_, _, c0, c1) = roblox_editor_core::body::joint_frames(d, joint)?;
+    let (a, b) = if forward { (before, child_before) } else { (child_before, before) };
+    let relative = |a: Xform, b: Xform| Xform {
+        pos: a.rot.transpose() * (b.pos - a.pos),
+        rot: a.rot.transpose() * b.rot,
+    };
+    // Only Motor / Motor6D carry a stepped Transform / CurrentAngle between
+    // C0 and C1; rigid Weld / Snap / Glue joints always satisfy Part1 = Part0 * C0 * C1^-1.
+    let is_motor = d.class_of(joint).is_some_and(|c| matches!(c.as_str(), "Motor" | "Motor6D"));
+    // (a kinematic AnimationConstraint places its parts through
+    // its Transform: REE animation_constraints "enabled now true")
+    let posed = d.class_of(joint).is_some_and(|c| c == "AnimationConstraint");
+    let offset = match edit {
+        JointPoseEdit::Activate if posed => {
+            let t = xf(d, joint, "Transform").unwrap_or(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY });
+            cf_mul(&cf_mul(&c0, &t), &cf_inv(&c1))
+        }
+        JointPoseEdit::Activate => cf_mul(&c0, &cf_inv(&c1)),
+        JointPoseEdit::C0(old) if is_motor => cf_mul(&cf_mul(&c0, &cf_inv(old)), &relative(a, b)),
+        JointPoseEdit::C1(old) if is_motor => cf_mul(&relative(a, b), &cf_mul(old, &cf_inv(&c1))),
+        JointPoseEdit::C0(_) | JointPoseEdit::C1(_) => cf_mul(&c0, &cf_inv(&c1)),
+    };
+    Some(cf_mul(&after, &if forward { offset } else { cf_inv(&offset) }))
+}
+
+/// The moves of one edited joint that holds a part nothing else is joined to
+/// (a wheel, a door, a lid): that part's own, without walking the assembly.
+/// Every other part is reached from the root without passing it, so it stays.
+/// None: the joint is not that kind, or the part is a root the others follow.
+fn end_part_moves(d: &Document, g: &Graph, joint: Ref, edit: &JointPoseEdit) -> Option<Vec<(Ref, Xform)>> {
+    let (p0, p1) = g.recs.get(&joint).and_then(|rec| rec.edge)?;
+    let only = |p: Ref| g.joints.get(&p).is_some_and(|joints| joints[..] == [joint]) && !anchored(d, p);
+    let forward = only(p1);
+    if p0 == p1 || !forward && !only(p0) {
+        return None;
+    }
+    let (parent, child) = if forward { (p0, p1) } else { (p1, p0) };
+    // (a pair of parts: both are ends, and the one that is no root moves)
+    let root = g.root(d, child);
+    let (parent, child, forward) = if root != child {
+        (parent, child, forward)
+    } else if only(parent) {
+        (child, parent, !forward)
+    } else {
+        return None;
+    };
+    let (at, child_before) = (part_frame(d, parent)?, part_frame(d, child)?);
+    let child_after = edited_pose(d, joint, edit, forward, (at, at), child_before)?;
+    Some(if child_after == child_before { Vec::new() } else { vec![(child, child_after.orthonormalized())] })
+}
+
 /// Breadth-first from `starts` (held where they are) along the rigid
 /// joints, posing each part from the one it was reached by; with `only`,
 /// into those parts alone (the rest keep their poses).
@@ -1746,11 +1838,10 @@ fn pose_walk(
     posed: &mut HashSet<Ref>,
     writes: &mut Vec<(Ref, Xform)>,
 ) {
-    use roblox_editor_core::body::joint_frames;
     let mut queue = VecDeque::new();
     for root in starts {
         posed.insert(root);
-        if let Some(frame) = xf(d, root, "CFrame") {
+        if let Some(frame) = part_frame(d, root) {
             queue.push_back((root, frame, frame));
         }
     }
@@ -1780,31 +1871,10 @@ fn pose_walk(
                 continue;
             }
             posed.insert(child);
-            let Some(child_before) = xf(d, child, "CFrame") else { continue };
+            let Some(child_before) = part_frame(d, child) else { continue };
             let mut child_after = child_before;
-            if let Some((edit, (_, _, c0, c1))) = edits.get(j).zip(joint_frames(d, *j)) {
-                let (a, b) = if forward { (before, child_before) } else { (child_before, before) };
-                let relative = |a: Xform, b: Xform| Xform {
-                    pos: a.rot.transpose() * (b.pos - a.pos),
-                    rot: a.rot.transpose() * b.rot,
-                };
-                // Only Motor / Motor6D carry a stepped Transform / CurrentAngle between
-                // C0 and C1; rigid Weld / Snap / Glue joints always satisfy Part1 = Part0 * C0 * C1^-1.
-                let is_motor = d.class_of(*j).is_some_and(|c| matches!(c.as_str(), "Motor" | "Motor6D"));
-                // (a kinematic AnimationConstraint places its parts through
-                // its Transform: REE animation_constraints "enabled now true")
-                let posed = d.class_of(*j).is_some_and(|c| c == "AnimationConstraint");
-                let offset = match edit {
-                    JointPoseEdit::Activate if posed => {
-                        let t = xf(d, *j, "Transform").unwrap_or(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY });
-                        cf_mul(&cf_mul(&c0, &t), &cf_inv(&c1))
-                    }
-                    JointPoseEdit::Activate => cf_mul(&c0, &cf_inv(&c1)),
-                    JointPoseEdit::C0(old) if is_motor => cf_mul(&cf_mul(&c0, &cf_inv(old)), &relative(a, b)),
-                    JointPoseEdit::C1(old) if is_motor => cf_mul(&relative(a, b), &cf_mul(old, &cf_inv(&c1))),
-                    JointPoseEdit::C0(_) | JointPoseEdit::C1(_) => cf_mul(&c0, &cf_inv(&c1)),
-                };
-                child_after = cf_mul(&after, &if forward { offset } else { cf_inv(&offset) });
+            if let Some(edited) = edits.get(j).and_then(|edit| edited_pose(d, *j, edit, forward, (before, after), child_before)) {
+                child_after = edited;
             } else if before != after {
                 child_after = Xform {
                     pos: after.apply(before.rot.transpose() * (child_before.pos - before.pos)),
@@ -1876,6 +1946,15 @@ pub(crate) fn joint_property_moves_opts(
                 ("C1", Some(Variant::CFrame(old))) => JointPoseEdit::C1(Xform::from_cframe(old)),
                 _ => JointPoseEdit::Activate,
             };
+            if arrived_part.is_none() {
+                if let Some(moves) = end_part_moves(d, g, r, &edit) {
+                    if graph_check() {
+                        let walked = joint_pose_moves(d, g, &HashMap::from_iter([(r, edit)]), None);
+                        assert!(moves == walked, "one joint moves {moves:?}, the walk {walked:?}");
+                    }
+                    return moves;
+                }
+            }
             HashMap::from_iter([(r, edit)])
         };
         let arrived: Option<HashSet<Ref>> = arrived_part.map(|p| HashSet::from_iter([p]));
@@ -1991,7 +2070,7 @@ pub(crate) fn entering_joint_moves(d: &Document, tree: &[Ref], how: EnterPose) -
 
 /// A part's effective mass (0 for a Massless part that isn't the root).
 fn eff_mass(d: &Document, g: &Graph, r: Ref) -> f32 {
-    if boolp(d, r, "Massless", false) && g.root(d, r) != r && !anchored(d, r) {
+    if g.weightless(d, r) {
         return 0.0;
     }
     roblox_editor_physics::physics::part_mass(d, r).mass
@@ -2042,7 +2121,7 @@ pub fn assembly_mass(d: &Document, r: Ref) -> (f32, Vec3, Mat3) {
                 }
             };
             // (eff_mass with the part's own mass known)
-            let em = if boolp(d, *p, "Massless", false) && g.root(d, *p) != *p && !anchored(d, *p) {
+            let em = if g.weightless(d, *p) {
                 0.0
             } else {
                 pm.mass
@@ -2077,13 +2156,13 @@ pub fn assembly_mass(d: &Document, r: Ref) -> (f32, Vec3, Mat3) {
 /// directly in root-relative coordinates to avoid large-coordinate cancellation.
 pub fn assembly_com_offset(d: &Document, r: Ref) -> Vec3 {
     with_graph(d, |g| {
-        let parts = g.assembly(r);
+        let parts = g.group.get(&r).map_or(std::slice::from_ref(&r), |&gi| g.groups[gi].as_slice());
         let root_ref = g.root(d, r);
-        let root_pos = xf(d, root_ref, "CFrame").map(|x| x.pos).unwrap_or(Vec3::ZERO);
+        let root_pos = part_frame(d, root_ref).map(|x| x.pos).unwrap_or(Vec3::ZERO);
         let mut m = 0.0f32;
         let mut rel = Vec3::ZERO;
         let mut masses = g.masses.borrow_mut();
-        for p in &parts {
+        for p in parts {
             let pm = match masses.get(p) {
                 Some(pm) => *pm,
                 None => {
@@ -2097,12 +2176,12 @@ pub fn assembly_com_offset(d: &Document, r: Ref) -> Vec3 {
                     pm
                 }
             };
-            let em = if boolp(d, *p, "Massless", false) && g.root(d, *p) != *p && !anchored(d, *p) {
+            let em = if g.weightless(d, *p) {
                 0.0
             } else {
                 pm.mass
             };
-            let x = xf(d, *p, "CFrame").unwrap_or(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY });
+            let x = part_frame(d, *p).unwrap_or(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY });
             let wc = x.apply(pm.com);
             m += em;
             rel += (wc - root_pos) * em;
@@ -4814,5 +4893,70 @@ mod tests {
             child.Parent = m
             assert(m.Origin == child, "Model.Origin should resolve child named Origin")
         "#).exec().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod end_part_tests {
+    use super::*;
+    use rbx_dom_weak::{types::CFrame, InstanceBuilder as I};
+
+    fn frame(k: f32) -> Variant {
+        let turn = Mat3::from_euler(glam::EulerRot::XYZ, k * 0.7, k * -0.3, k * 0.2);
+        let frame: CFrame = Xform { pos: Vec3::new(k, 2.0 - k, k * 0.5), rot: turn }.to_cframe();
+        Variant::CFrame(frame)
+    }
+
+    /// One edited joint of an end part gives what the walk over the whole
+    /// assembly gives: whichever side the end is on, whoever is the root.
+    #[test]
+    fn an_end_part_moves_as_the_whole_walk_moves_it() {
+        let mut taken = 0;
+        for class in ["Weld", "Motor6D"] {
+            for anchors in [&[][..], &[0], &[3], &[0, 3], &[0, 1, 2, 3, 4]] {
+                for heavy in 0..5usize {
+                    // 0 - 1 - 2, 1 - 3 (Part0 the far side) and 5 - 4 apart
+                    let mut d = Document::new_place();
+                    let ws = d.workspace().unwrap();
+                    let parts: Vec<Ref> = (0..6usize)
+                        .map(|i| {
+                            let part = I::new("Part")
+                                .with_property("CFrame", frame(i as f32))
+                                .with_property("RootPriority", if i == heavy { 5 } else { 0 })
+                                .with_property("Anchored", anchors.contains(&i));
+                            d.dom.insert(ws, part)
+                        })
+                        .collect();
+                    let joints: Vec<Ref> = [(0, 1), (1, 2), (3, 1), (5, 4)]
+                        .iter()
+                        .map(|&(a, b)| {
+                            let joint = I::new(class)
+                                .with_property("Part0", parts[a])
+                                .with_property("Part1", parts[b])
+                                .with_property("C0", frame(0.3))
+                                .with_property("C1", frame(-0.4));
+                            d.dom.insert(ws, joint)
+                        })
+                        .collect();
+                    d.mark_tree(ws);
+                    let old = Xform::from_cframe(match &frame(0.9) {
+                        Variant::CFrame(c) => c,
+                        _ => unreachable!(),
+                    });
+                    with_graph(&d, |g| {
+                        for &joint in &joints {
+                            for edit in [JointPoseEdit::Activate, JointPoseEdit::C0(old), JointPoseEdit::C1(old)] {
+                                let Some(moves) = end_part_moves(&d, g, joint, &edit) else { continue };
+                                let walked = joint_pose_moves(&d, g, &HashMap::from_iter([(joint, edit)]), None);
+                                assert_eq!(moves, walked, "{class}, anchored {anchors:?}, root {heavy}");
+                                assert_eq!(moves.len(), 1);
+                                taken += 1;
+                            }
+                        }
+                    });
+                }
+            }
+        }
+        assert!(taken > 200, "{taken}");
     }
 }

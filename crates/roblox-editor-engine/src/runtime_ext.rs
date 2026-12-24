@@ -1418,15 +1418,6 @@ fn is_params_proxy(lua: &Lua, v: &Value, expected: &str) -> bool {
         .is_ok_and(|entry| !matches!(entry, Value::Nil))
 }
 
-/// The field table behind a RaycastParams / OverlapParams that
-/// library.luau made (what its __index reads).
-fn params_fields(lua: &Lua, v: &Value) -> Option<Table> {
-    let all = lua.named_registry_value::<Table>("rs_params_data").ok()?;
-    ["RaycastParams", "OverlapParams"]
-        .into_iter()
-        .find_map(|k| all.raw_get::<Table>(k).ok()?.raw_get::<Option<Table>>(v.clone()).ok().flatten())
-}
-
 /// The type a RaycastParams / OverlapParams cast failure names: the other
 /// params kind by its own name (Studio: "Unable to cast OverlapParams to
 /// RaycastParams", REE query_args), anything else as usual.
@@ -1827,7 +1818,8 @@ struct QueryCache {
     parts: std::rc::Rc<Vec<QPart>>,
     // (Fx hashing: Ref keys are hashed thousands of times a frame here.)
     index: rustc_hash::FxHashMap<Ref, usize>,
-    grid: QueryGrid,
+    /// Path-finding's index of the parts, not built before the first path.
+    grid: Option<NavGrid>,
     /// Workspace.Terrain's decoded voxels and bounds. Keep the source bytes
     /// across journal invalidations so unrelated changes do not discard meshes.
     terrain: Option<TerrainQuery>,
@@ -1879,11 +1871,8 @@ struct QueryCache {
     /// `CollisionGroups::version` so hot raycasts avoid locking/allocating.
     skip_groups_ver: u64,
     skip_groups_cache: HashMap<String, Option<std::rc::Rc<Vec<String>>>>,
-    /// The last library.luau params filter list read (`params_list_refs`):
-    /// a weak-valued slot holding that table (so the cache keeps neither it
-    /// nor its Instances alive), its address, its length then and its
-    /// Instances.
-    params_list: Option<(Table, usize, usize, FilterRefs)>,
+    /// What was read of library.luau's params (`params_of_library`), by their stamp.
+    params_read: rustc_hash::FxHashMap<u64, (Filter, Option<String>)>,
     /// Tree revision and journal tail at the last cutoff-admission sync, plus
     /// newly parented Workspace parts admitted for `Camera:GetLargestCutoffDistance`
     /// without running a full spatial-grid CFrame update when no spatial query runs.
@@ -2004,6 +1993,27 @@ struct QueryGrid {
     counts: [u32; QGRID_LEVELS],
     of: rustc_hash::FxHashMap<Ref, QFiling>,
     big: rustc_hash::FxHashMap<Ref, (Vec3, Vec3)>,
+}
+
+/// `QueryGrid` for `nav_world` alone. Rays, shape casts and overlaps ask
+/// `crate::spatial_grid`, so the parts that move wait here until the next path is
+/// asked for: refiling each before every cast was a quarter of the cast's upkeep.
+#[derive(Default)]
+struct NavGrid {
+    grid: QueryGrid,
+    waiting: rustc_hash::FxHashSet<Ref>,
+}
+
+impl NavGrid {
+    fn current(&mut self, parts: &[QPart], index: &rustc_hash::FxHashMap<Ref, usize>) -> &QueryGrid {
+        for r in self.waiting.drain() {
+            match index.get(&r) {
+                Some(&at) => self.grid.update(&parts[at], at),
+                None => self.grid.remove(r),
+            }
+        }
+        &self.grid
+    }
 }
 
 impl QueryGrid {
@@ -2238,10 +2248,6 @@ impl QueryGrid {
         }
         self.remove(p.r);
         self.insert(p, at);
-    }
-
-    fn moved(&mut self, _old: &QPart, p: &QPart, at: usize) {
-        self.update(p, at);
     }
 
     fn insert(&mut self, p: &QPart, at: usize) {
@@ -2771,7 +2777,8 @@ fn query_parts(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
             }
         }
         c.index = parts.iter().enumerate().map(|(i, p)| (p.r, i)).collect();
-        c.grid.rebuild(&parts);
+        // (Built from the new list when a path is next asked for.)
+        c.grid = None;
         c.parts = std::rc::Rc::new(parts);
         c.doc_id = d.id;
         c.terrain_valid = false;
@@ -2956,23 +2963,27 @@ fn query_parts(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
                         || old.anchored != p.anchored
                         || old_off != new_off)
                 {
-                    grid.moved(&old, &p, i);
+                    if let Some(grid) = grid {
+                        grid.waiting.insert(p.r);
+                    }
                 }
             }
             roblox_editor_core::bench::add("rq_parts", 0.0, (queued.len() + touched.len()) as u64);
+            if let Some(nav) = grid {
+                nav.waiting.extend(&touched_order);
+                // (More to refile than there are parts, most of them gone: start over.)
+                if nav.waiting.len() > parts.len() + 1024 {
+                    *grid = None;
+                }
+            }
             for r in touched_order.drain(..) {
                 match (qpart(d, r), index.get(&r).copied()) {
-                    (Some(p), Some(i)) => {
-                        grid.update(&p, i);
-                        parts[i] = p;
-                    }
+                    (Some(p), Some(i)) => parts[i] = p,
                     (Some(p), None) => {
-                        grid.insert(&p, parts.len());
                         index.insert(r, parts.len());
                         parts.push(p);
                     }
                     (None, Some(i)) => {
-                        grid.remove(r);
                         parts.swap_remove(i);
                         index.remove(&r);
                         if let Some(moved) = parts.get(i) {
@@ -3089,6 +3100,7 @@ impl FilterRefs {
 }
 
 /// Include / exclude filter by instance and descendants.
+#[derive(Clone)]
 struct Filter {
     list: FilterRefs,
     include: bool,
@@ -3209,11 +3221,7 @@ impl Filter {
 /// Direct backing-table lookup for Lua proxy `RaycastParams` / `OverlapParams`
 /// created by `library.luau::__rs_install_params` (zero `__index` metamethod calls
 /// and zero `list_copy` clones per query).
-fn params_proxy_table(lua: &Lua, v: &Value) -> Option<Table> {
-    if !matches!(v, Value::UserData(_)) {
-        return None;
-    }
-    let all = lua.named_registry_value::<Table>("rs_params_data").ok()?;
+fn params_proxy_table(all: &Table, v: &Value) -> Option<Table> {
     for kind in ["RaycastParams", "OverlapParams"] {
         if let Ok(map) = all.raw_get::<Table>(kind) {
             if let Ok(Value::Table(data)) = map.raw_get::<Value>(v.clone()) {
@@ -3222,6 +3230,29 @@ fn params_proxy_table(lua: &Lua, v: &Value) -> Option<Table> {
         }
     }
     None
+}
+
+/// The filter and CollisionGroup of a library.luau RaycastParams / OverlapParams.
+/// Kept until they are written, which gives them a new stamp: a game casts with the
+/// same params again and again, and reading twelve fields and the filter list was a
+/// fifth of a cast.
+fn params_of_library(lua: &Lua, v: &Value) -> Option<(Filter, Option<String>)> {
+    /// (Params made for one cast each never come back: they are dropped together.)
+    const KEPT: usize = 256;
+    let all = lua.named_registry_value::<Table>("rs_params_data").ok()?;
+    let data = params_proxy_table(&all, v)?;
+    let stamp = all.raw_get::<Table>("stamps").ok()?.raw_get::<f64>(&data).ok()? as u64;
+    if let Some(read) = lua.app_data_ref::<QueryCache>().and_then(|c| c.params_read.get(&stamp).cloned()) {
+        return Some(read);
+    }
+    let read = params_filter_from_table(&data);
+    if let Some(mut c) = lua.app_data_mut::<QueryCache>() {
+        if c.params_read.len() >= KEPT {
+            c.params_read.clear();
+        }
+        c.params_read.insert(stamp, read.clone());
+    }
+    Some(read)
 }
 
 /// Reads a `Filter` + optional non-Default `CollisionGroup` directly from a
@@ -3300,29 +3331,11 @@ fn params_filter_groups(lua: &Lua, v: &Value) -> Filter {
                     group_owned = Some(p.0.collision_group.clone());
                 }
                 params_filter_of(&p.0)
-            } else if let Some(data) = params_proxy_table(lua, v) {
-                let (f, g) = params_filter_from_table(&data);
+            } else if let Some((f, g)) = params_of_library(lua, v) {
                 group_owned = g;
                 f
             } else {
-                // library.luau's params: their field table, read in place
-                // (no __index per field, no copy of the filter list).
-                let fields = params_fields(lua, v);
-                let list = fields.as_ref().map(|t| params_list_refs(lua, t));
-                let fields = fields.map(Value::Table);
-                let v = fields.as_ref().unwrap_or(v);
-                let f = match list {
-                    Some(list) => params_filter_with(v, list),
-                    None => params_filter(v),
-                };
-                if let Value::String(s) = ud_value(v, "CollisionGroup") {
-                    if let Ok(st) = s.to_str() {
-                        if !st.is_empty() && &*st != "Default" {
-                            group_owned = Some(st.to_string());
-                        }
-                    }
-                }
-                f
+                Filter::none()
             }
         }
         _ => {
@@ -3390,49 +3403,7 @@ fn params_skin(field: impl Fn(&str) -> Value) -> roblox_editor_physics::query_sk
 }
 
 fn params_filter(v: &Value) -> Filter {
-    params_filter_with(v, FilterRefs::from_iter_refs(refs_in(&ud_value(v, "FilterDescendantsInstances"))))
-}
-
-/// A library.luau params' FilterDescendantsInstances as refs. That list is
-/// private to the params (reads get a copy): AddToFilter only appends to it
-/// and an assignment makes a new table, so the same table at the same
-/// length holds the same Instances, and the last one read is reused.
-fn params_list_refs(lua: &Lua, fields: &Table) -> FilterRefs {
-    let list = fields.raw_get::<Value>("FilterDescendantsInstances").unwrap_or(Value::Nil);
-    let Value::Table(t) = &list else {
-        return FilterRefs::from_iter_refs(refs_in(&list));
-    };
-    let len = t.raw_len();
-    let id = t.to_pointer() as usize;
-    let slot = {
-        let Some(c) = lua.app_data_ref::<QueryCache>() else {
-            return FilterRefs::from_iter_refs(refs_in(&list));
-        };
-        match &c.params_list {
-            // The slot still holding a table at that address means it is
-            // this one (the truth test doesn't root the slot's value).
-            Some((slot, last, n, refs)) if *last == id && *n == len && slot.raw_get::<bool>(1).unwrap_or(false) => {
-                return refs.clone();
-            }
-            Some((slot, ..)) => Some(slot.clone()),
-            None => None,
-        }
-    };
-    let refs = FilterRefs::from_iter_refs(refs_in(&list));
-    let slot = slot.or_else(|| {
-        let slot = lua.create_table().ok()?;
-        slot.set_metatable(Some(lua.create_table_from([("__mode", "v")]).ok()?)).ok()?;
-        Some(slot)
-    });
-    if let Some(slot) = slot.filter(|slot| slot.raw_set(1, t).is_ok()) {
-        if let Some(mut c) = lua.app_data_mut::<QueryCache>() {
-            c.params_list = Some((slot, id, len, refs.clone()));
-        }
-    }
-    refs
-}
-
-fn params_filter_with(v: &Value, list: FilterRefs) -> Filter {
+    let list = FilterRefs::from_iter_refs(refs_in(&ud_value(v, "FilterDescendantsInstances")));
     let include = opt_ud::<LEnumItem>(&ud_value(v, "FilterType"))
         .is_some_and(|e| matches!(e.name.as_str(), "Include" | "Whitelist"));
     let extra_exclude = match ud_value(v, "ExcludeInstances") {
@@ -3700,6 +3671,16 @@ fn cast_swept_once(
         if !filter.can_hit_part(p) {
             return;
         }
+        // Every shape below lies in the part's (grown) box, and the box in a ball: a
+        // ball the ray passes by needs no box test. Most parts of a cell are such.
+        let box_xf = p.box_xf();
+        let reach = (p.size * 0.5 + grow).length();
+        let to = box_xf.pos - ray.origin;
+        let along = to.dot(ray.dir);
+        let slack = reach * 1.001 + 0.01 + to.length() * 1e-5;
+        if along < -slack || along > len + slack || (to - ray.dir * along).length_squared() > slack * slack {
+            return;
+        }
         // Boxes: entered from outside (a ray starting inside a part doesn't
         // hit it). MeshParts: their mesh's triangles, when the mesh is here.
         let mut normal: Option<Vec3> = None;
@@ -3712,8 +3693,7 @@ fn cast_swept_once(
         let t = if p.cvx != 0 {
             // Studio's collision pieces: the grown box only narrows down (a
             // probe may start inside the box yet outside every piece).
-            let bxf = p.box_xf();
-            if ray.hit_obb(&bxf, p.size + grow * 2.0).is_none_or(|t| best.is_some_and(|(bt, ..)| t >= bt)) {
+            if ray.hit_obb(&box_xf, p.size + grow * 2.0).is_none_or(|t| best.is_some_and(|(bt, ..)| t >= bt)) {
                 return;
             }
             if filtered(p.r) {
@@ -4262,18 +4242,23 @@ fn part_aabb(p: &QPart) -> (Vec3, Vec3) {
 pub(crate) fn nav_world(lua: &Lua, lo: Vec3, hi: Vec3) -> mlua::Result<crate::runtime::domains::geometry::nav::NavWorld> {
     query_parts(lua)?;
     let parts = {
-        let Some(c) = lua.app_data_ref::<QueryCache>() else {
+        let Some(mut c) = lua.app_data_mut::<QueryCache>() else {
             return Ok(Default::default());
         };
-        Some(match c.grid.in_box(lo, hi) {
+        let QueryCache { parts, index, grid, .. } = &mut *c;
+        let grid = grid.get_or_insert_with(|| {
+            let mut built = NavGrid::default();
+            built.grid.rebuild(parts);
+            built
+        });
+        Some(match grid.current(parts, index).in_box(lo, hi) {
             Some(refs) => {
-                let mut v: Vec<(usize, Ref)> = refs.into_iter().filter_map(|r| c.index.get(&r).map(|i| (*i, r))).collect();
+                let mut v: Vec<(usize, Ref)> = refs.into_iter().filter_map(|r| index.get(&r).map(|i| (*i, r))).collect();
                 v.sort_unstable_by_key(|e| e.0);
                 v.into_iter().map(|e| e.1).collect()
             }
             // Too many cells for the grid: the flat list, by bounds.
-            None => c
-                .parts
+            None => parts
                 .iter()
                 .filter(|p| {
                     let (a, b) = part_aabb(p);
@@ -14245,6 +14230,45 @@ mod tests {
         assert!(out.iter().any(|l| l.starts_with("A B C nilBC BCD  ")), "{out:?}");
     }
 
+    /// Path-finding's index of the parts is brought up to date when a path is
+    /// asked for: walls moved, removed, added and resized since the last one, with rays
+    /// reading the changes in between, count for the next.
+    #[test]
+    fn a_path_sees_walls_changed_since_the_last_one() {
+        let (out, _) = run_for(r#"
+            local function part(size, position)
+                local p = Instance.new("Part") p.Anchored = true p.Size = size p.Position = position p.Parent = workspace
+                return p
+            end
+            part(Vector3.new(120, 2, 120), Vector3.new(2000, -1, 0))
+            local wall = part(Vector3.new(4, 20, 60), Vector3.new(2000, 10, 0))
+            local s = {}
+            local function detour()
+                workspace:Raycast(Vector3.new(2000, 50, 0), Vector3.new(0, -60, 0))
+                local path = game:GetService("PathfindingService"):CreatePath()
+                path:ComputeAsync(Vector3.new(1970, 1, 0), Vector3.new(2030, 1, 0))
+                local far = 0
+                for _, w in path:GetWaypoints() do far = math.max(far, math.abs(w.Position.Z)) end
+                table.insert(s, path.Status == Enum.PathStatus.Success and (far > 25 and "round" or "straight") or "none")
+            end
+            detour()
+            wall.Position = Vector3.new(2000, 10, 400)
+            detour()
+            wall.Position = Vector3.new(2000, 10, 0)
+            detour()
+            wall:Destroy()
+            detour()
+            local low = part(Vector3.new(4, 20, 60), Vector3.new(2000, 10, 0))
+            detour()
+            low.Size = Vector3.new(4, 20, 6)
+            detour()
+            low.Size = Vector3.new(4, 20, 60)
+            detour()
+            print(table.concat(s, " "))
+        "#, 120);
+        assert!(out.iter().any(|l| l.starts_with("round straight round straight round straight round  ")), "{out:?}");
+    }
+
     /// A cast asks its filter before a part's exact shape: excluded parts
     /// of every shape (a ball, a wedge, a cylinder and a block, in a model
     /// under the cast, as a car's body sits over its wheels' casts) are
@@ -14347,6 +14371,10 @@ mod tests {
     }
 
     fn run(src: &str) -> (Vec<String>, roblox_editor_core::terrain::Voxels) {
+        run_for(src, 3)
+    }
+
+    fn run_for(src: &str, steps: usize) -> (Vec<String>, roblox_editor_core::terrain::Voxels) {
         let mut d = Document::new_place();
         let sss = d.find_child(d.dom.root_ref(), "ServerScriptService").unwrap();
         let s = d.dom.insert(sss, InstanceBuilder::new("Script").with_name("T").with_property("Source", src.to_string()));
@@ -14354,7 +14382,7 @@ mod tests {
         rt.enter(World::new(d, RunMode::Run));
         rt.bind_globals().unwrap();
         rt.run_script(s);
-        for _ in 0..3 {
+        for _ in 0..steps {
             rt.step(1.0 / 60.0);
         }
         let w = rt.leave();
@@ -14628,12 +14656,12 @@ print("alias", t(RaycastParams.new()), t(OverlapParams.new()), t(CatalogSearchPa
             workspace:Raycast(Vector3.new(0, 510, 0), Vector3.new(0, -20, 0))
             return p
         "#).eval::<Value>().expect("params");
-        let fields = params_fields(&rt.lua, &p).expect("params fields");
         let set = |f: &FilterRefs| match f {
             FilterRefs::Large(s) => s.iter().next().map(|r| r as *const Ref),
             FilterRefs::Small(..) => None,
         };
-        let (a, b) = (params_list_refs(&rt.lua, &fields), params_list_refs(&rt.lua, &fields));
+        let list = || params_filter_groups(&rt.lua, &p).list;
+        let (a, b) = (list(), list());
         assert_eq!(a.len(), 6);
         assert!(set(&a).is_some() && set(&a) == set(&b), "the reused set was copied");
         // A query that adds to its filter (Shapecast excludes its own part)
@@ -14642,9 +14670,157 @@ print("alias", t(RaycastParams.new()), t(OverlapParams.new()), t(CatalogSearchPa
         let extra = Ref::new();
         own.insert(extra);
         assert!(own.contains(&extra) && own.len() == 7);
-        let c = params_list_refs(&rt.lua, &fields);
+        let c = list();
         assert!(c.len() == 6 && !c.contains(&extra), "an insert changed the cached filter");
+        // Other params made and written leave what was read of these, and their own
+        // write ends it.
+        rt.lua.load("local q = OverlapParams.new() q.MaxParts = 3 q:AddToFilter(workspace)").exec().unwrap();
+        assert!(set(&c) == set(&list()), "read again though only others were written");
+        rt.lua.load("local p = ... p:AddToFilter(workspace)").call::<()>(&p).unwrap();
+        assert_eq!(list().len(), 7);
         rt.leave();
+    }
+
+    /// Params made where collected ones were never read as those: each field table's
+    /// address is used again and again here, what was read of it is not.
+    #[test]
+    fn params_made_where_collected_ones_were_are_read_themselves() {
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(Document::new_place(), RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.lua.load("workspace:Raycast(Vector3.new(0, 510, 0), Vector3.new(0, -20, 0))").exec().unwrap();
+        let make = rt.lua.load(r#"
+            local n = ...
+            local p = OverlapParams.new()
+            if n % 3 ~= 0 then p.MaxParts = n end
+            if n % 2 == 0 then p.CollisionGroup = "G" .. n end
+            return p
+        "#).into_function().unwrap();
+        let mut places = std::collections::HashSet::new();
+        let mut used_again = 0;
+        for round in 0..40 {
+            for i in 0..50 {
+                let n = round * 50 + i + 1;
+                let p: Value = make.call(n).unwrap();
+                let all: Table = rt.lua.named_registry_value("rs_params_data").unwrap();
+                let at = params_proxy_table(&all, &p).unwrap().to_pointer() as usize;
+                used_again += usize::from(!places.insert(at));
+                for _ in 0..2 {
+                    let (filter, group) = params_of_library(&rt.lua, &p).unwrap();
+                    assert_eq!(filter.max_parts, if n % 3 == 0 { usize::MAX } else { n }, "params {n}");
+                    assert_eq!(group, (n % 2 == 0).then(|| format!("G{n}")), "params {n}");
+                }
+            }
+            rt.lua.gc_collect().unwrap();
+            rt.lua.gc_collect().unwrap();
+        }
+        assert!(used_again > 500, "only {used_again} addresses were used again");
+        rt.leave();
+    }
+
+    /// A cast sees every write to params it already cast with: each field, a list
+    /// replaced, added to and emptied, and other params made meanwhile.
+    #[test]
+    fn casts_see_params_written_since_the_last_cast() {
+        let (out, _) = run(r#"
+            local function part(name, y)
+                local p = Instance.new("Part") p.Name = name p.Anchored = true
+                p.Size = Vector3.new(4, 1, 4) p.Position = Vector3.new(900, y, 0) p.Parent = workspace
+                return p
+            end
+            local a, b, c = part("A", 30), part("B", 20), part("C", 10)
+            b.CanCollide = false
+            game:GetService("PhysicsService"):RegisterCollisionGroup("Rays")
+            game:GetService("PhysicsService"):CollisionGroupSetCollidable("Rays", "Default", false)
+            local params, s = RaycastParams.new(), {}
+            local function hit()
+                for _ = 1, 2 do
+                    local r = workspace:Raycast(Vector3.new(900, 40, 0), Vector3.new(0, -50, 0), params)
+                    table.insert(s, r and r.Instance.Name or "-")
+                end
+            end
+            hit()
+            params.FilterDescendantsInstances = { a } hit()
+            params.RespectCanCollide = true hit()
+            params.RespectCanCollide = false hit()
+            params:AddToFilter(b) hit()
+            params:AddToFilter({ c }) hit()
+            params.FilterType = Enum.RaycastFilterType.Include hit()
+            params.FilterDescendantsInstances = { c } hit()
+            params.CollisionGroup = "Rays" hit()
+            params.CollisionGroup = "Default" hit()
+            params.FilterDescendantsInstances = {} hit()
+            params.FilterType = Enum.RaycastFilterType.Exclude hit()
+            params.ExcludeInstances = { a } hit()
+            params.ExcludeInstances = nil hit()
+            local other = RaycastParams.new()
+            other.FilterDescendantsInstances = { a, b }
+            local first = params
+            params = other hit()
+            params = first hit()
+            print(table.concat(s, ""))
+        "#);
+        assert!(out.iter().any(|l| l.starts_with("AABBCCBBCC--AACC--CC--AABBAACCAA")), "{out:?}");
+    }
+
+    /// One RaycastParams two scripts share: what either writes to it, or adds to and
+    /// takes from its filter, holds for the other's next cast.
+    #[test]
+    fn scripts_sharing_params_see_each_others_writes() {
+        let mut d = Document::new_place();
+        let sss = d.find_child(d.dom.root_ref(), "ServerScriptService").unwrap();
+        let script = |d: &mut Document, name: &str, source: &str| {
+            d.dom.insert(sss, InstanceBuilder::new("Script").with_name(name).with_property("Source", source.to_string()))
+        };
+        let caster = script(&mut d, "Caster", r#"
+            local function part(name, y)
+                local p = Instance.new("Part") p.Name = name p.Anchored = true
+                p.Size = Vector3.new(4, 1, 4) p.Position = Vector3.new(900, y, 0) p.Parent = workspace
+                return p
+            end
+            _G.a, _G.b = part("A", 30), part("B", 20)
+            _G.params, _G.seen = RaycastParams.new(), {}
+            function _G.cast()
+                local r = workspace:Raycast(Vector3.new(900, 40, 0), Vector3.new(0, -50, 0), _G.params)
+                table.insert(_G.seen, r and r.Instance.Name or "-")
+            end
+            _G.cast()
+        "#);
+        let writer = script(&mut d, "Writer", r#"
+            local list = { _G.a }
+            _G.params.FilterDescendantsInstances = list
+            _G.cast()
+            -- (The params took a copy of the list.)
+            table.insert(list, _G.b)
+            _G.cast()
+            _G.params:AddToFilter(_G.b)
+            _G.cast()
+            table.remove(list, 1)
+            _G.params.FilterDescendantsInstances = list
+            _G.cast()
+            -- A child of a filtered part, and one taken out of it again.
+            local child = Instance.new("Part") child.Name = "C" child.Anchored = true
+            child.Size = Vector3.new(4, 1, 4) child.Position = Vector3.new(900, 35, 0)
+            child.Parent = _G.b
+            _G.cast()
+            child.Parent = workspace
+            _G.cast()
+            child:Destroy()
+            _G.cast()
+            _G.a:Destroy()
+            _G.cast()
+            print(table.concat(_G.seen, " "))
+        "#);
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.run_script(caster);
+        rt.run_script(writer);
+        for _ in 0..3 {
+            rt.step(1.0 / 60.0);
+        }
+        let out: Vec<String> = rt.leave().output.into_iter().map(|(_, t)| t).collect();
+        assert!(out.iter().any(|l| l.starts_with("A B B - A A C A -")), "{out:?}");
     }
 
     #[test]

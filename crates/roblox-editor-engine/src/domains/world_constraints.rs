@@ -535,23 +535,24 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
         let v = {
             let w = world(lua)?;
             let d = w.d();
-            let fr = frames(d, r);
+            // (asked for only by the properties read off the two frames)
+            let fr = || frames(d, r);
             match (class, key) {
                 ("HingeConstraint", "CurrentAngle") => {
-                    fr.map(|(a0, a1)| signed_angle(a0.rot.x_axis, a0.rot.y_axis, a1.rot.y_axis))
+                    fr().map(|(a0, a1)| signed_angle(a0.rot.x_axis, a0.rot.y_axis, a1.rot.y_axis))
                 }
-                ("CylindricalConstraint", "CurrentAngle") => fr.map(|(a0, a1)| {
+                ("CylindricalConstraint", "CurrentAngle") => fr().map(|(a0, a1)| {
                     let (n, r0) = cyl_axes(d, r, &a0);
                     signed_angle(n, r0, a1.rot.y_axis)
                 }),
                 ("TorsionSpringConstraint", "CurrentAngle") => {
-                    fr.map(|(a0, a1)| a0.rot.y_axis.dot(a1.rot.y_axis).clamp(-1.0, 1.0).acos().to_degrees())
+                    fr().map(|(a0, a1)| a0.rot.y_axis.dot(a1.rot.y_axis).clamp(-1.0, 1.0).acos().to_degrees())
                 }
                 ("PrismaticConstraint" | "CylindricalConstraint" | "SlidingBallConstraint", "CurrentPosition") => {
-                    fr.map(|(a0, a1)| (a1.pos - a0.pos).dot(a0.rot.x_axis))
+                    fr().map(|(a0, a1)| (a1.pos - a0.pos).dot(a0.rot.x_axis))
                 }
                 ("RodConstraint" | "RopeConstraint", "CurrentDistance") | ("SpringConstraint", "CurrentLength") => {
-                    fr.map(|(a0, a1)| (a1.pos - a0.pos).length())
+                    fr().map(|(a0, a1)| (a1.pos - a0.pos).length())
                 }
                 ("CylindricalConstraint", "WorldRotationAxis") => {
                     let axis = refp(d, r, "Attachment0")
@@ -819,5 +820,73 @@ print("fluid-pass")
             let out = rt.leave().output;
             assert!(out.iter().any(|(l, t)| *l != Level::Error && t.contains(if on { "fluid-pass" } else { "fluid-off" })), "{out:?}");
         }
+    }
+
+    /// A constraint's readouts follow its attachments as they are at the read:
+    /// after a part moved, an attachment changed parts, or one was lost.
+    #[test]
+    fn constraint_readouts_follow_the_attachments() {
+        use crate::runtime::{RunMode, Runtime, World};
+        let mut d = Document::new_place();
+        let sss = d.find_child(d.dom.root_ref(), "ServerScriptService").unwrap();
+        let s = d.dom.insert(
+            sss,
+            InstanceBuilder::new("Script").with_property(
+                "Source",
+                r#"
+local function part(at)
+    local p = Instance.new("Part")
+    p.Anchored, p.CFrame, p.Parent = true, at, workspace
+    return p
+end
+local function turned(x, degrees) return CFrame.new(x, 0, 0) * CFrame.Angles(math.rad(degrees), 0, 0) end
+local a, b, c = part(CFrame.identity), part(turned(4, 30)), part(turned(9, 50))
+for _, case in {
+    { "HingeConstraint", "CurrentAngle", 30, 40, 50 },
+    { "CylindricalConstraint", "CurrentAngle", 30, 40, 50 },
+    { "TorsionSpringConstraint", "CurrentAngle", 30, 40, 50 },
+    { "CylindricalConstraint", "CurrentPosition", 4, 6, 9 },
+    { "PrismaticConstraint", "CurrentPosition", 4, 6, 9 },
+    { "RodConstraint", "CurrentDistance", 4, 6, 9 },
+    { "RopeConstraint", "CurrentDistance", 4, 6, 9 },
+    { "SpringConstraint", "CurrentLength", 4, 6, 9 },
+} do
+    local class, key = case[1], case[2]
+    local c0, c1 = Instance.new("Attachment", a), Instance.new("Attachment", b)
+    b.CFrame = turned(4, 30)
+    local joint = Instance.new(class)
+    joint.Attachment0, joint.Attachment1, joint.Parent = c0, c1, a
+    local function reads(want, when)
+        local got = joint[key]
+        assert(math.abs(math.abs(got) - want) < 1e-2, `{class}.{key} {when}: {got}, not {want}`)
+        assert(joint.Attachment0 == c0, when)
+    end
+    reads(case[3], "at first")
+    b.CFrame = turned(6, 40)
+    reads(case[4], "after its part moved")
+    c1.Parent = c
+    reads(case[5], "after its attachment changed parts")
+    c1.Parent = workspace.Terrain.Parent
+    reads(0, "with its attachment on no part")
+    c1.Parent = c
+    reads(case[5], "with it back")
+    joint.Attachment1 = nil
+    reads(0, "without an attachment")
+    joint.Attachment1 = c1
+    c1:Destroy()
+    reads(0, "with its attachment destroyed")
+    joint:Destroy()
+end
+print("readouts-pass")
+"#
+                .to_string(),
+            ),
+        );
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.run_script(s);
+        let out = rt.leave().output;
+        assert!(out.iter().any(|(l, t)| *l != Level::Error && t.contains("readouts-pass")), "{out:?}");
     }
 }
