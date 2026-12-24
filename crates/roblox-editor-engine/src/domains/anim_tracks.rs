@@ -2797,6 +2797,9 @@ pub fn throttled(lua: &Lua, animator: Ref) -> bool {
 
 fn step_filtered(lua: &Lua, only_owner: Option<Ref>, dt: f64) -> mlua::Result<()> {
     let _animator = roblox_editor_core::bench::scope("animator");
+    if only_owner.is_none() {
+        super::anim_clip_id::ahead(lua)?;
+    }
     let advance = roblox_editor_core::bench::scope("anim_tracks_advance");
     let (mut order, mut by_rig, mut track_vecs, mut rig_at, mut pose_tracks, mut rigs, mut history) = {
         let mut t = tracks(lua);
