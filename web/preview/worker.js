@@ -208,7 +208,7 @@ function playerWorker(simulationScript) {
   const audio = relayedAudio(post);
   self.__rswAudio = audio;
   self.__rswSleep = ms => new Promise(resolve => setTimeout(resolve, ms));
-  self.__rswSetPointerLock = on => post({type: 'lock', on});
+  self.__rswSetPointerLock = (on, held) => post({type: 'lock', on, held});
   self.__rswHaptics = (pad, levels) => post({type: 'haptics', pad, levels});
   let turned = [0, 0];
   self.__rswTakeLockDelta = () => {

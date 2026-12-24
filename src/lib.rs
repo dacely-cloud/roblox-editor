@@ -1588,7 +1588,7 @@ pub fn run() -> eframe::Result<()> {
             }
         };
         harness.film_shot = film.as_ref().and_then(offscreen::film::Film::shot);
-        let film_gui = film.as_ref().map(offscreen::film::Film::gui);
+        let filming = film.is_some();
         // Play's CoreScripts decode while the GPU device is made and the place opens.
         if harness.run.start_play {
             roblox_editor_player::play::prefetch_for_play();
@@ -1604,8 +1604,7 @@ pub fn run() -> eframe::Result<()> {
             },
             move |ctx, rs| {
                 let mut app = app::RobloxEditorApp::new_in(ctx, rs, None, open, harness, demo);
-                if let Some(gui) = film_gui {
-                    app.ed.ui.show_gui = gui;
+                if filming {
                     app.ed.ui.show_core_gui = false;
                 }
                 app
