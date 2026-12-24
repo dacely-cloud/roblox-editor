@@ -218,6 +218,7 @@ impl Harness {
                 run_frames: Vec::new(),
                 run_last: None,
                 run_playing: false,
+                scripts: Default::default(),
                 finished: false,
                 bench: None,
                 profile: None,

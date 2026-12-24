@@ -1917,6 +1917,7 @@ fn multi_client_harness_luau_client_targeting() {
         run_frames: Vec::new(),
         run_last: None,
         run_playing: true,
+        scripts: Default::default(),
         finished: false,
         held: 0.0,
     };
