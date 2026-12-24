@@ -35,6 +35,7 @@ pub mod avatar;
 pub mod fallback;
 pub mod float_mode;
 pub mod gui;
+mod font_check;
 pub mod font_enum;
 pub mod open_fonts;
 pub mod gui_modal;
