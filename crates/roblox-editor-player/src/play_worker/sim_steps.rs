@@ -78,6 +78,34 @@ fn held_keys(plan: &str) -> Vec<(usize, Vec<egui::Key>)> {
     plan.split_whitespace().map(parse).collect()
 }
 
+/// `SIM_PERF`: "steps ctl ack", as "server:479,client:480 /x/ctl /x/ack": perf counts only
+/// inside those steps (`perf record -D -1 --control fifo:/x/ctl,/x/ack`).
+struct PerfSteps {
+    steps: Vec<String>,
+    control: std::fs::File,
+    done: std::io::BufReader<std::fs::File>,
+}
+
+impl PerfSteps {
+    fn read(plan: &str) -> Self {
+        let mut parts = plan.split_whitespace();
+        let mut part = || parts.next().expect("SIM_PERF: steps, control and answer file");
+        let steps = part().split(',').map(str::to_owned).collect();
+        let control = std::fs::OpenOptions::new().write(true).open(part()).unwrap();
+        Self { steps, control, done: std::io::BufReader::new(std::fs::File::open(part()).unwrap()) }
+    }
+
+    fn has(&self, phase: &str, step: usize) -> bool {
+        self.steps.iter().any(|s| s.split_once(':').is_some_and(|(p, n)| p == phase && n.parse() == Ok(step)))
+    }
+
+    /// "enable" or "disable", answered before this returns.
+    fn tell(&mut self, word: &str) {
+        writeln!(self.control, "{word}").unwrap();
+        std::io::BufRead::read_line(&mut self.done, &mut String::new()).unwrap();
+    }
+}
+
 /// Presses and releases what changes between two sets of held keys.
 fn hold_keys(game: &mut Game, before: &[egui::Key], now: &[egui::Key]) {
     let event = |key: egui::Key, pressed| egui::Event::Key {
@@ -130,6 +158,7 @@ fn measure(
     drop(sim.capture());
     let keys = setting("SIM_KEYS").map(|plan| held_keys(&plan)).unwrap_or_default();
     let mut held: &[egui::Key] = &[];
+    let mut perf = setting("SIM_PERF").map(|plan| PerfSteps::read(&plan));
     let mut rows: Vec<Row> = Vec::with_capacity(steps * 3);
     for step in 0..steps {
         sim_clock::advance();
@@ -146,6 +175,10 @@ fn measure(
         }
         for phase in ["frame", "client", "server"] {
             bench::take_sections();
+            let mut watched = perf.as_mut().filter(|p| p.has(phase, step));
+            if let Some(p) = &mut watched {
+                p.tell("enable");
+            }
             let (cpu, work) = (cpu_ms(), bench::instructions());
             match phase {
                 "frame" => {
@@ -156,6 +189,9 @@ fn measure(
                 _ => sim.step(Side::Server, STEP as f32),
             }
             let work = bench::instructions().saturating_sub(work) as f64 / 1e6;
+            if let Some(p) = &mut watched {
+                p.tell("disable");
+            }
             rows.push(Row { phase, step, work, cpu: cpu_ms() - cpu, sections: bench::take_sections() });
         }
         for line in sim.game.log.drain(..) {
