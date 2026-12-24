@@ -211,6 +211,12 @@ impl History {
         self.data[..self.count].iter().sum::<f32>() / self.count as f32
     }
 
+    /// The mean of the newest few: what holds now, after a sudden change.
+    fn newest(&self) -> f32 {
+        let count = self.count.min(HISTORY / 4);
+        (1..=count).map(|back| self.data[(self.next + HISTORY - back) % HISTORY]).sum::<f32>() / count.max(1) as f32
+    }
+
     fn variance(&self) -> f32 {
         let average = self.mean();
         self.data[..self.count]
@@ -269,14 +275,17 @@ struct Page {
     /// The quickest average of the last moments and their length so far: a
     /// single hiccup is over before they are, so it is never the slowest.
     lasting: [f32; 2],
+    /// How long `slowest` counts: short at first, so that one heavy moment
+    /// is soon forgotten, and twice as long after each climb that did not last.
+    memory_ms: f32,
     /// How often each costly level was left (by level).
     left: [u8; 22],
     /// How many times longer the drawing took above each costly level than
     /// just below it, when it was last left.
     dearer: [f32; 22],
-    /// The costly level just left and what the drawing took above it, until
-    /// enough frames below it are there to compare.
-    comparing: Option<(u8, f32)>,
+    /// The levels just left (from, to) and what the drawing took before, until
+    /// enough frames are there to compare.
+    comparing: Option<(u8, u8, f32)>,
 }
 
 /// A page's first moments count for nothing: files and shaders still arrive (an estimate).
@@ -288,9 +297,9 @@ const PAGE_LASTING_MS: f32 = 3_000.0;
 const PAGE_CALM_MS: f32 = 120_000.0;
 /// The same for the other levels (an estimate).
 const PAGE_WAIT_MS: f32 = 15_000.0;
-/// How long a page remembers its slowest drawing (an estimate: longer than
-/// the pause between two fights in most games).
-const PAGE_MEMORY_MS: f32 = 180_000.0;
+/// How long a page remembers its slowest drawing, at first and at most
+/// (estimates: the longer one outlasts the pause between two fights in most games).
+const PAGE_MEMORY_MS: [f32; 2] = [45_000.0, 180_000.0];
 /// Samples or occlusion alone make no picture take longer than this many
 /// times: beyond it, the game itself drew less since (an estimate).
 const DEARER_MAX: f32 = 2.0;
@@ -300,6 +309,13 @@ const PHONE_PAGE_LEVEL: u8 = 3;
 /// The levels where the targets are made anew: ambient occlusion from 20,
 /// four samples below it. Under the lower one there is a single sample.
 const COSTLY: [u8; 2] = [17, 20];
+
+/// What a level's drawing takes, as a share of the highest level's (an
+/// estimate: a quarter for each costly level, a twentieth for the others). It
+/// only picks where a slow page lands; what is measured there decides the rest.
+fn drawing_share(level: u8) -> f32 {
+    COSTLY.iter().filter(|&&at| level < at).fold(0.95f32.powi(i32::from(MAX_LEVEL - level)), |share, _| share * 0.75)
+}
 
 const AUTO_QUALITY_KEY: &str = "auto_quality_level";
 
@@ -365,7 +381,7 @@ impl Automatic {
     /// The website player's automatic quality.
     pub fn for_page(phone: bool) -> Self {
         let max = if phone { PHONE_PAGE_LEVEL } else { MAX_LEVEL };
-        Self { level: max, page: Some(Page { max, age_ms: 0.0, late_ms: 0.0, calm_ms: 0.0, slowest: [0.0; 2], lasting: [f32::INFINITY, 0.0], left: [0; 22], dearer: [1.0; 22], comparing: None }), ..Self::default() }
+        Self { level: max, page: Some(Page { max, age_ms: 0.0, late_ms: 0.0, calm_ms: 0.0, slowest: [0.0; 2], lasting: [f32::INFINITY, 0.0], memory_ms: PAGE_MEMORY_MS[0], left: [0; 22], dearer: [1.0; 22], comparing: None }), ..Self::default() }
     }
 
     /// The last change of level, once.
@@ -380,15 +396,11 @@ impl Automatic {
         };
         if !up {
             // (levels between two costly ones draw nearly the same)
-            let costly = COSTLY.iter().rev().find(|&&at| self.level >= at);
-            if let Some(at) = costly {
-                return Some(at - 1);
-            }
-            // Far too slow: several at once, fewer changes and sooner quick
-            // (one for each tenth over the target, an estimate).
-            let over = self.times.mean() / TARGET_MS[usize::from(self.level - 1)] - 1.0;
-            let levels = (over * 10.0).clamp(1.0, 4.0) as u8;
-            return (self.level > 1).then(|| self.level.saturating_sub(levels).max(1));
+            let below = COSTLY.iter().rev().find(|&&at| self.level >= at).map_or(self.level, |at| *at) - 1;
+            // Straight to the highest level that should fit: a picture that is
+            // ten times too slow is not looked at on every level in between.
+            let now = self.times.newest() / drawing_share(self.level);
+            return (1..=below).rev().find(|&level| level == 1 || now * drawing_share(level) <= TARGET_MS[usize::from(level - 1)]);
         }
         let next = self.level + 1;
         if next > page.max || page.calm_ms < PAGE_WAIT_MS {
@@ -452,7 +464,7 @@ impl Automatic {
             if page.lasting[1] >= PAGE_LASTING_MS {
                 let [slowest, ago] = page.slowest;
                 let [lasted, length] = std::mem::replace(&mut page.lasting, [f32::INFINITY, 0.0]);
-                page.slowest = if ago > PAGE_MEMORY_MS {
+                page.slowest = if ago > page.memory_ms {
                     [lasted, 0.0]
                 } else if lasted >= slowest * 0.9 {
                     [lasted.max(slowest), 0.0]
@@ -463,8 +475,9 @@ impl Automatic {
             let late = average > TARGET_MS[row] + 2.0 && render_bound;
             page.late_ms = if late { page.late_ms + ms } else { 0.0 };
             page.calm_ms = if page.late_ms >= PAGE_LASTING_MS { 0.0 } else { page.calm_ms + ms };
-            if let Some((level, above)) = page.comparing.filter(|_| self.times.count == HISTORY) {
-                page.dearer[usize::from(level)] = (above / render_average.max(0.1)).clamp(1.0, DEARER_MAX);
+            if let Some((from, to, above)) = page.comparing.filter(|_| self.times.count == HISTORY) {
+                let dearer = (above / render_average.max(0.1)).clamp(1.0, DEARER_MAX);
+                COSTLY.into_iter().filter(|at| from >= *at && to < *at).for_each(|at| page.dearer[usize::from(at)] = dearer);
                 page.comparing = None;
             }
         }
@@ -523,9 +536,12 @@ impl Automatic {
             }
             page.late_ms = 0.0;
             page.lasting = [f32::INFINITY, 0.0];
+            if !up && self.last_up {
+                page.memory_ms = (page.memory_ms * 2.0).min(PAGE_MEMORY_MS[1]);
+            }
             for at in COSTLY.into_iter().filter(|at| previous >= *at && next < *at) {
                 page.left[usize::from(at)] += 1;
-                page.comparing = Some((at, self.render_times.mean()));
+                page.comparing = Some((previous, next, self.render_times.mean()));
             }
         }
         if std::env::var_os("ROBLOX_EDITOR_QUALITY_TRACE").is_some() {
@@ -604,6 +620,20 @@ mod tests {
         }
     }
 
+    /// A minute in which everything takes far too long (a throttled phone, a
+    /// place that loads): one step to a level that helps, and back up after it.
+    #[test]
+    fn a_page_drops_at_once_and_climbs_back() {
+        for heavy in [15.0, 60.0] {
+            let levels = page(false, 900.0, 4.0, |_, at| if (60.0..60.0 + heavy).contains(&at) { 305.0 } else { 6.0 });
+            assert_eq!(levels[1].1, 1, "{levels:?}");
+            assert!(levels[1].0 < 75.0, "{levels:?}");
+            let reached = |level: u8| levels.iter().skip(1).find(|l| l.1 >= level).map(|l| l.0 - 60.0 - heavy).unwrap();
+            assert!(reached(16) < 120.0 && reached(21) < 420.0, "{levels:?}");
+            assert_eq!(levels.last().unwrap().1, 21, "{levels:?}");
+        }
+    }
+
     /// A calm minute and a fight in turns: the level finds its place instead
     /// of following every fight.
     #[test]
@@ -645,9 +675,9 @@ mod tests {
     fn a_page_comes_back_from_a_slow_start_only_after_a_calm_time() {
         let levels = page(false, 900.0, 4.0, |_, at| if at < 12.0 { 40.0 } else { 6.0 });
         let lowest = levels.iter().map(|l| l.1).min().unwrap();
-        assert!((14..=19).contains(&lowest), "{levels:?}");
+        assert!((10..=19).contains(&lowest), "{levels:?}");
         assert_eq!(levels.last().unwrap().1, 21, "{levels:?}");
-        let up = levels.iter().find(|l| l.0 > 20.0).unwrap();
+        let up = levels.iter().find(|l| l.0 > 12.0 && l.1 >= COSTLY[0]).unwrap();
         assert!(up.0 > 120.0, "{levels:?}");
     }
 

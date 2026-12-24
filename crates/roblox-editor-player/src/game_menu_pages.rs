@@ -189,12 +189,12 @@ impl Game {
                 Rect::from_min_max(Pos2::new(r.max.x - 0.6 * w, r.min.y), r.max)
             };
             rects.insert("graphics", slider);
-            let selected = self.menu_slider(ui, p, slider, kind, level, interactive).unwrap_or(level);
-            if selected != level {
-                self.preview_quality = Some(QualityProfile::at(selected as u8));
-                self.page_quality = None;
+            let selected = self.menu_slider(ui, p, slider, kind, level, interactive);
+            if let Some(selected) = selected {
+                self.choose_quality(selected as u8);
                 ctx.request_repaint();
             }
+            let selected = selected.unwrap_or(level);
             p.text(
                 Pos2::new(if w < 440.0 { r.right() } else { slider.left() } - 10.0, r.center().y),
                 egui::Align2::RIGHT_CENTER,
