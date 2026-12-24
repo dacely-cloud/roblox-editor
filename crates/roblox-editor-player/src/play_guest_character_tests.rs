@@ -59,7 +59,12 @@ impl Pair {
                 let owns = p.client.play.as_ref().is_some_and(|s| s.guest.as_ref().is_some_and(|g| g.owns()));
                 owns && p.server.play.as_ref().unwrap().character.as_ref().is_some_and(|c| c.remote.is_some())
             });
-            pair.tick(60);
+            // (It is born 100 studs up and falls for about a second, more or
+            // less: steps are no measure of when it has landed, and the
+            // landing itself can shove it.)
+            let stands = "local root = plr.Character.HumanoidRootPart assert(math.abs(root.Position.Y - 3) < 0.1 and root.AssemblyLinearVelocity.Magnitude < 0.1, tostring(root.Position))";
+            pair.until_luau(Side::Client, &format!("local plr = game.Players.LocalPlayer {stands}"));
+            pair.until_luau(Side::Server, &format!("local plr = game.Players:GetPlayers()[1] {stands}"));
             check(&mut pair);
         }
     }
@@ -768,8 +773,9 @@ fn a_guest_lands_with_the_speed_of_its_fall() {
             p.on_client(&format!(
                 "local fell = math.sqrt(2 * workspace.Gravity * {height})
                  assert(_G.state == Enum.HumanoidStateType.Landed, tostring(_G.state))
-                 -- (the legs feel the floor before the body is down to its rest)
-                 assert(_G.v > fell * 0.8 and _G.v < fell + 1, `{height} studs: landed at {{_G.v}}, fell at {{fell}}`)
+                 -- (the legs feel the floor before the body is down to its rest, or in the frame
+                 -- after it: by then it has gained one frame's fall)
+                 assert(_G.v > fell * 0.8 and _G.v < fell + workspace.Gravity / 60, `{height} studs: landed at {{_G.v}}, fell at {{fell}}`)
                  assert((_G.played == true) == (_G.v > 75), `{height} studs: the landing sound at {{_G.v}}`)"
             ));
         }
