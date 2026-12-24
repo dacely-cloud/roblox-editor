@@ -634,7 +634,7 @@ mod tests {
             out.textures_delta.clear();
             game.film_drawn = true;
             let taken = film.after(&game, true);
-            assert!(film.failed.is_none() && !film.unloaded, "{:?}", film.failed);
+            assert!(film.failed.is_none() && film.missing.is_empty(), "{:?}", film.failed);
             let mut drawn = egui::Rect::NOTHING;
             for shape in &out.shapes {
                 if let egui::Shape::Mesh(mesh) = &shape.shape {
