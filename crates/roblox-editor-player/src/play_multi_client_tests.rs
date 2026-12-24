@@ -3203,3 +3203,27 @@ fn a_clients_weld_takes_no_part_of_the_servers_and_drives_its_own_car() {
     assert_eq!((seen.as_str(), kept.as_str()), ("drove true, together true, thrown true", "true"));
     game.stop_play(&mut ());
 }
+
+/// A client's NoCollisionConstraint holds for a sword it welds to its character from outside the
+/// model, against a bar of the server's and one of its own; a bar without one stops the walk.
+#[test]
+fn a_clients_pair_lets_its_welded_sword_through() {
+    let (mut game, seen) = with_own_parts(r#"
+        local at = game.Players:GetPlayers()[1].Character.HumanoidRootPart.Position
+        for name, x in { Open = 10, Shut = 30 } do
+            local bar = Instance.new("Part")
+            bar.Name, bar.Anchored, bar.Size, bar.Position, bar.Parent = name, true, Vector3.new(1, 3, 30), at + Vector3.new(x, 5, 0), workspace
+        end"#, r#"
+        local sword = part(Vector3.one, Vector3.new(2, 5, 0), { Massless = true })
+        weld("Weld", root, sword)
+        local own = part(Vector3.new(30, 3, 1), Vector3.new(20, 5, 0), { Anchored = true })
+        for _, bar in { workspace:WaitForChild("Open"), own } do
+            local pair = Instance.new("NoCollisionConstraint")
+            pair.Part0, pair.Part1, pair.Parent = sword, bar, sword
+        end
+        walk()
+        task.wait(3)
+        _G.seen = string.format("held at the last bar %s", tostring(ahead(sword) > 28 and ahead(sword) < 29.5))"#, 200);
+    assert_eq!(seen, "held at the last bar true");
+    game.stop_play(&mut ());
+}
