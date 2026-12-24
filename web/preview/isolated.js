@@ -8,7 +8,7 @@ function requestCrew(port) {
   port.addEventListener('message', function answer({data}) {
     if (data?.channel !== channel || data.type !== 'crew') return;
     port.removeEventListener('message', answer);
-    resolve(data.file instanceof Blob && data.file.size <= 128 * 1024 * 1024 ? data.file : null);
+    resolve(data.file instanceof Blob && data.file.size <= 64 * 1024 * 1024 ? data.file : null);
   });
   port.postMessage({channel, type: 'crew'});
   return promise;
@@ -22,7 +22,7 @@ function connectIsolatedPlayer() {
   const {port1, port2} = new MessageChannel();
   port1.onmessage = ({data}) => {
     port1.onmessage = null;
-    if (!(data instanceof Blob) || !data.size || data.size > 128 * 1024 * 1024) {
+    if (!(data instanceof Blob) || !data.size || data.size > 64 * 1024 * 1024) {
       port1.close();
       return;
     }

@@ -31,7 +31,7 @@ const html = Buffer.from(`<!doctype html><html lang="en"><head><meta charset="ut
 <output role="status">Starting preview…</output>
 <script type="module">${script}</script></body></html>`);
 const wasm = readFileSync(resolve(root, 'dist/preview/player_bg.wasm'));
-if (html.length > 2 * 1024 * 1024 || wasm.length > 128 * 1024 * 1024 || wasm.readUInt32LE() !== 0x6d736100)
+if (html.length > 2 * 1024 * 1024 || wasm.length > 64 * 1024 * 1024 || wasm.readUInt32LE() !== 0x6d736100)
   throw new Error('Invalid preview payload');
 const player = Buffer.concat([html, wasm]);
 writeFileSync(resolve(root, 'dist/preview.bin'), pack(player));
