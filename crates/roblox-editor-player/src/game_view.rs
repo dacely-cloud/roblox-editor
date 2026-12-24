@@ -238,9 +238,9 @@ pub struct LookGrab {
     /// Where the cursor was when the drag began; it is put back on release.
     pub start: Pos2,
     pub confined: bool,
-    frames: u32,
+    pub(crate) frames: u32,
     /// Consecutive frames the pointer still moved while supposedly locked.
-    moving: u32,
+    pub(crate) moving: u32,
 }
 
 /// The lock the page was last asked for: none, one that lasts, or one held by
@@ -527,6 +527,23 @@ impl Game {
                     || roblox_editor_engine::gui::share().core_menu_open))
     }
 
+    /// Whether the right button holds the camera's lock (LockCurrentPosition).
+    /// It does from the press that began the lock until the scripts have heard
+    /// that the button came up: what they ask for in between is only late. A
+    /// lock that they still want after that lasts, as one that was there before.
+    pub(crate) fn look_held_by_button(&mut self, behavior: u32, down: bool) -> bool {
+        // (scripts of the view's own thread run before the view of each frame)
+        let (sent, heard) = self.inputs.unwrap_or((self.frame_no, self.frame_no));
+        self.look_button = match self.look_button {
+            _ if behavior != 2 => None,
+            None => (down && self.game_grab.is_none()).then_some(u64::MAX),
+            Some(_) if down => Some(u64::MAX),
+            Some(u64::MAX) => Some(sent + 1),
+            Some(told) => (heard < told).then_some(told),
+        };
+        self.look_button.is_some()
+    }
+
     pub fn update_game_mouse(
         &mut self,
         ctx: &egui::Context,
@@ -625,6 +642,9 @@ impl Game {
         }
         let begin = if behavior == 1 { inside } else { resp.hovered() };
         let want = focused && behavior != 0 && (begin || self.game_grab.is_some());
+        let by_button = self.look_held_by_button(behavior, rmb_down);
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = by_button;
         if want && self.game_grab.is_none() {
             let start = ctx
                 .input(|i| i.pointer.latest_pos())
@@ -657,7 +677,7 @@ impl Game {
         #[cfg(target_arch = "wasm32")]
         {
             let want_lock = grabbed && roblox_editor_core::roblox_editor_settings::pointer_lock();
-            web_set_pointer_lock(0, want_lock, behavior == 2 && rmb_down);
+            web_set_pointer_lock(0, want_lock, by_button);
         }
         let mut fallback = false;
         if let Some(g) = self.game_grab.as_mut() {
