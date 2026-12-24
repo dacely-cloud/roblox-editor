@@ -2481,7 +2481,7 @@ fn affects_parent_draw(class: &str) -> bool {
                     }
                 }
                 doc::Mark::Tree(r) => {
-                    for d in doc.subtree(r) {
+                    for d in doc.walk(r) {
                         if !rig && doc.class_any(d).is_some_and(|c| crate::skin::rig_class(&c)) {
                             rig = self.rig_relevant(doc, d, &mut rigged);
                         }

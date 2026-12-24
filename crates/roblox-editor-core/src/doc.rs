@@ -247,6 +247,31 @@ impl Drop for SpilledBlobs {
     }
 }
 
+/// An instance and its descendants, breadth first (`Document::walk`).
+pub struct Subtree<'a> {
+    dom: &'a WeakDom,
+    /// The instance it starts at, with its children, until it was given out.
+    top: Option<(Ref, &'a [Ref])>,
+    queue: Vec<Ref>,
+    at: usize,
+}
+
+impl Iterator for Subtree<'_> {
+    type Item = Ref;
+
+    #[inline]
+    fn next(&mut self) -> Option<Ref> {
+        if let Some((r, children)) = self.top.take() {
+            self.queue.extend_from_slice(children);
+            return Some(r);
+        }
+        let r = *self.queue.get(self.at)?;
+        self.at += 1;
+        self.queue.extend_from_slice(self.dom.get_by_ref(r)?.children());
+        Some(r)
+    }
+}
+
 pub struct Document {
     pub dom: WeakDom,
     /// Removed instances wait here so undo can bring them back with the same refs.
@@ -2451,15 +2476,19 @@ impl Document {
 
     /// `r` and its descendants, whether in the DOM or removed (in limbo).
     pub fn subtree(&self, r: Ref) -> Vec<Ref> {
-        let dom = if self.dom.get_by_ref(r).is_some() {
-            &self.dom
-        } else {
-            &self.limbo
+        self.walk(r).collect()
+    }
+
+    /// `subtree` without its list. Every reader of the journal asks for every
+    /// changed tree, and nearly all of those are one instance alone: a model
+    /// that comes or goes marks each of its instances.
+    #[inline]
+    pub fn walk(&self, r: Ref) -> Subtree<'_> {
+        let (dom, top) = match self.dom.get_by_ref(r) {
+            Some(i) => (&self.dom, Some(i)),
+            None => (&self.limbo, self.limbo.get_by_ref(r)),
         };
-        if dom.get_by_ref(r).is_none() {
-            return vec![r];
-        }
-        dom.descendants_of(r).map(|i| i.referent()).collect()
+        Subtree { dom, top: Some((r, top.map_or(&[], |i| i.children()))), queue: Vec::new(), at: 0 }
     }
 
     /// A fresh place like the starter "Baseplate" template.
@@ -6808,8 +6837,8 @@ impl ClassIndex {
                 // Limbo and freed instances are pruned from the live list below.
                 continue;
             }
-            for instance in d.dom.descendants_of(t) {
-                let r = instance.referent();
+            for r in d.walk(t) {
+                let Some(instance) = d.dom.get_by_ref(r) else { break };
                 if want(instance.class.as_str()) {
                     if self.set.insert(r) {
                         self.list.push(r);
@@ -6824,7 +6853,7 @@ impl ClassIndex {
         // come back through `subtree`: drop whatever has left the DOM.
         if removed || tree {
             let before = self.list.len();
-            self.list.retain(|r| self.set.contains(r) && d.dom.get_by_ref(*r).is_some());
+            self.list.retain(|r| (!removed || self.set.contains(r)) && d.dom.get_by_ref(*r).is_some());
             if removed || self.list.len() != before {
                 self.set = self.list.iter().copied().collect();
                 changed = true;

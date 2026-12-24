@@ -688,7 +688,7 @@ impl ClientJoints {
                     match *m {
                         doc::Mark::Tree(t) => {
                             // (A removed subtree is read from limbo.)
-                            for r in cd.subtree(t) {
+                            for r in cd.walk(t) {
                                 let Some(i) = cd.instance_any(r) else { continue };
                                 if is_rig_controller(i.class.as_str()) {
                                     self.note_controller(cd, ws, r);
@@ -794,7 +794,7 @@ impl ClientJoints {
                         doc::Mark::Tree(t) => {
                             rest_dirty = true;
                             structure = true;
-                            for r in cd.subtree(t) {
+                            for r in cd.walk(t) {
                                 if wanted(cd, r) {
                                     self.joints.insert(r);
                                 } else {
@@ -1195,7 +1195,7 @@ impl ClientJoints {
                         }
                         cur = i.parent();
                     }
-                    for r in cd.subtree(t) {
+                    for r in cd.walk(t) {
                         if let Some(model) = self.joint_rig.get(&r).copied() {
                             self.drop_rig(model);
                         }

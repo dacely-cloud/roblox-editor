@@ -203,7 +203,7 @@ impl Game {
         let known = self.play.as_mut().and_then(|s| s.npcs.cands.take()).and_then(|mut cands| {
             for m in doc.marks_since(self.play.as_ref()?.npcs.cands_pos)? {
                 if let doc::Mark::Tree(t) = *m {
-                    cands.extend(doc.subtree(t).into_iter().filter(|r| doc.class_of(*r).is_some_and(|c| c == "Humanoid")));
+                    cands.extend(doc.walk(t).filter(|r| doc.class_of(*r).is_some_and(|c| c == "Humanoid")));
                 }
             }
             cands.retain(|&h| doc.class_of(h).is_some_and(|c| c == "Humanoid") && doc.is_ancestor(ws, h));
@@ -1248,7 +1248,7 @@ impl Game {
                 // (a seat that arrives in Play is heard as the others are)
                 for m in list {
                     if let doc::Mark::Tree(t) = *m {
-                        for r in self.doc.subtree(t) {
+                        for r in self.doc.walk(t) {
                             if seat_part(&self.doc, r) {
                                 s.physics.hear_touches(r);
                             }
@@ -1268,7 +1268,7 @@ impl Game {
                     for m in list {
                         match *m {
                             doc::Mark::Tree(t) => {
-                                for r in self.doc.subtree(t) {
+                                for r in self.doc.walk(t) {
                                     if self.doc.class_of(r).is_some_and(|c| c == "Humanoid") {
                                         if cands.insert(r) {
                                             npcs.scan_in = 0;
@@ -1297,7 +1297,7 @@ impl Game {
                 (doc::Marks::Some(list), None) => {
                     for m in list {
                         if let doc::Mark::Tree(t) = *m {
-                            if self.doc.subtree(t).into_iter().any(|r| self.doc.class_of(r).is_some_and(|c| c == "Humanoid")) {
+                            if self.doc.walk(t).any(|r| self.doc.class_of(r).is_some_and(|c| c == "Humanoid")) {
                                 npcs.scan_in = 0;
                                 break;
                             }
