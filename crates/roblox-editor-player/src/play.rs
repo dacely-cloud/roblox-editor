@@ -11222,6 +11222,9 @@ mod client_start_order_tests {
             game.inputs = Some((40, if heard { 9 } else { 8 }));
         };
         press(&mut game, true);
+        assert!(game.look_held_by_button(2, false), "the camera's script may have run before the release");
+        assert!(game.look_held_by_button(2, false));
+        game.inputs = Some((41, 10));
         assert!(!game.look_held_by_button(2, false), "wanted by scripts that know");
         assert!(!game.look_held_by_button(0, false));
         press(&mut game, false);

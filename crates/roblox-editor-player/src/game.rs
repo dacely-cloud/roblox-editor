@@ -166,9 +166,8 @@ pub struct Game {
     /// take holds the mouse until the button comes up (game_view
     /// `update_game_mouse`).
     pub right_pan: bool,
-    /// The right button began the camera's lock of the mouse. After it came up:
-    /// the input that tells the scripts (`look_held_by_button`).
-    pub(crate) look_button: Option<u64>,
+    /// The right button began the camera's lock of the mouse (`look_held_by_button`).
+    pub(crate) look_button: Option<crate::game_view::LookButton>,
     /// Where the scripts run beside the view: the last input sent to them, and
     /// the last one they had run with when they answered.
     pub(crate) inputs: Option<(u64, u64)>,
