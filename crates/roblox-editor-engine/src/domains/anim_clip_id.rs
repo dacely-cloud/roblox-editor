@@ -83,8 +83,9 @@ fn value(out: &mut Vec<u8>, v: &Variant) {
             out.push(b's');
             text(out, s.as_bytes());
         }
+        // (a script stores the text of an attribute as the one, a file as the other)
         Variant::BinaryString(s) => {
-            out.push(b'y');
+            out.push(b's');
             text(out, s.as_ref());
         }
         Variant::Attributes(all) => {
