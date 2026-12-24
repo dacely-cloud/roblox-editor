@@ -13827,6 +13827,8 @@ impl Renderer {
             ev.scene = None;
         }
         crate::skin::clear_slots();
+        crate::wrap::release();
+        crate::hsr::release();
         self.skin.clear();
 
         // Drop all loaded meshes and release their MeshPool slabs while

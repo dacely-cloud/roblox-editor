@@ -84,6 +84,11 @@ impl WorkerPreview {
         Ok(playing)
     }
 
+    /// The view's width and height, for `SimulationWorker.play`.
+    pub fn view(&self) -> Vec<f32> {
+        <[f32; 2]>::from(self.player.view()).to_vec()
+    }
+
     /// The scripts' next frame hears everything the player did until now.
     /// Empty while the GPU is behind: that frame would only wait there.
     pub fn controls(&mut self) -> Result<Vec<u8>, JsValue> {

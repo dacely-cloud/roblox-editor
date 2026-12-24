@@ -166,7 +166,7 @@ fn surface_composite(
     w: u32,
     h: u32,
 ) -> roblox_editor_core::assets::Composite {
-    let pack = || roblox_editor_core::texture::data_mip_chain(w, h, &pack_surface_maps(w, h, maps));
+    let pack = || roblox_editor_core::assets::Composite::packed_chain(w, h, pack_surface_maps(w, h, maps));
     let mask = || {
         let mask = maps.get(3).cloned().flatten();
         if maps.len() > 4 {
@@ -230,6 +230,17 @@ fn surface_inputs(
         ids.push(occlusion);
     }
     ids
+}
+
+/// The right button of a camera look that it began.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum LookButton {
+    Down,
+    /// It came up; the scripts hear of that with this input.
+    Up(u64),
+    /// They have run with it, last with this input. The camera's script of that
+    /// very frame may have run before it, so the next answer counts.
+    Heard(u64),
 }
 
 /// A right-drag camera look in progress: the cursor is hidden and grabbed.
@@ -536,10 +547,12 @@ impl Game {
         let (sent, heard) = self.inputs.unwrap_or((self.frame_no, self.frame_no));
         self.look_button = match self.look_button {
             _ if behavior != 2 => None,
-            None => (down && self.game_grab.is_none()).then_some(u64::MAX),
-            Some(_) if down => Some(u64::MAX),
-            Some(u64::MAX) => Some(sent + 1),
-            Some(told) => (heard < told).then_some(told),
+            None => (down && self.game_grab.is_none()).then_some(LookButton::Down),
+            Some(_) if down => Some(LookButton::Down),
+            Some(LookButton::Down) => Some(LookButton::Up(sent + 1)),
+            Some(LookButton::Up(told)) if heard >= told => Some(LookButton::Heard(heard)),
+            Some(LookButton::Heard(before)) if heard > before => None,
+            waiting => waiting,
         };
         self.look_button.is_some()
     }
@@ -1189,7 +1202,7 @@ impl Game {
             .filter_map(|r| {
                 let model = self.doc.dom.get_by_ref(*r).and_then(|h| self.doc.dom.get_by_ref(h.parent())).map(|a| a.parent())?;
                 match fitted(model) {
-                    roblox_editor_render::wrap::Lookup::Ready(fit) => fit.garments.iter().find(|g| g.handle == *r).map(|g| g.owner),
+                    roblox_editor_render::wrap::Lookup::Ready(fit) | roblox_editor_render::wrap::Lookup::Refitting(fit) => fit.garments.iter().find(|g| g.handle == *r).map(|g| g.owner),
                     _ => None,
                 }
             })
@@ -2307,8 +2320,10 @@ impl Game {
                     .get_by_ref(r)
                     .map(|i| i.parent())
                     .unwrap_or_else(Ref::none);
-                match fitted(model) {
-                    roblox_editor_render::wrap::Lookup::Ready(fit) => {
+                let look = fitted(model);
+                waiting |= matches!(look, roblox_editor_render::wrap::Lookup::Refitting(_));
+                match look {
+                    roblox_editor_render::wrap::Lookup::Ready(fit) | roblox_editor_render::wrap::Lookup::Refitting(fit) => {
                         // Each garment skinned to the body parts (wrap.rs), drawn with its main part.
                         for (gi, gm) in fit.garments.iter().enumerate().filter(|(_, g)| g.owner == r) {
                             let Some(palette) = roblox_editor_render::wrap::garment_palette(&self.doc, gm) else { continue };
