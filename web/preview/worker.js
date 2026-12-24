@@ -530,7 +530,7 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
       running = true;
       ready = false;
       if (!visible) actions.drawn();
-      simulation.postMessage({type: 'play', epoch: ++epoch});
+      simulation.postMessage({type: 'play', epoch: ++epoch, view: player.view()});
       return started.promise;
     },
     stop() {
@@ -659,7 +659,7 @@ function simulationWorker(host) {
       case 'play': {
         epoch = data.epoch;
         playing = true;
-        const bytes = simulation.play();
+        const bytes = simulation.play(...data.view);
         postMessage({type: 'pose', epoch, bytes, initial: true}, [bytes.buffer]);
         schedule();
         break;
