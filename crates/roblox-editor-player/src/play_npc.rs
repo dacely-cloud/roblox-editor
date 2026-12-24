@@ -760,8 +760,11 @@ impl Game {
                         if let Some(view) = n.view.as_ref() {
                             let now: HashSet<Ref> = view.parts.iter().copied().collect();
                             let mut changed: Vec<Ref> = Vec::new();
+                            // (in Ragdoll or Physics the parts are the general
+                            // physics' own bodies until the state ends)
+                            let own = s.physics.is_humanoid_articulated(model);
                             for &r in &view.parts {
-                                if s.physics.skip.insert(r) {
+                                if !own && s.physics.skip.insert(r) {
                                     changed.push(r);
                                 }
                             }
@@ -2202,6 +2205,73 @@ mod tests {
         "#;
         run(90, held);
         run(90, held);
+    }
+
+    /// In Physics and in Ragdoll the parts of an NPC are bodies of the general
+    /// physics. A script that changes anything inside the character then (an
+    /// attribute, a new NoCollisionConstraint) must not take them out of it:
+    /// the NPC hung in the air, and no later state came through.
+    #[test]
+    fn a_change_inside_a_loose_npc_leaves_it_in_the_physics() {
+        let mut game = Game::new(None);
+        game.start_play(RunMode::Run, &mut (), false, None);
+        let setup = r#"
+            _G.loose = {}
+            for i, state in { "Physics", "Ragdoll" } do
+                for j, change in { "none", "attribute", "pair" } do
+                    local at = Vector3.new(5000 + i * 40, 500, 5000 + j * 40)
+                    local floor = Instance.new("Part")
+                    floor.Anchored, floor.Size, floor.Position, floor.Parent = true, Vector3.new(30, 1, 30), at, workspace
+                    local npc = game.Players:CreateHumanoidModelFromDescription(Instance.new("HumanoidDescription"), Enum.HumanoidRigType.R15)
+                    npc:PivotTo(CFrame.new(at + Vector3.new(0, 60, 0)))
+                    npc.Parent = workspace
+                    npc.Humanoid:SetStateEnabled(Enum.HumanoidStateType.GettingUp, false)
+                    npc.Humanoid:ChangeState(Enum.HumanoidStateType[state])
+                    table.insert(_G.loose, { npc = npc, floor = floor, change = change, name = state .. " " .. change })
+                end
+            end
+        "#;
+        assert_eq!(game.run_luau(Side::Server, setup), None);
+        let ctx = egui::Context::default();
+        let tick = |game: &mut Game, n: usize| {
+            for _ in 0..n {
+                game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+            }
+        };
+        tick(&mut game, 6);
+        let change = r#"
+            for _, one in _G.loose do
+                one.from = one.npc.HumanoidRootPart.Position.Y
+                if one.change == "attribute" then
+                    one.npc.HumanoidRootPart:SetAttribute("Seen", 1)
+                elseif one.change == "pair" then
+                    local pair = Instance.new("NoCollisionConstraint")
+                    pair.Part0, pair.Part1, pair.Parent = one.npc.Head, one.floor, one.npc.HumanoidRootPart
+                end
+            end
+        "#;
+        assert_eq!(game.run_luau(Side::Server, change), None);
+        tick(&mut game, 20);
+        let falls = r#"
+            for i, one in _G.loose do
+                local root = one.npc.HumanoidRootPart
+                one.fell = one.from - root.Position.Y
+                assert(root.AssemblyLinearVelocity.Y < -40, one.name .. " speed " .. root.AssemblyLinearVelocity.Y)
+                assert(math.abs(one.fell - _G.loose[1].fell) < 0.5, one.name .. " fell " .. one.fell .. " and not " .. _G.loose[1].fell)
+                one.npc.Humanoid:ChangeState(Enum.HumanoidStateType.Freefall)
+            end
+        "#;
+        assert_eq!(game.run_luau(Side::Server, falls), None);
+        tick(&mut game, 120);
+        let stands = r#"
+            for _, one in _G.loose do
+                local state = one.npc.Humanoid:GetState()
+                assert(state == Enum.HumanoidStateType.Running, one.name .. " is " .. state.Name)
+                local over = one.npc.HumanoidRootPart.Position.Y - one.floor.Position.Y
+                assert(over > 2 and over < 5, one.name .. " stands at " .. over)
+            end
+        "#;
+        assert_eq!(game.run_luau(Side::Server, stands), None);
     }
 
     #[test]
