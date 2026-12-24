@@ -807,7 +807,10 @@ impl World {
     /// `push`, on top of what was asked for this frame.
     pub fn push_part(&mut self, part: Ref, root: Ref, push: Vec3) {
         let asked = self.velocity_requests.iter().rev().find(|q| q.part == root || q.part == part).map(|q| q.velocity);
-        let known = asked.or_else(|| self.velocities.get(&part).copied()).unwrap_or(Vec3::ZERO);
+        let known = asked
+            .or_else(|| domains::world::part::settled_speed(self, root))
+            .or_else(|| self.velocities.get(&part).copied())
+            .unwrap_or(Vec3::ZERO);
         self.velocity_requests.push(VelocityRequest { part, velocity: known + push, push: Some(push) });
     }
 
@@ -823,6 +826,9 @@ impl World {
             }
         }
         *self.velocities = stepped;
+        if let Some(d) = self.doc.as_ref() {
+            domains::world::part::settle(d);
+        }
     }
 
     /// A script gave `part` this velocity. A part outside the world keeps it for the body it
@@ -830,6 +836,7 @@ impl World {
     pub(crate) fn velocity_written(&mut self, part: Ref, v: Vec3) {
         self.velocities.insert(part, v);
         let d = self.d();
+        domains::world::part::speed_written(d, part);
         if self.moved.contains(&part) && !d.workspace().is_some_and(|ws| d.is_ancestor(ws, part)) {
             self.moved.remove(&part);
         }

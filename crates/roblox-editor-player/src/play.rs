@@ -9540,11 +9540,12 @@ impl Game {
             Some(input) => input,
             None => self.take_client_input(is_focused, display_keys),
         };
-        let client_own = self
+        let mut client_own = self
             .play
             .as_ref()
             .map(|s| s.client_sim.own_motion(&s.map.c2s))
             .unwrap_or_default();
+        client_own.extend(self.play.as_ref().and_then(|s| self.own_root_motion(s)));
         let mut client_velocities: rustc_hash::FxHashMap<Ref, Vec3> = {
             let mut v = rustc_hash::FxHashMap::with_capacity_and_hasher(
                 velocities.len() + client_own.len() + 1,
@@ -9873,7 +9874,10 @@ impl Game {
         let _cp = roblox_editor_core::bench::scope("p6e_client_physics");
         let mut client_fallen_signals: Vec<(Ref, Ref, Vec<Ref>)> = Vec::new();
         if let Some(s) = self.play.as_mut() {
-            let skipped = |r: &Ref| s.map.c2s.get(r).is_some_and(|sr| s.physics.skip.contains(sr));
+            let skipped = |r: &Ref| match s.map.c2s.get(r) {
+                Some(sr) => s.physics.skip.contains(sr),
+                None => s.physics.character_of(*r).is_some(),
+            };
             let mut vel: Vec<(Ref, glam::Vec3)> = match s.client.as_mut().and_then(|c| c.world.as_mut()) {
                 Some(w) => {
                     if let Some(writes) = &mut w.guest_writes {

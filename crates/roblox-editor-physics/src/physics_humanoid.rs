@@ -2144,11 +2144,18 @@ impl Physics {
     /// `owned_*` and `foreign*` collections before populating vehicle/assembly movers.
     pub fn set_client_movers(&mut self, cd: &Document, c2s: &roblox_editor_core::RefMap, client_model: Ref) {
         let Some(cws) = cd.workspace() else { return };
-        let all_movers: Vec<Ref> = cd
-            .dom
-            .descendants_of(client_model)
+        // What the client's joints add to the body has its movers with it, in the model or not.
+        let added: Vec<Ref> = self.hums.of_part.keys().copied()
+            .filter(|r| !c2s.contains_key(r) && cd.exists(*r) && !cd.is_ancestor(client_model, *r))
+            .collect();
+        let mut seen: HashSet<Ref> = HashSet::default();
+        let all_movers: Vec<Ref> = std::iter::once(client_model)
+            .chain(added)
+            .flat_map(|r| cd.dom.descendants_of(r))
             .filter(|i| is_mover_class(&i.class))
             .map(|i| i.referent())
+            // (an added part may lie in another one)
+            .filter(|r| seen.insert(*r))
             .collect();
         for r in all_movers {
             // Replicated mover on the character (e.g. a server-spawned VectorForce
@@ -2198,7 +2205,7 @@ impl Physics {
                 continue;
             }
             let Some(mut m) = read_mover(cd, cws, r) else { continue };
-            let Some(sp) = c2s.get(&m.part).copied() else { continue };
+            let Some(sp) = self.client_body_part(c2s, m.part) else { continue };
             // The fallback's velocity and orientation servos compute a wrench for
             // one world tick. An adaptive body may integrate it over several
             // ticks at once, so a rigid correction can overshoot and grow.
@@ -2219,7 +2226,8 @@ impl Physics {
                 self.hums.desc_remap.insert(m.part, sp);
                 let parts = [m.att0, m.att1].into_iter().flatten()
                     .filter_map(|a| roblox_editor_core::body::attachment_part(cd, a));
-                self.hums.desc_remap.extend(parts.filter_map(|p| c2s.get(&p).map(|s| (p, *s))));
+                let ends: Vec<(Ref, Ref)> = parts.filter_map(|p| Some((p, self.client_body_part(c2s, p)?))).collect();
+                self.hums.desc_remap.extend(ends);
                 let desc = self.studio_desc(cd, cws, r);
                 self.hums.desc_remap.clear();
                 if let Some(desc) = desc {
@@ -2235,7 +2243,7 @@ impl Physics {
                     continue;
                 }
                 let parent = cd.dom.get_by_ref(ar).map(|i| i.parent()).unwrap_or_else(Ref::none);
-                let Some(spart) = c2s.get(&parent).copied() else {
+                let Some(spart) = self.client_body_part(c2s, parent) else {
                     *a = None;
                     continue;
                 };
@@ -2247,6 +2255,12 @@ impl Physics {
             }
             self.hums.foreign.insert(r, m);
         }
+    }
+
+    /// The part physics knows the client's `part` by: the server's one of it, or the part itself
+    /// where only the client has it and it belongs to a character's body.
+    pub fn client_body_part(&self, c2s: &roblox_editor_core::RefMap, part: Ref) -> Option<Ref> {
+        c2s.get(&part).copied().or_else(|| self.hums.of_part.contains_key(&part).then_some(part))
     }
 
     /// Clears all per-frame client-owned / foreign movers before populating

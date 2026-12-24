@@ -500,10 +500,11 @@ impl Game {
         let model_c = s.map.s2c.get(&model).copied();
         // (In the Physics and Ragdoll states every limb is a body of its own and takes its own.)
         let limbs = s.physics.is_humanoid_articulated(model);
+        // (The assembly's root, which a script's write goes to, may be a part only the client has.)
+        let in_body = |r: &Ref| s.physics.client_body_part(&s.map.c2s, *r).and_then(|p| s.physics.character_of(p)) == Some(model);
         let reqs: Vec<(Ref, Vec3)> = match s.client.as_mut().and_then(|c| c.world.as_mut()) {
             Some(w) => {
-                let own = |r: &Ref| s.map.c2s.get(r).is_some_and(|sr| s.physics.character_of(*sr) == Some(model));
-                w.velocity_requests.extract_if(.., |q| own(&q.part)).map(|q| (q.part, q.velocity)).collect()
+                w.velocity_requests.extract_if(.., |q| in_body(&q.part)).map(|q| (q.part, q.velocity)).collect()
             }
             None => Vec::new(),
         };
@@ -519,12 +520,12 @@ impl Game {
         // … and AssemblyAngularVelocity (T16: a Ragdoll given a spin) and angular impulses.
         if let Some(cid) = s.other_doc.as_ref().map(|d| d.id) {
             let spins = roblox_editor_physics::physics::live::take_spins_of(cid, |r| {
-                s.map.c2s.get(&r).is_some_and(|sr| s.physics.character_of(*sr) == Some(model))
+                s.physics.client_body_part(&s.map.c2s, r).and_then(|p| s.physics.character_of(p)) == Some(model)
             });
             if !char_server_owned {
                 for (r, w, add) in spins {
                     if add || limbs {
-                        s.physics.set_spin(s.map.c2s[&r], w, add);
+                        s.physics.set_spin(s.map.c2s.get(&r).copied().unwrap_or(r), w, add);
                     } else {
                         s.physics.set_humanoid_velocity(model, None, Some(w));
                     }
@@ -1788,17 +1789,20 @@ impl Game {
         if roblox_editor_engine::runtime::domains::world::part::with_graph(d, |g| g.grounded(d, root_d)) {
             return None;
         }
-        let (other, frame) = Self::joined_outside(d, model_d, root_d)?;
+        // (what only the client has is the character's own body: `client_extra_parts`)
+        let own = |r: Ref| client.is_some() && !s.map.c2s.contains_key(&r) && !Self::other_humanoid(d, model_d, r);
+        let (other, frame) = Self::joined_outside(d, model_d, root_d, own)?;
         let other = to_world(other)?;
         let at = roblox_editor_render::scene::xform_of(&self.doc, other)?;
         Some((other, cf_mul(&at, &frame)))
     }
 
     /// The part outside `model` a rigid joint holds it by, when its
-    /// assembly's root is outside it, and its root in that part's frame.
-    pub(super) fn joined_outside(d: &Document, model: Ref, root: Ref) -> Option<(Ref, Xform)> {
+    /// assembly's root is outside it, and its root in that part's frame. `own`: parts that are the
+    /// character's though they lie elsewhere.
+    pub(super) fn joined_outside(d: &Document, model: Ref, root: Ref, own: impl Fn(Ref) -> bool) -> Option<(Ref, Xform)> {
         use roblox_editor_engine::ltypes::{cf_inv, cf_mul};
-        let mine = |r: Ref| d.is_ancestor(model, r);
+        let mine = |r: Ref| d.is_ancestor(model, r) || own(r);
         let identity = Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY };
         let (part, other, frame) = roblox_editor_engine::runtime::domains::world::part::with_graph(d, |g| {
             if mine(g.root(d, root)) {
@@ -1822,25 +1826,7 @@ impl Game {
                     if mine(other) || !members.contains(&other) {
                         return None;
                     }
-                    // other⁻¹ · p: Part1 = Part0 · C0 · Transform · C1⁻¹; a
-                    // WeldConstraint keeps the offset its parts have.
-                    let frame = match (ji.class != "WeldConstraint").then(|| roblox_editor_core::body::joint_frames_for(d, ji)).flatten() {
-                        Some((p0, _, c0, c1)) => {
-                            let t = match ji.properties.get(&rbx_dom_weak::ustr("Transform")) {
-                                Some(Variant::CFrame(c)) => Xform::from_cframe(c),
-                                _ => identity,
-                            };
-                            let edge = cf_mul(&cf_mul(&c0, &t), &cf_inv(&c1));
-                            if p0 == other { edge } else { cf_inv(&edge) }
-                        }
-                        None => match roblox_editor_core::body::weld_offset(d, j) {
-                            Some(rel) => if a == other { rel } else { cf_inv(&rel) },
-                            None => {
-                                let (po, pp) = (roblox_editor_render::scene::xform_of(d, other)?, roblox_editor_render::scene::xform_of(d, p)?);
-                                cf_mul(&cf_inv(&po), &pp)
-                            }
-                        },
-                    };
+                    let frame = Self::joint_offset(d, j, other, p)?;
                     Some((p, other, frame))
                 })
             })
@@ -1855,9 +1841,29 @@ impl Game {
         Some((other, cf_mul(&frame, &to_root)))
     }
 
-    /// Client-only `BasePart`s under the owning client's character model that
-    /// are rigidly welded to the character (e.g. a custom gravity sphere collider
-    /// welded to `HumanoidRootPart`), returned as `(client_ref, local_xform_from_root)`.
+    /// How the character's assembly moves, under its root part where that is one only the client
+    /// has (a car it made itself, heavier than the character): scripts read an assembly's speed
+    /// at its root. (velocity of the centre of mass, spin, that centre)
+    pub(super) fn own_root_motion(&self, s: &PlaySession) -> Option<(Ref, (Vec3, Vec3, Vec3))> {
+        let (ch, cd) = (s.character.as_ref()?, s.other_doc.as_ref()?);
+        let croot = *s.map.s2c.get(&ch.rig.root)?;
+        let top = roblox_editor_engine::runtime::domains::world::part::with_graph(cd, |g| g.root(cd, croot));
+        if s.map.c2s.contains_key(&top) || s.physics.character_of(top) != Some(ch.model) {
+            return None;
+        }
+        let spin = roblox_editor_physics::physics::live::with_stats(self.doc.id, |x| x.spin.get(&ch.rig.root).copied()).flatten();
+        let (w, com) = spin.unwrap_or_default();
+        Some((top, (ch.velocity, w, com)))
+    }
+
+    /// The parts that only the owning client has and that its joints make one assembly with
+    /// its character, as `(client_ref, local_xform_from_root)`: they are the character's body,
+    /// as its own parts are (its weight, what it runs into, what it pushes), in whichever
+    /// instance they lie. (Roblox docs, Assemblies: parts connected by rigid joints are one
+    /// body.) What the server has is not among them, whatever the client welds: a weld only the
+    /// client has gives it no part of the server's. The walk ends too at an Anchored part, which
+    /// holds the character (`root_anchored`), and at another Humanoid's model, which is a body
+    /// of its own (`weld_hold` says which of two joined ones carries the other).
     fn client_extra_parts(
         doc: &Document,
         s: &PlaySession,
@@ -1865,7 +1871,7 @@ impl Game {
         root: Ref,
         base_local: &HashMap<Ref, Xform>,
     ) -> Vec<(Ref, Xform)> {
-        use roblox_editor_engine::ltypes::{cf_inv, cf_mul};
+        use roblox_editor_engine::ltypes::cf_mul;
         if s.character_server_owned(doc) {
             return Vec::new();
         }
@@ -1876,85 +1882,79 @@ impl Game {
         if !cd.exists(cm) || !cd.exists(croot) {
             return Vec::new();
         }
-        let mut client_parts_order: Vec<Ref> = Vec::new();
-        let mut client_parts: HashSet<Ref> = HashSet::new();
-        let mut joints: Vec<(Ref, bool)> = Vec::new();
-        for i in cd.dom.descendants_of(cm) {
-            let r = i.referent();
-            match i.class.as_str() {
-                "Weld" | "Snap" | "ManualWeld" | "Motor6D" => joints.push((r, false)),
-                "WeldConstraint" => joints.push((r, true)),
-                // (its class last: nearly every part is the server's too)
-                class if !s.map.c2s.contains_key(&r) && doc::is_a(class, "BasePart") && client_parts.insert(r) => client_parts_order.push(r),
-                _ => {}
+        let _sc = roblox_editor_core::bench::scope("pl_client_assembly");
+        roblox_editor_engine::runtime::domains::world::part::with_graph(cd, |g| {
+            let members = g.assembly(croot);
+            if members.iter().all(|r| s.map.c2s.contains_key(r)) {
+                return Vec::new();
             }
-        }
-        if client_parts.is_empty() {
-            return Vec::new();
-        }
-        joints.retain(|&(r, _)| !matches!(cd.prop(r, "Enabled"), Some(Variant::Bool(false))));
-        if joints.is_empty() {
-            return Vec::new();
-        }
-        let ident = Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY };
-        let mut placed: HashMap<Ref, Xform> = HashMap::with_capacity(base_local.len() + client_parts.len() + 1);
-        placed.insert(croot, ident);
-        for (&sr, &xf) in base_local {
-            if let Some(&cr) = s.map.s2c.get(&sr) {
-                placed.insert(cr, xf);
-            }
-        }
-        let ref_of = |r: Ref, k: &str| match cd.prop(r, k) {
-            Some(Variant::Ref(p)) if p.is_some() => Some(p),
-            _ => None,
-        };
-        let cf_of = |r: Ref, k: &str| match cd.prop(r, k) {
-            Some(Variant::CFrame(c)) => Xform::from_cframe(&c),
-            _ => ident,
-        };
-        loop {
-            let mut progress = false;
-            for &(j, is_constraint) in &joints {
-                let (Some(p0), Some(p1)) = (ref_of(j, "Part0"), ref_of(j, "Part1")) else { continue };
-                let has0 = placed.contains_key(&p0);
-                let has1 = placed.contains_key(&p1);
-                if has0 == has1 {
-                    continue;
-                }
-                let target = if has0 { p1 } else { p0 };
-                if !client_parts.contains(&target) {
-                    continue;
-                }
-                let rel = if is_constraint {
-                    let (Some(x0), Some(x1)) = (
-                        roblox_editor_render::scene::xform_of(cd, p0),
-                        roblox_editor_render::scene::xform_of(cd, p1),
-                    ) else {
+            let anchored = |r: Ref| matches!(cd.prop(r, "Anchored"), Some(Variant::Bool(true)));
+            let mut at: HashMap<Ref, Xform> = HashMap::with_capacity(members.len());
+            at.insert(croot, Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY });
+            let mut queue = std::collections::VecDeque::from([croot]);
+            let mut found = Vec::new();
+            while let Some(p) = queue.pop_front() {
+                for j in g.joints_of(p) {
+                    if !roblox_editor_core::body::is_rigid_joint_inst(cd, j) || !roblox_editor_core::body::joint_enabled(cd, j) {
                         continue;
-                    };
-                    cf_mul(&cf_inv(&x0), &x1)
-                } else {
-                    let c0 = cf_of(j, "C0");
-                    let c1 = cf_of(j, "C1");
-                    let tr = if cd.class_of(j).as_deref() == Some("Motor6D") { cf_of(j, "Transform") } else { ident };
-                    cf_mul(&cf_mul(&c0, &tr), &cf_inv(&c1))
-                };
-                let xf = if has0 {
-                    cf_mul(&placed[&p0], &rel)
-                } else {
-                    cf_mul(&placed[&p1], &cf_inv(&rel))
-                };
-                placed.insert(target, xf);
-                progress = true;
+                    }
+                    let Some((a, b)) = roblox_editor_core::body::joint_parts(cd, j) else { continue };
+                    let other = if a == p { b } else { a };
+                    if at.contains_key(&other) || !g.joined(croot, other) {
+                        continue;
+                    }
+                    if let Some(sr) = s.map.c2s.get(&other) {
+                        let Some(local) = base_local.get(sr) else { continue };
+                        at.insert(other, *local);
+                    } else {
+                        if anchored(other) || Self::other_humanoid(cd, cm, other) {
+                            continue;
+                        }
+                        let Some(rel) = Self::joint_offset(cd, j, p, other) else { continue };
+                        let local = cf_mul(&at[&p], &rel);
+                        at.insert(other, local);
+                        found.push((other, local));
+                    }
+                    queue.push_back(other);
+                }
             }
-            if !progress {
-                break;
+            found
+        })
+    }
+
+    /// Whether `part` lies in the model of a Humanoid that isn't `model`'s.
+    fn other_humanoid(d: &Document, model: Ref, part: Ref) -> bool {
+        let mut at = d.dom.get_by_ref(part).map(|i| i.parent());
+        while let Some(i) = at.filter(|r| *r != model).and_then(|r| d.dom.get_by_ref(r)).filter(|i| i.class != "Workspace") {
+            if i.children().iter().any(|c| d.dom.get_by_ref(*c).is_some_and(|c| c.class == "Humanoid")) {
+                return true;
+            }
+            at = Some(i.parent());
+        }
+        false
+    }
+
+    /// `to` in `from`'s frame, as the rigid joint `j` between the two holds it:
+    /// Part1 = Part0 · C0 · Transform · C1⁻¹; a WeldConstraint keeps the offset its parts have.
+    fn joint_offset(d: &Document, j: Ref, from: Ref, to: Ref) -> Option<Xform> {
+        use roblox_editor_engine::ltypes::{cf_inv, cf_mul};
+        let ji = d.dom.get_by_ref(j)?;
+        if ji.class != "WeldConstraint" {
+            if let Some((p0, _, c0, c1)) = roblox_editor_core::body::joint_frames_for(d, ji) {
+                let t = match ji.properties.get(&rbx_dom_weak::ustr("Transform")) {
+                    Some(Variant::CFrame(c)) => Xform::from_cframe(c),
+                    _ => Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY },
+                };
+                let edge = cf_mul(&cf_mul(&c0, &t), &cf_inv(&c1));
+                return Some(if p0 == from { edge } else { cf_inv(&edge) });
             }
         }
-        client_parts_order
-            .into_iter()
-            .filter_map(|cr| placed.get(&cr).map(|&xf| (cr, xf)))
-            .collect()
+        if let Some(rel) = roblox_editor_core::body::weld_offset(d, j) {
+            let (p0, _) = roblox_editor_core::body::joint_parts(d, j)?;
+            return Some(if p0 == from { rel } else { cf_inv(&rel) });
+        }
+        let (pf, pt) = (roblox_editor_render::scene::xform_of(d, from)?, roblox_editor_render::scene::xform_of(d, to)?);
+        Some(cf_mul(&cf_inv(&pf), &pt))
     }
 
     /// Builds the character's body when it has none (spawn, a rebuilt world).

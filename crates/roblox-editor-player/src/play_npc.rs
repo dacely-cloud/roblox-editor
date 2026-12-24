@@ -795,7 +795,7 @@ impl Game {
             let grounded = roblox_editor_engine::runtime::domains::world::part::with_graph(&self.doc, |g| g.grounded(&self.doc, root));
             let hold = match seat {
                 Some(seat) => self.seat_hold(seat).map(|at| (seat, at)),
-                None => Self::joined_outside(&self.doc, model, root).and_then(|(part, frame)| {
+                None => Self::joined_outside(&self.doc, model, root, |_| false).and_then(|(part, frame)| {
                     let at = roblox_editor_render::scene::xform_of(&self.doc, part)?;
                     Some((part, roblox_editor_engine::ltypes::cf_mul(&at, &frame)))
                 }),

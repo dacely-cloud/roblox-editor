@@ -3152,14 +3152,16 @@ impl Physics {
         // random refs the same place went another way on every run.
         let mut all: Vec<Ref> = all.into_iter().filter(|r| !support.contains(r)).collect();
         all.sort_by_cached_key(|r| self.part_order(*r));
-        let mut prev_vel: HashMap<Ref, (Vec3, Vec3)> = HashMap::default();
+        // (with the centre of mass that velocity is of, from the part, which a script may move)
+        let mut prev_vel: HashMap<Ref, (Vec3, Vec3, rp::Vector)> = HashMap::default();
         for r in &all {
             if let Some(b) = self.body_of(*r).and_then(|h| self.world.bodies.get(h)) {
                 if b.is_dynamic() {
                     let v = gv(b.linvel());
                     let w = gv(b.angvel());
                     if v != Vec3::ZERO || w != Vec3::ZERO {
-                        prev_vel.insert(*r, (v, w));
+                        let at = *b.position() * self.parts.get(r).map_or(rp::Pose::IDENTITY, |p| p.local);
+                        prev_vel.insert(*r, (v, w, at.inverse() * b.center_of_mass()));
                     }
                 }
             }
@@ -3295,7 +3297,7 @@ impl Physics {
         doc: &Document,
         group: &[Ref],
         info: &HashMap<Ref, (Xform, Sig)>,
-        prev_vel: &HashMap<Ref, (Vec3, Vec3)>,
+        prev_vel: &HashMap<Ref, (Vec3, Vec3, rp::Vector)>,
         held: bool,
         groups: &GroupSnapshot,
     ) {
@@ -3312,7 +3314,7 @@ impl Physics {
             // (applied after the members' conveyors are read, which it outranks)
             let retained = if !held && !filtered_out && !prev_vel.is_empty() {
                 group.iter().find_map(|r| {
-                    let &(v, _) = prev_vel.get(r)?;
+                    let &(v, ..) = prev_vel.get(r)?;
                     (v != Vec3::ZERO && v.is_finite() && matches!(doc.prop(*r, "Anchored"), Some(Variant::Bool(true))))
                         .then_some(v)
                 })
@@ -3407,12 +3409,14 @@ impl Physics {
         // whose Velocity is set before unanchoring), or read saved Velocity.
         let mut init_lin = Vec3::ZERO;
         let mut init_ang = Vec3::ZERO;
+        let mut was_centre = None;
         for &r in std::iter::once(&root).chain(group.iter().filter(|r| **r != root)) {
             let anch = self.anchored_vel.remove(&r);
             if init_lin == Vec3::ZERO {
-                if let Some((v, w)) = prev_vel.get(&r) {
+                if let Some((v, w, centre)) = prev_vel.get(&r) {
                     if v.is_finite() {
                         init_lin = *v;
+                        was_centre = Some(pose(&info[&r].0) * *centre);
                     }
                     if init_ang == Vec3::ZERO && w.is_finite() {
                         init_ang = *w;
@@ -3545,6 +3549,12 @@ impl Physics {
         // Movers need the mass before the next step computes it.
         if let Some(b) = self.world.bodies.get_mut(body) {
             b.recompute_mass_properties_from_colliders(&self.world.colliders);
+            // What comes off a turning assembly, or stays of it, goes on as fast as the whole
+            // moved where its own centre of mass is.
+            if let Some(was) = was_centre.filter(|_| init_ang != Vec3::ZERO) {
+                let v = init_lin + init_ang.cross(gv(b.center_of_mass()) - gv(was));
+                b.set_linvel(rv(v), true);
+            }
         }
         let (ownership_center, ownership_radius) = {
             // The slot-0 box (STEP §3.4 [S2]: Studio): the

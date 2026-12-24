@@ -101,6 +101,13 @@ pub struct Graph {
     roots: Vec<(Ref, bool)>,
     /// Unanchored part in a multi-anchored component → the anchored part that claimed it.
     claimed_roots: HashMap<Ref, Ref>,
+    /// The root each part had when physics last published how it moves, for the parts whose
+    /// assembly has changed since (`settle`): what comes apart moves on as the whole did.
+    settled: HashMap<Ref, Ref>,
+    /// The same for the members of a group that others joined since and that aren't in `settled`.
+    settled_group: HashMap<usize, Ref>,
+    /// Physics has published once: before that, and in Edit, there is nothing to remember.
+    published: bool,
     /// Joint or constraint under Workspace/WorldModel/JointsService → what it adds.
     recs: HashMap<Ref, JointRec>,
     /// Active articulated joints, kept apart from rigid assemblies.
@@ -209,6 +216,18 @@ fn live_motion(w: &World, root: Ref) -> Option<LiveMotion> {
     let spin = roblox_editor_physics::physics::live::with_stats(d.id, |s| s.spin.get(&root).copied())?;
     if anchored(d, root) || world_root_of(d, root) != d.workspace() {
         return None;
+    }
+    // Its assembly has come apart, grown or got another root since physics spoke: it moves on as
+    // the whole did where its own centre of mass is.
+    if let Some(was) = with_graph(d, |g| g.settled_root(root)).filter(|was| w.moved.contains(was)) {
+        if let Some(&linear) = w.velocities.get(&was) {
+            let spin = roblox_editor_physics::physics::live::with_stats(d.id, |s| s.spin.get(&was).copied()).flatten();
+            let Some((angular, com)) = spin.filter(|(angular, _)| *angular != Vec3::ZERO) else {
+                return Some(LiveMotion { linear, angular: Vec3::ZERO, com: None });
+            };
+            let own = assembly_mass(d, root).1;
+            return Some(LiveMotion { linear: linear + angular.cross(own - com), angular, com: Some(own) });
+        }
     }
     let written = |keys: [&str; 2]| match w.moved.contains(&root) {
         true => Vec3::ZERO,
@@ -1046,6 +1065,24 @@ impl Graph {
         base
     }
 
+    /// Keeps under which root physics last published the parts of group `gi`, which is about to go.
+    fn settled_as(&mut self, gi: usize, members: &[Ref]) {
+        if !self.published {
+            return;
+        }
+        let root = self.settled_group.remove(&gi).unwrap_or(self.roots[gi].0);
+        for &p in members {
+            let was = self.claimed_roots.get(&p).copied().unwrap_or(root);
+            self.settled.entry(p).or_insert(was);
+        }
+    }
+
+    /// The root under which physics last published `r`, where its assembly has changed since.
+    /// None too where a script has given it a speed since (`speed_written`).
+    fn settled_root(&self, r: Ref) -> Option<Ref> {
+        self.settled.get(&r).or_else(|| self.settled_group.get(self.group.get(&r)?)).copied().filter(|was| was.is_some())
+    }
+
     /// Takes `p`'s assembly apart, queueing its parts to be grouped again;
     /// `was` notes each part's old assembly (numbered in `olds`) and place.
     fn dissolve(
@@ -1058,6 +1095,7 @@ impl Graph {
     ) {
         let Some(gi) = self.group.remove(&p) else { return };
         let members = std::mem::take(&mut self.groups[gi]);
+        self.settled_as(gi, &members);
         self.roots[gi] = (Ref::none(), false);
         self.free.push(gi);
         let id = *olds;
@@ -1138,16 +1176,26 @@ impl Graph {
                 })
                 .max_by_key(|gi| self.groups[*gi].len());
             let mut base = big.map(|gi| std::mem::take(&mut self.groups[gi])).unwrap_or_default();
+            if let Some(gi) = big.filter(|_| self.published) {
+                self.settled_group.entry(gi).or_insert(self.roots[gi].0);
+            }
             let mut inserts: Vec<Ref> = Vec::new();
             for u in &units {
                 match *u {
                     Unit::Group(gi) if Some(gi) != big => {
-                        inserts.append(&mut self.groups[gi]);
+                        let members = std::mem::take(&mut self.groups[gi]);
+                        self.settled_as(gi, &members);
+                        inserts.extend(members);
                         self.roots[gi] = (Ref::none(), false);
                         self.free.push(gi);
                     }
                     Unit::Group(_) => {}
-                    Unit::Part(p) => inserts.push(p),
+                    Unit::Part(p) => {
+                        if self.published {
+                            self.settled.entry(p).or_insert(p);
+                        }
+                        inserts.push(p);
+                    }
                 }
             }
             // `dp`'s parts in it: out, when their place may have changed.
@@ -1326,6 +1374,35 @@ pub fn with_graph<R>(d: &Document, f: impl FnOnce(&Graph) -> R) -> R {
         };
         f(&gs[i].1)
     })
+}
+
+/// Physics has published how the assemblies of `d` move as they are now.
+pub(crate) fn settle(d: &Document) {
+    with_graph(d, |_| ());
+    GRAPHS.with(|gs| {
+        if let Some((_, g)) = gs.borrow_mut().iter_mut().find(|(id, _)| *id == d.id) {
+            g.published = true;
+            g.settled.clear();
+            g.settled_group.clear();
+        }
+    });
+}
+
+/// How fast `root`'s assembly moves, where it has changed since physics published speeds.
+pub(crate) fn settled_speed(w: &World, root: Ref) -> Option<Vec3> {
+    with_graph(w.d(), |g| g.settled_root(root))?;
+    live_motion(w, root).map(|m| m.linear)
+}
+
+/// A script gave `root` a speed: that is the one it has, whatever it came from.
+pub(crate) fn speed_written(d: &Document, root: Ref) {
+    if with_graph(d, |g| g.settled_root(root)).is_some() {
+        GRAPHS.with(|gs| {
+            if let Some((_, g)) = gs.borrow_mut().iter_mut().find(|(id, _)| *id == d.id) {
+                g.settled.insert(root, Ref::none());
+            }
+        });
+    }
 }
 
 fn within(d: &Document, model: Ref, part: Ref) -> bool {
@@ -3954,9 +4031,15 @@ pub(crate) fn keep_motion(w: &mut World, r: Ref) {
             })
         });
         let Some((root, path)) = path else { return };
-        let v_root = v3p(d, root, "Velocity").unwrap_or(Vec3::ZERO);
-        let spin = v3p(d, root, "RotVelocity").or_else(|| v3p(d, root, "AssemblyAngularVelocity")).unwrap_or(Vec3::ZERO);
         let root_pos = xf(d, root, "CFrame").map_or(Vec3::ZERO, |x| x.pos);
+        // (what physics moves has its speed, not what a script once wrote)
+        let (v_root, spin) = match live_motion(w, root).filter(|_| w.moved.contains(&root)) {
+            Some(m) => (m.linear + m.com.map_or(Vec3::ZERO, |com| m.angular.cross(root_pos - com)), m.angular),
+            None => (
+                v3p(d, root, "Velocity").unwrap_or(Vec3::ZERO),
+                v3p(d, root, "RotVelocity").or_else(|| v3p(d, root, "AssemblyAngularVelocity")).unwrap_or(Vec3::ZERO),
+            ),
+        };
         path.into_iter()
             .map(|p| {
                 let pos = xf(d, p, "CFrame").map_or(root_pos, |x| x.pos);
