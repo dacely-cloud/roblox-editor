@@ -31,6 +31,15 @@ pub struct DrawingTime {
     /// The GPU became free for the next picture somewhere between these two.
     free: [f64; 2],
     last: Option<Span>,
+    /// The pictures that the browser reported finished at once: the time from
+    /// the first one's start is theirs together, not the first one's alone.
+    together: Option<Together>,
+}
+
+struct Together {
+    at: f64,
+    count: f32,
+    span: Span,
 }
 
 /// The browser answers within this time of a task's end if the answer waited for the task.
@@ -58,11 +67,18 @@ impl DrawingTime {
     pub fn finished(&mut self, now: f64, told: bool) {
         let Some(sent) = self.sent.pop_front() else { return };
         let earliest = if told && now > self.idle + HELD_UP_MS { now } else { self.open.max(sent) };
-        self.last = Some(Span {
-            least: (earliest - self.free[1].max(sent)).max(0.0) as f32,
-            most: (now - self.free[0].max(sent)).max(0.0) as f32,
-        });
-        self.free = [earliest, now];
+        match self.together.as_mut().filter(|before| now <= before.at + HELD_UP_MS && sent <= before.at) {
+            Some(before) => before.count += 1.0,
+            None => {
+                let span = Span {
+                    least: (earliest - self.free[1].max(sent)).max(0.0) as f32,
+                    most: (now - self.free[0].max(sent)).max(0.0) as f32,
+                };
+                self.free = [earliest, now];
+                self.together = Some(Together { at: now, count: 1.0, span });
+            }
+        }
+        self.last = self.together.as_ref().map(|all| Span { least: all.span.least / all.count, most: all.span.most / all.count });
     }
 
     /// Pictures handed over and not finished.
@@ -79,6 +95,26 @@ impl DrawingTime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Some browsers draw several pictures and report them at once.
+    #[test]
+    fn pictures_reported_together_share_their_time() {
+        for told in [false, true] {
+            let mut time = DrawingTime::default();
+            for turn in 0..5 {
+                let start = f64::from(turn) * 810.0;
+                time.task(start);
+                time.sent(start + 1.0);
+                time.task(start + 9.0);
+                time.sent(start + 10.0);
+                time.unfinished(start + 796.0);
+                time.finished(start + 800.0, told);
+                time.finished(start + 800.0, told);
+                let Span { least, most } = time.last().unwrap();
+                assert!(least > 390.0 && most < 405.0, "{least} to {most} ms");
+            }
+        }
+    }
 
     /// A page whose frame task takes `task` ms and whose GPU takes `gpu` ms a
     /// picture, one picture ahead at most, as browsers hold a page back.
