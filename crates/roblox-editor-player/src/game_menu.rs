@@ -516,11 +516,11 @@ hub:ToggleVisibility()"#,
                         _ => None,
                     };
                     if let Some(next) = next {
-                        if next != level {
-                            self.page_quality = None;
-                        }
-                        *profile = QualityProfile::at(next as u8);
                         g.menu.scroll[1] = 0.0;
+                        // (Tab and F10 only show the setting)
+                        if !matches!(k, Key::Tab | Key::F10) {
+                            self.choose_quality(next as u8);
+                        }
                         continue;
                     }
                 }
