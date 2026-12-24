@@ -14,6 +14,34 @@ use rapier3d::parry::query::RayCast as _;
 /// Added on every side of the lookup, so that rounding cannot lose a part a ray grazes.
 const MARGIN: f32 = 0.01;
 
+/// Whether `ray` passes a convex solid by more than `MARGIN` within `reach`, told from
+/// the planes of its faces. The cast itself searches the solid's support points and
+/// costs many times this, and most rays that enter a turned part's box miss the part.
+fn passes(co: &rp::Collider, ray: &rp::Ray, reach: f32) -> bool {
+    let Some(solid) = co.shape().as_convex_polyhedron() else { return false };
+    let local = ray.inverse_transform_by(co.position());
+    let (points, of_face) = (solid.points(), solid.vertices_adj_to_face());
+    let (mut enter, mut leave) = (0.0f32, reach);
+    for face in solid.faces() {
+        let on = points[of_face[face.first_vertex_or_edge as usize] as usize];
+        let outside = (local.origin - on).dot(face.normal) - MARGIN;
+        let along = local.dir.dot(face.normal);
+        if along.abs() < 1e-6 {
+            if outside > MARGIN {
+                return true;
+            }
+        } else if along < 0.0 {
+            enter = enter.max(outside / -along);
+        } else {
+            leave = leave.min(-outside / along);
+        }
+        if enter > leave {
+            return true;
+        }
+    }
+    false
+}
+
 /// The colliders a group of rays can meet.
 pub(super) struct Near<'a> {
     pipeline: &'a rp::QueryPipeline<'a>,
@@ -41,7 +69,7 @@ impl<'a> Near<'a> {
     pub fn distance(&self, ray: &rp::Ray, reach: f32) -> Option<f32> {
         let mut best = reach;
         for (_, co, bounds) in &self.list {
-            if bounds.cast_local_ray(ray, best, true).is_some() {
+            if bounds.cast_local_ray(ray, best, true).is_some() && !passes(co, ray, best) {
                 if let Some(toi) = co.shape().cast_ray(co.position(), ray, best, true) {
                     best = best.min(toi);
                 }
@@ -56,7 +84,7 @@ impl<'a> Near<'a> {
         let mut tie = false;
         for (h, co, bounds) in &self.list {
             let limit = best.as_ref().map_or(reach, |(_, hit)| hit.time_of_impact);
-            if skip.contains(h) || bounds.cast_local_ray(ray, limit, true).is_none() {
+            if skip.contains(h) || bounds.cast_local_ray(ray, limit, true).is_none() || passes(co, ray, limit) {
                 continue;
             }
             let Some(hit) = co.shape().cast_ray_and_get_normal(co.position(), ray, limit, true) else { continue };
@@ -120,6 +148,52 @@ mod tests {
         }
         world.detect_collisions(&(), &());
         world
+    }
+
+    /// A ray told to pass a solid is one the solid's own cast does not hit, at any size
+    /// and distance, and nearly every miss is told.
+    #[test]
+    fn a_ray_that_passes_a_solid_does_not_hit_it() {
+        let mut n = Numbers(11);
+        let (mut told, mut missed, mut hits, mut touching) = (0, 0, 0, 0);
+        for i in 0..300 {
+            let size = [0.3, 2.0, 12.0, 90.0][i % 4];
+            let points: Vec<rp::Vector> = (0..6 + i % 20).map(|_| n.vec(size)).collect();
+            let Some(shape) = rp::ColliderBuilder::convex_hull(&points) else { continue };
+            let co = shape.translation(n.vec(400.0)).rotation(n.vec(6.0)).build();
+            for _ in 0..200 {
+                let dir = n.vec(2.0).normalize_or(rp::Vector::Y);
+                let origin = co.position().translation + n.vec(size * 1.6);
+                let (ray, reach) = (rp::Ray::new(origin, dir), size * (0.05 + n.next() * 2.0));
+                let hit = co.shape().cast_ray_and_get_normal(co.position(), &ray, reach, true).is_some();
+                let told_miss = passes(&co, &ray, reach);
+                assert!(!(hit && told_miss), "solid {i}: told to pass, but hit");
+                // One that touches a corner or runs along an edge, that ends or
+                // starts just there, and one that starts inside.
+                let solid = co.shape().as_convex_polyhedron().unwrap();
+                let corner = |k: f32| co.position() * solid.points()[(k * solid.points().len() as f32) as usize % solid.points().len()];
+                let (a, b) = (corner(n.next()), corner(n.next()));
+                let middle = solid.points().iter().fold(rp::Vector::ZERO, |sum, p| sum + *p) / solid.points().len() as f32;
+                let away = (a - b).normalize_or(dir);
+                for (from, dir, reach) in [
+                    (a - dir * reach, dir, reach),
+                    (a - dir * reach, dir, reach * 2.0),
+                    (a, dir, reach),
+                    (b - away * reach, away, reach * 3.0),
+                    (co.position() * middle, dir, reach),
+                ] {
+                    let ray = rp::Ray::new(from, dir);
+                    if co.shape().cast_ray_and_get_normal(co.position(), &ray, reach, true).is_some() {
+                        touching += 1;
+                        assert!(!passes(&co, &ray, reach), "solid {i}: told to pass, but touched");
+                    }
+                }
+                hits += usize::from(hit);
+                missed += usize::from(!hit);
+                told += usize::from(told_miss);
+            }
+        }
+        assert!(hits > 5000 && touching > 50_000 && told * 10 > missed * 9, "{hits} hits, {touching} touching, {told} of {missed} misses told");
     }
 
     #[test]
