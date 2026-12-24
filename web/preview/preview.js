@@ -512,6 +512,8 @@ async function boot(origin, isolated) {
   }
   let failed = false;
   let loaded = false;
+  // Files the first pictures wanted. The player names each file once, and the host listens from `loaded` on.
+  const early = [];
   let reportFrames = false;
   window.addEventListener('pagehide', () => {
     fail('The player closed. Retry to reload the preview.');
@@ -570,7 +572,9 @@ async function boot(origin, isolated) {
           reply('stopped');
         },
         missing({id}) {
-          if (!failed && loaded) post({channel, type: 'missingAsset', id});
+          if (failed) return;
+          if (loaded) post({channel, type: 'missingAsset', id});
+          else early.push(id);
         },
         output({lines, cleared}) {
           // At most one message per frame. The page bounds and renders these lines as text only.
@@ -711,6 +715,7 @@ async function boot(origin, isolated) {
           loaded = true;
           if (!failed) status.textContent = '';
           reply('loaded');
+          for (const id of early.splice(0)) post({channel, type: 'missingAsset', id});
         } else if (opened && data.type === 'addAssets') {
           if (!(data.bytes instanceof ArrayBuffer) || data.bytes.byteLength > PACKAGE_BYTES ||
               !Number.isInteger(data.count) || data.count < 1 || data.count > data.bytes.byteLength / MIN_RECORD) {
