@@ -22,7 +22,7 @@ use glam::{Mat4, Vec3};
 use rbx_dom_weak::types::Ref;
 
 use super::{
-    draw_key, pass_of, radius_of, shows, sphere_visible, frustum, to_raw, transparent_order, Globals,
+    corner_sphere, corners_box, draw_key, leaves_box, pass_of, radius_of, shows, sphere_visible, frustum, to_raw, transparent_order, Globals,
     InstanceRaw, Pass, Renderer, TexMode, DEPTH_FORMAT, HDR_FORMAT,
 };
 use roblox_editor_core::math::Xform;
@@ -56,6 +56,8 @@ pub struct Layers {
     gen: HashMap<Ref, u64>,
     targets: HashMap<Ref, Target>,
     blit: Option<Blit>,
+    /// What the frames are drawn with, as far as it was asked for.
+    compiling: crate::ahead::Ticket,
     /// The world's globals from the last frame (material params, exposure).
     pub(super) base: Option<Globals>,
     /// Bumped whenever Renderer::rebind_globals replaces any globals binding.
@@ -373,7 +375,7 @@ impl Renderer {
                 label: Some("viewport frame blit"),
                 source: wgpu::ShaderSource::Wgsl(BLIT.into()),
             });
-            let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            let pipeline = crate::ahead::make(|| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("viewport frame blit"),
                 layout: Some(&pl),
                 vertex: wgpu::VertexState { module: &module, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
@@ -392,7 +394,7 @@ impl Renderer {
                 multisample: Default::default(),
                 multiview_mask: None,
                 cache: crate::pipeline_cache::current(),
-            });
+            }));
             self.vf.blit = Some(Blit { pipeline, layout });
         }
         let mut encoder: Option<wgpu::CommandEncoder> = None;
@@ -412,13 +414,17 @@ impl Renderer {
             if t.drawn == Some((*req, gen)) {
                 continue;
             }
-            t.drawn = Some((*req, gen));
             let _s = roblox_editor_core::bench::scope("vf_draw");
-            self.vf.drawn += 1;
             let enc = encoder.get_or_insert_with(|| {
                 rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("viewport frame") })
             });
-            self.draw_vf(rs, enc, vf, req, size, base, &glass_bg);
+            // (one left out keeps the picture it had, and is drawn when its pipelines are there)
+            if self.draw_vf(rs, enc, vf, req, size, base, &glass_bg) {
+                self.vf.drawn += 1;
+                if let Some(target) = self.vf.targets.get_mut(&vf) {
+                    target.drawn = Some((*req, gen));
+                }
+            }
         }
         if let Some(enc) = encoder {
             let _up = roblox_editor_core::bench::scope("vf_submit");
@@ -500,6 +506,20 @@ impl Renderer {
         }
     }
 
+    /// What a frame's parts with mesh `key.0` are drawn with.
+    fn vf_pipeline<'a>(&self, viewport: &'a super::ViewportPipelines, device: &wgpu::Device, opaque: bool, key: (usize, usize), part: &InstanceRaw) -> &'a wgpu::RenderPipeline {
+        let cull = self.culls_back(key.0);
+        match (opaque, cull) {
+            (true, true) => viewport.linear_opaque(device),
+            (true, false) => viewport.linear_opaque_two_sided(device),
+            // (on the face's plane, by Studio's decal depth bias)
+            _ if part.extra[3] == super::DECAL_TEX_MODE => viewport.linear_decal_color(device, usize::from(cull)),
+            (false, true) => viewport.linear_transparent_culled(device),
+            (false, false) => viewport.linear_transparent(device),
+        }
+    }
+
+    /// False if its pipelines still compile and nothing was drawn.
     fn draw_vf(
         &mut self,
         rs: &egui_wgpu::RenderState,
@@ -509,7 +529,8 @@ impl Renderer {
         size: [u32; 2],
         base: Globals,
         glass_bg: &wgpu::BindGroup,
-    ) {
+    ) -> bool {
+        let asked = crate::ahead::asked();
         // (a frame draws at probe_samples: the set for it, made on first use)
         self.ensure_pipelines(rs, self.probe_samples);
         let (device, queue) = (&rs.device, &rs.queue);
@@ -540,7 +561,7 @@ impl Renderer {
         g.sky_rot[2] = 0.0;
         let planes = frustum((ordinary.as_dmat4() * view_rel.as_dmat4()).as_mat4());
         let cam = req.cam.pos;
-        let Some(t) = self.vf.targets.get(&vf) else { return };
+        let Some(t) = self.vf.targets.get(&vf) else { return false };
         queue.write_buffer(&t.globals_buf, 0, bytemuck::bytes_of(&g));
         // The frame's parts, as the world's per-frame list sorts them.
         let mut opaque: Vec<((usize, usize), InstanceRaw)> = Vec::new();
@@ -550,7 +571,9 @@ impl Renderer {
         let gather = roblox_editor_core::bench::scope("vf_gather");
         for preps in self.vf.items.get(&vf).into_iter().flat_map(|m| m.values()) {
             for p in preps {
-                if !sphere_visible(&planes, p.pos - cam, p.radius) {
+                let posed = corners_box(&self.meshes, &self.skin, p.key.0).filter(|corners| leaves_box(*corners));
+                let (centre, radius) = posed.map_or((p.pos, p.radius), |corners| corner_sphere(&p.raw, corners));
+                if !sphere_visible(&planes, centre - cam, radius) {
                     continue;
                 }
                 match p.class {
@@ -568,6 +591,21 @@ impl Renderer {
         // Back to front (glass with the rest: no scene behind it to bend).
         blended.sort_by(|a, b| transparent_order(0.0, a.0, 0.0, b.0));
         surface_decals.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let viewport = self.pipelines(self.probe_samples);
+        for (key, part) in &opaque {
+            self.vf_pipeline(viewport, device, true, *key, part);
+        }
+        for (key, part) in decal.iter().map(|e| (e.0, &e.1)).chain(surface_decals.iter().chain(&blended).map(|e| (e.1, &e.2))) {
+            self.vf_pipeline(viewport, device, false, key, part);
+        }
+        let now = crate::ahead::asked();
+        if now != asked {
+            self.vf.compiling = now;
+        }
+        if !self.vf.compiling.ready() {
+            crate::ahead::leave_out();
+            return false;
+        }
         let raw: Vec<InstanceRaw> = opaque
             .iter()
             .map(|e| e.1)
@@ -681,19 +719,11 @@ impl Renderer {
             };
             let viewport = self.pipelines(self.probe_samples);
             for r in &opaque_runs {
-                pass.set_pipeline(if self.culls_back(r.0 .0) { viewport.linear_opaque(device) } else { viewport.linear_opaque_two_sided(device) });
+                pass.set_pipeline(self.vf_pipeline(viewport, device, true, r.0, &raw[r.1 as usize]));
                 draw(&mut pass, r.0, r.1..r.2);
             }
             for r in &see_runs {
-                let cull = self.culls_back(r.0 .0);
-                pass.set_pipeline(if raw[r.1 as usize].extra[3] == super::DECAL_TEX_MODE {
-                    // (on the face's plane, by Studio's decal depth bias)
-                    viewport.linear_decal_color(device, usize::from(cull))
-                } else if cull {
-                    viewport.linear_transparent_culled(device)
-                } else {
-                    viewport.linear_transparent(device)
-                });
+                pass.set_pipeline(self.vf_pipeline(viewport, device, false, r.0, &raw[r.1 as usize]));
                 draw(&mut pass, r.0, r.1..r.2);
             }
         }
@@ -716,5 +746,6 @@ impl Renderer {
             pass.draw(0..3, 0..1);
         }
         crate::world_gui::native_changed(t.id);
+        true
     }
 }

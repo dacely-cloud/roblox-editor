@@ -14,6 +14,25 @@ use roblox_editor_engine::runtime::Side;
 use roblox_editor_render::camera::{CameraMode, CameraPrefs};
 
 impl Game {
+    /// Has the browser compile what the place is drawn with, beside everything else. Until the
+    /// first of it is ready, frames leave the world out, or stay at the quality they had.
+    /// `shown` and `kinds` as for `Renderer::prepare`.
+    pub fn prepare_viewport(&mut self, kinds: roblox_editor_render::world_gui::Kinds, shown: bool) {
+        let held = self.held_quality.take();
+        let quality = self.quality_profile();
+        let (Some(renderer), Some(state)) = (self.renderer.as_mut(), self.render_state.as_ref()) else { return };
+        let ready = renderer.prepare(state, quality, kinds, shown);
+        // (the interface that every game has draws some)
+        roblox_editor_engine::gui::prepare_canvases(state);
+        let drawn = renderer.viewport_samples().is_some();
+        self.viewport_waits = !ready && !drawn;
+        if ready {
+            self.drawn_quality = quality;
+        } else if drawn {
+            self.held_quality = held.or(self.drawn_quality);
+        }
+    }
+
     /// A live place keeps its own PlayerModule and input handling. Model
     /// authors can take over the view by selecting a Scriptable camera.
     pub fn preview_viewport(&mut self, ui: &mut egui::Ui, started: Instant, kind: DocKind) {

@@ -1935,7 +1935,7 @@ impl Editor {
                 && roblox_editor_core::assets::content_queue_size() == 0
                 && !self.game.assets.busy()
                 && !self.game.textures.decoding()
-                && !self.game.lighting.sky_pending();
+                && !self.game.sky_pending();
             if !ready && asked.elapsed() < Duration::from_secs(20) {
                 ctx.request_repaint();
                 return None;
@@ -1989,7 +1989,7 @@ impl Editor {
                 && roblox_editor_core::assets::content_queue_size() == 0
                 && !self.game.assets.busy()
                 && !self.game.textures.decoding()
-                && !self.game.lighting.sky_pending();
+                && !self.game.sky_pending();
             if !ready && asked.elapsed() < Duration::from_secs(12) {
                 ctx.request_repaint();
                 return None;

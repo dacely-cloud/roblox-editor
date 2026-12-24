@@ -202,12 +202,13 @@ pub struct ClientJoints {
     /// on any of them poses those rigs again. An entry whose pose is no
     /// longer the rig's in `posed` is stale and skipped: dropping a rig
     /// leaves its entries (removing them walked every list it was in, long
-    /// ones too: ~5 % of a large game's gameplay thread), and they are swept
-    /// once they outnumber the live ones.
+    /// ones too: ~5 % of a large game's gameplay thread): its next pose takes
+    /// them back (`last_reads`), and those replaced or of a rig gone are swept
+    /// once they outnumber the others.
     read_by: rustc_hash::FxHashMap<Ref, Vec<(Ref, u64)>>,
-    /// Entries in `read_by`, and how many of them are live.
+    /// Entries in `read_by`, and how many of them `last_reads` still names.
     read_entries: usize,
-    read_live: usize,
+    read_known: usize,
     last_pose: u64,
     /// Each rig's reads as its last tracked pose registered them in
     /// `read_by` (once each, in joint order), with that pose's number. A rig posed
@@ -216,7 +217,9 @@ pub struct ClientJoints {
     /// with nothing pushed. A rig dirtied every few frames re-pushed its
     /// ~5 reads per joint each time, and the stale entries were swept
     /// over the whole map: a third of the rig posing in a large lobby.
-    /// Dropped by a sweep (it removes the entries of poses not live).
+    /// Dropped with its model (`forget_gone_rigs`), never by a sweep: that once
+    /// dropped those of rigs not posed yet in the same solve, so in a crowd that
+    /// walks every rig allocated its ~60 lists again each time (70 % of posing 200).
     last_reads: rustc_hash::FxHashMap<Ref, (u64, Vec<Ref>)>,
     /// The Humanoids and AnimationControllers under Workspace: walked in
     /// document order when the document is new (or wholly changed), then
@@ -333,8 +336,6 @@ struct Posed {
     root: Ref,
     /// Its `read_by` entries carry this number.
     pose: u64,
-    /// How many entries it has there.
-    reads: usize,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -687,7 +688,7 @@ impl ClientJoints {
                     match *m {
                         doc::Mark::Tree(t) => {
                             // (A removed subtree is read from limbo.)
-                            for r in cd.subtree(t) {
+                            for r in cd.walk(t) {
                                 let Some(i) = cd.instance_any(r) else { continue };
                                 if is_rig_controller(i.class.as_str()) {
                                     self.note_controller(cd, ws, r);
@@ -734,8 +735,27 @@ impl ClientJoints {
     /// Drops a posed rig: its next frame poses it again. (Its `read_by`
     /// entries go stale.)
     fn unpose(&mut self, model: Ref) {
-        if let Some(p) = self.posed.remove(&model) {
-            self.read_live -= p.reads;
+        self.posed.remove(&model);
+    }
+
+    /// Drops the `last_reads` of models no longer in the document, and sweeps
+    /// `read_by` once most of its entries are replaced ones or such models'.
+    fn forget_gone_rigs(&mut self, cd: &Document) {
+        let known = &mut self.read_known;
+        self.last_reads.retain(|m, (_, reads)| {
+            let stays = cd.dom.get_by_ref(*m).is_some();
+            if !stays {
+                *known -= reads.len();
+            }
+            stays
+        });
+        if self.read_entries > self.read_known * 2 + 1024 {
+            let last = &self.last_reads;
+            self.read_by.retain(|_, v| {
+                v.retain(|(model, pose)| last.get(model).is_some_and(|l| l.0 == *pose));
+                !v.is_empty()
+            });
+            self.read_entries = self.read_known;
         }
     }
 
@@ -774,7 +794,7 @@ impl ClientJoints {
                         doc::Mark::Tree(t) => {
                             rest_dirty = true;
                             structure = true;
-                            for r in cd.subtree(t) {
+                            for r in cd.walk(t) {
                                 if wanted(cd, r) {
                                     self.joints.insert(r);
                                 } else {
@@ -1131,7 +1151,7 @@ impl ClientJoints {
                 self.last_reads.clear();
                 self.rig_static.clear();
                 self.static_by.clear();
-                (self.read_entries, self.read_live) = (0, 0);
+                (self.read_entries, self.read_known) = (0, 0);
                 return;
             }
         };
@@ -1175,7 +1195,7 @@ impl ClientJoints {
                         }
                         cur = i.parent();
                     }
-                    for r in cd.subtree(t) {
+                    for r in cd.walk(t) {
                         if let Some(model) = self.joint_rig.get(&r).copied() {
                             self.drop_rig(model);
                         }
@@ -1473,6 +1493,7 @@ impl ClientJoints {
             if self.tracks.len() > self.rigs.len() * 2 + 64 {
                 self.tracks.clear();
             }
+            self.forget_gone_rigs(cd);
         } else if check_kept() && self.rigs != rig_roots(cd, &self.controllers) {
             roblox_editor_core::bench::add("cj_check_roots", 0.0, 1);
             eprintln!("CJ_CHECK rig roots differ from a lookup at frame {}", self.frame);
@@ -1573,8 +1594,7 @@ impl ClientJoints {
                     _ => None,
                 };
                 let pose = match revived {
-                    // Its entries are still in `read_by` (no sweep since:
-                    // a sweep drops `last_reads` of rigs not posed).
+                    // (Its entries are still in `read_by`.)
                     Some(pose) => pose,
                     None => {
                         self.last_pose += 1;
@@ -1583,8 +1603,10 @@ impl ClientJoints {
                             self.read_by.entry(r).or_default().push((model, pose));
                         }
                         self.read_entries += reads.len();
+                        self.read_known += reads.len();
                         match self.last_reads.get_mut(&model) {
                             Some(e) => {
+                                self.read_known -= e.1.len();
                                 e.0 = pose;
                                 e.1.clear();
                                 e.1.extend_from_slice(reads);
@@ -1596,19 +1618,7 @@ impl ClientJoints {
                         pose
                     }
                 };
-                self.read_live += reads.len();
-                if let Some(old) = self.posed.insert(model, Posed { root, pose, reads: reads.len() }) {
-                    self.read_live -= old.reads;
-                }
-                if self.read_entries > self.read_live * 2 + 1024 {
-                    let posed = &self.posed;
-                    self.read_by.retain(|_, v| {
-                        v.retain(|e| Self::live(posed, *e));
-                        !v.is_empty()
-                    });
-                    self.last_reads.retain(|m, (pose, _)| Self::live(posed, (*m, *pose)));
-                    self.read_entries = self.read_live;
-                }
+                self.posed.insert(model, Posed { root, pose });
             }
             self.rig_static.insert(model, st);
             scratch.jobs.push(PoseJob { model, root, at, kept });
@@ -1914,8 +1924,146 @@ mod tests {
             joints.solve(&mut d, &replicated, &Alone);
             assert_eq!(cframe(&d, limb, ukey!("CFrame")).unwrap().pos, Vec3::new(x, 5.0, 0.0));
             assert_eq!(joints.read_entries, entries, "no new entries for the same reads");
-            assert_eq!(joints.read_live, entries);
+            assert_eq!(joints.read_known, entries);
         }
+    }
+
+    /// A crowd whose joints all move before every solve keeps its entries, and a
+    /// destroyed rig's are swept.
+    #[test]
+    fn a_moving_crowd_keeps_its_reads_and_gone_rigs_are_swept() {
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let mut replicated = roblox_editor_core::RefMap::default();
+        let rigs: Vec<(Ref, Vec<Ref>, Vec<Ref>)> = (0..60)
+            .map(|k| {
+                let model = d.dom.insert(ws, InstanceBuilder::new("Model"));
+                d.dom.insert(model, InstanceBuilder::new("Humanoid"));
+                let root = InstanceBuilder::new("Part").with_name("HumanoidRootPart");
+                let root = d.dom.insert(model, root.with_property("CFrame", at(k as f32 * 50.0, 5.0, 0.0)));
+                let (limbs, joints): (Vec<Ref>, Vec<Ref>) = (0..12)
+                    .map(|_| {
+                        let limb = d.dom.insert(model, InstanceBuilder::new("Part").with_property("CFrame", at(0.0, 0.0, 0.0)));
+                        let joint = InstanceBuilder::new("Motor6D").with_property("Part0", limb).with_property("Part1", root);
+                        (limb, d.dom.insert(limb, joint.with_property("Transform", at(-1.0, 0.0, 0.0))))
+                    })
+                    .unzip();
+                replicated.extend([root].into_iter().chain(limbs.iter().copied()).chain(joints.iter().copied()).map(|r| (r, r)));
+                (model, limbs, joints)
+            })
+            .collect();
+        d.mark_all();
+        let mut cj = ClientJoints::default();
+        cj.solve(&mut d, &replicated, &Alone);
+        let (entries, poses) = (cj.read_entries, cj.last_pose);
+        assert!(entries > 1024, "{entries}: enough for a sweep");
+        for step in 1..200 {
+            let x = 1.0 + (step % 7) as f32;
+            for (_, _, joints) in &rigs {
+                for &j in joints {
+                    d.dom.get_by_ref_mut(j).unwrap().properties.insert(ustr("Transform"), Variant::CFrame(at(-x, 0.0, 0.0)));
+                    d.mark_prop(j, ustr("Transform"));
+                }
+            }
+            cj.solve(&mut d, &replicated, &Alone);
+            for (k, (_, limbs, _)) in rigs.iter().enumerate() {
+                let pos = cframe(&d, limbs[step % 12], ukey!("CFrame")).unwrap().pos;
+                assert_eq!(pos, Vec3::new(k as f32 * 50.0 + x, 5.0, 0.0));
+            }
+        }
+        assert_eq!((cj.read_entries, cj.last_pose), (entries, poses), "nothing registered again");
+        d.remove(&rigs[1..].iter().map(|r| r.0).collect::<Vec<_>>());
+        cj.solve(&mut d, &replicated, &Alone);
+        assert_eq!(cj.read_entries, entries / 60);
+        assert_eq!(cj.read_by.values().map(Vec::len).sum::<usize>(), cj.read_entries);
+    }
+
+    /// What changes in a rig is posed by the same solve, also while the rig is one
+    /// that moves all the time: a new joint, a part removed, a limb moved to another
+    /// rig, a joint given another part, and the character replaced by a new one.
+    #[test]
+    fn a_changed_rig_is_posed_by_the_same_solve() {
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let mut replicated = roblox_editor_core::RefMap::default();
+        let rig = |d: &mut Document, replicated: &mut roblox_editor_core::RefMap, x: f32| {
+            let model = d.dom.insert(ws, InstanceBuilder::new("Model"));
+            let humanoid = d.dom.insert(model, InstanceBuilder::new("Humanoid"));
+            let root = InstanceBuilder::new("Part").with_name("HumanoidRootPart");
+            let root = d.dom.insert(model, root.with_property("CFrame", at(x, 5.0, 0.0)));
+            replicated.extend([humanoid, root].map(|r| (r, r)));
+            (model, root)
+        };
+        let limb = |d: &mut Document, replicated: &mut roblox_editor_core::RefMap, model: Ref, on: Ref, y: f32| {
+            let limb = d.dom.insert(model, InstanceBuilder::new("Part").with_property("CFrame", at(0.0, 0.0, 0.0)));
+            let joint = InstanceBuilder::new("Motor6D").with_property("Part0", on).with_property("Part1", limb);
+            let joint = d.dom.insert(limb, joint.with_property("Transform", at(0.0, y, 0.0)));
+            replicated.extend([limb, joint].map(|r| (r, r)));
+            (limb, joint)
+        };
+        let pos = |d: &Document, p| cframe(d, p, ukey!("CFrame")).unwrap().pos;
+        let near = |d: &Document, p, want: Vec3| {
+            assert!((pos(d, p) - want).length() < 1e-3, "{:?} instead of {want:?}", pos(d, p));
+        };
+        let turn = |d: &mut Document, joint: Ref, y: f32| {
+            d.dom.get_by_ref_mut(joint).unwrap().properties.insert(ustr("Transform"), Variant::CFrame(at(0.0, y, 0.0)));
+            d.mark_prop(joint, ustr("Transform"));
+        };
+        let (a, a_root) = rig(&mut d, &mut replicated, 0.0);
+        let (b, b_root) = rig(&mut d, &mut replicated, 100.0);
+        let (arm, arm_joint) = limb(&mut d, &mut replicated, a, a_root, 1.0);
+        let (_, b_joint) = limb(&mut d, &mut replicated, b, b_root, 1.0);
+        d.mark_all();
+        let mut cj = ClientJoints::default();
+        // Both rigs' joints move before every solve.
+        let mut y = 1.0;
+        let mut solve = |d: &mut Document, replicated: &roblox_editor_core::RefMap, cj: &mut ClientJoints| {
+            y = if y > 3.0 { 1.0 } else { y + 0.25 };
+            for j in [arm_joint, b_joint] {
+                if d.dom.get_by_ref(j).is_some() {
+                    turn(d, j, y);
+                }
+            }
+            cj.solve(d, replicated, &Alone);
+            y
+        };
+        for _ in 0..9 {
+            let y = solve(&mut d, &replicated, &mut cj);
+            near(&d, arm, Vec3::new(0.0, 5.0 + y, 0.0));
+        }
+        // A new joint: a hand on the arm.
+        let (hand, hand_joint) = limb(&mut d, &mut replicated, a, arm, 2.0);
+        d.mark_tree(hand);
+        let y = solve(&mut d, &replicated, &mut cj);
+        near(&d, hand, Vec3::new(0.0, 7.0 + y, 0.0));
+        // It joins the root instead of the arm.
+        d.dom.get_by_ref_mut(hand_joint).unwrap().properties.insert(ustr("Part0"), Variant::Ref(a_root));
+        d.mark_prop(hand_joint, ustr("Part0"));
+        solve(&mut d, &replicated, &mut cj);
+        near(&d, hand, Vec3::new(0.0, 7.0, 0.0));
+        // And moves to the other rig, joined there.
+        d.dom.transfer_within(hand, b);
+        d.mark_tree(hand);
+        d.dom.get_by_ref_mut(hand_joint).unwrap().properties.insert(ustr("Part0"), Variant::Ref(b_root));
+        d.mark_prop(hand_joint, ustr("Part0"));
+        solve(&mut d, &replicated, &mut cj);
+        near(&d, hand, Vec3::new(100.0, 7.0, 0.0));
+        // The arm is removed: nothing is posed from it, the others move on.
+        d.remove(&[arm]);
+        solve(&mut d, &replicated, &mut cj);
+        turn(&mut d, hand_joint, 3.0);
+        solve(&mut d, &replicated, &mut cj);
+        near(&d, hand, Vec3::new(100.0, 8.0, 0.0));
+        // The character is replaced, as at a respawn.
+        d.remove(&[b]);
+        let (c, c_root) = rig(&mut d, &mut replicated, 50.0);
+        let (leg, leg_joint) = limb(&mut d, &mut replicated, c, c_root, -2.0);
+        d.mark_tree(c);
+        solve(&mut d, &replicated, &mut cj);
+        near(&d, leg, Vec3::new(50.0, 3.0, 0.0));
+        turn(&mut d, leg_joint, -1.0);
+        solve(&mut d, &replicated, &mut cj);
+        near(&d, leg, Vec3::new(50.0, 4.0, 0.0));
     }
 
     /// A client script's aura part, welded to the character's (server-owned,

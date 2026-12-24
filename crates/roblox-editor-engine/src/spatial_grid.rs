@@ -10,14 +10,21 @@
 //!   (root's piece keeps the unit; others enter `wait` newest-named joint first).
 //! - Property writes (`CFrame`, `Size`, `Anchored`, `CanCollide`, `CanTouch`, `Massless`,
 //!   `RootPriority`, `Name`) update or requeue their unit immediately on write.
+//! - What no script of this VM did (the solver, characters, joints and animation,
+//!   replication, a character the engine loads, another VM's scripts) is read from the
+//!   document's change marks before each query: parts that came or went enter and leave
+//!   (`note_placed`), the unit of a moved part is marked (`note_moved`), and the query
+//!   files each marked unit once, where it is then.
 //! - A cell visit emits a 2-part unit as `[root, other]` and a 3+-part unit in creation order.
 
 use glam::Vec3;
 use mlua::Lua;
 use rbx_dom_weak::types::{Ref, Variant};
+use rbx_dom_weak::Ustr;
 use rustc_hash::{FxHashMap, FxHashSet};
 use roblox_editor_core::doc::{self, Document};
 use roblox_editor_core::math::Xform;
+use roblox_editor_core::ukey;
 
 use crate::runtime::domains::world::part as world_part;
 
@@ -433,6 +440,8 @@ struct Unit {
     place: Place,
     at: usize,
     anchored: u32,
+    /// In `WorldGrid::moved`.
+    moved: bool,
 }
 
 #[derive(Default)]
@@ -442,6 +451,8 @@ struct WorldGrid {
     unit_of: FxHashMap<Ref, u32>,
     wait: Vec<u32>,
     loose: Vec<u32>,
+    /// Units a part of which moved since the last query (`refile_moved`).
+    moved: Vec<u32>,
     grid: UnitGrid,
     seen_stamp: u32,
     unit_seen: Vec<u32>,
@@ -457,6 +468,7 @@ impl WorldGrid {
             place: Place::Waits,
             at: usize::MAX,
             anchored,
+            moved: false,
         };
         if let Some(id) = self.free_units.pop() {
             self.units[id as usize] = Some(u);
@@ -547,6 +559,33 @@ impl WorldGrid {
         self.set_place(unit, Place::Waits, true);
     }
 
+    fn mark_moved(&mut self, unit: u32) {
+        if let Some(u) = self.units[unit as usize].as_mut().filter(|u| !u.moved) {
+            u.moved = true;
+            self.moved.push(unit);
+        }
+    }
+
+    /// Files each marked unit where its parts are now (a waiting one is
+    /// filed when it is taken in, one that went or joined another is gone).
+    fn refile_moved(&mut self, d: &Document) {
+        if self.moved.is_empty() {
+            return;
+        }
+        let mut moved = std::mem::take(&mut self.moved);
+        roblox_editor_core::bench::add("grid_refiled", 0.0, moved.len() as u64);
+        for &unit in &moved {
+            let Some(u) = self.units[unit as usize].as_mut() else { continue };
+            if !std::mem::take(&mut u.moved) || u.place == Place::Waits {
+                continue;
+            }
+            let place = unit_place(d, &u.parts);
+            self.set_place(unit, place, false);
+        }
+        moved.clear();
+        self.moved = moved;
+    }
+
     fn next_stamp(&mut self) -> u32 {
         self.seen_stamp = self.seen_stamp.wrapping_add(1);
         if self.seen_stamp == 0 {
@@ -593,21 +632,35 @@ pub fn is_rigid_joint_class(class: &str) -> bool {
     )
 }
 
+/// `read` of a property, in place when the part stores it: a moving body has
+/// several of these read for each of its parts, each time it is filed.
+#[inline]
+fn stored<T>(d: &Document, r: Ref, key: Ustr, read: impl Fn(&Variant) -> Option<T>) -> Option<T> {
+    match d.dom.get_by_ref(r).and_then(|i| i.properties.get(&key)) {
+        Some(v) => read(v),
+        None => read(&d.prop_key(r, key)?),
+    }
+}
+
+#[inline]
+fn flag(d: &Document, r: Ref, key: Ustr) -> Option<bool> {
+    stored(d, r, key, |v| if let Variant::Bool(on) = v { Some(*on) } else { None })
+}
+
 #[inline]
 fn is_anchored(d: &Document, r: Ref) -> bool {
-    matches!(d.prop(r, "Anchored"), Some(Variant::Bool(true)))
+    flag(d, r, ukey!("Anchored")) == Some(true)
 }
 
 #[inline]
 fn is_off(d: &Document, r: Ref) -> bool {
-    let col = !matches!(d.prop(r, "CanCollide"), Some(Variant::Bool(false)));
-    let touch = !matches!(d.prop(r, "CanTouch"), Some(Variant::Bool(false)));
-    !col && !touch
+    flag(d, r, ukey!("CanCollide")) == Some(false) && flag(d, r, ukey!("CanTouch")) == Some(false)
 }
 
 fn part_filed_box(d: &Document, r: Ref) -> Option<(Vec3, Vec3)> {
     let xf: Xform = roblox_editor_render::scene::xform_of(d, r)?;
-    let size = roblox_editor_render::scene::vec3_of(d.prop(r, "Size")).unwrap_or(Vec3::ONE);
+    let size = stored(d, r, ukey!("Size"), |v| if let Variant::Vector3(v) = v { Some(Vec3::new(v.x, v.y, v.z)) } else { None })
+        .unwrap_or(Vec3::ONE);
     let own = size.abs() * 0.5 + Vec3::splat(MARGIN);
     let m = xf.rot;
     let half = m.x_axis.abs() * own.x + m.y_axis.abs() * own.y + m.z_axis.abs() * own.z;
@@ -628,12 +681,8 @@ fn unit_place(d: &Document, parts: &[Ref]) -> Place {
             Some((blo, bhi)) => (blo.min(lo), bhi.max(hi)),
             None => (lo, hi),
         });
-        if is_anchored(d, p) {
-            anchored = true;
-        }
-        if !is_off(d, p) {
-            all_off = false;
-        }
+        anchored = anchored || is_anchored(d, p);
+        all_off = all_off && is_off(d, p);
     }
     let Some((lo, hi)) = bounds else {
         return Place::Loose;
@@ -1350,6 +1399,10 @@ pub fn on_reparent(
     let mut moved_parts = Vec::new();
     let mut walked_joints = Vec::new();
     collect_taken_up(d, r, &mut moved_parts, &mut walked_joints);
+    if !d.exists(r) && sg.holder.contains_key(&r) {
+        // (Destroyed by the engine: there is no subtree left to walk.)
+        moved_parts.push(r);
+    }
     let mut moved_joints = Vec::new();
     collect_subtree_joints(d, r, &mut moved_joints);
 
@@ -1660,6 +1713,70 @@ pub fn on_prop_written(lua: &Lua, d: &Document, r: Ref, name: &str) {
     }
 }
 
+/// Instances whose place in the tree may have changed since the last call, by
+/// the document's change marks (`query_parts`, before every query): a part that
+/// is in another world than the grids hold it in goes there now.
+pub fn note_placed(lua: &Lua, d: &Document, changed: &[Ref]) {
+    let strays: Vec<(Ref, Option<Ref>, Option<Ref>)> = {
+        let Some(sg) = lua.app_data_ref::<SpatialGrid>() else { return };
+        if sg.doc_id != d.id || sg.worlds.is_empty() {
+            return;
+        }
+        changed
+            .iter()
+            .filter_map(|&r| {
+                let held = sg.holder.get(&r).copied();
+                if held.is_none() && !d.dom.get_by_ref(r).is_some_and(|i| is_base_part(i.class.as_str())) {
+                    return None;
+                }
+                // (A world without a grid yet reads the tree when it gets one.)
+                let now = world_root_of(d, r).filter(|root| sg.worlds.contains_key(root));
+                (held != now).then_some((r, held, now))
+            })
+            .collect()
+    };
+    for (r, held, now) in strays {
+        on_reparent(lua, d, r, held, now);
+    }
+}
+
+/// Parts whose place, size or collision changed since the last call, by the
+/// document's change marks: whatever moved them, the next query files their
+/// units again.
+pub fn note_moved(lua: &Lua, d: &Document, parts: &[Ref]) {
+    let Some(mut sg) = lua.app_data_mut::<SpatialGrid>() else { return };
+    if sg.doc_id != d.id || sg.worlds.is_empty() {
+        return;
+    }
+    let SpatialGrid { holder, worlds, .. } = &mut *sg;
+    for r in parts {
+        let Some(wg) = holder.get(r).and_then(|root| worlds.get_mut(root)) else { continue };
+        if let Some(&unit) = wg.unit_of.get(r) {
+            wg.mark_moved(unit);
+        }
+    }
+}
+
+/// As `note_placed` and `note_moved` for every part: there are no change marks
+/// to go by.
+pub fn note_all(lua: &Lua, d: &Document) {
+    let mut parts = Vec::new();
+    {
+        let Some(sg) = lua.app_data_ref::<SpatialGrid>() else { return };
+        if sg.doc_id != d.id {
+            return;
+        }
+        for &root in sg.worlds.keys() {
+            for &child in d.dom.get_by_ref(root).map_or(&[][..], |i| i.children()) {
+                visit_post_order_parts(d, child, &mut parts);
+            }
+        }
+        parts.extend(sg.holder.keys());
+    }
+    note_placed(lua, d, &parts);
+    note_moved(lua, d, &parts);
+}
+
 /// Clamps a query box `(center, half_extent)` to `center +- QUERY_CLAMP` on each axis.
 #[inline]
 pub fn clamp_query_box(center: Vec3, half_extent: Vec3) -> (Vec3, Vec3, bool) {
@@ -1689,6 +1806,9 @@ pub fn walk_box_parts(
         return false;
     };
     sg.ensure_world(d, root);
+    if let Some(wg) = sg.worlds.get_mut(&root) {
+        wg.refile_moved(d);
+    }
     sg.take_in(d, root);
     let mut unit_ids = std::mem::take(&mut sg.scratch_units);
     unit_ids.clear();

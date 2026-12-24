@@ -5,7 +5,7 @@
 // when a part of the wall is missing in the last picture, so loading waited for
 // the parts to rest. Only the wall above the near parts counts.
 // PLAYER.bin is what package-nexa-offline.mjs writes. CHROME names the browser.
-// Drawing is SwiftShader's WebGL2, or its WebGPU with BACKEND=webgpu. WORKERS=2
+// Drawing is SwiftShader's WebGL2, or its WebGPU with BACKEND=webgpu (../browser.mjs). WORKERS=2
 // keeps the simulation in its own worker, as hardware graphics do; without it
 // software WebGL2 shares one. PAGE=1 draws in the page, as Safari always does.
 // FAULT provokes one fault after Play, once, and the check fails unless the
@@ -20,6 +20,8 @@
 //   refused  the GPU refuses every frame (BACKEND=webgpu)
 // FAULT=slow only starts the scripts 20 s late, and FAULT=busy keeps them busy
 // for 70 s during play. Nothing may start again then.
+// UPLOADS=1 prints what each frame handed to the graphics card (uploads.mjs), with
+// BACKEND=webgpu. UPLOADS=still leaves the draws out, so that a software GPU keeps up.
 import {spawn} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {once} from 'node:events';
@@ -30,7 +32,9 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {setTimeout as pause} from 'node:timers/promises';
 import {gunzipSync} from 'node:zlib';
+import {graphicsEnvironment, graphicsFlags} from '../browser.mjs';
 import {keepFrames, readFrame} from '../nexa-preview/webgpu-canvas.mjs';
+import {record, report} from './uploads.mjs';
 
 const [file, place, output, times = '20,60'] = process.argv.slice(2);
 const packed = readFileSync(file);
@@ -75,7 +79,7 @@ for (let at = packed.indexOf('\x1f\x8b\x08', 3, 'latin1'); at > 0 && !wasm; at =
   } catch { /* These bytes are inside the page. */ }
 }
 if (!wasm) throw new Error('This is not a packed player');
-const page = process.env.PAGE === '1', fault = process.env.FAULT;
+const page = process.env.PAGE === '1', fault = process.env.FAULT, uploads = process.env.UPLOADS;
 /** What the Output says after each fault. */
 const reasons = {ended: 'The scripts stopped unexpectedly', loading: 'The scripts stopped unexpectedly', again: 'The game stopped four times', unborn: 'They did not answer', silent: 'They did not answer', thrown: 'provoked', device: 'The graphics device was lost', refused: 'The graphics device refused'};
 {
@@ -134,6 +138,11 @@ const reasons = {ended: 'The scripts stopped unexpectedly', loading: 'The script
     }`;
     change('<script type="module">', `<script type="module">${provoke}\n`);
     if (!page) change('function playerWorker(simulationScript) {', `function playerWorker(simulationScript) { ${provoke}`);
+  }
+  if (uploads) {
+    const recording = `(${record})(${uploads === 'still'});`;
+    change('<script type="module">', `<script type="module">${recording}\n`);
+    if (!page) change('function playerWorker(simulationScript) {', `function playerWorker(simulationScript) { ${recording}`);
   }
   const script = /<script type="module">([\s\S]*)<\/script>/.exec(html)[1];
   html = html.replace(/'sha256-[^']+'/, `'sha256-${createHash('sha256').update(script).digest('base64')}'`);
@@ -199,11 +208,9 @@ const server = createServer((request, response) => {
 await once(server, 'listening');
 const profile = await mkdtemp(join(tmpdir(), 'loading-'));
 const browser = spawn(process.env.CHROME ?? 'google-chrome', ['--headless', '--no-sandbox', '--window-size=1280,720',
-  '--disable-background-networking', '--enable-unsafe-swiftshader',
-  ...(webgpu ? ['--enable-unsafe-webgpu', '--use-webgpu-adapter=swiftshader', '--enable-features=Vulkan', '--use-vulkan=swiftshader'] : ['--disable-features=WebGPU', '--disable-webgpu']),
-  '--use-angle=swiftshader',
+  '--disable-background-networking', ...graphicsFlags(webgpu),
   '--autoplay-policy=no-user-gesture-required', '--remote-debugging-pipe', '--user-data-dir=' + profile, 'about:blank'],
-{stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe']});
+{env: graphicsEnvironment(), stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe']});
 try {
   const pending = new Map();
   // Where the player may draw: the frame's page and its workers. A WebGPU canvas
@@ -310,6 +317,15 @@ try {
     console.log(`${(wall * 100).toFixed(2)} % of the wall is there`);
     // (one missing part of the wall is 0.08 %)
     if (wall < 0.9995) process.exitCode = 1;
+  }
+  if (uploads) {
+    for (const {contextId, sessionId} of [...drawing]) {
+      const {result} = await send('Runtime.evaluate', {expression: 'JSON.stringify(self.graphicsLog)', contextId, returnByValue: true}, sessionId).catch(() => ({}));
+      const frames = JSON.parse(result?.value ?? '[]');
+      if (!frames.length) continue;
+      writeFileSync(`${output}-frames.json`, JSON.stringify({played, frames}));
+      for (const line of report(frames, played)) console.log(line);
+    }
   }
   const lines = await run('lines'), [quiet, last] = await run('[longest, performance.now() - beat]'), when = await run('window.gapEnd');
   for (const line of lines.slice(0, 12)) console.log(line.slice(0, 300));

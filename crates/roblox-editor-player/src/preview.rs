@@ -285,6 +285,7 @@ pub fn add_assets(game: &mut Game, count: usize, bytes: &[u8]) -> Result<(), Err
             return Err(Error::Invalid);
         }
         game.preview_asset_unavailable(id);
+        roblox_editor_core::assets::preview_delivery::refuse(id);
         return Ok(());
     }
     // The host supplies a pinned Studio rig before Play. Validate the entire
@@ -331,7 +332,7 @@ pub fn add_assets(game: &mut Game, count: usize, bytes: &[u8]) -> Result<(), Err
     let previous = cached.ids.len();
     cached.append(entries);
     cached.used += bytes.len();
-    let ids = &cached.ids[previous..];
+    let ids = &cached.ids[previous..].to_vec();
     for &id in ids { roblox_editor_core::assets::preview_delivery::finish(id, true); }
     game.assets.retry_ids(ids);
     game.textures.retry_ids(ids);
@@ -340,6 +341,7 @@ pub fn add_assets(game: &mut Game, count: usize, bytes: &[u8]) -> Result<(), Err
         .map(|&id| roblox_editor_core::assets::AssetRef { id, version: None })
         .collect();
     game.meshes.retry(&meshes);
+    game.retry_sky(ids);
     // A SurfaceAppearance pack that failed before its bytes or maps came is
     // built again, and the parts showing it (hair, layered clothing, dynamic
     // heads) are drawn again.
@@ -392,19 +394,27 @@ impl Game {
 /// a script or another text, which is how scripts give their asset IDs.
 fn named_ids(dom: &WeakDom) -> HashSet<u64> {
     let mut ids = HashSet::new();
+    // (a number of six digits or more has one at every sixth byte)
     let mut text = |s: &str| {
-        ids.extend(
-            s.split(|c: char| !c.is_ascii_digit())
-                .filter(|n| (6..=19).contains(&n.len()))
-                .filter_map(|n| n.parse::<u64>().ok()),
-        );
+        let s = s.as_bytes();
+        let mut at = 5;
+        while at < s.len() {
+            if s[at].is_ascii_digit() {
+                let from = s[..at].iter().rposition(|c| !c.is_ascii_digit()).map_or(0, |i| i + 1);
+                at += s[at..].iter().position(|c| !c.is_ascii_digit()).unwrap_or(s.len() - at);
+                if (6..=19).contains(&(at - from)) {
+                    ids.insert(s[from..at].iter().fold(0, |n, c| n * 10 + u64::from(c - b'0')));
+                }
+            }
+            at += 6;
+        }
     };
     for value in dom.descendants().flat_map(|i| i.properties.values()) {
         match value {
             Variant::String(s) => text(s),
             Variant::ContentId(c) => text(c.as_str()),
             Variant::Content(c) => text(c.as_uri().unwrap_or_default()),
-            Variant::Int64(n) => text(&n.to_string()),
+            Variant::Int64(n) if n.unsigned_abs() >= 100_000 => text(&n.to_string()),
             _ => {}
         }
     }
@@ -566,5 +576,32 @@ pub fn start(game: &mut Game, kind: DocKind) {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn an_opened_file_names_every_number_that_can_be_an_asset() {
+    // Runs of digits of every length, apart by every gap, among letters of several bytes.
+    let mut text = String::new();
+    for gap in ["x", "é/", "id=\"", "://", " \n\t--", "日本語"] {
+        for long in (1..=21).chain((1..=8).rev()) {
+            let from = text.len() % 9 + long;
+            text.extend((0..long).map(|i| char::from(b'0' + ((i * 7 + from) % 10) as u8)));
+            text.push_str(gap);
+        }
+    }
+    for cut in (0..20).filter(|&n| text.is_char_boundary(n)) {
+        let part = &text[cut..];
+        let mut dom = WeakDom::new(InstanceBuilder::new("Folder").with_property("Source", part));
+        let root = dom.root_ref();
+        dom.insert(root, InstanceBuilder::new("Folder").with_property("Number", -123_456_i64).with_property("Small", 99_999_i64));
+        let mut wanted: HashSet<u64> = part
+            .split(|c: char| !c.is_ascii_digit())
+            .filter(|n| (6..=19).contains(&n.len()))
+            .map(|n| n.parse().unwrap())
+            .collect();
+        assert!(wanted.len() > 60);
+        wanted.insert(123_456);
+        assert_eq!(named_ids(&dom), wanted);
     }
 }

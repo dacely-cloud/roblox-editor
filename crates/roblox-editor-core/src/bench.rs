@@ -426,7 +426,7 @@ pub fn take_sections() -> Vec<(&'static str, f64, u64)> {
 
 /// CPU time this thread has used, in ms (not the time it waited for a core:
 /// on a busy machine frame times stretch, this much less so).
-fn thread_cpu_ms() -> f64 {
+pub fn thread_cpu_ms() -> f64 {
     #[cfg(unix)]
     {
         let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };

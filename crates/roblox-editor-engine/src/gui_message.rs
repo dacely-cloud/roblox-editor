@@ -62,7 +62,7 @@ impl LegacyMessages {
             if !d.exists(*t) || !shown_under(d, *t, ws, pg) {
                 continue;
             }
-            for r in d.subtree(*t) {
+            for r in d.walk(*t) {
                 if is_message(d, r) && !self.list.contains(&r) {
                     self.list.push(r);
                 }

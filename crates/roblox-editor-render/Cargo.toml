@@ -36,6 +36,8 @@ blake3 = "1"
 roblox-editor-account = { path = "../roblox-editor-account" }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys = "0.3"
+wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
 
 [target.'cfg(any(target_os = "linux", target_os = "windows", target_os = "freebsd"))'.dependencies]

@@ -8,6 +8,12 @@ use roblox_editor_core::{terrain::Voxels, terrain_store};
 use roblox_editor_engine::runtime::{RemoteMsg, Xfer};
 use serde::{Deserialize, Serialize};
 
+#[path = "play_wire_motion.rs"]
+mod motion;
+pub(super) use motion::{decode_update, encode_update};
+#[cfg(test)]
+pub(super) use motion::tests::update as bare_update;
+
 #[derive(Serialize, Deserialize)]
 pub(super) enum CallKind {
     Event,
@@ -81,6 +87,11 @@ pub(super) enum ToHost {
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct Update {
+    /// The host's clock when it last published, and now.
+    pub clock: [f64; 2],
+    /// The same of players that step their own character, by its root part:
+    /// their clocks at the samples `changes` has.
+    pub clocks: Vec<(Ref, [f64; 2])>,
     pub simulation: Option<Box<super::simulation::Frame>>,
     pub lifecycle: Vec<(Ref, PlayerSignal, Ref)>,
     pub bodies: Vec<super::bodies::Grant>,

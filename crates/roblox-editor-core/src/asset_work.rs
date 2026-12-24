@@ -88,6 +88,66 @@ pub fn spawn(job: impl FnOnce() + Send + 'static) {
     }
 }
 
+/// How long work without a thread of its own runs before it lets a frame through.
+pub const SLICE: std::time::Duration = std::time::Duration::from_millis(4);
+
+/// Lets long work give way. In a browser without decode workers it shares its
+/// thread with the frames, and every frame waited for all of it.
+pub struct Pace {
+    slice: Option<std::time::Duration>,
+    since: std::cell::Cell<crate::time::Instant>,
+}
+
+impl Pace {
+    /// For work on a thread of its own.
+    pub fn unbroken() -> Pace {
+        Pace { slice: None, since: std::cell::Cell::new(crate::time::Instant::now()) }
+    }
+
+    /// For work between frames: gives way each time it has run for `slice`.
+    pub fn in_slices(slice: std::time::Duration) -> Pace {
+        Pace { slice: Some(slice), ..Pace::unbroken() }
+    }
+
+    /// Called by the work every few hundredths of a millisecond.
+    pub async fn breathe(&self) {
+        let Some(slice) = self.slice else { return };
+        if self.since.get().elapsed() < slice {
+            return;
+        }
+        #[cfg(target_arch = "wasm32")]
+        crate::studio_vfs::sleep_ms(0).await;
+        #[cfg(not(target_arch = "wasm32"))]
+        give_way_once().await;
+        self.since.set(crate::time::Instant::now());
+    }
+}
+
+/// Ready the second time it is asked.
+#[cfg(not(target_arch = "wasm32"))]
+async fn give_way_once() {
+    let mut asked = false;
+    std::future::poll_fn(|context| {
+        if std::mem::replace(&mut asked, true) {
+            return std::task::Poll::Ready(());
+        }
+        context.waker().wake_by_ref();
+        std::task::Poll::Pending
+    })
+    .await;
+}
+
+/// Runs work under [`Pace::unbroken`] to its end, on this thread.
+pub fn finish<T>(work: impl std::future::Future<Output = T>) -> T {
+    let mut work = std::pin::pin!(work);
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    loop {
+        if let std::task::Poll::Ready(made) = work.as_mut().poll(&mut context) {
+            return made;
+        }
+    }
+}
+
 /// Results of background jobs keyed by what asked for them, each with the
 /// ticket it was started under: a result whose key was forgotten (or
 /// started again) since is dropped on arrival.
@@ -117,6 +177,31 @@ impl<T: Send + 'static> Jobs<T> {
         let key = key.to_string();
         spawn(move || {
             let _ = tx.send((key, ticket, work()));
+        });
+    }
+
+    /// Starts `first` for `key` like [`Jobs::start`], and `then` with what it
+    /// made: the part that waits for the decode workers.
+    #[cfg(target_arch = "wasm32")]
+    pub fn start_then<A: 'static, F: std::future::Future<Output = T> + 'static>(
+        &mut self,
+        key: &str,
+        first: impl FnOnce() -> A + Send + 'static,
+        then: fn(A) -> F,
+    ) {
+        if self.running.contains_key(key) || self.done.contains_key(key) {
+            return;
+        }
+        self.next += 1;
+        let ticket = self.next;
+        self.running.insert(key.to_string(), ticket);
+        let tx = self.chan.0.clone();
+        let key = key.to_string();
+        spawn(move || {
+            let made = first();
+            wasm_bindgen_futures::spawn_local(async move {
+                let _ = tx.send((key, ticket, then(made).await));
+            });
         });
     }
 
@@ -151,7 +236,7 @@ impl<T: Send + 'static> Jobs<T> {
                     crate::offload::Outcome::Failed(message) => {
                         let _ = tx.send((key, ticket, read(Err(message))));
                     }
-                    crate::offload::Outcome::Unavailable => spawn(move || {
+                    crate::offload::Outcome::Unavailable | crate::offload::Outcome::Died => spawn(move || {
                         let _ = tx.send((key, ticket, local()));
                     }),
                 }
@@ -177,6 +262,10 @@ impl<T: Send + 'static> Jobs<T> {
 
     pub fn running(&self, key: &str) -> bool {
         self.running.contains_key(key)
+    }
+
+    pub fn any_running(&self) -> bool {
+        !self.running.is_empty()
     }
 
     /// A result is waiting to be taken.

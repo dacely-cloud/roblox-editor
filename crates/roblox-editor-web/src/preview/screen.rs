@@ -1,6 +1,6 @@
 //! Draws egui output to a canvas a page handed to a worker.
 use egui_wgpu::{RenderState, RendererOptions, SurfaceErrorAction, WgpuConfiguration, WgpuSetup, wgpu};
-use std::sync::Arc;
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 use wasm_bindgen::{JsCast as _, JsValue};
 
 /// The browser has one display, so the handle carries nothing.
@@ -29,6 +29,8 @@ pub struct Screen {
     on_status: Arc<dyn Fn(&wgpu::CurrentSurfaceTexture) -> SurfaceErrorAction>,
     repair: Repair,
     state: RenderState,
+    /// Set once the GPU has finished the frame `paint` kept off the canvas.
+    rehearsed: Option<Arc<AtomicBool>>,
 }
 
 impl Screen {
@@ -42,6 +44,7 @@ impl Screen {
             .map_err(|error| error.to_string())?;
         let options = RendererOptions {
             dithering: true,
+            make_pipeline: |make| roblox_editor_render::ahead::soft(make),
             ..Default::default()
         };
         let state = RenderState::create(&config, &instance, Some(&surface), options)
@@ -63,6 +66,7 @@ impl Screen {
             on_status: Arc::clone(&config.on_surface_status) as _,
             repair: Repair::Configure,
             state,
+            rehearsed: None,
         })
     }
 
@@ -100,16 +104,28 @@ impl Screen {
         Ok(egui::ColorImage::from_rgba_unmultiplied([width as usize, height as usize], &pixels))
     }
 
+    /// Whether the GPU still draws the frame `paint` kept off the canvas.
+    /// Not once the GPU is lost: nothing may wait for it then.
+    pub fn rehearses(&self) -> bool {
+        self.rehearsed.as_ref().is_some_and(|finished| !finished.load(Ordering::Relaxed))
+            && roblox_editor_render::gpu_health::lost().is_none()
+    }
+
     /// Draws one frame. Returns whether the surface needs another one to recover.
+    ///
+    /// A `rehearsal` does the frame's work on the GPU, the game's own passes with it, but
+    /// leaves the canvas as it is. The browser shows nothing new of the whole page while a
+    /// canvas on it waits for the GPU, and the first frame of a world takes the longest.
     pub fn paint(
         &mut self,
+        rehearsal: bool,
         background: wgpu::Color,
         shapes: &[egui::ClippedPrimitive],
         pixels_per_point: f32,
         textures: &mut egui::TexturesDelta,
     ) -> bool {
         let size_in_pixels = self.size();
-        let target = self.target(size_in_pixels);
+        let target = if rehearsal { None } else { self.target(size_in_pixels) };
         let device = &self.state.device;
         let queue = &self.state.queue;
         let screen = egui_wgpu::ScreenDescriptor {
@@ -153,6 +169,11 @@ impl Screen {
         queue.submit(game_passes.into_iter().chain([encoder.finish()]));
         if let Some(frame) = target {
             queue.present(frame);
+        }
+        if rehearsal {
+            let finished = Arc::new(AtomicBool::new(false));
+            self.rehearsed = Some(Arc::clone(&finished));
+            queue.on_submitted_work_done(move || finished.store(true, Ordering::Relaxed));
         }
         // A freed texture can still be part of the frame submitted above.
         let mut renderer = self.state.renderer.write();

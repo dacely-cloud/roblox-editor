@@ -31,13 +31,13 @@ STUDIO_PLAY_RECORD=/tmp/record.bin scripts/build-nexa-preview.sh
 git apply -R checks/preview-simulation/counters.patch
 ```
 
-Copy just `target/release/nexa-player`, `dist/preview/`, [run.mjs](run.mjs) and the place as `riot.rbxl` into a private directory on the test machine. Run each command separately. Use an isolated benchmark host with Chrome, Node and Xvfb. The harness runs headless Chrome as root without its sandbox, serves only the benchmark on loopback and deletes the temporary browser profile. Rebuild without the counters before packaging.
+Copy just `target/release/nexa-player`, `dist/preview/` and the place as `riot.rbxl` into a private directory on the test machine, and [run.mjs](run.mjs) with [browser.mjs](../browser.mjs) into the same folders as here. Run each command separately, in the private directory. The browser draws in software unless `PREVIEW_GPU=hardware` asks for the real card. Use an isolated benchmark host with Chrome, Node and Xvfb. The harness runs headless Chrome as root without its sandbox, serves only the benchmark on loopback and deletes the temporary browser profile. Rebuild without the counters before packaging.
 
 ```sh
-xvfb-run -a node run.mjs web
-xvfb-run -a node run.mjs 60
-xvfb-run -a node run.mjs native
-xvfb-run -a node run.mjs native 60
+PREVIEW_GPU=hardware xvfb-run -a node ../checks/preview-simulation/run.mjs web
+PREVIEW_GPU=hardware xvfb-run -a node ../checks/preview-simulation/run.mjs 60
+xvfb-run -a node ../checks/preview-simulation/run.mjs native
+xvfb-run -a node ../checks/preview-simulation/run.mjs native 60
 ```
 
 The [drive script](drive.luau) seats the first player in the first active vehicle after four seconds and supplies steering and throttle. Riot Coast's handler explicitly selected server ownership in the original run. This probe waits for it and sets driver ownership on the chassis. Check the owner line and the per-window `owned` count of draws where the solver classified the seated chassis as local. Traffic, streaming and crashes vary. Reject a driver sample if the seat or character disappears. The historical run did not force ownership.
@@ -61,7 +61,7 @@ SIM_PLACE=/abs/place.rbxl SIM_STEPS=900 SIM_SKIP=300 SIM_STATES=/abs/states \
 target/release/deps/roblox_editor_player-<hash> --ignored --exact play_worker::preview::sim_steps::work_per_step --nocapture
 ```
 
-`SIM_STATES` writes a hash of every plain value of both documents after each step. Compare the files of two builds with `cmp`; run the old build twice first, since a place that uses real time or random numbers differs from itself. `SIM_DRIVE` and `SIM_DRIVE_CLIENT` add a Luau file to the server or the client, `SIM_LUA=1` adds the scripts' own sections, `SIM_TOP` sets how many sections are listed and `SIM_LOG=1` prints the output of the place.
+`SIM_STATES` writes a hash of every plain value of both documents after each step. Compare the files of two builds with `cmp`; run the old build twice first, since a place that uses real time or random numbers differs from itself. `SIM_DRIVE` and `SIM_DRIVE_CLIENT` add a Luau file to the server or the client, `SIM_KEYS="130:W 400:W,D 430:W"` holds keys from those steps on (the player walks, or drives the seat a `SIM_DRIVE` file put them in), `SIM_LUA=1` adds the scripts' own sections, `SIM_TOP` sets how many sections are listed and `SIM_LOG=1` prints the output of the place. `SIM_PERF="server:479,client:480 /abs/ctl /abs/ack"` lets perf count inside those steps only: make the two fifos and run the program under `perf record -D -1 --control fifo:/abs/ctl,/abs/ack`.
 
 ## Dense traffic investigation
 

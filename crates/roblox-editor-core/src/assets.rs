@@ -278,8 +278,7 @@ pub fn register_generated(id: &str, bytes: impl Into<Arc<Vec<u8>>>) {
     if let Ok(mut g) = GENERATED.lock() {
         g.get_or_insert_with(HashMap::new).insert(id.to_string(), bytes.into());
     }
-    // A solid model's mesh comes from its own properties on either side.
-    if !id.starts_with("rbxtemp://roblox-editor/union/") {
+    if crosses(id) {
         if let Some(ids) = PUBLISHED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             ids.push(id.to_string());
         }
@@ -290,6 +289,18 @@ pub fn register_generated(id: &str, bytes: impl Into<Arc<Vec<u8>>>) {
 /// renderer that has a memory of its own.
 pub fn publish_generated() {
     *PUBLISHED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Vec::new());
+}
+
+/// The next `take_published` tells everything this memory has generated: the
+/// renderer that heard of it is gone, and another one takes its place.
+pub fn publish_generated_again() {
+    let all = GENERATED.lock().ok().and_then(|g| Some(g.as_ref()?.keys().filter(|id| crosses(id)).cloned().collect()));
+    *PUBLISHED.lock().unwrap_or_else(|e| e.into_inner()) = Some(all.unwrap_or_default());
+}
+
+/// A solid model's mesh comes from its own properties on either side.
+fn crosses(id: &str) -> bool {
+    !id.starts_with("rbxtemp://roblox-editor/union/")
 }
 
 /// The content generated since the last call, each id once.
@@ -915,6 +926,8 @@ pub struct AssetStore {
     /// Asked for while the session check was running, or failed before a
     /// sign-in: handed back from `poll` for the caches to retry.
     deferred: Vec<AssetRef>,
+    /// Assets whose download finished or failed so far, each once.
+    landed: HashSet<AssetRef>,
     /// Results `wait_pending` took off the channel, for the next `poll`.
     early: Vec<(AssetRef, Result<(), String>)>,
     /// Incremented whenever previously failed downloads become retryable
@@ -930,6 +943,7 @@ impl Default for AssetStore {
             client: None,
             scripts_running: false,
             pending: HashSet::new(),
+            landed: HashSet::new(),
             failed: HashMap::new(),
             memory: HashMap::new(),
             memory_bytes: 0,
@@ -2072,6 +2086,36 @@ pub fn remote_cached(id: u64) -> Result<Arc<Vec<u8>>, String> {
     result
 }
 
+thread_local! {
+    /// Where this thread's waits for the network are counted, if anywhere.
+    static NETWORK_WAITS: std::cell::Cell<Option<&'static std::sync::atomic::AtomicUsize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Does `work`, with `waits` one higher while it waits for the network in a
+/// blocking read ([`network_wait`]): for work that both downloads and decodes,
+/// so that others can tell which it is at.
+pub fn count_network_waits<T>(waits: &'static std::sync::atomic::AtomicUsize, work: impl FnOnce() -> T) -> T {
+    let before = NETWORK_WAITS.replace(Some(waits));
+    let result = work();
+    NETWORK_WAITS.set(before);
+    result
+}
+
+/// Runs a download, or the wait for another thread's.
+pub fn network_wait<T>(download: impl FnOnce() -> T) -> T {
+    use std::sync::atomic::Ordering::Relaxed;
+    let waits = NETWORK_WAITS.get();
+    if let Some(waits) = waits {
+        waits.fetch_add(1, Relaxed);
+    }
+    let result = download();
+    if let Some(waits) = waits {
+        waits.fetch_sub(1, Relaxed);
+    }
+    result
+}
+
 fn fetch_cached(id: u64, local: bool) -> Result<Arc<Vec<u8>>, String> {
     if let Some(b) = crate::studio_vfs::read_rbx_asset(id) {
         return Ok(b);
@@ -2097,13 +2141,15 @@ fn fetch_cached(id: u64, local: bool) -> Result<Arc<Vec<u8>>, String> {
     }
     let fetched = match refused(id) {
         Some(why) => Err(why),
-        None => download_shared(a, || {
-            if let Some(b) = read_cache_file(&cache_path(a)) {
-                return Ok(b);
-            }
-            let b = download_asset_bytes(id)?;
-            write_cache(a, &b);
-            Ok(b)
+        None => network_wait(|| {
+            download_shared(a, || {
+                if let Some(b) = read_cache_file(&cache_path(a)) {
+                    return Ok(b);
+                }
+                let b = download_asset_bytes(id)?;
+                write_cache(a, &b);
+                Ok(b)
+            })
         }),
     };
     match fetched {
@@ -4192,6 +4238,7 @@ impl AssetStore {
         got.extend(self.rx.try_iter());
         let mut changed: HashSet<AssetRef> = done.iter().copied().collect();
         changed.extend(got.iter().map(|(a, _)| *a));
+        self.landed.extend(got.iter().map(|(a, _)| *a));
         for (a, r) in got {
             self.pending.retain(|p| *p != a);
             match r {
@@ -4243,6 +4290,19 @@ impl AssetStore {
     /// Downloads asked for and not finished.
     pub fn pending_count(&self) -> usize {
         self.pending.len()
+    }
+
+    /// Assets whose download finished or failed so far. One that is
+    /// downloaded again counts no second time.
+    pub fn landed(&self) -> usize {
+        self.landed.len()
+    }
+
+    /// The ids of the assets still on their way, in order.
+    pub fn pending_ids(&self) -> Vec<u64> {
+        let mut ids: Vec<u64> = self.pending.iter().map(|a| a.id).collect();
+        ids.sort_unstable();
+        ids
     }
 
     /// --fixed-dt (crates/roblox-editor-core/src/sim_clock.rs): waits until every download in flight
@@ -4967,7 +5027,41 @@ pub struct Composite {
 impl Composite {
     /// A plain composite image, its mip chain made here (on the worker).
     pub fn new(image: Rgba) -> Self {
-        Composite { mips: texture::mip_chain_for(&image), image, mask: None, packed: None }
+        // (a browser's decode workers make it: `with_chains`)
+        let mips = if cfg!(target_arch = "wasm32") { None } else { texture::mip_chain_for(&image) };
+        Composite { mips, image, mask: None, packed: None }
+    }
+
+    /// A packed normal / roughness / metalness map for `packed`, given without
+    /// its mips (made like [`Composite::new`]'s).
+    pub fn packed_chain(w: u32, h: u32, top: Vec<u8>) -> Vec<u8> {
+        if cfg!(target_arch = "wasm32") { top } else { texture::data_mip_chain(w, h, &top) }
+    }
+
+    /// Makes the mip chains still missing: those of maps of just their own size.
+    #[cfg(target_arch = "wasm32")]
+    async fn with_chains(mut self) -> Self {
+        let alone = |w: u32, h: u32, pixels: &[u8]| pixels.len() as u64 == u64::from(w.max(1)) * u64::from(h.max(1)) * 4;
+        let (w, h) = (self.image.width.max(1), self.image.height.max(1));
+        if self.mips.is_none() && alone(w, h, &self.image.pixels) {
+            self.mips = Some(crate::offload::chain(w, h, &self.image.pixels, false).await);
+        }
+        if let Some((w, h, map)) = &mut self.packed {
+            if alone(*w, *h, map) {
+                *map = crate::offload::chain(*w, *h, map, true).await;
+            }
+        }
+        self
+    }
+
+    /// [`Composite::with_chains`] for one that is uploaded at once.
+    fn with_chains_now(mut self) -> Self {
+        if let Some((w, h, map)) = &mut self.packed {
+            if map.len() as u64 == u64::from(*w) * u64::from(*h) * 4 {
+                *map = texture::data_mip_chain(*w, *h, map);
+            }
+        }
+        self
     }
 }
 
@@ -5068,6 +5162,9 @@ pub struct TextureCache {
     upload_ms: f32,
     upload_bytes: usize,
     deferred: bool,
+    /// An image was refused because `max_inflight_decodes` were under way:
+    /// the parts waiting for it ask again once there is room (`poll_decoded`).
+    crowded: bool,
     decode_chan: Option<(
         std::sync::mpsc::Sender<(String, texture::Decoded)>,
         std::sync::mpsc::Receiver<(String, texture::Decoded)>,
@@ -5092,6 +5189,12 @@ impl TextureCache {
     /// (decoding or waiting to upload, asked for so far).
     pub fn counts(&self) -> (usize, usize) {
         (self.decoding.len() + self.decoded.len(), self.entries.len())
+    }
+
+    /// Whether a later frame gets further without a new file: an image is under
+    /// way, or was refused for want of room and is asked for again.
+    pub fn working(&self) -> bool {
+        self.crowded || self.counts().0 > 0
     }
 
     /// Total CPU pixel bytes currently held in `TextureCache::pixels` (pinned + loose).
@@ -5160,7 +5263,7 @@ impl TextureCache {
                 Fetch::Ready(bytes) if sync_decode() => Some(self.decode_now(id, bytes, doc_dir, store)),
                 Fetch::Ready(bytes) => {
                     if self.decoding.len() + self.decoded.len() >= max_inflight_decodes() {
-                        self.deferred = true;
+                        self.crowded = true;
                         return None;
                     }
                     let (tx, _) = self.decode_chan.get_or_insert_with(std::sync::mpsc::channel);
@@ -5348,7 +5451,7 @@ impl TextureCache {
                 }
                 Fetch::Ready(bytes) => {
                     if self.decoding.len() + self.decoded.len() >= max_inflight_decodes() {
-                        self.deferred = true;
+                        self.crowded = true;
                         return None;
                     }
                     let (tx, _) = self.decode_chan.get_or_insert_with(std::sync::mpsc::channel);
@@ -5458,10 +5561,16 @@ impl TextureCache {
         self.upload_ms = 0.0;
         self.upload_bytes = 0;
         let mut any = std::mem::take(&mut self.deferred) | self.composing.poll();
-        let Some((_, rx)) = &self.decode_chan else { return any };
-        while let Ok((id, r)) = rx.try_recv() {
+        while let Some((id, r)) = self.decode_chan.as_ref().and_then(|(_, rx)| rx.try_recv().ok()) {
             self.decoding.remove(&id);
             self.decoded.insert(id, (r, self.decode_frame));
+            any = true;
+        }
+        // Room is made by uploading a result, or by dropping one nobody asked
+        // for, and neither is an arrival. When all results came in one frame,
+        // no arrival followed, and the images refused before stayed out.
+        if self.crowded && self.decoding.len() + self.decoded.len() < max_inflight_decodes() {
+            self.crowded = false;
             any = true;
         }
         any
@@ -5552,7 +5661,7 @@ impl TextureCache {
                     reuse = Some(*i);
                 }
             }
-            let Some(c) = build() else { return Composed::Failed };
+            let Some(c) = build().map(Composite::with_chains_now) else { return Composed::Failed };
             let i = self.upload_composite(c, reuse, upload);
             match stripped {
                 Some(base) => {
@@ -5587,7 +5696,15 @@ impl TextureCache {
             None => {
                 if !self.composing.running(key) {
                     self.composite_inputs.insert(key.to_string(), inputs.iter().filter_map(|id| asset_ref(id)).collect());
+                    #[cfg(not(target_arch = "wasm32"))]
                     self.composing.start(key, build);
+                    #[cfg(target_arch = "wasm32")]
+                    self.composing.start_then(key, build, |made| async move {
+                        match made {
+                            Some(c) => Some(c.with_chains().await),
+                            None => None,
+                        }
+                    });
                 }
                 Composed::Pending(stale)
             }
@@ -6290,6 +6407,27 @@ pub fn composite_over(under: Option<&Rgba>, over: Option<&Rgba>) -> Option<Rgba>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_asset_downloaded_again_lands_once() {
+        let mut store = AssetStore::default();
+        let asset = |id| AssetRef { id, version: None };
+        for (id, landed) in [(1, 1), (2, 2), (1, 2), (2, 2), (1, 2)] {
+            store.tx.send((asset(id), Ok(()))).unwrap();
+            store.poll();
+            assert_eq!(store.landed(), landed, "after {id}");
+        }
+    }
+
+    #[test]
+    fn network_waits_are_counted_for_the_work_that_asks_for_it() {
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        static WAITS: AtomicUsize = AtomicUsize::new(0);
+        let during = || network_wait(|| WAITS.load(Relaxed));
+        assert_eq!(during(), 0);
+        assert_eq!(count_network_waits(&WAITS, || (WAITS.load(Relaxed), during(), WAITS.load(Relaxed))), (0, 1, 0));
+        assert_eq!(during(), 0, "no longer after that work");
+    }
 
     #[test]
     fn a_worker_mesh_parse_matches_the_main_thread_parse() {
@@ -7158,6 +7296,39 @@ mod tests {
         assert!(!cache.can_progress("rbxassetid://999999", &store));
         cache.decoded.remove("rbxassetid://1000");
         assert!(cache.can_progress("rbxassetid://999999", &store));
+    }
+
+    /// All results come in one long frame: an image refused while they were
+    /// under way is asked for again once they are uploaded.
+    #[test]
+    fn an_image_refused_for_want_of_room_is_asked_for_again() {
+        if sync_decode() { return; }
+        let late = AssetRef { id: 90000001301, version: None };
+        let uri = texture_asset_uri(late);
+        let mut store = AssetStore::default();
+        store.memory.insert(late, texture_test_png());
+        let mut cache = TextureCache::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        cache.decode_chan = Some((tx.clone(), rx));
+        let first: Vec<String> = (0..max_inflight_decodes()).map(|i| format!("rbxassetid://{}", 90000001400 + i)).collect();
+        cache.decoding.extend(first.iter().cloned());
+        let mut upload = |_: &Rgba, _: Option<u32>| 0;
+        assert!(cache.image(&uri, None, &mut store, &mut upload).is_none());
+        assert!(!cache.poll_decoded(), "nothing came and there is no room");
+        for id in &first {
+            tx.send((id.clone(), Err("fixture".into()))).unwrap();
+        }
+        assert!(cache.poll_decoded());
+        assert!(!cache.can_progress(&uri, &store), "the results still take all the room");
+        for id in &first {
+            cache.image(id, None, &mut store, &mut upload);
+        }
+        assert_eq!(cache.counts().0, 0);
+        assert!(cache.working(), "an idle view draws the frame that asks again");
+        assert!(cache.poll_decoded(), "there is room now");
+        assert!(!cache.working());
+        assert!(cache.can_progress(&uri, &store));
+        assert!(!cache.poll_decoded(), "said once");
     }
 
     /// A part waiting on its mesh is left alone while the mesh downloads or

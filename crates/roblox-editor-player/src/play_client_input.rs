@@ -1,0 +1,505 @@
+//! What the player did since the last frame, and its way to the client's scripts.
+//! In Roblox's frame it comes after Heartbeat and before BindToRenderStep.
+use super::*;
+
+pub(super) struct ClientInput {
+    gui_events: Vec<GuiEvent>,
+    gui_layout: HashMap<Ref, roblox_editor_engine::gui::GuiBox>,
+    mouse_events: Vec<(u8, bool, bool)>,
+    menu_events: Vec<bool>,
+    menu_open: bool,
+    touch_input: Vec<(crate::touch::TouchEvent, bool)>,
+    touch_mode: bool,
+    mouse: (f64, f64),
+    mouse_delta: glam::Vec2,
+    mouse_moved: bool,
+    mouse_move_processed: bool,
+    wheel: Vec<f32>,
+    wheel_processed: bool,
+    window_focus: Option<bool>,
+    virtual_pad: Option<u8>,
+    pub(super) gamepads: crate::gamepad::Frame,
+    pub(super) keys: HashSet<String>,
+    began: Vec<(String, bool)>,
+    ended: Vec<(String, bool)>,
+    again: Vec<(String, bool, bool)>,
+    perf_stats_toggle: bool,
+    /// The buttons pressed in the player's GUI, which the server's scripts hear too.
+    pub(super) server_buttons: Vec<GuiEvent>,
+}
+
+impl Game {
+    /// Takes what the client in front has not heard yet.
+    pub(super) fn take_client_input(&mut self, is_focused: bool, display_keys: &mut PlayKeys) -> ClientInput {
+        let focused_now = display_keys.focused;
+        let (gui_events, gui_layout, mouse_events, menu_events, menu_open) =
+            match self.play.as_mut() {
+                Some(s) => (
+                    std::mem::take(&mut s.game.gui_events),
+                    std::mem::take(&mut s.game.gui_layout),
+                    std::mem::take(&mut s.game.uis_mouse),
+                    std::mem::take(&mut s.game.menu_events),
+                    s.game.menu_open,
+                ),
+                None => Default::default(),
+            };
+        let touch_input = self.play.as_mut().map(|s| std::mem::take(&mut s.game.touch_input)).unwrap_or_default();
+        let touch_mode = self.touch_mode();
+        let server_buttons = gui_events.iter()
+            .filter(|event| matches!(event, GuiEvent::Fire(_, "MouseButton1Down" | "MouseButton1Click", _)))
+            .cloned()
+            .collect();
+        let (mouse_xy, mouse_delta, mouse_moved, mouse_move_processed, wheel, wheel_processed) =
+            match self.play.as_mut() {
+                Some(s) => {
+                    let xy = s.game.last_pointer.map(|p| p.xy).unwrap_or([0.0, 0.0]);
+                    (
+                        xy,
+                        std::mem::take(&mut s.mouse_delta),
+                        std::mem::take(&mut s.mouse_moved),
+                        std::mem::take(&mut s.mouse_move_processed),
+                        std::mem::take(&mut s.wheel),
+                        std::mem::take(&mut s.wheel_processed),
+                    )
+                }
+                None => ([0.0, 0.0], glam::Vec2::ZERO, false, false, Vec::new(), false),
+            };
+        let (mx, my) = (
+            mouse_xy[0] as f64,
+            (mouse_xy[1] - mech::GUI_TOP_INSET) as f64,
+        );
+        let window_focus_change = if is_focused {
+            self.play.as_mut().and_then(|s| {
+                (s.window_focused != focused_now).then(|| {
+                    s.window_focused = focused_now;
+                    focused_now
+                })
+            })
+        } else {
+            None
+        };
+        let accepts_gamepad = is_focused && focused_now && (self.is_multi_window() || self.play_game_input());
+        // (Roblox's own menu, where it runs, hears the pad as a script.)
+        let pad_menu = !self.play.as_ref().is_some_and(|s| s.game.core_scripts_active) && self.show_core_gui;
+        let device_pad = self.device.as_ref().is_some_and(|v| v.device.native_gamepad()) || self.controller_on;
+        let virtual_pad = if is_focused {
+            self.play.as_mut().and_then(|s| {
+                let slot = s.gamepads.reserve(device_pad);
+                s.virtual_pad.slot = slot;
+                slot.map(|slot| slot as u8)
+            })
+        } else {
+            None
+        };
+        let asked = is_focused
+            && self.play.as_ref().and_then(|s| s.other_doc.as_ref()).is_some_and(|cd| roblox_editor_engine::gui::question(cd).is_some());
+        let mut answers: Vec<crate::gamepad::Input> = Vec::new();
+        let gamepads = if is_focused {
+            self.play
+                .as_mut()
+                .map(|s| {
+                    let mut frame = s.gamepads.poll(accepts_gamepad);
+                    let pad = std::mem::take(&mut s.pad_inputs);
+                    if accepts_gamepad {
+                        frame.inputs.extend(pad);
+                    } else {
+                        frame.inputs.extend(pad.into_iter().filter(|i| i.state == "End" || (i.state == "Change" && i.position == glam::Vec3::ZERO)));
+                        frame.inputs.extend(s.virtual_pad.release_all());
+                    }
+                    s.virtual_pad.heard = accepts_gamepad && !menu_open;
+                    let taker = if menu_open { Some(Taker::Menu) } else { asked.then_some(Taker::Question) };
+                    if pad_menu || taker.is_some() {
+                        answers = s.pad_menu.route(&mut frame.inputs, taker);
+                    }
+                    if let Some(slot) = s.virtual_pad.slot {
+                        frame.devices[slot] = Some(s.virtual_pad.device());
+                    }
+                    frame
+                })
+                .unwrap_or_default()
+        } else {
+            Default::default()
+        };
+        if !gamepads.inputs.is_empty() || !answers.is_empty() {
+            let mut nav_dir: Option<(f32, f32, &'static str)> = None;
+            let mut nav_activate = false;
+            let mut nav_back = false;
+            let mut nav_toggle = false;
+            for input in gamepads.inputs.iter().chain(&answers) {
+                if input.state == "Begin" {
+                    match input.key {
+                        "DPadUp" => nav_dir = Some((0.0, -1.0, "NextSelectionUp")),
+                        "DPadDown" => nav_dir = Some((0.0, 1.0, "NextSelectionDown")),
+                        "DPadLeft" => nav_dir = Some((-1.0, 0.0, "NextSelectionLeft")),
+                        "DPadRight" => nav_dir = Some((1.0, 0.0, "NextSelectionRight")),
+                        "ButtonA" => nav_activate = true,
+                        "ButtonB" => nav_back = true,
+                        "ButtonSelect" => nav_toggle = true,
+                        _ => {}
+                    }
+                } else if input.key == "Thumbstick1" {
+                    let sx: i8 = if input.position.x > 0.55 {
+                        1
+                    } else if input.position.x < -0.55 {
+                        -1
+                    } else {
+                        0
+                    };
+                    let sy: i8 = if input.position.y > 0.55 {
+                        -1
+                    } else if input.position.y < -0.55 {
+                        1
+                    } else {
+                        0
+                    };
+                    let prev = self.gui.pad_nav_stick;
+                    self.gui.pad_nav_stick = (sx, sy);
+                    if nav_dir.is_none() && (sx, sy) != prev {
+                        if sy < 0 && prev.1 >= 0 {
+                            nav_dir = Some((0.0, -1.0, "NextSelectionUp"));
+                        } else if sy > 0 && prev.1 <= 0 {
+                            nav_dir = Some((0.0, 1.0, "NextSelectionDown"));
+                        } else if sx < 0 && prev.0 >= 0 {
+                            nav_dir = Some((-1.0, 0.0, "NextSelectionLeft"));
+                        } else if sx > 0 && prev.0 <= 0 {
+                            nav_dir = Some((1.0, 0.0, "NextSelectionRight"));
+                        }
+                    }
+                }
+            }
+            if nav_dir.is_some() || nav_activate || nav_back || nav_toggle {
+                if let Some(cd) = self.play.as_ref().and_then(|s| s.other_doc.as_ref()) {
+                    self.gui.navigate_gamepad(cd, nav_dir, nav_activate, nav_back, nav_toggle);
+                }
+            }
+        }
+        if asked && !menu_open {
+            // (`centre_dot`: the controller was used last)
+            if let Some(s) = self.play.as_ref().filter(|s| s.client.as_ref().and_then(|c| c.world.as_ref()).is_some_and(|w| w.input.centre_dot)) {
+                if let Some(cd) = s.other_doc.as_ref() {
+                    self.gui.select_answer(cd);
+                }
+            }
+        }
+        ClientInput {
+            gui_events,
+            gui_layout,
+            mouse_events,
+            menu_events,
+            menu_open,
+            touch_input,
+            touch_mode,
+            mouse: (mx, my),
+            mouse_delta,
+            mouse_moved,
+            mouse_move_processed,
+            wheel,
+            wheel_processed,
+            window_focus: window_focus_change,
+            virtual_pad,
+            gamepads,
+            keys: display_keys.keys.clone(),
+            began: std::mem::take(&mut display_keys.began),
+            ended: std::mem::take(&mut display_keys.ended),
+            again: std::mem::take(&mut display_keys.again),
+            perf_stats_toggle: display_keys.perf_stats_toggle,
+            server_buttons,
+        }
+    }
+
+    /// The preview's client half hears the player as its frame begins: after
+    /// the last frame's Heartbeat and before this one's BindToRenderStep, so
+    /// that this frame's picture already shows the answer.
+    pub(crate) fn preview_input(&mut self, dt: f32, keyboard: &PlayKeyboard) {
+        let Some(viewed) = self.play.as_ref().filter(|s| s.mode == RunMode::Play && s.client_count == 1).map(|s| s.viewed_client) else {
+            return;
+        };
+        if let Some(s) = self.play.as_mut() {
+            s.fired_input = None;
+        }
+        self.server_front();
+        let mut keys = self.capture_play_keys(keyboard);
+        let is_focused = self.focused_play_client() == Some(viewed);
+        if !is_focused && keys.ended.is_empty() {
+            keys = PlayKeys::default();
+        }
+        // (first the game's own part: where the pointer is, and which fingers a
+        // DragDetector holds, decide what scripts hear)
+        self.game_inputs();
+        self.tell_client_equipped();
+        if is_focused {
+            self.game_client_inputs();
+        }
+        self.check_client_tool();
+        let mut input = self.take_client_input(is_focused, &mut keys);
+        let (cuis, gui_service) = self.play.as_ref().and_then(|s| s.other_doc.as_ref()).map_or((None, None), |cd| {
+            let service = |name| cd.find_child(cd.dom.root_ref(), name);
+            (service("UserInputService"), service("GuiService"))
+        });
+        let mut motors = Vec::new();
+        self.with_side(Side::Client, |rt, _, _| {
+            input.tell(rt, cuis, &mut ());
+            input.fire(rt, cuis, gui_service, dt);
+            motors = roblox_editor_engine::runtime::domains::gui_input::take_haptics(&rt.lua);
+        });
+        if let Some(s) = self.play.as_mut().filter(|_| is_focused) {
+            s.gamepads.vibrate(&motors);
+        }
+        self.fire_server_gui_buttons(std::mem::take(&mut input.server_buttons));
+        self.game_requests(Side::Client);
+        self.shown_front();
+        if let Some(s) = self.play.as_mut() {
+            s.fired_input = Some(input);
+        }
+    }
+}
+
+impl ClientInput {
+    /// Brings what scripts can read up to date, then the device's and the layout's own events.
+    pub(super) fn tell(&mut self, rt: &Runtime, cuis: Option<Ref>, host: &mut dyn GameHost) {
+        if let Some(mut w) = rt.world_mut() {
+            *w.keys_down = self.keys.clone();
+            if !self.gui_layout.is_empty() {
+                let old = w.input.take_gui_layout(std::mem::take(&mut self.gui_layout));
+                host.keep_play_layout(&old, &mut w.input.gui_layout);
+            }
+            w.input.menu_open = self.menu_open;
+            w.input.virtual_pad = self.virtual_pad;
+            // Before the device's Changed events, so their handlers read
+            // GamepadEnabled / the pads as they are now.
+            w.input.gamepads = self.gamepads.devices.clone();
+        }
+        {
+            let _s = roblox_editor_core::bench::scope("p6b_layout_changes");
+            if let Some(uis) = cuis.filter(|_| self.gamepads.vacated != 0) {
+                for i in (0..8).filter(|i| self.gamepads.vacated & (1 << i) != 0) {
+                    let pad = LEnumItem::from_name("UserInputType", &format!("Gamepad{}", i + 1))
+                        .and_then(|e| roblox_editor_engine::ltypes::enum_value(&rt.lua, e).ok())
+                        .unwrap_or(Value::Nil);
+                    rt.fire(uis, "GamepadDisconnected", vec![pad]);
+                }
+            }
+            let _ = roblox_editor_engine::runtime::ext::fire_device_changes(&rt.lua);
+            let _ = roblox_editor_engine::runtime::ext::fire_layout_changes(&rt.lua);
+        }
+    }
+
+    /// The events themselves.
+    pub(super) fn fire(&mut self, rt: &Runtime, cuis: Option<Ref>, gui_service: Option<Ref>, dt: f32) {
+        let (mx, my) = self.mouse;
+        let gui_events = std::mem::take(&mut self.gui_events);
+        if let Some(gs) = gui_service {
+            for open in &self.menu_events {
+                rt.fire(gs, if *open { "MenuOpened" } else { "MenuClosed" }, vec![]);
+            }
+        }
+        let ev = |state: &str,
+                  uit: &str,
+                  key: &str,
+                  pos: (f64, f64, f64),
+                  delta: (f64, f64),
+                  gpe: bool| {
+            let s = |x: &str| Value::String(rt.lua.create_string(x).expect("lua string"));
+            rt.spawn_global(
+                "__rs_input_event",
+                vec![
+                    s(state),
+                    s(uit),
+                    s(key),
+                    Value::Number(pos.0),
+                    Value::Number(pos.1),
+                    Value::Number(pos.2),
+                    Value::Number(delta.0),
+                    Value::Number(delta.1),
+                    Value::Boolean(gpe),
+                ],
+            );
+        };
+        rt.spawn_global("__rs_input_frame_end", vec![Value::Number(dt as f64)]);
+        let mouse_buttons = |begin: bool| {
+            for (button, down, processed) in &self.mouse_events {
+                if *down != begin {
+                    continue;
+                }
+                let uit = if *button == 1 { "MouseButton1" } else { "MouseButton2" };
+                ev(
+                    if *down { "Begin" } else { "End" },
+                    uit,
+                    "Unknown",
+                    (mx, my, 0.0),
+                    (0.0, 0.0),
+                    *processed,
+                );
+            }
+        };
+        use crate::touch::TouchEvent as TE;
+        let has_touch = !self.touch_input.is_empty();
+        let mut t_began = Vec::new();
+        let mut t_moved = Vec::new();
+        let mut t_ended = Vec::new();
+        for (e, gpe) in &self.touch_input {
+            match e {
+                TE::Began { .. } => t_began.push((e, *gpe)),
+                TE::Moved { .. }
+                | TE::LongPress { state: crate::touch::GestureState::Begin | crate::touch::GestureState::Change, .. }
+                | TE::Pan { state: crate::touch::GestureState::Begin | crate::touch::GestureState::Change, .. }
+                | TE::Pinch { state: crate::touch::GestureState::Begin | crate::touch::GestureState::Change, .. }
+                | TE::Rotate { state: crate::touch::GestureState::Begin | crate::touch::GestureState::Change, .. } => {
+                    t_moved.push((e, *gpe));
+                }
+                TE::Ended { .. }
+                | TE::Tap { .. }
+                | TE::Swipe { .. }
+                | TE::LongPress { state: crate::touch::GestureState::End, .. }
+                | TE::Pan { state: crate::touch::GestureState::End, .. }
+                | TE::Pinch { state: crate::touch::GestureState::End, .. }
+                | TE::Rotate { state: crate::touch::GestureState::End, .. } => {
+                    t_ended.push((e, *gpe));
+                }
+            }
+        }
+        let multi_phase = (if t_began.is_empty() { 0 } else { 1 }
+            + if t_moved.is_empty() { 0 } else { 1 }
+            + if t_ended.is_empty() { 0 } else { 1 })
+            > 1;
+        if has_touch {
+            let mut g_began = Vec::new();
+            let mut g_moved = Vec::new();
+            let mut g_ended = Vec::new();
+            for ev_gui in gui_events {
+                match &ev_gui {
+                    GuiEvent::Fire(_, "InputBegan" | "MouseButton1Down" | "MouseButton2Down" | "Focused", _) => {
+                        g_began.push(ev_gui);
+                    }
+                    GuiEvent::Fire(_, "InputChanged" | "MouseMoved", _) => {
+                        g_moved.push(ev_gui);
+                    }
+                    GuiEvent::Fire(_, "InputEnded" | "MouseButton1Up" | "MouseButton2Up" | "MouseButton1Click" | "MouseButton2Click" | "Activated" | "FocusLost", _) => {
+                        g_ended.push(ev_gui);
+                    }
+                    _ => g_began.push(ev_gui),
+                }
+            }
+            for (e, gpe) in &t_began {
+                fire_touch_event(rt, e, *gpe);
+            }
+            mouse_buttons(true);
+            if !g_began.is_empty() {
+                game::fire_gui_events(rt, g_began, gui_service);
+            }
+            if multi_phase && (!t_began.is_empty()) {
+                rt.dispatch();
+            }
+            for (e, gpe) in &t_moved {
+                fire_touch_event(rt, e, *gpe);
+            }
+            if !g_moved.is_empty() {
+                game::fire_gui_events(rt, g_moved, gui_service);
+            }
+            if multi_phase && !t_moved.is_empty() && !t_ended.is_empty() {
+                rt.dispatch();
+            }
+            if !g_ended.is_empty() {
+                game::fire_gui_events(rt, g_ended, gui_service);
+            }
+            for (e, gpe) in &t_ended {
+                fire_touch_event(rt, e, *gpe);
+            }
+        } else {
+            mouse_buttons(true);
+            game::fire_gui_events(rt, gui_events, gui_service);
+        }
+        game::step_smooth_scrolls(rt, dt);
+        if let Some(on) = self.window_focus {
+            rt.spawn_global("__rs_window_focus", vec![Value::Boolean(on)]);
+        }
+        let allow_mouse = !self.touch_mode || roblox_editor_engine::mouse_lock::virtual_mouse_active();
+        if self.mouse_moved && allow_mouse {
+            ev(
+                "Change",
+                "MouseMovement",
+                "Unknown",
+                (mx, my, 0.0),
+                (self.mouse_delta.x as f64, self.mouse_delta.y as f64),
+                self.mouse_move_processed,
+            );
+        }
+        if allow_mouse {
+            for &z in &self.wheel {
+                let s = |x: &str| Value::String(rt.lua.create_string(x).expect("lua string"));
+                rt.spawn_global(
+                    "__rs_input_event",
+                    vec![
+                        s("Change"),
+                        s("MouseWheel"),
+                        s("Unknown"),
+                        Value::Number(mx),
+                        Value::Number(my),
+                        Value::Number(z as f64),
+                        Value::Number(0.0),
+                        Value::Number(0.0),
+                        Value::Boolean(self.wheel_processed),
+                        Value::Number((z * mech::POINTER_ACTION_WHEEL_PER_NOTCH) as f64),
+                    ],
+                );
+            }
+        }
+        mouse_buttons(false);
+        if let Some(uis) = cuis {
+            let pad = |i: usize| {
+                LEnumItem::from_name("UserInputType", &format!("Gamepad{}", i + 1))
+                    .and_then(|e| roblox_editor_engine::ltypes::enum_value(&rt.lua, e).ok())
+                    .unwrap_or(Value::Nil)
+            };
+            for i in 0..8 {
+                if self.gamepads.removed & (1 << i) != 0 {
+                    rt.fire(uis, "GamepadDisconnected", vec![pad(i)]);
+                }
+                if self.gamepads.added & (1 << i) != 0 {
+                    rt.fire(uis, "GamepadConnected", vec![pad(i)]);
+                }
+            }
+        }
+        if !self.gamepads.inputs.is_empty() {
+            roblox_editor_engine::gui::share().selection_visible = true;
+        }
+        if roblox_editor_engine::runtime::domains::gui_input::validate_selection(&rt.lua) {
+            rt.dispatch();
+        }
+        for input in &self.gamepads.inputs {
+            ev(
+                input.state,
+                &format!("Gamepad{}", input.slot + 1),
+                input.key,
+                (f64::from(input.position.x), f64::from(input.position.y), f64::from(input.position.z)),
+                (f64::from(input.delta.x), f64::from(input.delta.y)),
+                false,
+            );
+        }
+        let perf_shortcut = self.perf_stats_toggle
+            || (self.began.iter().any(|(k, processed)| !processed && k == "F7")
+                && self.keys.contains("LeftControl")
+                && self.keys.contains("LeftShift"));
+        if perf_shortcut {
+            let _ = roblox_editor_engine::runtime::security::with_main_identity(
+                &rt.lua,
+                roblox_editor_engine::runtime::security::CORE,
+                || {
+                    rt.lua
+                        .load(r#"local g = UserSettings():GetService("UserGameSettings"); g.PerformanceStatsVisible = not g.PerformanceStatsVisible"#)
+                        .set_name("=perf_stats_shortcut")
+                        .exec()
+                },
+            );
+        }
+        for (list, state) in [(&self.began, "Begin"), (&self.ended, "End")] {
+            for (k, processed) in list {
+                ev(state, "Keyboard", k, (0.0, 0.0, 0.0), (0.0, 0.0), *processed);
+            }
+        }
+        for (k, down, processed) in &self.again {
+            ev(if *down { "Begin" } else { "End" }, "Keyboard", k, (0.0, 0.0, 0.0), (0.0, 0.0), *processed);
+        }
+        rt.dispatch();
+    }
+}

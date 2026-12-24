@@ -10,6 +10,7 @@
 //! `cargo build -p roblox-editor-render --example dof_regression` build without
 //! the editor.
 
+pub mod ahead;
 pub mod quality;
 pub mod ui_blur;
 pub mod postfx;
@@ -36,7 +37,9 @@ pub mod clouds;
 pub mod skin;
 mod skin_cpu;
 pub mod skin_gpu;
+pub mod clothing;
 pub mod wrap;
+mod wrap_fit;
 pub mod hsr;
 pub mod lightgrid;
 pub mod lightgrid_gpu;
@@ -93,4 +96,15 @@ pub(crate) fn with_shader_stack<R: Send>(f: impl FnOnce() -> R + Send) -> R {
 #[inline(always)]
 pub(crate) fn with_shader_stack<R>(f: impl FnOnce() -> R) -> R {
     f()
+}
+
+/// Does a job of the browser's decode workers, whichever crate it belongs to.
+pub fn offloaded(kind: u32, bytes: &[u8], args: u32) -> Result<Vec<u8>, String> {
+    match kind {
+        roblox_editor_core::offload::kind::CLOTHING => wrap_fit::offloaded(bytes),
+        roblox_editor_core::offload::kind::SURFACE => matpack::offloaded(bytes, args),
+        roblox_editor_core::offload::kind::WATER => water::offloaded(args),
+        roblox_editor_core::offload::kind::SKY_REFLECTIONS => render::sky_env_work::offloaded(bytes),
+        _ => roblox_editor_core::offload::work(kind, bytes, args),
+    }
 }

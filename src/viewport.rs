@@ -2775,7 +2775,7 @@ impl Editor {
                 Some(views) => {
                     let draws = views.begin_frame(run.now());
                     self.game.still = views.picture_frame();
-                    self.game.only_waits = draws && views.only_waits(self.game.scene_loading() || self.game.gui.decoding());
+                    self.game.only_waits = draws && views.only_waits(self.game.loading_left());
                     let (camera, core_gui) = views.apply(&mut self.game.cam);
                     (draws, camera, Some(core_gui))
                 }

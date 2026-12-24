@@ -956,6 +956,11 @@ pub fn write_acts(class: &str, key: &str) -> bool {
 /// Camera per ViewportFrame frame would otherwise grow these maps all run).
 pub fn forget_collected(lua: &Lua, freed: &[Ref]) {
     let Some(mut st) = lua.app_data_mut::<CamState>() else { return };
+    let CamState { screened, near_01, replaced, radians, rolls, interp, .. } = &*st;
+    let sets = screened.len() + near_01.len() + replaced.len();
+    if sets + radians.len() + rolls.len() + interp.len() == 0 {
+        return;
+    }
     for r in freed {
         st.screened.remove(r);
         st.near_01.remove(r);

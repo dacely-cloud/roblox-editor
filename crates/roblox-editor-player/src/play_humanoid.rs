@@ -78,6 +78,8 @@ pub(crate) struct HumDyn {
     /// starts (`hum_roots_seen`): a side that differs at the publish (`hum_post`)
     /// had a script move it while the world stepped.
     roots_seen: Option<(Option<Xform>, Option<Xform>)>,
+    /// Whether the root was Anchored then, on the server and on the client.
+    anchors_seen: [bool; 2],
     /// Where a script put the root while the batch ran (`hum_script_moves`).
     script_root: Option<Xform>,
     /// Whether a Neck joint connecting Torso/UpperTorso and Head was present
@@ -85,6 +87,11 @@ pub(crate) struct HumDyn {
     pub had_neck: bool,
     /// Cached `(torso, head, joint)` for O(1) per-frame `RequiresNeck` check.
     pub neck_joint: Option<(Ref, Ref, Ref)>,
+}
+
+/// Whether a root stands elsewhere than it did.
+pub(super) fn moved(now: &Xform, was: &Xform) -> bool {
+    (now.pos - was.pos).length() > 1e-4 || !(now.rot - was.rot).abs_diff_eq(Mat3::ZERO, 1e-4)
 }
 
 /// Frames from a character part entering a Seat to the Humanoid being
@@ -108,6 +115,7 @@ impl Default for HumDyn {
             seat_left: None,
             seat_by_weld: false,
             roots_seen: None,
+            anchors_seen: [false; 2],
             script_root: None,
             had_neck: false,
             neck_joint: None,
@@ -490,32 +498,37 @@ impl Game {
         let s = self.play.as_mut().expect("playing");
         let char_server_owned = s.character_server_owned(&self.doc);
         let model_c = s.map.s2c.get(&model).copied();
+        // (In the Physics and Ragdoll states every limb is a body of its own and takes its own.)
+        let limbs = s.physics.is_humanoid_articulated(model);
+        // (The assembly's root, which a script's write goes to, may be a part only the client has.)
+        let in_body = |r: &Ref| s.physics.client_body_part(&s.map.c2s, *r).and_then(|p| s.physics.character_of(p)) == Some(model);
         let reqs: Vec<(Ref, Vec3)> = match s.client.as_mut().and_then(|c| c.world.as_mut()) {
             Some(w) => {
-                let mine: Vec<(Ref, Vec3)> = w
-                    .velocity_requests
-                    .iter()
-                    .filter(|(r, _)| s.map.c2s.get(r).is_some_and(|sr| s.physics.hums.of_part.get(sr) == Some(&model)))
-                    .copied()
-                    .collect();
-                w.velocity_requests.retain(|(r, _)| !s.map.c2s.get(r).is_some_and(|sr| s.physics.hums.of_part.get(sr) == Some(&model)));
-                mine
+                w.velocity_requests.extract_if(.., |q| in_body(&q.part)).map(|q| (q.part, q.velocity)).collect()
             }
             None => Vec::new(),
         };
         if !char_server_owned {
-            if let Some((_, v)) = reqs.last() {
+            if limbs {
+                for (r, v) in &reqs {
+                    s.physics.set_velocity(s.map.c2s[r], *v);
+                }
+            } else if let Some((_, v)) = reqs.last() {
                 s.physics.set_humanoid_velocity(model, Some(*v), None);
             }
         }
-        // … and AssemblyAngularVelocity (T16: a Ragdoll given a spin).
+        // … and AssemblyAngularVelocity (T16: a Ragdoll given a spin) and angular impulses.
         if let Some(cid) = s.other_doc.as_ref().map(|d| d.id) {
-            let spins = roblox_editor_physics::physics::live::take_spin_sets_of(cid, |r| {
-                s.map.c2s.get(&r).is_some_and(|sr| s.physics.hums.of_part.get(sr) == Some(&model))
+            let spins = roblox_editor_physics::physics::live::take_spins_of(cid, |r| {
+                s.physics.client_body_part(&s.map.c2s, r).and_then(|p| s.physics.character_of(p)) == Some(model)
             });
             if !char_server_owned {
-                if let Some((_, w)) = spins.last() {
-                    s.physics.set_humanoid_velocity(model, None, Some(*w));
+                for (r, w, add) in spins {
+                    if add || limbs {
+                        s.physics.set_spin(s.map.c2s.get(&r).copied().unwrap_or(r), w, add);
+                    } else {
+                        s.physics.set_humanoid_velocity(model, None, Some(w));
+                    }
                 }
             }
         }
@@ -581,8 +594,7 @@ impl Game {
             return;
         }
         let (_, auto_rotate) = self.client_move_request(humanoid);
-        let sit = matches!(self.doc.prop(humanoid, "Sit"), Some(Variant::Bool(true)))
-            || matches!(self.owned_humanoid_prop(humanoid, "Sit"), Some(Variant::Bool(true)));
+        let sit = self.humanoid_told(humanoid, "Sit");
         if !auto_rotate || sit {
             return;
         }
@@ -691,6 +703,26 @@ impl Game {
         Some(d.unwrap_or(-cf.rot.z_axis))
     }
 
+    /// A server script moved the root of a character whose owner hears of it
+    /// later: the write goes on its way, and those that have arrived move it.
+    fn hum_server_places(&mut self) {
+        let Some(s) = self.play.as_mut() else { return };
+        // (The server took the character: it is where the server has it, and
+        // no write from before may move it once its player has it back.)
+        if s.character_server_owned(&self.doc) {
+            s.game.placed.clear();
+        }
+        let Some((root, last)) = s.character.as_ref().map(|c| (c.rig.root, c.last_root)) else { return };
+        let last = last.filter(|_| s.owner_hears_late(&self.doc));
+        let moved = roblox_editor_render::scene::xform_of(&self.doc, root).zip(last).filter(|(xf, last)| {
+            !xf.pos.abs_diff_eq(last.pos, 1e-4) || !xf.rot.abs_diff_eq(last.rot, 1e-4)
+        });
+        if let Some((xf, _)) = moved {
+            self.place_character_late(root, xf);
+        }
+        self.take_character_places(root);
+    }
+
     /// The root scripts put on either side since the last published pose.
     /// Studio drops owner poses older than a server CFrame write until the
     /// client acknowledges it.
@@ -706,10 +738,12 @@ impl Game {
             }
             roblox_editor_render::scene::xform_of(s.other_doc.as_ref()?, *s.map.s2c.get(&root)?)
         };
-        let changed = |xf: &Xform| {
-            (xf.pos - last.pos).length() > 1e-4 || !(xf.rot - last.rot).abs_diff_eq(Mat3::ZERO, 1e-4)
-        };
-        let next = server.filter(changed).or_else(|| client().filter(changed));
+        let changed = |xf: &Xform| moved(xf, &last);
+        // (A server's write that is still on its way: `hum_server_places`.)
+        let next = server
+            .filter(|_| !s.owner_hears_late(doc))
+            .filter(changed)
+            .or_else(|| client().filter(changed));
         if let Some(xf) = next {
             if roblox_editor_physics::physics::hum_debug() {
                 eprintln!("HUMDBG teleport from {:?} to {:?} (client {:?} server {:?})",
@@ -921,6 +955,7 @@ impl Game {
             let _scope = roblox_editor_core::bench::scope("hum_body_refresh");
             self.ensure_hum_body(model, root);
         }
+        self.hum_server_places();
         // A script moved the root (PivotTo, CFrame, either side): the body
         // goes there (Roblox moves the whole assembly).
         {
@@ -975,6 +1010,7 @@ impl Game {
         };
         let max_slope = self.owned_humanoid_f32(humanoid, "MaxSlopeAngle", mech::MAX_SLOPE_DEG);
         let (move_dir, auto_rotate) = self.client_move_request(humanoid);
+        self.take_character_orders(humanoid);
         let (target, mut jump_req, at) = self
             .play
             .as_mut()
@@ -1052,10 +1088,8 @@ impl Game {
                 ch.last_root = Some(xf);
             }
         }
-        let sit = matches!(self.doc.prop(humanoid, "Sit"), Some(Variant::Bool(true)))
-            || matches!(self.owned_humanoid_prop(humanoid, "Sit"), Some(Variant::Bool(true)));
-        let platform = matches!(self.doc.prop(humanoid, "PlatformStand"), Some(Variant::Bool(true)))
-            || matches!(self.owned_humanoid_prop(humanoid, "PlatformStand"), Some(Variant::Bool(true)));
+        let sit = self.humanoid_told(humanoid, "Sit");
+        let platform = self.humanoid_told(humanoid, "PlatformStand");
         // The owner's Health (a LocalScript setting Health = 0 kills its
         // character, as in Studio's T14 probe).
         let health = self.owned_humanoid_f32(humanoid, "Health", 100.0).min(self.humanoid_f32(humanoid, "Health", 100.0));
@@ -1336,6 +1370,12 @@ impl Game {
         if want_art {
             let ragdoll_synth = state_after == State::Ragdoll;
             if let Some(s) = self.play.as_mut() {
+                // The limbs start from the parts' places: where the client put the character
+                // this frame, too, which so far only the one body has.
+                let at = roblox_editor_render::scene::xform_of(&self.doc, root);
+                if let Some((ch, to)) = s.character.as_ref().and_then(|c| Some((c, c.last_root?))).filter(|(_, to)| !is_art && at.as_ref().is_some_and(|at| moved(at, to))) {
+                    rig::write_pose(&mut self.doc, &ch.rig.solve(to, &ch.dynamic.transforms), None);
+                }
                 let _ = s.physics.set_humanoid_articulated(&mut self.doc, model, root, true, ragdoll_synth);
             }
         } else if is_art {
@@ -1749,17 +1789,20 @@ impl Game {
         if roblox_editor_engine::runtime::domains::world::part::with_graph(d, |g| g.grounded(d, root_d)) {
             return None;
         }
-        let (other, frame) = Self::joined_outside(d, model_d, root_d)?;
+        // (what only the client has is the character's own body: `client_extra_parts`)
+        let own = |r: Ref| client.is_some() && !s.map.c2s.contains_key(&r) && !Self::other_humanoid(d, model_d, r);
+        let (other, frame) = Self::joined_outside(d, model_d, root_d, own)?;
         let other = to_world(other)?;
         let at = roblox_editor_render::scene::xform_of(&self.doc, other)?;
         Some((other, cf_mul(&at, &frame)))
     }
 
     /// The part outside `model` a rigid joint holds it by, when its
-    /// assembly's root is outside it, and its root in that part's frame.
-    pub(super) fn joined_outside(d: &Document, model: Ref, root: Ref) -> Option<(Ref, Xform)> {
+    /// assembly's root is outside it, and its root in that part's frame. `own`: parts that are the
+    /// character's though they lie elsewhere.
+    pub(super) fn joined_outside(d: &Document, model: Ref, root: Ref, own: impl Fn(Ref) -> bool) -> Option<(Ref, Xform)> {
         use roblox_editor_engine::ltypes::{cf_inv, cf_mul};
-        let mine = |r: Ref| d.is_ancestor(model, r);
+        let mine = |r: Ref| d.is_ancestor(model, r) || own(r);
         let identity = Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY };
         let (part, other, frame) = roblox_editor_engine::runtime::domains::world::part::with_graph(d, |g| {
             if mine(g.root(d, root)) {
@@ -1783,25 +1826,7 @@ impl Game {
                     if mine(other) || !members.contains(&other) {
                         return None;
                     }
-                    // other⁻¹ · p: Part1 = Part0 · C0 · Transform · C1⁻¹; a
-                    // WeldConstraint keeps the offset its parts have.
-                    let frame = match (ji.class != "WeldConstraint").then(|| roblox_editor_core::body::joint_frames_for(d, ji)).flatten() {
-                        Some((p0, _, c0, c1)) => {
-                            let t = match ji.properties.get(&rbx_dom_weak::ustr("Transform")) {
-                                Some(Variant::CFrame(c)) => Xform::from_cframe(c),
-                                _ => identity,
-                            };
-                            let edge = cf_mul(&cf_mul(&c0, &t), &cf_inv(&c1));
-                            if p0 == other { edge } else { cf_inv(&edge) }
-                        }
-                        None => match roblox_editor_core::body::weld_offset(d, j) {
-                            Some(rel) => if a == other { rel } else { cf_inv(&rel) },
-                            None => {
-                                let (po, pp) = (roblox_editor_render::scene::xform_of(d, other)?, roblox_editor_render::scene::xform_of(d, p)?);
-                                cf_mul(&cf_inv(&po), &pp)
-                            }
-                        },
-                    };
+                    let frame = Self::joint_offset(d, j, other, p)?;
                     Some((p, other, frame))
                 })
             })
@@ -1816,9 +1841,29 @@ impl Game {
         Some((other, cf_mul(&frame, &to_root)))
     }
 
-    /// Client-only `BasePart`s under the owning client's character model that
-    /// are rigidly welded to the character (e.g. a custom gravity sphere collider
-    /// welded to `HumanoidRootPart`), returned as `(client_ref, local_xform_from_root)`.
+    /// How the character's assembly moves, under its root part where that is one only the client
+    /// has (a car it made itself, heavier than the character): scripts read an assembly's speed
+    /// at its root. (velocity of the centre of mass, spin, that centre)
+    pub(super) fn own_root_motion(&self, s: &PlaySession) -> Option<(Ref, (Vec3, Vec3, Vec3))> {
+        let (ch, cd) = (s.character.as_ref()?, s.other_doc.as_ref()?);
+        let croot = *s.map.s2c.get(&ch.rig.root)?;
+        let top = roblox_editor_engine::runtime::domains::world::part::with_graph(cd, |g| g.root(cd, croot));
+        if s.map.c2s.contains_key(&top) || s.physics.character_of(top) != Some(ch.model) {
+            return None;
+        }
+        let spin = roblox_editor_physics::physics::live::with_stats(self.doc.id, |x| x.spin.get(&ch.rig.root).copied()).flatten();
+        let (w, com) = spin.unwrap_or_default();
+        Some((top, (ch.velocity, w, com)))
+    }
+
+    /// The parts that only the owning client has and that its joints make one assembly with
+    /// its character, as `(client_ref, local_xform_from_root)`: they are the character's body,
+    /// as its own parts are (its weight, what it runs into, what it pushes), in whichever
+    /// instance they lie. (Roblox docs, Assemblies: parts connected by rigid joints are one
+    /// body.) What the server has is not among them, whatever the client welds: a weld only the
+    /// client has gives it no part of the server's. The walk ends too at an Anchored part, which
+    /// holds the character (`root_anchored`), and at another Humanoid's model, which is a body
+    /// of its own (`weld_hold` says which of two joined ones carries the other).
     fn client_extra_parts(
         doc: &Document,
         s: &PlaySession,
@@ -1826,7 +1871,7 @@ impl Game {
         root: Ref,
         base_local: &HashMap<Ref, Xform>,
     ) -> Vec<(Ref, Xform)> {
-        use roblox_editor_engine::ltypes::{cf_inv, cf_mul};
+        use roblox_editor_engine::ltypes::cf_mul;
         if s.character_server_owned(doc) {
             return Vec::new();
         }
@@ -1837,85 +1882,79 @@ impl Game {
         if !cd.exists(cm) || !cd.exists(croot) {
             return Vec::new();
         }
-        let mut client_parts_order: Vec<Ref> = Vec::new();
-        let mut client_parts: HashSet<Ref> = HashSet::new();
-        let mut joints: Vec<(Ref, bool)> = Vec::new();
-        for i in cd.dom.descendants_of(cm) {
-            let r = i.referent();
-            match i.class.as_str() {
-                "Weld" | "Snap" | "ManualWeld" | "Motor6D" => joints.push((r, false)),
-                "WeldConstraint" => joints.push((r, true)),
-                // (its class last: nearly every part is the server's too)
-                class if !s.map.c2s.contains_key(&r) && doc::is_a(class, "BasePart") && client_parts.insert(r) => client_parts_order.push(r),
-                _ => {}
+        let _sc = roblox_editor_core::bench::scope("pl_client_assembly");
+        roblox_editor_engine::runtime::domains::world::part::with_graph(cd, |g| {
+            let members = g.assembly(croot);
+            if members.iter().all(|r| s.map.c2s.contains_key(r)) {
+                return Vec::new();
             }
-        }
-        if client_parts.is_empty() {
-            return Vec::new();
-        }
-        joints.retain(|&(r, _)| !matches!(cd.prop(r, "Enabled"), Some(Variant::Bool(false))));
-        if joints.is_empty() {
-            return Vec::new();
-        }
-        let ident = Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY };
-        let mut placed: HashMap<Ref, Xform> = HashMap::with_capacity(base_local.len() + client_parts.len() + 1);
-        placed.insert(croot, ident);
-        for (&sr, &xf) in base_local {
-            if let Some(&cr) = s.map.s2c.get(&sr) {
-                placed.insert(cr, xf);
-            }
-        }
-        let ref_of = |r: Ref, k: &str| match cd.prop(r, k) {
-            Some(Variant::Ref(p)) if p.is_some() => Some(p),
-            _ => None,
-        };
-        let cf_of = |r: Ref, k: &str| match cd.prop(r, k) {
-            Some(Variant::CFrame(c)) => Xform::from_cframe(&c),
-            _ => ident,
-        };
-        loop {
-            let mut progress = false;
-            for &(j, is_constraint) in &joints {
-                let (Some(p0), Some(p1)) = (ref_of(j, "Part0"), ref_of(j, "Part1")) else { continue };
-                let has0 = placed.contains_key(&p0);
-                let has1 = placed.contains_key(&p1);
-                if has0 == has1 {
-                    continue;
-                }
-                let target = if has0 { p1 } else { p0 };
-                if !client_parts.contains(&target) {
-                    continue;
-                }
-                let rel = if is_constraint {
-                    let (Some(x0), Some(x1)) = (
-                        roblox_editor_render::scene::xform_of(cd, p0),
-                        roblox_editor_render::scene::xform_of(cd, p1),
-                    ) else {
+            let anchored = |r: Ref| matches!(cd.prop(r, "Anchored"), Some(Variant::Bool(true)));
+            let mut at: HashMap<Ref, Xform> = HashMap::with_capacity(members.len());
+            at.insert(croot, Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY });
+            let mut queue = std::collections::VecDeque::from([croot]);
+            let mut found = Vec::new();
+            while let Some(p) = queue.pop_front() {
+                for j in g.joints_of(p) {
+                    if !roblox_editor_core::body::is_rigid_joint_inst(cd, j) || !roblox_editor_core::body::joint_enabled(cd, j) {
                         continue;
-                    };
-                    cf_mul(&cf_inv(&x0), &x1)
-                } else {
-                    let c0 = cf_of(j, "C0");
-                    let c1 = cf_of(j, "C1");
-                    let tr = if cd.class_of(j).as_deref() == Some("Motor6D") { cf_of(j, "Transform") } else { ident };
-                    cf_mul(&cf_mul(&c0, &tr), &cf_inv(&c1))
-                };
-                let xf = if has0 {
-                    cf_mul(&placed[&p0], &rel)
-                } else {
-                    cf_mul(&placed[&p1], &cf_inv(&rel))
-                };
-                placed.insert(target, xf);
-                progress = true;
+                    }
+                    let Some((a, b)) = roblox_editor_core::body::joint_parts(cd, j) else { continue };
+                    let other = if a == p { b } else { a };
+                    if at.contains_key(&other) || !g.joined(croot, other) {
+                        continue;
+                    }
+                    if let Some(sr) = s.map.c2s.get(&other) {
+                        let Some(local) = base_local.get(sr) else { continue };
+                        at.insert(other, *local);
+                    } else {
+                        if anchored(other) || Self::other_humanoid(cd, cm, other) {
+                            continue;
+                        }
+                        let Some(rel) = Self::joint_offset(cd, j, p, other) else { continue };
+                        let local = cf_mul(&at[&p], &rel);
+                        at.insert(other, local);
+                        found.push((other, local));
+                    }
+                    queue.push_back(other);
+                }
             }
-            if !progress {
-                break;
+            found
+        })
+    }
+
+    /// Whether `part` lies in the model of a Humanoid that isn't `model`'s.
+    fn other_humanoid(d: &Document, model: Ref, part: Ref) -> bool {
+        let mut at = d.dom.get_by_ref(part).map(|i| i.parent());
+        while let Some(i) = at.filter(|r| *r != model).and_then(|r| d.dom.get_by_ref(r)).filter(|i| i.class != "Workspace") {
+            if i.children().iter().any(|c| d.dom.get_by_ref(*c).is_some_and(|c| c.class == "Humanoid")) {
+                return true;
+            }
+            at = Some(i.parent());
+        }
+        false
+    }
+
+    /// `to` in `from`'s frame, as the rigid joint `j` between the two holds it:
+    /// Part1 = Part0 · C0 · Transform · C1⁻¹; a WeldConstraint keeps the offset its parts have.
+    fn joint_offset(d: &Document, j: Ref, from: Ref, to: Ref) -> Option<Xform> {
+        use roblox_editor_engine::ltypes::{cf_inv, cf_mul};
+        let ji = d.dom.get_by_ref(j)?;
+        if ji.class != "WeldConstraint" {
+            if let Some((p0, _, c0, c1)) = roblox_editor_core::body::joint_frames_for(d, ji) {
+                let t = match ji.properties.get(&rbx_dom_weak::ustr("Transform")) {
+                    Some(Variant::CFrame(c)) => Xform::from_cframe(c),
+                    _ => Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY },
+                };
+                let edge = cf_mul(&cf_mul(&c0, &t), &cf_inv(&c1));
+                return Some(if p0 == from { edge } else { cf_inv(&edge) });
             }
         }
-        client_parts_order
-            .into_iter()
-            .filter_map(|cr| placed.get(&cr).map(|&xf| (cr, xf)))
-            .collect()
+        if let Some(rel) = roblox_editor_core::body::weld_offset(d, j) {
+            let (p0, _) = roblox_editor_core::body::joint_parts(d, j)?;
+            return Some(if p0 == from { rel } else { cf_inv(&rel) });
+        }
+        let (pf, pt) = (roblox_editor_render::scene::xform_of(d, from)?, roblox_editor_render::scene::xform_of(d, to)?);
+        Some(cf_mul(&cf_inv(&pf), &pt))
     }
 
     /// Builds the character's body when it has none (spawn, a rebuilt world).
@@ -2062,15 +2101,23 @@ impl Game {
         }
     }
 
-    /// After the frame's BindToSimulation callbacks (they run after
-    /// stepHumanoid): a root they moved (CFrame, PivotTo) is where the world
-    /// steps the body from, as a write made before stepHumanoid is. Without
-    /// this the step and its pose put the root back where stepHumanoid left
-    /// it, so a game that walks a pinned (Anchored) character along a path
-    /// from its simulation saw it stand still.
-    pub(super) fn hum_sim_root_writes(&mut self) {
+    /// After the scripts that run between stepHumanoid and the world step (Stepped,
+    /// PreSimulation, BindToSimulation): a root they moved (CFrame, PivotTo) since
+    /// `hum_roots_seen` is where the world steps the body from, as a write made before
+    /// stepHumanoid is. Without this the step and its pose put the root back where
+    /// stepHumanoid left it: a teleport or a dash written there did nothing, and a pinned
+    /// (Anchored) character that a game walks along a path stood still. Anchored written there
+    /// holds or frees the body in that step as well.
+    pub(super) fn hum_root_writes(&mut self) {
         let Some(s) = self.play.as_mut() else { return };
-        let Some(xf) = Self::hum_written_root(&self.doc, s) else { return };
+        let anchors = Self::root_anchors(&self.doc, s);
+        let turned = s.character.as_ref().is_some_and(|c| c.dynamic.roots_seen.is_some() && c.dynamic.anchors_seen != anchors);
+        if let Some(ch) = s.character.as_mut().filter(|_| anchors[0]) {
+            ch.server_anchor_fresh |= !ch.server_anchored;
+        }
+        let last = s.character.as_ref().and_then(|c| c.last_root).filter(|_| turned);
+        let Some(xf) = self.hum_moved_root().or(last) else { return };
+        let Some(s) = self.play.as_mut() else { return };
         let Some((model, root, unseated)) = s.character.as_ref().map(|c| (c.model, c.rig.root, c.seat.is_none())) else {
             return;
         };
@@ -2082,9 +2129,9 @@ impl Game {
         }
     }
 
-    /// Just before the world steps (after Stepped / PreSimulation's writes reached
-    /// it): each side's root as the step starts from. `hum_post` honours a script
-    /// write made after this, while the batch is in flight.
+    /// Each side's root as it is now: after stepHumanoid (`hum_root_writes` honours a
+    /// script's write made after this), and just before the world steps, with those writes
+    /// in it (`hum_post` honours one made while the batch is in flight).
     pub(super) fn hum_roots_seen(&mut self) {
         let Some(s) = self.play.as_mut() else { return };
         let Some(ch) = s.character.as_mut() else { return };
@@ -2092,6 +2139,44 @@ impl Game {
         let client = s.map.s2c.get(&root).and_then(|c| s.other_doc.as_ref().and_then(|cd| roblox_editor_render::scene::xform_of(cd, *c)));
         let server = roblox_editor_render::scene::xform_of(&self.doc, root);
         ch.dynamic.roots_seen = Some((server, client));
+        let anchors = Self::root_anchors(&self.doc, s);
+        if let Some(ch) = s.character.as_mut() {
+            ch.dynamic.anchors_seen = anchors;
+        }
+    }
+
+    /// Whether the root is Anchored on the server and on the client.
+    fn root_anchors(doc: &Document, s: &PlaySession) -> [bool; 2] {
+        let anchored = |d: &Document, r: Ref| matches!(d.prop(r, "Anchored"), Some(Variant::Bool(true)));
+        let Some(root) = s.character.as_ref().map(|c| c.rig.root) else { return [false; 2] };
+        let client = s.map.s2c.get(&root).zip(s.other_doc.as_ref());
+        [anchored(doc, root), client.is_some_and(|(r, cd)| anchored(cd, *r))]
+    }
+
+    /// The root a script gave the character on either side since `hum_roots_seen`. A server's
+    /// write that its owner hears of later goes on its way instead.
+    fn hum_moved_root(&mut self) -> Option<Xform> {
+        let s = self.play.as_mut()?;
+        let char_server_owned = s.character_server_owned(&self.doc);
+        let late = s.owner_hears_late(&self.doc);
+        let ch = s.character.as_mut()?;
+        let (server_was, client_was) = ch.dynamic.roots_seen.take()?;
+        let root = ch.rig.root;
+        let client = s
+            .map
+            .s2c
+            .get(&root)
+            .filter(|_| !char_server_owned)
+            .and_then(|c| s.other_doc.as_ref().and_then(|cd| roblox_editor_render::scene::xform_of(cd, *c)));
+        let server = roblox_editor_render::scene::xform_of(&self.doc, root);
+        let changed = |now: Option<Xform>, was: Option<Xform>| now.zip(was).filter(|(n, w)| moved(n, w)).map(|(n, _)| n);
+        // (The body may have just moved to a server write the client copy hasn't
+        // had yet: each side against its own value; the server's write first.)
+        let by_server = changed(server, server_was);
+        if let Some(xf) = by_server.filter(|_| late) {
+            self.place_character_late(root, xf);
+        }
+        by_server.filter(|_| !late).or_else(|| changed(client, client_was))
     }
 
     /// A frame's batch ran on the solver's workers (scripts and the harness ran
@@ -2104,25 +2189,11 @@ impl Game {
         let Some((count, prev)) = self.play.as_ref().map(|s| (s.client_count, s.active_client)) else { return };
         for idx in 0..count {
             self.swap_client(idx);
-            let Some(s) = self.play.as_mut() else { continue };
-            let char_server_owned = s.character_server_owned(&self.doc);
-            let Some(ch) = s.character.as_mut() else { continue };
-            let Some((server_was, client_was)) = ch.dynamic.roots_seen.take() else { continue };
-            let root = ch.rig.root;
-            let client = s
-                .map
-                .s2c
-                .get(&root)
-                .filter(|_| !char_server_owned)
-                .and_then(|c| s.other_doc.as_ref().and_then(|cd| roblox_editor_render::scene::xform_of(cd, *c)));
-            let server = roblox_editor_render::scene::xform_of(&self.doc, root);
-            let moved = |now: Option<Xform>, was: Option<Xform>| match (now, was) {
-                (Some(n), Some(w)) => ((n.pos - w.pos).length() > 1e-4 || !(n.rot - w.rot).abs_diff_eq(Mat3::ZERO, 1e-4)).then_some(n),
-                _ => None,
-            };
-            // (The body may have just moved to a server write the client copy hasn't
-            // had yet: each side against its own value; the server's write first.)
-            ch.dynamic.script_root = moved(server, server_was).or_else(|| moved(client, client_was));
+            let moved = self.hum_moved_root();
+            let ch = self.play.as_mut().and_then(|s| s.character.as_mut());
+            if let Some(ch) = ch.filter(|_| moved.is_some()) {
+                ch.dynamic.script_root = moved;
+            }
         }
         self.swap_client(prev);
     }
@@ -2191,7 +2262,11 @@ impl Game {
             root_xf = xf;
         }
         let articulated = s.physics.is_humanoid_articulated(model);
-        let pose = if articulated { Vec::new() } else { ch.rig.solve(root_xf, &ch.dynamic.transforms) };
+        let mut pose = ch.rig.solve(root_xf, &ch.dynamic.transforms);
+        if articulated {
+            // (each limb is a body of its own, which the world published into the document)
+            pose.retain_mut(|(r, at)| roblox_editor_render::scene::xform_of(&self.doc, *r).map(|xf| *at = xf).is_some());
+        }
         ch.last_root = Some(root_xf);
         ch.body.pos = root_xf.pos - Vec3::Y * ch.root_lift;
         ch.yaw = roblox_editor_physics::humanoid::yaw_of_look(-root_xf.rot.z_axis);
@@ -2222,8 +2297,18 @@ impl Game {
         let root = ch.rig.root;
         let server_owned = s.character_server_owned(&self.doc);
         let fell = root_xf.pos.y < s.physics.fallen_height;
-        if !articulated {
-            let mut pose = pose;
+        if let Some(s) = self.play.as_mut() {
+            s.map.own_limbs.clear();
+            if articulated && !server_owned {
+                s.map.own_limbs.extend(pose.iter().map(|(r, _)| *r));
+            }
+        }
+        if articulated {
+            // Its owner's PostSimulation reads where the step brought it, as with a body in one piece.
+            if let Some(s) = self.play.as_mut().filter(|_| !server_owned) {
+                s.write_client_pose(&pose);
+            }
+        } else {
             pose.extend(self.tool_pose(&pose));
             let client_tool = self.client_tool_pose(&pose);
             let asm_root = roblox_editor_engine::runtime::domains::world::part::with_graph(&self.doc, |g| g.root(&self.doc, root));
@@ -3389,6 +3474,75 @@ mod script_moves_player_character_tests {
         assert_eq!(game.run_luau(Side::Server, "assert(workspace.Door.CanCollide)"), None);
     }
 
+    /// A NoCollisionConstraint a LocalScript makes between its character and a part, the
+    /// server's or the client's own: through it while the pair stands, and only the character.
+    #[test]
+    fn a_clients_no_collision_pair_lets_its_character_through() {
+        for side in [Side::Server, Side::Client] {
+            let (mut game, ctx) = playing();
+            tick(&mut game, &ctx, 30);
+            assert_eq!(
+                game.run_luau(Side::Server, r#"
+                    local plr = game:GetService("Players"):GetPlayers()[1]
+                    if not plr.Character then plr:LoadCharacter() end
+                "#),
+                None
+            );
+            tick(&mut game, &ctx, 120);
+            let wall = r#"
+                local root = game:GetService("Players"):GetPlayers()[1].Character.HumanoidRootPart
+                local wall = Instance.new("Part")
+                wall.Name = "Wall"
+                wall.Anchored = true
+                wall.Size = Vector3.new(1, 20, 30)
+                wall.CFrame = CFrame.new(root.Position + Vector3.new(12, 5, 0))
+                wall.Parent = workspace
+            "#;
+            assert_eq!(game.run_luau(side, wall), None);
+            tick(&mut game, &ctx, 10);
+            // From 12 studs before the wall towards 15 behind it.
+            let mut stands_behind = |game: &mut Game, set: &str| {
+                let walk = format!(
+                    r#"
+                    local ch, wall = game:GetService("Players").LocalPlayer.Character, workspace.Wall
+                    {set}
+                    local y = ch.HumanoidRootPart.Position.Y
+                    ch:PivotTo(CFrame.new(wall.Position.X - 12, y, wall.Position.Z))
+                    ch.Humanoid:MoveTo(Vector3.new(wall.Position.X + 15, y, wall.Position.Z))
+                "#
+                );
+                assert_eq!(game.run_luau(Side::Client, &walk), None);
+                tick(game, &ctx, 150);
+                game.run_luau(Side::Client, r#"
+                    assert(game:GetService("Players").LocalPlayer.Character.HumanoidRootPart.Position.X > workspace.Wall.Position.X + 1)
+                "#).is_none()
+            };
+            assert!(!stands_behind(&mut game, ""), "{side:?}'s wall stops it");
+            let pair = r#"
+                for _, p in ch:GetDescendants() do
+                    if p:IsA("BasePart") then
+                        local pair = Instance.new("NoCollisionConstraint")
+                        pair.Name, pair.Part0, pair.Part1, pair.Parent = "Mine", p, wall, p
+                    end
+                end
+            "#;
+            assert!(stands_behind(&mut game, pair), "through {side:?}'s wall with the pair");
+            let switch = |on: bool| format!("for _, c in ch:GetDescendants() do if c.Name == 'Mine' then c.Enabled = {on} end end");
+            assert!(!stands_behind(&mut game, &switch(false)), "{side:?}'s wall stops it with the pair off");
+            assert!(stands_behind(&mut game, &switch(true)), "through {side:?}'s wall with the pair on again");
+            let moved = r#"
+                local folder = Instance.new("Folder")
+                folder.Name, folder.Parent = "Pairs", workspace
+                for _, c in ch:GetDescendants() do if c.Name == "Mine" then c.Parent = folder end end
+            "#;
+            assert!(stands_behind(&mut game, moved), "through {side:?}'s wall with the pair in a folder");
+            assert!(
+                !stands_behind(&mut game, "workspace.Pairs:Destroy()"),
+                "{side:?}'s wall stops it once the pair is gone"
+            );
+        }
+    }
+
     #[test]
     fn swimming_enter_3d_move_surface_jump_and_exit() {
         let (mut game, ctx) = playing();
@@ -3658,6 +3812,49 @@ mod script_moves_player_character_tests {
             "#),
             None
         );
+    }
+
+    /// The player's own body too gets up with the parts it has then
+    /// (`a_loose_npc_gets_up_with_the_parts_it_has_then`).
+    #[test]
+    fn a_ragdolled_player_gets_up_with_the_parts_it_has_then() {
+        use crate::play::npc::tests::{CHANGE_LOOSE_BODIES, CHECK_LOOSE_BODIES};
+        for change in ["hat", "arm"] {
+            let mut game = Game::new(None);
+            game.start_play_joined();
+            let ctx = egui::Context::default();
+            tick(&mut game, &ctx, 40);
+            let setup = r#"
+                local npc = game.Players:GetPlayers()[1].Character
+                local floor = Instance.new("Part")
+                floor.Anchored, floor.Size, floor.Position, floor.Parent = true, Vector3.new(30, 1, 30), Vector3.new(500, 340, 0), workspace
+                npc:PivotTo(CFrame.new(500, 400, 0))
+                _G.loose = { { npc = npc, floor = floor, change = "CHANGE", name = "player CHANGE" } }
+            "#;
+            assert_eq!(game.run_luau(Side::Server, &setup.replace("CHANGE", change)), None);
+            tick(&mut game, &ctx, 3);
+            assert_eq!(
+                game.run_luau(Side::Client, r#"
+                    local humanoid = game.Players.LocalPlayer.Character.Humanoid
+                    humanoid:SetStateEnabled(Enum.HumanoidStateType.GettingUp, false)
+                    humanoid:ChangeState(Enum.HumanoidStateType.Ragdoll)
+                "#),
+                None
+            );
+            tick(&mut game, &ctx, 3);
+            let model = game.play.as_ref().and_then(|s| s.character.as_ref()).expect("character").model;
+            let loose = |game: &Game| game.play.as_ref().is_some_and(|s| s.physics.is_humanoid_articulated(model));
+            assert!(loose(&game), "{change}: it is loose");
+            assert_eq!(game.run_luau(Side::Server, CHANGE_LOOSE_BODIES), None);
+            tick(&mut game, &ctx, 6);
+            assert_eq!(
+                game.run_luau(Side::Client, "game.Players.LocalPlayer.Character.Humanoid:ChangeState(Enum.HumanoidStateType.Freefall)"),
+                None
+            );
+            tick(&mut game, &ctx, 150);
+            assert!(!loose(&game), "{change}: it is up again");
+            assert_eq!(game.run_luau(Side::Server, CHECK_LOOSE_BODIES), None);
+        }
     }
 
     /// A ragdolled player's limbs keep their own motion from frame to frame:

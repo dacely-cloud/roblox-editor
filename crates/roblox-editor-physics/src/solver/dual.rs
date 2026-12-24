@@ -9,15 +9,18 @@
 //!
 //! Layout as Studio's working set X (DUAL §0.2): bodies by island-local index
 //! (sim bodies first, then non-sim), the body record (§0.4), the inverse-mass
-//! record with both lanes (§0.5), u = the solve's correction (§0.6, 12 f32
-//! interleaved lanes); PGS rows as SoA (state 8 f64, ω pair, J / Ĵ / W 24 f32
-//! lane-interleaved (§0.3), diagonal pair, damping pair); LDL rows likewise.
+//! record with both lanes (§0.5), u = the solve's correction (§0.6, interleaved
+//! lanes). Not Studio's: what a sweep reads of a row lies in one record (`PgsRow`,
+//! `BilateralRow`) instead of one array per field, and a connector's bodies stay in
+//! registers while its rows act on them (lanes.rs `Held`).
 //! One `DualBatch` per solver, cleared per island, never dropped: no allocation
 //! per tick once warm.
 
 use glam::{Mat3, Vec3, Vec4};
 
 use super::body::NONE;
+use super::lanes::{Held, Pair, Side};
+use super::linsys::LdlRow;
 use super::rows::DualRow;
 
 /// Position-lane mass exponent (DUAL §0.5, cfg).
@@ -152,52 +155,80 @@ pub enum ConnSrc {
     Joint(u32),
 }
 
-/// The LDL set (DUAL §0.2 "LDL set", X..), public for the LDL
-/// correction (JOINTS' linsys.rs) — see `ldl_correction`.
+/// A projected row (DUAL §0.2 "PGS set"); a side that does not move has J = Ĵ = W = 0.
+#[derive(Debug, Clone, Copy)]
+pub struct PgsRow {
+    /// Ĵ = s·J, W = M⁻¹Jᵀ; sides A, B.
+    jh: [Side; 2],
+    w: [Side; 2],
+    lo: Pair,
+    hi: Pair,
+    /// s·rhs.
+    rhs: Pair,
+    pub lambda: Pair,
+    /// The compliance's damping 1/(ε + 1) (§3.2).
+    d: Pair,
+    /// s = rcp(A_ii)·ω (0 for a row without mass).
+    s: [f32; 2],
+    pub omega: [f32; 2],
+}
+
+/// A bilateral row (DUAL §0.2 "LDL set"), sides as in `PgsRow`.
+#[derive(Debug, Clone, Copy)]
+pub struct BilateralRow {
+    shape: LdlRow,
+    /// Ĵ = s·J, s·rhs, s·ε (§4.2).
+    jh: [Side; 2],
+    srhs: Pair,
+    seps: Pair,
+    pub lambda: Pair,
+}
+
 #[derive(Default)]
-pub struct LdlSet {
-    /// X pair per row (island-local; NONE = static side).
-    pub pair: Vec<[u32; 2]>,
-    /// X J, X W (24 f32, §0.3 layout).
-    pub j: Vec<[f32; 24]>,
-    pub w: Vec<[f32; 24]>,
-    /// X A_ii pair, X ε pair (§4.1), X rhs pair.
-    pub diag: Vec<[f32; 2]>,
-    pub eps: Vec<[f32; 2]>,
-    pub rhs: Vec<[f32; 2]>,
-    /// X Ĵ = s·J, X s·rhs, X s·ε (§4.2).
-    pub jh: Vec<[f32; 24]>,
-    pub srhs: Vec<[f64; 2]>,
-    pub seps: Vec<[f64; 2]>,
-    /// X λ pair, X residual / correction Δλ (§4.3).
-    pub lambda: Vec<[f64; 2]>,
-    pub r: Vec<[f64; 2]>,
+struct LdlSet {
+    rows: Vec<BilateralRow>,
+    /// ε pair (§4.1), rhs pair, A_ii pair per row.
+    eps: Vec<[f32; 2]>,
+    rhs: Vec<[f32; 2]>,
+    diag: Vec<[f32; 2]>,
+    /// Residual / correction Δλ (§4.3).
+    r: Vec<Pair>,
     /// Per LDL connector (in solve order): first LDL row, row count, body pair.
-    pub conn_first: Vec<u32>,
-    pub conn_rows: Vec<u8>,
-    pub conn_pair: Vec<[u32; 2]>,
+    conn_first: Vec<u32>,
+    conn_rows: Vec<u8>,
+    conn_pair: Vec<[u32; 2]>,
 }
 
 impl LdlSet {
     fn clear(&mut self) {
-        self.pair.clear();
-        self.j.clear();
-        self.w.clear();
-        self.diag.clear();
+        self.rows.clear();
         self.eps.clear();
         self.rhs.clear();
-        self.jh.clear();
-        self.srhs.clear();
-        self.seps.clear();
-        self.lambda.clear();
+        self.diag.clear();
         self.r.clear();
         self.conn_first.clear();
         self.conn_rows.clear();
         self.conn_pair.clear();
     }
 
-    pub fn len(&self) -> usize {
-        self.pair.len()
+    /// Each connector's body pair and rows.
+    fn conns(&self) -> impl Iterator<Item = ([u32; 2], std::ops::Range<usize>)> + '_ {
+        self.conn_pair.iter().zip(&self.conn_first).zip(&self.conn_rows).map(|((p, f), n)| (*p, *f as usize..*f as usize + *n as usize))
+    }
+}
+
+/// A connector's projected rows, in solve order.
+#[derive(Debug, Clone, Copy)]
+struct PgsConn {
+    ty: u8,
+    rows: u8,
+    first: u32,
+    pair: [u32; 2],
+}
+
+impl PgsConn {
+    fn range(&self) -> std::ops::Range<usize> {
+        self.first as usize..self.first as usize + self.rows as usize
     }
 }
 
@@ -209,8 +240,8 @@ pub struct DualBatch {
     pub mass: Vec<MassRec>,
     /// X: 1.0 sim body, 0.0 non-sim.
     pub scale: Vec<f32>,
-    /// X u: [v.x, p.x, ω.x, θ.x, v.y, …] (§0.6).
-    pub u: Vec<[f32; 12]>,
+    /// X u (§0.6).
+    u: Vec<Side>,
     /// Condition-number output per body (STEP §3.3a, written by the LDL
     /// correction; NaN = not written this solve).
     pub cond: Vec<f32>,
@@ -231,56 +262,30 @@ pub struct DualBatch {
     c_pgs: Vec<u32>,
     c_ldl: Vec<u32>,
     // -- PGS set (X..) --
-    /// Row ranges of the PGS connectors in solve order, per group 0..4.
-    pgs_conn: Vec<(u8, u32, u8, [u32; 2])>,
-    /// X: [lo_v, lo_p, hi_v, hi_p, rhs_v, rhs_p, λ_v, λ_p] (f64).
-    pub st: Vec<[f64; 8]>,
-    /// X ω pair, X J, X Ĵ, X W, X diag, X d.
-    pub omega: Vec<[f32; 2]>,
-    j: Vec<[f32; 24]>,
-    jh: Vec<[f32; 24]>,
-    w: Vec<[f32; 24]>,
-    diag: Vec<[f32; 2]>,
-    d: Vec<[f64; 2]>,
-    /// X pair per PGS row.
-    pair: Vec<[u32; 2]>,
-    // -- LDL set --
-    pub ldl: LdlSet,
+    pgs_conn: Vec<PgsConn>,
+    pgs: Vec<PgsRow>,
+    /// J per PGS row.
+    j: Vec<[Side; 2]>,
+    ldl: LdlSet,
     /// The direct solve of the LDL set (linsys.rs, lane JOINTS); kept between ticks
     /// for its cached symbolic structure (DUAL §6.4).
-    pub ldl_solver: crate::solver::linsys::DualLdl,
+    ldl_solver: crate::solver::linsys::DualLdl,
     wound: WoundUp,
 }
 
-/// J (24, lane-interleaved, §0.3) from a scratch row's two Jacobians.
+/// J (lane-interleaved, §0.3) from a scratch row's two Jacobians; 0 for a static side.
 #[inline]
-fn pack_j(r: &DualRow) -> [f32; 24] {
-    let mut j = [0.0f32; 24];
-    for side in 0..2 {
-        for a in 0..3 {
-            let o = side * 12 + 4 * a;
-            j[o] = r.jv[2 * side][a];
-            j[o + 1] = r.jp[2 * side][a];
-            j[o + 2] = r.jv[2 * side + 1][a];
-            j[o + 3] = r.jp[2 * side + 1][a];
-        }
-    }
-    j
+fn pack_j(r: &DualRow, pair: [u32; 2]) -> [Side; 2] {
+    let side = |s: usize| std::array::from_fn(|a| Vec4::new(r.jv[2 * s][a], r.jp[2 * s][a], r.jv[2 * s + 1][a], r.jp[2 * s + 1][a]));
+    [0, 1].map(|s| if pair[s] == NONE { Side::default() } else { side(s) })
 }
 
 /// W = M⁻¹Jᵀ per lane for one side, × the body's scale (§3 step 3).
 #[inline]
-fn side_w(j: &[f32; 24], o: usize, m: &MassRec, s: f32, w: &mut [f32; 24]) {
-    let lin_v = Vec3::new(j[o], j[o + 4], j[o + 8]);
-    let lin_p = Vec3::new(j[o + 1], j[o + 5], j[o + 9]);
-    let ang_v = m.iw * Vec3::new(j[o + 2], j[o + 6], j[o + 10]);
-    let ang_p = m.iw_p * Vec3::new(j[o + 3], j[o + 7], j[o + 11]);
-    for a in 0..3 {
-        w[o + 4 * a] = m.im * lin_v[a] * s;
-        w[o + 4 * a + 1] = m.im_p * lin_p[a] * s;
-        w[o + 4 * a + 2] = ang_v[a] * s;
-        w[o + 4 * a + 3] = ang_p[a] * s;
-    }
+fn side_w(j: &Side, m: &MassRec, s: f32) -> Side {
+    let ang_v = m.iw * Vec3::new(j[0].z, j[1].z, j[2].z);
+    let ang_p = m.iw_p * Vec3::new(j[0].w, j[1].w, j[2].w);
+    std::array::from_fn(|a| Vec4::new(m.im * j[a].x, m.im_p * j[a].y, ang_v[a], ang_p[a]) * s)
 }
 
 /// The refined reciprocal of the scaling kernels:
@@ -296,85 +301,11 @@ fn rcp(a: f32) -> f32 {
     if r2.is_finite() { r2 } else { r }
 }
 
-/// Ĵ·u of one side, four-wide (lin v, lin p, ang v, ang p) over x, y, z (DUAL §6.3:
-/// two f32 lanes per row; the order of the 24-term sum is not specified).
-#[inline(always)]
-fn dot_side(j: &[f32], u: &[f32; 12], mut acc: Vec4) -> Vec4 {
-    for (j, u) in j.as_chunks::<4>().0.iter().zip(u.as_chunks::<4>().0) {
-        acc += Vec4::from_array(*j) * Vec4::from_array(*u);
-    }
-    acc
-}
-
-/// A body's u; None for a static side (NONE lies beyond every body).
-#[inline(always)]
-fn body_row(u: &[[f32; 12]], body: u32) -> Option<&[f32; 12]> {
-    const { assert!(NONE == u32::MAX) };
-    u.get(body as usize)
-}
-
-/// λ within its bounds. Written out: `f64::max` and `f64::min` are calls into a
-/// maths library in WebAssembly, and this runs for every row of every sweep.
-#[inline(always)]
-fn within(x: f64, lo: f64, hi: f64) -> f64 {
-    let x = if x > lo { x } else { lo };
-    if x < hi { x } else { hi }
-}
-
 /// Ĵ = s·J, per lane.
 #[inline(always)]
-fn scaled(j: &[f32; 24], s: [f32; 2]) -> [f32; 24] {
+fn scaled(j: &[Side; 2], s: [f32; 2]) -> [Side; 2] {
     let s = Vec4::new(s[0], s[1], s[0], s[1]);
-    let mut out = [0.0; 24];
-    for (o, j) in out.as_chunks_mut::<4>().0.iter_mut().zip(j.as_chunks::<4>().0) {
-        *o = (s * Vec4::from_array(*j)).to_array();
-    }
-    out
-}
-
-#[inline(always)]
-fn dot_lane(jh: &[f32; 24], u: &[[f32; 12]], pair: [u32; 2]) -> [f32; 2] {
-    let mut s = Vec4::ZERO;
-    let (a, b) = jh.split_at(12);
-    if let Some(u) = body_row(u, pair[0]) {
-        s = dot_side(a, u, s);
-    }
-    if let Some(u) = body_row(u, pair[1]) {
-        s = dot_side(b, u, s);
-    }
-    [s.x + s.z, s.y + s.w]
-}
-
-#[inline(always)]
-fn add_lane(u: &mut [[f32; 12]], pair: [u32; 2], d: [f32; 2], w: &[f32; 24]) {
-    let d = Vec4::new(d[0], d[1], d[0], d[1]);
-    for side in 0..2 {
-        let Some(us) = u.get_mut(pair[side] as usize) else { continue };
-        let (out, _) = us.as_chunks_mut::<4>();
-        let w = w.as_chunks::<4>().0;
-        for a in 0..3 {
-            out[a] = (Vec4::from_array(out[a]) + d * Vec4::from_array(w[3 * side + a])).to_array();
-        }
-    }
-}
-
-/// The contact block's update (DUAL §3.3 step 5): u += Δn·W_0 + Δ1·W_1 + Δ2·W_2.
-#[inline(always)]
-fn add_block(u: &mut [[f32; 12]], pair: [u32; 2], d: &[[f32; 2]; 3], w: &[[f32; 24]; 3]) {
-    let d4 = |r: usize| Vec4::new(d[r][0], d[r][1], d[r][0], d[r][1]);
-    let (d0, d1, d2) = (d4(0), d4(1), d4(2));
-    let (w0, w1, w2) = (w[0].as_chunks::<4>().0, w[1].as_chunks::<4>().0, w[2].as_chunks::<4>().0);
-    for side in 0..2 {
-        let Some(us) = u.get_mut(pair[side] as usize) else { continue };
-        let (out, _) = us.as_chunks_mut::<4>();
-        for a in 0..3 {
-            let i = 3 * side + a;
-            let delta = d0 * Vec4::from_array(w0[i])
-                + d1 * Vec4::from_array(w1[i])
-                + d2 * Vec4::from_array(w2[i]);
-            out[a] = (Vec4::from_array(out[a]) + delta).to_array();
-        }
-    }
+    j.map(|j| j.map(|j| s * j))
 }
 
 /// What `weaken_wound_up_groups` works with, kept between solves for its memory.
@@ -383,10 +314,10 @@ struct WoundUp {
     /// Per body: the lowest body that joints connect it to, and whether it has a joint.
     group: Vec<u32>,
     jointed: Vec<bool>,
-    /// Per row (`pair`, then `ldl.pair`): the group whose own impulse it is.
+    /// Per connector (PGS, then LDL ones): the group whose own impulses its rows are.
     inside: Vec<Option<usize>>,
     /// u of the groups' own impulses alone.
-    own: Vec<[f32; 12]>,
+    own: Vec<Side>,
     /// f = ½·a²·quad − a·slope + the rest, a the size of a group's own impulses.
     quad: Vec<[f64; 2]>,
     slope: Vec<[f64; 2]>,
@@ -414,14 +345,8 @@ impl DualBatch {
         self.c_pgs.clear();
         self.c_ldl.clear();
         self.pgs_conn.clear();
-        self.st.clear();
-        self.omega.clear();
+        self.pgs.clear();
         self.j.clear();
-        self.jh.clear();
-        self.w.clear();
-        self.diag.clear();
-        self.d.clear();
-        self.pair.clear();
         self.ldl.clear();
     }
 
@@ -434,9 +359,15 @@ impl DualBatch {
         self.rec.push(rec);
         self.mass.push(mass);
         self.scale.push(if sim { 1.0 } else { 0.0 });
-        self.u.push([0.0; 12]);
+        self.u.push(Side::default());
         self.cond.push(f32::NAN);
         (self.rec.len() - 1) as u32
+    }
+
+    /// The solve's correction of body i: [v.x, p.x, ω.x, θ.x, v.y, …] (§0.6).
+    pub fn change(&self, i: usize) -> [f32; 12] {
+        let u = self.u[i].map(|v| v.to_array());
+        std::array::from_fn(|k| u[k / 4][k % 4])
     }
 
     #[inline]
@@ -493,12 +424,12 @@ impl DualBatch {
 
     /// Rows this batch holds (PGS + LDL), after `prepare`.
     pub fn row_count(&self) -> usize {
-        self.st.len() + self.ldl.len()
+        self.pgs.len() + self.ldl.rows.len()
     }
 
     /// "Init Batch Solve" Studio steps 4–10 (DUAL §2): sort the connectors
     /// (§1 step 5), split rows into PGS / LDL sets (§2.1), scatter them (§2.2
-    /// step 4), W and A_ii (step 9), LDL ε (step 10).
+    /// step 4), W and A_ii (step 9), LDL ε (step 10), and the rows' scaling (§3.3, §4.2).
     pub fn prepare(&mut self, cfg: &LevelCfg) {
         let n = self.c_type.len();
         self.order.extend(0..n as u32);
@@ -514,15 +445,15 @@ impl DualBatch {
             // §2.1: type 0 with cfg+8 = 0 (stepWorld passes 0): bilateral rows (bit r
             // of conn) → LDL, the rest → PGS; types 1–4: all rows → PGS.
             let mask = if ty == ctype::JOINT { mask } else { 0 };
-            self.c_pgs[c] = self.st.len() as u32;
-            self.c_ldl[c] = self.ldl.len() as u32;
+            self.c_pgs[c] = self.pgs.len() as u32;
+            self.c_ldl[c] = self.ldl.rows.len() as u32;
             let n_pgs = (0..rows).filter(|r| mask & (1 << r) == 0).count();
             if n_pgs > 0 {
-                self.pgs_conn.push((ty, self.st.len() as u32, n_pgs as u8, pair));
+                self.pgs_conn.push(PgsConn { ty, rows: n_pgs as u8, first: self.pgs.len() as u32, pair });
             }
             let n_ldl = rows - n_pgs;
             if n_ldl > 0 {
-                self.ldl.conn_first.push(self.ldl.len() as u32);
+                self.ldl.conn_first.push(self.ldl.rows.len() as u32);
                 self.ldl.conn_rows.push(n_ldl as u8);
                 self.ldl.conn_pair.push(pair);
             }
@@ -531,66 +462,38 @@ impl DualBatch {
             let fl = self.c_floor[c];
             let ev = if cfg.comp_v < fl[0] { fl[0] } else { cfg.comp_v };
             let ep = if cfg.comp_p < fl[1] { fl[1] } else { cfg.comp_p };
-            let dd = [(1.0 / (ev + 1.0)) as f64, (1.0 / (ep + 1.0)) as f64];
+            let d = Pair([(1.0 / (ev + 1.0)) as f64, (1.0 / (ep + 1.0)) as f64]);
             let first = self.c_stage[c] as usize;
             for r in 0..rows {
-                let row = self.stage[first + r];
-                let j = pack_j(&row);
+                let row = &self.stage[first + r];
+                let j = pack_j(row, pair);
+                // Step 9: W = M⁻¹Jᵀ per lane, A_ii = J·W, W × scale.
+                let (w, diag) = Self::w_of(&j, pair, &self.mass, &self.scale);
                 if mask & (1 << r) != 0 {
                     // Studio step 4, bilateral: X ← λ, X ← rhs, X ← J.
-                    self.ldl.lambda.push(row.lambda);
+                    self.ldl.rows.push(BilateralRow { shape: LdlRow { j, w }, jh: j, srhs: Pair::ZERO, seps: Pair::ZERO, lambda: Pair(row.lambda) });
                     self.ldl.rhs.push(row.rhs);
-                    self.ldl.j.push(j);
-                    self.ldl.pair.push(pair);
+                    self.ldl.diag.push(diag);
                 } else {
-                    // PGS: X ← (f64)[lo_v, lo_p, hi_v, hi_p, rhs_v, rhs_p] + λ, X ← ω, X ← J.
-                    self.st.push([
-                        row.lo[0] as f64,
-                        row.lo[1] as f64,
-                        row.hi[0] as f64,
-                        row.hi[1] as f64,
-                        row.rhs[0] as f64,
-                        row.rhs[1] as f64,
-                        row.lambda[0],
-                        row.lambda[1],
-                    ]);
-                    self.omega.push(row.omega);
+                    // Studio step 3: ω (X): SOR off → both lanes 1.0; SOR on but not
+                    // for p → p lane 1.0; else both keep the kept values.
+                    let omega = match (cfg.sor, cfg.sor_p) {
+                        (false, _) => [1.0, 1.0],
+                        (true, false) => [row.omega[0], 1.0],
+                        (true, true) => row.omega,
+                    };
+                    // Studio applyDiagonalPreconditioner, per PGS row per lane:
+                    // s = rcp(A_ii)·ω; Ĵ = s·J (f32); rhs = (f64)s·rhs (λ not rescaled).
+                    let s = [rcp(diag[0]) * omega[0], rcp(diag[1]) * omega[1]];
+                    let wide = |x: [f32; 2]| Pair(x.map(f64::from));
+                    self.pgs.push(PgsRow { jh: scaled(&j, s), w, lo: wide(row.lo), hi: wide(row.hi), rhs: wide(row.rhs) * wide(s), lambda: Pair(row.lambda), d, s, omega });
                     self.j.push(j);
-                    self.pair.push(pair);
-                    self.d.push(dd);
                 }
             }
         }
-        // Studio step 3: ω (X): SOR off → both lanes 1.0; SOR on but not
-        // for p → p lane 1.0; else both keep the kept values.
-        if !cfg.sor {
-            for o in &mut self.omega {
-                *o = [1.0, 1.0];
-            }
-        } else if !cfg.sor_p {
-            for o in &mut self.omega {
-                o[1] = 1.0;
-            }
-        }
-        // Step 9: W = M⁻¹Jᵀ per row per lane, A_ii = J·W, W × scale.
-        self.w.resize(self.j.len(), [0.0; 24]);
-        self.diag.resize(self.j.len(), [0.0; 2]);
-        for r in 0..self.j.len() {
-            let (w, dg) = Self::w_of(&self.j[r], self.pair[r], &self.mass, &self.scale);
-            self.w[r] = w;
-            self.diag[r] = dg;
-        }
-        let nl = self.ldl.len();
-        self.ldl.w.resize(nl, [0.0; 24]);
-        self.ldl.diag.resize(nl, [0.0; 2]);
-        for r in 0..nl {
-            let (w, dg) = Self::w_of(&self.ldl.j[r], self.ldl.pair[r], &self.mass, &self.scale);
-            self.ldl.w[r] = w;
-            self.ldl.diag[r] = dg;
-        }
         // Step 10, Studio: LDL ε per connector = mean A_ii over its rows ×
         // max(cfg, floor) per lane (§4.1).
-        self.ldl.eps.resize(nl, [0.0; 2]);
+        self.ldl.eps.resize(self.ldl.rows.len(), [0.0; 2]);
         for oi in 0..n {
             let c = self.order[oi] as usize;
             if self.c_type[c] != ctype::JOINT || self.c_mask[c] == 0 {
@@ -609,23 +512,25 @@ impl DualBatch {
             let e = [mean[0] / k as f32 * fv, mean[1] / k as f32 * fp];
             for r in first..first + k {
                 self.ldl.eps[r] = e;
+                // Studio LDL row scaling: s = rcp(A_ii + ε); s·rhs, s·J, s·ε (§4.2).
+                let (row, diag, rhs) = (&mut self.ldl.rows[r], self.ldl.diag[r], self.ldl.rhs[r]);
+                let s = [rcp(diag[0] + e[0]), rcp(diag[1] + e[1])];
+                row.jh = scaled(&row.shape.j, s);
+                row.srhs = Pair([0, 1].map(|l| s[l] as f64 * rhs[l] as f64));
+                row.seps = Pair([0, 1].map(|l| s[l] as f64 * e[l] as f64));
             }
         }
     }
 
-    fn w_of(j: &[f32; 24], pair: [u32; 2], mass: &[MassRec], scale: &[f32]) -> ([f32; 24], [f32; 2]) {
-        let mut w = [0.0f32; 24];
-        if pair[0] != NONE {
-            side_w(j, 0, &mass[pair[0] as usize], scale[pair[0] as usize], &mut w);
-        }
-        if pair[1] != NONE {
-            side_w(j, 12, &mass[pair[1] as usize], scale[pair[1] as usize], &mut w);
-        }
+    #[inline]
+    fn w_of(j: &[Side; 2], pair: [u32; 2], mass: &[MassRec], scale: &[f32]) -> ([Side; 2], [f32; 2]) {
+        let w = [0, 1].map(|s| if pair[s] == NONE { Side::default() } else { side_w(&j[s], &mass[pair[s] as usize], scale[pair[s] as usize]) });
         // A_ii = J·W per lane (the unscaled W: equal, scale is 1 for sim bodies and
         // the non-sim mass record is zero).
         let mut dg = [0.0f32; 2];
-        for k in 0..24 {
-            dg[k & 1] += j[k] * w[k];
+        for (j, w) in j.as_flattened().iter().zip(w.as_flattened()) {
+            let t = *j * *w;
+            dg = [dg[0] + t.x + t.z, dg[1] + t.y + t.w];
         }
         (w, dg)
     }
@@ -634,45 +539,31 @@ impl DualBatch {
     /// (§4.3): scaling, warm start, cfg+4+1 sweeps, the LDL correction, the last
     /// sweep. Leaves λ in the row state and the correction in `u`.
     pub fn solve(&mut self, cfg: &LevelCfg) {
-        if self.st.is_empty() && self.ldl.len() == 0 {
+        if self.row_count() == 0 {
             return;
         }
-        // 1: Studio applyDiagonalPreconditioner, per PGS row per lane:
-        // s = rcp(A_ii)·ω; Ĵ = s·J (f32); rhs = (f64)s·rhs (λ not rescaled).
-        self.jh.resize(self.j.len(), [0.0; 24]);
-        for r in 0..self.j.len() {
-            let s = [rcp(self.diag[r][0]) * self.omega[r][0], rcp(self.diag[r][1]) * self.omega[r][1]];
-            self.jh[r] = scaled(&self.j[r], s);
-            self.st[r][4] *= s[0] as f64;
-            self.st[r][5] *= s[1] as f64;
-        }
-        // 4: Studio LDL row scaling: s = rcp(A_ii + ε); s·rhs, s·J, s·ε (§4.2).
-        let nl = self.ldl.len();
-        self.ldl.jh.resize(nl, [0.0; 24]);
-        self.ldl.srhs.resize(nl, [0.0; 2]);
-        self.ldl.seps.resize(nl, [0.0; 2]);
-        for r in 0..nl {
-            let s = [rcp(self.ldl.diag[r][0] + self.ldl.eps[r][0]), rcp(self.ldl.diag[r][1] + self.ldl.eps[r][1])];
-            self.ldl.jh[r] = scaled(&self.ldl.j[r], s);
-            for l in 0..2 {
-                self.ldl.srhs[r][l] = s[l] as f64 * self.ldl.rhs[r][l] as f64;
-                self.ldl.seps[r][l] = s[l] as f64 * self.ldl.eps[r][l] as f64;
+        // 5: warm start: u += λ·W (PGS rows Studio, LDL rows Studio), both lanes.
+        let nl = self.ldl.rows.len();
+        let mut held = Held::take(&self.u, [NONE; 2]);
+        for c in &self.pgs_conn {
+            held.turn_to(&mut self.u, c.pair);
+            for row in &self.pgs[c.range()] {
+                held.push(row.lambda, &row.w);
             }
         }
-        // 5: warm start: u += λ·W (PGS rows Studio, LDL rows Studio), both lanes.
-        for r in 0..self.st.len() {
-            let l = [self.st[r][6] as f32, self.st[r][7] as f32];
-            add_lane(&mut self.u, self.pair[r], l, &self.w[r]);
+        for (pair, rows) in self.ldl.conns() {
+            held.turn_to(&mut self.u, pair);
+            for row in &self.ldl.rows[rows] {
+                held.push(row.lambda, &row.shape.w);
+            }
         }
-        for r in 0..nl {
-            let l = [self.ldl.lambda[r][0] as f32, self.ldl.lambda[r][1] as f32];
-            add_lane(&mut self.u, self.ldl.pair[r], l, &self.ldl.w[r]);
-        }
+        held.put(&mut self.u);
         if nl > 0 {
             self.weaken_wound_up_groups();
         }
         if crate::solver::step::pose_trace() {
-            for (b, u) in self.u.iter().enumerate() {
+            for b in 0..self.u.len() {
+                let u = self.change(b);
                 eprintln!("u warm body {b} dth [{:e} {:e} {:e}] dw [{:e} {:e} {:e}]", u[3], u[7], u[11], u[2], u[6], u[10]);
             }
         }
@@ -682,32 +573,41 @@ impl DualBatch {
             self.sweep(it < pre);
         }
         if crate::solver::step::pose_trace() {
-            for (b, u) in self.u.iter().enumerate() {
+            for b in 0..self.u.len() {
+                let u = self.change(b);
                 eprintln!("u sweeps body {b} dth [{:e} {:e} {:e}] dw [{:e} {:e} {:e}]", u[3], u[7], u[11], u[2], u[6], u[10]);
             }
         }
         // 7 / §4.3: residual r = rhs − J·u − ε·λ per LDL row, r ← K⁻¹r
         // (applyInverseLDL Studio, JOINTS), λ += r, u += r·W.
         if nl > 0 {
-            self.ldl.r.resize(nl, [0.0; 2]);
-            for r in 0..nl {
-                let p = self.ldl.pair[r];
-                let ju = dot_lane(&self.ldl.j[r], &self.u, p);
-                for l in 0..2 {
-                    self.ldl.r[r][l] = self.ldl.rhs[r][l] as f64 - ju[l] as f64 - self.ldl.eps[r][l] as f64 * self.ldl.lambda[r][l];
+            let mut r = std::mem::take(&mut self.ldl.r);
+            let mut held = Held::take(&self.u, [NONE; 2]);
+            for (pair, rows) in self.ldl.conns() {
+                held.turn_to(&mut self.u, pair);
+                for i in rows {
+                    let row = &self.ldl.rows[i];
+                    let wide = |x: [f32; 2]| Pair(x.map(f64::from));
+                    r.push(wide(self.ldl.rhs[i]) - held.dot(&row.shape.j) - wide(self.ldl.eps[i]) * row.lambda);
                 }
             }
-            if ldl_correction(&mut self.ldl_solver, &mut self.ldl, self.n_sim as u32, &mut self.cond) {
-                for r in 0..nl {
-                    self.ldl.lambda[r][0] += self.ldl.r[r][0];
-                    self.ldl.lambda[r][1] += self.ldl.r[r][1];
-                    let d = [self.ldl.r[r][0] as f32, self.ldl.r[r][1] as f32];
-                    add_lane(&mut self.u, self.ldl.pair[r], d, &self.ldl.w[r]);
+            let LdlSet { rows, eps, conn_first, conn_rows, conn_pair, .. } = &self.ldl;
+            self.ldl_solver.correct(|i| &rows[i].shape, eps, conn_first, conn_rows, conn_pair, self.n_sim as u32, &mut r, &mut self.cond);
+            for ((pair, first), n) in conn_pair.iter().zip(conn_first).zip(conn_rows) {
+                held.turn_to(&mut self.u, *pair);
+                for i in *first as usize..*first as usize + *n as usize {
+                    held.push(r[i], &rows[i].shape.w);
                 }
             }
+            held.put(&mut self.u);
+            for (row, r) in self.ldl.rows.iter_mut().zip(&r) {
+                row.lambda = row.lambda + *r;
+            }
+            self.ldl.r = r;
         }
         if crate::solver::step::pose_trace() {
-            for (b, u) in self.u.iter().enumerate() {
+            for b in 0..self.u.len() {
+                let u = self.change(b);
                 eprintln!("u ldl body {b} dth [{:e} {:e} {:e}] dw [{:e} {:e} {:e}]", u[3], u[7], u[11], u[2], u[6], u[10]);
             }
         }
@@ -752,7 +652,7 @@ impl DualBatch {
         let moves = |b: u32| b != NONE && self.scale[b as usize] != 0.0;
         jointed.clear();
         jointed.resize(group.len(), false);
-        for &[a, b] in &self.ldl.pair {
+        for &[a, b] in &self.ldl.conn_pair {
             for b in [a, b] {
                 if moves(b) {
                     jointed[b as usize] = true;
@@ -768,51 +668,61 @@ impl DualBatch {
         }
         let of = |b: u32| if moves(b) { Some(group[b as usize] as usize).filter(|_| jointed[b as usize]) } else { None };
         inside.clear();
-        inside.extend(self.pair.iter().chain(&self.ldl.pair).map(|&[a, b]| match (moves(a), moves(b)) {
+        inside.extend(self.pgs_conn.iter().map(|c| c.pair).chain(self.ldl.conn_pair.iter().copied()).map(|[a, b]| match (moves(a), moves(b)) {
             (true, true) => of(a).filter(|_| of(a) == of(b)),
             (true, false) => of(a),
             _ => of(b),
         }));
-        let (inside, inside_ldl) = inside.split_at(self.pair.len());
+        let (inside, inside_ldl) = inside.split_at(self.pgs_conn.len());
         // u of the impulses inside the groups alone.
         own.clear();
-        own.resize(self.u.len(), [0.0f32; 12]);
-        for r in 0..self.st.len() {
-            if inside[r].is_some() {
-                add_lane(own, self.pair[r], [self.st[r][6] as f32, self.st[r][7] as f32], &self.w[r]);
+        own.resize(self.u.len(), Side::default());
+        let mut held = Held::take(own, [NONE; 2]);
+        for (c, _) in self.pgs_conn.iter().zip(inside).filter(|(_, g)| g.is_some()) {
+            held.turn_to(own, c.pair);
+            for row in &self.pgs[c.range()] {
+                held.push(row.lambda, &row.w);
             }
         }
-        for r in 0..self.ldl.len() {
-            if inside_ldl[r].is_some() {
-                let l = [self.ldl.lambda[r][0] as f32, self.ldl.lambda[r][1] as f32];
-                add_lane(own, self.ldl.pair[r], l, &self.ldl.w[r]);
+        for ((pair, rows), _) in self.ldl.conns().zip(inside_ldl).filter(|(_, g)| g.is_some()) {
+            held.turn_to(own, pair);
+            for row in &self.ldl.rows[rows] {
+                held.push(row.lambda, &row.shape.w);
             }
         }
+        held.put(own);
         // f = ½·a²·quad − a·slope + the rest, a the size of a group's own impulses.
         for sum in [&mut *quad, &mut *slope] {
             sum.clear();
             sum.resize(self.u.len(), [0.0f64; 2]);
         }
-        for r in 0..self.st.len() {
-            let Some(g) = inside[r] else { continue };
-            let (own, all) = (dot_lane(&self.j[r], own, self.pair[r]), dot_lane(&self.j[r], &self.u, self.pair[r]));
-            for l in 0..2 {
-                // st's rhs carries the row's scale s (step 1); a row without mass has s = 0.
-                let s = rcp(self.diag[r][l]) * self.omega[r][l];
-                if s != 0.0 {
-                    quad[g][l] += self.st[r][6 + l] * own[l] as f64;
-                    slope[g][l] += self.st[r][6 + l] * (self.st[r][4 + l] / s as f64 - (all[l] - own[l]) as f64);
+        for (c, g) in self.pgs_conn.iter().zip(inside) {
+            let Some(g) = *g else { continue };
+            let (of_own, of_all) = (Held::take(own, c.pair), Held::take(&self.u, c.pair));
+            for i in c.range() {
+                let row = &self.pgs[i];
+                let (Pair(own), Pair(all)) = (of_own.dot(&self.j[i]), of_all.dot(&self.j[i]));
+                for l in 0..2 {
+                    // rhs carries the row's scale s; a row without mass has s = 0.
+                    let (x, s) = (row.lambda.0[l], row.s[l]);
+                    if s != 0.0 {
+                        quad[g][l] += x * own[l];
+                        slope[g][l] += x * (row.rhs.0[l] / s as f64 - (all[l] as f32 - own[l] as f32) as f64);
+                    }
                 }
             }
         }
-        for r in 0..self.ldl.len() {
-            let Some(g) = inside_ldl[r] else { continue };
-            let p = self.ldl.pair[r];
-            let (own, all) = (dot_lane(&self.ldl.j[r], own, p), dot_lane(&self.ldl.j[r], &self.u, p));
-            for l in 0..2 {
-                let x = self.ldl.lambda[r][l];
-                quad[g][l] += x * (own[l] as f64 + self.ldl.eps[r][l] as f64 * x);
-                slope[g][l] += x * (self.ldl.rhs[r][l] as f64 - (all[l] - own[l]) as f64);
+        for ((pair, rows), g) in self.ldl.conns().zip(inside_ldl) {
+            let Some(g) = *g else { continue };
+            let (of_own, of_all) = (Held::take(own, pair), Held::take(&self.u, pair));
+            for i in rows {
+                let row = &self.ldl.rows[i];
+                let (Pair(own), Pair(all)) = (of_own.dot(&row.shape.j), of_all.dot(&row.shape.j));
+                for l in 0..2 {
+                    let x = row.lambda.0[l];
+                    quad[g][l] += x * (own[l] + self.ldl.eps[i][l] as f64 * x);
+                    slope[g][l] += x * (self.ldl.rhs[i][l] as f64 - (all[l] as f32 - own[l] as f32) as f64);
+                }
             }
         }
         size.clear();
@@ -820,21 +730,24 @@ impl DualBatch {
         if size.iter().all(|a| *a == [1.0; 2]) {
             return;
         }
-        for r in 0..self.st.len() {
-            if let Some(g) = inside[r] {
-                self.st[r][6] *= size[g][0];
-                self.st[r][7] *= size[g][1];
+        for (c, g) in self.pgs_conn.iter().zip(inside) {
+            if let Some(g) = *g {
+                for row in &mut self.pgs[c.range()] {
+                    row.lambda = row.lambda * Pair(size[g]);
+                }
             }
         }
-        for r in 0..self.ldl.len() {
-            if let Some(g) = inside_ldl[r] {
-                self.ldl.lambda[r][0] *= size[g][0];
-                self.ldl.lambda[r][1] *= size[g][1];
+        for ((first, n), g) in self.ldl.conn_first.iter().zip(&self.ldl.conn_rows).zip(inside_ldl) {
+            if let Some(g) = *g {
+                for row in &mut self.ldl.rows[*first as usize..][..*n as usize] {
+                    row.lambda = row.lambda * Pair(size[g]);
+                }
             }
         }
         for (b, (u, own)) in self.u.iter_mut().zip(&*own).enumerate() {
-            for (k, (u, own)) in u.iter_mut().zip(own).enumerate() {
-                *u += (size[group[b] as usize][k & 1] - 1.0) as f32 * own;
+            let less = (Pair(size[group[b] as usize]) - Pair([1.0; 2])).narrow();
+            for (u, own) in u.iter_mut().zip(own) {
+                *u += less * *own;
             }
         }
     }
@@ -842,15 +755,14 @@ impl DualBatch {
     /// One sweep (Studio step 6): groups in type order, connectors in key
     /// order, every update applied to u at once (Gauss–Seidel).
     fn sweep(&mut self, bilateral: bool) {
-        for ci in 0..self.pgs_conn.len() {
-            let (ty, first, rows, pair) = self.pgs_conn[ci];
-            let first = first as usize;
-            match ty {
-                ctype::CONTACT => self.contact_block(first, pair),
-                ctype::JOINT => {
-                    self.box_rows(first, rows as usize);
-                }
-                ctype::DOUBLE_VEL | ctype::TRIPLE_VEL => self.ball_block(first, rows as usize, pair),
+        let mut held = Held::take(&self.u, [NONE; 2]);
+        for c in &self.pgs_conn {
+            held.turn_to(&mut self.u, c.pair);
+            let rows = &mut self.pgs[c.range()];
+            match c.ty {
+                ctype::CONTACT => contact_block(&mut held, rows),
+                ctype::JOINT => box_rows(&mut held, rows),
+                ctype::DOUBLE_VEL | ctype::TRIPLE_VEL => ball_block(&mut held, rows),
                 _ => {
                     // Group 3 (Levitation Studio): not decoded; no such connector is built.
                     crate::todo_spec!("DUAL §3.5 / Open 2: the type-3 kernel (Levitation)");
@@ -858,112 +770,24 @@ impl DualBatch {
             }
         }
         if bilateral {
-            self.bilateral_sweep();
-        }
-    }
-
-    /// Studio (2 rows) / Studio (3 rows) [J2] (DUAL §3.5): a Jacobi block whose
-    /// new impulses x_k = d·(rhs − Ĵ·u + λ) (all from the same u) are projected per lane
-    /// onto the ball of radius row 0's hi: s = min(1, hi / |x|) (rsqrtps; |x|² ≤ 0 → 1),
-    /// λ_k = (f64)(x_k·s), Δ_k = x_k·s − (f32)λ_k(old), then u += Δ_k·W_k row by row.
-    #[inline]
-    fn ball_block(&mut self, r0: usize, n: usize, p: [u32; 2]) {
-        let mut x = [[0.0f32; 2]; 3];
-        for k in 0..n {
-            let ju = dot_lane(&self.jh[r0 + k], &self.u, p);
-            let st = &self.st[r0 + k];
-            for l in 0..2 {
-                x[k][l] = (self.d[r0 + k][l] * (st[4 + l] - ju[l] as f64 + st[6 + l])) as f32;
+            // Studio (DUAL §4.2): bilateral rows, unclamped GS on (JM⁻¹Jᵀ + ε)λ = rhs:
+            // δ = s·rhs − (s·ε)·λ − Ĵ·u; λ += δ; u += (f32)δ·W.
+            let LdlSet { rows, conn_first, conn_rows, conn_pair, .. } = &mut self.ldl;
+            for ((pair, first), n) in conn_pair.iter().zip(&*conn_first).zip(&*conn_rows) {
+                held.turn_to(&mut self.u, *pair);
+                for row in &mut rows[*first as usize..][..*n as usize] {
+                    let d = row.srhs - row.seps * row.lambda - held.dot(&row.jh);
+                    row.lambda = row.lambda + d;
+                    held.push(d, &row.shape.w);
+                }
             }
         }
-        let mut s = [1.0f32; 2];
-        for l in 0..2 {
-            let n2: f32 = (0..n).map(|k| x[k][l] * x[k][l]).sum();
-            let hi = self.st[r0][2 + l] as f32;
-            let v = if n2 > 0.0 { hi / n2.sqrt() } else { 1.0 };
-            s[l] = if v < 1.0 { v } else { 1.0 };
-        }
-        for k in 0..n {
-            let st = &mut self.st[r0 + k];
-            let mut dl = [0.0f32; 2];
-            for l in 0..2 {
-                let nl = x[k][l] * s[l];
-                dl[l] = nl - st[6 + l] as f32;
-                st[6 + l] = nl as f64;
-            }
-            add_lane(&mut self.u, p, dl, &self.w[r0 + k]);
-        }
-    }
-
-    /// Studio (DUAL §3.4), box rows one after the other, both lanes of each:
-    /// λ' = clamp(d·(rhs − Ĵ·u + λ), lo, hi); Δ = (f32)(λ' − λ); u += Δ·W.
-    #[inline]
-    fn box_rows(&mut self, first: usize, n: usize) {
-        let rows = first..first + n;
-        let u = &mut self.u[..];
-        let state = self.st[rows.clone()].iter_mut().zip(&self.d[rows.clone()]);
-        let shape = self.pair[rows.clone()].iter().zip(&self.jh[rows.clone()]).zip(&self.w[rows]);
-        for ((st, d), ((&p, jh), w)) in state.zip(shape) {
-            let ju = dot_lane(jh, u, p);
-            let mut dl = [0.0f32; 2];
-            for l in 0..2 {
-                let nl = within(d[l] * (st[4 + l] - ju[l] as f64 + st[6 + l]), st[l], st[2 + l]);
-                dl[l] = (nl - st[6 + l]) as f32;
-                st[6 + l] = nl;
-            }
-            add_lane(u, p, dl, w);
-        }
-    }
-
-    /// Studio (DUAL §3.3, DUALROWS §3): one contact connector, rows n, t1, t2
-    /// as a Jacobi block; d = row 0's lo pair; normal floor 0, friction box
-    /// λn'·[lo, hi] from this sweep's λn'.
-    #[inline]
-    fn contact_block(&mut self, r0: usize, p: [u32; 2]) {
-        let (Some(jh), Some(w)) = (self.jh[r0..].first_chunk::<3>(), self.w[r0..].first_chunk::<3>()) else { return };
-        let Some([s0, s1, s2]) = self.st[r0..].first_chunk_mut::<3>() else { return };
-        let j0 = dot_lane(&jh[0], &self.u, p);
-        let j1 = dot_lane(&jh[1], &self.u, p);
-        let j2 = dot_lane(&jh[2], &self.u, p);
-        let mut dl = [[0.0f32; 2]; 3];
-        for l in 0..2 {
-            let d = s0[l];
-            let x = d * (s0[4 + l] - j0[l] as f64 + s0[6 + l]);
-            let n = if x > 0.0 { x } else { 0.0 };
-            dl[0][l] = (n - s0[6 + l]) as f32;
-            s0[6 + l] = n;
-            for (k, s, jk) in [(1usize, &mut *s1, j1), (2, &mut *s2, j2)] {
-                let x = d * (s[4 + l] - jk[l] as f64 + s[6 + l]);
-                let nl = within(x, n * s[l], n * s[2 + l]);
-                dl[k][l] = (nl - s[6 + l]) as f32;
-                s[6 + l] = nl;
-            }
-        }
-        add_block(&mut self.u, p, &dl, w);
-    }
-
-    /// Studio (DUAL §4.2): bilateral rows, unclamped GS on (JM⁻¹Jᵀ + ε)λ = rhs:
-    /// δ = s·rhs − (s·ε)·λ − Ĵ·u; λ += δ; u += (f32)δ·W.
-    fn bilateral_sweep(&mut self) {
-        let LdlSet { pair, jh, w, srhs, seps, lambda, .. } = &mut self.ldl;
-        let u = &mut self.u[..];
-        let state = lambda.iter_mut().zip(srhs.iter().zip(seps.iter()));
-        for ((lambda, (rhs, eps)), ((&p, jh), w)) in state.zip(pair.iter().zip(jh.iter()).zip(w.iter())) {
-            let ju = dot_lane(jh, u, p);
-            let mut dl = [0.0f32; 2];
-            for l in 0..2 {
-                let d = rhs[l] - eps[l] * lambda[l] - ju[l] as f64;
-                lambda[l] += d;
-                dl[l] = d as f32;
-            }
-            add_lane(u, p, dl, w);
-        }
+        held.put(&mut self.u);
     }
 
     /// The connectors in solve order with their results, for the write-back
-    /// (DUAL §5.4 step 5): (src, PGS λ pairs and ω pairs of its PGS rows, LDL λ
-    /// pairs of its LDL rows).
-    pub fn results(&self) -> impl Iterator<Item = (ConnSrc, &[[f64; 8]], &[[f32; 2]], &[[f64; 2]])> + '_ {
+    /// (DUAL §5.4 step 5): (src, its PGS rows, its LDL rows).
+    pub fn results(&self) -> impl Iterator<Item = (ConnSrc, &[PgsRow], &[BilateralRow])> + '_ {
         self.order.iter().map(move |&c| {
             let c = c as usize;
             let rows = self.c_rows[c] as usize;
@@ -971,22 +795,62 @@ impl DualBatch {
             let nl = mask.count_ones() as usize;
             let np = rows - nl;
             let (p, l) = (self.c_pgs[c] as usize, self.c_ldl[c] as usize);
-            (self.c_src[c], &self.st[p..p + np], &self.omega[p..p + np], &self.ldl.lambda[l..l + nl])
+            (self.c_src[c], &self.pgs[p..p + np], &self.ldl.rows[l..l + nl])
         })
     }
 }
 
-/// The LDL correction of DUAL §4.3 steps 2: per component, r ← K⁻¹ r in place
-/// (applyInverseLDL Studio with the factor of Studio, §4.1), and the
-/// condition estimate max pivot / min pivot of each component into `cond` of its
-/// connectors' bodies (STEP §3.3a, Studio). Lane JOINTS (linsys.rs) fills this
-/// in; returns whether `ldl.r` now holds the correction. Without it the batch
-/// still runs every sweep (the bilateral rows are then plain GS), and no
-/// correction is applied.
-pub fn ldl_correction(solver: &mut crate::solver::linsys::DualLdl, ldl: &mut LdlSet, n_sim: u32, cond: &mut [f32]) -> bool {
-    if ldl.len() == 0 {
-        return false;
+/// Studio (2 rows) / Studio (3 rows) [J2] (DUAL §3.5): a Jacobi block whose
+/// new impulses x_k = d·(rhs − Ĵ·u + λ) (all from the same u) are projected per lane
+/// onto the ball of radius row 0's hi: s = min(1, hi / |x|) (rsqrtps; |x|² ≤ 0 → 1),
+/// λ_k = (f64)(x_k·s), Δ_k = x_k·s − (f32)λ_k(old), then u += Δ_k·W_k row by row.
+#[inline]
+fn ball_block(held: &mut Held, rows: &mut [PgsRow]) {
+    let Some(first) = rows.first() else { return };
+    let hi = first.hi.0.map(|x| x as f32);
+    let mut x = [[0.0f32; 2]; 3];
+    for (x, row) in x.iter_mut().zip(&*rows) {
+        *x = (row.d * (row.rhs - held.dot(&row.jh) + row.lambda)).0.map(|x| x as f32);
     }
-    let LdlSet { j, w, eps, conn_first, conn_rows, conn_pair, r, .. } = ldl;
-    solver.correct(j, w, eps, conn_first, conn_rows, conn_pair, n_sim, r, cond)
+    let s: [f32; 2] = std::array::from_fn(|l| {
+        let n2: f32 = x[..rows.len()].iter().map(|x| x[l] * x[l]).sum();
+        let v = if n2 > 0.0 { hi[l] / n2.sqrt() } else { 1.0 };
+        if v < 1.0 { v } else { 1.0 }
+    });
+    for (x, row) in x.iter().zip(rows) {
+        let new = [x[0] * s[0], x[1] * s[1]];
+        let change = Pair([0, 1].map(|l| (new[l] - row.lambda.0[l] as f32) as f64));
+        row.lambda = Pair(new.map(f64::from));
+        held.push(change, &row.w);
+    }
+}
+
+/// Studio (DUAL §3.4), box rows one after the other, both lanes of each:
+/// λ' = clamp(d·(rhs − Ĵ·u + λ), lo, hi); Δ = (f32)(λ' − λ); u += Δ·W.
+#[inline]
+fn box_rows(held: &mut Held, rows: &mut [PgsRow]) {
+    for row in rows {
+        let new = (row.d * (row.rhs - held.dot(&row.jh) + row.lambda)).within(row.lo, row.hi);
+        let change = new - row.lambda;
+        row.lambda = new;
+        held.push(change, &row.w);
+    }
+}
+
+/// Studio (DUAL §3.3, DUALROWS §3): one contact connector, rows n, t1, t2
+/// as a Jacobi block; d = row 0's lo pair; normal floor 0, friction box
+/// λn'·[lo, hi] from this sweep's λn'; u += Δn·W_0 + Δ1·W_1 + Δ2·W_2 (step 5).
+#[inline]
+fn contact_block(held: &mut Held, rows: &mut [PgsRow]) {
+    let Some([r0, r1, r2]) = rows.first_chunk_mut::<3>() else { return };
+    let d = r0.lo;
+    let free = |row: &PgsRow| d * (row.rhs - held.dot(&row.jh) + row.lambda);
+    let (x0, x1, x2) = (free(r0), free(r1), free(r2));
+    let n = x0.each(Pair::ZERO, |x, zero| if x > zero { x } else { zero });
+    let new = [n, x1.within(n * r1.lo, n * r1.hi), x2.within(n * r2.lo, n * r2.hi)];
+    let d0 = (new[0] - r0.lambda).narrow();
+    let d1 = (new[1] - r1.lambda).narrow();
+    let d2 = (new[2] - r2.lambda).narrow();
+    [r0.lambda, r1.lambda, r2.lambda] = new;
+    held.add(|side, i| d0 * r0.w[side][i] + d1 * r1.w[side][i] + d2 * r2.w[side][i]);
 }

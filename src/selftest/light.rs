@@ -447,7 +447,7 @@ impl SelfTest {
         }
         // The skybox loads in the background: until it is in, the previous
         // scene's sky light is used (a busy machine would read too early).
-        if ed.game.lighting.sky_pending() && f.saturating_sub(self.r6.started) < 1200 {
+        if ed.game.sky_pending() && f.saturating_sub(self.r6.started) < 1200 {
             if f.saturating_sub(self.r6.started) % 10 == 0 {
                 ed.game.lighting.refresh_lightgrid_now();
             }

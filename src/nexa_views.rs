@@ -5,7 +5,7 @@
 //! needs seconds for every frame it draws. Nothing is drawn until a view is
 //! about to be taken, and a view draws two frames: one from its camera and
 //! the picture. Only what is still loading makes it wait longer, in frames
-//! that load and simulate but draw nothing. The views
+//! that load but draw nothing (offscreen/patience.rs). The views
 //! follow each other through one frame buffer, so eight of them need about
 //! as much memory as one.
 //!
@@ -19,7 +19,9 @@
 //! the CPU's frame and, once the GPU is the slower, the GPU's).
 use crate::nexa_shot::Shot;
 use crate::offscreen;
+use crate::offscreen::patience::Patience;
 use crate::run_harness::save_png;
+use roblox_editor_player::game::Loading;
 use roblox_editor_render::camera::Camera;
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
@@ -31,18 +33,12 @@ const LIMIT: usize = 8;
 /// Frames drawn for each view. The last one is the picture.
 const FRAMES: u32 = 2;
 
-/// Frames a view draws at least while something of it is still loading.
-const LOADING_FRAMES: u32 = 12;
-
-/// How long (wall clock) a view waits for what is still loading. Twelve
-/// frames alone are a fifth of a second on a GPU, less than it takes to
-/// decode one material, so the picture showed flat colours. A software
-/// renderer passes this within its twelve frames.
-const LOADING_WAIT: Duration = Duration::from_secs(10);
-
 /// The pause after a frame that only waits: loading goes on in other
 /// threads, while every frame moves Play's clock on past the time asked for.
 const LOADING_PAUSE: Duration = Duration::from_millis(100);
+
+/// The same with a fixed step (--fixed-dt), where Play stands still meanwhile.
+const HELD_PAUSE: Duration = Duration::from_millis(5);
 
 /// `--frame-time`: frames a view draws before the timed ones, for its
 /// pipelines, shadow maps and caches to settle.
@@ -110,8 +106,10 @@ pub struct Views {
     cpu_ms: Vec<f64>,
     gpu_ms: Vec<f64>,
     last_start: Option<Instant>,
-    /// When the current view drew its first frame.
-    waited: Option<Instant>,
+    /// The current view's wait for what is still loading.
+    patience: Patience,
+    /// Play stands still in the next frame, which only waits.
+    holds: bool,
 }
 
 impl Views {
@@ -150,7 +148,8 @@ impl Views {
             cpu_ms: Vec::new(),
             gpu_ms: Vec::new(),
             last_start: None,
-            waited: None,
+            patience: Patience::default(),
+            holds: false,
         })
     }
 
@@ -192,7 +191,6 @@ impl Views {
             return false;
         }
         if self.drawn == 0 {
-            self.waited = Some(Instant::now());
             let first = self.current == 0;
             let scale = available_mb().map_or(self.scale, |mb| fitting_scale(self.scale, self.pixels, mb, first));
             if scale < self.scale {
@@ -209,16 +207,17 @@ impl Views {
         true
     }
 
-    /// Whether the view still waits for what is `loading`.
-    fn waits(&self, loading: bool) -> bool {
-        loading && (self.drawn < LOADING_FRAMES || self.waited.is_some_and(|since| since.elapsed() < LOADING_WAIT))
-    }
-
-    /// Whether the frame begun only waits for what is `loading`: it can't be
+    /// Whether the frame begun only waits for what is `left` to load: it can't be
     /// the picture, so it need not be drawn. A scene uploads one material a
     /// frame, and a software renderer took seconds to draw each of them.
-    pub fn only_waits(&self, loading: bool) -> bool {
-        self.timed == 0 && self.waits(loading)
+    pub fn only_waits(&mut self, left: Option<Loading>) -> bool {
+        self.patience.waits(left) && self.timed == 0
+    }
+
+    /// Whether Play stands still in the next frame, so that the picture shows
+    /// the moment asked for however long its things take to load.
+    pub fn holds(&self) -> bool {
+        self.holds
     }
 
     /// Notes that the frame begun was drawn in full.
@@ -290,15 +289,17 @@ impl Views {
 
     /// After a frame: saves the picture read back since the last one and asks
     /// for this one when it finished a view, noting what that frame cost
-    /// (`stats`, Game::shot_stats). `loading`: something of the scene is not
-    /// drawn yet; `elsewhere`: other threads are still working on it. Returns
+    /// (`stats`, Game::shot_stats). `left`: what of the scene is not loaded
+    /// yet (Game::loading_left); `elsewhere`: other threads are still working on it;
+    /// `missing`: its names (Game::loading_names), for a picture taken without it. Returns
     /// the file written and its cost.
     pub fn end_frame(
         &mut self,
         ctx: &egui::Context,
         now: Option<f32>,
-        loading: bool,
+        left: Option<Loading>,
         elsewhere: bool,
+        missing: impl FnOnce() -> Vec<String>,
         stats: impl FnOnce() -> Option<serde_json::Value>,
     ) -> Option<(PathBuf, serde_json::Value)> {
         let image = ctx.input(|i| {
@@ -335,25 +336,35 @@ impl Views {
         }
         if let (Some(view), Some(now)) = (self.views.get(self.current), now) {
             let frames = self.frames();
-            let waiting = self.waits(loading);
+            let waiting = self.drawn > 0 && self.patience.waits(left);
+            self.holds = waiting && self.timed == 0 && roblox_editor_core::sim_clock::on();
             let settled = self.rasterized >= frames && !waiting;
-            if waiting && elsewhere && self.drawn >= frames && now >= view.at {
+            if self.holds {
+                if elsewhere {
+                    std::thread::sleep(HELD_PAUSE);
+                }
+            } else if waiting && elsewhere && self.drawn >= frames && now >= view.at {
                 std::thread::sleep(LOADING_PAUSE);
             }
             if settled && now >= view.at {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
                 self.asked = Some((self.current, now));
-                let frame_ms = self.frame_time(loading);
+                let frame_ms = self.frame_time(left.is_some());
                 self.asked_stats = stats().map(|mut stats| {
-                    if let (Some(map), Some(frame_ms)) = (stats.as_object_mut(), frame_ms) {
-                        map.insert("frame_ms".into(), frame_ms);
+                    if let Some(map) = stats.as_object_mut() {
+                        if let Some(frame_ms) = frame_ms {
+                            map.insert("frame_ms".into(), frame_ms);
+                        }
+                        if left.is_some() {
+                            map.insert("unloaded".into(), true.into());
+                            map.insert("missing".into(), missing().into());
+                        }
                     }
                     stats
                 });
                 self.current += 1;
                 self.drawn = 0;
                 self.rasterized = 0;
-                self.waited = None;
             }
         }
         written
@@ -473,8 +484,13 @@ mod tests {
         assert_eq!(views.drawn, 1);
     }
 
+    /// Files still on their way.
+    fn files(left: usize) -> Option<Loading> {
+        Some(Loading { coming: [left, 0, 0], ..Loading::default() })
+    }
+
     /// Begins a frame and draws it unless it only waits.
-    fn draw(views: &mut Views, loading: bool) -> bool {
+    fn draw(views: &mut Views, loading: Option<Loading>) -> bool {
         assert!(views.begin_frame(Some(1.0)));
         let drawn = !views.only_waits(loading);
         if drawn {
@@ -487,23 +503,27 @@ mod tests {
     fn a_view_waits_for_what_is_loading_but_not_forever() {
         let ctx = egui::Context::default();
         let mut views = Views::parse(r#"[{"output":"/a.png","at":1}]"#).unwrap();
-        for _ in 0..LOADING_FRAMES + 2 {
-            assert!(!draw(&mut views, true), "a frame that only waits is not drawn");
-            views.end_frame(&ctx, Some(1.0), true, true, || None);
+        for left in (0..6).rev() {
+            assert!(!draw(&mut views, files(left)), "a frame that only waits is not drawn");
+            views.end_frame(&ctx, Some(1.0), files(left), false, Vec::new, || None);
+            // (long ago, but something arrives before the next)
+            views.patience.expire();
         }
-        assert!(views.asked.is_none(), "twelve frames pass before a material is decoded");
-        views.waited = Instant::now().checked_sub(LOADING_WAIT);
+        assert!(views.asked.is_none(), "it waits as long as something arrives");
         for asked in [false, true] {
-            assert!(draw(&mut views, true));
-            views.end_frame(&ctx, Some(1.0), true, true, || None);
+            assert!(draw(&mut views, files(0)));
+            let missing = || vec!["rbxassetid://7".to_string()];
+            views.end_frame(&ctx, Some(1.0), files(0), false, missing, || Some(serde_json::json!({})));
             assert_eq!(views.asked.is_some(), asked, "the picture still has its two frames");
         }
+        let said = serde_json::json!({ "unloaded": true, "missing": ["rbxassetid://7"] });
+        assert_eq!(views.asked_stats, Some(said), "the result names what the picture lacks");
 
         let mut views = Views::parse(r#"[{"output":"/a.png","at":1}]"#).unwrap();
         for _ in 0..FRAMES {
-            assert!(draw(&mut views, false));
+            assert!(draw(&mut views, None));
         }
-        views.end_frame(&ctx, Some(1.0), false, false, || None);
+        views.end_frame(&ctx, Some(1.0), None, false, Vec::new, || None);
         assert!(views.asked.is_some(), "nothing loading: the usual two frames");
     }
 
@@ -512,12 +532,12 @@ mod tests {
         let ctx = egui::Context::default();
         let mut views = Views::parse(r#"[{"output":"/a.png","at":1},{"output":"/b.png","at":1}]"#).unwrap();
         // (five materials to upload, one a frame)
-        let drawn: Vec<bool> = [true, true, true, true, false, false]
+        let drawn: Vec<bool> = [files(4), files(3), files(2), files(1), None, None]
             .into_iter()
             .map(|loading| {
                 assert!(views.asked.is_none());
                 let drawn = draw(&mut views, loading);
-                views.end_frame(&ctx, Some(1.0), loading, false, || None);
+                views.end_frame(&ctx, Some(1.0), loading, false, Vec::new, || None);
                 drawn
             })
             .collect();
@@ -526,9 +546,9 @@ mod tests {
         // Loaded between the draw and the frame's end: that frame showed less.
         let mut views = Views::parse(r#"[{"output":"/a.png","at":1}]"#).unwrap();
         for _ in 0..FRAMES {
-            draw(&mut views, true);
+            draw(&mut views, files(1));
         }
-        views.end_frame(&ctx, Some(1.0), false, false, || None);
+        views.end_frame(&ctx, Some(1.0), None, false, Vec::new, || None);
         assert!(views.asked.is_none());
     }
 

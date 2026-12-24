@@ -78,7 +78,7 @@ end)
 
 -- Fixed work, not time: a busy machine can stop the whole process for longer
 -- than a loop's time, and `hot` would then hardly run.
-for _ = 1, 80 do
+for _ = 1, 240 do
     middle(20000)
 end
 for _ = 1, 3 do
@@ -187,6 +187,21 @@ fn heap_is_polled_per_script() {
     // editor). Tests run Server VMs in parallel, and each poll overwrites
     // the total with its own, so it can't be compared with this script's.
     assert!(snap.vms.iter().any(|v| v.vm == VmKind::Server && v.heap_bytes > 0), "{:?}", snap.vms.iter().map(|v| (v.vm, v.heap_bytes)).collect::<Vec<_>>());
+}
+
+/// The light mode of a run that nobody watches counts each script's resumes and time, without a
+/// row for each handler. (Tests run in parallel: another one's live mode adds them.)
+#[test]
+fn totals_count_a_script_without_its_handlers() {
+    let watched = live_stats();
+    set_totals(true);
+    let out = run("ProfTotals", "local x = 0 while true do for i = 1, 1000 do x += math.sin(i) end task.wait() end", 10);
+    set_totals(false);
+    assert!(out.is_empty(), "{out:?}");
+    let snap = snapshot();
+    let row = snap.scripts.iter().find(|s| s.path.ends_with("ProfTotals")).expect("row");
+    assert!(row.resumes >= 5 && row.self_ms > 0.0, "{row:?}");
+    assert!(watched || live_stats() || row.entries.is_empty(), "{row:?}");
 }
 
 #[test]

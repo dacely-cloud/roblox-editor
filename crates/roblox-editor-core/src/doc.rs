@@ -147,11 +147,15 @@ pub enum Reader {
     PlayersChat = 31,
     /// A connected Play client receives only changes to its filtered replica.
     PlayNetwork = 32,
+    /// Rigs found without a joint for an Animator (crates/roblox-editor-engine/src/domains/anim_tracks.rs).
+    AnimatorJoints = 33,
+    /// Motors whose angle or goal changed (crates/roblox-editor-engine/src/domains/anim.rs step_motors).
+    MotorAngles = 34,
 }
 
-const JOURNAL_READERS: usize = Reader::PlayNetwork as usize + 1;
+const JOURNAL_READERS: usize = Reader::MotorAngles as usize + 1;
 
-const FILTERED_READERS: usize = 10;
+const FILTERED_READERS: usize = 12;
 
 /// Readers that keep only the marks they use in lists of their own
 /// (`Journal::filtered`): their slot there.
@@ -167,6 +171,8 @@ fn filtered_slot(reader: Reader) -> Option<usize> {
         Reader::AnimatorBindings => Some(7),
         Reader::ClientSim => Some(8),
         Reader::PlayersChat => Some(9),
+        Reader::AnimatorJoints => Some(10),
+        Reader::MotorAngles => Some(11),
         _ => None,
     }
 }
@@ -238,6 +244,31 @@ pub struct SpilledBlobs {
 impl Drop for SpilledBlobs {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// An instance and its descendants, breadth first (`Document::walk`).
+pub struct Subtree<'a> {
+    dom: &'a WeakDom,
+    /// The instance it starts at, with its children, until it was given out.
+    top: Option<(Ref, &'a [Ref])>,
+    queue: Vec<Ref>,
+    at: usize,
+}
+
+impl Iterator for Subtree<'_> {
+    type Item = Ref;
+
+    #[inline]
+    fn next(&mut self) -> Option<Ref> {
+        if let Some((r, children)) = self.top.take() {
+            self.queue.extend_from_slice(children);
+            return Some(r);
+        }
+        let r = *self.queue.get(self.at)?;
+        self.at += 1;
+        self.queue.extend_from_slice(self.dom.get_by_ref(r)?.children());
+        Some(r)
     }
 }
 
@@ -1310,6 +1341,7 @@ impl NameTraits {
     const TRANSFORM: u16 = 1 << 9;
     const CAMERA: u16 = 1 << 10;
     const MATERIAL: u16 = 1 << 11;
+    const ANGLE: u16 = 1 << 12;
 
     fn of(s: &str) -> NameTraits {
         let mut bits = 0;
@@ -1344,6 +1376,7 @@ impl NameTraits {
         );
         note(s == "Transform", Self::TRANSFORM);
         note(s == "CurrentCamera", Self::CAMERA);
+        note(matches!(s, "CurrentAngle" | "DesiredAngle"), Self::ANGLE);
         // (what `terrain_mat::palette_generation` reads; `<Material>Name` too)
         note(
             s.ends_with("Name")
@@ -2024,8 +2057,15 @@ impl Document {
     /// Notes a property change (and bumps the revision).
     pub fn mark_prop(&mut self, r: Ref, name: Ustr) {
         self.revision += 1;
-        let Standing { unsaved: in_unsaved, orphan, .. } = self.standing(r);
         let traits = self.name_traits(name);
+        // A pose, written to every joint of every animated rig each step, is no edit
+        // of the place wherever the joint stands.
+        if traits == NameTraits(NameTraits::TRANSFORM)
+            && self.dom.get_by_ref(r).is_some_and(|i| matches!(i.class.as_str(), "Motor6D" | "AnimationConstraint" | "Bone"))
+        {
+            return self.push_mark(Mark::Prop(r, name), traits);
+        }
+        let Standing { unsaved: in_unsaved, orphan, .. } = self.standing(r);
         let class = self.dom.get_by_ref(r).map_or("", |i| i.class.as_str());
         let is_local_only = in_unsaved
             || orphan
@@ -2297,6 +2337,7 @@ impl Document {
                     (7, NameTraits::BINDING),
                     (8, NameTraits::SIM),
                     (9, NameTraits::CHAT),
+                    (11, NameTraits::ANGLE),
                 ] {
                     if traits.has(bit) {
                         push_slot(&mut j.filtered[slot]);
@@ -2466,15 +2507,19 @@ impl Document {
 
     /// `r` and its descendants, whether in the DOM or removed (in limbo).
     pub fn subtree(&self, r: Ref) -> Vec<Ref> {
-        let dom = if self.dom.get_by_ref(r).is_some() {
-            &self.dom
-        } else {
-            &self.limbo
+        self.walk(r).collect()
+    }
+
+    /// `subtree` without its list. Every reader of the journal asks for every
+    /// changed tree, and nearly all of those are one instance alone: a model
+    /// that comes or goes marks each of its instances.
+    #[inline]
+    pub fn walk(&self, r: Ref) -> Subtree<'_> {
+        let (dom, top) = match self.dom.get_by_ref(r) {
+            Some(i) => (&self.dom, Some(i)),
+            None => (&self.limbo, self.limbo.get_by_ref(r)),
         };
-        if dom.get_by_ref(r).is_none() {
-            return vec![r];
-        }
-        dom.descendants_of(r).map(|i| i.referent()).collect()
+        Subtree { dom, top: Some((r, top.map_or(&[], |i| i.children()))), queue: Vec::new(), at: 0 }
     }
 
     /// A fresh place like the starter "Baseplate" template.
@@ -5540,6 +5585,31 @@ mod tests {
         assert_eq!(d.prop(mesh, "Size"), Some(size(2048., 0.001, 9.)));
     }
 
+    /// `walk` gives a tree top first, level by level, wherever it is: in the
+    /// place, or removed and waiting for undo. One that is nowhere is given
+    /// alone, so that a reader can still drop what it kept of it.
+    #[test]
+    fn walk_gives_the_whole_tree_in_the_order_of_its_levels() {
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let top = d.insert(ws, InstanceBuilder::new("Model"));
+        let a = d.insert(top, InstanceBuilder::new("Folder"));
+        let b = d.insert(top, InstanceBuilder::new("Folder"));
+        let a1 = d.insert(a, InstanceBuilder::new("Part"));
+        let b1 = d.insert(b, InstanceBuilder::new("Part"));
+        let a2 = d.insert(a, InstanceBuilder::new("Part"));
+        let levels = [top, a, b, a1, a2, b1];
+        assert_eq!(d.walk(top).collect::<Vec<_>>(), levels);
+        let library: Vec<Ref> = d.dom.descendants_of(top).map(|i| i.referent()).collect();
+        assert_eq!(library, levels);
+        assert_eq!(d.walk(a1).collect::<Vec<_>>(), [a1]);
+        d.remove_to_limbo(top).unwrap();
+        assert!(!d.exists(top));
+        assert_eq!(d.walk(top).collect::<Vec<_>>(), levels);
+        let nowhere = Ref::new();
+        assert_eq!(d.walk(nowhere).collect::<Vec<_>>(), [nowhere]);
+    }
+
     /// `is_a`'s front table answers as the reflection walk does for names
     /// of every length class (under 4, 4–7, 8–16, over 16 bytes), asked
     /// twice (the second from the table), and with names that share a
@@ -6874,8 +6944,8 @@ impl ClassIndex {
                 // Limbo and freed instances are pruned from the live list below.
                 continue;
             }
-            for instance in d.dom.descendants_of(t) {
-                let r = instance.referent();
+            for r in d.walk(t) {
+                let Some(instance) = d.dom.get_by_ref(r) else { break };
                 if want(instance.class.as_str()) {
                     if self.set.insert(r) {
                         self.list.push(r);
@@ -6890,7 +6960,7 @@ impl ClassIndex {
         // come back through `subtree`: drop whatever has left the DOM.
         if removed || tree {
             let before = self.list.len();
-            self.list.retain(|r| self.set.contains(r) && d.dom.get_by_ref(*r).is_some());
+            self.list.retain(|r| (!removed || self.set.contains(r)) && d.dom.get_by_ref(*r).is_some());
             if removed || self.list.len() != before {
                 self.set = self.list.iter().copied().collect();
                 changed = true;

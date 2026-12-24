@@ -601,6 +601,7 @@ pub fn run() -> eframe::Result<()> {
             run_frames: Vec::new(),
             run_last: None,
             run_playing: false,
+            scripts: Default::default(),
             finished: false,
             bench: bench.map(|out| {
                 let label = open

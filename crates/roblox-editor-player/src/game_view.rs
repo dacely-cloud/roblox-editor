@@ -7,7 +7,10 @@ use roblox_editor_core::{math::Xform, mech};
 use roblox_editor_engine::theme;
 use roblox_editor_render::{render::{Frame, LineVertex, PartDraw, vf::Request}, scene};
 
-use crate::game::Game;
+use crate::{
+    game::{Game, Loading},
+    sky_work,
+};
 
 // Glass has a dedicated render kind, but GlassTransparentFS still needs
 // its built-in colour alpha, normal and roughness maps. ForceField shares
@@ -47,8 +50,9 @@ impl Game {
             _ => dflt,
         };
         let mut out = Vec::new();
+        let mut places = roblox_editor_render::highlight::MAX;
         for h in refs {
-            if !d.exists(h) || matches!(d.prop(h, "Enabled"), Some(V::Bool(false))) {
+            if !d.exists(h) {
                 continue;
             }
             let adornee = match d.prop(h, "Adornee") {
@@ -59,6 +63,14 @@ impl Game {
                 },
             };
             if adornee.is_none() || !d.is_ancestor(ws, adornee) {
+                continue;
+            }
+            // (a disabled Highlight takes one of the places)
+            if places == 0 {
+                break;
+            }
+            places -= 1;
+            if matches!(d.prop(h, "Enabled"), Some(V::Bool(false))) {
                 continue;
             }
             let items: Vec<Ref> = std::iter::once(adornee)
@@ -81,9 +93,6 @@ impl Game {
                 outline_px: 0.0,
                 include_invisible: false,
             });
-            if out.len() >= roblox_editor_render::highlight::MAX {
-                break;
-            }
         }
         out
     }
@@ -166,7 +175,7 @@ fn surface_composite(
     w: u32,
     h: u32,
 ) -> roblox_editor_core::assets::Composite {
-    let pack = || roblox_editor_core::texture::data_mip_chain(w, h, &pack_surface_maps(w, h, maps));
+    let pack = || roblox_editor_core::assets::Composite::packed_chain(w, h, pack_surface_maps(w, h, maps));
     let mask = || {
         let mask = maps.get(3).cloned().flatten();
         if maps.len() > 4 {
@@ -944,15 +953,95 @@ impl Game {
         self.renderer.as_ref().is_some_and(|r| r.material_deferred()) || self.loading_elsewhere()
     }
 
+    /// What is still on its way into the picture, None when nothing is.
+    pub fn loading_left(&self) -> Option<Loading> {
+        if !self.scene_loading() && !self.sky_pending() && !self.gui.decoding() {
+            return None;
+        }
+        let ((textures, textures_done), (meshes, meshes_done)) = (self.textures.counts(), self.meshes.counts());
+        let materials = roblox_editor_render::matpack::generation();
+        Some(Loading {
+            parts: self.draw_cache.deferred_set.len() + self.vf_draw_cache.deferred_set.len(),
+            coming: [
+                self.assets.pending_count(),
+                roblox_editor_render::matpack::pending_count(),
+                self.lighting.sky_failed as usize,
+            ],
+            here: [
+                textures,
+                meshes,
+                roblox_editor_render::matpack::decoding_count(),
+                // (one that arrived since this frame began is not drawn yet)
+                (materials != self.material_gen) as usize,
+                self.renderer.as_ref().is_some_and(|r| r.material_deferred()) as usize,
+                self.sky_loading() as usize,
+                self.gui.decoding() as usize,
+            ],
+            arrived: [
+                self.assets.landed(),
+                textures_done,
+                meshes_done,
+                roblox_editor_render::matpack::finished_count(),
+                self.renderer.as_ref().map_or(0, |r| r.material_layers()),
+            ],
+        })
+    }
+
+    /// The same in words, for the result of a picture that was taken without it.
+    pub fn loading_names(&self) -> Vec<String> {
+        /// Our choice: enough to find the fault, short enough to read.
+        const NAMED: usize = 8;
+        let ids = self.assets.pending_ids();
+        let mut names: Vec<String> = ids.iter().take(NAMED).map(|id| format!("rbxassetid://{id}")).collect();
+        if ids.len() > NAMED {
+            names.push(format!("{} more files", ids.len() - NAMED));
+        }
+        let deferred = self.draw_cache.deferred_set.len() + self.vf_draw_cache.deferred_set.len();
+        for (count, what) in [
+            (self.textures.counts().0, "textures being decoded"),
+            (self.meshes.counts().0, "meshes being prepared"),
+            (deferred, "parts being prepared"),
+        ] {
+            if count > 0 {
+                names.push(format!("{count} {what}"));
+            }
+        }
+        if self.renderer.as_ref().is_some_and(|r| r.material_deferred())
+            || roblox_editor_render::matpack::loading_since(self.material_gen)
+        {
+            names.push("materials".into());
+        }
+        if self.sky_pending() {
+            names.push("the sky".into());
+        }
+        if self.gui.decoding() {
+            names.push("pictures of the interface".into());
+        }
+        names
+    }
+
     /// `scene_loading` for more than the next material's turn to be uploaded
     /// (one a frame): other threads or the network are still at work on it.
     pub fn loading_elsewhere(&self) -> bool {
         !self.draw_cache.deferred_set.is_empty()
             || !self.vf_draw_cache.deferred_set.is_empty()
             || roblox_editor_render::matpack::loading_since(self.material_gen)
+            || self.sky_loading()
             || self.assets.pending_count() > 0
-            || self.textures.counts().0 > 0
+            || self.textures.working()
             || self.meshes.counts().0 > 0
+    }
+
+    /// The sky's files are here, but it or its first reflections are still being
+    /// prepared.
+    pub fn sky_loading(&self) -> bool {
+        self.lighting.sky_job.is_some() || self.renderer.as_ref().is_some_and(|r| r.sky_reflections_pending())
+    }
+
+    /// Until the scene's own sky is in the picture: its files are still on their
+    /// way, or `sky_loading`.
+    pub fn sky_pending(&self) -> bool {
+        self.lighting.sky_failed || self.sky_loading()
     }
 
     pub fn sync_draws(&mut self) {
@@ -1188,6 +1277,12 @@ impl Game {
             redo("count: sd_redo_ready", ready.len());
             fresh.extend(ready);
         }
+        // Each character's fitted clothing, looked up once here: every one of
+        // its body parts asks, and reading its outfit took 6 ms of a frame.
+        let mut fits: std::collections::HashMap<Ref, roblox_editor_render::wrap::Lookup> = Default::default();
+        let mut fitted = |model: Ref| {
+            fits.entry(model).or_insert_with(|| roblox_editor_render::wrap::fitted(&self.doc, model)).clone()
+        };
         // A layered garment is drawn by a body part: what redraws the
         // garment (its SurfaceAppearance's Color, say) redraws that part.
         let drawers: Vec<Ref> = fresh
@@ -1195,8 +1290,8 @@ impl Game {
             .filter(|r| roblox_editor_render::wrap::is_layered_handle(&self.doc, **r))
             .filter_map(|r| {
                 let model = self.doc.dom.get_by_ref(*r).and_then(|h| self.doc.dom.get_by_ref(h.parent())).map(|a| a.parent())?;
-                match roblox_editor_render::wrap::fitted(&self.doc, model) {
-                    roblox_editor_render::wrap::Lookup::Ready(fit) => fit.garments.iter().find(|g| g.handle == *r).map(|g| g.owner),
+                match fitted(model) {
+                    roblox_editor_render::wrap::Lookup::Ready(fit) | roblox_editor_render::wrap::Lookup::Refitting(fit) => fit.garments.iter().find(|g| g.handle == *r).map(|g| g.owner),
                     _ => None,
                 }
             })
@@ -2314,8 +2409,15 @@ impl Game {
                     .get_by_ref(r)
                     .map(|i| i.parent())
                     .unwrap_or_else(Ref::none);
-                match roblox_editor_render::wrap::fitted(&self.doc, model) {
-                    roblox_editor_render::wrap::Lookup::Ready(fit) => {
+                let look = fitted(model);
+                waiting |= matches!(look, roblox_editor_render::wrap::Lookup::Refitting(_));
+                match look {
+                    roblox_editor_render::wrap::Lookup::Ready(fit) | roblox_editor_render::wrap::Lookup::Refitting(fit) => {
+                        for why in &fit.failed {
+                            if self.wrap_warned.insert(why.clone()) {
+                                textures.messages.push(format!("Layered clothing couldn't be fitted: {why}"));
+                            }
+                        }
                         // Each garment skinned to the body parts (wrap.rs), drawn with its main part.
                         for (gi, gm) in fit.garments.iter().enumerate().filter(|(_, g)| g.owner == r) {
                             let Some(palette) = roblox_editor_render::wrap::garment_palette(&self.doc, gm) else { continue };
@@ -2527,13 +2629,6 @@ impl Game {
                         }
                     }
                     roblox_editor_render::wrap::Lookup::Pending => waiting = true,
-                    roblox_editor_render::wrap::Lookup::Failed(e) => {
-                        if self.wrap_warned.insert(e.clone()) {
-                            textures
-                                .messages
-                                .push(format!("Layered clothing couldn't be fitted: {e}"));
-                        }
-                    }
                     roblox_editor_render::wrap::Lookup::None => {}
                 }
             }
@@ -3373,6 +3468,9 @@ impl Game {
     }
 
     pub fn quality_profile(&self) -> Option<roblox_editor_render::quality::Profile> {
+        if self.held_quality.is_some() {
+            return self.held_quality;
+        }
         // A level the run or the preview host chose (`--quality`,
         // graphics_quality.rs) wins over the player's own setting.
         let chosen = roblox_editor_core::graphics_quality::get().map(roblox_editor_render::quality::Profile::at);
@@ -3600,7 +3698,7 @@ impl Game {
         // update, but no color target until its warm-up window. A video needs
         // none between two of its frames.
         let only_waits = (self.only_waits || self.film.is_some_and(|pass| !pass.draw)) && probe.as_ref().is_none_or(|p| p.tasks.is_empty() && !p.swap);
-        if !rasterize || self.between_frames || only_waits {
+        if !rasterize || self.between_frames || only_waits || self.viewport_waits {
             roblox_editor_engine::gui::share().blur_detail = quality.map(|p| p.detail() as u8);
             if let Some(r) = self.renderer.as_mut() {
                 r.pass_frame();
@@ -3624,7 +3722,7 @@ impl Game {
                         fov_y: self.cam.fov_deg.to_radians(),
                         lights: if self.show_wireframe { &[] } else { &lights },
                         shadows: shadows && !self.show_wireframe,
-                        immediate_shadows: self.play.is_none() || self.still,
+                        immediate_shadows: self.play.is_none() || self.still || self.film.is_some(),
                         sun_cascades,
                         lines: &lines,
                         sky: self.cam.ortho.is_none(),
@@ -3717,7 +3815,7 @@ impl Game {
         // A locked virtual mouse may coexist with direct touch. Don't draw
         // a second, centred cursor while PlayerMouse follows a finger.
         let direct_touch = self.play.as_ref().is_some_and(|s| s.game.world_touch.is_some());
-        self.gui.pointer_override = (self.lock_center_held() && !direct_touch).then(|| rect.center());
+        self.aim_view_gui(ctx, rect);
         // A simulated device: its GUI is laid out in its own points over its
         // safe area and the shapes are moved into place on screen after.
         // On a real mobile device (iOS/Android) during Play, lay out GUIs over
@@ -3736,12 +3834,8 @@ impl Game {
             (None, None) => None,
         };
         self.gui.pointer_map = device.as_ref().map(|v| v.pointer_transform());
-        // (mouse-as-touch: the GUI hears the pointer's finger unless the
-        // unified virtual mouse cursor is active, which delivers real mouse
-        // hover/buttons/wheel to game GUIs alongside direct touch.)
         let vm_active = roblox_editor_engine::mouse_lock::virtual_mouse_active();
         let alt = ctx.input(|i| i.modifiers.alt);
-        self.gui.touch_id = (self.touch_mode() && !vm_active).then(|| self.touch.pointer_id(alt));
         let fingers = if self.touch.two_fingers() && alt { self.touch.fingers() } else { Vec::new() };
         let (gui_rect, gui_painter) = match (&device, native_safe) {
             (Some(v), _) => {
@@ -3849,6 +3943,25 @@ impl Game {
                 }
             }
         }
+        self.hear_view_gui(ctx, rect, gui_rect, resp)
+    }
+
+    /// Where the pointer is for the GUIs, and whether it is a finger.
+    fn aim_view_gui(&mut self, ctx: &egui::Context, rect: Rect) {
+        let direct_touch = self.play.as_ref().is_some_and(|s| s.game.world_touch.is_some());
+        self.gui.pointer_override = (self.lock_center_held() && !direct_touch).then(|| rect.center());
+        // (mouse-as-touch: the GUI hears the pointer's finger unless the
+        // unified virtual mouse cursor is active, which delivers real mouse
+        // hover/buttons/wheel to game GUIs alongside direct touch.)
+        let vm_active = roblox_editor_engine::mouse_lock::virtual_mouse_active();
+        let alt = ctx.input(|i| i.modifiers.alt);
+        self.gui.touch_id = (self.touch_mode() && !vm_active).then(|| self.touch.pointer_id(alt));
+    }
+
+    /// Gives this pass's input to the GUIs as they were last drawn. True when one took the pointer.
+    fn hear_view_gui(&mut self, ctx: &egui::Context, rect: Rect, gui_rect: Rect, resp: &egui::Response) -> bool {
+        let playing = self.play.is_some();
+        let vm_active = roblox_editor_engine::mouse_lock::virtual_mouse_active();
         let touch_mode = self.touch_mode();
         let mut real_touches: Vec<(egui::TouchId, egui::TouchPhase, Pos2)> = if touch_mode {
             coalesce_touch_moves(ctx.input(|i| {
@@ -4034,9 +4147,6 @@ impl Game {
                 r.draw_forcefields(
                     rs,
                     &ff,
-                    self.cam.pos,
-                    self.cam.right(),
-                    self.cam.up(),
                     mech::NEAR,
                     self.forcefield_clock,
                 );
@@ -4059,6 +4169,11 @@ impl Game {
             // (they move on in a frame that isn't drawn, as everything does)
             self.forcefield_clock += step_dt.clamp(0.0, 0.1);
         }
+        self.hand_over_gui_events();
+    }
+
+    /// What the GUIs made of the player's input, for the scripts.
+    fn hand_over_gui_events(&mut self) {
         if let Some(s) = self
             .play
             .as_mut()
@@ -4073,17 +4188,10 @@ impl Game {
         } else {
             self.gui.events.clear();
         }
-
     }
 }
 
 impl LightingState {
-    /// The skybox faces are still downloading or loading (the sky light in
-    /// use is the previous one's until they arrive).
-    pub fn sky_pending(&self) -> bool {
-        self.sky_failed || self.sky_job.is_some()
-    }
-
     /// Rebuild the light grid next frame, whatever the time since the last.
     pub fn refresh_lightgrid_now(&mut self) {
         self.lightgrid_dirty = true;
@@ -4523,10 +4631,7 @@ impl Game {
             }) {
                 st.sky_turned_at = Some(roblox_editor_core::sim_clock::scenery_now());
                 let (tx, rx) = std::sync::mpsc::channel();
-                let _ = roblox_editor_core::task::spawn_named("sky-turn", move || {
-                    let sky = turn_sky(&base, orient);
-                    let _ = tx.send(Some((base, orient, sky)));
-                });
+                sky_work::turn(base, orient, tx);
                 st.sky_job = Some((key, rx));
             }
             return;
@@ -4545,11 +4650,19 @@ impl Game {
             match self.assets.content(id, doc_dir.as_deref()) {
                 roblox_editor_core::assets::Fetch::Ready(b) => bytes.push(b),
                 roblox_editor_core::assets::Fetch::Pending => pending = true,
-                roblox_editor_core::assets::Fetch::Unavailable(_) => {}
+                // (a preview's host may still bring a file that is missing now)
+                roblox_editor_core::assets::Fetch::Unavailable(_) => {
+                    pending |= roblox_editor_core::assets::preview_delivery::waiting(id, true);
+                }
             }
         }
         if pending {
             self.lighting.sky_failed = true;
+            // Until the first sky is here the gradient one stands in.
+            if self.lighting.sky_key.is_empty() {
+                self.lighting.sky_key = key;
+                self.apply_sky(None);
+            }
             return;
         }
         self.lighting.sky_key = key.clone();
@@ -4576,12 +4689,18 @@ impl Game {
             return;
         }
         let (tx, rx) = std::sync::mpsc::channel();
-        let faces = bytes.clone();
-        let _ = roblox_editor_core::task::spawn_named("sky-prepare", move || {
-            let _ = tx.send(prepare_sky(&faces, orient));
-        });
+        sky_work::prepare(bytes.clone(), orient, tx);
         self.lighting.sky_files = bytes;
         self.lighting.sky_job = Some((key, rx));
+    }
+
+    /// A preview's host delivered `ids`. A sky that had stopped waiting for its
+    /// files is asked for again once the last of them is here.
+    pub(crate) fn retry_sky(&mut self, ids: &[u64]) {
+        let here = |id| roblox_editor_core::studio_vfs::cached_rbx_asset(id).is_some();
+        if sky_completed_by(&roblox_editor_render::lighting::sky_faces(&self.doc), ids, here) {
+            self.lighting.sky_failed = true;
+        }
     }
 
     /// Puts a prepared sky (or, with None, the gradient sky) on the GPU.
@@ -5917,17 +6036,17 @@ impl DrawCache {
 }
 
 /// A sky ready for the GPU: face size, the mipped cube, its irradiance.
-type SkyCube = (u32, Vec<u8>, [Vec3; 6]);
+pub(crate) type SkyCube = (u32, Vec<u8>, [Vec3; 6]);
 /// What a sky job sends back: the unturned faces (kept for re-turning),
 /// the orientation it was turned by, and the sky.
-type PreparedSky = (std::sync::Arc<SkyFaces>, Vec3, SkyCube);
+pub(crate) type PreparedSky = (std::sync::Arc<SkyFaces>, Vec3, SkyCube);
 
 /// A skybox's faces before Sky.SkyboxOrientation turns them: square at one
 /// size, in the cube layout Roblox editor draws (+X, −X, +Y, −Y, +Z, −Z).
 #[derive(Debug, PartialEq)]
-struct SkyFaces {
-    size: u32,
-    cube: [Vec<u8>; 6],
+pub(crate) struct SkyFaces {
+    pub(crate) size: u32,
+    pub(crate) cube: [Vec<u8>; 6],
 }
 
 /// The shortest time between two re-turns of an unchanged sky whose
@@ -5947,8 +6066,14 @@ fn sky_turn_due(shown: Vec3, want: Vec3, job_running: bool, since_last: Option<s
         && since_last.is_none_or(|t| t.as_secs_f32() >= SKY_TURN_EVERY_S)
 }
 
+/// Whether the files `ids` were the last that a sky of these faces lacked.
+fn sky_completed_by(faces: &[String], ids: &[u64], here: impl Fn(u64) -> bool) -> bool {
+    let files = || faces.iter().filter_map(|f| roblox_editor_core::assets::asset_ref(f)).map(|a| a.id);
+    files().any(|id| ids.contains(&id)) && files().all(here)
+}
+
 /// The prepared faces turned by `orient`, mipped, with their irradiance.
-fn turn_sky(base: &SkyFaces, orient: Vec3) -> SkyCube {
+pub(crate) fn turn_sky(base: &SkyFaces, orient: Vec3) -> SkyCube {
     let cube = orient_sky(base.cube.clone(), base.size, orient);
     let irr = roblox_editor_render::lighting::sky_irradiance(&cube, base.size);
     (base.size, roblox_editor_render::render::cube_mips(base.size, &cube), irr)
@@ -5956,29 +6081,34 @@ fn turn_sky(base: &SkyFaces, orient: Vec3) -> SkyCube {
 
 /// Decodes the six skybox faces (Bk, Dn, Ft, Lf, Rt, Up) into the cube
 /// Roblox editor draws, with its irradiance; None if any face doesn't decode.
-fn prepare_sky(bytes: &[std::sync::Arc<Vec<u8>>], orient: Vec3) -> Option<PreparedSky> {
-    let base = std::sync::Arc::new(sky_faces_of(bytes)?);
+pub(crate) fn prepare_sky(bytes: &[std::sync::Arc<Vec<u8>>], orient: Vec3, max_sky: u32) -> Option<PreparedSky> {
+    let base = std::sync::Arc::new(sky_faces_of(bytes, max_sky)?);
     let sky = turn_sky(&base, orient);
     Some((base, orient, sky))
 }
 
-/// The six faces decoded, squared and laid out as a cube (unturned).
-fn sky_faces_of(bytes: &[std::sync::Arc<Vec<u8>>]) -> Option<SkyFaces> {
+/// The largest side of a sky's faces: capped on phones and the web, to keep the
+/// cube's memory bounded where the GPU shares it.
+pub(crate) fn max_sky() -> u32 {
+    if cfg!(target_arch = "wasm32") {
+        if roblox_editor_core::roblox_editor_settings::mobile_ui() { 256 } else { 512 }
+    } else if cfg!(target_os = "android") {
+        if roblox_editor_render::gpu_caps::android_is_low_ram() { 256 } else { 512 }
+    } else if cfg!(target_os = "ios") {
+        if roblox_editor_render::gpu_caps::ios_is_low_ram() { 256 } else { 512 }
+    } else {
+        2048
+    }
+}
+
+/// The six faces decoded, squared and laid out as a cube (unturned), no larger
+/// than `max_sky`.
+fn sky_faces_of(bytes: &[std::sync::Arc<Vec<u8>>], max_sky: u32) -> Option<SkyFaces> {
     let mut imgs = Vec::new();
     for b in bytes {
         imgs.push(roblox_editor_core::texture::decode(b).ok()?);
     }
         // All faces square at the smallest face's size.
-        // Cap on mobile/wasm32 to keep cubemap VRAM bounded on unified-memory devices.
-        let max_sky = if cfg!(target_arch = "wasm32") {
-            if roblox_editor_core::roblox_editor_settings::mobile_ui() { 256 } else { 512 }
-        } else if cfg!(target_os = "android") {
-            if roblox_editor_render::gpu_caps::android_is_low_ram() { 256 } else { 512 }
-        } else if cfg!(target_os = "ios") {
-            if roblox_editor_render::gpu_caps::ios_is_low_ram() { 256 } else { 512 }
-        } else {
-            2048
-        };
         let size = imgs
             .iter()
             .map(|i| i.width.min(i.height))
@@ -6146,6 +6276,49 @@ pub fn wheel_events(ctx: &egui::Context) -> Vec<f32> {
 impl Game {
     pub fn player_viewport(&mut self, ui: &mut egui::Ui, started: roblox_editor_core::time::Instant) {
         self.draw_player_viewport(ui, started, false);
+    }
+
+    /// Reads what the player did since the last picture, without drawing one:
+    /// the scripts' next frame then has it, and answers it in the next picture.
+    /// The pointer meets what that last picture showed.
+    pub fn read_player_viewport(&mut self, ui: &mut egui::Ui) {
+        let rect = ui.available_rect_before_wrap();
+        self.viewport_rect = rect;
+        let ctx = ui.ctx().clone();
+        let resp = ui.allocate_rect(rect, egui::Sense::click_and_drag());
+        let delta = ctx.input(|i| i.pointer.delta());
+        self.update_game_mouse(&ctx, &resp, delta, &wheel_events(&ctx));
+        self.aim_view_gui(&ctx, rect);
+        let gui_rect = match (self.device.as_ref().map(|v| v.safe_rect_dev()), self.gui.device) {
+            (Some(safe), _) => safe,
+            (None, Some(_)) => self.native_safe_rect(rect),
+            (None, None) => rect,
+        };
+        let gui_took = self.hear_view_gui(&ctx, rect, gui_rect, &resp);
+        self.hand_over_gui_events();
+        self.game_viewport(ui, rect, &resp, gui_took);
+    }
+
+    /// Takes from `events` what one pass may hear: up to a mouse button or a
+    /// finger going down or up. So each press meets what lies where it was
+    /// made, and several in one long frame all count, for egui's widgets too.
+    pub fn next_press(events: &mut Vec<egui::Event>) -> Vec<egui::Event> {
+        use egui::Event::{PointerButton, PointerGone, Touch};
+        let press = events.iter().position(|event| matches!(event, PointerButton { .. }));
+        let end = press.map_or(events.len(), |at| {
+            // (a finger's own report follows the button it stands for)
+            at + 1 + events[at + 1..].iter().take_while(|event| matches!(event, PointerGone | Touch { .. })).count()
+        });
+        events.drain(..end).collect()
+    }
+
+    /// Whether `read_player_viewport` can hear the player now. While a TextBox
+    /// has the keys, or the view is not the game's, the drawn frame does.
+    pub fn reads_ahead(&self) -> bool {
+        self.play_game_input()
+            && self.gui.focus.is_none()
+            && !roblox_editor_core::profiler::pixel_inspect::armed()
+            && !roblox_editor_engine::mouse_lock::virtual_mouse_active()
     }
 
     pub(crate) fn draw_player_viewport(&mut self, ui: &mut egui::Ui, started: roblox_editor_core::time::Instant, orbit: bool) {
@@ -6788,7 +6961,7 @@ impl Game {
             if swapped_fx {
                 self.swap_client_window_scene(idx);
             }
-            let Game { renderer, render_state, play, cam, forcefield_clock, .. } = self;
+            let Game { renderer, render_state, play, forcefield_clock, .. } = self;
             if let (Some(r), Some(rs)) = (renderer.as_mut(), render_state.as_ref()) {
                 let empty_batches = Vec::new();
                 let world_batches = match play.as_mut().and_then(|s| s.client_windows.get_mut(idx)) {
@@ -6800,9 +6973,6 @@ impl Game {
                     r.draw_forcefields(
                         rs,
                         &ff,
-                        cam.pos,
-                        cam.right(),
-                        cam.up(),
                         mech::NEAR,
                         *forcefield_clock,
                     );
@@ -7092,21 +7262,31 @@ mod sky_turn_tests {
             .collect()
     }
 
+    #[test]
+    fn a_sky_is_asked_for_again_with_the_last_of_its_late_files() {
+        let faces: Vec<String> = [1, 2, 3, 4, 5, 6].map(|n| format!("rbxassetid://{n}")).into();
+        assert!(!sky_completed_by(&faces, &[5], |id| id <= 5), "the sixth is still missing");
+        assert!(sky_completed_by(&faces, &[6], |_| true));
+        assert!(!sky_completed_by(&faces, &[7], |_| true), "not a file of this sky");
+        assert!(!sky_completed_by(&faces, &[], |_| false), "refused files bring nothing to ask for");
+        assert!(!sky_completed_by(&["rbxasset://sky/up.jpg".to_owned()], &[6], |_| true));
+    }
+
     /// A sky re-turned from the kept faces is the sky prepared from the
     /// files at that orientation (the kept faces stay unturned).
     #[test]
     fn re_turning_the_kept_faces_matches_a_fresh_sky() {
         let bytes = faces();
-        let (base, at, first) = prepare_sky(&bytes, Vec3::new(0.0, 10.0, 0.0)).unwrap();
+        let (base, at, first) = prepare_sky(&bytes, Vec3::new(0.0, 10.0, 0.0), max_sky()).unwrap();
         assert_eq!(at, Vec3::new(0.0, 10.0, 0.0));
         let to = Vec3::new(0.0, 37.5, 5.0);
-        let (_, _, fresh) = prepare_sky(&bytes, to).unwrap();
+        let (_, _, fresh) = prepare_sky(&bytes, to, max_sky()).unwrap();
         let again = turn_sky(&base, to);
         assert_eq!(again.0, fresh.0);
         assert!(again.1 == fresh.1, "re-turned cube differs from a fresh one");
         assert_eq!(again.2, fresh.2);
         assert!(first.1 != again.1, "the orientation changed nothing");
-        assert_eq!(*base, sky_faces_of(&bytes).unwrap());
+        assert_eq!(*base, sky_faces_of(&bytes, max_sky()).unwrap());
     }
 
     /// One turn at a time, none while the orientation is the drawn one, and

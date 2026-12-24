@@ -7,6 +7,8 @@
 pub mod env_probe_gpu;
 #[path = "sky_env_filter.rs"]
 mod sky_env_filter;
+#[path = "sky_env_work.rs"]
+pub(crate) mod sky_env_work;
 #[path = "vf_render.rs"]
 pub mod vf;
 #[path = "static_cells.rs"]
@@ -1885,17 +1887,41 @@ mod cull_tests {
 
     /// One frame from `cam` looking along `dir`, the sun straight overhead.
     fn draw(r: &mut Renderer, rs: &egui_wgpu::RenderState, cam: Vec3, dir: Vec3) -> RenderStats {
+        draw_at(r, rs, cam, dir, None)
+    }
+
+    /// `draw` with sunlight and no fog, so that surfaces are seen.
+    fn draw_lit(r: &mut Renderer, rs: &egui_wgpu::RenderState, cam: Vec3, dir: Vec3) -> RenderStats {
+        draw_as(r, rs, cam, dir, None, |globals| {
+            globals.sun_dir = [0.0, 0.6, 0.8, 1.5];
+            globals.sun_color = [1.0, 1.0, 1.0, 0.0];
+            globals.ambient = [0.2, 0.2, 0.2, 1.0];
+            globals.outdoor = [0.3, 0.3, 0.3, 1.0];
+            globals.params = [0.0, 1.0, 0.0, 0.0];
+            globals.perf = [2.0, 0.0, 0.0, 0.0];
+            globals.fog = [1e5, 2e5, 0.0, 0.0];
+        })
+    }
+
+    fn draw_at(r: &mut Renderer, rs: &egui_wgpu::RenderState, cam: Vec3, dir: Vec3, quality: Option<crate::quality::Profile>) -> RenderStats {
+        draw_as(r, rs, cam, dir, quality, |_| {})
+    }
+
+    fn draw_as(
+        r: &mut Renderer, rs: &egui_wgpu::RenderState, cam: Vec3, dir: Vec3, quality: Option<crate::quality::Profile>, light: impl Fn(&mut Globals),
+    ) -> RenderStats {
         let view = Mat4::look_to_rh(cam, dir, Vec3::Y);
         let view_rel = Mat4::look_to_rh(Vec3::ZERO, dir, Vec3::Y);
         let proj = Mat4::perspective_rh(1.0, 16.0 / 9.0, 0.1, 1000.0);
         let mut globals: Globals = bytemuck::Zeroable::zeroed();
         globals.view_proj = (proj * view_rel).to_cols_array_2d();
         globals.cam_pos = [cam.x, cam.y, cam.z, 0.0];
+        light(&mut globals);
         let cascades = crate::sun_shadow::cascades(cam, dir, [0.5 * 16.0 / 9.0, 0.5], Vec3::Y, 0.2);
         let frame = Frame {
             globals,
             postfx: Default::default(),
-            quality: None,
+            quality,
             cull_view_proj: proj * view,
             fov_y: 1.0,
             lights: &[],
@@ -2391,7 +2417,8 @@ mod cull_tests {
         let mut skin = crate::skin_gpu::SkinGpu::new(device, true);
         let turn = [Xform { pos: Vec3::ZERO, rot: glam::Mat3::from_rotation_y(std::f32::consts::FRAC_PI_2) }];
         let req = crate::skin_gpu::Request { key: "skin test", base: &base, palette: &turn, scale: Vec3::ONE, origin: Vec3::ZERO };
-        skin.queue(device, 0, &vbuf, &req);
+        let src = skin.source(device, req.key, req.base);
+        skin.queue(0, &vbuf, src, &req);
         let size = (verts.len() * std::mem::size_of::<Vertex>()) as u64;
         let read = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("skin test read"),
@@ -2469,8 +2496,392 @@ mod cull_tests {
         let moved = r.reposed_still_casters();
         assert_eq!(moved.len(), 1);
         assert!((moved[0].0 - at).length() < 1.0, "{moved:?}");
+        pose(&mut r, Some(slot), 0.5);
+        assert_eq!(r.reposed.len(), 1, "posed twice between two frames");
         draw(&mut r, &rs, Vec3::ZERO, -Vec3::Z);
         assert!(r.reposed_still_casters().is_empty(), "drawn");
+    }
+
+    /// A body on bones: a trunk, a two-boned arm to each side, the right one
+    /// holding a sword, and a three-boned tail. Its rest box is `extent`.
+    fn boned_body(extent: Vec3) -> (crate::skin::Base, [(usize, Vec3); 9]) {
+        // Each bone's parent and joint; the trunk is its own parent.
+        let bones = [
+            (0, Vec3::ZERO),
+            (0, Vec3::new(-0.6, 1.4, 0.0)),
+            (1, Vec3::new(-1.5, 1.4, 0.0)),
+            (0, Vec3::new(0.6, 1.4, 0.0)),
+            (3, Vec3::new(1.5, 1.4, 0.0)),
+            (4, Vec3::new(2.4, 1.4, 0.0)),
+            (0, Vec3::new(0.0, -0.8, 0.4)),
+            (6, Vec3::new(0.0, -0.8, 1.6)),
+            (7, Vec3::new(0.0, -0.8, 2.8)),
+        ];
+        // From, to, half thickness, and the bones along it.
+        let limbs: [(Vec3, Vec3, f32, &[usize]); 5] = [
+            (Vec3::new(0.0, -2.8, 0.0), Vec3::new(0.0, 2.8, 0.0), 0.55, &[0]),
+            (Vec3::new(-0.6, 1.4, 0.0), Vec3::new(-2.4, 1.4, 0.0), 0.2, &[1, 2]),
+            (Vec3::new(0.6, 1.4, 0.0), Vec3::new(2.4, 1.4, 0.0), 0.2, &[3, 4]),
+            (Vec3::new(2.4, 0.2, 0.0), Vec3::new(2.4, 2.9, 0.0), 0.07, &[5]),
+            (Vec3::new(0.0, -0.8, 0.4), Vec3::new(0.0, -0.8, 3.9), 0.12, &[6, 7, 8]),
+        ];
+        const STEPS: usize = 12;
+        let (mut positions, mut corner_bones, mut corner_weights) = (Vec::new(), Vec::new(), Vec::new());
+        for (from, to, thick, along) in limbs {
+            let axis = (to - from).normalize();
+            let (u, v) = axis.any_orthonormal_pair();
+            let mut corner = |step: usize, side: usize| {
+                let t = step as f32 / STEPS as f32;
+                let (a, b) = [(1.0, 1.0), (-1.0, 1.0), (-1.0, -1.0), (1.0, -1.0)][side % 4];
+                positions.push((from.lerp(to, t) + (u * a + v * b) * thick) / extent);
+                let at = (t * along.len() as f32 - 0.5).clamp(0.0, along.len() as f32 - 1.0);
+                let (low, part) = (at as usize, at.fract());
+                corner_bones.push([along[low] as u16, along[(low + 1).min(along.len() - 1)] as u16, 0, 0]);
+                corner_weights.push([1.0 - part, part, 0.0, 0.0]);
+            };
+            for step in 0..STEPS {
+                for side in 0..4 {
+                    for (up, round) in [(0, 0), (1, 0), (1, 1), (0, 0), (1, 1), (0, 1)] {
+                        corner(step + up, side + round);
+                    }
+                }
+            }
+            for step in [0, STEPS] {
+                for side in [0, 1, 2, 0, 2, 3] {
+                    corner(step, side);
+                }
+            }
+        }
+        let corners = positions.len() as u32;
+        let base = crate::skin::Base {
+            normals: vec![Vec3::Y; positions.len()],
+            uvs: positions.iter().map(|p| p.truncate()).collect(),
+            colors: Vec::new(),
+            extent,
+            center: Vec3::ZERO,
+            skin: roblox_editor_core::mesh::Skin {
+                bones: Vec::new(),
+                corner_bones,
+                corner_weights,
+                corner_vertex: (0..corners).collect(),
+                vertex_bones: Vec::new(),
+                vertex_weights: Vec::new(),
+            },
+            firsts: (0..corners).collect(),
+            corner_unique: (0..corners).collect(),
+            facs: None,
+            whole: true,
+            positions,
+        };
+        (base, bones)
+    }
+
+    /// `boned_body` whose corners say which of them are one vertex of the mesh.
+    fn joined_body(extent: Vec3) -> crate::skin::Base {
+        let mut base = boned_body(extent).0;
+        let mut seen = HashMap::new();
+        base.firsts.clear();
+        base.corner_unique = (0..base.positions.len())
+            .map(|i| {
+                let what = (base.positions[i].to_array().map(f32::to_bits), base.skin.corner_bones[i], base.skin.corner_weights[i].map(f32::to_bits));
+                *seen.entry(what).or_insert_with(|| {
+                    base.firsts.push(i as u32);
+                    base.firsts.len() as u32 - 1
+                })
+            })
+            .collect();
+        base
+    }
+
+    /// A script that paints another corner of a posed body every frame has
+    /// its buffer laid out anew once, not every frame, and the paint is kept.
+    #[test]
+    fn a_painted_body_is_laid_out_anew_once() {
+        let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((mut r, rs, _)) = setup() else {
+            eprintln!("no GPU adapter here: skipped");
+            return;
+        };
+        if !r.can_skin_gpu() {
+            eprintln!("no compute skinning here: skipped");
+            return;
+        }
+        let mut base = joined_body(Vec3::new(6.0, 6.0, 8.0));
+        let palette = [Xform { pos: Vec3::X, rot: glam::Mat3::IDENTITY }; 9];
+        let pose = |r: &mut Renderer, slot: Option<u32>, base: &crate::skin::Base| {
+            let slot = r.skin_mesh(&rs.device, slot, &crate::skin_gpu::Request { key: "painted", base, palette: &palette, scale: Vec3::ONE, origin: Vec3::ZERO });
+            (slot, r.meshes[slot as usize + BUILTIN_MESHES].bind_key)
+        };
+        let (mut slot, mut layout) = pose(&mut r, None, &base);
+        let mut anew = 0;
+        for frame in 0..60 {
+            base.uvs[frame * 7].x += 0.25;
+            let written = r.rewrite_mesh(&rs.queue, slot, &base.positions, &base.normals, &base.uvs, &base.colors, [0.0; 4]);
+            assert_eq!(written, frame > 0, "frame {frame}");
+            let now = pose(&mut r, Some(slot), &base);
+            anew += usize::from(now.1 != layout);
+            (slot, layout) = now;
+        }
+        assert_eq!(anew, 1);
+    }
+
+    /// Corners of a skinned mesh that are alike are posed and held once, and
+    /// no pixel of any pose shows it. A corner that differs only in its UV
+    /// stays a vertex of its own.
+    #[test]
+    fn shared_corners_of_a_skinned_mesh_change_no_pixel() {
+        let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((mut r, rs, block)) = setup() else {
+            eprintln!("no GPU adapter here: skipped");
+            return;
+        };
+        if !r.can_skin_gpu() {
+            eprintln!("no compute skinning here: skipped");
+            return;
+        }
+        let extent = Vec3::new(6.0, 6.0, 8.0);
+        let (apart, bones) = boned_body(extent);
+        let mut joined = joined_body(extent);
+        joined.uvs[7].x += 0.25;
+        let uvs = joined.uvs.clone();
+        let apart = crate::skin::Base { uvs, ..apart };
+        let body = Ref::new();
+        let mut slot = None;
+        let mut moved = 0;
+        let mut last = Vec::new();
+        for step in 0..12 {
+            let palette: Vec<Xform> = (0..bones.len())
+                .map(|b| {
+                    let turn = glam::Mat3::from_rotation_z((step * (b + 1)) as f32 * 0.07) * glam::Mat3::from_rotation_y(step as f32 * 0.4);
+                    Xform { pos: bones[b].1 - turn * bones[b].1, rot: turn }
+                })
+                .collect();
+            let mut picture = |r: &mut Renderer, key: &str, base: &crate::skin::Base| {
+                let at = r.skin_mesh(&rs.device, slot, &crate::skin_gpu::Request { key, base, palette: &palette, scale: Vec3::ONE, origin: Vec3::ZERO });
+                slot = Some(at);
+                r.set_item(body, vec![PartDraw { custom_mesh: Some(at), ..part(block, MeshKind::Block, Vec3::new(0.0, 12.0, -12.0), extent) }]);
+                draw_lit(r, &rs, Vec3::Y * 12.0, -Vec3::Z);
+                let m = &r.meshes[at as usize + BUILTIN_MESHES];
+                (r.read_frame(&rs).expect("read_frame").2, m.vbuf.size() as usize / std::mem::size_of::<Vertex>(), m.corners())
+            };
+            let (whole, all, corners) = picture(&mut r, "apart", &apart);
+            let (shared, few, same) = picture(&mut r, "joined", &joined);
+            assert_eq!((all, corners), (apart.positions.len(), same));
+            assert!(few * 4 <= all * 3 && few > joined.firsts.len(), "{few} of {all} vertices");
+            assert_eq!(whole.chunks_exact(4).zip(shared.chunks_exact(4)).filter(|(a, b)| a != b).count(), 0, "step {step}");
+            moved += usize::from(whole != last);
+            last = whole;
+        }
+        assert_eq!(moved, 12, "the poses are seen");
+    }
+
+    /// A Highlight's outline around a body on bones is never cut off by the
+    /// box it is drawn in: in wide moves, half outside the picture, behind a
+    /// wall and at low and high quality the picture is byte for byte the one
+    /// with every body given the whole picture.
+    #[test]
+    fn a_boned_bodys_outline_is_never_cut_off() {
+        let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((mut r, rs, block)) = setup() else {
+            eprintln!("no GPU adapter here: skipped");
+            return;
+        };
+        if !r.can_skin_gpu() {
+            eprintln!("no compute skinning here: skipped");
+            return;
+        }
+        let extent = Vec3::new(6.0, 6.0, 8.0);
+        let (base, bones) = boned_body(extent);
+        let mut seed = 7u32;
+        let mut random = move |reach: f32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            ((seed >> 8) as f32 / (1u32 << 24) as f32 * 2.0 - 1.0) * reach
+        };
+        let bodies = [Vec3::new(-2.5, 3.0, 0.0), Vec3::new(2.5, 3.0, -3.0), Vec3::new(0.0, 3.0, 4.0)];
+        let refs = [Ref::new(), Ref::new(), Ref::new()];
+        let mut slots = [None; 3];
+        r.set_item(Ref::new(), vec![part(block, MeshKind::Block, Vec3::new(2.0, 2.0, 1.0), Vec3::new(2.0, 4.0, 0.5))]);
+        let (mut outlined, mut cut_seen) = (0, 0);
+        for shot in 0..48 {
+            for (k, at) in bodies.iter().enumerate() {
+                let mut palette: Vec<Xform> = Vec::new();
+                for (b, (parent, joint)) in bones.iter().enumerate() {
+                    let turn = glam::Mat3::from_euler(glam::EulerRot::XYZ, random(1.6), random(1.6), random(1.6));
+                    // (a jump lifts the trunk well out of the rest box)
+                    let own = Xform { pos: *joint - turn * *joint, rot: turn };
+                    palette.push(if b == 0 {
+                        Xform { pos: Vec3::new(random(2.0), 3.0 + random(3.0), random(2.0)), rot: turn }
+                    } else {
+                        let p = palette[*parent];
+                        Xform { pos: p.pos + p.rot * own.pos, rot: p.rot * own.rot }
+                    });
+                }
+                let req = crate::skin_gpu::Request { key: "boned body", base: &base, palette: &palette, scale: Vec3::ONE, origin: Vec3::ZERO };
+                let slot = r.skin_mesh(&rs.device, slots[k], &req);
+                slots[k] = Some(slot);
+                let turned = Xform { pos: *at, rot: glam::Mat3::from_rotation_y(random(3.0)) };
+                r.set_item(refs[k], vec![PartDraw { custom_mesh: Some(slot), xf: turned, ..part(block, MeshKind::Block, *at, extent) }]);
+            }
+            let cam = Vec3::new(random(12.0), 5.0 + random(4.0), 9.0 + random(7.0));
+            let aim = Vec3::new(random(9.0), 5.0 + random(6.0), 0.0);
+            let dir = (aim - cam).normalize();
+            let list: Vec<crate::highlight::HighlightDraw> = (0..3)
+                .map(|k| crate::highlight::HighlightDraw {
+                    items: vec![refs[k]],
+                    fill: [1.0, 0.2 * k as f32, 0.0, 0.5],
+                    outline: [1.0; 4],
+                    on_top: (k + shot) % 2 == 0,
+                    outline_px: 0.0,
+                    include_invisible: false,
+                })
+                .collect();
+            let level = if shot % 4 < 2 { 3 } else { 21 };
+            let mut picture = |r: &mut Renderer, list: &[crate::highlight::HighlightDraw]| {
+                draw_at(r, &rs, cam, dir, Some(crate::quality::Profile::at(level)));
+                r.draw_highlights(&rs, list);
+                r.read_frame(&rs).expect("read_frame").2
+            };
+            let differ = |a: &[u8], b: &[u8]| a.chunks_exact(4).zip(b.chunks_exact(4)).filter(|(a, b)| a != b).count();
+            let plain = picture(&mut r, &[]);
+            assert_eq!(differ(&plain, &picture(&mut r, &[])), 0, "shot {shot}: two pictures of one moment differ");
+            let tight = picture(&mut r, &list);
+            r.skin.resize_boxes(Some(50.0));
+            let whole = picture(&mut r, &list);
+            assert_eq!(differ(&tight, &whole), 0, "shot {shot} at level {level}: the box cuts the outline");
+            outlined += usize::from(differ(&plain, &whole) > 500);
+        }
+        // (the comparison does see a cut: boxes far too small)
+        for shot in 0..4 {
+            let list = [crate::highlight::HighlightDraw { items: refs.to_vec(), fill: [1.0; 4], outline: [1.0; 4], on_top: true, outline_px: 0.0, include_invisible: false }];
+            let cam = Vec3::new(shot as f32 * 4.0 - 6.0, 6.0, 22.0);
+            let mut picture = |r: &mut Renderer| {
+                draw_at(r, &rs, cam, (Vec3::Y * 5.0 - cam).normalize(), None);
+                r.draw_highlights(&rs, &list);
+                r.read_frame(&rs).expect("read_frame").2
+            };
+            r.skin.resize_boxes(Some(50.0));
+            let whole = picture(&mut r);
+            r.skin.resize_boxes(Some(0.1));
+            cut_seen += usize::from(picture(&mut r) != whole);
+        }
+        assert!(outlined >= 24, "only {outlined} shots show a highlighted body");
+        assert_eq!(cut_seen, 4);
+    }
+
+    /// A leap that carries a body three of its sizes away from its part: the
+    /// body, its Highlight and its shadow stay, while the part stands still
+    /// and while it moves, posed on the GPU and on the CPU (the website).
+    #[test]
+    fn a_body_far_from_its_part_stays_visible() {
+        let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((mut r, rs, block)) = setup() else {
+            eprintln!("no GPU adapter here: skipped");
+            return;
+        };
+        let extent = Vec3::new(6.0, 6.0, 8.0);
+        let (base, bones) = boned_body(extent);
+        let base = std::sync::Arc::new(base);
+        let leap = Vec3::new(extent.length() * 3.0, 0.0, 0.0);
+        let palette = |by: Vec3| vec![Xform { pos: by, rot: glam::Mat3::IDENTITY }; bones.len()];
+        let (part_at, cam) = (Vec3::new(0.0, 12.0, 0.0), Vec3::new(leap.x, 12.0, 18.0));
+        // (past the body, to the ground where only its shadow falls)
+        let down = Vec3::new(0.0, -1.0, -1.0).normalize();
+        for on_gpu in [true, false] {
+            if on_gpu && !r.can_skin_gpu() {
+                continue;
+            }
+            for moves in [false, true] {
+                let what = format!("on the GPU: {on_gpu}, its part moves: {moves}");
+                let mut slot = None;
+                let mut pose = |r: &mut Renderer, by: Vec3| {
+                    let at = if on_gpu {
+                        r.skin_mesh(&rs.device, slot, &crate::skin_gpu::Request { key: "leaping body", base: &base, palette: &palette(by), scale: Vec3::ONE, origin: Vec3::ZERO })
+                    } else {
+                        r.pose_mesh(&rs.device, &rs.queue, slot, &base, &palette(by), Vec3::ONE, Vec3::ZERO, true)
+                    };
+                    slot = Some(at);
+                    at
+                };
+                let body = Ref::new();
+                let put = |r: &mut Renderer, mesh: u32, at: Vec3| r.set_item(body, vec![PartDraw { custom_mesh: Some(mesh), ..part(block, MeshKind::Block, at, extent) }]);
+                let list = [crate::highlight::HighlightDraw { items: vec![body], fill: [1.0, 0.0, 0.0, 0.5], outline: [1.0; 4], on_top: true, outline_px: 0.0, include_invisible: false }];
+                let picture = |r: &mut Renderer, dir: Vec3, list: &[crate::highlight::HighlightDraw]| {
+                    draw(r, &rs, cam, dir);
+                    r.draw_highlights(&rs, list);
+                    r.read_frame(&rs).expect("read_frame").2
+                };
+                let mesh = pose(&mut r, Vec3::ZERO);
+                put(&mut r, mesh, part_at);
+                draw(&mut r, &rs, cam, -Vec3::Z);
+                let t0 = std::time::Instant::now();
+                while !moves && !r.statics_settled() {
+                    assert!(t0.elapsed().as_secs() < 20, "cells never settled");
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    draw(&mut r, &rs, cam, -Vec3::Z);
+                }
+                assert_eq!(matches!(r.items[&body].state, ItemState::Static(_)), !moves, "{what}");
+                let (away, away_down) = (r.stats.draw_calls, draw(&mut r, &rs, cam, down).shadow_casters);
+                let empty = picture(&mut r, -Vec3::Z, &list);
+                assert_eq!(pose(&mut r, leap), mesh);
+                if moves {
+                    put(&mut r, mesh, part_at + Vec3::Y * 0.5);
+                }
+                let there = draw(&mut r, &rs, cam, -Vec3::Z);
+                assert!(there.draw_calls > away, "{what}: the body is gone ({} draws, {away} without it)", there.draw_calls);
+                let outlined = picture(&mut r, -Vec3::Z, &list);
+                let changed = outlined.chunks_exact(4).zip(empty.chunks_exact(4)).filter(|(a, b)| a != b).count();
+                assert!(changed > 500, "{what}: its Highlight is gone ({changed} pixels)");
+                let casters = draw(&mut r, &rs, cam, down).shadow_casters;
+                assert!(casters > away_down, "{what}: its shadow is gone ({casters} casters, {away_down} without it)");
+                r.remove_item(body);
+                draw(&mut r, &rs, cam, -Vec3::Z);
+            }
+        }
+    }
+
+    /// A still body leaps in the very frame in which another that had left
+    /// its part goes away: it leaves the still batches all the same.
+    #[test]
+    fn a_leap_is_seen_while_another_body_goes_away() {
+        let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((mut r, rs, block)) = setup() else {
+            eprintln!("no GPU adapter here: skipped");
+            return;
+        };
+        let extent = Vec3::new(6.0, 6.0, 8.0);
+        let (base, bones) = boned_body(extent);
+        let base = std::sync::Arc::new(base);
+        let pose = |r: &mut Renderer, slot: Option<u32>, by: f32| {
+            let palette = vec![Xform { pos: Vec3::X * by, rot: glam::Mat3::IDENTITY }; bones.len()];
+            r.pose_mesh(&rs.device, &rs.queue, slot, &base, &palette, Vec3::ONE, Vec3::ZERO, true)
+        };
+        let bodies = [Ref::new(), Ref::new()];
+        let slots = [0, 1].map(|k| {
+            let slot = pose(&mut r, None, 0.0);
+            r.set_item(bodies[k], vec![PartDraw { custom_mesh: Some(slot), ..part(block, MeshKind::Block, Vec3::new(0.0, 0.0, -20.0 - 20.0 * k as f32), extent) }]);
+            slot
+        });
+        let settle = |r: &mut Renderer| {
+            draw(r, &rs, Vec3::ZERO, -Vec3::Z);
+            let t0 = std::time::Instant::now();
+            while !r.statics_settled() {
+                assert!(t0.elapsed().as_secs() < 20, "cells never settled");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                draw(r, &rs, Vec3::ZERO, -Vec3::Z);
+            }
+        };
+        settle(&mut r);
+        let still = |r: &Renderer, k: usize| matches!(r.items[&bodies[k]].state, ItemState::Static(_));
+        assert!(still(&r, 0) && still(&r, 1));
+        pose(&mut r, Some(slots[0]), 30.0);
+        draw(&mut r, &rs, Vec3::ZERO, -Vec3::Z);
+        assert!(!still(&r, 0) && still(&r, 1));
+        draw(&mut r, &rs, Vec3::ZERO, -Vec3::Z);
+        r.remove_item(bodies[0]);
+        r.free_skin_slot(slots[0]);
+        pose(&mut r, Some(slots[1]), 30.0);
+        draw(&mut r, &rs, Vec3::ZERO, -Vec3::Z);
+        assert!(!still(&r, 1), "the leaping body is still culled by its part");
     }
 
     /// A shot's statistics count the still parts drawn into the sun's
@@ -2733,6 +3144,61 @@ fn radius_of(p: &PartDraw) -> f32 {
     p.size.length() * 0.5
 }
 
+/// Where the corners of a skinned mesh may be while its pose has no box (one
+/// that is not finite): anywhere, so the body is drawn and casts its shadow.
+const ANYWHERE: (Vec3, Vec3) = (Vec3::splat(-1e5), Vec3::splat(1e5));
+
+/// The box (unit box) that holds the corners a mesh slot is drawn with, in
+/// its pose if it has one. None: not known.
+fn corners_box(meshes: &[Mesh], skin: &crate::skin_gpu::SkinGpu, slot: usize) -> Option<(Vec3, Vec3)> {
+    let m = meshes.get(slot)?;
+    if m.storage {
+        return Some(skin.posed_box(slot.checked_sub(BUILTIN_MESHES)? as u32).unwrap_or(ANYWHERE));
+    }
+    m.screen_bounds()
+}
+
+/// The world sphere that a part is seen and casts its shadow within: its
+/// box's, or its pose's where bones or a script moved corners out of that.
+fn seen_sphere(meshes: &[Mesh], skin: &crate::skin_gpu::SkinGpu, d: &PartDraw) -> (Vec3, f32) {
+    let rest = (d.xf.pos, radius_of(d));
+    if d.custom_mesh.is_none() {
+        return rest;
+    }
+    match corners_box(meshes, skin, mesh_slot(d)) {
+        Some(posed) if leaves_box(posed) => {
+            let (lo, hi) = (posed.0 * d.size, posed.1 * d.size);
+            (d.xf.pos + d.xf.rot * ((lo + hi) * 0.5), (hi - lo).length() * 0.5)
+        }
+        _ => rest,
+    }
+}
+
+/// The sphere that everything an item shows is seen within; its radius is
+/// below 0 when it shows nothing.
+fn item_sphere(meshes: &[Mesh], skin: &crate::skin_gpu::SkinGpu, draws: &[PartDraw]) -> (Vec3, f32) {
+    let (mut centre, mut radius) = (Vec3::ZERO, -1.0f32);
+    for d in draws.iter().filter(|d| shows(d)) {
+        let (c, r) = seen_sphere(meshes, skin, d);
+        if radius < 0.0 {
+            (centre, radius) = (c, r);
+        } else {
+            radius = radius.max((c - centre).length() + r);
+        }
+    }
+    (centre, radius)
+}
+
+/// Whether corners within `lo` to `hi` are outside the box a part's size says.
+fn leaves_box((lo, hi): (Vec3, Vec3)) -> bool {
+    lo.min_element() < -0.505 || hi.max_element() > 0.505
+}
+
+/// The radius around `d`'s own place that holds `sphere`.
+fn radius_about(d: &PartDraw, sphere: (Vec3, f32)) -> f32 {
+    radius_of(d).max((sphere.0 - d.xf.pos).length() + sphere.1)
+}
+
 /// The camera is inside the part's box.
 fn camera_inside(p: &PartDraw, cam: Vec3) -> bool {
     let local = p.xf.rot.transpose() * (cam - p.xf.pos);
@@ -2846,11 +3312,15 @@ fn raw_sphere(raw: &InstanceRaw, radius: f32) -> (Vec3, f32) {
     (Vec3::new(raw.r0[3], raw.r1[3], raw.r2[3]), radius.max(Vec3::from_slice(&raw.size[..3]).length() * 0.5))
 }
 
-/// The world sphere around an instance's origin that holds its mesh's
-/// corners, which stay within `half` of the origin in the unit box.
-fn corner_sphere(raw: &InstanceRaw, half: Vec3) -> (Vec3, f32) {
-    let origin = Vec3::new(raw.r0[3], raw.r1[3], raw.r2[3]);
-    (origin, (Vec3::from_slice(&raw.size[..3]) * half).length())
+/// The world sphere that holds an instance's corners, which stay within
+/// `lo` to `hi` in the unit box.
+fn corner_sphere(raw: &InstanceRaw, (lo, hi): (Vec3, Vec3)) -> (Vec3, f32) {
+    let size = Vec3::from_slice(&raw.size[..3]);
+    let (mid, half) = ((lo + hi) * 0.5 * size, (hi - lo) * 0.5 * size);
+    // (r0 to r2 hold the axes, each with one coordinate of the place)
+    let axis = |row: [f32; 4]| Vec3::from_slice(&row[..3]);
+    let place = Vec3::new(raw.r0[3], raw.r1[3], raw.r2[3]);
+    (place + axis(raw.r0) * mid.x + axis(raw.r1) * mid.y + axis(raw.r2) * mid.z, half.length())
 }
 
 /// A hasher for Refs (random 128-bit ids, so a multiply-xor mix spreads
@@ -3018,6 +3488,16 @@ pub fn frustum(m: Mat4) -> [glam::Vec4; 5] {
     let (r0, r1, r2, r3) = (m.row(0), m.row(1), m.row(2), m.row(3));
     let n = |p: glam::Vec4| p / p.truncate().length().max(1e-6);
     [n(r3 + r0), n(r3 - r0), n(r3 + r1), n(r3 - r1), n(r2)]
+}
+
+/// The world directions right and up on the screen of a view projection.
+fn screen_axes(view_proj: Mat4) -> [Vec3; 2] {
+    // (an off-centre view mixes some of the direction it looks in into both)
+    let ahead = view_proj.row(3).truncate().normalize_or_zero();
+    [view_proj.row(0), view_proj.row(1)].map(|row| {
+        let axis = row.truncate();
+        (axis - ahead * axis.dot(ahead)).normalize_or_zero()
+    })
 }
 
 /// Frustum planes from a camera-relative view-projection matrix (supports both
@@ -3684,6 +4164,8 @@ pub(crate) struct Mesh {
     remap: Option<std::sync::Arc<[u32]>>,
     /// How poses go into this mesh where the GPU can't skin (skin_cpu.rs).
     pose_plan: Option<std::sync::Arc<crate::skin_cpu::PosePlan>>,
+    /// The number of the pose its corners are in (`Renderer::note_pose`).
+    pose: u64,
     /// The vertices' box in the unit box (loaded meshes): terrain water is
     /// split into pieces sharing one box, each culled by its own.
     bounds: Option<(Vec3, Vec3)>,
@@ -3983,7 +4465,7 @@ impl Mesh {
                     high_quality_lods: 1,
                     fidelity: MeshFidelity::Precise,
                     ibuf: index.as_ref().map(|_| slab.ibuf.clone()),
-                    remap: index.map(std::sync::Arc::from), pose_plan: None,
+                    remap: index.map(std::sync::Arc::from), pose_plan: None, pose: 0,
                     bounds,
                     cull,
                     storage: false,
@@ -4009,7 +4491,7 @@ impl Mesh {
             contents: bytemuck::cast_slice(vdata),
             usage,
         });
-        Mesh { vbuf, base_vertex: 0, first_index: 0, bind_key: fresh_bind_key(), _pool_range: None, count, lod_offsets: None, high_quality_lods: 1, fidelity: MeshFidelity::Precise, ibuf, remap, pose_plan: None, bounds, cull, storage: false, occluder: None }
+        Mesh { vbuf, base_vertex: 0, first_index: 0, bind_key: fresh_bind_key(), _pool_range: None, count, lod_offsets: None, high_quality_lods: 1, fidelity: MeshFidelity::Precise, ibuf, remap, pose_plan: None, pose: 0, bounds, cull, storage: false, occluder: None }
     }
 
     /// `corners` (one vertex per corner, as uploaded) as this mesh's
@@ -4142,7 +4624,9 @@ struct Target {
     hdr_view: wgpu::TextureView,
     /// The opaque scene's colour, copied for the water / glass split pass.
     scene_copy: wgpu::Texture,
-    water_bg: wgpu::BindGroup,
+    /// With the count of the normals it holds (`WaterNormals::made`); from the first
+    /// frame with water.
+    water_bg: Option<(u32, wgpu::BindGroup)>,
     water_depth: wgpu::TextureView,
     // OpenGL cannot sample a depth texture attached to the current pass.
     gl_layer_depth: std::sync::OnceLock<wgpu::TextureView>,
@@ -4206,7 +4690,11 @@ struct ViewportPipelines {
     /// opaque_plain further specialised to a frame's globals (shader.wgsl
     /// SPEC_GLOBALS, render.rs spec_mask), made on a worker the first time a
     /// mask is seen (None while it compiles: opaque_plain draws meanwhile).
+    #[cfg(not(target_arch = "wasm32"))]
     plain_spec: std::sync::Arc<std::sync::Mutex<HashMap<u32, Option<[wgpu::RenderPipeline; 2]>>>>,
+    /// The same in a browser (`browser_spec`), by mask, textured and two-sided.
+    #[cfg(target_arch = "wasm32")]
+    plain_spec: std::cell::RefCell<HashMap<(u32, bool, bool), (wgpu::RenderPipeline, crate::ahead::Ticket)>>,
     plain_src: (std::sync::Arc<String>, wgpu::PipelineLayout, wgpu::MultisampleState),
     transparent_culled: std::sync::OnceLock<wgpu::RenderPipeline>,
     glass: std::sync::OnceLock<wgpu::RenderPipeline>,
@@ -4314,7 +4802,7 @@ impl ViewportPipelines {
         full_mat: bool,
         probe_bgl: Option<&wgpu::BindGroupLayout>,
     ) -> Self {
-        crate::with_shader_stack(|| {
+        crate::with_shader_stack(|| crate::ahead::make(|| {
             Self::new_inner(
                 device,
                 queue,
@@ -4330,7 +4818,7 @@ impl ViewportPipelines {
                 full_mat,
                 probe_bgl,
             )
-        })
+        }))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4461,7 +4949,6 @@ impl ViewportPipelines {
 
         let water = crate::water::WaterPass::new(
             device,
-            queue,
             bgl,
             tex_layout,
             probe_bgl,
@@ -4895,27 +5382,27 @@ impl ViewportPipelines {
     }
 
     fn opaque(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
-        self.opaque.get_or_init(|| {
+        self.opaque.get_or_init(|| crate::ahead::soft(|| {
             let buffers = part_vertex_buffers();
             self.make(device, "parts", "vs_part", "fs_part_enc", &buffers, wgpu::PrimitiveTopology::TriangleList, Some(wgpu::Face::Back), true, wgpu::CompareFunction::Greater, None)
-        })
+        }))
     }
 
     fn opaque_two_sided(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
-        self.opaque_two_sided.get_or_init(|| {
+        self.opaque_two_sided.get_or_init(|| crate::ahead::soft(|| {
             let buffers = part_vertex_buffers();
             self.make(device, "parts-two-sided", "vs_part", "fs_part_enc", &buffers, wgpu::PrimitiveTopology::TriangleList, None, true, wgpu::CompareFunction::Greater, None)
-        })
+        }))
     }
 
     fn opaque_low(&self, device: &wgpu::Device, shadowed: usize, two_sided: usize) -> Option<&wgpu::RenderPipeline> {
         let slots = self.opaque_low.as_ref()?;
-        Some(slots[shadowed][two_sided].get_or_init(|| {
+        Some(slots[shadowed][two_sided].get_or_init(|| crate::ahead::soft(|| {
             let entry = if shadowed == 0 { "fs_part_opaque_low" } else { "fs_part_opaque_shadowed" };
             let cull = if two_sided == 0 { Some(wgpu::Face::Back) } else { None };
             let buffers = part_vertex_buffers();
             self.make(device, entry, "vs_part_opaque_low", entry, &buffers, wgpu::PrimitiveTopology::TriangleList, cull, true, wgpu::CompareFunction::Greater, None)
-        }))
+        })))
     }
 
     // Depth prepass: a small share farther than the surface (reversed Z), so
@@ -4924,7 +5411,7 @@ impl ViewportPipelines {
     // what a pipeline's constant bias does to a large triangle differs between
     // GPUs, and some left black bands on the ground.
     fn depth_prepass(&self, device: &wgpu::Device, two_sided: usize) -> &wgpu::RenderPipeline {
-        self.depth_prepass[two_sided].get_or_init(|| {
+        self.depth_prepass[two_sided].get_or_init(|| crate::ahead::soft(|| {
             let cull = if two_sided == 0 { Some(wgpu::Face::Back) } else { None };
             let buffers = part_vertex_buffers();
             self.make_c(
@@ -4932,123 +5419,123 @@ impl ViewportPipelines {
                 wgpu::PrimitiveTopology::TriangleList, cull, true, wgpu::CompareFunction::Greater, None, &[],
                 Default::default(),
             )
-        })
+        }))
     }
 
     /// The glass parts' own depth, for the passes that read it.
     fn glass_surface(&self, device: &wgpu::Device, two_sided: usize) -> &wgpu::RenderPipeline {
-        self.glass_surface[two_sided].get_or_init(|| {
+        self.glass_surface[two_sided].get_or_init(|| crate::ahead::soft(|| {
             let cull = if two_sided == 0 { Some(wgpu::Face::Back) } else { None };
             self.make(device, "glass surface depth", "vs_part", "fs_depth_prepass", &part_vertex_buffers(),
                 wgpu::PrimitiveTopology::TriangleList, cull, true, wgpu::CompareFunction::Greater, None)
-        })
+        }))
     }
 
     fn transparent(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
-        self.transparent.get_or_init(|| {
+        self.transparent.get_or_init(|| crate::ahead::soft(|| {
             let buffers = part_vertex_buffers();
             self.make(device, "parts-transparent", "vs_part", "fs_part_enc", &buffers, wgpu::PrimitiveTopology::TriangleList, None, false, wgpu::CompareFunction::GreaterEqual, Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING))
-        })
+        }))
     }
 
     // See-through built-in shapes show their front faces only, as in
     // Studio (round 19: from inside a translucent part it draws nothing).
     fn transparent_culled(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
-        self.transparent_culled.get_or_init(|| {
+        self.transparent_culled.get_or_init(|| crate::ahead::soft(|| {
             let buffers = part_vertex_buffers();
             self.make(device, "parts-transparent-culled", "vs_part", "fs_part_enc", &buffers, wgpu::PrimitiveTopology::TriangleList, Some(wgpu::Face::Back), false, wgpu::CompareFunction::GreaterEqual, Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING))
-        })
+        }))
     }
 
     // GlassTransparentFS already composites the opaque scene. Replace RGB
     // and preserve its energy-derived alpha; ordinary transparents remain
     // premultiplied One / OneMinusSrcAlpha.
     fn glass(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
-        self.glass.get_or_init(|| {
+        self.glass.get_or_init(|| crate::ahead::soft(|| {
             let buffers = part_vertex_buffers();
             self.make(device, "glass-composite", "vs_part", "fs_part_enc", &buffers, wgpu::PrimitiveTopology::TriangleList, None, false, wgpu::CompareFunction::Greater, None)
-        })
+        }))
     }
 
     fn glass_culled(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
-        self.glass_culled.get_or_init(|| {
+        self.glass_culled.get_or_init(|| crate::ahead::soft(|| {
             let buffers = part_vertex_buffers();
             self.make(device, "glass-composite-culled", "vs_part", "fs_part_enc", &buffers, wgpu::PrimitiveTopology::TriangleList, Some(wgpu::Face::Back), false, wgpu::CompareFunction::Greater, None)
-        })
+        }))
     }
 
     // All refractors sample the opaque scene. Their colour replacements
     // compete per sample rather than by the distance to each object's centre.
     fn layered_glass(&self, device: &wgpu::Device, cull: bool) -> &wgpu::RenderPipeline {
-        self.layered_glass[usize::from(cull)].get_or_init(|| {
+        self.layered_glass[usize::from(cull)].get_or_init(|| crate::ahead::soft(|| {
             self.make(device, "layered glass", "vs_part", "fs_part_enc", &part_vertex_buffers(),
                 wgpu::PrimitiveTopology::TriangleList, cull.then_some(wgpu::Face::Back), true,
                 wgpu::CompareFunction::Greater, None)
-        })
+        }))
     }
 
     fn glass_resolve(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
-        self.glass_resolve.get_or_init(|| self.build_ssao_pipe(device, "glass depth", "fs_glass_depth", self.depth_format, None))
+        self.glass_resolve.get_or_init(|| crate::ahead::soft(|| self.build_ssao_pipe(device, "glass depth", "fs_glass_depth", self.depth_format, None)))
     }
 
     fn decal_depth(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
-        self.decal_depth.get_or_init(|| {
+        self.decal_depth.get_or_init(|| crate::ahead::soft(|| {
             let buffers = part_vertex_buffers();
             self.make(device, "decal opaque texel depth", "vs_part", "fs_decal_depth", &buffers, wgpu::PrimitiveTopology::TriangleList, None, true, wgpu::CompareFunction::Greater, None)
-        })
+        }))
     }
 
     fn decal_depth_culled(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
-        self.decal_depth_culled.get_or_init(|| {
+        self.decal_depth_culled.get_or_init(|| crate::ahead::soft(|| {
             let buffers = part_vertex_buffers();
             self.make(device, "decal opaque texel depth culled", "vs_part", "fs_decal_depth", &buffers, wgpu::PrimitiveTopology::TriangleList, Some(wgpu::Face::Back), true, wgpu::CompareFunction::Greater, None)
-        })
+        }))
     }
 
     fn decal_depth_biased(&self, device: &wgpu::Device, cull_back: usize) -> &wgpu::RenderPipeline {
-        self.decal_depth_biased[cull_back].get_or_init(|| {
+        self.decal_depth_biased[cull_back].get_or_init(|| crate::ahead::soft(|| {
             let cull = if cull_back == 0 { None } else { Some(wgpu::Face::Back) };
             let buffers = part_vertex_buffers();
             self.make_c(device, "decal opaque texel depth (biased)", "vs_part", "fs_decal_depth", &buffers, wgpu::PrimitiveTopology::TriangleList, cull, true, wgpu::CompareFunction::Greater, None, &[], self.decal_bias())
-        })
+        }))
     }
 
     fn decal_color(&self, device: &wgpu::Device, cull_back: usize) -> &wgpu::RenderPipeline {
-        self.decal_color[cull_back].get_or_init(|| {
+        self.decal_color[cull_back].get_or_init(|| crate::ahead::soft(|| {
             let cull = if cull_back == 0 { None } else { Some(wgpu::Face::Back) };
             let buffers = part_vertex_buffers();
             self.make_c(device, "decal colour", "vs_part", "fs_part_enc", &buffers, wgpu::PrimitiveTopology::TriangleList, cull, false, wgpu::CompareFunction::GreaterEqual, Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), &[], self.decal_bias())
-        })
+        }))
     }
 
     fn decal_low(&self, device: &wgpu::Device, shadowed: usize) -> Option<&wgpu::RenderPipeline> {
         let slots = self.decal_low.as_ref()?;
-        Some(slots[shadowed].get_or_init(|| {
+        Some(slots[shadowed].get_or_init(|| crate::ahead::soft(|| {
             let fs = if shadowed == 0 { "fs_decal_low_enc" } else { "fs_decal_low_shadowed_enc" };
             let buffers = part_vertex_buffers();
             self.make_c(device, fs, "vs_decal_low", fs, &buffers, wgpu::PrimitiveTopology::TriangleList, None, false, wgpu::CompareFunction::GreaterEqual, Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), &[], self.decal_bias())
-        }))
+        })))
     }
 
     fn water_pipeline(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
         let buffers = part_vertex_buffers();
-        crate::with_shader_stack(|| self.water.pipeline(device, &self.shader, &buffers))
+        crate::with_shader_stack(|| crate::ahead::soft(|| self.water.pipeline(device, &self.shader, &buffers)))
     }
 
     fn terrain(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
-        self.terrain.get_or_init(|| self.build_terrain_pipeline(device, "terrain", "fs_terrain_enc", SCENE_FORMAT, &[]))
+        self.terrain.get_or_init(|| crate::ahead::soft(|| self.build_terrain_pipeline(device, "terrain", "fs_terrain_enc", SCENE_FORMAT, &[])))
     }
 
     fn terrain_low(&self, device: &wgpu::Device) -> Option<&wgpu::RenderPipeline> {
-        self.terrain_low.as_ref().map(|slot| slot.get_or_init(|| self.build_terrain_pipeline(device, "terrain-low", "fs_terrain_enc", SCENE_FORMAT, &[("TERRAIN_LOW", 1.0)])))
+        self.terrain_low.as_ref().map(|slot| slot.get_or_init(|| crate::ahead::soft(|| self.build_terrain_pipeline(device, "terrain-low", "fs_terrain_enc", SCENE_FORMAT, &[("TERRAIN_LOW", 1.0)]))))
     }
 
     fn grass(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
-        self.grass.get_or_init(|| self.build_grass_pipeline(device, &[]))
+        self.grass.get_or_init(|| crate::ahead::soft(|| self.build_grass_pipeline(device, &[])))
     }
 
     fn grass_low(&self, device: &wgpu::Device) -> Option<&wgpu::RenderPipeline> {
-        self.grass_low.as_ref().map(|slot| slot.get_or_init(|| self.build_grass_pipeline(device, &[("TERRAIN_LOW", 1.0)])))
+        self.grass_low.as_ref().map(|slot| slot.get_or_init(|| crate::ahead::soft(|| self.build_grass_pipeline(device, &[("TERRAIN_LOW", 1.0)]))))
     }
 
     fn part_wireframe(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
@@ -5112,27 +5599,27 @@ impl ViewportPipelines {
     }
 
     fn ssao_down(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
-        self.ssao_down.get_or_init(|| self.build_ssao_pipe_targets(device, "ssao depth", "fs_ssao_down", &[
+        self.ssao_down.get_or_init(|| crate::ahead::soft(|| self.build_ssao_pipe_targets(device, "ssao depth", "fs_ssao_down", &[
             Some(wgpu::ColorTargetState { format: self.depth_format, blend: None, write_mask: wgpu::ColorWrites::ALL }),
             Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::Rgba8Unorm, blend: None, write_mask: wgpu::ColorWrites::ALL }),
-        ]))
+        ])))
     }
 
     fn ssao_main(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
-        self.ssao_main.get_or_init(|| self.build_ssao_pipe(device, "ssao", "fs_ssao", self.ao_format, None))
+        self.ssao_main.get_or_init(|| crate::ahead::soft(|| self.build_ssao_pipe(device, "ssao", "fs_ssao", self.ao_format, None)))
     }
 
     fn ssao_blur_x(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
-        self.ssao_blur_x.get_or_init(|| self.build_ssao_pipe(device, "ssao blur across", "fs_ssao_blur_x", self.ao_format, None))
+        self.ssao_blur_x.get_or_init(|| crate::ahead::soft(|| self.build_ssao_pipe(device, "ssao blur across", "fs_ssao_blur_x", self.ao_format, None)))
     }
 
     fn ssao_blur_y(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
-        self.ssao_blur_y.get_or_init(|| self.build_ssao_pipe(device, "ssao blur down", "fs_ssao_blur_y", self.ao_format, None))
+        self.ssao_blur_y.get_or_init(|| crate::ahead::soft(|| self.build_ssao_pipe(device, "ssao blur down", "fs_ssao_blur_y", self.ao_format, None)))
     }
 
     // SSAOApply: the sqrt-encoded scene × the occlusion.
     fn ssao_apply(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
-        self.ssao_apply.get_or_init(|| self.build_ssao_pipe(
+        self.ssao_apply.get_or_init(|| crate::ahead::soft(|| self.build_ssao_pipe(
             device,
             "ssao apply",
             "fs_ssao_apply",
@@ -5145,21 +5632,21 @@ impl ViewportPipelines {
                 },
                 alpha: wgpu::BlendComponent::OVER,
             }),
-        ))
+        )))
     }
 
     pub(crate) fn linear_opaque(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
-        self.linear_opaque.get_or_init(|| {
+        self.linear_opaque.get_or_init(|| crate::ahead::make(|| {
             let buffers = part_vertex_buffers();
             self.make_linear(device, "parts-linear", "vs_part", "fs_part", &buffers, wgpu::PrimitiveTopology::TriangleList, Some(wgpu::Face::Back), true, wgpu::CompareFunction::Greater, None, Default::default())
-        })
+        }))
     }
 
     pub(crate) fn linear_opaque_two_sided(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
-        self.linear_opaque_two_sided.get_or_init(|| {
+        self.linear_opaque_two_sided.get_or_init(|| crate::ahead::make(|| {
             let buffers = part_vertex_buffers();
             self.make_linear(device, "parts-linear-two-sided", "vs_part", "fs_part", &buffers, wgpu::PrimitiveTopology::TriangleList, None, true, wgpu::CompareFunction::Greater, None, Default::default())
-        })
+        }))
     }
 
     pub(crate) fn linear_cutout(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
@@ -5175,25 +5662,25 @@ impl ViewportPipelines {
     }
 
     pub(crate) fn linear_transparent(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
-        self.linear_transparent.get_or_init(|| {
+        self.linear_transparent.get_or_init(|| crate::ahead::make(|| {
             let buffers = part_vertex_buffers();
             self.make_linear(device, "parts-transparent-linear", "vs_part", "fs_part", &buffers, wgpu::PrimitiveTopology::TriangleList, None, false, wgpu::CompareFunction::GreaterEqual, Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), Default::default())
-        })
+        }))
     }
 
     pub(crate) fn linear_transparent_culled(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
-        self.linear_transparent_culled.get_or_init(|| {
+        self.linear_transparent_culled.get_or_init(|| crate::ahead::make(|| {
             let buffers = part_vertex_buffers();
             self.make_linear(device, "parts-transparent-culled-linear", "vs_part", "fs_part", &buffers, wgpu::PrimitiveTopology::TriangleList, Some(wgpu::Face::Back), false, wgpu::CompareFunction::GreaterEqual, Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), Default::default())
-        })
+        }))
     }
 
     pub(crate) fn linear_decal_color(&self, device: &wgpu::Device, cull_back: usize) -> &wgpu::RenderPipeline {
-        self.linear_decal_color[cull_back].get_or_init(|| {
+        self.linear_decal_color[cull_back].get_or_init(|| crate::ahead::make(|| {
             let cull = if cull_back == 0 { None } else { Some(wgpu::Face::Back) };
             let buffers = part_vertex_buffers();
             self.make_linear(device, "decal colour linear", "vs_part", "fs_part", &buffers, wgpu::PrimitiveTopology::TriangleList, cull, false, wgpu::CompareFunction::GreaterEqual, Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), self.decal_bias())
-        })
+        }))
     }
 
     /// Eagerly compiles all optional pipelines. Called on the desktop
@@ -5257,7 +5744,8 @@ fn spec_pipelines_forced() -> bool {
 
 /// Whether plain opaque runs should use specialised fs_part pipelines
 /// (shader.wgsl SPEC_*). On by default on desktop non-GL backends except
-/// Intel Mesa ANV (where FMA fusion rounds one test-place pixel by 1/255).
+/// Intel Mesa ANV (where FMA fusion rounds one test-place pixel by 1/255),
+/// and in browsers except on phones.
 /// ROBLOX_EDITOR_NO_SPEC_PIPELINE disables; ROBLOX_EDITOR_SPEC_PIPELINE forces on.
 fn spec_pipelines_for(device: &wgpu::Device) -> bool {
     static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -5267,17 +5755,29 @@ fn spec_pipelines_for(device: &wgpu::Device) -> bool {
     if spec_pipelines_forced() {
         return true;
     }
-    if cfg!(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))
-        || crate::gpu_caps::single_context_backend(device)
-    {
+    let info = device.adapter_info();
+    // (a browser compiles beside the picture, on OpenGL too: ahead.rs)
+    if cfg!(target_arch = "wasm32") {
+        return !crate::gpu_caps::is_mobile_gpu_renderer(&info.name, "") && !crate::gpu_caps::is_low_vram_global();
+    }
+    if cfg!(any(target_os = "ios", target_os = "android")) || crate::gpu_caps::single_context_backend(device) {
         return false;
     }
-    let info = device.adapter_info();
     let is_intel_anv = info.backend == wgpu::Backend::Vulkan
         && (info.vendor == 0x8086 || info.driver.contains("Intel"));
     // Compiling extra SPEC_MASK variants can exhaust the remaining GPU
     // budget on a busy Vulkan device. The general shader draws these parts.
     !is_intel_anv && !(info.backend == wgpu::Backend::Vulkan && crate::gpu_caps::is_low_vram_global())
+}
+
+fn highlight_pass(device: &wgpu::Device, samples: u32) -> crate::highlight::HighlightPass {
+    crate::with_shader_stack(|| {
+        crate::ahead::soft(|| crate::highlight::HighlightPass::new(device, DISPLAY_FORMAT, DEPTH_FORMAT, samples, std::mem::size_of::<Vertex>() as u64))
+    })
+}
+
+fn forcefield_pass(rs: &egui_wgpu::RenderState, samples: u32) -> crate::forcefield::ForceFieldPass {
+    crate::with_shader_stack(|| crate::ahead::soft(|| crate::forcefield::ForceFieldPass::new(&rs.device, &rs.queue, SCENE_FORMAT, samples)))
 }
 
 /// The frame-wide conditions fs_part branches on (shader.wgsl SPEC_MASK).
@@ -5367,15 +5867,30 @@ fn opaque_part_pipeline_inner(
 }
 
 impl ViewportPipelines {
+    /// The pipeline of an opaque run without special kinds, specialised to `mask`. None while
+    /// it compiles beside the pictures, which the general one draws until then.
+    #[cfg(target_arch = "wasm32")]
+    fn browser_spec(&self, device: &wgpu::Device, mask: u32, textured: bool, two_sided: bool) -> Option<wgpu::RenderPipeline> {
+        let mut made = self.plain_spec.borrow_mut();
+        let (pipeline, ticket) = made.entry((mask, textured, two_sided)).or_insert_with(|| {
+            let (base, layout, ms) = &self.plain_src;
+            let src = (std::sync::Arc::new(spec_source(base, textured, false, Some(mask))), layout.clone(), *ms);
+            let pipeline = crate::ahead::make(|| opaque_part_pipeline(device, &src, (!two_sided).then_some(wgpu::Face::Back)));
+            (pipeline, crate::ahead::asked())
+        });
+        ticket.ready().then(|| pipeline.clone())
+    }
+
     /// The plain pipelines specialised to `mask`, once made; asks a worker
     /// to make them the first time (opaque_plain draws until then).
+    #[cfg(not(target_arch = "wasm32"))]
     fn plain_for(&self, device: &wgpu::Device, mask: u32) -> Option<[wgpu::RenderPipeline; 2]> {
-        #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
+        #[cfg(any(target_os = "ios", target_os = "android"))]
         {
             let _ = (device, mask);
             return None;
         }
-        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
         {
             // Compiling GLSL pipelines on a worker holds the shared GL context
             // lock, which times out and panics after 1 s on Windows WGL.
@@ -5463,6 +5978,7 @@ pub(crate) fn single_sample_shader(source: String) -> String {
 
 pub struct Renderer {
     water_clock: crate::water::WaterClock,
+    water_normals: crate::water::WaterNormals,
     /// The viewport's passes per sample count (`sample_slot`), each built
     /// on first use (`ensure_pipelines`): a frame needs the set for its
     /// quality level's samples (quality.rs `samples`: one a pixel up to
@@ -5486,6 +6002,19 @@ pub struct Renderer {
     terrain_layout: wgpu::BindGroupLayout,
     /// Skinned parts deformed on the GPU (skin_gpu.rs).
     skin: crate::skin_gpu::SkinGpu,
+    /// Mesh slots whose corners a pose has moved out of their part's box.
+    /// Their parts are drawn per frame: a still part's cell, batch and
+    /// shadows go by its box.
+    left_box: rustc_hash::FxHashSet<usize>,
+    /// How many slots have ever come into `left_box`.
+    left_count: u64,
+    /// `static_gen` and `left_count` when `free_posed_stills` last looked.
+    freed_at: (u64, u64),
+    /// How many poses all meshes have been given.
+    pose_count: u64,
+    /// The mesh slots given one since the last frame, each once: bodies are
+    /// also posed while nothing is drawn.
+    reposed: rustc_hash::FxHashSet<usize>,
     /// Highlight instances over the finished image (highlight.rs).
     highlight: [Option<crate::highlight::HighlightPass>; 3],
     /// ForceField instances rendered into HDR before post-processing (forcefield.rs).
@@ -5504,6 +6033,20 @@ pub struct Renderer {
     glass_layout: wgpu::BindGroupLayout,
     /// Copies depth by drawing where the library's copy fails (OpenGL).
     depth_copy: std::sync::OnceLock<crate::depth_copy::DepthCopy>,
+    /// What `prepare` asked for first, and for which samples a pixel and quality level.
+    prepared: Option<(crate::ahead::Ticket, (u32, Option<u8>))>,
+    /// Whether the game shows: only then is anything compiled that merely makes pictures
+    /// faster, so that it holds up no start (`prepare`).
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    shown: bool,
+    /// World interfaces and effects the place has.
+    kinds: crate::world_gui::Kinds,
+    /// Samples a pixel and quality level of the last picture.
+    tier: Option<(u32, Option<u8>)>,
+    /// `ahead::skipped` before the last picture.
+    skipped: u32,
+    /// The clouds' pipelines.
+    clouds_asked: crate::ahead::Ticket,
     material_epoch: Instant,
     /// Fog for the world GUI pass (gui_fog).
     gui_fog: ([f32; 4], [f32; 3]),
@@ -5879,7 +6422,7 @@ impl Renderer {
     /// across `with_shader_stack` never puts two copies of `Renderer` (~60 KiB)
     /// onto iOS's 1 MiB main-thread stack.
     pub fn with_caps_boxed(device: &wgpu::Device, queue: &wgpu::Queue, caps: &crate::gpu_caps::GpuCaps) -> Box<Self> {
-        crate::with_shader_stack(|| Box::new(Self::with_caps_inner(device, queue, caps)))
+        crate::with_shader_stack(|| crate::ahead::make(|| Box::new(Self::with_caps_inner(device, queue, caps))))
     }
 
     fn with_caps_inner(device: &wgpu::Device, queue: &wgpu::Queue, caps: &crate::gpu_caps::GpuCaps) -> Self {
@@ -6686,6 +7229,11 @@ impl Renderer {
             pipelines_pending: [None, None, None],
             terrain_layout: terrain_bgl,
             skin: crate::skin_gpu::SkinGpu::new(device, caps.compute()),
+            left_box: Default::default(),
+            left_count: 0,
+            pose_count: 0,
+            reposed: Default::default(),
+            freed_at: Default::default(),
             gui_fog: ([0.0, 1e9, 0.0, 0.0], [0.0; 3]),
             gui_exposure: 1.0,
             gui_sun: Default::default(),
@@ -6704,6 +7252,12 @@ impl Renderer {
             last_cull_vp: Mat4::IDENTITY,
             glass_layout,
             depth_copy: std::sync::OnceLock::new(),
+            prepared: None,
+            shown: false,
+            kinds: Default::default(),
+            tier: None,
+            skipped: 0,
+            clouds_asked: Default::default(),
             material_epoch: Instant::now(),
             post_due: false,
             post_encoder: None,
@@ -6829,6 +7383,7 @@ impl Renderer {
             moved_at: None,
             stats: RenderStats::default(),
             water_clock: Default::default(),
+            water_normals: Default::default(),
             line_buf: Self::make_buf(
                 device,
                 "lines",
@@ -7970,14 +8525,17 @@ impl Renderer {
             .sum();
         let mut standalone_bytes: u64 = 0;
         let mut remap_bytes: usize = 0;
+        // (skinned parts of one mesh share its index)
+        let mut shared = std::collections::HashSet::new();
         for m in &self.meshes {
+            let first = m.remap.as_ref().is_none_or(|r| shared.insert(r.as_ptr()));
             if m._pool_range.is_none() {
                 standalone_bytes += m.vbuf.size();
-                if let Some(ib) = &m.ibuf {
+                if let Some(ib) = m.ibuf.as_ref().filter(|_| first) {
                     standalone_bytes += ib.size();
                 }
             }
-            if let Some(r) = &m.remap {
+            if let Some(r) = m.remap.as_ref().filter(|_| first) {
                 remap_bytes += r.len() * std::mem::size_of::<u32>();
             }
         }
@@ -8225,6 +8783,11 @@ impl Renderer {
         self.material_deferred
     }
 
+    /// Material layers uploaded so far.
+    pub fn material_layers(&self) -> usize {
+        self.materials.cpu.len()
+    }
+
     /// Whether `material_layer` put a layer off since the last call: the
     /// parts that asked for it wait for a later frame and are resolved again.
     pub fn take_material_deferred(&mut self) -> bool {
@@ -8326,6 +8889,12 @@ impl Renderer {
         }
     }
 
+    /// The first reflections of a sky under an Atmosphere are still being made: until
+    /// then rough parts reflect the sky without its haze.
+    pub fn sky_reflections_pending(&self) -> bool {
+        self.sky_env_key.is_none() && matches!(self.sky_env_job, Some((Some(_), _)))
+    }
+
     fn update_sky_env(&mut self, queue: &wgpu::Queue, globals: &mut Globals) {
         // Collect any finished background prefilter first.
         if let Some((_, rx)) = &self.sky_env_job {
@@ -8357,25 +8926,23 @@ impl Renderer {
         if self.sky_env_key != desired_key {
             if let Some(base_raw) = self.sky_base_raw.clone() {
                 let base = reflection_base_mip(self.sky_size);
-                let sync = cfg!(target_arch = "wasm32") || roblox_editor_core::assets::sync_decode() || rbx_dom_weak::deterministic();
-                if sync {
-                    let mips = prefilter_env_mips(&base_raw, pre, active.then_some(globals));
+                #[cfg(target_arch = "wasm32")]
+                let elsewhere = roblox_editor_core::offload::available();
+                #[cfg(not(target_arch = "wasm32"))]
+                let elsewhere = !roblox_editor_core::assets::sync_decode() && !rbx_dom_weak::deterministic();
+                let atmos = active.then_some(*globals);
+                if !elsewhere {
+                    let mips = prefilter_env_mips(&base_raw, pre, atmos.as_ref());
                     self.upload_sky_env_mips(queue, base, mips);
                     self.sky_env_key = desired_key;
                 } else if self.sky_env_job.is_none() {
-                    // Run GGX cubemap prefiltering off the main thread (one job
-                    // at a time so continuous clock changes coalesce cleanly).
+                    // One job at a time, so continuous clock changes coalesce cleanly.
                     let sky_gen = self.sky_gen;
-                    let atmos = active.then_some(*globals);
                     let (tx, rx) = std::sync::mpsc::channel();
-                    let job_raw = base_raw.clone();
-                    let spawned = std::thread::Builder::new()
-                        .name("roblox-editor-sky-env".into())
-                        .spawn(move || {
-                            let mips = prefilter_env_mips(&job_raw, pre, atmos.as_ref());
-                            let _ = tx.send((sky_gen, base, desired_key, mips));
-                        });
-                    if spawned.is_ok() {
+                    let started = sky_env_work::start(base_raw.clone(), pre, atmos, move |mips| {
+                        let _ = tx.send((sky_gen, base, desired_key, mips));
+                    });
+                    if started {
                         self.sky_env_job = Some((desired_key, rx));
                     } else {
                         let mips = prefilter_env_mips(&base_raw, pre, atmos.as_ref());
@@ -8973,7 +9540,6 @@ impl Renderer {
                 | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC);
         let water_depth = water_depth_tex.create_view(&Default::default());
         owned_textures.push(water_depth_tex);
-        let water_bg = viewport.water.bind(device, &scene_copy.create_view(&Default::default()), &depth_view);
         let (depth_format, ao_format) = post_float_formats(device);
         let glass_depth_tex = tex("glass depth snapshot", depth_format, 1,
             wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING);
@@ -9085,7 +9651,7 @@ impl Renderer {
             hdr,
             hdr_view,
             scene_copy,
-            water_bg,
+            water_bg: None,
             water_depth,
             gl_layer_depth: std::sync::OnceLock::new(),
             glass_bg,
@@ -9125,6 +9691,7 @@ impl Renderer {
                 crate::world_gui::WorldGuiPass::new(&rs.device, &rs.queue, DISPLAY_FORMAT, samples, use_storage)
             })
         });
+        pass.request(self.kinds);
         pass.sun_atlas = self.sun.atlas_view.clone();
         pass.sun_grid = self.lightgrid_view.clone();
         pass.local_grid = self.localgrid_view.clone();
@@ -9175,15 +9742,13 @@ impl Renderer {
     }
 
     /// Draws visible `ForceField` instances into the scene HDR target before
-    /// `finish_frame` runs bloom and tone mapping (forcefield.rs).
-    #[allow(clippy::too_many_arguments)]
+    /// `finish_frame` runs bloom and tone mapping (forcefield.rs), from the
+    /// camera the frame was rendered with: a picture's or a film's own
+    /// camera is put back before this is called.
     pub fn draw_forcefields(
         &mut self,
         rs: &egui_wgpu::RenderState,
         list: &[crate::forcefield::ForceFieldDraw],
-        cam_pos: Vec3,
-        cam_right: Vec3,
-        cam_up: Vec3,
         near: f32,
         time: f32,
     ) {
@@ -9199,12 +9764,11 @@ impl Renderer {
                 }
             }
         }
-        let pass = self.forcefield[slot].get_or_insert_with(|| {
-            crate::with_shader_stack(|| crate::forcefield::ForceFieldPass::new(&rs.device, &rs.queue, SCENE_FORMAT, t.samples))
-        });
+        let pass = self.forcefield[slot].get_or_insert_with(|| forcefield_pass(rs, t.samples));
         let encoder = self
             .post_encoder
             .get_or_insert_with(|| rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("viewport post") }));
+        let [right, up] = screen_axes(self.last_view_proj);
         pass.draw(
             &rs.device,
             &rs.queue,
@@ -9212,9 +9776,9 @@ impl Renderer {
             &t.depth,
             &t.hdr_view,
             self.last_view_proj,
-            cam_pos,
-            cam_right,
-            cam_up,
+            self.last_cam_pos,
+            right,
+            up,
             near,
             time,
             self.gui_exposure,
@@ -9407,11 +9971,7 @@ impl Renderer {
                 }
             }
         }
-        let pass = self.highlight[slot].get_or_insert_with(|| {
-            crate::with_shader_stack(|| {
-                crate::highlight::HighlightPass::new(&rs.device, DISPLAY_FORMAT, DEPTH_FORMAT, t.samples, std::mem::size_of::<Vertex>() as u64)
-            })
-        });
+        let pass = self.highlight[slot].get_or_insert_with(|| highlight_pass(&rs.device, t.samples));
         let planes = frustum_rel(self.last_view_proj);
         pass.scratch_insts.clear();
         pass.scratch_runs.clear();
@@ -9433,14 +9993,18 @@ impl Renderer {
                         continue;
                     }
                     let ms = mesh_slot(d);
-                    let Some(m) = self.meshes.get(ms) else { continue };
-                    // Frustum-cull non-skinned parts so off-screen geometry of large
+                    if self.meshes.get(ms).is_none() {
+                        continue;
+                    }
+                    // Frustum-cull parts so off-screen geometry of large
                     // models isn't uploaded or rasterized into the silhouette mask.
-                    if !m.storage && !sphere_visible_rel(&planes, self.last_cam_pos, d.xf.pos, radius_of(d)) {
+                    let (centre, radius) = seen_sphere(&self.meshes, &self.skin, d);
+                    if !sphere_visible_rel(&planes, self.last_cam_pos, centre, radius) {
                         continue;
                     }
                     if all_have_bounds {
-                        if let Some((blo, bhi)) = m.screen_bounds() {
+                        // (a skinned mesh by the pose it is drawn in)
+                        if let Some((blo, bhi)) = corners_box(&self.meshes, &self.skin, ms) {
                             let mid = (blo + bhi) * 0.5 * d.size;
                             let half = ((bhi - blo) * 0.5 * d.size).abs();
                             let rot = d.xf.rot;
@@ -9548,7 +10112,7 @@ impl Renderer {
         }
         let Some(t) = self.target.as_ref() else { return };
         let pass = self.adorn[sample_slot(t.samples)].get_or_insert_with(|| {
-            crate::with_shader_stack(|| crate::adorn::AdornPass::new(&rs.device, &rs.queue, DISPLAY_FORMAT, t.samples))
+            crate::with_shader_stack(|| crate::ahead::soft(|| crate::adorn::AdornPass::new(&rs.device, &rs.queue, DISPLAY_FORMAT, t.samples)))
         });
         pass.draw(&rs.device, &rs.queue, &t.depth, &t.display_view, self.last_view_proj, self.last_cam_pos, list);
         if self.pixel_probe.is_recording() {
@@ -9593,6 +10157,108 @@ impl Renderer {
         self.render_with_effects(rs, size, frame, None)
     }
 
+    /// Samples a pixel for `quality` on this device.
+    fn samples(&self, rs: &egui_wgpu::RenderState, quality: Option<crate::quality::Profile>) -> u32 {
+        // Shading detail Low draws one sample a pixel, as Studio does at
+        // every quality level up to 16 (quality.rs samples(); a weak GPU's
+        // levels): 4x MSAA multiplied the raster, the see-through encode
+        // and decode (both per sample) and the resolve.
+        let low_detail = roblox_editor_core::roblox_editor_settings::performance_value("detail") == "low";
+        let manual = if low_detail { 1 } else { SAMPLES };
+        let samples = quality.map_or(manual, |profile| profile.samples());
+        // (no multisampled textures to sample on OpenGL/mobile: gpu_caps.rs; also
+        // stay at 1× once VRAM has hit OOM or an MSAA target allocation failed so
+        // Automatic/manual quality never retries a failing MSAA reallocation)
+        let single = cfg!(any(target_os = "ios", target_os = "android"))
+            || !self.caps.sampled_msaa()
+            || self.msaa_unavailable
+            || crate::gpu_health::oom_seen()
+            || (samples == 2 && !supports_two_samples(rs));
+        if single { 1 } else { samples }
+    }
+
+    /// Asks for what every picture at `quality` is drawn with, and for the world interfaces
+    /// and effects in `kinds` (`world_gui::Kinds::of`), before the first picture needs them.
+    /// Only the browser compiles them meanwhile. False until the first group is ready.
+    ///
+    /// `shown` says that the game shows. What is only likely to be needed belongs into `kinds`
+    /// from then on: it compiles beside the pictures, and the start does not wait for it.
+    pub fn prepare(&mut self, rs: &egui_wgpu::RenderState, quality: Option<crate::quality::Profile>, kinds: crate::world_gui::Kinds, shown: bool) -> bool {
+        self.shown |= shown;
+        let device = &rs.device;
+        let samples = self.samples(rs, quality);
+        let tier = (samples, quality.map(|profile| profile.level()));
+        let kept = self.prepared.filter(|(_, before)| *before == tier);
+        if kept.is_none() {
+            self.ensure_pipelines(rs, samples);
+            crate::ahead::make(|| self.postfx.ensure_depth_pipes(device, samples));
+            let viewport = self.pipelines(samples);
+            if quality.is_none_or(|profile| profile.ssao()) {
+                viewport.ssao_down(device);
+                viewport.ssao_main(device);
+                viewport.ssao_blur_x(device);
+                viewport.ssao_blur_y(device);
+                viewport.ssao_apply(device);
+            }
+        }
+        let viewport = self.pipelines(samples);
+        let low = quality.filter(|profile| profile.detail() < 2.0);
+        let parts = |two_sided: usize| {
+            if low.and_then(|profile| viewport.opaque_low(device, usize::from(profile.shadow_tile_divisor() != 0), two_sided)).is_none() {
+                if two_sided == 0 { viewport.opaque(device) } else { viewport.opaque_two_sided(device) };
+                if self.caps.use_depth_prepass() {
+                    viewport.depth_prepass(device, two_sided);
+                }
+            }
+        };
+        let ticket = kept.map_or_else(|| {
+            parts(0);
+            // (at another quality, that of all the pictures so far were drawn with)
+            let used = |of: fn(&ViewportPipelines) -> bool| self.pipelines.iter().flatten().any(of);
+            if used(|made| made.opaque_two_sided.get().is_some() || made.opaque_low.iter().flatten().any(|low| low[1].get().is_some())) {
+                parts(1);
+            }
+            if used(|made| made.terrain.get().or(made.terrain_low.as_ref().and_then(|low| low.get())).is_some())
+                && low.and_then(|_| viewport.terrain_low(device)).is_none()
+            {
+                viewport.terrain(device);
+            }
+            if used(|made| made.grass.get().or(made.grass_low.as_ref().and_then(|low| low.get())).is_some())
+                && low.and_then(|_| viewport.grass_low(device)).is_none()
+            {
+                viewport.grass(device);
+            }
+            if used(|made| made.decal_color[0].get().is_some() || made.decal_low.iter().flatten().any(|low| low.get().is_some()))
+                && low.and_then(|profile| viewport.decal_low(device, usize::from(profile.shadow_tile_divisor() != 0))).is_none()
+            {
+                viewport.decal_color(device, 0);
+            }
+            crate::ahead::asked()
+        }, |(ticket, _)| ticket);
+        // (what the first picture turns out to lack, it waits for anyway)
+        if kinds.two_sided {
+            parts(1);
+        }
+        self.prepared = Some((ticket, tier));
+        let new = kept.is_none() || self.kinds != kinds;
+        self.kinds = kinds;
+        // (passes for other samples belong to the pictures that go on meanwhile)
+        if new && self.target.as_ref().is_none_or(|target| target.samples == samples) {
+            self.configure_world_gui(rs, samples);
+            if kinds.highlight {
+                self.highlight[sample_slot(samples)].get_or_insert_with(|| highlight_pass(device, samples));
+            }
+            if kinds.forcefield {
+                self.forcefield[sample_slot(samples)].get_or_insert_with(|| forcefield_pass(rs, samples));
+            }
+        }
+        let ready = ticket.ready();
+        if ready {
+            self.prepared = Some((Default::default(), tier));
+        }
+        ready
+    }
+
     pub fn render_with_effects(
         &mut self,
         rs: &egui_wgpu::RenderState,
@@ -9630,25 +10296,15 @@ impl Renderer {
         if roblox_editor_core::profiler::active() {
             roblox_editor_core::profiler::counter("lights", roblox_editor_core::profiler::Cat::Render, frame.lights.len() as f64);
         }
-        // Shading detail Low draws one sample a pixel, as Studio does at
-        // every quality level up to 16 (quality.rs samples(); a weak GPU's
-        // levels): 4x MSAA multiplied the raster, the see-through encode
-        // and decode (both per sample) and the resolve.
-        let low_detail = roblox_editor_core::roblox_editor_settings::performance_value("detail") == "low";
-        let manual = if low_detail { 1 } else { SAMPLES };
-        let mut samples = frame.quality.map_or(manual, |profile| profile.samples());
-        if samples == 2 && !supports_two_samples(rs) {
-            samples = 1;
-        }
-        // (no multisampled textures to sample on OpenGL/mobile: gpu_caps.rs; also
-        // stay at 1× once VRAM has hit OOM or an MSAA target allocation failed so
-        // Automatic/manual quality never retries a failing MSAA reallocation)
-        if cfg!(any(target_os = "ios", target_os = "android"))
-            || !self.caps.sampled_msaa()
-            || self.msaa_unavailable
-            || crate::gpu_health::oom_seen()
-        {
-            samples = 1;
+        let mut samples = self.samples(rs, frame.quality);
+        // Another sample count or shading tier draws everything at once, as asked for.
+        let tier = (samples, frame.quality.map(|profile| profile.level()));
+        crate::ahead::wait(self.tier.replace(tier).is_some_and(|before| before != tier));
+        let skipped = crate::ahead::skipped();
+        if std::mem::replace(&mut self.skipped, skipped) != skipped {
+            if let Some(target) = self.target.as_mut() {
+                target.depth_history = DepthHistory::default();
+            }
         }
         self.ensure_target(rs, size, samples);
         for p in self.highlight.iter_mut().flatten() {
@@ -9761,11 +10417,13 @@ impl Renderer {
             let _p = roblox_editor_core::bench::scope("render_static_rebuild");
             stats.rebuilds += self.update_static(device, queue, cam);
         }
+        self.free_posed_stills();
         self.flush_static_writes(queue);
         let mut dirty = std::mem::take(&mut self.st.caster_dirty);
         self.sun_cache.invalidate(&dirty);
         // (the sun cache leaves skinned meshes out; the lights' does not)
         let reposed = self.reposed_still_casters();
+        self.reposed.clear();
         dirty.extend_from_slice(&reposed);
 
         let blend_axis = transparent_axis(frame.cull_view_proj);
@@ -10044,26 +10702,17 @@ impl Renderer {
             scratch.per_frame_bounds.reserve(self.per_frame.len());
             for &r in &self.per_frame {
                 let Some(item) = self.items.get(&r) else { continue };
-                let mut center = Vec3::ZERO;
-                let mut radius = -1.0f32;
+                let (center, radius) = item_sphere(&self.meshes, &self.skin, &item.draws);
                 let mut flags = 0u8;
                 for d in &item.draws {
                     if !shows(d) {
                         continue;
                     }
-                    let dr = radius_of(d);
-                    if radius < 0.0 {
-                        center = d.xf.pos;
-                        radius = dr;
-                    } else {
-                        radius = radius.max((d.xf.pos - center).length() + dr);
-                    }
-                    let pass = pass_of(d);
-                    if d.cast_shadow && matches!(pass, Some(Pass::Opaque | Pass::Cutout)) {
+                    if d.cast_shadow && matches!(pass_of(d), Some(Pass::Opaque | Pass::Cutout)) {
                         flags |= 1;
-                        if self.meshes.get(mesh_slot(d)).is_some_and(|m| m.storage) {
-                            flags |= 2;
-                        }
+                    }
+                    if self.meshes.get(mesh_slot(d)).is_some_and(|m| m.storage) {
+                        flags |= 2;
                     }
                 }
                 if radius >= 0.0 {
@@ -10072,18 +10721,20 @@ impl Renderer {
             }
         }
         // In shares over the worker threads; joined in order, the lists are one pass's.
-        let (items, meshes, occlusion) = (&self.items, &self.meshes, &self.occlusion);
+        let (items, meshes, skin, occlusion) = (&self.items, &self.meshes, &self.skin, &self.occlusion);
         let occ_active = occlusion.is_active();
         let cull_share = |share: &[(Ref, Vec3, f32, u8)], out: &mut PerFrameLists| {
             for &(r, b_center, b_rad, b_flags) in share {
+                // (bones move without a change of the item)
+                let posed = (b_flags & 2 != 0).then(|| items.get(&r)).flatten();
+                let (b_center, b_rad) = posed.map_or((b_center, b_rad), |item| item_sphere(meshes, skin, &item.draws));
                 let in_view = sphere_visible_rel(&planes, cam, b_center, b_rad);
                 let dist = (b_center - cam).length();
                 let occluded_whole = in_view
                     && occ_active
-                    && (b_flags & 2) == 0
                     && occlusion.is_occluded(b_center - Vec3::splat(b_rad), b_center + Vec3::splat(b_rad));
                 if !in_view || occluded_whole || dist - b_rad > draw_distance || b_rad < lod_k * (dist - b_rad).max(0.0) {
-                    if (b_flags & 2) == 0 && !(any_shadow && (b_flags & 1) != 0 && casts_into(b_center, b_rad)) {
+                    if !(any_shadow && (b_flags & 1) != 0 && casts_into(b_center, b_rad)) {
                         out.lod_skipped += usize::from(in_view && !occluded_whole);
                         continue;
                     }
@@ -10100,13 +10751,13 @@ impl Renderer {
                     if !shows(d) {
                         continue;
                     }
-                    let in_view = !occluded_whole && sphere_visible_rel(&planes, cam, d.xf.pos, rad);
+                    let seen = seen_sphere(meshes, skin, d);
+                    let in_view = !occluded_whole && sphere_visible_rel(&planes, cam, seen.0, seen.1);
                     let dist = (d.xf.pos - cam).length();
                     let occluded_draw = in_view
                         && occ_active
-                        && (b_flags & 2) == 0
                         && d.material != 5.0
-                        && occlusion.is_occluded(d.xf.pos - Vec3::splat(rad), d.xf.pos + Vec3::splat(rad));
+                        && occlusion.is_occluded(seen.0 - Vec3::splat(seen.1), seen.0 + Vec3::splat(seen.1));
                     // Match the static batch's nearest box distance at the draw
                     // boundary, including broad, thin Parts that face the camera.
                     let beyond_limit = dist > draw_distance && (dist - rad > draw_distance
@@ -10115,10 +10766,9 @@ impl Renderer {
                         out.lod_skipped += usize::from(in_view && !occluded_draw);
                         let pass = pass_of(d);
                         if any_shadow && d.cast_shadow && matches!(pass, Some(Pass::Opaque | Pass::Cutout)) {
-                            // (a skinned mesh's vertices can leave its box: kept)
-                            if meshes.get(mesh_slot(d)).is_some_and(|m| m.storage) || casts_into(d.xf.pos, rad) {
+                            if casts_into(seen.0, seen.1) {
                                 let list = if pass == Some(Pass::Opaque) { &mut out.shadow_opaque } else { &mut out.shadow_cutout };
-                                list.push((draw_key(d), to_raw(d, item.bias), rad));
+                                list.push((draw_key(d), to_raw(d, item.bias), radius_about(d, seen)));
                             }
                         }
                         continue;
@@ -10143,8 +10793,8 @@ impl Renderer {
                         });
                     let raw = to_raw(d, item.bias);
                     match pass_of(d) {
-                        Some(Pass::Opaque) => out.dyn_opaque.push((draw_key(d), raw, rad)),
-                        Some(Pass::Cutout) => out.dyn_cutout.push((draw_key(d), raw, rad)),
+                        Some(Pass::Opaque) => out.dyn_opaque.push((draw_key(d), raw, radius_about(d, seen))),
+                        Some(Pass::Cutout) => out.dyn_cutout.push((draw_key(d), raw, radius_about(d, seen))),
                         Some(Pass::Decal) => out.dyn_decal.push((draw_key(d), raw)),
                         // A see-through union is drawn two-sided (its winding
                         // isn't trusted): from inside its box every face Studio
@@ -10413,18 +11063,17 @@ impl Renderer {
             }
         }
 
-        // Upgrade water from flat fallback normals once background Studio assets
-        // (e.g. `studio-extra.pack.gz` on wasm32) finish loading.
-        if let (Some(vp), Some(tgt)) = (
-            self.pipelines[sample_slot(samples)].as_mut(),
-            self.target.as_mut(),
-        ) {
-            if vp.water.try_reload_normals(device, queue) {
-                tgt.water_bg = vp.water.bind(
-                    device,
-                    &tgt.scene_copy.create_view(&Default::default()),
-                    &tgt.depth,
-                );
+        let water_near = water_seen
+            || !water_runs.is_empty()
+            || !self.terrain_water_chunks.is_empty()
+            || !self.terrain_lod_water.is_empty();
+        if water_near && !frame.wireframe {
+            if let (Some(vp), Some(tgt)) = (self.pipelines[sample_slot(samples)].as_ref(), self.target.as_mut()) {
+                let (normals, made) = self.water_normals.ready(device, queue, water_travel);
+                if tgt.water_bg.as_ref().is_none_or(|(of, _)| *of != made) {
+                    let scene = tgt.scene_copy.create_view(&Default::default());
+                    tgt.water_bg = Some((made, vp.water.bind(device, normals, &scene, &tgt.depth)));
+                }
             }
         }
 
@@ -10572,9 +11221,10 @@ impl Renderer {
                     Some((layout, bg)) => (layout, bg),
                     None => (&self.globals_layout, &self.globals_bg),
                 };
+                let asked = &mut self.clouds_asked;
                 let clouds = self.clouds[cloud_slot].get_or_insert_with(|| {
                     let src = shader_source(self.reduced, self.tight, self.caps.storage_buffers(), full_mat_params(&self.caps));
-                    crate::with_shader_stack(|| {
+                    let made = crate::with_shader_stack(|| crate::ahead::make(|| {
                         crate::clouds::CloudsGpu::new(
                             device,
                             queue,
@@ -10583,9 +11233,18 @@ impl Renderer {
                             SCENE_FORMAT,
                             samples,
                         )
-                    })
+                    }));
+                    *asked = crate::ahead::asked();
+                    made
                 });
-                clouds.encode(device, queue, &mut encoder, globals_bg, look, -frame.globals.sun_dir[1], target.size);
+                // (they keep their picture for later ones: not before all of it can be drawn)
+                if asked.ready() {
+                    *asked = Default::default();
+                    clouds.encode(device, queue, &mut encoder, globals_bg, look, -frame.globals.sun_dir[1], target.size);
+                } else {
+                    crate::ahead::leave_out();
+                    clouds.idle();
+                }
             }
             None => {
                 if let Some(c) = self.clouds[cloud_slot].as_mut() {
@@ -10609,8 +11268,7 @@ impl Renderer {
             let sp = frustum(cascade.caster_view_proj_rel());
             let c_origin = cascade.centre;
             // This frame's moving casters that can reach the cascade's box
-            // and cover enough of its texels (a skinned mesh's vertices can
-            // leave its box: kept), whether the view drew them or not. Each
+            // and cover enough of its texels, whether the view drew them or not. Each
             // box holds only part of the view, cascade 0 the nearest studs
             // (in a crowded scene twice as many shadow draws as view draws).
             // Cutout instances follow the opaque ones in instance_buf, the
@@ -10620,7 +11278,7 @@ impl Renderer {
                 let mut ranges: Vec<((usize, usize), u32, u32)> = Vec::new();
                 for (i, (key, raw, rad)) in list.iter().enumerate() {
                     let (centre, rad) = raw_sphere(raw, *rad);
-                    if (rad < r_min || !sphere_visible_rel(&sp, c_origin, centre, rad)) && !self.meshes.get(key.0).is_some_and(|m| m.storage) {
+                    if rad < r_min || !sphere_visible_rel(&sp, c_origin, centre, rad) {
                         continue;
                     }
                     let at = base + i as u32;
@@ -10652,7 +11310,7 @@ impl Renderer {
             // invariant and hit `SunCache` without dropping any caster that
             // unsnapped `cam` would have drawn.
             let (trim_from, trim_bias) = if ci > 0 {
-                if low_detail {
+                if roblox_editor_core::roblox_editor_settings::performance_value("detail") == "low" {
                     (cascade.centre, 0.0f32)
                 } else {
                     let step = (2.0 / roblox_editor_core::mech::SUN_CASCADE_SNAP * cascade.radius).max(1.0);
@@ -10980,9 +11638,9 @@ impl Renderer {
                     .map(|r| (self.st.raw.as_slice(), r));
                 let mut spheres = Vec::new();
                 for (instances, (key, from, to)) in dynamic.chain(skinned) {
-                    let half = self.posed_half(key.0)?;
+                    let corners = corners_box(&self.meshes, &self.skin, key.0)?;
                     for i in instances.get(*from as usize..*to as usize)? {
-                        spheres.push(corner_sphere(i, half));
+                        spheres.push(corner_sphere(i, corners));
                     }
                 }
                 Some((entry.drawing, crate::sun_shadow::covered(cascade, side, spheres.into_iter())))
@@ -11082,7 +11740,7 @@ impl Renderer {
                 .collect();
             // This frame's moving casters (drawn or shadow-only) a shadowed
             // light reaches: (instance, key, cutout, sphere centre, radius,
-            // skinned). Studio culls a light's casters by the light's own
+            // poses held). Studio culls a light's casters by the light's own
             // frustums [verified: ShadowFrustumDispatchView::cullJob].
             let lists: [(&[((usize, usize), InstanceRaw, f32)], u32, bool); 4] = [
                 (&dyn_opaque, 0, false),
@@ -11090,23 +11748,22 @@ impl Renderer {
                 (&shadow_opaque, shadow_only_base, false),
                 (&shadow_cutout, shadow_only_base + shadow_opaque.len() as u32, true),
             ];
-            let mut movers: Vec<(u32, (usize, usize), bool, Vec3, f32, bool)> = Vec::new();
+            let mut movers: Vec<(u32, (usize, usize), bool, Vec3, f32, u64)> = Vec::new();
             if !lits.is_empty() {
                 for (list, base, cutout) in lists {
                     for (i, (key, raw, rad)) in list.iter().enumerate() {
                         let (c, r) = raw_sphere(raw, *rad);
                         if raw.extra[1] as u32 & NO_SHADOW_BIT == 0 && lits.iter().any(|l| (c - l.pos).length() <= l.reach + r) {
-                            let skinned = self.meshes.get(key.0).is_some_and(|m| m.storage);
-                            movers.push((base + i as u32, *key, cutout, c, r, skinned));
+                            let pose = self.meshes.get(key.0).map_or(0, |m| m.pose);
+                            movers.push((base + i as u32, *key, cutout, c, r, pose));
                         }
                     }
                 }
             }
             // Per light and face: the movers drawn into it (not those
             // covering under the pixel cut in that face) and their hash.
-            // A skinned mesh's pose isn't in its transform: it counts as
-            // changed every frame.
-            let salt = self.lshadow.planner.frame();
+            // A mesh's pose isn't in its transform: the number of the pose
+            // stands for it.
             let mut face_movers: Vec<[Vec<u32>; 6]> = Vec::with_capacity(lits.len());
             let mut inputs: Vec<crate::lshadow::LightIn> = Vec::with_capacity(lits.len());
             for (i, l) in lits.iter().enumerate() {
@@ -11140,9 +11797,7 @@ impl Renderer {
                         let r = &raw[m.0 as usize];
                         m.1.hash(&mut h);
                         [r.r0, r.r1, r.r2, r.size].map(|a| a.map(f32::to_bits)).hash(&mut h);
-                        if m.5 {
-                            salt.hash(&mut h);
-                        }
+                        m.5.hash(&mut h);
                     }
                     hashes[f] = h.finish() | 1;
                 }
@@ -12104,6 +12759,10 @@ impl Renderer {
             let low_opaque = frame.quality.filter(|profile| profile.detail() < 2.0 && viewport.has_opaque_low());
             static NO_PLAIN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             let no_debug_view = (viewport.plain_spec_enabled || viewport.opaque_plain.is_some()) && frame.globals.sky_rot[2] <= 0.5 && !*NO_PLAIN.get_or_init(|| std::env::var_os("ROBLOX_EDITOR_NO_PLAIN_PIPELINE").is_some());
+            // By textured and two-sided, asked for with the first run that can use them.
+            #[cfg(target_arch = "wasm32")]
+            let plain_spec: [[std::cell::OnceCell<Option<wgpu::RenderPipeline>>; 2]; 2] = Default::default();
+            #[cfg(not(target_arch = "wasm32"))]
             let plain_spec = if no_debug_view { viewport.plain_for(device, spec_mask(&globals)) } else { None };
             let opaque_pipe = |key: (usize, usize), instances: &[InstanceRaw]| {
                 let culls_back = self.culls_back(key.0);
@@ -12115,8 +12774,19 @@ impl Renderer {
                         return p;
                     }
                 }
+                // (no glass, water or ForceField kind: a path every specialised one leaves out)
+                #[cfg(target_arch = "wasm32")]
+                if self.shown && no_debug_view && instances.iter().all(|part| !matches!(part.extra[0] as u32 & 7, 3 | 5 | 6)) {
+                    let textured = instances.iter().any(|part| part.extra[3] != 0.0);
+                    if let Some(p) = plain_spec[usize::from(textured)][usize::from(!culls_back)]
+                        .get_or_init(|| viewport.browser_spec(device, spec_mask(&globals), textured, !culls_back))
+                    {
+                        return p;
+                    }
+                }
                 // (texture mode 0 and no glass, water or ForceField kind:
                 // the paths opaque_plain leaves out)
+                #[cfg(not(target_arch = "wasm32"))]
                 if no_debug_view && instances.iter().all(|part| {
                     let kind = part.extra[0] as u32 & 7;
                     part.extra[3] == 0.0 && kind != 3 && kind != 5 && kind != 6
@@ -12397,7 +13067,7 @@ impl Renderer {
                 pass.set_bind_group(0, &self.globals_bg, &[]);
                 if has_water {
                     pass.set_pipeline(viewport.water_pipeline(device));
-                    pass.set_bind_group(2, &target.water_bg, &[]);
+                    pass.set_bind_group(2, target.water_bg.as_ref().map(|(_, group)| group), &[]);
                 }
                 if let Some(bg) = probe_bg.as_ref() {
                     pass.set_bind_group(3, bg, &[]);
@@ -12988,7 +13658,8 @@ impl Renderer {
         &mut self, device: &wgpu::Device, positions: &[Vec3], normals: &[Vec3],
         uvs: &[glam::Vec2], colors: &[glam::Vec4], planes: &[glam::Vec4],
     ) -> u32 {
-        self.add_mesh_with(device, positions, normals, uvs, colors, planes, false)
+        let verts = roblox_editor_core::vertex::corners(positions, normals, uvs, colors, planes);
+        self.add_corners_pooled(device, &verts)
     }
 
     /// Uploads a mesh laid out on the asset workers (`vertex::Prepared`),
@@ -13041,24 +13712,22 @@ impl Renderer {
         (self.meshes.len() - 1 - BUILTIN_MESHES) as u32
     }
 
-    /// `add_mesh_projected`; `storage` also lets the skinning pass write it.
-    #[allow(clippy::too_many_arguments)]
-    fn add_mesh_with(
-        &mut self, device: &wgpu::Device, positions: &[Vec3], normals: &[Vec3],
-        uvs: &[glam::Vec2], colors: &[glam::Vec4], planes: &[glam::Vec4], storage: bool,
-    ) -> u32 {
-        let verts = roblox_editor_core::vertex::corners(positions, normals, uvs, colors, planes);
-        if !storage {
-            return self.add_corners_pooled(device, &verts);
-        }
-        // (a skinning slot stays a list: the compute pass writes corners)
+    /// A slot for the skinning pass to write: the mesh at rest, laid out as `src`.
+    fn add_skin_slot(&mut self, device: &wgpu::Device, base: &crate::skin::Base, src: &crate::skin_gpu::Source) -> u32 {
+        let corners = roblox_editor_core::vertex::corners(&base.positions, &base.normals, &base.uvs, &base.colors, &[]);
+        let count = corners.len() as u32;
+        let verts = src.vertices_of(corners);
+        let bytes = std::mem::size_of_val(verts.as_slice()) as u64;
+        self.skin.bytes += bytes;
+        roblox_editor_core::bench::add("skin_upload_bytes", 0.0, bytes);
         let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("loaded mesh"),
             contents: bytemuck::cast_slice(&verts),
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::STORAGE,
         });
-        let mesh = Mesh { vbuf, base_vertex: 0, first_index: 0, bind_key: fresh_bind_key(), _pool_range: None, count: verts.len() as u32, lod_offsets: None, high_quality_lods: 1, fidelity: MeshFidelity::Precise, ibuf: None, remap: None, pose_plan: None, bounds: None, cull: None, storage, occluder: None };
+        let (ibuf, remap) = src.share.as_ref().map(|s| (s.ibuf.clone(), s.index.clone())).unzip();
+        let mesh = Mesh { vbuf, base_vertex: 0, first_index: 0, bind_key: fresh_bind_key(), _pool_range: None, count, lod_offsets: None, high_quality_lods: 1, fidelity: MeshFidelity::Precise, ibuf, remap, pose_plan: None, pose: 0, bounds: None, cull: None, storage: true, occluder: None };
         let mesh = if let Some(err) = crate::gpu_caps::pop_error_scope(oom_scope) {
             crate::gpu_health::mark_oom("loaded mesh", &err.to_string());
             self.meshes[0].clone()
@@ -13089,10 +13758,12 @@ impl Renderer {
             crate::gpu_health::mark_oom("live mesh", &err.to_string());
             self.meshes[0].clone()
         } else {
-            Mesh { vbuf, base_vertex: 0, first_index: 0, bind_key: fresh_bind_key(), _pool_range: None, count: verts.len() as u32, lod_offsets: None, high_quality_lods: 1, fidelity: MeshFidelity::Precise, ibuf: None, remap: None, pose_plan: None, bounds: None, cull: None, storage: false, occluder: None }
+            Mesh { vbuf, base_vertex: 0, first_index: 0, bind_key: fresh_bind_key(), _pool_range: None, count: verts.len() as u32, lod_offsets: None, high_quality_lods: 1, fidelity: MeshFidelity::Precise, ibuf: None, remap: None, pose_plan: None, pose: 0, bounds: roblox_editor_core::vertex::bounds_of(verts.iter().map(|v| v.pos)), cull: None, storage: false, occluder: None }
         };
         self.meshes.push(mesh);
-        (self.meshes.len() - 1 - BUILTIN_MESHES) as u32
+        let index = (self.meshes.len() - 1 - BUILTIN_MESHES) as u32;
+        self.note_pose(index);
+        index
     }
 
     /// Overwrites vertices `first..` of loaded mesh `index` in place (no new
@@ -13117,6 +13788,7 @@ impl Renderer {
                     Some(b.map_or((p, p), |(lo, hi)| (lo.min(p), hi.max(p))))
                 });
             }
+            self.note_pose(index);
         }
         true
     }
@@ -13151,7 +13823,11 @@ impl Renderer {
                 tangent: tangents.get(i).copied().unwrap_or([0; 4]),
             })
             .collect();
-        let Some(verts) = m.contents(&verts) else { return false };
+        let Some(verts) = m.contents(&verts) else {
+            // (the next pose lays the slot out anew)
+            self.skin.part_corners_of(index);
+            return false;
+        };
         queue.write_buffer(&m.vbuf, m.base_vertex as u64 * std::mem::size_of::<Vertex>() as u64, bytemuck::cast_slice(&verts));
         roblox_editor_core::bench::add("live_mesh_bytes", 0.0, (verts.len() * std::mem::size_of::<Vertex>()) as u64);
         let storage = m.storage;
@@ -13166,40 +13842,68 @@ impl Renderer {
         if storage {
             self.skin.again(index);
         }
+        self.note_pose(index);
         true
     }
 
-    /// The shadow casters that Bones reposed this frame while their part
+    /// The shadow casters that Bones or scripts reposed this frame while their part
     /// stood still, as spheres. The part is a static instance, so nothing
-    /// else tells the shadow maps that its vertices moved. A bone can carry
-    /// vertices out of the part's box, hence the doubled radius.
+    /// else tells the shadow maps that its vertices moved.
     fn reposed_still_casters(&self) -> Vec<(Vec3, f32)> {
-        let slots = self.skin.reposed();
-        if slots.is_empty() {
+        if self.reposed.is_empty() {
             return Vec::new();
         }
-        let slots: std::collections::HashSet<usize> = slots.iter().map(|s| *s as usize + BUILTIN_MESHES).collect();
         self.st
             .batches
             .iter()
-            .filter(|b| matches!(b.pass, Pass::Opaque | Pass::Cutout) && slots.contains(&b.key.0))
+            .filter(|b| matches!(b.pass, Pass::Opaque | Pass::Cutout) && self.reposed.contains(&b.key.0))
             .flat_map(|b| b.start as usize..(b.start + b.count) as usize)
-            .filter(|&i| self.st.raw[i].extra[1] as u32 & NO_SHADOW_BIT == 0)
+            .filter(|&i| self.st.raw[i].size[0] > 0.0 && self.st.raw[i].extra[1] as u32 & NO_SHADOW_BIT == 0)
             .map(|i| {
                 let (centre, radius) = raw_sphere(&self.st.raw[i], self.st.radii[i]);
-                (centre, radius * 2.0)
+                (centre, radius * 1.01)
             })
             .collect()
     }
 
-    /// Half the box around its origin (unit box) that holds the corners a mesh
-    /// is drawn with, in its current pose if it is skinned. None: not known.
-    fn posed_half(&self, mesh: usize) -> Option<Vec3> {
-        let m = self.meshes.get(mesh)?;
-        if m.storage {
-            return self.skin.posed_half(mesh.checked_sub(BUILTIN_MESHES)? as u32);
+    /// Loaded mesh `index` has new corners: its shadows are due again, and a
+    /// pose that left its part's box is remembered.
+    fn note_pose(&mut self, index: u32) {
+        let slot = index as usize + BUILTIN_MESHES;
+        let Some(m) = self.meshes.get_mut(slot) else { return };
+        self.pose_count += 1;
+        m.pose = self.pose_count;
+        self.reposed.insert(slot);
+        if corners_box(&self.meshes, &self.skin, slot).is_some_and(leaves_box) && self.left_box.insert(slot) {
+            self.left_count += 1;
         }
-        m.screen_bounds().map(|(lo, hi)| lo.abs().max(hi.abs()))
+    }
+
+    /// Takes the parts whose pose left their box out of the still batches.
+    fn free_posed_stills(&mut self) {
+        let now = (self.static_gen, self.left_count);
+        if self.freed_at == now {
+            return;
+        }
+        self.freed_at = now;
+        if self.left_box.is_empty() {
+            return;
+        }
+        let posed = |b: &&Batch| self.left_box.contains(&b.key.0);
+        let cells: std::collections::BTreeSet<u32> = self.st.batches.iter().filter(posed).map(|b| b.cell).collect();
+        let still: Vec<Ref> = cells.iter().flat_map(|cell| self.st.members(*cell)).collect();
+        for r in still {
+            let Some(item) = self.items.get_mut(&r) else { continue };
+            if !matches!(item.state, ItemState::Static(_)) || !item.draws.iter().any(|d| self.left_box.contains(&mesh_slot(d))) {
+                continue;
+            }
+            self.st.hide(item);
+            self.st.leave(r, item);
+            item.state = ItemState::Dynamic;
+            item.moved = roblox_editor_core::sim_clock::scenery_now();
+            self.per_frame.insert(r);
+            self.items_generation = self.items_generation.wrapping_add(1);
+        }
     }
 
     /// Whether GPU compute skinning is supported on this device.
@@ -13208,33 +13912,29 @@ impl Renderer {
     }
 
     /// A skinned part's mesh slot deformed on the GPU (skin_gpu.rs): the
-    /// slot `index` when it is one made for skinning with the same corner
-    /// count, else a new one holding the mesh at rest (uvs, colours); then
-    /// this frame's palette is queued for the compute pass. Returns the
-    /// index to draw with.
+    /// slot `index` when it is one laid out for this mesh, else a new one
+    /// holding the mesh at rest (uvs, colours); then this frame's palette is
+    /// queued for the compute pass. Returns the index to draw with.
     pub fn skin_mesh(
         &mut self, device: &wgpu::Device, index: Option<u32>,
         req: &crate::skin_gpu::Request,
     ) -> u32 {
-        let base = req.base;
-        let ok = index
-            .and_then(|i| self.meshes.get(i as usize + BUILTIN_MESHES))
-            .is_some_and(|m| m.storage && m.count as usize == base.positions.len());
+        let src = self.skin.source(device, req.key, req.base);
         let idx = match index {
-            Some(i) if ok => i,
+            Some(i) if self.skin.holds(i, &src) => i,
             _ => {
                 if let Some(i) = index {
                     self.free_skin_slot(i);
                 }
-                let i = self.add_mesh_with(device, &base.positions, &base.normals, &base.uvs, &base.colors, &[], true);
-                let b = base.positions.len() as u64 * std::mem::size_of::<Vertex>() as u64;
-                self.skin.bytes += b;
-                roblox_editor_core::bench::add("skin_upload_bytes", 0.0, b);
-                i
+                self.add_skin_slot(device, req.base, &src)
             }
         };
         let m = &self.meshes[idx as usize + BUILTIN_MESHES];
-        self.skin.queue(device, idx, &m.vbuf, req);
+        // (else it didn't fit the GPU's memory)
+        if m.storage {
+            self.skin.queue(idx, &m.vbuf, src, req);
+        }
+        self.note_pose(idx);
         idx
     }
 
@@ -13244,6 +13944,7 @@ impl Renderer {
     /// to `free_skin_slots` for reuse.
     pub fn free_skin_slot(&mut self, slot: u32) {
         self.skin.drop_slot(slot);
+        self.left_box.remove(&(slot as usize + BUILTIN_MESHES));
         let idx = slot as usize + BUILTIN_MESHES;
         if idx >= self.meshes.len() {
             return;
@@ -13254,7 +13955,8 @@ impl Renderer {
             #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
             {
                 old.vbuf.destroy();
-                if let Some(ib) = &old.ibuf {
+                // (a skinning slot's index belongs to its mesh)
+                if let Some(ib) = old.ibuf.as_ref().filter(|_| !old.storage) {
                     ib.destroy();
                 }
             }
@@ -13287,6 +13989,7 @@ impl Renderer {
                         m.bounds = bounds;
                         self.pool.flush();
                         queue.write_buffer(&m.vbuf, m.base_vertex as u64 * std::mem::size_of::<Vertex>() as u64, bytemuck::cast_slice(&verts));
+                        self.note_pose(i);
                         return i;
                     }
                 }
@@ -13331,6 +14034,7 @@ impl Renderer {
                         let usage = wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST;
                         if let Some(mesh) = Mesh::try_upload(device, "loaded mesh", &verts, usage, m.cull) {
                             *m = mesh;
+                            self.note_pose(i);
                         }
                     }
                     return i;
@@ -13340,13 +14044,23 @@ impl Renderer {
                     Some(verts) => {
                         m.bounds = bounds;
                         queue.write_buffer(&m.vbuf, m.base_vertex as u64 * std::mem::size_of::<Vertex>() as u64, bytemuck::cast_slice(&verts));
+                        self.note_pose(i);
                         i
                     }
-                    None => self.add_mesh_colored(device, positions, normals, uvs, colors),
+                    None => self.add_posed(device, positions, normals, uvs, colors),
                 }
             }
-            _ => self.add_mesh_colored(device, positions, normals, uvs, colors),
+            _ => self.add_posed(device, positions, normals, uvs, colors),
         }
+    }
+
+    /// `add_mesh_colored` for corners that already are in a pose.
+    fn add_posed(
+        &mut self, device: &wgpu::Device, positions: &[Vec3], normals: &[Vec3], uvs: &[glam::Vec2], colors: &[glam::Vec4],
+    ) -> u32 {
+        let index = self.add_mesh_colored(device, positions, normals, uvs, colors);
+        self.note_pose(index);
+        index
     }
 }
 
@@ -13570,7 +14284,7 @@ impl Renderer {
             let Some(item) = self.items.get_mut(r) else { continue };
             if item.state == ItemState::Dynamic
                 && roblox_editor_core::sim_clock::scenery_since(item.moved).as_secs_f32() >= roblox_editor_core::mech::DYNAMIC_SETTLE_S
-                && item.draws.iter().all(|d| !shows(d) || pass_of(d).is_some())
+                && item.draws.iter().all(|d| !shows(d) || (pass_of(d).is_some() && !self.left_box.contains(&mesh_slot(d))))
             {
                 item.state = ItemState::Pending;
                 self.st.join(*r, item);
@@ -13732,7 +14446,11 @@ impl Renderer {
             ev.scene = None;
         }
         crate::skin::clear_slots();
+        crate::wrap::release();
+        crate::hsr::release();
         self.skin.clear();
+        self.left_box.clear();
+        self.reposed.clear();
 
         // Drop all loaded meshes and release their MeshPool slabs while
         // keeping built-in primitives (0..BUILTIN_MESHES).
@@ -14768,6 +15486,22 @@ fn downscale_rgba_once<'a>(
 #[cfg(test)]
 mod texture_budget_tests {
     use super::*;
+
+    /// A ForceField's quads face the camera the frame was rendered with.
+    #[test]
+    fn a_frames_view_projection_gives_its_cameras_right_and_up() {
+        let mut cam = crate::camera::Camera::default();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 500.0));
+        for (offset, ortho) in [(glam::Vec2::ZERO, false), (glam::Vec2::new(0.3, -0.2), false), (glam::Vec2::ZERO, true)] {
+            cam.set_rotation(glam::Mat3::from_euler(glam::EulerRot::YXZ, 0.7, -0.4, 0.2));
+            cam.ndc_offset = offset;
+            if ortho {
+                cam.ortho = Some((40.0, Default::default()));
+            }
+            let [right, up] = screen_axes(cam.view_proj_reverse_z_rel(rect));
+            assert!(right.distance(cam.right()) < 1e-4 && up.distance(cam.up()) < 1e-4, "{right} {up}");
+        }
+    }
 
     #[test]
     fn webgl_keeps_room_for_walls_after_a_large_surface() {

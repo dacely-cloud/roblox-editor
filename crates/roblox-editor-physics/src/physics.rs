@@ -25,8 +25,12 @@ mod joints;
 mod rays;
 #[path = "physics_variants.rs"]
 mod variants;
+#[path = "physics_prepare.rs"]
+pub mod prepare;
 #[path = "physics_humanoid.rs"]
 pub mod hum_body;
+#[path = "physics_repl.rs"]
+pub mod repl;
 
 // Fixed hasher (FxHash): iteration over these maps decides body creation, removal and
 // stepping order, and under ROBLOX_EDITOR_DETERMINISTIC (counter refs) must be the same on every
@@ -1762,6 +1766,16 @@ impl JournalSource {
     }
 }
 
+/// A spin for a part that has no body yet.
+#[derive(Clone, Copy)]
+struct PendingSpin {
+    w: Vec3,
+    /// Steps it has waited.
+    steps: u8,
+    /// A written AssemblyAngularVelocity, which replaces the spin; else an impulse's change.
+    replaces: bool,
+}
+
 pub struct Physics {
     world: rp::PhysicsWorld,
     /// Root `WorldRoot` container (`None` = `doc.workspace()`, `Some(r)` = a `WorldModel`).
@@ -1872,7 +1886,7 @@ pub struct Physics {
     /// (`set_velocity_apart`): applied after the motion they had in it.
     apart_vel: HashMap<Ref, (Vec3, u8)>,
     /// The same for angular impulses (accumulated spin, frames waited).
-    pending_spin: HashMap<Ref, (Vec3, u8)>,
+    pending_spin: HashMap<Ref, PendingSpin>,
     /// Explosion linear + angular impulses queued after BreakJoints so they
     /// apply once `sync` / `apply_joints` have split broken assemblies into
     /// dynamic bodies (part, linear_impulse, at_world_pos, angular_impulse, frames_left).
@@ -3138,14 +3152,16 @@ impl Physics {
         // random refs the same place went another way on every run.
         let mut all: Vec<Ref> = all.into_iter().filter(|r| !support.contains(r)).collect();
         all.sort_by_cached_key(|r| self.part_order(*r));
-        let mut prev_vel: HashMap<Ref, (Vec3, Vec3)> = HashMap::default();
+        // (with the centre of mass that velocity is of, from the part, which a script may move)
+        let mut prev_vel: HashMap<Ref, (Vec3, Vec3, rp::Vector)> = HashMap::default();
         for r in &all {
             if let Some(b) = self.body_of(*r).and_then(|h| self.world.bodies.get(h)) {
                 if b.is_dynamic() {
                     let v = gv(b.linvel());
                     let w = gv(b.angvel());
                     if v != Vec3::ZERO || w != Vec3::ZERO {
-                        prev_vel.insert(*r, (v, w));
+                        let at = *b.position() * self.parts.get(r).map_or(rp::Pose::IDENTITY, |p| p.local);
+                        prev_vel.insert(*r, (v, w, at.inverse() * b.center_of_mass()));
                     }
                 }
             }
@@ -3281,7 +3297,7 @@ impl Physics {
         doc: &Document,
         group: &[Ref],
         info: &HashMap<Ref, (Xform, Sig)>,
-        prev_vel: &HashMap<Ref, (Vec3, Vec3)>,
+        prev_vel: &HashMap<Ref, (Vec3, Vec3, rp::Vector)>,
         held: bool,
         groups: &GroupSnapshot,
     ) {
@@ -3298,7 +3314,7 @@ impl Physics {
             // (applied after the members' conveyors are read, which it outranks)
             let retained = if !held && !filtered_out && !prev_vel.is_empty() {
                 group.iter().find_map(|r| {
-                    let &(v, _) = prev_vel.get(r)?;
+                    let &(v, ..) = prev_vel.get(r)?;
                     (v != Vec3::ZERO && v.is_finite() && matches!(doc.prop(*r, "Anchored"), Some(Variant::Bool(true))))
                         .then_some(v)
                 })
@@ -3391,19 +3407,19 @@ impl Physics {
         // Seed initial velocity: preserve across dynamic rebuilds, carry over
         // velocity assigned while Anchored = true (e.g. anchored projectiles
         // whose Velocity is set before unanchoring), or read saved Velocity.
-        let mut init_lin = Vec3::ZERO;
-        let mut init_ang = Vec3::ZERO;
+        // Speed, spin and the centre they are of come from one body: the root's, or where that
+        // was at rest the first member's that moved.
+        let moving = std::iter::once(&root).chain(group.iter())
+            .find_map(|r| prev_vel.get(r).filter(|(v, w, _)| v.is_finite() && w.is_finite()).map(|m| (*r, *m)));
+        let (mut init_lin, mut init_ang) = moving.map_or((Vec3::ZERO, Vec3::ZERO), |(_, (v, w, _))| (v, w));
+        let was_centre = moving.map(|(r, (_, _, centre))| pose(&info[&r].0) * centre);
         for &r in std::iter::once(&root).chain(group.iter().filter(|r| **r != root)) {
             let anch = self.anchored_vel.remove(&r);
+            if moving.is_some() {
+                continue;
+            }
             if init_lin == Vec3::ZERO {
-                if let Some((v, w)) = prev_vel.get(&r) {
-                    if v.is_finite() {
-                        init_lin = *v;
-                    }
-                    if init_ang == Vec3::ZERO && w.is_finite() {
-                        init_ang = *w;
-                    }
-                } else if let Some(v) = anch.map(|(v, _)| v).filter(|v| v.is_finite() && *v != Vec3::ZERO) {
+                if let Some(v) = anch.map(|(v, _)| v).filter(|v| v.is_finite() && *v != Vec3::ZERO) {
                     init_lin = v;
                 } else if let Some(v) = vec3_of(doc.prop(r, "AssemblyLinearVelocity"))
                     .or_else(|| vec3_of(doc.prop(r, "Velocity")))
@@ -3531,6 +3547,12 @@ impl Physics {
         // Movers need the mass before the next step computes it.
         if let Some(b) = self.world.bodies.get_mut(body) {
             b.recompute_mass_properties_from_colliders(&self.world.colliders);
+            // What comes off a turning assembly, or stays of it, goes on as fast as the whole
+            // moved where its own centre of mass is.
+            if let Some(was) = was_centre.filter(|_| init_ang != Vec3::ZERO) {
+                let v = init_lin + init_ang.cross(gv(b.center_of_mass()) - gv(was));
+                b.set_linvel(rv(v), true);
+            }
         }
         let (ownership_center, ownership_radius) = {
             // The slot-0 box (STEP §3.4 [S2]: Studio): the
@@ -3615,11 +3637,14 @@ impl Physics {
         let can_collide = ustr("CanCollide");
         let mut trees: Vec<Ref> = Vec::new();
         let mut collide: Vec<Ref> = Vec::new();
+        let paired_by = [ustr("Part0"), ustr("Part1"), ustr("Enabled")];
+        let mut paired: Vec<Ref> = Vec::new();
         let mut all = false;
         let mut changed: Vec<Ref> = Vec::new();
         if !client.visit_marks_for(doc::Reader::ClientPhysics, |m| match *m {
             doc::Mark::Prop(c, name) if name == cframe || name == size => changed.push(c),
             doc::Mark::Prop(c, name) if name == can_collide => collide.push(c),
+            doc::Mark::Prop(c, name) if paired_by.contains(&name) => paired.push(c),
             doc::Mark::Tree(c) => trees.push(c),
             _ => {}
         }) {
@@ -3638,6 +3663,7 @@ impl Physics {
             if all {
                 self.link.nocollide.clear();
             }
+            self.link_note_pairs(client, c2s, &trees, &paired, all);
             for c in collide {
                 if let Some(&s) = c2s.get(&c) {
                     self.link_note_collide(server, client, c, s);
@@ -3926,7 +3952,7 @@ impl Physics {
                     }
                 }
                 doc::Mark::Tree(r) => {
-                    for d in doc.subtree(r) {
+                    for d in doc.walk(r) {
                         self.note_other(doc, d, &mut movers, &mut attachments, &mut terrain);
                         if self.anchored_marks.is_some()
                             && doc.class_of(d).is_some_and(|c| c != "Terrain" && doc::is_a(&c, "BasePart"))
@@ -6167,6 +6193,7 @@ impl Physics {
                 if w != old {
                     self.riders_take_velocity(body);
                 }
+                self.show_humanoid_spin(r, w);
             }
         }
     }
@@ -6538,6 +6565,11 @@ impl Physics {
         }
         if let Some(h) = character.and_then(|m| self.hums.by_model.get(&m)) {
             sv.preview_owned.insert(h.body);
+        }
+        // (In the Physics and Ragdoll states its parts are bodies of their own.)
+        if let Some(a) = character.and_then(|m| self.hums.articulated.get(&m)) {
+            let bodies = a.parts.iter().filter_map(|r| self.parts.get(r)?.asm);
+            sv.preview_owned.extend(bodies.filter_map(|id| Some(self.asms.get(&id)?.body)));
         }
     }
 
@@ -7575,55 +7607,40 @@ impl Physics {
         self.root.is_none() && matches!(self.journal, JournalSource::Cursor { .. })
     }
 
-    /// Angular impulses scripts asked for (BasePart:ApplyAngularImpulse,
-    /// ApplyImpulseAtPosition's turning part): added to the bodies' spin.
+    /// The turns scripts gave, in the order of the calls: AssemblyAngularVelocity writes replace
+    /// a body's spin, angular impulses (BasePart:ApplyAngularImpulse, ApplyImpulseAtPosition's
+    /// turning part) add to it.
     fn take_script_impulses(&mut self, doc_id: u64) {
         if self.is_prediction() {
             // Leave writes to client-only bodies for ClientSim.
-            for (r, v) in live::take_spins_of(doc_id, |r| self.body_of(r).is_some()) {
-                self.set_spin(r, v, true);
-            }
-            for (r, v) in live::take_spin_sets_of(doc_id, |r| self.body_of(r).is_some()) {
-                self.set_spin(r, v, false);
+            for (r, w, add) in live::take_spins_of(doc_id, |r| self.body_of(r).is_some()) {
+                self.set_spin(r, w, add);
             }
             return;
         }
-        let raw_spins = if self.root.is_some() {
-            let parts = &self.parts;
-            live::take_spins_of(doc_id, |r| parts.contains_key(&r))
+        // A part made this frame has no body yet: its turn waits a while for one.
+        // (A living character is one body beside `parts`.)
+        let known = |p: &Self, r: &Ref| p.parts.contains_key(r) || p.hums.of_part.contains_key(r);
+        for (r, spin) in std::mem::take(&mut self.pending_spin) {
+            if known(self, &r) {
+                self.set_spin(r, spin.w, !spin.replaces);
+            } else if spin.steps < 30 {
+                self.pending_spin.insert(r, PendingSpin { steps: spin.steps + 1, ..spin });
+            }
+        }
+        let queued = if self.root.is_some() {
+            live::take_spins_of(doc_id, |r| known(self, &r))
         } else {
             live::take_spins(doc_id)
         };
-        let mut items: Vec<(Ref, Vec3, u8)> = raw_spins.into_iter().map(|(r, dw)| (r, dw, 0)).collect();
-        items.extend(std::mem::take(&mut self.pending_spin).into_iter().map(|(r, (dw, n))| (r, dw, n)));
-        for (r, dw, n) in items {
-            // A part made this frame has no body yet: keep it a while.
-            if !self.parts.contains_key(&r) {
-                if n < 30 {
-                    let e = self.pending_spin.entry(r).or_insert((Vec3::ZERO, n + 1));
-                    e.0 += dw;
-                }
-                continue;
+        for (r, w, add) in queued.into_iter().filter(|(_, w, _)| w.is_finite()) {
+            if known(self, &r) {
+                self.set_spin(r, w, add);
+            } else if let Some(kept) = self.pending_spin.get_mut(&r).filter(|_| add) {
+                kept.w += w;
+            } else {
+                self.pending_spin.insert(r, PendingSpin { w, steps: 1, replaces: !add });
             }
-            self.set_spin(r, dw, true);
-        }
-        // AssemblyAngularVelocity writes replace the spin (a part made
-        // this frame starts still, so the whole value waits as a delta).
-        let raw_sets = if self.root.is_some() {
-            let parts = &self.parts;
-            live::take_spin_sets_of(doc_id, |r| parts.contains_key(&r))
-        } else {
-            live::take_spin_sets(doc_id)
-        };
-        for (r, w) in raw_sets {
-            if !w.is_finite() {
-                continue;
-            }
-            if !self.parts.contains_key(&r) {
-                self.pending_spin.insert(r, (w, 1));
-                continue;
-            }
-            self.set_spin(r, w, false);
         }
     }
 
@@ -8359,9 +8376,8 @@ pub mod live {
     #[derive(Default)]
     struct Shared {
         stats: HashMap<u64, Stats>,
-        spins: HashMap<u64, Vec<(Ref, Vec3)>>,
-        /// AssemblyAngularVelocity writes: the assembly's spin becomes this.
-        spin_sets: HashMap<u64, Vec<(Ref, Vec3)>>,
+        /// Turns scripts gave (`queue_spin`).
+        spins: HashMap<u64, Vec<(Ref, Vec3, bool)>>,
         reached: HashMap<u64, Vec<Ref>>,
         /// RocketPropulsion fired: None flying, Some(point) hovering.
         rockets: HashMap<Ref, Option<Vec3>>,
@@ -8416,7 +8432,6 @@ pub mod live {
         let mut sh = shared();
         sh.stats.remove(&doc);
         sh.spins.remove(&doc);
-        sh.spin_sets.remove(&doc);
         sh.reached.remove(&doc);
         sh.drags.remove(&doc);
         sh.air_impulses.remove(&doc);
@@ -8500,39 +8515,22 @@ pub mod live {
         shared().stats.get(&doc).map(f)
     }
 
-    pub fn queue_spin(doc: u64, r: Ref, dw: Vec3) {
-        shared().spins.entry(doc).or_default().push((r, dw));
+    /// A script gave a part's assembly a turn, from the next step: AssemblyAngularVelocity
+    /// written (`add` = false: it turns at `w`; an anchored part keeps the property instead),
+    /// or an angular impulse's change of it (`add` = true). In the order of the calls.
+    pub fn queue_spin(doc: u64, r: Ref, w: Vec3, add: bool) {
+        shared().spins.entry(doc).or_default().push((r, w, add));
     }
 
-    pub(super) fn take_spins(doc: u64) -> Vec<(Ref, Vec3)> {
+    pub(super) fn take_spins(doc: u64) -> Vec<(Ref, Vec3, bool)> {
         shared().spins.remove(&doc).unwrap_or_default()
     }
 
-    /// The queued angular impulses (`queue_spin`) of `doc` on the parts `mine` picks.
-    pub fn take_spins_of(doc: u64, mine: impl Fn(Ref) -> bool) -> Vec<(Ref, Vec3)> {
+    /// The queued turns (`queue_spin`) of `doc` on the parts `mine` picks.
+    pub fn take_spins_of(doc: u64, mine: impl Fn(Ref) -> bool) -> Vec<(Ref, Vec3, bool)> {
         let mut sh = shared();
         let Some(list) = sh.spins.get_mut(&doc) else { return Vec::new() };
-        let (out, rest): (Vec<_>, Vec<_>) = std::mem::take(list).into_iter().partition(|(r, _)| mine(*r));
-        *list = rest;
-        out
-    }
-
-    /// A script set a part's AssemblyAngularVelocity (its assembly spins at
-    /// `w` from the next step; an anchored part keeps the property instead).
-    pub fn queue_spin_set(doc: u64, r: Ref, w: Vec3) {
-        shared().spin_sets.entry(doc).or_default().push((r, w));
-    }
-
-    pub(super) fn take_spin_sets(doc: u64) -> Vec<(Ref, Vec3)> {
-        shared().spin_sets.remove(&doc).unwrap_or_default()
-    }
-
-    /// The queued AssemblyAngularVelocity writes of `doc` on the parts `mine`
-    /// picks (the owning client's writes on its own character).
-    pub fn take_spin_sets_of(doc: u64, mine: impl Fn(Ref) -> bool) -> Vec<(Ref, Vec3)> {
-        let mut sh = shared();
-        let Some(list) = sh.spin_sets.get_mut(&doc) else { return Vec::new() };
-        let (out, rest): (Vec<_>, Vec<_>) = std::mem::take(list).into_iter().partition(|(r, _)| mine(*r));
+        let (out, rest): (Vec<_>, Vec<_>) = std::mem::take(list).into_iter().partition(|(r, ..)| mine(*r));
         *list = rest;
         out
     }
@@ -9635,8 +9633,9 @@ mod tests {
             }
             m
         }
-        // The same amount of work both ways, in turn, so that a busy machine slows both: `parts`
-        // built in as many batches as it takes, against one.
+        // The same amount of work both ways, in turn, in this thread's own processor
+        // time (a busy machine lets it wait): `parts` built in as many batches as it takes,
+        // against one.
         fn in_turn(parts: usize, small: usize, time: impl Fn(usize) -> f64) -> (f64, f64) {
             let runs = |n: usize| (0..parts / n).map(|_| time(n)).sum::<f64>();
             (0..5).map(|_| (runs(small), runs(parts))).min_by(|a, b| (a.1 / a.0).total_cmp(&(b.1 / b.0))).unwrap()
@@ -9659,9 +9658,9 @@ mod tests {
             for m in &batch {
                 doc.mark_tree(*m);
             }
-            let t = std::time::Instant::now();
+            let t = roblox_editor_core::bench::thread_cpu_ms();
             p.sync(&mut doc);
-            let us = t.elapsed().as_secs_f64() * 1e6;
+            let us = (roblox_editor_core::bench::thread_cpu_ms() - t) * 1e3;
             assert_eq!(p.rebuilt - rebuilt, n as u64, "one assembly a model, nothing else rebuilt");
             assert_eq!(p.parts[&base].collider, base_collider, "the baseplate holding them is untouched");
             assert_eq!(p.parts[&old_part].collider, old_collider, "so is what was there");
@@ -9683,9 +9682,9 @@ mod tests {
             let w = doc.dom.insert(extra, InstanceBuilder::new("WeldConstraint").with_property("Part0", extra).with_property("Part1", chain[0]));
             doc.mark_tree(extra);
             doc.mark_tree(w);
-            let t = std::time::Instant::now();
+            let t = roblox_editor_core::bench::thread_cpu_ms();
             p.sync(&mut doc);
-            let us = t.elapsed().as_secs_f64() * 1e6;
+            let us = (roblox_editor_core::bench::thread_cpu_ms() - t) * 1e3;
             assert_eq!(p.counts().0, 1, "one assembly");
             us
         };
@@ -10330,6 +10329,39 @@ mod tests {
         assert!((xf.pos - root_at.pos).length() < 0.2, "stays where it stood: {:?} from {:?}", xf.pos, root_at.pos);
     }
 
+    /// An impulse adds to a turn written before it in the same frame, and a turn written after
+    /// an impulse replaces it, whether the part has a body already or not.
+    #[test]
+    fn a_written_turn_and_an_impulse_count_in_their_order() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        doc.set_prop_live(ws, ustr("Gravity"), Variant::Float32(0.));
+        let old = [0, 1].map(|i| doc.dom.insert(ws, part("Old", Vec3::new(i as f32 * 9., 20., 0.), false)));
+        let mut p = Physics::new(&mut doc);
+        p.set_fixed_step(true);
+        run(&mut p, &mut doc, 3);
+        let id = doc.id;
+        let give = |r: [Ref; 2]| {
+            live::queue_spin(id, r[0], Vec3::X * 5., false);
+            live::queue_spin(id, r[0], Vec3::X * 3., true);
+            live::queue_spin(id, r[1], Vec3::X * 3., true);
+            live::queue_spin(id, r[1], Vec3::X * 5., false);
+        };
+        give(old);
+        let folder = doc.dom.insert(doc.dom.root_ref(), InstanceBuilder::new("Folder"));
+        let new = [0, 1].map(|i| doc.dom.insert(folder, part("New", Vec3::new(i as f32 * 9., 40., 0.), false)));
+        give(new);
+        run(&mut p, &mut doc, 1);
+        for r in new {
+            doc.reparent_live(r, ws);
+        }
+        run(&mut p, &mut doc, 3);
+        let spins = [old[0], old[1], new[0], new[1]].map(|r| p.part_motion(r).unwrap().1.x);
+        for (spin, want) in spins.into_iter().zip([8., 5., 8., 5.]) {
+            assert!((spin - want).abs() < 0.2, "{spins:?}");
+        }
+    }
+
     #[test]
     fn network_ownership_host_script_launch_survives_idle_boundary() {
         if crate::solver::kind() == crate::solver::SolverKind::Rapier {
@@ -10346,8 +10378,8 @@ mod tests {
             p.set_fixed_step(true);
             run(&mut p, &mut doc, age);
             p.set_velocity(linear, Vec3::X * 2.);
-            live::queue_spin_set(doc.id, angular, Vec3::X * 2.);
-            live::queue_spin(doc.id, impulse, Vec3::X * 2.);
+            live::queue_spin(doc.id, angular, Vec3::X * 2., false);
+            live::queue_spin(doc.id, impulse, Vec3::X * 2., true);
             run(&mut p, &mut doc, 12);
             let x = pos_of(&doc, linear).x;
             assert!(x > 0.3, "stalled at {age} idle frames, x={x}");
@@ -10556,6 +10588,31 @@ mod tests {
         run(&mut p, &mut doc, 6);
         let rose = pos_of(&doc, chassis).y - y;
         assert!((2.0..4.0).contains(&rose), "due to sleep, it rose {rose}");
+    }
+
+    /// What hits a car that sleeps moves it, as it moves one block of the same mass. Before,
+    /// the wheels slept through the tick of the hit, and the joints held the chassis to them
+    /// as to the world: a rock of four times its mass at 100 studs/s stopped dead.
+    #[test]
+    fn a_hit_moves_a_sleeping_car_with_its_wheels() {
+        let (mut doc, _, chassis, wheels) = settling_car(false);
+        let ws = doc.workspace().unwrap();
+        let rock = doc.dom.insert(ws, part("Rock", Vec3::new(40.0, 3.0, 40.0), false).with_property("Size", Vector3::new(6.0, 6.0, 6.0)));
+        let mut p = Physics::new(&mut doc);
+        let state = |p: &Physics, r: Ref| {
+            let i = p.body_of(r).unwrap().into_raw_parts().0 as usize;
+            p.studio.as_ref().unwrap().bodies.persist[i].sleep.state
+        };
+        let slept = (0..900).any(|_| {
+            run(&mut p, &mut doc, 1);
+            state(&p, chassis) == 5 && wheels.iter().all(|w| state(&p, *w) == 5)
+        });
+        assert!(slept, "the car falls asleep");
+        let x = pos_of(&doc, chassis).x;
+        p.set_velocity(rock, Vec3::new(100.0, 0.0, 0.0));
+        run(&mut p, &mut doc, 30);
+        let moved = pos_of(&doc, chassis).x - x;
+        assert!(moved > 10.0, "it moved {moved}");
     }
 
     /// The server's half of a step leaves a player's car where it is, also when a server
@@ -12015,6 +12072,113 @@ mod tests {
             (v.z - (-90.0)).abs() < 1.0,
             "unanchored part should keep velocity assigned while anchored, got {v:?}"
         );
+    }
+
+    /// Parts by name, centre and size, each welded to the first, all in one assembly without gravity.
+    fn welded(parts: &[(&str, Vec3, Vec3)]) -> (Document, Physics, Vec<Ref>, Vec<Ref>) {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        doc.set_prop_live(ws, ustr("Gravity"), Variant::Float32(0.0));
+        let refs: Vec<Ref> = parts.iter()
+            .map(|(name, at, s)| doc.dom.insert(ws, part(name, *at, false).with_property("Size", Vector3::new(s.x, s.y, s.z))))
+            .collect();
+        let welds = refs[1..].iter()
+            .map(|r| doc.dom.insert(*r, InstanceBuilder::new("WeldConstraint").with_property("Part0", Variant::Ref(refs[0])).with_property("Part1", Variant::Ref(*r))))
+            .collect();
+        let mut p = Physics::new(&mut doc);
+        p.sync(&mut doc);
+        (doc, p, refs, welds)
+    }
+
+    /// The speed of `r` at its own centre.
+    fn speed_at(p: &Physics, doc: &Document, r: Ref) -> Vec3 {
+        let b = &p.world.bodies[p.body_of(r).unwrap()];
+        gv(b.linvel()) + gv(b.angvel()).cross(xform_of(doc, r).unwrap().pos - gv(b.center_of_mass()))
+    }
+
+    /// A turning bar loses a piece at its end and one at its middle: every part goes on as fast
+    /// as it moved in the whole, so the momentum stays what it was. A piece that a script puts
+    /// elsewhere in the same moment takes its speed along, not the way it was moved.
+    #[test]
+    fn pieces_of_a_turning_bar_keep_its_momentum() {
+        for moved in [false, true] {
+            let (mut doc, mut p, refs, welds) = welded(&[
+                ("Bar", Vec3::new(0.0, 100.0, 0.0), Vec3::new(8.0, 1.0, 1.0)),
+                ("End", Vec3::new(4.5, 100.0, 0.0), Vec3::ONE),
+                ("Middle", Vec3::new(0.0, 101.0, 0.0), Vec3::ONE),
+            ]);
+            p.set_velocity(refs[0], Vec3::new(30.0, 5.0, 0.0));
+            p.set_angular_velocity(refs[0], Vec3::new(1.0, 6.0, 2.0));
+            let momentum = |p: &Physics| -> Vec3 {
+                let mut bodies: Vec<_> = refs.iter().map(|r| p.body_of(*r).unwrap()).collect();
+                bodies.dedup();
+                bodies.iter().map(|h| p.world.bodies[*h].mass() * gv(p.world.bodies[*h].linvel())).sum()
+            };
+            let before: Vec<Vec3> = refs.iter().map(|r| speed_at(&p, &doc, *r)).collect();
+            let whole = momentum(&p);
+            for w in welds {
+                doc.set_prop_live(w, ustr("Enabled"), Variant::Bool(false));
+            }
+            if moved {
+                doc.set_prop_live(refs[1], ustr("CFrame"), CFrame::new(Vector3::new(500.0, 100.0, 0.0), CFrame::identity().orientation).into());
+            }
+            p.sync(&mut doc);
+            assert!(p.body_of(refs[0]) != p.body_of(refs[1]) && p.body_of(refs[0]) != p.body_of(refs[2]), "three bodies now");
+            for (r, was) in refs.iter().zip(&before) {
+                let now = speed_at(&p, &doc, *r);
+                assert!((now - *was).length() < 1e-3, "a part went on at {now}, not {was} (moved {moved})");
+            }
+            assert!((momentum(&p) - whole).length() < 1e-3 * whole.length(), "momentum {whole} became {}", momentum(&p));
+            assert!((before[1] - before[2]).length() > 20.0, "the end moves otherwise than the middle");
+        }
+    }
+
+    /// Building a turning beam anew, in every step, adds nothing to its speed or its spin.
+    #[test]
+    fn a_turning_beam_built_anew_each_step_gets_no_faster() {
+        let (mut doc, mut p, refs, _) = welded(&[
+            ("Beam", Vec3::new(0.0, 100.0, 0.0), Vec3::new(8.0, 1.0, 1.0)),
+            ("End", Vec3::new(5.5, 100.0, 0.0), Vec3::new(3.0, 1.0, 1.0)),
+        ]);
+        p.set_velocity(refs[0], Vec3::new(10.0, 0.0, 0.0));
+        p.set_angular_velocity(refs[0], Vec3::new(0.0, 6.0, 0.0));
+        let mut rebuilt = 0;
+        for step in 0..600 {
+            let was = p.body_of(refs[0]);
+            doc.set_prop_live(refs[1], ustr("CanCollide"), Variant::Bool(step % 2 == 1));
+            run(&mut p, &mut doc, 1);
+            rebuilt += usize::from(p.body_of(refs[0]) != was);
+            let b = &p.world.bodies[p.body_of(refs[0]).unwrap()];
+            let (v, w) = (gv(b.linvel()).length(), gv(b.angvel()).length());
+            assert!(v < 10.01 && w < 6.01, "step {step}: {v} studs/s, {w} rad/s");
+        }
+        assert!(rebuilt > 590, "built anew only {rebuilt} times");
+    }
+
+    /// A wheel that spins on the spot is welded to a moving car: the new body takes speed, spin
+    /// and their centre from its root's, whichever of the two that is.
+    #[test]
+    fn a_spinning_wheel_welded_to_a_moving_car_mixes_no_speeds() {
+        for wheel_first in [false, true] {
+            let (mut doc, mut p, refs, welds) = welded(&[
+                ("Car", Vec3::new(0.0, 100.0, 0.0), Vec3::new(8.0, 2.0, 4.0)),
+                ("Wheel", Vec3::new(9.0, 100.0, 0.0), Vec3::new(1.0, 2.0, 2.0)),
+            ]);
+            doc.set_prop_live(refs[1], ustr("RootPriority"), Variant::Int32(i32::from(wheel_first)));
+            doc.set_prop_live(welds[0], ustr("Enabled"), Variant::Bool(false));
+            p.sync(&mut doc);
+            p.set_velocity(refs[0], Vec3::new(20.0, 0.0, 0.0));
+            p.set_velocity(refs[1], Vec3::ZERO);
+            p.set_angular_velocity(refs[1], Vec3::new(0.0, 10.0, 0.0));
+            let root = refs[usize::from(wheel_first)];
+            let was = speed_at(&p, &doc, root);
+            doc.set_prop_live(welds[0], ustr("Enabled"), Variant::Bool(true));
+            p.sync(&mut doc);
+            assert_eq!(p.body_of(refs[0]), p.body_of(refs[1]));
+            let spin = gv(p.world.bodies[p.body_of(root).unwrap()].angvel());
+            assert!((speed_at(&p, &doc, root) - was).length() < 1e-3, "the root went on at {}, not {was}", speed_at(&p, &doc, root));
+            assert_eq!(spin.y, if wheel_first { 10.0 } else { 0.0 });
+        }
     }
 
     #[test]

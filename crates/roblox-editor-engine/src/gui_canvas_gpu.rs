@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 use egui::epaint::Mesh;
 use egui_wgpu::wgpu;
+use roblox_editor_render::ahead;
 
 const CANVAS_WGSL: &str = r#"
 struct CanvasUniform {
@@ -340,9 +341,25 @@ struct GpuCanvasPipeline {
     index_cap: u64,
     layered_pipeline: wgpu::RenderPipeline,
     layered_buf: Option<wgpu::Buffer>,
+    /// Its pipelines, which a browser compiles beside the picture.
+    compiled: ahead::Ticket,
+}
+
+/// Has what canvases are drawn with made before the first of them shows.
+pub fn prepare(state: &egui_wgpu::RenderState) {
+    let mut renderer = state.renderer.write();
+    if !renderer.callback_resources.contains::<GpuCanvasPipeline>() {
+        let made = GpuCanvasPipeline::beside(&state.device, renderer.texture_layout());
+        renderer.callback_resources.insert(made);
+    }
 }
 
 impl GpuCanvasPipeline {
+    fn beside(device: &wgpu::Device, texture_layout: &wgpu::BindGroupLayout) -> Self {
+        let made = ahead::make(|| Self::new(device, texture_layout));
+        Self { compiled: ahead::asked(), ..made }
+    }
+
     fn new(device: &wgpu::Device, texture_layout: &wgpu::BindGroupLayout) -> Self {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("canvas_group_gpu"),
@@ -528,6 +545,7 @@ impl GpuCanvasPipeline {
             index_cap,
             layered_pipeline,
             layered_buf: None,
+            compiled: Default::default(),
         }
     }
 
@@ -582,10 +600,15 @@ impl egui_wgpu::CallbackTrait for GpuCanvasBatch {
         }
 
         if !callback_resources.contains::<GpuCanvasPipeline>() {
-            let p = GpuCanvasPipeline::new(device, textures.layout());
+            let p = GpuCanvasPipeline::beside(device, textures.layout());
             callback_resources.insert(p);
         }
         let pipeline = callback_resources.get_mut::<GpuCanvasPipeline>().unwrap();
+        // (still to be drawn: a canvas keeps its picture until it changes)
+        if !pipeline.compiled.ready() {
+            ahead::leave_out();
+            return Vec::new();
+        }
 
         let align = device
             .limits()

@@ -113,6 +113,7 @@ pub const LOOK_DEG_PER_PX: f32 = 0.25;
 // Standalone preview tuning (estimates). Independent of the editor tick
 // rate and the game's PlayerModule. Wheel inputs can be fractional.
 pub const PREVIEW_FLY_SPEED: f32 = 32.0; // studs/s
+pub const PREVIEW_SHAPES_MS: f64 = 4.0; // collision shapes made in one go before Play (a Play pressed meanwhile waits at most for this and the shape in work)
 pub const PREVIEW_SPEED_STEP: f32 = 1.25;
 pub const PREVIEW_SPEED_LIMIT: f32 = 16.0; // multiplier in either direction
 pub const PREVIEW_LOOK_DEG_PER_PX: f32 = 0.1725;
@@ -692,6 +693,8 @@ pub const WATER_PROC_K_MIN: f32 = 3.0;
 pub const WATER_PROC_K_MAX: f32 = 40.0;
 pub const WATER_PROC_MAX_CYCLES: f32 = 6.0;
 pub const WATER_PROC_SLOPE_RMS: f32 = 0.2;
+pub const WATER_PROC_SLOPE_SCALE: f32 = 0.0897757; // gives the 256 px frames WATER_PROC_SLOPE_RMS over the whole loop, so that one frame can be made alone (a test in procedural.rs measures it)
+pub const WATER_PROC_SLOPE_SCALE_HALF: f32 = 0.08763605; // the same for the 128 px ones
 pub const WATER_PROC_ROUGHNESS: f32 = 0.03;
 pub const WATER_PROC_WIND: [f32; 2] = [0.94, 0.34];
 // The largest side of a SurfaceAppearance's packed normal / roughness /
@@ -811,6 +814,7 @@ pub const FX_LIGHT_TOWARD_CAMERA: f32 = 6.0; // studs: a particle's light is rea
 pub const FX_GLASS_MAX_DIST: f32 = 256.0; // studs: see-through parts farther than this don't dim effects (CPU budget, estimated)
 pub const FX_GLASS_MAX: usize = 512; // the nearest see-through parts kept for that per frame (CPU budget)
 pub const FX_GLASS_MIN_ALPHA: f32 = 0.02; // see-through parts more opaque than this dim the effects behind them (round 26: the world GUI pass runs after them)
+pub const FX_OVERDRAW_LOW: f32 = 4.0; // screens of overlapping particles drawn at quality 1 to 3, rising to 38 (phones 31) at 10 and 120 (80) at 21; small ones of large clouds go first (estimated from pictures of one ultimate at 20 / 4 / 2 / 1; Roblox thins particles at low quality but publishes no number)
 pub const FX_PARTICLES_MAX: usize = 100_000; // particles drawn per frame (CPU guard, nearest emitters first); Village fields alone need ~45,000
 pub const FX_MIN_PIXELS: f32 = 0.35; // a particle narrower than this on screen is skipped (it can't cover a pixel centre: the pass has no MSAA)
 pub const FX_PARTICLE_HALF_SIZE: f32 = 1.0; // a particle quad's half-width per stud of Size: Size is its radius (measured: effects place, a Size 4 SquareParticle is 71 px wide in Studio, 35 px with Size as the full width)

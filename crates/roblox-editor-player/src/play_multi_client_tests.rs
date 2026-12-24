@@ -1917,6 +1917,7 @@ fn multi_client_harness_luau_client_targeting() {
         run_frames: Vec::new(),
         run_last: None,
         run_playing: true,
+        scripts: Default::default(),
         finished: false,
         held: 0.0,
     };
@@ -2595,5 +2596,635 @@ fn a_clients_sound_reaches_the_others_only_without_filtering() {
     eval_client(&mut game, 1, "workspace.Song:Play()");
     tick(&mut game, 6);
     assert_eq!(playing(&mut game), "true true true");
+    game.stop_play(&mut ());
+}
+
+/// Scripts read how a body moves, not what one of them once wrote: a body that has come to
+/// rest and sleeps reads 0 on both sides. An anchored part keeps what was written (a conveyor).
+#[test]
+fn a_sleeping_body_reads_as_still_whatever_was_written_to_it() {
+    let mut game = Game::new(None);
+    game.fixed_dt = Some(1.0 / 60.0);
+    game.start_play_multi_joined(1);
+    tick(&mut game, 12);
+    assert_eq!(game.run_luau(Side::Server, r#"
+        local function part(name, size, at, anchored)
+            local p = Instance.new("Part")
+            p.Name, p.Size, p.Position, p.Anchored, p.Parent = name, size, at, anchored, workspace
+            return p
+        end
+        part("Ground", Vector3.new(40, 1, 40), Vector3.new(60, 0, 0), true)
+        part("Belt", Vector3.new(4, 1, 4), Vector3.new(60, 0, 60), true).AssemblyLinearVelocity = Vector3.new(7, 0, 0)
+        part("Rests", Vector3.new(4, 2, 4), Vector3.new(60, 1.5, 0), false)
+    "#), None);
+    tick(&mut game, 30);
+    assert_eq!(game.run_luau(Side::Server, r#"
+        local rests = workspace.Rests
+        rests.AssemblyLinearVelocity = Vector3.new(0, 3, 0)
+        assert(rests.AssemblyLinearVelocity.Y == 3, "written")
+        rests.AssemblyAngularVelocity = Vector3.new(0, 0.5, 0)
+    "#), None);
+    tick(&mut game, 360);
+    let read = "table.concat({tostring(workspace.Rests.AssemblyLinearVelocity), tostring(workspace.Rests.Velocity), \
+        tostring(workspace.Rests.AssemblyAngularVelocity), tostring(workspace.Rests.RotVelocity), \
+        tostring(workspace.Rests:GetVelocityAtPosition(workspace.Rests.Position)), tostring(workspace.Belt.AssemblyLinearVelocity.X)}, ' | ')";
+    let still = "0, 0, 0 | 0, 0, 0 | 0, 0, 0 | 0, 0, 0 | 0, 0, 0 | 7";
+    assert_eq!(eval_server(&mut game, read), still);
+    assert_eq!(eval_client(&mut game, 0, read), still);
+    game.stop_play(&mut ());
+}
+
+/// Turning a falling body leaves its fall alone, also when its velocity was written long before.
+#[test]
+fn turning_a_falling_body_keeps_its_fall() {
+    let mut game = Game::new(None);
+    game.fixed_dt = Some(1.0 / 60.0);
+    game.start_play_multi_joined(1);
+    tick(&mut game, 12);
+    assert_eq!(game.run_luau(Side::Server, r#"
+        local falls = Instance.new("Part")
+        falls.Name, falls.Size, falls.Position, falls.Parent = "Falls", Vector3.new(4, 2, 4), Vector3.new(60, 900, 30), workspace
+    "#), None);
+    tick(&mut game, 6);
+    assert_eq!(game.run_luau(Side::Server, "workspace.Falls.AssemblyLinearVelocity = Vector3.new(20, 0, 0)"), None);
+    tick(&mut game, 60);
+    assert_eq!(game.run_luau(Side::Server, r#"
+        local falls = workspace.Falls
+        local before = falls.AssemblyLinearVelocity
+        assert(before.Y < -100, "falling at " .. before.Y)
+        falls.AssemblyAngularVelocity = Vector3.new(0, 5, 0)
+        assert((falls.AssemblyLinearVelocity - before).Magnitude < 0.01, "the turn changed the fall")
+        assert(falls.AssemblyAngularVelocity.Y == 5, "the turn reads back")
+    "#), None);
+    tick(&mut game, 2);
+    assert_eq!(eval_server(&mut game, "workspace.Falls.AssemblyLinearVelocity.Y < -100"), "true");
+    assert_eq!(eval_server(&mut game, "workspace.Falls.AssemblyAngularVelocity.Y > 4.9"), "true");
+    game.stop_play(&mut ());
+}
+
+/// A client reads how the body of another player moves and turns, in every frame and from the
+/// first frame after it joined.
+#[test]
+fn a_client_reads_how_another_players_character_moves() {
+    let mut game = Game::new(None);
+    game.fixed_dt = Some(1.0 / 60.0);
+    game.start_play_multi_joined(2);
+    tick(&mut game, 30);
+    assert_eq!(game.run_luau_client(1, r#"
+        local hum = game.Players.LocalPlayer.Character.Humanoid
+        local turn = 0
+        game:GetService("RunService").RenderStepped:Connect(function()
+            turn += 0.05
+            hum:Move(Vector3.new(math.cos(turn), 0, math.sin(turn)))
+        end)
+    "#), None);
+    tick(&mut game, 60);
+    let read = "(function() local r = workspace.Player2.HumanoidRootPart return `{r.AssemblyLinearVelocity.Magnitude} {math.abs(r.AssemblyAngularVelocity.Y)}` end)()";
+    let numbers = |text: String| -> (f32, f32) {
+        let mut n = text.split(' ').map(|x| x.parse().unwrap_or(f32::NAN));
+        (n.next().unwrap_or(f32::NAN), n.next().unwrap_or(f32::NAN))
+    };
+    for frame in 0..30 {
+        tick(&mut game, 1);
+        let server = numbers(eval_server(&mut game, read));
+        let other = numbers(eval_client(&mut game, 0, read));
+        assert!(server.0 > 8.0 && server.1 > 1.0, "frame {frame}: the server reads {server:?}");
+        assert!((other.0 - server.0).abs() < 3.0 && (other.1 - server.1).abs() < 1.5, "frame {frame}: the other client reads {other:?}, the server {server:?}");
+    }
+    game.stop_play(&mut ());
+}
+
+/// What a script pays that reads many velocities in a frame.
+/// Run with: cargo test --release -p roblox-editor-player --lib velocity_reads_perf -- --ignored --nocapture
+#[test]
+#[ignore]
+fn velocity_reads_perf() {
+    let mut game = Game::new(None);
+    game.fixed_dt = Some(1.0 / 60.0);
+    game.start_play_multi_joined(1);
+    tick(&mut game, 12);
+    assert_eq!(game.run_luau(Side::Server, r#"
+        for i = 1, 1000 do
+            local part = Instance.new("Part")
+            part.Name, part.Size, part.Position = "Read" .. i, Vector3.new(2, 2, 2), Vector3.new(i % 40 * 6, 5 + i % 3 * 300, i // 40 * 6 + 100)
+            part.Parent = workspace
+            part.AssemblyLinearVelocity = Vector3.new(0, 1, 0)
+        end
+    "#), None);
+    tick(&mut game, 60);
+    let time = |key: &str| format!(r#"(function()
+        local parts, best = {{}}, math.huge
+        for i = 1, 1000 do parts[i] = workspace["Read" .. i] end
+        for _ = 1, 40 do
+            local t = os.clock()
+            for i = 1, 1000 do local _ = parts[i].{key} end
+            best = math.min(best, os.clock() - t)
+        end
+        return math.round(best * 1e6)
+    end)()"#);
+    for key in ["AssemblyLinearVelocity", "AssemblyAngularVelocity", "Velocity", "Position"] {
+        println!("1,000 x {key}: server {} us, client {} us", eval_server(&mut game, &time(key)), eval_client(&mut game, 0, &time(key)));
+    }
+    game.stop_play(&mut ());
+}
+
+/// The next step starts from the place and the speed a script writes, whichever of the
+/// frame's events it writes them in, and that step's PostSimulation reads where it brought
+/// the body: the own character, an NPC, a part of the server and one of the client.
+#[test]
+fn the_step_starts_from_what_a_script_wrote() {
+    let mut game = Game::new(None);
+    game.fixed_dt = Some(1.0 / 60.0);
+    game.start_play_multi_joined(1);
+    tick(&mut game, 60);
+    assert_eq!(game.run_luau(Side::Server, r#"
+        local npc = game.Players:CreateHumanoidModelFromDescription(Instance.new("HumanoidDescription"), Enum.HumanoidRigType.R15)
+        npc.Name = "Npc"
+        npc:PivotTo(CFrame.new(30, 4, 0))
+        npc.Parent = workspace"#), None);
+    tick(&mut game, 60);
+    let part = |x: i32| format!(r#"(function() local p = Instance.new("Part") p.Position = Vector3.new({x}, 300, 0) p.Parent = workspace return p end)()"#);
+    let own = "game.Players.LocalPlayer.Character.HumanoidRootPart";
+    let npc = "workspace.Npc.HumanoidRootPart";
+    let mut wrong = Vec::new();
+    for (what, client, find, before, state) in [
+        ("own character", true, own.to_string(), "Running", "Running"),
+        ("own character in Freefall", true, own.to_string(), "Running", "Freefall"),
+        ("own character going limp", true, own.to_string(), "Running", "Physics"),
+        ("limp own character", true, own.to_string(), "Physics", "Physics"),
+        ("NPC", false, npc.to_string(), "Running", "Running"),
+        ("NPC in Freefall", false, npc.to_string(), "Running", "Freefall"),
+        ("NPC going limp", false, npc.to_string(), "Running", "Physics"),
+        ("limp NPC", false, npc.to_string(), "Physics", "Physics"),
+        ("server part", false, part(50), "", ""),
+        ("client part", true, part(80), "", ""),
+    ] {
+        for event in ["PreSimulation", "Stepped", "PostSimulation", "Heartbeat", "RenderStepped"] {
+            if event == "RenderStepped" && !client {
+                continue;
+            }
+            let code = format!(r#"
+                local RS, count, written, out, links = game:GetService("RunService"), 0, false, {{}}, {{}}
+                local body = {find}
+                local hum = body.Parent:FindFirstChildOfClass("Humanoid")
+                if hum then
+                    hum:ChangeState(Enum.HumanoidStateType["{before}"])
+                    body.CFrame = CFrame.new(body.Position.X, 4, 0)
+                    body.AssemblyLinearVelocity = Vector3.zero
+                end
+                local function write(event)
+                    if event ~= "{event}" then return end
+                    count += 1
+                    if count ~= 20 then return end
+                    written = true
+                    if hum then hum:ChangeState(Enum.HumanoidStateType["{state}"]) end
+                    body.CFrame = CFrame.new(body.Position.X, 60, body.Position.Z)
+                    body.AssemblyLinearVelocity = Vector3.new(0, -60, 0)
+                end
+                for event, read in {{ PreSimulation = "a", PostSimulation = "b", Stepped = "", Heartbeat = "", RenderStepped = "" }} do
+                    if event == "RenderStepped" and not RS:IsClient() then continue end
+                    table.insert(links, RS[event]:Connect(function()
+                        if read ~= "" and written and #out < 8 then
+                            table.insert(out, read .. string.format("%.3f", body.Position.Y))
+                            if #out == 8 then
+                                local v = Instance.new("StringValue")
+                                v.Name, v.Value, v.Parent = "Seen", table.concat(out, " "), workspace
+                                for _, link in links do link:Disconnect() end
+                            end
+                        end
+                        write(event)
+                    end))
+                end
+            "#);
+            assert_eq!(if client { game.run_luau_client(0, &code) } else { game.run_luau(Side::Server, &code) }, None, "{what}");
+            tick(&mut game, 30);
+            let read = "(function() local v = workspace.Seen local s = v.Value v:Destroy() return s end)()";
+            let seen = if client { eval_client(&mut game, 0, read) } else { eval_server(&mut game, read) };
+            println!("{what}, {event}: {seen}");
+            // A step at 60 studs/s and gravity. The first may take up to 7 of 4 quarter steps: a
+            // body solved for the whole step at once drops to single quarters after it, as
+            // Studio's do (`enter_levels`).
+            let (mut at, mut most, mut steps, mut good) = (60.0, 1.95, 0, true);
+            for reading in seen.split(' ') {
+                let y: f32 = reading[1..].parse().unwrap();
+                if reading.starts_with('a') {
+                    good &= (y - at).abs() < 0.01;
+                } else {
+                    good &= (0.9..most).contains(&(at - y));
+                    (at, most, steps) = (y, 1.35, steps + 1);
+                }
+            }
+            if !good || steps < 3 {
+                wrong.push(format!("{what}, {event}: {seen}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    game.stop_play(&mut ());
+}
+
+/// Written in PreSimulation: a dash that moves the body step by step gets on by what each
+/// step wrote, a speed alone moves it in that very step, and Anchored holds it where it was
+/// written from that step on.
+#[test]
+fn a_dash_a_speed_and_an_anchor_count_in_the_step_they_are_written_before() {
+    let mut game = Game::new(None);
+    game.fixed_dt = Some(1.0 / 60.0);
+    game.start_play_multi_joined(1);
+    tick(&mut game, 60);
+    assert_eq!(game.run_luau(Side::Server, r#"
+        local npc = game.Players:CreateHumanoidModelFromDescription(Instance.new("HumanoidDescription"), Enum.HumanoidRigType.R15)
+        npc.Name = "Npc"
+        npc:PivotTo(CFrame.new(30, 4, 0))
+        npc.Parent = workspace"#), None);
+    tick(&mut game, 60);
+    let part = |x: i32| format!(r#"(function() local p = Instance.new("Part") p.Position = Vector3.new({x}, 300, 0) p.Parent = workspace return p end)()"#);
+    let mut wrong = Vec::new();
+    for (what, client, find) in [
+        ("own character", true, "game.Players.LocalPlayer.Character.HumanoidRootPart".to_string()),
+        ("NPC", false, "workspace.Npc.HumanoidRootPart".to_string()),
+        ("server part", false, part(50)),
+        ("client part", true, part(80)),
+    ] {
+        let code = format!(r#"
+            local RS, step, out, from = game:GetService("RunService"), 0, {{}}, nil
+            local body = {find}
+            local a, b
+            a = RS.PreSimulation:Connect(function()
+                step += 1
+                if step > 5 and step <= 10 then
+                    body.CFrame += Vector3.zAxis * 2
+                elseif step == 20 then
+                    body.AssemblyLinearVelocity = Vector3.yAxis * 60
+                elseif step == 30 then
+                    body.CFrame = CFrame.new(body.Position.X, 60, 0)
+                    body.Anchored = true
+                elseif step == 40 then
+                    body.Anchored = false
+                elseif step == 50 then
+                    body.Anchored = true
+                end
+                from = body.Position
+            end)
+            b = RS.PostSimulation:Connect(function()
+                if step > 5 and step <= 10 then
+                    table.insert(out, body.Position.Z)
+                elseif step == 20 then
+                    table.insert(out, body.Position.Y - from.Y)
+                elseif step == 30 or step == 39 then
+                    table.insert(out, body.Position.Y)
+                elseif step == 45 then
+                    table.insert(out, body.Position.Y)
+                elseif step == 50 then
+                    table.insert(out, body.Position.Y - from.Y)
+                    body.Anchored = false
+                    a:Disconnect() b:Disconnect()
+                    local v = Instance.new("StringValue")
+                    v.Name, v.Value, v.Parent = "Seen", "", workspace
+                    for _, n in out do v.Value ..= string.format("%.3f ", n) end
+                end
+            end)
+        "#);
+        assert_eq!(if client { game.run_luau_client(0, &code) } else { game.run_luau(Side::Server, &code) }, None, "{what}");
+        tick(&mut game, 55);
+        let read = "(function() local v = workspace.Seen local s = v.Value v:Destroy() return s end)()";
+        let seen = if client { eval_client(&mut game, 0, read) } else { eval_server(&mut game, read) };
+        println!("{what}, Dash: {seen}");
+        let n: Vec<f32> = seen.split_whitespace().filter_map(|n| n.parse().ok()).collect();
+        let dashes = (1..5).all(|i| (n[i] - n[i - 1] - 2.0).abs() < 0.1);
+        let rises = (0.8..1.95).contains(&n[5]);
+        let held = (n[6] - 60.0).abs() < 1e-2 && (n[7] - 60.0).abs() < 1e-2;
+        // (a part goes on at the speed it had when it was anchored)
+        let freed = (n[8] - 60.0).abs() > 0.05;
+        if !dashes || !rises || !held || !freed || n[9].abs() > 1e-3 {
+            wrong.push(format!("{what}: {seen}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    game.stop_play(&mut ());
+}
+
+/// A client's angular impulse turns its own limp character; one whose character the server
+/// owns turns nothing.
+#[test]
+fn a_client_turns_its_own_limp_character_with_an_impulse() {
+    let turn = |server_owned: bool| -> f32 {
+        let mut game = Game::new(None);
+        game.fixed_dt = Some(1.0 / 60.0);
+        game.start_play_multi_joined(1);
+        tick(&mut game, 60);
+        if server_owned {
+            assert_eq!(game.run_luau(Side::Server, "game.Players:GetPlayers()[1].Character.HumanoidRootPart:SetNetworkOwner(nil)"), None);
+            tick(&mut game, 10);
+        }
+        let limp = r#"
+            local character = game.Players:GetPlayers()[1].Character
+            character.Humanoid:ChangeState(Enum.HumanoidStateType.Physics)
+            character:PivotTo(CFrame.new(0, 100, 0))"#;
+        assert_eq!(if server_owned { game.run_luau(Side::Server, limp) } else { game.run_luau_client(0, limp) }, None);
+        tick(&mut game, 10);
+        assert!(game.play.as_ref().is_some_and(|s| s.character.as_ref().is_some_and(|c| s.physics.is_humanoid_articulated(c.model))), "limp");
+        assert_eq!(game.run_luau_client(0, r#"
+            local root = game.Players.LocalPlayer.Character.HumanoidRootPart
+            root:ApplyAngularImpulse(Vector3.yAxis * root.AssemblyMass * 10)"#), None);
+        tick(&mut game, 5);
+        let read = "game.Players:GetPlayers()[1].Character.HumanoidRootPart.AssemblyAngularVelocity.Magnitude";
+        let spin = eval_server(&mut game, &format!("string.format('%.3f', {read})")).parse().unwrap();
+        game.stop_play(&mut ());
+        spin
+    };
+    let (own, servers) = (turn(false), turn(true));
+    println!("Impulse, Dash: own {own}, the server's {servers}");
+    assert!(own > 1.0 && servers < 0.1, "own {own}, the server's {servers}");
+}
+
+/// What a client makes and fixes to its own walking character (by a Weld, a WeldConstraint, a
+/// Motor6D) is in every event of a frame where the character's pose of that frame has it, and
+/// a part that the character pushes stays ahead of it without jumps. Nothing is there twice.
+#[test]
+fn a_clients_own_parts_keep_up_with_its_character() {
+    let mut game = Game::new(None);
+    game.fixed_dt = Some(1.0 / 60.0);
+    game.start_play_multi_joined(1);
+    tick(&mut game, 90);
+    assert_eq!(game.run_luau_client(0, r#"
+        local RS = game:GetService("RunService")
+        local char = game.Players.LocalPlayer.Character
+        local root, hum = char.HumanoidRootPart, char.Humanoid
+        root.CFrame = CFrame.lookAlong(root.Position, Vector3.xAxis)
+        local function joined(class, name, to, offset)
+            local p = Instance.new("Part")
+            p.Name, p.Size, p.CFrame, p.CanCollide, p.Massless = name, Vector3.one, to.CFrame * offset, false, true
+            local j = Instance.new(class)
+            j.Part0, j.Part1 = to, p
+            if class ~= "WeldConstraint" then j.C0 = offset end
+            p.Parent, j.Parent = workspace, p
+            return function() return (to.CFrame:ToObjectSpace(p.CFrame).Position - offset.Position).Magnitude end
+        end
+        local fixed = {
+            joined("Weld", "Sword", char.RightHand, CFrame.new(0, -2, 0)),
+            joined("WeldConstraint", "Glow", char.RightHand, CFrame.new(0, 1, 0)),
+            joined("Motor6D", "Hat", char.Head, CFrame.new(0, 2, 0)),
+        }
+        local crate = Instance.new("Part")
+        crate.Name, crate.Size, crate.CFrame = "Pushed", Vector3.new(10, 6, 4), CFrame.new(root.Position + Vector3.new(8, 0.3, 0))
+        crate.CustomPhysicalProperties = PhysicalProperties.new(0.02, 0.1, 0)
+        crate.Parent = workspace
+        hum:MoveTo(root.Position + Vector3.new(60, 0, 0))
+        _G.off, _G.near, _G.far, _G.jump, _G.frames = 0, math.huge, 0, 0, 0
+        local frame, was = 0, nil
+        for _, event in { "PreSimulation", "PostSimulation", "Heartbeat", "RenderStepped" } do
+            RS[event]:Connect(function()
+                if event == "PreSimulation" then frame += 1 end
+                if frame < 5 or frame > 150 then return end
+                for _, off in fixed do _G.off = math.max(_G.off, off()) end
+                if event ~= "RenderStepped" or frame < 40 then return end
+                local gap = crate.Position.X - 5 - root.Position.X
+                _G.near, _G.far, _G.frames = math.min(_G.near, gap), math.max(_G.far, gap), _G.frames + 1
+                if was then _G.jump = math.max(_G.jump, math.abs(gap - was)) end
+                was = gap
+            end)
+        end"#), None);
+    tick(&mut game, 170);
+    let seen = eval_client(&mut game, 0, r#"(function()
+        local count = 0
+        for _, d in workspace:GetDescendants() do
+            if table.find({ "Sword", "Glow", "Hat", "Pushed" }, d.Name) then count += 1 end
+        end
+        return string.format("fixed %s, pushed %s, steady %s, frames %d, parts %d", tostring(_G.off < 0.001),
+            tostring(_G.near > 0.8 and _G.far < 1.6), tostring(_G.jump < 0.15), _G.frames, count)
+    end)()"#);
+    assert_eq!(seen, "fixed true, pushed true, steady true, frames 111, parts 4");
+    game.stop_play(&mut ());
+}
+
+/// Runs `client` (with `char`, `root`, `hum`, `start`, `part`, `weld`, `crate` and `ahead` at
+/// hand, the character looking along +X) for `frames`, and returns what it left in `_G.seen`.
+fn with_own_parts(server: &str, client: &str, frames: usize) -> (Game, String) {
+    let mut game = Game::new(None);
+    game.fixed_dt = Some(1.0 / 60.0);
+    game.start_play_multi_joined(1);
+    tick(&mut game, 90);
+    assert_eq!(game.run_luau(Side::Server, server), None);
+    tick(&mut game, 20);
+    let given = r#"
+        local char = game.Players.LocalPlayer.Character
+        local root, hum = char.HumanoidRootPart, char.Humanoid
+        root.CFrame = CFrame.lookAlong(root.Position, Vector3.xAxis)
+        local start = root.Position
+        local function part(size, at, props)
+            local p = Instance.new("Part")
+            p.Size, p.CFrame = size, CFrame.lookAlong(start + at, Vector3.xAxis)
+            for key, value in props or {} do p[key] = value end
+            p.Parent = workspace
+            return p
+        end
+        local function weld(class, a, b)
+            local j = Instance.new(class)
+            j.Part0, j.Part1 = a, b
+            if class ~= "WeldConstraint" then j.C0 = a.CFrame:ToObjectSpace(b.CFrame) end
+            j.Parent = b
+            return j
+        end
+        local function crate(x, density)
+            local c = part(Vector3.new(4, 6, 10), Vector3.new(x, 0.3, 0))
+            c.CustomPhysicalProperties = PhysicalProperties.new(density, 0.1, 0)
+            return c
+        end
+        local function ahead(p) return p.Position.X - start.X end
+        local function walk() hum:MoveTo(start + Vector3.new(200, 0, 0)) end
+    "#;
+    assert_eq!(game.run_luau_client(0, &format!("{given}{client}")), None);
+    tick(&mut game, frames);
+    let seen = eval_client(&mut game, 0, "tostring(_G.seen)");
+    (game, seen)
+}
+
+/// What the client's rigid joints join is the character's body wherever the parts lie: a ring of
+/// them outside the model pushes a crate, whose weight the walk feels. Massless and CanCollide
+/// keep their meaning, and a rope joins nothing.
+#[test]
+fn parts_that_a_client_welds_to_its_character_are_its_body() {
+    let (mut game, seen) = with_own_parts("", r#"
+        local light = { Massless = true }
+        local a, b, c = part(Vector3.one, Vector3.new(3, 0, 0), light), part(Vector3.one, Vector3.new(4, 0, 0), light), part(Vector3.one, Vector3.new(5, 0, 0), light)
+        weld("WeldConstraint", root, a) weld("Weld", a, b) weld("Motor6D", b, c) weld("WeldConstraint", c, a)
+        local mass = root.AssemblyMass
+        local ghost = part(Vector3.one, Vector3.new(7, 0, 0), { Massless = true, CanCollide = false })
+        weld("Weld", root, ghost)
+        local same = root.AssemblyMass == mass
+        local heavy = part(Vector3.one, Vector3.new(0, 5, 0))
+        weld("Weld", root, heavy)
+        local adds = math.abs(root.AssemblyMass - mass - heavy.Mass) < 0.001
+        local roped = part(Vector3.one, Vector3.new(-12, 0, 0))
+        local rope = Instance.new("RopeConstraint")
+        rope.Attachment0, rope.Attachment1, rope.Length = Instance.new("Attachment", heavy), Instance.new("Attachment", roped), 200
+        rope.Parent = heavy
+        local pushed = crate(12, 1)
+        walk()
+        task.delay(3, function()
+            local depth = ahead(c) + 0.5 - (ahead(pushed) - 5)
+            _G.seen = string.format("touching %s, slowed %s, pushed %s, massless %s, mass %s, ghost inside %s, rope apart %s",
+                tostring(math.abs(depth) < 0.1), tostring(ahead(root) < 35), tostring(ahead(pushed) > 20), tostring(same), tostring(adds),
+                tostring(ahead(ghost) > ahead(pushed) - 5), tostring(roped.AssemblyRootPart == roped and math.abs(ahead(roped) + 12) < 1))
+        end)"#, 200);
+    assert_eq!(seen, "touching true, slowed true, pushed true, massless true, mass true, ghost inside true, rope apart true");
+    game.stop_play(&mut ());
+}
+
+/// A part leaves the body in the step its joint is switched off or destroyed, as fast as it moved,
+/// with the walk undisturbed; a joint to something Anchored holds the character for as long as
+/// it is there.
+#[test]
+fn a_part_welded_by_a_client_comes_and_goes_with_its_weld() {
+    let (mut game, seen) = with_own_parts("", r#"
+        local function carried(at) local p = part(Vector3.one, at, { Massless = true }) return p, weld("Weld", root, p) end
+        local off, offWeld = carried(Vector3.new(0, 3, -4))
+        local cut, cutWeld = carried(Vector3.new(0, 3, 4))
+        local gone = carried(Vector3.new(0, 5, 0))
+        walk()
+        local frame, was, jump, step, fell = 0, nil, 0, {}, {}
+        local watch = game:GetService("RunService").Heartbeat:Connect(function()
+            frame += 1
+            if frame > 45 and was then jump = math.max(jump, math.abs(ahead(root) - was - 16 / 60)) end
+            was = ahead(root)
+            for _, p in { off, cut } do
+                if frame == 61 or frame == 62 then
+                    if math.abs(ahead(p) - step[p] - 16 / 60) > 0.01 or math.abs(p.AssemblyLinearVelocity.X - 16) > 0.1 then fell[p] = true end
+                    if p.AssemblyLinearVelocity.Y > -1 or p.AssemblyLinearVelocity.Y < -10 then fell[p] = true end
+                end
+                step[p] = ahead(p)
+            end
+            if frame == 60 then
+                offWeld.Enabled = false
+                cutWeld:Destroy()
+                gone:Destroy()
+                for _, p in { off, cut } do
+                    if math.abs(p.AssemblyLinearVelocity.X - 16) > 0.1 then fell[p] = true end
+                end
+            end
+        end)
+        local ball, hold = carried(root.Position - start + Vector3.new(0, 7, 0))
+        task.wait(1.5)
+        hold:Destroy()
+        ball:ApplyImpulse(Vector3.new(0, 30, 40) * ball.AssemblyMass)
+        task.wait()
+        local thrown = ball.AssemblyLinearVelocity
+        if math.abs(thrown.X - 16) > 0.5 or thrown.Y < 20 then fell[ball] = true end
+        task.wait(0.5)
+        watch:Disconnect()
+        local result = string.format("walk even %s, speed kept %s, left behind %s", tostring(jump < 0.02), tostring(next(fell) == nil),
+            tostring(ahead(off) < ahead(root) - 5 and ahead(cut) < ahead(root) - 5))
+        local link = part(Vector3.one, root.Position - start + Vector3.new(0, 3, 0), { Massless = true })
+        weld("WeldConstraint", root, link)
+        local pole = part(Vector3.one, root.Position - start + Vector3.new(0, 5, 0), { Anchored = true })
+        local held = weld("WeldConstraint", link, pole)
+        task.wait(0.1)
+        local at = root.Position
+        task.wait(0.5)
+        local stood = (root.Position - at).Magnitude < 0.01
+        held:Destroy()
+        task.wait(0.5)
+        _G.seen = string.format("%s, held %s, walks again %s", result, tostring(stood), tostring(ahead(root) - at.X + start.X > 5))"#, 260);
+    assert_eq!(seen, "walk even true, speed kept true, left behind true, held true, walks again true");
+    game.stop_play(&mut ());
+}
+
+/// A part that comes free moves on as the whole did, and a script reads that in the same moment,
+/// before physics has stepped. A weld made and gone again in one moment changes nothing.
+#[test]
+fn a_freed_part_tells_its_speed_at_once() {
+    let (mut game, seen) = with_own_parts("", r#"
+        local a = part(Vector3.new(4, 4, 4), Vector3.new(0, 60, 40))
+        local b = part(Vector3.one, Vector3.new(6, 60, 40))
+        local still = part(Vector3.new(4, 1, 4), Vector3.new(0, -2, -20))
+        local joint = weld("WeldConstraint", a, b)
+        a.AssemblyLinearVelocity, a.AssemblyAngularVelocity = Vector3.new(30, 0, 0), Vector3.new(0, 3, 0)
+        local frame = 0
+        local watch
+        watch = game:GetService("RunService").Heartbeat:Connect(function()
+            frame += 1
+            if frame ~= 30 then return end
+            watch:Disconnect()
+            local whole, spin = b:GetVelocityAtPosition(b.Position), b.AssemblyAngularVelocity
+            joint:Destroy()
+            local now, turn = b.AssemblyLinearVelocity, b.AssemblyAngularVelocity
+            local brief = weld("Weld", b, still)
+            local _ = still.AssemblyLinearVelocity
+            brief:Destroy()
+            local rest, same = still.AssemblyLinearVelocity.Magnitude, b.AssemblyLinearVelocity
+            local was = a.AssemblyLinearVelocity
+            a.AssemblyLinearVelocity += Vector3.new(0, 50, 0)
+            local thrown = a.AssemblyLinearVelocity.Y - was.Y
+            game:GetService("RunService").Heartbeat:Wait()
+            local later = b.AssemblyLinearVelocity
+            _G.seen = string.format("speed %s, turn %s, rest %s, unchanged %s, thrown %s, goes on %s", tostring((now - whole).Magnitude < 0.05 and whole.Magnitude > 20),
+                tostring((turn - spin).Magnitude < 0.01 and spin.Y > 2), tostring(rest < 0.5), tostring((same - now).Magnitude < 0.01), tostring(math.abs(thrown - 50) < 0.01),
+                tostring((later - now).Magnitude < 5 and (later - now).Magnitude > 1))
+        end)"#, 60);
+    assert_eq!(seen, "speed true, turn true, rest true, unchanged true, thrown true, goes on true");
+    game.stop_play(&mut ());
+}
+
+/// A client's weld gives it nothing of the server's, and a car it made itself drives with the
+/// character that is welded to it, by the mover that lies in the car.
+#[test]
+fn a_clients_weld_takes_no_part_of_the_servers_and_drives_its_own_car() {
+    let (mut game, seen) = with_own_parts(r#"
+        local at = game.Players:GetPlayers()[1].Character.HumanoidRootPart.Position
+        for name, z in { Fixed = 8, Far = -60 } do
+            local p = Instance.new("Part")
+            p.Name, p.Size, p.Anchored, p.CFrame = name, Vector3.new(2, 2, 2), name == "Fixed", CFrame.new(at + Vector3.new(0, 0, z))
+            p.Parent = workspace
+            if name == "Far" then p:SetNetworkOwner(nil) end
+        end"#, r#"
+        local far = workspace:WaitForChild("Far")
+        weld("WeldConstraint", root, far)
+        task.wait(0.5)
+        char:PivotTo(root.CFrame + Vector3.new(0, 1.2, 0))
+        local car = part(Vector3.new(8, 1, 8), root.Position - start - Vector3.new(0, 3.6, 0), { CustomPhysicalProperties = PhysicalProperties.new(5, 0, 0) })
+        weld("WeldConstraint", root, car)
+        hum.PlatformStand = true
+        local drive = Instance.new("LinearVelocity")
+        drive.Attachment0, drive.MaxForce, drive.VectorVelocity = Instance.new("Attachment", car), 1e7, Vector3.new(20, 0, 0)
+        drive.Parent = car
+        local from = ahead(car)
+        task.wait(2)
+        local drove = math.abs(ahead(car) - from - 40) < 3 and math.abs(root.AssemblyLinearVelocity.X - 20) < 1
+        local together = math.abs((root.Position - car.Position).Magnitude - 3.6) < 0.01
+        drive.Enabled = false
+        local low = car.Position.Y
+        root.AssemblyLinearVelocity = Vector3.new(0, 40, 0)
+        task.wait(0.15)
+        _G.seen = string.format("drove %s, together %s, thrown %s", tostring(drove), tostring(together), tostring(car.Position.Y > low + 2))"#, 200);
+    let kept = eval_server(&mut game, r#"(function()
+        local at = game.Players:GetPlayers()[1].Character.HumanoidRootPart.Position
+        return tostring(workspace.Fixed.Position.Z > 0 and workspace.Far.Position.X < at.X - 20)
+    end)()"#);
+    assert_eq!((seen.as_str(), kept.as_str()), ("drove true, together true, thrown true", "true"));
+    game.stop_play(&mut ());
+}
+
+/// A client's NoCollisionConstraint holds for a sword it welds to its character from outside the
+/// model, against a bar of the server's and one of its own; a bar without one stops the walk.
+#[test]
+fn a_clients_pair_lets_its_welded_sword_through() {
+    let (mut game, seen) = with_own_parts(r#"
+        local at = game.Players:GetPlayers()[1].Character.HumanoidRootPart.Position
+        for name, x in { Open = 10, Shut = 30 } do
+            local bar = Instance.new("Part")
+            bar.Name, bar.Anchored, bar.Size, bar.Position, bar.Parent = name, true, Vector3.new(1, 3, 30), at + Vector3.new(x, 5, 0), workspace
+        end"#, r#"
+        local sword = part(Vector3.one, Vector3.new(2, 5, 0), { Massless = true })
+        weld("Weld", root, sword)
+        local own = part(Vector3.new(30, 3, 1), Vector3.new(20, 5, 0), { Anchored = true })
+        for _, bar in { workspace:WaitForChild("Open"), own } do
+            local pair = Instance.new("NoCollisionConstraint")
+            pair.Part0, pair.Part1, pair.Parent = sword, bar, sword
+        end
+        walk()
+        task.wait(3)
+        _G.seen = string.format("held at the last bar %s", tostring(ahead(sword) > 28 and ahead(sword) < 29.5))"#, 200);
+    assert_eq!(seen, "held at the last bar true");
     game.stop_play(&mut ());
 }

@@ -891,7 +891,7 @@ pub fn sync(lua: &Lua) -> mlua::Result<()> {
     let since = crate::runtime::process_start();
     // (--fixed-dt: both on the simulated clock, crates/roblox-editor-core/src/sim_clock.rs)
     let elapsed = lua.create_function(move |_, ()| {
-        Ok(roblox_editor_core::sim_clock::seconds().unwrap_or_else(|| since.elapsed().as_secs_f64()))
+        Ok(roblox_editor_core::sim_clock::seconds().unwrap_or_else(|| crate::runtime::script_clock(since)))
     })?;
     name_function(lua, &elapsed, "elapsedTime");
     public.raw_set("ElapsedTime", forwarder(lua, "ElapsedTime", elapsed.clone())?)?;
@@ -1089,6 +1089,43 @@ mod tests {
         for want in wants {
             assert!(out.iter().any(|t| t == want), "missing {want:?} in {out:#?}");
         }
+    }
+
+    /// Nexa's look at a game's cameras hears `ParticleEmitter:Emit(n)` and `:Clear()` from a
+    /// `--luau` chunk by standing in for this host global (nexa: src/tools/roblox/shots/LookProbe.ts,
+    /// whose words these are). Whoever renames it, changes its arguments or binds it early has to
+    /// change that too.
+    #[test]
+    fn a_harness_chunk_hears_emit_through_the_host_global() {
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(Document::new_place(), RunMode::Run));
+        rt.bind_globals().unwrap();
+        let env = super::harness_env(&rt.lua).unwrap();
+        let heard: String = rt
+            .lua
+            .load(
+                r#"
+                local host = getmetatable(getfenv()).__index
+                local emit = type(host) == "table" and host.__rs_particles
+                if not emit then return "no __rs_particles" end
+                local heard = {}
+                host.__rs_particles = function(it, count)
+                    table.insert(heard, it.Name .. " " .. count)
+                    return emit(it, count)
+                end
+                local burst = Instance.new("ParticleEmitter", workspace)
+                burst.Name = "Burst"
+                burst:Emit(7)
+                burst:Emit()
+                burst:Clear()
+                return table.concat(heard, ", ")
+                "#,
+            )
+            .set_environment(env)
+            .eval()
+            .unwrap();
+        rt.leave();
+        assert_eq!(heard, "Burst 7, Burst 16, Burst -1");
     }
 
     #[test]

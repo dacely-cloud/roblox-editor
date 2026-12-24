@@ -425,6 +425,10 @@ pub struct RepMap {
     /// Server parts whose client copy the hand-over buffer moves (play.rs
     /// `handover_frame`, lane DEATH): their physics moves are not copied over.
     pub buffered: rustc_hash::FxHashSet<Ref>,
+    /// Server parts of the character this client simulates limb by limb: the client copy has
+    /// its pose with the step, and a copy of the move arriving later would undo what the
+    /// client's scripts wrote since.
+    pub own_limbs: rustc_hash::FxHashSet<Ref>,
     /// The apply budget (Roblox's client packet budget,
     /// `roblox_editor_core::apply_budget`); whether frames are budgeted (a
     /// realtime run calls `begin_frame`); this frame's time until its step
@@ -781,6 +785,21 @@ impl RepMap {
 
     pub fn s2c_lag(&self) -> f64 {
         self.s2c_lag_s
+    }
+
+    /// When something the server sends now reaches the client, on the clock of `now`.
+    pub fn arrival(&self) -> f64 {
+        self.sim_time + self.s2c_lag_s
+    }
+
+    pub fn now(&self) -> f64 {
+        self.sim_time
+    }
+
+    /// Whether what was sent to arrive at `at` has: all of it, once nothing
+    /// is held back any more.
+    pub fn arrived(&self, at: f64) -> bool {
+        self.s2c_lag_s <= 0.0 || at <= self.sim_time + 1e-9
     }
 
     pub fn c2s_lag(&self) -> f64 {
@@ -1758,7 +1777,7 @@ fn drain(server: &Document, client: &Runtime, map: &mut RepMap, budgeted: bool, 
                 map.queue.pop_front();
                 map.frame_items += 1;
                 map.queued_props.remove(&(r, RepKey::Prop(cframe)));
-                if map.buffered.contains(&r) || !seen_props.insert((r, RepKey::Prop(cframe))) {
+                if map.buffered.contains(&r) || map.own_limbs.contains(&r) || !seen_props.insert((r, RepKey::Prop(cframe))) {
                     continue;
                 }
                 let (Some(&target), Some(value)) = (
@@ -1782,10 +1801,13 @@ fn drain(server: &Document, client: &Runtime, map: &mut RepMap, budgeted: bool, 
                     if let Some(i) = d.dom.get_by_ref_mut(target) {
                         // Respect local client-side Anchored = true edits so
                         // anchoring a moving part in Client view freezes it.
-                        let locally_anchored = matches!(
-                            i.properties.get(&ustr("Anchored")),
-                            Some(Variant::Bool(true))
-                        );
+                        // (Not one that the server anchored on its way: that
+                        // ends where the server has it.)
+                        let anchored = |i: &rbx_dom_weak::Instance| {
+                            matches!(i.properties.get(&ustr("Anchored")), Some(Variant::Bool(true)))
+                        };
+                        let locally_anchored =
+                            anchored(i) && !server.dom.get_by_ref(r).is_some_and(anchored);
                         let wire_val = match value {
                             Variant::CFrame(cf) => Variant::CFrame(replicated_cframe(cf, false)),
                             other => other.clone(),
@@ -2953,6 +2975,94 @@ mod tests {
         s.lua.load("Instance.new('Folder', game:GetService('LocalizationService')).Name = 'Ready'").exec().unwrap();
         sync(&s, &c, &mut map, false);
         c.lua.load("assert(game:FindService('LocalizationService'):FindFirstChild('Ready'))").exec().unwrap();
+    }
+
+    /// The solver keeps what a constraint and its attachments say until a mark names
+    /// them (physics_joints.rs `SjCache`): every script write that changes a value
+    /// leaves one, on the side that wrote and on the client it replicates to.
+    #[test]
+    fn every_write_to_a_constraint_or_its_attachment_leaves_a_mark() {
+        use roblox_editor_core::doc::{Mark, Marks, Reader};
+        let (s, c, mut map) = pair();
+        s.lua.load(r#"
+            for i = 1, 3 do
+                local p = Instance.new("Part") p.Name = "P" .. i p.Position = Vector3.new(4 * i, 9, 0) p.Anchored = true
+                Instance.new("Attachment").Parent = p
+                p.Parent = workspace
+            end
+            local kinds = { "HingeConstraint", "BallSocketConstraint", "RopeConstraint", "AlignPosition" }
+            for _, kind in kinds do
+                local j = Instance.new(kind) j.Name = kind
+                j.Attachment0, j.Attachment1 = workspace.P1.Attachment, workspace.P2.Attachment
+                j.Parent = workspace
+            end
+        "#).exec().unwrap();
+        sync(&s, &c, &mut map, false);
+        const NAMES: [&str; 5] = ["Attachment", "HingeConstraint", "BallSocketConstraint", "RopeConstraint", "AlignPosition"];
+        let look = |side: &Runtime| {
+            let mut w = side.world_mut().unwrap();
+            let marks = w.dm().marks_for(Reader::SolverJoints);
+            let d = w.d();
+            let ws = d.workspace().unwrap();
+            let values: Vec<_> = NAMES
+                .iter()
+                .filter_map(|n| d.find_named(ws, n))
+                .flat_map(|r| {
+                    let known = &roblox_editor_core::doc::db().classes;
+                    let class = d.class_of(r).unwrap();
+                    let mut names: Vec<_> = d.dom.get_by_ref(r).unwrap().properties.iter().map(|(k, _)| *k).collect();
+                    names.extend(known[class.as_str()].default_properties.keys().map(|k| ustr(k)));
+                    names.sort_unstable_by_key(|k| k.as_str());
+                    names.dedup();
+                    names.into_iter().map(move |k| ((r, k), d.prop_key(r, k)))
+                })
+                .collect();
+            (marks, values.into_iter().collect::<std::collections::HashMap<_, _>>())
+        };
+        let writes = [
+            "workspace.P1.Attachment.CFrame = CFrame.new(0, 1, 0)",
+            "workspace.P1.Attachment.Position = Vector3.new(0, 2, 0)",
+            "workspace.P1.Attachment.WorldPosition = Vector3.new(1, 2, 3)",
+            "workspace.P1.Attachment.WorldCFrame = CFrame.new(3, 2, 1) * CFrame.Angles(1, 0, 0)",
+            "workspace.P1.Attachment.Orientation = Vector3.new(0, 45, 0)",
+            "workspace.P1.Attachment.Axis = Vector3.yAxis",
+            "workspace.P1.Attachment:SetAxis(Vector3.zAxis)",
+            "workspace.P1.Attachment.SecondaryAxis = Vector3.xAxis",
+            "workspace.HingeConstraint.Attachment1 = workspace.P3.Attachment",
+            "workspace.HingeConstraint.Attachment1 = nil",
+            "workspace.HingeConstraint.ActuatorType = Enum.ActuatorType.Motor",
+            "workspace.HingeConstraint.LimitsEnabled = true",
+            "workspace.HingeConstraint.LimitsEnabled = false",
+            "workspace.HingeConstraint.AngularVelocity = 3",
+            "workspace.HingeConstraint.Enabled = false",
+            "workspace.BallSocketConstraint.UpperAngle = 12",
+            "workspace.BallSocketConstraint.TwistLimitsEnabled = true",
+            "workspace.RopeConstraint.Length = 3",
+            "workspace.RopeConstraint.WinchEnabled = true",
+            "workspace.AlignPosition.Mode = Enum.PositionAlignmentMode.OneAttachment",
+            "workspace.AlignPosition.Position = Vector3.new(7, 7, 7)",
+            "workspace.AlignPosition.RigidityEnabled = true",
+        ];
+        let (_, mut on_server) = look(&s);
+        let (_, mut on_client) = look(&c);
+        let mut seen = [0; 3];
+        for (from, writer) in [(0, &s), (1, &c)] {
+            for write in writes {
+                writer.lua.load(write).exec().unwrap();
+                sync(&s, &c, &mut map, false);
+                for (side, (runtime, before)) in [(&s, &mut on_server), (&c, &mut on_client)].into_iter().enumerate() {
+                    let (marks, now) = look(runtime);
+                    let Marks::Some(marks) = marks else { panic!("the journal was lost: {write}") };
+                    for (&(r, k), v) in now.iter().filter(|(at, v)| before.get(at) != Some(v)) {
+                        assert!(marks.contains(&Mark::Prop(r, k)), "{write} from {from} at {side}: no mark for {k}, now {v:?}");
+                        seen[from + side] += 1;
+                    }
+                    *before = now;
+                }
+            }
+        }
+        // (the server's own, those that arrive, the client's own)
+        assert!(seen[0] >= 20 && seen[1] >= 20 && seen[2] >= 1, "{seen:?}");
     }
 
     /// A SeatWeld the server adds under a VehicleSeat fills the client's

@@ -88,10 +88,8 @@ fn actor(game: &Game, picture: Rect, model: Ref) -> Option<Value> {
         return None;
     }
     let to_camera = (cam.pos - head.xf.pos).normalize_or_zero();
-    // Hair and a hat belong to a face. An arm and what a hand holds hide it as anybody else's would.
-    let held = held(doc, model);
-    let worn: HashSet<Ref> = own.iter().copied().filter(|r| !held.contains(r)).collect();
-    let covered = covered(game, &head, to_camera, &worn);
+    let covered = covered(game, &head, to_camera, &own);
+    let mouth_hidden = face_known.then(|| mouth(game, &head, to_camera, &own)).flatten();
     let outside = !face.as_ref().is_some_and(visible);
     let rounded = |b: [f32; 4]| b.map(|v| round(f64::from(v), 1e4));
     Some(json!({
@@ -103,7 +101,8 @@ fn actor(game: &Game, picture: Rect, model: Ref) -> Option<Value> {
         // Which side is the front is only known of a head.
         "facing": face_known.then(|| round(f64::from((-head.xf.rot.z_axis).dot(to_camera)), 1e3)),
         // The share of the mouth behind something, while its front looks this way.
-        "mouth": face_known.then(|| mouth(game, &head, to_camera, &worn)).flatten().map(|v| round(v, 1e2)),
+        "mouth": mouth_hidden.map(|v| round(v, 1e2)),
+        "own": face_known.then(|| own_before(game, model, &head, to_camera, &own, (covered, mouth_hidden))).flatten(),
         "at": head.xf.pos.to_array().map(|v| round(f64::from(v), 1e3)),
     }))
 }
@@ -244,6 +243,33 @@ fn mouth(game: &Game, head: &Part, to_camera: Vec3, own: &HashSet<Ref>) -> Optio
         len > 1e-3 && drawn_before(game, cam.pos, way / len, len - 0.05, own)
     };
     Some(MOUTH.iter().filter(blocked).count() as f64 / MOUTH.len() as f64)
+}
+
+/// The shares of a face and its mouth with the person's own arms, and what they
+/// hold, counted before them as well. None while these cover neither. It stands
+/// apart from `covered`, because people eat, play and hide their faces on purpose.
+/// `others` is what everything outside the person covers of both.
+fn own_before(
+    game: &Game,
+    model: Ref,
+    head: &Part,
+    to_camera: Vec3,
+    own: &HashSet<Ref>,
+    others: (usize, Option<f64>),
+) -> Option<Value> {
+    let held = held(&game.doc, model);
+    if held.is_empty() {
+        return None;
+    }
+    // Hair and a hat belong to a face.
+    let worn: HashSet<Ref> = own.iter().copied().filter(|r| !held.contains(r)).collect();
+    let (face, lips) = (covered(game, head, to_camera, &worn), mouth(game, head, to_camera, &worn));
+    ((face, lips) != others).then(|| {
+        json!({
+            "covered": round(face as f64 / POINTS.len() as f64, 1e2),
+            "mouth": lips.map(|v| round(v, 1e2)),
+        })
+    })
 }
 
 /// The arms of a character and all that is fixed to them: sleeves, and what a

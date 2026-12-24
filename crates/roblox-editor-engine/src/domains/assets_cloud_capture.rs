@@ -21,6 +21,8 @@ pub fn ask()->bool {
     let ask=!queue.pending.is_empty()&&!queue.waiting;
     queue.waiting|=ask;ask
 }
+/// Whoever was asked is gone with its picture: the next `ask` asks again.
+pub fn ask_again() {FRAMES.lock().unwrap_or_else(|e|e.into_inner()).waiting=false;}
 pub fn answer(picture:Result<Vec<u8>,String>) {
     let mut queue=FRAMES.lock().unwrap_or_else(|e|e.into_inner());
     queue.waiting=false;

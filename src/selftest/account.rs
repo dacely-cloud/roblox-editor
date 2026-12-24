@@ -166,10 +166,8 @@ impl SelfTest {
             }
             89 => {
                 let fit = character(ed).map(|m| roblox_editor_render::wrap::fitted(&ed.game.doc, m));
-                let pending = !matches!(
-                    fit,
-                    Some(roblox_editor_render::wrap::Lookup::Ready(_) | roblox_editor_render::wrap::Lookup::Failed(_))
-                ) || !ed.game.draw_cache.waiting.is_empty();
+                let pending = !matches!(fit, Some(roblox_editor_render::wrap::Lookup::Ready(_)))
+                    || !ed.game.draw_cache.waiting.is_empty();
                 if (pending && waited < 90) || since < 90 {
                     return false;
                 }
@@ -306,12 +304,13 @@ impl SelfTest {
         ok &= loaded;
         match fit {
             Some(roblox_editor_render::wrap::Lookup::Ready(fit)) => {
+                let pieces: Vec<_> = fit.garments.iter().flat_map(|g| g.pieces()).collect();
                 let parts: std::collections::HashSet<_> =
-                    fit.pieces.iter().map(|p| p.part).collect();
+                    pieces.iter().map(|p| p.part).collect();
                 // How much of the garment lies outside each body part's box
                 // (a fitted jacket covers the body rather than sinking in).
                 let (mut outside, mut total) = (0usize, 0usize);
-                for p in &fit.pieces {
+                for p in &pieces {
                     let size =
                         roblox_editor_render::scene::vec3_of(doc.prop(p.part, "Size")).unwrap_or(glam::Vec3::ONE);
                     for v in &p.positions {
@@ -329,15 +328,15 @@ impl SelfTest {
                 let (hits, n) = fit.matched.first().copied().unwrap_or((0, 0));
                 notes.push(format!(
                     "fitted: {hits} of {n} inner-cage points paired with the body cages by UV, {} pieces on {} body parts, {:.0}% of the garment's vertices outside the body boxes",
-                    fit.pieces.len(),
+                    pieces.len(),
                     parts.len(),
                     frac * 100.0
                 ));
                 ok &= n > 0 && hits * 10 >= n * 9 && parts.len() >= 5 && frac > 0.6;
-            }
-            Some(roblox_editor_render::wrap::Lookup::Failed(e)) => {
-                ok = false;
-                notes.push(format!("fitting failed: {e}"));
+                if !fit.failed.is_empty() {
+                    ok = false;
+                    notes.push(format!("fitting failed: {}", fit.failed.join(", ")));
+                }
             }
             other => {
                 ok = false;

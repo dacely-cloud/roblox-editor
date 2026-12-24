@@ -2,6 +2,9 @@
 //! supplies a new file in its private staging directory and owns cancellation
 //! of the process group and that directory if it kills the player.
 mod soundtrack;
+use super::patience::Patience;
+use crate::game::{FilmPass, Game};
+use roblox_editor_core::sim_clock;
 use roblox_editor_engine::audio::export::{Speaker, PLAY_HZ};
 use std::env;
 use std::fs::{self, File};
@@ -9,6 +12,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 
 const MAX_BYTES: u64 = 128 * 1024 * 1024;
 
@@ -113,6 +117,8 @@ impl Request {
             elapsed: 0,
             written: 0,
             keep: false,
+            moment: Moment::Next,
+            patience: Patience::default(),
         };
         let child = Command::new("ffmpeg")
             .args([
@@ -159,6 +165,14 @@ impl Request {
 /// says it, because an MP4 without a soundtrack looks finished.
 static HEARD: AtomicBool = AtomicBool::new(false);
 
+/// What the first frame lacks that was written without something that never
+/// finished loading (`Game::loading_names`).
+static MISSING: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+pub(crate) fn missing() -> Vec<String> {
+    MISSING.lock().unwrap().clone()
+}
+
 /// Read with the last Play tick of a video, whose own samples follow after it.
 pub(crate) fn heard() -> bool {
     HEARD.load(Ordering::Relaxed)
@@ -172,11 +186,60 @@ pub(super) struct Encoder {
     elapsed: u32,
     written: u32,
     keep: bool,
+    moment: Moment,
+    patience: Patience,
+}
+
+/// What the next pass does with the moment of a frame.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Moment {
+    /// Play goes on to it.
+    Next,
+    /// It stands still, undrawn, until what it shows is there.
+    Loading,
+    /// It is drawn again, complete.
+    Again,
 }
 
 impl Encoder {
     pub(super) fn last_tick(&self) -> bool {
         self.elapsed + 1 == self.request.ticks
+    }
+
+    /// Whether Play stands still in this pass.
+    pub(super) fn holds(&self) -> bool {
+        self.moment != Moment::Next
+    }
+
+    /// Before a pass: whether Play goes on.
+    pub(super) fn before(&self, game: &mut Game) {
+        sim_clock::hold(self.holds());
+        game.film = self.holds().then(|| FilmPass { draw: self.moment == Moment::Again, ..FilmPass::default() });
+    }
+
+    /// After a pass: whether the moment is over. One that is a frame of the
+    /// video stands still until it was drawn with all that it shows.
+    pub(super) fn complete(&mut self, game: &Game) -> bool {
+        if self.elapsed + 1 != self.request.next_tick(self.written) {
+            return true;
+        }
+        let waits = self.patience.waits(game.loading_left());
+        if self.patience.gave_up() {
+            let mut missing = MISSING.lock().unwrap();
+            if missing.is_empty() {
+                *missing = game.loading_names();
+            }
+        }
+        self.moment = match self.moment {
+            _ if waits => {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                Moment::Loading
+            }
+            Moment::Loading => Moment::Again,
+            Moment::Again if !game.film_drawn => Moment::Again,
+            _ => Moment::Next,
+        };
+        self.moment == Moment::Next
     }
 
     /// The next Play tick is not one of the video's frames. Loading passes

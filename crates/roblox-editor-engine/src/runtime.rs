@@ -326,6 +326,23 @@ pub fn in_simulation() -> bool {
     SIM_RUNNING.load(std::sync::atomic::Ordering::Relaxed) != 0 && IN_SIMULATION.with(|c| c.get())
 }
 
+/// A velocity a script asked for: written (AssemblyLinearVelocity), or a push.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct VelocityRequest {
+    pub part: Ref,
+    /// What the part has now, for all this script's side knows.
+    pub velocity: Vec3,
+    /// For a push (ApplyImpulse): what it adds to the speed the part has when
+    /// it gets there.
+    pub push: Option<Vec3>,
+}
+
+impl VelocityRequest {
+    pub fn written(part: Ref, velocity: Vec3) -> Self {
+        Self { part, velocity, push: None }
+    }
+}
+
 // Keep the engine's single field inventory. A new field must belong to the
 // movable side state or to exactly one VM; channels type-check that split.
 macro_rules! world_fields {
@@ -558,12 +575,14 @@ side {
     pub stitch: crate::stitch::Stitch,
     /// Instances were reparented, created or destroyed.
     pub structure_changed: bool,
-    pub destroyed: crate::lent::Lent<HashSet<Ref>>,
+    pub destroyed: crate::lent::Lent<rustc_hash::FxHashSet<Ref>>,
     pub output: Vec<(Level, String)>,
     /// Velocities read from physics (AssemblyLinearVelocity).
     pub velocities: crate::lent::Lent<rustc_hash::FxHashMap<Ref, Vec3>>,
+    /// Parts that physics has moved: one of them that `velocities` does not name is at rest.
+    pub moved: crate::lent::Lent<rustc_hash::FxHashSet<Ref>>,
     /// Velocities scripts asked for.
-    pub velocity_requests: Vec<(Ref, Vec3)>,
+    pub velocity_requests: Vec<VelocityRequest>,
     /// Humanoids that died this frame.
     pub died: Vec<Ref>,
     /// Humanoids walking to a MoveTo point (or WalkToPoint) this side asked
@@ -642,7 +661,9 @@ side {
     pub item_changed: bool,
     /// Native class filters on game.DescendantAdded / DescendantRemoving
     /// for engine domains (`class_signals`): (classes, class -> matches).
-    pub class_watches: Vec<(Vec<String>, HashMap<rbx_dom_weak::Ustr, bool>)>,
+    pub class_watches: Vec<ClassWatch>,
+    /// Class -> the watches it is of, dropped as a watch is added.
+    class_watch_of: rustc_hash::FxHashMap<rbx_dom_weak::Ustr, std::sync::Arc<[usize]>>,
     /// Engine requests scripts made this frame, handled by the play session.
     pub requests: ext::Requests,
     /// What the play session tells scripts about the mouse, sounds, etc.
@@ -651,7 +672,7 @@ side {
     pub started: crate::lent::Lent<HashSet<Ref>>,
     /// Unparented instances the collector (`Runtime::collect`) looks at:
     /// freed with their subtree once no Lua value of any of them is left.
-    pub orphans: HashSet<Ref>,
+    pub orphans: rustc_hash::FxHashSet<Ref>,
     /// Instances freed so far (`collect`), for ROBLOX_EDITOR_MEMSTATS.
     pub freed: u64,
     /// Scripts parented (or enabled) where Roblox runs them, started at the next dispatch.
@@ -782,6 +803,45 @@ side {
 }
 
 impl World {
+    /// A script pushes `part`, of the assembly of `root`: its speed changes by
+    /// `push`, on top of what was asked for this frame.
+    pub fn push_part(&mut self, part: Ref, root: Ref, push: Vec3) {
+        let asked = self.velocity_requests.iter().rev().find(|q| q.part == root || q.part == part).map(|q| q.velocity);
+        let known = asked
+            .or_else(|| domains::world::part::settled_speed(self, root))
+            .or_else(|| self.velocities.get(&part).copied())
+            .unwrap_or(Vec3::ZERO);
+        self.velocity_requests.push(VelocityRequest { part, velocity: known + push, push: Some(push) });
+    }
+
+    /// Takes over the velocities of the parts that a physics step left moving.
+    pub fn take_velocities(&mut self, stepped: rustc_hash::FxHashMap<Ref, Vec3>) {
+        let moved = &mut *self.moved;
+        let room = moved.capacity();
+        moved.extend(stepped.keys().copied());
+        if moved.capacity() > room {
+            // (it only grows, so destroyed parts leave here)
+            if let Some(d) = self.doc.as_ref() {
+                moved.retain(|r| d.exists(*r));
+            }
+        }
+        *self.velocities = stepped;
+        if let Some(d) = self.doc.as_ref() {
+            domains::world::part::settle(d);
+        }
+    }
+
+    /// A script gave `part` this velocity. A part outside the world keeps it for the body it
+    /// gets there, whatever its last body did.
+    pub(crate) fn velocity_written(&mut self, part: Ref, v: Vec3) {
+        self.velocities.insert(part, v);
+        let d = self.d();
+        domains::world::part::speed_written(d, part);
+        if self.moved.contains(&part) && !d.workspace().is_some_and(|ws| d.is_ancestor(ws, part)) {
+            self.moved.remove(&part);
+        }
+    }
+
     /// Whether a script at its current place runs on this side, as Roblox
     /// decides: Scripts (Legacy / Server) under Workspace or
     /// ServerScriptService on the server; LocalScripts under the player's
@@ -2368,6 +2428,7 @@ impl World {
             message_out_depth: 0,
             errored_script: None,
             velocities: Default::default(),
+            moved: Default::default(),
             velocity_requests: Vec::new(),
             died: Vec::new(),
             walking: Default::default(),
@@ -2398,6 +2459,7 @@ impl World {
             summary_refs: Default::default(),
             item_changed: false,
             class_watches: Vec::new(),
+            class_watch_of: Default::default(),
             abs_seen: HashMap::new(),
             scroll_seen: HashMap::new(),
             text_seen: HashMap::new(),
@@ -2446,7 +2508,7 @@ impl World {
             requests: Default::default(),
             input: Default::default(),
             started: Default::default(),
-            orphans: HashSet::new(),
+            orphans: Default::default(),
             freed: 0,
             to_start: Vec::new(),
             queued_sources: HashMap::new(),
@@ -2663,15 +2725,16 @@ impl World {
     /// Whether any registered `class_signals` watch matches `class` (cached per `Ustr`).
     #[inline]
     pub(crate) fn watches_class(&mut self, class: rbx_dom_weak::Ustr) -> bool {
-        for (classes, cache) in self.class_watches.iter_mut() {
-            let hit = *cache
-                .entry(class)
-                .or_insert_with(|| classes.iter().any(|c| doc::is_a(&class, c)));
-            if hit {
-                return true;
-            }
-        }
-        false
+        !self.class_watches.is_empty() && !self.watches_of(class).is_empty()
+    }
+
+    /// The class watches (`class_signals`) an instance of `class` is one of.
+    fn watches_of(&mut self, class: rbx_dom_weak::Ustr) -> &std::sync::Arc<[usize]> {
+        let watches = &self.class_watches;
+        self.class_watch_of.entry(class).or_insert_with(|| {
+            let hit = |w: &ClassWatch| w.classes.iter().any(|c| doc::is_a(&class, c));
+            watches.iter().enumerate().filter(|(_, w)| hit(w)).map(|(i, _)| i).collect()
+        })
     }
 
     fn forget_layout_listener(&mut self, r: Ref) {
@@ -4461,6 +4524,13 @@ fn checked(lua: &Lua, r: mlua::Result<MultiValue>) -> mlua::Result<MultiValue> {
     Ok(out)
 }
 
+/// One `class_signals`: its classes and the events it fires on `game`.
+pub struct ClassWatch {
+    classes: Vec<String>,
+    added: rbx_dom_weak::Ustr,
+    removing: rbx_dom_weak::Ustr,
+}
+
 /// For engine domains that keep up with a few classes in the DataModel:
 /// signals on `game` that fire like DescendantAdded / DescendantRemoving,
 /// but only for instances that are one of `classes` (IsA), decided here
@@ -4469,8 +4539,14 @@ fn checked(lua: &Lua, r: mlua::Result<MultiValue>) -> mlua::Result<MultiValue> {
 pub fn class_signals(lua: &Lua, classes: Vec<String>) -> mlua::Result<(Value, Value, usize)> {
     let (root, id) = {
         let mut w = world(lua)?;
-        w.class_watches.push((classes, HashMap::new()));
-        (w.d().dom.root_ref(), w.class_watches.len() - 1)
+        let id = w.class_watches.len();
+        w.class_watches.push(ClassWatch {
+            classes,
+            added: ustr(&format!("ClassAdded:{id}")),
+            removing: ustr(&format!("ClassRemoving:{id}")),
+        });
+        w.class_watch_of.clear();
+        (w.d().dom.root_ref(), id)
     };
     Ok((
         signal(lua, root, &format!("ClassAdded:{id}"))?,
@@ -4532,21 +4608,6 @@ pub(crate) fn hears(lua: &Lua, r: Ref, event: &str) -> bool {
             Err(_) => true, // a native caller owns World; let fire route to the listening VMs
             Ok(None) => false,
         }
-}
-
-/// The class watches (`class_signals`) that instance `d` is one of.
-fn class_watch_hits(w: &mut World, d: Ref) -> Vec<usize> {
-    let Some(class) = w.d().class_of(d) else { return Vec::new() };
-    let mut out = Vec::new();
-    for (i, (classes, cache)) in w.class_watches.iter_mut().enumerate() {
-        let hit = *cache
-            .entry(class)
-            .or_insert_with(|| classes.iter().any(|c| doc::is_a(&class, c)));
-        if hit {
-            out.push(i);
-        }
-    }
-    out
 }
 
 pub(crate) fn signal(lua: &Lua, r: Ref, name: &str) -> mlua::Result<Value> {
@@ -7195,7 +7256,7 @@ fn fire_parent_signals_slice_ex(
     // node right after its ancestors' (Studio's order, hierarchy and
     // collection_updates in REE). Values are only made for ancestors
     // someone listens to (maps move thousands).
-    let mut values: HashMap<Ref, Value> = HashMap::new();
+    let mut values: rustc_hash::FxHashMap<Ref, Value> = Default::default();
     let mut value_of = |d: Ref| -> mlua::Result<Value> {
         if let Some(v) = values.get(&d) {
             return Ok(v.clone());
@@ -7236,7 +7297,7 @@ fn fire_parent_signals_slice_ex(
     } else {
         descendants
     };
-    let tag_map: HashMap<Ref, &[String]> = tagged_moved.iter().map(|(t, tags)| (*t, tags.as_slice())).collect();
+    let tag_map: rustc_hash::FxHashMap<Ref, &[String]> = tagged_moved.iter().map(|(t, tags)| (*t, tags.as_slice())).collect();
     let mut fires: Vec<(Ref, std::borrow::Cow<'static, str>, Value)> = Vec::new();
     let mut add_fires: Vec<(Ref, std::borrow::Cow<'static, str>, Value)> = Vec::new();
     let busy = !old_listen.is_empty() || !new_listen.is_empty() || !tag_map.is_empty();
@@ -7266,20 +7327,27 @@ fn fire_parent_signals_slice_ex(
     }
     // Class watches (`class_signals`): DescendantRemoving / Added on game
     // for the instances of the watched classes only.
-    let mut watch_out: Vec<(Ref, String, Value)> = Vec::new();
-    let mut watch_in: Vec<(Ref, String, Value)> = Vec::new();
+    let mut watch_out: Vec<(Ref, rbx_dom_weak::Ustr, Value)> = Vec::new();
+    let mut watch_in: Vec<(Ref, rbx_dom_weak::Ustr, Value)> = Vec::new();
     let watched = !world(lua)?.class_watches.is_empty();
     if watched && (was_in || now_in) {
-        let root = world(lua)?.d().dom.root_ref();
-        for d in descendants {
-            let hits = class_watch_hits(&mut *world(lua)?, *d);
-            for i in hits {
-                if was_in {
-                    watch_out.push((root, format!("ClassRemoving:{i}"), value_of(*d)?));
-                }
-                if now_in {
-                    watch_in.push((root, format!("ClassAdded:{i}"), value_of(*d)?));
-                }
+        // (making a value takes the World: which ones first)
+        let (root, hits) = {
+            let mut w = world(lua)?;
+            let mut hits = Vec::new();
+            for &d in descendants {
+                let Some(class) = w.d().class_of(d) else { continue };
+                let of = w.watches_of(class).clone();
+                hits.extend(of.iter().map(|&i| (d, w.class_watches[i].added, w.class_watches[i].removing)));
+            }
+            (w.d().dom.root_ref(), hits)
+        };
+        for (d, added, removing) in hits {
+            if was_in {
+                watch_out.push((root, removing, value_of(d)?));
+            }
+            if now_in {
+                watch_in.push((root, added, value_of(d)?));
             }
         }
     }
@@ -8679,7 +8747,7 @@ fn newindex_routed(
                     opt_ud::<LVector3>(&value).ok_or_else(|| bad_assign(key, "Vector3", &value))?;
                 let mut w = world(lua)?;
                 w.velocities.insert(r, v.0);
-                w.velocity_requests.push((r, v.0));
+                w.velocity_requests.push(VelocityRequest::written(r, v.0));
                 return Ok(());
             }
             _ => {}
@@ -9981,6 +10049,13 @@ pub fn process_start() -> Instant {
     *START.get_or_init(Instant::now)
 }
 
+/// Seconds since the process started, without those the game stood still in
+/// front of nobody: a script that measures its own steps by os.clock sees no
+/// long one after a pause, as time() shows none.
+pub(crate) fn script_clock(since: Instant) -> f64 {
+    since.elapsed().saturating_sub(roblox_editor_core::time::stood_still()).as_secs_f64()
+}
+
 /// A BasePart's pivot (Roblox): its CFrame · PivotOffset.
 fn part_pivot(d: &Document, r: Ref) -> Option<Xform> {
     static KEYS: std::sync::LazyLock<[rbx_dom_weak::Ustr; 2]> =
@@ -10769,7 +10844,7 @@ fn detach_descendants(lua: &Lua, r: Ref) -> mlua::Result<Vec<(Ref, Ref)>> {
             .collect()
     };
     let pname = Value::String(lua.create_string("Parent")?);
-    let mut values: HashMap<Ref, Value> = HashMap::new();
+    let mut values: rustc_hash::FxHashMap<Ref, Value> = Default::default();
     let mut value_of = |d: Ref| -> mlua::Result<Value> {
         if let Some(v) = values.get(&d) {
             return Ok(v.clone());
@@ -11696,8 +11771,7 @@ fn call_method_routed(
             let s = part_size(lua, this)?;
             let mass = (s.x * s.y * s.z * mech::PART_DENSITY).max(1e-4);
             let mut w = world(lua)?;
-            let v = w.velocities.get(&this).copied().unwrap_or(Vec3::ZERO);
-            w.velocity_requests.push((this, v + imp.0 / mass));
+            w.push_part(this, this, imp.0 / mass);
             none()
         }
         "GetState" => {
@@ -13019,6 +13093,12 @@ impl Runtime {
         Self::new_vm(None)
     }
 
+    /// Compiles the engine's own Luau, so that the first Play does not wait for it.
+    pub fn warm() {
+        // (Play makes the same VM and reports what is wrong with it.)
+        let _ = Self::new_vm(None);
+    }
+
     /// A Luau VM: the side's own (`shared` None) or an Actor's, sharing the
     /// side's SharedTable registry and class access index.
     fn new_vm(shared: Option<actor_vm::Resources>) -> Result<Self, String> {
@@ -13141,7 +13221,8 @@ impl Runtime {
         interrupt_watchdog::register(callbacks as *mut mlua::ffi::lua_Callbacks);
         let rt = Runtime { lua, shared, callbacks };
         roblox_editor_core::load_trace::mark("runtime: hooks");
-        rt.install(actor).map_err(|e| describe_error(&e))?;
+        // The engine's own Luau is the same in the server's VM, the client's and every Actor's.
+        mlua::chunk::keep_compiled(|| rt.install(actor)).map_err(|e| describe_error(&e))?;
         roblox_editor_core::load_trace::mark("runtime: installed");
         Ok(rt)
     }
@@ -15694,7 +15775,7 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
             }
             #[cfg(not(unix))]
             let _ = cpu_clock;
-            let now = since.elapsed().as_secs_f64();
+            let now = script_clock(since);
             Ok(match base {
                 Some(b) => {
                     let off = offset.get().unwrap_or_else(|| {
@@ -16991,32 +17072,43 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
                     }
                 }
                 w.editable_budget.collect(*x);
-                w.destroyed.remove(x);
-                w.velocities.remove(x);
-                w.humanoid_states.remove(x);
-                w.states_disabled.remove(x);
-                w.desc_rig.remove(x);
-                w.listening.remove(x);
                 w.forget_layout_listener(*x);
-                w.abs_seen.remove(x);
-                w.scroll_seen.remove(x);
-                w.abs_memo.remove(x);
-                w.text_memo.remove(x);
-                w.abs_stamps.remove(x);
-                w.abs_holders.remove(x);
-                w.started.remove(x);
                 w.orphans.remove(x);
-                w.input.sound_pos.remove(x);
+                // (Few hold the instance and most are empty: only a key that is
+                // there is hashed for, and only its map taken to write.)
+                macro_rules! forget {
+                    ($($map:expr),* $(,)?) => {
+                        $(if !$map.is_empty() && $map.contains_key(x) {
+                            $map.remove(x);
+                        })*
+                    };
+                }
+                macro_rules! forget_member {
+                    ($($set:expr),* $(,)?) => {
+                        $(if !$set.is_empty() && $set.contains(x) {
+                            $set.remove(x);
+                        })*
+                    };
+                }
+                forget_member!(
+                    w.destroyed, w.listening, w.abs_holders, w.started,
+                    w.input.sound_playing, w.input.sound_paused,
+                );
+                forget!(
+                    w.velocities, w.humanoid_states, w.states_disabled, w.desc_rig,
+                    w.abs_seen, w.scroll_seen, w.abs_memo, w.text_memo, w.abs_stamps,
+                    w.input.sound_pos, w.input.sound_len,
+                );
                 if let Some(edges) = w.prop_ref_edges.remove(x) {
                     for (_, target) in edges {
                         release_prop_ref(&mut w.prop_ref_counts, target);
                     }
                 }
-                w.input.sound_len.remove(x);
-                w.input.sound_playing.remove(x);
-                w.input.sound_paused.remove(x);
-                if w.input.gui_layout.remove(x).is_some() && w.input.gui_layout_gen != 0 {
-                    w.input.gui_layout_gen = w.input.gui_layout_gen.wrapping_add(1).max(1);
+                if w.input.gui_layout.contains_key(x) {
+                    w.input.gui_layout.remove(x);
+                    if w.input.gui_layout_gen != 0 {
+                        w.input.gui_layout_gen = w.input.gui_layout_gen.wrapping_add(1).max(1);
+                    }
                 }
             }
             freed.extend_from_slice(&subtree);
@@ -24560,6 +24652,101 @@ mod weld_offset_tests {
         };
         assert_eq!(names.len(), 50, "{names:?}");
         assert!(names.iter().all(|n| n == "Held"), "{names:?}");
+    }
+
+    /// Every table that knows a freed instance forgets it, and only it; rounds of
+    /// made and dropped instances leave no table longer.
+    #[test]
+    fn collector_forgets_freed_instances_in_every_table() {
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(Document::new_place(), RunMode::Play));
+        rt.bind_globals().unwrap();
+        rt.lua.load("_G.held = Instance.new('Folder') _G.held.Name = 'Held' Instance.new('Folder').Name = 'Freed'").exec().unwrap();
+        rt.lua.gc_collect().unwrap();
+        rt.lua.gc_collect().unwrap();
+        // (The first pass only takes them up: nothing is freed before they are watched.)
+        let find = |name: &str| {
+            let c = rt.lua.app_data_ref::<Cache>().unwrap();
+            let w = rt.world_mut().unwrap();
+            let d = w.d();
+            let known: Vec<Ref> = c.fresh.iter().chain(&w.orphans).copied().collect();
+            known.into_iter().find(|r| d.dom.get_by_ref(*r).is_some_and(|i| i.name == name)).unwrap()
+        };
+        let (held, freed) = (find("Held"), find("Freed"));
+        {
+            let mut w = rt.world_mut().unwrap();
+            for r in [held, freed] {
+                w.destroyed.insert(r);
+                w.velocities.insert(r, Vec3::ONE);
+                w.humanoid_states.insert(r, "Dead");
+                w.states_disabled.insert(r, Default::default());
+                w.desc_rig.insert(r, true);
+                w.listening.insert(r);
+                w.abs_seen.insert(r, ext::AbsBox { pos: [0.0; 2], size: [0.0; 2], rot: 0.0 });
+                w.scroll_seen.insert(r, Default::default());
+                w.abs_stamps.insert(r, 1);
+                w.abs_holders.insert(r);
+                w.started.insert(r);
+                w.input.sound_pos.insert(r, 1.0);
+                w.input.sound_len.insert(r, 1.0);
+                w.input.sound_playing.insert(r);
+                w.input.sound_paused.insert(r);
+                w.input.gui_layout.insert(r, Default::default());
+            }
+            w.input.gui_layout_gen = 5;
+        }
+        assert_eq!(rt.collect(&|_| false, usize::MAX), [freed]);
+        let knows = |r: Ref| {
+            let w = rt.world_mut().unwrap();
+            [
+                w.destroyed.contains(&r), w.velocities.contains_key(&r), w.humanoid_states.contains_key(&r),
+                w.states_disabled.contains_key(&r), w.desc_rig.contains_key(&r), w.listening.contains(&r),
+                w.abs_seen.contains_key(&r), w.scroll_seen.contains_key(&r), w.abs_stamps.contains_key(&r),
+                w.abs_holders.contains(&r), w.started.contains(&r), w.input.sound_pos.contains_key(&r),
+                w.input.sound_len.contains_key(&r), w.input.sound_playing.contains(&r),
+                w.input.sound_paused.contains(&r), w.input.gui_layout.contains_key(&r), w.orphans.contains(&r),
+            ]
+        };
+        assert_eq!(knows(freed), [false; 17]);
+        assert_eq!(knows(held), [true; 17]);
+        assert_eq!(rt.world_mut().unwrap().input.gui_layout_gen, 6, "a drawn box went");
+
+        let mut lengths = Vec::new();
+        for _ in 0..12 {
+            rt.lua.load(r#"
+                for i = 1, 60 do
+                    local m = Instance.new("Model")
+                    local p, s = Instance.new("Part", m), Instance.new("Sound", m)
+                    local l, h = Instance.new("TextLabel", m), Instance.new("Humanoid", m)
+                    p.Touched:Connect(function() end)
+                    l:GetPropertyChangedSignal("AbsoluteSize"):Connect(function() end)
+                    m:SetAttribute("Wave", i)
+                    m:AddTag("Crowd")
+                    p.AssemblyLinearVelocity = Vector3.one
+                    s.TimePosition = 1
+                    m.Parent = workspace
+                    local _ = l.AbsoluteSize, h:GetState()
+                    m:Destroy()
+                end
+            "#).exec().unwrap();
+            for _ in 0..2 {
+                rt.lua.gc_collect().unwrap();
+                rt.lua.gc_collect().unwrap();
+                while !rt.collect(&|_| false, usize::MAX).is_empty() {}
+            }
+            let w = rt.world_mut().unwrap();
+            let c = rt.lua.app_data_ref::<Cache>().unwrap();
+            let s = rt.lua.app_data_ref::<Signals>().unwrap();
+            lengths.push([
+                w.d().dom.descendants_of(w.d().dom.root_ref()).count(), w.orphans.len(), w.destroyed.len(), w.velocities.len(),
+                w.humanoid_states.len(), w.states_disabled.len(), w.desc_rig.len(), w.listening.len(), w.abs_seen.len(),
+                w.scroll_seen.len(), w.abs_memo.len(), w.text_memo.len(), w.abs_stamps.len(), w.abs_holders.len(),
+                w.started.len(), w.input.sound_pos.len(), w.input.sound_len.len(), w.input.sound_playing.len(),
+                w.input.sound_paused.len(), w.input.gui_layout.len(), w.prop_ref_edges.len(), w.prop_ref_counts.len(),
+                c.slots.len(), s.conns.len(), s.conn_names.len(),
+            ]);
+        }
+        assert!(lengths[2..].iter().all(|l| *l == lengths[1]), "{lengths:?}");
     }
 
     /// A destroyed map is freed over several collector passes: each pass

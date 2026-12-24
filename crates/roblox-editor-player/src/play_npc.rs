@@ -48,6 +48,10 @@ pub(crate) struct Npc {
     transforms: rustc_hash::FxHashMap<Ref, Xform>,
     last_speed: f32,
     last_root: Option<Xform>,
+    /// The root as stepHumanoid left it, whether it is Anchored and whether anything holds it
+    /// there (None while a seat or another assembly does): a script's write before the world
+    /// step differs from it.
+    root_seen: Option<(Xform, bool, bool)>,
     floor_material: u32,
     seat: NpcSeat,
     /// Humanoid.Jump / :ChangeState(Jumping) asked for a jump.
@@ -203,7 +207,7 @@ impl Game {
         let known = self.play.as_mut().and_then(|s| s.npcs.cands.take()).and_then(|mut cands| {
             for m in doc.marks_since(self.play.as_ref()?.npcs.cands_pos)? {
                 if let doc::Mark::Tree(t) = *m {
-                    cands.extend(doc.subtree(t).into_iter().filter(|r| doc.class_of(*r).is_some_and(|c| c == "Humanoid")));
+                    cands.extend(doc.walk(t).filter(|r| doc.class_of(*r).is_some_and(|c| c == "Humanoid")));
                 }
             }
             cands.retain(|&h| doc.class_of(h).is_some_and(|c| c == "Humanoid") && doc.is_ancestor(ws, h));
@@ -346,6 +350,7 @@ impl Game {
                 // (born or revived Running, it has said so)
                 last_speed: if revived.is_none_or(|st| st == State::Running) { 0.0 } else { -1.0 },
                 last_root: None,
+                root_seen: None,
                 floor_material: mech::MATERIAL_AIR,
                 seat: NpcSeat::default(),
                 jump: false,
@@ -760,8 +765,11 @@ impl Game {
                         if let Some(view) = n.view.as_ref() {
                             let now: HashSet<Ref> = view.parts.iter().copied().collect();
                             let mut changed: Vec<Ref> = Vec::new();
+                            // (in Ragdoll or Physics the parts are the general
+                            // physics' own bodies until the state ends)
+                            let own = s.physics.is_humanoid_articulated(model);
                             for &r in &view.parts {
-                                if s.physics.skip.insert(r) {
+                                if !own && s.physics.skip.insert(r) {
                                     changed.push(r);
                                 }
                             }
@@ -790,7 +798,7 @@ impl Game {
             let grounded = roblox_editor_engine::runtime::domains::world::part::with_graph(&self.doc, |g| g.grounded(&self.doc, root));
             let hold = match seat {
                 Some(seat) => self.seat_hold(seat).map(|at| (seat, at)),
-                None => Self::joined_outside(&self.doc, model, root).and_then(|(part, frame)| {
+                None => Self::joined_outside(&self.doc, model, root, |_| false).and_then(|(part, frame)| {
                     let at = roblox_editor_render::scene::xform_of(&self.doc, part)?;
                     Some((part, roblox_editor_engine::ltypes::cf_mul(&at, &frame)))
                 }),
@@ -828,6 +836,7 @@ impl Game {
                         }
                     }
                 }
+                n.root_seen = doc_root.filter(|_| hold.is_none()).map(|at| (at, Self::root_is_anchored(&self.doc, root), grounded));
                 if let Some((_, at)) = hold {
                     n.last_root = Some(at);
                 }
@@ -1195,6 +1204,10 @@ impl Game {
                     s.physics.teleport_humanoid(model, &rxf);
                     s.physics.set_velocity(root, v_avg);
                     s.physics.release_limbs(model, loose);
+                    // (what it holds outside the model is claimed again too)
+                    if let Some(view) = n.view.as_mut() {
+                        view.stale = true;
+                    }
                 }
             }
         }
@@ -1248,7 +1261,7 @@ impl Game {
                 // (a seat that arrives in Play is heard as the others are)
                 for m in list {
                     if let doc::Mark::Tree(t) = *m {
-                        for r in self.doc.subtree(t) {
+                        for r in self.doc.walk(t) {
                             if seat_part(&self.doc, r) {
                                 s.physics.hear_touches(r);
                             }
@@ -1268,7 +1281,7 @@ impl Game {
                     for m in list {
                         match *m {
                             doc::Mark::Tree(t) => {
-                                for r in self.doc.subtree(t) {
+                                for r in self.doc.walk(t) {
                                     if self.doc.class_of(r).is_some_and(|c| c == "Humanoid") {
                                         if cands.insert(r) {
                                             npcs.scan_in = 0;
@@ -1297,7 +1310,7 @@ impl Game {
                 (doc::Marks::Some(list), None) => {
                     for m in list {
                         if let doc::Mark::Tree(t) = *m {
-                            if self.doc.subtree(t).into_iter().any(|r| self.doc.class_of(r).is_some_and(|c| c == "Humanoid")) {
+                            if self.doc.walk(t).any(|r| self.doc.class_of(r).is_some_and(|c| c == "Humanoid")) {
                                 npcs.scan_in = 0;
                                 break;
                             }
@@ -1367,6 +1380,14 @@ impl Game {
                             }
                         }
                     };
+                    // The models that carry a part from outside themselves, found when
+                    // the first removed instance asks: a character that goes is a
+                    // hundred of them, and nothing moves while the marks are read.
+                    let carriers = std::cell::OnceCell::new();
+                    let find_carriers = || -> Vec<Ref> {
+                        let outside = |model: Ref, n: &Npc| n.parts.iter().any(|p| !self.doc.is_ancestor(model, *p));
+                        npcs.by_model.iter().filter(|(model, n)| outside(**model, n)).map(|(model, _)| *model).collect()
+                    };
                     MOTION.with(|motion| {
                         for m in list {
                             match m {
@@ -1418,10 +1439,8 @@ impl Game {
                                         mark_joint_endpoints(r, &mut dirty, &mut dirty_players);
                                     } else if !self.doc.exists(r) {
                                         // A removed external joint could detach a carried external part.
-                                        for (&model, n) in &npcs.by_model {
-                                            if n.parts.iter().any(|p| !self.doc.is_ancestor(model, *p)) {
-                                                dirty.push(model);
-                                            }
+                                        if carriers.get().is_none() {
+                                            dirty.extend(carriers.get_or_init(find_carriers));
                                         }
                                         dirty_players.extend(mines.iter().copied());
                                     }
@@ -1514,7 +1533,12 @@ impl Game {
         s.npcs.skip_scratch = skip;
     }
 
-    /// After the Animator: the colliders follow each character's animated
+    fn root_is_anchored(doc: &Document, root: Ref) -> bool {
+        matches!(doc.prop(root, "Anchored"), Some(Variant::Bool(true)))
+    }
+
+    /// After the Animator, Stepped and PreSimulation: a root that a script moved, anchored or
+    /// freed there is where and how the world steps the body, and the colliders follow each character's animated
     /// pose (the server's joint transforms).
     pub(super) fn npc_pose(&mut self) {
         let Some(s) = self.play.as_mut() else { return };
@@ -1522,8 +1546,22 @@ impl Game {
         let key = roblox_editor_core::ukey!("Transform");
         let mut local = std::mem::take(&mut s.npcs.pose_local_scratch);
         for (model, n) in s.npcs.by_model.iter_mut() {
+            let seen = n.root_seen.take();
             if s.physics.is_humanoid_articulated(*model) {
                 continue;
+            }
+            if let Some(((was, anchored, grounded), now)) = seen.zip(roblox_editor_render::scene::xform_of(&self.doc, n.root)) {
+                let turned = anchored != Self::root_is_anchored(&self.doc, n.root);
+                if turned || super::hum_glue::moved(&now, &was) {
+                    let held = if turned {
+                        roblox_editor_engine::runtime::domains::world::part::with_graph(&self.doc, |g| g.grounded(&self.doc, n.root))
+                    } else {
+                        grounded
+                    };
+                    s.physics.teleport_humanoid(*model, &now);
+                    s.physics.anchor_humanoid(*model, held.then_some(now));
+                    n.last_root = Some(now);
+                }
             }
             let body = s.physics.humanoid_body_handle(*model);
             let mut count = 0usize;
@@ -1692,7 +1730,7 @@ fn npc_view(doc: &Document, npcs: &mut Npcs, model: Ref) {
 
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use crate::game::Game;
     use roblox_editor_engine::runtime::{RunMode, Side};
 
@@ -1981,6 +2019,93 @@ mod tests {
         "#);
     }
 
+    /// Removals and moves between characters in one step leave each NPC as reading
+    /// everything again would: the journal missed none it concerns.
+    #[test]
+    fn characters_removed_and_traded_limbs_in_one_step_are_read_again() {
+        let mut game = Game::new(None);
+        game.start_play(RunMode::Run, &mut (), false, None);
+        let ctx = egui::Context::default();
+        let tick = |game: &mut Game, frames: usize| {
+            for _ in 0..frames {
+                game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+            }
+        };
+        assert_eq!(game.run_luau(Side::Server, r#"
+            local floor = Instance.new("Part")
+            floor.Anchored, floor.Size, floor.CFrame, floor.Parent = true, Vector3.new(400, 1, 40), CFrame.new(5000, 500, 5000), workspace
+            function _G.npc(name, i)
+                local m = game:GetService("Players"):CreateHumanoidModelFromDescription(Instance.new("HumanoidDescription"), Enum.HumanoidRigType.R6)
+                m.Name, m.Parent = name, workspace
+                m:PivotTo(CFrame.new(4900 + i * 12, 503.5, 5000))
+                -- a part from outside, carried by a weld that is outside as well
+                local held, w = Instance.new("Part"), Instance.new("Weld")
+                held.Size, held.CanCollide, held.Massless, held.Name = Vector3.one, false, true, name .. "Held"
+                held.CFrame = m.Head.CFrame
+                w.Name, w.Part0, w.Part1 = name .. "Weld", m.Head, held
+                held.Parent, w.Parent = workspace, workspace
+                return m
+            end
+            for i, name in { "A", "B", "C", "D", "E", "F" } do _G.npc(name, i) end
+        "#), None);
+        tick(&mut game, 30);
+        type Seen = Vec<(String, Vec<rbx_dom_weak::types::Ref>, Vec<rbx_dom_weak::types::Ref>, usize)>;
+        let seen = |game: &Game| -> Seen {
+            let npcs = &game.play.as_ref().unwrap().npcs;
+            let mut out: Seen = npcs.by_model.iter().map(|(&model, n)| {
+                let sorted = |parts: &[rbx_dom_weak::types::Ref]| {
+                    let mut parts = parts.to_vec();
+                    parts.sort_unstable_by_key(|r| rbx_dom_weak::ref_order(*r));
+                    parts
+                };
+                let view = n.view.as_ref().map(|v| sorted(&v.parts)).unwrap_or_default();
+                (game.doc.dom.get_by_ref(model).unwrap().name.to_string(), sorted(&n.parts), view, n.rig.joints.len())
+            }).collect();
+            out.sort_by(|a, b| a.0.cmp(&b.0));
+            out
+        };
+        let names = |seen: &Seen| seen.iter().map(|x| x.0.clone()).collect::<Vec<_>>().join("");
+        assert_eq!(names(&seen(&game)), "ABCDEF");
+        const IN_ANOTHER: &str = "a limb put into another's model";
+        const GIVEN: &str = "a limb joined to another";
+        let edits = [
+            ("an NPC and another's limb removed", "ABCDE", "workspace.F:Destroy() workspace.E.Torso['Left Shoulder']:Destroy() workspace.E['Left Arm']:Destroy()"),
+            // (it hangs from its joint, in whichever model it lies)
+            (IN_ANOTHER, "ABCDE", "_G.arm = workspace.A['Right Arm'] _G.arm.Parent = workspace.B"),
+            (GIVEN, "ABCDE", "workspace.A.Torso['Right Shoulder']:Destroy() local j = Instance.new('Motor6D') j.Part0, j.Part1, j.C0, j.Parent = workspace.B.Torso, _G.arm, CFrame.new(0, 3, 0), workspace.B.Torso"),
+            ("outside welds removed with a character's", "ABCD", "workspace.E:Destroy() workspace.AWeld:Destroy() workspace.BWeld:Destroy()"),
+            ("a Humanoid removed, its model stays", "ABD", "workspace.C.Humanoid:Destroy() workspace.D.Torso['Left Hip']:Destroy() workspace.D['Left Leg']:Destroy()"),
+            ("a model taken out and put back", "ABD", "local m = workspace.D m.Parent = nil workspace.A.Torso['Left Shoulder']:Destroy() workspace.A['Left Arm']:Destroy() m.Parent = workspace"),
+        ];
+        let arm = {
+            let d = &game.doc;
+            let is = |i: &&rbx_dom_weak::Instance| i.name == "Right Arm" && d.dom.get_by_ref(i.parent()).unwrap().name == "A";
+            d.dom.descendants_of(d.workspace().unwrap()).find(is).unwrap().referent()
+        };
+        let mut before = seen(&game);
+        for (what, left, edit) in edits {
+            assert_eq!(game.run_luau(Side::Server, edit), None, "{what}");
+            tick(&mut game, 3);
+            let found = seen(&game);
+            assert_eq!(names(&found), left, "{what}");
+            if what == IN_ANOTHER || what == GIVEN {
+                let has = |name: &str| found.iter().any(|n| n.0 == name && n.1.contains(&arm) && n.2.contains(&arm));
+                assert_eq!((has("A"), has("B")), (what == IN_ANOTHER, what == GIVEN), "{what}: whose is the arm");
+            }
+            if what != IN_ANOTHER {
+                assert_ne!(found, before, "{what}: nothing changed");
+            }
+            for n in game.play.as_mut().unwrap().npcs.by_model.values_mut() {
+                n.view.as_mut().unwrap().stale = true;
+            }
+            tick(&mut game, 1);
+            let read = |n: &super::Npc| n.view.as_ref().is_some_and(|v| !v.stale);
+            assert!(game.play.as_ref().unwrap().npcs.by_model.values().all(read), "{what}: not read again");
+            assert_eq!(found, seen(&game), "{what}: reading everything again differs");
+            before = found;
+        }
+    }
+
     /// A script moving a joint of a standing NPC (C0, C1, or the attachment
     /// that is one) moves the limb and what is held on it, with no other
     /// change to the character; so does moving the joint every frame.
@@ -2109,6 +2234,154 @@ mod tests {
         "#;
         run(90, held);
         run(90, held);
+    }
+
+    /// In Physics and in Ragdoll the parts of an NPC are bodies of the general
+    /// physics. A script that changes anything inside the character then (an
+    /// attribute, a new NoCollisionConstraint) must not take them out of it:
+    /// the NPC hung in the air, and no later state came through.
+    #[test]
+    fn a_change_inside_a_loose_npc_leaves_it_in_the_physics() {
+        let mut game = Game::new(None);
+        game.start_play(RunMode::Run, &mut (), false, None);
+        let setup = r#"
+            _G.loose = {}
+            for i, state in { "Physics", "Ragdoll" } do
+                for j, change in { "none", "attribute", "pair" } do
+                    local at = Vector3.new(5000 + i * 40, 500, 5000 + j * 40)
+                    local floor = Instance.new("Part")
+                    floor.Anchored, floor.Size, floor.Position, floor.Parent = true, Vector3.new(30, 1, 30), at, workspace
+                    local npc = game.Players:CreateHumanoidModelFromDescription(Instance.new("HumanoidDescription"), Enum.HumanoidRigType.R15)
+                    npc:PivotTo(CFrame.new(at + Vector3.new(0, 60, 0)))
+                    npc.Parent = workspace
+                    npc.Humanoid:SetStateEnabled(Enum.HumanoidStateType.GettingUp, false)
+                    npc.Humanoid:ChangeState(Enum.HumanoidStateType[state])
+                    table.insert(_G.loose, { npc = npc, floor = floor, change = change, name = state .. " " .. change })
+                end
+            end
+        "#;
+        assert_eq!(game.run_luau(Side::Server, setup), None);
+        let ctx = egui::Context::default();
+        let tick = |game: &mut Game, n: usize| {
+            for _ in 0..n {
+                game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+            }
+        };
+        tick(&mut game, 6);
+        let change = r#"
+            for _, one in _G.loose do
+                one.from = one.npc.HumanoidRootPart.Position.Y
+                if one.change == "attribute" then
+                    one.npc.HumanoidRootPart:SetAttribute("Seen", 1)
+                elseif one.change == "pair" then
+                    local pair = Instance.new("NoCollisionConstraint")
+                    pair.Part0, pair.Part1, pair.Parent = one.npc.Head, one.floor, one.npc.HumanoidRootPart
+                end
+            end
+        "#;
+        assert_eq!(game.run_luau(Side::Server, change), None);
+        tick(&mut game, 20);
+        let falls = r#"
+            for i, one in _G.loose do
+                local root = one.npc.HumanoidRootPart
+                one.fell = one.from - root.Position.Y
+                assert(root.AssemblyLinearVelocity.Y < -40, one.name .. " speed " .. root.AssemblyLinearVelocity.Y)
+                assert(math.abs(one.fell - _G.loose[1].fell) < 0.5, one.name .. " fell " .. one.fell .. " and not " .. _G.loose[1].fell)
+                one.npc.Humanoid:ChangeState(Enum.HumanoidStateType.Freefall)
+            end
+        "#;
+        assert_eq!(game.run_luau(Side::Server, falls), None);
+        tick(&mut game, 120);
+        let stands = r#"
+            for _, one in _G.loose do
+                local state = one.npc.Humanoid:GetState()
+                assert(state == Enum.HumanoidStateType.Running, one.name .. " is " .. state.Name)
+                local over = one.npc.HumanoidRootPart.Position.Y - one.floor.Position.Y
+                assert(over > 2 and over < 5, one.name .. " stands at " .. over)
+            end
+        "#;
+        assert_eq!(game.run_luau(Side::Server, stands), None);
+    }
+
+    /// Puts a hat on or takes an arm off each body of `_G.loose`.
+    pub(crate) const CHANGE_LOOSE_BODIES: &str = r#"
+        for _, one in _G.loose do
+            local npc = one.npc
+            if one.change == "hat" then
+                local hat = Instance.new("Part")
+                hat.Name, hat.Size, hat.CFrame = "Hat", Vector3.new(2, 1, 2), npc.Head.CFrame * CFrame.new(0, 1, 0)
+                local weld = Instance.new("WeldConstraint")
+                weld.Part0, weld.Part1, weld.Parent = npc.Head, hat, hat
+                hat.Parent = npc
+                one.hat, one.at = hat, npc.Head.CFrame:ToObjectSpace(hat.CFrame)
+            elseif one.change == "arm" then
+                for _, joint in npc:GetDescendants() do
+                    -- (its ball socket would let it hang)
+                    if string.find(joint.Name, "^RightShoulder") then joint:Destroy() end
+                end
+                one.arm = npc.RightUpperArm
+                for _, name in { "RightUpperArm", "RightLowerArm", "RightHand" } do npc[name].Parent = workspace end
+            end
+        end
+    "#;
+
+    /// They stand, the hat sits on the head, the arm lies on the floor.
+    pub(crate) const CHECK_LOOSE_BODIES: &str = r#"
+        for _, one in _G.loose do
+            local root = one.npc.HumanoidRootPart
+            local state = one.npc.Humanoid:GetState()
+            assert(state == Enum.HumanoidStateType.Running, one.name .. " is " .. state.Name)
+            local off = root.Position - one.floor.Position
+            assert(off.Y > 2 and off.Y < 5 and math.abs(off.X) < 3 and math.abs(off.Z) < 3, one.name .. " stands at " .. tostring(off))
+            if one.hat then
+                local slip = (one.npc.Head.CFrame:ToObjectSpace(one.hat.CFrame).Position - one.at.Position).Magnitude
+                assert(slip < 0.1, one.name .. " slipped " .. slip)
+                assert(one.hat.AssemblyRootPart == root, one.name .. " is a body of its own")
+            elseif one.arm then
+                local over = one.arm.Position.Y - one.floor.Position.Y
+                assert(over < 2, one.name .. " hangs at " .. over)
+            end
+        end
+    "#;
+
+    /// What a body has at the end of the loose state belongs to it again: a
+    /// hat put on meanwhile, and not an arm that was taken off.
+    #[test]
+    fn a_loose_npc_gets_up_with_the_parts_it_has_then() {
+        let mut game = Game::new(None);
+        game.start_play(RunMode::Run, &mut (), false, None);
+        let setup = r#"
+            _G.loose = {}
+            for i, state in { "Physics", "Ragdoll" } do
+                for j, change in { "none", "hat", "arm" } do
+                    local at = Vector3.new(5000 + i * 40, 500, 5000 + j * 40)
+                    local floor = Instance.new("Part")
+                    floor.Anchored, floor.Size, floor.Position, floor.Parent = true, Vector3.new(30, 1, 30), at, workspace
+                    local npc = game.Players:CreateHumanoidModelFromDescription(Instance.new("HumanoidDescription"), Enum.HumanoidRigType.R15)
+                    npc:PivotTo(CFrame.new(at + Vector3.new(0, 60, 0)))
+                    npc.Parent = workspace
+                    npc.Humanoid:SetStateEnabled(Enum.HumanoidStateType.GettingUp, false)
+                    npc.Humanoid:ChangeState(Enum.HumanoidStateType[state])
+                    table.insert(_G.loose, { npc = npc, floor = floor, change = change, name = state .. " " .. change })
+                end
+            end
+        "#;
+        assert_eq!(game.run_luau(Side::Server, setup), None);
+        let ctx = egui::Context::default();
+        let tick = |game: &mut Game, n: usize| {
+            for _ in 0..n {
+                game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+            }
+        };
+        tick(&mut game, 6);
+        assert_eq!(game.run_luau(Side::Server, CHANGE_LOOSE_BODIES), None);
+        tick(&mut game, 6);
+        let up = r#"
+            for _, one in _G.loose do one.npc.Humanoid:ChangeState(Enum.HumanoidStateType.Freefall) end
+        "#;
+        assert_eq!(game.run_luau(Side::Server, up), None);
+        tick(&mut game, 150);
+        assert_eq!(game.run_luau(Side::Server, CHECK_LOOSE_BODIES), None);
     }
 
     #[test]

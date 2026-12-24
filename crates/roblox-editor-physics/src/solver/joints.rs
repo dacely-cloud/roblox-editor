@@ -26,7 +26,7 @@ use rbx_dom_weak::types::Ref;
 use rustc_hash::FxHashMap;
 
 use super::body::{self, BodySet, NONE};
-use super::dual::{BodyRec, ConnSrc, DualBatch, LevelCfg, MassRec};
+use super::dual::{BilateralRow, BodyRec, ConnSrc, DualBatch, LevelCfg, MassRec, PgsRow};
 use super::island::Islands;
 use super::rows::LocalIndex;
 
@@ -1263,7 +1263,6 @@ impl JointList {
         let mut groups: Vec<((u32, u32), [Mat3; 2])> = Vec::new();
         let gs_cell = std::cell::Cell::new([Mat3::ZERO; 4]);
         let jcfg = JointCfg::for_level(cfg.level);
-        let mut rows_buf = [DualRow::default(); MAX_ROWS];
         for &j in ids {
             let j = j as usize;
             let mut side = |s: u32, batch: &mut DualBatch| -> u32 {
@@ -1306,12 +1305,11 @@ impl JointList {
                 (k.lam[0], k.lam[1], k.c[0], k.c[1])
             });
             let rows = batch.begin(&kept[..n], cfg);
-            rows_buf[..n].copy_from_slice(rows);
             gs_cell.set([Mat3::ZERO; 4]);
             let lam0: [f64; MAX_ROWS] = std::array::from_fn(|r| conn.kept[r].lam[0]);
             let cx = Ctx { ra: &ra, rb: &rb, pa: &pa, pb: &pb, cfg: &jcfg, h: cfg.dt, gs: Some(&gs_cell), lam0 };
             let mut kind = conn.kind.clone();
-            build_kind(&mut kind, &mut rows_buf[..n], &cx);
+            build_kind(&mut kind, rows, &cx);
             // p9 = {own[A], own[B], group acc of B, of A}; own[x] is null for a non-sim side
             // (index ≥ nSim): its block is dropped.
             let g = gs_cell.get();
@@ -1335,7 +1333,6 @@ impl JointList {
                 groups[gi].1[ib] += g[2];
                 groups[gi].1[ia] += g[3];
             }
-            rows.copy_from_slice(&rows_buf[..n]);
             state.push((j as u32, kind));
             let mask = if jcfg.no_block { 0 } else { conn.mask };
             let floor = conn.kind.floor(conn.floor, cfg.dt);
@@ -1377,17 +1374,23 @@ impl JointList {
     }
 
     /// Slot 7 for flat connector `j` (JOINT D1.3), from the batch's results: the PGS
-    /// rows' state (λ at [6], [7]) and ω, the LDL rows' λ pairs. Returns the new kept
+    /// rows and the LDL rows. Returns the new kept
     /// records (applied serially by `apply_results`).
-    pub fn write_back_dual(&self, j: u32, pgs: &[[f64; 8]], omega: &[[f32; 2]], ldl: &[[f64; 2]], level: u8, dt: f32) -> [Kept; MAX_ROWS] {
+    pub fn write_back_dual(&self, j: u32, pgs: &[PgsRow], ldl: &[BilateralRow], level: u8, dt: f32) -> [Kept; MAX_ROWS] {
         let jcfg = JointCfg::for_level(level);
         let mut lam = [[0.0f64; 2]; MAX_ROWS];
+        let mut omega = [[0.0f32; 2]; MAX_ROWS];
+        let mut direct = [[0.0f64; 2]; MAX_ROWS];
         for (k, r) in pgs.iter().enumerate().take(MAX_ROWS) {
-            lam[k] = [r[6], r[7]];
+            lam[k] = r.lambda.0;
+            omega[k] = r.omega;
+        }
+        for (x, r) in direct.iter_mut().zip(ldl) {
+            *x = r.lambda.0;
         }
         let conn = self.conn_ref(j as usize);
         let mut kept = conn.kept;
-        write_back_rows(conn.n_rows, conn.mask, &mut kept, ldl, &lam[..pgs.len().min(MAX_ROWS)], omega, dt, &jcfg);
+        write_back_rows(conn.n_rows, conn.mask, &mut kept, &direct, &lam, &omega, dt, &jcfg);
         kept
     }
 }

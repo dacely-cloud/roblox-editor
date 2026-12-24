@@ -347,6 +347,8 @@ mod tests {
         let other_action = doc.find_named(other, "Use").unwrap();
         let mut publisher = wire::Publisher::default();
         let snapshot = Update {
+            clock: [0.0; 2],
+            clocks: vec![],
             simulation: None,
             lifecycle: vec![],
             ack: None,
@@ -366,7 +368,7 @@ mod tests {
         };
         host.shown_front();
         let mut guest = Game::new(None);
-        let packet: Update = decode(&encode(&snapshot).unwrap()).unwrap();
+        let packet = decode_update(&encode_update(snapshot).unwrap()).unwrap();
         let (title, player) = packet.welcome.unwrap();
         Guest::join(&mut guest, wire::bootstrap(title, packet.changes).unwrap(), player).unwrap();
         guest

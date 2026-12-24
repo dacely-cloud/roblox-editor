@@ -6,6 +6,7 @@ use glam::{Mat3, Vec3};
 use super::instance::{Class, Desc, End, Inst};
 use super::*;
 use super::RowExt;
+use crate::solver::lanes::Pair;
 use crate::solver::linsys::{ldl_eps, DualLdl, LdlRow};
 
 /// A sim body for the tests: inverse mass and world inverse inertia.
@@ -58,7 +59,7 @@ fn ldl_only(inst: &mut Inst, ra: &Rec, rb: &Rec, pa: &Pose, pb: &Pose, body_b: &
     let cx = Ctx { ra, rb, pa, pb, cfg: &cfg, h, gs: None, lam0: [0.0; super::MAX_ROWS] };
     let mut ldl = DualLdl::default();
     ldl.begin(1);
-    let mut rhs: Vec<[f64; 2]> = Vec::new();
+    let mut rhs: Vec<Pair> = Vec::new();
     let mut ws: Vec<[[Vec3; 4]; 2]> = Vec::new();
     let mut rows = [DualRow::default(); MAX_ROWS];
     let active = inst.active;
@@ -76,8 +77,8 @@ fn ldl_only(inst: &mut Inst, ra: &Rec, rb: &Rec, pa: &Pose, pb: &Pose, body_b: &
             }
             let w = w_of(&rows[r].jv, None, Some(body_b));
             let wp = w_of(&rows[r].jp, None, Some(body_b));
-            lrows.push(LdlRow { j: [rows[r].jv, rows[r].jp], w: [w, wp] });
-            rhs.push([rows[r].rhs[0] as f64, rows[r].rhs[1] as f64]);
+            lrows.push(LdlRow::of([rows[r].jv, rows[r].jp], [w, wp]));
+            rhs.push(Pair(rows[r].rhs.map(f64::from)));
             ws.push([w, wp]);
         }
         let diag: Vec<[f32; 2]> = lrows.iter().map(|r| r.diag()).collect();
@@ -89,8 +90,8 @@ fn ldl_only(inst: &mut Inst, ra: &Rec, rb: &Rec, pa: &Pose, pb: &Pose, body_b: &
     let mut out = [(Vec3::ZERO, Vec3::ZERO); 2];
     for (lam, w) in rhs.iter().zip(&ws) {
         for l in 0..2 {
-            out[l].0 += w[l][2] * lam[l] as f32;
-            out[l].1 += w[l][3] * lam[l] as f32;
+            out[l].0 += w[l][2] * lam.0[l] as f32;
+            out[l].1 += w[l][3] * lam.0[l] as f32;
         }
     }
     out
@@ -169,7 +170,7 @@ fn dual_ldl_matches_dense_solve() {
                 let ba = (a != NONE).then(|| &bodies[a as usize]);
                 let bb = (b != NONE).then(|| &bodies[b as usize]);
                 let w = w_of(&j, ba, bb);
-                rows.push(LdlRow { j: [j, j], w: [w, w] });
+                rows.push(LdlRow::of([j, j], [w, w]));
             }
             let diag: Vec<[f32; 2]> = rows.iter().map(|r| r.diag()).collect();
             let eps = ldl_eps(&diag, [0.0; 2], [1e-5, 1e-3]);
@@ -180,7 +181,7 @@ fn dual_ldl_matches_dense_solve() {
         }
         ldl.factor();
         let n = all.len();
-        let mut rhs: Vec<[f64; 2]> = (0..n).map(|_| [rng(&mut seed) as f64, rng(&mut seed) as f64]).collect();
+        let mut rhs: Vec<Pair> = (0..n).map(|_| Pair([rng(&mut seed) as f64, rng(&mut seed) as f64])).collect();
         let want = rhs.clone();
         ldl.solve(&mut rhs);
         // dense check: K·x = b per lane
@@ -199,7 +200,8 @@ fn dual_ldl_matches_dense_solve() {
                     for (xa, x) in [(0, *ai), (2, *bi)] {
                         for (ya, y) in [(0, *ak), (2, *bk)] {
                             if x == y && x != NONE {
-                                e += ri.j[l][xa].dot(rk.w[l][ya]) + ri.j[l][xa + 1].dot(rk.w[l][ya + 1]);
+                                let part = |p: usize| LdlRow::part(&ri.j, l, xa + p).dot(LdlRow::part(&rk.w, l, ya + p));
+                                e += part(0) + part(1);
                             }
                         }
                     }
@@ -207,12 +209,12 @@ fn dual_ldl_matches_dense_solve() {
                     if i == k {
                         e += ei[l] as f64;
                     }
-                    acc += e * rhs[k][l];
+                    acc += e * rhs[k].0[l];
                 }
-                worst = worst.max((acc - want[i][l]).abs());
+                worst = worst.max((acc - want[i].0[l]).abs());
             }
             // relative to the solution's size (K is near-singular with ε = 1e-5·A_ii)
-            let xmax = rhs.iter().map(|x| x[l].abs()).fold(0.0f64, f64::max);
+            let xmax = rhs.iter().map(|x| x.0[l].abs()).fold(0.0f64, f64::max);
             assert!(worst < 1e-12 * (1.0 + xmax), "round {round} lane {l}: residual {worst}, |x| {xmax}");
         }
         // components: {0,1,2,3,4,6} share bodies 0..3; {5} alone (body 4 + static)

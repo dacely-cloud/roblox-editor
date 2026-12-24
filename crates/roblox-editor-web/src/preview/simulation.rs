@@ -8,6 +8,8 @@ use wasm_bindgen::prelude::*;
 pub struct SimulationWorker {
     simulation: preview::Simulation,
     due: f64,
+    made: f64,
+    left_out: f64,
 }
 
 #[wasm_bindgen]
@@ -25,16 +27,31 @@ impl SimulationWorker {
         Ok(Self {
             simulation: preview::Simulation::new(game),
             due: 0.0,
+            made: 0.0,
+            left_out: 0.0,
         })
+    }
+
+    /// Prepares what every Play needs of the engine, while nothing plays yet.
+    pub fn warm() {
+        roblox_editor_engine::runtime::Runtime::warm();
+    }
+
+    /// Makes a few of the collision shapes of the place, and tells whether more
+    /// are left. Play makes those that are missing.
+    pub fn prepare(&mut self) -> bool {
+        self.simulation.prepare()
     }
 
     pub fn quality(&mut self, level: u8) {
         self.simulation.game().set_preview_quality(level);
     }
 
-    pub fn assets(&mut self, count: usize, bytes: &[u8]) {
+    /// True if `prepare` has work again.
+    pub fn assets(&mut self, count: usize, bytes: &[u8]) -> bool {
         // The other instance can have requested an asset independently.
         let _ = preview::add_assets(self.simulation.game(), count, bytes);
+        self.simulation.assets_arrived()
     }
 
     /// Let the renderer deduplicate requests and validate negative host replies
@@ -43,6 +60,13 @@ impl SimulationWorker {
         if let Ok(id) = id.parse() {
             let _ = roblox_editor_core::studio_vfs::read_rbx_asset(id);
         }
+    }
+
+    /// The game in this memory stands still, or goes on: the scripts' clock
+    /// leaves the time between out, and the `already` seconds before.
+    pub fn stand_still(on: bool, already: f64) {
+        let already = roblox_editor_core::time::Duration::try_from_secs_f64(already).unwrap_or_default();
+        roblox_editor_core::time::stand_still(on, already);
     }
 
     pub fn missing(&self) -> Option<String> {
@@ -55,6 +79,16 @@ impl SimulationWorker {
         let initial = self.simulation.start([width, height])?;
         self.resume();
         Ok(initial)
+    }
+
+    /// As `play`, of the game that runs already, for another renderer.
+    pub fn join(&mut self) -> Result<Vec<u8>, JsValue> {
+        Ok(self.simulation.join()?)
+    }
+
+    /// As `frame`, while the game stands still.
+    pub fn picture(&mut self) -> Result<Vec<u8>, JsValue> {
+        Ok(self.simulation.picture()?)
     }
 
     pub fn stop(&mut self) {
@@ -78,13 +112,27 @@ impl SimulationWorker {
         self.due - super::super::perf_now_ms()
     }
 
+    /// Server steps made since the place was loaded.
+    pub fn steps_made(&self) -> f64 {
+        self.made
+    }
+
+    /// Server steps `tick` left out since then, because it came too late for them:
+    /// so much time the server's world is behind the player's own character.
+    pub fn steps_left_out(&self) -> f64 {
+        self.left_out
+    }
+
     pub fn tick(&mut self) {
         if self.delay() > 0.0 {
             return;
         }
-        if self.delay() < -1000.0 * f64::from(MAX_FRAME_DT) {
+        let late = -self.delay();
+        if late > 1000.0 * f64::from(MAX_FRAME_DT) {
             self.due = super::super::perf_now_ms();
+            self.left_out += late * SIM_HZ / 1000.0;
         }
+        self.made += 1.0;
         self.due += 1000.0 / SIM_HZ;
         self.simulation.server();
     }

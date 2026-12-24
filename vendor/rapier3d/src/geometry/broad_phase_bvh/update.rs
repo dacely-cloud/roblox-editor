@@ -369,6 +369,13 @@ impl BroadPhaseBvh {
                         }
                     }
 
+                    // Asked first: it reads the two colliders alone, and in a crowd it drops
+                    // nearly every candidate the parents left (limbs of characters side by
+                    // side). The tests below look into the pair map and the body set.
+                    if !collider1.touch_wanted(collider2) {
+                        return None;
+                    }
+
                     if self.pairs.contains_key(&(handle1, handle2)) {
                         return None;
                     }
@@ -397,10 +404,6 @@ impl BroadPhaseBvh {
                             .active_collision_types
                             .test(rb_type1, rb_type2)
                     {
-                        return None;
-                    }
-
-                    if !collider1.touch_wanted(collider2) {
                         return None;
                     }
 

@@ -68,6 +68,58 @@ struct Row {
     sections: Vec<(&'static str, f64, u64)>,
 }
 
+/// `SIM_KEYS`: the keys held from a step on, as "130:W 400:W,D 430:W 900:".
+fn held_keys(plan: &str) -> Vec<(usize, Vec<egui::Key>)> {
+    let key = |name: &str| egui::Key::from_name(name).unwrap_or_else(|| panic!("SIM_KEYS: no key {name}"));
+    let parse = |part: &str| {
+        let (step, keys) = part.split_once(':').expect("SIM_KEYS: step:key,key");
+        (step.parse().unwrap(), keys.split(',').filter(|k| !k.is_empty()).map(key).collect())
+    };
+    plan.split_whitespace().map(parse).collect()
+}
+
+/// `SIM_PERF`: "steps ctl ack", as "server:479,client:480 /x/ctl /x/ack": perf counts only
+/// inside those steps (`perf record -D -1 --control fifo:/x/ctl,/x/ack`).
+struct PerfSteps {
+    steps: Vec<String>,
+    control: std::fs::File,
+    done: std::io::BufReader<std::fs::File>,
+}
+
+impl PerfSteps {
+    fn read(plan: &str) -> Self {
+        let mut parts = plan.split_whitespace();
+        let mut part = || parts.next().expect("SIM_PERF: steps, control and answer file");
+        let steps = part().split(',').map(str::to_owned).collect();
+        let control = std::fs::OpenOptions::new().write(true).open(part()).unwrap();
+        Self { steps, control, done: std::io::BufReader::new(std::fs::File::open(part()).unwrap()) }
+    }
+
+    fn has(&self, phase: &str, step: usize) -> bool {
+        self.steps.iter().any(|s| s.split_once(':').is_some_and(|(p, n)| p == phase && n.parse() == Ok(step)))
+    }
+
+    /// "enable" or "disable", answered before this returns.
+    fn tell(&mut self, word: &str) {
+        writeln!(self.control, "{word}").unwrap();
+        std::io::BufRead::read_line(&mut self.done, &mut String::new()).unwrap();
+    }
+}
+
+/// Presses and releases what changes between two sets of held keys.
+fn hold_keys(game: &mut Game, before: &[egui::Key], now: &[egui::Key]) {
+    let event = |key: egui::Key, pressed| egui::Event::Key {
+        key,
+        physical_key: Some(key),
+        pressed,
+        repeat: false,
+        modifiers: Default::default(),
+    };
+    let released = before.iter().filter(|k| !now.contains(k)).map(|k| event(*k, false));
+    let pressed = now.iter().filter(|k| !before.contains(k)).map(|k| event(*k, true));
+    game.phys.ingest_events(&released.chain(pressed).collect::<Vec<_>>());
+}
+
 fn at(sorted: &[f64], share: f64) -> f64 {
     sorted.get(((sorted.len() as f64 * share) as usize).min(sorted.len().saturating_sub(1))).copied().unwrap_or(0.0)
 }
@@ -104,9 +156,16 @@ fn measure(
     crate::preview::start(&mut sim.game, DocKind::Place);
     sim.game.play.as_mut().unwrap().map.dedicated_simulation = true;
     drop(sim.capture());
+    let keys = setting("SIM_KEYS").map(|plan| held_keys(&plan)).unwrap_or_default();
+    let mut held: &[egui::Key] = &[];
+    let mut perf = setting("SIM_PERF").map(|plan| PerfSteps::read(&plan));
     let mut rows: Vec<Row> = Vec::with_capacity(steps * 3);
     for step in 0..steps {
         sim_clock::advance();
+        if let Some((_, now)) = keys.iter().find(|(from, _)| *from == step) {
+            hold_keys(&mut sim.game, held, now);
+            held = now;
+        }
         if step == skip.min(120) {
             for (side, code) in [(Side::Server, &drive), (Side::Client, &drive_client)] {
                 if let Some(code) = code {
@@ -116,6 +175,10 @@ fn measure(
         }
         for phase in ["frame", "client", "server"] {
             bench::take_sections();
+            let mut watched = perf.as_mut().filter(|p| p.has(phase, step));
+            if let Some(p) = &mut watched {
+                p.tell("enable");
+            }
             let (cpu, work) = (cpu_ms(), bench::instructions());
             match phase {
                 "frame" => {
@@ -126,6 +189,9 @@ fn measure(
                 _ => sim.step(Side::Server, STEP as f32),
             }
             let work = bench::instructions().saturating_sub(work) as f64 / 1e6;
+            if let Some(p) = &mut watched {
+                p.tell("disable");
+            }
             rows.push(Row { phase, step, work, cpu: cpu_ms() - cpu, sections: bench::take_sections() });
         }
         for line in sim.game.log.drain(..) {
@@ -169,7 +235,7 @@ fn measure(
         }
         let mut slow = of.clone();
         slow.sort_by(|a, b| b.work.total_cmp(&a.work));
-        for r in slow.iter().take(4) {
+        for r in slow.iter().take(10) {
             let mut s = r.sections.clone();
             s.sort_by(|a, b| b.1.total_cmp(&a.1));
             let parts: Vec<String> = s.iter().take(14).map(|(n, a, c)| format!("{n} {a:.1}/{c}")).collect();

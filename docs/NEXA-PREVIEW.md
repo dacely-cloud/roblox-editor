@@ -79,6 +79,12 @@ PREVIEW_GPU=hardware PREVIEW_GPU_LOSS=webgl2 node checks/nexa-preview/check.mjs
 PREVIEW_GPU=hardware PREVIEW_GPU_LOSS=webgpu node checks/nexa-preview/check.mjs
 ```
 
+Every browser check starts Chrome through `checks/browser.mjs`: it draws with SwiftShader,
+WebGL2 and WebGPU alike, and never opens a graphics card. Only `PREVIEW_GPU=hardware`
+draws on the real one. Chrome's flags alone are not enough: with WebGPU it loads every
+installed Vulkan driver to list the adapters, and the driver opens the cards.
+`VK_LOADER_DRIVERS_SELECT` leaves them out.
+
 Before every push that touches `web/preview`, `web/audio.js` or the player, open a
 packed player: a page that parses and passes its tests can still fail to load.
 
@@ -133,8 +139,14 @@ Use one frame per file revision and discard the frame on error or close.
 The player runs in a Web Worker and draws to an OffscreenCanvas, so opening a
 large place or starting Play never holds the page or an embedding page that
 shares its process. The worker unpacks and compiles the runtime, reads the
-place, runs the game and starts the texture and mesh decode workers, each only
-when there is something to decode (it holds the runtime's memory again). The page
+place, runs the game and starts the workers that decode textures, meshes and
+animation clips, each only when there is something to decode (it holds the
+runtime's memory again). The scripts' worker asks this one for its clips. It comes
+up while this one reads the place, takes over the same bytes instead of a copy, and then
+compiles the engine's own Luau, which no Play has to do again. After that it makes
+the shapes that meshes and unions collide with, a few milliseconds at a time
+(`PREVIEW_SHAPES_MS`), and takes up those whose meshes the host delivers later. Play
+makes what is still missing. The page
 (`web/preview/page.js`) forwards input and the canvas size, polls gamepads,
 holds the pointer lock and the hidden text field for game text boxes, and
 plays sound, which workers cannot do. `web/preview/worker.js` is the other
@@ -149,12 +161,31 @@ worker without the page's WebGPU hands the player back to the page.
 
 Browsers that cannot draw from a worker run the same player in the page, as
 does one whose worker finds no usable GPU or does not answer in 10 seconds.
-If the GPU goes away, the page opens the place again, adds its assets and
-returns to Play if the game was playing. It waits for the browser's GPU process
-to come back, up to six seconds. A fourth loss within a minute of the last one
+If the GPU goes away, a game whose scripts run in a worker of their own waits. The page
+puts a new canvas in place, the drawing side starts again on it, and the scripts' worker
+sends it the whole game, as at the start. Then the game goes on from where it stood. What
+was held down is let go, because its release went to the lost canvas. The page says that
+the game is paused, the Output gets one line, and the embedding page hears nothing.
+
+The place opens again and starts from the beginning, with a `reopening` message, where no
+scripts' worker holds the game: scripts and drawing share one worker (WebGL2 in software),
+the place was still loading, the scripts' worker itself ended, or the new canvas failed.
+
+Either way the page waits for the browser's GPU process to come back, up to six seconds.
+A fourth loss within a minute of the last one
 ends the preview with a message. So does Chrome's pause: it refuses WebGL for
 about two minutes to a document that was open during two GPU crashes, and the
 message asks for Retry, because a new frame is allowed at once.
+
+A game stands still while its page is hidden and while it waits for a canvas. Roblox itself
+[keeps Heartbeat going in a minimized window](https://devforum.roblox.com/t/renderstepped-doesnt-fire-when-minimized-or-script-tab-open/1095186);
+here nobody else plays on, so the round would be lost unseen. `standsStill` in
+`web/preview/worker.js` alone decides it, and has to change once several people share a game.
+A lost canvas touches the drawing only: the player stays in the server's Players, with character,
+leaderstats, Backpack and position, so the game may also go on for others meanwhile.
+Steps, tweens, `task.wait`, `time()`, `os.clock` and sounds stop and go on together, without
+a long step after it. `tick`, `os.time`, `DateTime` and `GetServerTimeNow` tell the real time.
+
 WebKit browsers always use the page: WebKitGTK 2.52 with AllowWebGLInWorkers
 on aborts its web process during Play, which would close the embedding page.
 Loading can then hold the page for a moment. `PREVIEW_THREAD=frame` makes the
@@ -169,6 +200,8 @@ Set `PREVIEW_GPU_LOSS=webgl2` or `webgpu` to take the GPU away during Play, or
 `process` to end the test browser's own GPU process. Each repeats it. For the
 first two, add `PREVIEW_GPU_LOSS_AT=load` to do it while the place opens. During
 Play they also take it while the page is hidden, as a phone does.
+With `PREVIEW_SIMULATION=apart` the game has to be kept (`checks/nexa-preview/kept.mjs`): its
+round, tool, cutscene, sound, clocks and memory are compared before and after.
 
 Headless Chrome on Linux leaves a WebGPU canvas out of screenshots, so with
 WebGPU the check reads each frame back from the player's own device.
@@ -578,3 +611,48 @@ adapters and recovery from target allocation failure use a single-sample
 edge filter before drawing the HUD. WebGL2 lacks the compute and multisampled
 texture support for some of the WebGPU passes. The browser check reads the
 canvas after drawing and verifies the quality and anti-aliasing values.
+
+### Shaders compile beside the loading screen
+
+A browser compiles a pipeline in its graphics process. Asked for the usual way, it stops
+that process, and with it the page, the loading screen and the game. The player therefore
+asks ahead (`crates/roblox-editor-render/src/ahead.rs`, `pipelinesAhead` in
+`web/preview/worker.js`): WebGPU through `createRenderPipelineAsync`; WebGL2 by not asking
+for the result of a link until `KHR_parallel_shader_compile` says that it is there. A browser
+without that extension makes its pipelines as before: Firefox has none
+([compatibility data](https://github.com/mdn/browser-compat-data/blob/main/api/KHR_parallel_shader_compile.json);
+Chrome since 76, Safari since 14.1), nor has Chrome when it draws with SwiftShader.
+
+- `Renderer::prepare` asks for what every picture needs at the chosen quality as soon as
+  the player starts, and for the world interfaces and effects that the loaded place contains
+  (`world_gui::Kinds`). Nothing of the world is drawn until the first group is ready.
+  Everything else of a frame goes on meanwhile: the assets load and the scripts run.
+- What first appears later in the game is asked for then and is missing from the pictures
+  until it is ready. Such a picture does not end the loading screen.
+- A newly chosen graphics quality takes over once its first group is ready. What else it
+  draws with is waited for, as before, and so are passes whose result is kept for later
+  pictures.
+
+Indirect draws, render bundles and `WEBGL_draw_instanced_base_vertex_base_instance` are not
+covered: the player uses none of them, and whoever adds one has to teach `pipelinesAhead` to
+hold it back.
+
+Chrome's software WebGL has no such extension, so `links.mjs` gives it one that answers "not
+yet" for a while and compares the picture with the ordinary way, pixel for pixel:
+
+```sh
+PREVIEW_SIMULATION=apart node checks/nexa-preview/check.mjs checks/nexa-preview/links.rbxlx
+```
+
+The native player compiles everything on worker threads at the start.
+
+### Android draws with WebGL2
+
+Chrome on Android gets WebGL2 even where it has WebGPU (`web_options` in
+`crates/roblox-editor-web/src/main.rs`). The recorded reason: compiling the 30 and more
+pipelines through Dawn and Vulkan for the first time stalled Adreno and Mali phones for 30
+to 40 seconds and set off Chrome's GPU watchdog, while WebGL2 loaded in about 5 seconds.
+No measurement, phone model or browser version was recorded with it, and the pipelines are
+compiled beside the picture since. To test it on a phone, compare the page as it is with the
+same page with `?webgpu=1`, both after clearing the browser's data: time until the game
+shows, longest stall, and whether the device is lost.

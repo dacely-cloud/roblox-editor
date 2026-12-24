@@ -213,7 +213,7 @@ impl Physics {
     }
 
     /// A part's collider: its own, or its collider on a Humanoid's body.
-    fn collider_of_part(&self, r: Ref) -> Option<rp::ColliderHandle> {
+    pub(super) fn collider_of_part(&self, r: Ref) -> Option<rp::ColliderHandle> {
         if let Some(pb) = self.parts.get(&r) {
             return Some(pb.collider);
         }
@@ -224,7 +224,7 @@ impl Physics {
     /// Creates, updates or drops the joints for the joint constraints.
     pub(super) fn apply_joints(&mut self, doc: &Document) {
         let has_no_collide = self.studio.as_ref().is_some_and(|sv| !sv.contacts.no_collide.is_empty());
-        if self.joint_cons.is_empty() && self.live_joints.is_empty() && !has_no_collide {
+        if self.joint_cons.is_empty() && self.live_joints.is_empty() && !has_no_collide && self.link.apart.is_empty() {
             return;
         }
         let Some(ws) = self.root_of(doc) else { return };
@@ -232,7 +232,7 @@ impl Physics {
         // Body rebuilds bump dyn_version, a fixed part's rebuild fixed_version. Tree and constraint edits invalidate
         // the cached mask in JointReads::forget. Seats are always read live.
         let stamp = (self.dyn_version, self.fixed_version, self.world.colliders.len(), self.joint_cons.len());
-        let cacheable = self.studio.as_ref().is_some_and(|sv| sv.preview_client.is_some());
+        let cacheable = self.studio.is_some();
         let masks = self.joint_reads.masks.as_ref().filter(|(sig, _)| cacheable && *sig == stamp);
         let reuse = masks.is_some();
         let mut no_collide = masks.map(|(_, pairs)| pairs.clone()).unwrap_or_default();
@@ -337,6 +337,7 @@ impl Physics {
                 }
             }
         }
+        no_collide.extend(self.link_pairs());
         if let Some(sv) = self.studio.as_mut() {
             sv.contacts.no_collide = no_collide;
             for r in std::mem::take(&mut self.joint_reads.changed) {
@@ -646,10 +647,108 @@ pub(super) struct SjCache {
     /// connectors have no solver row. Their masks survive pose changes.
     rigid: Vec<bool>,
     /// Constraint / attachment / part → the indices whose description reads it.
-    deps: HashMap<Ref, Vec<u32>>,
+    deps: Deps,
     /// Each constraint's own properties as last read (`studio_desc_kept`), dropped
-    /// with a mark naming it.
+    /// with a mark naming it. Kept when all descriptions are read again.
     kept: Vec<Option<Kept>>,
+    /// What each constraint names, dropped and kept as `kept`.
+    ends: Vec<Option<Ends>>,
+    /// The parts of each constraint's ends, and the one it sits in (a mover's end),
+    /// that belong to a loose assembly (`Held`).
+    held: Vec<[Option<Held>; 3]>,
+}
+
+impl SjCache {
+    /// Drops what was read of a constraint's own properties. Its pose (an animation
+    /// writes that every step) is in the class's properties alone.
+    fn forget_at(&mut self, i: usize, pose_only: bool) {
+        if !pose_only {
+            self.kept[i] = None;
+            self.ends[i] = None;
+        } else if let Some(k) = &mut self.kept[i] {
+            k.class = None;
+        }
+    }
+
+    fn index_of(&self, r: Ref) -> Option<usize> {
+        self.deps.of(r).map(|i| i as usize).find(|&i| self.refs[i] == r)
+    }
+}
+
+/// A mark that says an instance was posed, and nothing else about it.
+fn pose_mark(m: &doc::Mark) -> bool {
+    matches!(m, doc::Mark::Prop(_, key) if matches!(key.as_str(), "CFrame" | "Transform"))
+}
+
+/// Which descriptions read an instance: one chain through `links` for each,
+/// so that a thousand constraints need no list of their own for every end.
+#[derive(Default)]
+struct Deps {
+    last: HashMap<Ref, u32>,
+    /// (constraint index, the chain's link before this one)
+    links: Vec<(u32, u32)>,
+}
+
+impl Deps {
+    fn with_capacity(constraints: usize) -> Self {
+        Self {
+            last: HashMap::with_capacity_and_hasher(constraints * 4, Default::default()),
+            links: Vec::with_capacity(constraints * 6),
+        }
+    }
+
+    fn add(&mut self, r: Ref, constraint: usize) {
+        let link = self.links.len() as u32;
+        let before = self.last.insert(r, link).unwrap_or(u32::MAX);
+        self.links.push((constraint as u32, before));
+    }
+
+    fn has(&self, r: Ref) -> bool {
+        self.last.contains_key(&r)
+    }
+
+    /// The constraints that read `r`, one that names it twice given twice.
+    fn of(&self, r: Ref) -> impl Iterator<Item = u32> + '_ {
+        let mut at = self.last.get(&r).copied().unwrap_or(u32::MAX);
+        std::iter::from_fn(move || {
+            let &(constraint, before) = self.links.get(at as usize)?;
+            at = before;
+            Some(constraint)
+        })
+    }
+}
+
+/// The instances a constraint's own properties name.
+struct Ends {
+    attachments: [Option<Ref>; 2],
+    parts: [Option<Ref>; 3],
+    /// Its class reads live state: read every frame.
+    live: bool,
+}
+
+impl Ends {
+    fn read(doc: &Document, r: Ref) -> Self {
+        let live = |class: rbx_dom_weak::Ustr| matches!(class.as_str(), "RocketPropulsion" | "Rotate" | "RotateV" | "RotateP");
+        Self {
+            attachments: ["Attachment0", "Attachment1"].map(|name| ref_prop(doc, r, name)),
+            parts: ["Part0", "Part1", "Target"].map(|name| ref_prop(doc, r, name)),
+            live: doc.class_of(r).is_some_and(live),
+        }
+    }
+}
+
+/// All that a description takes of the part when an end's attachment sits in a
+/// loose assembly: its frame is in that body, so the body moving does not change it.
+/// A networked guest is told a new CFrame for every part its host moves, and read
+/// all their constraints again for it: 8 million instructions a step in a place
+/// with 40 driving cars.
+#[derive(Clone, Copy, PartialEq)]
+struct Held {
+    part: Ref,
+    body: rp::RigidBodyHandle,
+    collider: rp::ColliderHandle,
+    local: rp::Pose,
+    mass: f32,
 }
 
 /// What `studio_desc` read of a constraint's own properties.
@@ -662,6 +761,17 @@ pub(super) struct Kept {
     /// The class's properties and their `off` (`studio_class`); None for the
     /// classes that read live state too.
     class: Option<(SClass, bool)>,
+}
+
+impl Kept {
+    /// Whether every part its description reads is held by a loose assembly
+    /// (`ends`, from `held_ends`), so that they say all it takes of them.
+    fn held_by(&self, ends: &[Option<Held>; 3]) -> bool {
+        match (self.a0, self.a1) {
+            (None, None) => ends[2].is_some(),
+            (a0, a1) => (a0.is_none() || ends[0].is_some()) && (a1.is_none() || ends[1].is_some()),
+        }
+    }
 }
 
 /// Compares two descendants of `ws` in `WeakDom::descendants_of(ws)` pre-order
@@ -698,9 +808,14 @@ fn doc_order_cmp(dom: &rbx_dom_weak::WeakDom, ws: Ref, a: Ref, b: Ref) -> std::c
 impl Physics {
     pub(super) fn studio_constraints(&mut self, doc: &Document, marks: doc::Marks) {
         if self.studio.is_none() {
+            self.sj_cache = None;
             return;
         }
-        let Some(ws) = self.root_of(doc) else { return };
+        let Some(ws) = self.root_of(doc) else {
+            // (what is kept would not know of these marks)
+            self.sj_cache = None;
+            return;
+        };
         let raw: Vec<Ref> = self
             .joint_cons
             .iter()
@@ -709,10 +824,10 @@ impl Physics {
             .copied()
             // apply_joints has already installed these collision masks.
             // A NoCollisionConstraint never supplies a solver connector.
-            .filter(|r| !self.preview_clock_enabled || !self.joint_reads.no_collide.contains_key(r))
+            .filter(|r| !self.joint_reads.no_collide.contains_key(r))
             .collect();
         // Membership in Workspace cannot change on pose-only frames.
-        let stable_tree = self.preview_clock_enabled && matches!(&marks, doc::Marks::Some(ms)
+        let stable_tree = matches!(&marks, doc::Marks::Some(ms)
             if !ms.iter().any(|m| matches!(m, doc::Mark::Tree(_))));
         let omits = self.all_external || self.fresh.is_some() && !self.skip.is_empty();
         let same = stable_tree && !omits && self.sj_cache.as_ref().is_some_and(|c| c.listed.as_ref() == Some(&raw));
@@ -739,7 +854,7 @@ impl Physics {
                     let doc::Mark::Prop(r, key) = mark else {
                         if let doc::Mark::Tree(r) = mark {
                             // (a skipped pair's ends may be on two bodies now)
-                            rebound |= c.deps.get(r).is_some_and(|v| self.preview_clock_enabled || v.iter().any(|&i| c.rigid[i as usize]));
+                            rebound |= c.deps.has(*r);
                         }
                         continue;
                     };
@@ -751,15 +866,16 @@ impl Physics {
                     if *key != "CFrame" {
                         continue;
                     }
-                    let Some(indices) = c.deps.get(r) else { continue };
+                    if !c.deps.has(*r) {
+                        continue;
+                    }
                     // Moving bodies also publish CFrame marks. Their local attachment
                     // frames can pick up rounding noise when rebuilt from world poses.
                     // Only an attachment edit or a fixed support's move wakes the joint.
-                    if doc.class_of(*r).is_some_and(|class| {
-                        doc::is_a(&class, "Attachment")
-                            || doc::is_a(&class, "BasePart") && self.body_of(*r).is_none()
-                    }) {
-                        wake_joints.extend(indices.iter().map(|&i| c.refs[i as usize]));
+                    if self.body_of(*r).is_none()
+                        && doc.class_of(*r).is_some_and(|class| doc::is_a(&class, "Attachment") || doc::is_a(&class, "BasePart"))
+                    {
+                        wake_joints.extend(c.deps.of(*r).map(|i| c.refs[i as usize]));
                     }
                 }
                 c.sig != sig || new || c.refs != refs || rebound
@@ -772,7 +888,7 @@ impl Physics {
             roblox_editor_core::bench::add("count: sj_full", 1.0, 1);
         }
         let _descs = roblox_editor_core::bench::scope("sj_descs");
-        let mut cache = if full { None } else { self.sj_cache.take() };
+        let mut cache = self.sj_cache.take().filter(|_| matches!(marks, doc::Marks::Some(_)));
         let dirty: Vec<usize> = match (&mut cache, &marks) {
             (Some(c), doc::Marks::Some(ms)) => {
                 let mut d: Vec<usize> = c.volatile.clone();
@@ -780,18 +896,23 @@ impl Physics {
                     let r = match m {
                         doc::Mark::Prop(r, _) | doc::Mark::Tree(r) => *r,
                     };
-                    if let Some(v) = c.deps.get(&r) {
-                        let pose_only = matches!(m, doc::Mark::Prop(_, k) if matches!(k.as_str(), "CFrame" | "Transform"));
-                        for &index in v {
-                            let i = index as usize;
-                            if pose_only && c.rigid[i] {
-                                continue;
-                            }
-                            d.push(i);
-                            if c.refs[i] == r {
-                                c.kept[i] = None;
-                            }
+                    let pose_only = pose_mark(m);
+                    // (whichever property was written: a new reading only adds the
+                    // rounding of the world poses it goes through)
+                    let held = if matches!(m, doc::Mark::Prop(..)) { self.held(r) } else { None };
+                    let mut itself = None;
+                    for i in c.deps.of(r) {
+                        let i = i as usize;
+                        if pose_only && c.rigid[i] || held.is_some() && c.held[i].contains(&held) {
+                            continue;
                         }
+                        if c.refs[i] == r {
+                            itself = Some(i);
+                        }
+                        d.push(i);
+                    }
+                    if let Some(i) = itself {
+                        c.forget_at(i, pose_only);
                     }
                 }
                 d.sort_unstable();
@@ -800,12 +921,22 @@ impl Physics {
             }
             _ => Vec::new(),
         };
+        roblox_editor_core::bench::add("count: sj_dirty", dirty.len() as f64, 1);
+        // When all are looked at again, one that is not in `dirty` is as it was read
+        // while its ends are held as they were (`held`): a car that comes or goes
+        // changes the bodies of its own constraints only.
+        let mut old = if full { cache.take() } else { None };
+        let mut stale = vec![false; old.as_ref().map_or(0, |c| c.refs.len())];
+        if full {
+            dirty.iter().for_each(|&i| stale[i] = true);
+        }
         let mut c = match cache.take() {
             Some(mut c) => {
                 for &i in &dirty {
                     let r = c.refs[i];
                     c.descs[i] = self.studio_desc_of(doc, ws, r, &mut c.kept[i]);
-                    c.no_collide_pairs[i] = self.studio_no_collide_pair(doc, ws, r);
+                    c.held[i] = self.held_ends(doc, r, c.kept[i].as_ref());
+                    c.no_collide_pairs[i] = self.studio_no_collide_pair(doc, ws, r, c.kept[i].as_ref());
                 }
                 c
             }
@@ -819,12 +950,62 @@ impl Physics {
                     no_collide_pairs: Vec::with_capacity(refs.len()),
                     volatile: Vec::new(),
                     rigid: Vec::with_capacity(refs.len()),
-                    deps: HashMap::default(),
+                    deps: Deps::with_capacity(refs.len()),
                     kept: Vec::with_capacity(refs.len()),
+                    ends: Vec::with_capacity(refs.len()),
+                    held: Vec::with_capacity(refs.len()),
                 };
+                // (both lists are in the Workspace's order, nearly always)
+                let mut next = 0;
                 for (i, &r) in refs.iter().enumerate() {
-                    let mut kept = None;
-                    c.descs.push(self.studio_desc_of(doc, ws, r, &mut kept));
+                    let was = old.as_mut().and_then(|o| {
+                        let was = if o.refs.get(next) == Some(&r) { Some(next) } else { o.index_of(r) };
+                        next = was.map_or(next, |w| w + 1);
+                        Some((o, was?))
+                    });
+                    let (mut kept, ends, read) = match was {
+                        Some((o, w)) => {
+                            let read = o.descs[w].take().filter(|_| !stale[w]);
+                            (o.kept[w].take(), o.ends[w].take(), read.map(|d| (d, o.held[w], o.no_collide_pairs[w])))
+                        }
+                        None => (None, None, None),
+                    };
+                    let ends = ends.unwrap_or_else(|| Ends::read(doc, r));
+                    c.deps.add(r, i);
+                    let on_humanoid = |p: Ref| self.hums.desc_remap.contains_key(&p) || self.humanoid_body_of(p).is_some();
+                    let mut live = ends.live || self.hums.owned_movers.contains(&r);
+                    for a in ends.attachments.into_iter().flatten() {
+                        c.deps.add(a, i);
+                        if let Some(p) = attachment_part(doc, a) {
+                            // (what an attachment hangs below, up to the part, turns it too)
+                            let above = |r: &Ref| doc.dom.get_by_ref(*r).map(|i| i.parent()).filter(|&x| x != p);
+                            std::iter::successors(above(&a), above).for_each(|x| c.deps.add(x, i));
+                            c.deps.add(p, i);
+                            live |= on_humanoid(p);
+                        }
+                    }
+                    let parent = doc.dom.get_by_ref(r).map(|x| x.parent());
+                    for p in ends.parts.into_iter().chain([parent]).flatten() {
+                        c.deps.add(p, i);
+                        live |= on_humanoid(p);
+                    }
+                    c.ends.push(Some(ends));
+                    let mut held = self.held_ends(doc, r, kept.as_ref());
+                    let read = read.filter(|(_, was, _)| {
+                        let k = kept.as_ref().filter(|k| !live && k.class.is_some());
+                        *was == held && k.is_some_and(|k| k.held_by(&held)) && doc.is_ancestor(ws, r)
+                    });
+                    let (desc, pair) = match read {
+                        Some((desc, _, pair)) => (Some(desc), Some(pair).filter(|_| held[0].is_some() && held[1].is_some())),
+                        None => {
+                            let desc = self.studio_desc_of(doc, ws, r, &mut kept);
+                            held = self.held_ends(doc, r, kept.as_ref());
+                            (desc, None)
+                        }
+                    };
+                    c.descs.push(desc);
+                    c.held.push(held);
+                    c.no_collide_pairs.push(pair.unwrap_or_else(|| self.studio_no_collide_pair(doc, ws, r, kept.as_ref())));
                     let rigid = kept.as_ref().and_then(|k| {
                         if c.descs[i].is_some()
                             || !doc.class_of(r).is_some_and(|cl| matches!(cl.as_str(), "AnimationConstraint" | "BallSocketConstraint"))
@@ -835,36 +1016,17 @@ impl Physics {
                         let b = attachment_part(doc, k.a1?)?;
                         self.same_rig_body(a, b).then_some([a, b])
                     });
+                    // (its pose is written every step and passed over while it is rigid)
+                    if let Some(k) = kept.as_mut().filter(|_| rigid.is_some()) {
+                        k.class = None;
+                    }
                     c.rigid.push(rigid.is_some());
                     c.kept.push(kept);
-                    c.no_collide_pairs.push(self.studio_no_collide_pair(doc, ws, r));
-                    let mut dep = vec![r];
-                    let mut live = self.hums.owned_movers.contains(&r)
-                        || doc.class_of(r).is_some_and(|cl| matches!(cl.as_str(), "RocketPropulsion" | "Rotate" | "RotateV" | "RotateP"));
-                    let parent = doc.dom.get_by_ref(r).map(|x| x.parent());
-                    for a in [ref_prop(doc, r, "Attachment0"), ref_prop(doc, r, "Attachment1")].into_iter().flatten() {
-                        dep.push(a);
-                        if let Some(p) = attachment_part(doc, a) {
-                            dep.push(p);
-                            live |= self.hums.desc_remap.contains_key(&p) || self.humanoid_body_of(p).is_some();
-                        }
-                    }
-                    for p in [ref_prop(doc, r, "Part0"), ref_prop(doc, r, "Part1"), ref_prop(doc, r, "Target")].into_iter().flatten() {
-                        dep.push(p);
-                        live |= self.hums.desc_remap.contains_key(&p) || self.humanoid_body_of(p).is_some();
-                    }
-                    if let Some(p) = parent {
-                        dep.push(p);
-                        live |= self.hums.desc_remap.contains_key(&p) || self.humanoid_body_of(p).is_some();
-                    }
                     // dyn_version changes whenever a Humanoid joins or leaves
                     // the solver. Attachment rebinds and tree changes rebuild
                     // reverse dependencies, even on a shared body.
                     if live && rigid.is_none() {
                         c.volatile.push(i);
-                    }
-                    for d in dep {
-                        c.deps.entry(d).or_default().push(i as u32);
                     }
                 }
                 c
@@ -1029,6 +1191,18 @@ impl Physics {
         (refs, listed, new)
     }
 
+    fn held_ends(&self, doc: &Document, r: Ref, kept: Option<&Kept>) -> [Option<Held>; 3] {
+        let end = |a: Option<Ref>| self.held(attachment_part(doc, a?)?);
+        let parent = doc.dom.get_by_ref(r).and_then(|i| self.held(i.parent()));
+        [kept.and_then(|k| end(k.a0)), kept.and_then(|k| end(k.a1)), parent]
+    }
+
+    fn held(&self, part: Ref) -> Option<Held> {
+        let pb = self.parts.get(&part).filter(|pb| pb.asm.is_some())?;
+        let body = self.body_of(part)?;
+        Some(Held { part, body, collider: pb.collider, local: pb.local, mass: self.world.bodies.get(body)?.mass() })
+    }
+
     fn same_rig_body(&self, a: Ref, b: Ref) -> bool {
         let model = |part| {
             if self.parts.contains_key(&part) || self.hums.desc_remap.contains_key(&part) {
@@ -1042,15 +1216,22 @@ impl Physics {
     /// Collider pair (lower index first) whose collisions are disabled by an enabled
     /// mechanical joint constraint (`BallSocketConstraint`, `HingeConstraint`,
     /// `UniversalConstraint`, and legacy `Rotate*` joints).
-    fn studio_no_collide_pair(&self, doc: &Document, ws: Ref, r: Ref) -> Option<(u32, u32)> {
+    fn studio_no_collide_pair(&self, doc: &Document, ws: Ref, r: Ref, kept: Option<&Kept>) -> Option<(u32, u32)> {
         let class = doc.class_of(r)?;
-        if !doc.is_ancestor(ws, r) || !bool_prop(doc, r, "Enabled", true) {
+        // (nearly every constraint of a rig is of another class: ask that first)
+        let known = matches!(
+            class.as_str(),
+            "BallSocketConstraint" | "HingeConstraint" | "UniversalConstraint" | "Rotate" | "RotateV" | "RotateP"
+        );
+        let enabled = || kept.map_or_else(|| bool_prop(doc, r, "Enabled", true), |k| k.enabled);
+        if !known || !enabled() || !doc.is_ancestor(ws, r) {
             return None;
         }
         let (p0, p1) = match class.as_str() {
             "BallSocketConstraint" | "HingeConstraint" | "UniversalConstraint" => {
-                let a0 = ref_prop(doc, r, "Attachment0")?;
-                let a1 = ref_prop(doc, r, "Attachment1")?;
+                let end = |known: fn(&Kept) -> Option<Ref>, name| kept.map_or_else(|| ref_prop(doc, r, name), known);
+                let a0 = end(|k| k.a0, "Attachment0")?;
+                let a1 = end(|k| k.a1, "Attachment1")?;
                 (attachment_part(doc, a0)?, attachment_part(doc, a1)?)
             }
             "Rotate" | "RotateV" | "RotateP" => joint_parts(doc, r)?,
@@ -2084,6 +2265,304 @@ mod tests {
             }
             check(&mut doc, endpoint == ext);
         }
+    }
+
+    /// What is kept of the constraints while bodies come and go is what reading
+    /// them all from nothing gives, after each of many edits.
+    #[test]
+    fn constraints_kept_over_bodies_that_come_and_go_equal_a_fresh_reading() {
+        const CLASSES: [&str; 9] = [
+            "HingeConstraint", "BallSocketConstraint", "AnimationConstraint", "SpringConstraint", "AlignPosition",
+            "RopeConstraint", "LinearVelocity", "Rotate", "UniversalConstraint",
+        ];
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let away = doc.find_child(doc.dom.root_ref(), "ReplicatedStorage").unwrap();
+        let mut seed = 11u32;
+        let mut next = |n: usize| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 16) as usize % n
+        };
+        let cf = |x: f32| CFrame::new(Vector3::new(x, 0.5 * x, 0.0), CFrame::identity().orientation);
+        // A character whose limbs share a body, and loose parts.
+        let model = doc.dom.insert(ws, InstanceBuilder::new("Model"));
+        doc.dom.insert(model, InstanceBuilder::new("Humanoid"));
+        let limbs = [("HumanoidRootPart", 20.0), ("Head", 22.0)].map(|(n, y)| doc.dom.insert(model, part(n, Vec3::Y * y, false)));
+        let mut parts = limbs.to_vec();
+        parts.extend((0..14).map(|i| doc.dom.insert(ws, part("P", Vec3::X * (10 * i) as f32, i % 5 == 0))));
+        let mut ends: Vec<Ref> = parts.iter().map(|&p| doc.dom.insert(p, InstanceBuilder::new("Attachment"))).collect();
+        let mut p = Physics::new(&mut doc);
+        p.preview_partition(false, None, |_| false);
+        p.skip.extend(limbs);
+        p.refresh(limbs.to_vec());
+        p.sync(&mut doc);
+        let posed = limbs.map(|r| (r, xform_of(&doc, r).unwrap()));
+        p.add_humanoid(&doc, model, limbs[0], &posed);
+        let add = |doc: &mut Document, class: &str, (part0, end0): (Ref, Ref), (part1, end1): (Ref, Ref)| {
+            let j = InstanceBuilder::new(class)
+                .with_property("Attachment0", end0)
+                .with_property("Attachment1", end1)
+                .with_property("Part0", part0)
+                .with_property("Part1", part1);
+            let j = doc.dom.insert(part0, j);
+            doc.mark_tree(j);
+            j
+        };
+        let shift = |doc: &mut Document, r: Ref, to: Ref| {
+            doc.dom.transfer_within(r, to);
+            doc.mark_tree(r);
+        };
+        let mut joints: Vec<Ref> = ["AnimationConstraint", "BallSocketConstraint"]
+            .map(|c| add(&mut doc, c, (parts[0], ends[0]), (parts[1], ends[1])))
+            .to_vec();
+        let state = |p: &Physics| {
+            let c = p.sj_cache.as_ref().unwrap();
+            // (their order stays while no constraint comes or goes)
+            let mut all: Vec<String> = (0..c.refs.len())
+                .map(|i| {
+                    let (live, rigid) = (c.volatile.contains(&i), c.rigid[i]);
+                    format!("{:?} {live} {rigid} {:?} {:?}", c.refs[i], c.no_collide_pairs[i], c.descs[i])
+                })
+                .collect();
+            all.sort();
+            all
+        };
+        let (mut carried, mut bodies) = (0, 0);
+        for step in 0..700 {
+            for _ in 0..1 + next(2) {
+                let (a, b) = (next(parts.len()), next(parts.len()));
+                match next(17) {
+                    0 | 1 => joints.push(add(&mut doc, CLASSES[next(CLASSES.len())], (parts[a], ends[a]), (parts[b], ends[b]))),
+                    2 if joints.len() > 12 => {
+                        let j = joints.swap_remove(next(joints.len()));
+                        doc.mark_tree(j);
+                        doc.dom.destroy(j);
+                    }
+                    3 => {
+                        let on = next(3) != 0;
+                        doc.set_prop_live(joints[next(joints.len())], "Enabled".into(), on.into());
+                    }
+                    4 => doc.set_prop_live(joints[next(joints.len())], "Attachment1".into(), Variant::Ref(ends[b])),
+                    5 => doc.set_prop_live(joints[next(joints.len())], "Part0".into(), Variant::Ref(parts[a])),
+                    6 => doc.set_prop_live(joints[next(joints.len())], "Transform".into(), cf(next(9) as f32).into()),
+                    7 => doc.set_prop_live(ends[a], "CFrame".into(), cf(next(5) as f32).into()),
+                    // Bodies made and dropped: every description is read again.
+                    8 | 9 if a > 1 => {
+                        let to = if doc.is_ancestor(ws, parts[a]) && next(2) == 0 { away } else { ws };
+                        shift(&mut doc, parts[a], to);
+                    }
+                    10 if a > 1 => {
+                        let on = next(2) == 0;
+                        doc.set_prop_live(parts[a], "Anchored".into(), on.into());
+                    }
+                    // An end moves to another part.
+                    11 if a > 1 => shift(&mut doc, ends[a], parts[b]),
+                    // A body goes for good, and what is in it and names it.
+                    12 if a > 1 => {
+                        let named = joints.iter().copied().find(|&j| ref_prop(&doc, j, "Part1") == Some(parts[a]));
+                        for r in named.into_iter().chain([parts[a]]) {
+                            doc.mark_tree(r);
+                            doc.dom.destroy(r);
+                        }
+                        parts[a] = doc.dom.insert(ws, part("P", Vec3::X * (10 * a) as f32, false));
+                        ends[a] = doc.dom.insert(parts[a], InstanceBuilder::new("Attachment"));
+                        doc.mark_tree(parts[a]);
+                        for e in 0..ends.len() {
+                            if !doc.exists(ends[e]) {
+                                ends[e] = doc.dom.insert(parts[e], InstanceBuilder::new("Attachment"));
+                                doc.mark_tree(ends[e]);
+                            }
+                        }
+                        joints.retain(|&j| doc.exists(j));
+                    }
+                    // A body, or a constraint, leaves and is back in the same step.
+                    13 if a > 1 && doc.is_ancestor(ws, parts[a]) => {
+                        shift(&mut doc, parts[a], away);
+                        shift(&mut doc, parts[a], ws);
+                    }
+                    14 => {
+                        let j = joints[next(joints.len())];
+                        let home = doc.dom.get_by_ref(j).unwrap().parent();
+                        shift(&mut doc, j, away);
+                        doc.set_prop_live(j, "Attachment0".into(), Variant::Ref(ends[b]));
+                        shift(&mut doc, j, home);
+                    }
+                    // A constraint's own property, together with a body's coming or going.
+                    15 | 16 if a > 1 => {
+                        let j = joints[next(joints.len())];
+                        doc.set_prop_live(j, "LimitsEnabled".into(), (next(2) == 0).into());
+                        doc.set_prop_live(j, "Restitution".into(), Variant::Float32(next(4) as f32 * 0.25));
+                        let to = if doc.is_ancestor(ws, parts[a]) { away } else { ws };
+                        shift(&mut doc, parts[a], to);
+                    }
+                    _ => {}
+                }
+            }
+            p.sync(&mut doc);
+            let marks = p.journal.take_joints(&mut doc);
+            p.joint_reads.forget(&marks);
+            p.apply_joints(&mut doc);
+            let before = p.dyn_version;
+            p.studio_constraints(&doc, marks);
+            let found = state(&p);
+            let kept = p.sj_cache.take();
+            assert!(kept.iter().flat_map(|c| &c.refs).all(|&r| doc.exists(r)), "step {step}: kept of one that is gone");
+            assert!(kept.iter().all(|c| c.kept.len() == c.refs.len() && c.ends.len() == c.refs.len()), "step {step}");
+            carried += kept.iter().flat_map(|c| &c.kept).flatten().count();
+            bodies = bodies.max(before);
+            p.studio_constraints(&doc, doc::Marks::All);
+            assert_eq!(found, state(&p), "step {step}");
+            p.sj_cache = kept;
+        }
+        assert!(carried > 5000 && bodies > 50, "{carried} kept, {bodies} changes of bodies");
+    }
+
+    /// A body's place in the set is given again in the step that frees it: the
+    /// constraint of the one that left is read with the new body, not the old handle.
+    #[test]
+    fn a_body_in_the_place_of_one_that_left_makes_a_new_description() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let put = |doc: &mut Document, x: f32| {
+            let p = doc.dom.insert(ws, part("P", Vec3::X * x, false));
+            doc.mark_tree(p);
+            p
+        };
+        let [a, mut b, c] = [0.0, 5.0, 10.0].map(|x| put(&mut doc, x));
+        let [on_a, on_b, on_c] = [a, b, c].map(|p| doc.dom.insert(p, InstanceBuilder::new("Attachment")));
+        for (a0, a1) in [(on_a, on_b), (on_a, on_c)] {
+            let ball = InstanceBuilder::new("BallSocketConstraint").with_property("Attachment0", a0).with_property("Attachment1", a1);
+            doc.dom.insert(ws, ball);
+        }
+        let mut p = Physics::new(&mut doc);
+        let look = |p: &mut Physics, doc: &mut Document| -> Vec<[Option<rp::RigidBodyHandle>; 2]> {
+            p.sync(doc);
+            let marks = p.journal.take_joints(doc);
+            p.apply_joints(doc);
+            p.studio_constraints(doc, marks);
+            let c = p.sj_cache.as_ref().unwrap();
+            let bodies = c.descs.iter().map(|d| d.as_ref().map_or([None; 2], |d| [d.a.body, d.b.body])).collect();
+            let found = format!("{:?} {:?}", c.descs, c.no_collide_pairs);
+            p.studio_constraints(doc, doc::Marks::All);
+            let c = p.sj_cache.as_ref().unwrap();
+            assert_eq!(found, format!("{:?} {:?}", c.descs, c.no_collide_pairs));
+            bodies
+        };
+        let mut before = look(&mut p, &mut doc);
+        assert_eq!(before, [[p.body_of(a), p.body_of(b)], [p.body_of(a), p.body_of(c)]]);
+        let mut again = 0;
+        for x in 3..9 {
+            let old = p.body_of(b).unwrap();
+            // (the attachment goes over to the part that takes the place)
+            let new = put(&mut doc, 5.0 * x as f32);
+            doc.dom.transfer_within(on_b, new);
+            doc.mark_tree(on_b);
+            doc.mark_tree(b);
+            doc.dom.destroy(b);
+            b = new;
+            let now = look(&mut p, &mut doc);
+            let body = p.body_of(b).unwrap();
+            assert_ne!(body, old);
+            again += usize::from(body.into_raw_parts().0 == old.into_raw_parts().0);
+            assert_eq!(now, [[p.body_of(a), Some(body)], before[1]]);
+            before = now;
+        }
+        assert!(again > 0, "no place was given again");
+    }
+
+    /// A weld's C0 moves its part within the body without a mark on the part: the
+    /// constraint on that part is read again at the next look at all of them.
+    #[test]
+    fn a_constraint_on_a_part_moved_within_its_body_is_read_again() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let [root, limb, other] = [0.0, 2.0, 6.0].map(|x| doc.dom.insert(ws, part("P", Vec3::X * x, false)));
+        doc.set_prop_live(root, "Size".into(), Vector3::new(4.0, 2.0, 4.0).into());
+        let [a, b] = [limb, other].map(|p| doc.dom.insert(p, InstanceBuilder::new("Attachment")));
+        let at = |x: f32| Variant::CFrame(CFrame::new(Vector3::new(x, 0.0, 0.0), CFrame::identity().orientation));
+        let weld = InstanceBuilder::new("Weld").with_property("Part0", root).with_property("Part1", limb).with_property("C0", at(2.0));
+        let weld = doc.dom.insert(root, weld);
+        let ball = InstanceBuilder::new("BallSocketConstraint").with_property("Attachment0", a).with_property("Attachment1", b);
+        doc.dom.insert(ws, ball);
+        let mut p = Physics::new(&mut doc);
+        let look = |p: &mut Physics, doc: &mut Document| {
+            p.sync(doc);
+            let marks = p.journal.take_joints(doc);
+            p.apply_joints(doc);
+            p.studio_constraints(doc, marks);
+            format!("{:?}", p.sj_cache.as_ref().unwrap().descs)
+        };
+        let before = look(&mut p, &mut doc);
+        for x in [3.0, 4.0] {
+            doc.set_prop_live(weld, "C0".into(), at(x));
+            // (one look at the marked alone, then one body more)
+            if x == 4.0 {
+                look(&mut p, &mut doc);
+            }
+            let more = doc.dom.insert(ws, part("P", Vec3::X * 10.0 * x, false));
+            doc.mark_tree(more);
+            let found = look(&mut p, &mut doc);
+            assert!(p.parts[&limb].asm == p.parts[&root].asm);
+            p.studio_constraints(&doc, doc::Marks::All);
+            assert_eq!(found, format!("{:?}", p.sj_cache.as_ref().unwrap().descs), "C0 {x}");
+            assert_ne!(found, before);
+        }
+    }
+
+    /// Moving the parts a constraint joins (what a networked guest is told every
+    /// step) leaves its description; what does change an end is read at once.
+    #[test]
+    fn a_constraint_is_read_again_only_when_an_end_changes_in_its_body() {
+        let at = |x: f32, y: f32| CFrame::new(Vector3::new(x, y, 0.0), CFrame::identity().orientation);
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let body = doc.dom.insert(ws, part("Body", Vec3::ZERO, false).with_property("Size", Vector3::new(8.0, 2.0, 8.0)));
+        let arm = doc.dom.insert(ws, part("Arm", Vec3::X * 6.0, false));
+        let weld = doc.dom.insert(body, InstanceBuilder::new("Weld")
+            .with_property("Part0", body).with_property("Part1", arm).with_property("C0", at(6.0, 0.0)));
+        let wheel = doc.dom.insert(ws, part("Wheel", Vec3::X * 9.0, false));
+        let above = doc.dom.insert(arm, InstanceBuilder::new("Attachment").with_property("CFrame", at(1.0, 0.0)));
+        let a = doc.dom.insert(above, InstanceBuilder::new("Attachment").with_property("CFrame", at(1.0, 0.0)));
+        let b = doc.dom.insert(wheel, InstanceBuilder::new("Attachment").with_property("CFrame", at(-1.0, 0.0)));
+        let hinge = doc.dom.insert(body, InstanceBuilder::new("HingeConstraint").with_property("Attachment0", a).with_property("Attachment1", b));
+        let mut p = Physics::new(&mut doc);
+        // The descriptions read, and the hinge's as it is now.
+        let mut frame = |p: &mut Physics, doc: &mut Document| {
+            p.sync(doc);
+            let marks = p.journal.take_joints(doc);
+            p.joint_reads.forget(&marks);
+            p.apply_joints(doc);
+            roblox_editor_core::bench::take_sections();
+            p.studio_constraints(doc, marks);
+            let read = roblox_editor_core::bench::section_total("count: sj_dirty").0;
+            let cache = p.sj_cache.as_ref().unwrap();
+            let kept = cache.descs[cache.refs.iter().position(|&r| r == hinge).unwrap()].clone().unwrap();
+            let now = p.studio_desc(doc, ws, hinge).unwrap();
+            for (x, y) in [(kept.a, now.a), (kept.b, now.b)] {
+                assert!(x.body == y.body && x.mass == y.mass && x.pos.abs_diff_eq(y.pos, 1e-4) && x.rot.abs_diff_eq(y.rot, 1e-4));
+            }
+            (read, kept.a.pos)
+        };
+        frame(&mut p, &mut doc);
+        let turn = Mat3::from_rotation_y(0.3);
+        for x in [20.0, 40.0] {
+            for (r, off) in [(body, 0.0), (arm, 6.0), (wheel, 9.0)] {
+                doc.set_prop_live(r, "CFrame".into(), Xform { pos: Vec3::X * x + turn * Vec3::X * off, rot: turn }.to_cframe().into());
+            }
+            assert_eq!(frame(&mut p, &mut doc).0, 0.0);
+        }
+        let before = frame(&mut p, &mut doc).1;
+        doc.set_prop_live(above, "CFrame".into(), at(1.0, 2.0).into());
+        let (read, moved) = frame(&mut p, &mut doc);
+        assert!(read > 0.0 && (moved - before).abs_diff_eq(Vec3::Y * 2.0, 1e-3), "{before:?} {moved:?}");
+        doc.set_prop_live(weld, "C0".into(), at(7.0, 0.0).into());
+        // (read once the arm's new place is published, a step later)
+        for _ in 0..2 {
+            p.sync(&mut doc);
+            p.step(&mut doc, 1.0 / 60.0);
+        }
+        let (_, moved) = frame(&mut p, &mut doc);
+        assert!((moved - before).abs_diff_eq(Vec3::new(1.0, 2.0, 0.0), 1e-3), "{before:?} {moved:?}");
     }
 
     #[test]

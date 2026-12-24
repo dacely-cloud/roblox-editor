@@ -19,6 +19,8 @@ struct Request {
     texture: bool,
     subscribers: Vec<Weak<ResultSlot>>,
     failed: bool,
+    /// The host said no itself: a file that only takes long still comes.
+    refused: bool,
 }
 
 /// Called only by interactive hosts that send terminal replies for missing assets.
@@ -42,6 +44,7 @@ fn apply(id: u64, action: impl FnOnce(&mut Request)) -> bool {
         texture: false,
         subscribers: Vec::new(),
         failed: false,
+        refused: false,
     });
     if entry.failed {
         return false;
@@ -124,6 +127,17 @@ pub fn finish(id: u64, success: bool) -> bool {
         *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(success);
     }
     texture && !success
+}
+
+/// The host answered that it has no such file, which `finish` was told.
+pub fn refuse(id: u64) {
+    if let Some(request) = REQUESTS.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&id) {
+        request.refused = true;
+    }
+}
+
+pub fn refused(id: u64) -> bool {
+    REQUESTS.lock().unwrap_or_else(|e| e.into_inner()).get(&id).is_some_and(|request| request.refused)
 }
 
 /// Protect a game from a dropped host reply. The ordinary preload deadline still

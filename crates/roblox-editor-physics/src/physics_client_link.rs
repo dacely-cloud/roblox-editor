@@ -88,6 +88,10 @@ struct Proxy {
     pred_w: Vec3,
 }
 
+/// Two parts a client's NoCollisionConstraint names: each one's ref on the client, and
+/// on the server when it is there too.
+pub(super) type Pair = [(Ref, Option<Ref>); 2];
+
 #[derive(Default)]
 pub struct Link {
     /// Client body (its handle in the client's world) → its stand-in here.
@@ -108,6 +112,11 @@ pub struct Link {
     /// the client simulates its character against its own copy, so the
     /// player's character passes through them; everything else still meets them.
     pub(super) nocollide: HashSet<Ref>,
+    /// The client's own NoCollisionConstraints (no server copy), in or out of its
+    /// Workspace, with the two parts each keeps apart now.
+    pair_constraints: rustc_hash::FxHashMap<Ref, Option<Pair>>,
+    /// Those parts alone.
+    pub(super) apart: Vec<Pair>,
     /// Replicated parts whose assembly this client steps (network ownership,
     /// `ClientSim::delegate`): the character meets their stand-ins, not this
     /// world's own copies, which stay where the server last had them.
@@ -236,6 +245,91 @@ impl Physics {
         } else {
             self.link.nocollide.remove(&s);
         }
+    }
+
+    /// The client's own NoCollisionConstraints: its character's physics is the
+    /// client's, so they hold for that character, though the server has none of them.
+    /// `trees`: client refs whose parent changed; `props`: those whose Part0, Part1 or
+    /// Enabled did. Only what they name is read again. (Studio path only.)
+    pub(super) fn link_note_pairs(&mut self, client: &Document, c2s: &roblox_editor_core::RefMap, trees: &[Ref], props: &[Ref], all: bool) {
+        let link = &mut self.link;
+        let name = ustr("NoCollisionConstraint");
+        let own = |c: Ref| client.class_of(c) == Some(name) && !c2s.contains_key(&c);
+        let mut again: Vec<Ref> = if all {
+            link.pair_constraints.clear();
+            client.dom.descendants().map(|i| i.referent()).filter(|c| own(*c)).collect()
+        } else {
+            props.iter().copied().filter(|c| link.pair_constraints.contains_key(c)).collect()
+        };
+        // (What replicated in brings none of the client's own, but can take them along.)
+        let any = !link.pair_constraints.is_empty();
+        let (mut walked, mut gone) = (Ref::none(), false);
+        for &c in trees {
+            let Some(inst) = client.dom.get_by_ref(c) else {
+                gone = true;
+                continue;
+            };
+            // (A tree made at once marks each of its instances.)
+            if walked.is_some() && inst.parent() == walked {
+                continue;
+            }
+            if inst.children().is_empty() {
+                again.extend(own(c).then_some(c));
+            } else if any || !c2s.contains_key(&c) {
+                again.extend(client.walk(c).filter(|c| own(*c)));
+                walked = c;
+            }
+        }
+        // (What left can be freed already, with all that was in it: ask each constraint.)
+        if gone {
+            again.extend(link.pair_constraints.keys().filter(|c| client.dom.get_by_ref(**c).is_none()));
+        }
+        if again.is_empty() && !all {
+            return;
+        }
+        let ws = client.workspace();
+        let part = |c: Ref, name: &str| match client.prop(c, name) {
+            Some(Variant::Ref(p)) if p.is_some() => Some((p, c2s.get(&p).copied())),
+            _ => None,
+        };
+        for c in again {
+            if client.dom.get_by_ref(c).is_none() {
+                link.pair_constraints.remove(&c);
+                continue;
+            }
+            let on = ws.is_some_and(|w| client.is_ancestor(w, c)) && !matches!(client.prop(c, "Enabled"), Some(Variant::Bool(false)));
+            let pair = on.then(|| Some([part(c, "Part0")?, part(c, "Part1")?])).flatten();
+            link.pair_constraints.insert(c, pair);
+        }
+        link.apart.clear();
+        link.apart.extend(link.pair_constraints.values().flatten());
+    }
+
+    /// The colliders `apart` keeps from each other, as `ContactStore::no_collide` has
+    /// them: only those of the player's character, which alone the client simulates here.
+    pub(super) fn link_pairs(&self) -> Vec<(u32, u32)> {
+        if self.link.apart.is_empty() {
+            return Vec::new();
+        }
+        let Some(model) = self.link.player_root.and_then(|r| self.hums.of_part.get(&r)) else { return Vec::new() };
+        // (A part that only the client has is in the character's body by its client ref.)
+        let mine = |p: &(Ref, Option<Ref>)| self.hums.of_part.get(&p.1.unwrap_or(p.0)) == Some(model);
+        let shapes = |(client, server): (Ref, Option<Ref>)| -> Vec<u32> {
+            let mut of: Vec<rp::ColliderHandle> = self.collider_of_part(server.unwrap_or(client)).into_iter().collect();
+            of.extend(self.link.statics.get(&client).map(|s| s.mirror));
+            if let Some(b) = self.link.part_body.get(&client).and_then(|b| self.world.bodies.get(*b)) {
+                of.extend(b.colliders().iter().filter(|h| self.by_collider.get(h) == Some(&client)));
+            }
+            of.into_iter().map(|h| h.into_raw_parts().0).collect()
+        };
+        let mut out = Vec::new();
+        for [a, b] in self.link.apart.iter().filter(|p| p.iter().any(mine)) {
+            let others = shapes(*b);
+            for x in shapes(*a) {
+                out.extend(others.iter().map(|&y| (x.min(y), x.max(y))));
+            }
+        }
+        out
     }
 
     /// The replicated parts under `trees` (client refs whose parent changed, or every

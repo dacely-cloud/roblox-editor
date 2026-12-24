@@ -45,6 +45,9 @@ impl RunHarness {
             if let Some(motion) = roblox_editor_engine::runtime::motion::finish() {
                 body["motion"] = motion;
             }
+            if let Some(costs) = self.scripts.report() {
+                body["script_costs"] = costs;
+            }
             let process = body
                 .as_object_mut()
                 .unwrap()
@@ -146,6 +149,9 @@ impl RunHarness {
         });
         if reason == "video" {
             report["sound"] = crate::offscreen::video::heard().into();
+            let missing = crate::offscreen::video::missing();
+            report["unloaded"] = (!missing.is_empty()).into();
+            report["missing"] = missing.into();
         }
         report
     }

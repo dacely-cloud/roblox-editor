@@ -347,8 +347,9 @@ pub struct ClientSim {
     seeds: HashMap<Ref, (Vec3, Vec3)>,
     /// Client-only parts currently welded into a humanoid body in `server.hums.of_part`
     /// (e.g. a custom gravity sphere collider): skipped in `ClientSim` so they are
-    /// not also simulated as loose dynamic bodies or mirrored back as proxies.
-    hum_owned: HashSet<Ref>,
+    /// not also simulated as loose dynamic bodies or mirrored back as proxies. Each with its
+    /// character's model: a part that leaves it goes on as fast as it moved in it.
+    hum_owned: HashMap<Ref, Ref>,
 }
 
 /// Read in place (a missing Anchored is the class default, false): the
@@ -584,19 +585,22 @@ impl ClientSim {
         }
         // Keep `p.skip` in step with client-only parts owned by a humanoid body.
         let mut now_hum: HashSet<Ref> = HashSet::default();
-        for &r in server.hums.of_part.keys() {
+        for (&r, &model) in &server.hums.of_part {
             if !c2s.contains_key(&r) {
                 now_hum.insert(r);
-                if self.hum_owned.insert(r) {
+                if self.hum_owned.insert(r, model).is_none() {
                     p.skip.insert(r);
                     p.queued.insert(r);
                 }
             }
         }
         if self.hum_owned.len() != now_hum.len() {
-            let released: Vec<Ref> = self.hum_owned.iter().copied().filter(|r| !now_hum.contains(r)).collect();
-            for r in released {
+            let released: Vec<(Ref, Ref)> = self.hum_owned.iter().filter(|(r, _)| !now_hum.contains(r)).map(|(r, m)| (*r, *m)).collect();
+            for (r, model) in released {
                 self.hum_owned.remove(&r);
+                if let (Some((root, v, w)), Some(at)) = (server.humanoid_root(model), xform_of(cd, r)) {
+                    self.seeds.insert(r, (v + w.cross(at.pos - root.pos), w));
+                }
                 if !self.held.contains(&r) {
                     p.skip.remove(&r);
                 }
@@ -851,6 +855,10 @@ impl ClientSim {
         }
         drop(_ex);
         for (r, (v, w)) in self.seeds.drain() {
+            // (a part that something else carries on has that one's speed)
+            if p.external.contains(&r) {
+                continue;
+            }
             p.set_velocity(r, v);
             p.set_spin(r, w, false);
         }

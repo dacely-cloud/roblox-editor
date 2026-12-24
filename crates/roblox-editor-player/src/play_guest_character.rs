@@ -42,8 +42,10 @@ impl Motion {
     }
 
     fn read(physics: &Physics, model: Ref) -> Option<Self> {
-        let (pose, _, angular) = physics.humanoid_root(model)?;
-        Some(Self { pose, linear: physics.humanoid_com_velocity(model)?, angular })
+        // (In the Physics and Ragdoll states the parts are bodies of their own:
+        // the place is the root part's, and so is the velocity.)
+        let (pose, root, angular) = physics.humanoid_root(model)?;
+        Some(Self { pose, linear: physics.humanoid_com_velocity(model).unwrap_or(root), angular })
     }
 
     fn of_part(physics: &Physics, part: Ref) -> Option<Self> {
@@ -79,6 +81,16 @@ pub(crate) enum Order {
     Ride(Option<Ref>, Vec<(Ref, Motion)>),
 }
 
+/// What the server did to the speed of a character that a guest steps.
+#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
+enum Speed {
+    /// A script wrote it: it replaces the guest's.
+    Set(Vec3),
+    /// Pushes: they join the speed the guest has when it hears of them, which
+    /// the server does not know yet.
+    Add(Vec3),
+}
+
 /// Who steps the player's character, and the server's own writes to it.
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub(crate) struct Grant {
@@ -87,7 +99,7 @@ pub(crate) struct Grant {
     /// The character the guest steps. None: the server does.
     model: Option<Ref>,
     pose: Option<Xform>,
-    linear: Option<Vec3>,
+    linear: Option<Speed>,
     angular: Option<Vec3>,
     orders: Vec<Order>,
 }
@@ -96,6 +108,8 @@ pub(crate) struct Grant {
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Frame {
     epoch: u32,
+    /// The guest's clock at its step before this one, and at this one.
+    clock: [f64; 2],
     /// None while a seat carries it: the seat is where it is.
     motion: Option<Motion>,
     /// The assemblies of `Order::Ride`, in its order.
@@ -235,6 +249,8 @@ pub(crate) struct Remote {
     inbox: Vec<Frame>,
     /// The velocities the body was left with, to tell a server's write.
     left: Option<(Vec3, Vec3)>,
+    /// A script wrote the body's speed since then.
+    pub(super) speed_written: bool,
     states_off: HashSet<String>,
     write: Option<Grant>,
     ride: Option<Ride>,
@@ -242,6 +258,8 @@ pub(crate) struct Remote {
     /// What the body goes back to after the step it pushes in.
     put_back: Option<Motion>,
     stand: bool,
+    /// The player's clock at the pose the body has (`Frame::clock`).
+    clock: Option<[f64; 2]>,
     pub(crate) floor: u32,
     events: Vec<HumPhaseEvents>,
     touches: Vec<PlayTouch>,
@@ -266,12 +284,13 @@ impl Remote {
             first: epoch,
             inbox: Vec::new(),
             left: None,
+            speed_written: false,
             states_off: HashSet::new(),
             write: Some(Grant {
                 epoch,
                 model: Some(model),
                 pose: motion.map(|m| m.pose),
-                linear: motion.map(|m| m.linear),
+                linear: motion.map(|m| Speed::Set(m.linear)),
                 angular: motion.map(|m| m.angular),
                 orders: Vec::new(),
             }),
@@ -279,6 +298,7 @@ impl Remote {
             push: None,
             put_back: None,
             stand: false,
+            clock: None,
             floor,
             events: Vec::new(),
             touches: Vec::new(),
@@ -313,12 +333,14 @@ pub(super) struct Host {
     epoch: u32,
     /// The model (server ref) last granted.
     granted: Option<Ref>,
+    /// The other players' clocks last told to this one, by their character's root.
+    told: rustc_hash::FxHashMap<Ref, f64>,
     pub(super) said: Vec<Said>,
 }
 
 impl Host {
     pub(super) fn receive(&mut self, s: &mut PlaySession, frame: Frame) -> Result<(), String> {
-        if frame.touches.len() > MAX_TOUCHES || frame.push.as_ref().is_some_and(|p| !p.valid()) || !frame.motion.iter().chain(&frame.ride).all(Motion::valid) {
+        if frame.touches.len() > MAX_TOUCHES || !frame.clock.iter().all(|t| t.is_finite()) || frame.push.as_ref().is_some_and(|p| !p.valid()) || !frame.motion.iter().chain(&frame.ride).all(Motion::valid) {
             return Err("invalid character frame".into());
         }
         // (An earlier grant's, or a character gone since: nothing takes it.)
@@ -365,6 +387,20 @@ impl Host {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    /// The clocks of the other players' characters that moved by a frame of
+    /// theirs since the last publication (`Update::clocks`).
+    pub(super) fn clocks(&mut self, s: &PlaySession) -> Vec<(Ref, [f64; 2])> {
+        let others = s.client_slots.iter().flatten().filter_map(|slot| slot.character.as_ref());
+        let now: Vec<(Ref, [f64; 2])> = others
+            .filter_map(|c| Some((*s.map.s2c.get(&c.rig.root)?, c.remote.as_ref()?.clock?)))
+            .collect();
+        self.told.retain(|r, _| now.iter().any(|(id, _)| id == r));
+        now.into_iter()
+            .filter(|(r, [_, at])| self.told.insert(*r, *at) != Some(*at))
+            .collect()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     /// This publication's grant. The guest knows its own character better
     /// than the replica does: its poses and floor are not sent back to it.
     pub(super) fn publish(&mut self, s: &mut PlaySession, changes: &mut Vec<network::wire::Change>) -> Option<Grant> {
@@ -377,12 +413,11 @@ impl Host {
         self.epoch = remote.epoch;
         let write = remote.write.take();
         if self.granted == Some(model) {
-            let parts = &s.physics.hums.of_part;
             let c2s = &s.map.c2s;
             let ride: HashSet<Ref> = remote.ride.iter().flat_map(|r| &r.bodies)
                 .flat_map(|(r, _)| s.physics.loose_members(*r).unwrap_or_default().iter().copied())
                 .collect();
-            let own = |id: &Ref| c2s.get(id).is_some_and(|r| parts.get(r) == Some(&model) || ride.contains(r));
+            let own = |id: &Ref| c2s.get(id).is_some_and(|r| s.physics.character_of(*r) == Some(model) || ride.contains(r));
             changes.retain(|c| match c {
                 network::wire::Change::Moved(id, _) => !own(id),
                 network::wire::Change::Set(id, key, _) if key == "CFrame" => !own(id),
@@ -621,9 +656,15 @@ impl Game {
             // (a hold ends with its body: a rebuilt one's velocity is no
             // script's write)
             let now = Motion::read(&s.physics, model);
+            let written = std::mem::take(&mut remote.speed_written);
             if let Some((now, (v, w))) = now.zip(remote.left).filter(|_| s.physics.remote_held(root, player)) {
                 if !now.linear.abs_diff_eq(v, 1e-3) {
-                    remote.write(wire).linear = Some(now.linear);
+                    let grant = remote.write(wire);
+                    grant.linear = Some(match grant.linear {
+                        None if !written => Speed::Add(now.linear - v),
+                        Some(Speed::Add(before)) if !written => Speed::Add(before + now.linear - v),
+                        _ => Speed::Set(now.linear),
+                    });
                 }
                 if !now.angular.abs_diff_eq(w, 1e-3) {
                     remote.write(wire).angular = Some(now.angular);
@@ -655,7 +696,9 @@ impl Game {
             let mut motion = None;
             let mut ridden = None;
             let was = ch.state;
+            let mut clock: Option<[f64; 2]> = None;
             for frame in std::mem::take(&mut remote.inbox) {
+                clock = Some([clock.map_or(frame.clock[0], |c| c[0]), frame.clock[1]]);
                 ch.state = frame.state;
                 remote.floor = frame.floor;
                 remote.push = frame.push.map(|mut p| {
@@ -686,6 +729,7 @@ impl Game {
                     (can(&a) && can(&b)).then_some(PlayTouch { a, b, began, character: true })
                 }));
             }
+            remote.clock = clock.or(remote.clock);
             s.state_log.extend(remote.events.iter().flat_map(|e| &e.state_changes).map(|(_, n)| n.enum_name().to_string()));
             ch.dynamic.hum.state = ch.state;
             if let Some(ride) = remote.ride.as_mut() {
@@ -876,6 +920,8 @@ pub(crate) struct Guest {
     sent: Option<(u32, Option<Motion>, Vec<Motion>, State, u32)>,
     /// The last frame had a push.
     pushed: bool,
+    /// This client's clock at its last step.
+    clock: f64,
 }
 
 impl Guest {
@@ -929,9 +975,9 @@ impl Guest {
     }
 
     /// The host's part of the frame beside the character stepped here.
-    pub(super) fn merge(&mut self, phase: &mut ServerPhase, own: Option<(Ref, &rustc_hash::FxHashMap<Ref, Ref>)>, ride: &rustc_hash::FxHashSet<Ref>) {
+    pub(super) fn merge(&mut self, phase: &mut ServerPhase, own: Option<(Ref, &Physics)>, ride: &rustc_hash::FxHashSet<Ref>) {
         let Some(host) = self.arrived.as_mut() else { return };
-        let mine = |r: &Ref| ride.contains(r) || own.is_some_and(|(_, parts)| parts.contains_key(r));
+        let mine = |r: &Ref| ride.contains(r) || own.is_some_and(|(_, physics)| physics.character_of(*r).is_some());
         let humanoid = own.map(|(h, _)| h);
         phase.velocities.retain(|r, _| mine(r));
         phase.velocities.extend(host.velocities.iter().filter(|(r, _)| !mine(r)).map(|(r, v)| (*r, *v)));
@@ -946,6 +992,7 @@ impl Guest {
         let touches = std::mem::take(&mut s.preview.to_server);
         let events = std::mem::take(&mut s.preview.client_humanoids);
         let guest = s.guest.as_mut()?;
+        let clock = [std::mem::replace(&mut guest.clock, s.time), s.time];
         guest.model?;
         let ch = s.character.as_ref()?;
         let motion = Motion::read(&s.physics, ch.model).filter(|_| ch.seat.is_none());
@@ -982,7 +1029,7 @@ impl Guest {
             return None;
         }
         guest.sent = Some(now);
-        Some(Frame { epoch: guest.epoch, motion, ride, state: ch.state, floor: ch.floor_material, events, touches, push })
+        Some(Frame { epoch: guest.epoch, clock, motion, ride, state: ch.state, floor: ch.floor_material, events, touches, push })
     }
 
     pub(super) fn owns(&self) -> bool {
@@ -1177,18 +1224,13 @@ impl Game {
             g.epoch = grant.epoch;
         }
         let Some((model, root)) = s.character.as_ref().map(|c| (c.model, c.rig.root)) else { return };
-        s.physics.set_humanoid_velocity(model, grant.linear, grant.angular);
+        let linear = grant.linear.map(|speed| match speed {
+            Speed::Set(v) => v,
+            Speed::Add(v) => Motion::read(&s.physics, model).map_or(v, |now| now.linear + v),
+        });
+        s.physics.set_humanoid_velocity(model, linear, grant.angular);
         for order in grant.orders {
             match order {
-                Order::Walk(to) => s.game.move_target = Some(to),
-                Order::State(name) => s.game.forced_state = Some(name),
-                Order::StateEnabled(name, true) => {
-                    s.game.states_off.remove(&name);
-                }
-                Order::StateEnabled(name, false) => {
-                    s.game.states_off.insert(name);
-                }
-                Order::Jump => s.game.jump = true,
                 Order::Ride(seat, bodies) => {
                     s.physics.own_unit_in_place(&self.doc, seat);
                     for (r, m) in &bodies {
@@ -1198,6 +1240,7 @@ impl Game {
                         g.ride = bodies.into_iter().map(|(r, _)| r).collect();
                     }
                 }
+                order => s.game.order(order),
             }
         }
         // As a server's CFrame arrives: the client's copy hears Changed, and
@@ -1208,11 +1251,7 @@ impl Game {
         });
         if let Some(xf) = moved {
             rig::write_pose(&mut self.doc, &[(root, xf)], None);
-            self.with_side(Side::Client, |rt, _, map| {
-                if let Some(&c) = map.s2c.get(&root) {
-                    rt.apply_prop(c, "CFrame", Variant::CFrame(xf.to_cframe()));
-                }
-            });
+            self.place_owners_copy(root, xf);
         }
     }
 }

@@ -1,20 +1,27 @@
 //! Presentation requests one client frame at a time. A separate deadline
 //! advances the local server even when no frames are requested.
 use super::*;
+use held::Held;
 use glam::{Mat3, Quat};
-use roblox_editor_core::{math::Xform, mech::SIM_HZ, time::Instant};
+use roblox_editor_core::{math::Xform, mech::{PREVIEW_SHAPES_MS, SIM_HZ}, time::Instant};
+use roblox_editor_physics::physics::prepare::Shapes;
 #[cfg(target_arch = "wasm32")]
 use roblox_editor_engine::gui::link::{ScriptLink, ScriptNotes, ViewLink, ViewNotes};
 
 const STEP: f64 = 1.0 / SIM_HZ;
 
+#[path = "held.rs"]
+mod held;
+
 pub struct Simulation {
     game: Game,
     keyboard: PlayKeyboard,
+    held: Held,
     source: SnapshotSources,
     /// The last input taken, and the last one the scripts have run with.
     taken: u32,
     applied: u32,
+    shapes: Shapes,
     #[cfg(target_arch = "wasm32")]
     link: ScriptLink,
 }
@@ -24,8 +31,10 @@ impl Simulation {
         game.allow_multi_window = false;
         game.keep_game_settings = false;
         Self {
+            shapes: Shapes::of(&game.doc),
             game,
             keyboard: PlayKeyboard::unfocused(),
+            held: Held::default(),
             source: SnapshotSources::default(),
             taken: 0,
             applied: 0,
@@ -34,16 +43,44 @@ impl Simulation {
         }
     }
 
+    /// Makes some of the collision shapes the next Play needs. True while
+    /// more are left. Play makes the missing ones itself.
+    pub fn prepare(&mut self) -> bool {
+        let slice = std::time::Duration::from_secs_f64(PREVIEW_SHAPES_MS / 1000.0);
+        !self.game.is_playing() && self.shapes.work(&self.game.doc, slice)
+    }
+
+    /// Whether meshes have come that `prepare` had to pass over.
+    pub fn assets_arrived(&mut self) -> bool {
+        self.shapes.arrived()
+    }
+
     fn controls(&mut self, mut input: Input, number: u32) {
         self.taken = number;
+        self.held.note(&input);
         // The simulation clock must never jump to the display frame number.
         input.frame_no = self.game.frame_no;
         input.keyboard.merge_edges(&self.keyboard);
         self.keyboard = input.apply(&mut self.game);
     }
 
+    /// Another viewport shows the running game from here on: it gets the first
+    /// publication of a test, with the game as it is. The last one took the
+    /// player's fingers and keys with it, so the game sees them lifted.
+    fn rejoin(&mut self) -> Frame {
+        self.source = SnapshotSources::default();
+        self.keyboard = PlayKeyboard::unfocused();
+        // It numbers its inputs from the start.
+        (self.taken, self.applied) = (0, 0);
+        std::mem::take(&mut self.held).let_go(&mut self.game);
+        self.capture()
+    }
+
     fn render(&mut self, dt: f32) {
         if self.game.play.as_ref().is_some_and(|s| s.fixed.is_none()) {
+            self.game.preview_input(dt, &self.keyboard);
+            self.keyboard.clear_edges();
+            self.applied = self.taken;
             self.game.preview_render(dt);
         }
     }
@@ -177,14 +214,20 @@ pub struct Playback {
     typed: Option<Typed>,
     /// How many inputs were sent.
     sent: u32,
-    /// A teleport's new session keeps the Output, as Studio's does.
-    teleported: bool,
+    /// The Output goes on: a teleport's new session keeps it, as Studio's does,
+    /// and so does another viewport of the same session.
+    keeps_output: bool,
     /// None until the simulation's first frame.
     #[cfg(target_arch = "wasm32")]
     link: Option<ViewLink>,
 }
 
 impl Playback {
+    /// Of a game that another viewport showed until now.
+    pub fn rejoining() -> Self {
+        Self { keeps_output: true, ..Default::default() }
+    }
+
     /// Shows what the player just typed without waiting for the scripts. Call
     /// after each drawn frame: a page can draw twice between two publications.
     pub fn show_typed(&mut self, game: &mut Game) {
@@ -222,7 +265,7 @@ impl Playback {
                 game.cam.clone(),
                 game.doc.selection.clone(),
             ));
-            if !self.teleported {
+            if !self.keeps_output {
                 game.log.clear();
                 game.log_cleared = true;
                 game.log_drained = 0;
@@ -323,7 +366,7 @@ mod native {
             let teleport = game.teleport_to.take();
             let mut doc = Document::from_play_dom(game.doc.dom.clone(), game.doc.title.clone());
             doc.cloud.clone_from(&game.doc.cloud);
-            let playback = Playback { teleported: teleport.is_some(), ..Default::default() };
+            let playback = Playback { keeps_output: teleport.is_some(), ..Default::default() };
             let cam = game.cam.clone();
             let viewport = game.viewport_rect;
             let thread = thread::Builder::new()
@@ -447,6 +490,7 @@ impl Simulation {
     pub fn start(&mut self, view: [f32; 2]) -> Result<Vec<u8>, String> {
         self.source = SnapshotSources::default();
         self.keyboard = PlayKeyboard::unfocused();
+        self.held = Held::default();
         // The next playtest numbers its inputs from the start.
         (self.taken, self.applied) = (0, 0);
         self.link = ScriptLink::start();
@@ -456,6 +500,18 @@ impl Simulation {
             return Err("Could not start the simulation".into());
         }
         self.game.play.as_mut().unwrap().map.dedicated_simulation = true;
+        self.publish()
+    }
+
+    /// The running game for a viewport that has seen nothing of it yet.
+    pub fn join(&mut self) -> Result<Vec<u8>, String> {
+        self.link.rejoin();
+        let frame = self.rejoin();
+        self.encode(frame)
+    }
+
+    /// The game as it stands, without a step.
+    pub fn picture(&mut self) -> Result<Vec<u8>, String> {
         self.publish()
     }
 
@@ -482,6 +538,10 @@ impl Simulation {
     fn publish(&mut self) -> Result<Vec<u8>, String> {
         let _scope = roblox_editor_core::bench::scope("encode");
         let frame = self.capture();
+        self.encode(frame)
+    }
+
+    fn encode(&mut self, frame: Frame) -> Result<Vec<u8>, String> {
         let answer = Answer { frame, notes: self.link.take() };
         rmp_serde::to_vec(&answer).map_err(|e| e.to_string())
     }
@@ -513,6 +573,9 @@ impl Playback {
 #[path = "sim_steps.rs"]
 mod sim_steps;
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "reading_tests.rs"]
+mod reading_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
@@ -558,9 +621,379 @@ mod tests {
         sim.game.stop_play_now(&mut ());
     }
 
+    /// Scripts hear the player between Heartbeat and the render step, as in one
+    /// whole frame, and the frame that carries the input shows the answer.
+    #[test]
+    fn input_reaches_the_picture_of_its_own_frame() {
+        let mut game = Game::new(None);
+        game.doc = Document::new_place();
+        game.start_play_joined();
+        game.play.as_mut().unwrap().map.dedicated_simulation = true;
+        assert_eq!(game.run_luau(Side::Client, r#"
+            local rs, uis = game:GetService("RunService"), game:GetService("UserInputService")
+            local part = Instance.new("Part")
+            part.Name, part.Anchored, part.Parent = "Answer", true, workspace
+            _G.log = {}
+            rs:BindToRenderStep("Order", 200, function() table.insert(_G.log, "Bind") end)
+            rs.RenderStepped:Connect(function() table.insert(_G.log, "Render") end)
+            rs.Heartbeat:Connect(function() table.insert(_G.log, "Heartbeat") end)
+            for name, signal in {["+"] = uis.InputBegan, ["-"] = uis.InputEnded} do
+                signal:Connect(function(input)
+                    local what = if input.UserInputType == Enum.UserInputType.Keyboard then input.KeyCode.Name else input.UserInputType.Name
+                    table.insert(_G.log, name .. what)
+                    if what == "E" then
+                        assert(uis:IsKeyDown(Enum.KeyCode.E) == (name == "+"))
+                    end
+                    if name == "+" then
+                        part.Position += Vector3.new(0, 10, 0)
+                    end
+                    uis.MouseBehavior = if name == "+" then Enum.MouseBehavior.LockCurrentPosition else Enum.MouseBehavior.Default
+                end)
+            end
+        "#), None);
+        let mut sim = Simulation::new(game);
+        let frame = |sim: &mut Simulation, expected: &str, presses: u32| {
+            assert_eq!(sim.game.run_luau(Side::Client, "table.clear(_G.log)"), None);
+            sim.taken += 1;
+            sim.render(STEP as f32);
+            assert_eq!(sim.capture().applied, sim.taken);
+            let answered = format!("assert(workspace.Answer.Position.Y == {}, workspace.Answer.Position.Y)", presses * 10);
+            assert_eq!(sim.game.run_luau(Side::Client, &answered), None);
+            sim.step(Side::Client, STEP as f32);
+            sim.step(Side::Server, STEP as f32);
+            assert_eq!(sim.game.run_luau(Side::Client, &format!("local log = table.concat(_G.log, ' ') assert(log == '{expected}', log)")), None);
+        };
+        let ctx = egui::Context::default();
+        ctx.begin_pass(egui::RawInput { focused: true, ..Default::default() });
+        sim.keyboard = PlayKeyboard::read(&ctx, false, true, false);
+        ctx.end_pass().textures_delta.clear();
+        frame(&mut sim, "Bind Render Heartbeat", 0);
+        // A press shows at once, holds without repeating, and ends once.
+        sim.game.phys.ingest_events(&[key(egui::Key::E, true)]);
+        frame(&mut sim, "+E Bind Render Heartbeat", 1);
+        assert_eq!(sim.game.play.as_ref().unwrap().mouse_behavior, 2);
+        frame(&mut sim, "Bind Render Heartbeat", 1);
+        sim.game.phys.ingest_events(&[key(egui::Key::E, false)]);
+        frame(&mut sim, "-E Bind Render Heartbeat", 1);
+        assert_eq!(sim.game.play.as_ref().unwrap().mouse_behavior, 0);
+        // A tap shorter than a frame counts once, and holds for that frame.
+        sim.game.play.as_mut().unwrap().game.key_taps.push((egui::Key::Q, false));
+        frame(&mut sim, "+Q Bind Render Heartbeat", 2);
+        frame(&mut sim, "-Q Bind Render Heartbeat", 2);
+        // Mouse buttons go the same way.
+        sim.game.play.as_mut().unwrap().game.uis_mouse.push((2, true, false));
+        frame(&mut sim, "+MouseButton2 Bind Render Heartbeat", 3);
+        sim.game.play.as_mut().unwrap().game.uis_mouse.push((2, false, false));
+        frame(&mut sim, "-MouseButton2 Bind Render Heartbeat", 3);
+        sim.game.stop_play_now(&mut ());
+    }
+
+    /// A click tells scripts where it was made, not where the last one was, and a
+    /// finger on a DragDetector is the detector's from its first event on.
+    #[test]
+    fn scripts_hear_a_press_as_the_game_took_it() {
+        use crate::play::game::{FingerPhase, Pointer, WorldFinger};
+        use crate::touch::TouchEvent;
+        let mut game = Game::new(None);
+        game.doc = Document::new_place();
+        game.start_play_joined();
+        game.play.as_mut().unwrap().map.dedicated_simulation = true;
+        assert_eq!(game.run_luau(Side::Server, r#"
+            local part = Instance.new("Part")
+            part.Anchored, part.Size, part.Position = true, Vector3.new(10, 10, 10), Vector3.new(-20, 500, 0)
+            local detector = Instance.new("DragDetector")
+            detector.MaxActivationDistance = 1e6
+            detector.Parent = part
+            part.Parent = workspace
+        "#), None);
+        let mut sim = Simulation::new(game);
+        let frame = |sim: &mut Simulation| {
+            sim.taken += 1;
+            sim.render(STEP as f32);
+            sim.step(Side::Client, STEP as f32);
+            sim.step(Side::Server, STEP as f32);
+        };
+        for _ in 0..30 {
+            frame(&mut sim);
+        }
+        assert_eq!(sim.game.run_luau(Side::Client, r#"
+            local uis = game:GetService("UserInputService")
+            _G.log = {}
+            uis.InputBegan:Connect(function(input)
+                if input.UserInputType == Enum.UserInputType.MouseButton1 then
+                    table.insert(_G.log, `{input.Position.X}`)
+                end
+            end)
+            for _, name in {"TouchStarted", "TouchMoved", "TouchEnded"} do
+                uis[name]:Connect(function(_, processed) table.insert(_G.log, `{name} {processed}`) end)
+            end
+        "#), None);
+        let at = |x: f32| Pointer {
+            origin: Vec3::new(x, 500.0, 60.0), dir: -Vec3::Z, hit: None, click: None,
+            xy: [400.0 + x, 300.0], view: [800.0, 600.0], side: Side::Client,
+        };
+        let heard = |sim: &mut Simulation, expected: &str| {
+            frame(sim);
+            let check = format!("local log = table.concat(_G.log, ', ') table.clear(_G.log) assert(log == '{expected}', log)");
+            assert_eq!(sim.game.run_luau(Side::Client, &check), None);
+        };
+        for (x, expected) in [(-20.0, "380"), (20.0, "420")] {
+            let pointer = sim.game.resolve_play_pointer(at(x));
+            let play = &mut sim.game.play.as_mut().unwrap().game;
+            play.input.pointer = Some(pointer);
+            play.uis_mouse.push((1, true, false));
+            heard(&mut sim, expected);
+        }
+        let pos = egui::pos2(380.0, 300.0);
+        for (phase, event, expected) in [
+            (FingerPhase::Began, TouchEvent::Began { id: 7, pos }, "TouchStarted true"),
+            (FingerPhase::Held, TouchEvent::Moved { id: 7, pos, delta: egui::vec2(9.0, 0.0) }, "TouchMoved true"),
+            (FingerPhase::Ended, TouchEvent::Ended { id: 7, pos }, "TouchEnded true"),
+        ] {
+            let play = &mut sim.game.play.as_mut().unwrap().game;
+            play.input.fingers.push(WorldFinger { id: 7, phase, pointer: at(-20.0) });
+            play.touch_input.push((event, false));
+            heard(&mut sim, expected);
+        }
+        sim.game.stop_play_now(&mut ());
+    }
+
+    /// A key that is down before the character is there walks it once it is, and
+    /// one that came and went inside a single long frame moves it a step.
+    #[test]
+    fn a_key_walks_from_before_the_character_and_within_one_frame() {
+        let mut game = Game::new(None);
+        game.doc = Document::new_place();
+        game.start_play_joined();
+        game.play.as_mut().unwrap().map.dedicated_simulation = true;
+        let mut sim = Simulation::new(game);
+        let ctx = egui::Context::default();
+        ctx.begin_pass(egui::RawInput { focused: true, ..Default::default() });
+        sim.keyboard = PlayKeyboard::read(&ctx, false, true, false);
+        ctx.end_pass().textures_delta.clear();
+        let frame = |sim: &mut Simulation| {
+            sim.render(STEP as f32);
+            sim.step(Side::Client, STEP as f32);
+            sim.step(Side::Server, STEP as f32);
+            thread::sleep(std::time::Duration::from_millis(1));
+        };
+        let place = |sim: &Simulation| sim.game.play.as_ref().unwrap().character.as_ref().map(|c| c.body.pos);
+        let far = |a: Vec3, b: Vec3| Vec3::new(a.x - b.x, 0.0, a.z - b.z).length();
+        sim.game.phys.ingest_events(&[key(egui::Key::W, true)]);
+        let mut appeared = None;
+        for at in 0..900 {
+            frame(&mut sim);
+            if appeared.is_none() {
+                appeared = place(&sim).map(|pos| (at, pos));
+            }
+        }
+        let (at, from) = appeared.expect("a character");
+        let walked = far(place(&sim).unwrap(), from);
+        sim.game.phys.ingest_events(&[key(egui::Key::W, false)]);
+        for _ in 0..60 {
+            frame(&mut sim);
+        }
+        let from = place(&sim).unwrap();
+        sim.game.play.as_mut().unwrap().game.key_taps.push((egui::Key::W, false));
+        for _ in 0..30 {
+            frame(&mut sim);
+        }
+        let stepped = far(place(&sim).unwrap(), from);
+        for _ in 0..30 {
+            frame(&mut sim);
+        }
+        let after = far(place(&sim).unwrap(), from);
+        assert!(walked > 20.0, "held: {walked}");
+        assert!(stepped > 0.05, "tapped: {stepped}");
+        assert!(after - stepped < 0.05, "it stops: {stepped} then {after}");
+        sim.game.stop_play_now(&mut ());
+    }
+
+    /// Several presses of one key in one long frame each count, in their order,
+    /// whether the key was down before or stays down after. The last one is
+    /// down for that frame's step and ends with the next.
+    #[test]
+    fn quick_presses_in_one_frame_all_count() {
+        let mut game = Game::new(None);
+        game.doc = Document::new_place();
+        game.start_play_joined();
+        game.play.as_mut().unwrap().map.dedicated_simulation = true;
+        assert_eq!(game.run_luau(Side::Client, r#"
+            local uis = game:GetService("UserInputService")
+            _G.log = {}
+            uis.InputBegan:Connect(function(input) table.insert(_G.log, "+" .. input.KeyCode.Name) end)
+            uis.InputEnded:Connect(function(input) table.insert(_G.log, "-" .. input.KeyCode.Name) end)
+        "#), None);
+        let mut sim = Simulation::new(game);
+        let ctx = egui::Context::default();
+        let mut wrong = Vec::new();
+        for (keys, expected, next) in [
+            ("+E -E", "+E", "-E"),
+            ("+E -E +E -E +E -E", "+E -E +E -E +E", "-E"),
+            ("+E -E +E", "+E -E +E", ""),
+            ("-E +E", "-E +E", ""),
+            ("-E +E -E +E", "-E +E -E +E", ""),
+            ("-E +E -E", "-E +E", "-E"),
+            ("", "", ""),
+        ] {
+            for (keys, expected) in [(keys, expected), ("", next)] {
+                assert_eq!(sim.game.run_luau(Side::Client, "table.clear(_G.log)"), None);
+                let events: Vec<egui::Event> = keys.split_whitespace().map(|k| key(egui::Key::E, k.starts_with('+'))).collect();
+                let raw = egui::RawInput { focused: true, events, ..Default::default() };
+                sim.game.phys.ingest(&raw);
+                ctx.begin_pass(raw);
+                sim.game.game_keys(&ctx, true);
+                sim.keyboard = PlayKeyboard::read(&ctx, false, true, false);
+                ctx.end_pass().textures_delta.clear();
+                sim.render(STEP as f32);
+                sim.step(Side::Client, STEP as f32);
+                sim.step(Side::Server, STEP as f32);
+                if let Some(heard) = sim.game.run_luau(Side::Client, &format!("local log = table.concat(_G.log, ' ') assert(log == '{expected}', log)")) {
+                    wrong.push(format!("{keys}, then {expected}: {heard}"));
+                }
+            }
+        }
+        sim.game.stop_play_now(&mut ());
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// Where the game steps before the drawn frame reports the presses (WebGL2,
+    /// the desktop player), one press is still heard once.
+    #[test]
+    fn a_press_reported_after_the_step_is_heard_once() {
+        let mut game = Game::new(None);
+        game.doc = Document::new_place();
+        game.start_play_joined();
+        game.play.as_mut().unwrap().map.dedicated_simulation = true;
+        assert_eq!(game.run_luau(Side::Client, r#"
+            local uis = game:GetService("UserInputService")
+            _G.log = {}
+            uis.InputBegan:Connect(function(input) table.insert(_G.log, "+" .. input.KeyCode.Name) end)
+            uis.InputEnded:Connect(function(input) table.insert(_G.log, "-" .. input.KeyCode.Name) end)
+        "#), None);
+        let mut sim = Simulation::new(game);
+        let ctx = egui::Context::default();
+        let mut wrong = Vec::new();
+        for frames in [
+            &["+E", "", "-E"][..],
+            &["+E", "-E"],
+            &["+E -E"],
+            &["+E -E +E", "-E"],
+            &["+E", "-E +E", "", "-E"],
+            &["+E", "-E", "+E", "-E"],
+            &["+E -E +E -E"],
+            // (the window loses focus while the key is down, and has it back)
+            &["+E", "", "away", "back", ""],
+            &["+E", "away back", ""],
+            &["+E", "away", "back -E", "+E", "-E"],
+        ] {
+            assert_eq!(sim.game.run_luau(Side::Client, "table.clear(_G.log)"), None);
+            for keys in frames.iter().copied().chain(["", "", ""]) {
+                let events: Vec<egui::Event> = keys.split_whitespace().map(|k| match k {
+                    "away" | "back" => egui::Event::WindowFocused(k == "back"),
+                    _ => key(egui::Key::E, k == "+E"),
+                }).collect();
+                let raw = egui::RawInput { focused: true, events, ..Default::default() };
+                sim.game.phys.ingest(&raw);
+                ctx.begin_pass(raw);
+                sim.keyboard = PlayKeyboard::read(&ctx, false, true, false);
+                sim.render(STEP as f32);
+                sim.step(Side::Client, STEP as f32);
+                sim.step(Side::Server, STEP as f32);
+                sim.game.game_keys(&ctx, true);
+                ctx.end_pass().textures_delta.clear();
+            }
+            let mut down = false;
+            let expected = frames.iter().flat_map(|keys| keys.split_whitespace()).filter_map(|k| match (k, down) {
+                ("+E", false) => { down = true; Some("+E") }
+                ("-E" | "away", true) => { down = false; Some("-E") }
+                _ => None,
+            }).collect::<Vec<_>>().join(" ");
+            if let Some(heard) = sim.game.run_luau(Side::Client, &format!("local log = table.concat(_G.log, ' ') assert(log == '{expected}', log)")) {
+                wrong.push(format!("{frames:?}: {heard}"));
+            }
+        }
+        sim.game.stop_play_now(&mut ());
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    fn key(key: egui::Key, pressed: bool) -> egui::Event {
+        egui::Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers: egui::Modifiers::NONE }
+    }
+
     fn on_client(sim: &mut Simulation, code: &str) {
         let code = format!("local root = game.Players.LocalPlayer.Character.HumanoidRootPart {code}");
         assert_eq!(sim.game.run_luau(Side::Client, &code), None);
+    }
+
+    /// A viewport that is lost takes no part of the game with it. The next one
+    /// shows the game as it is, and what the player held down is let go.
+    #[test]
+    fn another_viewport_goes_on_with_the_running_game() {
+        let mut game = Game::new(None);
+        game.doc = Document::new_place();
+        game.start_play_joined();
+        game.play.as_mut().unwrap().map.dedicated_simulation = true;
+        let mut sim = Simulation::new(game);
+        let step = |sim: &mut Simulation, frames: usize| {
+            for _ in 0..frames {
+                sim.step(Side::Server, STEP as f32);
+                sim.render(STEP as f32);
+                sim.step(Side::Client, STEP as f32);
+            }
+        };
+        for _ in 0..600 {
+            if sim.game.play.as_ref().unwrap().character.as_ref().is_some_and(|c| c.body.grounded) { break; }
+            step(&mut sim, 1);
+            thread::sleep(std::time::Duration::from_millis(1));
+        }
+        on_client(&mut sim, r#"
+            _G.root, _G.held = root, 0
+            local Input = game:GetService("UserInputService")
+            Input.InputBegan:Connect(function(input) if input.UserInputType == Enum.UserInputType.MouseButton1 then _G.held += 1 end end)
+            Input.InputEnded:Connect(function(input) if input.UserInputType == Enum.UserInputType.MouseButton1 then _G.held -= 1 end end)
+            local box = Instance.new("Part")
+            box.Name, box.Anchored, box.Position, box.Parent = "Kept", true, Vector3.new(0, 90, 0), workspace
+            _G.fingers = 0
+            Input.TouchStarted:Connect(function() _G.fingers += 1 end)
+            Input.TouchEnded:Connect(function() _G.fingers -= 1 end)
+        "#);
+        // Roblox asks the person something.
+        let ask = r#"task.spawn(function()
+            game:GetService("MarketplaceService"):PromptRobuxTransferAsync(game:GetService("Players"):GetPlayers()[1], 55, 20)
+        end)"#;
+        assert_eq!(sim.game.run_luau(Side::Server, ask), None);
+        step(&mut sim, 60);
+        let mut first = Game::new(None);
+        let mut playback = Playback::default();
+        playback.receive(&mut first, sim.capture(), Instant::now());
+        let held = &mut first.play.as_mut().unwrap().game;
+        held.uis_mouse.push((1, true, false));
+        held.touch_input.push((crate::touch::TouchEvent::Began { id: 4, pos: egui::pos2(9.0, 9.0) }, false));
+        let input = playback.input(&mut first);
+        sim.controls(input, playback.sent);
+        step(&mut sim, 5);
+        on_client(&mut sim, "assert(root == _G.root and _G.held == 1, _G.held) assert(_G.fingers == 1, _G.fingers)");
+
+        for _ in 0..2 {
+            let mut next = Game::new(None);
+            let mut playback = Playback::rejoining();
+            next.info("kept");
+            playback.receive(&mut next, sim.rejoin(), Instant::now());
+            assert!(next.is_playing());
+            assert_eq!(next.log.len(), 1, "the Output goes on");
+            assert!(next.doc.dom.descendants().any(|node| node.name == "Kept"));
+            let asked = roblox_editor_engine::gui::asking(&next.doc);
+            assert!(asked.as_ref().is_some_and(|words| words.contains("Send 20 Robux")), "the open window is known at once: {asked:?}");
+            step(&mut sim, 5);
+            on_client(&mut sim, "assert(root == _G.root and _G.held == 0, _G.held) assert(_G.fingers == 0, _G.fingers)");
+            // The next one's inputs count from the start and arrive.
+            let input = playback.input(&mut next);
+            sim.controls(input, playback.sent);
+            step(&mut sim, 1);
+            assert_eq!(sim.capture().applied, 1);
+        }
+        sim.game.stop_play_now(&mut ());
     }
 
     /// A loose part only the client has is stepped by the client half before

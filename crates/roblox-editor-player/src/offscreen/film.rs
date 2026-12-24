@@ -19,11 +19,12 @@
 mod view;
 mod writer;
 
-use crate::game::{FilmPass, Game};
+use super::patience::Patience;
+use crate::game::{FilmPass, Game, Loading};
 use rbx_dom_weak::types::{Attributes, Variant};
 use rbx_dom_weak::ustr;
 use roblox_editor_core::doc::Document;
-use roblox_editor_core::log::Level;
+use roblox_editor_core::log::{Level, LogLine};
 use roblox_editor_core::sim_clock;
 use roblox_editor_engine::audio::export::Speaker;
 use serde::Deserialize;
@@ -42,8 +43,6 @@ const MAX_LAYERS: u32 = 64;
 const READY_SECONDS: f64 = 60.0;
 /// Wall-clock time Play has to start.
 const START_WAIT: Duration = Duration::from_secs(300);
-/// Wall-clock time one moment may wait for what is still loading.
-const LOADING_WAIT: Duration = Duration::from_secs(90);
 
 /// How often a take is checked for parts that its pictures lack.
 const UNDRAWN_SECONDS: u32 = 1;
@@ -56,7 +55,7 @@ const LIGHT_PASSES_MAX: u32 = 600;
 const SMALL: [u32; 2] = [64, 64];
 /// Seconds between two entries of the report.
 const REPORT_SECONDS: f64 = 0.1;
-const MAX_ERRORS: usize = 20;
+const MAX_LINES: usize = 20;
 
 /// One shot, as `--nexa-film` gives it.
 #[derive(Deserialize)]
@@ -138,8 +137,11 @@ pub struct Film {
     stands: bool,
     /// Ticks of Play before the shot.
     waited: u32,
-    loading_since: Option<Instant>,
-    unloaded: bool,
+    patience: Patience,
+    /// Whether the last pass found something loading that it waits for.
+    waits: bool,
+    /// What a picture lacks that never finished loading (`Game::loading_names`).
+    missing: Vec<String>,
     /// The parts that a picture looked at lacked (`Game::undrawn`).
     undrawn: Option<serde_json::Value>,
     /// The farthest the place's film second was from ours, once it tells it.
@@ -154,6 +156,7 @@ pub struct Film {
     rolled_at: Option<Instant>,
     failed: Option<String>,
     errors: Vec<String>,
+    warnings: Vec<String>,
 }
 
 impl Film {
@@ -193,8 +196,9 @@ impl Film {
             again: false,
             stands: false,
             waited: 0,
-            loading_since: None,
-            unloaded: false,
+            patience: Patience::default(),
+            waits: false,
+            missing: Vec::new(),
             undrawn: None,
             drift: None,
             pcm: Vec::new(),
@@ -205,6 +209,7 @@ impl Film {
             rolled_at: None,
             failed: None,
             errors: Vec::new(),
+            warnings: Vec::new(),
         })
     }
 
@@ -237,7 +242,7 @@ impl Film {
                     play: step,
                     clock: step,
                     // (nothing is drawn again before it has loaded)
-                    draw: draw && (self.loading_since.is_none() || self.unloaded),
+                    draw: draw && !self.waits,
                     probe: draw && !self.again,
                     jitter: jitter(self.tick % self.step * self.request.smooth + self.layer, count),
                     size: None,
@@ -262,7 +267,7 @@ impl Film {
             }
             return nothing;
         }
-        let loading = game.scene_loading() || game.gui.decoding();
+        let left = game.loading_left();
         match self.phase {
             Phase::Setting => {
                 // (only the last tick before the shot can belong to it)
@@ -272,16 +277,16 @@ impl Film {
                 self.set(game);
             }
             Phase::Loading { quiet } => {
-                let given_up = self.gives_up(loading);
-                self.phase = if given_up || !loading && quiet + 1 >= QUIET_PASSES {
+                let waits = self.waits(game, left);
+                self.phase = if !waits && (left.is_some() || quiet + 1 >= QUIET_PASSES) {
                     // (the place joins and gets ready a tick sooner or later
                     // each time, which must not show in the light)
                     sim_clock::round_up_scenery(READY_SECONDS + 1.0);
                     Phase::Lighting { passes: 0 }
                 } else {
-                    Phase::Loading { quiet: if loading { 0 } else { quiet + 1 } }
+                    Phase::Loading { quiet: if waits { 0 } else { quiet + 1 } }
                 };
-                if loading {
+                if waits {
                     std::thread::sleep(Duration::from_millis(5));
                 }
             }
@@ -294,7 +299,7 @@ impl Film {
                     Phase::Lighting { passes: passes + 1 }
                 };
             }
-            Phase::Rolling => return self.roll(game, loading),
+            Phase::Rolling => return self.roll(game, left),
         }
         nothing
     }
@@ -314,25 +319,23 @@ impl Film {
             self.set_at = Some(Instant::now());
             self.phase = Phase::Loading { quiet: 0 };
         } else if self.request.after.is_none() && seconds > READY_SECONDS {
-            let errors = errors(game).join("; ");
+            let errors = said(&game.log, Level::Error).join("; ");
             self.failed = Some(format!(
                 "the place did not set the Workspace attribute ShortReady within {READY_SECONDS:.0} seconds of Play. {errors}"
             ));
         }
     }
 
-    /// Whether this moment has waited too long for what is `loading`.
-    fn gives_up(&mut self, loading: bool) -> bool {
-        if !loading {
-            self.loading_since = None;
-            return false;
+    /// Whether this moment waits for what is `left` to load.
+    fn waits(&mut self, game: &Game, left: Option<Loading>) -> bool {
+        self.waits = self.patience.waits(left);
+        if self.patience.gave_up() && self.missing.is_empty() {
+            self.missing = game.loading_names();
         }
-        let over = self.loading_since.get_or_insert_with(Instant::now).elapsed() > LOADING_WAIT;
-        self.unloaded |= over;
-        over
+        self.waits
     }
 
-    fn roll(&mut self, game: &Game, loading: bool) -> Taken {
+    fn roll(&mut self, game: &Game, left: Option<Loading>) -> Taken {
         if !self.again {
             if !std::mem::take(&mut self.stands) {
                 self.speaker.tick(self.tick, &mut self.pcm);
@@ -345,8 +348,7 @@ impl Film {
         let picture = self.exposed(self.tick);
         if picture {
             self.again = true;
-            let given_up = self.gives_up(loading);
-            if loading && !given_up || !game.film_drawn {
+            if self.waits(game, left) || !game.film_drawn {
                 return Taken { picture: false, last: false };
             }
             self.layer += 1;
@@ -363,7 +365,8 @@ impl Film {
         // (the ticks after the last shutter closed still belong to the sound)
         let last = self.tick == self.request.frames * self.step;
         if last {
-            self.errors = errors(game);
+            self.errors = said(&game.log, Level::Error);
+            self.warnings = said(&game.log, Level::Warn);
         }
         Taken { picture, last }
     }
@@ -429,9 +432,11 @@ impl Film {
             "size": self.size,
             "sound": sound.is_some(),
             "drift": self.drift,
-            "unloaded": self.unloaded,
+            "unloaded": !self.missing.is_empty(),
+            "missing": self.missing,
             "undrawn": self.undrawn,
             "errors": self.errors,
+            "warnings": self.warnings,
             "seconds": {
                 "set": between(Some(self.started), self.set_at),
                 "settle": between(self.set_at, self.rolled_at),
@@ -462,9 +467,19 @@ fn workspace_attribute(doc: &Document, name: &str) -> Option<Variant> {
     }
 }
 
-fn errors(game: &Game) -> Vec<String> {
-    let lines = game.log.iter().filter(|line| line.level == Level::Error);
-    lines.take(MAX_ERRORS).map(|line| line.text.chars().take(400).collect()).collect()
+/// The first lines of a level in the Output, each once.
+fn said(log: &[LogLine], level: Level) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for line in log.iter().filter(|line| line.level == level) {
+        let text: String = line.text.chars().take(400).collect();
+        if !lines.contains(&text) {
+            lines.push(text);
+        }
+        if lines.len() == MAX_LINES {
+            break;
+        }
+    }
+    lines
 }
 
 /// Where in the pixel the `index`th of `count` pictures looks: the Halton
@@ -512,6 +527,18 @@ mod tests {
     }
 
     #[test]
+    fn a_take_tells_each_warning_once() {
+        let line = |level, text: &str| LogLine { at: String::new(), level, text: text.into() };
+        let mut log: Vec<LogLine> = (0..50).map(|_| line(Level::Warn, "Layered clothing couldn't be fitted: Jacket")).collect();
+        log.push(line(Level::Info, "score 3"));
+        log.push(line(Level::Warn, "no spawn"));
+        assert_eq!(said(&log, Level::Warn), ["Layered clothing couldn't be fitted: Jacket", "no spawn"]);
+        assert!(said(&log, Level::Error).is_empty());
+        log.extend((0..50).map(|n| line(Level::Warn, &n.to_string())));
+        assert_eq!(said(&log, Level::Warn).len(), MAX_LINES);
+    }
+
+    #[test]
     fn the_pictures_of_a_pixel_stay_inside_it_and_differ() {
         assert_eq!(jitter(0, 1), [0.0, 0.0]);
         let all: Vec<[f32; 2]> = (0..16).map(|i| jitter(i, 16)).collect();
@@ -519,5 +546,129 @@ mod tests {
         let mean = all.iter().fold([0.0f32; 2], |m, j| [m[0] + j[0] / 16.0, m[1] + j[1] / 16.0]);
         assert!(mean[0].abs() < 0.08 && mean[1].abs() < 0.08, "{mean:?}");
         assert!(all.windows(2).all(|w| w[0] != w[1]));
+    }
+
+    /// Keeps the job threads busy until it is opened or dropped.
+    struct Gate(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+    impl Gate {
+        fn closed() -> Self {
+            let open = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            for _ in 0..roblox_editor_core::mech::ASSET_WORK_THREADS {
+                let open = open.clone();
+                roblox_editor_core::asset_work::spawn(move || {
+                    while !open.load(std::sync::atomic::Ordering::Acquire) {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                });
+            }
+            Self(open)
+        }
+
+        fn open(&self) {
+            self.0.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    impl Drop for Gate {
+        fn drop(&mut self) {
+            self.open();
+        }
+    }
+
+    /// How wide the label of a take is drawn, in hundredths of a point, whose font is named by
+    /// asset ID: in every pass, and in its pictures alone. The font's check takes longer than a take
+    /// waits for anything else. `each` runs before every pass.
+    fn labelled_take(id: u64, mut each: impl FnMut(&mut Game)) -> (Vec<Option<i32>>, Vec<Option<i32>>) {
+        use roblox_editor_engine::gui::{DrawIn, Roots};
+        // (one take at a time has the sound)
+        static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
+        let gate = Gate::closed();
+        let mut waited = 0;
+        let fonts = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts");
+        let family = format!(r#"{{"faces":[{{"weight":400,"style":"normal","assetId":"rbxassetid://{}"}}]}}"#, id + 1);
+        roblox_editor_core::studio_vfs::insert_rbx_asset(id, std::sync::Arc::new(family.into_bytes()));
+        let file = std::fs::read(fonts.join("AccanthisADFStd-Regular.otf")).unwrap();
+        roblox_editor_core::studio_vfs::insert_rbx_asset(id + 1, std::sync::Arc::new(file));
+        let place = format!(
+            r#"<roblox version="4"><Item class="StarterGui" referent="S"><Properties><string name="Name">StarterGui</string></Properties>
+            <Item class="ScreenGui" referent="G"><Properties><string name="Name">Gui</string></Properties>
+            <Item class="TextLabel" referent="T"><Properties><string name="Name">Title</string><string name="Text">Title</string>
+            <float name="BackgroundTransparency">1</float><float name="TextSize">40</float>
+            <Font name="FontFace"><Family><url>rbxassetid://{id}</url></Family><Weight>400</Weight><Style>Normal</Style></Font>
+            <UDim2 name="Size"><XS>1</XS><XO>0</XO><YS>1</YS><YO>0</YO></UDim2></Properties></Item></Item></Item></roblox>"#
+        );
+        let mut game = Game::new(None);
+        game.doc = Document::from_place_bytes(place.as_bytes(), "take.rbxlx".into()).unwrap();
+        let json = request(r#","after":0,"gui":true"#).replace("/a.", &format!("/{id}."));
+        let mut film = Film::parse(&json, [320, 240], Some(1.0 / 60.0)).unwrap();
+        let ctx = egui::Context::default();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 240.0));
+        let (mut passes, mut pictures) = (Vec::new(), Vec::new());
+        loop {
+            each(&mut game);
+            waited += u32::from(game.gui.decoding());
+            if waited > 2 * (QUIET_PASSES + LIGHT_PASSES) {
+                gate.open();
+            }
+            film.before(&mut game);
+            let raw = egui::RawInput { screen_rect: Some(rect), ..Default::default() };
+            let mut out = ctx.run_ui(raw, |ui| {
+                let Game { doc, cam, assets, gui, .. } = &mut game;
+                gui.sync_roots(doc);
+                let shown = DrawIn {
+                    render_state: None,
+                    doc,
+                    cam,
+                    rect,
+                    store: assets,
+                    doc_dir: None,
+                    sight: None,
+                    playing: false,
+                    fixed_step: true,
+                    roots: Roots::View,
+                };
+                gui.draw(ui.ctx(), ui.painter(), shown);
+            });
+            out.textures_delta.clear();
+            game.film_drawn = true;
+            let taken = film.after(&game, true);
+            assert!(film.failed.is_none() && film.missing.is_empty(), "{:?}", film.failed);
+            let mut drawn = egui::Rect::NOTHING;
+            for shape in &out.shapes {
+                if let egui::Shape::Mesh(mesh) = &shape.shape {
+                    drawn |= mesh.calc_bounds();
+                }
+            }
+            let width = drawn.is_positive().then(|| (drawn.width() * 100.0).round() as i32);
+            passes.push(width);
+            if taken.picture {
+                pictures.push(width);
+            }
+            if taken.last {
+                return (passes, pictures);
+            }
+        }
+    }
+
+    #[test]
+    fn a_take_has_a_font_that_is_slow_to_check_from_its_first_picture() {
+        let (passes, pictures) = labelled_take(9_100_000_000_000_000_401, |_| {});
+        let (substitute, own) = (passes.iter().flatten().next().unwrap(), pictures[0].unwrap());
+        assert_ne!(*substitute, own, "the label never stood in the default font");
+        assert_eq!(pictures, [Some(own); 12]);
+    }
+
+    #[test]
+    fn a_text_that_goes_while_its_font_is_checked_holds_no_take_up() {
+        let (passes, pictures) = labelled_take(9_100_000_000_000_000_411, |game| {
+            // (as soon as its check has begun)
+            if let (true, Some(gui)) = (game.gui.decoding(), game.doc.find_child(game.doc.dom.root_ref(), "StarterGui")) {
+                game.doc.set_prop_live(gui, ustr("ShowDevelopmentGui"), Variant::Bool(false));
+            }
+        });
+        assert!(passes.iter().any(Option::is_some), "the label was never drawn");
+        assert_eq!(pictures, [None; 12]);
     }
 }

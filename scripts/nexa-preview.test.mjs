@@ -447,6 +447,46 @@ test('named keys are left to the game and empty the field', () => {
   assert.equal(field.value, '');
 });
 
+test('a key that reaches the body before the page hears of its focus belongs to the game', () => {
+  const sent = [];
+  const part = localName => {
+    const heard = new Map();
+    return {
+      localName, heard, style: {}, value: '',
+      addEventListener: (type, act) => heard.set(type, [...heard.get(type) ?? [], act]),
+      focus() { document.activeElement = this; },
+      blur() { document.activeElement = document.body; },
+    };
+  };
+  const body = part('body');
+  const button = part('button');
+  const canvas = Object.assign(part('canvas'), {after() {}});
+  const document = Object.assign(part('document'), {body, hidden: false, activeElement: body, createElement: part});
+  // From the element that has the keyboard up to the document.
+  const press = (type, target = document.activeElement) => {
+    let going = true;
+    const event = {type, target, key: 'w', code: 'KeyW', preventDefault() {}, stopPropagation() { going = false; }};
+    for (const at of [target, document]) if (going) for (const act of at.heard.get(type) ?? []) act(event);
+    return sent.splice(0).map(call => call.slice(0, 4));
+  };
+  const context = {document, queueMicrotask: act => act()};
+  pageScript.runInNewContext(context);
+  const send = (...call) => sent.push(call);
+  context.forwardInput(canvas, context.textField(canvas, send), send, new AbortController().signal);
+  sent.length = 0;
+  assert.deepEqual(press('keydown'), [['key', 'w', 'KeyW', true]]);
+  assert.deepEqual(press('keyup'), [['key', 'w', 'KeyW', false]]);
+  canvas.blur();
+  document.activeElement = body;
+  const down = press('keydown');
+  assert.deepEqual(down.at(-1), ['key', 'w', 'KeyW', true]);
+  assert.equal(document.activeElement, canvas);
+  assert.deepEqual(press('keyup'), [['key', 'w', 'KeyW', false]]);
+  // The page's own button keeps its keys.
+  document.activeElement = button;
+  assert.deepEqual(press('keydown').filter(([name]) => name === 'key'), []);
+});
+
 test('motors hold their level until the next call and rest while the page is hidden or the game has stopped', () => {
   const calls = [];
   let repeat;
@@ -567,6 +607,142 @@ test('busy draws coalesce page callbacks and measure elapsed time at dispatch', 
   assert.equal(sent.length, 2);
 });
 
+test("a place is read once the pulse beats, since reading keeps the pulse from starting", async () => {
+  const loads = [], pulses = [], late = [];
+  const context = {
+    self: {location: {protocol: 'blob:'}}, navigator: {}, Blob, URL, performance, queueMicrotask, clearTimeout() {},
+    MessageChannel: class { port1 = {}; port2 = {postMessage() {}}; },
+    Worker: class { constructor() { pulses.push(this); } postMessage() {} },
+    setTimeout: (f, ms) => { late.push([f, ms]); },
+    __wbg_init: async () => {}, SimulationWorker: {load: name => { loads.push(name); return {}; }, warm: () => { loads.push('warm'); }},
+  };
+  for (const answer of [pulse => pulse.onmessage({data: 0}), pulse => pulse.onerror({preventDefault() {}}), () => late.findLast(([, ms]) => ms === 2000)[0]()]) {
+    loads.length = 0;
+    context.navigator = {};
+    workerScript.runInNewContext(context);
+    const host = {postMessage() {}};
+    context.simulationWorker(host);
+    host.onmessage({data: {type: 'pulse', port: {postMessage() {}}}});
+    host.onmessage({data: {type: 'load', bytes: new ArrayBuffer(1), name: 'city.rbxl'}});
+    await settled();
+    assert.deepEqual(loads, []);
+    const waits = late.length;
+    answer(pulses.at(-1));
+    await settled();
+    assert.deepEqual(loads, ['city.rbxl']);
+    late[waits][0]();
+    assert.deepEqual(loads, ['city.rbxl', 'warm'], 'the engine prepares for Play once the place is there');
+  }
+  assert.ok(late.some(([, ms]) => ms === 2000));
+});
+
+test('shapes are made in turns until Play, and again once a mesh came', async () => {
+  let turns = [], left = 3, made = 0, fresh = false;
+  const simulation = {
+    prepare: () => { made++; return --left > 0; }, assets: () => fresh,
+    play: () => Uint8Array.of(1), stop() {}, delay: () => 16,
+  };
+  const context = {
+    self: {location: {protocol: 'blob:'}, addEventListener() {}}, navigator: {}, performance, queueMicrotask,
+    MessageChannel: class { port1 = {}; port2 = {postMessage() {}}; },
+    setTimeout: (f, ms) => { if (ms === undefined) turns.push(f); return f; },
+    clearTimeout: f => { turns = turns.filter(turn => turn !== f); },
+    __wbg_init: async () => {}, SimulationWorker: {load: () => simulation, warm() {}},
+  };
+  workerScript.runInNewContext(context);
+  const host = {postMessage() {}};
+  context.simulationWorker(host);
+  const tell = data => host.onmessage({data});
+  const turn = () => { for (const f of turns.splice(0)) f(); };
+  tell({type: 'load', bytes: new ArrayBuffer(1), name: 'city.rbxl'});
+  await settled();
+  assert.equal(made, 0);
+  turn();
+  assert.equal(made, 1, 'one slice a turn');
+  for (let i = 0; i < 5; i++) turn();
+  assert.equal(made, 3);
+  const asset = () => tell({type: 'addAssets', count: 1, bytes: new ArrayBuffer(1)});
+  asset();
+  turn();
+  assert.equal(made, 3, 'nothing new to make');
+  (fresh = true, left = 9);
+  asset();
+  asset();
+  turn();
+  assert.equal(made, 4, 'two arrivals start one round');
+  tell({type: 'play', epoch: 1, view: [600, 400]});
+  turn();
+  assert.equal(made, 4, 'Play ends it');
+});
+
+test('a recording is told once a second how many server steps were left out, and nothing if none were', async () => {
+  let now = 0, step, made = 0, leftOut = 0, cleared = 0;
+  const measures = [], sent = [];
+  const simulation = {
+    play: () => Uint8Array.of(1), stop() {}, resume() {}, delay: () => 16, missing() {}, tick() { made++; },
+    steps_made: () => made, steps_left_out: () => leftOut,
+  };
+  const context = {
+    self: {location: {protocol: 'blob:'}, addEventListener() {}}, navigator: {}, MessageChannel: class { port1 = {}; port2 = {postMessage() {}}; },
+    __wbg_init: async () => {}, SimulationWorker: {load: () => simulation},
+    setTimeout(f) { step = f; }, clearTimeout() {}, queueMicrotask,
+    performance: {
+      now: () => now,
+      measure: (name, {start, end, detail}) => measures.push([name, start, end, {...detail}]),
+      clearMeasures: () => { cleared++; },
+    },
+  };
+  workerScript.runInNewContext(context);
+  const host = {postMessage: message => sent.push(message.type)};
+  context.simulationWorker(host);
+  const tell = data => host.onmessage({data});
+  tell({type: 'load', bytes: new ArrayBuffer(1), name: 'city.rbxl'});
+  await settled();
+  tell({type: 'play', epoch: 1, view: [600, 400]});
+  const run = (steps, ms) => { for (let i = 0; i < steps; i++) { now += ms; step(); } };
+  run(100, 20);
+  assert.deepEqual(measures, []);
+  leftOut += 30.2;
+  run(10, 100);
+  leftOut += 2;
+  run(50, 20);
+  assert.deepEqual(measures.map(([name]) => name), ['server steps: 30 left out, 50 made', 'server steps: 2 left out, 14 made']);
+  assert.ok(measures.every(([, start, end]) => end - start >= 1000 && end - start <= 1100));
+  // (the time a stopped game stood still is no second of it)
+  tell({type: 'stop'});
+  leftOut += 5;
+  now += 60_000;
+  tell({type: 'play', epoch: 2, view: [600, 400]});
+  run(60, 20);
+  assert.equal(measures.length, 2);
+  assert.equal(cleared, 2);
+  assert.deepEqual(sent.filter(type => type !== 'audio'), ['loaded', 'pose', 'pose']);
+});
+
+test('a scripts\' worker that was stopped before it heard so leaves out all the time since', async () => {
+  let now = 1000, step;
+  const stood = [];
+  const simulation = {play: () => Uint8Array.of(1), resume() {}, delay: () => 16, missing() {}, tick() {}, steps_made: () => 0, steps_left_out: () => 0};
+  const context = {
+    self: {location: {protocol: 'blob:'}, addEventListener() {}}, navigator: {}, MessageChannel: class { port1 = {}; port2 = {postMessage() {}}; },
+    __wbg_init: async () => {}, SimulationWorker: {load: () => simulation, stand_still: (on, already) => stood.push([on, already])},
+    setTimeout(f) { step = f; }, clearTimeout() {}, queueMicrotask, performance: {timeOrigin: 0, now: () => now},
+  };
+  workerScript.runInNewContext(context);
+  const host = {postMessage() {}};
+  context.simulationWorker(host);
+  const tell = data => host.onmessage({data});
+  tell({type: 'load', bytes: new ArrayBuffer(1), name: 'city.rbxl'});
+  await settled();
+  tell({type: 'play', epoch: 1, view: [600, 400]});
+  // The page says so at 2000, the worker makes a step until 2100 and hears of it at 152 s.
+  now = 2100;
+  step();
+  now = 152_100;
+  tell({type: 'still', on: true, at: 2000});
+  assert.deepEqual(stood, [[true, 150]]);
+});
+
 /** What a bridge finds in its thread. `clock.tick()` is one second of it. */
 function bridgeScope(Worker) {
   const clock = {tick() {}};
@@ -575,7 +751,7 @@ function bridgeScope(Worker) {
     port2 = {postMessage: data => this.port1.onmessage({data})};
   }
   const context = {
-    Worker, Blob, URL, MessageChannel, self: {location: {protocol: 'blob:'}}, setTimeout,
+    Worker, Blob, URL, MessageChannel, self: {location: {protocol: 'blob:'}}, window: {}, setTimeout, performance,
     setInterval(f) { clock.tick = f; },
     clearInterval() { clock.tick = () => {}; },
   };
@@ -598,7 +774,7 @@ test('preview ignores late poses after restart and draws once for each completed
   }
   const {context} = bridgeScope(Worker);
   const player = {
-    load() {}, stop() {}, controls: () => new Uint8Array(1),
+    load() {}, stop() {}, controls: () => new Uint8Array(1), view: () => [600, 400],
     present(bytes) { shown.push(bytes[0]); return true; },
   };
   const bridge = context.simulationBridge(player, {}, false, 'worker', {stopAll() {}}, ({type}) => assert.equal(type, 'frame'));
@@ -617,7 +793,6 @@ test('preview ignores late poses after restart and draws once for each completed
   pose(2, 3, true);
   bridge.drawn();
   await next;
-  assert.equal(bridge.frame(100), false);
   const draw = bridge.frame(104);
   assert.equal(bridge.frame(106), false);
   pose(2, 4);
@@ -627,23 +802,174 @@ test('preview ignores late poses after restart and draws once for each completed
   pose(2, 5);
   assert.deepEqual(shown, [1, 3, 4]);
   assert.equal(await interrupted, false);
-  assert.deepEqual(sent.filter(m => m.type === 'frame').map(m => m.dt), [0.004, 0.005]);
+  assert.deepEqual(sent.filter(m => m.type === 'frame').map(m => m.dt.toFixed(4)), ['0.0167', '0.0050']);
+  assert.deepEqual(sent.filter(m => m.type === 'play').map(m => m.view), [[600, 400], [600, 400]]);
+});
+
+// A game in Play whose scripts run in a worker of their own, with all that is told to anybody.
+async function playedBridge() {
+  let worker;
+  const sent = [], told = [], held = [];
+  class Worker {
+    constructor() { worker = this; }
+    postMessage(message) {
+      beat(message);
+      sent.push(message);
+    }
+    terminate() {}
+  }
+  const {context} = bridgeScope(Worker);
+  const canvas = name => {
+    const calls = [];
+    return {
+      calls, name,
+      load: (...of) => { calls.push(['load', of[0], of[1].length]); },
+      add_assets: (count, bytes) => calls.push(['assets', count, bytes.length]),
+      set_quality: level => calls.push(['quality', level]),
+      rejoin: () => calls.push(['rejoin']),
+      controls: () => Uint8Array.of(7),
+      present: (bytes, initial) => { calls.push(['pose', bytes[0], initial]); return true; },
+      release() {}, stop() {}, steer() {}, view: () => [600, 400],
+    };
+  };
+  const first = canvas('first');
+  const audio = {stopAll: () => held.push('stopAll'), hold: on => held.push(on)};
+  const bridge = context.simulationBridge(first, {}, false, 'worker', audio, data => told.push(data));
+  const load = bridge.load({bytes: new ArrayBuffer(1), name: 'city.rbxl'});
+  await settled();
+  const pose = (id, initial = false, epoch = sent.findLast(m => m.epoch).epoch) =>
+    worker.onmessage({data: {type: 'pose', epoch, initial, bytes: Uint8Array.of(id)}});
+  const ready = async () => {
+    worker.onmessage({data: {type: 'loaded'}});
+    await load;
+  };
+  const play = async () => {
+    const playing = bridge.play({});
+    pose(1, true);
+    bridge.drawn();
+    await playing;
+    const step = bridge.frame(1000);
+    pose(1);
+    await step;
+  };
+  const types = () => sent.splice(0).map(({type, on}) => (type === 'still' ? [type, on] : type)).flat();
+  const given = {place: {name: 'city.rbxl', bytes: new Blob(['ab'])}, assets: [{count: 3, bytes: new Blob(['cde'])}]};
+  return {bridge, canvas, first, sent, told, held, pose, ready, play, types, given};
+}
+
+test('a game whose canvas is lost stands still and is shown whole on the next one', async () => {
+  const {bridge, canvas, first, sent, told, held, pose, ready, play, types, given} = await playedBridge();
+  await ready();
+  bridge.quality({level: 9});
+  await play();
+  types();
+  told.length = held.length = 0;
+  const cut = bridge.frame(1016);
+  const epoch = sent.at(-1).epoch;
+  types();
+  let ended = 0;
+  assert.equal(bridge.leave(() => ended++), true);
+  assert.equal(ended, 1);
+  assert.equal(await cut, false);
+  // A pose for the last canvas comes too late, and looking away and back starts nothing.
+  pose(2, false, epoch);
+  bridge.visible({on: false});
+  bridge.visible({on: true});
+  await bridge.addAssets({count: 1, bytes: new ArrayBuffer(1)});
+  assert.deepEqual(types(), ['still', true, 'addAssets']);
+  assert.deepEqual(held, [true]);
+  const holds = () => told.filter(({type}) => type === 'hold').map(({on}) => on);
+  assert.deepEqual(holds(), [true]);
+
+  const next = canvas('next');
+  const shown = bridge.rejoin(next, given);
+  await settled();
+  await settled();
+  assert.deepEqual(next.calls, [['load', 'city.rbxl', 2], ['assets', 3, 3], ['quality', 9], ['rejoin']]);
+  const joined = sent.at(-1).epoch;
+  assert.ok(joined > epoch);
+  assert.deepEqual(types(), ['join']);
+  pose(3, true, joined);
+  // Until the picture is complete the game is only looked at. It takes no step and no input.
+  const look = bridge.frame(5000);
+  assert.equal(sent.at(-1).type, 'picture');
+  pose(4);
+  assert.equal(await look, true);
+  assert.deepEqual(held, [true]);
+  // Its first picture keeps the graphics side busy, and the game waits for that too.
+  bridge.drawn();
+  const {controls} = next;
+  next.controls = () => new Uint8Array();
+  types();
+  assert.equal(bridge.frame(6000), false);
+  assert.deepEqual(types(), []);
+  assert.deepEqual(held, [true]);
+  next.controls = controls;
+  // The clocks go on with the first step, and that is as long as one picture, not as the wait.
+  bridge.frame(9000);
+  await shown;
+  assert.deepEqual(held, [true, false]);
+  assert.deepEqual(holds(), [true, false]);
+  assert.equal(sent.at(-1).type, 'frame');
+  assert.equal(sent.at(-1).dt.toFixed(4), '0.0167');
+  assert.deepEqual(next.calls.slice(4), [['pose', 3, true], ['pose', 4, false]]);
+  assert.deepEqual(first.calls.at(-1), ['pose', 1, false]);
+  bridge.destroy();
+});
+
+test('a canvas that is lost while it takes over a waiting game leaves it waiting for another', async () => {
+  const {bridge, canvas, held, sent, pose, ready, play, given} = await playedBridge();
+  await ready();
+  await play();
+  held.length = 0;
+  assert.equal(bridge.leave(() => {}), true);
+  const second = canvas('second'), third = canvas('third');
+  const lost = bridge.rejoin(second, given);
+  await settled();
+  await settled();
+  const {epoch} = sent.at(-1);
+  assert.equal(bridge.leave(() => {}), true);
+  const shown = bridge.rejoin(third, given);
+  await settled();
+  await settled();
+  pose(5, true, epoch);
+  assert.ok(![...second.calls, ...third.calls].some(([call]) => call === 'pose'), 'the picture was for the lost canvas');
+  pose(6, true);
+  assert.deepEqual(third.calls.at(-1), ['pose', 6, true]);
+  assert.deepEqual(held, [true]);
+  bridge.drawn();
+  bridge.frame(6016);
+  await Promise.all([lost, shown]);
+  assert.deepEqual(held, [true, false]);
+  bridge.destroy();
+});
+
+test('a game cannot wait while it loads, nor after its player failed to end', async () => {
+  const loading = await playedBridge();
+  assert.equal(loading.bridge.leave(() => {}), false);
+  loading.bridge.destroy();
+  const broken = await playedBridge();
+  await broken.ready();
+  await broken.play();
+  assert.equal(broken.bridge.leave(() => { throw new Error('no device'); }), false);
+  broken.bridge.destroy();
 });
 
 // A bridge for a place with parallel Actors, and what its simulations were sent.
-function parallelBridge(crew, alive = true, post = assert.fail) {
+function parallelBridge(crew, alive = true, post = assert.fail, reads = () => true) {
   const workers = [];
   class Worker {
     sent = [];
     constructor() { workers.push(this); }
-    postMessage(message) {
+    postMessage(message, given) {
       if (alive) beat(message);
       this.sent.push(message);
+      if (message.type === 'load') this.given = given;
     }
-    terminate() {}
+    terminate() { this.ended = true; }
   }
   const {context, clock} = bridgeScope(Worker);
-  const player = {load: () => true, add_assets() {}};
+  const player = {load: () => reads(workers), add_assets() {}, view: () => [600, 400]};
   const bridge = context.simulationBridge(player, 'module', false, 'worker', {stopAll() {}}, post, undefined, crew);
   return {bridge, workers, clock};
 }
@@ -667,7 +993,7 @@ test('a place with parallel Actors runs in the crew, with assets that came while
   assert.equal(port.sent[1].module, undefined);
   port.onmessage({data: {type: 'loaded'}});
   await load;
-  assert.equal(workers.length, 0);
+  assert.deepEqual(workers.map(({ended}) => ended), [true], 'the worker that began to read the place ends for the crew');
 });
 
 test('without a crew the same place runs in the one simulation worker', async () => {
@@ -675,11 +1001,31 @@ test('without a crew the same place runs in the one simulation worker', async ()
     const {bridge, workers} = parallelBridge(crew);
     const load = bridge.load(place());
     await settled();
-    assert.equal(workers.length, 1);
-    assert.equal(workers[0].sent[1].module, 'module');
-    workers[0].onmessage({data: {type: 'loaded'}});
+    const running = workers.filter(({ended}) => !ended);
+    assert.equal(running.length, 1);
+    assert.equal(running[0].sent[1].module, 'module');
+    running[0].onmessage({data: {type: 'loaded'}});
     await load;
   }
+});
+
+test("the scripts' worker comes up while the player reads the place, gets the same bytes, and ends if the player cannot read them", async () => {
+  let during;
+  const {bridge, workers} = parallelBridge(null, true, assert.fail, workers => {
+    during = workers.map(({sent}) => sent.length);
+    return false;
+  });
+  const file = place();
+  const load = bridge.load(file);
+  await settled();
+  assert.deepEqual(during, [0], 'the worker starts first, and nothing is copied for it');
+  assert.deepEqual(workers[0].sent.map(({type}) => type), ['pulse', 'load']);
+  assert.deepEqual([...workers[0].given], [file.bytes], 'the bytes are handed over');
+  workers[0].onmessage({data: {type: 'loaded'}});
+  await load;
+  const broken = parallelBridge(null, true, assert.fail, () => { throw 'This place cannot be read.'; });
+  await assert.rejects(broken.bridge.load(place()), reason => reason === 'This place cannot be read.');
+  assert.equal(broken.workers[0].ended, true);
 });
 
 test("a scripts' worker that ends while the place loads is noticed, and its player can be given up", async () => {
@@ -874,4 +1220,224 @@ test('every worker script brings along the functions it calls', () => {
   for (const [build, name] of [['simulationWorkerScript', 'simulation'], ['playerWorkerScript', 'player']]) {
     assert.equal(context[build]('').split('\n').at(-1), `//# sourceURL=preview-${name}.js`);
   }
+});
+
+const ahead = globals => {
+  const source = readFileSync(new URL('../web/preview/worker.js', import.meta.url), 'utf8');
+  const page = {setTimeout, Error, ...globals};
+  page.self = page;
+  new vm.Script(source + '\npipelinesAhead();').runInNewContext(page);
+  return Object.assign(page.__rswAhead, {nextCanvas: () => page.pipelinesAhead()});
+};
+
+test('a WebGPU pipeline compiles beside the picture and its draws wait or stay out', async () => {
+  const calls = [];
+  const waiting = [];
+  class GPUDevice {
+    createRenderPipeline(descriptor) { calls.push('blocking ' + descriptor.label); return {made: descriptor.label}; }
+    createRenderPipelineAsync(descriptor) {
+      const compiled = Promise.withResolvers();
+      waiting.push(() => compiled.resolve({made: descriptor.label}));
+      return compiled.promise;
+    }
+    createComputePipeline(descriptor) { calls.push('blocking ' + descriptor.label); return {made: descriptor.label}; }
+    createComputePipelineAsync() { return Promise.withResolvers().promise; }
+  }
+  class GPUComputePassEncoder {
+    setPipeline(pipeline) { calls.push('compute ' + pipeline.made); }
+  }
+  class GPURenderPassEncoder {
+    setPipeline(pipeline) { calls.push('use ' + pipeline.made); }
+    draw() { calls.push('draw'); }
+    drawIndexed() { calls.push('draw'); }
+  }
+  const page = ahead({GPUDevice, GPURenderPassEncoder, GPUComputePassEncoder});
+  const device = new GPUDevice();
+  const make = (label, soft) => {
+    assert.ok(page.begin(soft));
+    assert.ok(!page.begin(!soft), 'one inside another belongs to the outer one');
+    const pipeline = device.createRenderPipeline({label});
+    page.end();
+    return pipeline;
+  };
+  const draw = pipeline => {
+    const pass = new GPURenderPassEncoder();
+    pass.setPipeline(pipeline);
+    pass.draw();
+    pass.setPipeline({made: 'other'});
+    pass.drawIndexed();
+    return calls.splice(0);
+  };
+  const glass = make('glass', true);
+  const early = page.asked();
+  const shadow = make('shadow', false);
+  assert.deepEqual(calls, []);
+  assert.deepEqual(draw(glass), ['use other', 'draw']);
+  assert.equal(page.skipped(), 1);
+  assert.deepEqual(draw(shadow), ['blocking shadow', 'use shadow', 'draw', 'use other', 'draw']);
+  assert.ok(!page.ready(early));
+  waiting[0]();
+  await pause(1);
+  assert.ok(page.ready(early));
+  assert.ok(!page.ready(page.asked()));
+  waiting[1]();
+  await pause(1);
+  assert.ok(page.ready(page.asked()));
+  assert.deepEqual(draw(glass), ['use glass', 'draw', 'use other', 'draw']);
+  assert.equal(page.skipped(), 1);
+  // What is computed is kept, so a compute pass waits even where draws would stay out.
+  page.begin(true);
+  const skinning = device.createComputePipeline({label: 'skinning'});
+  page.end();
+  assert.deepEqual(calls, []);
+  new GPUComputePassEncoder().setPipeline(skinning);
+  assert.deepEqual(calls.splice(0), ['blocking skinning', 'compute skinning']);
+  assert.deepEqual([...page.blocking()], ['shadow', 'skinning']);
+  assert.deepEqual(device.createRenderPipeline({label: 'plain'}), {made: 'plain'});
+  assert.deepEqual([...page.blocking()], ['shadow', 'skinning', 'plain']);
+  page.nextCanvas();
+  assert.deepEqual([...page.blocking()], []);
+});
+
+function fakeWebGl2(calls, linked, extension) {
+  return class WebGL2RenderingContext {
+    LINK_STATUS = 0x8B82;
+    getExtension() { return extension; }
+    isProgram() { return true; }
+    linkProgram() { calls.push('link'); }
+    createProgram() { return {}; }
+    createShader() { return {}; }
+    getShaderParameter() { calls.push('ask'); return true; }
+    getShaderInfoLog() { return ''; }
+    getProgramInfoLog() { return 'bad shader'; }
+    getProgramParameter(program, name) {
+      if (name === 0x91B1) return linked.has(program);
+      calls.push('ask');
+      return program !== linked.failing;
+    }
+    isContextLost() { return false; }
+    useProgram(program) { calls.push(['use', program]); }
+    getUniformBlockIndex(_, name) { return 'block ' + name; }
+    uniformBlockBinding(_, block, slot) { calls.push([block, slot]); }
+    getUniformLocation(_, name) { return 'place ' + name; }
+    uniform1i(place, value) { calls.push([place, value]); }
+    uniform1ui(place, value) { calls.push([place, value]); }
+    uniform4fv(place, ...values) { calls.push([place, ...values]); }
+    drawArrays() { calls.push('draw'); }
+    drawElements() { calls.push('draw'); }
+    drawArraysInstanced() { calls.push('draw'); }
+    drawElementsInstanced() { calls.push('draw'); }
+  };
+}
+
+test('a WebGL2 program is asked about only once it has compiled', () => {
+  const calls = [];
+  const linked = new Set();
+  const WebGL2RenderingContext = fakeWebGl2(calls, linked, {});
+  const page = ahead({WebGL2RenderingContext});
+  const gl = new WebGL2RenderingContext();
+  // As the engine makes a program and draws with it.
+  const make = soft => {
+    page.begin(soft);
+    const made = [0, 1].map(() => {
+      const program = gl.createProgram();
+      assert.equal(gl.getShaderParameter({}, 0), true);
+      assert.equal(gl.getProgramParameter(program, gl.LINK_STATUS), true);
+      gl.useProgram(program);
+      gl.uniformBlockBinding(program, gl.getUniformBlockIndex(program, 'globals'), 3);
+      const place = gl.getUniformLocation(program, 'first');
+      gl.uniform1i(gl.getUniformLocation(program, 'map'), 2);
+      return {program, place};
+    });
+    page.end();
+    return made[0];
+  };
+  const draw = ({program, place}) => {
+    gl.useProgram(program);
+    gl.uniform1ui(place, 7);
+    gl.drawArrays();
+    return calls.splice(0);
+  };
+  const set = program => ['ask', ['use', program], ['block globals', 3], ['place map', 2]];
+  const glass = make(true);
+  assert.deepEqual(calls, []);
+  assert.ok(!page.ready(page.asked()));
+  assert.deepEqual(draw(glass), [[null, 7]]);
+  assert.equal(page.skipped(), 1);
+  const plain = {program: gl.createProgram(), place: 'place first'};
+  assert.deepEqual(draw(plain), [['use', plain.program], ['place first', 7], 'draw']);
+  linked.add(glass.program);
+  assert.deepEqual(draw(glass), [...set(glass.program), ['use', glass.program], ['place first', 7], 'draw']);
+  const shadow = make(false);
+  assert.deepEqual(draw(shadow), [...set(shadow.program), ['use', shadow.program], ['place first', 7], 'draw']);
+  assert.equal(page.skipped(), 1);
+  gl.uniform4fv(shadow.place, [1], 0, 4);
+  assert.deepEqual(calls.splice(0), [['place first', [1], 0, 4]]);
+  const broken = make(false);
+  linked.failing = broken.program;
+  assert.equal(page.fault(), '');
+  const owed = make(false);
+  draw(broken);
+  assert.match(page.fault(), /bad shader/);
+  // The next canvas starts without the fault of this one, and waits for none of its programs.
+  assert.ok(!page.ready(page.asked()));
+  page.nextCanvas();
+  assert.equal(page.fault(), '');
+  assert.ok(page.ready(page.asked()));
+  linked.add(linked.failing = owed.program);
+  assert.ok(page.ready(page.asked()));
+  assert.equal(page.fault(), '');
+});
+
+test('without a word on progress, WebGL2 programs are made as ever', () => {
+  const calls = [];
+  const WebGL2RenderingContext = fakeWebGl2(calls, new Set(), null);
+  const page = ahead({WebGL2RenderingContext});
+  const gl = new WebGL2RenderingContext();
+  page.begin(true);
+  const program = gl.createProgram();
+  gl.linkProgram(program);
+  assert.ok(gl.getProgramParameter(program, gl.LINK_STATUS));
+  page.end();
+  gl.useProgram(program);
+  gl.drawArrays();
+  assert.deepEqual(calls, ['link', 'ask', ['use', program], 'draw']);
+  assert.ok(page.ready(page.asked()));
+});
+
+test('a decode worker that a job broke is replaced, and a pool where none works ends', async () => {
+  const page = preview();
+  const started = [];
+  page.WebAssembly = {Module: class {}};
+  page.Blob = Blob;
+  page.URL = {createObjectURL: () => 'blob:x', revokeObjectURL() {}};
+  page.Worker = class {
+    jobs = [];
+    constructor() { started.push(this); }
+    postMessage(data) { if (data.id) this.jobs.push(data.id); }
+    terminate() { this.ended = true; }
+    answer(reply) { this.onmessage({data: {id: this.jobs.shift(), ...reply}}); }
+  };
+  const open = () => page.decodeWorkers(new page.WebAssembly.Module(), 'glue', 1);
+  const ask = () => page.window.__rswOffload(1, new page.Uint8Array(4), 0);
+  page.Uint8Array = vm.runInContext('Uint8Array', page);
+  open();
+  const good = ask();
+  started[0].answer({result: new page.Uint8Array(2)});
+  assert.equal((await good).length, 2);
+  const [deadly, behind] = [ask(), ask()];
+  started[0].answer({error: null});
+  await assert.rejects(deadly, /Decode worker failed/);
+  await assert.rejects(behind, /Decode worker stopped/);
+  assert.equal(started[0].ended, true);
+  const next = ask();
+  assert.equal(started.length, 2);
+  started[1].answer({error: 'no picture'});
+  assert.equal(await next, 'no picture');
+
+  open();
+  const first = ask();
+  started[2].answer({error: null});
+  await assert.rejects(first, /Decode worker failed/);
+  assert.equal(page.window.__rswOffload, undefined);
 });

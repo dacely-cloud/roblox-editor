@@ -86,13 +86,14 @@ fn wall_epoch() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
 }
 
-/// `Instant::now()`, or the start plus simulated time.
+/// The wall clock without the time the game has stood still, or the start plus
+/// simulated time.
 pub fn now() -> Instant {
     if on() {
         let f = FIXED.get().unwrap();
         f.base + Duration::from_secs_f64(sim_secs(f))
     } else {
-        Instant::now()
+        Instant::now() - crate::time::stood_still()
     }
 }
 

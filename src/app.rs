@@ -218,6 +218,7 @@ impl Harness {
                 run_frames: Vec::new(),
                 run_last: None,
                 run_playing: false,
+                scripts: Default::default(),
                 finished: false,
                 bench: None,
                 profile: None,
@@ -7357,6 +7358,9 @@ impl RobloxEditorApp {
             } else if a.starts_with("device") {
                 // (the Device Simulator lives in the view: no panel needed)
                 ed.run_action(&a);
+            } else if a == "add_clients" {
+                // (a client that joins late has no view of its own here)
+                ed.ui_action(ctx, &a);
             } else {
                 eprintln!("--action {a}: no editor in --no-ui");
             }
@@ -7433,10 +7437,10 @@ impl Editor {
             return;
         }
         if let Some(views) = &mut self.harness.views {
-            let loading = self.game.scene_loading() || self.game.gui.decoding();
+            let left = self.game.loading_left();
             let elsewhere = self.game.loading_elsewhere() || self.game.gui.decoding();
             let game = &self.game;
-            if let Some((path, stats)) = views.end_frame(ctx, self.harness.run.now(), loading, elsewhere, || game.shot_stats()) {
+            if let Some((path, stats)) = views.end_frame(ctx, self.harness.run.now(), left, elsewhere, || game.loading_names(), || game.shot_stats()) {
                 let line = format!("[shot] {}", path.display());
                 println!("{line}");
                 self.harness.run.shot_lines.push(line);
@@ -7446,6 +7450,10 @@ impl Editor {
                     self.harness.run.shot_lines.push(line);
                 }
             }
+            // (Play stands still until all that the picture shows is there;
+            // whether the frame is drawn stays with only_waits)
+            roblox_editor_core::sim_clock::hold(views.holds());
+            self.game.film = views.holds().then(|| roblox_editor_player::game::FilmPass { draw: true, ..Default::default() });
             if views.finished() {
                 self.finish_run(ctx, "shots");
             }

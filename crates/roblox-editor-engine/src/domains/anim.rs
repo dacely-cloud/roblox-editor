@@ -293,6 +293,10 @@ struct AnimState {
     dirty: bool,
     scanned: bool,
     motors: Vec<Ref>,
+    /// Where each motor is in `motors`; empty until `step_motors` needs it.
+    motor_at: rustc_hash::FxHashMap<Ref, usize>,
+    /// The motors not at their DesiredAngle, by their place in `motors`.
+    turning: std::collections::BTreeMap<usize, Ref>,
     iks: Vec<Ref>,
     players: Vec<Ref>,
     ik: HashMap<Ref, anim_ik::IkState>,
@@ -1905,6 +1909,7 @@ fn rescan(lua: &Lua) -> mlua::Result<()> {
     s.doc_id = doc_id;
     s.tree_rev = tree_rev;
     s.motors = motors;
+    s.motor_at.clear();
     s.ik.retain(|k, _| iks.contains(k));
     s.iks = iks;
     s.players = players;
@@ -1946,19 +1951,28 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
 /// local Z of `C0`, and the unanchored side follows
 /// `Part0 · C0 · Rz(CurrentAngle) · C1⁻¹`. For `Motor6D`, a non-identity
 /// `Transform` overrides `CurrentAngle` (P6 6c).
+///
+/// Only motors whose angle or goal changed are looked at: a crowd's joints all
+/// stand at their goal, and reading each of them cost every step.
 fn step_motors(lua: &Lua, dt: f32) -> mlua::Result<()> {
     let mut writes: Vec<(Ref, f32, Option<(Ref, roblox_editor_core::math::Xform)>)> = Vec::new();
     {
-        let w = world(lua)?;
+        let mut w = world(lua)?;
         // Networked clients receive stepped motor angles from the server;
         // server worlds and standalone client worlds step directly.
         if w.side != Side::Server && w.has_peer {
             return Ok(());
         }
-        let Some(st) = lua.app_data_ref::<AnimState>() else { return Ok(()) };
+        let Some(mut st) = lua.app_data_mut::<AnimState>() else { return Ok(()) };
         if st.motors.is_empty() {
             return Ok(());
         }
+        let mut changed: Vec<Ref> = Vec::new();
+        let known = w.dm().visit_marks_for(roblox_editor_core::doc::Reader::MotorAngles, |mark| {
+            if let roblox_editor_core::doc::Mark::Prop(r, _) = *mark {
+                changed.push(r);
+            }
+        });
         let d = w.d();
         let Some(ws) = d.workspace() else { return Ok(()) };
         let k_cur = roblox_editor_core::ukey!("CurrentAngle");
@@ -1977,6 +1991,27 @@ fn step_motors(lua: &Lua, dt: f32) -> mlua::Result<()> {
             Some(Variant::Float64(v)) => *v as f32,
             _ => 0.0,
         };
+        let turns = |m: Ref| {
+            d.dom.get_by_ref(m).is_some_and(|i| {
+                let left = (f_val(i.properties.get(&k_want)) - f_val(i.properties.get(&k_cur))).abs();
+                // (as the loop below skips them: not a number is not skipped)
+                left.is_nan() || left >= 1e-7
+            })
+        };
+        let AnimState { motors, motor_at, turning, .. } = &mut *st;
+        if !known || motor_at.is_empty() {
+            *motor_at = motors.iter().enumerate().map(|(at, m)| (*m, at)).collect();
+            *turning = motors.iter().copied().enumerate().filter(|(_, m)| turns(*m)).collect();
+        } else {
+            for m in changed {
+                let Some(&at) = motor_at.get(&m) else { continue };
+                if turns(m) {
+                    turning.insert(at, m);
+                } else {
+                    turning.remove(&at);
+                }
+            }
+        }
         let anchored = |p: Ref| {
             d.dom.get_by_ref(p).is_some_and(|i| {
                 i.class == "Terrain" || matches!(i.properties.get(&k_anch), Some(Variant::Bool(true)))
@@ -1986,7 +2021,7 @@ fn step_motors(lua: &Lua, dt: f32) -> mlua::Result<()> {
             Some(Variant::CFrame(c)) => roblox_editor_core::math::Xform::from_cframe(c),
             _ => anim_ik::ident(),
         };
-        for &m in &st.motors {
+        for &m in turning.values() {
             let Some(inst) = d.dom.get_by_ref(m) else { continue };
             let cur = f_val(inst.properties.get(&k_cur));
             let want = f_val(inst.properties.get(&k_want));
@@ -2174,8 +2209,8 @@ fn apply_joint_velocities(lua: &Lua, arg: &Value) -> mlua::Result<()> {
         let mut w = world(lua)?;
         for &(p1, v, ang, pos) in &updates {
             w.velocities.insert(p1, v);
-            w.velocity_requests.push((p1, v));
-            roblox_editor_physics::physics::live::queue_spin_set(doc_id, p1, ang);
+            w.velocity_requests.push(crate::runtime::VelocityRequest::written(p1, v));
+            roblox_editor_physics::physics::live::queue_spin(doc_id, p1, ang, false);
             spins_overlay.push((p1, (ang, pos)));
         }
     }
@@ -2204,6 +2239,7 @@ pub fn step_ik(lua: &Lua, dt: f32) -> mlua::Result<()> {
         (s.iks.clone(), std::mem::take(&mut s.rigs))
     };
     rigs.begin(world(lua)?.d());
+    let mut written = Vec::new();
     for ik in iks {
         let mut st = state(lua).ik.remove(&ik).unwrap_or_default();
         let out = {
@@ -2221,8 +2257,9 @@ pub fn step_ik(lua: &Lua, dt: f32) -> mlua::Result<()> {
             anim_ik::solve(w.d(), &mut rigs, ik, &mut st, dt)
         };
         state(lua).ik.insert(ik, st);
-        for (m, t) in out.into_iter().flatten() {
-            store_prop(lua, m, "Transform", anim_ik::to_variant(&t))?;
+        if let Some(out) = out {
+            anim_tracks::write_transforms_into_doc(world(lua)?.dm(), roblox_editor_core::ukey!("Transform"), out, 1.0, &mut written);
+            written.clear();
         }
     }
     state(lua).rigs = rigs;
@@ -2913,6 +2950,80 @@ local motor = Instance.new("Motor"); motor:SetDesiredAngle(1); assert(motor.Desi
 assert(motor.Active == false)
 print("anim-pass")
 "#, 5);
+    }
+
+    /// step_motors looks only at motors whose angle or goal changed: one that stands
+    /// turns as soon as it gets a goal, one held up goes on when it may, and motors
+    /// that come and go in between lose none of them.
+    #[test]
+    fn a_motor_turns_whenever_it_gets_a_goal() {
+        run(r#"
+local base = Instance.new("Part") base.Anchored = true base.Parent = workspace
+local function motor(speed)
+    local arm = Instance.new("Part") arm.Parent = workspace
+    local m = Instance.new("Motor6D")
+    m.Part0, m.Part1, m.MaxVelocity = base, arm, speed
+    m.Parent = base
+    return m
+end
+local a, b, held = motor(0.1), motor(0.1), motor(0)
+local function near(x, y, what) assert(math.abs(x - y) < 1e-4, what .. ": " .. x .. " ~= " .. y) end
+task.wait() task.wait()
+near(a.CurrentAngle, 0, "no goal")
+a.DesiredAngle = 0.25
+held.DesiredAngle = 1
+for i = 1, 5 do task.wait() end
+near(a.CurrentAngle, 0.25, "first goal")
+near(b.CurrentAngle, 0, "the other one stands")
+near(held.CurrentAngle, 0, "held up")
+near(a.Part1.CFrame.RightVector.Y, math.sin(0.25), "its part")
+b:Destroy()
+local c = motor(0.1)
+c.DesiredAngle = -0.2
+held.MaxVelocity = 0.5
+a.DesiredAngle = 0
+for i = 1, 5 do task.wait() end
+near(a.CurrentAngle, 0, "back")
+near(c.CurrentAngle, -0.2, "a new one")
+near(held.CurrentAngle, 1, "let go")
+print("anim-pass")
+"#, 20);
+    }
+
+    /// A rig without a joint is not searched again each step, yet plays from the step
+    /// after a joint came into it, however deep; losing it stops the rig again.
+    #[test]
+    fn a_rig_plays_once_a_joint_comes_into_it() {
+        run(r#"
+local model = Instance.new("Model") model.Name = "Rig" model.Parent = workspace
+local hip = Instance.new("Part") hip.Name = "Hip" hip.Anchored = true hip.Parent = model
+local animator = Instance.new("Animator", Instance.new("AnimationController", model))
+local seq = Instance.new("KeyframeSequence") seq.Loop = true
+for i = 0, 1 do
+    local key = Instance.new("Keyframe") key.Time = i key.Parent = seq
+    local pose = Instance.new("Pose") pose.Name = "Hip" pose.Parent = key
+    local leg = Instance.new("Pose") leg.Name = "Leg" leg.CFrame = CFrame.new(0, 2, 0) leg.Parent = pose
+end
+local clip = Instance.new("Animation")
+clip.AnimationId = game:GetService("KeyframeSequenceProvider"):RegisterKeyframeSequence(seq)
+local track = animator:LoadAnimation(clip)
+track:Play(0)
+for i = 1, 4 do task.wait() end
+assert(track.TimePosition == 0, "played without a joint")
+local folder = Instance.new("Folder")
+local leg = Instance.new("Part") leg.Name = "Leg" leg.Parent = folder
+local joint = Instance.new("Motor6D") joint.Part0, joint.Part1 = hip, leg joint.Parent = leg
+folder.Parent = model
+for i = 1, 4 do task.wait() end
+assert(track.TimePosition > 0, "did not start with the joint")
+assert(math.abs(joint.Transform.Y - 2) < 1e-3, "not posed")
+folder:Destroy()
+for i = 1, 2 do task.wait() end
+local at = track.TimePosition
+for i = 1, 4 do task.wait() end
+assert(track.TimePosition == at, "went on without its joint")
+print("anim-pass")
+"#, 30);
     }
 
     /// BuildRigFromAttachments with the joint upgrade on (Studio's default)

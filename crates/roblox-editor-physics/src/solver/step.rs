@@ -1416,16 +1416,16 @@ fn solve_island(w: &mut Worker, sh: &Shared, i: usize, h: f32, gravity: Vec3, ph
             w.batch.solve(&cfg);
             // When enabled, seed slot 7 for each connector in solver order.
             if cfg.store {
-                for (src, pgs, omega, ldl) in w.batch.results() {
+                for (src, pgs, ldl) in w.batch.results() {
                     match src {
                         ConnSrc::Contact(c) => {
-                            let lam = [[pgs[0][6], pgs[0][7]], [pgs[1][6], pgs[1][7]], [pgs[2][6], pgs[2][7]]];
-                            let s_in = [omega[0], omega[1], omega[2]];
+                            let lam = std::array::from_fn(|k| pgs[k].lambda.0);
+                            let s_in = std::array::from_fn(|k| pgs[k].omega);
                             let mut conn = *sh.contacts.conn(c as usize);
                             contact::write_back_contact(&mut conn, &lam, &s_in, cfg.dt);
                             w.kept.push((c, conn.kept));
                         }
-                        ConnSrc::Joint(j) => w.joint_kept.push((j, sh.joints.write_back_dual(j, pgs, omega, ldl, cfg.level, cfg.dt))),
+                        ConnSrc::Joint(j) => w.joint_kept.push((j, sh.joints.write_back_dual(j, pgs, ldl, cfg.level, cfg.dt))),
                     }
                 }
             }
@@ -1445,7 +1445,7 @@ fn solve_island(w: &mut Worker, sh: &Shared, i: usize, h: f32, gravity: Vec3, ph
             continue;
         }
         let (rec, u, cond) = if constrained {
-            (w.batch.rec[l], w.batch.u[l], w.batch.cond[l])
+            (w.batch.rec[l], w.batch.change(l), w.batch.cond[l])
         } else {
             (free_velocity(sh.bodies, s, &cfg, gravity, damping).0, [0.0; 12], f32::NAN)
         };

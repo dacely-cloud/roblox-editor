@@ -59,7 +59,12 @@ impl Pair {
                 let owns = p.client.play.as_ref().is_some_and(|s| s.guest.as_ref().is_some_and(|g| g.owns()));
                 owns && p.server.play.as_ref().unwrap().character.as_ref().is_some_and(|c| c.remote.is_some())
             });
-            pair.tick(60);
+            // (It is born 100 studs up and falls for about a second, more or
+            // less: steps are no measure of when it has landed, and the
+            // landing itself can shove it.)
+            let stands = "local root = plr.Character.HumanoidRootPart assert(math.abs(root.Position.Y - 3) < 0.1 and root.AssemblyLinearVelocity.Magnitude < 0.1, tostring(root.Position))";
+            pair.until_luau(Side::Client, &format!("local plr = game.Players.LocalPlayer {stands}"));
+            pair.until_luau(Side::Server, &format!("local plr = game.Players:GetPlayers()[1] {stands}"));
             check(&mut pair);
         }
     }
@@ -186,6 +191,38 @@ fn a_guests_own_writes_move_its_character_at_once() {
     });
 }
 
+/// The Physics state is what a script uses that moves the body itself: a
+/// climb, a vault, a grapple.
+#[test]
+fn a_guest_moved_by_its_script_in_the_physics_state_is_there_for_the_server() {
+    Pair::each(|p| {
+        p.on_client(
+            "hum:ChangeState(Enum.HumanoidStateType.Physics) _G.at = root.Position
+            _G.lift = game:GetService('RunService').PreSimulation:Connect(function(dt)
+                _G.at += Vector3.new(0, 6 * dt, 0)
+                root.CFrame, root.AssemblyLinearVelocity = CFrame.new(_G.at), Vector3.new(0, 6, 0)
+            end)",
+        );
+        p.tick(120);
+        p.on_client("assert(root.Position.Y > 13, 'lifted to ' .. root.Position.Y)");
+        p.on_server("local y = ch.HumanoidRootPart.Position.Y assert(y > 12, 'the server sees it at ' .. y)");
+        // Held still up there it sends nothing more.
+        p.on_client("_G.lift:Disconnect() root.Anchored = true root.AssemblyLinearVelocity = Vector3.zero");
+        p.tick(30);
+        let sent = |p: &Pair| p.client.play.as_ref().unwrap().guest.as_ref().unwrap().sent.clone();
+        let last = sent(p);
+        for _ in 0..30 {
+            p.tick(1);
+            let now = sent(p);
+            assert!(now.as_ref().and_then(|n| n.1).is_some_and(|m| m.pose.pos.y > 13.0), "it stays up there");
+            assert!(now == last, "a body at rest is not sent again: {:?} after {:?}", now.map(|n| n.1), last.map(|n| n.1));
+        }
+        p.on_client("root.Anchored = false hum:ChangeState(Enum.HumanoidStateType.Freefall)");
+        p.tick(150);
+        p.until_server("math.abs(plr.Character.HumanoidRootPart.Position.Y - 3) < 1");
+    });
+}
+
 #[test]
 fn a_servers_writes_and_owner_reach_the_guests_character() {
     Pair::each(|p| {
@@ -202,6 +239,37 @@ fn a_servers_writes_and_owner_reach_the_guests_character() {
         p.on_client("_G.y = root.Position.Y root.AssemblyLinearVelocity = Vector3.new(0, 80, 0)");
         p.tick(15);
         p.on_client("assert(root.Position.Y > _G.y + 6, 'its own again')");
+    });
+}
+
+/// A server's push reaches a guest who runs by then, unknown to the server
+/// when it pushed: the run goes on, with the push beside it. A written speed
+/// replaces the run.
+#[test]
+fn a_servers_push_adds_to_the_run_of_a_guest() {
+    Pair::each(|p| {
+        for (push, runs_on) in [(true, true), (false, false)] {
+            p.on_client("hum:MoveTo(root.Position) _G.push, _G.slowest = 0, 99");
+            p.tick(40);
+            p.on_client("hum:MoveTo(root.Position + Vector3.new(60, 0, 0))");
+            for _ in 0..12 {
+                p.guest.tick(&mut p.client, &mut (), &p.ctx, 1.0 / 60.0, false).unwrap();
+            }
+            p.on_client("assert(root.AssemblyLinearVelocity.X > 14, `runs at {root.AssemblyLinearVelocity}`)");
+            p.on_server(if push {
+                "local r = ch.HumanoidRootPart for _ = 1, 2 do r:ApplyImpulse(Vector3.new(0, 0, 15) * r.AssemblyMass) end"
+            } else {
+                "ch.HumanoidRootPart.AssemblyLinearVelocity = Vector3.new(0, 0, 30)"
+            });
+            for _ in 0..12 {
+                p.tick(1);
+                p.on_client(
+                    "local v = root.AssemblyLinearVelocity
+                     if v.Z > 5 then _G.slowest = math.min(_G.slowest, v.X) end _G.push = math.max(_G.push, v.Z)",
+                );
+            }
+            p.on_client(&format!("assert(_G.push > 15 and (_G.slowest > 12) == {runs_on}, `pushed at {{_G.push}}, running at {{_G.slowest}}`)"));
+        }
     });
 }
 
@@ -466,13 +534,16 @@ fn a_kick_reaches_the_guest_and_its_own_reaches_the_server() {
 }
 
 /// What the host steps and the guest only sees gives way to its character, as
-/// in one process.
+/// in one process. Two round bodies head on slide off each other sooner or later,
+/// so walls beside the path keep them in line.
 #[test]
 fn a_guests_character_pushes_an_npc_its_server_steps() {
     Pair::each(|p| {
         p.on_server(
             "ch.Archivable = true local npc = ch:Clone() for _, d in npc:GetDescendants() do if d:IsA('LuaSourceContainer') then d:Destroy() end end
-             npc.Name = 'Npc' npc.Parent = workspace npc:PivotTo(ch.HumanoidRootPart.CFrame + Vector3.new(8, 0, 0)) npc.HumanoidRootPart:SetNetworkOwner(nil)",
+             npc.Name = 'Npc' npc.Parent = workspace npc:PivotTo(ch.HumanoidRootPart.CFrame + Vector3.new(8, 0, 0)) npc.HumanoidRootPart:SetNetworkOwner(nil)
+             for _, side in {-1, 1} do local wall = Instance.new('Part') wall.Anchored = true wall.Size = Vector3.new(80, 12, 1)
+             wall.CFrame = CFrame.new(ch.HumanoidRootPart.Position + Vector3.new(20, 0, side * 2.6)) wall.Parent = workspace end",
         );
         p.tick(90);
         p.on_client("_G.from = root.Position _G.npc = workspace.Npc.HumanoidRootPart.Position hum:MoveTo(root.Position + Vector3.new(40, 0, 0))");
@@ -702,10 +773,191 @@ fn a_guest_lands_with_the_speed_of_its_fall() {
             p.on_client(&format!(
                 "local fell = math.sqrt(2 * workspace.Gravity * {height})
                  assert(_G.state == Enum.HumanoidStateType.Landed, tostring(_G.state))
-                 -- (the legs feel the floor before the body is down to its rest)
-                 assert(_G.v > fell * 0.8 and _G.v < fell + 1, `{height} studs: landed at {{_G.v}}, fell at {{fell}}`)
+                 -- (the legs feel the floor before the body is down to its rest, or in the frame
+                 -- after it: by then it has gained one frame's fall)
+                 assert(_G.v > fell * 0.8 and _G.v < fell + workspace.Gravity / 60, `{height} studs: landed at {{_G.v}}, fell at {{fell}}`)
                  assert((_G.played == true) == (_G.v > 75), `{height} studs: the landing sound at {{_G.v}}`)"
             ));
         }
     });
+}
+
+/// A body has the velocity a script gave it at once, before physics has heard of it; another
+/// process reads it from the first frame it sees the body, and what the body does later.
+#[test]
+fn a_new_bodys_velocity_reads_at_once_on_both_sides() {
+    Pair::each(|p| {
+        p.on_client(r#"
+            local seen = game:GetService("ReplicatedStorage")
+            game:GetService("RunService").Heartbeat:Connect(function()
+                for _, name in {"Before", "After", "Late", "Copy", "Belt"} do
+                    local part = workspace:FindFirstChild(name)
+                    if part and seen:GetAttribute(name) == nil then
+                        seen:SetAttribute(name, `{part.AssemblyLinearVelocity.Z // 10} {math.round(part.AssemblyAngularVelocity.Y)}`)
+                    end
+                end
+            end)
+        "#);
+        let read = r#"
+            local function read(part)
+                return `{part.AssemblyLinearVelocity.Z // 10} {math.round(part.AssemblyAngularVelocity.Y)} {part.Velocity.Z // 10} {math.round(part.RotVelocity.Y)} {part:GetVelocityAtPosition(part.Position).Z // 10}`
+            end
+        "#;
+        p.on_server(&format!(r#"{read}
+            local wrong = {{}}
+            local function new(name, x)
+                local part = Instance.new("Part")
+                part.Name, part.Size, part.Position = name, Vector3.new(4, 2, 4), Vector3.new(x, 900, 0)
+                return part
+            end
+            local function push(part)
+                part.AssemblyLinearVelocity = Vector3.new(0, 0, 45)
+                part.AssemblyAngularVelocity = Vector3.new(0, 5, 0)
+            end
+            local function check(part)
+                if read(part) ~= "4 5 4 5 4" then table.insert(wrong, `{{part.Name}}: {{read(part)}}`) end
+            end
+            local before = new("Before", 100)
+            push(before)
+            before.Parent = workspace
+            check(before)
+            local after = new("After", 120)
+            after.Parent = workspace
+            push(after)
+            check(after)
+            local belt = new("Belt", 140)
+            belt.Anchored, belt.Parent = true, workspace
+            push(belt)
+            check(belt)
+            local late = new("Late", 160)
+            late.Parent = game:GetService("ServerStorage")
+            push(late)
+            assert(#wrong == 0, table.concat(wrong, ", "))
+        "#));
+        p.tick(3);
+        p.on_server(&format!(r#"{read}
+            local late = game:GetService("ServerStorage").Late
+            late.Parent = workspace
+            local copy = workspace.After:Clone()
+            copy.Name, copy.Position, copy.Parent = "Copy", Vector3.new(180, 900, 0), workspace
+            assert(read(late) == "4 5 4 5 4" and read(copy) == "4 5 4 5 4", `late {{read(late)}}, copy {{read(copy)}}`)
+        "#));
+        p.until_client("workspace:FindFirstChild('Copy')");
+        p.tick(3);
+        p.on_client(&format!(r#"{read}
+            local seen = game:GetService("ReplicatedStorage")
+            local wrong = {{}}
+            for _, name in {{"Before", "After", "Late", "Copy", "Belt"}} do
+                local first, now = seen:GetAttribute(name), read(workspace[name])
+                if first ~= "4 5" or now ~= "4 5 4 5 4" then table.insert(wrong, `{{name}}: first {{first}}, now {{now}}`) end
+            end
+            assert(#wrong == 0, table.concat(wrong, ", "))
+        "#));
+    });
+}
+
+/// A guest's own NoCollisionConstraint between its character and a wall of the server's.
+#[test]
+fn a_guests_no_collision_pair_lets_its_character_through() {
+    Pair::each(|p| {
+        p.on_server("local w = Instance.new('Part') w.Name, w.Anchored, w.Size, w.Position, w.Parent = 'Wall', true, Vector3.new(1, 20, 30), Vector3.new(100, 10, 0), workspace");
+        p.until_client("workspace:FindFirstChild('Wall')");
+        let walk = "root.CFrame = CFrame.new(88, root.Position.Y, 0) hum:MoveTo(Vector3.new(115, 0, 0))";
+        p.on_client(walk);
+        p.tick(150);
+        p.on_client("assert(root.Position.X < 100, 'the wall stops it, not at ' .. root.Position.X)");
+        p.on_client(&format!(
+            "for _, x in ch:GetDescendants() do if x:IsA('BasePart') then
+                local pair = Instance.new('NoCollisionConstraint')
+                pair.Part0, pair.Part1, pair.Parent = x, workspace.Wall, x
+            end end {walk}"
+        ));
+        p.tick(150);
+        p.on_client("assert(root.Position.X > 101, 'through the wall, not at ' .. root.Position.X)");
+        p.on_server("assert(ch.HumanoidRootPart.Position.X > 101, 'the server sees ' .. ch.HumanoidRootPart.Position.X)");
+    });
+}
+
+/// Another machine's player that walked is found where it is:
+/// by the server and by itself; and a body of the server in the guest's picture.
+#[test]
+fn a_guests_body_is_found_where_it_walked() {
+    use crate::play::moved_parts_tests::LOOK;
+    Pair::each(|p| {
+        let body = "for _, x in ch:GetChildren() do if x:IsA('BasePart') and x.Name ~= 'HumanoidRootPart' then";
+        // (a server body the guest sees, beside the guest's own the server sees)
+        p.on_server("ch.Archivable = true local npc = ch:Clone() npc.Name = 'Npc' npc:PivotTo(ch:GetPivot() + Vector3.new(0, 0, 30)) npc.Parent = workspace");
+        p.until_client("workspace:FindFirstChild('Npc') and workspace.Npc:FindFirstChild('Head')");
+        p.tick(30);
+        let start = format!("{LOOK} {body} start(x.Name, x) end end ch = workspace.Npc {body} start('Npc' .. x.Name, x) end end");
+        p.on_server(&start);
+        p.on_client(&start);
+        p.on_client("hum:MoveTo(root.Position + Vector3.new(60, 0, 0))");
+        p.on_server("local npc = workspace.Npc npc.Humanoid:MoveTo(npc:GetPivot().Position + Vector3.new(60, 0, 0))");
+        p.tick(120);
+        let moved = format!("{LOOK} {body} moved(x.Name, x) end end ch = workspace.Npc {body} moved('Npc' .. x.Name, x) end end");
+        p.on_server(&moved);
+        p.on_client(&moved);
+    });
+}
+
+/// A guest's character that the engine loads anew, and one that died.
+#[test]
+fn a_guests_new_body_is_found() {
+    use crate::play::moved_parts_tests::LOOK;
+    Pair::each(|p| {
+        let found = format!("{LOOK} for _, x in ch:GetChildren() do if x:IsA('BasePart') then here(x.Name, x) end end");
+        p.on_server(&found);
+        p.on_client(&format!("_G.old = ch {found}"));
+        for again in ["plr:LoadCharacter()", "game.Players.RespawnTime = 1 ch.Humanoid.Health = 0"] {
+            p.on_server(&format!("_G.old = ch {again}"));
+            p.until_server("plr.Character and plr.Character ~= _G.old and plr.Character.Humanoid.Health > 0");
+            p.until_client("plr.Character and plr.Character ~= _G.old and plr.Character:FindFirstChild('Head')");
+            p.tick(30);
+            p.on_server(&found);
+            p.on_client(&format!("_G.old = ch {found}"));
+        }
+    });
+}
+
+/// Parts that stream in at a guest are found, those that streamed out are not.
+#[test]
+fn a_guest_finds_what_streamed_in_and_not_what_streamed_out() {
+    use crate::play::moved_parts_tests::LOOK;
+    for (host, guest) in Pair::links() {
+        let new = || {
+            let mut game = Game::new(None);
+            game.fixed_dt = Some(1.0 / 60.0);
+            game
+        };
+        let mut p = Pair { host, guest, server: new(), client: new(), ctx: egui::Context::default() };
+        let ws = p.server.doc.workspace().unwrap();
+        let props = &mut p.server.doc.dom.get_by_ref_mut(ws).unwrap().properties;
+        props.insert("StreamingEnabled".into(), Variant::Bool(true));
+        props.insert("StreamingMinRadius".into(), Variant::Int32(64));
+        props.insert("StreamingTargetRadius".into(), Variant::Int32(256));
+        props.insert("StreamOutBehavior".into(), Variant::Enum(rbx_dom_weak::types::Enum::from_u32(2)));
+        p.server.start_play_multi(0, &mut (), false, None);
+        p.on_server(&format!("{LOOK}
+            part('Leaf', Vector3.one * 2, Vector3.new(1500, 10, 0), true)
+            local kit = Instance.new('Model') kit.Name = 'Kit'
+            part('Inner', Vector3.one * 2, Vector3.new(1500, 10, 20), true, kit)
+            kit.Parent = workspace"));
+        p.until("the guest's character", |p| {
+            p.client.play.as_ref().is_some_and(|s| s.guest.as_ref().is_some_and(|g| g.owns()))
+        });
+        p.tick(60);
+        let nothing = format!("{LOOK} empty('Leaf', Vector3.new(1500, 10, 0)) empty('Kit', Vector3.new(1500, 10, 20))");
+        p.on_client(&nothing);
+        for _ in 0..2 {
+            p.on_server("ch.HumanoidRootPart.Anchored = true ch:PivotTo(CFrame.new(1500, 30, 60))");
+            p.until_client("workspace:FindFirstChild('Leaf') and workspace:FindFirstChild('Kit') and workspace.Kit:FindFirstChild('Inner')");
+            p.tick(2);
+            p.on_client(&format!("{LOOK} here('Leaf', workspace.Leaf) here('Inner', workspace.Kit.Inner)"));
+            p.on_server("ch:PivotTo(CFrame.new(0, 30, 60))");
+            p.until_client("not workspace:FindFirstChild('Leaf') and not (workspace:FindFirstChild('Kit') and workspace.Kit:FindFirstChild('Inner'))");
+            p.tick(2);
+            p.on_client(&nothing);
+        }
+    }
 }
