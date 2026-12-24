@@ -564,6 +564,9 @@ pub fn list_dir(rel: &str) -> Vec<(String, bool)> {
 
 /// Resolves an `rbxasset://` or `rbxlocaltheme://` URI against the loaded bundle.
 pub fn read_uri(id: &str) -> Option<Arc<Vec<u8>>> {
+    if crate::embedded_assets::address::is_ours(id) {
+        return cached_rbx_asset(crate::embedded_assets::address::installed(id)?);
+    }
     bundled_uri(id).or_else(|| {
         if crate::offline::enabled() {
             crate::character_audio::offline_sound(id.trim())
