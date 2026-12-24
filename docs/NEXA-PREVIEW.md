@@ -224,7 +224,7 @@ worker fail. Any other place, a browser without isolation, and a crew that
 cannot start keep the one simulation worker and today's build.
 
 The build leaves `dist/crew.bin` beside the player's directory. It is the
-length of the packed glue (little-endian u32), the gzipped glue and the gzipped module.
+length of the glue (little-endian u32), the glue and the module, packed with Brotli.
 The build needs the `rust-src` component, because std is rebuilt with atomics.
 Nothing in it draws: wgpu's objects stay on the thread that made them there.
 
@@ -581,19 +581,22 @@ requires a hardware GPU.
 ## Website playback without a dedicated player origin
 
 Run `node scripts/package-nexa-offline.mjs` after the preview build. It
-produces `dist/preview.bin` and prints the SHA-256, total bytes and compressed
-HTML length for the embedding application. Serve this file as binary data.
+produces `dist/preview.bin` and prints the SHA-256, total bytes and HTML length
+for the embedding application. The file is packed with Brotli, and these pins are
+those of the unpacked bytes. Serve it as binary data with `Content-Encoding: br`:
+the browser then unpacks it while it arrives. `dist/crew.bin` is packed and served
+the same way. Packing takes minutes and happens only here, once per player.
 Keep the license, attribution and corresponding source link with it.
 
-The file contains two gzip streams. First verify the pinned size and digest
-of the complete download. Decompress the HTML portion into a document blob
+The unpacked bytes are the HTML and the module after it. Stop reading at the
+pinned size, then verify the digest. Put the HTML portion into a document blob
 and use its URL with a fresh UUID fragment in an iframe sandboxed with only
 `allow-scripts allow-pointer-lock`. The embedded policy permits only the
 hashed bootstrap and WebAssembly, with all network requests disabled.
 
 The opaque child creates a MessageChannel. Check the sending window, opaque
 origin, protocol, one-time UUID and single port in the connect event. Return
-the compressed WASM portion as a Blob over that port. Keep all further
+the WASM portion as a Blob over that port. Keep all further
 commands, bytes and replies on the port using the existing player protocol.
 Release the document URL, close the port and remove the frame on disposal.
 
