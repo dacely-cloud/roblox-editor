@@ -10017,6 +10017,13 @@ pub fn process_start() -> Instant {
     *START.get_or_init(Instant::now)
 }
 
+/// Seconds since the process started, without those the game stood still in
+/// front of nobody: a script that measures its own steps by os.clock sees no
+/// long one after a pause, as time() shows none.
+pub(crate) fn script_clock(since: Instant) -> f64 {
+    since.elapsed().saturating_sub(roblox_editor_core::time::stood_still()).as_secs_f64()
+}
+
 /// A BasePart's pivot (Roblox): its CFrame · PivotOffset.
 fn part_pivot(d: &Document, r: Ref) -> Option<Xform> {
     static KEYS: std::sync::LazyLock<[rbx_dom_weak::Ustr; 2]> =
@@ -15737,7 +15744,7 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
             }
             #[cfg(not(unix))]
             let _ = cpu_clock;
-            let now = since.elapsed().as_secs_f64();
+            let now = script_clock(since);
             Ok(match base {
                 Some(b) => {
                     let off = offset.get().unwrap_or_else(|| {

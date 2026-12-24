@@ -343,6 +343,11 @@ impl WorkerPreview {
         self.player.play(restart)
     }
 
+    /// The next `present` shows a game that another player showed until now.
+    pub fn rejoin(&mut self) {
+        self.player.rejoin();
+    }
+
     pub fn stop(&mut self) {
         self.player.stop();
     }

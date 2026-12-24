@@ -19,7 +19,12 @@ function relayedAudio(post) {
   // The Audio* graph's queue at the page: when it was reported and the frames sent since.
   let graph = null;
   let graphSent = 0;
-  const clock = () => performance.timeOrigin + performance.now();
+  // This clock stands still with the game: `missed` is what it has left out.
+  let held = null, missed = 0;
+  const now = () => performance.timeOrigin + performance.now();
+  const clock = () => (held ?? now()) - missed;
+  // A time in the page's report, on this clock.
+  const told = at => Math.min(at - missed, clock());
   function flush() {
     post({type: 'audio', seq: sent, calls}, moved);
     calls = [];
@@ -32,9 +37,9 @@ function relayedAudio(post) {
   }
   function position(voice) {
     if (!voice.playing || !running) return voice.position;
-    const now = voice.position + Math.max(0, clock() - voice.at) / 1000 * voice.speed;
+    const reached = voice.position + Math.max(0, clock() - voice.at) / 1000 * voice.speed;
     const length = durations.get(voice.hash) ?? Infinity;
-    return voice.looped ? now % length : Math.min(now, length);
+    return voice.looped ? reached % length : Math.min(reached, length);
   }
   function place(voice, at) {
     voice.position = at;
@@ -146,6 +151,14 @@ function relayedAudio(post) {
       loops.clear();
       return counts;
     },
+    // The game stands still or goes on. The page does the same to what sounds.
+    hold(on, since = now()) {
+      if (on) held ??= since;
+      else if (held !== null) {
+        missed += now() - held;
+        held = null;
+      }
+    },
     // The page's report. It cannot speak for changes it had not received yet.
     update(report) {
       running = report.running;
@@ -153,7 +166,7 @@ function relayedAudio(post) {
       if (graph && report.graph) {
         const [frames, queued] = report.graph;
         // A report from before the last Stop counts another game's frames.
-        if (frames <= graphSent) graph = {frames, queued, at: report.at};
+        if (frames <= graphSent) graph = {frames, queued, at: told(report.at)};
       }
       for (const [hash, seconds] of report.durations) durations.set(hash, seconds);
       const known = key => voices.get(key)?.born <= report.seq;
@@ -163,7 +176,7 @@ function relayedAudio(post) {
       for (const [key, playing, at] of report.voices) {
         heard.add(key);
         const voice = voices.get(key);
-        if (voice?.seq <= report.seq) Object.assign(voice, {playing, position: at, at: report.at});
+        if (voice?.seq <= report.seq) Object.assign(voice, {playing, position: at, at: told(report.at)});
       }
       for (const key of voices.keys()) {
         if (heard.has(key) || !known(key)) continue;
@@ -422,7 +435,6 @@ function pipelinesAhead() {
 // Those with an id are answered by a "done" message with the same id.
 function playerWorker(simulationScript) {
   installDepthFilters();
-  pipelinesAhead();
   const post = (data, transfer = []) => self.postMessage(data, transfer);
   // The engine looks for the page's hooks on the window, and web_sys checks its class.
   self.window = self;
@@ -442,7 +454,11 @@ function playerWorker(simulationScript) {
   self.addEventListener('unhandledrejection', () => post({type: 'crash'}));
 
   let bridge;
+  // None between a lost canvas and the next.
   let player;
+  // The canvas in use, and what this worker was started with.
+  let opened;
+  let given;
   let visible = true;
   let crewAnswer;
   function askCrew() {
@@ -452,44 +468,72 @@ function playerWorker(simulationScript) {
   }
   const input = new Set(['resize', 'focus', 'pointer_moved', 'pointer_button', 'pointer_gone',
     'wheel', 'zoom', 'touch', 'key', 'text', 'erase', 'compose', 'commit', 'paste', 'copy', 'cut']);
+  // Starts a renderer on `canvas`. It reports only its own end, and only once.
+  async function open(canvas, webgl) {
+    pipelinesAhead();
+    const turn = opened = {backend: null, shared: false};
+    const {desktop, touch, search} = given;
+    function lose(type, detail) {
+      if (opened !== turn) return;
+      opened = undefined;
+      const last = player;
+      player = undefined;
+      post({type, cause: 'drawing', detail, unseen: !visible, kept: !!bridge?.leave(() => { last?.stop(); last?.free(); })});
+    }
+    const lost = detail => lose('gpuLost', detail);
+    canvas.addEventListener('webglcontextlost', event => lost('WebGL ' + event.statusMessage), {once: true});
+    const next = await WorkerPreview.open(canvas, {
+      checkAdapter(backend, name, cpu, deviceLost) {
+        if (backend === 'webgpu') deviceLost.then(info => lost(`WebGPU ${info.reason} ${info.message}`), () => lost('WebGPU'));
+        // The page checks again in its own player before it refuses the playtest.
+        if (desktop && !hardwareAdapter(backend, name, cpu, navigator.platform)) return false;
+        turn.shared = sharedSimulation(backend, name, cpu);
+        turn.backend = backend;
+        return true;
+      },
+      stopped() {
+        bridge.stopped();
+        audio.stopAll();
+        post({type: 'stopped'});
+      },
+      missing: id => post({type: 'missing', id}),
+      output: (lines, cleared) => post({type: 'output', lines, cleared}),
+      framePresent: () => post({type: 'frame'}),
+      quality: (level, smoothing) => post({type: 'quality', level, smoothing}),
+      // The player reports from inside its own frame and must return first.
+      takeover: () => queueMicrotask(() => bridge.halt('takeover')),
+      cursor: name => post({type: 'cursor', name}),
+      copy: text => post({type: 'copy', text}),
+      typing: (place, another) => post({type: 'typing', place, another}),
+      drawn: () => bridge.drawn(),
+      fault: detail => queueMicrotask(() => lose('fault', detail)),
+    }, webgl ? search + '&webgl=1' : search, touch);
+    if (opened !== turn) {
+      next.free();
+      throw new Error('The canvas was lost while it opened');
+    }
+    player = next;
+    return turn;
+  }
   const actions = {
     async start({canvas, wasm, decoder, decoders, desktop, search, touch, crew}) {
-      const lost = detail => post({type: 'gpuLost', detail});
-      canvas.addEventListener('webglcontextlost', event => lost('WebGL ' + event.statusMessage), {once: true});
+      given = {desktop, search, touch};
       const module = await compilePlayer(wasm);
       await __wbg_init({module_or_path: module});
       decodeWorkers(module, decoder, decoders);
-      let renderer;
-      let shared = false;
-      player = await WorkerPreview.open(canvas, {
-        checkAdapter(backend, name, cpu, deviceLost) {
-          if (backend === 'webgpu') deviceLost.then(info => lost(`WebGPU ${info.reason} ${info.message}`), () => lost('WebGPU'));
-          // The page checks again in its own player before it refuses the playtest.
-          if (desktop && !hardwareAdapter(backend, name, cpu, navigator.platform)) return false;
-          shared = sharedSimulation(backend, name, cpu);
-          renderer = backend;
-          return true;
-        },
-        stopped() {
-          bridge.stopped();
-          audio.stopAll();
-          post({type: 'stopped'});
-        },
-        missing: id => post({type: 'missing', id}),
-        output: (lines, cleared) => post({type: 'output', lines, cleared}),
-        framePresent: () => post({type: 'frame'}),
-        quality: (level, smoothing) => post({type: 'quality', level, smoothing}),
-        // The player reports from inside its own frame and must return first.
-        takeover: () => queueMicrotask(() => bridge.halt('takeover')),
-        cursor: name => post({type: 'cursor', name}),
-        copy: text => post({type: 'copy', text}),
-        typing: (place, another) => post({type: 'typing', place, another}),
-        drawn: () => bridge.drawn(),
-        fault: detail => post({type: 'fault', cause: 'drawing', detail}),
-      }, search, touch);
-      bridge = simulationBridge(player, module, touch, shared ? null : simulationScript, audio, post, SimulationWorker.request, crew ? askCrew : null);
-      return renderer;
+      const {backend, shared} = await open(canvas);
+      bridge = simulationBridge(player, module, touch, shared ? null : simulationScript, audio, post, SimulationWorker, crew ? askCrew : null);
+      return backend;
     },
+    // The game goes on where it was, on another canvas.
+    async reopen({canvas, webgl}) {
+      // (one that opened and could not show the game)
+      const last = player;
+      if (last) bridge.leave(() => last.free());
+      player = undefined;
+      await open(canvas, webgl);
+    },
+    rejoin: data => bridge.rejoin(player, data),
     crew: ({port}) => crewAnswer.resolve(port),
     load: data => bridge.load(data),
     addAssets: data => bridge.addAssets(data),
@@ -499,7 +543,7 @@ function playerWorker(simulationScript) {
     observe: () => bridge.observe(),
     act: data => bridge.act(data.action),
     halt: () => bridge.halt('halted'),
-    input({name, args}) { if (input.has(name)) player[name](...args); },
+    input({name, args}) { if (input.has(name)) player?.[name](...args); },
     turn({x, y}) { turned = [turned[0] + x, turned[1] + y]; },
     unlocked() { turned = [0, 0]; },
     audio(data) { if (bridge) bridge.audio(data); else audio.update(data.report); },
@@ -509,7 +553,7 @@ function playerWorker(simulationScript) {
       bridge.visible(data);
     },
     async frame({time}) {
-      if (visible && await bridge.frame(time)) player.tick();
+      if (visible && await bridge.frame(time)) player?.tick();
     },
   };
   self.onmessage = async ({data}) => {
@@ -533,8 +577,8 @@ function playerWorker(simulationScript) {
 
 // Shared by the OffscreenCanvas renderer and browsers that draw on the page.
 // `crew`, where the page can share memory, opens the simulation for Actors
-// (page.js openCrew).
-function simulationBridge(player, module, mobile, simulationScript, audio, post, request, crew) {
+// (page.js openCrew). `engine` is the class SimulationWorker of this memory.
+function simulationBridge(player, module, mobile, simulationScript, audio, post, engine, crew) {
   let quality, simulation, running, pending, last, visible = true;
   let epoch = 0;
   // `started` settles with the first complete frame. Until then each pose
@@ -554,9 +598,30 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
   // page itself runs, not by the clock.
   let silent = 0;
   let watch, pulse;
+  // The canvas was lost, and the game waits for the next one to show it.
+  let away = false;
+  let still = false;
+  // The one place that decides when the game stands still: while its player
+  // cannot see it, or nobody could act in it and it would go on unseen. That is
+  // right only because every game here belongs to one person. Once several play
+  // in one game, it has to go on for the others, and this must say so.
+  const standsStill = () => !visible || away;
+  const now = () => performance.timeOrigin + performance.now();
+  // Everything that keeps time stops together and goes on together: both
+  // halves of the game, the scripts' clock and what sounds.
+  function settle() {
+    if (still === standsStill()) return;
+    still = !still;
+    last = undefined;
+    // A place that loads is told once it is ready.
+    if (simulation && !loading) simulation.postMessage({type: 'still', on: still, at: now()});
+    else engine?.stand_still(still, 0);
+    audio.hold?.(still);
+    post({type: 'hold', on: still});
+  }
   function look() {
     if (stopped !== undefined && visible && ++stopped === 8) return broke('Their worker ended.');
-    if (!visible || !loading && (!running || ready && !pending)) return heard();
+    if (!visible || !player || !loading && (!running || ready && !pending)) return heard();
     silent++;
     if (silent % 2 === 0) post({type: 'frame'});
     if (silent === 8 && running && shown) post({type: 'waiting', on: true});
@@ -576,7 +641,7 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
   const questions = new Map();
   function receive({data}) {
     if (data.type === 'loaded') return loaded.resolve();
-    if (data.type === 'missing') return request(data.id);
+    if (data.type === 'missing') return engine.request(data.id);
     if (data.type === 'decode') return void decode(data);
     if (data.type === 'control') {
       const question = questions.get(data.id);
@@ -586,7 +651,7 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
       return;
     }
     if (data.type !== 'pose') return post(data);
-    if (!running || data.epoch !== epoch) return;
+    if (!running || !player || data.epoch !== epoch) return;
     if (!data.initial && !pending) return;
     heard();
     if (!player.present(data.bytes, data.initial === true)) {
@@ -624,7 +689,7 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
   // at a frame a second, two seconds of patience would be over before a jump rises.
   async function steer(time) {
     const current = act;
-    if (!current?.ready || current.busy) return;
+    if (!current?.ready || current.busy || still) return;
     current.busy = true;
     const dt = current.time === undefined ? 0 : Math.min((time - current.time) / 1000, GAME_STEP_MAX);
     current.time = time;
@@ -632,6 +697,7 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
       const hold = await control('step', {dt});
       if (act !== current) return;
       if (hold.done) return finish(hold.ok, hold.say);
+      if (!player) return;
       if (!player.steer(JSON.stringify(hold))) return finish(false, "Roblox's own interface is in the way there. Only the person can use it.");
       if (hold.point && hold.button && !current.pressing) post({type: 'pointing', x: hold.point[0], y: hold.point[1]});
       current.pressing = hold.button;
@@ -646,10 +712,10 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
     }
   }
   function finish(ok, say, ended = 'done') {
-    const {settle, first} = act;
+    const {tell, first} = act;
     act = undefined;
-    player.release();
-    settle({ok, say, ended, first});
+    player?.release();
+    tell({ok, say, ended, first});
   }
   function halt(ended) {
     if (!act) return;
@@ -704,7 +770,7 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
     if (gone) return;
     ready = true;
     if (quality) simulation.postMessage({type: 'quality', level: quality});
-    simulation.postMessage({type: 'visible', on: visible});
+    simulation.postMessage({type: 'still', on: still, at: now()});
   }
   // The scripts' worker is gone and the place can start again, unless its own
   // code threw while the place loaded, which it would do again.
@@ -750,13 +816,60 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
   }
   const actions = {
     load,
+    // The first player, once it has opened.
+    use(first) { player = first; },
+    // The canvas was lost, and `end` ends the player that drew on it. Whether
+    // the game can wait for another: it has to live in a worker of its own,
+    // past its loading.
+    leave(end) {
+      try {
+        halt('halted');
+        player = undefined;
+        // Its memory is the next one's.
+        end();
+      } catch {
+        return false;
+      }
+      if (gone || !simulation || loading) return false;
+      away = true;
+      ready = false;
+      // Nothing of the last canvas counts any more.
+      ++epoch;
+      pending?.resolve(false);
+      pending = undefined;
+      settle();
+      return true;
+    },
+    // Shows the waiting game with `next`, which gets the place as it was at
+    // first and then the game as it is now. Settles with its first complete
+    // picture, and from there the game goes on.
+    async rejoin(next, {place, assets}) {
+      player = next;
+      const bytes = await place.bytes.arrayBuffer();
+      if (player !== next) return;
+      next.load(place.name, new Uint8Array(bytes), place.assetReplies);
+      for (const asset of assets) {
+        const records = await asset.bytes.arrayBuffer();
+        if (player !== next) return;
+        next.add_assets(asset.count, new Uint8Array(records));
+      }
+      if (quality) next.set_quality(quality);
+      if (!running) return actions.drawn();
+      if (shown) {
+        shown = false;
+        started = Promise.withResolvers();
+      }
+      next.rejoin();
+      simulation.postMessage({type: 'join', epoch: ++epoch});
+      await started.promise;
+    },
     observe: () => control('observe'),
     async act(action) {
       halt('halted');
-      const {promise, resolve: settle} = Promise.withResolvers();
-      const current = act = {settle, began: performance.now()};
+      const {promise, resolve: tell} = Promise.withResolvers();
+      const current = act = {tell, began: performance.now()};
       // Take the controls now, so the person's own input counts from here on.
-      player.steer('{}');
+      player?.steer('{}');
       control('begin', action).then(({done, ok, say}) => {
         if (act !== current) return;
         if (done) finish(ok, say);
@@ -766,7 +879,7 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
     },
     halt,
     async addAssets({count, bytes}) {
-      player.add_assets(count, new Uint8Array(bytes));
+      player?.add_assets(count, new Uint8Array(bytes));
       await opening;
       simulation?.postMessage({type: 'addAssets', count, bytes}, [bytes]);
     },
@@ -792,11 +905,15 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
       pending?.resolve(false);
       pending = last = undefined;
       simulation?.postMessage({type: 'stop'});
-      player.stop();
+      player?.stop();
       audio.stopAll();
     },
     drawn() {
       shown = true;
+      // (`frame` lets a waiting game go on)
+      if (away && player && running && visible) return;
+      away = away && !player;
+      settle();
       started?.resolve();
     },
     // The game has left Play, by itself or by `stop`.
@@ -806,17 +923,16 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
     },
     quality({level}) {
       quality = level;
-      player.set_quality(level);
+      player?.set_quality(level);
       if (ready) simulation.postMessage({type: 'quality', level});
     },
     audio({report}) { if (simulation) simulation.postMessage({type: 'audio', report}); else audio.update(report); },
     gamepads({list}) { simulation?.postMessage({type: 'gamepads', list}); },
     visible({on}) {
       visible = on;
-      last = undefined;
+      settle();
       // Nothing is drawn in a hidden page, so an act would hold its keys there.
       if (!on) halt('halted');
-      simulation?.postMessage({type: 'visible', on});
       // Nothing is drawn until the page is seen again, so there is no frame to wait for.
       if (!on) actions.drawn();
     },
@@ -824,13 +940,24 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
       void steer(time);
       if (!running) return true;
       if (!visible || pending || !ready) return false;
-      if (last === undefined) {
-        last = time;
-        return false;
+      if (away && !shown) {
+        // The standing game, until its picture is complete.
+        pending = Promise.withResolvers();
+        simulation.postMessage({type: 'picture', epoch});
+        return pending.promise;
       }
       if (time <= last) return false;
+      // Nothing while the graphics side is behind, as it is with all that is new to
+      // it in the first picture. Until then a waiting game stands still.
       const bytes = player.controls();
       if (!bytes.length) return false;
+      if (away) {
+        away = false;
+        settle();
+        started?.resolve();
+      }
+      // The clocks run already, so the first frame is worth one and does not only start them.
+      last ??= time - 1000 / 60;
       const dt = (time - last) / 1000;
       last = time;
       pending = Promise.withResolvers();
@@ -876,7 +1003,7 @@ function simulationWorker(host) {
   self.__rswAudio = audio;
   self.__rswHaptics = (pad, levels) => postMessage({type: 'haptics', pad, levels});
   const pads = gamepadStates();
-  let simulation, pulse, beating, timer, epoch, visible = true, playing = false;
+  let simulation, pulse, beating, timer, epoch, still = false, playing = false;
   // Clips decode on the player's workers: one held a step of the game for up to 67 ms.
   const decoding = new Map();
   let decodes = 0;
@@ -886,16 +1013,19 @@ function simulationWorker(host) {
     postMessage({type: 'decode', id: decodes, kind, bytes, args}, [bytes.buffer]);
     return answer.promise;
   }
+  // When the game last made a step or a frame, on the clock that all workers of a page share.
+  let stepped = 0;
+  const now = () => performance.timeOrigin + performance.now();
   const wake = new MessageChannel();
   // One step waits at a time, or every restart of the clock would add another.
   let waking = false;
   wake.port1.onmessage = () => {
     waking = false;
-    if (visible && playing) step();
+    if (!still && playing) step();
   };
   function schedule() {
     clearTimeout(timer);
-    if (!visible || !playing || waking) return;
+    if (still || !playing || waking) return;
     // Browsers clamp nested timers. Yield to messages when already due.
     const delay = simulation.delay();
     if (delay > 0) timer = setTimeout(step, delay);
@@ -925,6 +1055,7 @@ function simulationWorker(host) {
   }
   function step() {
     simulation.tick();
+    stepped = now();
     countSteps();
     for (let id; (id = simulation.missing()) !== undefined;) postMessage({type: 'missing', id});
     schedule();
@@ -962,9 +1093,19 @@ function simulationWorker(host) {
           const bytes = simulation.frame(data.dt);
           postMessage({type: 'pose', epoch, bytes}, [bytes.buffer]);
           simulation.simulate(data.dt);
+          stepped = now();
           // An expired server deadline is served while this pose is drawing, but
           // behind a frame that waits already: the player's input is in it.
-          if (visible && simulation.delay() <= 0) schedule();
+          if (!still && simulation.delay() <= 0) schedule();
+        }
+        break;
+      // Another canvas takes the place of the last one: all of the running game.
+      case 'join':
+      case 'picture':
+        if (data.type === 'join') epoch = data.epoch;
+        if (epoch === data.epoch && playing) {
+          const bytes = data.type === 'join' ? simulation.join() : simulation.picture();
+          postMessage({type: 'pose', epoch, bytes, initial: data.type === 'join'}, [bytes.buffer]);
         }
         break;
       case 'stop':
@@ -1006,12 +1147,18 @@ function simulationWorker(host) {
       case 'addAssets': if (simulation.assets(data.count, new Uint8Array(data.bytes))) prepare(); break;
       case 'audio': audio.update(data.report); break;
       case 'gamepads': pads(data.list); break;
-      case 'visible':
-        visible = data.on;
+      case 'still': {
+        still = data.on;
         counted = undefined;
-        if (visible && playing) simulation.resume();
+        // A browser that stops the page can stop this worker before it hears of it.
+        // So the game stands still since the page said so, or its last step after that.
+        const since = Math.max(data.at, stepped);
+        SimulationWorker.stand_still(still, (now() - since) / 1000);
+        audio.hold(still, since);
+        if (!still && playing) simulation.resume();
         schedule();
         break;
+      }
     }
   };
 }

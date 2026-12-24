@@ -278,8 +278,7 @@ pub fn register_generated(id: &str, bytes: impl Into<Arc<Vec<u8>>>) {
     if let Ok(mut g) = GENERATED.lock() {
         g.get_or_insert_with(HashMap::new).insert(id.to_string(), bytes.into());
     }
-    // A solid model's mesh comes from its own properties on either side.
-    if !id.starts_with("rbxtemp://roblox-editor/union/") {
+    if crosses(id) {
         if let Some(ids) = PUBLISHED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             ids.push(id.to_string());
         }
@@ -290,6 +289,18 @@ pub fn register_generated(id: &str, bytes: impl Into<Arc<Vec<u8>>>) {
 /// renderer that has a memory of its own.
 pub fn publish_generated() {
     *PUBLISHED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Vec::new());
+}
+
+/// The next `take_published` tells everything this memory has generated: the
+/// renderer that heard of it is gone, and another one takes its place.
+pub fn publish_generated_again() {
+    let all = GENERATED.lock().ok().and_then(|g| Some(g.as_ref()?.keys().filter(|id| crosses(id)).cloned().collect()));
+    *PUBLISHED.lock().unwrap_or_else(|e| e.into_inner()) = Some(all.unwrap_or_default());
+}
+
+/// A solid model's mesh comes from its own properties on either side.
+fn crosses(id: &str) -> bool {
+    !id.starts_with("rbxtemp://roblox-editor/union/")
 }
 
 /// The content generated since the last call, each id once.

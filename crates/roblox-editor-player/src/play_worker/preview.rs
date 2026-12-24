@@ -1,6 +1,7 @@
 //! Presentation requests one client frame at a time. A separate deadline
 //! advances the local server even when no frames are requested.
 use super::*;
+use held::Held;
 use glam::{Mat3, Quat};
 use roblox_editor_core::{math::Xform, mech::{PREVIEW_SHAPES_MS, SIM_HZ}, time::Instant};
 use roblox_editor_physics::physics::prepare::Shapes;
@@ -9,9 +10,13 @@ use roblox_editor_engine::gui::link::{ScriptLink, ScriptNotes, ViewLink, ViewNot
 
 const STEP: f64 = 1.0 / SIM_HZ;
 
+#[path = "held.rs"]
+mod held;
+
 pub struct Simulation {
     game: Game,
     keyboard: PlayKeyboard,
+    held: Held,
     source: SnapshotSources,
     /// The last input taken, and the last one the scripts have run with.
     taken: u32,
@@ -29,6 +34,7 @@ impl Simulation {
             shapes: Shapes::of(&game.doc),
             game,
             keyboard: PlayKeyboard::unfocused(),
+            held: Held::default(),
             source: SnapshotSources::default(),
             taken: 0,
             applied: 0,
@@ -51,10 +57,23 @@ impl Simulation {
 
     fn controls(&mut self, mut input: Input, number: u32) {
         self.taken = number;
+        self.held.note(&input);
         // The simulation clock must never jump to the display frame number.
         input.frame_no = self.game.frame_no;
         input.keyboard.merge_edges(&self.keyboard);
         self.keyboard = input.apply(&mut self.game);
+    }
+
+    /// Another viewport shows the running game from here on: it gets the first
+    /// publication of a test, with the game as it is. The last one took the
+    /// player's fingers and keys with it, so the game sees them lifted.
+    fn rejoin(&mut self) -> Frame {
+        self.source = SnapshotSources::default();
+        self.keyboard = PlayKeyboard::unfocused();
+        // It numbers its inputs from the start.
+        (self.taken, self.applied) = (0, 0);
+        std::mem::take(&mut self.held).let_go(&mut self.game);
+        self.capture()
     }
 
     fn render(&mut self, dt: f32) {
@@ -195,14 +214,20 @@ pub struct Playback {
     typed: Option<Typed>,
     /// How many inputs were sent.
     sent: u32,
-    /// A teleport's new session keeps the Output, as Studio's does.
-    teleported: bool,
+    /// The Output goes on: a teleport's new session keeps it, as Studio's does,
+    /// and so does another viewport of the same session.
+    keeps_output: bool,
     /// None until the simulation's first frame.
     #[cfg(target_arch = "wasm32")]
     link: Option<ViewLink>,
 }
 
 impl Playback {
+    /// Of a game that another viewport showed until now.
+    pub fn rejoining() -> Self {
+        Self { keeps_output: true, ..Default::default() }
+    }
+
     /// Shows what the player just typed without waiting for the scripts. Call
     /// after each drawn frame: a page can draw twice between two publications.
     pub fn show_typed(&mut self, game: &mut Game) {
@@ -240,7 +265,7 @@ impl Playback {
                 game.cam.clone(),
                 game.doc.selection.clone(),
             ));
-            if !self.teleported {
+            if !self.keeps_output {
                 game.log.clear();
                 game.log_cleared = true;
                 game.log_drained = 0;
@@ -341,7 +366,7 @@ mod native {
             let teleport = game.teleport_to.take();
             let mut doc = Document::from_play_dom(game.doc.dom.clone(), game.doc.title.clone());
             doc.cloud.clone_from(&game.doc.cloud);
-            let playback = Playback { teleported: teleport.is_some(), ..Default::default() };
+            let playback = Playback { keeps_output: teleport.is_some(), ..Default::default() };
             let cam = game.cam.clone();
             let viewport = game.viewport_rect;
             let thread = thread::Builder::new()
@@ -465,6 +490,7 @@ impl Simulation {
     pub fn start(&mut self, view: [f32; 2]) -> Result<Vec<u8>, String> {
         self.source = SnapshotSources::default();
         self.keyboard = PlayKeyboard::unfocused();
+        self.held = Held::default();
         // The next playtest numbers its inputs from the start.
         (self.taken, self.applied) = (0, 0);
         self.link = ScriptLink::start();
@@ -474,6 +500,18 @@ impl Simulation {
             return Err("Could not start the simulation".into());
         }
         self.game.play.as_mut().unwrap().map.dedicated_simulation = true;
+        self.publish()
+    }
+
+    /// The running game for a viewport that has seen nothing of it yet.
+    pub fn join(&mut self) -> Result<Vec<u8>, String> {
+        self.link.rejoin();
+        let frame = self.rejoin();
+        self.encode(frame)
+    }
+
+    /// The game as it stands, without a step.
+    pub fn picture(&mut self) -> Result<Vec<u8>, String> {
         self.publish()
     }
 
@@ -500,6 +538,10 @@ impl Simulation {
     fn publish(&mut self) -> Result<Vec<u8>, String> {
         let _scope = roblox_editor_core::bench::scope("encode");
         let frame = self.capture();
+        self.encode(frame)
+    }
+
+    fn encode(&mut self, frame: Frame) -> Result<Vec<u8>, String> {
         let answer = Answer { frame, notes: self.link.take() };
         rmp_serde::to_vec(&answer).map_err(|e| e.to_string())
     }
@@ -882,6 +924,76 @@ mod tests {
     fn on_client(sim: &mut Simulation, code: &str) {
         let code = format!("local root = game.Players.LocalPlayer.Character.HumanoidRootPart {code}");
         assert_eq!(sim.game.run_luau(Side::Client, &code), None);
+    }
+
+    /// A viewport that is lost takes no part of the game with it. The next one
+    /// shows the game as it is, and what the player held down is let go.
+    #[test]
+    fn another_viewport_goes_on_with_the_running_game() {
+        let mut game = Game::new(None);
+        game.doc = Document::new_place();
+        game.start_play_joined();
+        game.play.as_mut().unwrap().map.dedicated_simulation = true;
+        let mut sim = Simulation::new(game);
+        let step = |sim: &mut Simulation, frames: usize| {
+            for _ in 0..frames {
+                sim.step(Side::Server, STEP as f32);
+                sim.render(STEP as f32);
+                sim.step(Side::Client, STEP as f32);
+            }
+        };
+        for _ in 0..600 {
+            if sim.game.play.as_ref().unwrap().character.as_ref().is_some_and(|c| c.body.grounded) { break; }
+            step(&mut sim, 1);
+            thread::sleep(std::time::Duration::from_millis(1));
+        }
+        on_client(&mut sim, r#"
+            _G.root, _G.held = root, 0
+            local Input = game:GetService("UserInputService")
+            Input.InputBegan:Connect(function(input) if input.UserInputType == Enum.UserInputType.MouseButton1 then _G.held += 1 end end)
+            Input.InputEnded:Connect(function(input) if input.UserInputType == Enum.UserInputType.MouseButton1 then _G.held -= 1 end end)
+            local box = Instance.new("Part")
+            box.Name, box.Anchored, box.Position, box.Parent = "Kept", true, Vector3.new(0, 90, 0), workspace
+            _G.fingers = 0
+            Input.TouchStarted:Connect(function() _G.fingers += 1 end)
+            Input.TouchEnded:Connect(function() _G.fingers -= 1 end)
+        "#);
+        // Roblox asks the person something.
+        let ask = r#"task.spawn(function()
+            game:GetService("MarketplaceService"):PromptRobuxTransferAsync(game:GetService("Players"):GetPlayers()[1], 55, 20)
+        end)"#;
+        assert_eq!(sim.game.run_luau(Side::Server, ask), None);
+        step(&mut sim, 60);
+        let mut first = Game::new(None);
+        let mut playback = Playback::default();
+        playback.receive(&mut first, sim.capture(), Instant::now());
+        let held = &mut first.play.as_mut().unwrap().game;
+        held.uis_mouse.push((1, true, false));
+        held.touch_input.push((crate::touch::TouchEvent::Began { id: 4, pos: egui::pos2(9.0, 9.0) }, false));
+        let input = playback.input(&mut first);
+        sim.controls(input, playback.sent);
+        step(&mut sim, 5);
+        on_client(&mut sim, "assert(root == _G.root and _G.held == 1, _G.held) assert(_G.fingers == 1, _G.fingers)");
+
+        for _ in 0..2 {
+            let mut next = Game::new(None);
+            let mut playback = Playback::rejoining();
+            next.info("kept");
+            playback.receive(&mut next, sim.rejoin(), Instant::now());
+            assert!(next.is_playing());
+            assert_eq!(next.log.len(), 1, "the Output goes on");
+            assert!(next.doc.dom.descendants().any(|node| node.name == "Kept"));
+            let asked = roblox_editor_engine::gui::asking(&next.doc);
+            assert!(asked.as_ref().is_some_and(|words| words.contains("Send 20 Robux")), "the open window is known at once: {asked:?}");
+            step(&mut sim, 5);
+            on_client(&mut sim, "assert(root == _G.root and _G.held == 0, _G.held) assert(_G.fingers == 0, _G.fingers)");
+            // The next one's inputs count from the start and arrive.
+            let input = playback.input(&mut next);
+            sim.controls(input, playback.sent);
+            step(&mut sim, 1);
+            assert_eq!(sim.capture().applied, 1);
+        }
+        sim.game.stop_play_now(&mut ());
     }
 
     /// A loose part only the client has is stepped by the client half before

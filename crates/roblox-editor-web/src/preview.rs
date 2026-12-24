@@ -159,6 +159,12 @@ impl Preview {
         self.player()?.play(restart)
     }
 
+    /// The next `present` shows a game that another player showed until now.
+    pub fn rejoin(&self) -> Result<(), JsValue> {
+        self.player()?.rejoin();
+        Ok(())
+    }
+
     pub fn stop(&self) -> Result<(), JsValue> {
         self.player()?.stop();
         Ok(())
@@ -487,6 +493,12 @@ impl Player {
         self.playback.get_or_insert_with(Default::default).apply(&mut self.game, bytes)?;
         self.context.request_repaint();
         Ok(self.game.is_playing())
+    }
+
+    fn rejoin(&mut self) {
+        self.playback = Some(preview::Playback::rejoining());
+        self.started = Instant::now();
+        self.last_frame = self.started;
     }
 
     fn play(&mut self, restart: bool) -> Result<(), JsValue> {
