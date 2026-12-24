@@ -166,7 +166,7 @@ fn surface_composite(
     w: u32,
     h: u32,
 ) -> roblox_editor_core::assets::Composite {
-    let pack = || roblox_editor_core::texture::data_mip_chain(w, h, &pack_surface_maps(w, h, maps));
+    let pack = || roblox_editor_core::assets::Composite::packed_chain(w, h, pack_surface_maps(w, h, maps));
     let mask = || {
         let mask = maps.get(3).cloned().flatten();
         if maps.len() > 4 {
@@ -1202,7 +1202,7 @@ impl Game {
             .filter_map(|r| {
                 let model = self.doc.dom.get_by_ref(*r).and_then(|h| self.doc.dom.get_by_ref(h.parent())).map(|a| a.parent())?;
                 match fitted(model) {
-                    roblox_editor_render::wrap::Lookup::Ready(fit) => fit.garments.iter().find(|g| g.handle == *r).map(|g| g.owner),
+                    roblox_editor_render::wrap::Lookup::Ready(fit) | roblox_editor_render::wrap::Lookup::Refitting(fit) => fit.garments.iter().find(|g| g.handle == *r).map(|g| g.owner),
                     _ => None,
                 }
             })
@@ -2320,8 +2320,10 @@ impl Game {
                     .get_by_ref(r)
                     .map(|i| i.parent())
                     .unwrap_or_else(Ref::none);
-                match fitted(model) {
-                    roblox_editor_render::wrap::Lookup::Ready(fit) => {
+                let look = fitted(model);
+                waiting |= matches!(look, roblox_editor_render::wrap::Lookup::Refitting(_));
+                match look {
+                    roblox_editor_render::wrap::Lookup::Ready(fit) | roblox_editor_render::wrap::Lookup::Refitting(fit) => {
                         // Each garment skinned to the body parts (wrap.rs), drawn with its main part.
                         for (gi, gm) in fit.garments.iter().enumerate().filter(|(_, g)| g.owner == r) {
                             let Some(palette) = roblox_editor_render::wrap::garment_palette(&self.doc, gm) else { continue };

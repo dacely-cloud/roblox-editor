@@ -16,8 +16,16 @@ pub mod kind {
     /// A mesh laid out for upload. `args`: smoothing angle in tenths of a degree, shifted
     /// left by one, with bit 0 set to keep the vertex colours.
     pub const MESH: u32 = 2;
+    /// A garment fitted onto a body (render/src/wrap.rs). `args`: 0.
+    pub const CLOTHING: u32 = 3;
+    /// The mip chain of an RGBA8 image ([`super::chain_request`]). `args` bit 0: its
+    /// texels are data, not sRGB colours.
+    pub const CHAIN: u32 = 4;
+    /// A SurfaceAppearance pack's loose maps, sized, packed and with their mips
+    /// (render/src/matpack.rs). `args`: the longest side.
+    pub const SURFACE: u32 = 5;
     /// An animation clip, decoded by the engine crate (anim_clip_work.rs).
-    pub const CLIP: u32 = 3;
+    pub const CLIP: u32 = 6;
 }
 
 /// Decodes `bytes` into the layout [`texture_result`] or the mesh cache reads back.
@@ -33,8 +41,26 @@ pub fn work(kind: u32, bytes: &[u8], args: u32) -> Result<Vec<u8>, String> {
             })
         }
         kind::MESH => crate::assets::offloaded_mesh(bytes, args),
+        kind::CHAIN => {
+            let mut from = Reader::new(bytes);
+            let (w, h, rgba) = (from.u32()?, from.u32()?, from.bytes()?);
+            if rgba.len() as u64 != u64::from(w) * u64::from(h) * 4 {
+                return Err("mips: the image isn't its size".into());
+            }
+            Ok(if args & 1 != 0 { crate::texture::data_mip_chain(w, h, rgba) } else { crate::texture::mip_chain(w, h, rgba) })
+        }
+        // (the renderer's kinds: `roblox_editor_render::offloaded`)
         _ => Err(format!("decode worker: unknown kind {kind}")),
     }
+}
+
+/// What [`kind::CHAIN`] takes.
+pub fn chain_request(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
+    let mut out = Writer(Vec::with_capacity(rgba.len() + 12));
+    out.u32(w);
+    out.u32(h);
+    out.bytes(rgba);
+    out.0
 }
 
 /// Marks the end of a texture result.
@@ -102,6 +128,11 @@ impl Writer {
         }
     }
 
+    /// A list of plain values: its length in bytes, then the values.
+    pub fn list<T: bytemuck::Pod>(&mut self, v: &[T]) {
+        self.bytes(bytemuck::cast_slice(v));
+    }
+
     /// A length, then the bytes.
     pub fn bytes(&mut self, v: &[u8]) {
         self.u32(v.len() as u32);
@@ -159,6 +190,15 @@ impl<'a> Reader<'a> {
         self.take(n)
     }
 
+    /// What [`Writer::list`] wrote.
+    pub fn list<T: bytemuck::Pod>(&mut self) -> Result<Vec<T>, String> {
+        let bytes = self.bytes()?;
+        if bytes.len() % std::mem::size_of::<T>() != 0 {
+            return Err("decode worker: damaged list".into());
+        }
+        Ok(bytemuck::pod_collect_to_vec(bytes))
+    }
+
     /// The bytes not read yet.
     pub fn left(&self) -> usize {
         self.bytes.len() - self.at
@@ -171,7 +211,7 @@ impl<'a> Reader<'a> {
 }
 
 #[cfg(target_arch = "wasm32")]
-pub use web::{available, run, Outcome, Slot};
+pub use web::{available, chain, run, Outcome, Slot};
 
 #[cfg(target_arch = "wasm32")]
 mod web {
@@ -223,6 +263,22 @@ mod web {
         }
     }
 
+    /// A mip chain made on a worker; here, in slices, without one.
+    pub async fn chain(w: u32, h: u32, rgba: &[u8], data: bool) -> Vec<u8> {
+        if available() {
+            let _slot = Slot::acquire().await;
+            let request = super::chain_request(w, h, rgba);
+            if let Outcome::Done(chain) = run(super::kind::CHAIN, &request, data as u32).await {
+                return chain;
+            }
+        }
+        let pace = crate::asset_work::Pace::in_slices(crate::asset_work::SLICE);
+        match data {
+            true => crate::texture::data_mip_chain_paced(w, h, rgba, &pace).await,
+            false => crate::texture::mip_chain_paced(w, h, rgba, &pace).await,
+        }
+    }
+
     /// How a job on the workers ended.
     pub enum Outcome {
         /// The bytes [`super::work`] made.
@@ -231,6 +287,8 @@ mod web {
         Failed(String),
         /// No pool, or it broke: decode on the main thread.
         Unavailable,
+        /// The worker broke at this very job; here it may well do the same.
+        Died,
     }
 
     /// Decodes `bytes` on a worker. Callers hold a [`Slot`] while it runs.
@@ -260,9 +318,14 @@ mod web {
                     Err(_) => Outcome::Failed("decode worker: unexpected result".into()),
                 },
             },
-            Err(_) => {
+            Err(error) => {
                 BROKEN.with(|b| b.set(true));
-                Outcome::Unavailable
+                // (what preview.js rejects a worker's own failure with; the
+                // jobs of a pool that stopped get another message)
+                match error.dyn_ref::<js_sys::Error>().is_some_and(|error| error.message() == "Decode worker failed") {
+                    true => Outcome::Died,
+                    false => Outcome::Unavailable,
+                }
             }
         }
     }
@@ -286,6 +349,22 @@ mod tests {
             .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
             .unwrap();
         out
+    }
+
+    #[test]
+    fn a_worker_makes_the_same_mips() {
+        use crate::asset_work::{finish, Pace};
+        let img = crate::texture::decode(&png(97, 40)).unwrap();
+        let request = chain_request(97, 40, &img.pixels);
+        let slices = Pace::in_slices(std::time::Duration::ZERO);
+        let colours = work(kind::CHAIN, &request, 0).unwrap();
+        assert_eq!(Some(&colours), crate::texture::mip_chain_for(&img).as_ref());
+        assert_eq!(colours, finish(crate::texture::mip_chain_paced(97, 40, &img.pixels, &slices)));
+        let data = work(kind::CHAIN, &request, 1).unwrap();
+        assert_eq!(data, crate::texture::data_mip_chain(97, 40, &img.pixels));
+        assert_eq!(data, finish(crate::texture::data_mip_chain_paced(97, 40, &img.pixels, &slices)));
+        assert_ne!(data, colours);
+        assert!(work(kind::CHAIN, &chain_request(97, 41, &img.pixels), 0).is_err());
     }
 
     #[test]

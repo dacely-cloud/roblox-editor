@@ -33,6 +33,7 @@ use rbx_dom_weak::types::{Ref, Variant};
 
 use roblox_editor_core::doc::Document;
 use crate::clothing::{Desk, Parsed, Work};
+use roblox_editor_core::asset_work::Pace;
 use crate::scene::content_string;
 
 /// An HSR asset's blob, parsed.
@@ -165,7 +166,12 @@ impl Work for Trim {
         [self.mesh.clone(), self.cage.clone(), content_id(self.hsr)].into_iter().chain(garments).collect()
     }
 
-    fn run(&self) -> Self::Made {
+    fn unused(_: &Self::Made) -> bool {
+        // (a short name: the mesh itself is with the generated files)
+        false
+    }
+
+    async fn run(&self, _: &Pace) -> Self::Made {
         let mesh = hidden_mesh(self).unwrap_or_else(|e| {
             if std::env::var_os("ROBLOX_EDITOR_HSR_TRACE").is_some() {
                 eprintln!("hsr: {e}");
@@ -177,6 +183,11 @@ impl Work for Trim {
         roblox_editor_core::assets::register_generated(&id, mesh);
         Some(id)
     }
+}
+
+/// Forgets the bodies of the place that was open.
+pub(crate) fn release() {
+    Trim::desk().clear();
 }
 
 pub enum Look {
@@ -237,7 +248,7 @@ pub fn body_mesh(doc: &Document, part: Ref, mesh_id: &str) -> Look {
         garments.iter().map(|g| format!("{}:{:?}:{}", g.hsr, g.mesh, g.inner)).collect::<Vec<_>>().join(",")
     );
     let job = || Trim { mesh: mesh_id.to_string(), hsr: body_hsr, cage: cage.clone(), garments };
-    match Trim::desk().ask(key, job) {
+    match Trim::desk().ask(&key, None, job) {
         Some(Some(id)) => Look::Ready(id),
         Some(None) => Look::None,
         None => Look::Pending,
@@ -655,7 +666,7 @@ mod outfit {
         let start = Instant::now();
         let fit = loop {
             match crate::wrap::fitted(doc, body) {
-                crate::wrap::Lookup::Pending => std::thread::sleep(Duration::from_millis(1)),
+                crate::wrap::Lookup::Pending | crate::wrap::Lookup::Refitting(_) => std::thread::sleep(Duration::from_millis(1)),
                 crate::wrap::Lookup::Ready(fit) => break fit,
                 crate::wrap::Lookup::Failed(e) => panic!("{e}"),
                 crate::wrap::Lookup::None => panic!("no clothing"),
