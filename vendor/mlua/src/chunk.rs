@@ -201,6 +201,54 @@ impl From<&str> for CompileConstant {
 #[cfg(any(feature = "luau", doc))]
 type LibraryMemberConstantMap = HashMap<(String, String), CompileConstant>;
 
+#[cfg(feature = "luau")]
+pub use kept::{keep_compiled, kept_chunks};
+
+/// roblox-editor: bytecode of a host's own chunks, kept for its next VM.
+#[cfg(feature = "luau")]
+mod kept {
+    use super::{Compiler, Result};
+    use std::cell::Cell;
+    use std::collections::HashMap;
+    use std::sync::{LazyLock, Mutex, PoisonError};
+
+    static CHUNKS: LazyLock<Mutex<HashMap<Vec<u8>, Vec<u8>>>> = LazyLock::new(Mutex::default);
+    thread_local! {
+        static KEEPING: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Runs `install`, whose chunks each compile once in this process. They are
+    /// found by their whole text, so every `install` must use the same [`Compiler`]
+    /// and load only the host's own fixed set of chunks.
+    pub fn keep_compiled<R>(install: impl FnOnce() -> R) -> R {
+        struct Restore(bool);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                KEEPING.set(self.0);
+            }
+        }
+        let _restore = Restore(KEEPING.replace(true));
+        install()
+    }
+
+    /// How many chunks are kept.
+    pub fn kept_chunks() -> usize {
+        CHUNKS.lock().unwrap_or_else(PoisonError::into_inner).len()
+    }
+
+    pub(super) fn compile(compiler: &Compiler, source: &[u8]) -> Result<Vec<u8>> {
+        if !KEEPING.get() {
+            return compiler.compile(source);
+        }
+        if let Some(bytecode) = CHUNKS.lock().unwrap_or_else(PoisonError::into_inner).get(source) {
+            return Ok(bytecode.clone());
+        }
+        let bytecode = compiler.compile(source)?;
+        CHUNKS.lock().unwrap_or_else(PoisonError::into_inner).insert(source.to_vec(), bytecode.clone());
+        Ok(bytecode)
+    }
+}
+
 /// Luau compiler
 #[cfg(any(feature = "luau", doc))]
 #[cfg_attr(docsrs, doc(cfg(feature = "luau")))]
@@ -669,7 +717,7 @@ impl Chunk<'_> {
             && self.detect_mode() == ChunkMode::Text
         {
             #[cfg(feature = "luau")]
-            if let Ok(data) = self.compiler.get_or_insert_default().compile(source) {
+            if let Ok(data) = kept::compile(self.compiler.get_or_insert_default(), source) {
                 self.source = Ok(Cow::Owned(data));
                 self.mode = Some(ChunkMode::Binary);
             }

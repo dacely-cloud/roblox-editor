@@ -32,6 +32,11 @@ impl SimulationWorker {
         })
     }
 
+    /// Prepares what every Play needs of the engine, while nothing plays yet.
+    pub fn warm() {
+        roblox_editor_engine::runtime::Runtime::warm();
+    }
+
     pub fn quality(&mut self, level: u8) {
         self.simulation.game().set_preview_quality(level);
     }

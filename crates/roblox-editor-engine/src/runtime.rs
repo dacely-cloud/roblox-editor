@@ -13055,6 +13055,12 @@ impl Runtime {
         Self::new_vm(None)
     }
 
+    /// Compiles the engine's own Luau, so that the first Play does not wait for it.
+    pub fn warm() {
+        // (Play makes the same VM and reports what is wrong with it.)
+        let _ = Self::new_vm(None);
+    }
+
     /// A Luau VM: the side's own (`shared` None) or an Actor's, sharing the
     /// side's SharedTable registry and class access index.
     fn new_vm(shared: Option<actor_vm::Resources>) -> Result<Self, String> {
@@ -13177,7 +13183,8 @@ impl Runtime {
         interrupt_watchdog::register(callbacks as *mut mlua::ffi::lua_Callbacks);
         let rt = Runtime { lua, shared, callbacks };
         roblox_editor_core::load_trace::mark("runtime: hooks");
-        rt.install(actor).map_err(|e| describe_error(&e))?;
+        // The engine's own Luau is the same in the server's VM, the client's and every Actor's.
+        mlua::chunk::keep_compiled(|| rt.install(actor)).map_err(|e| describe_error(&e))?;
         roblox_editor_core::load_trace::mark("runtime: installed");
         Ok(rt)
     }

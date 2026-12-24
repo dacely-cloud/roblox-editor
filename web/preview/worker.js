@@ -566,6 +566,8 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
     if (silent >= 8 && running) post({type: 'waiting', on: false});
     silent = 0;
   }
+  // Lets go of the address of the scripts' worker's code.
+  let forget = () => {};
   // Settles once the scripts' worker was sent the place. Assets that arrive before it wait.
   let opening;
   // One act at a time, and the questions the simulation has not answered yet.
@@ -656,8 +658,8 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
     control('cancel').catch(() => {});
   }
   async function load(data) {
-    const parallel = player.load(data.name, new Uint8Array(data.bytes), data.assetReplies);
-    if (data.shared || !simulationScript || typeof Worker !== 'function' || !/\.rbxlx?$/i.test(data.name)) return;
+    const read = () => player.load(data.name, new Uint8Array(data.bytes), data.assetReplies);
+    if (data.shared || !simulationScript || typeof Worker !== 'function' || !/\.rbxlx?$/i.test(data.name)) return void read();
     loaded = Promise.withResolvers();
     const sent = Promise.withResolvers();
     opening = sent.promise;
@@ -665,24 +667,36 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
     watch = setInterval(look, 1000);
     // Whatever the scripts' worker owes, a player that is given up does not wait for it.
     const answer = owed => Promise.race([owed, loaded.promise]);
-    let forget;
-    const port = parallel && crew ? await answer(crew()) : null;
-    if (gone) return sent.resolve();
-    if (port) {
-      port.onmessage = receive;
-      simulation = port;
+    // Both read the place at the same time, each its own copy.
+    startSimulation();
+    open({...data, type: 'load', module, touch: mobile, decodes: !!window.__rswOffload});
+    let parallel;
+    try {
+      parallel = read();
+    } catch (error) {
+      clearInterval(watch);
+      loading = false;
+      endSimulation();
+      sent.resolve();
+      throw error;
     }
-    // (A crew has its own module, and this one could not reach it from a data
-    // worker, whose origin is another.)
-    const code = simulation ? undefined : module;
-    if (code) forget = startSimulation();
-    await answer(listen());
-    if (!gone) simulation.postMessage({...data, type: 'load', module: code, touch: mobile, decodes: !!window.__rswOffload}, [data.bytes]);
+    if (parallel && crew) {
+      endSimulation();
+      const port = await answer(crew());
+      if (gone) return sent.resolve();
+      if (port) {
+        port.onmessage = receive;
+        simulation = port;
+      } else startSimulation();
+      // (A crew has its own module, and this one could not reach it from a data
+      // worker, whose origin is another.)
+      open({...data, type: 'load', module: port ? undefined : module, touch: mobile, decodes: !!window.__rswOffload});
+    }
     sent.resolve();
     try {
       await loaded.promise;
     } finally {
-      forget?.();
+      forget();
       loading = false;
       heard();
     }
@@ -700,21 +714,26 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
     loaded.reject();
     post({type: 'crash'});
   }
-  // Follows the pulse of the scripts' worker. A browser can end one without any
-  // error. Resolves with the first pulse, or two seconds after the worker has
-  // answered without one.
-  function listen() {
-    const {promise, resolve} = Promise.withResolvers();
+  // Sends the place and follows the pulse of the scripts' worker. A browser can end
+  // one without any error. That worker reads the place once its pulse beats.
+  function open(place) {
     const {port1, port2} = new MessageChannel();
     pulse = port1;
     port1.onmessage = ({data}) => {
       began = true;
-      if (data === 'began') return setTimeout(resolve, 2000);
-      stopped = 0;
-      resolve();
+      if (data !== 'began') stopped = 0;
     };
     simulation.postMessage({type: 'pulse', port: port2}, [port2]);
-    return promise;
+    simulation.postMessage(place);
+  }
+  // Before it was of any use: the place cannot be read, or a crew is asked to run it.
+  function endSimulation() {
+    pulse.close();
+    simulation.onmessage = simulation.onerror = null;
+    simulation.terminate();
+    simulation = stopped = undefined;
+    began = false;
+    forget();
   }
   function startSimulation() {
     const url = self.location.protocol === 'data:'
@@ -727,7 +746,7 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
       event.preventDefault();
       broke(event.message, true);
     };
-    return () => URL.revokeObjectURL(url);
+    forget = () => URL.revokeObjectURL(url);
   }
   const actions = {
     load,
@@ -857,7 +876,7 @@ function simulationWorker(host) {
   self.__rswAudio = audio;
   self.__rswHaptics = (pad, levels) => postMessage({type: 'haptics', pad, levels});
   const pads = gamepadStates();
-  let simulation, pulse, timer, epoch, visible = true, playing = false;
+  let simulation, pulse, beating, timer, epoch, visible = true, playing = false;
   // Clips decode on the player's workers: one held a step of the game for up to 67 ms.
   const decoding = new Map();
   let decodes = 0;
@@ -915,9 +934,11 @@ function simulationWorker(host) {
       }
       case 'load':
         if (data.decodes) self.__rswOffload = offload;
-        __wbg_init({module_or_path: data.module}).then(() => {
+        Promise.all([__wbg_init({module_or_path: data.module}), beating]).then(() => {
           simulation = SimulationWorker.load(data.name, new Uint8Array(data.bytes), data.assetReplies, data.touch);
           postMessage({type: 'loaded'});
+          // The engine compiles its own scripts now and not when the person presses Play.
+          setTimeout(() => { if (!playing) SimulationWorker.warm(); });
         }).catch(error => { setTimeout(() => { throw error; }); });
         break;
       case 'play': {
@@ -955,13 +976,22 @@ function simulationWorker(host) {
         break;
       case 'pulse': {
         data.port.postMessage('began');
-        const beat = 'onmessage = ({data}) => { data.postMessage(0); setInterval(() => data.postMessage(0), 1000); };';
+        const beat = 'onmessage = ({data}) => { data.postMessage(0); postMessage(0); setInterval(() => data.postMessage(0), 1000); };';
         const url = self.location.protocol === 'data:'
           ? 'data:text/javascript,' + encodeURIComponent(beat)
           : URL.createObjectURL(new Blob([beat], {type: 'text/javascript'}));
         pulse = new Worker(url, {name: 'preview-pulse'});
-        // (without it the player waits longer before it calls this worker dead)
-        pulse.onerror = event => event.preventDefault();
+        // Reading a place keeps this thread from starting it, so the place waits for the
+        // first beat, or two seconds without one. (Without it the player waits longer
+        // before it calls this worker dead.)
+        const first = Promise.withResolvers();
+        beating = first.promise;
+        pulse.onmessage = first.resolve;
+        pulse.onerror = event => {
+          event.preventDefault();
+          first.resolve();
+        };
+        setTimeout(first.resolve, 2000);
         pulse.postMessage(data.port, [data.port]);
         break;
       }
