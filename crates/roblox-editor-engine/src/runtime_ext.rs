@@ -3676,6 +3676,16 @@ fn cast_swept_once(
         if !filter.can_hit_part(p) {
             return;
         }
+        // Every shape below lies in the part's (grown) box, and the box in a ball: a
+        // ball the ray passes by needs no box test. Most parts of a cell are such.
+        let box_xf = p.box_xf();
+        let reach = (p.size * 0.5 + grow).length();
+        let to = box_xf.pos - ray.origin;
+        let along = to.dot(ray.dir);
+        let slack = reach * 1.001 + 0.01 + to.length() * 1e-5;
+        if along < -slack || along > len + slack || (to - ray.dir * along).length_squared() > slack * slack {
+            return;
+        }
         // Boxes: entered from outside (a ray starting inside a part doesn't
         // hit it). MeshParts: their mesh's triangles, when the mesh is here.
         let mut normal: Option<Vec3> = None;
@@ -3688,8 +3698,7 @@ fn cast_swept_once(
         let t = if p.cvx != 0 {
             // Studio's collision pieces: the grown box only narrows down (a
             // probe may start inside the box yet outside every piece).
-            let bxf = p.box_xf();
-            if ray.hit_obb(&bxf, p.size + grow * 2.0).is_none_or(|t| best.is_some_and(|(bt, ..)| t >= bt)) {
+            if ray.hit_obb(&box_xf, p.size + grow * 2.0).is_none_or(|t| best.is_some_and(|(bt, ..)| t >= bt)) {
                 return;
             }
             if filtered(p.r) {
