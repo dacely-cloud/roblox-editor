@@ -295,6 +295,14 @@ impl ClientInput {
                 rt.fire(gs, if *open { "MenuOpened" } else { "MenuClosed" }, vec![]);
             }
         }
+        // A focus that a script takes on one of these has nothing to do with the last key.
+        let pressed_elsewhere = !self.mouse_events.is_empty()
+            || self.touch_input.iter().any(|(event, _)| matches!(event, crate::touch::TouchEvent::Began { .. } | crate::touch::TouchEvent::Ended { .. }))
+            || gui_events.iter().any(|event| matches!(event, GuiEvent::Fire(_, "Activated" | "SecondaryActivated", _)))
+            || self.gamepads.inputs.iter().any(|input| input.state == "Begin");
+        if pressed_elsewhere {
+            roblox_editor_engine::gui::share().heard_key = None;
+        }
         let ev = |state: &str,
                   uit: &str,
                   key: &str,
@@ -493,6 +501,9 @@ impl ClientInput {
                         .exec()
                 },
             );
+        }
+        if pressed_elsewhere {
+            rt.dispatch();
         }
         let mut passes = self.passes.clone();
         let mut key = |k: &String, down: bool, processed: bool| {

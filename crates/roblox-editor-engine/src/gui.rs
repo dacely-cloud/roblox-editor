@@ -1330,8 +1330,10 @@ pub struct Gui {
     /// takes from here what was typed in between (gui_input.rs `keyboard`).
     /// Each with the pass that heard it, as in `KeyPress`.
     typed_ahead: std::collections::VecDeque<(u64, egui::Event)>,
-    /// The key that caused the focus.
-    opening: Option<input::OpeningKey>,
+    /// The last pass in which `keyboard` listened.
+    keyboard_pass: u64,
+    /// The keys whose presses the focused TextBox does not hear.
+    held_before: Option<input::HeldBefore>,
     pub events: Vec<GuiEvent>,
     /// Per-instance mirror of `share().focus_events` so unit tests do not race
     /// with parallel runtime tests draining the process-global queue.

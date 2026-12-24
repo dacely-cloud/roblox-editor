@@ -465,3 +465,64 @@ fn letters_after_the_key_that_opens_a_box_are_in_it() {
         assert!(wrong.is_empty(), "SignalBehavior {signals}, {} wrong:\n{}", wrong.len(), wrong.join("\n"));
     }
 }
+
+/// A click that makes a script focus the box types nothing, whatever the walking keys
+/// did just before it; and the chat's key takes the keys away from a walking player.
+#[test]
+fn walking_keys_are_not_typed() {
+    let _alone = alone();
+    let typed = |which, text: &str| [key(which, true), vec![Event::Text(text.into())]].concat();
+    let walk = |which, text| [typed(which, text), key(which, false)].concat();
+    let (w, a, d) = (walk(Key::W, "w"), walk(Key::A, "a"), walk(Key::D, "d"));
+    for signals in [1, 2] {
+        let mut place = Document::new_place();
+        let workspace = place.workspace().unwrap();
+        let behavior = Variant::Enum(rbx_dom_weak::types::Enum::from_u32(signals));
+        place.dom.get_by_ref_mut(workspace).unwrap().properties.insert("SignalBehavior2".into(), behavior);
+        let mut screen = Screen::with(false, place);
+        let ran = screen.game.run_luau(Side::Client, r#"
+            local gui = game.Players.LocalPlayer.PlayerGui
+            local box = Instance.new("TextBox")
+            box.Text, box.ClearTextOnFocus, box.Size = "", false, UDim2.fromOffset(100, 30)
+            box.Parent = Instance.new("ScreenGui", gui)
+            _G.box = box
+            gui:FindFirstChildWhichIsA("TextButton", true).Activated:Connect(function() box:CaptureFocus() end)
+            game:GetService("UserInputService").InputBegan:Connect(function(input, processed)
+                if input.KeyCode == Enum.KeyCode.T and not processed then box:CaptureFocus() end
+            end)
+        "#);
+        assert_eq!(ran, None);
+        let (down, up) = (button(BUTTON, PointerButton::Primary, true), button(BUTTON, PointerButton::Primary, false));
+        let cases = [
+            ("walks, then clicks", vec![w.clone(), a.clone(), d.clone(), down.clone(), up.clone()], ""),
+            ("in one frame", vec![vec![], [w.clone(), a.clone(), d.clone(), down.clone(), up.clone()].concat()], ""),
+            ("W held", vec![typed(Key::W, "w"), a.clone(), down.clone(), up.clone(), typed(Key::W, "w"), typed(Key::W, "w")], ""),
+            ("walks on while clicking", vec![w.clone(), down.clone(), a.clone(), [up.clone(), d.clone()].concat()], ""),
+            ("clicks, then types", vec![w.clone(), down, up, vec![], vec![], vec![], walk(Key::H, "h")], "h"),
+            ("T with W held", vec![typed(Key::W, "w"), vec![], typed(Key::T, "t"), walk(Key::H, "h"), walk(Key::I, "i")], "hi"),
+        ];
+        for (what, frames, wanted) in cases {
+            for every in [1, 3] {
+                let walks = what.starts_with('T');
+                let read = |screen: &mut Screen| screen.game.run_luau(Side::Client, r#"
+                    local move = game:GetService("UserInputService"):IsKeyDown(Enum.KeyCode.W)
+                    assert(false, tostring(move) .. _G.box.Text)
+                "#).unwrap();
+                let last = frames.len();
+                for (i, events) in frames.iter().cloned().chain(std::iter::repeat_n(vec![], 6)).enumerate() {
+                    screen.frame(events, true, i % every == every - 1 || i >= last);
+                    if walks && i == 1 && every == 1 {
+                        assert!(read(&mut screen).contains("true"), "W walks first");
+                    }
+                }
+                let told = read(&mut screen);
+                assert!(told.ends_with(&format!("false{wanted}")), "SignalBehavior {signals}, {what}, scripts every {every}: {told}");
+                assert_eq!(screen.game.run_luau(Side::Client, "_G.box:ReleaseFocus() _G.box.Text = ''"), None);
+                screen.frame([key(Key::W, false), key(Key::T, false)].concat(), true, true);
+                for _ in 0..3 {
+                    screen.frame(vec![], true, true);
+                }
+            }
+        }
+    }
+}
