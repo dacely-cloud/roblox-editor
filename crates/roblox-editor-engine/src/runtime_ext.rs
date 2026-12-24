@@ -1871,10 +1871,8 @@ struct QueryCache {
     /// `CollisionGroups::version` so hot raycasts avoid locking/allocating.
     skip_groups_ver: u64,
     skip_groups_cache: HashMap<String, Option<std::rc::Rc<Vec<String>>>>,
-    /// What was read of library.luau's params (`params_of_library`), by their
-    /// field table's address, and the version of the params it was read at.
-    params_read: rustc_hash::FxHashMap<usize, (Filter, Option<String>)>,
-    params_version: f64,
+    /// What was read of library.luau's params (`params_of_library`), by their stamp.
+    params_read: rustc_hash::FxHashMap<u64, (Filter, Option<String>)>,
     /// Tree revision and journal tail at the last cutoff-admission sync, plus
     /// newly parented Workspace parts admitted for `Camera:GetLargestCutoffDistance`
     /// without running a full spatial-grid CFrame update when no spatial query runs.
@@ -3235,27 +3233,24 @@ fn params_proxy_table(all: &Table, v: &Value) -> Option<Table> {
 }
 
 /// The filter and CollisionGroup of a library.luau RaycastParams / OverlapParams.
-/// Kept until any params are made or written (their `version`): a game casts with
-/// the same params again and again, and reading twelve fields and the filter list
-/// was a fifth of a cast. (A field table's address is only that table's within a
-/// version: another one there was made since.)
+/// Kept until they are written, which gives them a new stamp: a game casts with the
+/// same params again and again, and reading twelve fields and the filter list was a
+/// fifth of a cast.
 fn params_of_library(lua: &Lua, v: &Value) -> Option<(Filter, Option<String>)> {
+    /// (Params made for one cast each never come back: they are dropped together.)
+    const KEPT: usize = 256;
     let all = lua.named_registry_value::<Table>("rs_params_data").ok()?;
     let data = params_proxy_table(&all, v)?;
-    let version = all.raw_get::<f64>("version").ok()?;
-    let at = data.to_pointer() as usize;
-    if let Some(mut c) = lua.app_data_mut::<QueryCache>() {
-        if c.params_version != version {
-            c.params_version = version;
-            c.params_read.clear();
-        }
-        if let Some(read) = c.params_read.get(&at) {
-            return Some(read.clone());
-        }
+    let stamp = all.raw_get::<Table>("stamps").ok()?.raw_get::<f64>(&data).ok()? as u64;
+    if let Some(read) = lua.app_data_ref::<QueryCache>().and_then(|c| c.params_read.get(&stamp).cloned()) {
+        return Some(read);
     }
     let read = params_filter_from_table(&data);
     if let Some(mut c) = lua.app_data_mut::<QueryCache>() {
-        c.params_read.insert(at, read.clone());
+        if c.params_read.len() >= KEPT {
+            c.params_read.clear();
+        }
+        c.params_read.insert(stamp, read.clone());
     }
     Some(read)
 }
@@ -14677,6 +14672,49 @@ print("alias", t(RaycastParams.new()), t(OverlapParams.new()), t(CatalogSearchPa
         assert!(own.contains(&extra) && own.len() == 7);
         let c = list();
         assert!(c.len() == 6 && !c.contains(&extra), "an insert changed the cached filter");
+        // Other params made and written leave what was read of these, and their own
+        // write ends it.
+        rt.lua.load("local q = OverlapParams.new() q.MaxParts = 3 q:AddToFilter(workspace)").exec().unwrap();
+        assert!(set(&c) == set(&list()), "read again though only others were written");
+        rt.lua.load("local p = ... p:AddToFilter(workspace)").call::<()>(&p).unwrap();
+        assert_eq!(list().len(), 7);
+        rt.leave();
+    }
+
+    /// Params made where collected ones were never read as those: each field table's
+    /// address is used again and again here, what was read of it is not.
+    #[test]
+    fn params_made_where_collected_ones_were_are_read_themselves() {
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(Document::new_place(), RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.lua.load("workspace:Raycast(Vector3.new(0, 510, 0), Vector3.new(0, -20, 0))").exec().unwrap();
+        let make = rt.lua.load(r#"
+            local n = ...
+            local p = OverlapParams.new()
+            if n % 3 ~= 0 then p.MaxParts = n end
+            if n % 2 == 0 then p.CollisionGroup = "G" .. n end
+            return p
+        "#).into_function().unwrap();
+        let mut places = std::collections::HashSet::new();
+        let mut used_again = 0;
+        for round in 0..40 {
+            for i in 0..50 {
+                let n = round * 50 + i + 1;
+                let p: Value = make.call(n).unwrap();
+                let all: Table = rt.lua.named_registry_value("rs_params_data").unwrap();
+                let at = params_proxy_table(&all, &p).unwrap().to_pointer() as usize;
+                used_again += usize::from(!places.insert(at));
+                for _ in 0..2 {
+                    let (filter, group) = params_of_library(&rt.lua, &p).unwrap();
+                    assert_eq!(filter.max_parts, if n % 3 == 0 { usize::MAX } else { n }, "params {n}");
+                    assert_eq!(group, (n % 2 == 0).then(|| format!("G{n}")), "params {n}");
+                }
+            }
+            rt.lua.gc_collect().unwrap();
+            rt.lua.gc_collect().unwrap();
+        }
+        assert!(used_again > 500, "only {used_again} addresses were used again");
         rt.leave();
     }
 

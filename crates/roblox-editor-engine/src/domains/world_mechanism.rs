@@ -63,6 +63,11 @@ pub(super) struct Mechanisms {
     pub delegated: FxHashMap<Ref, DelegatedMechanism>,
 }
 
+/// Steps that finding single owners may take between two changes of the graph,
+/// besides one for each mechanical joint, before all mechanisms are built: a
+/// jointed character or car is found within it, a large ship is not.
+const OWNER_WALK: usize = 256;
+
 struct Node {
     parent: usize,
     size: usize,
@@ -97,11 +102,75 @@ impl Graph {
         }
     }
 
+    /// The primitive that stands for `part`'s ownership unit. While the
+    /// mechanisms are not known, only the one of `part` is worked out: a
+    /// script that builds jointed models and gives each an owner changes the
+    /// graph before every call. All such walks between two changes share
+    /// `OWNER_WALK` and a step for each joint there is; the one that would
+    /// take more stops, and all mechanisms are built and kept.
     pub fn ownership_root(&self, d: &Document, part: Ref) -> Ref {
         let rigid = self.root(d, part);
+        if self.mechanical.is_empty() {
+            return rigid;
+        }
+        if self.mechanisms.get().is_none() {
+            let left = (OWNER_WALK + self.mechanical.len()).saturating_sub(self.owner_walk.get());
+            if let Some((joints, steps)) = self.mechanism_joints(d, rigid, left) {
+                self.owner_walk.set(self.owner_walk.get() + steps);
+                return self
+                    .spanning_tree(d, &joints)
+                    .into_iter()
+                    .find_map(|(root, key)| (root == rigid).then_some(key))
+                    .unwrap_or(rigid);
+            }
+        }
         self.mechanisms(d)
             .and_then(|m| m.roots.get(&rigid).copied())
             .unwrap_or(rigid)
+    }
+
+    /// Every mechanical joint that `rigid` reaches through free assemblies, and
+    /// the steps taken: one for the question, each part and each joint on a
+    /// part. None: it takes more than `limit`.
+    fn mechanism_joints(&self, d: &Document, rigid: Ref, limit: usize) -> Option<(Vec<Ref>, usize)> {
+        let mut joints = Vec::new();
+        let mut steps = 1;
+        if self.grounded(d, rigid) {
+            return (steps <= limit).then_some((joints, steps));
+        }
+        let mut read = rustc_hash::FxHashSet::default();
+        let mut reached = rustc_hash::FxHashSet::from_iter([rigid]);
+        let mut open = vec![rigid];
+        while let Some(root) = open.pop() {
+            let parts = self.group.get(&root).map_or(std::slice::from_ref(&root), |&gi| self.groups[gi].as_slice());
+            steps += parts.len();
+            if steps > limit {
+                return None;
+            }
+            for part in parts {
+                let Some(on_part) = self.joints.get(part) else { continue };
+                steps += on_part.len();
+                if steps > limit {
+                    return None;
+                }
+                for &j in on_part {
+                    let Some(&(_, a, b)) = self.mechanical.get(&j) else { continue };
+                    if !read.insert(j) {
+                        continue;
+                    }
+                    joints.push(j);
+                    for end in [a, b] {
+                        if !self.grounded(d, end) {
+                            let next = self.root(d, end);
+                            if reached.insert(next) {
+                                open.push(next);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Some((joints, steps))
     }
 
     pub(super) fn mechanisms(&self, d: &Document) -> Option<&Arc<Mechanisms>> {
@@ -172,14 +241,17 @@ impl Graph {
         Some(DelegatedMechanism { bodies, joints })
     }
 
-    fn build_mechanisms(&self, d: &Document) -> Mechanisms {
+    /// Each free assembly root that `joints` connect, and the primitive that
+    /// stands for its ownership unit. `joints` holds whole mechanisms.
+    fn spanning_tree<'a>(&self, d: &Document, joints: impl IntoIterator<Item = &'a Ref>) -> Vec<(Ref, Ref)> {
         // Studio replaces the weakest edge on a cycle. Equivalently
         // take the strongest first. Ground (0) and rigid edges (2..7)
         // precede mechanical edges, free-ground edges (32) come last.
         // Studio breaks equal-type ties using endpoint maxima.
         let claim = |p| part_root_key(d, p, &self.part_stamp);
-        let mut edges = Vec::with_capacity(self.mechanical.len());
-        for (&j, &(kind, a, b)) in &self.mechanical {
+        let mut edges = Vec::new();
+        for &j in joints {
+            let (kind, a, b) = self.mechanical[&j];
             let (x, y) = (claim(a), claim(b));
             let strength = (
                 std::cmp::Reverse(kind),
@@ -237,10 +309,18 @@ impl Graph {
                 (None, None) => {}
             }
         }
+        indices
+            .into_iter()
+            .map(|(rigid, i)| {
+                let x = find(&mut nodes, i);
+                (rigid, nodes[x].entry.unwrap_or(nodes[x].strongest))
+            })
+            .collect()
+    }
+
+    fn build_mechanisms(&self, d: &Document) -> Mechanisms {
         let mut result = Mechanisms::default();
-        for (rigid, i) in indices {
-            let x = find(&mut nodes, i);
-            let key = nodes[x].entry.unwrap_or(nodes[x].strongest);
+        for (rigid, key) in self.spanning_tree(d, self.mechanical.keys()) {
             result.roots.insert(rigid, key);
             result.groups.entry(key).or_default().push(rigid);
         }
@@ -417,6 +497,193 @@ mod tests {
         assert_eq!(ownership_check(&d, c), Ok(a));
         d.set_prop_live(rope, ustr("Attachment1"), Variant::Ref(Ref::none()));
         assert_eq!(ownership_check(&d, c), Ok(c));
+    }
+
+    /// The owner found from a part's own joints is the one the spanning tree of
+    /// all joints gives, for every part after each of many edits.
+    #[test]
+    fn network_ownership_of_one_mechanism_matches_all_joints() {
+        const PARTS: usize = 60;
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let away = d.find_child(d.dom.root_ref(), "ReplicatedStorage").unwrap();
+        let mut seed = 7u32;
+        let mut next = |n: usize| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 16) as usize % n
+        };
+        let parts: Vec<Ref> = (0..PARTS).map(|i| part(&mut d, (i % 5) as i32, i % 13 == 0)).collect();
+        let constraints = [
+            "HingeConstraint", "RopeConstraint", "SpringConstraint", "PlaneConstraint", "AlignPosition",
+            "BallSocketConstraint", "RigidConstraint",
+        ];
+        let direct = ["Weld", "Motor6D", "WeldConstraint", "Rotate"];
+        let mut joints: Vec<(Ref, bool)> = Vec::new();
+        let (mut moved, mut errors) = (0, 0);
+        for step in 0..900 {
+            let (a, b) = (parts[next(PARTS)], parts[next(PARTS)]);
+            match next(if step < 60 { 2 } else { 9 }) {
+                0 if a != b => {
+                    let class = constraints[next(constraints.len())];
+                    joints.push((link(&mut d, a, b, class), false));
+                }
+                1 if a != b => {
+                    let class = direct[next(direct.len())];
+                    let j = I::new(class).with_property("Part0", a).with_property("Part1", b);
+                    joints.push((d.dom.insert(ws, j), true));
+                    d.mark_tree(joints[joints.len() - 1].0);
+                }
+                2 | 3 if !joints.is_empty() => {
+                    let (j, _) = joints.swap_remove(next(joints.len()));
+                    d.mark_tree(j);
+                    d.dom.destroy(j);
+                }
+                4 | 5 if !joints.is_empty() => {
+                    let on = next(2) == 0;
+                    d.set_prop_live(joints[next(joints.len())].0, ustr("Enabled"), Variant::Bool(on));
+                }
+                6 if !joints.is_empty() => {
+                    if let (j, true) = joints[next(joints.len())] {
+                        d.set_prop_live(j, ustr("Part0"), Variant::Ref(a));
+                    }
+                }
+                7 => {
+                    let on = next(4) == 0;
+                    d.set_prop_live(a, ustr("Anchored"), Variant::Bool(on));
+                }
+                8 => {
+                    let to = if in_workspace(&d, a) && next(3) == 0 { away } else { ws };
+                    d.dom.transfer_within(a, to);
+                    d.mark_tree(a);
+                }
+                _ => {}
+            }
+            with_graph(&d, |g| {
+                let all: FxHashMap<Ref, Ref> = g.spanning_tree(&d, g.mechanical.keys()).into_iter().collect();
+                for &p in &parts {
+                    let rigid = g.root(&d, p);
+                    let own = g.spanning_tree(&d, &g.mechanism_joints(&d, rigid, usize::MAX).unwrap().0);
+                    let own = own.iter().find(|(root, _)| *root == rigid).map(|(_, key)| *key);
+                    let of_all = all.get(&rigid).copied();
+                    assert_eq!(own.unwrap_or(rigid), of_all.unwrap_or(rigid), "step {step}");
+                    assert_eq!(g.ownership_root(&d, p), of_all.unwrap_or(rigid), "step {step}");
+                    moved += usize::from(of_all.is_some_and(|key| key != rigid));
+                }
+            });
+            for &p in &parts {
+                errors += usize::from(ownership_check(&d, p).is_err());
+            }
+        }
+        assert!(moved > 1000 && errors > 1000, "{moved} owned through another assembly, {errors} refused");
+    }
+
+    /// One owner asked for after an edit builds nothing for the others; asking on
+    /// builds them all once instead of walking every time.
+    #[test]
+    fn network_ownership_builds_all_mechanisms_only_when_many_ask() {
+        let mut d = Document::new_place();
+        let parts: Vec<Ref> = (0..600).map(|i| part(&mut d, i, false)).collect();
+        let links: Vec<Ref> = parts.chunks(2).map(|p| link(&mut d, p[0], p[1], "HingeConstraint")).collect();
+        for on in [false, true] {
+            d.set_prop_live(links[3], ustr("Enabled"), Variant::Bool(on));
+            with_graph(&d, |g| {
+                assert_eq!(g.ownership_root(&d, parts[0]), parts[1]);
+                assert!(g.mechanisms.get().is_none(), "all built for one owner");
+                for &p in &parts {
+                    g.ownership_root(&d, p);
+                }
+                assert!(g.mechanisms.get().is_some(), "walked on for every owner");
+            });
+        }
+    }
+
+    /// Finding one owner after another takes a bounded amount of work, not a
+    /// number of questions: a large assembly is not walked at each of them.
+    #[test]
+    fn network_ownership_of_a_large_assembly_builds_all_mechanisms_at_once() {
+        for ship_parts in [3000, 100] {
+            let mut d = Document::new_place();
+            let ws = d.workspace().unwrap();
+            let ship: Vec<Ref> = (0..ship_parts).map(|_| part(&mut d, 0, false)).collect();
+            for pair in ship.windows(2) {
+                d.dom.insert(ws, I::new("Weld").with_property("Part0", pair[0]).with_property("Part1", pair[1]));
+            }
+            let door = part(&mut d, 0, false);
+            link(&mut d, ship[7], door, "HingeConstraint");
+            for _ in 0..500 {
+                let (a, b) = (part(&mut d, 0, false), part(&mut d, 0, false));
+                link(&mut d, a, b, "HingeConstraint");
+            }
+            d.mark_tree(ws);
+            with_graph(&d, |g| {
+                let mut asked = 0;
+                while g.mechanisms.get().is_none() {
+                    g.ownership_root(&d, door);
+                    asked += 1;
+                    assert!(g.owner_walk.get() <= OWNER_WALK + g.mechanical.len());
+                }
+                assert!(asked <= if ship_parts == 3000 { 1 } else { 3 }, "{asked} questions about {ship_parts} parts");
+                assert_eq!(g.ownership_root(&d, door), g.build_mechanisms(&d).roots[&g.root(&d, door)]);
+            });
+        }
+    }
+
+    /// Ownership calls between joint changes of one script turn see each change.
+    #[test]
+    fn network_ownership_calls_follow_joint_changes_in_one_turn() {
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(Document::new_place(), RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.lua.load(r#"
+            local anchored = "Network Ownership API cannot be called on Anchored parts or parts welded to Anchored parts."
+            local outside = "Can only call Network Ownership API on a part that is descendent of Workspace"
+            local function part()
+                local p = Instance.new("Part")
+                p.Parent = workspace
+                return p
+            end
+            local function hinge(a, b)
+                local h = Instance.new("HingeConstraint")
+                h.Attachment0, h.Attachment1 = Instance.new("Attachment", a), Instance.new("Attachment", b)
+                h.Parent = a
+                return h
+            end
+            local function refused(p, why)
+                local can, said = p:CanSetNetworkOwnership()
+                assert(can == false and said == why, tostring(said))
+                local ok, err = pcall(p.SetNetworkOwner, p, nil)
+                assert(not ok and tostring(err):find(why, 1, true), tostring(err))
+                ok, err = pcall(p.GetNetworkOwner, p)
+                assert(not ok and tostring(err):find(why, 1, true), tostring(err))
+            end
+            for i = 1, 20 do
+                local a, b, c = part(), part(), part()
+                a:SetNetworkOwner(nil)
+                assert(a:GetNetworkOwnershipAuto() == false and b:GetNetworkOwnershipAuto() == true, "one alone")
+                a:SetNetworkOwnershipAuto()
+                local ab, bc = hinge(a, b), hinge(b, c)
+                assert(a:CanSetNetworkOwnership() == true)
+                c:SetNetworkOwner(nil)
+                assert(a:GetNetworkOwnershipAuto() == false and b:GetNetworkOwnershipAuto() == false, "three hinged")
+                a:SetNetworkOwnershipAuto()
+                assert(c:GetNetworkOwnershipAuto() == true, "auto again")
+                bc.Enabled = false
+                b:SetNetworkOwner(nil)
+                assert(a:GetNetworkOwnershipAuto() == false and c:GetNetworkOwnershipAuto() == true, "split")
+                b:SetNetworkOwnershipAuto()
+                local w = Instance.new("WeldConstraint")
+                w.Part0, w.Part1, w.Parent = c, b, b
+                c.Anchored = true
+                refused(b, anchored)
+                assert(a:CanSetNetworkOwnership() == true, "hinged to the anchored")
+                w:Destroy()
+                assert(b:CanSetNetworkOwnership() == true, "let go")
+                ab:Destroy()
+                a.Parent = game.ReplicatedStorage
+                refused(a, outside)
+            end
+        "#).exec().unwrap();
+        rt.leave();
     }
 
     #[test]
