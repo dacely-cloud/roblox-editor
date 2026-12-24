@@ -47,6 +47,9 @@ assert.ok(layouts.every(layout => ['together', 'apart'].includes(layout)), 'PREV
 // "frame" takes away worker canvases, so the player has to run in its page.
 const inFrame = process.env.PREVIEW_THREAD === 'frame';
 const kind = process.env.PREVIEW_ASSETS;
+// This place is drawn twice, the second time by a browser that links WebGL2 programs slowly.
+const links = String(fixture).endsWith('links.rbxlx') ? await import('./links.mjs') : undefined;
+let slow = false;
 const playback = ['sound', 'animation'].includes(kind);
 const discover = kind === 'discover' || kind === 'crowded' || playback;
 const hearing = kind === 'hearing';
@@ -128,6 +131,7 @@ async function verify(browser, host, origin, layout, size) {
     // The game's own requests come from here. It waits until they are being watched.
     within('Network.enable');
     within('Target.setAutoAttach', watchWorkers);
+    if (slow) within('Runtime.evaluate', {expression: links.slowLinks});
     // Nothing outside the player can reach its canvas, so note it for the GPU loss check.
     if (loseContext) within('Runtime.evaluate', {expression: `{
       const getContext = OffscreenCanvas.prototype.getContext;
@@ -149,6 +153,10 @@ async function verify(browser, host, origin, layout, size) {
   await call('Network.enable');
   await call('Runtime.enable');
   await call('Target.setAutoAttach', watchWorkers);
+  if (slow && inFrame) {
+    await call('Page.enable');
+    await call('Page.addScriptToEvaluateOnNewDocument', {source: links.slowLinks});
+  }
   if (inFrame) {
     await call('Page.enable');
     await call('Page.addScriptToEvaluateOnNewDocument', {
@@ -346,6 +354,18 @@ async function verify(browser, host, origin, layout, size) {
     return;
   }
   await command('load', 'loaded');
+  if (links) {
+    const compare = (one, two) => evaluate(`(async () => {
+      const [a, b] = await Promise.all(['${one}', '${two}'].map(async png => {
+        const image = await createImageBitmap(new Blob([Uint8Array.from(atob(png), c => c.charCodeAt(0))], {type: 'image/png'}));
+        const context = new OffscreenCanvas(image.width, image.height).getContext('2d');
+        context.drawImage(image, 0, 0);
+        return new Uint32Array(context.getImageData(0, 0, image.width, image.height).data.buffer);
+      }));
+      return a.reduce((count, pixel, i) => count + (pixel !== b[i]), 0);
+    })()`);
+    return links.checkLinks({expect, evaluate, beside: beside(player), screenshot, compare});
+  }
   // Read the actual render target, including the single-sample GL fallback.
   // (The place is loaded before its first frame is drawn: a frame that would
   // only wait for pictures is not drawn at all.)
@@ -602,11 +622,13 @@ async function verify(browser, host, origin, layout, size) {
           controls = await renderedControls(800);
         }
       }
-      if (occlusion) {
-        assert.deepEqual(controls, {left: true, right: true, pillar: visible, overlay: !visible});
-        continue;
+      const expected = occlusion ? {left: true, right: true, pillar: visible, overlay: !visible}
+        : {label: true, chat: visible, health: visible, tool: visible};
+      // A software renderer can show the key's effect many seconds later.
+      for (const deadline = Date.now() + 45000; !isDeepStrictEqual(controls, expected) && Date.now() < deadline;) {
+        controls = await renderedControls(300);
       }
-      assert.deepEqual(controls, {label: true, chat: visible, health: visible, tool: visible});
+      assert.deepEqual(controls, expected);
     }
     if (!occlusion) {
       // Ctrl+Shift+F7 (Performance Stats) draws the FPS pill in the top bar,
@@ -801,4 +823,9 @@ async function checkLayout(layout, size) {
 for (const layout of layouts) {
   console.log(layout === 'apart' ? 'Scripts in a worker of their own:' : 'Scripts and drawing together:');
   for (const size of sizes) await checkLayout(layout, size);
+  if (links) {
+    slow = true;
+    await checkLayout(layout, sizes[0]);
+    slow = false;
+  }
 }

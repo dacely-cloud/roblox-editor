@@ -578,3 +578,48 @@ adapters and recovery from target allocation failure use a single-sample
 edge filter before drawing the HUD. WebGL2 lacks the compute and multisampled
 texture support for some of the WebGPU passes. The browser check reads the
 canvas after drawing and verifies the quality and anti-aliasing values.
+
+### Shaders compile beside the loading screen
+
+A browser compiles a pipeline in its graphics process. Asked for the usual way, it stops
+that process, and with it the page, the loading screen and the game. The player therefore
+asks ahead (`crates/roblox-editor-render/src/ahead.rs`, `pipelinesAhead` in
+`web/preview/worker.js`): WebGPU through `createRenderPipelineAsync`; WebGL2 by not asking
+for the result of a link until `KHR_parallel_shader_compile` says that it is there. A browser
+without that extension makes its pipelines as before: Firefox has none
+([compatibility data](https://github.com/mdn/browser-compat-data/blob/main/api/KHR_parallel_shader_compile.json);
+Chrome since 76, Safari since 14.1), nor has Chrome when it draws with SwiftShader.
+
+- `Renderer::prepare` asks for what every picture needs at the chosen quality as soon as
+  the player starts, and for the world interfaces and effects that the loaded place contains
+  (`world_gui::Kinds`). Nothing of the world is drawn until the first group is ready.
+  Everything else of a frame goes on meanwhile: the assets load and the scripts run.
+- What first appears later in the game is asked for then and is missing from the pictures
+  until it is ready. Such a picture does not end the loading screen.
+- A newly chosen graphics quality takes over once its first group is ready. What else it
+  draws with is waited for, as before, and so are passes whose result is kept for later
+  pictures.
+
+Indirect draws, render bundles and `WEBGL_draw_instanced_base_vertex_base_instance` are not
+covered: the player uses none of them, and whoever adds one has to teach `pipelinesAhead` to
+hold it back.
+
+Chrome's software WebGL has no such extension, so `links.mjs` gives it one that answers "not
+yet" for a while and compares the picture with the ordinary way, pixel for pixel:
+
+```sh
+PREVIEW_SIMULATION=apart node checks/nexa-preview/check.mjs checks/nexa-preview/links.rbxlx
+```
+
+The native player compiles everything on worker threads at the start.
+
+### Android draws with WebGL2
+
+Chrome on Android gets WebGL2 even where it has WebGPU (`web_options` in
+`crates/roblox-editor-web/src/main.rs`). The recorded reason: compiling the 30 and more
+pipelines through Dawn and Vulkan for the first time stalled Adreno and Mali phones for 30
+to 40 seconds and set off Chrome's GPU watchdog, while WebGL2 loaded in about 5 seconds.
+No measurement, phone model or browser version was recorded with it, and the pipelines are
+compiled beside the picture since. To test it on a phone, compare the page as it is with the
+same page with `?webgpu=1`, both after clearing the browser's data: time until the game
+shows, longest stall, and whether the device is lost.

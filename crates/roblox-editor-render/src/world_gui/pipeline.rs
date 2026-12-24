@@ -172,55 +172,6 @@ impl WorldGuiPass {
             bind_group_layouts: &[Some(&depth_bgl), Some(&tex_bgl)],
             immediate_size: 0,
         });
-        let attrs = wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32, 2 => Float32x2, 3 => Unorm8x4, 4 => Float32x3, 5 => Float32, 6 => Float32x3, 7 => Float32x2];
-        let strip_attrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32, 2 => Float32x3, 3 => Unorm8x4, 4 => Float32x2, 5 => Float32x4, 6 => Float32x3, 7 => Uint32x2, 8 => Float32x4, 9 => Float32];
-        let particle_attrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32, 2 => Float32x3, 3 => Float32, 4 => Float32x3, 5 => Float32, 6 => Float32x2, 7 => Float32x2, 8 => Float32x2, 9 => Unorm8x4, 11 => Float32x4, 12 => Float32x3, 13 => Uint32x2];
-        let surface_attrs = wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Unorm8x4, 3 => Uint32];
-        let gui_into = |label: &str, vs_entry: &str, stride: usize, attributes: &[wgpu::VertexAttribute]| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(&layout),
-                vertex: wgpu::VertexState {
-                    module: &module,
-                    entry_point: Some(vs_entry),
-                    compilation_options: Default::default(),
-                    buffers: &[Some(wgpu::VertexBufferLayout {
-                        array_stride: stride as u64,
-                        step_mode: wgpu::VertexStepMode::Vertex,
-                        attributes,
-                    })],
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &module,
-                    entry_point: Some("fs"),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: target,
-                        // egui's premultiplied blending.
-                        blend: Some(wgpu::BlendState {
-                            color: wgpu::BlendComponent {
-                                src_factor: wgpu::BlendFactor::One,
-                                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                                operation: wgpu::BlendOperation::Add,
-                            },
-                            alpha: wgpu::BlendComponent {
-                                src_factor: wgpu::BlendFactor::OneMinusDstAlpha,
-                                dst_factor: wgpu::BlendFactor::One,
-                                operation: wgpu::BlendOperation::Add,
-                            },
-                        }),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                multiview_mask: None,
-                cache: crate::pipeline_cache::current(),
-            })
-        };
-        let pipeline = gui_into("world gui", "vs", std::mem::size_of::<GuiVertex>(), &attrs);
-        let surface_pipeline = gui_into("world gui surfaces", "vs_surface", std::mem::size_of::<SurfaceVertex>(), &surface_attrs);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("world gui"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -268,7 +219,7 @@ impl WorldGuiPass {
             bind_group_layouts: &[Some(&mip_bgl)],
             immediate_size: 0,
         });
-        let mip_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let mip_pipeline = crate::ahead::make(|| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("world gui mips"),
             layout: Some(&mip_layout),
             vertex: wgpu::VertexState {
@@ -292,80 +243,15 @@ impl WorldGuiPass {
             multisample: wgpu::MultisampleState::default(),
             multiview_mask: None,
             cache: crate::pipeline_cache::current(),
-        });
-        // Effects share the scene's read-only depth attachment, sample count
-        // and color target. World GUIs still draw into the resolved scene.
-        let fx_with = |label: &str, format: wgpu::TextureFormat, vs_entry: &str, fs_entry: &str, layout: &wgpu::PipelineLayout, buffers: &[Option<wgpu::VertexBufferLayout<'_>>]| {
-            let scene = fs_entry != "fs_fx_gui";
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(layout),
-                vertex: wgpu::VertexState {
-                    module: &module,
-                    entry_point: Some(vs_entry),
-                    compilation_options: Default::default(),
-                    buffers,
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &module,
-                    entry_point: Some(fs_entry),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format,
-                        blend: Some(wgpu::BlendState {
-                            color: wgpu::BlendComponent {
-                                src_factor: wgpu::BlendFactor::One,
-                                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                                operation: wgpu::BlendOperation::Add,
-                            },
-                            alpha: wgpu::BlendComponent {
-                                src_factor: wgpu::BlendFactor::Zero,
-                                dst_factor: wgpu::BlendFactor::One,
-                                operation: wgpu::BlendOperation::Add,
-                            },
-                        }),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: scene.then_some(wgpu::DepthStencilState {
-                    format: wgpu::TextureFormat::Depth32Float,
-                    depth_write_enabled: Some(false),
-                    depth_compare: Some(wgpu::CompareFunction::Always),
-                    stencil: Default::default(),
-                    bias: Default::default(),
-                }),
-                multisample: wgpu::MultisampleState { count: if scene { samples } else { 1 }, ..Default::default() },
-                multiview_mask: None,
-                cache: crate::pipeline_cache::current(),
-            })
-        };
-        let fx_into = |label: &str, format: wgpu::TextureFormat, vs_entry: &str, fs_entry: &str, stride: usize, step: wgpu::VertexStepMode, attributes: &[wgpu::VertexAttribute]| {
-            fx_with(label, format, vs_entry, fs_entry, &layout, &[Some(wgpu::VertexBufferLayout { array_stride: stride as u64, step_mode: step, attributes })])
-        };
-        let fx_pipeline = fx_into("world gui effects", FX_BUF_FORMAT, "vs", "fs_fx_gui", std::mem::size_of::<GuiVertex>(), wgpu::VertexStepMode::Vertex, &attrs);
-        let strip_pipeline = fx_into("effects strips", FX_BUF_FORMAT, "vs_strip", "fs_fx_strip", std::mem::size_of::<FxVertex>(), wgpu::VertexStepMode::Vertex, &strip_attrs);
-        let particle_pipeline = fx_into("effects particles", FX_BUF_FORMAT, "vs_particle", "fs_fx_particle", std::mem::size_of::<FxParticle>(), wgpu::VertexStepMode::Instance, &particle_attrs);
-        let sparkles_pipeline = fx_into("effects sparkles", FX_BUF_FORMAT, "vs_sparkles", "fs_fx_sparkles", std::mem::size_of::<FxParticle>(), wgpu::VertexStepMode::Instance, &particle_attrs);
-        let curve_add_pipeline = fx_into("effects curve add", FX_BUF_FORMAT, "vs_sparkles", "fs_fx_curve_add", std::mem::size_of::<FxParticle>(), wgpu::VertexStepMode::Instance, &particle_attrs);
-        let curve_crazy_pipeline = fx_into("effects curve crazy", FX_BUF_FORMAT, "vs_sparkles", "fs_fx_curve_crazy", std::mem::size_of::<FxParticle>(), wgpu::VertexStepMode::Instance, &particle_attrs);
-        let curve_modulate_pipeline = fx_into("effects curve modulate", FX_BUF_FORMAT, "vs_particle", "fs_fx_curve_modulate", std::mem::size_of::<FxParticle>(), wgpu::VertexStepMode::Instance, &particle_attrs);
+        }));
         let layered_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("world gui layered particles"),
             bind_group_layouts: &[Some(&depth_bgl), Some(&tex_bgl), Some(&tex_bgl), Some(&tex_bgl)],
             immediate_size: 0,
         });
-        let layered_attrs = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4, 4 => Float32x2, 5 => Unorm8x4, 6 => Float32x4, 7 => Float32x3, 8 => Uint32x2];
-        let layer_attrs = wgpu::vertex_attr_array![9 => Float32x4, 10 => Float32x4, 11 => Float32x4, 12 => Float32x4];
-        let per_particle = |stride: usize, attributes| Some(wgpu::VertexBufferLayout { array_stride: stride as u64, step_mode: wgpu::VertexStepMode::Instance, attributes });
-        let layered_pipeline = fx_with("effects layered particles", FX_BUF_FORMAT, "vs_layered", "fs_fx_layered", &layered_layout, &[
-            per_particle(std::mem::size_of::<FxParticle>(), &layered_attrs),
-            per_particle(std::mem::size_of::<FxLayer>(), &layer_attrs),
-        ]);
-        let surface_pipelines = [
-            surface_pipeline,
-            fx_into("world gui surfaces effects", FX_BUF_FORMAT, "vs_surface", "fs_fx_gui", std::mem::size_of::<SurfaceVertex>(), wgpu::VertexStepMode::Vertex, &surface_attrs),
-        ];
+        let pipes = Pipes { device: device.clone(), module, layout, layered_layout, target, samples, made: Default::default() };
+        #[cfg(not(target_arch = "wasm32"))]
+        pipes.request_all();
         let no_lights = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("effects no lights"),
             size: if storage_buffers {
@@ -409,15 +295,7 @@ impl WorldGuiPass {
         };
         WorldGuiPass {
             white,
-            fx_pipeline,
-            strip_pipeline,
-            particle_pipeline,
-            sparkles_pipeline,
-            layered_pipeline,
-            curve_add_pipeline,
-            curve_crazy_pipeline,
-            curve_modulate_pipeline,
-            surface_pipelines,
+            pipes,
             surface: SurfaceStore { slot_cap: (!storage_buffers).then_some(UNIFORM_MAX_PLACES), ..Default::default() },
             places: device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("world gui surface places"),
@@ -473,7 +351,6 @@ impl WorldGuiPass {
             gui_lighting: Default::default(),
             tone_buf,
             staging: wgpu::util::StagingBelt::new(device.clone(), 64 << 10),
-            pipeline,
             depth_bgl,
             depth_sampler: gl.then(|| device.create_sampler(&wgpu::SamplerDescriptor {
                 label: Some("world depth nearest"),
@@ -493,5 +370,10 @@ impl WorldGuiPass {
             sampler_mip_wrap,
             frame: 0,
         }
+    }
+
+    /// Has what `kinds` are drawn with made before the first of them shows.
+    pub fn request(&self, kinds: Kinds) {
+        self.pipes.request(kinds);
     }
 }

@@ -3366,6 +3366,9 @@ impl Game {
     }
 
     pub fn quality_profile(&self) -> Option<roblox_editor_render::quality::Profile> {
+        if self.held_quality.is_some() {
+            return self.held_quality;
+        }
         // A level the run or the preview host chose (`--quality`,
         // graphics_quality.rs) wins over the player's own setting.
         let chosen = roblox_editor_core::graphics_quality::get().map(roblox_editor_render::quality::Profile::at);
@@ -3593,7 +3596,7 @@ impl Game {
         // update, but no color target until its warm-up window. A video needs
         // none between two of its frames.
         let only_waits = (self.only_waits || self.film.is_some_and(|pass| !pass.draw)) && probe.as_ref().is_none_or(|p| p.tasks.is_empty() && !p.swap);
-        if !rasterize || self.between_frames || only_waits {
+        if !rasterize || self.between_frames || only_waits || self.viewport_waits {
             roblox_editor_engine::gui::share().blur_detail = quality.map(|p| p.detail() as u8);
             if let Some(r) = self.renderer.as_mut() {
                 r.pass_frame();

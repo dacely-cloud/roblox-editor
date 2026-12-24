@@ -1,0 +1,48 @@
+<roblox version="4">
+  <Item class="Workspace" referent="world"><Properties/>
+    <Item class="Part" referent="floor"><Properties><bool name="Anchored">true</bool><Vector3 name="size"><X>200</X><Y>1</Y><Z>60</Z></Vector3><Color3uint8 name="Color3uint8">4288256409</Color3uint8><CoordinateFrame name="CFrame"><X>0</X><Y>0</Y><Z>0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame></Properties></Item>
+  </Item>
+  <Item class="Players" referent="players"><Properties><bool name="CharacterAutoLoads">false</bool></Properties></Item>
+  <Item class="StarterPlayer" referent="starter"><Properties/>
+    <Item class="StarterPlayerScripts" referent="scripts"><Properties/>
+      <Item class="LocalScript" referent="scene"><Properties><string name="Name">Scene</string><ProtectedString name="Source">-- Everything that is drawn with a pipeline of its own and stands still.
+local V, C = Vector3.new, Color3.fromRGB
+local function part(name, size, at, color, material, transparency)
+	local p = Instance.new("Part")
+	p.Name, p.Size, p.Position, p.Anchored = name, size, at, true
+	p.Color, p.Material, p.Transparency = color, material or Enum.Material.Plastic, transparency or 0
+	p.Parent = workspace
+	return p
+end
+local function label(gui, text, color)
+	local l = Instance.new("TextLabel")
+	l.Size, l.Text, l.TextScaled, l.BackgroundColor3, l.Parent = UDim2.fromScale(1, 1), text, true, color, gui
+end
+part("Red", V(8, 8, 1), V(-22, 5, -26), C(255, 0, 0), Enum.Material.Neon)
+part("Glass", V(5, 6, 1), V(-13, 4, -22), C(0, 200, 0), Enum.Material.Glass, 0.5)
+part("GlassBehind", V(5, 6, 1), V(-11, 5, -26), C(0, 200, 0), Enum.Material.Glass, 0.5)
+part("SeeThrough", V(4, 6, 1), V(-6, 4, -22), C(255, 120, 0), nil, 0.5)
+local board = part("Board", V(5, 5, 1), V(1, 4, -22), C(255, 255, 255))
+local sign = Instance.new("SurfaceGui") sign.Face = Enum.NormalId.Back sign.Parent = board
+-- (Shapes, no text: letters this small come out a little differently from one start to the next, in any way of drawing.)
+for i = 0, 3 do
+	local f = Instance.new("Frame")
+	f.Size, f.Position, f.BackgroundColor3, f.BorderSizePixel, f.Parent = UDim2.fromScale(0.5, 0.5), UDim2.fromScale(i % 2 / 2, i // 2 / 2), C(255, 60 * i, 0), 0, sign
+	Instance.new("UICorner").Parent = f
+end
+local bill = Instance.new("BillboardGui") bill.Size = UDim2.fromScale(6, 2) bill.StudsOffset = V(0, 5, 0) bill.Parent = board label(bill, "BILL", C(200, 60, 200))
+local lit = part("Lit", V(3, 5, 3), V(8, 4, -22), C(200, 200, 200))
+local h = Instance.new("Highlight") h.FillColor = C(0, 0, 255) h.Parent = lit
+local marked = part("Marked", V(4, 5, 1), V(14, 4, -22), C(200, 200, 200))
+local d = Instance.new("Decal") d.Face = Enum.NormalId.Back d.Texture = "rbxasset://textures/face.png" d.Parent = marked
+local a, b = Instance.new("Attachment"), Instance.new("Attachment")
+a.Position, b.Position, a.Parent, b.Parent = V(-3, 6, 0), V(3, 6, 0), marked, marked
+local beam = Instance.new("Beam") beam.Attachment0, beam.Attachment1, beam.Width0, beam.Width1, beam.TextureSpeed, beam.Parent = a, b, 1, 1, 0, marked
+workspace.Terrain:FillBlock(CFrame.new(0, -2, -50), V(80, 12, 24), Enum.Material.Rock)
+workspace.CurrentCamera.CameraType = Enum.CameraType.Scriptable
+workspace.CurrentCamera.CFrame = CFrame.new(0, 9, 12) * CFrame.Angles(-0.12, 0, 0)
+print("BUILT")
+</ProtectedString></Properties></Item>
+    </Item>
+  </Item>
+</roblox>

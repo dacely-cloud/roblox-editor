@@ -297,7 +297,7 @@ function crewWorkerScript(glue) {
 
 function playerWorkerScript(glue) {
   const simulation = simulationWorkerScript(glue);
-  return [glue, relayedAudio, gamepadStates, softwareAdapter, sharedSimulation, hardwareAdapter, compilePlayer, decodeWorkers, simulationBridge, installDepthFilters, playerWorker,
+  return [glue, relayedAudio, gamepadStates, softwareAdapter, sharedSimulation, hardwareAdapter, compilePlayer, decodeWorkers, simulationBridge, installDepthFilters, pipelinesAhead, playerWorker,
     `playerWorker(${JSON.stringify(simulation)});`].join('\n') + named('preview-player');
 }
 
@@ -305,6 +305,7 @@ function playerWorkerScript(glue) {
 // shares its thread. Only for browsers that cannot draw from a worker.
 async function framePlayer(canvas, {bindings, wasm, simulation, decoder, decoders, desktop, touch, audio, crew, webgl, on}) {
   installDepthFilters();
+  pipelinesAhead();
   const {default: init, Preview, SimulationWorker} = await bindings();
   const module = await compilePlayer(wasm);
   await init({module_or_path: module});
