@@ -51,6 +51,7 @@ pub mod contact;
 pub mod dual;
 pub mod island;
 pub mod joints;
+pub mod lanes;
 pub mod linsys;
 pub mod mass;
 pub mod narrow;

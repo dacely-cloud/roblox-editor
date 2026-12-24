@@ -914,7 +914,7 @@ impl IkDragger {
             // Integrate position-lane deltas into active assemblies.
             let mut max_step = 0.0f32;
             for (local_i, &asm_id) in active_asms.iter().enumerate() {
-                let u = self.batch.u[local_i];
+                let u = self.batch.change(local_i);
                 let dx = Vec3::new(u[1], u[5], u[9]);
                 let dth = Vec3::new(u[3], u[7], u[11]);
                 if !dx.is_finite() || !dth.is_finite() {
