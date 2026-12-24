@@ -189,6 +189,39 @@ fn world_root_of(d: &Document, r: Ref) -> Option<Ref> {
     None
 }
 
+/// The motion of an assembly that physics simulates.
+struct LiveMotion {
+    /// Velocity of the centre of mass.
+    linear: Vec3,
+    angular: Vec3,
+    /// Centre of mass; None while the assembly does not turn.
+    com: Option<Vec3>,
+}
+
+/// How the assembly of `root` moves, once physics has stepped this document. A body physics has
+/// moved before and now says nothing about is at rest: the document only holds what a script
+/// last wrote, which a body that has slowed down, fallen or gone to sleep since then no longer
+/// has. A body physics has not heard of yet moves as the document says. None where no physics
+/// runs (Edit, a WorldModel, before the first step) and for an anchored root, which keeps what
+/// was written.
+fn live_motion(w: &World, root: Ref) -> Option<LiveMotion> {
+    let d = w.d();
+    let spin = roblox_editor_physics::physics::live::with_stats(d.id, |s| s.spin.get(&root).copied())?;
+    if anchored(d, root) || world_root_of(d, root) != d.workspace() {
+        return None;
+    }
+    let written = |keys: [&str; 2]| match w.moved.contains(&root) {
+        true => Vec3::ZERO,
+        false => keys.into_iter().find_map(|key| v3p(d, root, key)).unwrap_or(Vec3::ZERO),
+    };
+    let angular = spin.map_or_else(|| written(["AssemblyAngularVelocity", "RotVelocity"]), |x| x.0);
+    Some(LiveMotion {
+        linear: w.velocities.get(&root).copied().unwrap_or_else(|| written(["AssemblyLinearVelocity", "Velocity"])),
+        angular,
+        com: (angular != Vec3::ZERO).then(|| spin.map_or_else(|| assembly_mass(d, root).1, |x| x.1)),
+    })
+}
+
 /// WorldRoot that a joint/constraint belongs to: its enclosing WorldRoot, or
 /// `Workspace` when a JointInstance is parented inside `JointsService`.
 fn joint_world_root(d: &Document, r: Ref) -> Option<Ref> {
@@ -2469,7 +2502,7 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
                     w.velocity_requests.push((this, v + lin / m));
                 }
                 if ang != Vec3::ZERO && inertia.determinant().abs() > 1e-12 {
-                    roblox_editor_physics::physics::live::queue_spin(doc_id, this, inertia.inverse() * ang);
+                    roblox_editor_physics::physics::live::queue_spin(doc_id, this, inertia.inverse() * ang, true);
                 }
                 none()
             })()
@@ -2490,6 +2523,9 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
                 let d = w.d();
                 let in_world = world_root_of(d, this).is_some();
                 let root = if in_world { with_graph(d, |g| g.root(d, this)) } else { this };
+                if let Some(m) = live_motion(&w, root) {
+                    return one(vec3(lua, m.linear + m.com.map_or(Vec3::ZERO, |com| m.angular.cross(p - com)))?);
+                }
                 let v = w
                     .velocities
                     .get(&root)
@@ -2773,6 +2809,9 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
                 let d = w.d();
                 let in_world = world_root_of(d, r).is_some();
                 let root = if in_world { with_graph(d, |g| g.root(d, r)) } else { r };
+                if let Some(m) = live_motion(&w, root) {
+                    return Ok(Some(vec3(lua, m.linear)?));
+                }
                 // If physics updated `w.velocities` past the DOM snapshot, read that live velocity.
                 let dom_com = v3p(d, root, "AssemblyLinearVelocity");
                 let live_v = w.velocities.get(&root).copied();
@@ -2810,6 +2849,10 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
                 let d = w.d();
                 let in_world = world_root_of(d, r).is_some();
                 let root = if in_world { with_graph(d, |g| g.root(d, r)) } else { r };
+                if let Some(m) = live_motion(&w, root) {
+                    let pos = xf(d, r, "CFrame").map_or(Vec3::ZERO, |x| x.pos);
+                    return Ok(Some(vec3(lua, m.linear + m.com.map_or(Vec3::ZERO, |com| m.angular.cross(pos - com)))?));
+                }
                 let live_spin = roblox_editor_physics::physics::live::with_stats(d.id, |s| {
                     s.spin.get(&root).or_else(|| s.spin.get(&r)).copied()
                 })
@@ -2860,6 +2903,9 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
                 } else {
                     r
                 };
+                if let Some(m) = live_motion(&w, root) {
+                    return Ok(Some(vec3(lua, m.angular)?));
+                }
                 let s = roblox_editor_physics::physics::live::with_stats(d.id, |st| {
                     st.spin.get(&root).or_else(|| st.spin.get(&r)).map(|x| x.0)
                 })
@@ -2972,7 +3018,9 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
                     let d = w.d();
                     let in_world = world_root_of(d, r).is_some();
                     let root = if in_world { with_graph(d, |g| g.root(d, r)) } else { r };
-                    let spin = v3p(d, root, "AssemblyAngularVelocity")
+                    let spin = live_motion(&w, root)
+                        .map(|m| m.angular)
+                        .or_else(|| v3p(d, root, "AssemblyAngularVelocity"))
                         .or_else(|| v3p(d, root, "RotVelocity"))
                         .unwrap_or(Vec3::ZERO);
                     let offset = if in_world && spin != Vec3::ZERO {
@@ -2985,9 +3033,9 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
                     let root_pos = xf(d, root, "CFrame").map_or(Vec3::ZERO, |x| x.pos);
                     (root, at_root, spin, v_com, root_pos)
                 };
-                w.velocities.insert(root, v_com);
+                w.velocity_written(root, v_com);
                 if root != r {
-                    w.velocities.insert(r, v_com);
+                    w.velocity_written(r, v_com);
                 }
                 w.velocity_requests.push((root, v_com));
                 (root, at_root, spin, v_com, root_pos)
@@ -3021,10 +3069,11 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
                     let d = w.d();
                     let in_world = world_root_of(d, r).is_some();
                     let root = if in_world { with_graph(d, |g| g.root(d, r)) } else { r };
-                    let prev_root_v = v3p(d, root, "Velocity")
-                        .or_else(|| w.velocities.get(&root).copied())
-                        .unwrap_or(Vec3::ZERO);
-                    let prev_spin = v3p(d, root, "RotVelocity")
+                    let live = live_motion(&w, root);
+                    let prev_spin = live
+                        .as_ref()
+                        .map(|m| m.angular)
+                        .or_else(|| v3p(d, root, "RotVelocity"))
                         .or_else(|| v3p(d, root, "AssemblyAngularVelocity"))
                         .unwrap_or(Vec3::ZERO);
                     let offset = if in_world && (prev_spin != Vec3::ZERO || v.0 != Vec3::ZERO) {
@@ -3032,6 +3081,12 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
                     } else {
                         Vec3::ZERO
                     };
+                    let prev_root_v = live
+                        .as_ref()
+                        .map(|m| m.linear - prev_spin.cross(offset))
+                        .or_else(|| v3p(d, root, "Velocity"))
+                        .or_else(|| w.velocities.get(&root).copied())
+                        .unwrap_or(Vec3::ZERO);
                     let at_root = if key == "RotVelocity" {
                         prev_root_v
                     } else {
@@ -3039,13 +3094,17 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
                     };
                     let v_com = at_root + v.0.cross(offset);
                     let root_pos = xf(d, root, "CFrame").map_or(Vec3::ZERO, |x| x.pos);
+                    // The next step publishes the new spin; until then a read gets it from here.
+                    if live.is_some() {
+                        roblox_editor_physics::physics::live::overlay_spins(d.id, [(root, (v.0, root_pos + offset))]);
+                    }
                     (d.id, root, at_root, v_com, root_pos)
                 };
-                w.velocities.insert(root, v_com);
+                w.velocity_written(root, v_com);
                 w.velocity_requests.push((root, v_com));
                 (id, root, at_root, v_com, root_pos)
             };
-            roblox_editor_physics::physics::live::queue_spin_set(id, root, v.0);
+            roblox_editor_physics::physics::live::queue_spin(id, root, v.0, false);
             let dv_spin = Variant::Vector3(rbx_dom_weak::types::Vector3::new(v.0.x, v.0.y, v.0.z));
             let dv_com = Variant::Vector3(rbx_dom_weak::types::Vector3::new(v_com.x, v_com.y, v_com.z));
             // (the root's body and the written part's, as for a linear write)

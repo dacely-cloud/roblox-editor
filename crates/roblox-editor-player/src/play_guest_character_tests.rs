@@ -709,3 +709,77 @@ fn a_guest_lands_with_the_speed_of_its_fall() {
         }
     });
 }
+
+/// A body has the velocity a script gave it at once, before physics has heard of it; another
+/// process reads it from the first frame it sees the body, and what the body does later.
+#[test]
+fn a_new_bodys_velocity_reads_at_once_on_both_sides() {
+    Pair::each(|p| {
+        p.on_client(r#"
+            local seen = game:GetService("ReplicatedStorage")
+            game:GetService("RunService").Heartbeat:Connect(function()
+                for _, name in {"Before", "After", "Late", "Copy", "Belt"} do
+                    local part = workspace:FindFirstChild(name)
+                    if part and seen:GetAttribute(name) == nil then
+                        seen:SetAttribute(name, `{part.AssemblyLinearVelocity.Z // 10} {math.round(part.AssemblyAngularVelocity.Y)}`)
+                    end
+                end
+            end)
+        "#);
+        let read = r#"
+            local function read(part)
+                return `{part.AssemblyLinearVelocity.Z // 10} {math.round(part.AssemblyAngularVelocity.Y)} {part.Velocity.Z // 10} {math.round(part.RotVelocity.Y)} {part:GetVelocityAtPosition(part.Position).Z // 10}`
+            end
+        "#;
+        p.on_server(&format!(r#"{read}
+            local wrong = {{}}
+            local function new(name, x)
+                local part = Instance.new("Part")
+                part.Name, part.Size, part.Position = name, Vector3.new(4, 2, 4), Vector3.new(x, 900, 0)
+                return part
+            end
+            local function push(part)
+                part.AssemblyLinearVelocity = Vector3.new(0, 0, 45)
+                part.AssemblyAngularVelocity = Vector3.new(0, 5, 0)
+            end
+            local function check(part)
+                if read(part) ~= "4 5 4 5 4" then table.insert(wrong, `{{part.Name}}: {{read(part)}}`) end
+            end
+            local before = new("Before", 100)
+            push(before)
+            before.Parent = workspace
+            check(before)
+            local after = new("After", 120)
+            after.Parent = workspace
+            push(after)
+            check(after)
+            local belt = new("Belt", 140)
+            belt.Anchored, belt.Parent = true, workspace
+            push(belt)
+            check(belt)
+            local late = new("Late", 160)
+            late.Parent = game:GetService("ServerStorage")
+            push(late)
+            assert(#wrong == 0, table.concat(wrong, ", "))
+        "#));
+        p.tick(3);
+        p.on_server(&format!(r#"{read}
+            local late = game:GetService("ServerStorage").Late
+            late.Parent = workspace
+            local copy = workspace.After:Clone()
+            copy.Name, copy.Position, copy.Parent = "Copy", Vector3.new(180, 900, 0), workspace
+            assert(read(late) == "4 5 4 5 4" and read(copy) == "4 5 4 5 4", `late {{read(late)}}, copy {{read(copy)}}`)
+        "#));
+        p.until_client("workspace:FindFirstChild('Copy')");
+        p.tick(3);
+        p.on_client(&format!(r#"{read}
+            local seen = game:GetService("ReplicatedStorage")
+            local wrong = {{}}
+            for _, name in {{"Before", "After", "Late", "Copy", "Belt"}} do
+                local first, now = seen:GetAttribute(name), read(workspace[name])
+                if first ~= "4 5" or now ~= "4 5 4 5 4" then table.insert(wrong, `{{name}}: first {{first}}, now {{now}}`) end
+            end
+            assert(#wrong == 0, table.concat(wrong, ", "))
+        "#));
+    });
+}

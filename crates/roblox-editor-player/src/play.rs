@@ -8873,9 +8873,7 @@ impl Game {
         phase.server_out = self
             .with_side(Side::Server, |rt, _, _| {
                 if let Some(mut w) = rt.world_mut() {
-                    w.velocities.clear();
-                    w.velocities.reserve(phase.velocities.len());
-                    w.velocities.extend(phase.velocities.iter().map(|(k, v)| (*k, *v)));
+                    w.take_velocities(phase.velocities.clone());
                     (*w.humanoid_states).clone_from(&phase.state_names);
                 }
                 roblox_editor_engine::runtime::domains::anim::set_physics_humanoids(
@@ -9613,7 +9611,7 @@ impl Game {
                 }
             }
             if let Some(mut w) = rt.world_mut() {
-                *w.velocities = client_velocities;
+                w.take_velocities(client_velocities);
                 let _s = roblox_editor_core::bench::scope("p6b_mirror");
                 // The event map above contains only contact and character
                 // refs. A spinning loose body need not have either event.
@@ -9830,8 +9828,7 @@ impl Game {
                             let owned = s.physics.owned();
                             let mapped = |r| s.map.c2s.get(&r).is_some_and(|sr| !owned.contains(sr)) && !s.client_sim.delegated(r);
                             writes.linear.extend(w.velocity_requests.extract_if(.., |(r, _)| mapped(*r)));
-                            writes.angular.extend(live::take_spin_sets_of(cd.id, mapped).into_iter().map(|(r, v)| (r, v, false)));
-                            writes.angular.extend(live::take_spins_of(cd.id, mapped).into_iter().map(|(r, v)| (r, v, true)));
+                            writes.angular.extend(live::take_spins_of(cd.id, mapped));
                         }
                     }
                     let (keep, take) = std::mem::take(&mut w.velocity_requests)
@@ -9861,9 +9858,7 @@ impl Game {
                     // Consume every replicated loose body's spin request now.
                     // A non-owner's impulse must not survive a later handoff.
                     let pick = |r: Ref| s.map.c2s.get(&r).is_some_and(|sr| shared(sr) && s.physics.loose_members(*sr).is_some());
-                    let sets = roblox_editor_physics::physics::live::take_spin_sets_of(cid, pick);
-                    let adds = roblox_editor_physics::physics::live::take_spins_of(cid, pick);
-                    for (r, w, add) in sets.into_iter().map(|(r, w)| (r, w, false)).chain(adds.into_iter().map(|(r, w)| (r, w, true))) {
+                    for (r, w, add) in roblox_editor_physics::physics::live::take_spins_of(cid, pick) {
                         let sr = s.map.c2s[&r];
                         if s.physics.loose_members(sr).is_some_and(|parts| parts.iter().any(owns)) {
                             s.physics.set_spin(sr, w, add);
