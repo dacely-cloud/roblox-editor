@@ -240,6 +240,18 @@ async function verify(browser, host, origin, layout, size) {
       return count > 300 && (!${snapshot || discover} || green > 300);
     })()`);
   }
+  // Whether the middle row of a picture is all alike.
+  async function singleColor(png) {
+    return evaluate(`(async () => {
+      const bytes = Uint8Array.from(atob('${png}'), c => c.charCodeAt(0));
+      const image = await createImageBitmap(new Blob([bytes], {type: 'image/png'}));
+      const context = new OffscreenCanvas(image.width, 1).getContext('2d');
+      context.drawImage(image, 0, -Math.floor(image.height / 2));
+      const row = new Uint32Array(context.getImageData(0, 0, image.width, 1).data.buffer);
+      image.close();
+      return row.every(pixel => pixel === row[0]);
+    })()`);
+  }
   async function playingFrame() {
     if (kind === 'sound') {
       // Click the frame's Enable sound button if Chrome suspended its AudioContext.
@@ -400,7 +412,9 @@ async function verify(browser, host, origin, layout, size) {
     };
   }
   const {level, aa} = await renderQuality();
-  const original = await screenshot();
+  // The opened place, once a slow machine shows it: the loading screen has a single color across.
+  let original = await screenshot();
+  for (const until = Date.now() + 20_000; await singleColor(original) && Date.now() < until;) original = await screenshot(250);
   assert.equal(level, '21');
   assert.match(aa, /^(msaa-4|edge-filter)$/);
   console.log('Preview quality', level, 'anti-aliasing', aa);
