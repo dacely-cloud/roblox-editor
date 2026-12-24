@@ -1,0 +1,112 @@
+<roblox version="4">
+  <Item class="Workspace" referent="world"><Properties/>
+    <Item class="Part" referent="floor"><Properties><bool name="Anchored">true</bool><Vector3 name="size"><X>200</X><Y>1</Y><Z>60</Z></Vector3><Color3uint8 name="Color3uint8">4288256409</Color3uint8><CoordinateFrame name="CFrame"><X>0</X><Y>0</Y><Z>0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame></Properties></Item>
+  </Item>
+  <Item class="Players" referent="players"><Properties><bool name="CharacterAutoLoads">false</bool></Properties></Item>
+  <Item class="StarterPlayer" referent="starter"><Properties/>
+    <Item class="StarterPlayerScripts" referent="scripts"><Properties/>
+      <Item class="LocalScript" referent="scene"><Properties><string name="Name">Scene</string><ProtectedString name="Source">-- Shows one thing after another that is drawn with a pipeline of its own.
+local V, C = Vector3.new, Color3.fromRGB
+local Lighting, RunService = game:GetService("Lighting"), game:GetService("RunService")
+local function new(class, parent, set)
+	local made = Instance.new(class)
+	for name, value in set or {} do made[name] = value end
+	made.Parent = parent
+	return made
+end
+local function part(at, size, color, material, transparency)
+	return new("Part", workspace, {Position = at, Size = size or V(4, 4, 1), Color = color or C(200, 60, 40), Anchored = true,
+		Material = material or Enum.Material.Plastic, Transparency = transparency or 0})
+end
+local camera = workspace.CurrentCamera
+camera.CameraType = Enum.CameraType.Scriptable
+camera.CFrame = CFrame.new(0, 9, 14) * CFrame.Angles(-0.12, 0, 0)
+local board = part(V(0, 6, -20), V(8, 8, 1), C(230, 230, 230))
+local gui = new("ScreenGui", game.Players.LocalPlayer:WaitForChild("PlayerGui"))
+local function ends(at)
+	return new("Attachment", at, {Position = V(-3, 4, 0)}), new("Attachment", at, {Position = V(3, 4, 0)})
+end
+local steps = {
+	{"see-through", function() part(V(-6, 6, -14), nil, nil, nil, 0.5) end},
+	{"glass", function() part(V(-10, 6, -16), nil, C(0, 200, 0), Enum.Material.Glass, 0.5) end},
+	{"glass behind glass", function() part(V(-9, 7, -19), nil, C(0, 200, 0), Enum.Material.Glass, 0.5) end},
+	{"glass wedge", function()
+		new("WedgePart", workspace, {Position = V(-12, 4, -12), Size = V(3, 3, 3), Anchored = true, Material = Enum.Material.Glass, Transparency = 0.4})
+	end},
+	{"neon and ForceField material", function() part(V(6, 6, -14), nil, nil, Enum.Material.Neon) part(V(9, 6, -14), nil, nil, Enum.Material.ForceField, 0.3) end},
+	{"decal", function() new("Decal", board, {Face = Enum.NormalId.Back, Texture = "rbxasset://textures/face.png"}) end},
+	{"see-through decal", function() new("Decal", part(V(3, 3, -12), nil, nil, nil, 1), {Face = Enum.NormalId.Back, Texture = "rbxasset://textures/face.png", Transparency = 0.4}) end},
+	{"texture", function() new("Texture", board, {Face = Enum.NormalId.Back, Texture = "rbxasset://textures/face.png", StudsPerTileU = 1}) end},
+	{"terrain", function() workspace.Terrain:FillBlock(CFrame.new(0, -4, -40), V(80, 12, 40), Enum.Material.Rock) end},
+	{"grass", function() workspace.Terrain:FillBlock(CFrame.new(0, -2, -10), V(60, 4, 20), Enum.Material.Grass) end},
+	{"water", function() workspace.Terrain:FillBlock(CFrame.new(20, 2, -30), V(24, 6, 20), Enum.Material.Water) end},
+	{"clouds", function() new("Clouds", workspace.Terrain, {Cover = 0.7, Density = 0.8}) end},
+	{"atmosphere", function() new("Atmosphere", Lighting, {Density = 0.4, Haze = 2}) end},
+	{"highlight", function() new("Highlight", board, {FillColor = C(0, 0, 255)}) end},
+	{"force field", function()
+		local model = new("Model", workspace)
+		local body = part(V(-3, 5, -10), V(2, 2, 1)) body.Parent = model model.PrimaryPart = body
+		new("ForceField", model)
+	end},
+	{"particles", function() new("ParticleEmitter", board, {Rate = 40, Texture = "rbxasset://textures/particles/sparkles_main.dds"}) end},
+	{"bright particles", function() new("ParticleEmitter", board, {Rate = 40, LightEmission = 1, ZOffset = 1}) end},
+	{"beam", function() local a, b = ends(board) new("Beam", board, {Attachment0 = a, Attachment1 = b, Width0 = 1, Width1 = 1}) end},
+	{"trail", function()
+		local mover = part(V(0, 8, -12), V(1, 1, 1))
+		local a, b = ends(mover) new("Trail", mover, {Attachment0 = a, Attachment1 = b})
+		RunService.Heartbeat:Connect(function() mover.CFrame = CFrame.new(math.sin(os.clock()) * 6, 8, -12) end)
+	end},
+	{"fire, smoke and sparkles", function() new("Fire", board) new("Smoke", board) new("Sparkles", board) end},
+	{"rope", function() local a, b = ends(part(V(6, 9, -12))) new("RopeConstraint", board, {Attachment0 = a, Attachment1 = b, Visible = true, Length = 8}) end},
+	{"billboard", function() new("TextLabel", new("BillboardGui", board, {Size = UDim2.fromScale(6, 2), StudsOffset = V(0, 5, 0)}), {Size = UDim2.fromScale(1, 1), Text = "BILL"}) end},
+	{"surface interface", function() new("TextLabel", new("SurfaceGui", part(V(9, 3, -10)), {Face = Enum.NormalId.Back}), {Size = UDim2.fromScale(1, 1), Text = "SIGN"}) end},
+	{"interface on top", function() new("TextLabel", new("BillboardGui", board, {Size = UDim2.fromScale(6, 2), AlwaysOnTop = true}), {Size = UDim2.fromScale(1, 1), Text = "TOP"}) end},
+	{"adornments", function() new("BoxHandleAdornment", board, {Adornee = board, Size = V(3, 3, 3), AlwaysOnTop = true}) new("SelectionBox", board, {Adornee = board}) end},
+	{"canvas group", function()
+		local group = new("CanvasGroup", gui, {Size = UDim2.fromScale(0.4, 0.4), GroupTransparency = 0.4})
+		new("TextLabel", group, {Size = UDim2.fromScale(1, 1), Text = "GROUP"})
+	end},
+	{"gradient and corner", function()
+		local frame = new("Frame", gui, {Size = UDim2.fromScale(0.2, 0.3), Position = UDim2.fromScale(0.6, 0)})
+		new("UICorner", frame) new("UIGradient", frame, {Color = ColorSequence.new(C(255, 0, 0), C(0, 0, 255))}) new("UIStroke", frame, {Thickness = 3})
+	end},
+	{"round clip", function()
+		local frame = new("Frame", gui, {Size = UDim2.fromScale(0.2, 0.3), Position = UDim2.fromScale(0.6, 0.4), ClipsDescendants = true, Rotation = 20})
+		new("UICorner", frame, {CornerRadius = UDim.new(0.5, 0)}) new("ImageLabel", frame, {Size = UDim2.fromScale(1, 1), Image = "rbxasset://textures/face.png"})
+	end},
+	{"viewport frame", function()
+		local view = new("ViewportFrame", gui, {Size = UDim2.fromScale(0.3, 0.3), Position = UDim2.fromScale(0, 0.6)})
+		new("Part", view, {Position = V(0, 0, 0), Anchored = true})
+		view.CurrentCamera = new("Camera", view, {CFrame = CFrame.new(0, 0, 8)})
+	end},
+	{"lights with shadows", function()
+		new("PointLight", board, {Shadows = true, Range = 30, Brightness = 4})
+		new("SpotLight", part(V(-4, 12, -12), V(1, 1, 1)), {Shadows = true, Range = 30, Brightness = 4, Face = Enum.NormalId.Bottom})
+	end},
+	{"bloom", function() new("BloomEffect", Lighting, {Intensity = 1, Size = 24, Threshold = 0.8}) end},
+	{"blur", function() new("BlurEffect", Lighting, {Size = 8}) end},
+	{"depth of field", function() new("DepthOfFieldEffect", Lighting, {FarIntensity = 0.5, FocusDistance = 10, InFocusRadius = 4}) end},
+	{"sun rays", function() new("SunRaysEffect", Lighting, {Intensity = 0.3}) end},
+	{"colour correction", function() new("ColorCorrectionEffect", Lighting, {Saturation = 0.4, Contrast = 0.2}) end},
+	{"colour grading", function() new("ColorGradingEffect", Lighting) end},
+	{"skinned character", function()
+		local body = game.Players:CreateHumanoidModelFromDescription(Instance.new("HumanoidDescription"), Enum.HumanoidRigType.R15)
+		body:PivotTo(CFrame.new(3, 4, -8)) body.Parent = workspace
+	end},
+	{"night", function() Lighting.ClockTime = 0 end},
+	{"another sky", function() Lighting.ClockTime = 9 new("Sky", Lighting) end},
+	{"far view", function() camera.CFrame = CFrame.new(0, 60, 120) * CFrame.Angles(-0.3, 0, 0) end},
+}
+task.wait(3)
+for _, step in steps do
+	print("LATE " .. step[1])
+	local ok, why = pcall(step[2])
+	if not ok then warn("NOT SHOWN " .. step[1] .. ": " .. tostring(why)) end
+	for _ = 1, 6 do RunService.RenderStepped:Wait() end
+	task.wait(2)
+end
+print("LATE done")
+</ProtectedString></Properties></Item>
+    </Item>
+  </Item>
+</roblox>
