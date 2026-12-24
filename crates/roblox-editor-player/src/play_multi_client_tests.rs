@@ -3227,3 +3227,60 @@ fn a_clients_pair_lets_its_welded_sword_through() {
     assert_eq!(seen, "held at the last bar true");
     game.stop_play(&mut ());
 }
+
+/// An Anchored part whose surface moves and turns (a conveyor, a turntable) is freed by a
+/// script: it reads its speed and its turn at once and goes on with them, also when physics
+/// had moved it before it was Anchored.
+#[test]
+fn a_freed_conveyor_reads_its_turn_before_the_next_step() {
+    let mut game = Game::new(None);
+    game.fixed_dt = Some(1.0 / 60.0);
+    game.start_play_multi_joined(1);
+    tick(&mut game, 30);
+    for side in [Side::Server, Side::Client] {
+        let run = |game: &mut Game, code: &str| {
+            let error = if side == Side::Client { game.run_luau_client(0, code) } else { game.run_luau(side, code) };
+            assert_eq!(error, None);
+        };
+        run(&mut game, r#"
+            for index, name in { "New", "MovedBefore" } do
+                local p = Instance.new("Part")
+                p.Name, p.Anchored, p.Position = name, name == "New", Vector3.new(index * 30, 300, 0)
+                p.Parent = workspace
+            end"#);
+        tick(&mut game, 5);
+        run(&mut game, r#"
+            for _, name in { "New", "MovedBefore" } do
+                local p = workspace[name]
+                p.Anchored = true
+                p.AssemblyLinearVelocity = Vector3.new(4, 0, 0)
+                p.AssemblyAngularVelocity = Vector3.new(0, 3, 0)
+            end"#);
+        tick(&mut game, 5);
+        run(&mut game, r#"
+            for _, name in { "New", "MovedBefore" } do
+                local p = workspace[name]
+                p.Anchored = false
+                p:SetAttribute("AtOnce", p.AssemblyAngularVelocity)
+                p:SetAttribute("Speed", p.AssemblyLinearVelocity)
+                game:GetService("RunService").Heartbeat:Once(function() p:SetAttribute("Later", p.AssemblyAngularVelocity) end)
+            end"#);
+        tick(&mut game, 5);
+        let read = r#"(function()
+            local out = {}
+            for _, name in { "New", "MovedBefore" } do
+                local p = workspace[name]
+                for _, what in { "AtOnce", "Speed", "Later" } do
+                    local v = p:GetAttribute(what)
+                    table.insert(out, string.format("%s %.1f %.1f", what, v.X, v.Y))
+                end
+                p:Destroy()
+            end
+            return table.concat(out, ", ")
+        end)()"#;
+        let seen = if side == Side::Client { eval_client(&mut game, 0, read) } else { eval_server(&mut game, read) };
+        let one = "AtOnce 0.0 3.0, Speed 4.0 0.0, Later 0.0 3.0";
+        assert_eq!(seen, format!("{one}, {one}"), "{side:?}");
+    }
+    game.stop_play(&mut ());
+}

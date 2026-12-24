@@ -814,14 +814,19 @@ impl World {
         self.velocity_requests.push(VelocityRequest { part, velocity: known + push, push: Some(push) });
     }
 
-    /// Takes over the velocities of the parts that a physics step left moving.
+    /// Takes over the velocities of the parts that a physics step left moving. The surface of an
+    /// Anchored part (a conveyor) has one too, but nothing has moved that part.
     pub fn take_velocities(&mut self, stepped: rustc_hash::FxHashMap<Ref, Vec3>) {
         let moved = &mut *self.moved;
         let room = moved.capacity();
-        moved.extend(stepped.keys().copied());
-        if moved.capacity() > room {
-            // (it only grows, so destroyed parts leave here)
-            if let Some(d) = self.doc.as_ref() {
+        if let Some(d) = self.doc.as_ref() {
+            for part in stepped.keys() {
+                if !moved.contains(part) && !Self::holds_still(d, *part) {
+                    moved.insert(*part);
+                }
+            }
+            if moved.capacity() > room {
+                // (it only grows, so destroyed parts leave here)
                 moved.retain(|r| d.exists(*r));
             }
         }
@@ -831,13 +836,19 @@ impl World {
         }
     }
 
-    /// A script gave `part` this velocity. A part outside the world keeps it for the body it
-    /// gets there, whatever its last body did.
+    fn holds_still(d: &Document, part: Ref) -> bool {
+        matches!(d.prop_key(part, roblox_editor_core::ukey!("Anchored")), Some(Variant::Bool(true)))
+    }
+
+    /// A script gave `part` this velocity. A part that is Anchored or outside the world keeps
+    /// it for the body it gets once it is free, whatever its last body did.
     pub(crate) fn velocity_written(&mut self, part: Ref, v: Vec3) {
         self.velocities.insert(part, v);
         let d = self.d();
         domains::world::part::speed_written(d, part);
-        if self.moved.contains(&part) && !d.workspace().is_some_and(|ws| d.is_ancestor(ws, part)) {
+        if self.moved.contains(&part)
+            && (Self::holds_still(d, part) || !d.workspace().is_some_and(|ws| d.is_ancestor(ws, part)))
+        {
             self.moved.remove(&part);
         }
     }
