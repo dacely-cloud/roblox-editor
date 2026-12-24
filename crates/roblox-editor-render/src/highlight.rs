@@ -59,6 +59,43 @@ impl HighlightDraw {
     }
 }
 
+/// What a highlight reads and writes on the screen: its pixel rectangle
+/// (x, y, width, height), margin included, and how its mask is made.
+#[derive(Clone, Copy, PartialEq)]
+struct Area {
+    rect: [u32; 4],
+    on_top: bool,
+    outline_px: f32,
+}
+
+impl Area {
+    /// Both can use one mask: neither reads or paints where the other does.
+    fn apart(&self, other: &Area) -> bool {
+        let ([ax, ay, aw, ah], [bx, by, bw, bh]) = (self.rect, other.rect);
+        ax + aw <= bx || bx + bw <= ax || ay + ah <= by || by + bh <= ay
+    }
+}
+
+/// Sorts highlights into as few layers as their order allows. The members of
+/// a layer lie apart on the screen and share one mask, so a layer costs the
+/// passes of one highlight; those that overlap keep their order, in
+/// different layers. Those with nothing on the screen are in none.
+fn layers(areas: &[Area]) -> Vec<Vec<usize>> {
+    let mut layers: Vec<Vec<usize>> = Vec::new();
+    for (i, area) in areas.iter().enumerate() {
+        if area.rect[2] == 0 || area.rect[3] == 0 {
+            continue;
+        }
+        let after = layers.iter().rposition(|l| l.iter().any(|&j| !areas[j].apart(area))).map_or(0, |l| l + 1);
+        let same = |l: &Vec<usize>| areas[l[0]].on_top == area.on_top && areas[l[0]].outline_px == area.outline_px;
+        match (after..layers.len()).find(|&l| same(&layers[l])) {
+            Some(l) => layers[l].push(i),
+            None => layers.push(vec![i]),
+        }
+    }
+    layers
+}
+
 /// Prepared per-highlight batch ready for [`HighlightPass::draw`].
 pub(crate) struct PreparedHighlight<'a> {
     pub draw: HighlightDrawRef<'a>,
@@ -68,8 +105,9 @@ pub(crate) struct PreparedHighlight<'a> {
     pub world_bounds: Option<(glam::Vec3, glam::Vec3)>,
 }
 
-/// Studio draws at most this many Highlights at once.
-pub const MAX: usize = 31;
+/// Studio draws at most this many Highlights at once (creator docs,
+/// Highlight "Limitations"; a disabled one takes a place too).
+pub const MAX: usize = 255;
 /// Extra uniform slots reserved so editor selection/hover outlines can be drawn
 /// in a follow-up `draw_highlights` call in the same frame without overwriting
 /// Highlight instance uniforms already queued for submission.
@@ -573,18 +611,22 @@ impl HighlightPass {
             self.inst_cursor += n_inst;
         }
         let param_base = self.param_cursor;
-        for (i, item) in list.iter().take(n_draws).enumerate() {
-            let h = &item.draw;
-            let p = Params {
-                view_proj: view_proj.to_cols_array_2d(),
-                fill: h.fill,
-                outline: h.outline,
-                mode: [if h.on_top { 1.0 } else { 0.0 }, h.outline_px.max(0.0), 0.0, 0.0],
-                cam_pos: [cam_pos.x, cam_pos.y, cam_pos.z, 0.0],
-                _pad: [0.0; 32],
-            };
-            queue.write_buffer(&self.params, (param_base + i) as u64 * PARAMS_STRIDE, bytemuck::bytes_of(&p));
-        }
+        let params: Vec<Params> = list
+            .iter()
+            .take(n_draws)
+            .map(|item| {
+                let h = &item.draw;
+                Params {
+                    view_proj: view_proj.to_cols_array_2d(),
+                    fill: h.fill,
+                    outline: h.outline,
+                    mode: [if h.on_top { 1.0 } else { 0.0 }, h.outline_px.max(0.0), 0.0, 0.0],
+                    cam_pos: [cam_pos.x, cam_pos.y, cam_pos.z, 0.0],
+                    _pad: [0.0; 32],
+                }
+            })
+            .collect();
+        queue.write_buffer(&self.params, param_base as u64 * PARAMS_STRIDE, bytemuck::cast_slice(&params));
         self.param_cursor += n_draws;
         let Some(tgt) = self.target.as_ref() else { return };
         // Project the precomputed world AABB (8 corners, O(1)) to a tight
@@ -626,16 +668,21 @@ impl HighlightPass {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("highlights") });
         let inst_stride = std::mem::size_of::<Inst>() as u64;
         let base = inst_base as u32;
-        for (i, item) in list.iter().take(n_draws).enumerate() {
-            let h = &item.draw;
-            let runs = &self.scratch_runs[item.runs.clone()];
-            let off = [((param_base + i) as u64 * PARAMS_STRIDE) as u32];
-            let [x, y, w, h_rect] = rect_of(item.world_bounds, h.outline_px);
-            if w == 0 || h_rect == 0 {
-                continue;
-            }
-            let draw_meshes = |pass: &mut wgpu::RenderPass| {
-                pass.set_bind_group(0, &self.params_bg, &off);
+        let areas: Vec<Area> = list
+            .iter()
+            .take(n_draws)
+            .map(|item| Area {
+                rect: rect_of(item.world_bounds, item.draw.outline_px),
+                on_top: item.draw.on_top,
+                outline_px: item.draw.outline_px,
+            })
+            .collect();
+        let off = |i: usize| [((param_base + i) as u64 * PARAMS_STRIDE) as u32];
+        for layer in layers(&areas) {
+            let h = &list[layer[0]].draw;
+            let draw_meshes = |pass: &mut wgpu::RenderPass| for &i in &layer {
+                let runs = &self.scratch_runs[list[i].runs.clone()];
+                pass.set_bind_group(0, &self.params_bg, &off(i));
                 #[cfg(not(target_arch = "wasm32"))]
                 {
                     pass.set_vertex_buffer(1, self.insts.slice(..));
@@ -719,12 +766,10 @@ impl HighlightPass {
                     draw_meshes(&mut pass);
                 }
             }
-            if h.outline_px > 0.0 && h.outline[3] > 0.0 {
+            if h.outline_px > 0.0 {
                 // Horizontal pass of the separable Euclidean distance transform,
                 // expanded vertically by `lim` so Pass 2's vertical reads stay in bounds.
                 let lim = ((h.outline_px * 0.5).clamp(0.5, 32.0) + 1.0).ceil() as u32;
-                let yh0 = y.saturating_sub(lim);
-                let yh1 = (y + h_rect + lim).min(size[1]);
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("highlight dist h"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -738,10 +783,14 @@ impl HighlightPass {
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
-                pass.set_scissor_rect(x, yh0, w, yh1.saturating_sub(yh0));
                 pass.set_pipeline(&self.dist_h);
-                pass.set_bind_group(0, &tgt.dist_h_bg, &off);
-                pass.draw(0..3, 0..1);
+                for &i in &layer {
+                    let [x, y, w, height] = areas[i].rect;
+                    let (from, to) = (y.saturating_sub(lim), (y + height + lim).min(size[1]));
+                    pass.set_scissor_rect(x, from, w, to.saturating_sub(from));
+                    pass.set_bind_group(0, &tgt.dist_h_bg, &off(i));
+                    pass.draw(0..3, 0..1);
+                }
             }
             {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -757,12 +806,46 @@ impl HighlightPass {
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
-                pass.set_scissor_rect(x, y, w, h_rect);
                 pass.set_pipeline(&self.comp);
-                pass.set_bind_group(0, &tgt.comp_bg, &off);
-                pass.draw(0..3, 0..1);
+                for &i in &layer {
+                    let [x, y, w, height] = areas[i].rect;
+                    pass.set_scissor_rect(x, y, w, height);
+                    pass.set_bind_group(0, &tgt.comp_bg, &off(i));
+                    pass.draw(0..3, 0..1);
+                }
             }
         }
         crate::gpu_timing::submit(device, queue, "gpu: highlight", [encoder]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn area(x: u32, y: u32, w: u32, h: u32, on_top: bool) -> Area {
+        Area { rect: [x, y, w, h], on_top, outline_px: 0.0 }
+    }
+
+    /// Highlights apart on the screen share a layer (so 255 of them do not
+    /// cost 255 times the passes); overlapping ones keep their order.
+    #[test]
+    fn highlights_apart_share_a_layer_and_overlapping_ones_keep_their_order() {
+        let grid: Vec<Area> = (0..255).map(|i| area(i % 16 * 20, i / 16 * 20, 20, 20, true)).collect();
+        assert_eq!(layers(&grid).len(), 1);
+        let pile = [0, 15, 30, 100].map(|x| area(x, 0, 20, 20, true));
+        assert_eq!(layers(&pile), [vec![0, 3], vec![1], vec![2]]);
+        // An Occluded one needs its own kind of mask; an empty one no pass.
+        let mixed = [area(0, 0, 9, 9, true), area(50, 0, 9, 9, false), area(90, 0, 0, 9, true), area(100, 0, 9, 9, true)];
+        assert_eq!(layers(&mixed), [vec![0, 3], vec![1]]);
+        // Every later overlapping one lies in a later layer.
+        let many: Vec<Area> = (0..200u32).map(|i| area(i * 37 % 300, i * 53 % 200, 30, 25, i % 3 == 0)).collect();
+        let of = |i| layers(&many).iter().position(|l| l.contains(&i)).unwrap();
+        let at: Vec<usize> = (0..many.len()).map(of).collect();
+        for b in 0..many.len() {
+            for a in 0..b {
+                assert!(many[a].apart(&many[b]) || at[a] < at[b]);
+            }
+        }
     }
 }
