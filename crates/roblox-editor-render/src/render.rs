@@ -9692,8 +9692,8 @@ impl Renderer {
             }
         }
         let viewport = self.pipelines(samples);
+        let low = quality.filter(|profile| profile.detail() < 2.0);
         let parts = |two_sided: usize| {
-            let low = quality.filter(|profile| profile.detail() < 2.0);
             if low.and_then(|profile| viewport.opaque_low(device, usize::from(profile.shadow_tile_divisor() != 0), two_sided)).is_none() {
                 if two_sided == 0 { viewport.opaque(device) } else { viewport.opaque_two_sided(device) };
                 if self.caps.use_depth_prepass() {
@@ -9701,7 +9701,30 @@ impl Renderer {
                 }
             }
         };
-        let ticket = kept.map_or_else(|| { parts(0); crate::ahead::asked() }, |(ticket, _)| ticket);
+        let ticket = kept.map_or_else(|| {
+            parts(0);
+            // (at another quality, that of all the pictures so far were drawn with)
+            let used = |of: fn(&ViewportPipelines) -> bool| self.pipelines.iter().flatten().any(of);
+            if used(|made| made.opaque_two_sided.get().is_some() || made.opaque_low.iter().flatten().any(|low| low[1].get().is_some())) {
+                parts(1);
+            }
+            if used(|made| made.terrain.get().or(made.terrain_low.as_ref().and_then(|low| low.get())).is_some())
+                && low.and_then(|_| viewport.terrain_low(device)).is_none()
+            {
+                viewport.terrain(device);
+            }
+            if used(|made| made.grass.get().or(made.grass_low.as_ref().and_then(|low| low.get())).is_some())
+                && low.and_then(|_| viewport.grass_low(device)).is_none()
+            {
+                viewport.grass(device);
+            }
+            if used(|made| made.decal_color[0].get().is_some() || made.decal_low.iter().flatten().any(|low| low.get().is_some()))
+                && low.and_then(|profile| viewport.decal_low(device, usize::from(profile.shadow_tile_divisor() != 0))).is_none()
+            {
+                viewport.decal_color(device, 0);
+            }
+            crate::ahead::asked()
+        }, |(ticket, _)| ticket);
         // (what the first picture turns out to lack, it waits for anyway)
         if kinds.two_sided {
             parts(1);
