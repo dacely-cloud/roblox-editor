@@ -537,3 +537,60 @@ fn walking_keys_are_not_typed() {
         }
     }
 }
+
+/// A box, another one, and a third under BUTTON's place; `_G.on_press` runs when the
+/// mouse goes down, `_G.log` holds every Focused and FocusLost with the text it saw.
+fn three_boxes(signals: u32) -> Screen {
+    let mut place = Document::new_place();
+    let workspace = place.workspace().unwrap();
+    let behavior = Variant::Enum(rbx_dom_weak::types::Enum::from_u32(signals));
+    place.dom.get_by_ref_mut(workspace).unwrap().properties.insert("SignalBehavior2".into(), behavior);
+    let mut screen = Screen::with(false, place);
+    let ran = screen.game.run_luau(Side::Client, r#"
+        local gui = Instance.new("ScreenGui")
+        gui.IgnoreGuiInset, gui.DisplayOrder, gui.Parent = true, 5, game.Players.LocalPlayer.PlayerGui
+        _G.log = {}
+        for i, name in { "box", "other", "clicked" } do
+            local box = Instance.new("TextBox")
+            box.Text, box.ClearTextOnFocus, box.Size = "", false, UDim2.fromOffset(200, 100)
+            box.Position = UDim2.fromOffset(100, if name == "clicked" then 275 else i * 100 - 100)
+            box.Parent, _G[name] = gui, box
+            box.Focused:Connect(function()
+                table.insert(_G.log, "+" .. name)
+                if name == "clicked" and _G.on_clicked then _G.on_clicked() end
+            end)
+            box.FocusLost:Connect(function() table.insert(_G.log, "-" .. name .. box.Text) end)
+        end
+        game:GetService("UserInputService").InputBegan:Connect(function(input)
+            if input.UserInputType == Enum.UserInputType.MouseButton1 and _G.on_press then _G.on_press() end
+        end)
+    "#);
+    assert_eq!(ran, None);
+    for _ in 0..3 {
+        screen.frame(vec![], true, true);
+    }
+    screen
+}
+
+/// Text and Enter that come when the frame's scripts have been told their input already
+/// (the preview's order): FocusLost sees the whole text.
+#[test]
+fn enter_right_behind_a_word_ends_with_the_word() {
+    let _alone = alone();
+    for signals in [1, 2] {
+        let mut screen = three_boxes(signals);
+        assert_eq!(screen.game.run_luau(Side::Client, "_G.box:CaptureFocus()"), None);
+        for _ in 0..3 {
+            screen.frame(vec![], true, true);
+        }
+        let keyboard = PlayKeyboard::read(&screen.ctx, false, true, false);
+        screen.game.preview_input(1.0 / 60.0, &keyboard);
+        let word = [vec![Event::Text("hey".into())], key(Key::Enter, true), key(Key::Enter, false)].concat();
+        screen.pass(word, true);
+        for _ in 0..4 {
+            screen.frame(vec![], true, true);
+        }
+        let told = screen.game.run_luau(Side::Client, "error(table.concat(_G.log, ' ') .. ' ' .. _G.box.Text, 0)");
+        assert_eq!(told.as_deref(), Some("+box -boxhey hey"), "SignalBehavior {signals}");
+    }
+}

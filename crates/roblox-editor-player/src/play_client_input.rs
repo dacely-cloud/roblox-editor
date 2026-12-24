@@ -415,6 +415,8 @@ impl ClientInput {
             for (e, gpe) in &t_ended {
                 fire_touch_event(rt, e, *gpe);
             }
+            // (a finger that ended typing and touched nothing of the GUI)
+            roblox_editor_engine::runtime::domains::gui_input::focus_now(&rt.lua);
         } else {
             mouse_buttons(true);
             game::fire_gui_events(rt, gui_events, gui_service);
