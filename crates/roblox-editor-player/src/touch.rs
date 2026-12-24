@@ -290,6 +290,9 @@ impl TouchEmu {
     }
 }
 
+/// The most seconds one frame adds to how long a finger rests.
+const HELD_PER_FRAME_S: f64 = 0.25;
+
 #[derive(Clone, Debug)]
 struct LiveFinger {
     id: u32,
@@ -297,6 +300,9 @@ struct LiveFinger {
     at: Pos2,
     t0: f64,
     last_t: f64,
+    /// How long it has rested, and when that was last counted.
+    held: f64,
+    seen: f64,
     moved: bool,
     panning: bool,
     long_press: bool,
@@ -377,6 +383,8 @@ impl MultiTouchTracker {
                     at: Pos2::ZERO,
                     t0: 0.0,
                     last_t: 0.0,
+                    held: 0.0,
+                    seen: 0.0,
                     moved: false,
                     panning: false,
                     long_press: false,
@@ -413,6 +421,8 @@ impl MultiTouchTracker {
                         at: pos,
                         t0: t,
                         last_t: t,
+                        held: 0.0,
+                        seen: t,
                         moved: false,
                         panning: false,
                         long_press: false,
@@ -561,10 +571,14 @@ impl MultiTouchTracker {
     }
 
     /// Advances time-based gestures (LongPress) for stationary held fingers.
+    /// A frame counts for at most [`HELD_PER_FRAME_S`]: a finger that lifted
+    /// while the game hung is only heard of afterwards, and its tap still clicks.
     pub fn tick(&mut self, t: f64) -> Vec<(u32, TouchEvent)> {
         let mut out = Vec::new();
         for f in self.map.values_mut() {
-            if !f.moved && !f.long_press && t - f.t0 >= mech::TOUCH_LONG_PRESS_S - 1e-9 {
+            f.held += (t - f.seen).clamp(0.0, HELD_PER_FRAME_S);
+            f.seen = t;
+            if !f.moved && !f.long_press && f.held >= mech::TOUCH_LONG_PRESS_S - 1e-9 {
                 f.long_press = true;
                 out.push((
                     f.id,
@@ -764,6 +778,32 @@ mod tests {
                 }
                 assert_eq!(kinds(&seen).contains(&"Tap"), tap || fps == 1.0 && hold == 1.0, "{fps} fps, {hold} s: {seen:?}");
             }
+        }
+    }
+
+    /// One frame of three seconds: the finger's lift is heard in the frame after
+    /// it. A finger that does rest still presses long, at any steady rate.
+    #[test]
+    fn a_hang_makes_no_long_press_of_a_tap() {
+        use egui::TouchPhase::{End, Start};
+        let mut t = MultiTouchTracker::default();
+        let at = pos2(100.0, 100.0);
+        t.feed(egui::TouchId(1), Start, at, 1.0);
+        assert!(t.tick(1.0).is_empty());
+        assert!(t.tick(4.0).is_empty(), "the hang alone");
+        assert_eq!(kinds(&t.feed(egui::TouchId(1), End, at, 4.1)), ["Ended", "Tap"]);
+        // Several slow frames before the lift is heard still press long: a long
+        // press begins while the finger is down, when nothing tells that it lifted.
+        let mut t = MultiTouchTracker::default();
+        t.feed(egui::TouchId(1), Start, at, 1.0);
+        assert!(t.tick(4.0).is_empty());
+        assert_eq!(t.tick(7.0).len(), 1);
+        assert_eq!(kinds(&t.feed(egui::TouchId(1), End, at, 7.1)), ["Ended", "LongPress"]);
+        for step in [1.0 / 60.0, 0.1, 0.25] {
+            let mut t = MultiTouchTracker::default();
+            t.feed(egui::TouchId(1), Start, at, 0.0);
+            let began = (0..).map(|n| f64::from(n) * step).find(|time| !t.tick(*time).is_empty()).unwrap();
+            assert!((0.5 - 1e-9..0.5 + step).contains(&began), "{step}: {began}");
         }
     }
 }
