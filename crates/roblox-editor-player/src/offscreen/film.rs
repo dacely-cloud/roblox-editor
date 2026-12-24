@@ -19,6 +19,7 @@
 mod view;
 mod writer;
 
+use super::patience::Patience;
 use crate::game::{FilmPass, Game};
 use rbx_dom_weak::types::{Attributes, Variant};
 use rbx_dom_weak::ustr;
@@ -42,8 +43,6 @@ const MAX_LAYERS: u32 = 64;
 const READY_SECONDS: f64 = 60.0;
 /// Wall-clock time Play has to start.
 const START_WAIT: Duration = Duration::from_secs(300);
-/// Wall-clock time one moment may wait for what is still loading.
-const LOADING_WAIT: Duration = Duration::from_secs(90);
 
 /// How often a take is checked for parts that its pictures lack.
 const UNDRAWN_SECONDS: u32 = 1;
@@ -138,7 +137,9 @@ pub struct Film {
     stands: bool,
     /// Ticks of Play before the shot.
     waited: u32,
-    loading_since: Option<Instant>,
+    patience: Patience,
+    /// Whether the last pass found something loading that it waits for.
+    waits: bool,
     unloaded: bool,
     /// The parts that a picture looked at lacked (`Game::undrawn`).
     undrawn: Option<serde_json::Value>,
@@ -194,7 +195,8 @@ impl Film {
             again: false,
             stands: false,
             waited: 0,
-            loading_since: None,
+            patience: Patience::default(),
+            waits: false,
             unloaded: false,
             undrawn: None,
             drift: None,
@@ -239,7 +241,7 @@ impl Film {
                     play: step,
                     clock: step,
                     // (nothing is drawn again before it has loaded)
-                    draw: draw && (self.loading_since.is_none() || self.unloaded),
+                    draw: draw && !self.waits,
                     probe: draw && !self.again,
                     jitter: jitter(self.tick % self.step * self.request.smooth + self.layer, count),
                     size: None,
@@ -264,7 +266,7 @@ impl Film {
             }
             return nothing;
         }
-        let loading = game.scene_loading() || game.gui.decoding();
+        let left = game.loading_left();
         match self.phase {
             Phase::Setting => {
                 // (only the last tick before the shot can belong to it)
@@ -274,16 +276,16 @@ impl Film {
                 self.set(game);
             }
             Phase::Loading { quiet } => {
-                let given_up = self.gives_up(loading);
-                self.phase = if given_up || !loading && quiet + 1 >= QUIET_PASSES {
+                let waits = self.waits(left);
+                self.phase = if !waits && (left.is_some() || quiet + 1 >= QUIET_PASSES) {
                     // (the place joins and gets ready a tick sooner or later
                     // each time, which must not show in the light)
                     sim_clock::round_up_scenery(READY_SECONDS + 1.0);
                     Phase::Lighting { passes: 0 }
                 } else {
-                    Phase::Loading { quiet: if loading { 0 } else { quiet + 1 } }
+                    Phase::Loading { quiet: if waits { 0 } else { quiet + 1 } }
                 };
-                if loading {
+                if waits {
                     std::thread::sleep(Duration::from_millis(5));
                 }
             }
@@ -296,7 +298,7 @@ impl Film {
                     Phase::Lighting { passes: passes + 1 }
                 };
             }
-            Phase::Rolling => return self.roll(game, loading),
+            Phase::Rolling => return self.roll(game, left),
         }
         nothing
     }
@@ -323,18 +325,14 @@ impl Film {
         }
     }
 
-    /// Whether this moment has waited too long for what is `loading`.
-    fn gives_up(&mut self, loading: bool) -> bool {
-        if !loading {
-            self.loading_since = None;
-            return false;
-        }
-        let over = self.loading_since.get_or_insert_with(Instant::now).elapsed() > LOADING_WAIT;
-        self.unloaded |= over;
-        over
+    /// Whether this moment waits for what is `left` to load.
+    fn waits(&mut self, left: Option<[usize; 9]>) -> bool {
+        self.waits = self.patience.waits(left);
+        self.unloaded |= self.patience.gave_up();
+        self.waits
     }
 
-    fn roll(&mut self, game: &Game, loading: bool) -> Taken {
+    fn roll(&mut self, game: &Game, left: Option<[usize; 9]>) -> Taken {
         if !self.again {
             if !std::mem::take(&mut self.stands) {
                 self.speaker.tick(self.tick, &mut self.pcm);
@@ -347,8 +345,7 @@ impl Film {
         let picture = self.exposed(self.tick);
         if picture {
             self.again = true;
-            let given_up = self.gives_up(loading);
-            if loading && !given_up || !game.film_drawn {
+            if self.waits(left) || !game.film_drawn {
                 return Taken { picture: false, last: false };
             }
             self.layer += 1;

@@ -149,6 +149,7 @@ impl RunHarness {
         });
         if reason == "video" {
             report["sound"] = crate::offscreen::video::heard().into();
+            report["unloaded"] = crate::offscreen::video::unloaded().into();
         }
         report
     }

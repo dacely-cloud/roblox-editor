@@ -7437,10 +7437,10 @@ impl Editor {
             return;
         }
         if let Some(views) = &mut self.harness.views {
-            let loading = self.game.scene_loading() || self.game.gui.decoding();
+            let left = self.game.loading_left();
             let elsewhere = self.game.loading_elsewhere() || self.game.gui.decoding();
             let game = &self.game;
-            if let Some((path, stats)) = views.end_frame(ctx, self.harness.run.now(), loading, elsewhere, || game.shot_stats()) {
+            if let Some((path, stats)) = views.end_frame(ctx, self.harness.run.now(), left, elsewhere, || game.shot_stats()) {
                 let line = format!("[shot] {}", path.display());
                 println!("{line}");
                 self.harness.run.shot_lines.push(line);
@@ -7450,6 +7450,10 @@ impl Editor {
                     self.harness.run.shot_lines.push(line);
                 }
             }
+            // (Play stands still until all that the picture shows is there;
+            // whether the frame is drawn stays with only_waits)
+            roblox_editor_core::sim_clock::hold(views.holds());
+            self.game.film = views.holds().then(|| roblox_editor_player::game::FilmPass { draw: true, ..Default::default() });
             if views.finished() {
                 self.finish_run(ctx, "shots");
             }

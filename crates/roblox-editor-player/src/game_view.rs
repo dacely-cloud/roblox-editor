@@ -950,6 +950,26 @@ impl Game {
         self.renderer.as_ref().is_some_and(|r| r.material_deferred()) || self.loading_elsewhere()
     }
 
+    /// What is still on its way into the picture, None when nothing is. Two
+    /// answers differ when something arrived, or was asked for, in between.
+    pub fn loading_left(&self) -> Option<[usize; 9]> {
+        if !self.scene_loading() && !self.sky_pending() && !self.gui.decoding() {
+            return None;
+        }
+        let ((textures, asked), (meshes, meshes_asked)) = (self.textures.counts(), self.meshes.counts());
+        Some([
+            self.draw_cache.deferred_set.len() + self.vf_draw_cache.deferred_set.len(),
+            self.renderer.as_ref().map_or(0, |r| r.material_layers()),
+            roblox_editor_render::matpack::generation() as usize,
+            self.assets.pending_count(),
+            textures,
+            asked,
+            meshes,
+            meshes_asked,
+            self.gui.decoding() as usize,
+        ])
+    }
+
     /// `scene_loading` for more than the next material's turn to be uploaded
     /// (one a frame): other threads or the network are still at work on it.
     pub fn loading_elsewhere(&self) -> bool {
