@@ -147,8 +147,15 @@ fn hash(dom: &WeakDom, r: Ref, known: Option<&HashMap<Ref, [u8; 32]>>, out: &mut
 /// the number of an asset.
 fn letters(dom: &WeakDom, clip: Ref) -> Option<String> {
     let mut plain = HashMap::new();
-    hash(dom, clip, None, &mut plain)?;
-    let whole = hash(dom, clip, Some(&plain), &mut HashMap::new())?;
+    let mut whole = hash(dom, clip, None, &mut plain)?;
+    let points = |r: &Ref| {
+        let to = |v: &Variant| matches!(v, Variant::Ref(to) if plain.contains_key(to));
+        dom.get_by_ref(*r).is_some_and(|i| i.properties.iter().any(|(_, v)| to(v)))
+    };
+    // Only a graph has parts that name each other.
+    if plain.keys().any(points) {
+        whole = hash(dom, clip, Some(&plain), &mut HashMap::new())?;
+    }
     Some(whole[..16].iter().flat_map(|b| [b >> 4, b & 15]).map(|n| char::from(b'a' + n)).collect())
 }
 
