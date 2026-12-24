@@ -35,7 +35,7 @@ pub(super) struct DeserializerState<'db, R> {
 
     /// The metadata contained in the file, which affects how some constructs
     /// are interpreted by Roblox.
-    metadata: HashMap<String, String>,
+    pub(super) metadata: HashMap<String, String>,
 
     /// The SharedStrings contained in the file, if any, in the order that they
     /// appear in the file.

@@ -3,6 +3,7 @@ import { createInterface } from 'node:readline';
 import { createServer } from 'node:http';
 import { readFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { spawn } from 'node:child_process';
+import { graphicsEnvironment, graphicsFlags } from '../browser.mjs';
 const cap = process.argv.includes('60');
 const native = process.argv.includes('native');
 const place = readFileSync('riot.rbxl');
@@ -84,9 +85,7 @@ if (native) {
     [
       '--no-sandbox',
       '--headless',
-      '--enable-unsafe-webgpu',
-      '--enable-features=Vulkan',
-      '--use-angle=vulkan',
+      ...graphicsFlags(true),
       '--ignore-gpu-blocklist',
       '--window-size=1100,800',
       '--disable-background-timer-throttling',
@@ -94,7 +93,7 @@ if (native) {
       '--user-data-dir=' + process.cwd() + '/' + temp,
       'http://127.0.0.1:17892',
     ],
-    { env, stdio: 'ignore' },
+    { env: graphicsEnvironment(env), stdio: 'ignore' },
   );
 }
 child.once('exit', stop);

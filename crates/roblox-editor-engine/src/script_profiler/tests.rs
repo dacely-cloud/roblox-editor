@@ -78,7 +78,7 @@ end)
 
 -- Fixed work, not time: a busy machine can stop the whole process for longer
 -- than a loop's time, and `hot` would then hardly run.
-for _ = 1, 80 do
+for _ = 1, 240 do
     middle(20000)
 end
 for _ = 1, 3 do

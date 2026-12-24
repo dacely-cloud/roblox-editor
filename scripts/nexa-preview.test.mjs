@@ -607,6 +607,35 @@ test('busy draws coalesce page callbacks and measure elapsed time at dispatch', 
   assert.equal(sent.length, 2);
 });
 
+test("a place is read once the pulse beats, since reading keeps the pulse from starting", async () => {
+  const loads = [], pulses = [], late = [];
+  const context = {
+    self: {location: {protocol: 'blob:'}}, navigator: {}, Blob, URL, performance, queueMicrotask, clearTimeout() {},
+    MessageChannel: class { port1 = {}; port2 = {postMessage() {}}; },
+    Worker: class { constructor() { pulses.push(this); } postMessage() {} },
+    setTimeout: (f, ms) => { late.push([f, ms]); },
+    __wbg_init: async () => {}, SimulationWorker: {load: name => { loads.push(name); return {}; }, warm: () => { loads.push('warm'); }},
+  };
+  for (const answer of [pulse => pulse.onmessage({data: 0}), pulse => pulse.onerror({preventDefault() {}}), () => late.findLast(([, ms]) => ms === 2000)[0]()]) {
+    loads.length = 0;
+    context.navigator = {};
+    workerScript.runInNewContext(context);
+    const host = {postMessage() {}};
+    context.simulationWorker(host);
+    host.onmessage({data: {type: 'pulse', port: {postMessage() {}}}});
+    host.onmessage({data: {type: 'load', bytes: new ArrayBuffer(1), name: 'city.rbxl'}});
+    await settled();
+    assert.deepEqual(loads, []);
+    const waits = late.length;
+    answer(pulses.at(-1));
+    await settled();
+    assert.deepEqual(loads, ['city.rbxl']);
+    late[waits][0]();
+    assert.deepEqual(loads, ['city.rbxl', 'warm'], 'the engine prepares for Play once the place is there');
+  }
+  assert.ok(late.some(([, ms]) => ms === 2000));
+});
+
 test('a recording is told once a second how many server steps were left out, and nothing if none were', async () => {
   let now = 0, step, made = 0, leftOut = 0, cleared = 0;
   const measures = [], sent = [];
@@ -716,19 +745,20 @@ test('preview ignores late poses after restart and draws once for each completed
 });
 
 // A bridge for a place with parallel Actors, and what its simulations were sent.
-function parallelBridge(crew, alive = true, post = assert.fail) {
+function parallelBridge(crew, alive = true, post = assert.fail, reads = () => true) {
   const workers = [];
   class Worker {
     sent = [];
     constructor() { workers.push(this); }
-    postMessage(message) {
+    postMessage(message, given) {
       if (alive) beat(message);
       this.sent.push(message);
+      if (message.type === 'load') this.given = given;
     }
-    terminate() {}
+    terminate() { this.ended = true; }
   }
   const {context, clock} = bridgeScope(Worker);
-  const player = {load: () => true, add_assets() {}, view: () => [600, 400]};
+  const player = {load: () => reads(workers), add_assets() {}, view: () => [600, 400]};
   const bridge = context.simulationBridge(player, 'module', false, 'worker', {stopAll() {}}, post, undefined, crew);
   return {bridge, workers, clock};
 }
@@ -752,7 +782,7 @@ test('a place with parallel Actors runs in the crew, with assets that came while
   assert.equal(port.sent[1].module, undefined);
   port.onmessage({data: {type: 'loaded'}});
   await load;
-  assert.equal(workers.length, 0);
+  assert.deepEqual(workers.map(({ended}) => ended), [true], 'the worker that began to read the place ends for the crew');
 });
 
 test('without a crew the same place runs in the one simulation worker', async () => {
@@ -760,11 +790,31 @@ test('without a crew the same place runs in the one simulation worker', async ()
     const {bridge, workers} = parallelBridge(crew);
     const load = bridge.load(place());
     await settled();
-    assert.equal(workers.length, 1);
-    assert.equal(workers[0].sent[1].module, 'module');
-    workers[0].onmessage({data: {type: 'loaded'}});
+    const running = workers.filter(({ended}) => !ended);
+    assert.equal(running.length, 1);
+    assert.equal(running[0].sent[1].module, 'module');
+    running[0].onmessage({data: {type: 'loaded'}});
     await load;
   }
+});
+
+test("the scripts' worker comes up while the player reads the place, gets the same bytes, and ends if the player cannot read them", async () => {
+  let during;
+  const {bridge, workers} = parallelBridge(null, true, assert.fail, workers => {
+    during = workers.map(({sent}) => sent.length);
+    return false;
+  });
+  const file = place();
+  const load = bridge.load(file);
+  await settled();
+  assert.deepEqual(during, [0], 'the worker starts first, and nothing is copied for it');
+  assert.deepEqual(workers[0].sent.map(({type}) => type), ['pulse', 'load']);
+  assert.deepEqual([...workers[0].given], [file.bytes], 'the bytes are handed over');
+  workers[0].onmessage({data: {type: 'loaded'}});
+  await load;
+  const broken = parallelBridge(null, true, assert.fail, () => { throw 'This place cannot be read.'; });
+  await assert.rejects(broken.bridge.load(place()), reason => reason === 'This place cannot be read.');
+  assert.equal(broken.workers[0].ended, true);
 });
 
 test("a scripts' worker that ends while the place loads is noticed, and its player can be given up", async () => {
@@ -979,13 +1029,18 @@ test('a WebGPU pipeline compiles beside the picture and its draws wait or stay o
       waiting.push(() => compiled.resolve({made: descriptor.label}));
       return compiled.promise;
     }
+    createComputePipeline(descriptor) { calls.push('blocking ' + descriptor.label); return {made: descriptor.label}; }
+    createComputePipelineAsync() { return Promise.withResolvers().promise; }
+  }
+  class GPUComputePassEncoder {
+    setPipeline(pipeline) { calls.push('compute ' + pipeline.made); }
   }
   class GPURenderPassEncoder {
     setPipeline(pipeline) { calls.push('use ' + pipeline.made); }
     draw() { calls.push('draw'); }
     drawIndexed() { calls.push('draw'); }
   }
-  const page = ahead({GPUDevice, GPURenderPassEncoder});
+  const page = ahead({GPUDevice, GPURenderPassEncoder, GPUComputePassEncoder});
   const device = new GPUDevice();
   const make = (label, soft) => {
     assert.ok(page.begin(soft));
@@ -1019,7 +1074,18 @@ test('a WebGPU pipeline compiles beside the picture and its draws wait or stay o
   assert.ok(page.ready(page.asked()));
   assert.deepEqual(draw(glass), ['use glass', 'draw', 'use other', 'draw']);
   assert.equal(page.skipped(), 1);
+  // What is computed is kept, so a compute pass waits even where draws would stay out.
+  page.begin(true);
+  const skinning = device.createComputePipeline({label: 'skinning'});
+  page.end();
+  assert.deepEqual(calls, []);
+  new GPUComputePassEncoder().setPipeline(skinning);
+  assert.deepEqual(calls.splice(0), ['blocking skinning', 'compute skinning']);
+  assert.deepEqual([...page.blocking()], ['shadow', 'skinning']);
   assert.deepEqual(device.createRenderPipeline({label: 'plain'}), {made: 'plain'});
+  assert.deepEqual([...page.blocking()], ['shadow', 'skinning', 'plain']);
+  page.nextCanvas();
+  assert.deepEqual([...page.blocking()], []);
 });
 
 function fakeWebGl2(calls, linked, extension) {

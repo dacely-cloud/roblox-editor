@@ -31,13 +31,13 @@ STUDIO_PLAY_RECORD=/tmp/record.bin scripts/build-nexa-preview.sh
 git apply -R checks/preview-simulation/counters.patch
 ```
 
-Copy just `target/release/nexa-player`, `dist/preview/`, [run.mjs](run.mjs) and the place as `riot.rbxl` into a private directory on the test machine. Run each command separately. Use an isolated benchmark host with Chrome, Node and Xvfb. The harness runs headless Chrome as root without its sandbox, serves only the benchmark on loopback and deletes the temporary browser profile. Rebuild without the counters before packaging.
+Copy just `target/release/nexa-player`, `dist/preview/` and the place as `riot.rbxl` into a private directory on the test machine, and [run.mjs](run.mjs) with [browser.mjs](../browser.mjs) into the same folders as here. Run each command separately, in the private directory. The browser draws in software unless `PREVIEW_GPU=hardware` asks for the real card. Use an isolated benchmark host with Chrome, Node and Xvfb. The harness runs headless Chrome as root without its sandbox, serves only the benchmark on loopback and deletes the temporary browser profile. Rebuild without the counters before packaging.
 
 ```sh
-xvfb-run -a node run.mjs web
-xvfb-run -a node run.mjs 60
-xvfb-run -a node run.mjs native
-xvfb-run -a node run.mjs native 60
+PREVIEW_GPU=hardware xvfb-run -a node ../checks/preview-simulation/run.mjs web
+PREVIEW_GPU=hardware xvfb-run -a node ../checks/preview-simulation/run.mjs 60
+xvfb-run -a node ../checks/preview-simulation/run.mjs native
+xvfb-run -a node ../checks/preview-simulation/run.mjs native 60
 ```
 
 The [drive script](drive.luau) seats the first player in the first active vehicle after four seconds and supplies steering and throttle. Riot Coast's handler explicitly selected server ownership in the original run. This probe waits for it and sets driver ownership on the chassis. Check the owner line and the per-window `owned` count of draws where the solver classified the seated chassis as local. Traffic, streaming and crashes vary. Reject a driver sample if the seat or character disappears. The historical run did not force ownership.

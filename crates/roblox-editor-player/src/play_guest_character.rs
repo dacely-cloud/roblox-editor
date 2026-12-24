@@ -1180,15 +1180,6 @@ impl Game {
         s.physics.set_humanoid_velocity(model, grant.linear, grant.angular);
         for order in grant.orders {
             match order {
-                Order::Walk(to) => s.game.move_target = Some(to),
-                Order::State(name) => s.game.forced_state = Some(name),
-                Order::StateEnabled(name, true) => {
-                    s.game.states_off.remove(&name);
-                }
-                Order::StateEnabled(name, false) => {
-                    s.game.states_off.insert(name);
-                }
-                Order::Jump => s.game.jump = true,
                 Order::Ride(seat, bodies) => {
                     s.physics.own_unit_in_place(&self.doc, seat);
                     for (r, m) in &bodies {
@@ -1198,6 +1189,7 @@ impl Game {
                         g.ride = bodies.into_iter().map(|(r, _)| r).collect();
                     }
                 }
+                order => s.game.order(order),
             }
         }
         // As a server's CFrame arrives: the client's copy hears Changed, and
@@ -1208,11 +1200,7 @@ impl Game {
         });
         if let Some(xf) = moved {
             rig::write_pose(&mut self.doc, &[(root, xf)], None);
-            self.with_side(Side::Client, |rt, _, map| {
-                if let Some(&c) = map.s2c.get(&root) {
-                    rt.apply_prop(c, "CFrame", Variant::CFrame(xf.to_cframe()));
-                }
-            });
+            self.place_owners_copy(root, xf);
         }
     }
 }

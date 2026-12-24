@@ -37,6 +37,7 @@ use super::util::*;
 use roblox_editor_core::doc::{self, Document};
 use crate::ltypes::*;
 use roblox_editor_core::math::Xform;
+use roblox_editor_core::surface_joints::{contact_joint_frames, surface_prop, touching_faces};
 use roblox_editor_physics::client_joints::{Assemblies, Outside};
 use crate::runtime::*;
 
@@ -186,6 +187,39 @@ fn world_root_of(d: &Document, r: Ref) -> Option<Ref> {
         cur = inst.parent();
     }
     None
+}
+
+/// The motion of an assembly that physics simulates.
+struct LiveMotion {
+    /// Velocity of the centre of mass.
+    linear: Vec3,
+    angular: Vec3,
+    /// Centre of mass; None while the assembly does not turn.
+    com: Option<Vec3>,
+}
+
+/// How the assembly of `root` moves, once physics has stepped this document. A body physics has
+/// moved before and now says nothing about is at rest: the document only holds what a script
+/// last wrote, which a body that has slowed down, fallen or gone to sleep since then no longer
+/// has. A body physics has not heard of yet moves as the document says. None where no physics
+/// runs (Edit, a WorldModel, before the first step) and for an anchored root, which keeps what
+/// was written.
+fn live_motion(w: &World, root: Ref) -> Option<LiveMotion> {
+    let d = w.d();
+    let spin = roblox_editor_physics::physics::live::with_stats(d.id, |s| s.spin.get(&root).copied())?;
+    if anchored(d, root) || world_root_of(d, root) != d.workspace() {
+        return None;
+    }
+    let written = |keys: [&str; 2]| match w.moved.contains(&root) {
+        true => Vec3::ZERO,
+        false => keys.into_iter().find_map(|key| v3p(d, root, key)).unwrap_or(Vec3::ZERO),
+    };
+    let angular = spin.map_or_else(|| written(["AssemblyAngularVelocity", "RotVelocity"]), |x| x.0);
+    Some(LiveMotion {
+        linear: w.velocities.get(&root).copied().unwrap_or_else(|| written(["AssemblyLinearVelocity", "Velocity"])),
+        angular,
+        com: (angular != Vec3::ZERO).then(|| spin.map_or_else(|| assembly_mass(d, root).1, |x| x.1)),
+    })
 }
 
 /// WorldRoot that a joint/constraint belongs to: its enclosing WorldRoot, or
@@ -2468,7 +2502,7 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
                     w.velocity_requests.push((this, v + lin / m));
                 }
                 if ang != Vec3::ZERO && inertia.determinant().abs() > 1e-12 {
-                    roblox_editor_physics::physics::live::queue_spin(doc_id, this, inertia.inverse() * ang);
+                    roblox_editor_physics::physics::live::queue_spin(doc_id, this, inertia.inverse() * ang, true);
                 }
                 none()
             })()
@@ -2489,6 +2523,9 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
                 let d = w.d();
                 let in_world = world_root_of(d, this).is_some();
                 let root = if in_world { with_graph(d, |g| g.root(d, this)) } else { this };
+                if let Some(m) = live_motion(&w, root) {
+                    return one(vec3(lua, m.linear + m.com.map_or(Vec3::ZERO, |com| m.angular.cross(p - com)))?);
+                }
                 let v = w
                     .velocities
                     .get(&root)
@@ -2772,6 +2809,9 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
                 let d = w.d();
                 let in_world = world_root_of(d, r).is_some();
                 let root = if in_world { with_graph(d, |g| g.root(d, r)) } else { r };
+                if let Some(m) = live_motion(&w, root) {
+                    return Ok(Some(vec3(lua, m.linear)?));
+                }
                 // If physics updated `w.velocities` past the DOM snapshot, read that live velocity.
                 let dom_com = v3p(d, root, "AssemblyLinearVelocity");
                 let live_v = w.velocities.get(&root).copied();
@@ -2809,6 +2849,10 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
                 let d = w.d();
                 let in_world = world_root_of(d, r).is_some();
                 let root = if in_world { with_graph(d, |g| g.root(d, r)) } else { r };
+                if let Some(m) = live_motion(&w, root) {
+                    let pos = xf(d, r, "CFrame").map_or(Vec3::ZERO, |x| x.pos);
+                    return Ok(Some(vec3(lua, m.linear + m.com.map_or(Vec3::ZERO, |com| m.angular.cross(pos - com)))?));
+                }
                 let live_spin = roblox_editor_physics::physics::live::with_stats(d.id, |s| {
                     s.spin.get(&root).or_else(|| s.spin.get(&r)).copied()
                 })
@@ -2859,6 +2903,9 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
                 } else {
                     r
                 };
+                if let Some(m) = live_motion(&w, root) {
+                    return Ok(Some(vec3(lua, m.angular)?));
+                }
                 let s = roblox_editor_physics::physics::live::with_stats(d.id, |st| {
                     st.spin.get(&root).or_else(|| st.spin.get(&r)).map(|x| x.0)
                 })
@@ -2971,7 +3018,9 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
                     let d = w.d();
                     let in_world = world_root_of(d, r).is_some();
                     let root = if in_world { with_graph(d, |g| g.root(d, r)) } else { r };
-                    let spin = v3p(d, root, "AssemblyAngularVelocity")
+                    let spin = live_motion(&w, root)
+                        .map(|m| m.angular)
+                        .or_else(|| v3p(d, root, "AssemblyAngularVelocity"))
                         .or_else(|| v3p(d, root, "RotVelocity"))
                         .unwrap_or(Vec3::ZERO);
                     let offset = if in_world && spin != Vec3::ZERO {
@@ -2984,9 +3033,9 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
                     let root_pos = xf(d, root, "CFrame").map_or(Vec3::ZERO, |x| x.pos);
                     (root, at_root, spin, v_com, root_pos)
                 };
-                w.velocities.insert(root, v_com);
+                w.velocity_written(root, v_com);
                 if root != r {
-                    w.velocities.insert(r, v_com);
+                    w.velocity_written(r, v_com);
                 }
                 w.velocity_requests.push((root, v_com));
                 (root, at_root, spin, v_com, root_pos)
@@ -3020,10 +3069,11 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
                     let d = w.d();
                     let in_world = world_root_of(d, r).is_some();
                     let root = if in_world { with_graph(d, |g| g.root(d, r)) } else { r };
-                    let prev_root_v = v3p(d, root, "Velocity")
-                        .or_else(|| w.velocities.get(&root).copied())
-                        .unwrap_or(Vec3::ZERO);
-                    let prev_spin = v3p(d, root, "RotVelocity")
+                    let live = live_motion(&w, root);
+                    let prev_spin = live
+                        .as_ref()
+                        .map(|m| m.angular)
+                        .or_else(|| v3p(d, root, "RotVelocity"))
                         .or_else(|| v3p(d, root, "AssemblyAngularVelocity"))
                         .unwrap_or(Vec3::ZERO);
                     let offset = if in_world && (prev_spin != Vec3::ZERO || v.0 != Vec3::ZERO) {
@@ -3031,6 +3081,12 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
                     } else {
                         Vec3::ZERO
                     };
+                    let prev_root_v = live
+                        .as_ref()
+                        .map(|m| m.linear - prev_spin.cross(offset))
+                        .or_else(|| v3p(d, root, "Velocity"))
+                        .or_else(|| w.velocities.get(&root).copied())
+                        .unwrap_or(Vec3::ZERO);
                     let at_root = if key == "RotVelocity" {
                         prev_root_v
                     } else {
@@ -3038,13 +3094,17 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
                     };
                     let v_com = at_root + v.0.cross(offset);
                     let root_pos = xf(d, root, "CFrame").map_or(Vec3::ZERO, |x| x.pos);
+                    // The next step publishes the new spin; until then a read gets it from here.
+                    if live.is_some() {
+                        roblox_editor_physics::physics::live::overlay_spins(d.id, [(root, (v.0, root_pos + offset))]);
+                    }
                     (d.id, root, at_root, v_com, root_pos)
                 };
-                w.velocities.insert(root, v_com);
+                w.velocity_written(root, v_com);
                 w.velocity_requests.push((root, v_com));
                 (id, root, at_root, v_com, root_pos)
             };
-            roblox_editor_physics::physics::live::queue_spin_set(id, root, v.0);
+            roblox_editor_physics::physics::live::queue_spin(id, root, v.0, false);
             let dv_spin = Variant::Vector3(rbx_dom_weak::types::Vector3::new(v.0.x, v.0.y, v.0.z));
             let dv_com = Variant::Vector3(rbx_dom_weak::types::Vector3::new(v_com.x, v_com.y, v_com.z));
             // (the root's body and the written part's, as for a linear write)
@@ -3353,44 +3413,6 @@ fn step_physics(lua: &Lua, root: Ref, args: &MultiValue) -> mlua::Result<MultiVa
 
 const JOINABLE: &[u32] = &[1, 2, 3, 4, 5, 6]; // Glue, Weld, Studs, Inlet, Universal, Hinge…
 
-/// Surfaces of `a` and `b` that touch face to face: (face of a, face of b).
-fn touching_faces(a: &(Xform, Vec3), b: &(Xform, Vec3)) -> Option<(usize, usize)> {
-    let faces = |x: &(Xform, Vec3)| {
-        let h = x.1 * 0.5;
-        [
-            (x.0.rot.x_axis, h.x),
-            (x.0.rot.y_axis, h.y),
-            (x.0.rot.z_axis, h.z),
-            (-x.0.rot.x_axis, h.x),
-            (-x.0.rot.y_axis, h.y),
-            (-x.0.rot.z_axis, h.z),
-        ]
-    };
-    let fa = faces(a);
-    let fb = faces(b);
-    for (i, (na, da)) in fa.iter().enumerate() {
-        for (j, (nb, db)) in fb.iter().enumerate() {
-            if na.dot(*nb) > -0.999 {
-                continue;
-            }
-            let pa = a.0.pos + *na * *da;
-            let pb = b.0.pos + *nb * *db;
-            if (pb - pa).dot(*na).abs() > 0.01 {
-                continue;
-            }
-            if obb_overlap(a, b, -0.01) {
-                return Some((i, j));
-            }
-        }
-    }
-    None
-}
-
-/// Face index (0 +X, 1 +Y, 2 +Z, 3 −X, 4 −Y, 5 −Z) → its surface property.
-fn surface_prop(i: usize) -> &'static str {
-    ["RightSurface", "TopSurface", "BackSurface", "LeftSurface", "BottomSurface", "FrontSurface"][i]
-}
-
 /// The parts at or under `objs`.
 fn parts_of(d: &Document, objs: &[Ref]) -> Vec<Ref> {
     let mut set: Vec<Ref> = Vec::new();
@@ -3405,285 +3427,6 @@ fn parts_of(d: &Document, objs: &[Ref]) -> Vec<Ref> {
         }
     }
     set
-}
-
-/// Local `(u, v, n)` right-handed face basis for face index
-/// `0=+X, 1=+Y, 2=+Z, 3=-X, 4=-Y, 5=-Z` (matches Studio Section 2 `C0`/`C1` frames).
-fn face_local_basis(face: usize) -> (Vec3, Vec3, Vec3) {
-    match face {
-        0 => (Vec3::NEG_Z, Vec3::Y, Vec3::X),      // +X Right
-        1 => (Vec3::NEG_X, Vec3::Z, Vec3::Y),      // +Y Top
-        2 => (Vec3::X, Vec3::Y, Vec3::Z),          // +Z Back
-        3 => (Vec3::Z, Vec3::Y, Vec3::NEG_X),      // -X Left
-        4 => (Vec3::X, Vec3::Z, Vec3::NEG_Y),      // -Y Bottom
-        _ => (Vec3::NEG_X, Vec3::Y, Vec3::NEG_Z),  // -Z Front
-    }
-}
-
-/// Half-extents `(hu, hv, hn)` of box `size` along `(u, v, n)` of `face`.
-fn face_half_extents(size: Vec3, face: usize) -> (f32, f32, f32) {
-    let h = size * 0.5;
-    match face {
-        0 | 3 => (h.z, h.y, h.x),
-        1 | 4 => (h.x, h.z, h.y),
-        _ => (h.x, h.y, h.z),
-    }
-}
-
-/// Computes Studio's exact contact joint `(C0, C1, half_u, half_v)` for `Part0`
-/// (face `f0`) touching `Part1` (face `f1`).
-fn contact_joint_frames(
-    p0: &(Xform, Vec3),
-    f0: usize,
-    p1: &(Xform, Vec3),
-    f1: usize,
-) -> (Xform, Xform, f32, f32) {
-    let (u0_l, v0_l, n0_l) = face_local_basis(f0);
-    let (hu0, hv0, hn0) = face_half_extents(p0.1, f0);
-    let (u1_l, v1_l, n1_l) = face_local_basis(f1);
-    let (hu1, hv1, hn1) = face_half_extents(p1.1, f1);
-
-    let rot_w = p0.0.rot * Mat3::from_cols(u0_l, v0_l, n0_l);
-    let u_w = rot_w.x_axis;
-    let v_w = rot_w.y_axis;
-    let face0_center = p0.0.pos + (p0.0.rot * n0_l) * hn0;
-    let face1_center = p1.0.pos + (p1.0.rot * n1_l) * hn1;
-
-    let project_bounds = |center: Vec3, tu: Vec3, tv: Vec3, hu: f32, hv: f32| -> (f32, f32, f32, f32) {
-        let mut u_min = f32::INFINITY;
-        let mut u_max = f32::NEG_INFINITY;
-        let mut v_min = f32::INFINITY;
-        let mut v_max = f32::NEG_INFINITY;
-        for su in [-1.0f32, 1.0] {
-            for sv in [-1.0f32, 1.0] {
-                let pt = center + tu * (su * hu) + tv * (sv * hv) - face0_center;
-                let u = pt.dot(u_w);
-                let v = pt.dot(v_w);
-                u_min = u_min.min(u);
-                u_max = u_max.max(u);
-                v_min = v_min.min(v);
-                v_max = v_max.max(v);
-            }
-        }
-        (u_min, u_max, v_min, v_max)
-    };
-
-    let (u0_min, u0_max, v0_min, v0_max) =
-        project_bounds(face0_center, p0.0.rot * u0_l, p0.0.rot * v0_l, hu0, hv0);
-    let (u1_min, u1_max, v1_min, v1_max) =
-        project_bounds(face1_center, p1.0.rot * u1_l, p1.0.rot * v1_l, hu1, hv1);
-
-    let u_lo = u0_min.max(u1_min);
-    let u_hi = u0_max.min(u1_max);
-    let v_lo = v0_min.max(v1_min);
-    let v_hi = v0_max.min(v1_max);
-    let (center_u, half_u) = if u_hi >= u_lo {
-        ((u_lo + u_hi) * 0.5, (u_hi - u_lo) * 0.5)
-    } else {
-        (0.0, 0.0)
-    };
-    let (center_v, half_v) = if v_hi >= v_lo {
-        ((v_lo + v_hi) * 0.5, (v_hi - v_lo) * 0.5)
-    } else {
-        (0.0, 0.0)
-    };
-
-    let joint_w = Xform {
-        pos: face0_center + u_w * center_u + v_w * center_v,
-        rot: rot_w,
-    };
-    let c0 = mul(&p0.0.inverse(), &joint_w).orthonormalized();
-    let c1 = mul(&p1.0.inverse(), &joint_w).orthonormalized();
-    (c0, c1, half_u, half_v)
-}
-
-/// Studio's exact 10×10 `SurfaceType` matrix for `MakeJoints` (82 created, 18 empty).
-/// Given target part `B` (`sb`) touching neighbor `A` (`sa`), returns
-/// `(joint_class, p0_is_a)`.
-fn surface_joint_spec(sb: u32, sa: u32) -> Option<(&'static str, bool)> {
-    let rotating = |s: u32| match s {
-        6 => Some("Rotate"),
-        7 => Some("RotateV"),
-        8 => Some("RotateP"),
-        _ => None,
-    };
-    if let Some(cls) = rotating(sb) {
-        return Some((cls, false));
-    }
-    if let Some(cls) = rotating(sa) {
-        return Some((cls, true));
-    }
-    if sb == 2 || sa == 2 {
-        return Some(("Weld", false));
-    }
-    if sb == 1 || sa == 1 {
-        return Some(("Glue", false));
-    }
-    if matches!((sb, sa), (3, 4) | (4, 3) | (3, 5) | (5, 3) | (4, 5) | (5, 4) | (5, 5)) {
-        return Some(("Snap", false));
-    }
-    None
-}
-
-/// Whether two culling boxes `(min, max, _)` touch, exactly as the joint scan
-/// has always tested them: a comparison with NaN never rejects a pair.
-fn culling_boxes_touch(a: &(Vec3, Vec3, bool), b: &(Vec3, Vec3, bool)) -> bool {
-    !(b.1.x < a.0.x || a.1.x < b.0.x || b.1.y < a.0.y || a.1.y < b.0.y || b.1.z < a.0.z || a.1.z < b.0.z)
-}
-
-/// The `(i, j)` part pairs the surface joint scan considers, in the order it
-/// considers them: `i` joinable and ascending, then `j` ascending, each
-/// unordered pair once (from its lower joinable index), and only pairs whose
-/// culling boxes `(min, max, joinable)` touch. A sort and sweep along X finds
-/// the touching pairs, so a place with thousands of parts no longer compares
-/// every part with every other one when Play starts. Boxes the sweep can't
-/// order (a NaN or an inverted X extent) are compared with every part.
-fn surface_joint_candidates(boxes: &[(Vec3, Vec3, bool)]) -> Vec<(usize, usize)> {
-    let sweepable = |b: &(Vec3, Vec3, bool)| b.0.x <= b.1.x;
-    let mut order: Vec<usize> = (0..boxes.len()).filter(|&i| sweepable(&boxes[i])).collect();
-    order.sort_by(|&a, &b| boxes[a].0.x.total_cmp(&boxes[b].0.x));
-    let mut touching: Vec<(usize, usize)> = Vec::new();
-    let mut active: Vec<usize> = Vec::new();
-    for &k in &order {
-        let min_x = boxes[k].0.x;
-        active.retain(|&a| boxes[a].1.x >= min_x);
-        for &a in &active {
-            if culling_boxes_touch(&boxes[a], &boxes[k]) {
-                touching.push((a.min(k), a.max(k)));
-            }
-        }
-        active.push(k);
-    }
-    for w in (0..boxes.len()).filter(|&i| !sweepable(&boxes[i])) {
-        for o in 0..boxes.len() {
-            if o != w && (sweepable(&boxes[o]) || w < o) && culling_boxes_touch(&boxes[w], &boxes[o]) {
-                touching.push((w.min(o), w.max(o)));
-            }
-        }
-    }
-    let mut visits: Vec<(usize, usize)> = touching
-        .into_iter()
-        .filter_map(|(p, q)| {
-            if boxes[p].2 {
-                Some((p, q))
-            } else if boxes[q].2 {
-                Some((q, p))
-            } else {
-                None
-            }
-        })
-        .collect();
-    visits.sort_unstable();
-    visits
-}
-
-/// Auto-creates legacy surface joints (`Rotate` for `Hinge=6`, `RotateV` for
-/// `Motor=7`, `RotateP` for `SteppingMotor=8`, `Weld` for `Weld=2`, `Glue` for
-/// `Glue=1`, and `Snap` for `Studs=3`/`Inlet=4`/`Universal=5`) between touching
-/// unjoined `BasePart`s under `Workspace` when a play session starts, matching
-/// Studio's `RBX::DataModelLoad::processAfterLoad` -> `RBX::Workspace::joinAll`
-/// (`AutoJoinJoinAll`): every part with any
-/// non-`Smooth` / non-`SmoothNoOutlines` surface runs `createAutoJoints`.
-pub fn make_explicit_surface_joints_in_doc(d: &mut Document) {
-    let Some(ws) = d.workspace() else { return };
-    let is_joinable = |s: u32| !matches!(s, 0 | 10);
-    let mut all_parts: Vec<(Ref, (Xform, Vec3), Vec3, Vec3, [u32; 6], bool)> = Vec::new();
-    let mut existing: HashSet<(Ref, Ref)> = HashSet::default();
-    for inst in d.dom.descendants_of(ws) {
-        let r = inst.referent();
-        if doc::is_a(&inst.class, "BasePart") && inst.class != "Terrain" {
-            let Some(obb) = part_obb(d, r) else { continue };
-            let shape = if inst.class == "Part" {
-                roblox_editor_render::scene::enum_u32(d.prop(r, "Shape")).unwrap_or(1)
-            } else {
-                1
-            };
-            let mut surfs = [0u32; 6];
-            let mut has_joinable = false;
-            for f in 0..6 {
-                // Curved faces on Ball (all faces) and Cylinder (non-endcap faces:
-                // Top=1, Back=2, Bottom=4, Front=5) never form legacy surface joints.
-                let curved = shape == 0 || (shape == 2 && !matches!(f, 0 | 3));
-                let s = if curved {
-                    0
-                } else {
-                    roblox_editor_render::scene::enum_u32(d.prop(r, surface_prop(f))).unwrap_or(0)
-                };
-                surfs[f] = s;
-                if is_joinable(s) {
-                    has_joinable = true;
-                }
-            }
-            // Fast conservative world AABB for pair culling.
-            let h = obb.1 * 0.5;
-            let r_abs = obb.0.rot.abs();
-            let ext = r_abs * h + Vec3::splat(0.1);
-            all_parts.push((r, obb, obb.0.pos - ext, obb.0.pos + ext, surfs, has_joinable));
-        } else if doc::is_a(&inst.class, "JointInstance") || inst.class == "WeldConstraint" {
-            let p0 = match d.prop(r, "Part0") { Some(Variant::Ref(x)) if x.is_some() => Some(x), _ => None };
-            let p1 = match d.prop(r, "Part1") { Some(Variant::Ref(x)) if x.is_some() => Some(x), _ => None };
-            if let (Some(a), Some(b)) = (p0, p1) {
-                existing.insert((a, b));
-                existing.insert((b, a));
-            }
-        } else if doc::is_a(&inst.class, "Constraint") {
-            let att_part = |name: &str| {
-                let Variant::Ref(a) = d.prop(r, name)? else { return None };
-                let p = d.dom.get_by_ref(a)?.parent();
-                doc::is_a(&d.dom.get_by_ref(p)?.class, "BasePart").then_some(p)
-            };
-            if let (Some(a), Some(b)) = (att_part("Attachment0"), att_part("Attachment1")) {
-                existing.insert((a, b));
-                existing.insert((b, a));
-            }
-        }
-    }
-    if !all_parts.iter().any(|p| p.5) {
-        return;
-    }
-    let boxes: Vec<(Vec3, Vec3, bool)> = all_parts.iter().map(|p| (p.2, p.3, p.5)).collect();
-    let mut specs: Vec<(&'static str, Ref, Ref, Xform, Xform, f32, f32)> = Vec::new();
-    for (i, j) in surface_joint_candidates(&boxes) {
-        let (b, ob, _, _, sb_arr, _) = &all_parts[i];
-        let (a, oa, _, _, sa_arr, _) = &all_parts[j];
-        if existing.contains(&(*b, *a)) {
-            continue;
-        }
-        let Some((fb, fa)) = touching_faces(ob, oa) else { continue };
-        let sb = sb_arr[fb];
-        let sa = sa_arr[fa];
-        if !is_joinable(sb) && !is_joinable(sa) {
-            continue;
-        }
-        let Some((cls, p0_is_a)) = surface_joint_spec(sb, sa) else { continue };
-        existing.insert((*b, *a));
-        existing.insert((*a, *b));
-        let (p0, p1, c0, c1, hu, hv) = if p0_is_a {
-            let (c0, c1, hu, hv) = contact_joint_frames(oa, fa, ob, fb);
-            (*a, *b, c0, c1, hu, hv)
-        } else {
-            let (c0, c1, hu, hv) = contact_joint_frames(ob, fb, oa, fa);
-            (*b, *a, c0, c1, hu, hv)
-        };
-        specs.push((cls, p0, p1, c0, c1, hu, hv));
-    }
-    for (cls, p0, p1, c0, c1, hu, hv) in specs {
-        let mut ib = rbx_dom_weak::InstanceBuilder::new(cls)
-            .with_name(cls)
-            .with_property("Part0", Variant::Ref(p0))
-            .with_property("Part1", Variant::Ref(p1))
-            .with_property("C0", Variant::CFrame(c0.to_cframe()))
-            .with_property("C1", Variant::CFrame(c1.to_cframe()));
-        if cls == "Glue" {
-            let v3 = |x: f32, y: f32| Variant::Vector3(rbx_dom_weak::types::Vector3::new(x, y, 0.0));
-            ib = ib
-                .with_property("F0", v3(-hu, -hv))
-                .with_property("F1", v3(-hu, hv))
-                .with_property("F2", v3(hu, hv))
-                .with_property("F3", v3(hu, -hv));
-        }
-        d.dom.insert(p0, ib);
-    }
 }
 
 /// Welds parts of `set` to the `others` whose faces they sit on (mode 0
@@ -4477,60 +4220,6 @@ fn destroy(lua: &Lua, r: Ref) -> mlua::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn surface_joint_candidates_match_the_full_scan() {
-        fn full_scan(boxes: &[(Vec3, Vec3, bool)]) -> Vec<(usize, usize)> {
-            let mut out = Vec::new();
-            for i in (0..boxes.len()).filter(|&i| boxes[i].2) {
-                let (b_min, b_max, _) = boxes[i];
-                for (j, &(a_min, a_max, a_joinable)) in boxes.iter().enumerate() {
-                    if j == i || (a_joinable && j < i) {
-                        continue;
-                    }
-                    if b_max.x < a_min.x || a_max.x < b_min.x
-                        || b_max.y < a_min.y || a_max.y < b_min.y
-                        || b_max.z < a_min.z || a_max.z < b_min.z
-                    {
-                        continue;
-                    }
-                    out.push((i, j));
-                }
-            }
-            out
-        }
-        let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
-        let mut next = move || {
-            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
-            (seed >> 33) as u32
-        };
-        let mut touching = 0;
-        for case in 0..400 {
-            let n = (next() % 70) as usize;
-            let boxes: Vec<(Vec3, Vec3, bool)> = (0..n)
-                .map(|_| {
-                    let pick = next() % 40;
-                    let c = Vec3::new((next() % 12) as f32, (next() % 4) as f32, (next() % 12) as f32);
-                    let h = Vec3::new((next() % 3) as f32 * 0.5, (next() % 3) as f32 * 0.5, (next() % 3) as f32 * 0.5);
-                    let (mut min, mut max) = (c - h, c + h);
-                    match pick {
-                        0 => min.x = f32::NAN,
-                        1 => max.y = f32::NAN,
-                        2 => std::mem::swap(&mut min.x, &mut max.x),
-                        3 => min.x = f32::NEG_INFINITY,
-                        4 => max.x = f32::INFINITY,
-                        5 => (min.x, max.x) = (-0.0, 0.0),
-                        _ => {}
-                    }
-                    (min, max, next() % 3 != 0)
-                })
-                .collect();
-            let expected = full_scan(&boxes);
-            touching += expected.len();
-            assert_eq!(surface_joint_candidates(&boxes), expected, "case {case}");
-        }
-        assert!(touching > 5_000, "the layouts must touch often: {touching}");
-    }
-
     use super::*;
     use crate::runtime::{RunMode, Runtime, World};
 

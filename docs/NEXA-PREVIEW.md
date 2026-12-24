@@ -79,6 +79,12 @@ PREVIEW_GPU=hardware PREVIEW_GPU_LOSS=webgl2 node checks/nexa-preview/check.mjs
 PREVIEW_GPU=hardware PREVIEW_GPU_LOSS=webgpu node checks/nexa-preview/check.mjs
 ```
 
+Every browser check starts Chrome through `checks/browser.mjs`: it draws with SwiftShader,
+WebGL2 and WebGPU alike, and never opens a graphics card. Only `PREVIEW_GPU=hardware`
+draws on the real one. Chrome's flags alone are not enough: with WebGPU it loads every
+installed Vulkan driver to list the adapters, and the driver opens the cards.
+`VK_LOADER_DRIVERS_SELECT` leaves them out.
+
 Before every push that touches `web/preview`, `web/audio.js` or the player, open a
 packed player: a page that parses and passes its tests can still fail to load.
 
@@ -135,7 +141,9 @@ large place or starting Play never holds the page or an embedding page that
 shares its process. The worker unpacks and compiles the runtime, reads the
 place, runs the game and starts the workers that decode textures, meshes and
 animation clips, each only when there is something to decode (it holds the
-runtime's memory again). The scripts' worker asks this one for its clips. The page
+runtime's memory again). The scripts' worker asks this one for its clips. It comes
+up while this one reads the place, takes over the same bytes instead of a copy, and then
+compiles the engine's own Luau, which no Play has to do again. The page
 (`web/preview/page.js`) forwards input and the canvas size, polls gamepads,
 holds the pointer lock and the hidden text field for game text boxes, and
 plays sound, which workers cannot do. `web/preview/worker.js` is the other

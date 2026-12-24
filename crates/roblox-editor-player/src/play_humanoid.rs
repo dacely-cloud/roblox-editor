@@ -508,14 +508,18 @@ impl Game {
                 s.physics.set_humanoid_velocity(model, Some(*v), None);
             }
         }
-        // … and AssemblyAngularVelocity (T16: a Ragdoll given a spin).
+        // … and AssemblyAngularVelocity (T16: a Ragdoll given a spin) and angular impulses.
         if let Some(cid) = s.other_doc.as_ref().map(|d| d.id) {
-            let spins = roblox_editor_physics::physics::live::take_spin_sets_of(cid, |r| {
+            let spins = roblox_editor_physics::physics::live::take_spins_of(cid, |r| {
                 s.map.c2s.get(&r).is_some_and(|sr| s.physics.hums.of_part.get(sr) == Some(&model))
             });
             if !char_server_owned {
-                if let Some((_, w)) = spins.last() {
-                    s.physics.set_humanoid_velocity(model, None, Some(*w));
+                for (r, w, add) in spins {
+                    if add {
+                        s.physics.set_spin(s.map.c2s[&r], w, true);
+                    } else {
+                        s.physics.set_humanoid_velocity(model, None, Some(w));
+                    }
                 }
             }
         }
@@ -581,8 +585,7 @@ impl Game {
             return;
         }
         let (_, auto_rotate) = self.client_move_request(humanoid);
-        let sit = matches!(self.doc.prop(humanoid, "Sit"), Some(Variant::Bool(true)))
-            || matches!(self.owned_humanoid_prop(humanoid, "Sit"), Some(Variant::Bool(true)));
+        let sit = self.humanoid_told(humanoid, "Sit");
         if !auto_rotate || sit {
             return;
         }
@@ -691,6 +694,28 @@ impl Game {
         Some(d.unwrap_or(-cf.rot.z_axis))
     }
 
+    /// A server script moved the root of a character whose owner hears of it
+    /// later: the write goes on its way, and those that have arrived move it.
+    fn hum_server_places(&mut self) {
+        let Some(s) = self.play.as_mut() else { return };
+        // (The server took the character: it is where the server has it, and
+        // no write from before may move it once its player has it back.)
+        if s.character_server_owned(&self.doc) {
+            s.game.placed.clear();
+        }
+        if !s.owner_hears_late(&self.doc) {
+            return;
+        }
+        let Some((root, last)) = s.character.as_ref().map(|c| (c.rig.root, c.last_root)) else { return };
+        let moved = roblox_editor_render::scene::xform_of(&self.doc, root).zip(last).filter(|(xf, last)| {
+            !xf.pos.abs_diff_eq(last.pos, 1e-4) || !xf.rot.abs_diff_eq(last.rot, 1e-4)
+        });
+        if let Some((xf, _)) = moved {
+            self.place_character_late(root, xf);
+        }
+        self.take_character_places(root);
+    }
+
     /// The root scripts put on either side since the last published pose.
     /// Studio drops owner poses older than a server CFrame write until the
     /// client acknowledges it.
@@ -709,7 +734,11 @@ impl Game {
         let changed = |xf: &Xform| {
             (xf.pos - last.pos).length() > 1e-4 || !(xf.rot - last.rot).abs_diff_eq(Mat3::ZERO, 1e-4)
         };
-        let next = server.filter(changed).or_else(|| client().filter(changed));
+        // (A server's write that is still on its way: `hum_server_places`.)
+        let next = server
+            .filter(|_| !s.owner_hears_late(doc))
+            .filter(changed)
+            .or_else(|| client().filter(changed));
         if let Some(xf) = next {
             if roblox_editor_physics::physics::hum_debug() {
                 eprintln!("HUMDBG teleport from {:?} to {:?} (client {:?} server {:?})",
@@ -921,6 +950,7 @@ impl Game {
             let _scope = roblox_editor_core::bench::scope("hum_body_refresh");
             self.ensure_hum_body(model, root);
         }
+        self.hum_server_places();
         // A script moved the root (PivotTo, CFrame, either side): the body
         // goes there (Roblox moves the whole assembly).
         {
@@ -975,6 +1005,7 @@ impl Game {
         };
         let max_slope = self.owned_humanoid_f32(humanoid, "MaxSlopeAngle", mech::MAX_SLOPE_DEG);
         let (move_dir, auto_rotate) = self.client_move_request(humanoid);
+        self.take_character_orders(humanoid);
         let (target, mut jump_req, at) = self
             .play
             .as_mut()
@@ -1052,10 +1083,8 @@ impl Game {
                 ch.last_root = Some(xf);
             }
         }
-        let sit = matches!(self.doc.prop(humanoid, "Sit"), Some(Variant::Bool(true)))
-            || matches!(self.owned_humanoid_prop(humanoid, "Sit"), Some(Variant::Bool(true)));
-        let platform = matches!(self.doc.prop(humanoid, "PlatformStand"), Some(Variant::Bool(true)))
-            || matches!(self.owned_humanoid_prop(humanoid, "PlatformStand"), Some(Variant::Bool(true)));
+        let sit = self.humanoid_told(humanoid, "Sit");
+        let platform = self.humanoid_told(humanoid, "PlatformStand");
         // The owner's Health (a LocalScript setting Health = 0 kills its
         // character, as in Studio's T14 probe).
         let health = self.owned_humanoid_f32(humanoid, "Health", 100.0).min(self.humanoid_f32(humanoid, "Health", 100.0));
@@ -2069,6 +2098,7 @@ impl Game {
     /// it, so a game that walks a pinned (Anchored) character along a path
     /// from its simulation saw it stand still.
     pub(super) fn hum_sim_root_writes(&mut self) {
+        self.hum_server_places();
         let Some(s) = self.play.as_mut() else { return };
         let Some(xf) = Self::hum_written_root(&self.doc, s) else { return };
         let Some((model, root, unseated)) = s.character.as_ref().map(|c| (c.model, c.rig.root, c.seat.is_none())) else {
@@ -2106,6 +2136,7 @@ impl Game {
             self.swap_client(idx);
             let Some(s) = self.play.as_mut() else { continue };
             let char_server_owned = s.character_server_owned(&self.doc);
+            let late = s.owner_hears_late(&self.doc);
             let Some(ch) = s.character.as_mut() else { continue };
             let Some((server_was, client_was)) = ch.dynamic.roots_seen.take() else { continue };
             let root = ch.rig.root;
@@ -2122,7 +2153,11 @@ impl Game {
             };
             // (The body may have just moved to a server write the client copy hasn't
             // had yet: each side against its own value; the server's write first.)
-            ch.dynamic.script_root = moved(server, server_was).or_else(|| moved(client, client_was));
+            let by_server = moved(server, server_was);
+            ch.dynamic.script_root = by_server.filter(|_| !late).or_else(|| moved(client, client_was));
+            if let Some(xf) = by_server.filter(|_| late) {
+                self.place_character_late(root, xf);
+            }
         }
         self.swap_client(prev);
     }

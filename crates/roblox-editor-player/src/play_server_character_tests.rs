@@ -664,15 +664,23 @@ fn server_bind_to_simulation_jump_overwritten_by_player_module() {
     );
 }
 
-/// Studio 0.750 parity (`Workspace::joinAll` / `BasePart::applyImpulse`):
-/// 1. Parts with default `Studs`/`Inlet` surfaces touching at Play start get a
-///    `Snap` joint, so unanchoring `ImpulseBox` leaves it grounded to `Floor`
-///    and `ApplyImpulse` produces zero motion (`ServerAuthorityPhysics.rbxlx`).
-/// 2. Truly unjoined (`Smooth`) parts unanchored and given `ApplyImpulse` in
-///    the same `BindToSimulation` frame still receive the impulse and move.
+/// Parts that a script made (studs on top, inlets below), resting on each
+/// other when Play starts:
+/// 1. In a file from before places carried their joints they get a `Snap` when
+///    it is opened: the unanchored `ImpulseBox` stays grounded to `Floor` and
+///    `ApplyImpulse` moves nothing (Studio 0.750, `ServerAuthorityPhysics.rbxlx`).
+///    In any other place nothing joins them, and the box flies.
+/// 2. `Smooth` parts unanchored and given `ApplyImpulse` in the same
+///    `BindToSimulation` frame receive the impulse and move.
 /// 3. Non-finite (`math.huge` / `NaN`) impulses are ignored without corrupting velocity.
 #[test]
-fn surface_auto_join_snap_and_same_frame_apply_impulse() {
+fn surfaces_join_only_in_older_files_and_same_frame_apply_impulse() {
+    for older in [false, true] {
+        impulse_on_resting_boxes(older);
+    }
+}
+
+fn impulse_on_resting_boxes(older: bool) {
     use rbx_dom_weak::{InstanceBuilder, types::{CFrame, Enum, Matrix3, Variant, Vector3}};
 
     let mut game = Game::new(None);
@@ -699,7 +707,7 @@ fn surface_auto_join_snap_and_same_frame_apply_impulse() {
             .with_property("CFrame", cf(20.0, 13.0, -20.0))
             .with_property("Size", sz(4.0, 4.0, 4.0)),
     );
-    // SmoothBox: explicit Smooth surfaces (0) so Workspace::joinAll does NOT snap it to Floor.
+    // SmoothBox: explicit Smooth surfaces (0) never joined to Floor.
     game.doc.dom.insert(
         ws,
         InstanceBuilder::new("Part")
@@ -710,6 +718,15 @@ fn surface_auto_join_snap_and_same_frame_apply_impulse() {
             .with_property("CFrame", cf(-20.0, 13.0, -20.0))
             .with_property("Size", sz(4.0, 4.0, 4.0)),
     );
+
+    let mut file = String::from_utf8(game.doc.encode_all(true).unwrap()).unwrap();
+    if older {
+        for mark in [r#"<Meta name="ExplicitAutoJoints">true</Meta>"#, r#"<bool name="ExplicitAutoJoints">true</bool>"#] {
+            assert!(file.contains(mark), "{mark}");
+            file = file.replace(mark, "");
+        }
+    }
+    game.doc = roblox_editor_core::doc::Document::from_place_bytes(file.as_bytes(), "boxes.rbxlx".into()).unwrap();
 
     game.start_play_joined();
     let ctx = egui::Context::default();
@@ -741,10 +758,14 @@ fn surface_auto_join_snap_and_same_frame_apply_impulse() {
 
     let imp_z = num(&mut game, Side::Server, "workspace.ImpulseBox.Position.Z");
     let imp_vz = num(&mut game, Side::Server, "workspace.ImpulseBox.AssemblyLinearVelocity.Z");
-    assert!(
-        (imp_z - (-20.0)).abs() < 0.01 && imp_vz.abs() < 0.01,
-        "Studs/Inlet-snapped ImpulseBox must stay stationary: Z={imp_z} Vz={imp_vz}"
-    );
+    if older {
+        assert!(
+            (imp_z - (-20.0)).abs() < 0.01 && imp_vz.abs() < 0.01,
+            "Studs/Inlet-snapped ImpulseBox must stay stationary: Z={imp_z} Vz={imp_vz}"
+        );
+    } else {
+        assert!(imp_z.is_finite() && imp_z > -18.5, "nothing holds ImpulseBox: Z={imp_z}");
+    }
 
     let smooth_z = num(&mut game, Side::Server, "workspace.SmoothBox.Position.Z");
     assert!(

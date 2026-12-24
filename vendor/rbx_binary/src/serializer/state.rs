@@ -721,8 +721,16 @@ impl<'dom, 'db: 'dom, W: Write> SerializerState<'dom, 'db, W> {
 
     /// Write out any metadata about this file, stored in a chunk named META.
     pub fn serialize_metadata(&mut self) -> Result<(), InnerError> {
-        log::trace!("Writing metadata (currently no-op)");
-        // TODO: There is no concept of metadata in a dom yet.
+        log::trace!("Writing metadata chunk");
+
+        // As Studio marks what it saves: the joints between parts are in the
+        // file, a reader makes none from their surfaces.
+        let mut chunk = ChunkBuilder::new(b"META", self.serializer.compression);
+        chunk.write_le_u32(1)?;
+        chunk.write_string("ExplicitAutoJoints")?;
+        chunk.write_string("true")?;
+        chunk.dump(&mut self.output)?;
+
         Ok(())
     }
 

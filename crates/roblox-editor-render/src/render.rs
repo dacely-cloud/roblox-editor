@@ -1885,6 +1885,10 @@ mod cull_tests {
 
     /// One frame from `cam` looking along `dir`, the sun straight overhead.
     fn draw(r: &mut Renderer, rs: &egui_wgpu::RenderState, cam: Vec3, dir: Vec3) -> RenderStats {
+        draw_at(r, rs, cam, dir, None)
+    }
+
+    fn draw_at(r: &mut Renderer, rs: &egui_wgpu::RenderState, cam: Vec3, dir: Vec3, quality: Option<crate::quality::Profile>) -> RenderStats {
         let view = Mat4::look_to_rh(cam, dir, Vec3::Y);
         let view_rel = Mat4::look_to_rh(Vec3::ZERO, dir, Vec3::Y);
         let proj = Mat4::perspective_rh(1.0, 16.0 / 9.0, 0.1, 1000.0);
@@ -1895,7 +1899,7 @@ mod cull_tests {
         let frame = Frame {
             globals,
             postfx: Default::default(),
-            quality: None,
+            quality,
             cull_view_proj: proj * view,
             fov_y: 1.0,
             lights: &[],
@@ -2471,6 +2475,173 @@ mod cull_tests {
         assert!((moved[0].0 - at).length() < 1.0, "{moved:?}");
         draw(&mut r, &rs, Vec3::ZERO, -Vec3::Z);
         assert!(r.reposed_still_casters().is_empty(), "drawn");
+    }
+
+    /// A body on bones: a trunk, a two-boned arm to each side, the right one
+    /// holding a sword, and a three-boned tail. Its rest box is `extent`.
+    fn boned_body(extent: Vec3) -> (crate::skin::Base, [(usize, Vec3); 9]) {
+        // Each bone's parent and joint; the trunk is its own parent.
+        let bones = [
+            (0, Vec3::ZERO),
+            (0, Vec3::new(-0.6, 1.4, 0.0)),
+            (1, Vec3::new(-1.5, 1.4, 0.0)),
+            (0, Vec3::new(0.6, 1.4, 0.0)),
+            (3, Vec3::new(1.5, 1.4, 0.0)),
+            (4, Vec3::new(2.4, 1.4, 0.0)),
+            (0, Vec3::new(0.0, -0.8, 0.4)),
+            (6, Vec3::new(0.0, -0.8, 1.6)),
+            (7, Vec3::new(0.0, -0.8, 2.8)),
+        ];
+        // From, to, half thickness, and the bones along it.
+        let limbs: [(Vec3, Vec3, f32, &[usize]); 5] = [
+            (Vec3::new(0.0, -2.8, 0.0), Vec3::new(0.0, 2.8, 0.0), 0.55, &[0]),
+            (Vec3::new(-0.6, 1.4, 0.0), Vec3::new(-2.4, 1.4, 0.0), 0.2, &[1, 2]),
+            (Vec3::new(0.6, 1.4, 0.0), Vec3::new(2.4, 1.4, 0.0), 0.2, &[3, 4]),
+            (Vec3::new(2.4, 0.2, 0.0), Vec3::new(2.4, 2.9, 0.0), 0.07, &[5]),
+            (Vec3::new(0.0, -0.8, 0.4), Vec3::new(0.0, -0.8, 3.9), 0.12, &[6, 7, 8]),
+        ];
+        const STEPS: usize = 12;
+        let (mut positions, mut corner_bones, mut corner_weights) = (Vec::new(), Vec::new(), Vec::new());
+        for (from, to, thick, along) in limbs {
+            let axis = (to - from).normalize();
+            let (u, v) = axis.any_orthonormal_pair();
+            let mut corner = |step: usize, side: usize| {
+                let t = step as f32 / STEPS as f32;
+                let (a, b) = [(1.0, 1.0), (-1.0, 1.0), (-1.0, -1.0), (1.0, -1.0)][side % 4];
+                positions.push((from.lerp(to, t) + (u * a + v * b) * thick) / extent);
+                let at = (t * along.len() as f32 - 0.5).clamp(0.0, along.len() as f32 - 1.0);
+                let (low, part) = (at as usize, at.fract());
+                corner_bones.push([along[low] as u16, along[(low + 1).min(along.len() - 1)] as u16, 0, 0]);
+                corner_weights.push([1.0 - part, part, 0.0, 0.0]);
+            };
+            for step in 0..STEPS {
+                for side in 0..4 {
+                    for (up, round) in [(0, 0), (1, 0), (1, 1), (0, 0), (1, 1), (0, 1)] {
+                        corner(step + up, side + round);
+                    }
+                }
+            }
+            for step in [0, STEPS] {
+                for side in [0, 1, 2, 0, 2, 3] {
+                    corner(step, side);
+                }
+            }
+        }
+        let corners = positions.len() as u32;
+        let base = crate::skin::Base {
+            normals: vec![Vec3::Y; positions.len()],
+            uvs: positions.iter().map(|p| p.truncate()).collect(),
+            colors: Vec::new(),
+            extent,
+            center: Vec3::ZERO,
+            skin: roblox_editor_core::mesh::Skin {
+                bones: Vec::new(),
+                corner_bones,
+                corner_weights,
+                corner_vertex: (0..corners).collect(),
+                vertex_bones: Vec::new(),
+                vertex_weights: Vec::new(),
+            },
+            firsts: (0..corners).collect(),
+            corner_unique: (0..corners).collect(),
+            facs: None,
+            whole: true,
+            positions,
+        };
+        (base, bones)
+    }
+
+    /// A Highlight's outline around a body on bones is never cut off by the
+    /// box it is drawn in: in wide moves, half outside the picture, behind a
+    /// wall and at low and high quality the picture is byte for byte the one
+    /// with every body given the whole picture.
+    #[test]
+    fn a_boned_bodys_outline_is_never_cut_off() {
+        let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((mut r, rs, block)) = setup() else {
+            eprintln!("no GPU adapter here: skipped");
+            return;
+        };
+        if !r.can_skin_gpu() {
+            eprintln!("no compute skinning here: skipped");
+            return;
+        }
+        let extent = Vec3::new(6.0, 6.0, 8.0);
+        let (base, bones) = boned_body(extent);
+        let mut seed = 7u32;
+        let mut random = move |reach: f32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            ((seed >> 8) as f32 / (1u32 << 24) as f32 * 2.0 - 1.0) * reach
+        };
+        let bodies = [Vec3::new(-2.5, 3.0, 0.0), Vec3::new(2.5, 3.0, -3.0), Vec3::new(0.0, 3.0, 4.0)];
+        let refs = [Ref::new(), Ref::new(), Ref::new()];
+        let mut slots = [None; 3];
+        r.set_item(Ref::new(), vec![part(block, MeshKind::Block, Vec3::new(2.0, 2.0, 1.0), Vec3::new(2.0, 4.0, 0.5))]);
+        let (mut outlined, mut cut_seen) = (0, 0);
+        for shot in 0..48 {
+            for (k, at) in bodies.iter().enumerate() {
+                let mut palette: Vec<Xform> = Vec::new();
+                for (b, (parent, joint)) in bones.iter().enumerate() {
+                    let turn = glam::Mat3::from_euler(glam::EulerRot::XYZ, random(1.6), random(1.6), random(1.6));
+                    // (a jump lifts the trunk well out of the rest box)
+                    let own = Xform { pos: *joint - turn * *joint, rot: turn };
+                    palette.push(if b == 0 {
+                        Xform { pos: Vec3::new(random(2.0), 3.0 + random(3.0), random(2.0)), rot: turn }
+                    } else {
+                        let p = palette[*parent];
+                        Xform { pos: p.pos + p.rot * own.pos, rot: p.rot * own.rot }
+                    });
+                }
+                let req = crate::skin_gpu::Request { key: "boned body", base: &base, palette: &palette, scale: Vec3::ONE, origin: Vec3::ZERO };
+                let slot = r.skin_mesh(&rs.device, slots[k], &req);
+                slots[k] = Some(slot);
+                let turned = Xform { pos: *at, rot: glam::Mat3::from_rotation_y(random(3.0)) };
+                r.set_item(refs[k], vec![PartDraw { custom_mesh: Some(slot), xf: turned, ..part(block, MeshKind::Block, *at, extent) }]);
+            }
+            let cam = Vec3::new(random(12.0), 5.0 + random(4.0), 9.0 + random(7.0));
+            let aim = Vec3::new(random(9.0), 5.0 + random(6.0), 0.0);
+            let dir = (aim - cam).normalize();
+            let list: Vec<crate::highlight::HighlightDraw> = (0..3)
+                .map(|k| crate::highlight::HighlightDraw {
+                    items: vec![refs[k]],
+                    fill: [1.0, 0.2 * k as f32, 0.0, 0.5],
+                    outline: [1.0; 4],
+                    on_top: (k + shot) % 2 == 0,
+                    outline_px: 0.0,
+                    include_invisible: false,
+                })
+                .collect();
+            let level = if shot % 4 < 2 { 3 } else { 21 };
+            let mut picture = |r: &mut Renderer, list: &[crate::highlight::HighlightDraw]| {
+                draw_at(r, &rs, cam, dir, Some(crate::quality::Profile::at(level)));
+                r.draw_highlights(&rs, list);
+                r.read_frame(&rs).expect("read_frame").2
+            };
+            let differ = |a: &[u8], b: &[u8]| a.chunks_exact(4).zip(b.chunks_exact(4)).filter(|(a, b)| a != b).count();
+            let plain = picture(&mut r, &[]);
+            assert_eq!(differ(&plain, &picture(&mut r, &[])), 0, "shot {shot}: two pictures of one moment differ");
+            let tight = picture(&mut r, &list);
+            r.skin.resize_boxes(None);
+            let whole = picture(&mut r, &list);
+            assert_eq!(differ(&tight, &whole), 0, "shot {shot} at level {level}: the box cuts the outline");
+            outlined += usize::from(differ(&plain, &whole) > 500);
+        }
+        // (the comparison does see a cut: boxes far too small)
+        for shot in 0..4 {
+            let list = [crate::highlight::HighlightDraw { items: refs.to_vec(), fill: [1.0; 4], outline: [1.0; 4], on_top: true, outline_px: 0.0, include_invisible: false }];
+            let cam = Vec3::new(shot as f32 * 4.0 - 6.0, 6.0, 22.0);
+            let mut picture = |r: &mut Renderer| {
+                draw_at(r, &rs, cam, (Vec3::Y * 5.0 - cam).normalize(), None);
+                r.draw_highlights(&rs, &list);
+                r.read_frame(&rs).expect("read_frame").2
+            };
+            r.skin.resize_boxes(None);
+            let whole = picture(&mut r);
+            r.skin.resize_boxes(Some(0.1));
+            cut_seen += usize::from(picture(&mut r) != whole);
+        }
+        assert!(outlined >= 24, "only {outlined} shots show a highlighted body");
+        assert_eq!(cut_seen, 4);
     }
 
     /// A shot's statistics count the still parts drawn into the sun's
@@ -4216,7 +4387,11 @@ struct ViewportPipelines {
     /// opaque_plain further specialised to a frame's globals (shader.wgsl
     /// SPEC_GLOBALS, render.rs spec_mask), made on a worker the first time a
     /// mask is seen (None while it compiles: opaque_plain draws meanwhile).
+    #[cfg(not(target_arch = "wasm32"))]
     plain_spec: std::sync::Arc<std::sync::Mutex<HashMap<u32, Option<[wgpu::RenderPipeline; 2]>>>>,
+    /// The same in a browser (`browser_spec`), by mask, textured and two-sided.
+    #[cfg(target_arch = "wasm32")]
+    plain_spec: std::cell::RefCell<HashMap<(u32, bool, bool), (wgpu::RenderPipeline, crate::ahead::Ticket)>>,
     plain_src: (std::sync::Arc<String>, wgpu::PipelineLayout, wgpu::MultisampleState),
     transparent_culled: std::sync::OnceLock<wgpu::RenderPipeline>,
     glass: std::sync::OnceLock<wgpu::RenderPipeline>,
@@ -5159,17 +5334,17 @@ impl ViewportPipelines {
     }
 
     pub(crate) fn linear_opaque(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
-        self.linear_opaque.get_or_init(|| {
+        self.linear_opaque.get_or_init(|| crate::ahead::make(|| {
             let buffers = part_vertex_buffers();
             self.make_linear(device, "parts-linear", "vs_part", "fs_part", &buffers, wgpu::PrimitiveTopology::TriangleList, Some(wgpu::Face::Back), true, wgpu::CompareFunction::Greater, None, Default::default())
-        })
+        }))
     }
 
     pub(crate) fn linear_opaque_two_sided(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
-        self.linear_opaque_two_sided.get_or_init(|| {
+        self.linear_opaque_two_sided.get_or_init(|| crate::ahead::make(|| {
             let buffers = part_vertex_buffers();
             self.make_linear(device, "parts-linear-two-sided", "vs_part", "fs_part", &buffers, wgpu::PrimitiveTopology::TriangleList, None, true, wgpu::CompareFunction::Greater, None, Default::default())
-        })
+        }))
     }
 
     pub(crate) fn linear_cutout(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
@@ -5185,25 +5360,25 @@ impl ViewportPipelines {
     }
 
     pub(crate) fn linear_transparent(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
-        self.linear_transparent.get_or_init(|| {
+        self.linear_transparent.get_or_init(|| crate::ahead::make(|| {
             let buffers = part_vertex_buffers();
             self.make_linear(device, "parts-transparent-linear", "vs_part", "fs_part", &buffers, wgpu::PrimitiveTopology::TriangleList, None, false, wgpu::CompareFunction::GreaterEqual, Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), Default::default())
-        })
+        }))
     }
 
     pub(crate) fn linear_transparent_culled(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
-        self.linear_transparent_culled.get_or_init(|| {
+        self.linear_transparent_culled.get_or_init(|| crate::ahead::make(|| {
             let buffers = part_vertex_buffers();
             self.make_linear(device, "parts-transparent-culled-linear", "vs_part", "fs_part", &buffers, wgpu::PrimitiveTopology::TriangleList, Some(wgpu::Face::Back), false, wgpu::CompareFunction::GreaterEqual, Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), Default::default())
-        })
+        }))
     }
 
     pub(crate) fn linear_decal_color(&self, device: &wgpu::Device, cull_back: usize) -> &wgpu::RenderPipeline {
-        self.linear_decal_color[cull_back].get_or_init(|| {
+        self.linear_decal_color[cull_back].get_or_init(|| crate::ahead::make(|| {
             let cull = if cull_back == 0 { None } else { Some(wgpu::Face::Back) };
             let buffers = part_vertex_buffers();
             self.make_linear(device, "decal colour linear", "vs_part", "fs_part", &buffers, wgpu::PrimitiveTopology::TriangleList, cull, false, wgpu::CompareFunction::GreaterEqual, Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), self.decal_bias())
-        })
+        }))
     }
 
     /// Eagerly compiles all optional pipelines. Called on the desktop
@@ -5267,7 +5442,8 @@ fn spec_pipelines_forced() -> bool {
 
 /// Whether plain opaque runs should use specialised fs_part pipelines
 /// (shader.wgsl SPEC_*). On by default on desktop non-GL backends except
-/// Intel Mesa ANV (where FMA fusion rounds one test-place pixel by 1/255).
+/// Intel Mesa ANV (where FMA fusion rounds one test-place pixel by 1/255),
+/// and in browsers except on phones.
 /// ROBLOX_EDITOR_NO_SPEC_PIPELINE disables; ROBLOX_EDITOR_SPEC_PIPELINE forces on.
 fn spec_pipelines_for(device: &wgpu::Device) -> bool {
     static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -5277,17 +5453,29 @@ fn spec_pipelines_for(device: &wgpu::Device) -> bool {
     if spec_pipelines_forced() {
         return true;
     }
-    if cfg!(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))
-        || crate::gpu_caps::single_context_backend(device)
-    {
+    let info = device.adapter_info();
+    // (a browser compiles beside the picture, on OpenGL too: ahead.rs)
+    if cfg!(target_arch = "wasm32") {
+        return !crate::gpu_caps::is_mobile_gpu_renderer(&info.name, "") && !crate::gpu_caps::is_low_vram_global();
+    }
+    if cfg!(any(target_os = "ios", target_os = "android")) || crate::gpu_caps::single_context_backend(device) {
         return false;
     }
-    let info = device.adapter_info();
     let is_intel_anv = info.backend == wgpu::Backend::Vulkan
         && (info.vendor == 0x8086 || info.driver.contains("Intel"));
     // Compiling extra SPEC_MASK variants can exhaust the remaining GPU
     // budget on a busy Vulkan device. The general shader draws these parts.
     !is_intel_anv && !(info.backend == wgpu::Backend::Vulkan && crate::gpu_caps::is_low_vram_global())
+}
+
+fn highlight_pass(device: &wgpu::Device, samples: u32) -> crate::highlight::HighlightPass {
+    crate::with_shader_stack(|| {
+        crate::ahead::soft(|| crate::highlight::HighlightPass::new(device, DISPLAY_FORMAT, DEPTH_FORMAT, samples, std::mem::size_of::<Vertex>() as u64))
+    })
+}
+
+fn forcefield_pass(rs: &egui_wgpu::RenderState, samples: u32) -> crate::forcefield::ForceFieldPass {
+    crate::with_shader_stack(|| crate::ahead::soft(|| crate::forcefield::ForceFieldPass::new(&rs.device, &rs.queue, SCENE_FORMAT, samples)))
 }
 
 /// The frame-wide conditions fs_part branches on (shader.wgsl SPEC_MASK).
@@ -5377,15 +5565,30 @@ fn opaque_part_pipeline_inner(
 }
 
 impl ViewportPipelines {
+    /// The pipeline of an opaque run without special kinds, specialised to `mask`. None while
+    /// it compiles beside the pictures, which the general one draws until then.
+    #[cfg(target_arch = "wasm32")]
+    fn browser_spec(&self, device: &wgpu::Device, mask: u32, textured: bool, two_sided: bool) -> Option<wgpu::RenderPipeline> {
+        let mut made = self.plain_spec.borrow_mut();
+        let (pipeline, ticket) = made.entry((mask, textured, two_sided)).or_insert_with(|| {
+            let (base, layout, ms) = &self.plain_src;
+            let src = (std::sync::Arc::new(spec_source(base, textured, false, Some(mask))), layout.clone(), *ms);
+            let pipeline = crate::ahead::make(|| opaque_part_pipeline(device, &src, (!two_sided).then_some(wgpu::Face::Back)));
+            (pipeline, crate::ahead::asked())
+        });
+        ticket.ready().then(|| pipeline.clone())
+    }
+
     /// The plain pipelines specialised to `mask`, once made; asks a worker
     /// to make them the first time (opaque_plain draws until then).
+    #[cfg(not(target_arch = "wasm32"))]
     fn plain_for(&self, device: &wgpu::Device, mask: u32) -> Option<[wgpu::RenderPipeline; 2]> {
-        #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
+        #[cfg(any(target_os = "ios", target_os = "android"))]
         {
             let _ = (device, mask);
             return None;
         }
-        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
         {
             // Compiling GLSL pipelines on a worker holds the shared GL context
             // lock, which times out and panics after 1 s on Windows WGL.
@@ -5516,6 +5719,10 @@ pub struct Renderer {
     depth_copy: std::sync::OnceLock<crate::depth_copy::DepthCopy>,
     /// What `prepare` asked for first, and for which samples a pixel and quality level.
     prepared: Option<(crate::ahead::Ticket, (u32, Option<u8>))>,
+    /// Whether the game shows: only then is anything compiled that merely makes pictures
+    /// faster, so that it holds up no start (`prepare`).
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    shown: bool,
     /// World interfaces and effects the place has.
     kinds: crate::world_gui::Kinds,
     /// Samples a pixel and quality level of the last picture.
@@ -6725,6 +6932,7 @@ impl Renderer {
             glass_layout,
             depth_copy: std::sync::OnceLock::new(),
             prepared: None,
+            shown: false,
             kinds: Default::default(),
             tier: None,
             skipped: 0,
@@ -9223,9 +9431,7 @@ impl Renderer {
                 }
             }
         }
-        let pass = self.forcefield[slot].get_or_insert_with(|| {
-            crate::with_shader_stack(|| crate::ahead::soft(|| crate::forcefield::ForceFieldPass::new(&rs.device, &rs.queue, SCENE_FORMAT, t.samples)))
-        });
+        let pass = self.forcefield[slot].get_or_insert_with(|| forcefield_pass(rs, t.samples));
         let encoder = self
             .post_encoder
             .get_or_insert_with(|| rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("viewport post") }));
@@ -9432,11 +9638,7 @@ impl Renderer {
                 }
             }
         }
-        let pass = self.highlight[slot].get_or_insert_with(|| {
-            crate::with_shader_stack(|| {
-                crate::ahead::soft(|| crate::highlight::HighlightPass::new(&rs.device, DISPLAY_FORMAT, DEPTH_FORMAT, t.samples, std::mem::size_of::<Vertex>() as u64))
-            })
-        });
+        let pass = self.highlight[slot].get_or_insert_with(|| highlight_pass(&rs.device, t.samples));
         let planes = frustum_rel(self.last_view_proj);
         pass.scratch_insts.clear();
         pass.scratch_runs.clear();
@@ -9465,7 +9667,9 @@ impl Renderer {
                         continue;
                     }
                     if all_have_bounds {
-                        if let Some((blo, bhi)) = m.screen_bounds() {
+                        // (a skinned mesh by the pose it is drawn in)
+                        let posed = m.storage.then(|| self.skin.posed_half(ms.checked_sub(BUILTIN_MESHES)? as u32)).flatten();
+                        if let Some((blo, bhi)) = posed.map(|half| (-half, half)).or_else(|| m.screen_bounds()) {
                             let mid = (blo + bhi) * 0.5 * d.size;
                             let half = ((bhi - blo) * 0.5 * d.size).abs();
                             let rot = d.xf.rot;
@@ -9573,7 +9777,7 @@ impl Renderer {
         }
         let Some(t) = self.target.as_ref() else { return };
         let pass = self.adorn[sample_slot(t.samples)].get_or_insert_with(|| {
-            crate::with_shader_stack(|| crate::adorn::AdornPass::new(&rs.device, &rs.queue, DISPLAY_FORMAT, t.samples))
+            crate::with_shader_stack(|| crate::ahead::soft(|| crate::adorn::AdornPass::new(&rs.device, &rs.queue, DISPLAY_FORMAT, t.samples)))
         });
         pass.draw(&rs.device, &rs.queue, &t.depth, &t.display_view, self.last_view_proj, self.last_cam_pos, list);
         if self.pixel_probe.is_recording() {
@@ -9641,44 +9845,76 @@ impl Renderer {
     /// Asks for what every picture at `quality` is drawn with, and for the world interfaces
     /// and effects in `kinds` (`world_gui::Kinds::of`), before the first picture needs them.
     /// Only the browser compiles them meanwhile. False until the first group is ready.
-    pub fn prepare(&mut self, rs: &egui_wgpu::RenderState, quality: Option<crate::quality::Profile>, kinds: crate::world_gui::Kinds) -> bool {
+    ///
+    /// `shown` says that the game shows. What is only likely to be needed belongs into `kinds`
+    /// from then on: it compiles beside the pictures, and the start does not wait for it.
+    pub fn prepare(&mut self, rs: &egui_wgpu::RenderState, quality: Option<crate::quality::Profile>, kinds: crate::world_gui::Kinds, shown: bool) -> bool {
+        self.shown |= shown;
         let device = &rs.device;
         let samples = self.samples(rs, quality);
         let tier = (samples, quality.map(|profile| profile.level()));
-        let ticket = match self.prepared {
-            Some((ticket, before)) if before == tier => ticket,
-            _ => {
-                self.ensure_pipelines(rs, samples);
-                crate::ahead::make(|| self.postfx.ensure_depth_pipes(device, samples));
-                let viewport = self.pipelines(samples);
-                let low = quality.filter(|profile| profile.detail() < 2.0);
-                let low = low.and_then(|profile| viewport.opaque_low(device, usize::from(profile.shadow_tile_divisor() != 0), 0));
-                if low.is_none() {
-                    viewport.opaque(device);
-                    if self.caps.use_depth_prepass() {
-                        viewport.depth_prepass(device, 0);
-                    }
+        let kept = self.prepared.filter(|(_, before)| *before == tier);
+        if kept.is_none() {
+            self.ensure_pipelines(rs, samples);
+            crate::ahead::make(|| self.postfx.ensure_depth_pipes(device, samples));
+            let viewport = self.pipelines(samples);
+            if quality.is_none_or(|profile| profile.ssao()) {
+                viewport.ssao_down(device);
+                viewport.ssao_main(device);
+                viewport.ssao_blur_x(device);
+                viewport.ssao_blur_y(device);
+                viewport.ssao_apply(device);
+            }
+        }
+        let viewport = self.pipelines(samples);
+        let low = quality.filter(|profile| profile.detail() < 2.0);
+        let parts = |two_sided: usize| {
+            if low.and_then(|profile| viewport.opaque_low(device, usize::from(profile.shadow_tile_divisor() != 0), two_sided)).is_none() {
+                if two_sided == 0 { viewport.opaque(device) } else { viewport.opaque_two_sided(device) };
+                if self.caps.use_depth_prepass() {
+                    viewport.depth_prepass(device, two_sided);
                 }
-                if quality.is_none_or(|profile| profile.ssao()) {
-                    viewport.ssao_down(device);
-                    viewport.ssao_main(device);
-                    viewport.ssao_blur_x(device);
-                    viewport.ssao_blur_y(device);
-                    viewport.ssao_apply(device);
-                }
-                let ticket = crate::ahead::asked();
-                self.prepared = Some((ticket, tier));
-                // (the pass now in use belongs to the pictures that go on meanwhile)
-                if self.target.is_none() {
-                    self.configure_world_gui(rs, samples);
-                }
-                ticket
             }
         };
-        if self.kinds != kinds {
-            self.kinds = kinds;
-            if self.target.is_none() {
-                self.configure_world_gui(rs, samples);
+        let ticket = kept.map_or_else(|| {
+            parts(0);
+            // (at another quality, that of all the pictures so far were drawn with)
+            let used = |of: fn(&ViewportPipelines) -> bool| self.pipelines.iter().flatten().any(of);
+            if used(|made| made.opaque_two_sided.get().is_some() || made.opaque_low.iter().flatten().any(|low| low[1].get().is_some())) {
+                parts(1);
+            }
+            if used(|made| made.terrain.get().or(made.terrain_low.as_ref().and_then(|low| low.get())).is_some())
+                && low.and_then(|_| viewport.terrain_low(device)).is_none()
+            {
+                viewport.terrain(device);
+            }
+            if used(|made| made.grass.get().or(made.grass_low.as_ref().and_then(|low| low.get())).is_some())
+                && low.and_then(|_| viewport.grass_low(device)).is_none()
+            {
+                viewport.grass(device);
+            }
+            if used(|made| made.decal_color[0].get().is_some() || made.decal_low.iter().flatten().any(|low| low.get().is_some()))
+                && low.and_then(|profile| viewport.decal_low(device, usize::from(profile.shadow_tile_divisor() != 0))).is_none()
+            {
+                viewport.decal_color(device, 0);
+            }
+            crate::ahead::asked()
+        }, |(ticket, _)| ticket);
+        // (what the first picture turns out to lack, it waits for anyway)
+        if kinds.two_sided {
+            parts(1);
+        }
+        self.prepared = Some((ticket, tier));
+        let new = kept.is_none() || self.kinds != kinds;
+        self.kinds = kinds;
+        // (passes for other samples belong to the pictures that go on meanwhile)
+        if new && self.target.as_ref().is_none_or(|target| target.samples == samples) {
+            self.configure_world_gui(rs, samples);
+            if kinds.highlight {
+                self.highlight[sample_slot(samples)].get_or_insert_with(|| highlight_pass(device, samples));
+            }
+            if kinds.forcefield {
+                self.forcefield[sample_slot(samples)].get_or_insert_with(|| forcefield_pass(rs, samples));
             }
         }
         let ready = ticket.ready();
@@ -12199,6 +12435,10 @@ impl Renderer {
             let low_opaque = frame.quality.filter(|profile| profile.detail() < 2.0 && viewport.has_opaque_low());
             static NO_PLAIN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             let no_debug_view = (viewport.plain_spec_enabled || viewport.opaque_plain.is_some()) && frame.globals.sky_rot[2] <= 0.5 && !*NO_PLAIN.get_or_init(|| std::env::var_os("ROBLOX_EDITOR_NO_PLAIN_PIPELINE").is_some());
+            // By textured and two-sided, asked for with the first run that can use them.
+            #[cfg(target_arch = "wasm32")]
+            let plain_spec: [[std::cell::OnceCell<Option<wgpu::RenderPipeline>>; 2]; 2] = Default::default();
+            #[cfg(not(target_arch = "wasm32"))]
             let plain_spec = if no_debug_view { viewport.plain_for(device, spec_mask(&globals)) } else { None };
             let opaque_pipe = |key: (usize, usize), instances: &[InstanceRaw]| {
                 let culls_back = self.culls_back(key.0);
@@ -12210,8 +12450,19 @@ impl Renderer {
                         return p;
                     }
                 }
+                // (no glass, water or ForceField kind: a path every specialised one leaves out)
+                #[cfg(target_arch = "wasm32")]
+                if self.shown && no_debug_view && instances.iter().all(|part| !matches!(part.extra[0] as u32 & 7, 3 | 5 | 6)) {
+                    let textured = instances.iter().any(|part| part.extra[3] != 0.0);
+                    if let Some(p) = plain_spec[usize::from(textured)][usize::from(!culls_back)]
+                        .get_or_init(|| viewport.browser_spec(device, spec_mask(&globals), textured, !culls_back))
+                    {
+                        return p;
+                    }
+                }
                 // (texture mode 0 and no glass, water or ForceField kind:
                 // the paths opaque_plain leaves out)
+                #[cfg(not(target_arch = "wasm32"))]
                 if no_debug_view && instances.iter().all(|part| {
                     let kind = part.extra[0] as u32 & 7;
                     part.extra[3] == 0.0 && kind != 3 && kind != 5 && kind != 6

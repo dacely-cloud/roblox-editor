@@ -26,6 +26,10 @@ pub mod kind {
     pub const SURFACE: u32 = 5;
     /// An animation clip, decoded by the engine crate (anim_clip_work.rs).
     pub const CLIP: u32 = 6;
+    /// A GUI's picture with its smaller copies, and an effect's picture. The engine
+    /// crate decodes both (gui_image_work.rs).
+    pub const GUI_IMAGE: u32 = 7;
+    pub const FX_IMAGE: u32 = 8;
 }
 
 /// Decodes `bytes` into the layout [`texture_result`] or the mesh cache reads back.

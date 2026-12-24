@@ -386,10 +386,14 @@ fn execute(mut req: Request) -> Result<Value, String> {
         }
     }
     let old = settings::technology(&doc);
-    let (mut doc, lines) = match req.script {
+    let joined = doc.surface_joints_note();
+    let (mut doc, mut lines) = match req.script {
         Some(script) => edit(doc, &script)?,
         None => (doc, Vec::new()),
     };
+    if let Some(note) = joined {
+        lines.insert(0, (Level::Warn, note));
+    }
     let (configured, missing) = settings::apply(&mut doc, req.settings, old)?;
     let selection = req
         .selection

@@ -384,6 +384,12 @@ impl SkinGpu {
         self.jobs.get(&slot)?.half
     }
 
+    /// Every pose's box as this half size around the origin (unit box), or as not known.
+    #[cfg(test)]
+    pub fn resize_boxes(&mut self, half: Option<f32>) {
+        self.jobs.values_mut().for_each(|job| job.half = half.map(Vec3::splat));
+    }
+
     /// Forgets a part's job (its slot went back to the shared mesh or away).
     pub fn drop_slot(&mut self, slot: u32) {
         self.forget(slot);

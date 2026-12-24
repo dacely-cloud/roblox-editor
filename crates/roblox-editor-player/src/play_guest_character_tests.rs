@@ -1,7 +1,8 @@
 //! A player's process steps its own character: a host and a guest over the
 //! QUIC link, and over the in-process one.
 use super::*;
-use crate::play::network::Network;
+use crate::play::network::{Accept, Network};
+use crate::play_link::Listener;
 use std::time::{Duration, Instant};
 
 struct Pair {
@@ -126,6 +127,80 @@ fn a_guest_that_has_loaded_is_connected() {
         p.on_server("assert(plr.Presence == Enum.PlayerPresence.Connected, tostring(plr.Presence))");
         p.on_client("assert(plr.Presence == Enum.PlayerPresence.Connected, tostring(plr.Presence))");
     });
+}
+
+/// A Script with RunContext Client runs once on a networked client, wherever
+/// it lies and whether it was there at the join, comes with the character or
+/// later, and again for a client that leaves and joins anew. A disabled one
+/// does not, nor do the server's Scripts, and the host runs none for it.
+/// LocalScripts run beside them as before.
+#[test]
+fn a_guest_runs_each_client_context_script_once() {
+    let new = || {
+        let mut game = Game::new(None);
+        game.fixed_dt = Some(1.0 / 60.0);
+        game
+    };
+    let listener = Listener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let (addr, invite) = (listener.addr(), listener.invite());
+    let host = Network::Host(Accept::Quic(listener), Vec::new());
+    let guest = Network::connect(addr, &invite).unwrap();
+    let mut p = Pair { host, guest, server: new(), client: new(), ctx: egui::Context::default() };
+    let root = p.server.doc.dom.root_ref();
+    let script = |class: &str, name: &str| {
+        InstanceBuilder::new(class).with_name(name).with_property(
+            "Source",
+            "_G.starts = _G.starts or {} _G.starts[script] = (_G.starts[script] or 0) + 1".to_string(),
+        )
+    };
+    let client = |name: &str| script("Script", name).with_property("RunContext", rbx_dom_weak::types::Enum::from_u32(2));
+    for (service, folder) in [
+        ("ReplicatedStorage", None),
+        ("ReplicatedFirst", None),
+        ("Workspace", None),
+        ("StarterPlayer", Some("StarterCharacterScripts")),
+    ] {
+        let service = p.server.doc.find_child(root, service).unwrap();
+        let at = folder.map_or(service, |f| p.server.doc.find_child(service, f).unwrap());
+        p.server.doc.dom.insert(at, client("Client"));
+        p.server.doc.dom.insert(at, client("Off").with_property("Disabled", true));
+        p.server.doc.dom.insert(at, script("LocalScript", "Local"));
+        p.server.doc.dom.insert(at, script("Script", "Legacy"));
+        p.server.doc.dom.insert(at, script("Script", "Server").with_property("RunContext", rbx_dom_weak::types::Enum::from_u32(1)));
+    }
+    p.server.start_play_multi(0, &mut (), false, None);
+    for turn in ["Late", "Later"] {
+        p.until("the guest's character", |p| {
+            p.client.play.as_ref().is_some_and(|s| s.guest.as_ref().is_some_and(|g| g.owns()))
+        });
+        p.on_server(&format!(
+            "local late = game.ReplicatedStorage.Client:Clone() late.Name = '{turn}' late.Parent = workspace"
+        ));
+        p.tick(30);
+        // The same script comes once more, from another place.
+        p.on_server(&format!("workspace.{turn}.Parent = game.ReplicatedStorage"));
+        p.tick(10);
+        p.on_server(&format!("game.ReplicatedStorage.{turn}.Parent = workspace"));
+        p.tick(10);
+        p.on_client(&format!(
+            "local starts = _G.starts or {{}}
+            local function ran(script, times) assert((starts[script] or 0) == times, script:GetFullName() .. ' ' .. tostring(starts[script])) end
+            for _, at in {{game.ReplicatedStorage, game.ReplicatedFirst, workspace, ch}} do
+                ran(at.Client, 1)
+                ran(at.Off, 0)
+                ran(at.Legacy, 0)
+                ran(at.Server, 0)
+                ran(at.Local, if at == ch or at == game.ReplicatedFirst then 1 else 0)
+            end
+            ran(workspace.{turn}, 1)"
+        ));
+        p.on_server(
+            "for script in _G.starts do assert(script.Name == 'Legacy' or script.Name == 'Server', script:GetFullName()) end",
+        );
+        assert_eq!(p.server.run_luau_client(0, "assert(not _G.starts, 'the host ran it for the guest')"), None);
+        p.guest = Network::connect(addr, &invite).unwrap();
+        p.client = new();
+    }
 }
 
 /// The guest looks where its own camera does; the host streams that to it.
@@ -707,5 +782,79 @@ fn a_guest_lands_with_the_speed_of_its_fall() {
                  assert((_G.played == true) == (_G.v > 75), `{height} studs: the landing sound at {{_G.v}}`)"
             ));
         }
+    });
+}
+
+/// A body has the velocity a script gave it at once, before physics has heard of it; another
+/// process reads it from the first frame it sees the body, and what the body does later.
+#[test]
+fn a_new_bodys_velocity_reads_at_once_on_both_sides() {
+    Pair::each(|p| {
+        p.on_client(r#"
+            local seen = game:GetService("ReplicatedStorage")
+            game:GetService("RunService").Heartbeat:Connect(function()
+                for _, name in {"Before", "After", "Late", "Copy", "Belt"} do
+                    local part = workspace:FindFirstChild(name)
+                    if part and seen:GetAttribute(name) == nil then
+                        seen:SetAttribute(name, `{part.AssemblyLinearVelocity.Z // 10} {math.round(part.AssemblyAngularVelocity.Y)}`)
+                    end
+                end
+            end)
+        "#);
+        let read = r#"
+            local function read(part)
+                return `{part.AssemblyLinearVelocity.Z // 10} {math.round(part.AssemblyAngularVelocity.Y)} {part.Velocity.Z // 10} {math.round(part.RotVelocity.Y)} {part:GetVelocityAtPosition(part.Position).Z // 10}`
+            end
+        "#;
+        p.on_server(&format!(r#"{read}
+            local wrong = {{}}
+            local function new(name, x)
+                local part = Instance.new("Part")
+                part.Name, part.Size, part.Position = name, Vector3.new(4, 2, 4), Vector3.new(x, 900, 0)
+                return part
+            end
+            local function push(part)
+                part.AssemblyLinearVelocity = Vector3.new(0, 0, 45)
+                part.AssemblyAngularVelocity = Vector3.new(0, 5, 0)
+            end
+            local function check(part)
+                if read(part) ~= "4 5 4 5 4" then table.insert(wrong, `{{part.Name}}: {{read(part)}}`) end
+            end
+            local before = new("Before", 100)
+            push(before)
+            before.Parent = workspace
+            check(before)
+            local after = new("After", 120)
+            after.Parent = workspace
+            push(after)
+            check(after)
+            local belt = new("Belt", 140)
+            belt.Anchored, belt.Parent = true, workspace
+            push(belt)
+            check(belt)
+            local late = new("Late", 160)
+            late.Parent = game:GetService("ServerStorage")
+            push(late)
+            assert(#wrong == 0, table.concat(wrong, ", "))
+        "#));
+        p.tick(3);
+        p.on_server(&format!(r#"{read}
+            local late = game:GetService("ServerStorage").Late
+            late.Parent = workspace
+            local copy = workspace.After:Clone()
+            copy.Name, copy.Position, copy.Parent = "Copy", Vector3.new(180, 900, 0), workspace
+            assert(read(late) == "4 5 4 5 4" and read(copy) == "4 5 4 5 4", `late {{read(late)}}, copy {{read(copy)}}`)
+        "#));
+        p.until_client("workspace:FindFirstChild('Copy')");
+        p.tick(3);
+        p.on_client(&format!(r#"{read}
+            local seen = game:GetService("ReplicatedStorage")
+            local wrong = {{}}
+            for _, name in {{"Before", "After", "Late", "Copy", "Belt"}} do
+                local first, now = seen:GetAttribute(name), read(workspace[name])
+                if first ~= "4 5" or now ~= "4 5 4 5 4" then table.insert(wrong, `{{name}}: first {{first}}, now {{now}}`) end
+            end
+            assert(#wrong == 0, table.concat(wrong, ", "))
+        "#));
     });
 }

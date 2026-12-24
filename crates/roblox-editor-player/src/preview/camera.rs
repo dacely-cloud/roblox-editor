@@ -16,11 +16,14 @@ use roblox_editor_render::camera::{CameraMode, CameraPrefs};
 impl Game {
     /// Has the browser compile what the place is drawn with, beside everything else. Until the
     /// first of it is ready, frames leave the world out, or stay at the quality they had.
-    pub fn prepare_viewport(&mut self, kinds: roblox_editor_render::world_gui::Kinds) {
+    /// `shown` and `kinds` as for `Renderer::prepare`.
+    pub fn prepare_viewport(&mut self, kinds: roblox_editor_render::world_gui::Kinds, shown: bool) {
         let held = self.held_quality.take();
         let quality = self.quality_profile();
         let (Some(renderer), Some(state)) = (self.renderer.as_mut(), self.render_state.as_ref()) else { return };
-        let ready = renderer.prepare(state, quality, kinds);
+        let ready = renderer.prepare(state, quality, kinds, shown);
+        // (the interface that every game has draws some)
+        roblox_editor_engine::gui::prepare_canvases(state);
         let drawn = renderer.viewport_samples().is_some();
         self.viewport_waits = !ready && !drawn;
         if ready {

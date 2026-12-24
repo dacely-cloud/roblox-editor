@@ -282,6 +282,9 @@ pub struct Document {
     /// The place on Roblox this document is (opened from Roblox, round 27):
     /// Ctrl+S saves a new version there, Play reports its ids.
     pub cloud: Option<CloudOrigin>,
+    /// Joints made from touching surfaces while reading files without the
+    /// `ExplicitAutoJoints` mark: this place's, and models put into it.
+    pub surface_joints: usize,
     undo: Vec<Command>,
     redo: Vec<Command>,
     /// Bumped on every change; the renderer and panels cache against it.
@@ -1211,10 +1214,37 @@ pub fn xml_to_writer<W: std::io::Write>(
     let options = rbx_xml::EncodeOptions::new()
         .reflection_database(serialize_db())
         .property_behavior(rbx_xml::EncodePropertyBehavior::WriteUnknown);
+    let out = MarkedXml { out, marked: false };
     if let Some((clean, roots)) = serialization_snapshot(dom, refs, true) {
         return rbx_xml::to_writer(out, &clean, &roots, options).map_err(|e| e.to_string());
     }
     rbx_xml::to_writer(out, dom, refs, options).map_err(|e| e.to_string())
+}
+
+/// Writes the `ExplicitAutoJoints` mark behind the root's opening tag, where
+/// Studio has it (`surface_joints`); rbx_xml writes no metadata.
+struct MarkedXml<W> {
+    out: W,
+    marked: bool,
+}
+
+impl<W: std::io::Write> std::io::Write for MarkedXml<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.marked {
+            return self.out.write(buf);
+        }
+        let Some(end) = buf.iter().position(|b| *b == b'>') else {
+            return self.out.write(buf);
+        };
+        self.out.write_all(&buf[..=end])?;
+        self.marked = true;
+        write!(self.out, "\n  <Meta name=\"{}\">true</Meta>", crate::surface_joints::EXPLICIT)?;
+        Ok(end + 1)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.out.flush()
+    }
 }
 
 fn binary_to_writer_with_compression<W: std::io::Write>(
@@ -1943,6 +1973,7 @@ impl Document {
             path,
             title,
             cloud: None,
+            surface_joints: 0,
             undo: Vec::new(),
             redo: Vec::new(),
             revision: 1,
@@ -2496,6 +2527,7 @@ impl Document {
         let bp = mech::BASEPLATE_SIZE;
         let workspace = InstanceBuilder::new("Workspace")
             .with_name("Workspace")
+            .with_property(crate::surface_joints::EXPLICIT, true)
             .with_child(InstanceBuilder::new("Camera").with_name("Camera"))
             .with_child(
                 new_part(
@@ -3529,6 +3561,34 @@ impl Document {
     }
 
     pub fn decode(bytes: &[u8]) -> Result<WeakDom, String> {
+        Ok(Self::decode_marked(bytes)?.0)
+    }
+
+    /// A model file for the Workspace: one from before models carried their
+    /// surface joints gets them here (`surface_joints`).
+    pub fn decode_model(bytes: &[u8]) -> Result<WeakDom, String> {
+        Ok(Self::decode_model_counted(bytes)?.0)
+    }
+
+    /// `decode_model`, with how many joints that were.
+    fn decode_model_counted(bytes: &[u8]) -> Result<(WeakDom, usize), String> {
+        let (dom, explicit) = Self::decode_marked(bytes)?;
+        Ok(if explicit { (dom, 0) } else { crate::surface_joints::convert_model(dom) })
+    }
+
+    /// What to tell somebody who opened an older file, if it got joints.
+    pub fn surface_joints_note(&self) -> Option<String> {
+        (self.surface_joints > 0).then(|| {
+            format!(
+                "Joints made between touching parts, from their surfaces (Snap, Glue, Weld, Rotate): {}. The file is from before places carried their joints, or from a tool that doesn't mark it. Saving keeps them; delete those that hold parts which should move.",
+                self.surface_joints
+            )
+        })
+    }
+
+    /// The file's instances, and whether it is marked as carrying its joints.
+    fn decode_marked(bytes: &[u8]) -> Result<(WeakDom, bool), String> {
+        use crate::surface_joints::EXPLICIT;
         let trimmed = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
         let start = trimmed
             .iter()
@@ -3537,7 +3597,12 @@ impl Document {
         let head = &trimmed[start..];
         let xml = (head.starts_with(b"<roblox") && !head.starts_with(b"<roblox!"))
             || head.starts_with(b"<?xml");
+        let explicit;
         let mut dom = if xml {
+            // (rbx_xml reads the metadata and keeps it to itself. It comes first.)
+            let first = head.windows(5).position(|w| w == b"<Item").unwrap_or(head.len());
+            let mark = format!("<Meta name=\"{EXPLICIT}\">true</Meta>");
+            explicit = head[..first].windows(mark.len()).any(|w| w == mark.as_bytes());
             let clean = strip_invalid_xml_char_refs(head);
             match rbx_xml::from_reader(Cursor::new(clean.as_ref()), xml_options()) {
                 Ok(dom) => dom,
@@ -3556,13 +3621,18 @@ impl Document {
             }
         } else {
             let clean = strip_binary_signature_chunks(bytes);
-            rbx_binary::Deserializer::new().reflection_database(db()).deserialize(Cursor::new(clean.as_ref())).map_err(|e| e.to_string())?
+            let (dom, meta) = rbx_binary::Deserializer::new()
+                .reflection_database(db())
+                .deserialize_with_metadata(Cursor::new(clean.as_ref()))
+                .map_err(|e| e.to_string())?;
+            explicit = meta.get(EXPLICIT).is_some_and(|v| v == "true");
+            dom
         };
         crate::asset_import::restore_imports(&mut dom);
         crate::embedded_assets::install(&dom);
         crate::old_names::take_new_names(&mut dom);
         normalize_color3_types_in_place(&mut dom);
-        Ok(dom)
+        Ok((dom, explicit))
     }
 
     pub fn open(path: &Path) -> Result<Self, String> {
@@ -3570,7 +3640,7 @@ impl Document {
             .ok_or("unsupported file type (use .rbxl, .rbxlx, .rbxm or .rbxmx)")?;
         let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
         crate::load_trace::mark(&format!("place read ({:.1} MB)", bytes.len() as f64 / 1e6));
-        let mut dom = Self::decode(&bytes)?;
+        let (mut dom, explicit) = Self::decode_marked(&bytes)?;
         drop(bytes);
         #[cfg(any(target_os = "android", target_os = "ios"))]
         {
@@ -3590,6 +3660,9 @@ impl Document {
             crate::assets::note_opened_place(path);
         }
         let mut doc = Self::from_dom(dom, kind, Some(path.to_path_buf()), title);
+        if kind == DocKind::Place && !explicit {
+            crate::surface_joints::convert_place(&mut doc);
+        }
         doc.ensure_services();
         Ok(doc)
     }
@@ -3603,10 +3676,13 @@ impl Document {
     }
 
     pub fn from_place_bytes(bytes: &[u8], title: String) -> Result<Self, String> {
-        let mut dom = Self::decode(bytes)?;
+        let (mut dom, explicit) = Self::decode_marked(bytes)?;
         Self::merge_duplicate_services(&mut dom);
         Self::sync_lighting_time(&mut dom);
         let mut doc = Self::from_dom(dom, DocKind::Place, None, title);
+        if !explicit {
+            crate::surface_joints::convert_place(&mut doc);
+        }
         doc.ensure_services();
         Ok(doc)
     }
@@ -3614,7 +3690,7 @@ impl Document {
     /// Like [`Self::from_place_bytes`], dropping the raw file buffer immediately
     /// after decoding so it is not held alongside `from_dom` / `set_document`.
     pub fn from_place_bytes_owned(bytes: Vec<u8>, title: String) -> Result<Self, String> {
-        let mut dom = Self::decode(&bytes)?;
+        let (mut dom, explicit) = Self::decode_marked(&bytes)?;
         drop(bytes);
         #[cfg(any(target_os = "android", target_os = "ios"))]
         {
@@ -3624,6 +3700,9 @@ impl Document {
         Self::merge_duplicate_services(&mut dom);
         Self::sync_lighting_time(&mut dom);
         let mut doc = Self::from_dom(dom, DocKind::Place, None, title);
+        if !explicit {
+            crate::surface_joints::convert_place(&mut doc);
+        }
         doc.ensure_services();
         Ok(doc)
     }
@@ -5046,7 +5125,8 @@ impl Document {
     /// Decodes and inserts clipboard or model bytes under `parent`; returns the
     /// new top-level refs or the decode error.
     pub fn try_paste(&mut self, bytes: &[u8], parent: Ref, label: &str) -> Result<Vec<Ref>, String> {
-        let tmp = Self::decode(bytes)?;
+        let (tmp, joined) = Self::decode_model_counted(bytes)?;
+        self.surface_joints += joined;
         Ok(self.try_paste_dom(tmp, parent, label))
     }
 
@@ -5062,7 +5142,8 @@ impl Document {
         let mut changes = Vec::new();
         let mut out = Vec::new();
         for (bytes, parent) in groups {
-            let Ok(mut tmp) = Self::decode(&bytes) else { continue };
+            let Ok((mut tmp, joined)) = Self::decode_model_counted(&bytes) else { continue };
+            self.surface_joints += joined;
             let parent = if self.exists(parent) { parent } else { self.default_parent() };
             let allow_root_services = self.kind != DocKind::Place || parent == self.dom.root_ref();
             let roots: Vec<Ref> = prune_model_dom(&mut tmp, allow_root_services)

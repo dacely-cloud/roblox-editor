@@ -208,4 +208,19 @@ mod tests {
         let b3 = get(&src).expect("should recompile after clear_memory");
         assert_eq!(&*b1, &*b3);
     }
+
+    #[test]
+    fn the_engines_own_scripts_compile_once_for_every_vm() {
+        let first = crate::runtime::Runtime::new().unwrap();
+        let kept = mlua::chunk::kept_chunks();
+        assert!(kept > 20, "{kept}");
+        let second = crate::runtime::Runtime::new().unwrap();
+        assert_eq!(mlua::chunk::kept_chunks(), kept);
+        // A place's script is no part of them, and the installed ones work in both VMs.
+        for rt in [&first, &second] {
+            let sum: f64 = rt.lua.load("local a, b = Vector3.new(1, 2, 3), CFrame.new(4, 5, 6) return a.X + b.Y").eval().unwrap();
+            assert_eq!(sum, 6.0);
+        }
+        assert_eq!(mlua::chunk::kept_chunks(), kept);
+    }
 }
