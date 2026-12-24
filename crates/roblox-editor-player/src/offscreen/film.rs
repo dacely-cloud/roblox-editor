@@ -23,7 +23,7 @@ use crate::game::{FilmPass, Game};
 use rbx_dom_weak::types::{Attributes, Variant};
 use rbx_dom_weak::ustr;
 use roblox_editor_core::doc::Document;
-use roblox_editor_core::log::Level;
+use roblox_editor_core::log::{Level, LogLine};
 use roblox_editor_core::sim_clock;
 use roblox_editor_engine::audio::export::Speaker;
 use serde::Deserialize;
@@ -56,7 +56,7 @@ const LIGHT_PASSES_MAX: u32 = 600;
 const SMALL: [u32; 2] = [64, 64];
 /// Seconds between two entries of the report.
 const REPORT_SECONDS: f64 = 0.1;
-const MAX_ERRORS: usize = 20;
+const MAX_LINES: usize = 20;
 
 /// One shot, as `--nexa-film` gives it.
 #[derive(Deserialize)]
@@ -154,6 +154,7 @@ pub struct Film {
     rolled_at: Option<Instant>,
     failed: Option<String>,
     errors: Vec<String>,
+    warnings: Vec<String>,
 }
 
 impl Film {
@@ -205,6 +206,7 @@ impl Film {
             rolled_at: None,
             failed: None,
             errors: Vec::new(),
+            warnings: Vec::new(),
         })
     }
 
@@ -314,7 +316,7 @@ impl Film {
             self.set_at = Some(Instant::now());
             self.phase = Phase::Loading { quiet: 0 };
         } else if self.request.after.is_none() && seconds > READY_SECONDS {
-            let errors = errors(game).join("; ");
+            let errors = said(&game.log, Level::Error).join("; ");
             self.failed = Some(format!(
                 "the place did not set the Workspace attribute ShortReady within {READY_SECONDS:.0} seconds of Play. {errors}"
             ));
@@ -363,7 +365,8 @@ impl Film {
         // (the ticks after the last shutter closed still belong to the sound)
         let last = self.tick == self.request.frames * self.step;
         if last {
-            self.errors = errors(game);
+            self.errors = said(&game.log, Level::Error);
+            self.warnings = said(&game.log, Level::Warn);
         }
         Taken { picture, last }
     }
@@ -432,6 +435,7 @@ impl Film {
             "unloaded": self.unloaded,
             "undrawn": self.undrawn,
             "errors": self.errors,
+            "warnings": self.warnings,
             "seconds": {
                 "set": between(Some(self.started), self.set_at),
                 "settle": between(self.set_at, self.rolled_at),
@@ -462,9 +466,19 @@ fn workspace_attribute(doc: &Document, name: &str) -> Option<Variant> {
     }
 }
 
-fn errors(game: &Game) -> Vec<String> {
-    let lines = game.log.iter().filter(|line| line.level == Level::Error);
-    lines.take(MAX_ERRORS).map(|line| line.text.chars().take(400).collect()).collect()
+/// The first lines of a level in the Output, each once.
+fn said(log: &[LogLine], level: Level) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for line in log.iter().filter(|line| line.level == level) {
+        let text: String = line.text.chars().take(400).collect();
+        if !lines.contains(&text) {
+            lines.push(text);
+        }
+        if lines.len() == MAX_LINES {
+            break;
+        }
+    }
+    lines
 }
 
 /// Where in the pixel the `index`th of `count` pictures looks: the Halton
@@ -509,6 +523,18 @@ mod tests {
         for (json, size, dt) in bad {
             assert!(Film::parse(&json, size, dt).is_err(), "{json} {size:?} {dt:?}");
         }
+    }
+
+    #[test]
+    fn a_take_tells_each_warning_once() {
+        let line = |level, text: &str| LogLine { at: String::new(), level, text: text.into() };
+        let mut log: Vec<LogLine> = (0..50).map(|_| line(Level::Warn, "Layered clothing couldn't be fitted: Jacket")).collect();
+        log.push(line(Level::Info, "score 3"));
+        log.push(line(Level::Warn, "no spawn"));
+        assert_eq!(said(&log, Level::Warn), ["Layered clothing couldn't be fitted: Jacket", "no spawn"]);
+        assert!(said(&log, Level::Error).is_empty());
+        log.extend((0..50).map(|n| line(Level::Warn, &n.to_string())));
+        assert_eq!(said(&log, Level::Warn).len(), MAX_LINES);
     }
 
     #[test]

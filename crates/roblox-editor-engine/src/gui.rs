@@ -3018,6 +3018,23 @@ fn font_of(d: &Document, r: Ref) -> (String, u32, bool) {
         .unwrap_or_else(|| legacy_font("SourceSans"))
 }
 
+/// The faces a family file names: weight, italic and font file. Empty for a
+/// file that isn't one.
+fn family_faces(file: &[u8]) -> Vec<(u32, bool, String)> {
+    let Ok(family) = serde_json::from_slice::<serde_json::Value>(file) else { return Vec::new() };
+    let Some(faces) = family.get("faces").and_then(|f| f.as_array()) else { return Vec::new() };
+    faces
+        .iter()
+        .filter_map(|f| {
+            Some((
+                f.get("weight")?.as_u64()? as u32,
+                f.get("style")?.as_str()? == "italic",
+                f.get("assetId")?.as_str()?.to_string(),
+            ))
+        })
+        .collect()
+}
+
 /// The face file for a family/weight/style: the nearest weight (same style
 /// first) whose file is here or is a cloud asset still to download (Laser
 /// Tag's Builder Mono, rbxassetid://16658246179, has only cloud faces: they
@@ -3035,28 +3052,11 @@ fn face_file(
     let mut g = FAMILIES.lock().ok()?;
     let map = g.get_or_insert_with(HashMap::new);
     if !map.contains_key(family) {
-        let faces = match store.content(family, None) {
-            Fetch::Ready(b) => serde_json::from_slice::<serde_json::Value>(&b)
-                .ok()
-                .and_then(|j| {
-                    Some(
-                        j.get("faces")?
-                            .as_array()?
-                            .iter()
-                            .filter_map(|f| {
-                                Some((
-                                    f.get("weight")?.as_u64()? as u32,
-                                    f.get("style")?.as_str()? == "italic",
-                                    f.get("assetId")?.as_str()?.to_string(),
-                                ))
-                            })
-                            .collect::<Vec<_>>(),
-                    )
-                }),
-            _ => None,
+        // (a family file still on its way is not kept as one without faces:
+        // the browser player gets it a moment after it first asks)
+        if let Fetch::Ready(b) = store.content(family, None) {
+            map.insert(family.to_string(), family_faces(&b));
         }
-        .unwrap_or_default();
-        map.insert(family.to_string(), faces);
     }
     let available = |id: &str| -> bool {
         if failed.contains(id) {
@@ -3070,7 +3070,7 @@ fn face_file(
         }
     };
     let mut best: Option<(u32, &String)> = None;
-    for (w, it, id) in map.get(family)? {
+    for (w, it, id) in map.get(family).into_iter().flatten() {
         if !available(id) {
             continue;
         }
@@ -3382,13 +3382,16 @@ impl Gui {
             store.content(&path, None)
         };
         let bytes = match fetched {
-            Fetch::Ready(b) => b,
+            Fetch::Ready(b) if crate::font_check::drawable(&b) => b,
             Fetch::Pending => {
                 self.no_cache = Some("font loading");
                 self.face_pending = true;
                 return FontFamily::Proportional;
             }
-            Fetch::Unavailable(_) => {
+            missing => {
+                if let Fetch::Ready(_) = missing {
+                    store.messages.push(format!("Font {path} not loaded: the file is damaged. Its text is drawn in another font."));
+                }
                 // (the next lookup takes the nearest face that is here)
                 self.faces.retain(|_, (p, _)| p.as_deref() != Some(path.as_str()));
                 self.fonts_failed.insert(path);
@@ -5528,6 +5531,14 @@ static TEXT_FACES: std::sync::Mutex<Option<HashMap<FaceKey, (FontFamily, f32)>>>
 static FONT_LIGATURES: std::sync::Mutex<Option<HashMap<String, HashMap<String, char>>>> = std::sync::Mutex::new(None);
 
 fn parse_ttf_ligatures(data: &[u8]) -> Option<HashMap<String, char>> {
+    // One step for each character, table entry and glyph read. A real font has
+    // bytes of its own for each, but the 65,536 characters it may name in
+    // ranges. Tables that lie over each other, in a damaged file, have no end.
+    let mut steps = data.len() + 0x1_0000;
+    let mut step = || -> Option<()> {
+        steps = steps.checked_sub(1)?;
+        Some(())
+    };
     let u16be = |off: usize| -> Option<u16> { Some(u16::from_be_bytes([*data.get(off)?, *data.get(off + 1)?])) };
     let i16be = |off: usize| -> Option<i16> { Some(i16::from_be_bytes([*data.get(off)?, *data.get(off + 1)?])) };
     let u32be = |off: usize| -> Option<u32> {
@@ -5550,6 +5561,7 @@ fn parse_ttf_ligatures(data: &[u8]) -> Option<HashMap<String, char>> {
     for i in 0..n_sub {
         let sub_off = u32be(c_off + 4 + i * 8 + 4)? as usize;
         let so = c_off + sub_off;
+        step()?;
         if u16be(so)? != 4 { continue; }
         let seg_count = (u16be(so + 6)? / 2) as usize;
         let end_base = so + 14;
@@ -5563,6 +5575,7 @@ fn parse_ttf_ligatures(data: &[u8]) -> Option<HashMap<String, char>> {
             let dl = i16be(delta_base + s * 2)? as i32;
             let ro = u16be(ro_base + s * 2)? as usize;
             for cp in sc..=ec {
+                step()?;
                 let gid = if ro == 0 {
                     ((cp as i32 + dl) & 0xFFFF) as u16
                 } else {
@@ -5588,6 +5601,7 @@ fn parse_ttf_ligatures(data: &[u8]) -> Option<HashMap<String, char>> {
         if ltype != 4 { continue; }
         let n_st = u16be(lo + 4)? as usize;
         for j in 0..n_st {
+            step()?;
             let so = lo + u16be(lo + 6 + j * 2)? as usize;
             let cov_off = so + u16be(so + 2)? as usize;
             let cov_fmt = u16be(cov_off)?;
@@ -5600,14 +5614,19 @@ fn parse_ttf_ligatures(data: &[u8]) -> Option<HashMap<String, char>> {
                 for k in 0..n {
                     let a = u16be(cov_off + 4 + k * 6)?;
                     let b = u16be(cov_off + 6 + k * 6)?;
-                    for g in a..=b { cov.push(g); }
+                    for g in a..=b {
+                        step()?;
+                        cov.push(g);
+                    }
                 }
             }
             let n_ls = u16be(so + 4)? as usize;
             for (ci, &first_gid) in cov.iter().take(n_ls).enumerate() {
                 let lso = so + u16be(so + 6 + ci * 2)? as usize;
                 let n_l = u16be(lso)? as usize;
+                step()?;
                 for li in 0..n_l {
+                    step()?;
                     let ligo = lso + u16be(lso + 2 + li * 2)? as usize;
                     let lig_gid = u16be(ligo)?;
                     let cc = u16be(ligo + 2)? as usize;
@@ -5620,6 +5639,7 @@ fn parse_ttf_ligatures(data: &[u8]) -> Option<HashMap<String, char>> {
                         ok = false;
                     }
                     for ci2 in 0..cc.saturating_sub(1) {
+                        step()?;
                         let g = u16be(ligo + 4 + ci2 * 2)?;
                         if let Some(&ch) = g2c.get(&g) { seq.push(ch); } else { ok = false; break; }
                     }
@@ -6357,6 +6377,316 @@ mod unbound_font_tests {
         );
         let galley = measured_layout(&ctx, job);
         assert!(galley.rect.width() > 0.0);
+    }
+}
+
+#[cfg(test)]
+mod cloud_font_tests {
+    use super::*;
+    use roblox_editor_core::studio_vfs::insert_rbx_asset;
+
+    /// The family text gets in the frame after this one.
+    fn drawn(gui: &mut Gui, ctx: &egui::Context, store: &mut AssetStore, family: &str) -> FontFamily {
+        gui.faces.clear();
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                gui.family(ui.ctx(), store, &(family.to_string(), 400, false));
+            });
+            out.textures_delta.clear();
+        }
+        gui.family(ctx, store, &(family.to_string(), 400, false))
+    }
+
+    fn family_of(face: u64) -> Arc<Vec<u8>> {
+        let json = format!(r#"{{"faces":[{{"weight":400,"style":"normal","assetId":"rbxassetid://{face}"}}]}}"#);
+        Arc::new(json.into_bytes())
+    }
+
+    #[test]
+    fn a_family_and_a_face_that_arrive_late_are_drawn() {
+        let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts");
+        let font = std::fs::read(folder.join("AmaticSC-Regular.ttf")).unwrap();
+        let (family, face) = (9_100_000_000_000_000_101, 9_100_000_000_000_000_102);
+        let uri = format!("rbxassetid://{family}");
+        let (ctx, mut gui, mut store) = (egui::Context::default(), Gui::default(), AssetStore::default());
+        insert_rbx_asset(face, Arc::new(font));
+        assert_eq!(drawn(&mut gui, &ctx, &mut store, &uri), FontFamily::Proportional);
+        insert_rbx_asset(family, family_of(face));
+        let name = format!("rbx:rbxassetid://{face}");
+        assert_eq!(drawn(&mut gui, &ctx, &mut store, &uri), FontFamily::Name(name.into()));
+    }
+
+    #[test]
+    fn a_file_that_is_no_font_is_drawn_in_the_default_face() {
+        let (family, face) = (9_100_000_000_000_000_201, 9_100_000_000_000_000_202);
+        let (ctx, mut gui, mut store) = (egui::Context::default(), Gui::default(), AssetStore::default());
+        insert_rbx_asset(family, family_of(face));
+        insert_rbx_asset(face, Arc::new(b"<html>not a font</html>".to_vec()));
+        let uri = format!("rbxassetid://{family}");
+        for _ in 0..3 {
+            assert_eq!(drawn(&mut gui, &ctx, &mut store, &uri), FontFamily::Proportional);
+        }
+        let said: Vec<_> = store.messages.iter().filter(|m| m.contains(&face.to_string())).collect();
+        assert_eq!(said.len(), 1, "{said:?}");
+    }
+
+    fn be(b: &[u8], at: usize, n: usize) -> usize {
+        b[at..at + n].iter().fold(0, |v, x| v << 8 | *x as usize)
+    }
+
+    /// Where a table's record is in the directory, where the table begins, its length.
+    fn table(font: &[u8], name: &[u8; 4]) -> Option<(usize, usize, usize)> {
+        let at = (0..be(font, 4, 2)).map(|k| 12 + 16 * k).find(|at| &font[*at..*at + 4] == name)?;
+        Some((at, be(font, at + 8, 4), be(font, at + 12, 4)))
+    }
+
+    fn face_named(file: &str) -> Vec<u8> {
+        let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts");
+        std::fs::read(folder.join(file)).unwrap()
+    }
+
+    /// Draws text with a font file as a game's label does, and says whether in that font.
+    fn draws(file: Vec<u8>) -> bool {
+        draws_text(file, &[(14.0, "AVATAR office fi 0123 \u{e9}\u{2026}"), (96.0, "Wag & jump!")])
+    }
+
+    fn draws_text(file: Vec<u8>, texts: &[(f32, &str)]) -> bool {
+        // (all of them give their file the same asset ID)
+        static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
+        let (family, face) = (9_100_000_000_000_000_301, 9_100_000_000_000_000_302);
+        let (ctx, mut gui, mut store) = (egui::Context::default(), Gui::default(), AssetStore::default());
+        insert_rbx_asset(family, family_of(face));
+        insert_rbx_asset(face, Arc::new(file));
+        let shown = drawn(&mut gui, &ctx, &mut store, &format!("rbxassetid://{family}"));
+        for &(size, text) in texts {
+            let text = apply_font_ligatures(&shown, text).into_owned();
+            let format = egui::TextFormat::simple(egui::FontId::new(size, shown.clone()), Color32::WHITE);
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                let mut job = egui::text::LayoutJob::default();
+                job.append(&text, 0.0, format.clone());
+                let galley = measured_layout(ui.ctx(), job);
+                ui.painter().galley(Pos2::ZERO, galley, Color32::WHITE);
+            });
+            ctx.tessellate(std::mem::take(&mut out.shapes), 1.0);
+            out.textures_delta.clear();
+            hinted_ellipsis_px(&shown, size, 1.0);
+        }
+        FACE_BYTES.lock().unwrap_or_else(|e| e.into_inner()).take();
+        HINTED_ELLIPSIS.lock().unwrap_or_else(|e| e.into_inner()).take();
+        shown != FontFamily::Proportional
+    }
+
+    /// Glyphs that each contain the next one twice, 31 deep: 2^31 parts.
+    fn doubling(mut font: Vec<u8>) -> Vec<u8> {
+        let glyphs = be(&font, table(&font, b"maxp").unwrap().1 + 4, 2);
+        let old = (table(&font, b"glyf").unwrap(), table(&font, b"loca").unwrap(), table(&font, b"head").unwrap().1);
+        let (mut glyf, mut loca) = (Vec::new(), Vec::new());
+        for id in 0..glyphs {
+            loca.extend((glyf.len() as u32).to_be_bytes());
+            let next = if id < 31 { id + 1 } else if id == 31 { continue } else { 0 };
+            glyf.extend([255, 255, 0, 0, 0, 0, 1, 0, 1, 0]);
+            for more in [0x22u16, 0x02] {
+                glyf.extend(more.to_be_bytes());
+                glyf.extend((next as u16).to_be_bytes());
+                glyf.extend([0, 0]);
+            }
+        }
+        loca.extend((glyf.len() as u32).to_be_bytes());
+        font[old.2 + 50..old.2 + 52].copy_from_slice(&[0, 1]);
+        put(&mut font, old.0 .0, glyf);
+        put(&mut font, old.1 .0, loca);
+        font
+    }
+
+    /// Gives the table with its record at `at` other content.
+    fn put(font: &mut Vec<u8>, at: usize, content: Vec<u8>) {
+        let start = font.len() as u32;
+        font[at + 8..at + 12].copy_from_slice(&start.to_be_bytes());
+        font[at + 12..at + 16].copy_from_slice(&(content.len() as u32).to_be_bytes());
+        font.extend(content);
+    }
+
+    /// PostScript glyphs that are a square after ten subroutines, each of
+    /// which calls the next `calls` times.
+    fn subroutines(calls: usize) -> Vec<u8> {
+        fn index(items: &[Vec<u8>]) -> Vec<u8> {
+            let mut out = (items.len() as u16).to_be_bytes().to_vec();
+            out.push(4);
+            let mut at = 1u32;
+            out.extend(at.to_be_bytes());
+            for item in items {
+                at += item.len() as u32;
+                out.extend(at.to_be_bytes());
+            }
+            out.extend(items.concat());
+            out
+        }
+        let mut font = face_named("AccanthisADFStd-Regular.otf");
+        let glyphs = be(&font, table(&font, b"maxp").unwrap().1 + 4, 2);
+        let mut chain: Vec<Vec<u8>> = (1..10).map(|next| [32 + next, 29].repeat(calls)).collect();
+        chain.push(Vec::new());
+        chain.iter_mut().for_each(|code| code.push(11));
+        // (moves by 100 each way, then draws by 100 to the right, up and left)
+        let square = [32, 29, 239, 239, 21, 239, 6, 239, 7, 39, 6, 14];
+        let dict = |at: u32| index(&[[&[29][..], &at.to_be_bytes(), &[17]].concat()]);
+        let head = [vec![1, 0, 4, 4], index(&[b"A".to_vec()])].concat();
+        let tail = [vec![0, 0], index(&chain)].concat();
+        let at = (head.len() + dict(0).len() + tail.len()) as u32;
+        let cff = [head, dict(at), tail, index(&vec![square.to_vec(); glyphs])].concat();
+        let record = table(&font, b"CFF ").unwrap().0;
+        put(&mut font, record, cff);
+        font
+    }
+
+    #[test]
+    fn a_glyph_that_calls_too_much_is_not_drawn() {
+        assert!(!draws(subroutines(100)));
+        let began = std::time::Instant::now();
+        assert!(draws(subroutines(1)) && draws(subroutines(2)));
+        println!("two calls each: {:?}", began.elapsed());
+        assert!(began.elapsed().as_secs() < 5);
+    }
+
+    const EMOJI: &str = "../fallback/TwemojiMozilla.ttf";
+    const FACES: [(f32, &str); 2] = [(14.0, "\u{1f600}\u{2764}\u{1f3ae}"), (96.0, "\u{1f600}\u{1f1e8}\u{1f1e6}")];
+
+    #[test]
+    fn a_colour_glyph_with_too_many_layers_is_not_drawn() {
+        let good = face_named(EMOJI);
+        assert!(draws_text(good.clone(), &FACES));
+        let (record, colr, _) = table(&good, b"COLR").unwrap();
+        let (glyphs, first) = (be(&good, colr + 2, 2), colr + be(&good, colr + 4, 4));
+        let with_layers = |n: u16| {
+            let mut font = good.clone();
+            for glyph in 0..glyphs {
+                font[first + 6 * glyph + 2..first + 6 * glyph + 4].copy_from_slice(&[0, 0]);
+                font[first + 6 * glyph + 4..first + 6 * glyph + 6].copy_from_slice(&n.to_be_bytes());
+            }
+            font
+        };
+        assert!(!draws_text(with_layers(5000), &FACES));
+        // About as many as are let through.
+        let most = (1..1024).rev().find(|n| crate::font_check::drawable(&with_layers(*n))).unwrap();
+        let began = std::time::Instant::now();
+        assert!(draws_text(with_layers(most), &FACES));
+        println!("{most} layers: {:?}", began.elapsed());
+        assert!(began.elapsed().as_secs() < 5);
+
+        // Paints that each contain the next one twice, 40 deep.
+        let glyph = skrifa::MetadataProvider::charmap(&skrifa::FontRef::new(&good).unwrap()).map('\u{1f600}').unwrap();
+        let paints = |deep: usize| {
+            let mut table = vec![0, 1];
+            table.extend([0; 12]);
+            table.extend(34u32.to_be_bytes());
+            table.extend([0; 16]);
+            table.extend(1u32.to_be_bytes());
+            table.extend((glyph.to_u32() as u16).to_be_bytes());
+            table.extend(10u32.to_be_bytes());
+            table.extend([32, 0, 0, 8, 3, 0, 0, 8].repeat(deep));
+            table.extend([2, 0, 0, 64, 0]);
+            let mut font = good.clone();
+            put(&mut font, record, table);
+            font
+        };
+        assert!(crate::font_check::drawable(&paints(3)));
+        assert!(!draws_text(paints(40), &FACES));
+    }
+
+    #[test]
+    fn a_glyph_made_of_too_many_or_of_itself_is_not_drawn() {
+        let good = face_named("AmaticSC-Regular.ttf");
+        assert!(draws(good.clone()));
+        let mut font = doubling(good);
+        assert!(!draws(font.clone()));
+        // The last of the chain contains the first.
+        let glyf = table(&font, b"glyf").unwrap().1;
+        font[glyf + 30 * 22 + 12..glyf + 30 * 22 + 14].copy_from_slice(&[0, 0]);
+        assert!(!draws(font));
+    }
+
+    #[test]
+    fn a_glyph_of_any_size_or_advance_is_drawn_or_left_out() {
+        let good = face_named("AmaticSC-Regular.ttf");
+        let (head, hmtx) = (table(&good, b"head").unwrap().1, table(&good, b"hmtx").unwrap());
+        for units in [0u16, 1, 16, u16::MAX] {
+            let mut font = good.clone();
+            font[head + 18..head + 20].copy_from_slice(&units.to_be_bytes());
+            font[hmtx.1..hmtx.1 + hmtx.2].fill(255);
+            let began = std::time::Instant::now();
+            draws(font);
+            assert!(began.elapsed().as_secs() < 5, "{units} units: {:?}", began.elapsed());
+        }
+    }
+
+    /// `cases` damaged copies of a font: none stops the player or holds it.
+    fn damaged(file: &str, cases: u64, draws: impl Fn(Vec<u8>) -> bool + std::panic::RefUnwindSafe) {
+        let good = face_named(file);
+        let named = |k: usize| table(&good, good[12 + 16 * k..16 + 16 * k].try_into().unwrap()).unwrap();
+        let tables: Vec<_> = (0..be(&good, 4, 2)).map(named).filter(|t| t.2 > 0).collect();
+        let (mut slowest, mut kept, mut stops) = ((std::time::Duration::ZERO, 0), 0, Vec::new());
+        for case in 0..cases {
+            let mut seed = case.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x5DEE_CE66;
+            let mut random = |below: usize| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                (seed >> 16) as usize % below.max(1)
+            };
+            let mut font = good.clone();
+            let (record, start, length) = tables[case as usize % tables.len()];
+            // (most of a table's structure is at its beginning)
+            let reach = if random(2) == 0 { length.min(256) } else { length };
+            match random(5) {
+                0 => (0..1 + random(8)).for_each(|_| font[start + random(reach)] = random(256) as u8),
+                1 => (0..1 + random(8)).for_each(|_| font[start + random(reach)] ^= 1 << random(8)),
+                2 => {
+                    let (at, fill) = (random(reach), if random(2) == 0 { 0 } else { 255 });
+                    let end = (at + 1 + random(64)).min(length);
+                    font[start + at..start + end].fill(fill);
+                }
+                3 => {
+                    let short = random(length) as u32;
+                    font[record + 12..record + 16].copy_from_slice(&short.to_be_bytes());
+                }
+                _ => {
+                    let (from, to, n) = (random(length), random(length), 1 + random(128));
+                    let n = n.min(length - from).min(length - to);
+                    font.copy_within(start + from..start + from + n, start + to);
+                }
+            }
+            let began = std::time::Instant::now();
+            match std::panic::catch_unwind(|| draws(font)) {
+                Ok(shown) => kept += u64::from(shown),
+                Err(_) => stops.push(case),
+            }
+            slowest = slowest.max((began.elapsed(), case));
+        }
+        println!("{file}: {cases} cases, {kept} drawn in the font, slowest {slowest:?}");
+        assert!(stops.is_empty(), "{file}: cases {stops:?} stop the player");
+        assert!(slowest.0.as_secs() < 5, "{file}: {slowest:?}");
+    }
+
+    #[test]
+    fn damaged_fonts_never_stop_the_player() {
+        let cases = std::env::var("FONT_CASES").ok().and_then(|n| n.parse().ok()).unwrap_or(60);
+        // (the second has PostScript outlines, the third is a variable font)
+        for file in ["AmaticSC-Regular.ttf", "AccanthisADFStd-Regular.otf", "Oswald-Regular.ttf", "PressStart2P-Regular.ttf"] {
+            damaged(file, cases, draws);
+        }
+        damaged(EMOJI, cases, |font| draws_text(font, &FACES));
+    }
+
+    #[test]
+    fn every_font_that_comes_with_the_player_is_drawable() {
+        let assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+        let folders = ["fonts", "fallback"].map(|folder| std::fs::read_dir(assets.join(folder)).unwrap());
+        let files: Vec<_> = folders.into_iter().flatten().map(|file| file.unwrap().path()).collect();
+        let fonts: Vec<_> = files.iter().filter(|path| path.extension().is_some_and(|e| e == "ttf" || e == "otf")).collect();
+        assert!(fonts.len() > 50);
+        for path in fonts {
+            assert!(crate::font_check::drawable(&std::fs::read(path).unwrap()), "{path:?}");
+        }
     }
 }
 

@@ -2337,6 +2337,11 @@ impl Game {
                 waiting |= matches!(look, roblox_editor_render::wrap::Lookup::Refitting(_));
                 match look {
                     roblox_editor_render::wrap::Lookup::Ready(fit) | roblox_editor_render::wrap::Lookup::Refitting(fit) => {
+                        for why in &fit.failed {
+                            if self.wrap_warned.insert(why.clone()) {
+                                textures.messages.push(format!("Layered clothing couldn't be fitted: {why}"));
+                            }
+                        }
                         // Each garment skinned to the body parts (wrap.rs), drawn with its main part.
                         for (gi, gm) in fit.garments.iter().enumerate().filter(|(_, g)| g.owner == r) {
                             let Some(palette) = roblox_editor_render::wrap::garment_palette(&self.doc, gm) else { continue };
@@ -2548,13 +2553,6 @@ impl Game {
                         }
                     }
                     roblox_editor_render::wrap::Lookup::Pending => waiting = true,
-                    roblox_editor_render::wrap::Lookup::Failed(e) => {
-                        if self.wrap_warned.insert(e.clone()) {
-                            textures
-                                .messages
-                                .push(format!("Layered clothing couldn't be fitted: {e}"));
-                        }
-                    }
                     roblox_editor_render::wrap::Lookup::None => {}
                 }
             }
