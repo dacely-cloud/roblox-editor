@@ -33,6 +33,16 @@ impl Frame {
     pub(super) fn put_motion(&mut self, velocities: Told<Vec3>, spins: Told<Spin>) {
         (self.velocities, self.spins) = (velocities, spins);
     }
+
+    /// What it tells of one part's velocity (None: nothing new; zero: it
+    /// came to rest), and of its assembly's spin and centre of mass.
+    pub(super) fn velocity(&self, part: Ref) -> Option<Vec3> {
+        self.velocities.iter().rev().find(|(r, _)| *r == part).map(|(_, v)| v.unwrap_or(Vec3::ZERO))
+    }
+
+    pub(super) fn spin(&self, part: Ref) -> Option<(Vec3, Vec3)> {
+        self.spins.iter().rev().find(|(r, _)| *r == part).and_then(|(_, w)| *w)
+    }
 }
 
 // Diff the already-filtered client mirror. Roots, limbs and loose parts
@@ -118,7 +128,7 @@ impl Guest {
     /// carried by it. (Not the character stepped here, nor what this client
     /// steps.)
     pub(super) fn move_bodies(&mut self, s: &mut PlaySession) {
-        let own = |r: &Ref| s.physics.hums.of_part.contains_key(r) || s.physics.link_owns(*r) || s.physics.owned().contains(r);
+        let own = |r: &Ref| s.physics.character_of(*r).is_some() || s.physics.link_owns(*r) || s.physics.owned().contains(r);
         let mine: Vec<bool> = self.moved.iter().chain(&self.turned).map(|(r, _)| own(r)).collect();
         let (moved, turned) = mine.split_at(self.moved.len());
         for ((r, v), _) in self.moved.drain(..).zip(moved).filter(|(_, own)| !**own) {
@@ -127,6 +137,11 @@ impl Guest {
         for ((r, w), _) in self.turned.drain(..).zip(turned).filter(|(_, own)| !**own) {
             s.physics.set_spin(r, w, false);
         }
+    }
+
+    /// The velocities the host last told, of what moves.
+    pub(super) fn motion(&self) -> &FxHashMap<Ref, Vec3> {
+        &self.velocities
     }
 
     pub(super) fn receive(&mut self, frame: Frame, own: Option<Ref>) {

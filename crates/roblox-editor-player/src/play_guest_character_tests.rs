@@ -186,6 +186,38 @@ fn a_guests_own_writes_move_its_character_at_once() {
     });
 }
 
+/// The Physics state is what a script uses that moves the body itself: a
+/// climb, a vault, a grapple.
+#[test]
+fn a_guest_moved_by_its_script_in_the_physics_state_is_there_for_the_server() {
+    Pair::each(|p| {
+        p.on_client(
+            "hum:ChangeState(Enum.HumanoidStateType.Physics) _G.at = root.Position
+            _G.lift = game:GetService('RunService').PreSimulation:Connect(function(dt)
+                _G.at += Vector3.new(0, 6 * dt, 0)
+                root.CFrame, root.AssemblyLinearVelocity = CFrame.new(_G.at), Vector3.new(0, 6, 0)
+            end)",
+        );
+        p.tick(120);
+        p.on_client("assert(root.Position.Y > 13, 'lifted to ' .. root.Position.Y)");
+        p.on_server("local y = ch.HumanoidRootPart.Position.Y assert(y > 12, 'the server sees it at ' .. y)");
+        // Held still up there it sends nothing more.
+        p.on_client("_G.lift:Disconnect() root.Anchored = true root.AssemblyLinearVelocity = Vector3.zero");
+        p.tick(30);
+        let sent = |p: &Pair| p.client.play.as_ref().unwrap().guest.as_ref().unwrap().sent.clone();
+        let last = sent(p);
+        for _ in 0..30 {
+            p.tick(1);
+            let now = sent(p);
+            assert!(now.as_ref().and_then(|n| n.1).is_some_and(|m| m.pose.pos.y > 13.0), "it stays up there");
+            assert!(now == last, "a body at rest is not sent again: {:?} after {:?}", now.map(|n| n.1), last.map(|n| n.1));
+        }
+        p.on_client("root.Anchored = false hum:ChangeState(Enum.HumanoidStateType.Freefall)");
+        p.tick(150);
+        p.until_server("math.abs(plr.Character.HumanoidRootPart.Position.Y - 3) < 1");
+    });
+}
+
 #[test]
 fn a_servers_writes_and_owner_reach_the_guests_character() {
     Pair::each(|p| {

@@ -22,6 +22,8 @@ mod sync;
 mod streams;
 #[path = "play_network_simulation.rs"]
 mod simulation;
+#[path = "play_network_shown.rs"]
+mod shown;
 #[path = "play_network_sounds.rs"]
 mod sounds;
 #[path = "play_wire.rs"]
@@ -66,10 +68,12 @@ pub(crate) struct Peer {
     streams: Vec<(u64, Arc<AtomicBool>)>,
     /// It was told that it is kicked.
     kicked: bool,
+    clock: f64,
 }
 
 pub(crate) struct Guest {
     simulation: simulation::Guest,
+    shown: shown::Shown,
     link: Link,
     bodies: bodies::Guest,
     terrain: wire::TerrainMirror,
@@ -163,6 +167,7 @@ impl Network {
                             invokes: HashSet::new(),
                             streams: Vec::new(),
                             kicked: false,
+                            clock: 0.0,
                         });
                     }
                 }
@@ -229,6 +234,8 @@ fn send_update(link: &Link, mut update: Update) -> Result<(), String> {
     if update.welcome.is_none() {
         for call in update.calls.extract_if(.., |c| matches!(c.kind, CallKind::Unreliable)) {
             let frame = Update {
+                clock: update.clock,
+                clocks: vec![],
                 simulation: None,
                 lifecycle: vec![],
                 bodies: vec![],
@@ -356,9 +363,13 @@ impl Peer {
         let character = self.character.publish(s, &mut changes);
         let sounds = sounds::publish(s, welcome.is_none());
         let kicked = s.game.kicked.clone().filter(|_| !std::mem::replace(&mut self.kicked, s.game.kicked.is_some()));
+        let clock = [std::mem::replace(&mut self.clock, s.time), s.time];
+        let clocks = self.character.clocks(s);
         send_update(
             &self.link,
             Update {
+                clock,
+                clocks,
                 simulation,
                 lifecycle,
                 bodies,
@@ -555,6 +566,7 @@ impl Guest {
     fn new(link: Link) -> Self {
         Self {
             simulation: Default::default(),
+            shown: Default::default(),
             link,
             bodies: Default::default(),
             movement: None,
@@ -708,6 +720,9 @@ impl Guest {
 
     fn deliver(&mut self, game: &mut Game, mut frame: Update) -> Result<(), String> {
         let joining = frame.welcome.is_some();
+        if let Some(s) = game.play.as_ref() {
+            self.shown.arrived(s, &game.doc, &mut frame, self.simulation.motion());
+        }
         let delta = if let Some((title, player)) = frame.welcome {
             if game.play.is_some() {
                 return Err("Duplicate Play join".into());
@@ -724,6 +739,7 @@ impl Guest {
         if let Some(g) = game.play.as_mut().and_then(|s| s.guest.as_mut()) {
             frame.character.into_iter().for_each(|grant| g.receive(grant));
         }
+        self.shown.hand_over(&game.doc, frame.bodies.iter().flat_map(bodies::Grant::given));
         self.bodies.deliver_with_mirror(game.play.as_mut().unwrap(), &game.doc, frame.bodies);
         sounds::announce(game.play.as_mut().unwrap(), &frame.sounds);
         let player = game.play.as_ref().unwrap().player;
@@ -888,8 +904,14 @@ impl Guest {
         let range = game.quality_profile().map_or(f32::INFINITY, |q| q.distance());
         let Some(s) = game.play.as_mut() else { return Ok(()) };
         self.simulation.publish_motion(game.doc.id);
-        self.bodies.prepare(s, &mut game.doc);
         s.time += dt as f64;
+        let moves = self.shown.show(s, &game.doc);
+        if !moves.is_empty() {
+            let delta = wire::apply(&mut game.doc, moves, &mut self.terrain)?;
+            game.with_side(Side::Client, |rt, mirror, map| replicate::apply(mirror.unwrap(), rt, map, delta.ops));
+        }
+        let Some(s) = game.play.as_mut() else { return Ok(()) };
+        self.bodies.prepare(s, &mut game.doc);
         if s.authority.streaming && s.time >= self.view_at {
             self.view_at = s.time + 0.1;
             let view = s.client.as_ref().and_then(|c| c.world.as_ref()).zip(s.other_doc.as_ref()).and_then(|(w, d)| {

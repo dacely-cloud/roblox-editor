@@ -22,6 +22,7 @@
 use super::*;
 use crate::humanoid::{Body, Floor, Humanoid, StepIn};
 use crate::physics::part_mass;
+use super::repl::{repl_mode, Repl};
 
 #[path = "physics_humanoid_touches.rs"]
 mod touches;
@@ -384,6 +385,8 @@ pub struct ArticulatedHum {
     pub synth_studio_descs: Vec<(Ref, crate::solver::joints::instance::Desc)>,
     pub synth_no_collide: Vec<(u32, u32)>,
     pub ragdoll_synth: bool,
+    /// Held by `anchor_humanoid`.
+    pub anchored: bool,
 }
 
 /// The seat owner's client-side endpoints. Assembly membership and motor
@@ -473,242 +476,6 @@ impl Hums {
         self.ghosts.clear();
         self.history.clear();
         self.repl.clear();
-    }
-}
-
-/// One replicated state of an assembly: the sender's stamp (its clock, s), pose, v, ω.
-#[derive(Clone, Copy)]
-pub(super) struct Sample {
-    t: f64,
-    pose: rp::Pose,
-    v: Vec3,
-    w: Vec3,
-}
-
-/// The receiver's per-primitive interpolation state (prim, ctor Studio), with
-/// the sender and the wire in front of it. Read (Windows 0.744), CHAR-NOTES round CHAR-5:
-/// * a packet's sample goes in Studio (clock offset, `offset`) and
-///   Studio (`interval`, the ring of ≤ 10 samples, the trim);
-/// * once a frame the interpolator Studio
-///   takes the target time Studio, the sample index Studio and the
-///   pose Studio (Hermite Studio, velocity Studio) and writes
-///   it with Primitive::setPV Studio.
-/// **Fitted** (the network, not in the binary): the sender's period and the wire's transit
-/// (`repl_net`), to Lab B's server copy (`probes/studio/runs-T11B/r1`).
-pub(super) struct Repl {
-    wire: std::collections::VecDeque<(f64, Sample)>,
-    buf: std::collections::VecDeque<Sample>,
-    /// The record before the first sample (buffer: the copy's PV when the first
-    /// sample came, at that frame's target time; Studio tail, count == 1).
-    first: Option<Sample>,
-    /// I: mean stamp gap (f32, 0.1 at construction).
-    interval: f32,
-    /// I: mean (arrival − stamp), 0 until the first packet.
-    offset: f64,
-    /// buffer /: the last frame's time and target time.
-    prev_now: f64,
-    prev_target: f64,
-    /// The pose / v / ω written last (buffer.., held while the target does not move).
-    out: Option<(rp::Pose, Vec3, Vec3)>,
-    frames: u64,
-    /// (index, alpha, gap) of the last interpolation (ROBLOX_EDITOR_REPL_DEBUG).
-    dbg: (usize, f32, f32),
-}
-
-impl Default for Repl {
-    fn default() -> Self {
-        Repl {
-            wire: Default::default(),
-            buf: Default::default(),
-            first: None,
-            interval: 0.1, // Studio: param_1[4] = 0x3dcccccd
-            offset: 0.0,
-            prev_now: 0.0,
-            prev_target: 0.0,
-            out: None,
-            frames: 0,
-            dbg: (0, 0.0, 0.0),
-        }
-    }
-}
-
-/// `ROBLOX_EDITOR_REPL`: `interp` (default: `Repl`), anything else: CHAR-4's fixed delay
-/// (`ROBLOX_EDITOR_REPL_DELAY`, default 0 = the owner's frame-start state every frame).
-pub(super) fn repl_mode() -> &'static str {
-    static M: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    M.get_or_init(|| std::env::var("ROBLOX_EDITOR_REPL").unwrap_or_else(|_| "interp".into()))
-}
-
-/// The network in front of the interpolator: (send period, transit) in seconds, for the
-/// server's copy of a client-owned body (`to_server`) or the client's copy of a
-/// server-owned one. **Fitted** (the binary does not fix the network) to the T11 rows of
-/// the full contact place (CHAR-NOTES round CHAR-5 §1): a sample every frame, no transit
-/// either way, passes all six; any transit (0.0167 s one way or the other, 0.05, 0.21) fails
-/// T11_push's root speed. Lab B's server copy trails its owner by 0.38 → 0.30 s, which the
-/// read structure reproduces only with a 0.21 s transit (`0.0333,0.2083,0`, 1 of 6 rows):
-/// the two recordings are not reconciled. `ROBLOX_EDITOR_REPL_NET=period,to_server,to_client`.
-fn repl_net(to_server: bool) -> (f64, f64) {
-    static N: std::sync::OnceLock<(f64, f64, f64)> = std::sync::OnceLock::new();
-    let n = *N.get_or_init(|| {
-        std::env::var("ROBLOX_EDITOR_REPL_NET")
-            .ok()
-            .and_then(|v| {
-                let mut it = v.split(',').map(|x| x.trim().parse::<f64>().ok());
-                Some((it.next()??, it.next()??, it.next()??))
-            })
-            .unwrap_or((1.0 / 60.0, 0.0, 0.0))
-    });
-    (n.0, if to_server { n.1 } else { n.2 })
-}
-
-impl Repl {
-    // Live constants (Windows 0.744; StudioAppSettings of in a hidden Studio for the D-flags).
-    /// DFIntTargetTimeDelayFacctorTenths (default 10 at Studio, live 20) / 10.0.
-    const K: f32 = 2.0;
-    /// DFIntInterpolationAwareTargetTimeLerpHundredth 13 / 100.0.
-    const LERP: f32 = 0.13;
-    /// DFIntMaxAverageFrameDelayExceedFactor 3.
-    const EXCEED: f32 = 3.0;
-    /// DFIntInterpolationMaxDelayMSec 500 / 1000.0.
-    const MAX_GAP: f32 = 0.5;
-    /// The ring's capacity (Studio = 10) and NumFramesToKeepAfterInterpolation (1).
-    const CAP: usize = 10;
-    const KEEP: usize = 1;
-
-    /// Studio (InterpolationAwareTargetTime on): the time the copy is shown at.
-    fn target(&self, now: f64) -> f64 {
-        let iv = self.interval as f64;
-        let lag = if iv >= 1e-6 { (Self::K * self.interval) as f64 } else { 0.0 };
-        let raw = now - self.offset - lag;
-        if self.prev_target != 0.0 && self.prev_now != 0.0 {
-            let a = Self::LERP as f64;
-            let t = (((now - self.prev_now) as f32) as f64 + self.prev_target) * (1.0 - a) + a * raw;
-            if let Some(n) = self.buf.back() {
-                if t > n.t {
-                    return n.t;
-                }
-            }
-            if self.prev_target <= t {
-                return t;
-            }
-            return self.prev_target;
-        }
-        raw
-    }
-
-    /// Studio: the first sample whose stamp is not before `t` (len when none).
-    fn index(&self, t: f64) -> usize {
-        self.buf.iter().position(|s| !(s.t < t)).unwrap_or(self.buf.len())
-    }
-
-    /// One frame: send the owner's state, take what arrived, write the copy's state.
-    /// `owner` is the owner's frame-start state, `shown` the copy's current one.
-    fn frame(&mut self, now: f64, to_server: bool, owner: (rp::Pose, Vec3, Vec3), shown: (rp::Pose, Vec3, Vec3)) -> Option<(rp::Pose, Vec3, Vec3)> {
-        self.frame_net(now, repl_net(to_server), owner, shown)
-    }
-
-    /// `frame` with the network given: (send period, transit) in seconds.
-    fn frame_net(&mut self, now: f64, net: (f64, f64), owner: (rp::Pose, Vec3, Vec3), shown: (rp::Pose, Vec3, Vec3)) -> Option<(rp::Pose, Vec3, Vec3)> {
-        let (period, transit) = net;
-        let every = ((period * 60.0).round() as u64).max(1);
-        if self.frames % every == 0 {
-            self.wire.push_back((now + transit, Sample { t: now, pose: owner.0, v: owner.1, w: owner.2 }));
-        }
-        self.frames += 1;
-        while self.wire.front().is_some_and(|(at, _)| *at <= now + 1e-9) {
-            let (_, s) = self.wire.pop_front().unwrap();
-            // Studio: offset = first (arrival − stamp), then += 0.1·(new − offset).
-            let o = now - s.t;
-            self.offset = if self.offset != 0.0 { (o - self.offset) * 0.1 + self.offset } else { o };
-            // Studio: a sample later than the newest feeds the mean gap.
-            if let Some(n) = self.buf.back() {
-                let gap = s.t - n.t;
-                if gap < 0.0 {
-                    continue;
-                }
-                if gap <= 1e-6 {
-                    *self.buf.back_mut().unwrap() = Sample { t: n.t, ..s };
-                    continue;
-                }
-                self.interval = (gap as f32).min(Self::MAX_GAP) * 0.1 + self.interval * 0.9;
-            }
-            if self.buf.len() == Self::CAP {
-                self.buf.pop_front();
-            }
-            // Samples more than KEEP before the last target time go.
-            let mut i = self.index(self.prev_target);
-            while i > Self::KEEP && !self.buf.is_empty() {
-                self.buf.pop_front();
-                i -= 1;
-            }
-            self.buf.push_back(s);
-            if self.buf.len() == 1 {
-                self.prev_target = self.target(now);
-                self.first = Some(Sample { t: self.prev_target, pose: shown.0, v: shown.1, w: shown.2 });
-            }
-        }
-        if self.buf.is_empty() {
-            return None;
-        }
-        let t = self.target(now);
-        let newest = *self.buf.back().unwrap();
-        // Studio: past the newest sample the newest is held; a target that did not
-        // move keeps the last output (InterpolationAwareTargetTime).
-        let res = if t >= newest.t {
-            (newest.pose, newest.v, newest.w)
-        } else if t == self.prev_target && self.out.is_some() {
-            self.out.unwrap()
-        } else {
-            let i = self.index(t);
-            let mut p = if i == 0 { self.first.unwrap_or(newest) } else { self.buf[i - 1] };
-            let mut n = self.buf[i];
-            let mut g = (n.t - p.t) as f32;
-            // Studio: a gap over 3 mean gaps restarts from one frame back, at rest.
-            if self.interval * Self::EXCEED < g {
-                p.t = t - 0.0166;
-                p.v = Vec3::ZERO;
-                p.w = Vec3::ZERO;
-                n.v = Vec3::ZERO;
-                n.w = Vec3::ZERO;
-                g = (n.t - p.t) as f32;
-                if i == 0 {
-                    self.first = Some(p);
-                } else {
-                    self.buf[i - 1] = p;
-                }
-                self.buf[i] = n;
-            }
-            let a = if g > 1e-6 { ((t - p.t) / g as f64) as f32 } else { 1.0 };
-            self.dbg = (i, a, g);
-            let (a2, a3) = (a * a, a * a * a);
-            let h00 = 2.0 * a3 - 3.0 * a2 + 1.0;
-            let h01 = 3.0 * a2 - 2.0 * a3;
-            let h10 = a3 - 2.0 * a2 + a;
-            let h11 = a3 - a2;
-            // Studio: cubic Hermite of the positions with the sample velocities as
-            // tangents (× the gap); the rotation here is a slerp by h01 (Studio's own
-            // rotation blend through the angular velocities is not ported: the copies T11
-            // compares do not turn).
-            let pt = gv(p.pose.translation);
-            let nt = gv(n.pose.translation);
-            let pos = pt * h00 + nt * h01 + (p.v * h10 + n.v * h11) * g;
-            let mut pose = n.pose;
-            pose.translation = rv(pos);
-            pose.rotation = p.pose.rotation.slerp(n.pose.rotation, h01);
-            // Studio: v = v_n·s + v_p·(1 − s), s = 3a² − 2a³ (the samples' own
-            // velocities, not a pose difference).
-            let v = n.v * h01 + p.v * h00;
-            let w = n.w * h01 + p.w * h00;
-            // Studio: samples before i − 1 go.
-            for _ in 0..i.saturating_sub(1) {
-                self.buf.pop_front();
-            }
-            (pose, v, w)
-        };
-        self.prev_now = now;
-        self.prev_target = t;
-        self.out = Some(res);
-        Some(res)
     }
 }
 
@@ -1654,6 +1421,7 @@ impl Physics {
                     synth_studio_descs,
                     synth_no_collide,
                     ragdoll_synth,
+                    anchored: false,
                 },
             );
             return snap.map(|(xf, v, _)| (xf, v));
@@ -2249,6 +2017,10 @@ impl Physics {
     /// A script moved the root (PivotTo, CFrame): the body goes there,
     /// keeping its velocity (Roblox moves the assembly).
     pub fn teleport_humanoid(&mut self, model: Ref, root: &Xform) {
+        // (In the Physics and Ragdoll states: the root part's assembly.)
+        if let Some(part) = self.hums.articulated.get(&model).map(|a| a.root) {
+            return self.teleport(part, root);
+        }
         let Some(h) = self.hums.by_model.get_mut(&model) else { return };
         h.shown = None;
         if let Some(b) = self.world.bodies.get_mut(h.body) {
@@ -2258,6 +2030,15 @@ impl Physics {
 
     /// AssemblyLinearVelocity / AssemblyAngularVelocity written by a script.
     pub fn set_humanoid_velocity(&mut self, model: Ref, v: Option<Vec3>, w: Option<Vec3>) {
+        if let Some(part) = self.hums.articulated.get(&model).map(|a| a.root) {
+            if let Some(v) = v {
+                self.set_velocity(part, v);
+            }
+            if let Some(w) = w {
+                self.set_spin(part, w, false);
+            }
+            return;
+        }
         let Some(h) = self.hums.by_model.get_mut(&model) else { return };
         let body = h.body;
         let seat_part = h.seat.and_then(|(part, j)| j.map(|_| part));
@@ -2762,6 +2543,25 @@ impl Physics {
     /// anchored); the controller's forces and gravity move nothing. None lets
     /// it go again. A seated character is the seat's.
     pub fn anchor_humanoid(&mut self, model: Ref, at: Option<Xform>) {
+        // (In the Physics and Ragdoll states: the root part's assembly.)
+        if let Some(art) = self.hums.articulated.get(&model).filter(|a| at.is_some() || a.anchored) {
+            let root = art.root;
+            if let Some(b) = self.body_of(root).and_then(|h| self.world.bodies.get_mut(h)) {
+                let held = if at.is_some() { rp::RigidBodyType::KinematicPositionBased } else { rp::RigidBodyType::Dynamic };
+                if b.body_type() != held {
+                    b.set_linvel(rp::Vector::ZERO, true);
+                    b.set_angvel(rp::Vector::ZERO, true);
+                    b.set_body_type(held, true);
+                }
+            }
+            if let Some(at) = &at {
+                self.teleport(root, at);
+            }
+            if let Some(art) = self.hums.articulated.get_mut(&model) {
+                art.anchored = at.is_some();
+            }
+            return;
+        }
         let Some(hb) = self.hums.by_model.get(&model) else { return };
         if hb.seat.is_some() {
             return;

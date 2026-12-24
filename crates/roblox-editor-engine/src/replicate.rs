@@ -1795,10 +1795,13 @@ fn drain(server: &Document, client: &Runtime, map: &mut RepMap, budgeted: bool, 
                     if let Some(i) = d.dom.get_by_ref_mut(target) {
                         // Respect local client-side Anchored = true edits so
                         // anchoring a moving part in Client view freezes it.
-                        let locally_anchored = matches!(
-                            i.properties.get(&ustr("Anchored")),
-                            Some(Variant::Bool(true))
-                        );
+                        // (Not one that the server anchored on its way: that
+                        // ends where the server has it.)
+                        let anchored = |i: &rbx_dom_weak::Instance| {
+                            matches!(i.properties.get(&ustr("Anchored")), Some(Variant::Bool(true)))
+                        };
+                        let locally_anchored =
+                            anchored(i) && !server.dom.get_by_ref(r).is_some_and(anchored);
                         let wire_val = match value {
                             Variant::CFrame(cf) => Variant::CFrame(replicated_cframe(cf, false)),
                             other => other.clone(),

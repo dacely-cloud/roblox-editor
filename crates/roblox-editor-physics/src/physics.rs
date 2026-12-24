@@ -29,6 +29,8 @@ mod variants;
 pub mod prepare;
 #[path = "physics_humanoid.rs"]
 pub mod hum_body;
+#[path = "physics_repl.rs"]
+pub mod repl;
 
 // Fixed hasher (FxHash): iteration over these maps decides body creation, removal and
 // stepping order, and under ROBLOX_EDITOR_DETERMINISTIC (counter refs) must be the same on every
@@ -6550,6 +6552,11 @@ impl Physics {
         }
         if let Some(h) = character.and_then(|m| self.hums.by_model.get(&m)) {
             sv.preview_owned.insert(h.body);
+        }
+        // (In the Physics and Ragdoll states its parts are bodies of their own.)
+        if let Some(a) = character.and_then(|m| self.hums.articulated.get(&m)) {
+            let bodies = a.parts.iter().filter_map(|r| self.parts.get(r)?.asm);
+            sv.preview_owned.extend(bodies.filter_map(|id| Some(self.asms.get(&id)?.body)));
         }
     }
 

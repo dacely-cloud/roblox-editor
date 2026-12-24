@@ -73,12 +73,14 @@ const ENDPOINT_CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_millis(30);
 /// ALPN identifier isolating Roblox editor playtest QUIC connections. Its number
 /// rises with every change of what is sent (play_wire.rs), so two versions that
 /// would misread each other never connect.
-const ALPN_PROTO: &[u8] = b"roblox-editor-play-v3";
+const ALPN_PROTO: &[u8] = b"roblox-editor-play-v4";
+/// TLS `no_application_protocol` as a QUIC transport error: 0x100 + 120 (RFC 9001 §4.8).
+const OTHER_VERSION: u64 = 0x178;
 /// Fixed synthetic SNI used for the ephemeral self-signed certificate (RFC 2606 `.invalid`).
 const SERVER_SNI: &str = "roblox-editor-play.invalid";
 
 /// Wire magic + protocol version sent by the client before its 128-bit bearer key.
-const AUTH_MAGIC: [u8; 4] = *b"RPL3";
+const AUTH_MAGIC: [u8; 4] = *b"RPL4";
 /// Wire acknowledgement sent by the server after bearer admission succeeds.
 const AUTH_OK: [u8; 4] = *b"OKAY";
 /// Length of the 128-bit bearer admission key in bytes.
@@ -835,7 +837,12 @@ async fn client_handshake(
     let conn = tokio::time::timeout_at(deadline, connecting)
         .await
         .map_err(|_| "connection timed out".to_string())?
-        .map_err(|e| format!("QUIC handshake failed: {e}"))?;
+        .map_err(|e| match &e {
+            quinn::ConnectionError::ConnectionClosed(c) if u64::from(c.error_code) == OTHER_VERSION => {
+                "The game runs in another version of the Roblox editor. Update both to the same version, then join again.".to_string()
+            }
+            _ => format!("QUIC handshake failed: {e}"),
+        })?;
 
     let auth_res = tokio::time::timeout_at(deadline, async {
         let (mut send_stream, mut recv_stream) = conn
@@ -1295,6 +1302,10 @@ fn build_server_config(
 }
 
 fn build_client_config(expected_cert_pin: [u8; CERT_PIN_LEN]) -> Result<quinn::ClientConfig, String> {
+    build_client_config_for(expected_cert_pin, ALPN_PROTO)
+}
+
+fn build_client_config_for(expected_cert_pin: [u8; CERT_PIN_LEN], protocol: &[u8]) -> Result<quinn::ClientConfig, String> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let algs = provider.signature_verification_algorithms;
     let verifier = Arc::new(PinnedServerCertVerifier {
@@ -1308,7 +1319,7 @@ fn build_client_config(expected_cert_pin: [u8; CERT_PIN_LEN]) -> Result<quinn::C
         .dangerous()
         .with_custom_certificate_verifier(verifier)
         .with_no_client_auth();
-    tls.alpn_protocols = vec![ALPN_PROTO.to_vec()];
+    tls.alpn_protocols = vec![protocol.to_vec()];
     tls.enable_early_data = false;
 
     let quic_tls = quinn::crypto::rustls::QuicClientConfig::try_from(tls)
@@ -1627,6 +1638,28 @@ mod tests {
         let ok_server = wait_accept(&listener_a, Duration::from_secs(2));
         ok_client.send(b"ok".to_vec(), false).unwrap();
         assert_eq!(wait_recv(&ok_server, Duration::from_secs(2)).unwrap(), b"ok");
+    }
+
+    /// A player and a host whose messages differ are told so and never read
+    /// each other.
+    #[test]
+    fn another_version_is_refused_in_a_sentence() {
+        let listener = Listener::bind(loopback_v4()).unwrap();
+        let (pin, key) = parse_invite(&listener.invite()).unwrap();
+        let old = build_client_config_for(pin, b"roblox-editor-play-v3").unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let err = rt.block_on(async {
+            let udp = UdpSocket::bind(loopback_v4()).unwrap();
+            let runtime = quinn::default_runtime().unwrap();
+            let end = quinn::Endpoint::new(quinn::EndpointConfig::default(), None, udp, runtime).unwrap();
+            let done = Default::default();
+            client_handshake(end, old, listener.addr(), key, Duration::from_secs(5), Default::default(), done).await.err().unwrap()
+        });
+        assert!(err.contains("another version"), "{err}");
+        thread::sleep(Duration::from_millis(50));
+        assert!(listener.accept().is_none());
+        // One of the same version still joins.
+        Link::connect(listener.addr(), &listener.invite()).unwrap();
     }
 
     #[test]
