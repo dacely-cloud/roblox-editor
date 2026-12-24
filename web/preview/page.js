@@ -210,7 +210,18 @@ function forwardInput(canvas, typing, send, signal) {
   for (const target of [canvas, typing.field]) {
     listen(target, 'focus', settleFocus);
     listen(target, 'blur', settleFocus);
+  }
+  // A key that reaches the body came before this page heard that it has the
+  // keyboard (preview.js then focuses the canvas). It belongs to the game too.
+  listen(document, 'keydown', event => {
+    if (event.target !== document.body) return;
+    canvas.focus({preventScroll: true});
+    updateFocus();
+  });
+  for (const target of [canvas, typing.field, document]) {
+    const elsewhere = event => target === document && event.target !== document.body;
     listen(target, 'keydown', event => {
+      if (elsewhere(event)) return;
       if (!focused || (typing.active() && typing.takes(event))) return;
       modifiers = held(event);
       send('key', event.key, event.code, true, !typing.active(), modifiers);
@@ -221,6 +232,7 @@ function forwardInput(canvas, typing, send, signal) {
       if (ours || /^(Tab|Backspace|Arrow(Up|Down|Left|Right))$/.test(event.key)) event.preventDefault();
     });
     listen(target, 'keyup', event => {
+      if (elsewhere(event)) return;
       if (typing.active() && typing.takes(event)) return;
       modifiers = held(event);
       send('key', event.key, event.code, false, false, modifiers);

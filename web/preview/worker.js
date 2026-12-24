@@ -865,8 +865,22 @@ function simulationWorker(host) {
       wake.port2.postMessage(null);
     }
   }
+  // Once a second, if the server left steps out, a Performance recording is told how many.
+  let counted;
+  function countSteps() {
+    const at = performance.now();
+    if (at < counted?.at + 1000) return;
+    const last = counted;
+    counted = {at, made: simulation.steps_made(), leftOut: simulation.steps_left_out()};
+    if (!last || counted.leftOut === last.leftOut) return;
+    const made = counted.made - last.made, leftOut = Math.round(counted.leftOut - last.leftOut);
+    const name = `server steps: ${leftOut} left out, ${made} made`;
+    performance.measure(name, {start: last.at, end: at, detail: {leftOut, made}});
+    performance.clearMeasures(name);
+  }
   function step() {
     simulation.tick();
+    countSteps();
     for (let id; (id = simulation.missing()) !== undefined;) postMessage({type: 'missing', id});
     schedule();
   }
@@ -907,6 +921,7 @@ function simulationWorker(host) {
         break;
       case 'stop':
         playing = false;
+        counted = undefined;
         schedule();
         simulation.stop();
         audio.stopAll();
@@ -936,6 +951,7 @@ function simulationWorker(host) {
       case 'gamepads': pads(data.list); break;
       case 'visible':
         visible = data.on;
+        counted = undefined;
         if (visible && playing) simulation.resume();
         schedule();
         break;

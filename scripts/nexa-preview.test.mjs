@@ -447,6 +447,46 @@ test('named keys are left to the game and empty the field', () => {
   assert.equal(field.value, '');
 });
 
+test('a key that reaches the body before the page hears of its focus belongs to the game', () => {
+  const sent = [];
+  const part = localName => {
+    const heard = new Map();
+    return {
+      localName, heard, style: {}, value: '',
+      addEventListener: (type, act) => heard.set(type, [...heard.get(type) ?? [], act]),
+      focus() { document.activeElement = this; },
+      blur() { document.activeElement = document.body; },
+    };
+  };
+  const body = part('body');
+  const button = part('button');
+  const canvas = Object.assign(part('canvas'), {after() {}});
+  const document = Object.assign(part('document'), {body, hidden: false, activeElement: body, createElement: part});
+  // From the element that has the keyboard up to the document.
+  const press = (type, target = document.activeElement) => {
+    let going = true;
+    const event = {type, target, key: 'w', code: 'KeyW', preventDefault() {}, stopPropagation() { going = false; }};
+    for (const at of [target, document]) if (going) for (const act of at.heard.get(type) ?? []) act(event);
+    return sent.splice(0).map(call => call.slice(0, 4));
+  };
+  const context = {document, queueMicrotask: act => act()};
+  pageScript.runInNewContext(context);
+  const send = (...call) => sent.push(call);
+  context.forwardInput(canvas, context.textField(canvas, send), send, new AbortController().signal);
+  sent.length = 0;
+  assert.deepEqual(press('keydown'), [['key', 'w', 'KeyW', true]]);
+  assert.deepEqual(press('keyup'), [['key', 'w', 'KeyW', false]]);
+  canvas.blur();
+  document.activeElement = body;
+  const down = press('keydown');
+  assert.deepEqual(down.at(-1), ['key', 'w', 'KeyW', true]);
+  assert.equal(document.activeElement, canvas);
+  assert.deepEqual(press('keyup'), [['key', 'w', 'KeyW', false]]);
+  // The page's own button keeps its keys.
+  document.activeElement = button;
+  assert.deepEqual(press('keydown').filter(([name]) => name === 'key'), []);
+});
+
 test('motors hold their level until the next call and rest while the page is hidden or the game has stopped', () => {
   const calls = [];
   let repeat;
@@ -565,6 +605,50 @@ test('busy draws coalesce page callbacks and measure elapsed time at dispatch', 
   ended.abort();
   tick(26);
   assert.equal(sent.length, 2);
+});
+
+test('a recording is told once a second how many server steps were left out, and nothing if none were', async () => {
+  let now = 0, step, made = 0, leftOut = 0, cleared = 0;
+  const measures = [], sent = [];
+  const simulation = {
+    play: () => Uint8Array.of(1), stop() {}, resume() {}, delay: () => 16, missing() {}, tick() { made++; },
+    steps_made: () => made, steps_left_out: () => leftOut,
+  };
+  const context = {
+    self: {location: {protocol: 'blob:'}, addEventListener() {}}, navigator: {}, MessageChannel: class { port1 = {}; port2 = {postMessage() {}}; },
+    __wbg_init: async () => {}, SimulationWorker: {load: () => simulation},
+    setTimeout(f) { step = f; }, clearTimeout() {}, queueMicrotask,
+    performance: {
+      now: () => now,
+      measure: (name, {start, end, detail}) => measures.push([name, start, end, {...detail}]),
+      clearMeasures: () => { cleared++; },
+    },
+  };
+  workerScript.runInNewContext(context);
+  const host = {postMessage: message => sent.push(message.type)};
+  context.simulationWorker(host);
+  const tell = data => host.onmessage({data});
+  tell({type: 'load', bytes: new ArrayBuffer(1), name: 'city.rbxl'});
+  await settled();
+  tell({type: 'play', epoch: 1});
+  const run = (steps, ms) => { for (let i = 0; i < steps; i++) { now += ms; step(); } };
+  run(100, 20);
+  assert.deepEqual(measures, []);
+  leftOut += 30.2;
+  run(10, 100);
+  leftOut += 2;
+  run(50, 20);
+  assert.deepEqual(measures.map(([name]) => name), ['server steps: 30 left out, 50 made', 'server steps: 2 left out, 14 made']);
+  assert.ok(measures.every(([, start, end]) => end - start >= 1000 && end - start <= 1100));
+  // (the time a stopped game stood still is no second of it)
+  tell({type: 'stop'});
+  leftOut += 5;
+  now += 60_000;
+  tell({type: 'play', epoch: 2});
+  run(60, 20);
+  assert.equal(measures.length, 2);
+  assert.equal(cleared, 2);
+  assert.deepEqual(sent.filter(type => type !== 'audio'), ['loaded', 'pose', 'pose']);
 });
 
 /** What a bridge finds in its thread. `clock.tick()` is one second of it. */
