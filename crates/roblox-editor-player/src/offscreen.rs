@@ -26,6 +26,7 @@ use std::time::{Duration, Instant};
 use egui_wgpu::wgpu;
 
 pub mod film;
+pub mod patience;
 pub(crate) mod video;
 
 pub struct Options {
@@ -303,6 +304,7 @@ pub fn run<A: eframe::App>(
         app.raw_input_hook(&ctx, &mut raw);
         if let Some(encoder) = &video {
             between_frames(&mut app, encoder.between_frames());
+            encoder.before((film_app.game)(&mut app));
         }
         if let Some(film) = &film {
             film.before((film_app.game)(&mut app));
@@ -311,12 +313,16 @@ pub fn run<A: eframe::App>(
         let mut capture = false;
         let mut out = ctx.run_ui(raw, |ui| {
             draw(&mut app, ui);
-            if let Some(render) = &mut heard {
+            // (a pass that only waits has no sound of its own)
+            if let Some(render) = heard.as_mut().filter(|_| !video.as_ref().is_some_and(|encoder| encoder.holds())) {
                 render.tick();
             }
             if let Some(encoder) = &mut video {
-                playing = video_frame(&mut app, &ctx, encoder.last_tick());
-                capture = playing && encoder.advance();
+                playing = (film_app.playing)(&app);
+                if playing && encoder.complete((film_app.game)(&mut app)) {
+                    playing = video_frame(&mut app, &ctx, encoder.last_tick());
+                    capture = playing && encoder.advance();
+                }
             }
             if let Some(film) = &mut film {
                 playing = (film_app.playing)(&app);

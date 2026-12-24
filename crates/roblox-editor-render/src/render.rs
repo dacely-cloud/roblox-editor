@@ -8783,6 +8783,11 @@ impl Renderer {
         self.material_deferred
     }
 
+    /// Material layers uploaded so far.
+    pub fn material_layers(&self) -> usize {
+        self.materials.cpu.len()
+    }
+
     /// Whether `material_layer` put a layer off since the last call: the
     /// parts that asked for it wait for a later frame and are resolved again.
     pub fn take_material_deferred(&mut self) -> bool {
