@@ -287,6 +287,8 @@ pub struct SleepStage {
     pub support: rustc_hash::FxHashSet<rapier3d::prelude::ColliderHandle>,
     pub regions: Vec<(Vec3, Vec3)>,
     edges: Edges,
+    /// Per slot: already in `wake` (`post_contact`).
+    woken: Vec<bool>,
 }
 
 /// The constraint Instances in the world on each body, in the list's order: a body's neighbours
@@ -656,18 +658,36 @@ impl SleepStage {
         // to the world and the car never moved; the partner comes back with it
         // [inferred from the neighbour test's rule, as the contact case above;
         // not read from Studio].
-        let sl = |h: Option<rapier3d::prelude::RigidBodyHandle>| h.map(|h| b.slot(h)).unwrap_or(NONE);
-        for inst in w.joints.insts.iter().flatten() {
-            if !inst.in_world {
-                continue;
-            }
-            let (x, y) = (sl(inst.a.body), sl(inst.b.body));
-            if x == NONE || y == NONE || x == y || !dynamic(b, x) || !dynamic(b, y) {
+        self.edges.build(b, w.joints);
+        for &[x, y] in &self.edges.of {
+            if !dynamic(b, x) || !dynamic(b, y) {
                 continue;
             }
             for (x, y) in [(x, y), (y, x)] {
                 if st(b, x as usize).state == AWAKE && st(b, y as usize).state == ASLEEP_OUT {
                     self.wake.push(y);
+                }
+            }
+        }
+        // What wakes here takes along everything asleep that is jointed to it, through any
+        // number of joints: the blow is solved in this very tick, and a wheel still asleep
+        // would hold the chassis to the world.
+        if !self.wake.is_empty() {
+            self.woken.clear();
+            self.woken.resize(b.len(), false);
+            for &s in &self.wake {
+                self.woken[s as usize] = true;
+            }
+            let mut k = 0;
+            while let Some(&s) = self.wake.get(k) {
+                k += 1;
+                for &i in self.edges.on(s) {
+                    let [x, y] = self.edges.of[i as usize];
+                    let other = if x == s { y } else { x };
+                    if dynamic(b, other) && !self.woken[other as usize] && st(b, other as usize).state != AWAKE {
+                        self.woken[other as usize] = true;
+                        self.wake.push(other);
+                    }
                 }
             }
         }
@@ -684,7 +704,6 @@ impl SleepStage {
         self.to4.clear();
         self.to5.clear();
         self.wake.clear();
-        self.edges.build(b, w.joints);
         for s in 0..b.len() as u32 {
             if !dynamic(b, s) {
                 continue;
