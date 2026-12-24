@@ -106,15 +106,19 @@ pub const UNKNOWN_BYTES: usize = 4 << 20;
 
 /// How many bytes `file`'s pixels take once decoded, from its header.
 pub fn decoded_bytes(file: &[u8]) -> usize {
+    size(file).map_or(UNKNOWN_BYTES, |(w, h)| (w as usize).saturating_mul(h as usize).saturating_mul(4))
+}
+
+/// The width and height in `file`'s header.
+pub fn size(file: &[u8]) -> Option<(u32, u32)> {
     let word = |at: usize| file.get(at..at + 4).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes);
-    let size = if file.starts_with(b"DDS ") {
+    if file.starts_with(b"DDS ") {
         word(16).zip(word(12))
     } else if is_tga(file) {
         word(12).map(|size| (size & 0xffff, size >> 16))
     } else {
         image::ImageReader::new(std::io::Cursor::new(file)).with_guessed_format().ok().and_then(|image| image.into_dimensions().ok())
-    };
-    size.map_or(UNKNOWN_BYTES, |(w, h)| (w as usize).saturating_mul(h as usize).saturating_mul(4))
+    }
 }
 
 /// Decodes PNG, JPEG, DDS, BMP or TGA bytes, detected by header, returning both
@@ -934,26 +938,42 @@ mod tests {
 pub type Decoded = Result<(Rgba, Option<Vec<u8>>, Option<Waiting>), String>;
 
 /// Bytes decoded by the workers and not uploaded yet. The workers pause
-/// above WAITING_LIMIT: they decode faster than frames upload, and a map
+/// above `offload::room`: they decode faster than frames upload, and a map
 /// load's hundreds of images (each with its mip chain, ~10 MB at 1024²)
 /// otherwise all sat in memory at once.
 static WAITING_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-const WAITING_LIMIT: usize = if cfg!(any(target_os = "ios", target_os = "android")) { 16 << 20 } else { 192 << 20 };
 
-/// A decoded image's share of WAITING_BYTES, given back when it is dropped
-/// (uploaded, or its cache gone).
-pub struct Waiting(usize);
+/// The same for surfaces that decode workers made (`offload::in_line`), beside
+/// it, so that neither kind waits for the other.
+static WAITING_SURFACES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// A decoded image's share of WAITING_BYTES, or a surface's of
+/// WAITING_SURFACES, given back when it is dropped (uploaded, or its cache gone).
+pub struct Waiting(usize, &'static std::sync::atomic::AtomicUsize);
 
 impl Waiting {
     fn new(bytes: usize) -> Self {
-        WAITING_BYTES.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
-        Waiting(bytes)
+        Self::among(bytes, &WAITING_BYTES)
+    }
+
+    pub fn surface(bytes: usize) -> Self {
+        Self::among(bytes, &WAITING_SURFACES)
+    }
+
+    /// Bytes of all surfaces that are being made or wait now.
+    pub fn surfaces() -> usize {
+        WAITING_SURFACES.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn among(bytes: usize, all: &'static std::sync::atomic::AtomicUsize) -> Self {
+        all.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+        Waiting(bytes, all)
     }
 }
 
 impl Drop for Waiting {
     fn drop(&mut self) {
-        WAITING_BYTES.fetch_sub(self.0, std::sync::atomic::Ordering::Relaxed);
+        self.1.fetch_sub(self.0, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -985,7 +1005,7 @@ pub fn decode_async(bytes: std::sync::Arc<Vec<u8>>, done: std::sync::mpsc::Sende
                 let mut batch_start = crate::time::Instant::now();
                 let mut batch_count = 0usize;
                 loop {
-                    let limit = if mobile { 4 * 1024 * 1024 } else { WAITING_LIMIT };
+                    let limit = if mobile { 4 * 1024 * 1024 } else { crate::offload::room() };
                     if WAITING_BYTES.load(std::sync::atomic::Ordering::Relaxed) > limit {
                         roblox_editor_account::web::web_http::sleep_ms(32).await;
                         batch_start = crate::time::Instant::now();
@@ -1069,7 +1089,7 @@ pub fn decode_async(bytes: std::sync::Arc<Vec<u8>>, done: std::sync::mpsc::Sende
                 // (at most 15 s: images nothing asks for again, their parts
                 // gone, must not stop the loading for good)
                 let t0 = crate::time::Instant::now();
-                while WAITING_BYTES.load(std::sync::atomic::Ordering::Relaxed) > WAITING_LIMIT && t0.elapsed().as_secs() < 15 {
+                while WAITING_BYTES.load(std::sync::atomic::Ordering::Relaxed) > crate::offload::room() && t0.elapsed().as_secs() < 15 {
                     std::thread::sleep(std::time::Duration::from_millis(4));
                 }
                 let _p = crate::profiler::scope("tex_decode", crate::profiler::Cat::Assets);

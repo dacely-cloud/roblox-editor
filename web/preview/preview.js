@@ -280,6 +280,8 @@ function decodeWorkers(module, script, count) {
       entry.worker.postMessage({id, kind, bytes: owned, args}, [owned.buffer]);
     });
   }
+  // (the engine keeps fewer pictures waiting beside a single worker: offload.rs `room`)
+  offload.workers = count;
   window.__rswOffload = offload;
   return {stop};
 }

@@ -1,0 +1,211 @@
+//! A part's surface (colour, packed normal / roughness / metalness map, mask) made
+//! from its images' files by one of the page's decode workers
+//! (`roblox_editor_core::offload`). Elsewhere, and for a surface a worker could
+//! not make, `game_view` makes it from the decoded images (`surface_composite`).
+use crate::game_view::{flat_surface_maps, mask_with_occlusion, pack_size, pack_surface_map};
+use roblox_editor_core::assets::{AssetStore, Composed, Composite, CompositeUpload, TextureCache};
+use roblox_editor_core::offload::Reader;
+use roblox_editor_core::texture::{self, Rgba};
+use std::{path::Path, sync::Arc};
+
+/// The images of a surface: its colour map, then the others that are there.
+fn images<'a>(base: Option<&'a String>, maps: &'a [Option<String>]) -> Vec<&'a str> {
+    base.into_iter().chain(maps.iter().flatten()).map(String::as_str).collect()
+}
+
+/// Whether a decode worker makes this surface.
+pub(crate) fn is_there(textures: &TextureCache, key: &str, base: Option<&String>, maps: &[Option<String>]) -> bool {
+    textures.is_made_there(key, &images(base, maps))
+}
+
+/// The surface `key`, made by a decode worker; None while a file is on its way.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn there(
+    textures: &mut TextureCache,
+    key: &str,
+    base: Option<&String>,
+    maps: &[Option<String>],
+    side: u32,
+    dir: Option<&Path>,
+    assets: &mut AssetStore,
+    wait: &mut Vec<String>,
+    upload: &mut CompositeUpload,
+) -> Option<Composed> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let present: Vec<bool> = std::iter::once(base.is_some()).chain(maps.iter().map(Option::is_some)).collect();
+        let sized = present.clone();
+        let job = (roblox_editor_core::offload::kind::PART_SURFACE, side);
+        textures.composite_there(
+            key, &images(base, maps), job,
+            move |files| answer_bytes(&sized, files, side), move |files| request(&present, files), read,
+            dir, assets, wait, upload,
+        )
+    }
+    // (`is_there` says no)
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (textures, key, base, maps, side, dir, assets, wait, upload);
+        None
+    }
+}
+
+/// What an answer takes, from the sizes in the files: colour and packed map with
+/// their mips, and the mask.
+#[cfg(any(test, target_arch = "wasm32"))]
+fn answer_bytes(present: &[bool], files: &[Arc<Vec<u8>>], side: u32) -> usize {
+    let mut files = files.iter();
+    let sizes: Vec<_> = present.iter().map(|&there| if there { files.next().map(|file| texture::size(file).unwrap_or((1024, 1024))) } else { None }).collect();
+    let chain = |(mut w, mut h): (u32, u32)| {
+        while w.max(h) > side.max(1) {
+            (w, h) = ((w / 2).max(1), (h / 2).max(1));
+        }
+        w as usize * h as usize * 16 / 3
+    };
+    let mask = sizes.iter().skip(4).flatten().map(|&(w, h)| w as usize * h as usize * 4).max();
+    chain(sizes.first().copied().flatten().unwrap_or((1, 1))) + chain(pack_size(sizes.iter().skip(1).take(3).flatten().copied(), side)) + mask.unwrap_or(0)
+}
+
+/// The job: for the colour map and each other map whether it is there, and the files.
+#[cfg(any(test, target_arch = "wasm32"))]
+fn request(present: &[bool], files: &[Arc<Vec<u8>>]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(files.iter().map(|file| file.len()).sum::<usize>() + present.len() * 8 + 4);
+    out.extend_from_slice(&(present.len() as u32).to_le_bytes());
+    let mut files = files.iter();
+    for &there in present {
+        let file = if there { files.next() } else { None };
+        out.extend_from_slice(&u32::from(file.is_some()).to_le_bytes());
+        let file = file.map_or(&[][..], |file| file.as_slice());
+        out.extend_from_slice(&(file.len() as u32).to_le_bytes());
+        out.extend_from_slice(file);
+    }
+    out
+}
+
+/// The levels of `chain` that are uploaded when no side may be longer than `side`
+/// (render.rs `downscale_mip_chain`).
+fn within(mut w: u32, mut h: u32, mut chain: Vec<u8>, side: u32) -> (u32, u32, Vec<u8>) {
+    let mut from = 0;
+    while w.max(h) > side.max(1) {
+        from += w as usize * h as usize * 4;
+        (w, h) = ((w / 2).max(1), (h / 2).max(1));
+    }
+    chain.drain(..from);
+    (w, h, chain)
+}
+
+/// The decode worker's side. One image is unpacked at a time, so the worker's own
+/// memory stays small too. An image that does not decode fails the job.
+pub fn made(request: &[u8], side: u32) -> Result<Vec<u8>, String> {
+    let mut from = Reader::new(request);
+    let count = from.u32()?;
+    if !(1..=6).contains(&count) {
+        return Err("surface: damaged request".into());
+    }
+    let mut files = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        let there = from.u32()? != 0;
+        let file = from.bytes()?;
+        files.push(there.then_some(file));
+    }
+    let decoded = |at: usize| files.get(at).copied().flatten().map(texture::decode).transpose();
+
+    let base = decoded(0)?.unwrap_or(Rgba { width: 1, height: 1, pixels: vec![0; 4] });
+    let chain = texture::mip_chain(base.width.max(1), base.height.max(1), &base.pixels);
+    let (w, h, mut out) = within(base.width.max(1), base.height.max(1), chain, side);
+    drop(base);
+
+    let sizes: Vec<_> = files.iter().skip(1).take(3).flatten().map(|file| texture::size(file)).collect::<Option<_>>().ok_or("surface: a map of unknown size")?;
+    let (pw, ph) = pack_size(sizes.iter().copied(), side);
+    let mut packed = flat_surface_maps(pw, ph);
+    let mut sizes = sizes.into_iter();
+    for k in 0..3 {
+        if let Some(map) = decoded(k + 1)? {
+            if sizes.next() != Some((map.width, map.height)) {
+                return Err("surface: a map isn't its size".into());
+            }
+            pack_surface_map(&mut packed, pw, ph, k, &map);
+        }
+    }
+    let packed = texture::data_mip_chain(pw, ph, &packed);
+    let mut mask = decoded(4)?;
+    if files.len() > 5 {
+        mask = Some(mask_with_occlusion(mask.as_ref(), decoded(5)?.as_ref()));
+    }
+
+    // The colour first and the sizes last: the page keeps this buffer as the colour
+    // and never holds a second copy of it.
+    let words = [w, h, out.len() as u32, pw, ph, packed.len() as u32, mask.as_ref().map_or(0, |m| m.width), mask.as_ref().map_or(0, |m| m.height)];
+    out.reserve_exact(packed.len() + mask.as_ref().map_or(0, |m| m.pixels.len()) + TRAILER);
+    out.extend_from_slice(&packed);
+    if let Some(mask) = mask {
+        out.extend_from_slice(&mask.pixels);
+    }
+    for word in words {
+        out.extend_from_slice(&word.to_le_bytes());
+    }
+    Ok(out)
+}
+
+/// The sizes at the end of an answer.
+const TRAILER: usize = 8 * 4;
+
+/// Reads the answer of [`made`]. None: it is made from the images here instead.
+#[cfg(any(test, target_arch = "wasm32"))]
+fn read(mut bytes: Vec<u8>) -> Option<Composite> {
+    let end = bytes.len().checked_sub(TRAILER)?;
+    let mut words = [0u32; 8];
+    for (word, b) in words.iter_mut().zip(bytes[end..].chunks_exact(4)) {
+        *word = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+    }
+    let [w, h, colour, pw, ph, packed, mw, mh] = words;
+    let (colour, packed) = (colour as usize, packed as usize);
+    let mask = mw as usize * mh as usize * 4;
+    if colour.checked_add(packed)?.checked_add(mask)? != end {
+        return None;
+    }
+    bytes.truncate(end);
+    let mask = (mask > 0).then(|| Arc::new(Rgba { width: mw, height: mh, pixels: bytes.split_off(colour + packed) }));
+    let packed = bytes.split_off(colour);
+    bytes.shrink_to_fit();
+    Some(Composite { image: Rgba { width: w, height: h, pixels: bytes }, mips: None, mask, packed: Some((pw, ph, packed)), waiting: None })
+}
+
+/// A decode worker makes exactly the surface made here, cut to the side that is
+/// uploaded, and refuses one whose map does not decode.
+#[cfg(test)]
+#[test]
+fn a_worker_makes_the_same_surface() {
+    use crate::game_view::{surface_composite, surface_pack_size};
+    let png = |w: u32, h: u32, seed: u32| {
+        let picture = image::RgbaImage::from_fn(w, h, |x, y| image::Rgba([(x * 7 + seed) as u8, (y * 11) as u8, (x * y + seed) as u8, 255 - (x + seed) as u8]));
+        let mut file = std::io::Cursor::new(Vec::new());
+        picture.write_to(&mut file, image::ImageFormat::Png).unwrap();
+        Arc::new(file.into_inner())
+    };
+    let base = png(32, 16, 1);
+    let maps = [Some(png(16, 16, 2)), None, Some(png(8, 8, 3)), Some(png(4, 4, 4)), Some(png(8, 4, 5))];
+    let pixels = |file: &Arc<Vec<u8>>| texture::decode(file).unwrap();
+    for count in [4, 5] {
+        let maps = &maps[..count];
+        let present: Vec<bool> = std::iter::once(true).chain(maps.iter().map(Option::is_some)).collect();
+        let files: Vec<_> = std::iter::once(base.clone()).chain(maps.iter().flatten().cloned()).collect();
+        let decoded: Vec<_> = maps.iter().map(|file| file.as_ref().map(|file| Arc::new(pixels(file)))).collect();
+        for side in [u32::MAX, 8] {
+            let (w, h) = surface_pack_size(&decoded, side);
+            let here = surface_composite(pixels(&base), &decoded, w, h);
+            let there = read(made(&request(&present, &files), side).unwrap()).unwrap();
+            let (width, height, chain) = within(32, 16, here.mips.clone().unwrap(), side);
+            assert_eq!((there.image.width, there.image.height), (width, height));
+            assert_eq!(there.image.pixels, chain);
+            assert_eq!(there.packed, here.packed);
+            let bytes = there.image.pixels.len() + there.packed.as_ref().map_or(0, |p| p.2.len()) + there.mask.as_ref().map_or(0, |m| m.pixels.len());
+            assert!(answer_bytes(&present, &files, side).abs_diff(bytes) < 16);
+            let mask = |c: &Composite| c.mask.as_ref().map(|m| (m.width, m.height, m.pixels.clone()));
+            assert_eq!(mask(&there), mask(&here));
+        }
+    }
+    let broken = [base, Arc::new(vec![1, 2, 3])];
+    assert!(made(&request(&[true, true, false, false, false], &broken), 64).is_err());
+    assert!(read(vec![0; 40]).is_none());
+}

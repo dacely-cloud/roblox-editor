@@ -28,13 +28,14 @@ pub fn initialize() {
 /// `decodeWorkers`). They load this same module and never start a player.
 #[wasm_bindgen]
 pub fn decode_asset(kind: u32, bytes: &[u8], args: u32) -> Result<Vec<u8>, JsValue> {
-    use roblox_editor_core::offload::kind::{CLIP, FONT, FX_IMAGE, GUI_IMAGE, SKY, SKY_TURN};
+    use roblox_editor_core::offload::kind::{CLIP, FONT, FX_IMAGE, GUI_IMAGE, PART_SURFACE, SKY, SKY_TURN};
     let result = match kind {
         CLIP => roblox_editor_engine::runtime::domains::anim::anim_tracks::clip_work::work(bytes),
         GUI_IMAGE | FX_IMAGE => roblox_editor_engine::gui::image_work::work(kind, bytes, args),
         SKY => roblox_editor_player::sky_work::prepared(bytes, args),
         SKY_TURN => roblox_editor_player::sky_work::turned(bytes, args),
         FONT => roblox_editor_engine::font_check::work(bytes),
+        PART_SURFACE => roblox_editor_player::surface_work::made(bytes, args),
         _ => roblox_editor_render::offloaded(kind, bytes, args),
     };
     result.map_err(|error| JsValue::from_str(&error))

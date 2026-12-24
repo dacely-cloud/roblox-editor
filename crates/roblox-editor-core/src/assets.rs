@@ -5022,6 +5022,8 @@ pub struct Composite {
     pub mips: Option<Vec<u8>>,
     pub mask: Option<Arc<Rgba>>,
     pub packed: Option<(u32, u32, Vec<u8>)>,
+    /// Its share of the room for finished pictures, when a decode worker made it.
+    pub waiting: Option<texture::Waiting>,
 }
 
 impl Composite {
@@ -5029,7 +5031,7 @@ impl Composite {
     pub fn new(image: Rgba) -> Self {
         // (a browser's decode workers make it: `with_chains`)
         let mips = if cfg!(target_arch = "wasm32") { None } else { texture::mip_chain_for(&image) };
-        Composite { mips, image, mask: None, packed: None }
+        Composite { mips, image, mask: None, packed: None, waiting: None }
     }
 
     /// A packed normal / roughness / metalness map for `packed`, given without
@@ -5112,7 +5114,7 @@ impl PixelSource {
 }
 /// Maximum background decodes in flight + waiting to upload at once.
 /// Prevents large place loads (thousands of textures) from flooding the
-/// decode channel, blowing past `WAITING_LIMIT`'s 15 s timeout, spiking host
+/// decode channel, blowing past the decode threads' 15 s timeout, spiking host
 /// RAM by 1+ GiB, and thrashing expired decode results in a loop.
 const MAX_INFLIGHT_DECODES: usize = 32;
 
@@ -5131,14 +5133,14 @@ fn max_inflight_decodes() -> usize {
 
 /// Bytes of decoded images that composites may hold together while they wait
 /// for the rest of theirs ([`TextureCache::gather`]): two composites of four
-/// 1024x1024 images on phones, four elsewhere (an estimate). One composite
-/// alone may take more, or it would never be made.
+/// 1024x1024 images on phones, as much as may wait for its upload elsewhere
+/// (estimates). One composite alone may take more, or it would never be made.
 fn gathering_limit() -> usize {
     #[cfg(target_arch = "wasm32")]
     if crate::roblox_editor_settings::mobile_ui() {
         return 32 << 20;
     }
-    if cfg!(any(target_os = "ios", target_os = "android")) { 32 << 20 } else { 64 << 20 }
+    if cfg!(any(target_os = "ios", target_os = "android")) { 32 << 20 } else { crate::offload::room() }
 }
 
 /// What a composite waits for while others hold the memory (`gather`).
@@ -5203,6 +5205,11 @@ pub struct TextureCache {
     stale: HashMap<String, u32>,
     /// Composites with nothing to make from their inputs.
     composite_failed: std::collections::HashSet<String>,
+    /// Composites a decode worker could not make (`composite_there`): made here,
+    /// where an image that does not decode is told apart and reported.
+    made_here: std::collections::HashSet<String>,
+    /// Those a decode worker makes, and the frame each was last asked for.
+    made_there: HashMap<String, u64>,
     pub messages: Vec<String>,
     /// Decodes running on worker threads, and finished ones not yet uploaded.
     decoding: std::collections::HashSet<String>,
@@ -5244,9 +5251,10 @@ pub struct TextureCache {
 }
 
 impl TextureCache {
-    /// (decoding, waiting for a turn to (`gather`) or waiting to upload; asked for so far).
+    /// (decoding, waiting for a turn to (`gather`) or waiting to upload; asked for
+    /// and composed so far).
     pub fn counts(&self) -> (usize, usize) {
-        (self.decoding.len() + self.decoded.len() + self.asking.len(), self.entries.len())
+        (self.decoding.len() + self.decoded.len() + self.asking.len() + self.made_there.len(), self.entries.len() + self.composites.len() + self.composite_failed.len())
     }
 
     /// Whether a later frame gets further without a new file: an image is under
@@ -5699,6 +5707,15 @@ impl TextureCache {
             self.composing.forget(&key);
             self.give_back(&key);
         }
+        // (a finished one that nothing shows any more must not keep its room)
+        let (composing, keep) = (&mut self.composing, 3 + self.turns_waited);
+        self.made_there.retain(|key, asked| {
+            let wanted = composing.running(key) || now - *asked <= keep;
+            if !wanted {
+                composing.forget(key);
+            }
+            wanted
+        });
         if self.asking.is_empty() {
             return false;
         }
@@ -5860,18 +5877,7 @@ impl TextureCache {
         }
         let stale = self.stale.get(key).copied();
         match self.composing.take(key) {
-            Some(Some(c)) => {
-                if self.upload_ms > UPLOAD_BUDGET_MS || self.upload_bytes >= upload_budget_bytes() {
-                    self.composing.put_back(key.to_string(), Some(c));
-                    self.deferred = true;
-                    return Composed::Pending(stale);
-                }
-                let reuse = self.stale.remove(key);
-                let i = self.upload_composite(c, reuse, upload);
-                self.composites.insert(key.to_string(), i);
-                self.gathering.remove(key);
-                Composed::Ready(i)
-            }
+            Some(Some(c)) => self.composite_made(key, c, upload),
             Some(None) => {
                 self.gathering.remove(key);
                 self.composite_failed.insert(key.to_string());
@@ -5893,6 +5899,110 @@ impl TextureCache {
                 Composed::Pending(stale)
             }
         }
+    }
+
+    /// Uploads the finished composite `key`, once this frame's budget has room.
+    fn composite_made(&mut self, key: &str, made: Composite, upload: &mut CompositeUpload) -> Composed {
+        if self.upload_ms > UPLOAD_BUDGET_MS || self.upload_bytes >= upload_budget_bytes() {
+            self.composing.put_back(key.to_string(), Some(made));
+            self.deferred = true;
+            return Composed::Pending(self.stale.get(key).copied());
+        }
+        let reuse = self.stale.remove(key);
+        let i = self.upload_composite(made, reuse, upload);
+        self.composites.insert(key.to_string(), i);
+        self.gathering.remove(key);
+        Composed::Ready(i)
+    }
+
+    /// Whether `key` is made from its images' files by the page's decode workers
+    /// ([`TextureCache::composite_there`]), not from their pixels here.
+    pub fn is_made_there(&self, key: &str, ids: &[&str]) -> bool {
+        #[cfg(target_arch = "wasm32")]
+        return crate::offload::available()
+            && !sync_decode()
+            && !self.made_here.contains(key)
+            && !self.composite_failed.contains(key)
+            && ids.iter().all(|id| !id.starts_with("rbxtemp://"));
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = (key, ids);
+            false
+        }
+    }
+
+    /// [`TextureCache::composite`] made by a decode worker: the decoded images,
+    /// some 64 MB for one surface of 2048x2048 maps, are never in the page's own
+    /// memory, which does not shrink again. The most visible go first, as many as
+    /// have room (`offload::in_line`). `bytes` is what one takes from its images'
+    /// files, `request` writes the job from them, in the order of `ids`, and
+    /// `read` reads its answer. None while a file is on its way (in `wait`).
+    #[cfg(target_arch = "wasm32")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn composite_there(
+        &mut self,
+        key: &str,
+        ids: &[&str],
+        kind: (u32, u32),
+        bytes: impl FnOnce(&[Arc<Vec<u8>>]) -> usize,
+        request: impl FnOnce(&[Arc<Vec<u8>>]) -> Vec<u8> + 'static,
+        read: fn(Vec<u8>) -> Option<Composite>,
+        doc_dir: Option<&Path>,
+        store: &mut AssetStore,
+        wait: &mut Vec<String>,
+        upload: &mut CompositeUpload,
+    ) -> Option<Composed> {
+        if let Some(i) = self.composites.get(key) {
+            return Some(Composed::Ready(*i));
+        }
+        let seen = (self.decode_frame, self.asker.rank(self.eye));
+        if let Some(asked) = self.made_there.get_mut(key) {
+            *asked = self.decode_frame;
+        }
+        match self.composing.take(key) {
+            Some(Some(made)) => {
+                let composed = self.composite_made(key, made, upload);
+                if !composed.pending() {
+                    self.made_there.remove(key);
+                }
+                return Some(composed);
+            }
+            Some(None) => return self.make_here(key),
+            None if self.composing.running(key) => {
+                crate::offload::show_in_line(key, seen);
+                return Some(Composed::Pending(self.stale.get(key).copied()));
+            }
+            None => {}
+        }
+        let (had, mut files) = (wait.len(), Vec::with_capacity(ids.len()));
+        for id in ids {
+            match store.texture_content(id, doc_dir) {
+                Fetch::Ready(file) => files.push(file),
+                Fetch::Pending => wait.push(id.to_string()),
+                Fetch::Unavailable(_) => return self.make_here(key),
+            }
+        }
+        if wait.len() > had {
+            return None;
+        }
+        self.composite_inputs.insert(key.to_string(), ids.iter().filter_map(|id| asset_ref(id)).collect());
+        if let Some(done) = self.composing.start_elsewhere(key) {
+            self.made_there.insert(key.to_string(), self.decode_frame);
+            crate::offload::in_line(key, seen, bytes(&files), kind, move || request(&files), move |answer, waiting| {
+                done(answer.ok().and_then(read).map(|made| Composite { waiting: Some(waiting), ..made }));
+            });
+        }
+        Some(Composed::Pending(self.stale.get(key).copied()))
+    }
+
+    /// `key` is made from decoded images here instead (`gather`), which reports
+    /// the one that is missing or does not decode.
+    #[cfg(target_arch = "wasm32")]
+    fn make_here(&mut self, key: &str) -> Option<Composed> {
+        self.made_there.remove(key);
+        self.made_here.insert(key.to_string());
+        self.deferred = true;
+        Some(Composed::Pending(self.stale.get(key).copied()))
     }
 
     fn upload_composite(&mut self, mut c: Composite, reuse: Option<u32>, upload: &mut CompositeUpload) -> u32 {
@@ -5926,6 +6036,8 @@ impl TextureCache {
                 self.stale.insert(key.clone(), i);
             }
             self.composite_failed.remove(&key);
+            self.made_here.remove(&key);
+            self.made_there.remove(&key);
             self.composing.forget(&key);
         }
     }
@@ -5946,6 +6058,7 @@ impl TextureCache {
         });
         let had_failed_comp = !self.composite_failed.is_empty();
         self.composite_failed.clear();
+        self.made_here.clear();
         let stale_keys: Vec<String> = self
             .composites
             .keys()
@@ -5988,6 +6101,7 @@ impl TextureCache {
             !(id.starts_with("rbxasset://") || id.starts_with("rbxlocaltheme://"))
         });
         self.composite_failed.clear();
+        self.made_here.clear();
     }
 }
 
@@ -6896,13 +7010,14 @@ mod tests {
     /// at once, what is most visible comes first, the own character before all.
     #[test]
     fn composites_take_turns_the_most_visible_first() {
-        let mut place = Surfaces::new((0..16).map(|part| (part * 3..part * 3 + 3).collect()).collect());
-        place.parts[12].2 = true;
-        place.run(16);
+        let mut place = Surfaces::new((0..48).map(|part| (part * 3..part * 3 + 3).collect()).collect());
+        place.parts[40].2 = true;
+        place.run(48);
         assert!(place.most * (4 << 20) <= gathering_limit(), "{} images held at once", place.most);
+        // (sixteen have room at once)
         let turn = |at: usize| place.made.iter().position(|made| *made == at).unwrap();
-        assert!(turn(12) < 5, "{:?}", place.made);
-        assert!((0..4).all(|at| turn(at) < 6) && (13..16).all(|at| turn(at) > 9), "{:?}", place.made);
+        assert!(turn(40) < 17, "{:?}", place.made);
+        assert!((0..4).all(|at| turn(at) < 18) && (44..48).all(|at| turn(at) > 25), "{:?}", place.made);
         (0..20).for_each(|_| place.frame());
         assert!(place.cache.gathering.is_empty() && place.cache.pinned.is_empty());
     }

@@ -23,6 +23,7 @@ pub mod touch;
 pub mod play_control;
 mod play_worker;
 pub mod sky_work;
+pub mod surface_work;
 #[cfg(not(target_arch = "wasm32"))]
 mod gamepad;
 mod pad_menu;
