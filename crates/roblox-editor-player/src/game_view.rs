@@ -3782,7 +3782,8 @@ impl Game {
                 // image's own size (MouseLockedCursor for shift lock, its
                 // arrow when the game set none); the system cursor is hidden
                 // then (update_game_mouse). Other grabs (a right-drag look)
-                // show nothing.
+                // keep the system's, or where a lock hides that, one drawn at
+                // the spot.
                 let menu = show_core_gui
                     && (play.as_ref().is_some_and(|s| s.game.menu_open)
                         || roblox_editor_engine::gui::share().core_menu_open);
@@ -3797,13 +3798,15 @@ impl Game {
                     let mouse = ctx
                         .input(|i| i.pointer.latest_pos())
                         .filter(|p| rect.contains(*p) && game_grab.is_none() && !hide_touch_cursor);
+                    let held = game_grab.as_ref().filter(|_| !hide_touch_cursor)
+                        .and_then(|g| roblox_editor_engine::mouse_lock::hidden_at(g.start));
                     roblox_editor_engine::mouse_lock::drawn_cursor(
-                        s.mouse_icon, s.cursor_image.as_ref(), locked_center, rect, mouse,
+                        s.mouse_icon, s.cursor_image.as_ref(), locked_center, rect, mouse, held,
                     )
                 });
                 if let Some((id, at)) = cursor {
                     if gui.draw_cursor(&ctx, &painter, assets, doc_dir.as_deref(), &id, at)
-                        && !locked_center
+                        && !locked_center && game_grab.is_none()
                     {
                         ctx.set_cursor_icon(egui::CursorIcon::None);
                     }
@@ -6696,15 +6699,17 @@ impl Game {
                     let mouse = ctx
                         .input(|i| i.pointer.latest_pos())
                         .filter(|p| rect.contains(*p) && win.game_grab.is_none());
+                    let held = win.game_grab.as_ref()
+                        .and_then(|g| roblox_editor_engine::mouse_lock::hidden_at(g.start));
                     let cursor = roblox_editor_engine::mouse_lock::drawn_cursor(
-                        win.mouse_icon, win.cursor_image.as_ref(), lock_center_held, rect, mouse,
+                        win.mouse_icon, win.cursor_image.as_ref(), lock_center_held, rect, mouse, held,
                     );
                     if let Some(c) = win.cursor_image.as_ref().and_then(|c| c.pad) {
                         c.draw(&painter, rect.min + Vec2::from(c.at));
                     }
                     if let Some((id, at)) = cursor {
                         if win.gui.draw_cursor(&ctx, &painter, assets, doc_dir.as_deref(), &id, at)
-                            && !lock_center_held
+                            && !lock_center_held && win.game_grab.is_none()
                         {
                             ctx.set_cursor_icon(egui::CursorIcon::None);
                         }
