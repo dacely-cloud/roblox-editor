@@ -1827,7 +1827,8 @@ struct QueryCache {
     parts: std::rc::Rc<Vec<QPart>>,
     // (Fx hashing: Ref keys are hashed thousands of times a frame here.)
     index: rustc_hash::FxHashMap<Ref, usize>,
-    grid: QueryGrid,
+    /// Path-finding's index of the parts, not built before the first path.
+    grid: Option<NavGrid>,
     /// Workspace.Terrain's decoded voxels and bounds. Keep the source bytes
     /// across journal invalidations so unrelated changes do not discard meshes.
     terrain: Option<TerrainQuery>,
@@ -2004,6 +2005,27 @@ struct QueryGrid {
     counts: [u32; QGRID_LEVELS],
     of: rustc_hash::FxHashMap<Ref, QFiling>,
     big: rustc_hash::FxHashMap<Ref, (Vec3, Vec3)>,
+}
+
+/// `QueryGrid` for `nav_world` alone. Rays, shape casts and overlaps ask
+/// `crate::spatial_grid`, so the parts that move wait here until the next path is
+/// asked for: refiling each before every cast was a quarter of the cast's upkeep.
+#[derive(Default)]
+struct NavGrid {
+    grid: QueryGrid,
+    waiting: rustc_hash::FxHashSet<Ref>,
+}
+
+impl NavGrid {
+    fn current(&mut self, parts: &[QPart], index: &rustc_hash::FxHashMap<Ref, usize>) -> &QueryGrid {
+        for r in self.waiting.drain() {
+            match index.get(&r) {
+                Some(&at) => self.grid.update(&parts[at], at),
+                None => self.grid.remove(r),
+            }
+        }
+        &self.grid
+    }
 }
 
 impl QueryGrid {
@@ -2238,10 +2260,6 @@ impl QueryGrid {
         }
         self.remove(p.r);
         self.insert(p, at);
-    }
-
-    fn moved(&mut self, _old: &QPart, p: &QPart, at: usize) {
-        self.update(p, at);
     }
 
     fn insert(&mut self, p: &QPart, at: usize) {
@@ -2771,7 +2789,8 @@ fn query_parts(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
             }
         }
         c.index = parts.iter().enumerate().map(|(i, p)| (p.r, i)).collect();
-        c.grid.rebuild(&parts);
+        // (Built from the new list when a path is next asked for.)
+        c.grid = None;
         c.parts = std::rc::Rc::new(parts);
         c.doc_id = d.id;
         c.terrain_valid = false;
@@ -2956,23 +2975,27 @@ fn query_parts(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
                         || old.anchored != p.anchored
                         || old_off != new_off)
                 {
-                    grid.moved(&old, &p, i);
+                    if let Some(grid) = grid {
+                        grid.waiting.insert(p.r);
+                    }
                 }
             }
             roblox_editor_core::bench::add("rq_parts", 0.0, (queued.len() + touched.len()) as u64);
+            if let Some(nav) = grid {
+                nav.waiting.extend(&touched_order);
+                // (More to refile than there are parts, most of them gone: start over.)
+                if nav.waiting.len() > parts.len() + 1024 {
+                    *grid = None;
+                }
+            }
             for r in touched_order.drain(..) {
                 match (qpart(d, r), index.get(&r).copied()) {
-                    (Some(p), Some(i)) => {
-                        grid.update(&p, i);
-                        parts[i] = p;
-                    }
+                    (Some(p), Some(i)) => parts[i] = p,
                     (Some(p), None) => {
-                        grid.insert(&p, parts.len());
                         index.insert(r, parts.len());
                         parts.push(p);
                     }
                     (None, Some(i)) => {
-                        grid.remove(r);
                         parts.swap_remove(i);
                         index.remove(&r);
                         if let Some(moved) = parts.get(i) {
@@ -4262,18 +4285,23 @@ fn part_aabb(p: &QPart) -> (Vec3, Vec3) {
 pub(crate) fn nav_world(lua: &Lua, lo: Vec3, hi: Vec3) -> mlua::Result<crate::runtime::domains::geometry::nav::NavWorld> {
     query_parts(lua)?;
     let parts = {
-        let Some(c) = lua.app_data_ref::<QueryCache>() else {
+        let Some(mut c) = lua.app_data_mut::<QueryCache>() else {
             return Ok(Default::default());
         };
-        Some(match c.grid.in_box(lo, hi) {
+        let QueryCache { parts, index, grid, .. } = &mut *c;
+        let grid = grid.get_or_insert_with(|| {
+            let mut built = NavGrid::default();
+            built.grid.rebuild(parts);
+            built
+        });
+        Some(match grid.current(parts, index).in_box(lo, hi) {
             Some(refs) => {
-                let mut v: Vec<(usize, Ref)> = refs.into_iter().filter_map(|r| c.index.get(&r).map(|i| (*i, r))).collect();
+                let mut v: Vec<(usize, Ref)> = refs.into_iter().filter_map(|r| index.get(&r).map(|i| (*i, r))).collect();
                 v.sort_unstable_by_key(|e| e.0);
                 v.into_iter().map(|e| e.1).collect()
             }
             // Too many cells for the grid: the flat list, by bounds.
-            None => c
-                .parts
+            None => parts
                 .iter()
                 .filter(|p| {
                     let (a, b) = part_aabb(p);
@@ -14245,6 +14273,45 @@ mod tests {
         assert!(out.iter().any(|l| l.starts_with("A B C nilBC BCD  ")), "{out:?}");
     }
 
+    /// Path-finding's index of the parts is brought up to date when a path is
+    /// asked for: walls moved, removed, added and resized since the last one, with rays
+    /// reading the changes in between, count for the next.
+    #[test]
+    fn a_path_sees_walls_changed_since_the_last_one() {
+        let (out, _) = run_for(r#"
+            local function part(size, position)
+                local p = Instance.new("Part") p.Anchored = true p.Size = size p.Position = position p.Parent = workspace
+                return p
+            end
+            part(Vector3.new(120, 2, 120), Vector3.new(2000, -1, 0))
+            local wall = part(Vector3.new(4, 20, 60), Vector3.new(2000, 10, 0))
+            local s = {}
+            local function detour()
+                workspace:Raycast(Vector3.new(2000, 50, 0), Vector3.new(0, -60, 0))
+                local path = game:GetService("PathfindingService"):CreatePath()
+                path:ComputeAsync(Vector3.new(1970, 1, 0), Vector3.new(2030, 1, 0))
+                local far = 0
+                for _, w in path:GetWaypoints() do far = math.max(far, math.abs(w.Position.Z)) end
+                table.insert(s, path.Status == Enum.PathStatus.Success and (far > 25 and "round" or "straight") or "none")
+            end
+            detour()
+            wall.Position = Vector3.new(2000, 10, 400)
+            detour()
+            wall.Position = Vector3.new(2000, 10, 0)
+            detour()
+            wall:Destroy()
+            detour()
+            local low = part(Vector3.new(4, 20, 60), Vector3.new(2000, 10, 0))
+            detour()
+            low.Size = Vector3.new(4, 20, 6)
+            detour()
+            low.Size = Vector3.new(4, 20, 60)
+            detour()
+            print(table.concat(s, " "))
+        "#, 120);
+        assert!(out.iter().any(|l| l.starts_with("round straight round straight round straight round  ")), "{out:?}");
+    }
+
     /// A cast asks its filter before a part's exact shape: excluded parts
     /// of every shape (a ball, a wedge, a cylinder and a block, in a model
     /// under the cast, as a car's body sits over its wheels' casts) are
@@ -14347,6 +14414,10 @@ mod tests {
     }
 
     fn run(src: &str) -> (Vec<String>, roblox_editor_core::terrain::Voxels) {
+        run_for(src, 3)
+    }
+
+    fn run_for(src: &str, steps: usize) -> (Vec<String>, roblox_editor_core::terrain::Voxels) {
         let mut d = Document::new_place();
         let sss = d.find_child(d.dom.root_ref(), "ServerScriptService").unwrap();
         let s = d.dom.insert(sss, InstanceBuilder::new("Script").with_name("T").with_property("Source", src.to_string()));
@@ -14354,7 +14425,7 @@ mod tests {
         rt.enter(World::new(d, RunMode::Run));
         rt.bind_globals().unwrap();
         rt.run_script(s);
-        for _ in 0..3 {
+        for _ in 0..steps {
             rt.step(1.0 / 60.0);
         }
         let w = rt.leave();
