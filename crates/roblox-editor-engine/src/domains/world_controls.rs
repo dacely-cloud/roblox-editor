@@ -629,7 +629,7 @@ fn skateboards(lua: &Lua) -> mlua::Result<()> {
                         new_vel -= fwd * fwd_speed.clamp(-grip, grip);
                     }
                     if (new_vel - vel).length_squared() > 1e-6 {
-                        w.velocity_requests.push(crate::runtime::VelocityRequest::written(b, new_vel));
+                        w.ask_velocity(b, new_vel);
                     }
                     if steer != 0 {
                         let yaw_vel = bx.rot.y_axis * (-steer as f32 * TURN_RATE);
