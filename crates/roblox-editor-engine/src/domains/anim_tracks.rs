@@ -261,8 +261,9 @@ pub struct Tracks {
     order: Vec<Ref>,
     activation_count: u64,
     all: rustc_hash::FxHashMap<Ref, Track>,
-    /// The joint last found in each stepped rig (`joint_of`).
-    joint_in: rustc_hash::FxHashMap<Ref, Ref>,
+    /// The joint last found in each stepped rig (`joint_of`). None: it had none, and
+    /// `forget_jointless` drops that once something came into the rig.
+    joint_in: rustc_hash::FxHashMap<Ref, Option<Ref>>,
     seqs: rustc_hash::FxHashMap<String, Rc<Seq>>,
     /// Shared per numeric ID by all active, idle and graph tracks awaiting a host response.
     preview_waits: rustc_hash::FxHashMap<u64, roblox_editor_core::studio_vfs::PreviewWait>,
@@ -279,8 +280,7 @@ pub struct Tracks {
     retargeters: rustc_hash::FxHashMap<(usize, Ref), Rc<super::anim_retarget::Retargeter>>,
     /// Only active for described rigs, which depend on more than topology.
     rest_cursor: Option<u64>,
-    /// Last written Transform and previous Transform per joint, plus dt, for ApplyJointVelocities.
-    prev_transforms: rustc_hash::FxHashMap<Ref, (Xform, Xform, f64)>,
+    last_transforms: LastTransforms,
     /// Last evaluated `(RootMotion, RootMotionWeight)` per `Animator` instance.
     root_motion: rustc_hash::FxHashMap<Ref, (Xform, f32)>,
     /// Rigs evaluated at least once, which may be throttled.
@@ -1991,7 +1991,7 @@ fn dirty_bindings(lua: &Lua) -> mlua::Result<FxHashSet<Ref>> {
 /// a game's viewmodel (ScaleFactor 0.042): its idle pose puts the
 /// right hand within 0.2 studs of the pistol grip only with its offsets ×
 /// 0.042, while unscaled the clavicle offset alone is 9 studs].
-fn write_transforms_into_doc(
+pub(super) fn write_transforms_into_doc(
     d: &mut Document,
     key: Ustr,
     pose: impl IntoIterator<Item = (Ref, Xform)>,
@@ -2048,20 +2048,69 @@ fn write_transforms_with(
         let key = *TRANSFORM_KEY.get_or_init(|| rbx_dom_weak::ustr("Transform"));
         write_transforms_into_doc(d, key, pose, scale, history);
     }
-    if !history.is_empty() && dt > 0.0 {
-        let mut t = tracks(lua);
-        for (m, prev, curr) in history.drain(..) {
-            t.prev_transforms.insert(m, (prev, curr, dt));
-        }
-    } else {
-        history.clear();
-    }
+    keep_last_transforms(lua, history, dt);
     Ok(())
+}
+
+/// The Transforms the Animators wrote last, per joint, for ApplyJointVelocities:
+/// joint, before, after, dt.
+///
+/// Hardly anyone asks, and most steps pose the joints the step before did, in the same
+/// order: those are overwritten in place, and only the rest is filed by joint.
+#[derive(Default)]
+struct LastTransforms {
+    /// Up to `at` this step's, after it what is left of the step before's.
+    written: Vec<(Ref, Xform, Xform, f64)>,
+    at: usize,
+    older: rustc_hash::FxHashMap<Ref, (Xform, Xform, f64)>,
+}
+
+impl LastTransforms {
+    fn file_rest(&mut self) {
+        self.older.extend(self.written.drain(self.at..).map(|(m, prev, curr, dt)| (m, (prev, curr, dt))));
+    }
+
+    fn begin(&mut self) {
+        self.file_rest();
+        self.at = 0;
+    }
+
+    fn keep(&mut self, entry: (Ref, Xform, Xform, f64)) {
+        match self.written.get_mut(self.at) {
+            Some(last) if last.0 == entry.0 => *last = entry,
+            _ => {
+                self.file_rest();
+                self.written.push(entry);
+            }
+        }
+        self.at += 1;
+    }
+
+    fn get(&self, joint: Ref) -> Option<(Xform, Xform, f64)> {
+        let (now, before) = self.written.split_at(self.at);
+        now.iter()
+            .rev()
+            .chain(before.iter().rev())
+            .find(|e| e.0 == joint)
+            .map(|e| (e.1, e.2, e.3))
+            .or_else(|| self.older.get(&joint).copied())
+    }
+}
+
+/// Keeps `history` for ApplyJointVelocities and empties it.
+fn keep_last_transforms(lua: &Lua, history: &mut Vec<(Ref, Xform, Xform)>, dt: f64) {
+    if dt > 0.0 && !history.is_empty() {
+        let last = &mut tracks(lua).last_transforms;
+        for &(m, prev, curr) in history.iter() {
+            last.keep((m, prev, curr, dt));
+        }
+    }
+    history.clear();
 }
 
 /// Last Animator Transform delta for a joint (prev, curr, dt), for ApplyJointVelocities.
 pub fn last_joint_delta(lua: &Lua, joint: Ref) -> Option<(Xform, Xform, f64)> {
-    tracks(lua).prev_transforms.get(&joint).copied()
+    tracks(lua).last_transforms.get(joint)
 }
 
 /// Last evaluated `(RootMotion, RootMotionWeight)` for an `Animator`.
@@ -2557,6 +2606,34 @@ fn joint_of(d: &roblox_editor_core::doc::Document, rig: Ref, known: Option<Ref>)
         .or_else(|| d.dom.descendants_of(rig).find(|i| is_joint(i.class.as_str())).map(|i| i.referent()))
 }
 
+/// Forgets that a rig has no joint once something was put into it. Searching such a
+/// rig again every step walked all of it: 24 ms of 3.3 s in a recorded playtest.
+fn forget_jointless(lua: &Lua) -> mlua::Result<()> {
+    let mut w = world(lua)?;
+    let mut t = tracks(lua);
+    let mut came: Vec<Ref> = Vec::new();
+    let known = w.dm().visit_marks_for(Reader::AnimatorJoints, |mark| {
+        if let Mark::Tree(r) = *mark {
+            came.push(r);
+        }
+    });
+    if !known {
+        t.joint_in.retain(|_, joint| joint.is_some());
+        return Ok(());
+    }
+    let d = w.d();
+    for r in came {
+        let mut node = r;
+        while let Some(i) = d.dom.get_by_ref(node) {
+            if t.joint_in.get(&node).is_some_and(Option::is_none) {
+                t.joint_in.remove(&node);
+            }
+            node = i.parent();
+        }
+    }
+    Ok(())
+}
+
 /// A client's Animator throttling: "animations on remotely-simulated Model
 /// instances will begin to throttle"
 /// (create.roblox.com/docs/reference/engine/classes/Workspace#ClientAnimatorThrottling).
@@ -2695,6 +2772,7 @@ fn step_filtered(lua: &Lua, only_owner: Option<Ref>, dt: f64) -> mlua::Result<()
         rigs.clear();
         let mut history = std::mem::take(&mut t.scratch_history);
         history.clear();
+        t.last_transforms.begin();
         (order, by_rig, track_vecs, rig_at, pose_tracks, rigs, history)
     };
     // The engine steps an Animator only inside a world (the Workspace or a
@@ -2702,6 +2780,9 @@ fn step_filtered(lua: &Lua, only_owner: Option<Ref>, dt: f64) -> mlua::Result<()
     // tracks where Play left them (REE tools/parity/expected/animation_stepping.txt).
     // Animator:StepAnimations steps its own wherever it is.
     let mut in_world: rustc_hash::FxHashMap<Ref, bool> = Default::default();
+    if only_owner.is_none() && !order.is_empty() {
+        forget_jointless(lua)?;
+    }
     // rig → tracks posing it, in step order.
     for &r in &order {
         if only_owner.is_none() {
@@ -2717,9 +2798,12 @@ fn step_filtered(lua: &Lua, only_owner: Option<Ref>, dt: f64) -> mlua::Result<()
                         let w = world(lua)?;
                         let d = w.d();
                         under_world_root(d, owner) && (rig.is_none() || {
-                            let joint = joint_of(d, rig, known);
-                            if let Some(j) = joint.filter(|_| joint != known) {
-                                tracks(lua).joint_in.insert(rig, j);
+                            let joint = match known {
+                                Some(None) => None,
+                                _ => joint_of(d, rig, known.flatten()),
+                            };
+                            if known != Some(joint) {
+                                tracks(lua).joint_in.insert(rig, joint);
                             }
                             joint.is_some()
                         })
@@ -2917,14 +3001,7 @@ fn step_filtered(lua: &Lua, only_owner: Option<Ref>, dt: f64) -> mlua::Result<()
                 write_transforms_into_doc(d, key, poses, *scale, &mut history);
             }
         }
-        if !history.is_empty() && dt > 0.0 {
-            let mut t = tracks(lua);
-            for (m, prev, curr) in history.drain(..) {
-                t.prev_transforms.insert(m, (prev, curr, dt));
-            }
-        } else {
-            history.clear();
-        }
+        keep_last_transforms(lua, &mut history, dt);
         for (_, face_controls, range, _) in &rigs {
             if !face_controls.is_empty() {
                 write_facs(lua, face_controls, &pose_tracks[range.clone()])?;
@@ -3797,5 +3874,28 @@ mod tests {
         let ut = &parsed.keys[&(ustr("LowerTorso"), ustr("UpperTorso"))];
         assert_eq!(ut.len(), 1);
         assert!((ut[0].cf.pos.x - 1.0).abs() < 1e-6);
+    }
+
+    /// ApplyJointVelocities reads the newest pair of every joint, whichever joints
+    /// the steps between posed.
+    #[test]
+    fn the_last_transforms_are_those_written_last() {
+        let joints: Vec<Ref> = (0..4).map(|_| Ref::new()).collect();
+        let at = |x: f32| Xform { pos: Vec3::new(x, 0.0, 0.0), rot: Mat3::IDENTITY };
+        let mut last = LastTransforms::default();
+        let mut want: rustc_hash::FxHashMap<Ref, f32> = Default::default();
+        let steps: [&[usize]; 8] = [&[0, 1, 2], &[0, 1, 2], &[1, 2], &[0, 1, 0], &[0], &[3], &[], &[2, 3, 1, 0]];
+        for (step, posed) in steps.iter().enumerate() {
+            last.begin();
+            for (i, &j) in posed.iter().enumerate() {
+                let x = (step * 10 + i) as f32;
+                last.keep((joints[j], at(x - 1.0), at(x), 0.5));
+                want.insert(joints[j], x);
+                for (j, joint) in joints.iter().enumerate() {
+                    let found = last.get(*joint).map(|(before, after, dt)| (before.pos.x, after.pos.x, dt));
+                    assert_eq!(found, want.get(joint).map(|x| (x - 1.0, *x, 0.5)), "step {step} joint {j}");
+                }
+            }
+        }
     }
 }
