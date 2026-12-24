@@ -81,7 +81,9 @@ fn grip_c1(d: &Document, tool: Ref) -> CFrame {
 /// The Tools a parent change puts in a character's grip. A Tool must be
 /// under a Model with a Humanoid and a right hand (RightHand for R15 or
 /// Right Arm for R6). Studio welds the BasePart named Handle with RightGrip
-/// and disables collision on the Handle. Unequipping leaves CanCollide off.
+/// and disables collision on the Handle.
+/// Leaving a player's hand turns it on again (`let_go_handle`); whether a
+/// character without a player does so too is unproven, and here it does not.
 /// This runs when equipping or when a model carrying a held Tool enters
 /// Workspace, including rigs with dead Humanoids. It does not run for
 /// handles added after equipping.
@@ -190,6 +192,17 @@ pub fn ungripped_welds(d: &Document, r: Ref, old_parent: Ref) -> Vec<Ref> {
             }
         })
         .collect()
+}
+
+/// The Handle a tool leaving a player's character lets go: the server turns its
+/// CanCollide on whatever it was before (seen by players of Roblox, not
+/// confirmed by its staff: DevForum 4756362, July 2026).
+pub fn let_go_handle(d: &Document, tool: Ref, old_parent: Ref) -> Option<Ref> {
+    let players = d.find_child(d.dom.root_ref(), "Players")?;
+    let held = d.dom.get_by_ref(players)?.children().iter().any(|&p| matches!(d.prop(p, "Character"), Some(Variant::Ref(c)) if c == old_parent));
+    d.dom.get_by_ref(tool)?.children().iter().copied().find(|&c| {
+        held && d.dom.get_by_ref(c).is_some_and(|i| i.name == "Handle" && doc::is_a(&i.class, "BasePart"))
+    })
 }
 
 /// The live `RightGrip` Weld holding an equipped `Tool`'s `Handle` on its

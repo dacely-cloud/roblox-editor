@@ -6242,7 +6242,7 @@ fn set_parent_opts(
         world(lua)?.leaving_player = Ref::none();
         return moved;
     }
-    let (old, descendants, lost, snaps, enters_ws, enters_protected, stopped, gripped, ungripped, moved_sounds, tool_equip, tool_unequip) = {
+    let (old, descendants, lost, snaps, enters_ws, enters_protected, stopped, gripped, ungripped, let_go, moved_sounds, tool_equip, tool_unequip) = {
         let mut w = world(lua)?;
         let old = w
             .d()
@@ -6544,6 +6544,7 @@ fn set_parent_opts(
         };
         let gripped = if w.mode != RunMode::Edit { crate::tool_grip::gripped_tools(w.d(), r, enters_ws, old) } else { Vec::new() };
         let mut ungripped = if w.mode != RunMode::Edit { crate::tool_grip::ungripped_welds(w.d(), r, old) } else { Vec::new() };
+        let let_go = if w.side == Side::Server && !ungripped.is_empty() { crate::tool_grip::let_go_handle(w.d(), r, old) } else { None };
         // (a Play client's own move takes away only its own grip, and only as
         // the tool goes elsewhere in the DataModel than the Workspace (its
         // Backpack, ReplicatedStorage); a drop's grip and any of the server's
@@ -6604,7 +6605,7 @@ fn set_parent_opts(
         } else {
             (None, None)
         };
-        (old, descendants, lost, snaps, enters_ws, enters_protected, stopped, gripped, ungripped, moved_sounds, tool_equip, tool_unequip)
+        (old, descendants, lost, snaps, enters_ws, enters_protected, stopped, gripped, ungripped, let_go, moved_sounds, tool_equip, tool_unequip)
     };
     if enters_protected {
         mark_ud_protected(lua, descendants.as_slice());
@@ -6685,6 +6686,9 @@ fn set_parent_opts(
                 set_parent_opts(lua, weld, Ref::none(), replicate, false, domains::world::part::EnterPose::Full, false)?;
             }
         }
+    }
+    if let Some(handle) = let_go {
+        store_prop(lua, handle, "CanCollide", Variant::Bool(true))?;
     }
     if let Some(tool) = tool_equip {
         // Fire Tool.Equipped BEFORE creating RightGrip (Studio 0.747 order).
@@ -17008,32 +17012,43 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
                     }
                 }
                 w.editable_budget.collect(*x);
-                w.destroyed.remove(x);
-                w.velocities.remove(x);
-                w.humanoid_states.remove(x);
-                w.states_disabled.remove(x);
-                w.desc_rig.remove(x);
-                w.listening.remove(x);
                 w.forget_layout_listener(*x);
-                w.abs_seen.remove(x);
-                w.scroll_seen.remove(x);
-                w.abs_memo.remove(x);
-                w.text_memo.remove(x);
-                w.abs_stamps.remove(x);
-                w.abs_holders.remove(x);
-                w.started.remove(x);
                 w.orphans.remove(x);
-                w.input.sound_pos.remove(x);
+                // (Few hold the instance and most are empty: only a key that is
+                // there is hashed for, and only its map taken to write.)
+                macro_rules! forget {
+                    ($($map:expr),* $(,)?) => {
+                        $(if !$map.is_empty() && $map.contains_key(x) {
+                            $map.remove(x);
+                        })*
+                    };
+                }
+                macro_rules! forget_member {
+                    ($($set:expr),* $(,)?) => {
+                        $(if !$set.is_empty() && $set.contains(x) {
+                            $set.remove(x);
+                        })*
+                    };
+                }
+                forget_member!(
+                    w.destroyed, w.listening, w.abs_holders, w.started,
+                    w.input.sound_playing, w.input.sound_paused,
+                );
+                forget!(
+                    w.velocities, w.humanoid_states, w.states_disabled, w.desc_rig,
+                    w.abs_seen, w.scroll_seen, w.abs_memo, w.text_memo, w.abs_stamps,
+                    w.input.sound_pos, w.input.sound_len,
+                );
                 if let Some(edges) = w.prop_ref_edges.remove(x) {
                     for (_, target) in edges {
                         release_prop_ref(&mut w.prop_ref_counts, target);
                     }
                 }
-                w.input.sound_len.remove(x);
-                w.input.sound_playing.remove(x);
-                w.input.sound_paused.remove(x);
-                if w.input.gui_layout.remove(x).is_some() && w.input.gui_layout_gen != 0 {
-                    w.input.gui_layout_gen = w.input.gui_layout_gen.wrapping_add(1).max(1);
+                if w.input.gui_layout.contains_key(x) {
+                    w.input.gui_layout.remove(x);
+                    if w.input.gui_layout_gen != 0 {
+                        w.input.gui_layout_gen = w.input.gui_layout_gen.wrapping_add(1).max(1);
+                    }
                 }
             }
             freed.extend_from_slice(&subtree);
@@ -24577,6 +24592,101 @@ mod weld_offset_tests {
         };
         assert_eq!(names.len(), 50, "{names:?}");
         assert!(names.iter().all(|n| n == "Held"), "{names:?}");
+    }
+
+    /// Every table that knows a freed instance forgets it, and only it; rounds of
+    /// made and dropped instances leave no table longer.
+    #[test]
+    fn collector_forgets_freed_instances_in_every_table() {
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(Document::new_place(), RunMode::Play));
+        rt.bind_globals().unwrap();
+        rt.lua.load("_G.held = Instance.new('Folder') _G.held.Name = 'Held' Instance.new('Folder').Name = 'Freed'").exec().unwrap();
+        rt.lua.gc_collect().unwrap();
+        rt.lua.gc_collect().unwrap();
+        // (The first pass only takes them up: nothing is freed before they are watched.)
+        let find = |name: &str| {
+            let c = rt.lua.app_data_ref::<Cache>().unwrap();
+            let w = rt.world_mut().unwrap();
+            let d = w.d();
+            let known: Vec<Ref> = c.fresh.iter().chain(&w.orphans).copied().collect();
+            known.into_iter().find(|r| d.dom.get_by_ref(*r).is_some_and(|i| i.name == name)).unwrap()
+        };
+        let (held, freed) = (find("Held"), find("Freed"));
+        {
+            let mut w = rt.world_mut().unwrap();
+            for r in [held, freed] {
+                w.destroyed.insert(r);
+                w.velocities.insert(r, Vec3::ONE);
+                w.humanoid_states.insert(r, "Dead");
+                w.states_disabled.insert(r, Default::default());
+                w.desc_rig.insert(r, true);
+                w.listening.insert(r);
+                w.abs_seen.insert(r, ext::AbsBox { pos: [0.0; 2], size: [0.0; 2], rot: 0.0 });
+                w.scroll_seen.insert(r, Default::default());
+                w.abs_stamps.insert(r, 1);
+                w.abs_holders.insert(r);
+                w.started.insert(r);
+                w.input.sound_pos.insert(r, 1.0);
+                w.input.sound_len.insert(r, 1.0);
+                w.input.sound_playing.insert(r);
+                w.input.sound_paused.insert(r);
+                w.input.gui_layout.insert(r, Default::default());
+            }
+            w.input.gui_layout_gen = 5;
+        }
+        assert_eq!(rt.collect(&|_| false, usize::MAX), [freed]);
+        let knows = |r: Ref| {
+            let w = rt.world_mut().unwrap();
+            [
+                w.destroyed.contains(&r), w.velocities.contains_key(&r), w.humanoid_states.contains_key(&r),
+                w.states_disabled.contains_key(&r), w.desc_rig.contains_key(&r), w.listening.contains(&r),
+                w.abs_seen.contains_key(&r), w.scroll_seen.contains_key(&r), w.abs_stamps.contains_key(&r),
+                w.abs_holders.contains(&r), w.started.contains(&r), w.input.sound_pos.contains_key(&r),
+                w.input.sound_len.contains_key(&r), w.input.sound_playing.contains(&r),
+                w.input.sound_paused.contains(&r), w.input.gui_layout.contains_key(&r), w.orphans.contains(&r),
+            ]
+        };
+        assert_eq!(knows(freed), [false; 17]);
+        assert_eq!(knows(held), [true; 17]);
+        assert_eq!(rt.world_mut().unwrap().input.gui_layout_gen, 6, "a drawn box went");
+
+        let mut lengths = Vec::new();
+        for _ in 0..12 {
+            rt.lua.load(r#"
+                for i = 1, 60 do
+                    local m = Instance.new("Model")
+                    local p, s = Instance.new("Part", m), Instance.new("Sound", m)
+                    local l, h = Instance.new("TextLabel", m), Instance.new("Humanoid", m)
+                    p.Touched:Connect(function() end)
+                    l:GetPropertyChangedSignal("AbsoluteSize"):Connect(function() end)
+                    m:SetAttribute("Wave", i)
+                    m:AddTag("Crowd")
+                    p.AssemblyLinearVelocity = Vector3.one
+                    s.TimePosition = 1
+                    m.Parent = workspace
+                    local _ = l.AbsoluteSize, h:GetState()
+                    m:Destroy()
+                end
+            "#).exec().unwrap();
+            for _ in 0..2 {
+                rt.lua.gc_collect().unwrap();
+                rt.lua.gc_collect().unwrap();
+                while !rt.collect(&|_| false, usize::MAX).is_empty() {}
+            }
+            let w = rt.world_mut().unwrap();
+            let c = rt.lua.app_data_ref::<Cache>().unwrap();
+            let s = rt.lua.app_data_ref::<Signals>().unwrap();
+            lengths.push([
+                w.d().dom.descendants_of(w.d().dom.root_ref()).count(), w.orphans.len(), w.destroyed.len(), w.velocities.len(),
+                w.humanoid_states.len(), w.states_disabled.len(), w.desc_rig.len(), w.listening.len(), w.abs_seen.len(),
+                w.scroll_seen.len(), w.abs_memo.len(), w.text_memo.len(), w.abs_stamps.len(), w.abs_holders.len(),
+                w.started.len(), w.input.sound_pos.len(), w.input.sound_len.len(), w.input.sound_playing.len(),
+                w.input.sound_paused.len(), w.input.gui_layout.len(), w.prop_ref_edges.len(), w.prop_ref_counts.len(),
+                c.slots.len(), s.conns.len(), s.conn_names.len(),
+            ]);
+        }
+        assert!(lengths[2..].iter().all(|l| *l == lengths[1]), "{lengths:?}");
     }
 
     /// A destroyed map is freed over several collector passes: each pass

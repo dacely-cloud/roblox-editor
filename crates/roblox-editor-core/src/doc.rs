@@ -147,11 +147,15 @@ pub enum Reader {
     PlayersChat = 31,
     /// A connected Play client receives only changes to its filtered replica.
     PlayNetwork = 32,
+    /// Rigs found without a joint for an Animator (crates/roblox-editor-engine/src/domains/anim_tracks.rs).
+    AnimatorJoints = 33,
+    /// Motors whose angle or goal changed (crates/roblox-editor-engine/src/domains/anim.rs step_motors).
+    MotorAngles = 34,
 }
 
-const JOURNAL_READERS: usize = Reader::PlayNetwork as usize + 1;
+const JOURNAL_READERS: usize = Reader::MotorAngles as usize + 1;
 
-const FILTERED_READERS: usize = 10;
+const FILTERED_READERS: usize = 12;
 
 /// Readers that keep only the marks they use in lists of their own
 /// (`Journal::filtered`): their slot there.
@@ -167,6 +171,8 @@ fn filtered_slot(reader: Reader) -> Option<usize> {
         Reader::AnimatorBindings => Some(7),
         Reader::ClientSim => Some(8),
         Reader::PlayersChat => Some(9),
+        Reader::AnimatorJoints => Some(10),
+        Reader::MotorAngles => Some(11),
         _ => None,
     }
 }
@@ -1280,6 +1286,7 @@ impl NameTraits {
     const TRANSFORM: u16 = 1 << 9;
     const CAMERA: u16 = 1 << 10;
     const MATERIAL: u16 = 1 << 11;
+    const ANGLE: u16 = 1 << 12;
 
     fn of(s: &str) -> NameTraits {
         let mut bits = 0;
@@ -1314,6 +1321,7 @@ impl NameTraits {
         );
         note(s == "Transform", Self::TRANSFORM);
         note(s == "CurrentCamera", Self::CAMERA);
+        note(matches!(s, "CurrentAngle" | "DesiredAngle"), Self::ANGLE);
         // (what `terrain_mat::palette_generation` reads; `<Material>Name` too)
         note(
             s.ends_with("Name")
@@ -1993,8 +2001,15 @@ impl Document {
     /// Notes a property change (and bumps the revision).
     pub fn mark_prop(&mut self, r: Ref, name: Ustr) {
         self.revision += 1;
-        let Standing { unsaved: in_unsaved, orphan, .. } = self.standing(r);
         let traits = self.name_traits(name);
+        // A pose, written to every joint of every animated rig each step, is no edit
+        // of the place wherever the joint stands.
+        if traits == NameTraits(NameTraits::TRANSFORM)
+            && self.dom.get_by_ref(r).is_some_and(|i| matches!(i.class.as_str(), "Motor6D" | "AnimationConstraint" | "Bone"))
+        {
+            return self.push_mark(Mark::Prop(r, name), traits);
+        }
+        let Standing { unsaved: in_unsaved, orphan, .. } = self.standing(r);
         let class = self.dom.get_by_ref(r).map_or("", |i| i.class.as_str());
         let is_local_only = in_unsaved
             || orphan
@@ -2266,6 +2281,7 @@ impl Document {
                     (7, NameTraits::BINDING),
                     (8, NameTraits::SIM),
                     (9, NameTraits::CHAT),
+                    (11, NameTraits::ANGLE),
                 ] {
                     if traits.has(bit) {
                         push_slot(&mut j.filtered[slot]);

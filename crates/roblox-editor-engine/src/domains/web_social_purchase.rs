@@ -399,7 +399,8 @@ local function render_subscription(request)
         w.text('LegalDisclosure',request.trial and ('By clicking “Try it for free,” you agree to the Roblox Subscription Terms. Your free trial will end in '..request.trial..' and you will be charged automatically each month and can cancel at any time.') or 'By subscribing, you agree to the Roblox Subscription Terms. You will be charged automatically each month and can cancel at any time.',180,90,{TextSize=14})
     end
     w.corner('CloseAffordance',function()module.close(request.token)end)
-    w.button(request.error and 'OK' or 'Subscribe',request.error and 'OK' or request.trial and 'Try it for free' or 'Subscribe',nil,true,function()if request.error then module.close(request.token)else module.confirm(request.token)end end)
+    local main=w.button(request.error and 'OK' or 'Subscribe',request.error and 'OK' or request.trial and 'Try it for free' or 'Subscribe',nil,true,function()if request.error then module.close(request.token)else module.confirm(request.token)end end)
+    if not request.error then w.later(main) end
     w.show()
 end
 local function render(request)
@@ -413,7 +414,7 @@ local function render(request)
     else
         w.text('TestPurchaseText','This is a test purchase. Your account will not be charged.',148,36,{TextSize=14})
         request.cancel=w.button('Cancel','Cancel',0,false,close)
-        request.buy=w.button('Buy','Buy',1,true,function()module.confirm(request.token)end)
+        request.buy=w.button('Buy','Buy',1,true,function()module.confirm(request.token)end);w.later(request.buy)
         request.ok=w.button('OK','OK',nil,true,close);request.ok.Visible=false
     end
     w.show()
@@ -783,7 +784,7 @@ local commerce={GetCommerceProductInfoAsync=function() error('no web',0) end}
 game={PlaceId=5,GetService=function(_,n) return n=='CommerceService' and commerce or n=='Players' and {GetPlayerByUserId=function(_,id) return id==123 and player or nil end} or market end}
 Color3={new=function() end}
 local function piece() return {} end
-local function window() return {gui={Destroy=function() end},title=piece,text=piece,button=piece,corner=piece,show=function() end} end
+local function window() return {gui={Destroy=function() end},title=piece,text=piece,button=piece,corner=piece,later=piece,show=function() end} end
 task.delay=function(_,f) f() end
 local log,warned,seq={},0,0
 local ctx={window=window,offline=function() return true end,warn=function() warned+=1 end,server=function() return true end,peer=function() return false end,

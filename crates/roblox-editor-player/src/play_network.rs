@@ -26,7 +26,7 @@ mod simulation;
 mod sounds;
 #[path = "play_wire.rs"]
 pub(super) mod wire;
-use wire::{decode, encode, Call, CallKind, Motion, ToHost, Update};
+use wire::{decode, decode_update, encode, encode_update, Call, CallKind, Motion, ToHost, Update};
 
 pub(crate) enum Network {
     Host(Accept, Vec<Peer>),
@@ -246,7 +246,7 @@ fn send_update(link: &Link, mut update: Update) -> Result<(), String> {
                 streamed: vec![],
                 schemas: vec![],
             };
-            link.send(encode(&frame)?, true)?;
+            link.send(encode_update(frame)?, true)?;
         }
         if !update.persistent_loaded
             && update.rtt.is_none()
@@ -267,7 +267,7 @@ fn send_update(link: &Link, mut update: Update) -> Result<(), String> {
             return Ok(());
         }
     }
-    link.send(encode(&update)?, false)
+    link.send(encode_update(update)?, false)
 }
 
 /// These engine requests use the event queue but have no RemoteEvent
@@ -879,7 +879,7 @@ impl Guest {
         game.server_front();
         for _ in 0..32 {
             let Some(buf) = self.link.recv()? else { break };
-            let frame: Update = decode(&buf)?;
+            let frame = decode_update(&buf)?;
             for id in &frame.streamed {
                 self.streams.finish(*id);
             }

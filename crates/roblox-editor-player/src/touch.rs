@@ -744,4 +744,26 @@ mod tests {
         feed(3, Move, 180.0, 1.05);
         assert_eq!(kinds(&feed(3, End, 180.0, 1.06)), ["Ended", "Pan", "Swipe"]);
     }
+
+    /// A slow device tells a finger's landing and its lift one frame apart, and
+    /// that frame may last longer than a long press.
+    #[test]
+    fn a_tap_stays_a_tap_however_long_a_frame_lasts() {
+        use egui::TouchPhase::{End, Start};
+        for fps in [1.0, 10.0, 60.0] {
+            for (hold, tap) in [(0.05, true), (1.0, false), (8.0, false)] {
+                let mut t = MultiTouchTracker::default();
+                let mut inbox = vec![(1.01, Start), (1.01 + hold, End)];
+                let mut seen = Vec::new();
+                for n in 0..=((hold + 4.0) * fps) as u32 {
+                    let time = f64::from(n) / fps;
+                    while inbox.first().is_some_and(|(due, _)| *due <= time) {
+                        seen.extend(t.feed(egui::TouchId(1), inbox.remove(0).1, pos2(100.0, 100.0), time));
+                    }
+                    seen.extend(t.tick(time).into_iter().map(|(_, e)| e));
+                }
+                assert_eq!(kinds(&seen).contains(&"Tap"), tap || fps == 1.0 && hold == 1.0, "{fps} fps, {hold} s: {seen:?}");
+            }
+        }
+    }
 }

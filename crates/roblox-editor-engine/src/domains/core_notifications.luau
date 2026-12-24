@@ -66,7 +66,7 @@ local function mount_notifications(core)
 			AutomaticSize = Enum.AutomaticSize.Y,
 			BackgroundColor3 = THEME.surface,
 			BackgroundTransparency = 0.08,
-			Active = true,
+			InputSink = Enum.InputSink.All,
 		})
 		round(card, 8)
 		make("UIPadding", card, {

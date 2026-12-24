@@ -235,21 +235,12 @@ local function labelOf(object)
 	return if #texts > 0 then clean(table.concat(texts, ", "), 80) else clean(object.Name, 80)
 end
 
--- The windows Roblox itself opens over a game. Their buttons spend Robux or change the
--- person's account, so only the person presses them. They are never listed, and no input
--- leaves this script while one is open.
-local ROBLOX_WINDOWS = { PurchasePrompt = "purchase", InExperienceShop = "purchase", RobloxSubscriptionPurchaseOverlay = "subscription",
-	CancelSubscriptionApp = "subscription", GroupJoinPrompt = "group", EventRsvpPrompt = "event", GameInvite = "invite",
-	ExperienceNotificationPrompt = "notification" }
-
-local function robloxWindow()
-	local gui = player:FindFirstChildOfClass("PlayerGui")
-	for _, screen in if gui then gui:GetChildren() else {} do
-		local kind = ROBLOX_WINDOWS[screen.Name]
-		if kind and screen:IsA("ScreenGui") and screen.Enabled then return kind, screen end
-	end
-	return nil
-end
+-- The words of the window in which Roblox itself asks the person something, or nil. Its
+-- buttons spend Robux or change the person's account, so only the person presses them. The
+-- player says so with every call (play_control.rs), because a game script cannot see it.
+local question
+-- Whether the player that runs this holds the input back while a question is open.
+local guarded = false
 
 -- What a button belongs to when its own words do not tell, such as the "+" of a line that says
 -- "Volume: 5". It is the text in the same row that is closest to it.
@@ -303,7 +294,7 @@ local function interface()
 		for _, child in object:GetChildren() do visit(child, inside) end
 	end
 	for _, screen in gui:GetChildren() do
-		if screen:IsA("ScreenGui") and screen.Enabled and screen.Name ~= "ProximityPrompts" and screen.Name ~= "TouchGui" and not ROBLOX_WINDOWS[screen.Name] then visit(screen, false) end
+		if screen:IsA("ScreenGui") and screen.Enabled and screen.Name ~= "ProximityPrompts" and screen.Name ~= "TouchGui" then visit(screen, false) end
 	end
 	nameRows(buttons, texts)
 	table.sort(texts, function(a, b) return a.size > b.size end)
@@ -588,13 +579,8 @@ local function describe()
 	else
 		table.insert(parts, if Players.CharacterAutoLoads then "the character has not entered yet" else "no character")
 	end
-	local window, screen = robloxWindow()
-	if window then
-		local words = {}
-		for _, label in screen:GetDescendants() do
-			if label:IsA("TextLabel") and label.Visible and #words < 3 then table.insert(words, clean(label.Text, 120)) end
-		end
-		table.insert(parts, 1, `Roblox's own {window} window is open and waits for the person: "{table.concat(words, " ")}"`)
+	if question then
+		table.insert(parts, 1, `Roblox's own window is open and waits for the person: "{clean(question, 360)}"`)
 	end
 	local list, held = tools()
 	if held then table.insert(parts, "holding " .. clean(held.Name, 40)) end
@@ -650,7 +636,7 @@ local function observe()
 	-- An act waits for a character that is about to enter.
 	if root or Players.CharacterAutoLoads then for _, act in { "move-to", "jump", "look", "use", "equip" } do table.insert(acts, act) end end
 	if cut then state ..= ", more things further away are not listed" end
-	return { state = state, items = items, acts = acts }
+	return { state = state, items = items, acts = acts, guarded = guarded }
 end
 
 ---------------------------------------------------------------- acts
@@ -667,7 +653,7 @@ local STANDSTILL = 5
 -- clock would be let go before a prompt has seen it long enough.
 local function frame(input)
 	input = input or {}
-	if (pressing or input.button or input.keys or input.wheel or input.text) and robloxWindow() then
+	if (pressing or input.button or input.keys or input.wheel or input.text) and question then
 		-- Let go away from the window, so that a button held down cannot press what just opened.
 		if pressing then coroutine.yield({ point = { -50, -50 }, button = true }) end
 		pressing = false
@@ -941,20 +927,49 @@ local function onTop(thing)
 	end
 end
 
--- Where one stands on top of a thing: of a model, its highest part that has room for a character.
-local function summit(thing)
-	if not thing:IsA("Model") then return thing end
-	local best, height, room
+-- Where one can stand on top of a thing, the highest first: the parts of a model with room for a character.
+local function summits(thing)
+	if not thing:IsA("Model") then return { { part = thing } } end
+	local tops = {}
 	for _, part in thing:GetDescendants() do
 		if part:IsA("BasePart") and part.CanCollide then
 			local span = extent(part.CFrame, part.Size)
-			local top, wide = part.Position.Y + span.Y / 2, math.min(span.X, span.Z)
-			if wide >= 1.5 and (not best or top > height + 0.5 or (top > height - 0.5 and wide > room)) then
-				best, height, room = part, top, wide
-			end
+			local wide = math.min(span.X, span.Z)
+			if wide >= 1.5 then table.insert(tops, { part = part, height = part.Position.Y + span.Y / 2, wide = wide }) end
 		end
 	end
-	return best or thing
+	table.sort(tops, function(a, b) return if a.height == b.height then a.wide > b.wide else a.height > b.height end)
+	-- Of parts at about the height of the highest one, the widest.
+	local best = 1
+	for index, top in tops do
+		if top.height > tops[1].height - 0.5 and top.wide > tops[best].wide then best = index end
+	end
+	if tops[best] then table.insert(tops, 1, table.remove(tops, best)) end
+	return if tops[1] then tops else { { part = thing } }
+end
+
+local function above(part)
+	local frame, size = bounds(part)
+	return frame.Position + Vector3.new(0, extent(frame, size).Y / 2 + 1, 0)
+end
+
+-- A lookout has a roof or a tank over its deck and a basket hangs below its balloon: the highest floor of this
+-- width that a way leads to is where one stands on such a thing.
+local DECK, DECKS = 4, 6
+
+-- The part of a thing to climb: the highest one, or the highest floor that a way leads to.
+local function summit(thing)
+	local tops = summits(thing)
+	local highest, from = tops[1], alive().Position
+	if not highest.height or highest.height < from.Y + 5 or route(from, above(highest.part)) then return highest.part end
+	local tried = 0
+	for index, top in tops do
+		if index > 1 and top.wide >= DECK and top.height < highest.height - 0.5 and tried < DECKS then
+			tried += 1
+			if route(from, above(top.part)) then return top.part, highest.height - top.height end
+		end
+	end
+	return highest.part
 end
 
 -- Steps in from the edge it landed on, and tells whether the character stays up there.
@@ -1290,8 +1305,7 @@ end
 
 local function changes(before)
 	local after, words = snapshot(), {}
-	local window = robloxWindow()
-	if window then table.insert(words, `Roblox's own {window} window is open; only the person can answer it`) end
+	if question then table.insert(words, `Roblox's own window is open; only the person can answer it: "{clean(question, 160)}"`) end
 	if after.seat ~= before.seat then
 		table.insert(words, if after.seat then `the character is now sitting on {seatName(after.seat)}` else "the character is no longer sitting")
 	end
@@ -1484,17 +1498,15 @@ acts.jump = function(action)
 	end
 	local thing = needThing(action)
 	reachable(thing)
-	local top = summit(thing)
+	local top, short = summit(thing)
 	local there = onTop(top)
-	if there(root, humanoid) then return `{up}{if seat then "Now" else "Already"} standing on {nameOf(thing)}.` end
-	local function goal()
-		local frame, size = bounds(top)
-		return frame.Position + Vector3.new(0, extent(frame, size).Y / 2 + 1, 0)
-	end
-	if travel(goal, there) and stays(top) then return `{up}Standing on {nameOf(thing)}.` end
+	-- It is told when that is not the highest part of it.
+	local standing = if short then `standing on {titleOf(top)} of {nameOf(thing)}, {math.round(short)} studs below its highest part, to which it found no way.` else `standing on {nameOf(thing)}.`
+	if there(root, humanoid) then return `{up}{if seat then "Now" else "Already"} {standing}` end
+	if travel(function() return above(top) end, there) and stays(top) then return `{up}Now {standing}` end
 	if distanceTo(thing, alive()) > 10 then goNear(thing, 8) end
 	for _ = 1, 3 do
-		if leapOnto(top) and stays(top) then return `{up}Standing on {nameOf(thing)}.` end
+		if leapOnto(top) and stays(top) then return `{up}Now {standing}` end
 		-- Step back for a run-up.
 		local away = alive().Position - bounds(top).Position
 		local memory, left = {}, 0.5
@@ -1808,7 +1820,8 @@ local function step(dt)
 	return out
 end
 
-return function(name, text)
+return function(name, text, asked, guard)
+	question, guarded = asked, guard == true
 	local value = HttpService:JSONDecode(text)
 	local result
 	if name == "observe" then result = observe()

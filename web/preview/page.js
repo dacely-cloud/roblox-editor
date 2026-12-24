@@ -640,7 +640,7 @@ function workerPlayer(canvas, {script, inline, wasm, decoder, decoders, desktop,
         haptics?.stop();
         on.stopped(data);
         break;
-      case 'lock': window.__rswSetPointerLock?.(data.on); break;
+      case 'lock': window.__rswSetPointerLock?.(data.on, data.held); break;
       case 'cursor': canvas.style.cursor = data.name; break;
       case 'typing': typing?.show(data.place, data.another); break;
       case 'copy': navigator.clipboard?.writeText(data.text).catch(() => {}); break;

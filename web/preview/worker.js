@@ -197,10 +197,212 @@ function installDepthFilters() {
   installDepthFilters.installed = true;
 }
 
+// Lets the engine make pipelines while the picture goes on (crates/roblox-editor-render/src/ahead.rs).
+// A pipeline made the usual way stops the browser's graphics process, and with it the page,
+// until its shaders are compiled. Between begin() and end() the browser compiles beside the
+// picture instead: WebGPU has a call for it, WebGL2 does it by itself as long as nobody asks for
+// the result, and KHR_parallel_shader_compile says when it is there. Without that extension they
+// are made as ever. The engine gets a stand-in at once. What it draws before the real one is ready
+// waits for it, or stays out of that picture when the engine said so (begin(true)).
+// Call it before each canvas: what the last one still owed or had against a shader is not the next one's.
+function pipelinesAhead() {
+  if (self.__rswAhead) return self.__rswAhead.forget();
+  let making = false;
+  let soft = false;
+  let asked = 0;
+  let skipped = 0;
+  let fault = '';
+  // Number to what still compiles, oldest first.
+  const open = new Map();
+  const done = [];
+  const settle = () => { for (const [number, job] of open) if (job.settled?.()) open.delete(number); };
+  self.__rswAhead = {
+    begin(skips) {
+      if (making) return false;
+      making = true;
+      soft = skips;
+      return true;
+    },
+    end() {
+      making = false;
+      for (const stop of done.splice(0)) stop();
+    },
+    asked: () => asked,
+    skipped: () => skipped,
+    leaveOut: () => { skipped++; },
+    fault: () => fault,
+    forget() {
+      fault = '';
+      open.clear();
+    },
+    ready(number) {
+      settle();
+      const [oldest] = open.keys();
+      return oldest === undefined || oldest > number;
+    },
+  };
+  const nothing = () => {};
+
+  const gpu = self.GPUDevice?.prototype;
+  if (gpu?.createRenderPipelineAsync) {
+    const {createRenderPipeline, createRenderPipelineAsync} = gpu;
+    class Pipeline {
+      constructor(device, descriptor) {
+        this.device = device;
+        this.descriptor = descriptor;
+        this.soft = soft;
+        const number = ++asked;
+        open.set(number, this);
+        createRenderPipelineAsync.call(device, descriptor)
+          .then(real => { this.real ??= real; }, nothing)
+          .finally(() => { this.tried = true; open.delete(number); });
+      }
+      // Made the usual way if it is needed at once, or to report what is wrong with it.
+      get now() {
+        this.real ??= createRenderPipeline.call(this.device, this.descriptor);
+        return this.real;
+      }
+      getBindGroupLayout(index) { return this.now.getBindGroupLayout(index); }
+    }
+    gpu.createRenderPipeline = function (descriptor) {
+      return making ? new Pipeline(this, descriptor) : createRenderPipeline.call(this, descriptor);
+    };
+    const pass = GPURenderPassEncoder.prototype;
+    const {setPipeline} = pass;
+    pass.setPipeline = function (pipeline) {
+      if (this.leavesOut) {
+        delete this.draw;
+        delete this.drawIndexed;
+        this.leavesOut = false;
+      }
+      if (!(pipeline instanceof Pipeline)) return setPipeline.call(this, pipeline);
+      if (pipeline.soft && !pipeline.real && !pipeline.tried) {
+        skipped++;
+        this.leavesOut = true;
+        this.draw = this.drawIndexed = nothing;
+        return;
+      }
+      setPipeline.call(this, pipeline.now);
+    };
+  }
+
+  const gl = self.WebGL2RenderingContext?.prototype;
+  if (!gl) return;
+  const COMPLETION_STATUS_KHR = 0x91B1;
+  const {createProgram, getProgramParameter, getProgramInfoLog, getUniformLocation, getUniformBlockIndex, uniformBlockBinding, useProgram} = gl;
+  const draws = ['drawArrays', 'drawElements', 'drawArraysInstanced', 'drawElementsInstanced'];
+  // A uniform whose place in the program is not known yet.
+  class Uniform {
+    constructor(name) {
+      this.name = name;
+      this.place = null;
+    }
+  }
+  const contexts = new WeakMap();
+  // Programs of one context that still compile, by program. Null if nobody can tell.
+  function programs(context) {
+    let known = contexts.get(context);
+    if (known !== undefined) return known;
+    known = context.getExtension('KHR_parallel_shader_compile') && new Map();
+    contexts.set(context, known);
+    if (!known) return null;
+    context.useProgram = program => {
+      if (known.leavesOut) {
+        for (const draw of draws) delete context[draw];
+        known.leavesOut = false;
+      }
+      const job = known.size ? known.get(program) : undefined;
+      if (job?.soft && !job.settled()) {
+        skipped++;
+        known.leavesOut = true;
+        for (const draw of draws) context[draw] = nothing;
+        return;
+      }
+      job?.finish();
+      useProgram.call(context, program);
+    };
+    for (const name of Object.getOwnPropertyNames(gl)) {
+      if (!/^uniform(\d|Matrix)/.test(name)) continue;
+      const set = gl[name];
+      context[name] = /^uniform1(i|ui|f)$/.test(name)
+        ? (place, value) => set.call(context, place instanceof Uniform ? place.place : place, value)
+        : (place, ...values) => set.call(context, place instanceof Uniform ? place.place : place, ...values);
+    }
+    return known;
+  }
+  gl.createProgram = function () {
+    const program = createProgram.call(this);
+    if (!making || !program) return program;
+    const context = this;
+    const known = programs(context);
+    if (!known) return program;
+    const number = ++asked;
+    const uniforms = [];
+    const blocks = [];
+    const steps = [];
+    const job = {
+      soft,
+      settled() {
+        if (!known.has(program)) return true;
+        // (null: the engine has deleted it)
+        if (getProgramParameter.call(context, program, COMPLETION_STATUS_KHR) === false) return false;
+        job.finish();
+        return true;
+      },
+      // What the engine wanted to know and set when it made the program.
+      finish() {
+        if (!known.delete(program)) return;
+        open.delete(number);
+        if (!context.isProgram(program)) return;
+        if (!getProgramParameter.call(context, program, context.LINK_STATUS)) {
+          if (!context.isContextLost()) fault ||= 'A shader does not link: ' + getProgramInfoLog.call(context, program);
+          return;
+        }
+        useProgram.call(context, program);
+        for (const uniform of uniforms) uniform.place = getUniformLocation.call(context, program, uniform.name);
+        for (const step of steps) step();
+      },
+    };
+    known.set(program, job);
+    open.set(number, job);
+    // Until end() or the next program this context answers without asking the browser.
+    for (const stop of done.splice(0)) stop();
+    const own = context.useProgram;
+    const answers = {
+      getShaderParameter: () => true,
+      getShaderInfoLog: () => '',
+      getProgramParameter: () => true,
+      getProgramInfoLog: () => '',
+      useProgram: nothing,
+      getUniformBlockIndex: (_, name) => blocks.push(name) - 1,
+      uniformBlockBinding(_, block, slot) {
+        steps.push(() => uniformBlockBinding.call(context, program, getUniformBlockIndex.call(context, program, blocks[block]), slot));
+      },
+      getUniformLocation(_, name) {
+        const uniform = new Uniform(name);
+        uniforms.push(uniform);
+        return uniform;
+      },
+      uniform1i(uniform, value) {
+        steps.push(() => gl.uniform1i.call(context, uniform.place, value));
+      },
+    };
+    const {uniform1i} = context;
+    Object.assign(context, answers);
+    done.push(() => {
+      for (const name of Object.keys(answers)) delete context[name];
+      context.useProgram = own;
+      context.uniform1i = uniform1i;
+    });
+    return program;
+  };
+}
+
 // Runs the player on a canvas the page transfers. Every message has a type.
 // Those with an id are answered by a "done" message with the same id.
 function playerWorker(simulationScript) {
   installDepthFilters();
+  pipelinesAhead();
   const post = (data, transfer = []) => self.postMessage(data, transfer);
   // The engine looks for the page's hooks on the window, and web_sys checks its class.
   self.window = self;
@@ -208,7 +410,7 @@ function playerWorker(simulationScript) {
   const audio = relayedAudio(post);
   self.__rswAudio = audio;
   self.__rswSleep = ms => new Promise(resolve => setTimeout(resolve, ms));
-  self.__rswSetPointerLock = on => post({type: 'lock', on});
+  self.__rswSetPointerLock = (on, held) => post({type: 'lock', on, held});
   self.__rswHaptics = (pad, levels) => post({type: 'haptics', pad, levels});
   let turned = [0, 0];
   self.__rswTakeLockDelta = () => {
@@ -353,6 +555,7 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
   function receive({data}) {
     if (data.type === 'loaded') return loaded.resolve();
     if (data.type === 'missing') return request(data.id);
+    if (data.type === 'decode') return void decode(data);
     if (data.type === 'control') {
       const question = questions.get(data.id);
       questions.delete(data.id);
@@ -376,6 +579,16 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
       pending = undefined;
     }
   }
+  // The scripts' worker decodes on the same workers as this player (preview.js decodeWorkers).
+  async function decode({id, kind, bytes, args}) {
+    let result;
+    try {
+      result = await window.__rswOffload(kind, bytes, args);
+    } catch {
+      // No answer: it decodes in its own thread from here on.
+    }
+    if (!gone) simulation.postMessage({type: 'decoded', id, result}, result instanceof Uint8Array ? [result.buffer] : []);
+  }
   async function control(call, value = {}) {
     const text = JSON.stringify(value);
     if (!simulation) return JSON.parse(player.control(call, text));
@@ -397,7 +610,7 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
       const hold = await control('step', {dt});
       if (act !== current) return;
       if (hold.done) return finish(hold.ok, hold.say);
-      player.steer(JSON.stringify(hold));
+      if (!player.steer(JSON.stringify(hold))) return finish(false, "Roblox's own interface is in the way there. Only the person can use it.");
       if (hold.point && hold.button && !current.pressing) post({type: 'pointing', x: hold.point[0], y: hold.point[1]});
       current.pressing = hold.button;
       if (!current.moved && (hold.keys || hold.point)) {
@@ -444,7 +657,7 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
     const code = simulation ? undefined : module;
     if (code) forget = startSimulation();
     await answer(listen());
-    if (!gone) simulation.postMessage({...data, type: 'load', module: code, touch: mobile}, [data.bytes]);
+    if (!gone) simulation.postMessage({...data, type: 'load', module: code, touch: mobile, decodes: !!window.__rswOffload}, [data.bytes]);
     sent.resolve();
     try {
       await loaded.promise;
@@ -625,15 +838,32 @@ function simulationWorker(host) {
   self.__rswHaptics = (pad, levels) => postMessage({type: 'haptics', pad, levels});
   const pads = gamepadStates();
   let simulation, pulse, timer, epoch, visible = true, playing = false;
+  // Clips decode on the player's workers: one held a step of the game for up to 67 ms.
+  const decoding = new Map();
+  let decodes = 0;
+  function offload(kind, bytes, args) {
+    const answer = Promise.withResolvers();
+    decoding.set(++decodes, answer);
+    postMessage({type: 'decode', id: decodes, kind, bytes, args}, [bytes.buffer]);
+    return answer.promise;
+  }
   const wake = new MessageChannel();
-  wake.port1.onmessage = () => { if (visible && playing) step(); };
+  // One step waits at a time, or every restart of the clock would add another.
+  let waking = false;
+  wake.port1.onmessage = () => {
+    waking = false;
+    if (visible && playing) step();
+  };
   function schedule() {
     clearTimeout(timer);
-    if (!visible || !playing) return;
+    if (!visible || !playing || waking) return;
     // Browsers clamp nested timers. Yield to messages when already due.
     const delay = simulation.delay();
-    if (delay <= 0) wake.port2.postMessage(null);
-    else timer = setTimeout(step, delay);
+    if (delay > 0) timer = setTimeout(step, delay);
+    else {
+      waking = true;
+      wake.port2.postMessage(null);
+    }
   }
   function step() {
     simulation.tick();
@@ -642,7 +872,15 @@ function simulationWorker(host) {
   }
   host.onmessage = ({data}) => {
     switch (data.type) {
+      case 'decoded': {
+        const answer = decoding.get(data.id);
+        decoding.delete(data.id);
+        if (data.result === undefined) answer?.reject(new Error('Decode workers stopped'));
+        else answer?.resolve(data.result);
+        break;
+      }
       case 'load':
+        if (data.decodes) self.__rswOffload = offload;
         __wbg_init({module_or_path: data.module}).then(() => {
           simulation = SimulationWorker.load(data.name, new Uint8Array(data.bytes), data.assetReplies, data.touch);
           postMessage({type: 'loaded'});
@@ -662,8 +900,9 @@ function simulationWorker(host) {
           const bytes = simulation.frame(data.dt);
           postMessage({type: 'pose', epoch, bytes}, [bytes.buffer]);
           simulation.simulate(data.dt);
-          // Service an expired server deadline while this pose is drawing.
-          if (visible) simulation.tick();
+          // An expired server deadline is served while this pose is drawing, but
+          // behind a frame that waits already: the player's input is in it.
+          if (visible && simulation.delay() <= 0) schedule();
         }
         break;
       case 'stop':

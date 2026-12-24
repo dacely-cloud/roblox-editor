@@ -24,6 +24,8 @@ pub mod kind {
     /// A SurfaceAppearance pack's loose maps, sized, packed and with their mips
     /// (render/src/matpack.rs). `args`: the longest side.
     pub const SURFACE: u32 = 5;
+    /// An animation clip, decoded by the engine crate (anim_clip_work.rs).
+    pub const CLIP: u32 = 6;
 }
 
 /// Decodes `bytes` into the layout [`texture_result`] or the mesh cache reads back.
@@ -116,6 +118,10 @@ impl Writer {
         self.0.extend_from_slice(&v.to_le_bytes());
     }
 
+    pub fn f64(&mut self, v: f64) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+
     pub fn f32s(&mut self, v: &[f32]) {
         for f in v {
             self.0.extend_from_slice(&f.to_le_bytes());
@@ -165,6 +171,20 @@ impl<'a> Reader<'a> {
         self.u32().map(f32::from_bits)
     }
 
+    pub fn f32s<const N: usize>(&mut self) -> Result<[f32; N], String> {
+        let mut out = [0.0; N];
+        for (v, b) in out.iter_mut().zip(self.take(N * 4)?.chunks_exact(4)) {
+            *v = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        }
+        Ok(out)
+    }
+
+    pub fn f64(&mut self) -> Result<f64, String> {
+        let mut b = [0; 8];
+        b.copy_from_slice(self.take(8)?);
+        Ok(f64::from_le_bytes(b))
+    }
+
     pub fn bytes(&mut self) -> Result<&'a [u8], String> {
         let n = self.u32()? as usize;
         self.take(n)
@@ -177,6 +197,11 @@ impl<'a> Reader<'a> {
             return Err("decode worker: damaged list".into());
         }
         Ok(bytemuck::pod_collect_to_vec(bytes))
+    }
+
+    /// The bytes not read yet.
+    pub fn left(&self) -> usize {
+        self.bytes.len() - self.at
     }
 
     /// True once every byte was read.

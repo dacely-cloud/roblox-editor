@@ -248,6 +248,7 @@ impl Playback {
                 self.moves.insert(part, Motion { from, to, at });
             }
         }
+        game.inputs = Some((self.sent.into(), applied.into()));
         if self.typed.as_ref().is_some_and(|typed| applied >= typed.number) {
             self.typed = None;
         }
@@ -281,6 +282,7 @@ impl Playback {
         let keyboard = self.keyboard.take().unwrap_or_else(PlayKeyboard::unfocused);
         let input = Input::take(game, keyboard, preview_edits());
         self.sent += 1;
+        game.inputs = Some((self.sent.into(), game.inputs.map_or(0, |(_, applied)| applied)));
         if let Some(typed) = Typed::last(&input.gui_events, self.sent) {
             self.typed = Some(typed);
         }
@@ -504,6 +506,10 @@ impl Playback {
         rmp_serde::to_vec(&Asked { input, number: self.sent, notes }).map_err(|e| e.to_string())
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "sim_steps.rs"]
+mod sim_steps;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {

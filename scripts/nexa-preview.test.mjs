@@ -46,6 +46,111 @@ test('dedicated parents require HTTPS or loopback and desktop pins the chat orig
   assert.equal(page.embeddingOrigin(), 'nervachat://localhost');
 });
 
+test('a mouse lock that the browser grants too late ends at once, and a wanted one stays', async () => {
+  const page = preview();
+  const {window, document} = page;
+  const heard = new Map();
+  const grants = [];
+  const listen = (type, act) => heard.set(type, [...heard.get(type) ?? [], act]);
+  const change = held => {
+    document.pointerLockElement = held;
+    for (const act of heard.get('pointerlockchange')) act();
+  };
+  const canvas = {
+    addEventListener: listen,
+    requestPointerLock: () => new Promise(done => grants.push(() => { change(canvas); done(); })),
+  };
+  Object.assign(document, {pointerLockElement: null, addEventListener: listen, exitPointerLock: () => change(null)});
+  window.addEventListener = listen;
+  page.installPointerLock(canvas, () => {}, () => {}, new AbortController().signal);
+  const grantAll = async () => {
+    for (const grant of grants.splice(0)) grant();
+    await pause(0);
+  };
+  // Granted while the button is down, and let go with it.
+  window.__rswSetPointerLock(true);
+  await grantAll();
+  assert.equal(document.pointerLockElement, canvas);
+  window.__rswSetPointerLock(false);
+  assert.equal(document.pointerLockElement, null);
+  // Let go before the browser has answered.
+  window.__rswSetPointerLock(true);
+  window.__rswSetPointerLock(false);
+  await grantAll();
+  assert.equal(document.pointerLockElement, null);
+  // Two quick presses: the answers to both come during the second.
+  for (const on of [true, false, true]) window.__rswSetPointerLock(on);
+  await grantAll();
+  assert.equal(document.pointerLockElement, canvas);
+  window.__rswSetPointerLock(false);
+  assert.equal(document.pointerLockElement, null);
+  // The right button's own lock: granted after the button came up, while the
+  // engine has not heard of that yet, it ends. One that lasts does not.
+  const buttons = held => { for (const act of heard.get(held ? 'pointerdown' : 'pointerup')) act({buttons: held ? 2 : 0}); };
+  for (const [byButton, letGo, kept] of [[true, true, null], [true, false, canvas], [false, true, canvas]]) {
+    buttons(true);
+    window.__rswSetPointerLock(true, byButton);
+    if (letGo) buttons(false);
+    await grantAll();
+    assert.equal(document.pointerLockElement, kept);
+    // It turned out to last: asked again without a click.
+    window.__rswSetPointerLock(true, false);
+    await grantAll();
+    assert.equal(document.pointerLockElement, canvas);
+    window.__rswSetPointerLock(false, false);
+    buttons(false);
+  }
+  // Asked for only once the button is up again: the browser is not troubled.
+  window.__rswSetPointerLock(true, true);
+  assert.equal(grants.length, 0);
+});
+
+test('nobody waits for the engine to get the pointer back', async () => {
+  const page = preview();
+  const {window, document} = page;
+  const heard = new Map();
+  const listen = (type, act) => heard.set(type, [...heard.get(type) ?? [], act]);
+  const tell = (type, event = {}) => { for (const act of heard.get(type)) act(event); };
+  const change = held => {
+    document.pointerLockElement = held;
+    tell('pointerlockchange');
+  };
+  const canvas = {addEventListener: listen, requestPointerLock: async () => change(canvas)};
+  Object.assign(document, {pointerLockElement: null, addEventListener: listen, exitPointerLock: () => change(null)});
+  window.addEventListener = listen;
+  page.installPointerLock(canvas, () => {}, () => {}, new AbortController().signal);
+  const locked = () => document.pointerLockElement === canvas;
+  // From here on the engine says nothing, unless `__rswSetPointerLock` is called.
+  const endings = {
+    'the button comes up': () => tell('pointerup', {buttons: 0}),
+    'the button comes up while the left one stays down': () => tell('pointermove', {buttons: 1}),
+    'the press is taken away': () => tell('pointercancel', {buttons: 2}),
+    'the window loses focus': () => tell('blur'),
+  };
+  for (const [how, end] of Object.entries(endings)) {
+    tell('pointerdown', {buttons: 2});
+    window.__rswSetPointerLock(true, true);
+    assert.ok(locked(), how);
+    end();
+    assert.ok(!locked(), how);
+    tell('focus');
+    assert.ok(!locked(), how);
+    // One that lasts needs no click after it.
+    window.__rswSetPointerLock(true, false);
+    assert.ok(locked(), how);
+    window.__rswSetPointerLock(false, false);
+  }
+  // First person or shift lock: no button ends it, and it is there again with the window.
+  window.__rswSetPointerLock(true, false);
+  tell('pointerdown', {buttons: 2});
+  tell('pointerup', {buttons: 0});
+  assert.ok(locked());
+  tell('blur');
+  assert.ok(!locked());
+  tell('focus');
+  assert.ok(locked());
+});
+
 test('messages need the matching parent window, origin and channel together', () => {
   const page = preview();
   const origin = 'https://app.test';
@@ -765,4 +870,175 @@ test('every worker script brings along the functions it calls', () => {
     const missing = names.filter(name => new RegExp(`(?<![.\\w'"])${name}\\(`).test(code) && !new RegExp(`^(?:async )?function ${name}\\(`, 'm').test(code));
     assert.deepEqual(missing, [], build);
   }
+  // A stack names the script by its last line, instead of by a data: URL that holds all of it.
+  for (const [build, name] of [['simulationWorkerScript', 'simulation'], ['playerWorkerScript', 'player']]) {
+    assert.equal(context[build]('').split('\n').at(-1), `//# sourceURL=preview-${name}.js`);
+  }
+});
+
+const ahead = globals => {
+  const source = readFileSync(new URL('../web/preview/worker.js', import.meta.url), 'utf8');
+  const page = {setTimeout, Error, ...globals};
+  page.self = page;
+  new vm.Script(source + '\npipelinesAhead();').runInNewContext(page);
+  return Object.assign(page.__rswAhead, {nextCanvas: () => page.pipelinesAhead()});
+};
+
+test('a WebGPU pipeline compiles beside the picture and its draws wait or stay out', async () => {
+  const calls = [];
+  const waiting = [];
+  class GPUDevice {
+    createRenderPipeline(descriptor) { calls.push('blocking ' + descriptor.label); return {made: descriptor.label}; }
+    createRenderPipelineAsync(descriptor) {
+      const compiled = Promise.withResolvers();
+      waiting.push(() => compiled.resolve({made: descriptor.label}));
+      return compiled.promise;
+    }
+  }
+  class GPURenderPassEncoder {
+    setPipeline(pipeline) { calls.push('use ' + pipeline.made); }
+    draw() { calls.push('draw'); }
+    drawIndexed() { calls.push('draw'); }
+  }
+  const page = ahead({GPUDevice, GPURenderPassEncoder});
+  const device = new GPUDevice();
+  const make = (label, soft) => {
+    assert.ok(page.begin(soft));
+    assert.ok(!page.begin(!soft), 'one inside another belongs to the outer one');
+    const pipeline = device.createRenderPipeline({label});
+    page.end();
+    return pipeline;
+  };
+  const draw = pipeline => {
+    const pass = new GPURenderPassEncoder();
+    pass.setPipeline(pipeline);
+    pass.draw();
+    pass.setPipeline({made: 'other'});
+    pass.drawIndexed();
+    return calls.splice(0);
+  };
+  const glass = make('glass', true);
+  const early = page.asked();
+  const shadow = make('shadow', false);
+  assert.deepEqual(calls, []);
+  assert.deepEqual(draw(glass), ['use other', 'draw']);
+  assert.equal(page.skipped(), 1);
+  assert.deepEqual(draw(shadow), ['blocking shadow', 'use shadow', 'draw', 'use other', 'draw']);
+  assert.ok(!page.ready(early));
+  waiting[0]();
+  await pause(1);
+  assert.ok(page.ready(early));
+  assert.ok(!page.ready(page.asked()));
+  waiting[1]();
+  await pause(1);
+  assert.ok(page.ready(page.asked()));
+  assert.deepEqual(draw(glass), ['use glass', 'draw', 'use other', 'draw']);
+  assert.equal(page.skipped(), 1);
+  assert.deepEqual(device.createRenderPipeline({label: 'plain'}), {made: 'plain'});
+});
+
+function fakeWebGl2(calls, linked, extension) {
+  return class WebGL2RenderingContext {
+    LINK_STATUS = 0x8B82;
+    getExtension() { return extension; }
+    isProgram() { return true; }
+    linkProgram() { calls.push('link'); }
+    createProgram() { return {}; }
+    createShader() { return {}; }
+    getShaderParameter() { calls.push('ask'); return true; }
+    getShaderInfoLog() { return ''; }
+    getProgramInfoLog() { return 'bad shader'; }
+    getProgramParameter(program, name) {
+      if (name === 0x91B1) return linked.has(program);
+      calls.push('ask');
+      return program !== linked.failing;
+    }
+    isContextLost() { return false; }
+    useProgram(program) { calls.push(['use', program]); }
+    getUniformBlockIndex(_, name) { return 'block ' + name; }
+    uniformBlockBinding(_, block, slot) { calls.push([block, slot]); }
+    getUniformLocation(_, name) { return 'place ' + name; }
+    uniform1i(place, value) { calls.push([place, value]); }
+    uniform1ui(place, value) { calls.push([place, value]); }
+    uniform4fv(place, ...values) { calls.push([place, ...values]); }
+    drawArrays() { calls.push('draw'); }
+    drawElements() { calls.push('draw'); }
+    drawArraysInstanced() { calls.push('draw'); }
+    drawElementsInstanced() { calls.push('draw'); }
+  };
+}
+
+test('a WebGL2 program is asked about only once it has compiled', () => {
+  const calls = [];
+  const linked = new Set();
+  const WebGL2RenderingContext = fakeWebGl2(calls, linked, {});
+  const page = ahead({WebGL2RenderingContext});
+  const gl = new WebGL2RenderingContext();
+  // As the engine makes a program and draws with it.
+  const make = soft => {
+    page.begin(soft);
+    const made = [0, 1].map(() => {
+      const program = gl.createProgram();
+      assert.equal(gl.getShaderParameter({}, 0), true);
+      assert.equal(gl.getProgramParameter(program, gl.LINK_STATUS), true);
+      gl.useProgram(program);
+      gl.uniformBlockBinding(program, gl.getUniformBlockIndex(program, 'globals'), 3);
+      const place = gl.getUniformLocation(program, 'first');
+      gl.uniform1i(gl.getUniformLocation(program, 'map'), 2);
+      return {program, place};
+    });
+    page.end();
+    return made[0];
+  };
+  const draw = ({program, place}) => {
+    gl.useProgram(program);
+    gl.uniform1ui(place, 7);
+    gl.drawArrays();
+    return calls.splice(0);
+  };
+  const set = program => ['ask', ['use', program], ['block globals', 3], ['place map', 2]];
+  const glass = make(true);
+  assert.deepEqual(calls, []);
+  assert.ok(!page.ready(page.asked()));
+  assert.deepEqual(draw(glass), [[null, 7]]);
+  assert.equal(page.skipped(), 1);
+  const plain = {program: gl.createProgram(), place: 'place first'};
+  assert.deepEqual(draw(plain), [['use', plain.program], ['place first', 7], 'draw']);
+  linked.add(glass.program);
+  assert.deepEqual(draw(glass), [...set(glass.program), ['use', glass.program], ['place first', 7], 'draw']);
+  const shadow = make(false);
+  assert.deepEqual(draw(shadow), [...set(shadow.program), ['use', shadow.program], ['place first', 7], 'draw']);
+  assert.equal(page.skipped(), 1);
+  gl.uniform4fv(shadow.place, [1], 0, 4);
+  assert.deepEqual(calls.splice(0), [['place first', [1], 0, 4]]);
+  const broken = make(false);
+  linked.failing = broken.program;
+  assert.equal(page.fault(), '');
+  const owed = make(false);
+  draw(broken);
+  assert.match(page.fault(), /bad shader/);
+  // The next canvas starts without the fault of this one, and waits for none of its programs.
+  assert.ok(!page.ready(page.asked()));
+  page.nextCanvas();
+  assert.equal(page.fault(), '');
+  assert.ok(page.ready(page.asked()));
+  linked.add(linked.failing = owed.program);
+  assert.ok(page.ready(page.asked()));
+  assert.equal(page.fault(), '');
+});
+
+test('without a word on progress, WebGL2 programs are made as ever', () => {
+  const calls = [];
+  const WebGL2RenderingContext = fakeWebGl2(calls, new Set(), null);
+  const page = ahead({WebGL2RenderingContext});
+  const gl = new WebGL2RenderingContext();
+  page.begin(true);
+  const program = gl.createProgram();
+  gl.linkProgram(program);
+  assert.ok(gl.getProgramParameter(program, gl.LINK_STATUS));
+  page.end();
+  gl.useProgram(program);
+  gl.drawArrays();
+  assert.deepEqual(calls, ['link', 'ask', ['use', program], 'draw']);
+  assert.ok(page.ready(page.asked()));
 });

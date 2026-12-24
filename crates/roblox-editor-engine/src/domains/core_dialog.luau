@@ -24,7 +24,7 @@ local card = make("Frame", D.coregui, {
 	AutomaticSize = Enum.AutomaticSize.Y,
 	BackgroundColor3 = THEME.surface,
 	BackgroundTransparency = 0.08,
-	Active = true,
+	InputSink = Enum.InputSink.All,
 	Visible = false,
 })
 round(card, 8)

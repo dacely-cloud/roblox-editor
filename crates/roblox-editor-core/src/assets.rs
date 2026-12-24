@@ -352,6 +352,9 @@ pub fn asset_ref(content: &str) -> Option<AssetRef> {
     if !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()) {
         return s.parse().ok().map(|id| AssetRef { id, version: None });
     }
+    if crate::embedded_assets::address::is_ours(s) {
+        return crate::embedded_assets::address::installed(s).map(|id| AssetRef { id, version: None });
+    }
     if let Some(rest) = strip_rbxasset_prefix(s) {
         return legacy_content(rest).map(|id| AssetRef { id, version: None });
     }

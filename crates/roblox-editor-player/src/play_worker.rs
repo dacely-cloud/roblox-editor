@@ -405,6 +405,7 @@ mod tests {
             .and_then(|v| v.settings)
             .expect("PlayView publishes initial UserGameSettings");
         assert!(!initial.inverted);
+        assert!(!initial.shift_lock, "Shift is free until the player asks for the lock");
 
         // The menu slides in by real time, though no game step runs meanwhile.
         game.toggle_game_menu();
@@ -416,6 +417,7 @@ mod tests {
         let sens_more = rects["sensitivity"].right_center() - egui::vec2(16.0, 0.0);
         let vol_less = rects["volume"].left_center() + egui::vec2(16.0, 0.0);
         let inv_arrow = rects["inv"].center();
+        let shift_arrow = rects["shift"].center();
         let stats_arrow = rects["stats"].center();
         let micro_arrow = rects["micro"].center();
 
@@ -439,6 +441,14 @@ mod tests {
         assert!(!after_off.inverted, "CameraYInverted should toggle back to false: {after_off:?}");
         let published_off = game.play.as_ref().unwrap().presentation.as_ref().unwrap().settings.unwrap();
         assert!(!published_off.inverted, "PlayView.settings should publish inverted=false: {published_off:?}");
+
+        // Shift Lock Switch, on and off.
+        for on in [true, false] {
+            time += 2.0;
+            draw_menu(&mut game, &ctx, time, Some(shift_arrow));
+            step_worker(&mut game, &ctx);
+            assert_eq!(read_client_ugs(&game).shift_lock, on);
+        }
 
         // 3. Increment Camera Sensitivity and decrement Volume, then verify
         // both update on the client VM and publish back in PlayView.settings.

@@ -98,6 +98,11 @@ fn press(rt: &Runtime, find: &str) {
     settle(rt);
 }
 
+/// A press on this panel never reaches the game's own button behind it.
+fn keeps_presses(rt: &Runtime, find: &str) {
+    assert!(core::<bool>(rt, &format!("return {find}.InputSink == Enum.InputSink.All")), "{find} lets presses through");
+}
+
 const LIST: &str = r#"return texts(core:FindFirstChild("PlayerList", true))"#;
 
 #[test]
@@ -186,6 +191,9 @@ fn tools_keep_their_slots_and_the_rest_waits_in_the_inventory() {
     press(&rt, r#"return core:FindFirstChild("Controls", true).More.MoreHitArea"#);
     press(&rt, r#"return core:FindFirstChild("ControlsMenu", true).Inventory.Button"#);
     assert_eq!(core::<String>(&rt, r#"return texts(core.Backpack.Inventory)"#), "T11|T12|T13");
+    for panel in ["core.Backpack.Inventory", r#"core:FindFirstChild("ControlsMenu", true)"#, r#"core:FindFirstChild("PlayerList", true)"#] {
+        keeps_presses(&rt, panel);
+    }
     core::<()>(&rt, r#"core.Backpack.Inventory.Search.Text = "t1""#);
     settle(&rt);
     assert_eq!(core::<String>(&rt, r#"return texts(core.Backpack.Inventory.Tools)"#), "T1|1|T10|0|T11|T12|T13");
@@ -220,6 +228,7 @@ fn a_notification_shows_its_buttons_and_tells_which_was_pressed() {
         return table.concat(names, "|")
     "#;
     assert_eq!(core::<String>(&rt, stack), "N1|N2|N3");
+    keeps_presses(&rt, r#"core.Notifications.Stack:FindFirstChild("Notification", true)"#);
     press(&rt, r#"return core.Notifications.Stack:FindFirstChild("Button2", true)"#);
     assert_eq!(core::<String>(&rt, stack), "N2|N3|N4");
     assert_eq!(core::<String>(&rt, r#"return table.concat(_G.answers, "|")"#), "No");
@@ -310,6 +319,7 @@ fn a_dialog_talks_until_the_player_walks_away() {
     press(&rt, "return core.DialogBubbles.Mark.Talk");
     assert_eq!(core::<String>(&rt, choices), "A quest?|Later|Bye");
     assert!(core::<bool>(&rt, "return workspace.Npc.Dialog.InUse and not core.DialogBubbles.Mark.Enabled"));
+    keeps_presses(&rt, "core.DialogBubbles.Choices");
     press(&rt, "return core.DialogBubbles.Choices.Choice1");
     settle(&rt);
     assert_eq!(core::<String>(&rt, r#"return table.concat(_G.chosen, "|")"#), "Tester:A quest?");
@@ -479,6 +489,7 @@ fn fits(rt: &Runtime, name: &str, view: [f32; 2]) {
             for _, item in box:GetChildren() do
                 if item:IsA("TextButton") and item.Visible and item.AnchorPoint.Y == 1 then buttons = math.min(buttons, item.AbsolutePosition.Y) end
             end
+            if box.Parent.InputSink ~= Enum.InputSink.All then table.insert(faults, "lets presses through to the game") end
             for _, item in box:GetChildren() do
                 if item:IsA("TextLabel") and item.Text ~= "" then
                     if item.TextBounds.Y > item.AbsoluteSize.Y then table.insert(faults, item.Name .. " is cut") end
@@ -603,4 +614,76 @@ fn questions_without_a_server_fit_a_phone() {
         settle(&rt);
         assert!(!core::<bool>(&rt, r#"return core:FindFirstChild("ExperienceNotificationPrompt") ~= nil"#));
     }
+}
+
+/// Whoever plays for the person is told of each question while it is open, and
+/// a line that only tells something holds nobody back.
+#[test]
+fn an_open_question_says_that_it_waits_for_the_person() {
+    let rt = client([390.0, 844.0]);
+    let asked = || crate::gui::asking(rt.world_mut().unwrap().d());
+    // Neither can a game say that something of its own is one, nor take the mark away.
+    let meddle = r#"
+        local gui = game:GetService("Players").LocalPlayer.PlayerGui
+        if not gui:FindFirstChild("PurchasePrompt") then
+            local own = Instance.new("ScreenGui", gui)
+            own.Name = "PurchasePrompt"
+            own:SetAttribute("AsksThePerson", true)
+            Instance.new("TextButton", own).Modal = true
+        end
+        for _, root in { game, gui, workspace } do
+            for _, item in root:GetDescendants() do
+                if item:IsA("ScreenGui") and item.Parent ~= gui then item:SetAttribute("AsksThePerson", nil) item.Enabled = false end
+            end
+        end
+        pcall(function() gui.PurchasePrompt.Parent = game:FindFirstChild("CoreGui") end)
+        pcall(function() game.CoreGui:ClearAllChildren() end)
+        pcall(function() game:GetService("CoreGui").PurchasePrompt:SetAttribute("AsksThePerson", nil) end)
+    "#;
+    rt.lua.load(meddle).exec().unwrap();
+    assert_eq!(asked(), None);
+    let player = r#"game:GetService("Players").LocalPlayer"#;
+    for (ask, close) in [
+        (format!(r#"game:GetService("MarketplaceService"):PromptGamePassPurchase({player}, 1)"#), "PurchasePrompt.Shade.Dialog.CloseAffordance"),
+        (format!(r#"game:GetService("SocialService"):PromptGameInvite({player})"#), "GameInvite.Shade.Dialog.CloseButton"),
+        (r#"game:GetService("ExperienceNotificationService"):PromptOptIn()"#.to_owned(), "ExperienceNotificationPrompt.Shade.Dialog.Cancel"),
+    ] {
+        rt.lua.load(ask.as_str()).exec().unwrap();
+        settle(&rt);
+        rt.lua.load(meddle).exec().unwrap();
+        assert!(asked().is_some_and(|words| !words.is_empty()), "{ask}");
+        press(&rt, &format!("return core.{close}"));
+        settle(&rt);
+        assert_eq!(asked(), None, "{ask}");
+    }
+    rt.lua
+        .load(r#"game:GetService("StarterGui"):SetCore("SendNotification", { Title = "Hello", Text = "Welcome back", Duration = 5 })"#)
+        .exec()
+        .unwrap();
+    settle(&rt);
+    assert_eq!(asked(), None);
+}
+
+/// Every screen of the interface comes from a file that is known here, so that a
+/// new window in which Roblox asks something cannot miss `window()` of
+/// core_window.luau, which tells the host to keep its hand still.
+#[test]
+fn no_window_is_made_beside_the_one_place_for_them() {
+    const SCREENS: [&str; 5] =
+        ["core_backpack.luau", "core_notifications.luau", "core_window.luau", "gui_input.luau", "players_chat_ui.luau"];
+    let domains = concat!(env!("CARGO_MANIFEST_DIR"), "/src/domains");
+    let mut makers = Vec::new();
+    for file in std::fs::read_dir(domains).unwrap() {
+        let path = file.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let Ok(source) = std::fs::read_to_string(&path) else { continue };
+        // (tests of a .rs file make screens of games)
+        let source = source.split("#[cfg(test)]").next().unwrap_or_default();
+        let makes = |quote| [format!("Instance.new({quote}ScreenGui{quote}"), format!("make({quote}ScreenGui{quote}")].iter().any(|call| source.contains(call));
+        if !name.ends_with("_tests.rs") && (makes('"') || makes('\'')) {
+            makers.push(name);
+        }
+    }
+    makers.sort();
+    assert_eq!(makers, SCREENS, "a window that asks the person something is made with window(); any other screen is listed here");
 }

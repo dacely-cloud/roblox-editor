@@ -593,7 +593,8 @@ impl WorldGuiPass {
         }
     }
 
-    fn record(&self, pass: &mut wgpu::RenderPass<'_>, pipes: [&wgpu::RenderPipeline; 9], up: &Upload, range: std::ops::Range<usize>) {
+    fn record(&self, pass: &mut wgpu::RenderPass<'_>, shown: bool, up: &Upload, range: std::ops::Range<usize>) {
+        let (gui, surface) = if shown { (Pipe::Gui, Pipe::Surface) } else { (Pipe::SceneGui, Pipe::SceneSurface) };
         pass.set_bind_group(0, &up.depth_bg, &[]);
         let mut bound = None;
         for (kind, bg, start, end, _) in &self.scratch_draws[range] {
@@ -602,30 +603,30 @@ impl WorldGuiPass {
                 match kind {
                     Kind::Gui => {
                         let (Some(vb), Some(ib)) = (b0, b1) else { continue };
-                        pass.set_pipeline(pipes[0]);
+                        pass.set_pipeline(self.pipes.get(gui));
                         pass.set_vertex_buffer(0, vb.slice(..));
                         pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
                     }
                     Kind::Surface => {
                         let (Some(vb), Some(ib)) = (&self.surface.buf, b1) else { continue };
-                        pass.set_pipeline(pipes[4]);
+                        pass.set_pipeline(self.pipes.get(surface));
                         pass.set_vertex_buffer(0, vb.slice(..));
                         pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
                     }
                     Kind::Strip => {
                         let (Some(vb), Some(ib)) = (b2, b3) else { continue };
-                        pass.set_pipeline(pipes[1]);
+                        pass.set_pipeline(self.pipes.get(Pipe::Strip));
                         pass.set_vertex_buffer(0, vb.slice(..));
                         pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
                     }
                     Kind::Particles => {
                         let Some(vb) = b4 else { continue };
-                        pass.set_pipeline(pipes[2]);
+                        pass.set_pipeline(self.pipes.get(Pipe::Particles));
                         pass.set_vertex_buffer(0, vb.slice(..));
                     }
                     Kind::Layered(first, maps) => {
                         let (Some(vb), Some(layers)) = (b4, b5) else { continue };
-                        pass.set_pipeline(pipes[8]);
+                        pass.set_pipeline(self.pipes.get(Pipe::Layered));
                         pass.set_vertex_buffer(0, vb.slice(u64::from(*start) * std::mem::size_of::<FxParticle>() as u64..));
                         pass.set_vertex_buffer(1, layers.slice(u64::from(*first) * std::mem::size_of::<FxLayer>() as u64..));
                         let [detail, warp] = &self.scratch_maps[*maps as usize];
@@ -634,22 +635,22 @@ impl WorldGuiPass {
                     }
                     Kind::Sparkles => {
                         let Some(vb) = b4 else { continue };
-                        pass.set_pipeline(pipes[3]);
+                        pass.set_pipeline(self.pipes.get(Pipe::Sparkles));
                         pass.set_vertex_buffer(0, vb.slice(..));
                     }
                     Kind::CurveAdd => {
                         let Some(vb) = b4 else { continue };
-                        pass.set_pipeline(pipes[5]);
+                        pass.set_pipeline(self.pipes.get(Pipe::CurveAdd));
                         pass.set_vertex_buffer(0, vb.slice(..));
                     }
                     Kind::CurveCrazy => {
                         let Some(vb) = b4 else { continue };
-                        pass.set_pipeline(pipes[6]);
+                        pass.set_pipeline(self.pipes.get(Pipe::CurveCrazy));
                         pass.set_vertex_buffer(0, vb.slice(..));
                     }
                     Kind::CurveModulate => {
                         let Some(vb) = b4 else { continue };
-                        pass.set_pipeline(pipes[7]);
+                        pass.set_pipeline(self.pipes.get(Pipe::CurveModulate));
                         pass.set_vertex_buffer(0, vb.slice(..));
                     }
                 }
@@ -701,11 +702,7 @@ impl WorldGuiPass {
         effects: &Upload,
         range: std::ops::Range<usize>,
     ) {
-        self.record(pass, [
-            &self.fx_pipeline, &self.strip_pipeline, &self.particle_pipeline,
-            &self.sparkles_pipeline, &self.surface_pipelines[1], &self.curve_add_pipeline,
-            &self.curve_crazy_pipeline, &self.curve_modulate_pipeline, &self.layered_pipeline,
-        ], effects, range);
+        self.record(pass, false, effects, range);
     }
 
     /// Draws the world GUIs among `batches` onto `target` (the shown view),
@@ -737,22 +734,7 @@ impl WorldGuiPass {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            self.record(
-                &mut pass,
-                [
-                    &self.pipeline,
-                    &self.strip_pipeline,
-                    &self.particle_pipeline,
-                    &self.sparkles_pipeline,
-                    &self.surface_pipelines[0],
-                    &self.curve_add_pipeline,
-                    &self.curve_crazy_pipeline,
-                    &self.curve_modulate_pipeline,
-                    &self.layered_pipeline,
-                ],
-                &up,
-                0..self.scratch_draws.len(),
-            );
+            self.record(&mut pass, true, &up, 0..self.scratch_draws.len());
         }
         self.clear_scratch();
         crate::gpu_timing::submit(&rs.device, &rs.queue, "gpu: world gui", [enc]);
@@ -802,22 +784,7 @@ impl WorldGuiPass {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            self.record(
-                &mut pass,
-                [
-                    &self.fx_pipeline,
-                    &self.strip_pipeline,
-                    &self.particle_pipeline,
-                    &self.sparkles_pipeline,
-                    &self.surface_pipelines[1],
-                    &self.curve_add_pipeline,
-                    &self.curve_crazy_pipeline,
-                    &self.curve_modulate_pipeline,
-                    &self.layered_pipeline,
-                ],
-                &up,
-                0..self.scratch_draws.len(),
-            );
+            self.record(&mut pass, false, &up, 0..self.scratch_draws.len());
         }
         self.clear_scratch();
         crate::gpu_timing::mark(enc, "gpu: world gui effects");

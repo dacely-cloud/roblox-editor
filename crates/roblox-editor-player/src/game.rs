@@ -54,6 +54,11 @@ pub struct Game {
     pub log_cleared: bool,
     pub log_drained: usize,
     pub viewport_drawn: bool,
+    /// The renderer's pipelines are still being made: frames do everything but draw the world.
+    pub viewport_waits: bool,
+    /// The quality that `prepare_viewport` has ready, and what frames keep until a newly chosen one is.
+    pub(crate) drawn_quality: Option<roblox_editor_render::quality::Profile>,
+    pub(crate) held_quality: Option<roblox_editor_render::quality::Profile>,
     pub doc: Document,
     pub cam: Camera,
     pub scene: Scene,
@@ -166,6 +171,12 @@ pub struct Game {
     /// take holds the mouse until the button comes up (game_view
     /// `update_game_mouse`).
     pub right_pan: bool,
+    /// The right button began the camera's lock of the mouse. After it came up:
+    /// the input that tells the scripts (`look_held_by_button`).
+    pub(crate) look_button: Option<u64>,
+    /// Where the scripts run beside the view: the last input sent to them, and
+    /// the last one they had run with when they answered.
+    pub(crate) inputs: Option<(u64, u64)>,
     pub render_state: Option<egui_wgpu::RenderState>,
     pub renderer: Option<Box<Renderer>>,
     pub(crate) automatic_quality: roblox_editor_render::quality::Automatic,
@@ -508,6 +519,9 @@ impl Game {
             log_cleared: false,
             log_drained: 0,
             viewport_drawn: false,
+            viewport_waits: false,
+            drawn_quality: None,
+            held_quality: None,
             doc: Document::new_place(),
             cam: Camera::default(),
             scene: Scene::default(),
@@ -564,6 +578,8 @@ impl Game {
             look_grab_ended: false,
             grab_use_confined: !roblox_editor_engine::mouse_lock::platform_locks(),
             right_pan: false,
+            look_button: None,
+            inputs: None,
             render_state,
             renderer,
             automatic_quality,
@@ -841,6 +857,10 @@ impl Game {
         for id in roblox_editor_core::assets::preview_delivery::expired() { self.preview_asset_unavailable(id); }
         while let Some(path) = roblox_editor_core::studio_vfs::next_missing_studio_file() {
             if has_stand_in(&path) { continue; }
+            if roblox_editor_core::embedded_assets::address::is_ours(&path) {
+                self.warn(format!("{path} is not stored in this place; it is left out"));
+                continue;
+            }
             self.warn(format!("{path} is a file of Roblox Studio that this player does not have; it is left out"));
         }
         for (err, m) in roblox_editor_core::studio_content::take_messages() {

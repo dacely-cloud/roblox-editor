@@ -51,11 +51,12 @@
 use glam::{Mat3, Quat, Vec3};
 use mlua::{Lua, Value};
 use rbx_dom_weak::types::{CFrame, Ref, Variant};
+use rbx_dom_weak::Ustr;
 use rustc_hash::FxHashMap;
 
 use roblox_editor_core::doc::{self, Document};
 use roblox_editor_core::math::Xform;
-use roblox_editor_core::mech;
+use roblox_editor_core::{mech, ukey};
 
 pub const REACH: f32 = 0.9913;
 
@@ -65,23 +66,23 @@ pub fn ident() -> Xform {
 pub fn mul(a: &Xform, b: &Xform) -> Xform {
     Xform { pos: a.pos + a.rot * b.pos, rot: a.rot * b.rot }
 }
-fn cf(d: &Document, r: Ref, k: &str) -> Option<Xform> {
-    match d.prop(r, k) {
+fn cf(d: &Document, r: Ref, k: Ustr) -> Option<Xform> {
+    match d.prop_key(r, k) {
         Some(Variant::CFrame(c)) => Some(Xform::from_cframe(&c)),
         _ => None,
     }
 }
-fn cf_or(d: &Document, r: Ref, k: &str) -> Xform {
+fn cf_or(d: &Document, r: Ref, k: Ustr) -> Xform {
     cf(d, r, k).unwrap_or_else(ident)
 }
-fn refp(d: &Document, r: Ref, k: &str) -> Option<Ref> {
-    match d.prop(r, k) {
+fn refp(d: &Document, r: Ref, k: Ustr) -> Option<Ref> {
+    match d.prop_key(r, k) {
         Some(Variant::Ref(x)) if x.is_some() && d.exists(x) => Some(x),
         _ => None,
     }
 }
-fn num(d: &Document, r: Ref, k: &str, def: f32) -> f32 {
-    roblox_editor_render::scene::f32_of(d.prop(r, k)).unwrap_or(def)
+fn num(d: &Document, r: Ref, k: Ustr, def: f32) -> f32 {
+    roblox_editor_render::scene::f32_of(d.prop_key(r, k)).unwrap_or(def)
 }
 fn is_a(d: &Document, r: Ref, base: &str) -> bool {
     d.class_of(r).is_some_and(|c| doc::is_a(&c, base))
@@ -135,7 +136,22 @@ fn ancestor_bone_or_part(d: &Document, start: Ref) -> Option<(Ref, Xform)> {
             return Some((cur, off));
         }
         if doc::is_a(&i.class, "Attachment") {
-            chain.push(cf_or(d, cur, "CFrame"));
+            chain.push(cf_or(d, cur, ukey!("CFrame")));
+        }
+        cur = i.parent();
+    }
+    None
+}
+
+/// The node `ancestor_bone_or_part` finds, without its frame.
+fn host_of(d: &Document, start: Ref) -> Option<Ref> {
+    let mut cur = start;
+    while let Some(i) = d.dom.get_by_ref(cur) {
+        if i.class == "Bone" {
+            return Some(cur);
+        }
+        if doc::is_a(&i.class, "BasePart") {
+            return (i.class != "Terrain").then_some(cur);
         }
         cur = i.parent();
     }
@@ -148,12 +164,14 @@ fn ancestor_bone_or_part(d: &Document, start: Ref) -> Option<(Ref, Xform)> {
 #[derive(Default)]
 pub struct Rig {
     joints: Vec<Link>,
-    limits: Vec<(Ref, Ref, JointLimit)>,
+    /// Each constraint with the parts or Bones its attachments sit in: only those on
+    /// a chain are read.
+    limits: Vec<(Ref, Ref, Ref)>,
 }
 
 impl Rig {
     fn of(d: &Document, parts: &RigParts, limited: bool) -> Rig {
-        let on = |r: Ref| !matches!(d.prop(r, "Enabled"), Some(Variant::Bool(false)));
+        let on = |r: Ref| !matches!(d.prop_key(r, ukey!("Enabled")), Some(Variant::Bool(false)));
         Rig {
             joints: parts
                 .joints
@@ -165,7 +183,13 @@ impl Rig {
                 })
                 .collect(),
             limits: if limited {
-                parts.limits.iter().filter(|r| on(**r)).filter_map(|r| JointLimit::read(d, *r)).collect()
+                let host = |r: Ref, k: Ustr| host_of(d, refp(d, r, k)?);
+                parts
+                    .limits
+                    .iter()
+                    .filter(|r| on(**r))
+                    .filter_map(|r| Some((host(*r, ukey!("Attachment0"))?, host(*r, ukey!("Attachment1"))?, *r)))
+                    .collect()
             } else {
                 Vec::new()
             },
@@ -182,13 +206,13 @@ impl Rig {
                 motor: node,
                 part0,
                 part1: node,
-                c0: mul(&off, &cf_or(d, node, "CFrame")),
+                c0: mul(&off, &cf_or(d, node, ukey!("CFrame"))),
                 c1: ident(),
-                t: cf_or(d, node, "Transform"),
+                t: cf_or(d, node, ukey!("Transform")),
             });
         }
         let l = self.joints.iter().find(|l| l.part1 == node)?;
-        Some(Link { t: cf_or(d, l.motor, "Transform"), ..*l })
+        Some(Link { t: cf_or(d, l.motor, ukey!("Transform")), ..*l })
     }
 
     /// World frame of a part or Bone from the Transforms above it (forward
@@ -201,20 +225,21 @@ impl Rig {
                 return mul(&mul(&mul(&p0, &j.c0), &j.t), &j.c1.inverse());
             }
         }
-        cf_or(d, node, "CFrame")
+        cf_or(d, node, ukey!("CFrame"))
     }
 
     /// The constraint limiting a link, seen from the link's Part0.
-    fn limit(&self, l: &Link) -> Option<JointLimit> {
+    fn limit(&self, d: &Document, l: &Link) -> Option<JointLimit> {
         let at = |a: &Xform, c: &Xform| a.pos.distance(c.pos) <= mech::IK_CONSTRAINT_TOLERANCE;
-        self.limits.iter().find_map(|(p0, p1, lim)| {
-            let lim = if (*p0, *p1) == (l.part0, l.part1) {
-                *lim
-            } else if (*p1, *p0) == (l.part0, l.part1) {
-                JointLimit { a0: lim.a1, a1: lim.a0, flipped: true, ..*lim }
-            } else {
+        self.limits.iter().find_map(|&(p0, p1, r)| {
+            let straight = (p0, p1) == (l.part0, l.part1);
+            if !straight && (p1, p0) != (l.part0, l.part1) {
                 return None;
-            };
+            }
+            let mut lim = JointLimit::read(d, r)?;
+            if !straight {
+                lim = JointLimit { a0: lim.a1, a1: lim.a0, flipped: true, ..lim };
+            }
             (at(&lim.a0, &l.c0) && at(&lim.a1, &l.c1)).then_some(lim)
         })
     }
@@ -247,7 +272,7 @@ impl Rigs {
         // Enum.IKControlConstraintSupport: Default 0 (enabled), Disabled 1.
         self.limited = !d
             .workspace()
-            .is_some_and(|ws| matches!(d.prop(ws, "IKControlConstraintSupport"), Some(Variant::Enum(e)) if e.to_u32() == 1));
+            .is_some_and(|ws| matches!(d.prop_key(ws, ukey!("IKControlConstraintSupport")), Some(Variant::Enum(e)) if e.to_u32() == 1));
     }
 
     fn rig(&mut self, d: &Document, model: Ref) -> &Rig {
@@ -337,33 +362,33 @@ struct Held {
 }
 
 impl JointLimit {
-    fn read(d: &Document, r: Ref) -> Option<(Ref, Ref, JointLimit)> {
+    fn read(d: &Document, r: Ref) -> Option<JointLimit> {
         // An attachment may sit in another one (the rig attachments of the
         // IK guide): its frame is taken in its part or Bone.
-        let (p0, a0) = ancestor_bone_or_part(d, refp(d, r, "Attachment0")?)?;
-        let (p1, a1) = ancestor_bone_or_part(d, refp(d, r, "Attachment1")?)?;
-        let on = |k: &str| matches!(d.prop(r, k), Some(Variant::Bool(true)));
-        let deg = |k: &str, def: f32| num(d, r, k, def).to_radians();
-        let range = |lo: &str, hi: &str| {
+        let (_, a0) = ancestor_bone_or_part(d, refp(d, r, ukey!("Attachment0"))?)?;
+        let (_, a1) = ancestor_bone_or_part(d, refp(d, r, ukey!("Attachment1"))?)?;
+        let on = |k: Ustr| matches!(d.prop_key(r, k), Some(Variant::Bool(true)));
+        let deg = |k: Ustr, def: f32| num(d, r, k, def).to_radians();
+        let range = |lo: Ustr, hi: Ustr| {
             let (lo, hi) = (deg(lo, -45.0), deg(hi, 45.0));
             (lo.min(hi), lo.max(hi))
         };
-        let limits = on("LimitsEnabled");
-        let cone = |k: &str| limits.then(|| deg(k, 45.0).clamp(0.0, std::f32::consts::PI));
+        let limits = on(ukey!("LimitsEnabled"));
+        let cone = |k: Ustr| limits.then(|| deg(k, 45.0).clamp(0.0, std::f32::consts::PI));
         let free = match d.class_of(r)?.as_str() {
             "BallSocketConstraint" => Freedom::BallSocket {
-                cone: cone("UpperAngle"),
+                cone: cone(ukey!("UpperAngle")),
                 // TwistLimitsEnabled counts only with LimitsEnabled.
-                twist: (limits && on("TwistLimitsEnabled")).then(|| range("TwistLowerAngle", "TwistUpperAngle")),
+                twist: (limits && on(ukey!("TwistLimitsEnabled"))).then(|| range(ukey!("TwistLowerAngle"), ukey!("TwistUpperAngle"))),
             },
-            "HingeConstraint" => Freedom::Hinge { twist: limits.then(|| range("LowerAngle", "UpperAngle")) },
-            "UniversalConstraint" => Freedom::Universal { cone: cone("MaxAngle") },
+            "HingeConstraint" => Freedom::Hinge { twist: limits.then(|| range(ukey!("LowerAngle"), ukey!("UpperAngle"))) },
+            "UniversalConstraint" => Freedom::Universal { cone: cone(ukey!("MaxAngle")) },
             _ => return None,
         };
         if matches!(free, Freedom::BallSocket { cone: None, twist: None }) {
             return None;
         }
-        Some((p0, p1, JointLimit { a0, a1, flipped: false, free }))
+        Some(JointLimit { a0, a1, flipped: false, free })
     }
 
     /// The limit on a link: Part1 = Part0 · C0 · T · C1⁻¹.
@@ -431,7 +456,7 @@ fn resolve_root(d: &Document, r: Ref) -> Option<Ref> {
         return roblox_editor_core::body::joint_frames(d, r).map(|(_, p1, _, _)| p1);
     }
     if doc::is_a(&class, "Model") {
-        return refp(d, r, "PrimaryPart");
+        return refp(d, r, ukey!("PrimaryPart"));
     }
     None
 }
@@ -439,8 +464,8 @@ fn resolve_root(d: &Document, r: Ref) -> Option<Ref> {
 /// The effector: its driving node (BasePart or Bone) and the effector's frame
 /// in that node's space.
 fn effector(d: &Document, ik: Ref) -> Option<(Ref, Xform)> {
-    let e = refp(d, ik, "EndEffector")?;
-    let extra = cf_or(d, ik, "EndEffectorOffset");
+    let e = refp(d, ik, ukey!("EndEffector"))?;
+    let extra = cf_or(d, ik, ukey!("EndEffectorOffset"));
     let class = d.class_of(e)?;
     if doc::is_a(&class, "BasePart") || class == "Bone" {
         return Some((e, extra));
@@ -454,7 +479,7 @@ fn effector(d: &Document, ik: Ref) -> Option<(Ref, Xform)> {
         return Some((p1, extra));
     }
     if doc::is_a(&class, "Model") {
-        return Some((refp(d, e, "PrimaryPart")?, extra));
+        return Some((refp(d, e, ukey!("PrimaryPart"))?, extra));
     }
     None
 }
@@ -498,7 +523,7 @@ impl Chain {
     /// The joints / Bones from the ChainRoot's down to the effector's. A
     /// ChainRoot that is the effector itself has one: its own.
     fn find(d: &Document, rigs: &mut Rigs, ik: Ref) -> Option<Chain> {
-        let root = resolve_root(d, refp(d, ik, "ChainRoot")?)?;
+        let root = resolve_root(d, refp(d, ik, ukey!("ChainRoot"))?)?;
         let (end, eff) = effector(d, ik)?;
         let own = {
             let mut cur = d.dom.get_by_ref(ik)?.parent();
@@ -539,7 +564,7 @@ impl Chain {
             }
             let mut c = Chain {
                 base,
-                limits: links.iter().map(|l| Some(rig.limit(l)?.on(l))).collect(),
+                limits: links.iter().map(|l| Some(rig.limit(d, l)?.on(l))).collect(),
                 nodes: offs.clone(),
                 offs,
                 links,
@@ -796,14 +821,14 @@ impl Chain {
 fn place_of(d: &Document, r: Ref) -> Option<Xform> {
     let class = d.class_of(r)?;
     if doc::is_a(&class, "BasePart") {
-        Some(cf_or(d, r, "CFrame"))
+        Some(cf_or(d, r, ukey!("CFrame")))
     } else if doc::is_a(&class, "Attachment") {
         roblox_editor_core::attachment::world(d, r, true)
     } else if crate::rig::is_animated_joint(&class) {
         let (_, p1, _, c1) = roblox_editor_core::body::joint_frames(d, r)?;
-        Some(mul(&cf_or(d, p1, "CFrame"), &c1))
+        Some(mul(&cf_or(d, p1, ukey!("CFrame")), &c1))
     } else if doc::is_a(&class, "Model") {
-        Some(cf_or(d, refp(d, r, "PrimaryPart")?, "CFrame"))
+        Some(cf_or(d, refp(d, r, ukey!("PrimaryPart"))?, ukey!("CFrame")))
     } else {
         None
     }
@@ -848,16 +873,16 @@ pub fn animator_of(d: &Document, ik: Ref) -> Option<Ref> {
 
 /// Solves one control; returns the joints' new Transforms.
 pub fn solve(d: &Document, rigs: &mut Rigs, ik: Ref, st: &mut IkState, dt: f32) -> Option<Vec<(Ref, Xform)>> {
-    if !d.exists(ik) || matches!(d.prop(ik, "Enabled"), Some(Variant::Bool(false))) || animator_of(d, ik).is_none() {
+    if !d.exists(ik) || matches!(d.prop_key(ik, ukey!("Enabled")), Some(Variant::Bool(false))) || animator_of(d, ik).is_none() {
         return None;
     }
-    let target = mul(&place_of(d, refp(d, ik, "Target")?)?, &cf_or(d, ik, "Offset"));
+    let target = mul(&place_of(d, refp(d, ik, ukey!("Target"))?)?, &cf_or(d, ik, ukey!("Offset")));
     let mut chain = Chain::find(d, rigs, ik)?;
     let before: Vec<Xform> = chain.links.iter().map(|l| l.t).collect();
-    let weight = num(d, ik, "Weight", 1.0).clamp(0.0, 1.0);
-    let smooth_time = num(d, ik, "SmoothTime", 0.05).max(0.0);
+    let weight = num(d, ik, ukey!("Weight"), 1.0).clamp(0.0, 1.0);
+    let smooth_time = num(d, ik, ukey!("SmoothTime"), 0.05).max(0.0);
     // Enum.IKControlType: Transform 0, Position 1, Rotation 2, LookAt 3.
-    let kind = match d.prop(ik, "Type") {
+    let kind = match d.prop_key(ik, ukey!("Type")) {
         Some(Variant::Enum(e)) => e.to_u32(),
         _ => 0,
     };
@@ -898,7 +923,7 @@ pub fn solve(d: &Document, rigs: &mut Rigs, ik: Ref, st: &mut IkState, dt: f32) 
         }
     };
     st.smoothed = Some(goal);
-    let pole = refp(d, ik, "Pole").and_then(|p| place_of(d, p)).map(|x| x.pos);
+    let pole = refp(d, ik, ukey!("Pole")).and_then(|p| place_of(d, p)).map(|x| x.pos);
     match kind {
         3 => chain.look(goal.pos),
         1 => chain.reach(mul(&goal, &eff_rel).pos, pole, true),
@@ -966,7 +991,7 @@ pub fn getter(lua: &Lua, d: &Document, ik: Ref, st: Option<&IkState>, name: &str
 pub fn by_priority(d: &Document, iks: &[Ref]) -> Vec<Ref> {
     let mut v: Vec<(i32, Ref)> = iks
         .iter()
-        .map(|r| (num(d, *r, "Priority", 0.0) as i32, *r))
+        .map(|r| (num(d, *r, ukey!("Priority"), 0.0) as i32, *r))
         .collect();
     v.sort_by_key(|(p, _)| *p);
     v.into_iter().map(|(_, r)| r).collect()

@@ -133,6 +133,7 @@ impl Game {
             sensitivity: 0.52,
             volume: roblox_editor_engine::audio::master_volume() as f64,
             inverted: false,
+            shift_lock: false,
             stats: false,
             profiler: false,
         });
@@ -141,7 +142,7 @@ impl Game {
             _ => live,
         };
         asked.settings = Some(settings);
-        let MenuSettings { sensitivity: sens, volume: vol, inverted, stats, profiler } = settings;
+        let MenuSettings { sensitivity: sens, volume: vol, inverted, shift_lock, stats, profiler } = settings;
         let full = self.fullscreen;
         let label_f = font(&ctx, 16.0, Weight::Medium);
         let head_f = font(&ctx, 20.0, Weight::Bold);
@@ -232,6 +233,8 @@ impl Game {
         );
         let r = label(&mut y, "Camera Inverted");
         asked.inverted = self.menu_switch(ui, p, r, w, "inv", inverted, interactive, rects);
+        let r = label(&mut y, "Shift Lock Switch");
+        asked.shift_lock = self.menu_switch(ui, p, r, w, "shift", shift_lock, interactive, rects);
         y
     }
 

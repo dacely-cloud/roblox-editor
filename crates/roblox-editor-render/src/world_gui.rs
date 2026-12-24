@@ -629,9 +629,12 @@ pub fn push_wrap(batches: &mut Vec<GuiBatch>, texture: egui::TextureId, wrap: bo
 mod draw;
 mod mips;
 mod pipeline;
+mod pipes;
 #[cfg(test)]
 mod tests;
 
+pub use pipes::Kinds;
+use pipes::{Pipe, Pipes};
 pub use mips::{font_atlas_key, mip_copy_key};
 use mips::{MIP_SHADER, draw_mips, mip_tex_bytes};
 #[cfg(test)]
@@ -670,7 +673,6 @@ pub struct WorldGuiPass {
     pub sun_params: [f32; 4],
     pub sun_cascades: SunCascades,
     pub gui_lighting: GuiLighting,
-    pipeline: wgpu::RenderPipeline,
     depth_bgl: wgpu::BindGroupLayout,
     depth_sampler: Option<wgpu::Sampler>,
     depth_binding: [Option<DepthBinding>; 2],
@@ -694,23 +696,9 @@ pub struct WorldGuiPass {
     sampler_mip: wgpu::Sampler,
     sampler_mip_wrap: wgpu::Sampler,
     frame: u64,
-    /// Effects (`effects`): their pipeline into the square-root buffer,
-    /// the fill / square-back passes, and the buffer sized to the view.
-    fx_pipeline: wgpu::RenderPipeline,
-    /// Effects (FxFrame): beams / trails, particles, legacy sparkles, and
-    /// legacy curve particles (additive, premultiplied crazy, lit modulate).
-    strip_pipeline: wgpu::RenderPipeline,
-    particle_pipeline: wgpu::RenderPipeline,
-    sparkles_pipeline: wgpu::RenderPipeline,
-    layered_pipeline: wgpu::RenderPipeline,
-    curve_add_pipeline: wgpu::RenderPipeline,
-    curve_crazy_pipeline: wgpu::RenderPipeline,
-    curve_modulate_pipeline: wgpu::RenderPipeline,
-    /// SurfaceGuis kept on the GPU (`SurfaceRun`): their pipelines into the
-    /// shown view (`draw`) and the R10G10B10A2 scene buffer (`effects`); the
-    /// kept meshes; and the frame's placements (a storage binding: never
-    /// empty).
-    surface_pipelines: [wgpu::RenderPipeline; 2],
+    pipes: Pipes,
+    /// SurfaceGuis kept on the GPU (`SurfaceRun`): the kept meshes, and the
+    /// frame's placements (a storage binding: never empty).
     surface: SurfaceStore,
     places: wgpu::Buffer,
     /// The frame's local lights (render.rs lights_buf) and how many.

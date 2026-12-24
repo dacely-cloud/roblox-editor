@@ -91,24 +91,54 @@ function touchPrimary(nav, coarse) {
 }
 
 // Reports the mouse's movement to `turn` while the pointer is locked, and calls
-// `changed` when the lock starts or ends.
+// `changed` when the lock starts or ends. The browser grants a lock some time
+// after it is asked, so one that comes when nobody wants it any more ends at once.
+// Whatever the engine is busy with, nobody is left without a pointer: the lock
+// that the right button holds ends here as the button comes up or a press is
+// lost, and every lock ends while the window is not in front.
 function installPointerLock(canvas, turn, changed, signal) {
-  let wanted = false;
+  let asked = false;
+  let byButton = false;
+  let buttonDown = false;
+  let away = false;
+  const wanted = () => asked && !away && (!byButton || buttonDown);
+  const settle = () => { if (!wanted() && document.pointerLockElement === canvas) document.exitPointerLock(); };
+  for (const type of ['pointerdown', 'pointermove', 'pointerup', 'pointercancel']) {
+    document.addEventListener(type, event => {
+      buttonDown = type !== 'pointercancel' && (event.buttons & 2) !== 0;
+      // (a press is proof that the window is in front)
+      if (type === 'pointerdown') away = false;
+      settle();
+    }, {capture: true, signal});
+  }
+  window.addEventListener('blur', () => {
+    away = true;
+    buttonDown = false;
+    settle();
+  }, {signal});
+  window.addEventListener('focus', () => {
+    away = false;
+    void requestLock();
+  }, {signal});
   async function requestLock() {
-    if (!wanted || document.pointerLockElement === canvas) return;
+    if (!wanted() || document.pointerLockElement === canvas) return;
     try {
       await canvas.requestPointerLock();
     } catch {
       // User activation may be required. Retry only on the next canvas click.
     }
   }
-  window.__rswSetPointerLock = (on) => {
-    wanted = on;
-    if (on) void requestLock();
-    else if (document.pointerLockElement === canvas) document.exitPointerLock();
+  window.__rswSetPointerLock = (on, held) => {
+    asked = on;
+    byButton = held;
+    settle();
+    void requestLock();
   };
   canvas.addEventListener('pointerdown', requestLock);
-  document.addEventListener('pointerlockchange', changed, {signal});
+  document.addEventListener('pointerlockchange', () => {
+    settle();
+    changed();
+  }, {signal});
   document.addEventListener('mousemove', (event) => {
     if (document.pointerLockElement === canvas) turn(event.movementX, event.movementY);
   }, {capture: true, signal});
@@ -250,9 +280,14 @@ async function compilePlayer(source) {
   return WebAssembly.compile(await response.arrayBuffer());
 }
 
-// The script of the worker that runs the player (worker.js).
+// Names a worker's script. An opaque frame starts its workers from data: URLs that
+// hold the whole script, and every stack frame repeats the script's address: a
+// Performance recording wrote 3.7 MB for one setTimeout and held the worker for it.
+const named = name => `\n//# sourceURL=${name}.js`;
+
+// The script of the worker that runs the scripts (worker.js).
 function simulationWorkerScript(glue) {
-  return [glue, relayedAudio, gamepadStates, simulationWorker, 'simulationWorker(self);'].join('\n');
+  return [glue, relayedAudio, gamepadStates, simulationWorker, 'simulationWorker(self);'].join('\n') + named('preview-simulation');
 }
 
 // The script of a crew's workers, from the glue of the build that shares memory.
@@ -262,14 +297,15 @@ function crewWorkerScript(glue) {
 
 function playerWorkerScript(glue) {
   const simulation = simulationWorkerScript(glue);
-  return [glue, relayedAudio, gamepadStates, softwareAdapter, sharedSimulation, hardwareAdapter, compilePlayer, decodeWorkers, simulationBridge, installDepthFilters, playerWorker,
-    `playerWorker(${JSON.stringify(simulation)});`].join('\n');
+  return [glue, relayedAudio, gamepadStates, softwareAdapter, sharedSimulation, hardwareAdapter, compilePlayer, decodeWorkers, simulationBridge, installDepthFilters, pipelinesAhead, playerWorker,
+    `playerWorker(${JSON.stringify(simulation)});`].join('\n') + named('preview-player');
 }
 
 // Runs the player in this page, where loading a place holds it and any page that
 // shares its thread. Only for browsers that cannot draw from a worker.
 async function framePlayer(canvas, {bindings, wasm, simulation, decoder, decoders, desktop, touch, audio, crew, webgl, on}) {
   installDepthFilters();
+  pipelinesAhead();
   const {default: init, Preview, SimulationWorker} = await bindings();
   const module = await compilePlayer(wasm);
   await init({module_or_path: module});
@@ -738,7 +774,7 @@ async function boot(origin, isolated) {
       }
     });
     status.textContent = 'Waiting for a place or model…';
-    if (!failed) post({channel, type: 'ready', renderer: desktop ? player.renderer : undefined, frames: true, assetUpdates: true, assetReplies: true, output: true, mute: true, quality: true, control: true, packageBytes: PACKAGE_BYTES});
+    if (!failed) post({channel, type: 'ready', renderer: desktop ? player.renderer : undefined, frames: true, assetUpdates: true, assetReplies: true, output: true, mute: true, quality: true, control: true, guarded: true, packageBytes: PACKAGE_BYTES});
   } catch {
     fail(graphicsBlocked()
       ? 'Your browser still pauses 3D graphics after the GPU crashed. Wait two minutes, then retry.'

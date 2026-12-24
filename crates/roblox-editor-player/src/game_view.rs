@@ -238,14 +238,15 @@ pub struct LookGrab {
     /// Where the cursor was when the drag began; it is put back on release.
     pub start: Pos2,
     pub confined: bool,
-    frames: u32,
+    pub(crate) frames: u32,
     /// Consecutive frames the pointer still moved while supposedly locked.
-    moving: u32,
+    pub(crate) moving: u32,
 }
 
+/// The lock the page was last asked for: none, one that lasts, or one held by
+/// the right button.
 #[cfg(target_arch = "wasm32")]
-static WEB_POINTER_LOCK_WANT: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+static WEB_POINTER_LOCK_WANT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 /// Which viewport owns HTML5 Pointer Lock on web: `0` for the main viewport
 /// (or unlocked), or `win.client_id` for a `PlayClient` tab/window. Prevents
 /// an unfocused client tab from cancelling the focused client's active lock.
@@ -254,20 +255,20 @@ static WEB_POINTER_LOCK_OWNER: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
 #[cfg(target_arch = "wasm32")]
-fn web_set_pointer_lock(owner: u64, on: bool) {
+fn web_set_pointer_lock(owner: u64, on: bool, held: bool) {
     use std::sync::atomic::Ordering::Relaxed;
     if on {
         WEB_POINTER_LOCK_OWNER.store(owner, Relaxed);
-        let prev = WEB_POINTER_LOCK_WANT.swap(true, Relaxed);
-        if !prev {
-            roblox_editor_core::studio_vfs::set_pointer_lock(true);
+        let want = 1 + u8::from(held);
+        if WEB_POINTER_LOCK_WANT.swap(want, Relaxed) != want {
+            roblox_editor_core::studio_vfs::set_pointer_lock(true, held);
         }
     } else {
         let cur = WEB_POINTER_LOCK_OWNER.load(Relaxed);
         if cur == owner || cur == 0 {
             WEB_POINTER_LOCK_OWNER.store(0, Relaxed);
-            if WEB_POINTER_LOCK_WANT.swap(false, Relaxed) {
-                roblox_editor_core::studio_vfs::set_pointer_lock(false);
+            if WEB_POINTER_LOCK_WANT.swap(0, Relaxed) != 0 {
+                roblox_editor_core::studio_vfs::set_pointer_lock(false, false);
             }
         }
     }
@@ -277,8 +278,8 @@ fn web_set_pointer_lock(owner: u64, on: bool) {
 pub(crate) fn web_release_any_pointer_lock() {
     use std::sync::atomic::Ordering::Relaxed;
     WEB_POINTER_LOCK_OWNER.store(0, Relaxed);
-    WEB_POINTER_LOCK_WANT.store(false, Relaxed);
-    roblox_editor_core::studio_vfs::set_pointer_lock(false);
+    WEB_POINTER_LOCK_WANT.store(0, Relaxed);
+    roblox_editor_core::studio_vfs::set_pointer_lock(false, false);
     roblox_editor_core::studio_vfs::set_cursor_visible(true);
 }
 
@@ -363,11 +364,13 @@ impl Game {
             let _ = ctx;
             match cmd {
                 egui::ViewportCommand::CursorGrab(egui::viewport::CursorGrab::None) => {
-                    web_set_pointer_lock(0, false);
+                    web_set_pointer_lock(0, false, false);
                 }
+                // (`update_game_mouse` asks for the game's own, and says for how long)
+                egui::ViewportCommand::CursorGrab(_) if label == "game-grab" => {}
                 egui::ViewportCommand::CursorGrab(_) => {
                     let want = roblox_editor_core::roblox_editor_settings::pointer_lock();
-                    web_set_pointer_lock(0, want);
+                    web_set_pointer_lock(0, want, false);
                 }
                 egui::ViewportCommand::CursorVisible(vis) => {
                     roblox_editor_engine::mouse_lock::set_cursor_visible(vis);
@@ -524,6 +527,23 @@ impl Game {
                     || roblox_editor_engine::gui::share().core_menu_open))
     }
 
+    /// Whether the right button holds the camera's lock (LockCurrentPosition).
+    /// It does from the press that began the lock until the scripts have heard
+    /// that the button came up: what they ask for in between is only late. A
+    /// lock that they still want after that lasts, as one that was there before.
+    pub(crate) fn look_held_by_button(&mut self, behavior: u32, down: bool) -> bool {
+        // (scripts of the view's own thread run before the view of each frame)
+        let (sent, heard) = self.inputs.unwrap_or((self.frame_no, self.frame_no));
+        self.look_button = match self.look_button {
+            _ if behavior != 2 => None,
+            None => (down && self.game_grab.is_none()).then_some(u64::MAX),
+            Some(_) if down => Some(u64::MAX),
+            Some(u64::MAX) => Some(sent + 1),
+            Some(told) => (heard < told).then_some(told),
+        };
+        self.look_button.is_some()
+    }
+
     pub fn update_game_mouse(
         &mut self,
         ctx: &egui::Context,
@@ -622,6 +642,9 @@ impl Game {
         }
         let begin = if behavior == 1 { inside } else { resp.hovered() };
         let want = focused && behavior != 0 && (begin || self.game_grab.is_some());
+        let by_button = self.look_held_by_button(behavior, rmb_down);
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = by_button;
         if want && self.game_grab.is_none() {
             let start = ctx
                 .input(|i| i.pointer.latest_pos())
@@ -654,7 +677,7 @@ impl Game {
         #[cfg(target_arch = "wasm32")]
         {
             let want_lock = grabbed && roblox_editor_core::roblox_editor_settings::pointer_lock();
-            web_set_pointer_lock(0, want_lock);
+            web_set_pointer_lock(0, want_lock, by_button);
         }
         let mut fallback = false;
         if let Some(g) = self.game_grab.as_mut() {
@@ -3345,6 +3368,9 @@ impl Game {
     }
 
     pub fn quality_profile(&self) -> Option<roblox_editor_render::quality::Profile> {
+        if self.held_quality.is_some() {
+            return self.held_quality;
+        }
         // A level the run or the preview host chose (`--quality`,
         // graphics_quality.rs) wins over the player's own setting.
         let chosen = roblox_editor_core::graphics_quality::get().map(roblox_editor_render::quality::Profile::at);
@@ -3572,7 +3598,7 @@ impl Game {
         // update, but no color target until its warm-up window. A video needs
         // none between two of its frames.
         let only_waits = (self.only_waits || self.film.is_some_and(|pass| !pass.draw)) && probe.as_ref().is_none_or(|p| p.tasks.is_empty() && !p.swap);
-        if !rasterize || self.between_frames || only_waits {
+        if !rasterize || self.between_frames || only_waits || self.viewport_waits {
             roblox_editor_engine::gui::share().blur_detail = quality.map(|p| p.detail() as u8);
             if let Some(r) = self.renderer.as_mut() {
                 r.pass_frame();
@@ -3790,7 +3816,8 @@ impl Game {
                 // image's own size (MouseLockedCursor for shift lock, its
                 // arrow when the game set none); the system cursor is hidden
                 // then (update_game_mouse). Other grabs (a right-drag look)
-                // show nothing.
+                // keep the system's, or where a lock hides that, one drawn at
+                // the spot.
                 let menu = show_core_gui
                     && (play.as_ref().is_some_and(|s| s.game.menu_open)
                         || roblox_editor_engine::gui::share().core_menu_open);
@@ -3805,13 +3832,15 @@ impl Game {
                     let mouse = ctx
                         .input(|i| i.pointer.latest_pos())
                         .filter(|p| rect.contains(*p) && game_grab.is_none() && !hide_touch_cursor);
+                    let held = game_grab.as_ref().filter(|_| !hide_touch_cursor)
+                        .and_then(|g| roblox_editor_engine::mouse_lock::hidden_at(g.start));
                     roblox_editor_engine::mouse_lock::drawn_cursor(
-                        s.mouse_icon, s.cursor_image.as_ref(), locked_center, rect, mouse,
+                        s.mouse_icon, s.cursor_image.as_ref(), locked_center, rect, mouse, held,
                     )
                 });
                 if let Some((id, at)) = cursor {
                     if gui.draw_cursor(&ctx, &painter, assets, doc_dir.as_deref(), &id, at)
-                        && !locked_center
+                        && !locked_center && game_grab.is_none()
                     {
                         ctx.set_cursor_icon(egui::CursorIcon::None);
                     }
@@ -4003,9 +4032,6 @@ impl Game {
                 r.draw_forcefields(
                     rs,
                     &ff,
-                    self.cam.pos,
-                    self.cam.right(),
-                    self.cam.up(),
                     mech::NEAR,
                     self.forcefield_clock,
                 );
@@ -5843,6 +5869,11 @@ impl DrawCache {
         }
     }
 
+    /// Whether the part's draws were made with its mesh.
+    pub(crate) fn has_mesh(&self, r: Ref) -> bool {
+        self.flags.get(&r).is_some_and(|flags| flags[0] > 0)
+    }
+
     fn set(&mut self, r: Ref, xf: Xform, flags: [u32; 4], waiting: bool) {
         if let Some(old) = self.flags.insert(r, flags) {
             for i in 0..4 {
@@ -6303,7 +6334,7 @@ impl Game {
                     #[cfg(target_arch = "wasm32")]
                     {
                         let _ = g;
-                        web_set_pointer_lock(win.client_id, false);
+                        web_set_pointer_lock(win.client_id, false, false);
                     }
                 }
                 if std::mem::take(&mut win.cursor_hidden) {
@@ -6350,7 +6381,7 @@ impl Game {
                         #[cfg(target_arch = "wasm32")]
                         {
                             let _ = g;
-                            web_set_pointer_lock(win.client_id, false);
+                            web_set_pointer_lock(win.client_id, false, false);
                         }
                     }
                 }
@@ -6358,7 +6389,7 @@ impl Game {
                 #[cfg(target_arch = "wasm32")]
                 {
                     let want_lock = grabbed && roblox_editor_core::roblox_editor_settings::pointer_lock();
-                    web_set_pointer_lock(win.client_id, want_lock);
+                    web_set_pointer_lock(win.client_id, want_lock, false);
                 }
                 let mut fallback = false;
                 if let Some(g) = win.game_grab.as_mut() {
@@ -6704,15 +6735,17 @@ impl Game {
                     let mouse = ctx
                         .input(|i| i.pointer.latest_pos())
                         .filter(|p| rect.contains(*p) && win.game_grab.is_none());
+                    let held = win.game_grab.as_ref()
+                        .and_then(|g| roblox_editor_engine::mouse_lock::hidden_at(g.start));
                     let cursor = roblox_editor_engine::mouse_lock::drawn_cursor(
-                        win.mouse_icon, win.cursor_image.as_ref(), lock_center_held, rect, mouse,
+                        win.mouse_icon, win.cursor_image.as_ref(), lock_center_held, rect, mouse, held,
                     );
                     if let Some(c) = win.cursor_image.as_ref().and_then(|c| c.pad) {
                         c.draw(&painter, rect.min + Vec2::from(c.at));
                     }
                     if let Some((id, at)) = cursor {
                         if win.gui.draw_cursor(&ctx, &painter, assets, doc_dir.as_deref(), &id, at)
-                            && !lock_center_held
+                            && !lock_center_held && win.game_grab.is_none()
                         {
                             ctx.set_cursor_icon(egui::CursorIcon::None);
                         }
@@ -6750,7 +6783,7 @@ impl Game {
             if swapped_fx {
                 self.swap_client_window_scene(idx);
             }
-            let Game { renderer, render_state, play, cam, forcefield_clock, .. } = self;
+            let Game { renderer, render_state, play, forcefield_clock, .. } = self;
             if let (Some(r), Some(rs)) = (renderer.as_mut(), render_state.as_ref()) {
                 let empty_batches = Vec::new();
                 let world_batches = match play.as_mut().and_then(|s| s.client_windows.get_mut(idx)) {
@@ -6762,9 +6795,6 @@ impl Game {
                     r.draw_forcefields(
                         rs,
                         &ff,
-                        cam.pos,
-                        cam.right(),
-                        cam.up(),
                         mech::NEAR,
                         *forcefield_clock,
                     );
@@ -6805,15 +6835,11 @@ impl Game {
             let over_gui = gui_took || win.gui.pointer_over_sink();
             if focused {
                 win.pending_input.pointer = pointer;
-                if let Some(p) = pointer.filter(|_| !over_gui) {
-                    for (btn, id) in [(PointerButton::Primary, 1u8), (PointerButton::Secondary, 2u8)] {
-                        if resp.clicked_by(btn) {
-                            win.pending_input.ray_clicks.push((p, id));
-                        }
-                    }
-                }
                 ctx.input(|i| {
                     for e in &i.events {
+                        if !lock_center_held {
+                            win.world_mouse.moved(e);
+                        }
                         if let egui::Event::PointerButton { pos, button, pressed, .. } = e {
                             let b = match button {
                                 PointerButton::Primary => 1u8,
@@ -6826,7 +6852,11 @@ impl Game {
                             if resp.hovered() || grabbed_here || (!*pressed && was_held) {
                                 win.pending_uis_mouse.push((b, *pressed, over_gui || !in_view));
                             }
-                            if win.world_mouse.event(b, *pressed, in_view && !over_gui && i.focused) {
+                            let accepts = in_view && !over_gui && i.focused;
+                            if win.world_mouse.click(b, *pressed, accepts, *pos) {
+                                win.pending_input.ray_clicks.extend(pointer.map(|p| (p, b)));
+                            }
+                            if win.world_mouse.event(b, *pressed, accepts) {
                                 win.pending_input.buttons.push((b, *pressed));
                             }
                         }

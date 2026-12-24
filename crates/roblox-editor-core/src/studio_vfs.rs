@@ -564,6 +564,9 @@ pub fn list_dir(rel: &str) -> Vec<(String, bool)> {
 
 /// Resolves an `rbxasset://` or `rbxlocaltheme://` URI against the loaded bundle.
 pub fn read_uri(id: &str) -> Option<Arc<Vec<u8>>> {
+    if crate::embedded_assets::address::is_ours(id) {
+        return cached_rbx_asset(crate::embedded_assets::address::installed(id)?);
+    }
     bundled_uri(id).or_else(|| {
         if crate::offline::enabled() {
             crate::character_audio::offline_sound(id.trim())
@@ -808,14 +811,16 @@ pub async fn fetch_url_bytes(url: &str) -> Result<Vec<u8>, String> {
     Ok(arr.to_vec())
 }
 
-/// Requests or exits HTML5 Pointer Lock on `#roblox_editor_canvas`.
+/// Requests or exits HTML5 Pointer Lock on `#roblox_editor_canvas`. One that is
+/// `held` is wanted only while the right button is down: the browser may grant
+/// it after the button came up, and the page knows that first.
 #[cfg(target_arch = "wasm32")]
-pub fn set_pointer_lock(on: bool) {
+pub fn set_pointer_lock(on: bool, held: bool) {
     use wasm_bindgen::JsCast as _;
     let Some(win) = web_sys::window() else { return };
     if let Ok(fn_val) = js_sys::Reflect::get(&win, &"__rswSetPointerLock".into()) {
         if let Ok(func) = fn_val.dyn_into::<js_sys::Function>() {
-            let _ = func.call1(&wasm_bindgen::JsValue::NULL, &wasm_bindgen::JsValue::from_bool(on));
+            let _ = func.call2(&wasm_bindgen::JsValue::NULL, &wasm_bindgen::JsValue::from_bool(on), &wasm_bindgen::JsValue::from_bool(held));
         }
     }
 }

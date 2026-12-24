@@ -373,7 +373,7 @@ impl Renderer {
                 label: Some("viewport frame blit"),
                 source: wgpu::ShaderSource::Wgsl(BLIT.into()),
             });
-            let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            let pipeline = crate::ahead::make(|| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("viewport frame blit"),
                 layout: Some(&pl),
                 vertex: wgpu::VertexState { module: &module, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
@@ -392,7 +392,7 @@ impl Renderer {
                 multisample: Default::default(),
                 multiview_mask: None,
                 cache: crate::pipeline_cache::current(),
-            });
+            }));
             self.vf.blit = Some(Blit { pipeline, layout });
         }
         let mut encoder: Option<wgpu::CommandEncoder> = None;

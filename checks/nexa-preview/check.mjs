@@ -10,6 +10,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {setTimeout as pause} from 'node:timers/promises';
 import {keepFrames, readFrame} from './webgpu-canvas.mjs';
+import {traceStart} from './start-trace.mjs';
 
 const base = new URL('../../dist/preview/', import.meta.url);
 const assets = new Map([
@@ -46,6 +47,9 @@ assert.ok(layouts.every(layout => ['together', 'apart'].includes(layout)), 'PREV
 // "frame" takes away worker canvases, so the player has to run in its page.
 const inFrame = process.env.PREVIEW_THREAD === 'frame';
 const kind = process.env.PREVIEW_ASSETS;
+// This place is drawn twice, the second time by a browser that links WebGL2 programs slowly.
+const links = String(fixture).endsWith('links.rbxlx') ? await import('./links.mjs') : undefined;
+let slow = false;
 const playback = ['sound', 'animation'].includes(kind);
 const discover = kind === 'discover' || kind === 'crowded' || playback;
 const hearing = kind === 'hearing';
@@ -61,7 +65,8 @@ const place = standalone ? (await import('./playback-snapshot.mjs')).clip : disc
 if (snapshot) assert.equal(place.subarray(0, 8).toString(), 'NEXAPAK1', 'Supply the prepared asset snapshot');
 assert.ok(place.length < 64 * 1024, 'Use the test place or its binary conversion');
 const fingers = String(fixture).endsWith('fingers.rbxlx');
-const mobile = fingers || String(fixture).endsWith('mobile.rbxlx');
+const windows = String(fixture).endsWith('windows.rbxlx');
+const mobile = fingers || String(fixture).endsWith('mobile.rbxlx') || windows && process.env.PREVIEW_TOUCH === '1';
 // The record the website plays with: Roblox's own scripts and character (docs/NEXA-PREVIEW.md).
 const record = mobile && process.env.STUDIO_PLAY_RECORD ? await readFile(process.env.STUDIO_PLAY_RECORD) : undefined;
 if (record) assert.equal(record.subarray(0, 8).toString(), 'NEXAAVT1', 'STUDIO_PLAY_RECORD is no play record');
@@ -77,7 +82,7 @@ async function listen(handler) {
 const watchWorkers = {autoAttach: true, waitForDebuggerOnStart: true, flatten: true};
 
 // Chromium's test pipe carries NUL-delimited JSON and needs no listening port.
-function browserSession(browser, onRequest, onWorker, onContext) {
+function browserSession(browser, onEvent, onWorker, onContext) {
   const pending = new Map();
   let id = 0;
   let input = '';
@@ -93,7 +98,7 @@ function browserSession(browser, onRequest, onWorker, onContext) {
     while ((end = input.indexOf('\0')) !== -1) {
       const message = JSON.parse(input.slice(0, end));
       input = input.slice(end + 1);
-      if (message.method === 'Network.requestWillBeSent') onRequest(message.params.request.url);
+      if (message.method) onEvent(message);
       if (message.method === 'Runtime.executionContextCreated') onContext(message.params.context);
       if (message.method === 'Target.attachedToTarget' && message.params.targetInfo.type === 'worker') onWorker(message.params);
       const callback = pending.get(message.id);
@@ -113,8 +118,12 @@ async function verify(browser, host, origin, layout, size) {
   const requests = [];
   const workers = [];
   const contexts = [];
-  const send = browserSession(browser, url => {
+  const events = [];
+  const send = browserSession(browser, event => {
+    events.push(event);
+    if (event.method !== 'Network.requestWillBeSent') return;
     // The player's workers start from blobs it wrote itself, not from the network.
+    const {url} = event.params.request;
     if (!url.startsWith('blob:' + origin + '/')) requests.push(url.slice(0, 180));
   }, worker => {
     workers.push(worker);
@@ -122,6 +131,7 @@ async function verify(browser, host, origin, layout, size) {
     // The game's own requests come from here. It waits until they are being watched.
     within('Network.enable');
     within('Target.setAutoAttach', watchWorkers);
+    if (slow) within('Runtime.evaluate', {expression: links.slowLinks});
     // Nothing outside the player can reach its canvas, so note it for the GPU loss check.
     if (loseContext) within('Runtime.evaluate', {expression: `{
       const getContext = OffscreenCanvas.prototype.getContext;
@@ -143,6 +153,10 @@ async function verify(browser, host, origin, layout, size) {
   await call('Network.enable');
   await call('Runtime.enable');
   await call('Target.setAutoAttach', watchWorkers);
+  if (slow && inFrame) {
+    await call('Page.enable');
+    await call('Page.addScriptToEvaluateOnNewDocument', {source: links.slowLinks});
+  }
   if (inFrame) {
     await call('Page.enable');
     await call('Page.addScriptToEvaluateOnNewDocument', {
@@ -167,6 +181,8 @@ async function verify(browser, host, origin, layout, size) {
         return type === 'ready' ? message.renderer : message.message;
       }
     }
+    // A start that never answers leaves nothing else behind to tell why.
+    if (type === 'ready') await traceStart(send, events, sessionId, evaluate);
     throw new Error('Timed out waiting for ' + type);
   }
   async function command(type, reply) {
@@ -227,10 +243,14 @@ async function verify(browser, host, origin, layout, size) {
     let png = await screenshot();
     // On slow adapters Play can begin well before character replication.
     // Wait for the fixture's spawn signal before sending camera input. (The
-    // features place waits for its own answers first, each with a limit.)
+    // features place waits for its own answers first, each with a limit, and a
+    // machine that draws two pictures a second needs minutes for them: the place
+    // itself says when something is wrong.)
     if (!kind) {
-      const deadline = Date.now() + 90000;
-      while (!await hasPart(png) && Date.now() < deadline) png = await screenshot(350);
+      const deadline = Date.now() + 600000;
+      const failed = () => evaluate("window.output.filter(([level]) => level === 'error').map(([, text]) => text).join('\\n')");
+      while (!await hasPart(png) && !await failed() && Date.now() < deadline) png = await screenshot(350);
+      assert.equal(await failed(), '', 'The place must run without an error');
     }
     // The first GUI draw can precede the GPU upload of its image.
     if (snapshot || discover) {
@@ -247,6 +267,8 @@ async function verify(browser, host, origin, layout, size) {
     return;
   }
   const renderer = await expect('ready');
+  // A long game would pile its events up; only the start is ever traced.
+  events.length = 0;
   let player = workers.find(({targetInfo}) => targetInfo.title === 'preview-player');
   assert.equal(!player, inFrame, 'The player runs on the wrong thread');
   console.log('Player thread:', player ? 'worker' : 'page');
@@ -332,6 +354,18 @@ async function verify(browser, host, origin, layout, size) {
     return;
   }
   await command('load', 'loaded');
+  if (links) {
+    const compare = (one, two) => evaluate(`(async () => {
+      const [a, b] = await Promise.all(['${one}', '${two}'].map(async png => {
+        const image = await createImageBitmap(new Blob([Uint8Array.from(atob(png), c => c.charCodeAt(0))], {type: 'image/png'}));
+        const context = new OffscreenCanvas(image.width, image.height).getContext('2d');
+        context.drawImage(image, 0, 0);
+        return new Uint32Array(context.getImageData(0, 0, image.width, image.height).data.buffer);
+      }));
+      return a.reduce((count, pixel, i) => count + (pixel !== b[i]), 0);
+    })()`);
+    return links.checkLinks({expect, evaluate, beside: beside(player), screenshot, compare});
+  }
   // Read the actual render target, including the single-sample GL fallback.
   // (The place is loaded before its first frame is drawn: a frame that would
   // only wait for pictures is not drawn at all.)
@@ -452,6 +486,10 @@ async function verify(browser, host, origin, layout, size) {
   if (fingers) {
     const {checkFingers} = await import('./fingers.mjs');
     return checkFingers({call, evaluate, command, contexts, origin, size});
+  }
+  if (windows) {
+    const {checkWindows} = await import('./windows.mjs');
+    return checkWindows(call, evaluate, command, origin, mobile);
   }
   if (mobile) {
     const {checkMobile} = await import('./mobile.mjs');
@@ -584,11 +622,13 @@ async function verify(browser, host, origin, layout, size) {
           controls = await renderedControls(800);
         }
       }
-      if (occlusion) {
-        assert.deepEqual(controls, {left: true, right: true, pillar: visible, overlay: !visible});
-        continue;
+      const expected = occlusion ? {left: true, right: true, pillar: visible, overlay: !visible}
+        : {label: true, chat: visible, health: visible, tool: visible};
+      // A software renderer can show the key's effect many seconds later.
+      for (const deadline = Date.now() + 45000; !isDeepStrictEqual(controls, expected) && Date.now() < deadline;) {
+        controls = await renderedControls(300);
       }
-      assert.deepEqual(controls, {label: true, chat: visible, health: visible, tool: visible});
+      assert.deepEqual(controls, expected);
     }
     if (!occlusion) {
       // Ctrl+Shift+F7 (Performance Stats) draws the FPS pill in the top bar,
@@ -686,6 +726,7 @@ async function checkLayout(layout, size) {
   const profile = await mkdtemp(join(tmpdir(), 'nexa-preview-'));
   let browser;
   let watchdog;
+  let pulse;
   try {
     const player = layout === 'apart' ? scriptApart : script;
     const origin = await listen((request, response) => {
@@ -761,10 +802,18 @@ async function checkLayout(layout, size) {
       ...(hardware ? ['--use-gl=angle', '--use-angle=vulkan'] : ['--enable-unsafe-swiftshader', '--use-angle=swiftshader']),
       '--remote-debugging-pipe', '--user-data-dir=' + profile, 'about:blank'
     ], {env, stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe']});
-    watchdog = setTimeout(() => browser.kill(), 400_000);
+    // However long a slow machine takes over a check, its browser answers. Every wait in a
+    // check has its own limit; this one is for a browser that fell silent.
+    watchdog = setTimeout(() => {
+      console.error('The browser said nothing for two minutes.');
+      browser.kill();
+    }, 120_000);
+    browser.stdio[4].on('data', () => watchdog.refresh());
+    pulse = setInterval(() => browser.stdio[3].write(JSON.stringify({id: 0, method: 'Browser.getVersion'}) + '\0'), 20_000);
     await verify(browser, host, origin, layout, size);
   } finally {
     clearTimeout(watchdog);
+    clearInterval(pulse);
     for (const server of servers.splice(0)) server.close();
     if (browser?.kill()) await once(browser, 'close');
     await rm(profile, {recursive: true, force: true, maxRetries: 5});
@@ -774,4 +823,9 @@ async function checkLayout(layout, size) {
 for (const layout of layouts) {
   console.log(layout === 'apart' ? 'Scripts in a worker of their own:' : 'Scripts and drawing together:');
   for (const size of sizes) await checkLayout(layout, size);
+  if (links) {
+    slow = true;
+    await checkLayout(layout, sizes[0]);
+    slow = false;
+  }
 }
