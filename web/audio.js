@@ -416,7 +416,6 @@
     return parent;
   };
 
-  const sounding = () => voices.size + (graphOpen ? 1 : 0);
   const ensureCtx = () => {
     if (!AudioCtx || closed) return null;
     if (!ctx) {
@@ -424,7 +423,6 @@
         try { ctx = new AudioCtx({sampleRate: RATE}); } catch { ctx = new AudioCtx(); }
         masterGain = ctx.createGain();
         masterGain.connect(ctx.destination);
-        ctx.onstatechange = () => window.__rswAudioState?.(ctx.state, sounding());
         updateMaster();
       } catch {
         return null;
@@ -436,14 +434,16 @@
     return ctx;
   };
 
+  // Browsers hold sound back until the person does something. A mouse button or a key
+  // counts when it goes down, a finger only when it lifts. An iPhone also interrupts
+  // the sound, for a call for example.
+  const GESTURES = ["pointerdown", "pointerup", "touchend", "keydown"];
   const unlockOnGesture = () => {
-    if (ctx && ctx.state === "suspended") {
+    if (ctx && ctx.state !== "running" && ctx.state !== "closed") {
       ctx.resume().catch(() => {});
     }
   };
-  window.addEventListener("pointerdown", unlockOnGesture, { capture: true, passive: true });
-  window.addEventListener("keydown", unlockOnGesture, { capture: true, passive: true });
-  window.addEventListener("touchstart", unlockOnGesture, { capture: true, passive: true });
+  for (const gesture of GESTURES) window.addEventListener(gesture, unlockOnGesture, { capture: true, passive: true });
 
   const getBuffer = (c, bytesU8, hashStr) => {
     const hit = bufferCache.get(hashStr);
@@ -612,7 +612,6 @@
         dropVoice(v);
         voices.delete(v.key);
         configs.delete(v.key);
-        if (!voices.size) window.__rswAudioState?.(ctx?.state, sounding());
         finishedKeys.push(v.key);
       }
     };
@@ -637,18 +636,14 @@
   };
 
   window.__rswAudio = {
-    resumeContext() { unlockOnGesture(); },
     close() {
       if (closed) return;
       closed = true;
       this.stopAll();
       bufferCache.clear();
       bufferCacheBytes = 0;
-      window.removeEventListener("pointerdown", unlockOnGesture, true);
-      window.removeEventListener("keydown", unlockOnGesture, true);
-      window.removeEventListener("touchstart", unlockOnGesture, true);
+      for (const gesture of GESTURES) window.removeEventListener(gesture, unlockOnGesture, true);
       if (ctx) {
-        ctx.onstatechange = null;
         void ctx.close().catch(() => {});
       }
     },
@@ -763,7 +758,6 @@
         reportedLoops: 0,
       };
       voices.set(keyStr, v);
-      window.__rswAudioState?.(c.state, sounding());
       getBuffer(c, bytesU8, hashStr).then((buf) => {
         const cur = voices.get(keyStr);
         // A replacement after Stop or Restart can reuse both key and generation.
@@ -772,7 +766,6 @@
           dropVoice(cur);
           voices.delete(keyStr);
           configs.delete(keyStr);
-          if (!voices.size) window.__rswAudioState?.(ctx?.state, sounding());
           finishedKeys.push(keyStr);
           return;
         }
@@ -818,7 +811,6 @@
         voices.delete(keyStr);
       }
       configs.delete(keyStr);
-      if (!voices.size) window.__rswAudioState?.(ctx?.state, sounding());
     },
     stopAll() {
       for (const keyStr of Array.from(voices.keys())) {
@@ -835,7 +827,6 @@
       graphOpen = false;
       graphFrames = 0;
       decoded = [];
-      window.__rswAudioState?.(ctx?.state, 0);
       finishedKeys.length = 0;
       loopCounts.clear();
       if (typeof window.__rswIsMobile === "function" && window.__rswIsMobile()) {

@@ -13,7 +13,9 @@ function player() {
   const pending = [];
   const sources = [];
   const gains = [];
+  const contexts = [];
   class Context {
+    constructor() { contexts.push(this); }
     state = 'running';
     currentTime = 0;
     createGain() {
@@ -36,13 +38,19 @@ function player() {
         duration: 0.5, length: 8000, numberOfChannels: 1,
       })));
     }
+    async resume() { this.resumed = (this.resumed ?? 0) + 1; }
     async close() { this.state = 'closed'; }
   }
-  const window = {AudioContext: Context, addEventListener() {}, removeEventListener() {}};
-  runInNewContext(code, {window, setTimeout});
+  const heard = new Map();
+  const window = {
+    AudioContext: Context,
+    addEventListener(type, listener) { heard.set(type, listener); },
+    removeEventListener(type) { heard.delete(type); },
+  };
+  runInNewContext(code, {window, setTimeout, clearTimeout});
   const audio = window.__rswAudio;
   const play = (key, hash) => audio.play(key, bytes, hash, 0.5, 1, true, 0, 0, 0, 0, 0);
-  return {audio, play, pending, sources, gains};
+  return {audio, play, pending, sources, gains, heard, contexts};
 }
 
 test('Restart ignores a late decode, keeps loops and supports mute, seek and stop', async () => {
@@ -68,6 +76,22 @@ test('Restart ignores a late decode, keeps loops and supports mute, seek and sto
   assert.ok(sources[1].stopped);
   assert.equal(audio.playingCount(), 0);
   audio.close();
+});
+
+test('A lifted finger lets held back and interrupted sound go on', () => {
+  const {audio, play, heard, contexts} = player();
+  play('1', 'first');
+  const [context] = contexts;
+  heard.get('touchend')();
+  assert.equal(context.resumed, undefined);
+  for (const state of ['suspended', 'interrupted']) {
+    context.state = state;
+    context.resumed = 0;
+    for (const gesture of ['pointerdown', 'pointerup', 'touchend', 'keydown']) heard.get(gesture)();
+    assert.equal(context.resumed, 4);
+  }
+  audio.close();
+  assert.equal(heard.size, 0);
 });
 
 test('Decode parallelism is bounded and closing the frame discards queued sounds', async () => {

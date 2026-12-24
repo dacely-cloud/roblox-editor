@@ -258,8 +258,8 @@ exhaust available browser memory or stall a frame. Keep a timeout and a way
 to discard the iframe from the host page.
 
 Place scripts can play sounds, animations and effects from local or
-host-provided content. If the browser requires a gesture inside the frame,
-click **Enable sound**. Stop and Restart end the current sounds and closing
+host-provided content. A browser that waits for a gesture inside the frame lets
+the sound start with the first key, click or lifted finger there. Stop and Restart end the current sounds and closing
 the frame releases its audio context. Run `node --test scripts/nexa-audio.test.mjs`
 to check playback and cleanup with a synthetic 512 Hz sound. Uncached remote content, Roblox CoreScript
 packs, Team Create, uploads, account services and publishing are unavailable.
