@@ -718,6 +718,15 @@ mod outfit {
             println!("{name}: {look}");
         }
         println!("trimmed in {:?}", start.elapsed());
+        // A body part whose files aren't at hand is left out of the fitting.
+        for (part, name, mesh) in &parts {
+            let Some(target) = child_of_class(&doc, *part, "WrapTarget") else { continue };
+            let cage = content(&doc, target, &["CageMeshContent", "CageMeshId"]);
+            if [Some(mesh.clone()), cage].iter().flatten().any(|id| roblox_editor_core::assets::content_blocking(id).is_err()) {
+                println!("{name}: not here");
+                doc.dom.destroy(target);
+            }
+        }
         // (AutoSkin: the garment's own weights, then the body's)
         for auto_skin in [0, 2] {
             for (layer, handle) in &layers {
