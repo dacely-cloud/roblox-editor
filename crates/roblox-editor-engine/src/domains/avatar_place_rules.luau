@@ -240,7 +240,8 @@ local function bound(name, v, none)
 	return c
 end
 
-local function apply_to_description(h, spec, r15)
+-- `own`: a player's own character, which waits for no file.
+local function apply_to_description(h, spec, r15, own)
 	local d = h:GetAppliedDescription()
 	local changed = false
 	local function put(k, v)
@@ -319,7 +320,7 @@ local function apply_to_description(h, spec, r15)
 	end
 	if changed then
 		M.busy[h] = true
-		local ok, err = pcall(h.ApplyDescription, h, d)
+		local ok, err = pcall(if own then __rs_avatar_dress else h.ApplyDescription, h, d)
 		M.busy[h] = nil
 		if not ok then
 			error(err, 0)
@@ -722,7 +723,7 @@ local function apply_animation(model, rules, of_place)
 end
 
 ------------------------------------------------------------------ apply
-local function carry_out(h, spec, has)
+local function carry_out(h, spec, has, own)
 	local model = h.Parent
 	local r15 = h.RigType == Enum.HumanoidRigType.R15
 	local root = model and model:FindFirstChild("HumanoidRootPart")
@@ -738,7 +739,7 @@ local function carry_out(h, spec, has)
 	if root then
 		-- (the sizes the rules measure are the body's own)
 		drop_single(h)
-		apply_to_description(h, spec, r15)
+		apply_to_description(h, spec, r15, own)
 	end
 	if r15 and h.Parent == model and root.Parent == model then
 		apply_accessories(h, model, root, spec.AvatarAccessoryRules, spec.AvatarClothingRules)
@@ -788,7 +789,7 @@ end
 function M.spawned(h, given)
 	local spec = given or of_place()
 	if spec then
-		carry_out(h, spec, nil)
+		carry_out(h, spec, nil, true)
 	end
 end
 
