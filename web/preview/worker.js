@@ -626,14 +626,22 @@ function simulationWorker(host) {
   const pads = gamepadStates();
   let simulation, pulse, timer, epoch, visible = true, playing = false;
   const wake = new MessageChannel();
-  wake.port1.onmessage = () => { if (visible && playing) step(); };
+  // One step waits at a time, or every restart of the clock would add another.
+  let waking = false;
+  wake.port1.onmessage = () => {
+    waking = false;
+    if (visible && playing) step();
+  };
   function schedule() {
     clearTimeout(timer);
-    if (!visible || !playing) return;
+    if (!visible || !playing || waking) return;
     // Browsers clamp nested timers. Yield to messages when already due.
     const delay = simulation.delay();
-    if (delay <= 0) wake.port2.postMessage(null);
-    else timer = setTimeout(step, delay);
+    if (delay > 0) timer = setTimeout(step, delay);
+    else {
+      waking = true;
+      wake.port2.postMessage(null);
+    }
   }
   function step() {
     simulation.tick();
@@ -662,8 +670,9 @@ function simulationWorker(host) {
           const bytes = simulation.frame(data.dt);
           postMessage({type: 'pose', epoch, bytes}, [bytes.buffer]);
           simulation.simulate(data.dt);
-          // Service an expired server deadline while this pose is drawing.
-          if (visible) simulation.tick();
+          // An expired server deadline is served while this pose is drawing, but
+          // behind a frame that waits already: the player's input is in it.
+          if (visible && simulation.delay() <= 0) schedule();
         }
         break;
       case 'stop':
