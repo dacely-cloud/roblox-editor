@@ -3,7 +3,7 @@
 use egui::epaint::TextShape;
 use egui::epaint::text::{GlyphOutline, OutlineJoin};
 use egui::text::{Fonts, LayoutJob, TextFormat};
-use egui::{FontId, Shape, Stroke};
+use egui::{FontId, Shape, Stroke, Vec2};
 use roblox_editor_core::time::{Duration, Instant};
 
 use super::*;
@@ -5636,11 +5636,14 @@ impl Walk<'_, '_> {
         } else if tt < 1.0 && num(d, r, "TextStrokeTransparency", 1.0) < 1.0 {
             let stroke_t = num(d, r, "TextStrokeTransparency", 1.0);
             let sc = color(d, r, "TextStrokeColor3", [0.0, 0.0, 0.0]);
-            // Legacy TextStroke renders 4 diagonal 1px passes behind the text
-            // and scales with TextTransparency (hidden when TextTransparency >= 1).
+            // Legacy TextStroke is the text drawn four times behind itself, each
+            // a point off diagonally, and scales with TextTransparency (hidden
+            // when TextTransparency >= 1).
+            let copies = stroke_copies(size, self.ctx.pixels_per_point());
+            let four = (1.0 - stroke_t).clamp(0.0, 1.0) * (1.0 - tt).clamp(0.0, 1.0) * me.alpha;
             let c = rgba(
                 [sc[0] * tint[0], sc[1] * tint[1], sc[2] * tint[2]],
-                (1.0 - stroke_t).clamp(0.0, 1.0) * (1.0 - tt).clamp(0.0, 1.0) * me.alpha,
+                if copies.len() == 4 { four } else { 1.0 - (1.0 - four).powf(4.0 / copies.len() as f32) },
             );
             let skip_transparent = rich
                 && runs
@@ -5657,9 +5660,8 @@ impl Walk<'_, '_> {
             } else {
                 None
             };
-            const OFFSETS: [(f32, f32); 4] = [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)];
-            for (dx, dy) in OFFSETS {
-                let at = pos + egui::vec2(dx, dy);
+            for offset in copies {
+                let at = pos + offset;
                 let ts = match &tinted {
                     Some(g) => TextShape::new(at, g.clone(), c),
                     None => {
@@ -6060,6 +6062,25 @@ pub(super) fn list_lines(sizes: &[egui::Vec2], vertical: bool, wraps: bool, room
     lines
 }
 
+/// Where a TextStroke's copies of the text lie, in points: one point off
+/// diagonally, all four. On a screen with several pixels to a point the four
+/// come apart around small letters, whose strokes (about a tenth of the text's
+/// size) are thinner than the gap: four more close it, and below ten points
+/// they all move no further than such a stroke is wide.
+///
+/// The documentation names the four renderings, not their distance; what a
+/// dense screen shows is our own rule, not measured in Studio.
+fn stroke_copies(text_size: f32, pixels_per_point: f32) -> Vec<Vec2> {
+    let corners = [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)];
+    let stroke = text_size * 0.1;
+    if pixels_per_point <= 1.0 || stroke >= 2.0 {
+        return corners.map(Vec2::from).to_vec();
+    }
+    let reach = stroke.clamp(1.0 / pixels_per_point, 1.0);
+    let sides = [(0.0, -1.0), (-1.0, 0.0), (1.0, 0.0), (0.0, 1.0)];
+    corners.into_iter().chain(sides).map(|at| Vec2::from(at) * reach).collect()
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -6111,6 +6132,32 @@ mod tests {
                 assert!((grow.x - 6.0).abs() <= 1.5 && (grow.y - 6.0).abs() <= 1.5, "{:?} grew {grow:?}", p.chr);
                 let shift = r.uv_rect.offset - p.uv_rect.offset;
                 assert!((shift.x + 3.0).abs() <= 1.0 && (shift.y + 3.0).abs() <= 1.0, "{:?} moved {shift:?}", p.chr);
+            }
+        });
+        output.textures_delta.clear();
+    }
+
+    /// Signs are drawn from the font texture's mips, which would mix a glyph
+    /// with its neighbours: around each stays a border that grows with the text.
+    #[test]
+    fn glyphs_have_room_around_them_in_the_font_texture() {
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |_| {
+            for size in [6.0f32, 14.0, 60.0, 200.0] {
+                let galley = ctx.fonts_mut(|f| f.layout_job(LayoutJob::simple_singleline("Lag 8".into(), FontId::proportional(size), egui::Color32::WHITE)));
+                let image = ctx.fonts(|f| f.image());
+                let room = (size / 20.0).ceil() as u16;
+                for glyph in galley.rows[0].row.glyphs.iter().filter(|g| g.chr != ' ') {
+                    let ([left, top], [right, bottom]) = (glyph.uv_rect.min, glyph.uv_rect.max);
+                    let mut drawn = 0;
+                    for (x, y) in (top..bottom).flat_map(|y| (left..right).map(move |x| (x, y))) {
+                        let inside = (left + room..right - room).contains(&x) && (top + room..bottom - room).contains(&y);
+                        let alpha = image[(usize::from(x), usize::from(y))].a();
+                        assert!(inside || alpha == 0, "{:?} at {size}: {alpha} in its border", glyph.chr);
+                        drawn += u32::from(alpha > 0);
+                    }
+                    assert!(drawn > 0, "{:?} at {size} is empty", glyph.chr);
+                }
             }
         });
         output.textures_delta.clear();
@@ -7883,6 +7930,26 @@ mod layout_tests {
             assert_eq!(offsets, vec![(-1, -1), (1, -1), (-1, 1), (1, 1)]);
         });
         out.textures_delta.clear();
+    }
+
+    /// The outline of small text stays closed on a dense screen, keeps its
+    /// width, and is no darker; a screen with one pixel to a point stays as it was.
+    #[test]
+    fn a_dense_screen_keeps_a_small_outline_closed() {
+        for size in [5.0, 14.0, 100.0] {
+            assert_eq!(stroke_copies(size, 1.0), [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)].map(Vec2::from));
+        }
+        for ratio in [1.5, 2.0, 3.0] {
+            for size in [3.0f32, 5.0, 10.0, 14.0, 19.0, 20.0, 36.0, 100.0] {
+                let copies = stroke_copies(size, ratio);
+                let reach = copies.iter().fold(0.0f32, |far, at| far.max(at.x));
+                assert!(size < 10.0 || reach == 1.0, "{size} at {ratio}: {reach}");
+                assert!(reach * ratio >= 1.0 - 1e-4, "{size} at {ratio}: {reach}");
+                let top: Vec<f32> = copies.iter().filter(|at| at.y == -reach).map(|at| at.x).collect();
+                let gap = 2.0 * reach / (top.len() - 1) as f32;
+                assert!(gap <= (size * 0.1).max(1.0 / ratio) + 1e-4, "{size} at {ratio}: copies {gap} apart");
+            }
+        }
     }
 
     #[test]
