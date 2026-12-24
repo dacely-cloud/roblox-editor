@@ -1893,7 +1893,7 @@ mod tests {
             .collect();
         d.mark_all();
         let mut cj = ClientJoints::default();
-        cj.solve(&mut d, &replicated);
+        cj.solve(&mut d, &replicated, &Alone);
         let (entries, poses) = (cj.read_entries, cj.last_pose);
         assert!(entries > 1024, "{entries}: enough for a sweep");
         for step in 1..200 {
@@ -1904,7 +1904,7 @@ mod tests {
                     d.mark_prop(j, ustr("Transform"));
                 }
             }
-            cj.solve(&mut d, &replicated);
+            cj.solve(&mut d, &replicated, &Alone);
             for (k, (_, limbs, _)) in rigs.iter().enumerate() {
                 let pos = cframe(&d, limbs[step % 12], ukey!("CFrame")).unwrap().pos;
                 assert_eq!(pos, Vec3::new(k as f32 * 50.0 + x, 5.0, 0.0));
@@ -1912,7 +1912,7 @@ mod tests {
         }
         assert_eq!((cj.read_entries, cj.last_pose), (entries, poses), "nothing registered again");
         d.remove(&rigs[1..].iter().map(|r| r.0).collect::<Vec<_>>());
-        cj.solve(&mut d, &replicated);
+        cj.solve(&mut d, &replicated, &Alone);
         assert_eq!(cj.read_entries, entries / 60);
         assert_eq!(cj.read_by.values().map(Vec::len).sum::<usize>(), cj.read_entries);
     }
@@ -1963,7 +1963,7 @@ mod tests {
                     turn(d, j, y);
                 }
             }
-            cj.solve(d, replicated);
+            cj.solve(d, replicated, &Alone);
             y
         };
         for _ in 0..9 {
