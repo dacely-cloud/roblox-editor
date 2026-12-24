@@ -23,7 +23,7 @@ impl ScriptCosts {
     pub fn frame(&mut self, now: f32, work_ms: f32) {
         if !self.started {
             self.started = true;
-            script_profiler::set_live(true);
+            script_profiler::set_totals(true);
         }
         if now < SETTLE_S {
             return;
@@ -43,40 +43,41 @@ impl ScriptCosts {
     /// than its milliseconds.
     pub fn report(&self) -> Option<serde_json::Value> {
         let from = self.from.filter(|_| self.steps > 0 && self.work_ms > 0.0)?;
-        let step_ms = self.work_ms / f64::from(self.steps);
         let snap = script_profiler::snapshot();
-        let side = |vm: VmKind| {
-            let steps = snap
-                .vms
-                .iter()
-                .find(|v| v.vm == vm)
-                .map_or(0, |v| v.frames)
-                .max(1) as f64;
-            costs(&snap.scripts, vm, steps, step_ms)
-        };
+        let side = |vm: VmKind| costs(&snap.scripts, vm, f64::from(self.steps), self.work_ms);
         Some(serde_json::json!({
             "seconds": self.until - from,
             "steps": self.steps,
-            "step_ms": step_ms,
+            "step_ms": self.work_ms / f64::from(self.steps),
             "server": side(VmKind::Server),
             "client": side(VmKind::Client),
         }))
     }
 }
 
-/// The scripts of one side, the dearest first. The run's own `--luau` chunks and the engine's
-/// parts written in Luau are no scripts of the place.
-fn costs(rows: &[ScriptRow], vm: VmKind, steps: f64, step_ms: f64) -> serde_json::Value {
+/// Whether the place's author can change the script: not the run's own `--luau` chunks, the
+/// engine's parts written in Luau, or the scripts Roblox gives every player.
+fn of_the_place(path: &str) -> bool {
+    let roblox = path.split_once(".PlayerScripts.").is_some_and(|(_, rest)| {
+        ["PlayerModule", "PlayerScriptsLoader", "RbxCharacterSounds"].contains(&rest.split('.').next().unwrap_or(rest))
+    });
+    !roblox && path != "harness" && !path.starts_with("[engine]")
+}
+
+/// The scripts of one side, the dearest first, over the `steps` whose work took `work_ms`. A
+/// step is a frame of the run, however many steps the world or how many clients it had in it.
+/// Parallel Actors add up their threads' times, so shares can come to more than 1.
+fn costs(rows: &[ScriptRow], vm: VmKind, steps: f64, work_ms: f64) -> serde_json::Value {
     let mut rows: Vec<&ScriptRow> = rows
         .iter()
-        .filter(|r| r.vm == vm && &*r.path != "harness" && !r.path.starts_with("[engine]"))
+        .filter(|r| r.vm == vm && of_the_place(&r.path))
         .collect();
     rows.sort_by(|a, b| {
         b.self_ms
             .total_cmp(&a.self_ms)
             .then_with(|| a.path.cmp(&b.path))
     });
-    let total: f64 = rows.iter().map(|r| r.self_ms).sum::<f64>() / steps;
+    let total: f64 = rows.iter().map(|r| r.self_ms).sum();
     let list: Vec<serde_json::Value> = rows
         .iter()
         .take(ROWS)
@@ -84,13 +85,12 @@ fn costs(rows: &[ScriptRow], vm: VmKind, steps: f64, step_ms: f64) -> serde_json
             serde_json::json!({
                 "path": short(&r.path),
                 "ms": r.self_ms / steps,
-                "share": r.self_ms / steps / step_ms,
-                "max_ms": r.max_ms,
+                "share": r.self_ms / work_ms,
                 "resumes": r.resumes as f64 / steps,
             })
         })
         .collect();
-    serde_json::json!({ "ms": total, "share": total / step_ms, "scripts": list })
+    serde_json::json!({ "ms": total / steps, "share": total / work_ms, "scripts": list })
 }
 
 /// Without control characters, cut at a character's end.
@@ -138,10 +138,11 @@ mod tests {
             row(VmKind::Client, "Players.Player1.PlayerScripts.Hud", 900.0),
             row(VmKind::Server, "harness", 5000.0),
             row(VmKind::Server, "[engine] dialog", 4000.0),
+            row(VmKind::Client, "Players.Player1.PlayerScripts.PlayerModule.CameraModule", 2000.0),
             row(VmKind::Server, "ServerScriptService.Dear", 600.0),
             row(VmKind::Server, &long, 50.0),
         ];
-        let side = costs(&rows, VmKind::Server, 100.0, 12.0);
+        let side = costs(&rows, VmKind::Server, 100.0, 1200.0);
         assert_eq!(side["ms"], 7.5);
         assert_eq!(side["scripts"][0]["path"], "ServerScriptService.Dear");
         assert_eq!(side["scripts"][0]["ms"], 6.0);
@@ -153,6 +154,8 @@ mod tests {
             cut.len() <= PATH_BYTES && !cut.contains(char::is_control),
             "{cut}"
         );
+        let client = costs(&rows, VmKind::Client, 100.0, 1200.0);
+        assert_eq!((client["share"].as_f64(), client["scripts"].as_array().unwrap().len()), (Some(0.75), 1));
     }
 
     #[test]

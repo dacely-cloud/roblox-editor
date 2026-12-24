@@ -34,6 +34,7 @@ use mlua::ffi;
 const LIVE: u8 = 1;
 const RECORD: u8 = 2;
 const EXACT: u8 = 4;
+const TOTALS: u8 = 8;
 /// Exact mode was on at some point: threads may still be single-stepping.
 static EXACT_USED: AtomicBool = AtomicBool::new(false);
 static FLAGS: AtomicU8 = AtomicU8::new(0);
@@ -50,8 +51,8 @@ pub fn live() -> bool {
     FLAGS.load(Relaxed) & LIVE != 0
 }
 
-/// Per-script stats are kept: live mode, or a frame-profiler capture is
-/// recording (its saved file carries them).
+/// Per-script stats are kept by handler and event, with markers: live mode, or a
+/// frame-profiler capture is recording (its saved file carries them).
 #[inline]
 fn live_stats() -> bool {
     FLAGS.load(Relaxed) & LIVE != 0 || timeline::on()
@@ -76,6 +77,16 @@ pub fn set_exact(on: bool) {
         FLAGS.fetch_or(EXACT | LIVE, Relaxed);
     } else {
         FLAGS.fetch_and(!EXACT, Relaxed);
+    }
+}
+
+/// Each script's totals alone, for a run that nobody watches: naming the handler and the
+/// event of every resume is most of what live mode costs.
+pub fn set_totals(on: bool) {
+    if on {
+        FLAGS.fetch_or(TOTALS, Relaxed);
+    } else {
+        FLAGS.fetch_and(!TOTALS, Relaxed);
     }
 }
 
@@ -471,7 +482,7 @@ fn vm_kind_of(lua: &mlua::Lua) -> VmKind {
 /// Once per VM frame (Runtime::step): frame count, side, and the heap
 /// per script (every 500 ms).
 pub(crate) fn vm_frame(lua: &mlua::Lua) {
-    if !on() {
+    if !live_stats() {
         return;
     }
     if EXACT_USED.load(Relaxed) {
@@ -742,7 +753,8 @@ pub(crate) fn end_resume(t: ResumeTimer, finished: bool) {
     t.slot.current.store(t.prev_current, Relaxed);
     markers_truncate(t.marks);
     drop(t.span);
-    if !live_stats() {
+    let by_entry = live_stats();
+    if !by_entry && FLAGS.load(Relaxed) & TOTALS == 0 {
         return;
     }
     let Some(script) = t.script else { return };
@@ -752,6 +764,9 @@ pub(crate) fn end_resume(t: ResumeTimer, finished: bool) {
     st.acc.add(ns, self_ns);
     st.acc.self_work += self_work;
     st.window.add(sec, self_ns);
+    if !by_entry {
+        return;
+    }
     let (ek, h, e) = t.entry;
     let acc = st.entries.entry((ek, h, e)).or_default();
     acc.add(ns, self_ns);
