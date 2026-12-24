@@ -775,7 +775,7 @@ fn multi_client_animations_replicate_to_other_clients_without_echo() {
     tick(&mut game, 12);
 
     // Register the same KeyframeSequence clip on Client 0, Client 1, and Server
-    // (rbxtemp://clip/1 is per-VM; real animations share rbxassetid:// assets).
+    // (each side registers its own copy, and equal clips get the same ID).
     // Include both R6 (Torso -> Right Arm) and R15 (LowerTorso -> UpperTorso -> RightUpperArm)
     // Pose chains so whichever rig type spawns gets a 60 deg Motor6D.Transform.
     let register_clip = r#"(function()
