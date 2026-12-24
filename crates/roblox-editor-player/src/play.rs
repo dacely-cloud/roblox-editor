@@ -10199,9 +10199,10 @@ impl Game {
     }
 
 
-    /// The harness chunks' environment, with `default_script(instance)`: is
-    /// that script (and every script under it) one Play added, not the
-    /// place's own? nil where Play adds none (`ScriptOrigin`).
+    /// The harness chunks' environment, with `touch` (`run_harness::finger`) and
+    /// `default_script(instance)`: is that script (and every script under it)
+    /// one Play added, not the place's own? nil where Play adds none
+    /// (`ScriptOrigin`).
     fn chunk_env(
         rt: &roblox_editor_engine::runtime::Runtime,
         origin: &std::sync::Arc<std::sync::Mutex<Option<roblox_editor_core::default_scripts::ScriptOrigin>>>,
@@ -10216,6 +10217,8 @@ impl Game {
             Ok(Some(origin.is_default(roblox_editor_engine::runtime::world(lua)?.d(), r)))
         })?;
         env.raw_set("default_script", check)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        env.raw_set("touch", rt.lua.create_function(|_, finger| crate::run_harness::finger(finger).map_err(mlua::Error::external))?)?;
         Ok(env)
     }
 

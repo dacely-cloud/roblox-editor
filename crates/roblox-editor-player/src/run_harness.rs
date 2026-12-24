@@ -750,12 +750,36 @@ impl HarnessAction {
     }
 }
 
+/// The fingers that a `--luau` chunk moved with `touch` since the last frame.
+static FINGERS: std::sync::Mutex<Vec<HarnessAction>> = std::sync::Mutex::new(Vec::new());
+
+/// `touch(id, "Begin" | "Change" | "End", x, y)` of a `--luau` chunk: a finger
+/// on the glass in the next frame, at GuiObject.AbsolutePosition coordinates
+/// like `--touch`. The place's own scripts do not have it.
+pub(crate) fn finger((id, state, x, y): (u32, String, f32, f32)) -> Result<(), String> {
+    let phase = match state.as_str() {
+        "Begin" => egui::TouchPhase::Start,
+        "Change" => egui::TouchPhase::Move,
+        "End" => egui::TouchPhase::End,
+        _ => return Err(format!("touch: {state:?} is not \"Begin\", \"Change\" or \"End\"")),
+    };
+    if !(x.is_finite() && y.is_finite()) {
+        return Err("touch: x and y must be finite numbers".into());
+    }
+    // (above the numbers that --touch gives its fingers)
+    let id = u64::from(id) + (1 << 32);
+    FINGERS.lock().unwrap_or_else(|e| e.into_inner()).push(HarnessAction::Touch(id, phase, x, y));
+    Ok(())
+}
+
 impl HarnessInput {
     /// Timed harness input, injected like real events.
     /// `view_scale`: window points per view unit (a simulated device's
     /// scale: --click X,Y are then the device screen's points).
     pub fn inject(&mut self, view: egui::Rect, view_scale: f32, touch_origin: egui::Pos2, locked: bool, now: Option<f32>, raw: &mut egui::RawInput, mut ui_action: impl FnMut(String, &mut egui::RawInput)) {
         let Some(t) = now else { return };
+        let fingers = std::mem::take(&mut *FINGERS.lock().unwrap_or_else(|e| e.into_inner()));
+        self.actions.extend(fingers.into_iter().map(|finger| (t, finger)));
         // No 3D view yet (the start page): clicks are window coordinates.
         let vp = if view.is_finite() {
             view
@@ -1035,7 +1059,28 @@ pub fn frame_grid(dt: f32) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{resolve_show_core_gui, HarnessAction};
+    use super::{finger, resolve_show_core_gui, HarnessAction, HarnessInput};
+
+    #[test]
+    fn a_chunks_finger_reaches_the_glass_in_the_next_frame() {
+        let sent = |state: &str| finger((3, state.into(), 40.0, 25.0));
+        assert!(sent("Began").is_err() && finger((3, "Begin".into(), f32::NAN, 0.0)).is_err());
+        sent("Begin").unwrap();
+        sent("End").unwrap();
+        let mut input = HarnessInput::default();
+        let view = egui::Rect::from_min_size(egui::pos2(10.0, 0.0), egui::vec2(750.0, 390.0));
+        let mut frame = || {
+            let mut raw = egui::RawInput::default();
+            input.inject(view, 2.0, egui::pos2(100.0, 50.0), false, Some(1.0), &mut raw, |_, _| {});
+            raw.events
+        };
+        let events = frame();
+        let [egui::Event::Touch { id: down, phase: egui::TouchPhase::Start, pos, .. }, egui::Event::Touch { id: up, phase: egui::TouchPhase::End, .. }] = &events[..] else {
+            panic!("{events:?}");
+        };
+        assert_eq!((down, *pos), (up, egui::pos2(180.0, 100.0)));
+        assert!(frame().is_empty());
+    }
 
     #[test]
     fn simultaneous_touch_contacts_keep_ids_and_release_positions() {

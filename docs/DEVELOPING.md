@@ -208,6 +208,8 @@ and `studio` (read from Roblox's files, or Roblox editor's own stand-ins).
 It is null when Play adds none. Inside a `--luau` chunk
 `default_script(instance)` says whether that script, with every script under
 it, is still one Play added. It is nil where nothing records that.
+`touch(id, "Begin" | "Change" | "End", x, y)` puts a finger on the glass in
+the next frame, at GuiObject.AbsolutePosition coordinates like `--touch`.
 
 Bundled assets, the local asset store and previously cached files remain
 available. Missing cloud assets produce explicit failures. Supply approved
