@@ -28,7 +28,7 @@ pub struct Outside {
     /// The root of the rig's assembly.
     pub root: Ref,
     /// The parts the rig carries, and the rigid joints that hold them.
-    pub carried: Vec<Ref>,
+    pub carried: HashSet<Ref>,
     pub joints: Vec<Ref>,
     /// The parts that hold the rig (the way to its assembly's root or to an
     /// Anchored part, as far as it was followed): its joints don't move
@@ -39,7 +39,7 @@ pub struct Outside {
 impl Outside {
     /// Nothing outside, for a rig whose assembly's root is `root`.
     pub fn none(root: Ref) -> Outside {
-        Outside { root, carried: Vec::new(), joints: Vec::new(), holding: Vec::new() }
+        Outside { root, carried: HashSet::default(), joints: Vec::new(), holding: Vec::new() }
     }
 }
 
@@ -1225,7 +1225,11 @@ impl ClientJoints {
         self.unpose(model);
         self.drop_static(model);
         for j in self.rig_joints.remove(&model).unwrap_or_default() {
-            self.joint_rig.remove(&j);
+            // (A rig's list also has joints of rigs it carries: those name
+            // their own rig.)
+            if self.joint_rig.get(&j) == Some(&model) {
+                self.joint_rig.remove(&j);
+            }
         }
         let Some(out) = self.outside.remove(&model) else { return };
         for r in out.carried.iter().chain(&out.joints).chain(&out.holding) {
@@ -1267,10 +1271,16 @@ impl ClientJoints {
     /// (`apart`: the roots and models of the rigs that aren't posed here,
     /// which move by themselves.)
     fn list_rig(&mut self, cd: &Document, joined: &impl Assemblies, model: Ref, root: Ref, apart: &[(Ref, Ref)]) {
-        let mut out = joined.outside(cd, model, root);
+        let _s = roblox_editor_core::bench::scope("cj_list_rig");
+        let mut out = {
+            let _s = roblox_editor_core::bench::scope("cj_outside");
+            joined.outside(cd, model, root)
+        };
         for &(_, other) in apart.iter().filter(|(r, m)| *m != model && out.carried.contains(r)).collect::<Vec<_>>() {
-            let (theirs, ours): (Vec<Ref>, Vec<Ref>) = out.carried.iter().partition(|&&p| cd.is_ancestor(other, p));
-            out.carried = ours;
+            let theirs: Vec<Ref> = out.carried.iter().copied().filter(|&p| cd.is_ancestor(other, p)).collect();
+            for p in &theirs {
+                out.carried.remove(p);
+            }
             out.holding.extend(theirs);
         }
         let mut list: Vec<Ref> = cd
@@ -1826,6 +1836,57 @@ mod tests {
         d.mark_prop(joint, ustr("Transform"));
         joints.solve(&mut d, &replicated, &Alone);
         assert_eq!(cframe(&d, limb, ukey!("CFrame")).unwrap().pos, Vec3::new(2.0, 5.0, 0.0));
+    }
+
+    /// A rig that carries another lists the other's joints too. Listing it
+    /// again (its arm was handed something) leaves them the other's: a
+    /// change to one of them still reaches both.
+    #[test]
+    fn a_rig_listed_again_leaves_the_joints_of_the_rig_it_carries() {
+        struct Riding {
+            carrier: Ref,
+            rider: [Ref; 2],
+            joints: [Ref; 2],
+            root: Ref,
+        }
+        impl Assemblies for Riding {
+            fn outside(&self, _: &Document, model: Ref, _: Ref) -> Outside {
+                let mut out = Outside::none(self.root);
+                if model == self.carrier {
+                    out.carried.extend(self.rider);
+                    out.joints.extend(self.joints);
+                } else {
+                    out.holding.push(self.root);
+                }
+                out
+            }
+            fn root(&self, _: &Document, _: Ref) -> Ref {
+                self.root
+            }
+        }
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let mut rig = |x: f32| {
+            let model = d.dom.insert(ws, InstanceBuilder::new("Model").with_child(InstanceBuilder::new("Humanoid")));
+            let part = |name: &str| InstanceBuilder::new("Part").with_name(name).with_property("CFrame", at(x, 5.0, 0.0));
+            let root = d.dom.insert(model, part("HumanoidRootPart"));
+            let limb = d.dom.insert(model, part("Limb"));
+            let motor = InstanceBuilder::new("Motor6D").with_property("Part0", root).with_property("Part1", limb);
+            (model, root, limb, d.dom.insert(root, motor))
+        };
+        let (carrier, root, arm, _) = rig(0.0);
+        let (rider, seat, leg, knee) = rig(4.0);
+        let weld = d.dom.insert(ws, InstanceBuilder::new("Weld").with_property("Part0", arm).with_property("Part1", seat));
+        d.mark_all();
+        let riding = Riding { carrier, rider: [seat, leg], joints: [weld, knee], root };
+        let all = d.dom.descendants().map(|i| (i.referent(), i.referent())).collect();
+        let mut joints = ClientJoints::default();
+        joints.solve(&mut d, &all, &riding);
+        assert_eq!(joints.joint_rig.get(&knee), Some(&rider));
+        let glove = d.dom.insert(carrier, InstanceBuilder::new("Part"));
+        d.mark_tree(glove);
+        joints.solve(&mut d, &all, &riding);
+        assert_eq!(joints.joint_rig.get(&knee), Some(&rider));
     }
 
     /// A rig posed again with the same reads (a Transform changed) takes its
