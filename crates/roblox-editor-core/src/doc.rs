@@ -5503,6 +5503,31 @@ mod tests {
         assert_eq!(d.prop(mesh, "Size"), Some(size(2048., 0.001, 9.)));
     }
 
+    /// `walk` gives a tree top first, level by level, wherever it is: in the
+    /// place, or removed and waiting for undo. One that is nowhere is given
+    /// alone, so that a reader can still drop what it kept of it.
+    #[test]
+    fn walk_gives_the_whole_tree_in_the_order_of_its_levels() {
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let top = d.insert(ws, InstanceBuilder::new("Model"));
+        let a = d.insert(top, InstanceBuilder::new("Folder"));
+        let b = d.insert(top, InstanceBuilder::new("Folder"));
+        let a1 = d.insert(a, InstanceBuilder::new("Part"));
+        let b1 = d.insert(b, InstanceBuilder::new("Part"));
+        let a2 = d.insert(a, InstanceBuilder::new("Part"));
+        let levels = [top, a, b, a1, a2, b1];
+        assert_eq!(d.walk(top).collect::<Vec<_>>(), levels);
+        let library: Vec<Ref> = d.dom.descendants_of(top).map(|i| i.referent()).collect();
+        assert_eq!(library, levels);
+        assert_eq!(d.walk(a1).collect::<Vec<_>>(), [a1]);
+        d.remove_to_limbo(top).unwrap();
+        assert!(!d.exists(top));
+        assert_eq!(d.walk(top).collect::<Vec<_>>(), levels);
+        let nowhere = Ref::new();
+        assert_eq!(d.walk(nowhere).collect::<Vec<_>>(), [nowhere]);
+    }
+
     /// `is_a`'s front table answers as the reflection walk does for names
     /// of every length class (under 4, 4–7, 8–16, over 16 bytes), asked
     /// twice (the second from the table), and with names that share a
