@@ -427,7 +427,7 @@ mod tests {
         let place = format!(r#"<roblox version="4"><Item class="Workspace"><Properties></Properties>{parts}</Item></roblox>"#);
         let mut d = Document::from_place_bytes(place.as_bytes(), "old".into()).unwrap();
         assert_eq!(joints(&d.dom), 1);
-        assert!(d.surface_joints_note().is_some_and(|n| n.starts_with("1 joints")));
+        assert!(d.surface_joints_note().is_some_and(|n| n.contains(": 1. The file")));
         assert!(d.dom.descendants().any(|i| i.class == "Snap"));
         let ws = d.workspace().unwrap();
         d.dom.insert(ws, part("A", 1.0));

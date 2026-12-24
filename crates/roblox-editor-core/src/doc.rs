@@ -3535,7 +3535,7 @@ impl Document {
     pub fn surface_joints_note(&self) -> Option<String> {
         (self.surface_joints > 0).then(|| {
             format!(
-                "{} joints were made between touching parts, from their surfaces (Snap, Glue, Weld, Rotate): the file is from before places carried their joints, or from a tool that doesn't mark it. Saving keeps them; delete those that hold parts which should move.",
+                "Joints made between touching parts, from their surfaces (Snap, Glue, Weld, Rotate): {}. The file is from before places carried their joints, or from a tool that doesn't mark it. Saving keeps them; delete those that hold parts which should move.",
                 self.surface_joints
             )
         })
