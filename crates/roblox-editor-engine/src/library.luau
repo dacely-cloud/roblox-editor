@@ -177,7 +177,8 @@ local ugs_values = {
     ComputerMovementMode = Enum.ComputerMovementMode.Default,
     TouchCameraMovementMode = Enum.TouchCameraMovementMode.Default,
     TouchMovementMode = Enum.TouchMovementMode.Default,
-    ControlMode = Enum.ControlMode.MouseLockSwitch,
+    -- (Shift locks the mouse only for who turns that on in the menu)
+    ControlMode = Enum.ControlMode.Classic,
     RotationType = Enum.RotationType.MovementRelative,
     SavedQualityLevel = Enum.SavedQualitySetting.Automatic,
     GraphicsQualityLevel = 0,
