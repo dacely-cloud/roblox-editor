@@ -4441,35 +4441,23 @@ impl Gui {
                     .any(|&root| root == r || doc.is_ancestor(root, r))
                 || in_play_gui_service(r)
         };
-        let (focus_reqs, script_sels, clear_other_focus) = {
+        let (focus_req, script_sels, clear_other_focus) = {
             let mut sh = super::share();
-            let mut mine_focus = Vec::new();
-            let mut keep_focus = Vec::new();
+            // There is one focus: the last request says who has it. The key that
+            // a box in the middle heard is still down for the last one.
+            let requests = std::mem::take(&mut sh.focus_req);
+            let after = requests.iter().find_map(|req| req.after.clone());
+            let mut mine_focus = requests.last().map(|last| super::FocusRequest { target: last.target, after });
+            let mine = match mine_focus.as_ref().map(|req| req.target) {
+                Some(Some(r)) => owns_ref(r) || !doc.exists(r) || in_hidden_core(r),
+                Some(None) => self.focus.is_some() || sh.focus.is_none(),
+                None => true,
+            };
             let mut clear_self = false;
-            // (a request may release the box that the one before it focused)
-            let mut focused = self.focus.is_some();
-            for req in std::mem::take(&mut sh.focus_req) {
-                match req.target {
-                    Some(r) if owns_ref(r) || !doc.exists(r) || in_hidden_core(r) => {
-                        focused = true;
-                        mine_focus.push(req);
-                    }
-                    Some(_) => {
-                        if self.focus.is_some() {
-                            clear_self = true;
-                        }
-                        keep_focus.push(req);
-                    }
-                    None => {
-                        if std::mem::take(&mut focused) || sh.focus.is_none() {
-                            mine_focus.push(req);
-                        } else {
-                            keep_focus.push(req);
-                        }
-                    }
-                }
+            if !mine {
+                clear_self = self.focus.is_some();
+                sh.focus_req.extend(mine_focus.take());
             }
-            sh.focus_req = keep_focus;
             let mut mine_sel = Vec::new();
             let mut keep_sel = Vec::new();
             for entry in std::mem::take(&mut sh.tb_script_sel) {
@@ -4482,7 +4470,7 @@ impl Gui {
             sh.tb_script_sel = keep_sel;
             (mine_focus, mine_sel, clear_self)
         };
-        if clear_other_focus && focus_reqs.is_empty() {
+        if clear_other_focus {
             self.focus = None;
             self.tb_script_focus = false;
             self.tb_cursor = -1;
@@ -4492,10 +4480,7 @@ impl Gui {
             self.clear_ime_focus();
         }
         let mut typed = None;
-        for super::FocusRequest { target: req, after } in focus_reqs {
-            if req.is_some_and(in_hidden_core) {
-                continue;
-            }
+        if let Some(super::FocusRequest { target: req, after }) = focus_req.filter(|req| !req.target.is_some_and(in_hidden_core)) {
             if req.is_some() && req != self.focus {
                 let (mut held, events) = typed_after(&self.typed_ahead, pass, ctx.input(|i| i.raw.events.clone()), after.as_ref());
                 if let Some(before) = self.held_before.take() {
@@ -8408,6 +8393,23 @@ mod image_waiter_tests {
         let mut acts = Vec::new();
         push_text_or_commit_actions("\r\n", true, true, &mut acts);
         assert!(acts.is_empty(), "multi-line pure newline with Key::Enter must not double-insert");
+    }
+
+    /// A box of another Gui that was focused and let go before this one looked.
+    #[test]
+    fn a_focus_that_was_let_go_again_is_nobodys() {
+        let mut d = Document::new_place();
+        let workspace = d.workspace().unwrap();
+        let screen = d.insert(workspace, InstanceBuilder::new("BillboardGui"));
+        let other = d.insert(screen, InstanceBuilder::new("TextBox"));
+        let request = |target| super::super::FocusRequest { target, after: None };
+        for (requests, left) in [(vec![None, Some(other), None], vec![]), (vec![Some(other)], vec![Some(other)]), (vec![Some(other), None, Some(other)], vec![Some(other)])] {
+            super::share().focus_req = requests.iter().copied().map(request).collect();
+            let mut gui = Gui::default();
+            egui::Context::default().run_ui(egui::RawInput::default(), |ui| assert!(!gui.keyboard(ui.ctx(), &d))).textures_delta.clear();
+            let kept: Vec<_> = std::mem::take(&mut super::share().focus_req).iter().map(|req| req.target).collect();
+            assert_eq!(kept, left, "{requests:?}");
+        }
     }
 
     /// The chat takes the focus frames after its "/": what was typed in between
