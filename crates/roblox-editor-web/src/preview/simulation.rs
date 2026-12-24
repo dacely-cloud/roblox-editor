@@ -53,9 +53,10 @@ impl SimulationWorker {
         roblox_editor_core::studio_vfs::next_preview_miss().map(|id| id.to_string())
     }
 
-    pub fn play(&mut self) -> Result<Vec<u8>, JsValue> {
+    /// Starts a test in a view of `width` by `height` points.
+    pub fn play(&mut self, width: f32, height: f32) -> Result<Vec<u8>, JsValue> {
         self.stop();
-        let initial = self.simulation.start()?;
+        let initial = self.simulation.start([width, height])?;
         self.resume();
         Ok(initial)
     }

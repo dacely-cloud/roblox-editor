@@ -147,6 +147,11 @@ impl Preview {
         player.controls()
     }
 
+    /// The view's width and height, for `SimulationWorker.play`.
+    pub fn view(&self) -> Result<Vec<f32>, JsValue> {
+        Ok(<[f32; 2]>::from(self.player()?.view()).to_vec())
+    }
+
     pub fn play(&self, restart: bool) -> Result<(), JsValue> {
         self.player()?.play(restart)
     }
@@ -433,6 +438,12 @@ impl Player {
         Ok(playback.controls(&mut self.game)?)
     }
 
+    /// The view's width and height, for scripts that read them before the
+    /// first frame of a test is drawn. Zero until anything has been.
+    fn view(&self) -> egui::Vec2 {
+        if self.context.cumulative_pass_nr() == 0 { egui::Vec2::ZERO } else { self.context.content_rect().size() }
+    }
+
     fn control(&mut self, call: &str, value: &str) -> Result<String, JsValue> {
         Ok(self.game.play_control(call, value)?)
     }
@@ -472,6 +483,7 @@ impl Player {
             self.stop();
         }
         if !self.game.is_playing() {
+            self.game.viewport_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, self.view());
             preview::start(&mut self.game, kind);
             if !self.game.is_playing() {
                 return Err("Roblox editor could not start this preview.".into());

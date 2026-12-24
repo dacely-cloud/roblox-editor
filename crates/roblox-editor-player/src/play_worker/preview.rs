@@ -446,12 +446,14 @@ impl Simulation {
         &mut self.game
     }
 
-    pub fn start(&mut self) -> Result<Vec<u8>, String> {
+    /// `view`: the size of the view, which the renderer's input only brings later.
+    pub fn start(&mut self, view: [f32; 2]) -> Result<Vec<u8>, String> {
         self.source = SnapshotSources::default();
         self.keyboard = PlayKeyboard::unfocused();
         // The next playtest numbers its inputs from the start.
         (self.taken, self.applied) = (0, 0);
         self.link = ScriptLink::start();
+        self.game.viewport_rect = Rect::from_min_size(egui::Pos2::ZERO, view.into());
         crate::preview::start(&mut self.game, roblox_editor_core::doc::DocKind::Place);
         if !self.game.is_playing() {
             return Err("Could not start the simulation".into());
