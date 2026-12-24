@@ -97,6 +97,9 @@ fn asset_id(value: &str) -> Option<u64> {
         return None;
     }
     let value = value.trim();
+    if roblox_editor_core::embedded_assets::address::is_ours(value) {
+        return roblox_editor_core::embedded_assets::address::parse(value).map(|address| address.id);
+    }
     // Use the player's built-in table, including renamed sounds. Restrict this
     // branch to paths: asset_ref also recognizes legacy web query strings.
     if value

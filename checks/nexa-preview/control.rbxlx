@@ -111,19 +111,13 @@ local box = field("TextBox", "Hero", 140, "")
 box.PlaceholderText = "Hero name"
 box.FocusLost:Connect(function(enter) print("hero=" .. box.Text .. " enter=" .. tostring(enter)) end)
 field("TextBox", "Password", 200, "").PlaceholderText = "Password"
--- Shaped like the window Roblox opens for a purchase. It opens the moment a button goes
--- down, right under the pointer, where a careless click would confirm it.
-local offer = field("TextButton", "Offer", 260, "Gems")
-offer.MouseButton1Down:Connect(function()
-  local window = Instance.new("ScreenGui")
-  window.Name = "PurchasePrompt"
-  window.DisplayOrder = 1000
-  local buy = field("TextButton", "Buy", 240, "Buy")
-  buy.Size = UDim2.fromOffset(220, 90)
-  buy.Parent = window
-  buy.Activated:Connect(function() print("bought") end)
-  window.Parent = gui.Parent
-end)
+-- Asks for a purchase the moment it goes down. It lies where "Buy" of that window will be,
+-- right under the pointer, where a careless click would confirm it.
+local market = game:GetService("MarketplaceService")
+local offer = field("TextButton", "Offer", 214, "Gems")
+offer.Size, offer.Position = UDim2.fromOffset(48, 40), UDim2.new(0.5, 10, 0.5, 14)
+offer.MouseButton1Down:Connect(function() market:PromptGamePassPurchase(game:GetService("Players").LocalPlayer, 1) end)
+market.PromptGamePassPurchaseFinished:Connect(function(_, _, bought) print("purchase answered", bought) end)
 -- Under the middle of the bubble of whatever prompt is in reach: a careless press sets that off.
 local under = field("TextButton", "Under", 0, "Under bubble")
 under.Size, under.Visible = UDim2.fromOffset(40, 20), false

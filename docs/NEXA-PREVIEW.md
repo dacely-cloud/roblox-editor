@@ -276,9 +276,15 @@ distances apply as they do to a person.
 
 | Host action | Player reply | Effect |
 | --- | --- | --- |
-| `{type: "observe", id}` | `{type: "observation", id, value}` | What the player can see: `state`, up to 80 `items` with a `ref`, and the `acts` accepted now. `value` is null when no game runs. |
+| `{type: "observe", id}` | `{type: "observation", id, value}` | What the player can see: `state`, up to 80 `items` with a `ref`, the `acts` accepted now, and `guarded: true`. `value` is null when no game runs. |
 | `{type: "act", id, action}` | `{type: "acted", id, ok, say, ended, first}` | Sent when the act really ended. `say` tells what happened. `first` is the time in milliseconds until the first input. |
 | `{type: "halt"}` | `acted` of the running act | Releases every key and the pointer at once. |
+
+While Roblox asks the person something, such as whether to buy, no act puts a key
+or a click into the game: `state` says that a window is open, and only the
+person's own input answers it (gui_asking.rs, play_control.rs). A player that does
+so says `guarded: true` in `ready` and in every observation. Send no acts to one
+that does not.
 
 An `action` is `{act, ref, text, to, amount}`. The acts are `move-to` (a `ref` or
 a world point `to`), `jump` (with a `ref`, onto that part), `look` (a `ref`, or

@@ -841,6 +841,10 @@ impl Game {
         for id in roblox_editor_core::assets::preview_delivery::expired() { self.preview_asset_unavailable(id); }
         while let Some(path) = roblox_editor_core::studio_vfs::next_missing_studio_file() {
             if has_stand_in(&path) { continue; }
+            if roblox_editor_core::embedded_assets::address::is_ours(&path) {
+                self.warn(format!("{path} is not stored in this place; it is left out"));
+                continue;
+            }
             self.warn(format!("{path} is a file of Roblox Studio that this player does not have; it is left out"));
         }
         for (err, m) in roblox_editor_core::studio_content::take_messages() {

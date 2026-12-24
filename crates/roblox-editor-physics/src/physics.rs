@@ -21,6 +21,8 @@ pub mod client;
 pub mod client_link;
 #[path = "physics_joints.rs"]
 mod joints;
+#[path = "physics_rays.rs"]
+mod rays;
 #[path = "physics_variants.rs"]
 mod variants;
 #[path = "physics_humanoid.rs"]
@@ -7474,23 +7476,18 @@ impl Physics {
         let centre = root + look * r;
         let lo = Vec3::new(centre.x - r, root.y - max_drop, centre.z - r);
         let hi = Vec3::new(centre.x + r, root.y + top, centre.z + r);
-        let candidates: HashSet<rp::ColliderHandle> = {
-            let qp = self.world.query_pipeline_with_filter(filter);
-            qp.intersect_aabb_conservative(rp::Aabb::new(rv(lo), rv(hi)))
-                .filter(|(_, co)| {
-                    let b = co.compute_aabb();
-                    b.mins.x < hi.x && b.maxs.x > lo.x && b.mins.y < hi.y && b.maxs.y > lo.y
-                        && b.mins.z < hi.z && b.maxs.z > lo.z
-                })
-                .map(|(h, _)| h)
-                .collect()
-        };
+        let qp = self.world.query_pipeline_with_filter(filter);
+        let candidates = rays::Near::of(
+            &qp,
+            qp.intersect_aabb_conservative(rp::Aabb::new(rv(lo), rv(hi))).filter(|(_, co)| {
+                let b = co.compute_aabb();
+                b.mins.x < hi.x && b.maxs.x > lo.x && b.mins.y < hi.y && b.maxs.y > lo.y
+                    && b.mins.z < hi.z && b.maxs.z > lo.z
+            }),
+        );
         if candidates.is_empty() { return None; }
-        let listed = |h: rp::ColliderHandle, _: &rp::Collider| candidates.contains(&h);
-        let qp = self.world.query_pipeline_with_filter(rp::QueryFilter::default().exclude_sensors().predicate(&listed));
         // Studio: clamp the downward offset to the floor hit distance.
-        let drop = qp.cast_ray(&rp::Ray::new(rv(root), rv(-Vec3::Y)), max_drop, true)
-            .map_or(max_drop, |(_, toi)| toi);
+        let drop = candidates.distance(&rp::Ray::new(rv(root), rv(-Vec3::Y)), max_drop).unwrap_or(max_drop);
 
         let step = height / mech::CLIMB_SCAN_DIVISOR * mech::CLIMB_SCAN_STEP_FACTOR;
         let limit = height / mech::CLIMB_SCAN_DIVISOR * mech::CLIMB_GAP_FACTOR;
@@ -7510,7 +7507,7 @@ impl Physics {
             let y = sample as f32 * step;
             let orig = root + Vec3::Y * (y - drop);
             let ray = rp::Ray::new(rv(orig), rv(look));
-            let contact = qp.cast_ray_and_get_normal(&ray, reach * 2.0 * mech::CLIMB_QUERY_DEPTH_FACTOR, true);
+            let contact = candidates.cast(&ray, reach * 2.0 * mech::CLIMB_QUERY_DEPTH_FACTOR, &[]);
             let hit = contact.and_then(|(h, _)| self.by_collider.get(&h).copied());
             if let Some((collider, h)) = contact {
                 normal = gv(h.normal);
@@ -8672,29 +8669,22 @@ impl Physics {
         let base_qp = self.world.query_pipeline_with_filter(
             rp::QueryFilter::default().exclude_sensors().groups(groups).predicate(&base_keep),
         );
-        let cast = |o: Vec3| -> Option<(f32, Vec3, rp::ColliderHandle)> {
+        let along = |k: f32| root + rot * Vec3::new(0.0, -s.y, k * s.z);
+        let corner = |(cx, cz): (f32, f32)| root + rot * Vec3::new(cx * s.x, -s.y, cz * s.z);
+        let near_rays = |origins: &mut dyn Iterator<Item = Vec3>| {
+            let (lo, hi) = origins.fold((Vec3::MAX, Vec3::MIN), |(lo, hi), o| (lo.min(o), hi.max(o)));
+            rays::Near::in_region(&base_qp, rp::Aabb::new(rv(lo - Vec3::Y * len), rv(hi)))
+        };
+        let cast = |near: &rays::Near, o: Vec3| -> Option<(f32, Vec3, rp::ColliderHandle)> {
             let ray = rp::Ray::new(rv(o), rp::Vector::new(0.0, -1.0, 0.0));
-            let (h0, hit0) = base_qp.cast_ray_and_get_normal(&ray, len, true)?;
-            if hit0.time_of_impact > 1e-5 {
-                return Some((hit0.time_of_impact, gv(hit0.normal), h0));
-            }
-            let mut inside = [h0; 4];
-            let mut inside_len = 1usize;
-            for _ in 1..4 {
-                let slice = &inside[..inside_len];
-                let keep = |h: rp::ColliderHandle, _: &rp::Collider| {
-                    by_collider.get(&h).is_none_or(|r| !own.contains(r)) && !slice.contains(&h) && !self.link.hides_from(h, by_collider, own)
-                };
-                let qp = self.world.query_pipeline_with_filter(
-                    rp::QueryFilter::default().exclude_sensors().groups(groups).predicate(&keep),
-                );
-                let (h, hit) = qp.cast_ray_and_get_normal(&ray, len, true)?;
-                if hit.time_of_impact <= 1e-5 {
-                    inside[inside_len] = h;
-                    inside_len += 1;
-                    continue;
+            // A part the ray starts in is not hit; up to four are looked past.
+            let mut inside = [rp::ColliderHandle::invalid(); 4];
+            for n in 0..4 {
+                let (h, hit) = near.cast(&ray, len, &inside[..n])?;
+                if hit.time_of_impact > 1e-5 {
+                    return Some((hit.time_of_impact, gv(hit.normal), h));
                 }
-                return Some((hit.time_of_impact, gv(hit.normal), h));
+                inside[n] = h;
             }
             None
         };
@@ -8707,20 +8697,22 @@ impl Physics {
         let mut hits: [(Vec3, (f32, Vec3, rp::ColliderHandle)); 5] =
             [(Vec3::ZERO, (0.0, Vec3::ZERO, rp::ColliderHandle::invalid())); 5];
         let mut hits_len = 0usize;
+        let near = near_rays(&mut mech::FLOOR_RAYS_ALONG.into_iter().map(along));
         for k in mech::FLOOR_RAYS_ALONG {
             if k.abs() > 1.0 && hits_len == 0 {
                 break;
             }
-            let o = root + rot * Vec3::new(0.0, -s.y, k * s.z);
-            if let Some(h) = cast(o) {
+            let o = along(k);
+            if let Some(h) = cast(&near, o) {
                 hits[hits_len] = (o, h);
                 hits_len += 1;
             }
         }
         if hits_len == 0 {
-            for (cx, cz) in mech::FLOOR_RAYS_CORNERS {
-                let o = root + rot * Vec3::new(cx * s.x, -s.y, cz * s.z);
-                if let Some(h) = cast(o) {
+            let near = near_rays(&mut mech::FLOOR_RAYS_CORNERS.into_iter().map(corner));
+            for c in mech::FLOOR_RAYS_CORNERS {
+                let o = corner(c);
+                if let Some(h) = cast(&near, o) {
                     hits[hits_len] = (o, h);
                     hits_len += 1;
                 }

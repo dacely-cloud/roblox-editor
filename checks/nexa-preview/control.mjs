@@ -3,7 +3,8 @@
 import assert from 'node:assert/strict';
 import {setTimeout as pause} from 'node:timers/promises';
 
-export async function checkControl(call, evaluate, command, origin) {
+// `ask` and `tell` in the host page speak to the player as Nexa's host does.
+export async function openHost(evaluate, origin) {
   await evaluate(`(() => {
     const channel = 'nexa.roblox.preview.v1', answers = new Map();
     let next = 0;
@@ -17,8 +18,24 @@ export async function checkControl(call, evaluate, command, origin) {
     window.tell = message => frames[0].postMessage({channel, ...message}, '${origin}');
     window.ask = message => new Promise(resolve => { answers.set(++next, resolve); tell({...message, id: next}); });
   })()`);
-  const observe = async () => (await evaluate(`ask({type: 'observe'})`)).value;
-  const act = action => evaluate(`ask({type: 'act', action: ${JSON.stringify(action)}})`);
+  const observe = async () => (await evaluate(`Promise.race([ask({type: 'observe'}), new Promise(resolve => setTimeout(resolve, 60000))])`)
+    ?? assert.fail('The player told nothing for a minute')).value;
+  // Five minutes are long for any act even at one frame a second.
+  const act = async action => (await evaluate(`Promise.race([ask({type: 'act', action: ${JSON.stringify(action)}}),
+    new Promise(resolve => setTimeout(resolve, 300000))])`)) ?? assert.fail(`${JSON.stringify(action)} never ended: ${JSON.stringify(await observe())}`);
+  // The game is ready for the host once the character has entered.
+  const entered = async () => {
+    const until = Date.now() + 90000;
+    while (!(await observe())) {
+      assert.ok(Date.now() < until, 'The host sees no game');
+      await pause(20);
+    }
+  };
+  return {observe, act, entered};
+}
+
+export async function checkControl(call, evaluate, command, origin) {
+  const {observe, act, entered} = await openHost(evaluate, origin);
   const find = async name => {
     const until = Date.now() + 25000;
     let seen;
@@ -40,7 +57,7 @@ export async function checkControl(call, evaluate, command, origin) {
   const place = async () => (await observe()).state.match(/at (-?\d+) (-?\d+) (-?\d+)/).slice(1).map(Number);
 
   // Asked before the character enters, a jump waits for it.
-  while (!(await observe())) await pause(20);
+  await entered();
   await done({act: 'jump'}, 'Jumped and landed');
   assert.doesNotMatch((await observe()).state, /in the air/, 'A jump is over only on the ground');
   const guess = await act({act: 'look'});
@@ -113,12 +130,12 @@ export async function checkControl(call, evaluate, command, origin) {
   await act({act: 'press', ref: offer});
   await pause(300);
   const waiting = await observe();
-  assert.match(waiting.state, /purchase window is open/);
+  assert.match(waiting.state, /window is open and waits for the person: "[^"]*(Would you like to buy|Your purchase failed)/, 'The host must be told what the window asks');
   assert.ok(!waiting.items.some(item => item.name === 'Buy'), 'The purchase button must not be offered');
   for (const action of [{act: 'press', ref: offer}, {act: 'jump'}, {act: 'use', ref: chest}])
     assert.equal((await act(action)).ok, false);
   await pause(300);
-  assert.equal(await evaluate(`window.output.filter(([, text]) => text.includes('bought')).length`), 0, 'The host confirmed a purchase');
+  assert.equal(await evaluate(`window.output.filter(([, text]) => text.includes('purchase answered')).length`), 0, 'The host answered the purchase window');
   await command('stop', 'stopped');
   console.log('The host opened a chest, went into a hut, pressed a button, typed a name, halted a walk, gave way to a key press and left a purchase to the person.');
 }

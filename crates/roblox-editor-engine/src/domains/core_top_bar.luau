@@ -47,7 +47,7 @@ local function mount_top_bar(R, svc, topbar, player_list, backpack, toggle_chat)
 		BackgroundTransparency = 0.04,
 		Visible = false,
 		ZIndex = 10,
-		Active = true,
+		InputSink = Enum.InputSink.All,
 	})
 	round(menu, 12)
 	local rows = {}

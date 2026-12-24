@@ -1,0 +1,34 @@
+<roblox version="4"><Item class="Workspace" referent="W"><Properties><string name="Name">Workspace</string></Properties>
+<Item class="Part" referent="B"><Properties><string name="Name">Base</string><bool name="Anchored">true</bool><Vector3 name="size"><X>200</X><Y>1</Y><Z>200</Z></Vector3></Properties></Item></Item>
+<Item class="StarterPlayer" referent="SP"><Properties><string name="Name">StarterPlayer</string></Properties><Item class="StarterPlayerScripts" referent="SS"><Properties><string name="Name">StarterPlayerScripts</string></Properties>
+<Item class="LocalScript" referent="L"><Properties><string name="Name">Windows</string><ProtectedString name="Source"><![CDATA[
+-- Opens every window in which Roblox asks the player something and that needs no answer of
+-- its servers first: windows.mjs sends the number of each.
+local player = game:GetService("Players").LocalPlayer
+local function service(name) return game:GetService(name) end
+local ASK = {
+  function() service("MarketplaceService"):PromptGamePassPurchase(player, 1) end,
+  function() service("AvatarEditorService"):PromptAllowInventoryReadAccess() end,
+  function() service("MarketplaceService"):PromptCancelSubscription(player, "EXP-1") end,
+  function() service("SocialService"):PromptGameInvite(player) end,
+  function() service("ExperienceNotificationService"):PromptOptIn() end,
+  function() service("SocialService"):PromptFeedbackSubmissionAsync() end,
+  function() service("MarketplaceService"):OpenShop(player) end,
+}
+local KEYS = { "One", "Two", "Three", "Four", "Five", "Six", "Seven" }
+local gui = Instance.new("ScreenGui")
+gui.IgnoreGuiInset = true
+-- A button of the game under the whole screen: what passes a window lands here.
+local floor = Instance.new("TextButton")
+floor.Name, floor.Text = "Floor", "Floor"
+floor.Size, floor.BackgroundTransparency = UDim2.fromScale(1, 1), 1
+floor.Activated:Connect(function() print("floor pressed") end)
+floor.Parent = gui
+gui.Parent = player:WaitForChild("PlayerGui")
+service("UserInputService").InputBegan:Connect(function(input)
+  local at = table.find(KEYS, input.KeyCode.Name)
+  if at then task.spawn(ASK[at]) end
+end)
+service("MarketplaceService").PromptGamePassPurchaseFinished:Connect(function(_, _, bought) print("bought: " .. tostring(bought)) end)
+print("windows ready")
+]]></ProtectedString></Properties></Item></Item></Item></roblox>

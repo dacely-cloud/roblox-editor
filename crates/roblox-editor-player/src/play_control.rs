@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, TouchPhase};
 use mlua::{Function, Lua};
+use roblox_editor_engine::gui::asking;
 use roblox_editor_engine::runtime::{describe_error, domains::assets_cloud::scene::create_thread, security, Side};
 use serde::Deserialize;
 
@@ -46,9 +47,11 @@ impl Game {
             return Err("The game is not running.".into());
         }
         self.with_play_side(Side::Client, |rt, _, _| {
+            // Game scripts cannot see Roblox's own windows, so the script is told.
+            let window = rt.world_mut().map_or_else(|| Some(String::new()), |world| world.doc.as_ref().map_or_else(|| Some(String::new()), asking));
             let answer = security::with_main_identity(&rt.lua, security::GAME, || {
                 let control = script(&rt.lua)?;
-                create_thread(&rt.lua, control)?.resume::<String>((call, value))
+                create_thread(&rt.lua, control)?.resume::<String>((call, value, window, GUARDED))
             });
             rt.dispatch();
             answer.map_err(|error| describe_error(&error))
@@ -69,6 +72,19 @@ struct Hold {
     text: String,
 }
 
+/// Told with every observation: [`Pilot::merge`] asks for a [`Barrier`] at each
+/// input. Whoever embeds a player that does not say so must not send it acts.
+const GUARDED: bool = true;
+
+/// What stands in the way of an act's input in this frame.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Barrier {
+    /// Roblox asks the person something: neither keys nor clicks go in.
+    Question,
+    /// The place lies under something of Roblox's: no press begins there.
+    Cover,
+}
+
 /// Holds keys and the pointer for an act, and lets go the moment the person
 /// uses their own.
 #[derive(Default)]
@@ -78,13 +94,24 @@ pub struct Pilot {
     point: Option<Pos2>,
     button: bool,
     queued: Vec<Event>,
+    /// What the game has been given so far, without what is still queued.
+    given_keys: BTreeSet<Key>,
+    given_press: Option<Pos2>,
+    refused: bool,
     seen: Option<Pos2>,
     drift: f32,
 }
 
+/// Outside of every window, where a held button is let go without pressing.
+const AWAY: Pos2 = Pos2::new(-50.0, -50.0);
+
 impl Pilot {
     /// Holds what `json` names for the next frame and releases everything else.
-    pub fn steer(&mut self, json: &str, touch: bool) -> Result<(), String> {
+    /// Returns false when the last one was refused, which ends the act.
+    pub fn steer(&mut self, json: &str, touch: bool) -> Result<bool, String> {
+        if std::mem::take(&mut self.refused) {
+            return Ok(false);
+        }
         let hold: Hold = serde_json::from_str(json).map_err(|error| error.to_string())?;
         if !self.active {
             self.active = true;
@@ -128,7 +155,7 @@ impl Pilot {
         if !hold.text.is_empty() {
             self.queued.push(Event::Text(hold.text));
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Lets go of everything. Safe to call at any time.
@@ -138,12 +165,28 @@ impl Pilot {
         }
         self.lift(touch);
         self.active = false;
+        self.refused = false;
     }
 
-    /// Adds the held input to a frame. Returns true when the person took over in it.
-    pub fn merge(&mut self, raw: &mut egui::RawInput, touch: bool) -> bool {
+    /// Adds the held input to a frame. `barrier` tells what is in the way of a
+    /// press at a point, or of anything without one, on the screen that the
+    /// frame is drawn from. Returns true when the person took over in it.
+    pub fn merge(&mut self, raw: &mut egui::RawInput, touch: bool, barrier: impl Fn(Option<Pos2>) -> Option<Barrier>) -> bool {
         let taken = self.active && raw.events.iter().any(|event| self.personal(event));
-        if taken {
+        let gives = self.queued.iter().any(|event| matches!(event, Event::Key { pressed: true, .. } | Event::Text(_) | Event::MouseWheel { .. }));
+        let press = self.queued.iter().find_map(|event| match event {
+            Event::PointerButton { pos, pressed: true, .. } => Some(*pos),
+            _ => None,
+        });
+        let holds = gives || press.is_some() || self.given_press.is_some() || !self.given_keys.is_empty();
+        if holds && barrier(press).is_some_and(|barrier| barrier == Barrier::Question || press.is_some()) {
+            self.withdraw(touch);
+            self.refused = self.active;
+            self.active = false;
+        } else if taken {
+            if press.is_some() {
+                self.withdraw(touch);
+            }
             self.release(touch);
         }
         if self.active {
@@ -151,9 +194,54 @@ impl Pilot {
             raw.focused = true;
             raw.events.retain(|event| !matches!(event, Event::WindowFocused(_) | Event::PointerMoved(_) | Event::PointerGone));
         }
+        // A press and its release never share a frame, in which a window could open between them.
+        let mut down = false;
+        let release = self.queued.iter().position(|event| match event {
+            Event::PointerButton { pressed: true, .. } => {
+                down = true;
+                false
+            }
+            Event::PointerButton { .. } => down,
+            _ => false,
+        });
+        let now = release.unwrap_or(self.queued.len());
+        let events: Vec<Event> = self.queued.drain(..now).collect();
+        for event in &events {
+            match event {
+                Event::Key { key, pressed: true, .. } => {
+                    self.given_keys.insert(*key);
+                }
+                Event::Key { key, .. } => {
+                    self.given_keys.remove(key);
+                }
+                Event::PointerButton { pos, pressed, .. } => self.given_press = pressed.then_some(*pos),
+                _ => {}
+            }
+        }
         // Releases come before what the person just pressed.
-        raw.events.splice(0..0, self.queued.drain(..));
+        raw.events.splice(0..0, events);
         taken
+    }
+
+    /// Takes back what the game has not seen yet and lets go of what it has,
+    /// the button away from everything that it could press.
+    fn withdraw(&mut self, touch: bool) {
+        self.queued.clear();
+        self.keys.clear();
+        for key in self.given_keys.clone() {
+            self.key(key, false);
+        }
+        self.button = false;
+        if self.point.take().is_some() {
+            if self.given_press.is_some() {
+                self.queued.push(Event::PointerMoved(AWAY));
+                if touch {
+                    self.touch(AWAY, TouchPhase::Move);
+                }
+                self.press(AWAY, false, touch);
+            }
+            self.queued.push(Event::PointerGone);
+        }
     }
 
     pub fn active(&self) -> bool {
@@ -226,6 +314,10 @@ impl Pilot {
 mod tests {
     use super::*;
 
+    fn free(_: Option<Pos2>) -> Option<Barrier> {
+        None
+    }
+
     fn pressed(key: Key) -> Event {
         Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers: Modifiers::NONE }
     }
@@ -245,17 +337,17 @@ mod tests {
         let mut pilot = Pilot::default();
         let mut raw = egui::RawInput { focused: false, ..Default::default() };
         pilot.steer(r#"{"keys":["W","Space"]}"#, false).unwrap();
-        assert!(!pilot.merge(&mut raw, false));
+        assert!(!pilot.merge(&mut raw, false, free));
         assert!(raw.focused);
         assert_eq!(keys(&raw), [(Key::Space, true), (Key::W, true)]);
         let mut raw = egui::RawInput::default();
         pilot.steer(r#"{"keys":["W"]}"#, false).unwrap();
-        pilot.merge(&mut raw, false);
+        pilot.merge(&mut raw, false, free);
         assert_eq!(keys(&raw), [(Key::Space, false)]);
         let mut raw = egui::RawInput::default();
         pilot.release(false);
         pilot.release(false);
-        pilot.merge(&mut raw, false);
+        pilot.merge(&mut raw, false, free);
         assert_eq!(keys(&raw), [(Key::W, false)]);
     }
 
@@ -263,9 +355,9 @@ mod tests {
     fn the_persons_own_key_takes_over_in_the_same_frame() {
         let mut pilot = Pilot::default();
         pilot.steer(r#"{"keys":["W"]}"#, false).unwrap();
-        pilot.merge(&mut egui::RawInput::default(), false);
+        pilot.merge(&mut egui::RawInput::default(), false, free);
         let mut raw = egui::RawInput { events: vec![pressed(Key::W)], ..Default::default() };
-        assert!(pilot.merge(&mut raw, false));
+        assert!(pilot.merge(&mut raw, false, free));
         assert!(!pilot.active());
         assert_eq!(keys(&raw), [(Key::W, false), (Key::W, true)]);
     }
@@ -277,8 +369,10 @@ mod tests {
             let mut raw = egui::RawInput::default();
             for hold in [r#"{"point":[5,50],"button":true}"#, r#"{"point":[5,20],"button":true}"#, r#"{"point":[5,20]}"#] {
                 pilot.steer(hold, touch).unwrap();
+                let mut frame = egui::RawInput::default();
+                pilot.merge(&mut frame, touch, free);
+                raw.events.extend(frame.events);
             }
-            pilot.merge(&mut raw, touch);
             raw.events
                 .iter()
                 .filter_map(|event| match event {
@@ -296,8 +390,88 @@ mod tests {
         let mut pilot = Pilot::default();
         pilot.steer(r#"{"point":[5,5],"button":true}"#, true).unwrap();
         let moved = |x| egui::RawInput { events: vec![Event::PointerMoved(Pos2::new(x, 0.0))], ..Default::default() };
-        assert!(!pilot.merge(&mut moved(100.0), true));
-        assert!(!pilot.merge(&mut moved(110.0), true));
-        assert!(pilot.merge(&mut moved(200.0), true));
+        assert!(!pilot.merge(&mut moved(100.0), true, free));
+        assert!(!pilot.merge(&mut moved(110.0), true, free));
+        assert!(pilot.merge(&mut moved(200.0), true, free));
+    }
+
+    /// The presses and releases of a frame, with where they are.
+    fn clicks(raw: &egui::RawInput) -> Vec<(bool, Pos2)> {
+        raw.events
+            .iter()
+            .filter_map(|event| match event {
+                Event::PointerButton { pressed, pos, .. } => Some((*pressed, *pos)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    const CLICK: &str = r#"{"point":[5,5],"button":true}"#;
+
+    #[test]
+    fn a_question_that_opens_before_the_click_arrives_stops_it() {
+        for touch in [false, true] {
+            let mut pilot = Pilot::default();
+            let mut raw = egui::RawInput::default();
+            pilot.steer(CLICK, touch).unwrap();
+            pilot.merge(&mut raw, touch, |_| Some(Barrier::Question));
+            assert!(clicks(&raw).is_empty());
+            assert!(!raw.events.iter().any(|event| matches!(event, Event::Touch { .. })));
+            assert!(!pilot.steer(CLICK, touch).unwrap(), "the act ends");
+            let mut raw = egui::RawInput::default();
+            assert!(pilot.steer(CLICK, touch).unwrap());
+            pilot.merge(&mut raw, touch, free);
+            assert_eq!(clicks(&raw), [(true, Pos2::new(5.0, 5.0))], "and the next one works again");
+        }
+    }
+
+    #[test]
+    fn a_question_lets_go_of_what_is_held_away_from_it() {
+        let mut pilot = Pilot::default();
+        pilot.steer(r#"{"keys":["W"],"point":[5,5],"button":true}"#, true).unwrap();
+        pilot.merge(&mut egui::RawInput::default(), true, free);
+        let mut raw = egui::RawInput::default();
+        pilot.steer(r#"{"keys":["W"],"point":[5,5]}"#, true).unwrap();
+        pilot.merge(&mut raw, true, |_| Some(Barrier::Question));
+        assert_eq!(keys(&raw), [(Key::W, false)]);
+        assert_eq!(clicks(&raw), [(false, AWAY)]);
+        assert!(!raw.events.iter().any(|event| matches!(event, Event::Touch { phase: TouchPhase::Start, .. })));
+        assert!(!raw.events.iter().any(|event| matches!(event, Event::Touch { pos, .. } if *pos != AWAY)));
+    }
+
+    #[test]
+    fn the_person_can_press_while_a_question_holds_the_act_back() {
+        let own = Event::PointerButton { pos: Pos2::new(9.0, 9.0), button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE };
+        let mut pilot = Pilot::default();
+        pilot.steer(CLICK, false).unwrap();
+        let mut raw = egui::RawInput { events: vec![own], ..Default::default() };
+        pilot.merge(&mut raw, false, |_| Some(Barrier::Question));
+        assert_eq!(clicks(&raw), [(true, Pos2::new(9.0, 9.0))]);
+    }
+
+    #[test]
+    fn a_cover_stops_a_press_but_not_a_walk() {
+        let cover = |at: Option<Pos2>| at.map(|_| Barrier::Cover);
+        let mut pilot = Pilot::default();
+        let mut raw = egui::RawInput::default();
+        pilot.steer(r#"{"keys":["W"]}"#, false).unwrap();
+        pilot.merge(&mut raw, false, cover);
+        assert_eq!(keys(&raw), [(Key::W, true)]);
+        let mut raw = egui::RawInput::default();
+        pilot.steer(CLICK, false).unwrap();
+        pilot.merge(&mut raw, false, cover);
+        assert!(clicks(&raw).is_empty());
+    }
+
+    #[test]
+    fn a_press_and_its_release_take_two_frames() {
+        let mut pilot = Pilot::default();
+        pilot.steer(CLICK, false).unwrap();
+        pilot.steer(r#"{"point":[5,5]}"#, false).unwrap();
+        let (mut first, mut second) = (egui::RawInput::default(), egui::RawInput::default());
+        pilot.merge(&mut first, false, free);
+        pilot.merge(&mut second, false, |_| Some(Barrier::Question));
+        assert_eq!(clicks(&first), [(true, Pos2::new(5.0, 5.0))]);
+        assert_eq!(clicks(&second), [(false, AWAY)]);
     }
 }
