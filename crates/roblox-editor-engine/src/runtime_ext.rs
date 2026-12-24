@@ -1848,6 +1848,8 @@ struct QueryCache {
     scratch_touched: rustc_hash::FxHashSet<Ref>,
     scratch_touched_order: Vec<Ref>,
     scratch_marks: Vec<doc::Mark>,
+    /// Parts a sync found changed, for the spatial grid (`note_moved`).
+    scratch_moved: Vec<Ref>,
     cached_terrain_seq: u64,
     /// Whether a class is a BasePart (a query part when under Workspace):
     /// property marks of other instances (a rig's Bones, Attachments) are
@@ -2782,7 +2784,10 @@ fn query_parts(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
         c.parts = std::rc::Rc::new(parts);
         c.doc_id = d.id;
         c.terrain_valid = false;
+        crate::spatial_grid::note_all(lua, d);
     } else if !m.is_empty() {
+        let mut moved = std::mem::take(&mut c.scratch_moved);
+        moved.clear();
         let mut touched = std::mem::take(&mut c.scratch_touched);
         let mut touched_order = std::mem::take(&mut c.scratch_touched_order);
         touched.clear();
@@ -2854,6 +2859,9 @@ fn query_parts(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
                             // times without ever entering Workspace).
                             if query_root(d, r) == ws {
                                 push_touched(r);
+                            } else {
+                                // (A WorldModel's part has a grid of its own.)
+                                moved.push(r);
                             }
                         }
                     }
@@ -2963,6 +2971,7 @@ fn query_parts(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
                         || old.anchored != p.anchored
                         || old_off != new_off)
                 {
+                    moved.push(p.r);
                     if let Some(grid) = grid {
                         grid.waiting.insert(p.r);
                     }
@@ -2976,6 +2985,8 @@ fn query_parts(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
                     *grid = None;
                 }
             }
+            crate::spatial_grid::note_placed(lua, d, &touched_order);
+            moved.extend_from_slice(&touched_order);
             for r in touched_order.drain(..) {
                 match (qpart(d, r), index.get(&r).copied()) {
                     (Some(p), Some(i)) => parts[i] = p,
@@ -2997,6 +3008,8 @@ fn query_parts(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
         }
         c.scratch_touched = touched;
         c.scratch_touched_order = touched_order;
+        crate::spatial_grid::note_moved(lua, d, &moved);
+        c.scratch_moved = moved;
     }
     m.clear();
     if m.capacity() > 16_384 {
@@ -4489,6 +4502,7 @@ fn overlap_once(
         (raw_lo, raw_hi, false)
     };
     let is_workspace = world(lua)?.d().workspace() == Some(root);
+    query_parts(lua)?;
     if !is_workspace {
         let w = world(lua)?;
         let d = w.d();
@@ -4530,7 +4544,6 @@ fn overlap_once(
         return Ok(out);
     }
 
-    query_parts(lua)?;
     let mut out = Vec::new();
     let mut gridded = false;
     {
