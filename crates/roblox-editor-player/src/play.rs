@@ -19,8 +19,8 @@ use mlua::Value;
 use rbx_dom_weak::types::{Ref, Variant};
 use rbx_dom_weak::{ustr, InstanceBuilder};
 
-use crate::pad_menu::Taker;
 use crate::game::{Game, GameHost};
+use crate::pad_menu::Taker;
 use roblox_editor_render::camera::{Camera, CameraMode};
 use roblox_editor_core::doc::{self, Document};
 use roblox_editor_core::log::Level;
@@ -11782,9 +11782,13 @@ mod client_start_order_tests {
         // (the mouse takes over from the controller)
         game.play.as_mut().unwrap().game.uis_mouse.push((1, true, false));
         seconds(&mut game, &mut frame, 1);
-        roblox_editor_engine::gui::share().selection_visible = false;
         ask(&mut game, &mut frame);
         seconds(&mut game, &mut frame, 3);
+        {
+            // (the setting for `\` is read from this machine as the game first asks for it)
+            let mut shared = roblox_editor_engine::gui::share();
+            (shared.selection_visible, shared.ui_nav_toggle_disabled) = (false, false);
+        }
         frame(&mut game, vec![key(egui::Key::Enter)]);
         assert!(words(&game).is_some_and(|words| words.contains("Send 20 Robux")), "Enter alone answers nothing");
         // (a person's presses are frames apart, a selection shows a frame later)
