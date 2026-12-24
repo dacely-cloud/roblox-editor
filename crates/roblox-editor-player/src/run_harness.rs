@@ -68,6 +68,8 @@ pub struct RunHarness {
     pub run_frames: Vec<(f32, f32)>,
     pub run_last: Option<Instant>,
     pub run_playing: bool,
+    /// What the place's scripts cost in Play (--result of a run without pictures).
+    pub scripts: script_costs::ScriptCosts,
     pub finished: bool,
     /// Seconds the (Edit state) schedule was held by a harness wait for an
     /// event (`toolbox:await-ask`): actions, shots and the end come that
@@ -135,6 +137,7 @@ impl RunHarness {
 }
 
 mod report;
+pub mod script_costs;
 
 impl RunHarness {
     pub fn tick_before_shot(&mut self, game: &mut Game, last_work_ms: f32) -> Option<&'static str> {
@@ -173,6 +176,12 @@ impl RunHarness {
             }
             if let Some(last) = self.run_last.replace(now) {
                 self.run_frames.push(((now - last).as_secs_f32() * 1000.0, last_work_ms));
+            }
+        }
+        // Pictures take most of a step's time, so shares of a step mean nothing beside them.
+        if self.no_render && self.result.is_some() && self.play_started.is_some() && game.is_playing() {
+            if let Some(now) = self.now() {
+                self.scripts.frame(now, last_work_ms);
             }
         }
         if self.finished {

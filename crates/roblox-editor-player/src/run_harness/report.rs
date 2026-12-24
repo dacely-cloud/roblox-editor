@@ -45,6 +45,9 @@ impl RunHarness {
             if let Some(motion) = roblox_editor_engine::runtime::motion::finish() {
                 body["motion"] = motion;
             }
+            if let Some(costs) = self.scripts.report() {
+                body["script_costs"] = costs;
+            }
             let process = body
                 .as_object_mut()
                 .unwrap()
