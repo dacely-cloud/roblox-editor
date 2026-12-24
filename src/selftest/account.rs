@@ -306,12 +306,13 @@ impl SelfTest {
         ok &= loaded;
         match fit {
             Some(roblox_editor_render::wrap::Lookup::Ready(fit)) => {
+                let pieces: Vec<_> = fit.garments.iter().flat_map(|g| g.pieces()).collect();
                 let parts: std::collections::HashSet<_> =
-                    fit.pieces.iter().map(|p| p.part).collect();
+                    pieces.iter().map(|p| p.part).collect();
                 // How much of the garment lies outside each body part's box
                 // (a fitted jacket covers the body rather than sinking in).
                 let (mut outside, mut total) = (0usize, 0usize);
-                for p in &fit.pieces {
+                for p in &pieces {
                     let size =
                         roblox_editor_render::scene::vec3_of(doc.prop(p.part, "Size")).unwrap_or(glam::Vec3::ONE);
                     for v in &p.positions {
@@ -329,7 +330,7 @@ impl SelfTest {
                 let (hits, n) = fit.matched.first().copied().unwrap_or((0, 0));
                 notes.push(format!(
                     "fitted: {hits} of {n} inner-cage points paired with the body cages by UV, {} pieces on {} body parts, {:.0}% of the garment's vertices outside the body boxes",
-                    fit.pieces.len(),
+                    pieces.len(),
                     parts.len(),
                     frac * 100.0
                 ));

@@ -25,13 +25,14 @@
 //! The body part is then drawn from a copy of its mesh without those faces
 //! (a generated `rbxtemp://roblox-editor/hsr/…` mesh with the same bounds).
 
-use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::collections::HashSet;
+use std::sync::Arc;
 
 use glam::{Vec2, Vec3};
 use rbx_dom_weak::types::{Ref, Variant};
 
 use roblox_editor_core::doc::Document;
+use crate::clothing::{Desk, Parsed, Work};
 use crate::scene::content_string;
 
 /// An HSR asset's blob, parsed.
@@ -101,19 +102,13 @@ fn uv_key(uv: Vec2) -> (i64, i64) {
     ((uv.x * 1e4).round() as i64, (uv.y * 1e4).round() as i64)
 }
 
-/// An HSR asset by id: downloaded (public), its HiddenSurfaceRemovalAsset's
-/// blob parsed.
-fn load(id: u64) -> Result<Arc<Hsr>, String> {
-    static CACHE: OnceLock<Mutex<HashMap<u64, Arc<Hsr>>>> = OnceLock::new();
-    if let Some(h) = CACHE.get_or_init(Default::default).lock().ok().and_then(|c| c.get(&id).cloned()) {
-        return Ok(h);
-    }
-    let bytes = roblox_editor_core::assets::public_cached(id)?;
-    let dom = Document::decode(&bytes)?;
+/// An HSR asset's bytes: its HiddenSurfaceRemovalAsset's blob, parsed.
+fn read_hsr(bytes: &[u8]) -> Result<Hsr, String> {
+    let dom = Document::decode(bytes)?;
     let inst = dom
         .descendants()
         .find(|i| i.class == "HiddenSurfaceRemovalAsset")
-        .ok_or_else(|| format!("HSR {id}: no HiddenSurfaceRemovalAsset"))?;
+        .ok_or("no HiddenSurfaceRemovalAsset")?;
     let blob = |k: &str| -> Vec<u8> {
         match inst.properties.iter().find(|(n, _)| n.as_str() == k).map(|(_, v)| v) {
             Some(Variant::BinaryString(b)) => AsRef::<[u8]>::as_ref(b).to_vec(),
@@ -121,32 +116,65 @@ fn load(id: u64) -> Result<Arc<Hsr>, String> {
             _ => Vec::new(),
         }
     };
-    let h = Arc::new(parse(&blob("HSRData"), &blob("HSRMeshIdData")).ok_or_else(|| format!("HSR {id}: unreadable data"))?);
-    if let Ok(mut c) = CACHE.get_or_init(Default::default).lock() {
-        c.insert(id, h.clone());
-    }
-    Ok(h)
+    parse(&blob("HSRData"), &blob("HSRMeshIdData")).ok_or_else(|| "unreadable HSR data".into())
+}
+
+fn load(id: u64) -> Result<Arc<Hsr>, String> {
+    static READ: Parsed<Hsr> = Parsed::new(256);
+    READ.get(&roblox_editor_core::assets::public_cached(id)?, read_hsr).map_err(|e| format!("HSR {id}: {e}"))
+}
+
+fn cage_uvs(id: &str) -> Result<Arc<Vec<Vec2>>, String> {
+    static READ: Parsed<Vec<Vec2>> = Parsed::new(256);
+    READ.get(&roblox_editor_core::assets::content_blocking(id)?, |bytes| raw_uvs(bytes).ok_or_else(|| "cage format".into()))
+}
+
+fn content_id(asset: u64) -> String {
+    format!("rbxassetid://{asset}")
 }
 
 /// One garment's part in a body part's HSR.
-#[derive(Clone)]
 struct Garment {
     hsr: u64,
     mesh: Option<u64>,
     inner: String,
 }
 
-#[derive(Clone)]
-enum State {
-    Pending,
-    /// See wrap.rs `State::Awaiting`.
-    Awaiting(u64),
-    Ready(Option<String>),
+/// A body part to draw without the faces its garments hide.
+pub(crate) struct Trim {
+    mesh: String,
+    hsr: u64,
+    cage: String,
+    garments: Vec<Garment>,
 }
 
-fn states() -> &'static Mutex<HashMap<String, State>> {
-    static S: OnceLock<Mutex<HashMap<String, State>>> = OnceLock::new();
-    S.get_or_init(Default::default)
+impl Work for Trim {
+    /// The trimmed mesh's id, or None when nothing is hidden.
+    type Made = Option<String>;
+    const NAME: &'static str = "hsr";
+
+    fn desk() -> &'static Desk<Self> {
+        static DESK: Desk<Trim> = Desk::new();
+        &DESK
+    }
+
+    fn contents(&self) -> Vec<String> {
+        let garments = self.garments.iter().flat_map(|g| [content_id(g.hsr), g.inner.clone()]);
+        [self.mesh.clone(), self.cage.clone(), content_id(self.hsr)].into_iter().chain(garments).collect()
+    }
+
+    fn run(&self) -> Self::Made {
+        let mesh = hidden_mesh(self).unwrap_or_else(|e| {
+            if std::env::var_os("ROBLOX_EDITOR_HSR_TRACE").is_some() {
+                eprintln!("hsr: {e}");
+            }
+            None
+        })?;
+        let hash = blake3::hash(&mesh).to_hex().to_string();
+        let id = format!("rbxtemp://roblox-editor/hsr/{}", &hash[..32]);
+        roblox_editor_core::assets::register_generated(&id, mesh);
+        Some(id)
+    }
 }
 
 pub enum Look {
@@ -206,57 +234,12 @@ pub fn body_mesh(doc: &Document, part: Ref, mesh_id: &str) -> Look {
         "{mesh_id}|{body_hsr}|{cage}|{}",
         garments.iter().map(|g| format!("{}:{:?}:{}", g.hsr, g.mesh, g.inner)).collect::<Vec<_>>().join(",")
     );
-    let mut s = states().lock().unwrap_or_else(|e| e.into_inner());
-    match s.get(&key) {
-        Some(State::Ready(Some(id))) => return Look::Ready(id.clone()),
-        Some(State::Ready(None)) => return Look::None,
-        Some(State::Pending) => return Look::Pending,
-        Some(State::Awaiting(seen)) if *seen == roblox_editor_core::studio_vfs::rbx_asset_inserts() => return Look::Pending,
-        Some(State::Awaiting(_)) | None => {}
+    let job = || Trim { mesh: mesh_id.to_string(), hsr: body_hsr, cage: cage.clone(), garments };
+    match Trim::desk().ask(key, job) {
+        Some(Some(id)) => Look::Ready(id),
+        Some(None) => Look::None,
+        None => Look::Pending,
     }
-    s.insert(key.clone(), State::Pending);
-    drop(s);
-    let mesh_id = mesh_id.to_string();
-    let mut ids: Vec<String> = vec![mesh_id.clone(), cage.clone(), format!("rbxassetid://{body_hsr}")];
-    for g in &garments {
-        ids.push(format!("rbxassetid://{}", g.hsr));
-        ids.push(g.inner.clone());
-    }
-    ids.sort();
-    ids.dedup();
-    #[cfg(not(target_arch = "wasm32"))]
-    std::thread::Builder::new()
-        .name("hsr".into())
-        .spawn(move || {
-            let state = finished(&ids, &mesh_id, body_hsr, &cage, &garments);
-            states().lock().unwrap_or_else(|e| e.into_inner()).insert(key, state);
-            crate::wrap::bump_generation();
-        })
-        .ok();
-    #[cfg(target_arch = "wasm32")]
-    wasm_bindgen_futures::spawn_local(async move {
-        for id in &ids {
-            let _ = roblox_editor_core::assets::prefetch_content_async(id).await;
-        }
-        roblox_editor_core::studio_vfs::sleep_ms(0).await;
-        let state = finished(&ids, &mesh_id, body_hsr, &cage, &garments);
-        states().lock().unwrap_or_else(|e| e.into_inner()).insert(key, state);
-        crate::wrap::bump_generation();
-    });
-    Look::Pending
-}
-
-/// The trimmed mesh, or what it waits for.
-fn finished(ids: &[String], mesh_id: &str, body_hsr: u64, cage: &str, garments: &[Garment]) -> State {
-    if let Some(seen) = crate::wrap::awaiting(ids) {
-        return State::Awaiting(seen);
-    }
-    State::Ready(hidden_mesh(mesh_id, body_hsr, cage, garments).unwrap_or_else(|e| {
-        if std::env::var_os("ROBLOX_EDITOR_HSR_TRACE").is_some() {
-            eprintln!("hsr: {e}");
-        }
-        None
-    }))
 }
 
 /// The faces of a body mesh its garments hide (indices of the render
@@ -279,18 +262,19 @@ pub fn hidden_faces(body: &Hsr, mesh: u64, body_cage_uvs: &[Vec2], covered: &Has
     )
 }
 
-fn hidden_mesh(mesh_id: &str, body_hsr: u64, cage: &str, garments: &[Garment]) -> Result<Option<String>, String> {
-    let mesh_no = asset_number(mesh_id).ok_or("no mesh id")?;
-    let body = load(body_hsr)?;
-    let cage_uvs = raw_uvs(&roblox_editor_core::assets::content_blocking(cage)?).ok_or("cage format")?;
+/// The bytes of the job's body mesh without the hidden faces; None when all stay.
+fn hidden_mesh(job: &Trim) -> Result<Option<Vec<u8>>, String> {
+    let mesh_no = asset_number(&job.mesh).ok_or("no mesh id")?;
+    let body = load(job.hsr)?;
+    let body_uvs = cage_uvs(&job.cage)?;
     let mut covered = HashSet::new();
-    for g in garments {
+    for g in &job.garments {
         let Ok(h) = load(g.hsr) else { continue };
         // The data is for the garment's own mesh only.
         if g.mesh.is_none() || h.mesh_ids.first() != g.mesh.as_ref() {
             continue;
         }
-        let Some(uvs) = roblox_editor_core::assets::content_blocking(&g.inner).ok().and_then(|b| raw_uvs(&b)) else { continue };
+        let Ok(uvs) = cage_uvs(&g.inner) else { continue };
         for (k, c) in h.covered.iter().enumerate() {
             if *c {
                 if let Some(uv) = uvs.get(k) {
@@ -299,15 +283,15 @@ fn hidden_mesh(mesh_id: &str, body_hsr: u64, cage: &str, garments: &[Garment]) -
             }
         }
     }
-    let Some(hide) = hidden_faces(&body, mesh_no, &cage_uvs, &covered) else { return Ok(None) };
+    let Some(hide) = hidden_faces(&body, mesh_no, &body_uvs, &covered) else { return Ok(None) };
     if !hide.iter().any(|h| *h) {
         return Ok(None);
     }
-    let bytes = roblox_editor_core::assets::content_blocking(mesh_id)?;
+    let bytes = roblox_editor_core::assets::content_blocking(&job.mesh)?;
     let m = roblox_editor_core::mesh::parse(&bytes)?;
     let tris = m.positions.len() / 3;
     let keep: Vec<usize> = (0..tris).filter(|t| !hide.get(*t).copied().unwrap_or(false)).collect();
-    let b = if let Some(sk) = &m.skin {
+    Ok(Some(if let Some(sk) = &m.skin {
         if sk.bones.len() > 255 {
             return Ok(None);
         }
@@ -315,11 +299,7 @@ fn hidden_mesh(mesh_id: &str, body_hsr: u64, cage: &str, garments: &[Garment]) -
         encode_trimmed_skinned(&m, sk, &keep, facs.as_ref())
     } else {
         encode_trimmed_unskinned(&m, &keep)
-    };
-    let hash = blake3::hash(&b).to_hex().to_string();
-    let id = format!("rbxtemp://roblox-editor/hsr/{}", &hash[..32]);
-    roblox_editor_core::assets::register_generated(&id, b);
-    Ok(Some(id))
+    }))
 }
 
 /// A version 2.00 copy without the hidden faces, plus a zero-area triangle
@@ -623,5 +603,104 @@ mod probe {
                 break;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod outfit {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn print_fit(doc: &Document, body: Ref) {
+        let start = Instant::now();
+        let fit = loop {
+            match crate::wrap::fitted(doc, body) {
+                crate::wrap::Lookup::Pending => std::thread::sleep(Duration::from_millis(1)),
+                crate::wrap::Lookup::Ready(fit) => break fit,
+                crate::wrap::Lookup::Failed(e) => panic!("{e}"),
+                crate::wrap::Lookup::None => panic!("no clothing"),
+            }
+        };
+        println!("fitted in {:?}, {:?}", start.elapsed(), fit.matched);
+        for g in &fit.garments {
+            let (b, mut h) = (&g.base, blake3::Hasher::new());
+            h.update(bytemuck::cast_slice(&b.positions));
+            h.update(bytemuck::cast_slice(&b.normals));
+            h.update(bytemuck::cast_slice(&b.uvs));
+            h.update(bytemuck::cast_slice(&[b.extent, b.center]));
+            h.update(bytemuck::cast_slice(&b.skin.corner_bones));
+            h.update(bytemuck::cast_slice(&b.skin.corner_weights));
+            for bone in &b.skin.bones {
+                h.update(bytemuck::cast_slice(&[bone.pos, bone.rot.x_axis, bone.rot.y_axis, bone.rot.z_axis]));
+            }
+            println!("garment of {} corners, {} bones: {}", b.positions.len(), g.parts.len(), h.finalize().to_hex());
+        }
+    }
+
+    /// A character's trimmed body and fitted clothing, as one hash each, and
+    /// how long they took:
+    /// `OUTFIT=body.rbxm,garment.rbxm cargo test hsr::outfit -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn prints_hashes() {
+        let Ok(files) = std::env::var("OUTFIT") else { return };
+        let mut paths = files.split(',');
+        let mut dom = Document::decode(&std::fs::read(paths.next().unwrap()).unwrap()).unwrap();
+        let body = dom.descendants().find(|i| i.class == "Model").unwrap().referent();
+        for path in paths {
+            let garment = Document::decode(&std::fs::read(path).unwrap()).unwrap();
+            let accessory = garment.descendants().find(|i| i.class == "Accessory").unwrap().referent();
+            let copy = garment.clone_into_external(accessory, &mut dom);
+            dom.transfer_within(copy, body);
+        }
+        let mut doc = Document::from_play_dom(dom, "outfit".into());
+        let layers: Vec<(Ref, Ref)> = doc
+            .dom
+            .descendants()
+            .filter(|i| i.class == "WrapLayer")
+            .map(|i| (i.referent(), i.parent()))
+            .collect();
+        let parts: Vec<(Ref, String, String)> = doc
+            .dom
+            .descendants()
+            .filter(|i| i.class == "MeshPart" && i.parent() == body)
+            .map(|i| (i.referent(), i.name.clone(), content(&doc, i.referent(), &["MeshContent", "MeshId"]).unwrap()))
+            .collect();
+        let start = Instant::now();
+        for (part, name, mesh) in &parts {
+            let look = loop {
+                match body_mesh(&doc, *part, mesh) {
+                    Look::Pending => std::thread::sleep(Duration::from_millis(1)),
+                    Look::Ready(id) => break id,
+                    Look::None => break "whole".into(),
+                }
+            };
+            println!("{name}: {look}");
+        }
+        println!("trimmed in {:?}", start.elapsed());
+        // (AutoSkin: the garment's own weights, then the body's)
+        for auto_skin in [0, 2] {
+            for (layer, handle) in &layers {
+                doc.set_prop_live(*layer, rbx_dom_weak::ustr("AutoSkin"), Variant::Enum(rbx_dom_weak::types::Enum::from_u32(auto_skin)));
+                // A file that isn't at hand: another of the garment's stands in for it.
+                let files = [(*handle, ["MeshContent", "MeshId"]), (*layer, ["CageMeshContent", "CageMeshId"]), (*layer, ["ReferenceMeshContent", "ReferenceMeshId"])];
+                let there = |id: &String| roblox_editor_core::assets::content_blocking(id).is_ok();
+                let any = files.iter().filter_map(|(r, names)| content(&doc, *r, names)).find(there).unwrap();
+                for (r, names) in files {
+                    if content(&doc, r, &names).is_some_and(|id| there(&id)) {
+                        continue;
+                    }
+                    println!("{}: not here", names[1]);
+                    doc.dom.get_by_ref_mut(r).unwrap().properties.remove(&rbx_dom_weak::ustr(names[0]));
+                    doc.set_prop_live(r, rbx_dom_weak::ustr(names[1]), Variant::ContentId(any.as_str().into()));
+                }
+            }
+            print_fit(&doc, body);
+        }
+        let start = Instant::now();
+        for _ in 0..1000 {
+            std::hint::black_box(crate::wrap::fitted(&doc, body));
+        }
+        println!("looked up in {:?}", start.elapsed() / 1000);
     }
 }
