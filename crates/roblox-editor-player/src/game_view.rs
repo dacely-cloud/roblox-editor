@@ -4578,11 +4578,19 @@ impl Game {
             match self.assets.content(id, doc_dir.as_deref()) {
                 roblox_editor_core::assets::Fetch::Ready(b) => bytes.push(b),
                 roblox_editor_core::assets::Fetch::Pending => pending = true,
-                roblox_editor_core::assets::Fetch::Unavailable(_) => {}
+                // (a preview's host may still bring a file that is missing now)
+                roblox_editor_core::assets::Fetch::Unavailable(_) => {
+                    pending |= roblox_editor_core::assets::preview_delivery::waiting(id, true);
+                }
             }
         }
         if pending {
             self.lighting.sky_failed = true;
+            // Until the first sky is here the gradient one stands in.
+            if self.lighting.sky_key.is_empty() {
+                self.lighting.sky_key = key;
+                self.apply_sky(None);
+            }
             return;
         }
         self.lighting.sky_key = key.clone();
