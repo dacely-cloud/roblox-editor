@@ -2034,20 +2034,35 @@ mod tests {
         };
         let names = |seen: &Seen| seen.iter().map(|x| x.0.clone()).collect::<Vec<_>>().join("");
         assert_eq!(names(&seen(&game)), "ABCDEF");
+        const IN_ANOTHER: &str = "a limb put into another's model";
+        const GIVEN: &str = "a limb joined to another";
         let edits = [
             ("an NPC and another's limb removed", "ABCDE", "workspace.F:Destroy() workspace.E.Torso['Left Shoulder']:Destroy() workspace.E['Left Arm']:Destroy()"),
-            ("a limb given to another", "ABCDE", "workspace.A['Right Arm'].Parent = workspace.B"),
+            // (it hangs from its joint, in whichever model it lies)
+            (IN_ANOTHER, "ABCDE", "_G.arm = workspace.A['Right Arm'] _G.arm.Parent = workspace.B"),
+            (GIVEN, "ABCDE", "workspace.A.Torso['Right Shoulder']:Destroy() local j = Instance.new('Motor6D') j.Part0, j.Part1, j.C0, j.Parent = workspace.B.Torso, _G.arm, CFrame.new(0, 3, 0), workspace.B.Torso"),
             ("outside welds removed with a character's", "ABCD", "workspace.E:Destroy() workspace.AWeld:Destroy() workspace.BWeld:Destroy()"),
             ("a Humanoid removed, its model stays", "ABD", "workspace.C.Humanoid:Destroy() workspace.D.Torso['Left Hip']:Destroy() workspace.D['Left Leg']:Destroy()"),
             ("a model taken out and put back", "ABD", "local m = workspace.D m.Parent = nil workspace.A.Torso['Left Shoulder']:Destroy() workspace.A['Left Arm']:Destroy() m.Parent = workspace"),
         ];
+        let arm = {
+            let d = &game.doc;
+            let is = |i: &&rbx_dom_weak::Instance| i.name == "Right Arm" && d.dom.get_by_ref(i.parent()).unwrap().name == "A";
+            d.dom.descendants_of(d.workspace().unwrap()).find(is).unwrap().referent()
+        };
         let mut before = seen(&game);
         for (what, left, edit) in edits {
             assert_eq!(game.run_luau(Side::Server, edit), None, "{what}");
             tick(&mut game, 3);
             let found = seen(&game);
             assert_eq!(names(&found), left, "{what}");
-            assert_ne!(found, before, "{what}: nothing changed");
+            if what == IN_ANOTHER || what == GIVEN {
+                let has = |name: &str| found.iter().any(|n| n.0 == name && n.1.contains(&arm) && n.2.contains(&arm));
+                assert_eq!((has("A"), has("B")), (what == IN_ANOTHER, what == GIVEN), "{what}: whose is the arm");
+            }
+            if what != IN_ANOTHER {
+                assert_ne!(found, before, "{what}: nothing changed");
+            }
             for n in game.play.as_mut().unwrap().npcs.by_model.values_mut() {
                 n.view.as_mut().unwrap().stale = true;
             }
