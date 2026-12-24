@@ -635,13 +635,18 @@ as Automatic. A page that takes pictures must choose a level first.
   4 ms on WebGL2 (`preview/drawing.rs`). An answer that had to wait for a script counts
   from before that script (`drawing_time.rs`), so a slow script or physics step alone never
   lowers the picture.
+- Only lateness of three seconds or more counts, and nothing in the first four seconds after
+  loading: a file that arrives or another tab costs a few frames, not the picture. The slowest
+  drawing of the last three minutes decides whether a level up would fit.
+- A script that takes the camera from the player holds the level for up to a minute, so the
+  look does not change inside a cutscene.
 - Levels 20 and 17 change the ambient occlusion and the samples, and with them every
   target. The way down crosses each in one step. The way up needs two calm minutes and a
   drawing time that leaves room for what the level cost before; one left twice stays off.
 - Every change leaves one mark in a Performance recording, such as
   `quality 21 to 19: drawing takes 34 of 36 ms`.
 
-The numbers (calm time, 4 ms, the factor of two) are estimates, not measured in Roblox.
+The numbers (the times, 4 ms, the factor of two) are estimates, not measured in Roblox.
 
 ### Shaders compile beside the loading screen
 
