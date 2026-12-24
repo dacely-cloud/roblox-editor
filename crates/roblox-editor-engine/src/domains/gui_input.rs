@@ -1322,12 +1322,13 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             let w = world(lua)?;
             let mut sh = crate::gui::share();
             // The player has moved the focus and the scripts have not been told yet:
-            // a release is of a box that is left already, a capture is newer than that.
+            // a release is of a box that is left already, a capture is newer than that
+            // (only the box left for the new one is still to be told).
             let ours = |ev: &crate::gui::FocusEvent| w.d().dom.get_by_ref(ev.0).is_some();
             if r.is_none() && sh.focus_events.iter().any(ours) {
                 return Ok(());
             }
-            sh.focus_events.retain(|ev| !ev.1 || !ours(ev));
+            sh.focus_events.retain(|ev| !ours(ev) || !ev.1 && Some(ev.0) != r);
             sh.focus = r;
             let after = sh.heard_key.as_ref().filter(|(_, at)| roblox_editor_core::sim_clock::now() - *at < HEARD).map(|(press, _)| press.clone());
             sh.focus_req.push(crate::gui::FocusRequest { target: r, after });

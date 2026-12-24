@@ -613,9 +613,12 @@ fn a_press_and_a_script_agree_on_the_focus() {
     for signals in [1, 2] {
         for (what, at, code, wanted) in [
             ("beside it, takes another", WORLD, "_G.on_press = function() _G.other:CaptureFocus() end", ["+box -box +other other h"; 2]),
+            ("beside it, lets go and takes it again", WORLD, "_G.on_press = function() _G.box:ReleaseFocus() _G.box:CaptureFocus() end", ["+box -box +box box h"; 2]),
             ("on a box, whose Focused takes another", BUTTON, "_G.on_press = function() _G.box:ReleaseFocus() end _G.on_clicked = function() _G.other:CaptureFocus() end",
                 ["+box -box +clicked -clicked +other other h"; 2]),
             // (deferred, the press is told after the box has the focus)
+            ("on a box, lets go of the old one and takes it again", BUTTON, "_G.on_press = function() _G.box:ReleaseFocus() _G.box:CaptureFocus() end",
+                ["+box -box +box box h", "+box -box +clicked -clicked +box box h"]),
             ("on a box, takes another", BUTTON, "_G.on_press = function() _G.other:CaptureFocus() end",
                 ["+box -box +other other h", "+box -box +clicked -clicked +other other h"]),
             ("on a box, lets go of the old one", BUTTON, "_G.on_press = function() _G.box:ReleaseFocus() end", ["+box -box +clicked clicked h"; 2]),
