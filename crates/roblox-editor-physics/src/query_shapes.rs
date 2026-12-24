@@ -906,14 +906,14 @@ fn sphere_box(c: Vec3, r: f32, dir: Vec3, len: f32, part: &Xform, size: Vec3) ->
         return None;
     }
     // The nearest approach in [a, b] (golden section), then the first root.
+    // (Both searches end once a step leaves the range as it was.)
     let (mut lo, mut hi) = (a, b);
     let k = 0.5 * (5f64.sqrt() - 1.0);
     for _ in 0..90 {
         let (m1, m2) = (hi - k * (hi - lo), lo + k * (hi - lo));
-        if gap(m1) < gap(m2) {
-            hi = m2;
-        } else {
-            lo = m1;
+        let same = if gap(m1) < gap(m2) { std::mem::replace(&mut hi, m2) == m2 } else { std::mem::replace(&mut lo, m1) == m1 };
+        if same {
+            break;
         }
     }
     let tm = 0.5 * (lo + hi);
@@ -923,10 +923,9 @@ fn sphere_box(c: Vec3, r: f32, dir: Vec3, len: f32, part: &Xform, size: Vec3) ->
     let (mut lo, mut hi) = (a, tm);
     for _ in 0..80 {
         let m = 0.5 * (lo + hi);
-        if gap(m) > 0.0 {
-            lo = m;
-        } else {
-            hi = m;
+        let same = if gap(m) > 0.0 { std::mem::replace(&mut lo, m) == m } else { std::mem::replace(&mut hi, m) == m };
+        if same {
+            break;
         }
     }
     let t = hi;
@@ -951,25 +950,29 @@ fn sphere_box(c: Vec3, r: f32, dir: Vec3, len: f32, part: &Xform, size: Vec3) ->
 /// a box: the time of first contact and the part's face normal there, by the
 /// moving separating-axis test (the 15 axes of two boxes). None when it
 /// misses or starts overlapping.
-fn box_box_toi(probe: &Xform, probe_size: Vec3, dir: Vec3, len: f32, part: &Xform, size: Vec3) -> Option<(f32, Vec3)> {
+pub fn box_box_toi(probe: &Xform, probe_size: Vec3, dir: Vec3, len: f32, part: &Xform, size: Vec3) -> Option<(f32, Vec3)> {
     use glam::DVec3;
     let ax: [DVec3; 3] = [probe.rot.x_axis, probe.rot.y_axis, probe.rot.z_axis].map(|v| v.as_dvec3());
     let bx: [DVec3; 3] = [part.rot.x_axis, part.rot.y_axis, part.rot.z_axis].map(|v| v.as_dvec3());
     let (ha, hb) = ((probe_size * 0.5).as_dvec3(), (size * 0.5).as_dvec3());
     let c0 = (part.pos - probe.pos).as_dvec3();
     let v = dir.as_dvec3();
-    let mut axes: Vec<DVec3> = ax.iter().chain(bx.iter()).copied().collect();
+    let mut axes = [DVec3::ZERO; 15];
+    axes[..3].copy_from_slice(&ax);
+    axes[3..6].copy_from_slice(&bx);
+    let mut count = 6;
     for a in &ax {
         for b in &bx {
             let c = a.cross(*b);
             if c.length() > 1e-6 {
-                axes.push(c.normalize());
+                axes[count] = c.normalize();
+                count += 1;
             }
         }
     }
     let (mut enter, mut exit) = (f64::NEG_INFINITY, f64::INFINITY);
     let mut normal = DVec3::ZERO;
-    for l in axes {
+    for &l in &axes[..count] {
         let ra: f64 = (0..3).map(|i| ha[i] * ax[i].dot(l).abs()).sum();
         let rb: f64 = (0..3).map(|i| hb[i] * bx[i].dot(l).abs()).sum();
         let rr = ra + rb;

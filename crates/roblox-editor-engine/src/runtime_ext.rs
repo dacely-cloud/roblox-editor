@@ -3679,6 +3679,12 @@ fn cast_swept_once(
         let start = roblox_editor_core::math::Xform { pos: origin, rot: p.rot };
         roblox_editor_physics::query_skin::Sweep::new(&start, p.size, p.kind, ray.dir, len, p.skin)
     });
+    // A box cast against a box: its touching point is asked once the nearest part is
+    // known, since neither the distance nor the normal depends on it.
+    let boxes = |p: &QPart| {
+        use roblox_editor_physics::query_shapes::{BOX, TRUSS};
+        swept && sweep.is_none() && probe.is_some_and(|b| b.kind == BOX) && p.cvx == 0 && !p.mesh && matches!(p.shape, BOX | TRUSS)
+    };
     let mut best: Best = None;
     let test = |p: &QPart, d: &Document, best: &mut Best| {
         if !filter.can_hit_part(p) {
@@ -3759,46 +3765,23 @@ fn cast_swept_once(
                     }
                     let start = roblox_editor_core::math::Xform { pos: ray.origin, rot };
                     let hit = match &sweep {
+                        _ if boxes(p) => roblox_editor_physics::query_shapes::box_box_toi(&start, size, ray.dir, len, &p.xf, p.size)
+                            .map(|(t, n)| (t, None, n)),
                         Some(sweep) => {
                             let within = best.as_ref().map_or(f32::MAX, |b| b.0);
                             roblox_editor_physics::query_shapes::sweep_part_skin(sweep, &p.xf, p.size, p.shape, within)
+                                .map(|(t, at, n)| (t, Some(at), n))
                         }
                         None => roblox_editor_physics::query_shapes::sweep_part(
                             &start, size, kind, ray.dir, len, &p.xf, p.size, p.shape,
-                        ),
+                        )
+                        .map(|(t, at, n)| (t, Some(at), n)),
                     };
-                    let Some((t, mut at, n)) = hit else {
+                    let Some((t, at, n)) = hit else {
                         return;
                     };
-                    if sweep.is_none()
-                        && kind == roblox_editor_physics::query_shapes::BOX
-                        && matches!(p.shape, roblox_editor_physics::query_shapes::BOX | roblox_editor_physics::query_shapes::TRUSS)
-                        && !p.mesh
-                    {
-                        let a = CastBox {
-                            centre: glam::DVec3::from(ray.origin),
-                            axes: [
-                                glam::DVec3::from(rot.x_axis),
-                                glam::DVec3::from(rot.y_axis),
-                                glam::DVec3::from(rot.z_axis),
-                            ],
-                            half: glam::DVec3::from(size) * 0.5,
-                        };
-                        let b = CastBox {
-                            centre: glam::DVec3::from(p.xf.pos),
-                            axes: [
-                                glam::DVec3::from(p.xf.rot.x_axis),
-                                glam::DVec3::from(p.xf.rot.y_axis),
-                                glam::DVec3::from(p.xf.rot.z_axis),
-                            ],
-                            half: glam::DVec3::from(p.size) * 0.5,
-                        };
-                        if let Some(w) = box_cast_witness(&a, glam::DVec3::from(dir), &b) {
-                            at = w.as_vec3();
-                        }
-                    }
                     normal = Some(n);
-                    touch = Some(at);
+                    touch = at;
                     t
                 }
                 None => t,
@@ -4017,7 +4000,19 @@ fn cast_swept_once(
     Ok(best.map(|(t, p, shape_normal, touch)| {
         let point = ray.at(t);
         if let Some(n) = shape_normal {
-            return (p.r, touch.unwrap_or(point), n, t);
+            let at = match probe {
+                Some(b) if boxes(&p) => {
+                    let start = Xform { pos: ray.origin, rot: b.rot };
+                    box_cast_witness(&CastBox::new(&start, b.size), glam::DVec3::from(dir), &CastBox::new(&p.xf, p.size))
+                        .map(|w| w.as_vec3())
+                        .or_else(|| {
+                            roblox_editor_physics::query_shapes::sweep_part(&start, b.size, b.kind, ray.dir, len, &p.xf, p.size, p.shape)
+                                .map(|(_, at, _)| at)
+                        })
+                }
+                _ => touch,
+            };
+            return (p.r, at.unwrap_or(point), n, t);
         }
         // Normal of the box face the ray enters through (of the grown box for
         // a sweep): the slab entered last; through an edge or corner, the
@@ -4062,6 +4057,14 @@ struct CastBox {
 }
 
 impl CastBox {
+    fn new(at: &Xform, size: Vec3) -> CastBox {
+        CastBox {
+            centre: glam::DVec3::from(at.pos),
+            axes: [at.rot.x_axis, at.rot.y_axis, at.rot.z_axis].map(glam::DVec3::from),
+            half: glam::DVec3::from(size) * 0.5,
+        }
+    }
+
     fn support(&self, d: glam::DVec3) -> glam::DVec3 {
         let mut corner = glam::DVec3::ZERO;
         for (i, axis) in self.axes.iter().enumerate() {
@@ -4079,6 +4082,8 @@ fn box_cast_witness(a: &CastBox, motion: glam::DVec3, b: &CastBox) -> Option<gla
     let mut v = a.support(-r) - b.support(r);
     let mut simplex: Vec<(glam::DVec3, glam::DVec3)> = Vec::with_capacity(5);
     let mut weights: Vec<f64> = Vec::new();
+    let mut points: Vec<glam::DVec3> = Vec::with_capacity(5);
+    let mut hull = BoxCastHull::default();
     let mut distance = v.length_squared();
     let mut steps = 0;
     while distance > STOP && steps < 32 {
@@ -4104,12 +4109,15 @@ fn box_cast_witness(a: &CastBox, motion: glam::DVec3, b: &CastBox) -> Option<gla
         }) {
             simplex.push((q, on_b));
         }
-        let points: Vec<glam::DVec3> = simplex.iter().map(|&(p, _)| p + r * lambda).collect();
-        let (squared, closest, kept, subset) = box_cast_closest_hull(&points)?;
-        distance = squared;
-        v = closest;
-        simplex = subset.iter().map(|&i| simplex[i]).collect();
-        weights = kept;
+        points.clear();
+        points.extend(simplex.iter().map(|&(p, _)| p + r * lambda));
+        (distance, v) = hull.closest(&points)?;
+        // (In rising order: each moves down onto a place already read.)
+        for (to, &from) in hull.kept.iter().enumerate() {
+            simplex[to] = simplex[from];
+        }
+        simplex.truncate(hull.kept.len());
+        weights.clone_from(&hull.weights);
     }
     if weights.is_empty() {
         return None;
@@ -4122,73 +4130,103 @@ fn box_cast_witness(a: &CastBox, motion: glam::DVec3, b: &CastBox) -> Option<gla
     )
 }
 
-fn box_cast_closest_hull(
-    points: &[glam::DVec3],
-) -> Option<(f64, glam::DVec3, Vec<f64>, Vec<usize>)> {
-    let mut best: Option<(f64, glam::DVec3, Vec<f64>, Vec<usize>)> = None;
-    for size in 1..=points.len() {
-        let mut pick: Vec<usize> = (0..size).collect();
-        loop {
-            let sub_pts: Vec<glam::DVec3> = pick.iter().map(|&i| points[i]).collect();
-            if let Some(weights) = box_cast_affine_weights(&sub_pts) {
-                if !weights.iter().any(|&w| w < -1e-12) {
-                    let x = pick
-                        .iter()
-                        .zip(&weights)
-                        .fold(glam::DVec3::ZERO, |sum, (&i, &w)| sum + points[i] * w);
-                    let squared = x.dot(x);
-                    if best.as_ref().is_none_or(|b| squared < b.0 - 1e-15) {
-                        best = Some((squared, x, weights, pick.clone()));
-                    }
-                }
-            }
-            let Some(i) = (0..size).rev().find(|&i| pick[i] < points.len() - size + i) else {
-                break;
-            };
-            pick[i] += 1;
-            for j in i + 1..size {
-                pick[j] = pick[j - 1] + 1;
-            }
-        }
-    }
-    best
+/// The nearest point to the origin in the hull of a few points, with room for the
+/// work: a cast asks some ten times, over up to 31 subsets each.
+#[derive(Default)]
+struct BoxCastHull {
+    /// The points it lies between, by index, and the weight of each.
+    kept: Vec<usize>,
+    weights: Vec<f64>,
+    pick: Vec<usize>,
+    /// The weights of the picked points (`affine`).
+    now: Vec<f64>,
+    edges: Vec<glam::DVec3>,
+    /// The equations' rows, one after the other.
+    g: Vec<f64>,
 }
 
-fn box_cast_affine_weights(p: &[glam::DVec3]) -> Option<Vec<f64>> {
-    let n = p.len() - 1;
-    if n == 0 {
-        return Some(vec![1.0]);
-    }
-    let edges: Vec<glam::DVec3> = p[1..].iter().map(|&e| e - p[0]).collect();
-    let mut g: Vec<Vec<f64>> = (0..n)
-        .map(|i| {
-            (0..n)
-                .map(|j| edges[i].dot(edges[j]))
-                .chain([-edges[i].dot(p[0])])
-                .collect()
-        })
-        .collect();
-    for col in 0..n {
-        let pivot = (col..n).max_by(|&a, &b| g[a][col].abs().total_cmp(&g[b][col].abs()))?;
-        if g[pivot][col] == 0.0 {
-            return None;
-        }
-        g.swap(col, pivot);
-        let (above, below) = g.split_at_mut(col + 1);
-        let pivot_row = &above[col];
-        for row in below.iter_mut() {
-            let factor = row[col] / pivot_row[col];
-            for (x, top) in row[col..=n].iter_mut().zip(&pivot_row[col..=n]) {
-                *x -= factor * top;
+impl BoxCastHull {
+    /// Its squared distance and itself.
+    fn closest(&mut self, points: &[glam::DVec3]) -> Option<(f64, glam::DVec3)> {
+        let mut best: Option<(f64, glam::DVec3)> = None;
+        for size in 1..=points.len() {
+            self.pick.clear();
+            self.pick.extend(0..size);
+            loop {
+                if self.affine(points) && !self.now.iter().any(|&w| w < -1e-12) {
+                    let x = self
+                        .pick
+                        .iter()
+                        .zip(&self.now)
+                        .fold(glam::DVec3::ZERO, |sum, (&i, &w)| sum + points[i] * w);
+                    let squared = x.dot(x);
+                    if best.is_none_or(|b| squared < b.0 - 1e-15) {
+                        best = Some((squared, x));
+                        self.kept.clone_from(&self.pick);
+                        self.weights.clone_from(&self.now);
+                    }
+                }
+                let pick = &mut self.pick;
+                let Some(i) = (0..size).rev().find(|&i| pick[i] < points.len() - size + i) else {
+                    break;
+                };
+                pick[i] += 1;
+                for j in i + 1..size {
+                    pick[j] = pick[j - 1] + 1;
+                }
             }
         }
+        best
     }
-    let mut mu = vec![0.0; n];
-    for row in (0..n).rev() {
-        let tail: f64 = (row + 1..n).map(|k| g[row][k] * mu[k]).sum();
-        mu[row] = (g[row][n] - tail) / g[row][row];
+
+    /// The weights that make the picked points' nearest affine sum to the origin,
+    /// into `now`; false when they have none.
+    fn affine(&mut self, points: &[glam::DVec3]) -> bool {
+        let BoxCastHull { pick, now, edges, g, .. } = self;
+        let n = pick.len() - 1;
+        now.clear();
+        now.push(1.0);
+        if n == 0 {
+            return true;
+        }
+        let first = points[pick[0]];
+        edges.clear();
+        edges.extend(pick[1..].iter().map(|&i| points[i] - first));
+        let wide = n + 1;
+        g.clear();
+        for e in edges.iter() {
+            g.extend(edges.iter().map(|f| e.dot(*f)));
+            g.push(-e.dot(first));
+        }
+        for col in 0..n {
+            let Some(pivot) = (col..n).max_by(|&a, &b| g[a * wide + col].abs().total_cmp(&g[b * wide + col].abs())) else {
+                return false;
+            };
+            if g[pivot * wide + col] == 0.0 {
+                return false;
+            }
+            if pivot != col {
+                for k in 0..wide {
+                    g.swap(col * wide + k, pivot * wide + k);
+                }
+            }
+            let (above, below) = g.split_at_mut((col + 1) * wide);
+            let pivot_row = &above[col * wide..];
+            for row in below.chunks_exact_mut(wide) {
+                let factor = row[col] / pivot_row[col];
+                for (x, top) in row[col..].iter_mut().zip(&pivot_row[col..]) {
+                    *x -= factor * top;
+                }
+            }
+        }
+        now.resize(wide, 0.0);
+        for row in (0..n).rev() {
+            let tail: f64 = (row + 1..n).map(|k| g[row * wide + k] * now[k + 1]).sum();
+            now[row + 1] = (g[row * wide + n] - tail) / g[row * wide + row];
+        }
+        now[0] = 1.0 - now[1..].iter().sum::<f64>();
+        true
     }
-    Some(std::iter::once(1.0 - mu.iter().sum::<f64>()).chain(mu).collect())
 }
 
 /// How long a ray stays inside a box (0 when it misses or only touches it).
