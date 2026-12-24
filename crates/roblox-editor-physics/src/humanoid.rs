@@ -36,6 +36,8 @@ pub const PD_HIGH_PCT: f32 = 100.0;
 pub const PD_WEAK_PUSH_PCT: f32 = 5.0;
 /// FInt NewPDAltitudeNoForceZonePercent (.data Studio; live 1).
 pub const PD_NO_FORCE_PCT: f32 = 1.0;
+/// Room the legs keep, in studs, between the root and the floor as they catch a fall.
+pub const CATCH_ROOM: f32 = 0.3;
 /// Percent → fraction: .rdata Studio (0.01).
 pub const PCT: f32 = 0.01;
 /// The PD force clamps scale with mass / 14.5 (.rdata Studio).
@@ -199,6 +201,13 @@ pub fn wrap(a: f32) -> f32 {
     } else {
         a
     }
+}
+
+/// The height above the floor at which the legs have to push to stop a fall of `speed` before
+/// a root of half height `half` strikes it: the altitude PD's brake takes speed / `PD_D`, and
+/// it begins at a world step.
+pub fn catch_height(half: f32, speed: f32) -> f32 {
+    half + CATCH_ROOM + speed * (1.0 / PD_D + 1.0 / roblox_editor_core::mech::STUDIO_PHYSICS_HZ)
 }
 
 /// A heading's yaw: atan2(−look.x, −look.z) of a look vector.
@@ -376,6 +385,10 @@ pub struct Humanoid {
     /// Driven by a `ControllerManager` (`Humanoid.EvaluateStateMachine == false`)
     /// rather than the legacy Humanoid state machine.
     pub controller_manager: bool,
+    /// The floor found is one the body only comes to within this frame (`Physics::floor_on_the_way`):
+    /// the height above it from which the legs push.
+    #[serde(skip)]
+    pub catch: Option<f32>,
 }
 
 impl Default for Humanoid {
@@ -411,6 +424,7 @@ impl Default for Humanoid {
             unstick_gs: 0.0,
             contact_n: Vec3::ZERO,
             controller_manager: false,
+            catch: None,
         }
     }
 }
@@ -813,6 +827,11 @@ impl Humanoid {
         match self.state {
             State::Running | State::Landed | State::Climbing => {
                 let tau = self.balancing(b, n, hs);
+                // Still on its way down to the floor: it falls on.
+                if self.catch.is_some_and(|height| b.hrp_y - (self.floor_target_y - inp.full_hip) > height) {
+                    return Force { torque: tau, ..Default::default() };
+                }
+                self.catch = None;
                 let mut f = self.running_force(b, inp, n, hs);
                 f.torque += tau;
                 f

@@ -8657,10 +8657,13 @@ impl Physics {
     }
 
     pub fn find_floor<S: std::hash::BuildHasher>(&self, root: Vec3, rot: Quat, sh: &HumShape, had_floor: bool, own: &std::collections::HashSet<Ref, S>) -> Option<HumFloor> {
+        self.find_floor_len(root, rot, sh.root_size, Self::floor_ray_len(sh, had_floor), had_floor, own)
+    }
+
+    /// How far the floor rays reach.
+    pub(crate) fn floor_ray_len(sh: &HumShape, had_floor: bool) -> f32 {
         let size = sh.root_size.max(Vec3::splat(mech::FLOOR_RAY_MIN_SIZE));
-        let len = mech::FLOOR_RAY_EXTRA * (sh.hip + size.y)
-            + sh.hip * if had_floor { mech::FLOOR_RAY_HIP_HELD } else { mech::FLOOR_RAY_HIP_FREE };
-        self.find_floor_len(root, rot, size, len, had_floor, own)
+        mech::FLOOR_RAY_EXTRA * (sh.hip + size.y) + sh.hip * if had_floor { mech::FLOOR_RAY_HIP_HELD } else { mech::FLOOR_RAY_HIP_FREE }
     }
 
     /// Floor ray fan with an explicit ray length (`ControllerPartSensor.SearchDistance`).

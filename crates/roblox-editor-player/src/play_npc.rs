@@ -923,7 +923,13 @@ impl Game {
                 } else {
                     (None, false)
                 };
-                Some((model, npc.humanoid, npc.root, root, v, w, floor, reused))
+                let coming = if floor.is_none() && matches!(npc.hum.state, State::Freefall | State::Landed) {
+                    physics.floor_on_the_way(doc, model, root.pos, glam::Quat::from_mat3(&root.rot), &npc.shape, v, dt, &view.own)
+                } else {
+                    None
+                };
+                let floor = floor.or(coming.map(|c| c.0));
+                Some((model, npc.humanoid, npc.root, root, v, w, floor, reused, coming.map(|c| c.1)))
             };
             match rig::character_pool(npcs.len()) {
                 Some(pool) => pool.install(|| models.into_par_iter().map(sense).collect::<Vec<_>>()),
@@ -935,7 +941,7 @@ impl Game {
         let mut jump_spent: Vec<Ref> = Vec::new();
         let mut sit_spent: Vec<Ref> = Vec::new();
         let mut ps_spent: Vec<Ref> = Vec::new();
-        for (model, humanoid, root, root_xf, root_v, root_w, floor, floor_reused) in sensed.into_iter().flatten() {
+        for (model, humanoid, root, root_xf, root_v, root_w, floor, floor_reused, catch) in sensed.into_iter().flatten() {
             let h_props = self.doc.dom.get_by_ref(humanoid).map(|i| &i.properties);
             let f = |name: rbx_dom_weak::Ustr, d: f32| match h_props.and_then(|p| p.get(&name)) {
                 Some(Variant::Float32(v)) => *v,
@@ -992,6 +998,7 @@ impl Game {
                 }
             }
             n.had_floor = floor.is_some();
+            n.hum.catch = catch;
             n.floor_part = floor.and_then(|f| f.1);
             let full_hip = n.shape.root_size.y * 0.5 + view.legs + hip_height;
             let forced = s.npcs.forced.remove(&humanoid);

@@ -75,6 +75,9 @@ mod rollback_tests;
 #[path = "play_multi_client_tests.rs"]
 mod multi_client_tests;
 #[cfg(test)]
+#[path = "play_landing_tests.rs"]
+mod landing_tests;
+#[cfg(test)]
 #[path = "play_limb_tests.rs"]
 mod limb_tests;
 #[cfg(test)]
