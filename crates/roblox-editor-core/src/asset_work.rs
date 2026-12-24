@@ -264,6 +264,10 @@ impl<T: Send + 'static> Jobs<T> {
         self.running.contains_key(key)
     }
 
+    pub fn any_running(&self) -> bool {
+        !self.running.is_empty()
+    }
+
     /// A result is waiting to be taken.
     pub fn finished(&self, key: &str) -> bool {
         self.done.contains_key(key)

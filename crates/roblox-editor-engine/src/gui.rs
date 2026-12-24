@@ -1216,6 +1216,12 @@ pub struct Gui {
     /// Last `FONT_RESET_GEN` observed by `self.fonts` (cleared when `set_fonts` wipes dynamic families).
     fonts_reset_gen: u64,
     fonts_failed: HashSet<String>,
+    /// Font files a game names by asset ID, on their way through `font_check`.
+    font_checks: roblox_editor_core::asset_work::Jobs<Option<crate::font_check::Ligatures>>,
+    /// The frame `draw` last began, and the last one with text that stood in
+    /// for a checked face or with a check that ended (`decoding`).
+    font_frame: u64,
+    font_wait: Option<u64>,
     /// The document `preload_faces` last ran for.
     faces_preloaded: Option<u64>,
     /// Open font files here when faces were last chosen.
@@ -3324,10 +3330,23 @@ impl Gui {
         self.no_cache = None;
     }
 
+    /// Collects the fonts checked since; text takes its own as it is drawn.
+    pub(crate) fn poll_fonts(&mut self) {
+        if self.font_checks.poll() {
+            self.font_wait = Some(self.font_frame);
+        }
+    }
+
+    /// The next lookup takes the nearest face that is here instead.
+    fn give_up_font(&mut self, path: String) {
+        self.faces.retain(|_, (p, _)| p.as_deref() != Some(path.as_str()));
+        self.fonts_failed.insert(path);
+    }
+
     /// The egui family for a font (Studio's file for the nearest available
     /// face); egui's default font until the file has been added (next frame),
     /// with `face_pending` set while that default stands in for a face that
-    /// is loading or being added.
+    /// is loading, being checked or being added.
     fn family(
         &mut self,
         ctx: &egui::Context,
@@ -3370,6 +3389,7 @@ impl Gui {
             if !ready {
                 self.no_cache = Some("font not ready");
                 self.face_pending = true;
+                self.font_wait = Some(self.font_frame);
             }
             return if ready { fam } else { FontFamily::Proportional };
         }
@@ -3381,25 +3401,42 @@ impl Gui {
         } else {
             store.content(&path, None)
         };
-        let bytes = match fetched {
-            Fetch::Ready(b) if crate::font_check::drawable(&b) => b,
-            Fetch::Pending => {
+        // (a run in fixed steps takes the same frames each time)
+        let here = open || path.starts_with("rbxasset://") || rbx_dom_weak::deterministic();
+        let checked = match fetched {
+            Fetch::Ready(b) if here => Some(crate::font_check::read(&b).map(|ligatures| (b, ligatures))),
+            Fetch::Ready(b) => {
+                self.poll_fonts();
+                let checked = self.font_checks.take(&path);
+                if checked.is_none() {
+                    let file = b.clone();
+                    let kind = roblox_editor_core::offload::kind::FONT;
+                    let here = move || crate::font_check::read(&file);
+                    self.font_checks.start_offloaded(&path, kind, b.clone(), 0, crate::font_check::arrived, here);
+                }
+                checked.map(|font| font.map(|ligatures| (b, ligatures)))
+            }
+            Fetch::Pending => None,
+            Fetch::Unavailable(_) => {
+                self.give_up_font(path);
+                return FontFamily::Proportional;
+            }
+        };
+        let (bytes, ligatures) = match checked {
+            Some(Some(font)) => font,
+            None => {
                 self.no_cache = Some("font loading");
                 self.face_pending = true;
                 return FontFamily::Proportional;
             }
-            missing => {
-                if let Fetch::Ready(_) = missing {
-                    store.messages.push(format!("Font {path} not loaded: the file is damaged. Its text is drawn in another font."));
-                }
-                // (the next lookup takes the nearest face that is here)
-                self.faces.retain(|_, (p, _)| p.as_deref() != Some(path.as_str()));
-                self.fonts_failed.insert(path);
+            Some(None) => {
+                store.messages.push(format!("Font {path} not loaded: the file is damaged. Its text is drawn in another font."));
+                self.give_up_font(path);
                 return FontFamily::Proportional;
             }
         };
         let name = format!("rbx:{path}");
-        register_font_ligatures(&name, &bytes);
+        register_font_ligatures(&name, ligatures);
         register_face_bytes(&name, &bytes);
         let family = FontFamily::Name(name.clone().into());
         ctx.add_font(egui::epaint::text::FontInsert::new(
@@ -3429,6 +3466,7 @@ impl Gui {
         // (the face is used from the next frame)
         self.no_cache = Some("font added");
         self.face_pending = true;
+        self.font_wait = Some(self.font_frame);
         FontFamily::Proportional
     }
 
@@ -3914,9 +3952,14 @@ impl Gui {
         Some((tid, size))
     }
 
-    /// Pictures of the GUI or of effects are still being decoded.
+    /// Pictures of the GUI or of effects are still being decoded, a font is
+    /// being checked, or the frame just drawn has text in the default face
+    /// because its own was only added in it. A checked font whose text is gone
+    /// since keeps nobody waiting.
     pub fn decoding(&self) -> bool {
-        !(self.images_decoding.is_empty()
+        self.font_checks.any_running()
+            || self.font_wait == Some(self.font_frame)
+            || !(self.images_decoding.is_empty()
             && self.images_ready.is_empty()
             && self.fx_images_decoding.is_empty()
             && self.fx_images_ready.is_empty())
@@ -5530,7 +5573,7 @@ static TEXT_FACES: std::sync::Mutex<Option<HashMap<FaceKey, (FontFamily, f32)>>>
 /// OpenType GSUB Type-4 ligatures (e.g. BuilderIcons `"tilt"` -> U+F200) per egui font family name.
 static FONT_LIGATURES: std::sync::Mutex<Option<HashMap<String, HashMap<String, char>>>> = std::sync::Mutex::new(None);
 
-fn parse_ttf_ligatures(data: &[u8]) -> Option<HashMap<String, char>> {
+pub(crate) fn parse_ttf_ligatures(data: &[u8]) -> Option<HashMap<String, char>> {
     // One step for each character, table entry and glyph read. A real font has
     // bytes of its own for each, but the 65,536 characters it may name in
     // ranges. Tables that lie over each other, in a damaged file, have no end.
@@ -5653,8 +5696,10 @@ fn parse_ttf_ligatures(data: &[u8]) -> Option<HashMap<String, char>> {
     (!ligs.is_empty()).then_some(ligs)
 }
 
-fn register_font_ligatures(family_name: &str, bytes: &[u8]) {
-    let Some(ligs) = parse_ttf_ligatures(bytes) else { return };
+fn register_font_ligatures(family_name: &str, ligs: crate::font_check::Ligatures) {
+    if ligs.is_empty() {
+        return;
+    }
     let mut guard = FONT_LIGATURES.lock().unwrap_or_else(|e| e.into_inner());
     guard.get_or_insert_with(HashMap::new).insert(family_name.to_string(), ligs);
 }
@@ -5829,7 +5874,7 @@ impl StandaloneFonts {
             return Some(fam.clone());
         }
         let name = format!("rbx:local:{id}");
-        register_font_ligatures(&name, &bytes);
+        register_font_ligatures(&name, parse_ttf_ligatures(&bytes).unwrap_or_default());
         register_face_bytes(&name, &std::sync::Arc::new(bytes.clone()));
         let fam = FontFamily::Name(name.clone().into());
         self.defs.font_data.insert(name.clone(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
@@ -6385,14 +6430,19 @@ mod cloud_font_tests {
     use super::*;
     use roblox_editor_core::studio_vfs::insert_rbx_asset;
 
-    /// The family text gets in the frame after this one.
+    /// The family text gets once nothing stands in for a face on its way.
     fn drawn(gui: &mut Gui, ctx: &egui::Context, store: &mut AssetStore, family: &str) -> FontFamily {
         gui.faces.clear();
-        for _ in 0..2 {
+        let began = std::time::Instant::now();
+        for frame in 0.. {
             let mut out = ctx.run_ui(Default::default(), |ui| {
                 gui.family(ui.ctx(), store, &(family.to_string(), 400, false));
             });
             out.textures_delta.clear();
+            if frame > 0 && gui.font_checks.is_empty() && !gui.face_pending || began.elapsed().as_secs() > 60 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_micros(200));
         }
         gui.family(ctx, store, &(family.to_string(), 400, false))
     }
@@ -6414,6 +6464,38 @@ mod cloud_font_tests {
         insert_rbx_asset(family, family_of(face));
         let name = format!("rbx:rbxassetid://{face}");
         assert_eq!(drawn(&mut gui, &ctx, &mut store, &uri), FontFamily::Name(name.into()));
+    }
+
+    #[test]
+    fn a_decode_worker_finds_the_same_in_a_font() {
+        use crate::font_check::{arrived, read, work};
+        let ligatures = |file: &[u8]| arrived(work(file));
+        let icons = face_named("../fallback/TwemojiMozilla.ttf");
+        for file in [icons, face_named("AmaticSC-Regular.ttf"), with_a_ligature()] {
+            let found = ligatures(&file);
+            assert!(found.is_some());
+            assert_eq!(found, read(&file));
+        }
+        assert_eq!(ligatures(&with_a_ligature()).unwrap().get("AB"), Some(&'C'));
+        assert_eq!(ligatures(b"<html>not a font</html>"), None);
+        let mut cut = work(&with_a_ligature()).unwrap();
+        cut.pop();
+        assert_eq!(arrived(Ok(cut)), None);
+    }
+
+    /// A font that draws C for A and B side by side.
+    fn with_a_ligature() -> Vec<u8> {
+        let mut font = face_named("AmaticSC-Regular.ttf");
+        let id = |font: &[u8], c: char| {
+            let font = skrifa::FontRef::new(font).unwrap();
+            skrifa::MetadataProvider::charmap(&font).map(c).unwrap().to_u32() as u16
+        };
+        let [a, b, c] = ['A', 'B', 'C'].map(|c| id(&font, c));
+        // (header, no scripts or features, one lookup of type 4 with one subtable)
+        let words = [1, 0, 10, 10, 10, 1, 4, 4, 0, 1, 8, 1, 8, 1, 14, 1, 1, a, 1, 4, c, 2, b];
+        let record = table(&font, b"GSUB").unwrap().0;
+        put(&mut font, record, words.iter().flat_map(|w: &u16| w.to_be_bytes()).collect());
+        font
     }
 
     #[test]

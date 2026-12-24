@@ -546,4 +546,128 @@ mod tests {
         assert!(mean[0].abs() < 0.08 && mean[1].abs() < 0.08, "{mean:?}");
         assert!(all.windows(2).all(|w| w[0] != w[1]));
     }
+
+    /// Keeps the job threads busy until it is opened or dropped.
+    struct Gate(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+    impl Gate {
+        fn closed() -> Self {
+            let open = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            for _ in 0..roblox_editor_core::mech::ASSET_WORK_THREADS {
+                let open = open.clone();
+                roblox_editor_core::asset_work::spawn(move || {
+                    while !open.load(std::sync::atomic::Ordering::Acquire) {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                });
+            }
+            Self(open)
+        }
+
+        fn open(&self) {
+            self.0.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    impl Drop for Gate {
+        fn drop(&mut self) {
+            self.open();
+        }
+    }
+
+    /// How wide the label of a take is drawn, in hundredths of a point, whose font is named by
+    /// asset ID: in every pass, and in its pictures alone. The font's check takes longer than a take
+    /// waits for anything else. `each` runs before every pass.
+    fn labelled_take(id: u64, mut each: impl FnMut(&mut Game)) -> (Vec<Option<i32>>, Vec<Option<i32>>) {
+        use roblox_editor_engine::gui::{DrawIn, Roots};
+        // (one take at a time has the sound)
+        static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
+        let gate = Gate::closed();
+        let mut waited = 0;
+        let fonts = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts");
+        let family = format!(r#"{{"faces":[{{"weight":400,"style":"normal","assetId":"rbxassetid://{}"}}]}}"#, id + 1);
+        roblox_editor_core::studio_vfs::insert_rbx_asset(id, std::sync::Arc::new(family.into_bytes()));
+        let file = std::fs::read(fonts.join("AccanthisADFStd-Regular.otf")).unwrap();
+        roblox_editor_core::studio_vfs::insert_rbx_asset(id + 1, std::sync::Arc::new(file));
+        let place = format!(
+            r#"<roblox version="4"><Item class="StarterGui" referent="S"><Properties><string name="Name">StarterGui</string></Properties>
+            <Item class="ScreenGui" referent="G"><Properties><string name="Name">Gui</string></Properties>
+            <Item class="TextLabel" referent="T"><Properties><string name="Name">Title</string><string name="Text">Title</string>
+            <float name="BackgroundTransparency">1</float><float name="TextSize">40</float>
+            <Font name="FontFace"><Family><url>rbxassetid://{id}</url></Family><Weight>400</Weight><Style>Normal</Style></Font>
+            <UDim2 name="Size"><XS>1</XS><XO>0</XO><YS>1</YS><YO>0</YO></UDim2></Properties></Item></Item></Item></roblox>"#
+        );
+        let mut game = Game::new(None);
+        game.doc = Document::from_place_bytes(place.as_bytes(), "take.rbxlx".into()).unwrap();
+        let json = request(r#","after":0,"gui":true"#).replace("/a.", &format!("/{id}."));
+        let mut film = Film::parse(&json, [320, 240], Some(1.0 / 60.0)).unwrap();
+        let ctx = egui::Context::default();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 240.0));
+        let (mut passes, mut pictures) = (Vec::new(), Vec::new());
+        loop {
+            each(&mut game);
+            waited += u32::from(game.gui.decoding());
+            if waited > 2 * (QUIET_PASSES + LIGHT_PASSES) {
+                gate.open();
+            }
+            film.before(&mut game);
+            let raw = egui::RawInput { screen_rect: Some(rect), ..Default::default() };
+            let mut out = ctx.run_ui(raw, |ui| {
+                let Game { doc, cam, assets, gui, .. } = &mut game;
+                gui.sync_roots(doc);
+                let shown = DrawIn {
+                    render_state: None,
+                    doc,
+                    cam,
+                    rect,
+                    store: assets,
+                    doc_dir: None,
+                    sight: None,
+                    playing: false,
+                    fixed_step: true,
+                    roots: Roots::View,
+                };
+                gui.draw(ui.ctx(), ui.painter(), shown);
+            });
+            out.textures_delta.clear();
+            game.film_drawn = true;
+            let taken = film.after(&game, true);
+            assert!(film.failed.is_none() && !film.unloaded, "{:?}", film.failed);
+            let mut drawn = egui::Rect::NOTHING;
+            for shape in &out.shapes {
+                if let egui::Shape::Mesh(mesh) = &shape.shape {
+                    drawn |= mesh.calc_bounds();
+                }
+            }
+            let width = drawn.is_positive().then(|| (drawn.width() * 100.0).round() as i32);
+            passes.push(width);
+            if taken.picture {
+                pictures.push(width);
+            }
+            if taken.last {
+                return (passes, pictures);
+            }
+        }
+    }
+
+    #[test]
+    fn a_take_has_a_font_that_is_slow_to_check_from_its_first_picture() {
+        let (passes, pictures) = labelled_take(9_100_000_000_000_000_401, |_| {});
+        let (substitute, own) = (passes.iter().flatten().next().unwrap(), pictures[0].unwrap());
+        assert_ne!(*substitute, own, "the label never stood in the default font");
+        assert_eq!(pictures, [Some(own); 12]);
+    }
+
+    #[test]
+    fn a_text_that_goes_while_its_font_is_checked_holds_no_take_up() {
+        let (passes, pictures) = labelled_take(9_100_000_000_000_000_411, |game| {
+            // (as soon as its check has begun)
+            if let (true, Some(gui)) = (game.gui.decoding(), game.doc.find_child(game.doc.dom.root_ref(), "StarterGui")) {
+                game.doc.set_prop_live(gui, ustr("ShowDevelopmentGui"), Variant::Bool(false));
+            }
+        });
+        assert!(passes.iter().any(Option::is_some), "the label was never drawn");
+        assert_eq!(pictures, [None; 12]);
+    }
 }

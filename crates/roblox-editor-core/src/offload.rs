@@ -39,6 +39,9 @@ pub mod kind {
     /// The sky's blurred reflections in the light of an Atmosphere
     /// (render/src/sky_env_work.rs). `args`: 0.
     pub const SKY_REFLECTIONS: u32 = 12;
+    /// A font file that a game names by asset ID, checked and with its ligatures,
+    /// by the engine crate (font_check.rs). `args`: 0.
+    pub const FONT: u32 = 13;
 }
 
 /// Decodes `bytes` into the layout [`texture_result`] or the mesh cache reads back.
