@@ -204,8 +204,9 @@ function installDepthFilters() {
 // the result, and KHR_parallel_shader_compile says when it is there. Without that extension they
 // are made as ever. The engine gets a stand-in at once. What it draws before the real one is ready
 // waits for it, or stays out of that picture when the engine said so (begin(true)).
+// Call it before each canvas: what the last one still owed or had against a shader is not the next one's.
 function pipelinesAhead() {
-  if (self.__rswAhead) return;
+  if (self.__rswAhead) return self.__rswAhead.forget();
   let making = false;
   let soft = false;
   let asked = 0;
@@ -230,6 +231,10 @@ function pipelinesAhead() {
     skipped: () => skipped,
     leaveOut: () => { skipped++; },
     fault: () => fault,
+    forget() {
+      fault = '';
+      open.clear();
+    },
     ready(number) {
       settle();
       const [oldest] = open.keys();

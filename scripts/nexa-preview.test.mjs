@@ -815,7 +815,7 @@ const ahead = globals => {
   const page = {setTimeout, Error, ...globals};
   page.self = page;
   new vm.Script(source + '\npipelinesAhead();').runInNewContext(page);
-  return page.__rswAhead;
+  return Object.assign(page.__rswAhead, {nextCanvas: () => page.pipelinesAhead()});
 };
 
 test('a WebGPU pipeline compiles beside the picture and its draws wait or stay out', async () => {
@@ -948,8 +948,17 @@ test('a WebGL2 program is asked about only once it has compiled', () => {
   const broken = make(false);
   linked.failing = broken.program;
   assert.equal(page.fault(), '');
+  const owed = make(false);
   draw(broken);
   assert.match(page.fault(), /bad shader/);
+  // The next canvas starts without the fault of this one, and waits for none of its programs.
+  assert.ok(!page.ready(page.asked()));
+  page.nextCanvas();
+  assert.equal(page.fault(), '');
+  assert.ok(page.ready(page.asked()));
+  linked.add(linked.failing = owed.program);
+  assert.ok(page.ready(page.asked()));
+  assert.equal(page.fault(), '');
 });
 
 test('without a word on progress, WebGL2 programs are made as ever', () => {
