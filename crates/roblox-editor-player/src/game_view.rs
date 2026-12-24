@@ -5838,6 +5838,11 @@ impl DrawCache {
         }
     }
 
+    /// Whether the part's draws were made with its mesh.
+    pub(crate) fn has_mesh(&self, r: Ref) -> bool {
+        self.flags.get(&r).is_some_and(|flags| flags[0] > 0)
+    }
+
     fn set(&mut self, r: Ref, xf: Xform, flags: [u32; 4], waiting: bool) {
         if let Some(old) = self.flags.insert(r, flags) {
             for i in 0..4 {

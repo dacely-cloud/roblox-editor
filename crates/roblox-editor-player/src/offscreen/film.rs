@@ -44,6 +44,9 @@ const READY_SECONDS: f64 = 60.0;
 const START_WAIT: Duration = Duration::from_secs(300);
 /// Wall-clock time one moment may wait for what is still loading.
 const LOADING_WAIT: Duration = Duration::from_secs(90);
+
+/// How often a take is checked for parts that its pictures lack.
+const UNDRAWN_SECONDS: u32 = 1;
 /// Passes in which nothing may turn out to be loading before the shot starts.
 const QUIET_PASSES: u32 = 3;
 /// Passes the light has before the shot starts, and the most it gets.
@@ -136,6 +139,8 @@ pub struct Film {
     waited: u32,
     loading_since: Option<Instant>,
     unloaded: bool,
+    /// The parts that a picture looked at lacked (`Game::undrawn`).
+    undrawn: Vec<serde_json::Value>,
     /// The farthest the place's film second was from ours, once it tells it.
     drift: Option<f64>,
     speaker: Speaker,
@@ -189,6 +194,7 @@ impl Film {
             waited: 0,
             loading_since: None,
             unloaded: false,
+            undrawn: Vec::new(),
             drift: None,
             pcm: Vec::new(),
             writer: None,
@@ -351,6 +357,9 @@ impl Film {
             }
             self.layer = 0;
             self.again = false;
+            if self.undrawn.is_empty() && self.tick % (self.hz * UNDRAWN_SECONDS) == 0 {
+                self.undrawn = game.undrawn();
+            }
         }
         self.tick += 1;
         // (the ticks after the last shutter closed still belong to the sound)
@@ -423,6 +432,7 @@ impl Film {
             "sound": sound.is_some(),
             "drift": self.drift,
             "unloaded": self.unloaded,
+            "undrawn": self.undrawn,
             "errors": self.errors,
             "seconds": {
                 "set": between(Some(self.started), self.set_at),

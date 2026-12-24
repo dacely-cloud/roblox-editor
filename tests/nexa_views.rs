@@ -29,6 +29,15 @@ fn worker(home: &Path) -> Command {
     command
 }
 
+/// Saves a new place that `script` fills.
+fn build(home: &Path, place: &Path, script: &str) {
+    let mut edit = worker(home).arg("--nexa-edit").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let request = json!({"output": place, "depth": 0, "script": script});
+    edit.stdin.take().unwrap().write_all(request.to_string().as_bytes()).unwrap();
+    let edited = edit.wait_with_output().unwrap();
+    assert!(edited.status.success(), "{edited:?}");
+}
+
 /// The pixels of a picture that are clearly red, clearly green and clearly blue.
 fn tints(path: &Path) -> [usize; 3] {
     let image = image::open(path).unwrap().into_rgb8();
@@ -48,7 +57,6 @@ fn a_view_shows_the_place_and_what_its_surface_guis_paint() {
     let tmp = Scratch(std::env::temp_dir().join(format!("roblox-editor-views-{}", std::process::id())));
     std::fs::create_dir(&tmp.0).unwrap();
     let place = tmp.0.join("place.rbxl");
-    let mut edit = worker(&tmp.0).arg("--nexa-edit").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
     let script = r#"
         local function block(name, at, color)
             local part = Instance.new("Part")
@@ -72,10 +80,7 @@ fn a_view_shows_the_place_and_what_its_surface_guis_paint() {
         emitter.Color = ColorSequence.new(Color3.new(0, 1, 0))
         emitter.AlphaErosion = NumberSequence.new(0, 0.1)
     "#;
-    let request = json!({"output": place, "depth": 0, "script": script});
-    edit.stdin.take().unwrap().write_all(request.to_string().as_bytes()).unwrap();
-    let edited = edit.wait_with_output().unwrap();
-    assert!(edited.status.success(), "{edited:?}");
+    build(&tmp.0, &place, script);
 
     let camera = [0.0, 5.0, 14.0, 0.0, 5.0, 0.0, 70.0];
     for names in [&["single"][..], &["first", "second"]] {
@@ -97,4 +102,45 @@ fn a_view_shows_the_place_and_what_its_surface_guis_paint() {
             );
         }
     }
+}
+
+/// Nobody can see in a picture that something is missing from it, so its row
+/// names the parts whose mesh did not load, and only those.
+#[test]
+fn a_view_names_the_parts_it_lacks() {
+    let tmp = Scratch(std::env::temp_dir().join(format!("roblox-editor-lacks-{}", std::process::id())));
+    std::fs::create_dir(&tmp.0).unwrap();
+    let place = tmp.0.join("place.rbxl");
+    let script = r#"
+        local function part(name, at)
+            local part = Instance.new("Part")
+            part.Name, part.Anchored, part.Position, part.Parent = name, true, at, workspace
+            return part
+        end
+        part("Whole", Vector3.new(-4, 5, 0))
+        for name, transparency in {Monster = 0, Trigger = 1} do
+            local lacking = part(name, Vector3.new(4, 5, 0))
+            lacking.Transparency = transparency
+            local mesh = Instance.new("SpecialMesh", lacking)
+            mesh.MeshType, mesh.MeshId = Enum.MeshType.FileMesh, "rbxassetid://123456789012"
+        end
+    "#;
+    build(&tmp.0, &place, script);
+    let (picture, result) = (tmp.0.join("view.png"), tmp.0.join("result.json"));
+    let views = json!([{"output": picture, "at": 1, "camera": [0.0, 5.0, 14.0, 0.0, 5.0, 0.0, 70.0]}]);
+    let run = worker(&tmp.0)
+        .arg(&place)
+        .args(["--play-only", "--headless", "--from-play", "--fixed-dt", "30hz", "--window", "320x200"])
+        .args(["--nexa-views", &views.to_string(), "--result"])
+        .arg(&result)
+        .output()
+        .unwrap();
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+    let report: serde_json::Value = serde_json::from_slice(&std::fs::read(&result).unwrap()).unwrap();
+    let undrawn = report["views"][0]["stats"]["undrawn"].as_array().unwrap_or_else(|| panic!("{}", report["views"]));
+    let lacks: Vec<_> = undrawn.iter().filter(|row| row["lacks"] == "mesh").collect();
+    assert_eq!(lacks.len(), undrawn.len(), "{undrawn:?}");
+    let named: Vec<_> = lacks.iter().map(|row| (row["part"].as_str().unwrap(), row["id"].as_str().unwrap())).collect();
+    assert_eq!(named, [("Workspace.Monster", "rbxassetid://123456789012")]);
+    assert!(lacks[0]["why"].as_str().unwrap().contains("not"), "{lacks:?}");
 }

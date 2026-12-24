@@ -21,6 +21,9 @@ enum Kind {
     Mesh,
 }
 
+/// How many parts `Game::undrawn` names.
+const UNDRAWN_ROWS: usize = 16;
+
 /// The content properties the report follows: (property, kind).
 fn kind_of(prop: &str) -> Option<Kind> {
     Some(match prop {
@@ -105,6 +108,48 @@ impl Game {
             }));
         }
         json!({ "summary": summary, "ids": rows })
+    }
+
+    /// The visible parts that the last frame drew without their mesh or their
+    /// texture: a picture shows nothing (or a grey shape) where they stand,
+    /// which nobody can tell from a part that isn't there. Empty when the
+    /// picture is whole. Rows of part, what it lacks, id and why, then how
+    /// many more there are.
+    pub fn undrawn(&self) -> Vec<Value> {
+        let mut rows = Vec::new();
+        let mut more = 0;
+        for part in &self.scene.parts {
+            if part.draw.alpha <= 0.0 || roblox_editor_render::wrap::is_layered_handle(&self.doc, part.r) {
+                continue;
+            }
+            let mesh = part.mesh_asset.as_ref().filter(|_| !self.draw_cache.has_mesh(part.r)).map(|mesh| {
+                ("mesh", &mesh.id, self.meshes.state(&mesh.id))
+            });
+            let texture = || {
+                let id = part.texture_id.as_ref()?;
+                let state = self.textures.state(id);
+                (!matches!(state, Some(Ok(())))).then_some(("texture", id, state))
+            };
+            let Some((lacks, id, state)) = mesh.or_else(texture) else { continue };
+            if rows.len() == UNDRAWN_ROWS {
+                more += 1;
+                continue;
+            }
+            let why = match state {
+                Some(Err(why)) => why,
+                _ => self.assets.why_not(id).unwrap_or_else(|| "still loading".into()),
+            };
+            rows.push(json!({
+                "part": full_name(&self.doc, part.r),
+                "lacks": lacks,
+                "id": id,
+                "why": why.chars().take(160).collect::<String>(),
+            }));
+        }
+        if more > 0 {
+            rows.push(json!({ "more": more }));
+        }
+        rows
     }
 
     /// ROBLOX_EDITOR_ASSET_REPORT: write the report (called at each harness shot).
