@@ -267,9 +267,7 @@ pub struct Tracks {
     seqs: rustc_hash::FxHashMap<String, Rc<Seq>>,
     /// Shared per numeric ID by all active, idle and graph tracks awaiting a host response.
     preview_waits: rustc_hash::FxHashMap<u64, roblox_editor_core::studio_vfs::PreviewWait>,
-    /// Registered clips that no script of this side registered (yet) → the
-    /// Animator step a track first asked in, None once that was said.
-    unregistered: rustc_hash::FxHashMap<String, Option<u64>>,
+    missing: Missing,
     /// Clip id → the Animator step it was first asked for in (`load`).
     first_asked: rustc_hash::FxHashMap<String, u64>,
     /// Rig → cached animation bindings, refreshed when its topology changes.
@@ -1373,6 +1371,42 @@ const END_FADE: f64 = 0.3;
 
 /// How long a clip may take to be registered on this side before it is said.
 const UNREGISTERED_STEPS: u64 = 180;
+/// How many different missing clips are followed. Their IDs come from other
+/// players, who can say any number of them.
+const MISSING_CLIPS: usize = 20;
+
+/// Registered clips that no script of this side registered (yet).
+#[derive(Default)]
+struct Missing {
+    /// ID → the Animator step a track first asked in, None once that was said.
+    clips: rustc_hash::FxHashMap<String, Option<u64>>,
+    /// The same for all beyond `MISSING_CLIPS` together.
+    more: Option<Option<u64>>,
+}
+
+impl Missing {
+    /// A track asks for a missing clip. Whether now is the time to say so.
+    fn ask(&mut self, id: &str, now: u64) -> bool {
+        let followed = self.clips.len();
+        let asked = match self.clips.get_mut(id) {
+            Some(asked) => asked,
+            None if followed < MISSING_CLIPS => self.clips.entry(id.to_owned()).or_insert(Some(now)),
+            None => self.more.get_or_insert(Some(now)),
+        };
+        let due = asked.is_some_and(|at| now >= at + UNREGISTERED_STEPS);
+        if due {
+            *asked = None;
+        }
+        due
+    }
+
+    /// A script registered the clip.
+    fn came(&mut self, id: &str) {
+        if self.clips.remove(id).is_some() && self.more.is_some_and(|said| said.is_some()) {
+            self.more = None;
+        }
+    }
+}
 
 /// The clip of a track by its ID, as `load`. One that no script of this side
 /// has registered is on its way too: the track starts once a script does. Another
@@ -1380,25 +1414,26 @@ const UNREGISTERED_STEPS: u64 = 180;
 /// body then stands still, is said once. A server that does not know the clip
 /// of a player's own character is nothing to repair.
 fn load_clip(lua: &Lua, id: &str) -> mlua::Result<(Option<Rc<Seq>>, bool)> {
-    if !id.starts_with("rbxtemp://clip/") && !id.starts_with("rbxtemp://kfs/") {
+    let temporary = id.strip_prefix("rbxtemp://").and_then(|rest| rest.strip_prefix("clip/").or(rest.strip_prefix("kfs/")));
+    // (no script can register an ID of another length)
+    if temporary.is_none_or(|hash| hash.len() != super::anim_clip_id::LETTERS) {
         return load(lua, id);
     }
-    let asked = tracks(lua).unregistered.get(id).copied();
-    let Some(asked) = asked else {
-        if tracks(lua).seqs.contains_key(id) || !lua.globals().get::<Function>("__rs_anim_registered")?.call::<Value>(id)?.is_nil() {
-            return load(lua, id);
-        }
-        let mut t = tracks(lua);
-        let now = t.steps;
-        t.unregistered.insert(id.to_owned(), Some(now));
+    if !tracks(lua).missing.clips.contains_key(id)
+        && (tracks(lua).seqs.contains_key(id) || !lua.globals().get::<Function>("__rs_anim_registered")?.call::<Value>(id)?.is_nil())
+    {
+        return load(lua, id);
+    }
+    let mut t = tracks(lua);
+    let now = t.steps;
+    let due = t.missing.ask(id, now);
+    let single = t.missing.clips.contains_key(id);
+    drop(t);
+    let w = &mut *world(lua)?;
+    if !due || w.side != crate::runtime::Side::Client {
         return Ok((None, true));
-    };
-    if asked.is_some_and(|at| tracks(lua).steps >= at + UNREGISTERED_STEPS) {
-        tracks(lua).unregistered.insert(id.to_owned(), None);
-        let w = &mut *world(lua)?;
-        if w.side != crate::runtime::Side::Client {
-            return Ok((None, true));
-        }
+    }
+    let text = if single {
         let named = w.d().dom.descendants().find_map(|i| {
             let same = match i.properties.get(&ustr("AnimationId")) {
                 Some(Variant::ContentId(c)) => c.as_str() == id,
@@ -1407,12 +1442,14 @@ fn load_clip(lua: &Lua, id: &str) -> mlua::Result<(Option<Rc<Seq>>, bool)> {
             };
             (same && i.name != "Animation").then(|| format!("\"{}\" ({id})", i.name))
         });
-        let text = format!(
+        format!(
             "The animation {} is not registered on this client, so its tracks move nothing here. Register the same clip there too, or publish it.",
             named.unwrap_or_else(|| id.to_owned())
-        );
-        w.output.push((roblox_editor_core::log::Level::Warn, text));
-    }
+        )
+    } else {
+        format!("More than {MISSING_CLIPS} animations are not registered on this client. The others are not named.")
+    };
+    w.output.push((roblox_editor_core::log::Level::Warn, text));
     Ok((None, true))
 }
 
@@ -3670,7 +3707,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         lua.create_function(|lua, id: String| {
             let mut t = tracks(lua);
             t.seqs.remove(&id);
-            t.unregistered.remove(&id);
+            t.missing.came(&id);
             Ok(())
         })?,
     )?;

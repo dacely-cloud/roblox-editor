@@ -42,6 +42,7 @@ pub mod log;
 pub mod studio_content;
 pub mod studio_vfs;
 pub mod character_audio;
+pub mod clip_ids;
 mod control_pictures;
 pub mod old_names;
 pub mod paths;
