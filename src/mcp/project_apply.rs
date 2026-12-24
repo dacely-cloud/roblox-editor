@@ -315,4 +315,24 @@ mod tests {
         assert!(again.steps.is_empty(), "{}", report(&doc, &again));
         let _ = std::fs::remove_dir_all(dir);
     }
+
+    /// A model file from before models carried their surface joints keeps them
+    /// through the project: they are made as it is read, not lost as it is written.
+    #[test]
+    fn an_older_model_file_brings_its_surface_joints() {
+        let dir = project_dir();
+        let part = |y: f32| format!(r#"<Item class="Part"><Properties><Vector3 name="size"><X>4</X><Y>2</Y><Z>4</Z></Vector3><CoordinateFrame name="CFrame"><X>0</X><Y>{y}</Y><Z>0</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame></Properties></Item>"#);
+        let old = format!(r#"<roblox version="4"><Item class="Model"><Properties></Properties>{}{}</Item></roblox>"#, part(1.0), part(3.0));
+        std::fs::write(dir.join("src/server/Tower.rbxmx"), &old).unwrap();
+        let mut doc = Document::empty();
+        doc.ensure_services();
+        let (tree, _) = read(&project_file(&dir).unwrap()).unwrap();
+        let p = plan(&doc, &tree, false);
+        apply(&mut doc, p).unwrap();
+        let saved = Document::from_place_bytes(&doc.encode_all(false).unwrap(), "t".into()).unwrap();
+        assert_eq!(saved.dom.descendants().filter(|i| i.class == "Snap").count(), 1);
+        let uploaded = Document::decode_model(&crate::plugin_store::cli::to_binary(old.as_bytes()).unwrap()).unwrap();
+        assert_eq!(uploaded.descendants().filter(|i| i.class == "Snap").count(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

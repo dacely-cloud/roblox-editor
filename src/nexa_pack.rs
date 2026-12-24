@@ -344,6 +344,7 @@ fn execute(req: Request) -> Result<Value, String> {
     let sources = sources(req.assets)?;
     let title = req.input.file_name().unwrap_or_default().to_string_lossy().into_owned();
     let mut doc = Document::from_place_bytes_owned(input, title)?;
+    let joints = doc.surface_joints_note();
     let folder = req.output.parent().ok_or("output has no folder")?;
     let spill = Spill::create(folder)?;
     let report = pack::pack(&mut doc.dom, sources, &Options { loader: req.loader, texture_tier: tier }, Some(&spill))?;
@@ -363,6 +364,7 @@ fn execute(req: Request) -> Result<Value, String> {
         "missing": report.missing,
         "dropped": report.dropped,
         "heavy": report.heavy,
+        "joints": joints,
         "kit": req.kit.is_some(),
     }))
 }

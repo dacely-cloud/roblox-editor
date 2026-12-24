@@ -440,7 +440,7 @@ impl<'a> Reader<'a> {
             }
             FileKind::Rbxm | FileKind::Rbxmx => {
                 let b = self.bytes(p)?;
-                let dom = match Document::decode(&b) {
+                let dom = match Document::decode_model(&b) {
                     Ok(d) => d,
                     Err(e) => {
                         self.warnings.push(format!("{}: {e}", p.display()));
