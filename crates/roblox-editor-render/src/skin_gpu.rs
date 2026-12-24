@@ -107,29 +107,58 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 struct Source {
     buf: wgpu::Buffer,
     corners: u32,
-    /// The highest bone index a corner has weight on, when every corner's
-    /// weights sum to 1. None: missing weight pulls corners elsewhere.
-    whole_to: Option<u32>,
-    /// Half the box around the origin that holds the rest corners (unit box).
-    half: Vec3,
+    /// The rest box (centre, half size; unit box) of the corners that each
+    /// bone moves, for the bones that move any.
+    boxes: Vec<(u32, Vec3, Vec3)>,
+    /// The least and the most weight any corner has in all.
+    weight: [f32; 2],
+}
+
+/// What each bone moves, and the least and the most weight a corner has.
+fn bone_boxes(base: &crate::skin::Base) -> (Vec<(u32, Vec3, Vec3)>, [f32; 2]) {
+    let mut boxes: std::collections::BTreeMap<u32, (Vec3, Vec3)> = Default::default();
+    let mut weight = [1.0f32; 2];
+    for (i, p) in base.positions.iter().enumerate() {
+        let weights = base.skin.corner_weights.get(i).copied().unwrap_or([0.0; 4]);
+        let bones = base.skin.corner_bones.get(i).copied().unwrap_or([0; 4]);
+        for (_, bone) in weights.iter().zip(bones).filter(|(w, _)| **w > 0.0) {
+            let (lo, hi) = boxes.entry(bone as u32).or_insert((*p, *p));
+            (*lo, *hi) = (lo.min(*p), hi.max(*p));
+        }
+        let all = weights.iter().sum::<f32>();
+        weight = [weight[0].min(all), weight[1].max(all)];
+    }
+    (boxes.into_iter().map(|(bone, (lo, hi))| (bone, (lo + hi) * 0.5, (hi - lo) * 0.5)).collect(), weight)
 }
 
 impl Source {
-    /// Half the box around the part's origin (unit box) that holds every
-    /// corner in this pose: a corner is a weighted mean of what single bones
-    /// make of it, so it stays inside the box around all of those.
-    fn posed_half(&self, req: &Request) -> Option<Vec3> {
-        if self.whole_to? as usize >= req.palette.len() {
-            return None;
-        }
+    /// The box (unit box) that holds every corner in this pose: a corner is
+    /// a weighted mean of what its bones make of it, so it stays inside the
+    /// box around the turned boxes of all bones. Weight that is missing pulls
+    /// it that much toward the world's origin.
+    fn posed_box(&self, req: &Request) -> Option<(Vec3, Vec3)> {
         let to_part = req.base.extent * req.scale;
-        let reach = self.half * to_part;
-        let half = req.palette.iter().fold(Vec3::ZERO, |half, x| {
-            let turned = x.rot.x_axis.abs() * reach.x + x.rot.y_axis.abs() * reach.y + x.rot.z_axis.abs() * reach.z;
-            half.max(x.pos.abs() + turned)
-        });
-        let half = half * 1.001 / to_part.max(Vec3::splat(1e-6));
-        half.is_finite().then_some(half)
+        let (mut lo, mut hi) = (Vec3::INFINITY, Vec3::NEG_INFINITY);
+        let mut least = self.weight[0];
+        for (bone, mid, half) in &self.boxes {
+            let Some(x) = req.palette.get(*bone as usize) else {
+                least = 0.0; // (the shader leaves such a bone out)
+                continue;
+            };
+            let (mid, half) = (x.pos + x.rot * (*mid * to_part), *half * to_part);
+            let half = x.rot.x_axis.abs() * half.x + x.rot.y_axis.abs() * half.y + x.rot.z_axis.abs() * half.z;
+            (lo, hi) = (lo.min(mid - half), hi.max(mid + half));
+        }
+        if least < 1.0 - 1e-4 || lo.x > hi.x {
+            let pulled = req.origin * (1.0 - least);
+            (lo, hi) = (lo.min(Vec3::ZERO), hi.max(Vec3::ZERO));
+            (lo, hi) = (lo + pulled.min(Vec3::ZERO), hi + pulled.max(Vec3::ZERO));
+        }
+        // (rounding on the GPU)
+        let more = (hi - lo) * 1e-3 + Vec3::splat(1e-4) + (self.weight[1] - 1.0).max(0.0) * lo.abs().max(hi.abs());
+        let from_part = 1.0 / to_part.max(Vec3::splat(1e-6));
+        let (lo, hi) = ((lo - more) * from_part, (hi + more) * from_part);
+        (lo.is_finite() && hi.is_finite()).then_some((lo, hi))
     }
 }
 
@@ -146,8 +175,8 @@ struct Job {
     due: bool,
     /// Its bytes changed since the arena was last uploaded.
     written: bool,
-    /// `Source::posed_half` of the pose it holds.
-    half: Option<Vec3>,
+    /// `Source::posed_box` of the pose it holds.
+    posed: Option<(Vec3, Vec3)>,
 }
 
 /// `len` bytes of the arena from `start`.
@@ -293,12 +322,8 @@ impl SkinGpu {
         });
         self.bytes += (data.len() * 16) as u64;
         roblox_editor_core::bench::add("skin_upload_bytes", 0.0, (data.len() * 16) as u64);
-        let weights = &base.skin.corner_weights;
-        let whole = weights.len() >= n && weights.iter().all(|w| (w.iter().sum::<f32>() - 1.0).abs() <= 1e-4);
-        let used = weights.iter().zip(&base.skin.corner_bones).flat_map(|(w, b)| w.iter().zip(b));
-        let last = used.filter(|(w, _)| **w > 0.0).map(|(_, b)| *b as u32).max();
-        let half = base.positions.iter().fold(Vec3::ZERO, |half, p| half.max(p.abs()));
-        let s = Arc::new(Source { buf, corners: n as u32, whole_to: last.filter(|_| whole), half });
+        let (boxes, weight) = bone_boxes(base);
+        let s = Arc::new(Source { buf, corners: n as u32, boxes, weight });
         self.sources.insert(key.to_string(), s.clone());
         s
     }
@@ -317,7 +342,7 @@ impl SkinGpu {
         }
         let src = self.source(device, req.key, req.base);
         let bones = req.palette.len().max(1) as u32;
-        let half = src.posed_half(req);
+        let posed = src.posed_box(req);
         match self.jobs.get_mut(&slot) {
             Some(j) if j.bones == bones => {
                 if j.vbuf != *vbuf || !Arc::ptr_eq(&j.src, &src) {
@@ -329,11 +354,11 @@ impl SkinGpu {
             _ => {
                 self.forget(slot);
                 let at = self.arena.take(bones);
-                self.jobs.insert(slot, Job { src, vbuf: vbuf.clone(), bind: None, bones, at, due: false, written: false, half: None });
+                self.jobs.insert(slot, Job { src, vbuf: vbuf.clone(), bind: None, bones, at, due: false, written: false, posed: None });
             }
         }
         let Some(job) = self.jobs.get_mut(&slot) else { return };
-        job.half = half;
+        job.posed = posed;
         let to_part = req.base.extent * req.scale;
         let from_part = Vec3::ONE / to_part.max(Vec3::splat(1e-6));
         let e = req.base.extent;
@@ -373,21 +398,15 @@ impl SkinGpu {
         }
     }
 
-    /// The mesh slots whose pose changed since the last `encode`.
-    pub fn reposed(&self) -> &[u32] {
-        &self.due
-    }
-
-    /// Half the box around the part's origin (unit box) that holds the
-    /// corners of `slot`'s pose. None: not known.
-    pub fn posed_half(&self, slot: u32) -> Option<Vec3> {
-        self.jobs.get(&slot)?.half
+    /// The box (unit box) that holds the corners of `slot`'s pose. None: not known.
+    pub fn posed_box(&self, slot: u32) -> Option<(Vec3, Vec3)> {
+        self.jobs.get(&slot)?.posed
     }
 
     /// Every pose's box as this half size around the origin (unit box), or as not known.
     #[cfg(test)]
     pub fn resize_boxes(&mut self, half: Option<f32>) {
-        self.jobs.values_mut().for_each(|job| job.half = half.map(Vec3::splat));
+        self.jobs.values_mut().for_each(|job| job.posed = half.map(|h| (Vec3::splat(-h), Vec3::splat(h))));
     }
 
     /// Forgets a part's job (its slot went back to the shared mesh or away).

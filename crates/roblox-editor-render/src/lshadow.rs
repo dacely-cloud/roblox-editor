@@ -104,11 +104,6 @@ impl Planner {
         self.slot(slot).static_dirty |= faces;
     }
 
-    /// Plans made so far (changes every frame).
-    pub fn frame(&self) -> u64 {
-        self.frame
-    }
-
     /// The slot's light is gone (its faces' place freed): nothing of it
     /// is drawn any more.
     pub fn forget(&mut self, slot: usize) {
