@@ -647,10 +647,12 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
     watch = setInterval(look, 1000);
     // Whatever the scripts' worker owes, a player that is given up does not wait for it.
     const answer = owed => Promise.race([owed, loaded.promise]);
-    // Both read the place at the same time, each its own copy.
+    // The scripts' worker comes up while this one reads the place, and then gets the
+    // same bytes, since a phone has no memory for a second copy of a large package.
     startSimulation();
-    open({...data, type: 'load', module, touch: mobile, decodes: !!window.__rswOffload});
-    let parallel;
+    // (A crew has its own module, and this one could not reach it from a data
+    // worker, whose origin is another.)
+    let parallel, code = module;
     try {
       parallel = read();
     } catch (error) {
@@ -667,11 +669,10 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
       if (port) {
         port.onmessage = receive;
         simulation = port;
+        code = undefined;
       } else startSimulation();
-      // (A crew has its own module, and this one could not reach it from a data
-      // worker, whose origin is another.)
-      open({...data, type: 'load', module: port ? undefined : module, touch: mobile, decodes: !!window.__rswOffload});
     }
+    open({...data, type: 'load', module: code, touch: mobile, decodes: !!window.__rswOffload});
     sent.resolve();
     try {
       await loaded.promise;
@@ -704,11 +705,10 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
       if (data !== 'began') stopped = 0;
     };
     simulation.postMessage({type: 'pulse', port: port2}, [port2]);
-    simulation.postMessage(place);
+    simulation.postMessage(place, [place.bytes]);
   }
   // Before it was of any use: the place cannot be read, or a crew is asked to run it.
   function endSimulation() {
-    pulse.close();
     simulation.onmessage = simulation.onerror = null;
     simulation.terminate();
     simulation = stopped = undefined;
