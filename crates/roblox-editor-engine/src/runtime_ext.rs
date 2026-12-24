@@ -6135,7 +6135,7 @@ fn load_asset(lua: &Lua, id: u64) -> mlua::Result<Ref> {
         LoadedAssetBytes::Fbx(b) => return load_fbx(lua, id, &b),
         LoadedAssetBytes::Model(b) => b,
     };
-    let mut tmp = Document::decode(&bytes)
+    let mut tmp = Document::decode_model(&bytes)
         .map_err(|e| rt_err(format!("Asset {id} couldn't be read: {e}")))?;
     let mut w = world(lua)?;
     let model = w.dm().dom.insert(

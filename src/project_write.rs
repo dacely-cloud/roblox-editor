@@ -439,7 +439,7 @@ impl ProjectState {
         } else {
             let mut out = Vec::new();
             let ok = if name.ends_with(".rbxmx") {
-                rbx_xml::to_writer_default(&mut out, &doc.dom, &[root]).is_ok()
+                roblox_editor_core::doc::xml_to_writer(&doc.dom, &[root], &mut out).is_ok()
             } else {
                 roblox_editor_core::doc::binary_to_writer(&mut out, &doc.dom, &[root]).is_ok()
             };

@@ -1540,7 +1540,11 @@ impl Editor {
         self.ui.panel_requests.retain(|(tab, _)| !matches!(tab, Tab::Script(_)));
         self.game.cancel_play_start();
         roblox_editor_core::embedded_assets::address::keep(&doc.dom);
+        let joined = doc.surface_joints_note();
         self.game.doc = doc;
+        if let Some(note) = joined {
+            self.info(note);
+        }
         roblox_editor_engine::bytecode_cache::prewarm_doc(&self.game.doc);
         // Keep Roblox-Place-Id in sync with the active document so opening a
         // template or new place does not retain a stale cloud place ID.
