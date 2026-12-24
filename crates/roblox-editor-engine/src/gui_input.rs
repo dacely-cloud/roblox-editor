@@ -1596,6 +1596,8 @@ impl Gui {
             roblox_editor_render::world_gui::recycle_batch(&mut self.world_batch_pool, b);
         }
         super::note_text_pass(ctx);
+        self.font_frame = ctx.cumulative_frame_nr();
+        self.poll_fonts();
         let retry_epoch = inp.store.retry_epoch();
         if retry_epoch != self.last_retry_epoch {
             self.last_retry_epoch = retry_epoch;

@@ -19,6 +19,8 @@ use skrifa::raw::types::{Fixed, Tag};
 use skrifa::raw::TableProvider;
 use skrifa::{FontRef, GlyphId};
 
+use roblox_editor_core::offload::{Reader, Writer};
+
 /// TrueType numbers a glyph's points with 16 bits, so no real glyph has more
 /// points or parts than this, however its parts are nested. A colour glyph is
 /// held to it with all its layers.
@@ -42,6 +44,39 @@ enum Count {
     /// Being counted: found again, it contains itself.
     Open,
     Points(u32),
+}
+
+/// The character that stands for each run of characters the font has a ligature for.
+pub(crate) type Ligatures = HashMap<String, char>;
+
+/// The ligatures of a font the player can draw, and nothing for any other file.
+pub(crate) fn read(file: &[u8]) -> Option<Ligatures> {
+    drawable(file).then(|| crate::gui::parse_ttf_ligatures(file).unwrap_or_default())
+}
+
+/// [`read`] on a decode worker, for [`arrived`]: a large font takes longer
+/// than a frame has.
+pub fn work(file: &[u8]) -> Result<Vec<u8>, String> {
+    let ligatures = read(file).ok_or("font: the file is damaged")?;
+    let mut w = Writer::default();
+    w.u32(ligatures.len() as u32);
+    for (run, one) in &ligatures {
+        w.bytes(run.as_bytes());
+        w.u32(u32::from(*one));
+    }
+    Ok(w.0)
+}
+
+/// What [`work`] sent, or the error it reported.
+pub(crate) fn arrived(result: Result<Vec<u8>, String>) -> Option<Ligatures> {
+    let bytes = result.ok()?;
+    let mut r = Reader::new(&bytes);
+    (0..r.u32().ok()?)
+        .map(|_| {
+            let run = std::str::from_utf8(r.bytes().ok()?).ok()?;
+            Some((run.to_string(), char::from_u32(r.u32().ok()?)?))
+        })
+        .collect()
 }
 
 /// Whether the player can open the font and draw each of its glyphs.
