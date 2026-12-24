@@ -199,7 +199,7 @@ fn measure(
         }
         let mut slow = of.clone();
         slow.sort_by(|a, b| b.work.total_cmp(&a.work));
-        for r in slow.iter().take(4) {
+        for r in slow.iter().take(10) {
             let mut s = r.sections.clone();
             s.sort_by(|a, b| b.1.total_cmp(&a.1));
             let parts: Vec<String> = s.iter().take(14).map(|(n, a, c)| format!("{n} {a:.1}/{c}")).collect();
