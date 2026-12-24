@@ -172,11 +172,18 @@ assert(count == 16)
 }
 
 /// The ID of a clip is kept while nothing in it changes. After each kind of
-/// change the same instance has the ID that a new copy of it has.
+/// change the same instance has the ID that a copy of it has which is hashed
+/// anew.
 #[test]
 fn a_kept_id_goes_with_any_change_in_the_clip() {
     run(r#"
 local provider = game:GetService("AnimationClipProvider")
+local function anew(clip)
+    local copy = clip:Clone()
+    copy.Name = "Another"
+    copy.Name = clip.Name
+    return provider:RegisterAnimationClip(copy)
+end
 local function follow(clip, changes)
     local last = provider:RegisterAnimationClip(clip)
     for n, change in changes do
@@ -184,7 +191,7 @@ local function follow(clip, changes)
         change()
         local now = provider:RegisterAnimationClip(clip)
         assert(now ~= last, "change " .. n .. " was not seen")
-        assert(now == provider:RegisterAnimationClip(clip:Clone()), "change " .. n .. " gave another ID than a copy")
+        assert(now == anew(clip), "change " .. n .. " gave another ID than a copy")
         last = now
     end
 end
@@ -227,6 +234,52 @@ for _, home in {false, game:GetService("ReplicatedStorage")} do
         function() folder.Name = "Arm" end,
     })
 end
+"#);
+}
+
+/// A copy has the ID of its clip without a second hash while both stay as they
+/// were, and a change in one of them is not one in the other.
+#[test]
+fn copies_share_the_id_until_one_of_them_changes() {
+    run(r#"
+local provider = game:GetService("AnimationClipProvider")
+local function id(clip) return provider:RegisterAnimationClip(clip) end
+local function body(time)
+    local body = Instance.new("Model")
+    local clip = Instance.new("KeyframeSequence", Instance.new("Folder", body))
+    local key = Instance.new("Keyframe", clip)
+    key.Time = time
+    Instance.new("Pose", key)
+    return body
+end
+local function clip(body) return body.Folder.KeyframeSequence end
+local plain, other = id(clip(body(1))), id(clip(body(2)))
+assert(plain ~= other)
+-- The copy first, the clip first, a copy of the copy, and a copy whose source is gone.
+local a = body(1)
+local b = a:Clone()
+local c = b:Clone()
+assert(id(clip(b)) == plain and id(clip(a)) == plain)
+b:Destroy()
+assert(id(clip(c)) == plain and id(clip(c:Clone())) == plain)
+-- A change after the copy was made, before anybody asked for an ID and after it.
+for _, asked in {false, true} do
+    for _, copy in {false, true} do
+        local one = body(1)
+        local two = one:Clone()
+        if asked then assert(id(clip(one)) == plain and id(clip(two)) == plain) end
+        local changed, same = if copy then two else one, if copy then one else two
+        clip(changed).Keyframe.Time = 2
+        assert(id(clip(changed)) == other, "the changed one")
+        assert(id(clip(same)) == plain, "the other one")
+        assert(id(clip(changed:Clone())) == other)
+    end
+end
+-- A part that is not copied.
+local short = body(1)
+Instance.new("Keyframe", clip(short)).Archivable = false
+local whole = id(clip(short))
+assert(id(clip(short:Clone())) == plain and whole ~= plain)
 "#);
 }
 
