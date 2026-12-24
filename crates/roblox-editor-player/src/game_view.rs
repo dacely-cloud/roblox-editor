@@ -970,6 +970,39 @@ impl Game {
         ])
     }
 
+    /// The same in words, for the result of a picture that was taken without it.
+    pub fn loading_names(&self) -> Vec<String> {
+        /// Our choice: enough to find the fault, short enough to read.
+        const NAMED: usize = 8;
+        let ids = self.assets.pending_ids();
+        let mut names: Vec<String> = ids.iter().take(NAMED).map(|id| format!("rbxassetid://{id}")).collect();
+        if ids.len() > NAMED {
+            names.push(format!("{} more files", ids.len() - NAMED));
+        }
+        let deferred = self.draw_cache.deferred_set.len() + self.vf_draw_cache.deferred_set.len();
+        for (count, what) in [
+            (self.textures.counts().0, "textures being decoded"),
+            (self.meshes.counts().0, "meshes being prepared"),
+            (deferred, "parts being prepared"),
+        ] {
+            if count > 0 {
+                names.push(format!("{count} {what}"));
+            }
+        }
+        if self.renderer.as_ref().is_some_and(|r| r.material_deferred())
+            || roblox_editor_render::matpack::loading_since(self.material_gen)
+        {
+            names.push("materials".into());
+        }
+        if self.sky_pending() {
+            names.push("the sky".into());
+        }
+        if self.gui.decoding() {
+            names.push("pictures of the interface".into());
+        }
+        names
+    }
+
     /// `scene_loading` for more than the next material's turn to be uploaded
     /// (one a frame): other threads or the network are still at work on it.
     pub fn loading_elsewhere(&self) -> bool {
@@ -3672,7 +3705,7 @@ impl Game {
                         fov_y: self.cam.fov_deg.to_radians(),
                         lights: if self.show_wireframe { &[] } else { &lights },
                         shadows: shadows && !self.show_wireframe,
-                        immediate_shadows: self.play.is_none() || self.still,
+                        immediate_shadows: self.play.is_none() || self.still || self.film.is_some(),
                         sun_cascades,
                         lines: &lines,
                         sky: self.cam.ortho.is_none(),
