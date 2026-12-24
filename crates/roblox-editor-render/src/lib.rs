@@ -49,6 +49,7 @@ pub mod light_cells;
 pub mod matpack;
 pub mod surface_look;
 pub mod grass_temporal;
+pub mod drawing_time;
 pub mod effects;
 pub mod lighting;
 pub mod scene;

@@ -843,6 +843,8 @@ async function checkLayout(layout, size) {
         window.sendCommand = (type, more) => {
           const command = {channel, type, ...more};
           if (type === 'load') {
+            // These pictures are compared: the player must not lower them on a slow software device.
+            frames[0].postMessage({channel, type: 'quality', level: 21}, '${origin}');
             command.frames = ${loseContext};
             command.name = 'play.${extension}';
             command.bytes = Uint8Array.from(atob('${(keeps(layout) ? kept.snapshot() : place).toString('base64')}'), c => c.charCodeAt(0)).buffer;

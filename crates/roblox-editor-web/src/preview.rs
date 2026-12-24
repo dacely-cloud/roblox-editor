@@ -13,6 +13,7 @@ use roblox_editor_player::{
 use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 use wasm_bindgen::{JsCast as _, prelude::*};
 
+mod drawing;
 mod screen;
 mod simulation;
 mod unfinished;
@@ -285,6 +286,7 @@ struct Player {
     /// None with WebGL2, which draws at once.
     queue: Option<egui_wgpu::wgpu::Queue>,
     unfinished: Option<unfinished::Unfinished>,
+    drawing: drawing::Drawing,
     /// Refusals up to the last frame, and frames in a row that added some.
     refusals: usize,
     refused_frames: u32,
@@ -372,13 +374,16 @@ impl Player {
         roblox_editor_engine::ti::install(context);
         theme::apply(context);
         let queue = (info.backend == Backend::BrowserWebGpu).then(|| state.queue.clone());
+        let drawing = drawing::Drawing::new(&state, info.backend == Backend::BrowserWebGpu);
         let mut game = Game::new(Some(state));
         game.allow_multi_window = false;
         game.keep_game_settings = false;
+        game.follow_page_quality(touch);
         Ok(Player {
             opening: Opening::Waiting(0),
             unfinished: queue.clone().map(unfinished::Unfinished::new),
             queue,
+            drawing,
             // (a player that follows another in this page shares its count)
             refusals: roblox_editor_render::gpu_health::refused_count(),
             refused_frames: 0,
@@ -748,6 +753,14 @@ impl Player {
         if let Some(playback) = self.playback.as_mut() {
             playback.show_typed(game);
         }
+        if let Some(page) = game.page_quality() {
+            // (behind the loading screen the GPU compiles, which says nothing about its speed)
+            if !matches!(self.opening, Opening::Done) {
+                *page.drawing.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Default::default();
+            } else if drawn {
+                self.drawing.frame(Arc::clone(&page.drawing));
+            }
+        }
         self.profiler.frame(&self.context, game, false);
         roblox_editor_engine::runtime::domains::assets_cloud::capture::frame_tick(&self.context, game.viewport_rect);
         roblox_editor_player::profiler_counters::sample(game);
@@ -755,6 +768,7 @@ impl Player {
         let samples = game.renderer.as_ref().and_then(|renderer| renderer.viewport_samples());
         let quality = level.zip(samples);
         if quality != self.render_quality {
+            drawing::mark_quality(self.render_quality.map(|q| q.0), level, game.take_quality_step());
             self.render_quality = quality;
             if let Some((level, count)) = quality {
                 let aa = if count > 1 { format!("msaa-{count}") } else { "edge-filter".to_owned() };
