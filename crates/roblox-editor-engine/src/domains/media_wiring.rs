@@ -445,7 +445,6 @@ pub fn on_parent_changed(
     if lua.app_data_ref::<Media>().is_none() {
         return Ok(());
     }
-    let desc_set: HashSet<Ref> = descendants.iter().copied().collect();
     // 1. Wires inside the moved subtree.
     let moved_wires: Vec<Ref> = {
         let w = world(lua)?;
@@ -453,7 +452,7 @@ pub fn on_parent_changed(
         descendants
             .iter()
             .copied()
-            .filter(|&x| class_of(d, x) == "Wire")
+            .filter(|&x| d.class_of(x).is_some_and(|c| c == "Wire"))
             .collect()
     };
     for &wire in &moved_wires {
@@ -538,6 +537,10 @@ pub fn on_parent_changed(
             .filter(|wr| !moved_wires.contains(wr) && d.exists(*wr) && in_dm(d, *wr))
             .collect()
     };
+    if other_wires.is_empty() {
+        return Ok(());
+    }
+    let desc_set: HashSet<Ref> = descendants.iter().copied().collect();
     for wire in other_wires {
         let (s, sn, t, tn) = wire_ends(world(lua)?.d(), wire);
         let s_moved = s.is_some_and(|n| desc_set.contains(&n));
