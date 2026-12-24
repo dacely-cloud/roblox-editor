@@ -2726,3 +2726,37 @@ fn velocity_reads_perf() {
     }
     game.stop_play(&mut ());
 }
+
+/// A client's angular impulse turns its own limp character; one whose character the server
+/// owns turns nothing.
+#[test]
+fn a_client_turns_its_own_limp_character_with_an_impulse() {
+    let turn = |server_owned: bool| -> f32 {
+        let mut game = Game::new(None);
+        game.fixed_dt = Some(1.0 / 60.0);
+        game.start_play_multi_joined(1);
+        tick(&mut game, 60);
+        if server_owned {
+            assert_eq!(game.run_luau(Side::Server, "game.Players:GetPlayers()[1].Character.HumanoidRootPart:SetNetworkOwner(nil)"), None);
+            tick(&mut game, 10);
+        }
+        let limp = r#"
+            local character = game.Players:GetPlayers()[1].Character
+            character.Humanoid:ChangeState(Enum.HumanoidStateType.Physics)
+            character:PivotTo(CFrame.new(0, 100, 0))"#;
+        assert_eq!(if server_owned { game.run_luau(Side::Server, limp) } else { game.run_luau_client(0, limp) }, None);
+        tick(&mut game, 10);
+        assert!(game.play.as_ref().is_some_and(|s| s.character.as_ref().is_some_and(|c| s.physics.is_humanoid_articulated(c.model))), "limp");
+        assert_eq!(game.run_luau_client(0, r#"
+            local root = game.Players.LocalPlayer.Character.HumanoidRootPart
+            root:ApplyAngularImpulse(Vector3.yAxis * root.AssemblyMass * 10)"#), None);
+        tick(&mut game, 5);
+        let read = "game.Players:GetPlayers()[1].Character.HumanoidRootPart.AssemblyAngularVelocity.Magnitude";
+        let spin = eval_server(&mut game, &format!("string.format('%.3f', {read})")).parse().unwrap();
+        game.stop_play(&mut ());
+        spin
+    };
+    let (own, servers) = (turn(false), turn(true));
+    println!("Impulse, Dash: own {own}, the server's {servers}");
+    assert!(own > 1.0 && servers < 0.1, "own {own}, the server's {servers}");
+}
