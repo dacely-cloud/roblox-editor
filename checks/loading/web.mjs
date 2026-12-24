@@ -31,13 +31,13 @@ import {createServer} from 'node:http';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {setTimeout as pause} from 'node:timers/promises';
-import {gunzipSync} from 'node:zlib';
 import {graphicsEnvironment, graphicsFlags} from '../browser.mjs';
 import {keepFrames, readFrame} from '../nexa-preview/webgpu-canvas.mjs';
+import {unpack} from '../../scripts/website-file.mjs';
 import {record, report} from './uploads.mjs';
 
 const [file, place, output, times = '20,60'] = process.argv.slice(2);
-const packed = readFileSync(file);
+const packed = unpack(readFileSync(file));
 const fixture = place === 'never-rests';
 const webgpu = process.env.BACKEND === 'webgpu';
 
@@ -70,15 +70,11 @@ end)`;
     '</roblox>');
 }
 const bytes = fixture ? neverRests() : readFileSync(place);
-// The page and the player's code are two gzip files, one after the other.
-let html, wasm;
-for (let at = packed.indexOf('\x1f\x8b\x08', 3, 'latin1'); at > 0 && !wasm; at = packed.indexOf('\x1f\x8b\x08', at + 1, 'latin1')) {
-  try {
-    const text = gunzipSync(packed.subarray(0, at)).toString();
-    if (text.trimEnd().endsWith('</html>')) [html, wasm] = [text, packed.subarray(at)];
-  } catch { /* These bytes are inside the page. */ }
-}
-if (!wasm) throw new Error('This is not a packed player');
+// The page and the player's code follow one another.
+const start = packed.indexOf('</html>\0asm') + '</html>'.length;
+if (start < '</html>'.length) throw new Error('This is not a packed player');
+let html = packed.toString('utf8', 0, start);
+const wasm = packed.subarray(start);
 const page = process.env.PAGE === '1', fault = process.env.FAULT, uploads = process.env.UPLOADS;
 /** What the Output says after each fault. */
 const reasons = {ended: 'The scripts stopped unexpectedly', loading: 'The scripts stopped unexpectedly', again: 'The game stopped four times', unborn: 'They did not answer', silent: 'They did not answer', thrown: 'provoked', device: 'The graphics device was lost', refused: 'The graphics device refused'};
