@@ -258,6 +258,23 @@ mod tests {
         assert!((30.0..34.0).contains(&clock.seconds()), "{} s", clock.seconds());
     }
 
+    /// Each is only asked for when the one before is here, a tenth of a second
+    /// later: the 30 s run once after the last, not once for each.
+    #[test]
+    fn thousands_in_a_row_end_with_the_last() {
+        let mut clock = Clock::new();
+        assert!((0..5000).all(|came| clock.waits(files(1, came))));
+        assert!((499.0..501.0).contains(&clock.seconds()), "{} s", clock.seconds());
+        assert!(!clock.waits(None), "nothing is left: no wait at all");
+
+        let mut clock = Clock::new();
+        assert!((0..5000).all(|came| clock.waits(files(1, came))));
+        let last = clock.seconds();
+        clock.picture(|_| files(1, 4999));
+        let after = clock.seconds() - last;
+        assert!((30.0..31.0).contains(&after), "one never comes: {after} s");
+    }
+
     #[test]
     fn numbers_that_go_up_and_down_end() {
         let mut clock = Clock::new();
