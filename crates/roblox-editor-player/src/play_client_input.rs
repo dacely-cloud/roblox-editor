@@ -256,6 +256,12 @@ impl Game {
     }
 }
 
+/// Whether a TextBox of this game has the keyboard, as its scripts see it now.
+fn typing(rt: &Runtime) -> bool {
+    let focus = roblox_editor_engine::gui::share().focus;
+    focus.is_some_and(|r| rt.world_mut().is_some_and(|w| w.d().dom.get_by_ref(r).is_some()))
+}
+
 impl ClientInput {
     /// Brings what scripts can read up to date, then the device's and the layout's own events.
     pub(super) fn tell(&mut self, rt: &Runtime, cuis: Option<Ref>, host: &mut dyn GameHost) {
@@ -510,6 +516,8 @@ impl ClientInput {
         let mut passes = self.passes.clone();
         let mut key = |k: &String, down: bool, processed: bool| {
             let pass = if down { passes.get_mut(k).and_then(|passes| passes.pop_front()) } else { None };
+            // (a script may have focused a box on the key before this one)
+            let processed = processed || down && typing(rt);
             let heard = down && !processed;
             if heard {
                 let press = roblox_editor_engine::gui::KeyPress { key: k.clone(), pass };

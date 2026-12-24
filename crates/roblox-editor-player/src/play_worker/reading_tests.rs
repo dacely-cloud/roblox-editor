@@ -630,3 +630,33 @@ fn a_press_and_a_script_agree_on_the_focus() {
         }
     }
 }
+
+/// Keys that reach the scripts together with the one that opened a box are typing, not
+/// the game's: none of them uses an ability or opens the chat.
+#[test]
+fn keys_behind_the_one_that_opens_a_box_are_processed() {
+    let _alone = alone();
+    let typed = |which, text: &str| [key(which, true), vec![Event::Text(text.into())], key(which, false)].concat();
+    let keys = [typed(Key::T, "t"), typed(Key::H, "h"), typed(Key::Slash, "/")];
+    for signals in [1, 2] {
+        for one_frame in [true, false] {
+            let mut screen = three_boxes(signals);
+            assert_eq!(screen.game.run_luau(Side::Client, r#"
+                game:GetService("UserInputService").InputBegan:Connect(function(input, processed)
+                    if processed then return end
+                    table.insert(_G.log, input.KeyCode.Name)
+                    if input.KeyCode == Enum.KeyCode.T or input.KeyCode == Enum.KeyCode.Slash then _G.box:CaptureFocus() end
+                end)
+            "#), None);
+            let frames = if one_frame { vec![keys.concat()] } else { keys.to_vec() };
+            for events in frames {
+                screen.frame(events, true, false);
+            }
+            for _ in 0..4 {
+                screen.frame(vec![], true, true);
+            }
+            let told = screen.game.run_luau(Side::Client, "error(table.concat(_G.log, ' ') .. ' ' .. _G.box.Text, 0)");
+            assert_eq!(told.as_deref(), Some("T +box h/"), "SignalBehavior {signals}, in one frame: {one_frame}");
+        }
+    }
+}
