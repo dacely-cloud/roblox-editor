@@ -1,7 +1,7 @@
 use crate::runtime::{RunMode, Runtime, Side, World};
 use roblox_editor_core::doc::Document;
-use rbx_dom_weak::types::Variant;
-use rbx_dom_weak::InstanceBuilder;
+use rbx_dom_weak::types::{Attributes, Variant};
+use rbx_dom_weak::{InstanceBuilder, WeakDom};
 
 fn run(source: &str) {
     let rt = Runtime::new().unwrap();
@@ -42,6 +42,20 @@ local told = clip(1)
 told:SetAttribute("Distance", 4)
 assert(provider:RegisterAnimationClip(told) ~= id)
 "#);
+}
+
+/// A script stores the text of an attribute as another type than a file does.
+#[test]
+fn a_text_has_one_id_from_a_script_and_from_a_file() {
+    let id = |text: Variant| {
+        let all = Attributes::new().with("Path", text);
+        let dom = WeakDom::new(InstanceBuilder::new("KeyframeSequence").with_property("Attributes", all));
+        super::letters(&dom, dom.root_ref()).unwrap().0
+    };
+    for text in ["", "Moves.Walk"] {
+        assert_eq!(id(Variant::String(text.into())), id(Variant::BinaryString(text.as_bytes().to_vec().into())));
+    }
+    assert_ne!(id(Variant::String("Walk".into())), id(Variant::String("Run".into())));
 }
 
 /// A graph is its wires too, which only references tell.
