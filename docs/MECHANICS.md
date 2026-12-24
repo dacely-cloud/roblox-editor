@@ -824,6 +824,7 @@ LastInputTypeChanged, Humanoid.PlatformStanding.
 | What | Rule | Evidence |
 |---|---|---|
 | Default glow | without a BloomEffect, the bloom pass runs with BloomEffect's defaults (`DEFAULT_GLOW_*`: Intensity 1, Size 24 px, Threshold 2) | Studio's control shot glows ~12 px around a 1-stud Neon bar in a place with no post effects; roblox-editor's halo now within ~8 levels |
+| Highlights | at most 255 are drawn, a disabled one counted too; those that lie apart on the screen share one mask (`highlight.rs`, `MAX`), overlapping ones keep their order | limit: Roblox docs (Highlight); sharing: ours, same picture |
 | os.clock | seconds since the process started (Studio: 2633 s into a long session), not the machine's uptime (Luau's built-in on Linux); `ROBLOX_EDITOR_CLOCK_BASE` (harness only) = Studio's reading at Play + time() | Place A's menu camera, which sways on os.clock, now matches Studio's to 0.15 studs, 0° |
 | Coplanar faces | the per-part depth nudge comes from the part's size and position, not its Ref (random per run) | the self-test's night scene read either of two coplanar floors from run to run (8 levels apart) |
 | Lighting self-test | material packs off for the lighting steps (`matpack::set_enabled`) | their Studio references were captured offline in an offline Studio, which can't download packs; roblox-editor passed only while its packs hadn't arrived |

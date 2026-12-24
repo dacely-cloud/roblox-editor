@@ -47,8 +47,9 @@ impl Game {
             _ => dflt,
         };
         let mut out = Vec::new();
+        let mut places = roblox_editor_render::highlight::MAX;
         for h in refs {
-            if !d.exists(h) || matches!(d.prop(h, "Enabled"), Some(V::Bool(false))) {
+            if !d.exists(h) {
                 continue;
             }
             let adornee = match d.prop(h, "Adornee") {
@@ -59,6 +60,14 @@ impl Game {
                 },
             };
             if adornee.is_none() || !d.is_ancestor(ws, adornee) {
+                continue;
+            }
+            // (a disabled Highlight takes one of the places)
+            if places == 0 {
+                break;
+            }
+            places -= 1;
+            if matches!(d.prop(h, "Enabled"), Some(V::Bool(false))) {
                 continue;
             }
             let items: Vec<Ref> = std::iter::once(adornee)
@@ -81,9 +90,6 @@ impl Game {
                 outline_px: 0.0,
                 include_invisible: false,
             });
-            if out.len() >= roblox_editor_render::highlight::MAX {
-                break;
-            }
         }
         out
     }
