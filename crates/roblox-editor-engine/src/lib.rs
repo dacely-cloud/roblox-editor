@@ -77,6 +77,9 @@ mod attachment_runtime;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "selftest/bridge.rs"]
 mod bridge;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "selftest/font_texture.rs"]
+mod font_texture;
 
 /// Convert an `i64` into a Luau `Value`, using `Value::Integer` when it fits
 /// in `mlua::Integer` (`i64` on 64-bit / wasm32, `i32` on 32-bit native) and

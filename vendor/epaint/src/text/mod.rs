@@ -60,6 +60,19 @@ pub struct TextOptions {
     ///
     /// Default: `true`.
     pub subpixel_binning: bool,
+
+    /// Roblox editor: keep the font texture small, for a browser tab's memory: at
+    /// most [`Self::SMALL_SIDE`] a side, and letters share texels as it fills
+    /// ([`crate::TextureAtlas::raster_size`]).
+    ///
+    /// Default: `true` on the web, `false` elsewhere.
+    pub small_texture: bool,
+}
+
+impl TextOptions {
+    /// The largest side of a [`Self::small_texture`]: 64 MB when full, where a
+    /// graphics card's own limit of 8192 would let it grow to 256 MB.
+    pub const SMALL_SIDE: usize = 4096;
 }
 
 impl Default for TextOptions {
@@ -69,6 +82,7 @@ impl Default for TextOptions {
             color_transfer_function: crate::FontColorTransferFunction::default(),
             font_hinting: true,
             subpixel_binning: true,
+            small_texture: cfg!(target_arch = "wasm32"),
         }
     }
 }

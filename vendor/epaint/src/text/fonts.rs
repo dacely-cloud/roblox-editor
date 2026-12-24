@@ -755,10 +755,8 @@ impl Fonts {
     /// as well as notice when the font atlas is getting full, and handle that.
     pub fn begin_pass(&mut self, options: TextOptions) {
         let text_options_changed = self.fonts.options() != &options;
-        let font_atlas_almost_full = self.fonts.atlas.fill_ratio() > 0.8;
-        let needs_recreate = text_options_changed || font_atlas_almost_full;
 
-        if needs_recreate {
+        if text_options_changed {
             let definitions = self.fonts.definitions.clone();
             let measure_only = self.fonts.atlas.measure_only;
 
@@ -767,7 +765,11 @@ impl Fonts {
                 galley_cache: Default::default(),
             };
             self.fonts.atlas.measure_only = measure_only;
+        } else if self.atlas_needs_recreate() {
+            // (`GalleyCache::layout_internal` lets go of what was laid out in the full one)
+            self.fonts.atlas.start_over(FontsImpl::atlas_size(&options));
         }
+        self.fonts.atlas.begin_pass();
 
         self.galley_cache.flush_cache();
     }
@@ -1048,29 +1050,7 @@ impl FontsImpl {
     /// Create a new [`FontsImpl`] for text layout.
     /// This call is expensive, so only create one [`FontsImpl`] and then reuse it.
     pub fn new(options: TextOptions, definitions: FontDefinitions) -> Self {
-        let texture_width = options.max_texture_side.at_most(16 * 1024);
-        // Roblox editor: start with about 8M texels on desktop (a power-of-two height,
-        // so glyph UVs and their texel footprint are exactly what a doubled
-        // small atlas gives). On wasm32 (especially mobile Safari's ~1 GB Jetsam
-        // budget), 8M texels is 32 MB GPU + 32 MB WASM right at boot, so start
-        // at 2M texels (8 MB GPU + 8 MB WASM, e.g. 4096x512) and grow only if needed.
-        #[cfg(target_arch = "wasm32")]
-        const INITIAL_TEXELS: usize = 2 * 1024 * 1024;
-        #[cfg(not(target_arch = "wasm32"))]
-        const INITIAL_TEXELS: usize = 8 * 1024 * 1024;
-        let initial_height = (INITIAL_TEXELS / texture_width.max(1))
-            .next_power_of_two()
-            .clamp(32, texture_width.max(32));
-        // (ROBLOX_EDITOR_ATLAS_START_ROWS: a test switch that starts it shorter,
-        // so captures go through the atlas growing taller)
-        #[cfg(not(target_arch = "wasm32"))]
-        let initial_height = std::env::var("ROBLOX_EDITOR_ATLAS_START_ROWS")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .filter(|h| h.is_power_of_two() && *h >= 32)
-            .map_or(initial_height, |h| h.min(initial_height));
-        let atlas = TextureAtlas::new([texture_width, initial_height], options);
-
+        let atlas = TextureAtlas::new(Self::atlas_size(&options), options);
         let mut fonts_by_id: nohash_hasher::IntMap<FontFaceKey, FontFace> = Default::default();
         let mut fonts_by_name: ahash::HashMap<String, FontFaceKey> = Default::default();
         for (name, font_data) in &definitions.font_data {
@@ -1102,6 +1082,33 @@ impl FontsImpl {
             family_cache: Default::default(),
             shape_buffer: Some(harfrust::UnicodeBuffer::new()),
         }
+    }
+
+    /// The size an atlas starts at.
+    fn atlas_size(options: &TextOptions) -> [usize; 2] {
+        let largest = if options.small_texture { TextOptions::SMALL_SIDE } else { 16 * 1024 };
+        let texture_width = options.max_texture_side.at_most(largest);
+        // Roblox editor: start with about 8M texels on desktop (a power-of-two height,
+        // so glyph UVs and their texel footprint are exactly what a doubled
+        // small atlas gives). On wasm32 (especially mobile Safari's ~1 GB Jetsam
+        // budget), 8M texels is 32 MB GPU + 32 MB WASM right at boot, so start
+        // at 2M texels (8 MB GPU + 8 MB WASM, e.g. 4096x512) and grow only if needed.
+        #[cfg(target_arch = "wasm32")]
+        const INITIAL_TEXELS: usize = 2 * 1024 * 1024;
+        #[cfg(not(target_arch = "wasm32"))]
+        const INITIAL_TEXELS: usize = 8 * 1024 * 1024;
+        let initial_height = (INITIAL_TEXELS / texture_width.max(1))
+            .next_power_of_two()
+            .clamp(32, texture_width.max(32));
+        // (ROBLOX_EDITOR_ATLAS_START_ROWS: a test switch that starts it shorter,
+        // so captures go through the atlas growing taller)
+        #[cfg(not(target_arch = "wasm32"))]
+        let initial_height = std::env::var("ROBLOX_EDITOR_ATLAS_START_ROWS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|h| h.is_power_of_two() && *h >= 32)
+            .map_or(initial_height, |h| h.min(initial_height));
+        [texture_width, initial_height]
     }
 
     pub fn options(&self) -> &TextOptions {
@@ -1209,6 +1216,8 @@ impl GalleyCache {
         let cur_atlas_gen = fonts.atlas.generation();
         if self.atlas_gen != cur_atlas_gen {
             self.cache.clear();
+            // (shaped text holds its letters' places in the atlas too)
+            self.shaped = Default::default();
             self.atlas_gen = cur_atlas_gen;
         }
         let hash = crate::util::hash((&job, OrderedFloat(pixels_per_point))); // TODO(emilk): even faster hasher?

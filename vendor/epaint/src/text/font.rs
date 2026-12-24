@@ -37,6 +37,12 @@ pub struct UvRect {
     /// in the atlas as premultiplied RGBA; must not be tinted by text color.
     #[cfg_attr(feature = "serde", serde(default))]
     pub is_color: bool,
+
+    /// Roblox editor: what `offset` lacks to the exact place (unit: points), for
+    /// a letter rasterized at another size than drawn: `offset` stays whole
+    /// pixels, as the place of a letter is rounded to them.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub remainder: Vec2,
 }
 
 impl UvRect {
@@ -163,6 +169,9 @@ impl SubpixelBin {
 pub struct GlyphAllocation {
     /// UV rectangle for drawing.
     pub uv_rect: UvRect,
+
+    /// Roblox editor: rasterized at another size than drawn.
+    pub shared: bool,
 }
 
 #[derive(Hash, PartialEq, Eq)]
@@ -354,10 +363,11 @@ impl FontCell {
                     (glyph_pos.1 + height as usize) as u16,
                 ],
                 is_color: false,
+                remainder: Vec2::ZERO,
             }
         };
 
-        Some(GlyphAllocation { uv_rect })
+        Some(GlyphAllocation { uv_rect, shared: false })
     }
 
     /// Roblox editor: rasterize a COLR/CPAL color glyph via `skrifa::color` + `vello_cpu`.
@@ -507,10 +517,11 @@ impl FontCell {
                     (glyph_pos.1 + height as usize) as u16,
                 ],
                 is_color: true,
+                remainder: Vec2::ZERO,
             }
         };
 
-        Some(GlyphAllocation { uv_rect })
+        Some(GlyphAllocation { uv_rect, shared: false })
     }
 }
 
@@ -605,6 +616,11 @@ pub struct FontFace {
     glyph_alloc_cache: ahash::HashMap<GlyphCacheKey, GlyphAllocation>,
     /// Atlas generation that `glyph_alloc_cache` entries belong to; cleared on overflow.
     glyph_alloc_atlas_gen: u64,
+    /// Roblox editor: letters rasterized for several sizes
+    /// ([`TextureAtlas::raster_size`]), in pixels at the size of the raster.
+    shared_glyphs: ahash::HashMap<GlyphCacheKey, GlyphAllocation>,
+    /// Roblox editor: `glyph_alloc_cache` of the atlas before, and its generation.
+    previous_glyphs: (u64, ahash::HashMap<GlyphCacheKey, GlyphAllocation>),
 }
 
 impl FontFace {
@@ -702,6 +718,8 @@ impl FontFace {
             nominal_advance_cache: Default::default(),
             glyph_alloc_cache: Default::default(),
             glyph_alloc_atlas_gen: 0,
+            shared_glyphs: Default::default(),
+            previous_glyphs: Default::default(),
         })
     }
 
@@ -1027,25 +1045,90 @@ impl FontFace {
         }
         let cur_gen = atlas.generation();
         if self.glyph_alloc_atlas_gen != cur_gen {
-            self.glyph_alloc_cache.clear();
+            self.previous_glyphs = (self.glyph_alloc_atlas_gen, core::mem::take(&mut self.glyph_alloc_cache));
+            self.shared_glyphs.clear();
             self.glyph_alloc_atlas_gen = cur_gen;
         }
-        let hinting_target = self.tweak.hinting_target.into();
-        let alloc = *self.glyph_alloc_cache.entry(cache_key).or_insert_with(|| {
+        if let Some(alloc) = self.glyph_alloc_cache.get(&cache_key) {
+            return (*alloc, h_pos_round);
+        }
+        let alloc = if let Some(size) = atlas.raster_size(metrics.scale) {
+            self.shared_glyph(atlas, metrics, glyph_id, bin, outline, size)
+        } else {
+            self.copied_glyph(atlas, &cache_key).unwrap_or_else(|| {
+                self.font
+                    .allocate_glyph_uncached(
+                        atlas,
+                        metrics,
+                        glyph_id,
+                        bin,
+                        (&metrics.location).into(),
+                        self.tweak.hinting_target.into(),
+                        outline,
+                    )
+                    .unwrap_or_default()
+            })
+        };
+        self.glyph_alloc_cache.insert(cache_key, alloc);
+
+        (alloc, h_pos_round)
+    }
+
+    /// Roblox editor: a letter the atlas before this one held at the size drawn.
+    fn copied_glyph(&self, atlas: &mut TextureAtlas, key: &GlyphCacheKey) -> Option<GlyphAllocation> {
+        let (generation, glyphs) = &self.previous_glyphs;
+        let mut alloc = *glyphs.get(key).filter(|a| !a.shared && !a.uv_rect.is_nothing())?;
+        let UvRect { min, max, .. } = alloc.uv_rect;
+        alloc.uv_rect.min = atlas.copy_previous(*generation, min, max)?;
+        alloc.uv_rect.max = [0, 1].map(|i| alloc.uv_rect.min[i] + (max[i] - min[i]));
+        Some(alloc)
+    }
+
+    /// Roblox editor: a letter drawn from one rasterized `size` pixels large, which
+    /// every size, place between pixels and pixel density has in common.
+    fn shared_glyph(
+        &mut self,
+        atlas: &mut TextureAtlas,
+        metrics: &StyledMetrics,
+        glyph_id: GlyphId,
+        bin: SubpixelBin,
+        outline: Option<GlyphOutline>,
+        size: f32,
+    ) -> GlyphAllocation {
+        let factor = size / metrics.scale;
+        let raster = StyledMetrics {
+            pixels_per_point: 1.0,
+            px_scale_factor: metrics.px_scale_factor * factor,
+            scale: size,
+            y_offset_in_points: 0.0,
+            ..metrics.clone()
+        };
+        // (to an eighth of a pixel, for nearly equal outlines to be one)
+        let outline = outline.map(|o| GlyphOutline {
+            radius: ((o.radius * metrics.pixels_per_point * factor * 8.0).round() / 8.0).max(0.125),
+            ..o
+        });
+        let key = GlyphCacheKey(crate::util::hash((glyph_id, size.to_bits(), metrics.location_hash, outline)));
+        let mut alloc = *self.shared_glyphs.entry(key).or_insert_with(|| {
             self.font
                 .allocate_glyph_uncached(
                     atlas,
-                    metrics,
+                    &raster,
                     glyph_id,
-                    bin,
+                    SubpixelBin::Zero,
                     (&metrics.location).into(),
-                    hinting_target,
+                    self.tweak.hinting_target.into(),
                     outline,
                 )
                 .unwrap_or_default()
         });
-
-        (alloc, h_pos_round)
+        alloc.shared = true;
+        let exact = alloc.uv_rect.offset / factor + vec2(bin.as_float(), 0.0);
+        let whole = exact.round();
+        alloc.uv_rect.offset = whole / metrics.pixels_per_point + metrics.y_offset_in_points * Vec2::Y;
+        alloc.uv_rect.remainder = (exact - whole) / metrics.pixels_per_point;
+        alloc.uv_rect.size /= factor * metrics.pixels_per_point;
+        alloc
     }
 }
 

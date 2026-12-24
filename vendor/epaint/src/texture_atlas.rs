@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use ecolor::Color32;
@@ -62,7 +63,8 @@ pub struct PreparedDisc {
 /// More characters can be added, possibly expanding the texture.
 #[derive(Clone)]
 pub struct TextureAtlas {
-    image: ColorImage,
+    /// Shared with the [`ImageDelta`] sent last, until the next letter is added.
+    image: Arc<ColorImage>,
 
     /// What part of the image that is dirty
     dirty: Rectu,
@@ -93,13 +95,30 @@ pub struct TextureAtlas {
     /// Roblox editor: monotonic generation bumped whenever this atlas is created
     /// fresh or wraps around on overflow (invalidating cached glyph positions).
     generation: u64,
+
+    /// Roblox editor: the full atlas this one took over from, for its letters.
+    previous: Option<PreviousAtlas>,
+
+    /// Roblox editor: passes begun since this atlas took over from a full one.
+    passes: u32,
+
+    /// Roblox editor: how much smaller than drawn letters are rasterized, 1 for
+    /// not at all, because those in use did not fit otherwise.
+    shrink: f32,
+}
+
+/// Roblox editor: a full atlas whose letters the next one still copies.
+#[derive(Clone)]
+struct PreviousAtlas {
+    image: Arc<ColorImage>,
+    generation: u64,
 }
 
 impl TextureAtlas {
     pub fn new(size: [usize; 2], options: TextOptions) -> Self {
         assert!(size[0] >= 1024, "Tiny texture atlas");
         let mut atlas = Self {
-            image: ColorImage::filled(size, Color32::TRANSPARENT),
+            image: Arc::new(ColorImage::filled(size, Color32::TRANSPARENT)),
             dirty: Rectu::EVERYTHING,
             cursor: (0, 0),
             row_height: 0,
@@ -109,6 +128,9 @@ impl TextureAtlas {
             generation: ATLAS_GENERATION.fetch_add(1, Ordering::Relaxed),
             discs: vec![], // will be filled in below
             options,
+            previous: None,
+            passes: 0,
+            shrink: 1.0,
         };
 
         // Make the top left pixel fully white for `WHITE_UV`, i.e. painting something with solid color:
@@ -224,9 +246,10 @@ impl TextureAtlas {
             height *= 2;
         }
         if height < self.image.height() {
-            self.image.size[1] = height;
-            self.image.pixels.truncate(self.image.width() * height);
-            self.image.pixels.shrink_to_fit();
+            let image = Arc::make_mut(&mut self.image);
+            image.size[1] = height;
+            image.pixels.truncate(image.width() * height);
+            image.pixels.shrink_to_fit();
             self.dirty = Rectu::EVERYTHING;
         }
     }
@@ -259,14 +282,14 @@ impl TextureAtlas {
         let dirty = core::mem::replace(&mut self.dirty, Rectu::NOTHING);
         let grown_from = self.grown_from.take();
         if dirty == Rectu::EVERYTHING {
-            Some(ImageDelta::full(self.image.clone(), texture_options))
+            Some(ImageDelta::full(Arc::clone(&self.image), texture_options))
         } else if let Some(old_height) = grown_from {
             let changed = if dirty == Rectu::NOTHING {
                 [0; 4]
             } else {
                 [dirty.min_x, dirty.min_y, dirty.max_x - dirty.min_x, dirty.max_y - dirty.min_y]
             };
-            let mut delta = ImageDelta::full(self.image.clone(), texture_options);
+            let mut delta = ImageDelta::full(Arc::clone(&self.image), texture_options);
             delta.grown = Some(crate::image::GrownAtlas { old_height, changed });
             Some(delta)
         } else if dirty == Rectu::NOTHING {
@@ -320,14 +343,14 @@ impl TextureAtlas {
             self.overflowed = true; // this will signal the user that we need to recreate the texture atlas next frame.
             self.generation = ATLAS_GENERATION.fetch_add(1, Ordering::Relaxed);
             let need = (y + h).min(self.max_height());
-            resize_to_min_height(&mut self.image, need);
+            resize_to_min_height(Arc::make_mut(&mut self.image), need);
             // Overflow reuses old atlas rows and bumps generation: upload the
             // full atlas image instead of a partial delta or grown-only copy.
             self.dirty = Rectu::EVERYTHING;
             self.grown_from = None;
         } else {
             let old_height = self.image.height();
-            if resize_to_min_height(&mut self.image, required_height) {
+            if required_height > old_height && resize_to_min_height(Arc::make_mut(&mut self.image), required_height) {
                 // (Roblox editor: the rows above stay as they were; see `grown_from`)
                 if self.dirty != Rectu::EVERYTHING {
                     self.grown_from.get_or_insert(old_height);
@@ -343,7 +366,80 @@ impl TextureAtlas {
         self.dirty.max_x = self.dirty.max_x.max(pos.0 + w);
         self.dirty.max_y = self.dirty.max_y.max(pos.1 + h);
 
-        (pos, &mut self.image)
+        (pos, Arc::make_mut(&mut self.image))
+    }
+
+    /// Roblox editor: an empty atlas in place of this full one, which stays
+    /// beside it for a few passes so that letters still in use are copied
+    /// over instead of rasterized again ([`Self::copy_previous`]).
+    ///
+    /// Letters that filled an atlas as soon as it was new do not fit: the next
+    /// one holds them smaller.
+    pub(crate) fn start_over(&mut self, size: [usize; 2]) {
+        let mut next = Self::new(size, self.options);
+        next.measure_only = self.measure_only;
+        if self.options.small_texture && self.previous.is_some() {
+            next.shrink = (self.shrink * 0.7).max(0.1);
+        }
+        if !self.overflowed {
+            next.previous = Some(PreviousAtlas {
+                image: Arc::clone(&self.image),
+                generation: self.generation,
+            });
+        }
+        *self = next;
+    }
+
+    /// Roblox editor: a pass begins; lets go of the atlas before this one when
+    /// everything on screen has been drawn from this one.
+    pub(crate) fn begin_pass(&mut self) {
+        const KEEP_PREVIOUS: u32 = 4;
+        self.passes = self.passes.saturating_add(1);
+        if self.passes > KEEP_PREVIOUS {
+            self.previous = None;
+        }
+    }
+
+    /// Roblox editor: copies a letter's texels over from the atlas before this
+    /// one, given the generation and the place it had there.
+    pub(crate) fn copy_previous(&mut self, generation: u64, min: [u16; 2], max: [u16; 2]) -> Option<[u16; 2]> {
+        let previous = self.previous.as_ref().filter(|p| p.generation == generation)?;
+        let from = Arc::clone(&previous.image);
+        let [x0, y0] = min.map(usize::from);
+        let (w, h) = (usize::from(max[0]) - x0, usize::from(max[1]) - y0);
+        let ((x, y), image) = self.allocate((w, h));
+        for row in 0..h {
+            let (source, target) = ((y0 + row) * from.width() + x0, (y + row) * image.width() + x);
+            image.pixels[target..target + w].copy_from_slice(&from.pixels[source..source + w]);
+        }
+        Some([x as u16, y as u16])
+    }
+
+    /// Roblox editor: the size in pixels to rasterize a letter at that is drawn
+    /// `scale` pixels large, or `None` for just that size.
+    ///
+    /// A [`TextOptions::small_texture`] has a letter for every size drawn
+    /// until it is half full. From then on nearly equal sizes share one, at
+    /// most an eighth larger than drawn. In the last fifth, reached only in
+    /// the pass before it starts over, letters are smaller than drawn, so that
+    /// none is left out.
+    pub(crate) fn raster_size(&self, scale: f32) -> Option<f32> {
+        let fill = self.fill_ratio();
+        if !self.options.small_texture || (fill <= 0.5 && self.shrink == 1.0) {
+            return None;
+        }
+        /// Still readable, and so small that the last rows hold thousands.
+        const SMALLEST: f32 = 8.0;
+        let wanted = scale * self.shrink;
+        let wanted = match fill {
+            f if f <= 0.8 => wanted,
+            f if f <= 0.9 => wanted * 0.5,
+            f if f <= 0.95 => wanted * 0.25,
+            _ => SMALLEST,
+        };
+        let wanted = wanted.max(SMALLEST).min(scale);
+        let step = (wanted.log2().ceil() - 4.0).exp2().max(1.0);
+        Some((wanted / step).ceil() * step)
     }
 }
 
