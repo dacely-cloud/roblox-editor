@@ -1045,9 +1045,7 @@ impl Game {
             let vel = s.server.as_mut().and_then(|server| server.world.as_mut()).map(|w| std::mem::take(&mut w.velocity_requests)).unwrap_or_default();
             s.physics.sync(&mut self.doc);
             s.follow_clients(&self.doc);
-            for (r, v) in vel {
-                s.physics.set_velocity(r, v);
-            }
+            s.write_velocities(&self.doc, vel);
         }
         for idx in 0..client_count {
             self.swap_client(idx);

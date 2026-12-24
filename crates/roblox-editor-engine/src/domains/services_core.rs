@@ -641,6 +641,10 @@ pub(super) fn call(lua: &Lua, owner: &str, name: &str, args: &MultiValue) -> mlu
         "GetMaxQualityLevel" => Ok(MultiValue::from_iter([Value::Integer(22)])),
         "AddCoreScriptLocal" => {
             let script = name_arg(args, name)?;
+            // touch_actions.luau draws these buttons in every player.
+            if script == "CoreScripts/ContextActionTouch" {
+                return Ok(MultiValue::new());
+            }
             let parent = opt_inst(&arg(args, 2)).unwrap_or(Ref::none());
             if start_core_script(lua, &script, parent)?.is_none() {
                 return Err(rt_err(format!("AddCoreScriptLocal: no CoreScript named '{script}'")));

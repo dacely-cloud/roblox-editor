@@ -1539,6 +1539,20 @@ impl PlaySession {
         );
     }
 
+    /// Velocities the server's scripts gave parts. A limb whose joint they
+    /// let go this frame is an assembly of its own already (AssemblyMass and
+    /// AssemblyRootPart say so): the write is that limb's, not the body's.
+    pub(crate) fn write_velocities(&mut self, doc: &Document, writes: Vec<(Ref, Vec3)>) {
+        use roblox_editor_engine::runtime::domains::world::part::with_graph;
+        for (r, v) in writes {
+            let body = self.physics.hums.of_part.get(&r).and_then(|m| self.physics.hums.by_model.get(m)).map(|h| h.root);
+            match body {
+                Some(root) if r != root && with_graph(doc, |g| g.root(doc, r) != g.root(doc, root)) => self.physics.set_velocity_apart(r, v),
+                _ => self.physics.set_velocity(r, v),
+            }
+        }
+    }
+
     fn follow_clients(&mut self, doc: &Document) {
         if self.authority.server || self.client_count == 0 {
             return;
@@ -1585,6 +1599,13 @@ impl PlaySession {
             }
         }
         out
+    }
+
+    /// Each part a player's character carries outside its model (`Rig`'s
+    /// joints and attached parts), with that model.
+    pub(super) fn all_player_carried_parts(&self) -> HashMap<Ref, Ref> {
+        let slots = self.client_slots.iter().flatten().filter_map(|slot| slot.character.as_ref());
+        self.character.iter().chain(slots).flat_map(|c| c.carried.iter().map(|&r| (r, c.model))).collect()
     }
 
     /// Manual network owner for `part`'s assembly (resolved via its ownership root),
@@ -8010,7 +8031,7 @@ impl Game {
         });
         if let Some(s) = self.play.as_mut() {
             if let Some(cd) = s.other_doc.as_mut() {
-                s.client_joints.solve(cd, &s.map.c2s);
+                s.client_joints.solve(cd, &s.map.c2s, &roblox_editor_engine::runtime::domains::world::part::JointGraph);
             }
         }
         self.pose_client_rejoined();
@@ -8284,9 +8305,7 @@ impl Game {
             }
             s.refresh_network_owners(&self.doc);
             s.follow_clients(&self.doc);
-            for (r, v) in vel {
-                s.physics.set_velocity(r, v);
-            }
+            s.write_velocities(&self.doc, vel);
             // The client's own loose parts near the character, in this world as
             // stand-ins the character stands on and pushes (studio path,
             // physics_client_link.rs). Disabled under Server Authority and multi-client.
@@ -8427,9 +8446,7 @@ impl Game {
                 let vel = s.server.as_mut().and_then(|server| server.world.as_mut()).map(|w| std::mem::take(&mut w.velocity_requests)).unwrap_or_default();
                 s.physics.sync(&mut self.doc);
                 s.follow_clients(&self.doc);
-                for (r, v) in vel {
-                    s.physics.set_velocity(r, v);
-                }
+                s.write_velocities(&self.doc, vel);
             }
             // If `sync` rebuilt a vehicle assembly (e.g. on the frame SeatWeld was
             // created, or a car became this client's), re-attach any seated or
@@ -8476,7 +8493,7 @@ impl Game {
                 self.swap_client(idx);
                 if let Some(s) = self.play.as_mut() {
                     if let Some(cd) = s.other_doc.as_mut() {
-                        s.client_joints.solve(cd, &s.map.c2s);
+                        s.client_joints.solve(cd, &s.map.c2s, &roblox_editor_engine::runtime::domains::world::part::JointGraph);
                     }
                 }
                 self.pose_client_rejoined();
@@ -9612,7 +9629,7 @@ impl Game {
                 s.client_joints.set_own_root(s.character.as_ref().and_then(|c| s.map.s2c.get(&c.rig.root).copied()));
                 s.client_joints.set_lod(Self::client_lod(self.fixed_dt.is_some(), s.multi_window && s.client_count > 1, is_focused));
                 if let Some(cd) = s.other_doc.as_mut() {
-                    s.client_joints.solve(cd, &s.map.c2s);
+                    s.client_joints.solve(cd, &s.map.c2s, &roblox_editor_engine::runtime::domains::world::part::JointGraph);
                 }
             }
             {
@@ -10095,7 +10112,7 @@ impl Game {
         let _cj = roblox_editor_core::bench::scope("p6d_client_joints");
         if let Some(s) = self.play.as_mut() {
             if let Some(cd) = s.other_doc.as_mut() {
-                s.client_joints.solve(cd, &s.map.c2s);
+                s.client_joints.solve(cd, &s.map.c2s, &roblox_editor_engine::runtime::domains::world::part::JointGraph);
             }
         }
         self.pose_client_rejoined();
@@ -10197,9 +10214,10 @@ impl Game {
     }
 
 
-    /// The harness chunks' environment, with `default_script(instance)`: is
-    /// that script (and every script under it) one Play added, not the
-    /// place's own? nil where Play adds none (`ScriptOrigin`).
+    /// The harness chunks' environment, with `touch` (`run_harness::finger`) and
+    /// `default_script(instance)`: is that script (and every script under it)
+    /// one Play added, not the place's own? nil where Play adds none
+    /// (`ScriptOrigin`).
     fn chunk_env(
         rt: &roblox_editor_engine::runtime::Runtime,
         origin: &std::sync::Arc<std::sync::Mutex<Option<roblox_editor_core::default_scripts::ScriptOrigin>>>,
@@ -10214,6 +10232,8 @@ impl Game {
             Ok(Some(origin.is_default(roblox_editor_engine::runtime::world(lua)?.d(), r)))
         })?;
         env.raw_set("default_script", check)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        env.raw_set("touch", rt.lua.create_function(|_, finger| crate::run_harness::finger(finger).map_err(mlua::Error::external))?)?;
         Ok(env)
     }
 
@@ -11220,6 +11240,9 @@ mod client_start_order_tests {
             game.inputs = Some((40, if heard { 9 } else { 8 }));
         };
         press(&mut game, true);
+        assert!(game.look_held_by_button(2, false), "the camera's script may have run before the release");
+        assert!(game.look_held_by_button(2, false));
+        game.inputs = Some((41, 10));
         assert!(!game.look_held_by_button(2, false), "wanted by scripts that know");
         assert!(!game.look_held_by_button(0, false));
         press(&mut game, false);

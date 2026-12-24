@@ -1878,6 +1878,9 @@ pub struct Physics {
     /// Velocities scripts gave parts the physics hasn't built yet (made
     /// this frame): applied once their body exists (frames left to wait).
     pending_vel: HashMap<Ref, (Vec3, u8)>,
+    /// Velocities scripts gave parts that just left a character's assembly
+    /// (`set_velocity_apart`): applied after the motion they had in it.
+    apart_vel: HashMap<Ref, (Vec3, u8)>,
     /// The same for angular impulses (accumulated spin, frames waited).
     pending_spin: HashMap<Ref, PendingSpin>,
     /// Explosion linear + angular impulses queued after BreakJoints so they
@@ -2268,6 +2271,7 @@ impl Physics {
             hum_controller,
             anchored_vel: HashMap::default(),
             pending_vel: HashMap::default(),
+            apart_vel: HashMap::default(),
             pending_spin: HashMap::default(),
             pending_explosion_impulses: Vec::new(),
             client_over: HashMap::default(),
@@ -2632,6 +2636,7 @@ impl Physics {
             hum_controller,
             anchored_vel: HashMap::default(),
             pending_vel: HashMap::default(),
+            apart_vel: HashMap::default(),
             pending_spin: HashMap::default(),
             pending_explosion_impulses: Vec::new(),
             client_over: HashMap::default(),
@@ -6021,6 +6026,12 @@ impl Physics {
         }
     }
 
+    /// `set_velocity` for a part whose joint to the character it still is in
+    /// here was let go this frame: its own once `release_limbs` has it.
+    pub fn set_velocity_apart(&mut self, r: Ref, v: Vec3) {
+        self.apart_vel.insert(r, (v, 30));
+    }
+
     /// The guest mirror supplies ClientSim's neighbouring colliders. It
     /// follows replication but must never integrate the same bodies.
     pub fn sync_guest_colliders(&mut self, mirror: &mut Document) {
@@ -6654,6 +6665,13 @@ impl Physics {
                 self.set_velocity(r, v);
             } else if left > 0 {
                 self.pending_vel.insert(r, (v, left - 1));
+            }
+        }
+        for (r, (v, left)) in std::mem::take(&mut self.apart_vel) {
+            if self.parts.contains_key(&r) {
+                self.set_velocity(r, v);
+            } else if left > 0 {
+                self.apart_vel.insert(r, (v, left - 1));
             }
         }
         self.throttle.mode = doc

@@ -1237,6 +1237,7 @@ impl Game {
         let marks = self.doc.marks_for(doc::Reader::Npcs);
         let Some(s) = self.play.as_mut() else { return };
         let mines = s.all_player_character_models();
+        let carried = s.all_player_carried_parts();
         let mut dirty_players: HashSet<Ref> = if matches!(marks, doc::Marks::All) {
             mines.iter().copied().collect()
         } else {
@@ -1330,6 +1331,7 @@ impl Game {
                                 if let Some(&(model, _)) = npcs.member_of.get(&ep) {
                                     dirty.push(model);
                                 }
+                                dirty_players.extend(carried.get(&ep));
                                 let mut cur = ep;
                                 while let Some(i) = self.doc.dom.get_by_ref(cur) {
                                     if mines.contains(&cur) {
@@ -1507,7 +1509,7 @@ impl Game {
         skip.clear();
         skip.extend(s.npcs.by_model.keys().copied());
         skip.extend(s.all_player_character_models());
-        s.server_joints.solve_server_rigs(&mut self.doc, &skip);
+        s.server_joints.solve_server_rigs(&mut self.doc, &skip, &roblox_editor_engine::runtime::domains::world::part::JointGraph);
         skip.clear();
         s.npcs.skip_scratch = skip;
     }
@@ -2396,7 +2398,17 @@ mod tests {
         "#;
         assert_eq!(game.run_luau(Side::Server, &arm.replace("ARM", "false")), None);
         assert_eq!(game.run_luau(Side::Server, "_G.rag.m.RightHand:ApplyImpulse(Vector3.new(0, 0, 8))"), None);
-        ticks(&mut game, 12);
+        ticks(&mut game, 1);
+        // The push is the arm's own (its speed was near 8.6 studs a second;
+        // shared with the whole character it would be 0.6).
+        assert_eq!(
+            game.run_luau(
+                Side::Server,
+                "local v = _G.rag.m.RightHand.AssemblyLinearVelocity.Z assert(v > 2, 'the arm got the push: ' .. v)"
+            ),
+            None
+        );
+        ticks(&mut game, 11);
         assert_eq!(
             game.run_luau(
                 Side::Server,
@@ -2423,15 +2435,32 @@ mod tests {
             ),
             None
         );
-        ticks(&mut game, 150);
+        // How far each joint gave way on the way down (it may come to rest
+        // nearly straight).
+        for _ in 0..50 {
+            ticks(&mut game, 3);
+            assert_eq!(
+                game.run_luau(
+                    Side::Server,
+                    r#"
+                        local r = _G.rag
+                        r.most = r.most or {}
+                        for name in r.joints do
+                            local turn, apart = r.bend(name)
+                            assert(apart < 0.35, `{name} came apart: {apart}`)
+                            r.most[name] = math.max(r.most[name] or 0, turn)
+                        end
+                    "#
+                ),
+                None
+            );
+        }
         assert_eq!(
             game.run_luau(
                 Side::Server,
                 r#"
                     local r, moved = _G.rag, 0
-                    for name in r.joints do
-                        local turn, apart = r.bend(name)
-                        assert(apart < 0.35, `{name} came apart: {apart}`)
+                    for _, turn in r.most do
                         if turn > 0.2 then moved += 1 end
                     end
                     assert(moved >= 4, `only {moved} joints gave way`)
@@ -2449,6 +2478,203 @@ mod tests {
             game.run_luau(Side::Server, "assert(_G.rag.m.Head.Position.Y > 504, 'stands: ' .. _G.rag.m.Head.Position.Y)"),
             None
         );
+    }
+
+    /// The usual ragdoll of a Motor6D rig: PlatformStand, and every Motor6D
+    /// but the root's off (or taken away). The limbs fall as any part does,
+    /// take a push, and are back at their joints when those are on again.
+    #[test]
+    fn limbs_whose_motor6d_is_off_or_gone_fall() {
+        let mut game = Game::new(None);
+        game.start_play(RunMode::Run, &mut (), false, None);
+        let setup = r#"
+            local floor = Instance.new("Part")
+            floor.Anchored = true
+            floor.Size = Vector3.new(200, 1, 200)
+            floor.CFrame = CFrame.new(5000, 500, 5000)
+            floor.Parent = workspace
+            _G.limp = {}
+            for i, how in { "off", "gone", "pushed" } do
+                local m = game:GetService("Players"):CreateHumanoidModelFromDescription(
+                    Instance.new("HumanoidDescription"), Enum.HumanoidRigType.R6)
+                m:PivotTo(CFrame.new(5000 + i * 15, 503.5, 5000))
+                m.Parent = workspace
+                m.Humanoid.RequiresNeck = false
+                _G.limp[how] = m
+            end
+        "#;
+        assert_eq!(game.run_luau(Side::Server, setup), None);
+        let ctx = egui::Context::default();
+        let ticks = |game: &mut Game, n: usize| {
+            for _ in 0..n {
+                game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+            }
+        };
+        ticks(&mut game, 60);
+        let let_go = r#"
+            _G.motors = {}
+            for how, m in _G.limp do
+                assert(m.Head.Position.Y > 504.5, how .. " stands")
+                for _, n in { "Head", "Left Arm", "Right Arm" } do m[n]:SetAttribute("Stood", m[n].Position.Y) end
+                m.Humanoid.PlatformStand = true
+                for _, j in m:GetDescendants() do
+                    if j:IsA("Motor6D") and j.Part0.Name ~= "HumanoidRootPart" then
+                        table.insert(_G.motors, { j, j.Parent })
+                        if how == "gone" then j.Parent = nil else j.Enabled = false end
+                    end
+                end
+            end
+        "#;
+        assert_eq!(game.run_luau(Side::Server, let_go), None);
+        // (at once, as a script that blows a character apart does)
+        assert_eq!(game.run_luau(Side::Server, "_G.limp.pushed.Head:ApplyImpulse(Vector3.yAxis * _G.limp.pushed.Head.Mass * 60)"), None);
+        ticks(&mut game, 12);
+        assert_eq!(
+            game.run_luau(Side::Server, "local y = _G.limp.pushed.Head.Position.Y assert(y > 507, 'the head flies off alone: ' .. y)"),
+            None
+        );
+        ticks(&mut game, 150);
+        assert_eq!(
+            game.run_luau(
+                Side::Server,
+                r#"
+                    for how, m in _G.limp do
+                        for _, n in { "Head", "Left Arm", "Right Arm" } do
+                            local fell = m[n]:GetAttribute("Stood") - m[n].Position.Y
+                            assert(fell > 1.2, `{how}: {n} fell {fell} studs`)
+                        end
+                    end
+                    for _, was in _G.motors do was[1].Parent, was[1].Enabled = was[2], true end
+                    for _, m in _G.limp do m.Humanoid.PlatformStand = false end
+                "#
+            ),
+            None
+        );
+        ticks(&mut game, 5);
+        assert_eq!(
+            game.run_luau(
+                Side::Server,
+                r#"
+                    for _, was in _G.motors do
+                        local j = was[1]
+                        local want = j.Part0.CFrame * j.C0 * j.Transform * j.C1:Inverse()
+                        local off = (want.Position - j.Part1.Position).Magnitude
+                        assert(off < 0.05, `{j.Name} is {off} studs from its joint`)
+                    end
+                "#
+            ),
+            None
+        );
+    }
+
+    /// What a hand holds moves with it as one body wherever its parts and
+    /// welds lie: for the server's scripts and on the client, for a player's
+    /// character and for an NPC, held by a Weld or a Motor6D.
+    #[test]
+    fn a_held_assembly_follows_an_animated_hand_on_both_sides() {
+        let mut game = Game::new(None);
+        game.start_play_joined();
+        assert!(game.is_playing());
+        let ctx = egui::Context::default();
+        let ticks = |game: &mut Game, n: usize| {
+            for _ in 0..n {
+                game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+            }
+        };
+        ticks(&mut game, 40);
+        let setup = r#"
+            local floor = Instance.new("Part")
+            floor.Anchored = true
+            floor.Size = Vector3.new(400, 1, 400)
+            floor.CFrame = CFrame.new(0, 100, 0)
+            floor.Parent = workspace
+            local holders = { game.Players:GetPlayers()[1].Character }
+            holders[1]:PivotTo(CFrame.new(-20, 104, 0))
+            for i = 1, 8 do
+                local m = game:GetService("Players"):CreateHumanoidModelFromDescription(
+                    Instance.new("HumanoidDescription"), Enum.HumanoidRigType.R15)
+                m:PivotTo(CFrame.new(i * 12, 104, 0))
+                m.Name = "Npc" .. i
+                m.Parent = workspace
+                table.insert(holders, m)
+            end
+            _G.holders = holders
+        "#;
+        assert_eq!(game.run_luau(Side::Server, setup), None);
+        ticks(&mut game, 60);
+        let hold = r#"
+            local function thing(holder, name, inside, jointsInside, class)
+                local hand = holder:FindFirstChild("RightHand") or holder["Right Arm"]
+                local m = Instance.new("Model")
+                m.Name = name
+                local function part(n)
+                    local p = Instance.new("Part")
+                    p.Name, p.Size, p.Massless, p.CanCollide = n, Vector3.new(0.2, 2, 0.2), true, false
+                    p.CFrame = hand.CFrame * CFrame.new(3, 3, 3)
+                    p.Parent = m
+                    return p
+                end
+                local a, b = part("A"), part("B")
+                local function join(parent, p0, p1, c0)
+                    local w = Instance.new(class)
+                    w.Part0, w.Part1, w.C0 = p0, p1, c0
+                    w.Parent = parent
+                end
+                join(if jointsInside then a else hand, hand, a, CFrame.new(0, -0.5, -1))
+                join(b, a, b, CFrame.new(0, 2, 0))
+                m.Parent = if inside then holder else workspace
+                local at = Instance.new("ObjectValue")
+                at.Name, at.Value, at.Parent = "Holds" .. name, m, holder
+            end
+            for i, holder in _G.holders do
+                local class = if i % 2 == 0 then "Motor6D" else "Weld"
+                thing(holder, "Own", true, false, class)
+                thing(holder, "Out", false, false, class)
+                thing(holder, "OutAll", false, true, class)
+            end
+        "#;
+        assert_eq!(game.run_luau(Side::Server, hold), None);
+        let wave = r#"
+            local t = 0
+            game:GetService("RunService").PreSimulation:Connect(function(dt)
+                t += dt
+                for _, m in workspace:GetChildren() do
+                    for _, j in m:GetDescendants() do
+                        if j.Name == "RightShoulder" and (j:IsA("Motor6D") or j:IsA("AnimationConstraint")) then
+                            j.Transform = CFrame.Angles(math.sin(t * 3) * 1.4, 0, math.cos(t * 2) * 0.8)
+                        end
+                    end
+                end
+            end)
+        "#;
+        assert_eq!(game.run_luau(Side::Server, wave), None);
+        assert_eq!(game.run_luau(Side::Client, wave), None);
+        ticks(&mut game, 30);
+        let check = r#"
+            local seen, off = 0, {}
+            for _, holder in workspace:GetChildren() do
+                for _, v in holder:GetChildren() do
+                    if v:IsA("ObjectValue") and v.Name:find("^Holds") then
+                        local hand = holder:FindFirstChild("RightHand") or holder["Right Arm"]
+                        local a, b = v.Value.A, v.Value.B
+                        local grip = (hand.CFrame:ToObjectSpace(a.CFrame).Position - Vector3.new(0, -0.5, -1)).Magnitude
+                        local blade = (a.CFrame:ToObjectSpace(b.CFrame).Position - Vector3.new(0, 2, 0)).Magnitude
+                        seen += 1
+                        if grip > 0.02 or blade > 0.02 then
+                            table.insert(off, `{holder.Name} {v.Name}: A {grip}, B {blade}`)
+                        end
+                    end
+                end
+            end
+            assert(seen == 27, `{seen} things`)
+            assert(#off == 0, table.concat(off, "; "))
+        "#;
+        for tick in 0..20 {
+            ticks(&mut game, 3);
+            for side in [Side::Client, Side::Server] {
+                assert_eq!(game.run_luau(side, check), None, "{side:?}, look {tick}");
+            }
+        }
     }
 
     /// Welding colliding parts onto a server-owned NPC after spawn (both inside
