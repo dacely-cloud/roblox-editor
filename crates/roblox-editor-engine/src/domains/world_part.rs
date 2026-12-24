@@ -136,8 +136,25 @@ fn rigid_joint(class: &str) -> bool {
             && !matches!(class, "Rotate" | "RotateP" | "RotateV" | "VelocityMotor")
 }
 
+/// A part's flag that is off by default. The value it holds is read in place;
+/// `prop_key` answers for one that holds none.
+fn part_flag(d: &Document, r: Ref, key: rbx_dom_weak::Ustr) -> bool {
+    match d.dom.get_by_ref(r).and_then(|i| i.properties.get(&key)) {
+        Some(Variant::Bool(on)) => *on,
+        _ => matches!(d.prop_key(r, key), Some(Variant::Bool(true))),
+    }
+}
+
+/// A part's CFrame, read in place as `part_flag`.
+fn part_frame(d: &Document, r: Ref) -> Option<Xform> {
+    match d.dom.get_by_ref(r)?.properties.get(&roblox_editor_core::ukey!("CFrame")) {
+        Some(Variant::CFrame(frame)) => Some(Xform::from_cframe(frame)),
+        _ => xf(d, r, "CFrame"),
+    }
+}
+
 fn anchored(d: &Document, r: Ref) -> bool {
-    boolp(d, r, "Anchored", false) || d.class_of(r).is_some_and(|c| c == "Terrain")
+    part_flag(d, r, roblox_editor_core::ukey!("Anchored")) || d.class_of(r).is_some_and(|c| c == "Terrain")
 }
 
 /// 0 other, 1 part, 2 Part0/Part1 joint, 3 Attachment0/Attachment1 constraint.
@@ -1314,10 +1331,20 @@ impl Graph {
         if anchored(d, r) {
             return r;
         }
+        self.root_of_free(r)
+    }
+
+    /// `root` of a part that is not anchored.
+    fn root_of_free(&self, r: Ref) -> Ref {
         if let Some(&claimed) = self.claimed_roots.get(&r) {
             return claimed;
         }
         self.group.get(&r).map(|gi| self.roots[*gi].0).unwrap_or(r)
+    }
+
+    /// Massless counts: on a part that is not its assembly's root.
+    fn weightless(&self, d: &Document, r: Ref) -> bool {
+        part_flag(d, r, roblox_editor_core::ukey!("Massless")) && self.root_of_free(r) != r && !anchored(d, r)
     }
 
     /// Active linking joints touching `part` as `(joint, other, rank, stamp)`.
@@ -1791,7 +1818,7 @@ fn end_part_moves(d: &Document, g: &Graph, joint: Ref, edit: &JointPoseEdit) -> 
     } else {
         return None;
     };
-    let (at, child_before) = (xf(d, parent, "CFrame")?, xf(d, child, "CFrame")?);
+    let (at, child_before) = (part_frame(d, parent)?, part_frame(d, child)?);
     let child_after = edited_pose(d, joint, edit, forward, (at, at), child_before)?;
     Some(if child_after == child_before { Vec::new() } else { vec![(child, child_after.orthonormalized())] })
 }
@@ -1811,7 +1838,7 @@ fn pose_walk(
     let mut queue = VecDeque::new();
     for root in starts {
         posed.insert(root);
-        if let Some(frame) = xf(d, root, "CFrame") {
+        if let Some(frame) = part_frame(d, root) {
             queue.push_back((root, frame, frame));
         }
     }
@@ -1841,7 +1868,7 @@ fn pose_walk(
                 continue;
             }
             posed.insert(child);
-            let Some(child_before) = xf(d, child, "CFrame") else { continue };
+            let Some(child_before) = part_frame(d, child) else { continue };
             let mut child_after = child_before;
             if let Some(edited) = edits.get(j).and_then(|edit| edited_pose(d, *j, edit, forward, (before, after), child_before)) {
                 child_after = edited;
@@ -2040,7 +2067,7 @@ pub(crate) fn entering_joint_moves(d: &Document, tree: &[Ref], how: EnterPose) -
 
 /// A part's effective mass (0 for a Massless part that isn't the root).
 fn eff_mass(d: &Document, g: &Graph, r: Ref) -> f32 {
-    if boolp(d, r, "Massless", false) && g.root(d, r) != r && !anchored(d, r) {
+    if g.weightless(d, r) {
         return 0.0;
     }
     roblox_editor_physics::physics::part_mass(d, r).mass
@@ -2091,7 +2118,7 @@ pub fn assembly_mass(d: &Document, r: Ref) -> (f32, Vec3, Mat3) {
                 }
             };
             // (eff_mass with the part's own mass known)
-            let em = if boolp(d, *p, "Massless", false) && g.root(d, *p) != *p && !anchored(d, *p) {
+            let em = if g.weightless(d, *p) {
                 0.0
             } else {
                 pm.mass
@@ -2126,13 +2153,13 @@ pub fn assembly_mass(d: &Document, r: Ref) -> (f32, Vec3, Mat3) {
 /// directly in root-relative coordinates to avoid large-coordinate cancellation.
 pub fn assembly_com_offset(d: &Document, r: Ref) -> Vec3 {
     with_graph(d, |g| {
-        let parts = g.assembly(r);
+        let parts = g.group.get(&r).map_or(std::slice::from_ref(&r), |&gi| g.groups[gi].as_slice());
         let root_ref = g.root(d, r);
-        let root_pos = xf(d, root_ref, "CFrame").map(|x| x.pos).unwrap_or(Vec3::ZERO);
+        let root_pos = part_frame(d, root_ref).map(|x| x.pos).unwrap_or(Vec3::ZERO);
         let mut m = 0.0f32;
         let mut rel = Vec3::ZERO;
         let mut masses = g.masses.borrow_mut();
-        for p in &parts {
+        for p in parts {
             let pm = match masses.get(p) {
                 Some(pm) => *pm,
                 None => {
@@ -2146,12 +2173,12 @@ pub fn assembly_com_offset(d: &Document, r: Ref) -> Vec3 {
                     pm
                 }
             };
-            let em = if boolp(d, *p, "Massless", false) && g.root(d, *p) != *p && !anchored(d, *p) {
+            let em = if g.weightless(d, *p) {
                 0.0
             } else {
                 pm.mass
             };
-            let x = xf(d, *p, "CFrame").unwrap_or(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY });
+            let x = part_frame(d, *p).unwrap_or(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY });
             let wc = x.apply(pm.com);
             m += em;
             rel += (wc - root_pos) * em;
