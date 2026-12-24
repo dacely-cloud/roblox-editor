@@ -353,6 +353,7 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
   function receive({data}) {
     if (data.type === 'loaded') return loaded.resolve();
     if (data.type === 'missing') return request(data.id);
+    if (data.type === 'decode') return void decode(data);
     if (data.type === 'control') {
       const question = questions.get(data.id);
       questions.delete(data.id);
@@ -375,6 +376,16 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
       pending.resolve(true);
       pending = undefined;
     }
+  }
+  // The scripts' worker decodes on the same workers as this player (preview.js decodeWorkers).
+  async function decode({id, kind, bytes, args}) {
+    let result;
+    try {
+      result = await window.__rswOffload(kind, bytes, args);
+    } catch {
+      // No answer: it decodes in its own thread from here on.
+    }
+    if (!gone) simulation.postMessage({type: 'decoded', id, result}, result instanceof Uint8Array ? [result.buffer] : []);
   }
   async function control(call, value = {}) {
     const text = JSON.stringify(value);
@@ -444,7 +455,7 @@ function simulationBridge(player, module, mobile, simulationScript, audio, post,
     const code = simulation ? undefined : module;
     if (code) forget = startSimulation();
     await answer(listen());
-    if (!gone) simulation.postMessage({...data, type: 'load', module: code, touch: mobile}, [data.bytes]);
+    if (!gone) simulation.postMessage({...data, type: 'load', module: code, touch: mobile, decodes: !!window.__rswOffload}, [data.bytes]);
     sent.resolve();
     try {
       await loaded.promise;
@@ -625,6 +636,15 @@ function simulationWorker(host) {
   self.__rswHaptics = (pad, levels) => postMessage({type: 'haptics', pad, levels});
   const pads = gamepadStates();
   let simulation, pulse, timer, epoch, visible = true, playing = false;
+  // Clips decode on the player's workers: one held a step of the game for up to 67 ms.
+  const decoding = new Map();
+  let decodes = 0;
+  function offload(kind, bytes, args) {
+    const answer = Promise.withResolvers();
+    decoding.set(++decodes, answer);
+    postMessage({type: 'decode', id: decodes, kind, bytes, args}, [bytes.buffer]);
+    return answer.promise;
+  }
   const wake = new MessageChannel();
   wake.port1.onmessage = () => { if (visible && playing) step(); };
   function schedule() {
@@ -642,7 +662,15 @@ function simulationWorker(host) {
   }
   host.onmessage = ({data}) => {
     switch (data.type) {
+      case 'decoded': {
+        const answer = decoding.get(data.id);
+        decoding.delete(data.id);
+        if (data.result === undefined) answer?.reject(new Error('Decode workers stopped'));
+        else answer?.resolve(data.result);
+        break;
+      }
       case 'load':
+        if (data.decodes) self.__rswOffload = offload;
         __wbg_init({module_or_path: data.module}).then(() => {
           simulation = SimulationWorker.load(data.name, new Uint8Array(data.bytes), data.assetReplies, data.touch);
           postMessage({type: 'loaded'});

@@ -43,6 +43,15 @@ pub(super) struct Metadata {
 }
 
 impl Metadata {
+    pub fn write(&self, w: &mut roblox_editor_core::offload::Writer) {
+        w.u32(u32::from(self.described));
+        w.f32s(&[self.hip_height, self.scale]);
+    }
+
+    pub fn read(r: &mut roblox_editor_core::offload::Reader) -> Result<Self, String> {
+        Ok(Self { described: r.u32()? != 0, hip_height: r.f32()?, scale: r.f32()?, targets: Vec::new() })
+    }
+
     pub fn decode(generic: &[u8]) -> Self {
         // AnimationRigData.Generic v2/v3: version, hip height, extents,
         // origin (quaternion + position), described. Only v3 appends

@@ -37,6 +37,8 @@ use roblox_editor_core::doc::{Mark, Marks, Reader};
 
 #[path = "offline_motion.rs"]
 mod offline_motion;
+#[path = "anim_clip_work.rs"]
+pub mod clip_work;
 #[path = "anim_graph.rs"]
 mod anim_graph;
 use anim_graph::{Composition, GraphPlayback, RootMove};
@@ -353,7 +355,7 @@ enum DecodedClip {
 }
 
 thread_local! {
-    static PARSED_CLIPS: std::cell::RefCell<roblox_editor_core::asset_work::Jobs<Option<DecodedClip>>> =
+    static PARSED_CLIPS: std::cell::RefCell<roblox_editor_core::asset_work::Jobs<clip_work::Arrived>> =
         std::cell::RefCell::new(Default::default());
 }
 
@@ -1043,13 +1045,19 @@ fn load(lua: &Lua, id: &str) -> mlua::Result<(Option<Rc<Seq>>, bool)> {
                             j.take(&key)
                         });
                         match taken {
-                            Some(res) => res,
-                            None => {
-                                if !PARSED_CLIPS.with(|j| j.borrow().running(&key)) {
-                                    PARSED_CLIPS.with(|j| {
-                                        j.borrow_mut().start(&key, move || decode_and_parse_clip(&bytes));
-                                    });
-                                }
+                            Some(clip_work::Arrived::Decoded(clip)) => clip,
+                            other => {
+                                PARSED_CLIPS.with(|j| {
+                                    let mut j = j.borrow_mut();
+                                    let here = bytes.clone();
+                                    let here = move || clip_work::Arrived::Decoded(decode_and_parse_clip(&here));
+                                    if other.is_some() {
+                                        j.start(&key, here);
+                                    } else {
+                                        let kind = roblox_editor_core::offload::kind::CLIP;
+                                        j.start_offloaded(&key, kind, bytes, 0, clip_work::arrived, here);
+                                    }
+                                });
                                 return Ok((None, true));
                             }
                         }
