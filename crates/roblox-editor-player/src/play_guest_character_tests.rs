@@ -837,3 +837,87 @@ fn a_guests_no_collision_pair_lets_its_character_through() {
         p.on_server("assert(ch.HumanoidRootPart.Position.X > 101, 'the server sees ' .. ch.HumanoidRootPart.Position.X)");
     });
 }
+
+/// Another machine's player that walked is found where it is:
+/// by the server and by itself; and a body of the server in the guest's picture.
+#[test]
+fn a_guests_body_is_found_where_it_walked() {
+    use crate::play::moved_parts_tests::LOOK;
+    Pair::each(|p| {
+        let body = "for _, x in ch:GetChildren() do if x:IsA('BasePart') and x.Name ~= 'HumanoidRootPart' then";
+        // (a server body the guest sees, beside the guest's own the server sees)
+        p.on_server("ch.Archivable = true local npc = ch:Clone() npc.Name = 'Npc' npc:PivotTo(ch:GetPivot() + Vector3.new(0, 0, 30)) npc.Parent = workspace");
+        p.until_client("workspace:FindFirstChild('Npc') and workspace.Npc:FindFirstChild('Head')");
+        p.tick(30);
+        let start = format!("{LOOK} {body} start(x.Name, x) end end ch = workspace.Npc {body} start('Npc' .. x.Name, x) end end");
+        p.on_server(&start);
+        p.on_client(&start);
+        p.on_client("hum:MoveTo(root.Position + Vector3.new(60, 0, 0))");
+        p.on_server("local npc = workspace.Npc npc.Humanoid:MoveTo(npc:GetPivot().Position + Vector3.new(60, 0, 0))");
+        p.tick(120);
+        let moved = format!("{LOOK} {body} moved(x.Name, x) end end ch = workspace.Npc {body} moved('Npc' .. x.Name, x) end end");
+        p.on_server(&moved);
+        p.on_client(&moved);
+    });
+}
+
+/// A guest's character that the engine loads anew, and one that died.
+#[test]
+fn a_guests_new_body_is_found() {
+    use crate::play::moved_parts_tests::LOOK;
+    Pair::each(|p| {
+        let found = format!("{LOOK} for _, x in ch:GetChildren() do if x:IsA('BasePart') then here(x.Name, x) end end");
+        p.on_server(&found);
+        p.on_client(&format!("_G.old = ch {found}"));
+        for again in ["plr:LoadCharacter()", "game.Players.RespawnTime = 1 ch.Humanoid.Health = 0"] {
+            p.on_server(&format!("_G.old = ch {again}"));
+            p.until_server("plr.Character and plr.Character ~= _G.old and plr.Character.Humanoid.Health > 0");
+            p.until_client("plr.Character and plr.Character ~= _G.old and plr.Character:FindFirstChild('Head')");
+            p.tick(30);
+            p.on_server(&found);
+            p.on_client(&format!("_G.old = ch {found}"));
+        }
+    });
+}
+
+/// Parts that stream in at a guest are found, those that streamed out are not.
+#[test]
+fn a_guest_finds_what_streamed_in_and_not_what_streamed_out() {
+    use crate::play::moved_parts_tests::LOOK;
+    for (host, guest) in Pair::links() {
+        let new = || {
+            let mut game = Game::new(None);
+            game.fixed_dt = Some(1.0 / 60.0);
+            game
+        };
+        let mut p = Pair { host, guest, server: new(), client: new(), ctx: egui::Context::default() };
+        let ws = p.server.doc.workspace().unwrap();
+        let props = &mut p.server.doc.dom.get_by_ref_mut(ws).unwrap().properties;
+        props.insert("StreamingEnabled".into(), Variant::Bool(true));
+        props.insert("StreamingMinRadius".into(), Variant::Int32(64));
+        props.insert("StreamingTargetRadius".into(), Variant::Int32(256));
+        props.insert("StreamOutBehavior".into(), Variant::Enum(rbx_dom_weak::types::Enum::from_u32(2)));
+        p.server.start_play_multi(0, &mut (), false, None);
+        p.on_server(&format!("{LOOK}
+            part('Leaf', Vector3.one * 2, Vector3.new(1500, 10, 0), true)
+            local kit = Instance.new('Model') kit.Name = 'Kit'
+            part('Inner', Vector3.one * 2, Vector3.new(1500, 10, 20), true, kit)
+            kit.Parent = workspace"));
+        p.until("the guest's character", |p| {
+            p.client.play.as_ref().is_some_and(|s| s.guest.as_ref().is_some_and(|g| g.owns()))
+        });
+        p.tick(60);
+        let nothing = format!("{LOOK} empty('Leaf', Vector3.new(1500, 10, 0)) empty('Kit', Vector3.new(1500, 10, 20))");
+        p.on_client(&nothing);
+        for _ in 0..2 {
+            p.on_server("ch.HumanoidRootPart.Anchored = true ch:PivotTo(CFrame.new(1500, 30, 60))");
+            p.until_client("workspace:FindFirstChild('Leaf') and workspace:FindFirstChild('Kit') and workspace.Kit:FindFirstChild('Inner')");
+            p.tick(2);
+            p.on_client(&format!("{LOOK} here('Leaf', workspace.Leaf) here('Inner', workspace.Kit.Inner)"));
+            p.on_server("ch:PivotTo(CFrame.new(0, 30, 60))");
+            p.until_client("not workspace:FindFirstChild('Leaf') and not (workspace:FindFirstChild('Kit') and workspace.Kit:FindFirstChild('Inner'))");
+            p.tick(2);
+            p.on_client(&nothing);
+        }
+    }
+}

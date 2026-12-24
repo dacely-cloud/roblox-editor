@@ -80,6 +80,9 @@ mod limb_tests;
 #[cfg(test)]
 #[path = "play_stream_tests.rs"]
 mod stream_tests;
+#[cfg(test)]
+#[path = "play_moved_parts_tests.rs"]
+pub(crate) mod moved_parts_tests;
 
 /// Resolves simulated `(s2c_lag_s, c2s_lag_s)` one-way latency in seconds.
 /// `--rtt MS` / `ROBLOX_EDITOR_RTT_MS` takes precedence (symmetric `RTT / 2`);
