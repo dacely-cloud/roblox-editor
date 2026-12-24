@@ -87,7 +87,7 @@ impl WorkerPreview {
     /// The scripts' next frame hears everything the player did until now.
     /// Empty while the GPU is behind: that frame would only wait there.
     pub fn controls(&mut self) -> Result<Vec<u8>, JsValue> {
-        if self.player.gpu_behind() {
+        if self.player.gpu_behind() || self.screen.rehearses() {
             return Ok(Vec::new());
         }
         self.read();
@@ -143,7 +143,7 @@ impl WorkerPreview {
     /// Draws a frame if one is due. The worker calls this on every animation frame.
     pub fn tick(&mut self) {
         let now = now();
-        if self.player.gpu_behind() || !self.repaint.due(now) {
+        if self.player.gpu_behind() || self.screen.rehearses() || !self.repaint.due(now) {
             return;
         }
         let raw = self.take_raw(now);
@@ -168,7 +168,9 @@ impl WorkerPreview {
         let shapes = self.context.tessellate(frame.shapes, frame.pixels_per_point);
         let [r, g, b, _] = roblox_editor_engine::theme::bg().to_normalized_gamma_f32().map(f64::from);
         let background = egui_wgpu::wgpu::Color { r, g, b, a: 1.0 };
-        if self.screen.paint(background, &shapes, frame.pixels_per_point, &mut self.textures) {
+        let rehearsal = self.player.rehearsal;
+        // The canvas still needs this frame.
+        if self.screen.paint(rehearsal, background, &shapes, frame.pixels_per_point, &mut self.textures) || rehearsal {
             self.repaint.asap();
         }
         let mut shown = None;

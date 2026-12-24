@@ -275,6 +275,11 @@ struct Player {
     refused_frames: u32,
     playback: Option<preview::Playback>,
     awaiting_draw: bool,
+    /// Whether a world was drawn on this GPU.
+    rehearsed: bool,
+    /// The frame just laid out is the first with a world. The GPU draws it before the canvas
+    /// gets one (`Screen::paint`), while the loading screen still covers that.
+    rehearsal: bool,
     hooks: Hooks,
     render_quality: Option<(u8, u32)>,
     game: Game,
@@ -362,6 +367,8 @@ impl Player {
             refused_frames: 0,
             playback: None,
             awaiting_draw: false,
+            rehearsed: false,
+            rehearsal: false,
             hooks,
             render_quality: None,
             game,
@@ -704,6 +711,7 @@ impl Player {
         if drawn && self.unseen.is_some() {
             self.unseen = incomplete.then(ahead::asked);
         }
+        self.rehearsal = drawn && self.queue.is_some() && !std::mem::replace(&mut self.rehearsed, true);
         if let Some(playback) = self.playback.as_mut() {
             playback.show_typed(game);
         }
@@ -733,7 +741,7 @@ impl Player {
             if self.playback.is_none() {
                 self.context.request_repaint();
             }
-            self.watch_frames(incomplete);
+            self.watch_frames(incomplete || self.rehearsal);
         }
         self.forward_output();
     }
