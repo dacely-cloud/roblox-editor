@@ -148,16 +148,21 @@ impl Profile {
     /// clouds (e.g. stacked `Fire` or high-rate `ParticleEmitter` balls)
     /// while leaving normal scenes untouched.
     pub fn particle_overdraw_budget(self) -> f32 {
-        let t = f32::from(SPRITE_QUALITY[usize::from(self.0 - 1)]) / 17.0;
-        if cfg!(any(target_os = "ios", target_os = "android"))
+        let small = cfg!(any(target_os = "ios", target_os = "android"))
             || (cfg!(target_arch = "wasm32") && roblox_editor_core::roblox_editor_settings::mobile_ui())
-        {
-            20.0 + 60.0 * t
-        } else if roblox_editor_core::roblox_editor_settings::weak_gpu() {
-            20.0 + 60.0 * t
-        } else {
-            20.0 + 100.0 * t
+            || roblox_editor_core::roblox_editor_settings::weak_gpu();
+        let full = |level: u8| {
+            20.0 + if small { 60.0 } else { 100.0 } * f32::from(SPRITE_QUALITY[usize::from(level - 1)]) / 17.0
+        };
+        // Below level 10 the same factor from level to level: overlapping particles are most of
+        // what an ultimate costs on a slow chip, and the passes a level switches off do not touch
+        // them. From 10 up nothing is to be missing that is seen.
+        const WHOLE: u8 = 10;
+        if self.0 >= WHOLE {
+            return full(self.0);
         }
+        let least = roblox_editor_core::mech::FX_OVERDRAW_LOW;
+        least * (full(WHOLE) / least).powf(f32::from(self.0.saturating_sub(3)) / f32::from(WHOLE - 3))
     }
 }
 
@@ -497,7 +502,8 @@ mod tests {
     #[test]
     fn particle_overdraw_budget_scales_monotonically_with_quality() {
         let mut prev = Profile::at(1).particle_overdraw_budget();
-        assert!(prev >= 16.0 && prev <= 40.0, "L1 overdraw budget out of range: {prev}");
+        assert_eq!(prev, 4.0);
+        assert_eq!(Profile::at(3).particle_overdraw_budget(), prev);
         for lvl in 2..=21 {
             let cur = Profile::at(lvl).particle_overdraw_budget();
             assert!(cur >= prev, "L{lvl} overdraw budget {cur} < L{} {prev}", lvl - 1);
