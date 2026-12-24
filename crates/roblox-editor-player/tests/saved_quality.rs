@@ -36,6 +36,7 @@ fn first_play_hydrates_persisted_saved_quality_level() {
     services::set_keep_game_settings(false);
 
     let mut game = Game::new(None);
+    assert!(!game.keep_game_settings, "a test's game leaves this computer's settings alone");
     game.keep_game_settings = true;
     game.start_play(RunMode::Play, &mut (), false, None);
 
@@ -85,4 +86,24 @@ fn first_play_hydrates_persisted_saved_quality_level() {
     );
     assert_eq!(roblox_editor_engine::gui::share().saved_quality, Some(7));
     game.stop_play(&mut ());
+
+    // A run's own level (`--quality`) is what scripts read, and the player's choice stays.
+    let saved = std::fs::read_to_string(&path).unwrap();
+    roblox_editor_core::graphics_quality::set(Some(1));
+    game.start_play(RunMode::Play, &mut (), false, None);
+    assert_eq!(
+        game.run_luau_as(
+            Side::Client,
+            r#"
+            local ugs = UserSettings():GetService("UserGameSettings")
+            assert(ugs.SavedQualityLevel == Enum.SavedQualitySetting.QualityLevel1, tostring(ugs.SavedQualityLevel))
+            ugs.SavedQualityLevel = Enum.SavedQualitySetting.QualityLevel1
+            "#,
+            roblox_editor_engine::runtime::security::CORE,
+        ),
+        None
+    );
+    game.stop_play(&mut ());
+    roblox_editor_core::graphics_quality::set(None);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), saved);
 }

@@ -55,6 +55,9 @@ pub struct FilmPass {
 pub struct Game {
     pub phys: crate::keys::PhysicalKeys,
     pub fullscreen: bool,
+    /// Whether Play reads and saves the settings the player chose in the in-game menu.
+    /// Off until a program that a person plays in turns it on: a test, a tool or a
+    /// measurement must neither depend on them nor change them.
     pub keep_game_settings: bool,
     /// Whether Play puts Roblox's default player scripts (PlayerModule,
     /// PlayerScriptsLoader, RbxCharacterSounds) in StarterPlayerScripts, as
@@ -526,7 +529,7 @@ impl Game {
         Self {
             phys: Default::default(),
             fullscreen: false,
-            keep_game_settings: true,
+            keep_game_settings: false,
             default_player_scripts: true,
             script_origin: Default::default(),
             log_cleared: false,
