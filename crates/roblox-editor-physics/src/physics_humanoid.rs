@@ -3231,6 +3231,10 @@ impl Physics {
                     (None, Some(c)) => c.level.max(1),
                 };
                 sv.set_level_request(handle, 3, req);
+                let idle = hb.ctl.as_ref().is_some_and(|c| c.hum.idle());
+                if !idle {
+                    sv.humanoid_idle(handle, false);
+                }
                 let (lvl, own) = sv.next_solve(handle);
                 hb.lvl = lvl;
                 hb.span = if own { lvl } else { 0 };
@@ -3265,7 +3269,13 @@ impl Physics {
                     Some(g) => (0.0, -body.mass * g),
                     None => (1.0, 0.0),
                 };
-                if let Some(b) = self.world.bodies.get_mut(handle) {
+                // A character whose Humanoid applies nothing may sleep: no wake for no force.
+                let g_kept = self.world.bodies.get(handle).is_some_and(|b| (b.gravity_scale() - g_scale).abs() <= 1e-6);
+                let idle = ctl.hum.idle() && f_buoy == Vec3::ZERO && t_buoy == Vec3::ZERO && extra_grav_y == 0.0 && g_kept;
+                if let Some(sv) = self.studio.as_mut() {
+                    sv.humanoid_idle(handle, idle);
+                }
+                if let Some(b) = self.world.bodies.get_mut(handle).filter(|_| !idle) {
                     if f.dv != Vec3::ZERO {
                         let v = gv(b.linvel()) + f.dv;
                         b.set_linvel(rv(v), true);
