@@ -78,6 +78,8 @@ pub(crate) struct HumDyn {
     /// starts (`hum_roots_seen`): a side that differs at the publish (`hum_post`)
     /// had a script move it while the world stepped.
     roots_seen: Option<(Option<Xform>, Option<Xform>)>,
+    /// Whether the root was Anchored then, on the server and on the client.
+    anchors_seen: [bool; 2],
     /// Where a script put the root while the batch ran (`hum_script_moves`).
     script_root: Option<Xform>,
     /// Whether a Neck joint connecting Torso/UpperTorso and Head was present
@@ -85,6 +87,11 @@ pub(crate) struct HumDyn {
     pub had_neck: bool,
     /// Cached `(torso, head, joint)` for O(1) per-frame `RequiresNeck` check.
     pub neck_joint: Option<(Ref, Ref, Ref)>,
+}
+
+/// Whether a root stands elsewhere than it did.
+pub(super) fn moved(now: &Xform, was: &Xform) -> bool {
+    (now.pos - was.pos).length() > 1e-4 || !(now.rot - was.rot).abs_diff_eq(Mat3::ZERO, 1e-4)
 }
 
 /// Frames from a character part entering a Seat to the Humanoid being
@@ -108,6 +115,7 @@ impl Default for HumDyn {
             seat_left: None,
             seat_by_weld: false,
             roots_seen: None,
+            anchors_seen: [false; 2],
             script_root: None,
             had_neck: false,
             neck_joint: None,
@@ -490,33 +498,39 @@ impl Game {
         let s = self.play.as_mut().expect("playing");
         let char_server_owned = s.character_server_owned(&self.doc);
         let model_c = s.map.s2c.get(&model).copied();
+        // (In the Physics and Ragdoll states every limb is a body of its own and takes its own.)
+        let limbs = s.physics.is_humanoid_articulated(model);
         let reqs: Vec<(Ref, Vec3)> = match s.client.as_mut().and_then(|c| c.world.as_mut()) {
             Some(w) => {
                 let mine: Vec<(Ref, Vec3)> = w
                     .velocity_requests
                     .iter()
-                    .filter(|(r, _)| s.map.c2s.get(r).is_some_and(|sr| s.physics.hums.of_part.get(sr) == Some(&model)))
+                    .filter(|(r, _)| s.map.c2s.get(r).is_some_and(|sr| s.physics.character_of(*sr) == Some(model)))
                     .copied()
                     .collect();
-                w.velocity_requests.retain(|(r, _)| !s.map.c2s.get(r).is_some_and(|sr| s.physics.hums.of_part.get(sr) == Some(&model)));
+                w.velocity_requests.retain(|(r, _)| !s.map.c2s.get(r).is_some_and(|sr| s.physics.character_of(*sr) == Some(model)));
                 mine
             }
             None => Vec::new(),
         };
         if !char_server_owned {
-            if let Some((_, v)) = reqs.last() {
+            if limbs {
+                for (r, v) in &reqs {
+                    s.physics.set_velocity(s.map.c2s[r], *v);
+                }
+            } else if let Some((_, v)) = reqs.last() {
                 s.physics.set_humanoid_velocity(model, Some(*v), None);
             }
         }
         // … and AssemblyAngularVelocity (T16: a Ragdoll given a spin) and angular impulses.
         if let Some(cid) = s.other_doc.as_ref().map(|d| d.id) {
             let spins = roblox_editor_physics::physics::live::take_spins_of(cid, |r| {
-                s.map.c2s.get(&r).is_some_and(|sr| s.physics.hums.of_part.get(sr) == Some(&model))
+                s.map.c2s.get(&r).is_some_and(|sr| s.physics.character_of(*sr) == Some(model))
             });
             if !char_server_owned {
                 for (r, w, add) in spins {
-                    if add {
-                        s.physics.set_spin(s.map.c2s[&r], w, true);
+                    if add || limbs {
+                        s.physics.set_spin(s.map.c2s[&r], w, add);
                     } else {
                         s.physics.set_humanoid_velocity(model, None, Some(w));
                     }
@@ -731,9 +745,7 @@ impl Game {
             }
             roblox_editor_render::scene::xform_of(s.other_doc.as_ref()?, *s.map.s2c.get(&root)?)
         };
-        let changed = |xf: &Xform| {
-            (xf.pos - last.pos).length() > 1e-4 || !(xf.rot - last.rot).abs_diff_eq(Mat3::ZERO, 1e-4)
-        };
+        let changed = |xf: &Xform| moved(xf, &last);
         // (A server's write that is still on its way: `hum_server_places`.)
         let next = server
             .filter(|_| !s.owner_hears_late(doc))
@@ -1365,6 +1377,12 @@ impl Game {
         if want_art {
             let ragdoll_synth = state_after == State::Ragdoll;
             if let Some(s) = self.play.as_mut() {
+                // The limbs start from the parts' places: where the client put the character
+                // this frame, too, which so far only the one body has.
+                let at = roblox_editor_render::scene::xform_of(&self.doc, root);
+                if let Some((ch, to)) = s.character.as_ref().and_then(|c| Some((c, c.last_root?))).filter(|(_, to)| !is_art && at.as_ref().is_some_and(|at| moved(at, to))) {
+                    rig::write_pose(&mut self.doc, &ch.rig.solve(to, &ch.dynamic.transforms), None);
+                }
                 let _ = s.physics.set_humanoid_articulated(&mut self.doc, model, root, true, ragdoll_synth);
             }
         } else if is_art {
@@ -2091,16 +2109,24 @@ impl Game {
         }
     }
 
-    /// After the frame's BindToSimulation callbacks (they run after
-    /// stepHumanoid): a root they moved (CFrame, PivotTo) is where the world
-    /// steps the body from, as a write made before stepHumanoid is. Without
-    /// this the step and its pose put the root back where stepHumanoid left
-    /// it, so a game that walks a pinned (Anchored) character along a path
-    /// from its simulation saw it stand still.
-    pub(super) fn hum_sim_root_writes(&mut self) {
+    /// After the scripts that run between stepHumanoid and the world step (Stepped,
+    /// PreSimulation, BindToSimulation): a root they moved (CFrame, PivotTo) since
+    /// `hum_roots_seen` is where the world steps the body from, as a write made before
+    /// stepHumanoid is. Without this the step and its pose put the root back where
+    /// stepHumanoid left it: a teleport or a dash written there did nothing, and a pinned
+    /// (Anchored) character that a game walks along a path stood still. Anchored written there
+    /// holds or frees the body in that step as well.
+    pub(super) fn hum_root_writes(&mut self) {
         self.hum_server_places();
         let Some(s) = self.play.as_mut() else { return };
-        let Some(xf) = Self::hum_written_root(&self.doc, s) else { return };
+        let anchors = Self::root_anchors(&self.doc, s);
+        let turned = s.character.as_ref().is_some_and(|c| c.dynamic.roots_seen.is_some() && c.dynamic.anchors_seen != anchors);
+        if let Some(ch) = s.character.as_mut().filter(|_| anchors[0]) {
+            ch.server_anchor_fresh |= !ch.server_anchored;
+        }
+        let last = s.character.as_ref().and_then(|c| c.last_root).filter(|_| turned);
+        let Some(xf) = self.hum_moved_root().or(last) else { return };
+        let Some(s) = self.play.as_mut() else { return };
         let Some((model, root, unseated)) = s.character.as_ref().map(|c| (c.model, c.rig.root, c.seat.is_none())) else {
             return;
         };
@@ -2112,9 +2138,9 @@ impl Game {
         }
     }
 
-    /// Just before the world steps (after Stepped / PreSimulation's writes reached
-    /// it): each side's root as the step starts from. `hum_post` honours a script
-    /// write made after this, while the batch is in flight.
+    /// Each side's root as it is now: after stepHumanoid (`hum_root_writes` honours a
+    /// script's write made after this), and just before the world steps, with those writes
+    /// in it (`hum_post` honours one made while the batch is in flight).
     pub(super) fn hum_roots_seen(&mut self) {
         let Some(s) = self.play.as_mut() else { return };
         let Some(ch) = s.character.as_mut() else { return };
@@ -2122,6 +2148,44 @@ impl Game {
         let client = s.map.s2c.get(&root).and_then(|c| s.other_doc.as_ref().and_then(|cd| roblox_editor_render::scene::xform_of(cd, *c)));
         let server = roblox_editor_render::scene::xform_of(&self.doc, root);
         ch.dynamic.roots_seen = Some((server, client));
+        let anchors = Self::root_anchors(&self.doc, s);
+        if let Some(ch) = s.character.as_mut() {
+            ch.dynamic.anchors_seen = anchors;
+        }
+    }
+
+    /// Whether the root is Anchored on the server and on the client.
+    fn root_anchors(doc: &Document, s: &PlaySession) -> [bool; 2] {
+        let anchored = |d: &Document, r: Ref| matches!(d.prop(r, "Anchored"), Some(Variant::Bool(true)));
+        let Some(root) = s.character.as_ref().map(|c| c.rig.root) else { return [false; 2] };
+        let client = s.map.s2c.get(&root).zip(s.other_doc.as_ref());
+        [anchored(doc, root), client.is_some_and(|(r, cd)| anchored(cd, *r))]
+    }
+
+    /// The root a script gave the character on either side since `hum_roots_seen`. A server's
+    /// write that its owner hears of later goes on its way instead.
+    fn hum_moved_root(&mut self) -> Option<Xform> {
+        let s = self.play.as_mut()?;
+        let char_server_owned = s.character_server_owned(&self.doc);
+        let late = s.owner_hears_late(&self.doc);
+        let ch = s.character.as_mut()?;
+        let (server_was, client_was) = ch.dynamic.roots_seen.take()?;
+        let root = ch.rig.root;
+        let client = s
+            .map
+            .s2c
+            .get(&root)
+            .filter(|_| !char_server_owned)
+            .and_then(|c| s.other_doc.as_ref().and_then(|cd| roblox_editor_render::scene::xform_of(cd, *c)));
+        let server = roblox_editor_render::scene::xform_of(&self.doc, root);
+        let changed = |now: Option<Xform>, was: Option<Xform>| now.zip(was).filter(|(n, w)| moved(n, w)).map(|(n, _)| n);
+        // (The body may have just moved to a server write the client copy hasn't
+        // had yet: each side against its own value; the server's write first.)
+        let by_server = changed(server, server_was);
+        if let Some(xf) = by_server.filter(|_| late) {
+            self.place_character_late(root, xf);
+        }
+        by_server.filter(|_| !late).or_else(|| changed(client, client_was))
     }
 
     /// A frame's batch ran on the solver's workers (scripts and the harness ran
@@ -2134,29 +2198,10 @@ impl Game {
         let Some((count, prev)) = self.play.as_ref().map(|s| (s.client_count, s.active_client)) else { return };
         for idx in 0..count {
             self.swap_client(idx);
-            let Some(s) = self.play.as_mut() else { continue };
-            let char_server_owned = s.character_server_owned(&self.doc);
-            let late = s.owner_hears_late(&self.doc);
-            let Some(ch) = s.character.as_mut() else { continue };
-            let Some((server_was, client_was)) = ch.dynamic.roots_seen.take() else { continue };
-            let root = ch.rig.root;
-            let client = s
-                .map
-                .s2c
-                .get(&root)
-                .filter(|_| !char_server_owned)
-                .and_then(|c| s.other_doc.as_ref().and_then(|cd| roblox_editor_render::scene::xform_of(cd, *c)));
-            let server = roblox_editor_render::scene::xform_of(&self.doc, root);
-            let moved = |now: Option<Xform>, was: Option<Xform>| match (now, was) {
-                (Some(n), Some(w)) => ((n.pos - w.pos).length() > 1e-4 || !(n.rot - w.rot).abs_diff_eq(Mat3::ZERO, 1e-4)).then_some(n),
-                _ => None,
-            };
-            // (The body may have just moved to a server write the client copy hasn't
-            // had yet: each side against its own value; the server's write first.)
-            let by_server = moved(server, server_was);
-            ch.dynamic.script_root = by_server.filter(|_| !late).or_else(|| moved(client, client_was));
-            if let Some(xf) = by_server.filter(|_| late) {
-                self.place_character_late(root, xf);
+            let moved = self.hum_moved_root();
+            let ch = self.play.as_mut().and_then(|s| s.character.as_mut());
+            if let Some(ch) = ch.filter(|_| moved.is_some()) {
+                ch.dynamic.script_root = moved;
             }
         }
         self.swap_client(prev);
@@ -2226,7 +2271,11 @@ impl Game {
             root_xf = xf;
         }
         let articulated = s.physics.is_humanoid_articulated(model);
-        let pose = if articulated { Vec::new() } else { ch.rig.solve(root_xf, &ch.dynamic.transforms) };
+        let mut pose = ch.rig.solve(root_xf, &ch.dynamic.transforms);
+        if articulated {
+            // (each limb is a body of its own, which the world published into the document)
+            pose.retain_mut(|(r, at)| roblox_editor_render::scene::xform_of(&self.doc, *r).map(|xf| *at = xf).is_some());
+        }
         ch.last_root = Some(root_xf);
         ch.body.pos = root_xf.pos - Vec3::Y * ch.root_lift;
         ch.yaw = roblox_editor_physics::humanoid::yaw_of_look(-root_xf.rot.z_axis);
@@ -2257,8 +2306,18 @@ impl Game {
         let root = ch.rig.root;
         let server_owned = s.character_server_owned(&self.doc);
         let fell = root_xf.pos.y < s.physics.fallen_height;
-        if !articulated {
-            let mut pose = pose;
+        if let Some(s) = self.play.as_mut() {
+            s.map.own_limbs.clear();
+            if articulated && !server_owned {
+                s.map.own_limbs.extend(pose.iter().map(|(r, _)| *r));
+            }
+        }
+        if articulated {
+            // Its owner's PostSimulation reads where the step brought it, as with a body in one piece.
+            if let Some(s) = self.play.as_mut().filter(|_| !server_owned) {
+                s.write_client_pose(&pose);
+            }
+        } else {
             pose.extend(self.tool_pose(&pose));
             let client_tool = self.client_tool_pose(&pose);
             let asm_root = roblox_editor_engine::runtime::domains::world::part::with_graph(&self.doc, |g| g.root(&self.doc, root));

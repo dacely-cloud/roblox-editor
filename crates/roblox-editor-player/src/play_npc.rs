@@ -48,6 +48,10 @@ pub(crate) struct Npc {
     transforms: rustc_hash::FxHashMap<Ref, Xform>,
     last_speed: f32,
     last_root: Option<Xform>,
+    /// The root as stepHumanoid left it, whether it is Anchored and whether anything holds it
+    /// there (None while a seat or another assembly does): a script's write before the world
+    /// step differs from it.
+    root_seen: Option<(Xform, bool, bool)>,
     floor_material: u32,
     seat: NpcSeat,
     /// Humanoid.Jump / :ChangeState(Jumping) asked for a jump.
@@ -346,6 +350,7 @@ impl Game {
                 // (born or revived Running, it has said so)
                 last_speed: if revived.is_none_or(|st| st == State::Running) { 0.0 } else { -1.0 },
                 last_root: None,
+                root_seen: None,
                 floor_material: mech::MATERIAL_AIR,
                 seat: NpcSeat::default(),
                 jump: false,
@@ -828,6 +833,7 @@ impl Game {
                         }
                     }
                 }
+                n.root_seen = doc_root.filter(|_| hold.is_none()).map(|at| (at, Self::root_is_anchored(&self.doc, root), grounded));
                 if let Some((_, at)) = hold {
                     n.last_root = Some(at);
                 }
@@ -1520,7 +1526,12 @@ impl Game {
         s.npcs.skip_scratch = skip;
     }
 
-    /// After the Animator: the colliders follow each character's animated
+    fn root_is_anchored(doc: &Document, root: Ref) -> bool {
+        matches!(doc.prop(root, "Anchored"), Some(Variant::Bool(true)))
+    }
+
+    /// After the Animator, Stepped and PreSimulation: a root that a script moved, anchored or
+    /// freed there is where and how the world steps the body, and the colliders follow each character's animated
     /// pose (the server's joint transforms).
     pub(super) fn npc_pose(&mut self) {
         let Some(s) = self.play.as_mut() else { return };
@@ -1528,8 +1539,22 @@ impl Game {
         let key = roblox_editor_core::ukey!("Transform");
         let mut local = std::mem::take(&mut s.npcs.pose_local_scratch);
         for (model, n) in s.npcs.by_model.iter_mut() {
+            let seen = n.root_seen.take();
             if s.physics.is_humanoid_articulated(*model) {
                 continue;
+            }
+            if let Some(((was, anchored, grounded), now)) = seen.zip(roblox_editor_render::scene::xform_of(&self.doc, n.root)) {
+                let turned = anchored != Self::root_is_anchored(&self.doc, n.root);
+                if turned || super::hum_glue::moved(&now, &was) {
+                    let held = if turned {
+                        roblox_editor_engine::runtime::domains::world::part::with_graph(&self.doc, |g| g.grounded(&self.doc, n.root))
+                    } else {
+                        grounded
+                    };
+                    s.physics.teleport_humanoid(*model, &now);
+                    s.physics.anchor_humanoid(*model, held.then_some(now));
+                    n.last_root = Some(now);
+                }
             }
             let body = s.physics.humanoid_body_handle(*model);
             let mut count = 0usize;
