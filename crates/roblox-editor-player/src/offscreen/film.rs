@@ -25,8 +25,9 @@ use rbx_dom_weak::types::{Attributes, Variant};
 use rbx_dom_weak::ustr;
 use roblox_editor_core::doc::Document;
 use roblox_editor_core::log::{Level, LogLine};
-use roblox_editor_core::sim_clock;
+use roblox_editor_core::{mech, sim_clock};
 use roblox_editor_engine::audio::export::Speaker;
+use roblox_editor_render::depth_shot;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -65,6 +66,9 @@ struct Request {
     output: PathBuf,
     sound: Option<PathBuf>,
     report: PathBuf,
+    /// How far every pixel of every frame is from the camera, for work on the
+    /// picture afterwards.
+    depth: Option<PathBuf>,
     fps: u32,
     frames: u32,
     /// Play ticks that follow each other in one frame (motion blur).
@@ -115,6 +119,8 @@ enum Phase {
 pub struct Taken {
     /// One of the pictures a frame is made of.
     pub picture: bool,
+    /// The one whose depth is the frame's.
+    pub depth: bool,
     /// Nothing follows it.
     pub last: bool,
 }
@@ -149,6 +155,9 @@ pub struct Film {
     speaker: Speaker,
     pcm: Vec<u8>,
     writer: Option<writer::Writer>,
+    depth: Option<writer::Writer>,
+    /// The camera of every frame that has a depth.
+    cameras: Vec<serde_json::Value>,
     mean: writer::Mean,
     seen: Vec<serde_json::Value>,
     started: Instant,
@@ -179,9 +188,9 @@ impl Film {
         if request.after.is_some_and(|s| !(0.0..=600.0).contains(&s)) || !request.start.is_finite() || !request.lead.is_finite() {
             return Err("--nexa-film: after is 0 to 600 seconds, start and lead are seconds".into());
         }
-        let paths = [Some(&request.output), Some(&request.report), request.sound.as_ref()];
+        let paths = [Some(&request.output), Some(&request.report), request.sound.as_ref(), request.depth.as_ref()];
         if paths.into_iter().flatten().any(|p| !p.is_absolute() || p.exists()) {
-            return Err("--nexa-film: output, sound and report are absolute paths of new files".into());
+            return Err("--nexa-film: output, sound, report and depth are absolute paths of new files".into());
         }
         Ok(Self {
             mean: writer::Mean::new(size),
@@ -203,6 +212,8 @@ impl Film {
             drift: None,
             pcm: Vec::new(),
             writer: None,
+            depth: None,
+            cameras: Vec::new(),
             seen: Vec::new(),
             started: Instant::now(),
             set_at: None,
@@ -220,6 +231,7 @@ impl Film {
 
     pub(super) fn open(&mut self, format: &str) -> Result<(), String> {
         self.writer = Some(writer::Writer::start(&self.request.output, self.size, self.request.fps, format)?);
+        self.depth = self.request.depth.as_ref().map(|path| writer::Writer::depth(path, self.size, self.request.fps)).transpose()?;
         Ok(())
     }
 
@@ -260,7 +272,7 @@ impl Film {
 
     /// After a pass was laid out and its world drawn.
     pub fn after(&mut self, game: &Game, playing: bool) -> Taken {
-        let nothing = Taken { picture: false, last: false };
+        let nothing = Taken { picture: false, depth: false, last: false };
         if !playing {
             if self.started.elapsed() > START_WAIT {
                 self.failed = Some(format!("Play did not run within {} seconds", START_WAIT.as_secs()));
@@ -346,14 +358,20 @@ impl Film {
             }
         }
         let picture = self.exposed(self.tick);
+        let mut depth = false;
         if picture {
             self.again = true;
             if self.waits(game, left) || !game.film_drawn {
-                return Taken { picture: false, last: false };
+                return Taken { picture: false, depth: false, last: false };
+            }
+            // (the middle of the open shutter, where a moving edge's mean lies)
+            depth = self.depth.is_some() && self.layer == 0 && self.tick % self.step == self.request.samples / 2;
+            if depth {
+                self.cameras.push(view::camera(&game.cam, 1e6));
             }
             self.layer += 1;
             if self.layer < self.request.smooth {
-                return Taken { picture: true, last: false };
+                return Taken { picture: true, depth, last: false };
             }
             self.layer = 0;
             self.again = false;
@@ -368,7 +386,7 @@ impl Film {
             self.errors = said(&game.log, Level::Error);
             self.warnings = said(&game.log, Level::Warn);
         }
-        Taken { picture, last }
+        Taken { picture, depth, last }
     }
 
     /// How far the place's own film second is from ours, when it tells it.
@@ -412,6 +430,11 @@ impl Film {
         Ok(())
     }
 
+    /// The distances of the picture just drawn (`depth_shot::read`).
+    pub(super) fn write_depth(&mut self, codes: &[u8]) -> Result<(), String> {
+        self.depth.as_mut().ok_or("film: no depth asked for")?.frame(codes, self.size[0] as usize * 2)
+    }
+
     /// Why the shot cannot be filmed, once that is certain.
     pub(super) fn failure(&self) -> Option<String> {
         self.failed.clone()
@@ -420,13 +443,16 @@ impl Film {
     pub(super) fn finish(mut self) -> Result<(), String> {
         let writer = self.writer.take().ok_or("film: no encoder")?;
         writer.finish(self.request.frames)?;
+        if let Some(depth) = self.depth.take() {
+            depth.finish(self.request.frames)?;
+        }
         let sound = self.request.sound.as_ref().filter(|_| !self.pcm.is_empty());
         if let Some(path) = sound {
             writer::wav(path, &self.pcm)?;
         }
         let now = Instant::now();
         let between = |a: Option<Instant>, b: Option<Instant>| a.zip(b).map_or(0.0, |(a, b)| (b - a).as_secs_f64());
-        let report = serde_json::json!({
+        let mut report = serde_json::json!({
             "fps": self.request.fps,
             "count": self.request.frames,
             "size": self.size,
@@ -444,6 +470,9 @@ impl Film {
             },
             "frames": self.seen,
         });
+        if self.request.depth.is_some() {
+            report["depth"] = serde_json::json!({ "near": mech::NEAR, "far": depth_shot::FAR, "cameras": self.cameras });
+        }
         writer::new_file(&self.request.report, report.to_string().as_bytes())
     }
 }

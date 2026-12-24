@@ -35,7 +35,9 @@ pub(super) fn wav(path: &Path, pcm: &[u8]) -> Result<(), String> {
 
 pub(super) struct Writer {
     path: PathBuf,
-    size: [u32; 2],
+    /// Bytes of a row, and rows.
+    row: usize,
+    rows: usize,
     child: Child,
     written: u32,
     keep: bool,
@@ -44,26 +46,42 @@ pub(super) struct Writer {
 impl Writer {
     /// The colours are converted and marked as BT.709, which is what players
     /// take a picture of this size for.
-    pub(super) fn start(path: &Path, [w, h]: [u32; 2], fps: u32, format: &str) -> Result<Self, String> {
+    pub(super) fn start(path: &Path, size: [u32; 2], fps: u32, format: &str) -> Result<Self, String> {
+        let gop = fps.to_string();
+        let picture = [
+            "-vf", "scale=out_color_matrix=bt709:out_range=tv:flags=accurate_rnd+full_chroma_int,format=yuv420p",
+            "-c:v", "libx264", "-threads", "2", "-preset", "veryfast", "-crf", "14", "-bf", "0", "-g", &gop,
+            "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv",
+            "-movflags", "+frag_keyframe+empty_moov+default_base_moof", "-f", "mp4",
+        ];
+        Self::encode(path, size, fps, (format, 4), &picture)
+    }
+
+    /// Distances of 16 bits (`depth_shot::code`), kept without loss.
+    pub(super) fn depth(path: &Path, size: [u32; 2], fps: u32) -> Result<Self, String> {
+        Self::encode(path, size, fps, ("gray16le", 2), &["-c:v", "ffv1", "-level", "3", "-slices", "4", "-f", "matroska"])
+    }
+
+    /// Pictures of a pixel `format` with so many bytes each, encoded by ffmpeg.
+    fn encode(path: &Path, [w, h]: [u32; 2], fps: u32, (format, bytes): (&str, usize), codec: &[&str]) -> Result<Self, String> {
         let file = File::create_new(path).map_err(|e| format!("creating {}: {e}", path.display()))?;
         let child = Command::new("ffmpeg")
             .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-f", "rawvideo", "-pixel_format", format])
             .args(["-video_size", &format!("{w}x{h}"), "-framerate", &fps.to_string(), "-i", "pipe:0"])
-            .args(["-an", "-vf", "scale=out_color_matrix=bt709:out_range=tv:flags=accurate_rnd+full_chroma_int,format=yuv420p"])
-            .args(["-c:v", "libx264", "-threads", "2", "-preset", "veryfast", "-crf", "14", "-bf", "0", "-g", &fps.to_string()])
-            .args(["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv"])
-            .args(["-movflags", "+frag_keyframe+empty_moov+default_base_moof", "-f", "mp4", "pipe:1"])
+            .arg("-an")
+            .args(codec)
+            .arg("pipe:1")
             .stdin(Stdio::piped())
             .stdout(file)
             .spawn()
             .map_err(|e| format!("starting ffmpeg: {e}"))?;
-        Ok(Self { path: path.into(), size: [w, h], child, written: 0, keep: false })
+        Ok(Self { path: path.into(), row: w as usize * bytes, rows: h as usize, child, written: 0, keep: false })
     }
 
     /// One picture, its rows `stride` bytes apart.
     pub(super) fn frame(&mut self, bytes: &[u8], stride: usize) -> Result<(), String> {
-        let row = self.size[0] as usize * 4;
-        if stride < row || stride.checked_mul(self.size[1] as usize) != Some(bytes.len()) {
+        let row = self.row;
+        if stride < row || stride.checked_mul(self.rows) != Some(bytes.len()) {
             return Err("unexpected film frame or GPU readback size".into());
         }
         let pipe = self.child.stdin.as_mut().ok_or("ffmpeg input closed")?;

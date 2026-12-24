@@ -10163,6 +10163,11 @@ impl Renderer {
         }
     }
 
+    /// The depth buffer of the picture drawn last, its size and samples.
+    pub(crate) fn drawn_depth(&self) -> Option<(&wgpu::TextureView, [u32; 2], u32)> {
+        self.target.as_ref().map(|t| (&t.depth, t.size, t.samples))
+    }
+
     /// 3D viewport adornments (collaborator camera gizmos, adorn.rs) drawn
     /// onto the finished image, depth-tested against the scene's depth buffer.
     pub fn draw_adorn(&mut self, rs: &egui_wgpu::RenderState, list: &[crate::adorn::AdornDraw]) {

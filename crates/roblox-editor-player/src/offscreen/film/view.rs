@@ -32,23 +32,25 @@ struct Part {
 pub(super) fn entry(game: &Game, size: [u32; 2], watched: [&BTreeMap<String, String>; 2], t: f64) -> Value {
     let cam = &game.cam;
     let picture = Rect::from_min_size(Pos2::ZERO, egui::vec2(size[0] as f32, size[1] as f32));
-    let (right, up, back) = (cam.right(), cam.up(), -cam.forward());
     let [actors, things] = watched.map(|names| -> serde_json::Map<String, Value> {
         names
             .iter()
             .filter_map(|(name, path)| Some((name.clone(), actor(game, picture, find(&game.doc, path)?)?)))
             .collect()
     });
-    let cframe = [cam.pos.x, cam.pos.y, cam.pos.z, right.x, up.x, back.x, right.y, up.y, back.y, right.z, up.z, back.z];
     json!({
         "t": round(t, 1e4),
-        "camera": {
-            "cframe": cframe.map(|v| round(f64::from(v), 1e4)),
-            "fov": round(f64::from(cam.fov_deg), 1e3),
-        },
+        "camera": camera(cam, 1e4),
         "actors": actors,
         "things": things,
     })
+}
+
+/// Where the camera stands, its axes and its field of view, to 1 in `fine`.
+pub(super) fn camera(cam: &Camera, fine: f64) -> Value {
+    let (right, up, back) = (cam.right(), cam.up(), -cam.forward());
+    let cframe = [cam.pos.x, cam.pos.y, cam.pos.z, right.x, up.x, back.x, right.y, up.y, back.y, right.z, up.z, back.z];
+    json!({ "cframe": cframe.map(|v| round(f64::from(v), fine)), "fov": round(f64::from(cam.fov_deg), 1e3) })
 }
 
 fn round(v: f64, by: f64) -> f64 {
