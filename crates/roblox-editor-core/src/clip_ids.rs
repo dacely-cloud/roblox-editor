@@ -2,16 +2,19 @@
 //! changes. A game registers the same clip again for each body it spawns, or
 //! the copy that each body brings, and the ID is a hash of all the clip holds.
 
+use std::collections::VecDeque;
 use std::sync::{Arc, OnceLock};
 
 use rbx_dom_weak::types::Ref;
 use rbx_dom_weak::WeakDom;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 struct Kept {
     /// Empty until the clip or a copy of it that is still equal was registered.
     id: Arc<OnceLock<Box<str>>>,
     parts: Vec<Ref>,
+    /// The clip as it is now, made ahead for whoever registers it.
+    copy: Option<Ref>,
 }
 
 #[derive(Default)]
@@ -21,6 +24,12 @@ pub struct ClipIds {
     parts: FxHashMap<Ref, Ref>,
     /// How many clips there may be before the destroyed ones are looked for.
     room: usize,
+    /// Clips that nobody registered yet, in a game that registers clips.
+    ahead: Option<VecDeque<Ref>>,
+    /// The IDs that a copy was made ahead for.
+    made: FxHashSet<Box<str>>,
+    /// Copies of clips that changed since.
+    stale: Vec<Ref>,
 }
 
 impl ClipIds {
@@ -37,6 +46,47 @@ impl ClipIds {
             // (one that is there already is the same)
             let _ = kept.id.set(id.into());
         }
+    }
+
+    /// The first clip was registered: more will be. `clips` are those that
+    /// the game holds.
+    pub fn expect(&mut self, clips: impl FnOnce() -> VecDeque<Ref>) {
+        self.ahead.get_or_insert_with(clips);
+    }
+
+    /// Whether there is work for `next` or `take_stale`.
+    pub fn busy(&self) -> bool {
+        !self.stale.is_empty() || self.ahead.as_ref().is_some_and(|clips| !clips.is_empty())
+    }
+
+    /// The next clip to look at before it is registered.
+    pub fn next(&mut self) -> Option<Ref> {
+        self.ahead.as_mut()?.pop_front()
+    }
+
+    /// Whether a clip with this ID has no copy yet. The answer is yes once.
+    pub fn wants_copy(&mut self, clip: Ref) -> bool {
+        let Some(id) = self.get(clip).map(Box::from) else { return false };
+        self.made.insert(id)
+    }
+
+    /// Keeps a copy of `clip` for as long as the clip stays as it is.
+    pub fn keep_copy(&mut self, clip: Ref, copy: Ref) {
+        match self.clips.get_mut(&clip) {
+            Some(kept) => kept.copy = Some(copy),
+            None => self.stale.push(copy),
+        }
+    }
+
+    /// The copy of `clip`, which belongs to the caller now.
+    pub fn take_copy(&mut self, clip: Ref) -> Option<Ref> {
+        self.wants_copy(clip); // (none is made later for a clip that is registered now)
+        self.clips.get_mut(&clip)?.copy.take()
+    }
+
+    /// The copies that nobody can take any more.
+    pub fn take_stale(&mut self) -> Vec<Ref> {
+        std::mem::take(&mut self.stale)
     }
 
     /// `copy` was cloned from `clip` just now, so both have one ID.
@@ -70,7 +120,7 @@ impl ClipIds {
             self.changed(*part);
         }
         self.parts.extend(parts.iter().map(|part| (*part, clip)));
-        self.clips.insert(clip, Kept { id, parts });
+        self.clips.insert(clip, Kept { id, parts, copy: None });
     }
 
     /// `r` changed, or came to or left its parent.
@@ -83,6 +133,7 @@ impl ClipIds {
         for part in kept.parts {
             self.parts.remove(&part);
         }
+        self.stale.extend(kept.copy);
     }
 }
 
