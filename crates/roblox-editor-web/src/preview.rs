@@ -593,6 +593,28 @@ impl Player {
         self.game.phys.ingest(raw);
     }
 
+    /// Whether input that waits can go with the scripts' next frame (`read`).
+    fn reads_ahead(&self) -> bool {
+        self.playback.is_some()
+            && !self.awaiting_draw
+            && matches!(self.opening, Opening::Done)
+            && self.loaded == Some(DocKind::Place)
+            && self.pilot.idle()
+            && !self.profiler.is_open()
+            && self.context.memory(|memory| memory.focused().is_none())
+            && self.game.reads_ahead()
+    }
+
+    /// A pass over the input alone. The next `controls` takes what it finds.
+    fn read(&mut self, ui: &mut egui::Ui) {
+        let _scope = roblox_editor_core::bench::scope("read_input");
+        if let Some(playback) = self.playback.as_mut() {
+            playback.sample_keys(&self.game, &self.context);
+        }
+        self.game.game_keys(&self.context, true);
+        egui::CentralPanel::default().frame(egui::Frame::new()).show(ui, |ui| self.game.read_player_viewport(ui));
+    }
+
     /// Advances the game by one frame and lays out its viewport.
     fn frame(&mut self, ui: &mut egui::Ui) {
         let Some(kind) = self.loaded else {

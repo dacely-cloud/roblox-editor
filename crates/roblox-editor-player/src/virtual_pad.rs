@@ -69,7 +69,7 @@ impl VirtualPad {
     /// ended: names and gameProcessedEvent) and returns the gamepad input
     /// they make. Unmapped keys go too, while it's on; with a TextBox
     /// focused (`typing`) nothing is taken, and what was held lets go.
-    pub fn take(&mut self, keys: &mut HashSet<String>, began: &mut Vec<(String, bool)>, ended: &mut Vec<(String, bool)>, typing: bool) -> Vec<Input> {
+    pub fn take(&mut self, keys: &mut HashSet<String>, began: &mut Vec<(String, bool)>, ended: &mut Vec<(String, bool)>, again: &mut Vec<(String, bool, bool)>, typing: bool) -> Vec<Input> {
         if !self.on {
             return Vec::new();
         }
@@ -87,6 +87,7 @@ impl VirtualPad {
         keys.retain(|k| k == "Escape");
         began.retain(|(k, _)| k == "Escape");
         ended.retain(|(k, _)| k == "Escape");
+        again.retain(|(k, ..)| k == "Escape");
         out
     }
 
@@ -176,7 +177,7 @@ mod tests {
         let mut keys: HashSet<String> = held.iter().map(|s| s.to_string()).collect();
         let mut b: Vec<(String, bool)> = began.iter().map(|s| (s.to_string(), false)).collect();
         let mut e: Vec<(String, bool)> = ended.iter().map(|s| (s.to_string(), false)).collect();
-        let out = p.take(&mut keys, &mut b, &mut e, false);
+        let out = p.take(&mut keys, &mut b, &mut e, &mut Vec::new(), false);
         (out.into_iter().map(|i| (i.key.to_string(), i.state.to_string(), i.position)).collect(), keys.len() + b.len() + e.len())
     }
 
@@ -250,7 +251,7 @@ mod tests {
         let mut keys: HashSet<String> = ["W".to_string()].into();
         let mut b = vec![("W".to_string(), true)];
         let mut e = Vec::new();
-        assert!(p.take(&mut keys, &mut b, &mut e, true).is_empty());
+        assert!(p.take(&mut keys, &mut b, &mut e, &mut Vec::new(), true).is_empty());
         assert_eq!((keys.len(), b.len()), (1, 1));
     }
 
@@ -259,7 +260,7 @@ mod tests {
         let mut p = on();
         frame(&mut p, &["W", "Nine"], &["W", "Nine"], &[]);
         let mut keys: HashSet<String> = ["W".to_string(), "Nine".to_string()].into();
-        let out = p.take(&mut keys, &mut Vec::new(), &mut Vec::new(), true);
+        let out = p.take(&mut keys, &mut Vec::new(), &mut Vec::new(), &mut Vec::new(), true);
         let ev: Vec<_> = out.iter().map(|i| (i.key, i.state)).collect();
         assert_eq!(ev, [("ButtonA", "End"), ("Thumbstick1", "End")]);
         assert_eq!(keys.len(), 2);
