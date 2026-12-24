@@ -750,9 +750,10 @@ function parallelBridge(crew, alive = true, post = assert.fail, reads = () => tr
   class Worker {
     sent = [];
     constructor() { workers.push(this); }
-    postMessage(message) {
+    postMessage(message, given) {
       if (alive) beat(message);
       this.sent.push(message);
+      if (message.type === 'load') this.given = given;
     }
     terminate() { this.ended = true; }
   }
@@ -797,14 +798,18 @@ test('without a crew the same place runs in the one simulation worker', async ()
   }
 });
 
-test("the scripts' worker reads a place while the player reads it, and ends if the player cannot", async () => {
-  let sent;
-  const began = workers => { sent = workers[0].sent.map(({type}) => type); };
-  const {bridge, workers} = parallelBridge(null, true, assert.fail, workers => { began(workers); return false; });
-  const load = bridge.load(place());
+test("the scripts' worker comes up while the player reads the place, gets the same bytes, and ends if the player cannot read them", async () => {
+  let during;
+  const {bridge, workers} = parallelBridge(null, true, assert.fail, workers => {
+    during = workers.map(({sent}) => sent.length);
+    return false;
+  });
+  const file = place();
+  const load = bridge.load(file);
   await settled();
-  assert.deepEqual(sent, ['pulse', 'load']);
-  assert.equal(workers[0].sent[1].bytes.byteLength, 1);
+  assert.deepEqual(during, [0], 'the worker starts first, and nothing is copied for it');
+  assert.deepEqual(workers[0].sent.map(({type}) => type), ['pulse', 'load']);
+  assert.deepEqual([...workers[0].given], [file.bytes], 'the bytes are handed over');
   workers[0].onmessage({data: {type: 'loaded'}});
   await load;
   const broken = parallelBridge(null, true, assert.fail, () => { throw 'This place cannot be read.'; });
