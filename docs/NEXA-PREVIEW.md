@@ -628,17 +628,18 @@ as Automatic. A page that takes pictures must choose a level first.
   lowers the picture.
 - Only lateness of three seconds or more counts, and nothing in the first four seconds after
   loading: a file that arrives or another tab costs a few frames, not the picture.
-- It goes down in one step to the highest level that should fit, then up level by level.
-  A level up must fit the slowest drawing of the last 45 seconds; after every climb that did
-  not last, that time doubles, up to three minutes. So one heavy minute is soon forgotten and
-  a game with a fight every other minute finds one level and stays there.
-- Any use of the menu's slider is a choice, also of the level that is already shown. Games
+- It goes down in one step to the highest level that should fit. After 15 quick seconds it
+  goes up in the same way, to the highest level that leaves room. If that climb does not last
+  three minutes, the next one waits for three quick minutes. So one heavy minute is soon
+  forgotten, and a game with a fight every other minute finds one level and stays there.
+- A level that somebody chose is never changed by us. Any use of the menu's slider is such a
+  choice, also of the level that is already shown. Games
   cannot set the level: Roblox lets only its own scripts write `SavedQualityLevel`.
 - A script that takes the camera from the player holds the level for up to a minute, so the
   look does not change inside a cutscene.
 - Levels 20 and 17 change the ambient occlusion and the samples, and with them every
-  target. The way down crosses each in one step. The way up needs two calm minutes and a
-  drawing time that leaves room for what the level cost before; one left twice stays off.
+  target. The way up needs a drawing time that leaves room for what the level cost before;
+  one whose climb failed twice stays off until the next heavy moment that no climb caused.
 - Every change leaves one mark in a Performance recording, such as
   `quality 21 to 19: drawing takes 34 of 36 ms`.
 

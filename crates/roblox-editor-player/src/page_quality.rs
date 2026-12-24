@@ -108,6 +108,21 @@ mod tests {
         }
     }
 
+    /// A hidden tab or a machine that slept: the picture that was under way is
+    /// reported minutes later, and that says nothing about the device.
+    #[test]
+    fn a_hidden_tab_lowers_nothing() {
+        let mut game = Game::new(None);
+        game.follow_page_quality(false);
+        play(&mut game, 1000, 16.7, 6.0);
+        for away in [700.0, 5_000.0, 600_000.0].repeat(20) {
+            play(&mut game, 1, away, away - 1.0);
+            game.page_quality().unwrap().drawing = Default::default();
+            play(&mut game, 120, 16.7, 6.0);
+            assert_eq!(game.preview_quality.unwrap().level(), 21);
+        }
+    }
+
     /// One picture that waited seconds for a shader costs no level.
     #[test]
     fn a_single_late_picture_lowers_nothing() {
