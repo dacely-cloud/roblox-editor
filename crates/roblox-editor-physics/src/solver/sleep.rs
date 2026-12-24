@@ -155,6 +155,9 @@ pub struct Sleep {
     /// A Humanoid stands on it (its floor reaction, Studio, this frame):
     /// pre_contact wakes it with depth 0 (CHAR-NOTES "Filled from recordings", T18).
     pub floor_wake: bool,
+    /// The Humanoid holding its slot-3 request applies nothing to it (PlatformStanding,
+    /// Physics, …): it may sleep all the same (`StudioSolver::humanoid_idle`).
+    pub idle_humanoid: bool,
     /// The body pose when it entered state 5.
     pub sleep_pos: Vec3,
     pub sleep_rot: Quat,
@@ -179,6 +182,7 @@ impl Default for Sleep {
             written: false,
             resleep: false,
             floor_wake: false,
+            idle_humanoid: false,
             sleep_pos: Vec3::ZERO,
             sleep_rot: Quat::IDENTITY,
         }
@@ -691,8 +695,9 @@ impl SleepStage {
                 continue;
             }
             // Stand-in (no SLEEP.md rule for it): a body a Humanoid / mover holds a slot-3
-            // level request on (STEP §3.7) is not put to sleep here.
-            if b.persist[pidx(b, s as usize)].requests[3] != 0 {
+            // level request on (STEP §3.7) is not put to sleep here, unless that Humanoid
+            // applies nothing to it (a ragdoll at rest).
+            if b.persist[pidx(b, s as usize)].requests[3] != 0 && !sl.idle_humanoid {
                 continue;
             }
             match neighbour_test(b, w, &self.edges, s) {
