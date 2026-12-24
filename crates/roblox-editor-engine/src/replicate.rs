@@ -783,6 +783,15 @@ impl RepMap {
         self.s2c_lag_s
     }
 
+    /// When something the server sends now reaches the client, on the clock of `now`.
+    pub fn arrival(&self) -> f64 {
+        self.sim_time + self.s2c_lag_s
+    }
+
+    pub fn now(&self) -> f64 {
+        self.sim_time
+    }
+
     pub fn c2s_lag(&self) -> f64 {
         self.c2s_lag_s
     }
