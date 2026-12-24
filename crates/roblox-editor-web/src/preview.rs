@@ -302,6 +302,8 @@ struct Player {
     loaded: Option<DocKind>,
     /// The world interfaces and effects of the loaded place.
     kinds: Kinds,
+    /// With what its scripts may make: from the first shown picture on.
+    likely: Kinds,
     /// `ahead::skipped` after the last frame.
     left_out: u32,
     /// Until the world was drawn with nothing left out: what the last try still lacked. The
@@ -386,6 +388,7 @@ impl Player {
             context: context.clone(),
             loaded: None,
             kinds: Default::default(),
+            likely: Default::default(),
             left_out: 0,
             unseen: Some(Default::default()),
             faulted: false,
@@ -411,6 +414,7 @@ impl Player {
         }
         self.loaded = Some(document.install(&mut self.game));
         self.kinds = Kinds::of(&self.game.doc);
+        self.likely = self.kinds.and_named(&self.game.doc);
         self.unseen = Some(Default::default());
         self.context.request_repaint();
         Ok(preview::runs_parallel_actors(&self.game.doc.dom))
@@ -676,7 +680,8 @@ impl Player {
 
     /// Advances the game by one frame and lays out its viewport.
     fn frame(&mut self, ui: &mut egui::Ui) {
-        self.game.prepare_viewport(self.kinds, matches!(self.opening, Opening::Done));
+        let shown = matches!(self.opening, Opening::Done);
+        self.game.prepare_viewport(if shown { self.likely } else { self.kinds }, shown);
         self.game.viewport_waits |= self.unseen.is_some_and(|lacked| !lacked.ready());
         let Some(kind) = self.loaded else {
             return;
