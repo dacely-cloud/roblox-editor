@@ -5,7 +5,7 @@
 // when a part of the wall is missing in the last picture, so loading waited for
 // the parts to rest. Only the wall above the near parts counts.
 // PLAYER.bin is what package-nexa-offline.mjs writes. CHROME names the browser.
-// Drawing is SwiftShader's WebGL2, or its WebGPU with BACKEND=webgpu. WORKERS=2
+// Drawing is SwiftShader's WebGL2, or its WebGPU with BACKEND=webgpu (../browser.mjs). WORKERS=2
 // keeps the simulation in its own worker, as hardware graphics do; without it
 // software WebGL2 shares one. PAGE=1 draws in the page, as Safari always does.
 // FAULT provokes one fault after Play, once, and the check fails unless the
@@ -30,6 +30,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {setTimeout as pause} from 'node:timers/promises';
 import {gunzipSync} from 'node:zlib';
+import {graphicsEnvironment, graphicsFlags} from '../browser.mjs';
 import {keepFrames, readFrame} from '../nexa-preview/webgpu-canvas.mjs';
 
 const [file, place, output, times = '20,60'] = process.argv.slice(2);
@@ -199,11 +200,9 @@ const server = createServer((request, response) => {
 await once(server, 'listening');
 const profile = await mkdtemp(join(tmpdir(), 'loading-'));
 const browser = spawn(process.env.CHROME ?? 'google-chrome', ['--headless', '--no-sandbox', '--window-size=1280,720',
-  '--disable-background-networking', '--enable-unsafe-swiftshader',
-  ...(webgpu ? ['--enable-unsafe-webgpu', '--use-webgpu-adapter=swiftshader', '--enable-features=Vulkan', '--use-vulkan=swiftshader'] : ['--disable-features=WebGPU', '--disable-webgpu']),
-  '--use-angle=swiftshader',
+  '--disable-background-networking', ...graphicsFlags(webgpu),
   '--autoplay-policy=no-user-gesture-required', '--remote-debugging-pipe', '--user-data-dir=' + profile, 'about:blank'],
-{stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe']});
+{env: graphicsEnvironment(), stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe']});
 try {
   const pending = new Map();
   // Where the player may draw: the frame's page and its workers. A WebGPU canvas

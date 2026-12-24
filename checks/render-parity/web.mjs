@@ -1,7 +1,8 @@
 // Plays a place in the browser build, times its frames and saves a picture.
 //   node checks/render-parity/web.mjs PREVIEW_DIR PLACE.rbxl webgpu|webgl2 OUT.png [QUALITY] [SECONDS]
 // call_ms is the draw call on the CPU, drawn_ms until the GPU has finished it.
-// CHROME names the browser; SOFTWARE=1 draws with SwiftShader. A place
+// CHROME names the browser. It draws with SwiftShader, and on the real graphics
+// card only with PREVIEW_GPU=hardware (../browser.mjs). A place
 // needs its own camera script. HOLD=2000 draws nothing for that many ms after
 // Play while the simulation goes on, as a busy machine does. Fonts the player
 // asks for are answered from assets/fonts, as its host does; FONTS=off does not.
@@ -15,6 +16,7 @@ import {createServer} from 'node:http';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {setTimeout as pause} from 'node:timers/promises';
+import {graphicsEnvironment, graphicsFlags} from '../browser.mjs';
 import {keepFrames, readFrame} from '../nexa-preview/webgpu-canvas.mjs';
 
 const [dir, place, backend, output, quality = '13', seconds = '6'] = process.argv.slice(2);
@@ -118,13 +120,11 @@ try {
     </script><iframe width="${width}" height="${height}" style="border:0" referrerpolicy="origin"
       sandbox="allow-same-origin allow-scripts allow-pointer-lock" src="${origin}/preview/index.html${backend === 'webgpu' ? '?webgpu=1' : ''}"></iframe>`);
   });
-  const software = process.env.SOFTWARE === '1';
   browser = spawn(process.env.CHROME ?? 'google-chrome', [
     '--headless', '--disable-background-networking', `--window-size=${width},${height}`,
-    ...(backend === 'webgl2' ? ['--disable-webgpu'] : ['--enable-unsafe-webgpu', '--enable-features=Vulkan']),
-    ...(software ? ['--enable-unsafe-swiftshader', '--use-angle=swiftshader'] : ['--use-gl=angle', '--use-angle=vulkan']),
+    ...graphicsFlags(backend === 'webgpu'),
     '--remote-debugging-pipe', '--user-data-dir=' + profile, 'about:blank',
-  ], {stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe']});
+  ], {env: graphicsEnvironment(), stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe']});
 
   const pending = new Map();
   const workers = [];
