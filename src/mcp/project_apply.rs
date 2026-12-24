@@ -329,6 +329,10 @@ mod tests {
         let (tree, _) = read(&project_file(&dir).unwrap()).unwrap();
         let p = plan(&doc, &tree, false);
         apply(&mut doc, p).unwrap();
+        // Read again it makes the same joints, and they are there already.
+        let (tree, _) = read(&project_file(&dir).unwrap()).unwrap();
+        let again = plan(&doc, &tree, false);
+        assert!(again.steps.is_empty(), "{}", report(&doc, &again));
         let saved = Document::from_place_bytes(&doc.encode_all(false).unwrap(), "t".into()).unwrap();
         assert_eq!(saved.dom.descendants().filter(|i| i.class == "Snap").count(), 1);
         let uploaded = Document::decode_model(&crate::plugin_store::cli::to_binary(old.as_bytes()).unwrap()).unwrap();
