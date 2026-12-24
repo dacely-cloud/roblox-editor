@@ -608,8 +608,8 @@ Release the document URL, close the port and remove the frame on disposal.
 
 ### Preview graphics
 
-The Nexa browser player, native player and rendered VM worker request graphics
-level 21. On a supported GPU this selects 4× MSAA, full shadow tiles, ambient
+The Nexa native player and rendered VM worker request graphics level 21. The
+browser player starts there too and then follows its device (below). On a supported GPU this selects 4× MSAA, full shadow tiles, ambient
 occlusion, the largest particle budget and the highest post-processing tier.
 Effects such as bloom, clouds and depth of field still depend on the place.
 The ordinary editor keeps its own preferences.
@@ -620,6 +620,28 @@ adapters and recovery from target allocation failure use a single-sample
 edge filter before drawing the HUD. WebGL2 lacks the compute and multisampled
 texture support for some of the WebGPU passes. The browser check reads the
 canvas after drawing and verifies the quality and anti-aliasing values.
+
+### The website's quality follows the device
+
+Until the page (`{type: "quality", level}`) or the player (the menu's Graphics Quality)
+chooses a level, the browser player uses the editor's automatic quality
+(`Automatic::for_page` in `crates/roblox-editor-render/src/quality.rs`, wired in
+`crates/roblox-editor-player/src/page_quality.rs`). Scripts then read `SavedQualityLevel`
+as Automatic. A page that takes pictures must choose a level first.
+
+- It starts at 21, a phone or tablet at 3 (iOS closes a tab that needs more memory).
+- It goes down only when frames are late and the drawing itself fills most of them. The
+  drawing time comes from the browser: `onSubmittedWorkDone` on WebGPU, a fence asked every
+  4 ms on WebGL2 (`preview/drawing.rs`). An answer that had to wait for a script counts
+  from before that script (`drawing_time.rs`), so a slow script or physics step alone never
+  lowers the picture.
+- Levels 20 and 17 change the ambient occlusion and the samples, and with them every
+  target. The way down crosses each in one step. The way up needs two calm minutes and a
+  drawing time that leaves room for what the level cost before; one left twice stays off.
+- Every change leaves one mark in a Performance recording, such as
+  `quality 21 to 19: drawing takes 34 of 36 ms`.
+
+The numbers (calm time, 4 ms, the factor of two) are estimates, not measured in Roblox.
 
 ### Shaders compile beside the loading screen
 

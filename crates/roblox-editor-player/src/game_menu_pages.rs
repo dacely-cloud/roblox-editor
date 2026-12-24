@@ -192,6 +192,7 @@ impl Game {
             let selected = self.menu_slider(ui, p, slider, kind, level, interactive).unwrap_or(level);
             if selected != level {
                 self.preview_quality = Some(QualityProfile::at(selected as u8));
+                self.page_quality = None;
                 ctx.request_repaint();
             }
             p.text(

@@ -203,6 +203,8 @@ pub struct Game {
     pub(crate) automatic_quality: roblox_editor_render::quality::Automatic,
     /// Manual graphics selection belongs to the preview window, across Play/Stop.
     pub(crate) preview_quality: Option<roblox_editor_render::quality::Profile>,
+    /// The website player's automatic quality, until the page or the player chooses a level.
+    pub(crate) page_quality: Option<crate::page_quality::PageQuality>,
     pub(crate) quality_frame_at: Option<(roblox_editor_core::time::Instant, bool)>,
     pub(crate) quality_cpu_ms: f32,
     /// The document's Highlights, kept from its change journal (viewport.rs).
@@ -607,6 +609,7 @@ impl Game {
             renderer,
             automatic_quality,
             preview_quality: None,
+            page_quality: None,
             quality_frame_at: None,
             quality_cpu_ms: 0.0,
             highlight_index: None,
