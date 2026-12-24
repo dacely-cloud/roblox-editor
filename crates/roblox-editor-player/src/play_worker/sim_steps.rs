@@ -68,6 +68,30 @@ struct Row {
     sections: Vec<(&'static str, f64, u64)>,
 }
 
+/// `SIM_KEYS`: the keys held from a step on, as "130:W 400:W,D 430:W 900:".
+fn held_keys(plan: &str) -> Vec<(usize, Vec<egui::Key>)> {
+    let key = |name: &str| egui::Key::from_name(name).unwrap_or_else(|| panic!("SIM_KEYS: no key {name}"));
+    let parse = |part: &str| {
+        let (step, keys) = part.split_once(':').expect("SIM_KEYS: step:key,key");
+        (step.parse().unwrap(), keys.split(',').filter(|k| !k.is_empty()).map(key).collect())
+    };
+    plan.split_whitespace().map(parse).collect()
+}
+
+/// Presses and releases what changes between two sets of held keys.
+fn hold_keys(game: &mut Game, before: &[egui::Key], now: &[egui::Key]) {
+    let event = |key: egui::Key, pressed| egui::Event::Key {
+        key,
+        physical_key: Some(key),
+        pressed,
+        repeat: false,
+        modifiers: Default::default(),
+    };
+    let released = before.iter().filter(|k| !now.contains(k)).map(|k| event(*k, false));
+    let pressed = now.iter().filter(|k| !before.contains(k)).map(|k| event(*k, true));
+    game.phys.ingest_events(&released.chain(pressed).collect::<Vec<_>>());
+}
+
 fn at(sorted: &[f64], share: f64) -> f64 {
     sorted.get(((sorted.len() as f64 * share) as usize).min(sorted.len().saturating_sub(1))).copied().unwrap_or(0.0)
 }
@@ -104,9 +128,15 @@ fn measure(
     crate::preview::start(&mut sim.game, DocKind::Place);
     sim.game.play.as_mut().unwrap().map.dedicated_simulation = true;
     drop(sim.capture());
+    let keys = setting("SIM_KEYS").map(|plan| held_keys(&plan)).unwrap_or_default();
+    let mut held: &[egui::Key] = &[];
     let mut rows: Vec<Row> = Vec::with_capacity(steps * 3);
     for step in 0..steps {
         sim_clock::advance();
+        if let Some((_, now)) = keys.iter().find(|(from, _)| *from == step) {
+            hold_keys(&mut sim.game, held, now);
+            held = now;
+        }
         if step == skip.min(120) {
             for (side, code) in [(Side::Server, &drive), (Side::Client, &drive_client)] {
                 if let Some(code) = code {
