@@ -11,8 +11,8 @@
 //!   only where the adornee is the nearest surface, the outline also along
 //!   the edge of what hides it.
 //! The silhouette is the adornee's drawn geometry (skinned meshes deformed,
-//! layered clothing on), rendered into a mask with and without the scene's
-//! depth.
+//! layered clothing on), rendered into a mask, for Occluded tested against the
+//! scene's depth.
 
 use bytemuck::{Pod, Zeroable};
 use egui_wgpu::wgpu;
@@ -69,28 +69,83 @@ struct Area {
 }
 
 impl Area {
-    /// Both can use one mask: neither reads or paints where the other does.
+    /// Neither reads or paints where the other does.
     fn apart(&self, other: &Area) -> bool {
         let ([ax, ay, aw, ah], [bx, by, bw, bh]) = (self.rect, other.rect);
         ax + aw <= bx || bx + bw <= ax || ay + ah <= by || by + bh <= ay
     }
 }
 
-/// Sorts highlights into as few layers as their order allows. The members of
-/// a layer lie apart on the screen and share one mask, so a layer costs the
-/// passes of one highlight; those that overlap keep their order, in
-/// different layers. Those with nothing on the screen are in none.
-fn layers(areas: &[Area]) -> Vec<Vec<usize>> {
-    let mut layers: Vec<Vec<usize>> = Vec::new();
+/// Highlights that share one mask and the passes over it.
+#[derive(Debug, PartialEq)]
+struct Layer {
+    /// In the order they are drawn.
+    members: Vec<Member>,
+    /// Where the next silhouette goes, in a mask that is filled in rows: x, y, the row's height.
+    next: [u32; 3],
+}
+
+/// One highlight's place in its layer's mask.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Member {
+    draw: usize,
+    /// 0 red, 1 green.
+    channel: u32,
+    /// From its place on the screen to its place in the mask.
+    shift: [i32; 2],
+}
+
+impl Layer {
+    /// A place for `areas[draw]` in this mask of `size`, if there is one.
+    /// - AlwaysOnTop: the silhouette needs nothing from the screen, so it goes
+    ///   to any free place, one pixel from the next.
+    /// - Occluded: it is tested against the scene's depth and stays where it
+    ///   is, in a channel where nothing overlaps it.
+    /// - A wide outline reads far around it, in both channels.
+    fn place(&mut self, areas: &[Area], draw: usize, size: [u32; 2]) -> Option<Member> {
+        let area = &areas[draw];
+        if let Some(first) = self.members.first().map(|m| &areas[m.draw]) {
+            if first.on_top != area.on_top || first.outline_px != area.outline_px {
+                return None;
+            }
+        }
+        if area.on_top && area.outline_px <= 0.0 {
+            let ([x, y, w, h], [mut to_x, mut to_y, mut row]) = (area.rect, self.next);
+            if to_x + w > size[0] {
+                (to_x, to_y, row) = (0, to_y + row + 1, 0);
+            }
+            if to_x + w > size[0] || to_y + h > size[1] {
+                return None;
+            }
+            self.next = [to_x + w + 1, to_y, row.max(h)];
+            return Some(Member { draw, channel: 0, shift: [to_x as i32 - x as i32, to_y as i32 - y as i32] });
+        }
+        let channels = if area.outline_px > 0.0 { 1 } else { 2 };
+        (0..channels)
+            .find(|&c| self.members.iter().all(|m| m.channel != c || areas[m.draw].apart(area)))
+            .map(|channel| Member { draw, channel, shift: [0, 0] })
+    }
+}
+
+/// Sorts highlights into few layers: each costs the passes of one highlight.
+/// Those that overlap are drawn in their order, in one layer or in later
+/// ones. Those with nothing on the screen are in none.
+fn layers(areas: &[Area], size: [u32; 2]) -> Vec<Layer> {
+    let mut layers: Vec<Layer> = Vec::new();
     for (i, area) in areas.iter().enumerate() {
         if area.rect[2] == 0 || area.rect[3] == 0 {
             continue;
         }
-        let after = layers.iter().rposition(|l| l.iter().any(|&j| !areas[j].apart(area))).map_or(0, |l| l + 1);
-        let same = |l: &Vec<usize>| areas[l[0]].on_top == area.on_top && areas[l[0]].outline_px == area.outline_px;
-        match (after..layers.len()).find(|&l| same(&layers[l])) {
-            Some(l) => layers[l].push(i),
-            None => layers.push(vec![i]),
+        let from = layers.iter().rposition(|l| l.members.iter().any(|m| !areas[m.draw].apart(area))).unwrap_or(0);
+        let found = (from..layers.len()).find_map(|l| layers[l].place(areas, i, size).map(|member| (l, member)));
+        if let Some((l, member)) = found {
+            layers[l].members.push(member);
+        } else {
+            let mut layer = Layer { members: Vec::new(), next: [0; 3] };
+            if let Some(member) = layer.place(areas, i, size) {
+                layer.members.push(member);
+                layers.push(layer);
+            }
         }
     }
     layers
@@ -128,7 +183,8 @@ struct Params {
     view_proj: [[f32; 4]; 4],
     fill: [f32; 4],
     outline: [f32; 4],
-    /// x: 1 AlwaysOnTop, 0 Occluded; y: outline width in display pixels (0 = Highlight default).
+    /// x: the mask's channel (0 red, 1 green); y: outline width in display pixels
+    /// (0 = Highlight default); zw: from the screen to its place in the mask.
     mode: [f32; 4],
     cam_pos: [f32; 4],
     _pad: [f32; 32],
@@ -162,7 +218,7 @@ fn vs_mask(v: In) -> @builtin(position) vec4<f32> {
 
 @fragment
 fn fs_mask() -> @location(0) vec4<f32> {
-    return vec4<f32>(1.0);
+    return vec4<f32>(1.0 - p.mode.x, p.mode.x, 0.0, 0.0);
 }
 
 @vertex
@@ -176,11 +232,11 @@ fn mask_cov(q: vec2<i32>, dims: vec2<i32>, clamp_edge: bool) -> f32 {
     if (clamp_edge) {
         let cq = clamp(q, vec2<i32>(0), dims - vec2<i32>(1));
         let m = textureLoad(mask, cq, 0);
-        return select(m.g, m.r, p.mode.x > 0.5);
+        return select(m.r, m.g, p.mode.x > 0.5);
     }
     if (q.x < 0 || q.y < 0 || q.x >= dims.x || q.y >= dims.y) { return 0.0; }
     let m = textureLoad(mask, q, 0);
-    return select(m.g, m.r, p.mode.x > 0.5);
+    return select(m.r, m.g, p.mode.x > 0.5);
 }
 
 fn inside(q: vec2<i32>, dims: vec2<i32>) -> bool {
@@ -215,13 +271,15 @@ fn fs_dist_h(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
 fn fs_comp(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let dims = vec2<i32>(textureDimensions(mask));
     let q = vec2<i32>(pos.xy);
-    let me = inside(q, dims);
+    // (what the screen's edge cuts off is empty in the mask too)
+    let at = q + vec2<i32>(p.mode.zw);
+    let me = inside(at, dims);
     let af = select(0.0, p.fill.a, me);
     var ao = 0.0;
     if (p.mode.y <= 0.0) {
         // Roblox Highlight default: exact 2 px 4-neighbor silhouette edge.
-        let edge = inside(q + vec2<i32>(1, 0), dims) != me || inside(q - vec2<i32>(1, 0), dims) != me
-            || inside(q + vec2<i32>(0, 1), dims) != me || inside(q - vec2<i32>(0, 1), dims) != me;
+        let edge = inside(at + vec2<i32>(1, 0), dims) != me || inside(at - vec2<i32>(1, 0), dims) != me
+            || inside(at + vec2<i32>(0, 1), dims) != me || inside(at - vec2<i32>(0, 1), dims) != me;
         ao = select(0.0, p.outline.a, edge);
     } else if (p.outline.a > 0.0) {
         let r = clamp(p.mode.y * 0.5, 0.5, 32.0);
@@ -270,7 +328,6 @@ struct HighlightTarget {
 
 pub struct HighlightPass {
     all: wgpu::RenderPipeline,
-    all_1x: wgpu::RenderPipeline,
     visible: wgpu::RenderPipeline,
     dist_h: wgpu::RenderPipeline,
     comp: wgpu::RenderPipeline,
@@ -364,7 +421,13 @@ impl HighlightPass {
                 attributes: &wgpu::vertex_attr_array![2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Float32x4],
             }),
         ];
-        let mask_pipe = |label: &str, writes: wgpu::ColorWrites, depth_test: bool, count: u32| {
+        // (each writes its own channel and leaves the other)
+        let most = wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::One,
+            dst_factor: wgpu::BlendFactor::One,
+            operation: wgpu::BlendOperation::Max,
+        };
+        let mask_pipe = |label: &str, depth_test: bool, count: u32| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(&mask_pl),
@@ -389,19 +452,17 @@ impl HighlightPass {
                     module: &module,
                     entry_point: Some("fs_mask"),
                     compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState { format: MASK_FORMAT, blend: None, write_mask: writes })],
+                    targets: &[Some(wgpu::ColorTargetState { format: MASK_FORMAT,
+                        blend: Some(wgpu::BlendState { color: most, alpha: most }),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
                 }),
                 multiview_mask: None,
                 cache: crate::pipeline_cache::current(),
             })
         };
-        let all = mask_pipe("highlight mask", wgpu::ColorWrites::RED, false, samples);
-        let all_1x = if samples == 1 {
-            all.clone()
-        } else {
-            mask_pipe("highlight mask 1x", wgpu::ColorWrites::RED, false, 1)
-        };
-        let visible = mask_pipe("highlight visible mask", wgpu::ColorWrites::GREEN, true, samples);
+        let all = mask_pipe("highlight mask", false, 1);
+        let visible = mask_pipe("highlight visible mask", true, samples);
         let dist_h = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("highlight dist h"),
             layout: Some(&dist_h_pl),
@@ -452,7 +513,6 @@ impl HighlightPass {
         let params_bg = Self::make_params_bg(device, &params_layout, &params);
         HighlightPass {
             all,
-            all_1x,
             visible,
             dist_h,
             comp,
@@ -611,27 +671,10 @@ impl HighlightPass {
             self.inst_cursor += n_inst;
         }
         let param_base = self.param_cursor;
-        let params: Vec<Params> = list
-            .iter()
-            .take(n_draws)
-            .map(|item| {
-                let h = &item.draw;
-                Params {
-                    view_proj: view_proj.to_cols_array_2d(),
-                    fill: h.fill,
-                    outline: h.outline,
-                    mode: [if h.on_top { 1.0 } else { 0.0 }, h.outline_px.max(0.0), 0.0, 0.0],
-                    cam_pos: [cam_pos.x, cam_pos.y, cam_pos.z, 0.0],
-                    _pad: [0.0; 32],
-                }
-            })
-            .collect();
-        queue.write_buffer(&self.params, param_base as u64 * PARAMS_STRIDE, bytemuck::cast_slice(&params));
-        self.param_cursor += n_draws;
         let Some(tgt) = self.target.as_ref() else { return };
         // Project the precomputed world AABB (8 corners, O(1)) to a tight
         // screen-space scissor rect; fall back to full screen if a box crosses
-        // behind the camera or any mesh is skinned (`world_bounds` is `None`).
+        // behind the camera or a skinned mesh's pose is not known (`world_bounds` is `None`).
         let rect_of = |world_bounds: Option<(glam::Vec3, glam::Vec3)>, outline_px: f32| -> [u32; 4] {
             let full = [0, 0, size[0], size[1]];
             let Some((wlo, whi)) = world_bounds else { return full };
@@ -677,10 +720,29 @@ impl HighlightPass {
                 outline_px: item.draw.outline_px,
             })
             .collect();
+        let layers = layers(&areas, size);
+        let mut params = vec![Params::zeroed(); n_draws];
+        for member in layers.iter().flat_map(|l| &l.members) {
+            let h = &list[member.draw].draw;
+            let [dx, dy] = member.shift.map(|v| v as f32);
+            let shift = Mat4::from_translation(glam::Vec3::new(2.0 * dx / size[0] as f32, -2.0 * dy / size[1] as f32, 0.0));
+            params[member.draw] = Params {
+                view_proj: if member.shift == [0, 0] { view_proj } else { shift * view_proj }.to_cols_array_2d(),
+                fill: h.fill,
+                outline: h.outline,
+                mode: [member.channel as f32, h.outline_px.max(0.0), dx, dy],
+                cam_pos: [cam_pos.x, cam_pos.y, cam_pos.z, 0.0],
+                _pad: [0.0; 32],
+            };
+        }
+        queue.write_buffer(&self.params, param_base as u64 * PARAMS_STRIDE, bytemuck::cast_slice(&params));
+        self.param_cursor += n_draws;
         let off = |i: usize| [((param_base + i) as u64 * PARAMS_STRIDE) as u32];
-        for layer in layers(&areas) {
-            let h = &list[layer[0]].draw;
-            let draw_meshes = |pass: &mut wgpu::RenderPass| for &i in &layer {
+        for layer in &layers {
+            let h = &list[layer.members[0].draw].draw;
+            let draw_meshes = |pass: &mut wgpu::RenderPass| for &Member { draw: i, shift, .. } in &layer.members {
+                let [x, y, w, height] = areas[i].rect;
+                pass.set_scissor_rect(x.wrapping_add_signed(shift[0]), y.wrapping_add_signed(shift[1]), w, height);
                 let runs = &self.scratch_runs[list[i].runs.clone()];
                 pass.set_bind_group(0, &self.params_bg, &off(i));
                 #[cfg(not(target_arch = "wasm32"))]
@@ -712,7 +774,7 @@ impl HighlightPass {
                 // AlwaysOnTop only needs a 1x single-sample mask directly into `one`:
                 // skips MSAA clear, 4x fill, MSAA resolve, and the depth-tested pass.
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("highlight mask 1x"),
+                    label: Some("highlight mask"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                         view: &tgt.one,
                         depth_slice: None,
@@ -724,26 +786,9 @@ impl HighlightPass {
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
-                pass.set_pipeline(&self.all_1x);
+                pass.set_pipeline(&self.all);
                 draw_meshes(&mut pass);
             } else {
-                {
-                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("highlight mask"),
-                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view: &tgt.ms,
-                            depth_slice: None,
-                            resolve_target: None,
-                            ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
-                        })],
-                        depth_stencil_attachment: None,
-                        timestamp_writes: None,
-                        occlusion_query_set: None,
-                        multiview_mask: None,
-                    });
-                    pass.set_pipeline(&self.all);
-                    draw_meshes(&mut pass);
-                }
                 {
                     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some("highlight visible mask"),
@@ -751,7 +796,7 @@ impl HighlightPass {
                             view: &tgt.ms,
                             depth_slice: None,
                             resolve_target: (samples > 1).then_some(&tgt.one),
-                            ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                            ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
                         })],
                         depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                             view: depth,
@@ -784,7 +829,7 @@ impl HighlightPass {
                     multiview_mask: None,
                 });
                 pass.set_pipeline(&self.dist_h);
-                for &i in &layer {
+                for &Member { draw: i, .. } in &layer.members {
                     let [x, y, w, height] = areas[i].rect;
                     let (from, to) = (y.saturating_sub(lim), (y + height + lim).min(size[1]));
                     pass.set_scissor_rect(x, from, w, to.saturating_sub(from));
@@ -807,7 +852,7 @@ impl HighlightPass {
                     multiview_mask: None,
                 });
                 pass.set_pipeline(&self.comp);
-                for &i in &layer {
+                for &Member { draw: i, .. } in &layer.members {
                     let [x, y, w, height] = areas[i].rect;
                     pass.set_scissor_rect(x, y, w, height);
                     pass.set_bind_group(0, &tgt.comp_bg, &off(i));
@@ -827,21 +872,44 @@ mod tests {
         Area { rect: [x, y, w, h], on_top, outline_px: 0.0 }
     }
 
-    /// Highlights apart on the screen share a layer (so 255 of them do not
-    /// cost 255 times the passes); overlapping ones keep their order.
+    const SIZE: [u32; 2] = [800, 500];
+
+    fn draws(layers: &[Layer]) -> Vec<Vec<usize>> {
+        layers.iter().map(|l| l.members.iter().map(|m| m.draw).collect()).collect()
+    }
+
+    /// 255 highlights cost the passes of one or a few, also in a pile, and
+    /// overlapping ones are drawn in their order.
     #[test]
-    fn highlights_apart_share_a_layer_and_overlapping_ones_keep_their_order() {
-        let grid: Vec<Area> = (0..255).map(|i| area(i % 16 * 20, i / 16 * 20, 20, 20, true)).collect();
-        assert_eq!(layers(&grid).len(), 1);
-        let pile = [0, 15, 30, 100].map(|x| area(x, 0, 20, 20, true));
-        assert_eq!(layers(&pile), [vec![0, 3], vec![1], vec![2]]);
-        // An Occluded one needs its own kind of mask; an empty one no pass.
+    fn highlights_share_layers_and_overlapping_ones_keep_their_order() {
+        // A crowd whose silhouettes all overlap: one mask holds it.
+        let crowd: Vec<Area> = (0..255).map(|i| area(300 + i % 9, 200 + i % 5, 30, 40, true)).collect();
+        let packed = layers(&crowd, SIZE);
+        assert_eq!(packed.len(), 1);
+        let places: Vec<Area> = packed[0]
+            .members
+            .iter()
+            .map(|m| {
+                let [x, y, w, h] = crowd[m.draw].rect;
+                // (one empty pixel after each)
+                area(x.checked_add_signed(m.shift[0]).unwrap(), y.checked_add_signed(m.shift[1]).unwrap(), w + 1, h + 1, true)
+            })
+            .collect();
+        for (i, a) in places.iter().enumerate() {
+            assert!(a.rect[0] + a.rect[2] <= SIZE[0] + 1 && a.rect[1] + a.rect[3] <= SIZE[1] + 1);
+            assert!(places[..i].iter().all(|b| a.apart(b)));
+        }
+        // Each fills the screen: each needs a mask, none is lost.
+        assert_eq!(layers(&[area(0, 0, 800, 500, true); 3], SIZE).len(), 3);
+        // Occluded ones stay in place, two that overlap to a mask.
+        let pile = [0, 15, 30, 32, 100].map(|x| area(x, 0, 20, 20, false));
+        assert_eq!(draws(&layers(&pile, SIZE)), [vec![0, 1, 2, 4], vec![3]]);
+        // The two kinds never share one; an empty one needs none.
         let mixed = [area(0, 0, 9, 9, true), area(50, 0, 9, 9, false), area(90, 0, 0, 9, true), area(100, 0, 9, 9, true)];
-        assert_eq!(layers(&mixed), [vec![0, 3], vec![1]]);
-        // Every later overlapping one lies in a later layer.
+        assert_eq!(draws(&layers(&mixed, SIZE)), [vec![0, 3], vec![1]]);
         let many: Vec<Area> = (0..200u32).map(|i| area(i * 37 % 300, i * 53 % 200, 30, 25, i % 3 == 0)).collect();
-        let of = |i| layers(&many).iter().position(|l| l.contains(&i)).unwrap();
-        let at: Vec<usize> = (0..many.len()).map(of).collect();
+        let drawn: Vec<usize> = draws(&layers(&many, SIZE)).concat();
+        let at: Vec<usize> = (0..many.len()).map(|i| drawn.iter().position(|&d| d == i).unwrap()).collect();
         for b in 0..many.len() {
             for a in 0..b {
                 assert!(many[a].apart(&many[b]) || at[a] < at[b]);
