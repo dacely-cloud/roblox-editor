@@ -811,6 +811,7 @@ pub const FX_LIGHT_TOWARD_CAMERA: f32 = 6.0; // studs: a particle's light is rea
 pub const FX_GLASS_MAX_DIST: f32 = 256.0; // studs: see-through parts farther than this don't dim effects (CPU budget, estimated)
 pub const FX_GLASS_MAX: usize = 512; // the nearest see-through parts kept for that per frame (CPU budget)
 pub const FX_GLASS_MIN_ALPHA: f32 = 0.02; // see-through parts more opaque than this dim the effects behind them (round 26: the world GUI pass runs after them)
+pub const FX_OVERDRAW_LOW: f32 = 4.0; // screens of overlapping particles drawn at quality 1 to 3, rising to 38 (phones 31) at 10 and 120 (80) at 21; small ones of large clouds go first (estimated from pictures of one ultimate at 20 / 4 / 2 / 1; Roblox thins particles at low quality but publishes no number)
 pub const FX_PARTICLES_MAX: usize = 100_000; // particles drawn per frame (CPU guard, nearest emitters first); Village fields alone need ~45,000
 pub const FX_MIN_PIXELS: f32 = 0.35; // a particle narrower than this on screen is skipped (it can't cover a pixel centre: the pass has no MSAA)
 pub const FX_PARTICLE_HALF_SIZE: f32 = 1.0; // a particle quad's half-width per stud of Size: Size is its radius (measured: effects place, a Size 4 SquareParticle is 71 px wide in Studio, 35 px with Size as the full width)

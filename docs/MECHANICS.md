@@ -2892,6 +2892,7 @@ in both.
 | LockedToPart Acceleration | in the part's frame (+X on a part turned 90° about Z moves up) | world | the part's frame |
 | VelocityInheritance | the host's physics velocity: an anchored part slid 4 studs/s by CFrame passes on none (a 4-stud line at 1 and 0.5 alike) | the host's motion | an anchored host's AssemblyLinearVelocity, else its motion |
 | WindAffectsDrag | Drag pulls toward Workspace.GlobalWind (10 studs/s wind blows a Drag 1 stream out ~2–3 studs in 1 s) | ignored | v = wind + (v − wind) × 2^(−Drag dt) |
+| Overlapping particles at low quality | fewer particles at low quality (Roblox publishes no number) | 20 screens of overlapping quads at level 1 | `FX_OVERDRAW_LOW`: 4 screens at levels 1 to 3, by an equal factor per level to 38 at 10, from there as before to 120 at 21 (phones 31 and 80). Small particles of large clouds go first; at least four of every emitter and all small emitters stay; a changed limit takes 0.2 s, at a cut none (estimated from pictures) |
 
 Over a bright panel (calibration b, row 5: Transparency 0.5, the same with
 LightEmission 1, grey, LightEmission 1 Brightness 0.1, Transparency 0.88,
