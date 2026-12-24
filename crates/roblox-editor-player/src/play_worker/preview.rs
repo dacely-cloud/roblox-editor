@@ -573,6 +573,10 @@ impl Playback {
 #[path = "sim_steps.rs"]
 mod sim_steps;
 
+#[cfg(all(test, target_os = "linux"))]
+#[path = "picture_rates.rs"]
+mod picture_rates;
+
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "reading_tests.rs"]
 mod reading_tests;
