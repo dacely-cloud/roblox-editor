@@ -915,7 +915,7 @@ impl PostFx {
         self.fallback_image_process_bg = None;
     }
 
-    fn ensure_depth_pipes(&mut self, device: &wgpu::Device, samples: u32) {
+    pub(crate) fn ensure_depth_pipes(&mut self, device: &wgpu::Device, samples: u32) {
         let slot = usize::from(samples > 1);
         if self.depth_pipes[slot].is_some() {
             return;

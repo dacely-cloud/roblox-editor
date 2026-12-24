@@ -8,6 +8,8 @@ use wasm_bindgen::prelude::*;
 pub struct SimulationWorker {
     simulation: preview::Simulation,
     due: f64,
+    made: f64,
+    left_out: f64,
 }
 
 #[wasm_bindgen]
@@ -25,6 +27,8 @@ impl SimulationWorker {
         Ok(Self {
             simulation: preview::Simulation::new(game),
             due: 0.0,
+            made: 0.0,
+            left_out: 0.0,
         })
     }
 
@@ -78,13 +82,27 @@ impl SimulationWorker {
         self.due - super::super::perf_now_ms()
     }
 
+    /// Server steps made since the place was loaded.
+    pub fn steps_made(&self) -> f64 {
+        self.made
+    }
+
+    /// Server steps `tick` left out since then, because it came too late for them:
+    /// so much time the server's world is behind the player's own character.
+    pub fn steps_left_out(&self) -> f64 {
+        self.left_out
+    }
+
     pub fn tick(&mut self) {
         if self.delay() > 0.0 {
             return;
         }
-        if self.delay() < -1000.0 * f64::from(MAX_FRAME_DT) {
+        let late = -self.delay();
+        if late > 1000.0 * f64::from(MAX_FRAME_DT) {
             self.due = super::super::perf_now_ms();
+            self.left_out += late * SIM_HZ / 1000.0;
         }
+        self.made += 1.0;
         self.due += 1000.0 / SIM_HZ;
         self.simulation.server();
     }

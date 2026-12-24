@@ -89,7 +89,13 @@ impl WorkerPreview {
         <[f32; 2]>::from(self.player.view()).to_vec()
     }
 
+    /// The scripts' next frame hears everything the player did until now.
+    /// Empty while the GPU is behind: that frame would only wait there.
     pub fn controls(&mut self) -> Result<Vec<u8>, JsValue> {
+        if self.player.gpu_behind() || self.screen.rehearses() {
+            return Ok(Vec::new());
+        }
+        self.read();
         self.player.controls()
     }
 
@@ -142,27 +148,12 @@ impl WorkerPreview {
     /// Draws a frame if one is due. The worker calls this on every animation frame.
     pub fn tick(&mut self) {
         let now = now();
-        if !self.repaint.due(now) {
+        if self.player.gpu_behind() || self.screen.rehearses() || !self.repaint.due(now) {
             return;
         }
-        let [width, height] = self.screen.size();
-        let scale = self.density * self.context.zoom_factor();
-        let mut raw = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(width as f32, height as f32) / scale,
-            )),
-            time: Some(now),
-            ..self.raw.take()
-        };
-        raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(self.density);
-        self.player.raw_input(&self.context, &mut raw);
-        let frame = self.context.run_ui(raw, |ui| self.player.frame(ui));
-        for command in frame.platform_output.commands {
-            if let egui::OutputCommand::CopyText(text) = command {
-                let _ = self.on_copy.call1(&JsValue::NULL, &text.into());
-            }
-        }
+        let raw = self.take_raw(now);
+        let mut frame = self.context.run_ui(raw, |ui| self.player.frame(ui));
+        self.copied(&mut frame.platform_output);
         if self.cursor != frame.platform_output.cursor_icon {
             self.cursor = frame.platform_output.cursor_icon;
             let _ = self.on_cursor.call1(&JsValue::NULL, &css_cursor(self.cursor).into());
@@ -182,7 +173,9 @@ impl WorkerPreview {
         let shapes = self.context.tessellate(frame.shapes, frame.pixels_per_point);
         let [r, g, b, _] = roblox_editor_engine::theme::bg().to_normalized_gamma_f32().map(f64::from);
         let background = egui_wgpu::wgpu::Color { r, g, b, a: 1.0 };
-        if self.screen.paint(background, &shapes, frame.pixels_per_point, &mut self.textures) {
+        let rehearsal = self.player.rehearsal;
+        // The canvas still needs this frame.
+        if self.screen.paint(rehearsal, background, &shapes, frame.pixels_per_point, &mut self.textures) || rehearsal {
             self.repaint.asap();
         }
         let mut shown = None;
@@ -380,6 +373,51 @@ impl WorkerPreview {
 }
 
 impl WorkerPreview {
+    /// The input gathered since the last pass, as egui takes it.
+    fn take_raw(&mut self, now: f64) -> egui::RawInput {
+        let [width, height] = self.screen.size();
+        let scale = self.density * self.context.zoom_factor();
+        let mut raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(width as f32, height as f32) / scale,
+            )),
+            time: Some(now),
+            ..self.raw.take()
+        };
+        raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(self.density);
+        self.player.raw_input(&self.context, &mut raw);
+        raw
+    }
+
+    /// Hears the input that waits, in a pass of its own that draws nothing.
+    fn read(&mut self) {
+        if !self.player.reads_ahead() {
+            return;
+        }
+        let mut raw = self.take_raw(now());
+        let mut waiting = std::mem::take(&mut raw.events);
+        // (a press can open what only a drawn frame hears: a TextBox, the menu)
+        while !waiting.is_empty() && self.player.reads_ahead() {
+            let events = roblox_editor_player::game::Game::next_press(&mut waiting);
+            // (egui counts real time in a pass only when the last one asked for it)
+            self.context.request_repaint();
+            let mut pass = self.context.run_ui(egui::RawInput { events, ..raw.clone() }, |ui| self.player.read(ui));
+            self.copied(&mut pass.platform_output);
+            self.textures.append(pass.textures_delta);
+        }
+        waiting.append(&mut self.raw.events);
+        self.raw.events = waiting;
+    }
+
+    fn copied(&self, output: &mut egui::PlatformOutput) {
+        for command in output.commands.drain(..) {
+            if let egui::OutputCommand::CopyText(text) = command {
+                let _ = self.on_copy.call1(&JsValue::NULL, &text.into());
+            }
+        }
+    }
+
     fn push(&mut self, event: egui::Event) {
         self.raw.events.push(event);
         self.repaint.asap();

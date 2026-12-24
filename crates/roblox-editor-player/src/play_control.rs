@@ -106,6 +106,11 @@ pub struct Pilot {
 const AWAY: Pos2 = Pos2::new(-50.0, -50.0);
 
 impl Pilot {
+    /// Nothing is held, and nothing waits to be let go.
+    pub fn idle(&self) -> bool {
+        !self.active && self.queued.is_empty() && self.given_keys.is_empty() && self.given_press.is_none()
+    }
+
     /// Holds what `json` names for the next frame and releases everything else.
     /// Returns false when the last one was refused, which ends the act.
     pub fn steer(&mut self, json: &str, touch: bool) -> Result<bool, String> {

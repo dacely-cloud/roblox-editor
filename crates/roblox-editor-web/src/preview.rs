@@ -2,6 +2,7 @@
 //! The embedding page owns controls and validates the message sender and file.
 use roblox_editor_core::{doc::DocKind, log::Level, time::Instant};
 use roblox_editor_engine::{gui::asking, theme};
+use roblox_editor_render::{ahead, world_gui::Kinds};
 use roblox_editor_player::{
     game::Game,
     keys::PhysicalKeys,
@@ -14,6 +15,7 @@ use wasm_bindgen::{JsCast as _, prelude::*};
 
 mod screen;
 mod simulation;
+mod unfinished;
 mod worker;
 
 pub fn initialize() {
@@ -26,7 +28,12 @@ pub fn initialize() {
 /// `decodeWorkers`). They load this same module and never start a player.
 #[wasm_bindgen]
 pub fn decode_asset(kind: u32, bytes: &[u8], args: u32) -> Result<Vec<u8>, JsValue> {
-    roblox_editor_core::offload::work(kind, bytes, args).map_err(|error| JsValue::from_str(&error))
+    let result = if kind == roblox_editor_core::offload::kind::CLIP {
+        roblox_editor_engine::runtime::domains::anim::anim_tracks::clip_work::work(bytes)
+    } else {
+        roblox_editor_render::offloaded(kind, bytes, args)
+    };
+    result.map_err(|error| JsValue::from_str(&error))
 }
 
 /// What the page wants to hear from the player. Each is a function on the
@@ -134,7 +141,7 @@ impl Preview {
 
     pub fn controls(&self) -> Result<Vec<u8>, JsValue> {
         let mut player = self.player()?;
-        if player.awaiting_draw {
+        if player.awaiting_draw || player.gpu_behind() {
             return Ok(Vec::new());
         }
         player.controls()
@@ -267,11 +274,17 @@ struct Player {
     opening: Opening,
     /// None with WebGL2, which draws at once.
     queue: Option<egui_wgpu::wgpu::Queue>,
+    unfinished: Option<unfinished::Unfinished>,
     /// Refusals up to the last frame, and frames in a row that added some.
     refusals: usize,
     refused_frames: u32,
     playback: Option<preview::Playback>,
     awaiting_draw: bool,
+    /// Whether a world was drawn on this GPU.
+    rehearsed: bool,
+    /// The frame just laid out is the first with a world. The GPU draws it before the canvas
+    /// gets one (`Screen::paint`), while the loading screen still covers that.
+    rehearsal: bool,
     hooks: Hooks,
     render_quality: Option<(u8, u32)>,
     game: Game,
@@ -286,6 +299,15 @@ struct Player {
     sent: usize,
     context: egui::Context,
     loaded: Option<DocKind>,
+    /// The world interfaces and effects of the loaded place.
+    kinds: Kinds,
+    /// `ahead::skipped` after the last frame.
+    left_out: u32,
+    /// Until the world was drawn with nothing left out: what the last try still lacked. The
+    /// loading screen covers these pictures, so the next try waits for all of it.
+    unseen: Option<ahead::Ticket>,
+    /// Told the page that a shader did not compile (`ahead::fault`).
+    faulted: bool,
     started: Instant,
     last_frame: Instant,
     last_report: Instant,
@@ -343,12 +365,15 @@ impl Player {
         game.keep_game_settings = false;
         Ok(Player {
             opening: Opening::Waiting(0),
+            unfinished: queue.clone().map(unfinished::Unfinished::new),
             queue,
             // (a player that follows another in this page shares its count)
             refusals: roblox_editor_render::gpu_health::refused_count(),
             refused_frames: 0,
             playback: None,
             awaiting_draw: false,
+            rehearsed: false,
+            rehearsal: false,
             hooks,
             render_quality: None,
             game,
@@ -359,6 +384,10 @@ impl Player {
             sent: 0,
             context: context.clone(),
             loaded: None,
+            kinds: Default::default(),
+            left_out: 0,
+            unseen: Some(Default::default()),
+            faulted: false,
             started: Instant::now(),
             last_frame: Instant::now(),
             last_report: Instant::now(),
@@ -380,6 +409,8 @@ impl Player {
             roblox_editor_core::assets::preview_delivery::enable();
         }
         self.loaded = Some(document.install(&mut self.game));
+        self.kinds = Kinds::of(&self.game.doc);
+        self.unseen = Some(Default::default());
         self.context.request_repaint();
         Ok(preview::runs_parallel_actors(&self.game.doc.dom))
     }
@@ -401,6 +432,12 @@ impl Player {
             .map_err(|_| JsValue::from_str("Invalid player asset update."))?;
         self.context.request_repaint();
         Ok(())
+    }
+
+    /// Whether the GPU still has frames to draw that are late already. A step
+    /// the scripts have made is drawn all the same.
+    fn gpu_behind(&mut self) -> bool {
+        !self.awaiting_draw && self.unfinished.as_mut().is_some_and(unfinished::Unfinished::behind)
     }
 
     fn controls(&mut self) -> Result<Vec<u8>, JsValue> {
@@ -493,8 +530,17 @@ impl Player {
     }
 
     /// Follows the start and the GPU after each frame of a running game.
-    fn watch_frames(&mut self) {
+    fn watch_frames(&mut self, incomplete: bool) {
         use roblox_editor_render::gpu_health;
+        if let Some(why) = ahead::fault().filter(|_| !self.faulted) {
+            self.faulted = true;
+            self.game.push_log(Level::Error, format!("The graphics device refused part of the picture. {why}"));
+            let _ = self.hooks.fault.call1(&JsValue::NULL, &why.into());
+        }
+        if incomplete && !matches!(self.opening, Opening::Done) {
+            self.opening = Opening::Waiting(0);
+            return;
+        }
         let refusals = gpu_health::refused_count();
         if refusals != self.refusals {
             if let (0, Some(why)) = (self.refusals, gpu_health::refused()) {
@@ -605,13 +651,41 @@ impl Player {
         self.game.phys.ingest(raw);
     }
 
+    /// Whether input that waits can go with the scripts' next frame (`read`).
+    fn reads_ahead(&self) -> bool {
+        self.playback.is_some()
+            && !self.awaiting_draw
+            && matches!(self.opening, Opening::Done)
+            && self.loaded == Some(DocKind::Place)
+            && self.pilot.idle()
+            && !self.profiler.is_open()
+            && self.context.memory(|memory| memory.focused().is_none())
+            && self.game.reads_ahead()
+    }
+
+    /// A pass over the input alone. The next `controls` takes what it finds.
+    fn read(&mut self, ui: &mut egui::Ui) {
+        let _scope = roblox_editor_core::bench::scope("read_input");
+        if let Some(playback) = self.playback.as_mut() {
+            playback.sample_keys(&self.game, &self.context);
+        }
+        self.game.game_keys(&self.context, true);
+        egui::CentralPanel::default().frame(egui::Frame::new()).show(ui, |ui| self.game.read_player_viewport(ui));
+    }
+
     /// Advances the game by one frame and lays out its viewport.
     fn frame(&mut self, ui: &mut egui::Ui) {
+        self.game.prepare_viewport(self.kinds);
+        self.game.viewport_waits |= self.unseen.is_some_and(|lacked| !lacked.ready());
         let Some(kind) = self.loaded else {
             return;
         };
         roblox_editor_core::profiler::frame(roblox_editor_core::profiler::FrameKind::Render);
         let _frame_scope = roblox_editor_core::bench::scope("frame");
+        // (the frame before this one: its painting came after its layout)
+        if let Some(unfinished) = &mut self.unfinished {
+            unfinished.submitted();
+        }
         let now = Instant::now();
         let dt = now.duration_since(self.last_frame).as_secs_f32();
         self.last_frame = now;
@@ -639,6 +713,17 @@ impl Player {
             let _scope = roblox_editor_core::bench::scope("viewport");
             game.preview_viewport(ui, self.started, kind)
         });
+        // What had no pipeline yet is not in this picture.
+        let left_out = ahead::skipped();
+        let incomplete = game.viewport_waits || std::mem::replace(&mut self.left_out, left_out) != left_out;
+        if incomplete {
+            self.context.request_repaint();
+        }
+        let drawn = !game.viewport_waits && game.renderer.as_ref().is_some_and(|renderer| renderer.viewport_samples().is_some());
+        if drawn && self.unseen.is_some() {
+            self.unseen = incomplete.then(ahead::asked);
+        }
+        self.rehearsal = drawn && self.queue.is_some() && !std::mem::replace(&mut self.rehearsed, true);
         if let Some(playback) = self.playback.as_mut() {
             playback.show_typed(game);
         }
@@ -668,7 +753,7 @@ impl Player {
             if self.playback.is_none() {
                 self.context.request_repaint();
             }
-            self.watch_frames();
+            self.watch_frames(incomplete || self.rehearsal);
         }
         self.forward_output();
     }

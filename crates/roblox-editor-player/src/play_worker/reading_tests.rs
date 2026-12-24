@@ -1,0 +1,335 @@
+//! Input that is read ahead of the drawn frame (`Game::read_player_viewport`)
+//! says the same as input that a drawn frame reads.
+use super::*;
+use egui::{pos2, vec2, Event, Key, PointerButton, Pos2, TouchPhase};
+use rbx_dom_weak::types::{UDim, UDim2};
+use rbx_dom_weak::InstanceBuilder;
+
+const SCREEN: Rect = Rect { min: Pos2::ZERO, max: pos2(900.0, 700.0) };
+/// On the test's button, and on the world beside it.
+const BUTTON: Pos2 = pos2(200.0, 325.0);
+const WORLD: Pos2 = pos2(600.0, 400.0);
+
+struct Screen {
+    game: Game,
+    ctx: egui::Context,
+    time: f64,
+}
+
+impl Screen {
+    fn new(touch: bool) -> Self {
+        let mut game = Game::new(None);
+        game.doc = Document::new_place();
+        let gui = game.doc.find_child(game.doc.dom.root_ref(), "StarterGui").unwrap();
+        let screen = InstanceBuilder::new("ScreenGui").with_property("IgnoreGuiInset", true);
+        let screen = game.doc.dom.insert(gui, screen);
+        let at = |x, y| UDim2::new(UDim::new(0.0, x), UDim::new(0.0, y));
+        let button = InstanceBuilder::new("TextButton").with_property("Size", at(200, 100)).with_property("Position", at(100, 275));
+        game.doc.dom.insert(screen, button);
+        game.show_core_gui = false;
+        game.viewport_rect = SCREEN;
+        game.force_native_touch = touch;
+        game.start_play_joined();
+        let mut screen = Self { game, ctx: egui::Context::default(), time: 0.0 };
+        for _ in 0..10 {
+            screen.drawn(vec![]);
+            screen.game.play_tick(&screen.ctx.clone(), 1.0 / 60.0, &mut (), true, false);
+        }
+        screen.heard();
+        screen
+    }
+
+    fn pass(&mut self, events: Vec<Event>, draws: bool) {
+        self.time += 0.02;
+        let raw = egui::RawInput { focused: true, time: Some(self.time), screen_rect: Some(SCREEN), events, ..Default::default() };
+        self.game.phys.ingest(&raw);
+        let game = &mut self.game;
+        let mut out = self.ctx.run_ui(raw, |ui| {
+            game.game_keys(&ui.ctx().clone(), true);
+            egui::CentralPanel::default().frame(egui::Frame::new()).show(ui, |ui| {
+                if !draws {
+                    return game.read_player_viewport(ui);
+                }
+                let resp = ui.allocate_rect(SCREEN, egui::Sense::click_and_drag());
+                let delta = ui.input(|i| i.pointer.delta());
+                game.update_game_mouse(&ui.ctx().clone(), &resp, delta, &crate::game_view::wheel_events(ui.ctx()));
+                let took = game.draw_view_gui(ui.ctx(), &ui.painter_at(SCREEN), SCREEN, &resp, true);
+                game.finish_view_gui(ui.ctx(), SCREEN, 0.02);
+                game.game_viewport(ui, SCREEN, &resp, took);
+            });
+        });
+        out.textures_delta.clear();
+    }
+
+    fn drawn(&mut self, events: Vec<Event>) {
+        self.pass(events, true);
+    }
+
+    fn read(&mut self, mut events: Vec<Event>) {
+        assert!(self.game.reads_ahead());
+        while !events.is_empty() {
+            let events = Game::next_press(&mut events);
+            self.pass(events, false);
+        }
+    }
+
+    /// What the scripts' next frame would be given.
+    fn heard(&mut self) -> Vec<String> {
+        let s = &mut self.game.play.as_mut().unwrap().game;
+        let mut heard: Vec<String> = std::mem::take(&mut s.uis_mouse).iter().map(|e| format!("mouse {e:?}")).collect();
+        heard.extend(std::mem::take(&mut s.gui_events).iter().filter_map(|event| match event {
+            GuiEvent::Fire(_, name, _) if *name == "Activated" || name.starts_with("MouseButton") => Some(format!("gui {name}")),
+            _ => None,
+        }));
+        heard.extend(std::mem::take(&mut s.touch_input).iter().filter_map(|(event, processed)| match event {
+            crate::touch::TouchEvent::Began { id, .. } => Some(format!("finger {id} down {processed}")),
+            crate::touch::TouchEvent::Ended { id, .. } => Some(format!("finger {id} up {processed}")),
+            crate::touch::TouchEvent::Tap { .. } => Some(format!("tap {processed}")),
+            _ => None,
+        }));
+        heard.extend(std::mem::take(&mut s.key_taps).iter().map(|tap| format!("key {tap:?}")));
+        let input = std::mem::take(&mut s.input);
+        heard.extend(input.buttons.iter().map(|b| format!("tool {b:?}")));
+        heard
+    }
+}
+
+fn button(pos: Pos2, button: PointerButton, pressed: bool) -> Vec<Event> {
+    vec![Event::PointerMoved(pos), Event::PointerButton { pos, button, pressed, modifiers: Default::default() }]
+}
+
+fn click(pos: Pos2, which: PointerButton) -> Vec<Vec<Event>> {
+    vec![button(pos, which, true), button(pos, which, false)]
+}
+
+fn key(key: Key, pressed: bool) -> Vec<Event> {
+    vec![Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers: Default::default() }]
+}
+
+fn finger(id: u64, phase: TouchPhase, pos: Pos2) -> Vec<Event> {
+    let down = phase == TouchPhase::Start;
+    let mut events = vec![];
+    if id == 1 {
+        events.push(Event::PointerButton { pos, button: PointerButton::Primary, pressed: down, modifiers: Default::default() });
+        events.extend((!down).then_some(Event::PointerGone));
+    }
+    events.push(Event::Touch { device_id: egui::TouchDeviceId(0), id: egui::TouchId(id), phase, pos, force: None });
+    events
+}
+
+/// Each step in a drawn frame of its own is what a fast computer hears. All of
+/// them in one long frame, read ahead, must come to the same; so must any part
+/// of them with the rest in the drawn frame that follows.
+fn same(touch: bool, steps: &[Vec<Event>], expected: &[&str]) {
+    let mut screen = Screen::new(touch);
+    screen.drawn(vec![Event::PointerMoved(WORLD)]);
+    screen.heard();
+    for step in steps {
+        screen.drawn(step.clone());
+    }
+    screen.drawn(vec![]);
+    let mut heard = screen.heard();
+    heard.sort();
+    let mut wanted: Vec<String> = expected.iter().map(|e| e.to_string()).collect();
+    wanted.sort();
+    assert_eq!(heard, wanted, "in drawn frames");
+    for ahead in 1..=steps.len() {
+        screen.time += 2.0;
+        screen.drawn(vec![Event::PointerMoved(WORLD)]);
+        screen.heard();
+        screen.read(steps[..ahead].concat());
+        let mut heard = screen.heard();
+        for step in &steps[ahead..] {
+            screen.drawn(step.clone());
+        }
+        screen.drawn(vec![]);
+        heard.extend(screen.heard());
+        heard.sort();
+        assert_eq!(heard, wanted, "{ahead} of {} steps read ahead", steps.len());
+    }
+}
+
+fn alone() -> std::sync::MutexGuard<'static, ()> {
+    crate::game::TOUCH_VM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[test]
+fn a_click_read_ahead_counts_once() {
+    let _alone = alone();
+    let on_button = ["gui MouseButton1Down", "gui MouseButton1Up", "gui Activated", "gui MouseButton1Click"];
+    let mut wanted = on_button.to_vec();
+    wanted.extend(["mouse (1, true, true)", "mouse (1, false, true)"]);
+    same(false, &click(BUTTON, PointerButton::Primary), &wanted);
+    same(false, &click(WORLD, PointerButton::Secondary), &["mouse (2, true, false)", "mouse (2, false, false)", "tool (2, true)", "tool (2, false)"]);
+    // Three quick clicks in one long frame are three.
+    let steps = [click(BUTTON, PointerButton::Primary), click(WORLD, PointerButton::Primary), click(BUTTON, PointerButton::Primary)].concat();
+    let mut wanted = wanted.repeat(2);
+    wanted.extend(["mouse (1, true, false)", "mouse (1, false, false)", "tool (1, true)", "tool (1, false)"]);
+    same(false, &steps, &wanted);
+}
+
+#[test]
+fn keys_read_ahead_count_once() {
+    let _alone = alone();
+    let steps = [key(Key::E, true), key(Key::E, false), key(Key::Q, true), key(Key::Q, false), key(Key::E, true), key(Key::E, false)];
+    same(false, &steps, &["key (E, false)", "key (Q, false)", "key (E, false)"]);
+}
+
+#[test]
+fn fingers_read_ahead_count_once() {
+    let _alone = alone();
+    use TouchPhase::{End, Start};
+    let tap = |pos| [finger(1, Start, pos), finger(1, End, pos)].concat();
+    let mut screen = Screen::new(true);
+    screen.read(tap(WORLD));
+    screen.drawn(vec![]);
+    let heard = screen.heard();
+    let count = |what: &str| heard.iter().filter(|e| e.contains(what)).count();
+    assert_eq!((count("down false"), count("up false"), count("tap false")), (1, 1, 1), "{heard:?}");
+    screen.time += 2.0;
+    screen.read(tap(BUTTON));
+    screen.drawn(vec![]);
+    let heard = screen.heard();
+    let count = |what: &str| heard.iter().filter(|e| e.contains(what)).count();
+    assert_eq!((count("down true"), count("up true"), count("gui Activated"), count("tool")), (1, 1, 1, 0), "{heard:?}");
+    // Two quick taps in one long frame, then two fingers at once.
+    screen.time += 2.0;
+    screen.read([tap(WORLD), tap(WORLD)].concat());
+    screen.drawn(vec![]);
+    let heard = screen.heard();
+    let count = |what: &str| heard.iter().filter(|e| e.contains(what)).count();
+    assert_eq!((count("down false"), count("up false")), (2, 2), "{heard:?}");
+    screen.time += 2.0;
+    screen.read([finger(1, Start, WORLD), finger(2, Start, BUTTON), finger(2, End, BUTTON)].concat());
+    screen.drawn(finger(1, End, WORLD));
+    screen.drawn(vec![]);
+    let heard = screen.heard();
+    let count = |what: &str| heard.iter().filter(|e| e.contains(what)).count();
+    assert_eq!((count("down"), count("up"), count("gui Activated")), (2, 2, 1), "{heard:?}");
+}
+
+/// egui's own widgets answer once per pass. A pass per press lets each count.
+#[test]
+fn every_press_reaches_our_own_interface() {
+    let presses = |cut: bool| {
+        let ctx = egui::Context::default();
+        let mut time = 0.0;
+        let mut pressed = 0;
+        let mut pass = |events: Vec<Event>| {
+            time += 0.02;
+            let raw = egui::RawInput { time: Some(time), screen_rect: Some(SCREEN), events, ..Default::default() };
+            let mut out = ctx.run_ui(raw, |ui| {
+                pressed += u32::from(ui.put(Rect::from_center_size(BUTTON, vec2(80.0, 40.0)), egui::Button::new("+")).clicked());
+            });
+            out.textures_delta.clear();
+        };
+        pass(vec![]);
+        pass(vec![Event::PointerMoved(BUTTON)]);
+        let mut events = vec![click(BUTTON, PointerButton::Primary).concat(); 3].concat();
+        while !events.is_empty() {
+            pass(if cut { Game::next_press(&mut events) } else { std::mem::take(&mut events) });
+        }
+        pass(vec![]);
+        pressed
+    };
+    assert_eq!((presses(false), presses(true)), (1, 3));
+}
+
+/// Esc opens our own menu, and a click made after it in the same long frame
+/// is the menu's. The game hears neither that nor a key.
+#[test]
+fn the_open_menu_keeps_what_is_read_ahead() {
+    let _alone = alone();
+    let steps = [vec![key(Key::Escape, true), key(Key::Escape, false)], click(WORLD, PointerButton::Primary), vec![key(Key::E, true), key(Key::E, false)]].concat();
+    let heard = |ahead: bool| {
+        let mut screen = Screen::new(false);
+        roblox_editor_engine::ti::install(&screen.ctx);
+        screen.game.show_core_gui = true;
+        screen.game.play.as_mut().unwrap().game.core_scripts_active = false;
+        screen.drawn(vec![Event::PointerMoved(WORLD)]);
+        screen.heard();
+        if ahead {
+            screen.read(steps.concat());
+        } else {
+            for step in &steps {
+                screen.drawn(step.clone());
+            }
+        }
+        screen.drawn(vec![]);
+        assert!(screen.game.play.as_ref().unwrap().game.menu_open);
+        screen.heard()
+    };
+    let (drawn, read) = (heard(false), heard(true));
+    assert_eq!(drawn, read);
+    assert!(!read.iter().any(|e| e.starts_with("tool") || e.starts_with("mouse") && e.ends_with("false)")), "{read:?}");
+}
+
+/// What a script hears of `steps` made in one picture: where, on what, and
+/// whether a GUI had it. `ahead` takes the preview's way, else a whole frame's.
+fn told(ahead: bool, locked: bool, steps: &[Vec<Event>]) -> Vec<String> {
+    let mut screen = Screen::new(false);
+    screen.drawn(vec![Event::PointerMoved(pos2(700.0, 500.0))]);
+    let tick = |screen: &mut Screen| {
+        screen.game.play_tick(&screen.ctx.clone(), 1.0 / 60.0, &mut (), true, false);
+    };
+    let code = r#"
+        local uis, mouse = game:GetService("UserInputService"), game.Players.LocalPlayer:GetMouse()
+        uis.MouseBehavior = Enum.MouseBehavior[if LOCKED then "LockCenter" else "Default"]
+        _G.log = {}
+        local function say(...) table.insert(_G.log, table.concat({...}, " ")) end
+        for name, signal in {began = uis.InputBegan, ended = uis.InputEnded, changed = uis.InputChanged} do
+            signal:Connect(function(input, processed)
+                local p, d = input.Position, input.Delta
+                say(name, input.UserInputType.Name, `{p.X // 1},{p.Y // 1},{p.Z} {d.X // 1},{d.Y // 1}`, tostring(mouse.Target), tostring(processed))
+            end)
+        end
+        for _, name in {"Button1Down", "Button1Up", "WheelForward", "WheelBackward"} do
+            mouse[name]:Connect(function() say(name, mouse.X, mouse.Y, tostring(mouse.Target)) end)
+        end
+        for _, gui in game.Players.LocalPlayer.PlayerGui:GetDescendants() do
+            if gui:IsA("TextButton") then gui.Activated:Connect(function() say("Activated") end) end
+        end
+    "#.replace("LOCKED", if locked { "true" } else { "false" });
+    assert_eq!(screen.game.run_luau(Side::Client, &code), None);
+    for _ in 0..3 {
+        screen.drawn(vec![]);
+        tick(&mut screen);
+    }
+    assert_eq!(screen.game.run_luau(Side::Client, "table.clear(_G.log)"), None);
+    if ahead {
+        screen.read(steps.concat());
+        let keyboard = PlayKeyboard::read(&screen.ctx, false, true, false);
+        screen.game.preview_input(1.0 / 60.0, &keyboard);
+    } else {
+        screen.drawn(steps.concat());
+        tick(&mut screen);
+    }
+    let error = screen.game.run_luau(Side::Client, "error(table.concat(_G.log, '\\n'), 0)").unwrap_or_default();
+    error.lines().map(String::from).collect()
+}
+
+#[test]
+fn scripts_are_told_the_same_either_way() {
+    let _alone = alone();
+    let wheel = |y| vec![Event::PointerMoved(WORLD), Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line, delta: vec2(0.0, y), modifiers: Default::default(), phase: TouchPhase::Move,
+    }];
+    let moved = |x| vec![Event::MouseMoved(vec2(x, 0.0))];
+    for (what, locked, steps) in [
+        ("press on the world", false, vec![button(WORLD, PointerButton::Primary, true)]),
+        ("click on the world", false, click(WORLD, PointerButton::Primary)),
+        ("press on a button", false, vec![button(BUTTON, PointerButton::Primary, true)]),
+        ("click on a button", false, click(BUTTON, PointerButton::Primary)),
+        ("right click", false, click(WORLD, PointerButton::Secondary)),
+        ("wheel", false, vec![wheel(1.0)]),
+        ("locked look", true, vec![moved(12.0), moved(8.0)]),
+        ("locked click", true, [vec![moved(12.0)], click(SCREEN.center(), PointerButton::Primary)].concat()),
+    ] {
+        let (whole, ahead) = (told(false, locked, &steps), told(true, locked, &steps));
+        assert!(!whole.is_empty(), "{what}");
+        assert_eq!(ahead, whole, "{what}");
+        if what.contains("a button") {
+            assert!(!ahead.iter().any(|line| line.starts_with("Button1") || line.starts_with("began") && line.ends_with("false")), "{ahead:?}");
+        }
+    }
+}

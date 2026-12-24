@@ -54,6 +54,11 @@ pub struct Game {
     pub log_cleared: bool,
     pub log_drained: usize,
     pub viewport_drawn: bool,
+    /// The renderer's pipelines are still being made: frames do everything but draw the world.
+    pub viewport_waits: bool,
+    /// The quality that `prepare_viewport` has ready, and what frames keep until a newly chosen one is.
+    pub(crate) drawn_quality: Option<roblox_editor_render::quality::Profile>,
+    pub(crate) held_quality: Option<roblox_editor_render::quality::Profile>,
     pub doc: Document,
     pub cam: Camera,
     pub scene: Scene,
@@ -513,6 +518,9 @@ impl Game {
             log_cleared: false,
             log_drained: 0,
             viewport_drawn: false,
+            viewport_waits: false,
+            drawn_quality: None,
+            held_quality: None,
             doc: Document::new_place(),
             cam: Camera::default(),
             scene: Scene::default(),

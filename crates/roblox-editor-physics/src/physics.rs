@@ -10558,6 +10558,31 @@ mod tests {
         assert!((2.0..4.0).contains(&rose), "due to sleep, it rose {rose}");
     }
 
+    /// What hits a car that sleeps moves it, as it moves one block of the same mass. Before,
+    /// the wheels slept through the tick of the hit, and the joints held the chassis to them
+    /// as to the world: a rock of four times its mass at 100 studs/s stopped dead.
+    #[test]
+    fn a_hit_moves_a_sleeping_car_with_its_wheels() {
+        let (mut doc, _, chassis, wheels) = settling_car(false);
+        let ws = doc.workspace().unwrap();
+        let rock = doc.dom.insert(ws, part("Rock", Vec3::new(40.0, 3.0, 40.0), false).with_property("Size", Vector3::new(6.0, 6.0, 6.0)));
+        let mut p = Physics::new(&mut doc);
+        let state = |p: &Physics, r: Ref| {
+            let i = p.body_of(r).unwrap().into_raw_parts().0 as usize;
+            p.studio.as_ref().unwrap().bodies.persist[i].sleep.state
+        };
+        let slept = (0..900).any(|_| {
+            run(&mut p, &mut doc, 1);
+            state(&p, chassis) == 5 && wheels.iter().all(|w| state(&p, *w) == 5)
+        });
+        assert!(slept, "the car falls asleep");
+        let x = pos_of(&doc, chassis).x;
+        p.set_velocity(rock, Vec3::new(100.0, 0.0, 0.0));
+        run(&mut p, &mut doc, 30);
+        let moved = pos_of(&doc, chassis).x - x;
+        assert!(moved > 10.0, "it moved {moved}");
+    }
+
     /// The server's half of a step leaves a player's car where it is, also when a server
     /// script has just woken it: its player's half moves it.
     #[test]

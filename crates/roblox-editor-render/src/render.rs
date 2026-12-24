@@ -3020,6 +3020,16 @@ pub fn frustum(m: Mat4) -> [glam::Vec4; 5] {
     [n(r3 + r0), n(r3 - r0), n(r3 + r1), n(r3 - r1), n(r2)]
 }
 
+/// The world directions right and up on the screen of a view projection.
+fn screen_axes(view_proj: Mat4) -> [Vec3; 2] {
+    // (an off-centre view mixes some of the direction it looks in into both)
+    let ahead = view_proj.row(3).truncate().normalize_or_zero();
+    [view_proj.row(0), view_proj.row(1)].map(|row| {
+        let axis = row.truncate();
+        (axis - ahead * axis.dot(ahead)).normalize_or_zero()
+    })
+}
+
 /// Frustum planes from a camera-relative view-projection matrix (supports both
 /// reverse-Z infinite/ortho where `r2.w > 0` and standard 0..1 projection).
 pub fn frustum_rel(m: Mat4) -> [glam::Vec4; 5] {
@@ -4314,7 +4324,7 @@ impl ViewportPipelines {
         full_mat: bool,
         probe_bgl: Option<&wgpu::BindGroupLayout>,
     ) -> Self {
-        crate::with_shader_stack(|| {
+        crate::with_shader_stack(|| crate::ahead::make(|| {
             Self::new_inner(
                 device,
                 queue,
@@ -4330,7 +4340,7 @@ impl ViewportPipelines {
                 full_mat,
                 probe_bgl,
             )
-        })
+        }))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4895,27 +4905,27 @@ impl ViewportPipelines {
     }
 
     fn opaque(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
-        self.opaque.get_or_init(|| {
+        self.opaque.get_or_init(|| crate::ahead::soft(|| {
             let buffers = part_vertex_buffers();
             self.make(device, "parts", "vs_part", "fs_part_enc", &buffers, wgpu::PrimitiveTopology::TriangleList, Some(wgpu::Face::Back), true, wgpu::CompareFunction::Greater, None)
-        })
+        }))
     }
 
     fn opaque_two_sided(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
-        self.opaque_two_sided.get_or_init(|| {
+        self.opaque_two_sided.get_or_init(|| crate::ahead::soft(|| {
             let buffers = part_vertex_buffers();
             self.make(device, "parts-two-sided", "vs_part", "fs_part_enc", &buffers, wgpu::PrimitiveTopology::TriangleList, None, true, wgpu::CompareFunction::Greater, None)
-        })
+        }))
     }
 
     fn opaque_low(&self, device: &wgpu::Device, shadowed: usize, two_sided: usize) -> Option<&wgpu::RenderPipeline> {
         let slots = self.opaque_low.as_ref()?;
-        Some(slots[shadowed][two_sided].get_or_init(|| {
+        Some(slots[shadowed][two_sided].get_or_init(|| crate::ahead::soft(|| {
             let entry = if shadowed == 0 { "fs_part_opaque_low" } else { "fs_part_opaque_shadowed" };
             let cull = if two_sided == 0 { Some(wgpu::Face::Back) } else { None };
             let buffers = part_vertex_buffers();
             self.make(device, entry, "vs_part_opaque_low", entry, &buffers, wgpu::PrimitiveTopology::TriangleList, cull, true, wgpu::CompareFunction::Greater, None)
-        }))
+        })))
     }
 
     // Depth prepass: a small share farther than the surface (reversed Z), so
@@ -4924,7 +4934,7 @@ impl ViewportPipelines {
     // what a pipeline's constant bias does to a large triangle differs between
     // GPUs, and some left black bands on the ground.
     fn depth_prepass(&self, device: &wgpu::Device, two_sided: usize) -> &wgpu::RenderPipeline {
-        self.depth_prepass[two_sided].get_or_init(|| {
+        self.depth_prepass[two_sided].get_or_init(|| crate::ahead::soft(|| {
             let cull = if two_sided == 0 { Some(wgpu::Face::Back) } else { None };
             let buffers = part_vertex_buffers();
             self.make_c(
@@ -4932,123 +4942,123 @@ impl ViewportPipelines {
                 wgpu::PrimitiveTopology::TriangleList, cull, true, wgpu::CompareFunction::Greater, None, &[],
                 Default::default(),
             )
-        })
+        }))
     }
 
     /// The glass parts' own depth, for the passes that read it.
     fn glass_surface(&self, device: &wgpu::Device, two_sided: usize) -> &wgpu::RenderPipeline {
-        self.glass_surface[two_sided].get_or_init(|| {
+        self.glass_surface[two_sided].get_or_init(|| crate::ahead::soft(|| {
             let cull = if two_sided == 0 { Some(wgpu::Face::Back) } else { None };
             self.make(device, "glass surface depth", "vs_part", "fs_depth_prepass", &part_vertex_buffers(),
                 wgpu::PrimitiveTopology::TriangleList, cull, true, wgpu::CompareFunction::Greater, None)
-        })
+        }))
     }
 
     fn transparent(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
-        self.transparent.get_or_init(|| {
+        self.transparent.get_or_init(|| crate::ahead::soft(|| {
             let buffers = part_vertex_buffers();
             self.make(device, "parts-transparent", "vs_part", "fs_part_enc", &buffers, wgpu::PrimitiveTopology::TriangleList, None, false, wgpu::CompareFunction::GreaterEqual, Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING))
-        })
+        }))
     }
 
     // See-through built-in shapes show their front faces only, as in
     // Studio (round 19: from inside a translucent part it draws nothing).
     fn transparent_culled(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
-        self.transparent_culled.get_or_init(|| {
+        self.transparent_culled.get_or_init(|| crate::ahead::soft(|| {
             let buffers = part_vertex_buffers();
             self.make(device, "parts-transparent-culled", "vs_part", "fs_part_enc", &buffers, wgpu::PrimitiveTopology::TriangleList, Some(wgpu::Face::Back), false, wgpu::CompareFunction::GreaterEqual, Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING))
-        })
+        }))
     }
 
     // GlassTransparentFS already composites the opaque scene. Replace RGB
     // and preserve its energy-derived alpha; ordinary transparents remain
     // premultiplied One / OneMinusSrcAlpha.
     fn glass(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
-        self.glass.get_or_init(|| {
+        self.glass.get_or_init(|| crate::ahead::soft(|| {
             let buffers = part_vertex_buffers();
             self.make(device, "glass-composite", "vs_part", "fs_part_enc", &buffers, wgpu::PrimitiveTopology::TriangleList, None, false, wgpu::CompareFunction::Greater, None)
-        })
+        }))
     }
 
     fn glass_culled(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
-        self.glass_culled.get_or_init(|| {
+        self.glass_culled.get_or_init(|| crate::ahead::soft(|| {
             let buffers = part_vertex_buffers();
             self.make(device, "glass-composite-culled", "vs_part", "fs_part_enc", &buffers, wgpu::PrimitiveTopology::TriangleList, Some(wgpu::Face::Back), false, wgpu::CompareFunction::Greater, None)
-        })
+        }))
     }
 
     // All refractors sample the opaque scene. Their colour replacements
     // compete per sample rather than by the distance to each object's centre.
     fn layered_glass(&self, device: &wgpu::Device, cull: bool) -> &wgpu::RenderPipeline {
-        self.layered_glass[usize::from(cull)].get_or_init(|| {
+        self.layered_glass[usize::from(cull)].get_or_init(|| crate::ahead::soft(|| {
             self.make(device, "layered glass", "vs_part", "fs_part_enc", &part_vertex_buffers(),
                 wgpu::PrimitiveTopology::TriangleList, cull.then_some(wgpu::Face::Back), true,
                 wgpu::CompareFunction::Greater, None)
-        })
+        }))
     }
 
     fn glass_resolve(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
-        self.glass_resolve.get_or_init(|| self.build_ssao_pipe(device, "glass depth", "fs_glass_depth", self.depth_format, None))
+        self.glass_resolve.get_or_init(|| crate::ahead::soft(|| self.build_ssao_pipe(device, "glass depth", "fs_glass_depth", self.depth_format, None)))
     }
 
     fn decal_depth(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
-        self.decal_depth.get_or_init(|| {
+        self.decal_depth.get_or_init(|| crate::ahead::soft(|| {
             let buffers = part_vertex_buffers();
             self.make(device, "decal opaque texel depth", "vs_part", "fs_decal_depth", &buffers, wgpu::PrimitiveTopology::TriangleList, None, true, wgpu::CompareFunction::Greater, None)
-        })
+        }))
     }
 
     fn decal_depth_culled(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
-        self.decal_depth_culled.get_or_init(|| {
+        self.decal_depth_culled.get_or_init(|| crate::ahead::soft(|| {
             let buffers = part_vertex_buffers();
             self.make(device, "decal opaque texel depth culled", "vs_part", "fs_decal_depth", &buffers, wgpu::PrimitiveTopology::TriangleList, Some(wgpu::Face::Back), true, wgpu::CompareFunction::Greater, None)
-        })
+        }))
     }
 
     fn decal_depth_biased(&self, device: &wgpu::Device, cull_back: usize) -> &wgpu::RenderPipeline {
-        self.decal_depth_biased[cull_back].get_or_init(|| {
+        self.decal_depth_biased[cull_back].get_or_init(|| crate::ahead::soft(|| {
             let cull = if cull_back == 0 { None } else { Some(wgpu::Face::Back) };
             let buffers = part_vertex_buffers();
             self.make_c(device, "decal opaque texel depth (biased)", "vs_part", "fs_decal_depth", &buffers, wgpu::PrimitiveTopology::TriangleList, cull, true, wgpu::CompareFunction::Greater, None, &[], self.decal_bias())
-        })
+        }))
     }
 
     fn decal_color(&self, device: &wgpu::Device, cull_back: usize) -> &wgpu::RenderPipeline {
-        self.decal_color[cull_back].get_or_init(|| {
+        self.decal_color[cull_back].get_or_init(|| crate::ahead::soft(|| {
             let cull = if cull_back == 0 { None } else { Some(wgpu::Face::Back) };
             let buffers = part_vertex_buffers();
             self.make_c(device, "decal colour", "vs_part", "fs_part_enc", &buffers, wgpu::PrimitiveTopology::TriangleList, cull, false, wgpu::CompareFunction::GreaterEqual, Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), &[], self.decal_bias())
-        })
+        }))
     }
 
     fn decal_low(&self, device: &wgpu::Device, shadowed: usize) -> Option<&wgpu::RenderPipeline> {
         let slots = self.decal_low.as_ref()?;
-        Some(slots[shadowed].get_or_init(|| {
+        Some(slots[shadowed].get_or_init(|| crate::ahead::soft(|| {
             let fs = if shadowed == 0 { "fs_decal_low_enc" } else { "fs_decal_low_shadowed_enc" };
             let buffers = part_vertex_buffers();
             self.make_c(device, fs, "vs_decal_low", fs, &buffers, wgpu::PrimitiveTopology::TriangleList, None, false, wgpu::CompareFunction::GreaterEqual, Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), &[], self.decal_bias())
-        }))
+        })))
     }
 
     fn water_pipeline(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
         let buffers = part_vertex_buffers();
-        crate::with_shader_stack(|| self.water.pipeline(device, &self.shader, &buffers))
+        crate::with_shader_stack(|| crate::ahead::soft(|| self.water.pipeline(device, &self.shader, &buffers)))
     }
 
     fn terrain(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
-        self.terrain.get_or_init(|| self.build_terrain_pipeline(device, "terrain", "fs_terrain_enc", SCENE_FORMAT, &[]))
+        self.terrain.get_or_init(|| crate::ahead::soft(|| self.build_terrain_pipeline(device, "terrain", "fs_terrain_enc", SCENE_FORMAT, &[])))
     }
 
     fn terrain_low(&self, device: &wgpu::Device) -> Option<&wgpu::RenderPipeline> {
-        self.terrain_low.as_ref().map(|slot| slot.get_or_init(|| self.build_terrain_pipeline(device, "terrain-low", "fs_terrain_enc", SCENE_FORMAT, &[("TERRAIN_LOW", 1.0)])))
+        self.terrain_low.as_ref().map(|slot| slot.get_or_init(|| crate::ahead::soft(|| self.build_terrain_pipeline(device, "terrain-low", "fs_terrain_enc", SCENE_FORMAT, &[("TERRAIN_LOW", 1.0)]))))
     }
 
     fn grass(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
-        self.grass.get_or_init(|| self.build_grass_pipeline(device, &[]))
+        self.grass.get_or_init(|| crate::ahead::soft(|| self.build_grass_pipeline(device, &[])))
     }
 
     fn grass_low(&self, device: &wgpu::Device) -> Option<&wgpu::RenderPipeline> {
-        self.grass_low.as_ref().map(|slot| slot.get_or_init(|| self.build_grass_pipeline(device, &[("TERRAIN_LOW", 1.0)])))
+        self.grass_low.as_ref().map(|slot| slot.get_or_init(|| crate::ahead::soft(|| self.build_grass_pipeline(device, &[("TERRAIN_LOW", 1.0)]))))
     }
 
     fn part_wireframe(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
@@ -5112,27 +5122,27 @@ impl ViewportPipelines {
     }
 
     fn ssao_down(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
-        self.ssao_down.get_or_init(|| self.build_ssao_pipe_targets(device, "ssao depth", "fs_ssao_down", &[
+        self.ssao_down.get_or_init(|| crate::ahead::soft(|| self.build_ssao_pipe_targets(device, "ssao depth", "fs_ssao_down", &[
             Some(wgpu::ColorTargetState { format: self.depth_format, blend: None, write_mask: wgpu::ColorWrites::ALL }),
             Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::Rgba8Unorm, blend: None, write_mask: wgpu::ColorWrites::ALL }),
-        ]))
+        ])))
     }
 
     fn ssao_main(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
-        self.ssao_main.get_or_init(|| self.build_ssao_pipe(device, "ssao", "fs_ssao", self.ao_format, None))
+        self.ssao_main.get_or_init(|| crate::ahead::soft(|| self.build_ssao_pipe(device, "ssao", "fs_ssao", self.ao_format, None)))
     }
 
     fn ssao_blur_x(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
-        self.ssao_blur_x.get_or_init(|| self.build_ssao_pipe(device, "ssao blur across", "fs_ssao_blur_x", self.ao_format, None))
+        self.ssao_blur_x.get_or_init(|| crate::ahead::soft(|| self.build_ssao_pipe(device, "ssao blur across", "fs_ssao_blur_x", self.ao_format, None)))
     }
 
     fn ssao_blur_y(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
-        self.ssao_blur_y.get_or_init(|| self.build_ssao_pipe(device, "ssao blur down", "fs_ssao_blur_y", self.ao_format, None))
+        self.ssao_blur_y.get_or_init(|| crate::ahead::soft(|| self.build_ssao_pipe(device, "ssao blur down", "fs_ssao_blur_y", self.ao_format, None)))
     }
 
     // SSAOApply: the sqrt-encoded scene × the occlusion.
     fn ssao_apply(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
-        self.ssao_apply.get_or_init(|| self.build_ssao_pipe(
+        self.ssao_apply.get_or_init(|| crate::ahead::soft(|| self.build_ssao_pipe(
             device,
             "ssao apply",
             "fs_ssao_apply",
@@ -5145,7 +5155,7 @@ impl ViewportPipelines {
                 },
                 alpha: wgpu::BlendComponent::OVER,
             }),
-        ))
+        )))
     }
 
     pub(crate) fn linear_opaque(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
@@ -5504,6 +5514,16 @@ pub struct Renderer {
     glass_layout: wgpu::BindGroupLayout,
     /// Copies depth by drawing where the library's copy fails (OpenGL).
     depth_copy: std::sync::OnceLock<crate::depth_copy::DepthCopy>,
+    /// What `prepare` asked for first, and for which samples a pixel and quality level.
+    prepared: Option<(crate::ahead::Ticket, (u32, Option<u8>))>,
+    /// World interfaces and effects the place has.
+    kinds: crate::world_gui::Kinds,
+    /// Samples a pixel and quality level of the last picture.
+    tier: Option<(u32, Option<u8>)>,
+    /// `ahead::skipped` before the last picture.
+    skipped: u32,
+    /// The clouds' pipelines.
+    clouds_asked: crate::ahead::Ticket,
     material_epoch: Instant,
     /// Fog for the world GUI pass (gui_fog).
     gui_fog: ([f32; 4], [f32; 3]),
@@ -5879,7 +5899,7 @@ impl Renderer {
     /// across `with_shader_stack` never puts two copies of `Renderer` (~60 KiB)
     /// onto iOS's 1 MiB main-thread stack.
     pub fn with_caps_boxed(device: &wgpu::Device, queue: &wgpu::Queue, caps: &crate::gpu_caps::GpuCaps) -> Box<Self> {
-        crate::with_shader_stack(|| Box::new(Self::with_caps_inner(device, queue, caps)))
+        crate::with_shader_stack(|| crate::ahead::make(|| Box::new(Self::with_caps_inner(device, queue, caps))))
     }
 
     fn with_caps_inner(device: &wgpu::Device, queue: &wgpu::Queue, caps: &crate::gpu_caps::GpuCaps) -> Self {
@@ -6704,6 +6724,11 @@ impl Renderer {
             last_cull_vp: Mat4::IDENTITY,
             glass_layout,
             depth_copy: std::sync::OnceLock::new(),
+            prepared: None,
+            kinds: Default::default(),
+            tier: None,
+            skipped: 0,
+            clouds_asked: Default::default(),
             material_epoch: Instant::now(),
             post_due: false,
             post_encoder: None,
@@ -9125,6 +9150,7 @@ impl Renderer {
                 crate::world_gui::WorldGuiPass::new(&rs.device, &rs.queue, DISPLAY_FORMAT, samples, use_storage)
             })
         });
+        pass.request(self.kinds);
         pass.sun_atlas = self.sun.atlas_view.clone();
         pass.sun_grid = self.lightgrid_view.clone();
         pass.local_grid = self.localgrid_view.clone();
@@ -9175,15 +9201,13 @@ impl Renderer {
     }
 
     /// Draws visible `ForceField` instances into the scene HDR target before
-    /// `finish_frame` runs bloom and tone mapping (forcefield.rs).
-    #[allow(clippy::too_many_arguments)]
+    /// `finish_frame` runs bloom and tone mapping (forcefield.rs), from the
+    /// camera the frame was rendered with: a picture's or a film's own
+    /// camera is put back before this is called.
     pub fn draw_forcefields(
         &mut self,
         rs: &egui_wgpu::RenderState,
         list: &[crate::forcefield::ForceFieldDraw],
-        cam_pos: Vec3,
-        cam_right: Vec3,
-        cam_up: Vec3,
         near: f32,
         time: f32,
     ) {
@@ -9200,11 +9224,12 @@ impl Renderer {
             }
         }
         let pass = self.forcefield[slot].get_or_insert_with(|| {
-            crate::with_shader_stack(|| crate::forcefield::ForceFieldPass::new(&rs.device, &rs.queue, SCENE_FORMAT, t.samples))
+            crate::with_shader_stack(|| crate::ahead::soft(|| crate::forcefield::ForceFieldPass::new(&rs.device, &rs.queue, SCENE_FORMAT, t.samples)))
         });
         let encoder = self
             .post_encoder
             .get_or_insert_with(|| rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("viewport post") }));
+        let [right, up] = screen_axes(self.last_view_proj);
         pass.draw(
             &rs.device,
             &rs.queue,
@@ -9212,9 +9237,9 @@ impl Renderer {
             &t.depth,
             &t.hdr_view,
             self.last_view_proj,
-            cam_pos,
-            cam_right,
-            cam_up,
+            self.last_cam_pos,
+            right,
+            up,
             near,
             time,
             self.gui_exposure,
@@ -9409,7 +9434,7 @@ impl Renderer {
         }
         let pass = self.highlight[slot].get_or_insert_with(|| {
             crate::with_shader_stack(|| {
-                crate::highlight::HighlightPass::new(&rs.device, DISPLAY_FORMAT, DEPTH_FORMAT, t.samples, std::mem::size_of::<Vertex>() as u64)
+                crate::ahead::soft(|| crate::highlight::HighlightPass::new(&rs.device, DISPLAY_FORMAT, DEPTH_FORMAT, t.samples, std::mem::size_of::<Vertex>() as u64))
             })
         });
         let planes = frustum_rel(self.last_view_proj);
@@ -9593,6 +9618,76 @@ impl Renderer {
         self.render_with_effects(rs, size, frame, None)
     }
 
+    /// Samples a pixel for `quality` on this device.
+    fn samples(&self, rs: &egui_wgpu::RenderState, quality: Option<crate::quality::Profile>) -> u32 {
+        // Shading detail Low draws one sample a pixel, as Studio does at
+        // every quality level up to 16 (quality.rs samples(); a weak GPU's
+        // levels): 4x MSAA multiplied the raster, the see-through encode
+        // and decode (both per sample) and the resolve.
+        let low_detail = roblox_editor_core::roblox_editor_settings::performance_value("detail") == "low";
+        let manual = if low_detail { 1 } else { SAMPLES };
+        let samples = quality.map_or(manual, |profile| profile.samples());
+        // (no multisampled textures to sample on OpenGL/mobile: gpu_caps.rs; also
+        // stay at 1× once VRAM has hit OOM or an MSAA target allocation failed so
+        // Automatic/manual quality never retries a failing MSAA reallocation)
+        let single = cfg!(any(target_os = "ios", target_os = "android"))
+            || !self.caps.sampled_msaa()
+            || self.msaa_unavailable
+            || crate::gpu_health::oom_seen()
+            || (samples == 2 && !supports_two_samples(rs));
+        if single { 1 } else { samples }
+    }
+
+    /// Asks for what every picture at `quality` is drawn with, and for the world interfaces
+    /// and effects in `kinds` (`world_gui::Kinds::of`), before the first picture needs them.
+    /// Only the browser compiles them meanwhile. False until the first group is ready.
+    pub fn prepare(&mut self, rs: &egui_wgpu::RenderState, quality: Option<crate::quality::Profile>, kinds: crate::world_gui::Kinds) -> bool {
+        let device = &rs.device;
+        let samples = self.samples(rs, quality);
+        let tier = (samples, quality.map(|profile| profile.level()));
+        let ticket = match self.prepared {
+            Some((ticket, before)) if before == tier => ticket,
+            _ => {
+                self.ensure_pipelines(rs, samples);
+                crate::ahead::make(|| self.postfx.ensure_depth_pipes(device, samples));
+                let viewport = self.pipelines(samples);
+                let low = quality.filter(|profile| profile.detail() < 2.0);
+                let low = low.and_then(|profile| viewport.opaque_low(device, usize::from(profile.shadow_tile_divisor() != 0), 0));
+                if low.is_none() {
+                    viewport.opaque(device);
+                    if self.caps.use_depth_prepass() {
+                        viewport.depth_prepass(device, 0);
+                    }
+                }
+                if quality.is_none_or(|profile| profile.ssao()) {
+                    viewport.ssao_down(device);
+                    viewport.ssao_main(device);
+                    viewport.ssao_blur_x(device);
+                    viewport.ssao_blur_y(device);
+                    viewport.ssao_apply(device);
+                }
+                let ticket = crate::ahead::asked();
+                self.prepared = Some((ticket, tier));
+                // (the pass now in use belongs to the pictures that go on meanwhile)
+                if self.target.is_none() {
+                    self.configure_world_gui(rs, samples);
+                }
+                ticket
+            }
+        };
+        if self.kinds != kinds {
+            self.kinds = kinds;
+            if self.target.is_none() {
+                self.configure_world_gui(rs, samples);
+            }
+        }
+        let ready = ticket.ready();
+        if ready {
+            self.prepared = Some((Default::default(), tier));
+        }
+        ready
+    }
+
     pub fn render_with_effects(
         &mut self,
         rs: &egui_wgpu::RenderState,
@@ -9630,25 +9725,15 @@ impl Renderer {
         if roblox_editor_core::profiler::active() {
             roblox_editor_core::profiler::counter("lights", roblox_editor_core::profiler::Cat::Render, frame.lights.len() as f64);
         }
-        // Shading detail Low draws one sample a pixel, as Studio does at
-        // every quality level up to 16 (quality.rs samples(); a weak GPU's
-        // levels): 4x MSAA multiplied the raster, the see-through encode
-        // and decode (both per sample) and the resolve.
-        let low_detail = roblox_editor_core::roblox_editor_settings::performance_value("detail") == "low";
-        let manual = if low_detail { 1 } else { SAMPLES };
-        let mut samples = frame.quality.map_or(manual, |profile| profile.samples());
-        if samples == 2 && !supports_two_samples(rs) {
-            samples = 1;
-        }
-        // (no multisampled textures to sample on OpenGL/mobile: gpu_caps.rs; also
-        // stay at 1× once VRAM has hit OOM or an MSAA target allocation failed so
-        // Automatic/manual quality never retries a failing MSAA reallocation)
-        if cfg!(any(target_os = "ios", target_os = "android"))
-            || !self.caps.sampled_msaa()
-            || self.msaa_unavailable
-            || crate::gpu_health::oom_seen()
-        {
-            samples = 1;
+        let mut samples = self.samples(rs, frame.quality);
+        // Another sample count or shading tier draws everything at once, as asked for.
+        let tier = (samples, frame.quality.map(|profile| profile.level()));
+        crate::ahead::wait(self.tier.replace(tier).is_some_and(|before| before != tier));
+        let skipped = crate::ahead::skipped();
+        if std::mem::replace(&mut self.skipped, skipped) != skipped {
+            if let Some(target) = self.target.as_mut() {
+                target.depth_history = DepthHistory::default();
+            }
         }
         self.ensure_target(rs, size, samples);
         for p in self.highlight.iter_mut().flatten() {
@@ -10572,9 +10657,10 @@ impl Renderer {
                     Some((layout, bg)) => (layout, bg),
                     None => (&self.globals_layout, &self.globals_bg),
                 };
+                let asked = &mut self.clouds_asked;
                 let clouds = self.clouds[cloud_slot].get_or_insert_with(|| {
                     let src = shader_source(self.reduced, self.tight, self.caps.storage_buffers(), full_mat_params(&self.caps));
-                    crate::with_shader_stack(|| {
+                    let made = crate::with_shader_stack(|| crate::ahead::make(|| {
                         crate::clouds::CloudsGpu::new(
                             device,
                             queue,
@@ -10583,9 +10669,18 @@ impl Renderer {
                             SCENE_FORMAT,
                             samples,
                         )
-                    })
+                    }));
+                    *asked = crate::ahead::asked();
+                    made
                 });
-                clouds.encode(device, queue, &mut encoder, globals_bg, look, -frame.globals.sun_dir[1], target.size);
+                // (they keep their picture for later ones: not before all of it can be drawn)
+                if asked.ready() {
+                    *asked = Default::default();
+                    clouds.encode(device, queue, &mut encoder, globals_bg, look, -frame.globals.sun_dir[1], target.size);
+                } else {
+                    crate::ahead::leave_out();
+                    clouds.idle();
+                }
             }
             None => {
                 if let Some(c) = self.clouds[cloud_slot].as_mut() {
@@ -10652,7 +10747,7 @@ impl Renderer {
             // invariant and hit `SunCache` without dropping any caster that
             // unsnapped `cam` would have drawn.
             let (trim_from, trim_bias) = if ci > 0 {
-                if low_detail {
+                if roblox_editor_core::roblox_editor_settings::performance_value("detail") == "low" {
                     (cascade.centre, 0.0f32)
                 } else {
                     let step = (2.0 / roblox_editor_core::mech::SUN_CASCADE_SNAP * cascade.radius).max(1.0);
@@ -13732,6 +13827,8 @@ impl Renderer {
             ev.scene = None;
         }
         crate::skin::clear_slots();
+        crate::wrap::release();
+        crate::hsr::release();
         self.skin.clear();
 
         // Drop all loaded meshes and release their MeshPool slabs while
@@ -14768,6 +14865,22 @@ fn downscale_rgba_once<'a>(
 #[cfg(test)]
 mod texture_budget_tests {
     use super::*;
+
+    /// A ForceField's quads face the camera the frame was rendered with.
+    #[test]
+    fn a_frames_view_projection_gives_its_cameras_right_and_up() {
+        let mut cam = crate::camera::Camera::default();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 500.0));
+        for (offset, ortho) in [(glam::Vec2::ZERO, false), (glam::Vec2::new(0.3, -0.2), false), (glam::Vec2::ZERO, true)] {
+            cam.set_rotation(glam::Mat3::from_euler(glam::EulerRot::YXZ, 0.7, -0.4, 0.2));
+            cam.ndc_offset = offset;
+            if ortho {
+                cam.ortho = Some((40.0, Default::default()));
+            }
+            let [right, up] = screen_axes(cam.view_proj_reverse_z_rel(rect));
+            assert!(right.distance(cam.right()) < 1e-4 && up.distance(cam.up()) < 1e-4, "{right} {up}");
+        }
+    }
 
     #[test]
     fn webgl_keeps_room_for_walls_after_a_large_surface() {

@@ -16,7 +16,7 @@
 //!   which controls how far the outer cage sits for subsequent layers while
 //!   leaving the layer's own mesh unchanged). Uncovered regions carry the
 //!   previous surface forward unchanged.
-//! - The fit is made once, in the pose the character has then; per frame the
+//! - The fit is made once, with the body at rest (`rest`); per frame the
 //!   garment is skinned (skin_gpu.rs), not fitted again: Studio moves a
 //!   garment point by the garment mesh's own weights, each mesh bone being
 //!   the body part of the same name, times that part's motion since the fit
@@ -26,28 +26,28 @@
 //!   the body cage points nearest to it instead.
 //! - A garment is drawn with the body part its accessory is held to.
 //!
-//! Fitting runs on a background thread once per set of garments.
+//! Fitting (wrap_fit.rs) runs once per garment and what is under it, for all who
+//! wear the same, off the frame (clothing.rs).
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 
-use glam::{Vec2, Vec3};
+use glam::Vec3;
 use rbx_dom_weak::types::{Ref, Variant};
 
 use roblox_editor_core::doc::Document;
 use roblox_editor_core::math::Xform;
+use crate::clothing::Work;
+use crate::wrap_fit::{self, AutoSkin, BodyPart, Fitting, Layer, Under, Worn};
 use crate::scene::{content_string, f32_of, vec3_of, xform_of};
 
-/// A garment piece drawn with one body part, in that part's space.
-#[derive(Clone)]
+/// The triangles of a garment that follow one body part most, in that part's space.
 pub struct Piece {
     pub part: Ref,
-    /// The garment's Handle (its texture and colour).
+    /// The garment's Handle.
     pub handle: Ref,
     pub positions: Vec<Vec3>,
-    pub normals: Vec<Vec3>,
-    pub uvs: Vec<Vec2>,
 }
 
 /// A fitted garment as a skinned mesh whose bones are body parts.
@@ -59,119 +59,52 @@ pub struct Garment {
     /// The garment in `owner`'s fitting-time space (skin.rs Base: unit box
     /// positions, bones = `parts`).
     pub base: Arc<crate::skin::Base>,
-    /// Per bone: the body part and its CFrame when fitted.
+    /// Per bone: the body part and its frame when fitted.
     pub parts: Vec<(Ref, Xform)>,
-    /// A key for the GPU skinning source (unique per fitting and layer).
+    /// A key for the GPU skinning source (the same for all who share the fitting).
     pub key: String,
+}
+
+impl Garment {
+    /// The garment as fitted, cut by body part (for checks; drawing skins it whole).
+    pub fn pieces(&self) -> Vec<Piece> {
+        let Some(&(_, owner)) = self.parts.iter().find(|(part, _)| *part == self.owner) else { return Vec::new() };
+        let mut cut: Vec<Vec<Vec3>> = vec![Vec::new(); self.parts.len()];
+        for (tri, corners) in self.base.positions.chunks_exact(3).enumerate() {
+            let mut follows = vec![0f32; self.parts.len()];
+            for i in tri * 3..tri * 3 + 3 {
+                for (bone, weight) in self.base.skin.corner_bones[i].iter().zip(self.base.skin.corner_weights[i]) {
+                    follows[*bone as usize] += weight;
+                }
+            }
+            let most = (0..follows.len()).max_by(|a, b| follows[*a].total_cmp(&follows[*b])).unwrap_or(0);
+            let part = self.parts[most].1.inverse();
+            cut[most].extend(corners.iter().map(|p| part.apply(owner.apply(*p * self.base.extent + self.base.center))));
+        }
+        let parts = self.parts.iter().zip(cut).filter(|(_, positions)| !positions.is_empty());
+        parts.map(|(&(part, _), positions)| Piece { part, handle: self.handle, positions }).collect()
+    }
 }
 
 /// Everything fitted on one character.
 pub struct Fitted {
-    pub pieces: Vec<Piece>,
     pub garments: Vec<Garment>,
     /// Garment vertices that found their inner cage point on the target by
     /// UV, out of all inner-cage vertices (per layer, in Order).
     pub matched: Vec<(usize, usize)>,
 }
 
-struct Target {
-    part: Ref,
-    name: String,
-    xf: Xform,
-    size: Vec3,
-    initial_size: Option<Vec3>,
-    mesh: String,
-    cage: String,
-    origin: Xform,
-}
-
-struct Layer {
-    handle: Ref,
-    xf: Xform,
-    size: Vec3,
-    initial_size: Option<Vec3>,
-    mesh: String,
-    inner: String,
-    inner_origin: Xform,
-    outer: String,
-    outer_origin: Xform,
-    order: i32,
-    puffiness: f32,
-    auto_skin: AutoSkin,
-    /// The body part the accessory is held to (the garment is drawn with it).
-    attached: Option<Ref>,
-}
-
-/// WrapLayer.AutoSkin: where a garment's per-frame skinning weights come
-/// from. Disabled / EnabledPreserve keep the garment mesh's own weights
-/// (its bones are named like the body parts); EnabledOverride, or a garment
-/// with no weights, takes them from the body it fits.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum AutoSkin {
-    Disabled,
-    EnabledPreserve,
-    EnabledOverride,
-}
-
-struct Job {
-    targets: Vec<Target>,
+/// What a fitting needs of a character, and which of its parts that is.
+struct Outfit {
+    /// The body part of each of the body's cages.
+    parts: Vec<Ref>,
+    body: Vec<BodyPart>,
+    /// The garments' Handles, lowest Order first.
+    handles: Vec<Ref>,
     layers: Vec<Layer>,
-}
-
-impl Job {
-    /// Every mesh and cage the fitting reads.
-    fn contents(&self) -> Vec<String> {
-        let bodies = self.targets.iter().flat_map(|t| [&t.mesh, &t.cage]);
-        let garments = self.layers.iter().flat_map(|l| [&l.mesh, &l.inner, &l.outer]);
-        let mut ids: Vec<String> = bodies.chain(garments).cloned().collect();
-        ids.sort();
-        ids.dedup();
-        ids
-    }
-}
-
-/// The fitting, or what it waits for.
-fn finished(job: &Job, contents: &[String]) -> State {
-    if let Some(seen) = awaiting(contents) {
-        return State::Awaiting(seen);
-    }
-    match fit(job) {
-        Ok(f) => State::Ready(Arc::new(f)),
-        Err(e) => State::Failed(e),
-    }
-}
-
-#[derive(Clone)]
-enum State {
-    Pending,
-    /// A preview's host has files of it to hand over still: tried again
-    /// when `studio_vfs::rbx_asset_inserts` has moved from this.
-    Awaiting(u64),
-    Ready(Arc<Fitted>),
-    Failed(String),
-}
-
-fn states() -> &'static Mutex<HashMap<String, State>> {
-    static S: OnceLock<Mutex<HashMap<String, State>>> = OnceLock::new();
-    S.get_or_init(Default::default)
-}
-
-/// Asks for all of `ids`; the delivery count to try again after when a
-/// preview's host still has some to hand over. (Read before asking, so a
-/// file that comes meanwhile isn't missed.)
-pub(crate) fn awaiting(ids: &[String]) -> Option<u64> {
-    if !roblox_editor_core::offline::enabled() {
-        return None;
-    }
-    let seen = roblox_editor_core::studio_vfs::rbx_asset_inserts();
-    let missing = ids
-        .iter()
-        .filter(|id| {
-            roblox_editor_core::assets::content_blocking(id).is_err()
-                && roblox_editor_core::assets::preview_delivery::waiting(id, false)
-        })
-        .count();
-    (missing > 0).then_some(seen)
+    /// Set when the frames are those of the pose the character has just now:
+    /// the fitting is then this character's own.
+    posed: Option<String>,
 }
 
 static GENERATION: AtomicU64 = AtomicU64::new(0);
@@ -180,6 +113,11 @@ static GENERATION: AtomicU64 = AtomicU64::new(0);
 /// AccessoryWeld / AccessoryRigidConstraint / weld): the garment is drawn
 /// with that part.
 fn attached_part(doc: &Document, handle: Ref) -> Option<Ref> {
+    attached(doc, handle).map(|(part, _)| part)
+}
+
+/// That part and the joint holding the Handle to it.
+fn attached(doc: &Document, handle: Ref) -> Option<(Ref, Ref)> {
     let h = doc.dom.get_by_ref(handle)?;
     for c in h.children() {
         let Some(class) = doc.class_of(*c) else { continue };
@@ -211,8 +149,8 @@ fn attached_part(doc: &Document, handle: Ref) -> Option<Ref> {
             "Weld" | "ManualWeld" | "WeldConstraint" | "Motor6D" => other("Part0", "Part1"),
             _ => None,
         };
-        if got.is_some() {
-            return got;
+        if let Some(part) = got {
+            return Some((part, *c));
         }
     }
     None
@@ -276,11 +214,14 @@ pub fn bump_generation() {
     GENERATION.fetch_add(1, Ordering::Relaxed);
 }
 
+#[derive(Clone)]
 pub enum Lookup {
     /// No layered clothing on this character.
     None,
     Pending,
     Ready(Arc<Fitted>),
+    /// Fitted for the size the body had: worn until the new fitting is in.
+    Refitting(Arc<Fitted>),
     Failed(String),
 }
 
@@ -329,13 +270,12 @@ pub fn is_layered_handle(doc: &Document, part: Ref) -> bool {
             })
 }
 
-/// The fitted layered clothing of the character `model` (queued on first ask).
-pub fn fitted(doc: &Document, model: Ref) -> Lookup {
-    let Some(m) = doc.dom.get_by_ref(model) else {
-        return Lookup::None;
-    };
-    let mut targets = Vec::new();
-    let mut layers = Vec::new();
+/// What the character `model` wears and what is under it; None without
+/// layered clothing.
+fn outfit(doc: &Document, model: Ref) -> Option<Outfit> {
+    let m = doc.dom.get_by_ref(model)?;
+    let (mut parts, mut body) = (Vec::new(), Vec::new());
+    let mut worn: Vec<(Ref, Option<(Ref, Ref)>, Layer)> = Vec::new();
     for c in m.children() {
         let Some(class) = doc.class_of(*c) else {
             continue;
@@ -349,8 +289,8 @@ pub fn fitted(doc: &Document, model: Ref) -> Lookup {
                 ) else {
                     continue;
                 };
-                targets.push(Target {
-                    part: *c,
+                parts.push(*c);
+                body.push(BodyPart {
                     name: doc.dom.get_by_ref(*c).map(|i| i.name.clone()).unwrap_or_default(),
                     xf,
                     size: vec3_of(doc.prop(*c, "Size")).unwrap_or(Vec3::ONE),
@@ -378,8 +318,8 @@ pub fn fitted(doc: &Document, model: Ref) -> Lookup {
             ) else {
                 continue;
             };
-            layers.push(Layer {
-                handle: h,
+            let held = attached(doc, h);
+            worn.push((h, held, Layer {
                 xf,
                 size: vec3_of(doc.prop(h, "Size")).unwrap_or(Vec3::ONE),
                 initial_size: crate::skin::initial_size_of(doc, h),
@@ -393,7 +333,7 @@ pub fn fitted(doc: &Document, model: Ref) -> Lookup {
                     Some(Variant::Int64(o)) => o as i32,
                     _ => 1,
                 },
-                attached: attached_part(doc, h),
+                attached: None,
                 auto_skin: match doc.prop(w, "AutoSkin") {
                     Some(Variant::Enum(e)) if e.to_u32() == 1 => AutoSkin::EnabledPreserve,
                     Some(Variant::Enum(e)) if e.to_u32() == 2 => AutoSkin::EnabledOverride,
@@ -411,583 +351,179 @@ pub fn fitted(doc: &Document, model: Ref) -> Lookup {
                         roblox_editor_core::mech::WRAP_PUFFINESS_MIN,
                         roblox_editor_core::mech::WRAP_PUFFINESS_MAX,
                     ),
-            });
+            }));
         }
     }
-    if layers.is_empty() || targets.is_empty() {
+    if worn.is_empty() || body.is_empty() {
+        return None;
+    }
+    worn.sort_by_key(|(_, _, layer)| layer.order);
+    for (_, held, layer) in &mut worn {
+        layer.attached = held.and_then(|(part, _)| parts.iter().position(|p| *p == part));
+    }
+    let posed = match rest(doc, &parts, &body, &worn) {
+        Some((frames, handles)) => {
+            body.iter_mut().zip(frames).for_each(|(part, frame)| part.xf = frame);
+            worn.iter_mut().zip(handles).for_each(|((_, _, layer), frame)| layer.xf = frame);
+            None
+        }
+        None => Some(format!("{}:{model:?}:{parts:?}:{:?}", doc.id, worn.iter().map(|w| w.0).collect::<Vec<_>>())),
+    };
+    let (handles, layers) = worn.into_iter().map(|(handle, _, layer)| (handle, layer)).unzip();
+    Some(Outfit { parts, body, handles, layers, posed })
+}
+
+/// Where the body parts and Handles are to one another at rest, whatever the
+/// character is doing: a fitting made there is the same for all who wear the
+/// same. The parts hang together by their rig attachments (scripts turn a
+/// joint's C0; the attachments stay), a Handle by its weld. None when they
+/// don't reach every part.
+fn rest(doc: &Document, parts: &[Ref], body: &[BodyPart], worn: &[(Ref, Option<(Ref, Ref)>, Layer)]) -> Option<(Vec<Xform>, Vec<Xform>)> {
+    let compose = |a: &Xform, b: &Xform| Xform { pos: a.apply(b.pos), rot: a.rot * b.rot };
+    let near = |a: Vec3, b: Vec3| a.distance_squared(b) < 1e-4;
+    let mut joints: Vec<(&str, Ref, Vec3, Ref, Vec3)> = Vec::new();
+    let mut sockets: Vec<(&str, usize, Xform, Option<Vec3>)> = Vec::new();
+    for (at, part) in parts.iter().enumerate() {
+        for c in doc.dom.get_by_ref(*part)?.children() {
+            let Some(child) = doc.dom.get_by_ref(*c) else { continue };
+            if child.class == "Attachment" {
+                let Some(joint) = child.name.strip_suffix("RigAttachment") else { continue };
+                sockets.push((joint, at, roblox_editor_core::attachment::in_part(doc, *c, false)?.1, made_at(doc, *part, *c)));
+            } else if child.class == "Motor6D" {
+                if let Some((first, second, c0, c1)) = roblox_editor_core::body::joint_frames(doc, *c) {
+                    joints.push((&child.name, first, c0.pos, second, c1.pos));
+                }
+            }
+        }
+    }
+    let mut frames: Vec<Option<Xform>> = vec![None; parts.len()];
+    let root = body.iter().position(|part| part.name == "LowerTorso").unwrap_or(0);
+    frames[root] = Some(Xform { pos: Vec3::ZERO, rot: glam::Mat3::IDENTITY });
+    let mut reached = vec![root];
+    while let Some(from) = reached.pop() {
+        let frame = frames[from]?;
+        for (name, _, socket, socket_made) in sockets.iter().filter(|(_, at, ..)| *at == from) {
+            for (_, to, plug, plug_made) in sockets.iter().filter(|(other, ..)| other == name) {
+                if frames[*to].is_some() {
+                    continue;
+                }
+                let (mut socket, mut plug) = (*socket, *plug);
+                // An attachment moved without its joint moves no limb: that is
+                // still held where it was made.
+                if let (Some(a), Some(b)) = (socket_made, plug_made) {
+                    let held = joints.iter().any(|(joint, first, c0, second, c1)| {
+                        joint == name
+                            && (*first == parts[from] && *second == parts[*to] && near(*c0 - *c1, *a - *b)
+                                || *first == parts[*to] && *second == parts[from] && near(*c1 - *c0, *a - *b))
+                    });
+                    if held && !near(socket.pos - plug.pos, *a - *b) {
+                        (socket.pos, plug.pos) = (*a, *b);
+                    }
+                }
+                frames[*to] = Some(compose(&compose(&frame, &socket), &plug.inverse()));
+                reached.push(*to);
+            }
+        }
+    }
+    let frames: Vec<Xform> = frames.into_iter().collect::<Option<_>>()?;
+    let mut handles = Vec::with_capacity(worn.len());
+    for (handle, held, layer) in worn {
+        let (joint, part) = (held.as_ref()?.1, frames[layer.attached?]);
+        // (a WeldConstraint keeps no frames)
+        if doc.class_of(joint)? == "WeldConstraint" {
+            return None;
+        }
+        let (first, _, c0, c1) = roblox_editor_core::body::joint_frames(doc, joint)?;
+        let (near, far) = if first == *handle { (c1, c0) } else { (c0, c1) };
+        handles.push(compose(&compose(&part, &near), &far.inverse()));
+    }
+    Some((frames, handles))
+}
+
+/// Where a rig attachment of `part` was made, at the part's size now: a rig
+/// keeps both in the values Roblox scales it by.
+fn made_at(doc: &Document, part: Ref, attachment: Ref) -> Option<Vec3> {
+    let kept = |of: Ref, name: &str| {
+        vec3_of(doc.prop(roblox_editor_core::default_scripts::child_named(doc, of, name)?, "Value"))
+    };
+    let made = kept(part, "OriginalSize").filter(|size| size.min_element() > 0.0)?;
+    Some(kept(attachment, "OriginalPosition")? * vec3_of(doc.prop(part, "Size"))? / made)
+}
+
+/// The fitted layered clothing of the character `model` (queued on first ask).
+/// Layers are fitted one by one and kept by all that goes into them, so who
+/// puts one more on, or wears what another wears, gets the rest at once.
+pub fn fitted(doc: &Document, model: Ref) -> Lookup {
+    let Some(Outfit { parts, body, handles, layers, posed }) = outfit(doc, model) else {
         return Lookup::None;
-    }
-    layers.sort_by_key(|l| l.order);
-    let key = format!(
-        "{model:?}|{}|{}",
-        targets
-            .iter()
-            .map(|t| format!("{:?}:{}:{}", t.part, t.mesh, t.cage))
-            .collect::<Vec<_>>()
-            .join(","),
-        layers
-            .iter()
-            .map(|l| format!(
-                "{:?}:{}:{}:{}:{}:{}:{:?}",
-                l.handle, l.mesh, l.inner, l.outer, l.order, l.puffiness, l.auto_skin
-            ))
-            .collect::<Vec<_>>()
-            .join(",")
-    );
-    let mut s = states().lock().unwrap_or_else(|e| e.into_inner());
-    match s.get(&key) {
-        Some(State::Ready(f)) => return Lookup::Ready(f.clone()),
-        Some(State::Pending) => return Lookup::Pending,
-        Some(State::Awaiting(seen)) if *seen == roblox_editor_core::studio_vfs::rbx_asset_inserts() => {
-            return Lookup::Pending
-        }
-        Some(State::Failed(e)) => return Lookup::Failed(e.clone()),
-        Some(State::Awaiting(_)) | None => {}
-    }
-    s.insert(key.clone(), State::Pending);
-    drop(s);
-    let job = Job { targets, layers };
-    #[cfg(not(target_arch = "wasm32"))]
-    std::thread::Builder::new()
-        .name("layered clothing".into())
-        .spawn(move || {
-            let st = finished(&job, &job.contents());
-            states()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(key, st);
-            GENERATION.fetch_add(1, Ordering::Relaxed);
-        })
-        .ok();
-    #[cfg(target_arch = "wasm32")]
-    wasm_bindgen_futures::spawn_local(async move {
-        let ids = job.contents();
-        for id in &ids {
-            let _ = roblox_editor_core::assets::prefetch_content_async(id).await;
-        }
-        roblox_editor_core::studio_vfs::sleep_ms(0).await;
-        let st = finished(&job, &ids);
-        states()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(key, st);
-        GENERATION.fetch_add(1, Ordering::Relaxed);
-    });
-    Lookup::Pending
-}
-
-fn mesh(id: &str) -> Result<roblox_editor_core::mesh::MeshData, String> {
-    let b = roblox_editor_core::assets::content_blocking(id)?;
-    roblox_editor_core::mesh::parse(&b).map_err(|e| format!("{id}: {e}"))
-}
-
-/// A cage's distinct vertices (position, uv), welded from the triangle list.
-fn cage_points(m: &roblox_editor_core::mesh::MeshData) -> Vec<(Vec3, Vec2)> {
-    let mut seen = HashMap::new();
-    let mut out = Vec::new();
-    for (p, uv) in m.positions.iter().zip(&m.uvs) {
-        let k = (
-            (p.x * 1e4) as i64,
-            (p.y * 1e4) as i64,
-            (p.z * 1e4) as i64,
-            (uv.x * 1e5) as i64,
-            (uv.y * 1e5) as i64,
-        );
-        if seen.insert(k, ()).is_none() {
-            out.push((*p, *uv));
-        }
-    }
-    out
-}
-
-/// Mesh-space point → world, the way a MeshPart stretches its mesh: the
-/// part's Size over the render mesh's own extent (`fit`), then `origin` in
-/// the part, then the part.
-fn place(xf: &Xform, origin: &Xform, fit: Vec3, p: Vec3) -> Vec3 {
-    xf.apply(origin.apply(p * fit))
-}
-
-fn fit_scale(size: Vec3, initial_size: Option<Vec3>, m: &roblox_editor_core::mesh::MeshData) -> Vec3 {
-    let base = initial_size.unwrap_or_else(|| m.max - m.min);
-    size / base.max(Vec3::splat(1e-4))
-}
-
-/// UV key for pairing template vertices.
-fn uv_key(uv: Vec2) -> (i64, i64) {
-    ((uv.x * 1e4).round() as i64, (uv.y * 1e4).round() as i64)
-}
-
-/// Applies Studio's `Puffiness` interpolation to an expanded outer-cage vertex:
-/// positive puffiness lerps from the previous surface toward the expanded outer
-/// cage (`1.0` = full expansion, `0.0` = flush with previous surface); negative
-/// puffiness compresses from the previous surface toward the base body cage.
-fn apply_puffiness(prev: Vec3, expanded: Vec3, base: Vec3, puffiness: f32) -> Vec3 {
-    if puffiness >= 0.0 {
-        prev.lerp(expanded, puffiness)
-    } else {
-        prev.lerp(base, -puffiness)
-    }
-}
-
-/// Minimum outer-vs-inner displacement squared (`1e-3` studs) for a cage vertex
-/// to count as covered by a garment layer.
-const COVER_EPS_SQ: f32 = 1e-6;
-
-/// A cage the next layer fits onto: world positions, uvs, owning part.
-struct Surface {
-    points: Vec<Vec3>,
-    uvs: Vec<Vec2>,
-    parts: Vec<usize>,
-}
-
-fn nearest_k(points: &[Vec3], p: Vec3, k: usize) -> Vec<(usize, f32)> {
-    let mut best: Vec<(usize, f32)> = Vec::with_capacity(k + 1);
-    for (i, q) in points.iter().enumerate() {
-        let d = q.distance_squared(p);
-        if best.len() < k || d < best[best.len() - 1].1 {
-            let at = best.partition_point(|b| b.1 <= d);
-            best.insert(at, (i, d));
-            best.truncate(k);
-        }
-    }
-    best
-}
-
-fn fit(job: &Job) -> Result<Fitted, String> {
-    // Body cages in world space.
-    let mut surface = Surface {
-        points: Vec::new(),
-        uvs: Vec::new(),
-        parts: Vec::new(),
     };
-    let parts: Vec<(Ref, Xform)> = job.targets.iter().map(|t| (t.part, t.xf)).collect();
-    for (ti, t) in job.targets.iter().enumerate() {
-        let render = mesh(&t.mesh)?;
-        let cage = mesh(&t.cage)?;
-        let s = fit_scale(t.size, t.initial_size, &render);
-        for (p, uv) in cage_points(&cage) {
-            surface.points.push(place(&t.xf, &t.origin, s, p));
-            surface.uvs.push(uv);
-            surface.parts.push(ti);
+    let who = format!("{}:{model:?}", doc.id);
+    let files = wrap_fit::files(&body, &layers);
+    let clothes = format!("{parts:?}{handles:?}{files:?}");
+    let mut key = wrap_fit::body_key(&body, posed.as_deref());
+    let mut under: Option<Arc<Worn>> = None;
+    let mut fit = Fitted { garments: Vec::new(), matched: Vec::new() };
+    for (handle, mut layer) in handles.into_iter().zip(layers) {
+        key = layer.key(&key, posed.is_some());
+        // (a body in a pose has moved on since its first layer was fitted)
+        let on = layer.attached.unwrap_or(0);
+        if let Some(then) = under.as_ref().map(|worn| worn.body.frames[on]).filter(|then| *then != body[on].xf) {
+            let place = body[on].xf.to_local(&layer.xf);
+            layer.xf = Xform { pos: then.apply(place.pos), rot: then.rot * place.rot };
         }
-    }
-    let base_points = surface.points.clone();
-    // Static UV index over the body's composed template cage (kept in place across
-    // layers so uncovered regions never drift or drop template vertices).
-    let by_uv: HashMap<(i64, i64), usize> = surface
-        .uvs
-        .iter()
-        .enumerate()
-        .map(|(i, uv)| (uv_key(*uv), i))
-        .collect();
-    let mut pieces = Vec::new();
-    let mut garments = Vec::new();
-    let mut matched = Vec::new();
-    for l in &job.layers {
-        let render = mesh(&l.mesh)?;
-        let inner = mesh(&l.inner)?;
-        let outer = mesh(&l.outer)?;
-        let s = fit_scale(l.size, l.initial_size, &render);
-        // Inner cage: where it is, and where its template point is on the target.
-        let inner_pts = cage_points(&inner);
-        let mut rest = Vec::with_capacity(inner_pts.len());
-        let mut goal = Vec::with_capacity(inner_pts.len());
-        let mut owner = Vec::with_capacity(inner_pts.len());
-        let mut hits = 0;
-        let mut on_target = Vec::with_capacity(inner_pts.len());
-        let mut matched_inner: HashMap<(i64, i64), (Vec3, usize)> = HashMap::new();
-        for (p, uv) in &inner_pts {
-            let at = place(&l.xf, &l.inner_origin, s, *p);
-            let k = uv_key(*uv);
-            let j = match by_uv.get(&k) {
-                Some(&j) => {
-                    hits += 1;
-                    on_target.push(true);
-                    matched_inner.insert(k, (at, j));
-                    j
-                }
-                // Not on the template: the nearest target point by UV (used only
-                // by the IDW fallback / part-ownership lookup, not RBF centres).
-                None => {
-                    on_target.push(false);
-                    surface
-                        .uvs
-                        .iter()
-                        .enumerate()
-                        .min_by(|a, b| {
-                            a.1.distance_squared(*uv)
-                                .total_cmp(&b.1.distance_squared(*uv))
-                        })
-                        .map(|(j, _)| j)
-                        .unwrap_or(0)
-                }
-            };
-            rest.push(at);
-            goal.push(surface.points.get(j).copied().unwrap_or(at));
-            owner.push(surface.parts.get(j).copied().unwrap_or(0));
-        }
-        matched.push((hits, inner_pts.len()));
-        if rest.is_empty() {
-            continue;
-        }
-        // Studio's layered-clothing cage field (cage_rbf.rs): solve a single
-        // inner-cage RBF from matched template inner vertices to the current
-        // surface, then evaluate it on both the garment's render mesh and its
-        // covered outer-cage vertices (those displaced from the inner cage).
-        // Because the inner-cage RBF includes a linear polynomial, garment
-        // thickness and flare scale and rotate with the body's local shape
-        // instead of clamping to unscaled mannequin offsets, while also solving
-        // a ~2x smaller (8x faster) system per layer.
-        let outer_pts = cage_points(&outer);
-        let mut covered_by_surf: HashMap<usize, (Vec3, f32)> = HashMap::new();
-        for (p, uv) in &outer_pts {
-            let at_out = place(&l.xf, &l.outer_origin, s, *p);
-            if let Some(&(at_in, surf_idx)) = matched_inner.get(&uv_key(*uv)) {
-                let d2 = at_out.distance_squared(at_in);
-                if d2 > COVER_EPS_SQ {
-                    match covered_by_surf.get_mut(&surf_idx) {
-                        Some(entry) if d2 > entry.1 => *entry = (at_out, d2),
-                        None => {
-                            covered_by_surf.insert(surf_idx, (at_out, d2));
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
-        let covered_outer: Vec<(usize, Vec3)> = covered_by_surf
-            .into_iter()
-            .map(|(surf_idx, (at_out, _))| (surf_idx, at_out))
-            .collect();
-        let corner_world: Vec<Vec3> = render
-            .positions
-            .iter()
-            .map(|p| l.xf.apply((*p - (render.min + render.max) * 0.5) * s))
-            .collect();
-        let rbf_fit = {
-            let mut c_rest = Vec::with_capacity(hits);
-            let mut c_goal = Vec::with_capacity(hits);
-            for k in 0..inner_pts.len() {
-                if on_target[k] {
-                    c_rest.push(rest[k]);
-                    c_goal.push(goal[k]);
-                }
-            }
-            // Each distinct render vertex once, followed by the covered outer-cage points.
-            let mut uniq: Vec<Vec3> = Vec::new();
-            let mut at: HashMap<[u32; 3], usize> = HashMap::new();
-            let corner_ix: Vec<usize> = corner_world
-                .iter()
-                .map(|p| *at.entry(p.to_array().map(f32::to_bits)).or_insert_with(|| {
-                    uniq.push(*p);
-                    uniq.len() - 1
-                }))
-                .collect();
-            let nu = uniq.len();
-            uniq.extend(covered_outer.iter().map(|(_, p)| *p));
-            roblox_editor_core::cage_rbf::fit_points(&c_rest, &c_goal, &uniq).map(|q| {
-                let corners: Vec<Vec3> = corner_ix.iter().map(|i| q[*i]).collect();
-                (corners, q[nu..].to_vec())
-            })
+        let job = || Fitting {
+            under: under.clone().map_or_else(|| Under::Body(body.clone()), Under::Worn),
+            layer,
+            files: files.clone(),
         };
-        // Fit a point bound to the inner cage: where it goes, its main
-        // body part and its weight per body part (target index, weight).
-        let fit_weighted = |p: Vec3| -> (Vec3, usize, Vec<(usize, f32)>) {
-            let near = nearest_k(&rest, p, 4);
-            let ws: Vec<f32> = near.iter().map(|(_, d)| 1.0 / (d + 1e-6)).collect();
-            let total: f32 = ws.iter().sum();
-            let (mut base, mut to) = (Vec3::ZERO, Vec3::ZERO);
-            let mut per: Vec<(usize, f32)> = Vec::new();
-            for ((i, _), w) in near.iter().zip(&ws) {
-                base += rest[*i] * (w / total);
-                to += goal[*i] * (w / total);
-                let o = owner[*i];
-                match per.iter_mut().find(|e| e.0 == o) {
-                    Some(e) => e.1 += w / total,
-                    None => per.push((o, w / total)),
-                }
-            }
-            (to + (p - base), owner[near[0].0], per)
+        let worn = match Fitting::desk().ask(&key, Some(&who), job) {
+            Some(Ok(worn)) => worn,
+            Some(Err(e)) => return Lookup::Failed(e),
+            None => return worn_before(&who, &clothes).map_or(Lookup::Pending, Lookup::Refitting),
         };
-        // Compute fitted world positions, per-part skin weights, and post-RBF
-        // deformed normals in one pass (avoids evaluating fit_weighted twice).
-        let n_corners = render.positions.len();
-        let mut pos_w = Vec::with_capacity(n_corners);
-        let mut primary_owner = Vec::with_capacity(n_corners);
-        let mut infl: Vec<Vec<(usize, f32)>> = Vec::with_capacity(n_corners);
-        let mut weight_by_part = vec![0f32; parts.len()];
-        // The garment's own weights (Studio, AutoSkin Disabled: sleeve
-        // markers weighted to the upper arm stay with it when the elbow
-        // bends): each mesh bone is the body part of the same name, a
-        // bone with no such part its nearest named ancestor's.
-        let own = render.skin.as_ref().filter(|_| l.auto_skin != AutoSkin::EnabledOverride);
-        let bone_part: Vec<Option<usize>> = own
-            .map(|sk| {
-                (0..sk.bones.len())
-                    .map(|b| {
-                        let mut at = Some(b);
-                        while let Some(i) = at {
-                            if let Some(t) = job.targets.iter().position(|t| t.name == sk.bones[i].name) {
-                                return Some(t);
-                            }
-                            at = sk.bones[i].parent;
-                        }
-                        None
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        let fallback = job
-            .targets
-            .iter()
-            .position(|t| t.name == "LowerTorso")
-            .or_else(|| job.targets.iter().position(|t| t.name == "UpperTorso"))
-            .unwrap_or(0);
-        for i in 0..n_corners {
-            let (q, o, mut per) = fit_weighted(corner_world[i]);
-            let q = rbf_fit.as_ref().map_or(q, |(f, _)| f[i]);
-            if let Some(sk) = own {
-                // Raw u8/255 weights, as a skinned MeshPart uses them.
-                per.clear();
-                for k in 0..4 {
-                    let (b, w) = (sk.corner_bones[i][k] as usize, sk.corner_weights[i][k]);
-                    if w <= 0.0 || b >= sk.bones.len() {
-                        continue;
-                    }
-                    let t = bone_part[b].unwrap_or(fallback);
-                    match per.iter_mut().find(|e| e.0 == t) {
-                        Some(e) => e.1 += w,
-                        None => per.push((t, w)),
-                    }
-                }
-                for e in &per {
-                    weight_by_part[e.0] += e.1;
-                }
-            } else {
-                per.sort_by(|a, b| b.1.total_cmp(&a.1));
-                per.truncate(4);
-                let t: f32 = per.iter().map(|e| e.1).sum();
-                for e in &mut per {
-                    e.1 /= t.max(1e-6);
-                    weight_by_part[e.0] += e.1;
-                }
-            }
-            pos_w.push(q);
-            primary_owner.push(o);
-            infl.push(per);
-        }
-        let src_nrm_w: Vec<Vec3> = (0..n_corners)
-            .map(|i| (l.xf.rot * render.normals.get(i).copied().unwrap_or(Vec3::Y)).normalize_or_zero())
-            .collect();
-        let nrm_w = deformed_normals(&corner_world, &src_nrm_w, &pos_w);
-
-        // The garment itself, cut by body part.
-        let mut by_part: HashMap<usize, Piece> = HashMap::new();
-        for tri in 0..n_corners / 3 {
-            let i0 = tri * 3;
-            let o = if primary_owner[i0 + 1] == primary_owner[i0 + 2] {
-                primary_owner[i0 + 1]
-            } else {
-                primary_owner[i0]
-            };
-            let (part, pxf) = parts[o];
-            let inv = pxf.inverse();
-            let piece = by_part.entry(o).or_insert_with(|| Piece {
-                part,
-                handle: l.handle,
-                positions: Vec::new(),
-                normals: Vec::new(),
-                uvs: Vec::new(),
-            });
-            for k in 0..3 {
-                let i = i0 + k;
-                piece.positions.push(inv.apply(pos_w[i]));
-                piece.normals.push((inv.rot * nrm_w[i]).normalize_or_zero());
-                piece
-                    .uvs
-                    .push(render.uvs.get(i).copied().unwrap_or_default());
-            }
-        }
-        pieces.extend(by_part.into_values());
-        // The same garment as one mesh skinned to the body parts.
-        {
-            // Drawn with the part the accessory is held to (scene.rs redraws
-            // that part when the others move), else the one with most weight.
-            let main = l
-                .attached
-                .and_then(|a| parts.iter().position(|p| p.0 == a))
-                .unwrap_or_else(|| (0..parts.len()).max_by(|a, b| weight_by_part[*a].total_cmp(&weight_by_part[*b])).unwrap_or(0));
-            let (owner_ref, owner_xf) = parts[main];
-            let inv = owner_xf.inverse();
-            let local: Vec<Vec3> = pos_w.iter().map(|p| inv.apply(*p)).collect();
-            let (lo, hi) = local.iter().fold((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)), |(a, b), p| (a.min(*p), b.max(*p)));
-            let center = (lo + hi) * 0.5;
-            let extent = (hi - lo).max(Vec3::splat(1e-4));
-            // Bones: the body parts used, at their place in the owner's space.
-            let used: Vec<usize> = (0..parts.len()).filter(|i| weight_by_part[*i] > 0.0 || *i == main).collect();
-            let bones: Vec<roblox_editor_core::mesh::SkinBone> = used
-                .iter()
-                .map(|&i| {
-                    // (skin.rs binds at pos − center: the garment's own centre frame)
-                    let b = parts[i].1;
-                    let x = Xform { pos: inv.apply(b.pos), rot: inv.rot * b.rot };
-                    roblox_editor_core::mesh::SkinBone { name: format!("{:?}", parts[i].0), parent: None, rot: x.rot, pos: x.pos }
-                })
-                .collect();
-            let corner_bones = infl
-                .iter()
-                .map(|per| {
-                    let mut ids = [0u16; 4];
-                    for (k, e) in per.iter().enumerate() {
-                        ids[k] = used.iter().position(|u| *u == e.0).unwrap_or(0) as u16;
-                    }
-                    ids
-                })
-                .collect();
-            let corner_weights = infl
-                .iter()
-                .map(|per| {
-                    let mut ws = [0f32; 4];
-                    for (k, e) in per.iter().enumerate() {
-                        ws[k] = e.1;
-                    }
-                    ws
-                })
-                .collect();
-            let n = local.len();
-            let base = crate::skin::Base {
-                positions: local.iter().map(|p| (*p - center) / extent).collect(),
-                normals: (0..n)
-                    .map(|i| (inv.rot * nrm_w[i]).normalize_or_zero() * extent)
-                    .collect(),
-                uvs: (0..n).map(|i| render.uvs.get(i).copied().unwrap_or_default()).collect(),
-                colors: Vec::new(),
-                extent,
-                center,
-                skin: roblox_editor_core::mesh::Skin {
-                    bones,
-                    corner_bones,
-                    corner_weights,
-                    corner_vertex: (0..n as u32).collect(),
-                    vertex_bones: Vec::new(),
-                    vertex_weights: Vec::new(),
-                },
-                firsts: (0..n as u32).collect(),
-                corner_unique: (0..n as u32).collect(),
-                facs: None,
-                whole: true,
-            };
-            garments.push(Garment {
-                handle: l.handle,
-                owner: owner_ref,
-                base: Arc::new(base),
-                parts: used.iter().map(|&i| parts[i]).collect(),
-                key: format!("wrap:{}:{:?}", GENERATION.load(Ordering::Relaxed), l.handle),
+        fit.matched.push(worn.matched);
+        if let Some(garment) = &worn.garment {
+            fit.garments.push(Garment {
+                handle,
+                owner: parts[garment.owner],
+                base: garment.base.clone(),
+                parts: garment.bones.iter().map(|&i| (parts[i as usize], worn.body.frames[i as usize])).collect(),
+                key: format!("wrap:{key}"),
             });
         }
-        // Advance only the template vertices covered by this layer's outer cage
-        // (scaled by Puffiness), carrying uncovered body regions forward
-        // unchanged so unrelated layers (e.g. shoes, jackets) never drift or
-        // corrupt the surface worn by subsequent layers (e.g. skirts).
-        for (k, &(surf_idx, at_out)) in covered_outer.iter().enumerate() {
-            let expanded = match &rbf_fit {
-                Some((_, f)) => f[k],
-                None => fit_weighted(at_out).0,
-            };
-            let prev = surface.points[surf_idx];
-            surface.points[surf_idx] =
-                apply_puffiness(prev, expanded, base_points[surf_idx], l.puffiness);
-        }
+        under = Some(worn);
     }
-    Ok(Fitted { pieces, garments, matched })
+    let fit = Arc::new(fit);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    // (the fittings themselves are held by what is drawn with them)
+    last.retain(|_, (_, fit)| fit.strong_count() > 0);
+    last.insert(who, (clothes, Arc::downgrade(&fit)));
+    Lookup::Ready(fit)
 }
 
-/// Recomputes vertex normals after non-rigid RBF cage deformation by rotating
-/// each authored vertex normal with its incident triangles' local tangent-frame
-/// deformation rotation (`D * S^T`), weighted by deformed triangle area and
-/// welded across coincident corners sharing the same authored normal (preserving
-/// both smooth curved cloth and crisp authored hard edges, and bit-exact when
-/// undeformed). Runs once during background fit (zero per-frame cost).
-fn deformed_normals(src_pos: &[Vec3], src_nrm: &[Vec3], dst_pos: &[Vec3]) -> Vec<Vec3> {
-    let n = src_pos.len();
-    if n < 3 || src_nrm.len() != n || dst_pos.len() != n {
-        return src_nrm.to_vec();
-    }
-    let key_of = |i: usize| -> ([i64; 3], [i32; 3]) {
-        let p = src_pos[i];
-        let nn = src_nrm[i];
-        (
-            [
-                (p.x * 1e4).round() as i64,
-                (p.y * 1e4).round() as i64,
-                (p.z * 1e4).round() as i64,
-            ],
-            [
-                (nn.x * 100.0).round() as i32,
-                (nn.y * 100.0).round() as i32,
-                (nn.z * 100.0).round() as i32,
-            ],
-        )
-    };
-    let mut keys = Vec::with_capacity(n);
-    let mut accum: HashMap<([i64; 3], [i32; 3]), Vec3> = HashMap::with_capacity(n / 2);
-    for i in 0..n {
-        keys.push(key_of(i));
-    }
-    for tri in 0..n / 3 {
-        let i0 = tri * 3;
-        let sa = src_pos[i0 + 1] - src_pos[i0];
-        let sb = src_pos[i0 + 2] - src_pos[i0];
-        let sn_raw = sa.cross(sb);
-        let da = dst_pos[i0 + 1] - dst_pos[i0];
-        let db = dst_pos[i0 + 2] - dst_pos[i0];
-        let dn_raw = da.cross(db);
-        let area = dn_raw.length();
-        let rot = if sn_raw.length_squared() > 1e-12
-            && area > 1e-6
-            && sa.length_squared() > 1e-12
-            && da.length_squared() > 1e-12
-        {
-            let ns = sn_raw.normalize();
-            let us = sa.normalize();
-            let vs = ns.cross(us);
-            let nd = dn_raw / area;
-            let ud = da.normalize();
-            let vd = nd.cross(ud);
-            let s_mat = glam::Mat3::from_cols(us, vs, ns);
-            let d_mat = glam::Mat3::from_cols(ud, vd, nd);
-            d_mat * s_mat.transpose()
-        } else {
-            glam::Mat3::IDENTITY
-        };
-        let w = area.max(1e-6);
-        for k in 0..3 {
-            let idx = i0 + k;
-            let rotated = rot * src_nrm[idx];
-            *accum.entry(keys[idx]).or_insert(Vec3::ZERO) += rotated * w;
-        }
-    }
-    (0..n)
-        .map(|i| {
-            let sum = accum.get(&keys[i]).copied().unwrap_or(src_nrm[i]);
-            if sum.length_squared() > 1e-12 {
-                sum.normalize()
-            } else {
-                src_nrm[i].normalize_or_zero()
-            }
-        })
-        .collect()
+/// Each character's last fitting and the clothes in it.
+static LAST: LazyLock<Mutex<HashMap<String, (String, Weak<Fitted>)>>> = LazyLock::new(Default::default);
+
+/// The fitting `who` still wears of the same `clothes`.
+fn worn_before(who: &str, clothes: &str) -> Option<Arc<Fitted>> {
+    let last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    last.get(who).filter(|(worn, _)| worn == clothes).and_then(|(_, fit)| fit.upgrade())
+}
+
+/// Forgets the clothing of the place that was open.
+pub(crate) fn release() {
+    Fitting::desk().clear();
+    LAST.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    wrap_fit::release();
 }
 
 /// This frame's palette for a garment (bone i: its body part's motion since
-/// the fitting, in the garment's centre frame), or None while every part
-/// keeps its fitting-time place relative to the owner.
+/// the fitting, in the garment's centre frame).
 pub fn garment_palette(doc: &Document, g: &Garment) -> Option<Vec<Xform>> {
     let owner_now = xform_of(doc, g.owner)?;
     let owner_fit = g.parts.iter().find(|p| p.0 == g.owner).map(|p| p.1)?;
     let (oi, fi) = (owner_now.inverse(), owner_fit.inverse());
     let c = g.base.center;
-    let mut moved = false;
     let mut out = Vec::with_capacity(g.parts.len());
     for (part, fit) in &g.parts {
         let now = xform_of(doc, *part).unwrap_or(*fit);
@@ -995,10 +531,8 @@ pub fn garment_palette(doc: &Document, g: &Garment) -> Option<Vec<Xform>> {
         let b = Xform { pos: fi.apply(fit.pos), rot: fi.rot * fit.rot };
         let bi = b.inverse();
         let m = Xform { pos: a.apply(bi.pos), rot: a.rot * bi.rot };
-        moved |= m.pos.length_squared() > 1e-10 || !m.rot.abs_diff_eq(glam::Mat3::IDENTITY, 1e-6);
         out.push(Xform { pos: m.rot * c + m.pos - c, rot: m.rot });
     }
-    let _ = moved;
     Some(out)
 }
 
@@ -1006,29 +540,6 @@ pub fn garment_palette(doc: &Document, g: &Garment) -> Option<Vec<Xform>> {
 mod tests {
     use super::*;
     use rbx_dom_weak::{InstanceBuilder, WeakDom};
-
-    #[test]
-    fn deformed_normals_preserve_identity_and_rotate_with_bend() {
-        let src_pos = vec![
-            Vec3::new(0.0, 0.0, 0.0),
-            Vec3::new(1.0, 0.0, 0.0),
-            Vec3::new(0.0, 0.0, 1.0),
-        ];
-        let src_nrm = vec![Vec3::Y; 3];
-        // Undeformed: bit-exact preservation.
-        let same = deformed_normals(&src_pos, &src_nrm, &src_pos);
-        for n in &same {
-            assert!((*n - Vec3::Y).length() < 1e-5, "undeformed normal drifted: {n:?}");
-        }
-        // Rotated 90 deg around X so +Y becomes +Z (or -Z): normal must follow.
-        let rot = glam::Mat3::from_rotation_x(std::f32::consts::FRAC_PI_2);
-        let dst_pos: Vec<Vec3> = src_pos.iter().map(|&p| rot * p).collect();
-        let bent = deformed_normals(&src_pos, &src_nrm, &dst_pos);
-        let expected = rot * Vec3::Y;
-        for n in &bent {
-            assert!((*n - expected).length() < 1e-5, "expected {expected:?}, got {n:?}");
-        }
-    }
 
     #[test]
     fn is_layered_handle_accepts_mannequin_with_wrap_target() {
@@ -1043,22 +554,6 @@ mod tests {
         let _layer = dom.insert(handle, InstanceBuilder::new("WrapLayer").with_name("WrapLayer"));
         let doc = Document::from_play_dom(dom, "wrap_test".into());
         assert!(is_layered_handle(&doc, handle), "WrapLayer on non-Humanoid Model with WrapTarget must fit");
-    }
-
-    #[test]
-    fn apply_puffiness_interpolates_positive_and_negative() {
-        let base = Vec3::new(0.0, 0.0, 1.0);
-        let prev = Vec3::new(0.0, 0.0, 1.2);
-        let expanded = Vec3::new(0.0, 0.0, 1.6);
-        assert!((apply_puffiness(prev, expanded, base, 1.0) - expanded).length() < 1e-6);
-        assert!((apply_puffiness(prev, expanded, base, 0.0) - prev).length() < 1e-6);
-        assert!(
-            (apply_puffiness(prev, expanded, base, 0.5) - Vec3::new(0.0, 0.0, 1.4)).length() < 1e-6
-        );
-        assert!(
-            (apply_puffiness(prev, expanded, base, -0.5) - Vec3::new(0.0, 0.0, 1.1)).length() < 1e-6
-        );
-        assert!((apply_puffiness(prev, expanded, base, -1.0) - base).length() < 1e-6);
     }
 
     #[test]
@@ -1082,5 +577,214 @@ mod tests {
             "expected 2x scaled flare (3, 0, -3), got {:?}",
             fitted[0]
         );
+    }
+
+    /// A ball as a text mesh; `u` is where its half of the template begins.
+    fn ball(center: Vec3, radius: Vec3, u: f32) -> String {
+        const N: usize = 8;
+        let corner = |i: usize, j: usize| {
+            let (a, b) = (i as f32 / N as f32, j as f32 / N as f32);
+            let (turn, rise) = (a * std::f32::consts::TAU, (b - 0.5) * 3.0);
+            let out = Vec3::new(turn.cos() * rise.cos(), rise.sin(), turn.sin() * rise.cos());
+            let at = center + out * radius;
+            format!("[{},{},{}][{},{},{}][{},{},0]", at.x, at.y, at.z, out.x, out.y, out.z, u + a * 0.4, b)
+        };
+        let quad = |i, j| [(i, j), (i + 1, j), (i + 1, j + 1), (i, j), (i + 1, j + 1), (i, j + 1)].map(|(i, j)| corner(i, j)).concat();
+        (0..N).flat_map(|i| (0..N).map(move |j| (i, j))).map(|(i, j)| quad(i, j)).collect()
+    }
+
+    fn mesh(id: &str, balls: &[(Vec3, Vec3, f32)]) -> String {
+        let id = format!("rbxtemp://wrap-test/{id}");
+        let text = balls.iter().map(|(center, radius, u)| ball(*center, *radius, *u)).collect::<String>();
+        let bytes = format!("version 1.01\n{}\n{text}", balls.len() * 128).into_bytes();
+        roblox_editor_core::assets::register_generated(&id, bytes);
+        id
+    }
+
+    fn cframe(xf: Xform) -> Variant {
+        Variant::CFrame(xf.to_cframe())
+    }
+
+    fn at(x: f32, y: f32, z: f32) -> Xform {
+        Xform { pos: Vec3::new(x, y, z), rot: glam::Mat3::IDENTITY }
+    }
+
+    fn times(a: Xform, b: Xform) -> Xform {
+        Xform { pos: a.apply(b.pos), rot: a.rot * b.rot }
+    }
+
+    const UP: Vec3 = Vec3::new(0.0, 1.0, 0.0);
+
+    /// A character of two parts in a two-layer outfit, at `place` with its
+    /// upper half turned by `bend`. `test` keeps the fittings of tests apart.
+    fn character(dom: &mut WeakDom, test: &str, place: Xform, bend: f32, size: f32, rigged: bool) -> Ref {
+        let vec3 = |v: Vec3| Variant::Vector3(rbx_dom_weak::types::Vector3::new(v.x, v.y, v.z));
+        let url = |id: String| Variant::ContentId(id.as_str().into());
+        let id = |name: &str| format!("{test}-{name}");
+        let (half, grown) = (Vec3::splat(0.5), Vec3::new(size, 1.0, size));
+        let root = dom.root_ref();
+        let model = dom.insert(root, InstanceBuilder::new("Model"));
+        dom.insert(model, InstanceBuilder::new("Humanoid"));
+        let hinge = times(at(0.0, 0.5, 0.0), Xform { pos: Vec3::ZERO, rot: glam::Mat3::from_rotation_x(bend) });
+        let upper = times(times(place, hinge), at(0.0, 0.5, 0.0));
+        let mut part = |name: &str, xf: Xform, socket: f32, u: f32| {
+            let shape = mesh(&id("body"), &[(Vec3::ZERO, half, 0.0)]);
+            let cage = mesh(&id(name), &[(Vec3::ZERO, half * 1.02, u)]);
+            let builder = InstanceBuilder::new("MeshPart").with_name(name).with_property("CFrame", cframe(xf));
+            let part = dom.insert(model, builder.with_property("Size", vec3(grown)).with_property("MeshId", url(shape)));
+            dom.insert(part, InstanceBuilder::new("WrapTarget").with_property("CageMeshId", url(cage)));
+            if rigged {
+                let waist = InstanceBuilder::new("Attachment").with_name("WaistRigAttachment");
+                dom.insert(part, waist.with_property("CFrame", cframe(at(0.0, socket, 0.0))));
+            }
+            part
+        };
+        part("LowerTorso", place, 0.5, 0.0);
+        let torso = part("UpperTorso", upper, -0.5, 0.5);
+        for (order, width) in [(1, 1.2), (2, 1.3)] {
+            let both = |scale: f32| [(-UP * 0.5, half * scale, 0.0), (UP * 0.5, half * scale, 0.5)];
+            let accessory = dom.insert(model, InstanceBuilder::new("Accessory"));
+            let name = format!("cloth{order}");
+            let builder = InstanceBuilder::new("MeshPart").with_name("Handle").with_property("MeshId", url(mesh(&id(&name), &both(width))));
+            let bounds = Vec3::new(width, 1.0 + width, width);
+            let builder = builder.with_property("Size", vec3(bounds)).with_property("CFrame", cframe(times(upper, at(0.0, -0.5, 0.0))));
+            let handle = dom.insert(accessory, builder);
+            let layer = InstanceBuilder::new("WrapLayer").with_property("Order", Variant::Int32(order));
+            let layer = layer.with_property("ReferenceMeshId", url(mesh(&id("inner"), &both(1.05))));
+            dom.insert(handle, layer.with_property("CageMeshId", url(mesh(&id(&format!("outer{order}")), &both(width + 0.05)))));
+            let weld = InstanceBuilder::new("Weld").with_property("Part0", Variant::Ref(handle)).with_property("Part1", Variant::Ref(torso));
+            dom.insert(handle, weld.with_property("C0", cframe(at(0.0, 0.5, 0.0))));
+        }
+        model
+    }
+
+    fn wait(doc: &Document, model: Ref) -> Arc<Fitted> {
+        for _ in 0..20_000 {
+            match fitted(doc, model) {
+                Lookup::Ready(fit) => return fit,
+                Lookup::Pending | Lookup::Refitting(_) => std::thread::sleep(std::time::Duration::from_millis(1)),
+                Lookup::Failed(e) => panic!("{e}"),
+                Lookup::None => panic!("no clothing"),
+            }
+        }
+        panic!("not fitted");
+    }
+
+    fn scene(build: impl FnOnce(&mut WeakDom) -> Vec<Ref>) -> (Document, Vec<Ref>) {
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let models = build(&mut dom);
+        (Document::from_play_dom(dom, "wrap_test".into()), models)
+    }
+
+    #[test]
+    fn who_wears_the_same_shares_the_fitting() {
+        let (mut doc, models) = scene(|dom| {
+            let turned = Xform { pos: Vec3::new(500.0, 3.0, -70.0), rot: glam::Mat3::from_rotation_y(1.0) };
+            vec![
+                character(dom, "same", at(0.0, 0.0, 0.0), 0.0, 1.0, true),
+                character(dom, "same", turned, 0.7, 1.0, true),
+                character(dom, "same", at(9.0, 0.0, 0.0), 0.0, 1.5, true),
+            ]
+        });
+        let [one, other, big] = [0, 1, 2].map(|i| wait(&doc, models[i]));
+        assert_eq!(one.garments.len(), 2);
+        assert!(one.matched.iter().all(|(found, all)| found == all && *all > 0));
+        for (a, b) in one.garments.iter().zip(&other.garments) {
+            assert!(Arc::ptr_eq(&a.base, &b.base) && a.key == b.key);
+            // Each is bound to its own character.
+            assert_ne!(a.handle, b.handle);
+            assert!(b.parts.iter().all(|(part, _)| doc.dom.get_by_ref(*part).unwrap().parent() == models[1]));
+            // At rest the garment is where it was fitted.
+            for bone in garment_palette(&doc, a).unwrap() {
+                assert!(bone.pos.length() < 1e-4, "{bone:?}");
+            }
+        }
+        // Each keeps the old fitting on until the one for its new size is in.
+        doc.set_prop_live(one.garments[0].parts[0].0, rbx_dom_weak::ustr("Size"), Variant::Vector3(rbx_dom_weak::types::Vector3::new(1.7, 1.0, 1.7)));
+        assert!(matches!(fitted(&doc, models[0]), Lookup::Refitting(old) if Arc::ptr_eq(&old, &one)));
+        assert!(!Arc::ptr_eq(&wait(&doc, models[0]).garments[0].base, &one.garments[0].base));
+        // Another size is another fitting.
+        assert!(!Arc::ptr_eq(&one.garments[0].base, &big.garments[0].base));
+        assert!(big.garments[0].base.extent.x > one.garments[0].base.extent.x * 1.4);
+    }
+
+    #[test]
+    fn a_rig_attachment_moved_without_its_joint_moves_no_clothing() {
+        let (mut doc, models) = scene(|dom| vec![character(dom, "moved", at(0.0, 0.0, 0.0), 0.0, 1.0, true)]);
+        let before = wait(&doc, models[0]);
+        let named = |doc: &Document, name: &str| doc.dom.descendants().find(|i| i.name == name).unwrap().referent();
+        let torso = named(&doc, "UpperTorso");
+        let socket = child_of_class(&doc, torso, "Attachment").unwrap();
+        let vec3 = |x: f32, y: f32, z: f32| Variant::Vector3(rbx_dom_weak::types::Vector3::new(x, y, z));
+        let value = |name: &str, v| InstanceBuilder::new("Vector3Value").with_name(name).with_property("Value", v);
+        let lower = named(&doc, "LowerTorso");
+        let plug = child_of_class(&doc, lower, "Attachment").unwrap();
+        for (part, attachment, y) in [(torso, socket, -1.0), (lower, plug, 1.0)] {
+            doc.dom.insert(part, value("OriginalSize", vec3(1.0, 2.0, 1.0)));
+            doc.dom.insert(attachment, value("OriginalPosition", vec3(0.0, y, 0.0)));
+        }
+        let joint = InstanceBuilder::new("Motor6D").with_name("Waist");
+        let joint = joint.with_property("Part0", Variant::Ref(lower)).with_property("Part1", Variant::Ref(torso));
+        let joint = joint.with_property("C0", cframe(at(0.0, 0.7, 0.0))).with_property("C1", cframe(at(0.0, -0.3, 0.0)));
+        let joint = doc.dom.insert(torso, joint);
+        doc.set_prop_live(socket, rbx_dom_weak::ustr("CFrame"), cframe(at(0.0, -0.9, 0.0)));
+        assert!(Arc::ptr_eq(&wait(&doc, models[0]).garments[0].base, &before.garments[0].base));
+        // With its joint it moves the limb, and the clothing is made for that.
+        doc.set_prop_live(joint, rbx_dom_weak::ustr("C1"), cframe(at(0.0, -0.7, 0.0)));
+        assert!(!Arc::ptr_eq(&wait(&doc, models[0]).garments[0].base, &before.garments[0].base));
+    }
+
+    #[test]
+    fn a_body_without_rig_attachments_is_fitted_as_it_stands() {
+        let (doc, models) = scene(|dom| {
+            vec![
+                character(dom, "posed", at(0.0, 0.0, 0.0), 0.4, 1.0, false),
+                character(dom, "posed", at(0.0, 0.0, 0.0), 0.4, 1.0, false),
+            ]
+        });
+        let [one, other] = [0, 1].map(|i| wait(&doc, models[i]));
+        assert!(!Arc::ptr_eq(&one.garments[0].base, &other.garments[0].base));
+        assert_eq!(one.garments[1].base.positions, other.garments[1].base.positions);
+    }
+
+    /// The decode workers' way and work in slices give what a thread gives.
+    #[test]
+    fn a_fitting_is_the_same_wherever_it_is_made() {
+        use roblox_editor_core::asset_work::{finish, Pace};
+        let (doc, models) = scene(|dom| vec![character(dom, "where", at(3.0, 4.0, 5.0), 0.3, 1.2, true)]);
+        let Outfit { body, layers, .. } = outfit(&doc, models[0]).unwrap();
+        let files = wrap_fit::files(&body, &layers);
+        let (mut under, mut away) = (Under::Body(body.clone()), Under::Body(body));
+        for layer in layers {
+            let here = Fitting { under, layer: layer.clone(), files: files.clone() };
+            let there = Fitting { under: away, layer, files: files.clone() };
+            let made = finish(here.run(&Pace::unbroken())).unwrap();
+            let slices = finish(here.run(&Pace::in_slices(std::time::Duration::ZERO))).unwrap();
+            let sent = there.answer(crate::offloaded(roblox_editor_core::offload::kind::CLOTHING, &there.pack().unwrap(), 0)).unwrap();
+            let bits = made.bytes();
+            assert!(bits.len() > 10_000);
+            assert!(bits == slices.bytes() && bits == sent.bytes());
+            (under, away) = (Under::Worn(made), Under::Worn(sent));
+        }
+    }
+
+    #[test]
+    fn a_cage_beyond_the_limits_ends_quickly() {
+        use roblox_editor_core::asset_work::{finish, Pace};
+        let (doc, models) = scene(|dom| vec![character(dom, "vast", at(0.0, 0.0, 0.0), 0.0, 1.0, true)]);
+        let Outfit { body, layers, .. } = outfit(&doc, models[0]).unwrap();
+        // Balls side by side on the template, `n` times 72 vertices.
+        let vast = |id: &str, n: usize| mesh(id, &(0..n).map(|i| (Vec3::new(i as f32, 0.0, 0.0), Vec3::splat(0.5), i as f32)).collect::<Vec<_>>());
+        for (n, fits) in [(80, true), (400, false)] {
+            let cage = vast(&format!("cage{n}"), n);
+            let mut body = body.clone();
+            body[0].cage = cage.clone();
+            let layer = Layer { mesh: vast(&format!("cloth{n}"), n), inner: cage.clone(), outer: cage, ..layers[0].clone() };
+            let files = wrap_fit::files(&body, std::slice::from_ref(&layer));
+            let began = std::time::Instant::now();
+            let made = finish(Fitting { under: Under::Body(body), layer, files }.run(&Pace::unbroken()));
+            assert_eq!(made.is_ok(), fits, "{n}: {:?}", made.err());
+            assert!(began.elapsed().as_secs() < 20, "{n}: {:?}", began.elapsed());
+        }
     }
 }
