@@ -2955,6 +2955,94 @@ mod tests {
         c.lua.load("assert(game:FindService('LocalizationService'):FindFirstChild('Ready'))").exec().unwrap();
     }
 
+    /// The solver keeps what a constraint and its attachments say until a mark names
+    /// them (physics_joints.rs `SjCache`): every script write that changes a value
+    /// leaves one, on the side that wrote and on the client it replicates to.
+    #[test]
+    fn every_write_to_a_constraint_or_its_attachment_leaves_a_mark() {
+        use roblox_editor_core::doc::{Mark, Marks, Reader};
+        let (s, c, mut map) = pair();
+        s.lua.load(r#"
+            for i = 1, 3 do
+                local p = Instance.new("Part") p.Name = "P" .. i p.Position = Vector3.new(4 * i, 9, 0) p.Anchored = true
+                Instance.new("Attachment").Parent = p
+                p.Parent = workspace
+            end
+            local kinds = { "HingeConstraint", "BallSocketConstraint", "RopeConstraint", "AlignPosition" }
+            for _, kind in kinds do
+                local j = Instance.new(kind) j.Name = kind
+                j.Attachment0, j.Attachment1 = workspace.P1.Attachment, workspace.P2.Attachment
+                j.Parent = workspace
+            end
+        "#).exec().unwrap();
+        sync(&s, &c, &mut map, false);
+        const NAMES: [&str; 5] = ["Attachment", "HingeConstraint", "BallSocketConstraint", "RopeConstraint", "AlignPosition"];
+        let look = |side: &Runtime| {
+            let mut w = side.world_mut().unwrap();
+            let marks = w.dm().marks_for(Reader::SolverJoints);
+            let d = w.d();
+            let ws = d.workspace().unwrap();
+            let values: Vec<_> = NAMES
+                .iter()
+                .filter_map(|n| d.find_named(ws, n))
+                .flat_map(|r| {
+                    let known = &roblox_editor_core::doc::db().classes;
+                    let class = d.class_of(r).unwrap();
+                    let mut names: Vec<_> = d.dom.get_by_ref(r).unwrap().properties.iter().map(|(k, _)| *k).collect();
+                    names.extend(known[class.as_str()].default_properties.keys().map(|k| ustr(k)));
+                    names.sort_unstable_by_key(|k| k.as_str());
+                    names.dedup();
+                    names.into_iter().map(move |k| ((r, k), d.prop_key(r, k)))
+                })
+                .collect();
+            (marks, values.into_iter().collect::<std::collections::HashMap<_, _>>())
+        };
+        let writes = [
+            "workspace.P1.Attachment.CFrame = CFrame.new(0, 1, 0)",
+            "workspace.P1.Attachment.Position = Vector3.new(0, 2, 0)",
+            "workspace.P1.Attachment.WorldPosition = Vector3.new(1, 2, 3)",
+            "workspace.P1.Attachment.WorldCFrame = CFrame.new(3, 2, 1) * CFrame.Angles(1, 0, 0)",
+            "workspace.P1.Attachment.Orientation = Vector3.new(0, 45, 0)",
+            "workspace.P1.Attachment.Axis = Vector3.yAxis",
+            "workspace.P1.Attachment:SetAxis(Vector3.zAxis)",
+            "workspace.P1.Attachment.SecondaryAxis = Vector3.xAxis",
+            "workspace.HingeConstraint.Attachment1 = workspace.P3.Attachment",
+            "workspace.HingeConstraint.Attachment1 = nil",
+            "workspace.HingeConstraint.ActuatorType = Enum.ActuatorType.Motor",
+            "workspace.HingeConstraint.LimitsEnabled = true",
+            "workspace.HingeConstraint.LimitsEnabled = false",
+            "workspace.HingeConstraint.AngularVelocity = 3",
+            "workspace.HingeConstraint.Enabled = false",
+            "workspace.BallSocketConstraint.UpperAngle = 12",
+            "workspace.BallSocketConstraint.TwistLimitsEnabled = true",
+            "workspace.RopeConstraint.Length = 3",
+            "workspace.RopeConstraint.WinchEnabled = true",
+            "workspace.AlignPosition.Mode = Enum.PositionAlignmentMode.OneAttachment",
+            "workspace.AlignPosition.Position = Vector3.new(7, 7, 7)",
+            "workspace.AlignPosition.RigidityEnabled = true",
+        ];
+        let (_, mut on_server) = look(&s);
+        let (_, mut on_client) = look(&c);
+        let mut seen = [0; 3];
+        for (from, writer) in [(0, &s), (1, &c)] {
+            for write in writes {
+                writer.lua.load(write).exec().unwrap();
+                sync(&s, &c, &mut map, false);
+                for (side, (runtime, before)) in [(&s, &mut on_server), (&c, &mut on_client)].into_iter().enumerate() {
+                    let (marks, now) = look(runtime);
+                    let Marks::Some(marks) = marks else { panic!("the journal was lost: {write}") };
+                    for (&(r, k), v) in now.iter().filter(|(at, v)| before.get(at) != Some(v)) {
+                        assert!(marks.contains(&Mark::Prop(r, k)), "{write} from {from} at {side}: no mark for {k}, now {v:?}");
+                        seen[from + side] += 1;
+                    }
+                    *before = now;
+                }
+            }
+        }
+        // (the server's own, those that arrive, the client's own)
+        assert!(seen[0] >= 20 && seen[1] >= 20 && seen[2] >= 1, "{seen:?}");
+    }
+
     /// A SeatWeld the server adds under a VehicleSeat fills the client's
     /// seat as it arrives, before the server's next remote call: a driver
     /// script the server starts right after seating reads `seat.Occupant`.
