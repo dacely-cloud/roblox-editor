@@ -16,6 +16,8 @@ pub mod kind {
     /// A mesh laid out for upload. `args`: smoothing angle in tenths of a degree, shifted
     /// left by one, with bit 0 set to keep the vertex colours.
     pub const MESH: u32 = 2;
+    /// An animation clip, decoded by the engine crate (anim_clip_work.rs).
+    pub const CLIP: u32 = 3;
 }
 
 /// Decodes `bytes` into the layout [`texture_result`] or the mesh cache reads back.
@@ -83,34 +85,38 @@ pub fn texture_result(
 
 /// Little-endian fields of a worker result.
 #[derive(Default)]
-pub(crate) struct Writer(pub(crate) Vec<u8>);
+pub struct Writer(pub Vec<u8>);
 
 impl Writer {
-    pub(crate) fn u32(&mut self, v: u32) {
+    pub fn u32(&mut self, v: u32) {
         self.0.extend_from_slice(&v.to_le_bytes());
     }
 
-    pub(crate) fn f32s(&mut self, v: &[f32]) {
+    pub fn f64(&mut self, v: f64) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+
+    pub fn f32s(&mut self, v: &[f32]) {
         for f in v {
             self.0.extend_from_slice(&f.to_le_bytes());
         }
     }
 
     /// A length, then the bytes.
-    pub(crate) fn bytes(&mut self, v: &[u8]) {
+    pub fn bytes(&mut self, v: &[u8]) {
         self.u32(v.len() as u32);
         self.0.extend_from_slice(v);
     }
 }
 
 /// Reads what a [`Writer`] wrote; every read is bounds-checked.
-pub(crate) struct Reader<'a> {
+pub struct Reader<'a> {
     bytes: &'a [u8],
     at: usize,
 }
 
 impl<'a> Reader<'a> {
-    pub(crate) fn new(bytes: &'a [u8]) -> Self {
+    pub fn new(bytes: &'a [u8]) -> Self {
         Reader { bytes, at: 0 }
     }
 
@@ -125,22 +131,41 @@ impl<'a> Reader<'a> {
         Ok(out)
     }
 
-    pub(crate) fn u32(&mut self) -> Result<u32, String> {
+    pub fn u32(&mut self) -> Result<u32, String> {
         let b = self.take(4)?;
         Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
 
-    pub(crate) fn f32(&mut self) -> Result<f32, String> {
+    pub fn f32(&mut self) -> Result<f32, String> {
         self.u32().map(f32::from_bits)
     }
 
-    pub(crate) fn bytes(&mut self) -> Result<&'a [u8], String> {
+    pub fn f32s<const N: usize>(&mut self) -> Result<[f32; N], String> {
+        let mut out = [0.0; N];
+        for (v, b) in out.iter_mut().zip(self.take(N * 4)?.chunks_exact(4)) {
+            *v = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        }
+        Ok(out)
+    }
+
+    pub fn f64(&mut self) -> Result<f64, String> {
+        let mut b = [0; 8];
+        b.copy_from_slice(self.take(8)?);
+        Ok(f64::from_le_bytes(b))
+    }
+
+    pub fn bytes(&mut self) -> Result<&'a [u8], String> {
         let n = self.u32()? as usize;
         self.take(n)
     }
 
+    /// The bytes not read yet.
+    pub fn left(&self) -> usize {
+        self.bytes.len() - self.at
+    }
+
     /// True once every byte was read.
-    pub(crate) fn done(&self) -> bool {
+    pub fn done(&self) -> bool {
         self.at == self.bytes.len()
     }
 }

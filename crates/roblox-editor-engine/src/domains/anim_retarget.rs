@@ -215,6 +215,38 @@ pub struct Rig {
 }
 
 impl Rig {
+    /// Writes a clip's rig for [`Rig::read`]. Only a rig built from a character has
+    /// targets, and that is never sent.
+    pub fn write(&self, w: &mut roblox_editor_core::offload::Writer) {
+        w.u32(self.nodes.len() as u32);
+        for n in &self.nodes {
+            w.bytes(n.name.as_bytes());
+            w.u32(n.label);
+            w.u32(n.parent.map_or(u32::MAX, |p| p as u32));
+            for frame in [&n.pre, &n.post, &n.t] {
+                w.f32s(&frame.q.to_array());
+                w.f32s(&frame.p.to_array());
+            }
+        }
+        self.meta.write(w);
+    }
+
+    pub fn read(r: &mut roblox_editor_core::offload::Reader) -> Result<Rig, String> {
+        let mut nodes = Vec::new();
+        for _ in 0..r.u32()? {
+            let name = String::from_utf8(r.bytes()?.to_vec()).map_err(|e| e.to_string())?;
+            let label = r.u32()?;
+            let parent = Some(r.u32()?).filter(|p| *p != u32::MAX).map(|p| p as usize);
+            let mut frame = || Ok::<_, String>(Tq { q: Quat::from_array(r.f32s()?), p: Vec3::from_array(r.f32s()?) });
+            let (pre, post, t) = (frame()?, frame()?, frame()?);
+            nodes.push(Node { name, label, parent, pre, post, t });
+        }
+        if nodes.iter().any(|n| n.parent.is_some_and(|p| p >= nodes.len())) {
+            return Err("animation: unknown rig node".into());
+        }
+        Ok(Rig { nodes, meta: robust::Metadata::read(r)? })
+    }
+
     /// The node with a label (the legacy label → node map, Studio).
     pub fn by_label(&self, label: u32) -> Option<usize> {
         self.nodes.iter().position(|n| n.label == label)
