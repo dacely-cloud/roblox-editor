@@ -1890,13 +1890,33 @@ mod cull_tests {
         draw_at(r, rs, cam, dir, None)
     }
 
+    /// `draw` with sunlight and no fog, so that surfaces are seen.
+    fn draw_lit(r: &mut Renderer, rs: &egui_wgpu::RenderState, cam: Vec3, dir: Vec3) -> RenderStats {
+        draw_as(r, rs, cam, dir, None, |globals| {
+            globals.sun_dir = [0.0, 0.6, 0.8, 1.5];
+            globals.sun_color = [1.0, 1.0, 1.0, 0.0];
+            globals.ambient = [0.2, 0.2, 0.2, 1.0];
+            globals.outdoor = [0.3, 0.3, 0.3, 1.0];
+            globals.params = [0.0, 1.0, 0.0, 0.0];
+            globals.perf = [2.0, 0.0, 0.0, 0.0];
+            globals.fog = [1e5, 2e5, 0.0, 0.0];
+        })
+    }
+
     fn draw_at(r: &mut Renderer, rs: &egui_wgpu::RenderState, cam: Vec3, dir: Vec3, quality: Option<crate::quality::Profile>) -> RenderStats {
+        draw_as(r, rs, cam, dir, quality, |_| {})
+    }
+
+    fn draw_as(
+        r: &mut Renderer, rs: &egui_wgpu::RenderState, cam: Vec3, dir: Vec3, quality: Option<crate::quality::Profile>, light: impl Fn(&mut Globals),
+    ) -> RenderStats {
         let view = Mat4::look_to_rh(cam, dir, Vec3::Y);
         let view_rel = Mat4::look_to_rh(Vec3::ZERO, dir, Vec3::Y);
         let proj = Mat4::perspective_rh(1.0, 16.0 / 9.0, 0.1, 1000.0);
         let mut globals: Globals = bytemuck::Zeroable::zeroed();
         globals.view_proj = (proj * view_rel).to_cols_array_2d();
         globals.cam_pos = [cam.x, cam.y, cam.z, 0.0];
+        light(&mut globals);
         let cascades = crate::sun_shadow::cascades(cam, dir, [0.5 * 16.0 / 9.0, 0.5], Vec3::Y, 0.2);
         let frame = Frame {
             globals,
@@ -2397,7 +2417,8 @@ mod cull_tests {
         let mut skin = crate::skin_gpu::SkinGpu::new(device, true);
         let turn = [Xform { pos: Vec3::ZERO, rot: glam::Mat3::from_rotation_y(std::f32::consts::FRAC_PI_2) }];
         let req = crate::skin_gpu::Request { key: "skin test", base: &base, palette: &turn, scale: Vec3::ONE, origin: Vec3::ZERO };
-        skin.queue(device, 0, &vbuf, &req);
+        let src = skin.source(device, req.key, req.base);
+        skin.queue(0, &vbuf, src, &req);
         let size = (verts.len() * std::mem::size_of::<Vertex>()) as u64;
         let read = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("skin test read"),
@@ -2553,6 +2574,67 @@ mod cull_tests {
             positions,
         };
         (base, bones)
+    }
+
+    /// Corners of a skinned mesh that are alike are posed and held once, and
+    /// no pixel of any pose shows it. A corner that differs only in its UV
+    /// stays a vertex of its own.
+    #[test]
+    fn shared_corners_of_a_skinned_mesh_change_no_pixel() {
+        let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((mut r, rs, block)) = setup() else {
+            eprintln!("no GPU adapter here: skipped");
+            return;
+        };
+        if !r.can_skin_gpu() {
+            eprintln!("no compute skinning here: skipped");
+            return;
+        }
+        let extent = Vec3::new(6.0, 6.0, 8.0);
+        let (apart, bones) = boned_body(extent);
+        let (mut joined, _) = boned_body(extent);
+        let mut seen = HashMap::new();
+        joined.firsts.clear();
+        joined.corner_unique = (0..joined.positions.len())
+            .map(|i| {
+                let what = (joined.positions[i].to_array().map(f32::to_bits), joined.skin.corner_bones[i], joined.skin.corner_weights[i].map(f32::to_bits));
+                *seen.entry(what).or_insert_with(|| {
+                    joined.firsts.push(i as u32);
+                    joined.firsts.len() as u32 - 1
+                })
+            })
+            .collect();
+        joined.uvs[7].x += 0.25;
+        let uvs = joined.uvs.clone();
+        let apart = crate::skin::Base { uvs, ..apart };
+        let body = Ref::new();
+        let mut slot = None;
+        let mut moved = 0;
+        let mut last = Vec::new();
+        for step in 0..12 {
+            let palette: Vec<Xform> = (0..bones.len())
+                .map(|b| {
+                    let turn = glam::Mat3::from_rotation_z((step * (b + 1)) as f32 * 0.07) * glam::Mat3::from_rotation_y(step as f32 * 0.4);
+                    Xform { pos: bones[b].1 - turn * bones[b].1, rot: turn }
+                })
+                .collect();
+            let mut picture = |r: &mut Renderer, key: &str, base: &crate::skin::Base| {
+                let at = r.skin_mesh(&rs.device, slot, &crate::skin_gpu::Request { key, base, palette: &palette, scale: Vec3::ONE, origin: Vec3::ZERO });
+                slot = Some(at);
+                r.set_item(body, vec![PartDraw { custom_mesh: Some(at), ..part(block, MeshKind::Block, Vec3::new(0.0, 12.0, -12.0), extent) }]);
+                draw_lit(r, &rs, Vec3::Y * 12.0, -Vec3::Z);
+                let m = &r.meshes[at as usize + BUILTIN_MESHES];
+                (r.read_frame(&rs).expect("read_frame").2, m.vbuf.size() as usize / std::mem::size_of::<Vertex>(), m.corners())
+            };
+            let (whole, all, corners) = picture(&mut r, "apart", &apart);
+            let (shared, few, same) = picture(&mut r, "joined", &joined);
+            assert_eq!((all, corners), (apart.positions.len(), same));
+            assert!(few * 4 <= all * 3 && few > joined.firsts.len(), "{few} of {all} vertices");
+            assert_eq!(whole.chunks_exact(4).zip(shared.chunks_exact(4)).filter(|(a, b)| a != b).count(), 0, "step {step}");
+            moved += usize::from(whole != last);
+            last = whole;
+        }
+        assert_eq!(moved, 12, "the poses are seen");
     }
 
     /// A Highlight's outline around a body on bones is never cut off by the
@@ -8405,14 +8487,17 @@ impl Renderer {
             .sum();
         let mut standalone_bytes: u64 = 0;
         let mut remap_bytes: usize = 0;
+        // (skinned parts of one mesh share its index)
+        let mut shared = std::collections::HashSet::new();
         for m in &self.meshes {
+            let first = m.remap.as_ref().is_none_or(|r| shared.insert(r.as_ptr()));
             if m._pool_range.is_none() {
                 standalone_bytes += m.vbuf.size();
-                if let Some(ib) = &m.ibuf {
+                if let Some(ib) = m.ibuf.as_ref().filter(|_| first) {
                     standalone_bytes += ib.size();
                 }
             }
-            if let Some(r) = &m.remap {
+            if let Some(r) = m.remap.as_ref().filter(|_| first) {
                 remap_bytes += r.len() * std::mem::size_of::<u32>();
             }
         }
@@ -13530,7 +13615,8 @@ impl Renderer {
         &mut self, device: &wgpu::Device, positions: &[Vec3], normals: &[Vec3],
         uvs: &[glam::Vec2], colors: &[glam::Vec4], planes: &[glam::Vec4],
     ) -> u32 {
-        self.add_mesh_with(device, positions, normals, uvs, colors, planes, false)
+        let verts = roblox_editor_core::vertex::corners(positions, normals, uvs, colors, planes);
+        self.add_corners_pooled(device, &verts)
     }
 
     /// Uploads a mesh laid out on the asset workers (`vertex::Prepared`),
@@ -13583,24 +13669,22 @@ impl Renderer {
         (self.meshes.len() - 1 - BUILTIN_MESHES) as u32
     }
 
-    /// `add_mesh_projected`; `storage` also lets the skinning pass write it.
-    #[allow(clippy::too_many_arguments)]
-    fn add_mesh_with(
-        &mut self, device: &wgpu::Device, positions: &[Vec3], normals: &[Vec3],
-        uvs: &[glam::Vec2], colors: &[glam::Vec4], planes: &[glam::Vec4], storage: bool,
-    ) -> u32 {
-        let verts = roblox_editor_core::vertex::corners(positions, normals, uvs, colors, planes);
-        if !storage {
-            return self.add_corners_pooled(device, &verts);
-        }
-        // (a skinning slot stays a list: the compute pass writes corners)
+    /// A slot for the skinning pass to write: the mesh at rest, laid out as `src`.
+    fn add_skin_slot(&mut self, device: &wgpu::Device, base: &crate::skin::Base, src: &crate::skin_gpu::Source) -> u32 {
+        let corners = roblox_editor_core::vertex::corners(&base.positions, &base.normals, &base.uvs, &base.colors, &[]);
+        let count = corners.len() as u32;
+        let verts = src.vertices_of(corners);
+        let bytes = std::mem::size_of_val(verts.as_slice()) as u64;
+        self.skin.bytes += bytes;
+        roblox_editor_core::bench::add("skin_upload_bytes", 0.0, bytes);
         let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("loaded mesh"),
             contents: bytemuck::cast_slice(&verts),
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::STORAGE,
         });
-        let mesh = Mesh { vbuf, base_vertex: 0, first_index: 0, bind_key: fresh_bind_key(), _pool_range: None, count: verts.len() as u32, lod_offsets: None, high_quality_lods: 1, fidelity: MeshFidelity::Precise, ibuf: None, remap: None, pose_plan: None, pose: 0, bounds: None, cull: None, storage, occluder: None };
+        let (ibuf, remap) = src.share.as_ref().map(|s| (s.ibuf.clone(), s.index.clone())).unzip();
+        let mesh = Mesh { vbuf, base_vertex: 0, first_index: 0, bind_key: fresh_bind_key(), _pool_range: None, count, lod_offsets: None, high_quality_lods: 1, fidelity: MeshFidelity::Precise, ibuf, remap, pose_plan: None, pose: 0, bounds: None, cull: None, storage: true, occluder: None };
         let mesh = if let Some(err) = crate::gpu_caps::pop_error_scope(oom_scope) {
             crate::gpu_health::mark_oom("loaded mesh", &err.to_string());
             self.meshes[0].clone()
@@ -13696,7 +13780,11 @@ impl Renderer {
                 tangent: tangents.get(i).copied().unwrap_or([0; 4]),
             })
             .collect();
-        let Some(verts) = m.contents(&verts) else { return false };
+        let Some(verts) = m.contents(&verts) else {
+            // (the next pose lays the slot out anew)
+            self.skin.drop_source_of(index);
+            return false;
+        };
         queue.write_buffer(&m.vbuf, m.base_vertex as u64 * std::mem::size_of::<Vertex>() as u64, bytemuck::cast_slice(&verts));
         roblox_editor_core::bench::add("live_mesh_bytes", 0.0, (verts.len() * std::mem::size_of::<Vertex>()) as u64);
         let storage = m.storage;
@@ -13781,33 +13869,28 @@ impl Renderer {
     }
 
     /// A skinned part's mesh slot deformed on the GPU (skin_gpu.rs): the
-    /// slot `index` when it is one made for skinning with the same corner
-    /// count, else a new one holding the mesh at rest (uvs, colours); then
-    /// this frame's palette is queued for the compute pass. Returns the
-    /// index to draw with.
+    /// slot `index` when it is one laid out for this mesh, else a new one
+    /// holding the mesh at rest (uvs, colours); then this frame's palette is
+    /// queued for the compute pass. Returns the index to draw with.
     pub fn skin_mesh(
         &mut self, device: &wgpu::Device, index: Option<u32>,
         req: &crate::skin_gpu::Request,
     ) -> u32 {
-        let base = req.base;
-        let ok = index
-            .and_then(|i| self.meshes.get(i as usize + BUILTIN_MESHES))
-            .is_some_and(|m| m.storage && m.count as usize == base.positions.len());
+        let src = self.skin.source(device, req.key, req.base);
         let idx = match index {
-            Some(i) if ok => i,
+            Some(i) if self.skin.holds(i, &src) => i,
             _ => {
                 if let Some(i) = index {
                     self.free_skin_slot(i);
                 }
-                let i = self.add_mesh_with(device, &base.positions, &base.normals, &base.uvs, &base.colors, &[], true);
-                let b = base.positions.len() as u64 * std::mem::size_of::<Vertex>() as u64;
-                self.skin.bytes += b;
-                roblox_editor_core::bench::add("skin_upload_bytes", 0.0, b);
-                i
+                self.add_skin_slot(device, req.base, &src)
             }
         };
         let m = &self.meshes[idx as usize + BUILTIN_MESHES];
-        self.skin.queue(device, idx, &m.vbuf, req);
+        // (else it didn't fit the GPU's memory)
+        if m.storage {
+            self.skin.queue(idx, &m.vbuf, src, req);
+        }
         self.note_pose(idx);
         idx
     }
@@ -13829,7 +13912,8 @@ impl Renderer {
             #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
             {
                 old.vbuf.destroy();
-                if let Some(ib) = &old.ibuf {
+                // (a skinning slot's index belongs to its mesh)
+                if let Some(ib) = old.ibuf.as_ref().filter(|_| !old.storage) {
                     ib.destroy();
                 }
             }
