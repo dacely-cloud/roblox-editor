@@ -5734,8 +5734,9 @@ impl Walk<'_, '_> {
             (full_w, full_h)
         };
         // (drawn in a stand-in font: a TextBounds read measures the face, as
-        // it would before the walk drew it, `gui::text_bounds_now`)
-        (if pending { None } else { Some([tb_w, tb_h]) }, fits)
+        // it would before the walk drew it, `gui::text_bounds_now`, where it can)
+        let apart = self.gui.scripts_apart || cfg!(target_arch = "wasm32");
+        (if pending && !apart { None } else { Some([tb_w, tb_h]) }, fits)
     }
 
     /// A ViewportFrame: the renderer draws its parts (vf_render.rs, through
