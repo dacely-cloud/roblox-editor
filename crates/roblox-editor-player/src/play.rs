@@ -10112,8 +10112,7 @@ impl Game {
         let _cp = roblox_editor_core::bench::scope("p6e_client_physics");
         let mut client_fallen_signals: Vec<(Ref, Ref, Vec<Ref>)> = Vec::new();
         if let Some(s) = self.play.as_mut() {
-            let own: HashSet<Ref> =
-                s.physics.skip.iter().filter_map(|r| s.map.s2c.get(r).copied()).collect();
+            let skipped = |r: &Ref| s.map.c2s.get(r).is_some_and(|sr| s.physics.skip.contains(sr));
             let mut vel: Vec<(Ref, glam::Vec3)> = match s.client.as_mut().and_then(|c| c.world.as_mut()) {
                 Some(w) => {
                     if let Some(writes) = &mut w.guest_writes {
@@ -10128,7 +10127,7 @@ impl Game {
                     }
                     let (keep, take) = std::mem::take(&mut w.velocity_requests)
                         .into_iter()
-                        .partition(|(r, _)| own.contains(r));
+                        .partition(|(r, _)| skipped(r));
                     w.velocity_requests = keep;
                     take
                 }
