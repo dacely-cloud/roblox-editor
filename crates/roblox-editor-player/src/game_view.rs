@@ -5621,7 +5621,11 @@ impl Game {
             self.lighting.near_map_at = cascades[0].stabilize_xy(atlas_scale, self.lighting.near_map_at);
         }
         (fl.globals.sun_casc, fl.globals.sun_sphere, fl.globals.sun_rect) = roblox_editor_render::sun_shadow::uniforms(&cascades);
-        (fl.globals, fl.postfx, lights, fl.shadows, cascades)
+        // Soft without PrioritizeLightingQuality takes the sun from the light
+        // grid (sun_visibility_with_voxel in shader.wgsl): nothing would read
+        // its maps. The simple shader of the lower levels does read them.
+        let maps = fl.shadows && (fl.globals.env_spec[2] > 0.5 || fl.globals.perf[0] < 1.5);
+        (fl.globals, fl.postfx, lights, maps, cascades)
     }
 }
 
