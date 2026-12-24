@@ -350,6 +350,7 @@ impl Renderer {
             // (what changed is in `caster_dirty`, as for in-place writes)
             self.caster_gen += 1;
             self.caster_flushes += 1;
+            self.caster_joins += 1;
         }
         // Cells to build: new parts settled (or the scene's first), or many
         // of its slots hidden.

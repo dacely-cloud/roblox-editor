@@ -359,7 +359,44 @@ struct PassRaw {
 #[derive(Clone, Copy, PartialEq)]
 struct Drawn {
     cascade: Cascade,
-    scene: u64,
+    scene: Scene,
+}
+
+/// When a cascade that did not move is drawn again: cascade `i` in the frames
+/// that leave `rest[i]` when divided by `every[i]`.
+#[derive(Clone, Copy)]
+pub(crate) struct Turns {
+    every: [u64; CASCADES],
+    rest: [u64; CASCADES],
+    /// Whether joins wait for them, as moving casters do. The desktop app also
+    /// paints on demand, where the turn might not come round.
+    joins_wait: bool,
+}
+
+/// (saves WebGL2 draw calls)
+pub(crate) const WEB_TURNS: Turns = Turns { every: [2, 4, 8, 16], rest: [0, 1, 3, 7], joins_wait: true };
+/// (mobile TBDR GPUs, Mali/Adreno/Apple: the nearest stays fresh)
+const MOBILE_TURNS: Turns = Turns { every: [1, 4, 8, 16], rest: [0, 1, 3, 7], joins_wait: true };
+const DESKTOP_TURNS: Turns = Turns { every: [1, 2, 4, 8], rest: [0, 0, 1, 3], joins_wait: false };
+
+impl Turns {
+    /// Whether cascade `i`, drawn from `was`, is drawn again from `now`.
+    fn due(&self, i: usize, frame: u64, was: Scene, now: Scene, moving: bool) -> bool {
+        let joined = was.joins != now.joins;
+        let turn = frame % self.every[i] == self.rest[i];
+        was.edits != now.edits || joined && !self.joins_wait || (joined || moving) && turn
+    }
+}
+
+/// What stands still, by its changes so far.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Scene {
+    /// Changes that a shadow shows.
+    pub edits: u64,
+    /// Parts that were drawn on their own and joined their cell. Every shadow
+    /// in view stays as it was. While a place comes together that happens in
+    /// nearly every frame.
+    pub joins: u64,
 }
 
 /// Texels of a cascade's tile, `[from, to)` across and down.
@@ -464,6 +501,7 @@ pub struct SunShadows {
     blurred: [Option<Blurred>; CASCADES],
     last_tiles: Option<[u32; CASCADES]>,
     had_moving: bool,
+    pub(crate) turns: Turns,
     needs_clear: bool,
     frame: u64,
 }
@@ -672,6 +710,13 @@ impl SunShadows {
             blurred: [None; CASCADES],
             last_tiles: None,
             had_moving: false,
+            turns: if cfg!(target_arch = "wasm32") {
+                WEB_TURNS
+            } else if cfg!(any(target_os = "android", target_os = "ios")) {
+                MOBILE_TURNS
+            } else {
+                DESKTOP_TURNS
+            },
             needs_clear: true,
             frame: 0,
         }
@@ -689,12 +734,10 @@ impl SunShadows {
         (tile / self.scale).max(1)
     }
 
-    /// The cascades to redraw this frame. Cascade 0 follows the camera, so
-    /// always; the others when they moved or the scene changed (`scene`
-    /// counts changes of what stands still). With moving casters
-    /// (`moving`) they also come round in turn: one of them a frame,
-    /// cascade 1 every 2nd, 2 every 4th, 3 every 8th.
-    pub fn plan(&mut self, cascades: &[Cascade; CASCADES], scene: u64, moving: bool) -> [bool; CASCADES] {
+    /// The cascades to redraw this frame: when they moved, or what stands
+    /// still changed (`scene`). With moving casters (`moving`) they also come
+    /// round in turn (`Turns`), and joins wait for that unless `at_once`.
+    pub fn plan(&mut self, cascades: &[Cascade; CASCADES], scene: Scene, moving: bool, at_once: bool) -> [bool; CASCADES] {
         let tiles = cascades.map(|c| c.tile);
         if self.last_tiles != Some(tiles) {
             self.last_tiles = Some(tiles);
@@ -709,26 +752,16 @@ impl SunShadows {
         self.had_moving = moving;
         self.frame += 1;
         let f = self.frame;
+        let turns = Turns { joins_wait: self.turns.joins_wait && !at_once, ..self.turns };
         std::array::from_fn(|i| {
             let now = Drawn { cascade: cascades[i], scene };
-            let moved_or_edited = self.drawn[i] != Some(now);
-            let due = if cfg!(target_arch = "wasm32") {
+            let due = match self.drawn[i] {
                 // Always redraw whenever a cascade's camera-relative projection
-                // or static scene changed so the shadow map never desyncs from
-                // the shader's cascade matrices when moving the camera (which
-                // caused shading flicker). Still stagger periodic moving-caster
-                // refreshes while stationary to save WebGL2 draw calls.
-                let turn = moving && [f % 2 == 0, f % 4 == 1, f % 8 == 3, f % 16 == 7][i];
-                moved_or_edited || turn
-            } else if cfg!(any(target_os = "android", target_os = "ios")) {
-                // On mobile TBDR GPUs (Mali/Adreno/Apple), keep cascade 0 fresh
-                // whenever camera or casters move, stagger distant cascades for
-                // moving casters, and skip redundant redraws when fully static.
-                let turn = moving && [true, f % 4 == 1, f % 8 == 3, f % 16 == 7][i];
-                moved_or_edited || turn
-            } else {
-                let turn = moving && [true, f % 2 == 0, f % 4 == 1, f % 8 == 3][i];
-                moved_or_edited || turn
+                // changed, so the shadow map never desyncs from the shader's
+                // cascade matrices when moving the camera (which caused shading
+                // flicker).
+                Some(drawn) if drawn.cascade == now.cascade => turns.due(i, f, drawn.scene, scene, moving),
+                _ => true,
             };
             if due {
                 self.drawn[i] = Some(now);
@@ -779,7 +812,7 @@ impl SunShadows {
     }
 
     /// Record that cascade `i` is being redrawn this frame outside `plan()`.
-    pub fn mark_drawn(&mut self, i: usize, cascade: &Cascade, scene: u64) {
+    pub fn mark_drawn(&mut self, i: usize, cascade: &Cascade, scene: Scene) {
         if i < CASCADES {
             self.drawn[i] = Some(Drawn { cascade: *cascade, scene });
         }
@@ -953,6 +986,38 @@ mod tests {
             for axis in [c.right, c.up, c.travel] {
                 let k = c.centre.dot(axis) / step;
                 assert!((k - k.round()).abs() < 2e-3, "snap {k}");
+            }
+        }
+    }
+
+    /// Joins in every frame, as while a place comes together, take turns; an
+    /// edit shows at once; and nothing waits once the joins are over.
+    #[test]
+    fn joins_take_turns_and_edits_do_not() {
+        for turns in [WEB_TURNS, MOBILE_TURNS] {
+            for start in 0..16 {
+                let (mut drawn, mut draws) = ([Scene::default(); CASCADES], [0; CASCADES]);
+                let mut frame = |scene: Scene, f: u64| {
+                    for i in 0..CASCADES {
+                        if turns.due(i, start + f, drawn[i], scene, false) {
+                            (drawn[i], draws[i]) = (scene, draws[i] + 1);
+                        }
+                    }
+                    (drawn, draws)
+                };
+                for f in 1..=64 {
+                    frame(Scene { edits: 0, joins: f }, f);
+                }
+                let last = Scene { edits: 0, joins: 64 };
+                assert_eq!(frame(last, 65).1.map(|n| n / 2), turns.every.map(|every| 32 / every));
+                for f in 66..=80 {
+                    frame(last, f);
+                }
+                let (settled, before) = frame(last, 81);
+                assert_eq!(settled, [last; CASCADES], "an old shadow stays");
+                assert_eq!(frame(last, 82).1, before, "drawn again for nothing");
+                let edit = Scene { edits: 1, joins: 65 };
+                assert_eq!(frame(edit, 83).0, [edit; CASCADES], "an edit waits");
             }
         }
     }

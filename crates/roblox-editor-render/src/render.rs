@@ -1892,7 +1892,7 @@ mod cull_tests {
 
     /// `draw` with sunlight and no fog, so that surfaces are seen.
     fn draw_lit(r: &mut Renderer, rs: &egui_wgpu::RenderState, cam: Vec3, dir: Vec3) -> RenderStats {
-        draw_as(r, rs, cam, dir, None, |globals| {
+        draw_as(r, rs, cam, dir, None, true, |globals| {
             globals.sun_dir = [0.0, 0.6, 0.8, 1.5];
             globals.sun_color = [1.0, 1.0, 1.0, 0.0];
             globals.ambient = [0.2, 0.2, 0.2, 1.0];
@@ -1904,11 +1904,12 @@ mod cull_tests {
     }
 
     fn draw_at(r: &mut Renderer, rs: &egui_wgpu::RenderState, cam: Vec3, dir: Vec3, quality: Option<crate::quality::Profile>) -> RenderStats {
-        draw_as(r, rs, cam, dir, quality, |_| {})
+        draw_as(r, rs, cam, dir, quality, true, |_| {})
     }
 
     fn draw_as(
-        r: &mut Renderer, rs: &egui_wgpu::RenderState, cam: Vec3, dir: Vec3, quality: Option<crate::quality::Profile>, light: impl Fn(&mut Globals),
+        r: &mut Renderer, rs: &egui_wgpu::RenderState, cam: Vec3, dir: Vec3, quality: Option<crate::quality::Profile>, immediate_shadows: bool,
+        light: impl Fn(&mut Globals),
     ) -> RenderStats {
         let view = Mat4::look_to_rh(cam, dir, Vec3::Y);
         let view_rel = Mat4::look_to_rh(Vec3::ZERO, dir, Vec3::Y);
@@ -1926,7 +1927,7 @@ mod cull_tests {
             fov_y: 1.0,
             lights: &[],
             shadows: true,
-            immediate_shadows: true,
+            immediate_shadows,
             sun_cascades: cascades,
             lines: &[],
             sky: false,
@@ -2102,14 +2103,104 @@ mod cull_tests {
         }
     }
 
+    /// What the browser player leaves for later: parts that join their cells
+    /// change no shadow, a wall that goes shows in that frame, and whatever
+    /// moves or comes is never further behind than its cascade's turn.
+    #[test]
+    fn web_shadows_keep_up_with_what_scripts_do() {
+        let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (Some((mut web, web_rs, block)), Some((mut exact, exact_rs, _))) = (setup(), setup()) else {
+            eprintln!("no GPU adapter here: skipped");
+            return;
+        };
+        web.sun.turns = crate::sun_shadow::WEB_TURNS;
+        let cam = Vec3::new(0.0, 12.0, 30.0);
+        let dir = (Vec3::ZERO - cam).normalize();
+        let cascades = crate::sun_shadow::cascades(cam, dir, [0.5 * 16.0 / 9.0, 0.5], Vec3::Y, 0.2);
+        const N: usize = crate::sun_shadow::CASCADES;
+        // The longest that each cascade is behind the exact one, in frames.
+        let mut run = |frames: usize, settle: bool, edit: &mut dyn FnMut(&mut Renderer, usize)| -> [u32; N] {
+            let (mut late, mut worst) = ([0; N], [0; N]);
+            let t0 = std::time::Instant::now();
+            for step in 0.. {
+                if step >= frames && !(settle && !(web.statics_settled() && exact.statics_settled())) {
+                    break;
+                }
+                assert!(t0.elapsed().as_secs() < 60, "cells never settled");
+                edit(&mut web, step);
+                edit(&mut exact, step);
+                draw_as(&mut web, &web_rs, cam, dir, None, false, |_| {});
+                draw_as(&mut exact, &exact_rs, cam, dir, None, true, |_| {});
+                let (a, b) = (sun_atlas(&web, &web_rs), sun_atlas(&exact, &exact_rs));
+                let width = web.sun.atlas_view.texture().width() as usize;
+                let scale = roblox_editor_core::mech::SUN_SHADOW_ATLAS[0] as usize / width;
+                for (i, c) in cascades.iter().enumerate() {
+                    let [x, y, side] = [c.origin[0], c.origin[1], c.tile].map(|v| v as usize / scale);
+                    let same = (y..y + side).all(|y| {
+                        let row = (y * width + x) * 8..(y * width + x + side) * 8;
+                        a[row.clone()] == b[row]
+                    });
+                    late[i] = if same { 0 } else { late[i] + 1 };
+                    worst[i] = worst[i].max(late[i]);
+                }
+            }
+            assert_eq!(late, [0; N], "an old shadow stays");
+            worst
+        };
+        let refs: Vec<Ref> = (0..400).map(|_| Ref::new()).collect();
+        let place = |i: usize| Vec3::new((i % 20) as f32 * 5.0 - 47.5, 4.0 + (i % 3) as f32, -30.0 - (i / 20) as f32 * 24.0);
+        // (all within the view: casters whose shadow does not reach it are left
+        // out of the maps until they join)
+        let loading = run(24, false, &mut |r, step| {
+            for i in (step * 20..(step * 20 + 20).min(400)).take(20) {
+                r.set_item(refs[i], vec![part(block, MeshKind::Block, place(i), Vec3::new(4.0, 3.0, 4.0))]);
+            }
+        });
+        let joined = run(0, true, &mut |_, _| {});
+        let [wall, door, floor] = [Ref::new(), Ref::new(), Ref::new()];
+        let wall_part = part(block, MeshKind::Block, Vec3::new(3.0, 5.0, 12.0), Vec3::new(8.0, 10.0, 1.0));
+        let door_part = |x: f32| part(block, MeshKind::Block, Vec3::new(x, 4.0, 14.0), Vec3::new(5.0, 8.0, 1.0));
+        let added = run(20, true, &mut |r, step| {
+            if step == 0 {
+                r.set_item(wall, vec![wall_part]);
+                r.set_item(door, vec![door_part(-6.0)]);
+                r.set_item(floor, vec![part(block, MeshKind::Block, Vec3::new(0.0, -0.5, 0.0), Vec3::new(400.0, 1.0, 400.0))]);
+            }
+        });
+        let removed = run(20, false, &mut |r, step| {
+            if step == 0 {
+                r.remove_item(wall);
+            }
+        });
+        let moved = run(60, true, &mut |r, step| {
+            if step < 40 {
+                r.set_item(door, vec![door_part(-6.0 + step as f32 * 0.2)]);
+            }
+        });
+        let debris: Vec<Ref> = (0..80).map(|_| Ref::new()).collect();
+        let burst = run(60, true, &mut |r, step| {
+            for (i, &d) in debris.iter().enumerate().filter(|_| step < 40) {
+                let out = glam::Mat3::from_rotation_y(i as f32) * Vec3::X * (1.0 + step as f32 * 0.1);
+                r.set_item(d, vec![part(block, MeshKind::Block, Vec3::new(0.0, 4.0 + (i % 5) as f32, 10.0) + out, Vec3::ONE)]);
+            }
+        });
+        eprintln!("frames late, cascades near to far: loading {loading:?}, joined {joined:?}, added {added:?}, removed {removed:?}, moved {moved:?}, burst {burst:?}");
+        assert_eq!([joined, removed], [[0; N]; 2]);
+        for late in [loading, added, moved, burst] {
+            assert!(late.iter().zip([1, 3, 7, 15]).all(|(&late, most)| late <= most), "{late:?}");
+        }
+        assert!(added[1..] == [0; N - 1] && moved[1..] == [0; N - 1], "{added:?} {moved:?}");
+    }
+
     #[test]
     fn sun_refreshes_once_after_last_dynamic_caster_leaves() {
         let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let Some((mut r, _rs, _)) = setup() else { return };
         let cascades = crate::sun_shadow::cascades(Vec3::ZERO, -Vec3::Z, [0.5; 2], Vec3::Y, 0.2);
-        r.sun.plan(&cascades, 5, true);
-        assert!(r.sun.plan(&cascades, 5, false).into_iter().all(|due| due));
-        assert!(!r.sun.plan(&cascades, 5, false).into_iter().any(|due| due));
+        let scene = crate::sun_shadow::Scene { edits: 5, joins: 0 };
+        r.sun.plan(&cascades, scene, true, false);
+        assert!(r.sun.plan(&cascades, scene, false, false).into_iter().all(|due| due));
+        assert!(!r.sun.plan(&cascades, scene, false, false).into_iter().any(|due| due));
     }
 
     #[test]
@@ -6094,6 +6185,8 @@ pub struct Renderer {
     /// caster_gen bumps that came from in-place static writes (their
     /// spheres are in StaticLayout::caster_dirty).
     caster_flushes: u64,
+    /// Those of them that only moved parts from their own draws into a cell's.
+    caster_joins: u64,
     /// Bounding spheres of dynamic/pending shadow casters that changed since
     /// the last frame so touched distant cascades redraw immediately without
     /// waiting for the staggered moving-caster turn.
@@ -7302,6 +7395,7 @@ impl Renderer {
             caster_gen: 0,
             mesh_gen: 0,
             caster_flushes: 0,
+            caster_joins: 0,
             dynamic_caster_dirty: Vec::new(),
             sky_globals,
             globals_layout: bgl,
@@ -11001,6 +11095,7 @@ impl Renderer {
         // The sun's shadow cascades (sun_shadow.rs): which to redraw.
         let diagnostic_back = std::env::var_os("ROBLOX_EDITOR_CULL_BACK").is_some() || std::env::var_os("ROBLOX_EDITOR_CULL_SWITCH").is_some_and(|p| std::path::Path::new(&p).exists());
         let scene_gen = self.caster_gen.wrapping_add(if diagnostic_back { 1u64 << 63 } else { 0 });
+        let scene = crate::sun_shadow::Scene { edits: scene_gen.wrapping_sub(self.caster_joins), joins: self.caster_joins };
         static GRASS_SHADOWS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let grass_shadows = *GRASS_SHADOWS.get_or_init(|| std::env::var_os("ROBLOX_EDITOR_NO_GRASS_SHADOW").is_none());
         let grass_radius_scale = if frame.quality.is_some_and(|p| p.grass() == 1) { 0.5 } else { 1.0 };
@@ -11011,7 +11106,7 @@ impl Renderer {
             // do not force continuous shadow redraws while idle.
             self.sun.plan(
                 &frame.sun_cascades,
-                scene_gen,
+                scene,
                 !opaque_runs.is_empty()
                     || !cutout_runs.is_empty()
                     || !shadow_opaque.is_empty()
@@ -11019,6 +11114,7 @@ impl Renderer {
                     || !blend_cast_runs.is_empty()
                     || !blend_cast_cutout_runs.is_empty()
                     || !reposed.is_empty(),
+                frame.immediate_shadows,
             )
         } else {
             if !preserve_shadow_cache {
@@ -11043,7 +11139,7 @@ impl Renderer {
                 if let Some((c_planes, centre, r_min)) = cascade_reach.get(ci) {
                     if dyn_dirty.iter().any(|&(c, r)| r >= *r_min && sphere_visible_rel(c_planes, *centre, c, r)) {
                         sun_due[ci] = true;
-                        self.sun.mark_drawn(ci, &frame.sun_cascades[ci], scene_gen);
+                        self.sun.mark_drawn(ci, &frame.sun_cascades[ci], scene);
                     }
                 }
             }
@@ -11053,7 +11149,7 @@ impl Renderer {
             for ci in 1..crate::sun_shadow::CASCADES {
                 if !sun_due[ci] {
                     sun_due[ci] = true;
-                    self.sun.mark_drawn(ci, &frame.sun_cascades[ci], scene_gen);
+                    self.sun.mark_drawn(ci, &frame.sun_cascades[ci], scene);
                 }
             }
         }
