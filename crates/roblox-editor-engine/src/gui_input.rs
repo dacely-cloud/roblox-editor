@@ -634,7 +634,7 @@ impl Gui {
                                     && matches!(i.class.as_str(), "ScreenGui" | "Folder" | "BillboardGui" | "SurfaceGui")
                             });
                     }
-                    for r in d.subtree(t) {
+                    for r in d.walk(t) {
                         let adorn = d.dom.get_by_ref(r).is_some_and(|i| super::adorn::is_adornment(&i.class));
                         if adorn
                             && (ws.is_some_and(|w| d.is_ancestor(w, r))
@@ -758,7 +758,7 @@ impl Gui {
             doc::Marks::Some(marks) if d.id == self.roots_doc => {
                 for m in marks {
                     let doc::Mark::Tree(t) = m else { continue };
-                    for r in d.subtree(*t) {
+                    for r in d.walk(*t) {
                         let adorn = d.class_of(r).is_some_and(|c| super::adorn::is_adornment(&c));
                         if adorn && under(r) {
                             self.adorn_roots.insert(r);

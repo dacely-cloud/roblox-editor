@@ -3501,7 +3501,7 @@ impl Effects {
                     match m {
                         doc::Mark::Tree(t) => {
                             self.unpose(t);
-                            for r in d.subtree(t) {
+                            for r in d.walk(t) {
                                 self.unpose(r);
                                 let keep = is_effect(d, r) && ws.is_some_and(|w| d.in_world(w, r));
                                 self.cfg.remove(&r);

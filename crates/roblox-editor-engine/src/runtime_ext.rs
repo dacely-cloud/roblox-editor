@@ -1710,7 +1710,7 @@ fn sync_tag_cache<'a>(
     } else {
         for r in tree_marks {
             let inside = in_dm(d, r);
-            for x in d.subtree(r) {
+            for x in d.walk(r) {
                 if inside {
                     let t = d
                         .dom

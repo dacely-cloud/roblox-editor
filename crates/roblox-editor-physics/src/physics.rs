@@ -3936,7 +3936,7 @@ impl Physics {
                     }
                 }
                 doc::Mark::Tree(r) => {
-                    for d in doc.subtree(r) {
+                    for d in doc.walk(r) {
                         self.note_other(doc, d, &mut movers, &mut attachments, &mut terrain);
                         if self.anchored_marks.is_some()
                             && doc.class_of(d).is_some_and(|c| c != "Terrain" && doc::is_a(&c, "BasePart"))

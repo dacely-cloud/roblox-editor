@@ -928,7 +928,7 @@ impl LightCache {
                     match mark {
                         doc::Mark::Tree(root) => {
                             let ws = *workspace.get_or_insert_with(|| d.workspace());
-                            for r in d.subtree(root) {
+                            for r in d.walk(root) {
                                 let keep = is_light(d, r) && ws.is_some_and(|w| d.in_world(w, r));
                                 topology_changed |= keep || self.dependents.contains_key(&r);
                                 if keep && self.set.insert(r) {
