@@ -1794,7 +1794,7 @@ impl Game {
                             let edge = cf_mul(&cf_mul(&c0, &t), &cf_inv(&c1));
                             if p0 == other { edge } else { cf_inv(&edge) }
                         }
-                        None => match roblox_editor_engine::runtime::weld_offset(d, j) {
+                        None => match roblox_editor_core::body::weld_offset(d, j) {
                             Some(rel) => if a == other { rel } else { cf_inv(&rel) },
                             None => {
                                 let (po, pp) = (roblox_editor_render::scene::xform_of(d, other)?, roblox_editor_render::scene::xform_of(d, p)?);
