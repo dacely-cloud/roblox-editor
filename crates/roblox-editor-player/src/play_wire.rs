@@ -8,6 +8,10 @@ use roblox_editor_core::{terrain::Voxels, terrain_store};
 use roblox_editor_engine::runtime::{RemoteMsg, Xfer};
 use serde::{Deserialize, Serialize};
 
+#[path = "play_wire_motion.rs"]
+mod motion;
+pub(super) use motion::{decode_update, encode_update};
+
 #[derive(Serialize, Deserialize)]
 pub(super) enum CallKind {
     Event,
