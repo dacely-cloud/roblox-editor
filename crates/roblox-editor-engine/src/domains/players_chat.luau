@@ -704,6 +704,10 @@ M.CreateHumanoidModelFromDescription = function(self, desc, rig, ...)
 	if humanoid then
 		__rs_avatar_rules.carry_out(humanoid, rules)
 	end
+	local dressed = model and model:FindFirstChildOfClass("Humanoid")
+	if dressed then
+		__rs_avatar_join(dressed)
+	end
 	return model
 end
 M.CreateHumanoidModelFromDescriptionAsync = M.CreateHumanoidModelFromDescription
