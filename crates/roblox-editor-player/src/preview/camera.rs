@@ -21,6 +21,9 @@ impl Game {
         let quality = self.quality_profile();
         let (Some(renderer), Some(state)) = (self.renderer.as_mut(), self.render_state.as_ref()) else { return };
         let ready = renderer.prepare(state, quality, kinds);
+        if kinds.canvas {
+            roblox_editor_engine::gui::prepare_canvases(state);
+        }
         let drawn = renderer.viewport_samples().is_some();
         self.viewport_waits = !ready && !drawn;
         if ready {

@@ -979,13 +979,18 @@ test('a WebGPU pipeline compiles beside the picture and its draws wait or stay o
       waiting.push(() => compiled.resolve({made: descriptor.label}));
       return compiled.promise;
     }
+    createComputePipeline(descriptor) { calls.push('blocking ' + descriptor.label); return {made: descriptor.label}; }
+    createComputePipelineAsync() { return Promise.withResolvers().promise; }
+  }
+  class GPUComputePassEncoder {
+    setPipeline(pipeline) { calls.push('compute ' + pipeline.made); }
   }
   class GPURenderPassEncoder {
     setPipeline(pipeline) { calls.push('use ' + pipeline.made); }
     draw() { calls.push('draw'); }
     drawIndexed() { calls.push('draw'); }
   }
-  const page = ahead({GPUDevice, GPURenderPassEncoder});
+  const page = ahead({GPUDevice, GPURenderPassEncoder, GPUComputePassEncoder});
   const device = new GPUDevice();
   const make = (label, soft) => {
     assert.ok(page.begin(soft));
@@ -1019,7 +1024,18 @@ test('a WebGPU pipeline compiles beside the picture and its draws wait or stay o
   assert.ok(page.ready(page.asked()));
   assert.deepEqual(draw(glass), ['use glass', 'draw', 'use other', 'draw']);
   assert.equal(page.skipped(), 1);
+  // What is computed is kept, so a compute pass waits even where draws would stay out.
+  page.begin(true);
+  const skinning = device.createComputePipeline({label: 'skinning'});
+  page.end();
+  assert.deepEqual(calls, []);
+  new GPUComputePassEncoder().setPipeline(skinning);
+  assert.deepEqual(calls.splice(0), ['blocking skinning', 'compute skinning']);
+  assert.deepEqual([...page.blocking()], ['shadow', 'skinning']);
   assert.deepEqual(device.createRenderPipeline({label: 'plain'}), {made: 'plain'});
+  assert.deepEqual([...page.blocking()], ['shadow', 'skinning', 'plain']);
+  page.nextCanvas();
+  assert.deepEqual([...page.blocking()], []);
 });
 
 function fakeWebGl2(calls, linked, extension) {

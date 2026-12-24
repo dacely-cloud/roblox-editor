@@ -44,6 +44,7 @@ impl Screen {
             .map_err(|error| error.to_string())?;
         let options = RendererOptions {
             dithering: true,
+            make_pipeline: |make| roblox_editor_render::ahead::soft(make),
             ..Default::default()
         };
         let state = RenderState::create(&config, &instance, Some(&surface), options)

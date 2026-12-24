@@ -53,6 +53,7 @@ use gradient::{recolor_galley_grad, Grad, GradLut, GradSample};
 use gradient::{grad_basis, linear_to_srgb, srgb_to_linear};
 #[path = "gui_canvas_gpu.rs"]
 mod canvas_gpu;
+pub use canvas_gpu::prepare as prepare_canvases;
 #[path = "gui_adorn.rs"]
 mod adorn;
 #[path = "gui_textbox.rs"]

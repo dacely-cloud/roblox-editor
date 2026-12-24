@@ -676,6 +676,10 @@ impl Player {
     /// Advances the game by one frame and lays out its viewport.
     fn frame(&mut self, ui: &mut egui::Ui) {
         self.game.prepare_viewport(self.kinds);
+        // The loading screen covers the compiling of all that the place is known to hold.
+        if self.unseen == Some(Default::default()) {
+            self.unseen = Some(ahead::asked());
+        }
         self.game.viewport_waits |= self.unseen.is_some_and(|lacked| !lacked.ready());
         let Some(kind) = self.loaded else {
             return;

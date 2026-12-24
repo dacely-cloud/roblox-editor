@@ -1,0 +1,94 @@
+<roblox version="4">
+  <Item class="Workspace" referent="ws">
+    <Properties><string name="Name">Workspace</string></Properties>
+    <Item class="Part" referent="floor">
+      <Properties>
+        <string name="Name">Baseplate</string>
+        <bool name="Anchored">true</bool>
+        <CoordinateFrame name="CFrame">
+          <X>0</X><Y>-2</Y><Z>0</Z>
+          <R00>1</R00><R01>0</R01><R02>0</R02>
+          <R10>0</R10><R11>1</R11><R12>0</R12>
+          <R20>0</R20><R21>0</R21><R22>1</R22>
+        </CoordinateFrame>
+        <Vector3 name="size"><X>100</X><Y>4</Y><Z>100</Z></Vector3>
+      </Properties>
+    </Item>
+    <Item class="SpawnLocation" referent="spawn">
+      <Properties>
+        <string name="Name">Spawn</string>
+        <bool name="Anchored">true</bool>
+        <Vector3 name="size"><X>8</X><Y>1</Y><Z>8</Z></Vector3>
+        <int name="Duration">0</int>
+      </Properties>
+    </Item>
+  </Item>
+  <Item class="ServerScriptService" referent="scripts">
+    <Properties><string name="Name">ServerScriptService</string></Properties>
+    <Item class="Script" referent="test">
+      <Properties>
+        <string name="Name">Playtest</string>
+        <ProtectedString name="Source"><![CDATA[
+          game:GetService("ContentProvider"):PreloadAsync({"rbxassetid://999999999999"})
+          -- The red part also signals that Play has a camera subject.
+          local players = game:GetService("Players")
+          local player = players:GetPlayers()[1] or players.PlayerAdded:Wait()
+          local character = player.Character or player.CharacterAdded:Wait()
+          character:WaitForChild("HumanoidRootPart")
+          local part = Instance.new("Part")
+          part.Anchored = true
+          part.Size = Vector3.new(6, 6, 6)
+          part.Position = Vector3.new(0, 5, -10)
+          part.Color = Color3.new(1, 0.1, 0.2)
+          part.Parent = workspace
+          Instance.new("Sparkles", part)
+          while task.wait(0.1) do
+              part.CFrame *= CFrame.Angles(0, 0.2, 0)
+          end
+        ]]></ProtectedString>
+      </Properties>
+    </Item>
+    <Item class="Script" referent="late">
+      <Properties>
+        <string name="Name">Late</string>
+        <ProtectedString name="Source"><![CDATA[
+          -- What nothing in the place announced, one after another while it is played.
+          local player = game:GetService("Players"):GetPlayers()[1] or game:GetService("Players").PlayerAdded:Wait()
+          local function block(x)
+              local part = Instance.new("Part")
+              part.Anchored = true
+              part.Position = Vector3.new(x, 3, -20)
+              part.Color = Color3.new(0.2, 0.3, 0.9)
+              part.Parent = workspace
+              return part
+          end
+          local left, right = block(-14), block(14)
+          local a, b = Instance.new("Attachment", left), Instance.new("Attachment", right)
+          local function add(class, parent, values)
+              task.wait(0.4)
+              local made = Instance.new(class)
+              for name, value in values do
+                  made[name] = value
+              end
+              made.Parent = parent
+              return made
+          end
+          add("RopeConstraint", left, {Attachment0 = a, Attachment1 = b, Visible = true, Length = 30})
+          add("Beam", left, {Attachment0 = a, Attachment1 = b})
+          add("ParticleEmitter", left, {})
+          add("Fire", left, {})
+          add("Smoke", right, {})
+          add("Highlight", right, {FillColor = Color3.new(0, 0, 1)})
+          add("ForceField", player.Character or player.CharacterAdded:Wait(), {})
+          add("Decal", right, {Face = Enum.NormalId.Front})
+          right.Material = Enum.Material.Glass
+          right.Transparency = 0.5
+          local screen = add("ScreenGui", player:WaitForChild("PlayerGui"), {})
+          local group = add("CanvasGroup", screen, {Size = UDim2.fromOffset(60, 30), BackgroundColor3 = Color3.new(0, 0, 1)})
+          add("UICorner", group, {})
+          add("TextLabel", group, {Size = UDim2.fromScale(1, 1), Text = "late"})
+        ]]></ProtectedString>
+      </Properties>
+    </Item>
+  </Item>
+</roblox>

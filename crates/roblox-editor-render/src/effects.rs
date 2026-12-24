@@ -1779,11 +1779,16 @@ struct Particle {
     frame0: f32,
     fps: f32,
     seed: u32,
+    /// Its turn among the emitter's particles when overlapping ones are left
+    /// out (`turn_of`): kept for life.
+    turn: f32,
 }
 
 #[derive(Default)]
 struct EmitterState {
     particles: Vec<Particle>,
+    /// Particles made so far.
+    made: u32,
     carry: f32,
     last: Option<Vec3>,
     rng: Option<Rng>,
@@ -2096,7 +2101,9 @@ impl EmitterState {
                 frame0: if c.flip_random_start { (rng.unit() * frames).floor() } else { 0.0 },
                 fps: rng.in_range(c.flip_fps),
                 seed: rng.next() as u32,
+                turn: turn_of(self.made),
             });
+            self.made = self.made.wrapping_add(1);
         }
         self.rng = Some(rng);
     }
@@ -2371,28 +2378,86 @@ fn overdraw_fade(rank: f32, keep: f32) -> f32 {
     }
 }
 
-/// Water-filling overdraw threshold `lambda` in `(0, 1]` such that
-/// `sum_i min(cand_i.area, lambda) ≈ budget`. Particles with `area <= lambda`
-/// (small/distant particles) keep `100%` survival; large close-up particles
-/// with `area > lambda` survive with probability `lambda / area`, keeping
-/// total expected screen overdraw bounded by `budget` across all emitters.
-fn solve_overdraw_lambda(cands: &[ParticleCand], budget: f32) -> f32 {
-    if budget <= 0.0 {
-        return 0.0;
-    }
-    let mut lo = 0.0f32;
-    let mut hi = 1.0f32;
-    for _ in 0..16 {
+/// A particle's turn in `[0, 1)`: evenly spread over those made one after
+/// another, so of any stretch of them the wanted share stays and an emitter
+/// never empties by chance.
+fn turn_of(made: u32) -> f32 {
+    made.wrapping_mul(0x9E37_79B9) as f32 / 4_294_967_808.0
+}
+
+/// Particles of one emitter that always stay: an effect's single large shape
+/// is one of few, a cloud one of many.
+const FX_ALWAYS_DRAWN: f32 = 4.0;
+
+/// The share of an emitter's particles with `room` screens for it.
+#[inline]
+fn emitter_share(area: f32, count: f32, room: f32) -> f32 {
+    (room / area).max(FX_ALWAYS_DRAWN / count).min(1.0)
+}
+
+/// The share of a particle that is drawn while each emitter may cover `room`
+/// screens. Emitters that cover less stay whole. In the others the small
+/// particles go before the large ones, which carry the shape.
+#[inline]
+fn drawn_share(area: f32, emitter_area: f32, emitter_count: f32, room: f32) -> f32 {
+    let share = emitter_share(emitter_area, emitter_count, room);
+    // (1 for a share of 1, so that nothing jumps at the limit)
+    let size = (area * emitter_count / emitter_area).sqrt();
+    (share * (size + (1.0 - size) * share)).clamp(0.0, 1.0)
+}
+
+/// The room per emitter (in screens) with which all of them together cover
+/// at most `budget` screens. `emitters`: each one's candidates and their area.
+fn solve_emitter_room(emitters: impl Iterator<Item = (std::ops::Range<usize>, f32)>, cands: &[ParticleCand], budget: f32) -> f32 {
+    // (area, count, area weighed by size: what `drawn_share` sums up to)
+    let sums: Vec<(f32, f32, f32)> = emitters
+        .map(|(range, area)| {
+            let count = range.len() as f32;
+            (area, count, cands[range].iter().map(|c| c.area * (c.area * count / area).sqrt()).sum())
+        })
+        .collect();
+    let (mut lo, mut hi) = (0.0f32, sums.iter().map(|e| e.0).fold(0.0, f32::max));
+    for _ in 0..14 {
         let mid = 0.5 * (lo + hi);
-        let sum: f32 = cands.iter().map(|c| c.area.min(mid)).sum();
-        if sum > budget {
+        let covered: f32 = sums
+            .iter()
+            .map(|&(area, count, sized)| {
+                let share = emitter_share(area, count, mid);
+                (share * (sized + (area - sized) * share)).min(area)
+            })
+            .sum();
+        if covered > budget {
             hi = mid;
         } else {
             lo = mid;
         }
     }
-    lo
+    // (what always stays of large clouds can be more than the budget: small
+    // emitters keep theirs all the same)
+    lo.max(0.25 * budget / sums.len().max(1) as f32)
 }
+
+/// Moves last frame's room toward this frame's `target` (None = everything
+/// fits), so that a short flash does not make other particles come and go.
+fn ease_room(last: Option<f32>, target: Option<f32>, largest: f32, dt: f32) -> Option<f32> {
+    let from = last.unwrap_or(largest).clamp(1e-4, largest.max(1e-4));
+    let to = target.unwrap_or(largest).max(1e-4);
+    if last.is_none() && target.is_none() {
+        return None;
+    }
+    let step = 1.0 - (-dt / FX_ROOM_SECONDS).exp();
+    let room = (from.ln() + (to.ln() - from.ln()) * step).exp();
+    (target.is_some() || room < largest * 0.995).then_some(room)
+}
+
+/// Whether the camera jumped between two frames instead of moving: more than
+/// 10 studs, or a turn of more than 30 degrees (estimated).
+fn is_cut(pos: Vec3, forward: Vec3, to: Vec3, to_forward: Vec3) -> bool {
+    pos.distance_squared(to) > 100.0 || forward.dot(to_forward) < 0.866
+}
+
+/// How long a changed room takes for most of its way (estimated).
+const FX_ROOM_SECONDS: f32 = 0.2;
 
 fn particles_prepare(
     c: &EmitterCfg,
@@ -2530,33 +2595,28 @@ fn particles_build(
     cands: &mut [ParticleCand],
     lo: Vec3,
     hi: Vec3,
-    lambda: f32,
+    room: Option<f32>,
     budget: &mut usize,
 ) -> Option<Draw> {
     if cands.is_empty() || *budget == 0 {
         return None;
     }
-    // Filter by frame-wide overdraw threshold BEFORE sorting so throttled
-    // close-up clouds skip both CPU sort/vertex-gen and GPU rasterization.
-    // Never thin sparse hero emitters (e.g. a 1–4 particle shockwave/flash
-    // burst) so ability VFX accents don't randomly vanish behind dense clouds.
-    let keep_len = if lambda.is_finite() && cands.len() > 4 {
+    // Leave out overlapping particles before sorting, so that they cost
+    // neither the sort nor the GPU.
+    let total: f32 = cands.iter().map(|c| c.area).sum();
+    let keep_len = if let Some(room) = room.filter(|&room| room < total) {
+        let count = cands.len() as f32;
         let mut w = 0usize;
         for i in 0..cands.len() {
             let mut cand = cands[i];
-            if cand.area > lambda {
-                let keep = (lambda / cand.area).clamp(0.0, 1.0);
-                let rank = particle_rank(st.particles[cand.idx as usize].seed);
-                let fade = overdraw_fade(rank, keep);
-                if fade <= 0.0 {
-                    continue;
-                }
-                let boost = (1.0 / keep).min(2.0);
-                cand.alpha = (1.0 - (1.0 - cand.alpha).powf(boost)) * fade;
-                if cand.alpha <= 0.0 {
-                    continue;
-                }
+            let share = drawn_share(cand.area, total, count, room);
+            let fade = overdraw_fade(st.particles[cand.idx as usize].turn, share);
+            if fade <= 0.0 {
+                continue;
             }
+            // Those that stay stand in for those that went.
+            let boost = (1.0 / share).min(2.0);
+            cand.alpha = (1.0 - (1.0 - cand.alpha).powf(boost)) * fade;
             cands[w] = cand;
             w += 1;
         }
@@ -2800,7 +2860,7 @@ fn particles_draw(
 ) -> Option<Draw> {
     let mut cands = Vec::new();
     let prep = particles_prepare(c, st, xf, view, &mut cands)?;
-    particles_build(c, st, xf, view, tex, [None; 2], &mut cands[prep.start..prep.end], prep.lo, prep.hi, f32::INFINITY, budget)
+    particles_build(c, st, xf, view, tex, [None; 2], &mut cands[prep.start..prep.end], prep.lo, prep.hi, None, budget)
 }
 
 /// A strip of (point, side half-vector, t along, u) rows as triangles;
@@ -3135,6 +3195,10 @@ pub struct Effects {
     /// Reusable per-frame particle candidate buffer for frustum culling and
     /// frame-wide screen-area overdraw budgeting.
     cands: Vec<ParticleCand>,
+    /// Screens each emitter may cover, while not everything fits.
+    room: Option<f32>,
+    /// The camera (position, direction) that `room` was found for.
+    room_view: Option<(Vec3, Vec3)>,
     /// Reusable per-frame emitter sort buffer (`fx_loop` / `fx_pdraw`).
     scratch_emitters: Vec<(f32, usize, Ref, Xform, Vec3)>,
 }
@@ -4022,13 +4086,16 @@ impl Effects {
             }
         }
 
-        let lambda = if total_area > overdraw_budget {
-            solve_overdraw_lambda(&self.cands, overdraw_budget)
-        } else {
-            f32::INFINITY
-        };
+        let rooms = batches.iter().map(|b| (b.prep.start..b.prep.end, b.prep.area_sum));
+        let target = (total_area > overdraw_budget).then(|| solve_emitter_room(rooms.clone(), &self.cands, overdraw_budget));
+        let largest = rooms.map(|r| r.1).fold(0.0, f32::max);
+        // (after a cut the whole picture is new: the room fits it at once)
+        let cut = self.room_view.is_none_or(|(pos, forward)| is_cut(pos, forward, view.pos, view.forward));
+        self.room_view = Some((view.pos, view.forward));
+        self.room = if cut { target } else { ease_room(self.room, target, largest, dt) };
+        let room = self.room;
 
-        // Pass 2: throttle large close-up particles before sorting, then emit
+        // Pass 2: leave out overlapping particles before sorting, then emit
         // GPU instances within `particle_budget`.
         let mut budget = particle_budget;
         for batch in batches {
@@ -4065,7 +4132,7 @@ impl Effects {
                 slice,
                 batch.prep.lo,
                 batch.prep.hi,
-                lambda,
+                room,
                 &mut budget,
             ) {
                 dr.source = batch.source;
@@ -4671,6 +4738,7 @@ mod tests {
             frame0: 0.0,
             fps: 1.0,
             seed: 1,
+            turn: 0.0,
         });
         let mut budget = 10;
         let dr = particles_draw(&c, &st, &xf, &view, tex, &mut budget).unwrap();
@@ -4740,6 +4808,7 @@ mod tests {
                 frame0,
                 fps: 4.0,
                 seed: 42,
+                turn: 0.0,
             });
             let mut budget = 10;
             let dr = particles_draw(c, &st, &xf, &view, tex, &mut budget).unwrap();
@@ -5569,17 +5638,17 @@ mod texture_tests {
         // Particle 0: right in front of camera at origin.
         st.particles.push(Particle {
             pos: Vec3::ZERO, vel: Vec3::ZERO, age: 0.1, life: 1.0, rot: 0.0, spin: 0.0,
-            env: [0.0; 3], frame0: 0.0, fps: 1.0, seed: 1,
+            env: [0.0; 3], frame0: 0.0, fps: 1.0, seed: 1, turn: 0.0,
         });
         // Particle 1: far to the right, well outside the camera frustum.
         st.particles.push(Particle {
             pos: Vec3::new(50.0, 0.0, 0.0), vel: Vec3::ZERO, age: 0.1, life: 1.0, rot: 0.0, spin: 0.0,
-            env: [0.0; 3], frame0: 0.0, fps: 1.0, seed: 2,
+            env: [0.0; 3], frame0: 0.0, fps: 1.0, seed: 2, turn: 0.0,
         });
         // Particle 2: closer than the perspective near plane (depth = 0.05 < NEAR = 0.1).
         st.particles.push(Particle {
             pos: Vec3::new(0.0, 0.0, 9.95), vel: Vec3::ZERO, age: 0.1, life: 1.0, rot: 0.0, spin: 0.0,
-            env: [0.0; 3], frame0: 0.0, fps: 1.0, seed: 3,
+            env: [0.0; 3], frame0: 0.0, fps: 1.0, seed: 3, turn: 0.0,
         });
         let mut cands = Vec::new();
         let prep = particles_prepare(&c, &st, &xf, &view, &mut cands).unwrap();
@@ -5661,7 +5730,7 @@ mod texture_tests {
             drawn.particles.len()
         );
         assert!(close_drawn >= 10, "flame ball must remain visibly rich, got {close_drawn}");
-        // Distant tiny torch emitter keeps all its particles (area << lambda).
+        // Distant tiny torch emitter keeps all its particles (it covers less than its room).
         assert!(far_drawn >= 50, "small distant emitter should not be wiped out by close-up flame ball (got {far_drawn})");
     }
 
@@ -5719,6 +5788,7 @@ mod texture_tests {
                 frame0: 0.0,
                 fps: 1.0,
                 seed: i + 1,
+                turn: 0.0,
             });
         }
         let mut cands = Vec::new();
@@ -5801,5 +5871,64 @@ mod texture_tests {
         let drawn = fx.drawn().expect("effects drawn");
         let hero_drawn = drawn.particle_sources.iter().filter(|&&s| s == hero_em).count();
         assert!(hero_drawn >= 1, "sparse hero VFX burst must not be culled by dense cloud overdraw (got {hero_drawn})");
+    }
+
+    fn cloud(areas: &[f32]) -> Vec<ParticleCand> {
+        areas
+            .iter()
+            .enumerate()
+            .map(|(i, &area)| ParticleCand {
+                depth: 1.0, idx: i as u32, center: Vec3::ZERO, area, t: 0.0, half_x: 1.0, half_y: 1.0, alpha: 1.0, sa: 1.0, sb: 1.0, sin: 0.0, cos: 1.0,
+            })
+            .collect()
+    }
+
+    /// Too many overlapping particles: small ones of the clouds go; a single
+    /// large shape and every emitter stay.
+    #[test]
+    fn a_crowded_picture_loses_small_particles_and_no_shape() {
+        // Two clouds with small and large particles, a shock wave, a torch.
+        let mut areas: Vec<f32> = (0..400).map(|i| if i % 4 == 0 { 0.08 } else { 0.01 }).collect();
+        areas.push(0.9);
+        areas.extend([0.0001; 60]);
+        let cands = cloud(&areas);
+        let ranges = [0..200, 200..400, 400..401, 401..461];
+        let area = |r: &std::ops::Range<usize>| cands[r.clone()].iter().map(|c| c.area).sum::<f32>();
+        let room = solve_emitter_room(ranges.iter().map(|r| (r.clone(), area(r))), &cands, 4.0);
+        let share = |r: &std::ops::Range<usize>, i: usize| drawn_share(cands[i].area, area(r), r.len() as f32, room);
+        let drawn: f32 = ranges.iter().flat_map(|r| r.clone().map(move |i| (r, i))).map(|(r, i)| cands[i].area * share(r, i)).sum();
+        assert!((3.0..=4.01).contains(&drawn), "{drawn}");
+        assert_eq!(share(&ranges[2], 400), 1.0);
+        assert_eq!(share(&ranges[3], 401), 1.0);
+        assert!(share(&ranges[0], 0) > 2.0 * share(&ranges[0], 1));
+        // Even with no budget to speak of, the torch stays whole.
+        let room = solve_emitter_room(ranges.iter().map(|r| (r.clone(), area(r))), &cands, 0.5);
+        assert_eq!(drawn_share(cands[401].area, area(&ranges[3]), 60.0, room), 1.0);
+        // Whatever stretch of an emitter's particles is alive, some are drawn.
+        for from in 0..2000u32 {
+            assert!((from..from + 40).any(|made| turn_of(made) < FX_ALWAYS_DRAWN / 40.0));
+        }
+    }
+
+    /// A flash of a tenth of a second does not make the others come and go,
+    /// and a crowd that stays is held to its room soon.
+    #[test]
+    fn the_room_for_particles_moves_smoothly() {
+        let (mut room, mut last) = (None, 5.0f32);
+        for frame in 0..180 {
+            room = ease_room(room, (frame < 60).then_some(1.0), 5.0, 1.0 / 60.0);
+            let now = room.unwrap_or(5.0);
+            assert!((now / last).max(last / now) < 1.15, "frame {frame}: {last} to {now}");
+            if frame == 59 {
+                assert!(now < 1.1);
+            }
+            last = now;
+        }
+        assert_eq!(room.unwrap_or(5.0), 5.0);
+        assert_eq!(ease_room(None, None, 5.0, 0.1), None);
+        // A running player's camera is no cut, a film's change of view is.
+        assert!(!is_cut(Vec3::ZERO, Vec3::X, Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.99, 0.1, 0.0)));
+        assert!(is_cut(Vec3::ZERO, Vec3::X, Vec3::new(0.0, 0.0, 60.0), Vec3::X));
+        assert!(is_cut(Vec3::ZERO, Vec3::X, Vec3::ZERO, Vec3::Z));
     }
 }

@@ -23,33 +23,80 @@ const ALL: [Pipe; 11] = [
     Pipe::Sparkles, Pipe::CurveAdd, Pipe::CurveCrazy, Pipe::CurveModulate, Pipe::Layered,
 ];
 
-/// The pipelines a place's world interfaces and effects are drawn with.
+/// What of a place is drawn with pipelines of its own.
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
-pub struct Kinds(u16);
+pub struct Kinds {
+    /// Of its world interfaces and effects, by [`Pipe`].
+    pipes: u16,
+    pub highlight: bool,
+    /// The bubble around a character, also the one that a spawn gives it.
+    pub forcefield: bool,
+    /// Parts whose back faces show.
+    pub two_sided: bool,
+    /// Interfaces drawn into a texture of their own first.
+    pub canvas: bool,
+}
 
 impl Kinds {
     fn with(self, pipes: &[Pipe]) -> Kinds {
-        Kinds(pipes.iter().fold(self.0, |all, pipe| all | 1 << *pipe as u16))
+        Kinds { pipes: pipes.iter().fold(self.pipes, |all, pipe| all | 1 << *pipe as u16), ..self }
     }
 
     fn has(self, pipe: Pipe) -> bool {
-        self.0 & 1 << pipe as u16 != 0
+        self.pipes & 1 << pipe as u16 != 0
     }
 
-    /// Those of the instances now in `doc`, wherever they are: a script may only have to parent one.
+    /// Those of the instances now in `doc`, wherever they are: a script may only have to parent one,
+    /// and those of the effects that the place's scripts name, which may make one at any moment.
     pub fn of(doc: &roblox_editor_core::doc::Document) -> Kinds {
-        doc.dom.descendants().fold(Kinds::default(), |kinds, instance| match instance.class.as_str() {
-            "BillboardGui" => kinds.with(&[Pipe::SceneGui]),
-            "SurfaceGui" => kinds.with(&[Pipe::SceneSurface]),
-            "ParticleEmitter" if crate::effects::Layers::read(doc, instance.referent()).is_some() => kinds.with(&[Pipe::Layered]),
-            "ParticleEmitter" => kinds.with(&[Pipe::Particles]),
-            "Fire" => kinds.with(&[Pipe::CurveCrazy, Pipe::CurveAdd]),
-            "Smoke" => kinds.with(&[Pipe::CurveModulate]),
-            "Sparkles" => kinds.with(&[Pipe::Sparkles]),
-            "ForceField" => kinds.with(&[Pipe::CurveAdd, Pipe::CurveCrazy]),
-            "Explosion" => kinds.with(&[Pipe::CurveAdd, Pipe::CurveCrazy, Pipe::CurveModulate]),
-            "Beam" | "Trail" | "RopeConstraint" | "RodConstraint" | "SpringConstraint" | "TorsionSpringConstraint" => kinds.with(&[Pipe::Strip]),
-            _ => kinds,
+        let is = |instance: &rbx_dom_weak::Instance, property: &str| instance.properties.get(&rbx_dom_weak::ustr(property)).cloned();
+        let core = |class: &str| matches!(class, "CoreGui" | "CorePackages");
+        let services = doc.dom.root().children().iter().filter_map(|service| doc.dom.get_by_ref(*service));
+        services.flat_map(|service| doc.dom.descendants_of(service.referent()).map(move |instance| (core(&service.class), instance))).fold(
+            Kinds::default(),
+            |kinds, (core, instance)| match instance.class.as_str() {
+                "BillboardGui" => kinds.with(&[Pipe::SceneGui]),
+                "SurfaceGui" => kinds.with(&[Pipe::SceneSurface]),
+                "ParticleEmitter" if crate::effects::Layers::read(doc, instance.referent()).is_some() => Kinds { canvas: true, ..kinds.with(&[Pipe::Layered]) },
+                "SpawnLocation" if !matches!(is(instance, "Duration"), Some(rbx_dom_weak::types::Variant::Int32(..=0))) => kinds.effect("ForceField"),
+                "RopeConstraint" | "RodConstraint" | "SpringConstraint" | "TorsionSpringConstraint" => kinds.with(&[Pipe::Strip]),
+                "CanvasGroup" => Kinds { canvas: true, ..kinds },
+                // (solid models: nothing says which side of their faces is the outer one)
+                "PartOperation" | "UnionOperation" | "IntersectOperation" | "NegateOperation" => Kinds { two_sided: true, ..kinds },
+                "MeshPart" if matches!(is(instance, "DoubleSided"), Some(rbx_dom_weak::types::Variant::Bool(true))) => Kinds { two_sided: true, ..kinds },
+                "Script" | "LocalScript" | "ModuleScript" if !core => match instance.properties.get(&rbx_dom_weak::ustr("Source")) {
+                    Some(rbx_dom_weak::types::Variant::String(source)) => kinds.named_in(source),
+                    _ => kinds,
+                },
+                class => kinds.effect(class),
+            },
+        )
+    }
+
+    /// With what an effect of `class` is drawn with; any other class adds nothing.
+    fn effect(self, class: &str) -> Kinds {
+        match class {
+            "ParticleEmitter" => self.with(&[Pipe::Particles]),
+            "Fire" => self.with(&[Pipe::CurveCrazy, Pipe::CurveAdd]),
+            "Smoke" => self.with(&[Pipe::CurveModulate]),
+            "Sparkles" => self.with(&[Pipe::Sparkles]),
+            "ForceField" => Kinds { forcefield: true, ..self.with(&[Pipe::CurveAdd, Pipe::CurveCrazy]) },
+            "Explosion" => self.with(&[Pipe::CurveAdd, Pipe::CurveCrazy, Pipe::CurveModulate]),
+            "Beam" | "Trail" => self.with(&[Pipe::Strip]),
+            "Highlight" => Kinds { highlight: true, ..self },
+            _ => self,
+        }
+    }
+
+    /// With the effects whose class is a word of `source`. Fire counts only as
+    /// a string: every BindableEvent has a method of that name.
+    fn named_in(self, source: &str) -> Kinds {
+        let mut before = None;
+        source.split_inclusive(|c: char| !c.is_ascii_alphanumeric() && c != '_').fold(self, |kinds, part| {
+            let word = part.trim_end_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+            let quoted = matches!(before, Some('"' | '\''));
+            before = part.chars().next_back();
+            if word == "Fire" && !quoted { kinds } else { kinds.effect(word) }
         })
     }
 }
@@ -185,4 +232,50 @@ impl Pipes {
 
 fn buffer<T>(step_mode: wgpu::VertexStepMode, attributes: &[wgpu::VertexAttribute]) -> wgpu::VertexBufferLayout<'_> {
     wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<T>() as u64, step_mode, attributes }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rbx_dom_weak::InstanceBuilder;
+
+    /// A place whose spawns protect the character needs the bubble at once,
+    /// one without needs no pipeline for it.
+    #[test]
+    fn a_protecting_spawn_asks_for_the_forcefield() {
+        let kinds = |spawn: InstanceBuilder| {
+            let mut doc = roblox_editor_core::doc::Document::new_place();
+            let root = doc.dom.root_ref();
+            let own: Vec<_> = doc.dom.descendants().filter(|i| i.class == "SpawnLocation").map(|i| i.referent()).collect();
+            own.into_iter().for_each(|spawn| doc.dom.destroy(spawn));
+            doc.dom.insert(root, spawn);
+            Kinds::of(&doc)
+        };
+        assert!(!Kinds::default().forcefield);
+        assert!(kinds(InstanceBuilder::new("SpawnLocation")).forcefield);
+        assert!(!kinds(InstanceBuilder::new("SpawnLocation").with_property("Duration", 0i32)).forcefield);
+        let field = kinds(InstanceBuilder::new("ForceField"));
+        assert!(field.forcefield && field.has(Pipe::CurveAdd) && !field.highlight);
+    }
+
+    /// A script can make an effect at any moment of the game, so its shaders
+    /// are made behind the loading screen; a place without one pays nothing.
+    #[test]
+    fn an_effect_that_a_script_names_is_asked_for() {
+        let bare = roblox_editor_core::doc::Document::new_place();
+        let plain = Kinds::of(&bare);
+        let kinds = |source: &str| {
+            let mut doc = roblox_editor_core::doc::Document::new_place();
+            let service = doc.dom.root().children()[0];
+            doc.dom.insert(service, InstanceBuilder::new("ModuleScript").with_property("Source", source));
+            Kinds::of(&doc)
+        };
+        assert!(!plain.highlight && !plain.has(Pipe::Strip) && !plain.has(Pipe::Particles));
+        assert!(kinds("local h = Instance.new(\"Highlight\")").highlight);
+        assert!(kinds("return { Highlight = { FillTransparency = 1 } }").highlight);
+        assert!(kinds("Instance.new('ForceField', character)").forcefield);
+        assert!(kinds("make'ParticleEmitter'").has(Pipe::Particles));
+        assert!(kinds("Instance.new(\"Trail\")").has(Pipe::Strip) && kinds("Instance.new(\"Fire\")").has(Pipe::CurveCrazy));
+        assert_eq!(kinds("event:Fire(1) HighlightColor = 2 -- Beams, myTrail"), plain);
+    }
 }
