@@ -600,6 +600,17 @@ Chrome since 76, Safari since 14.1), nor has Chrome when it draws with SwiftShad
   draws with is waited for, as before, and so are passes whose result is kept for later
   pictures.
 
+Indirect draws, render bundles and `WEBGL_draw_instanced_base_vertex_base_instance` are not
+covered: the player uses none of them, and whoever adds one has to teach `pipelinesAhead` to
+hold it back.
+
+Chrome's software WebGL has no such extension, so `links.mjs` gives it one that answers "not
+yet" for a while and compares the picture with the ordinary way, pixel for pixel:
+
+```sh
+PREVIEW_SIMULATION=apart node checks/nexa-preview/check.mjs checks/nexa-preview/links.rbxlx
+```
+
 The native player compiles everything on worker threads at the start.
 
 ### Android draws with WebGL2
