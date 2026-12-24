@@ -958,7 +958,7 @@ impl Game {
             || roblox_editor_render::matpack::loading_since(self.material_gen)
             || self.sky_loading()
             || self.assets.pending_count() > 0
-            || self.textures.counts().0 > 0
+            || self.textures.working()
             || self.meshes.counts().0 > 0
     }
 
