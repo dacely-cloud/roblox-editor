@@ -1649,6 +1649,17 @@ impl PlaySession {
         self.part_manual_owner(doc, root).is_some_and(|owner| owner != self.player)
     }
 
+    /// Whether the character's owner is stepped here and hears of the server
+    /// only after a simulated delay (`RepMap::set_network_lag`). Until a
+    /// write of the server has reached the owner's copy it moves nothing.
+    /// (A guest's owner has the real delay: `Grant`.)
+    pub(super) fn owner_hears_late(&self, doc: &Document) -> bool {
+        self.map.s2c_lag() > 0.0
+            && self.guest.is_none()
+            && self.character.as_ref().is_some_and(|c| c.remote.is_none())
+            && !self.character_server_owned(doc)
+    }
+
     /// All alive player character `(model, root)` pairs across every client slot.
     pub(super) fn all_alive_player_characters(&self) -> Vec<(Ref, Ref)> {
         let mut out = Vec::with_capacity(self.client_count.max(1));
@@ -6694,6 +6705,14 @@ impl Game {
             Some((cd, ch)) => cd.prop(ch, name),
             None => self.doc.prop(h, name),
         }
+    }
+
+    /// A switch of the Humanoid that either side turned on, the server's
+    /// from when its owner has heard of it.
+    fn humanoid_told(&self, h: Ref, name: &str) -> bool {
+        let on = |v: Option<Variant>| matches!(v, Some(Variant::Bool(true)));
+        on(self.owned_humanoid_prop(h, name))
+            || on(self.doc.prop(h, name)) && !self.play.as_ref().is_some_and(|s| s.owner_hears_late(&self.doc))
     }
 
     fn owned_humanoid_f32(&self, h: Ref, name: &str, default: f32) -> f32 {
@@ -15073,6 +15092,76 @@ mod autoplay_sound_tests {
         gate.note_after_collect(225 << 20, 40 << 20);
         // After steady cooldown (20 s), a periodic safety pass is allowed again.
         assert!(gate.should_collect(t0 + std::time::Duration::from_secs(32), 225 << 20, 40 << 20));
+    }
+
+    /// What the server writes to the player's own character moves it when the
+    /// owner hears of it, not before, as with a player on another machine.
+    #[test]
+    fn a_servers_write_to_the_players_character_waits_for_the_simulated_delay() {
+        for (write, seen) in [
+            ("h.PlatformStand = true", "h:GetState() == Enum.HumanoidStateType.PlatformStanding"),
+            ("h:ChangeState(Enum.HumanoidStateType.Jumping)", "r.AssemblyLinearVelocity.Y > 5"),
+            ("h.Jump = true", "r.AssemblyLinearVelocity.Y > 5"),
+            ("h:MoveTo(r.Position + Vector3.new(30, 0, 0))", "r.AssemblyLinearVelocity.X > 5"),
+            ("c:PivotTo(c:GetPivot() + Vector3.new(0, 0, 20))", "r.Position.Z > at.Z + 15"),
+        ] {
+            let mut game = Game::new(None);
+            game.start_play_joined();
+            if let Some(s) = game.play.as_mut() {
+                s.map.set_one_way_lag(0.1);
+            }
+            let ctx = egui::Context::default();
+            for _ in 0..90 {
+                game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+            }
+            let me = "local c = game:GetService('Players'):GetPlayers()[1].Character local h, r = c.Humanoid, c.HumanoidRootPart ";
+            assert_eq!(game.run_luau(Side::Client, &format!("{me} _G.at = r.Position")), None);
+            assert_eq!(game.run_luau(Side::Server, &format!("{me} {write}")), None);
+            for (frames, there) in [(4, false), (8, true)] {
+                for _ in 0..frames {
+                    game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+                }
+                assert_eq!(
+                    game.run_luau(Side::Client, &format!("{me} local at = _G.at assert(({seen}) == {there}, '{frames} frames later')")),
+                    None,
+                    "{write}"
+                );
+            }
+        }
+    }
+
+    /// A place on its way when the server takes the character, or gives the
+    /// player another one, never moves it.
+    #[test]
+    fn a_place_on_its_way_is_void_when_the_character_changes_hands() {
+        for (after, wait) in [
+            ("c.HumanoidRootPart:SetNetworkOwner(nil)", "c.HumanoidRootPart:SetNetworkOwner(p)"),
+            ("p:LoadCharacter()", ""),
+        ] {
+            let mut game = Game::new(None);
+            game.start_play_joined();
+            if let Some(s) = game.play.as_mut() {
+                s.map.set_one_way_lag(0.1);
+            }
+            let ctx = egui::Context::default();
+            let mut step = |game: &mut Game, frames: u32| {
+                for _ in 0..frames {
+                    game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+                }
+            };
+            step(&mut game, 90);
+            let me = "local p = game:GetService('Players'):GetPlayers()[1] local c = p.Character ";
+            for (code, frames) in [
+                ("_G.z = c:GetPivot().Position.Z c:PivotTo(c:GetPivot() + Vector3.new(0, 0, 50))", 2),
+                (after, 30),
+                (wait, 30),
+            ] {
+                assert_eq!(game.run_luau(Side::Server, &format!("{me} {code}")), None, "{code}");
+                step(&mut game, frames);
+            }
+            let stays = "local z = c:GetPivot().Position.Z assert(math.abs(z - _G.z) < 25, 'moved from ' .. _G.z .. ' to ' .. z)";
+            assert_eq!(game.run_luau(Side::Server, &format!("{me} {stays}")), None, "{after}");
+        }
     }
 
     #[test]
