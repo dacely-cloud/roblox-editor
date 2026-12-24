@@ -1428,6 +1428,9 @@ pub struct Gui {
     /// loading or not usable until the next pass: what text it lays out is
     /// drawn this frame but not measured for scripts (`Walk::text`).
     face_pending: bool,
+    /// The scripts run where no text can be measured, as in a web player:
+    /// what they read is the size that was drawn, also in a stand-in's face.
+    pub scripts_apart: bool,
     /// AutomaticSize objects whose children pushed them past the size they
     /// measured them at, with that size: their children lay out against it
     /// (gui_walk.rs `AutoText::note_base`, taken by `Walk::object`).

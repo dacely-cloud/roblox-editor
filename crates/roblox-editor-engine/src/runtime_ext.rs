@@ -211,8 +211,8 @@ pub struct Inputs {
     pub sound_paused: HashSet<Ref>,
     /// Where the GUI was last drawn (client): AbsolutePosition / Size / TextBounds.
     pub gui_layout: HashMap<Ref, crate::gui::GuiBox>,
-    /// The last TextBounds of texts that `gui_layout` has none for: their font
-    /// was still to come, or their layout was put off to a later frame.
+    /// The last TextBounds of texts that `gui_layout` has none for: their
+    /// layout was put off to a later frame.
     text_kept: HashMap<Ref, [f32; 2]>,
     /// The simulated device (flags, safe area, orientation).
     pub device: DeviceInput,

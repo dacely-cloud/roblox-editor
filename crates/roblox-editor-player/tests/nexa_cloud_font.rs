@@ -134,3 +134,46 @@ fn a_face_that_the_host_does_not_have_gives_way_to_the_next_weight() {
     arrives(&mut game, family + 1, &font());
     assert!(changes(&mut game, &ctx, substitute, Duration::from_secs(30)));
 }
+
+/// Writes a text and draws until it is laid out: its TextBounds. (A layout can be put off by a frame.)
+fn written(game: &mut Game, ctx: &egui::Context, text: &str) -> [f32; 2] {
+    let label = game.doc.dom.descendants().find(|i| i.class == "TextLabel").unwrap().referent();
+    game.doc.set_prop_live(label, "Text".into(), rbx_dom_weak::types::Variant::String(text.into()));
+    for _ in 0..200 {
+        width(game, ctx);
+        if let Some(size) = game.gui.layout.get(&label).and_then(|b| b.text) {
+            return size;
+        }
+    }
+    panic!("{text} has no TextBounds")
+}
+
+/// A web player's scripts read only what was drawn. While the face is away, or is being checked,
+/// that is the size in the default face.
+#[test]
+fn a_text_written_while_its_face_is_away_has_the_size_that_is_drawn() {
+    let family = 8800000000000321;
+    let (_alone, mut game, ctx, _) = labelled(family);
+    game.gui.scripts_apart = true;
+    let texts = ["Title i", "Title is", "Title is longer"];
+    let away = texts.map(|text| written(&mut game, &ctx, text)[0]);
+    assert!(away[0] < away[1] && away[1] < away[2], "{away:?}");
+    arrives(&mut game, family + 1, &font());
+    // The next frame finds the file and starts its check: still the default face, and a longer text.
+    game.poll_assets();
+    let checking = written(&mut game, &ctx, "Title is longer still")[0];
+    assert!(checking > away[2], "{checking} {away:?}");
+    let mut sizes = vec![checking];
+    let began = Instant::now();
+    while sizes.len() < 2 && began.elapsed() < Duration::from_secs(30) {
+        game.poll_assets();
+        width(&mut game, &ctx);
+        let now = laid_out(&game).1[0];
+        if sizes.last() != Some(&now) {
+            sizes.push(now);
+        }
+    }
+    let own = width(&mut game, &ctx);
+    assert!(!changes(&mut game, &ctx, own, Duration::from_millis(1500)), "the label changes a second time");
+    assert_eq!(sizes[1..], [laid_out(&game).1[0]]);
+}
