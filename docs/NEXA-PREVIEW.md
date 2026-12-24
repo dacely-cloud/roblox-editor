@@ -627,8 +627,13 @@ as Automatic. A page that takes pictures must choose a level first.
   from before that script (`drawing_time.rs`), so a slow script or physics step alone never
   lowers the picture.
 - Only lateness of three seconds or more counts, and nothing in the first four seconds after
-  loading: a file that arrives or another tab costs a few frames, not the picture. The slowest
-  drawing of the last three minutes decides whether a level up would fit.
+  loading: a file that arrives or another tab costs a few frames, not the picture.
+- It goes down in one step to the highest level that should fit, then up level by level.
+  A level up must fit the slowest drawing of the last 45 seconds; after every climb that did
+  not last, that time doubles, up to three minutes. So one heavy minute is soon forgotten and
+  a game with a fight every other minute finds one level and stays there.
+- Any use of the menu's slider is a choice, also of the level that is already shown. Games
+  cannot set the level: Roblox lets only its own scripts write `SavedQualityLevel`.
 - A script that takes the camera from the player holds the level for up to a minute, so the
   look does not change inside a cutscene.
 - Levels 20 and 17 change the ambient occlusion and the samples, and with them every
