@@ -141,7 +141,9 @@ large place or starting Play never holds the page or an embedding page that
 shares its process. The worker unpacks and compiles the runtime, reads the
 place, runs the game and starts the workers that decode textures, meshes and
 animation clips, each only when there is something to decode (it holds the
-runtime's memory again). The scripts' worker asks this one for its clips. The page
+runtime's memory again). The scripts' worker asks this one for its clips. It reads
+the place at the same time as this one, and then compiles the engine's own Luau, which
+no Play has to do again. The page
 (`web/preview/page.js`) forwards input and the canvas size, polls gamepads,
 holds the pointer lock and the hidden text field for game text boxes, and
 plays sound, which workers cannot do. `web/preview/worker.js` is the other
