@@ -37,13 +37,21 @@ impl SimulationWorker {
         roblox_editor_engine::runtime::Runtime::warm();
     }
 
+    /// Makes a few of the collision shapes of the place, and tells whether more
+    /// are left. Play makes those that are missing.
+    pub fn prepare(&mut self) -> bool {
+        self.simulation.prepare()
+    }
+
     pub fn quality(&mut self, level: u8) {
         self.simulation.game().set_preview_quality(level);
     }
 
-    pub fn assets(&mut self, count: usize, bytes: &[u8]) {
+    /// True if `prepare` has work again.
+    pub fn assets(&mut self, count: usize, bytes: &[u8]) -> bool {
         // The other instance can have requested an asset independently.
         let _ = preview::add_assets(self.simulation.game(), count, bytes);
+        self.simulation.assets_arrived()
     }
 
     /// Let the renderer deduplicate requests and validate negative host replies

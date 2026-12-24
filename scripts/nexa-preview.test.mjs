@@ -636,6 +636,45 @@ test("a place is read once the pulse beats, since reading keeps the pulse from s
   assert.ok(late.some(([, ms]) => ms === 2000));
 });
 
+test('shapes are made in turns until Play, and again once a mesh came', async () => {
+  let turns = [], left = 3, made = 0, fresh = false;
+  const simulation = {
+    prepare: () => { made++; return --left > 0; }, assets: () => fresh,
+    play: () => Uint8Array.of(1), stop() {}, delay: () => 16,
+  };
+  const context = {
+    self: {location: {protocol: 'blob:'}, addEventListener() {}}, navigator: {}, performance, queueMicrotask,
+    MessageChannel: class { port1 = {}; port2 = {postMessage() {}}; },
+    setTimeout: (f, ms) => { if (ms === undefined) turns.push(f); return f; },
+    clearTimeout: f => { turns = turns.filter(turn => turn !== f); },
+    __wbg_init: async () => {}, SimulationWorker: {load: () => simulation, warm() {}},
+  };
+  workerScript.runInNewContext(context);
+  const host = {postMessage() {}};
+  context.simulationWorker(host);
+  const tell = data => host.onmessage({data});
+  const turn = () => { for (const f of turns.splice(0)) f(); };
+  tell({type: 'load', bytes: new ArrayBuffer(1), name: 'city.rbxl'});
+  await settled();
+  assert.equal(made, 0);
+  turn();
+  assert.equal(made, 1, 'one slice a turn');
+  for (let i = 0; i < 5; i++) turn();
+  assert.equal(made, 3);
+  const asset = () => tell({type: 'addAssets', count: 1, bytes: new ArrayBuffer(1)});
+  asset();
+  turn();
+  assert.equal(made, 3, 'nothing new to make');
+  (fresh = true, left = 9);
+  asset();
+  asset();
+  turn();
+  assert.equal(made, 4, 'two arrivals start one round');
+  tell({type: 'play', epoch: 1, view: [600, 400]});
+  turn();
+  assert.equal(made, 4, 'Play ends it');
+});
+
 test('a recording is told once a second how many server steps were left out, and nothing if none were', async () => {
   let now = 0, step, made = 0, leftOut = 0, cleared = 0;
   const measures = [], sent = [];

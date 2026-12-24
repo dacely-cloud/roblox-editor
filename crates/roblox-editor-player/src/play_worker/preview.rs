@@ -2,7 +2,8 @@
 //! advances the local server even when no frames are requested.
 use super::*;
 use glam::{Mat3, Quat};
-use roblox_editor_core::{math::Xform, mech::SIM_HZ, time::Instant};
+use roblox_editor_core::{math::Xform, mech::{PREVIEW_SHAPES_MS, SIM_HZ}, time::Instant};
+use roblox_editor_physics::physics::prepare::Shapes;
 #[cfg(target_arch = "wasm32")]
 use roblox_editor_engine::gui::link::{ScriptLink, ScriptNotes, ViewLink, ViewNotes};
 
@@ -15,6 +16,7 @@ pub struct Simulation {
     /// The last input taken, and the last one the scripts have run with.
     taken: u32,
     applied: u32,
+    shapes: Shapes,
     #[cfg(target_arch = "wasm32")]
     link: ScriptLink,
 }
@@ -24,6 +26,7 @@ impl Simulation {
         game.allow_multi_window = false;
         game.keep_game_settings = false;
         Self {
+            shapes: Shapes::of(&game.doc),
             game,
             keyboard: PlayKeyboard::unfocused(),
             source: SnapshotSources::default(),
@@ -32,6 +35,18 @@ impl Simulation {
             #[cfg(target_arch = "wasm32")]
             link: ScriptLink::default(),
         }
+    }
+
+    /// Makes some of the collision shapes the next Play needs. True while
+    /// more are left. Play makes the missing ones itself.
+    pub fn prepare(&mut self) -> bool {
+        let slice = std::time::Duration::from_secs_f64(PREVIEW_SHAPES_MS / 1000.0);
+        !self.game.is_playing() && self.shapes.work(&self.game.doc, slice)
+    }
+
+    /// Whether meshes have come that `prepare` had to pass over.
+    pub fn assets_arrived(&mut self) -> bool {
+        self.shapes.arrived()
     }
 
     fn controls(&mut self, mut input: Input, number: u32) {

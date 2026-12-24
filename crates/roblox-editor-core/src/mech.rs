@@ -113,6 +113,7 @@ pub const LOOK_DEG_PER_PX: f32 = 0.25;
 // Standalone preview tuning (estimates). Independent of the editor tick
 // rate and the game's PlayerModule. Wheel inputs can be fractional.
 pub const PREVIEW_FLY_SPEED: f32 = 32.0; // studs/s
+pub const PREVIEW_SHAPES_MS: f64 = 4.0; // collision shapes made in one go before Play (a Play pressed meanwhile waits at most for this and the shape in work)
 pub const PREVIEW_SPEED_STEP: f32 = 1.25;
 pub const PREVIEW_SPEED_LIMIT: f32 = 16.0; // multiplier in either direction
 pub const PREVIEW_LOOK_DEG_PER_PX: f32 = 0.1725;

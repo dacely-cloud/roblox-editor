@@ -25,6 +25,8 @@ mod joints;
 mod rays;
 #[path = "physics_variants.rs"]
 mod variants;
+#[path = "physics_prepare.rs"]
+pub mod prepare;
 #[path = "physics_humanoid.rs"]
 pub mod hum_body;
 

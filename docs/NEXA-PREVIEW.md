@@ -143,7 +143,10 @@ place, runs the game and starts the workers that decode textures, meshes and
 animation clips, each only when there is something to decode (it holds the
 runtime's memory again). The scripts' worker asks this one for its clips. It comes
 up while this one reads the place, takes over the same bytes instead of a copy, and then
-compiles the engine's own Luau, which no Play has to do again. The page
+compiles the engine's own Luau, which no Play has to do again. After that it makes
+the shapes that meshes and unions collide with, a few milliseconds at a time
+(`PREVIEW_SHAPES_MS`), and takes up those whose meshes the host delivers later. Play
+makes what is still missing. The page
 (`web/preview/page.js`) forwards input and the canvas size, polls gamepads,
 holds the pointer lock and the hidden text field for game text boxes, and
 plays sound, which workers cannot do. `web/preview/worker.js` is the other

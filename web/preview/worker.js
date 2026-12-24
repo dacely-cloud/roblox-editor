@@ -904,6 +904,12 @@ function simulationWorker(host) {
       wake.port2.postMessage(null);
     }
   }
+  // Until Play the engine makes the shapes that parts collide with, a few in each turn.
+  let preparing;
+  function prepare() {
+    clearTimeout(preparing);
+    preparing = setTimeout(() => { if (!playing && simulation.prepare()) prepare(); });
+  }
   // Once a second, if the server left steps out, a Performance recording is told how many.
   let counted;
   function countSteps() {
@@ -939,6 +945,7 @@ function simulationWorker(host) {
           postMessage({type: 'loaded'});
           // The engine compiles its own scripts now and not when the person presses Play.
           setTimeout(() => { if (!playing) SimulationWorker.warm(); });
+          prepare();
         }).catch(error => { setTimeout(() => { throw error; }); });
         break;
       case 'play': {
@@ -996,7 +1003,7 @@ function simulationWorker(host) {
         break;
       }
       case 'quality': simulation.quality(data.level); break;
-      case 'addAssets': simulation.assets(data.count, new Uint8Array(data.bytes)); break;
+      case 'addAssets': if (simulation.assets(data.count, new Uint8Array(data.bytes))) prepare(); break;
       case 'audio': audio.update(data.report); break;
       case 'gamepads': pads(data.list); break;
       case 'visible':
