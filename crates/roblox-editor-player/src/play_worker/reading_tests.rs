@@ -594,3 +594,39 @@ fn enter_right_behind_a_word_ends_with_the_word() {
         assert_eq!(told.as_deref(), Some("+box -boxhey hey"), "SignalBehavior {signals}");
     }
 }
+
+/// A press and a script move the focus at the same time: the scripts and the
+/// keyboard agree who has it, and each box hears its own part once.
+#[test]
+fn a_press_and_a_script_agree_on_the_focus() {
+    let _alone = alone();
+    let press = |at| [button(at, PointerButton::Primary, true), button(at, PointerButton::Primary, false)];
+    for signals in [1, 2] {
+        for (what, at, code, wanted) in [
+            ("beside it, takes another", WORLD, "_G.on_press = function() _G.other:CaptureFocus() end", ["+box -box +other other h"; 2]),
+            ("on a box, whose Focused takes another", BUTTON, "_G.on_press = function() _G.box:ReleaseFocus() end _G.on_clicked = function() _G.other:CaptureFocus() end",
+                ["+box -box +clicked -clicked +other other h"; 2]),
+            // (deferred, the press is told after the box has the focus)
+            ("on a box, takes another", BUTTON, "_G.on_press = function() _G.other:CaptureFocus() end",
+                ["+box -box +other other h", "+box -box +clicked -clicked +other other h"]),
+            ("on a box, lets go of the old one", BUTTON, "_G.on_press = function() _G.box:ReleaseFocus() end", ["+box -box +clicked clicked h"; 2]),
+        ] {
+            let mut screen = three_boxes(signals);
+            assert_eq!(screen.game.run_luau(Side::Client, "_G.box:CaptureFocus()"), None);
+            for _ in 0..3 {
+                screen.frame(vec![], true, true);
+            }
+            assert_eq!(screen.game.run_luau(Side::Client, code), None);
+            for events in press(at).into_iter().chain([vec![], vec![], vec![Event::Text("h".into())], vec![], vec![]]) {
+                screen.frame(events, true, true);
+            }
+            let told = screen.game.run_luau(Side::Client, r#"
+                local focused = game:GetService("UserInputService"):GetFocusedTextBox()
+                local name = "nobody"
+                for _, n in { "box", "other", "clicked" } do if _G[n] == focused then name = n end end
+                error(table.concat(_G.log, " ") .. " " .. name .. " " .. _G.box.Text .. _G.other.Text .. _G.clicked.Text, 0)
+            "#);
+            assert_eq!(told.as_deref(), Some(wanted[signals as usize - 1]), "SignalBehavior {signals}, a press {what}");
+        }
+    }
+}
