@@ -614,9 +614,9 @@ test("a place is read once the pulse beats, since reading keeps the pulse from s
     MessageChannel: class { port1 = {}; port2 = {postMessage() {}}; },
     Worker: class { constructor() { pulses.push(this); } postMessage() {} },
     setTimeout: (f, ms) => { late.push([f, ms]); },
-    __wbg_init: async () => {}, SimulationWorker: {load: name => { loads.push(name); return {}; }},
+    __wbg_init: async () => {}, SimulationWorker: {load: name => { loads.push(name); return {}; }, warm: () => { loads.push('warm'); }},
   };
-  for (const answer of [pulse => pulse.onmessage({data: 0}), pulse => pulse.onerror({preventDefault() {}}), () => late.at(-1)[0]()]) {
+  for (const answer of [pulse => pulse.onmessage({data: 0}), pulse => pulse.onerror({preventDefault() {}}), () => late.findLast(([, ms]) => ms === 2000)[0]()]) {
     loads.length = 0;
     context.navigator = {};
     workerScript.runInNewContext(context);
@@ -626,11 +626,14 @@ test("a place is read once the pulse beats, since reading keeps the pulse from s
     host.onmessage({data: {type: 'load', bytes: new ArrayBuffer(1), name: 'city.rbxl'}});
     await settled();
     assert.deepEqual(loads, []);
+    const waits = late.length;
     answer(pulses.at(-1));
     await settled();
     assert.deepEqual(loads, ['city.rbxl']);
+    late[waits][0]();
+    assert.deepEqual(loads, ['city.rbxl', 'warm'], 'the engine prepares for Play once the place is there');
   }
-  assert.equal(late.at(-1)[1], 2000);
+  assert.ok(late.some(([, ms]) => ms === 2000));
 });
 
 test('a recording is told once a second how many server steps were left out, and nothing if none were', async () => {

@@ -917,6 +917,8 @@ function simulationWorker(host) {
         Promise.all([__wbg_init({module_or_path: data.module}), beating]).then(() => {
           simulation = SimulationWorker.load(data.name, new Uint8Array(data.bytes), data.assetReplies, data.touch);
           postMessage({type: 'loaded'});
+          // The engine compiles its own scripts now and not when the person presses Play.
+          setTimeout(() => { if (!playing) SimulationWorker.warm(); });
         }).catch(error => { setTimeout(() => { throw error; }); });
         break;
       case 'play': {

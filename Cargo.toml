@@ -175,6 +175,7 @@ parry3d = { path = "vendor/parry3d" }
 # IntoLua::push_into_stack overrides. Lua::userdata_type_at /
 # userdata_copy_of: typed property writes (runtime_routes.rs). AppData keeps
 # its 8 most recent entries in front of the map (types/app_data.rs).
+# chunk::keep_compiled: the engine's own chunks compile once for all VMs (chunk.rs).
 mlua = { path = "vendor/mlua" }
 # egui 0.36.2 patched (text_selection/, scroll_area.rs): double/
 # triple click select on the press, not the release, like Studio. Its
