@@ -2473,6 +2473,8 @@ mod cull_tests {
         let moved = r.reposed_still_casters();
         assert_eq!(moved.len(), 1);
         assert!((moved[0].0 - at).length() < 1.0, "{moved:?}");
+        pose(&mut r, Some(slot), 0.5);
+        assert_eq!(r.reposed.len(), 1, "posed twice between two frames");
         draw(&mut r, &rs, Vec3::ZERO, -Vec3::Z);
         assert!(r.reposed_still_casters().is_empty(), "drawn");
     }
@@ -5886,8 +5888,9 @@ pub struct Renderer {
     freed_at: (u64, u64),
     /// How many poses all meshes have been given.
     pose_count: u64,
-    /// The mesh slots given one since the last frame.
-    reposed: Vec<usize>,
+    /// The mesh slots given one since the last frame, each once: bodies are
+    /// also posed while nothing is drawn.
+    reposed: rustc_hash::FxHashSet<usize>,
     /// Highlight instances over the finished image (highlight.rs).
     highlight: [Option<crate::highlight::HighlightPass>; 3],
     /// ForceField instances rendered into HDR before post-processing (forcefield.rs).
@@ -7105,7 +7108,7 @@ impl Renderer {
             left_box: Default::default(),
             left_count: 0,
             pose_count: 0,
-            reposed: Vec::new(),
+            reposed: Default::default(),
             freed_at: Default::default(),
             gui_fog: ([0.0, 1e9, 0.0, 0.0], [0.0; 3]),
             gui_exposure: 1.0,
@@ -13712,11 +13715,10 @@ impl Renderer {
         if self.reposed.is_empty() {
             return Vec::new();
         }
-        let slots: std::collections::HashSet<usize> = self.reposed.iter().copied().collect();
         self.st
             .batches
             .iter()
-            .filter(|b| matches!(b.pass, Pass::Opaque | Pass::Cutout) && slots.contains(&b.key.0))
+            .filter(|b| matches!(b.pass, Pass::Opaque | Pass::Cutout) && self.reposed.contains(&b.key.0))
             .flat_map(|b| b.start as usize..(b.start + b.count) as usize)
             .filter(|&i| self.st.raw[i].size[0] > 0.0 && self.st.raw[i].extra[1] as u32 & NO_SHADOW_BIT == 0)
             .map(|i| {
@@ -13733,7 +13735,7 @@ impl Renderer {
         let Some(m) = self.meshes.get_mut(slot) else { return };
         self.pose_count += 1;
         m.pose = self.pose_count;
-        self.reposed.push(slot);
+        self.reposed.insert(slot);
         if corners_box(&self.meshes, &self.skin, slot).is_some_and(leaves_box) && self.left_box.insert(slot) {
             self.left_count += 1;
         }
