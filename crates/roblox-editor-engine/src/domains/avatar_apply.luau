@@ -652,24 +652,49 @@ local function key(a)
 	return tostring(a.AssetId) .. (a.IsLayered and "L" or "R")
 end
 
+-- Accessory → the parts that its Handle is fastened to, whoever did that.
+local function fastened(char)
+	local on, handles = {}, {}
+	for _, acc in char:GetChildren() do
+		local handle = acc:IsA("Accoutrement") and acc:FindFirstChild("Handle")
+		if handle and handle:IsA("BasePart") then
+			on[acc], handles[handle] = {}, acc
+		end
+	end
+	for _, j in if next(on) then char:GetDescendants() else {} do
+		local a, b
+		if j:IsA("JointInstance") or j:IsA("WeldConstraint") then
+			a, b = j.Part0, j.Part1
+		elseif j:IsA("RigidConstraint") then
+			a, b = j.Attachment0 and j.Attachment0.Parent, j.Attachment1 and j.Attachment1.Parent
+		end
+		if a and b then
+			if handles[a] then
+				table.insert(on[handles[a]], b)
+			end
+			if handles[b] then
+				table.insert(on[handles[b]], a)
+			end
+		end
+	end
+	return on
+end
+
 -- Accessories that were on a part that was swapped out attach again. The
--- part took their weld with it.
-local function attach_again(char, fresh)
-	if next(fresh) then
-		for _, acc in char:GetChildren() do
-			local handle = acc:IsA("Accoutrement") and acc:FindFirstChild("Handle")
-			local worn = not (handle and handle:IsA("BasePart"))
-			for _, j in if worn then {} else handle:GetJoints() do
-				local other = j:IsA("JointInstance") and (if j.Part0 == handle then j.Part1 else j.Part0)
-				worn = worn or (other and other.Parent == char)
+-- part took their weld with it. `on`: `fastened` before the swap. One that a
+-- script had taken off stays off.
+local function attach_again(char, on)
+	for acc, parts in on do
+		local lost = parts[1] ~= nil and acc.Parent == char
+		for _, p in parts do
+			lost = lost and p.Parent == nil
+		end
+		if lost then
+			local w = acc.Handle:FindFirstChild("AccessoryWeld")
+			if w then
+				w:Destroy()
 			end
-			if not worn then
-				local w = handle:FindFirstChild("AccessoryWeld")
-				if w then
-					w:Destroy()
-				end
-				attach(char, acc, nil)
-			end
+			attach(char, acc, nil)
 		end
 	end
 end
@@ -793,6 +818,7 @@ end
 
 local ANIMATIONS = { "RunAnimation", "WalkAnimation", "JumpAnimation", "FallAnimation", "IdleAnimation", "ClimbAnimation", "SwimAnimation", "MoodAnimation" }
 local dressing = setmetatable({}, { __mode = "k" }) -- Humanoid → the description it is being dressed in
+local playing = setmetatable({}, { __mode = "k" }) -- a player's Humanoid → the description whose files it plays without
 
 -- Puts what a Nexa preview's host delivers later on the character as it
 -- comes. A file that never comes leaves the rest on. `bare`: nothing of the
@@ -838,8 +864,10 @@ local function join(h, desc, made, bare, state)
 		if next(here) then
 			-- What came now is all that differs from what is on already.
 			local base = desc:Clone()
+			local limbs, clips = false, false
 			for _, b in BODY do
 				if here[body_part_id(desc, b[1])] then
+					limbs = true
 					base[b[1]] = 0
 					for _, c in base:GetChildren() do
 						if c:IsA("BodyPartDescription") and c.BodyPart == Enum.BodyPart[b[1]] then
@@ -851,17 +879,23 @@ local function join(h, desc, made, bare, state)
 			for _, prop in ANIMATIONS do
 				if here[desc[prop]] then
 					base[prop] = 0
+					clips = true
 				end
 			end
-			local fresh = {}
+			local rules = __rs_avatar_rules
+			for id in rules.joining(h, desc, limbs) do
+				here[id] = true
+			end
+			local fresh, on = {}, if limbs then fastened(char) else {}
 			apply_body_parts(h, desc, base, false, fresh, true)
 			if next(fresh) then
 				apply_scales(char, h, desc, fresh)
-				attach_again(char, fresh)
+				attach_again(char, on)
 				set_face(char, desc.Face, desc.Face, false, fresh)
 			end
 			wear(char, desc, base, false, made, here)
 			animate(char, desc, base, false)
+			rules.joined(h, desc, here, limbs, fresh, clips)
 		end
 		state.late = true
 		for _, w in waiting do
@@ -939,9 +973,9 @@ local function apply(self, d, reset, name, quick)
 	local prev = self:FindFirstChildOfClass("HumanoidDescription")
 	local base = prev or Instance.new("HumanoidDescription")
 
-	local fresh = {}
+	local fresh, on = {}, fastened(char)
 	apply_body_parts(self, desc, base, reset, fresh)
-	attach_again(char, fresh)
+	attach_again(char, on)
 	apply_colors(char, desc)
 	apply_scales(char, self, desc, fresh)
 	local outfit = {}
@@ -1077,7 +1111,13 @@ local function apply(self, d, reset, name, quick)
 		fire(self, "ApplyDescriptionFinished", desc)
 	end
 	if quick then
-		task.spawn(finish)
+		playing[self] = desc
+		task.spawn(function()
+			finish()
+			if playing[self] == desc then
+				playing[self] = nil
+			end
+		end)
 	else
 		finish()
 	end
@@ -1087,6 +1127,14 @@ end
 -- that calls ApplyDescription waits for them, as in Studio.
 __rs_avatar_dress = function(h, d)
 	apply(h, d, false, "ApplyDescription", true)
+end
+
+-- Waits until a player's own character has everything on, or the rest of it is
+-- overdue: when ApplyDescriptionFinished fires.
+__rs_avatar_settled = function(h)
+	while playing[h] and h.Parent do
+		task.wait()
+	end
 end
 
 -- With UseAvatarSettings the avatar rules follow the description.
