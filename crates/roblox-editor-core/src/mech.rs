@@ -693,6 +693,8 @@ pub const WATER_PROC_K_MIN: f32 = 3.0;
 pub const WATER_PROC_K_MAX: f32 = 40.0;
 pub const WATER_PROC_MAX_CYCLES: f32 = 6.0;
 pub const WATER_PROC_SLOPE_RMS: f32 = 0.2;
+pub const WATER_PROC_SLOPE_SCALE: f32 = 0.0897757; // gives the 256 px frames WATER_PROC_SLOPE_RMS over the whole loop, so that one frame can be made alone (a test in procedural.rs measures it)
+pub const WATER_PROC_SLOPE_SCALE_HALF: f32 = 0.08763605; // the same for the 128 px ones
 pub const WATER_PROC_ROUGHNESS: f32 = 0.03;
 pub const WATER_PROC_WIND: [f32; 2] = [0.94, 0.34];
 // The largest side of a SurfaceAppearance's packed normal / roughness /

@@ -7,6 +7,8 @@
 pub mod env_probe_gpu;
 #[path = "sky_env_filter.rs"]
 mod sky_env_filter;
+#[path = "sky_env_work.rs"]
+pub(crate) mod sky_env_work;
 #[path = "vf_render.rs"]
 pub mod vf;
 #[path = "static_cells.rs"]
@@ -4323,7 +4325,9 @@ struct Target {
     hdr_view: wgpu::TextureView,
     /// The opaque scene's colour, copied for the water / glass split pass.
     scene_copy: wgpu::Texture,
-    water_bg: wgpu::BindGroup,
+    /// With the count of the normals it holds (`WaterNormals::made`); from the first
+    /// frame with water.
+    water_bg: Option<(u32, wgpu::BindGroup)>,
     water_depth: wgpu::TextureView,
     // OpenGL cannot sample a depth texture attached to the current pass.
     gl_layer_depth: std::sync::OnceLock<wgpu::TextureView>,
@@ -4646,7 +4650,6 @@ impl ViewportPipelines {
 
         let water = crate::water::WaterPass::new(
             device,
-            queue,
             bgl,
             tex_layout,
             probe_bgl,
@@ -5676,6 +5679,7 @@ pub(crate) fn single_sample_shader(source: String) -> String {
 
 pub struct Renderer {
     water_clock: crate::water::WaterClock,
+    water_normals: crate::water::WaterNormals,
     /// The viewport's passes per sample count (`sample_slot`), each built
     /// on first use (`ensure_pipelines`): a frame needs the set for its
     /// quality level's samples (quality.rs `samples`: one a pixel up to
@@ -7062,6 +7066,7 @@ impl Renderer {
             moved_at: None,
             stats: RenderStats::default(),
             water_clock: Default::default(),
+            water_normals: Default::default(),
             line_buf: Self::make_buf(
                 device,
                 "lines",
@@ -8559,6 +8564,12 @@ impl Renderer {
         }
     }
 
+    /// The first reflections of a sky under an Atmosphere are still being made: until
+    /// then rough parts reflect the sky without its haze.
+    pub fn sky_reflections_pending(&self) -> bool {
+        self.sky_env_key.is_none() && matches!(self.sky_env_job, Some((Some(_), _)))
+    }
+
     fn update_sky_env(&mut self, queue: &wgpu::Queue, globals: &mut Globals) {
         // Collect any finished background prefilter first.
         if let Some((_, rx)) = &self.sky_env_job {
@@ -8590,25 +8601,23 @@ impl Renderer {
         if self.sky_env_key != desired_key {
             if let Some(base_raw) = self.sky_base_raw.clone() {
                 let base = reflection_base_mip(self.sky_size);
-                let sync = cfg!(target_arch = "wasm32") || roblox_editor_core::assets::sync_decode() || rbx_dom_weak::deterministic();
-                if sync {
-                    let mips = prefilter_env_mips(&base_raw, pre, active.then_some(globals));
+                #[cfg(target_arch = "wasm32")]
+                let elsewhere = roblox_editor_core::offload::available();
+                #[cfg(not(target_arch = "wasm32"))]
+                let elsewhere = !roblox_editor_core::assets::sync_decode() && !rbx_dom_weak::deterministic();
+                let atmos = active.then_some(*globals);
+                if !elsewhere {
+                    let mips = prefilter_env_mips(&base_raw, pre, atmos.as_ref());
                     self.upload_sky_env_mips(queue, base, mips);
                     self.sky_env_key = desired_key;
                 } else if self.sky_env_job.is_none() {
-                    // Run GGX cubemap prefiltering off the main thread (one job
-                    // at a time so continuous clock changes coalesce cleanly).
+                    // One job at a time, so continuous clock changes coalesce cleanly.
                     let sky_gen = self.sky_gen;
-                    let atmos = active.then_some(*globals);
                     let (tx, rx) = std::sync::mpsc::channel();
-                    let job_raw = base_raw.clone();
-                    let spawned = std::thread::Builder::new()
-                        .name("roblox-editor-sky-env".into())
-                        .spawn(move || {
-                            let mips = prefilter_env_mips(&job_raw, pre, atmos.as_ref());
-                            let _ = tx.send((sky_gen, base, desired_key, mips));
-                        });
-                    if spawned.is_ok() {
+                    let started = sky_env_work::start(base_raw.clone(), pre, atmos, move |mips| {
+                        let _ = tx.send((sky_gen, base, desired_key, mips));
+                    });
+                    if started {
                         self.sky_env_job = Some((desired_key, rx));
                     } else {
                         let mips = prefilter_env_mips(&base_raw, pre, atmos.as_ref());
@@ -9206,7 +9215,6 @@ impl Renderer {
                 | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC);
         let water_depth = water_depth_tex.create_view(&Default::default());
         owned_textures.push(water_depth_tex);
-        let water_bg = viewport.water.bind(device, &scene_copy.create_view(&Default::default()), &depth_view);
         let (depth_format, ao_format) = post_float_formats(device);
         let glass_depth_tex = tex("glass depth snapshot", depth_format, 1,
             wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING);
@@ -9318,7 +9326,7 @@ impl Renderer {
             hdr,
             hdr_view,
             scene_copy,
-            water_bg,
+            water_bg: None,
             water_depth,
             gl_layer_depth: std::sync::OnceLock::new(),
             glass_bg,
@@ -10734,18 +10742,17 @@ impl Renderer {
             }
         }
 
-        // Upgrade water from flat fallback normals once background Studio assets
-        // (e.g. `studio-extra.pack.gz` on wasm32) finish loading.
-        if let (Some(vp), Some(tgt)) = (
-            self.pipelines[sample_slot(samples)].as_mut(),
-            self.target.as_mut(),
-        ) {
-            if vp.water.try_reload_normals(device, queue) {
-                tgt.water_bg = vp.water.bind(
-                    device,
-                    &tgt.scene_copy.create_view(&Default::default()),
-                    &tgt.depth,
-                );
+        let water_near = water_seen
+            || !water_runs.is_empty()
+            || !self.terrain_water_chunks.is_empty()
+            || !self.terrain_lod_water.is_empty();
+        if water_near && !frame.wireframe {
+            if let (Some(vp), Some(tgt)) = (self.pipelines[sample_slot(samples)].as_ref(), self.target.as_mut()) {
+                let (normals, made) = self.water_normals.ready(device, queue, water_travel);
+                if tgt.water_bg.as_ref().is_none_or(|(of, _)| *of != made) {
+                    let scene = tgt.scene_copy.create_view(&Default::default());
+                    tgt.water_bg = Some((made, vp.water.bind(device, normals, &scene, &tgt.depth)));
+                }
             }
         }
 
@@ -12743,7 +12750,7 @@ impl Renderer {
                 pass.set_bind_group(0, &self.globals_bg, &[]);
                 if has_water {
                     pass.set_pipeline(viewport.water_pipeline(device));
-                    pass.set_bind_group(2, &target.water_bg, &[]);
+                    pass.set_bind_group(2, target.water_bg.as_ref().map(|(_, group)| group), &[]);
                 }
                 if let Some(bg) = probe_bg.as_ref() {
                     pass.set_bind_group(3, bg, &[]);

@@ -1,5 +1,5 @@
 //! Our own stand-ins for the Studio content textures the water and clouds
-//! read, made at startup when that content is absent (the web and Nexa
+//! read, made when that content is absent and a picture needs them (the web and Nexa
 //! previews, offline captures). Nothing here comes from Roblox's files: the
 //! pictures are generated from fixed seeds and may be redistributed.
 //!
@@ -23,30 +23,35 @@ use std::f32::consts::TAU;
 /// One texture level: width, height, depth and its texels.
 pub(crate) type Level = (u32, u32, u32, Vec<u8>);
 
-/// The water frames as one layer-major RGBA8 array: `frames` layers of
-/// `size`² with their full mip chains (what `water.rs` uploads).
-pub(crate) fn water_normals(size: u32, frames: u32) -> Vec<u8> {
-    let n = size as usize;
-    let fft = Fft::new(n);
-    let spectrum = WaterSpectrum::new(n);
-    let loop_frames = frames.saturating_sub(1).max(1);
-    let mut slopes: Vec<(Vec<f32>, Vec<f32>)> = Vec::with_capacity(frames as usize);
-    for frame in 0..frames {
-        // The last frame closes the loop: the same instant as the first.
-        if frame == loop_frames {
-            slopes.push(slopes[0].clone());
-            continue;
-        }
-        slopes.push(spectrum.slopes(&fft, frame as f32 / loop_frames as f32));
+/// Makes the water frames one at a time, so a picture never waits for the 23 it does
+/// not show.
+pub(crate) struct WaterFrames {
+    size: u32,
+    scale: f32,
+    fft: Fft,
+    spectrum: WaterSpectrum,
+}
+
+impl WaterFrames {
+    /// `size` is `water::SIZE` or half of it.
+    pub(crate) fn new(size: u32) -> Self {
+        let scale = if size == crate::water::SIZE { mech::WATER_PROC_SLOPE_SCALE } else { mech::WATER_PROC_SLOPE_SCALE_HALF };
+        WaterFrames { size, scale, fft: Fft::new(size as usize), spectrum: WaterSpectrum::new(size as usize) }
     }
-    let count = (slopes.len() * n * n * 2) as f32;
-    let power: f32 = slopes.iter().flat_map(|(x, y)| x.iter().chain(y)).map(|v| v * v).sum();
-    let scale = mech::WATER_PROC_SLOPE_RMS / (power / count).sqrt().max(1e-12);
-    let mut data = Vec::with_capacity(slopes.len() * n * n * 4 * 4 / 3 + 64);
-    for (sx, sy) in &slopes {
-        water_frame(&mut data, size, sx, sy, scale);
+
+    /// Frame `i` of `water::FRAMES` as RGBA8 with its full mip chain (what
+    /// `water.rs` uploads). The last one closes the loop: it is the first again.
+    pub(crate) fn frame(&self, i: u32) -> Vec<u8> {
+        let (sx, sy) = self.slopes(i);
+        let mut data = Vec::with_capacity((self.size * self.size * 4) as usize * 4 / 3 + 4);
+        water_frame(&mut data, self.size, &sx, &sy, self.scale);
+        data
     }
-    data
+
+    fn slopes(&self, i: u32) -> (Vec<f32>, Vec<f32>) {
+        let intervals = crate::water::FRAMES - 1;
+        self.spectrum.slopes(&self.fft, (i % intervals) as f32 / intervals as f32)
+    }
 }
 
 /// Appends one frame and its mips: the normal's tangent-plane X and Y from
@@ -523,8 +528,9 @@ mod tests {
 
     #[test]
     fn water_frames_loop_tile_and_ripple() {
-        let (size, frames) = (64, 25);
-        let data = water_normals(size, frames);
+        let (size, frames) = (128, crate::water::FRAMES);
+        let water = WaterFrames::new(size);
+        let data: Vec<u8> = (0..frames).flat_map(|i| water.frame(i)).collect();
         let layer = layer_bytes(size);
         assert_eq!(data.len(), layer * frames as usize);
         let top = |f: usize| &data[f * layer..f * layer + (size * size * 4) as usize];
@@ -548,6 +554,18 @@ mod tests {
         // The far mips are rougher than the top.
         let last = &data[layer - 4..layer];
         assert!(last[0] > px[0], "1x1 roughness {} top {}", last[0], px[0]);
+    }
+
+    #[test]
+    fn water_slopes_have_their_strength_over_the_whole_loop() {
+        for size in [crate::water::SIZE / 2, crate::water::SIZE] {
+            let water = WaterFrames::new(size);
+            let slopes: Vec<_> = (0..crate::water::FRAMES).map(|i| water.slopes(i)).collect();
+            let power: f64 = slopes.iter().flat_map(|(x, y)| x.iter().chain(y)).map(|v| f64::from(v * v)).sum();
+            let rms = (power / (slopes.len() as f64 * f64::from(size * size) * 2.0)).sqrt();
+            let strength = rms * f64::from(water.scale) / f64::from(mech::WATER_PROC_SLOPE_RMS);
+            assert!((strength - 1.0).abs() < 2e-3, "{size}: {strength}");
+        }
     }
 
     #[test]

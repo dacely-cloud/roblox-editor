@@ -7,7 +7,7 @@ use roblox_editor_core::{math::Xform, mech};
 use roblox_editor_engine::theme;
 use roblox_editor_render::{render::{Frame, LineVertex, PartDraw, vf::Request}, scene};
 
-use crate::game::Game;
+use crate::{game::Game, sky_work};
 
 // Glass has a dedicated render kind, but GlassTransparentFS still needs
 // its built-in colour alpha, normal and roughness maps. ForceField shares
@@ -956,9 +956,16 @@ impl Game {
         !self.draw_cache.deferred_set.is_empty()
             || !self.vf_draw_cache.deferred_set.is_empty()
             || roblox_editor_render::matpack::loading_since(self.material_gen)
+            || self.sky_loading()
             || self.assets.pending_count() > 0
             || self.textures.counts().0 > 0
             || self.meshes.counts().0 > 0
+    }
+
+    /// The sky's files are here, but it or its first reflections are still being
+    /// prepared.
+    pub fn sky_loading(&self) -> bool {
+        self.lighting.sky_job.is_some() || self.renderer.as_ref().is_some_and(|r| r.sky_reflections_pending())
     }
 
     pub fn sync_draws(&mut self) {
@@ -4111,12 +4118,6 @@ impl Game {
 }
 
 impl LightingState {
-    /// The skybox faces are still downloading or loading (the sky light in
-    /// use is the previous one's until they arrive).
-    pub fn sky_pending(&self) -> bool {
-        self.sky_failed || self.sky_job.is_some()
-    }
-
     /// Rebuild the light grid next frame, whatever the time since the last.
     pub fn refresh_lightgrid_now(&mut self) {
         self.lightgrid_dirty = true;
@@ -4556,10 +4557,7 @@ impl Game {
             }) {
                 st.sky_turned_at = Some(roblox_editor_core::sim_clock::scenery_now());
                 let (tx, rx) = std::sync::mpsc::channel();
-                let _ = roblox_editor_core::task::spawn_named("sky-turn", move || {
-                    let sky = turn_sky(&base, orient);
-                    let _ = tx.send(Some((base, orient, sky)));
-                });
+                sky_work::turn(base, orient, tx);
                 st.sky_job = Some((key, rx));
             }
             return;
@@ -4578,11 +4576,19 @@ impl Game {
             match self.assets.content(id, doc_dir.as_deref()) {
                 roblox_editor_core::assets::Fetch::Ready(b) => bytes.push(b),
                 roblox_editor_core::assets::Fetch::Pending => pending = true,
-                roblox_editor_core::assets::Fetch::Unavailable(_) => {}
+                // (a preview's host may still bring a file that is missing now)
+                roblox_editor_core::assets::Fetch::Unavailable(_) => {
+                    pending |= roblox_editor_core::assets::preview_delivery::waiting(id, true);
+                }
             }
         }
         if pending {
             self.lighting.sky_failed = true;
+            // Until the first sky is here the gradient one stands in.
+            if self.lighting.sky_key.is_empty() {
+                self.lighting.sky_key = key;
+                self.apply_sky(None);
+            }
             return;
         }
         self.lighting.sky_key = key.clone();
@@ -4609,10 +4615,7 @@ impl Game {
             return;
         }
         let (tx, rx) = std::sync::mpsc::channel();
-        let faces = bytes.clone();
-        let _ = roblox_editor_core::task::spawn_named("sky-prepare", move || {
-            let _ = tx.send(prepare_sky(&faces, orient));
-        });
+        sky_work::prepare(bytes.clone(), orient, tx);
         self.lighting.sky_files = bytes;
         self.lighting.sky_job = Some((key, rx));
     }
@@ -5950,17 +5953,17 @@ impl DrawCache {
 }
 
 /// A sky ready for the GPU: face size, the mipped cube, its irradiance.
-type SkyCube = (u32, Vec<u8>, [Vec3; 6]);
+pub(crate) type SkyCube = (u32, Vec<u8>, [Vec3; 6]);
 /// What a sky job sends back: the unturned faces (kept for re-turning),
 /// the orientation it was turned by, and the sky.
-type PreparedSky = (std::sync::Arc<SkyFaces>, Vec3, SkyCube);
+pub(crate) type PreparedSky = (std::sync::Arc<SkyFaces>, Vec3, SkyCube);
 
 /// A skybox's faces before Sky.SkyboxOrientation turns them: square at one
 /// size, in the cube layout Roblox editor draws (+X, −X, +Y, −Y, +Z, −Z).
 #[derive(Debug, PartialEq)]
-struct SkyFaces {
-    size: u32,
-    cube: [Vec<u8>; 6],
+pub(crate) struct SkyFaces {
+    pub(crate) size: u32,
+    pub(crate) cube: [Vec<u8>; 6],
 }
 
 /// The shortest time between two re-turns of an unchanged sky whose
@@ -5981,7 +5984,7 @@ fn sky_turn_due(shown: Vec3, want: Vec3, job_running: bool, since_last: Option<s
 }
 
 /// The prepared faces turned by `orient`, mipped, with their irradiance.
-fn turn_sky(base: &SkyFaces, orient: Vec3) -> SkyCube {
+pub(crate) fn turn_sky(base: &SkyFaces, orient: Vec3) -> SkyCube {
     let cube = orient_sky(base.cube.clone(), base.size, orient);
     let irr = roblox_editor_render::lighting::sky_irradiance(&cube, base.size);
     (base.size, roblox_editor_render::render::cube_mips(base.size, &cube), irr)
@@ -5989,29 +5992,34 @@ fn turn_sky(base: &SkyFaces, orient: Vec3) -> SkyCube {
 
 /// Decodes the six skybox faces (Bk, Dn, Ft, Lf, Rt, Up) into the cube
 /// Roblox editor draws, with its irradiance; None if any face doesn't decode.
-fn prepare_sky(bytes: &[std::sync::Arc<Vec<u8>>], orient: Vec3) -> Option<PreparedSky> {
-    let base = std::sync::Arc::new(sky_faces_of(bytes)?);
+pub(crate) fn prepare_sky(bytes: &[std::sync::Arc<Vec<u8>>], orient: Vec3, max_sky: u32) -> Option<PreparedSky> {
+    let base = std::sync::Arc::new(sky_faces_of(bytes, max_sky)?);
     let sky = turn_sky(&base, orient);
     Some((base, orient, sky))
 }
 
-/// The six faces decoded, squared and laid out as a cube (unturned).
-fn sky_faces_of(bytes: &[std::sync::Arc<Vec<u8>>]) -> Option<SkyFaces> {
+/// The largest side of a sky's faces: capped on phones and the web, to keep the
+/// cube's memory bounded where the GPU shares it.
+pub(crate) fn max_sky() -> u32 {
+    if cfg!(target_arch = "wasm32") {
+        if roblox_editor_core::roblox_editor_settings::mobile_ui() { 256 } else { 512 }
+    } else if cfg!(target_os = "android") {
+        if roblox_editor_render::gpu_caps::android_is_low_ram() { 256 } else { 512 }
+    } else if cfg!(target_os = "ios") {
+        if roblox_editor_render::gpu_caps::ios_is_low_ram() { 256 } else { 512 }
+    } else {
+        2048
+    }
+}
+
+/// The six faces decoded, squared and laid out as a cube (unturned), no larger
+/// than `max_sky`.
+fn sky_faces_of(bytes: &[std::sync::Arc<Vec<u8>>], max_sky: u32) -> Option<SkyFaces> {
     let mut imgs = Vec::new();
     for b in bytes {
         imgs.push(roblox_editor_core::texture::decode(b).ok()?);
     }
         // All faces square at the smallest face's size.
-        // Cap on mobile/wasm32 to keep cubemap VRAM bounded on unified-memory devices.
-        let max_sky = if cfg!(target_arch = "wasm32") {
-            if roblox_editor_core::roblox_editor_settings::mobile_ui() { 256 } else { 512 }
-        } else if cfg!(target_os = "android") {
-            if roblox_editor_render::gpu_caps::android_is_low_ram() { 256 } else { 512 }
-        } else if cfg!(target_os = "ios") {
-            if roblox_editor_render::gpu_caps::ios_is_low_ram() { 256 } else { 512 }
-        } else {
-            2048
-        };
         let size = imgs
             .iter()
             .map(|i| i.width.min(i.height))
@@ -7170,16 +7178,16 @@ mod sky_turn_tests {
     #[test]
     fn re_turning_the_kept_faces_matches_a_fresh_sky() {
         let bytes = faces();
-        let (base, at, first) = prepare_sky(&bytes, Vec3::new(0.0, 10.0, 0.0)).unwrap();
+        let (base, at, first) = prepare_sky(&bytes, Vec3::new(0.0, 10.0, 0.0), max_sky()).unwrap();
         assert_eq!(at, Vec3::new(0.0, 10.0, 0.0));
         let to = Vec3::new(0.0, 37.5, 5.0);
-        let (_, _, fresh) = prepare_sky(&bytes, to).unwrap();
+        let (_, _, fresh) = prepare_sky(&bytes, to, max_sky()).unwrap();
         let again = turn_sky(&base, to);
         assert_eq!(again.0, fresh.0);
         assert!(again.1 == fresh.1, "re-turned cube differs from a fresh one");
         assert_eq!(again.2, fresh.2);
         assert!(first.1 != again.1, "the orientation changed nothing");
-        assert_eq!(*base, sky_faces_of(&bytes).unwrap());
+        assert_eq!(*base, sky_faces_of(&bytes, max_sky()).unwrap());
     }
 
     /// One turn at a time, none while the orientation is the drawn one, and
