@@ -49,6 +49,9 @@ const inFrame = process.env.PREVIEW_THREAD === 'frame';
 const kind = process.env.PREVIEW_ASSETS;
 // This place is drawn twice, the second time by a browser that links WebGL2 programs slowly.
 const links = String(fixture).endsWith('links.rbxlx') ? await import('./links.mjs') : undefined;
+// This place shows everything for the first time while the game runs.
+const late = String(fixture).endsWith('late.rbxlx') ? await import('./late.mjs') : undefined;
+assert.ok(!late || softwareWebGpu || hardware, 'late.rbxlx needs PREVIEW_GPU=webgpu or hardware');
 let slow = false;
 const playback = ['sound', 'animation'].includes(kind);
 const discover = kind === 'discover' || kind === 'crowded' || playback;
@@ -70,7 +73,7 @@ const mobile = fingers || String(fixture).endsWith('mobile.rbxlx') || windows &&
 // The record the website plays with: Roblox's own scripts and character (docs/NEXA-PREVIEW.md).
 const record = mobile && process.env.STUDIO_PLAY_RECORD ? await readFile(process.env.STUDIO_PLAY_RECORD) : undefined;
 if (record) assert.equal(record.subarray(0, 8).toString(), 'NEXAAVT1', 'STUDIO_PLAY_RECORD is no play record');
-const sizes = record ? [{width: 390, height: 664}, {width: 750, height: 340}] : [{width: 600, height: 400}];
+const sizes = record ? [{width: 390, height: 664}, {width: 750, height: 340}] : late ? [{width: 200, height: 120}] : [{width: 600, height: 400}];
 const servers = [];
 async function listen(handler) {
   const server = createServer(handler).listen(0, '127.0.0.1');
@@ -86,7 +89,9 @@ function browserSession(browser, onEvent, onWorker, onContext) {
   const pending = new Map();
   let id = 0;
   let input = '';
+  let gone;
   const fail = (error) => {
+    gone = error;
     for (const {reject} of pending.values()) reject(error);
     pending.clear();
   };
@@ -99,6 +104,7 @@ function browserSession(browser, onEvent, onWorker, onContext) {
       const message = JSON.parse(input.slice(0, end));
       input = input.slice(end + 1);
       if (message.method) onEvent(message);
+      if (message.method === 'Inspector.targetCrashed') fail(new Error('The browser lost the page. On a full machine that is often the guard against a lack of memory.'));
       if (message.method === 'Runtime.executionContextCreated') onContext(message.params.context);
       if (message.method === 'Target.attachedToTarget' && message.params.targetInfo.type === 'worker') onWorker(message.params);
       const callback = pending.get(message.id);
@@ -109,6 +115,7 @@ function browserSession(browser, onEvent, onWorker, onContext) {
     }
   });
   return (method, params = {}, sessionId) => new Promise((resolve, reject) => {
+    if (gone) return reject(gone);
     pending.set(++id, {resolve, reject});
     browser.stdio[3].write(JSON.stringify({id, method, params, sessionId}) + '\0');
   });
@@ -132,6 +139,7 @@ async function verify(browser, host, origin, layout, size) {
     within('Network.enable');
     within('Target.setAutoAttach', watchWorkers);
     if (slow) within('Runtime.evaluate', {expression: links.slowLinks});
+    if (late) within('Runtime.evaluate', {expression: late.watchPipelines});
     // Nothing outside the player can reach its canvas, so note it for the GPU loss check.
     if (loseContext) within('Runtime.evaluate', {expression: `{
       const getContext = OffscreenCanvas.prototype.getContext;
@@ -232,6 +240,18 @@ async function verify(browser, host, origin, layout, size) {
       return count > 300 && (!${snapshot || discover} || green > 300);
     })()`);
   }
+  // Whether the middle row of a picture is all alike.
+  async function singleColor(png) {
+    return evaluate(`(async () => {
+      const bytes = Uint8Array.from(atob('${png}'), c => c.charCodeAt(0));
+      const image = await createImageBitmap(new Blob([bytes], {type: 'image/png'}));
+      const context = new OffscreenCanvas(image.width, 1).getContext('2d');
+      context.drawImage(image, 0, -Math.floor(image.height / 2));
+      const row = new Uint32Array(context.getImageData(0, 0, image.width, 1).data.buffer);
+      image.close();
+      return row.every(pixel => pixel === row[0]);
+    })()`);
+  }
   async function playingFrame() {
     if (kind === 'sound') {
       // Chrome holds the sound back until the first click in the frame.
@@ -286,7 +306,7 @@ async function verify(browser, host, origin, layout, size) {
     if (exceptionDetails) throw new Error(exceptionDetails.exception?.description ?? exceptionDetails.text);
     return result.value;
   };
-  if ((renderer === 'webgpu' || softwareWebGpu) && !loseContext) {
+  if ((renderer === 'webgpu' || softwareWebGpu) && !loseContext && !late) {
     inPlayer = beside(player);
     await inPlayer(keepFrames);
   }
@@ -358,6 +378,10 @@ async function verify(browser, host, origin, layout, size) {
     return;
   }
   await command('load', 'loaded');
+  if (late) {
+    const resize = (width, height) => evaluate(`Object.assign(document.querySelector('iframe'), {width: ${width}, height: ${height}}) && 1`);
+    return late.checkLate({evaluate, command, beside: beside(player), resize});
+  }
   if (links) {
     const compare = (one, two) => evaluate(`(async () => {
       const [a, b] = await Promise.all(['${one}', '${two}'].map(async png => {
@@ -388,7 +412,9 @@ async function verify(browser, host, origin, layout, size) {
     };
   }
   const {level, aa} = await renderQuality();
-  const original = await screenshot();
+  // The opened place, once a slow machine shows it: the loading screen has a single color across.
+  let original = await screenshot();
+  for (const until = Date.now() + 20_000; await singleColor(original) && Date.now() < until;) original = await screenshot(250);
   assert.equal(level, '21');
   assert.match(aa, /^(msaa-4|edge-filter)$/);
   console.log('Preview quality', level, 'anti-aliasing', aa);
@@ -773,6 +799,7 @@ async function checkLayout(layout, size) {
             else if (!['observation', 'acted', 'pointing', 'takeover'].includes(event.data.type)) messages.push(event.data);
           }
         });
+        window.setQuality = level => frames[0].postMessage({channel, type: 'quality', level}, '${origin}');
         window.sendCommand = type => {
           const command = {channel, type};
           if (type === 'load') {

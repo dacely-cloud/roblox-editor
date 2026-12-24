@@ -5334,17 +5334,17 @@ impl ViewportPipelines {
     }
 
     pub(crate) fn linear_opaque(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
-        self.linear_opaque.get_or_init(|| {
+        self.linear_opaque.get_or_init(|| crate::ahead::make(|| {
             let buffers = part_vertex_buffers();
             self.make_linear(device, "parts-linear", "vs_part", "fs_part", &buffers, wgpu::PrimitiveTopology::TriangleList, Some(wgpu::Face::Back), true, wgpu::CompareFunction::Greater, None, Default::default())
-        })
+        }))
     }
 
     pub(crate) fn linear_opaque_two_sided(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
-        self.linear_opaque_two_sided.get_or_init(|| {
+        self.linear_opaque_two_sided.get_or_init(|| crate::ahead::make(|| {
             let buffers = part_vertex_buffers();
             self.make_linear(device, "parts-linear-two-sided", "vs_part", "fs_part", &buffers, wgpu::PrimitiveTopology::TriangleList, None, true, wgpu::CompareFunction::Greater, None, Default::default())
-        })
+        }))
     }
 
     pub(crate) fn linear_cutout(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
@@ -5360,25 +5360,25 @@ impl ViewportPipelines {
     }
 
     pub(crate) fn linear_transparent(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
-        self.linear_transparent.get_or_init(|| {
+        self.linear_transparent.get_or_init(|| crate::ahead::make(|| {
             let buffers = part_vertex_buffers();
             self.make_linear(device, "parts-transparent-linear", "vs_part", "fs_part", &buffers, wgpu::PrimitiveTopology::TriangleList, None, false, wgpu::CompareFunction::GreaterEqual, Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), Default::default())
-        })
+        }))
     }
 
     pub(crate) fn linear_transparent_culled(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
-        self.linear_transparent_culled.get_or_init(|| {
+        self.linear_transparent_culled.get_or_init(|| crate::ahead::make(|| {
             let buffers = part_vertex_buffers();
             self.make_linear(device, "parts-transparent-culled-linear", "vs_part", "fs_part", &buffers, wgpu::PrimitiveTopology::TriangleList, Some(wgpu::Face::Back), false, wgpu::CompareFunction::GreaterEqual, Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), Default::default())
-        })
+        }))
     }
 
     pub(crate) fn linear_decal_color(&self, device: &wgpu::Device, cull_back: usize) -> &wgpu::RenderPipeline {
-        self.linear_decal_color[cull_back].get_or_init(|| {
+        self.linear_decal_color[cull_back].get_or_init(|| crate::ahead::make(|| {
             let cull = if cull_back == 0 { None } else { Some(wgpu::Face::Back) };
             let buffers = part_vertex_buffers();
             self.make_linear(device, "decal colour linear", "vs_part", "fs_part", &buffers, wgpu::PrimitiveTopology::TriangleList, cull, false, wgpu::CompareFunction::GreaterEqual, Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), self.decal_bias())
-        })
+        }))
     }
 
     /// Eagerly compiles all optional pipelines. Called on the desktop
@@ -5719,6 +5719,10 @@ pub struct Renderer {
     depth_copy: std::sync::OnceLock<crate::depth_copy::DepthCopy>,
     /// What `prepare` asked for first, and for which samples a pixel and quality level.
     prepared: Option<(crate::ahead::Ticket, (u32, Option<u8>))>,
+    /// Whether the game shows: only then is anything compiled that merely makes pictures
+    /// faster, so that it holds up no start (`prepare`).
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    shown: bool,
     /// World interfaces and effects the place has.
     kinds: crate::world_gui::Kinds,
     /// Samples a pixel and quality level of the last picture.
@@ -6928,6 +6932,7 @@ impl Renderer {
             glass_layout,
             depth_copy: std::sync::OnceLock::new(),
             prepared: None,
+            shown: false,
             kinds: Default::default(),
             tier: None,
             skipped: 0,
@@ -9772,7 +9777,7 @@ impl Renderer {
         }
         let Some(t) = self.target.as_ref() else { return };
         let pass = self.adorn[sample_slot(t.samples)].get_or_insert_with(|| {
-            crate::with_shader_stack(|| crate::adorn::AdornPass::new(&rs.device, &rs.queue, DISPLAY_FORMAT, t.samples))
+            crate::with_shader_stack(|| crate::ahead::soft(|| crate::adorn::AdornPass::new(&rs.device, &rs.queue, DISPLAY_FORMAT, t.samples)))
         });
         pass.draw(&rs.device, &rs.queue, &t.depth, &t.display_view, self.last_view_proj, self.last_cam_pos, list);
         if self.pixel_probe.is_recording() {
@@ -9840,7 +9845,11 @@ impl Renderer {
     /// Asks for what every picture at `quality` is drawn with, and for the world interfaces
     /// and effects in `kinds` (`world_gui::Kinds::of`), before the first picture needs them.
     /// Only the browser compiles them meanwhile. False until the first group is ready.
-    pub fn prepare(&mut self, rs: &egui_wgpu::RenderState, quality: Option<crate::quality::Profile>, kinds: crate::world_gui::Kinds) -> bool {
+    ///
+    /// `shown` says that the game shows. What is only likely to be needed belongs into `kinds`
+    /// from then on: it compiles beside the pictures, and the start does not wait for it.
+    pub fn prepare(&mut self, rs: &egui_wgpu::RenderState, quality: Option<crate::quality::Profile>, kinds: crate::world_gui::Kinds, shown: bool) -> bool {
+        self.shown |= shown;
         let device = &rs.device;
         let samples = self.samples(rs, quality);
         let tier = (samples, quality.map(|profile| profile.level()));
@@ -9857,25 +9866,26 @@ impl Renderer {
                 viewport.ssao_apply(device);
             }
         }
-        let new = kept.is_none() || self.kinds != kinds;
-        if new {
-            self.kinds = kinds;
-            let viewport = self.pipelines(samples);
+        let viewport = self.pipelines(samples);
+        let parts = |two_sided: usize| {
             let low = quality.filter(|profile| profile.detail() < 2.0);
-            for two_sided in 0..=usize::from(kinds.two_sided) {
-                let low = low.and_then(|profile| viewport.opaque_low(device, usize::from(profile.shadow_tile_divisor() != 0), two_sided));
-                if low.is_none() {
-                    if two_sided == 0 { viewport.opaque(device) } else { viewport.opaque_two_sided(device) };
-                    if self.caps.use_depth_prepass() {
-                        viewport.depth_prepass(device, two_sided);
-                    }
+            if low.and_then(|profile| viewport.opaque_low(device, usize::from(profile.shadow_tile_divisor() != 0), two_sided)).is_none() {
+                if two_sided == 0 { viewport.opaque(device) } else { viewport.opaque_two_sided(device) };
+                if self.caps.use_depth_prepass() {
+                    viewport.depth_prepass(device, two_sided);
                 }
             }
+        };
+        let ticket = kept.map_or_else(|| { parts(0); crate::ahead::asked() }, |(ticket, _)| ticket);
+        // (what the first picture turns out to lack, it waits for anyway)
+        if kinds.two_sided {
+            parts(1);
         }
-        let ticket = kept.map_or_else(crate::ahead::asked, |(ticket, _)| ticket);
         self.prepared = Some((ticket, tier));
-        // (the passes now in use belong to the pictures that go on meanwhile)
-        if new && self.target.is_none() {
+        let new = kept.is_none() || self.kinds != kinds;
+        self.kinds = kinds;
+        // (passes for other samples belong to the pictures that go on meanwhile)
+        if new && self.target.as_ref().is_none_or(|target| target.samples == samples) {
             self.configure_world_gui(rs, samples);
             if kinds.highlight {
                 self.highlight[sample_slot(samples)].get_or_insert_with(|| highlight_pass(device, samples));
@@ -12419,7 +12429,7 @@ impl Renderer {
                 }
                 // (no glass, water or ForceField kind: a path every specialised one leaves out)
                 #[cfg(target_arch = "wasm32")]
-                if no_debug_view && instances.iter().all(|part| !matches!(part.extra[0] as u32 & 7, 3 | 5 | 6)) {
+                if self.shown && no_debug_view && instances.iter().all(|part| !matches!(part.extra[0] as u32 & 7, 3 | 5 | 6)) {
                     let textured = instances.iter().any(|part| part.extra[3] != 0.0);
                     if let Some(p) = plain_spec[usize::from(textured)][usize::from(!culls_back)]
                         .get_or_init(|| viewport.browser_spec(device, spec_mask(&globals), textured, !culls_back))
