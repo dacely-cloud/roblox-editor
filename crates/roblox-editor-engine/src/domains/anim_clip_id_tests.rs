@@ -1,4 +1,4 @@
-use crate::runtime::{RunMode, Runtime, World};
+use crate::runtime::{RunMode, Runtime, Side, World};
 use roblox_editor_core::doc::Document;
 use rbx_dom_weak::types::Variant;
 
@@ -174,9 +174,18 @@ assert(count == 16)
 /// A track that asks for a clip before a script of its side registered it
 /// starts once one does. A clip that nobody registers is said once, by name.
 #[test]
-fn a_track_waits_for_its_clip_and_a_missing_one_is_said_once() {
+fn a_track_waits_for_its_clip_and_a_client_says_a_missing_one_once() {
+    assert_eq!(missing(Side::Server).len(), 0);
+    let said = missing(Side::Client);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("\"Wave\""), "{said:?}");
+}
+
+fn missing(side: Side) -> Vec<String> {
     let rt = Runtime::new().unwrap();
-    rt.enter(World::new(Document::new_place(), RunMode::Run));
+    let mut world = World::new(Document::new_place(), RunMode::Run);
+    world.side = side;
+    rt.enter(world);
     rt.bind_globals().unwrap();
     let f = rt.lua.load(r#"
 local provider = game:GetService("AnimationClipProvider")
@@ -217,7 +226,5 @@ track(id .. string.rep("b", 32))
         super::super::anim_tracks::step(&rt.lua, 1.0 / 60.0).unwrap();
     }
     let w = rt.world_mut().unwrap();
-    let said: Vec<&String> = w.output.iter().filter(|(_, text)| text.contains("not registered")).map(|(_, text)| text).collect();
-    assert_eq!(said.len(), 1, "{said:?}");
-    assert!(said[0].contains("\"Wave\""), "{said:?}");
+    w.output.iter().filter(|(_, text)| text.contains("not registered")).map(|(_, text)| text.clone()).collect()
 }

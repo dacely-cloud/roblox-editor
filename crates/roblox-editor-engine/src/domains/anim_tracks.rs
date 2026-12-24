@@ -1376,7 +1376,9 @@ const UNREGISTERED_STEPS: u64 = 180;
 
 /// The clip of a track by its ID, as `load`. One that no script of this side
 /// has registered is on its way too: the track starts once a script does. Another
-/// side registers by itself, so a clip that never comes here is said once.
+/// side registers by itself, so a clip that never comes to a client, where the
+/// body then stands still, is said once. A server that does not know the clip
+/// of a player's own character is nothing to repair.
 fn load_clip(lua: &Lua, id: &str) -> mlua::Result<(Option<Rc<Seq>>, bool)> {
     if !id.starts_with("rbxtemp://clip/") && !id.starts_with("rbxtemp://kfs/") {
         return load(lua, id);
@@ -1394,6 +1396,9 @@ fn load_clip(lua: &Lua, id: &str) -> mlua::Result<(Option<Rc<Seq>>, bool)> {
     if asked.is_some_and(|at| tracks(lua).steps >= at + UNREGISTERED_STEPS) {
         tracks(lua).unregistered.insert(id.to_owned(), None);
         let w = &mut *world(lua)?;
+        if w.side != crate::runtime::Side::Client {
+            return Ok((None, true));
+        }
         let named = w.d().dom.descendants().find_map(|i| {
             let same = match i.properties.get(&ustr("AnimationId")) {
                 Some(Variant::ContentId(c)) => c.as_str() == id,
@@ -1402,9 +1407,8 @@ fn load_clip(lua: &Lua, id: &str) -> mlua::Result<(Option<Rc<Seq>>, bool)> {
             };
             (same && i.name != "Animation").then(|| format!("\"{}\" ({id})", i.name))
         });
-        let side = if w.side == crate::runtime::Side::Client { "client" } else { "server" };
         let text = format!(
-            "The animation {} is not registered on this {side}, so its tracks move nothing here. Register the same clip there too, or publish it.",
+            "The animation {} is not registered on this client, so its tracks move nothing here. Register the same clip there too, or publish it.",
             named.unwrap_or_else(|| id.to_owned())
         );
         w.output.push((roblox_editor_core::log::Level::Warn, text));
