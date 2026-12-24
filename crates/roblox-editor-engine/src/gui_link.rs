@@ -264,6 +264,34 @@ impl ScriptLink {
         Self::default()
     }
 
+    /// Another viewport takes the place of the last one, whose memory is gone.
+    /// The next `take` tells it all the scripts have published, as a first one
+    /// would. What the player held or typed in with the last one is let go of.
+    pub fn rejoin(&mut self) {
+        capture::ask_again();
+        roblox_editor_core::assets::publish_generated_again();
+        let mut sh = share();
+        let sh = &mut *sh;
+        sh.styled_changes = Some(sh.styled_by_doc.iter().flat_map(|(doc, nodes)| nodes.keys().map(|r| (*doc, *r))).collect());
+        if let Some(focused) = sh.focus.take() {
+            sh.focus_events.push((focused, false, false, None));
+        }
+        sh.hovered.clear();
+        sh.pressed = None;
+        for (button, held) in (1..).zip(std::mem::take(&mut sh.buttons)) {
+            if held {
+                sh.mouse_edges.push((button, false, false));
+            }
+        }
+        sh.touch_dragging = false;
+        // (`loaded` stays: the new one's own list only adds to it)
+        let unlike = |rev: u64| rev.wrapping_sub(1);
+        *self = Self {
+            revs: [unlike(sh.pages_rev), unlike(sh.path2d_rev), unlike(sh.custom_sorts_rev), unlike(sh.sprites_rev)],
+            ..Self::default()
+        };
+    }
+
     pub fn apply(&mut self, notes: ViewNotes) {
         if let Some(picture) = notes.picture {
             capture::answer(picture.map(|png| Arc::unwrap_or_clone(png.0)));

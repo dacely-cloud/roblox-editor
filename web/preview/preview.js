@@ -305,7 +305,6 @@ function playerWorkerScript(glue) {
 // shares its thread. Only for browsers that cannot draw from a worker.
 async function framePlayer(canvas, {bindings, wasm, simulation, decoder, decoders, desktop, touch, audio, crew, webgl, on}) {
   installDepthFilters();
-  pipelinesAhead();
   const {default: init, Preview, SimulationWorker} = await bindings();
   const module = await compilePlayer(wasm);
   await init({module_or_path: module});
@@ -313,39 +312,31 @@ async function framePlayer(canvas, {bindings, wasm, simulation, decoder, decoder
   // Asset workers yield through the same timer bridge as the full editor.
   window.__rswSleep = ms => new Promise(resolve => setTimeout(resolve, ms));
   let turned = [0, 0];
-  const still = () => { turned = [0, 0]; };
+  const unlocked = () => { turned = [0, 0]; };
   window.__rswSetCursorVisible = visible => { canvas.style.cursor = visible ? '' : 'none'; };
   window.__rswTakeLockDelta = () => {
     const delta = turned;
-    still();
+    unlocked();
     return delta;
   };
   const ended = new AbortController();
-  installPointerLock(canvas, (x, y) => { turned = [turned[0] + x, turned[1] + y]; }, still, ended.signal);
-  // Told once, and never about a player that was shut down on purpose or never started.
-  let started = false;
-  const lost = () => {
-    if (ended.signal.aborted) return;
-    ended.abort();
-    if (started) on.gpuLost();
-  };
-  canvas.addEventListener('webglcontextlost', lost);
-  const player = new Preview();
+  // Of the canvas in use, and the player that draws on it.
+  let shown = new AbortController();
+  let player;
   const relay = playRelayed(audio, data => bridge.audio(data));
   const haptics = playHaptics(ended.signal);
   window.__rswHaptics = haptics.turn;
-  // (from inside the player's own frame, as `takeover`)
-  const fault = data => queueMicrotask(() => {
-    if (ended.signal.aborted) return;
-    ended.abort();
-    void on.fault(data);
-  });
-  const bridge = simulationBridge(player, module, touch, simulation, audio, data => {
+  const bridge = simulationBridge(undefined, module, touch, simulation, audio, data => {
     if (data.type === 'audio') relay(data);
     else if (data.type === 'haptics') haptics.turn(data.pad, data.levels);
-    else if (data.type === 'fault') fault(data);
+    else if (data.type === 'hold') audio.hold(data.on);
+    else if (data.type === 'fault') {
+      if (ended.signal.aborted) return;
+      ended.abort();
+      void on.fault(data);
+    }
     else on[data.type]?.(data);
-  }, SimulationWorker.request, crew ? startCrew : null);
+  }, SimulationWorker, crew ? startCrew : null);
   let stopCrew;
   async function startCrew() {
     const opened = await openCrew(crew, on.crash);
@@ -364,48 +355,102 @@ async function framePlayer(canvas, {bindings, wasm, simulation, decoder, decoder
     requestAnimationFrame(controls);
   }
   requestAnimationFrame(controls);
-  let renderer;
-  let shared = false;
   function destroy() {
     ended.abort();
+    shown.abort();
+    audio.hold?.(false);
     bridge.destroy();
     stopCrew?.();
     pool?.stop();
-    player.destroy();
-    player.free();
+    player?.destroy();
+    player?.free();
   }
-  const hooks = {
-    checkAdapter(backend, name, cpu, deviceLost) {
-      if (backend === 'webgpu') deviceLost.then(lost, lost);
-      if (desktop && !hardwareAdapter(backend, name, cpu, navigator.platform)) {
-        on.refused();
-        return false;
-      }
-      shared = sharedSimulation(backend, name, cpu);
-      renderer = backend;
-      return true;
-    },
-    webgl,
-    stopped() {
-      bridge.stopped();
-      audio.stopAll();
-      haptics.stop();
-      on.stopped();
-    },
-    drawn: () => bridge.drawn(),
-    fault: detail => fault({cause: 'drawing', detail}),
-    missing: id => on.missing({id}),
-    output: (lines, cleared) => on.output({lines, cleared}),
-    framePresent: on.frame,
-    quality: (level, smoothing) => on.quality({level, smoothing}),
-    // The player reports from inside its own frame and must return first.
-        takeover: () => queueMicrotask(() => bridge.halt('takeover')),
-  };
+  // Starts a player on the canvas. It tells of its own end once, and never of
+  // one that was shut down on purpose or did not start.
+  async function open() {
+    pipelinesAhead();
+    const turn = shown = new AbortController();
+    const {signal} = turn;
+    const next = new Preview();
+    const about = {next, renderer: null, shared: false};
+    function lose(type, data) {
+      if (signal.aborted) return;
+      turn.abort();
+      if (player !== next) return;
+      const kept = bridge.leave(() => {
+        player = undefined;
+        next.destroy();
+        next.free();
+      });
+      if (!kept) ended.abort();
+      else haptics.stop();
+      void on[type](data, kept && resume);
+    }
+    const lost = () => lose('gpuLost', {unseen: document.hidden});
+    canvas.addEventListener('webglcontextlost', lost);
+    installPointerLock(canvas, (x, y) => { turned = [turned[0] + x, turned[1] + y]; }, unlocked, signal);
+    const hooks = {
+      checkAdapter(backend, name, cpu, deviceLost) {
+        if (backend === 'webgpu') deviceLost.then(lost, lost);
+        if (desktop && !hardwareAdapter(backend, name, cpu, navigator.platform)) {
+          on.refused();
+          return false;
+        }
+        about.shared = sharedSimulation(backend, name, cpu);
+        about.renderer = backend;
+        return true;
+      },
+      webgl,
+      stopped() {
+        bridge.stopped();
+        audio.stopAll();
+        haptics.stop();
+        on.stopped();
+      },
+      drawn: () => bridge.drawn(),
+      // (from inside the player's own frame, as `takeover`)
+      fault: detail => queueMicrotask(() => lose('fault', {cause: 'drawing', detail})),
+      missing: id => on.missing({id}),
+      output: (lines, cleared) => on.output({lines, cleared}),
+      framePresent: on.frame,
+      quality: (level, smoothing) => on.quality({level, smoothing}),
+      // The player reports from inside its own frame and must return first.
+      takeover: () => queueMicrotask(() => bridge.halt('takeover')),
+    };
+    try {
+      await next.start(canvas, hooks, touch);
+      if (signal.aborted) throw new Error('The GPU went away while the player started');
+    } catch (error) {
+      turn.abort();
+      next.destroy();
+      next.free();
+      throw error;
+    }
+    forwardTouches(canvas, (...finger) => next.touch(...finger), signal);
+    return about;
+  }
+  // The waiting game goes on, on `fresh`.
+  async function resume(fresh, given) {
+    shown.abort();
+    // (one that opened and could not show the game)
+    const last = player;
+    player = undefined;
+    if (last) {
+      bridge.leave(() => {
+        last.destroy();
+        last.free();
+      });
+    }
+    canvas = fresh;
+    ({webgl} = given);
+    ({next: player} = await open());
+    await bridge.rejoin(player, given);
+    haptics.start();
+  }
+  let renderer, shared;
   try {
-    await player.start(canvas, hooks, touch);
-    if (ended.signal.aborted) throw new Error('The GPU went away while the player started');
-    forwardTouches(canvas, (...finger) => player.touch(...finger), ended.signal);
-    started = true;
+    ({next: player, renderer, shared} = await open());
+    bridge.use(player);
   } catch (error) {
     destroy();
     throw error;
@@ -483,6 +528,8 @@ function gameAct(value) {
 const REOPENING_MS = 90_000;
 // How long a game has to run before its earlier faults are forgotten.
 const STEADY_MS = 300_000;
+const LOST_THE_GAME = 'The graphics device was lost and the running game could not be shown again, so it started from the beginning.';
+const LOST_TOO_OFTEN = 'This device took the picture of the game away four times in a row. It may be short of memory: close other tabs and apps, then retry.';
 const TOO_OFTEN = 'The game stopped four times in a row. This device may be short of memory: close other tabs and apps, then retry.';
 
 // A website can also supply the pinned runtime over a private port in an
@@ -549,7 +596,7 @@ async function boot(origin, isolated) {
     const touch = touchPrimary(navigator, coarse);
     if (touch) document.body.classList.add('touch');
     // What the game was given, to open the place again if it loses the GPU.
-    const given = {place: null, assets: [], playing: false, quality: null, losses: 0, since: 0};
+    const given = {place: null, assets: [], playing: false, quality: null, webgl: false, losses: 0, since: 0};
     const options = {
       bindings, wasm, desktop, touch, audio, crew,
       simulation: glue && simulationWorkerScript(glue),
@@ -559,12 +606,17 @@ async function boot(origin, isolated) {
       script: glue && playerWorkerScript(glue),
       on: {
         crash,
-        gpuLost: () => recover('The graphics device was lost, so the game started again from the beginning.'),
-        fault({cause, detail}) {
+        // `resume` where the scripts and the whole game have outlived the canvas.
+        gpuLost: ({unseen}, resume) => recover(resume
+          ? 'The graphics device was lost. The game waited for a new picture and went on from there.'
+          : 'The graphics device was lost, so the game started again from the beginning.', lostGpu, resume, unseen),
+        fault({cause, detail, unseen}, resume) {
           if (cause === 'scripts') return recover(`The scripts stopped unexpectedly, so the game started again from the beginning. ${detail}`, crash);
           // WebGPU here cannot draw this game. WebGL2 is other code in the browser.
-          options.webgl = true;
-          return recover(`The graphics device refused the picture, so the game started again from the beginning with WebGL2. ${detail}`);
+          given.webgl = options.webgl = true;
+          return recover(resume
+            ? `The graphics device refused the picture. The game waited and went on with WebGL2. ${detail}`
+            : `The graphics device refused the picture, so the game started again from the beginning with WebGL2. ${detail}`, lostGpu, resume, unseen);
         },
         refused: () => fail('Desktop playtests require a hardware GPU. Enable acceleration or download the place.'),
         stopped() {
@@ -596,12 +648,12 @@ async function boot(origin, isolated) {
       },
     };
     // A canvas handed to a worker never comes back.
-    const inPage = () => {
+    function freshCanvas() {
       const fresh = canvas.cloneNode();
       canvas.replaceWith(fresh);
-      canvas = fresh;
-      return framePlayer(canvas, options);
-    };
+      return canvas = fresh;
+    }
+    const inPage = () => framePlayer(freshCanvas(), options);
     // The player that runs or loads now. `player` promises it once it is ready.
     let current;
     // Ends it at once: what it still owed settles, and its memory is free for the next.
@@ -614,6 +666,31 @@ async function boot(origin, isolated) {
       current = undefined;
     }
     let tries = 0;
+    // A waiting game could not be shown again, and started from the beginning.
+    let unsaved = false;
+    // Gives the waiting game a new canvas. `resume` is the player's own.
+    // Where that fails, the place opens again instead.
+    async function redraw(resume) {
+      const same = current;
+      const focused = document.hasFocus();
+      const turn = ++tries;
+      await inSight();
+      if (turn !== tries) return player;
+      try {
+        await afterGpuRestart(async () => {
+          if (turn === tries) await resume(freshCanvas(), given);
+        });
+      } catch {
+        if (turn !== tries) return player;
+        unsaved = true;
+        audio.stopAll();
+        reply('reopening');
+        return reopen();
+      }
+      if (turn !== tries) return player;
+      if (focused) canvas.focus({preventScroll: true});
+      return same;
+    }
     async function reopen() {
       const focused = document.hasFocus() && document.activeElement !== document.body;
       const turn = ++tries;
@@ -645,23 +722,29 @@ async function boot(origin, isolated) {
       }
     }
     // Starts the place again. `why` goes to the Output the new game has cleared.
-    async function recover(why, giveUp = lostGpu) {
+    // With `resume` only the picture is made again.
+    async function recover(why, giveUp = lostGpu, resume = null, unseen = false) {
       // A game that ends again within STEADY_MS of each start gets the message
       // instead of a fourth try. The start itself does not count: a slow phone
       // may need a minute for it, and would go on for ever.
       // Nor does an end while nobody looked: that was the phone, not the game.
+      // A page that slept hears of it (`unseen`) once somebody looks again.
       const now = performance.now();
-      if (!document.hidden) given.losses = given.since && now - given.since >= STEADY_MS ? 1 : given.losses + 1;
+      if (!document.hidden && !unseen) given.losses = given.since && now - given.since >= STEADY_MS ? 1 : given.losses + 1;
       given.since = 0;
       if (failed || !player) return giveUp();
       if (given.losses > 3) {
-        fail(TOO_OFTEN);
+        fail(giveUp === lostGpu ? LOST_TOO_OFTEN : TOO_OFTEN);
         return giveBack();
       }
-      audio.stopAll();
-      status.textContent = given.playing ? 'The game stopped and starts again from the beginning…' : 'Reopening the place…';
-      reply('reopening');
-      const attempt = reopen();
+      if (!resume) audio.stopAll();
+      status.textContent = !given.playing ? 'Reopening the place…'
+        : resume ? 'The game is paused while its picture comes back…'
+          : 'The game stopped and starts again from the beginning…';
+      // A waiting game is still the one the host plays: only the line above tells of it.
+      if (!resume) reply('reopening');
+      unsaved = false;
+      const attempt = resume ? redraw(resume) : reopen();
       player = attempt;
       // The host takes 12 s without a frame for a dead player, and loading again may take longer.
       let until = now + REOPENING_MS;
@@ -675,8 +758,9 @@ async function boot(origin, isolated) {
         else if (player === attempt) {
           given.since = performance.now();
           status.textContent = '';
-          if (given.playing) reply('playing');
-          post({channel, type: 'output', lines: [['error', why]], cleared: false});
+          const kept = resume && !unsaved;
+          if (given.playing && !kept) reply('playing');
+          post({channel, type: 'output', lines: [kept ? ['warn', why] : ['error', unsaved ? LOST_THE_GAME : why]], cleared: false});
         }
       } catch {
         if (player === attempt) giveUp();

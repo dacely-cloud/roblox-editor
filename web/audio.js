@@ -423,27 +423,32 @@
         try { ctx = new AudioCtx({sampleRate: RATE}); } catch { ctx = new AudioCtx(); }
         masterGain = ctx.createGain();
         masterGain.connect(ctx.destination);
+        // (a context that starts late, or that a call interrupted, must not sound in a held game)
+        ctx.onstatechange = () => { if (held) wake(); };
         updateMaster();
       } catch {
         return null;
       }
     }
-    if (ctx.state === "suspended") {
-      ctx.resume().catch(() => {});
-    }
+    wake();
     return ctx;
   };
 
+  // The game stands still, and every sound with it (`hold`).
+  let held = false;
+  const wake = () => {
+    if (!ctx || ctx.state === "closed") return;
+    if (held) {
+      if (ctx.state === "running") ctx.suspend().catch(() => {});
+    } else if (ctx.state !== "running") {
+      ctx.resume().catch(() => {});
+    }
+  };
   // Browsers hold sound back until the person does something. A mouse button or a key
   // counts when it goes down, a finger only when it lifts. An iPhone also interrupts
   // the sound, for a call for example.
   const GESTURES = ["pointerdown", "pointerup", "touchend", "keydown"];
-  const unlockOnGesture = () => {
-    if (ctx && ctx.state !== "running" && ctx.state !== "closed") {
-      ctx.resume().catch(() => {});
-    }
-  };
-  for (const gesture of GESTURES) window.addEventListener(gesture, unlockOnGesture, { capture: true, passive: true });
+  for (const gesture of GESTURES) window.addEventListener(gesture, wake, { capture: true, passive: true });
 
   const getBuffer = (c, bytesU8, hashStr) => {
     const hit = bufferCache.get(hashStr);
@@ -636,13 +641,18 @@
   };
 
   window.__rswAudio = {
+    // Stops every sound where it is, or lets all go on from there.
+    hold(on) {
+      held = !!on;
+      wake();
+    },
     close() {
       if (closed) return;
       closed = true;
       this.stopAll();
       bufferCache.clear();
       bufferCacheBytes = 0;
-      for (const gesture of GESTURES) window.removeEventListener(gesture, unlockOnGesture, true);
+      for (const gesture of GESTURES) window.removeEventListener(gesture, wake, true);
       if (ctx) {
         void ctx.close().catch(() => {});
       }

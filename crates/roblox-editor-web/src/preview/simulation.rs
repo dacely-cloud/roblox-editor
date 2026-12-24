@@ -54,6 +54,13 @@ impl SimulationWorker {
         }
     }
 
+    /// The game in this memory stands still, or goes on: the scripts' clock
+    /// leaves the time between out, and the `already` seconds before.
+    pub fn stand_still(on: bool, already: f64) {
+        let already = roblox_editor_core::time::Duration::try_from_secs_f64(already).unwrap_or_default();
+        roblox_editor_core::time::stand_still(on, already);
+    }
+
     pub fn missing(&self) -> Option<String> {
         roblox_editor_core::studio_vfs::next_preview_miss().map(|id| id.to_string())
     }
@@ -64,6 +71,16 @@ impl SimulationWorker {
         let initial = self.simulation.start([width, height])?;
         self.resume();
         Ok(initial)
+    }
+
+    /// As `play`, of the game that runs already, for another renderer.
+    pub fn join(&mut self) -> Result<Vec<u8>, JsValue> {
+        Ok(self.simulation.join()?)
+    }
+
+    /// As `frame`, while the game stands still.
+    pub fn picture(&mut self) -> Result<Vec<u8>, JsValue> {
+        Ok(self.simulation.picture()?)
     }
 
     pub fn stop(&mut self) {

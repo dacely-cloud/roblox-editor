@@ -535,6 +535,8 @@ function workerPlayer(canvas, {script, inline, wasm, decoder, decoders, desktop,
   const {promise, resolve} = Promise.withResolvers();
   const calls = new Map();
   const ended = new AbortController();
+  // Of the canvas in use.
+  let shown = new AbortController();
   let next = 0;
   let started = false;
   const source = inline
@@ -551,7 +553,8 @@ function workerPlayer(canvas, {script, inline, wasm, decoder, decoders, desktop,
   function close() {
     clearTimeout(silent);
     ended.abort();
-    typing?.field.remove();
+    leaveCanvas();
+    audio.hold?.(false);
     worker.terminate();
     stopCrew?.();
     URL.revokeObjectURL(source);
@@ -574,6 +577,30 @@ function workerPlayer(canvas, {script, inline, wasm, decoder, decoders, desktop,
     post({...data, type, id: next}, transfer);
     return answer;
   }
+  const send = (name, ...args) => post({type: 'input', name, args});
+  // Everything that listens to one canvas or belongs over it.
+  function useCanvas() {
+    const {signal} = shown = new AbortController();
+    installPointerLock(canvas, (x, y) => post({type: 'turn', x, y}), () => post({type: 'unlocked'}), signal);
+    watchSize(canvas, send, signal);
+    typing = textField(canvas, send);
+    forwardTouches(canvas, (...finger) => send('touch', ...finger), signal);
+    forwardInput(canvas, typing, send, signal);
+  }
+  function leaveCanvas() {
+    shown.abort();
+    typing?.field.remove();
+  }
+  // The waiting game goes on, on `fresh`.
+  async function resume(fresh, {place, assets, webgl}) {
+    leaveCanvas();
+    canvas = fresh;
+    const surface = canvas.transferControlToOffscreen();
+    await call('reopen', {canvas: surface, webgl}, [surface]);
+    if (canvas !== fresh) return;
+    useCanvas();
+    await call('rejoin', {place, assets});
+  }
   async function start() {
     const surface = canvas.transferControlToOffscreen();
     const renderer = await call('start', {
@@ -581,12 +608,7 @@ function workerPlayer(canvas, {script, inline, wasm, decoder, decoders, desktop,
     }, [surface]);
     started = true;
     scheduleFrames(time => call('frame', {time}), ended.signal, broke);
-    const send = (name, ...args) => post({type: 'input', name, args});
-    installPointerLock(canvas, (x, y) => post({type: 'turn', x, y}), () => post({type: 'unlocked'}), ended.signal);
-    watchSize(canvas, send, ended.signal);
-    typing = textField(canvas, send);
-    forwardTouches(canvas, (...finger) => send('touch', ...finger), ended.signal);
-    forwardInput(canvas, typing, send, ended.signal);
+    useCanvas();
     forwardGamepads(post, ended.signal);
     haptics = playHaptics(ended.signal);
     document.addEventListener('visibilitychange', () => post({type: 'visible', on: !document.hidden}), {signal: ended.signal});
@@ -635,16 +657,24 @@ function workerPlayer(canvas, {script, inline, wasm, decoder, decoders, desktop,
         break;
       }
       case 'gpuLost':
-        console.warn('The game lost its GPU:', data.detail);
+      case 'fault': {
+        if (data.type === 'gpuLost') console.warn('The game lost its GPU:', data.detail);
         if (!started) return giveUp();
+        if (data.kept) {
+          leaveCanvas();
+          haptics.stop();
+          void on[data.type](data, async (...next) => {
+            await resume(...next);
+            haptics.start();
+          });
+          break;
+        }
         close();
         // Whatever the worker still owed, the player that takes over has done.
-        on.gpuLost().then(() => { for (const {done} of calls.values()) done(); });
+        on[data.type](data).then(() => { for (const {done} of calls.values()) done(); });
         break;
-      case 'fault':
-        close();
-        on.fault(data).then(() => { for (const {done} of calls.values()) done(); });
-        break;
+      }
+      case 'hold': audio.hold(data.on); break;
       case 'audio': relay(data); break;
       case 'crew': void startCrew(); break;
       case 'haptics': haptics?.turn(data.pad, data.levels); break;

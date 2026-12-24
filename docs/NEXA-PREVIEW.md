@@ -158,12 +158,31 @@ worker without the page's WebGPU hands the player back to the page.
 
 Browsers that cannot draw from a worker run the same player in the page, as
 does one whose worker finds no usable GPU or does not answer in 10 seconds.
-If the GPU goes away, the page opens the place again, adds its assets and
-returns to Play if the game was playing. It waits for the browser's GPU process
-to come back, up to six seconds. A fourth loss within a minute of the last one
+If the GPU goes away, a game whose scripts run in a worker of their own waits. The page
+puts a new canvas in place, the drawing side starts again on it, and the scripts' worker
+sends it the whole game, as at the start. Then the game goes on from where it stood. What
+was held down is let go, because its release went to the lost canvas. The page says that
+the game is paused, the Output gets one line, and the embedding page hears nothing.
+
+The place opens again and starts from the beginning, with a `reopening` message, where no
+scripts' worker holds the game: scripts and drawing share one worker (WebGL2 in software),
+the place was still loading, the scripts' worker itself ended, or the new canvas failed.
+
+Either way the page waits for the browser's GPU process to come back, up to six seconds.
+A fourth loss within a minute of the last one
 ends the preview with a message. So does Chrome's pause: it refuses WebGL for
 about two minutes to a document that was open during two GPU crashes, and the
 message asks for Retry, because a new frame is allowed at once.
+
+A game stands still while its page is hidden and while it waits for a canvas. Roblox itself
+[keeps Heartbeat going in a minimized window](https://devforum.roblox.com/t/renderstepped-doesnt-fire-when-minimized-or-script-tab-open/1095186);
+here nobody else plays on, so the round would be lost unseen. `standsStill` in
+`web/preview/worker.js` alone decides it, and has to change once several people share a game.
+A lost canvas touches the drawing only: the player stays in the server's Players, with character,
+leaderstats, Backpack and position, so the game may also go on for others meanwhile.
+Steps, tweens, `task.wait`, `time()`, `os.clock` and sounds stop and go on together, without
+a long step after it. `tick`, `os.time`, `DateTime` and `GetServerTimeNow` tell the real time.
+
 WebKit browsers always use the page: WebKitGTK 2.52 with AllowWebGLInWorkers
 on aborts its web process during Play, which would close the embedding page.
 Loading can then hold the page for a moment. `PREVIEW_THREAD=frame` makes the
@@ -178,6 +197,8 @@ Set `PREVIEW_GPU_LOSS=webgl2` or `webgpu` to take the GPU away during Play, or
 `process` to end the test browser's own GPU process. Each repeats it. For the
 first two, add `PREVIEW_GPU_LOSS_AT=load` to do it while the place opens. During
 Play they also take it while the page is hidden, as a phone does.
+With `PREVIEW_SIMULATION=apart` the game has to be kept (`checks/nexa-preview/kept.mjs`): its
+round, tool, cutscene, sound, clocks and memory are compared before and after.
 
 Headless Chrome on Linux leaves a WebGPU canvas out of screenshots, so with
 WebGPU the check reads each frame back from the player's own device.

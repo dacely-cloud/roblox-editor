@@ -680,6 +680,30 @@ test('a recording is told once a second how many server steps were left out, and
   assert.deepEqual(sent.filter(type => type !== 'audio'), ['loaded', 'pose', 'pose']);
 });
 
+test('a scripts\' worker that was stopped before it heard so leaves out all the time since', async () => {
+  let now = 1000, step;
+  const stood = [];
+  const simulation = {play: () => Uint8Array.of(1), resume() {}, delay: () => 16, missing() {}, tick() {}, steps_made: () => 0, steps_left_out: () => 0};
+  const context = {
+    self: {location: {protocol: 'blob:'}, addEventListener() {}}, navigator: {}, MessageChannel: class { port1 = {}; port2 = {postMessage() {}}; },
+    __wbg_init: async () => {}, SimulationWorker: {load: () => simulation, stand_still: (on, already) => stood.push([on, already])},
+    setTimeout(f) { step = f; }, clearTimeout() {}, queueMicrotask, performance: {timeOrigin: 0, now: () => now},
+  };
+  workerScript.runInNewContext(context);
+  const host = {postMessage() {}};
+  context.simulationWorker(host);
+  const tell = data => host.onmessage({data});
+  tell({type: 'load', bytes: new ArrayBuffer(1), name: 'city.rbxl'});
+  await settled();
+  tell({type: 'play', epoch: 1, view: [600, 400]});
+  // The page says so at 2000, the worker makes a step until 2100 and hears of it at 152 s.
+  now = 2100;
+  step();
+  now = 152_100;
+  tell({type: 'still', on: true, at: 2000});
+  assert.deepEqual(stood, [[true, 150]]);
+});
+
 /** What a bridge finds in its thread. `clock.tick()` is one second of it. */
 function bridgeScope(Worker) {
   const clock = {tick() {}};
@@ -688,7 +712,7 @@ function bridgeScope(Worker) {
     port2 = {postMessage: data => this.port1.onmessage({data})};
   }
   const context = {
-    Worker, Blob, URL, MessageChannel, self: {location: {protocol: 'blob:'}}, window: {}, setTimeout,
+    Worker, Blob, URL, MessageChannel, self: {location: {protocol: 'blob:'}}, window: {}, setTimeout, performance,
     setInterval(f) { clock.tick = f; },
     clearInterval() { clock.tick = () => {}; },
   };
@@ -730,7 +754,6 @@ test('preview ignores late poses after restart and draws once for each completed
   pose(2, 3, true);
   bridge.drawn();
   await next;
-  assert.equal(bridge.frame(100), false);
   const draw = bridge.frame(104);
   assert.equal(bridge.frame(106), false);
   pose(2, 4);
@@ -740,8 +763,157 @@ test('preview ignores late poses after restart and draws once for each completed
   pose(2, 5);
   assert.deepEqual(shown, [1, 3, 4]);
   assert.equal(await interrupted, false);
-  assert.deepEqual(sent.filter(m => m.type === 'frame').map(m => m.dt), [0.004, 0.005]);
+  assert.deepEqual(sent.filter(m => m.type === 'frame').map(m => m.dt.toFixed(4)), ['0.0167', '0.0050']);
   assert.deepEqual(sent.filter(m => m.type === 'play').map(m => m.view), [[600, 400], [600, 400]]);
+});
+
+// A game in Play whose scripts run in a worker of their own, with all that is told to anybody.
+async function playedBridge() {
+  let worker;
+  const sent = [], told = [], held = [];
+  class Worker {
+    constructor() { worker = this; }
+    postMessage(message) {
+      beat(message);
+      sent.push(message);
+    }
+    terminate() {}
+  }
+  const {context} = bridgeScope(Worker);
+  const canvas = name => {
+    const calls = [];
+    return {
+      calls, name,
+      load: (...of) => { calls.push(['load', of[0], of[1].length]); },
+      add_assets: (count, bytes) => calls.push(['assets', count, bytes.length]),
+      set_quality: level => calls.push(['quality', level]),
+      rejoin: () => calls.push(['rejoin']),
+      controls: () => Uint8Array.of(7),
+      present: (bytes, initial) => { calls.push(['pose', bytes[0], initial]); return true; },
+      release() {}, stop() {}, steer() {}, view: () => [600, 400],
+    };
+  };
+  const first = canvas('first');
+  const audio = {stopAll: () => held.push('stopAll'), hold: on => held.push(on)};
+  const bridge = context.simulationBridge(first, {}, false, 'worker', audio, data => told.push(data));
+  const load = bridge.load({bytes: new ArrayBuffer(1), name: 'city.rbxl'});
+  await settled();
+  const pose = (id, initial = false, epoch = sent.findLast(m => m.epoch).epoch) =>
+    worker.onmessage({data: {type: 'pose', epoch, initial, bytes: Uint8Array.of(id)}});
+  const ready = async () => {
+    worker.onmessage({data: {type: 'loaded'}});
+    await load;
+  };
+  const play = async () => {
+    const playing = bridge.play({});
+    pose(1, true);
+    bridge.drawn();
+    await playing;
+    const step = bridge.frame(1000);
+    pose(1);
+    await step;
+  };
+  const types = () => sent.splice(0).map(({type, on}) => (type === 'still' ? [type, on] : type)).flat();
+  const given = {place: {name: 'city.rbxl', bytes: new Blob(['ab'])}, assets: [{count: 3, bytes: new Blob(['cde'])}]};
+  return {bridge, canvas, first, sent, told, held, pose, ready, play, types, given};
+}
+
+test('a game whose canvas is lost stands still and is shown whole on the next one', async () => {
+  const {bridge, canvas, first, sent, told, held, pose, ready, play, types, given} = await playedBridge();
+  await ready();
+  bridge.quality({level: 9});
+  await play();
+  types();
+  told.length = held.length = 0;
+  const cut = bridge.frame(1016);
+  const epoch = sent.at(-1).epoch;
+  types();
+  let ended = 0;
+  assert.equal(bridge.leave(() => ended++), true);
+  assert.equal(ended, 1);
+  assert.equal(await cut, false);
+  // A pose for the last canvas comes too late, and looking away and back starts nothing.
+  pose(2, false, epoch);
+  bridge.visible({on: false});
+  bridge.visible({on: true});
+  await bridge.addAssets({count: 1, bytes: new ArrayBuffer(1)});
+  assert.deepEqual(types(), ['still', true, 'addAssets']);
+  assert.deepEqual(held, [true]);
+  const holds = () => told.filter(({type}) => type === 'hold').map(({on}) => on);
+  assert.deepEqual(holds(), [true]);
+
+  const next = canvas('next');
+  const shown = bridge.rejoin(next, given);
+  await settled();
+  await settled();
+  assert.deepEqual(next.calls, [['load', 'city.rbxl', 2], ['assets', 3, 3], ['quality', 9], ['rejoin']]);
+  const joined = sent.at(-1).epoch;
+  assert.ok(joined > epoch);
+  assert.deepEqual(types(), ['join']);
+  pose(3, true, joined);
+  // Until the picture is complete the game is only looked at. It takes no step and no input.
+  const look = bridge.frame(5000);
+  assert.equal(sent.at(-1).type, 'picture');
+  pose(4);
+  assert.equal(await look, true);
+  assert.deepEqual(held, [true]);
+  // Its first picture keeps the graphics side busy, and the game waits for that too.
+  bridge.drawn();
+  const {controls} = next;
+  next.controls = () => new Uint8Array();
+  types();
+  assert.equal(bridge.frame(6000), false);
+  assert.deepEqual(types(), []);
+  assert.deepEqual(held, [true]);
+  next.controls = controls;
+  // The clocks go on with the first step, and that is as long as one picture, not as the wait.
+  bridge.frame(9000);
+  await shown;
+  assert.deepEqual(held, [true, false]);
+  assert.deepEqual(holds(), [true, false]);
+  assert.equal(sent.at(-1).type, 'frame');
+  assert.equal(sent.at(-1).dt.toFixed(4), '0.0167');
+  assert.deepEqual(next.calls.slice(4), [['pose', 3, true], ['pose', 4, false]]);
+  assert.deepEqual(first.calls.at(-1), ['pose', 1, false]);
+  bridge.destroy();
+});
+
+test('a canvas that is lost while it takes over a waiting game leaves it waiting for another', async () => {
+  const {bridge, canvas, held, sent, pose, ready, play, given} = await playedBridge();
+  await ready();
+  await play();
+  held.length = 0;
+  assert.equal(bridge.leave(() => {}), true);
+  const second = canvas('second'), third = canvas('third');
+  const lost = bridge.rejoin(second, given);
+  await settled();
+  await settled();
+  const {epoch} = sent.at(-1);
+  assert.equal(bridge.leave(() => {}), true);
+  const shown = bridge.rejoin(third, given);
+  await settled();
+  await settled();
+  pose(5, true, epoch);
+  assert.ok(![...second.calls, ...third.calls].some(([call]) => call === 'pose'), 'the picture was for the lost canvas');
+  pose(6, true);
+  assert.deepEqual(third.calls.at(-1), ['pose', 6, true]);
+  assert.deepEqual(held, [true]);
+  bridge.drawn();
+  bridge.frame(6016);
+  await Promise.all([lost, shown]);
+  assert.deepEqual(held, [true, false]);
+  bridge.destroy();
+});
+
+test('a game cannot wait while it loads, nor after its player failed to end', async () => {
+  const loading = await playedBridge();
+  assert.equal(loading.bridge.leave(() => {}), false);
+  loading.bridge.destroy();
+  const broken = await playedBridge();
+  await broken.ready();
+  await broken.play();
+  assert.equal(broken.bridge.leave(() => { throw new Error('no device'); }), false);
+  broken.bridge.destroy();
 });
 
 // A bridge for a place with parallel Actors, and what its simulations were sent.
