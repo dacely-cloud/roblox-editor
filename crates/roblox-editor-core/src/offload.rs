@@ -5,9 +5,8 @@
 //! the thread) for tens of ms. The page may offer
 //! `window.__rswOffload(kind, bytes, args)`, a pool of Web Workers that each
 //! run this same module and call [`work`]. It resolves with the bytes [`work`]
-//! made, resolves with a string for a decode error and rejects when the pool
-//! itself broke. Without a pool, or after it broke, decodes run on the main
-//! thread as before.
+//! made, resolves with a string for a decode error and rejects when its worker
+//! broke. Without a pool decodes run on the main thread.
 
 /// What a worker decodes, and how it reads `args`.
 pub mod kind {
@@ -318,15 +317,10 @@ mod web {
                     Err(_) => Outcome::Failed("decode worker: unexpected result".into()),
                 },
             },
-            Err(error) => {
-                BROKEN.with(|b| b.set(true));
-                // (what preview.js rejects a worker's own failure with; the
-                // jobs of a pool that stopped get another message)
-                match error.dyn_ref::<js_sys::Error>().is_some_and(|error| error.message() == "Decode worker failed") {
-                    true => Outcome::Died,
-                    false => Outcome::Unavailable,
-                }
-            }
+            // (what preview.js rejects a worker's own failure with; it starts
+            // another worker then, and takes the pool away when none works)
+            Err(error) if error.dyn_ref::<js_sys::Error>().is_some_and(|error| error.message() == "Decode worker failed") => Outcome::Died,
+            Err(_) => Outcome::Unavailable,
         }
     }
 }

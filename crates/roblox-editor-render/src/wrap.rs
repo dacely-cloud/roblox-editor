@@ -92,6 +92,9 @@ pub struct Fitted {
     /// Garment vertices that found their inner cage point on the target by
     /// UV, out of all inner-cage vertices (per layer, in Order).
     pub matched: Vec<(usize, usize)>,
+    /// Why garments are missing. Unfitted they would float beside the body:
+    /// only the fitting brings a garment to where it is worn.
+    pub failed: Vec<String>,
 }
 
 /// What a fitting needs of a character, and which of its parts that is.
@@ -222,7 +225,6 @@ pub enum Lookup {
     Ready(Arc<Fitted>),
     /// Fitted for the size the body had: worn until the new fitting is in.
     Refitting(Arc<Fitted>),
-    Failed(String),
 }
 
 fn child_of_class(doc: &Document, parent: Ref, class: &str) -> Option<Ref> {
@@ -462,9 +464,9 @@ pub fn fitted(doc: &Document, model: Ref) -> Lookup {
     let clothes = format!("{parts:?}{handles:?}{files:?}");
     let mut key = wrap_fit::body_key(&body, posed.as_deref());
     let mut under: Option<Arc<Worn>> = None;
-    let mut fit = Fitted { garments: Vec::new(), matched: Vec::new() };
+    let mut fit = Fitted { garments: Vec::new(), matched: Vec::new(), failed: Vec::new() };
     for (handle, mut layer) in handles.into_iter().zip(layers) {
-        key = layer.key(&key, posed.is_some());
+        let over = layer.key(&key, posed.is_some());
         // (a body in a pose has moved on since its first layer was fitted)
         let on = layer.attached.unwrap_or(0);
         if let Some(then) = under.as_ref().map(|worn| worn.body.frames[on]).filter(|then| *then != body[on].xf) {
@@ -476,9 +478,13 @@ pub fn fitted(doc: &Document, model: Ref) -> Lookup {
             layer,
             files: files.clone(),
         };
-        let worn = match Fitting::desk().ask(&key, Some(&who), job) {
+        let worn = match Fitting::desk().ask(&over, Some(&who), job) {
             Some(Ok(worn)) => worn,
-            Some(Err(e)) => return Lookup::Failed(e),
+            // (the next goes over what this one would have gone over)
+            Some(Err(why)) => {
+                fit.failed.push(why);
+                continue;
+            }
             None => return worn_before(&who, &clothes).map_or(Lookup::Pending, Lookup::Refitting),
         };
         fit.matched.push(worn.matched);
@@ -488,10 +494,10 @@ pub fn fitted(doc: &Document, model: Ref) -> Lookup {
                 owner: parts[garment.owner],
                 base: garment.base.clone(),
                 parts: garment.bones.iter().map(|&i| (parts[i as usize], worn.body.frames[i as usize])).collect(),
-                key: format!("wrap:{key}"),
+                key: format!("wrap:{over}"),
             });
         }
-        under = Some(worn);
+        (key, under) = (over, Some(worn));
     }
     let fit = Arc::new(fit);
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
@@ -663,7 +669,6 @@ mod tests {
             match fitted(doc, model) {
                 Lookup::Ready(fit) => return fit,
                 Lookup::Pending | Lookup::Refitting(_) => std::thread::sleep(std::time::Duration::from_millis(1)),
-                Lookup::Failed(e) => panic!("{e}"),
                 Lookup::None => panic!("no clothing"),
             }
         }
@@ -745,6 +750,27 @@ mod tests {
         let [one, other] = [0, 1].map(|i| wait(&doc, models[i]));
         assert!(!Arc::ptr_eq(&one.garments[0].base, &other.garments[0].base));
         assert_eq!(one.garments[1].base.positions, other.garments[1].base.positions);
+    }
+
+    #[test]
+    fn a_garment_that_cannot_be_fitted_is_left_out_and_the_others_stay_on() {
+        let place = Xform { pos: Vec3::new(3.0, 4.0, 5.0), rot: glam::Mat3::from_rotation_y(1.0) };
+        let (mut doc, models) = scene(|dom| vec![character(dom, "unfit", place, 0.0, 1.0, true)]);
+        let whole = wait(&doc, models[0]);
+        let layer = |doc: &Document, order: i32| {
+            let found = |i: &&rbx_dom_weak::Instance| i.class == "WrapLayer" && matches!(doc.prop(i.referent(), "Order"), Some(Variant::Int32(n)) if n == order);
+            doc.dom.descendants().find(found).unwrap().referent()
+        };
+        // Its inner cage is no mesh.
+        let bad = "rbxtemp://wrap-test/unfit-nothing";
+        roblox_editor_core::assets::register_generated(bad, b"nothing".to_vec());
+        doc.set_prop_live(layer(&doc, 1), rbx_dom_weak::ustr("ReferenceMeshId"), Variant::ContentId(bad.into()));
+        let fit = wait(&doc, models[0]);
+        assert_eq!((fit.garments.len(), fit.failed.len()), (1, 1));
+        assert_eq!((whole.garments.len(), whole.failed.len()), (2, 0));
+        // The other goes over the body as if this one were not there.
+        assert_eq!(fit.garments[0].handle, whole.garments[1].handle);
+        assert!(fit.garments[0].base.extent.x > 1.0 && fit.garments[0].parts.len() == 2);
     }
 
     /// The decode workers' way and work in slices give what a thread gives.
