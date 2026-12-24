@@ -46,6 +46,7 @@ impl Cutscene {
 impl Game {
     /// Lets the page's quality follow its device, unless a level was chosen.
     pub fn follow_page_quality(&mut self, phone: bool) {
+        self.page_picture = true;
         if roblox_editor_core::graphics_quality::get().is_some() {
             return;
         }
@@ -59,6 +60,19 @@ impl Game {
     pub(crate) fn choose_quality(&mut self, level: u8) {
         self.preview_quality = Some(Profile::at(level));
         self.page_quality = None;
+    }
+
+    /// Side of the 3D picture as a share of the screen's, with `ratio` pixels
+    /// to a point. Films, pictures of a fixed size and recordings stay whole;
+    /// the interface over the picture always is.
+    pub(crate) fn picture_share(&mut self, ratio: f32, quality: Option<Profile>) -> f32 {
+        if let Some(page) = &mut self.page_quality {
+            page.automatic.set_page_ratio(ratio);
+        }
+        if !self.page_picture || self.film.is_some() || self.view_render_size.is_some() || self.fixed_dt.is_some() {
+            return 1.0;
+        }
+        quality.map_or(1.0, |profile| profile.page_picture(ratio))
     }
 
     /// The page's quality while it follows the device.
@@ -121,6 +135,26 @@ mod tests {
             play(&mut game, 120, 16.7, 6.0);
             assert_eq!(game.preview_quality.unwrap().level(), 21);
         }
+    }
+
+    /// Chosen or automatic, the level alone decides the size, and only for a
+    /// game that is played.
+    #[test]
+    fn only_a_played_game_is_drawn_smaller() {
+        let mut game = Game::new(None);
+        assert_eq!(game.picture_share(3.0, Some(Profile::at(1))), 1.0);
+        game.follow_page_quality(true);
+        assert_eq!(game.picture_share(3.0, game.preview_quality), 0.5);
+        game.choose_quality(2);
+        assert_eq!(game.picture_share(3.0, game.preview_quality), 0.5);
+        game.choose_quality(21);
+        assert_eq!(game.picture_share(3.0, game.preview_quality), 1.0);
+        game.choose_quality(1);
+        game.view_render_size = Some([640, 360]);
+        assert_eq!(game.picture_share(3.0, game.preview_quality), 1.0);
+        game.view_render_size = None;
+        game.fixed_dt = Some(1.0 / 60.0);
+        assert_eq!(game.picture_share(3.0, game.preview_quality), 1.0);
     }
 
     /// One picture that waited seconds for a shader costs no level.

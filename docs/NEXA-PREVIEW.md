@@ -649,6 +649,11 @@ as Automatic. A page that takes pictures must choose a level first.
 - Levels 20 and 17 change the ambient occlusion and the samples, and with them every
   target. The way up needs a drawing time that leaves room for what the level cost before;
   one whose climb failed twice stays off until the next heavy moment that no climb caused.
+- Levels 1 to 3 draw the 3D picture at half the screen's size on a side, but never with
+  less than one and a half pixels to a point, one on level 1 (`Profile::page_picture`).
+  It is our own rule, not Studio's. The same for a level that somebody chose. The interface, names and AlwaysOnTop GUIs stay
+  at the screen's size; GUIs that stand in the world are part of the picture. Films, pictures
+  of a fixed size and recordings are always whole (`Game::picture_share`).
 - Every change leaves one mark in a Performance recording, such as
   `quality 21 to 19: drawing takes 34 of 36 ms`.
 
