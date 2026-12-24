@@ -73,14 +73,14 @@ const ENDPOINT_CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_millis(30);
 /// ALPN identifier isolating Roblox editor playtest QUIC connections. Its number
 /// rises with every change of what is sent (play_wire.rs), so two versions that
 /// would misread each other never connect.
-const ALPN_PROTO: &[u8] = b"roblox-editor-play-v4";
+const ALPN_PROTO: &[u8] = b"roblox-editor-play-v5";
 /// TLS `no_application_protocol` as a QUIC transport error: 0x100 + 120 (RFC 9001 §4.8).
 const OTHER_VERSION: u64 = 0x178;
 /// Fixed synthetic SNI used for the ephemeral self-signed certificate (RFC 2606 `.invalid`).
 const SERVER_SNI: &str = "roblox-editor-play.invalid";
 
 /// Wire magic + protocol version sent by the client before its 128-bit bearer key.
-const AUTH_MAGIC: [u8; 4] = *b"RPL4";
+const AUTH_MAGIC: [u8; 4] = *b"RPL5";
 /// Wire acknowledgement sent by the server after bearer admission succeeds.
 const AUTH_OK: [u8; 4] = *b"OKAY";
 /// Length of the 128-bit bearer admission key in bytes.
@@ -1646,7 +1646,7 @@ mod tests {
     fn another_version_is_refused_in_a_sentence() {
         let listener = Listener::bind(loopback_v4()).unwrap();
         let (pin, key) = parse_invite(&listener.invite()).unwrap();
-        let old = build_client_config_for(pin, b"roblox-editor-play-v3").unwrap();
+        let old = build_client_config_for(pin, b"roblox-editor-play-v4").unwrap();
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let err = rt.block_on(async {
             let udp = UdpSocket::bind(loopback_v4()).unwrap();

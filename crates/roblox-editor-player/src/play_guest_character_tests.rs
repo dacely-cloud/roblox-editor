@@ -237,6 +237,37 @@ fn a_servers_writes_and_owner_reach_the_guests_character() {
     });
 }
 
+/// A server's push reaches a guest who runs by then, unknown to the server
+/// when it pushed: the run goes on, with the push beside it. A written speed
+/// replaces the run.
+#[test]
+fn a_servers_push_adds_to_the_run_of_a_guest() {
+    Pair::each(|p| {
+        for (push, runs_on) in [(true, true), (false, false)] {
+            p.on_client("hum:MoveTo(root.Position) _G.push, _G.slowest = 0, 99");
+            p.tick(40);
+            p.on_client("hum:MoveTo(root.Position + Vector3.new(60, 0, 0))");
+            for _ in 0..12 {
+                p.guest.tick(&mut p.client, &mut (), &p.ctx, 1.0 / 60.0, false).unwrap();
+            }
+            p.on_client("assert(root.AssemblyLinearVelocity.X > 14, `runs at {root.AssemblyLinearVelocity}`)");
+            p.on_server(if push {
+                "local r = ch.HumanoidRootPart for _ = 1, 2 do r:ApplyImpulse(Vector3.new(0, 0, 15) * r.AssemblyMass) end"
+            } else {
+                "ch.HumanoidRootPart.AssemblyLinearVelocity = Vector3.new(0, 0, 30)"
+            });
+            for _ in 0..12 {
+                p.tick(1);
+                p.on_client(
+                    "local v = root.AssemblyLinearVelocity
+                     if v.Z > 5 then _G.slowest = math.min(_G.slowest, v.X) end _G.push = math.max(_G.push, v.Z)",
+                );
+            }
+            p.on_client(&format!("assert(_G.push > 15 and (_G.slowest > 12) == {runs_on}, `pushed at {{_G.push}}, running at {{_G.slowest}}`)"));
+        }
+    });
+}
+
 #[test]
 fn a_seated_guest_steps_the_vehicle_it_owns() {
     Pair::each(|p| {

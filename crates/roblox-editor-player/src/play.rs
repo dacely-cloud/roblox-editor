@@ -1587,6 +1587,11 @@ impl PlaySession {
             }
         }
         for q in asked {
+            if let Some(ch) = self.character.as_mut().filter(|ch| q.push.is_none() && self.physics.character_of(q.part) == Some(ch.model)) {
+                if let Some(remote) = ch.remote.as_mut() {
+                    remote.speed_written = true;
+                }
+            }
             self.write_velocity(doc, q.part, q.velocity);
         }
     }
@@ -15241,6 +15246,71 @@ mod autoplay_sound_tests {
         }
         let seen = "assert(_G.push > 15 and _G.slowest > 8, `pushed at {_G.push}, running at {_G.slowest}`)";
         assert_eq!(game.run_luau(Side::Client, seen), None);
+    }
+
+    /// A place that a script gives a player's character holds, whichever side
+    /// wrote it and however late the other hears of it: the body goes there
+    /// once for every write, and the last one to arrive counts.
+    #[test]
+    fn a_written_place_holds_with_any_delay() {
+        let go = |x: i32| format!("c:PivotTo(CFrame.new({x}, 73, 0))");
+        let (near, far) = (go(300), go(600));
+        let own = "r.CFrame += Vector3.new(0, 0, 20)";
+        let weld = "local p = Instance.new('Part') p.Name, p.Size, p.CanCollide, p.CFrame = 'Extra', Vector3.one, false, r.CFrame * CFrame.new(0, 3, 0)
+            local w = Instance.new('WeldConstraint') w.Part0, w.Part1, w.Parent = r, p, p p.Parent = workspace";
+        let seat = "local s = Instance.new('Seat') s.Name, s.Size, s.CFrame, s.Parent = 'Extra', Vector3.new(4, 1, 4), r.CFrame * CFrame.new(0, -2, 0), workspace s:Sit(h)";
+        // (what is set up first on the server, its writes on two frames, the client's write, most jumps,
+        // near which x it ends: a walk goes on)
+        let cases = [
+            ("server", "", [near.as_str(), ""], "", 1, 300.0),
+            ("client", "", ["", ""], near.as_str(), 1, 300.0),
+            ("client, near by", "", ["", ""], own, 1, 0.0),
+            ("two by the server", "", [near.as_str(), far.as_str()], "", 2, 600.0),
+            ("both at once", "", [near.as_str(), ""], far.as_str(), 2, 300.0),
+            ("walking", "h:MoveTo(r.Position + Vector3.new(0, 0, 60))", [near.as_str(), ""], "", 1, 300.0),
+            ("carrying", weld, [near.as_str(), ""], "", 1, 300.0),
+            ("seated", seat, [near.as_str(), ""], "", 1, 300.0),
+        ];
+        let ctx = egui::Context::default();
+        for rtt in [0.0, 0.1, 0.25] {
+            let mut game = Game::new(None);
+            game.start_play_joined();
+            if let Some(s) = game.play.as_mut() {
+                s.map.set_network_lag(rtt / 2.0, rtt / 2.0);
+            }
+            let step = |game: &mut Game, frames: u32| {
+                for _ in 0..frames {
+                    game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+                }
+            };
+            step(&mut game, 60);
+            for (what, setup, server, client, most, x) in &cases {
+                let run = |game: &mut Game, side: Side, code: &str| {
+                    let me = "local c = game:GetService('Players'):GetPlayers()[1].Character local h, r = c.Humanoid, c.HumanoidRootPart ";
+                    assert_eq!(game.run_luau(side, &format!("{me} {code}")), None, "{what}, round trip {rtt}");
+                };
+                run(&mut game, Side::Server, "local old = workspace:FindFirstChild('Extra') if old then old:Destroy() end
+                    if not workspace:FindFirstChild('Floor600') then for _, x in {0, 300, 600} do local p = Instance.new('Part')
+                    p.Name, p.Anchored, p.Size, p.Position, p.Parent = 'Floor' .. x, true, Vector3.new(200, 2, 200), Vector3.new(x, 69, 0), workspace end end
+                    h.Sit = false h:MoveTo(Vector3.new(0, 73, 0))");
+                step(&mut game, 20);
+                run(&mut game, Side::Server, "c:PivotTo(CFrame.new(0, 73, 0))");
+                step(&mut game, 50);
+                run(&mut game, Side::Server, setup);
+                step(&mut game, 25);
+                run(&mut game, Side::Client, "if not _G.at then game:GetService('RunService').PostSimulation:Connect(function()
+                        if (r.Position - _G.at).Magnitude > 3 then _G.jumps += 1 end _G.at = r.Position end) end _G.at, _G.jumps = r.Position, 0");
+                run(&mut game, Side::Server, server[0]);
+                run(&mut game, Side::Client, client);
+                step(&mut game, 1);
+                run(&mut game, Side::Server, server[1]);
+                step(&mut game, 60);
+                run(&mut game, Side::Client, &format!("assert(_G.jumps >= 1 and _G.jumps <= {most}, `{{_G.jumps}} jumps, at {{r.Position}}`)"));
+                for side in [Side::Client, Side::Server] {
+                    run(&mut game, side, &format!("assert(math.abs(r.Position.X - {x}) < 30 and r.Position.Y > 70, `{side:?} ends at {{r.Position}}`)"));
+                }
+            }
+        }
     }
 
     /// A turn a server script gives a character turns it, a player's and an
