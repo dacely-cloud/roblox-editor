@@ -206,6 +206,7 @@ impl Game {
                         && !self.play.as_ref().is_some_and(|s| s.map.gameplay_paused())
                     {
                         hum_outs.push((idx, self.hum_pre(step)));
+                        self.hum_roots_seen();
                     }
                 }
             }
@@ -239,7 +240,7 @@ impl Game {
                 }
                 for &(idx, _) in &hum_outs {
                     self.swap_client(idx);
-                    self.hum_sim_root_writes();
+                    self.hum_root_writes();
                 }
             }
             self.sim_frame_sync();

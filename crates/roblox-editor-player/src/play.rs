@@ -6821,6 +6821,7 @@ impl Game {
             }
             s.physics.skip.retain(|x| !parts.contains(x));
             s.physics.dead_parts.extend(parts.iter().copied());
+            s.map.own_limbs.clear();
             // The server takes the loose parts over; the client shows its copy through
             // the interpolation buffer from now on (studio path).
             if s.physics.studio.is_some() && s.client.is_some() {
@@ -7046,6 +7047,7 @@ impl Game {
         self.npc_remove(model);
         if let Some(s) = self.play.as_mut() {
             s.physics.dead_parts.extend(parts.iter().copied());
+            s.map.own_limbs.clear();
             if s.physics.studio.is_some() && s.client.is_some() {
                 for r in &parts {
                     s.handover.insert(*r, Default::default());
@@ -8463,6 +8465,7 @@ impl Game {
                     let remote = self.play.as_ref().and_then(|s| s.character.as_ref()).is_some_and(|c| c.remote.is_some());
                     if !remote {
                         hum_outs.push((idx, self.hum_pre(dt)));
+                        self.hum_roots_seen();
                     } else if let Some(out) = self.remote_character_pre(dt) {
                         hum_outs.push((idx, out));
                     }
@@ -8508,8 +8511,8 @@ impl Game {
             let _s = roblox_editor_core::bench::scope("p2b_lua_pre");
             self.lua_pre_physics(mode, dt, 1);
         }
-        // The clients' writes to their characters in Stepped / PreSimulation (a mover's
-        // value, AssemblyLinearVelocity) are this frame's (probe T26_presim_*).
+        // Writes to the characters in Stepped / PreSimulation (a mover's value,
+        // AssemblyLinearVelocity, the root's CFrame) are this frame's (probe T26_presim_*).
         if !hum_outs.is_empty() {
             let _s = roblox_editor_core::bench::scope("p2_client_writes");
             if let Some(s) = self.play.as_mut() {
@@ -8520,6 +8523,7 @@ impl Game {
                 let own = self.play.as_ref().and_then(|s| s.character.as_ref()).filter(|c| c.remote.is_none());
                 if let Some(model) = own.map(|c| c.model) {
                     self.hum_client_writes(model);
+                    self.hum_root_writes();
                 }
             }
         }
@@ -9426,6 +9430,11 @@ impl Game {
         let my_hum_ev = phase.hum_events.iter().rev().find(|e| e.client_idx == client_idx && e.seat_change.is_some());
         let humanoid_server = my_hum_ev.and_then(|e| e.humanoid_server);
         let seat_server = my_hum_ev.and_then(|e| e.seat_server);
+        // The client's own parts step before its PostSimulation, from what its scripts wrote
+        // up to PreSimulation, as the shared world's do.
+        if self.preview_side() != Some(Side::Client) {
+            self.step_client_physics(dt);
+        }
         let prep = roblox_editor_core::bench::scope("p6a_prep");
         let current_seat = self
             .play
@@ -9828,9 +9837,6 @@ impl Game {
         }
         self.pose_client_rejoined();
         drop(_cj);
-        if !rendered {
-            self.step_client_physics(dt);
-        }
     }
 
     fn step_client_physics(&mut self, dt: f32) {

@@ -425,6 +425,10 @@ pub struct RepMap {
     /// Server parts whose client copy the hand-over buffer moves (play.rs
     /// `handover_frame`, lane DEATH): their physics moves are not copied over.
     pub buffered: rustc_hash::FxHashSet<Ref>,
+    /// Server parts of the character this client simulates limb by limb: the client copy has
+    /// its pose with the step, and a copy of the move arriving later would undo what the
+    /// client's scripts wrote since.
+    pub own_limbs: rustc_hash::FxHashSet<Ref>,
     /// The apply budget (Roblox's client packet budget,
     /// `roblox_editor_core::apply_budget`); whether frames are budgeted (a
     /// realtime run calls `begin_frame`); this frame's time until its step
@@ -1767,7 +1771,7 @@ fn drain(server: &Document, client: &Runtime, map: &mut RepMap, budgeted: bool, 
                 map.queue.pop_front();
                 map.frame_items += 1;
                 map.queued_props.remove(&(r, RepKey::Prop(cframe)));
-                if map.buffered.contains(&r) || !seen_props.insert((r, RepKey::Prop(cframe))) {
+                if map.buffered.contains(&r) || map.own_limbs.contains(&r) || !seen_props.insert((r, RepKey::Prop(cframe))) {
                     continue;
                 }
                 let (Some(&target), Some(value)) = (

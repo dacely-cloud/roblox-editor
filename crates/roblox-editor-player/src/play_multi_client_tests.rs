@@ -2726,3 +2726,213 @@ fn velocity_reads_perf() {
     }
     game.stop_play(&mut ());
 }
+
+/// The next step starts from the place and the speed a script writes, whichever of the
+/// frame's events it writes them in, and that step's PostSimulation reads where it brought
+/// the body: the own character, an NPC, a part of the server and one of the client.
+#[test]
+fn the_step_starts_from_what_a_script_wrote() {
+    let mut game = Game::new(None);
+    game.fixed_dt = Some(1.0 / 60.0);
+    game.start_play_multi_joined(1);
+    tick(&mut game, 60);
+    assert_eq!(game.run_luau(Side::Server, r#"
+        local npc = game.Players:CreateHumanoidModelFromDescription(Instance.new("HumanoidDescription"), Enum.HumanoidRigType.R15)
+        npc.Name = "Npc"
+        npc:PivotTo(CFrame.new(30, 4, 0))
+        npc.Parent = workspace"#), None);
+    tick(&mut game, 60);
+    let part = |x: i32| format!(r#"(function() local p = Instance.new("Part") p.Position = Vector3.new({x}, 300, 0) p.Parent = workspace return p end)()"#);
+    let own = "game.Players.LocalPlayer.Character.HumanoidRootPart";
+    let npc = "workspace.Npc.HumanoidRootPart";
+    let mut wrong = Vec::new();
+    for (what, client, find, before, state) in [
+        ("own character", true, own.to_string(), "Running", "Running"),
+        ("own character in Freefall", true, own.to_string(), "Running", "Freefall"),
+        ("own character going limp", true, own.to_string(), "Running", "Physics"),
+        ("limp own character", true, own.to_string(), "Physics", "Physics"),
+        ("NPC", false, npc.to_string(), "Running", "Running"),
+        ("NPC in Freefall", false, npc.to_string(), "Running", "Freefall"),
+        ("NPC going limp", false, npc.to_string(), "Running", "Physics"),
+        ("limp NPC", false, npc.to_string(), "Physics", "Physics"),
+        ("server part", false, part(50), "", ""),
+        ("client part", true, part(80), "", ""),
+    ] {
+        for event in ["PreSimulation", "Stepped", "PostSimulation", "Heartbeat", "RenderStepped"] {
+            if event == "RenderStepped" && !client {
+                continue;
+            }
+            let code = format!(r#"
+                local RS, count, written, out, links = game:GetService("RunService"), 0, false, {{}}, {{}}
+                local body = {find}
+                local hum = body.Parent:FindFirstChildOfClass("Humanoid")
+                if hum then
+                    hum:ChangeState(Enum.HumanoidStateType["{before}"])
+                    body.CFrame = CFrame.new(body.Position.X, 4, 0)
+                    body.AssemblyLinearVelocity = Vector3.zero
+                end
+                local function write(event)
+                    if event ~= "{event}" then return end
+                    count += 1
+                    if count ~= 20 then return end
+                    written = true
+                    if hum then hum:ChangeState(Enum.HumanoidStateType["{state}"]) end
+                    body.CFrame = CFrame.new(body.Position.X, 60, body.Position.Z)
+                    body.AssemblyLinearVelocity = Vector3.new(0, -60, 0)
+                end
+                for event, read in {{ PreSimulation = "a", PostSimulation = "b", Stepped = "", Heartbeat = "", RenderStepped = "" }} do
+                    if event == "RenderStepped" and not RS:IsClient() then continue end
+                    table.insert(links, RS[event]:Connect(function()
+                        if read ~= "" and written and #out < 8 then
+                            table.insert(out, read .. string.format("%.3f", body.Position.Y))
+                            if #out == 8 then
+                                local v = Instance.new("StringValue")
+                                v.Name, v.Value, v.Parent = "Seen", table.concat(out, " "), workspace
+                                for _, link in links do link:Disconnect() end
+                            end
+                        end
+                        write(event)
+                    end))
+                end
+            "#);
+            assert_eq!(if client { game.run_luau_client(0, &code) } else { game.run_luau(Side::Server, &code) }, None, "{what}");
+            tick(&mut game, 30);
+            let read = "(function() local v = workspace.Seen local s = v.Value v:Destroy() return s end)()";
+            let seen = if client { eval_client(&mut game, 0, read) } else { eval_server(&mut game, read) };
+            println!("{what}, {event}: {seen}");
+            // A step at 60 studs/s and gravity. The first may take up to 7 of 4 quarter steps: a
+            // body solved for the whole step at once drops to single quarters after it, as
+            // Studio's do (`enter_levels`).
+            let (mut at, mut most, mut steps, mut good) = (60.0, 1.95, 0, true);
+            for reading in seen.split(' ') {
+                let y: f32 = reading[1..].parse().unwrap();
+                if reading.starts_with('a') {
+                    good &= (y - at).abs() < 0.01;
+                } else {
+                    good &= (0.9..most).contains(&(at - y));
+                    (at, most, steps) = (y, 1.35, steps + 1);
+                }
+            }
+            if !good || steps < 3 {
+                wrong.push(format!("{what}, {event}: {seen}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    game.stop_play(&mut ());
+}
+
+/// Written in PreSimulation: a dash that moves the body step by step gets on by what each
+/// step wrote, a speed alone moves it in that very step, and Anchored holds it where it was
+/// written from that step on.
+#[test]
+fn a_dash_a_speed_and_an_anchor_count_in_the_step_they_are_written_before() {
+    let mut game = Game::new(None);
+    game.fixed_dt = Some(1.0 / 60.0);
+    game.start_play_multi_joined(1);
+    tick(&mut game, 60);
+    assert_eq!(game.run_luau(Side::Server, r#"
+        local npc = game.Players:CreateHumanoidModelFromDescription(Instance.new("HumanoidDescription"), Enum.HumanoidRigType.R15)
+        npc.Name = "Npc"
+        npc:PivotTo(CFrame.new(30, 4, 0))
+        npc.Parent = workspace"#), None);
+    tick(&mut game, 60);
+    let part = |x: i32| format!(r#"(function() local p = Instance.new("Part") p.Position = Vector3.new({x}, 300, 0) p.Parent = workspace return p end)()"#);
+    let mut wrong = Vec::new();
+    for (what, client, find) in [
+        ("own character", true, "game.Players.LocalPlayer.Character.HumanoidRootPart".to_string()),
+        ("NPC", false, "workspace.Npc.HumanoidRootPart".to_string()),
+        ("server part", false, part(50)),
+        ("client part", true, part(80)),
+    ] {
+        let code = format!(r#"
+            local RS, step, out, from = game:GetService("RunService"), 0, {{}}, nil
+            local body = {find}
+            local a, b
+            a = RS.PreSimulation:Connect(function()
+                step += 1
+                if step > 5 and step <= 10 then
+                    body.CFrame += Vector3.zAxis * 2
+                elseif step == 20 then
+                    body.AssemblyLinearVelocity = Vector3.yAxis * 60
+                elseif step == 30 then
+                    body.CFrame = CFrame.new(body.Position.X, 60, 0)
+                    body.Anchored = true
+                elseif step == 40 then
+                    body.Anchored = false
+                elseif step == 50 then
+                    body.Anchored = true
+                end
+                from = body.Position
+            end)
+            b = RS.PostSimulation:Connect(function()
+                if step > 5 and step <= 10 then
+                    table.insert(out, body.Position.Z)
+                elseif step == 20 then
+                    table.insert(out, body.Position.Y - from.Y)
+                elseif step == 30 or step == 39 then
+                    table.insert(out, body.Position.Y)
+                elseif step == 45 then
+                    table.insert(out, body.Position.Y)
+                elseif step == 50 then
+                    table.insert(out, body.Position.Y - from.Y)
+                    body.Anchored = false
+                    a:Disconnect() b:Disconnect()
+                    local v = Instance.new("StringValue")
+                    v.Name, v.Value, v.Parent = "Seen", "", workspace
+                    for _, n in out do v.Value ..= string.format("%.3f ", n) end
+                end
+            end)
+        "#);
+        assert_eq!(if client { game.run_luau_client(0, &code) } else { game.run_luau(Side::Server, &code) }, None, "{what}");
+        tick(&mut game, 55);
+        let read = "(function() local v = workspace.Seen local s = v.Value v:Destroy() return s end)()";
+        let seen = if client { eval_client(&mut game, 0, read) } else { eval_server(&mut game, read) };
+        println!("{what}, Dash: {seen}");
+        let n: Vec<f32> = seen.split_whitespace().filter_map(|n| n.parse().ok()).collect();
+        let dashes = (1..5).all(|i| (n[i] - n[i - 1] - 2.0).abs() < 0.1);
+        let rises = (0.8..1.95).contains(&n[5]);
+        let held = (n[6] - 60.0).abs() < 1e-2 && (n[7] - 60.0).abs() < 1e-2;
+        // (a part goes on at the speed it had when it was anchored)
+        let freed = (n[8] - 60.0).abs() > 0.05;
+        if !dashes || !rises || !held || !freed || n[9].abs() > 1e-3 {
+            wrong.push(format!("{what}: {seen}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    game.stop_play(&mut ());
+}
+
+/// A client's angular impulse turns its own limp character; one whose character the server
+/// owns turns nothing.
+#[test]
+fn a_client_turns_its_own_limp_character_with_an_impulse() {
+    let turn = |server_owned: bool| -> f32 {
+        let mut game = Game::new(None);
+        game.fixed_dt = Some(1.0 / 60.0);
+        game.start_play_multi_joined(1);
+        tick(&mut game, 60);
+        if server_owned {
+            assert_eq!(game.run_luau(Side::Server, "game.Players:GetPlayers()[1].Character.HumanoidRootPart:SetNetworkOwner(nil)"), None);
+            tick(&mut game, 10);
+        }
+        let limp = r#"
+            local character = game.Players:GetPlayers()[1].Character
+            character.Humanoid:ChangeState(Enum.HumanoidStateType.Physics)
+            character:PivotTo(CFrame.new(0, 100, 0))"#;
+        assert_eq!(if server_owned { game.run_luau(Side::Server, limp) } else { game.run_luau_client(0, limp) }, None);
+        tick(&mut game, 10);
+        assert!(game.play.as_ref().is_some_and(|s| s.character.as_ref().is_some_and(|c| s.physics.is_humanoid_articulated(c.model))), "limp");
+        assert_eq!(game.run_luau_client(0, r#"
+            local root = game.Players.LocalPlayer.Character.HumanoidRootPart
+            root:ApplyAngularImpulse(Vector3.yAxis * root.AssemblyMass * 10)"#), None);
+        tick(&mut game, 5);
+        let read = "game.Players:GetPlayers()[1].Character.HumanoidRootPart.AssemblyAngularVelocity.Magnitude";
+        let spin = eval_server(&mut game, &format!("string.format('%.3f', {read})")).parse().unwrap();
+        game.stop_play(&mut ());
+        spin
+    };
+    let (own, servers) = (turn(false), turn(true));
+    println!("Impulse, Dash: own {own}, the server's {servers}");
+    assert!(own > 1.0 && servers < 0.1, "own {own}, the server's {servers}");
+}

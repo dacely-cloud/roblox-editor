@@ -1478,6 +1478,14 @@ impl Physics {
         self.hums.by_model.contains_key(&model)
     }
 
+    /// The character a part belongs to, in every state: `of_part` has only
+    /// those that are one body, not the Physics and Ragdoll states' limbs.
+    pub fn character_of(&self, part: Ref) -> Option<Ref> {
+        self.hums.of_part.get(&part).copied().or_else(|| {
+            self.hums.articulated.iter().find(|(_, a)| a.parts.contains(&part)).map(|(model, _)| *model)
+        })
+    }
+
     /// Whether `model` is currently articulated as separate dynamic limb bodies
     /// (`State::Ragdoll` / `State::Physics`).
     pub fn is_humanoid_articulated(&self, model: Ref) -> bool {
