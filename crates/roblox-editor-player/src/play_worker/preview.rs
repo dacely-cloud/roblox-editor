@@ -798,6 +798,66 @@ mod tests {
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
+    /// Where the game steps before the drawn frame reports the presses (WebGL2,
+    /// the desktop player), one press is still heard once.
+    #[test]
+    fn a_press_reported_after_the_step_is_heard_once() {
+        let mut game = Game::new(None);
+        game.doc = Document::new_place();
+        game.start_play_joined();
+        game.play.as_mut().unwrap().map.dedicated_simulation = true;
+        assert_eq!(game.run_luau(Side::Client, r#"
+            local uis = game:GetService("UserInputService")
+            _G.log = {}
+            uis.InputBegan:Connect(function(input) table.insert(_G.log, "+" .. input.KeyCode.Name) end)
+            uis.InputEnded:Connect(function(input) table.insert(_G.log, "-" .. input.KeyCode.Name) end)
+        "#), None);
+        let mut sim = Simulation::new(game);
+        let ctx = egui::Context::default();
+        let mut wrong = Vec::new();
+        for frames in [
+            &["+E", "", "-E"][..],
+            &["+E", "-E"],
+            &["+E -E"],
+            &["+E -E +E", "-E"],
+            &["+E", "-E +E", "", "-E"],
+            &["+E", "-E", "+E", "-E"],
+            &["+E -E +E -E"],
+            // (the window loses focus while the key is down, and has it back)
+            &["+E", "", "away", "back", ""],
+            &["+E", "away back", ""],
+            &["+E", "away", "back -E", "+E", "-E"],
+        ] {
+            assert_eq!(sim.game.run_luau(Side::Client, "table.clear(_G.log)"), None);
+            for keys in frames.iter().copied().chain(["", "", ""]) {
+                let events: Vec<egui::Event> = keys.split_whitespace().map(|k| match k {
+                    "away" | "back" => egui::Event::WindowFocused(k == "back"),
+                    _ => key(egui::Key::E, k == "+E"),
+                }).collect();
+                let raw = egui::RawInput { focused: true, events, ..Default::default() };
+                sim.game.phys.ingest(&raw);
+                ctx.begin_pass(raw);
+                sim.keyboard = PlayKeyboard::read(&ctx, false, true, false);
+                sim.render(STEP as f32);
+                sim.step(Side::Client, STEP as f32);
+                sim.step(Side::Server, STEP as f32);
+                sim.game.game_keys(&ctx, true);
+                ctx.end_pass().textures_delta.clear();
+            }
+            let mut down = false;
+            let expected = frames.iter().flat_map(|keys| keys.split_whitespace()).filter_map(|k| match (k, down) {
+                ("+E", false) => { down = true; Some("+E") }
+                ("-E" | "away", true) => { down = false; Some("-E") }
+                _ => None,
+            }).collect::<Vec<_>>().join(" ");
+            if let Some(heard) = sim.game.run_luau(Side::Client, &format!("local log = table.concat(_G.log, ' ') assert(log == '{expected}', log)")) {
+                wrong.push(format!("{frames:?}: {heard}"));
+            }
+        }
+        sim.game.stop_play_now(&mut ());
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
     fn key(key: egui::Key, pressed: bool) -> egui::Event {
         egui::Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers: egui::Modifiers::NONE }
     }

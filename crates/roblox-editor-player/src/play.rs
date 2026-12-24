@@ -840,6 +840,9 @@ pub(super) struct ClientSlot {
     respawn_at: Option<f64>,
     handover: HashMap<Ref, roblox_editor_physics::physics::hum_body::Handover>,
     keys_prev: HashSet<String>,
+    /// Keys heard as they went down whose press (`key_taps`) comes with the next frame:
+    /// where the game steps before the drawn frame reports it.
+    keys_ahead: HashSet<String>,
     keys_processed: HashSet<String>,
     client_joints: roblox_editor_physics::client_joints::ClientJoints,
     client_sim: roblox_editor_physics::physics::client::ClientSim,
@@ -1132,6 +1135,9 @@ pub struct PlaySession {
     handover: HashMap<Ref, roblox_editor_physics::physics::hum_body::Handover>,
     pub time: f64,
     keys_prev: HashSet<String>,
+    /// Keys heard as they went down whose press (`key_taps`) comes with the next frame:
+    /// where the game steps before the drawn frame reports it.
+    keys_ahead: HashSet<String>,
     /// The driver's key throttle / steer last written to its seat.
     vehicle_keys: Option<(Ref, f32, f32)>,
     /// Keys whose InputBegan was game-processed (pressed into a TextBox):
@@ -1354,6 +1360,7 @@ impl PlaySession {
             handover: HashMap::default(),
             time: 0.0,
             keys_prev: HashSet::new(),
+            keys_ahead: HashSet::new(),
             vehicle_keys: None,
             keys_processed: HashSet::new(),
             window_focused: true,
@@ -1458,6 +1465,7 @@ impl PlaySession {
             respawn_at: std::mem::replace(&mut self.respawn_at, incoming.respawn_at),
             handover: std::mem::replace(&mut self.handover, incoming.handover),
             keys_prev: std::mem::replace(&mut self.keys_prev, incoming.keys_prev),
+            keys_ahead: std::mem::replace(&mut self.keys_ahead, incoming.keys_ahead),
             keys_processed: std::mem::replace(&mut self.keys_processed, incoming.keys_processed),
             client_joints: std::mem::replace(&mut self.client_joints, incoming.client_joints),
             client_sim: std::mem::replace(&mut self.client_sim, incoming.client_sim),
@@ -2884,6 +2892,7 @@ impl Game {
                 respawn_at: None,
                 handover: HashMap::default(),
                 keys_prev: HashSet::new(),
+                keys_ahead: HashSet::new(),
                 keys_processed: HashSet::new(),
                 client_joints: Default::default(),
                 client_sim: Default::default(),
@@ -3432,6 +3441,7 @@ impl Game {
                     respawn_at: None,
                     handover: HashMap::default(),
                     keys_prev: HashSet::new(),
+                    keys_ahead: HashSet::new(),
                     keys_processed: HashSet::new(),
                     client_joints: Default::default(),
                     client_sim: Default::default(),
@@ -7558,6 +7568,8 @@ impl Game {
             // Enter that submits it included).
             let taps = std::mem::take(&mut s.game.key_taps);
             let mut again: Vec<(String, bool, bool)> = Vec::new();
+            let mut ahead = std::mem::take(&mut s.keys_ahead);
+            ahead.retain(|k| s.keys_prev.contains(k));
             {
                 let mut heard: HashSet<String> = HashSet::new();
                 // (Escape only arrives here in no-UI runs, processed, and gets
@@ -7568,6 +7580,9 @@ impl Game {
                     }
                     let Some(k) = key_name(k, all_keys) else { continue };
                     let k = k.to_string();
+                    if ahead.remove(&k) {
+                        continue;
+                    }
                     if !s.keys_prev.contains(&k) && heard.insert(k.clone()) {
                         if !raw_keys.contains(&k) {
                             b.push((k.clone(), processed));
@@ -7582,6 +7597,8 @@ impl Game {
                     again.push((k.clone(), true, processed));
                     again.push((k, false, processed));
                 }
+                ahead.extend(b.iter().map(|(k, _)| k).filter(|k| !heard.contains(*k)).cloned());
+                s.keys_ahead = ahead;
             }
             // A press that came and went inside this frame is down for one step
             // of the game, which would not feel it else: its last release comes
