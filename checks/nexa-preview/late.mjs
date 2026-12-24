@@ -71,7 +71,7 @@ export async function checkLate({evaluate, command, beside, resize}) {
     }
     for (const level of [1, 8, 14, 21]) {
       await step('quality ' + level);
-      await evaluate(`window.setQuality(${level})`);
+      await evaluate(`window.sendCommand('quality', {level: ${level}})`);
       await pause(8000);
     }
     await step('another size');

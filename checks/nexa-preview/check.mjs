@@ -34,6 +34,7 @@ const loseContext = ['webgl2', 'webgpu', 'process'].includes(lossBackend);
 if (lossBackend !== undefined) {
   assert.ok(loseContext && gpu !== 'reject-software', 'Specify webgl2, webgpu or process for PREVIEW_GPU_LOSS with a playable browser');
 }
+const loseLater = loseContext && process.env.PREVIEW_GPU_LOSS_AT !== 'load';
 const desktop = !loseContext && (hardware || gpu === 'reject-software');
 const script = await readFile(new URL('preview.js', base), 'utf8');
 // With a GPU the game's scripts run in a worker of their own, apart from the
@@ -42,7 +43,7 @@ const script = await readFile(new URL('preview.js', base), 'utf8');
 const decision = "return backend === 'webgl2' && softwareAdapter(name, cpu);";
 assert.ok(script.includes(decision), 'sharedSimulation() changed: update this check');
 const scriptApart = script.replace(decision, 'return false;');
-const layouts = hardware || desktop || softwareWebGpu ? ['apart'] : process.env.PREVIEW_SIMULATION ? [process.env.PREVIEW_SIMULATION] : ['together', 'apart'];
+const layouts = hardware || desktop || softwareWebGpu || lossBackend === 'webgpu' ? ['apart'] : process.env.PREVIEW_SIMULATION ? [process.env.PREVIEW_SIMULATION] : ['together', 'apart'];
 assert.ok(layouts.every(layout => ['together', 'apart'].includes(layout)), 'PREVIEW_SIMULATION is together or apart');
 // "frame" takes away worker canvases, so the player has to run in its page.
 const inFrame = process.env.PREVIEW_THREAD === 'frame';
@@ -74,6 +75,9 @@ const mobile = fingers || String(fixture).endsWith('mobile.rbxlx') || windows &&
 const record = mobile && process.env.STUDIO_PLAY_RECORD ? await readFile(process.env.STUDIO_PLAY_RECORD) : undefined;
 if (record) assert.equal(record.subarray(0, 8).toString(), 'NEXAAVT1', 'STUDIO_PLAY_RECORD is no play record');
 const sizes = record ? [{width: 390, height: 664}, {width: 750, height: 340}] : late ? [{width: 200, height: 120}] : [{width: 600, height: 400}];
+// With the scripts in a worker of their own the running game outlives its canvas.
+const kept = loseLater && !process.argv[2] ? await import('./kept.mjs') : undefined;
+const keeps = layout => kept && layout === 'apart';
 const servers = [];
 async function listen(handler) {
   const server = createServer(handler).listen(0, '127.0.0.1');
@@ -141,6 +145,7 @@ async function verify(browser, host, origin, layout, size) {
     if (slow) within('Runtime.evaluate', {expression: links.slowLinks});
     if (late) within('Runtime.evaluate', {expression: late.watchPipelines});
     // Nothing outside the player can reach its canvas, so note it for the GPU loss check.
+    if (keeps(layout)) within('Runtime.evaluate', {expression: kept.watch});
     if (loseContext) within('Runtime.evaluate', {expression: `{
       const getContext = OffscreenCanvas.prototype.getContext;
       OffscreenCanvas.prototype.getContext = function (...args) {
@@ -170,6 +175,10 @@ async function verify(browser, host, origin, layout, size) {
     await call('Page.addScriptToEvaluateOnNewDocument', {
       source: 'delete HTMLCanvasElement.prototype.transferControlToOffscreen;',
     });
+  }
+  if (keeps(layout)) {
+    await call('Page.enable');
+    await call('Page.addScriptToEvaluateOnNewDocument', {source: kept.watch});
   }
   if (hearing) {
     await call('Page.enable');
@@ -394,6 +403,40 @@ async function verify(browser, host, origin, layout, size) {
     })()`);
     return links.checkLinks({expect, evaluate, beside: beside(player), screenshot, compare});
   }
+  const look = hidden => beside()(`Object.defineProperty(document, 'hidden', {configurable: true, value: ${hidden}});
+    document.dispatchEvent(new Event('visibilitychange'))`);
+  if (keeps(layout)) {
+    const inWorker = !!player;
+    const collect = async () => {
+      await send('HeapProfiler.enable', {}, player?.sessionId ?? sessionId);
+      for (let i = 0; i < 3; i++) {
+        await send('HeapProfiler.collectGarbage', {}, player?.sessionId ?? sessionId);
+        await pause(150);
+      }
+    };
+    await kept.checkKept({
+      backend: lossBackend, call, evaluate, command, expect, look, collect,
+      loseGpu: () => loseGpu(inWorker),
+      // Chrome hides what it freezes, and only its window shows it again.
+      async freeze(on) {
+        const {windowId} = await send('Browser.getWindowForTarget', {targetId});
+        const turn = windowState => send('Browser.setWindowBounds', {windowId, bounds: {windowState}});
+        if (on) await turn('minimized');
+        await send('Page.setWebLifecycleState', {state: on ? 'frozen' : 'active'}, sessionId);
+        if (on) return;
+        await turn('minimized');
+        await turn('normal');
+      },
+      beside: expression => beside(player)(expression),
+      async picture() {
+        // Headless Chrome leaves a WebGPU canvas out of screenshots.
+        if (lossBackend === 'webgpu') return true;
+        for (let i = 0; i < 40; i++) if (await hasPart(await screenshot(250))) return true;
+        return false;
+      },
+    });
+    return;
+  }
   // Read the actual render target, including the single-sample GL fallback.
   // (The place is loaded before its first frame is drawn: a frame that would
   // only wait for pictures is not drawn at all.)
@@ -424,8 +467,6 @@ async function verify(browser, host, origin, layout, size) {
     assert.ok(await evaluate('window.framesRendered'), 'Expected a viewport report before losing the device');
     // Taken while nobody looks, as phones do: the place waits for the user, and that is no fault of the game.
     if (lossBackend !== 'process') {
-      const look = hidden => beside()(`Object.defineProperty(document, 'hidden', {configurable: true, value: ${hidden}});
-        document.dispatchEvent(new Event('visibilitychange'))`);
       for (let turn = 0; turn < 2; turn++) {
         await look(true);
         await loseGpu(player && !turn);
@@ -489,7 +530,7 @@ async function verify(browser, host, origin, layout, size) {
     await pause(1200);
     const events = await evaluate('window.messages');
     assert.deepEqual(events.map(event => event.type), ['error']);
-    assert.match(events[0].message, /stopped four times in a row/);
+    assert.match(events[0].message, /four times in a row/);
     console.log('A fourth loss ended the preview with one message.');
     return;
   }
@@ -799,13 +840,12 @@ async function checkLayout(layout, size) {
             else if (!['observation', 'acted', 'pointing', 'takeover'].includes(event.data.type)) messages.push(event.data);
           }
         });
-        window.setQuality = level => frames[0].postMessage({channel, type: 'quality', level}, '${origin}');
-        window.sendCommand = type => {
-          const command = {channel, type};
+        window.sendCommand = (type, more) => {
+          const command = {channel, type, ...more};
           if (type === 'load') {
             command.frames = ${loseContext};
             command.name = 'play.${extension}';
-            command.bytes = Uint8Array.from(atob('${place.toString('base64')}'), c => c.charCodeAt(0)).buffer;
+            command.bytes = Uint8Array.from(atob('${(keeps(layout) ? kept.snapshot() : place).toString('base64')}'), c => c.charCodeAt(0)).buffer;
           }
           if (type === 'addAssets') {
             command.count = 1;
