@@ -1944,7 +1944,7 @@ impl Editor {
             *settled = ready;
             let direct = self.game.renderer.as_ref().zip(self.game.render_state.as_ref()).and_then(|(r, rs)| r.read_frame(rs));
             if let Some((w, h, rgba)) = direct {
-                return Some(shot_result(w, h, rgba, save.as_deref(), *settled));
+                return Some(shot_result(w, h, rgba, save.as_deref(), *settled, self.game.undrawn()));
             }
             // (the window's own screenshot would never come either)
             if let Some(why) = roblox_editor_render::gpu_health::lost() {
@@ -1969,7 +1969,7 @@ impl Editor {
                 rgba.extend_from_slice(&[p.r(), p.g(), p.b(), 255]);
             }
         }
-        Some(shot_result(w as u32, h as u32, rgba, save.as_deref(), *settled))
+        Some(shot_result(w as u32, h as u32, rgba, save.as_deref(), *settled, self.game.undrawn()))
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -2022,7 +2022,7 @@ impl Editor {
         match rx.try_recv() {
             Ok(Ok((w, h, rgba))) => {
                 *readback = None;
-                Some(shot_result(w, h, rgba, None, *settled))
+                Some(shot_result(w, h, rgba, None, *settled, self.game.undrawn()))
             }
             Ok(Err(e)) => {
                 *readback = None;
@@ -2041,7 +2041,7 @@ impl Editor {
 }
 
 /// The view as an MCP image (scaled to at most 1600 wide on desktop, 1280 on web), saved too when asked.
-fn shot_result(w: u32, h: u32, mut rgba: Vec<u8>, save: Option<&Path>, settled: bool) -> ToolResult {
+fn shot_result(w: u32, h: u32, mut rgba: Vec<u8>, save: Option<&Path>, settled: bool, undrawn: Option<J>) -> ToolResult {
     for px in rgba.chunks_exact_mut(4) {
         px[3] = 255;
     }
@@ -2050,6 +2050,9 @@ fn shot_result(w: u32, h: u32, mut rgba: Vec<u8>, save: Option<&Path>, settled: 
     };
     #[allow(unused_mut)]
     let mut note = format!("{w}x{h}{}", if settled { "" } else { " (taken before everything had loaded)" });
+    if let Some(undrawn) = undrawn {
+        note += &format!(". Not in this picture, because it did not load: {undrawn}");
+    }
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(p) = save {
         match img.save(p) {

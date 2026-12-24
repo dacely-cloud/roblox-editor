@@ -311,16 +311,14 @@ fn a_guest_never_sees_its_dead_character_healed() {
 fn a_guest_equips_its_tool_and_its_server_poses_its_animation() {
     Pair::each(|p| {
         p.on_server("local t = Instance.new('Tool') t.Name = 'Sword' local h = Instance.new('Part') h.Name = 'Handle' h.Parent = t t.Parent = plr.Backpack");
-        p.tick(10);
+        p.until_client("plr.Backpack:FindFirstChild('Sword')");
         p.on_client("hum:EquipTool(plr.Backpack.Sword)");
-        p.tick(15);
-        p.on_server("assert(ch:FindFirstChild('Sword'), 'equipped')");
+        p.until_server("plr.Character:FindFirstChild('Sword')");
         // The server's Motor6D.Transform is what its Animator plays, so its
         // parts are where the player's are.
-        p.on_server("local m = ch.RightUpperArm.RightShoulder _G.hand = (ch.HumanoidRootPart.CFrame:Inverse() * ch.RightHand.CFrame).Position assert(_G.hand.Z < -0.5, 'the raised arm, at ' .. tostring(_G.hand))");
+        p.until_server("plr.Character.HumanoidRootPart.CFrame:PointToObjectSpace(plr.Character.RightHand.Position).Z < -0.5, 'the arm never rose'");
         p.on_client("hum:UnequipTools()");
-        p.tick(15);
-        p.on_server("assert(plr.Backpack:FindFirstChild('Sword'), 'unequipped')");
+        p.until_server("plr.Backpack:FindFirstChild('Sword')");
     });
 }
 

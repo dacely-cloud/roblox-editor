@@ -7,7 +7,7 @@ use roblox_editor_core::{assets, studio_vfs};
 /// Built-in Studio clips keep their eager loader. Merely assigning a numeric ID
 /// must never start network or disk work on the script thread.
 pub(super) fn initial_length(id: &str) -> Option<GotLen> {
-    if id.starts_with("rbxasset://") {
+    if id.starts_with("rbxasset://") && !roblox_editor_core::embedded_assets::address::is_ours(id) {
         Some(start_sound_len(id, true))
     } else {
         resident_length(id)
