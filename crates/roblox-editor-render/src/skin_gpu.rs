@@ -1,10 +1,11 @@
 //! GPU skinning: a compute pass that writes a skinned part's deformed
 //! positions and normals into that part's own vertex buffer.
 //!
-//! - Per skinned mesh (content id), once: a storage buffer of its corners
+//! - Per skinned mesh (content id), once: a storage buffer of its vertices
 //!   (rest position, its tangent's four snorm bytes in the position's w,
 //!   and normal in the renderer's unit box, four weights and four bone
-//!   indices), 64 bytes a corner.
+//!   indices), 64 bytes each, and the index by which its corners share them
+//!   (`Share`): corners alike in every bit are posed and held once.
 //! - Per skinned part: its mesh slot (a copy of the mesh made with STORAGE
 //!   usage, uvs and vertex colours written once), a palette buffer (3 × vec4
 //!   per bone: rows of current × bind⁻¹ in part space) and its parameters.
@@ -33,7 +34,7 @@ struct Params {
     to_part: vec4<f32>,
     from_part: vec4<f32>,
     extent: vec4<f32>,
-    // x: corners, y: bones
+    // x: vertices, y: bones
     counts: vec4<u32>,
     // the world origin in part space (studs)
     origin: vec4<f32>,
@@ -103,10 +104,55 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 "#;
 
-/// A skinned mesh's corners for the GPU.
-struct Source {
+/// Which corners of a skinned mesh are one vertex.
+pub struct Share {
+    /// The first corner of every vertex.
+    pub firsts: Vec<u32>,
+    /// Every corner's vertex, for all the parts that show this mesh.
+    pub index: Arc<[u32]>,
+    pub ibuf: wgpu::Buffer,
+}
+
+/// The first corner of every vertex and every corner's vertex, where `row`
+/// says all that a corner is. Only corners of one mesh vertex are compared,
+/// so this looks nothing up. None when it saves less than a quarter.
+fn shared<R: PartialEq>(base: &crate::skin::Base, row: impl Fn(usize) -> R) -> Option<(Vec<u32>, Vec<u32>)> {
+    const NONE: u32 = u32::MAX;
+    let n = base.positions.len();
+    if n < 48 || base.corner_unique.len() != n {
+        return None;
+    }
+    // By mesh vertex its first vertex here, and by vertex the next one that
+    // comes from the same mesh vertex.
+    let mut head = vec![NONE; base.firsts.len()];
+    let mut next: Vec<u32> = Vec::new();
+    let mut firsts: Vec<u32> = Vec::new();
+    let mut index = Vec::with_capacity(n);
+    for (corner, &from) in base.corner_unique.iter().enumerate() {
+        let start = head.get_mut(from as usize)?;
+        let mut at = *start;
+        while at != NONE && row(firsts[at as usize] as usize) != row(corner) {
+            at = next[at as usize];
+        }
+        if at == NONE {
+            at = firsts.len() as u32;
+            firsts.push(corner as u32);
+            next.push(std::mem::replace(start, at));
+        }
+        index.push(at);
+    }
+    (firsts.len() <= n - n.div_ceil(4)).then_some((firsts, index))
+}
+
+/// A skinned mesh's vertices for the GPU.
+pub struct Source {
     buf: wgpu::Buffer,
-    corners: u32,
+    /// The mesh's corners.
+    corners: usize,
+    /// How many vertices they are.
+    vertices: u32,
+    /// None: every corner is a vertex.
+    pub share: Option<Share>,
     /// The rest box (centre, half size; unit box) of the corners that each
     /// bone moves, for the bones that move any.
     boxes: Vec<(u32, Vec3, Vec3)>,
@@ -132,6 +178,14 @@ fn bone_boxes(base: &crate::skin::Base) -> (Vec<(u32, Vec3, Vec3)>, [f32; 2]) {
 }
 
 impl Source {
+    /// `corners`, one a corner of the mesh, as this source's vertices.
+    pub fn vertices_of<T: Copy>(&self, corners: Vec<T>) -> Vec<T> {
+        match &self.share {
+            Some(share) => share.firsts.iter().map(|&c| corners[c as usize]).collect(),
+            None => corners,
+        }
+    }
+
     /// The box (unit box) that holds every corner in this pose: a corner is
     /// a weighted mean of what its bones make of it, so it stays inside the
     /// box around the turned boxes of all bones. Weight that is missing pulls
@@ -295,52 +349,72 @@ impl SkinGpu {
         SkinGpu { pipeline: Some(pipeline), sources: HashMap::new(), jobs: HashMap::new(), due: Vec::new(), arena, bytes: 0 }
     }
 
-    fn source(&mut self, device: &wgpu::Device, key: &str, base: &crate::skin::Base) -> Arc<Source> {
-        if let Some(s) = self.sources.get(key) {
+    /// The vertices of mesh `key`, uploaded once.
+    pub fn source(&mut self, device: &wgpu::Device, key: &str, base: &crate::skin::Base) -> Arc<Source> {
+        if let Some(s) = self.sources.get(key).filter(|s| s.corners == base.positions.len()) {
             return s.clone();
         }
         let n = base.positions.len();
         // (the same tangents the slot's rest copy got: vertex::corners)
         let tangents = roblox_editor_core::vertex::tangents(&base.positions, &base.normals, &base.uvs);
         // (as words: the tangent and bone ids are bits, not floats)
-        let mut data: Vec<[u32; 4]> = Vec::with_capacity(n * 4);
-        for i in 0..n {
+        let row = |i: usize| -> [[u32; 4]; 4] {
             let p = base.positions[i];
             let nm = base.normals.get(i).copied().unwrap_or(Vec3::Y);
             let ws = base.skin.corner_weights.get(i).copied().unwrap_or([0.0; 4]);
             let ids = base.skin.corner_bones.get(i).copied().unwrap_or([0; 4]);
             let t = tangents.get(i).copied().unwrap_or([0; 4]);
-            data.push([p.x.to_bits(), p.y.to_bits(), p.z.to_bits(), u32::from_le_bytes(t.map(|b| b as u8))]);
-            data.push([nm.x.to_bits(), nm.y.to_bits(), nm.z.to_bits(), 0]);
-            data.push(ws.map(f32::to_bits));
-            data.push(ids.map(|b| b as u32));
-        }
+            [
+                [p.x.to_bits(), p.y.to_bits(), p.z.to_bits(), u32::from_le_bytes(t.map(|b| b as u8))],
+                [nm.x.to_bits(), nm.y.to_bits(), nm.z.to_bits(), 0],
+                ws.map(f32::to_bits),
+                ids.map(|b| b as u32),
+            ]
+        };
+        let look = |i: usize| {
+            let uv = base.uvs.get(i).map(|u| u.to_array().map(f32::to_bits));
+            (uv, base.colors.get(i).map(|c| c.to_array().map(f32::to_bits)))
+        };
+        let share = shared(base, |i| (row(i), look(i))).map(|(firsts, index)| Share {
+            ibuf: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("skinned mesh indices"),
+                contents: bytemuck::cast_slice(&index),
+                usage: wgpu::BufferUsages::INDEX,
+            }),
+            firsts,
+            index: index.into(),
+        });
+        let data: Vec<[[u32; 4]; 4]> = match &share {
+            Some(share) => share.firsts.iter().map(|&c| row(c as usize)).collect(),
+            None => (0..n).map(row).collect(),
+        };
         let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("skin source"),
             contents: bytemuck::cast_slice(&data),
             usage: wgpu::BufferUsages::STORAGE,
         });
-        self.bytes += (data.len() * 16) as u64;
-        roblox_editor_core::bench::add("skin_upload_bytes", 0.0, (data.len() * 16) as u64);
+        let bytes = (data.len() * 64 + share.as_ref().map_or(0, |s| s.index.len() * 4)) as u64;
+        self.bytes += bytes;
+        roblox_editor_core::bench::add("skin_upload_bytes", 0.0, bytes);
         let (boxes, weight) = bone_boxes(base);
-        let s = Arc::new(Source { buf, corners: n as u32, boxes, weight });
+        let s = Arc::new(Source { buf, corners: n, vertices: data.len() as u32, share, boxes, weight });
         self.sources.insert(key.to_string(), s.clone());
         s
     }
 
     /// Queues `slot`'s vertices to be rewritten from `req` this frame.
-    /// `vbuf` is the slot's vertex buffer (made with STORAGE usage).
+    /// `vbuf` is the slot's vertex buffer (made with STORAGE usage), laid out
+    /// as `src` (`Source::vertices_of`).
     pub fn queue(
         &mut self,
-        device: &wgpu::Device,
         slot: u32,
         vbuf: &wgpu::Buffer,
+        src: Arc<Source>,
         req: &Request,
     ) {
         if self.pipeline.is_none() {
             return;
         }
-        let src = self.source(device, req.key, req.base);
         let bones = req.palette.len().max(1) as u32;
         let posed = src.posed_box(req);
         match self.jobs.get_mut(&slot) {
@@ -367,7 +441,7 @@ impl SkinGpu {
             [to_part.x, to_part.y, to_part.z, 0.0],
             [from_part.x, from_part.y, from_part.z, 0.0],
             [e.x, e.y, e.z, 0.0],
-            [f32::from_bits(job.src.corners), f32::from_bits(req.palette.len() as u32), 0.0, 0.0],
+            [f32::from_bits(job.src.vertices), f32::from_bits(req.palette.len() as u32), 0.0, 0.0],
             [o.x, o.y, o.z, 0.0],
         ];
         let palette_at = self.arena.palette_at();
@@ -395,6 +469,18 @@ impl SkinGpu {
         if let Some(j) = self.jobs.get_mut(&slot).filter(|j| !j.due) {
             j.due = true;
             self.due.push(slot);
+        }
+    }
+
+    /// Whether `slot` is laid out as `src`.
+    pub fn holds(&self, slot: u32, src: &Arc<Source>) -> bool {
+        self.jobs.get(&slot).is_some_and(|j| Arc::ptr_eq(&j.src, src))
+    }
+
+    /// Forgets the source of `slot`'s mesh: corners that were one vertex differ now.
+    pub fn drop_source_of(&mut self, slot: u32) {
+        if let Some(j) = self.jobs.get(&slot) {
+            self.sources.retain(|_, s| !Arc::ptr_eq(s, &j.src));
         }
     }
 
@@ -485,7 +571,7 @@ impl SkinGpu {
                 })
             });
             pass.set_bind_group(0, &*bind, &[]);
-            pass.dispatch_workgroups(j.src.corners.div_ceil(64), 1, 1);
+            pass.dispatch_workgroups(j.src.vertices.div_ceil(64), 1, 1);
         }
     }
 
