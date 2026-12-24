@@ -2041,7 +2041,7 @@ impl Editor {
 }
 
 /// The view as an MCP image (scaled to at most 1600 wide on desktop, 1280 on web), saved too when asked.
-fn shot_result(w: u32, h: u32, mut rgba: Vec<u8>, save: Option<&Path>, settled: bool, undrawn: Vec<J>) -> ToolResult {
+fn shot_result(w: u32, h: u32, mut rgba: Vec<u8>, save: Option<&Path>, settled: bool, undrawn: Option<J>) -> ToolResult {
     for px in rgba.chunks_exact_mut(4) {
         px[3] = 255;
     }
@@ -2050,8 +2050,8 @@ fn shot_result(w: u32, h: u32, mut rgba: Vec<u8>, save: Option<&Path>, settled: 
     };
     #[allow(unused_mut)]
     let mut note = format!("{w}x{h}{}", if settled { "" } else { " (taken before everything had loaded)" });
-    if !undrawn.is_empty() {
-        note += &format!(". Not in this picture, because it did not load: {}", J::Array(undrawn));
+    if let Some(undrawn) = undrawn {
+        note += &format!(". Not in this picture, because it did not load: {undrawn}");
     }
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(p) = save {

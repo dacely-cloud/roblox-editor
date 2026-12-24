@@ -944,9 +944,8 @@ impl Game {
             "texture_mib": tenths(s.texture_mib),
             "material_mib": tenths(s.material_mib),
         });
-        let undrawn = self.undrawn();
-        if !undrawn.is_empty() {
-            stats["undrawn"] = undrawn.into();
+        if let Some(undrawn) = self.undrawn() {
+            stats["undrawn"] = undrawn;
         }
         Some(stats)
     }

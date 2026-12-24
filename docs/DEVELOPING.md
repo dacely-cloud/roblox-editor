@@ -248,8 +248,9 @@ ROBLOX_EDITOR_NEXA_OFFLINE=1 roblox-editor place.rbxl --headless --play-only --f
 
 The report has `count`, `size`, `sound` (whether any was heard), `drift` (the
 farthest the attribute `ShortTime` was from the picture's own second, if the
-place writes it), `unloaded`, `undrawn` (parts that a picture lacked, with the
-missing mesh or texture and why), script `errors`, `seconds` spent, and `frames`,
+place writes it), `unloaded`, `undrawn` (when a picture lacked a mesh or a
+texture: the `count` of parts, how many for each reason in `why`, and the ten
+largest in `parts`), script `errors`, `seconds` spent, and `frames`,
 ten a second: `t`, the `camera`, and for each actor in the picture the boxes
 of `head` and `body` as shares of the picture, `hidden` and `covered`,
 `facing` (1 looks into the camera, -1 away) and `at`. `parts` has the limbs

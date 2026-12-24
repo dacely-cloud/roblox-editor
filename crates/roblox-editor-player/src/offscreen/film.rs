@@ -141,7 +141,7 @@ pub struct Film {
     loading_since: Option<Instant>,
     unloaded: bool,
     /// The parts that a picture looked at lacked (`Game::undrawn`).
-    undrawn: Vec<serde_json::Value>,
+    undrawn: Option<serde_json::Value>,
     /// The farthest the place's film second was from ours, once it tells it.
     drift: Option<f64>,
     speaker: Speaker,
@@ -195,7 +195,7 @@ impl Film {
             waited: 0,
             loading_since: None,
             unloaded: false,
-            undrawn: Vec::new(),
+            undrawn: None,
             drift: None,
             pcm: Vec::new(),
             writer: None,
@@ -355,7 +355,7 @@ impl Film {
             }
             self.layer = 0;
             self.again = false;
-            if self.undrawn.is_empty() && self.tick % (self.hz * UNDRAWN_SECONDS) == 0 {
+            if self.undrawn.is_none() && self.tick % (self.hz * UNDRAWN_SECONDS) == 0 {
                 self.undrawn = game.undrawn();
             }
         }

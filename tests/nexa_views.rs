@@ -137,12 +137,11 @@ fn a_view_names_the_parts_it_lacks() {
         .unwrap();
     assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
     let report: serde_json::Value = serde_json::from_slice(&std::fs::read(&result).unwrap()).unwrap();
-    let undrawn = report["views"][0]["stats"]["undrawn"].as_array().unwrap_or_else(|| panic!("{}", report["views"]));
-    let lacks: Vec<_> = undrawn.iter().filter(|row| row["lacks"] == "mesh").collect();
-    assert_eq!(lacks.len(), undrawn.len(), "{undrawn:?}");
-    let named: Vec<_> = lacks.iter().map(|row| (row["part"].as_str().unwrap(), row["id"].as_str().unwrap())).collect();
-    assert_eq!(named, [("Workspace.Monster", "rbxassetid://123456789012")]);
-    assert!(lacks[0]["why"].as_str().unwrap().contains("not"), "{lacks:?}");
+    let undrawn = &report["views"][0]["stats"]["undrawn"];
+    assert_eq!(undrawn["count"], 1, "{report}");
+    assert_eq!(undrawn["parts"], json!([{"part": "Workspace.Monster", "id": "rbxassetid://123456789012"}]));
+    let why = undrawn["why"].as_object().unwrap();
+    assert!(why.len() == 1 && why.iter().all(|(why, count)| why.starts_with("mesh ") && *count == 1), "{undrawn}");
 }
 
 /// The signs of a world belong to its shots; what lies over the view does
@@ -169,6 +168,28 @@ fn a_film_keeps_signs_and_leaves_the_interface_out() {
             sign.Face, sign.LightInfluence = Enum.NormalId.Back, 0
             fill(name, if x < 0 then Color3.new(0, 1, 0) else Color3.new(1, 0, 0), sign)
         end
+        local function character(name, x)
+            local body = Instance.new("Model")
+            local root = Instance.new("Part", body)
+            root.Name, root.Anchored, root.Size, root.Position = "HumanoidRootPart", true, Vector3.one, Vector3.new(x, 1, 2)
+            root.Transparency = 1
+            local head = root:Clone()
+            head.Name, head.Transparency, head.Parent = "Head", 0, body
+            body.Name, body.PrimaryPart = name, root
+            local humanoid = Instance.new("Humanoid", body)
+            humanoid.RigType, humanoid.HealthDisplayType = Enum.HumanoidRigType.R15, Enum.HumanoidHealthDisplayType.AlwaysOn
+            body.Parent = workspace
+            return head
+        end
+        character("A Long Name Over A Head", -4)
+        local bubble = Instance.new("BillboardGui", character("Speaker", 4))
+        bubble.AlwaysOnTop, bubble.Size, bubble.LightInfluence = true, UDim2.fromScale(3, 1), 0
+        fill("Frame", Color3.new(1, 0, 1), bubble)
+        local post = Instance.new("Part", workspace)
+        post.Anchored, post.Transparency, post.Position = true, 1, Vector3.new(0, 9, 2)
+        local billboard = Instance.new("BillboardGui", post)
+        billboard.Size, billboard.LightInfluence = UDim2.fromScale(3, 1), 0
+        fill("Frame", Color3.new(1, 1, 0), billboard)
         local screen = Instance.new("ScreenGui", game:GetService("StarterGui"))
         fill("Frame", Color3.new(0, 0, 1), screen).Size = UDim2.fromScale(1, 0.1)
         local look = Instance.new("LocalScript", game:GetService("StarterPlayer").StarterPlayerScripts)
@@ -181,9 +202,9 @@ fn a_film_keeps_signs_and_leaves_the_interface_out() {
         ]]
     "#;
     build(&tmp.0, &place, script);
-    for gui in [false, true] {
+    let names = [false, true].map(|gui| {
         let [movie, report, picture] = ["mp4", "json", "png"].map(|kind| tmp.0.join(format!("{gui}.{kind}")));
-        let film = json!({"output": movie, "report": report, "fps": 20, "frames": 2, "after": 0.3, "gui": gui});
+        let film = json!({"output": movie, "report": report, "fps": 20, "frames": 2, "after": 4, "gui": gui});
         let run = worker(&tmp.0)
             .arg(&place)
             .args(["--play-only", "--headless", "--from-play", "--fixed-dt", "60hz", "--window", "320x200"])
@@ -196,5 +217,12 @@ fn a_film_keeps_signs_and_leaves_the_interface_out() {
         let [group, frame, interface] = tints(&picture);
         assert!(group > 500 && frame > 500, "gui {gui}: {group} pixels of the CanvasGroup, {frame} of the Frame");
         assert_eq!(interface > 500, gui, "gui {gui}: {interface} pixels of the ScreenGui");
-    }
+        let image = image::open(&picture).unwrap().into_rgb8();
+        let count = |like: fn([u8; 3]) -> bool| image.pixels().filter(|p| like(p.0)).count();
+        let bubble = count(|[r, g, b]| r > 150 && b > 150 && g < 90);
+        let billboard = count(|[r, g, b]| r > 150 && g > 150 && b < 90);
+        assert!(bubble > 50 && billboard > 50, "gui {gui}: {bubble} pixels of the bubble, {billboard} of the BillboardGui");
+        count(|[r, g, b]| r > 225 && g > 225 && b > 225)
+    });
+    assert!(names[0] + 20 < names[1], "white pixels without and with names and health bars: {names:?}");
 }
