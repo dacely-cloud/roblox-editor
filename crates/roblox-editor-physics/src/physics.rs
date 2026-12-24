@@ -25,6 +25,8 @@ mod joints;
 mod variants;
 #[path = "physics_humanoid.rs"]
 pub mod hum_body;
+#[path = "physics_repl.rs"]
+pub mod repl;
 
 // Fixed hasher (FxHash): iteration over these maps decides body creation, removal and
 // stepping order, and under ROBLOX_EDITOR_DETERMINISTIC (counter refs) must be the same on every

@@ -81,6 +81,11 @@ pub(super) enum ToHost {
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct Update {
+    /// The host's clock when it last published, and now.
+    pub clock: [f64; 2],
+    /// The same of players that step their own character, by its root part:
+    /// their clocks at the samples `changes` has.
+    pub clocks: Vec<(Ref, [f64; 2])>,
     pub simulation: Option<Box<super::simulation::Frame>>,
     pub lifecycle: Vec<(Ref, PlayerSignal, Ref)>,
     pub bodies: Vec<super::bodies::Grant>,

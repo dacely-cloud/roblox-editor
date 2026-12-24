@@ -347,6 +347,8 @@ mod tests {
         let other_action = doc.find_named(other, "Use").unwrap();
         let mut publisher = wire::Publisher::default();
         let snapshot = Update {
+            clock: [0.0; 2],
+            clocks: vec![],
             simulation: None,
             lifecycle: vec![],
             ack: None,

@@ -98,6 +98,8 @@ pub(crate) struct Grant {
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Frame {
     epoch: u32,
+    /// The guest's clock at its step before this one, and at this one.
+    clock: [f64; 2],
     /// None while a seat carries it: the seat is where it is.
     motion: Option<Motion>,
     /// The assemblies of `Order::Ride`, in its order.
@@ -244,6 +246,8 @@ pub(crate) struct Remote {
     /// What the body goes back to after the step it pushes in.
     put_back: Option<Motion>,
     stand: bool,
+    /// The player's clock at the pose the body has (`Frame::clock`).
+    clock: Option<[f64; 2]>,
     pub(crate) floor: u32,
     events: Vec<HumPhaseEvents>,
     touches: Vec<PlayTouch>,
@@ -281,6 +285,7 @@ impl Remote {
             push: None,
             put_back: None,
             stand: false,
+            clock: None,
             floor,
             events: Vec::new(),
             touches: Vec::new(),
@@ -315,12 +320,14 @@ pub(super) struct Host {
     epoch: u32,
     /// The model (server ref) last granted.
     granted: Option<Ref>,
+    /// The other players' clocks last told to this one, by their character's root.
+    told: rustc_hash::FxHashMap<Ref, f64>,
     pub(super) said: Vec<Said>,
 }
 
 impl Host {
     pub(super) fn receive(&mut self, s: &mut PlaySession, frame: Frame) -> Result<(), String> {
-        if frame.touches.len() > MAX_TOUCHES || frame.push.as_ref().is_some_and(|p| !p.valid()) || !frame.motion.iter().chain(&frame.ride).all(Motion::valid) {
+        if frame.touches.len() > MAX_TOUCHES || !frame.clock.iter().all(|t| t.is_finite()) || frame.push.as_ref().is_some_and(|p| !p.valid()) || !frame.motion.iter().chain(&frame.ride).all(Motion::valid) {
             return Err("invalid character frame".into());
         }
         // (An earlier grant's, or a character gone since: nothing takes it.)
@@ -364,6 +371,20 @@ impl Host {
                 s.physics.release_remote(*r, player);
             }
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    /// The clocks of the other players' characters that moved by a frame of
+    /// theirs since the last publication (`Update::clocks`).
+    pub(super) fn clocks(&mut self, s: &PlaySession) -> Vec<(Ref, [f64; 2])> {
+        let others = s.client_slots.iter().flatten().filter_map(|slot| slot.character.as_ref());
+        let now: Vec<(Ref, [f64; 2])> = others
+            .filter_map(|c| Some((*s.map.s2c.get(&c.rig.root)?, c.remote.as_ref()?.clock?)))
+            .collect();
+        self.told.retain(|r, _| now.iter().any(|(id, _)| id == r));
+        now.into_iter()
+            .filter(|(r, [_, at])| self.told.insert(*r, *at) != Some(*at))
+            .collect()
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -656,7 +677,9 @@ impl Game {
             let mut motion = None;
             let mut ridden = None;
             let was = ch.state;
+            let mut clock: Option<[f64; 2]> = None;
             for frame in std::mem::take(&mut remote.inbox) {
+                clock = Some([clock.map_or(frame.clock[0], |c| c[0]), frame.clock[1]]);
                 ch.state = frame.state;
                 remote.floor = frame.floor;
                 remote.push = frame.push.map(|mut p| {
@@ -687,6 +710,7 @@ impl Game {
                     (can(&a) && can(&b)).then_some(PlayTouch { a, b, began, character: true })
                 }));
             }
+            remote.clock = clock.or(remote.clock);
             s.state_log.extend(remote.events.iter().flat_map(|e| &e.state_changes).map(|(_, n)| n.enum_name().to_string()));
             ch.dynamic.hum.state = ch.state;
             if let Some(ride) = remote.ride.as_mut() {
@@ -877,6 +901,8 @@ pub(crate) struct Guest {
     sent: Option<(u32, Option<Motion>, Vec<Motion>, State, u32)>,
     /// The last frame had a push.
     pushed: bool,
+    /// This client's clock at its last step.
+    clock: f64,
 }
 
 impl Guest {
@@ -947,6 +973,7 @@ impl Guest {
         let touches = std::mem::take(&mut s.preview.to_server);
         let events = std::mem::take(&mut s.preview.client_humanoids);
         let guest = s.guest.as_mut()?;
+        let clock = [std::mem::replace(&mut guest.clock, s.time), s.time];
         guest.model?;
         let ch = s.character.as_ref()?;
         let motion = Motion::read(&s.physics, ch.model).filter(|_| ch.seat.is_none());
@@ -983,7 +1010,7 @@ impl Guest {
             return None;
         }
         guest.sent = Some(now);
-        Some(Frame { epoch: guest.epoch, motion, ride, state: ch.state, floor: ch.floor_material, events, touches, push })
+        Some(Frame { epoch: guest.epoch, clock, motion, ride, state: ch.state, floor: ch.floor_material, events, touches, push })
     }
 
     pub(super) fn owns(&self) -> bool {

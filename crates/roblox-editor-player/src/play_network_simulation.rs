@@ -49,6 +49,18 @@ fn changes<T: Copy + PartialEq, S: BuildHasher, U>(
     out
 }
 
+impl Frame {
+    /// What it tells of one part's velocity (None: nothing new; zero: it
+    /// came to rest), and of its assembly's spin and centre of mass.
+    pub(super) fn velocity(&self, part: Ref) -> Option<Vec3> {
+        self.velocities.iter().rev().find(|(r, _)| *r == part).map(|(_, v)| v.unwrap_or(Vec3::ZERO))
+    }
+
+    pub(super) fn spin(&self, part: Ref) -> Option<(Vec3, Vec3)> {
+        self.spins.iter().rev().find(|(r, _)| *r == part).and_then(|(_, w)| *w)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Host {
     spins: FxHashMap<Ref, Spin>,
@@ -113,6 +125,11 @@ impl Guest {
         for ((r, w), _) in self.turned.drain(..).zip(turned).filter(|(_, own)| !**own) {
             s.physics.set_spin(r, w, false);
         }
+    }
+
+    /// The velocities the host last told, of what moves.
+    pub(super) fn motion(&self) -> &FxHashMap<Ref, Vec3> {
+        &self.velocities
     }
 
     pub(super) fn receive(&mut self, frame: Frame, own: Option<Ref>) {
