@@ -305,6 +305,9 @@ pub struct SkinGpu {
     /// their mesh at rest.
     pipeline: Option<wgpu::ComputePipeline>,
     sources: HashMap<String, Arc<Source>>,
+    /// Meshes whose corners a script made differ: they stay a vertex each,
+    /// or every edit could lay the parts' buffers out anew.
+    apart: std::collections::HashSet<String>,
     jobs: HashMap<u32, Job>,
     due: Vec<u32>,
     arena: Arena,
@@ -332,7 +335,7 @@ impl SkinGpu {
         let limits = device.limits();
         let arena = Arena::new(limits.min_uniform_buffer_offset_alignment.max(limits.min_storage_buffer_offset_alignment).max(16) as usize);
         if !compute {
-            return SkinGpu { pipeline: None, sources: HashMap::new(), jobs: HashMap::new(), due: Vec::new(), arena, bytes: 0 };
+            return SkinGpu { pipeline: None, sources: HashMap::new(), apart: Default::default(), jobs: HashMap::new(), due: Vec::new(), arena, bytes: 0 };
         }
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("skinning"),
@@ -346,7 +349,7 @@ impl SkinGpu {
             compilation_options: Default::default(),
             cache: crate::pipeline_cache::current(),
         });
-        SkinGpu { pipeline: Some(pipeline), sources: HashMap::new(), jobs: HashMap::new(), due: Vec::new(), arena, bytes: 0 }
+        SkinGpu { pipeline: Some(pipeline), sources: HashMap::new(), apart: Default::default(), jobs: HashMap::new(), due: Vec::new(), arena, bytes: 0 }
     }
 
     /// The vertices of mesh `key`, uploaded once.
@@ -375,7 +378,8 @@ impl SkinGpu {
             let uv = base.uvs.get(i).map(|u| u.to_array().map(f32::to_bits));
             (uv, base.colors.get(i).map(|c| c.to_array().map(f32::to_bits)))
         };
-        let share = shared(base, |i| (row(i), look(i))).map(|(firsts, index)| Share {
+        let alike = if self.apart.contains(key) { None } else { shared(base, |i| (row(i), look(i))) };
+        let share = alike.map(|(firsts, index)| Share {
             ibuf: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("skinned mesh indices"),
                 contents: bytemuck::cast_slice(&index),
@@ -477,10 +481,12 @@ impl SkinGpu {
         self.jobs.get(&slot).is_some_and(|j| Arc::ptr_eq(&j.src, src))
     }
 
-    /// Forgets the source of `slot`'s mesh: corners that were one vertex differ now.
-    pub fn drop_source_of(&mut self, slot: u32) {
-        if let Some(j) = self.jobs.get(&slot) {
-            self.sources.retain(|_, s| !Arc::ptr_eq(s, &j.src));
+    /// Corners of `slot`'s mesh that were one vertex differ now: its next
+    /// source keeps every corner apart.
+    pub fn part_corners_of(&mut self, slot: u32) {
+        let Some(j) = self.jobs.get(&slot) else { return };
+        for (key, _) in self.sources.extract_if(|_, s| Arc::ptr_eq(s, &j.src)) {
+            self.apart.insert(key);
         }
     }
 
@@ -512,6 +518,7 @@ impl SkinGpu {
     /// compiled compute pipeline) when switching places.
     pub fn clear(&mut self) {
         self.sources.clear();
+        self.apart.clear();
         self.jobs.clear();
         self.due.clear();
         self.arena = Arena::new(self.arena.align);

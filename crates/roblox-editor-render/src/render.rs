@@ -2574,6 +2574,55 @@ mod cull_tests {
         (base, bones)
     }
 
+    /// `boned_body` whose corners say which of them are one vertex of the mesh.
+    fn joined_body(extent: Vec3) -> crate::skin::Base {
+        let mut base = boned_body(extent).0;
+        let mut seen = HashMap::new();
+        base.firsts.clear();
+        base.corner_unique = (0..base.positions.len())
+            .map(|i| {
+                let what = (base.positions[i].to_array().map(f32::to_bits), base.skin.corner_bones[i], base.skin.corner_weights[i].map(f32::to_bits));
+                *seen.entry(what).or_insert_with(|| {
+                    base.firsts.push(i as u32);
+                    base.firsts.len() as u32 - 1
+                })
+            })
+            .collect();
+        base
+    }
+
+    /// A script that paints another corner of a posed body every frame has
+    /// its buffer laid out anew once, not every frame, and the paint is kept.
+    #[test]
+    fn a_painted_body_is_laid_out_anew_once() {
+        let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((mut r, rs, _)) = setup() else {
+            eprintln!("no GPU adapter here: skipped");
+            return;
+        };
+        if !r.can_skin_gpu() {
+            eprintln!("no compute skinning here: skipped");
+            return;
+        }
+        let mut base = joined_body(Vec3::new(6.0, 6.0, 8.0));
+        let palette = [Xform { pos: Vec3::X, rot: glam::Mat3::IDENTITY }; 9];
+        let pose = |r: &mut Renderer, slot: Option<u32>, base: &crate::skin::Base| {
+            let slot = r.skin_mesh(&rs.device, slot, &crate::skin_gpu::Request { key: "painted", base, palette: &palette, scale: Vec3::ONE, origin: Vec3::ZERO });
+            (slot, r.meshes[slot as usize + BUILTIN_MESHES].bind_key)
+        };
+        let (mut slot, mut layout) = pose(&mut r, None, &base);
+        let mut anew = 0;
+        for frame in 0..60 {
+            base.uvs[frame * 7].x += 0.25;
+            let written = r.rewrite_mesh(&rs.queue, slot, &base.positions, &base.normals, &base.uvs, &base.colors, [0.0; 4]);
+            assert_eq!(written, frame > 0, "frame {frame}");
+            let now = pose(&mut r, Some(slot), &base);
+            anew += usize::from(now.1 != layout);
+            (slot, layout) = now;
+        }
+        assert_eq!(anew, 1);
+    }
+
     /// Corners of a skinned mesh that are alike are posed and held once, and
     /// no pixel of any pose shows it. A corner that differs only in its UV
     /// stays a vertex of its own.
@@ -2590,18 +2639,7 @@ mod cull_tests {
         }
         let extent = Vec3::new(6.0, 6.0, 8.0);
         let (apart, bones) = boned_body(extent);
-        let (mut joined, _) = boned_body(extent);
-        let mut seen = HashMap::new();
-        joined.firsts.clear();
-        joined.corner_unique = (0..joined.positions.len())
-            .map(|i| {
-                let what = (joined.positions[i].to_array().map(f32::to_bits), joined.skin.corner_bones[i], joined.skin.corner_weights[i].map(f32::to_bits));
-                *seen.entry(what).or_insert_with(|| {
-                    joined.firsts.push(i as u32);
-                    joined.firsts.len() as u32 - 1
-                })
-            })
-            .collect();
+        let mut joined = joined_body(extent);
         joined.uvs[7].x += 0.25;
         let uvs = joined.uvs.clone();
         let apart = crate::skin::Base { uvs, ..apart };
@@ -13775,7 +13813,7 @@ impl Renderer {
             .collect();
         let Some(verts) = m.contents(&verts) else {
             // (the next pose lays the slot out anew)
-            self.skin.drop_source_of(index);
+            self.skin.part_corners_of(index);
             return false;
         };
         queue.write_buffer(&m.vbuf, m.base_vertex as u64 * std::mem::size_of::<Vertex>() as u64, bytemuck::cast_slice(&verts));
