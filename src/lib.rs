@@ -281,6 +281,7 @@ usage: Roblox editor [FILE] [--demo] [--play] [--screenshot OUT.png] [--self-tes
                        also ROBLOX_EDITOR_CLIENTS). Target clients with
                        --luau client:2 FILE@S
   --play-multi N       start Server & Clients with N players (0..=8)
+                       (--action add_clients@S: one more joins at S seconds)
   --luau server|client[:N] FILE@S  run the Luau in FILE on that side of Play at S
                        seconds (with --play; see --from-play)
   --action NAME@S      run a Studio menu action by id at S seconds (e.g. panel_output)

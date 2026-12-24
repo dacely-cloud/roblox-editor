@@ -7358,6 +7358,9 @@ impl RobloxEditorApp {
             } else if a.starts_with("device") {
                 // (the Device Simulator lives in the view: no panel needed)
                 ed.run_action(&a);
+            } else if a == "add_clients" {
+                // (a client that joins late has no view of its own here)
+                ed.ui_action(ctx, &a);
             } else {
                 eprintln!("--action {a}: no editor in --no-ui");
             }
